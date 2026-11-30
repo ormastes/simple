@@ -757,6 +757,166 @@ fn append_flattened_import_binding_markers(
     }
 }
 
+/// A package `__init__.spl` re-exporting with a bare `export f` declares nothing
+/// itself: `f` is defined by a sibling file that `load_matching_package_siblings`
+/// splices in under the SIBLING's owner. Record `__init__ -> sibling` for each
+/// exported name, so an importer's binding to the `__init__` reaches the one
+/// definition the package exports. Only names the `__init__` exports get an
+/// edge, and only when exactly one sibling (never `__init__`/`mod_stub`)
+/// defines the name; otherwise no edge is recorded (fail-closed: ambiguous).
+/// An aliased `export f as g` is skipped (no edge): the importer requests `g`,
+/// so `load_matching_package_siblings` never splices the sibling defining `f`.
+/// Bug: doc/08_tracking/bug/cuda_available_reexport_ambiguity_drops_jit_2026-11-30.md
+fn append_package_bare_export_binding_markers(
+    items: &mut Vec<Node>,
+    export_use: &simple_parser::ast::ExportUseStmt,
+    definers: &HashMap<String, PathBuf>,
+    owner_name: &str,
+) {
+    let mut exported: Vec<String> = Vec::new();
+    bare_export_names(&export_use.target, &mut exported);
+    for name in exported {
+        let Some(definer) = definers.get(&name) else {
+            continue;
+        };
+        let source_owner = normalize_path_key(definer).to_string_lossy().into_owned();
+        items.push(Node::Const(ConstStmt {
+            span: export_use.span,
+            name: import_binding_marker_name(owner_name, &name, &source_owner, &name),
+            ty: None,
+            value: Expr::Nil,
+            visibility: Visibility::Private,
+            attributes: vec![],
+        }));
+    }
+}
+
+/// Unaliased names a bare `export` statement publishes.
+fn bare_export_names(target: &ImportTarget, out: &mut Vec<String>) {
+    match target {
+        ImportTarget::Glob => {}
+        ImportTarget::Single(name) => out.push(name.clone()),
+        // Skipped on purpose, see `append_package_bare_export_binding_markers`.
+        ImportTarget::Aliased { .. } => {}
+        ImportTarget::Group(targets) => {
+            for nested in targets {
+                bare_export_names(nested, out);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// `name -> sole defining sibling` per package `__init__.spl`, computed once
+    /// for ALL of its bare exports: per-statement scanning re-read every sibling
+    /// once per `export` line (`nogc_sync_mut/io`: ~300 lines x ~270 files).
+    /// Cleared with `clear_module_source_text_cache`.
+    static PACKAGE_BARE_EXPORT_DEFINERS: RefCell<HashMap<PathBuf, Rc<HashMap<String, PathBuf>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The sole defining sibling of each bare-exported name of `module_path` when
+/// it is a package `__init__.spl`; `None` for any other module or when it has
+/// no bare export. Each sibling is read and line-scanned once (see below).
+fn package_bare_export_definers(module_path: &Path, items: &[Node]) -> Option<Rc<HashMap<String, PathBuf>>> {
+    if module_path.file_name().is_none_or(|name| name != "__init__.spl") {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        if let Node::ExportUseStmt(export_use) = item {
+            if export_use.path.segments.is_empty() {
+                bare_export_names(&export_use.target, &mut names);
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    if let Some(hit) = PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow().get(module_path).cloned()) {
+        return Some(hit);
+    }
+    let package_dir = module_path.parent()?;
+    let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut siblings: Vec<PathBuf> = fs::read_dir(package_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| {
+                    path.extension().is_some_and(|ext| ext == "spl")
+                        && path
+                            .file_name()
+                            .is_some_and(|name| name != "__init__.spl" && name != "mod_stub.spl")
+                        && p_is_file(path)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    siblings.sort();
+    // One cheap pass per sibling: the exported names it mentions on a
+    // column-0 line that is not a `use`/`import` or comment (where a top-level
+    // definition or re-export must sit). Only a name with several such
+    // candidates pays for `source_might_define_requested_symbol`, per file.
+    // Precision only decides fail-closed-ness: an edge to a file that does not
+    // define the name is ignored by `flatten_reexport_definer`'s defines check.
+    let mut sources: Vec<Option<String>> = Vec::with_capacity(siblings.len());
+    let mut candidates: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut matches_any: Vec<usize> = Vec::new();
+    for (index, path) in siblings.iter().enumerate() {
+        let Ok(source) = fs::read_to_string(path) else {
+            sources.push(None);
+            continue;
+        };
+        // A glob re-export line makes the heuristic accept any name.
+        if source.contains(".*") && source_might_define_requested_symbol(&source, &["\u{1}".to_string()]) {
+            matches_any.push(index);
+        } else {
+            let mut seen: HashSet<&str> = HashSet::new();
+            let mut in_triple_quote = false;
+            for line in source.lines() {
+                let quote_runs = line.matches("\"\"\"").count();
+                let skip = in_triple_quote
+                    || line.starts_with([' ', '\t', '#'])
+                    || line.starts_with("use ")
+                    || line.starts_with("import ");
+                if quote_runs % 2 == 1 {
+                    in_triple_quote = !in_triple_quote;
+                }
+                if skip {
+                    continue;
+                }
+                for word in line.split(|ch: char| !is_simple_ident_char(ch)) {
+                    if let Some(name) = wanted.get(word) {
+                        if seen.insert(name) {
+                            candidates.entry(name).or_default().push(index);
+                        }
+                    }
+                }
+            }
+        }
+        sources.push(Some(source));
+    }
+    let mut definers: HashMap<String, PathBuf> = HashMap::new();
+    for name in &names {
+        let mut all: Vec<usize> = candidates.get(name.as_str()).cloned().unwrap_or_default();
+        if all.len() > 1 {
+            let wanted_one = [name.clone()];
+            all.retain(|index| {
+                sources[*index]
+                    .as_deref()
+                    .is_some_and(|source| source_might_define_requested_symbol(source, &wanted_one))
+            });
+        }
+        all.extend(matches_any.iter().copied());
+        if let [only] = all.as_slice() {
+            definers.insert(name.clone(), siblings[*only].clone());
+        }
+    }
+    let definers = Rc::new(definers);
+    PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow_mut().insert(module_path.to_path_buf(), Rc::clone(&definers)));
+    Some(definers)
+}
+
 fn module_namespace_marker_name(importer: &str, local: &str, source_owner: &str) -> String {
     format!(
         "{FLATTEN_MODULE_NAMESPACE_MARKER_PREFIX}{}:{importer}{}:{local}{}:{source_owner}",
@@ -772,6 +932,7 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
     let owner_marker_name = format!("{FLATTEN_GLOBAL_OWNER_MARKER_PREFIX}{}", owner_path.to_string_lossy());
     let mut items = Vec::new();
     let mut next_global_already_tagged = false;
+    let bare_export_definers = package_bare_export_definers(module_path, &module.items);
     for mut item in module.items {
         tag_node_function_owners(&mut item, &owner_name);
         if let Node::Const(marker) = &item {
@@ -811,6 +972,8 @@ fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
                         attributes: export_use.attributes,
                     };
                     append_flattened_import_binding_markers(&mut items, &reexport_as_use, module_path, &owner_name);
+                } else if let Some(definers) = &bare_export_definers {
+                    append_package_bare_export_binding_markers(&mut items, &export_use, definers, &owner_name);
                 }
                 next_global_already_tagged = false;
             }
@@ -2823,6 +2986,7 @@ thread_local! {
 /// served stale.
 pub fn clear_module_source_text_cache() {
     MODULE_SOURCE_TEXT_CACHE.with(|c| c.borrow_mut().clear());
+    PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow_mut().clear());
 }
 
 /// Read `path` (already canonicalized by the caller) once per process,

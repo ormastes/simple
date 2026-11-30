@@ -2,6 +2,14 @@
 # Extracted from main_lazy.spl
 # Handles: simple_read, simple_check, simple_symbols, simple_status,
 #          simple_edit, simple_multi_edit, simple_run, simple_api
+#
+# MCP fields (path, paths, directory, args, module, query) are client-
+# controlled: children are spawned with a literal argv via process_run_bounded,
+# never a shell string; `find`/`head`/`xargs` pipelines are done in Simple.
+# See doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
+
+use std.nogc_async_mut.io.process_ops.{process_run_bounded}
+use std.nogc_async_mut.io.dir_ops.{dir_walk}
 
 # ============================================================================
 # simple_read — Read source file with line numbers + diagnostics
@@ -26,8 +34,7 @@ fn handle_simple_read(id: text, body: text) -> text:
     val numbered = num_parts.join("")
 
     # Run diagnostics
-    val _bin = _mcp_find_simple_binary()
-    val (check_out, check_exit) = shell_cmd("timeout 30 " + _bin + " check " + path + " 2>&1")
+    val (check_out, check_exit) = _diag_simple(["check", path], 30000)
 
     var out_parts: [text] = []
     out_parts.push("-- " + path)
@@ -52,11 +59,10 @@ fn handle_simple_check(id: text, body: text) -> text:
     if path == "":
         return make_tool_error(id, -32602, "Missing required parameter: path")
 
-    val _bin = _mcp_find_simple_binary()
-    val (check_out, check_exit) = shell_cmd("timeout 30 " + _bin + " check " + path + " 2>&1")
+    val (check_out, check_exit) = _diag_simple(["check", path], 30000)
 
     var output = ""
-    if check_exit == 124:
+    if _diag_timed_out(check_exit):
         output = "TIMEOUT: check timed out after 30s for " + path
     elif check_exit == 0:
         output = "OK: no errors in " + path
@@ -72,8 +78,7 @@ fn handle_simple_symbols(id: text, body: text) -> text:
     val path = extract_field(body, "path")
     if path == "":
         return make_tool_error(id, -32602, "Missing required parameter: path")
-    val _bin = _mcp_find_simple_binary()
-    val (out, exit_code) = shell_cmd("timeout 30 " + _bin + " run src/app/cli/query_visibility.spl symbols " + path + " --requester " + path + " 2>&1")
+    val (out, exit_code) = _diag_simple(["run", "src/app/cli/query_visibility.spl", "symbols", path, "--requester", path], 30000)
     if exit_code != 0:
         return make_tool_error(id, "Could not list symbols for: " + path)
     make_tool_result(id, out)
@@ -99,7 +104,7 @@ fn handle_simple_status(id: text, body: text) -> text:
             var scan_dir = "src/"
             if dir != "":
                 scan_dir = dir
-            val (find_out, _) = shell_cmd("timeout 10 find " + scan_dir + " -name '*.spl' -type f | sort | head -30")
+            val find_out = _diag_spl_files(scan_dir, 30).join(NL)
             file_list_str = find_out.trim()
 
     if file_list_str == "":
@@ -117,8 +122,7 @@ fn handle_simple_status(id: text, body: text) -> text:
         if fp == "" or not fp.ends_with(".spl"):
             continue
         file_count = file_count + 1
-        val _bin = _mcp_find_simple_binary()
-        val (co, ce) = shell_cmd("timeout 15 " + _bin + " check " + fp + " 2>&1")
+        val (co, ce) = _diag_simple(["check", fp], 15000)
         if ce == 0:
             out_parts.push("  " + fp + "  clean" + NL)
         else:
@@ -181,8 +185,7 @@ fn handle_simple_edit(id: text, body: text) -> text:
     file_write(path, new_content)
 
     # Check diagnostics after edit
-    val _bin = _mcp_find_simple_binary()
-    val (check_out, check_exit) = shell_cmd("timeout 30 " + _bin + " check " + path + " 2>&1")
+    val (check_out, check_exit) = _diag_simple(["check", path], 30000)
 
     # Find edit line number
     val before_lines = before.split(NL)
@@ -245,8 +248,7 @@ fn handle_simple_multi_edit(id: text, body: text) -> text:
 
     file_write(path, content)
 
-    val _bin = _mcp_find_simple_binary()
-    val (check_out, check_exit) = shell_cmd("timeout 30 " + _bin + " check " + path + " 2>&1")
+    val (check_out, check_exit) = _diag_simple(["check", path], 30000)
 
     var out_parts: [text] = []
     out_parts.push("-- multi-edit " + path + " (" + str(edit_count) + " edits applied) --" + NL)
@@ -334,19 +336,13 @@ fn handle_simple_run(id: text, body: text) -> text:
         if timeout < 1:
             timeout = 10
 
-    val _bin = _mcp_find_simple_binary()
-    var cmd = "timeout " + str(timeout) + " " + _bin + " " + path
-    if args_str != "":
-        cmd = cmd + " " + args_str
-    cmd = cmd + " 2>&1"
-
-    val (run_out, run_exit) = shell_cmd(cmd)
+    val (run_out, run_exit) = _diag_simple(_diag_run_argv(path, args_str), timeout * 1000)
 
     var out_parts: [text] = []
     out_parts.push("-- run " + path + " --" + NL)
     out_parts.push("exit_code: " + str(run_exit) + NL)
 
-    if run_exit == 124:
+    if _diag_timed_out(run_exit):
         out_parts.push("TIMEOUT: process killed after " + str(timeout) + "s" + NL)
 
     out_parts.push(NL + "-- output --" + NL)
@@ -365,15 +361,17 @@ fn handle_simple_api(id: text, body: text) -> text:
     if module_name == "" and query == "":
         return make_tool_error(id, -32602, "Provide 'module' or 'query' parameter")
 
-    var search_cmd = ""
+    var api_out = ""
     if module_name != "":
         # Search for module file and grep for fn/class/struct/export
-        search_cmd = "timeout 15 find src/ -name '*.spl' -path '*" + module_name + "*' | head -5 | xargs timeout 15 grep -n '^fn \\|^class \\|^struct \\|^enum \\|^export ' 2>/dev/null | head -50"
+        val files = _diag_api_module_files(_diag_spl_files("src/", -1), module_name, 5)
+        if files.len() > 0:
+            val (grep_out, _ge, _gc) = process_run_bounded("grep", _diag_api_grep_argv(files), 15000, 262144)
+            api_out = _diag_first_lines(grep_out, 50)
     else:
         # Search all files for query
-        search_cmd = "timeout 15 grep -rn '" + query + "' src/ --include='*.spl' 2>/dev/null | head -50"
-
-    val (api_out, _) = shell_cmd(search_cmd)
+        val (grep_out, _ge, _gc) = process_run_bounded("grep", ["-rn", "--include=*.spl", "--", query, "src/"], 15000, 262144)
+        api_out = _diag_first_lines(grep_out, 50)
 
     var out_parts: [text] = []
     out_parts.push("-- simple_api")
@@ -387,3 +385,70 @@ fn handle_simple_api(id: text, body: text) -> text:
     else:
         out_parts.push(api_out)
     make_tool_result(id, out_parts.join(""))
+
+# ============================================================================
+# argv helpers (no shell)
+# ============================================================================
+
+# Runs the simple binary; stdout+stderr concatenated (what `2>&1` did).
+fn _diag_simple(args: [text], timeout_ms: i64) -> (text, i64):
+    val (stdout, stderr, exit_code) = process_run_bounded(_mcp_find_simple_binary(), args, timeout_ms, 4194304)
+    (stdout + stderr, exit_code)
+
+# `timeout` reported 124; the bounded runner reports -1 on timeout.
+fn _diag_timed_out(exit_code: i64) -> bool:
+    exit_code == 124 or exit_code == -1
+
+# Program path then whitespace-split args (what the unquoted shell form did
+# for ordinary input), each one literal argv element.
+fn _diag_run_argv(path: text, args_str: text) -> [text]:
+    var argv: [text] = [path]
+    for w in args_str.replace("\t", " ").replace("\n", " ").split(" "):
+        if w != "":
+            argv.push(w)
+    argv
+
+# Sorted `.spl` files under dir (was `find dir -name '*.spl' -type f | sort |
+# head -N`); limit < 0 means no cap.
+fn _diag_spl_files(dir: text, limit: i64) -> [text]:
+    var files: [text] = []
+    for p in dir_walk(dir):
+        if limit >= 0 and files.len() >= limit:
+            break
+        if p.ends_with(".spl"):
+            files.push(p)
+    files
+
+# First `limit` files whose path contains module_name (was `find -path
+# '*module*' | head -5`).
+fn _diag_api_module_files(files: [text], module_name: text, limit: i64) -> [text]:
+    var picked: [text] = []
+    for p in files:
+        if picked.len() >= limit:
+            break
+        if p.contains(module_name):
+            picked.push(p)
+    picked
+
+fn _diag_api_grep_argv(files: [text]) -> [text]:
+    var argv: [text] = ["-n", "--", "^fn \|^class \|^struct \|^enum \|^export "]
+    for p in files:
+        argv.push(p)
+    argv
+
+# Keeps at most `maximum` lines, each newline-terminated (what `| head -N` did).
+fn _diag_first_lines(value: text, maximum: i64) -> text:
+    var parts: [text] = []
+    var count: i64 = 0
+    val lines = value.split("\n")
+    val last = lines.len() - 1
+    for line in lines:
+        if count >= maximum:
+            break
+        if line == "" and count == last:
+            break
+        parts.push(line + "\n")
+        count = count + 1
+    parts.join("")
+
+export _diag_run_argv, _diag_spl_files, _diag_api_module_files, _diag_api_grep_argv, _diag_first_lines, _diag_timed_out

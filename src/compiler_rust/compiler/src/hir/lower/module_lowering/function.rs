@@ -1795,6 +1795,19 @@ impl Lowerer {
                 self.value_tail_match = Some(tail as *const ast::Node as usize);
             }
         }
+        // A plain (`"""..."""`) string statement is dropped as a docstring,
+        // but as the implicit tail of a `-> text` function it IS the return
+        // value (the interpreter returns it). Dropping it left the body with no
+        // return and the JIT trapped (SIGILL) on the first call, e.g.
+        // `cuda_font_atlas_composite_ptx()`. Bug:
+        // doc/08_tracking/bug/cuda_available_reexport_ambiguity_drops_jit_2026-11-30.md
+        if declared_return_type == Some(TypeId::STRING) {
+            if let Some(tail @ ast::Node::Expression(ast::Expr::String(_) | ast::Expr::TypedString(_, _))) =
+                effective_body.statements.last()
+            {
+                self.value_tail_match = Some(tail as *const ast::Node as usize);
+            }
+        }
         let lowered_body = self.lower_block(effective_body, &mut ctx);
         self.value_tail_match = saved_value_tail_match;
         let mut body = match lowered_body {

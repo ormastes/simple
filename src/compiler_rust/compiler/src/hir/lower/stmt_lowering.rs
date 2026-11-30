@@ -1812,7 +1812,11 @@ impl Lowerer {
                         }]);
                     }
                 }
-                if matches!(expr, Expr::String(_) | Expr::TypedString(_, _)) {
+                // A docstring is dropped, unless it is the value tail of a
+                // `-> text` function (marked in `lower_function`).
+                if matches!(expr, Expr::String(_) | Expr::TypedString(_, _))
+                    && self.value_tail_match != Some(node as *const Node as usize)
+                {
                     return Ok(vec![]);
                 }
                 if let Some(stmts) = self.try_lower_host_gpu_lane_statement(expr, ctx)? {
