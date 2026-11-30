@@ -388,3 +388,28 @@ needs owner triage" header is superseded by this note.
 - **Remaining open residuals:** `src/os/kernel/arch/common/paging_walker.spl` (only `mod.spl` reference, 0 specs), `src/compiler_rust/lib/std/src/mcp/mcp_common.spl` (24-line truncated stub), `src/lib/simple.sdn` `dependencies:` (unreferenced in `src/app/info/main.spl` and `src/compiler/80.driver/project.spl`), `src/app/mcpgdb/{json_helpers.spl,backend_common.spl}` inline Content-Length framing, and the systemic orphan-extraction reporting gate.
 
 Shard `doc/08_tracking/bug/db/unwired_extractions_audit_2026-08-11.sdn` updated (`status = fixing`, `updated_at = 2026-11-29`).
+
+## Update 2026-11-30 — lane p3-z2 (`work/p3-z2-20261130`)
+
+- **Deleted `src/os/kernel/arch/common/paging_walker.spl`** (229 lines, never wired).
+  Evidence of no consumer, by SYMBOL not just path (per this doc's fail-open
+  warning): `git grep -l -E "paging_walker|PagingTraits|make_traits_riscv"` over
+  `test scripts src config tools examples` hit only the file itself,
+  `arch/common/mod.spl:11` (umbrella `use`, itself recorded UNRESOLVABLE in
+  `use_target_resolves_baseline.txt`) and census rows; a ripgrep of
+  `make_traits_(x86|arm|riscv)|PagingTraits|WalkerContext|entry_compose\(|level_index\(`
+  over `src/os` matched only `paging_walker.spl`. Same disposition as the
+  2026-10-04 `timer_math.spl` deletion (`340d8f6b9ca`).
+- `mod.spl`: dropped the `use` line, header count 11 -> 10.
+- `scripts/check/use_target_resolves_baseline.txt`: removed the 4 census-only
+  rows (3 `MEMBER_NOT_VISIBLE` at `paging_walker.spl:18`, 1 `UNRESOLVABLE` at
+  `mod.spl:11`). Neither class takes part in that gate's new/stale ratchet
+  (`check-use-target-resolves.shs` header, "WHICH CLASSES THE RATCHET ACTS ON"),
+  so the gate verdict is unaffected. Not re-run here (full-tree scan; host is
+  slow), stated rather than implied.
+- **Not done, recorded:** `src/compiler_rust/lib/std/src/mcp/mcp_common.spl`
+  is tied to `src/compiler_rust/source_inventory.lock` and a hashed
+  `raw_sffi_unsafe_baseline.tsv` row inside a whole package whose `use`s are
+  all UNRESOLVABLE; removing it means retiring that legacy package, not one
+  file. `simple.sdn dependencies:`, mcpgdb Content-Length framing and the
+  systemic orphan gate remain as listed above. Status stays `open`.
