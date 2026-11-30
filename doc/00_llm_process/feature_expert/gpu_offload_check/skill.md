@@ -643,16 +643,19 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   defaulted alias `JsBrowserResult<T, E = JsError>` read as struct `ANY`
   (`web_multi_script_engine.spl`; bind `val js_err: JsError = e`). Check every
   compare log for `[jit-fallback]` before quoting `render_ms`.
-- **`simple test` cannot exercise cuda_vulkan (open blocker).** The interpreter
-  serves part of `rt_vulkan_*` from its own `vulkan_dlopen` "bridge" device
-  (`interpreter_extern/gpu.rs`, `VK_STATE`: begin/end_compute, discard,
-  wait/destroy_fence, wait_idle, free_buffer, is_available, init) and the rest
-  from the runtime's device via `interpreter_extern/vulkan.rs` dlsym
-  (alloc_external_buffer, export_buffer_fd, create/export/destroy external
-  semaphore, submit_with_semaphores, cmd_compute_barrier, device_uuid_identity,
-  supports_external_interop). The bridge device enables no external-memory/
-  semaphore FD extensions. Making only the interop probe consult the bridge
-  would turn the probe green and then mix handles across two VkDevices. A real
-  fix puts every name the hybrid calls on ONE device (bridge gains the FD
-  interop family, or the interpreter routes the whole family to the runtime,
-  which needs `Ret::V` adapters for the readback-array names).
+- **`simple test` exercises cuda_vulkan (fixed 2026-12-01).** The interpreter
+  used to serve part of `rt_vulkan_*` from its own `vulkan_dlopen` bridge device
+  (`interpreter_extern/gpu.rs`, `VK_STATE`) and the FD-interop family from the
+  runtime's device (`interpreter_extern/vulkan.rs`), so the probe read "FD
+  interop unavailable" and handles crossed two VkDevices. Under the `vulkan`
+  feature `gpu_vulkan_runtime_device.rs::install()` (last in
+  `init_dispatch_table`) re-registers every handle-bound row onto the runtime
+  device; default builds keep the bridge. Pinned by the Rust test
+  `vulkan_registered_rows_share_the_runtime_device`. Left on the bridge:
+  `is_available`, the dependency quarantine lock/unlock, and
+  `get_renderdoc_device_pointer` (now returns 0). Interpreter budget rows:
+  `engine2d_cuda_vulkan_permille`, `web_cuda_vulkan_permille`.
+- **CUDA context refusals on this shared host are intermittent** ("CUDA context
+  creation failed before 2D render kernel load"): measured 1 of 2 web-perf runs
+  on BOTH the old and the new seed. A single `not exercised` cuda row is not a
+  regression signal; alternate old/new seeds in one window before calling one.

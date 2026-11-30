@@ -209,6 +209,7 @@ Remaining:
   `simple_gui_hosted_wm.spl` (+14/-74), `simple_web_qemu_panel.spl` (+4/-10),
   `host_services/headless_display_adapter.spl` (+1/-4).
 - `dirty_rect` (`DIRTY_REGION_MAX_RECTS` / `new_bounded`) must be re-authored.
+  **Done 2026-12-01:** re-authored in `src/os/compositor/dirty_rect.spl` — 32-rect ceiling with conservative bounding-box collapse (sticky until clear/retire-all/`reset_bounds`), `new_bounded` clips with i64 endpoints, every rect rewrite advances the checkpoint epoch. `dirty_rect_spec` 30/34 -> **34/34**; `dirty_rect_checkpoint_spec` 6/6, `host_chrome_dirty_rect_repro_spec` 1/1 (interpreter, Windows seed).
 - nvme-fw `test_fw.spl`: 6 ftl_map/cache FAILs + an index error at tip, identical
   with and without the band restore — unaudited, possibly the same clobber class.
 

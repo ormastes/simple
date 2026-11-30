@@ -1,6 +1,6 @@
 # Software GUI content frames grow RSS ~26 MB per frame under `simple run` (2026-11-30)
 
-**Status:** OPEN (P1). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
+**Status:** OPEN (P1), reduced 2026-12-01 (27.6 -> ~20 MB/frame; see below). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
 before and after the retained-GUI-engine change (lane `work/gpu-w5-guiperf-20261130`); that
 change does not touch the CPU path and the growth is the same on both trees. Not fixed here.
 
@@ -66,6 +66,50 @@ fn main():
 
 main()
 ```
+
+## Bisect (2026-12-01, seed `8bbad247f3b46666`, JIT, 152x84, 30 frames)
+
+| probe (per frame) | KB/frame |
+|---|---|
+| `UISession` + `submit_widget_draw_ir` only | 273 |
+| fresh CPU Engine2D, clear + read_pixels + shutdown | 35 |
+| one-shot frame, empty scene (no text) | 862 |
+| one-shot frame, one `label` | 26,137 |
+| one-shot frame, settings form (bug scene) | 27,579 |
+| prebuilt composition replayed on a FRESH engine per frame | 27,579 |
+| prebuilt composition replayed on ONE reused engine | 509-1,034 |
+| fresh engine + `select_font_identity(<GUI face>)` only | 3,275 |
+| same + one `draw_text` | 8,610 |
+
+So the growth is per ENGINE and comes from text: each fresh engine loads the
+1.7 MB NotoSansMono face and its parsers kept copies of it. Root cause is the
+seed JIT never freeing an array copied out of a struct field into a local that
+is then passed to a call
+(`2026-11-24_native_struct_array_field_read_leaks_copy.md`, 2026-12-01 section):
+`parse_fvar_axes` alone retained 1,468 KB per call. The interpreter retains
+none of those copies (its own growth here was not bisected).
+
+## 2026-12-01: reduced, not fixed
+
+`sfnt.spl` `parse_fvar_axes` and `sfnt_cmap.spl` `parse_cmap_format4/12` now
+pass `font.blob` as an argument instead of binding it to a local. Measured:
+`parse_fvar_axes` 1,468 -> 0 KB/call, `load_selected_font_file` 4,247 -> 140,
+`validate_selected_font_asset` 2,344 -> ~0, `validate_default_glyf_font`
+1,318 -> 1. The bug scene: **27,579 -> 19,519-21,097 KB/frame**. Pinned by
+`test/05_perf/text/sfnt_parse_rss_spec.spl` (JIT).
+
+What remains (~20 MB/frame) is still per engine: a fresh engine's
+`select_font_identity` leaves ~2.4-2.9 MB, and drawing text more. Each engine
+owns its own copy of the face and the JIT never frees an array held by a dead
+struct (same design doc, stage S2). Product impact: `compositor.spl:2743` and
+`_DesktopShell/shell_runtime_methods.spl:448` render every visible GUI-session
+window one-shot every frame, so a long-running desktop grows by this per window
+per frame. Two fixes, either closes it:
+
+1. seed S2 (free copies passed as call arguments / held by dead structs);
+2. let CPU windows use `GuiContentEngineCache` (one engine per window, measured
+   ~0.5-1 MB/frame), which reverses the cache's "CPU frames retain nothing"
+   contract from #13140 and needs a retained-vs-one-shot 0 px check on CPU.
 
 ## Not yet known
 

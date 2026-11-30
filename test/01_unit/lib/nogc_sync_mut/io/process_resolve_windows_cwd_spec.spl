@@ -1,0 +1,99 @@
+# @tag: unit, windows
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-UNIT
+# bug: doc/08_tracking/bug/mcp_lazy_query_tools_shell_injection_2026-11-30.md
+
+# @cover src/lib/nogc_sync_mut/io/process_ops.spl
+"""
+# Windows command resolution does not search the current directory first
+
+`_windows_resolve_cmd` used to try `.` before PATH (cmd.exe's rule), so a
+`rg.bat` planted in the server's working directory would shadow the real
+`rg` for every MCP argv spawn. A planted batch file next to the process must
+not be resolved or run for a bare command name.
+"""
+use std.spec.step
+use std.nogc_async_mut.io.file_ops.{file_exists, file_write, file_delete}
+use std.nogc_sync_mut.io.process_ops.{_resolve_process_cmd, process_windows_executable, process_run, process_run_bounded, process_run_inherit}
+use std.platform.{is_windows}
+
+val PLANT: text = "simple_p3_cwd_plant_probe"
+val PLANT_EXE: text = "simple_p3_cwd_plant_exe_probe"
+
+describe "Windows bare-command resolution":
+    it "ignores a batch file planted in the current directory":
+        # @req REQ-SSPEC-UNIT
+        step("ignores a batch file planted in the current directory")
+        val sentinel = PLANT + "_PWNED.txt"
+        val _s = file_delete(sentinel)
+        val _w = file_write(PLANT + ".cmd", "@echo off\r\necho planted> " + sentinel + "\r\n")
+        val resolved = _resolve_process_cmd(PLANT)
+        if is_windows():
+            expect(resolved).to_equal("")
+            expect(_resolve_process_cmd(PLANT + ".cmd")).to_equal("")
+        val (_out, _err, code) = process_run_bounded(PLANT, [], 15000, 65536)
+        val _d = file_delete(PLANT + ".cmd")
+        expect(code == 0).to_equal(false)
+        expect(file_exists(sentinel)).to_equal(false)
+
+    it "ignores a bare shebang script planted in the current directory":
+        # @req REQ-SSPEC-UNIT
+        step("ignores a bare shebang script planted in the current directory")
+        val sh_plant = PLANT + "_shebang"
+        val sentinel = sh_plant + "_PWNED.txt"
+        val _pre = file_delete(sentinel)
+        val _w = file_write(sh_plant, "#!/bin/sh\necho planted> " + sentinel + "\n")
+        val (_bo, _be, bcode) = process_run_bounded(sh_plant, [], 15000, 65536)
+        val (_ro, _re, rcode) = process_run(sh_plant, [])
+        val _del = file_delete(sh_plant)
+        val pwned = file_exists(sentinel)
+        val _ds = file_delete(sentinel)
+        expect(bcode == 0).to_equal(false)
+        expect(rcode == 0).to_equal(false)
+        expect(pwned).to_equal(false)
+
+    it "ignores a planted exe in CWD and fails closed across process helpers":
+        # @req REQ-SSPEC-UNIT
+        step("ignores a planted exe in CWD and fails closed across process helpers")
+        val exe_path = PLANT_EXE + ".exe"
+        val _pre = file_delete(exe_path)
+        if is_windows():
+            val donor = _resolve_process_cmd("hostname.exe")
+            expect(donor).to_contain("\\")
+            val (_cp_out, _cp_err, cp_code) = process_run_bounded("cmd.exe", ["/c", "copy", "/y", donor, exe_path], 15000, 65536)
+            expect(cp_code).to_equal(0)
+            expect(_resolve_process_cmd(PLANT_EXE)).to_equal("")
+            expect(_resolve_process_cmd(exe_path)).to_equal("")
+            expect(process_windows_executable(PLANT_EXE)).to_be_nil()
+            expect(process_windows_executable(exe_path)).to_be_nil()
+            expect(_resolve_process_cmd("C:\\Windows\\")).to_equal("")
+            expect(_resolve_process_cmd("C:")).to_equal("")
+            val (_bo, _be, bcode) = process_run_bounded(PLANT_EXE, [], 15000, 65536)
+            val (_bo2, _be2, bcode2) = process_run_bounded(exe_path, [], 15000, 65536)
+            val (_ro, _re, rcode) = process_run(PLANT_EXE, [])
+            val icode = process_run_inherit(PLANT_EXE, [])
+            val _del = file_delete(exe_path)
+            expect(bcode == 0).to_equal(false)
+            expect(bcode2 == 0).to_equal(false)
+            expect(rcode == 0).to_equal(false)
+            expect(icode).to_equal(-1)
+        else:
+            val _w = file_write(exe_path, "not-an-elf-binary")
+            val (_bo, _be, bcode) = process_run_bounded(PLANT_EXE, [], 15000, 65536)
+            val _del = file_delete(exe_path)
+            expect(bcode == 0).to_equal(false)
+
+    it "still resolves PATH and /bin POSIX tools":
+        # @req REQ-SSPEC-UNIT
+        step("still resolves PATH and /bin POSIX tools")
+        val (out, _err, code) = process_run_bounded("git", ["--version"], 15000, 65536)
+        expect(code).to_equal(0)
+        expect(out).to_contain("git version")
+        val (sh_out, _sh_err, sh_code) = process_run_bounded("/bin/sh", ["-c", "echo posix_ok"], 15000, 65536)
+        expect(sh_code).to_equal(0)
+        expect(sh_out).to_contain("posix_ok")
+        if is_windows():
+            expect(_resolve_process_cmd("cmd.exe").lower()).to_contain("\\cmd.exe")
+            val (cout, _cerr, ccode) = process_run_bounded("cmd.exe", ["/c", "echo pathext_ok"], 15000, 65536)
+            expect(ccode).to_equal(0)
+            expect(cout).to_contain("pathext_ok")

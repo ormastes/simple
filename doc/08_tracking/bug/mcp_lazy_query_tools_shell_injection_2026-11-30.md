@@ -133,3 +133,27 @@ verification-pending.
 - VCS tools pass `-r`/`-m` values as separate argv elements; use the attached form (`--revisions=<v>`) so a value starting with `-` can never be read as a jj flag such as `--config`.
 - `relay_execute` still has no timeout or output cap.
 - `simple_status` with a client-supplied `directory` (e.g. `/`) walks the whole tree before the 30-file cap, with no timeout.
+
+## Windows native C runtime batch-file gate (2026-12-01)
+
+- `src/runtime/platform/windows_batch_args_private.h`: when the resolved target
+  ends in `.bat`/`.cmd` (any case, trailing dots/spaces stripped), a target or
+  argument holding `&|<>^%!"` or CR/LF is refused rather than escaped —
+  `win_cmd_build_line` returns NULL and the owned bounded/async spawns fail with
+  EINVAL. Exploit confirmed before the gate: argument
+  `x" & echo PWNED > <sentinel> & rem` against a probe `.cmd` created the sentinel.
+- `rt_process_run_inherit` used `_spawnvp`, which searched the current
+  directory, tried `.bat/.cmd` itself and joined argv unquoted (review repro:
+  cwd `probe.bat` + `x&echo INJECTED` ran). `platform/windows_program_resolve_private.h`
+  `win_run_inherit` resolves over PATH+PATHEXT without the current/application
+  directory, then quotes and gates the RESOLVED program via `win_cmd_build_line`
+  + `CreateProcessW`; `process_run_inherit` also resolves Simple-side.
+- Owned bounded/async spawns resolve a bare name over PATH only (`.EXE;.COM`),
+  with no `CreateProcessW`/`SearchPathW` fallback (both search the current
+  directory). `_windows_resolve_cmd` no longer searches `.` before PATH.
+- Pinned by `src/runtime/test/rt_windows_command_line_quoting_selfcheck.c`
+  (`PASS: 105 check(s)`, llvm-mingw clang 23; real `CommandLineToArgvW`, real
+  `.cmd`/`.bat` spawns, inherit bypass) and
+  `test/01_unit/lib/nogc_sync_mut/io/process_resolve_windows_cwd_spec.spl`.
+- Residuals: a symlinked middle folder in `simple_status` `directory`; absolute
+  `directory` values are not confined (only leading `-`/NUL refused).

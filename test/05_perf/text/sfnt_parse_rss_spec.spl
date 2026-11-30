@@ -1,0 +1,61 @@
+"""Font table parsers must not retain a copy of the font per call.
+
+Every Engine2D font load parses the selected face (fvar axes, cmap format 4 /
+12). Under the seed JIT a `val blob = font.blob` local in those parsers kept
+one full copy of the 1.7 MB face per call (the JIT frees no array that is
+passed as a call argument: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md,
+stage S2), which was most of the per-frame RSS growth of one-shot CPU GUI
+frames (doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md).
+
+The interpreter never retained these copies, so the spec only discriminates
+under the JIT:
+`SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/text/sfnt_parse_rss_spec.spl`.
+"""
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use common.encoding.font_registry.{load_selected_font_file, selected_font_asset_local_path_for_identity}
+use common.encoding.sfnt.{parse_offset_table, parse_fvar_axes}
+use common.encoding.sfnt_cmap.{parse_cmap_format4, parse_cmap_format12}
+
+val _NOTO_SANS_MONO_VAR: text = "sha256=2cb2adb378a8f574213e23df697050b83c54c27df465a2015552740b2769a081;axes=wght=400,wdth=100"
+val _CALLS: i64 = 20
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn _parse_growth_kb_per_call() -> i64:
+    val path = selected_font_asset_local_path_for_identity(_NOTO_SANS_MONO_VAR)
+    val blob = load_selected_font_file(path).0
+    if blob.len() < 1000000:
+        return -1
+    var seen: i64 = 0
+    var before: i64 = 0
+    var i: i64 = 0
+    while i < _CALLS + 2:
+        if i == 2:
+            before = _rss_kb()
+        match parse_offset_table(blob):
+            Some(font):
+                seen = seen + parse_fvar_axes(font).len()
+                if parse_cmap_format4(font).is_some():
+                    seen = seen + 1
+                if parse_cmap_format12(font).is_some():
+                    seen = seen + 1
+            None: ()
+        i = i + 1
+    val per_call = (_rss_kb() - before) / _CALLS
+    print "[rss] sfnt parse: blob={blob.len()} parsed={seen} per_call_kb={per_call}"
+    if seen == 0:
+        return -1
+    per_call
+
+describe "sfnt table parsers":
+    it "retain no copy of the face per call":
+        val per_call = _parse_growth_kb_per_call()
+        expect(per_call >= 0).to_equal(true)
+        # One retained copy is ~1,668 KB; allocator noise is a few KB.
+        expect(per_call < 256).to_equal(true)

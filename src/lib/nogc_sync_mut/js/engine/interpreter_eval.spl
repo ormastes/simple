@@ -8,7 +8,7 @@ use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
-use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
+use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_FETCH}
 use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR, NATIVE_BOOLEAN_CONSTRUCTOR}
@@ -128,6 +128,11 @@ impl JsInterpreter:
                 val global_lookup = self.lookup_global_value(name)
                 if val Some(v) = global_lookup:
                     return self._nest_out(Ok(v), 2)
+                # Array/Object/Function calls dispatch by name at call sites;
+                # read as a value (`var C = Array`, `typeof Object`) each is a
+                # named function, so `x instanceof C` answers by its name.
+                if name == "Array" or name == "Object" or name == "Function":
+                    return self._nest_out(Ok(self._js_builtin_ctor(name)), 2)
                 if not self.node_compat_enabled and (name == "require" or name == "process" or name == "Buffer"):
                     return self._nest_out(Err(js_script_error("ReferenceError: {name} is not defined")), 2)
                 self.logger.warn("ReferenceError: {name} is not defined")
@@ -151,10 +156,11 @@ impl JsInterpreter:
                 if is_truthy(cond_val):
                     return self._nest_out(self.eval_expression(consequent, env), 2)
                 return self._nest_out(self.eval_expression(alternate, env), 2)
-            JsExpression.ArrowFunction(params, body):
-                # Register arrow as a function
+            JsExpression.ArrowFunction(params, body, is_arrow):
+                # Register an arrow or function expression as a function;
+                # the parser sets is_arrow only for `=>` (no `prototype`).
                 val fn_id = self.functions.len()
-                val js_fn = JsFunction(name: "__arrow__", params: params, body: body, closure_env: env, is_arrow: false)
+                val js_fn = JsFunction(name: "__arrow__", params: params, body: body, closure_env: env, is_arrow: is_arrow)
                 self.functions.push(js_fn)
                 return self._nest_out(Ok(JsValue.Function(id: fn_id)), 2)
             JsExpression.SpreadElement(argument):
@@ -165,30 +171,44 @@ impl JsInterpreter:
             JsExpression.Delete(del_expr):
                 return self._nest_out(self.eval_delete(del_expr, env), 2)
             JsExpression.InstanceOf(left, right):
-                # Simplified instanceof: checks if right is a constructor function
                 val lv = self.eval_expression(left, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val rv = self.eval_expression(right, env)?
-                # Basic: check if left is an object
-                match lv:
-                    JsValue.Object(id):
-                        return self._nest_out(Ok(JsValue.Boolean(v: true)), 2)
-                    _:
-                        return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                if not self._js_instanceof_rhs_ok(rv, right):
+                    self.thrown_value = JsValue.String(v: "TypeError: Right-hand side of 'instanceof' is not callable")
+                    self.control_thrown = true
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                return self._nest_out(Ok(JsValue.Boolean(v: self._js_instance_of(lv, rv, right))), 2)
             JsExpression.InExpr(left, right):
                 val key = self.eval_expression(left, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val obj = self.eval_expression(right, env)?
+                if self.control_thrown:
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
                 val key_str = js_to_string(key)
                 match obj:
                     JsValue.Object(id):
-                        match self.get_object_property(id, key_str):
-                            JsValue.Undefined: return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
-                            _: return self._nest_out(Ok(JsValue.Boolean(v: true)), 2)
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
                     JsValue.Array(id):
-                        match self.get_object_property(id, key_str):
-                            JsValue.Undefined: return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
-                            _: return self._nest_out(Ok(JsValue.Boolean(v: true)), 2)
+                        return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
+                    JsValue.Function(id):
+                        # Only the properties every function has. The object
+                        # store is NOT consulted: function ids alias object
+                        # ids there (js_function_property_store_aliases_object_ids_2026-12-01),
+                        # so `'q' in fn` would answer for an unrelated object.
+                        var has = (key_str == "length" or key_str == "name" or key_str == "call"
+                            or key_str == "apply" or key_str == "bind")
+                        if key_str == "prototype" and id >= 0 and id < self.functions.len():
+                            has = not self.functions[id].is_arrow
+                        return self._nest_out(Ok(JsValue.Boolean(v: has)), 2)
                     _:
-                        return self._nest_out(Ok(JsValue.Boolean(v: false)), 2)
+                        self.thrown_value = JsValue.String(v: "TypeError: Cannot use 'in' operator to search for '" + key_str + "' in " + js_to_string(obj))
+                        self.control_thrown = true
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.NewExpr(callee, args):
                 return self._nest_out(self.eval_new(callee, args, env), 2)
             JsExpression.ComputedMember(object, property):
@@ -212,6 +232,98 @@ impl JsInterpreter:
             JsExpression.ArrayPattern(elements):
                 return self._nest_out(Ok(JsValue.Undefined), 2)
 
+    # `key in obj`: an own slot (even one holding undefined), a computed
+    # property (array `length`), or a slot on the `__proto__` chain.
+    me _js_has_property(obj_id: i64, key: text) -> bool:
+        var current_id = obj_id
+        var depth = 0
+        while current_id >= 0 and depth < 64:
+            if self.object_store.find_prop_slot(current_id, key) >= 0:
+                return true
+            match self.get_object_property(current_id, key):
+                JsValue.Undefined: pass_dn
+                _: return true
+            val proto_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+            if proto_id == current_id:
+                return false
+            current_id = proto_id
+            depth = depth + 1
+        false
+
+    # `value instanceof ctor`. A class constructor is checked against the
+    # value's `__proto__` chain; Array, Object and Function are identified by
+    # name, like the rest of this interpreter. Other constructors (plain
+    # functions, Error types, Promise, RegExp, Date, Map ...) carry no
+    # prototype link in this engine, so they keep the old answer: true for
+    # any object.
+    # The right-hand side of `instanceof` must be callable, else TypeError
+    # (`x instanceof 1`, `null`, `{}`). Compromise kept for this engine's
+    # gaps: the Promise global is a host object, and a builtin name this
+    # engine leaves undefined (`Date`, `Map`, the Error family ...) still
+    # answers by name instead of throwing.
+    me _js_instanceof_rhs_ok(ctor: JsValue, ctor_expr: JsExpression) -> bool:
+        match ctor:
+            JsValue.Function(_): return true
+            JsValue.Object(id): return id >= 0 and id == self.host_promise_id
+            JsValue.Undefined:
+                match ctor_expr:
+                    JsExpression.Identifier(n):
+                        # A bare JsInterpreter (no runtime globals) leaves
+                        # the Error family, Promise and RegExp undefined too.
+                        return (n == "Date" or n == "Map" or n == "Set" or n == "WeakMap"
+                            or n == "WeakSet" or n == "Symbol" or n == "Promise"
+                            or n == "RegExp" or n.ends_with("Error"))
+                    _: return false
+            _: return false
+
+    # The `Array` / `Object` / `Function` globals as named function values
+    # (created on first read). Calls to them dispatch by name at call sites;
+    # the value serves `var C = Array`, `typeof Object` and `.constructor`.
+    me _js_builtin_ctor(name: text) -> JsValue:
+        if val Some(v) = self.lookup_global_value(name):
+            return v
+        val builtin_fn = JsValue.Function(id: self._register_native(name, -1))
+        self.define_global_value(name, builtin_fn)
+        builtin_fn
+
+    me _js_instance_of(value: JsValue, ctor: JsValue, ctor_expr: JsExpression) -> bool:
+        val ctor_fn_id = _get_fn_id(ctor)
+        val proto_id = if ctor_fn_id >= 0: self._find_class_proto(ctor_fn_id) else: -1
+        if proto_id >= 0:
+            var current_id = if _get_fn_id(value) >= 0: -1 else: _get_obj_id(value)
+            var depth = 0
+            while current_id >= 0 and depth < 64:
+                val next_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+                if next_id == proto_id:
+                    return true
+                if next_id == current_id:
+                    return false
+                current_id = next_id
+                depth = depth + 1
+            return false
+        var name = ""
+        match ctor_expr:
+            JsExpression.Identifier(n): name = n
+            _: pass_dn
+        # An alias (`var C = Array`) answers by the constructor's own name.
+        if ctor_fn_id >= 0 and ctor_fn_id < self.functions.len():
+            val fname = self.functions[ctor_fn_id].name
+            if (fname == "Array" or fname == "Function" or fname == "Object"
+                or (fname.ends_with("Error") and not name.ends_with("Error"))):
+                name = fname
+        match value:
+            JsValue.Array(_): return name == "Array" or name == "Object"
+            JsValue.Function(_): return name == "Function" or name == "Object"
+            JsValue.Object(_): return name != "Array" and name != "Function"
+            JsValue.String(s):
+                # A thrown runtime error is its message text ("TypeError: ...").
+                val colon = s.index_of(":")
+                if colon <= 0 or not name.ends_with("Error"):
+                    return false
+                val kind = s.substring(0, colon)
+                return kind == name or (name == "Error" and kind.ends_with("Error"))
+            _: return false
+
     # new operator: new Foo(args)
     me eval_new(callee: JsExpression, args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
         val callee_val = self.eval_expression(callee, env)?
@@ -233,6 +345,27 @@ impl JsInterpreter:
                     self.set_object_property(obj_id, "__proto__", JsValue.Object(id: proto_id))
                 if fn_id >= 0 and fn_id < self.functions.len():
                     val js_fn = self.functions[fn_id]
+                    # The builtin Error family (setup_globals: body-less, no
+                    # closure) gets own NON-enumerable `message` and `name`
+                    # (the spec keeps `name` on the prototype; this engine
+                    # has no Error prototype, so it is an own hidden slot).
+                    if js_fn.name == "Error" and js_fn.closure_env == -1 and js_fn.body.len() == 0:
+                        var err_name = "Error"
+                        match callee:
+                            JsExpression.Identifier(n):
+                                if n.ends_with("Error"):
+                                    err_name = n
+                            _: pass_dn
+                        var msg = ""
+                        if arg_vals.len() > 0:
+                            match arg_vals[0]:
+                                JsValue.Undefined: pass_dn
+                                _: msg = js_to_string(arg_vals[0])
+                        self.object_store.sync_prop_slots()
+                        self.object_store.append_hidden_slot(obj_id, "message", JsValue.String(v: msg))
+                        self.object_store.append_hidden_slot(obj_id, "name", JsValue.String(v: err_name))
+                        self.object_store.sync_prop_slots()
+                        return Ok(this_val)
                     val params = js_fn.params
                     val fn_env = self.env_stack.create_env(js_fn.closure_env)
                     var pi = 0
@@ -275,6 +408,8 @@ impl JsInterpreter:
         # Comma operator — evaluate left for side effects, return right
         if op == ",":
             self.eval_expression(left, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
             return self.eval_expression(right, env)
 
         # Short-circuit logical operators
@@ -401,19 +536,21 @@ impl JsInterpreter:
         if op == "!==":
             return Ok(JsValue.Boolean(v: not strict_equals(lv, rv)))
 
-        # Bitwise
+        # Bitwise and shift: 32-bit operands (ToInt32 / ToUint32), shift
+        # counts mod 32. Sign-extended int32 operands keep & | ^ in int32.
         if op == "&":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li & ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) & js_to_int32(to_number(rv))).to_f64()))
         if op == "|":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li | ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) | js_to_int32(to_number(rv))).to_f64()))
         if op == "^":
-            val li = f64_to_i64(to_number(lv))
-            val ri = f64_to_i64(to_number(rv))
-            return Ok(JsValue.Number(v: (li ^ ri).to_f64()))
+            return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) ^ js_to_int32(to_number(rv))).to_f64()))
+        if op == "<<" or op == ">>" or op == ">>>":
+            val count = js_to_uint32(to_number(rv)) & 31
+            if op == ">>>":
+                return Ok(JsValue.Number(v: (js_to_uint32(to_number(lv)) >> count).to_f64()))
+            if op == ">>":
+                return Ok(JsValue.Number(v: (js_to_int32(to_number(lv)) >> count).to_f64()))
+            return Ok(JsValue.Number(v: js_to_int32((js_to_uint32(to_number(lv)) << count).to_f64()).to_f64()))
 
         # Computed property access: obj[key]
         if op == "[]":
@@ -473,7 +610,7 @@ impl JsInterpreter:
         if op == "+":
             return Ok(JsValue.Number(v: to_number(v)))
         if op == "~":
-            val n = f64_to_i64(to_number(v))
+            val n = js_to_int32(to_number(v))
             return Ok(JsValue.Number(v: (0 - n - 1).to_f64()))
         if op == "void":
             return Ok(JsValue.Undefined)
@@ -1118,7 +1255,7 @@ impl JsInterpreter:
                     val arg = self.eval_expression(args[0], env)?
                     val arg_id = _get_obj_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
@@ -1136,7 +1273,7 @@ impl JsInterpreter:
                     val arg = self.eval_expression(args[0], env)?
                     val arg_id = _get_obj_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
@@ -1154,7 +1291,7 @@ impl JsInterpreter:
                     val arg = self.eval_expression(args[0], env)?
                     val arg_id = _get_obj_id(arg)
                     if arg_id >= 0:
-                        val obj = self.object_store.get_object(arg_id)
+                        val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
                         var ki = 0
                         while ki < obj.properties.len():
@@ -1182,7 +1319,7 @@ impl JsInterpreter:
                             val source = self.eval_expression(args[ai], env)?
                             val source_id = _get_obj_id(source)
                             if source_id >= 0:
-                                val src_obj = self.object_store.get_object(source_id)
+                                val src_obj = self.object_store.get_enumerable_object(source_id)
                                 var pi = 0
                                 while pi < src_obj.properties.len():
                                     val prop = src_obj.properties[pi]

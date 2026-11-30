@@ -1,0 +1,83 @@
+"""
+## Purpose and audience
+
+Executable specification for the `processing.producer` and `processing.numeric`
+keys of the variant config line reader (`var_config_selections`), for owners of
+the Simple Tile DSL schema migration (plan lane TL0-D).
+
+## Operator workflow
+
+Run with the repo test runner and confirm zero failed scenarios. Every scenario
+feeds config text to the real reader and asserts the returned selections.
+
+## Compatibility and limitations
+
+Pure data-in/data-out. Keys that no manifest group declares are carried in the
+selection list but never influence `var_resolve_selections`.
+
+## Verification guidance and troubleshooting
+
+A failure on the legacy scenario means the reader's treatment of the four
+existing processing profiles changed; a failure on the producer scenarios means
+the new keys are no longer carried through the reader.
+"""
+# plan: doc/03_plan/compiler/tile_dsl/simple_tile_dsl_implementation_plan_2026-11-30.md ; design: doc/05_design/compiler/simple_tile_dsl_2026-11-29.md
+# @manual_section: processing producer variant keys
+
+use std.spec.*
+use std.spec.step
+use compiler.module_resolver.var_resolution.{VarGroup, VarManifest, VarSelection, VarSources, var_config_selections, var_resolve_selections}
+
+fn sel_value(sels: [VarSelection], group: text) -> text:
+    for s in sels:
+        if s.group == group:
+            return s.value
+    ""
+
+fn legacy_config() -> text:
+    "var:\n  profile: processing_cuda_hybrid\n  profiles:\n    dev: \{ platform: auto, hw: auto, lib.crypto: default, ui.renderer: cpu \}\n    processing_cuda_hybrid: \{ platform: auto, hw: auto, processing.backend: cuda_hybrid \}\n    processing_cuda_strict: \{ platform: auto, hw: auto, processing.backend: cuda_strict \}\n    processing_vulkan_strict: \{ platform: auto, hw: auto, processing.backend: vulkan_strict \}\n    processing_vulkan_hybrid: \{ platform: auto, hw: auto, processing.backend: vulkan_hybrid \}\n"
+
+fn producer_config() -> text:
+    "var:\n  profile: tile_cutlass\n  profiles:\n    tile_cutlass: \{ platform: auto, hw: auto, processing.backend: cuda_strict, processing.producer: cutlass_aot, processing.numeric: strict_f32 \}\n    tile_native: \{ platform: auto, processing.producer: native, future.unknown.key: whatever \}\n"
+
+describe "processing producer variant keys":
+    it "returns the producer and numeric keys of the active profile":
+        # @req REQ-TILE-DSL-TL0D-001
+        # @capture(statistics): producer/numeric values retained
+        step("Read a profile carrying processing.producer and processing.numeric")
+        val sels = var_config_selections(producer_config(), "")
+        expect(sel_value(sels, "processing.producer")).to_equal("cutlass_aot")
+        expect(sel_value(sels, "processing.numeric")).to_equal("strict_f32")
+        expect(sel_value(sels, "processing.backend")).to_equal("cuda_strict")
+
+    it "carries unknown keys without disturbing known ones":
+        # @req REQ-TILE-DSL-TL0D-002
+        # @capture(statistics): known keys retained beside an unknown key
+        step("Read tile_native via a profile override")
+        val sels = var_config_selections(producer_config(), "tile_native")
+        expect(sel_value(sels, "processing.producer")).to_equal("native")
+        expect(sel_value(sels, "platform")).to_equal("auto")
+        expect(sel_value(sels, "future.unknown.key")).to_equal("whatever")
+
+    it "ignores unknown keys during selection resolution":
+        # @req REQ-TILE-DSL-TL0D-002
+        # @capture(statistics): resolved selections contain only manifest groups
+        step("Resolve with a manifest that declares only platform")
+        val manifest = VarManifest(version: 1, global_default: "default", order: ["platform"], groups: [VarGroup(name: "platform", values: ["default", "linux", "mac"], select_default: "auto")])
+        val cfg = var_config_selections(producer_config(), "tile_native")
+        val src = VarSources(cli: [], env: [], config_profile: cfg, host_platform: "linux", host_arch: "x86_64")
+        val resolved = var_resolve_selections(manifest, src)
+        expect(resolved.len()).to_equal(1)
+        expect(resolved[0].group).to_equal("platform")
+        expect(resolved[0].value).to_equal("linux")
+
+    it "resolves the legacy four-profile file identically":
+        # @req REQ-TILE-DSL-TL0D-003
+        # @capture(statistics): legacy profile backends retained
+        step("Read each legacy processing profile")
+        expect(sel_value(var_config_selections(legacy_config(), ""), "processing.backend")).to_equal("cuda_hybrid")
+        expect(sel_value(var_config_selections(legacy_config(), "processing_cuda_strict"), "processing.backend")).to_equal("cuda_strict")
+        expect(sel_value(var_config_selections(legacy_config(), "processing_vulkan_strict"), "processing.backend")).to_equal("vulkan_strict")
+        expect(sel_value(var_config_selections(legacy_config(), "processing_vulkan_hybrid"), "processing.backend")).to_equal("vulkan_hybrid")
+        expect(sel_value(var_config_selections(legacy_config(), "dev"), "lib.crypto")).to_equal("default")
+        expect(sel_value(var_config_selections(legacy_config(), ""), "processing.producer")).to_equal("")

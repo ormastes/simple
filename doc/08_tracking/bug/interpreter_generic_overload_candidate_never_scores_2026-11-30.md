@@ -1,7 +1,7 @@
 # Interpreter overload probe: a generic candidate never scores, so a mixed set runs the wrong body
 ## Registered 2026-11-30 (found while fixing the generic-fn "selects none" regression of interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27)
 
-**Status:** OPEN
+**Status:** FIXED 2026-12-01 (branch work/seed-generic-score-20261201; see "Fix" below)
 **Severity:** P3
 **Lane observed:** Windows x86_64, seeds 20261128f, 20261128g, 20261130-genfix (pre-existing; not introduced by 5a2bdb4f376)
 **Related:** interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27,
@@ -97,3 +97,139 @@ class-level type parameter is compared as a class name there as well.
 - JIT/HIR: the same calls lower without the "select none" fallback.
 - A wrong-owner class offered only to concrete class-typed overloads is still
   a type error ("selects none of the overloads").
+
+## Fix (2026-12-01, revised after the Opus review)
+
+Interpreter (`src/compiler_rust/compiler/src/interpreter_call/mod.rs`):
+
+- `overload_score_in_scope` / new `generic_position_score`: a parameter whose
+  type mentions one of the candidate's own type parameters keeps its outer
+  shape check. Only the parameter itself is not compared as a class name.
+  - bare `T` (or `T<..>`): any value, score 0
+  - `[T]`: needs an array-like value, score 4 (the array score is kept)
+  - `Option<T>`, `Dict<K, V>`, etc.: the outer name must match, score 2
+  - other shapes (`T?`, tuples, fn types): accepted, score 1, as before
+  - A matching concrete overload still wins (2 > 0). `f<T>(xs: [T])` rejects
+    `f(5)`.
+- Tie rule (new `fewer_type_params`, in `select_overload` and
+  `best_declared`): on an exact score tie, the candidate with fewer type
+  parameters wins. So `g(v)` beats `g<T>(v: T)` in both declaration orders.
+- `import_bound_candidate` used to score only the FIRST declaration the
+  binding resolved to. It now ranks the bound module's whole overload set
+  (`best_declared`), scanning the call's existing overload list with no
+  per-call allocation. `own_vs_import_bound` compares the best candidate of
+  each side.
+- Behaviour change for NON-generic sets, pinned by a test: with
+  `la.f(a: i64)` and `la.f(x)`, `use la.{f}` + `f("s")` now runs la's `f(x)`
+  (2). It used to fall through to the process-wide set and run the
+  not-imported `lb.f(s: text)` (3).
+- `own_vs_import_bound` signature compare: a type-parameter position renders
+  as `_`, so own `fn f(v)` and an imported `fn f<T>(v: T)` are the same
+  signature and the own definition keeps winning the tie.
+- `provable_class_rejection` is unchanged. A wrong-owner class offered only
+  to concrete class-typed overloads is still E1003 "selects none of the
+  overloads".
+
+Compiled lane. Correction to the root-cause note above: the "select none of
+them" error comes from MIR, not from `select_flatten_call_candidate`. It is in
+the `private_dup_overloads` resolution at
+`src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs`. A generic `T`
+parameter lowers to a registered `HirType::Any` id, not the `TypeId::ANY`
+constant.
+
+The new rule:
+1. exact match;
+2. otherwise the unique candidate whose non-matching slots are all Any
+   parameters, taken ONLY when every other same-arity candidate provably
+   rejects the call (some position pairs a concrete class argument with a
+   different concrete class parameter);
+3. otherwise unique arity, else the error, and the module demotes.
+
+So `kind(Box)` compiles to the generic body, while `f([1, 2])` with
+`f<T>([T])` beside `f<T>(T)` still errors and demotes instead of compiling
+the bare-`T` body that the interpreter would not pick.
+
+Still open:
+- The static-method note above (class-level type parameters on a
+  `Class__m` bare-name probe) is unchanged.
+- Pre-existing, also on the pre-fix seeds: an Any-typed argument relayed
+  through an untyped parameter (`fn relay(v): kind(v)` called with an
+  `Other`) gives JIT=1 against interpreter=2. The MIR exact match pairs the
+  Any argument with the generic's Any slot, while the interpreter scores the
+  runtime `Other`. Probe: scratchpad `probes/a`. Not changed here.
+
+## Evidence
+
+- Repro, release build of `9cdfe6fbadb`, interpreter lane: `box=1 other=2`.
+  Before the fix it printed `box=2 other=2`.
+- Before the MIR change, `mir::lower_to_mir` on `kind(Box)` failed with
+  `... (TypeId(14)) vs (TypeId(16)) ... select none of them`. TypeId(14) is
+  `HirType::Any` (the generic `T`) and TypeId(16) is `Struct Other`.
+- cargo, `--test-threads=1`:
+  - `interpreter_generic_fn_class_arg`: 16/16. New tests: kind(Box)=1,
+    kind(Other)=2, both declaration orders, wrong-owner `show(qc Thing)`=22
+    via `qg`, right-owner=11, own concrete beats imported generic, own
+    untyped ties imported generic and wins, arg-once.
+  - `generic_overload_compiled_lane` (new, JIT, not through demotion): 3/3.
+  - `call_arg_single_evaluation`: 8/8.
+  - `same_name_fn_binding`: 3/3.
+  - `interpreter_use_lazy_tests` (simple-driver): 24/24.
+- Seed `C:/dev/keep/seeds/simple-local-20261201-genscore.exe`, bootstrap
+  profile, 41 MB, sha256 prefix c76065c014af4e22:
+  - The repro prints `box=1 other=2` on both the interpret and jit lanes. The
+    jit lane no longer reports "select none".
+  - `main_overload_neg.spl` (wrong-owner, concrete-only): rc=1 with "selects
+    none of the overloads" on both lanes.
+  - Specs:
+    - `wrong_owner_arg_overload_spec`: 4/4 with `SIMPLE_BIN` set to the seed.
+      Without it the spec shells out to the worktree's stale `bin/simple` and
+      fails 2/4.
+    - `call_arg_single_evaluation_spec`: 16/16.
+    - `mir_extern_fn_symbols_site_spec`: 3/3.
+- p7 MIR probe (`_cw_logs/p7_mir_off.spl` in container-wire-base), 3
+  interleaved runs per seed on a host loaded by a parallel cargo build:
+  - baseline 20261130-argfast: CPU 56.8, 60.6, 59.0 s (mean 58.8 s)
+  - genscore: CPU 57.3, 61.1, 59.3 s (mean 59.2 s), +0.7%, within noise
+  - RSS is 1294 MB on both.
+  - Absolute times are above the ~34 s idle-host figure because of the load.
+    The A/B comparison is what this run shows.
+
+### Re-verification after the review fixes (commit 921cd11031c)
+
+The seed `C:/dev/keep/seeds/simple-local-20261201-genscore.exe` has been
+rebuilt; the first build is kept as `-genscore-v1`.
+
+- cargo, `--test-threads=1`:
+  - `interpreter_generic_fn_class_arg`: 21/21
+  - `generic_overload_compiled_lane`: 4/4
+  - `call_arg_single_evaluation`: 8/8
+  - `same_name_fn_binding`: 3/3
+  - `interpreter_use_lazy_tests`: 24/24
+- Specs, with `SIMPLE_BIN` set to the seed:
+  - `wrong_owner_arg_overload_spec`: 4/4
+  - `call_arg_single_evaluation_spec`: 16/16
+  - `mir_extern_fn_symbols_site_spec`: 3/3
+  - `main_overload_neg.spl` still exits 1 with "selects none of the
+    overloads" in both modes.
+- Review probes, interpreter / JIT ("demoted" = module dropped to the
+  interpreter):
+
+  | probe | genfix2 interp | genfix2 jit | genscore interp | genscore jit |
+  |---|---|---|---|---|
+  | b1 `f(5)`, `f([1,2])`, `g(5)` | 200, 200, 300 | same (demoted) | 200, 100, 300 | same (demoted) |
+  | b2 (reversed order) | 100, 100, 300 | same (demoted) | 200, 100, 300 | same (demoted) |
+  | c `f("s")`, `f(7)` | 3, 1 | same (demoted) | 2, 1 | same (demoted) |
+  | a Any-relay `kind` | 2 | 1 | 2 | 1 (pre-existing, still open) |
+
+  - b1 and b2 now agree with each other, so the result no longer depends on
+    declaration order. `f(5)` no longer runs the `[T]` body.
+  - In c, `f("s")` now runs the imported module's `f(x)` instead of
+    another module's `f(s: text)`, which was not imported.
+- Microbench, 200k import-bound calls (`probes/d`), CPU:
+  - genfix2: 2531, 2516, 2531, 2625, 2594 ms (mean 2559)
+  - genscore: 2562, 2594, 2625, 2688, 2641 ms (mean 2622, +2.5%)
+  - genscore-v1: 2906, 2891 ms (+0.3 s)
+- p7 MIR probe, CPU, interleaved:
+  - argfast: 36.0, 34.8, 41.7 s
+  - genscore: 35.3, 34.8, 41.1 s
+  - parity, RSS 1295 MB on both

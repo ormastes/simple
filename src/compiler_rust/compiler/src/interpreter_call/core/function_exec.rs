@@ -1958,24 +1958,95 @@ fn merge_aliased_mut_array_group(base: &Arc<ArrayData>, forks: &[Value]) -> Opti
     changed.then_some(merged)
 }
 
-/// True when every index expression on the place path of `expr` is built only
-/// from literals, bound names, field reads, index reads and operators, so
-/// evaluating it a second time cannot run user code.
-pub(crate) fn place_indices_side_effect_free(expr: &Expr) -> bool {
-    fn pure(expr: &Expr) -> bool {
+/// True when every index expression on the place path of `expr` can be
+/// evaluated a second time without running user code, so the argument may be
+/// read by plain evaluation after `resolve_place` already ran each index.
+///
+/// Literals, bound names and field reads never dispatch. An operator or a
+/// nested index can: `a + b` calls a user `__add__` and `o[k]` a user
+/// `__getitem__` when the operand is an `Object`. Receiver types are only known
+/// at run time, so those shapes are decided on the CURRENT values: operator
+/// operands must be builtin scalars and a nested index receiver a builtin
+/// container, read from `env` (a name or a field chain on a name). Anything
+/// else (an object, an unbound or module-level name, a call) takes the
+/// hidden-binding path, which reads every index once.
+/// Bug: doc/08_tracking/bug/seed_call_arg_operator_index_may_run_twice_2026-11-30.md
+pub(crate) fn place_indices_side_effect_free(expr: &Expr, env: &Env) -> bool {
+    fn literal(expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Integer(_) | Expr::TypedInteger(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Nil
+        )
+    }
+    fn is_scalar(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Int(_)
+                | Value::UInt { .. }
+                | Value::Float(_)
+                | Value::Float32(_)
+                | Value::Bool(_)
+                | Value::Str(_)
+                | Value::StrBytes(_)
+                | Value::Nil
+        )
+    }
+    fn is_builtin_container(value: &Value) -> bool {
+        matches!(
+            value,
+            Value::Array(_)
+                | Value::FrozenArray(_)
+                | Value::ByteArray(_)
+                | Value::FrozenByteArray(_)
+                | Value::FixedSizeArray { .. }
+                | Value::Tuple(_)
+                | Value::LabeledTuple { .. }
+                | Value::Dict(_)
+                | Value::FrozenDict(_)
+                | Value::Str(_)
+                | Value::StrBytes(_)
+        )
+    }
+    // Stored value of `name.f.g`; `None` for anything that is not a plain
+    // field chain on a bound name.
+    fn field_value(receiver: &Expr, field: &str, env: &Env) -> Option<Value> {
+        match receiver {
+            Expr::Identifier(name) => env.get(name)?.aggregate_field(field),
+            Expr::FieldAccess { receiver, field: inner } => field_value(receiver, inner, env)?.aggregate_field(field),
+            _ => None,
+        }
+    }
+    // Is the current value of `expr` (a name or a field chain) of the kind `want` accepts?
+    fn value_is(expr: &Expr, env: &Env, want: fn(&Value) -> bool) -> bool {
         match expr {
-            Expr::Integer(_) | Expr::TypedInteger(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Nil => true,
-            Expr::Identifier(_) => true,
-            Expr::FieldAccess { receiver, .. } => pure(receiver),
-            Expr::Index { receiver, index } => pure(receiver) && pure(index),
-            Expr::Unary { operand, .. } => pure(operand),
-            Expr::Binary { left, right, .. } => pure(left) && pure(right),
+            Expr::Identifier(name) => env.get(name).is_some_and(want),
+            Expr::FieldAccess { receiver, field } => field_value(receiver, field, env).is_some_and(|v| want(&v)),
             _ => false,
         }
     }
+    // Operand of an operator: a builtin scalar, so no `__add__` / `__neg__` /
+    // ... overload can be selected.
+    fn scalar(expr: &Expr, env: &Env) -> bool {
+        match expr {
+            Expr::Identifier(_) | Expr::FieldAccess { .. } => value_is(expr, env, is_scalar),
+            Expr::Unary { operand, .. } => scalar(operand, env),
+            Expr::Binary { left, right, .. } => scalar(left, env) && scalar(right, env),
+            other => literal(other),
+        }
+    }
+    fn pure(expr: &Expr, env: &Env) -> bool {
+        match expr {
+            Expr::Identifier(_) => true,
+            Expr::FieldAccess { receiver, .. } => pure(receiver, env),
+            // Receiver of a nested index: a builtin container, so no `__getitem__`.
+            Expr::Index { receiver, index } => value_is(receiver, env, is_builtin_container) && pure(index, env),
+            Expr::Unary { .. } | Expr::Binary { .. } => scalar(expr, env),
+            other => literal(other),
+        }
+    }
     match expr {
-        Expr::Index { receiver, index } => pure(index) && place_indices_side_effect_free(receiver),
-        Expr::FieldAccess { receiver, .. } | Expr::ForceUnwrap(receiver) => place_indices_side_effect_free(receiver),
+        Expr::Index { receiver, index } => pure(index, env) && place_indices_side_effect_free(receiver, env),
+        Expr::FieldAccess { receiver, .. } | Expr::ForceUnwrap(receiver) => place_indices_side_effect_free(receiver, env),
         _ => true,
     }
 }
@@ -2002,7 +2073,7 @@ pub(crate) fn evaluate_argument_with_place(
     impl_methods: &ImplMethods,
 ) -> Result<(Value, Option<crate::interpreter::place::Place>), CompileError> {
     use crate::interpreter::place::{resolve_place, Projection};
-    if place_indices_side_effect_free(expr) {
+    if place_indices_side_effect_free(expr, env) {
         let place = resolve_place(expr, env, functions, classes, enums, impl_methods).unwrap_or(None);
         let value = evaluate_expr(expr, env, functions, classes, enums, impl_methods)?;
         return Ok((value, place));

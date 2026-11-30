@@ -112,3 +112,116 @@ describe "JS parser depth and division":
     it "runs 50 nested IIFEs like node":
         expect(run_js("var r = " + repeat_text("(function() { return ", 50) + "1" + repeat_text("; })()", 50) + ";")).to_equal("1")
         expect(eval_js(repeat_text("(function() { return ", 50) + "1" + repeat_text("; })()", 50))).to_equal("1")
+
+describe "JS parser close-delimiter matching":
+    it "skips comments when matching a closing delimiter":
+        expect(run_js("var r = (function(){ /* ) } */ return 3; })();")).to_equal("3")
+        expect(run_js("var r = (function(){ // ) }\n return 4; })();")).to_equal("4")
+        expect(run_js("var r = [1, /* ] */ 2].length;")).to_equal("2")
+        expect(eval_js("(function(){ /* ) } */ return 3; })()")).to_equal("3")
+
+    it "skips string and template text when matching a closing delimiter":
+        expect(run_js("var r = (function(){ return '(' + 1; })();")).to_equal("(1")
+        expect(run_js("var r = (function(){ return `)` + 2; })();")).to_equal(")2")
+        expect(eval_js("(function(){ return `)` + 2; })()")).to_equal(")2")
+
+    it "keeps comment-looking text inside literals":
+        expect(run_js(r"var r = ['a/*b*/c', " + "\"x//y\"" + r", `p/*q*/`, 'http://h', /\/\*x/.source].join('|');")).to_equal(r"a/*b*/c|x//y|p/*q*/|http://h|\/\*x")
+        expect(run_js("var r = 8 /* a */ / 2 /* ) */;")).to_equal("4")
+        expect(eval_js("8 /* a */ / 2 /* ) */")).to_equal("4")
+
+describe "JS operators like node":
+    it "evaluates bitwise and shift operators":
+        expect(run_js("var r = [5&3, 5|3, 5^3, ~5, 1<<4, -16>>2, -16>>>28, 2**3].join(',');")).to_equal("1,7,6,-6,16,-4,15,8")
+        expect(run_js("var r = [1<<31, 1<<32, -1>>>0, 2147483648|0, -5.7|0, NaN|0, 1|2&3, 1+1<<2, 1<2<<1, 5&3&&2, 5 ^ -1, ~-5, ~~3.7, 1e20|0].join(',');")).to_equal("-2147483648,1,4294967295,-2147483648,-5,0,3,8,true,2,-6,4,3,1661992960")
+        expect(eval_js("var a = 6; a = a ^ 3; [a, a >> 1, a << 2].join(',')")).to_equal("5,2,20")
+
+    it "evaluates in and instanceof":
+        expect(run_js(r"var o = {a: 1, u: undefined}; var r = ['a' in o, 'b' in o, 'u' in o, 0 in [5], 1 in [5], 'length' in [5], 'index' in {index: 2}].join(',');")).to_equal("true,false,true,true,false,true,true")
+        expect(run_js(r"class A {}; class B extends A {}; var b = new B(); var r = [b instanceof B, b instanceof A, new A() instanceof B, 1 instanceof A].join(',');")).to_equal("true,true,false,false")
+        expect(run_js(r"var r = [[] instanceof Array, ({}) instanceof Array].join(',');")).to_equal("true,false")
+        expect(eval_js(r"var o = {k: 0}; 'k' in o")).to_equal("true")
+        expect(run_js(r"var o = {k: 1}; delete o.k; var r = 'k' in o;")).to_equal("false")
+        expect(run_js(r"function F() {}; var e; try { null.x; } catch (err) { e = err; } var r = [new F() instanceof F, e instanceof TypeError, e instanceof Error, /a/ instanceof RegExp].join(',');")).to_equal("true,true,true,true")
+
+    it "evaluates the comma operator to its last operand":
+        expect(run_js("var r = (1, 2, 3);")).to_equal("3")
+
+    it "rejects unary minus before ** as a SyntaxError":
+        expect(run_js("var r = -2**2;")).to_start_with("PARSE-ERR: SyntaxError")
+        expect(run_js("var r = [(-2)**2, -(2**2)].join(',');")).to_equal("4,-4")
+        expect(run_js("var r = [2**-2, 2 ** -3].join(',');")).to_equal("0.25,0.125")
+        expect(run_js("var x = 2; var a = ++x**2; var b = x--**2; var r = [a, b, x].join(',');")).to_equal("9,9,2")
+        expect(run_js("var r = 2 ** -3 ** 2;")).to_start_with("PARSE-ERR: SyntaxError")
+        expect(run_js("var r = !2**2;")).to_start_with("PARSE-ERR: SyntaxError")
+        expect(run_js("var r = typeof 2**2;")).to_start_with("PARSE-ERR: SyntaxError")
+        expect(eval_js("-2**2")).to_start_with("ERR: SyntaxError")
+
+    it "runs a for loop with several var initializers":
+        expect(run_js("var s = 0; for (var i=0, j=10; i<3; i++, j--) { s = s + i*j; } var r = [s, i, j].join(',');")).to_equal("25,3,7")
+        expect(run_js("var s = 0; for (let i=0, j=10; i<3; i++, j--) { s = s + i*j; } var r = s;")).to_equal("25")
+
+    it "evaluates comma sequences with side effects":
+        expect(run_js("var a = 0; var b = 0; var r = (a = 1, b = a + 1, a + b);")).to_equal("3")
+        expect(run_js("function f() { return 1, 2; } var r = f();")).to_equal("2")
+        expect(eval_js("var a = 0; (a = 4, a * 2)")).to_equal("8")
+
+describe "JS parser review fixes (PR 13141)":
+    it "divides after a line comment and after a nested block-comment opener":
+        expect(run_js(r"var r = 8 // note:" + "\n" + r"/ 2 /* ) */;")).to_equal("4")
+        expect(eval_js(r"var r = 8 // note:" + "\n" + r"/ 2 /* ) */; r")).to_equal("4")
+        expect(run_js(r"var r = 8 /* a /* b */ / 2;")).to_equal("4")
+        expect(run_js(r"var r = 8 /* ( /* b */ / 2 / 1;")).to_equal("4")
+
+    it "skips comments inside template interpolations":
+        expect(run_js(r"var r = `a${ /* } */ 1 }b`;")).to_equal("a1b")
+        expect(run_js(r"var r = `a${ /* ` */ 1 }b`;")).to_equal("a1b")
+        expect(run_js(r"var r = `a${ /* ) */ 1 }b`;")).to_equal("a1b")
+        expect(run_js(r"var r = `x${ `y${ /* } */ 2 }` }`;")).to_equal("xy2")
+        expect(run_js(r"var r = `p${ 1 // } `" + "\n" + r" }q`;")).to_equal("p1q")
+        expect(eval_js(r"`a${ /* } */ 1 }b`")).to_equal("a1b")
+
+    it "caps template interpolation nesting":
+        expect(run_js("var r = " + repeat_text(r"`${", 20) + "1" + repeat_text(r"}`", 20) + ";")).to_equal("1")
+        expect(run_js("var r = " + repeat_text(r"`${", 450) + "1" + repeat_text(r"}`", 450) + ";")).to_start_with("PARSE-ERR: SyntaxError")
+
+    it "parses a C-style for header whose condition uses in":
+        expect(run_js(r"var o = {a: 1}; for (var i = 0; 'a' in o; i++) { if (i == 2) delete o.a; } var r = i;")).to_equal("3")
+        expect(run_js(r"var s = ''; for (var i = 0; i < 2; i++) s = s + (i in [7] ? 'y' : 'n'); var r = s;")).to_equal("yn")
+
+    it "throws TypeError for a non-callable instanceof right-hand side":
+        expect(run_js(r"var r = []; var cs = [123, null, undefined, {}]; for (var k = 0; k < cs.length; k++) { try { ({}) instanceof cs[k]; r.push('no'); } catch (e) { r.push('T'); } } r = r.join(',');")).to_equal("T,T,T,T")
+        expect(run_js(r"var C = Array; var r = [[] instanceof C, ({}) instanceof C].join(',');")).to_equal("true,false")
+        expect(run_js(r"var r = []; try { ({}) instanceof 123; r.push('no'); } catch (e) { r.push('T'); } try { ({}) instanceof null; r.push('no'); } catch (e) { r.push('T'); } try { ({}) instanceof undefined; r.push('no'); } catch (e) { r.push('T'); } try { ({}) instanceof {}; r.push('no'); } catch (e) { r.push('T'); } var Klass; try { ({}) instanceof Klass; r.push('no'); } catch (e) { r.push('T'); } r = r.join(',');")).to_equal("T,T,T,T,T")
+        expect(run_js(r"var r = [[].constructor === Array, ({}).constructor === Object, typeof Array].join(',');")).to_equal("true,true,function")
+        expect(run_js(r"var r = ({constructor: undefined}).constructor === undefined;")).to_equal("true")
+
+    it "throws TypeError for a primitive in right-hand side and sees function properties":
+        expect(run_js(r"var r = []; var cs = [1, null, 'abc', undefined]; for (var k = 0; k < cs.length; k++) { try { 'a' in cs[k]; r.push('no'); } catch (e) { r.push('T'); } } r = r.join(',');")).to_equal("T,T,T,T")
+        expect(run_js(r"var r = []; try { 'a' in 1; r.push('no'); } catch (e) { r.push('T'); } try { 'a' in null; r.push('no'); } catch (e) { r.push('T'); } try { 'a' in 'abc'; r.push('no'); } catch (e) { r.push('T'); } r = r.join(',');")).to_equal("T,T,T")
+        expect(run_js(r"var objs = []; for (var i = 0; i < 40; i++) objs.push({q: i}); var fs = []; for (var i = 0; i < 40; i++) fs.push(function() {}); var n = 0; for (var i = 0; i < 40; i++) { if ('q' in fs[i]) n++; } var r = n;")).to_equal("0")
+        expect(run_js(r"function fn(a, b) {} var r = ['length' in fn, 'name' in fn, 'prototype' in fn, 'call' in fn, 'apply' in fn, 'bind' in fn, 'nope' in fn].join(',');")).to_equal("true,true,true,true,true,true,false")
+
+    it "stops a comma sequence when its left operand throws":
+        expect(run_js(r"var r = 0; function f() { r = 5; } try { (null.x, f()); } catch (e) {}")).to_equal("0")
+        expect(run_js(r"var r = 0; try { (null.x, r++); } catch (e) {}")).to_equal("0")
+        expect(run_js(r"var a = []; try { (null.x, a.push(1)); } catch (e) {} var r = a.length;")).to_equal("0")
+
+    it "treats a block comment containing a newline as a line terminator":
+        expect(run_js(r"function f() { return /* c" + "\n" + r" */ 5 } var r = String(f());")).to_equal("undefined")
+        expect(run_js(r"function g() { return /* c */ 5 } var r = g();")).to_equal("5")
+
+    it "applies bitwise, shift, exponent and remainder compound assignments":
+        expect(run_js(r"var x=5; x|=2; var a=x; x=5; x&=6; var b=x; x=5; x^=3; var c=x; x=5; x<<=3; var d=x; x=-40; x>>=2; var e=x; x=-1; x>>>=28; var f=x; x=2; x**=10; var g=x; x=17; x%=5; var h=x; var r=[a,b,c,d,e,f,g,h].join(',');")).to_equal("7,4,6,40,-10,15,1024,2")
+        expect(run_js(r"var o={a:4}; o.a|=1; var arr=[3]; arr[0]<<=2; var k={n:2}; k['n']**=3; var r=[o.a,arr[0],k.n].join(',');")).to_equal("5,12,8")
+        expect(run_js(r"var p=null; p??=7; var q=0; q||=9; var s=1; s&&=4; var r=[p,q,s].join(',');")).to_equal("7,9,4")
+        expect(run_js(r"var y=1; var z = y <<= 2; var r=[z, y, 3 <= 4, 5 >= 6].join(',');")).to_equal("4,4,true,false")
+
+    it "constructs Error objects with message, name and instanceof":
+        expect(eval_js(r"var e2=new Error('x'); [typeof e2, e2.message, e2.name, e2 instanceof Error, new Error().message === '', new TypeError('t').name].join(',')")).to_equal("object,x,Error,true,true,TypeError")
+        expect(eval_js(r"var m; try { throw new Error('boom'); } catch (er) { m = er.message + ' ' + (er instanceof Error); } m")).to_equal("boom true")
+        expect(eval_js(r"var e=new Error('a'); var k=Object.keys(e).length; var j=JSON.stringify(new Error('x')); e.message='y'; [k,j,e.message,Object.values(e).length,Object.entries(e).length,e.name].join('|')")).to_equal("0|{}|y|0|0|Error")
+        expect(eval_js(r"var c=Object.assign({}, new Error('a')); var t=Object.assign({}, Object.freeze({a:1})); t.b=2; [Object.keys(c).length, c.message, t.b, t.a].join(',')")).to_equal("0,,2,1")
+
+    it "gives arrow functions no prototype property":
+        expect(run_js(r"var r = ['prototype' in (() => 1), 'prototype' in function(){}].join(',');")).to_equal("false,true")

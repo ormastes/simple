@@ -227,6 +227,7 @@ static SplArray* process_timeout_result(const char* stdout_text, const char* std
 #endif
 #include <psapi.h>
 #include "platform/windows_command_line_private.h"
+#include "platform/windows_program_resolve_private.h"
 #include "platform/spl_win_utf16_private.h"
 
 /* Peak working set (KiB) of the child reaped by the most recent
@@ -364,44 +365,6 @@ static int win_capture_drain(HANDLE pipe, struct WinCapture* capture, size_t bud
     }
 }
 
-/* The separate piped-process owner still uses its established ANSI path. */
-static char* win_filtered_environment(void) {
-    static const char hidden[] = "_SIMPLE_STACK_SET=";
-    LPCH source = GetEnvironmentStringsA();
-    if (!source) return NULL;
-
-    size_t total = 1;
-    for (const char* entry = source; *entry; entry += strlen(entry) + 1) {
-        size_t len = strlen(entry);
-        if (_strnicmp(entry, hidden, sizeof(hidden) - 1) != 0) {
-            if (total > SIZE_MAX - len - 1) {
-                FreeEnvironmentStringsA(source);
-                return NULL;
-            }
-            total += len + 1;
-        }
-    }
-    if (total < 2) total = 2;
-
-    char* filtered = (char*)malloc(total);
-    if (!filtered) {
-        FreeEnvironmentStringsA(source);
-        return NULL;
-    }
-    char* out = filtered;
-    for (const char* entry = source; *entry; entry += strlen(entry) + 1) {
-        size_t len = strlen(entry);
-        if (_strnicmp(entry, hidden, sizeof(hidden) - 1) != 0) {
-            memcpy(out, entry, len + 1);
-            out += len + 1;
-        }
-    }
-    *out++ = '\0';
-    if (out == filtered + 1) *out = '\0';
-    FreeEnvironmentStringsA(source);
-    return filtered;
-}
-
 /* Both capture modes receive UTF-8 text at the public command/argv ABI. */
 static wchar_t* win_capture_command_wide(const char* value) {
     return spl_win_utf8_to_wide(value, -1, MB_ERR_INVALID_CHARS, malloc, free, NULL);
@@ -453,7 +416,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
     const char* failure = NULL;
     const char** child_args = NULL;
     char* cmd_c = NULL;
-    char* cmdline = NULL;
+    wchar_t* wide_app = NULL;
     wchar_t* wide_command = NULL;
     wchar_t* wide_environment = NULL;
     HANDLE stdout_read = NULL;
@@ -516,12 +479,10 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
             child_args[i] = (const char*)(data ? data : (const uint8_t*)"");
         }
     }
-    cmdline = win_cmd_build_line(cmd_c, child_args, argc);
-    if (cmdline) {
-        wide_command = win_capture_command_wide(cmdline);
+    if (win_resolve_command_wide(cmd_c, child_args, argc, &wide_app, &wide_command)) {
         wide_environment = explicit_environment ? (wchar_t*)child_environment : win_capture_environment();
     }
-    if (!cmdline || !wide_command || !wide_environment) {
+    if (!wide_app || !wide_command || !wide_environment) {
         failure = "process spawn failed";
         goto finish;
     }
@@ -585,7 +546,7 @@ static SplArray* win_process_run_capture_environment_v1(const char* cmd, uint64_
             goto finish;
         }
     }
-    BOOL launched = CreateProcessW(NULL, wide_command, NULL, NULL, TRUE,
+    BOOL launched = CreateProcessW(wide_app, wide_command, NULL, NULL, TRUE,
         creation_flags | CREATE_UNICODE_ENVIRONMENT, wide_environment, NULL,
         &startup.StartupInfo, &process);
     if (!launched) {
@@ -716,8 +677,8 @@ finish:
     if (attributes_initialized) DeleteProcThreadAttributeList(attributes);
     free(attributes);
     if(!explicit_environment)free(wide_environment);
+    free(wide_app);
     free(wide_command);
-    free(cmdline);
     free(cmd_c);
     free(child_args);
     free(stdout_capture.data);
@@ -1012,12 +973,13 @@ static void win_piped_release_failed_spawn(struct WinPipedSlot* slot) {
 }
 
 /* explicit_environment: borrowed private UTF-16 block (the caller frees it), or
- * NULL for the established filtered ANSI inheritance. */
+ * NULL for the filtered UTF-16 inheritance. */
 static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const char* cmd, SplArray* args,
         const wchar_t* explicit_environment, bool split_stderr) {
     const char** child_args = NULL;
-    char* cmdline = NULL;
-    char* environment = NULL;
+    wchar_t* wide_app = NULL;
+    wchar_t* wide_command = NULL;
+    wchar_t* wide_environment = NULL;
     HANDLE stdin_read = NULL;
     HANDLE stdin_write = NULL;
     HANDLE stdin_event = NULL;
@@ -1044,9 +1006,9 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
             child_args[i] = (const char*)(data ? data : (const uint8_t*)"");
         }
     }
-    cmdline = win_cmd_build_line(cmd, child_args, argc);
-    if (!explicit_environment) environment = win_filtered_environment();
-    if (!cmdline || (!explicit_environment && !environment)) goto fail;
+    if (!win_resolve_command_wide(cmd, child_args, argc, &wide_app, &wide_command)) goto fail;
+    wide_environment = explicit_environment ? (wchar_t*)explicit_environment : win_capture_environment();
+    if (!wide_environment) goto fail;
 
     SECURITY_ATTRIBUTES security = {sizeof(security), NULL, TRUE};
     char stdin_pipe_name[128];
@@ -1114,19 +1076,17 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
         goto fail;
     }
 
-    STARTUPINFOEXA startup = {0};
+    STARTUPINFOEXW startup = {0};
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     startup.StartupInfo.hStdInput = stdin_read;
     startup.StartupInfo.hStdOutput = stdout_write;
     startup.StartupInfo.hStdError = split_stderr ? stderr_write : stdout_write;
     DWORD creation_flags =
-        CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
-    if (explicit_environment) creation_flags |= CREATE_UNICODE_ENVIRONMENT;
-    LPVOID environment_block = explicit_environment
-        ? (LPVOID)explicit_environment : (LPVOID)environment;
-    if (!CreateProcessA(
-            NULL, cmdline, NULL, NULL, TRUE, creation_flags, environment_block, NULL,
+        CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    LPVOID environment_block = (LPVOID)wide_environment;
+    if (!CreateProcessW(
+            wide_app, wide_command, NULL, NULL, TRUE, creation_flags, environment_block, NULL,
             &startup.StartupInfo, &process)) {
         goto fail;
     }
@@ -1141,8 +1101,9 @@ static int64_t win_core_rt_process_spawn_piped(struct WinPipedSlot* slot, const 
     win_close_handle(&stderr_write);
     if (attributes_initialized) DeleteProcThreadAttributeList(attributes);
     free(attributes);
-    free(environment);
-    free(cmdline);
+    if (!explicit_environment) free(wide_environment);
+    free(wide_app);
+    free(wide_command);
     free(child_args);
     AcquireSRWLockExclusive(&win_piped_lock);
     slot->stderr_read = stderr_read;
@@ -1178,8 +1139,9 @@ fail:
     win_close_handle(&job);
     if (attributes_initialized) DeleteProcThreadAttributeList(attributes);
     free(attributes);
-    free(environment);
-    free(cmdline);
+    if (!explicit_environment) free(wide_environment);
+    free(wide_app);
+    free(wide_command);
     free(child_args);
     return -1;
 }
@@ -4529,12 +4491,11 @@ static bool rt_mcp_async_std(DWORD which, HANDLE* duplicate) {
 
 static int64_t win_process_spawn_async_owned_environment_v1(const char* cmd, const char** args, int64_t arg_count, const wchar_t* environment) {
     if (!cmd || !*cmd || arg_count < 0 || (arg_count > 0 && !args)) return -1;
-    char* line = win_cmd_build_line(cmd, args, arg_count);
-    if (!line) return -1;
-    wchar_t* wide_line=win_capture_command_wide(line);
-    if(!wide_line){free(line);return -1;}
+    wchar_t* wide_app = NULL;
+    wchar_t* wide_line = NULL;
+    if (!win_resolve_command_wide(cmd, args, arg_count, &wide_app, &wide_line)) return -1;
     struct RtMcpChild* owner = (struct RtMcpChild*)calloc(1, sizeof(*owner));
-    if (!owner) { free(wide_line); free(line); return -1; }
+    if (!owner) { free(wide_app); free(wide_line); return -1; }
     HANDLE streams[3] = {NULL, NULL, NULL};
     SIZE_T attributes_size = 0;
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
@@ -4559,7 +4520,7 @@ static int64_t win_process_spawn_async_owned_environment_v1(const char* cmd, con
     startup.StartupInfo.hStdOutput = streams[1];
     startup.StartupInfo.hStdError = streams[2];
     startup.lpAttributeList = attributes;
-    BOOL started = ready && CreateProcessW(NULL, wide_line, NULL, NULL, TRUE,
+    BOOL started = ready && CreateProcessW(wide_app, wide_line, NULL, NULL, TRUE,
         CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
         (LPVOID)environment, NULL, &startup.StartupInfo, &process);
     if (attributes) {
@@ -4567,8 +4528,8 @@ static int64_t win_process_spawn_async_owned_environment_v1(const char* cmd, con
         free(attributes);
     }
     for (size_t i = 0; i < 3; i++) if (streams[i]) CloseHandle(streams[i]);
+    free(wide_app);
     free(wide_line);
-    free(line);
     if (!started) { free(owner); return -1; }
     CloseHandle(process.hThread);
     owner->pid = process.dwProcessId;
@@ -5062,6 +5023,35 @@ fail:
     return -1;
 }
 
+static wchar_t* win_pty_resolve_app_wide(const char* command) {
+    if (!command) return NULL;
+    const char* p = command;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return NULL;
+    const char* start = p;
+    size_t len = 0;
+    if (*p == '"') {
+        start = ++p;
+        while (*p && *p != '"') p++;
+        if (*p != '"' || p == start) return NULL;
+        len = (size_t)(p - start);
+    } else {
+        while (*p && *p != ' ' && *p != '\t') p++;
+        len = (size_t)(p - start);
+    }
+    if (len == 0) return NULL;
+    char* token = (char*)malloc(len + 1);
+    if (!token) return NULL;
+    memcpy(token, start, len);
+    token[len] = '\0';
+    char* program = win_resolve_program(token);
+    free(token);
+    if (!program) return NULL;
+    wchar_t* wide_app = win_resolve_widen(program);
+    free(program);
+    return wide_app;
+}
+
 static int64_t win_pty_spawn(int32_t handle, const char* command) {
     if (!command || !command[0]) return -1;
     struct WinPtySlot* slot = win_pty_acquire(handle);
@@ -5071,12 +5061,13 @@ static int64_t win_pty_spawn(int32_t handle, const char* command) {
         win_pty_release(slot);
         return -1;
     }
-    wchar_t* line = win_capture_command_wide(command);
+    wchar_t* wide_app = win_pty_resolve_app_wide(command);
+    wchar_t* line = wide_app ? win_capture_command_wide(command) : NULL;
     SIZE_T attribute_bytes = 0;
     InitializeProcThreadAttributeList(NULL, 1, 0, &attribute_bytes);
     LPPROC_THREAD_ATTRIBUTE_LIST attributes =
         attribute_bytes ? (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attribute_bytes) : NULL;
-    if (line && attributes && InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_bytes)) {
+    if (wide_app && line && attributes && InitializeProcThreadAttributeList(attributes, 1, 0, &attribute_bytes)) {
         if (UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                       slot->pseudo_console, sizeof(void*), NULL, NULL)) {
             STARTUPINFOEXW startup;
@@ -5089,7 +5080,7 @@ static int64_t win_pty_spawn(int32_t handle, const char* command) {
             startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
             startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
             startup.lpAttributeList = attributes;
-            if (CreateProcessW(NULL, line, NULL, NULL, FALSE,
+            if (CreateProcessW(wide_app, line, NULL, NULL, FALSE,
                                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
                                NULL, NULL, &startup.StartupInfo, &info)) {
                 CloseHandle(info.hThread);
@@ -5100,6 +5091,7 @@ static int64_t win_pty_spawn(int32_t handle, const char* command) {
         DeleteProcThreadAttributeList(attributes);
     }
     free(attributes);
+    free(wide_app);
     free(line);
     if (result < 0) InterlockedExchange(&slot->spawned, 0);
     win_pty_release(slot);

@@ -1162,6 +1162,51 @@ impl<'a> MirLowerer<'a> {
                 Some(candidates) => {
                     let arg_tys: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
                     let exact = candidates.iter().find(|(param_tys, _)| *param_tys == arg_tys);
+                    // No exact match: the ONE candidate whose every other slot
+                    // is an Any parameter (a generic `T` lowers to a
+                    // registered `HirType::Any`, not the `TypeId::ANY`
+                    // constant) accepts the arguments, so `kind<T>(v: T)`
+                    // beside `kind(o: Other)` takes `kind(Box(..))`. Taken
+                    // only when every OTHER same-arity candidate provably
+                    // rejects the call -- some position pairs a concrete class
+                    // argument with a different concrete class parameter -- so
+                    // the JIT can never pick a body the interpreter's scoring
+                    // would not (`f<T>(xs: [T])` beside `f<T>(v: T)` on
+                    // `f([1, 2])` falls through to the error and the module
+                    // demotes). Only the PARAMETER side is relaxed: an
+                    // Any-typed argument matches no concrete slot, so a
+                    // wrong-owner class offered to concrete class-typed
+                    // overloads remains an error.
+                    // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
+                    let registry = self.type_registry;
+                    let is_any_slot = |ty: TypeId| {
+                        ty == TypeId::ANY
+                            || matches!(registry.and_then(|r| r.get(ty)), Some(crate::hir::HirType::Any))
+                    };
+                    let is_class =
+                        |ty: TypeId| matches!(registry.and_then(|r| r.get(ty)), Some(crate::hir::HirType::Struct { .. }));
+                    let provably_rejects = |param_tys: &[TypeId]| {
+                        param_tys
+                            .iter()
+                            .zip(&arg_tys)
+                            .any(|(p, a)| p != a && is_class(*p) && is_class(*a))
+                    };
+                    let generic_fit = || {
+                        let fits = |param_tys: &[TypeId]| {
+                            param_tys.len() == arg_tys.len()
+                                && param_tys.iter().zip(&arg_tys).all(|(p, a)| p == a || is_any_slot(*p))
+                        };
+                        let mut fitting = candidates.iter().filter(|(param_tys, _)| fits(param_tys));
+                        let only = match (fitting.next(), fitting.next()) {
+                            (Some(only), None) => only,
+                            _ => return None,
+                        };
+                        candidates
+                            .iter()
+                            .filter(|(param_tys, mangled)| mangled != &only.1 && param_tys.len() == arg_tys.len())
+                            .all(|(param_tys, _)| provably_rejects(param_tys))
+                            .then_some(only)
+                    };
                     // No exact type match (args may have inferred as Any): if the
                     // arity singles out one candidate, that is still unambiguous.
                     let by_arity = || {
@@ -1173,7 +1218,7 @@ impl<'a> MirLowerer<'a> {
                             _ => None,
                         }
                     };
-                    match exact.or_else(by_arity) {
+                    match exact.or_else(generic_fit).or_else(by_arity) {
                         Some((_, mangled)) => Some(mangled.clone()),
                         None if self.extern_fn_name_set.contains(name.as_str()) => None, // bare name → extern import
                         None => {

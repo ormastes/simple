@@ -130,3 +130,49 @@ fn arguments_evaluate_in_source_order() {
     let body = "    val c = Ctr(calls: 0)\n    val xs: [i64] = [5, 6, 7]\n    val got = pair(c.calls, xs[c.next_byte() - 6])\n    got * 10 + c.calls\n";
     assert_eq!(run_wb(body), Ok(61));
 }
+
+// A user `__getitem__` or operator overload inside an argument index must run
+// once. The pure-index shortcut used to treat every `Index`/`Binary` as side
+// effect free, so `resolve_place` ran the user method and the plain argument
+// read ran it again (hits == 2). `struct` values dispatch these dunders; a
+// module-level counter is the oracle.
+// Bug: doc/08_tracking/bug/seed_call_arg_operator_index_may_run_twice_2026-11-30.md
+const DUNDER_HEAD: &str = "var hits: i64 = 0\n\nstruct Idx:\n    base: i64\n    fn __getitem__(i: i64) -> i64:\n        hits = hits + 1\n        self.base + i\n\nstruct Num:\n    v: i64\n    fn __add__(other: Num) -> i64:\n        hits = hits + 1\n        self.v + other.v\n\nfn take(a: i64) -> i64:\n    a\n\nfn push_one(mut xs: [i64]):\n    xs.push(9)\n\n";
+
+fn run_dunder(body: &str) -> Result<i32, String> {
+    run_program(&format!("{DUNDER_HEAD}fn main() -> i64:\n{body}"))
+}
+
+#[test]
+fn user_getitem_inside_an_argument_index_runs_once() {
+    // take(xs[o[1]]) -> xs[1] == 6, hits == 1.
+    let body = "    val o = Idx(base: 0)\n    val xs: [i64] = [5, 6, 7]\n    val got = take(xs[o[1]])\n    hits * 100 + got\n";
+    assert_eq!(run_dunder(body), Ok(106));
+}
+
+#[test]
+fn user_getitem_inside_a_mut_argument_index_runs_once_and_writes_back() {
+    // push_one(g[o[1]]) grows g[1], hits == 1.
+    let body = "    val o = Idx(base: 0)\n    var g: [[i64]] = [[1], [2]]\n    push_one(g[o[1]])\n    hits * 100 + g[1].len() * 10 + g[0].len()\n";
+    assert_eq!(run_dunder(body), Ok(121));
+}
+
+#[test]
+fn user_add_inside_an_argument_index_runs_once() {
+    // take(xs[a + b]) -> xs[1] == 6, hits == 1.
+    let body = "    val a = Num(v: 0)\n    val b = Num(v: 1)\n    val xs: [i64] = [5, 6, 7]\n    val got = take(xs[a + b])\n    hits * 100 + got\n";
+    assert_eq!(run_dunder(body), Ok(106));
+}
+
+#[test]
+fn user_add_inside_a_mut_argument_index_runs_once_and_writes_back() {
+    let body = "    val a = Num(v: 0)\n    val b = Num(v: 1)\n    var g: [[i64]] = [[1], [2]]\n    push_one(g[a + b])\n    hits * 100 + g[1].len() * 10 + g[0].len()\n";
+    assert_eq!(run_dunder(body), Ok(121));
+}
+
+#[test]
+fn builtin_operator_and_field_indices_still_write_back() {
+    // Scalar operands (locals and a field) keep the plain path and write back.
+    let body = "    val o = Idx(base: 1)\n    val j = 0\n    var g: [[i64]] = [[1], [2], [3]]\n    push_one(g[o.base + j])\n    push_one(g[-j + 2])\n    hits * 100 + g[1].len() * 10 + g[2].len()\n";
+    assert_eq!(run_dunder(body), Ok(22));
+}

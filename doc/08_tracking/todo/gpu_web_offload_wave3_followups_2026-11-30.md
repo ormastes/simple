@@ -183,12 +183,30 @@ File: `tools/electron-shell/html_layout_compare_app.js`.
     fds.
   - So far the refusals happen only for children of the interpreted spec
     process under `test`.
-  - The spec excuses ANY `[engine2d] backend <b> unavailable` reason, so a run
+  - The spec excuses ANY `[engine2d] backend <b> unavailable` reason (in the
+    measured run; a probe refusal must also be the lane's only FAIL), so a run
     can pass with a GPU lane not compared. It always prints `not exercised in
     this run (<reason>)` when that happens.
   - There is no Simple-side CUDA retry pattern to mirror; the vkCreateDevice
     retry lives in the Rust seed. Some failures persist for the whole
     process, so no retry was added.
+- DONE 2026-12-01 (work/gpu-w6-chromefix-20261201), review holes of #13149:
+  - Probe lanes: `compare_probe_lane_verdict` drops a GPU lane only when
+    `[engine2d] backend <b> unavailable` was printed AND every FAIL is that
+    lane's own `requested but not exercised` row. A GPU-vs-oracle mismatch or
+    a silent cpu fallback in the probe now FAILs the spec (was: lane dropped,
+    spec passed on software only).
+  - `--chrome-baseline` with 0 Chrome frames compared now FAILs unless the
+    run passes `--chrome-optional` (no caller passes it today). The spec
+    prints `[chrome-ev-anim] VERDICT <suite> chrome: <n> frame(s) compared`
+    or `... not exercised (<reason>)` for every suite.
+  - The near12 baseline reader fails on a duplicate key (was last-wins).
+  - Engine2D prints the refusal line once per (backend, reason) per process
+    (bounded at 64 keys), not every frame on a demoted lane. The web fast
+    path still recreates a demoted engine every frame on purpose, so a
+    recovered device is picked up.
+  - Still open: Electron is not installed on this aarch64 host, so the Chrome
+    half was verified only as `not exercised`.
 - OPEN: the first Vulkan dpr4 frame once differed from the oracle by 96 px.
   See `doc/08_tracking/bug/vulkan_first_frame_96px_parity_flake_2026-12-01.md`.
 - Spec:
@@ -373,3 +391,24 @@ therefore shows wrong pixels and reports a clean frame. **Bug:**
 `doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`. **Acceptance:**
 `test/05_perf/gui/gpu_offload_gui_cuda_parity_spec.spl` (in-development) is green. Then cuda
 joins the GUI perf ratchet.
+
+## 2026-12-01 — interpreter cuda_vulkan (done)
+
+- Interpreter Vulkan rows now share the runtime device (seed change in
+  `interpreter_extern/gpu_vulkan_runtime_device.rs`); `simple test` exercises
+  cuda_vulkan: 2D 13-17 permille of software, web 917-937, 0 px every frame.
+- Follow-ups from review (not blockers): cap the `download` readback allocation
+  by buffer size; update the stale ring-ownership comment in
+  `interpreter_extern/mod.rs`; the Rust routing test calls `rt_vulkan_shutdown`
+  on process-global state (may flake under parallel Vulkan tests).
+
+## 2026-12-01 — CUDA GUI glass parity (done) + finding
+
+- Fixed: theme producer gave cuda / cuda_vulkan no glass capability, so the GUI
+  window surface painted a flat fill 7764 px off while reporting device_readback.
+- Finding: the plain `cuda` lane has no device glass kernel; the glass is a CPU
+  twin over a full-frame `read_pixels`. Interpreter: about software speed
+  (915 permille). JIT: still 2.6x faster than software (379 permille) but slower
+  than vulkan (about 200) and cuda_vulkan (266, uses the Vulkan device glass).
+  Follow-up: a CUDA glass kernel (blur + saturate + rounded composite), with
+  the CPU twin `engine2d_draw_ir_glass_material_pixels` as the oracle.

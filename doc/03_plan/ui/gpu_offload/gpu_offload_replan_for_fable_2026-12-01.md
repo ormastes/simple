@@ -1,0 +1,93 @@
+# GPU offload: replan for Fable review (2026-12-01)
+
+**Status: written by Opus, NOT reviewed by Fable.** Fable credits were out from
+2026-11-30 until 2026-12-06; the owner goal asked Fable to replan. Fable: review
+this, reorder or cut, and record the verdict here.
+
+Origin: owner goal for agy session 530eb419 — "simple gui, simple web, simple 2d
+gpu offloading impl. 1. vulkan backend. 2. cuda/vulkan backend. never lower
+quality. perf faster. possible lower memory on app. startup minimum diff. test
+with chrome/simple web compare app ... event handling and animation. research
+with carbon. prepare metal offload rendering. first offload 2d, then web, then
+gui. ... modern sspec test to check perf, and feature working with simple ide."
+
+## Landed on release/1.0.0 (2026-11-30 .. 12-01)
+
+| PR | What |
+|----|------|
+| #12978 | (agy) W1 2D offload: vulkan / cuda / cuda_vulkan Engine2D |
+| #13099, #13101 | W2 web offload; compare gate requires device provenance; oracle = engine2d software |
+| #13105, #13128 | GUI content frames on Vulkan; hosted compositor follows SIMPLE_GUI_BACKEND |
+| #13114, #13123, #13132 | CUDA web on device; v14 .ui.sdn on every lane; CUDA LCD text kernel |
+| #13131 | seed: package `export f` binding fixed -> CUDA code runs under the JIT |
+| #13136 | cuda_vulkan proven under the JIT; compare app fully JIT |
+| #13140 | one retained Engine2D per GPU GUI window (36 -> 2 ms/frame, +3.2 GB -> +27 MB / 50 frames); perf SSpecs + ratchets |
+| #13149, #13162 | Chrome event/animation goldens per lane (Electron, dpr4, near12 ratchet) + review fixes |
+| #13160 | seed: interpreter serves every handle-bound rt_vulkan_* from one device -> cuda_vulkan under `simple test` |
+
+Other sessions landed Metal offload for 2D / web layout+text / GUI
+(`01250e047ff`, `2c5c7752f7b`, `4a84f8be93e`, "Carbon" lanes) and a #13149
+spec hardening (`ce5ad9e4eca`).
+
+## The honest perf picture
+
+Interpreter (`simple test`): GPU lanes beat software by 20-70x in 2D
+(cuda_vulkan 14 permille). That is not a product claim — software is
+interpreted there.
+
+JIT (the product path): on the small web compare pages (~320-800 px)
+software wins every lane (software 38-49 ms vs vulkan 64-374, cuda 69-618,
+cuda_vulkan 51-658). GUI windows beat software on every GPU lane after #13176
+(vulkan ~5x, cuda_vulkan 3.7x, cuda 2.6x). **2D JIT crossover measured
+2026-12-01** (`doc/10_metrics/ui/gpu_offload/jit_size_sweep_2026-12-01.md`):
+Vulkan wins 2.7-4x from 512x512 to 720p, ties at 1080p, loses 5.5x at 4K;
+above 1080p every lane is bound by the host-mirror copy of the readback
+(`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`), not the GPU.
+
+## Proposed order (Fable to confirm)
+
+1. **JIT size sweep** — DONE 2D 2026-12-01 (metrics doc above); web page sweep still open.
+   320x200, 1280x720, 1920x1080, 3840x2160; 2D scene + a web page; software
+   vs vulkan / cuda / cuda_vulkan; steady median+p95, first frame, RSS,
+   0 px. Phase split: record/submit, device time, readback, host copy. Find the
+   crossover or prove there is none. Doc under `doc/10_metrics/`.
+2. **Cut per-frame GPU overhead** driven by (1): suspected per-op submit +
+   fence wait, full-frame readback where a dirty rect would do, per-frame
+   pipeline/descriptor setup. Each fix: red perf spec first, 0 px kept,
+   before/after with binary identity.
+3. **Seed redeploy** with `--features vulkan,cuda` (owner decision: replaces
+   the shared `bin/simple`). Until then plain `bin/simple test` cannot run any
+   of the GPU specs.
+4. **CUDA GUI parity bug** (7764 of 12768 px wrong with a clean device label,
+   `doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`). A
+   wrong-pixel frame labelled device_readback is a correctness hole; above perf.
+5. **Software GUI window leak** (~26 MB/frame,
+   `gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md`) —
+   the "lower memory" item.
+6. **In-guest SimpleOS GUI offload** — needs a host-GPU protocol design; the
+   guest refuses GPU backends today. Board-runnable rule applies.
+7. **IDE**: decide whether "feature working with simple ide" means an IDE
+   run-test action or rendering the IDE itself on the GPU path (then: one
+   spec, 0 px vs software, a budget row). VS Code can already run the perf specs.
+8. **Seed JIT nested enum pattern miss** — remove the `# ponytail:` workaround
+   in `browser_session_runtime.spl` once fixed
+   (`seed_jit_nested_enum_pattern_miss_2026-12-01.md`).
+
+## Known flake / host facts
+
+- CUDA context creation fails intermittently on the shared GB10 inside specs
+  (measured 1 of 2 runs on both old and new seed). Specs report `not
+  exercised (<reason>)`, never pass. Alternate seeds in one window before
+  calling a regression.
+- One Vulkan first frame differed by 96 px under 96% foreign GPU load; not
+  reproduced (`vulkan_first_frame_96px_parity_flake_2026-12-01.md`).
+- Root filesystem ran out of space twice on 2026-12-01 (3.7 TB, mostly other
+  sessions); a full worktree is ~3.4 GB.
+
+## Process notes
+
+- #13099 was admin-merged before its required check finished; the check then
+  failed (stale private-import rows, fixed by #13101). Every later PR waited.
+- #13149 landed without an independent review; the post-merge Opus review
+  found real vacuous-pass holes, fixed in #13162.
+- Reviews after Opus credits ran out (2026-12-01) were done by Sonnet (#13160).

@@ -121,6 +121,8 @@ typedef SSIZE_T ssize_t;
 #include <psapi.h>
 #include "platform/windows_raw_mapping.h"
 #include "platform/spl_win_utf16_private.h"
+#include "platform/windows_command_line_private.h"
+#include "platform/windows_program_resolve_private.h"
 #endif
 
 #if defined(_MSC_VER)
@@ -11201,18 +11203,28 @@ static void rt_sha256_compress(uint32_t state[8], const uint8_t block[64]) {
 
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
     uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t s1 = rt_sha256_rotr(e, 6) ^ rt_sha256_rotr(e, 11) ^
-                      rt_sha256_rotr(e, 25);
-        uint32_t choice = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + s1 + choice + k[i] + w[i];
-        uint32_t s0 = rt_sha256_rotr(a, 2) ^ rt_sha256_rotr(a, 13) ^
-                      rt_sha256_rotr(a, 22);
-        uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = s0 + majority;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
+    /* Each round updates two words. Rotate the arguments to carry the six
+     * other words forward, leaving the original order after eight rounds. */
+#define RT_SHA256_ROUND(a, b, c, d, e, f, g, h, i) do { \
+    uint32_t s1 = rt_sha256_rotr(e, 6) ^ rt_sha256_rotr(e, 11) ^ rt_sha256_rotr(e, 25); \
+    uint32_t choice = g ^ (e & (f ^ g)); \
+    uint32_t t1 = h + s1 + choice + k[i] + w[i]; \
+    uint32_t s0 = rt_sha256_rotr(a, 2) ^ rt_sha256_rotr(a, 13) ^ rt_sha256_rotr(a, 22); \
+    uint32_t majority = (a & b) | ((a ^ b) & c); \
+    d += t1; \
+    h = t1 + s0 + majority; \
+} while (0)
+    for (int i = 0; i < 64; i += 8) {
+        RT_SHA256_ROUND(a, b, c, d, e, f, g, h, i);
+        RT_SHA256_ROUND(h, a, b, c, d, e, f, g, i + 1);
+        RT_SHA256_ROUND(g, h, a, b, c, d, e, f, i + 2);
+        RT_SHA256_ROUND(f, g, h, a, b, c, d, e, i + 3);
+        RT_SHA256_ROUND(e, f, g, h, a, b, c, d, i + 4);
+        RT_SHA256_ROUND(d, e, f, g, h, a, b, c, i + 5);
+        RT_SHA256_ROUND(c, d, e, f, g, h, a, b, i + 6);
+        RT_SHA256_ROUND(b, c, d, e, f, g, h, a, i + 7);
     }
+#undef RT_SHA256_ROUND
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
@@ -20139,21 +20151,15 @@ int64_t rt_process_run_inherit(const char* cmd, uint64_t cmd_len, SplArray* args
         argv[i] = value;
     }
 #if defined(_WIN32)
-    /* rt_process_spawn_async returns a _spawnvp process HANDLE on Windows, and
-     * rt_process_wait only knows children registered by the MCP spawner, so
-     * the wait always answered -1: a delegated `run` whose child passed was
-     * reported as a failure with no exit status (stage-2 test rows,
-     * 2026-09-26). A synchronous _spawnvp returns the child's exit code
-     * directly. */
-    const char** wargv = (const char**)rt_observed_calloc_v1((size_t)argc + 2, sizeof(char*));
-    int64_t code = -1;
-    if (wargv) {
-        wargv[0] = command;
-        for (int64_t i = 0; i < argc; i++) wargv[i + 1] = argv[i];
-        intptr_t status = _spawnvp(_P_WAIT, command, (const char* const*)wargv);
-        code = status == -1 ? -1 : (int64_t)(int32_t)status;
-        free(wargv);
-    }
+    /* rt_process_spawn_async's Windows HANDLE is unknown to rt_process_wait,
+     * so this spawn is synchronous (stage-2 test rows, 2026-09-26). It used
+     * `_spawnvp`, which searched the current directory first, tried
+     * .com/.exe/.bat/.cmd itself and joined argv UNQUOTED, so the batch gate
+     * on the unresolved name was bypassable (./probe.bat + `x&echo INJECTED`
+     * ran the injection). win_run_inherit resolves via PATH+PATHEXT without
+     * the current directory and quotes + gates the RESOLVED program
+     * (platform/windows_program_resolve_private.h). */
+    int64_t code = win_run_inherit(command, argv, argc);
 #else
     int64_t pid = rt_process_spawn_async(command, argv, argc);
     int64_t code = pid <= 0 ? -1 : rt_process_wait(pid, 0);

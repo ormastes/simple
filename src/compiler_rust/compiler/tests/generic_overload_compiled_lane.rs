@@ -1,0 +1,96 @@
+//! Compiled (HIR -> MIR) lane of a co-compiled overload set that mixes a
+//! generic candidate with a concrete class-typed one: `kind(Box)` selects the
+//! generic definition instead of failing "select none of them" (which demoted
+//! the module to the interpreter), `kind(Other)` still selects the concrete
+//! one, and a wrong-owner class offered only to concrete class-typed
+//! overloads is still a compile error.
+//! Bug: doc/08_tracking/bug/interpreter_generic_overload_candidate_never_scores_2026-11-30.md.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use simple_compiler::codegen::JitCompiler;
+use simple_compiler::{hir, mir};
+
+fn write(root: &Path, rel: &str, body: &str) {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+fn lower_hir(files: &[(&str, &str)], main: &str) -> hir::HirModule {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("src");
+    for (rel, body) in files {
+        write(&src, rel, body);
+    }
+    let main_path = src.join("main.spl");
+    fs::write(&main_path, main).unwrap();
+    simple_compiler::interpreter::clear_module_cache();
+    simple_compiler::interpreter::clear_interpreter_state();
+    let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
+        .expect("flatten");
+    hir::lower(&module).expect("hir")
+}
+
+const KLIB: &str = "pub class Other:\n    k: i64\n\npub fn kind<T>(value: T) -> i64:\n    1\n\npub fn kind(o: Other) -> i64:\n    2\n";
+
+fn lower(files: &[(&str, &str)], main: &str) -> Result<mir::MirModule, String> {
+    mir::lower_to_mir(&lower_hir(files, main)).map_err(|e| e.to_string())
+}
+
+fn run_main(mir_module: &mir::MirModule) -> i64 {
+    let mut jit = JitCompiler::new_static().expect("JIT");
+    jit.compile_module(mir_module).expect("JIT compile");
+    unsafe { jit.call_i64_void("main").expect("run") }
+}
+
+const BOX: &str = "class Box:\n    n: i64\n\n";
+
+#[test]
+fn generic_candidate_selects_an_unaccepted_class_without_select_none() {
+    // Before the fix MIR lowering failed "... select none of them" and the
+    // module dropped to the interpreter. The result is asserted on the JIT,
+    // not through demotion.
+    let mir_module = lower(
+        &[("klib.spl", KLIB)],
+        &format!("use klib.{{Other, kind}}\n\n{BOX}fn main() -> i64:\n    kind(Box(n: 1))\n"),
+    )
+    .expect("the generic candidate selects Box");
+    assert_eq!(run_main(&mir_module), 1);
+}
+
+#[test]
+fn concrete_candidate_still_selects_its_own_class() {
+    let mir_module = lower(
+        &[("klib.spl", KLIB)],
+        &format!("use klib.{{Other, kind}}\n\n{BOX}fn main() -> i64:\n    kind(Other(k: 1))\n"),
+    )
+    .expect("the concrete candidate selects Other");
+    assert_eq!(run_main(&mir_module), 2);
+}
+
+#[test]
+fn wrong_owner_class_to_concrete_only_overloads_is_still_a_compile_error() {
+    let qb = "pub class Thing:\n    n: i64\n\npub fn show(n: i64) -> i64:\n    22\n\npub fn show(t: Thing) -> i64:\n    11\n";
+    let qc = "pub class Thing:\n    n: i64\n";
+    let error = lower(
+        &[("qb.spl", qb), ("qc.spl", qc)],
+        "use qc.{Thing}\nuse qb.{show}\n\nfn main() -> i64:\n    show(Thing(n: 1))\n",
+    )
+    .expect_err("no concrete overload accepts qc's Thing");
+    assert!(error.contains("select none of them"), "{error}");
+}
+
+#[test]
+fn array_argument_compiles_like_the_interpreter_or_demotes() {
+    // `f<T>(xs: [T])` beside `f<T>(v: T)`: the interpreter runs the `[T]`
+    // body (100) for an array. The compiled lane must agree or report the
+    // call (and demote); it must never pick the bare-`T` body (200).
+    let glib = "pub fn f<T>(xs: [T]) -> i64:\n    100\n\npub fn f<T>(v: T) -> i64:\n    200\n";
+    match lower(&[("glib.spl", glib)], "use glib.{f}\n\nfn main() -> i64:\n    f([1, 2])\n") {
+        Ok(mir_module) => assert_eq!(run_main(&mir_module), 100),
+        Err(error) => assert!(error.contains("select none of them"), "{error}"),
+    }
+}

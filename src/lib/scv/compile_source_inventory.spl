@@ -76,11 +76,11 @@ pub fn compile_source_inventory_apply_and_publish_v1(
                     if not changed.valid:
                         return CompileSourceInventoryReadV1(false, changed.reason, "", nil)
                     inventory = changed.inventory!
-    val (digest, publish_reason) = compile_source_inventory_publish_reasoned_v1(
+    val (digest, publish_reason) = compile_source_inventory_publish_owned_v1(
         cache_root, inventory, cursor_head, cursor_rows,
         cursor_filesystem_digest, expected_pointer_digest,
         untracked_src_digest, untracked_test_digest,
-        untracked_membership_digest, untracked_examples_tooling_digest)
+        untracked_membership_digest, untracked_examples_tooling_digest, Some(current))
     if digest == "":
         return CompileSourceInventoryReadV1(
             false, "inventory-publication-failed:" + publish_reason, "", nil)
@@ -574,6 +574,19 @@ fn compile_source_inventory_publish_reasoned_v1(
     (`publish-generation-digest-divergence`, which no retry can clear) from an
     environment failure (`publish-lock-unavailable`, `publish-storage-*`).
     """
+    compile_source_inventory_publish_owned_v1(
+        cache_root, inventory, cursor_head, cursor_rows,
+        cursor_filesystem_digest, expected_pointer_digest,
+        untracked_src_digest, untracked_test_digest, untracked_membership_digest,
+        untracked_examples_tooling_digest, None)
+
+fn compile_source_inventory_publish_owned_v1(
+    cache_root: text, inventory: CompileSourceInventoryV1, cursor_head: text,
+    cursor_rows: i64, cursor_filesystem_digest: text, expected_pointer_digest: text,
+    untracked_src_digest: text, untracked_test_digest: text,
+    untracked_membership_digest: text, untracked_examples_tooling_digest: text,
+    prior_read: CompileSourceInventoryReadV1?
+) -> (text, text):
     if not compile_source_inventory_cache_root_valid_v1(cache_root):
         return ("", "publish-cache-root-invalid")
     val content = compile_source_inventory_encode_v1(inventory)
@@ -650,8 +663,8 @@ fn compile_source_inventory_publish_reasoned_v1(
         if current_pointer_content == pointer_content:
             return (digest, "ok")
         return ("", "publish-cursor-superseded")
-    val current = compile_source_inventory_read_at_pointer_v1(
-        cache_root, current_pointer_content)
+    val current = compile_source_inventory_publish_read_base_v1(
+        cache_root, current_pointer_content, prior_read)
     if current.valid and current.inventory!.generation > inventory.generation:
         return ("", "publish-superseded-by-newer-generation")
     if current.valid and current.inventory!.generation == inventory.generation:
@@ -691,6 +704,20 @@ fn compile_source_inventory_publish_reasoned_v1(
         cache_root, digest, COMPILE_SOURCE_INVENTORY_MAX_EXTRA_GENERATIONS_V1,
         COMPILE_SOURCE_INVENTORY_PRUNE_MIN_AGE_S_V1)
     (digest, "ok")
+
+fn compile_source_inventory_publish_read_base_v1(
+    cache_root: text, pointer_content: text, prior_read: CompileSourceInventoryReadV1?
+) -> CompileSourceInventoryReadV1:
+    # Only apply-and-publish passes a prior read. Its rows came from the same
+    # checkout and authenticated decoder. Verify the captured generation again
+    # before using those rows in the publication guard.
+    if val prior = prior_read:
+        val separator = pointer_content.index_of("\n")
+        val digest = if separator < 0: pointer_content else: pointer_content[:separator]
+        if prior.valid and prior.digest == digest and
+                compile_source_inventory_admitted_bytes_match_v1(cache_root, digest):
+            return prior
+    compile_source_inventory_read_at_pointer_v1(cache_root, pointer_content)
 
 # Half the inventory GC floor (compiler_inventory_gc_v1 uses one day).
 val COMPILE_SOURCE_INVENTORY_REUSE_TOUCH_S: i64 = 43200

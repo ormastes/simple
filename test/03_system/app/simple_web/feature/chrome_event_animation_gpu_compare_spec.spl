@@ -32,7 +32,12 @@ binary through `run`, so it is JIT-compiled.
 ## Compatibility and limitations
 - Without Electron or an X display, the Chrome half prints `not exercised`.
   It never passes as compared.
-- A GPU lane whose probe run does not exercise it also prints `not exercised`.
+- A GPU lane is dropped from the measured runs only when its probe printed
+  the Engine2D device-refusal line and that lane's `requested but not
+  exercised` rows are the probe's only FAILs; it prints `not exercised`. Any
+  other probe failure (an oracle mismatch, a silent cpu fallback) fails.
+- With a host baseline, 0 Chrome frames compared fails the app run. Each suite
+  ends with a `VERDICT <suite> chrome:` line, compared or not exercised.
 - A GPU lane whose device refuses engine creation in a measured run (Engine2D
   prints `[engine2d] backend <b> unavailable, using cpu: <reason>`) is reported
   as `not exercised in this run (<reason>)`. Any other unexercised row, and any
@@ -46,7 +51,8 @@ use std.io_runtime.{file_exists, env_get, dir_create_all}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use app.html_layout_compare.main.{
     compare_chrome_capture_failures, compare_chrome_near12_key,
-    compare_chrome_near12_ratchet_failures
+    compare_chrome_near12_ratchet_failures, compare_only_refused_lane_failures,
+    compare_probe_lane_verdict
 }
 
 val ELECTRON_SHELL_DIR = "tools/electron-shell"
@@ -101,14 +107,17 @@ fn viable_backends() -> [text]:
         val probe_dir = OUT + "/probe_" + b
         val (p_out, _p_err, p_rc) = process_run_bounded("/usr/bin/env",
             app_args("animation", b, 1, probe_dir, probe_dir + "/chrome"), 600000, 4194304)
-        if p_rc == 0 and count_lines(p_out, "backend={b} ", "exercised=true") == 4:
+        val verdict = compare_probe_lane_verdict(b, p_out, p_rc, 4)
+        if verdict == "viable":
             out.push(b)
+        elif verdict.starts_with("drop: "):
+            print "[chrome-ev-anim] lane {b}: not exercised (" + verdict.substring(6) + ")"
         else:
-            var why = "probe run rc={p_rc} did not exercise it"
             for line in p_out.split("\n"):
-                if line.contains("[engine2d] backend {b} unavailable"):
-                    why = line
-            print "[chrome-ev-anim] lane {b}: not exercised ({why})"
+                if line.contains("[html_layout_compare] FAIL ") or line.contains("VERDICT"):
+                    print line
+            print "[chrome-ev-anim] lane {b}: probe {verdict}"
+            expect(verdict).to_equal("viable")
     out
 
 fn simple_binary() -> text:
@@ -161,23 +170,6 @@ fn env_refused_lanes(out: text, backends: [text]) -> [text]:
                 print "[chrome-ev-anim] lane {b}: not exercised in this run (" + reason + ")"
     refused
 
-fn only_refused_lane_failures(out: text, refused: [text]) -> bool:
-    for line in out.split("\n"):
-        if line.contains("[html_layout_compare] FAIL "):
-            var excused = false
-            for b in refused:
-                if (line.contains("FAIL lane {b} ") and
-                    line.contains("requested but not exercised: demoted_to=") and
-                    not line.contains("cpu_fallback") and
-                    not line.contains("degraded_render") and
-                    not line.contains("completion_unknown") and
-                    not line.contains("backend_handle=0") and
-                    not line.contains("device_identity=0")):
-                    excused = true
-            if not excused:
-                return false
-    true
-
 fn run_compare_app(suite: text, backends: [text], chrome_dir: text, chrome_exercised: bool, baseline: text) -> (text, [text]):
     var args = app_args(suite, backends.join(","), DEVICE_SCALE, OUT, chrome_dir)
     if chrome_exercised:
@@ -196,7 +188,7 @@ fn run_compare_app(suite: text, backends: [text], chrome_dir: text, chrome_exerc
     # A device-refused lane is reported as not exercised, never passed: only its
     # own clean initial creation refusal ("requested but not exercised: demoted_to=")
     # is excused, and only when the device said why.
-    if refused.len() > 0 and rc == 1 and only_refused_lane_failures(out, refused):
+    if refused.len() > 0 and rc == 1 and compare_only_refused_lane_failures(out, refused):
         expect(out).to_contain("VERDICT: FAIL")
     else:
         expect(rc).to_equal(0)
@@ -219,10 +211,20 @@ fn check_suite_rows(out: text, row_tag: text, frames: i64, refused: [text], chro
                 print "[chrome-ev-anim] not exercised without a device reason: {line}"
     expect(unexcused).to_equal(0)
     expect(count_lines(out, row_tag, "exercised=true")).to_equal(frames - 4 * refused.len())
+    # Every run ends with an explicit Chrome verdict line: compared, or
+    # not exercised with its reason. Never a silent skip.
     if chrome_exercised:
         expect(count_lines(out, row_tag, "chrome=true")).to_equal(chrome_frames)
+        print "[chrome-ev-anim] VERDICT {row_tag} chrome: {chrome_frames} frame(s) compared"
         if file_exists(baseline):
             expect(out).to_contain("chrome near12 ratchet: {chrome_frames} row(s) compared")
+            print "[chrome-ev-anim] VERDICT {row_tag} chrome near12 ratchet: {chrome_frames} row(s) compared"
+        else:
+            print "[chrome-ev-anim] VERDICT {row_tag} chrome near12 ratchet: not exercised (no baseline {baseline} for this host)"
+    else:
+        val why = chrome_unavailable_reason()
+        expect(why == "").to_equal(false)
+        print "[chrome-ev-anim] VERDICT {row_tag} chrome: not exercised ({why})"
 
 fn prepare_chrome() -> (bool, text):
     # (chrome exercised, host baseline path). Captures the 7 goldens afresh
@@ -267,6 +269,29 @@ describe "Chrome vs Simple Web: event handling and animation across GPU lanes":
         step("A measured key with no row, and an unreadable row, both fail")
         expect(compare_chrome_near12_ratchet_failures(base, ["anim01_t0@software"], [5000])[0]).to_contain("no baseline row")
         expect(compare_chrome_near12_ratchet_failures("x@y 9.5\n", [], [])[0]).to_contain("unreadable")
+        step("A key listed twice fails instead of resolving last-wins")
+        val dup = compare_chrome_near12_ratchet_failures(base + "ev01_after_click@vulkan 10.00\n", [k1, k2], [8995, 7600])
+        expect(dup.len()).to_equal(1)
+        expect(dup[0]).to_contain("duplicate")
+
+    it "drops a GPU lane only when the device refused it, and fails on any other probe failure":
+        val row = "[html_layout_compare] anim t=0ms backend=vulkan exercised=true source=device_readback gpu_vs_cpu_mismatches=0"
+        step("All 4 frames exercised with rc 0: the lane is viable")
+        expect(compare_probe_lane_verdict("vulkan", "{row}\n{row}\n{row}\n{row}\nVERDICT: PASS", 0, 4)).to_equal("viable")
+        step("The device refused the lane: it is dropped and the reason is kept")
+        val refused = "[engine2d] backend vulkan unavailable, using cpu: vkCreateDevice failed\n" +
+            "[html_layout_compare] FAIL lane vulkan case=anim01_t0 requested but not exercised: demoted_to=cpu source=cpu_mirror\nVERDICT: FAIL"
+        expect(compare_probe_lane_verdict("vulkan", refused, 1, 4)).to_contain("drop: [engine2d] backend vulkan unavailable")
+        step("A GPU-vs-oracle mismatch (rc 1, no refusal line) is a failure, not a drop")
+        val mismatch = "[html_layout_compare] anim t=0ms backend=vulkan exercised=true gpu_vs_cpu_mismatches=12\n" +
+            "[html_layout_compare] FAIL parity vulkan case=anim01_t0: 12 pixel(s) differ from CPU oracle\nVERDICT: FAIL"
+        expect(compare_probe_lane_verdict("vulkan", mismatch, 1, 4)).to_start_with("fail: ")
+        step("A silent cpu fallback (not exercised, no refusal line) is a failure")
+        val silent = "[html_layout_compare] anim t=0ms backend=vulkan exercised=false source=cpu_mirror\n" +
+            "[html_layout_compare] FAIL lane vulkan case=anim01_t0 requested but not exercised: demoted_to=cpu source=cpu_mirror\nVERDICT: FAIL"
+        expect(compare_probe_lane_verdict("vulkan", silent, 1, 4)).to_start_with("fail: ")
+        step("A refusal next to an unrelated mismatch is still a failure")
+        expect(compare_probe_lane_verdict("vulkan", refused + "\n[html_layout_compare] FAIL parity vulkan case=anim01_t150: 3 pixel(s) differ from CPU oracle", 1, 4)).to_start_with("fail: ")
 
     it "animation: captures Chrome at fixed animation times and scores every lane per frame":
         val ctx = prepare_chrome()

@@ -45,7 +45,7 @@ pub fn js_parse_program_result(source: text) -> Result<[JsStatement], text>:
     if syntax_error != "":
         return Err(syntax_error)
     val ps = JsParseState(error: "")
-    val program = _js_parse_program_at(ps, 0, source)
+    val program = _js_parse_program_at(ps, 0, _js_parser_blank_comments(source))
     if ps.error != "":
         return Err(ps.error)
     Ok(program)
@@ -192,8 +192,14 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
                 _js_parser_function_expression(ps, d + 1, stmt, 0)
             )
         return JsStatement.ExprStmt(_js_parser_function_expression(ps, d + 1, stmt, 0))
-    if stmt.starts_with("return "):
-        return JsStatement.Return(value: _js_parser_expression(ps, d, stmt.slice(7, stmt.byte_len()).trim()))
+    if stmt.starts_with("return") and stmt.byte_len() > 6 and _js_is_ws_byte(stmt.byte_at(6)):
+        # Restricted production: a line terminator right after `return`
+        # ends the statement (`return\n 5` returns undefined; the rest of
+        # this `;`-less part is unreachable).
+        val k = _js_parser_skip_spaces(stmt, 6)
+        if stmt.slice(6, k).contains("\n"):
+            return JsStatement.Return(value: JsExpression.Literal(value: JsValue.Undefined))
+        return JsStatement.Return(value: _js_parser_expression(ps, d, stmt.slice(k, stmt.byte_len()).trim()))
     if stmt == "return":
         return JsStatement.Return(value: JsExpression.Literal(value: JsValue.Undefined))
     if stmt == "break":
@@ -385,21 +391,23 @@ fn _js_parser_for_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
         return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
     val header = stmt.slice(open + 1, close)
     val body = _js_parser_extract_body(ps, d + 1, stmt, close + 1)
-    val of_idx = _js_parser_find_top_level(header, " of ")
+    # A top-level `;` makes a C-style header even when a clause uses `in`
+    # (`for (var i = 0; 'a' in o; i++)`); only a `;`-free header is for-in/of.
+    val parts = _js_parser_split_top_level(header, ";")
+    val of_idx = if parts.len() >= 2: -1 else: _js_parser_find_top_level(header, " of ")
     if of_idx >= 0:
         return JsStatement.ForOf(
             binding: _js_parser_for_binding(header.slice(0, of_idx)),
             iterable: _js_parser_expression(ps, d + 1, header.slice(of_idx + 4, header.byte_len())),
             body: body
         )
-    val in_idx = _js_parser_find_top_level(header, " in ")
+    val in_idx = if parts.len() >= 2: -1 else: _js_parser_find_top_level(header, " in ")
     if in_idx >= 0:
         return JsStatement.ForIn(
             binding: _js_parser_for_binding(header.slice(0, in_idx)),
             object: _js_parser_expression(ps, d + 1, header.slice(in_idx + 4, header.byte_len())),
             body: body
         )
-    val parts = _js_parser_split_top_level(header, ";")
     # Guard against a malformed header with no `;` becoming an infinite loop
     # (default cond `true`, no update). Treat it as a plain block.
     if parts.len() < 2:
@@ -407,7 +415,10 @@ fn _js_parser_for_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
     var init_stmt = JsStatement.ExprStmt(JsExpression.Literal(value: JsValue.Undefined))
     val ip = parts[0].trim()
     if ip != "":
-        init_stmt = _js_parser_statement(ps, d + 1, ip)
+        # `var i = 0, j = 1` declares each declarator (exec_for runs a Block
+        # init in the loop's scope).
+        val inits = _js_parser_statements(ps, d + 1, ip)
+        init_stmt = if inits.len() == 1: inits[0] else: JsStatement.Block(stmts: inits)
     var cond_expr = JsExpression.Literal(value: JsValue.Boolean(v: true))
     val cp = parts[1].trim()
     if cp != "":
@@ -634,6 +645,7 @@ fn _js_parser_top_level_mask(expr: text) -> i64:
                 elif b == 37: mask = mask | 2048
                 elif b == 46: mask = mask | 16384
                 elif b == 44: mask = mask | 32768
+                elif b == 94: mask = mask | 65536
         i = i + 1
     mask
 
@@ -660,10 +672,22 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
     if elen == 0:
         return JsExpression.Literal(value: JsValue.Undefined)
     val mask = _js_parser_top_level_mask(expr)
-    if (mask & 4095) != 0:
+    # Comma operator, the lowest precedence: `(1, 2, 3)` evaluates every
+    # operand left to right and yields the last.
+    if (mask & 32768) != 0:
+        val seq = _js_parser_split_top_level(expr, ",")
+        if seq.len() > 1:
+            var left = _js_parser_expression(ps, d + 1, seq[0])
+            var si = 1
+            while si < seq.len():
+                left = JsExpression.Binary(op: ",", left: left, right: _js_parser_expression(ps, d + 1, seq[si]))
+                si = si + 1
+            return left
+    val rel_word = expr.contains("in")
+    if (mask & (4095 | 65536)) != 0 or rel_word:
         val arrow = if (mask & 72) == 72: _js_parser_find_top_level(expr, "=>") else: -1
         val assign = if (mask & 8) != 0: _js_parser_find_top_level_assignment(expr) else: -1
-        val compound = if (mask & 8) != 0 and (mask & 3968) != 0: _js_parser_find_top_level_compound_assignment(expr) else: -1
+        val compound = if (mask & 8) != 0 and (mask & (3968 | 103 | 65536)) != 0: _js_parser_find_top_level_compound_assignment(expr) else: -1
         val question = if (mask & 1) != 0: _js_parser_find_ternary_question(expr) else: -1
         val colon = if question >= 0: _js_parser_find_ternary_colon(expr, question) else: -1
         val ternary = if question >= 0 and colon > question: question else: -1
@@ -693,8 +717,9 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
             )
         if best_kind == 4:
             val lhs_expr = _js_parser_expression(ps, d + 1, expr.slice(0, compound))
-            val op_ch = expr.slice(compound, compound + 1)
-            val rhs_expr = _js_parser_expression(ps, d + 1, expr.slice(compound + 2, elen))
+            val op_len = _js_compound_op_len(expr, compound, elen)
+            val op_ch = expr.slice(compound, compound + op_len)
+            val rhs_expr = _js_parser_expression(ps, d + 1, expr.slice(compound + op_len + 1, elen))
             return JsExpression.Assignment(
                 target: lhs_expr,
                 value: JsExpression.Binary(op: op_ch, left: lhs_expr, right: rhs_expr)
@@ -716,14 +741,30 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
             val logical_and = _js_parser_split_binary(expr, ["&&"], mask)
             if logical_and.len() > 0:
                 return _js_parser_fold_left(ps, d, expr, logical_and)
+        if (mask & 2) != 0:
+            val bit_or = _js_parser_split_binary(expr, ["|"], mask)
+            if bit_or.len() > 0:
+                return _js_parser_fold_left(ps, d, expr, bit_or)
+        if (mask & 65536) != 0:
+            val bit_xor = _js_parser_split_binary(expr, ["^"], mask)
+            if bit_xor.len() > 0:
+                return _js_parser_fold_left(ps, d, expr, bit_xor)
+        if (mask & 4) != 0:
+            val bit_and = _js_parser_split_binary(expr, ["&"], mask)
+            if bit_and.len() > 0:
+                return _js_parser_fold_left(ps, d, expr, bit_and)
         if (mask & 8) != 0:
             val equality = _js_parser_split_binary(expr, ["===", "!==", "==", "!="], mask)
             if equality.len() > 0:
                 return _js_parser_fold_left(ps, d, expr, equality)
-        if (mask & 96) != 0:
-            val comparison = _js_parser_split_binary(expr, ["<=", ">=", "<", ">"], mask)
+        if (mask & 96) != 0 or rel_word:
+            val comparison = _js_parser_split_binary(expr, ["<=", ">=", "<", ">", "instanceof", "in"], mask)
             if comparison.len() > 0:
                 return _js_parser_fold_left(ps, d, expr, comparison)
+        if (mask & 96) != 0:
+            val shift = _js_parser_split_binary(expr, [">>>", "<<", ">>"], mask)
+            if shift.len() > 0:
+                return _js_parser_fold_left(ps, d, expr, shift)
         if (mask & 384) != 0:
             val additive = _js_parser_split_binary(expr, ["+", "-"], mask)
             if additive.len() > 0:
@@ -735,6 +776,7 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
         if (mask & 512) != 0:
             val exponent = _js_parser_split_binary(expr, ["**"], mask)
             if exponent.len() > 0:
+                _js_parser_check_exponent_bases(ps, expr, exponent)
                 return _js_parser_fold_right(ps, d, expr, exponent)
         if (mask & 128) != 0 and expr.starts_with("++") and elen > 2:
             return JsExpression.Unary(op: "++pre", operand: _js_parser_expression(ps, d + 1, expr.slice(2, elen)))
@@ -764,6 +806,8 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
         return JsExpression.Delete(
             del_expr: _js_parser_expression(ps, d + 1, expr.slice(7, elen))
         )
+    if first_b == 126 and elen > 1:
+        return JsExpression.Unary(op: "~", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
     if (mask & (4096 | 8192 | 16384 | 128 | 256)) == 0:
         return _js_parser_primary_at(ps, d + 1, expr, 0)
     _js_parser_postfix(ps, d + 1, expr)
@@ -815,10 +859,36 @@ fn _js_parser_fold_left(ps: JsParseState, d: i64, expr: text, splits: [JsBinaryO
     var start = 0
     for sp in splits:
         val operand = _js_parser_expression(ps, d + 1, expr.slice(start, sp.first))
-        left = if op == "": operand else: JsExpression.Binary(op: op, left: left, right: operand)
+        left = if op == "": operand else: _js_parser_binary_node(op, left, operand)
         op = sp.second
         start = sp.first + sp.second.byte_len()
-    JsExpression.Binary(op: op, left: left, right: _js_parser_expression(ps, d + 1, expr.slice(start, expr.byte_len())))
+    _js_parser_binary_node(op, left, _js_parser_expression(ps, d + 1, expr.slice(start, expr.byte_len())))
+
+# `in` and `instanceof` have their own AST nodes; every other operator is Binary.
+fn _js_parser_binary_node(op: text, left: JsExpression, right: JsExpression) -> JsExpression:
+    if op == "in":
+        return JsExpression.InExpr(left: left, right: right)
+    if op == "instanceof":
+        return JsExpression.InstanceOf(left: left, right: right)
+    JsExpression.Binary(op: op, left: left, right: right)
+
+# `-2 ** 2` is a SyntaxError: no base of `**` may be a unary expression
+# (`-`, `+`, `!`, `~`, typeof, void, delete, await). `++x ** 2` is legal.
+fn _js_parser_check_exponent_bases(ps: JsParseState, expr: text, splits: [JsBinaryOpMatch]):
+    var start = 0
+    for sp in splits:
+        val base = expr.slice(start, sp.first).trim()
+        start = sp.first + sp.second.byte_len()
+        if base == "":
+            continue
+        val b0 = base.byte_at(0)
+        val b1 = if base.byte_len() > 1: base.byte_at(1) else: 0
+        if ((b0 == 45 and b1 != 45) or (b0 == 43 and b1 != 43) or b0 == 33 or b0 == 126
+            or _js_parser_starts_with_keyword(base, "typeof") or _js_parser_starts_with_keyword(base, "void")
+            or _js_parser_starts_with_keyword(base, "delete") or _js_parser_starts_with_keyword(base, "await")):
+            if ps.error == "":
+                ps.error = "SyntaxError: unary operator used immediately before exponentiation expression"
+            return
 
 # Right-associative fold: a ** b ** c is a ** (b ** c).
 fn _js_parser_fold_right(ps: JsParseState, d: i64, expr: text, splits: [JsBinaryOpMatch]) -> JsExpression:
@@ -854,9 +924,9 @@ fn _js_parser_arrow_expression(ps: JsParseState, d: i64, expr: text, arrow: i64)
     if body_text.starts_with("{"):
         val body_end = _js_need_close(ps, _js_parser_matching_brace(body_text, 0))
         if body_end >= 0:
-            return JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, body_text.slice(1, body_end)))
-        return JsExpression.ArrowFunction(params: params, body: [])
-    JsExpression.ArrowFunction(params: params, body: [JsStatement.Return(value: _js_parser_expression(ps, d + 1, body_text))])
+            return JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, body_text.slice(1, body_end)), is_arrow: true)
+        return JsExpression.ArrowFunction(params: params, body: [], is_arrow: true)
+    JsExpression.ArrowFunction(params: params, body: [JsStatement.Return(value: _js_parser_expression(ps, d + 1, body_text))], is_arrow: true)
 
 fn _js_parser_postfix(ps: JsParseState, d: i64, expr: text) -> JsExpression:
     val n = expr.byte_len()
@@ -1059,7 +1129,7 @@ fn _js_parser_class_expression(ps: JsParseState, d: i64, expr: text, pos: i64) -
         decl_text = "class " + class_name + " " + expr.slice(pos + 5, end + 1)
     val decl = _js_parser_class_statement(ps, d + 1, decl_text)
     JsExpression.Call(
-        callee: JsExpression.ArrowFunction(params: [], body: [decl, JsStatement.Return(value: JsExpression.Identifier(name: class_name))]),
+        callee: JsExpression.ArrowFunction(params: [], body: [decl, JsStatement.Return(value: JsExpression.Identifier(name: class_name))], is_arrow: false),
         args: []
     )
 
@@ -1112,12 +1182,12 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
         pi = pi + 1
     val body_start = _js_parser_find_function_body_start(expr, pos)
     if body_start < 0:
-        return JsExpression.ArrowFunction(params: params, body: [])
+        return JsExpression.ArrowFunction(params: params, body: [], is_arrow: false)
     val body_end = _js_need_close(ps, _js_parser_matching_brace(expr, body_start))
     if body_end < 0:
-        return JsExpression.ArrowFunction(params: params, body: [])
+        return JsExpression.ArrowFunction(params: params, body: [], is_arrow: false)
     val body_text = expr.slice(body_start + 1, body_end)
-    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d, body_text))
+    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d, body_text), is_arrow: false)
 
 fn _js_parser_is_digit(ch: text) -> bool:
     ch >= "0" and ch <= "9"
@@ -1175,17 +1245,115 @@ fn _js_parser_skip_spaces(expr: text, pos: i64) -> i64:
 # Index of the `?` that opens a top-level conditional expression, or -1.
 # `??` (nullish coalescing) and `?.` (optional chaining) are NOT ternaries.
 fn _js_parser_skip_literal_end(expr: text, i: i64) -> i64:
+    _js_parser_skip_literal_end_d(expr, i, 0)
+
+# `d` counts template_end <-> matching_brace nesting (`${ `${ ... }` }`),
+# capped at JS_MAX_PARSE_DEPTH like the recursive-descent parser.
+fn _js_parser_skip_literal_end_d(expr: text, i: i64, d: i64) -> i64:
     """If expr[i] begins a template literal or regex literal, return its
     closing index; otherwise return -1."""
     val b = expr.byte_at(i)
     if b == 96:
-        val tmpl_end = _js_parser_template_end(expr, i)
+        val tmpl_end = _js_parser_template_end_d(expr, i, d + 1)
         if tmpl_end >= i:
             return tmpl_end
         return expr.byte_len() - 1
     if b == 47:
         return _js_parser_regex_literal_end(expr, i)
     -1
+
+# If expr[i] begins a `//` or `/* */` comment, return its last index (a `//`
+# comment ends before its newline; an unterminated one at the end); else -1.
+fn _js_parser_comment_end(expr: text, i: i64) -> i64:
+    val n = expr.byte_len()
+    if expr.byte_at(i) != 47 or i + 1 >= n:
+        return -1
+    val nxt = expr.byte_at(i + 1)
+    var j = i + 2
+    if nxt == 47:
+        while j < n and expr.byte_at(j) != 10:
+            j = j + 1
+        return j - 1
+    if nxt == 42:
+        while j + 1 < n and not (expr.byte_at(j) == 42 and expr.byte_at(j + 1) == 47):
+            j = j + 1
+        return if j + 1 < n: j + 1 else: n - 1
+    -1
+
+# `source` with every comment outside string, template and regex literals
+# replaced by one space, so the parser's delimiter matchers and statement
+# splitter never see comment text (`/* ) } */`). One forward pass: `last`
+# is the previous significant byte (comments and whitespace skipped), which
+# decides division vs regex (`8 // c\n/ 2` divides), and `holes` holds the
+# brace depth at each open template `${`, so comments inside interpolations
+# are blanked too (`${ /* } */ 1 }`).
+fn _js_parser_blank_comments(source: text) -> text:
+    val n = source.byte_len()
+    var out = ""
+    var seg_start = 0
+    var holes: [i64] = []
+    var depth = 0
+    var last: i64 = -1
+    var i = 0
+    while i < n:
+        val b = source.byte_at(i)
+        if b == 39 or b == 34:
+            i = _js_parser_string_end(source, i)
+            last = i
+        elif b == 96 or (b == 125 and holes.len() > 0 and holes[holes.len() - 1] == depth):
+            if b == 125:
+                holes.pop()
+            val e = _js_parser_template_chunk_end(source, i + 1)
+            if e < n and source.byte_at(e) == 36:
+                if holes.len() >= JS_MAX_PARSE_DEPTH:
+                    return source
+                holes.push(depth)
+                i = e + 1
+            else:
+                i = e
+            last = i
+        elif b == 47:
+            val c_end = _js_parser_comment_end(source, i)
+            if c_end > i:
+                # A block comment spanning a line is a line terminator for
+                # ASI (`return /*\n*/ 5` returns undefined), so keep one `\n`.
+                val sep = if source.byte_at(i + 1) == 42 and source.slice(i, c_end + 1).contains("\n"): "\n" else: " "
+                out = out + source.slice(seg_start, i) + sep
+                i = c_end
+                seg_start = c_end + 1
+            else:
+                val re_end = _js_parser_regex_end_after(source, i, last)
+                if re_end > i:
+                    i = re_end
+                last = i
+        elif not _js_is_ws_byte(b):
+            if b == 123:
+                depth = depth + 1
+            elif b == 125:
+                depth = depth - 1
+            last = i
+        i = i + 1
+    if seg_start == 0:
+        return source
+    out + source.slice(seg_start, n)
+
+# Index of the byte that ends the template text run starting at `start`
+# (just after a backtick or an interpolation's closing `}`): the closing
+# backtick, the `$` of a `${`, or `byte_len()` when unterminated.
+fn _js_parser_template_chunk_end(expr: text, start: i64) -> i64:
+    val n = expr.byte_len()
+    var i = start
+    while i < n:
+        val b = expr.byte_at(i)
+        if b == 92:
+            i = i + 2
+            continue
+        if b == 96:
+            return i
+        if b == 36 and i + 1 < n and expr.byte_at(i + 1) == 123:
+            return i
+        i = i + 1
+    n
 
 fn _js_parser_find_ternary_question(expr: text) -> i64:
     val n = expr.byte_len()
@@ -1355,9 +1523,23 @@ fn _js_parser_binary_operator_match_is_standalone(expr: text, pos: i64, op: text
     if op == "!=":
         return next_b != 61
     if op == "<":
-        return next_b != 61 and next_b != 60
+        return prev_b != 60 and next_b != 61 and next_b != 60
     if op == ">":
-        return prev_b != 61 and next_b != 61 and next_b != 62
+        return prev_b != 61 and prev_b != 62 and next_b != 61 and next_b != 62
+    if op == "<=" or op == "<<":
+        return prev_b != 60 and (op == "<=" or (next_b != 61 and next_b != 60))
+    if op == ">=":
+        return prev_b != 62
+    if op == ">>":
+        return prev_b != 62 and next_b != 61 and next_b != 62
+    if op == ">>>":
+        return prev_b != 62 and next_b != 61
+    if op == "|" or op == "&":
+        return prev_b != op.byte_at(0) and next_b != op.byte_at(0) and next_b != 61
+    if op == "^":
+        return next_b != 61
+    if op == "in" or op == "instanceof":
+        return not _js_bal_is_ident_byte(prev_b) and not _js_bal_is_ident_byte(next_b) and prev_b != 46
     if op == "+":
         return prev_b != 43 and next_b != 43 and not _js_is_scientific_exponent_sign(expr, pos)
     if op == "-":
@@ -1380,7 +1562,7 @@ fn _js_parser_binary_operator_is_unary(expr: text, pos: i64, op: text) -> bool:
             continue
         return (b == 40 or b == 91 or b == 123 or b == 44 or b == 58 or b == 61 or
                 b == 43 or b == 45 or b == 42 or b == 47 or b == 37 or b == 60 or
-                b == 62 or b == 33 or b == 38 or b == 124 or b == 63)
+                b == 62 or b == 33 or b == 38 or b == 124 or b == 63 or b == 94 or b == 126)
     true
 
 fn _js_parser_find_top_level_assignment(expr: text) -> i64:
@@ -1411,12 +1593,16 @@ fn _js_parser_find_top_level_assignment(expr: text) -> i64:
                 if (
                     prev != 61 and prev != 33 and prev != 60 and prev != 62 and
                     prev != 43 and prev != 45 and prev != 42 and prev != 47 and prev != 37 and
+                    prev != 124 and prev != 38 and prev != 94 and prev != 63 and
                     next != 61 and next != 62
                 ):
                     return i
         i = i + 1
     -1
 
+# Leftmost top-level compound assignment operator (`+=` ... `>>>=`, `**=`,
+# `&&=`, `||=`, `??=`). Returns the operator's start offset; the operator
+# text runs from there to the next `=`.
 fn _js_parser_find_top_level_compound_assignment(expr: text) -> i64:
     val n = expr.byte_len()
     var depth = 0
@@ -1439,13 +1625,36 @@ fn _js_parser_find_top_level_compound_assignment(expr: text) -> i64:
                 depth = depth + 1
             elif b == 41 or b == 93 or b == 125:
                 depth = depth - 1
-            elif depth == 0 and (b == 43 or b == 45 or b == 42 or b == 47 or b == 37):
-                val next = expr.byte_at(i + 1)
-                val after = if i + 2 < n: expr.byte_at(i + 2) else: 0
-                if next == 61 and after != 61:
+            elif depth == 0:
+                val oplen = _js_compound_op_len(expr, i, n)
+                if oplen > 0:
                     return i
+                # Skip the rest of a non-assigning operator run (`<=`, `>>`,
+                # `===`, `!==`, `=>`) so its tail is not re-read as an operator.
+                if b == 60 or b == 62 or b == 61 or b == 33:
+                    while i + 1 < n and (expr.byte_at(i + 1) == b or expr.byte_at(i + 1) == 61):
+                        i = i + 1
         i = i + 1
     -1
+
+# Length (excluding the trailing `=`) of the compound assignment operator
+# starting at `i`, or 0.
+fn _js_compound_op_len(expr: text, i: i64, n: i64) -> i64:
+    val b = expr.byte_at(i)
+    val b1 = if i + 1 < n: expr.byte_at(i + 1) else: 0
+    val b2 = if i + 2 < n: expr.byte_at(i + 2) else: 0
+    val b3 = if i + 3 < n: expr.byte_at(i + 3) else: 0
+    # Three-character operators before their one-character prefixes.
+    if b == 62 and b1 == 62 and b2 == 62 and b3 == 61:
+        return 3
+    val doubled = b == 60 or b == 62 or b == 42 or b == 38 or b == 124 or b == 63
+    if doubled and b1 == b and b2 == 61 and b3 != 61:
+        return 2
+    val single = (b == 43 or b == 45 or b == 42 or b == 47 or b == 37 or
+                  b == 124 or b == 38 or b == 94)
+    if single and b1 == 61 and b2 != 61:
+        return 1
+    0
 
 fn _js_parser_split_top_level(expr: text, sep: text) -> [text]:
     val n = expr.byte_len()
@@ -1498,7 +1707,28 @@ fn _js_parser_regex_literal_end(expr: text, pos: i64) -> i64:
         if _js_is_ws_byte(expr.byte_at(j)):
             j = j - 1
             continue
+        # Skip back over a `/* ... */` comment: `8 /* a */ / 2` divides.
+        if expr.byte_at(j) == 47 and j >= 3 and expr.byte_at(j - 1) == 42:
+            var k = j - 3
+            while k >= 0 and not (expr.byte_at(k) == 47 and expr.byte_at(k + 1) == 42):
+                k = k - 1
+            if k >= 0:
+                j = k - 1
+                continue
         break
+    _js_parser_regex_end_after(expr, pos, j)
+
+# `_js_parser_regex_literal_end` with the previous significant byte already
+# known: `j` is its index (-1 at the start of input). Forward scanners that
+# track `j` themselves (`_js_parser_blank_comments`) use this directly, so a
+# `//` line comment before the `/` never has to be recognised backwards.
+fn _js_parser_regex_end_after(expr: text, pos: i64, j: i64) -> i64:
+    val n = expr.byte_len()
+    if pos + 1 >= n:
+        return -1
+    val nxt = expr.byte_at(pos + 1)
+    if nxt == 47 or nxt == 42:
+        return -1
     var prev_b: i64 = 0
     var w_start: i64 = -1
     var w_end: i64 = -1
@@ -1569,6 +1799,11 @@ fn _js_parser_string_end(expr: text, start: i64) -> i64:
 # skipping escaped characters and whole `${ ... }` interpolation regions, or
 # -1 when unterminated.
 fn _js_parser_template_end(expr: text, start: i64) -> i64:
+    _js_parser_template_end_d(expr, start, 0)
+
+fn _js_parser_template_end_d(expr: text, start: i64, d: i64) -> i64:
+    if d > JS_MAX_PARSE_DEPTH:
+        return -1
     val n = expr.byte_len()
     var i = start + 1
     while i < n:
@@ -1579,7 +1814,7 @@ fn _js_parser_template_end(expr: text, start: i64) -> i64:
         if b == 96:
             return i
         if b == 36 and i + 1 < n and expr.byte_at(i + 1) == 123:
-            val close = _js_parser_matching_brace(expr, i + 1)
+            val close = _js_parser_matching_brace_d(expr, i + 1, d + 1)
             if close < 0:
                 return -1
             i = close + 1
@@ -1721,60 +1956,24 @@ fn _js_parser_new_call_end(expr: text) -> i64:
     -1
 
 fn _js_parser_matching_paren(expr: text, start: i64) -> i64:
-    val n = expr.byte_len()
-    var depth = 0
-    var quote: i64 = 0
-    var i = start
-    while i < n:
-        val b = expr.byte_at(i)
-        if quote != 0:
-            if b == 92:
-                i = i + 1
-            elif b == quote:
-                quote = 0
-        else:
-            val re_end = if b == 47: _js_parser_regex_literal_end(expr, i) else: -1
-            if re_end > i:
-                i = re_end
-            elif b == 39 or b == 34:
-                quote = b
-            elif b == 40:
-                depth = depth + 1
-            elif b == 41:
-                depth = depth - 1
-                if depth == 0:
-                    return i
-        i = i + 1
-    -1
+    _js_parser_matching_close_d(expr, start, 40, 41, 0)
 
 fn _js_parser_matching_bracket(expr: text, start: i64) -> i64:
-    val n = expr.byte_len()
-    var depth = 0
-    var quote: i64 = 0
-    var i = start
-    while i < n:
-        val b = expr.byte_at(i)
-        if quote != 0:
-            if b == 92:
-                i = i + 1
-            elif b == quote:
-                quote = 0
-        else:
-            val re_end = if b == 47: _js_parser_regex_literal_end(expr, i) else: -1
-            if re_end > i:
-                i = re_end
-            elif b == 39 or b == 34:
-                quote = b
-            elif b == 91:
-                depth = depth + 1
-            elif b == 93:
-                depth = depth - 1
-                if depth == 0:
-                    return i
-        i = i + 1
-    -1
+    _js_parser_matching_close_d(expr, start, 91, 93, 0)
 
 fn _js_parser_matching_brace(expr: text, start: i64) -> i64:
+    _js_parser_matching_close_d(expr, start, 123, 125, 0)
+
+fn _js_parser_matching_brace_d(expr: text, start: i64, d: i64) -> i64:
+    _js_parser_matching_close_d(expr, start, 123, 125, d)
+
+# Index of the `close_b` that balances the `open_b` at `start`, or -1. Skips
+# string, template and regex literals and `//` / `/* */` comments, so
+# `${ /* } */ 1 }` and `( /* ) */ 1 )` match their real closer. `d` is the
+# template nesting depth (see `_js_parser_skip_literal_end_d`).
+fn _js_parser_matching_close_d(expr: text, start: i64, open_b: i64, close_b: i64, d: i64) -> i64:
+    if d > JS_MAX_PARSE_DEPTH:
+        return -1
     val n = expr.byte_len()
     var depth = 0
     var quote: i64 = 0
@@ -1787,14 +1986,15 @@ fn _js_parser_matching_brace(expr: text, start: i64) -> i64:
             elif b == quote:
                 quote = 0
         else:
-            val re_end = if b == 47: _js_parser_regex_literal_end(expr, i) else: -1
+            val c_end = _js_parser_comment_end(expr, i)
+            val re_end = if c_end > i: c_end else: _js_parser_skip_literal_end_d(expr, i, d)
             if re_end > i:
                 i = re_end
             elif b == 39 or b == 34:
                 quote = b
-            elif b == 123:
+            elif b == open_b:
                 depth = depth + 1
-            elif b == 125:
+            elif b == close_b:
                 depth = depth - 1
                 if depth == 0:
                     return i
@@ -1837,7 +2037,7 @@ impl JsParser:
 
     me parse_assignment() -> Result<JsExpression, JsError>:
         val ps = JsParseState(error: "")
-        val expr = _js_parser_expression(ps, 0, self.source)
+        val expr = _js_parser_expression(ps, 0, _js_parser_blank_comments(self.source))
         if ps.error != "":
             return Err(js_script_error(ps.error))
         Ok(expr)
@@ -1906,9 +2106,29 @@ pub fn js_source_syntax_error(source: text) -> text:
     var prev_b: i64 = 0
     var word_start: i64 = -1
     var word_end: i64 = -1
+    # Brace depth at each open template `${`: its closing `}` resumes the
+    # template text, so a comment inside an interpolation (`${ 1 // } \n }`)
+    # is skipped like any other comment.
+    var holes: [i64] = []
     while i < n:
         val b = source.byte_at(i)
-        if b == 39 or b == 34 or b == 96:
+        if b == 96 or (b == 125 and holes.len() > 0 and holes[holes.len() - 1] == brace):
+            if b == 125:
+                holes.pop()
+            val e = _js_parser_template_chunk_end(source, i + 1)
+            word_start = -1
+            word_end = -1
+            if e < n and source.byte_at(e) == 36:
+                if holes.len() >= JS_MAX_PARSE_DEPTH:
+                    return "SyntaxError: template literal nesting too deep"
+                holes.push(brace)
+                prev_b = 123
+                i = e + 2
+                continue
+            prev_b = 96
+            i = e + 1
+            continue
+        if b == 39 or b == 34:
             val quote = b
             i = i + 1
             while i < n:
@@ -1992,4 +2212,4 @@ pub fn js_source_syntax_error(source: text) -> text:
             word_start = -1
             word_end = -1
         i = i + 1
-    if paren == 0 and bracket == 0 and brace == 0: "" else: "SyntaxError: unbalanced delimiters"
+    if paren == 0 and bracket == 0 and brace == 0 and holes.len() == 0: "" else: "SyntaxError: unbalanced delimiters"

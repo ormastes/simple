@@ -40,5 +40,58 @@ fn submit_gemm(executor: ConfiguredSosixProcessingExecutor,
         case Ok(plan): executor.submit(plan)
         case Err(reason): Err(reason)
 
-export matrix_f16_bits, gemm, gemm_region
+struct TileDomain:
+    """Cooperative iteration domain over output regions (design section 6.1)."""
+    rows: i64
+    cols: i64
+    tile_rows: i64
+    tile_cols: i64
+
+    fn tile_count() -> i64:
+        """Number of tiles covering the extent; a tail counts as one clipped tile."""
+        if self.rows <= 0 or self.cols <= 0 or self.tile_rows <= 0 or self.tile_cols <= 0:
+            return 0
+        val row_tiles = (self.rows + self.tile_rows - 1) / self.tile_rows
+        val col_tiles = (self.cols + self.tile_cols - 1) / self.tile_cols
+        row_tiles * col_tiles
+
+struct Fragment<T>:
+    """Logical local accumulator or value fragment; not a promise of register residency."""
+    values: [T]
+    rows: i64
+    cols: i64
+
+    fn len() -> i64:
+        """Number of logical elements."""
+        self.values.len()
+
+struct PipelineRange:
+    """Bounded staged loop domain for gpu.pipeline."""
+    start: i64
+    end: i64
+    step: i64
+    stages: i64
+
+    fn iterations() -> i64:
+        """Number of steps; zero for an empty or non-advancing range."""
+        if self.step <= 0 or self.end <= self.start:
+            return 0
+        (self.end - self.start + self.step - 1) / self.step
+
+struct PendingCopy:
+    """Pending asynchronous copy token (resource, slot, generation); consume/drain enforcement is added with the pipeline verifier."""
+    resource: i64
+    slot: i64
+    generation: i64
+
+fn tiles(rows: i64, cols: i64, tile_rows: i64 = 64, tile_cols: i64 = 64) -> TileDomain:
+    """Form a tile domain over a rows x cols output."""
+    TileDomain(rows: rows, cols: cols, tile_rows: tile_rows, tile_cols: tile_cols)
+
+fn pipeline(start: i64, end: i64, step: i64 = 32, stages: i64 = 2) -> PipelineRange:
+    """Form a bounded pipeline range with the requested stage count."""
+    PipelineRange(start: start, end: end, step: step, stages: stages)
+
+export matrix_f16_bits, gemm, gemm_region, tiles, pipeline
+export TileDomain, Fragment, PipelineRange, PendingCopy
 export ProcessingTileF16View, ProcessingTileOutputRegion

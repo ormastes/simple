@@ -3631,6 +3631,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         (|evaluated, env, _functions, _classes, _enums, _impl_methods| i18n::rt_i18n_severity_name(evaluated, env))
             as ExternHandler,
     );
+    // One Vulkan device: handle-bound rt_vulkan_* rows move off the gpu.rs
+    // bridge onto the runtime crate device the vulkan.rs fallback serves.
+    #[cfg(feature = "vulkan")]
+    gpu::vulkan_runtime_device::install(&mut m);
     m
 }
 
@@ -3992,6 +3996,39 @@ mod tests {
         };
         assert!(bad < 0, "negative stream handle must be rejected, got {bad}");
         assert!(matches!(call("rt_vulkan_fence_submission_supported", vec![]), Value::Int(_)));
+    }
+
+    /// One Vulkan device: a buffer allocated through the interpreter's
+    /// registered `rt_vulkan_*` rows must belong to the same device that the
+    /// runtime-served interop names (`vulkan.rs`) operate on. Skips on a host
+    /// where Vulkan cannot initialise.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn vulkan_registered_rows_share_the_runtime_device() {
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+        let mut call = |name: &str, args: Vec<Value>| {
+            let handler = EXTERN_DISPATCH.get(name).unwrap_or_else(|| panic!("{name} must be registered"));
+            handler(&args, &mut env, &mut functions, &mut classes, &enums, &impl_methods).unwrap()
+        };
+        if !matches!(call("rt_vulkan_init", vec![]), Value::Bool(true)) {
+            eprintln!("skip: Vulkan did not initialise on this host");
+            return;
+        }
+        // storage | transfer src | transfer dst
+        let Value::Int(handle) = call("rt_vulkan_alloc_buffer", vec![Value::Int(64), Value::Int(0x23)]) else {
+            panic!("rt_vulkan_alloc_buffer must return an i64 handle")
+        };
+        assert!(handle > 0, "alloc_buffer failed on an initialised device");
+        let freed = vulkan::dispatch("rt_vulkan_free_buffer", &[Value::Int(handle)]).unwrap();
+        assert!(
+            matches!(freed, Value::Int(1)),
+            "buffer {handle} from the registered row is unknown to the runtime device: {freed:?}"
+        );
+        assert!(matches!(call("rt_vulkan_shutdown", vec![]), Value::Bool(true)));
     }
 
     #[test]
