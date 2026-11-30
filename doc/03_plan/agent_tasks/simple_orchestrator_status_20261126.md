@@ -467,6 +467,137 @@ There is no run 4: the 03:32 run is numbered 5 after its archived log,
    fresh `release/1.0.0` worktree. The CLI is built from the frozen tree, so
    rows that fail because the CLI is older than the specs will be labelled so.
 
+## Status — 2026-11-30 (P3 → P3 lane, interim, on hold behind P4)
+
+Lane `/home/yoon/dev/p3p3-lane-20261128`. There is **no P3b binary yet**. The
+compile has 220 modules recorded in `build_cache.sdn` (237 published object
+files; run 6 left 23 more unpublished in its codegen pool, 260 files in all)
+out of 1522 that produce an object. It is held until P4 finishes (coordinator
+decision); everything after the compile has been rehearsed.
+
+### Route
+
+- Source stays on the frozen `be698e8279c` plus the lane patch
+  (`frozen-tree-workarounds-20261129.patch`), built by the existing P3a
+  (`build/phase3-a/simple`, sha256 `480241e1…`). No rebase onto release: the
+  2026-11-29 packaging failure is in P3a's own compiled packaging code, so newer
+  source cannot make P3a package P3b, and P3a had already lowered all 1648
+  modules of this tree with 0 failures.
+- P3a cannot package P3b, so the tail is done outside P3a: a hand packager and
+  a hand link (recipe below).
+- The 2026-11-28 frozen source tree no longer existed at takeover. Two fresh
+  worktrees carry the same commit and patch: `simple-p3p3-src-20261130` (P3b
+  source) and `simple-p3p3-pkgtree-20261130` (packager and sanity builds). They
+  are separate because two native-builds on one source tree race the SCV
+  inventory pointer.
+- On a tree with no published SCV snapshot, P3a fails admission with
+  `SCV-E-ADMISSION: snapshot-chunk-publish-failed` (it removes its own staging
+  directory; fixed on release, recorded with the 2026-11-30 P3a native run
+  above). Lane workaround: start the same build with Stage 2, stop it once
+  `phase=parse` appears, then launch P3a. Stage 2 publishes the snapshot
+  (`scv-revision-v2-b52ef13e…`) and P3a reuses it.
+
+### Runs and guard stops
+
+| Run | Window | Result |
+|---|---|---|
+| 5 (`build-p3b5`) | 03:22 – 04:16 | Stopped by the lane guard. 237 published objects, 220 of them recorded in `build_cache.sdn`. cgroup peak 37.2G (unit journal), during the parse shards. |
+| 6 (`build-p3b6`, `--p3b-cache-from` run 5) | 04:21 – 04:42 | Stopped by the lane guard in its first codegen batch (`done=5 total=48`). No new published object; 23 unpublished pool objects. cgroup peak 27.8G (unit journal). |
+
+- Guard `p3p3-guard5` (`guard5.sh`): when host MemAvailable is below 15 GB it
+  stops the packager unit `p3p3-pkg` first and `p3p3-p3b` on the next check; it
+  also stops `p3p3-pkg` below 4 GB of free disk. It only stops units. It fired
+  at 04:09:34 and 04:15:04 (packager) and at 04:16:09 and 04:42:43 (P3b).
+- At both P3b stops P3b held about 22 GB and P4 22–33 GB (`mem.log`, 04:06
+  and 04:42). The rest of the host was other sessions' builds: about 37–57 GB,
+  inferred as `free` "used" (101 and 92 GB) minus the two units.
+- P3b was not running when the host OOM killed P4's MIR worker at 05:28. The
+  `p3b=` values for 05:26–05:28 in the lane's `mem.log` are from 2026-11-29:
+  that log records times without dates.
+- Hold rule now in force: no P3b relaunch until the `p3p3-p4` unit has
+  finished.
+
+### Cache reuse across a stop (run 5 → run 6)
+
+| Cache | Reused | Rebuilt |
+|---|---|---|
+| HIR | 1648 of 1648 (`[hir-cache] hits=1648 misses=0`) | 0 |
+| Objects | 0 observed | 23 of the first batch's 43, all already recorded by run 5 — object reuse via `--p3b-cache-from` NOT demonstrated |
+
+Run 6's only codegen batch logged `43 uncached module(s)`, the same count as
+run 5's first batch, and reached `done=5 total=48` before the stop. A restart
+took 17.6 minutes to reach codegen (`elapsed_ms=1059059`). Until object reuse
+is shown, a stop costs that restart plus, in the worst case, every object
+built so far.
+
+Why the objects missed is not established. Observed: each
+`aot-*.o.capsule-receipt` and each `build_cache.sdn` row carries the absolute
+object path under the run 5 build root, and `--p3b-cache-from` copies them
+unchanged into a root with a different path. Hypothesis (inferred, untested):
+the lookup rejects a receipt whose path is not the current cache path. The next
+resume tests it without editing any cache file: the stopped root is renamed
+and the new run is given the original root path, so the copied paths are valid
+again. The result will be recorded either way.
+
+The run scripts now export `SIMPLE_CACHE_MAX_BYTES=8589934592`, because the
+default HIR and frontend cache caps evict entries between launches.
+
+### Hand-packaging recipe (rehearsed on P3a's objects)
+
+Packaging evidence in this subsection is **Rust seed interpreter, diagnostic**:
+the packager program is interpreted by the seed. The link and the sanity runs
+are native.
+
+1. **Package.** `run_handpkg.sh <cache dir with build_cache.sdn> <work dir>`
+   runs `p3b_hand_packager.spl` from the packager tree on the seed
+   (`~/.cache/simple-interim-seed/f43f68c218e/simple run`). It calls
+   `library_unit_partition_and_package_closure_v1` over the cache rows, links
+   the four unit libraries, emits the entry stub and writes a link plan.
+   `P_PRODUCER` must be set: left unset, the receipt carries an empty
+   `producer_identity` and is refused with
+   `receipt.sdn: a required field is missing`.
+2. **Link.** `hand_link.sh <plan.txt> <output exe>` links the thin executable
+   from the plan, with P3a's `simple.link-command.txt` as the template and
+   P3a's runtime objects.
+3. **Sanity.** `sanity5/sanity.sh <compiler> <tag>` runs `--version`, a hello
+   native-build, `mini_check` and a lambda probe, building from the packager
+   tree so it never shares a source tree with a running P3b.
+
+Rehearsal over a copy of P3a's cache index (1522 rows), in `rehearse5/`:
+
+- The packager reported `units=4 entry_objects=2 staged=4 inits=265
+  retained=934`. `libsimple-app.so`, `libsimple-compiler.so` and
+  `libsimple-std.so` have the same sizes as P3a's;
+  `libsimple-compiler-common.so` is 16 bytes smaller.
+- The hand-linked executable (sha256 `afb7994d851f…`) has the same RUNPATH and
+  NEEDED entries as P3a. `--version` prints `simple-bootstrap 1.0.0-rc.1`,
+  hello prints `hello`, `mini_check` prints `executed=3 failed=0`.
+- P3a baseline with the same script: `mini_check` prints
+  `executed=3 failed=0`; the lambda probe prints
+  a raw integer in place of the captured text, e.g.
+  `lambda_text=[193849525007041/a/x]`, where `r/a/x` is expected. That is the
+  recorded lambda text-capture bug showing in P3a's output.
+
+Compiling the packager with Stage 2 instead was dropped: when the guard
+stopped it, its cache held 44 objects (`find`) against `total=786` in its
+build log, after 34 minutes of CPU time (unit journal). Stage 2 has no `run`
+command, which is
+why the seed interprets it.
+
+### Left for P3b
+
+1. After P4 finishes: run 7, resumed at the original run 5 root path (see
+   the hypothesis above). Plan for the worst case: no object reuse, all 1522
+   objects, up to about 3 hours (inferred from run 2 on 2026-11-29, which took
+   10,598 s for all 1648 modules and peaked at 38,343 MB in `mem.log`). If the
+   220 recorded objects are reused, about 1300 remain (inferred).
+2. Package, link and sanity-check with the recipe above; record sha256.
+3. Run the lambda probe on P3b's output to see whether the backported
+   `5c1fcf2254a` took.
+4. Convergence: P3b cannot match P3a byte for byte (P3a came from the
+   unpatched tree through Stage 2 and was packaged by the compiler). A real
+   check needs a P3c built by P3b.
+
 ## Workaround inventory — 2026-11-30
 
 Read-only inventory so the bootstrap workarounds can be removed quickly once

@@ -28,8 +28,8 @@ struct ArrowArrayStream {
 };
 
 struct Source {
+    struct SimpleArrowCProducerLease lease;
     struct ArrowArrayStream stream;
-    struct ArrowSchema schema;
     struct ArrowSchema fields[2], *field_ptrs[2];
     struct ArrowArray leaves[2], *leaf_ptrs[2];
     const void *root_buffers[1], *key_buffers[2], *value_buffers[2];
@@ -66,12 +66,13 @@ static void release_stream(struct ArrowArrayStream *stream) {
 
 static int get_schema(struct ArrowArrayStream *stream, struct ArrowSchema *out) {
     struct Source *source = stream->private_data;
+    if (source->mode == 5) return EIO;
     source->fields[0] = (struct ArrowSchema){.format = "I", .name = "key", .release = release_schema};
     source->fields[1] = (struct ArrowSchema){.format = "e", .name = "weight", .release = release_schema};
     for (size_t i = 0; i < 2; ++i) source->field_ptrs[i] = &source->fields[i];
     *out = (struct ArrowSchema){.format = "+s", .n_children = 2, .children = source->field_ptrs,
         .release = release_schema, .private_data = source};
-    return 0;
+    return source->mode == 4 ? EIO : 0;
 }
 
 static int get_next(struct ArrowArrayStream *stream, struct ArrowArray *out) {
@@ -100,7 +101,13 @@ static int32_t capacities(void *context, const struct ArrowArray *batch, size_t 
     return 0;
 }
 
-int64_t rt_fixture_arrow_c_packet_open(int64_t mode) {
+static void release_storage(void *context) {
+    struct Source *source = context;
+    last_releases = 100 * source->released_streams + 10 * source->released_schemas + source->released_batches;
+    free(source);
+}
+
+int64_t rt_fixture_arrow_c_packet_lease(int64_t mode) {
     struct Source *source = calloc(1, sizeof(*source));
     if (!source) return 0;
     source->mode = mode;
@@ -108,33 +115,22 @@ int64_t rt_fixture_arrow_c_packet_open(int64_t mode) {
     source->value_buffers[1] = values;
     source->stream = (struct ArrowArrayStream){.get_schema = get_schema, .get_next = get_next,
         .release = release_stream, .private_data = source};
-    if (simple_arrow_schema_acquire(&source->stream, &source->schema)) {
-        simple_arrow_stream_release(&source->stream);
-        free(source);
-        return 0;
-    }
-    return (int64_t)(uintptr_t)source;
+    source->lease = (struct SimpleArrowCProducerLease){.stream = &source->stream,
+        .capacities = capacities, .context = source, .release_storage = release_storage};
+    last_releases = 0;
+    return (int64_t)(uintptr_t)&source->lease;
 }
 
-int64_t rt_fixture_arrow_c_packet_next(int64_t handle, int64_t out) {
-    struct Source *source = (struct Source *)(uintptr_t)handle;
-    uint8_t *packet = NULL;
-    const int64_t size = simple_arrow_stream_snapshot_next(&source->stream, &source->schema,
-        capacities, source, &packet);
-    *(int64_t *)(uintptr_t)out = (int64_t)(uintptr_t)packet;
-    return size;
+int64_t rt_fixture_arrow_c_packet_acquisition_releases(int64_t address) {
+    const struct SimpleArrowCProducerLease *lease = (const void *)(uintptr_t)address;
+    const struct Source *source = lease->context;
+    return 100 * source->released_streams + 10 * source->released_schemas + source->released_batches;
 }
 
-void rt_fixture_arrow_c_packet_free(int64_t packet) {
-    simple_arrow_stream_snapshot_free((uint8_t *)(uintptr_t)packet);
-}
-
-void rt_fixture_arrow_c_packet_close(int64_t handle) {
-    struct Source *source = (struct Source *)(uintptr_t)handle;
-    simple_arrow_schema_release(&source->schema);
-    simple_arrow_stream_release(&source->stream);
-    last_releases = 100 * source->released_streams + 10 * source->released_schemas + source->released_batches;
-    free(source);
+void rt_fixture_arrow_c_packet_discard(int64_t address) {
+    const struct SimpleArrowCProducerLease *lease = (const void *)(uintptr_t)address;
+    simple_arrow_stream_release(lease->stream);
+    lease->release_storage(lease->context);
 }
 
 int64_t rt_fixture_arrow_c_packet_releases(void) { return last_releases; }

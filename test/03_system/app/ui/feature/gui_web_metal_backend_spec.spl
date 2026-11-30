@@ -1,0 +1,244 @@
+# @req REQ-METAL-001 REQ-METAL-002 REQ-METAL-003 REQ-METAL-004 REQ-METAL-005
+# @cover src/lib/nogc_sync_mut/io/metal_sffi.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_metal.spl 80%
+# @cover src/lib/gc_async_mut/gpu/engine2d/draw_ir_target_metal.spl 80%
+# @cover src/lib/nogc_sync_mut/ui/gui_renderer.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_renderer.spl 80%
+# @cover src/app/editor/ide_gui_frame.spl 80%
+# @tag: system, ui, metal, engine2d, browser_engine, gui
+"""End-to-end GUI, Web, IDE, and Engine2D Metal backend verification.
+
+Verifies live Apple Metal SFFI device probe, Engine2D 2D/Liquid Glass device
+readback and CPU parity, concrete MetalDrawIrRenderTarget output, Simple Web
+HTML -> Draw IR -> Metal rendering + BrowserRenderer + script extraction, IDE
+GUI frame Metal parity, and GuiRenderer Metal/auto window presentation.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.metal_sffi.{
+    metal_init, metal_available, metal_device_count, metal_device_info,
+    metal_create_device, metal_destroy_device,
+    metal_sffi_device_registry_identity, metal_sffi_device_supports_metal3
+}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig}
+use std.gc_async_mut.gpu.engine2d.draw_ir_target_metal.{
+    metal_draw_ir_target_create, metal_draw_ir_render_target_probe
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_resolved_engine2d_backend_name,
+    simple_web_resolved_engine2d_backend_name_with_reason,
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use std.gc_async_mut.gpu.browser_engine.browser_renderer.{BrowserRenderer}
+use std.gc_async_mut.gpu.browser_engine.browser_script_parse.{
+    browser_renderer_parse_html_with_scripts
+}
+use std.gc_async_mut.gpu.browser_engine.web_multi_script_engine.{
+    web_multi_script_run_and_render_html_with_backend
+}
+use std.editor.core.session.{EditSession}
+use app.editor.ide_gui_frame.{ide_render_gui_frame}
+use std.nogc_sync_mut.ui.gui_renderer.{GuiRenderer}
+
+fn _count_mismatches(a: [u32], b: [u32]) -> i64:
+    if a.len() != b.len():
+        return -1
+    var m: i64 = 0
+    var i = 0
+    val n = a.len()
+    while i < n:
+        if a[i] != b[i]:
+            m = m + 1
+        i = i + 1
+    m
+
+fn _count_non_bg(pixels: [u32], bg: u32) -> i64:
+    var count: i64 = 0
+    var i = 0
+    val n = pixels.len()
+    while i < n:
+        if pixels[i] != bg:
+            count = count + 1
+        i = i + 1
+    count
+
+fn _checksum_u32(pixels: [u32]) -> i64:
+    var sum: i64 = 0
+    var i = 0
+    val n = pixels.len()
+    while i < n:
+        sum = (sum * 131 + pixels[i].to_i64()) % 2147483647
+        i = i + 1
+    sum
+
+fn _render_2d_parity_scene(eng: Engine2D):
+    val bg = rgb(15, 23, 42)
+    eng.clear(bg)
+    eng.draw_rect_filled(6, 6, 40, 24, rgba(59, 130, 246, 220))
+    eng.draw_rounded_rect(18, 18, 52, 30, 8, rgba(34, 197, 94, 190))
+    eng.draw_rounded_rect_outline(18, 18, 52, 30, 8, rgb(248, 250, 252), 2)
+    eng.draw_gradient_rect(76, 8, 42, 44, rgb(239, 68, 68), rgb(168, 85, 247))
+    eng.draw_circle_filled(40, 72, 14, rgba(250, 204, 21, 210))
+    eng.draw_line(4, 90, 120, 62, rgb(56, 189, 248), 2)
+    var img: [u32] = []
+    var k = 0
+    while k < 16:
+        img.push(rgba(255, 255, 255, 160))
+        k = k + 1
+    eng.draw_image(92, 66, 4, 4, img)
+    eng.draw_text(10, 68, "MTL", rgb(255, 255, 255), 12)
+
+describe "GUI and Web Metal Backend":
+    it "probes Metal WFFI hardware availability and device identity":
+        step("Initialize metal_sffi and inspect primary Apple Silicon device when available")
+        val ok_init = metal_init()
+        val ok_avail = metal_available()
+        if ok_avail:
+            expect(ok_init).to_equal(true)
+            expect(metal_device_count()).to_be_greater_than(0)
+            val info = metal_device_info(0)
+            expect(info.name.len()).to_be_greater_than(0)
+            expect(info.total_memory).to_be_greater_than(0)
+            val dev = metal_create_device(0)
+            expect(dev.is_valid).to_equal(true)
+            expect(metal_sffi_device_registry_identity(dev.handle).len()).to_be_greater_than(0)
+            expect(metal_sffi_device_supports_metal3(dev.handle)).to_equal(true)
+            expect(metal_destroy_device(dev)).to_equal(true)
+        else:
+            expect(metal_device_count()).to_equal(0)
+
+    it "renders Engine2D primitives with CPU parity and executes Liquid Glass on Metal device":
+        step("Compare pre-glass Engine2D scene across CPU and Metal, then verify device glass dispatch")
+        val w: i32 = 128
+        val h: i32 = 96
+        var cpu_eng = Engine2D.create_with_backend_fast(w, h, "cpu")
+        _render_2d_parity_scene(cpu_eng)
+        val glass_cfg = Engine2dGlassMaterialConfig(
+            framebuffer_width: w,
+            framebuffer_height: h,
+            x: 24,
+            y: 22,
+            width: 56,
+            height: 32,
+            radius: 8,
+            blur_radius: 3,
+            saturation_milli: 1200,
+            surface_alpha_milli: 280,
+            surface_color: rgba(240, 249, 255, 180),
+            gradient_from: rgba(255, 255, 255, 90),
+            gradient_to: rgba(148, 163, 184, 60),
+            gradient_enabled: true,
+            gradient_layered_over_surface: true
+        )
+        val cpu_rb = cpu_eng.read_pixels_with_source()
+        val cpu_glass = cpu_eng.draw_ir_apply_glass_material(glass_cfg)
+        cpu_eng.shutdown()
+        expect(cpu_glass.applied).to_equal(false)
+        expect(cpu_glass.failure_reason).to_equal("device-glass-dispatch-not-supported")
+
+        if metal_available():
+            var mtl_eng = Engine2D.create_with_backend_fast(w, h, "metal")
+            expect(mtl_eng.backend_name()).to_equal("metal")
+            _render_2d_parity_scene(mtl_eng)
+            val mtl_rb = mtl_eng.read_pixels_with_source()
+            expect(mtl_rb.source).to_equal("device_readback")
+            expect(mtl_rb.device_identity).to_be_greater_than(0)
+            expect(_count_mismatches(cpu_rb.pixels, mtl_rb.pixels)).to_equal(0)
+
+            val mtl_glass = mtl_eng.draw_ir_apply_glass_material(glass_cfg)
+            expect(mtl_glass.applied).to_equal(true)
+            expect(mtl_glass.execution_target).to_equal("metal-device-glass-v1")
+            expect(mtl_glass.device_identity).to_be_greater_than(0)
+            val glass_rb = mtl_eng.read_pixels_with_source()
+            expect(glass_rb.source).to_equal("device_readback")
+            expect(_count_mismatches(mtl_rb.pixels, glass_rb.pixels)).to_be_greater_than(0)
+            mtl_eng.shutdown()
+
+    it "executes concrete MetalDrawIrRenderTarget and produces device readback":
+        step("Probe and render shapes into metal_draw_ir_target_create(128, 96)")
+        val probe = metal_draw_ir_render_target_probe()
+        if metal_available():
+            match probe:
+                Ok(avail):
+                    expect(avail).to_equal(true)
+                Err(reason):
+                    expect(reason).to_equal("")
+            match metal_draw_ir_target_create(128, 96):
+                Ok(t):
+                    t.clear(rgb(10, 20, 30))
+                    t.draw_rect_filled(10, 10, 60, 40, rgb(96, 165, 250))
+                    t.draw_rounded_rect(20, 20, 40, 24, 6, rgba(16, 185, 129, 200))
+                    t.draw_rounded_rect_outline(20, 20, 40, 24, 6, rgb(255, 255, 255), 2)
+                    t.draw_gradient_rect(76, 10, 40, 50, rgb(244, 63, 94), rgb(99, 102, 241))
+                    val rb = t.read_pixels_with_source()
+                    expect(t.backend_name()).to_equal("metal")
+                    expect(rb.source).to_equal("device_readback")
+                    expect(rb.device_identity).to_be_greater_than(0)
+                    expect(_checksum_u32(rb.pixels)).to_be_greater_than(0)
+                    t.shutdown()
+                Err(reason):
+                    expect(reason).to_equal("")
+        else:
+            match probe:
+                Ok(avail):
+                    expect(avail).to_equal(false)
+                Err(reason):
+                    expect(reason.len()).to_be_greater_than(0)
+
+    it "renders Simple Web HTML, BrowserRenderer, and parsed script content via Metal":
+        step("Resolve Simple Web Engine2D backend, parse script tags, and verify Metal readback")
+        val ww: i32 = 320
+        val wh: i32 = 240
+        val html = "<html><body style='background:#0f172a;color:#e2e8f0;padding:16px;'><div style='background:#1e293b;border:2px solid #38bdf8;border-radius:10px;padding:12px;'><h1 style='color:#f8fafc;'>Metal Web Render</h1><p id='msg' style='color:#94a3b8;'>Direct Draw IR to Apple Metal GPU</p><button style='background:#2563eb;color:#ffffff;border-radius:6px;padding:8px;'>Launch</button></div><script>document.getElementById('msg').textContent = 'Updated by JS on Metal';</script></body></html>"
+        val parsed = browser_renderer_parse_html_with_scripts(html)
+        expect(parsed.scripts.len()).to_equal(1)
+        expect(parsed.scripts[0]).to_contain("Updated by JS on Metal")
+
+        val (resolved, fallback_reason) = simple_web_resolved_engine2d_backend_name_with_reason(ww, wh, "metal")
+        if metal_available():
+            expect(resolved).to_equal("metal")
+            expect(fallback_reason).to_equal("")
+            val web_rb = simple_web_render_html_to_readback_with_engine2d_backend(html, ww, wh, "metal")
+            expect(web_rb.source).to_equal("device_readback")
+            expect(web_rb.device_identity).to_be_greater_than(0)
+            expect(web_rb.pixels.len()).to_equal(ww * wh)
+            expect(_count_non_bg(web_rb.pixels, rgb(15, 23, 42))).to_be_greater_than(0)
+
+            val br = BrowserRenderer.create_with_backend(ww, wh, "metal")
+            expect(br.backend_name()).to_equal("metal")
+            expect(br.backend_fallback_reason()).to_equal("")
+
+            val ms_res = web_multi_script_run_and_render_html_with_backend(html, ww, wh, [], "metal")
+            expect(ms_res.ok).to_equal(true)
+            expect(ms_res.pixels.len()).to_equal(ww * wh)
+            expect(ms_res.js_scripts_run).to_equal(1)
+            expect(ms_res.render_html).to_contain("Updated by JS on Metal")
+            expect(ms_res.mutated_html.contains("Direct Draw IR to Apple Metal GPU")).to_equal(false)
+        else:
+            expect(resolved).to_equal("software")
+            expect(fallback_reason.len()).to_be_greater_than(0)
+
+    it "renders IDE GUI frame with zero CPU mismatch and presents GuiRenderer on macOS":
+        step("Verify ide_render_gui_frame Metal parity and GuiRenderer Metal availability")
+        val sess = EditSession.new()
+        val ide_cpu = ide_render_gui_frame(sess, "editor", 640, 420, "cpu")
+        expect(ide_cpu.pixels.len()).to_equal(640 * 420)
+        if metal_available():
+            val ide_mtl = ide_render_gui_frame(sess, "editor", 640, 420, "metal")
+            expect(ide_mtl.resolved_backend).to_equal("metal")
+            expect(ide_mtl.readback_source).to_equal("device_readback")
+            expect(ide_mtl.cpu_fallback_used).to_equal(false)
+            expect(_count_mismatches(ide_cpu.pixels, ide_mtl.pixels)).to_equal(0)
+
+            if env_get("SIMPLE_GUI") == "1":
+                val gr_opt = GuiRenderer.create("metal", 240, 180, "Simple Metal SSpec Window")
+                if val Some(gr) = gr_opt:
+                    expect(gr.engine_label()).to_equal("metal")
+                    expect(gr.present_argb_u32(240, 180, [0xFF0F172Au32; 240 * 180])).to_equal(true)
+                    expect(gr.close()).to_equal(true)
+                else:
+                    expect("GuiRenderer.create(metal) returned None under SIMPLE_GUI=1").to_equal("")

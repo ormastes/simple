@@ -1,0 +1,243 @@
+# Real generated TLDR rows, filesystem sidecars and interface-HIR cache entries.
+# Native/SJ execution is separate and remains UNRUN until actually performed.
+use std.spec.*
+use std.io_runtime.{file_write, file_delete, getpid, rt_env_get, rt_env_set}
+use std.nogc_sync_mut.io_runtime.{dir_create_all}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.cache.tldr_summary_v1.{tldr_summary_entries_v1}
+use compiler.driver.driver_unit_tldr_imports_v1.{UnitTldrPlanV1, unit_tldr_plan_v1}
+use compiler.driver.driver_unit_tldr_metadata_v1.{unit_tldr_required_nominals_v1,
+    unit_tldr_nominal_hir_required_v1, unit_tldr_required_hir_error_v1}
+use compiler.driver.driver_hir_cache.{hir_shard_key_sidecar_path_v1,
+    hir_shard_key_sidecar_write_v1, hir_unit_import_interface_load_v1,
+    hir_cache_store, hir_cache_parser_binding_v1, hir_cache_hits}
+use compiler.hir.hir_types.{HirModule, HirClass, HirStruct, HirSymbol, SymbolId, SymbolKind}
+use compiler.hir.hir_lowering.module_surface_from_tldr_v1.{module_surface_from_tldr_v1}
+use test.helpers.lowering_harness.{lower_hir_checked}
+
+# Neither type has pub; the class deliberately has no methods. Trailing export
+# is the supported owner shape of WindowsProcessLeaseV1/RequestV1.
+val NOMINAL_OWNER_V1 = "class Lease:\n    slot: i64\n\nstruct Request:\n    program: text\n    timeout_ms: i64\n\nexport Lease, Request\n"
+
+fn metadata_root_v1(tag: text) -> text:
+    val root = "build/tmp/unit_tldr_metadata_{getpid()}_" + tag
+    expect(dir_create_all(root + "/src/pkg")).to_equal(true)
+    expect(dir_create_all(root + "/queue")).to_equal(true)
+    expect(file_write(root + "/src/pkg/owner.spl", NOMINAL_OWNER_V1)).to_equal(true)
+    expect(file_write(root + "/src/pkg/user.spl",
+        'use pkg.owner.{Lease, Request}' + "\nfn main() -> i64:\n    0\n")).to_equal(true)
+    expect(file_write(root + "/src/pkg/unrelated.spl", "fn unrelated() -> i64: 7\n")).to_equal(true)
+    root
+
+fn metadata_inventory_v1(root: text) -> Dict<text, text>:
+    var paths: Dict<text, text> = {}
+    paths["pkg.owner"] = root + "/src/pkg/owner.spl"
+    paths["pkg.user"] = root + "/src/pkg/user.spl"
+    paths["pkg.unrelated"] = root + "/src/pkg/unrelated.spl"
+    paths
+
+fn metadata_plan_v1(root: text, picked: [text]) -> UnitTldrPlanV1:
+    unit_tldr_plan_v1("metadata-unit", root + "/tldr", picked, metadata_inventory_v1(root))
+
+describe "unit TLDR required nominal admission":
+    it "retains private trailing-export class and struct requirements with zero class methods":
+        val rows = tldr_summary_entries_v1("pkg.owner", NOMINAL_OWNER_V1)
+        val surface = module_surface_from_tldr_v1("pkg.owner", rows).unwrap()
+        val required = unit_tldr_required_nominals_v1(rows)
+        expect(required).to_contain("class Lease")
+        expect(required).to_contain("struct Request")
+        expect(required.len()).to_equal(2)
+        expect(surface.composite_values.len()).to_equal(2)
+        expect(unit_tldr_nominal_hir_required_v1(required, 0, 0)).to_equal(true)
+        expect(unit_tldr_nominal_hir_required_v1([], 0, 0)).to_equal(false)
+
+    it "falls back only the required owner when its interface key is missing":
+        val root = metadata_root_v1("missing")
+        val old_queue = rt_env_get("SIMPLE_HIR_SHARD_QUEUE") ?? ""
+        rt_env_set("SIMPLE_HIR_SHARD_QUEUE", root + "/queue")
+        val user = root + "/src/pkg/user.spl"
+        val owner = root + "/src/pkg/owner.spl"
+        val plan = metadata_plan_v1(root, [user])
+        expect(plan.parse_paths).to_equal([user, owner])
+        expect(plan.fallback_modules).to_equal(["pkg.owner"])
+        expect(plan.required_nominals_by_path[owner]).to_contain("class Lease")
+        expect(plan.required_nominals_by_path[owner]).to_contain("struct Request")
+        expect(plan.parse_paths.contains(root + "/src/pkg/unrelated.spl")).to_equal(false)
+        rt_env_set("SIMPLE_HIR_SHARD_QUEUE", old_queue)
+
+    it "does not impose nominal requirements from rejected conditional summaries":
+        for target_os in ["windows", "linux"]:
+            val root = metadata_root_v1("conditional-" + target_os)
+            val owner = root + "/src/pkg/owner.spl"
+            val user = root + "/src/pkg/user.spl"
+            val source = "pub val TOKEN = 7\n@when(os=\"" + target_os + "\"):\nstruct ConditionalRequest:\n    program: text\n"
+            expect(file_write(owner, source)).to_equal(true)
+            expect(file_write(user, 'use pkg.owner.{TOKEN}' + "\nfn main() -> i64:\n    TOKEN\n")).to_equal(true)
+            val rows = tldr_summary_entries_v1("pkg.owner", source)
+            expect(rows).to_contain("fallback|conditional:@when(os=\"" + target_os + "\"):")
+            expect(unit_tldr_required_nominals_v1(rows)).to_contain("struct ConditionalRequest")
+            expect(module_surface_from_tldr_v1("pkg.owner", rows).is_none()).to_equal(true)
+            val plan = metadata_plan_v1(root, [user])
+            expect(plan.parse_paths).to_equal([user, owner])
+            expect(plan.fallback_modules).to_equal(["pkg.owner"])
+            expect(plan.required_nominals_by_path.contains_key(owner)).to_equal(false)
+
+    it "does not let an already-picked owner vouch for unavailable declaration HIR":
+        val root = metadata_root_v1("picked")
+        val old_queue = rt_env_get("SIMPLE_HIR_SHARD_QUEUE") ?? ""
+        rt_env_set("SIMPLE_HIR_SHARD_QUEUE", root + "/queue")
+        val user = root + "/src/pkg/user.spl"
+        val owner = root + "/src/pkg/owner.spl"
+        val plan = metadata_plan_v1(root, [user, owner])
+        expect(plan.parse_paths).to_equal([user, owner])
+        expect(plan.fallback_modules).to_equal(["pkg.owner"])
+        expect(unit_tldr_required_hir_error_v1(plan.required_nominals_by_path, {})).to_contain(owner)
+        rt_env_set("SIMPLE_HIR_SHARD_QUEUE", old_queue)
+
+    it "treats malformed and unreadable interface key paths as targeted source fallbacks":
+        for tag in ["malformed", "unreadable"]:
+            val root = metadata_root_v1(tag)
+            val old_queue = rt_env_get("SIMPLE_HIR_SHARD_QUEUE") ?? ""
+            rt_env_set("SIMPLE_HIR_SHARD_QUEUE", root + "/queue")
+            val owner = root + "/src/pkg/owner.spl"
+            val sidecar = hir_shard_key_sidecar_path_v1(root + "/queue", owner)
+            if tag == "malformed":
+                expect(file_write(sidecar, "hirkey-v1\nkey\ninvalid-binding\n")).to_equal(true)
+            else:
+                # A directory cannot be read as a regular key record, on both
+                # Windows and Unix; no platform permission bypass is involved.
+                expect(dir_create_all(sidecar)).to_equal(true)
+            val plan = metadata_plan_v1(root, [root + "/src/pkg/user.spl"])
+            expect(plan.fallback_modules).to_equal(["pkg.owner"])
+            expect(plan.parse_paths.len()).to_equal(2)
+            rt_env_set("SIMPLE_HIR_SHARD_QUEUE", old_queue)
+
+    it "keeps a real valid interface-HIR cache hit without parsing the owner":
+        val root = metadata_root_v1("warm")
+        val owner = root + "/src/pkg/owner.spl"
+        val old_queue = rt_env_get("SIMPLE_HIR_SHARD_QUEUE") ?? ""
+        val old_dir = rt_env_get("SIMPLE_HIR_CACHE_DIR") ?? ""
+        val old_scope = rt_env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+        val old_cache = rt_env_get("SIMPLE_HIR_CACHE") ?? ""
+        rt_env_set("SIMPLE_HIR_SHARD_QUEUE", root + "/queue")
+        rt_env_set("SIMPLE_HIR_CACHE_DIR", root + "/hir")
+        rt_env_set("SIMPLE_FRONTEND_CACHE_SCOPE", "unit-tldr-metadata-warm-v1")
+        rt_env_set("SIMPLE_HIR_CACHE", "1")
+        val provider = lower_hir_checked(NOMINAL_OWNER_V1, owner, 0)
+        val key = sha256_text(owner)
+        val binding = hir_cache_parser_binding_v1(key, provider.name, owner, sha256_text(NOMINAL_OWNER_V1))
+        expect(hir_cache_store(key, provider, [], "objectless:" + binding)).to_equal(true)
+        expect(hir_shard_key_sidecar_write_v1(root + "/queue", owner, key, binding)).to_equal(true)
+        val user = root + "/src/pkg/user.spl"
+        val plan = metadata_plan_v1(root, [user])
+        expect(plan.parse_paths).to_equal([user])
+        expect(plan.fallbacks).to_equal(0)
+        val hits = hir_cache_hits()
+        val loaded = hir_unit_import_interface_load_v1(root + "/queue", owner, "", 0)
+        expect(loaded.is_some()).to_equal(true)
+        expect(hir_cache_hits()).to_equal(hits + 1)
+        var modules: Dict<text, HirModule> = {}
+        modules[provider.name] = loaded.unwrap()
+        expect(unit_tldr_required_hir_error_v1(plan.required_nominals_by_path, modules)).to_equal("")
+        rt_env_set("SIMPLE_HIR_SHARD_QUEUE", old_queue)
+        rt_env_set("SIMPLE_HIR_CACHE_DIR", old_dir)
+        rt_env_set("SIMPLE_FRONTEND_CACHE_SCOPE", old_scope)
+        rt_env_set("SIMPLE_HIR_CACHE", old_cache)
+
+    it "fails closed before MIR when a valid key is invalidated after planning":
+        val root = metadata_root_v1("invalidated")
+        val owner = root + "/src/pkg/owner.spl"
+        val old_queue = rt_env_get("SIMPLE_HIR_SHARD_QUEUE") ?? ""
+        rt_env_set("SIMPLE_HIR_SHARD_QUEUE", root + "/queue")
+        val binding = sha256_text("planned-provider")
+        expect(hir_shard_key_sidecar_write_v1(root + "/queue", owner, "key", binding)).to_equal(true)
+        val plan = metadata_plan_v1(root, [root + "/src/pkg/user.spl"])
+        expect(plan.fallbacks).to_equal(0)
+        expect(file_delete(hir_shard_key_sidecar_path_v1(root + "/queue", owner))).to_equal(true)
+        expect(hir_unit_import_interface_load_v1(root + "/queue", owner, "", 0).is_none()).to_equal(true)
+        val error = unit_tldr_required_hir_error_v1(plan.required_nominals_by_path, {})
+        expect(error).to_contain("E-UNIT-TLDR-PROVIDER-METADATA")
+        expect(error).to_contain(owner)
+        rt_env_set("SIMPLE_HIR_SHARD_QUEUE", old_queue)
+
+    it "rejects decoded provider HIR whose declared class or struct is absent":
+        val root = metadata_root_v1("absent-layout")
+        val owner = root + "/src/pkg/owner.spl"
+        var required: Dict<text, [text]> = {}
+        required[owner] = unit_tldr_required_nominals_v1(tldr_summary_entries_v1("pkg.owner", NOMINAL_OWNER_V1))
+        for kind in ["class", "struct"]:
+            var provider = lower_hir_checked(NOMINAL_OWNER_V1, owner, 0)
+            if kind == "class": provider.classes = {}
+            else: provider.structs = {}
+            var modules: Dict<text, HirModule> = {}
+            modules[provider.name] = provider
+            val error = unit_tldr_required_hir_error_v1(required, modules)
+            expect(error).to_contain("required declaration '" + kind)
+            expect(error).to_contain(owner)
+
+    it "rejects swapped class and struct symbol references while both declarations remain":
+        val root = metadata_root_v1("swapped-reference")
+        val owner = root + "/src/pkg/owner.spl"
+        var required: Dict<text, [text]> = {}
+        required[owner] = unit_tldr_required_nominals_v1(tldr_summary_entries_v1("pkg.owner", NOMINAL_OWNER_V1))
+        for kind in ["class", "struct"]:
+            var provider = lower_hir_checked(NOMINAL_OWNER_V1, owner, 0)
+            val class_key = provider.classes.keys()[0]
+            val struct_key = provider.structs.keys()[0]
+            var class_decl: HirClass = provider.classes[class_key]
+            var struct_decl: HirStruct = provider.structs[struct_key]
+            if kind == "class":
+                class_decl.symbol = struct_decl.symbol
+                provider.classes[class_key] = class_decl
+            else:
+                struct_decl.symbol = class_decl.symbol
+                provider.structs[struct_key] = struct_decl
+            expect(provider.classes.len()).to_equal(1)
+            expect(provider.structs.len()).to_equal(1)
+            var modules: Dict<text, HirModule> = {}
+            modules[provider.name] = provider
+            expect(unit_tldr_required_hir_error_v1(required, modules)).to_contain("required declaration '" + kind)
+
+    it "rejects wrong symbol row identity kind name and canonical owner":
+        val root = metadata_root_v1("wrong-symbol-row")
+        val owner = root + "/src/pkg/owner.spl"
+        var required: Dict<text, [text]> = {}
+        required[owner] = unit_tldr_required_nominals_v1(tldr_summary_entries_v1("pkg.owner", NOMINAL_OWNER_V1))
+        for kind in ["class", "struct"]:
+            for mutation in ["id", "kind", "name", "owner"]:
+                var provider = lower_hir_checked(NOMINAL_OWNER_V1, owner, 0)
+                val reference: SymbolId = if kind == "class":
+                    provider.classes[provider.classes.keys()[0]].symbol
+                else:
+                    provider.structs[provider.structs.keys()[0]].symbol
+                var symbol: HirSymbol = provider.symbols.symbols[reference.id]
+                if mutation == "id": symbol.id = SymbolId(id: reference.id + 1000000)
+                elif mutation == "kind": symbol.kind = SymbolKind.Function
+                elif mutation == "name": symbol.name = "UnrelatedDeclaration"
+                else: symbol.defining_module = Some("unrelated.owner")
+                provider.symbols.symbols[reference.id] = symbol
+                expect(provider.classes.len()).to_equal(1)
+                expect(provider.structs.len()).to_equal(1)
+                var modules: Dict<text, HirModule> = {}
+                modules[provider.name] = provider
+                expect(unit_tldr_required_hir_error_v1(required, modules)).to_contain("required declaration '" + kind)
+
+    it "accepts real generic nominal declarations and canonical std owner aliases":
+        val source = "class Lease<T>:\n    slot: T\n\nstruct Request<T>:\n    program: T\n\nexport Lease, Request\n"
+        val path = "src/lib/unit_metadata_probe/owner.spl"
+        var provider = lower_hir_checked(source, path, 0)
+        for key in provider.classes.keys():
+            val declaration: HirClass = provider.classes[key]
+            var symbol: HirSymbol = provider.symbols.symbols[declaration.symbol.id]
+            symbol.defining_module = Some("std.unit_metadata_probe.owner")
+            provider.symbols.symbols[declaration.symbol.id] = symbol
+        for key in provider.structs.keys():
+            val declaration: HirStruct = provider.structs[key]
+            var symbol: HirSymbol = provider.symbols.symbols[declaration.symbol.id]
+            symbol.defining_module = Some("std.unit_metadata_probe.owner")
+            provider.symbols.symbols[declaration.symbol.id] = symbol
+        var required: Dict<text, [text]> = {}
+        required[path] = unit_tldr_required_nominals_v1(tldr_summary_entries_v1("lib.unit_metadata_probe.owner", source))
+        var modules: Dict<text, HirModule> = {}
+        modules[provider.name] = provider
+        expect(unit_tldr_required_hir_error_v1(required, modules)).to_equal("")

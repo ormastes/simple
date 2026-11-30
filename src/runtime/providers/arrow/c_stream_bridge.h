@@ -94,6 +94,28 @@ int64_t simple_arrow_stream_snapshot_next(struct ArrowArrayStream *stream,
                                           void *context, uint8_t **output);
 void simple_arrow_stream_snapshot_free(uint8_t *packet);
 
+/*
+ * The trusted connector keeps the stream, callback code and storage alive
+ * until release_storage. A successful open transfers the stream's release
+ * obligation and the storage lease. On failure the caller still owns both.
+ * The descriptor itself may be discarded after open.
+ */
+struct SimpleArrowCProducerLease {
+    struct ArrowArrayStream *stream;
+    SimpleArrowBatchCapacities capacities;
+    void *context;
+    void (*release_storage)(void *context);
+};
+
+/* Optional Arrow connector ABI, linked only by native Arrow consumers. Open
+ * returns a positive cursor handle on success or zero on failure. The caller
+ * closes the handle exactly once. Next writes an owned packet address to an
+ * i64 slot on success and zero on error or EOF. */
+int64_t simple_arrow_packet_cursor_open_v1(int64_t lease_address);
+int64_t simple_arrow_packet_cursor_next_v1(int64_t handle, int64_t packet_slot_address);
+void simple_arrow_packet_cursor_free_v1(int64_t packet_address);
+void simple_arrow_packet_cursor_close_v1(int64_t handle);
+
 #ifdef __cplusplus
 }
 #endif
