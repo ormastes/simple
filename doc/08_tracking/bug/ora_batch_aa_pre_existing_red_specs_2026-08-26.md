@@ -190,3 +190,52 @@ feature gap owned by the browser lane.
 
 Status stays **open**: many other rows remain, and most need lanes other than this one
 (macOS, board, QEMU, browser).
+
+## Update 2026-11-30 — lane p3-z3 (Windows): 2 more rows fixed, 10 rows now green, causes for the rest
+
+Binary: `SIMPLE_LIB=<worktree>/src C:/dev/keep/seeds/simple-local-20261127l.exe test <spec> --mode=interpreter`
+(base `c307391b76f`, origin/release/1.0.0).
+
+**Fixed (root cause, no assertion weakened):**
+- `test/01_unit/os/kernel/arch/syscall_dispatch_spec.spl`: 0/11 -> **11/11 PASS**. Every example died with
+  `semantic: function expect_eq not found` / `expect_true not found`. The spec imported
+  `std.spec.{describe, it, expect_eq, expect_true}`, and neither helper exists in `std.spec`. The 59 calls now
+  use the std matcher (`expect(X).to_equal(N)`, `expect(cond).to_equal(true)`). Every value and comparison is unchanged.
+  Flip probe: setting `SYS_DEBUG_WRITE` to 61 turns the spec 9/11 (2 failed), so the assertions are live.
+- `test/03_system/app/compiler/feature/host_cpu_runtime_variants_spec.spl` (10/11): the red example ran
+  `cd <repo root> && cargo test -p simple-simd ...`. There is no `Cargo.toml` at the repo root (the workspace
+  lives at `src/compiler_rust/`), so cargo exited **101**. Measured: `cargo test -p simple-simd --lib --offline`
+  at the root gives `error: could not find Cargo.toml in C:\dev\lanes\p3-z3`, rc=101. `cargo pkgid -p simple-simd` in
+  `src/compiler_rust` resolves `simple-simd@1.0.0-rc.1`. The command now `cd`s to `src/compiler_rust`.
+  **Not re-run:** the example cold-builds the simd crate, and this lane is barred from native builds
+  (low host memory). Verification is pending on a build-capable host.
+- `test/03_system/os/wm/simple_wm_render_provenance_spec.spl`: parse-error -> **executes 5 examples** (still 0/5).
+  A stray unterminated `"""` at line 8 made the file unparseable. With it removed, the remaining causes are honest:
+  - 3 examples call the spec's own deliberate `fail("runtime helper must ...")` scaffolds.
+  - 2 examples call helpers that are not defined anywhere: `demo_scene`, `provenance_frame`,
+    `frame_matches_scene`, and the variable `restored`.
+  - `shared_wm_scene_chrome` and `simple_gui_internal_window_scene` exist in `src/lib/common/ui/window_scene.spl`
+    but are not imported.
+  This is half-authored test content, owned by the WM lane.
+
+**Now green at tip (no change by this lane; rows are stale):** `quickcheck_spec` 61/61,
+`bootstrap_expr_args_source_spec` 1/1, `test_runner/driver_spec` 1/1, `compiler/common/config_spec` 6/6,
+`qemu_runner_tool_validator_spec` 2/2, `usage/actors_spec` 3/3, `winit_ordered_committed_text_spec` 3/3,
+`all_regions_spec` 4/4, `simpleos_wine_process_tls_dispatch_spec` 2/2, `simpleos_arm64_evidence_tooling_spec` 1/1.
+
+**Still red, with precise causes:**
+- `error_recovery_spec` 2/44: the spec has no imports and targets an API that does not exist. These types are absent
+  from `src/`: `ContextualSyntaxError`, `FixSuggestion(s)` and `ErrorBuilder`. `CommonMistake` lives in
+  `src/compiler/10.frontend/parser/recovery.spl`, but it has no `message()`/`suggestion()` methods and no
+  `MissingCommaInDict`/`MissingCommaInStruct`/`PythonNone` variants. This is the stale-API shape, so it needs an owner
+  decision (implement the API or retire the spec).
+- `spipe_knowledge_compiler_spec` 0/5 and `spipe_knowledge_compiler_refactor_spec` 0/3: deliberate
+  `fail("DESIGN-SCAFFOLD: ...")` bodies. The refactor spec also calls `setup_spipe_knowledge_fixture`, which is defined
+  only in the sibling specs. This is a feature gap.
+- `nvfs_hosted_no_regression_spec` 2/5 has two causes:
+  - The shared fixture's `assert_mount_root_slash_is_dir` stats `"/nvfs/"`. `mount_path_canonical`
+    (`mount_table_support.spl:37`) deliberately rejects a trailing slash with `InvalidArg`.
+  - The open/read rows expect `/nvfs/README.TXT` on a freshly formatted NVFS volume, where it does not exist (`NotFound`).
+
+  The spec and the product policy disagree, which is an owner call. The assertions were not changed.
+- `legacy_web_gui_wm_font_route_spec` 1/2: browser/CSS route, postponed by lane policy.
