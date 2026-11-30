@@ -61,6 +61,83 @@ pub extern "C" fn rt_win_https_get_bounded_v1(
     reply_value(result)
 }
 
+fn stream_reply(handle: Option<i64>, bytes: &[u8], error: &str) -> RuntimeValue {
+    let tuple = rt_tuple_new(if handle.is_some() { 3 } else { 2 });
+    let body = unsafe { super::file_io::file_ops::bytes_to_runtime_array(bytes) };
+    let message = rt_string_new(error.as_ptr(), error.len() as u64);
+    if tuple.is_nil() || body.is_nil() || message.is_nil() { return RuntimeValue::NIL; }
+    let values = if let Some(handle) = handle {
+        vec![RuntimeValue::from_int(handle), body, message]
+    } else { vec![body, message] };
+    for (index, value) in values.into_iter().enumerate() {
+        if !rt_tuple_set(tuple, index as u64, value) { return RuntimeValue::NIL; }
+    }
+    tuple
+}
+
+#[no_mangle]
+pub extern "C" fn rt_win_https_stream_open_v1(url: RuntimeValue, address: RuntimeValue,
+    headers: RuntimeValue, timeout_ms: i64) -> RuntimeValue {
+    #[cfg(windows)]
+    let result = windows::stream_open(url, address, headers, timeout_ms);
+    #[cfg(not(windows))]
+    let result: Result<(i64, Vec<u8>), String> = {
+        let _ = (url, address, headers, timeout_ms);
+        Err("Windows HTTPS streaming is unavailable".into())
+    };
+    match result {
+        Ok((handle, bytes)) => {
+            let reply = stream_reply(Some(handle), &bytes, "");
+            if reply.is_nil() { rt_win_https_stream_close_v1(handle); }
+            reply
+        }
+        Err(error) => stream_reply(Some(-1), &[], &error),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_win_https_stream_read_v1(handle: i64, maximum: i64, remaining_ms: i64) -> RuntimeValue {
+    #[cfg(windows)]
+    let result = windows::stream_read(handle, maximum, remaining_ms);
+    #[cfg(not(windows))]
+    let result: Result<Vec<u8>, String> = {
+        let _ = (handle, maximum, remaining_ms);
+        Err("Windows HTTPS streaming is unavailable".into())
+    };
+    match result {
+        Ok(bytes) => stream_reply(None, &bytes, ""),
+        Err(error) => stream_reply(None, &[], &error),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_win_https_stream_close_v1(handle: i64) -> bool {
+    #[cfg(windows)]
+    { windows::stream_close(handle) }
+    #[cfg(not(windows))]
+    { let _ = handle; false }
+}
+
+#[cfg(test)]
+mod stream_carrier_tests {
+    use super::*;
+    use crate::value::collections::{rt_array_new, rt_tuple_get, rt_tuple_len, rt_string_len};
+    #[test]
+    fn refused_open_and_invalid_read_preserve_exact_error_carriers() {
+        let url_bytes = b"http://invalid.example/";
+        let url = rt_string_new(url_bytes.as_ptr(), url_bytes.len() as u64);
+        let address = rt_string_new(b"127.0.0.1".as_ptr(), 9);
+        let opened = rt_win_https_stream_open_v1(url, address, rt_array_new(0), 1);
+        assert_eq!(rt_tuple_len(opened), 3);
+        assert_eq!(rt_tuple_get(opened, 0).as_int(), -1);
+        assert!(rt_string_len(rt_tuple_get(opened, 2)) > 0);
+        let read = rt_win_https_stream_read_v1(-1, 1, 1);
+        assert_eq!(rt_tuple_len(read), 2);
+        assert!(rt_string_len(rt_tuple_get(read, 1)) > 0);
+        assert!(!rt_win_https_stream_close_v1(-1));
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -252,6 +329,7 @@ mod windows {
             connection: OwnedHandle,
             headers: Vec<u16>,
             address: Vec<u16>,
+            observed: &mut Option<std::sync::Weak<Context>>,
         ) -> Result<Self, String> {
             let context = Arc::new(Context {
                 state: Mutex::new(Completion::default()),
@@ -262,6 +340,7 @@ mod windows {
                 _connection: connection,
                 _session: session,
             });
+            *observed = Some(Arc::downgrade(&context));
             let raw = Arc::into_raw(Arc::clone(&context));
             let mut request = Self {
                 handle,
@@ -368,10 +447,10 @@ mod windows {
             })
         }
     }
-    impl Drop for Request {
-        fn drop(&mut self) {
+    impl Request {
+        fn close_once(&mut self) -> bool {
             if self.handle.is_null() {
-                return;
+                return false;
             }
             self.context
                 .state
@@ -389,7 +468,11 @@ mod windows {
             // Published contexts are released ONLY by HANDLE_CLOSING. If
             // close fails, deliberately retain the raw Arc and parents rather
             // than freeing buffers still reachable by Windows.
+            closed
         }
+    }
+    impl Drop for Request {
+        fn drop(&mut self) { self.close_once(); }
     }
 
     fn text(value: RuntimeValue, maximum: usize) -> Result<String, String> {
@@ -511,6 +594,11 @@ mod windows {
     }
 
     fn open_request(url: &str, address: &str, headers: &str, deadline: Instant) -> Result<Request, String> {
+        open_request_observed(url, address, headers, deadline, &mut None)
+    }
+
+    fn open_request_observed(url: &str, address: &str, headers: &str, deadline: Instant,
+        observed: &mut Option<std::sync::Weak<Context>>) -> Result<Request, String> {
         address
             .parse::<Ipv4Addr>()
             .map_err(|_| "invalid HTTPS connection address")?;
@@ -552,7 +640,7 @@ mod windows {
         if raw.is_null() {
             return Err(error("HTTP request setup failed"));
         }
-        let request = Request::new(raw, session, connection, wide(headers), wide(address))?;
+        let request = Request::new(raw, session, connection, wide(headers), wide(address), observed)?;
         if host != address {
             if unsafe {
                 WinHttpSetOption(
@@ -656,8 +744,149 @@ mod windows {
         })
     }
 
+    struct Stream {
+        request: Option<Request>,
+        deadline: Instant,
+        failed: bool,
+        eof: bool,
+    }
+    // WinHTTP has no caller-thread affinity. The per-lease mutex serializes
+    // initiation, completion wait, read-buffer copy and close across callers.
+    // Request/Context keep callback-owned storage alive through HANDLE_CLOSING.
+    unsafe impl Send for Stream {}
+
+    #[derive(Default)]
+    struct StreamSlot {
+        generation: u32,
+        opening: bool,
+        lease: Option<Arc<Mutex<Stream>>>,
+        retiring: Option<std::sync::Weak<Context>>,
+    }
+    fn stream_slots() -> &'static Mutex<Vec<StreamSlot>> {
+        static SLOTS: std::sync::OnceLock<Mutex<Vec<StreamSlot>>> = std::sync::OnceLock::new();
+        SLOTS.get_or_init(|| Mutex::new((0..32).map(|_| StreamSlot::default()).collect()))
+    }
+    fn stream_token(token: i64) -> Option<(usize, u32)> {
+        if token <= 0 || token > ((u32::MAX as i64) << 6) + 32 { return None; }
+        let low = (token & 63) as usize;
+        let generation = (token >> 6) as u32;
+        if low == 0 || low > 32 || generation == 0 { return None; }
+        Some((low - 1, generation))
+    }
+    fn stream_lookup(token: i64) -> Result<Arc<Mutex<Stream>>, String> {
+        let (index, generation) = stream_token(token).ok_or("invalid HTTPS stream handle")?;
+        let slots = stream_slots().lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &slots[index];
+        if slot.generation != generation { return Err("stale HTTPS stream handle".into()); }
+        slot.lease.clone().ok_or_else(|| "closed HTTPS stream handle".into())
+    }
+    fn stream_headers(request: &Request) -> Result<Vec<u8>, String> {
+        let mut needed = 0u32;
+        unsafe { WinHttpQueryHeaders(request.handle, 22, null(), null_mut(), &mut needed, null_mut()); }
+        if needed == 0 || needed > 32770 || needed % 2 != 0 { return Err("invalid HTTPS stream header size".into()); }
+        let mut raw = vec![0u16; needed as usize / 2 + 1];
+        if unsafe { WinHttpQueryHeaders(request.handle, 22, null(), raw.as_mut_ptr().cast(), &mut needed, null_mut()) } == 0
+            || needed as usize / 2 >= raw.len() { return Err(error("HTTPS stream headers failed")); }
+        let raw = String::from_utf16(&raw[..needed as usize / 2]).map_err(|_| "invalid HTTPS stream headers")?;
+        let raw = raw.trim_end_matches('\0');
+        if raw.len() > 16384 || !raw.is_ascii() || !raw.ends_with("\r\n\r\n") {
+            return Err("invalid HTTPS stream headers".into());
+        }
+        Ok(raw.as_bytes().to_vec())
+    }
+    pub(super) fn stream_open(url: RuntimeValue, address: RuntimeValue, headers: RuntimeValue,
+        timeout_ms: i64) -> Result<(i64, Vec<u8>), String> {
+        if !(1..=i32::MAX as i64).contains(&timeout_ms) { return Err("invalid HTTPS stream timeout".into()); }
+        let url = text(url, 65536)?;
+        let address = text(address, 15)?;
+        let headers = request_headers(headers)?;
+        let (index, token) = {
+            let mut slots = stream_slots().lock().unwrap_or_else(|e| e.into_inner());
+            let index = slots.iter().position(|slot| !slot.opening && slot.lease.is_none()
+                && slot.retiring.as_ref().map_or(true, |weak| weak.strong_count() == 0)
+                && slot.generation < u32::MAX).ok_or("HTTPS stream lease limit")?;
+            let slot = &mut slots[index];
+            slot.generation += 1;
+            slot.opening = true;
+            slot.retiring = None;
+            (index, ((slot.generation as i64) << 6) | (index as i64 + 1))
+        };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        let mut observed = None;
+        // No network operation executes while holding the global slot mutex.
+        let result = (|| {
+            let mut request = open_request_observed(&url, &address, &headers, deadline, &mut observed)?;
+            request.send(deadline)?;
+            request.receive(deadline)?;
+            let raw = stream_headers(&request)?;
+            remaining(deadline)?;
+            Ok((request, raw))
+        })();
+        let mut slots = stream_slots().lock().unwrap_or_else(|e| e.into_inner());
+        let slot = &mut slots[index];
+        slot.opening = false;
+        slot.retiring = observed;
+        match result {
+            Ok((request, raw)) => {
+                slot.lease = Some(Arc::new(Mutex::new(Stream { request: Some(request), deadline, failed: false, eof: false })));
+                Ok((token, raw))
+            }
+            Err(error) => Err(error),
+        }
+    }
+    pub(super) fn stream_read(token: i64, maximum: i64, remaining_ms: i64) -> Result<Vec<u8>, String> {
+        if !(1..=8192).contains(&maximum) || !(1..=i32::MAX as i64).contains(&remaining_ms) {
+            return Err("invalid HTTPS stream read bounds".into());
+        }
+        let lease = stream_lookup(token)?;
+        let mut stream = lease.try_lock().map_err(|_| "HTTPS stream is busy")?;
+        if stream.failed { return Err("HTTPS stream has failed".into()); }
+        let deadline = stream.deadline.min(Instant::now() + Duration::from_millis(remaining_ms as u64));
+        if let Err(error) = remaining(deadline) { stream.failed = true; return Err(error); }
+        if stream.eof { return Ok(Vec::new()); }
+        let result = (|| {
+            let request = stream.request.as_mut().ok_or("HTTPS stream is closed")?;
+            let count = request.read(maximum as usize, deadline)?;
+            remaining(deadline)?;
+            if count > maximum as usize { return Err("invalid HTTPS stream read count".into()); }
+            let bytes = unsafe { std::slice::from_raw_parts(request.context.buffer.get().cast::<u8>(), count) };
+            Ok(bytes.to_vec())
+        })();
+        match result {
+            Ok(bytes) => { if bytes.is_empty() { stream.eof = true; } Ok(bytes) }
+            Err(error) => { stream.failed = true; Err(error) }
+        }
+    }
+    pub(super) fn stream_close(token: i64) -> bool {
+        let Ok(lease) = stream_lookup(token) else { return false; };
+        let Ok(mut stream) = lease.try_lock() else { return false; };
+        let Some((index, generation)) = stream_token(token) else { return false; };
+        {
+            let mut slots = stream_slots().lock().unwrap_or_else(|e| e.into_inner());
+            let slot = &mut slots[index];
+            if slot.generation != generation || !slot.lease.as_ref().is_some_and(|live| Arc::ptr_eq(live, &lease)) {
+                return false;
+            }
+            slot.lease = None;
+        }
+        // Slot remains retiring while callback ownership is live. Drop outside
+        // global lock; close consumes the public token even if cancellation lags.
+        stream.request.take().map_or(false, |mut request| request.close_once())
+    }
+
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn stream_tokens_and_invalid_reads_refuse_without_network() {
+            assert!(super::stream_token(-1).is_none());
+            assert!(super::stream_token(64).is_none());
+            assert!(super::stream_token(97).is_none());
+            assert_eq!(super::stream_token(65), Some((0, 1)));
+            assert!(super::stream_read(65, 8193, 1).is_err());
+            assert!(super::stream_read(-1, 1, 1).is_err());
+            assert!(!super::stream_close(-1));
+        }
+
         use super::*;
         #[test]
         fn https_authority_rejects_credentials_fragments_and_control_injection() {

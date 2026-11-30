@@ -1624,6 +1624,10 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("native_http_send", &[I64, I64], &[I64, I64]),
     // Lossless runtime-value tuple: status, reason, raw headers, body bytes, transport error.
     RuntimeFuncSpec::new("rt_http_request_v2", &[I64, I64, I64, I64, I64], &[I64]),
+    // Retained WinHTTP stream: raw tuple carriers, unboxed scalar lease/counts.
+    RuntimeFuncSpec::new("rt_win_https_stream_open_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win_https_stream_read_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_win_https_stream_close_v1", &[I64], &[I8]),
     // =========================================================================
     // Coverage instrumentation operations
     // =========================================================================

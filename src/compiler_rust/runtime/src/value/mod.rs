@@ -397,6 +397,7 @@ pub use sffi::{fractional_seconds_to_millis, rt_time_now_seconds, rt_time_now_se
 
 // Re-export environment & process SFFI functions
 pub use sffi::bounded_win_https::rt_win_https_get_bounded_v1;
+pub use sffi::bounded_win_https::{rt_win_https_stream_open_v1, rt_win_https_stream_read_v1, rt_win_https_stream_close_v1};
 pub use sffi::{
     rt_condition_probe, rt_decision_probe, rt_env_all, rt_env_cwd, rt_env_exists, rt_env_get, rt_env_get_i64, rt_env_get_raw,
     rt_package_host_evidence,

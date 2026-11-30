@@ -16624,6 +16624,23 @@ static int64_t rt_http_v2_tuple(int64_t status,
     return tuple;
 }
 
+/* Runtime-tuple carrier shared by native Windows streaming and fail-closed
+ * non-Windows definitions. Payload is always a copied packed byte array. */
+static int64_t rt_win_stream_result_v1(int with_handle, int64_t handle,
+        const uint8_t* data, size_t length, const char* error) {
+    SplArray* bytes = rt_byte_array_new_len((uint64_t)length);
+    if (!bytes) return rt_core_nil();
+    RtCoreArray* array = rt_core_array_ptr(bytes);
+    if (length) memcpy(array->data, data, length);
+    int64_t tuple = rt_tuple_new(with_handle ? 3 : 2);
+    if (tuple == rt_core_nil()) return tuple;
+    int at = 0;
+    if (with_handle) rt_tuple_set(tuple, at++, rt_value_int(handle));
+    rt_tuple_set(tuple, at++, (int64_t)(uintptr_t)bytes);
+    rt_tuple_set(tuple, at, rt_string_new((const uint8_t*)error, strlen(error)));
+    return tuple;
+}
+
 static int64_t rt_http_download_tuple(int64_t status, uint64_t bytes, const char* error) {
     int64_t tuple = rt_tuple_new(3);
     if (tuple == rt_core_nil()) return rt_core_nil();
@@ -17338,7 +17355,13 @@ static int rt_http_win_timeout(int64_t deadline_ms) {
 /* Same contract as the POSIX rt_http_perform: http:// (and https:// with
  * WinHTTP's default certificate validation, never relaxed), no redirect
  * following, caller-supplied limits, exact binary bodies, overall deadline. */
-static int rt_http_win_perform(const char* method, const char* url, RtCoreArray* headers,
+typedef struct {
+    HINTERNET request;
+    SimpleHttpWinAsyncV1* owner;
+    int64_t deadline_ms;
+} SimpleHttpWinRetainedStreamV1;
+
+static int rt_http_win_perform_internal_v1(const char* method, const char* url, RtCoreArray* headers,
                            const uint8_t* body, size_t body_len, int64_t timeout_ms,
                            size_t max_response_body, DWORD max_raw_header_bytes,
                            const char* connect_address,
@@ -17346,7 +17369,8 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
                            uint8_t** body_out, size_t* body_len_out,
                            uint8_t** reason_out, size_t* reason_len_out,
                            uint8_t** headers_out, size_t* headers_len_out,
-                           char* error, size_t error_cap) {
+                           char* error, size_t error_cap, SimpleHttpWinRetainedStreamV1* retained) {
+    if (retained) memset(retained, 0, sizeof(*retained));
     *status_out = -1; *body_out = NULL; *body_len_out = 0;
     if (reason_out) *reason_out = NULL;
     if (reason_len_out) *reason_len_out = 0;
@@ -17456,7 +17480,9 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
             rt_http_win_error(GetLastError(), error, error_cap, "HTTP redirect policy failed"); goto done;
         }
         DWORD no_cookies = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-        (void)WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &no_cookies, sizeof(no_cookies));
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &no_cookies, sizeof(no_cookies)) && retained) {
+            rt_http_win_error(GetLastError(), error, error_cap, "HTTP authentication/cookie disable failed"); goto done;
+        }
         int t = rt_http_win_timeout(deadline_ms);
         if (t < 0) { snprintf(error, error_cap, "HTTP request timed out"); goto done; }
         if (t > 0 && !WinHttpSetTimeouts(request, t, t, t, t)) {
@@ -17533,12 +17559,30 @@ static int rt_http_win_perform(const char* method, const char* url, RtCoreArray*
             if (n == 0) { free(reason); reason = NULL; }
             *reason_out = reason; if (reason_len_out) *reason_len_out = n;
         }
-        if (headers_out && hend > hstart) {
+        if (retained && headers_out) {
+            size_t full_end = wlen;
+            while (full_end > 0 && raw_headers[full_end - 1] == L'\0') full_end--;
+            size_t n = 0;
+            uint8_t* block = rt_http_win_narrow(raw_headers, full_end, &n);
+            if (!block || n < 4 || memcmp(block + n - 4, "\r\n\r\n", 4)) {
+                free(block); snprintf(error, error_cap, "invalid streaming HTTP header framing"); goto done;
+            }
+            *headers_out = block; if (headers_len_out) *headers_len_out = n;
+        } else if (headers_out && hend > hstart) {
             size_t n = 0;
             uint8_t* block = rt_http_win_narrow(raw_headers + hstart, hend - hstart, &n);
             if (!block) { snprintf(error, error_cap, "out of memory"); goto done; }
             *headers_out = block; if (headers_len_out) *headers_len_out = n;
         }
+    }
+    if (retained) {
+        if (!headers_out || !headers_len_out || *headers_len_out > 16384) {
+            snprintf(error, error_cap, "HTTP streaming header limit"); goto done;
+        }
+        retained->request = request; retained->owner = async_owner;
+        retained->deadline_ms = deadline_ms;
+        request = NULL; async_owner = NULL;
+        ok = 1; goto done;
     }
     {
         size_t received = 0, capacity = max_response_body < 8192 ? max_response_body : 8192;
@@ -17587,12 +17631,30 @@ done:
         if (headers_out && *headers_out) { free(*headers_out); *headers_out = NULL; }
         if (headers_len_out) *headers_len_out = 0;
     }
+    if (retained && async_owner) {
+        /* Failed opens retain their caller reference until final retirement. */
+        retained->owner = async_owner; retained->deadline_ms = deadline_ms;
+        async_owner = NULL;
+    }
     simple_http_win_async_release_v1(async_owner);
     if (connect) WinHttpCloseHandle(connect);
     if (session) WinHttpCloseHandle(session);
     free(response); free(raw_headers); free(header_block);
     free(wurl); free(wmethod); free(whost); free(wpath); free(wheaders); free(waddress);
     return ok;
+}
+
+static int rt_http_win_perform(const char* method, const char* url, RtCoreArray* headers,
+                           const uint8_t* body, size_t body_len, int64_t timeout_ms,
+                           size_t max_response_body, DWORD max_raw_header_bytes,
+                           const char* connect_address, int64_t* status_out,
+                           uint8_t** body_out, size_t* body_len_out,
+                           uint8_t** reason_out, size_t* reason_len_out,
+                           uint8_t** headers_out, size_t* headers_len_out,
+                           char* error, size_t error_cap) {
+    return rt_http_win_perform_internal_v1(method, url, headers, body, body_len, timeout_ms,
+        max_response_body, max_raw_header_bytes, connect_address, status_out, body_out, body_len_out,
+        reason_out, reason_len_out, headers_out, headers_len_out, error, error_cap, NULL);
 }
 
 static int rt_http_perform(const char* method, const char* url, RtCoreArray* headers,
@@ -17606,6 +17668,8 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
         reason_out, reason_len_out, headers_out, headers_len_out, error, error_cap);
 }
 #endif
+
+#include "platform/runtime_http_win_stream_private.h"
 
 int64_t rt_win_https_get_bounded_v1(int64_t url_value, int64_t address_value, int64_t headers_value,
                                    int64_t timeout_ms, int64_t max_body) {

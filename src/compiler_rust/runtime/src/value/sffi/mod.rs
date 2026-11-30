@@ -169,6 +169,7 @@ pub use file_io::*;
 // Phase 7
 pub use env_process::*;
 pub use bounded_win_https::rt_win_https_get_bounded_v1;
+pub use bounded_win_https::{rt_win_https_stream_open_v1, rt_win_https_stream_read_v1, rt_win_https_stream_close_v1};
 
 // Phase 7B
 pub use dyncall::*;
