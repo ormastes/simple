@@ -1,5 +1,8 @@
-# Pure byte-oriented USTAR writer for regular files. Filesystem collection,
+# Pure byte-oriented USTAR reader and writer for regular files. Filesystem collection,
 # PAX, compression and extraction belong to separate layers.
+use std.common.encoding.external_text.{bytes_to_text_checked}
+use std.common.string_core.{char_from_code}
+
 pub struct UstarFile:
     path: text
     mode: i64
@@ -116,3 +119,131 @@ pub fn ustar_write(files: [UstarFile], max_bytes: i64) -> Result<[u8], text>:
         out.push(0u8)
         index = index + 1
     Ok(out)
+
+fn _ustar_zero_range(data: [u8], start: i64, end: i64) -> bool:
+    var index = start
+    while index < end:
+        if data[index] != 0u8:
+            return false
+        index = index + 1
+    true
+
+fn _ustar_read_octal(data: [u8], start: i64, width: i64) -> Result<i64, text>:
+    val end = start + width
+    var index = start
+    while index < end and data[index] == 32u8:
+        index = index + 1
+    val digits_start = index
+    var value: i64 = 0
+    while index < end:
+        val byte = data[index] as i64
+        if byte < 48 or byte > 55:
+            break
+        value = value * 8 + (byte - 48)
+        index = index + 1
+    if index == digits_start or index == end:
+        return Err("Invalid USTAR octal field")
+    while index < end:
+        val byte = data[index]
+        if byte != 0u8 and byte != 32u8:
+            return Err("Invalid USTAR octal field terminator")
+        index = index + 1
+    Ok(value)
+
+fn _ustar_read_path_field(data: [u8], start: i64, width: i64) -> Result<text, text>:
+    val end = start + width
+    var index = start
+    var bytes: [u8] = []
+    var ascii = true
+    while index < end and data[index] != 0u8:
+        val byte = data[index]
+        if byte >= 128u8:
+            ascii = false
+        bytes.push(byte)
+        index = index + 1
+    if not _ustar_zero_range(data, index, end):
+        return Err("Invalid USTAR path padding")
+    if ascii:
+        var chars: [text] = []
+        for byte in bytes:
+            val character = byte as i64
+            if character < 32 or character == 127:
+                return Err("Invalid USTAR path byte")
+            chars.push(char_from_code(character))
+        return Ok(chars.join(""))
+    match bytes_to_text_checked(bytes):
+        case Err(_): return Err("Invalid UTF-8 in USTAR path")
+        case Ok(path):
+            if path == nil or path.byte_len() != bytes.len():
+                return Err("Cannot decode UTF-8 USTAR path")
+            var offset = 0
+            while offset < bytes.len():
+                if path.byte_at(offset) != (bytes[offset] as i64):
+                    return Err("UTF-8 USTAR path did not preserve its bytes")
+                offset = offset + 1
+            return Ok(path)
+
+# Read a bounded in-memory archive and return only validated regular files.
+# Callers must apply host pathname/collision rules before any filesystem write.
+pub fn ustar_read(data: [u8], max_bytes: i64, max_files: i64) -> Result<[UstarFile], text>:
+    val length = data.len() as i64
+    if length < 1024 or length > max_bytes or length % 512 != 0 or max_files < 0:
+        return Err("Invalid USTAR archive bounds")
+    var files: [UstarFile] = []
+    var seen: Dict<text, bool> = {}
+    var start = 0
+    while start <= length - 512:
+        val header_end = start + 512
+        val zero_header = _ustar_zero_range(data, start, header_end)
+        if zero_header:
+            if length - start < 1024 or not _ustar_zero_range(data, start + 512, length):
+                return Err("Invalid USTAR terminator")
+            return Ok(files)
+        if files.len() >= max_files:
+            return Err("USTAR member limit exceeded")
+        val magic = _ustar_read_path_field(data, start + 257, 6)?
+        if magic != "ustar" or data[start + 263] != 48u8 or data[start + 264] != 48u8:
+            return Err("Unsupported USTAR header")
+        val kind = data[start + 156]
+        if kind != 0u8 and kind != 48u8:
+            return Err("Unsupported USTAR entry type")
+        val expected_checksum = _ustar_read_octal(data, start + 148, 8)?
+        var checksum = 0
+        var position = 0
+        while position < 512:
+            var byte = 32
+            if position < 148 or position >= 156:
+                byte = data[start + position] as i64
+            checksum = byte + checksum
+            position = position + 1
+        if checksum != expected_checksum:
+            return Err("USTAR header checksum mismatch")
+        val name = _ustar_read_path_field(data, start, 100)?
+        if name == "":
+            return Err("Empty USTAR member name")
+        val prefix = _ustar_read_path_field(data, start + 345, 155)?
+        val path = if prefix == "": name else: prefix + "/" + name
+        val _parts = _ustar_path_parts(path)?
+        if seen.contains_key(path):
+            return Err("Duplicate USTAR path: {path}")
+        seen[path] = true
+        val mode = _ustar_read_octal(data, start + 100, 8)?
+        if mode > 511:
+            return Err("USTAR mode must contain only file permission bits")
+        val size = _ustar_read_octal(data, start + 124, 12)?
+        val payload_start = start + 512
+        val padding = (512 - size % 512) % 512
+        if size + padding > length - payload_start:
+            return Err("Truncated USTAR member")
+        val payload_end = payload_start + size
+        val next = payload_end + padding
+        if not _ustar_zero_range(data, payload_end, next):
+            return Err("Nonzero USTAR payload padding")
+        var payload: [u8] = []
+        var offset = payload_start
+        while offset < payload_end:
+            payload.push(data[offset])
+            offset = offset + 1
+        files.push(UstarFile(path: path, mode: mode, data: payload))
+        start = next
+    Err("USTAR archive is missing its terminator")

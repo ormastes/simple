@@ -28,9 +28,16 @@ WP1 has a pure-Simple, bounded USTAR writer for regular files in
 `test/diagnostic/ustar_write_probe.spl` successfully and checked selected header
 bytes against Python's independent `tarfile.USTAR_FORMAT` fixture. It also
 verified binary payload bytes, padding, and refusal of duplicate paths,
-traversal, and an output over the limit. This is writer-level evidence.
-Streaming, USTAR reading, PAX, gzip integration, and safe extraction remain
-open, so PACK-01 through PACK-04 stay pending.
+traversal, and an output over the limit. The bounded regular-file reader
+recovered the prefixed path, mode, and binary bytes and rejected an excessive
+member count and corrupted header. Its candidate diagnostic then stopped at
+an unsupported test-side array slice, which the probe now replaces with a
+copy. The final truncation assertion has not executed. Logs use `ustar-read-`
+under `build/pkg-registration-hash-diagnostic/`. ASCII conversion now uses a
+one-byte substring to avoid rc.71 treating text indexing as array indexing.
+Streaming, independent reader interoperability, Unicode runtime verification,
+PAX, gzip integration, and safe extraction remain open. PACK-01 through
+PACK-04 stay pending.
 
 ## Ordered packages and completion evidence
 
