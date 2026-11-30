@@ -74,6 +74,7 @@ descriptor:
     profile: release
   compatibility:
     package_epoch: 3
+  dependencies: []
 entries:
   - path: lib/greeting/greeting.spl
     mode: 420
@@ -82,7 +83,7 @@ entries:
 Place the file in `payload/lib/greeting/greeting.spl`, then pass absolute paths to the packer and
 inspect the result. Set the variant to the host and ABI the payload was built
 for. A pack receipt records the archive digest and size. `--release-sidecar`
-prints metadata for a separate admission step.
+prints metadata for a separate admission step and requires the explicit dependency array shown above.
 
 ```powershell
 $project = (Get-Location).Path

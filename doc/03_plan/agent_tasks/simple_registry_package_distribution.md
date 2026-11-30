@@ -654,6 +654,23 @@ The full release executable hit an independent convergence-command MIR error
 on the available producer. Inventory validation projects requirements only;
 compiler and tool availability still depends on admitted receipts.
 
+## Native Windows package view and publication preflight evidence
+
+The `cf7241ea0d0` package CLI (SHA-256 `0b75ab60f7063eda8fd7b75252bb2454c85d1fa75fda82b00da43667aa424b3e`) created a live
+path view from a Windows project whose path contained spaces. Frozen replay
+preserved the lock bytes, the view reflected publisher edits, and updating and
+removing the owned alias preserved both source directories. Installation over
+a foreign directory refused and preserved its sentinel and manifest bytes.
+
+The same executable validated the exact archive and canonical sidecar from
+`pkg pack --release-sidecar` with an explicit `dependencies: []` for the
+fixture. Its validated digest matched a separately calculated SHA-256. An
+incorrect expected version and an invocation without `--dry-run` both refused.
+The validation preserved the input files and their write times.
+`test/fixtures/pkg/verify_windows_package_cli.py` records the fixture cases.
+This Windows result covers `pkg publish --dry-run`; the compatibility publish
+commands and POSIX view runtime remain separate qualification targets.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
