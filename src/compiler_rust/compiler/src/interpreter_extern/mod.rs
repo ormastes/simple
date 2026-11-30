@@ -2865,6 +2865,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_value_as_bool", sffi_value::rt_value_as_bool_fn);
     insert_simple!("rt_value_as_float", sffi_value::rt_value_as_float_fn);
     insert_simple!("rt_value_as_int", sffi_value::rt_value_as_int_fn);
+    insert_simple!("rt_value_unbox_int", sffi_value::rt_value_unbox_int_fn);
     insert_simple!("rt_value_bool", sffi_value::rt_value_bool_fn);
     insert_simple!("rt_value_float", sffi_value::rt_value_float_fn);
     insert_simple!("rt_value_int", sffi_value::rt_value_int_fn);

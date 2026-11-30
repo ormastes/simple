@@ -733,6 +733,12 @@ roundtrip, plus path, length and mode rejection checks. This covers the local
 stage components. The authenticated HTTP route and generation activation
 require the separate native install fixture.
 
+Four focused Windows Rust tests passed. They exercised refusal carriers,
+generation-tagged token and read bounds, the interpreter read bridge, and
+the registered integer unbox dispatch for a tagged handle. The qualification
+found and corrected a private-module import and missing interpreter dispatch.
+The signed native HTTPS install fixture remains the end-to-end evidence gate.
+
 ## SimpleOS credential compatibility
 
 The legacy SimpleOS registry compares complete records from its existing

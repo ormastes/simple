@@ -2,7 +2,7 @@
 //! as rt_tuple_new/get/len, not an independently re-encoded typed response.
 use crate::error::CompileError;
 use crate::value::Value;
-use simple_runtime::value::collections::{rt_array_new, rt_array_push, rt_array_free, rt_string_new, rt_string_free};
+use simple_runtime::value::{rt_array_new, rt_array_push, rt_array_free, rt_string_new, rt_string_free};
 use simple_runtime::value::sffi::bounded_win_https;
 use simple_runtime::RuntimeValue;
 
@@ -88,6 +88,32 @@ pub fn close(args: &[Value]) -> Result<Value, CompileError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stream_facade_unboxes_registered_runtime_tuple_handle_words() {
+        use std::collections::HashMap;
+        use crate::value::Env;
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let methods = HashMap::new();
+        let handler = super::super::EXTERN_DISPATCH
+            .get("rt_value_unbox_int")
+            .expect("facade dependency must be registered");
+        // Scalar carrier test, not authorization to use these numbers as leases.
+        for expected in [-1, 65, ((u32::MAX as i64) << 6) + 32] {
+            let tuple = simple_runtime::value::rt_tuple_new(1);
+            assert!(simple_runtime::value::rt_tuple_set(
+                tuple,
+                0,
+                RuntimeValue::from_int(expected)
+            ));
+            let field =
+                super::super::conversion::rt_tuple_get_fn(&[Value::Int(tuple.to_raw() as i64), Value::Int(0)]).unwrap();
+            let decoded = handler(&[field], &mut env, &mut functions, &mut classes, &enums, &methods).unwrap();
+            assert!(matches!(decoded, Value::Int(actual) if actual == expected));
+        }
+    }
     #[test]
     fn invalid_handles_return_raw_tuple_errors_and_never_eof() {
         let Value::Int(raw) = read(&[Value::Int(-1), Value::Int(1), Value::Int(1)]).unwrap() else {
