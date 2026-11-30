@@ -835,6 +835,18 @@ The installed payload preserved its original SHA-256, reported
 `SIMPLE_LIB` override. This covers the compiler and notice payload. The
 full runtime closure and independent release admission remain open.
 
+Windows package client `78affe789cc` (binary SHA-256
+`66e511d654940cd0467137e48cc91a806cb5ffd10d8c09f9d406a1c6bfaf502b`)
+produced the same 550,728-byte fixed/stored gzip archive on two pack runs.
+Independent gzip, tar and SHA-256 readers checked its exact bytes, payload
+and canonical release-sidecar binding. The client installed that archive
+from an independently signed local snapshot and verified the payload.
+The archive SHA-256 is
+`181aab1ba2195574ceab41ebbf0c71ee8f8aeb239809ccf98ec4926bffda7c7d`.
+The same executable passed the scoped immutable GitHub metadata mock and
+reported stable owner ID `2378857` and repository ID `1477678732` in the
+live review of the `@ormastes/greeting` repository binding.
+
 ## SimpleOS credential compatibility
 
 The legacy SimpleOS registry compares complete records from its existing

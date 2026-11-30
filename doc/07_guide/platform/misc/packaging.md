@@ -247,7 +247,10 @@ Select `--streaming-fixed` to use deterministic 32 KiB DEFLATE blocks. Each
 block uses fixed Huffman compression when it takes fewer bytes and stored
 encoding otherwise. Both options produce the same tar/gzip package format.
 The packer reports the exact compressed length and digest for either option.
-The fixed profile's native interoperability fixture is pending.
+The native Windows fixture checked deterministic output, independently decoded
+the gzip and tar, and installed the mixed fixed/stored archive from a signed
+local snapshot. Its 1,048,605-byte fixture payload produced a 550,728-byte
+archive. That ratio is specific to the fixture.
 
 The packer hashes the planned files before building the integrity table. It
 checks the hashes again while writing the archive to a private stage. It then
@@ -328,6 +331,8 @@ qualification, moderation, and admission remain required. The controlled
 mock fixture checks accepted metadata and refuses mutable releases, drafts,
 wrong digests and moved tags. This fixture passed with the native Windows
 client and scoped mock launcher. Live release-asset verification is pending.
+The same native client reported the expected stable owner and repository IDs
+for the registered greeting package in a live GitHub repository lookup.
 
 The RC.71 interpreter SSpec run stopped in `test_db_lane_main.spl` before
 executing the assertions, with `invalid operands for <=`. The native mock
