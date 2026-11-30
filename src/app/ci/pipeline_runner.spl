@@ -101,24 +101,36 @@ pub fn node_boot_id() -> text:
 fn engine_present(engine: text) -> bool:
     process_run_timeout(engine, ["--version"], 5000).2.to_i64() == 0
 
-# True when this host permits the namespace work a rootless container needs.
+# Podman's own rootless user namespace, observed through the engine.
 #
-# This is a POSITIVE probe, not a capability list read: it nests a mount
-# namespace inside a user namespace, which is exactly what rootless podman's
-# and runc's nsexec do, and exactly what fails where unprivileged user
-# namespaces are restricted. Checking `--version` alone reports available on a
-# host where every launch fails.
-fn userns_nesting() -> (bool, text):
-    val ns = process_run_timeout("unshare", ["--user", "--mount", "true"], 5000)
-    if ns.2.to_i64() != 0:
-        return (false, ns.1.trim())
-    (true, "")
+# This is a POSITIVE probe through the engine, not a generic namespace test.
+# On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, a bare
+# `unshare --user --mount true` is denied (no AppArmor profile grants the
+# `unshare` binary userns) while Podman, which carries its own profile, launches
+# rootless containers normally — measured 2026-12-01. `newuidmap --version`
+# is not a probe either: it has no such flag and exits 1 even when installed.
+# `podman unshare cat /proc/self/{uid,gid}_map` runs Podman's real userns
+# setup, including the setuid `newuidmap`/`newgidmap` calls; more than one
+# mapped range in EACH map proves the subordinate ids a multi-user image needs.
+fn podman_mapped_ranges(map_file: text) -> (i64, text):
+    val r = process_run_timeout(ENGINE_PODMAN, ["unshare", "cat", map_file], 15000)
+    if r.2.to_i64() != 0:
+        return (-1, r.1.trim())
+    var ranges = 0
+    for line in r.0.split("\n"):
+        if line.trim() != "":
+            ranges = ranges + 1
+    (ranges, "")
 
-# True when a rootless engine can map a range of subordinate ids. Without
-# `newuidmap`/`newgidmap` a rootless container is confined to a single id, which
-# most images cannot run under.
-fn subid_mapping() -> bool:
-    engine_present("newuidmap")
+fn podman_userns_mapping() -> (bool, text):
+    for map_file in ["/proc/self/uid_map", "/proc/self/gid_map"]:
+        val mapped = podman_mapped_ranges(map_file)
+        if mapped.0 < 0:
+            return (false, "userns-unavailable (" + mapped.1 + ")")
+        if mapped.0 < 2:
+            return (false, "subordinate-id-mapping-absent (podman unshare " + map_file +
+                " has " + mapped.0.to_text() + " range)")
+    (true, "")
 
 # Reject unsupported names before any engine invocation.
 pub fn container_engine_error(engine: text) -> text:
@@ -165,17 +177,12 @@ pub fn probe_container_lane(engine: text = ENGINE_PODMAN) -> ProbeV1:
             reason: availability_error)
 
     if engine == ENGINE_PODMAN:
-        val nest = userns_nesting()
-        if nest.0 and subid_mapping():
+        val mapping = podman_userns_mapping()
+        if mapping.0:
             return ProbeV1(available: true, engine: ENGINE_PODMAN, privilege: PRIVILEGE_ROOTLESS,
-                reason: "podman present, user+mount namespace nesting permitted, subordinate id mapping available")
-        var why = ""
-        if not nest.0:
-            why = "userns-nesting-denied (" + nest.1 + ")"
-        else:
-            why = "subordinate-id-mapping-absent (newuidmap/newgidmap missing)"
+                reason: "podman present, its rootless user namespace maps subordinate ids")
         return ProbeV1(available: false, engine: "", privilege: PRIVILEGE_UNKNOWN,
-            reason: "podman-rootless-unavailable: " + why)
+            reason: "podman-rootless-unavailable: " + mapping.1)
 
     if engine == ENGINE_DOCKER:
         # Docker's engine runs as root and the client needs socket access; a
