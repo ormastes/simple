@@ -85,6 +85,9 @@ fn registration_request_content(registry_id: text, package_id: text, repository:
 
 fn registration_request_id(registry_id: text, package_id: text, repository: text) -> Result<text, text>:
     val content = registration_request_content(registry_id, package_id, repository)?
+    registration_hash_text(content)
+
+fn registration_hash_text(content: text) -> Result<text, text>:
     var hash = sha256_stream_v1_new()
     # The canonical request is small. Feed its exact bytes to the pure stream
     # without depending on the optional native text-to-byte-array provider.
@@ -168,6 +171,22 @@ fn registration_registry_path(path: text) -> Result<text, text>:
 
 fn register_local_submission(registry_path: text, package_id: text, repository: text) -> Result<RegistrationSubmission, text>:
     val root = registration_registry_path(registry_path)?
+    val registry_id = registration_descriptor_id(root)?
+    val content = registration_record(registry_id, package_id, repository)?
+    val request_id = registration_request_id(registry_id, package_id, repository)?
+    val submissions = "{root}/submissions"
+    if not dir_is_real_no_follow(submissions):
+        if not dir_create_all(submissions) or not dir_is_real_no_follow(submissions):
+            return Err("Cannot create a real development submissions directory")
+    val path = "{submissions}/{request_id}.sdn"
+    val created = file_create_exclusive(path, content)
+    var receipt = read_registration_submission(path)?
+    if receipt.registry_id != registry_id or receipt.package_id != package_id or receipt.repository != repository:
+        return Err("Conflicting registration request already exists")
+    receipt.reused = not created
+    Ok(receipt)
+
+fn registration_descriptor_id(root: text) -> Result<text, text>:
     val descriptor = registration_parse(file_read_regular_no_follow_bounded("{root}/registry.sdn", 16384)?)?
     val registry = match descriptor.get("registry"):
         case Some(value): value
@@ -178,18 +197,5 @@ fn register_local_submission(registry_path: text, package_id: text, repository: 
         case Some(SdnValue.Int(1)): pass
         case _: return Err("Unsupported development registry protocol")
     val registry_id = registration_field(registry, "id")?
-    val content = registration_record(registry_id, package_id, repository)?
-    val request_id = registration_request_id(registry_id, package_id, repository)?
-    val submissions = "{root}/submissions"
-    if not dir_is_real_no_follow(submissions):
-        if not dir_create_all(submissions) or not dir_is_real_no_follow(submissions):
-            return Err("Cannot create a real development submissions directory")
-    val path = "{submissions}/{request_id}.sdn"
-    val created = file_create_exclusive(path, content)
-    # No check-then-overwrite: exclusive creation cannot replace an existing
-    # request. A failed create is reusable only after independent exact reading.
-    var receipt = read_registration_submission(path)?
-    if receipt.registry_id != registry_id or receipt.package_id != package_id or receipt.repository != repository:
-        return Err("Conflicting registration request already exists")
-    receipt.reused = not created
-    Ok(receipt)
+    validate_registration_registry_id(registry_id)?
+    Ok(registry_id)

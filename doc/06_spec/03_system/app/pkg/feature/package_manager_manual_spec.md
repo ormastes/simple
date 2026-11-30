@@ -68,6 +68,19 @@ registry/package/repository identity, stable request ID, `status: submitted`,
 retry must reuse the same request and record. Printed success alone cannot
 satisfy this scenario.
 
+For a public personal publisher, use the authenticated GitHub CLI to prepare
+the PR record in an explicit registry checkout. Set `package.sdn` to a scoped
+name under the current GitHub owner login.
+
+```text
+simple pkg register --repository https://github.com/alice/greeting --registry-path /absolute/registry-checkout --github-cli=/absolute/bin/gh
+```
+
+The command reports `prepared` and the path of the SDN request. Submit that
+record as data in a registry pull request for independent review. The record
+contains the repository and owner IDs. This workflow requires separately
+verified admission before an install can discover the package.
+
 **Boundary:** this records an unverified development submission. It does not
 authenticate a GitHub publisher, establish namespace ownership, admit a release,
 or enable installation. Governed public registration must independently prove

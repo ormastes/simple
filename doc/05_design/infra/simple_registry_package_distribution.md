@@ -286,6 +286,17 @@ expiry. Organizations need explicit publish permission. Publisher CI uploads
 immutable assets and submits data; trusted validation admits before signed
 availability. Identical retry is idempotent; same identity/different bytes conflicts.
 
+The publisher-side GitHub preview prepares a data-only registration record
+using an explicitly selected GitHub CLI and registry checkout. It checks the
+authenticated user ID against the current personal repository owner, requires a
+canonical public repository and administrator access, and matches the initial
+namespace to the owner's login. The record carries stable owner and repository
+IDs. The SHA-256 of its canonical bytes determines its submission filename.
+An identical retry reuses the record. The publisher can submit it in a
+data-only PR for independent verification by registry moderators. Organization
+delegation and trusted automated admission remain separate work.
+[GitHub repository REST API](https://docs.github.com/en/rest/repos/repos#get-a-repository)
+
 CLI target contract (new/extended unless already proved): existing `simple pkg`,
 `simple snpm`, top-level aliases; `pkg login --provider github`, `register
 --repository`, `pack --target`, `inspect --archive`, `publish --channel`,

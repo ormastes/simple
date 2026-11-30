@@ -420,6 +420,17 @@ parser directly.
 A successful install against a signed HTTPS fixture and generated manual
 evidence still require a rebuilt package client.
 
+The publisher-side GitHub command prepares a review record for a public
+personal repository. Authenticated GitHub reads returned consistent IDs
+for the current account and the actual registry repository with administrator
+permissions. The CLI checks those same fields in publisher responses before
+writing a canonical SDN record. Its prepared status precedes a data-only PR
+and independent registry validation. A Windows RC.71 diagnostic passed
+provider identity binding and rejection of a mismatched actor, namespace,
+repository URL and administrator permission. The diagnostic used constructed
+provider responses. Shell preparation, independent PR review and admission
+still need integrated verification.
+
 ## Rollout and bounded verification
 
 1. Local controlled registry: real verified package install and pure algorithms.
