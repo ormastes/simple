@@ -8,19 +8,20 @@ and pen-phased again (1.36 s of a 5.3 s warm 3840x2160 `html.html` frame, 79
 runs, on both the vulkan and cpu_simd backends).
 
 The cached payload is the staged quads only. Quads carry atlas coordinates, so
-an entry is dropped with the atlas (`_reset_font_atlas`), and everything that
-decides the quads is in the key or compared on a hit.
+an entry is dropped with ITS atlas (`_reset_font_atlas` of its owner, or its
+park evicted), and everything that decides the quads is in the key or
+compared on a hit.
 Audience: text-layout / Engine2D font maintainers.
 """
 
 """
-Traceability: REQ-TEXT-LAYOUT-STAGED-RUN-CACHE-001 — an unchanged run is staged once; any change to text, advances, color, pen, face or atlas stages again.
+Traceability: REQ-TEXT-LAYOUT-STAGED-RUN-CACHE-001 — an unchanged run is staged once; any change to text, advances, color, pen, size, spacing, LCD mode, face or atlas stages again; past the run or byte cap the least recently used runs go, never the whole cache.
 """
 # @tag: unit, text_layout, font, engine2d
 # @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
 use std.spec.*
 use std.nogc_sync_mut.sffi.io.{file_exists}
-use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, font_render_config_default_for_size, FONT_STAGED_RUN_CACHE_LIMIT}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, font_render_config_default_for_size, FONT_STAGED_RUN_CACHE_LIMIT, FONT_STAGED_RUN_CACHE_BYTES}
 
 val SANS = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
 val MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
@@ -174,3 +175,87 @@ describe "the staged-run cache":
             i = i + 1
         expect(r.staged_runs.len()).to_be_less_than(FONT_STAGED_RUN_CACHE_LIMIT + 1)
         expect(r.staged_runs.len()).to_be_greater_than(0)
+
+    it "AC-8: a hot run survives more than the limit of cold runs":
+        var r = lcd_renderer(sans_face())
+        val adv = r.measure_text_advances(RUN, 16)
+        stage(r, RUN, adv, BLACK, 16, 0)
+        val first = staged_text(r)
+        step("before LRU the cache was dropped whole at the limit, the hot run with it")
+        val every = FONT_STAGED_RUN_CACHE_LIMIT / 8
+        var misses: i64 = 0
+        var i: i64 = 0
+        while i < FONT_STAGED_RUN_CACHE_LIMIT + every:
+            val content = "c{i}"
+            stage(r, content, r.measure_text_advances(content, 16), BLACK, 16, 0)
+            i = i + 1
+            if i % every == 0:
+                val lookups = glyph_lookups(r)
+                stage(r, RUN, adv, BLACK, 16, 0)
+                if glyph_lookups(r) != lookups:
+                    misses = misses + 1
+        expect(misses).to_equal(0)
+        expect(staged_text(r)).to_equal(first)
+        expect(r.staged_runs.len()).to_be_less_than(FONT_STAGED_RUN_CACHE_LIMIT + 1)
+
+    it "AC-9: the pixel bytes the kept runs cover stay under the byte cap":
+        var r = lcd_renderer(sans_face())
+        val big = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        val adv = r.measure_text_advances(big, 160)
+        step("one large run in many colors: no new atlas cell, many kept runs")
+        var c: u32 = 0
+        while c < 96u32:
+            stage(r, big, adv, 0xff000000u32 | c, 160, 0)
+            c = c + 1u32
+        var bytes: i64 = 0
+        for run in r.staged_runs:
+            for q in run.quads:
+                bytes = bytes + q.width.to_i64() * q.height.to_i64() * 4
+        expect(bytes).to_be_greater_than(0)
+        expect(bytes).to_be_less_than(FONT_STAGED_RUN_CACHE_BYTES + 1)
+
+    it "AC-10: size, spacing and LCD mode with the same advances never collide":
+        val face = sans_face()
+        var r = lcd_renderer(face)
+        val adv = r.measure_text_advances(RUN, 16)
+        stage(r, RUN, adv, BLACK, 16, 0)
+        val first = staged_text(r)
+        step("same advances, size 17")
+        stage(r, RUN, adv, BLACK, 17, 0)
+        expect(staged_text(r)).to_equal(fresh_text(face, RUN, adv, BLACK, 17, 0))
+        step("same advances, letter and word spacing")
+        r.stage_text_with_advances_configured(RUN, adv, BLACK, font_render_config_default_for_size(16), 0, 0, 250, 0)
+        val spaced = staged_text(r)
+        var f = lcd_renderer(face)
+        f.stage_text_with_advances_configured(RUN, adv, BLACK, font_render_config_default_for_size(16), 0, 0, 250, 0)
+        expect(spaced).to_equal(staged_text(f))
+        r.stage_text_with_advances_configured(RUN, adv, BLACK, font_render_config_default_for_size(16), 0, 0, 0, 500)
+        var g = lcd_renderer(face)
+        g.stage_text_with_advances_configured(RUN, adv, BLACK, font_render_config_default_for_size(16), 0, 0, 0, 500)
+        expect(staged_text(r)).to_equal(staged_text(g))
+        step("LCD off, then on again")
+        r.set_lcd_text(false)
+        stage(r, RUN, adv, BLACK, 16, 0)
+        var gray = FontRenderer.new()
+        assert_true(gray.try_load_runtime_ttf(face))
+        stage(gray, RUN, adv, BLACK, 16, 0)
+        expect(staged_text(r)).to_equal(staged_text(gray))
+        r.set_lcd_text(true)
+        stage(r, RUN, adv, BLACK, 16, 0)
+        expect(staged_text(r)).to_equal(first)
+
+    it "AC-11: a first visit to another face keeps the runs of the parked face":
+        var r = lcd_renderer(sans_face())
+        val adv = r.measure_text_advances(RUN, 16)
+        stage(r, RUN, adv, BLACK, 16, 0)
+        step("before, the new face's atlas reset dropped every owner's runs")
+        assert_true(r.try_load_runtime_ttf(mono_face()))
+        val mono_adv = r.measure_text_advances(RUN, 16)
+        stage(r, RUN, mono_adv, BLACK, 16, 0)
+        expect(r.staged_runs.len()).to_equal(2)
+        step("and the sans run, reused from the parked atlas, draws what it drew")
+        assert_true(r.try_load_runtime_ttf(sans_face()))
+        val lookups = glyph_lookups(r)
+        stage(r, RUN, adv, BLACK, 16, 0)
+        expect(staged_text(r)).to_equal(fresh_text(sans_face(), RUN, adv, BLACK, 16, 0))
+        expect(glyph_lookups(r) - lookups).to_equal(0)
