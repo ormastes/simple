@@ -1,5 +1,7 @@
 use app.pkg.archive.{PackageArchiveLimits}
 use app.pkg.archive_activation.{_package_active_pointer_source, _require_monotonic_package_pointer}
+use app.pkg.archive_active_state.{ActivePackageGeneration, _read_active_package_pointer_fields, _require_active_package_receipt_fields,
+    active_package_matches_plan}
 use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorPhase, PackageDescriptorVariant}
 use app.pkg.archive_generation.{PreparedPackageGeneration, _package_generation_receipt, _package_stage_generation}
 use app.pkg.archive_host.{PackageArchiveHost}
@@ -97,7 +99,59 @@ fn main() -> i64:
         return 1
     if not _probe_activation_pointer(plan):
         return 1
+    if not _probe_active_generation(plan):
+        return 1
     0
+
+fn _probe_active_generation(plan: PackageRegistryInstallPlan) -> bool:
+    val digest = plan.selection.artifact.sha256
+    val identity = plan.selection.identity
+    val generation = ".simple-package-stage-fixture"
+    val pointer_fields = SdnValue.Dict({"schema": SdnValue.String("simple-package-active/1"),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name),
+        "generation": SdnValue.String(generation), "version": SdnValue.String(identity.version),
+        "archive_sha256": SdnValue.String(digest), "receipt_sha256": SdnValue.String(digest),
+        "snapshot_sha256": SdnValue.String(digest), "snapshot_generation": SdnValue.Int(8), "policy_revision": SdnValue.Int(3)})
+    val pointer = match _read_active_package_pointer_fields(pointer_fields, "D:/owned/", identity.registry, identity.name):
+        case Ok(value): value
+        case Err(reason):
+            print "FAIL could not bind an active pointer: {reason}"
+            return false
+    val metadata = [SdnValue.Dict({"path": SdnValue.String("metadata/package.sdn")}),
+        SdnValue.Dict({"path": SdnValue.String("metadata/integrity.sdn")})]
+    val receipt = _probe_active_generation_receipt(plan, generation, metadata)
+    match _require_active_package_receipt_fields(receipt, pointer):
+        case Ok(_): ()
+        case Err(reason):
+            print "FAIL could not bind an active generation receipt: {reason}"
+            return false
+    match _require_active_package_receipt_fields(_probe_active_generation_receipt(plan, ".simple-package-stage-other", metadata), pointer):
+        case Ok(_):
+            print "FAIL accepted a receipt for a different generation"
+            return false
+        case Err(_): ()
+    val active = ActivePackageGeneration(pointer: pointer, payload_root: "D:/owned/" + generation, pointer_sha256: digest)
+    match active_package_matches_plan(active, plan, 100):
+        case Ok(matches):
+            if not matches:
+                print "FAIL a matching active generation would be reinstalled"
+                return false
+        case Err(reason):
+            print "FAIL current active generation was refused: {reason}"
+            return false
+    match active_package_matches_plan(active, plan, 120):
+        case Ok(_):
+            print "FAIL the no-op path accepted expired policy"
+            return false
+        case Err(_): ()
+    print "PASS active generation receipt binding and policy-aware no-op matching"
+    true
+
+fn _probe_active_generation_receipt(plan: PackageRegistryInstallPlan, generation: text, members: [SdnValue]) -> SdnValue:
+    val identity = plan.selection.identity
+    SdnValue.Dict({"schema": SdnValue.String("simple-package-generation/1"), "generation": SdnValue.String(generation),
+        "registry": SdnValue.String(identity.registry), "package": SdnValue.String(identity.name), "version": SdnValue.String(identity.version),
+        "archive_sha256": SdnValue.String(plan.selection.artifact.sha256), "members": SdnValue.Array(members)})
 
 fn _probe_activation_pointer(plan: PackageRegistryInstallPlan) -> bool:
     val digest = plan.selection.artifact.sha256

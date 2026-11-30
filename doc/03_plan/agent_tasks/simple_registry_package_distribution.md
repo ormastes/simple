@@ -135,6 +135,15 @@ The rc.71 probe verified receipt fields, direct-child validation, expired
 policy refusal, active pointer encoding, and rollback/equivocation refusals.
 File-backed publication has yet to run on a qualified runtime.
 
+The active-state reader now checks the pointer's package authority and managed
+generation name, reads only the named receipt, requires its exact SHA-256, and
+checks the receipt's identity and metadata inventory. A matching managed
+generation can satisfy a no-op with current policy and a non-regressing
+snapshot. This path checks the receipt and payload directory. Full payload
+verification and CLI wiring remain open.
+The rc.71 field probe passed matching receipt/no-op cases and refused a
+different generation receipt and expired no-op policy.
+
 Staging now requires the first member to be `metadata/package.sdn` and checks
 its package schema, registry, name, version, kind, and archive profile against
 the expected identity after digest verification and before writing files. The
