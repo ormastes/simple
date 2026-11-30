@@ -24,6 +24,12 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #define SPL_RDMA_POSIX 1
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#define SPL_RDMA_POSIX 0
 #else
 #define SPL_RDMA_POSIX 0
 #endif
@@ -203,6 +209,10 @@ static rdma_dl_api g_rdma_dl;
 static pthread_mutex_t g_rdma_lock = PTHREAD_MUTEX_INITIALIZER;
 #define RDMA_LOCK()   pthread_mutex_lock(&g_rdma_lock)
 #define RDMA_UNLOCK() pthread_mutex_unlock(&g_rdma_lock)
+#elif defined(_WIN32)
+static SRWLOCK g_rdma_lock = SRWLOCK_INIT;
+#define RDMA_LOCK()   AcquireSRWLockExclusive(&g_rdma_lock)
+#define RDMA_UNLOCK() ReleaseSRWLockExclusive(&g_rdma_lock)
 #else
 #define RDMA_LOCK()   ((void)0)
 #define RDMA_UNLOCK() ((void)0)
@@ -694,7 +704,7 @@ int64_t spl_rdma_post_recv(int64_t qp_handle, int64_t wr_id,
     }
     rdma_qp_slot* qp = &g_qps[qp_handle];
     rdma_mr_slot* mr = &g_mrs[mr_handle];
-    if (mr->pd_handle != qp->pd_handle || offset + len > mr->len) {
+    if (mr->pd_handle != qp->pd_handle || mr->len < 0 || offset > mr->len || len > mr->len - offset) {
         RDMA_UNLOCK();
         return -EINVAL;
     }
@@ -748,7 +758,7 @@ int64_t spl_rdma_post_send(int64_t qp_handle, int64_t wr_id,
     }
     rdma_qp_slot* qp = &g_qps[qp_handle];
     rdma_mr_slot* mr = &g_mrs[mr_handle];
-    if (mr->pd_handle != qp->pd_handle || offset + len > mr->len) {
+    if (mr->pd_handle != qp->pd_handle || mr->len < 0 || offset > mr->len || len > mr->len - offset) {
         RDMA_UNLOCK();
         return -EINVAL;
     }
@@ -787,7 +797,8 @@ int64_t spl_rdma_post_send(int64_t qp_handle, int64_t wr_id,
         dst_qp->rx_head++;
         if (rdesc.mr_handle > 0 && rdesc.mr_handle < RDMA_MAX_MRS && g_mrs[rdesc.mr_handle].used) {
             rdma_mr_slot* dst_mr = &g_mrs[rdesc.mr_handle];
-            if (len <= rdesc.len && rdesc.offset + len <= dst_mr->len) {
+            if (len <= rdesc.len && rdesc.offset >= 0 && dst_mr->len >= 0 &&
+                rdesc.offset <= dst_mr->len && len <= dst_mr->len - rdesc.offset) {
                 if (len > 0) {
                     const void* src_ptr = (const void*)(mr->addr + (uintptr_t)offset);
                     void* dst_ptr       = (void*)(dst_mr->addr + (uintptr_t)rdesc.offset);

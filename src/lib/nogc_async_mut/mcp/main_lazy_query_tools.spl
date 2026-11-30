@@ -10,42 +10,19 @@
 # Tier 2 — Query API Tools (via Simple binary query CLI bridge)
 # ============================================================================
 
-use std.nogc_async_mut.io.file_ops.{file_exists, file_write, file_delete}
+use std.nogc_async_mut.io.file_ops.{file_exists, file_read, file_write, file_delete}
+use std.nogc_async_mut.io.dir_ops.{dir_list, is_dir}
 use std.nogc_async_mut.io.time_ops.{time_now_unix_micros}
 use std.nogc_async_mut.io.process_ops.{process_run_timeout, process_run_bounded}
 use std.nogc_sync_mut.env.variables.{env_get}
 use std.common.ponytail.audit.{ponytail_audit_source, ponytail_simplification_report_source}
+use std.nogc_async_mut.mcp.main_lazy_json.{extract_field, make_tool_result, make_tool_error, mcp_is_safe_operand, _mcp_find_simple_binary}
 
-fn _mcp_find_simple_binary() -> text:
-    # Prefer SIMPLE_BINARY env var, then fall back to bin/simple
-    val env_bin = env_get("SIMPLE_BINARY") ?? ""
-    if env_bin != "":
-        return env_bin
-    if file_exists("src/compiler_rust/target/release/simple"):
-        return "src/compiler_rust/target/release/simple"
-    if file_exists("src/compiler_rust/target/bootstrap/simple"):
-        return "src/compiler_rust/target/bootstrap/simple"
-    if file_exists("bin/simple"):
-        return "bin/simple"
-    if file_exists("bin/release/aarch64-apple-darwin-macho/simple"):
-        return "bin/release/aarch64-apple-darwin-macho/simple"
-    if file_exists("bin/release/macos-arm64/simple"):
-        return "bin/release/macos-arm64/simple"
-    if file_exists("bin/release/darwin-aarch64/simple"):
-        return "bin/release/darwin-aarch64/simple"
-    if file_exists("bin/release/macos-x86_64/simple"):
-        return "bin/release/macos-x86_64/simple"
-    if file_exists("bin/release/linux-x86_64/simple"):
-        return "bin/release/linux-x86_64/simple"
-    if file_exists("release/x86_64-unknown-linux-gnu/simple"):
-        return "release/x86_64-unknown-linux-gnu/simple"
-    if file_exists("release/linux-x86_64/simple"):
-        return "release/linux-x86_64/simple"
-    if file_exists("release/simple"):
-        return "release/simple"
-    if file_exists("bootstrap/stage3/simple"):
-        return "bootstrap/stage3/simple"
-    "bin/simple"
+fn _lazy_query_check_operands(id: text, values: [text]) -> text:
+    for v in values:
+        if not mcp_is_safe_operand(v):
+            return make_tool_error(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
+    ""
 
 fn _mcp_output_format(body: text) -> text:
     val format = extract_field(body, "format")
@@ -86,6 +63,9 @@ fn handle_simple_definition(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
 
     var args: [text] = ["query", "definition", file, line]
     if column != "":
@@ -104,6 +84,9 @@ fn handle_simple_references(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
 
     var args: [text] = ["query", "references", file, line]
     if column != "":
@@ -122,6 +105,9 @@ fn handle_simple_hover(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
 
     var args: [text] = ["query", "hover", file, line]
     if column != "":
@@ -141,6 +127,9 @@ fn handle_simple_completions(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column, prefix])
+    if bad != "":
+        return bad
 
     var args: [text] = ["query", "completions", file, line]
     if column != "":
@@ -162,6 +151,9 @@ fn handle_simple_type_at(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
 
     var args: [text] = ["query", "type-at", file, line]
     if column != "":
@@ -174,6 +166,67 @@ fn handle_simple_type_at(id: text, body: text) -> text:
 # Tier 3 — Analysis Tools
 # ============================================================================
 
+fn _lazy_query_dep_summary() -> (i64, text):
+    var total_imports: i64 = 0
+    var counts: Dict<text, i64> = {}
+    var queue: [text] = ["src/"]
+    var head: i64 = 0
+    var dirs_visited: i64 = 0
+    var files_read: i64 = 0
+    val deadline_us = time_now_unix_micros() + 2000000
+    while head < queue.len() and dirs_visited < 2000 and files_read < 2000 and time_now_unix_micros() < deadline_us:
+        val cur = queue[head]
+        head = head + 1
+        dirs_visited = dirs_visited + 1
+        if not is_dir(cur):
+            continue
+        var entries = dir_list(cur)
+        entries.sort()
+        for entry in entries:
+            if entry == "" or entry == "." or entry == ".." or entry == ".git" or entry == "build" or entry == "target" or entry == "node_modules":
+                continue
+            val full = if cur.ends_with("/"): cur + entry else: cur + "/" + entry
+            if entry.ends_with(".spl") and not is_dir(full):
+                files_read = files_read + 1
+                val src = file_read(full)
+                for line in src.split("\n"):
+                    if line.starts_with("use ") or line.starts_with("import "):
+                        total_imports = total_imports + 1
+                        if line.starts_with("use "):
+                            val rest = line.substring(4).trim()
+                            val dot1 = rest.index_of(".")
+                            if dot1 > 0:
+                                val after1 = rest.substring(dot1 + 1)
+                                val dot2 = after1.index_of(".")
+                                val br = after1.index_of("{")
+                                var end2 = after1.byte_len()
+                                if dot2 >= 0 and dot2 < end2:
+                                    end2 = dot2
+                                if br >= 0 and br < end2:
+                                    end2 = br
+                                val mod_key = "use " + rest.substring(0, dot1 + 1) + after1.substring(0, end2).trim()
+                                counts[mod_key] = (counts.get(mod_key) ?? 0) + 1
+            elif is_dir(full):
+                queue.push(full)
+    var ranked: [(i64, text)] = []
+    for k in counts.keys():
+        ranked.push((counts[k], k))
+    var top_parts: [text] = []
+    var taken: i64 = 0
+    while taken < 20 and taken < ranked.len():
+        var best_idx = taken
+        var j = taken + 1
+        while j < ranked.len():
+            if ranked[j].0 > ranked[best_idx].0:
+                best_idx = j
+            j = j + 1
+        val best = ranked[best_idx]
+        ranked[best_idx] = ranked[taken]
+        ranked[taken] = best
+        top_parts.push("  " + str(best.0) + " " + best.1 + "\n")
+        taken = taken + 1
+    (total_imports, top_parts.join(""))
+
 # simple_dependencies — Module dependency graph
 fn handle_simple_dependencies(id: text, body: text) -> text:
     val file = extract_field(body, "file")
@@ -181,41 +234,46 @@ fn handle_simple_dependencies(id: text, body: text) -> text:
     val format_str = extract_field(body, "format")
 
     if file != "":
-        # Show imports for a specific file
-        val imports_out = _lazy_query_numbered_matches(file_read(file), ["use ", "import "])
+        val bad = _lazy_query_check_operands(id, [file])
+        if bad != "":
+            return bad
+        val readable = file_exists(file)
+        val file_src = if readable: file_read(file) else: ""
+        val imports_out = if readable: _lazy_query_numbered_matches(file_src, ["use ", "import "]) else: ""
 
         # Also find reverse dependencies (who imports this module)
         val basename = file
         # Extract module path from file path (e.g. src/lib/common/text/mod.spl -> std.text)
         val module_name = _lazy_query_module_name(basename)
 
-        val (rev_grep, _rev_err, _rev_code) = process_run_bounded("grep", _lazy_query_rev_deps_argv(module_name), 15000, 262144)
+        val (rev_grep, rev_err, rev_code) = process_run_bounded("grep", _lazy_query_rev_deps_argv(module_name), 15000, 262144)
         val rev_out = _lazy_query_first_lines(rev_grep, 30)
 
         var out_parts: [text] = []
         out_parts.push("-- simple_dependencies file=" + file + " --\n")
         out_parts.push("\n--- Imports ---\n")
-        if imports_out.trim() == "":
+        if not readable:
+            out_parts.push("(file not found or unreadable)\n")
+        elif imports_out.trim() == "":
             out_parts.push("(no imports)\n")
         else:
             out_parts.push(imports_out)
         out_parts.push("\n--- Reverse Dependencies ---\n")
-        if rev_out.trim() == "":
+        if rev_code >= 2 or rev_code == -1:
+            val msg = if rev_err.trim() != "": rev_err.trim() else: "grep failed (exit code " + str(rev_code) + ")"
+            out_parts.push("(reverse dependency scan error: " + msg + ")\n")
+        elif rev_out.trim() == "":
             out_parts.push("(no reverse dependencies found)\n")
         else:
             out_parts.push(rev_out)
         return make_tool_result(id, out_parts.join(""))
     else:
-        # Project-wide dependency summary
-        var summary_cmd = r"timeout 15 grep -rch '^use \|^import ' src/ --include='*.spl' 2>/dev/null | awk '{s+=$1} END {print s}'"
-        val (total_out, _4) = shell_cmd(summary_cmd)
-
-        var top_cmd = r"timeout 15 grep -roh '^use [^ .]*\.[^ .{]*' src/ --include='*.spl' 2>/dev/null | sort | uniq -c | sort -rn | head -20"
-        val (top_out, _5) = shell_cmd(top_cmd)
+        # Project-wide dependency summary (Pure Simple, cross-platform)
+        val (total_imports, top_out) = _lazy_query_dep_summary()
 
         var out_parts: [text] = []
         out_parts.push("-- simple_dependencies (project summary) --\n")
-        out_parts.push("Total import statements: " + total_out.trim() + "\n")
+        out_parts.push("Total import statements: " + str(total_imports) + "\n")
         out_parts.push("\n--- Most imported modules ---\n")
         out_parts.push(top_out)
         return make_tool_result(id, out_parts.join(""))
@@ -227,13 +285,21 @@ fn handle_simple_api_diff(id: text, body: text) -> text:
 
     if file == "":
         return make_tool_error(id, -32602, "Missing required parameter: file")
+    val bad = _lazy_query_check_operands(id, [file])
+    if bad != "":
+        return bad
+    if revision.contains("\u{0}"):
+        return make_tool_error(id, -32602, "Invalid parameter revision: NUL byte disallowed")
+    if not file_exists(file):
+        return make_tool_error(id, -32602, "Could not read file: " + file)
 
     var rev = "HEAD"
     if revision != "":
         rev = revision
 
+    val cur_src = file_read(file)
     # Get current public API (fn, class, struct, enum, export)
-    val current_api = _lazy_query_numbered_matches(file_read(file), _lazy_api_prefixes())
+    val current_api = _lazy_query_numbered_matches(cur_src, _lazy_api_prefixes())
 
     # Get previous version API
     val (prev_src, _prev_err, prev_git_exit) = process_run_bounded("git", _lazy_query_git_show_argv(rev, file), 10000, 4194304)
@@ -260,7 +326,7 @@ fn handle_simple_api_diff(id: text, body: text) -> text:
         out_parts.push(current_api)
 
         # Show unified diff of API lines
-        val diff_out = _lazy_query_api_line_diff(_lazy_query_matching_lines(prev_src, _lazy_api_prefixes()), _lazy_query_matching_lines(file_read(file), _lazy_api_prefixes()))
+        val diff_out = _lazy_query_api_line_diff(_lazy_query_matching_lines(prev_src, _lazy_api_prefixes()), _lazy_query_matching_lines(cur_src, _lazy_api_prefixes()))
         if diff_out.trim() != "":
             out_parts.push("\n--- API Changes ---\n")
             out_parts.push(diff_out)
@@ -284,6 +350,11 @@ fn handle_simple_context(id: text, body: text) -> text:
     val sourceless_sql_query = file == "" and sql_enabled and query != ""
     if file == "" and not sourceless_sql_query:
         return make_tool_error(id, -32602, "Missing required parameter: file")
+    val bad = _lazy_query_check_operands(id, [file, target, format, db_path, source_filter])
+    if bad != "":
+        return bad
+    if query.contains("\u{0}"):
+        return make_tool_error(id, -32602, "Invalid parameter query: NUL byte disallowed")
     if format != "text" and format != "markdown" and format != "json":
         return make_tool_error(id, -32602, "Invalid format: " + format)
 
@@ -369,6 +440,9 @@ fn handle_simple_ponytail(id: text, body: text) -> text:
         mode = "simplification"
     if file == "":
         return make_tool_error(id, -32602, "Missing required parameter: file")
+    val bad = _lazy_query_check_operands(id, [file])
+    if bad != "":
+        return bad
     if format != "text" and format != "markdown" and format != "json":
         return make_tool_error(id, -32602, "Invalid format: " + format)
     if mode != "audit" and mode != "simplification":
@@ -514,6 +588,9 @@ fn handle_simple_pipe_codebase(id: text, body: text) -> text:
         if file != "":
             return handle_simple_context(id, body)
         return make_tool_error(id, -32602, "Missing required parameter: query")
+    val bad = _lazy_query_check_operands(id, [query, kind, file, requester, db_path, source_filter, format])
+    if bad != "":
+        return bad
 
     val sql_enabled = sql == "true" or sql == "1" or sql == "yes" or db_path != ""
     var db_out = ""
@@ -584,6 +661,8 @@ fn handle_simple_search(id: text, body: text) -> text:
 
     if query == "":
         return make_tool_error(id, -32602, "Missing required parameter: query")
+    if not mcp_is_safe_operand(file) or query.contains("\u{0}"):
+        return make_tool_error(id, -32602, "Invalid parameter: leading '-' or NUL byte disallowed")
 
     var search_dir = "src/"
     if scope == "test":
@@ -597,7 +676,10 @@ fn handle_simple_search(id: text, body: text) -> text:
     elif scope == "app":
         search_dir = "src/app/"
 
-    val (grep_out, _grep_err, _grep_code) = process_run_bounded("grep", _simple_search_grep_argv(query, kind, search_dir, file), 15000, 262144)
+    val (grep_out, grep_err, grep_code) = process_run_bounded("grep", _simple_search_grep_argv(query, kind, search_dir, file), 15000, 262144)
+    if grep_code >= 2 or grep_code == -1:
+        val msg = if grep_err.trim() != "": grep_err.trim() else: "grep failed (exit code " + str(grep_code) + ")"
+        return make_tool_error(id, -32602, msg)
     val out = _lazy_query_first_lines(grep_out, 50)
 
     var out_parts: [text] = []
@@ -626,6 +708,9 @@ fn handle_simple_signature_help(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "signature-help", file, line]
     if column != "":
         args.push(column)
@@ -644,6 +729,9 @@ fn handle_simple_rename(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: line")
     if new_name == "":
         return make_tool_error(id, -32602, "Missing required parameter: new_name")
+    val bad = _lazy_query_check_operands(id, [file, line, column, new_name])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "rename", file, line]
     if column != "":
         args.push(column)
@@ -661,6 +749,9 @@ fn handle_simple_code_actions(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "code-actions", file, line]
     if column != "":
         args.push(column)
@@ -674,6 +765,9 @@ fn handle_simple_workspace_symbols(id: text, body: text) -> text:
     val requester = extract_field(body, "requester")
     if query == "":
         return make_tool_error(id, -32602, "Missing required parameter: query")
+    val bad = _lazy_query_check_operands(id, [query, kind, requester])
+    if bad != "":
+        return bad
     var effective_requester = requester
     if effective_requester == "":
         effective_requester = "src/"
@@ -695,6 +789,9 @@ fn handle_simple_call_hierarchy(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column, direction])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "call-hierarchy", file, line]
     if column != "":
         args.push(column)
@@ -714,6 +811,9 @@ fn handle_simple_type_hierarchy(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column, direction])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "type-hierarchy", file, line]
     if column != "":
         args.push(column)
@@ -730,6 +830,9 @@ fn handle_simple_semantic_tokens(id: text, body: text) -> text:
     val end_line = extract_field(body, "end_line")
     if file == "":
         return make_tool_error(id, -32602, "Missing required parameter: file")
+    val bad = _lazy_query_check_operands(id, [file, start_line, end_line])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "semantic-tokens", file]
     if start_line != "":
         args.push("--start-line")
@@ -747,6 +850,9 @@ fn handle_simple_inlay_hints(id: text, body: text) -> text:
     val end_line = extract_field(body, "end_line")
     if file == "":
         return make_tool_error(id, -32602, "Missing required parameter: file")
+    val bad = _lazy_query_check_operands(id, [file, start_line, end_line])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "inlay-hints", file]
     if start_line != "":
         args.push("--start-line")
@@ -766,6 +872,9 @@ fn handle_simple_selection_range(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "selection-range", file, line]
     if column != "":
         args.push(column)
@@ -777,6 +886,9 @@ fn handle_simple_document_formatting(id: text, body: text) -> text:
     val file = extract_field(body, "file")
     if file == "":
         return make_tool_error(id, -32602, "Missing required parameter: file")
+    val bad = _lazy_query_check_operands(id, [file])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "document-formatting", file]
     val (out, exit_code) = _lazy_query_cli(args, 30000)
     make_tool_result(id, "-- simple_document_formatting (exit: " + str(exit_code) + ") --\n" + out)
@@ -794,6 +906,9 @@ fn handle_simple_document_highlight(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "document-highlight", file, line]
     if column != "":
         args.push(column)
@@ -809,6 +924,9 @@ fn handle_simple_type_definition(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "type-definition", file, line]
     if column != "":
         args.push(column)
@@ -824,6 +942,9 @@ fn handle_simple_implementation(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Missing required parameter: file")
     if line == "":
         return make_tool_error(id, -32602, "Missing required parameter: line")
+    val bad = _lazy_query_check_operands(id, [file, line, column])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "implementation", file, line]
     if column != "":
         args.push(column)
@@ -835,6 +956,9 @@ fn handle_simple_folding_range(id: text, body: text) -> text:
     val file = extract_field(body, "file")
     if file == "":
         return make_tool_error(id, -32602, "Missing required parameter: file")
+    val bad = _lazy_query_check_operands(id, [file])
+    if bad != "":
+        return bad
     var args: [text] = ["query", "folding-range", file]
     val (out, exit_code) = _lazy_query_cli(args, 30000)
     make_tool_result(id, "-- simple_folding_range (exit: " + str(exit_code) + ") --\n" + out)
@@ -851,6 +975,9 @@ fn handle_simple_ast_query(id: text, body: text) -> text:
 
     if query == "":
         return make_tool_error(id, -32602, "Missing required parameter: query")
+    val bad = _lazy_query_check_operands(id, [query, files, format_str])
+    if bad != "":
+        return bad
 
     var args: [text] = ["query", "ast-query", query]
     if files != "":
@@ -871,6 +998,9 @@ fn handle_simple_sem_query(id: text, body: text) -> text:
 
     if query == "":
         return make_tool_error(id, -32602, "Missing required parameter: query")
+    val bad = _lazy_query_check_operands(id, [query, files, format_str])
+    if bad != "":
+        return bad
 
     var args: [text] = ["query", "sem-query", query]
     if files != "":
@@ -886,6 +1016,9 @@ fn handle_simple_sem_query(id: text, body: text) -> text:
 # simple_query_schema — List available query node types and predicates
 fn handle_simple_query_schema(id: text, body: text) -> text:
     val kind = extract_field(body, "kind")
+    val bad = _lazy_query_check_operands(id, [kind])
+    if bad != "":
+        return bad
 
     var args: [text] = ["query", "query-schema"]
     if kind != "":
@@ -960,27 +1093,56 @@ fn _lazy_query_rev_deps_argv(module_name: text) -> [text]:
 fn _lazy_query_git_show_argv(rev: text, file: text) -> [text]:
     ["show", "--end-of-options", rev + ":" + file]
 
-# Was `diff <(prev api) <(current api)`: both sides go to private temp files
-# and `diff` is spawned with a literal argv.
+# Pure Simple in-memory LCS line diff (no temp files, no shell/diff process).
 fn _lazy_query_api_line_diff(prev_lines: [text], current_lines: [text]) -> text:
-    val tmp = (env_get("TEMP") ?? "").replace("\\", "/")
-    val base = if tmp == "": "/tmp" else: tmp
-    val stamp = str(time_now_unix_micros())
-    val prev_path = base + "/simple_mcp_api_prev_" + stamp + ".txt"
-    val cur_path = base + "/simple_mcp_api_cur_" + stamp + ".txt"
-    val _wp = file_write(prev_path, _lazy_query_lines_text(prev_lines))
-    val _wc = file_write(cur_path, _lazy_query_lines_text(current_lines))
-    val (out, _err, _code) = process_run_bounded("diff", [prev_path, cur_path], 10000, 4194304)
-    val _dp = file_delete(prev_path)
-    val _dc = file_delete(cur_path)
-    out
+    val m = prev_lines.len()
+    val n = current_lines.len()
+    if m * n > 40000:
+        var out_big: [text] = []
+        for p in prev_lines:
+            if not current_lines.contains(p):
+                out_big.push("< " + p + "\n")
+        for c in current_lines:
+            if not prev_lines.contains(c):
+                out_big.push("> " + c + "\n")
+        return out_big.join("")
+    val stride = n + 1
+    var dp: [i64] = [0; (m + 1) * stride]
+    var i = m - 1
+    while i >= 0:
+        var j = n - 1
+        while j >= 0:
+            if prev_lines[i] == current_lines[j]:
+                dp[i * stride + j] = 1 + dp[(i + 1) * stride + (j + 1)]
+            else:
+                val down = dp[(i + 1) * stride + j]
+                val right = dp[i * stride + (j + 1)]
+                dp[i * stride + j] = if down >= right: down else: right
+            j = j - 1
+        i = i - 1
+    var parts: [text] = []
+    var pi: i64 = 0
+    var ci: i64 = 0
+    while pi < m and ci < n:
+        if prev_lines[pi] == current_lines[ci]:
+            pi = pi + 1
+            ci = ci + 1
+        elif dp[(pi + 1) * stride + ci] >= dp[pi * stride + (ci + 1)]:
+            parts.push("< " + prev_lines[pi] + "\n")
+            pi = pi + 1
+        else:
+            parts.push("> " + current_lines[ci] + "\n")
+            ci = ci + 1
+    while pi < m:
+        parts.push("< " + prev_lines[pi] + "\n")
+        pi = pi + 1
+    while ci < n:
+        parts.push("> " + current_lines[ci] + "\n")
+        ci = ci + 1
+    parts.join("")
 
 fn _lazy_query_lines_text(lines: [text]) -> text:
     var parts: [text] = []
     for l in lines:
         parts.push(l + "\n")
     parts.join("")
-
-export _mcp_json_escape
-export _simple_pipe_search_text, _simple_pipe_search_argv, _simple_search_grep_argv, _simple_pipe_workspace_symbols_argv
-export _lazy_query_matching_lines, _lazy_query_numbered_matches, _lazy_query_module_name, _lazy_query_rev_deps_argv, _lazy_query_git_show_argv, _lazy_query_api_line_diff
