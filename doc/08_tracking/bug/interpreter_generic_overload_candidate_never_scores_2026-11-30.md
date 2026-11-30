@@ -1,7 +1,7 @@
 # Interpreter overload probe: a generic candidate never scores, so a mixed set runs the wrong body
 ## Registered 2026-11-30 (found while fixing the generic-fn "selects none" regression of interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27)
 
-**Status:** OPEN
+**Status:** FIXED 2026-12-01 (branch work/seed-generic-score-20261201; see "Fix" below)
 **Severity:** P3
 **Lane observed:** Windows x86_64, seeds 20261128f, 20261128g, 20261130-genfix (pre-existing; not introduced by 5a2bdb4f376)
 **Related:** interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27,
@@ -97,3 +97,56 @@ class-level type parameter is compared as a class name there as well.
 - JIT/HIR: the same calls lower without the "select none" fallback.
 - A wrong-owner class offered only to concrete class-typed overloads is still
   a type error ("selects none of the overloads").
+
+## Fix (2026-12-01)
+
+Interpreter (`src/compiler_rust/compiler/src/interpreter_call/mod.rs`):
+
+- `overload_score_in_scope`: a parameter whose type mentions one of the
+  candidate's own type parameters (`type_mentions_param`) accepts any value
+  with score 0, like an untyped one. A matching concrete overload still wins
+  (2 > 0).
+- `import_bound_candidate` used to score only the FIRST declaration the
+  binding resolved to (`candidate_declared_by` is a `.find`). Once a generic
+  candidate scores, that would bind the generic whenever it was declared
+  first. It now ranks the bound module's whole overload set
+  (`declared_overload_set` + `select_overload`). `own_vs_import_bound` compares
+  the best of each side's set.
+- `own_vs_import_bound` signature compare: a type-parameter position renders
+  as `_`, so own `fn f(v)` and imported `fn f<T>(v: T)` are the same signature
+  and the own definition keeps winning the tie. Without this, the newly
+  reachable 0-vs-0 tie would have been a new ambiguity error.
+- `provable_class_rejection` is unchanged. A wrong-owner class offered only
+  to concrete class-typed overloads is still E1003 "selects none of the
+  overloads".
+
+Compiled lane. Correction to the root-cause note above: the "select none of
+them" error comes from MIR, not from `select_flatten_call_candidate`. It is in
+the `private_dup_overloads` resolution at
+`src/compiler_rust/compiler/src/mir/lower/lowering_expr_call.rs`. A generic `T`
+parameter lowers to a registered `HirType::Any` id, not the `TypeId::ANY`
+constant, so the old rule (exact TypeId match, then unique arity) missed it.
+The new rule tries exact, then the unique candidate whose non-matching slots
+are all Any parameters, then unique arity. Only the parameter side is relaxed.
+An Any-typed argument still matches no concrete slot, so the wrong-owner
+concrete-only case still errors.
+
+Still open: the static-method note above (class-level type parameters on a
+`Class__m` bare-name probe) is unchanged.
+
+## Evidence
+
+- Repro, release build of `9cdfe6fbadb`, interpreter lane: `box=1 other=2`.
+  Before the fix it printed `box=2 other=2`.
+- Before the MIR change, `mir::lower_to_mir` on `kind(Box)` failed with
+  `... (TypeId(14)) vs (TypeId(16)) ... select none of them`. TypeId(14) is
+  `HirType::Any` (the generic `T`) and TypeId(16) is `Struct Other`.
+- cargo, `--test-threads=1`:
+  - `interpreter_generic_fn_class_arg`: 16/16. New tests: kind(Box)=1,
+    kind(Other)=2, both declaration orders, wrong-owner `show(qc Thing)`=22
+    via `qg`, right-owner=11, own concrete beats imported generic, own
+    untyped ties imported generic and wins, arg-once.
+  - `generic_overload_compiled_lane` (new, JIT, not through demotion): 3/3.
+  - `call_arg_single_evaluation`: 8/8.
+  - `same_name_fn_binding`: 3/3.
+  - `interpreter_use_lazy_tests` (simple-driver): 24/24.
