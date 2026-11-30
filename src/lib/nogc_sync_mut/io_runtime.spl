@@ -783,6 +783,30 @@ pub fn hash_text(s: text) -> i64:
     unsafe(capabilities: [ffi]):
         rt_hash_text(s)
 
+# `uname -m` result, probed once per process: the machine cannot change under
+# a running process, and host_arch() sits in per-source loops (runtime_compiler
+# forked it 177x on one cold hello native-build). Racing first callers both
+# probe and store the same text, so no lock is needed. An empty probe (spawn
+# failure) is not cached, so it is retried exactly as before.
+var _host_arch_uname_cache: text = ""
+var _host_arch_uname_probes: i64 = 0
+
+pub fn host_arch_cache_reset_v1():
+    _host_arch_uname_cache = ""
+
+# reason: test-observable probe counter; a plain count with no domain type
+@allow(primitive_api)
+pub fn host_arch_probe_count_v1() -> i64:
+    _host_arch_uname_probes
+
+fn _host_arch_uname_m() -> text:
+    if _host_arch_uname_cache != "":
+        return _host_arch_uname_cache
+    _host_arch_uname_probes = _host_arch_uname_probes + 1
+    val probed = shell_output("uname -m")
+    _host_arch_uname_cache = probed
+    probed
+
 pub fn host_arch() -> text:
     # Select the Windows architecture path only on a runtime-confirmed host.
     if platform_name_raw() == "windows":
@@ -796,7 +820,7 @@ pub fn host_arch() -> text:
         if pa != "":
             return pa
         return "x86_64"
-    val arch = shell_output("uname -m")
+    val arch = _host_arch_uname_m()
     if arch == "x86_64" or arch == "amd64":
         return "x86_64"
     if arch == "aarch64" or arch == "arm64":
@@ -819,7 +843,7 @@ export file_read_bytes, file_read_bytes_i64, file_write_bytes, file_append_text,
 export dir_create, dir_create_all, is_dir, is_file, is_char_device, list_dir, mkdir_p
 export dir_list_or_empty, dir_list_optional, dir_walk, dir_remove, dir_remove_all, dir_exists
 export env_get, env_get_nullable, env_get_i64_process, env_set, env_remove_process
-export cwd, home, host_os, host_arch, platform_name, hash_text
+export cwd, home, host_os, host_arch, host_arch_cache_reset_v1, host_arch_probe_count_v1, platform_name, hash_text
 export getpid, process_kill, process_run, process_run_bounded, process_spawn_async, process_is_running
 export time_now_unix_micros, get_args, cli_arg_count, cli_arg_at, exit, thread_sleep
 export time_now_monotonic_ms, shell_exec, file_rename, process_run_timeout
