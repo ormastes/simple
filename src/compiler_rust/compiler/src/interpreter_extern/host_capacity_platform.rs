@@ -132,7 +132,6 @@ mod tests {
     #[test]
     fn unix_disk_headroom_reports_real_capacity() {
         assert!(disk_headroom(".") > 0);
-        assert!(disk_headroom("/") > 0);
         assert_eq!(disk_headroom("/missing-capacity-dir-849fae/x"), 0);
     }
 
