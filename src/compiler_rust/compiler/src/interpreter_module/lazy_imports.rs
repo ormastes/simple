@@ -142,8 +142,8 @@ thread_local! {
     static FAILED_MODULES: RefCell<HashMap<PathBuf, CompileError>> = RefCell::new(HashMap::new());
     /// > 0 while a lazy first-use load runs (see `LazyInitGuard`).
     static LAZY_INIT_DEPTH: Cell<u32> = const { Cell::new(0) };
-    /// Count of module OWN-evaluation failures under a lazy load (recorded or
-    /// refused as already failed): lets an importer tell a failed dependency
+    /// Count of module OWN-evaluation failures under STRICT lazy init (recorded,
+    /// or refused as already failed; suspended preloads do not count): lets an importer tell a failed dependency
     /// from a resolution or use-list error, which stays lenient.
     static LAZY_FAILURE_EVENTS: Cell<u64> = const { Cell::new(0) };
 }
