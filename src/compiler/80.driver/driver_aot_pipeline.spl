@@ -35,6 +35,7 @@ use compiler.driver.driver_build.native_staged_codegen.{NativeStagedCodegenState
 use compiler.driver.driver_build.native_mir_shard.{NATIVE_MIR_SHARD_QUEUE_ENV_V1,
     native_mir_shard_spec_v1, native_mir_shard_queue_v1, native_mir_shard_owner_v1,
     native_mir_shard_link_ledger_v1, native_mir_shard_publish_pass_v1,
+    native_mir_shard_publish_batch_v1,
     native_mir_shard_link_inputs_v1, native_mir_shard_module_passed_v1,
     native_mir_shard_smf_part_write_v1, native_mir_shard_smf_part_read_v1}
 use compiler.driver.driver_build.smf_object_spool_v1.{smf_object_spool_put_v1,
@@ -665,6 +666,7 @@ impl CompilerDriver:
             self.native_staged_codegen.module_statics[held_name] = self.ctx.mir_modules[held_name].statics.keys().len()
         self.native_staged_codegen.record_batch_lowering_v1(lowering_failed)
         val flushed_before_batch = self.native_staged_codegen.modules_flushed
+        val outcomes_before_batch = self.native_staged_codegen.module_outcomes.records.len()
         val batch_index = self.native_staged_codegen.batches_flushed + 1
         log_phase("aot:staged_codegen:batch:start index={batch_index} modules={batch_names.len()}")
         val go_to_end = go_to_end_enabled_v1()
@@ -756,6 +758,15 @@ impl CompilerDriver:
             # A lowering/verify gate withheld the whole batch: say so, the
             # progress line alone used to report it as failed=0.
             print "[staged-codegen] batch {batch_index} withheld {withheld_in_batch} module(s) (lowering_failed={self.native_staged_codegen.lowering_failed} verify_failed={self.native_staged_codegen.verify_failed}); build will fail at end"
+        # MIR shard worker: this batch's objects are in the cache, so publish
+        # its PASS terminals now. Published only at the end, a worker killed in
+        # a later batch left every claim bare and the coordinator sealed its
+        # finished modules CRASH. Both-output keeps the end-of-run publication:
+        # the SMF parts are written to the ledger only there.
+        if self.native_staged_codegen.shard_queue != "" and not batch_failed and withheld_in_batch == 0 and
+                not smf_effective_output_is_both_v1(self.ctx.options.output_format):
+            if not self.shard_publish_flushed_batch_v1(batch_names, outcomes_before_batch):
+                self.ctx.add_error("MIR shard ledger refused a staged PASS in batch {batch_index}")
         self.ctx.evict_mir_modules(batch_names)
         if go_to_end:
             # The verify verdict is per batch under go-to-end (the batch was
@@ -769,6 +780,29 @@ impl CompilerDriver:
             self.native_staged_codegen.cache_hit_count, "running")
         log_phase("aot:staged_codegen:batch:done index={batch_index} released={batch_names.len()}")
         true
+
+    me shard_publish_flushed_batch_v1(batch_names: [text], outcomes_before: i64) -> bool:
+        """Publish the PASS terminals of one cleanly flushed staged batch of a
+        MIR shard worker (native_mir_shard_publish_batch_v1). The end-of-run
+        publication repeats the same records and still decides the verdict.
+        Only the outcomes this batch appended (from `outcomes_before`) are
+        read, so the work and the allocation are bounded by the batch size."""
+        var outcome_labels: Dict<text, text> = {}
+        val records = self.native_staged_codegen.module_outcomes.records
+        var outcome_index = outcomes_before
+        while outcome_index < records.len():
+            outcome_labels[records[outcome_index].source_path] = records[outcome_index].label()
+            outcome_index = outcome_index + 1
+        var excluded: [text] = []
+        if go_to_end_enabled_v1():
+            for name in batch_names:
+                if self.go_to_end.is_excluded(name):
+                    excluded = excluded.push(name)
+        native_mir_shard_publish_batch_v1(self.native_staged_codegen.shard_queue, batch_names,
+            self.native_staged_codegen.shard_claimed_names, outcome_labels,
+            self.native_staged_codegen.module_objects, self.native_staged_codegen.module_functions,
+            self.native_staged_codegen.module_statics, self.ctx.cold_hir_native_capsule_identities,
+            excluded, true) >= 0
 
     me go_to_end_withhold_staged_batch_v1(batch_names: [text], batch_index: i64):
         """go-to-end after a MIR verify failure inside a staged batch. The
