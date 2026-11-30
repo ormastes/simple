@@ -11200,18 +11200,28 @@ static void rt_sha256_compress(uint32_t state[8], const uint8_t block[64]) {
 
     uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
     uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t s1 = rt_sha256_rotr(e, 6) ^ rt_sha256_rotr(e, 11) ^
-                      rt_sha256_rotr(e, 25);
-        uint32_t choice = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + s1 + choice + k[i] + w[i];
-        uint32_t s0 = rt_sha256_rotr(a, 2) ^ rt_sha256_rotr(a, 13) ^
-                      rt_sha256_rotr(a, 22);
-        uint32_t majority = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = s0 + majority;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
+    /* Each round updates two words. Rotate the arguments to carry the six
+     * other words forward, leaving the original order after eight rounds. */
+#define RT_SHA256_ROUND(a, b, c, d, e, f, g, h, i) do { \
+    uint32_t s1 = rt_sha256_rotr(e, 6) ^ rt_sha256_rotr(e, 11) ^ rt_sha256_rotr(e, 25); \
+    uint32_t choice = g ^ (e & (f ^ g)); \
+    uint32_t t1 = h + s1 + choice + k[i] + w[i]; \
+    uint32_t s0 = rt_sha256_rotr(a, 2) ^ rt_sha256_rotr(a, 13) ^ rt_sha256_rotr(a, 22); \
+    uint32_t majority = (a & b) | ((a ^ b) & c); \
+    d += t1; \
+    h = t1 + s0 + majority; \
+} while (0)
+    for (int i = 0; i < 64; i += 8) {
+        RT_SHA256_ROUND(a, b, c, d, e, f, g, h, i);
+        RT_SHA256_ROUND(h, a, b, c, d, e, f, g, i + 1);
+        RT_SHA256_ROUND(g, h, a, b, c, d, e, f, i + 2);
+        RT_SHA256_ROUND(f, g, h, a, b, c, d, e, i + 3);
+        RT_SHA256_ROUND(e, f, g, h, a, b, c, d, i + 4);
+        RT_SHA256_ROUND(d, e, f, g, h, a, b, c, i + 5);
+        RT_SHA256_ROUND(c, d, e, f, g, h, a, b, i + 6);
+        RT_SHA256_ROUND(b, c, d, e, f, g, h, a, i + 7);
     }
+#undef RT_SHA256_ROUND
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
 }
