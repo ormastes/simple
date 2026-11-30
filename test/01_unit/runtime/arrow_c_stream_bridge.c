@@ -30,9 +30,11 @@ struct ArrowArrayStream {
 
 struct Probe {
     unsigned schema_calls, batch_calls, schema_releases, batch_releases, stream_releases;
+    unsigned capacity_calls;
     int schema_error, batch_error;
     const struct ArrowSchema *record_schema;
     const struct ArrowArray *record_batch;
+    const struct SimpleArrowBufferCapacity *record_capacities;
 };
 static uint32_t words[10] = { 0, 1, 2, 3, 4, 7, 200, 300, UINT32_MAX, 7 };
 static uint8_t validity[2] = { 0xa0, 0x03 };
@@ -88,6 +90,54 @@ static int batch_next(struct ArrowArrayStream *stream, struct ArrowArray *out) {
         out->private_data = probe;
     }
     return probe->batch_error;
+}
+
+static int32_t record_capacities(void *context, const struct ArrowArray *batch,
+                               size_t *root_validity_size,
+                               struct SimpleArrowBufferCapacity *children, size_t n_children) {
+    struct Probe *probe = context;
+    ++probe->capacity_calls;
+    assert(batch->release == batch_release && batch->private_data == probe);
+    assert(batch->children == probe->record_batch->children && probe->batch_releases == 0);
+    assert(n_children == 2);
+    *root_validity_size = 0;
+    children[0] = probe->record_capacities[0];
+    children[1] = probe->record_capacities[1];
+    return 0;
+}
+
+static void check_stream_snapshot_next(struct ArrowSchema schema, struct ArrowArray record,
+                                       const struct SimpleArrowBufferCapacity sizes[2],
+                                       const uint8_t *expected, int64_t outcome) {
+    struct ArrowSchema schema_key = *schema.children[0], schema_weight = *schema.children[1];
+    struct ArrowSchema *schema_children[] = {&schema_key, &schema_weight};
+    schema.children = schema_children;
+    struct ArrowArray record_key = *record.children[0], record_weight = *record.children[1];
+    struct ArrowArray *record_children[] = {&record_key, &record_weight};
+    record.children = record_children;
+    struct Probe probe = {.record_schema = &schema, .record_batch = &record, .record_capacities = sizes};
+    struct ArrowArrayStream stream = {.get_schema = schema_next, .get_next = batch_next,
+        .release = stream_release, .private_data = &probe};
+    struct ArrowSchema acquired_schema = {0};
+    uint8_t *output = NULL;
+
+    assert(simple_arrow_schema_acquire(&stream, &acquired_schema) == 0);
+    assert(simple_arrow_stream_snapshot_next(&stream, &acquired_schema, record_capacities, &probe, &output) == outcome);
+    assert(probe.batch_calls == 1 && probe.capacity_calls == 1 && probe.batch_releases == 1);
+    assert(record_key.release == NULL && record_weight.release == NULL);
+    if (outcome > 0) {
+        assert(output != NULL && memcmp(output, expected, (size_t)outcome) == 0);
+        simple_arrow_stream_snapshot_free(output);
+        output = NULL;
+        assert(simple_arrow_stream_snapshot_next(&stream, &acquired_schema, record_capacities, &probe, &output) == 0);
+        assert(probe.batch_calls == 2 && probe.capacity_calls == 1 && probe.batch_releases == 1);
+    }
+    assert(output == NULL);
+    assert(probe.schema_releases == 0 && probe.stream_releases == 0);
+    assert(acquired_schema.release == schema_release && stream.release == stream_release);
+    simple_arrow_schema_release(&acquired_schema);
+    simple_arrow_stream_release(&stream);
+    assert(probe.schema_releases == 1 && probe.stream_releases == 1);
 }
 
 static void write_packet(const char *path, const uint8_t *bytes, size_t length) {
@@ -146,6 +196,9 @@ static void check_record_snapshot(const char *packet_path, const char *masked_pa
     assert(simple_arrow_schema_acquire(&stream, &acquired_schema) == 0);
     assert(simple_arrow_batch_acquire(&stream, &acquired_batch) == 0);
     struct SimpleArrowBufferCapacity sizes[] = {{sizeof(keys), 0}, {sizeof(weights), 0}};
+    const struct SimpleArrowBufferCapacity short_sizes[] = {{sizeof(keys) - 1, 0}, {sizeof(weights), 0}};
+    check_stream_snapshot_next(schema, record, sizes, packet, size);
+    check_stream_snapshot_next(schema, record, short_sizes, NULL, -ERANGE);
     uint8_t actual[256];
     memset(actual, 0x5a, sizeof(actual));
     assert(simple_arrow_array_snapshot(&acquired_schema, &acquired_batch, 0, sizes, 2, NULL, 0) == size);
