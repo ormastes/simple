@@ -261,6 +261,38 @@ clobber blob ever appeared earlier in the path's history (true rewind) or is nov
 Remaining (not bulk-restored), classified by the clobber's own numstat:
 - 349 non-`src` still-rewound: 2 doc forward, 8 doc pure-deletion, 24 doc + 1 examples + 4 scripts + 310 test mixed.
 - 289 still-absent deletions (182 doc, 94 test, 8 scripts, 3 src, 1 .spipe, 1 examples) — unchanged.
-- Absorbed from duplicate `clobber_4edef8fab8_458_files_unrepaired_2026-08-27`: 61 partial-shrink `src/` files need per-file refactor-vs-loss audit.
+- Absorbed from duplicate `clobber_4edef8fab8_458_files_unrepaired_2026-08-27`: 61
+  partial-shrink `src/` files need per-file refactor-vs-loss audit (figure carried
+  from the 2026-11-29 measurement at `3a5451c3463`, not re-measured here).
+
+Small remaining sets by path:
+- still-rewound `scripts/` + `examples/` (all mixed): `scripts/audit/rt-process-contract.shs`,
+  `scripts/check/check-mci-v2-rendering.shs`, `scripts/check/check-metal-provider-dynload-registry.shs`,
+  `scripts/check/check-qemu-virtio-gpu-gl-capability.shs`,
+  `examples/09_embedded/simple_os/arch/riscv64/simple_tool_probe_entry.spl`.
+- still-rewound doc pure-deletions (8): `doc/00_llm_process/feature_expert/{flight_assurance,mission_critical_infra_hardening_v2,startup_launch}/skill.md`,
+  `doc/00_llm_process/layer_expert/llvm_toolchain_port/skill.md`, `doc/04_architecture/simpleos_filesystem_toolchain_servers.md`,
+  `doc/06_spec/03_system/feature/features/sdoctest/sdoctest_spec.md`,
+  `doc/08_tracking/bug/check_no_direct_rt_counts_extern_declarations_as_call_sites_2026-08-18.md`,
+  `doc/10_metrics/startup/cross_language_startup_benchmark_2026-08-18.md`.
+- still-absent non-doc/test (14): `.spipe/stage2-native-metadata-sharing/state.md`,
+  `examples/09_embedded/simple_os/arch/aarch64/mcp_entry.spl`,
+  `scripts/audit/{cas-store-runtime-owner-contract,editor-dap-process-sffi-contract,editor-lsp-process-sffi-contract,process-piped-concurrency-contract,torch-dynamic-call-authority}.shs`,
+  `scripts/bench/process_registry_lock_microbench.rs`, `scripts/os/generate_simpleos_server_tls_material.shs`,
+  `scripts/os/lib/simpleos_server_credentials.shs`,
+  `src/compiler_rust/compiler/tests/process_checked_symbols_registered.rs`,
+  `src/compiler_rust/driver/tests/interpreter_module_global_writeback.rs`,
+  `src/os/apps/sshd/ssh_exec_status_contract.spl`.
+
+Recipe (one spawn each; no per-file loops):
+
+```sh
+cv(){ awk -F'\t' '{split($1,a," "); print $2"\t"a[3]}' | sort; }
+git ls-tree -r 4edef8fab8e~1 | cv > pre; git ls-tree -r 4edef8fab8e | cv > clo; git ls-tree -r HEAD | cv > head
+join -t"$(printf '\t')" clo head | awk -F'\t' '$2==$3{print $1"\t"$2}' > same
+join -t"$(printf '\t')" same pre | awk -F'\t' '$2!=$3{print $1}' > rewound     # still-rewound
+git diff --diff-filter=D --name-only 4edef8fab8e~1 4edef8fab8e | sort > del
+cut -f1 head | comm -13 - del > absent                                        # still-absent
+```
 
 Status: `open`.

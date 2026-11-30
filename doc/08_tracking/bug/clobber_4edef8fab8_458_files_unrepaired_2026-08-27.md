@@ -1,5 +1,5 @@
 # 4edef8fab8 stale-snapshot clobber: 458 files still unrepaired, 32,530 lines missing
-## Open 2026-09-16 — needs owner triage
+## Resolved-duplicate 2026-11-30 (was: Open 2026-09-16 — needs owner triage)
 
 Reviewed in the 2026-09-16 bug-ledger normalization pass; no resolution
 evidence found in the body. This is bookkeeping, not verification.
@@ -7,7 +7,7 @@ evidence found in the body. This is bookkeeping, not verification.
 **Date:** 2026-08-27
 **Offending commit:** `4edef8fab8` "feat: snapshot current development state"
 (2026-08-26 01:21) — **11,225 files, +1,275,284 / −860,823**
-**Status:** OPEN — greatly reduced; 2026-08-27 counts stale. Re-measured 2026-11-11 (lane ne4): 96 files / 20,852 lines still below pre-snapshot baseline (was 458 / 32,530); sampled residue is mostly intentional post-snapshot refactor, see addendum
+**Status:** RESOLVED-DUPLICATE of `stale_snapshot_clobber_4edef8fab8e_2026-08-26` (2026-11-30). Historical: greatly reduced; 2026-08-27 counts stale. Re-measured 2026-11-11 (lane ne4): 96 files / 20,852 lines still below pre-snapshot baseline (was 458 / 32,530); sampled residue is mostly intentional post-snapshot refactor, see addendum
 **Severity:** critical — it is an ANCESTOR of `origin/main`, so the deletions are live
 
 ## What it is

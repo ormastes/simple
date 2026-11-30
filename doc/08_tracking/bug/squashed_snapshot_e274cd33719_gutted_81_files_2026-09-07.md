@@ -180,13 +180,31 @@ where tip still references the deleted code:
   by `check-simpleos-storage-formal-proofs.shs` / `check-simpleos-ui-policy-formal-proofs.shs`.
   lake absent on this host; proofs unchecked.
 
+- `src/os/libc/simpleos_process_wait.c` — `getrusage`/`getrlimit`/`setrlimit` are
+  still declared in `src/os/libc/include/sys/resource.h:32-34`. `clang
+  --target=x86_64-unknown-none-elf -fsyntax-only -ffreestanding -nostdinc` clean.
+- `examples/09_embedded/simpleos_nvme_fw/fw/durability_check.spl` (section C) together
+  with the mixed `fw/ftl_band.spl`: `ftl.spl:410` calls `BandAlloc.rebuild_close_stale`,
+  which only the `e274cd33719^` band has (tip band = unhardened e274 version re-landed by
+  transplant `88aac2ffe28`, partly healed by `82ae7163c02`; every tip-only hunk reverses a
+  fail-closed guard). Tip + section C: `FAIL block 0 fully stale (got -64)` then
+  `method rebuild_close_stale not found`; restored: `DURABILITY OK`, `GC SAFETY OK`.
+
+The two restored cross-directory helpers were made `pub` (not in the shrink-only
+`private_import_baseline.txt`).
+
 Remaining:
-- Still gutted, no tip reference found (owner): `examples/.../simpleos_nvme_fw/fw/durability_check.spl`,
-  `src/app/llm_caret/claude_full/query.spl`, `src/os/libc/simpleos_process_wait.c`,
-  `src/os/libc/simpleos_string_ext.c`, `src/verification/kernel_capabilities/KernelCapabilities/Basic.lean`.
-- Compositor files still == `e274cd33719` but mixed, not pure deletions:
+- Still gutted, no tip reference (git grep over src/examples/test/scripts):
+  `src/app/llm_caret/claude_full/query.spl`,
+  `src/verification/kernel_capabilities/KernelCapabilities/Basic.lean`.
+- `src/os/libc/simpleos_string_ext.c` (`strerror_r`/`wmemcmp`, used by the Rust libstd
+  SimpleOS patch): the `e274cd33719^` version fails the same clang syntax check
+  (`wchar_t` undeclared) — needs a hand fix, not a restore.
+- Compositor files still == `e274cd33719` but mixed, not pure deletions (owner):
   `simple_gui_hosted_wm.spl` (+14/-74), `simple_web_qemu_panel.spl` (+4/-10),
   `host_services/headless_display_adapter.spl` (+1/-4).
 - `dirty_rect` (`DIRTY_REGION_MAX_RECTS` / `new_bounded`) must be re-authored.
+- nvme-fw `test_fw.spl`: 6 ftl_map/cache FAILs + an index error at tip, identical
+  with and without the band restore — unaudited, possibly the same clobber class.
 
 Status: `open`.
