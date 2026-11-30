@@ -3,8 +3,13 @@
 # loader, runtime Python, or device initialization is used here.
 set -euo pipefail
 
+runtime_linkage=shared
+if [[ ${1:-} == --static-runtime ]]; then
+    runtime_linkage=static
+    shift
+fi
 if [[ $# -ne 4 ]]; then
-    printf 'Usage: %s CUDA_ROOT PLAIN_CUBIN RELU_CUBIN NEW_OUTPUT_DIR\n' "$0" >&2
+    printf 'Usage: %s [--static-runtime] CUDA_ROOT PLAIN_CUBIN RELU_CUBIN NEW_OUTPUT_DIR\n' "$0" >&2
     exit 2
 fi
 cuda=$(realpath "$1")
@@ -43,9 +48,22 @@ pack relu "$relu" "$relu_entry" 06eb364d82a44299dd1fbcf3c2a1a7e8c05af7330694dffe
 
 g++ -std=c++17 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -isystem "$sdk/include" -I"$stage" \
     -c "$here/simple_cute_aot_v1.cpp" -o "$stage/wrapper.o"
+runtime_flags=(-L"$sdk/lib" -lcudart)
+if [[ $runtime_linkage == static ]]; then
+    # The CUDA driver is still external. Contain CUDART's symbols inside
+    # this one addon alongside the toolkit's generated registration.
+    runtime_flags=("$sdk/lib/libcudart_static.a" -Wl,--exclude-libs,libcudart_static.a -pthread -ldl -lrt)
+fi
 g++ -shared -Wl,--no-undefined -Wl,--version-script="$abi/sffi_relu_symbols.map" \
-    "$stage/wrapper.o" "$stage/plain.o" "$stage/relu.o" -L"$sdk/lib" -lcudart -L"$sdk/lib/stubs" -lcuda \
+    "$stage/wrapper.o" "$stage/plain.o" "$stage/relu.o" "${runtime_flags[@]}" -L"$sdk/lib/stubs" -lcuda \
     -o "$stage/libsimple_cute_aot.so"
+if [[ $runtime_linkage == static ]]; then
+    readelf -d "$stage/libsimple_cute_aot.so" > "$stage/dynamic.txt"
+    if grep -Eq '\(NEEDED\).*libcudart\.' "$stage/dynamic.txt"; then
+        printf 'Static runtime addon unexpectedly needs shared libcudart.\n' >&2
+        exit 1
+    fi
+fi
 
 # Extraction proves that no scaffold or replacement GPU program enters the DSO.
 mkdir "$stage/extracted"
