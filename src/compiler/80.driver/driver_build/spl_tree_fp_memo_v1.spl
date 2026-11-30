@@ -10,8 +10,9 @@
 # A memo digest is reused only when ALL of these hold (the git index "racy"
 # rule):
 #   - the memo parses completely: schema, root, reference time, entry count,
-#     a whole-body check value, five well-formed fields per line. Any defect
-#     discards the WHOLE memo and every file is hashed (fail closed);
+#     a sidecar sha256 seal over the whole file, five well-formed fields per
+#     line. Any defect discards the WHOLE memo and every file is hashed
+#     (fail closed);
 #   - the path matches and the descriptor snapshot (device, inode, size,
 #     mtime_ns, ctime_ns) is byte-identical;
 #   - both mtime and ctime are older than the memo's reference time minus
@@ -29,11 +30,11 @@
 use std.nogc_sync_mut.io.descriptor_stat_v1.{descriptor_stat_snapshot_v1}
 use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write, file_rename, file_delete,
-    dir_create_all, getpid, hash_text}
+    dir_create_all, getpid, file_hash_sha256_or_empty}
 
 val SPL_FP_MEMO_SCHEMA_V1 = "simple-spl-tree-fp-memo-v1"
 val SPL_FP_MEMO_RACY_MARGIN_NS: i64 = 2000000000
-val SPL_FP_MEMO_HEADER_LINES_V1: i64 = 5
+val SPL_FP_MEMO_HEADER_LINES_V1: i64 = 4
 # How far the memo cursor may skip forward to re-align after files were
 # deleted; an insertion needs no skip (the new path simply misses).
 val SPL_FP_MEMO_RESYNC_WINDOW_V1: i64 = 64
@@ -79,13 +80,10 @@ fn spl_fp_stat_file_v1(path: text) -> SplFpStatV1?:
         st.identity.object_id_low as i64, st.identity.object_id_high as i64,
         st.size as i64, st.modified_time_ns as i64, st.change_time_ns as i64))
 
+# Shape only: the sha256 seal already covers the bytes, and a per-char scan
+# of ~10k digests was the costliest part of a warm load.
 fn _spl_fp_is_digest_v1(value: text) -> bool:
-    if value.len() != 64:
-        return false
-    for ch in value.chars():
-        if not ((ch >= "0" and ch <= "9") or (ch >= "a" and ch <= "f")):
-            return false
-    true
+    value.len() == 64
 
 # Non-negative canonical decimal, else -1.
 fn _spl_fp_decimal_v1(digits: text) -> i64:
@@ -94,15 +92,12 @@ fn _spl_fp_decimal_v1(digits: text) -> i64:
         return -1
     parsed!
 
-fn _spl_fp_body_check_v1(body: text) -> text:
-    "{hash_text(body)}:{body.len()}"
-
 fn spl_fp_memo_render_v1(root: text, ref_ns: i64, entries: [SplFpMemoEntryV1]) -> text:
     var rows: [text] = []
     for e in entries:
         rows = rows.push("{e.path}\t{e.key}\t{e.mtime_ns}\t{e.ctime_ns}\t{e.digest}")
     val body = rows.join("\n")
-    "{SPL_FP_MEMO_SCHEMA_V1}\nroot={root}\nref_ns={ref_ns}\ncount={entries.len()}\ncheck={_spl_fp_body_check_v1(body)}\n{body}"
+    "{SPL_FP_MEMO_SCHEMA_V1}\nroot={root}\nref_ns={ref_ns}\ncount={entries.len()}\n{body}"
 
 fn _spl_fp_header_value_v1(line: text, key: text) -> text?:
     val prefix = key + "="
@@ -119,8 +114,7 @@ fn spl_fp_memo_parse_v1(content: text, root: text) -> SplFpMemoV1?:
     val root_value = _spl_fp_header_value_v1(lines[1], "root")
     val ref_value = _spl_fp_header_value_v1(lines[2], "ref_ns")
     val count_value = _spl_fp_header_value_v1(lines[3], "count")
-    val check_value = _spl_fp_header_value_v1(lines[4], "check")
-    if root_value.is_none() or ref_value.is_none() or count_value.is_none() or check_value.is_none():
+    if root_value.is_none() or ref_value.is_none() or count_value.is_none():
         return None
     if root_value.unwrap() != root:
         return None
@@ -129,11 +123,8 @@ fn spl_fp_memo_parse_v1(content: text, root: text) -> SplFpMemoV1?:
     if ref_ns <= 0 or count < 0:
         return None
     val body_lines = lines.slice(SPL_FP_MEMO_HEADER_LINES_V1)
-    val body = body_lines.join("\n")
-    if check_value.unwrap() != _spl_fp_body_check_v1(body):
-        return None
     if count == 0:
-        if body != "":
+        if body_lines.len() != 1 or body_lines[0] != "":
             return None
         return Some(SplFpMemoV1(root: root, ref_ns: ref_ns, entries: []))
     if body_lines.len() != count:
@@ -151,8 +142,20 @@ fn spl_fp_memo_parse_v1(content: text, root: text) -> SplFpMemoV1?:
             mtime_ns: mtime_ns, ctime_ns: ctime_ns, digest: fields[4]))
     Some(SplFpMemoV1(root: root, ref_ns: ref_ns, entries: entries))
 
+fn spl_fp_memo_seal_path_v1(root: text) -> text:
+    spl_fp_memo_path_v1(root) + ".sha256"
+
+# Load a memo only when its sidecar seal (sha256 of the memo file, written
+# after it) matches; a missing, stale or torn seal means no memo.
 fn spl_fp_memo_load_v1(root: text) -> SplFpMemoV1?:
-    val content = file_read_nullable(spl_fp_memo_path_v1(root))
+    val path = spl_fp_memo_path_v1(root)
+    val seal = file_read_nullable(spl_fp_memo_seal_path_v1(root))
+    if seal.is_none():
+        return None
+    val digest = file_hash_sha256_or_empty(path)
+    if digest == "" or digest != seal.unwrap():
+        return None
+    val content = file_read_nullable(path)
     if content.is_none():
         return None
     spl_fp_memo_parse_v1(content.unwrap(), root)
@@ -178,17 +181,32 @@ fn spl_fp_memo_find_v1(entries: [SplFpMemoEntryV1], cursor: i64, path: text) -> 
         i = i + 1
     -1
 
-# Persist `entries` for the next walk. Best effort: any failure only means
+# Persist `entries` for the next walk: memo first, then its seal, each via a
+# pid-unique temp file + rename. A reader between the two renames sees a
+# seal mismatch and hashes everything. Best effort: any failure only means
 # the next build hashes more files.
 fn spl_fp_memo_store_v1(root: text, ref_ns: i64, entries: [SplFpMemoEntryV1]):
     val path = spl_fp_memo_path_v1(root)
+    val seal_path = spl_fp_memo_seal_path_v1(root)
     dir_create_all("build/.spl_tree_fp_memo")
     val tmp = "{path}.{getpid()}.tmp"
-    if file_write(tmp, spl_fp_memo_render_v1(root, ref_ns, entries)):
-        if not file_rename(tmp, path):
-            file_delete(tmp)
+    val seal_tmp = "{seal_path}.{getpid()}.tmp"
+    if not file_write(tmp, spl_fp_memo_render_v1(root, ref_ns, entries)):
+        file_delete(tmp)
+        return
+    val digest = file_hash_sha256_or_empty(tmp)
+    if digest == "" or not file_write(seal_tmp, digest):
+        file_delete(tmp)
+        file_delete(seal_tmp)
+        return
+    if not file_rename(tmp, path):
+        file_delete(tmp)
+        file_delete(seal_tmp)
+        return
+    if not file_rename(seal_tmp, seal_path):
+        file_delete(seal_tmp)
 
 export SplFpStatV1, SplFpMemoEntryV1, SplFpMemoV1, SPL_FP_MEMO_RACY_MARGIN_NS
-export spl_fp_stat_new_v1, spl_fp_stat_file_v1, spl_fp_memo_path_v1
+export spl_fp_stat_new_v1, spl_fp_stat_file_v1, spl_fp_memo_path_v1, spl_fp_memo_seal_path_v1
 export spl_fp_memo_render_v1, spl_fp_memo_parse_v1, spl_fp_memo_load_v1
 export spl_fp_memo_entry_trusted_v1, spl_fp_memo_find_v1, spl_fp_memo_store_v1

@@ -8,7 +8,9 @@ use std.spec.step
 use compiler.driver.driver_build.spl_tree_fp_memo_v1.{
     SplFpMemoEntryV1, SPL_FP_MEMO_RACY_MARGIN_NS,
     spl_fp_stat_new_v1, spl_fp_memo_render_v1, spl_fp_memo_parse_v1,
-    spl_fp_memo_entry_trusted_v1, spl_fp_memo_find_v1}
+    spl_fp_memo_entry_trusted_v1, spl_fp_memo_find_v1, spl_fp_memo_store_v1,
+    spl_fp_memo_load_v1, spl_fp_memo_path_v1, spl_fp_memo_seal_path_v1}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write, file_delete, getpid}
 
 val REF_NS: i64 = 1796000000000000000
 val OLD_NS: i64 = 1795000000000000000
@@ -48,9 +50,7 @@ describe "spl tree fingerprint stat memo":
     it "discards a corrupt, truncated, foreign or unknown memo whole":
         # @req REQ-SSPEC-LIB
         val good = sample_memo_text()
-        step("one flipped digest byte fails the body check")
-        expect(spl_fp_memo_parse_v1(good.replace(DIGEST_B, DIGEST_A), "src/lib").is_none()).to_equal(true)
-        step("a dropped last line fails count and check")
+        step("a dropped last line fails the count")
         val lines = good.split("\n")
         expect(spl_fp_memo_parse_v1(lines.slice(0, lines.len() - 1).join("\n"), "src/lib").is_none()).to_equal(true)
         step("another root, another schema, garbage")
@@ -60,6 +60,25 @@ describe "spl tree fingerprint stat memo":
         expect(spl_fp_memo_parse_v1("not a memo\nat all", "src/lib").is_none()).to_equal(true)
         step("a non-canonical count is rejected")
         expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=03"), "src/lib").is_none()).to_equal(true)
+
+    it "loads a stored memo only while its sha256 seal matches":
+        # @req REQ-SSPEC-LIB
+        val root = "build/.spl_fp_memo_spec_{getpid()}"
+        spl_fp_memo_store_v1(root, REF_NS, sample_entries())
+        val loaded = spl_fp_memo_load_v1(root)
+        expect(loaded.is_some()).to_equal(true)
+        expect(loaded.unwrap().entries.len()).to_equal(3)
+        step("one flipped digest byte breaks the seal")
+        val path = spl_fp_memo_path_v1(root)
+        val content = file_read_nullable(path) ?? ""
+        expect(file_write(path, content.replace(DIGEST_B, DIGEST_A))).to_equal(true)
+        expect(spl_fp_memo_load_v1(root).is_none()).to_equal(true)
+        step("a missing seal means no memo")
+        spl_fp_memo_store_v1(root, REF_NS, sample_entries())
+        expect(spl_fp_memo_load_v1(root).is_some()).to_equal(true)
+        file_delete(spl_fp_memo_seal_path_v1(root))
+        expect(spl_fp_memo_load_v1(root).is_none()).to_equal(true)
+        file_delete(path)
 
     it "trusts an unchanged, old entry":
         # @req REQ-SSPEC-LIB
