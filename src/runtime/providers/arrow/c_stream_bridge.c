@@ -148,10 +148,11 @@ int32_t simple_arrow_fixed_span(const struct ArrowArray *leaf, size_t width,
 struct SnapshotWriter {
     uint8_t *bytes;
     size_t length;
+    size_t limit;
 };
 
 static int snapshot_bytes(struct SnapshotWriter *writer, const void *bytes, size_t length) {
-    if (length > SNAPSHOT_CAP - writer->length) {
+    if (length > writer->limit - writer->length) {
         return EOVERFLOW;
     }
     if (writer->bytes && length) {
@@ -177,6 +178,9 @@ static int snapshot_validity(struct SnapshotWriter *writer, const struct SimpleA
         span->null_count < -1 || span->null_count > span->length || span->validity_offset > 7) {
         return EINVAL;
     }
+    if (!span->length && span->validity_offset) {
+        return EINVAL;
+    }
     const size_t needed = span->length ? ((size_t)span->length + span->validity_offset + 7) / 8 : 0;
     if (span->validity ? span->validity_size != needed
                        : span->validity_size || span->validity_offset || (span->length && span->null_count)) {
@@ -193,7 +197,8 @@ static int snapshot_validity(struct SnapshotWriter *writer, const struct SimpleA
 static int snapshot_record(struct SnapshotWriter *writer, const struct ArrowSchema *schema,
                            const struct SimpleArrowFixedSpan *root,
                            const struct SimpleArrowFixedSpan *fields, size_t n_fields) {
-    if (!snapshot_supported_schema(schema) || strcmp(schema->format, "+s") || !root ||
+    if (!snapshot_supported_schema(schema) || schema->format[0] != '+' ||
+        schema->format[1] != 's' || schema->format[2] != '\0' || !root ||
         n_fields > SNAPSHOT_FIELD_CAP || schema->n_children != (int64_t)n_fields ||
         (n_fields && (!schema->children || !fields)) || root->data || root->data_size) {
         return EINVAL;
@@ -215,7 +220,9 @@ static int snapshot_record(struct SnapshotWriter *writer, const struct ArrowSche
             span->length != root->length) {
             return EINVAL;
         }
-        const unsigned width = !strcmp(field->format, "I") ? 4 : !strcmp(field->format, "e") ? 2 : 0;
+        const char tag = field->format[0];
+        const unsigned width = (tag == 'I' || tag == 'e') && field->format[1] == '\0'
+            ? (tag == 'I' ? 4 : 2) : 0;
         if (!width || (uint64_t)span->length > SNAPSHOT_CAP / width ||
             span->data_size != (size_t)span->length * width || (span->data_size && !span->data)) {
             return EINVAL;
@@ -248,7 +255,7 @@ int64_t simple_arrow_record_snapshot(const struct ArrowSchema *schema,
     if (*(const uint8_t *)&host_order != 1) {
         return -ENOTSUP;
     }
-    struct SnapshotWriter writer = {0};
+    struct SnapshotWriter writer = {.limit = SNAPSHOT_CAP};
     const int status = snapshot_record(&writer, schema, root, fields, n_fields);
     if (status) {
         return -status;
@@ -259,6 +266,10 @@ int64_t simple_arrow_record_snapshot(const struct ArrowSchema *schema,
     }
     writer.bytes = output;
     writer.length = 0;
+    writer.limit = required;
     const int copied = snapshot_record(&writer, schema, root, fields, n_fields);
-    return copied ? -copied : (int64_t)required;
+    if (copied) {
+        return -copied;
+    }
+    return writer.length == required ? (int64_t)required : -EINVAL;
 }

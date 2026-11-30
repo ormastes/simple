@@ -92,20 +92,35 @@ static void check_record_snapshot(const char *packet_path) {
     memset(packet, 0xa5, sizeof(packet));
     assert(size == 111);
     assert(simple_arrow_record_snapshot(&schema, &root, fields, 2, packet, (size_t)size - 1) == size);
-    assert(packet[0] == 0xa5 && packet[size - 1] == 0xa5);
+    for (size_t i = 0; i < sizeof(packet); ++i) {
+        assert(packet[i] == 0xa5);
+    }
     assert(simple_arrow_record_snapshot(&schema, &root, fields, 2, packet, sizeof(packet)) == size);
     assert(memcmp(packet, "ASC1", 4) == 0 && packet[8] == 3 && packet[12] == 2);
     assert(packet[35] == 4 && packet[47] == 1 && packet[51] == 4 && packet[55] == 1);
     assert(packet[size] == 0xa5);
-    const uint8_t valid_first = packet[0];
-    weight.format = "S";
-    assert(simple_arrow_record_snapshot(&schema, &root, fields, 2, packet, sizeof(packet)) == -EINVAL);
-    assert(packet[0] == valid_first);
     if (packet_path) {
         FILE *file = fopen(packet_path, "wb");
         assert(file && fwrite(packet, 1, (size_t)size, file) == (size_t)size);
         assert(fclose(file) == 0);
     }
+    weight.format = "S";
+    memset(packet, 0xa5, sizeof(packet));
+    assert(simple_arrow_record_snapshot(&schema, &root, fields, 2, packet, sizeof(packet)) == -EINVAL);
+    for (size_t i = 0; i < sizeof(packet); ++i) {
+        assert(packet[i] == 0xa5);
+    }
+    const uint8_t bitmap = 0xa0;
+    const struct ArrowSchema empty_schema = {.format = "+s"};
+    const struct SimpleArrowFixedSpan empty_bad = {.validity = &bitmap, .validity_offset = 5};
+    assert(simple_arrow_record_snapshot(&empty_schema, &empty_bad, NULL, 0, packet, sizeof(packet)) == -EINVAL);
+    weight.format = "e";
+    struct ArrowSchema nullable_schema = schema;
+    nullable_schema.flags = 2;
+    const struct SimpleArrowFixedSpan masked_root = {.length = 3, .null_count = 1,
+        .validity = &bitmap, .validity_size = 1, .validity_offset = 5};
+    assert(simple_arrow_record_snapshot(&nullable_schema, &masked_root, fields, 2, packet, sizeof(packet)) == size + 1);
+    assert(packet[16] == 1 && packet[20] == 5 && packet[24] == 1 && packet[28] == bitmap);
 }
 
 int main(int argc, char **argv) {
