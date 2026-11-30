@@ -6329,19 +6329,37 @@ int64_t text_dot_from_char_code(int64_t code) {
     return rt_char_from_code(code);
 }
 
-int64_t rt_string_find(int64_t value, int64_t needle) {
+int64_t rt_string_find(int64_t value, int64_t needle_value) {
     RtCoreString* s = rt_core_as_string_or_data(value);
-    RtCoreString* n = rt_core_as_string_or_data(needle);
+    RtCoreString* n = rt_core_as_string_or_data(needle_value);
     if (!s || !n) return -1;
     if (n->len == 0) return 0;
     if (n->len > s->len) return -1;
     /* BYTE offset (owner decision 2026-11-13, ADR-005 "Staging"): index_of is
      * in the byte family with substring/slice(a, b)/byte_at, bounded by
      * byte_len(). Matches the Rust runtime rt_string_find. */
-    for (uint64_t i = 0; i + n->len <= s->len; i++) {
-        if (memcmp(s->data + i, n->data, (size_t)n->len) == 0) {
-            return (int64_t)i;
+    const uint8_t* bytes = (const uint8_t*)s->data;
+    const uint8_t* needle = (const uint8_t*)n->data;
+    const size_t size = (size_t)s->len;
+    const size_t length = (size_t)n->len;
+    /* Skip ranges that cannot start a match. Check the current byte first so
+     * runs of matching first bytes avoid an extra memchr call per position. */
+    if (length == 1) {
+        const uint8_t *match = memchr(bytes, needle[0], size);
+        return match == NULL ? -1 : (int64_t)(match - bytes);
+    }
+    const uint8_t *last = bytes + size - length;
+    const uint8_t *cursor = bytes;
+    while (cursor <= last) {
+        if (*cursor != needle[0]) {
+            cursor = memchr(cursor + 1, needle[0], (size_t)(last - cursor));
+            if (cursor == NULL) return -1;
         }
+        if (cursor[length - 1] == needle[length - 1] &&
+                (length == 2 || memcmp(cursor + 1, needle + 1, length - 2) == 0)) {
+            return (int64_t)(cursor - bytes);
+        }
+        ++cursor;
     }
     return -1;
 }

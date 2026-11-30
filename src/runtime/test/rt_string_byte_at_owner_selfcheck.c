@@ -73,6 +73,33 @@ static void check_counted_and_foreign(void) {
     assert(rt_string_free(owned) == 1);
 }
 
+static void check_counted_find(void) {
+    static const uint8_t bytes[] = {'a', 0, 0xc3, 0xa9, 'z'};
+    int64_t owned = rt_string_new(bytes, sizeof(bytes));
+    int64_t raw = (int64_t)(uintptr_t)rt_string_data(owned);
+    const struct {
+        const uint8_t *pattern;
+        size_t length;
+        int64_t expected;
+    } cases[] = {
+        {bytes, 0, 0},          /* Empty pattern. */
+        {bytes + 1, 1, 1},      /* Embedded NUL. */
+        {bytes + 1, 3, 1},      /* NUL followed by UTF-8. */
+        {bytes + 3, 2, 3},      /* Last valid starting byte. */
+        {bytes, sizeof(bytes), 0},
+        {(const uint8_t*)"abcdef", 6, -1},
+        {(const uint8_t*)"az", 2, -1},
+        {(const uint8_t*)"z!", 2, -1}
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        int64_t needle = rt_string_new(cases[i].pattern, cases[i].length);
+        assert(rt_string_find(owned, needle) == cases[i].expected);
+        assert(rt_string_find(raw, needle) == cases[i].expected);
+        (void)rt_string_free(needle);
+    }
+    assert(rt_string_free(owned) == 1);
+}
+
 #ifndef _WIN32
 static uint64_t monotonic_ns(void) {
     struct timespec ts;
@@ -117,6 +144,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) { benchmark(); return 0; }
 #endif
     check_counted_and_foreign();
+    check_counted_find();
     puts("PASS rt_string_byte_at counted owner, ABI wrapper, bounds, foreign mutation and retirement");
     return 0;
 }
