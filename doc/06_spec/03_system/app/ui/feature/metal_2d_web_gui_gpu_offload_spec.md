@@ -39,7 +39,7 @@ Apple Metal hardware execution when `SIMPLE_GPU_TEST=1` and Metal is ready.
 <details>
 <summary>Executable SSpec</summary>
 
-Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.spl` (lines 191–273)
+Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.spl` (lines 192–277)
 
 - Requirement tag: `@req REQ-MTL-2D-001`
 - Helper functions: `engine2d_metal_resident_scene_payload`, `engine2d_metal_resident_scene_proof_checksum`, `engine2d_metal_resident_arena`, `engine2d_metal_resident_request`, `engine2d_metal_resident_scene_identity`
@@ -54,7 +54,7 @@ Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.sp
 <details>
 <summary>Executable SSpec</summary>
 
-Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.spl` (lines 274–306)
+Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.spl` (lines 278–312)
 
 - Requirement tag: `@req REQ-MTL-GUI-001`
 - Helper functions: `gui_metal_collect_dirty_spans`, `gui_metal_scene_offload_create`, `gui_metal_scene_default_artifact`
@@ -69,7 +69,7 @@ Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.sp
 <details>
 <summary>Executable SSpec</summary>
 
-Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.spl` (lines 307–424)
+Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.spl` (lines 313–437)
 
 - Requirement tag: `@req REQ-MTL-WEB-001`
 - Helper functions: `web_metal_line_break`, `web_layout_run_full_metal`, `web_layout_manager_should_use_metal`, `web_metal_layout_execute_with_receipt`, `web_metal_layout_execute_with_provider`, `web_metal_line_break_for_provider`
@@ -88,7 +88,7 @@ Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.sp
 <details>
 <summary>Executable SSpec</summary>
 
-Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.spl` (lines 425–550)
+Source file: `test/03_system/app/ui/feature/metal_2d_web_gui_gpu_offload_spec.spl` (lines 438–566)
 
 - Requirement tag: `@req REQ-MTL-2D-001`, `@req REQ-MTL-GUI-001`, `@req REQ-MTL-WEB-001`
 - Gate: `skip_if(fn(): metal_device_absent(), ENGINE2D_METAL_RESIDENT_GATE_REASON)`
@@ -119,7 +119,7 @@ Requirements covered by the scenarios in this manual (`doc/02_requirements/featu
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Synchronized SPipe manual for source `3a681c5ca158a0f2d76ee3022ab77a7f411fd5043a1e59dca078aff37fa41993` (canonical SPipe docgen binary blocked locally by Nov 15 `bin/simple` `unit ByteSize: i64` parser mismatch).
+- Synchronized SPipe manual for source `46c801c833c9a9ad85f58cf61c0324b47a851edb0960e6be9ad8ff20541323b0` (canonical SPipe docgen binary blocked locally by Nov 15 `bin/simple` `unit ByteSize: i64` parser mismatch).
 
-Source SHA-256: `3a681c5ca158a0f2d76ee3022ab77a7f411fd5043a1e59dca078aff37fa41993`
+Source SHA-256: `46c801c833c9a9ad85f58cf61c0324b47a851edb0960e6be9ad8ff20541323b0`
 <!-- sspec-maintain:provenance:end -->

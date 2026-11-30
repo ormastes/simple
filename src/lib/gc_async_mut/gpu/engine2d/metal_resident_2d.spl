@@ -127,7 +127,7 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_metal.{
 
 @unsafe(reason: "nonnull caller-owned host staging buffer allocation", capabilities: [ffi])
 extern fn rt_alloc(size: i64) -> i64
-@unsafe(reason: "caller-owned host staging buffer release", capabilities: [ffi])
+@unsafe(reason: "nonnull caller-owned host staging buffer release; null pointers skipped by metal_raw_free", capabilities: [ffi])
 extern fn rt_free(ptr: i64)
 @unsafe(reason: "nonnull caller-owned host staging buffer with checked byte offset", capabilities: [ffi, raw_ptr])
 extern fn rt_ptr_write_i32(ptr: i64, offset: i64, value: i32)
@@ -297,6 +297,7 @@ pub class Engine2dMetalResidentArena:
     quarantine_pending: bool
     artifact_validation_error: text
 
+# @allow(primitive_api): embedded MSL checksum kernel source text
 pub fn engine2d_metal_resident_msl_source() -> text:
     "#include <metal_stdlib>\n" +
     "using namespace metal;\n" +
@@ -314,6 +315,7 @@ pub fn engine2d_metal_resident_msl_source() -> text:
     "    proof[0] = checksum;\n" +
     "}\n"
 
+# @allow(primitive_api): embedded default MetalMsl artifact carrying MSL checksum kernel
 pub fn engine2d_metal_resident_default_artifact() -> ProcessingBackendArtifact:
     metal_offload_artifact(
         METAL_RESIDENT_2D_KERNEL_ENTRY,
@@ -390,6 +392,7 @@ pub fn engine2d_metal_resident_arena_with_binding(
         artifact_validation_error: ""
     )
 
+# @allow(primitive_api): packs scene u64 words into little-endian u8 device upload buffer
 pub fn engine2d_metal_resident_scene_payload(rows: [u64]) -> [u8]:
     if rows.len() <= 0 or rows.len() > ENGINE2D_METAL_MAX_SCENE_PAYLOAD_BYTES / 8:
         return []
@@ -420,6 +423,7 @@ fn _metal_scene_rows_equal(left: [u64], right: [u64]) -> bool:
         i = i + 1
     true
 
+# @allow(primitive_api): computes 4-byte little-endian FNV-1a proof checksum over u64 scene words
 pub fn engine2d_metal_resident_scene_proof_checksum(rows: [u64]) -> [u8]:
     var words: [u32] = []
     for row in rows:
@@ -503,7 +507,26 @@ fn _metal_resident_refusal(
     store_reason: u16,
     diagnostic: text
 ) -> Engine2dMetalResidentFrame:
-    val ticket = metal_offload_make_ticket(binding, 0u32, request.operation_generation as u32)
+    _metal_resident_refusal_with_ticket(
+        request,
+        profile,
+        binding,
+        binding,
+        reason_code,
+        store_reason,
+        diagnostic
+    )
+
+fn _metal_resident_refusal_with_ticket(
+    request: Engine2dGpuEpochRequest,
+    profile: MetalOffloadProfile,
+    active_binding: ProcessingBinding,
+    ticket_binding: ProcessingBinding,
+    reason_code: u32,
+    store_reason: u16,
+    diagnostic: text
+) -> Engine2dMetalResidentFrame:
+    val ticket = metal_offload_make_ticket(ticket_binding, 0u32, request.operation_generation as u32)
     Engine2dMetalResidentFrame(
         receipt: Engine2dGpuEpochReceipt(
             profile: request.profile,
@@ -527,7 +550,7 @@ fn _metal_resident_refusal(
         offload_receipt: metal_offload_receipt_new(
             profile,
             MetalOffloadDomain.Engine2dResident,
-            binding,
+            active_binding,
             ticket,
             MetalPlacementOrigin.NoDevice,
             GPU_FALLBACK_L5_DEVICE_RECOVERY,
@@ -814,8 +837,8 @@ impl Engine2dMetalResidentArena:
         )
         val obs = metal_offload_observe_ticket(ticket, self.binding, 0u32, probe_slot, true)
         if obs.is_err():
-            return _metal_resident_refusal(
-                request, profile, ticket_binding, DRAW_IR_V3_REASON_NONE,
+            return _metal_resident_refusal_with_ticket(
+                request, profile, self.binding, ticket_binding, DRAW_IR_V3_REASON_NONE,
                 DRAW_IR_PACKED_REASON_STALE, obs.unwrap_err()
             )
         val caps_ok = (caps & ENGINE2D_METAL_CORE_CAPABILITIES) == ENGINE2D_METAL_CORE_CAPABILITIES
@@ -958,6 +981,7 @@ pub fn engine2d_metal_resident_request(
         content_hash: 0u64
     )
 
+# @allow(primitive_api): reads host Metal device evidence binary identity text from environment
 pub fn engine2d_metal_binary_identity() -> text:
     env_get(ENGINE2D_METAL_BINARY_IDENTITY_ENV)
 
