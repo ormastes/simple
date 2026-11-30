@@ -51,7 +51,7 @@ class DiagnosticBoundaries(unittest.TestCase):
             values[name] = True
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
                 owner.validate_mode(values, "workflow_dispatch")
-        for jobs in (0, 1, 2, 64, "24"):
+        for jobs in (0, 1, 2, 64, 24.0, True, False, "024", "+24", "24.0", " 24", "24 ", "1"):
             values = self.inputs()
             values["jobs"] = jobs
             with self.subTest(jobs=jobs), self.assertRaisesRegex(RuntimeError, "jobs"):
@@ -59,6 +59,14 @@ class DiagnosticBoundaries(unittest.TestCase):
         for name in ("producer_sha256", "gdb_provider_only", "tool"):
             with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, "unexpected"):
                 owner.validate_mode(dict(self.inputs(), **{name: "unaccepted-legacy-schema"}), "workflow_dispatch")
+
+    def test_actual_github_default_jobs_wire_string_preserves_strict_other_inputs(self):
+        wire = {"rc71_diagnostic": True, "jobs": "24", "producer_only": False, "single_unit_diagnostic": False}
+        owner.validate_mode(wire, "workflow_dispatch")
+        self.assertEqual(wire["jobs"], "24")
+        for name in ("producer_only", "single_unit_diagnostic"):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
+                owner.validate_mode(dict(wire, **{name: True}), "workflow_dispatch")
 
     def test_actual_windows_route_cannot_escape_mixed_mode_refusal(self):
         workflow = yaml.load((ROOT / ".github/workflows/windows-build.yml").read_text(), Loader=yaml.BaseLoader)

@@ -54,7 +54,10 @@ def validate_mode(inputs, event):
     require(event == "workflow_dispatch" and inputs.get("rc71_diagnostic") is True, "explicit workflow_dispatch RC71 diagnostic required")
     require(set(inputs) == set(DEFAULTS) | {"rc71_diagnostic"}, "unexpected/missing diagnostic inputs")
     for name, expected in DEFAULTS.items():
-        require(type(inputs[name]) is type(expected) and inputs[name] == expected, "RC71 diagnostic rejects mixed selector/input: " + name)
+        value = inputs[name]
+        if name == "jobs" and type(value) is str and value == "24":
+            value = 24
+        require(type(value) is type(expected) and value == expected, "RC71 diagnostic rejects mixed selector/input: " + name)
 
 
 def verify_asset(metadata, asset):
