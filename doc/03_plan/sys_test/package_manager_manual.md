@@ -45,7 +45,8 @@ Captures/retained owned fixtures:
 | LOCK-01 | Replay exact Git commit on cold and warm cache after branch movement | Real two-commit Git fixture, production resolver, independent Git HEAD and payload checks | Authored host fixture, execution pending; requires isolated explicit storage |
 
 Run on a qualified self-hosted runtime with Git installed. Production installation
-currently invokes shell link/copy helpers, so cross-platform success must be
+currently invokes `ln`, `cp`, and `rm` directly with argument arrays, so
+hosts need those tools on `PATH`. Cross-platform success must be
 measured rather than inferred. Fixtures use unique directories under the owned
 artifact root and remain for diagnosis; no global cache or user directory is
 deleted. Git fixture commits disable signing and override author identity only

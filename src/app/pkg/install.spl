@@ -7,27 +7,26 @@
 use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest, parse_manifest_file, generate_manifest}
 use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, get_cache_dir, locked_git_dependency}
 use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content}
-use app.io.mod.{env_get, process_run}
+use app.io.mod.{process_run}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow}
 
 use std.io_runtime.{file_exists, read_file_text_result}
 use std.io_runtime.{file_write}
 
-# Shell helper
-fn shell_run(command: text) -> (text, text, i64):
-    val os = env_get("OS")
-    var is_windows = false
-    if os != nil and os != "":
-        is_windows = os.lower().contains("windows")
-    if is_windows:
-        process_run("cmd.exe", ["/c", command])
-    else:
-        process_run("/bin/sh", ["-c", command])
-
-
-# Get current working directory
-fn get_cwd() -> text:
-    val (out, _, _) = shell_run("pwd")
-    out.trim()
+fn valid_package_view_name(name: text) -> bool:
+    # This view currently materializes Git/path aliases as one component.
+    if name == "" or name.starts_with(".") or name.ends_with("."):
+        return false
+    for character in name.chars():
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.".contains(character):
+            return false
+    val stem = name.split(".")[0].upper()
+    if stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL":
+        return false
+    if stem.len() == 4 and (stem.starts_with("COM") or stem.starts_with("LPT")):
+        if "123456789".contains(stem[3:]):
+            return false
+    true
 
 @always_inline
 fn _read_package_source(path: text) -> Result<text, text>:
@@ -36,17 +35,18 @@ fn _read_package_source(path: text) -> Result<text, text>:
 
 # Create symlink from packages/ dir to cache
 fn create_package_link(packages_dir: text, name: text, target: text) -> bool:
+    if not valid_package_view_name(name) or not dir_is_real_no_follow(packages_dir):
+        return false
     val link_path = "{packages_dir}/{name}"
-    # Remove existing link/dir
-    if file_exists(link_path):
-        val (_, _, rm_code) = shell_run("rm -rf \"{link_path}\"")
-        if rm_code != 0:
-            return false
+    # A dangling link may not pass file_exists. Remove its entry by name.
+    val (_, _, rm_code) = process_run("rm", ["-rf", "--", link_path])
+    if rm_code != 0:
+        return false
     # Create symlink
-    val (_, link_err, link_code) = shell_run("ln -sf \"{target}\" \"{link_path}\"")
+    val (_, link_err, link_code) = process_run("ln", ["-s", "--", target, link_path])
     if link_code != 0:
         print "    Warning: symlink failed ({link_err}), copying instead..."
-        val (_, cp_err, cp_code) = shell_run("cp -r \"{target}\" \"{link_path}\"")
+        val (_, _, cp_code) = process_run("cp", ["-r", "--", target, link_path])
         return cp_code == 0
     true
 
@@ -180,6 +180,15 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
     print ""
 
     # Resolve all dependencies
+    var selected = manifest.dependencies
+    if include_dev:
+        for dep in manifest.dev_dependencies:
+            selected.push(dep)
+    for dep in selected:
+        if (dep.is_git() or dep.is_path()) and not valid_package_view_name(dep.name):
+            print "pkg install: invalid Git/path dependency alias '{dep.name}'"
+            return 1
+
     val resolution = resolve_all(manifest, lock, include_dev)
 
     if resolution.has_errors():
@@ -191,9 +200,11 @@ fn do_install(project_dir: text, frozen: bool, dry_run: bool, include_dev: bool)
 
     # Create packages/ directory
     val packages_dir = "{project_dir}/packages"
-    val (_, _, mkdir_code) = shell_run("mkdir -p \"{packages_dir}\"")
-    if mkdir_code != 0:
+    if not dir_is_real_no_follow(packages_dir) and not dir_create_all(packages_dir):
         print "pkg install: failed to create packages/ directory"
+        return 1
+    if not dir_is_real_no_follow(packages_dir):
+        print "pkg install: packages/ must be a real directory"
         return 1
 
     # Create symlinks
@@ -345,6 +356,9 @@ fn do_add(project_dir: text, package_spec: text, git_url: text, git_branch: text
 # ============================================================================
 
 fn do_remove(project_dir: text, package_name: text, dev_only: bool) -> i64:
+    if not valid_package_view_name(package_name):
+        print "pkg remove: invalid dependency name"
+        return 1
     val manifest_path = "{project_dir}/package.sdn"
     val source = match _read_package_source(manifest_path):
         case Ok(content): content
@@ -415,11 +429,15 @@ fn do_remove(project_dir: text, package_name: text, dev_only: bool) -> i64:
         return 1
 
     # Remove symlink from packages/
-    val link_path = "{project_dir}/packages/{package_name}"
-    if file_exists(link_path):
-        val (_, _, rm_code) = shell_run("rm -rf \"{link_path}\"")
+    val packages_dir = "{project_dir}/packages"
+    if dir_is_real_no_follow(packages_dir):
+        val link_path = "{packages_dir}/{package_name}"
+        val (_, _, rm_code) = process_run("rm", ["-rf", "--", link_path])
         if rm_code == 0:
-            print "Removed packages/{package_name} symlink"
+            print "Cleared packages/{package_name}"
+        else:
+            print "pkg remove: failed to clear packages/{package_name}"
+            return 1
 
     print "Removed dependency '{package_name}' from package.sdn"
     0
