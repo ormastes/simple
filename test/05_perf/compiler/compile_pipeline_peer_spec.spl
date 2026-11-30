@@ -1,0 +1,307 @@
+# @cover src/lib/common/spec/evidence/format/peer_receipt.spl 60%
+"""
+## Purpose and audience
+Ratchet gate for the Simple compiler's own cost on a hello-world build, per
+admission class, against clang: cold and warm wall time, peak RSS, artifact
+size, the per-phase time split, and how many child processes a build spawns
+(and that none of them is GCC). It reads the `compile_profile`, `phases` and
+`children` tables of the full-matrix receipt.
+Category: Testing. Audience: compiler and driver maintainers.
+
+Admission classes are never mixed: the `bootstrap-seed` row (Rust seed,
+`compile --native`) and the `pure-simple-stage3` row (self-hosted compiler,
+`native-build`) each have their own budgets, and a row only satisfies the
+budget of the class it was recorded under.
+
+## Operator workflow
+1. Produce a receipt (8-15 minutes; the Stage 2 hello build alone is ~30 s):
+   `sh scripts/check/profile-cross-language-full-matrix.shs --quick --simple-native-compiler <stage2-or-later> --simple-interp <seed>`
+2. `FULL_MATRIX_RECEIPT=<receipt> SIMPLE_LIB=$PWD/src <simple> test test/05_perf/compiler/compile_pipeline_peer_spec.spl`
+
+## Compatibility and limitations
+- The child-process census needs `strace`; without it the receipt says
+  `children_status: unavailable` and the census scenario fails by that name
+  rather than reading zero children.
+- Targets that are red today (no GCC and a seed-sized process count for the
+  self-hosted compiler, <= 3 s cold, <= 1 s warm) are in
+  `compile_pipeline_wave_targets_spec.spl`.
+
+## Verification guidance and troubleshooting
+- `admission-mismatch:` — the receipt's compiler is not the class the row is
+  labelled with; rerun with the right `--simple-native-compiler`.
+- `gcc-spawned:` — the build ran GCC; CLAUDE.md forbids it.
+- `phase-coverage:` — the `[build] phase=` trace does not account for the
+  build's wall time; time is being spent outside any traced phase.
+"""
+# @manual_section: Compile pipeline peer gate
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, env_get}
+use std.common.spec.evidence.format.peer_receipt.{
+    PeerReceipt, peer_receipt_parse, peer_receipt_header, peer_table_rows,
+    peer_parse_i64
+}
+
+val DEFAULT_RECEIPT = "build/test-artifacts/05_perf/cross_language_full_matrix/receipt.sdn"
+val PRODUCE_CMD = "sh scripts/check/profile-cross-language-full-matrix.shs --quick --simple-native-compiler <stage2> --simple-interp <seed>"
+
+# Ratchets, 2026-11-30. Receipt: full-matrix run of this lane, host aarch64,
+# load average 15-17 (shared box), C peer clang 23.1.0 -O0 single run.
+#   simple_seed = interim seed f43f68c218e, sha256 f5e6d28e...d822a, bootstrap-seed
+#   simple_native = Stage 2 snapshot 2026-11-06
+#     (build/phase_snapshots/phase1_1793951660_phase2_1793952172/simple),
+#     sha256 bc9d676a...cb106, pure-simple-stage3
+# Each value = measured x 1.5 (box noise), rounded up; may only go down. The
+# seed's warm_vs_cold is the "warm is not slower than cold" rule plus 10%
+# noise (measured 552), not a x 1.5 ratchet; children_gcc 0 is absolute.
+#   seed:    cold 599649 us (3005 permille of clang 199518 us), warm 331293 us,
+#            RSS 65636 KiB (1160 permille of clang 56552), 26992 B (2946 of 9160),
+#            children 10 (0 GCC-family)
+#   stage 2: cold 31154812 us (156149 permille), warm 33353123 us (1070 of cold),
+#            RSS 399068 KiB (7056 permille), 23312 B (2544),
+#            children 1256 (97 GCC-family: gcc 49, cc1 46, collect2 1, cc 1)
+val BUDGETS = "compile_budgets |lang, admission, metric, max|\n    simple_seed, bootstrap-seed, cold_vs_c_permille, 4508\n    simple_seed, bootstrap-seed, warm_vs_cold_permille, 1100\n    simple_seed, bootstrap-seed, rss_vs_c_permille, 1740\n    simple_seed, bootstrap-seed, size_vs_c_permille, 4419\n    simple_seed, bootstrap-seed, children_total, 15\n    simple_seed, bootstrap-seed, children_gcc, 0\n    simple_native, pure-simple-stage3, cold_vs_c_permille, 234224\n    simple_native, pure-simple-stage3, warm_vs_cold_permille, 1605\n    simple_native, pure-simple-stage3, rss_vs_c_permille, 10584\n    simple_native, pure-simple-stage3, size_vs_c_permille, 3816\n    simple_native, pure-simple-stage3, children_total, 1884\n    simple_native, pure-simple-stage3, children_gcc, 146\n"
+
+val CLASSES = [["simple_seed", "bootstrap-seed"], ["simple_native", "pure-simple-stage3"]]
+val GCC_FAMILY = ["gcc", "g++", "cc", "c++", "cc1", "cc1plus", "collect2"]
+val TRACED_PHASES = ["load_sources", "parse", "native_compile", "link"]
+
+fn receipt_path() -> text:
+    val override = env_get("FULL_MATRIX_RECEIPT")
+    if override != "":
+        return override
+    DEFAULT_RECEIPT
+
+fn receipt_text() -> text:
+    val path = receipt_path()
+    if not file_exists(path):
+        return ""
+    file_read(path)
+
+fn receipt_problem(content: text) -> text:
+    if content == "":
+        return "missing-receipt:" + receipt_path() + " — produce it with: " + PRODUCE_CMD + " (or set FULL_MATRIX_RECEIPT)"
+    val r = peer_receipt_parse(content)
+    if r.error != "":
+        return "bad-receipt:" + r.error
+    if r.schema != "cross-language-full-matrix-v1":
+        return "wrong-schema:" + r.schema
+    if peer_table_rows(content, "compile_profile").len() == 0:
+        return "missing-table:compile_profile (receipt predates the hello-build profile)"
+    ""
+
+fn budget(budgets: text, lang: text, metric: text) -> i64:
+    for row in peer_table_rows(budgets, "compile_budgets"):
+        if row.len() >= 4 and row[0] == lang and row[2] == metric:
+            return peer_parse_i64(row[3])
+    -1
+
+fn budget_admission(budgets: text, lang: text) -> text:
+    for row in peer_table_rows(budgets, "compile_budgets"):
+        if row.len() >= 4 and row[0] == lang:
+            return row[1]
+    ""
+
+# compile_profile |workload, lang, admission, mode, status, wall_us, peak_rss_kib, artifact_bytes|
+fn profile_row(content: text, lang: text, mode: text) -> [text]:
+    for row in peer_table_rows(content, "compile_profile"):
+        if row.len() >= 8 and row[0] == "compile_tiny" and row[1] == lang and row[3] == mode:
+            return row
+    []
+
+fn profile_value(row: [text], index: i64) -> i64:
+    if row.len() < 8:
+        return -1
+    peer_parse_i64(row[index])
+
+fn row_error(content: text, budgets: text, lang: text, mode: text) -> text:
+    val row = profile_row(content, lang, mode)
+    if row.len() == 0:
+        return "missing-profile:" + lang + "/" + mode
+    if row[4] != "complete":
+        return "profile-not-complete:" + lang + "/" + mode + "=" + row[4]
+    if lang != "c" and row[2] != budget_admission(budgets, lang):
+        return "admission-mismatch:" + lang + "=" + row[2] + " expected " + budget_admission(budgets, lang)
+    ""
+
+fn ratio_check(content: text, budgets: text, lang: text, metric: text, index: i64) -> text:
+    for pair in [[lang, "cold"], ["c", "cold"]]:
+        val e = row_error(content, budgets, pair[0], pair[1])
+        if e != "":
+            return e
+    val mine = profile_value(profile_row(content, lang, "cold"), index)
+    val theirs = profile_value(profile_row(content, "c", "cold"), index)
+    if mine <= 0 or theirs <= 0:
+        return "invalid-sample:" + lang + "/" + metric
+    val permille = (mine * 1000) / theirs
+    val max = budget(budgets, lang, metric)
+    if max <= 0:
+        return "missing-budget:" + lang + "/" + metric
+    if permille > max:
+        return metric + "-over-budget:" + lang + "=" + permille.to_string() + ">" + max.to_string()
+    ""
+
+fn class_errors(content: text, budgets: text, metric: text, index: i64) -> text:
+    var errors: [text] = []
+    for cls in CLASSES:
+        val e = ratio_check(content, budgets, cls[0], metric, index)
+        if e != "":
+            errors.push(e)
+    errors.join("; ")
+
+fn warm_errors(content: text, budgets: text) -> text:
+    var errors: [text] = []
+    for cls in CLASSES:
+        val lang = cls[0]
+        var e = row_error(content, budgets, lang, "cold")
+        if e == "":
+            e = row_error(content, budgets, lang, "warm")
+        if e != "":
+            errors.push(e)
+            continue
+        val cold = profile_value(profile_row(content, lang, "cold"), 5)
+        val warm = profile_value(profile_row(content, lang, "warm"), 5)
+        val permille = (warm * 1000) / cold
+        val max = budget(budgets, lang, "warm_vs_cold_permille")
+        if permille > max:
+            errors.push("warm-slower-than-cold:" + lang + "=" + permille.to_string() + ">" + max.to_string())
+    errors.join("; ")
+
+fn is_gcc_family(exe: text) -> bool:
+    for name in GCC_FAMILY:
+        if exe == name:
+            return true
+    exe.starts_with("gcc-") or exe.ends_with("-gcc")
+
+# children |workload, lang, exe, count|
+fn children_errors(content: text, budgets: text, classes: [[text]]) -> text:
+    val r = peer_receipt_parse(content)
+    if peer_receipt_header(r, "children_status") != "available":
+        return "children-census-unavailable:" + peer_receipt_header(r, "children_status")
+    var errors: [text] = []
+    for cls in classes:
+        val lang = cls[0]
+        var total: i64 = -1
+        var gcc: i64 = 0
+        var gcc_names = ""
+        for row in peer_table_rows(content, "children"):
+            if row.len() < 4 or row[0] != "compile_tiny" or row[1] != lang:
+                continue
+            if row[2] == "total":
+                total = peer_parse_i64(row[3])
+            elif is_gcc_family(row[2]):
+                gcc = gcc + peer_parse_i64(row[3])
+                gcc_names = gcc_names + " " + row[2] + "=" + row[3]
+        if total <= 0:
+            errors.push("missing-children:" + lang)
+            continue
+        val max_total = budget(budgets, lang, "children_total")
+        val max_gcc = budget(budgets, lang, "children_gcc")
+        if total > max_total:
+            errors.push("children-over-budget:" + lang + "=" + total.to_string() + ">" + max_total.to_string())
+        if gcc > max_gcc:
+            errors.push("gcc-spawned:" + lang + "=" + gcc.to_string() + ">" + max_gcc.to_string() + gcc_names)
+    errors.join("; ")
+
+# phases |workload, lang, mode, phase, start_ms, end_ms|
+fn phase_errors(content: text, budgets: text, lang: text, mode: text) -> text:
+    val e = row_error(content, budgets, lang, mode)
+    if e != "":
+        return e
+    var errors: [text] = []
+    var last_end: i64 = -1
+    var seen: [text] = []
+    for row in peer_table_rows(content, "phases"):
+        if row.len() < 6 or row[0] != "compile_tiny" or row[1] != lang or row[2] != mode:
+            continue
+        val start = peer_parse_i64(row[4])
+        val stop = peer_parse_i64(row[5])
+        if start < 0 or stop < start:
+            errors.push("bad-phase:" + lang + "/" + row[3])
+        if stop > last_end:
+            last_end = stop
+        seen.push(row[3])
+    for phase in TRACED_PHASES:
+        if not seen.contains(phase):
+            errors.push("missing-phase:" + lang + "/" + mode + "/" + phase)
+    val wall_ms = profile_value(profile_row(content, lang, mode), 5) / 1000
+    if wall_ms <= 0 or last_end * 10 < wall_ms * 9 or last_end * 10 > wall_ms * 11:
+        errors.push("phase-coverage:" + lang + "/" + mode + " traced " + last_end.to_string() + " ms of " + wall_ms.to_string() + " ms wall")
+    errors.join("; ")
+
+# Adverse fixture: one class (seed) plus clang, edited one fault at a time.
+val ADVERSE_BASE = "schema: cross-language-full-matrix-v1\ncc_kind: \"clang\"\nchildren_status: available\n\nmetrics |workload, lang, phase, status, samples, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, scratch_bytes, checksum, reason|\n    compile_tiny, c, compile, complete, 1, 1, 1, 1, 1, 1, 0, \"none\", \"measured\"\n\ncompile_profile |workload, lang, admission, mode, status, wall_us, peak_rss_kib, artifact_bytes|\n    compile_tiny, simple_seed, \"bootstrap-seed\", cold, complete, 200000, 60000, 20000\n    compile_tiny, simple_seed, \"bootstrap-seed\", warm, complete, 150000, 60000, 20000\n    compile_tiny, c, \"detected\", cold, complete, 100000, 50000, 10000\n\nchildren |workload, lang, exe, count|\n    compile_tiny, simple_seed, \"mold\", 2\n    compile_tiny, simple_seed, total, 5\n"
+val ADVERSE_BUDGETS = "compile_budgets |lang, admission, metric, max|\n    simple_seed, bootstrap-seed, cold_vs_c_permille, 3000\n    simple_seed, bootstrap-seed, warm_vs_cold_permille, 1100\n    simple_seed, bootstrap-seed, children_total, 15\n    simple_seed, bootstrap-seed, children_gcc, 0\n"
+
+fn adverse(edit_from: text, edit_to: text) -> text:
+    var content = ADVERSE_BASE
+    if edit_from != "":
+        content = ADVERSE_BASE.replace(edit_from, edit_to)
+    var errors: [text] = []
+    val r = peer_receipt_parse(content)
+    if peer_receipt_header(r, "cc_kind") != "clang":
+        errors.push("non-clang-c-peer:" + peer_receipt_header(r, "cc_kind"))
+    val cold = ratio_check(content, ADVERSE_BUDGETS, "simple_seed", "cold_vs_c_permille", 5)
+    if cold != "":
+        errors.push(cold)
+    val children = children_errors(content, ADVERSE_BUDGETS, [["simple_seed", "bootstrap-seed"]])
+    if children != "":
+        errors.push(children)
+    errors.join("; ")
+
+describe "Compile pipeline cost against clang, per admission class":
+    it "records a clang C peer and both admission classes":
+        val content = receipt_text()
+        expect(receipt_problem(content)).to_equal("")
+        val r = peer_receipt_parse(content)
+        expect(peer_receipt_header(r, "cc_kind")).to_equal("clang")
+        expect(row_error(content, BUDGETS, "simple_seed", "cold")).to_equal("")
+        expect(row_error(content, BUDGETS, "simple_native", "cold")).to_equal("")
+
+    it "reports per-phase time for load_sources, parse, native_compile, link":
+        step("Read the [build] phase trace of the self-hosted cold hello build")
+        val content = receipt_text()
+        expect(receipt_problem(content)).to_equal("")
+        step("The traced phases account for the build's wall time within 10%")
+        expect(phase_errors(content, BUDGETS, "simple_native", "cold")).to_equal("")
+
+    it "spawns no gcc and at most N child processes for a hello build":
+        val content = receipt_text()
+        expect(receipt_problem(content)).to_equal("")
+        expect(children_errors(content, BUDGETS, CLASSES)).to_equal("")
+
+    it "keeps cold compile of compile_tiny within the ratchet ratio of clang":
+        val content = receipt_text()
+        expect(receipt_problem(content)).to_equal("")
+        expect(class_errors(content, BUDGETS, "cold_vs_c_permille", 5)).to_equal("")
+
+    it "warm compile is not slower than cold":
+        val content = receipt_text()
+        expect(receipt_problem(content)).to_equal("")
+        expect(warm_errors(content, BUDGETS)).to_equal("")
+
+    it "keeps compile peak RSS within the ratchet ratio of clang":
+        val content = receipt_text()
+        expect(receipt_problem(content)).to_equal("")
+        expect(class_errors(content, BUDGETS, "rss_vs_c_permille", 6)).to_equal("")
+
+    it "keeps the hello artifact size within the ratchet ratio of C":
+        val content = receipt_text()
+        expect(receipt_problem(content)).to_equal("")
+        expect(class_errors(content, BUDGETS, "size_vs_c_permille", 7)).to_equal("")
+
+    it "rejects an adverse receipt":
+        step("The unedited fixture passes")
+        expect(adverse("", "")).to_equal("")
+        step("A 2x slower cold compile breaks the ratchet")
+        expect(adverse("cold, complete, 200000", "cold, complete, 400000")).to_equal("cold_vs_c_permille-over-budget:simple_seed=4000>3000")
+        step("A GCC child process is named")
+        expect(adverse("    compile_tiny, simple_seed, total, 5\n", "    compile_tiny, simple_seed, \"cc1\", 1\n    compile_tiny, simple_seed, total, 6\n")).to_equal("gcc-spawned:simple_seed=1>0 cc1=1")
+        step("A gcc C peer is named")
+        expect(adverse("cc_kind: \"clang\"", "cc_kind: \"gcc\"")).to_equal("non-clang-c-peer:gcc")
+        step("A missing clang row is named, never read as zero")
+        expect(adverse("    compile_tiny, c, \"detected\", cold, complete, 100000, 50000, 10000\n", "")).to_equal("missing-profile:c/cold")
+        step("A seed row cannot satisfy another class's budget")
+        expect(adverse("simple_seed, \"bootstrap-seed\", cold", "simple_seed, \"pure-simple-stage3\", cold")).to_equal("admission-mismatch:simple_seed=pure-simple-stage3 expected bootstrap-seed")
+        step("A receipt without a child census fails by name")
+        expect(adverse("children_status: available", "children_status: unavailable")).to_equal("children-census-unavailable:unavailable")

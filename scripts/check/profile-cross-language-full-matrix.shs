@@ -22,10 +22,17 @@ set -eu
 #   --out PATH                      output SDN receipt path
 #   --simple-native-compiler PATH   pure-Simple native compiler binary
 #   --simple-interp PATH            Simple interpreter binary (provenance labeled)
+#   --simple-seed PATH              Rust seed for the bootstrap-seed `compile --native`
+#                                   profile row (default: --simple-interp when it is a seed)
 #   --help                          show this help
+#
+# Besides `metrics`, the receipt carries a hello-build profile per Simple
+# compiler: `compile_profile` (cold and warm wall/RSS on one cache dir),
+# `phases` (from the `[build] phase=` trace) and `children` (execve census via
+# `strace -f`; `children_status: unavailable` when strace is absent, never 0).
 
 usage() {
-    sed -n '15,26p' "$0"
+    sed -n '15,35p' "$0"
 }
 
 RUNS=5
@@ -35,6 +42,7 @@ OUT_PATH=""
 ONLY_EXEC=""
 SIMPLE_NATIVE_COMPILER="${SIMPLE_NATIVE_COMPILER:-}"
 SIMPLE_INTERP_BIN="${SIMPLE_INTERP_BIN:-}"
+SIMPLE_SEED_BIN="${SIMPLE_SEED_BIN:-}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -46,6 +54,7 @@ while [ "$#" -gt 0 ]; do
         --only-exec) ONLY_EXEC=${2:?missing workload list}; shift 2 ;;
         --simple-native-compiler) SIMPLE_NATIVE_COMPILER=${2:?missing compiler}; shift 2 ;;
         --simple-interp) SIMPLE_INTERP_BIN=${2:?missing interp}; shift 2 ;;
+        --simple-seed) SIMPLE_SEED_BIN=${2:?missing seed}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error=unknown_argument value=$1" >&2; usage >&2; exit 2 ;;
     esac
@@ -173,9 +182,27 @@ if [ -n "$SIMPLE_NATIVE_COMPILER" ] && "$SIMPLE_NATIVE_COMPILER" native-build /n
     _profile_flag=""
 fi
 
-CC_BIN=${CC:-$(tool_path clang)}
-[ -n "$CC_BIN" ] || CC_BIN=$(tool_path gcc)
-[ -n "$CC_BIN" ] || CC_BIN=$(tool_path cc)
+# C peer and any runtime build use the pinned LLVM toolchain; GCC is refused
+# (CLAUDE.md "Never use GCC"). Kind comes from `--version`, not the name.
+if [ "$IS_WINDOWS" != 1 ] && [ -z "${CC:-}" ] && [ -f "$ROOT/scripts/setup/llvm-toolchain-env.shs" ]; then
+    . "$ROOT/scripts/setup/llvm-toolchain-env.shs" >/dev/null 2>&1 || :
+fi
+CC_BIN=$(tool_path "${CC:-clang}")
+if [ -z "$CC_BIN" ]; then
+    echo "error=c_peer_not_found: no clang on PATH (CC=${CC:-unset}); source scripts/setup/llvm-toolchain-env.shs" >&2
+    exit 2
+fi
+CC_KIND=unknown
+if "$CC_BIN" --version 2>/dev/null | grep -q 'clang version'; then
+    CC_KIND=clang
+elif "$CC_BIN" --version 2>/dev/null | grep -Eq 'gcc|GCC|Free Software Foundation'; then
+    CC_KIND=gcc
+fi
+if [ "$CC_KIND" != clang ]; then
+    echo "error=c_peer_not_clang: $CC_BIN reports kind=$CC_KIND; refusing a non-clang C peer" >&2
+    exit 2
+fi
+export CC="$CC_BIN"
 RUSTC_BIN=${RUSTC:-$(tool_path rustc)}
 GO_BIN=${GO:-$(tool_path go)}
 PYTHON_BIN=${PYTHON:-$(tool_path python3)}
@@ -1188,6 +1215,128 @@ EOF
 done
 fi
 
+# Hello-build profile: cold + warm (same cache dir) wall/RSS, phase trace, and
+# child-process census, per Simple compiler admission class.
+PROFILE_TSV="$SCRATCH/compile_profile.tsv"
+PHASES_TSV="$SCRATCH/phases.tsv"
+CHILDREN_TSV="$SCRATCH/children.tsv"
+: >"$PROFILE_TSV"; : >"$PHASES_TSV"; : >"$CHILDREN_TSV"
+STRACE_BIN=$(tool_path strace)
+CHILDREN_STATUS=unavailable
+[ -n "$STRACE_BIN" ] && [ "$IS_WINDOWS" != 1 ] && CHILDREN_STATUS=available
+
+if [ -z "$SIMPLE_SEED_BIN" ] && [ -n "$SIMPLE_INTERP_BIN" ] && \
+        "$SIMPLE_INTERP_BIN" --version 2>&1 | grep -Eq 'bootstrap seed only|Rust-built'; then
+    SIMPLE_SEED_BIN="$SIMPLE_INTERP_BIN"
+fi
+
+# profile_one <lang> <admission> <mode> <log> <exe> <args...>: wall via a ns
+# clock, peak RSS via GNU time %M; prints "wall_us rss_kib rc".
+profile_one() {
+    _pl=$1; _pa=$2; _pm=$3; _plog=$4; shift 4
+    _ptf="$SCRATCH/profile.time"
+    _prc=0
+    _pt0=$(date +%s%N)
+    /usr/bin/time -f '%M' -o "$_ptf" "$@" >"$_plog" 2>&1 || _prc=$?
+    _pt1=$(date +%s%N)
+    _prss=$(tail -n 1 "$_ptf" 2>/dev/null | tr -d ' \r')
+    case "$_prss" in ''|*[!0-9]*) _prss=0 ;; esac
+    printf '%s %s %s\n' "$(( (_pt1 - _pt0) / 1000 ))" "$_prss" "$_prc"
+}
+
+# record_phases <workload> <lang> <mode> <log>: one row per phase name, first
+# and last `elapsed_ms` seen for it, plus a `pre_trace` row from 0 to the
+# first traced timestamp (process start-up before the driver reports).
+record_phases() {
+    awk -v wk="$1" -v l="$2" -v m="$3" '
+        /^\[build\] phase=/ {
+            ph=""; el=""
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^phase=/) ph = substr($i, 7)
+                if ($i ~ /^elapsed_ms=/) el = substr($i, 12)
+            }
+            if (ph == "" || el !~ /^[0-9]+$/) next
+            if (first_seen == "") { first_seen = el; printf "%s\t%s\t%s\tpre_trace\t0\t%s\n", wk, l, m, el }
+            if (!(ph in start)) { start[ph] = el; order[n++] = ph }
+            stop[ph] = el
+        }
+        END { for (i = 0; i < n; i++) printf "%s\t%s\t%s\t%s\t%s\t%s\n", wk, l, m, order[i], start[order[i]], stop[order[i]] }
+    ' "$4" >>"$PHASES_TSV"
+}
+
+# record_children <workload> <lang> <exe> <args...>: strace execve census by
+# basename, plus a `total` row. Runs on its own fresh cache dir.
+record_children() {
+    _cw=$1; _cl=$2; shift 2
+    [ "$CHILDREN_STATUS" = available ] || return 0
+    _st="$SCRATCH/strace_${_cl}.log"
+    "$STRACE_BIN" -f -qq -e trace=execve -o "$_st" "$@" >/dev/null 2>&1 || :
+    awk -v wk="$_cw" -v l="$_cl" '
+        /execve\("/ && !/= -1 / {
+            p = $0; sub(/^.*execve\("/, "", p); sub(/".*$/, "", p)
+            n = split(p, parts, "/"); b = parts[n]
+            c[b]++; t++
+        }
+        END { for (b in c) printf "%s\t%s\t%s\t%s\n", wk, l, b, c[b]; printf "%s\t%s\ttotal\t%s\n", wk, l, t + 0 }
+    ' "$_st" | sort >>"$CHILDREN_TSV"
+}
+
+# profile_hello <lang> <admission> <kind>: kind=native-build (Stage 2/3) or
+# compile-native (Rust seed). Cold and warm share one cache dir.
+profile_hello() {
+    _hl=$1; _ha=$2; _hk=$3; _hbin=$4
+    _hsrc="$SRC_DIR/hello.spl"
+    _hc="$SCRATCH/profile_cache/$_hl"; _hc2="$SCRATCH/profile_cache/${_hl}_strace"
+    rm -rf "$_hc" "$_hc2"; mkdir -p "$_hc" "$_hc2"
+    for _hm in cold warm; do
+        _hout="$SCRATCH/out/profile_${_hl}_${_hm}${EXT}"
+        _hlog="$ARTIFACT_DIR/profile-${_hl}-${_hm}.log"
+        rm -f "$_hout"
+        if [ "$_hk" = native-build ]; then
+            set -- env SIMPLE_LIB="$ROOT/src" SIMPLE_RT_OBJ_CACHE_DIR="$RT_CACHE_DIR" \
+                "$_hbin" native-build "$_hsrc" --runtime-bundle core-c-bootstrap --mode one-binary \
+                $_profile_flag --opt-level=0 --backend llvm --threads 1 --cache-dir "$_hc" --output "$_hout"
+        else
+            set -- env SIMPLE_LIB="$ROOT/src" "$_hbin" compile "$_hsrc" -o "$_hout" --native
+        fi
+        read -r _hw _hr _hrc <<EOF
+$(profile_one "$_hl" "$_ha" "$_hm" "$_hlog" "$@")
+EOF
+        _hst=complete
+        if [ "$_hrc" -ne 0 ] || [ ! -x "$_hout" ] || [ "$("$_hout" 2>/dev/null | tr -d '\r\n')" != "$ORACLE_HELLO" ]; then
+            _hst=failed
+        fi
+        printf 'compile_tiny\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_hl" "$_ha" "$_hm" "$_hst" "$_hw" "$_hr" "$(bytes_of "$_hout")" >>"$PROFILE_TSV"
+        record_phases compile_tiny "$_hl" "$_hm" "$_hlog"
+    done
+    if [ "$_hk" = native-build ]; then
+        record_children compile_tiny "$_hl" env SIMPLE_LIB="$ROOT/src" SIMPLE_RT_OBJ_CACHE_DIR="$RT_CACHE_DIR" \
+            "$_hbin" native-build "$_hsrc" --runtime-bundle core-c-bootstrap --mode one-binary \
+            $_profile_flag --opt-level=0 --backend llvm --threads 1 --cache-dir "$_hc2" --output "$SCRATCH/out/profile_${_hl}_strace${EXT}"
+    else
+        record_children compile_tiny "$_hl" env SIMPLE_LIB="$ROOT/src" "$_hbin" compile "$_hsrc" -o "$SCRATCH/out/profile_${_hl}_strace${EXT}" --native
+    fi
+}
+
+if [ -z "$ONLY_EXEC" ] && [ "$IS_WINDOWS" != 1 ]; then
+    if is_avail simple_native; then
+        _pa=$(awk -F '\t' '$1=="simple_native" {print $6; exit}' "$TOOL_TSV")
+        profile_hello simple_native "$_pa" native-build "$SIMPLE_NATIVE_COMPILER"
+    fi
+    if [ -n "$SIMPLE_SEED_BIN" ] && [ -x "$SIMPLE_SEED_BIN" ]; then
+        profile_hello simple_seed bootstrap-seed compile-native "$SIMPLE_SEED_BIN"
+    fi
+    if is_avail c; then
+        profile_hello_c_out="$SCRATCH/out/profile_c${EXT}"
+        read -r _cw _cr _crc <<EOF
+$(profile_one c detected cold "$ARTIFACT_DIR/profile-c-cold.log" "$CC_BIN" -O0 "$SRC_DIR/hello.c" -o "$profile_hello_c_out")
+EOF
+        _cst=complete; [ "$_crc" -eq 0 ] || _cst=failed
+        printf 'compile_tiny\tc\tdetected\tcold\t%s\t%s\t%s\t%s\n' "$_cst" "$_cw" "$_cr" "$(bytes_of "$profile_hello_c_out")" >>"$PROFILE_TSV"
+        record_children compile_tiny c "$CC_BIN" -O0 "$SRC_DIR/hello.c" -o "$SCRATCH/out/profile_c_strace${EXT}"
+    fi
+fi
+
 # Build remaining Simple native binaries once (noop + runtime workloads) and all peer native binaries
 measure_exec_workload() {
     _wk=$1; _base=$2; _jcls=$3; _exp=$4; _phase=$5
@@ -1372,6 +1521,16 @@ measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
     echo "runs: $RUNS"
     echo "warmups: $WARMUPS"
     echo "compile_runs: $COMPILE_RUNS"
+    echo "cwd: \"$(pwd -P)\""
+    echo "host_load: \"$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo unknown)\""
+    echo "cc_path: \"$CC_BIN\""
+    echo "cc_kind: \"$CC_KIND\""
+    echo "simple_bin: \"$SIMPLE_NATIVE_COMPILER\""
+    echo "simple_sha256: \"$(awk -F '\t' '$1=="simple_native" {print $4; exit}' "$TOOL_TSV")\""
+    echo "simple_admission: \"$(awk -F '\t' '$1=="simple_native" {print $6; exit}' "$TOOL_TSV")\""
+    echo "simple_seed_bin: \"$SIMPLE_SEED_BIN\""
+    echo "simple_seed_sha256: \"$( [ -n "$SIMPLE_SEED_BIN" ] && sha256_of "$SIMPLE_SEED_BIN")\""
+    echo "children_status: $CHILDREN_STATUS"
     echo ""
     echo "toolchains |lang, status, binary_path, sha256, version, admission, runtime_bytes|"
     tab=$(printf '\t')
@@ -1383,6 +1542,21 @@ measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
     while IFS="$tab" read -r _wk _l _ph _st _n _cold _p50 _p95 _rss _ab _sb _chk _rsn; do
         echo "    $_wk, $_l, $_ph, $_st, $_n, $_cold, $_p50, $_p95, $_rss, $_ab, $_sb, \"$_chk\", \"$_rsn\""
     done <"$METRICS_TSV"
+    echo ""
+    echo "compile_profile |workload, lang, admission, mode, status, wall_us, peak_rss_kib, artifact_bytes|"
+    while IFS="$tab" read -r _wk _l _adm _m _st _w _r _ab; do
+        echo "    $_wk, $_l, \"$_adm\", $_m, $_st, $_w, $_r, $_ab"
+    done <"$PROFILE_TSV"
+    echo ""
+    echo "phases |workload, lang, mode, phase, start_ms, end_ms|"
+    while IFS="$tab" read -r _wk _l _m _ph _s _e; do
+        echo "    $_wk, $_l, $_m, $_ph, $_s, $_e"
+    done <"$PHASES_TSV"
+    echo ""
+    echo "children |workload, lang, exe, count|"
+    while IFS="$tab" read -r _wk _l _x _c; do
+        echo "    $_wk, $_l, \"$_x\", $_c"
+    done <"$CHILDREN_TSV"
 } >"$OUT_PATH"
 
 echo "receipt=$OUT_PATH"

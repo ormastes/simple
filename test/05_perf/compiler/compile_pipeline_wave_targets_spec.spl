@@ -1,0 +1,91 @@
+# @tag:in-development
+"""
+## Purpose and audience
+Wave targets for the self-hosted (pure-simple) compiler's hello build that are
+red on 2026-11-30, measured on the 2026-11-06 Stage 2 snapshot because no
+newer pure-Simple compiler binary exists. They wait on P3 of the perf wave
+(a current Stage 2 built from the release/1.0.0 tip, which carries PR #13021's
+runtime-archive reuse) and then on the driver's process-spawn clean-up. When a
+target goes green on a current binary it moves into
+`compile_pipeline_peer_spec.spl` as a ratchet.
+Category: Testing. Audience: compiler and driver maintainers.
+
+Measured 2026-11-30 (Stage 2 sha256 bc9d676a...cb106, load 15-17): cold
+31.2 s, warm 33.4 s, 1,256 child processes of which 97 are GCC-family (gcc 49,
+cc1 46, collect2 1, cc 1), 974 `sh`, 108 `uname`; the warm build's traced
+phases end at 27.1 s of 33.4 s wall.
+
+## Operator workflow
+`FULL_MATRIX_RECEIPT=<receipt> SIMPLE_LIB=$PWD/src <simple> test test/05_perf/compiler/compile_pipeline_wave_targets_spec.spl`
+
+## Compatibility and limitations
+Whole-suite runs skip this file by its line-1 tag and count it as pending.
+
+## Verification guidance and troubleshooting
+Each scenario reads the `simple_native` rows of the full-matrix receipt's
+`compile_profile`, `phases` and `children` tables.
+"""
+# @manual_section: Compile pipeline wave targets
+
+use std.spec.*
+use std.io_runtime.{file_exists, file_read, env_get}
+use std.common.spec.evidence.format.peer_receipt.{peer_table_rows, peer_parse_i64}
+
+val DEFAULT_RECEIPT = "build/test-artifacts/05_perf/cross_language_full_matrix/receipt.sdn"
+val GCC_FAMILY = ["gcc", "g++", "cc", "c++", "cc1", "cc1plus", "collect2"]
+
+fn content() -> text:
+    var path = env_get("FULL_MATRIX_RECEIPT")
+    if path == "":
+        path = DEFAULT_RECEIPT
+    if not file_exists(path):
+        return ""
+    file_read(path)
+
+fn wall_us(mode: text) -> i64:
+    for row in peer_table_rows(content(), "compile_profile"):
+        if row.len() >= 8 and row[1] == "simple_native" and row[3] == mode and row[4] == "complete":
+            return peer_parse_i64(row[5])
+    -1
+
+fn children(exe_names: [text]) -> i64:
+    var n: i64 = 0
+    var seen = false
+    for row in peer_table_rows(content(), "children"):
+        if row.len() >= 4 and row[1] == "simple_native":
+            seen = true
+            if exe_names.contains(row[2]):
+                n = n + peer_parse_i64(row[3])
+    if not seen:
+        return -1
+    n
+
+fn warm_traced_end_ms() -> i64:
+    var last: i64 = -1
+    for row in peer_table_rows(content(), "phases"):
+        if row.len() >= 6 and row[1] == "simple_native" and row[2] == "warm":
+            val stop = peer_parse_i64(row[5])
+            if stop > last:
+                last = stop
+    last
+
+describe "Self-hosted compiler hello-build targets (waiting on a current Stage 2)":
+    it "builds hello cold in at most 3 s":
+        val us = wall_us("cold")
+        expect(us > 0 and us <= 3000000).to_equal(true)
+
+    it "rebuilds hello warm in at most 1 s":
+        val us = wall_us("warm")
+        expect(us > 0 and us <= 1000000).to_equal(true)
+
+    it "spawns no GCC-family process":
+        expect(children(GCC_FAMILY)).to_equal(0)
+
+    it "spawns at most 20 child processes in total":
+        val total = children(["total"])
+        expect(total > 0 and total <= 20).to_equal(true)
+
+    it "accounts for the warm build's wall time in traced phases within 10%":
+        val wall_ms = wall_us("warm") / 1000
+        val traced = warm_traced_end_ms()
+        expect(wall_ms > 0 and traced * 10 >= wall_ms * 9).to_equal(true)
