@@ -471,6 +471,14 @@ time is outside it. The fixed seed `simple-local-20261130-argfast` (use-lazy,
 arg-once and #13074) runs the probe in about 34 s CPU. The RSS tables above were
 taken on lazy5: same code, only slower, so they stand; the driver-probe CPU
 numbers from those runs are not comparable across rows.
+**Open seed issue: generic call rejected in `lower_module_transient_scoped`.** On the
+lazy5 and argfast seeds, base `9d5986d4d96` fails the semantic check at
+`50.mir/_MirLowering/module_lowering.spl:3070`: "ambiguous call to
+`transient_heap_promote_v1`: argument of class `MirModule` selects none of the
+overloads" (there is a single generic `fn transient_heap_promote_v1<T>`). 28f
+accepts it. This is base code, not this lane, and it fails the arena-reclaiming
+example of `mir_extern_fn_symbols_site_spec` on those seeds (3/3 on 28f, 2/3 on
+argfast).
 
 **Selected-site cost, interpreter lane (after the rework).** Microseconds per
 operation, 8 and 300 entries, i64 keys / text keys, over three runs (one before
