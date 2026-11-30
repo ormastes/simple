@@ -140,3 +140,125 @@ int32_t simple_arrow_fixed_span(const struct ArrowArray *leaf, size_t width,
     *out = span;
     return 0;
 }
+
+#define SNAPSHOT_CAP ((size_t)16777216)
+#define SNAPSHOT_FIELD_CAP ((size_t)4096)
+#define SNAPSHOT_NAME_CAP ((size_t)1024)
+
+struct SnapshotWriter {
+    uint8_t *bytes;
+    size_t length;
+};
+
+static int snapshot_bytes(struct SnapshotWriter *writer, const void *bytes, size_t length) {
+    if (length > SNAPSHOT_CAP - writer->length) {
+        return EOVERFLOW;
+    }
+    if (writer->bytes && length) {
+        memcpy(writer->bytes + writer->length, bytes, length);
+    }
+    writer->length += length;
+    return 0;
+}
+
+static int snapshot_u32(struct SnapshotWriter *writer, uint32_t value) {
+    const uint8_t bytes[] = { (uint8_t)value, (uint8_t)(value >> 8),
+                             (uint8_t)(value >> 16), (uint8_t)(value >> 24) };
+    return snapshot_bytes(writer, bytes, sizeof(bytes));
+}
+
+static int snapshot_supported_schema(const struct ArrowSchema *schema) {
+    return schema && schema->format && !schema->dictionary && !schema->metadata &&
+           (schema->flags == 0 || schema->flags == 2);
+}
+
+static int snapshot_validity(struct SnapshotWriter *writer, const struct SimpleArrowFixedSpan *span) {
+    if (span->length < 0 || (uint64_t)span->length > SNAPSHOT_CAP ||
+        span->null_count < -1 || span->null_count > span->length || span->validity_offset > 7) {
+        return EINVAL;
+    }
+    const size_t needed = span->length ? ((size_t)span->length + span->validity_offset + 7) / 8 : 0;
+    if (span->validity ? span->validity_size != needed
+                       : span->validity_size || span->validity_offset || (span->length && span->null_count)) {
+        return EINVAL;
+    }
+    if (snapshot_u32(writer, (uint32_t)span->null_count) ||
+        snapshot_u32(writer, span->validity_offset) ||
+        snapshot_u32(writer, (uint32_t)span->validity_size)) {
+        return EOVERFLOW;
+    }
+    return snapshot_bytes(writer, span->validity, span->validity_size);
+}
+
+static int snapshot_record(struct SnapshotWriter *writer, const struct ArrowSchema *schema,
+                           const struct SimpleArrowFixedSpan *root,
+                           const struct SimpleArrowFixedSpan *fields, size_t n_fields) {
+    if (!snapshot_supported_schema(schema) || strcmp(schema->format, "+s") || !root ||
+        n_fields > SNAPSHOT_FIELD_CAP || schema->n_children != (int64_t)n_fields ||
+        (n_fields && (!schema->children || !fields)) || root->data || root->data_size) {
+        return EINVAL;
+    }
+    if (snapshot_bytes(writer, "ASC1", 4) ||
+        snapshot_u32(writer, (uint32_t)schema->flags) ||
+        snapshot_u32(writer, (uint32_t)root->length) ||
+        snapshot_u32(writer, (uint32_t)n_fields)) {
+        return EOVERFLOW;
+    }
+    const int root_status = snapshot_validity(writer, root);
+    if (root_status) {
+        return root_status;
+    }
+    for (size_t i = 0; i < n_fields; ++i) {
+        const struct ArrowSchema *field = schema->children[i];
+        const struct SimpleArrowFixedSpan *span = &fields[i];
+        if (!snapshot_supported_schema(field) || field->n_children || !field->name ||
+            span->length != root->length) {
+            return EINVAL;
+        }
+        const unsigned width = !strcmp(field->format, "I") ? 4 : !strcmp(field->format, "e") ? 2 : 0;
+        if (!width || (uint64_t)span->length > SNAPSHOT_CAP / width ||
+            span->data_size != (size_t)span->length * width || (span->data_size && !span->data)) {
+            return EINVAL;
+        }
+        size_t name_size = 0;
+        while (name_size <= SNAPSHOT_NAME_CAP && field->name[name_size]) {
+            ++name_size;
+        }
+        if (!name_size || name_size > SNAPSHOT_NAME_CAP) {
+            return EINVAL;
+        }
+        if (snapshot_u32(writer, (uint32_t)name_size) || snapshot_bytes(writer, field->name, name_size) ||
+            snapshot_u32(writer, width) || snapshot_u32(writer, (uint32_t)field->flags) ||
+            snapshot_u32(writer, (uint32_t)span->data_size) || snapshot_bytes(writer, span->data, span->data_size)) {
+            return EOVERFLOW;
+        }
+        const int status = snapshot_validity(writer, span);
+        if (status) {
+            return status;
+        }
+    }
+    return 0;
+}
+
+int64_t simple_arrow_record_snapshot(const struct ArrowSchema *schema,
+                                     const struct SimpleArrowFixedSpan *root,
+                                     const struct SimpleArrowFixedSpan *fields,
+                                     size_t n_fields, uint8_t *output, size_t capacity) {
+    const uint16_t host_order = 1;
+    if (*(const uint8_t *)&host_order != 1) {
+        return -ENOTSUP;
+    }
+    struct SnapshotWriter writer = {0};
+    const int status = snapshot_record(&writer, schema, root, fields, n_fields);
+    if (status) {
+        return -status;
+    }
+    const size_t required = writer.length;
+    if (!output || capacity < required) {
+        return (int64_t)required;
+    }
+    writer.bytes = output;
+    writer.length = 0;
+    const int copied = snapshot_record(&writer, schema, root, fields, n_fields);
+    return copied ? -copied : (int64_t)required;
+}

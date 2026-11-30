@@ -46,6 +46,18 @@ int32_t simple_arrow_fixed_span(const struct ArrowArray *leaf, size_t width,
                                size_t data_capacity, size_t validity_capacity,
                                struct SimpleArrowFixedSpan *out);
 
+/*
+ * Encode a leased, normalized Struct of little-endian uint32/float16 leaves
+ * to an owned Simple Arrow snapshot. Root carries validity only. Field names and
+ * spans remain live, immutable and disjoint from output through this call.
+ * Return the required byte count, or -errno. A short output may be retried while
+ * the producer is still leased.
+ */
+int64_t simple_arrow_record_snapshot(const struct ArrowSchema *schema,
+                                     const struct SimpleArrowFixedSpan *root,
+                                     const struct SimpleArrowFixedSpan *fields,
+                                     size_t n_fields, uint8_t *output, size_t capacity);
+
 #ifdef __cplusplus
 }
 #endif

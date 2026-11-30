@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
 /* Independent producer declarations for the stable Arrow C ABI. */
 struct ArrowSchema {
@@ -69,7 +70,45 @@ static int batch_next(struct ArrowArrayStream *stream, struct ArrowArray *out) {
     return probe->batch_error;
 }
 
-int main(void) {
+static void check_record_snapshot(const char *packet_path) {
+    const uint32_t keys[] = {999, 1, 4, 1};
+    const uint16_t weights[] = {0, 0, 0x4000, 0x4400, 0x4200};
+    const void *key_buffers[] = {NULL, keys};
+    const void *weight_buffers[] = {NULL, weights};
+    const struct ArrowArray key_array = {.length = 3, .offset = 1, .n_buffers = 2,
+        .buffers = key_buffers, .release = batch_release};
+    const struct ArrowArray weight_array = {.length = 3, .offset = 2, .n_buffers = 2,
+        .buffers = weight_buffers, .release = batch_release};
+    struct SimpleArrowFixedSpan fields[2];
+    assert(simple_arrow_fixed_span(&key_array, 4, sizeof(keys), 0, &fields[0]) == 0);
+    assert(simple_arrow_fixed_span(&weight_array, 2, sizeof(weights), 0, &fields[1]) == 0);
+    const struct SimpleArrowFixedSpan root = {.length = 3};
+    struct ArrowSchema key = {.format = "I", .name = "key"};
+    struct ArrowSchema weight = {.format = "e", .name = "weight"};
+    struct ArrowSchema *children[] = {&key, &weight};
+    const struct ArrowSchema schema = {.format = "+s", .n_children = 2, .children = children};
+    const int64_t size = simple_arrow_record_snapshot(&schema, &root, fields, 2, NULL, 0);
+    uint8_t packet[256];
+    memset(packet, 0xa5, sizeof(packet));
+    assert(size == 111);
+    assert(simple_arrow_record_snapshot(&schema, &root, fields, 2, packet, (size_t)size - 1) == size);
+    assert(packet[0] == 0xa5 && packet[size - 1] == 0xa5);
+    assert(simple_arrow_record_snapshot(&schema, &root, fields, 2, packet, sizeof(packet)) == size);
+    assert(memcmp(packet, "ASC1", 4) == 0 && packet[8] == 3 && packet[12] == 2);
+    assert(packet[35] == 4 && packet[47] == 1 && packet[51] == 4 && packet[55] == 1);
+    assert(packet[size] == 0xa5);
+    const uint8_t valid_first = packet[0];
+    weight.format = "S";
+    assert(simple_arrow_record_snapshot(&schema, &root, fields, 2, packet, sizeof(packet)) == -EINVAL);
+    assert(packet[0] == valid_first);
+    if (packet_path) {
+        FILE *file = fopen(packet_path, "wb");
+        assert(file && fwrite(packet, 1, (size_t)size, file) == (size_t)size);
+        assert(fclose(file) == 0);
+    }
+}
+
+int main(int argc, char **argv) {
     struct Probe probe = {0};
     struct ArrowArrayStream stream = {
         .get_schema = schema_next, .get_next = batch_next, .release = stream_release, .private_data = &probe,
@@ -106,5 +145,7 @@ int main(void) {
     simple_arrow_stream_release(&stream);
     assert(probe.stream_releases == 1);
     assert(simple_arrow_batch_acquire(&stream, &batch) == EINVAL);
-    puts("PASS Arrow C callbacks, partial rollback and checked host slice bounds");
+    assert(argc <= 2);
+    check_record_snapshot(argc == 2 ? argv[1] : NULL);
+    puts("PASS Arrow C callbacks, bounded record snapshot and partial rollback");
 }
