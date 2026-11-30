@@ -5,7 +5,10 @@ specs remain unrun until an authorized qualified runtime is available.
 """
 use std.spec.{describe, it, expect}
 use std.spec.step
-use compiler.backend.llvm_backend_tools.{llvm_write_ir_file_v1}
+use compiler.backend.backend.backend_types.{CodegenTarget, OptimizationLevel}
+use compiler.backend.llvm_backend_tools.{compile_ir_to_object, compile_ir_to_object_path,
+    llvm_write_ir_file_v1}
+use compiler.backend.llvm_target.{LlvmTargetConfig}
 use std.io_runtime.{dir_create, file_read}
 use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists, file_size_raw, secure_temp_dir_raw}
 use std.nogc_sync_mut.fs.host_path.{host_path_native}
@@ -51,7 +54,29 @@ describe "LLVM IR full-text publication":
         expect(llvm_write_ir_file_v1(path, "").is_ok()).to_equal(true)
         expect(file_exists(path)).to_equal(true)
         expect(file_size_raw(path)).to_equal(0)
+        expect(llvm_write_ir_file_v1(path, "; prior contents\n").is_ok()).to_equal(true)
+        expect(file_size_raw(path)).to_be_greater_than(0)
+        expect(llvm_write_ir_file_v1(path, "").is_ok()).to_equal(true)
+        expect(file_size_raw(path)).to_equal(0)
         file_delete(path)
+
+    it "rejects empty input at both LLVM object compile entry points":
+        step("report empty IR before publishing any object")
+        val config = LlvmTargetConfig.for_target(CodegenTarget.X86_64, None)
+        val result = compile_ir_to_object("", config, OptimizationLevel.None_)
+        expect(result.is_err()).to_equal(true)
+        expect(result.unwrap_err()).to_contain("Cannot compile empty LLVM IR")
+
+        val directory = ir_publication_directory()
+        val object_path = directory + "/module.o"
+        val diagnostic_path = directory + "/diagnostic.txt"
+        val status = compile_ir_to_object_path(
+            "", config, OptimizationLevel.None_, object_path, diagnostic_path
+        )
+        expect(status).to_equal(1)
+        expect(file_exists(object_path)).to_equal(false)
+        expect(file_read(diagnostic_path)).to_contain("Cannot compile empty LLVM IR")
+        file_delete(diagnostic_path)
 
     it "reports the real write result and extent for a missing parent":
         step("reject an unwritable destination without manufacturing its parent")
