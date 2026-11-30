@@ -1,0 +1,80 @@
+# Compare the selected variant with explicit evidence from the host provider.
+use app.pkg.archive_descriptor.{PackageDescriptorVariant}
+
+pub struct PackageArchiveHost:
+    triple: text
+    cpu_baselines: [text]
+    libc: text?
+    libc_version: text?
+    package_epoch: i64
+    compiler_abi: i64?
+    runtime_abi: i64?
+    plugin_abi: i64?
+
+pub fn require_package_variant_host(variant: PackageDescriptorVariant, host: PackageArchiveHost) -> Result<(), text>:
+    if host.triple == "" or variant.host != host.triple:
+        return Err("Package variant requires host '{variant.host}', observed '{host.triple}'")
+    if variant.package_epoch < 0 or variant.package_epoch != host.package_epoch:
+        return Err("Package variant requires a different package compatibility epoch")
+    match variant.cpu_baseline:
+        case Some(baseline):
+            if baseline == "" or not host.cpu_baselines.contains(baseline):
+                return Err("Package variant requires unavailable CPU baseline '{baseline}'")
+        case None: ()
+    match variant.libc:
+        case Some(libc):
+            val observed = host.libc ?? ""
+            if libc == "" or observed != libc:
+                return Err("Package variant requires libc '{libc}'")
+        case None:
+            if variant.minimum_libc.?:
+                return Err("Package variant specifies a minimum version without a libc family")
+    match variant.minimum_libc:
+        case Some(required):
+            val observed = host.libc_version ?? ""
+            val minimum = _package_libc_version(required)?
+            val actual = _package_libc_version(observed)?
+            var index = 0
+            while index < 3:
+                if actual[index] < minimum[index]:
+                    return Err("Package variant requires libc {required} or later, observed {observed}")
+                if actual[index] > minimum[index]:
+                    break
+                index = index + 1
+        case None: ()
+    _require_package_host_abi("compiler", variant.compiler_abi, host.compiler_abi)?
+    _require_package_host_abi("runtime", variant.runtime_abi, host.runtime_abi)?
+    _require_package_host_abi("plugin", variant.plugin_abi, host.plugin_abi)
+
+fn _require_package_host_abi(kind: text, required: i64?, observed: i64?) -> Result<(), text>:
+    match required:
+        case Some(abi):
+            val actual = observed ?? -1
+            if abi < 0 or actual != abi:
+                return Err("Package variant requires unavailable {kind} ABI {abi}")
+        case None: ()
+    Ok(())
+
+# libc releases are numeric version tuples, independent of package SemVer.
+fn _package_libc_version(version: text) -> Result<[i64], text>:
+    if version.byte_len() < 3 or version.byte_len() > 26 or version.starts_with(".") or version.ends_with("."):
+        return Err("Missing or invalid numeric libc version '{version}'")
+    val components = version.split(".")
+    if components.len() < 2 or components.len() > 3:
+        return Err("Missing or invalid numeric libc version '{version}'")
+    var numbers: [i64] = []
+    for component in components:
+        if component.byte_len() == 0 or component.byte_len() > 8:
+            return Err("Invalid libc version component in '{version}'")
+        var value = 0
+        var index = 0
+        while index < component.byte_len():
+            val digit = component.byte_at(index) - 48
+            if digit < 0 or digit > 9:
+                return Err("Invalid libc version component in '{version}'")
+            value = value * 10 + digit
+            index = index + 1
+        numbers.push(value)
+    if numbers.len() == 2:
+        numbers.push(0)
+    Ok(numbers)

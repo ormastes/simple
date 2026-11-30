@@ -134,7 +134,13 @@ ABIs, and compiler phase schema and number. A compiler variant needs an
 explicit phase. The Windows rc.71 probe passed the decoded-field cases for
 MSVC versus GNU, compiler ABI changes, and Phase 3 versus Phase 4. The byte
 fixture still stops at the previously isolated UTF-8 conversion provider.
-Host compatibility calculation and registry-side variant selection remain open.
+Staging now also checks the selected variant against supplied host evidence
+before hashing or decoding. The host predicate requires the exact host triple
+and package epoch, explicit supported CPU baseline and ABI evidence when
+required, and a numeric libc version that meets the specified minimum.
+`package_archive_host_probe.spl` passed on rc.71 for the version boundary,
+malformed version, and missing CPU/ABI evidence. Actual host evidence
+collection, registry-side selection, and installation are still open.
 
 The writer now generates `metadata/integrity.sdn` from the payload, and staging
 requires the exact same member set and per-file SHA-256 digests before writing
