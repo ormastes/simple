@@ -580,7 +580,7 @@ which are runtime-only, not on-disk.
 | File | Action |
 |---|---|
 | `src/os/kernel/arch/common/console_framing.spl` | CREATE |
-| `src/os/kernel/arch/common/paging_walker.spl` | CREATE |
+| `src/os/kernel/arch/common/paging_walker.spl` | SUPERSEDED 2026-11-30: never wired (zero consumers); deleted. Re-extract from a live per-arch paging.spl when the dedupe is actually done |
 | `src/os/kernel/arch/common/interrupt_dispatch.spl` | CREATE |
 | `src/os/kernel/arch/common/timer_math.spl` | SUPERSEDED 2026-10-04: never wired; deleted for `std.common.contracts.sosix.time_v1` |
 | `src/os/kernel/arch/common/context_layout.spl` | CREATE |
