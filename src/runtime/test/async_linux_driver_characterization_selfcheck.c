@@ -13,7 +13,7 @@
  * Run under ASan+UBSan and TSan by scripts/check/check-linux-dedup-characterization.shs.
  * Fails (never skips) if the backend cannot be created. */
 #define _GNU_SOURCE
-#include "async_driver.h"
+#include "../platform/async_driver.h"
 #include "linux_char_harness.h"
 
 #include <errno.h>
