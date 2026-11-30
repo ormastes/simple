@@ -1,0 +1,95 @@
+# @cover src/lanes/support.spl 80%
+"""
+# Support / Helpdesk Lane
+
+Customer tickets, forward-only ticket lifecycle (open -> in_progress ->
+resolved -> closed), SLA breach checks, and guarded writes.
+"""
+
+use std.spec
+use framework.guarded.{Tenant, Actor, Session}
+use framework.registry.{erp_lanes}
+use lanes.support.{
+    Ticket, validate_ticket, start_ticket, resolve_ticket, close_ticket,
+    sla_breached, open_ticket_count, breached_ticket_count, submit_ticket_write
+}
+
+describe "Support lane — guarded writes":
+    it "accepts a valid ticket write through erp_lanes":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val t = Ticket { id: 1, customer: "Acme", subject: "POS printer offline", priority: "high", status: "open", sla_hours: 4, elapsed_hours: 1 }
+        var used: [text] = []
+        val res = submit_ticket_write(lanes, session, tenant, user, t, "sup-1", used)
+        expect(res.ok).to_equal(true)
+        expect(res.reason).to_equal("accepted")
+
+    it "denies an inactive session":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: false }
+        val t = Ticket { id: 1, customer: "Acme", subject: "POS printer offline", priority: "high", status: "open", sla_hours: 4, elapsed_hours: 1 }
+        var used: [text] = []
+        val res = submit_ticket_write(lanes, session, tenant, user, t, "sup-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-session")
+
+    it "forbids an auditor from writing":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 3, name: "Jae", role: "auditor" }
+        val session = Session { token: "sess-3", user_id: 3, tenant_id: "t1", active: true }
+        val t = Ticket { id: 1, customer: "Acme", subject: "POS printer offline", priority: "high", status: "open", sla_hours: 4, elapsed_hours: 1 }
+        var used: [text] = []
+        val res = submit_ticket_write(lanes, session, tenant, user, t, "sup-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("forbidden")
+
+    it "rejects an invalid ticket":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val bad = Ticket { id: 0, customer: "", subject: "", priority: "high", status: "open", sla_hours: 0, elapsed_hours: -1 }
+        var used: [text] = []
+        val res = submit_ticket_write(lanes, session, tenant, user, bad, "sup-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("invalid-record")
+
+    it "rejects a duplicate idempotency key":
+        val lanes = erp_lanes()
+        val tenant = Tenant { id: "t1", name: "Demo" }
+        val user = Actor { id: 1, name: "Mina", role: "operator" }
+        val session = Session { token: "sess-1", user_id: 1, tenant_id: "t1", active: true }
+        val t = Ticket { id: 1, customer: "Acme", subject: "POS printer offline", priority: "high", status: "open", sla_hours: 4, elapsed_hours: 1 }
+        var used: [text] = []
+        used.push("sup-1")
+        val res = submit_ticket_write(lanes, session, tenant, user, t, "sup-1", used)
+        assert_false(res.ok)
+        expect(res.reason).to_equal("duplicate-key")
+
+describe "Support lane — lifecycle and SLA":
+    it "transitions forward-only open -> in_progress -> resolved -> closed":
+        val t0 = Ticket { id: 1, customer: "Acme", subject: "Sync error", priority: "critical", status: "open", sla_hours: 4, elapsed_hours: 5 }
+        assert_true(validate_ticket(t0))
+        assert_true(sla_breached(t0))
+        expect(close_ticket(t0).status).to_equal("open")
+
+        val t1 = start_ticket(t0)
+        expect(t1.status).to_equal("in_progress")
+        val t2 = resolve_ticket(t1)
+        expect(t2.status).to_equal("resolved")
+        assert_false(sla_breached(t2))
+        val t3 = close_ticket(t2)
+        expect(t3.status).to_equal("closed")
+
+    it "counts open and breached tickets":
+        var ts: [Ticket] = []
+        ts.push(Ticket { id: 1, customer: "A", subject: "S1", priority: "high", status: "open", sla_hours: 4, elapsed_hours: 6 })
+        ts.push(Ticket { id: 2, customer: "B", subject: "S2", priority: "low", status: "in_progress", sla_hours: 24, elapsed_hours: 2 })
+        ts.push(Ticket { id: 3, customer: "C", subject: "S3", priority: "medium", status: "closed", sla_hours: 4, elapsed_hours: 10 })
+        expect(open_ticket_count(ts)).to_equal(2)
+        expect(breached_ticket_count(ts)).to_equal(1)
