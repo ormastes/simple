@@ -7,7 +7,7 @@ use app.pkg.archive_host.{PackageArchiveHost, require_package_variant_host}
 use app.pkg.archive_integrity.{package_bytes_sha256}
 use app.pkg.archive_selection.{PackageArchiveSelection}
 use app.pkg.archive_stage.{StagedPackageArchive, stage_registry_install_plan}
-use app.pkg.archive_stream_stage.{download_stage_registry_archive_v1}
+use app.pkg.archive_stream_stage.{download_stage_registry_archive_v1, load_stage_offline_registry_archive_v1}
 use app.pkg.registry_graph_activation.{PreparedRegistryGraphNode, activate_registry_graph, read_registry_graph_active_digest, registry_graph_is_active}
 use app.pkg.registry_graph_plan.{PackageRegistryGraphInstallPlan}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
@@ -101,8 +101,14 @@ fn _stage_registry_install_selection(plan: PackageRegistryInstallPlan, host: Pac
     require_current_registry_snapshot(policy.registry, policy.generation, policy.revision, policy.snapshot_sha256)?
     match snapshot_directory:
         case Some(root):
-            val bytes = read_offline_registry_archive(root, plan.selection, limits.compressed_bytes)?
-            stage_registry_install_plan(bytes, plan, limits, host, time_now_unix_micros() / 1000000, parent)
+            val small = package_buffered_archive_limits()
+            if plan.selection.artifact.length > small.compressed_bytes:
+                return load_stage_offline_registry_archive_v1(plan, host, limits, root, parent)
+            val expanded = if limits.expanded_bytes < small.expanded_bytes: limits.expanded_bytes else: small.expanded_bytes
+            val compressed = if limits.compressed_bytes < small.compressed_bytes: limits.compressed_bytes else: small.compressed_bytes
+            val buffered = PackageArchiveLimits(compressed_bytes: compressed, expanded_bytes: expanded, files: limits.files)
+            val bytes = read_offline_registry_archive(root, plan.selection, buffered.compressed_bytes)?
+            stage_registry_install_plan(bytes, plan, buffered, host, time_now_unix_micros() / 1000000, parent)
         case None:
             if plan.selection.artifact.length > BOUNDED_HTTP_BODY_LIMIT_V1:
                 return download_stage_registry_archive_v1(plan, host, limits, parent)
