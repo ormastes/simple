@@ -813,6 +813,15 @@ fn provable_class_rejection(candidates: &[Arc<FunctionDef>], values: &[Value]) -
                 accepted = true;
                 break;
             };
+            // A parameter spelled with one of the candidate's own type
+            // parameters (`fn f<T>(value: T)`) binds any value, exactly like
+            // an untyped one; `value_matches_type` compares `T` as a class
+            // name and would turn every class argument into a rejection.
+            // Regression of interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
+            if matches!(ty, Type::Simple(ty_name) if func.generic_params.iter().any(|g| g == ty_name)) {
+                accepted = true;
+                break;
+            }
             saw_typed = true;
             if !saw_same_name {
                 if let Type::Simple(ty_name) | Type::Generic { name: ty_name, .. } = ty {
