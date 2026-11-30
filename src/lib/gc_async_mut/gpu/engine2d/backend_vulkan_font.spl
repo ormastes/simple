@@ -45,7 +45,8 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_create_descriptor_set, vulkan_sffi_bind_buffer,
     vulkan_sffi_destroy_descriptor_set, vulkan_sffi_begin_compute,
     vulkan_sffi_bind_pipeline, vulkan_sffi_bind_descriptors,
-    vulkan_sffi_dispatch, vulkan_sffi_end_compute,
+    vulkan_sffi_dispatch, vulkan_sffi_dispatch_nobarrier,
+    vulkan_sffi_cmd_compute_barrier, vulkan_sffi_end_compute,
     vulkan_sffi_fence_submission_supported,
     vulkan_sffi_wait_fence, vulkan_sffi_destroy_fence,
     vulkan_sffi_last_error,
@@ -2252,8 +2253,12 @@ impl VulkanBackend:
             if descriptor > 0: descriptors.push(descriptor)
             prepared = (prepared and descriptors_ready and
                 vulkan_sffi_bind_pipeline(command, pipeline.pipeline_handle) and
-                vulkan_sffi_bind_descriptors(command, descriptor) and
-                vulkan_sffi_dispatch(command, groups, 1, 1))
+                vulkan_sffi_bind_descriptors(command, descriptor))
+            if prepared:
+                prepared = if not self.frame_batching_enabled:
+                    vulkan_sffi_dispatch_nobarrier(command, groups, 1, 1)
+                else:
+                    vulkan_sffi_dispatch(command, groups, 1, 1)
             if not prepared: break
             if self.font_oracle_mode:
                 val pixels = font_atlas_subrect_pixels(batch.atlas_pixels, batch.atlas_width, batch.atlas_height,
@@ -2264,6 +2269,8 @@ impl VulkanBackend:
                 cpu_oracle_ns = cpu_oracle_ns + oracle_elapsed
                 evidence_overhead_ns = evidence_overhead_ns + oracle_elapsed
             done = done + 1
+        if prepared and not self.frame_batching_enabled and done > 0:
+            prepared = vulkan_sffi_cmd_compute_barrier(command)
 
         val live_params_count = params_handles.len() + (if self.frame_batching_enabled: self.pending_font_params.len() else: 0)
         val live_resource_bytes = vulkan_font_gpu_resource_bytes_for_params(

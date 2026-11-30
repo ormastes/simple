@@ -604,6 +604,33 @@ pub fn ensure_macos_moltenvk_icd_env() {
     }
 }
 
+/// Prefer NVIDIA's Vulkan ICD on Linux hosts with `/dev/nvidia0` when no ICD
+/// override was provided, preventing broken unrelated renderD128 ICDs from
+/// aborting device creation before NVIDIA is tried.
+pub fn ensure_linux_nvidia_icd_env() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::Once;
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let has_icd = std::env::var_os("VK_ICD_FILENAMES").is_some_and(|v| !v.is_empty());
+            let has_drv = std::env::var_os("VK_DRIVER_FILES").is_some_and(|v| !v.is_empty());
+            if !has_icd && !has_drv && std::path::Path::new("/dev/nvidia0").exists() {
+                const NVIDIA_ICD_CANDIDATES: &[&str] = &[
+                    "/usr/share/vulkan/icd.d/nvidia_icd.json",
+                    "/etc/vulkan/icd.d/nvidia_icd.json",
+                ];
+                if let Some(path) = NVIDIA_ICD_CANDIDATES
+                    .iter()
+                    .find(|candidate| std::path::Path::new(candidate).is_file())
+                {
+                    std::env::set_var("VK_ICD_FILENAMES", path);
+                }
+            }
+        });
+    }
+}
+
 #[no_mangle]
 #[cfg(feature = "vulkan")]
 pub extern "C" fn rt_vulkan_is_available() -> i64 {

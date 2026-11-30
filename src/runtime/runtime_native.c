@@ -2710,6 +2710,21 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
     return found;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+extern void rt_heap_set_external_ptr_checker(uintptr_t checker) __attribute__((weak));
+
+static int rt_core_is_registered_heap_ptr_bridge(void* ptr) {
+    return rt_core_is_registered_immortal_ptr(ptr);
+}
+
+__attribute__((constructor))
+static void rt_core_install_rust_heap_checker(void) {
+    if (rt_heap_set_external_ptr_checker) {
+        rt_heap_set_external_ptr_checker((uintptr_t)(void*)rt_core_is_registered_heap_ptr_bridge);
+    }
+}
+#endif
+
 static int rt_core_unregister_immortal_ptr(void* ptr) {
     if (!ptr) return 0;
     rt_core_heap_lifecycle_acquire();
