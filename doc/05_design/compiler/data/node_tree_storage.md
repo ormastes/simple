@@ -445,6 +445,7 @@ lane alternated, peak working set:
 | MIR lowering | 3 | 1294.9 MB | 1296.9 MB | +2.0 MB |
 | driver closure (`CompilerDriver.create`) | 1 | 2022.0 MB | 1994.3 MB | -27.7 MB |
 | driver closure | 2 | 2021.0 MB | 1997.5 MB | -23.5 MB |
+| MIR lowering, seed `argfast` (#13074) | 1 | 1295.3 MB | 1296.3 MB | +1.0 MB |
 
 MIR output is identical on every run (24 functions, 40814 bytes, same hash, 0
 errors). The MIR residue is within 1-3 MB; the driver closure is lower on the
@@ -452,22 +453,24 @@ lane, not higher. `AdaptiveMap` stays at these sites. The box ran another
 session's 22 GB native build during these runs, so Windows may have trimmed
 working sets; treat single-MB differences as noise.
 
-**Known seed perf issue (being fixed in a separate lane): the arg-once seed change
-costs about 18x CPU on interpreter runs.** Base `9d5986d4d96`, MIR probe, one run
-per seed, same box (CPU load 21 %, about 42 GB free, 13-14 `simple` processes):
+**Seed perf issue, fixed: about 18x interpreter CPU from seed commit
+`3f3f306e454`, fixed by #13074.** That commit's option-shape pre-check cloned its
+scope map on every scope. It is not the arg-once change (#12941); the bisect below
+first pointed at the arg-once seed only because `argonce3` was built after
+`3f3f306e454`. Base `9d5986d4d96`, MIR probe, one run per seed, same box (CPU
+load 21 %, about 42 GB free, 13-14 `simple` processes):
 
-| seed | contains | CPU | wall | peak RSS |
-|---|---|---|---|---|
-| `simple-local-20261128f` | neither change | 61 s | 69 s | 1319.7 MB |
-| `simple-local-20261130-argonce3` | arg-once (#12941) | 1082 s | 1104 s | 1295.6 MB |
-| `simple-local-20261130-lazy5` | arg-once + use-lazy (#12957) | 541-1063 s | 550-1077 s | 1294.9-1296.6 MB |
+| seed | CPU | wall | peak RSS |
+|---|---|---|---|
+| `simple-local-20261128f` (before `3f3f306e454`) | 61 s | 69 s | 1319.7 MB |
+| `simple-local-20261130-argonce3` (after) | 1082 s | 1104 s | 1295.6 MB |
+| `simple-local-20261130-lazy5` (after, with use-lazy) | 541-1063 s | 550-1077 s | 1294.9-1296.6 MB |
 
 The probe body itself is unchanged (HIR 12 s, MIR 5 s on every seed); the extra
-time is outside it. The use-lazy-only seed was not run, because the bisect
-stopped once arg-once was clearly the cause. Whether `argonce3` carries any other
-seed commit after 28f is not checked. The driver probe went from 78 s to 36-60
-min per run on lazy5, and run times grew through the session, so the CPU numbers
-in the tables above are not comparable across rows.
+time is outside it. The fixed seed `simple-local-20261130-argfast` (use-lazy,
+arg-once and #13074) runs the probe in about 34 s CPU. The RSS tables above were
+taken on lazy5: same code, only slower, so they stand; the driver-probe CPU
+numbers from those runs are not comparable across rows.
 
 **Selected-site cost, interpreter lane (after the rework).** Microseconds per
 operation, 8 and 300 entries, i64 keys / text keys, over three runs (one before
