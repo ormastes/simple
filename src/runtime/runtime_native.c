@@ -110,6 +110,7 @@ typedef SSIZE_T ssize_t;
 #include <process.h>
 #include <malloc.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <psapi.h>
 #include "platform/windows_raw_mapping.h"
 #include "platform/spl_win_utf16_private.h"
@@ -20207,6 +20208,54 @@ int rt_file_link_create_excl_no_follow(
 #endif
 }
 
+#if defined(_WIN32) && defined(LOAD_LIBRARY_SEARCH_SYSTEM32)
+/* Large compiler artifacts benefit from CNG. Load it on demand so programs
+ * that never hash an artifact incur no extra DLL load at startup. */
+static int rt_win_file_sha256(FILE* in, uint8_t out[32]) {
+    intptr_t os_handle = _get_osfhandle(_fileno(in));
+    LARGE_INTEGER size;
+    if (os_handle == -1 || GetFileType((HANDLE)os_handle) != FILE_TYPE_DISK ||
+        !GetFileSizeEx((HANDLE)os_handle, &size) || size.QuadPart < 1048576) return 0;
+    HMODULE library = LoadLibraryExW(L"bcrypt.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!library) return 0;
+    typedef NTSTATUS (WINAPI *OpenProvider)(BCRYPT_ALG_HANDLE*, LPCWSTR, LPCWSTR, ULONG);
+    typedef NTSTATUS (WINAPI *CloseProvider)(BCRYPT_ALG_HANDLE, ULONG);
+    typedef NTSTATUS (WINAPI *CreateHash)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE*, PUCHAR,
+                                           ULONG, PUCHAR, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *HashData)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *DestroyHash)(BCRYPT_HASH_HANDLE);
+    OpenProvider open = (OpenProvider)GetProcAddress(library, "BCryptOpenAlgorithmProvider");
+    CloseProvider close = (CloseProvider)GetProcAddress(library, "BCryptCloseAlgorithmProvider");
+    CreateHash create = (CreateHash)GetProcAddress(library, "BCryptCreateHash");
+    HashData update = (HashData)GetProcAddress(library, "BCryptHashData");
+    HashData finish = (HashData)GetProcAddress(library, "BCryptFinishHash");
+    DestroyHash destroy = (DestroyHash)GetProcAddress(library, "BCryptDestroyHash");
+    BCRYPT_ALG_HANDLE algorithm = NULL;
+    BCRYPT_HASH_HANDLE hash = NULL;
+    int result = 0;
+    if (open && close && create && update && finish && destroy &&
+        open(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 &&
+        create(algorithm, &hash, NULL, 0, NULL, 0, 0) == 0) {
+        uint8_t input[16384];
+        size_t count;
+        while ((count = fread(input, 1, sizeof(input), in)) > 0) {
+            if (update(hash, input, (ULONG)count, 0) != 0) break;
+        }
+        if (ferror(in)) {
+            result = -1;
+        } else if (count == 0 && finish(hash, out, 32, 0) == 0) {
+            result = 1;
+        } else if (_fseeki64(in, 0, SEEK_SET) != 0) {
+            result = -1;
+        }
+        destroy(hash);
+    }
+    if (algorithm) close(algorithm, 0);
+    FreeLibrary(library);
+    return result;
+}
+#endif
+
 /* Raw owner-facing form used by authenticated native artifact loaders. */
 int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
     if (!path || !path[0] || !out) return 0;
@@ -20219,24 +20268,37 @@ int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
     FILE* in = fopen(path, "rb");
 #endif
     if (!in) return 0;
+#if defined(_WIN32) && defined(LOAD_LIBRARY_SEARCH_SYSTEM32)
+    int accelerated = rt_win_file_sha256(in, out);
+    if (accelerated != 0) {
+        fclose(in);
+        return accelerated > 0;
+    }
+#endif
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
         0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
     };
+    uint8_t input[4096];
     uint8_t block[128];
     size_t pending = 0;
     uint64_t total = 0;
     size_t got;
-    while ((got = fread(block + pending, 1, 64u - pending, in)) > 0) {
-        pending += got;
+    while ((got = fread(input + pending, 1, sizeof(input) - pending, in)) > 0) {
         total += got;
-        if (pending == 64u) {
-            rt_sha256_compress(state, block);
-            pending = 0;
+        size_t bytes = pending + got;
+        size_t complete = bytes - bytes % 64u;
+        for (size_t offset = 0; offset < complete; offset += 64u) {
+            rt_sha256_compress(state, input + offset);
+        }
+        pending = bytes - complete;
+        if (pending > 0 && complete > 0) {
+            memmove(input, input + complete, pending);
         }
     }
     if (ferror(in)) { fclose(in); return 0; }
     fclose(in);
+    memcpy(block, input, pending);
     memset(block + pending, 0, sizeof(block) - pending);
     block[pending] = 0x80u;
     size_t final_bytes = pending < 56u ? 64u : 128u;
@@ -20256,8 +20318,7 @@ int rt_sha256_file_raw_v1(const char *path, uint8_t out[32]) {
 }
 
 /* Lower-case hex SHA-256 of the file's bytes as a runtime string; nil when
- * the file cannot be read (Rust: `format!("{:x}", digest)`). Streams the file
- * through the same compressor rt_tls13_sha256 uses. */
+ * the file cannot be read (Rust: `format!("{:x}", digest)`). */
 int64_t rt_file_hash_sha256(const uint8_t* path_ptr, uint64_t path_len) {
     char path[RT_TEXT_PATH_MAX];
     uint8_t digest[32];
