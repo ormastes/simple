@@ -45,6 +45,10 @@ on:
       - '.github/workflows/windows-build.yml'
   workflow_dispatch:
     inputs:
+      rc71_diagnostic:
+        description: Private fixed RC71 MSVC-to-GNU Hello then T32CLI diagnostic; no producer admission
+        type: boolean
+        default: false
       jobs:
         description: 'Bootstrap parallel build jobs (1-64)'
         type: number
@@ -74,7 +78,44 @@ env:
   LLVM_ROOT: ${{ github.workspace }}\.toolchains\llvm-23.1.1
 
 jobs:
+  rc71-diagnostic:
+    if: github.event_name == 'workflow_dispatch' && inputs.rc71_diagnostic
+    name: Unadmitted RC71 private native diagnostic
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RC71_INPUTS: ${{ toJSON(inputs) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Refuse mixed selectors before provisioning
+        run: python scripts/check/phase4-rc71-diagnostic.py --validate-mode
+      - name: Set up canonical MSVC developer SDK
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Run fixed private diagnostic with owned whole-controller deadline
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = Join-Path $env:GITHUB_WORKSPACE 'build/phase4-rc71-diagnostic/evidence'
+          $controller = Join-Path $base 'controller'
+          New-Item -ItemType Directory -Path $controller | Out-Null
+          $helper = Join-Path $env:GITHUB_WORKSPACE 'scripts/bootstrap/run-process-group-bounded-log-windows.py'
+          $helperHash = (Get-FileHash -LiteralPath $helper -Algorithm SHA256).Hash.ToLowerInvariant()
+          python $helper --output-parent=$controller --log-leaf=controller.log --receipt-leaf=controller.env --helper-sha256=$helperHash --max-bytes=16777216 --timeout-seconds=4500 --term-grace-seconds=5 --root-exit-policy=wait-job -- python scripts/check/phase4-rc71-diagnostic.py 1> (Join-Path $base 'controller-supervisor.stdout') 2> (Join-Path $base 'controller-supervisor.stderr')
+          if ($LASTEXITCODE -ne 0) { throw 'RC71 private diagnostic failed; retained evidence is not producer admission' }
+      - name: Retain private diagnostic evidence only
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase4-rc71-diagnostic-${{ github.sha }}-${{ github.run_id }}
+          path: build/phase4-rc71-diagnostic/evidence
+          if-no-files-found: error
+          retention-days: 14
   windows-build:
+    if: (!inputs.rc71_diagnostic)
     strategy:
       fail-fast: false
       matrix:
