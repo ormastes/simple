@@ -366,3 +366,54 @@ int64_t simple_arrow_stream_snapshot_next(struct ArrowArrayStream *stream,
 void simple_arrow_stream_snapshot_free(uint8_t *packet) {
     free(packet);
 }
+
+struct SimpleArrowPacketCursor {
+    struct SimpleArrowCProducerLease producer;
+    struct ArrowSchema schema;
+};
+
+int64_t simple_arrow_packet_cursor_open_v1(int64_t lease_address) {
+    const struct SimpleArrowCProducerLease *lease = (const void *)(uintptr_t)lease_address;
+    if (!lease || !lease->stream || !lease->stream->get_next || !lease->capacities) return 0;
+
+    struct SimpleArrowPacketCursor *cursor = calloc(1, sizeof(*cursor));
+    if (!cursor) return 0;
+    if ((uintptr_t)cursor > INT64_MAX) {
+        free(cursor);
+        return 0;
+    }
+    cursor->producer = *lease;
+    if (simple_arrow_schema_acquire(cursor->producer.stream, &cursor->schema)) {
+        free(cursor);
+        return 0;
+    }
+    return (int64_t)(uintptr_t)cursor;
+}
+
+int64_t simple_arrow_packet_cursor_next_v1(int64_t handle, int64_t packet_slot_address) {
+    struct SimpleArrowPacketCursor *cursor = (void *)(uintptr_t)handle;
+    int64_t *packet_slot = (void *)(uintptr_t)packet_slot_address;
+    if (!packet_slot) return -EINVAL;
+    *packet_slot = 0;
+    if (!cursor) return -EINVAL;
+
+    uint8_t *packet = NULL;
+    int64_t size = simple_arrow_stream_snapshot_next(cursor->producer.stream, &cursor->schema,
+        cursor->producer.capacities, cursor->producer.context, &packet);
+    *packet_slot = (int64_t)(uintptr_t)packet;
+    return size;
+}
+
+void simple_arrow_packet_cursor_free_v1(int64_t packet_address) {
+    simple_arrow_stream_snapshot_free((void *)(uintptr_t)packet_address);
+}
+
+void simple_arrow_packet_cursor_close_v1(int64_t handle) {
+    struct SimpleArrowPacketCursor *cursor = (void *)(uintptr_t)handle;
+    if (!cursor) return;
+    struct SimpleArrowCProducerLease producer = cursor->producer;
+    simple_arrow_schema_release(&cursor->schema);
+    simple_arrow_stream_release(producer.stream);
+    free(cursor);
+    if (producer.release_storage) producer.release_storage(producer.context);
+}
