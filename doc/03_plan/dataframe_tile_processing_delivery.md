@@ -137,6 +137,8 @@ The [native Arrow schema receipt](evidence/processing_arrow_record_schema_cpu_na
 
 The [owned Arrow stream receipt](evidence/processing_arrow_owned_stream_cpu_native_2026-11-30.sdn) verifies independent schema, batch and stream release obligations through a native callback fixture. A copied batch survives stream close, a published field array cannot alter later schema binding, and acquisition, copy or shape failure closes the stream. The foreign Arrow C bridge must supply bounds-checked owned snapshots and normalize errors that retain partial objects before entering this port. Device leases remain a separate import path.
 
+The [Arrow C bridge receipt](evidence/processing_arrow_c_bridge_hosted_2026-11-30.sdn) verifies real C callback acquisition, partial rollback, independent releases and bounds on fixed-width CPU buffers. It uses capacities supplied by a trusted producer alongside the Arrow pointers. A separate native Simple fixture accepts logically aligned value and validity ranges with different physical origins. The adapter still needs to connect these two routes with schema and capacity marshaling.
+
 ### Typed DataFrame parity cases
 
 In the DF-01–12 matrix, feed ordered left keys `[Some(7), None, Some(7), Some(9)]` and right keys `[Some(7), None, Some(7), Some(8)]`. With the standard optional-key policy, require inner pairs `(0,0), (0,2), (1,1), (2,0), (2,2)` in that order. Full join appends `(3,None)` and `(None,3)`. Semi returns left ordinals `[0,1,2]` and anti returns `[3]`. With explicit missing-key exclusion, the two absent keys never form a pair. Assert full output rows and schema, including absent sides of outer joins.
