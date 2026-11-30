@@ -23,7 +23,7 @@ use common.ui.draw_ir.{
 }
 use std.gc_async_mut.ui.gui_content_renderer.{
     GuiRetainedRenderSession, gui_content_frame_clear_color,
-    gui_session_content_frame
+    gui_session_content_frame, gui_session_content_frame_on_backend
 }
 
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{
@@ -174,4 +174,35 @@ describe "GUI content renderer theme seed":
         val full_out = retained.render_composition_damage(comp, full_plan, true)
         expect(full_out.unsupported_kinds).to_equal("none")
         expect(full_out.readback.pixels.len()).to_equal(64 * 64)
+        retained.shutdown()
+
+    it "fails closed on empty targets, unavailable backends, and uninitialized GPU retained replay":
+        val tree = build_tree(column("root", [label("lbl", "hi")]))
+        var session = UISession.new(tree)
+        val empty = gui_session_content_frame_on_backend(
+            session, "w", "", 0, 0, 0, 16, 1, 1, [], "cpu")
+        expect(empty.fallback_reason).to_equal("empty-target")
+        expect(empty.frame.pixels.len()).to_equal(0)
+
+        val missing = gui_session_content_frame_on_backend(
+            session, "w", "", 0, 0, 32, 16, 1, 1, [], "nonexistent-gpu-backend")
+        expect(missing.fallback_reason).to_start_with("backend-unavailable:")
+        expect(missing.frame.pixels.len()).to_equal(0)
+
+        var retained = GuiRetainedRenderSession.create(32, 16, "vulkan")
+        val comp = session.submit_widget_draw_ir(32, 16, "cpu")
+        val full_plan = DamagePlan(
+            rects: [0, 0, 32, 16], mode: DAMAGE_PLAN_FULL,
+            source_tile_count: 1, output_rect_count: 1, merged_tile_count: 0,
+            dirty_pixels: 512, planned_pixels: 512,
+            full_fallback_count: 1, fallback_reason: 1, tiles_examined: 1)
+        if retained.engine.backend_name() != "vulkan":
+            val rejected = retained.render_composition_damage(comp, full_plan, true)
+            expect(rejected.unsupported_kinds).to_start_with("demoted-to-")
+            expect(rejected.readback.pixels.len()).to_equal(0)
+        else:
+            retained.engine._poison_vulkan_font_surface([])
+            val rejected = retained.render_composition_damage(comp, full_plan, true)
+            expect(rejected.unsupported_kinds).to_equal("vulkan-font-poisoned")
+            expect(rejected.readback.pixels.len()).to_equal(0)
         retained.shutdown()

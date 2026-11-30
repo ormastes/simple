@@ -24,6 +24,9 @@ use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_
 use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanBackend}
 use std.gc_async_mut.gpu.engine2d.backend.{engine2d_readback_with_identity}
+use std.nogc_sync_mut.gpu.engine2d.sffi_cuda.{
+    cuda_sffi_import_external_memory_fd, cuda_sffi_import_external_semaphore_fd
+}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, FontRenderQuad}
 
@@ -182,3 +185,43 @@ describe "Engine2D cuda_vulkan poison guard and primitive router":
         expect(engine.cuda_vulkan_frame_handoffs()).to_equal(0)
         print "[lane] handoff counters: exercised (host-side latch only)"
         engine.shutdown()
+
+    it "poisons on -1 handoff submit, rejects negative FD handles, and checks CUDA fallback/completion":
+        step("Classify -1 (CompletionUnknown) submit even when pending_wait == 0")
+        # @req REQ-2D-OFFLOAD-006
+        var cv_neg = CudaVulkanBackend.create()
+        expect(cv_neg._classify_handoff_submit_failure(-1, 0, true)).to_equal(false)
+        expect(cv_neg.frame_poisoned).to_equal(true)
+        expect(cv_neg.poison_reason).to_contain("submit-completion-unknown")
+
+        step("Verify negative CUDA external FD import codes fail <= 0 and release safely")
+        expect(cuda_sffi_import_external_memory_fd(-1, 64) <= 0).to_equal(true)
+        expect(cuda_sffi_import_external_semaphore_fd(-1) <= 0).to_equal(true)
+        var cv_handles = CudaVulkanBackend.create()
+        cv_handles.cuda_ext_mem = -1
+        cv_handles.cuda_sem_vk_to_cuda = -3
+        cv_handles.cuda_sem_cuda_to_vk = -1
+        cv_handles._release_interop_handles()
+        expect(cv_handles.cuda_ext_mem).to_equal(0)
+        expect(cv_handles.cuda_sem_vk_to_cuda).to_equal(0)
+        expect(cv_handles.cuda_sem_cuda_to_vk).to_equal(0)
+
+        step("Reject device_readback when CUDA half fell back to CPU or lost completion")
+        var cv_cuda_fb = CudaVulkanBackend.create()
+        cv_cuda_fb.initialized = true
+        cv_cuda_fb.cuda.cpu_fallback_used = true
+        cv_cuda_fb.cuda.cpu_fallback_ops = "clear+device"
+        expect(cv_cuda_fb._acquire_for_cuda()).to_equal(false)
+        expect(cv_cuda_fb.frame_poisoned).to_equal(true)
+        val rb_fb = cv_cuda_fb._contract_readback(engine2d_readback_with_identity([1u32], "device_readback", 1, 1))
+        expect(rb_fb.source).to_equal("completion_unknown")
+        expect(rb_fb.pixels.len()).to_equal(0)
+
+        var cv_cuda_unk = CudaVulkanBackend.create()
+        cv_cuda_unk.initialized = true
+        cv_cuda_unk.cuda.completion_unknown = true
+        expect(cv_cuda_unk._acquire_for_vk()).to_equal(false)
+        expect(cv_cuda_unk.frame_poisoned).to_equal(true)
+        val rb_unk = cv_cuda_unk._contract_readback(engine2d_readback_with_identity([1u32], "device_readback", 1, 1))
+        expect(rb_unk.source).to_equal("completion_unknown")
+        expect(rb_unk.pixels.len()).to_equal(0)
