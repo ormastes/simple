@@ -104,6 +104,14 @@ The common ticket reports `Host`, `NoDevice`, and zero device readback bytes for
 
 Strict device profiles reject a host-only operation during preparation, before a slot begins. Validate the operation and binding again when submitted with a prepared plan. A later native implementation needs its own admitted operation capability and reference parity. Provider-specific planning remains useful for acceleration while the portable result type, ordering, and lifecycle stay fixed.
 
+### Portable Tile row operations
+
+Row maximum and row sum use a single prepared Tile request with the operation kind and minimum observation count. The prepare boundary freezes the validated binary16 lanes and their validity. The result carries an optional binary32 value and an observation count for each nominal row. A zero-width tile with positive nominal rows produces one absent result per row. A zero-row tile produces `NoWork`. Logical output accounts for 12 bytes per nominal row, and Host and NoWork report zero device readback. CPU and host-admitted Hybrid profiles share this contract. A strict profile requires an admitted native capability.
+
+The inclusive row prefix produces one optional binary32 value per nominal position. A caller may supply a row-major participation mask that intersects geometric validity. An excluded position emits an absent result and leaves the running sum untouched. Each participating lane consumes the previous valid sum within the row. An output with zero nominal positions produces NoWork. An output with positive dimensions and all positions masked still has a defined result shape and validity. Logical accounting uses five bytes per nominal position, including one validity byte. The Host route reads zero device bytes.
+
+For both sum forms, initialize from the first participating lane. Add in ascending column order with binary32 rounding, preserve signed zero according to those additions, and canonicalize NaN to `0x7fc00000`. Any admitted optimized provider must preserve these constraints. Independent rows may run in parallel. Reassociation within a row needs a separate numerical permission. Prepared and interpreted routes use the same masks and numerical contract.
+
 ### Native optional U32 group counts and trailing sums
 
 The shared prepared operations already define group counts and trailing sums for CPU and host-admitted profiles. Strict CUDA and Vulkan still require implementations. Reuse their prepared descriptors, output variants, and SOSIX tickets. Each operation needs one versioned device buffer layout shared by the two providers. Validate all offsets, lengths, byte products, access ranges, and capacities before dispatch. Separate input validity, output validity, result count, status, and disjoint scratch ranges. Carry the binding and allocation leases across all passes and the final readback. Report 28 logical bytes per group and 16 per window row, with physical readback measured independently.
