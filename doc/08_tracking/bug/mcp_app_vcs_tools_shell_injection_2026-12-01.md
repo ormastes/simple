@@ -2,7 +2,7 @@
 
 - **ID:** mcp_app_vcs_tools_shell_injection_2026-12-01
 - **Severity:** P2 (security — command injection across the MCP trust boundary)
-- **Status:** fix-implemented-verification-pending (VCS file fixed; `cli_passthrough.spl` still open, see Remaining sites)
+- **Status:** fix-implemented-verification-pending (VCS file fixed; `cli_passthrough.spl` injection closed by quoting, argv conversion still open)
 - **Created:** 2026-12-01
 - **File:** `src/app/mcp/main_lazy_vcs_tools.spl`
 - **Reachable via:** `src/app/mcp/main_dispatch.spl:345` (`_dispatch_vcs`, `use app.mcp.main_lazy_vcs_tools`)
@@ -60,7 +60,7 @@ attached-form flags behave identically for normal inputs.
 
 | Site | Client value? | Verdict |
 |---|---|---|
-| `cli_passthrough.spl:69` (`handle_cli_passthrough_direct`, via `main_dispatch.spl` `_dispatch_cli_direct`) | yes — ~25 fields (`path`, `filter`, `target`, `query`, `files`, `format`, `package`, `version`, `name`, `action`, `task_id`, `pattern`, `since_id`, `entry_type`, `max_results`, ...) appended unquoted by `_append_cli_args_for_name`; `query` single-quoted unescaped | **OPEN — same class, not fixed here.** Needs the argv conversion `test/01_unit/app/mcp_unit/mcp_cli_argv_passthrough_contract_spec.spl` already describes (`_cli_args_for_name -> [text]`, `_cli_positional_error`), reconciled with `cli_passthrough_spec.spl`, while keeping the temp-file redirect that avoids the detached-child pipe hang |
+| `cli_passthrough.spl:69` (`handle_cli_passthrough_direct`, via `main_dispatch.spl` `_dispatch_cli_direct`) | yes — ~25 fields (`path`, `filter`, `target`, `query`, `files`, `format`, `package`, `version`, `name`, `action`, `task_id`, `pattern`, `since_id`, `entry_type`, `max_results`, ...) appended unquoted by `_append_cli_args_for_name`; `query` single-quoted unescaped | **Injection closed 2026-12-01:** every interpolated value is single-quoted (`_q`) and option-like positionals (`path`, `query`, `files` pieces, `kind`, `package`, `name`, `action`, `task_id`) are refused by `_cli_unsafe_field`; pinned by `test/01_unit/app/mcp/cli_passthrough_spec.spl` (13/13). **Still open (design, not injection):** the full argv conversion the argv conversion `test/01_unit/app/mcp_unit/mcp_cli_argv_passthrough_contract_spec.spl` already describes (`_cli_args_for_name -> [text]`, `_cli_positional_error`), reconciled with `cli_passthrough_spec.spl`, while keeping the temp-file redirect that avoids the detached-child pipe hang |
 | `main_lazy_diag_tools.spl:329` | no (constant `jj diff -r @ --stat`) | may stay |
 | `main_lazy_protocol.spl:77` | no (`pwd`) | may stay |
 | `main_lazy_query_tools.spl:194`, `:200` | no (constant grep/sort pipelines) | may stay (pinned by the migration guard spec) |
