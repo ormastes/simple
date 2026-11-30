@@ -166,9 +166,10 @@ Per owner decision 2026-11-29 (flip default only if <~30 files fail under `SIMPL
 `test/01_unit` and `test/integration` to `test/02_integration`, 293 of them still exist; 86 are
 gone. Each file was loaded one at a time with
 `SIMPLE_LIB=<lane>/src SIMPLE_EXECUTION_MODE=interpret SIMPLE_TIMEOUT_SECONDS=0 timeout 60 C:/dev/keep/seeds/simple-local-20261127l.exe run <file>`
-from the lane root, and the `[use-warning]` lines were collected. This is warn mode, so every name
-is listed rather than only the first. A file breaks under `SIMPLE_STRICT_USE=1` exactly when it
-has at least one warning. Each warning is counted against its `imported from` file, not against
+from the lane root, and the `[use-warning]` lines were collected. Warn mode reports only the FIRST unprovided name
+per `use` statement (probe: `use m.{real, bogus_a, bogus_b}` gives 1 warning), so the pair count
+below counts `use` statements with at least one bad name, a lower bound on names. A file breaks
+under `SIMPLE_STRICT_USE=1` exactly when it has at least one warning. Each warning is counted against its `imported from` file, not against
 the file that was run.
 
 **Before.** 64 of the 293 runs warned. Those warnings name **68 importer files** (67 distinct
@@ -198,7 +199,7 @@ re-export a name the backing module already defines, or delete an import nothing
     - `lib/immut/combinators_spec` 60/60 and `integration_spec` 20/20.
     - `proton_real_exec_spec` 11/11.
     - `awk_spec` 35/35.
-  - `pipeline_integration_spec` still exits rc=1 from an unrelated failure that was already there before the change.
+  - `pipeline_integration_spec` gives `13 total, 13 passed, 0 failed` but `outcome=ERROR` (declared>=34, executed=13): a later `use` hits `Cannot resolve module: compiler.mdsoc.feature.cache.cache_port`. That is a separate missing-module defect, not a use-list name.
 
 **After: 55 importer files remain**, so the default is **not** flipped. Most of the rest are
 names that are referenced but declared nowhere: API drift such as `capability_policy_spec` and
@@ -209,3 +210,9 @@ lane policy. Two tracked stale probes (`test/01_unit/os/__tmp_adapter_probe{,_sp
 account for 2 of the 55; deleting them is an owner call. Caveat: the stdlib facade fixes landed
 while the census was running, so importers that load after `flat.spl`, `tmux` or `metal` may be
 slightly under-counted in the before figure.
+
+Floor note: 4 of the 55 are deliberate misuse fixtures (`test/fixtures/concurrency_api_misuse/*`,
+which import `thread_spawn2` and similar names on purpose). They need an explicit exemption, or the
+census can never reach 0. The six `test/feature/usage/llvm_backend*_spec.spl` files all import
+`LlvmIRBuilder__create` and `MirToLlvm` from `compiler.backend.llvm_ir_builder`, which has drifted
+(`MirToLlvm` now lives in `70.backend/backend/_MirToLlvm/`). One spec-API repair would clear all six.
