@@ -55,11 +55,45 @@ pub fn wm_daemon_health(timeout_ms: i64) -> bool:
     val resp = daemon_submit_and_wait(req, config, timeout_ms)
     resp.request_id != "" and resp.get_field("running") == "true"
 
+# @allow(primitive_api): structured WM daemon kill-recovery probe input DTO
+@allow(primitive_api)
+pub struct WmKillRecoveryCheck:
+    pid_alive_before: bool
+    kill_ok: bool
+    pid_alive_after: bool
+
+# @allow(primitive_api): structured WM daemon kill-recovery decision DTO
+@allow(primitive_api)
+pub struct WmKillRecoveryDecision:
+    allow_unlink_lock: bool
+    allow_relaunch: bool
+    status_marker: text
+
+pub fn wm_daemon_decide_kill_recovery(req: WmKillRecoveryCheck) -> WmKillRecoveryDecision:
+    if req.pid_alive_before and req.pid_alive_after:
+        return WmKillRecoveryDecision(
+            allow_unlink_lock: false,
+            allow_relaunch: false,
+            status_marker: "unhealthy-kill-still-alive"
+        )
+    if req.pid_alive_before and not req.pid_alive_after:
+        return WmKillRecoveryDecision(
+            allow_unlink_lock: true,
+            allow_relaunch: true,
+            status_marker: "unhealthy-killed-relaunched"
+        )
+    WmKillRecoveryDecision(
+        allow_unlink_lock: true,
+        allow_relaunch: true,
+        status_marker: "stale-lock-relaunched"
+    )
+
 pub fn wm_daemon_ensure_healthy() -> text:
     """Background sanity check + hang recovery. Returns a short marker for
     logs/gates:
       healthy
       not-running-relaunched | not-running-relaunch-failed
+      unhealthy-kill-still-alive
       unhealthy-killed-relaunched | unhealthy-relaunch-failed
       stale-lock-relaunched | stale-lock-relaunch-failed
     """
@@ -70,8 +104,17 @@ pub fn wm_daemon_ensure_healthy() -> text:
         return "healthy"
     val pid = read_daemon_pid(config.lock_path)
     if pid > 0 and is_pid_alive(pid):
-        process_kill(pid)
+        val kill_ok = process_kill(pid)
         sleep_ms(250)
+        val still_alive = is_pid_alive(pid)
+        val dec = wm_daemon_decide_kill_recovery(WmKillRecoveryCheck(
+            pid_alive_before: true,
+            kill_ok: kill_ok,
+            pid_alive_after: still_alive
+        ))
+        if not dec.allow_unlink_lock:
+            print "[wm-daemon] unhealthy: pid={pid} still alive after kill (kill_ok={kill_ok}); lock preserved"
+            return dec.status_marker
         file_delete(config.lock_path)
         val ok = _wm_daemon_spawn_detached()
         print "[wm-daemon] unhealthy: killed pid={pid}, relaunched"

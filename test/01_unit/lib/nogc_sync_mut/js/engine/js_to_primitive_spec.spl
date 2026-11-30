@@ -1,0 +1,63 @@
+# JS engine method-call receivers and ToPrimitive, checked against Chromium
+# as the oracle:
+#   - a method call evaluates its receiver exactly once;
+#   - an own toString/valueOf on an array or object wins over the built-in,
+#     both for a direct call and for ToPrimitive (`+`, String(), templates);
+#   - `+` applies ToPrimitive to arrays before choosing string or numeric
+#     addition, so [1,2] + 1 is "1,21".
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-to-primitive-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "JS method call receiver":
+    it "evaluates a toString receiver once":
+        expect(run_js("var i = 0; (i++).toString(); var r = String(i);")).to_equal("1")
+        expect(run_js("var q = ['a', 'b', 'c']; var i = 0; var s = q[i++].toString(); var r = s + ',' + i;")).to_equal("a,1")
+        expect(run_js("var i = 0; var a = [[1], [2]]; var s = a[i++].toString(); var r = s + '|' + i;")).to_equal("1|1")
+        expect(run_js("var q = [1, 2, 3]; var i = 0; var s = q[i++].toString(); var r = s + ',' + (5).toString() + ',' + true.toString() + ',' + i;")).to_equal("1,5,true,1")
+
+    it "evaluates array and string method receivers once":
+        expect(run_js("var i = 0; var a = [[1, 2], [3]]; var n = a[i++].push(9); var r = String(n) + '|' + i;")).to_equal("3|1")
+        expect(run_js("var i = 0; var s = ['ab', 'cd'][i++].toUpperCase(); var r = s + i;")).to_equal("AB1")
+
+describe "JS own toString and valueOf":
+    it "lets an own toString on an array win over the built-in":
+        expect(run_js("var a = [1, 2]; a.toString = function() { return 'X'; }; var r = a.toString();")).to_equal("X")
+
+    it "uses the own toString for ToPrimitive":
+        expect(run_js("var a = [1, 2]; a.toString = function() { return 'X'; }; var r = '' + a;")).to_equal("X")
+        expect(run_js("var a = [1, 2]; a.toString = function() { return 'X'; }; var r = String(a);")).to_equal("X")
+        expect(run_js("var a = [1, 2]; a.toString = function() { return 'X'; }; var r = `<${{a}}>`;")).to_equal("<X>")
+        expect(run_js("var o = {toString: function() { return 'O'; }}; var r = '' + o;")).to_equal("O")
+
+    it "prefers valueOf for + and toString for String()":
+        expect(run_js("var a = [1, 2]; a.valueOf = function() { return 7; }; var r = String(a + 1);")).to_equal("8")
+        expect(run_js("var a = [1, 2]; a.valueOf = function() { return 7; }; var r = String(a);")).to_equal("1,2")
+        expect(run_js("var o = {valueOf: function() { return 4; }}; var r = String(o + 1);")).to_equal("5")
+
+describe "JS + with array operands":
+    it "converts arrays to strings before adding":
+        expect(run_js("var r = [1, 2] + 1;")).to_equal("1,21")
+        expect(run_js("var r = [1, [2, 3]] + [4];")).to_equal("1,2,34")
+        expect(run_js("var r = 1 + [2];")).to_equal("12")
+        expect(run_js("var r = String([] + 1);")).to_equal("1")
+        expect(run_js("var r = typeof ([1] + 1);")).to_equal("string")

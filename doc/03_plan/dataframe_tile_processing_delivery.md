@@ -54,6 +54,8 @@ The [CuTe AOT receipt](evidence/cute_ordered_tile_aot_aarch64_2026-11-30.sdn) re
 
 Bring each artifact through the existing signed Tile wrapper and exact provider-generation admission. Compile from the same backend-neutral source and select the producer outside the source. Check context and stream binding, fail-closed numerical and capability admission, exact device origin, retirement, and provider switching before marking an authored route usable. Keep the producer toolchain out of ordinary host bootstrap and device submission.
 
+The [NVIDIA library performance SSpec](../../test/05_perf/processing/cuda_tile_library_parity_spec.spl) compares each matched shape using validated resident output, common-stream CUDA events and separate host graph-submit costs. A slower Simple median fails the performance gate. The [GB10 admission receipt](evidence/processing_cuda_tile_library_perf_preflight_2026-11-30.sdn) records a driver context allocation failure before any timing.
+
 ### Signed Tile profile qualification
 
 Extend PX-07, PX-08, and PX-09 with SPipe scenarios for public processing profiles. Run the same authored DataFrame → Tile → DataFrame program under a direct CUDA profile and a CUDA profile that requires a signed Tile producer. Verify the same source digest, schema, row order, and numeric results. Inspect each stage's provider and artifact identity. The signed profile must show the two signed calls and zero direct PTX dispatches.

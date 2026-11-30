@@ -1,0 +1,63 @@
+#!/bin/sh
+# Optional Linux/AArch64 offline producer for the prepared cuBLAS Tile child.
+set -eu
+export LC_ALL=C
+if [ "$#" -ne 1 ]; then
+    echo "usage: sh $0 NEW_OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+toolkit=${CUDA_TOOLKIT_TARGET:-/usr/local/cuda-13.0/targets/sbsa-linux}
+driver=${CUDA_DRIVER_LIBRARY:-/lib/aarch64-linux-gnu/libcuda.so.1}
+cxx=$(command -v "${CXX:-clang++}")
+case "$toolkit:$driver:$(uname -sm)" in
+    /*:/*:"Linux aarch64") ;;
+    *) echo "requires Linux aarch64 and absolute toolkit and driver paths" >&2; exit 2 ;;
+esac
+include=$(realpath "$toolkit/include")
+driver=$(realpath "$driver")
+cublas=$(realpath "$toolkit/lib/libcublas.so.13")
+cublaslt=$(realpath "$toolkit/lib/libcublasLt.so.13")
+[ "$(awk '$1 == "#define" && $2 == "CUDA_VERSION" {print $3}' "$include/cuda.h")" = 13000 ] || {
+    echo "requires CUDA_VERSION 13000" >&2
+    exit 2
+}
+
+mkdir -- "$1"
+output=$(realpath "$1")
+name=libsimple_cublas_tile_aot.so
+implementation="$here/simple_cublas_tile_aot_v1.cpp"
+symbols="$here/symbols.map"
+set -- -std=c++17 -O2 -Wall -Wextra -Werror -fPIC -fvisibility=hidden -shared -pthread \
+    "-I$include" "$implementation" "-ffile-prefix-map=$here=." \
+    "-Wl,--version-script=$symbols" -Wl,--no-undefined -Wl,--build-id=sha1 \
+    "-Wl,-soname,$name" "$cublas" "$cublaslt" "$driver" -o "$output/$name"
+{
+    printf '%s\n' "$cxx" "$@"
+} > "$output/build-argv.txt"
+"$cxx" --version > "$output/compiler-version.txt"
+sha256sum "$cxx" "$implementation" "$here/simple_cublas_tile_aot_v1.h" "$symbols" \
+    "$here/../cutlass_aot/simple_cutlass_aot_v1.h" \
+    "$here/../cutlass_aot/simple_cutlass_aot_relu_v1.h" \
+    "$include/cuda.h" "$include/cublas_v2.h" "$include/cublas_api.h" \
+    "$include/cublasLt.h" "$include/cuda_runtime_api.h" \
+    "$cublas" "$cublaslt" "$driver" > "$output/input-sha256.txt"
+timeout --kill-after=5s 90s "$cxx" "$@"
+
+readelf -W -d "$output/$name" > "$output/elf-dynamic.txt"
+if grep -Eq '[(](RPATH|RUNPATH)[)]' "$output/elf-dynamic.txt"; then
+    echo "unexpected embedded library search path" >&2
+    exit 1
+fi
+grep -F '(SONAME)' "$output/elf-dynamic.txt" | grep -Fq "[$name]"
+for dependency in libcublas.so.13 libcublasLt.so.13 libcuda.so.1; do
+    grep -F '(NEEDED)' "$output/elf-dynamic.txt" | grep -Fq "[$dependency]"
+done
+readelf -W --dyn-syms "$output/$name" > "$output/elf-symbols.txt"
+awk '$7 != "UND" && $8 ~ /^rt_tile_aot_/ {print $8}' "$output/elf-symbols.txt" |
+    sort > "$output/exports.txt"
+sed -n 's/^        \(rt_tile_aot_.*\);$/\1@@SIMPLE_TILE_AOT_1.0/p' "$symbols" |
+    sort > "$output/expected-exports.txt"
+cmp "$output/expected-exports.txt" "$output/exports.txt"
+(cd "$output" && sha256sum "$name" > artifact-sha256.txt)
+printf '%s\n' "$output/$name"

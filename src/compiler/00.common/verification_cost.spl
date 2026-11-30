@@ -144,3 +144,61 @@ fn profile_admits_cost_class(profile: AnalysisProfile, cost: CostClass) -> bool:
         case CostClass.C2Medium: d.run_c2_affected
         case CostClass.C3High: d.run_c3_budgeted
         case CostClass.C4Extreme: d.run_c4_risk_selected
+
+# @allow(primitive_api): structured worker memory calibration input DTO in MiB
+@allow(primitive_api)
+pub struct WorkerCalibrationInput:
+    static_estimate_mib: i64
+    measured_peak_mib: i64
+    host_cap_mib: i64
+    requested_workers: i64
+
+# @allow(primitive_api): structured worker memory calibration decision DTO in MiB
+@allow(primitive_api)
+pub struct WorkerCalibrationDecision:
+    admitted: bool
+    effective_worker_mib: i64
+    safe_parallel_workers: i64
+    code: text
+    reason: text
+
+pub fn calibrate_worker_memory_budget(req: WorkerCalibrationInput) -> WorkerCalibrationDecision:
+    """Calibrate safe worker parallelism from max(static_estimate_mib, measured_peak_mib) against host_cap_mib."""
+    val effective_mib = if req.static_estimate_mib >= req.measured_peak_mib:
+        req.static_estimate_mib
+    else:
+        req.measured_peak_mib
+
+    if effective_mib <= 0 or req.host_cap_mib <= 0:
+        val safe_eff = if effective_mib > 0: effective_mib else: 0
+        return WorkerCalibrationDecision(
+            admitted: false,
+            effective_worker_mib: safe_eff,
+            safe_parallel_workers: 0,
+            code: "E-MEM-001",
+            reason: "invalid memory calibration inputs (effective_mib and host_cap_mib must be positive)"
+        )
+
+    if effective_mib > req.host_cap_mib:
+        return WorkerCalibrationDecision(
+            admitted: false,
+            effective_worker_mib: effective_mib,
+            safe_parallel_workers: 0,
+            code: "E-MEM-001",
+            reason: "effective worker peak memory exceeds host cap"
+        )
+
+    val max_fit = req.host_cap_mib / effective_mib
+    var workers = req.requested_workers
+    if workers < 1:
+        workers = 1
+    if workers > max_fit:
+        workers = max_fit
+
+    WorkerCalibrationDecision(
+        admitted: true,
+        effective_worker_mib: effective_mib,
+        safe_parallel_workers: workers,
+        code: "OK",
+        reason: "worker memory budget admitted within host cap"
+    )

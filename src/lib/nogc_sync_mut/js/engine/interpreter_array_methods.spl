@@ -199,16 +199,13 @@ impl JsInterpreter:
             var sep = ","
             if args.len() > 0:
                 val sep_val = self.eval_expression(args[0], env)?
-                sep = js_to_string(sep_val)
-            var result = ""
-            var i = 0
-            while i < arr_len:
-                if i > 0:
-                    result = result + sep
-                val elem = self.object_store.get_by_index(arr_id, i)
-                result = result + js_to_string(elem)
-                i = i + 1
-            return Ok(JsValue.String(v: result))
+                match sep_val:
+                    JsValue.Undefined: pass_dn
+                    _: sep = js_to_string(sep_val)
+            return Ok(JsValue.String(v: self._js_array_text(arr_id, sep, [])))
+
+        if method == "toString":
+            return Ok(JsValue.String(v: self._js_array_text(arr_id, ",", [])))
 
         if method == "reverse":
             var i = 0
@@ -281,26 +278,34 @@ impl JsInterpreter:
             return Ok(JsValue.Array(id: result_id))
 
         if method == "sort":
+            var cmp_fn_id = -1
             if args.len() > 0:
                 val cb_val = self.eval_expression(args[0], env)?
                 match cb_val:
                     JsValue.Function(fn_id):
-                        # Simple bubble sort with comparator
-                        var swapped = true
-                        while swapped:
-                            swapped = false
-                            var i = 0
-                            while i < arr_len - 1:
-                                val a = self.object_store.get_by_index(arr_id, i)
-                                val b = self.object_store.get_by_index(arr_id, i + 1)
-                                val cmp = self._invoke_function(fn_id, [a, b], env)?
-                                val cmp_num = to_number(cmp)
-                                if cmp_num > 0.0:
-                                    self.set_object_property(arr_id, "{i}", b)
-                                    self.set_object_property(arr_id, "{i + 1}", a)
-                                    swapped = true
-                                i = i + 1
+                        cmp_fn_id = fn_id
                     _: pass_dn
+            # undefined sorts last and is never passed to the comparator.
+            var items: [JsValue] = []
+            var undefined_count = 0
+            var i = 0
+            while i < arr_len:
+                val elem = self.object_store.get_by_index(arr_id, i)
+                match elem:
+                    JsValue.Undefined:
+                        undefined_count = undefined_count + 1
+                    _:
+                        items.push(elem)
+                i = i + 1
+            val order = self._js_sort_order(items, cmp_fn_id, env)?
+            # Write back only once the comparator has finished without throwing.
+            var w = 0
+            while w < order.len():
+                self.set_object_property(arr_id, "{w}", items[order[w]])
+                w = w + 1
+            while w < arr_len:
+                self.set_object_property(arr_id, "{w}", JsValue.Undefined)
+                w = w + 1
             return Ok(JsValue.Array(id: arr_id))
 
         # shift — remove first element
@@ -462,5 +467,126 @@ impl JsInterpreter:
 
         self.logger.warn("Unknown array method: {method}")
         Ok(JsValue.Undefined)
+
+    # ECMA-262 ToString for any value. js_to_string has no object store, so
+    # arrays (ToString == join(",")) are handled here.
+    me js_value_text(v: JsValue) -> text:
+        match v:
+            JsValue.Array(arr_id): self._js_array_text(arr_id, ",", [])
+            _: js_to_string(v)
+
+    # ECMA-262 OrdinaryToPrimitive for an array or object. A user-defined
+    # valueOf/toString (own or inherited; toString first under the string
+    # hint) is called, and its first primitive result wins. An array then
+    # falls back to join(","). Any other object is returned unchanged, so
+    # host objects (promises, buffers) keep their own handling.
+    me _js_to_primitive(v: JsValue, string_hint: bool, env: i64) -> JsBrowserResult<JsValue>:
+        var obj_id = -1
+        match v:
+            JsValue.Array(id): obj_id = id
+            JsValue.Object(id): obj_id = id
+            _: pass_dn
+        if obj_id < 0:
+            return Ok(v)
+        val names = if string_hint: ["toString", "valueOf"] else: ["valueOf", "toString"]
+        var builtin_to_string = false
+        for name in names:
+            if not builtin_to_string:
+                var fn_id = -1
+                match self._proto_lookup(obj_id, name):
+                    JsValue.Function(id): fn_id = id
+                    _: pass_dn
+                # Natives are registered with closure_env -1; only script
+                # functions are called here.
+                if fn_id >= 0 and fn_id < self.functions.len() and self.functions[fn_id].closure_env >= 0:
+                    val res = self._invoke_function_with_this(fn_id, [], env, v)?
+                    if _get_obj_id(res) < 0:
+                        return Ok(res)
+                elif name == "toString":
+                    # The built-in toString always exists and returns a
+                    # string, so a later user valueOf is never reached.
+                    builtin_to_string = true
+        match v:
+            JsValue.Array(id): Ok(JsValue.String(v: self._js_array_text(id, ",", [])))
+            _: Ok(v)
+
+    # ToString via ToPrimitive with the string hint: String(x), `${x}`.
+    me js_value_text_in(v: JsValue, env: i64) -> JsBrowserResult<text>:
+        Ok(self.js_value_text(self._js_to_primitive(v, true, env)?))
+
+    # Array.prototype.join(sep): null and undefined elements print as "",
+    # nested arrays as their own ToString. `open` holds the arrays being
+    # printed; a reference back to one of them prints as "" (as in V8), so a
+    # cyclic array cannot recurse forever.
+    me _js_array_text(arr_id: i64, sep: text, open: [i64]) -> text:
+        if open.contains(arr_id):
+            return ""
+        var path: [i64] = []
+        for o in open:
+            path.push(o)
+        path.push(arr_id)
+        val n = self.object_store.array_length(arr_id)
+        var out = ""
+        var i = 0
+        while i < n:
+            if i > 0:
+                out = out + sep
+            val elem = self.object_store.get_by_index(arr_id, i)
+            match elem:
+                JsValue.Undefined: pass_dn
+                JsValue.Null: pass_dn
+                JsValue.Array(inner_id): out = out + self._js_array_text(inner_id, ",", path)
+                _: out = out + js_to_string(elem)
+            i = i + 1
+        out
+
+    # Stable bottom-up merge sort for Array.prototype.sort; returns the sorted
+    # order as indices into `items`. With cmp_fn_id < 0 the order is by
+    # ToString, else by the sign of the comparator (NaN counts as equal).
+    # O(n log n) comparator calls; the right element moves first only when
+    # strictly smaller, which keeps equal elements in their original order.
+    me _js_sort_order(items: [JsValue], cmp_fn_id: i64, env: i64) -> JsBrowserResult<[i64]>:
+        val n = items.len()
+        var keys: [text] = []
+        if cmp_fn_id < 0:
+            for item in items:
+                keys.push(self.js_value_text(item))
+        var cur: [i64] = []
+        var k = 0
+        while k < n:
+            cur.push(k)
+            k = k + 1
+        var width = 1
+        while width < n:
+            var next: [i64] = []
+            var lo = 0
+            while lo < n:
+                val mid = if lo + width < n: lo + width else: n
+                val hi = if lo + 2 * width < n: lo + 2 * width else: n
+                var li = lo
+                var ri = mid
+                while li < mid and ri < hi:
+                    var take_right = false
+                    if cmp_fn_id < 0:
+                        take_right = keys[cur[ri]] < keys[cur[li]]
+                    else:
+                        val cmp = self._invoke_function(cmp_fn_id, [items[cur[li]], items[cur[ri]]], env)?
+                        take_right = to_number(cmp) > 0.0
+                    if take_right:
+                        next.push(cur[ri])
+                        ri = ri + 1
+                    else:
+                        next.push(cur[li])
+                        li = li + 1
+                while li < mid:
+                    next.push(cur[li])
+                    li = li + 1
+                while ri < hi:
+                    next.push(cur[ri])
+                    ri = ri + 1
+                lo = hi
+            cur = next
+            width = width * 2
+        Ok(cur)
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}

@@ -125,7 +125,10 @@ fn execir_encode(func: MirFunction) -> ExecIrProgram?:
                         case _: false
                 case Copy(dest, src): true
                 case Move(dest, src): true
+                case Cast(dest, operand, _): enc.operand_reg(operand).is_some()
+                case Bitcast(dest, operand, _): enc.operand_reg(operand).is_some()
                 case BinOp(dest, op, left, right): execir_binop_code(op) >= 0
+                case CheckedBinOp(dest, op, left, right): execir_binop_code(op) >= 0
                 case UnaryOp(dest, op, operand):
                     match op:
                         case Neg: true
@@ -170,7 +173,27 @@ fn execir_encode(func: MirFunction) -> ExecIrProgram?:
                     if dreg < 0 or sreg < 0:
                         return None
                     enc.emit(2, dreg, sreg, 0)
+                case Cast(dest, operand, _):
+                    val dreg = enc.reg_of[dest.id] ?? -1
+                    val sreg = enc.operand_reg(operand)
+                    if dreg < 0 or sreg.is_none():
+                        return None
+                    enc.emit(2, dreg, sreg ?? 0, 0)
+                case Bitcast(dest, operand, _):
+                    val dreg = enc.reg_of[dest.id] ?? -1
+                    val sreg = enc.operand_reg(operand)
+                    if dreg < 0 or sreg.is_none():
+                        return None
+                    enc.emit(2, dreg, sreg ?? 0, 0)
                 case BinOp(dest, op, left, right):
+                    val code = execir_binop_code(op)
+                    val dreg = enc.reg_of[dest.id] ?? -1
+                    val lreg = enc.operand_reg(left)
+                    val rreg = enc.operand_reg(right)
+                    if code < 0 or dreg < 0 or lreg.is_none() or rreg.is_none():
+                        return None
+                    enc.emit(code, dreg, lreg ?? 0, rreg ?? 0)
+                case CheckedBinOp(dest, op, left, right):
                     val code = execir_binop_code(op)
                     val dreg = enc.reg_of[dest.id] ?? -1
                     val lreg = enc.operand_reg(left)
@@ -459,7 +482,10 @@ fn execir_plan_function(func: MirFunction, table: {text: MirFunction}) -> ExecIr
     var n_args = 0
     for local in func.locals:
         match local.kind:
-            case Arg(index): n_args = n_args + 1
+            case Arg(index):
+                if index < 0 or index >= 8:
+                    return None
+                n_args = n_args + 1
             case _: pass
     for block in func.blocks:
         rel[block.id.id] = pc
@@ -473,7 +499,12 @@ fn execir_plan_function(func: MirFunction, table: {text: MirFunction}) -> ExecIr
                         case _: ok = false
                 case Copy(dest, src): ok = true
                 case Move(dest, src): ok = true
+                case Cast(dest, operand, _): ok = enc.operand_reg(operand).is_some()
+                case Bitcast(dest, operand, _): ok = enc.operand_reg(operand).is_some()
                 case BinOp(dest, op, left, right):
+                    ok = (execir_binop_code(op) >= 0 and
+                          enc.operand_reg(left).is_some() and enc.operand_reg(right).is_some())
+                case CheckedBinOp(dest, op, left, right):
                     ok = (execir_binop_code(op) >= 0 and
                           enc.operand_reg(left).is_some() and enc.operand_reg(right).is_some())
                 case UnaryOp(dest, op, operand):
@@ -509,6 +540,25 @@ fn execir_plan_function(func: MirFunction, table: {text: MirFunction}) -> ExecIr
                     case _:
                         enc.const_reg(0)
                         true
+            case CallTerminator(dest, call_target, args, normal, unwind, _, _):
+                if unwind.is_some():
+                    false
+                else:
+                    val name = execir_call_target_name(call_target)
+                    val nm = name ?? ""
+                    if name.is_some() and table.contains(nm) and args.len() <= 8:
+                        var args_ok = true
+                        for arg in args:
+                            if enc.operand_reg(arg).is_none():
+                                args_ok = false
+                        if args_ok:
+                            callees.push(nm)
+                            pc = pc + 4 * args.len() + 4
+                            true
+                        else:
+                            false
+                    else:
+                        false
             case _: false
         if not term_ok:
             return None
@@ -540,6 +590,51 @@ impl ExecIrCodeBuilder:
         self.code.push(a)
         self.code.push(b)
         self.code.push(c)
+
+fn _execir_emit_cast(builder: ExecIrCodeBuilder, enc: ExecIrEncoder, dest: LocalId, operand: MirOperand) -> bool:
+    val dreg = enc.reg_of[dest.id] ?? -1
+    val sreg = enc.operand_reg(operand)
+    if dreg < 0 or sreg.is_none():
+        return false
+    builder.emit4(2, dreg, sreg ?? 0, 0)
+    true
+
+fn _execir_emit_checked_binop(builder: ExecIrCodeBuilder, enc: ExecIrEncoder, dest: LocalId, op: MirBinOp, left: MirOperand, right: MirOperand) -> bool:
+    val code = execir_binop_code(op)
+    val dreg = enc.reg_of[dest.id] ?? -1
+    val lreg = enc.operand_reg(left)
+    val rreg = enc.operand_reg(right)
+    if code < 0 or dreg < 0 or lreg.is_none() or rreg.is_none():
+        return false
+    builder.emit4(code, dreg, lreg ?? 0, rreg ?? 0)
+    true
+
+fn _execir_emit_call_term(builder: ExecIrCodeBuilder, enc: ExecIrEncoder, plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecIrFnPlan], body_base: i64, dest: LocalId?, call_target: MirOperand, args: [MirOperand], normal: BlockId) -> bool:
+    val name = execir_call_target_name(call_target) ?? ""
+    val ci = plan_idx[name] ?? -1
+    if ci < 0:
+        return false
+    val callee = plans[ci]
+    var j = 0
+    while j < args.len():
+        val areg = enc.operand_reg(args[j])
+        if areg.is_none():
+            return false
+        builder.emit4(41, j, areg ?? 0, 0)
+        j = j + 1
+    var dreg = -1
+    match dest:
+        case Some(d):
+            dreg = enc.reg_of[d.id] ?? -1
+            if dreg < 0:
+                return false
+        case _: pass
+    builder.emit4(40, dreg, callee.base, callee.frame_size)
+    val npc = plan.rel_pc[normal.id] ?? -1
+    if npc < 0:
+        return false
+    builder.emit4(3, body_base + npc, 0, 0)
+    true
 
 fn execir_emit_function(plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecIrFnPlan]) -> [i64]?:
     """Emit plan's code and return it, or nil on failure. Layout (all
@@ -591,6 +686,12 @@ fn execir_emit_function(plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecI
                     if dreg < 0 or sreg < 0:
                         return None
                     builder.emit4(2, dreg, sreg, 0)
+                case Cast(dest, operand, _):
+                    if not _execir_emit_cast(builder, enc, dest, operand):
+                        return None
+                case Bitcast(dest, operand, _):
+                    if not _execir_emit_cast(builder, enc, dest, operand):
+                        return None
                 case BinOp(dest, op, left, right):
                     val code = execir_binop_code(op)
                     val dreg = enc.reg_of[dest.id] ?? -1
@@ -599,6 +700,9 @@ fn execir_emit_function(plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecI
                     if code < 0 or dreg < 0 or lreg.is_none() or rreg.is_none():
                         return None
                     builder.emit4(code, dreg, lreg ?? 0, rreg ?? 0)
+                case CheckedBinOp(dest, op, left, right):
+                    if not _execir_emit_checked_binop(builder, enc, dest, op, left, right):
+                        return None
                 case UnaryOp(dest, op, operand):
                     val dreg = enc.reg_of[dest.id] ?? -1
                     val sreg = enc.operand_reg(operand)
@@ -655,6 +759,11 @@ fn execir_emit_function(plan: ExecIrFnPlan, plan_idx: {text: i64}, plans: [ExecI
                         builder.emit4(5, rreg ?? 0, 0, 0)
                     case _:
                         builder.emit4(5, enc.const_reg(0), 0, 0)
+            case CallTerminator(dest, call_target, args, normal, unwind, _, _):
+                if unwind.is_some():
+                    return None
+                if not _execir_emit_call_term(builder, enc, plan, plan_idx, plans, body_base, dest, call_target, args, normal):
+                    return None
             case _:
                 return None
     Some(builder.code)
@@ -757,6 +866,12 @@ fn execir_dummy_plan(func: MirFunction) -> ExecIrFnPlan:
 fn execir_run_module(m: ExecIrModule) -> (i64?, InterpError?):
     """Tight-loop execution of a multi-function module with a frame stack.
     Result shape and div/rem-by-zero errors match MirInterpreter."""
+    execir_run_module_with_args(m, [])
+
+fn execir_run_module_with_args(m: ExecIrModule, args: [i64]) -> (i64?, InterpError?):
+    """Frame-stack module execution with up to 8 initial i64 arguments."""
+    if args.len() > 8:
+        return (None, Some(InterpError.RuntimeError(message: "ExecIR: too many entry arguments")))
     var regs: [i64] = []
     var i = 0
     while i < m.entry_frame:
@@ -767,6 +882,10 @@ fn execir_run_module(m: ExecIrModule) -> (i64?, InterpError?):
     var st_fb: [i64] = []
     var st_dest: [i64] = []
     var pending: [i64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    var ai = 0
+    while ai < args.len():
+        pending[ai] = args[ai]
+        ai = ai + 1
     val code = m.code
     var pc = m.entry_pc
     while true:
@@ -936,6 +1055,20 @@ impl ExecIrArenaCtx:
     me run(m: ExecIrModule) -> (i64?, InterpError?):
         """Execute m in the pre-allocated arena. Zero allocations here:
         frames are [fb, tp) windows; sp indexes the metadata arrays."""
+        self._run_loop(m)
+
+    me run_with_args(m: ExecIrModule, args: [i64]) -> (i64?, InterpError?):
+        """Execute m with up to 8 initial i64 arguments staged in pend."""
+        if args.len() > 8:
+            return (None, Some(InterpError.RuntimeError(message: "ExecIR: too many entry arguments")))
+        var ai = 0
+        while ai < args.len():
+            self.pend[ai] = args[ai]
+            ai = ai + 1
+        self._run_loop(m)
+
+    me _run_loop(m: ExecIrModule) -> (i64?, InterpError?):
+        """Inner flat-array VM loop shared by run and run_with_args."""
         # Reset only the entry window (callee windows are zeroed at CALL).
         var z = 0
         while z < self.entry_frame:
@@ -953,8 +1086,12 @@ impl ExecIrArenaCtx:
             val a = code[pc + 1]
             if op == 10:
                 self.regs[fb + a] = self.regs[fb + code[pc + 2]] + self.regs[fb + code[pc + 3]]
+            elif op == 11:
+                self.regs[fb + a] = self.regs[fb + code[pc + 2]] - self.regs[fb + code[pc + 3]]
             elif op == 17:
                 self.regs[fb + a] = if self.regs[fb + code[pc + 2]] < self.regs[fb + code[pc + 3]]: 1 else: 0
+            elif op == 18:
+                self.regs[fb + a] = if self.regs[fb + code[pc + 2]] <= self.regs[fb + code[pc + 3]]: 1 else: 0
             elif op == 4:
                 pc = if self.regs[fb + a] != 0: code[pc + 2] else: code[pc + 3]
                 continue
@@ -1000,11 +1137,9 @@ impl ExecIrArenaCtx:
                 self.regs[fb + a] = code[pc + 2]
             elif op == 2:
                 self.regs[fb + a] = self.regs[fb + code[pc + 2]]
-            elif op <= 18:
+            elif op <= 16:
                 val b = code[pc + 2]
-                if op == 11:
-                    self.regs[fb + a] = self.regs[fb + b] - self.regs[fb + code[pc + 3]]
-                elif op == 12:
+                if op == 12:
                     self.regs[fb + a] = self.regs[fb + b] * self.regs[fb + code[pc + 3]]
                 elif op == 13:
                     val r = self.regs[fb + code[pc + 3]]
@@ -1020,8 +1155,6 @@ impl ExecIrArenaCtx:
                     self.regs[fb + a] = if self.regs[fb + b] == self.regs[fb + code[pc + 3]]: 1 else: 0
                 elif op == 16:
                     self.regs[fb + a] = if self.regs[fb + b] != self.regs[fb + code[pc + 3]]: 1 else: 0
-                elif op == 18:
-                    self.regs[fb + a] = if self.regs[fb + b] <= self.regs[fb + code[pc + 3]]: 1 else: 0
                 else:
                     return (None, Some(InterpError.RuntimeError(message: "ExecIR: unknown opcode {op}")))
             elif op <= 25:
@@ -1058,3 +1191,8 @@ fn execir_run_module_arena(m: ExecIrModule) -> (i64?, InterpError?):
     hold an ExecIrArenaCtx and call ctx.run(m) — that path never re-allocates."""
     var ctx = ExecIrArenaCtx.create(m)
     ctx.run(m)
+
+fn execir_run_module_arena_with_args(m: ExecIrModule, args: [i64]) -> (i64?, InterpError?):
+    """One-shot arena execution with entry arguments."""
+    var ctx = ExecIrArenaCtx.create(m)
+    ctx.run_with_args(m, args)

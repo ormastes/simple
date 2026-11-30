@@ -544,3 +544,12 @@ Measure with `SIMPLE_WEB_PHASE_TRACE=1 SIMPLE_WEB_STYLE_COUNTERS=1`
 (`selector_calls`, `sel_sort_ms`). Before PR #2481 the whole engine ran in the
 interpreter (`TextMetrics.char_count` HIR name collision dropped the entry
 module); re-baseline any timing taken before that merge.
+
+## JS engine numbers and ToString (2026-11-30)
+
+The web JS engine is `src/lib/nogc_sync_mut/js/engine/`. Spec: `test/01_unit/lib/nogc_sync_mut/js/engine/js_tostring_spec.spl`.
+
+- **`js_to_string` cannot print arrays.** It has no object store. Use the interpreter's `js_value_text`, which does Array ToString as `join(",")`, recursive, with null/undefined as `""` and a cycle as `""`. Any new ToString site that can see an array must use it.
+- **f64 `%` differs by tier.** The seed `simple run` JIT floors it (`-17 % 5` gives 3), while every `simple test` mode truncates. So a `%` spec passes on a buggy engine. `js_remainder` spells out the truncated result. See `doc/08_tracking/bug/seed_jit_run_floors_f64_remainder_2026-11-30.md`.
+- **-0 is real.** Unary minus is `x * -1` (`0.0 - x` loses the sign), and `x / ±0` reads the sign bit with `f64_to_bits`. Any number formatter that bypasses `js_number_to_string` and interpolates `"{n}"` prints `-0`, `inf` or `NaN`, as `JSON.stringify` did.
+- **A Simple string holding a JS template literal must write `${{x}}`.** Plain `${x}` is interpolated by Simple first.

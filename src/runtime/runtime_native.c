@@ -67,6 +67,12 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #include <signal.h>
 #include <time.h>
 #include <stdatomic.h>
+#if defined(__has_include)
+#if __has_include(<sys/single_threaded.h>)
+#include <sys/single_threaded.h>
+#define RT_HAVE_LIBC_SINGLE_THREADED 1
+#endif
+#endif
 #include <fcntl.h>
 #if defined(_MSC_VER)
 /* MSVC ships no <unistd.h>. MinGW DOES, and the GNU-ABI Windows lane includes
@@ -1860,7 +1866,7 @@ static int rt_core_register_array(RtCoreArray* array) {
     return rt_core_register_scoped_immortal(array, &array->transient_scope_id);
 }
 
-static int rt_core_is_registered_array(RtCoreArray* array) {
+static inline int rt_core_is_registered_array(RtCoreArray* array) {
     return array && rt_core_is_registered_immortal_ptr(array) &&
         array->kind == RT_VALUE_HEAP_ARRAY;
 }
@@ -2685,14 +2691,39 @@ static int rt_core_register_immortal_ptr(void* ptr) {
 static int rt_core_is_registered_immortal_ptr(void* ptr) {
     if (!ptr) return 0;
     uintptr_t p = (uintptr_t)ptr;
-    RtCoreImmortalShard* s = core_immortal_shard(p);
+    uint64_t h = rt_core_immortal_hash64(p);
+    RtCoreImmortalShard* s = &rt_core_immortal_shards[h >> (64 - RT_CORE_IMMORTAL_SHARD_BITS)];
     int found = 0;
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    /* Single-threaded fast path: glibc clears __libc_single_threaded before any
+     * child thread starts (even via raw pthread_create), so no concurrent
+     * table resize or retire can occur and we can skip seq_cst RMWs. */
+    if (__builtin_expect(__libc_single_threaded != 0, 1)) {
+        uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_relaxed);
+        if (slots) {
+            size_t mask = (size_t)slots[-1] - 1;
+            size_t i = (size_t)h & mask;
+            for (;;) {
+                uintptr_t e = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
+                if (e == 0) break;
+                if (e == p) { found = 1; break; }
+                i = (i + 1) & mask;
+            }
+        }
+        if (!found && __builtin_expect(atomic_load_explicit(&s->frozen, memory_order_relaxed) != 0, 0)) {
+            core_immortal_shard_acquire(s);
+            found = core_immortal_frozen_live(s, p);
+            core_immortal_shard_release(s);
+        }
+        return found;
+    }
+#endif
     RtCoreImmortalReaderStripe* stripe = core_immortal_reader_stripe();
     atomic_fetch_add_explicit(&stripe->active, 1, memory_order_seq_cst);
-    uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_seq_cst);
+    uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_acquire);
     if (slots) {
         size_t mask = (size_t)slots[-1] - 1;
-        size_t i = rt_core_immortal_hash_ptr(p) & mask;
+        size_t i = (size_t)h & mask;
         for (;;) {
             uintptr_t e = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
             if (e == 0) break;
@@ -2702,7 +2733,7 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
     }
     atomic_fetch_sub_explicit(&stripe->active, 1, memory_order_release);
     /* Fork-child overlay only: frozen + erased sets mutate under the lock. */
-    if (!found && atomic_load_explicit(&s->frozen, memory_order_acquire)) {
+    if (!found && __builtin_expect(atomic_load_explicit(&s->frozen, memory_order_acquire) != 0, 0)) {
         core_immortal_shard_acquire(s);
         found = core_immortal_frozen_live(s, p);
         core_immortal_shard_release(s);
@@ -3157,10 +3188,10 @@ static void rt_core_report_invalid_array_once(int64_t value) {
             (unsigned long long)(uint64_t)value);
 }
 
-static inline RtCoreArray* rt_core_as_array(int64_t value) {
+static inline RtCoreArray* rt_core_as_array_checked(int64_t value, int log_invalid) {
     uintptr_t raw = (uintptr_t)value;
     if (raw < 4096) {
-        if ((raw & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP) {
+        if (log_invalid && (raw & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP) {
             rt_core_report_invalid_array_once(value);
         }
         return NULL;
@@ -3176,7 +3207,7 @@ static inline RtCoreArray* rt_core_as_array(int64_t value) {
      * ownership before reading the header so a compiler/ABI defect is logged
      * and rejected instead of becoming a wild-pointer SIGSEGV. */
     if (!rt_core_is_registered_immortal_ptr(a)) {
-        rt_core_report_invalid_array_once(value);
+        if (log_invalid) rt_core_report_invalid_array_once(value);
         return NULL;
     }
     if (a->kind != RT_VALUE_HEAP_ARRAY) return NULL;
@@ -3185,16 +3216,12 @@ static inline RtCoreArray* rt_core_as_array(int64_t value) {
     return a;
 }
 
+static inline RtCoreArray* rt_core_as_array(int64_t value) {
+    return rt_core_as_array_checked(value, 1);
+}
+
 static inline RtCoreArray* rt_core_as_registered_array(int64_t value) {
-    uintptr_t raw = (uintptr_t)value;
-    if (raw < 4096) return NULL;
-    if ((raw & RT_VALUE_TAG_MASK) == RT_VALUE_TAG_HEAP) {
-        raw &= ~RT_VALUE_TAG_MASK;
-    } else if ((raw & RT_VALUE_TAG_MASK) != 0) {
-        return NULL;
-    }
-    RtCoreArray* array = (RtCoreArray*)raw;
-    return rt_core_is_registered_array(array) ? rt_core_as_array(value) : NULL;
+    return rt_core_as_array_checked(value, 0);
 }
 
 static inline RtCoreMutex* rt_core_as_mutex(int64_t value) {
@@ -17817,14 +17844,40 @@ int64_t rt_file_read_lines(const uint8_t* path_ptr, uint64_t path_len) {
 }
 
 /* file_ops.rs: rt_file_mmap_read_bytes(path_ptr, path_len) -> RuntimeValue
- * byte array (nil on failure). Named for the Rust side's mmap-flavoured
- * fast path, but semantically just "read the whole file as bytes" --
- * file_ops.rs's own body is `std::fs::read` + `bytes_to_runtime_array`, not
- * an actual mmap(2). Uses the same byte-array representation
- * (rt_byte_array_new_len / RT_CORE_ARRAY_FLAG_BYTES) as that helper. */
+ * byte array (nil on failure). Uses mmap(2) + memcpy + munmap(2) for regular
+ * files >= 4 KiB on POSIX hosts, falling back to fopen/fread for smaller or
+ * non-regular files (or if mmap is unsupported by the underlying filesystem). */
 int64_t rt_file_mmap_read_bytes(const uint8_t* path_ptr, uint64_t path_len) {
     char* path = rt_core_text_arg_to_cstr(path_ptr, path_len);
     if (!path) return rt_core_nil();
+#if !defined(_WIN32) && !defined(__simpleos__)
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        free(path);
+        return rt_core_nil();
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4096) {
+        uint64_t size_u = (uint64_t)st.st_size;
+        if (size_u <= (uint64_t)SIZE_MAX) {
+            void* mapped = mmap(NULL, (size_t)size_u, PROT_READ, MAP_PRIVATE, fd, 0);
+            if (mapped != MAP_FAILED) {
+                close(fd);
+                free(path);
+                SplArray* arr = rt_byte_array_new_len(size_u);
+                RtCoreArray* array = rt_core_array_ptr(arr);
+                if (!array) {
+                    munmap(mapped, (size_t)size_u);
+                    return rt_core_nil();
+                }
+                memcpy(array->data, mapped, (size_t)size_u);
+                munmap(mapped, (size_t)size_u);
+                return (int64_t)(uintptr_t)arr;
+            }
+        }
+    }
+    close(fd);
+#endif
     FILE* f = RT_FOPEN_READ_SHARED(path);
     free(path);
     if (!f) return rt_core_nil();
@@ -21183,9 +21236,15 @@ int64_t rt_event_loop_deregister(int64_t h, int64_t fd) {
     return rc == 0 ? 1 : 0;
 }
 
-static int64_t poll_results[256];
-static int64_t poll_ready[256];
-static int64_t poll_tokens[256];
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) int64_t poll_results[256];
+static __declspec(thread) int64_t poll_ready[256];
+static __declspec(thread) int64_t poll_tokens[256];
+#else
+static _Thread_local int64_t poll_results[256];
+static _Thread_local int64_t poll_ready[256];
+static _Thread_local int64_t poll_tokens[256];
+#endif
 
 int64_t rt_event_loop_poll(int64_t h, int64_t max_events, int64_t timeout_ms) {
     struct epoll_event events[256];
@@ -21295,9 +21354,15 @@ int64_t rt_event_loop_close(int64_t kqfd) {
 int64_t rt_event_loop_create(void) { return -1; }
 int64_t rt_event_loop_register(int64_t h, int64_t fd, int64_t mode, int64_t token, int64_t edge) { (void)h; (void)fd; (void)mode; (void)token; (void)edge; return 0; }
 int64_t rt_event_loop_deregister(int64_t h, int64_t fd) { (void)h; (void)fd; return 0; }
-static int64_t poll_results[256];
-static int64_t poll_ready[256];
-static int64_t poll_tokens[256];
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(thread) int64_t poll_results[256];
+static __declspec(thread) int64_t poll_ready[256];
+static __declspec(thread) int64_t poll_tokens[256];
+#else
+static _Thread_local int64_t poll_results[256];
+static _Thread_local int64_t poll_ready[256];
+static _Thread_local int64_t poll_tokens[256];
+#endif
 int64_t rt_event_loop_poll(int64_t h, int64_t max, int64_t ms) { (void)h; (void)max; (void)ms; return 0; }
 int64_t rt_event_loop_close(int64_t h) { (void)h; return 0; } /* bool ABI: false */
 
