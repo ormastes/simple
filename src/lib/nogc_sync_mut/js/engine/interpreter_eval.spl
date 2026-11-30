@@ -140,6 +140,16 @@ impl JsInterpreter:
             JsExpression.Binary(op, left, right):
                 return self._nest_out(self.eval_binary(op, left, right, env), 2)
             JsExpression.Unary(op, operand):
+                if op == "=>":
+                    # Parser marker for a real arrow (function expressions
+                    # use the same ArrowFunction node unmarked).
+                    match operand:
+                        JsExpression.ArrowFunction(params, body):
+                            val arrow_id = self.functions.len()
+                            self.functions.push(JsFunction(name: "__arrow__", params: params, body: body, closure_env: env, is_arrow: true))
+                            return self._nest_out(Ok(JsValue.Function(id: arrow_id)), 2)
+                        _:
+                            return self._nest_out(self.eval_expression(operand, env), 2)
                 return self._nest_out(self.eval_unary(op, operand, env), 2)
             JsExpression.Call(callee, args):
                 return self._nest_out(self.eval_call(callee, args, env), 2)
@@ -344,6 +354,25 @@ impl JsInterpreter:
                     self.set_object_property(obj_id, "__proto__", JsValue.Object(id: proto_id))
                 if fn_id >= 0 and fn_id < self.functions.len():
                     val js_fn = self.functions[fn_id]
+                    # The builtin Error family (setup_globals: body-less, no
+                    # closure) gets its own `message` and `name`. Both are
+                    # own enumerable slots here, unlike the spec's prototype
+                    # `name` and non-enumerable `message`.
+                    if js_fn.name == "Error" and js_fn.closure_env == -1 and js_fn.body.len() == 0:
+                        var err_name = "Error"
+                        match callee:
+                            JsExpression.Identifier(n):
+                                if n.ends_with("Error"):
+                                    err_name = n
+                            _: pass_dn
+                        var msg = ""
+                        if arg_vals.len() > 0:
+                            match arg_vals[0]:
+                                JsValue.Undefined: pass_dn
+                                _: msg = js_to_string(arg_vals[0])
+                        self.set_object_property(obj_id, "message", JsValue.String(v: msg))
+                        self.set_object_property(obj_id, "name", JsValue.String(v: err_name))
+                        return Ok(this_val)
                     val params = js_fn.params
                     val fn_env = self.env_stack.create_env(js_fn.closure_env)
                     var pi = 0
