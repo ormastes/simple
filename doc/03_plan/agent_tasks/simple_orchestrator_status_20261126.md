@@ -405,6 +405,68 @@ re-run with a self-hosted CLI deployed by `sh scripts/bootstrap/bootstrap-from-s
 | 492 | V6 pane-target release fix (#12055) | Orchestrator verification | `runtime_host_pane_target_release_v6_spec` `outcome=OK executed=2 passed=2` | `sh scripts/check/run-orchestrator-native-qualification.shs --only cited --no-guest <bin>` (the spec is now listed) |
 | 493 | Enrolled-host system specs | Linux host operator (root) and bootstrap owner | `pending("BLOCKED: ...")` exit 6 for provision/startup, V6 attach and installer; `enrolled_host_signed_fixture_spec` `outcome=BLOCKED executed=10 passed=7 blocked=3` | `sh scripts/check/check-linux-orchestrator-host-qemu.shs --provision && sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>` |
 
+## Status — 2026-11-30 (P4 lane, in progress)
+
+P4 = the full pure-Simple CLI (`src/app/cli/main.spl`, release, dynload) built
+by P3a (`480241e1fa8d…`) from the frozen tree `be698e8279c` plus the lane patch.
+Lane `/home/yoon/dev/p4-lane-20261130`, source worktree
+`/home/yoon/dev/simple-p4-src-20261130`. **No CLI is linked yet.** Everything
+below is native P3a build evidence; none of it is spec evidence.
+
+| Run | Start | Configuration | Outcome |
+|---|---|---|---|
+| 1–2 | 03:21 | wrapper as on 2026-11-29 | rc=1: P3a hello smoke, `snapshot-chunk-publish-failed` (SCV self-reap on a fresh tree). Fixed by publishing the snapshot with Stage 2 first. |
+| 3 | 03:27 | `SIMPLE_MIR_SHARD_INTERFACE_HIR=1` | rc=1 in 3 min: HIR warm-up pool refused, `entry-closure-request-identity-mismatch`. |
+| 5 | 03:32 | 8 MIR shards, fork-worker variables set | HIR 4225/4225, 0 failures. Worker 41.7 GB at HIR end, 51.0 GB in MIR setup. Killed in MIR setup by a host-wide OOM (two unrelated 29 GB processes). |
+| 6, 10 | 08:23, 11:38 | — | rc=1 in 90 s: admission read the recorded 60.4 GB worker peak and refused (`threads=0`). The peak file is now set aside at each launch (inventory O3). |
+| 7 | 08:24 | 8 shards, cap 80G | Caches not reused (eviction). 320 modules lowered in 10 batches at a flat 49.6 GB, then +32 GB in 13 s in batch 11; cgroup OOM at 82.2 GB. All 352 claims sealed CRASH. |
+| 9 | 10:52 | + `SIMPLE_CACHE_MAX_BYTES` 8 GiB | Caches hit; `PANIC: bounds_check intrinsic index=0 len=0` at HIR module 117 (the `.spab` defect, O4). |
+| 11 | 11:41 | HIR cache off, frontend cache on, 1 shard | Same panic at the same module: the frontend cache is the trigger. |
+| 12 | 12:03 | HIR cache on, frontend cache off, 2 shards, skip list (O5), cap 80G | **Running.** See below. |
+
+Run 8 (10:48) was stopped by hand after four minutes to change configuration.
+There is no run 4: the 03:32 run is numbered 5 after its archived log,
+`p4-cli-release.run5.log` (the lane notes call it attempt 4).
+
+### Run 12 so far (14:20)
+
+- HIR cache reused by P3a with no panic: `[hir-cache] hits=3013 misses=1212
+  stores=1212 refused=0`. Front half 39.6 min, against about 110 min uncached.
+- MIR: 1,119 of 4,225 modules in 35 staged batches (about 2.6 min a batch).
+- Peak worker RSS per batch: 48.3–49.1 GB for batches 2–24, 53.5–54.5 GB for
+  26–32,
+  69.2 GB in batch 33, resting at 61.7 GB after batch 35. The baseline rises
+  after each spike. The cap is 80G; the ceiling is 92G until this worker's
+  share is sealed (coordinator decision 14:21), then 80G again.
+- One MIR failure: `lib.common.contracts.container.lifecycle_journal_v1`
+  (`unresolved method call: operator overload for struct
+  ContainerJournalGenerationV1`). A genuine P3a MIR failure, not a skip. It
+  gets the usual tagged `@workaround` plus a manual compile and link once the
+  pool finishes; the cause is not yet triaged.
+- None of the seven skipped modules has come up yet, so the skip list is
+  unexercised.
+- Run 7's 307 stored objects were not re-adopted (batch 1 reported 31
+  uncached modules).
+
+### Bugs recorded from this lane
+
+- `p4_single_mir_worker_over_60gb_2026-11-30` — worker footprint, the batch-11
+  spike, and why fork workers and interface-only HIR do not bound it.
+- `mir_shard_ledger_seals_finished_claims_as_crash_on_worker_death_2026-11-30`.
+- `spab_frontend_cache_hit_empty_custom_primitive_symbol_ids_hir_panic_2026-11-30`
+  — fixed on release by `a476fd86b58`; only the frozen tree needs
+  `SIMPLE_FRONTEND_CACHE=0`.
+- `native_build_relaunch_reuses_no_frontend_or_hir_cache_2026-11-30`.
+
+### Left for P4
+
+1. Finish MIR (second worker after one handover), then the link worker.
+2. Compile the seven skipped modules and any failed module by hand, link.
+3. Sanity (`--version`, `run` hello, `test` with `executed>0`), sha256.
+4. `sh scripts/check/run-orchestrator-native-qualification.shs <cli>` from a
+   fresh `release/1.0.0` worktree. The CLI is built from the frozen tree, so
+   rows that fail because the CLI is older than the specs will be labelled so.
+
 ## Workaround inventory — 2026-11-30
 
 Read-only inventory so the bootstrap workarounds can be removed quickly once
@@ -479,6 +541,9 @@ only hashes.
 | O1 | HIR warm-up pool refused because it cannot pin RUNPATH, so HIR falls back to in-process serial (~19 min, ~19 GB) | `p3_dynlib_stage3_unpinnable_runpath_blocks_p3b_hir_shards_2026-11-29` | #12595 (`86e1f5eeb1f`, after frozen) | P3a/P3b rebuilt with the #12595 runtime |
 | O2 | hand packager (`packager5/p3b_hand_packager.spl`), `hand_link.sh`, Stage 2 `run_snapseed.sh` publishing the SCV snapshot before P4 because the P3a SCV self-reaps | `TAKEOVER_NOTES.txt`, `p4-lane-20261130/LANE_NOTES.txt` | none recorded | the next P3a/P4 producer |
 | O3 | `mir-shard.*.peak_kib` record moved aside so that P4 admission fits the 29 GB budget | `LANE_NOTES.txt` run6, `p4_single_mir_worker_over_60gb_2026-11-30` (draft) | none | P4 |
+| O4 | `SIMPLE_FRONTEND_CACHE=0` for the P4 build (lane wrapper override `P4_FRONTEND_CACHE=0`; cache directories untouched) | `spab_frontend_cache_hit_empty_custom_primitive_symbol_ids_hir_panic_2026-11-30`: a packed `.spab` hit leaves `custom_primitive_symbol_ids` empty and HIR lowering of a `unit` module panics | `a476fd86b58` (on release, after frozen) | re-root: release needs no workaround |
+| O5 | `SIMPLE_ICE_SKIP_MODULES=mir_lower:<module>` for the six engine2d SPIR-V blob modules and `engine2d.engine`; they are compiled by hand after the pool | `p4_single_mir_worker_over_60gb_2026-11-30` § "Second failure mode" (+32 GB in 13 s in staged batch 11) and `mir_shard_ledger_seals_finished_claims_as_crash_on_worker_death_2026-11-30` | none | the spiking module isolated and fixed, or the ledger fix |
+| O6 | `SIMPLE_CACHE_MAX_BYTES=8589934592` so the HIR cache (about 1.6 GB for the full CLI) is not swept below what the next process needs | `native_build_relaunch_reuses_no_frontend_or_hir_cache_2026-11-30` | see that record | that fix on the producer's source |
 
 ### Removal order
 
