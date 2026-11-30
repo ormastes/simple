@@ -1,0 +1,139 @@
+# AUTHORED_UNRUN: framing and callback delivery, not a large-package install.
+use std.spec.*
+use std.nogc_sync_mut.http_client.artifact_response_v1.{ArtifactHttpReadV1, ArtifactHttpResponsePhaseV1}
+use std.nogc_sync_mut.http_client.bounded_response_v1.{bounded_http_response_length_v1,
+    bounded_http_artifact_response_length_v1, BOUNDED_HTTP_HEADER_LIMIT_V1}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+
+fn artifact_fixture_header(length: text) -> text:
+    "HTTP/1.1 200 OK\r\nContent-Length: " + length + "\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+
+fn artifact_fixture_reader(expected: i64, maximum: i64) -> ArtifactHttpReadV1:
+    match ArtifactHttpReadV1.create(expected, maximum):
+        case Ok(reader): reader
+        case Err(reason): panic("Cannot create artifact framing fixture: " + reason)
+
+fn artifact_header_refused(header: text, expected: i64, maximum: i64, diagnostic: text) -> bool:
+    match bounded_http_artifact_response_length_v1(header, expected, maximum):
+        case Ok(_): false
+        case Err(reason): reason == diagnostic
+
+describe "artifact-only streaming HTTP framing":
+    it "accepts a delimiter split across feeds and preserves every binary byte at the body boundary":
+        var reader = artifact_fixture_reader(256, 256)
+        val header = text_to_bytes_linear(artifact_fixture_header("256"))
+        for index in 0..(header.len() - 1):
+            match reader.feed([header[index]]):
+                case Ok(body): expect(body.len()).to_equal(0)
+                case Err(reason): panic("Fragmented header failed: " + reason)
+        var last: [u8] = [header[header.len() - 1]]
+        for index in 0..97:
+            last.push(index as u8)
+        match reader.feed(last):
+            case Ok(body):
+                expect(body.len()).to_equal(97)
+                for index in 0..body.len():
+                    expect(body[index]).to_equal(index as u8)
+            case Err(reason): panic("Header/body boundary failed: " + reason)
+        var rest: [u8] = []
+        for index in 97..256:
+            rest.push(index as u8)
+        match reader.feed(rest):
+            case Ok(body): expect(body).to_equal(rest)
+            case Err(reason): panic("Binary body failed: " + reason)
+        match reader.finish():
+            case Ok(receipt):
+                expect(receipt.body_bytes).to_equal(256)
+                expect(receipt.header_bytes).to_equal(header.len())
+            case Err(reason): panic("Artifact EOF failed: " + reason)
+        expect(reader.phase).to_equal(ArtifactHttpResponsePhaseV1.Finished)
+
+    it "streams past the old 3 MiB cap while retaining only its bounded header":
+        val expected = 4194307
+        var reader = artifact_fixture_reader(expected, 5000000)
+        val header = text_to_bytes_linear(artifact_fixture_header("4194307"))
+        match reader.feed(header):
+            case Ok(body): expect(body.len()).to_equal(0)
+            case Err(reason): panic("Large artifact header failed: " + reason)
+        var chunk: [u8] = []
+        for index in 0..8192:
+            chunk.push((index % 256) as u8)
+        var delivered = 0
+        while delivered < expected:
+            val remaining = expected - delivered
+            val next = if remaining < chunk.len(): [0u8, 1u8, 2u8] else: chunk
+            match reader.feed(next):
+                case Ok(body):
+                    expect(body.len()).to_equal(next.len())
+                    expect(body[0]).to_equal(0u8)
+                    delivered = delivered + body.len()
+                case Err(reason): panic("Large artifact chunk failed: " + reason)
+            expect(reader.header.len()).to_equal(header.len())
+        match reader.finish():
+            case Ok(receipt): expect(receipt.body_bytes).to_equal(expected)
+            case Err(reason): panic("Large artifact EOF failed: " + reason)
+
+    it "keeps metadata's cap unchanged and binds the artifact header to the exact authenticated length":
+        val large = artifact_fixture_header("4194307")
+        match bounded_http_artifact_response_length_v1(large, 4194307, 5000000):
+            case Ok(length): expect(length).to_equal(4194307)
+            case Err(reason): panic("Artifact-only framing failed: " + reason)
+        val metadata = large.replace("application/octet-stream", "application/sdn")
+        match bounded_http_response_length_v1(metadata, 4194307):
+            case Ok(_): panic("Metadata buffering cap was weakened")
+            case Err(reason): expect(reason).to_equal("http_body_limit")
+        expect(artifact_header_refused(artifact_fixture_header("4"), 5, 10, "http_artifact_length_mismatch")).to_be(true)
+        expect(artifact_header_refused(artifact_fixture_header("11"), 5, 10, "http_body_limit")).to_be(true)
+        for bounds in [[-1, 10], [11, 10], [1, 1099511627777]]:
+            match ArtifactHttpReadV1.create(bounds[0], bounds[1]):
+                case Ok(_): panic("Invalid artifact byte ceiling was accepted")
+                case Err(reason): expect(reason).to_equal("http_artifact_length_limit")
+
+    it "rejects trailers immediately and preserves the first framing failure on reuse":
+        var reader = artifact_fixture_reader(3, 3)
+        val wire = text_to_bytes_linear(artifact_fixture_header("3") + "abcd")
+        match reader.feed(wire):
+            case Ok(_): panic("Trailing body byte was delivered")
+            case Err(reason): expect(reason).to_equal("http_trailing_bytes")
+        expect(reader.phase).to_equal(ArtifactHttpResponsePhaseV1.Failed)
+        match reader.feed([0u8]):
+            case Ok(_): panic("Failed artifact reader resumed")
+            case Err(reason): expect(reason).to_equal("http_trailing_bytes")
+        match reader.finish():
+            case Ok(_): panic("Failed artifact reader emitted a receipt")
+            case Err(reason): expect(reason).to_equal("http_trailing_bytes")
+
+    it "distinguishes truncated headers from short bodies at actual EOF":
+        var header_only = artifact_fixture_reader(3, 3)
+        match header_only.feed(text_to_bytes_linear("HTTP/1.1 200 OK\r\n")):
+            case Ok(body): expect(body.len()).to_equal(0)
+            case Err(reason): panic("Incomplete header feed failed before EOF: " + reason)
+        match header_only.finish():
+            case Ok(_): panic("Truncated header emitted a receipt")
+            case Err(reason): expect(reason).to_equal("http_header_truncated")
+        var short = artifact_fixture_reader(3, 3)
+        match short.feed(text_to_bytes_linear(artifact_fixture_header("3") + "ab")):
+            case Ok(body): expect(body).to_equal([97u8, 98u8])
+            case Err(reason): panic("Short body feed failed before EOF: " + reason)
+        match short.finish():
+            case Ok(_): panic("Short body emitted a receipt")
+            case Err(reason): expect(reason).to_equal("http_body_length_mismatch")
+
+    it "enforces header and chunk ceilings and retains strict legacy framing rules":
+        var reader = artifact_fixture_reader(0, 0)
+        match reader.feed(text_to_bytes_linear("x".repeat(BOUNDED_HTTP_HEADER_LIMIT_V1))):
+            case Ok(_): panic("Oversized unterminated header was accepted")
+            case Err(reason): expect(reason).to_equal("http_header_limit")
+        expect(reader.header.len()).to_equal(BOUNDED_HTTP_HEADER_LIMIT_V1)
+        var chunk_reader = artifact_fixture_reader(0, 0)
+        var oversized: [u8] = []
+        for index in 0..1048577:
+            oversized.push(0u8)
+        match chunk_reader.feed(oversized):
+            case Ok(_): panic("Oversized individual network chunk was accepted")
+            case Err(reason): expect(reason).to_equal("http_artifact_chunk_limit")
+        val header = artifact_fixture_header("3")
+        expect(artifact_header_refused(header.replace("200 OK", "302 Found"), 3, 3, "http_status_refused")).to_be(true)
+        expect(artifact_header_refused(header.replace("Connection: close", "Transfer-Encoding: chunked"), 3, 3, "http_framing_refused")).to_be(true)
+        expect(artifact_header_refused(header.replace("Connection: close", "Content-Encoding: gzip"), 3, 3, "http_framing_refused")).to_be(true)
+        expect(artifact_header_refused(header.replace("Content-Length: 3", "Content-Length: 3\r\ncontent-length: 3"), 3, 3, "http_duplicate_header")).to_be(true)
