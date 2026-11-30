@@ -168,6 +168,10 @@ For PX-06, use both a present zero and a missing record value, then request a pa
 
 The [typed ready group-count receipt](evidence/processing_ready_u32_group_count_cpu_hybrid_2026-11-30.sdn) checks stable groups, exactly-once selectors and separate present-value counts on the native CPU and CUDA Hybrid Host routes. A present empty string counts as present. The first valid ticket still uses the original generation after an output-limit refusal. Strict CUDA rejects the Host-only route before accepting a ticket.
 
+### Tile panel slot qualification
+
+Use a two-slot CPU reference before admitting nested `gpu.pipeline` to authored native lowering. The first trace fixture uses odd M and N and K=5 with step 2. Require retirements 0:0, 1:0, 0:1 with widths 2, 2, 1, correct output for strided inputs and destinations, and bit parity with the scalar implementation. Exercise zero output extent, K zero, invalid or stale generations, and storage capacity refusal. Once the reference passes, connect source lowering with a separate target-scoped schedule and qualify both CUDA and Vulkan device readback. Evidence must distinguish bounded slot reuse from measured physical overlap.
+
 ### Strict GPU optional-U32 pair join
 
 Start device qualification with duplicate-preserving inner joins on CUDA and Vulkan. Use the same typed ready submission, bindings and result consumed by the CPU scope. Keep both optional-key policies and emit pairs ordered by left source ordinal, then right source ordinal. None matches only under `match_missing`, and an absent row's payload has no effect. Record support for each of the six join kinds as its differential tests pass.
@@ -310,6 +314,10 @@ The [Tile source receipt](evidence/configured_tile_source_2026-11-29.sdn) record
 The [profile admission receipt](evidence/native_processing_profile_admission_2026-11-29.sdn) verifies named Vulkan profile normalization and the existing CUDA environment override in a native helper fixture. Ordered source selectors retain the selected overlay, explicit source order and exterior entry before the worker handoff. Full CLI qualification still has to cover named selection through ordinary source admission and device execution.
 
 The [cross-domain dataflow receipt](evidence/dataframe_tile_dataflow_2026-11-29.sdn) verifies the canonical-copy portion of PX-06. One configured owner scans source records, gathers the selected values into a binary16 operand, runs GEMM and scans the completed scores back to original record 30. The same executable passes on CPU, strict CUDA and physical Vulkan. Compatible zero-copy import and compiler-generated cross-domain edges have separate acceptance cases.
+
+Qualify an optional resident Selection-to-Tile plan beside that copy fixture. Start with a U32 range filter over one captured batch and a distinct present binary16 value member. Prepare K=1 with one to 256 output columns and up to 65,536 source rows, subject to the provider's validated arena capacity. Keep the stable scan count and ordinals on the device through the indirect Tile consumer. Preserve the final ordinals, result values and explicit ReLU choice. Empty shapes and incompatible inputs can use the canonical route during preparation. This is a bounded native optimization for a compound request.
+
+Run the same qualified inputs with the extension disabled and enabled across strict CUDA and Vulkan. Include discontiguous selection, zero matches, signed zero, negative values, non-finite values, odd operand packing, ordinal bounds, and explicit missing-value conversion. Record ingress, intermediate and final transfer bytes independently. Require zero intermediate reads and zero repeated operand uploads. Assert one terminal ticket, descriptor and allocation retention through cancellation or unknown completion, no partial publication, and release only after verified retirement. Independent cross-ticket or cross-provider imports remain a later qualification case.
 
 The Tile fixture also qualifies empty output rows and columns as zero-byte NoWork through all three configured profiles. A zero inner dimension still writes a nonempty output with the declared shape, including the expected zero values and the selected execution origin.
 
