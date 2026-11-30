@@ -1,13 +1,14 @@
 """
 ## Purpose and audience
 Purpose: Prove cache publishes are refused before the temp file is written when
-the volume would drop under the free-space reserve, and admitted when the host
-cannot measure (0).
+the volume would drop under the free-space reserve, and refused as well when
+free space cannot be measured (0), unless the reserve is switched off.
 Audience: compiler cache engineers.
 """
 
 use std.spec
-use std.nogc_sync_mut.io.disk_admission.{disk_admission_decide, disk_publish_admitted, disk_admission_reserve_bytes, disk_headroom_from_raw, disk_admission_decide_free, FreeBytes}
+use std.nogc_sync_mut.io.disk_admission.{disk_admission_decide, disk_publish_admitted, disk_admission_reserve_bytes, disk_headroom_from_raw, disk_admission_decide_free, disk_admission_measure_dir, disk_admission_refusals, FreeBytes}
+use std.nogc_sync_mut.io_runtime.{dir_exists}
 
 describe "cache publish disk admission":
     it "admits when the write leaves at least the reserve":
@@ -17,12 +18,40 @@ describe "cache publish disk admission":
         expect(disk_admission_decide(10000, 1001, 9000)).to_equal(false)
         expect(disk_admission_decide(100, 0, 9000)).to_equal(false)
 
-    it "admits when free space cannot be measured":
-        expect(disk_admission_decide(0, 1000000, 9000)).to_equal(true)
+    it "refuses when free space is zero or cannot be measured":
+        expect(disk_admission_decide(0, 1000000, 9000)).to_equal(false)
+        expect(disk_admission_decide(0, 0, 1)).to_equal(false)
+        expect(disk_admission_decide(-1, 1, 9000)).to_equal(false)
+
+    it "admits everything when the reserve is switched off with 0":
+        expect(disk_admission_decide(0, 1000000, 0)).to_equal(true)
+        expect(disk_admission_decide(-1, 1, 0)).to_equal(true)
+        expect(disk_admission_decide(10, 1000000, 0)).to_equal(true)
 
     it "has a positive default reserve and admits a tiny write on this host":
         expect(disk_admission_reserve_bytes() > 0).to_equal(true)
         expect(disk_publish_admitted(".", 1)).to_equal(true)
+
+    it "measures a directory that does not exist yet through its nearest existing ancestor":
+        val missing = "/tmp/disk-admission-spec-missing-7c1e/a/b"
+        expect(dir_exists(missing)).to_equal(false)
+        expect(disk_admission_measure_dir(missing)).to_equal("/tmp")
+        expect(disk_admission_measure_dir("/tmp")).to_equal("/tmp")
+        expect(disk_admission_measure_dir("disk-admission-spec-missing-7c1e/a")).to_equal(".")
+        expect(disk_admission_measure_dir("/disk-admission-spec-missing-7c1e")).to_equal("/")
+        expect(disk_admission_measure_dir("")).to_equal("")
+        expect(disk_publish_admitted(missing, 1)).to_equal(true)
+        expect(dir_exists(missing)).to_equal(false)
+
+    it "walks backslash separators and stops at a drive root instead of the working directory":
+        expect(disk_admission_measure_dir("C:\\disk-admission-spec-missing-7c1e\\a\\b")).to_equal("C:\\")
+        expect(disk_admission_measure_dir("C:/disk-admission-spec-missing-7c1e/a")).to_equal("C:/")
+        expect(disk_admission_measure_dir("/tmp\\disk-admission-spec-missing-7c1e\\a")).to_equal("/tmp")
+
+    it "refuses and counts a publish whose volume cannot be measured":
+        val before = disk_admission_refusals()
+        expect(disk_publish_admitted("", 1)).to_equal(false)
+        expect(disk_admission_refusals()).to_equal(before + 1)
 
 describe "headroom boundary wraps the raw extern into FreeBytes":
     it "wraps a valid positive headroom as a typed FreeBytes":
@@ -36,7 +65,8 @@ describe "headroom boundary wraps the raw extern into FreeBytes":
         expect(disk_headroom_from_raw(-1).is_some()).to_equal(false)
         expect(disk_headroom_from_raw(-22).is_some()).to_equal(false)
 
-    it "decides on the typed value and admits when unmeasured":
-        expect(disk_admission_decide_free(Some(10000 as FreeBytes), 1000, 9000)).to_equal(true)
-        expect(disk_admission_decide_free(Some(10000 as FreeBytes), 1001, 9000)).to_equal(false)
-        expect(disk_admission_decide_free(None, 1000000, 9000)).to_equal(true)
+    it "decides on the typed value and refuses when unmeasured":
+        expect(disk_admission_decide_free(disk_headroom_from_raw(10000), 1000, 9000)).to_equal(true)
+        expect(disk_admission_decide_free(disk_headroom_from_raw(10000), 1001, 9000)).to_equal(false)
+        expect(disk_admission_decide_free(None, 1000000, 9000)).to_equal(false)
+        expect(disk_admission_decide_free(None, 1000000, 0)).to_equal(true)

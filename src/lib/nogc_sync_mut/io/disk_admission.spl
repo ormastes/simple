@@ -9,11 +9,14 @@ by gc/admission.spl but no publish path consulted it).
 
 The runtime reports bytes available to the caller, not the volume size, so
 the reserve is absolute: SIMPLE_CACHE_MIN_FREE_BYTES (default 2 GiB).
-A measurement of 0 means "cannot measure" (unsupported host, bad path) and
-admits, so an unmeasurable host keeps today's behaviour.
+A measurement of 0 is refused: it is what a volume with nothing left for the
+caller reports, and a host or path that cannot be measured is
+indistinguishable from it. A directory that does not exist yet is measured
+through its nearest existing ancestor. SIMPLE_CACHE_MIN_FREE_BYTES=0 switches
+the reserve off for a host that cannot measure.
 """
 
-use std.nogc_sync_mut.io_runtime.{env_get_opt}
+use std.nogc_sync_mut.io_runtime.{env_get_opt, dir_exists}
 
 extern fn rt_host_disk_headroom_bytes_v1(path: text) -> i64
 
@@ -44,11 +47,11 @@ pub fn disk_headroom_from_raw(raw: i64) -> FreeBytes?:
 fn disk_admission_decide_present(free: FreeBytes, write_bytes: i64, reserve: i64) -> bool:
     disk_admission_decide(free.value, write_bytes, reserve)
 
-# Typed decision: unmeasured (None) admits.
+# Typed decision: unmeasured (None) is refused unless the reserve is off.
 pub fn disk_admission_decide_free(free: FreeBytes?, write_bytes: i64, reserve: i64) -> bool:
     match free:
         case Some(f): disk_admission_decide_present(f, write_bytes, reserve)
-        case None: true
+        case None: reserve <= 0
 
 val DISK_ADMISSION_DEFAULT_RESERVE_BYTES: i64 = 2 * 1024 * 1024 * 1024
 
@@ -65,28 +68,64 @@ pub fn disk_admission_reserve_bytes() -> i64:
             DISK_ADMISSION_DEFAULT_RESERVE_BYTES
     _disk_admission_reserve_memo
 
-# Pure decision, separated for specs.
+# Pure decision, separated for specs. A reserve of 0 is the opt-out and admits
+# without a measurement; otherwise 0 or a negative reading is refused.
 pub fn disk_admission_decide(available: i64, write_bytes: i64, reserve: i64) -> bool:
-    if available <= 0:
+    if reserve <= 0:
         return true
+    if available <= 0:
+        return false
     available - write_bytes >= reserve
 
+# The directory to measure for `dir`: `dir` itself when it exists, else its
+# nearest existing ancestor ("." for a relative path with none, "" for "").
+# statvfs fails on a missing path, and a cache directory is often created
+# only after admission. Both `/` and `\\` separate components, and the walk
+# stops at a root (`/`, `C:/`, `C:\\`): a missing drive must not be measured
+# as the working directory's volume.
+pub fn disk_admission_measure_dir(dir: text) -> text:
+    var probe = dir
+    var steps = 0
+    while probe != "" and steps < 256 and not dir_exists(probe):
+        val fwd = probe.rfind("/")
+        val back = probe.rfind("\\")
+        val cut = if back > fwd: back else: fwd
+        var parent = "."
+        if cut == 0:
+            parent = probe.substring(0, 1)
+        elif cut > 0:
+            parent = probe.substring(0, cut)
+            if parent.ends_with(":"):
+                parent = probe.substring(0, cut + 1)
+        if parent == probe:
+            return probe
+        probe = parent
+        steps = steps + 1
+    probe
+
 pub fn disk_publish_admitted(dir: text, write_bytes: i64) -> bool:
-    val raw = rt_host_disk_headroom_bytes_v1(dir)
+    val reserve = disk_admission_reserve_bytes()
+    if reserve <= 0:
+        return true
+    val measured_dir = disk_admission_measure_dir(dir)
+    val raw = rt_host_disk_headroom_bytes_v1(measured_dir)
     val free = disk_headroom_from_raw(raw)
-    val admitted = disk_admission_decide_free(free, write_bytes, disk_admission_reserve_bytes())
+    val admitted = disk_admission_decide_free(free, write_bytes, reserve)
     if not admitted:
         if _disk_admission_refusals == 0:
-            # Refusal implies free is Some (None admits). A plain local keeps
-            # the interpolation a real expression; an inline lambda here was
-            # mis-escaped into a form-feed byte and printed as literal text.
+            # A plain local keeps the interpolation a real expression; an
+            # inline lambda here was mis-escaped into a form-feed byte and
+            # printed as literal text.
             var free_shown: i64 = 0
             match free:
                 case Some(f):
                     val free_bytes: FreeBytes = f
                     free_shown = free_bytes.value()
                 case None: free_shown = 0
-            print "[cache-admission] publish refused: {free_shown} bytes free under {dir}, reserve {disk_admission_reserve_bytes()} (SIMPLE_CACHE_MIN_FREE_BYTES); cache writes are skipped, the build continues uncached"
+            if free_shown > 0:
+                print "[cache-admission] publish refused: {free_shown} bytes free under {dir}, reserve {reserve} (SIMPLE_CACHE_MIN_FREE_BYTES); cache writes are skipped, the build continues uncached"
+            else:
+                print "[cache-admission] publish refused: no free space measured under {dir} (full volume, or this host cannot measure it), reserve {reserve}; cache writes are skipped, the build continues uncached. SIMPLE_CACHE_MIN_FREE_BYTES=0 switches the reserve off"
         _disk_admission_refusals = _disk_admission_refusals + 1
     admitted
 

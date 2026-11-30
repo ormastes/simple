@@ -1,7 +1,7 @@
 # Disk headroom extern returns 0 under `simple test`; the free-space reserve fails open
 
 - **Date:** 2026-11-30
-- **Status:** open (follow-up 1 fixed in the seed source; follow-up 2, the fail-closed reserve, waits for a deployed seed built with that fix)
+- **Status:** fixed (seed adapter + fail-closed reserve); the reserve needs a seed built with the adapter fix, see Resolution
 - **Area:** `src/lib/nogc_sync_mut/io/disk_admission.spl`, `rt_host_disk_headroom_bytes_v1` (seed: `src/compiler_rust/compiler/src/interpreter_extern/host_capacity.rs`)
 - **Found while:** fixing `native_build_relaunch_reuses_no_frontend_or_hir_cache_2026-11-30.md` (PR #12931)
 
@@ -70,10 +70,10 @@ semantic error of five examples on the unmodified file
 (`cannot cast i64 to FreeBytes`, in "decides on the typed value and admits
 when unmeasured").
 
-## Root cause of the 0 (2026-11-30)
+## Resolution (2026-11-30)
 
-`simple test` runs the interpreter, and the interpreter resolves
-`rt_host_disk_headroom_bytes_v1` through `EXTERN_DISPATCH`
+**Root cause.** `simple test` runs the interpreter, and the interpreter
+resolves `rt_host_disk_headroom_bytes_v1` through `EXTERN_DISPATCH`
 (`interpreter_extern/mod.rs`) to `host_capacity::disk_headroom`. Its platform
 half, `host_capacity_platform.rs`, only measured on Windows; every other
 host got a stub that returned 0. `simple run` JIT-links the runtime symbol
@@ -81,10 +81,34 @@ host got a stub that returned 0. `simple run` JIT-links the runtime symbol
 the two commands disagreed. Two Rust tests pinned the stub's 0 on
 non-Windows hosts.
 
-The Unix adapter now makes the same `statvfs` measurement as the runtime
-twin. The memory and commit headroom stubs are unchanged.
+**Fix.** The Unix adapter now makes the same `statvfs` measurement as the
+runtime twin. The memory and commit headroom stubs are unchanged.
 
-The reserve itself still admits on 0. It cannot degrade gracefully on an
-older seed, because the stub's 0 is indistinguishable from a full volume,
-so it changes only after `bin/simple` resolves to a seed built with the
-adapter fix.
+**Reserve.** `disk_admission.spl` refuses on `available <= 0` and on an
+unmeasured volume, measures a missing directory through its nearest
+existing ancestor (`disk_admission_measure_dir`), prints one message, and
+admits everything when `SIMPLE_CACHE_MIN_FREE_BYTES=0`.
+
+**Ordering constraint.** `src/lib` is read as source, the adapter is
+compiled into the seed. On a seed built before the adapter fix the new
+reserve refuses every cache publish under `simple test`
+(`cache_dir_evict_spec.spl`, "stores and reloads an exact cache payload",
+fails there). Rebuild or redeploy the seed with the adapter fix before
+running the cache specs.
+
+A host whose runtime cannot measure (neither Unix nor Windows) now runs
+uncached unless `SIMPLE_CACHE_MIN_FREE_BYTES=0` is set. The ancestor walk
+splits on `/` and `\`, and stops at a drive root.
+
+Evidence (Rust seed interpreter, diagnostic; Linux x86_64):
+
+| Spec | seed without adapter fix | seed with adapter fix |
+|---|---|---|
+| `disk_admission_spec.spl` | 8 of 10 (both host-measuring examples fail) | 10 of 10 |
+| `cache_dir_evict_spec.spl` | 16 of 17 | 17 of 17 |
+| `cache_relaunch_eviction_reuse_spec.spl` | not run | 5 of 5 |
+| `hir_cache_parser_classification_spec.spl` | not run | 2 of 2 |
+
+The `cannot cast i64 to FreeBytes` error in `disk_admission_spec.spl` was
+the spec's own `10000 as FreeBytes`; it now builds the value through
+`disk_headroom_from_raw`.

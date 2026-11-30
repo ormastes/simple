@@ -2581,7 +2581,7 @@ pub extern "C" fn rt_file_write_bytes_array(path: RuntimeValue, data: RuntimeVal
 
 /// Bytes available to the caller on the volume holding `path` (Simple text).
 /// Rust twin of runtime_disk_headroom.c `rt_host_disk_headroom_bytes_v1`; 0 when
-/// unknown (callers treat 0 as "cannot measure", never as "disk full").
+/// unknown (indistinguishable from a full volume; disk_admission.spl refuses both).
 #[no_mangle]
 pub extern "C" fn rt_host_disk_headroom_bytes_v1(path: RuntimeValue) -> i64 {
     let path_ptr = rt_string_data(path);
