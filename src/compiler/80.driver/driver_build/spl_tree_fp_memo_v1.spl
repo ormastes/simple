@@ -16,7 +16,7 @@
 #   - the path matches and the descriptor snapshot (device, inode, size,
 #     mtime_ns, ctime_ns) is byte-identical;
 #   - both mtime and ctime are older than the memo's reference time minus
-#     SPL_FP_MEMO_RACY_MARGIN_NS. The reference is taken BEFORE the walk that
+#     spl_fp_memo_racy_margin_ns_v1(). The reference is taken BEFORE the walk that
 #     wrote the memo, so a file written in the same timestamp tick as its hash
 #     read is never trusted. ctime cannot be set from userspace, so an
 #     mtime-preserving rewrite (touch -r, cp -p, rsync -t) still misses.
@@ -33,11 +33,8 @@ use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write, file_rename, f
     dir_create_all, getpid, file_hash_sha256_or_empty}
 
 val SPL_FP_MEMO_SCHEMA_V1 = "simple-spl-tree-fp-memo-v1"
-val SPL_FP_MEMO_RACY_MARGIN_NS: i64 = 2000000000
-val SPL_FP_MEMO_HEADER_LINES_V1: i64 = 4
-# How far the memo cursor may skip forward to re-align after files were
-# deleted; an insertion needs no skip (the new path simply misses).
-val SPL_FP_MEMO_RESYNC_WINDOW_V1: i64 = 64
+# Numeric limits are function-local literals, not module constants.
+
 
 struct SplFpStatV1:
     key: text
@@ -92,12 +89,20 @@ fn _spl_fp_decimal_v1(digits: text) -> i64:
         return -1
     parsed!
 
-fn spl_fp_memo_render_v1(root: text, ref_ns: i64, entries: [SplFpMemoEntryV1]) -> text:
-    var rows: [text] = []
-    for e in entries:
-        rows = rows.push("{e.path}\t{e.key}\t{e.mtime_ns}\t{e.ctime_ns}\t{e.digest}")
+fn spl_fp_memo_racy_margin_ns_v1() -> i64:
+    2000000000
+
+# How far the memo cursor may skip forward to re-align after files were
+# deleted; an insertion needs no skip (the new path simply misses).
+fn _spl_fp_resync_window_v1() -> i64:
+    64
+
+fn spl_fp_memo_row_v1(path: text, stat: SplFpStatV1, digest: text) -> text:
+    "{path}\t{stat.key}\t{stat.mtime_ns}\t{stat.ctime_ns}\t{digest}"
+
+fn spl_fp_memo_render_v1(root: text, ref_ns: i64, rows: [text]) -> text:
     val body = rows.join("\n")
-    "{SPL_FP_MEMO_SCHEMA_V1}\nroot={root}\nref_ns={ref_ns}\ncount={entries.len()}\n{body}"
+    "{SPL_FP_MEMO_SCHEMA_V1}\nroot={root}\nref_ns={ref_ns}\ncount={rows.len()}\n{body}"
 
 fn _spl_fp_header_value_v1(line: text, key: text) -> text?:
     val prefix = key + "="
@@ -109,7 +114,7 @@ fn _spl_fp_header_value_v1(line: text, key: text) -> text?:
 # the caller then hashes every file.
 fn spl_fp_memo_parse_v1(content: text, root: text) -> SplFpMemoV1?:
     val lines = content.split("\n")
-    if lines.len() < SPL_FP_MEMO_HEADER_LINES_V1 or lines[0] != SPL_FP_MEMO_SCHEMA_V1:
+    if lines.len() < 4 or lines[0] != SPL_FP_MEMO_SCHEMA_V1:
         return None
     val root_value = _spl_fp_header_value_v1(lines[1], "root")
     val ref_value = _spl_fp_header_value_v1(lines[2], "ref_ns")
@@ -122,7 +127,7 @@ fn spl_fp_memo_parse_v1(content: text, root: text) -> SplFpMemoV1?:
     val count = _spl_fp_decimal_v1(count_value.unwrap())
     if ref_ns <= 0 or count < 0:
         return None
-    val body_lines = lines.slice(SPL_FP_MEMO_HEADER_LINES_V1)
+    val body_lines = lines.slice(4)
     if count == 0:
         if body_lines.len() != 1 or body_lines[0] != "":
             return None
@@ -146,52 +151,65 @@ fn spl_fp_memo_seal_path_v1(root: text) -> text:
     spl_fp_memo_path_v1(root) + ".sha256"
 
 # Load a memo only when its sidecar seal (sha256 of the memo file, written
-# after it) matches; a missing, stale or torn seal means no memo.
-fn spl_fp_memo_load_v1(root: text) -> SplFpMemoV1?:
+# after it) matches. Err carries the reason: a missing, stale or torn seal,
+# an unreadable file or a malformed memo all mean no memo.
+fn spl_fp_memo_load_v1(root: text) -> Result<SplFpMemoV1, text>:
     val path = spl_fp_memo_path_v1(root)
     val seal = file_read_nullable(spl_fp_memo_seal_path_v1(root))
     if seal.is_none():
-        return None
+        return Err("no-seal")
     val digest = file_hash_sha256_or_empty(path)
-    if digest == "" or digest != seal.unwrap():
-        return None
+    if digest == "":
+        return Err("no-memo")
+    if digest != seal.unwrap():
+        return Err("seal-mismatch")
     val content = file_read_nullable(path)
     if content.is_none():
-        return None
-    spl_fp_memo_parse_v1(content.unwrap(), root)
+        return Err("unreadable")
+    val parsed = spl_fp_memo_parse_v1(content.unwrap(), root)
+    if parsed.is_none():
+        return Err("malformed")
+    Ok(parsed.unwrap())
 
-# Is this memo entry still trustworthy for `stat`? Identity and timestamps
-# must match exactly, and the entry must not be racy against the reference
-# time of the walk that recorded it.
-fn spl_fp_memo_entry_trusted_v1(entry: SplFpMemoEntryV1, stat: SplFpStatV1, ref_ns: i64) -> bool:
+# Why this memo entry cannot be trusted for `stat`, or "" when it can.
+# Identity and timestamps must match exactly, and the entry must not be racy
+# against the reference time of the walk that recorded it.
+fn spl_fp_memo_distrust_v1(entry: SplFpMemoEntryV1, stat: SplFpStatV1, ref_ns: i64) -> text:
     if entry.key != stat.key:
-        return false
-    val horizon = ref_ns - SPL_FP_MEMO_RACY_MARGIN_NS
-    entry.mtime_ns < horizon and entry.ctime_ns < horizon
+        return "stat-changed"
+    val horizon = ref_ns - spl_fp_memo_racy_margin_ns_v1()
+    if entry.mtime_ns >= horizon:
+        return "racy-mtime"
+    if entry.ctime_ns >= horizon:
+        return "racy-ctime"
+    ""
+
+fn spl_fp_memo_entry_trusted_v1(entry: SplFpMemoEntryV1, stat: SplFpStatV1, ref_ns: i64) -> bool:
+    spl_fp_memo_distrust_v1(entry, stat, ref_ns) == ""
 
 # Look `path` up at or after `cursor` (memo entries are in walk order).
 # Returns the index of the matching path, or -1 when it is not within the
 # resync window.
 fn spl_fp_memo_find_v1(entries: [SplFpMemoEntryV1], cursor: i64, path: text) -> i64:
     var i = cursor
-    val limit = cursor + SPL_FP_MEMO_RESYNC_WINDOW_V1
+    val limit = cursor + _spl_fp_resync_window_v1()
     while i < entries.len() and i < limit:
         if entries[i].path == path:
             return i
         i = i + 1
     -1
 
-# Persist `entries` for the next walk: memo first, then its seal, each via a
+# Persist memo `rows` for the next walk: memo first, then its seal, each via a
 # pid-unique temp file + rename. A reader between the two renames sees a
 # seal mismatch and hashes everything. Best effort: any failure only means
 # the next build hashes more files.
-fn spl_fp_memo_store_v1(root: text, ref_ns: i64, entries: [SplFpMemoEntryV1]):
+fn spl_fp_memo_store_v1(root: text, ref_ns: i64, rows: [text]):
     val path = spl_fp_memo_path_v1(root)
     val seal_path = spl_fp_memo_seal_path_v1(root)
     dir_create_all("build/.spl_tree_fp_memo")
     val tmp = "{path}.{getpid()}.tmp"
     val seal_tmp = "{seal_path}.{getpid()}.tmp"
-    if not file_write(tmp, spl_fp_memo_render_v1(root, ref_ns, entries)):
+    if not file_write(tmp, spl_fp_memo_render_v1(root, ref_ns, rows)):
         file_delete(tmp)
         return
     val digest = file_hash_sha256_or_empty(tmp)
@@ -206,7 +224,7 @@ fn spl_fp_memo_store_v1(root: text, ref_ns: i64, entries: [SplFpMemoEntryV1]):
     if not file_rename(seal_tmp, seal_path):
         file_delete(seal_tmp)
 
-export SplFpStatV1, SplFpMemoEntryV1, SplFpMemoV1, SPL_FP_MEMO_RACY_MARGIN_NS
+export SplFpStatV1, SplFpMemoEntryV1, SplFpMemoV1, spl_fp_memo_racy_margin_ns_v1
 export spl_fp_stat_new_v1, spl_fp_stat_file_v1, spl_fp_memo_path_v1, spl_fp_memo_seal_path_v1
-export spl_fp_memo_render_v1, spl_fp_memo_parse_v1, spl_fp_memo_load_v1
-export spl_fp_memo_entry_trusted_v1, spl_fp_memo_find_v1, spl_fp_memo_store_v1
+export spl_fp_memo_row_v1, spl_fp_memo_render_v1, spl_fp_memo_parse_v1, spl_fp_memo_load_v1
+export spl_fp_memo_distrust_v1, spl_fp_memo_entry_trusted_v1, spl_fp_memo_find_v1, spl_fp_memo_store_v1

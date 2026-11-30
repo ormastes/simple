@@ -41,8 +41,9 @@ use compiler.driver.cache.macro_rr_invalidation_v1.{macro_rr_changed_subjects_fo
     macro_rr_affected_sources_of_path_v1, macro_rr_current_input_root_v1}
 use compiler.common.cache.reverse_reference_key.{ReverseReferenceKeyV1}
 use std.common.crypto.sha256.{sha256_text}
-use compiler.driver.driver_build.spl_tree_fp_memo_v1.{SplFpMemoEntryV1, spl_fp_stat_file_v1,
-    spl_fp_memo_load_v1, spl_fp_memo_find_v1, spl_fp_memo_entry_trusted_v1, spl_fp_memo_store_v1}
+use compiler.driver.driver_build.spl_tree_fp_memo_v1.{SplFpMemoEntryV1, spl_fp_stat_file_v1, spl_fp_memo_row_v1,
+    spl_fp_memo_load_v1, spl_fp_memo_find_v1, spl_fp_memo_distrust_v1, spl_fp_memo_store_v1,
+    spl_fp_memo_racy_margin_ns_v1}
 use std.common.text_bytes.{text_to_bytes}
 use compiler.common.cache.canonical_identity.{canonical_identity_text_lt}
 use std.common.binary_inspect.{byte_to_hex}
@@ -81,6 +82,7 @@ extern fn rt_file_hash_sha256(path: text) -> text?
 extern fn rt_cli_get_args() -> [text]
 extern fn rt_time_now_unix_micros() -> i64
 extern fn rt_getpid() -> i64
+extern fn rt_process_rss_kib() -> i64
 extern fn rt_dir_exists(path: text) -> bool
 extern fn rt_file_delete(path: text) -> bool
 
@@ -201,14 +203,32 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
     # entry from another unreadable tree (stale reuse). Only content-derivable
     # fallbacks are deterministic.
     val use_memo = process_runtime_is_aot_native_v1()
+    var trace = false
+    if use_memo:
+        trace = (sosix_env_get_nullable("SIMPLE_SPL_FP_MEMO_TRACE") ?? "") == "1"
+    var rss_start: i64 = 0
+    if trace:
+        rss_start = rt_process_rss_kib()
     # Reference time for the racy rule: taken before any file is read.
     val ref_ns = rt_time_now_unix_micros() * 1000
-    val memo = if use_memo: spl_fp_memo_load_v1(root) else: None
-    val memo_ref_ns = if memo.is_some(): memo.unwrap().ref_ns else: 0
-    val memo_entries: [SplFpMemoEntryV1] = if memo.is_some(): memo.unwrap().entries else: []
-    var memo_out: [SplFpMemoEntryV1] = []
+    var memo_loaded = false
+    var memo_ref_ns: i64 = 0
+    var memo_entries: [SplFpMemoEntryV1] = []
+    var load_note = "disabled"
+    if use_memo:
+        val loaded = spl_fp_memo_load_v1(root)
+        if loaded.is_ok():
+            val memo = loaded.unwrap()
+            memo_loaded = true
+            memo_ref_ns = memo.ref_ns
+            memo_entries = memo.entries
+            load_note = "ok"
+        else:
+            load_note = loaded.unwrap_err()
     var cursor = 0
     var rehashed = 0
+    var stat_failed = 0
+    var misses_traced = 0
     var lines: [text] = []
     var dirs: [text] = [root]
     var i = 0
@@ -216,7 +236,7 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
         val dir = dirs[i]
         i = i + 1
         val listed = dir_list_optional(dir)
-        if listed.is_none():
+        if listed == nil:
             return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
         val entries = incremental_sorted_text(listed.unwrap())
         for entry in entries:
@@ -224,28 +244,50 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
             if rt_dir_exists(full):
                 dirs = dirs.push(full)
             elif entry.ends_with(".spl"):
-                val st = if use_memo: spl_fp_stat_file_v1(full) else: None
                 var digest = ""
-                if st.is_some() and memo_entries.len() > 0:
-                    val idx = spl_fp_memo_find_v1(memo_entries, cursor, full)
-                    if idx >= 0:
-                        cursor = idx + 1
-                        if spl_fp_memo_entry_trusted_v1(memo_entries[idx], st.unwrap(), memo_ref_ns):
-                            digest = memo_entries[idx].digest
+                if use_memo:
+                    val st = spl_fp_stat_file_v1(full)
+                    if st.is_none():
+                        stat_failed = stat_failed + 1
+                    elif memo_entries.len() > 0:
+                        val idx = spl_fp_memo_find_v1(memo_entries, cursor, full)
+                        var why = "not-found"
+                        if idx >= 0:
+                            cursor = idx + 1
+                            why = spl_fp_memo_distrust_v1(memo_entries[idx], st.unwrap(), memo_ref_ns)
+                            if why == "":
+                                digest = memo_entries[idx].digest
+                        if why != "" and trace and misses_traced < 3:
+                            misses_traced = misses_traced + 1
+                            eprint("[spl-fp-memo] miss root={root} path={full} why={why} cursor={cursor} idx={idx}")
                 if digest == "":
                     val file_digest = rt_file_hash_sha256(full)
-                    if file_digest.is_none():
+                    if file_digest == nil:
                         # An unreadable source cannot be fingerprinted: never fresh.
                         return "unfingerprintable-{rt_getpid()}-{rt_time_now_unix_micros()}"
                     digest = file_digest.unwrap()
                     rehashed = rehashed + 1
-                if st.is_some():
-                    val s = st.unwrap()
-                    memo_out = memo_out.push(SplFpMemoEntryV1(path: full, key: s.key,
-                        mtime_ns: s.mtime_ns, ctime_ns: s.ctime_ns, digest: digest))
                 lines = lines.push("{full}|{rt_file_size(full)}|{digest}")
-    if use_memo and (memo.is_none() or rehashed > 0 or memo_out.len() != memo_entries.len()):
-        spl_fp_memo_store_v1(root, ref_ns, memo_out)
+    # Rewrite the memo only when it changed. Rows are rebuilt in a second pass
+    # from `lines` (no per-file memo array held during the walk). A file edited
+    # between its hash and this re-stat gets a ctime >= ref_ns, so the racy rule
+    # keeps the next walk from trusting the (older) digest recorded here.
+    val stored = use_memo and (not memo_loaded or rehashed > 0 or stat_failed > 0 or
+        lines.len() != memo_entries.len())
+    if stored:
+        var rows: [text] = []
+        for line in lines:
+            val head_len = line.byte_len() - 65
+            val head = line.substring(0, head_len)
+            val bar = head.last_index_of("|")
+            if bar > 0:
+                val path = head.substring(0, bar)
+                val st = spl_fp_stat_file_v1(path)
+                if st.is_some():
+                    rows = rows.push(spl_fp_memo_row_v1(path, st.unwrap(), line.substring(head_len + 1)))
+        spl_fp_memo_store_v1(root, ref_ns, rows)
+    if trace:
+        eprint("[spl-fp-memo] root={root} load={load_note} entries={memo_entries.len()} files={lines.len()} rehashed={rehashed} stat_failed={stat_failed} stored={stored} margin_ns={spl_fp_memo_racy_margin_ns_v1()} rss_kib={rss_start}->{rt_process_rss_kib()}")
     # Content-derived fallback (no pid/time): the digest-via-temp-file path below
     # wins when it works; otherwise hash the same manifest text directly.
     val joined = lines.join("\n")
@@ -255,7 +297,7 @@ pub fn native_build_spl_tree_fingerprint(root: text) -> text:
     if rt_file_write_text(tmp, joined):
         val digest = rt_file_hash_sha256(tmp)
         rt_file_delete(tmp)
-        if digest.is_some() and digest.unwrap().len() == 64:
+        if digest != nil and digest.unwrap().len() == 64:
             fp = "sha256:{digest.unwrap()}n{lines.len()}"
     if fp == "":
         fp = "sha256-text:{sha256_text(joined)}n{lines.len()}"
