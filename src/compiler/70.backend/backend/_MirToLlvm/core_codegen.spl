@@ -17,7 +17,7 @@ use compiler.mir.mir_instructions.{MirModule, MirFunction, MirBlock, MirInst,
 use compiler.hir.hir_types.{SymbolId}
 use compiler.common.diagnostics.span.{Span}
 use compiler.common.dependency.visibility.{Visibility}
-use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name}
+use compiler.common.module_path_naming.{module_logical_name_from_path, module_canonical_fold_name, module_canonical_lexical_path}
 use compiler.mir.mir_lowering.{bootstrap_mir_function_count, bootstrap_mir_function_at, bootstrap_mir_function_name_at,
     bootstrap_mir_function_module_at, bootstrap_mir_function_return_type_tag_at,
     bootstrap_mir_function_return_unsigned_at, bootstrap_mir_function_param_count_at,
@@ -176,6 +176,8 @@ fn debug_info_split_path(path: text) -> (text, text):
 
 @unsafe(reason: "raw nullable environment-read ABI", capabilities: [ffi])
 extern fn rt_env_get(key: text) -> text?
+@unsafe(reason: "raw path canonicalization ABI", capabilities: [ffi])
+extern fn rt_path_absolute(path: text) -> text?
 @unsafe(reason: "raw tagged-value discriminant ABI", capabilities: [ffi])
 extern fn rt_enum_discriminant(value: MirInstKind) -> i64
 @unsafe(reason: "raw tagged-value payload ABI", capabilities: [ffi])
@@ -191,6 +193,12 @@ extern fn rt_value_as_int(value: i64) -> i64
 fn _sffi_env_get(key: text) -> text?:
     unsafe(capabilities: [ffi]):
         rt_env_get(key)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_path_absolute", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+@always_inline
+fn _sffi_path_absolute(path: text) -> text?:
+    unsafe(capabilities: [ffi]):
+        rt_path_absolute(path)
 
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _sffi_enum_discriminant", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @always_inline
@@ -458,7 +466,29 @@ fn llvm_module_name_from_entry_path(path: text) -> text:
     # module_path_naming.spl for history (this used to be one of four
     # hand-duplicated copies; a 70a29867bc2 drift between copies broke the
     # whole native-smoke-matrix 0/19).
-    module_logical_name_from_path(path)
+    module_logical_name_from_path(module_canonical_lexical_path(path))
+
+fn llvm_module_name_matches_entry(module_name: text, entry_name: text) -> bool:
+    if module_name == entry_name:
+        return true
+    module_name == module_canonical_fold_name(entry_name) or module_canonical_fold_name(module_name) == entry_name
+
+fn llvm_paths_match_physical_entry(span_path: text, entry_path: text) -> bool:
+    if span_path == "" or entry_path == "":
+        return false
+    val canon_span = module_canonical_lexical_path(span_path)
+    val canon_entry = module_canonical_lexical_path(entry_path)
+    if canon_span == canon_entry:
+        return true
+    if not canon_entry.starts_with("/") and canon_span.ends_with("/" + canon_entry):
+        return true
+    if not canon_span.starts_with("/") and canon_entry.ends_with("/" + canon_span):
+        return true
+    val abs_span = _sffi_path_absolute(canon_span) ?? ""
+    val abs_entry = _sffi_path_absolute(canon_entry) ?? ""
+    if abs_span != "" and abs_entry != "":
+        return module_canonical_lexical_path(abs_span) == module_canonical_lexical_path(abs_entry)
+    false
 
 fn llvm_module_is_native_entry(module_name: text) -> bool:
     val native_entry = _sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
@@ -469,10 +499,28 @@ fn llvm_module_is_native_entry(module_name: text) -> bool:
     # `dot.1/hello.spl` and `dot.2/hello.spl` the same entry: the driver keeps
     # external dotted names unfolded (_driver_physical_module_identity), so the
     # neighbour must not match.
-    val entry_name = llvm_module_name_from_entry_path(native_entry)
-    if module_name == entry_name:
+    val lex_entry = module_canonical_lexical_path(native_entry)
+    val entry_name = llvm_module_name_from_entry_path(lex_entry)
+    if llvm_module_name_matches_entry(module_name, entry_name):
         return true
-    module_name == module_canonical_fold_name(entry_name) or module_canonical_fold_name(module_name) == entry_name
+    val abs_entry = _sffi_path_absolute(lex_entry) ?? ""
+    if abs_entry != "":
+        val abs_entry_name = llvm_module_name_from_entry_path(abs_entry)
+        if llvm_module_name_matches_entry(module_name, abs_entry_name):
+            return true
+    false
+
+fn llvm_module_is_native_entry_for_module(module: MirModule) -> bool:
+    if llvm_module_is_native_entry(module.name):
+        return true
+    val native_entry = _sffi_env_get("SIMPLE_NATIVE_BUILD_ENTRY") ?? ""
+    if native_entry == "":
+        return true
+    for fn_ in mir_module_functions_sorted(module):
+        if fn_.name == "main" and fn_.span.file != "":
+            if llvm_paths_match_physical_entry(fn_.span.file, native_entry):
+                return true
+    false
 
 # XRay function attributes (design A.5, LLVM stage 1). xray_mode 2 ->
 # `xray-always`: LLVM's XRayInstrumentation pass then emits the entry sled,
@@ -507,7 +555,7 @@ impl MirTextCodegen for MirToLlvm:
 
     me translate_module(module: MirModule) -> text:
         self.translate_module_with_entry_policy(
-            module, llvm_module_is_native_entry(module.name), true)
+            module, llvm_module_is_native_entry_for_module(module), true)
 
     me translate_module_with_entry(module: MirModule, is_entry_module: bool) -> text:
         self.translate_module_with_entry_policy(module, is_entry_module, false)
