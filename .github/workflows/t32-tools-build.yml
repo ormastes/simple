@@ -43,12 +43,52 @@ on:
       - '.github/workflows/t32-tools-build.yml'
   workflow_dispatch:
     inputs:
+      gdb_provider_only:
+        description: Freeze signed native UCRT GDB 18.1 dependencies and private MI2 evidence only
+        default: false
+        type: boolean
       producer_ref:
         description: Branch whose compatible Phase Ladder handoffs may be reused
         default: release/1.0.0
         type: string
+      producer_sha256:
+        description: Approved producer binary SHA256 (required for native_gnu_only)
+        default: ""
+        type: string
+      producer_run:
+        description: Optional approved producer run ID; requires all artifact pins
+        default: ""
+        type: string
+      producer_artifact_id:
+        description: Approved immutable artifact ID for producer_run
+        default: ""
+        type: string
+      producer_artifact_name:
+        description: Exact approved artifact name for producer_run
+        default: ""
+        type: string
+      producer_source:
+        description: Approved full source SHA for producer_run
+        default: ""
+        type: string
+      producer_phase:
+        description: Approved producer phase (3 or 4) for producer_run
+        default: ""
+        type: string
+      producer_workflow:
+        description: Exact approved producer workflow path
+        default: .github/workflows/phase-ladder.yml
+        type: string
       cross_only:
         description: Build only MinGW tools with the qualified MSVC-hosted producer
+        default: false
+        type: boolean
+      native_gnu_only:
+        description: Build only Windows GNU tools with the qualified GNU-hosted producer
+        default: false
+        type: boolean
+      native_msvc_only:
+        description: Build only native Windows MSVC tools with an explicitly pinned qualified MSVC P3+ producer
         default: false
         type: boolean
       codec_probe_only:
@@ -79,19 +119,100 @@ on:
         description: Select one tool for a focused repair attempt, or the full inventory
         default: all
         type: choice
-        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server, simple_test_runner, simple_build_runner, serial_mcp, sj]
+        options: [all, cmm_lsp, t32_mcp, t32_lsp_mcp, t32_cli, simple_mcp_server, simple_lsp_mcp_server, simple_test_runner, simple_build_runner, serial_mcp, sj, t32_mcp_server, mcpgdb]
+      missing_inventory_only:
+        description: Build only the distinct readiness wrapper and/or six-entry MCPGDB bundle with explicit dependency pins
+        default: false
+        type: boolean
+      gdb_provider_run:
+        description: Successful private GDB provider run ID (required for mcpgdb)
+        default: ""
+        type: string
+      gdb_provider_artifact_id:
+        description: Exact immutable private GDB provider artifact ID
+        default: ""
+        type: string
+      gdb_provider_artifact_name:
+        description: Exact private GDB provider artifact name
+        default: ""
+        type: string
+      gdb_provider_source:
+        description: Full private GDB provider source SHA
+        default: ""
+        type: string
+      gdb_provider_manifest_sha256:
+        description: Exact qualified provider.sdn SHA256
+        default: ""
+        type: string
+      gdb_provider_tree_sha256:
+        description: Exact qualified full private provider tree SHA256
+        default: ""
+        type: string
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.coff_probe_only || false }}-${{ inputs.capture_native_crash || false }}
+  group: ${{ inputs.gdb_provider_only || false }}-${{ github.workflow }}-${{ github.ref }}-${{ inputs.tool || 'all' }}-${{ inputs.cross_only || false }}-${{ inputs.native_gnu_only || false }}-${{ inputs.native_msvc_only || false }}-${{ inputs.codec_probe_only || false }}-${{ inputs.backfill_probe_only || false }}-${{ inputs.ledger_probe_only || false }}-${{ inputs.cache_admission_probe_only || false }}-${{ inputs.capture_native_crash || false }}-${{ inputs.missing_inventory_only || false }}-${{ inputs.coff_probe_only || false }}
   cancel-in-progress: true
 
 jobs:
+  gdb-provider:
+    if: inputs.gdb_provider_only && !inputs.missing_inventory_only && !inputs.native_msvc_only && !inputs.coff_probe_only
+    name: Signed Windows GNU GDB provider (unadmitted)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install canonical pinned LLVM-MinGW inspection tools
+        shell: bash
+        env:
+          SIMPLE_TOOLCHAINS_ROOT: ${{ github.workspace }}/.toolchains
+        run: |
+          mkdir -p build/phase4-gdb-provider
+          printf 'schema: phase4-gdb-provider-attempt-v1\nsource: %s\nrun: %s\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > build/phase4-gdb-provider/attempt.sdn
+          export SIMPLE_TOOLCHAINS_ROOT="$(cygpath -u "$SIMPLE_TOOLCHAINS_ROOT")"
+          sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw > build/phase4-gdb-provider/llvm-install.log 2>&1 || { tail -n 20 build/phase4-gdb-provider/llvm-install.log; exit 1; }
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-gdb
+      - name: Retain and verify exact signed package dependency payloads
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          mkdir -p build/phase4-gdb-provider/packages
+          cache="$(pwd)/build/phase4-gdb-provider/packages"
+          # Reject a signature-disabled installation policy; explicit signatures
+          # are independently checked again by the provider before copying.
+          policy="$(pacman-conf SigLevel)"
+          [[ "$policy" == *Required* && "$policy" != *Never* && "$policy" != *TrustAll* ]]
+          mapfile -t packages < <(pacman -Qq | grep '^mingw-w64-ucrt-x86_64-')
+          pacman -Sw --noconfirm --cachedir "$cache" "${packages[@]}" > build/phase4-gdb-provider/pacman-download.log 2>&1
+          pacman -U --noconfirm "$cache/"*.pkg.tar.zst > build/phase4-gdb-provider/pacman-signature-install.log 2>&1
+          cygpath -w / > build/phase4-gdb-provider/msys-root.txt
+      - name: Freeze private prefix and exercise actual GDB
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msysRoot = (Get-Content build/phase4-gdb-provider/msys-root.txt -Raw).Trim()
+          $readobj = Join-Path $env:GITHUB_WORKSPACE '.toolchains/llvm-mingw-20260922-ucrt-x86_64/bin/llvm-readobj.exe'
+          python scripts/check/phase4-gdb-provider.py --msys-root $msysRoot --readobj $readobj --cache build/phase4-gdb-provider/packages --output build/phase4-gdb-provider/windows-x86_64-gnu-gdb
+          if ($LASTEXITCODE -ne 0) { throw 'GDB provider capture failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase4-gdb-provider-${{ github.sha }}
+          path: build/phase4-gdb-provider
+          if-no-files-found: error
+          retention-days: 14
   plugin-bundle:
-    if: (!inputs.cross_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (!inputs.coff_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (!inputs.coff_probe_only) && (!inputs.native_msvc_only) && (!inputs.gdb_provider_only) && (!inputs.missing_inventory_only) && (!inputs.cross_only) && (!inputs.native_gnu_only) && (!inputs.codec_probe_only) && (!inputs.backfill_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: CMM LSP plugin bundle
     runs-on: ubuntu-latest
     steps:
@@ -108,15 +229,15 @@ jobs:
           ! grep -q 'examples/' build/release-plugins/cmm-lsp.config.json
           ! grep -q 'src/' build/release-plugins/cmm-lsp.config.json
   tools:
-    if: (!inputs.backfill_probe_only) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
+    if: (inputs.native_msvc_only || inputs.missing_inventory_only || inputs.coff_probe_only || (!inputs.gdb_provider_only && !inputs.backfill_probe_only)) && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full'))
     name: Phase 4 tools — ${{ matrix.platform }} — ${{ matrix.tool }}
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((inputs.coff_probe_only && inputs.cross_only) && '["windows-x86_64-msvc-to-mingw"]' || (inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.coff_probe_only) && '["windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]' || (inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
-        tool: ${{ fromJSON(inputs.coff_probe_only && '["coff-writer-probe"]' || (inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["ledger-probe"]' || inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
+        platform: ${{ fromJSON(inputs.native_msvc_only && '["windows-x86_64-msvc"]' || inputs.missing_inventory_only && '["windows-x86_64"]' || (inputs.coff_probe_only && inputs.cross_only) && '["windows-x86_64-msvc-to-mingw"]' || (inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.coff_probe_only) && '["windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]' || (inputs.cross_only || inputs.codec_probe_only) && '["windows-x86_64-msvc-to-mingw"]' || inputs.native_gnu_only && '["windows-x86_64"]' || '["linux-x86_64","windows-x86_64","windows-x86_64-msvc","windows-x86_64-msvc-to-mingw"]') }}
+        tool: ${{ fromJSON(inputs.coff_probe_only && '["coff-writer-probe"]' || inputs.missing_inventory_only && (inputs.tool == 'all' && '["t32_mcp_server","mcpgdb"]' || format('["{0}"]', inputs.tool)) || (inputs.ledger_probe_only || inputs.cache_admission_probe_only) && '["ledger-probe"]' || inputs.codec_probe_only && '["codec-probe"]' || (inputs.tool && inputs.tool != 'all') && format('["{0}"]', inputs.tool) || '["cmm_lsp","t32_mcp","t32_lsp_mcp","t32_cli","simple_mcp_server","simple_lsp_mcp_server","simple_test_runner","simple_build_runner","serial_mcp","sj"]') }}
     runs-on: ${{ startsWith(matrix.platform, 'windows-') && 'windows-latest' || 'ubuntu-latest' }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.missing_inventory_only && matrix.tool == 'mcpgdb' && 360 || 120 }}
     defaults:
       run:
         shell: bash
@@ -128,6 +249,22 @@ jobs:
       BUILD_TARGET: ${{ matrix.platform == 'linux-x86_64' && 'x86_64-unknown-linux-gnu' || matrix.platform == 'windows-x86_64-msvc' && 'x86_64-pc-windows-msvc' || 'x86_64-pc-windows-gnu' }}
       EXE_SUFFIX: ${{ startsWith(matrix.platform, 'windows-') && '.exe' || '' }}
       SIMPLE_NO_STUB_FALLBACK: '1'
+      NATIVE_MSVC_ONLY: ${{ inputs.native_msvc_only && '1' || '' }}
+      APPROVED_PRODUCER_SHA256: ${{ inputs.producer_sha256 || '' }}
+      PIN_RUN: ${{ inputs.producer_run || '' }}
+      PIN_ARTIFACT: ${{ inputs.producer_artifact_id || '' }}
+      PIN_ARTIFACT_NAME: ${{ inputs.producer_artifact_name || '' }}
+      PIN_SOURCE: ${{ inputs.producer_source || '' }}
+      PIN_SHA256: ${{ inputs.producer_sha256 || '' }}
+      PIN_PHASE: ${{ inputs.producer_phase || '' }}
+      PIN_PLATFORM: ${{ endsWith(matrix.platform, '-msvc-to-mingw') && 'windows-x86_64-msvc' || matrix.platform }}
+      PIN_WORKFLOW: ${{ inputs.producer_workflow || '.github/workflows/phase-ladder.yml' }}
+      GDB_PIN_RUN: ${{ inputs.gdb_provider_run || '' }}
+      GDB_PIN_ARTIFACT: ${{ inputs.gdb_provider_artifact_id || '' }}
+      GDB_PIN_NAME: ${{ inputs.gdb_provider_artifact_name || '' }}
+      GDB_PIN_SOURCE: ${{ inputs.gdb_provider_source || '' }}
+      GDB_PIN_MANIFEST_SHA256: ${{ inputs.gdb_provider_manifest_sha256 || '' }}
+      GDB_PIN_TREE_SHA256: ${{ inputs.gdb_provider_tree_sha256 || '' }}
       RUST_LOG: error
       MSVC_LLVM_ROOT: ${{ github.workspace }}\.toolchains\clang+llvm-23.1.1-x86_64-pc-windows-msvc
       MSVC_LLVM_SHA256: c8a12d754b5050c5668b56a5425c806792d46c70f7244b1216046164aa4b6462
@@ -146,11 +283,59 @@ jobs:
           mkdir -p build/phase4-tools/{in,lane,evidence,artifacts}
           printf 'schema: phase4-tool-attempt-v1\nsource_revision: %s\nplatform: %s\n' \
             "$GITHUB_SHA" '${{ matrix.platform }}' > build/phase4-tools/evidence/attempt.sdn
+          validate_native_msvc_only_pins() {
+            [ "${NATIVE_MSVC_ONLY:-}" = 1 ] || return 0
+            if [ '${{ inputs.native_gnu_only || inputs.cross_only || inputs.gdb_provider_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash || inputs.missing_inventory_only || inputs.coff_probe_only }}' = true ]; then
+              echo 'native_msvc_only requires its own native MSVC tool rows' >&2
+              return 2
+            fi
+            if [ -z "$PIN_RUN" ] || [ -z "$PIN_ARTIFACT" ] || [ -z "$PIN_ARTIFACT_NAME" ] || [ -z "$PIN_SOURCE" ] || [ -z "$APPROVED_PRODUCER_SHA256" ] || [ -z "$PIN_PHASE" ]; then
+              echo 'native_msvc_only requires all approved MSVC P3+ artifact pins' >&2
+              return 2
+            fi
+            if { [ "$PIN_PHASE" != 3 ] && [ "$PIN_PHASE" != 4 ]; } || [ "$PIN_WORKFLOW" != .github/workflows/windows-build.yml ]; then
+              echo 'native_msvc_only requires a Phase 3/4 MSVC Windows Build artifact' >&2
+              return 2
+            fi
+          }
+          validate_native_msvc_only_pins
+          if [ '${{ inputs.coff_probe_only }}' = true ] && [ '${{ inputs.native_msvc_only || inputs.native_gnu_only || inputs.gdb_provider_only || inputs.missing_inventory_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash }}' = true ]; then
+            echo 'coff_probe_only accepts only its existing native MSVC/cross diagnostic rows' >&2
+            exit 2
+          fi
+          if [ '${{ inputs.native_gnu_only }}' = true ] && [ '${{ inputs.cross_only }}' = true ]; then
+            echo 'Select one producer ABI: native_gnu_only or cross_only' >&2
+            exit 2
+          fi
+          if [ '${{ inputs.native_gnu_only }}' = true ] && [ -z "$APPROVED_PRODUCER_SHA256" ]; then
+            echo 'native_gnu_only requires the approved producer_sha256' >&2
+            exit 2
+          fi
+          if [ -n "$APPROVED_PRODUCER_SHA256" ] && ! [[ "$APPROVED_PRODUCER_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'producer_sha256 must be a full lowercase SHA256' >&2
+            exit 2
+          fi
+          if [ -z "$PIN_RUN" ] && [ -n "$PIN_ARTIFACT$PIN_ARTIFACT_NAME$PIN_SOURCE$PIN_PHASE" ]; then
+            echo 'Artifact pins require producer_run' >&2
+            exit 2
+          fi
+          if [ '${{ inputs.missing_inventory_only }}' = true ]; then
+            case '${{ inputs.tool }}' in all|t32_mcp_server|mcpgdb) ;; *) echo 'missing_inventory_only selects all, t32_mcp_server, or mcpgdb' >&2; exit 2 ;; esac
+            if [ '${{ inputs.gdb_provider_only || inputs.cross_only || inputs.codec_probe_only || inputs.backfill_probe_only || inputs.ledger_probe_only || inputs.cache_admission_probe_only || inputs.capture_native_crash || inputs.coff_probe_only }}' = true ]; then
+              echo 'missing_inventory_only requires its own Windows GNU rows' >&2; exit 2
+            fi
+            test -n "$PIN_RUN" && test -n "$APPROVED_PRODUCER_SHA256"
+          else
+            case '${{ matrix.tool }}' in t32_mcp_server|mcpgdb) echo 'Select missing_inventory_only for this inventory' >&2; exit 2 ;; esac
+          fi
       - name: Verify binary acceptance harness
         run: |
           python -m unittest discover -s scripts/check -p test_phase4_tool_binary_acceptance.py
           python -m unittest discover -s scripts/check -p test_phase4_stderr_retention.py
-          python -m unittest discover -s scripts/check -p test_phase4_additional_binary_acceptance.py
+          PYTHONPATH=scripts/check python -m unittest \
+            test_phase4_additional_binary_acceptance.AdditionalAcceptanceTests \
+            test_phase4_additional_binary_acceptance.NativeSjStatusTests \
+            test_phase4_additional_binary_acceptance.InterpreterCompanionTests
       - name: Verify ledger diagnostic checker
         if: inputs.ledger_probe_only || inputs.cache_admission_probe_only
         run: python -m unittest discover -s scripts/check -p test_phase4_mir_ledger_native_acceptance.py
@@ -165,6 +350,47 @@ jobs:
       - name: Install canonical LLVM-MinGW UCRT (Windows)
         if: runner.os == 'Windows' && env.PRODUCER_ABI == 'gnu'
         run: sh scripts/setup/bootstrap-prereqs.shs install-llvm-mingw
+      - name: Install pinned JJ for native SJ acceptance
+        if: runner.os == 'Windows' && matrix.platform == 'windows-x86_64' && (matrix.tool == 'sj' || matrix.tool == 'all')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP ('phase4-jj-' + [guid]::NewGuid().ToString('N') + '.zip')
+          $privateRoot = [System.IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP ('phase4-jj-' + [guid]::NewGuid().ToString('N'))))
+          $asset = 'jj-v0.32.0-x86_64-pc-windows-msvc.zip'
+          gh release download v0.32.0 --repo jj-vcs/jj --pattern $asset --output $archive
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned JJ asset download failed' }
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne '40115098cbb2f1093d7040716fdda118969fa41c5be8dc5a4581a3644ee76ffa') { throw 'Pinned JJ archive digest mismatch' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            foreach ($entry in $zip.Entries) {
+              $target = [System.IO.Path]::GetFullPath((Join-Path $privateRoot $entry.FullName))
+              if (-not $target.StartsWith($privateRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) { throw 'JJ archive entry escapes private directory' }
+              if (($entry.ExternalAttributes -shr 16 -band 0xF000) -eq 0xA000) { throw 'JJ archive contains symbolic link' }
+            }
+          } finally { $zip.Dispose() }
+          Expand-Archive -LiteralPath $archive -DestinationPath $privateRoot
+          $executables = @(Get-ChildItem -LiteralPath $privateRoot -Filter jj.exe -File -Recurse)
+          if ($executables.Count -ne 1) { throw 'Pinned JJ executable is ambiguous or missing' }
+          $jj = $executables[0].FullName
+          $version = @(& $jj --version)
+          if ($LASTEXITCODE -ne 0 -or ($version -join "`n").Trim() -ne 'jj 0.32.0-44de571887f261a94f543d977a7ab3a9df918aba') { throw 'Pinned JJ version mismatch' }
+          @('schema: phase4-jj-dependency-v1', 'scope: native-SJ-status-only', 'release: v0.32.0', 'asset_id: 279973845', ('archive_sha256: ' + $digest), ('binary_sha256: ' + (Get-FileHash -LiteralPath $jj -Algorithm SHA256).Hash.ToLowerInvariant()), ('path: "' + $jj.Replace('\','/') + '"')) | Set-Content -LiteralPath build/phase4-tools/evidence/jj-dependency.sdn
+          $executables[0].DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Verify native interpreter owner harness after GNU tool setup
+        if: env.PRODUCER_ABI == 'gnu' && matrix.tool == 'simple_test_runner'
+        run: |
+          unset CANONICAL_OWNER_FIXTURE_MODES CANONICAL_OWNER_FIXTURE_TRACE
+          if [ "$RUNNER_OS" = Windows ]; then
+            . scripts/setup/windows-gitbash-bootstrap-env.shs
+            export CANONICAL_OWNER_CC="$(cygpath -am "$SIMPLE_MINGW_ROOT/bin/clang.exe")"
+          else
+            export CANONICAL_OWNER_CC="$(command -v clang)"
+          fi
+          PYTHONPATH=scripts/check python -m unittest \
+            test_phase4_additional_binary_acceptance.CanonicalInterpreterOwnerTests
       - name: Set up MSVC SDK
         if: env.PRODUCER_ABI == 'msvc'
         uses: ilammy/msvc-dev-cmd@v1
@@ -229,6 +455,22 @@ jobs:
         run: |
           sh scripts/check/check-bootstrap-windows-c-admission.shs \
             "$(cygpath -u "$CC")" "$PWD/build/phase4-tools/evidence/windows-c-admission"
+      - name: Verify approved producer artifact metadata
+        if: inputs.producer_run != ''
+        run: python scripts/check/phase4-approved-producer-artifact.py metadata
+      - name: Download exact approved producer artifact
+        if: inputs.producer_run != ''
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.producer_run }}
+          artifact-ids: ${{ inputs.producer_artifact_id }}
+          merge-multiple: true
+          path: build/phase4-tools/pinned-producer
+      - name: Verify and restore approved producer bytes
+        if: inputs.producer_run != ''
+        run: python scripts/check/phase4-approved-producer-artifact.py restore
       - name: Resolve a qualified Phase 3 or newer producer
         env:
           PRODUCER_REF: ${{ inputs.producer_ref || github.base_ref || github.ref_name }}
@@ -237,7 +479,13 @@ jobs:
             . scripts/setup/windows-gitbash-bootstrap-env.shs
           fi
           mkdir -p build/phase4-tools/{in,lane,evidence,artifacts}
-          GITHUB_REF_NAME="$PRODUCER_REF" sh scripts/bootstrap/phase-ladder-resume.shs build/phase4-tools/in "$PRODUCER_PLATFORM"
+          if [ -n "$PIN_RUN" ]; then
+            # Artifact metadata and exact bytes were checked by the preceding
+            # owners. Keep the canonical Hello gate; prohibit release fallback.
+            export SIMPLE_BOOTSTRAP_COMPILER=local
+          else
+            GITHUB_REF_NAME="$PRODUCER_REF" sh scripts/bootstrap/phase-ladder-resume.shs build/phase4-tools/in "$PRODUCER_PLATFORM"
+          fi
           for phase in 3 4; do
             handoff="build/phase4-tools/in/$PRODUCER_PLATFORM-p$phase/simple$EXE_SUFFIX"
             if [ -s "$handoff" ]; then
@@ -258,6 +506,10 @@ jobs:
           case "$producer" in /*|[A-Za-z]:*) ;; *) producer="$PWD/$producer" ;; esac
           producer_sha=$(sha256sum "$producer" | cut -d' ' -f1)
           [[ "$producer_sha" =~ ^[0-9a-f]{64}$ ]]
+          if [ -n "$APPROVED_PRODUCER_SHA256" ] && [ "$producer_sha" != "$APPROVED_PRODUCER_SHA256" ]; then
+            echo 'Resolved producer does not match the approved producer_sha256' >&2
+            exit 2
+          fi
           printf 'schema: phase4-tool-producer-v1\nsource_revision: %s\nplatform: %s\nphase: %s\nsha256: %s\n' \
             "$GITHUB_SHA" '${{ matrix.platform }}' "$phase" "$producer_sha" \
             > build/phase4-tools/evidence/producer.sdn
@@ -396,6 +648,49 @@ jobs:
           if [ "$diagnostic_rc" -ne 0 ] || [ "$admission_build_rc" -ne 0 ] || [ "$admission_run_rc" -ne 0 ]; then
             exit 1
           fi
+      - name: Verify immutable private GDB provider metadata
+        if: inputs.missing_inventory_only && matrix.tool == 'mcpgdb'
+        run: python scripts/check/phase4-gdb-provider-artifact.py metadata
+      - name: Download exact private GDB provider artifact
+        if: inputs.missing_inventory_only && matrix.tool == 'mcpgdb'
+        uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.gdb_provider_run }}
+          artifact-ids: ${{ inputs.gdb_provider_artifact_id }}
+          merge-multiple: true
+          path: build/phase4-tools/pinned-gdb
+      - name: Verify qualified private GDB provider full tree and lineage
+        if: inputs.missing_inventory_only && matrix.tool == 'mcpgdb'
+        run: python scripts/check/phase4-gdb-provider-artifact.py verify
+      - name: Build and accept six-entry MCPGDB native bundle
+        if: inputs.missing_inventory_only && matrix.tool == 'mcpgdb'
+        timeout-minutes: 300
+        env:
+          SIMPLE_FILE_WORKERS: '1'
+        run: |
+          . scripts/setup/windows-gitbash-bootstrap-env.shs
+          producer=$(cat build/phase4-tools/evidence/producer-path.txt)
+          phase=$(awk '$1 == "phase:" {print $2}' build/phase4-tools/evidence/producer.sdn)
+          case "$phase" in 3|4) ;; *) echo 'MCPGDB requires actual P3+ producer selection' >&2; exit 2 ;; esac
+          if [ -f "$(dirname "$producer")/../PHASE" ]; then
+            export SIMPLE_ASSET_ROOT=$(cd "$(dirname "$producer")/.." && pwd)
+          fi
+          readobj="$(dirname "$CC")/llvm-readobj.exe"
+          test -x "$readobj"
+          readobj_sha=$(sha256sum "$readobj" | cut -d' ' -f1)
+          python scripts/check/build-phase4-mcpgdb-bundle.py \
+            --compiler "$producer" --compiler-sha256 "$APPROVED_PRODUCER_SHA256" \
+            --phase "$phase" --source-revision "$GITHUB_SHA" \
+            --materialization-receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" \
+            --gdb-provider-manifest "$PWD/build/phase4-tools/pinned-gdb/windows-x86_64-gnu-gdb/provider.sdn" \
+            --gdb-provider-manifest-sha256 "$GDB_PIN_MANIFEST_SHA256" \
+            --gdb-provider-tree-sha256 "$GDB_PIN_TREE_SHA256" \
+            --readobj "$readobj" --readobj-sha256 "$readobj_sha" \
+            --target "$BUILD_TARGET" --abi gnu \
+            --output "$PWD/build/phase4-tools/artifacts/mcpgdb-bundle" \
+            > build/phase4-tools/evidence/mcpgdb-bundle.supervisor.log 2>&1
       - name: Compile COFF writer probe and execute genuine object fixtures
         if: inputs.coff_probe_only
         run: |
@@ -424,7 +719,7 @@ jobs:
             --evidence "$PWD/build/phase4-tools/evidence/coff-capsule/receipt.sdn" \
             > build/phase4-tools/evidence/coff-capsule/run.log 2>&1
       - name: Build and accept every native tool
-        if: (!inputs.codec_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only) && (!inputs.coff_probe_only)
+        if: matrix.tool != 'mcpgdb' && (!inputs.coff_probe_only) && (!inputs.codec_probe_only) && (!inputs.ledger_probe_only) && (!inputs.cache_admission_probe_only)
         env:
           SELECTED_TOOL: ${{ matrix.tool }}
           SIMPLE_FILE_WORKERS: '1'
@@ -495,8 +790,12 @@ jobs:
             simple_test_runner:additional:src/app/test_runner_new/main.spl \
             simple_build_runner:additional:src/app/buildrunner/main.spl \
             serial_mcp:additional:src/app/serial_mcp/main.spl \
-            sj:additional:src/app/sj/main.spl; do
+            sj:additional:src/app/sj/main.spl \
+            t32_mcp_server:additional:src/app/t32_mcp_server/main.spl; do
             name=${spec%%:*}; rest=${spec#*:}; kind=${rest%%:*}; entry=${rest#*:}
+            if [ "$name" = t32_mcp_server ] && [ '${{ inputs.missing_inventory_only }}' != true ]; then
+              continue
+            fi
             if [ "$SELECTED_TOOL" != all ] && [ "$name" != "$SELECTED_TOOL" ]; then
               continue
             fi
@@ -542,19 +841,51 @@ jobs:
             fi
             output="$PWD/build/phase4-tools/artifacts/$name$EXE_SUFFIX"
             tool_cache_root="$PWD/build/phase4-tools/cache/$name"
+            tool_tmp_root="$PWD/build/phase4-tools/tmp/$name"
             if [ "$RUNNER_OS" = Windows ]; then
               tool_cache_root=$(cygpath -m "$tool_cache_root")
+              tool_tmp_root=$(cygpath -m "$tool_tmp_root")
             fi
             printf 'cache_root_%s: "%s"\n' "$name" "$tool_cache_root" >> build/phase4-tools/evidence/tool-selection.sdn
+            build_argv=("$producer" native-build
+              --source src/compositions/kernel_llvm_cranelift
+              --source src/compiler --source src/app --source src/lib
+              --source examples/10_tooling/trace32_tools
+              --source "$(dirname "$entry")"
+              --entry-closure --entry "$entry" --target "$BUILD_TARGET"
+              --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 --cache-dir "$tool_cache_root"
+              --output "$output")
+            current_cmm=0
+            if [ "$RUNNER_OS" = Windows ]; then
+              case "$name" in cmm_lsp|t32_lsp_mcp) current_cmm=1 ;; esac
+            fi
             rc=0
-            phase4_native_attempt "$name" \
-              --source src/compositions/kernel_llvm_cranelift \
-              --source src/compiler --source src/app --source src/lib \
-              --source examples/10_tooling/trace32_tools \
-              --source "$(dirname "$entry")" \
-              --entry-closure --entry "$entry" --target "$BUILD_TARGET" \
-              --mode one-binary --runtime-bundle core-c-bootstrap --threads 2 --cache-dir "$tool_cache_root" \
-              --output "$output" || rc=$?
+            if [ "$current_cmm" -eq 1 ]; then
+              mkdir -p "$tool_tmp_root"
+              printf 'diagnostic_temp_root_%s: "%s"\n' "$name" "$tool_tmp_root" >> build/phase4-tools/evidence/tool-selection.sdn
+              current_source=$(git rev-parse HEAD)
+              TMPDIR="$tool_tmp_root" TEMP="$tool_tmp_root" TMP="$tool_tmp_root" \
+                python scripts/check/phase4-cmm-offline-binary-acceptance.py --run-current-build \
+                  --profile "$name" --binary "$output" --source-revision "$current_source" --target "$BUILD_TARGET" \
+                  --producer "$producer" --materialization-receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" \
+                  --origin-run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                  --evidence "build/phase4-tools/evidence/$name.build.binding.sdn" --build-argv "${build_argv[@]}" \
+                  > "build/phase4-tools/evidence/$name.build.supervisor.log" 2>&1 || rc=$?
+              observed_log="build/phase4-tools/evidence/$name.build.binding.build.artifacts/build.log"
+              if [ -f "$observed_log" ]; then
+                cp "$observed_log" "build/phase4-tools/evidence/$name.build.log"
+              else
+                cp "build/phase4-tools/evidence/$name.build.supervisor.log" "build/phase4-tools/evidence/$name.build.log"
+              fi
+              # Preserve the current-source build owner; share only spill retention.
+              if ! python scripts/check/phase4-stderr-retention.py "$tool_tmp_root" \
+                  "$PWD/build/phase4-tools/evidence/$name.build.log" \
+                  "$PWD/build/phase4-tools/evidence/$name.stderr-spills/current-source" "$rc"; then
+                echo "::warning::Native build stderr retention failed for $name (current-source)"
+              fi
+            else
+              phase4_native_attempt "$name" "${build_argv[@]:2}" || rc=$?
+            fi
             if [ "$rc" -ne 0 ] || [ ! -s "$output" ]; then
               printf '%s=BUILD_FAILED:%s\n' "$name" "$rc" >> build/phase4-tools/evidence/STATUS
               failures=$((failures + 1))
@@ -564,11 +895,28 @@ jobs:
             if [ "$kind" = additional ]; then
               set -- python scripts/check/phase4-additional-binary-acceptance.py \
                 --compiler "$compiler_for_acceptance"
+              if [ "$name" = sj ] && [ '${{ matrix.platform }}' = windows-x86_64 ]; then
+                set -- "$@" --require-native-sj-status \
+                  --jj-dependency-receipt "$PWD/build/phase4-tools/evidence/jj-dependency.sdn"
+              fi
             else
               set -- python scripts/check/phase4-tool-binary-acceptance.py --kind "$kind"
             fi
             if "$@" --profile "$name" --binary "$output" --evidence "build/phase4-tools/evidence/$name.acceptance.sdn" \
                 > "build/phase4-tools/evidence/$name.acceptance.log" 2>&1; then
+              if [ "$current_cmm" -eq 1 ]; then
+                output_sha=$(sha256sum "$output" | cut -d ' ' -f 1)
+                if ! python scripts/check/phase4-cmm-offline-binary-acceptance.py --current-build \
+                    --profile "$name" --binary "$output" --source-revision "$current_source" --target "$BUILD_TARGET" \
+                    --materialization-receipt "$PWD/build/phase4-tools/evidence/symlinks.sdn" \
+                    --expected-binary-sha256 "$output_sha" --build-receipt "build/phase4-tools/evidence/$name.build.binding.sdn" \
+                    --evidence "build/phase4-tools/evidence/$name.expanded.acceptance.sdn" \
+                    > "build/phase4-tools/evidence/$name.expanded.acceptance.log" 2>&1; then
+                  printf '%s=EXPANDED_ACCEPTANCE_FAILED\n' "$name" >> build/phase4-tools/evidence/STATUS
+                  failures=$((failures + 1))
+                  continue
+                fi
+              fi
               printf '%s=PASS\n' "$name" >> build/phase4-tools/evidence/STATUS
             else
               if grep -q '^failure_kind: "prerequisite"$' "build/phase4-tools/evidence/$name.acceptance.sdn"; then
@@ -598,6 +946,7 @@ jobs:
           path: |
             build/phase4-tools/artifacts
             build/phase4-tools/evidence
+            build/phase4-tools/cache
             build/phase4-tools/in/.resume-evidence
             build/phase4-tools/producer/probe.*/build.log
             build/phase4-tools/producer/probe.*/run.log
@@ -607,7 +956,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   raw-backfill:
-    if: inputs.backfill_probe_only
+    if: inputs.backfill_probe_only && !inputs.gdb_provider_only && !inputs.missing_inventory_only && !inputs.native_msvc_only && !inputs.coff_probe_only
     name: Windows GNU raw runtime backfill (unadmitted)
     runs-on: windows-2025
     timeout-minutes: 45

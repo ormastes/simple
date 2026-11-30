@@ -53,7 +53,12 @@ elif role == 'serial_mcp':
         elif method == 'tools/list':
             names = ['ssh_serial_connect','ssh_serial_exec','serial_open','serial_write','serial_read']
             if mode == 'missing-handler': names.pop()
-            result = {'tools': [{'name': name} for name in names]}
+            result = {'tools': [{'name': name, 'inputSchema': {'type': 'object', 'properties': {}, 'required': []}} for name in names]}
+            if mode == 'missing-schema': result['tools'][0].pop('inputSchema')
+            if mode == 'invalid-schema': result['tools'][0]['inputSchema']['required'] = ['missing']
+        elif method == 'phase4/unknown-method' and mode != 'accepts-unknown-method':
+            print(json.dumps({'jsonrpc':'2.0','id':request['id'],'error':{'code':-32601,'message':'Method not found'}}), flush=True)
+            continue
         else:
             message = 'Missing required argument: device' if mode != 'accepts-invalid' else 'Connected'
             result = {'content': [{'type':'text','text':message}]}
@@ -117,7 +122,29 @@ class AdditionalAcceptanceTests(unittest.TestCase):
             return evidence.checks
 
     def test_serial_held_open_real_handler_validation(self):
-        self.assertEqual(self.exercise("serial_mcp"), 5)
+        self.assertEqual(self.exercise("serial_mcp"), 6)
+
+    def test_serial_schema_and_unknown_method_parity(self):
+        self.assertEqual(self.exercise("serial_mcp"), 6)
+
+    def test_serial_metrics_record_only_existing_four_requests(self):
+        self.exercise("serial_mcp")
+        observations = self.last_evidence.performance_observations
+        self.assertEqual([item["id"] for item in observations["request_latencies"]], [1, 2, 3, 4])
+        self.assertIsNotNone(observations["spawn_to_initialize_ready_ms"])
+        self.assertEqual(self.last_evidence.checks, 6)
+
+    def test_serial_rejects_missing_input_schema(self):
+        with self.assertRaisesRegex(AssertionError, "input schema"):
+            self.exercise("serial_mcp", "missing-schema")
+
+    def test_serial_rejects_invalid_required_schema(self):
+        with self.assertRaisesRegex(AssertionError, "input schema"):
+            self.exercise("serial_mcp", "invalid-schema")
+
+    def test_serial_rejects_unknown_method_success(self):
+        with self.assertRaisesRegex(AssertionError, "unknown method must return -32601"):
+            self.exercise("serial_mcp", "accepts-unknown-method")
 
     def test_serial_rejects_incomplete_transport_receipt(self):
         with self.assertRaisesRegex(AssertionError, "both held-open transports"):
@@ -224,6 +251,109 @@ class AdditionalAcceptanceTests(unittest.TestCase):
             self.assertIn("timed_out: true", (root / "logs/timeout.exit.sdn").read_text())
 
 
+class NativeSjStatusTests(unittest.TestCase):
+    def test_cli_explicit_native_status_requirement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "acceptance.sdn"
+            binary = Path(sys.executable).resolve()
+            dependency = Path(directory) / "verified-jj-dependency.sdn"
+            with patch.object(acceptance, "sj") as handler:
+                code = acceptance.main(["--profile", "sj", "--binary", str(binary),
+                    "--evidence", str(receipt), "--require-native-sj-status",
+                    "--jj-dependency-receipt", str(dependency)])
+            self.assertEqual(code, 0)
+            self.assertTrue(handler.call_args.args[2])
+            self.assertEqual(handler.call_args.args[3], dependency)
+            self.assertIn('native_sj_status: "REQUIRED"', receipt.read_text())
+
+    def test_cli_rejects_native_status_flag_on_other_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            receipt = Path(directory) / "acceptance.sdn"
+            with patch.object(acceptance, "native_identity") as identity:
+                code = acceptance.main(["--profile", "serial_mcp", "--binary", sys.executable,
+                    "--evidence", str(receipt), "--require-native-sj-status"])
+            self.assertEqual(code, 1)
+            identity.assert_not_called()
+            self.assertIn("applies only to the SJ profile", receipt.read_text())
+
+    def exercise(self, mode="valid"):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            evidence = acceptance.Evidence(root / "logs", 5)
+            binary = root / "sj-command-double"
+            jj = root / "pinned" / "jj.exe"
+            jj.parent.mkdir()
+            jj.write_bytes(b"MZ-native-command-double-only")
+            dependency = root / "jj-dependency.sdn"
+            dependency.write_text("schema: phase4-jj-dependency-v1\nrelease: v0.32.0\nasset_id: 279973845\n"
+                "archive_sha256: 40115098cbb2f1093d7040716fdda118969fa41c5be8dc5a4581a3644ee76ffa\n"
+                + 'path: "' + jj.as_posix() + '"\n'
+                + "binary_sha256: " + ("0" * 64 if mode == "wrong-binary-hash" else acceptance.digest(jj)) + "\n")
+            shadow = root / "shadow-jj.exe"
+            shadow.write_bytes(b"MZ-other-command-double-only")
+            name = "nonce-file-" + mode + ".txt"
+            expected = "Working copy changes:\nA " + name + "\n"
+            calls = []
+
+            def run(label, command, cwd, env):
+                calls.append((label, list(map(str, command))))
+                self.assertEqual(env["PATH"].split(os.pathsep)[0], str(jj.parent))
+                if label == "jj-version":
+                    if mode == "bare-release-prefix": return 0, "jj 0.32.0\n"
+                    if mode == "different-release-commit": return 0, "jj 0.32.0-deadbeef\n"
+                    return (0, "jj 0.32.1\n" if mode == "same-minor-wrong-release" else "jj 0.33.0\n" if mode == "off-pin" else "jj 0.32.0-44de571887f261a94f543d977a7ab3a9df918aba\n")
+                if label == "jj-snapshot": return (1 if mode == "snapshot-failed" else 0, "")
+                if label == "jj-status": return (0, "canned" if mode == "missing-nonce" else expected)
+                if label == "sj-native-status":
+                    if mode == "changed-binary": jj.write_bytes(b"MZ-replaced-during-command-double")
+                    return (0, "canned" if mode == "canned-status" else expected)
+                return 0, ""
+
+            with patch.object(acceptance.shutil, "which", return_value=None if mode == "missing-jj" else str(shadow if mode == "shadowed-jj" else jj)) as lookup, \
+                    patch.object(evidence, "run", side_effect=run):
+                acceptance.sj_native_status(binary, evidence, root, {"PATH": "fixture-only"}, name,
+                    None if mode == "missing-receipt" else dependency)
+            self.assertEqual(lookup.call_args.kwargs["path"].split(os.pathsep)[0], str(jj.parent))
+            self.assertEqual(calls[-1], ("sj-native-status", [str(binary), "status"]))
+            return evidence.checks
+
+    def test_native_status_matches_pinned_jj_nonce(self):
+        self.assertEqual(self.exercise(), 4)
+
+    def test_native_status_verified_receipt_binds_parent_first_lookup(self):
+        self.assertEqual(self.exercise("receipt-bound"), 4)
+
+    def test_native_status_rejects_unbound_dependency_receipt(self):
+        for mode in ("missing-receipt", "wrong-binary-hash", "shadowed-jj"):
+            with self.subTest(mode=mode), self.assertRaises(acceptance.PrerequisiteFailure):
+                self.exercise(mode)
+
+    def test_native_status_accepts_exact_observed_official_version(self):
+        self.assertEqual(self.exercise("observed-official-version"), 4)
+
+    def test_native_status_rejects_nonmatching_official_version_strings(self):
+        for mode in ("bare-release-prefix", "different-release-commit", "same-minor-wrong-release"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(acceptance.PrerequisiteFailure, "official JJ 0.32.0 pin"):
+                self.exercise(mode)
+
+    def test_native_status_rehashes_actual_dependency_after_run(self):
+        with self.assertRaisesRegex(AssertionError, "pinned JJ bytes changed"):
+            self.exercise("changed-binary")
+
+    def test_native_status_rejects_canned_output(self):
+        with self.assertRaisesRegex(AssertionError, "differs from the actual isolated JJ"):
+            self.exercise("canned-status")
+
+    def test_native_status_requires_nonce_in_direct_status(self):
+        with self.assertRaisesRegex(AssertionError, "nonce fixture"):
+            self.exercise("missing-nonce")
+
+    def test_native_status_requires_pinned_dependency(self):
+        for mode in ("missing-jj", "off-pin", "snapshot-failed"):
+            with self.subTest(mode=mode), self.assertRaises(acceptance.PrerequisiteFailure):
+                self.exercise(mode)
+
+
 class CanonicalInterpreterOwnerTests(unittest.TestCase):
     """Real shell owner plus a compiled native command double, not a product.
 
@@ -236,7 +366,12 @@ class CanonicalInterpreterOwnerTests(unittest.TestCase):
         bash = str(git_bash) if git_bash.is_file() else shutil.which("bash")
         self.assertIsNotNone(bash)
         installed = sorted((Path.home() / ".simple/toolchains").glob("llvm-mingw-*/bin/clang.exe")) if os.name == "nt" else []
-        compiler = str(installed[-1]) if installed else shutil.which("clang")
+        configured_compiler = os.environ.get("CANONICAL_OWNER_CC")
+        compiler = configured_compiler or (str(installed[-1]) if installed else shutil.which("clang"))
+        if configured_compiler:
+            self.assertTrue(Path(configured_compiler).is_file(), "configured native fixture compiler is missing")
+        elif os.name == "nt":
+            self.assertTrue(installed, "Windows native fixture requires CANONICAL_OWNER_CC or installed LLVM-MinGW")
         if not compiler:
             self.skipTest("native harness double requires an already installed clang; no download allowed")
         source_text = r'''#include <stdio.h>
@@ -289,8 +424,17 @@ int main(int argc, char **argv) {
             self.exercise_modes(bash, git_bash, fixture)
 
     def exercise_modes(self, bash, git_bash, fixture):
-        for mode in ("valid", "parser-crash", "missing-parser-diagnostic",
-                     "forced-wrong-output", "forced-extra-output", "empty-help", "wrong-version"):
+        all_modes = ("valid", "parser-crash", "missing-parser-diagnostic",
+                     "forced-wrong-output", "forced-extra-output", "empty-help", "wrong-version")
+        selected = os.environ.get("CANONICAL_OWNER_FIXTURE_MODES")
+        modes = tuple(selected.split(",")) if selected is not None else all_modes
+        self.assertTrue(modes and all(mode in all_modes for mode in modes), "unknown native fixture mode selection")
+        trace = os.environ.get("CANONICAL_OWNER_FIXTURE_TRACE") == "1"
+        retained_root = Path(os.environ.get("CANONICAL_OWNER_EVIDENCE_ROOT",
+            str(acceptance.WORKSPACE / "build/runner-interpreter-review")))
+        if selected is not None:
+            print("DIAGNOSTIC native fixture subset only: " + ",".join(modes), file=sys.stderr)
+        for mode in modes:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(
                     prefix="canonical-interpreter-owner-" + mode + "-") as directory:
                 root = Path(directory)
@@ -302,7 +446,7 @@ int main(int argc, char **argv) {
                     env["PATH"] = str(git_bash.parent) + os.pathsep + str(git_bash.parents[2] / "bin")
                 evidence = acceptance.Evidence(root / "harness-logs", 120)
                 try:
-                    code, output = evidence.run("canonical-owner", [bash, "--noprofile", "--norc",
+                    code, output = evidence.run("canonical-owner", [bash, "--noprofile", "--norc", *(["-x"] if trace else []),
                         (acceptance.WORKSPACE / "scripts/bootstrap/tests/canonical-interpreter-product-test.shs").as_posix(),
                         fixture.as_posix(), retained.as_posix()], cwd=root, env=env)
                     if mode == "valid":
@@ -335,8 +479,12 @@ int main(int argc, char **argv) {
                             self.assertIn("Simple Language v", (retained / "help.stdout").read_text())
                     self.assertTrue((retained / "stdout").is_file())
                     self.assertTrue((retained / "program.spl").is_file())
+                    if trace:
+                        retained_root.mkdir(parents=True, exist_ok=True)
+                        diagnostic = Path(tempfile.mkdtemp(prefix="native-fixture-diagnostic-" + mode + "-", dir=retained_root))
+                        shutil.copytree(root, diagnostic, dirs_exist_ok=True)
+                        print("Retained diagnostic subset evidence: " + str(diagnostic), file=sys.stderr)
                 except Exception:
-                    retained_root = acceptance.WORKSPACE / "build/runner-interpreter-review"
                     retained_root.mkdir(parents=True, exist_ok=True)
                     failure = Path(tempfile.mkdtemp(prefix="native-fixture-failure-" + mode + "-", dir=retained_root))
                     shutil.copytree(root, failure, dirs_exist_ok=True)

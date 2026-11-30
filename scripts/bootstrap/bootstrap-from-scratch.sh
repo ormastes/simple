@@ -6427,6 +6427,15 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
       echo "error: Stage 2 compiler tests exited 0 but wrote no verification summary" >&2
       stage2_tests_status=95
     fi
+    stage2_tests_raw_status=${stage2_tests_status}
+    stage2_tests_diagnostic_hold=0
+    if [ -n "${BOOTSTRAP_PHASE_C_SINGLE_UNIT_REQUEST:-}" ] && [ "${stage2_tests_status}" -eq 0 ]; then
+      . "${repo_root}/scripts/bootstrap/phase-c-backend-commands.shs"
+      if bootstrap_phase_c_is_publication_hold "${stage2_tests_status}" "${stage2_tests_summary}"; then
+        stage2_tests_diagnostic_hold=1
+        stage2_tests_status=95
+      fi
+    fi
     # The canonical publisher replays source/tool ownership and real test evidence.
     if [ "${stage2_tests_status}" -eq 0 ]; then
       sh "${repo_root}/scripts/bootstrap/lib/verify-stage2-compiler-tests.shs" --publish \
@@ -6437,24 +6446,42 @@ ${BOOTSTRAP_STAGE3_HOSTED_RUNTIME_RELATIVE_PATH}
     if [ "${stage2_tests_status}" -ne 0 ]; then
       {
         echo "schema=simple-bootstrap-stage2-compiler-tests-v1"
-        echo "status=rejected"
-        echo "reason=stage2-compiler-tests-failed"
+        if [ "${stage2_tests_diagnostic_hold}" -eq 1 ]; then
+          echo "status=held"
+          echo "reason=monitored-single-unit-diagnostic-not-admitted"
+          echo "admission_hold_status=95"
+        else
+          echo "status=rejected"
+          echo "reason=stage2-compiler-tests-failed"
+        fi
         echo "candidate=${stage2_admitted_absolute}"
         echo "candidate_sha256=${stage2_tests_sha}"
         echo "strategy=${stage2_tests_strategy}"
-        echo "verification_status=${stage2_tests_status}"
+        if [ "${stage2_tests_diagnostic_hold}" -eq 1 ]; then
+          echo "verification_status=${stage2_tests_raw_status}"
+        else
+          echo "verification_status=${stage2_tests_status}"
+        fi
         echo "verification_summary=${stage2_tests_summary}"
         echo "verification_log=${stage2_tests_log}"
       } >"${stage2_tests_rejection}"
       chmod 400 "${stage2_tests_rejection}"
-      echo "error: Stage 2 compiler tests failed (status=${stage2_tests_status})" >&2
+      if [ "${stage2_tests_diagnostic_hold}" -eq 1 ]; then
+        echo "diagnostic hold: Stage 2 matrix completed, but monitored single-unit execution is not formal admission (status=95, matrix_status=${stage2_tests_raw_status})" >&2
+      else
+        echo "error: Stage 2 compiler tests failed (status=${stage2_tests_status})" >&2
+      fi
       echo "       summary:   ${stage2_tests_summary}" >&2
       echo "       log:       ${stage2_tests_log}" >&2
       echo "       rejection: ${stage2_tests_rejection}" >&2
       echo "       The Stage 2 admission receipt, parent receipts and runtime" >&2
       echo "       capsule were published before these tests ran and remain on" >&2
       echo "       disk; do NOT resume Stage 3 from this output until the" >&2
-      echo "       failure above is understood." >&2
+      if [ "${stage2_tests_diagnostic_hold}" -eq 1 ]; then
+        echo "       diagnostic hold has been reviewed and normal admission restored." >&2
+      else
+        echo "       failure above is understood." >&2
+      fi
       exit 1
     fi
     echo "bootstrap-policy: stage2-compiler-tests=${stage2_tests_evidence}"
