@@ -61,9 +61,11 @@ construct the target collection explicitly.
 `impl FromIterator<T> for [T]`, but the commit does not cite this bug. That
 satisfies restoration condition 4 in form only.
 
-**Conditions 1 to 3 are not shown.** Nothing under `test/` references
-`from_iter` or `FromIterator`, so no native test covers an array, `List<T>`,
-`FixedVec<T, N>` or `StaticVec<T, N>` target.
+**Conditions 1 to 3 are shown on the interpreter lane only.** The same commit
+added `test/01_unit/std/iterator_collect_generic_spec.spl`, which imports
+`FromIterator` and covers `[T]`, `List<T>`, `FixedVec<T, N>` and
+`StaticVec<T, N>`. Run 2026-11-30 on `simple-local-20261127l.exe`: 7/7 passed
+(outcome=OK). No native-build run of it exists yet.
 
 **Probes run on the rebuilt seed:**
 
