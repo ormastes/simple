@@ -6885,3 +6885,56 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   Chrome GPU vs no-GPU differ by 157 px, so this is about 3.8x the noise floor.
 - Specs: `test/01_unit/browser_engine/bdo_bidi_override_chrome159_spec.spl`,
   `test/01_unit/browser_engine/table_caption_collapse_center_chrome159_spec.spl`.
+
+## 2026-12-01 — bdo nested inline, combining marks, collapsed shrink-to-fit caption (follow-up to #13189)
+
+- **The override reaches descendants through plain inlines.** `unicode-bidi`
+  stays non-inherited; a `#text` run walks up its inline ancestors
+  (`unicode-bidi: normal`, same direction, `display: inline`) to the nearest
+  `bidi-override` / `isolate-override` and paints with it (`core.spl`, the
+  `#text` fast path). A direction change, any other `unicode-bidi` value, or
+  a non-inline box ends the walk, so `<span dir=rtl>ab<b>cd</b>ef</span>`
+  stays `abcdef` (negative case AC-9).
+- **Pieces are reordered, not just runs.** `bidi_override_inline_reorder`
+  (`layout_engine.spl`) runs right after an rtl override inline box's own
+  layout, inside the inline loop. It is NOT a post-pass beside
+  `button_content_centre_pass`: the subtree-relayout path re-runs those
+  post-passes on retained boxes and a mirror is not idempotent. Pieces are
+  `#text` runs or whole isolating subtrees (own `unicode-bidi`, other
+  direction, non-inline / replaced box); plain inline boxes between them
+  (`<b>`) are mirrored as boxes and walked into.
+  - Mirror in exact milli-px: a run's logical left is `bx * 1000 +
+    pen_origin_milli`; each piece spans to the next piece's left; the last is
+    `bw * 1000 + inline_item_width_err_milli`. Mirroring whole-px `bw` put
+    `dc` 2 px left of Chrome (`bw` is a ceil, pieces overlap by 1 px).
+    Each run keeps its sub-pixel remainder in `pen_origin_milli`.
+  - Line check: `by` of the runs differs by 1 px before baseline alignment
+    (bold `<b>`), so "same line" is "within half a line height".
+  - Chrome: `<bdo dir=rtl>ab<bdo dir=ltr>cd</bdo>ef</bdo>` and
+    `... <span dir=ltr>cd</span> ...` both paint `fecdba`.
+  - Limits: one-line content only (wrapped runs keep logical order); an
+    override on a BLOCK with several inline children is not reordered.
+- **Reversal keeps combining marks after their base** (`reverse_text_for_paint`,
+  base + following marks/ZWJ/VS as one unit; not full UAX #29). Also used by
+  the plain RTL path.
+  - Separate bug: a combining mark takes its own `hmtx` advance in measure and
+    paint (Chrome zeroes it and attaches it over the base), so `olle&#x301;h`
+    puts `h` 4 px right of Chrome:
+    `doc/08_tracking/bug/web_render_combining_mark_takes_spacing_advance_2026-12-01.md`.
+    AC-7 pins a case with nothing painted after the marked cluster
+    (`e&#x301;ab` -> `bae&#x301;`) so it tests order only.
+- **Shrink-to-fit collapsed table box was 1 px narrower than its caption**
+  with cell borders >= 2 px: the box added only `collapse_outer_x`, the
+  caption both outer halves. Chrome (`getBoundingClientRect`): table ==
+  caption == cell border box + both outer halves (82.92 / 84.92 / 86.92 px
+  for 1 / 2 / 3 px). The box side was wrong; it now adds `collapse_outer_r`
+  too. The wider-than-container branch is unchanged.
+- **Probe without Python:** a scratch Node PNG reader (zlib inflate +
+  unfilter) prints ink-run starts per band from a headless Chrome screenshot;
+  `getBoundingClientRect` via `--dump-dom` gives exact box widths. Simple's
+  table background also paints under the caption (Chrome does not), so do not
+  use a table background to read the box width.
+- Catalog: no page has a nested inline in `<bdo>`, a combining mark, or a
+  shrink-to-fit collapsed table, so the catalog ratchet rows are unchanged.
+- Specs: `bdo_bidi_override_chrome159_spec.spl` AC-4..AC-9,
+  `table_caption_collapse_center_chrome159_spec.spl` AC-3..AC-4.

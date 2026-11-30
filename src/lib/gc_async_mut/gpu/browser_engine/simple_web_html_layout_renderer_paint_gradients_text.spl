@@ -1737,6 +1737,12 @@ fn apply_text_transform_for_paint(value: text, transform: text) -> text:
 # any non-ASCII string and dropped its real characters. Walk forward over the
 # bytes, prepending one whole codepoint at a time — which also guarantees no
 # multi-byte sequence is emitted back-to-front.
+# A combining mark (and ZWJ / a variation selector) stays AFTER its base:
+# the unit reversed is the base plus the marks that follow it, a simple
+# approximation of a grapheme cluster (Chrome 159 paints
+# `<bdo dir=rtl>he&#x301;llo</bdo>` as `olle&#x301;h`). Limit, stated: no
+# full UAX #29 segmentation (Hangul jamo, emoji ZWJ sequences beyond the
+# joiner itself, prepended concatenation marks).
 pub fn reverse_text_for_paint(value: text) -> text:
     val vb = value.bytes()
     val n = value.byte_len()
@@ -1746,9 +1752,40 @@ pub fn reverse_text_for_paint(value: text) -> text:
         var j = i + 1
         while j < n and vb[j] >= 128 and vb[j] < 192:
             j = j + 1
+        while j < n and utf8_cp_is_cluster_extend(utf8_cp_at(vb, j, n)):
+            j = j + 1
+            while j < n and vb[j] >= 128 and vb[j] < 192:
+                j = j + 1
         out = value.substring(i, j) + out
         i = j
     out
+
+# Codepoint whose UTF-8 sequence starts at byte `i` (bytes [i, n)).
+fn utf8_cp_at(vb: [u8], i: i64, n: i64) -> i64:
+    val b0 = vb[i] as i64
+    if b0 < 128 or i + 1 >= n:
+        return b0
+    val b1 = (vb[i + 1] as i64) & 63
+    if b0 < 224:
+        return ((b0 & 31) << 6) | b1
+    if i + 2 >= n:
+        return b0
+    val b2 = (vb[i + 2] as i64) & 63
+    if b0 < 240:
+        return ((b0 & 15) << 12) | (b1 << 6) | b2
+    if i + 3 >= n:
+        return b0
+    ((b0 & 7) << 18) | (b1 << 12) | (b2 << 6) | ((vb[i + 3] as i64) & 63)
+
+# Combining marks that attach to the preceding base: Combining Diacritical
+# Marks (+ Extended / Supplement / for Symbols / Half Marks), Hebrew points,
+# Arabic harakat, ZWJ and the variation selectors.
+fn utf8_cp_is_cluster_extend(cp: i64) -> bool:
+    (cp >= 0x0300 and cp <= 0x036F) or (cp >= 0x0591 and cp <= 0x05BD) or cp == 0x05BF or
+        (cp >= 0x05C1 and cp <= 0x05C2) or (cp >= 0x05C4 and cp <= 0x05C5) or cp == 0x05C7 or
+        (cp >= 0x0610 and cp <= 0x061A) or (cp >= 0x064B and cp <= 0x065F) or cp == 0x0670 or
+        (cp >= 0x1AB0 and cp <= 0x1AFF) or (cp >= 0x1DC0 and cp <= 0x1DFF) or cp == 0x200D or
+        (cp >= 0x20D0 and cp <= 0x20FF) or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xFE20 and cp <= 0xFE2F)
 
 
 
