@@ -161,3 +161,32 @@ no new evidence this lane.
 - **Listed 15 `src/os/compositor/` files:** 3 restored to `e274cd33719^` (`frame_pacer.spl`, `cursor.spl`, `vulkan_present_damage_gate.spl`), 9 modified since, and **3 still byte-identical to `e274cd33719`** (`simple_gui_hosted_wm.spl`, `simple_web_qemu_panel.spl`, `host_services/headless_display_adapter.spl`).
 - **Known `dirty_rect` damage:** `SIMPLE_LIB=src bin/simple test test/01_unit/os/compositor/dirty_rect_spec.spl --mode=interpreter` still reports `outcome=ERROR` (`34 total, 30 passed, 4 failed`; `DIRTY_REGION_MAX_RECTS` / `new_bounded` remain absent from `src/os/compositor/dirty_rect.spl`).
 - **Status:** `open`.
+
+## Update 2026-11-30 (lane p3-w1, release/1.0.0 `3c31accdba0`)
+
+Census by `git ls-tree -r` joins over `src examples`: of the 81 gutted files, 27
+restored, 41 modified since, 4 absent, **9 still == `e274cd33719` blob**. Because
+each is a pure deletion (0 added), restoring `e274cd33719^` is additive. Restored
+where tip still references the deleted code:
+
+- `src/os/services/nvfs/core/reflink.spl` — `reflink_replace_arena` is imported and
+  called by `nvfs/posix/fs_driver_impl.spl:21,467`. Pinned by 2 new examples in
+  `test/01_unit/os/services/nvfs/reflink_test.spl` (8/8 pass).
+- `src/os/kernel/arch/arm64/ramfb.spl` — `arm64_ramfb_scanout_checksum` is called at
+  `examples/09_embedded/simple_os/arch/arm64/gui_entry_desktop.spl:95`; its import
+  name was re-added. Not built (arm64 baremetal).
+- `src/verification/db_storage/DbStorage/Theorems.lean`,
+  `src/verification/ui_compositor/UiCompositor/Theorems.lean` — theorems required
+  by `check-simpleos-storage-formal-proofs.shs` / `check-simpleos-ui-policy-formal-proofs.shs`.
+  lake absent on this host; proofs unchecked.
+
+Remaining:
+- Still gutted, no tip reference found (owner): `examples/.../simpleos_nvme_fw/fw/durability_check.spl`,
+  `src/app/llm_caret/claude_full/query.spl`, `src/os/libc/simpleos_process_wait.c`,
+  `src/os/libc/simpleos_string_ext.c`, `src/verification/kernel_capabilities/KernelCapabilities/Basic.lean`.
+- Compositor files still == `e274cd33719` but mixed, not pure deletions:
+  `simple_gui_hosted_wm.spl` (+14/-74), `simple_web_qemu_panel.spl` (+4/-10),
+  `host_services/headless_display_adapter.spl` (+1/-4).
+- `dirty_rect` (`DIRTY_REGION_MAX_RECTS` / `new_bounded`) must be re-authored.
+
+Status: `open`.

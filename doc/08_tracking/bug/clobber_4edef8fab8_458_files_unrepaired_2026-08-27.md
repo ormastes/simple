@@ -245,3 +245,12 @@ wholesale, not as a one-off.
 - **Re-measured regeneration count (`4edef8fab8~1` vs `HEAD` across `src/**`):** **90 files / 20,864 lines** below baseline (down from 96 files / 20,852 lines on 2026-11-11, and 458 files / 32,530 lines on 2026-08-27).
 - **Breakdown:** 29 of the 90 are absent at their original paths (post-snapshot refactors/moves such as `40.mono/` absorbed into `50.mir/` and `70.backend/` plugins moved to `src/plugins/`), and 61 are surviving files with fewer lines than `4edef8fab8~1` without a completed per-file refactor-vs-loss disambiguation.
 - **Status:** `open` (partially repaired; final per-file audit over the 61 partial-shrink files remains open).
+
+## Update 2026-11-30 — resolved-duplicate
+
+- **Lane:** p3-w1. **Status:** `resolved-duplicate` of
+  `stale_snapshot_clobber_4edef8fab8e_2026-08-26` — both records describe the same
+  commit `4edef8fab8e` (single parent `993760b729f`); that record is canonical.
+- This record's unique open residue — the **61 surviving `src/` files** still below
+  their `4edef8fab8e~1` line count without a per-file refactor-vs-loss audit — is
+  carried into the canonical record as an open item.
