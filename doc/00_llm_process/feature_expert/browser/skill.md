@@ -488,3 +488,18 @@ Spec: `test/01_unit/browser_engine/form_control_chrome159_geometry_spec.spl`
   per tag, so a checkbox copied the text `<input>`'s cached style.
 - **No-doctype fixtures are quirks mode in Chrome**: `form` gets
   `margin-bottom: 1em`. Do not assert a y BELOW a `<form>` from such a fixture.
+
+## SimpleScript VM parse cache (2026-11-30)
+
+- `simple_script_vm.spl` parses each expression text once into a
+  `SimpleScriptExprPlan` (`_ss_plan_expr`, cached in `expr_plan_ids` /
+  `expr_plans`) and each plain statement line once into a
+  `SimpleScriptStmtPlan` (`_ss_plan_stmt`). `_eval_expr` only dispatches on
+  the cached plan kind. Plans hold STRUCTURE only: lambdas still push a fresh
+  fn and capture the env, map literals still allocate, string interpolation
+  still evaluates per run. Both caches reset in `install_document(.., true)`.
+- Globals resolve through `var_index` (name -> slot; global names are unique).
+  Frame and closure scopes stay linear (small, and may hold duplicates).
+- Trap: `simple_script_security_check` rejects any source containing `fs.`,
+  so a script variable named `fs` makes `execute` return false with no log.
+- Specs: `test/01_unit/lib/gc_async_mut/gpu/browser_engine/script/`.

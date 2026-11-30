@@ -141,6 +141,61 @@ class SimpleScriptExecFrame:
     names: [text]
     values: [SimpleScriptVal]
 
+# Expression plan kinds. A plan is the pure, text-only part of `_eval_expr`
+# (trim, paren unwrap, operator scan, postfix split) done once per source text.
+val SS_X_NONE: i64 = 0
+val SS_X_LAMBDA: i64 = 1
+val SS_X_OR: i64 = 2
+val SS_X_AND: i64 = 3
+val SS_X_CMP: i64 = 4
+val SS_X_ADD: i64 = 5
+val SS_X_SUB: i64 = 6
+val SS_X_MUL: i64 = 7
+val SS_X_NOT: i64 = 8
+val SS_X_NEG: i64 = 9
+val SS_X_STR: i64 = 10
+val SS_X_LIT: i64 = 11
+val SS_X_LIST: i64 = 12
+val SS_X_MAP: i64 = 13
+val SS_X_CALL_METHOD: i64 = 14
+val SS_X_CALL: i64 = 15
+val SS_X_INDEX: i64 = 16
+val SS_X_PROP: i64 = 17
+val SS_X_NAME: i64 = 18
+
+# Fields by kind: binary ops use a/b (op holds the operator); LAMBDA keeps
+# params in parts and the body in a; LIST items and CALL args live in parts;
+# MAP keys/values in keys/parts; LIT holds a constant or number in lit.
+class SimpleScriptExprPlan:
+    kind: i64
+    op: text
+    a: text
+    b: text
+    parts: [text]
+    keys: [text]
+    lit: SimpleScriptVal
+
+# Statement plan kinds for the plain (non-control-flow) statement tail of
+# `_exec_block`.
+val SS_S_EXPR: i64 = 0
+val SS_S_ASSIGN: i64 = 1
+val SS_S_SKIP: i64 = 2
+
+# Assignment target kinds
+val SS_T_VAR: i64 = 0
+val SS_T_INDEX: i64 = 1
+val SS_T_PROP: i64 = 2
+
+class SimpleScriptStmtPlan:
+    kind: i64
+    declare_local: bool
+    op: text
+    lhs: text
+    rhs: text
+    target: i64
+    recv: text
+    prop: text
+
 fn _ss_css_name(name: text) -> text:
     if name == "cssFloat":
         return "float"
@@ -770,6 +825,293 @@ fn _ss_split_postfix(expr: text) -> (text, text, text):
         return (recv, "prop", prop)
     ("", "", "")
 
+fn _ss_xplan(kind: i64, op: text, a: text, b: text, parts: [text]) -> SimpleScriptExprPlan:
+    SimpleScriptExprPlan(kind: kind, op: op, a: a, b: b, parts: parts, keys: [], lit: SimpleScriptVal.none())
+
+fn _ss_xplan_lit(v: SimpleScriptVal) -> SimpleScriptExprPlan:
+    SimpleScriptExprPlan(kind: SS_X_LIT, op: "", a: "", b: "", parts: [], keys: [], lit: v)
+
+# Pure parse of one expression text. Mirrors the decision order of the former
+# inline `_eval_expr` exactly, including every fall-through.
+fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
+    var expr = raw_expr.trim()
+    while _ss_is_wrapped_parens(expr):
+        expr = expr.substring(1, expr.byte_len() - 1).trim()
+    if expr == "":
+        return _ss_xplan(SS_X_NONE, "", "", "", [])
+
+    # Inline lambda expression: fn(p1, p2): body_expr
+    if expr.starts_with("fn("):
+        val lp: i64 = 2
+        var dp: i64 = 0
+        var rp: i64 = -1
+        var li: i64 = lp
+        val expr_blen = expr.byte_len()
+        while li < expr_blen:
+            val lb = expr.byte_at(li)
+            if lb == 40:
+                dp = dp + 1
+            elif lb == 41:
+                dp = dp - 1
+                if dp == 0:
+                    rp = li
+                    break
+            li = li + 1
+        if rp > lp:
+            val after_rp = expr.substring(rp + 1, expr.byte_len()).trim()
+            if after_rp.starts_with(":"):
+                val p_raw = expr.substring(lp + 1, rp).trim()
+                var params: [text] = []
+                if p_raw != "":
+                    for p in p_raw.split(","):
+                        params.push(p.trim())
+                val body_expr = after_rp.substring(1, after_rp.byte_len()).trim()
+                return _ss_xplan(SS_X_LAMBDA, "", body_expr, "", params)
+
+    val op_mask = _ss_top_level_op_mask(expr)
+
+    # Binary operators from lowest to highest precedence (guarded by op_mask)
+    if (op_mask & (SS_OP_OR_WORD | SS_OP_PIPE)) != 0:
+        val or_word_idx = if (op_mask & SS_OP_OR_WORD) != 0: _ss_find_top_level_op(expr, " or ") else: -1
+        val or_sym_idx = if (op_mask & SS_OP_PIPE) != 0: _ss_find_top_level_op(expr, "||") else: -1
+        var or_idx: i64 = -1
+        var or_len: i64 = 0
+        if or_word_idx > or_idx:
+            or_idx = or_word_idx
+            or_len = 4
+        if or_sym_idx > or_idx:
+            or_idx = or_sym_idx
+            or_len = 2
+        if or_idx >= 0:
+            return _ss_xplan(SS_X_OR, "", expr.substring(0, or_idx), expr.substring(or_idx + or_len, expr.byte_len()), [])
+
+    if (op_mask & (SS_OP_AND_WORD | SS_OP_AMP)) != 0:
+        val and_word_idx = if (op_mask & SS_OP_AND_WORD) != 0: _ss_find_top_level_op(expr, " and ") else: -1
+        val and_sym_idx = if (op_mask & SS_OP_AMP) != 0: _ss_find_top_level_op(expr, "&&") else: -1
+        var and_idx: i64 = -1
+        var and_len: i64 = 0
+        if and_word_idx > and_idx:
+            and_idx = and_word_idx
+            and_len = 5
+        if and_sym_idx > and_idx:
+            and_idx = and_sym_idx
+            and_len = 2
+        if and_idx >= 0:
+            return _ss_xplan(SS_X_AND, "", expr.substring(0, and_idx), expr.substring(and_idx + and_len, expr.byte_len()), [])
+
+    if (op_mask & (SS_OP_EQ | SS_OP_LT | SS_OP_GT)) != 0:
+        val has_eq = (op_mask & SS_OP_EQ) != 0
+        val has_bang = (op_mask & SS_OP_BANG) != 0
+        val has_lt = (op_mask & SS_OP_LT) != 0
+        val has_gt = (op_mask & SS_OP_GT) != 0
+        val eq3_idx = if has_eq: _ss_find_top_level_op(expr, "===") else: -1
+        val ne3_idx = if has_eq and has_bang: _ss_find_top_level_op(expr, "!==") else: -1
+        val eq_idx = if has_eq: _ss_find_top_level_op(expr, "==") else: -1
+        val ne_idx = if has_eq and has_bang: _ss_find_top_level_op(expr, "!=") else: -1
+        val le_idx = if has_eq and has_lt: _ss_find_top_level_op(expr, "<=") else: -1
+        val ge_idx = if has_eq and has_gt: _ss_find_top_level_op(expr, ">=") else: -1
+        val lt_idx = if has_lt: _ss_find_top_level_op(expr, "<") else: -1
+        val gt_idx = if has_gt: _ss_find_top_level_op(expr, ">") else: -1
+        var cmp_idx: i64 = -1
+        var cmp_op = ""
+        if eq3_idx > cmp_idx:
+            cmp_idx = eq3_idx
+            cmp_op = "==="
+        if ne3_idx > cmp_idx:
+            cmp_idx = ne3_idx
+            cmp_op = "!=="
+        if eq_idx > cmp_idx:
+            cmp_idx = eq_idx
+            cmp_op = "=="
+        if ne_idx > cmp_idx:
+            cmp_idx = ne_idx
+            cmp_op = "!="
+        if le_idx > cmp_idx:
+            cmp_idx = le_idx
+            cmp_op = "<="
+        if ge_idx > cmp_idx:
+            cmp_idx = ge_idx
+            cmp_op = ">="
+        if lt_idx > cmp_idx and lt_idx != le_idx:
+            cmp_idx = lt_idx
+            cmp_op = "<"
+        if gt_idx > cmp_idx and gt_idx != ge_idx:
+            cmp_idx = gt_idx
+            cmp_op = ">"
+        if cmp_idx >= 0:
+            return _ss_xplan(SS_X_CMP, cmp_op, expr.substring(0, cmp_idx), expr.substring(cmp_idx + cmp_op.byte_len(), expr.byte_len()), [])
+
+    if (op_mask & (SS_OP_PLUS | SS_OP_MINUS)) != 0:
+        val add_idx = if (op_mask & SS_OP_PLUS) != 0: _ss_find_top_level_op(expr, "+") else: -1
+        val sub_idx = if (op_mask & SS_OP_MINUS) != 0: _ss_find_top_level_op(expr, "-") else: -1
+        if add_idx > 0 and add_idx > sub_idx:
+            return _ss_xplan(SS_X_ADD, "", expr.substring(0, add_idx), expr.substring(add_idx + 1, expr.byte_len()), [])
+        if sub_idx > 0 and sub_idx > add_idx:
+            return _ss_xplan(SS_X_SUB, "", expr.substring(0, sub_idx), expr.substring(sub_idx + 1, expr.byte_len()), [])
+
+    if (op_mask & (SS_OP_STAR | SS_OP_SLASH | SS_OP_PERCENT)) != 0:
+        val mul_idx = if (op_mask & SS_OP_STAR) != 0: _ss_find_top_level_op(expr, "*") else: -1
+        val div_idx = if (op_mask & SS_OP_SLASH) != 0: _ss_find_top_level_op(expr, "/") else: -1
+        val mod_idx = if (op_mask & SS_OP_PERCENT) != 0: _ss_find_top_level_op(expr, "%") else: -1
+        var mul_pos: i64 = -1
+        var mul_op = ""
+        if mul_idx > mul_pos:
+            mul_pos = mul_idx
+            mul_op = "*"
+        if div_idx > mul_pos:
+            mul_pos = div_idx
+            mul_op = "/"
+        if mod_idx > mul_pos:
+            mul_pos = mod_idx
+            mul_op = "%"
+        if mul_pos > 0:
+            return _ss_xplan(SS_X_MUL, mul_op, expr.substring(0, mul_pos), expr.substring(mul_pos + 1, expr.byte_len()), [])
+
+    # Unary operators
+    if expr.starts_with("not "):
+        return _ss_xplan(SS_X_NOT, "", expr.substring(4, expr.byte_len()), "", [])
+    if expr.byte_at(0) == 33:
+        return _ss_xplan(SS_X_NOT, "", expr.substring(1, expr.byte_len()), "", [])
+    if expr.byte_at(0) == 45:
+        return _ss_xplan(SS_X_NEG, "", expr.substring(1, expr.byte_len()), "", [])
+
+    # Literals
+    val first_ch_b = expr.byte_at(0)
+    if (first_ch_b == 34 or first_ch_b == 39) and _ss_is_quoted_literal(expr):
+        return _ss_xplan(SS_X_STR, "", expr, "", [])
+    if expr == "true": return _ss_xplan_lit(SimpleScriptVal.from_bool(true))
+    if expr == "false": return _ss_xplan_lit(SimpleScriptVal.from_bool(false))
+    if expr == "nil" or expr == "null" or expr == "undefined": return _ss_xplan_lit(SimpleScriptVal.none())
+    if expr == "document": return _ss_xplan_lit(SimpleScriptVal.obj("global_document", -1))
+    if expr == "window" or expr == "self" or expr == "globalThis": return _ss_xplan_lit(SimpleScriptVal.obj("global_window", -2))
+    if expr == "console": return _ss_xplan_lit(SimpleScriptVal.obj("global_console", -1))
+    if expr == "Math": return _ss_xplan_lit(SimpleScriptVal.obj("global_math", -1))
+    if expr == "event" or expr == "ev": return _ss_xplan_lit(SimpleScriptVal.obj("event", -1))
+
+    val expr_last_b = expr.byte_at(expr.byte_len() - 1)
+    if first_ch_b == 91 and expr_last_b == 93:
+        val inner_list = expr.substring(1, expr.byte_len() - 1).trim()
+        return _ss_xplan(SS_X_LIST, "", "", "", _ss_split_top_level_args(inner_list))
+
+    if first_ch_b == 123 and expr_last_b == 125:
+        val inner_map = expr.substring(1, expr.byte_len() - 1).trim()
+        var mkeys: [text] = []
+        var mvals: [text] = []
+        for part in _ss_split_top_level_args(inner_map):
+            val colon = _ss_find_top_level_char(part, ":", false)
+            if colon > 0:
+                mkeys.push(part.substring(0, colon).trim())
+                mvals.push(part.substring(colon + 1, part.byte_len()).trim())
+        return SimpleScriptExprPlan(kind: SS_X_MAP, op: "", a: "", b: "", parts: mvals, keys: mkeys, lit: SimpleScriptVal.none())
+
+    # Postfix calls / index / property access (skip scan if no '(', '[', '.' at top level)
+    if (op_mask & (SS_OP_LPAREN | SS_OP_LBRACK | SS_OP_DOT)) != 0:
+        val postfix = _ss_split_postfix(expr)
+        val recv_expr = postfix.0
+        val pkind = postfix.1
+        val payload = postfix.2
+        if pkind == "call":
+            val arg_exprs = _ss_split_top_level_args(payload)
+            val recv_post = _ss_split_postfix(recv_expr)
+            if recv_post.1 == "prop":
+                return _ss_xplan(SS_X_CALL_METHOD, "", recv_post.0, recv_post.2, arg_exprs)
+            return _ss_xplan(SS_X_CALL, "", recv_expr, "", arg_exprs)
+        if pkind == "index":
+            return _ss_xplan(SS_X_INDEX, "", recv_expr, payload, [])
+        if pkind == "prop":
+            return _ss_xplan(SS_X_PROP, "", recv_expr, payload, [])
+
+    # Numeric literal?
+    if val Some(nv) = _ss_parse_number_literal(expr):
+        return _ss_xplan_lit(nv)
+
+    # Variable or function name lookup
+    _ss_xplan(SS_X_NAME, "", expr, "", [])
+
+# Pure parse of one plain statement line: assignment (with its operator and
+# target split) or expression statement. Mirrors the former inline checks of
+# `_exec_block` and `_exec_assignment`.
+fn _ss_plan_stmt(line: text) -> SimpleScriptStmtPlan:
+    var plan = SimpleScriptStmtPlan(kind: SS_S_EXPR, declare_local: false, op: "", lhs: "", rhs: "", target: SS_T_VAR, recv: "", prop: "")
+    val stmt_has_decl = line.starts_with("val ") or line.starts_with("var ")
+    val stmt_mask = if stmt_has_decl: SS_OP_EQ else: _ss_top_level_op_mask(line)
+    if not (stmt_has_decl or (stmt_mask & SS_OP_EQ) != 0):
+        return plan
+    val eq_pos = if stmt_has_decl: -1 else: _ss_find_top_level_char(line, "=", false)
+    var is_cmp_eq = false
+    if eq_pos >= 0:
+        val eq_next_eq = eq_pos + 1 < line.byte_len() and line.byte_at(eq_pos + 1) == 61
+        val eq_prev_b = if eq_pos > 0: line.byte_at(eq_pos - 1) else: -1
+        if eq_next_eq or eq_prev_b == 61 or eq_prev_b == 33 or eq_prev_b == 60 or eq_prev_b == 62:
+            val eq2 = _ss_find_top_level_op(line, "==")
+            val eq3 = _ss_find_top_level_op(line, "===")
+            val ne2 = _ss_find_top_level_op(line, "!=")
+            val ne3 = _ss_find_top_level_op(line, "!==")
+            val le = _ss_find_top_level_op(line, "<=")
+            val ge = _ss_find_top_level_op(line, ">=")
+            is_cmp_eq = (eq_pos == eq2 or eq_pos == eq3 or (ne2 >= 0 and eq_pos == ne2 + 1) or (ne3 >= 0 and eq_pos == ne3 + 1) or (le >= 0 and eq_pos == le + 1) or (ge >= 0 and eq_pos == ge + 1))
+    if not (stmt_has_decl or (eq_pos > 0 and not is_cmp_eq)):
+        return plan
+
+    # Assignment statement
+    plan.kind = SS_S_SKIP
+    var s = line.trim()
+    if s.starts_with("val "):
+        plan.declare_local = true
+        s = s.substring(4, s.byte_len()).trim()
+    elif s.starts_with("var "):
+        plan.declare_local = true
+        s = s.substring(4, s.byte_len()).trim()
+
+    var op = "="
+    var op_pos: i64 = -1
+    val s_mask = _ss_top_level_op_mask(s)
+    if (s_mask & SS_OP_EQ) != 0:
+        if (s_mask & SS_OP_PLUS) != 0:
+            val p = _ss_find_top_level_op(s, "+=")
+            if p > 0:
+                op = "+="
+                op_pos = p
+        if op_pos < 0 and (s_mask & SS_OP_MINUS) != 0:
+            val p = _ss_find_top_level_op(s, "-=")
+            if p > 0:
+                op = "-="
+                op_pos = p
+        if op_pos < 0 and (s_mask & SS_OP_STAR) != 0:
+            val p = _ss_find_top_level_op(s, "*=")
+            if p > 0:
+                op = "*="
+                op_pos = p
+        if op_pos < 0 and (s_mask & SS_OP_SLASH) != 0:
+            val p = _ss_find_top_level_op(s, "/=")
+            if p > 0:
+                op = "/="
+                op_pos = p
+        if op_pos < 0 and (s_mask & SS_OP_PERCENT) != 0:
+            val p = _ss_find_top_level_op(s, "%=")
+            if p > 0:
+                op = "%="
+                op_pos = p
+        if op_pos < 0:
+            op_pos = _ss_find_top_level_char(s, "=", false)
+            op = "="
+    if op_pos <= 0:
+        return plan
+    plan.kind = SS_S_ASSIGN
+    plan.op = op
+    val lhs = s.substring(0, op_pos).trim()
+    plan.lhs = lhs
+    plan.rhs = s.substring(op_pos + op.byte_len(), s.byte_len()).trim()
+    if _ss_split_postfix(lhs).1 == "index":
+        plan.target = SS_T_INDEX
+        return plan
+    val dot = _ss_find_top_level_char(lhs, ".", true)
+    if dot > 0:
+        plan.target = SS_T_PROP
+        plan.recv = lhs.substring(0, dot).trim()
+        plan.prop = lhs.substring(dot + 1, lhs.byte_len()).trim()
+    plan
+
 pub fn simple_script_security_check(source: text) -> text:
     val lo = source.lower()
     if lo.contains("rt_process_run") or lo.contains("host.shell") or lo.contains("shell("):
@@ -870,6 +1212,13 @@ pub class SimpleScriptDomVm:
     id_to_node_id: Dict<text, i64>
     nid_to_node: Dict<i64, BeDomNode>
     node_cache_valid: bool
+    # Name -> slot in var_names/var_values (global names are unique)
+    var_index: Dict<text, i64>
+    # Parse caches keyed by source text -> index into the plan lists
+    expr_plan_ids: Dict<text, i64>
+    expr_plans: [SimpleScriptExprPlan]
+    stmt_plan_ids: Dict<text, i64>
+    stmt_plans: [SimpleScriptStmtPlan]
 
 impl SimpleScriptDomVm:
     static fn new(console: ConsoleBuffer) -> SimpleScriptDomVm:
@@ -917,7 +1266,12 @@ impl SimpleScriptDomVm:
             error: "",
             id_to_node_id: {},
             nid_to_node: {},
-            node_cache_valid: false
+            node_cache_valid: false,
+            var_index: {},
+            expr_plan_ids: {},
+            expr_plans: [],
+            stmt_plan_ids: {},
+            stmt_plans: []
         )
 
     # reason: matches SimpleScriptExecutor.install_document_state document replacement flag
@@ -937,6 +1291,11 @@ impl SimpleScriptDomVm:
             self.title_dirty = false
             self.var_names = []
             self.var_values = []
+            self.var_index = {}
+            self.expr_plan_ids = {}
+            self.expr_plans = []
+            self.stmt_plan_ids = {}
+            self.stmt_plans = []
             self.fns = []
             self.closure_envs_names = []
             self.closure_envs_vals = []
@@ -1058,23 +1417,13 @@ impl SimpleScriptDomVm:
                 if cnames[ci] == name:
                     return Some(cvals[ci])
                 ci = ci - 1
-        var g = self.var_names.len() - 1
-        while g >= 0:
-            if self.var_names[g] == name:
-                return Some(self.var_values[g])
-            g = g - 1
+        if self.var_index.contains_key(name):
+            return Some(self.var_values[self.var_index[name]])
         None
 
     me _set_var(mut frame: SimpleScriptExecFrame, name: text, value: SimpleScriptVal, declare_local: bool):
         if frame.is_module:
-            var gi: i64 = 0
-            while gi < self.var_names.len():
-                if self.var_names[gi] == name:
-                    self.var_values[gi] = value
-                    return
-                gi = gi + 1
-            self.var_names.push(name)
-            self.var_values.push(value)
+            self._set_global(name, value)
             return
         if declare_local:
             var i: i64 = 0
@@ -1120,12 +1469,13 @@ impl SimpleScriptDomVm:
                     self.closure_envs_vals[frame.closure_env_id] = cvals
                     return
                 ci = ci - 1
-        var gi = self.var_names.len() - 1
-        while gi >= 0:
-            if self.var_names[gi] == name:
-                self.var_values[gi] = value
-                return
-            gi = gi - 1
+        self._set_global(name, value)
+
+    me _set_global(name: text, value: SimpleScriptVal):
+        if self.var_index.contains_key(name):
+            self.var_values[self.var_index[name]] = value
+            return
+        self.var_index[name] = self.var_names.len()
         self.var_names.push(name)
         self.var_values.push(value)
 
@@ -2172,398 +2522,241 @@ impl SimpleScriptDomVm:
         if recv.kind == "map":
             self._map_set_key(recv.node_id, prop, value)
 
+    me _expr_plan(raw_expr: text) -> SimpleScriptExprPlan:
+        if self.expr_plan_ids.contains_key(raw_expr):
+            return self.expr_plans[self.expr_plan_ids[raw_expr]]
+        val plan = _ss_plan_expr(raw_expr)
+        self.expr_plan_ids[raw_expr] = self.expr_plans.len()
+        self.expr_plans.push(plan)
+        plan
+
     me _eval_expr(raw_expr: text, mut frame: SimpleScriptExecFrame, depth: i64) -> SimpleScriptVal:
         if depth > 64:
             return SimpleScriptVal.none()
-        var expr = raw_expr.trim()
-        while _ss_is_wrapped_parens(expr):
-            expr = expr.substring(1, expr.byte_len() - 1).trim()
-        if expr == "":
+        val p = self._expr_plan(raw_expr)
+        val kind = p.kind
+        if kind == SS_X_NAME:
+            if val Some(v) = self._get_var(frame, p.a):
+                return v
+            var fi = self.fns.len() - 1
+            while fi >= 0:
+                if self.fns[fi].name == p.a:
+                    return SimpleScriptVal.fn_ref(fi, p.a)
+                fi = fi - 1
+            return SimpleScriptVal.none()
+        if kind == SS_X_LIT:
+            return p.lit
+        if kind == SS_X_NONE:
             return SimpleScriptVal.none()
 
-        # Inline lambda expression: fn(p1, p2): body_expr
-        if expr.starts_with("fn("):
-            val lp: i64 = 2
-            var dp: i64 = 0
-            var rp: i64 = -1
-            var li: i64 = lp
-            val expr_blen = expr.byte_len()
-            while li < expr_blen:
-                val lb = expr.byte_at(li)
-                if lb == 40:
-                    dp = dp + 1
-                elif lb == 41:
-                    dp = dp - 1
-                    if dp == 0:
-                        rp = li
-                        break
-                li = li + 1
-            if rp > lp:
-                val after_rp = expr.substring(rp + 1, expr.byte_len()).trim()
-                if after_rp.starts_with(":"):
-                    val p_raw = expr.substring(lp + 1, rp).trim()
-                    var params: [text] = []
-                    if p_raw != "":
-                        for p in p_raw.split(","):
-                            params.push(p.trim())
-                    val body_expr = after_rp.substring(1, after_rp.byte_len()).trim()
-                    var b_lines: [text] = []
-                    var b_indents: [i64] = []
-                    if body_expr != "":
-                        b_lines.push("return " + body_expr)
-                        b_indents.push(0)
-                    val env_id = self._capture_closure_env(frame)
-                    val fn_idx = self.fns.len()
-                    val fname = "__ss_lambda_{fn_idx}"
-                    self.fns.push(SimpleScriptFn(
-                        name: fname,
-                        params: params,
-                        body_lines: b_lines,
-                        body_indents: b_indents,
-                        closure_env_id: env_id
-                    ))
-                    return SimpleScriptVal.fn_ref(fn_idx, fname)
+        if kind == SS_X_LAMBDA:
+            var b_lines: [text] = []
+            var b_indents: [i64] = []
+            if p.a != "":
+                b_lines.push("return " + p.a)
+                b_indents.push(0)
+            val env_id = self._capture_closure_env(frame)
+            val fn_idx = self.fns.len()
+            val fname = "__ss_lambda_{fn_idx}"
+            self.fns.push(SimpleScriptFn(
+                name: fname,
+                params: p.parts,
+                body_lines: b_lines,
+                body_indents: b_indents,
+                closure_env_id: env_id
+            ))
+            return SimpleScriptVal.fn_ref(fn_idx, fname)
 
-        val op_mask = _ss_top_level_op_mask(expr)
+        if kind == SS_X_OR:
+            val lv = self._eval_expr(p.a, frame, depth + 1)
+            if lv.is_truthy():
+                return SimpleScriptVal.from_bool(true)
+            val rv = self._eval_expr(p.b, frame, depth + 1)
+            return SimpleScriptVal.from_bool(rv.is_truthy())
 
-        # Binary operators from lowest to highest precedence (guarded by op_mask)
-        if (op_mask & (SS_OP_OR_WORD | SS_OP_PIPE)) != 0:
-            val or_word_idx = if (op_mask & SS_OP_OR_WORD) != 0: _ss_find_top_level_op(expr, " or ") else: -1
-            val or_sym_idx = if (op_mask & SS_OP_PIPE) != 0: _ss_find_top_level_op(expr, "||") else: -1
-            var or_idx: i64 = -1
-            var or_len: i64 = 0
-            if or_word_idx > or_idx:
-                or_idx = or_word_idx
-                or_len = 4
-            if or_sym_idx > or_idx:
-                or_idx = or_sym_idx
-                or_len = 2
-            if or_idx >= 0:
-                val lv = self._eval_expr(expr.substring(0, or_idx), frame, depth + 1)
-                if lv.is_truthy():
-                    return SimpleScriptVal.from_bool(true)
-                val rv = self._eval_expr(expr.substring(or_idx + or_len, expr.byte_len()), frame, depth + 1)
-                return SimpleScriptVal.from_bool(rv.is_truthy())
+        if kind == SS_X_AND:
+            val lv = self._eval_expr(p.a, frame, depth + 1)
+            if not lv.is_truthy():
+                return SimpleScriptVal.from_bool(false)
+            val rv = self._eval_expr(p.b, frame, depth + 1)
+            return SimpleScriptVal.from_bool(rv.is_truthy())
 
-        if (op_mask & (SS_OP_AND_WORD | SS_OP_AMP)) != 0:
-            val and_word_idx = if (op_mask & SS_OP_AND_WORD) != 0: _ss_find_top_level_op(expr, " and ") else: -1
-            val and_sym_idx = if (op_mask & SS_OP_AMP) != 0: _ss_find_top_level_op(expr, "&&") else: -1
-            var and_idx: i64 = -1
-            var and_len: i64 = 0
-            if and_word_idx > and_idx:
-                and_idx = and_word_idx
-                and_len = 5
-            if and_sym_idx > and_idx:
-                and_idx = and_sym_idx
-                and_len = 2
-            if and_idx >= 0:
-                val lv = self._eval_expr(expr.substring(0, and_idx), frame, depth + 1)
-                if not lv.is_truthy():
-                    return SimpleScriptVal.from_bool(false)
-                val rv = self._eval_expr(expr.substring(and_idx + and_len, expr.byte_len()), frame, depth + 1)
-                return SimpleScriptVal.from_bool(rv.is_truthy())
+        if kind == SS_X_CMP:
+            val cmp_op = p.op
+            val lv = self._eval_expr(p.a, frame, depth + 1)
+            val rv = self._eval_expr(p.b, frame, depth + 1)
+            if cmp_op == "==" or cmp_op == "===":
+                if lv.kind == "none" or rv.kind == "none":
+                    return SimpleScriptVal.from_bool(lv.kind == rv.kind)
+                if lv.kind == "bool" and rv.kind == "bool":
+                    return SimpleScriptVal.from_bool(lv.bool_val == rv.bool_val)
+                if (lv.kind == "int" or lv.kind == "float") and (rv.kind == "int" or rv.kind == "float"):
+                    return SimpleScriptVal.from_bool(lv.as_float() == rv.as_float())
+                return SimpleScriptVal.from_bool(lv.as_text() == rv.as_text())
+            if cmp_op == "!=" or cmp_op == "!==":
+                if lv.kind == "none" or rv.kind == "none":
+                    return SimpleScriptVal.from_bool(lv.kind != rv.kind)
+                if (lv.kind == "int" or lv.kind == "float") and (rv.kind == "int" or rv.kind == "float"):
+                    return SimpleScriptVal.from_bool(lv.as_float() != rv.as_float())
+                return SimpleScriptVal.from_bool(lv.as_text() != rv.as_text())
+            if cmp_op == "<": return SimpleScriptVal.from_bool(lv.as_float() < rv.as_float())
+            if cmp_op == "<=": return SimpleScriptVal.from_bool(lv.as_float() <= rv.as_float())
+            if cmp_op == ">": return SimpleScriptVal.from_bool(lv.as_float() > rv.as_float())
+            return SimpleScriptVal.from_bool(lv.as_float() >= rv.as_float())
 
-        if (op_mask & (SS_OP_EQ | SS_OP_LT | SS_OP_GT)) != 0:
-            val has_eq = (op_mask & SS_OP_EQ) != 0
-            val has_bang = (op_mask & SS_OP_BANG) != 0
-            val has_lt = (op_mask & SS_OP_LT) != 0
-            val has_gt = (op_mask & SS_OP_GT) != 0
-            val eq3_idx = if has_eq: _ss_find_top_level_op(expr, "===") else: -1
-            val ne3_idx = if has_eq and has_bang: _ss_find_top_level_op(expr, "!==") else: -1
-            val eq_idx = if has_eq: _ss_find_top_level_op(expr, "==") else: -1
-            val ne_idx = if has_eq and has_bang: _ss_find_top_level_op(expr, "!=") else: -1
-            val le_idx = if has_eq and has_lt: _ss_find_top_level_op(expr, "<=") else: -1
-            val ge_idx = if has_eq and has_gt: _ss_find_top_level_op(expr, ">=") else: -1
-            val lt_idx = if has_lt: _ss_find_top_level_op(expr, "<") else: -1
-            val gt_idx = if has_gt: _ss_find_top_level_op(expr, ">") else: -1
-            var cmp_idx: i64 = -1
-            var cmp_op = ""
-            if eq3_idx > cmp_idx:
-                cmp_idx = eq3_idx
-                cmp_op = "==="
-            if ne3_idx > cmp_idx:
-                cmp_idx = ne3_idx
-                cmp_op = "!=="
-            if eq_idx > cmp_idx:
-                cmp_idx = eq_idx
-                cmp_op = "=="
-            if ne_idx > cmp_idx:
-                cmp_idx = ne_idx
-                cmp_op = "!="
-            if le_idx > cmp_idx:
-                cmp_idx = le_idx
-                cmp_op = "<="
-            if ge_idx > cmp_idx:
-                cmp_idx = ge_idx
-                cmp_op = ">="
-            if lt_idx > cmp_idx and lt_idx != le_idx:
-                cmp_idx = lt_idx
-                cmp_op = "<"
-            if gt_idx > cmp_idx and gt_idx != ge_idx:
-                cmp_idx = gt_idx
-                cmp_op = ">"
-            if cmp_idx >= 0:
-                val lv = self._eval_expr(expr.substring(0, cmp_idx), frame, depth + 1)
-                val rv = self._eval_expr(expr.substring(cmp_idx + cmp_op.byte_len(), expr.byte_len()), frame, depth + 1)
-                if cmp_op == "==" or cmp_op == "===":
-                    if lv.kind == "none" or rv.kind == "none":
-                        return SimpleScriptVal.from_bool(lv.kind == rv.kind)
-                    if lv.kind == "bool" and rv.kind == "bool":
-                        return SimpleScriptVal.from_bool(lv.bool_val == rv.bool_val)
-                    if (lv.kind == "int" or lv.kind == "float") and (rv.kind == "int" or rv.kind == "float"):
-                        return SimpleScriptVal.from_bool(lv.as_float() == rv.as_float())
-                    return SimpleScriptVal.from_bool(lv.as_text() == rv.as_text())
-                if cmp_op == "!=" or cmp_op == "!==":
-                    if lv.kind == "none" or rv.kind == "none":
-                        return SimpleScriptVal.from_bool(lv.kind != rv.kind)
-                    if (lv.kind == "int" or lv.kind == "float") and (rv.kind == "int" or rv.kind == "float"):
-                        return SimpleScriptVal.from_bool(lv.as_float() != rv.as_float())
-                    return SimpleScriptVal.from_bool(lv.as_text() != rv.as_text())
-                if cmp_op == "<": return SimpleScriptVal.from_bool(lv.as_float() < rv.as_float())
-                if cmp_op == "<=": return SimpleScriptVal.from_bool(lv.as_float() <= rv.as_float())
-                if cmp_op == ">": return SimpleScriptVal.from_bool(lv.as_float() > rv.as_float())
-                if cmp_op == ">=": return SimpleScriptVal.from_bool(lv.as_float() >= rv.as_float())
+        if kind == SS_X_ADD:
+            val lv = self._eval_expr(p.a, frame, depth + 1)
+            val rv = self._eval_expr(p.b, frame, depth + 1)
+            if lv.kind == "text" or rv.kind == "text":
+                return SimpleScriptVal.from_text(lv.as_text() + rv.as_text())
+            if lv.kind == "float" or rv.kind == "float":
+                return SimpleScriptVal.from_float(lv.as_float() + rv.as_float())
+            return SimpleScriptVal.from_int(lv.as_int() + rv.as_int())
+        if kind == SS_X_SUB:
+            val lv = self._eval_expr(p.a, frame, depth + 1)
+            val rv = self._eval_expr(p.b, frame, depth + 1)
+            if lv.kind == "float" or rv.kind == "float":
+                return SimpleScriptVal.from_float(lv.as_float() - rv.as_float())
+            return SimpleScriptVal.from_int(lv.as_int() - rv.as_int())
 
-        if (op_mask & (SS_OP_PLUS | SS_OP_MINUS)) != 0:
-            val add_idx = if (op_mask & SS_OP_PLUS) != 0: _ss_find_top_level_op(expr, "+") else: -1
-            val sub_idx = if (op_mask & SS_OP_MINUS) != 0: _ss_find_top_level_op(expr, "-") else: -1
-            if add_idx > 0 and add_idx > sub_idx:
-                val lv = self._eval_expr(expr.substring(0, add_idx), frame, depth + 1)
-                val rv = self._eval_expr(expr.substring(add_idx + 1, expr.byte_len()), frame, depth + 1)
-                if lv.kind == "text" or rv.kind == "text":
-                    return SimpleScriptVal.from_text(lv.as_text() + rv.as_text())
+        if kind == SS_X_MUL:
+            val mul_op = p.op
+            val lv = self._eval_expr(p.a, frame, depth + 1)
+            val rv = self._eval_expr(p.b, frame, depth + 1)
+            if mul_op == "*":
                 if lv.kind == "float" or rv.kind == "float":
-                    return SimpleScriptVal.from_float(lv.as_float() + rv.as_float())
-                return SimpleScriptVal.from_int(lv.as_int() + rv.as_int())
-            if sub_idx > 0 and sub_idx > add_idx:
-                val lv = self._eval_expr(expr.substring(0, sub_idx), frame, depth + 1)
-                val rv = self._eval_expr(expr.substring(sub_idx + 1, expr.byte_len()), frame, depth + 1)
-                if lv.kind == "float" or rv.kind == "float":
-                    return SimpleScriptVal.from_float(lv.as_float() - rv.as_float())
-                return SimpleScriptVal.from_int(lv.as_int() - rv.as_int())
+                    return SimpleScriptVal.from_float(lv.as_float() * rv.as_float())
+                return SimpleScriptVal.from_int(lv.as_int() * rv.as_int())
+            if mul_op == "/":
+                val denom = rv.as_float()
+                if denom == 0.0: return SimpleScriptVal.from_int(0)
+                if lv.kind == "int" and rv.kind == "int" and rv.as_int() != 0:
+                    return SimpleScriptVal.from_int(lv.as_int() / rv.as_int())
+                return SimpleScriptVal.from_float(lv.as_float() / denom)
+            val m = rv.as_int()
+            if m == 0: return SimpleScriptVal.from_int(0)
+            return SimpleScriptVal.from_int(lv.as_int() % m)
 
-        if (op_mask & (SS_OP_STAR | SS_OP_SLASH | SS_OP_PERCENT)) != 0:
-            val mul_idx = if (op_mask & SS_OP_STAR) != 0: _ss_find_top_level_op(expr, "*") else: -1
-            val div_idx = if (op_mask & SS_OP_SLASH) != 0: _ss_find_top_level_op(expr, "/") else: -1
-            val mod_idx = if (op_mask & SS_OP_PERCENT) != 0: _ss_find_top_level_op(expr, "%") else: -1
-            var mul_pos: i64 = -1
-            var mul_op = ""
-            if mul_idx > mul_pos:
-                mul_pos = mul_idx
-                mul_op = "*"
-            if div_idx > mul_pos:
-                mul_pos = div_idx
-                mul_op = "/"
-            if mod_idx > mul_pos:
-                mul_pos = mod_idx
-                mul_op = "%"
-            if mul_pos > 0:
-                val lv = self._eval_expr(expr.substring(0, mul_pos), frame, depth + 1)
-                val rv = self._eval_expr(expr.substring(mul_pos + 1, expr.byte_len()), frame, depth + 1)
-                if mul_op == "*":
-                    if lv.kind == "float" or rv.kind == "float":
-                        return SimpleScriptVal.from_float(lv.as_float() * rv.as_float())
-                    return SimpleScriptVal.from_int(lv.as_int() * rv.as_int())
-                if mul_op == "/":
-                    val denom = rv.as_float()
-                    if denom == 0.0: return SimpleScriptVal.from_int(0)
-                    if lv.kind == "int" and rv.kind == "int" and rv.as_int() != 0:
-                        return SimpleScriptVal.from_int(lv.as_int() / rv.as_int())
-                    return SimpleScriptVal.from_float(lv.as_float() / denom)
-                val m = rv.as_int()
-                if m == 0: return SimpleScriptVal.from_int(0)
-                return SimpleScriptVal.from_int(lv.as_int() % m)
-
-        # Unary operators
-        if expr.starts_with("not "):
-            val inner = self._eval_expr(expr.substring(4, expr.byte_len()), frame, depth + 1)
+        if kind == SS_X_NOT:
+            val inner = self._eval_expr(p.a, frame, depth + 1)
             return SimpleScriptVal.from_bool(not inner.is_truthy())
-        if expr.byte_at(0) == 33:
-            val inner = self._eval_expr(expr.substring(1, expr.byte_len()), frame, depth + 1)
-            return SimpleScriptVal.from_bool(not inner.is_truthy())
-        if expr.byte_at(0) == 45:
-            val inner = self._eval_expr(expr.substring(1, expr.byte_len()), frame, depth + 1)
+        if kind == SS_X_NEG:
+            val inner = self._eval_expr(p.a, frame, depth + 1)
             if inner.kind == "float":
                 return SimpleScriptVal.from_float(-inner.as_float())
             return SimpleScriptVal.from_int(-inner.as_int())
 
-        # Literals
-        val first_ch_b = expr.byte_at(0)
-        if (first_ch_b == 34 or first_ch_b == 39) and _ss_is_quoted_literal(expr):
-            return SimpleScriptVal.from_text(self._eval_string_literal(expr, frame, depth + 1))
-        if expr == "true": return SimpleScriptVal.from_bool(true)
-        if expr == "false": return SimpleScriptVal.from_bool(false)
-        if expr == "nil" or expr == "null" or expr == "undefined": return SimpleScriptVal.none()
-        if expr == "document": return SimpleScriptVal.obj("global_document", -1)
-        if expr == "window" or expr == "self" or expr == "globalThis": return SimpleScriptVal.obj("global_window", -2)
-        if expr == "console": return SimpleScriptVal.obj("global_console", -1)
-        if expr == "Math": return SimpleScriptVal.obj("global_math", -1)
-        if expr == "event" or expr == "ev": return SimpleScriptVal.obj("event", -1)
+        if kind == SS_X_STR:
+            return SimpleScriptVal.from_text(self._eval_string_literal(p.a, frame, depth + 1))
 
-        val expr_last_b = expr.byte_at(expr.byte_len() - 1)
-        if first_ch_b == 91 and expr_last_b == 93:
-            val inner_list = expr.substring(1, expr.byte_len() - 1).trim()
+        if kind == SS_X_LIST:
             var items: [SimpleScriptVal] = []
-            for part in _ss_split_top_level_args(inner_list):
+            for part in p.parts:
                 items.push(self._eval_expr(part, frame, depth + 1))
             return SimpleScriptVal.from_list(items)
 
-        if first_ch_b == 123 and expr_last_b == 125:
-            val inner_map = expr.substring(1, expr.byte_len() - 1).trim()
+        if kind == SS_X_MAP:
             var mkeys: [text] = []
             var mvals: [SimpleScriptVal] = []
-            for part in _ss_split_top_level_args(inner_map):
-                val colon = _ss_find_top_level_char(part, ":", false)
-                if colon > 0:
-                    var k = part.substring(0, colon).trim()
-                    if _ss_is_quoted_literal(k):
-                        k = self._eval_string_literal(k, frame, depth + 1)
-                    val v = self._eval_expr(part.substring(colon + 1, part.byte_len()).trim(), frame, depth + 1)
-                    mkeys.push(k)
-                    mvals.push(v)
+            var mi: i64 = 0
+            while mi < p.keys.len():
+                var k = p.keys[mi]
+                if _ss_is_quoted_literal(k):
+                    k = self._eval_string_literal(k, frame, depth + 1)
+                val v = self._eval_expr(p.parts[mi], frame, depth + 1)
+                mkeys.push(k)
+                mvals.push(v)
+                mi = mi + 1
             return self._alloc_map(mkeys, mvals)
 
-        # Postfix calls / index / property access (skip scan if no '(', '[', '.' at top level)
-        if (op_mask & (SS_OP_LPAREN | SS_OP_LBRACK | SS_OP_DOT)) != 0:
-            val postfix = _ss_split_postfix(expr)
-            val recv_expr = postfix.0
-            val pkind = postfix.1
-            val payload = postfix.2
-            if pkind == "call":
-                val arg_exprs = _ss_split_top_level_args(payload)
-                val recv_post = _ss_split_postfix(recv_expr)
-                if recv_post.1 == "prop":
-                    val obj = self._eval_expr(recv_post.0, frame, depth + 1)
-                    if obj.kind == "map":
-                        val mval = self._map_get_key(obj.node_id, recv_post.2)
-                        if mval.kind == "fn":
-                            var margs: [SimpleScriptVal] = []
-                            for ae in arg_exprs:
-                                margs.push(self._eval_expr(ae, frame, depth + 1))
-                            return self._call_fn_index(mval.int_val, margs, depth + 1)
-                    return self._eval_call(obj, recv_post.0, recv_post.2, arg_exprs, frame, depth + 1)
-                # Standalone global or closure variable call
-                var args: [SimpleScriptVal] = []
-                for ae in arg_exprs:
-                    args.push(self._eval_expr(ae, frame, depth + 1))
-                if recv_expr == "console_log" or recv_expr == "print":
-                    var parts: [text] = []
-                    for a in args:
-                        parts.push(a.as_text())
-                    self._log(parts.join(" "))
-                    return SimpleScriptVal.none()
-                if recv_expr == "clamp" and args.len() >= 3:
-                    val v = args[0].as_float()
-                    val lo = args[1].as_float()
-                    val hi = args[2].as_float()
-                    val clamped = if v < lo: lo elif v > hi: hi else: v
-                    if args[0].kind == "int" and args[1].kind == "int" and args[2].kind == "int":
-                        return SimpleScriptVal.from_int(clamped.to_i64())
-                    return SimpleScriptVal.from_float(clamped)
-                if recv_expr == "min" and args.len() >= 2:
-                    val a = args[0].as_float()
-                    val b = args[1].as_float()
-                    if args[0].kind == "int" and args[1].kind == "int":
-                        return SimpleScriptVal.from_int(if a < b: args[0].as_int() else: args[1].as_int())
-                    return SimpleScriptVal.from_float(if a < b: a else: b)
-                if recv_expr == "max" and args.len() >= 2:
-                    val a = args[0].as_float()
-                    val b = args[1].as_float()
-                    if args[0].kind == "int" and args[1].kind == "int":
-                        return SimpleScriptVal.from_int(if a > b: args[0].as_int() else: args[1].as_int())
-                    return SimpleScriptVal.from_float(if a > b: a else: b)
-                if (recv_expr == "int" or recv_expr == "parseInt") and args.len() >= 1:
-                    return SimpleScriptVal.from_int(args[0].as_int())
-                if (recv_expr == "float" or recv_expr == "parseFloat") and args.len() >= 1:
-                    if args[0].kind == "text":
-                        if val Some(nv) = _ss_parse_number_literal(args[0].as_text()):
-                            return nv
-                    return SimpleScriptVal.from_float(args[0].as_float())
-                if (recv_expr == "str" or recv_expr == "String" or recv_expr == "to_text") and args.len() >= 1:
-                    return SimpleScriptVal.from_text(args[0].as_text())
-                if val Some(fn_v) = self._get_var(frame, recv_expr):
-                    if fn_v.kind == "fn":
-                        return self._call_fn_index(fn_v.int_val, args, depth + 1)
-                return self._call_user_fn(recv_expr, args, depth + 1)
-            if pkind == "index":
-                val arr = self._eval_expr(recv_expr, frame, depth + 1)
-                val key_v = self._eval_expr(payload, frame, depth + 1)
-                if arr.kind == "list":
-                    val idx = key_v.as_int()
-                    if idx >= 0 and idx < arr.items.len():
-                        return arr.items[idx]
-                elif arr.kind == "map":
-                    return self._map_get_key(arr.node_id, key_v.as_text())
-                elif arr.kind == "text":
-                    val idx = key_v.as_int()
-                    if idx >= 0 and idx < arr.text_val.len().to_i64():
-                        return SimpleScriptVal.from_text(arr.text_val.substring(idx, idx + 1))
+        if kind == SS_X_CALL_METHOD:
+            val obj = self._eval_expr(p.a, frame, depth + 1)
+            if obj.kind == "map":
+                val mval = self._map_get_key(obj.node_id, p.b)
+                if mval.kind == "fn":
+                    var margs: [SimpleScriptVal] = []
+                    for ae in p.parts:
+                        margs.push(self._eval_expr(ae, frame, depth + 1))
+                    return self._call_fn_index(mval.int_val, margs, depth + 1)
+            return self._eval_call(obj, p.a, p.b, p.parts, frame, depth + 1)
+
+        if kind == SS_X_CALL:
+            # Standalone global or closure variable call
+            val recv_expr = p.a
+            var args: [SimpleScriptVal] = []
+            for ae in p.parts:
+                args.push(self._eval_expr(ae, frame, depth + 1))
+            if recv_expr == "console_log" or recv_expr == "print":
+                var parts: [text] = []
+                for a in args:
+                    parts.push(a.as_text())
+                self._log(parts.join(" "))
                 return SimpleScriptVal.none()
-            if pkind == "prop":
-                val obj = self._eval_expr(recv_expr, frame, depth + 1)
-                return self._get_prop(obj, payload)
+            if recv_expr == "clamp" and args.len() >= 3:
+                val v = args[0].as_float()
+                val lo = args[1].as_float()
+                val hi = args[2].as_float()
+                val clamped = if v < lo: lo elif v > hi: hi else: v
+                if args[0].kind == "int" and args[1].kind == "int" and args[2].kind == "int":
+                    return SimpleScriptVal.from_int(clamped.to_i64())
+                return SimpleScriptVal.from_float(clamped)
+            if recv_expr == "min" and args.len() >= 2:
+                val a = args[0].as_float()
+                val b = args[1].as_float()
+                if args[0].kind == "int" and args[1].kind == "int":
+                    return SimpleScriptVal.from_int(if a < b: args[0].as_int() else: args[1].as_int())
+                return SimpleScriptVal.from_float(if a < b: a else: b)
+            if recv_expr == "max" and args.len() >= 2:
+                val a = args[0].as_float()
+                val b = args[1].as_float()
+                if args[0].kind == "int" and args[1].kind == "int":
+                    return SimpleScriptVal.from_int(if a > b: args[0].as_int() else: args[1].as_int())
+                return SimpleScriptVal.from_float(if a > b: a else: b)
+            if (recv_expr == "int" or recv_expr == "parseInt") and args.len() >= 1:
+                return SimpleScriptVal.from_int(args[0].as_int())
+            if (recv_expr == "float" or recv_expr == "parseFloat") and args.len() >= 1:
+                if args[0].kind == "text":
+                    if val Some(nv) = _ss_parse_number_literal(args[0].as_text()):
+                        return nv
+                return SimpleScriptVal.from_float(args[0].as_float())
+            if (recv_expr == "str" or recv_expr == "String" or recv_expr == "to_text") and args.len() >= 1:
+                return SimpleScriptVal.from_text(args[0].as_text())
+            if val Some(fn_v) = self._get_var(frame, recv_expr):
+                if fn_v.kind == "fn":
+                    return self._call_fn_index(fn_v.int_val, args, depth + 1)
+            return self._call_user_fn(recv_expr, args, depth + 1)
 
-        # Numeric literal?
-        if val Some(nv) = _ss_parse_number_literal(expr):
-            return nv
+        if kind == SS_X_INDEX:
+            val arr = self._eval_expr(p.a, frame, depth + 1)
+            val key_v = self._eval_expr(p.b, frame, depth + 1)
+            if arr.kind == "list":
+                val idx = key_v.as_int()
+                if idx >= 0 and idx < arr.items.len():
+                    return arr.items[idx]
+            elif arr.kind == "map":
+                return self._map_get_key(arr.node_id, key_v.as_text())
+            elif arr.kind == "text":
+                val idx = key_v.as_int()
+                if idx >= 0 and idx < arr.text_val.len().to_i64():
+                    return SimpleScriptVal.from_text(arr.text_val.substring(idx, idx + 1))
+            return SimpleScriptVal.none()
 
-        # Variable or function name lookup
-        if val Some(v) = self._get_var(frame, expr):
-            return v
-        var fi = self.fns.len() - 1
-        while fi >= 0:
-            if self.fns[fi].name == expr:
-                return SimpleScriptVal.fn_ref(fi, expr)
-            fi = fi - 1
-        SimpleScriptVal.none()
+        # SS_X_PROP
+        val obj = self._eval_expr(p.a, frame, depth + 1)
+        self._get_prop(obj, p.b)
 
-    me _exec_assignment(stmt: text, mut frame: SimpleScriptExecFrame, depth: i64):
-        var s = stmt.trim()
-        var declare_local = false
-        if s.starts_with("val "):
-            declare_local = true
-            s = s.substring(4, s.byte_len()).trim()
-        elif s.starts_with("var "):
-            declare_local = true
-            s = s.substring(4, s.byte_len()).trim()
+    me _stmt_plan(line: text) -> SimpleScriptStmtPlan:
+        if self.stmt_plan_ids.contains_key(line):
+            return self.stmt_plans[self.stmt_plan_ids[line]]
+        val plan = _ss_plan_stmt(line)
+        self.stmt_plan_ids[line] = self.stmt_plans.len()
+        self.stmt_plans.push(plan)
+        plan
 
-        var op = "="
-        var op_pos: i64 = -1
-        val s_mask = _ss_top_level_op_mask(s)
-        if (s_mask & SS_OP_EQ) != 0:
-            if (s_mask & SS_OP_PLUS) != 0:
-                val p = _ss_find_top_level_op(s, "+=")
-                if p > 0:
-                    op = "+="
-                    op_pos = p
-            if op_pos < 0 and (s_mask & SS_OP_MINUS) != 0:
-                val p = _ss_find_top_level_op(s, "-=")
-                if p > 0:
-                    op = "-="
-                    op_pos = p
-            if op_pos < 0 and (s_mask & SS_OP_STAR) != 0:
-                val p = _ss_find_top_level_op(s, "*=")
-                if p > 0:
-                    op = "*="
-                    op_pos = p
-            if op_pos < 0 and (s_mask & SS_OP_SLASH) != 0:
-                val p = _ss_find_top_level_op(s, "/=")
-                if p > 0:
-                    op = "/="
-                    op_pos = p
-            if op_pos < 0 and (s_mask & SS_OP_PERCENT) != 0:
-                val p = _ss_find_top_level_op(s, "%=")
-                if p > 0:
-                    op = "%="
-                    op_pos = p
-            if op_pos < 0:
-                op_pos = _ss_find_top_level_char(s, "=", false)
-                op = "="
-        if op_pos <= 0:
-            return
-        val lhs = s.substring(0, op_pos).trim()
-        val rhs_expr = s.substring(op_pos + op.byte_len(), s.byte_len()).trim()
-        var rhs = self._eval_expr(rhs_expr, frame, depth + 1)
+    me _exec_assignment(p: SimpleScriptStmtPlan, mut frame: SimpleScriptExecFrame, depth: i64):
+        val op = p.op
+        val lhs = p.lhs
+        var rhs = self._eval_expr(p.rhs, frame, depth + 1)
         if op == "+=":
             val cur = self._eval_expr(lhs, frame, depth + 1)
             if cur.kind == "text" or rhs.kind == "text":
@@ -2598,18 +2791,14 @@ impl SimpleScriptDomVm:
             val m = rhs.as_int()
             rhs = SimpleScriptVal.from_int(if m == 0: 0 else: cur.as_int() % m)
 
-        val lhs_post = _ss_split_postfix(lhs)
-        if lhs_post.1 == "index":
+        if p.target == SS_T_INDEX:
             self._write_back_target(lhs, rhs, frame, depth + 1)
             return
-        val dot = _ss_find_top_level_char(lhs, ".", true)
-        if dot > 0:
-            val recv_expr = lhs.substring(0, dot).trim()
-            val prop = lhs.substring(dot + 1, lhs.byte_len()).trim()
-            val recv = self._eval_expr(recv_expr, frame, depth + 1)
-            self._set_prop(recv, prop, rhs)
+        if p.target == SS_T_PROP:
+            val recv = self._eval_expr(p.recv, frame, depth + 1)
+            self._set_prop(recv, p.prop, rhs)
             return
-        self._set_var(frame, lhs, rhs, declare_local)
+        self._set_var(frame, lhs, rhs, p.declare_local)
 
     me _exec_block(lines: [text], indents: [i64], start_idx: i64, end_idx: i64, mut frame: SimpleScriptExecFrame, depth: i64):
         if depth > SIMPLE_SCRIPT_VM_MAX_DEPTH:
@@ -2650,7 +2839,7 @@ impl SimpleScriptDomVm:
                     continue
 
             # Multi-line lambda assignment: val cb = fn(params):
-            if (line.starts_with("val ") or line.starts_with("var ") or _ss_find_top_level_char(line, "=", false) > 0) and line.contains("fn(") and line.ends_with(":"):
+            if line.ends_with(":") and line.contains("fn(") and (line.starts_with("val ") or line.starts_with("var ") or _ss_find_top_level_char(line, "=", false) > 0):
                 val eq_pos = _ss_find_top_level_char(line, "=", false)
                 if eq_pos > 0:
                     var lhs_raw = line.substring(0, eq_pos).trim()
@@ -2811,26 +3000,14 @@ impl SimpleScriptDomVm:
                 idx = idx + 1
                 continue
 
-            val stmt_has_decl = line.starts_with("val ") or line.starts_with("var ")
-            val stmt_mask = if stmt_has_decl: SS_OP_EQ else: _ss_top_level_op_mask(line)
-            if stmt_has_decl or (stmt_mask & SS_OP_EQ) != 0:
-                val eq_pos = if stmt_has_decl: -1 else: _ss_find_top_level_char(line, "=", false)
-                var is_cmp_eq = false
-                if eq_pos >= 0:
-                    val eq_next_eq = eq_pos + 1 < line.byte_len() and line.byte_at(eq_pos + 1) == 61
-                    val eq_prev_b = if eq_pos > 0: line.byte_at(eq_pos - 1) else: -1
-                    if eq_next_eq or eq_prev_b == 61 or eq_prev_b == 33 or eq_prev_b == 60 or eq_prev_b == 62:
-                        val eq2 = _ss_find_top_level_op(line, "==")
-                        val eq3 = _ss_find_top_level_op(line, "===")
-                        val ne2 = _ss_find_top_level_op(line, "!=")
-                        val ne3 = _ss_find_top_level_op(line, "!==")
-                        val le = _ss_find_top_level_op(line, "<=")
-                        val ge = _ss_find_top_level_op(line, ">=")
-                        is_cmp_eq = (eq_pos == eq2 or eq_pos == eq3 or (ne2 >= 0 and eq_pos == ne2 + 1) or (ne3 >= 0 and eq_pos == ne3 + 1) or (le >= 0 and eq_pos == le + 1) or (ge >= 0 and eq_pos == ge + 1))
-                if stmt_has_decl or (eq_pos > 0 and not is_cmp_eq):
-                    self._exec_assignment(line, frame, depth + 1)
-                    idx = idx + 1
-                    continue
+            val sp = self._stmt_plan(line)
+            if sp.kind == SS_S_ASSIGN:
+                self._exec_assignment(sp, frame, depth + 1)
+                idx = idx + 1
+                continue
+            if sp.kind == SS_S_SKIP:
+                idx = idx + 1
+                continue
 
             val _ = self._eval_expr(line, frame, depth + 1)
             idx = idx + 1
