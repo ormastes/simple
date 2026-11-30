@@ -258,3 +258,25 @@ preservation, foreign origin rejection and conflicting output refusal.
 ```text
 python test/fixtures/pkg/verify_windows_package_cli.py /absolute/native-simple publish
 ```
+
+## Review prepared submission inputs
+
+```text
+simple pkg review-submission --request=/absolute/request.sdn --namespace=/absolute/reviewed-ledger/namespaces/ormastes.sdn --github-cli=/absolute/trusted/gh --json
+```
+
+Supply the reviewed official namespace file and a trusted GitHub CLI executable.
+The command validates the request against the ledger before it asks GitHub for
+the approved repository's stable owner and repository IDs. The selected ledger
+path supplies local review authority and must come from the reviewed revision.
+
+A successful `review_inputs_valid` report includes the request and package
+identity and lists the outstanding publication evidence. Publisher authorship,
+archive qualification, moderation, and admission require their own evidence.
+The command performs a bounded repository GET and leaves the reviewed inputs
+and GitHub state intact.
+
+The native POSIX mock fixture covers invalid input before the GET, exact
+arguments, stable-owner transfer refusal and unchanged input bytes. Windows
+execution needs an equivalent executable mock or an approved live repository
+read. The response-parser SSpec is portable. Runtime verification is pending.

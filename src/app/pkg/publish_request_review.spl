@@ -32,6 +32,13 @@ pub struct ReviewedPackageReleaseProposalV1:
     asset_url: text
     evidence_needed: [text]
 
+pub struct PreparedPackageReleaseReviewV1:
+    proposal: ReviewedPackageReleaseProposalV1
+    @allow(primitive_api) # reason: expected stable owner ID from the reviewed namespace ledger
+    expected_owner_id: i64
+    @allow(primitive_api) # reason: expected stable repository ID from the reviewed namespace ledger
+    expected_repository_id: i64
+
 @allow(primitive_api) # reason: parser byte ceiling for bounded untrusted request and independently supplied ledger records
 fn _review_parse(bytes: [u8], maximum: i64) -> Result<SdnValue, text>:
     val limits = SdnStrictLimitsV1(max_source_bytes: maximum, max_depth: 20,
@@ -71,6 +78,19 @@ fn _review_keys(value: SdnValue, keys: [text]) -> Result<(), text>:
 
 pub fn review_package_release_request_v1(envelope_bytes: [u8], trusted_namespace_bytes: [u8],
         provider: TrustedGithubPublisherEvidenceV1) -> Result<ReviewedPackageReleaseProposalV1, text>:
+    val prepared = prepare_package_release_review_v1(envelope_bytes, trusted_namespace_bytes)?
+    require_package_release_provider_v1(prepared, provider)
+
+pub fn require_package_release_provider_v1(prepared: PreparedPackageReleaseReviewV1,
+        provider: TrustedGithubPublisherEvidenceV1) -> Result<ReviewedPackageReleaseProposalV1, text>:
+    if provider.owner_id < 1 or provider.repository_id < 1 or provider.repository != prepared.proposal.repository or
+            provider.owner_id != prepared.expected_owner_id or
+            provider.repository_id != prepared.expected_repository_id:
+        return Err("Trusted provider identity differs from reviewed namespace binding")
+    Ok(prepared.proposal)
+
+pub fn prepare_package_release_review_v1(envelope_bytes: [u8],
+        trusted_namespace_bytes: [u8]) -> Result<PreparedPackageReleaseReviewV1, text>:
     val envelope = _review_parse(envelope_bytes, 2097152)?
     _review_keys(envelope, ["schema", "request_id", "proposal"])?
     if _review_text(envelope, "schema")? != "simple-registry-release-request/1": return Err("Unsupported release request schema")
@@ -113,11 +133,10 @@ pub fn review_package_release_request_v1(envelope_bytes: [u8], trusted_namespace
             _review_text(ledger, "package_id")? != identity.name or
             not identity.name.starts_with("@" + _review_text(ledger, "namespace")? + "/"):
         return Err("Release identity differs from official reviewed namespace")
-    if provider.owner_id < 1 or provider.repository_id < 1 or provider.repository != repository or
-            _review_text(ledger, "repository")? != repository or
-            _review_integer(ledger, "github_owner_id")? != provider.owner_id or
-            _review_integer(ledger, "github_repository_id")? != provider.repository_id:
-        return Err("Trusted provider identity differs from reviewed namespace binding")
+    if _review_text(ledger, "repository")? != repository:
+        return Err("Release repository differs from reviewed namespace binding")
+    val owner_id = _review_integer(ledger, "github_owner_id")?
+    val repository_id = _review_integer(ledger, "github_repository_id")?
     val sidecar = _review_field(proposal, "sidecar")?
     _review_keys(sidecar, ["sha256", "length"])?
     val sidecar_digest = _review_text(sidecar, "sha256")?
@@ -139,10 +158,11 @@ pub fn review_package_release_request_v1(envelope_bytes: [u8], trusted_namespace
     val artifact = match selected:
         case Some(value): value
         case None: return Err("Selected archive differs from release sidecar")
-    Ok(ReviewedPackageReleaseProposalV1(request_id: request_id,
+    val review = ReviewedPackageReleaseProposalV1(request_id: request_id,
         selection: PackageArchiveSelection(identity: identity, sidecar_sha256: sidecar_digest, artifact: artifact),
         declared_artifacts: release.artifacts.candidates, sidecar_bytes: reconstructed,
         repository: repository, tag: tag, asset_url: url,
         evidence_needed: ["remote_exact_bytes_for_every_declared_artifact_and_sidecar", "immutable_tag_and_source_provenance",
             "archive_manifest_integrity_and_runtime_qualification", "current_moderation_and_admission",
-            "trusted_snapshot_signing_and_publication"]))
+            "trusted_snapshot_signing_and_publication"])
+    Ok(PreparedPackageReleaseReviewV1(proposal: review, expected_owner_id: owner_id, expected_repository_id: repository_id))
