@@ -50,6 +50,31 @@ static int receipt(int64_t pid, int64_t state, int64_t code) {
     if (out) rt_array_free(out);
     return match;
 }
+static void check_replaced_stream(int64_t pid) {
+    const char replacement[] = "\xef\xbf\xbd";
+    char output[sizeof(replacement) - 1] = {0};
+    size_t used = 0;
+    int fits = 1;
+    for (int tick = 0; tick < 1000 && rt_process_stdout_state(pid) == 0; ++tick) {
+        const char* chunk = rt_process_read_stdout(pid);
+        size_t length = chunk ? strlen(chunk) : 0;
+        if (length > sizeof(output) - used) {
+            fits = 0;
+        } else if (length > 0) {
+            memcpy(output + used, chunk, length);
+            used += length;
+        }
+        pause_poll();
+    }
+    check(fits && used == sizeof(output) && memcmp(output, replacement, sizeof(output)) == 0,
+        "malformed stdout produces exactly one UTF-8 replacement");
+    check(rt_process_stdout_state(pid) == 1, "replacement stream reaches EOF");
+    for (int tick = 0; tick < 1000 && !receipt(pid, 1, 0); ++tick) pause_poll();
+    check(receipt(pid, 1, 0), "replacement stream retains successful child exit");
+    check(rt_process_close_piped(pid), "malformed peer closed");
+    check(rt_process_stdout_state(pid) == -1 && receipt(pid, -1, 0), "closed malformed peer rejected");
+}
+
 static int release_eof_peer(int64_t pid) {
     /* The child cannot exit7 before it receives this exact acknowledgement.
      * Retain byte offsets on pending partial writes; no blocking writer call. */
@@ -136,13 +161,7 @@ static void* observe_while_closing(void* data) {
 static void error_and_close_controls(void) {
     int64_t pid = spawn_script("printf '\\377'; exit 0");
     check(pid > 0, "invalidUTF8 real child");
-    if (pid > 0) {
-        for (int tick = 0; tick < 1000 && rt_process_stdout_state(pid) == 0; ++tick) {
-            (void)rt_process_read_stdout(pid); pause_poll();
-        }
-        check(rt_process_stdout_state(pid) == -1 && receipt(pid, -1, 0), "real malformedUTF8 fails");
-        check(rt_process_close_piped(pid), "malformed peer closed");
-    }
+    if (pid > 0) check_replaced_stream(pid);
     pid = spawn_script("read line; exit 0");
     check(pid > 0, "close race real child"); if (pid <= 0) return;
     struct ConcurrentControl race = { .pid = pid, .started = 0, .done = 0, .invalid = 0 };
@@ -174,13 +193,7 @@ static int64_t spawn_self_peer(const char* mode) {
 static void windows_error_and_pending_controls(void) {
     int64_t pid = spawn_self_peer("--invalid-utf8-peer");
     check(pid > 0, "real Windows malformed peer");
-    if (pid > 0) {
-        for (int tick = 0; tick < 1000 && rt_process_stdout_state(pid) == 0; ++tick) {
-            (void)rt_process_read_stdout(pid); pause_poll();
-        }
-        check(rt_process_stdout_state(pid) == -1 && receipt(pid, -1, 0), "Windows malformed stream fails");
-        check(rt_process_close_piped(pid), "Windows malformed peer closes");
-    }
+    if (pid > 0) check_replaced_stream(pid);
     pid = spawn_self_peer("--eof-before-exit-peer");
     check(pid > 0, "real Windows EOF-before-exit peer");
     if (pid > 0) {
