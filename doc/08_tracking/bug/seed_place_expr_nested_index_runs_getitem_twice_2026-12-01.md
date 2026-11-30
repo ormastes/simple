@@ -44,6 +44,7 @@ The `Index` arm now accepts only an identifier or literal index
 (`Integer`/`TypedInteger`/`String`/`Bool`), the same set
 `index_may_have_effects` treats as effect free. Plain `a.f[i] = v` and
 `a[i].f[j] = v` still pass the check, so their `[u64]` coercion is unchanged.
+The accepted index set now also admits `TypedInteger`, `String` and `Bool` literals (the old arm rejected them), so `a["k"].f[0] = v` and `a[0u64].f[0] = v` newly receive `[uN]` coercion; these are pure literals, matching `effect_free`.
 
 Tests: `src/compiler_rust/compiler/tests/place_index_single_evaluation.rs`
 (nested user `__getitem__` in a field-index place runs once and stores; `a.f[i]`
