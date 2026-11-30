@@ -755,7 +755,10 @@ byte-by-byte comparison verified a one-byte-chunk stream against the canonical
 buffered output. The stored gzip encoder emitted identical bytes for 4 KiB and
 8 KiB chunks of a 32 KiB payload. Independent Python gzip and zlib decoding
 verified the exact payload, stored-block framing, CRC and length. The composed
-package writer and the full SSpec still need qualification.
+package writer passed a native Windows format fixture from `af2155b9752`.
+Independent gzip and tar readers verified the three members, executable mode
+and binary payload. Independent SHA-256 matched the receipt for all 4,119 wire
+bytes. The full SSpec and the on-disk packing command remain separate checks.
 
 `pkg publish --prepare-submission` prepares a canonical release request from the
 validated local archive and sidecar. The RC.71 source probe reached the command's
