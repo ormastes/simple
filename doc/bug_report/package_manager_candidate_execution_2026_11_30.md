@@ -511,3 +511,13 @@ snapshot bytes and do not exercise that transport.
 The native MCP build reached staged code generation and hit its 1500-second
 diagnostic budget without producing a final executable. The independent
 native LSP MCP build started afterward with its own budget and log.
+
+
+The corrected WinHTTP owners initiate operations asynchronously and retain
+callback storage until final handle-closing notification. Two native C
+loopback cases passed, covering real send/receive/read bytes with normal
+retirement and a pending read that canceled at its 1-second deadline.
+Five Rust owner tests passed, including a stalled TLS peer, callback
+retirement, and the flat caller header shape. The full C runtime source
+also passed LLVM 23.1.1 MSVC syntax checking. The independent logs are
+under `D:/t/simple-pkg-preview-20261130/winhttp-async-proof/`.
