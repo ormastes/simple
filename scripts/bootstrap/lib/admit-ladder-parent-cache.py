@@ -130,6 +130,44 @@ def provider_binding(path, expected):
     require(path.is_file() and not path.is_symlink(), "fresh provider proof missing")
     require(path.read_text().splitlines() == ["simple-native-provider-identity-v1", "backend=llvm", "provider=" + expected], "fresh native provider mismatch; refuse cold activation")
 
+def retain_probe(args):
+    context = flat(args.context)
+    workspace = Path(context["workspace"]).resolve(strict=True)
+    evidence = contained(workspace, Path(context["evidence"]))
+    require(args.context.resolve() == evidence / "context.sdn", "context path mismatch")
+    plan_path = Path(context["plan"])
+    require(digest(plan_path) == context["plan_sha256"], "prepared plan changed")
+    plan = plan_read(plan_path)
+    require(digest(args.compiler) == plan["parent_sha256"], "probe parent changed")
+    source = contained(workspace, args.source)
+    source_root = workspace / "build/bootstrap/compiler-probes"
+    require(source.name == "hello.spl" and source.parent.parent == source_root and re.fullmatch(r"probe\.[A-Za-z0-9_-]+", source.parent.name), "probe source is not the owned mktemp fixture")
+    expected_source = b'fn main():\n    print "bootstrap-compiler-probe"\n'
+    require(source.read_bytes() == expected_source, "probe source changed")
+    probe = contained(workspace, args.probe)
+    require(probe.is_dir() and probe.parent == evidence / "resolver" and re.fullmatch(r"probe\.[A-Za-z0-9_-]+", probe.name), "invalid private probe directory")
+    require((probe / "build-exit-status").read_text().strip() == "0" and (probe / "run-exit-status").read_text().strip() == "0", "probe execution failed")
+    require((probe / "run.log").read_bytes() in (b"bootstrap-compiler-probe\n", b"bootstrap-compiler-probe\r\n") and (probe / "run.stderr").stat().st_size == 0, "probe output mismatch")
+    spelling = (probe / "source-path").read_text().strip()
+    match = re.match(r"^/([A-Za-z])/(.*)$", spelling)
+    if match: spelling = match[1].upper() + ":/" + match[2]
+    require(Path(spelling).resolve() == source, "probe/source binding mismatch")
+    files = list(probe.iterdir())
+    require(len(files) <= 64 and all(p.is_file() and not p.is_symlink() and p.suffix.lower() != ".spl" and p.name not in ("hello-source.txt", "source-retention.sdn") for p in files), "unexpected probe entries")
+    require(sum(p.stat().st_size for p in files) <= 67108864, "probe retention bound exceeded")
+    retained = evidence / "provider-qualification"
+    require(not retained.exists(), "probe evidence already exists")
+    retained.mkdir()
+    saved = retained / "hello-source.txt"
+    saved.write_bytes(expected_source)
+    for path in files: shutil.copy2(path, retained / path.name)
+    require(digest(saved) == digest(source) and all(digest(path) == digest(retained / path.name) for path in files), "probe retention changed bytes")
+    # Only this exact, hash-checked fixture is removed. Never recursively
+    # delete a source root or exempt build/ from the existing SPL guard.
+    source.unlink()
+    source.parent.rmdir()
+    record(retained / "source-retention.sdn", {"source_sha256": digest(saved), "original_source": str(source), "source_removed": True, "parent_sha256": plan["parent_sha256"], "execution_owner": "existing resolver; shell exit status", "raw_probe_files": [p.name for p in files]})
+
 def prepare(args):
     workspace = args.workspace.resolve(strict=True)
     path = args.plan.resolve(strict=True)
@@ -212,7 +250,7 @@ def check_controller(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "activate", "check-controller"))
+    parser.add_argument("operation", choices=("prepare", "activate", "check-controller", "retain-probe"))
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--in-dir", type=Path)
@@ -223,10 +261,13 @@ def main():
     parser.add_argument("--collector-exit", type=int)
     parser.add_argument("--helper", type=Path)
     parser.add_argument("--helper-sha256")
+    parser.add_argument("--source", type=Path)
+    parser.add_argument("--probe", type=Path)
     args = parser.parse_args()
     if args.operation == "prepare": prepare(args)
     elif args.operation == "activate": activate(args)
-    else: check_controller(args)
+    elif args.operation == "check-controller": check_controller(args)
+    else: retain_probe(args)
 
 if __name__ == "__main__":
     try: main()

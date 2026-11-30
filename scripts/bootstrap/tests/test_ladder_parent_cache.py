@@ -173,13 +173,98 @@ class ParentCache(unittest.TestCase):
         script.parent.mkdir(parents=True)
         script.write_bytes((ROOT / "scripts/bootstrap/build-next-phase-ci.shs").read_bytes())
         resolver = script.with_name("resolve-bootstrap-compiler.shs")
-        resolver.write_text('printf "%s 1\\n" "$PWD/build/bootstrap/stage1/simple.exe"\n')
+        resolver.write_text('printf "%s\\n" "$@" > "$PWD/resolver-argv"\nprintf "%s 1\\n" "$PWD/build/bootstrap/stage1/simple.exe"\n')
         intake = script.parent / "lib/admit-ladder-parent-cache.py"
         intake.parent.mkdir()
         intake.write_text('raise SystemExit(7)\n')
-        env = dict(os.environ, PHASE_LADDER_PARENT_CACHE_CONTEXT="checker-only", PHASE_LADDER_RETAIN_PARENT_CONTEXT="", PHASE_LADDER_PARENT_PHASE="1")
+        context = self.root / "build/ladder/evidence/parent-cache/context.sdn"
+        env = dict(os.environ, PHASE_LADDER_PARENT_CACHE_CONTEXT=context.as_posix(), PHASE_LADDER_RETAIN_PARENT_CONTEXT="", PHASE_LADDER_PARENT_PHASE="1")
         result = subprocess.run(["C:/Program Files/Git/bin/bash.exe", str(script), "windows-x86_64", "2"], cwd=self.root, env=env, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertNotIn(b"Building phase", result.stdout)
+        argv = (self.root / "resolver-argv").read_text().splitlines()
+        self.assertEqual(argv[argv.index("--work-dir") + 1], (context.parent / "resolver").as_posix())
+
+class ProbeRetention(unittest.TestCase):
+    """Real files/Git ignored-source guard; prior Hello records are checker fixtures.
+
+    No compiler/Hello binary is executed or admitted by these cleanup tests.
+    """
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.workspace = Path(self.temp.name) / "workspace"
+        self.workspace.mkdir()
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True, capture_output=True)
+        (self.workspace / ".gitignore").write_text("build/\n")
+        self.evidence = self.workspace / "build/ladder/evidence/parent-cache"
+        self.evidence.mkdir(parents=True)
+        self.source = self.workspace / "build/bootstrap/compiler-probes/probe.fixture/hello.spl"
+        self.source.parent.mkdir(parents=True)
+        self.body = b'fn main():\n    print "bootstrap-compiler-probe"\n'
+        self.source.write_bytes(self.body)
+        self.probe = self.evidence / "resolver/probe.records"
+        self.probe.mkdir(parents=True)
+        fields = {"build-exit-status": b"0\n", "run-exit-status": b"0\n", "run.log": b"bootstrap-compiler-probe\n", "run.stderr": b"", "build.log": b"checker record of prior compile; no execution here"}
+        for name, body in fields.items(): (self.probe / name).write_bytes(body)
+        spelling = self.source.as_posix()
+        if os.name == "nt": spelling = "/" + spelling[0].lower() + spelling[2:]
+        (self.probe / "source-path").write_text(spelling + "\n")
+        self.compiler = self.workspace / "build/bootstrap/stage1/simple.exe"
+        self.compiler.parent.mkdir(parents=True)
+        self.compiler.write_bytes(b"checker fixture only; NEVER executed")
+        self.plan = dict(owner.plan_read(PLAN), parent_sha256=owner.digest(self.compiler))
+        self.context = self.evidence / "context.sdn"
+        owner.record(self.context, dict(plan=str(PLAN), plan_sha256=owner.digest(PLAN), workspace=str(self.workspace.resolve()), evidence=str(self.evidence.resolve())))
+        self.args = argparse.Namespace(context=self.context, compiler=self.compiler, source=self.source, probe=self.probe)
+
+    def retain(self):
+        with mock.patch.object(owner, "plan_read", return_value=self.plan): owner.retain_probe(self.args)
+
+    def ignored(self):
+        raw = subprocess.check_output(["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", ":(glob)**/*.spl"], cwd=self.workspace)
+        return raw.decode().splitlines()
+
+    def test_real_git_fixture_retained_before_exact_source_cleanup(self):
+        before = self.ignored()
+        self.assertIn(self.source.relative_to(self.workspace).as_posix(), before)
+        with self.assertRaisesRegex(RuntimeError, "ignored physical source"):
+            owner.owner.validate_ignored_sources("catalog\n", before)
+        self.retain()
+        retained = self.evidence / "provider-qualification"
+        self.assertEqual((retained / "hello-source.txt").read_bytes(), self.body)
+        self.assertEqual((retained / "build.log").read_bytes(), (self.probe / "build.log").read_bytes())
+        self.assertFalse(self.source.parent.exists())
+        owner.owner.validate_ignored_sources("catalog\n", self.ignored())
+        self.assertTrue(owner.flat(retained / "source-retention.sdn")["source_removed"])
+
+    def test_tampered_source_not_removed_or_exempted(self):
+        self.source.write_bytes(self.body + b"# changed")
+        with self.assertRaisesRegex(RuntimeError, "source changed"): self.retain()
+        self.assertTrue(self.source.exists())
+        self.assertFalse((self.evidence / "provider-qualification").exists())
+
+    def test_foreign_source_outside_owned_mktemp_refused(self):
+        foreign = self.workspace / "src/hello.spl"
+        foreign.parent.mkdir()
+        foreign.write_bytes(self.body)
+        self.args.source = foreign
+        with self.assertRaisesRegex(RuntimeError, "owned mktemp"): self.retain()
+        self.assertEqual(foreign.read_bytes(), self.body)
+        self.assertTrue(self.source.exists())
+
+    def test_failed_probe_execution_cannot_cleanup_source(self):
+        (self.probe / "run-exit-status").write_text("1\n")
+        with self.assertRaisesRegex(RuntimeError, "execution failed"): self.retain()
+        self.assertTrue(self.source.exists())
+
+    def test_nonempty_owned_directory_never_recursively_removed(self):
+        unrelated = self.source.parent / "keep.txt"
+        unrelated.write_bytes(b"preserve")
+        with self.assertRaises(OSError): self.retain()
+        self.assertEqual(unrelated.read_bytes(), b"preserve")
+        self.assertTrue((self.evidence / "provider-qualification/hello-source.txt").exists())
+        self.assertFalse((self.evidence / "provider-qualification/source-retention.sdn").exists())
+
 
 if __name__ == "__main__": unittest.main()
