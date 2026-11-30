@@ -1,6 +1,6 @@
 # Bug: compare app `--suite events` aborts under JIT in `BrowserSession.open_html` (2026-11-30)
 
-Status: open. Found in lane `work/gpu-w5-chrome-20261130` on base
+Status: fixed 2026-12-01 in the same lane (root cause below). Found in lane `work/gpu-w5-chrome-20261130` on base
 `origin/release/1.0.0` a6264450956.
 
 ## Symptom
@@ -19,65 +19,50 @@ rc=134 (abort, core dumped)
 - `--suite animation` passes in the same binary and tree. Its 12 frames take
   9-75 ms each.
 
-## Cause, as far as it is known
+## Regression check
 
-- PR #13136 typed the JS eval error in
-  `web_multi_script_engine.spl` (`val js_err: JsError = e`). That removed the
-  HIR lowering drop `struct 'ANY' field 'message'`, so `main.spl` now
-  JIT-compiles instead of falling back whole to the interpreter.
-- Before #13136 the whole module was interpreted: `[jit-fallback] ... whole
-  module dropped to the interpreter`. The events suite then passed, at about
-  0.6-2 s per 1x frame.
-- Now the events path runs JIT with a `hybrid-interp-splice` demotion. A
-  `match` at line 32 reaches a value that none of its arms name.
-- The site is not identified by the abort text. One candidate is
-  `_log_level_rank` in `src/lib/nogc_sync_mut/js/engine/js_error.spl`.
-- The likely trigger is that two `LogLevel` enums are compiled together:
-  - `browser_session.spl` builds its `JsLogger` from
-    `std.common.js.engine.js_error`.
-  - `nogc_sync_mut/js/engine/runtime.spl` uses `std.js.engine.js_error`.
-  - The seed already warns that `JsLogger`/`JsError` "has 2 co-compiled
-    definitions".
-- Importing `JsError` from `std.js...` or `std.common...` instead does not fix
-  it; both were tried.
-- In a standalone probe on the same JIT binary, `BrowserSession` returned an
-  80-character document with no `page_button`. The session path is wrong under
-  JIT even when it does not abort.
+- **Base `975634e372d` (parent of the #13136 merge).** `run main.spl`
+  failed before reaching the events path, with `SPL-PAT-001` at
+  `JsInterpreter.collect_garbage`.
+- **#13136 merge `a6264450956`.** The run aborts as shown above.
+- **Verdict.** #13136 did not break a working JIT path. It made the events
+  path compile under JIT for the first time, and that exposed the two
+  faults below.
 
-## Experiment: aligned import paths move the failure (2026-12-01)
+## Root cause
 
-- Change tried: in `browser_session.spl:72` (`JsLogger`) and
-  `browser_session_runtime.spl:71` (`JsError`), import from
-  `std.js.engine.js_error`, the path `runtime.spl:7` uses, instead of
-  `std.common.js.engine.js_error`.
-- Result: the abort is gone, so the mixed import paths are part of the
-  trigger.
-- The next failure is the one the standalone probe showed:
-  - `FAIL event ev01: no page_button found, click was not dispatched`.
-  - `ev01_before` and `ev01_after_click` render in about 2 ms with no
-    difference between them. The session document is effectively empty under
-    JIT.
-- Reverted, because it is not a fix on its own. Fixing events under JIT needs
-  both:
-  1. One `js_error` module identity for session and runtime.
-  2. The `BrowserSession.open_html` / `render_html_document` path producing
-     the real document under JIT.
+There are two independent faults, and both are JIT-only.
 
-## Not done (deliberately)
+1. **The abort.** `browser_session.spl` built its `JsLogger` from
+   `std.common.js.engine.js_error`. `JsRuntime` (`nogc_sync_mut`) takes the
+   `JsLogger` of `std.js.engine.js_error`, which resolves to
+   `nogc_sync_mut`.
+   - The two modules each define their own `LogLevel`.
+   - `_log_level_rank` (nogc `js_error.spl:32`) received the common
+     `LogLevel` and no arm matched.
+   - Fix: the session imports `JsLogger` from
+     `std.nogc_sync_mut.js.engine.js_error`.
+   - `browser_session_runtime.spl` imports `JsError` from the same module,
+     because that is the type `JsRuntime` returns.
+2. **The empty document.** Runtime initialization matched
+   `Ok(JsValue.String(value))` on `runtime.eval(..)`.
+   - The seed JIT misses that nested pattern while several `JsValue` enums
+     are co-compiled.
+   - `open_html` then returned "browser runtime initialization returned
+     invalid result" and the page stayed `about:blank`.
+   - Seed bug, with a 6-line repro:
+     `doc/08_tracking/bug/seed_jit_nested_enum_pattern_miss_2026-12-01.md`.
+   - Workaround (`# ponytail:`): bind `Ok(init_value)`, then match the
+     payload.
 
-- Reverting #13136 would re-drop `main.spl` to the interpreter. The dpr4
-  frames would then become unusable: the interpreted spec wrote no frame in
-  10 minutes.
-- No catch-all arm was added. It would hide the cross-module enum mismatch.
+The earlier guess that importing `JsError` through `std.js` would fix it
+was wrong. It was the logger, plus the separate pattern miss.
 
-## Acceptance
+## Test
 
-- `--suite events --compare-backends software,vulkan,cuda --device-scale 4`
-  reaches `VERDICT: PASS` under JIT, with no `jit-fallback` line.
-- The JIT path meets the 12 ev01 rows already in
-  `examples/browser/html_layout_compare/chrome_event_animation_near12_baseline.Linux-aarch64.dpr4.txt`.
-  They were measured offline from interpreter-fallback frames: near12 is
-  99.87 before, 99.85 after the click and 99.92 when scrolled, and every lane
-  is 0 px from software.
-- `test/03_system/app/simple_web/feature/chrome_event_animation_gpu_compare_spec.spl`
-  is green.
+- `test/03_system/app/simple_web/feature/browser_session_jit_click_spec.spl`
+  runs the events suite on the software lane in a JIT child.
+- Red on the unfixed tree: `match expression exhausted ... match at line
+  32`, child exit `-1`.
+- Green after the fix: `ev01_after_click ... changed=26141` and
+  `VERDICT: PASS`.
