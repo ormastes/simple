@@ -55,6 +55,9 @@ No seventh focused retry, relabeled route or output-directory reset is allowed.
 Future whole-suite coverage is not automatic permission to reset this cap.
 
 Compiler/core checks and rebuilt-producer/native qualification remain pending.
+Structural CI also found a character count used as a UTF-8 substring offset in
+the canonical native selector. It now uses `root.byte_len()`. Unicode workspace
+path behavior remains unverified under the closed admission cap.
 Source text checks of legacy reexport/wrapper wiring are not runtime proof that
 the monolithic legacy import paths bind. Manual generation only documents the
 current source and retained outcomes; it cannot promote these missing gates.

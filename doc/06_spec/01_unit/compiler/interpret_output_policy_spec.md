@@ -119,11 +119,11 @@ step("Run actual mode options normalization and emitter functions in one capture
 val binary = env_get("SIMPLE_BINARY") ?? ""
 if binary == "": fail("SIMPLE_BINARY must name the exact child producer")
 val api = file_read("src/compiler/80.driver/driver_api_interpret.spl") ?? ""
-val factory_start = api.index_of("pub fn driver_interpret_compile_options_v1(")
+val factory_start = api.index_of("fn driver_interpret_compile_options_v1(")
 val factory_end = api.index_of("pub fn interpret_file(")
 if factory_start < 0 or factory_end <= factory_start: fail("actual Interpret factory is missing")
 val stage = file_read("src/compiler/80.driver/driver_stage_hir_v1.spl") ?? ""
-val guard_start = stage.index_of("pub fn driver_hir_failure_context_admitted_v1(")
+val guard_start = stage.index_of("fn driver_hir_failure_context_admitted_v1(")
 val guard_end = stage.index_of("impl CompilerDriver:")
 if guard_start < 0 or guard_end <= guard_start: fail("actual failure admission helper is missing")
 val body = file_read("test/fixtures/compiler/interpret_output_policy_contract.spl") ?? ""
@@ -189,15 +189,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `551c7db351f50dcfd15ad0543edaf4d6f17dbb2315c1873bcc6d64368a0ae7db`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `bfd99aeada2f1631e80afd7428b0d51e650af86a9e6568611496863b11265aa1`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `551c7db351f50dcfd15ad0543edaf4d6f17dbb2315c1873bcc6d64368a0ae7db`.
+Source SHA-256: `bfd99aeada2f1631e80afd7428b0d51e650af86a9e6568611496863b11265aa1`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `551c7db351f50dcfd15ad0543edaf4d6f17dbb2315c1873bcc6d64368a0ae7db`  
+Source SHA-256: `bfd99aeada2f1631e80afd7428b0d51e650af86a9e6568611496863b11265aa1`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **95/100**; effective score: **95/100**; blockers: **0**.
 
