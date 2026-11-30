@@ -1,0 +1,171 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/ui/gui_content_renderer.spl 60%
+# @cover src/os/compositor/host_compositor_core.spl 2%
+# @tag: system, gui, wm, engine2d, vulkan, gpu_offload, memory
+"""GPU-selected GUI content windows reuse one retained Engine2D per window.
+
+Since PR #13128 the hosted compositor renders GUI-session windows on its
+selected Engine2D backend. The first form created and shut down a GPU engine
+for every window on every frame. The compositor now keeps one engine per
+GPU-rendered GUI window in `gui_content_engines`:
+
+- steady-state frames reuse the engine: `engines_created` stays 1 per window
+  and the device handle on the receipt is the same every frame, while every
+  frame still matches the software oracle pixel for pixel;
+- the engine is released when the window closes, and replaced when its size
+  changes; the retained count always equals the GPU window count;
+- the CPU default path retains nothing.
+
+A host without a viable Vulkan device prints `not exercised` for the Vulkan
+cases; it never passes silently.
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent, UITree}
+use common.window_protocol.geometry.{Size}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_compositor_entry.{HostCompositor}
+use os.compositor.compositor_engine2d.{Engine2dCompositorBackend}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use os.userlib.ipc_protocol.{COMP_CREATE_WINDOW, COMP_RESIZE}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentBackendFrame, gui_session_content_frame_on_backend
+}
+
+val DESK_W: i32 = 320
+val DESK_H: i32 = 240
+# Window 160x120 -> content 152x84 (8px frame, 36px title + border).
+val CONTENT_W: i32 = 152
+val CONTENT_H: i32 = 84
+
+fn gui_tree() -> UITree:
+    build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", true),
+    ]))
+
+fn add_gui_window(comp: HostCompositor, window_id: i64, x: i32):
+    var c = comp
+    c.apply_bridge_request(
+        window_id, 10, COMP_CREATE_WINDOW.to_i64(), 0, "GUI", x, 20, 160, 120,
+        "", 99, "wm.gui")
+    expect(c.attach_window_gui_tree(window_id, gui_tree())).to_equal(true)
+
+fn software_oracle(w: i32, h: i32) -> GuiContentBackendFrame:
+    var session = UISession.new(gui_tree())
+    session.dispatch(UIEvent.Resize(w, h))
+    gui_session_content_frame_on_backend(
+        session, "1", "", 0, 0, w, h, 1, 1, [], "software")
+
+fn render_once(comp: HostCompositor, executor: Engine2dCompositorBackend):
+    var c = comp
+    c.dirty.add_full_screen(DESK_W, DESK_H)
+    expect(c.render_frame_engine2d(executor)).to_equal(true)
+
+fn vulkan_live() -> bool:
+    backend_probe_initialized(Engine2D.probe_backend_viable("vulkan"))
+
+describe "GPU-selected GUI content windows reuse a retained engine":
+    it "creates one engine per window and reuses it across frames, oracle-exact":
+        # @req REQ-2D-OFFLOAD-002
+        if not vulkan_live():
+            print "[lane] gui-retained vulkan: not exercised (probe not initialized)"
+        else:
+            val _theme = install_default_host_wm_theme()
+            val oracle = software_oracle(CONTENT_W, CONTENT_H)
+            var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+            add_gui_window(comp, 1, 20)
+            val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+            step("Render four frames of one Vulkan-selected GUI window")
+            var handles: [i64] = []
+            var frame = 0
+            while frame < 4:
+                render_once(comp, executor)
+                expect(comp.gui_content_receipts.len()).to_equal(1)
+                val got = comp.gui_content_receipts[0]
+                expect(got.resolved_backend).to_equal("vulkan")
+                expect(got.gpu_fallback_reason).to_equal("")
+                expect(got.readback_source).to_equal("device_readback")
+                expect(got.frame_checksum).to_equal(oracle.frame.checksum)
+                handles.push(got.backend_handle)
+                frame = frame + 1
+            step("One device for the window, the same handle every frame")
+            print "[lane] gui-retained vulkan: exercised created={comp.gui_content_engines.engines_created} live={comp.gui_content_engines.live_count()} handles={handles}"
+            expect(comp.gui_content_engines.engines_created).to_equal(1)
+            expect(comp.gui_content_engines.live_count()).to_equal(1)
+            expect(handles[3]).to_equal(handles[0])
+            step("A resize replaces the engine; the old one is released")
+            comp.apply_bridge_request(
+                2, 10, COMP_RESIZE.to_i64(), 1, "", 0, 0, 200, 140, "", 99, "wm.gui")
+            render_once(comp, executor)
+            render_once(comp, executor)
+            expect(comp.gui_content_engines.engines_created).to_equal(2)
+            expect(comp.gui_content_engines.engines_released).to_equal(1)
+            expect(comp.gui_content_engines.live_count()).to_equal(1)
+            comp.release_gui_content_engines()
+            expect(comp.gui_content_engines.live_count()).to_equal(0)
+            executor.shutdown()
+            reset_wm_chrome_theme()
+
+    it "keeps the retained engine count equal to the GPU window count":
+        # @req REQ-2D-OFFLOAD-002
+        if not vulkan_live():
+            print "[lane] gui-retained vulkan windows: not exercised (probe not initialized)"
+        else:
+            val _theme = install_default_host_wm_theme()
+            var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+            add_gui_window(comp, 1, 10)
+            add_gui_window(comp, 2, 150)
+            val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "vulkan")
+            step("Two GUI windows over three frames: two engines, created once each")
+            render_once(comp, executor)
+            render_once(comp, executor)
+            render_once(comp, executor)
+            expect(comp.gui_content_receipts.len()).to_equal(2)
+            expect(comp.gui_content_engines.engines_created).to_equal(2)
+            expect(comp.gui_content_engines.live_count()).to_equal(2)
+            step("Closing a window releases its engine")
+            comp.destroy_window(1)
+            render_once(comp, executor)
+            expect(comp.gui_content_engines.live_count()).to_equal(1)
+            expect(comp.gui_content_engines.engines_released).to_equal(1)
+            expect(comp.gui_content_engines.engines_created).to_equal(2)
+            comp.release_gui_content_engines()
+            expect(comp.gui_content_engines.live_count()).to_equal(0)
+            executor.shutdown()
+            reset_wm_chrome_theme()
+
+    it "retains nothing on the CPU default path or an unavailable backend":
+        # @req REQ-2D-OFFLOAD-002
+        val _theme = install_default_host_wm_theme()
+        step("Software-selected compositor: CPU frames, no retained engine")
+        var comp = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+        add_gui_window(comp, 1, 20)
+        val executor = Engine2dCompositorBackend.create_named(DESK_W, DESK_H, "software")
+        render_once(comp, executor)
+        render_once(comp, executor)
+        expect(comp.gui_content_receipts[0].resolved_backend).to_equal("cpu")
+        expect(comp.gui_content_engines.engines_created).to_equal(0)
+        expect(comp.gui_content_engines.live_count()).to_equal(0)
+        executor.shutdown()
+        step("A selected backend that cannot be created falls back to CPU and retains nothing")
+        var failing = HostCompositor.new_headless(Size.wh(DESK_W, DESK_H))
+        add_gui_window(failing, 1, 20)
+        var engine = Engine2D.create_with_backend(DESK_W, DESK_H, "cpu")
+        engine.selected_backend_name = "no-such-gpu"
+        val bad = Engine2dCompositorBackend.create(engine)
+        render_once(failing, bad)
+        val got = failing.gui_content_receipts[0]
+        expect(got.resolved_backend).to_equal("cpu")
+        expect(got.gpu_fallback_reason).to_contain("no-such-gpu")
+        expect(got.pixel_count).to_equal((CONTENT_W * CONTENT_H).to_i64())
+        expect(failing.gui_content_engines.engines_created).to_equal(0)
+        expect(failing.gui_content_engines.live_count()).to_equal(0)
+        bad.shutdown()
+        reset_wm_chrome_theme()
