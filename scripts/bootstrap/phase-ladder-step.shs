@@ -44,6 +44,12 @@ record_ladder_exit() {
     cp "$evidence_root/attempt.sdn" "$evidence_root/seed-native-failure.sdn"
   fi
   if [ "$ladder_exit" -ne 0 ]; then
+    if [ -n "${parent_cache_context:-}" ] && [ -s build/bootstrap/stage2/simple.exe ]; then
+      mkdir -p "$evidence_root/rejected/windows-parent-cache-p2"
+      cp build/bootstrap/stage2/simple.exe "$evidence_root/rejected/windows-parent-cache-p2/simple.exe"
+      printf 'admission: none\nreason: parent-cache-controller-or-reuse-gate-failed\n' \
+        > "$evidence_root/rejected/windows-parent-cache-p2/REJECTED.sdn"
+    fi
     # Preserve admitted path inventory, not the potentially huge source tree.
     # Capture is diagnostic and must never replace the original exit code.
     if [ -f scripts/bootstrap/capture-ladder-scv-evidence.shs ]; then
@@ -59,6 +65,22 @@ record_ladder_exit() {
 trap record_ladder_exit 0
 exe=
 case $platform in windows-*) exe=.exe ;; esac
+
+# Explicit parent/cache intake; never a Rust seed or compiler admission.
+parent_cache_context=
+parent_cache_plan=${PHASE_LADDER_DIAGNOSTIC_SEED_PLAN:-}
+if [ -n "$parent_cache_plan" ] && tr -d '\r' < "$parent_cache_plan" | grep -qx 'schema: "ladder-diagnostic-parent-cache-v1"'; then
+  [ "$platform" = windows-x86_64 ] && [ "$threads" = 2 ] || exit 1
+  attempt_role=diagnostic-parent-cache-intake
+  python scripts/bootstrap/lib/admit-ladder-parent-cache.py prepare \
+    --plan "$parent_cache_plan" --workspace "$(pwd)" --in-dir "$in_dir" \
+    --evidence "$evidence_root/parent-cache" \
+    --materialization-receipt "$evidence_root/diagnostic-source-aliases.sdn"
+  parent_cache_context=$evidence_root/parent-cache/context.sdn
+  PHASE_LADDER_PARENT_CACHE_CONTEXT=$parent_cache_context
+  PHASE_LADDER_PARENT_PROVIDER_CACHE=$evidence_root/parent-cache/provider-probe
+  export PHASE_LADDER_PARENT_CACHE_CONTEXT PHASE_LADDER_PARENT_PROVIDER_CACHE
+fi
 
 # Highest handed-over phase of <platform> in <in-dir>: prints "<phase> <dir>".
 best_handoff() {
@@ -180,6 +202,7 @@ next_threads=$threads
 # This explicit diagnostic input route never claims a compiler phase. Keep the
 # exact retained seed outside Cargo output, which runtime builds may modify.
 diagnostic_seed_plan=${PHASE_LADDER_DIAGNOSTIC_SEED_PLAN:-}
+[ -z "$parent_cache_context" ] || diagnostic_seed_plan=
 seed_binary=src/compiler_rust/target/bootstrap/simple$exe
 if [ -n "$diagnostic_seed_plan" ]; then
   [ "$have" -eq 0 ] || { echo "diagnostic seed continuation requires no staged phase" >&2; exit 1; }
@@ -202,7 +225,32 @@ parent_phase=
 if [ "${PHASE_LADDER_RETAIN_PARENT_CONTEXT:-}" = 1 ] && [ "$platform" = linux-x86_64 ] && [ "$have" -ge 1 ]; then
   parent_phase=$have
 fi
-if [ -n "$diagnostic_seed_plan" ] || ! PHASE_LADDER_PARENT_PHASE="$parent_phase" SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs "$platform" "$next_threads"; then
+build_next_phase() {
+  if [ -z "$parent_cache_context" ]; then
+    PHASE_LADDER_PARENT_PHASE="$parent_phase" SIMPLE_BOOTSTRAP_COMPILER=auto sh scripts/bootstrap/build-next-phase-ci.shs "$platform" "$next_threads"
+    return $?
+  fi
+  [ "$have" = 1 ] || return 1
+  # The existing Job owner closes the tree before failure-time retention;
+  # its 300-minute bound leaves headroom in the unchanged 340-minute job.
+  controller_helper=$(pwd)/scripts/bootstrap/run-process-group-bounded-log-windows.py
+  controller_sha=$(sha256sum "$controller_helper"); controller_sha=${controller_sha%% *}
+  controller_shell=$(cygpath -am "$(command -v sh)")
+  controller_root=$(cygpath -am "$evidence_root/parent-cache")
+  controller_script=$(cygpath -am "$(pwd)/scripts/bootstrap/build-next-phase-ci.shs")
+  controller_exit=0
+  PHASE_LADDER_PARENT_PHASE="$parent_phase" SIMPLE_BOOTSTRAP_COMPILER=auto python "$controller_helper" \
+    --output-parent="$controller_root" --log-leaf=controller.log --receipt-leaf=controller.env \
+    --helper-sha256="$controller_sha" --max-bytes=67108864 --timeout-seconds=18000 \
+    --term-grace-seconds=5 --root-exit-policy=wait-job \
+    -- "$controller_shell" "$controller_script" "$platform" "$next_threads" \
+    > "$evidence_root/parent-cache/collector.stdout" \
+    2> "$evidence_root/parent-cache/collector.stderr" || controller_exit=$?
+  python scripts/bootstrap/lib/admit-ladder-parent-cache.py check-controller \
+    --context "$parent_cache_context" --collector-exit "$controller_exit" \
+    --helper "$controller_helper" --helper-sha256 "$controller_sha"
+}
+if [ -n "$diagnostic_seed_plan" ] || ! build_next_phase; then
   if [ -e "$in_dir/.resume-evidence/$platform.incomplete.sdn" ]; then
     echo "phase-ladder: $platform parent attempt failed after incomplete discovery; refusing cold seed fallback" >&2
     exit 1

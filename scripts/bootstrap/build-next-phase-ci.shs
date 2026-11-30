@@ -54,8 +54,23 @@ case "$platform:${PHASE_LADDER_PARENT_PHASE:-}" in
     ;;
 esac
 
-picked=$(sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform" "$@") || {
-  echo "No previous compiler qualified; using the Rust seed"
+pick_parent_compiler() {
+  if [ -n "${PHASE_LADDER_PARENT_CACHE_CONTEXT:-}" ]; then
+    # Scope the selector to qualification; preserve the normal native-build
+    # environment and forbid release/local fallback for this diagnostic.
+    SIMPLE_BOOTSTRAP_COMPILER="$(pwd)/build/bootstrap/stage1/simple$exe" \
+      SIMPLE_BOOTSTRAP_COMPILER_PHASE=1 \
+      sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform" "$@"
+  else
+    sh scripts/bootstrap/resolve-bootstrap-compiler.shs --platform "$platform" "$@"
+  fi
+}
+picked=$(pick_parent_compiler "$@") || {
+  if [ -n "${PHASE_LADDER_PARENT_CACHE_CONTEXT:-}" ]; then
+    echo "Pinned parent did not qualify; no fallback"
+  else
+    echo "No previous compiler qualified; using the Rust seed"
+  fi
   exit 1
 }
 compiler=${picked% *}
@@ -63,6 +78,11 @@ compiler=${picked% *}
 case $compiler in /*|[A-Za-z]:*) ;; *) compiler=$(pwd)/$compiler ;; esac
 phase=${picked##* }
 parent_record selected --candidate "$compiler" --phase "$phase"
+if [ -n "${PHASE_LADDER_PARENT_CACHE_CONTEXT:-}" ]; then
+  [ "$platform" = windows-x86_64 ] && [ "$phase" = 1 ] || exit 1
+  python scripts/bootstrap/lib/admit-ladder-parent-cache.py activate \
+    --context "$PHASE_LADDER_PARENT_CACHE_CONTEXT" --compiler "$compiler" || exit 1
+fi
 # A release package payload needs SIMPLE_ASSET_ROOT; the resolver exported it
 # only inside its own $(...) subshell.
 if [ -f "$(dirname "$compiler")/../PHASE" ]; then
