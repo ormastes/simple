@@ -11,20 +11,23 @@ use app.pkg.archive_stream_stage_sink.{PackageProvisionalStreamStageV1}
 use app.pkg.registry_install.{PackageRegistryInstallPlan}
 use app.pkg.registry_spool.{download_verified_registry_archive_spool_v1, _require_registry_spool_policy}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
+use std.io_runtime.{time_now_monotonic_ms}
 
-# Explicit opt-in provider seam for oversized canonical HTTPS artifacts. Normal
-# buffered/offline compatibility entrypoints are unchanged. No automatic retry
-# with relaxed limits or unsupported format/host occurs here.
-@allow(primitive_api) # reason: exact uncompressed member byte budget and absolute monotonic TLS deadline
-pub fn download_stage_large_registry_archive_v1(plan: PackageRegistryInstallPlan, host: PackageArchiveHost,
-        limits: PackageArchiveLimits, maximum_entry: i64, deadline: i64,
+# Direct canonical HTTPS artifact transfer uses one deadline for the whole
+# network read. The caller supplies the independent extraction limits.
+const PACKAGE_ARTIFACT_TRANSFER_MS: i64 = 60000
+
+pub fn download_stage_registry_archive_v1(plan: PackageRegistryInstallPlan, host: PackageArchiveHost,
+        limits: PackageArchiveLimits,
         owned_parent: text) -> Result<StagedPackageArchive, text>:
-    if plan.selection.artifact.length <= 16777216:
-        return Err("Explicit large-package stage requires an archive above the buffered profile")
     require_package_variant_host(plan.selection.artifact.variant, host)?
     _require_registry_spool_policy(plan)?
+    val now = time_now_monotonic_ms()
+    if now < 0 or now > 9223372036854775807 - PACKAGE_ARTIFACT_TRANSFER_MS:
+        return Err("Cannot establish a monotonic package transfer deadline")
+    val deadline = now + PACKAGE_ARTIFACT_TRANSFER_MS
     val spool = download_verified_registry_archive_spool_v1(plan, limits.compressed_bytes, deadline)?
-    stage_registry_archive_spool_v1(plan, spool, host, limits, maximum_entry, owned_parent)
+    stage_registry_archive_spool_v1(plan, spool, host, limits, limits.expanded_bytes, owned_parent)
 
 @allow(primitive_api) # reason: exact uncompressed member byte budget passed to the bounded archive decoder
 pub fn stage_registry_archive_spool_v1(plan: PackageRegistryInstallPlan, spool: PackageArchiveSpoolV1,

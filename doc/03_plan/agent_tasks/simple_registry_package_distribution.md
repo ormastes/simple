@@ -552,16 +552,20 @@ origin and refused the missing snapshot via `http_status_refused`. A fresh
 package store stayed inactive. The earlier stalled-peer test independently
 confirmed a TLS ClientHello and the 15-second timeout.
 
-The in-memory bounded GET owner caps online response bodies at 3 MiB.
-Offline install shares the local 16 MiB compressed archive limit with pack
-and inspect. A native Windows preview activated a signed 4,209,088-byte
-offline archive and matched the installed binary payload hash. GitHub
-lists the published Windows RC.71 bootstrap package at 281,339,578 bytes.
-The release package flow requires a separately bounded raw artifact
-stream, incremental verification and staged extraction. Test with an
-artifact above the existing cap and verify the admitted size and digest
-before any activation. Keep document and signature limits independent
-of the artifact limit.
+Online installation selects the disk-backed stream at signed artifact lengths
+above 3 MiB, for both individual packages and dependency graphs. The initial
+streaming profile allows up to 512 MiB compressed, 1 GiB expanded, and 8,194
+entries per artifact. The transfer has a 60-second monotonic deadline and
+must match the signed length and SHA-256 before extraction. The smaller
+online branch keeps its 64 MiB buffered expansion cap. Offline install,
+pack and inspect share the 16 MiB compressed buffered profile. The metadata
+and signature transport keeps its existing limits.
+
+A native Windows preview activated a signed 4,209,088-byte offline archive
+and matched the installed binary payload hash. GitHub lists the Windows
+RC.71 bootstrap package at 281,339,578 bytes. End-to-end streaming
+qualification requires a direct HTTPS fixture above the 3 MiB boundary and
+a separate verification of the release asset provider.
 
 GitHub's release asset API documents both a direct download and a redirect
 response. Current bounded GET accepts status 200 only. Qualify the GitHub
@@ -712,9 +716,16 @@ stages on success, digest mismatch, incorrect length, and overflow.
 
 The initial diagnostic reproduced the six missing core-C owner symbols. The
 native runtime source lists now include that owner. Automatic linking still
-requires a producer rebuild with these lists. This proof covers local disk
-spooling. HTTPS streaming and secure extracted-stage activation remain
-separate verification steps.
+requires a producer rebuild with these lists.
+
+The Windows [provisional-stage diagnostic](../../../test/diagnostic/package_archive_stream_stage_probe.spl)
+built at `fcb89ecd6b6` with the TLS and retained credential owners linked
+explicitly. The binary SHA-256 was
+`a9c8dfdf8a66c052b5594ee0aed7c314051679ffd20ced55f007b699b9838555`.
+It passed the verified-spool, fragmented codec, integrity and on-disk
+roundtrip, plus path, length and mode rejection checks. This covers the local
+stage components. The authenticated HTTP route and generation activation
+require the separate native install fixture.
 
 ## Rollout and bounded verification
 
