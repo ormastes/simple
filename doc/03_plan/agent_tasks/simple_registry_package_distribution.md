@@ -501,10 +501,23 @@ the final policy checks.
 
 The unsigned snapshot exporter produces canonical objects and separate
 snapshot and shard signing requests. It rejects changes to the canonical
-denial content under an unchanged policy revision. Protected signing and
-durable publication compare-and-swap remain separate work. The export
-spec reached HIR completion under RC.71 and stopped in the interpreter
-with `cannot cast unknown to an integer` before any passing assertion.
+denial content under an unchanged policy revision. The detached
+signer binds reviewed snapshot and denial digests, validates referenced
+objects, checks both role keys, and verifies its generated signatures.
+Protected key custody and durable publication compare-and-swap remain
+separate work. Both focused export and signing specs reached HIR
+completion under RC.71 and stopped in the interpreter with
+`cannot cast unknown to an integer` before any passing assertion.
+
+The exact registry-install path now parses and authenticates one shard
+catalog for exact and version reads. The native Windows client built
+from `10b4104001cc12a6894d2804990ccd01480d4109` had SHA-256
+`ea8b08e4135d25fd110a002222a7f1d94f75268b43535a154c3369d6d2e9e59a`.
+It selected version 1.0.0 from an independently signed two-version
+fixture, installed its exact payload, and committed one activation
+pointer. A separately signed shard with an invalid binding on version
+1.1.0 was rejected before activation. The independent driver is
+`D:/t/simple-pkg-preview-20261130/fixture/verify_native_catalog.py`.
 
 The native Windows client completed TLS to the pinned GitHub raw-content
 origin and refused the missing snapshot via `http_status_refused`. A fresh
