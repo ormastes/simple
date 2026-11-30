@@ -136,6 +136,38 @@ fn vulkan_font_dispatch_groups(pixel_count: i64) -> i64:
     else:
         (pixel_count + 63) / 64
 
+# LCD s32 tables serialised to trailer bytes so far in this process; the
+# packed-params specs read it to prove an unchanged colour is not re-packed.
+var _vulkan_font_lcd_table_serializations: i64 = 0
+
+fn vulkan_font_lcd_table_serialization_count() -> i64:
+    _vulkan_font_lcd_table_serializations
+
+# Trailer bytes of one colour's s32 table, kept across batches and frames.
+# The table is a pure function of the colour (`engine2d_lcd_s32_tables` keys
+# its own cache on the colour alone, with fixed gamma and contrast), so an entry
+# never goes stale. Serialising it was 768 interpreted word packs per colour per
+# batch: 589 of 805 ms of `font_packed_params` over 4 frames of html.html at
+# 900x760. Appending the cached bytes is one native array extend. Bounded: past
+# VULKAN_FONT_LCD_TABLE_CACHE_COLORS distinct colours (3 KB each) it restarts.
+val VULKAN_FONT_LCD_TABLE_CACHE_COLORS: i64 = 256
+var _vulkan_font_lcd_table_bytes_cache: Dict<i64, [u8]> = {}
+
+fn _vulkan_font_lcd_table_bytes(key: i64) -> [u8]:
+    if val Some(hit) = _vulkan_font_lcd_table_bytes_cache.get(key):
+        return hit
+    val table = engine2d_lcd_s32_tables(key as u32)
+    if table.len() != VULKAN_FONT_LCD_TABLE_WORDS: return []
+    _vulkan_font_lcd_table_serializations = _vulkan_font_lcd_table_serializations + 1
+    var bytes: [u8] = [0u8; VULKAN_FONT_LCD_TABLE_WORDS * 4]
+    var off = 0
+    for entry in table:
+        off = _vulkan_font_pack_i32_le(bytes, off, entry as i32)
+    if _vulkan_font_lcd_table_bytes_cache.len() >= VULKAN_FONT_LCD_TABLE_CACHE_COLORS:
+        _vulkan_font_lcd_table_bytes_cache = {}
+    _vulkan_font_lcd_table_bytes_cache[key] = bytes
+    bytes
+
 fn vulkan_font_packed_params(batch: FontRenderBatch, origin_x: i32, origin_y: i32,
                              dst_width: i32, dst_height: i32) -> [u8]:
     val no_chains: [i64] = []
@@ -226,27 +258,33 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
                     lcd_colors.push(key)
             glyph_table.push(table_index)
     val trailer = lcd_colors.len() > 0
-    val word_count = if trailer:
-        glyph_words + glyph_count + lcd_colors.len() * VULKAN_FONT_LCD_TABLE_WORDS
-    else:
-        glyph_words
+    # The colour tables are appended below from their cached bytes, so only the
+    # header, glyph records and per-glyph trailer words are written here.
+    val word_count = if trailer: glyph_words + glyph_count else: glyph_words
     var packed: [u8] = [0u8; word_count * 4]
     var off = 0
     var max_pixels: i64 = 0
-    val header: [i32] = [batch.atlas_width, batch.atlas_height, atlas_count as i32,
-        dst_width, dst_height, dst_count as i32, glyph_count as i32, 0]
-    for value in header:
-        off = _vulkan_font_pack_i32_le(packed, off, value)
+    off = _vulkan_font_pack_i32_le(packed, off, batch.atlas_width)
+    off = _vulkan_font_pack_i32_le(packed, off, batch.atlas_height)
+    off = _vulkan_font_pack_i32_le(packed, off, atlas_count as i32)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_width)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_height)
+    off = _vulkan_font_pack_i32_le(packed, off, dst_count as i32)
+    off = _vulkan_font_pack_i32_le(packed, off, glyph_count as i32)
+    off = off + 4  # word 7 (max pixels, LCD flag) is written after the glyphs
     for q in batch.quads:
         val pixels = q.width.to_i64() * q.height.to_i64()
         if pixels > max_pixels: max_pixels = pixels
         val dst_x = font_destination_origin(origin_x, q.dst_x, q.width)
         val dst_y = font_destination_origin(origin_y, q.dst_y, q.height)
         if dst_x.is_none() or dst_y.is_none(): return []
-        val values: [i32] = [q.atlas_x, q.atlas_y, q.width, q.height,
-            dst_x.?, dst_y.?, q.color as i32]
-        for value in values:
-            off = _vulkan_font_pack_i32_le(packed, off, value)
+        off = _vulkan_font_pack_i32_le(packed, off, q.atlas_x)
+        off = _vulkan_font_pack_i32_le(packed, off, q.atlas_y)
+        off = _vulkan_font_pack_i32_le(packed, off, q.width)
+        off = _vulkan_font_pack_i32_le(packed, off, q.height)
+        off = _vulkan_font_pack_i32_le(packed, off, dst_x.?)
+        off = _vulkan_font_pack_i32_le(packed, off, dst_y.?)
+        off = _vulkan_font_pack_i32_le(packed, off, q.color as i32)
     _vulkan_font_pack_i32_le(packed, 28, max_pixels as i32)
     if trailer:
         packed[31] = (packed[31].to_i64() | 128) as u8
@@ -258,10 +296,9 @@ fn vulkan_font_packed_params_lcd(batch: FontRenderBatch, origin_x: i32, origin_y
             off = _vulkan_font_pack_i32_le(packed, off, (chain_len * 65536 + index) as i32)
             slot = slot + 1
         for key in lcd_colors:
-            val table = engine2d_lcd_s32_tables(key as u32)
-            if table.len() != VULKAN_FONT_LCD_TABLE_WORDS: return []
-            for entry in table:
-                off = _vulkan_font_pack_i32_le(packed, off, entry as i32)
+            val table_bytes = _vulkan_font_lcd_table_bytes(key)
+            if table_bytes.len() != VULKAN_FONT_LCD_TABLE_WORDS * 4: return []
+            packed.extend(table_bytes)
     packed
 
 fn vulkan_font_atlas_replacement_status(old_present: bool, old_freed: bool, fresh_freed: bool) -> text:
@@ -2398,7 +2435,7 @@ export vulkan_font_timed_ns
 export vulkan_font_frame_batch_contract
 export VULKAN_FONT_FRAME_GLYPH_CAP, vulkan_font_gpu_resource_bytes_for_params
 export VULKAN_FONT_PACKED_HEADER_WORDS, VULKAN_FONT_PACKED_GLYPH_WORDS
-export VULKAN_FONT_PACKED_MAX_BYTES, VULKAN_FONT_PACKED_POOL_BYTES, VULKAN_FONT_LCD_MAX_COLORS, VULKAN_FONT_LCD_TABLE_WORDS, vulkan_font_packed_params, vulkan_font_packed_params_lcd, vulkan_font_packed_has_lcd_trailer
+export VULKAN_FONT_PACKED_MAX_BYTES, VULKAN_FONT_PACKED_POOL_BYTES, VULKAN_FONT_LCD_MAX_COLORS, VULKAN_FONT_LCD_TABLE_WORDS, vulkan_font_packed_params, vulkan_font_packed_params_lcd, vulkan_font_packed_has_lcd_trailer, vulkan_font_lcd_table_serialization_count
 export vulkan_font_atlas_identity_digest, vulkan_font_count_overlapping_quads
 export vulkan_font_partition_quads, vulkan_font_partition_bucket_count
 export VULKAN_BITMAP_FONT_FIRST_CODE, VULKAN_BITMAP_FONT_LAST_CODE

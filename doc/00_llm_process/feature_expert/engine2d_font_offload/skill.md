@@ -137,3 +137,23 @@ the sequence moving. `atlas_unpublished_mutation` makes `_stage_batch` publish
 Controls: `SIMPLE_FONT_ATLAS_PARK=0` (producer park off),
 `SIMPLE_VK_FONT_PER_OWNER_MIRROR=0` (consumer mirrors off). Record:
 `doc/08_tracking/bug/vulkan_font_atlas_shared_mirror_repacks_2026-09-12.md`.
+
+## Packed params: the LCD trailer tables are cached bytes (2026-11-30, lane A3)
+
+`font_packed_params` was ~8 ms per batch interpreted. Split with temporary
+buckets (html.html 900x760, 4 frames, 108 batches): LCD trailer 589 ms, glyph
+records 149 ms, LCD-cell scan 48 ms. The trailer re-serialised each colour's
+768-word s32 table through `_vulkan_font_pack_i32_le` on every batch of every
+frame (~3.6 ms per table; one native `[u8].extend` of the same bytes is ~32 us).
+`_vulkan_font_lcd_table_bytes` now keeps the serialised bytes per colour
+(bounded at `VULKAN_FONT_LCD_TABLE_CACHE_COLORS`, restarts past it; never stale
+because `engine2d_lcd_s32_tables` is a pure function of the colour) and the
+packer appends them. `vulkan_font_lcd_table_serialization_count()` is the
+spec-visible counter. A whole-batch packed cache was NOT added: batches are
+rebuilt every frame, no O(1) content identity covers quads + atlas generation,
+and a content key costs as much as the packing it would skip.
+Pins: `vulkan_font_lcd_packed_params_spec.spl` (across-frames rows),
+`vulkan_font_lcd_trailer_cache_pixel_parity_spec.spl` (cold + warm frame ==
+cpu_simd, zero warm serialisations). Next bucket in `font_composite`: the
+O(n^2) `vulkan_font_partition_quads` + `vulkan_font_chain_ids` /
+`vulkan_font_lcd_color_count` in `composite_font_batch` (~475 ms / 4 frames).
