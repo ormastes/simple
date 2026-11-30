@@ -3,7 +3,7 @@ set -eu
 
 # Expanded Cross-Language Benchmark Suite Runner
 # Covers 17 workloads across Simple (native + SMF mmap + optional interp),
-# C, Rust, Node.js, Python, and Java (Java 8 .class generator + javac if present).
+# C, Rust, Go, Node.js, Bun, Python, and Java (Java 8 .class generator + javac if present).
 # Unavailable toolchains are skipped honestly as `unavailable`.
 #
 # Usage:
@@ -85,6 +85,8 @@ PYTHON_BIN=${PYTHON:-$(tool_path python3)}
 [ -n "$PYTHON_BIN" ] || PYTHON_BIN=$(tool_path python)
 JAVA_BIN=${JAVA:-$(tool_path java)}
 JAVAC_BIN=${JAVAC:-$(tool_path javac)}
+GO_BIN=${GO:-$(tool_path go)}
+BUN_BIN=${BUN:-$(tool_path bun)}
 
 SIMPLE_ADMIT="unavailable"
 if [ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ]; then
@@ -398,6 +400,51 @@ EOF
         esac
     else
         record_row "$wk" "python" "unavailable" 0 0 0 0 0 "none" "python-not-found"
+    fi
+
+    # 7b) bun (same bench.js as node)
+    if [ -n "$BUN_BIN" ] && [ -f "$WDIR/bench.js" ]; then
+        _res=$(run_timed "exec \"$BUN_BIN\" \"$WDIR/bench.js\"" "$ORACLE" "$WARMUPS" "$RUNS")
+        case "$_res" in
+            OK\|*)
+                IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                record_row "$wk" "bun" "complete" "$_cold" "$_p50" "$_p95" "$_rss" 0 "$_chk" "measured"
+                ;;
+            *)
+                FAILURES=$((FAILURES + 1))
+                record_row "$wk" "bun" "failed" 0 0 0 0 0 "${_res#FAIL|}" "bun-failed"
+                ;;
+        esac
+    else
+        record_row "$wk" "bun" "unavailable" 0 0 0 0 0 "none" "bun-not-found"
+    fi
+
+    # 7c) go
+    if [ -n "$GO_BIN" ] && [ -f "$WDIR/bench.go" ]; then
+        _gb="$SCRATCH/bin/go_${wk}"
+        if "$GO_BIN" build -o "$_gb" "$WDIR/bench.go" >/dev/null 2>&1 && [ -x "$_gb" ]; then
+            _sz=$(wc -c <"$_gb" | tr -d ' ')
+            _res=$(run_timed "exec \"$_gb\"" "$ORACLE" "$WARMUPS" "$RUNS")
+            case "$_res" in
+                OK\|*)
+                    IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
+$_res
+EOF
+                    record_row "$wk" "go" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "measured"
+                    ;;
+                *)
+                    FAILURES=$((FAILURES + 1))
+                    record_row "$wk" "go" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "runtime-failed"
+                    ;;
+            esac
+        else
+            FAILURES=$((FAILURES + 1))
+            record_row "$wk" "go" "failed" 0 0 0 0 0 "compile-failed" "go-compile-failed"
+        fi
+    else
+        record_row "$wk" "go" "unavailable" 0 0 0 0 0 "none" "go-not-found"
     fi
 
     # 8) java (Java 8 .class generator for smf_mmap_vs_java8_jre; javac+java for others)

@@ -1,6 +1,6 @@
 # Expanded Cross-Language Benchmark Suite
 
-17 checksum-verified workloads across Simple (`simple_native`, `simple_smf`, optional `simple_interp`), C, Rust, Node.js, Python, and Java (Java 8 `.class` generator + `javac` when installed). Unavailable toolchains are skipped explicitly as `unavailable`.
+17 checksum-verified workloads across Simple (`simple_native`, `simple_smf`, optional `simple_interp`), C, Rust, Go (`bench.go`), Node.js, Bun (same `bench.js`), Python, and Java (Java 8 `.class` generator + `javac` when installed). Unavailable toolchains are skipped explicitly as `unavailable`.
 
 ## Workloads
 
