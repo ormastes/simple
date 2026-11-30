@@ -4378,6 +4378,10 @@ mod vulkan_dlopen {
 
 #[path = "gpu_vulkan_async_ring.rs"]
 mod vulkan_async_ring;
+
+#[cfg(feature = "vulkan")]
+#[path = "gpu_vulkan_runtime_device.rs"]
+pub(super) mod vulkan_runtime_device;
 use vulkan_async_ring::RingResource;
 pub use vulkan_async_ring::{
     rt_vulkan_async_session_acquire_fn, rt_vulkan_async_session_cancel_fn, rt_vulkan_async_session_capacity_fn,
@@ -5139,6 +5143,25 @@ pub fn rt_vulkan_free_buffer_fn(args: &[Value]) -> Result<Value, CompileError> {
     Ok(Value::Bool(false))
 }
 
+/// Widen `-2^31 ..= u32::MAX` elements to little-endian `u32` bytes; anything
+/// outside that range is an error, never a silent truncation.
+fn pack_u32_words_le(words: &[i64], name: &str) -> Result<Vec<u8>, CompileError> {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for word in words {
+        let widened = if *word < 0 {
+            if *word < i64::from(i32::MIN) {
+                return Err(CompileError::semantic(format!("{name} word {word} is out of bounds")));
+            }
+            (*word as i32) as u32
+        } else {
+            u32::try_from(*word)
+                .map_err(|_| CompileError::semantic(format!("{name} word {word} is out of bounds")))?
+        };
+        bytes.extend_from_slice(&widened.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
 /// `rt_vulkan_copy_to_buffer_u32(handle: i64, words: [u32], offset: i64) -> bool`
 ///
 /// Typed sibling of `rt_vulkan_copy_to_buffer`: the payload is a WORD array and
@@ -5163,22 +5186,7 @@ pub fn rt_vulkan_copy_to_buffer_u32_fn(args: &[Value]) -> Result<Value, CompileE
     if handle == 0 || offset < 0 {
         return Ok(Value::Bool(false));
     }
-    let mut bytes = Vec::with_capacity(words.len() * 4);
-    for word in &words {
-        let widened = if *word < 0 {
-            if *word < i64::from(i32::MIN) {
-                return Err(CompileError::semantic(format!(
-                    "rt_vulkan_copy_to_buffer_u32 word {word} is out of bounds"
-                )));
-            }
-            (*word as i32) as u32
-        } else {
-            u32::try_from(*word).map_err(|_| {
-                CompileError::semantic(format!("rt_vulkan_copy_to_buffer_u32 word {word} is out of bounds"))
-            })?
-        };
-        bytes.extend_from_slice(&widened.to_le_bytes());
-    }
+    let bytes = pack_u32_words_le(&words, "rt_vulkan_copy_to_buffer_u32")?;
 
     let guard = VK_STATE.lock().unwrap();
     let s = match guard.as_ref() {
@@ -5266,37 +5274,17 @@ pub fn rt_vulkan_copy_to_buffer_fn(args: &[Value]) -> Result<Value, CompileError
     Ok(Value::Bool(true))
 }
 
-/// `rt_vulkan_compile_glsl(glsl_source: text) -> i64`
-/// Returns a shader handle (1-based), or 0 on failure.
-pub fn rt_vulkan_compile_glsl_fn(args: &[Value]) -> Result<Value, CompileError> {
-    use vulkan_dlopen::*;
-    use std::ptr;
-    let src = arg_text(args, 0, "rt_vulkan_compile_glsl", 1)?;
-    let shaderc = match get_shaderc() {
-        Some(s) => s,
-        None => return Ok(Value::Int(0)),
-    };
-    let mut guard = VK_STATE.lock().unwrap();
-    let s = match guard.as_mut() {
-        Some(s) => s,
-        None => return Ok(Value::Int(0)),
-    };
+/// Compile a GLSL compute shader to SPIR-V bytes through the dlopened shaderc.
+/// `None` when shaderc is absent, the source holds a NUL, or compilation fails.
+fn shaderc_compile_compute_spirv(src: String) -> Option<Vec<u8>> {
+    let shaderc = get_shaderc()?;
+    let src_c = std::ffi::CString::new(src).ok()?;
     unsafe {
         let compiler = (shaderc.compiler_initialize)();
         if compiler.is_null() {
-            return Ok(Value::Int(0));
+            return None;
         }
         let opts = (shaderc.compile_options_initialize)();
-        let src_c = match std::ffi::CString::new(src) {
-            Ok(c) => c,
-            Err(_) => {
-                if !opts.is_null() {
-                    (shaderc.compile_options_release)(opts);
-                }
-                (shaderc.compiler_release)(compiler);
-                return Ok(Value::Int(0));
-            }
-        };
         let fname = std::ffi::CString::new("shader.glsl").unwrap();
         let entry = std::ffi::CString::new("main").unwrap();
         let result = (shaderc.compile_into_spv)(
@@ -5308,33 +5296,50 @@ pub fn rt_vulkan_compile_glsl_fn(args: &[Value]) -> Result<Value, CompileError> 
             entry.as_ptr(),
             opts,
         );
-        let status = (shaderc.result_get_compilation_status)(result);
-        if status != 0 {
-            if !opts.is_null() {
-                (shaderc.compile_options_release)(opts);
-            }
-            (shaderc.result_release)(result);
-            (shaderc.compiler_release)(compiler);
-            return Ok(Value::Int(0));
-        }
-        let spv_ptr = (shaderc.result_get_bytes)(result) as *const u32;
-        let spv_len = (shaderc.result_get_length)(result); // bytes
-        let spv_words = spv_len / 4;
-
-        let shader_ci = VkShaderModuleCreateInfo {
-            s_type: 16,
-            p_next: ptr::null(),
-            flags: 0,
-            code_size: spv_len,
-            p_code: spv_ptr,
+        let spirv = if (shaderc.result_get_compilation_status)(result) == 0 {
+            let spv_ptr = (shaderc.result_get_bytes)(result) as *const u8;
+            let spv_len = (shaderc.result_get_length)(result); // bytes
+            Some(std::slice::from_raw_parts(spv_ptr, spv_len).to_vec())
+        } else {
+            None
         };
-        let mut shader: VkShaderModule = 0;
-        let ok = (s.fns.create_shader_module)(s.device, &shader_ci, ptr::null(), &mut shader);
         (shaderc.result_release)(result);
         if !opts.is_null() {
             (shaderc.compile_options_release)(opts);
         }
         (shaderc.compiler_release)(compiler);
+        spirv
+    }
+}
+
+/// `rt_vulkan_compile_glsl(glsl_source: text) -> i64`
+/// Returns a shader handle (1-based), or 0 on failure.
+pub fn rt_vulkan_compile_glsl_fn(args: &[Value]) -> Result<Value, CompileError> {
+    use vulkan_dlopen::*;
+    use std::ptr;
+    let src = arg_text(args, 0, "rt_vulkan_compile_glsl", 1)?;
+    let Some(spirv) = shaderc_compile_compute_spirv(src) else {
+        return Ok(Value::Int(0));
+    };
+    let mut guard = VK_STATE.lock().unwrap();
+    let s = match guard.as_mut() {
+        Some(s) => s,
+        None => return Ok(Value::Int(0)),
+    };
+    let words: Vec<u32> = spirv
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    unsafe {
+        let shader_ci = VkShaderModuleCreateInfo {
+            s_type: 16,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: words.len() * 4,
+            p_code: words.as_ptr(),
+        };
+        let mut shader: VkShaderModule = 0;
+        let ok = (s.fns.create_shader_module)(s.device, &shader_ci, ptr::null(), &mut shader);
         if ok != VK_SUCCESS {
             return Ok(Value::Int(0));
         }
