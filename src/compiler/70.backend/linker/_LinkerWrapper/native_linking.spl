@@ -36,7 +36,8 @@ use compiler.backend.linker._LinkerWrapper.native_link_reproduce_v1.{
 #   linker_wrapper_helpers.spl — SMF linking, self-contained linking, binary helpers
 
 use std.io_runtime.{ShellResult, shell, shell_output, file_exists, file_copy, file_delete, file_size_raw, file_read, file_read_bytes, file_write_bytes, file_rename, file_hash_sha256_or_shell, env_get, process_run, cwd, host_os, host_arch, getpid, time_now_unix_micros}
-use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write, file_modified_time}
+extern fn rt_path_absolute(path: text) -> text?
 use std.io_runtime.{process_run_bounded}
 use std.common.crypto.sha256.{sha256_text}
 # Was: std.platform.{host_os, host_arch} (nogc_sync_mut.platform), whose
@@ -546,9 +547,19 @@ fn link_native_unix_with_engine(object_files: [text], output: text, config: Nati
     for flag in native_retained_symbol_direct_args(config.retained_symbols, os):
         args.push(flag)
 
-    # User object files
+    # User object files (and prebuilt archives like libsimple_rt.a)
+    var has_archive_obj = false
+    for obj in object_files:
+        if obj.ends_with(".a"):
+            has_archive_obj = true
+            break
+    val wrap_ld_group = has_archive_obj and linker_type == LinkerType.Ld and os != "macos" and os != "darwin"
+    if wrap_ld_group:
+        args.push("--start-group")
     for obj in object_files:
         args.push(obj)
+    if wrap_ld_group:
+        args.push("--end-group")
 
     # Library search paths from CRT discovery
     for dir in crt.lib_dirs:
@@ -1550,15 +1561,36 @@ struct _InternalElfLoadedLibrary:
     bytes: [u8]
     kind: i64
 
+var _INTERNAL_ELF_BYTES_CACHE: Dict<text, [u8]> = {}
+
 class _InternalElfByteInputs:
     operations: ElfSealedOperationsV1
     var cache: {text: [u8]}
+    use_process_cache: bool = false
 
     me read(path: text) -> Result<[u8], text>:
         # Per-link lexical-path reuse only. Aliases can read again; this is not
         # an immutable filesystem snapshot or an artifact trust assertion.
         if self.cache.has(path): return Ok(self.cache[path])
-        val bytes = self.operations.read_bytes(path)?
+        if self.use_process_cache:
+            val size = file_size_raw(path)
+            val mtime = file_modified_time(path)
+            if size > 0 and mtime > 0:
+                val canonical = rt_path_absolute(path) ?? path
+                val pkey = "{canonical}|{size}|{mtime}"
+                if _INTERNAL_ELF_BYTES_CACHE.contains_key(pkey):
+                    val cached = _INTERNAL_ELF_BYTES_CACHE[pkey]
+                    self.cache[path] = cached
+                    return Ok(cached)
+                val bytes = match self.operations.read_bytes(path):
+                    case Ok(b): b
+                    case Err(err): return Err("internal engine: input '{path}' cannot be read ({err})")
+                _INTERNAL_ELF_BYTES_CACHE[pkey] = bytes
+                self.cache[path] = bytes
+                return Ok(bytes)
+        val bytes = match self.operations.read_bytes(path):
+            case Ok(b): b
+            case Err(err): return Err("internal engine: input '{path}' cannot be read ({err})")
         self.cache[path] = bytes
         Ok(bytes)
 
@@ -1835,12 +1867,16 @@ fn internal_link_native(os: text, arch: text, config: NativeLinkConfig,
     there is exactly one place that owns the CRT-discovery/elf_link/write/
     chmod sequence."""
     val operations = elf_builtin_file_operations_v1()?
-    internal_link_native_with_operations(os, arch, config, object_files, output, operations)
+    _internal_link_native_with_operations_impl(os, arch, config, object_files, output, operations, true)
 
 fn internal_link_native_with_operations(os: text, arch: text, config: NativeLinkConfig,
         object_files: [text], output: text, operations: ElfSealedOperationsV1) -> Result<text, text>:
+    _internal_link_native_with_operations_impl(os, arch, config, object_files, output, operations, false)
+
+fn _internal_link_native_with_operations_impl(os: text, arch: text, config: NativeLinkConfig,
+        object_files: [text], output: text, operations: ElfSealedOperationsV1, use_process_cache: bool) -> Result<text, text>:
     if not operations.has_byte_source(): return Err("internal engine: ELF byte-source operation is not bound")
-    var source = _InternalElfByteInputs(operations: operations, cache: {})
+    var source = _InternalElfByteInputs(operations: operations, cache: {}, use_process_cache: use_process_cache)
     val sysroot = internal_elf_sysroot(config.extra_flags)?
     if sysroot != "" and os != "freebsd":
         return Err("internal engine: unsupported --sysroot for hosted ELF OS '{os}'")
@@ -1883,10 +1919,15 @@ fn internal_link_native_with_operations(os: text, arch: text, config: NativeLink
     # Inputs stay packed `[u8]` all the way into the engine. Widening them per
     # byte to `[i64]` cost 8x the input size and OOM-killed full-CLI links.
     var objects: [[u8]] = []
-    for path in before: objects.push(source.read(path)?)
-    for path in object_files: objects.push(source.read(path)?)
-    for path in after: objects.push(source.read(path)?)
     var archives: [[u8]] = []
+    for path in before: objects.push(source.read(path)?)
+    for path in object_files:
+        val bytes = source.read(path)?
+        if internal_coff_is_archive(bytes):
+            archives.push(bytes)
+        else:
+            objects.push(bytes)
+    for path in after: objects.push(source.read(path)?)
     for path in system_archives: archives.push(source.read(path)?)
     var runtime_dir = config.runtime_path
     if runtime_dir == "": runtime_dir = find_runtime_lib_dir()

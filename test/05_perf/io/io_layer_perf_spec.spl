@@ -1,0 +1,131 @@
+use std.spec.*
+use std.env.platform.{get_temp_dir}
+use std.io_runtime.{time_now_unix_micros, file_delete, file_read_bytes, getpid}
+use std.nogc_async_mut.io.{file_remove}
+use std.nogc_async_mut.io.driver.{IoDriver}
+use std.nogc_async_mut.io.native_driver.{
+    native_driver_create, native_driver_destroy,
+    native_driver_submit_timeout, native_driver_flush, native_driver_poll_batch
+}
+use std.nogc_async_mut.io.rdma.{
+    rdma_config_explicit, rdma_register_memory, rdma_create_queue_pair,
+    rdma_poll_completion, rdma_deregister_memory
+}
+use std.nogc_async_mut.sosix.fs.{SosixHostedFs}
+use std.nogc_async_mut.sosix.file_driver.{SosixHostedFileDriver, SosixLinuxUringFileDriver}
+use std.nogc_async_mut.sosix.file_map.{
+    sosix_mapped_writer_create, sosix_mapped_writer_ok,
+    sosix_mapped_writer_put_bytes, sosix_mapped_writer_finish,
+    sosix_file_map, sosix_file_unmap
+}
+use std.nogc_async_mut.tui.terminal.{terminal_frame_writer_new}
+use std.nogc_sync_mut.io_runtime.{platform_name}
+
+describe "IO layer performance microbenchmarks":
+    it "benchmarks mmap word stores vs buffered SOSIX file driver batching":
+        val pid = getpid()
+        val mmap_path = get_temp_dir() + "/perf_mmap_{pid}.bin"
+        file_delete(mmap_path)
+        var payload: [u8] = []
+        var i = 0
+        while i < 4096:
+            payload.push((i & 0xFF) as u8)
+            i = i + 1
+
+        val t0 = time_now_unix_micros()
+        val w = sosix_mapped_writer_create(mmap_path, 4096)
+        expect(sosix_mapped_writer_ok(w)).to_be(true)
+        expect(sosix_mapped_writer_put_bytes(w, 0, payload)).to_be(true)
+        expect(sosix_mapped_writer_finish(w)).to_be(true)
+        val addr = sosix_file_map(mmap_path, 4096, 0, true)
+        expect(addr).to_be_greater_than(0)
+        expect(sosix_file_unmap(addr, 4096)).to_be(true)
+        val mmap_us = time_now_unix_micros() - t0
+        expect(file_read_bytes(mmap_path).len()).to_equal(4096)
+        file_delete(mmap_path)
+
+        if platform_name() == "linux":
+            val fs = SosixHostedFs.create(393u64, 39u64, 32).unwrap()
+            val drv = SosixLinuxUringFileDriver.create()
+            expect(drv.available()).to_equal(true)
+            val uring_path = get_temp_dir() + "/perf_uring_{pid}.txt"
+            file_remove(uring_path)
+            val f = drv.open_path(uring_path)
+            val src = drv.buffer_from("0123456789abcdef0123456789abcdef")
+
+            val b0 = time_now_unix_micros()
+            var k = 0
+            while k < 16:
+                expect(fs.write_at(f, src, (k * 32).to_u64(), 0u64, 32u64, 0u64).accepted).to_be(true)
+                k = k + 1
+            expect(drv.service_batch(fs, 16)).to_equal(16)
+            expect(fs.pump()).to_equal(16)
+            val batch_us = time_now_unix_micros() - b0
+            drv.close()
+            file_remove(uring_path)
+            print "perf[file]: mmap_4k={mmap_us}us, uring_batch16={batch_us}us"
+        else:
+            print "perf[file]: mmap_4k={mmap_us}us"
+
+    it "benchmarks IoDriver and native_driver_poll_batch":
+        val t0 = time_now_unix_micros()
+        val drv = IoDriver.new()
+        var i = 0
+        while i < 32:
+            val _id = drv.submit_timeout(0)
+            i = i + 1
+        expect(drv.poll_count(32, 0)).to_equal(32)
+        drv.close()
+        val drv_us = time_now_unix_micros() - t0
+
+        val n0 = time_now_unix_micros()
+        val h = native_driver_create(64)
+        expect(h).to_be_greater_than(-1)
+        var j = 0
+        while j < 16:
+            expect(native_driver_submit_timeout(h, 0)).to_be_greater_than(0)
+            j = j + 1
+        val _fl = native_driver_flush(h)
+        var got = 0
+        while got < 16:
+            val n = native_driver_poll_batch(h, 16, 100)
+            if n <= 0:
+                break
+            got = got + n
+        expect(got).to_equal(16)
+        native_driver_destroy(h)
+        val nat_us = time_now_unix_micros() - n0
+        print "perf[net_driver]: io_driver_32={drv_us}us, native_batch_16={nat_us}us"
+
+    it "benchmarks TerminalFrameWriter ANSI burst staging":
+        val fw = terminal_frame_writer_new()
+        val t0 = time_now_unix_micros()
+        var frame = 0
+        while frame < 20:
+            fw.reset()
+            fw.clear_screen()
+            var row = 0
+            while row < 24:
+                fw.draw_at(row, 0, "Row {row}: status=OK throughput=high")
+                row = row + 1
+            val out = fw.build_frame()
+            expect(out.len()).to_be_greater_than(200)
+            frame = frame + 1
+        val term_us = time_now_unix_micros() - t0
+        print "perf[terminal]: 20x24_ansi_frames={term_us}us"
+
+    it "benchmarks RDMA descriptor registration and completion cycle":
+        val cfg = rdma_config_explicit("rdma-loopback-host", 1u32)
+        val t0 = time_now_unix_micros()
+        val qp = rdma_create_queue_pair(cfg, 1u64, "perf-worker")
+        var i: u64 = 1u64
+        while i <= 100u64:
+            val mr = rdma_register_memory(cfg, i, 0x10000u64, 4096u64, "perf-worker")
+            expect(mr.registered).to_equal(true)
+            val c = rdma_poll_completion(qp, i, 4096u64, true)
+            expect(c.ok).to_equal(true)
+            val closed = rdma_deregister_memory(mr)
+            expect(closed.registered).to_equal(false)
+            i = i + 1u64
+        val rdma_us = time_now_unix_micros() - t0
+        print "perf[rdma]: 100_reg_poll_dereg={rdma_us}us"

@@ -286,3 +286,50 @@ used legacy mod.spl instead of the existing standalone main.spl entry, which
 already normalizes argv through get_cli_args. Correct that entry and preserve
 command failure exit codes; require native help, offline lookup and negative
 command evidence after rebuilding. No full-inventory PASS is claimed.
+
+Focused per-file attempts actually selected the requested route, then failed
+before their first MIR verdict. CLI, Serial MCP and SJ independently report
+the same publication boundary; this is not evidence that their authored
+source repairs failed. The long relative cache/marker path is a source-backed
+hypothesis, not a proven Win32 error. A single controlled T32 MCP attempt now
+passes an absolute native Windows cache path and retains that exact path in
+the selection receipt. Hashes, ownership/tree markers, no-replace publication,
+resource limits and failure gates are unchanged. Real owner probes on both
+Windows ABIs are a separate diagnostic, and the compiler's relative-path
+handoff contract still needs a proper source repair if this is confirmed.
+
+Controlled attempt 46270533609 retained the exact absolute argument
+D:/a/simple/simple/build/phase4-tools/cache/t32_mcp, but its worker exited
+with Windows status 0xC0000005 before any MIR verdict. It does not establish
+successful claim publication or disprove a long-path problem: this distinct
+frontend crash prevented observing that boundary. PR 12755 remains pending;
+do not represent the cache-path experiment as a verified publication fix.
+
+### Absolute-cache tool builds (7a299f45be48, 2026-11-30)
+- T32 CLI run 46275013365 and serial MCP run 46275018935: host MSVC and real GNU Hello qualification passed; native tool build failed with worker status 0xC0000005 after load_sources. Both recorded zero HIR/MIR claims and published no accepted tool binary.
+- Selected ledgers were absolute D:/a/simple/simple/build/phase4-tools/cache/<tool>/default/hir/mir-queue-* paths. These attempts no longer expose the earlier relative ledger publication error; they stop earlier at a producer crash, so they do not establish successful tool compilation.
+- Retained worker stderr also reports empty explicit-source content under SCV snapshots. This is an investigation lead, not an established cause. Evidence: build/phase4-absolute-final/{cli,serial}/ retained artifacts.
+- SJ 46275023630 and test runner 46274932728 remain pending at this observation. No unchanged retries queued.
+
+### SJ absolute-cache native verdict (run 46275023630)
+Source7a299f45be48: native worker ledger publication progressed to97claims/194receipts, overlap_proven=true, one worker completed. Twelve MIR modules failed; link/publication remained blocked. First retained error is missing class provider metadata for lib.nogc_sync_mut.io.windows_process_owner.WindowsProcessLeaseV1 at windows_redirected_process.spl:76:8. This is a new semantic/provider-closure failure, not the earlier relative-path publication error or zero-verdict AV. Peak worker commit4,364,840kB. Binary acceptance remains UNRUN; no SJ binary accepted. Artifact root build/phase4-absolute-final/sj.
+
+### COFF repair cycle2 (run46277374503, dbf6583734a9)
+GNU-only repair verification stopped before writer execution: RC68 producer access violation0xC0000005 at parse24/98 (file_text_session.spl), zero MIR claims. Peak commit1,163,308kB. No positive/negative writer verdict exists for the repairs; full archive remains unadmitted. No unchanged RC68 retry queued. Evidence build/phase4-coff-native-cycle2; draftPR12762 tracks provisional source.
+
+SJ clarification: retained diagnostics contain two distinct fatals (WindowsProcessLeaseV1 class metadata and WindowsProcessRequestV1 exact struct layout), both in windows_redirected_process. All12 picked modules are sealed FAILED from that child exit; they are not12 independently diagnosed defects. The other85 MIR claims passed. Source types/exports exist; provider hydration/identity is under investigation without flattening types. Newer releases rc.69 and rc.70 were inspected: both currently contain only Linux RISC-V bootstrap assets, so neither supplies a replacement Windows producer.
+
+### Test runner absolute-cache terminal result (run46274932728)
+Source7a299f45be48: final build exit124 under the existing45-minute bound. Retained log includes an early workerAV, then the same two windows_redirected_process class/layout fatals asSJ; another unit reached190lowered and16HIRclaims with0MIRclaims. Peak observed workercommit7,443,636kB. No binary/acceptance/BDDcalibration passed. Missingfulltemporaryspilllogs include141842/301546/228593bytes. Reuse one changedSJdiagnostic for sharedcause ratherthan repeating runner.
+
+Cache helper run46278843524 MSVCjob141396181003: sourcef616784597e4, qualifiedRC68producerSHA35ca37211f48..., helper compilation failed139/0xC0000005 at parse87/97 common/build_manager/contracts.spl. Nativehelper checker NOT_ATTEMPTED(runexit125). Original rawledger diagnostic correctly NOT_ATTEMPTED with reference46271353028. GNUjob141396180736 stillpending at observation. No rebuiltcoordinator or helperexecution PASS.
+Diagnostic-retention workflowcommit bbb7b5ddc7e is localonly: remote rejected pushGH009 LFSintegritycheck despite exactoneworkflowdelta from acceptedf616, no newLFSobjects ormissingOID supplied. No SJdiagnostic dispatched/no integritybypass.
+
+GNU cache helper native PASS: run46278843524 job141396180736, sourcef616784597e4. Binarye802d3c301d201250ffe961dde959cc80b9424bafc7f6dc591bec96d9951a5f2 downloaded/hashverified. Current-source helper normalized actualrelativeCLIoperand in parent; plain+fork claims fromdistinctchildcwd bothreturned1/ok, apply/restoretrue, immutableclaim/owner/tree records verified. Forktree298absolute/279relativechars. Acceptance94ms. Specifichelpercriterion PASS forGNU; coordinator_binary_rebuilt=false and implicit_defaults_qualified=false remainexplicit. MSVCrowfailedbeforehelperexecution, so fulltwoABIclaim notmade. Retained build/phase4-cache-admission/gnu.
+
+Diagnosticpush recovered on newcombinedcandidate7e856bb123f7f17ce5eace2c4164bb4938218bac: normalpush succeeded and remotehead independently verified. No integritybypass/outagecauseclaim. OneSJdiagnostic dispatched46282022349 atthat exacthead, tool=sj/cross_only=true/capture_native_crash=true; rawcodec/backfill/ledger/cache-admission modesfalse. Reviewed6filecapture patch(cherry9e6) plusdurabletemp/spillretention(bbb) only; frozeninterpreterPR12767 NOTincorporated. Job actualheadverified,in_progress. Fullspills and boundedtextcrashcontext pending; registryactualcaptureUNRUN atdispatch.
+
+### Ladder46277136227 terminal audit: P1, NOTP2
+The job isgreen but sourceba013003bcf6 rejected predecessor46269026948 because build-next-phase-ci.shs changed since84283ed. It then used Rustseed forbootstrap-only P1 construction. Actualhandoff PHASE=1, 95,352,832bytes, SHA67fb74b9e091cf2fd56e72ea500da67c86cbb10c654c169d0ad984cb428211aa (downloaded/hashverified); this compiler built nativeHello and ran exact phase-ladder-1-ok, nativeexit0/completereceipt. attempt.sdn explicitlyrole seed-native/admissionnone remainsdiagnostic, notPhase3qualification. Essentialsnotbuiltbelow3. Thus rootrecipefix iscompiledinto newP1source, but actualP1→P2sourceinventory route STILLUNRUN. Resume isbranch-local andcurrentadditional sourceadvancedafterba, so nextactionmustpinba/ref+matchinghandoff ratherthanrebuildingP1orsilentlyrelaxingcompatibility.
+
+Newmatching-source ladderdispatch46283216648: sourceba013003bcf6, originaladditionalbranch, Windowsonly/jobs24/max_rung1/freshfalse/publishfalse. Backupref work/phase4-additional-tools-checkpoint-7e856bb123f-20261130 retains7e856bb123f7. Briefsame-owned-branch exactlease7e→ba allowedbranch-localcanonicalresume, actualnewrunheadba verified; finallyexactleaseba→7e restoredandremoteverified. No worktree/index reset,tags,gate relaxation orrepeateddispatch. Actualreuseof462771/P1→P2stillpending; requirelogs PHASE2+nativeHello beforeclaimingadvance.

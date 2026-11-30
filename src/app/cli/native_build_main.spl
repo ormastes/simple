@@ -18,7 +18,7 @@ use app.io.native_build_cache_admission.{native_build_cache_invocation_cwd_v1,
     native_build_cache_admit_at_v1, native_build_cache_admission_apply_v1,
     native_build_cache_admission_restore_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
-use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_kill, process_is_running}
+use app.io.process_ops.{process_run_timeout, process_run_timeout_live, process_spawn_async, process_wait, process_kill}
 use app.io.process_ops.{PROCESS_PARENT_DEATH_UNSUPPORTED, process_arm_parent_death_kill, process_exists}
 use app.io.cli_ops.{_cli_self_exe_via_pid_query, cli_kernel_executable_path}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
@@ -1625,16 +1625,11 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             indices = kept_indices
             started_ms = kept_started
             armed_claims = kept_armed
-            # -1 is a wait error, not proof of exit. Even a false liveness
-            # probe also means invalid handle; require a real reap result.
             var owner_stopped = hir_stopped
             if label != "hir-shard":
-                var probe_running = false
-                if pid > 0:
-                    probe_running = process_is_running(pid)
-                owner_stopped = shard_worker_reaped_stopped_v1(pid, code, probe_running)
-            if label != "hir-shard" and not owner_stopped and pid > 0:
-                owner_stopped = shard_worker_confirm_kill_v1(pid, process_kill(pid))
+                owner_stopped = shard_worker_reaped_stopped_v1(pid, code)
+                if pid > 0 and code == -2:
+                    owner_stopped = shard_worker_confirm_kill_v1(pid, process_kill(pid))
                 if not owner_stopped:
                     all_stopped = false
                     val _blocked = hir_shard_recovery_block(queue_dir, "worker could not be reaped")
@@ -2542,12 +2537,13 @@ fn run_mir_shard_export_summaries(base: [text], queue_dir: text, simple_bin: tex
     val pid = process_spawn_async(simple_bin, base)
     native_build_env_restore_v1("SIMPLE_MIR_SHARD_EXPORT_WRITE", old_write)
     val code = if pid > 0: native_build_normalize_exit_code(process_wait(pid, timeout_ms)) else: -1
-    var stopped = pid <= 0 or (code != -1 and code != -2 and not process_is_running(pid))
-    if pid > 0 and process_is_running(pid):
+    var stopped = shard_worker_reaped_stopped_v1(pid, code)
+    if pid > 0 and code == -2:
         stopped = shard_worker_confirm_kill_v1(pid, process_kill(pid))
     val manifest = "{export_dir}/manifest"
     if code != 0 or not stopped or not file_exists(manifest):
-        val _rm_export = dir_remove_all(export_dir)
+        if stopped:
+            val _rm_export = dir_remove_all(export_dir)
         eprint "[mir-shard-export] summary step exit={code}; workers use full HIR"
         return ""
     print "[mir-shard-export] bundle={export_dir}"

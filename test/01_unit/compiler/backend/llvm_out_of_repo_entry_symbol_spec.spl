@@ -1,0 +1,105 @@
+# Regression test for out-of-repo native entry symbol emission (`__simple_main`)
+# across module_path_naming, driver_phase_gates, and _MirToLlvm.
+
+use std.spec.*
+use std.spec.step
+use std.io_runtime.{env_get_opt, env_set_process, file_write_exact, file_delete}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_remove_all}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{SymbolId}
+use compiler.mir.mir.*
+use compiler.common.module_path_naming.{module_canonical_lexical_path, module_logical_name_from_path}
+use compiler.driver.driver_phase_gates.{driver_paths_match_entry}
+use compiler.backend.backend.backend_types.{CodegenTarget}
+use compiler.backend.mir_to_llvm.{
+    MirToLlvm,
+    llvm_module_name_from_entry_path,
+    llvm_module_is_native_entry,
+    llvm_module_is_native_entry_for_module
+}
+
+fn llvm_entry_probe_module(mod_name: text, span_file: text) -> MirModule:
+    val fn_span = Span(start: 0, end: 10, line: 1, col: 1, file: span_file)
+    val main_fn = MirFunction(
+        symbol: SymbolId(id: 1),
+        name: "main",
+        signature: MirSignature(params: [], return_type: MirType.i64(), is_variadic: false),
+        locals: [MirLocal(id: LocalId(id: 0), name: nil, type_: MirType.i64(), kind: LocalKind.Return, is_ghost: false)],
+        blocks: [MirBlock(
+            id: BlockId(id: 0),
+            label: nil,
+            instructions: [],
+            terminator: MirTerminator.Ret(Some(MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(0), MirType.i64()))))
+        )],
+        entry_block: BlockId(id: 0),
+        span: fn_span,
+        generic_params: [],
+        is_generic_template: false,
+        specialization_of: nil,
+        type_bindings: {},
+        layout_phase: nil,
+        is_kernel: false,
+        is_export_c: false,
+        export_name: "",
+        has_fast_math: false
+    )
+    MirModule(name: mod_name, functions: {SymbolId(id: 1): main_fn}, statics: {}, constants: {}, types: {})
+
+describe "out-of-repo LLVM __simple_main entry resolution":
+    it "normalizes dot segments while preserving out-of-repo absolute and leading-parent paths":
+        step("Verify module_canonical_lexical_path preserves clean and dot-segmented paths")
+        expect(module_canonical_lexical_path("/tmp/probe-dir/entry.spl")).to_equal("/tmp/probe-dir/entry.spl")
+        expect(module_canonical_lexical_path("/tmp/a/./b/../bench.spl")).to_equal("/tmp/a/bench.spl")
+        expect(module_canonical_lexical_path("../../src/lib/text.spl")).to_equal("../../src/lib/text.spl")
+        expect(module_logical_name_from_path("/tmp/probe-dir/entry.spl")).to_equal(".tmp.probe_dir.entry")
+        expect(module_logical_name_from_path("/tmp/probe-dir/./sub/../entry.spl")).to_equal(".tmp.probe_dir.entry")
+        expect(module_logical_name_from_path("../../src/lib/text.spl")).to_equal("lib.text")
+
+    it "matches driver entry paths across dot segments without confusing neighboring directories":
+        step("Check driver_paths_match_entry on canonicalized out-of-repo and neighbor paths")
+        expect(driver_paths_match_entry("/tmp/bench_dir/bench.spl", "/tmp/bench_dir/./sub/../bench.spl")).to_equal(true)
+        expect(driver_paths_match_entry("/tmp/bench_dir/bench.spl", "bench.spl")).to_equal(true)
+        expect(driver_paths_match_entry("/tmp/dot.2/hello.spl", "/tmp/dot.1/hello.spl")).to_equal(false)
+        expect(driver_paths_match_entry("/tmp/dot.2/hello.spl", "dot.1/hello.spl")).to_equal(false)
+
+    it "emits unmangled @__simple_main for an out-of-repo /tmp entry module even with dot segments or span fallback":
+        step("Create a temporary out-of-repo bench.spl and verify LLVM IR emission")
+        val tmp_dir = secure_temp_dir_raw("/tmp", "llvm_out_of_repo_entry")
+        expect(tmp_dir == "").to_equal(false)
+        val sub_dir = tmp_dir + "/sub"
+        expect(dir_create_all(sub_dir)).to_equal(true)
+        val bench_path = tmp_dir + "/bench.spl"
+        expect(file_write_exact(bench_path, "fn main() -> i64: 0\n")).to_equal(true)
+
+        val key = "SIMPLE_NATIVE_BUILD_ENTRY"
+        val prev = env_get_opt(key) ?? ""
+        val messy_entry = tmp_dir + "/./sub/../bench.spl"
+        expect(env_set_process(key, messy_entry)).to_equal(true)
+
+        val canonical_mod_name = llvm_module_name_from_entry_path(bench_path)
+        expect(llvm_module_is_native_entry(canonical_mod_name)).to_equal(true)
+
+        # Case 1: module name matches canonical out-of-repo path
+        val mod_canon = llvm_entry_probe_module(canonical_mod_name, bench_path)
+        var t1 = MirToLlvm.create(canonical_mod_name, CodegenTarget.Host, None)
+        val ir1 = t1.translate_module(mod_canon)
+        expect(ir1).to_contain("@__simple_main(")
+
+        # Case 2: single-module build with unfolded relative module name but matching span.file
+        val mod_rel = llvm_entry_probe_module("bench", bench_path)
+        expect(llvm_module_is_native_entry_for_module(mod_rel)).to_equal(true)
+        var t2 = MirToLlvm.create("bench", CodegenTarget.Host, None)
+        val ir2 = t2.translate_module(mod_rel)
+        expect(ir2).to_contain("@__simple_main(")
+
+        # Case 3: non-entry neighbor module stays module-suffixed
+        val mod_other = llvm_entry_probe_module(".tmp.other_dir.helper", "/tmp/other_dir/helper.spl")
+        expect(llvm_module_is_native_entry_for_module(mod_other)).to_equal(false)
+        var t3 = MirToLlvm.create(".tmp.other_dir.helper", CodegenTarget.Host, None)
+        val ir3 = t3.translate_module(mod_other)
+        expect(ir3).to_contain("@__simple_main__tmp_other_dir_helper(")
+
+        expect(env_set_process(key, prev)).to_equal(true)
+        val _ = file_delete(bench_path)
+        val _ = dir_remove_all(tmp_dir)
