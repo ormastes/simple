@@ -749,6 +749,7 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
         if (mask & 512) != 0:
             val exponent = _js_parser_split_binary(expr, ["**"], mask)
             if exponent.len() > 0:
+                _js_parser_check_exponent_bases(ps, expr, exponent)
                 return _js_parser_fold_right(ps, d, expr, exponent)
         if (mask & 128) != 0 and expr.starts_with("++") and elen > 2:
             return JsExpression.Unary(op: "++pre", operand: _js_parser_expression(ps, d + 1, expr.slice(2, elen)))
@@ -833,6 +834,24 @@ fn _js_parser_fold_left(ps: JsParseState, d: i64, expr: text, splits: [JsBinaryO
         op = sp.second
         start = sp.first + sp.second.byte_len()
     JsExpression.Binary(op: op, left: left, right: _js_parser_expression(ps, d + 1, expr.slice(start, expr.byte_len())))
+
+# `-2 ** 2` is a SyntaxError: no base of `**` may be a unary expression
+# (`-`, `+`, `!`, `~`, typeof, void, delete, await). `++x ** 2` is legal.
+fn _js_parser_check_exponent_bases(ps: JsParseState, expr: text, splits: [JsBinaryOpMatch]):
+    var start = 0
+    for sp in splits:
+        val base = expr.slice(start, sp.first).trim()
+        start = sp.first + sp.second.byte_len()
+        if base == "":
+            continue
+        val b0 = base.byte_at(0)
+        val b1 = if base.byte_len() > 1: base.byte_at(1) else: 0
+        if ((b0 == 45 and b1 != 45) or (b0 == 43 and b1 != 43) or b0 == 33 or b0 == 126
+            or _js_parser_starts_with_keyword(base, "typeof") or _js_parser_starts_with_keyword(base, "void")
+            or _js_parser_starts_with_keyword(base, "delete") or _js_parser_starts_with_keyword(base, "await")):
+            if ps.error == "":
+                ps.error = "SyntaxError: unary operator used immediately before exponentiation expression"
+            return
 
 # Right-associative fold: a ** b ** c is a ** (b ** c).
 fn _js_parser_fold_right(ps: JsParseState, d: i64, expr: text, splits: [JsBinaryOpMatch]) -> JsExpression:
