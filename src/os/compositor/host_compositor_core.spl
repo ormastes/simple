@@ -49,7 +49,7 @@ use os.compositor.host_frame_ack.{
 use os.compositor.dirty_rect.{DirtyRegion, DirtyRegionCheckpoint, IRect, irect_intersection, irect_is_empty, irect_union}
 use os.compositor.simple_web_window_renderer.{simple_web_content_frame_cached_at_time, simple_web_content_revision_with_theme, content_paint_full_height}
 use os.compositor.shared_mdi_framebuffer_scene.{SharedMdiRenderWindow, shared_mdi_render_window, shared_mdi_scene_from_render_windows}
-use std.gc_async_mut.ui.gui_content_renderer.{gui_session_content_frame}
+use std.gc_async_mut.ui.gui_content_renderer.{GuiContentBackendFrame, gui_session_content_frame_selected}
 use common.ui.wm_gui_content_frame.{wm_gui_content_frame_from_pixels}
 use std.gc_async_mut.ui.web_render_pixel_backend.{WebRenderPixelArtifactCache, web_render_pixel_artifact_cache}
 use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult, Engine2dResolvedDrawIrImage, engine2d_resolved_draw_ir_image}
@@ -773,6 +773,11 @@ class HostCompositor:
     gui_content_trees: [UITree]
     gui_content_focused_ids: [text]
     gui_pointer_capture_window_id: i64
+    # Per-render receipts of GUI-session content frames (requested/resolved
+    # backend, readback provenance, explicit CPU-fallback reason), and the
+    # last GPU-fallback reason logged so a persistent failure logs once.
+    gui_content_last_frames: [GuiContentBackendFrame]
+    gui_content_fallback_logged: text
     # Scene background this compositor resolves at render time (color/image/
     # motion, see common.ui.window_scene.BackgroundSpec). Defaults to a plain
     # color matching the historical hardcoded compositor_bg fill so a
@@ -847,6 +852,8 @@ class HostCompositor:
             gui_content_trees: [],
             gui_content_focused_ids: [],
             gui_pointer_capture_window_id: 0,
+            gui_content_last_frames: [],
+            gui_content_fallback_logged: "",
             background: shared_wm_background_color(wm_chrome_theme().compositor_bg),
             render_revision: 0,
             dirty: DirtyRegion.new(),
@@ -1997,8 +2004,23 @@ class HostCompositor:
     # `web_backend_name` is selected by the owning Engine2D compositor before
     # any Web cache is constructed. It is deliberately an explicit argument:
     # leaf HTML/WebIR rendering must neither read SIMPLE_GUI_BACKEND nor turn a
-    # hosted GPU selection back into an independent `auto` choice.
+    # hosted GPU selection back into an independent `auto` choice. GUI-session
+    # content follows the same selection (`auto` keeps it on CPU); a GPU
+    # backend that fails re-renders on CPU with the reason recorded below.
+    me _note_gui_content_frame(window_id: i64, frame: GuiContentBackendFrame):
+        self.gui_content_last_frames.push(frame)
+        if frame.gpu_fallback_reason == "":
+            # Only a proven device frame clears the latch, so a recurrence
+            # after recovery logs again.
+            if frame.readback.source == "device_readback":
+                self.gui_content_fallback_logged = ""
+            return
+        if frame.gpu_fallback_reason != self.gui_content_fallback_logged:
+            self.gui_content_fallback_logged = frame.gpu_fallback_reason
+            print "[hosted-wm] gui-content-gpu-fallback window={window_id} requested={frame.requested_backend} resolved={frame.resolved_backend} reason={frame.gpu_fallback_reason}"
+
     me _taskbar_render_input(theme: WmChromeColors, frame_time: i64, web_backend_name: text) -> SharedWmTaskbarRenderInput:
+        self.gui_content_last_frames = []
         var shared_windows: [SharedMdiRenderWindow] = []
         val window_count = self.windows.len()
         # Identity accessor, not the Option pattern binding: under the
@@ -2058,11 +2080,13 @@ class HostCompositor:
                                 UIEvent.FocusEvent(focused_id, "focus")
                             )
                         gui_session.dispatch(UIEvent.Resize(cw, ch))
-                        content_frames.push(gui_session_content_frame(
+                        val gui_frame = gui_session_content_frame_selected(
                             gui_session, ui_native_i64_text(win.id), "", 0, 0,
                             cw, ch, self.render_revision, self.render_revision,
-                            []
-                        ))
+                            [], web_backend_name
+                        )
+                        self._note_gui_content_frame(win.id, gui_frame)
+                        content_frames.push(gui_frame.frame)
                     else:
                         # A GUI-owned window without a live tree fails closed;
                         # never fall back into Simple Web HTML rendering.
