@@ -53,10 +53,10 @@ def signature(root, role, message):
     return der[len(prefix):].hex(), signed.read_bytes()
 
 
-def make_index(root, origin, archive, triple, *, deny_package=False):
+def make_index(root, origin, archive, triple, *, deny_package=False, package_name=PACKAGE):
     routes = {}
     archive_digest = digest(archive)
-    package = dict(registry=REGISTRY, name=PACKAGE, version=VERSION, kind="library")
+    package = dict(registry=REGISTRY, name=package_name, version=VERSION, kind="library")
     now = int(time.time())
     expires = now + 900
 
@@ -70,10 +70,10 @@ def make_index(root, origin, archive, triple, *, deny_package=False):
                  platform={"host": triple, "profile": "release"}, compatibility={"package_epoch": 3})
     sidecar, sidecar_size, _ = object_document(dict(schema="simple-registry-release/1", package=package,
                                                     dependencies=[], artifacts=[entry]))
-    denials = [{"kind": "package", "subject": PACKAGE, "reason": "fixture-quarantine"}] if deny_package else []
+    denials = [{"kind": "package", "subject": package_name, "reason": "fixture-quarantine"}] if deny_package else []
     policy, policy_size, _ = object_document(dict(schema="simple-registry-policy/1", registry=REGISTRY,
                                                    revision=1, expires_unix_seconds=expires, install_denials=denials))
-    shard_id = digest(PACKAGE.encode("ascii"))[:2]
+    shard_id = digest(package_name.encode("ascii"))[:2]
     location = {"length": len(archive), "https": origin + "/greeting.spk"}
     release = dict(publisher_id=PUBLISHER, package=package, sha256=sidecar, length=sidecar_size,
                    locations={archive_digest: location})
@@ -100,9 +100,10 @@ def write_binding(path, origin, host, snapshot_key, shard_key):
     path.write_bytes((sdn(binding) + "\n").encode("ascii"))
 
 
-def export_offline(signing_root, output, archive, triple, *, deny_package=False):
+def export_offline(signing_root, output, archive, triple, *, deny_package=False, package_name=PACKAGE):
     origin = "https://registry.example.invalid"
-    routes, snapshot_key, shard_key = make_index(signing_root, origin, archive, triple, deny_package=deny_package)
+    routes, snapshot_key, shard_key = make_index(signing_root, origin, archive, triple, deny_package=deny_package,
+                                                 package_name=package_name)
     output = output.resolve()
     output.mkdir()
     for route, (_, content) in routes.items():
