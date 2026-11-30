@@ -15952,6 +15952,36 @@ int64_t rt_path_dirname(const uint8_t* path_ptr, uint64_t path_len) {
     return rt_string_new(NULL, 0);
 }
 
+#if defined(__linux__) && defined(SYS_openat2) && defined(O_PATH) && defined(RESOLVE_NO_SYMLINKS)
+/* A successful link-free lookup proves an already-normalized absolute
+ * spelling needs no realpath traversal. Other spellings remain on realpath. */
+static bool rt_linux_absolute_path_is_canonical(const char* path, size_t length) {
+    static atomic_bool unavailable;
+    if (length < 2 || path[0] != '/' || path[length - 1] == '/' ||
+        atomic_load_explicit(&unavailable, memory_order_relaxed)) return false;
+    size_t component = 1;
+    for (size_t i = 1; i <= length; ++i) {
+        if (i != length && path[i] == '\0') return false;
+        if (i != length && path[i] != '/') continue;
+        size_t size = i - component;
+        if (size == 0 || (path[component] == '.' &&
+            (size == 1 || (size == 2 && path[component + 1] == '.')))) return false;
+        component = i + 1;
+    }
+    struct open_how how = {
+        .flags = O_PATH | O_CLOEXEC,
+        .resolve = RESOLVE_NO_SYMLINKS,
+    };
+    int fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    if (fd < 0) {
+        if (errno == ENOSYS) atomic_store_explicit(&unavailable, true, memory_order_relaxed);
+        return false;
+    }
+    close(fd);
+    return true;
+}
+#endif
+
 int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
     if (!path_ptr || path_len > (uint64_t)SIZE_MAX - 1) {
         return rt_string_new(NULL, 0);
@@ -15961,6 +15991,13 @@ int64_t rt_path_absolute(const uint8_t* path_ptr, uint64_t path_len) {
     memcpy(path, path_ptr, (size_t)path_len);
     path[(size_t)path_len] = '\0';
 
+#if defined(__linux__) && defined(SYS_openat2) && defined(O_PATH) && defined(RESOLVE_NO_SYMLINKS)
+    if (rt_linux_absolute_path_is_canonical(path, (size_t)path_len)) {
+        int64_t result = rt_string_new((const uint8_t*)path, path_len);
+        free(path);
+        return result;
+    }
+#endif
 #if defined(_WIN32)
     char* absolute = _fullpath(NULL, path, 0);
 #else
