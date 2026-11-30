@@ -355,3 +355,14 @@ not the type. A typed check (HIR/native compile of these modules) was not
 run (no native builds on this host). `arch_rules.spl` has no spec that loads
 it (its `Token` / `parse_predicate` deps are local stubs). Status
 `fix-implemented-verification-pending`.
+
+Direct re-check of the earlier-named sites (not relying on a classifier miss):
+`00.common/predicate_parser.spl` has no `return Ok/Err` or bare tail in a
+non-Result fn. `30.types/dim_constraints.spl:585 generate_code -> text` only
+holds `return Err(...)` inside generated-code string literals.
+`15.blocks/blocks/error_helpers.spl:29` is a docstring example.
+`70.backend/backend/vulkan_backend.spl:530 compile_instruction` has a 16-line
+signature that ends `-> Result<(), CompileError>`. `95.interp/execution/mod.spl`
+is clean, and no `linker_context.spl` exists any more. Classifier limits: it
+skips signatures longer than 15 lines and `fn` lines it cannot match to a
+`-> T:` return type.
