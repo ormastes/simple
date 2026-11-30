@@ -5,7 +5,7 @@
 # pkg remove   -- removes from package.sdn and cache
 
 use app.pkg.manifest.{PackageManifest, Dependency, parse_manifest, parse_manifest_file, generate_manifest}
-use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, locked_git_dependency, is_git_commit_id}
+use app.pkg.resolver.{resolve_all, ResolvedDep, ResolutionResult, locked_git_dependency, is_git_commit_id, confirm_git_origin}
 use app.pkg.lock.{LockFile, LockEntry, parse_lock_file, write_lock_file, generate_lock_content}
 use std.nogc_sync_mut.io.process_ops.{process_run}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all, dir_is_real_no_follow, dir_remove}
@@ -14,6 +14,8 @@ use std.io_runtime.{file_exists, read_file_text_result}
 use std.io_runtime.{file_write, host_os}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_publish_noreplace}
 use std.nogc_sync_mut.sffi.fs.{file_canonicalize}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 
 fn valid_package_view_name(name: text) -> bool:
     # This view currently materializes Git/path aliases as one component.
@@ -37,9 +39,35 @@ fn _read_package_source(path: text) -> Result<text, text>:
 
 # Windows checkout views own their files independently of the evictable cache.
 # Existing destinations are never removed or changed by this narrow path.
-fn create_git_package_view(packages_dir: text, name: text, target: text, commit: text) -> bool:
+fn git_package_view_matches(destination: text, source: text, source_identity: text, commit: text) -> bool:
+    if not dir_is_real_no_follow(destination + "/.git"):
+        return false
+    val (head, _, head_code) = process_run("git", ["-C", destination, "rev-parse", "HEAD"])
+    if head_code != 0 or head.trim() != commit:
+        return false
+    val (recorded, _, record_code) = process_run("git", ["-C", destination, "config", "--local", "--get-all", "simple.packageSource"])
+    if record_code == 0:
+        if recorded.trim() != source_identity:
+            return false
+    elif record_code == 1:
+        # Older views recorded the originating cache checkout as their Git remote.
+        val (origin, _, origin_code) = process_run("git", ["-C", destination, "config", "--local", "--get-all", "remote.origin.url"])
+        val prior_cache = file_canonicalize(origin.trim()) ?? ""
+        if origin_code != 0 or prior_cache == "" or not dir_is_real_no_follow(prior_cache + "/.git"):
+            return false
+        if confirm_git_origin(prior_cache, source).is_err():
+            return false
+    else:
+        return false
+    val (status, _, status_code) = process_run("git", ["--no-optional-locks", "-C", destination, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"])
+    status_code == 0 and status.trim() == ""
+
+fn create_git_package_view(packages_dir: text, name: text, target: text, commit: text, source: text) -> bool:
     if not valid_package_view_name(name) or not is_git_commit_id(commit) or
             not dir_is_real_no_follow(packages_dir) or not dir_is_real_no_follow(target):
+        return false
+    val source_identity = sha256_text("simple-package-git-view-source/1:" + source)
+    if not sha256_lower_hex_valid(source_identity):
         return false
     val destination = packages_dir + "/" + name
     val (tree, _, tree_code) = process_run("git", ["-C", target, "ls-tree", "-r", commit])
@@ -50,15 +78,7 @@ fn create_git_package_view(packages_dir: text, name: text, target: text, commit:
         if row.starts_with("120000 ") or row.starts_with("160000 "):
             return false
     if dir_is_real_no_follow(destination):
-        if not dir_is_real_no_follow(destination + "/.git"):
-            return false
-        val (head, _, head_code) = process_run("git", ["-C", destination, "rev-parse", "HEAD"])
-        val (origin, _, origin_code) = process_run("git", ["-C", destination, "config", "--local", "--get", "remote.origin.url"])
-        val (status, _, status_code) = process_run("git", ["--no-optional-locks", "-C", destination, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"])
-        val expected_origin = file_canonicalize(target) ?? ""
-        val actual_origin = file_canonicalize(origin.trim()) ?? ""
-        return expected_origin != "" and actual_origin == expected_origin and
-            head_code == 0 and head.trim() == commit and origin_code == 0 and status_code == 0 and status.trim() == ""
+        return git_package_view_matches(destination, source, source_identity, commit)
     val scratch = match secure_temp_dir(packages_dir, ".simple-git-view-"):
         case Ok(value): value
         case Err(_): return false
@@ -71,6 +91,9 @@ fn create_git_package_view(packages_dir: text, name: text, target: text, commit:
         return false
     val (actual, _, actual_code) = process_run("git", ["-C", checkout, "rev-parse", "HEAD"])
     if actual_code != 0 or actual.trim() != commit:
+        return false
+    val (_, _, record_code) = process_run("git", ["-C", checkout, "config", "--local", "simple.packageSource", source_identity])
+    if record_code != 0:
         return false
     # Windows native publication is MoveFileEx without REPLACE_EXISTING.
     # Failure leaves the old destination intact and the private stage inert.
@@ -227,7 +250,7 @@ fn install_package_layout(layout: PackageInstallLayout, frozen: bool, dry_run: b
     var failed: [text] = []
     for resolved in resolution.resolved:
         val success = if host_os() == "windows" and resolved.source_type == "git":
-            create_git_package_view(view, resolved.name, resolved.cache_path, resolved.git_commit)
+            create_git_package_view(view, resolved.name, resolved.cache_path, resolved.git_commit, resolved.git_url)
         else:
             create_package_link(view, resolved.name, resolved.cache_path, quiet)
         if not success:

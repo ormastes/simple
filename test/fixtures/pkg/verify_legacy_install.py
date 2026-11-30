@@ -60,6 +60,15 @@ assert (old_style / "simple.lock").read_bytes() == legacy
 lock = (old_style / "package.lock.sdn").read_bytes()
 assert old_head.encode() in lock
 
+# One view uses the new stable source binding and one uses the old cache origin.
+legacy_view = old_style / "simple_modules/greeting-dev"
+subprocess.run(["git", "-C", legacy_view, "config", "--local", "--unset", "simple.packageSource"],
+               env=git_env, capture_output=True, check=True, timeout=30)
+assert json.loads(invoke(old_style, "--json", "--frozen").stdout)["frozen"]
+for name in receipt["dependencies"]:
+    assert (old_style / "simple_modules" / name / "greeting.spl").read_bytes() == source
+assert (old_style / "package.lock.sdn").read_bytes() == lock
+
 (publisher / "greeting.spl").write_bytes(b'fn greeting() -> text:\n    "new publisher commit"\n')
 assert commit("Move branch") != old_head
 frozen = root / "frozen"
