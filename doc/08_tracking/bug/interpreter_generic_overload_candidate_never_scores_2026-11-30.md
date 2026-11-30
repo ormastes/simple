@@ -162,3 +162,10 @@ Still open: the static-method note above (class-level type parameters on a
       fails 2/4.
     - `call_arg_single_evaluation_spec`: 16/16.
     - `mir_extern_fn_symbols_site_spec`: 3/3.
+- p7 MIR probe (`_cw_logs/p7_mir_off.spl` in container-wire-base), 3
+  interleaved runs per seed on a host loaded by a parallel cargo build:
+  - baseline 20261130-argfast: CPU 56.8, 60.6, 59.0 s (mean 58.8 s)
+  - genscore: CPU 57.3, 61.1, 59.3 s (mean 59.2 s), +0.7%, within noise
+  - RSS is 1294 MB on both.
+  - Absolute times are above the ~34 s idle-host figure because of the load.
+    The A/B comparison is what this run shows.
