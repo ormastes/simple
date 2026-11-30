@@ -1,0 +1,40 @@
+# SimpleScript VM: recursion is exact up to the depth limit and an exceeded
+# limit is a visible error, never a silently wrong value; `%` on floats keeps
+# the fraction (sign of the dividend, like JS).
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_text_content}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _ss_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='out'>init</div></body></html>"), true)
+    vm
+
+fn _ss_fib_logs(n: i64) -> [text]:
+    var vm = _ss_vm()
+    val ok = vm.execute("fn fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\nprint(fib({n}))")
+    if not ok:
+        return ["error:" + vm.error]
+    vm.logs
+
+describe "SimpleScript VM recursion":
+    it "computes fib(8) and fib(10) exactly":
+        expect(_ss_fib_logs(8)).to_equal(["21"])
+        expect(_ss_fib_logs(10)).to_equal(["55"])
+
+    it "computes fib(15) exactly":
+        expect(_ss_fib_logs(15)).to_equal(["610"])
+
+    it "reports runaway recursion as an error instead of a wrong value":
+        var vm = _ss_vm()
+        val ok = vm.execute("fn down(n):\n    return down(n + 1) + 1\nval out = document.getElementById(\"out\")\nout.textContent = \"r={{down(0)}}\"")
+        expect(ok).to_equal(false)
+        expect(vm.error.contains("depth")).to_equal(true)
+        expect(be_dom_get_text_content(be_dom_find_by_id(vm.dom, "out").unwrap())).to_equal("init")
+
+describe "SimpleScript VM float modulo":
+    it "keeps the fraction and the dividend sign":
+        var vm = _ss_vm()
+        val _ = vm.execute("print(5.5 % 2.0)\nprint(-5.5 % 2.0)\nprint(7.5 % 2)\nprint(7 % 3)\nvar x = 5.5\nx %= 2.0\nprint(x)")
+        expect(vm.logs).to_equal(["1.5", "-1.5", "1.5", "1", "1.5"])

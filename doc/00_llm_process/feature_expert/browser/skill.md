@@ -503,3 +503,9 @@ Spec: `test/01_unit/browser_engine/form_control_chrome159_geometry_spec.spl`
 - Trap: `simple_script_security_check` rejects any source containing `fs.`,
   so a script variable named `fs` makes `execute` return false with no log.
 - Specs: `test/01_unit/lib/gc_async_mut/gpu/browser_engine/script/`.
+- Depth: `SIMPLE_SCRIPT_VM_MAX_DEPTH` (512 nesting units, ~4 per script call)
+  must stay under the seed interpreter's 1000-frame host limit (1024 hit it).
+  Exceeding it sets `depth_exceeded` + `error`, stops every block, and makes
+  `execute` return false. The old limit of 32 silently cut recursion off at ~8
+  calls, so fib(8) gave 20.
+- `%` on a float operand is the truncated float remainder (`_ss_mod`).

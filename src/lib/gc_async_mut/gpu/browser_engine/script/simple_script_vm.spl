@@ -20,7 +20,11 @@ use std.gc_async_mut.web.browser_session_form.{
 }
 
 val SIMPLE_SCRIPT_VM_MAX_LOOP: i64 = 4096
-val SIMPLE_SCRIPT_VM_MAX_DEPTH: i64 = 32
+# Host-recursion guard in evaluator nesting units (one script call costs ~4,
+# ~1.25 host frames per unit). Kept well under the interpreter's 1000-frame
+# host limit so the VM reports the overflow itself.
+# Exceeding it is reported through `error`, never as a silent value.
+val SIMPLE_SCRIPT_VM_MAX_DEPTH: i64 = 512
 
 # Top-level operator presence bitflags returned by `_ss_top_level_op_mask`
 val SS_OP_EQ: i64 = 1
@@ -825,6 +829,20 @@ fn _ss_split_postfix(expr: text) -> (text, text, text):
         return (recv, "prop", prop)
     ("", "", "")
 
+# `%`: integer remainder for ints; for floats the truncated remainder (sign of
+# the dividend, as in JS). A zero divisor yields 0, as before.
+fn _ss_mod(a: SimpleScriptVal, b: SimpleScriptVal) -> SimpleScriptVal:
+    if a.kind == "float" or b.kind == "float":
+        val d = b.as_float()
+        if d == 0.0:
+            return SimpleScriptVal.from_int(0)
+        val x = a.as_float()
+        return SimpleScriptVal.from_float(x - d * (x / d).to_i64().to_f64())
+    val m = b.as_int()
+    if m == 0:
+        return SimpleScriptVal.from_int(0)
+    SimpleScriptVal.from_int(a.as_int() % m)
+
 fn _ss_xplan(kind: i64, op: text, a: text, b: text, parts: [text]) -> SimpleScriptExprPlan:
     SimpleScriptExprPlan(kind: kind, op: op, a: a, b: b, parts: parts, keys: [], lit: SimpleScriptVal.none())
 
@@ -1219,6 +1237,7 @@ pub class SimpleScriptDomVm:
     expr_plans: [SimpleScriptExprPlan]
     stmt_plan_ids: Dict<text, i64>
     stmt_plans: [SimpleScriptStmtPlan]
+    depth_exceeded: bool
 
 impl SimpleScriptDomVm:
     static fn new(console: ConsoleBuffer) -> SimpleScriptDomVm:
@@ -1271,7 +1290,8 @@ impl SimpleScriptDomVm:
             expr_plan_ids: {},
             expr_plans: [],
             stmt_plan_ids: {},
-            stmt_plans: []
+            stmt_plans: [],
+            depth_exceeded: false
         )
 
     # reason: matches SimpleScriptExecutor.install_document_state document replacement flag
@@ -1316,6 +1336,15 @@ impl SimpleScriptDomVm:
     me _log(msg: text):
         self.logs.push(msg)
         self.console.append("log", msg, 0)
+
+    # Records the first depth-limit hit; afterwards every evaluation yields
+    # none and blocks/loops stop, so no partial result is written anywhere.
+    me _depth_limit_hit() -> SimpleScriptVal:
+        if not self.depth_exceeded:
+            self.depth_exceeded = true
+            self.error = "SimpleScript: maximum recursion depth exceeded"
+            self.console.append("error", self.error, 0)
+        SimpleScriptVal.none()
 
     me _get_scroll_top(node_id: i64) -> i32:
         var i: i64 = 0
@@ -1719,7 +1748,7 @@ impl SimpleScriptDomVm:
 
     me _call_fn_struct(f: SimpleScriptFn, args: [SimpleScriptVal], depth: i64) -> SimpleScriptVal:
         if depth > SIMPLE_SCRIPT_VM_MAX_DEPTH:
-            return SimpleScriptVal.none()
+            return self._depth_limit_hit()
         var sub = SimpleScriptExecFrame(
             is_module: false,
             closure_env_id: f.closure_env_id,
@@ -1744,7 +1773,7 @@ impl SimpleScriptDomVm:
 
     me _call_user_fn(fn_name: text, args: [SimpleScriptVal], depth: i64) -> SimpleScriptVal:
         if depth > SIMPLE_SCRIPT_VM_MAX_DEPTH:
-            return SimpleScriptVal.none()
+            return self._depth_limit_hit()
         var i = self.fns.len() - 1
         while i >= 0:
             if self.fns[i].name == fn_name:
@@ -1877,6 +1906,8 @@ impl SimpleScriptDomVm:
         var args: [SimpleScriptVal] = []
         for ae in arg_exprs:
             args.push(self._eval_expr(ae, frame, depth + 1))
+        if self.depth_exceeded:
+            return SimpleScriptVal.none()
 
         if recv.kind == "global_document":
             if method == "getElementById" and args.len() >= 1:
@@ -2531,8 +2562,10 @@ impl SimpleScriptDomVm:
         plan
 
     me _eval_expr(raw_expr: text, mut frame: SimpleScriptExecFrame, depth: i64) -> SimpleScriptVal:
-        if depth > 64:
+        if self.depth_exceeded:
             return SimpleScriptVal.none()
+        if depth > SIMPLE_SCRIPT_VM_MAX_DEPTH:
+            return self._depth_limit_hit()
         val p = self._expr_plan(raw_expr)
         val kind = p.kind
         if kind == SS_X_NAME:
@@ -2633,9 +2666,7 @@ impl SimpleScriptDomVm:
                 if lv.kind == "int" and rv.kind == "int" and rv.as_int() != 0:
                     return SimpleScriptVal.from_int(lv.as_int() / rv.as_int())
                 return SimpleScriptVal.from_float(lv.as_float() / denom)
-            val m = rv.as_int()
-            if m == 0: return SimpleScriptVal.from_int(0)
-            return SimpleScriptVal.from_int(lv.as_int() % m)
+            return _ss_mod(lv, rv)
 
         if kind == SS_X_NOT:
             val inner = self._eval_expr(p.a, frame, depth + 1)
@@ -2686,6 +2717,8 @@ impl SimpleScriptDomVm:
             var args: [SimpleScriptVal] = []
             for ae in p.parts:
                 args.push(self._eval_expr(ae, frame, depth + 1))
+            if self.depth_exceeded:
+                return SimpleScriptVal.none()
             if recv_expr == "console_log" or recv_expr == "print":
                 var parts: [text] = []
                 for a in args:
@@ -2788,8 +2821,10 @@ impl SimpleScriptDomVm:
                 rhs = SimpleScriptVal.from_float(cur.as_float() / denom)
         elif op == "%=":
             val cur = self._eval_expr(lhs, frame, depth + 1)
-            val m = rhs.as_int()
-            rhs = SimpleScriptVal.from_int(if m == 0: 0 else: cur.as_int() % m)
+            rhs = _ss_mod(cur, rhs)
+
+        if self.depth_exceeded:
+            return
 
         if p.target == SS_T_INDEX:
             self._write_back_target(lhs, rhs, frame, depth + 1)
@@ -2802,9 +2837,10 @@ impl SimpleScriptDomVm:
 
     me _exec_block(lines: [text], indents: [i64], start_idx: i64, end_idx: i64, mut frame: SimpleScriptExecFrame, depth: i64):
         if depth > SIMPLE_SCRIPT_VM_MAX_DEPTH:
+            val _ = self._depth_limit_hit()
             return
         var idx = start_idx
-        while idx < end_idx and not frame.returned:
+        while idx < end_idx and not frame.returned and not self.depth_exceeded:
             val line = lines[idx]
             val indent = indents[idx]
             if line == "" or line.starts_with("#"):
@@ -3016,6 +3052,7 @@ impl SimpleScriptDomVm:
     # @allow(primitive_api)
     me execute(source: text) -> bool:
         self.error = ""
+        self.depth_exceeded = false
         val sec = simple_script_security_check(source)
         if sec != "":
             self.error = sec
@@ -3031,7 +3068,7 @@ impl SimpleScriptDomVm:
             indents.push(_ss_count_indent(cleaned))
         var frame = SimpleScriptExecFrame(is_module: true, closure_env_id: -1, returned: false, ret_val: SimpleScriptVal.none(), names: [], values: [])
         self._exec_block(lines, indents, 0, lines.len(), frame, 0)
-        true
+        not self.depth_exceeded
 
     # reason: matches BeDomEvent pixel coordinates and returns (default_prevented, propagation_stopped) flags
     # @allow(primitive_api)
@@ -3042,6 +3079,7 @@ impl SimpleScriptDomVm:
         prevented_in: bool, stopped_in: bool
     ) -> (bool, bool):
         val norm = event_type.trim().lower()
+        self.depth_exceeded = false
         self.current_event_type = norm
         self.current_target_id = target_node_id
         self.current_client_x = client_x
