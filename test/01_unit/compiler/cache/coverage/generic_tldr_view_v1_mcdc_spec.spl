@@ -66,7 +66,7 @@ fn field(name: text, type_key: text, generic: bool) -> GenericTemplateFieldV1:
 
 fn entry(sym: text) -> GenericTemplateEntryV1:
     GenericTemplateEntryV1(symbol_id: sym, source_digest: "src:" + sym, visibility_root: "vis:pub",
-        active_guard_root: "guard:empty", language_schema: "lang/v1",
+        active_guard_root: "guard:empty", language_schema: GENERIC_TLDR_VIEW_SCHEMA_V1,
         params: [param(0, "T", sym)], fields: [field("value", "T#0", true), field("count", "i64", false)])
 
 fn syms(section: GenericTemplateSectionV1) -> [text]:
@@ -92,7 +92,7 @@ fn sealed(body: text) -> text:
 
 # Raw entry header tokens (6): symbol, source, vis, guard, lang, param-count.
 fn head(sym: text, np: text) -> text:
-    fr(sym) + fr("s") + fr("v") + fr("g") + fr("l") + fr(np)
+    fr(sym) + fr("s") + fr("v") + fr("g") + fr(GENERIC_TLDR_VIEW_SCHEMA_V1) + fr(np)
 
 fn unsealed_body(entries: [GenericTemplateEntryV1]) -> text:
     val enc = generic_template_section_encode_v1(GenericTemplateSectionV1(entries: entries, digest: ""))
@@ -296,12 +296,29 @@ describe "MC/DC section decode: trailer, digest, order":
         expect(d.ok).to_equal(true)
         expect(syms(d.section)).to_equal(["a", "b"])
 
+describe "MC/DC V1 wire schema guards":
+    # @req REQ-GEN-COV-GTV-060
+    it "generic_tldr_view_v1.spl:414 T encode refuses an entry that is not V1 schema":
+        step("Given a section whose only entry declares the V2 language schema")
+        val v2 = GenericTemplateEntryV1(symbol_id: "a", source_digest: "src:a", visibility_root: "vis:pub",
+            active_guard_root: "guard:empty", language_schema: GENERIC_TLDR_VIEW_SCHEMA_V2,
+            params: [param(0, "T", "a")], fields: [field("value", "T#0", true)])
+        step("Then the V1 encoder emits nothing, so a V2 entry never rides the V1 wire form")
+        expect(generic_template_section_encode_v1(GenericTemplateSectionV1(entries: [v2], digest: ""))).to_equal("")
+
+    # @req REQ-GEN-COV-GTV-061
+    it "generic_tldr_view_v1.spl:479 T decode rejects an entry whose schema token is not V1":
+        step("Given a well-sealed section whose entry header carries a foreign schema token")
+        val body = fr(GENERIC_TEMPLATE_SECTION_MAGIC_V1) + fr("1") + fr("a") + fr("s") + fr("v") + fr("g") + fr("lang/v1") + fr("0") + fr("0") + fr("0") + fr("")
+        step("Then decoding fails closed naming the schema, before any count is read")
+        expect(decode(sealed(body)).error).to_equal("unsupported entry schema")
+
 fn bnd(index: i64, key: text) -> GenericBoundV1:
     GenericBoundV1(param_index: index, bound_key: key)
 
 fn bentry(sym: text, bounds: [GenericBoundV1], body: text) -> GenericTemplateEntryV1:
     GenericTemplateEntryV1(symbol_id: sym, source_digest: "src:" + sym, visibility_root: "vis:pub",
-        active_guard_root: "guard:empty", language_schema: "lang/v1",
+        active_guard_root: "guard:empty", language_schema: GENERIC_TLDR_VIEW_SCHEMA_V1,
         params: [param(0, "T", sym)], fields: [field("value", "T#0", true)], bounds: bounds, body_digest: body)
 
 fn bfp(bounds: [GenericBoundV1]) -> text:
@@ -375,27 +392,27 @@ describe "MC/DC changed facets":
     it "generic_tldr_view_v1.spl:259 F signature-only edit changes only the signature facet":
         val old_e = bentry("a", [], "b")
         val new_e = GenericTemplateEntryV1(symbol_id: "a", source_digest: "src:a", visibility_root: "vis:pub",
-            active_guard_root: "guard:empty", language_schema: "lang/v1",
+            active_guard_root: "guard:empty", language_schema: GENERIC_TLDR_VIEW_SCHEMA_V1,
             params: [param(0, "T", "a")], fields: [field("value", "i64", false)], bounds: [], body_digest: "b")
         expect(facet_names(generic_template_changed_facets_v1(Some(old_e), Some(new_e)))).to_equal([GENERIC_FACET_SIGNATURE_V1])
 
     # @req REQ-GEN-COV-GTV-050
     it "generic_tldr_view_v1.spl:279 c1 F / 282 F / 285 T genesis rows carry no old fingerprint":
-        val rows = generic_template_changed_facets_v1(nil, Some(bentry("a", [], "b")))
+        val rows = generic_template_changed_facets_v1(None, Some(bentry("a", [], "b")))
         expect(facet_names(rows)).to_equal([GENERIC_FACET_BODY_V1, GENERIC_FACET_BOUND_V1, GENERIC_FACET_SIGNATURE_V1])
         expect(rows[0].old_fingerprint.is_none()).to_equal(true)
         expect(rows[0].new_fingerprint.is_some()).to_equal(true)
 
     # @req REQ-GEN-COV-GTV-051
     it "generic_tldr_view_v1.spl:282 T / 285 F removal rows carry no new fingerprint":
-        val rows = generic_template_changed_facets_v1(Some(bentry("a", [], "b")), nil)
+        val rows = generic_template_changed_facets_v1(Some(bentry("a", [], "b")), None)
         expect(rows.len()).to_equal(3)
         expect(rows[0].old_fingerprint.is_some()).to_equal(true)
         expect(rows[0].new_fingerprint.is_none()).to_equal(true)
 
     # @req REQ-GEN-COV-GTV-052
     it "generic_tldr_view_v1.spl:279 absent on both sides changes nothing":
-        expect(generic_template_changed_facets_v1(nil, nil).len()).to_equal(0)
+        expect(generic_template_changed_facets_v1(None, None).len()).to_equal(0)
 
 describe "MC/DC section decode: bounds":
     # @req REQ-GEN-COV-GTV-053
