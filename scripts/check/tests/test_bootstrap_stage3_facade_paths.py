@@ -16,8 +16,10 @@ BASH = Path("C:/Program Files/Git/bin/bash.exe")
 class FacadePathTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        parent = Path(os.environ["FACADE_PATH_FIXTURE_PARENT"]).resolve(strict=True)
+        parent_dir = os.environ.get("FACADE_PATH_FIXTURE_PARENT") or tempfile.gettempdir()
+        parent = Path(parent_dir).resolve(strict=True)
         cls.temporary = tempfile.TemporaryDirectory(prefix="facade path ", dir=parent)
+        cls.addClassCleanup(cls.temporary.cleanup)
         cls.directory = Path(cls.temporary.name).resolve(strict=True)
         if not cls.directory.is_relative_to(parent):
             raise RuntimeError("fixture escaped its owned evidence parent")
@@ -35,12 +37,6 @@ class FacadePathTests(unittest.TestCase):
             raise RuntimeError(result.stderr)
         cls.posix = result.stdout.strip()
 
-    @classmethod
-    def tearDownClass(cls):
-        # The root is our previously verified fresh directory; shutil does not
-        # follow the child symlinks used by these negative controls.
-        cls.temporary.cleanup()
-
     def source(self, requested):
         env = {k: v for k, v in os.environ.items() if not k.startswith("BOOTSTRAP_STAGE3_")}
         env.update(FACADE_SOURCE=self.posix, BOOTSTRAP_STAGE3_FACADE_PATH=requested)
@@ -48,6 +44,8 @@ class FacadePathTests(unittest.TestCase):
             [str(BASH), "--noprofile", "--norc", "-c",
              '. "$FACADE_SOURCE" || exit $?; '
              'command -v bootstrap_stage3_helper_bundle_snapshot >/dev/null || exit 99; '
+             'fp=$(bootstrap_stage3_helper_bundle_fingerprint) || exit $?; '
+             '[ "${#fp}" -eq 64 ] || exit 98; '
              'printf "%s\\n" "$BOOTSTRAP_STAGE3_FACADE_PATH"'],
             cwd=self.directory, env=env, capture_output=True, text=True, timeout=45,
         )
@@ -58,7 +56,15 @@ class FacadePathTests(unittest.TestCase):
         self.assertNotIn(self.posix + "\n", result.stdout)
 
     def test_real_native_slash_backslash_and_posix_are_one_physical_path(self):
-        for requested in (self.facade.as_posix(), str(self.facade), self.posix):
+        native_slash = self.facade.as_posix()
+        native_backslash = str(self.facade)
+        candidates = [native_slash, native_backslash, self.posix]
+        if len(native_slash) >= 2 and native_slash[1] == ":" and native_slash[0].isalpha():
+            candidates.extend([
+                native_slash[0].lower() + native_slash[1:],
+                native_backslash[0].lower() + native_backslash[1:],
+            ])
+        for requested in candidates:
             with self.subTest(requested=requested):
                 result = self.source(requested)
                 self.assertEqual(result.returncode, 0, result.stderr)

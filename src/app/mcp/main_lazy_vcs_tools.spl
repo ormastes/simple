@@ -9,11 +9,46 @@
 # byte is refused. stdout+stderr are concatenated (what `2>&1` did). See
 # doc/08_tracking/bug/mcp_app_vcs_tools_shell_injection_2026-12-01.md
 
-use .main_lazy_json.{extract_field, make_tool_result, make_tool_error, mcp_run_argv, mcp_is_safe_operand}
+use .main_lazy_json.{extract_field, make_tool_result_status, make_tool_error, mcp_run_argv, mcp_is_safe_operand}
 use app.mcp.main_lazy_query_tools.{_mcp_find_simple_binary}
 
 val _VCS_NL = "\n"
 val _VCS_MAX_OUTPUT_BYTES = 4194304
+
+fn _vcs_read_result(id: text, header: text, op_name: text, output: text, exit_code: i64) -> text:
+    if exit_code != 0 and output.trim() == "":
+        return make_tool_error(id, -32602, op_name + " failed (exit code " + str(exit_code) + ")")
+    var out_parts: [text] = []
+    out_parts.push(header + _VCS_NL)
+    out_parts.push(output)
+    if exit_code != 0:
+        out_parts.push(_VCS_NL + op_name + " failed (exit code " + str(exit_code) + ").")
+    make_tool_result_status(id, out_parts.join(""), exit_code != 0)
+
+fn _vcs_mut_result(id: text, header: text, output: text, exit_code: i64, ok_msg: text, fail_prefix: text) -> text:
+    var out_parts: [text] = []
+    out_parts.push(header + _VCS_NL)
+    out_parts.push(output)
+    if exit_code == 0:
+        out_parts.push(_VCS_NL + ok_msg)
+    else:
+        out_parts.push(_VCS_NL + fail_prefix + " (exit code " + str(exit_code) + ").")
+    make_tool_result_status(id, out_parts.join(""), exit_code != 0)
+
+fn _vcs_step1_failed(id: text, header: text, step1_label: text, step1_out: text, step1_exit: i64, step1_fail: text) -> text:
+    val msg = header + _VCS_NL + step1_label + ": " + step1_out + _VCS_NL + step1_fail + " (exit code " + str(step1_exit) + ")."
+    make_tool_result_status(id, msg, true)
+
+fn _vcs_step2_result(id: text, header: text, step1_label: text, step1_out: text, step2_label: text, step2_out: text, step2_exit: i64, ok_msg: text, step2_fail: text) -> text:
+    var out_parts: [text] = []
+    out_parts.push(header + _VCS_NL)
+    out_parts.push(step1_label + ": " + step1_out + _VCS_NL)
+    out_parts.push(step2_label + ": " + step2_out)
+    if step2_exit == 0:
+        out_parts.push(_VCS_NL + ok_msg)
+    else:
+        out_parts.push(_VCS_NL + step2_fail + " (exit code " + str(step2_exit) + ").")
+    make_tool_result_status(id, out_parts.join(""), step2_exit != 0)
 
 fn _vcs_jj(args: [text], timeout_ms: i64) -> (text, i64):
     var argv: [text] = ["--no-pager", "--color", "never"]
@@ -67,7 +102,7 @@ fn _vcs_commit_argv(message: text) -> [text]:
 fn _vcs_rebase_argv(revision: text, destination: text) -> [text]:
     var args: [text] = ["rebase"]
     if revision != "":
-        args.push("--revision=" + revision)
+        args.push("--revisions=" + revision)
     var dest = "main@origin"
     if destination != "":
         dest = destination
@@ -122,12 +157,8 @@ fn handle_simple_diff(id: text, body: text) -> text:
     if paths_str.contains("\u{0}"):
         return make_tool_error(id, -32602, "Invalid parameter paths: NUL byte disallowed")
 
-    val (diff_out, _diff_exit) = _vcs_jj(_vcs_diff_argv(rev, paths_str), 30000)
-
-    var out_parts: [text] = []
-    out_parts.push("-- simple_diff -r " + rev + " --" + _VCS_NL)
-    out_parts.push(diff_out)
-    make_tool_result(id, out_parts.join(""))
+    val (diff_out, diff_exit) = _vcs_jj(_vcs_diff_argv(rev, paths_str), 30000)
+    _vcs_read_result(id, "-- simple_diff -r " + rev + " --", "simple_diff", diff_out, diff_exit)
 
 # ============================================================================
 # simple_log — jj log
@@ -147,12 +178,8 @@ fn handle_simple_log(id: text, body: text) -> text:
         if limit < 1:
             limit = 10
 
-    val (log_out, _log_exit) = _vcs_jj(_vcs_log_argv(limit, revsets), 15000)
-
-    var out_parts: [text] = []
-    out_parts.push("-- simple_log --" + _VCS_NL)
-    out_parts.push(log_out)
-    make_tool_result(id, out_parts.join(""))
+    val (log_out, log_exit) = _vcs_jj(_vcs_log_argv(limit, revsets), 15000)
+    _vcs_read_result(id, "-- simple_log --", "simple_log", log_out, log_exit)
 
 # ============================================================================
 # simple_squash — jj squash
@@ -169,15 +196,7 @@ fn handle_simple_squash(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Invalid parameter message: NUL byte disallowed")
 
     val (squash_out, squash_exit) = _vcs_jj(_vcs_squash_argv(revision, message), 30000)
-
-    var out_parts: [text] = []
-    out_parts.push("-- simple_squash --" + _VCS_NL)
-    out_parts.push(squash_out)
-    if squash_exit == 0:
-        out_parts.push(_VCS_NL + "Squash completed successfully.")
-    else:
-        out_parts.push(_VCS_NL + "Squash failed (exit code " + str(squash_exit) + ").")
-    make_tool_result(id, out_parts.join(""))
+    _vcs_mut_result(id, "-- simple_squash --", squash_out, squash_exit, "Squash completed successfully.", "Squash failed")
 
 # ============================================================================
 # simple_new — jj new
@@ -194,19 +213,11 @@ fn handle_simple_new(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Invalid parameter message: NUL byte disallowed")
 
     val (new_out, new_exit) = _vcs_jj(_vcs_new_argv(revision, message), 30000)
-
-    # Get revision info
-    val (rev_info, _info_exit) = _vcs_jj(["log", "--revisions=@", "--limit", "1"], 10000)
-
-    var out_parts: [text] = []
-    out_parts.push("-- simple_new --" + _VCS_NL)
-    out_parts.push(new_out + _VCS_NL)
-    out_parts.push(rev_info)
+    var combined = new_out
     if new_exit == 0:
-        out_parts.push(_VCS_NL + "New revision created.")
-    else:
-        out_parts.push(_VCS_NL + "Failed (exit code " + str(new_exit) + ").")
-    make_tool_result(id, out_parts.join(""))
+        val (rev_info, _info_exit) = _vcs_jj(["log", "--revisions=@", "--limit", "1"], 10000)
+        combined = new_out + _VCS_NL + rev_info
+    _vcs_mut_result(id, "-- simple_new --", combined, new_exit, "New revision created.", "Failed")
 
 # ============================================================================
 # simple_commit — jj commit (snapshot working copy with message)
@@ -220,18 +231,11 @@ fn handle_simple_commit(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Invalid parameter message: NUL byte disallowed")
 
     val (commit_out, commit_exit) = _vcs_jj(_vcs_commit_argv(message), 30000)
-
-    val (rev_info, _info_exit) = _vcs_jj(["log", "--revisions=@-", "--limit", "1"], 10000)
-
-    var out_parts: [text] = []
-    out_parts.push("-- simple_commit --" + _VCS_NL)
-    out_parts.push(commit_out + _VCS_NL)
-    out_parts.push(rev_info)
+    var combined = commit_out
     if commit_exit == 0:
-        out_parts.push(_VCS_NL + "Commit created successfully.")
-    else:
-        out_parts.push(_VCS_NL + "Commit failed (exit code " + str(commit_exit) + ").")
-    make_tool_result(id, out_parts.join(""))
+        val (rev_info, _info_exit) = _vcs_jj(["log", "--revisions=@-", "--limit", "1"], 10000)
+        combined = commit_out + _VCS_NL + rev_info
+    _vcs_mut_result(id, "-- simple_commit --", combined, commit_exit, "Commit created successfully.", "Commit failed")
 
 # ============================================================================
 # simple_push — sj bookmark set + sj git push
@@ -259,24 +263,12 @@ fn handle_simple_push(id: text, body: text) -> text:
 
     # Set bookmark via sj
     val (set_out, set_exit) = mcp_run_argv(simple_bin, _vcs_push_set_argv(bm, rev), 30000, _VCS_MAX_OUTPUT_BYTES)
-
-    var out_parts: [text] = []
-    out_parts.push("-- simple_push --" + _VCS_NL)
-    out_parts.push("bookmark set: " + set_out + _VCS_NL)
-
     if set_exit != 0:
-        out_parts.push("Bookmark set failed (exit code " + str(set_exit) + ").")
-        return make_tool_result(id, out_parts.join(""))
+        return _vcs_step1_failed(id, "-- simple_push --", "bookmark set", set_out, set_exit, "Bookmark set failed")
 
     # Push via sj
     val (push_out, push_exit) = mcp_run_argv(simple_bin, _vcs_push_argv(bm), 60000, _VCS_MAX_OUTPUT_BYTES)
-
-    out_parts.push("push: " + push_out)
-    if push_exit == 0:
-        out_parts.push(_VCS_NL + "Push completed successfully.")
-    else:
-        out_parts.push(_VCS_NL + "Push failed (exit code " + str(push_exit) + ").")
-    make_tool_result(id, out_parts.join(""))
+    _vcs_step2_result(id, "-- simple_push --", "bookmark set", set_out, "push", push_out, push_exit, "Push completed successfully.", "Push failed")
 
 # ============================================================================
 # simple_rebase — jj rebase
@@ -293,15 +285,7 @@ fn handle_simple_rebase(id: text, body: text) -> text:
         return make_tool_error(id, -32602, "Invalid parameter destination: leading '-' or NUL byte disallowed")
 
     val (rebase_out, rebase_exit) = _vcs_jj(_vcs_rebase_argv(revision, destination), 30000)
-
-    var out_parts: [text] = []
-    out_parts.push("-- simple_rebase --" + _VCS_NL)
-    out_parts.push(rebase_out)
-    if rebase_exit == 0:
-        out_parts.push(_VCS_NL + "Rebase completed successfully.")
-    else:
-        out_parts.push(_VCS_NL + "Rebase failed (exit code " + str(rebase_exit) + ").")
-    make_tool_result(id, out_parts.join(""))
+    _vcs_mut_result(id, "-- simple_rebase --", rebase_out, rebase_exit, "Rebase completed successfully.", "Rebase failed")
 
 # ============================================================================
 # simple_pull — sj raw jj git fetch + sj raw jj rebase -d main@origin
@@ -313,21 +297,9 @@ fn handle_simple_pull(id: text, body: text) -> text:
 
     # Fetch
     val (fetch_out, fetch_exit) = mcp_run_argv(simple_bin, ["sj", "raw", "jj", "git", "fetch"], 60000, _VCS_MAX_OUTPUT_BYTES)
-
-    var out_parts: [text] = []
-    out_parts.push("-- simple_pull --" + _VCS_NL)
-    out_parts.push("fetch: " + fetch_out + _VCS_NL)
-
     if fetch_exit != 0:
-        out_parts.push("Fetch failed (exit code " + str(fetch_exit) + ").")
-        return make_tool_result(id, out_parts.join(""))
+        return _vcs_step1_failed(id, "-- simple_pull --", "fetch", fetch_out, fetch_exit, "Fetch failed")
 
     # Rebase onto fetched main
     val (rebase_out, rebase_exit) = mcp_run_argv(simple_bin, ["sj", "raw", "jj", "rebase", "-d", "main@origin"], 30000, _VCS_MAX_OUTPUT_BYTES)
-
-    out_parts.push("rebase: " + rebase_out)
-    if rebase_exit == 0:
-        out_parts.push(_VCS_NL + "Pull completed successfully.")
-    else:
-        out_parts.push(_VCS_NL + "Rebase failed (exit code " + str(rebase_exit) + ").")
-    make_tool_result(id, out_parts.join(""))
+    _vcs_step2_result(id, "-- simple_pull --", "fetch", fetch_out, "rebase", rebase_out, rebase_exit, "Pull completed successfully.", "Rebase failed")
