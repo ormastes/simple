@@ -1,0 +1,74 @@
+"""
+## Overview
+
+The production frontend, HIR lowering, and pure-Simple interpreter dispatch
+canonical extern string accessors without treating same-named user functions
+as runtime intrinsics.
+
+## Purpose and audience
+
+Purpose: verify the actual HIR extern-call path rather than a copied predicate.
+Audience: compiler and interpreter maintainers. Scope: valid extern ownership,
+missing extern symbol metadata, and ordinary user-function calls.
+
+## Preconditions and workflow
+
+Run with an executable compiler that supports frontend-to-HIR source tests.
+Require two executed scenarios and zero failures. Each source program is parsed,
+lowered, and interpreted by the production components.
+
+## Unsupported / limitations
+
+This validates source behavior under the selected test producer. A newly rebuilt
+P4 binary is still required to qualify the original published-binary failures.
+
+## Verification and recovery
+
+Inspect the HIR lowering or dispatch error instead of weakening an oracle.
+Retain the external-function gate and opaque integer handles. Requirement:
+REQ-COMPILER-INTERPRETER-STRING-ABI.
+"""
+
+use std.spec.*
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.common.config.{Logger}
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.backend_types.{BackendResult, Value}
+use compiler.hir.hir_definitions.{HirFunction}
+use compiler.hir.hir_types.{SymbolId}
+
+fn run_intrinsic_dispatch_source(source: text, erase_extern_symbol: bool) -> i64:
+    val parsed = parse_full_frontend(source, "global_intrinsic_probe", "global_intrinsic_probe", Logger(level: 0))
+    var lowering = HirLowering.with_filename("global_intrinsic_probe.spl")
+    var hir = lowering.lower_module(parsed)
+    if erase_extern_symbol:
+        for key in hir.functions.keys():
+            var function: HirFunction = hir.functions[key]
+            if function.is_extern:
+                function.symbol = SymbolId(id: 987654321)
+                hir.functions[key] = function
+    val backend = InterpreterBackendImpl.new()
+    val execution = backend.interpret_hir_module(hir)
+    if execution.is_err():
+        fail(execution.unwrap_err().message)
+    var observed: i64 = -999
+    match execution.unwrap():
+        case BackendResult.Value(Value.Int(value)): observed = value
+        case _: ()
+    observed
+
+describe "Global string intrinsics through production HIR dispatch":
+    it "runs generic externs with ordinary or missing symbol-owner metadata":
+        # @req REQ-COMPILER-INTERPRETER-STRING-ABI
+        step("Parse, lower, and interpret canonical extern calls with both metadata states")
+        val source = "extern fn rt_string_data<T>(value: T) -> i64\nextern fn rt_string_len<T>(value: T) -> i64\nfn main() -> i64:\n    val handle = unsafe(capabilities: [ffi, raw_ptr]):\n        rt_string_data(\"abc\")\n    if handle < 1048576:\n        return -1000\n    unsafe(capabilities: [ffi]):\n        rt_string_len(\"abc\")\n"
+        expect(run_intrinsic_dispatch_source(source, false)).to_equal(3)
+        expect(run_intrinsic_dispatch_source(source, true)).to_equal(3)
+
+    it "executes same-named non-extern user bodies without intrinsic interception":
+        # @req REQ-COMPILER-INTERPRETER-STRING-ABI
+        step("Interpret ordinary user functions whose names match canonical extern names")
+        val source = "fn rt_string_data(value: text) -> i64:\n    77\nfn rt_string_len(value: text) -> i64:\n    88\nfn main() -> i64:\n    rt_string_data(\"abc\") + rt_string_len(\"abc\")\n"
+        expect(run_intrinsic_dispatch_source(source, false)).to_equal(165)

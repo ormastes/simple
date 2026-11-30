@@ -1,0 +1,90 @@
+"""
+## Overview
+
+Canonical external string intrinsics share one opaque-handle ABI regardless of
+their defining-module metadata. Raw file-open adapters keep integer validation.
+
+## Purpose and audience
+
+Purpose: prevent silent Nil fallthrough for global runtime string accessors.
+Audience: pure-Simple interpreter maintainers. Scope: actual ABI dispatch,
+opaque handle stability, arity/type errors, and raw-open rejection boundaries.
+
+## Preconditions and workflow
+
+Run this spec with the repository-selected runtime and require five scenarios
+with zero failures. No native pointer is dereferenced by these unit scenarios.
+
+## Unsupported / limitations
+
+Source-level tests do not update an already published P4 executable. Rebuild
+the producer and rerun its original failed examples before native qualification.
+
+## Verification and recovery
+
+Inspect the named adapter and input on failure. Restore external/name/text
+validation and opaque integer handles; never admit a raw string as a pointer.
+Requirement: REQ-COMPILER-INTERPRETER-STRING-ABI.
+"""
+
+use std.spec.*
+use std.spec.step
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.backend.backend_types.{Value}
+
+fn observed_abi_integer(name: text, owner: text, args: [Value]) -> i64:
+    val handled = interpreter_run_abi(name, owner, true, args, [])
+    expect(handled.is_some()).to_equal(true)
+    val result = handled.unwrap()
+    expect(result.is_ok()).to_equal(true)
+    var observed: i64 = -999
+    match result.unwrap():
+        case Value.Int(value): observed = value
+        case _: ()
+    observed
+
+fn require_abi_error(name: text, args: [Value], message: text):
+    val handled = interpreter_run_abi(name, "lib.alias.owner", true, args, [])
+    expect(handled.is_some()).to_equal(true)
+    val result = handled.unwrap()
+    expect(result.is_err()).to_equal(true)
+    expect(result.unwrap_err().message).to_contain(message)
+
+describe "Global external string intrinsic ABI":
+    it "returns a stable opaque handle through FS, string-core, alias, and missing owners":
+        # @req REQ-COMPILER-INTERPRETER-STRING-ABI
+        step("Call the real ABI dispatcher with one text through each owner spelling")
+        val expected = observed_abi_integer("rt_string_data", "std.nogc_sync_mut.sffi.fs", [Value.String("abi-global-text")])
+        expect(expected).to_be_greater_than(1048575)
+        for owner in ["std.common.string_core", "lib.alias.owner", ""]:
+            expect(observed_abi_integer("rt_string_data", owner, [Value.String("abi-global-text")])).to_equal(expected)
+
+    it "returns the text length independently of the defining owner":
+        # @req REQ-COMPILER-INTERPRETER-STRING-ABI
+        step("Observe length values from the global canonical extern")
+        for owner in ["std.common.string_core", "lib.alias.owner", ""]:
+            expect(observed_abi_integer("rt_string_len", owner, [Value.String("abc")])).to_equal(3)
+
+    it "rejects missing, extra, and non-text string-intrinsic arguments":
+        # @req REQ-COMPILER-INTERPRETER-STRING-ABI
+        step("Exercise arity and type rejection through the actual dispatcher")
+        require_abi_error("rt_string_data", [], "takes one argument")
+        require_abi_error("rt_string_len", [Value.String("a"), Value.String("b")], "takes one argument")
+        require_abi_error("rt_string_data", [Value.Int(7)], "must be text")
+        require_abi_error("rt_string_len", [Value.Bool(false)], "must be text")
+
+    it "does not intercept non-extern or merely similar user function names":
+        # @req REQ-COMPILER-INTERPRETER-STRING-ABI
+        step("Keep the external-function and exact-name boundaries")
+        for name in ["rt_string_data", "rt_string_len"]:
+            expect(interpreter_run_abi(name, "lib.user", false, [Value.String("abc")], []).is_none()).to_equal(true)
+        expect(interpreter_run_abi("rt_string_data_user", "lib.user", true, [Value.String("abc")], []).is_none()).to_equal(true)
+
+    it "keeps raw-open integer, handle-range, and length checks strict":
+        # @req REQ-COMPILER-INTERPRETER-STRING-ABI
+        step("Reject raw strings and invalid opaque handles before OS file access")
+        require_abi_error("rt_io_file_open_write", [Value.String("not-a-pointer"), Value.Int(13)], "path_ptr must be integer")
+        require_abi_error("rt_io_file_open_write", [Value.Int(0), Value.String("not-a-length")], "path_len must be integer")
+        expect(observed_abi_integer("rt_io_file_open_write", "lib.alias", [Value.Int(0), Value.Int(0)])).to_equal(-1)
+        val handle = observed_abi_integer("rt_string_data", "lib.alias", [Value.String("abi-length-guard")])
+        expect(observed_abi_integer("rt_io_file_open_write", "lib.alias", [Value.Int(handle), Value.Int(0)])).to_equal(-1)
