@@ -68,7 +68,7 @@ now spawns with a literal argv (`process_run_bounded`, or `process_run` for
 the previously unbounded `relay_execute`). Pipelines are done in Simple, never
 re-quoted into a shell string:
 
-- **query** — the 20 `simple query <sub>` handlers (definition, references,
+- **query** — the 22 `simple query <sub>` handlers (definition, references,
   hover, completions, type-at, signature-help, rename, code-actions,
   workspace-symbols, call/type-hierarchy, semantic-tokens, inlay-hints,
   selection-range, document-formatting, document-highlight, type-definition,
@@ -98,11 +98,24 @@ first 5 matches in sorted rather than `find` order; output is capped at 4 MiB
 
 Verification (`C:/dev/keep/seeds/simple-local-20261127l.exe test`):
 `test/01_unit/lib/nogc_async_mut/mcp/lazy_query_argv_injection_spec.spl` 5/5,
-`test/01_unit/lib/nogc_async_mut/mcp/lazy_tools_argv_injection_spec.spl` 7/7.
+`test/01_unit/lib/nogc_async_mut/mcp/lazy_tools_argv_injection_spec.spl` 7/7,
+`test/01_unit/lib/nogc_async_mut/mcp/lazy_handler_argv_smoke_spec.spl` 3/3 (runs the
+rewritten `simple_api_diff`, `simple_dependencies` and `simple_api` handler
+bodies end to end with hostile bodies, incl. revision `--output=<sentinel>`).
 Each converted file has a hostile case that spawns the built argv for real
 (as `grep` operands, or `git show` for the `--output=` revision) and asserts
-no sentinel file appears. Not run: the handlers end-to-end through a live MCP
-server, and `jj` (not installed on the verifying host).
+no sentinel file appears. Not run: the 22 `simple query` handlers, diag `check`/`symbols`/`run` and the
+CLI/VCS/relay handler bodies (only their argv builders are exercised), a live
+MCP server, and `jj` (not installed on the verifying host, so the VCS spawn
+path and `--` placement are unverified). The `simple` child gets no `--`
+before `path`/`file` (its CLI has no documented `--`), so an option-shaped
+value still reaches its own flag parser — no shell, but not option-proof.
+
+**Perf note:** `_diag_spl_files("src/", N)` walks, canonicalises and sorts
+the whole tree before capping: 4.3-6.6 s on the 2026-11-30 Windows host
+(seed interpreter), with no timeout (the old `find` had 10-15 s). Hit by
+`simple_status` fallback and `simple_api module=`. Follow-up: an
+early-exit/filtered walk.
 
 ## Remaining sites
 
