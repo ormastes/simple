@@ -1,7 +1,7 @@
 # P4 `simple test` fails a green two-example spec: no parseable summary, or a false memory-limit kill
 
 - **Date:** 2026-12-01
-- **Status:** path 1 fixed and verified on P4 (2026-12-01, see "P4 re-test" below); path 2 re-diagnosed as a real OOM kill, label fixed.
+- **Status:** path 1 fixed and verified on P4 (2026-12-01, see "P4 re-test" below); path 2 re-diagnosed as a real OOM kill, label fixed. The path 2 memory cause (TODO 510) was found and fixed in source on 2026-12-01: a quadratic MC/DC manifest build. P4 re-verification is pending; see "Path 2 memory: root cause".
 - **Area:** pure-Simple test runner (`src/lib/nogc_sync_mut/test_runner/`, `src/app/test_runner_new/`)
 - **Seen in:** the hand-linked diagnostic P4 `p4-lane-20261130/handlink/final4/rel/simple`.
   - It is P3a-built from frozen `be698e8279c`, with #13146, #13194 and #13235 backported as `@workaround`.
@@ -102,7 +102,7 @@ Residual: a self-hosted run that exits 0 after printing only some of its rows, w
     cited `host_identity_v1_spec`. Each gave
     `TERMINATED: Memory limit exceeded (22GB)`, `outcome=NOT_RUN executed=0`,
     rc=5, in 3–5 min. `pipeline_runner_spec` also died at the default 16 GB.
-  - The ceiling is unknown. Row detail:
+  - **Cause found; see "Path 2 memory: root cause" below.** Row detail:
     `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`, P4 section.
   - Every run, the green one included, also printed `test_db_lane_main: for
     loop over a non-iterable value`. That is side-lane noise and does not
@@ -126,3 +126,119 @@ The evidence logs are in the lane directory, not in git: `final4/san/test.log`, 
 |---|---|
 | `tiny_spec.spl` (2 green examples) | rc=0, `outcome=OK declared>=2 executed=2 passed=2 failed=0` |
 | `red_spec.spl` (1 green, 1 deliberately failing) | rc=1, `outcome=ERROR executed=2 passed=1 failed=1` |
+
+## Path 2 memory: root cause (TODO 510, 2026-12-01)
+
+**Binary and setup for every row below:** P4 `final5`.
+
+- Exe sha256 `ca27041c…7f84`.
+- cwd `simple-p4-rel-src-20261130`.
+- Each run in its own `systemd-run --user --scope -p MemoryMax=… -p MemorySwapMax=0`.
+- Peak RSS is from `/usr/bin/time`. During `test`, `/proc/<pid>/status` VmHWM was sampled every 3 s.
+
+### Where the memory goes
+
+| Run | Peak RSS | Wall |
+|---|---|---|
+| `run hello.spl` | 1.49 GB | 22.6 s |
+| `run empty.spl` (rejected at entry) | 1.49 GB | 19.9 s |
+| `run usespec.spl` (`use std.spec`, print) | 2.69 GB | 58 s |
+| `run tiny_spec.spl` | 2.69 GB | 54 s |
+| `test tiny_spec.spl --max-mem=22` | 11.05 GB | 182 s |
+| `SIMPLE_MCDC_MODE=on run tiny_spec.spl` | 11.05 GB | 68 s |
+| `SIMPLE_MCDC_MODE=on run hello.spl` | 1.49 GB | 19.6 s |
+| `SIMPLE_MCDC_MODE=on run usespec.spl` | 11.05 GB | 58 s |
+| same, `SIMPLE_MCDC_INCLUDE=no/such/dir` (4 manifest rows) | 2.86 GB | 50 s |
+| same, include `nogc_sync_mut/io/`, `common/process/`, `nogc_sync_mut/spec` (4,072 rows, 558,590 B) | 5.14 GB | 58 s |
+| same, full scope (7,986 rows, 1,019,892 B) | 11.05 GB | 58 s |
+
+What the table shows:
+
+- The 11 GB is in the interpreter **child**, not the runner. The child is `simple run <spec>`, sampled at 11.02 GB VmHWM. The runner parent peaked at 1.6 GB.
+- The test-db side lane (`run src/app/test_runner_new/test_db_lane_main.spl`) was sampled at 6.3 GB while still running, so its peak is unknown. It inherits the same environment, so the same cause is **inferred**, not measured.
+- The runner exports `SIMPLE_MCDC_MODE=on` (`test_runner_config.spl`). That alone turns a 2.7 GB `run` into 11 GB, at the same wall time.
+
+### The cost tracks the manifest, quadratically
+
+Extra RSS is measured over the 2.86 GB empty-scope baseline.
+
+| Scope | Rows × final bytes | Extra RSS |
+|---|---|---|
+| Half | 4,072 × 558,590 = 2.27 GB | 2.28 GB |
+| Full | 7,986 × 1,019,892 = 8.14 GB | 8.19 GB |
+
+That is exactly two never-freed copies of the growing prefix per row.
+
+### Cause
+
+- `compiler_mcdc_obligation_manifest_sdn` (`src/compiler/10.frontend/core/ast_coverage_inventory.spl`) built the manifest with `out = out + row + "\n"`. `compiler_coverage_inventory_sdn` has the same shape.
+- In native code every intermediate string stays resident.
+- The manifest is built in phase 2, before HIR, for the whole entry closure. Larger closures therefore grow quadratically. This was measured for `pipeline_runner_spec` only (next section). For the other five orchestrator, OCI and caret specs that died above 22 GB, it is **inferred** from the same pattern.
+- The underlying general defect is that native code does not free concat temporaries. It is recorded here and not chased further in this change.
+
+### Orchestrator base without the manifest
+
+`SIMPLE_MCDC_MODE=on SIMPLE_MCDC_INCLUDE=no/such/dir run test/02_integration/app/ci/pipeline_runner_spec.spl` gave:
+
+- 6.19 GB peak, 122 s, with no OOM. This is the peak up to the error below, not the peak of a full run, which is still unknown.
+- One example `ok`.
+- Then a **separate** P4 interpreter defect stopped it: `unresolved method call: lower (receiver kind nil) at src/lib/nogc_sync_mut/fs/host_path.spl:46:16`. This is not fixed here.
+
+### Fix
+
+- Both builders now push their lines into a list and call `lines.join("\n")` once, with a trailing `""` so every line ends in LF.
+- Native `join` lowers to `rt_string_join`, which is two passes and one allocation.
+- The output is byte-identical. A new exact-bytes spec covers it: `flat_ast_child_ownership_spec.spl` "renders the coverage and MC/DC manifests byte-exactly, empty and populated". It was green before and after the change.
+- `mcdc_coverage_gate_spec` is still green, 9/9.
+- Both specs ran on the Rust seed `bin/local/simple`, sha256 `db800f2d8252…`. That is diagnostic.
+
+### Red to green (native)
+
+- An 8,000-row micro-repro with the same two builder shapes was built natively by Stage 2 `p3p3-lane-20261128/s2/simple` (sha256 `c7c151462a20…`, llvm).
+- `concat` form: binary sha256 `6026a90f8090…`, 7.38 GB peak, 3.07 s.
+- `join` form: binary sha256 `53f96d2c10ed…`, 9.5 MB peak, 0.03 s.
+- Both printed `len=941790`.
+
+### Not verified, so TODO 510 stays open
+
+The fix has not run in a P4 binary. The hand pipeline (`p4-lane-20261130/hc_run_k1.sh`, `handlink/run_handpkg.sh`) is pinned to the read-only hand tree and its pooled cache rows, so it was not repeated on a copy.
+
+Re-verify on the next P4 rebuilt from a tree that carries this change:
+
+```sh
+cd <git checkout> && systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMax=0 \
+  <p4>/simple test tiny_spec.spl --max-mem=22
+```
+
+The expected child peak is near 3 GB, not 11 GB. Then re-run the six orchestrator/container rows.
+
+**Interim, diagnostic only:** narrowing `SIMPLE_MCDC_INCLUDE` bounds the manifest. It is not MC/DC-compliant evidence.
+
+## Path 2 memory: the 2.7 GB `run` baseline (TODO 510, 2026-12-01)
+
+This is the memory that remains with MC/DC off, after #13323. Measured on P4 `final5` (exe sha256 `ca27041c…7f84`), each run capped, peak RSS from `/usr/bin/time`. Warm repeats agree within 1%; the first run after the checkout or inventory changes reads about 200 MB higher.
+
+| `run` of | Peak RSS | Wall |
+|---|---|---|
+| empty file / `print 1` | 1.48 GB | 21–30 s |
+| `use std.io_runtime` (73 modules) | 2.37 GB | 71 s |
+| `use std.spec` / `tiny_spec` (100–101 modules) | 2.68 GB | 56–63 s |
+
+Two contributors, neither fixed yet:
+
+1. **SCV source inventory decoded six times, about 1.3 GB.**
+   - Every run decodes the same 18.6 MB, 48k-row inventory six times before compiling anything. The callers, named by gdb, are the binding check, apply-and-publish, the publish readback, source authority, snapshot entries and the admitted-digest reader.
+   - Each pass costs about 300 MB in P4; gdb shows 88 → 387 MB inside the decode function alone.
+   - The same decode built natively by Stage 2 (`s2/simple`, sha256 `c7c151462a20…`) peaks at 81 MB on release source and 87 MB on P4's own `be698e8`. So the per-pass cost comes from how P4 was built, not from the source.
+   - Release has since removed the readback decode and memoizes most readers; the pass count on release has not been measured.
+2. **Stdlib closure, about 1.2 GB.**
+   - Parse is about 0.55 GB, surface building 0.3 GB and HIR 0.2 GB, for 1.19 MB of source.
+   - `io_runtime` and `process_ops` (212 KB) are in one import cycle, so any `use std.io_runtime` costs about 0.87 GB.
+   - Stubbing the `io_runtime → process_ops` edge left the closure unchanged (73/101 modules), because `sosix/host_facade` and other paths also reach `process_ops`.
+   - Cutting the cycle is a multi-file stdlib change in the SOSIX area and needs an owner.
+
+**Next steps:**
+- Measure the decode pass count and per-pass cost on a P4 built from current release (TODO 508).
+- Assign the `io_runtime`/`process_ops` cycle cut.
+
+The repro programs (`d.spl`, `d2.spl`, `h.spl`) and the logs are kept outside git in `/home/yoon/dev/orch-p4-evidence-20261201/baseline-repro/`.

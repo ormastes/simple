@@ -55,11 +55,17 @@ val MCDC_EVIDENCE_OUTPUT_END = "__SIMPLE_MCDC_EVIDENCE_END__"
 # link failed with undefined _extract_compiler_coverage_manifest_sdn /
 # _strip_compiler_coverage_manifest_blocks. This was a dangling reference, NOT
 # the mangler bare-extern defect it was first mistaken for.
+# Linear block builders (bug native_text_concat_reassign_leak_2026-12-01): push
+# lines and join once. The old `result = result + "\n"` / `result = result +
+# line` form kept every intermediate prefix resident in native code (quadratic
+# memory in manifest size, e.g. the ~1 MB MC/DC obligation manifest).
+# Byte-identical rule: blank lines before the first kept line are dropped,
+# every later line is kept.
 fn extract_compiler_coverage_manifest_sdn(output: text) -> (text, bool):
     """Extract exactly one complete compiler-owned coverage manifest block."""
     var in_block = false
     var complete_blocks = 0
-    var result = ""
+    var lines: [text] = []
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
         if clean == COMPILER_COVERAGE_BEGIN:
@@ -72,9 +78,9 @@ fn extract_compiler_coverage_manifest_sdn(output: text) -> (text, bool):
             in_block = false
             complete_blocks = complete_blocks + 1
         elif in_block:
-            if result != "":
-                result = result + "\n"
-            result = result + raw_line
+            if raw_line != "" or lines.len() > 0:
+                lines.push(raw_line)
+    val result = lines.join("\n")
     (result, complete_blocks == 1 and not in_block and result.trim() != "")
 
 fn strip_compiler_coverage_manifest_blocks(output: text) -> text:
@@ -94,7 +100,7 @@ fn extract_compiler_mcdc_obligation_manifest(output: text) -> (text, bool):
     """Extract exactly one compiler-owned obligations-only MC/DC manifest."""
     var in_block = false
     var complete_blocks = 0
-    var result = ""
+    var lines: [text] = []
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
         if clean == MCDC_OBLIGATION_BEGIN:
@@ -105,8 +111,9 @@ fn extract_compiler_mcdc_obligation_manifest(output: text) -> (text, bool):
             in_block = false
             complete_blocks = complete_blocks + 1
         elif in_block:
-            if result != "": result = result + "\n"
-            result = result + raw_line
+            if raw_line != "" or lines.len() > 0:
+                lines.push(raw_line)
+    val result = lines.join("\n")
     (result, complete_blocks == 1 and not in_block and result.trim() != "")
 
 fn mcdc_obligation_manifest_absent(output: text) -> bool:
@@ -1542,7 +1549,8 @@ fn build_coverage_wrapper(file_path: text, options: TestOptions, source_override
 
 fn extract_coverage_sdn(output: text) -> text:
     var in_block = false
-    var result = ""
+    # Linear push+join builder; see the note above extract_compiler_coverage_manifest_sdn.
+    var lines: [text] = []
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
         if clean == COVERAGE_BEGIN:
@@ -1550,14 +1558,13 @@ fn extract_coverage_sdn(output: text) -> text:
         elif clean == COVERAGE_END:
             in_block = false
         elif in_block:
-            if result != "":
-                result = result + "\n"
-            result = result + raw_line
-    result
+            if raw_line != "" or lines.len() > 0:
+                lines.push(raw_line)
+    lines.join("\n")
 
 fn strip_coverage_blocks(output: text) -> text:
     var in_block = false
-    var result = ""
+    var lines: [text] = []
     for raw_line in output.split("\n"):
         val clean = strip_ansi(raw_line).trim()
         if clean == COVERAGE_BEGIN:
@@ -1565,10 +1572,9 @@ fn strip_coverage_blocks(output: text) -> text:
         elif clean == COVERAGE_END:
             in_block = false
         elif not in_block:
-            if result != "":
-                result = result + "\n"
-            result = result + raw_line
-    result
+            if raw_line != "" or lines.len() > 0:
+                lines.push(raw_line)
+    lines.join("\n")
 
 # =========================================================================
 # G3: Static test listing (parse source without execution)

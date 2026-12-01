@@ -1,0 +1,104 @@
+Spl-tree fingerprint stat memo live-key source review (2026-12-01)
+
+Reviewed changes: the five commits that touched
+src/compiler/80.driver/driver_build/incremental.spl after the last reviewed pin
+(the pin in source_bindings.txt matched 5799c0f7ce8):
+  dbcb009fcba  perf(driver): stat memo for the warm-build spl tree fingerprint
+  0354573659b  perf(driver): trace the spl fp memo and drop the per-walk memo array
+  ce571550d7f  fix(driver): make the spl fp memo parse inside the Stage 2 compiler
+  4b7adc043ec  perf(driver): zero-copy spl fp memo load with one reused stat buffer
+  e59d09aab49  perf(driver): spl fp memo lookups take text+length; one direct memo read
+plus the new helper module spl_tree_fp_memo_v1.spl they call. None of them
+re-pinned source_bindings.txt, which broke the local-cache-formal-source-binding
+gate on every release/1.0.0 PR; this note is the missing review.
+
+Re-reviewed bindings (Generated/LiveKey.lean, T-K1):
+  native_build_compiler_source_fingerprint   (producer_compiler_src)
+  native_build_spl_tree_fingerprint          (producer_stdlib_src)
+Newly bound (the trust predicate the memo hit path rests on):
+  spl_tree_fp_memo_v1.spl#spl_fp_memo_racy_margin_ns_v1
+  spl_tree_fp_memo_v1.spl#spl_fp_stat_field_v1
+  spl_tree_fp_memo_v1.spl#spl_fp_memo_parse_v1
+  spl_tree_fp_memo_v1.spl#spl_fp_memo_load_v1
+  spl_tree_fp_memo_v1.spl#_spl_fp_path_at_v1
+  spl_tree_fp_memo_v1.spl#spl_fp_memo_find_v1
+  spl_tree_fp_memo_v1.spl#spl_fp_memo_distrust_v1
+  spl_tree_fp_memo_v1.spl#spl_fp_memo_digest_v1
+
+1. native_build_compiler_source_fingerprint (incremental.spl:169) — pure
+   delegation. Its old inline walk was the same code as
+   native_build_spl_tree_fingerprint("src/compiler"): same sorted walk, same
+   "{full}|{size}|{sha256}" rows, same "\n" join, same "sha256:{d}n{N}" /
+   "sha256-text:{..}n{N}" forms, "" when the root is absent. Only the temp file
+   name differs (.compiler_src_fp -> .spl_tree_fp, pid-scoped, deleted; not part
+   of the value). Memoization is unchanged: "" and real digests are memoized,
+   pid/time-unique "unfingerprintable-..." is not (old: early return before the
+   memo write; new: :184 skips the write). Value-identical.
+
+2. native_build_spl_tree_fingerprint, interpreter / JIT (non-AOT) process —
+   use_memo is false (:206); the walk takes the else-branch at :279-286, which
+   is the old per-file rt_file_hash_sha256 code; no memo is loaded or stored.
+   Value-identical. The trace (SIMPLE_SPL_FP_MEMO_TRACE) only eprints.
+
+3. native_build_spl_tree_fingerprint, AOT-native process — VALUE-PRESERVING
+   UNDER THE STAT-MEMO ASSUMPTION below, not byte-identical by construction.
+   The manifest row is still "{full}|{rt_file_size(full)}|{digest}" (:287), and
+   size is still read live; only the per-file sha256 may come from the memo
+   (:264-273) instead of rt_file_hash_sha256 (:280). Rows, order, join, final
+   digest form and file count are unchanged, so equal per-file digests give an
+   equal value. A memo digest is used only when ALL of:
+     - the memo file's sidecar sha256 seal matches (spl_fp_memo_load_v1:267),
+       and the whole file parses: schema v2, root=<same root>, ref_ns > 0,
+       count, every row 7 decimal fields + a 64-byte digest
+       (spl_fp_memo_parse_v1:219). Any defect discards the whole memo and every
+       file is hashed (fail closed);
+     - the row's path is byte-equal to the walked path, terminated by TAB
+       (_spl_fp_path_at_v1:292), within a 64-row resync window from the cursor
+       (spl_fp_memo_find_v1:313); otherwise the file is hashed;
+     - device, inode low, inode high, size, mtime_ns, ctime_ns of a fresh fstat
+       are exactly the recorded ones (spl_fp_memo_distrust_v1:340). Checked
+       spl_fp_stat_field_v1:106 maps 0..3 -> words 0..3 and 4,5 -> words 7,8;
+       std.nogc_sync_mut.io.descriptor_stat_v1 documents word 7 = mtime ns,
+       word 8 = ctime ns (0 device, 1/2 inode, 3 size), so it is mtime/ctime,
+       not atime;
+     - both mtime and ctime are older than the recording walk's ref_ns minus
+       2 s (spl_fp_memo_racy_margin_ns_v1:72), where ref_ns is taken BEFORE that
+       walk read any file (:214) — git's racy-index rule.
+   Store (:292-308): rows are re-stat'ed after hashing; a file rewritten between
+   its hash and the re-stat records a ctime >= ref_ns, so the next walk
+   distrusts it (racy-ctime) and rehashes. A path whose name holds TAB/LF, a
+   negative stat word, or a non-64-byte digest makes the next parse fail, which
+   discards the memo (perf loss only). Memo and seal go through pid-unique temp
+   files + rename; a reader between the renames sees a seal mismatch.
+   No input was dropped: every .spl file under root is still a manifest row with
+   live path and size; no new collision: the value is the same function of the
+   same manifest.
+
+   STAT-MEMO ASSUMPTION (new; same as git's index): on one host, a regular
+   file whose (device, inode, size, mtime_ns, ctime_ns) are unchanged and whose
+   mtime and ctime are > 2 s older than the wall-clock time at which its digest
+   was recorded has unchanged content. ctime cannot be set from userspace, so
+   touch -r / cp -p / rsync -t rewrites still miss.
+
+Model impact: none on the Lean side. LiveKey.lean treats producer_stdlib_src
+and producer_compiler_src as opaque scalars; T-K1 (live_key_sound) needs only
+injective framing and collision-resistant digests, both unchanged. The
+stat-memo assumption sits under the existing inputs-complete hypothesis
+(Theorems/LiveKey.lean, ReadsOnly build): it is an assumption about how the
+producer computes the scalar, not about the key. No cache encoding version,
+field list, framing, validation policy or runtime ABI changed.
+
+Residuals (stated, not closed):
+- The memo and its seal live unauthenticated in cwd-relative build/; a writer
+  to build/ can forge a digest. Same trust boundary as the build cache itself.
+- ref_ns is the wall clock, ctime the filesystem's clock: a backward clock step
+  or > 2 s skew on a network filesystem can defeat the racy rule. 2 s sits at
+  the coarsest common timestamp granularity (FAT); coarser filesystems are out
+  of scope.
+- The memo is still under active perf work (five commits on 2026-12-01). Every
+  further edit of a bound function above needs its own review and --update.
+
+Validation: check-cache-formal-source-binding.shs --update re-pinned the two
+changed bindings and pinned the eight new rows; every other row's hash is
+unchanged (diff of source_bindings.txt). The gate then passed on the committed
+tree (--rev HEAD --base origin/release/1.0.0).
