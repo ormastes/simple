@@ -57,10 +57,9 @@ pub fn solve_registry_package_graph(root: PackageArchiveSelection, root_release:
             case Err(reason):
                 last_conflict = reason
                 continue
-        # Conservative comparison/read budget: selected dependency scans,
-        # constraint checks, candidate filtering and insertion ordering.
-        work = work + edges.len() * state.choices.len() +
-            edges.len() * available.len() + available.len() * available.len()
+        # Selected-version validation and unresolved-name discovery each scan
+        # the selected choices for every edge.
+        work = work + 2 * edges.len() * state.choices.len()
         if work > REGISTRY_GRAPH_WORK_LIMIT:
             return Err("Registry graph metadata-work budget exceeded; last conflict: " + last_conflict)
         val verdict = _graph_check_selected(state, available, edges)
@@ -75,6 +74,9 @@ pub fn solve_registry_package_graph(root: PackageArchiveSelection, root_release:
             case Some(name):
                 if state.choices.len() >= REGISTRY_GRAPH_NODE_LIMIT:
                     return Err("Registry graph exceeds its 128-node limit")
+                work = work + _graph_candidate_work(name, available, edges.len(), state.choices.len())
+                if work > REGISTRY_GRAPH_WORK_LIMIT:
+                    return Err("Registry graph metadata-work budget exceeded; last conflict: " + last_conflict)
                 val options = _graph_options(name, edges, available, root.artifact.variant.profile, host)
                 match options:
                     case Err(reason):
@@ -190,6 +192,19 @@ fn _graph_next_name(state: RegistryGraphSearchState, edges: [PackageRegistryGrap
                     if name < previous:
                         next = Some(name)
     next
+
+fn _graph_candidate_work(name: text, available: [RegistryGraphAvailable], edge_count: i64, selected_count: i64) -> i64:
+    # Option ordering only compares releases of this package. The estimate
+    # also charges both catalog scans, constraint checks, artifact selection
+    # and the potential copies of the selected prefix onto the search stack.
+    var releases = 0
+    var variants = 0
+    for candidate in available:
+        if candidate.release.artifacts.identity.name == name:
+            releases = releases + 1
+            variants = variants + candidate.release.artifacts.candidates.len()
+    2 * available.len() + edge_count + variants +
+        releases * (edge_count + selected_count + releases + 1)
 
 fn _graph_options(name: text, edges: [PackageRegistryGraphEdge], available: [RegistryGraphAvailable],
         profile: text, host: PackageArchiveHost) -> Result<[RegistryGraphChoice], text>:
