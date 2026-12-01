@@ -1040,6 +1040,9 @@ fn _js_parser_primary_at(ps: JsParseState, d: i64, expr: text, pos_in: i64) -> J
                     if (key.starts_with("\"") and key.ends_with("\"")) or (key.starts_with("'") and key.ends_with("'")):
                         key = key.slice(1, key.byte_len() - 1).trim()
                     props.push(DestructProp(key: key, value: _js_parser_expression(ps, d + 1, prop.slice(colon + 1, prop.byte_len()).trim())))
+                else:
+                    if val Some(shorthand) = _js_parser_object_shorthand(ps, d + 1, prop):
+                        props.push(shorthand)
             pi = pi + 1
         return JsExpression.ObjectExpr(properties: props)
     if b == 102 and _js_match_at(expr, pos, "function"):
@@ -1165,6 +1168,28 @@ fn _js_parser_find_char_from(expr: text, needle: text, start: i64) -> i64:
             return i
         i = i + 1
     -1
+
+# An object-literal member without a top-level `:` — the ES2015 shorthands
+# `{ name }` and `{ name(params) { body } }` (also `[computed](...)`, whose key
+# text is kept as written, e.g. `Symbol.asyncIterator`). None when `prop` is
+# neither.
+fn _js_parser_object_shorthand(ps: JsParseState, d: i64, prop: text) -> DestructProp?:
+    var name_end = _js_parser_identifier_end(prop, 0)
+    var key = prop.slice(0, name_end)
+    if name_end == 0 and prop.starts_with("["):
+        val close = _js_parser_matching_bracket_d(prop, 0, d)
+        if close < 0:
+            return None
+        key = prop.slice(1, close).trim()
+        name_end = close + 1
+    if name_end == 0:
+        return None
+    val rest = prop.slice(name_end, prop.byte_len()).trim()
+    if rest == "":
+        return Some(DestructProp(key: key, value: JsExpression.Identifier(name: key)))
+    if not rest.starts_with("("):
+        return None
+    Some(DestructProp(key: key, value: _js_parser_function_expression(ps, d + 1, "function" + rest, 0)))
 
 fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64) -> JsExpression:
     val open = _js_parser_find_char_from(expr, "(", pos)

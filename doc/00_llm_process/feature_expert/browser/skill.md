@@ -117,6 +117,7 @@ current handoff notes.
     parser now supports `function name() {}` DECLARATIONS (it previously
     dropped them AND the statement after the closing brace). Gates:
     `browser_script_execution_spec.spl`, `browser_animation_clock_spec.spl`.
+    Promise / microtask / timer ordering: [js_async](../js_async/skill.md).
   - **Sandbox**: research + gap list in
     `doc/01_research/app/browser/browser_sandbox_model_research_2026-08-15.md`;
     page-script node natives (`require("process")`/`os`, `process.exit/cwd`)
