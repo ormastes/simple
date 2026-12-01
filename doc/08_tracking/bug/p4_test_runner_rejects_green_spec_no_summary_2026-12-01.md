@@ -1,7 +1,7 @@
 # P4 `simple test` fails a green two-example spec: no parseable summary, or a false memory-limit kill
 
 - **Date:** 2026-12-01
-- **Status:** open (measured)
+- **Status:** fixed in source (path 1); path 2 re-diagnosed: real OOM kill, label fixed. P4 re-test pending.
 - **Area:** pure-Simple test runner (`src/lib/nogc_sync_mut/test_runner/`, `src/app/test_runner_new/`)
 - **Seen in:** the hand-linked diagnostic P4 `p4-lane-20261130/handlink/final4/rel/simple`.
   - It is P3a-built from frozen `be698e8279c`, with #13146, #13194 and #13235 backported as `@workaround`.
@@ -40,11 +40,58 @@ Run directly, from a git checkout (`simple-p4-rel-src-20261130`), the spec passe
 
 - The process tree was inside an 8 GiB cgroup, so a real 16 GB overrun was impossible.
 - The runner labels the verdict `(unverified)` itself.
-- The memory-limit classification is therefore false. The child's real exit was not examined.
+- ~~The memory-limit classification is therefore false.~~ Superseded below: the kill was real.
+
+#### Path 2 root cause (measured 2026-12-01)
+
+The mapping:
+
+- `run_scoped_child` (`src/lib/nogc_sync_mut/test_runner/native_owned_process.spl`) sets `limit_type = "memory"` in two cases:
+  - `TerminationCause.MemoryMax`;
+  - a failed budget decision whose reason contains `memory`.
+- `TerminationCause.MemoryMax` comes from `_run_with_unix_limits` (`src/lib/nogc_sync_mut/io/resource_scope.spl`). That function runs the child in its own `systemd-run --user --scope`. The scope's supervisor reports `oom_kill:memory.peak:pids.events max`. `oom_kill > 0` maps to `MemoryMax`.
+- `limit_exceeded_message` (`test_runner_execute.spl`) printed `options.max_mem_gb`, which is 16 by default.
+
+What happened:
+
+- That child scope is a sibling of the runner's cgroup, not a child of it. So it is clamped to the tightest ancestor `memory.max`: 8 GiB here, via `_ancestor_memory_max`.
+- A capped re-run of the same command polled the child's scope: `run-r8ca1c1199…scope max=8589934592 peak=8589934592 events: max 65, oom 1, oom_kill 1`.
+- The runner's own scope stayed at `oom_kill 0`, peaking at 8.27 GB.
+- So the P4 child **really was OOM-killed at the 8 GiB clamped cap**, after about 40 s of the tiny spec. The classification was correct. Only the "(16GB)" label was wrong.
+- On the fallback path the same child ran to completion: both `ok` rows, exit 0, 56 s. So under an 8 GiB clamp the P4 interpreter child runs out of memory on a two-example spec. That memory use is a separate P4 defect and is still open.
+
+Fix: the verdict names the effective cap.
+
+- `resource_scope_effective_memory_cap` computes it. `_run_with_unix_limits` also uses it, so the clamp is defined in one place.
+- `memory_limit_label` builds the label, for example `8192MiB effective cap from an ancestor cgroup; 16GB requested`.
+- Limit: the label is derived from `--max-mem` (`test_child_memory_bytes`). A call site that passes 0 and so falls back to the class default can still print the requested size rather than the cap it really got.
+
+## Fix (path 1)
+
+- `make_result_from_output` now counts std.spec's `it <name> ... ok` / `it <name> ... FAILED` rows (`count_spec_suffix_examples`, anchored), but only when the output has no summary-shaped line at all (`output_has_summary_line`).
+- Fail-closed rules kept, each covered by a spec in `test/01_unit/app/test_runner_new/child_result_mapping_spec.spl`:
+  - 0 counted rows still refuses a synthetic pass;
+  - pending and skipped rows are never counted;
+  - a pass row must start with `it ` and end with ` ... ok`, so prose and bare `✓` glyphs do not count;
+  - a non-zero exit still fails the file;
+  - truncated output still fails the file;
+  - a marker-derived green with an error, crash or `Runtime error` line still fails the file;
+  - a malformed `Results:` line, a zero-total `Results:` line, or an explicit `Passed: 0`/`Failed: 0` summary keeps its own verdict.
+- `count_real_examples` moved from `test_runner_single.spl` into the lib, so the single-file runner and the lib share one implementation.
+  - The single path keeps its historical unanchored `... ok` match: `count_spec_suffix_examples(output, false)`.
+  - Only the no-summary lib fallback anchors the match.
+- The real P4 child stream (`final4/san/run_spec.log`, 1,490 lines) through `make_result_from_output` gives `passed=2 failed=0 error=""`. Before the fix it was refused.
+- Red to green, with the Rust seed interpreter `f43f68c218e` (diagnostic):
+  - `child_result_mapping_spec` went from 35/37 to all green;
+  - `args_parsing_spec` went from 25/27 to 27/27.
+
+Residual: a self-hosted run that exits 0 after printing only some of its rows, with no error line, cannot be told apart from a complete run. The pure-Simple std.spec prints no terminal summary to check against.
 
 ## Not yet done
 
-- Root-cause path 2: find which exit status or signal the runner maps to "Memory limit exceeded".
 - Re-test on a P4 built from a tree that carries the fix.
+- P4 interpreter child exceeds 8 GiB on a two-example spec (path 2 above).
+- The interpreter child should print a terminal summary or verdict line. That would remove the residual above.
+- `app/test_daemon/daemon.spl` (native session worker) calls `parse_test_output` directly with no marker fallback. That is not the interpreter path, and it is unchanged.
 
 The evidence logs are in the lane directory, not in git: `final4/san/test.log`, `run_spec.log` and `test_single.log`.
