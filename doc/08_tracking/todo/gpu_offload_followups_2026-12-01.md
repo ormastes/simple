@@ -1,7 +1,7 @@
 # TODO: GPU offload follow-ups after the 2026-12-01 replan
 
 Owner order (2026-12-01): every open GPU offload follow-up is tracked here and
-in `todo_db.sdn` (rows 511-525), lands on `release/1.0.0`, and is fixed. Plan
+in `todo_db.sdn` (rows 511-526), lands on `release/1.0.0`, and is fixed. Plan
 of record: [gpu_offload_replan_for_fable_2026-12-01.md](../../03_plan/ui/gpu_offload/gpu_offload_replan_for_fable_2026-12-01.md).
 
 Each section repeats its row description verbatim so
@@ -90,6 +90,10 @@ draw_ir_adv_native_optional_contract_spec.spl pins source text that is absent on
 
 The CUDA readback checksum in Simple is 65-79% of a cuda frame and CudaBackend.read_pixels() computes it then drops it; read_pixels must skip it. Owner lane: work/gpu-small-fixes-20261201
 
+## 526
+
+backend_cuda_text_fallback_spec.spl fails on release/1.0.0 before any change (0 of 2): an uninitialized CudaBackend with only mirror.init() returns no pixels from read_pixels because w and h stay 0, so the spec setup or the mirror fallback must be fixed. Owner lane: unassigned
+
 ## Further evidence
 
 - 511: replan doc § 4K steady state (+300-500 MB RSS per frame at 3840x2160);
@@ -102,3 +106,40 @@ The CUDA readback checksum in Simple is 65-79% of a cuda frame and CudaBackend.r
   winit event-loop thread).
 - 524: `test/01_unit/lib/gpu/engine2d/draw_ir_adv_native_optional_contract_spec.spl`.
 - 525: `doc/10_metrics/ui/gpu_offload/cuda_2d_frame_split_2026-12-01.md`.
+- 515 (still open): no unpinned one-shot CLI entry at 1280x720 or above was
+  found in `src/app` on 2026-12-01. Callers of the unpinned resolvers and
+  their class: `ide --gui-frame-once` (GUI workload, already software via
+  #13286); `wm_showcase/session.spl` provenance probe (deliberately `auto`,
+  it reports what the product lane serves); `wm_compare/emulated_capture.spl`
+  `capture_simple_web_emulated` (deliberately the product `auto` lane, its
+  sibling capture is pinned software); `wm_compare/site_corpus_compat.spl`
+  (renders a corpus in one process, the start is repaid); `simple_web_server`
+  SSR (`ssr_backend: "auto"`, long-lived server); `ui.browser --backend auto`
+  (interactive window). The other `--backend auto` flags (`ui.render`, the
+  CLI JIT backend) are not Engine2D lanes. Needs the owner to name the
+  intended entries, or close as nothing to pin.
+- 516 (still open): not a pure ordering change. The order is
+  `backend_default_priority_order()` -> `renderer_priority_order()`, which a
+  build-variant overlay may override; its docstring keeps CUDA before Vulkan
+  deliberately for compute-heavy offload; six specs reference it and
+  `gc_sync_mut` has a twin. Nothing was measured off Linux and this host
+  cannot exercise the affected platforms (Windows is the only one with both
+  lanes; macOS picks metal first). Needs a measurement on a non-Linux
+  CUDA+Vulkan host or an owner ruling.
+- 519 (closed, fixed in source, effective after a seed redeploy):
+  `VulkanInstance` records its enabled extensions; `Surface::new_xlib` and
+  the winit window path (`ash_window::create_surface`) return
+  `Err("Feature not supported: VK_KHR_xlib_surface was not enabled by this
+  Vulkan instance")` instead of aborting. Repro rc 134 on the deployed seed,
+  rc 0 with the Err on a staged seed (nvidia and lavapipe ICDs). The
+  external-window entry goes through the same guarded `Surface::new_xlib`
+  but was not run.
+- 523 (closed): `build-seed.shs --check` compares `<dest>.seed-features`
+  with `SEED_FEATURES` (order-insensitive); a plain `--check` on a
+  `vulkan,cuda` seed now reports STALE.
+- 524 (closed): the spec drives the real function with and without evidence.
+- 525 (closed): `read_pixels()` skips the checksum; the attested
+  `read_pixels_with_source()` keeps it. Saved cost per 1280x720 cuda
+  `read_pixels()`: the checksum, ~37 ms JIT on this host.
+- 526: found while running 525's related specs; identical on the unpatched
+  tree.
