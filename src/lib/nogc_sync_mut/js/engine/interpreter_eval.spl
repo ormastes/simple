@@ -196,14 +196,15 @@ impl JsInterpreter:
                     JsValue.Array(id):
                         return self._nest_out(Ok(JsValue.Boolean(v: self._js_has_property(id, key_str))), 2)
                     JsValue.Function(id):
-                        # Only the properties every function has. The object
-                        # store is NOT consulted: function ids alias object
-                        # ids there (js_function_property_store_aliases_object_ids_2026-12-01),
-                        # so `'q' in fn` would answer for an unrelated object.
+                        # The properties every function has, then its own
+                        # property object (never the object sharing its id).
                         var has = (key_str == "length" or key_str == "name" or key_str == "call"
                             or key_str == "apply" or key_str == "bind")
                         if key_str == "prototype" and id >= 0 and id < self.functions.len():
                             has = not self.functions[id].is_arrow
+                        if not has:
+                            val fn_prop_id = self._fn_prop_id(id, false)
+                            has = fn_prop_id >= 0 and self._js_has_property(fn_prop_id, key_str)
                         return self._nest_out(Ok(JsValue.Boolean(v: has)), 2)
                     _:
                         self.thrown_value = JsValue.String(v: "TypeError: Cannot use 'in' operator to search for '" + key_str + "' in " + js_to_string(obj))
@@ -225,6 +226,11 @@ impl JsInterpreter:
                         return self._nest_out(Ok(self.get_object_property(id, key_str)), 2)
                     JsValue.Array(id):
                         return self._nest_out(Ok(self.get_object_property(id, key_str)), 2)
+                    JsValue.Function(id):
+                        val fn_prop_id = self._fn_prop_id(id, false)
+                        if fn_prop_id >= 0:
+                            return self._nest_out(Ok(self.get_object_property(fn_prop_id, key_str)), 2)
+                        return self._nest_out(Ok(JsValue.Undefined), 2)
                     _:
                         return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.ObjectPattern(props):
@@ -253,7 +259,7 @@ impl JsInterpreter:
     # `value instanceof ctor`. A class constructor is checked against the
     # value's `__proto__` chain; Array, Object and Function are identified by
     # name, like the rest of this interpreter. Other constructors (plain
-    # functions, Error types, Promise, RegExp, Date, Map ...) carry no
+    # functions, Promise, RegExp, Date, Map ...) carry no
     # prototype link in this engine, so they keep the old answer: true for
     # any object.
     # The right-hand side of `instanceof` must be callable, else TypeError
@@ -288,8 +294,10 @@ impl JsInterpreter:
 
     me _js_instance_of(value: JsValue, ctor: JsValue, ctor_expr: JsExpression) -> bool:
         val ctor_fn_id = _get_fn_id(ctor)
-        val proto_id = if ctor_fn_id >= 0: self._find_class_proto(ctor_fn_id) else: -1
-        if proto_id >= 0:
+        val proto_id = if ctor_fn_id >= 0: self._ctor_proto_id(ctor_fn_id) else: -1
+        # A thrown runtime error is its message text ("TypeError: ..."), so a
+        # string still answers by name below.
+        if proto_id >= 0 and typeof_value(value) != "string":
             var current_id = if _get_fn_id(value) >= 0: -1 else: _get_obj_id(value)
             var depth = 0
             while current_id >= 0 and depth < 64:
@@ -340,32 +348,29 @@ impl JsInterpreter:
                 val obj_id = self.create_object()
                 val this_val = JsValue.Object(id: obj_id)
                 # Set __proto__ to the class prototype for method lookup
-                val proto_id = self._find_class_proto(fn_id)
-                if proto_id >= 0:
-                    self.set_object_property(obj_id, "__proto__", JsValue.Object(id: proto_id))
-                if fn_id >= 0 and fn_id < self.functions.len():
-                    val js_fn = self.functions[fn_id]
-                    # The builtin Error family (setup_globals: body-less, no
-                    # closure) gets own NON-enumerable `message` and `name`
-                    # (the spec keeps `name` on the prototype; this engine
-                    # has no Error prototype, so it is an own hidden slot).
-                    if js_fn.name == "Error" and js_fn.closure_env == -1 and js_fn.body.len() == 0:
-                        var err_name = "Error"
-                        match callee:
-                            JsExpression.Identifier(n):
-                                if n.ends_with("Error"):
-                                    err_name = n
-                            _: pass_dn
+                val proto_id = self._fn_new_proto_id(fn_id, callee_val)
+                # The builtin Error family (setup_globals: body-less, no
+                # closure) gets own NON-enumerable `__proto__`, `message` and
+                # `name` (`name` is also on the type's prototype). The name is
+                # the constructor's own, so `var E = TypeError` keeps it.
+                if fn_id >= 0 and fn_id < self.functions.len() and proto_id >= 0:
+                    val err_fn = self.functions[fn_id]
+                    if err_fn.name.ends_with("Error") and err_fn.closure_env == -1 and err_fn.body.len() == 0:
                         var msg = ""
                         if arg_vals.len() > 0:
                             match arg_vals[0]:
                                 JsValue.Undefined: pass_dn
                                 _: msg = js_to_string(arg_vals[0])
                         self.object_store.sync_prop_slots()
+                        self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
                         self.object_store.append_hidden_slot(obj_id, "message", JsValue.String(v: msg))
-                        self.object_store.append_hidden_slot(obj_id, "name", JsValue.String(v: err_name))
+                        self.object_store.append_hidden_slot(obj_id, "name", JsValue.String(v: err_fn.name))
                         self.object_store.sync_prop_slots()
                         return Ok(this_val)
+                if proto_id >= 0:
+                    self._link_proto_hidden(obj_id, proto_id)
+                if fn_id >= 0 and fn_id < self.functions.len():
+                    val js_fn = self.functions[fn_id]
                     val params = js_fn.params
                     val fn_env = self.env_stack.create_env(js_fn.closure_env)
                     var pi = 0
@@ -376,6 +381,12 @@ impl JsInterpreter:
                         self.env_stack.define_var(fn_env, params[pi], pv)
                         pi = pi + 1
                     self.env_stack.define_var(fn_env, "this", this_val)
+                    val super_fn = self._class_parent_fn(fn_id)
+                    if super_fn >= 0:
+                        self.env_stack.define_var(fn_env, "__simple_super", JsValue.Function(id: super_fn))
+                        if params.len() == 0 and js_fn.body.len() == 0:
+                            # No own constructor: the implicit one calls super(...args).
+                            self._js_super_call(super_fn, arg_vals, env, this_val)?
                     if self.js_nesting >= JS_MAX_CALL_NESTING:
                         return self._js_nesting_range_error()
                     val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
@@ -656,9 +667,9 @@ impl JsInterpreter:
                     # Link prototype chain (for class methods)
                     val ctor_fn_id = _get_fn_id(callee_val)
                     if ctor_fn_id >= 0:
-                        val proto_id = self._find_class_proto(ctor_fn_id)
+                        val proto_id = self._fn_new_proto_id(ctor_fn_id, callee_val)
                         if proto_id >= 0:
-                            self.set_object_property(obj_id, "__proto__", JsValue.Object(id: proto_id))
+                            self._link_proto_hidden(obj_id, proto_id)
                     # Call constructor with 'this' bound to new object
                     match callee_val:
                         JsValue.Function(fn_id):
@@ -708,6 +719,22 @@ impl JsInterpreter:
 
     # Function call
     me eval_call(callee: JsExpression, args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
+        match callee:
+            JsExpression.Identifier(callee_name):
+                if callee_name == "super":
+                    var super_args: [JsValue] = []
+                    for super_arg in args:
+                        super_args.push(self.eval_expression(super_arg, env)?)
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
+                    var super_fn = -1
+                    if val Some(sv) = self.env_stack.get_var(env, "__simple_super"):
+                        super_fn = _get_fn_id(sv)
+                    var super_this = JsValue.Undefined
+                    if val Some(tv) = self.env_stack.get_var(env, "this"):
+                        super_this = tv
+                    return self._js_super_call(super_fn, super_args, env, super_this)
+            _: pass_dn
         # Array method dispatch — avoid nested match/return (interpreter mode issue)
         var is_member = false
         var member_method = ""
@@ -1253,7 +1280,7 @@ impl JsInterpreter:
             if callee_obj_name == "Object":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
                         val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
@@ -1271,7 +1298,7 @@ impl JsInterpreter:
             if callee_obj_name_v == "Object":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
                         val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
@@ -1289,7 +1316,7 @@ impl JsInterpreter:
             if callee_obj_name_e == "Object":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
                         val obj = self.object_store.get_enumerable_object(arg_id)
                         val result_id = self.create_object()
@@ -1312,12 +1339,12 @@ impl JsInterpreter:
             if callee_obj_name_oa == "Object":
                 if args.len() >= 1:
                     val target = self.eval_expression(args[0], env)?
-                    val target_id = _get_obj_id(target)
+                    val target_id = self._js_prop_id_w(target)
                     if target_id >= 0:
                         var ai = 1
                         while ai < args.len():
                             val source = self.eval_expression(args[ai], env)?
-                            val source_id = _get_obj_id(source)
+                            val source_id = self._js_prop_id(source)
                             if source_id >= 0:
                                 val src_obj = self.object_store.get_enumerable_object(source_id)
                                 var pi = 0
@@ -1337,7 +1364,7 @@ impl JsInterpreter:
             if callee_obj_name_of == "Object":
                 if args.len() > 0:
                     val frozen_target = self.eval_expression(args[0], env)?
-                    val frozen_id = _get_obj_id(frozen_target)
+                    val frozen_id = self._js_prop_id_w(frozen_target)
                     if frozen_id >= 0:
                         self._mark_object_frozen(frozen_id)
                     return Ok(frozen_target)
@@ -1349,9 +1376,22 @@ impl JsInterpreter:
             if callee_obj_name_oif == "Object":
                 if args.len() > 0:
                     val frozen_check_target = self.eval_expression(args[0], env)?
-                    val frozen_check_id = _get_obj_id(frozen_check_target)
+                    val frozen_check_id = self._js_prop_id(frozen_check_target)
                     return Ok(JsValue.Boolean(v: frozen_check_id >= 0 and self._is_object_frozen(frozen_check_id)))
                 return Ok(JsValue.Boolean(v: false))
+
+        # Object.create(proto): a new object whose hidden __proto__ is proto
+        # (the property-descriptor argument is not supported).
+        if is_member and member_method == "create" and self.ident_name(member_obj_expr) == "Object":
+            val created_id = self.create_object()
+            if args.len() > 0:
+                val create_proto = self.eval_expression(args[0], env)?
+                val create_proto_id = self._js_prop_id(create_proto)
+                if create_proto_id >= 0:
+                    self.object_store.sync_prop_slots()
+                    self.object_store.append_hidden_slot(created_id, "__proto__", JsValue.Object(id: create_proto_id))
+                    self.object_store.sync_prop_slots()
+            return Ok(JsValue.Object(id: created_id))
 
         # Number.isInteger / Number.isFinite / Number.isNaN / Number.parseInt / Number.parseFloat
         if is_member and (member_method == "isInteger" or member_method == "isFinite" or member_method == "isNaN" or member_method == "parseInt" or member_method == "parseFloat"):
@@ -1425,7 +1465,7 @@ impl JsInterpreter:
             if callee_obj_name_ab == "ArrayBuffer":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
                         var is_view = false
                         match self.get_object_property(arg_id, "__simple_typed_array"):
@@ -1449,7 +1489,7 @@ impl JsInterpreter:
             if callee_obj_name_f == "Uint8Array":
                 if args.len() > 0:
                     val source = self.eval_expression(args[0], env)?
-                    val source_id = _get_obj_id(source)
+                    val source_id = self._js_prop_id(source)
                     if source_id >= 0:
                         val source_len = self._native_indexed_length(source_id)
                         var bytes: [u8] = []
@@ -1469,7 +1509,7 @@ impl JsInterpreter:
             if callee_obj_name_f == "Array":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = _get_obj_id(arg)
+                    val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
                         val arr_len = self.object_store.array_length(arg_id)
                         val new_id = self.create_object()
@@ -1499,7 +1539,7 @@ impl JsInterpreter:
             if not recv_ready:
                 recv_val = self.eval_expression(member_obj_expr, env)?
             this_val_for_call = recv_val
-            val member_obj_id = _get_obj_id(this_val_for_call)
+            val member_obj_id = self._js_prop_id(this_val_for_call)
             if member_obj_id >= 0:
                 callee_val = self._proto_lookup(member_obj_id, member_method)
             else:

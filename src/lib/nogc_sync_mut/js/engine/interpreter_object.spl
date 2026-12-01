@@ -7,7 +7,7 @@ use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
-use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME}
+use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_ERROR_TO_STRING}
 use std.common.js.engine.response_body.{JS_RESPONSE_HOST_KEY, JS_RESPONSE_CONSUMED_KEY, JS_RESPONSE_BODY_USED_KEY}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 
@@ -252,6 +252,10 @@ impl JsInterpreter:
             roots.push(host_element_id)
         for host_style_id in self.host_dom_style_ids:
             roots.push(host_style_id)
+        for class_proto_id in self.class_proto_ids:
+            roots.push(class_proto_id)
+        for fn_prop_id in self.fn_prop_ids:
+            roots.push(fn_prop_id)
         self.object_store.collect_unreachable(roots)
 
     me _storage_api_property(key: text) -> bool:
@@ -615,14 +619,26 @@ impl JsInterpreter:
         self._define_global_native("TextDecoder", -88)
         self._define_global_native("DataView", -168)
 
-        # Error constructors (empty body — new Error('msg') won't crash)
-        val error_fn_id = self.functions.len()
-        val error_fn = JsFunction(name: "Error", params: ["message"], body: [], closure_env: -1, is_arrow: false)
-        self.functions.push(error_fn)
-        self.define_global_value("Error", JsValue.Function(id: error_fn_id))
-        self.define_global_value("TypeError", JsValue.Function(id: error_fn_id))
-        self.define_global_value("RangeError", JsValue.Function(id: error_fn_id))
-        self.define_global_value("ReferenceError", JsValue.Function(id: error_fn_id))
-        self.define_global_value("SyntaxError", JsValue.Function(id: error_fn_id))
+        # Error constructors: one body-less function per type (distinct
+        # identity for instanceof and aliases), each with a prototype that
+        # holds hidden `name`/`message` and links to Error.prototype, which
+        # carries `toString`.
+        var error_proto_id = -1
+        for err_name in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError"]:
+            val err_fn_id = self.functions.len()
+            self.functions.push(JsFunction(name: err_name, params: ["message"], body: [], closure_env: -1, is_arrow: false))
+            val err_proto_id = self.create_object()
+            self.object_store.sync_prop_slots()
+            if error_proto_id < 0:
+                error_proto_id = err_proto_id
+                val to_string_fn = JsValue.Function(id: self._register_native("toString", NATIVE_ERROR_TO_STRING))
+                self.object_store.append_hidden_slot(err_proto_id, "toString", to_string_fn)
+                self.object_store.append_hidden_slot(err_proto_id, "message", JsValue.String(v: ""))
+            else:
+                self.object_store.append_hidden_slot(err_proto_id, "__proto__", JsValue.Object(id: error_proto_id))
+            self.object_store.append_hidden_slot(err_proto_id, "name", JsValue.String(v: err_name))
+            self.object_store.sync_prop_slots()
+            self._register_class_proto(err_fn_id, err_proto_id)
+            self.define_global_value(err_name, JsValue.Function(id: err_fn_id))
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}

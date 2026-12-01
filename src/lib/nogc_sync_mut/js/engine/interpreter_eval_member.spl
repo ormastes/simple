@@ -102,7 +102,124 @@ fn _js_location_hash(url: text) -> text:
         return ""
     url.slice(idx, url.byte_len())
 
+# Base operator of a parser-marked compound assignment op (`+=` -> `+`,
+# `>>>=` -> `>>>`, `??=` -> `??`), or "" for any other operator.
+fn _js_compound_base_op(op: text) -> text:
+    val n = op.byte_len()
+    if n < 2 or op.byte_at(n - 1) != 61:
+        return ""
+    if op == "==" or op == "===" or op == "!=" or op == "!==" or op == "<=" or op == ">=":
+        return ""
+    op.slice(0, n - 1)
+
 impl JsInterpreter:
+    # Property-store id of a value. Objects and arrays are their own store; a
+    # function owns a separate object, allocated on its first property write
+    # (-1 before that). Function ids index `self.functions`, not the object
+    # store, so using them as store ids aliased unrelated objects
+    # (js_function_property_store_aliases_object_ids_2026-12-01).
+    me _js_prop_id(v: JsValue) -> i64:
+        match v:
+            JsValue.Function(fn_id): self._fn_prop_id(fn_id, false)
+            _: _get_obj_id(v)
+
+    # As `_js_prop_id`, allocating a function's property object if needed.
+    me _js_prop_id_w(v: JsValue) -> i64:
+        match v:
+            JsValue.Function(fn_id): self._fn_prop_id(fn_id, true)
+            _: _get_obj_id(v)
+
+    me _fn_prop_id(fn_id: i64, create: bool) -> i64:
+        var i = 0
+        val n = self.fn_prop_fns.len()
+        while i < n:
+            if self.fn_prop_fns[i] == fn_id:
+                return self.fn_prop_ids[i]
+            i = i + 1
+        if not create or fn_id < 0:
+            return -1
+        val prop_id = self.create_object()
+        self.fn_prop_fns.push(fn_id)
+        self.fn_prop_ids.push(prop_id)
+        prop_id
+
+    # Prototype object instances of `fn_id` link to: a class (or builtin
+    # Error) prototype, else the function's own `prototype` property object.
+    me _ctor_proto_id(fn_id: i64) -> i64:
+        val class_proto = self._find_class_proto(fn_id)
+        if class_proto >= 0:
+            return class_proto
+        val prop_id = self._fn_prop_id(fn_id, false)
+        if prop_id < 0:
+            return -1
+        _get_obj_id(self.get_object_property(prop_id, "prototype"))
+
+    # Prototype object `new fn` links to, creating a script function's default
+    # prototype (hidden `constructor`) when the function has no `prototype`
+    # slot yet. A stored non-object prototype gives -1; arrows, natives and
+    # bound functions have none.
+    me _fn_new_proto_id(fn_id: i64, fn_val: JsValue) -> i64:
+        val class_proto = self._find_class_proto(fn_id)
+        if class_proto >= 0:
+            return class_proto
+        val store = self._fn_prop_id(fn_id, false)
+        if store >= 0 and self.object_store.find_prop_slot(store, "prototype") >= 0:
+            return _get_obj_id(self.get_object_property(store, "prototype"))
+        if fn_id < 0 or fn_id >= self.functions.len():
+            return -1
+        val js_fn = self.functions[fn_id]
+        if js_fn.closure_env < 0 or js_fn.is_arrow or js_fn.name == "__bound__":
+            return -1
+        val default_proto = self.create_object()
+        val fn_store = self._fn_prop_id(fn_id, true)
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(default_proto, "constructor", fn_val)
+        self.object_store.append_hidden_slot(fn_store, "prototype", JsValue.Object(id: default_proto))
+        self.object_store.sync_prop_slots()
+        default_proto
+
+    # Link a fresh instance to its prototype through a NON-enumerable
+    # `__proto__` slot, so Object.keys / for-in / JSON.stringify skip it.
+    me _link_proto_hidden(obj_id: i64, proto_id: i64):
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
+        self.object_store.sync_prop_slots()
+
+    # Constructor whose prototype the class `fn_id`'s prototype extends, or -1.
+    me _class_parent_fn(fn_id: i64) -> i64:
+        val class_proto = self._find_class_proto(fn_id)
+        if class_proto < 0:
+            return -1
+        val parent_proto = _get_obj_id(self.get_object_property(class_proto, "__proto__"))
+        if parent_proto < 0:
+            return -1
+        var i = 0
+        while i < self.class_proto_ids.len():
+            if self.class_proto_ids[i] == parent_proto:
+                return self.class_proto_fns[i]
+            i = i + 1
+        -1
+
+    # `super(args)` in a derived class constructor. A builtin Error parent sets
+    # the own hidden `message`; a script parent runs with the same `this`.
+    me _js_super_call(super_fn: i64, args: [JsValue], env: i64, this_val: JsValue) -> JsBrowserResult<JsValue>:
+        if super_fn < 0 or super_fn >= self.functions.len():
+            return Ok(JsValue.Undefined)
+        val parent = self.functions[super_fn]
+        if parent.closure_env == -1 and parent.body.len() == 0:
+            val this_id = _get_obj_id(this_val)
+            if (parent.name.ends_with("Error") and this_id >= 0 and args.len() > 0
+                and not strict_equals(args[0], JsValue.Undefined)):
+                self.object_store.sync_prop_slots()
+                self.object_store.append_hidden_slot(this_id, "message", JsValue.String(v: js_to_string(args[0])))
+                self.object_store.sync_prop_slots()
+            return Ok(JsValue.Undefined)
+        val grand_fn = self._class_parent_fn(super_fn)
+        if grand_fn >= 0 and parent.params.len() == 0 and parent.body.len() == 0:
+            # The parent has no own constructor: it passes args up.
+            return self._js_super_call(grand_fn, args, env, this_val)
+        self._invoke_function_with_this(super_fn, args, env, this_val)
+
     # Member access: obj.prop
     # Look up property on object, with recursive prototype chain fallback
     me _proto_lookup(obj_id: i64, property: text) -> JsValue:
@@ -178,7 +295,15 @@ impl JsInterpreter:
             return Ok(self._native_data_view_prototype())
 
         val obj_val = self.eval_expression(object, env)?
-        val obj_id = _get_obj_id(obj_val)
+        val obj_id = self._js_prop_id(obj_val)
+        if property == "prototype":
+            # A class's (and builtin Error's) prototype, or a script
+            # function's default one; a stored non-object reads back as is.
+            val proto_fn_id = _get_fn_id(obj_val)
+            if proto_fn_id >= 0:
+                val ctor_proto = self._fn_new_proto_id(proto_fn_id, obj_val)
+                if ctor_proto >= 0:
+                    return Ok(JsValue.Object(id: ctor_proto))
         if obj_id >= 0:
             if obj_id == self.host_document_id:
                 if property == "title" and not strict_equals(self.host_document_title_value, JsValue.Undefined):
@@ -225,6 +350,9 @@ impl JsInterpreter:
                         if not self._js_has_property(obj_id, "constructor"):
                             return Ok(self._js_builtin_ctor("Object"))
             return Ok(proto_val)
+        # A function with no own properties yet.
+        if property == "constructor" and _get_fn_id(obj_val) >= 0:
+            return Ok(self._js_builtin_ctor("Function"))
         # String — use typeof_value to avoid match destructuring
         val tv = typeof_value(obj_val)
         if tv == "string":
@@ -606,8 +734,45 @@ impl JsInterpreter:
         ):
             self._mark_host_dom_mutation()
 
+    # Compound assignment `t op= v` (the parser marks it as value
+    # Binary("op=", t, v)). The target's object and key are evaluated ONCE,
+    # then re-read and written through Literal nodes, so `a[i++] += 1` runs
+    # `i++` once (js_engine_compound_target_double_eval_and_error_identity_2026-12-01).
+    me _eval_compound_assignment(target: JsExpression, base_op: text, right: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        match target:
+            JsExpression.Member(object, property):
+                val obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val once = JsExpression.Member(object: JsExpression.Literal(value: obj_val), property: property)
+                return self.eval_assignment(once, JsExpression.Binary(op: base_op, left: once, right: right), env)
+            JsExpression.ComputedMember(object, property):
+                val obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val key_val = self.eval_expression(property, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val once = JsExpression.ComputedMember(object: JsExpression.Literal(value: obj_val), property: JsExpression.Literal(value: key_val))
+                return self.eval_assignment(once, JsExpression.Binary(op: base_op, left: once, right: right), env)
+            JsExpression.Identifier(name):
+                # No side effects to repeat; skip building a node per evaluation.
+                val rhs = self.eval_binary(base_op, target, right, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                self.env_stack.set_var(env, name, rhs)
+                return Ok(rhs)
+            _:
+                return self.eval_assignment(target, JsExpression.Binary(op: base_op, left: target, right: right), env)
+
     # Assignment: target = value
     me eval_assignment(target: JsExpression, value: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        match value:
+            JsExpression.Binary(op, left, right):
+                val base_op = _js_compound_base_op(op)
+                if base_op != "":
+                    return self._eval_compound_assignment(target, base_op, right, env)
+            _: pass_dn
         val rhs = self.eval_expression(value, env)?
         # A throw in the right-hand side aborts the assignment.
         if self.control_thrown:
@@ -618,14 +783,14 @@ impl JsInterpreter:
                 self.env_stack.set_var(env, name, rhs)
                 return Ok(rhs)
             JsExpression.Member(object, property):
-                val obj_id = _get_obj_id(self.eval_expression(object, env)?)
+                val obj_id = self._js_prop_id_w(self.eval_expression(object, env)?)
                 if obj_id >= 0:
                     self._assign_object_property(obj_id, property, rhs)
                 return Ok(rhs)
             JsExpression.ComputedMember(object, property):
                 val obj_val = self.eval_expression(object, env)?
                 val key_val = self.eval_expression(property, env)?
-                val obj_id = _get_obj_id(obj_val)
+                val obj_id = self._js_prop_id_w(obj_val)
                 if obj_id >= 0:
                     var key_str = js_to_string(key_val)
                     match key_val:
@@ -721,6 +886,11 @@ impl JsInterpreter:
                             before, self.get_object_property(id, property)
                         ):
                             self._mark_host_dom_mutation()
+                        return Ok(JsValue.Boolean(v: true))
+                    JsValue.Function(fn_id):
+                        val fn_prop_id = self._fn_prop_id(fn_id, false)
+                        if fn_prop_id >= 0:
+                            self.object_store.remove_property(fn_prop_id, property)
                         return Ok(JsValue.Boolean(v: true))
                     _:
                         return Ok(JsValue.Boolean(v: true))
