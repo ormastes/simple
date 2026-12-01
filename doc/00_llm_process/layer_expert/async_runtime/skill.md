@@ -184,3 +184,13 @@ yields, then sleeps 1 ms per poll after 64 empty polls.
 The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
 (`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
 Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.
+
+`async_core` is the import point for `Poll` / `CancellationToken` and their
+helpers (async unify R5a): `use std.<tier>_async_mut.async_core.{Poll,
+poll_unwrap, poll_is_ready, CancellationToken, cancellation_token_new,
+cancellation_registry_capacity, cancellation_registry_live_count}`. It
+re-exports the legacy `async/` module, so there is one cancellation registry
+(`async_core_reexport_spec`). Trap: a spec importing a name a module does NOT
+export still passes (test private exemption; only a `[use-warning]` line in
+the log), while `bin/simple run` fails with "private fn ... is not visible" —
+prove a new re-export with a `run` probe, not only a spec.
