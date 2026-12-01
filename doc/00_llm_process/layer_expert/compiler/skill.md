@@ -232,3 +232,23 @@ Sites so far: driver `native_parsed_classifications`,
 `native_parsed_objectless_proofs`; MIR `extern_fn_symbols`.
 Off-path RSS from the alt/latch modules is avoided once the seed `use lazy` fix
 (#12957) defers loading unused lazy imports when nothing is selected.
+
+## 2026-12-01 - seed JIT: package-sibling imports, glob definers, blind vtable loads
+
+- A package sibling spliced under its `__init__.spl`
+  (`load_matching_package_siblings`) is now stripped under its OWN path. Its
+  `use` statements used to become import bindings of the `__init__`: the
+  sibling had none ("neither defines nor imports" -> ambiguous call) and it
+  could overwrite the `__init__`'s own `export use` edge.
+- `package_bare_export_definers`: a `pub use m.*` sibling is a candidate
+  definer only when `m` might define the name (unknown target: still a
+  candidate, fail-closed).
+- Receiver-blind field loads fail closed when a candidate owner implements a
+  trait (8-byte vtable header; codegen cannot shift without an owner). Typed
+  receivers are unaffected.
+- Diagnosing "fix one name, the next appears": log every lowering error and
+  continue (temporary instrumentation in `lower_function_collecting_type_errors`
+  and the ambiguity branch of `lower_identifier`), then classify. Census of the
+  desktop-shell unit: `doc/08_tracking/bug/desktop_shell_jit_lowering_blockers_2026-12-01.md`.
+- Open: an `extern fn` reached through a glob never wins over same-named Simple
+  functions, in either lane (`extern_and_simple_fn_same_name_binding_2026-12-01.md`).
