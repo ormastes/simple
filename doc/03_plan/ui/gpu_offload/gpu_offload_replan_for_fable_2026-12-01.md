@@ -1,8 +1,7 @@
 # GPU offload: replan for Fable review (2026-12-01)
 
-**Status: written by Opus, NOT reviewed by Fable.** Fable credits were out from
-2026-11-30 until 2026-12-06; the owner goal asked Fable to replan. Fable: review
-this, reorder or cut, and record the verdict here.
+**Status: written by Opus, REVIEWED by Fable 2026-12-01** (verdict at the end;
+it supersedes the order below).
 
 Origin: owner goal for agy session 530eb419 — "simple gui, simple web, simple 2d
 gpu offloading impl. 1. vulkan backend. 2. cuda/vulkan backend. never lower
@@ -95,3 +94,39 @@ above 1080p every lane is bound by the host-mirror copy of the readback
 - #13149 landed without an independent review; the post-merge Opus review
   found real vacuous-pass holes, fixed in #13162.
 - Reviews after Opus credits ran out (2026-12-01) were done by Sonnet (#13160).
+
+## Fable verdict (2026-12-01)
+
+Basis: this doc and the 2D size sweep; no code read, nothing re-measured.
+
+**Order**
+
+1. **Kill the Vulkan readback host-mirror copy** (new, first) — 28–278 ms of a
+   ~300 ms 4K frame; draw is <1 ms.
+2. **Seed redeploy via sanctioned bootstrap, nested-enum fix (old 8) batched in**
+   (up) — until then plain `bin/simple test` runs no GPU spec; every ratchet is
+   unenforced.
+3. **Web page sweep** (after 1) — before 1 it re-measures the same copy.
+   (One pre-fix point, JIT 320x200, 24-row list page, 0 px all lanes:
+   software 3.9 ms, vulkan 1040, cuda 3169, cuda_vulkan 1315 permille.)
+4. **Cut small-page per-frame overhead** (keep, driven by 3).
+5. **Add: on-device present path that skips readback** — readback is the whole
+   frame cost from 1080p up.
+6. **CUDA 2D: cut tuning** — 2.6–17x slower at every size; one launch/sync
+   split, then keep as a correctness lane; `cuda_vulkan` is the perf lane.
+7. **Software GUI leak remainder: move out** — it is seed JIT S2, a compiler bug.
+8. **Add last: default lane never slower than software** — size-based pick after 1–5.
+
+**Next now:** fill retained `host_buf` in place, drop the fresh `pixels` + PLACE
+bind in `VulkanBackend.read_pixels_with_source`. Acceptance (red perf spec
+first): JIT Vulkan 3840x2160 ≤ software and 1920x1080 < software; 0 px,
+`device_readback`; RSS flat over 50 frames; 3 runs alternated order, binary sha
+recorded; re-run `cuda_vulkan` 4K. (In progress 2026-12-01, Fable lane
+`work/vulkan-readback-inplace-20261201`; must not let a held frame's pixels
+alias the mirror.)
+
+**In-guest SimpleOS offload: cut from 1.0.0.** Needs a host-GPU protocol that
+does not exist; QEMU-only would break the board-runnable rule; no measured guest
+win. Keep the guest's explicit GPU-backend refusal and its retained CPU engine
+(#13191) under test. Deferred post-1.0.0, blocked on the protocol design.
+
