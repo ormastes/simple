@@ -13,7 +13,11 @@ static int simple_runtime_filter_startup_args(int argc, char **argv,
     int source;
     int target = 0;
     int terminated = 0;
-    char **filtered = (char**)malloc(((size_t)argc + 1) * sizeof(char*));
+    enum { inline_capacity = 8 };
+    static char *inline_argv[inline_capacity + 1];
+    int use_inline = argc >= 0 && argc <= inline_capacity;
+    char **filtered = use_inline ? inline_argv :
+        (char**)malloc(((size_t)argc + 1) * sizeof(char*));
     if (!filtered) {
         *visible_argv = argv;
         return argc;
@@ -34,7 +38,7 @@ static int simple_runtime_filter_startup_args(int argc, char **argv,
     }
     filtered[target] = NULL;
     free(*owned_argv);
-    *owned_argv = filtered;
+    *owned_argv = use_inline ? NULL : filtered;
     *visible_argv = filtered;
     return target;
 }
