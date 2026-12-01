@@ -332,6 +332,11 @@ pub struct MirLowerer<'a> {
     /// `block_array_release`): free functions that only borrow their array
     /// parameters. See `array_move::BorrowSummary`.
     pub(super) borrow_summary: super::array_move::BorrowSummary,
+    /// The last direct call lowered through the plain `MirInst::Call` arm of
+    /// `lower_call_expr`: (callee name, result register). A summarized callee
+    /// (`borrow_summary`) must be lowered that way, and a `Let` treats a call
+    /// result as a fresh array only when it is exactly this register.
+    pub(super) last_plain_call: Option<(String, crate::mir::VReg)>,
     /// Reference to trait infos for vtable slot resolution (static polymorphism)
     pub(super) trait_infos: Option<&'a std::collections::HashMap<String, crate::hir::HirTraitInfo>>,
     /// Project-wide trait implementations for cross-module vtable dispatch.
@@ -470,6 +475,7 @@ impl<'a> MirLowerer<'a> {
             block_array_release: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
+            last_plain_call: None,
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -532,6 +538,7 @@ impl<'a> MirLowerer<'a> {
             block_array_release: false,
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
+            last_plain_call: None,
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -2660,6 +2667,7 @@ impl<'a> MirLowerer<'a> {
             }
         }
         self.block_release_ready.clear();
+        self.last_plain_call = None;
         // Keyed by function-scoped local indices: a stale entry would make a
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();

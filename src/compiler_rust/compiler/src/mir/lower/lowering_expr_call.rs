@@ -702,7 +702,34 @@ impl<'a> MirLowerer<'a> {
         Ok(())
     }
 
+    /// Lower a call. A callee the release proof summarized
+    /// (`array_move::BorrowSummary`: borrowed parameters, fresh results) was
+    /// analysed as an ordinary direct call of its own body, so it must come
+    /// out of the plain `MirInst::Call` arm; any other dispatch is refused.
     pub(super) fn lower_call_expr(&mut self, callee: &HirExpr, args: &[HirExpr], expr_ty: TypeId) -> MirLowerResult<VReg> {
+        let summarized = match &callee.kind {
+            HirExprKind::Global(name) if self.borrow_summary.contains(name) => Some(name),
+            _ => None,
+        };
+        self.last_plain_call = None;
+        let result = self.lower_call_expr_dispatch(callee, args, expr_ty)?;
+        if let Some(name) = summarized {
+            if !self.last_plain_call.as_ref().is_some_and(|(n, r)| n == name && *r == result) {
+                return Err(MirLowerError::Unsupported(format!(
+                    "internal: call to `{name}` did not lower as a direct call although the array release proof \
+                     summarized its definition"
+                )));
+            }
+        }
+        Ok(result)
+    }
+
+    fn lower_call_expr_dispatch(
+        &mut self,
+        callee: &HirExpr,
+        args: &[HirExpr],
+        expr_ty: TypeId,
+    ) -> MirLowerResult<VReg> {
         if let HirExprKind::Global(name) = &callee.kind {
             if let Some((receiver_name, method_name)) = name.rsplit_once('.') {
                 if matches!(method_name, "push" | "append" | "len") {
@@ -1261,7 +1288,7 @@ impl<'a> MirLowerer<'a> {
                 )));
             }
             let call_target = CallTarget::from_name(&specialized_call_target);
-            self.with_func(|func, current_block| {
+            let dest = self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
                 block.instructions.push(MirInst::Call {
@@ -1270,7 +1297,11 @@ impl<'a> MirLowerer<'a> {
                     args: arg_regs,
                 });
                 dest
-            })
+            })?;
+            // Recorded only when the call went to `name` itself (or the
+            // `$dupN` definition of it that matches the arguments).
+            self.last_plain_call = (specialized_call_target == call_target_name).then(|| (name.clone(), dest));
+            Ok(dest)
         } else {
             // Indirect call through closure/function pointer
             // A tuple (incl. unit `()`) is never callable. Lowering it as an
