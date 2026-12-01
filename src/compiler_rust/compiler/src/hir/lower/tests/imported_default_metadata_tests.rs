@@ -284,7 +284,7 @@ fn named_call_errors_instead_of_nil_padding() {
     for (call, needle) in [
         ("mk(b: 2)", "omits required argument 1"),
         ("mk(1, zz: 2)", "unknown parameter `zz`"),
-        ("mk(1, a: 2)", "more than once"),
+        ("mk(a: 1, a: 2)", "more than once"),
         ("mk(1, b: 2)", "omits argument 3 whose default is not a call-site constant"),
     ] {
         let ast = Parser::new(&format!("{head}fn caller() -> i64:\n    {call}\n")).parse().unwrap();

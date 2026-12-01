@@ -252,3 +252,28 @@ Off-path RSS from the alt/latch modules is avoided once the seed `use lazy` fix
   desktop-shell unit: `doc/08_tracking/bug/desktop_shell_jit_lowering_blockers_2026-12-01.md`.
 - Open: an `extern fn` reached through a glob never wins over same-named Simple
   functions, in either lane (`extern_and_simple_fn_same_name_binding_2026-12-01.md`).
+
+## 2026-12-02 - seed HIR: named arguments on method calls bind by name
+`q.m(b: 2, a: 1)` used to run `m(a=2, b=1)` on the seed JIT. Only a directly
+named free function was re-bound (`bind_named_call_args`). The method paths
+(`lower_method_call_with_generics` in `expr/mod.rs` and
+`lower_static_method_call` in `expr/simd.rs`) passed arguments in source order
+and never filled omitted defaults for a named call.
+
+They now go through `bind_named_method_args`, using names from
+`Lowerer::method_param_names` (`Owner.method`, covering local and imported
+impl/class/struct/enum/trait methods). The owner is looked up as given, then bare
+(module path and generic arguments stripped). Another owner's row is adopted
+only when nothing is recorded for the receiver's owner, every `*.method` row
+agrees, and every slot is filled. Otherwise source order is kept only if it
+equals declared order for every candidate, and anything else is a lowering error
+(the JIT demotes; `native-build` fails).
+
+The binder is now two-pass (named first, then positional), so `f(2, a: 1)` is
+a=1, b=2, as in the interpreter.
+
+Still open: the JIT evaluates re-bound arguments in declared order, while the
+interpreter evaluates them in source order.
+
+Spec: `test/01_unit/compiler/driver/jit_named_method_args_spec.spl`. Bug:
+`doc/08_tracking/bug/jit_named_method_args_bound_by_position_2026-12-02.md`.
