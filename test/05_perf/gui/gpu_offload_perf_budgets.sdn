@@ -11,22 +11,46 @@
 # sha256 prefix and host load. Budget = 2.0 x the measured ratio, rounded up.
 # A missing row fails the spec closed; it is never a pass.
 #
+# 2026-12-01 HARNESS CORRECTION (not a perf change; the one case where rows go
+#   UP): the 2D and GUI specs timed the software lane doing less or more work
+#   than the GPU lanes (doc/10_metrics/ui/gpu_offload/cuda_2d_frame_split_2026-12-01.md).
+#   2D: software used checksum-free read_pixels(), GPU lanes
+#   read_pixels_with_source(); now every lane uses read_pixels_with_source(),
+#   as every product caller does. GUI: software was a one-shot engine per
+#   frame, GPU lanes a retained one; now every lane goes through
+#   GuiContentEngineCache.render_selected, as the compositor does (#13191).
+#   Web and IDE already made the same call on every lane: rows unchanged
+#   (re-run on the new seed, all within budget: web_*_jit 1229 / 2842 / 1036,
+#   ide_*_jit 406 / 2562 / 637).
+#   engine2d_* and gui_* rows re-measured: seed sha256 966cc231b23a79b8
+#   (53039776 B, vulkan,cuda), tree 6e99d96f116, GB10, load 4.5-6.6, 0 px and
+#   device_readback on every frame, old and new harness alternated under the
+#   JIT. Under the interpreter the correction moves nothing (old harness, one
+#   run: engine2d 60 / 51 / 12, gui 78 / 919 / 73).
+#
 # 2026-11-30 initial rows (lane work/gpu-w5-guiperf-20261130): three runs of
 #   `simple test --no-session-daemon <spec>` (interpreter-mode test runner;
 #   ratios differ under `simple run`, so measure with `test`), Rust seed
 #   sha256 8bbad247f3b46666 (63259176 B, --features vulkan,cuda), nvidia ICD,
 #   aarch64 Linux shared box, load ~6. Measured permille per run; none is
 #   > 2x its median, so no row is noisy.
-# GUI 152x84 settings form, retained engine (software median ~1.59 s/frame).
-gui_vulkan_permille: 162    # median 81; measured 81 / 81 / 80
+# GUI 152x84 settings form, retained engine (software median ~1.59 s/frame on
+# seed 8bbad247f3b46666; ~3.6 s on seed 966cc231b23a79b8, one-shot or retained,
+# see the interp bug note named at the 2D rows).
+gui_vulkan_permille: 162    # median 81; measured 81 / 81 / 80; 2026-12-01 corrected harness: 82 / 81 / 80
 # 2026-12-01 GUI cuda lanes (CUDA glass parity fixed; seed fde4833268c47bdf, 3 runs, 0 px).
 # cuda has no device glass kernel: the window glass is a CPU twin over a full
 # read_pixels, so it runs at about software speed (finding, not a target).
-gui_cuda_permille: 1830    # median 915; measured 939 / 910 / 915
-gui_cuda_vulkan_permille: 154    # median 77; measured 77 / 79 / 77
-# 2D 256x256 parity scene, draw + submit_batch + readback (software ~515 ms).
-engine2d_vulkan_permille: 138    # median 69; measured 69 / 69 / 68
-engine2d_cuda_permille: 106    # median 53; measured 53 / 53 / 52
+gui_cuda_permille: 1830    # median 915; measured 939 / 910 / 915; 2026-12-01 corrected harness: 953 / 954 / 952 (2x = 1906; row kept, it only goes down)
+gui_cuda_vulkan_permille: 152    # 2026-12-01 corrected harness: median 76; measured 76 / 77 / 76 (was 154)
+# 2D 256x256 parity scene, draw + submit_batch + read_pixels_with_source.
+# Software ~1.32 s per frame on seed 966cc231b23a79b8 (~1.26 s without the
+# readback checksum). The ~515 ms of the 2026-11-30 rows was seed
+# 8bbad247f3b46666: every interpreted lane is 2.1-2.4x slower in absolute
+# time now, ratios unchanged
+# (doc/08_tracking/bug/interp_gpu_perf_specs_2x_slower_absolute_2026-12-01.md).
+engine2d_vulkan_permille: 112    # 2026-12-01 corrected harness: median 56; measured 56 / 56 / 55 (was 138)
+engine2d_cuda_permille: 98    # 2026-12-01 corrected harness: median 49; measured 49 / 49 / 49 (was 106)
 # Web 320x200 page (software ~158 ms). Vulkan is SLOWER than software at this
 # size (finding, not a target): lower this row when the web Vulkan lane wins.
 web_vulkan_permille: 2712    # median 1356; measured 1356 / 1367 / 1337
@@ -40,22 +64,33 @@ web_cuda_permille: 1714    # median 857; measured 837 / 857 / 879
 #   handle-bound rt_vulkan_* from the runtime device (seed fde4833268c47bdf),
 #   so cuda_vulkan initialises under `simple test`. Measured 3 runs each, GB10,
 #   0 px vs software every frame.
-engine2d_cuda_vulkan_permille: 28    # median 14; measured 17 / 14 / 13
+engine2d_cuda_vulkan_permille: 22    # 2026-12-01 corrected harness: median 11; measured 11 / 12 / 11 (was 28)
 web_cuda_vulkan_permille: 1856    # median 928; measured 917 / 937 / 928
 #
 # JIT rows (`<lane>_jit_permille`), read when rt_is_jit_runtime() is true:
 #   `SIMPLE_JIT_SPEC_ENTRY=1 simple run <spec>`, three runs, same seed/tree/host.
 #   Under the JIT software is ~100x faster than interpreted, and these small
-#   scenes (2D 256x256, web 320x200) are dominated by submit + readback, so
-#   most GPU lanes are at or above 1000 (slower than software). That is a
-#   finding, not a target. No run exceeds 2x its median, so no row is noisy.
-gui_vulkan_jit_permille: 556    # median 278; measured 305 / 232 / 278
-# 2026-12-01 GUI cuda lanes (seed fde4833268c47bdf, 3 runs, 0 px).
-gui_cuda_jit_permille: 758    # median 379; measured 393 / 379 / 379
-gui_cuda_vulkan_jit_permille: 532    # median 266; measured 280 / 264 / 266
-engine2d_vulkan_jit_permille: 2940    # median 1470; measured 1407 / 1700 / 1470
-engine2d_cuda_jit_permille: 6168    # median 3084; measured 3217 / 3084 / 2733
-engine2d_cuda_vulkan_jit_permille: 2446    # median 1223; measured 1223 / 1563 / 917
+#   scenes (2D 256x256, web 320x200) are dominated by host work every lane
+#   pays (web: text command execution, see
+#   doc/10_metrics/ui/gpu_offload/web_jit_size_sweep_2026-12-01.md), so several
+#   GPU lanes are at or above 1000 (slower than software). That is a finding,
+#   not a target. No run exceeds 2x its median, so no row is noisy.
+# 2026-12-01 corrected harness, GUI: the retained software engine is 5.4-5.7 ms
+#   per frame (the one-shot one was 23-25 ms), so no GPU lane clearly beats
+#   software on this 152x84 form under the JIT any more (finding, not a
+#   target). Rows went UP for that reason only; the GPU lanes' own frame times
+#   did not change (vulkan 4.5-6.0 ms, cuda 7.7-7.9 ms, cuda_vulkan 4.9-8.3 ms).
+#   Old rows 556 / 758 / 532 fail the corrected spec (785-1054 / 1368-1469 /
+#   853-1542).
+gui_vulkan_jit_permille: 1942    # median 971; measured 971 / 1054 / 814 (4th run 785)
+gui_cuda_jit_permille: 2782    # median 1391; measured 1469 / 1368 / 1391 (4th run 1380)
+gui_cuda_vulkan_jit_permille: 2882    # median 1441; measured 1542 / 1151 / 1441 (4th run 853)
+# 2026-12-01 corrected harness, 2D: software is 2.8-3.0 ms per frame with the
+#   readback checksum (0.59-0.62 ms without). The old harness on the same seed
+#   measures 1102-1631 / 4919-5277 / 895-1165 and fails these rows.
+engine2d_vulkan_jit_permille: 636    # median 318; measured 318 / 365 / 299 (4th run 345; was 2940)
+engine2d_cuda_jit_permille: 2094    # median 1047; measured 1060 / 1008 / 1047 (4th run 1016; was 6168)
+engine2d_cuda_vulkan_jit_permille: 456    # median 228; measured 228 / 295 / 228 (4th run 224; was 2446)
 web_vulkan_jit_permille: 1956    # median 978; measured 1026 / 793 / 978
 web_cuda_jit_permille: 3720    # median 1860; measured 1860 / 1763 / 2574
 web_cuda_vulkan_jit_permille: 1798    # median 899; measured 1100 / 787 / 899

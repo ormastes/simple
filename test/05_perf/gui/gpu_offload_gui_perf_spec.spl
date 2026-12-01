@@ -4,8 +4,9 @@
 """GUI content per-frame perf: software vs GPU lanes, ratcheted.
 
 Renders one fixed GUI-session scene (a settings form) the way the hosted
-compositor does: software through the one-shot CPU producer, each GPU lane
-through `GuiContentEngineCache` (one retained engine per window). For every
+compositor does: every lane, software included, through
+`GuiContentEngineCache.render_selected` (one retained engine per window; the
+software oracle frame comes from the one-shot CPU producer). For every
 GPU lane the host can run it asserts
 
 - device provenance and pixel parity: `device_readback`, 0 px vs software,
@@ -61,15 +62,24 @@ describe "GUI content per-frame perf, software vs GPU lanes":
         val oracle = gui_session_content_frame_on_backend(
             s0, "1", "", 0, 0, W, H, 1, 1, [], "software")
         expect(oracle.frame.pixels.len()).to_equal((W * H).to_i64())
+        # Timed the way the compositor renders a CPU window since #13191:
+        # `render_selected` on one retained CPU engine, the same call the GPU
+        # lanes are timed through. The one-shot producer above re-creates
+        # the engine (and re-loads the GUI face) every frame.
+        var sw_cache = GuiContentEngineCache.empty()
+        var sw_warm = scene_session()
+        val sw_first = sw_cache.render_selected(sw_warm, "1", "", 0, 0, W, H, 1, 1, [], "software")
+        expect(gpu_perf_count_mismatches(sw_first.frame.pixels, oracle.frame.pixels)).to_equal(0)
         var sw_samples: [i64] = []
         var i: i64 = 0
         while i < STEADY_FRAMES:
             var s = scene_session()
             val t0 = gpu_perf_now_us()
-            val _f = gui_session_content_frame_on_backend(
-                s, "1", "", 0, 0, W, H, 1, 1, [], "software")
+            val _f = sw_cache.render_selected(s, "1", "", 0, 0, W, H, 1, 1, [], "software")
             sw_samples.push(gpu_perf_now_us() - t0)
             i = i + 1
+        expect(sw_cache.engines_created).to_equal(1)
+        sw_cache.release_all()
         val sw_us = gpu_perf_median(sw_samples)
         for lane in ["vulkan", "cuda", "cuda_vulkan"]:
             if not backend_probe_initialized(Engine2D.probe_backend_viable(lane)):
