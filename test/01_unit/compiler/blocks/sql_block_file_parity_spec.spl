@@ -1,0 +1,61 @@
+# Purpose: M3 parity - inline sql{} blocks and external .sql files share one query profile.
+use std.spec.*
+use compiler.blocks.sql_query_profile.{sql_query_profile, sql_query_profile_file}
+use compiler.blocks.builtin_blocks_data.{SqlBlockDef}
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.blocks.context.{BlockContext}
+use compiler.common.diagnostics.span.{Span}
+use compiler.blocks.value.{SqlKind}
+
+fn same_result(text_in: text) -> bool:
+    val b = sql_query_profile(text_in, "block", "")
+    val f = sql_query_profile(text_in, "file", "q.sql")
+    b.normalized == f.normalized and b.diagnostics == f.diagnostics and b.query.raw == f.query.raw and b.query.params.len() == f.query.params.len()
+
+describe "SQL block/file parity":
+    it "positive: plain select normalizes identically":
+        val r = sql_query_profile("SELECT a,  b\n FROM t WHERE a = 1;", "block", "")
+        expect(r.diagnostics.len()).to_equal(0)
+        expect(r.normalized).to_equal("SELECT a, b FROM t WHERE a = 1")
+        expect(r.query.kind == SqlKind.Select).to_equal(true)
+        expect(same_result("SELECT a,  b\n FROM t WHERE a = 1;")).to_equal(true)
+
+    it "positive: closing brace inside a quoted string is data":
+        val src = "SELECT '}' FROM t"
+        val r = sql_query_profile(src, "file", "q.sql")
+        expect(r.diagnostics.len()).to_equal(0)
+        expect(r.normalized).to_equal("SELECT '}' FROM t")
+        expect(same_result(src)).to_equal(true)
+
+    it "positive: line comment is stripped, quoted dashes are kept":
+        val src = "SELECT a -- trailing note\nFROM t WHERE b = '--x'"
+        val r = sql_query_profile(src, "block", "")
+        expect(r.diagnostics.len()).to_equal(0)
+        expect(r.normalized).to_equal("SELECT a FROM t WHERE b = '--x'")
+        expect(same_result(src)).to_equal(true)
+
+    it "positive: placeholders are recorded and accepted":
+        val r = sql_query_profile("SELECT a FROM t WHERE id = $1 AND n = :name", "block", "")
+        expect(r.diagnostics.len()).to_equal(0)
+        expect(r.query.params.len()).to_equal(2)
+
+    it "negative: malformed SQL gives equal diagnostics for block and file":
+        val src = "SELECT FROM WHERE"
+        val b = sql_query_profile(src, "block", "")
+        expect(b.diagnostics.len()).to_be_greater_than(0)
+        expect(same_result(src)).to_equal(true)
+
+    it "negative: unterminated quote gives equal diagnostics for block and file":
+        val src = "SELECT 'abc FROM t"
+        val b = sql_query_profile(src, "block", "")
+        expect(b.diagnostics[0]).to_equal("unterminated string literal")
+        expect(same_result(src)).to_equal(true)
+
+    it "inline block definition rejects what the profile rejects":
+        val def = SqlBlockDef.new()
+        expect(def.parse_payload("SELECT 'abc FROM t", BlockContext(source: "x", block_kind: "sql", span: Span.empty(), payload_span: Span.empty())).is_err()).to_equal(true)
+
+    it "external entry reports a missing file":
+        val r = sql_query_profile_file("no_such_dir/missing.sql")
+        expect(r.origin_kind).to_equal("file")
+        expect(r.diagnostics.len()).to_equal(1)
