@@ -246,6 +246,11 @@ fn _engine2d_request_key(requested_backend: text) -> text:
 
 fn _resolve_backend_plan(requested_backend: text, w: i32, h: i32) -> (text, text):
     val engine_key = _engine2d_request_key(requested_backend)
+    if engine_key == "directx":
+        val probe = Engine2D.probe_backend(w, h, "directx")
+        if probe.status != BackendStatus.Initialized or not probe.is_hardware():
+            val reason = if probe.reason != "": probe.reason else: "directx backend resolved to non-hardware (" + probe.selected_name + ")"
+            return ("software", reason)
     simple_web_engine2d_resolved_backend_name_with_reason(w, h, engine_key)
 
 fn _count_non_bg(pixels: [u32]) -> i64:
@@ -377,14 +382,24 @@ fn _build_web_showcase_html(state: ShowcaseState, w: i32, h: i32, requested: tex
 
 fn _render_web_showcase(state: ShowcaseState, w: i32, h: i32, requested: text, prev_prov: ShowcaseProvenance) -> ([u32], ShowcaseProvenance):
     val (resolved_hint, probe_reason) = _resolve_backend_plan(requested, w, h)
+    val display_resolved = if prev_prov.resolved_backend != "" and prev_prov.resolved_backend != "pending": prev_prov.resolved_backend else: resolved_hint
     val t0 = time_now_unix_micros()
-    val html = _build_web_showcase_html(state, w, h, requested, resolved_hint, prev_prov)
+    val html = _build_web_showcase_html(state, w, h, requested, display_resolved, prev_prov)
     val ms_res = web_multi_script_run_and_render_html(html, 16, 16, [])
     val rb_res = simple_web_layout_render_html_readback_engine2d_result(ms_res.render_html, w, h, resolved_hint)
     val t1 = time_now_unix_micros()
     val elapsed_ms = (t1 - t0) / 1000
     val px = rb_res.readback.pixels
     val actual_resolved = if rb_res.resolved_backend != "": rb_res.resolved_backend else: resolved_hint
+    val gpu_fallback = (resolved_hint == "metal" or resolved_hint == "vulkan") and (actual_resolved != resolved_hint or rb_res.readback.source.starts_with("cpu_") or rb_res.readback.source == "software")
+    val actual_fallback_reason = if probe_reason != "":
+        probe_reason
+    elif rb_res.render_degraded:
+        "web render degraded (resolved=" + actual_resolved + ", readback=" + rb_res.readback.source + ")"
+    elif gpu_fallback:
+        "post-probe fallback from " + resolved_hint + " to " + actual_resolved + " (" + rb_res.readback.source + ")"
+    else:
+        ""
     val non_bg = _count_non_bg(px)
     val ok = ms_res.ok and px.len() == (w * h).to_i64() and non_bg > 0
     val prov = ShowcaseProvenance(
@@ -395,7 +410,7 @@ fn _render_web_showcase(state: ShowcaseState, w: i32, h: i32, requested: text, p
         device_identity: rb_res.readback.device_identity,
         render_ms: elapsed_ms,
         checksum: rb_res.readback.checksum,
-        fallback_reason: probe_reason,
+        fallback_reason: actual_fallback_reason,
         pixel_count: px.len().to_i64(),
         non_bg_pixels: non_bg,
         scripts_executed: ms_res.scripts_executed,
@@ -446,6 +461,7 @@ fn _render_gui_showcase_once(state: ShowcaseState, session: EditSession, w: i32,
     val (ks_title, ks_theme, ks_roots) = _load_kitchen_sink_summary()
     val t0 = time_now_unix_micros()
     var eng = Engine2D.create_with_backend_fast(w, h, resolved_hint)
+    val actual_backend = actual_resolved_name(eng.backend_name(), resolved_hint)
 
     val is_light = (state.theme_idx % 3) == 2
     val is_obs = (state.theme_idx % 3) == 1
@@ -471,11 +487,11 @@ fn _render_gui_showcase_once(state: ShowcaseState, session: EditSession, w: i32,
     eng.draw_rect_filled(0, 0, w, 34, surface)
     eng.draw_line(0, 34, w, 34, border, 1)
     eng.draw_text(14, 10, "File   Edit   View   Backend", fg, 10)
-    val badge_col = if resolved_hint == "metal": green elif resolved_hint == requested or requested == "pure_simple" or requested == "auto": accent else: amber
+    val badge_col = if actual_backend == "metal": green elif actual_backend == requested or requested == "pure_simple" or requested == "auto": accent else: amber
     val badge_w: i32 = 390
     val badge_x: i32 = w - badge_w - 12
     eng.draw_rounded_rect(badge_x, 5, badge_w, 24, 6, badge_col)
-    val badge_str = "req=" + requested + " res=" + resolved_hint + " src=" + prev_prov.readback_source + " dev=" + prev_prov.device_identity.to_text() + " " + prev_prov.render_ms.to_text() + "ms"
+    val badge_str = "req=" + requested + " res=" + actual_backend + " src=" + prev_prov.readback_source + " dev=" + prev_prov.device_identity.to_text() + " " + prev_prov.render_ms.to_text() + "ms"
     eng.draw_text(badge_x + 10, 11, _fit_str(badge_str, 60), white, 9)
 
     # 3. Tabs Strip (y=38..68)
@@ -657,25 +673,32 @@ fn _render_gui_showcase_once(state: ShowcaseState, session: EditSession, w: i32,
     eng.draw_rect_filled(0, stat_y, w, status_h, accent_dark)
     val left_stat = "ALL WIDGETS | Simple IDE + Kitchen Sink | cksum=" + prev_prov.checksum.to_text()
     eng.draw_text(14, stat_y + 7, left_stat, white, 9)
-    eng.draw_text(w - 220, stat_y + 7, "backend=" + resolved_hint + " src=" + prev_prov.readback_source, white, 9)
+    eng.draw_text(w - 220, stat_y + 7, "backend=" + actual_backend + " src=" + prev_prov.readback_source, white, 9)
 
     eng.present()
     val rb = eng.read_pixels_with_source()
-    val actual_backend = eng.backend_name()
+    val post_backend = actual_resolved_name(eng.backend_name(), actual_backend)
     eng.shutdown()
     val t1 = time_now_unix_micros()
     val elapsed_ms = (t1 - t0) / 1000
+    val gpu_fallback = (resolved_hint == "metal" or resolved_hint == "vulkan") and (post_backend != resolved_hint or rb.source.starts_with("cpu_") or rb.source == "software")
+    val actual_fallback_reason = if probe_reason != "":
+        probe_reason
+    elif gpu_fallback:
+        "post-probe fallback from " + resolved_hint + " to " + post_backend + " (" + rb.source + ")"
+    else:
+        ""
     val non_bg = _count_non_bg(rb.pixels)
     val ok = rb.pixels.len() == (w * h).to_i64() and non_bg > 0
     val prov = ShowcaseProvenance(
         lane: "gui",
         requested_backend: requested,
-        resolved_backend: actual_resolved_name(actual_backend, resolved_hint),
+        resolved_backend: post_backend,
         readback_source: rb.source,
         device_identity: rb.device_identity,
         render_ms: elapsed_ms,
         checksum: rb.checksum,
-        fallback_reason: probe_reason,
+        fallback_reason: actual_fallback_reason,
         pixel_count: rb.pixels.len().to_i64(),
         non_bg_pixels: non_bg,
         scripts_executed: 0,
@@ -716,16 +739,18 @@ fn _render_combined_window_frame(state: ShowcaseState, session: EditSession, w: 
 
     val (resolved_hint, probe_reason) = _resolve_backend_plan(requested, w, header_h)
     var hdr_eng = Engine2D.create_with_backend_fast(w, header_h, resolved_hint)
+    val hdr_actual = actual_resolved_name(hdr_eng.backend_name(), resolved_hint)
     hdr_eng.clear(rgb(14, 20, 36))
     hdr_eng.draw_rect_filled(0, 0, w, header_h, rgb(16, 24, 42))
     hdr_eng.draw_line(0, header_h - 1, w, header_h - 1, rgb(56, 78, 120), 1)
     hdr_eng.draw_text(14, 12, "CARBON METAL SHOWCASE", rgb(236, 242, 255), 10)
 
     val tabs = ["Combined", "Web Browser", "Simple GUI"]
+    val tab_keys = ["combined", "web", "gui"]
     var ti: i64 = 0
     while ti < 3:
         val tx: i32 = 210 + (ti as i32) * 116
-        val active = tabs[ti].lower().starts_with(state.active_view)
+        val active = tab_keys[ti] == state.active_view
         if active:
             hdr_eng.draw_rounded_rect(tx, 6, 108, 26, 6, rgb(37, 99, 235))
         else:
@@ -733,7 +758,7 @@ fn _render_combined_window_frame(state: ShowcaseState, session: EditSession, w: 
         hdr_eng.draw_text(tx + 12, 13, tabs[ti], rgb(255, 255, 255), 9)
         ti = ti + 1
 
-    val hdr_badge = "req=" + requested + " res=" + resolved_hint + " web=" + state.last_web_prov.readback_source + " gui=" + state.last_gui_prov.readback_source
+    val hdr_badge = "req=" + requested + " res=" + hdr_actual + " web=" + state.last_web_prov.readback_source + " gui=" + state.last_gui_prov.readback_source
     hdr_eng.draw_text(w - 430, 13, _fit_str(hdr_badge, 68), rgb(110, 231, 183), 9)
     hdr_eng.present()
     val hdr_rb = hdr_eng.read_pixels_with_source()
@@ -835,11 +860,12 @@ fn _run_headless_capture(cfg: ShowcaseConfig) -> i64:
 
 impl ShowcaseState:
     me apply_text(txt: text) -> bool:
-        if txt == "":
+        if txt == "" or txt == "\r" or txt == "\n" or txt == "\t" or txt == "\x08" or txt == "\x7f":
             return false
         val next_txt = self.typed_input + txt
         self.typed_input = if next_txt.len() > 28: next_txt[next_txt.len() - 28:] else: next_txt
-        self.clicks = self.clicks + 1
+        if txt != " ":
+            self.clicks = self.clicks + 1
         true
 
     me apply_click(mode: text, mx: i64, my: i64) -> bool:
@@ -945,7 +971,7 @@ fn _run_interactive_window(cfg: ShowcaseConfig) -> i64:
     while running:
         if dirty:
             var frame_px: [u32] = []
-            if state.active_view == "combined":
+            if cfg.mode == "combined":
                 val res = _render_combined_window_frame(state, session, w, h, cfg.requested_backend)
                 frame_px = res.0
                 state.last_web_prov = res.1
@@ -994,11 +1020,15 @@ fn _run_interactive_window(cfg: ShowcaseConfig) -> i64:
                     if state.apply_text(line[5:]):
                         dirty = true
                 elif line.starts_with("click "):
-                    val parts = line[6:].trim().split(" ")
-                    if parts.len() >= 2:
-                        val cx = parts[0].trim().to_i64() ?? 0
-                        val cy = parts[1].trim().to_i64() ?? 0
-                        if state.apply_click(state.active_view, cx, cy):
+                    var clean_parts: [text] = []
+                    for part in line[6:].trim().split(" "):
+                        val p = part.trim()
+                        if p != "":
+                            clean_parts.push(p)
+                    if clean_parts.len() >= 2:
+                        val cx = clean_parts[0].to_i64() ?? 0
+                        val cy = clean_parts[1].to_i64() ?? 0
+                        if state.apply_click(cfg.mode, cx, cy):
                             dirty = true
                 elif line.starts_with("capture "):
                     val cap_path = line[8:].trim()
@@ -1030,8 +1060,8 @@ fn _run_interactive_window(cfg: ShowcaseConfig) -> i64:
             if evx != 0 or evy != 0:
                 state.cur_mx = evx
                 state.cur_my = evy
-            if ev.pressed:
-                if state.apply_click(state.active_view, state.cur_mx, state.cur_my):
+            if ev.pressed and ev.btn == 0:
+                if state.apply_click(cfg.mode, state.cur_mx, state.cur_my):
                     dirty = true
             else:
                 state.dragging = false
@@ -1050,10 +1080,12 @@ fn _run_interactive_window(cfg: ShowcaseConfig) -> i64:
                     state.typed_input = state.typed_input[0:state.typed_input.len() - 1]
                     dirty = true
         elif ev.kind == GUI_EVT_MOUSE_WHEEL:
-            state.scroll_y = state.scroll_y - _f64_to_i64(ev.y)
-            if state.scroll_y < 0:
-                state.scroll_y = 0
-            dirty = true
+            val dy = _f64_to_i64(ev.y)
+            if dy != 0:
+                val next_scroll = if state.scroll_y - dy < 0: 0 else: state.scroll_y - dy
+                if next_scroll != state.scroll_y:
+                    state.scroll_y = next_scroll
+                    dirty = true
         elif ev.kind == GUI_EVT_NONE:
             thread_sleep(16)
 
