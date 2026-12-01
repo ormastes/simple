@@ -1708,20 +1708,6 @@ fn evaluate_identifier_user_call(
     // twice. Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
     let mut pre_evaluated: Option<PreArgs> = None;
 
-    // `Box__make(..)` where several modules declare `class Box`: the `Box` the
-    // calling module sees owns the static, whichever registration kept the bare name.
-    if name.contains("__") {
-        if let Some(def) = scoped_static_function(name, functions) {
-            let callee = Value::Function {
-                name: name.clone(),
-                def,
-                captured_env: Env::shared_empty(),
-            };
-            if let Some(result) = call_value_as_callable_once(callee, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
-                return Ok(result);
-            }
-        }
-    }
     let overloads = FUNCTION_OVERLOADS.with(|cell| cell.borrow().get(name).cloned());
     if let Some(overloads) = overloads {
         if overloads.len() > 1 {
@@ -2007,6 +1993,20 @@ fn evaluate_identifier_user_call(
     if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
         refuse_reevaluation(name, "lazy-import retry", &pre_evaluated)?;
         return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
+    }
+
+    // `Box__make(..)` where several modules declare `class Box`: no bare
+    // registration answered, so follow the `Box` the calling module sees.
+    if let Some(def) = scoped_static_function(name, functions) {
+        refuse_reevaluation(name, "owner-scoped static method", &pre_evaluated)?;
+        let callee = Value::Function {
+            name: name.clone(),
+            def,
+            captured_env: Env::shared_empty(),
+        };
+        if let Some(result) = call_value_as_callable_once(callee, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
+            return Ok(result);
+        }
     }
 
     // `Box__make(..)` with no registration and no `Box` in scope while several
