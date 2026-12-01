@@ -31,6 +31,82 @@ The cost does not grow with the length of the array or text inside the struct
 (131,072 elements: 432 to 536 ns), so the payload is not copied per call.
 What the time is spent on has not been profiled.
 
+## Reproduction
+
+The `at64` and `at16` rows come from this program (`simple run file.spl`; it
+prints six lines, sizes 1,024 / 16,384 / 131,072 up and then down; the ranges
+in the table are the minimum and maximum of the six `index ns/op` values):
+
+```simple
+extern fn rt_time_now_unix_micros() -> i64
+
+struct U16Box:
+    u: [u16]
+    n: i64
+
+struct I64Box:
+    u: [i64]
+    n: i64
+
+fn at16(b: U16Box, i: i64) -> i64:
+    b.u[i] as i64
+
+fn at64(b: I64Box, i: i64) -> i64:
+    b.u[i]
+
+fn bench(n: i64):
+    var a16: [u16] = []
+    var a64: [i64] = []
+    var i = 0
+    while i < n:
+        a16.push((0xD800 + (i % 1024)) as u16)
+        a64.push(0xD800 + (i % 1024))
+        i = i + 1
+    val b16 = U16Box(u: a16, n: n)
+    val b64 = I64Box(u: a64, n: n)
+    val reps = 100000
+    var s16 = 0
+    var s64 = 0
+    var j = 0
+    val t0 = rt_time_now_unix_micros()
+    while j < reps:
+        s16 = s16 + at16(b16, (j * 7919 + 13) % n)
+        j = j + 1
+    val t1 = rt_time_now_unix_micros()
+    j = 0
+    while j < reps:
+        s64 = s64 + at64(b64, (j * 7919 + 13) % n)
+        j = j + 1
+    val t2 = rt_time_now_unix_micros()
+    j = 0
+    var c16: [u16] = []
+    while j < 10:
+        c16 = a16 + a16
+        j = j + 1
+    val t3 = rt_time_now_unix_micros()
+    j = 0
+    var c64: [i64] = []
+    while j < 10:
+        c64 = a64 + a64
+        j = j + 1
+    val t4 = rt_time_now_unix_micros()
+    print "n={n} index ns/op u16={(t1 - t0) * 1000 / reps} i64={(t2 - t1) * 1000 / reps} concat us/op u16={(t3 - t2) / 10} i64={(t4 - t3) / 10} chk={s16 == s64} {c16.len()} {c64.len()}"
+
+fn main():
+    bench(1024)
+    bench(16384)
+    bench(131072)
+    bench(131072)
+    bench(16384)
+    bench(1024)
+```
+
+The `js_string_unit_at` and `char_code_at` rows are the `unit_at` column of the
+performance table in PR #13385 (1,000 reads at index `(j * 7919 + 13) % n` of
+a string built by doubling `"a"` to 1,024, 16,384 and 131,072 characters, four
+runs in alternating order). Check stderr for `falling back to interpreter`: a
+fallback run is about 100 times slower and is not this measurement.
+
 ## Not known
 
 - Whether the self-hosted compiler has the same cost.
