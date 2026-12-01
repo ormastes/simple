@@ -438,3 +438,111 @@ The median paired HIR tail reduction was 48.62%. The cold whole-build median pai
 The Windows native acceptance run reached the revised single-file route before the automatic MIR worker admission failed. The coordinator had 1,990,648 KiB available for the worker against a 9,000,000 KiB estimate. The [single-file MIR follow-up](https://github.com/ormastes/simple/actions/runs/46609115796) skips that automatic admission for a known one-file closure and retains explicit sharding and memory admission behavior. Linux and Windows verification are pending on that commit.
 
 The [RISC-V repair job](https://github.com/ormastes/simple/actions/runs/46604297222) passed its cross-build emulator sanity check and emitted a verified RV64 image with SHA-256 `e73666bd90a6b3b2ceef03b191c1a5a60cc3cfdea675061c834e37e97d512c58`. The same image started under local QEMU with the RISC-V C++ runtime supplied in a scratch library directory. Full target test execution remains separate.
+
+## Edited source and native platform checks
+
+The Linux x64 compiler from 37faaaf3d51be124eb229693a4ce08d07df2935e
+(provisional rung 1, SHA-256 8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d)
+warmed its dependencies, built a tracked Hello, and rebuilt it after a same-size
+edit with its mtime preserved. Default MIR settings selected zero shard workers for
+the known single-file closure. The edited target compiled one module and linked.
+The executable printed the edited text. Both x64 ladder jobs passed from this
+revision. The local Windows acceptance and standalone SPipe evidence remain open.
+[Phase ladder](https://github.com/ormastes/simple/actions/runs/46609115796)
+
+The single-read SCV candidate 3fdfa473de2ee72c7b3427a789f5b37c5dc780fd
+passed a separate Linux x64 same-size, preserved-mtime edit diagnostic using
+the compiler digest from the pilot and fixture 6b43e3ed2b27e8411db83ba459aadaf0bd28468d.
+With MIR sharding explicitly disabled for this diagnostic, the edited target
+compiled, linked, and printed the changed text. Worker PID 1023 emitted one
+ordered pair of direct stderr decode markers at rows 5,000 and 10,000 of 10,055
+between final HIR module completion and the stage-completion marker. It emitted
+one earlier decode before the module completed. Process-local syscall order gives
+the count. The trace had an absolute clock discontinuity and supplies no timing
+comparison. The previously reported three paired observations remain a pilot.
+[Candidate build](https://github.com/ormastes/simple/actions/runs/46600202329)
+
+The FreeBSD x64 VM built and ran Hello from repair revision
+1f09ae35baa183a400e7f4a2af625aae5861a0a1. Its provisional rung-1
+image was verified against the retained attempt and published asset. SHA-256
+0cea7f15b1e5ed253659d29ebf5627bc9f23979b2e5be20b24756d9b3fa6f59a identifies
+the image. [FreeBSD ladder job](https://github.com/ormastes/simple/actions/runs/46604297222/job/142493049136)
+
+## Paired pilot on read-only tracked input
+
+Three WSL2 Linux x64 pairs shared the verified checkout
+6b43e3ed2b27e8411db83ba459aadaf0bd28468d. The harness compared all 10,975 tracked
+files and modes with their Git blobs. The source and Git metadata mount was
+read-only. A separate writable mount held Simple state under the untracked
+build directory. Both output directories and dependency caches were outside
+that source mount. The shared checkout preparation took 3.263242 s, including
+copying, verification and mount setup. The table reports build-only time.
+Separate capture-inclusive runs are pending.
+
+Simple was provisional rung 1 from 37faaaf3d51be124eb229693a4ce08d07df2935e,
+SHA-256 8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d,
+with Cranelift, the default prod profile, core-c-bootstrap and two requested
+threads. Go was 1.27.4, SHA-256
+de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050, with
+GOMAXPROCS=2, module mode and cgo disabled, and VCS stamping disabled for the
+timed builds. The two producers warmed their dependencies with a different
+seed. Simple preserved the digests of all 54 cached runtime objects, and its
+three targets compiled and linked. Each Go target produced a new executable
+and main-package cache action. A separate tool-execution diagnostic on the
+same frozen fixture captured one Go compile and one link for the cold target,
+and zero of each for the exact repeat. All timed executables ran successfully.
+
+| Pair | Order | Simple wall s | Simple peak RSS KiB | Go wall s | Go peak RSS KiB |
+|---|---|---:|---:|---:|---:|
+| hello1 | Simple, Go | 5.328326 | 160448 | 0.310629 | 59796 |
+| hello2 | Go, Simple | 5.358002 | 160328 | 0.335168 | 59088 |
+| hello3 | Simple, Go | 5.295669 | 160412 | 0.301640 | 59760 |
+| Median | | 5.328326 | | 0.310629 | |
+
+The last two pairs resumed with the same fixture and role caches after the
+receipt collector was corrected. Separate timing and action diagnostics were
+retained. This is a pilot on the shared prepared checkout.
+
+## Additional platform blockers
+
+On Windows x64 the exact routing candidate built and ran the tracked target,
+and the exact repeat restored its executable with the worker skipped. A
+same-size edit with preserved mtime then restored the previous executable.
+The ordinary Git index returned an empty status for the edit. A private index
+reconstructed from staged paths detected it without modifying the original
+index. That whole-scope diagnostic took about 3.3 s for 10,970 paths.
+The routing PR requires an ordinary Windows preserved-mtime regression pass.
+[Routing review](https://github.com/ormastes/simple/pull/13282#pullrequestreview-6128977076)
+
+On the verified RV64 compiler from aac8b4ecb536de0df50002670cf95e55df247de1,
+an ordinary SMF compile produced architecture tag 4 and x86-64 code beginning
+with bytes 50 48 8d 3d. In a separate diagnostic an explicit RV64 target
+produced tag 4 and RV64 code beginning with bytes 41 11 06 e4. The default
+Cranelift target mapping follow-up requires a new artifact and an ordinary
+SMF test without a target override.
+[RV64 follow-up](https://github.com/ormastes/simple/actions/runs/46625071404)
+
+## Release platform verification checklist
+
+Keep each platform's results separate. These checks concern the exact integrated
+compiler, using an immutable admitted generation for each invocation. Carry
+prior qualification forward as evidence about its recorded producer.
+
+| Platform | Recorded evidence | Outstanding check |
+|---|---|---|
+| Linux x86-64 | Tracked cold compile and link, verified output, and same-size edit; paired SCV results above. A diagnostic native classifier exercised six files, including ELF, valid PE, truncated PE, MZ without a PE header, wrong signature, and a missing file. | On the combined compiler, confirm cold compile and link, exact artifact restore, and changed output after a preserved-timestamp edit. Run native_build_worker_host_runnable_spec.spl and compile_snapshot_revision_reuse_acquire_spec.spl. |
+| Windows x86-64 | Exact PR #13387 compiler built and ran Hello. A retained-cache edit changed the executable and its output with equal source size, preserved modification time, and empty Git status. The preceding unchanged repeat built successfully without restoring the final artifact. | With #13282 and #13387 integrated, establish an exact artifact restore before editing and repeat the preserved-timestamp check on NTFS. Run inventory_content_refresh_spec.spl and native_build_worker_host_runnable_spec.spl. |
+| Linux RISC-V 64 | QEMU exercised the compiler. An explicit Cranelift target produced RISC-V instructions under the RISC-V SMF tag. The preceding default emitted x86-64 bytes despite carrying that tag. | On #13413, unset the target override, check the tag and actual emitted instruction bytes, reject invalid source, then link and execute the native result. |
+| macOS ARM64 and Intel | Both hosted native Hello jobs produced the expected output and matching architectures in [run 46612752941](https://github.com/ormastes/simple/actions/runs/46612752941). | Repeat the native Hello checks and item4_macos_native_spec.spl on the combined compiler for both architectures. |
+| FreeBSD x86-64 | Native VM Hello passed in [run 46604297222](https://github.com/ormastes/simple/actions/runs/46604297222). | Run the canonical check-freebsd-bootstrap-qemu.shs smoke and full modes and item4_freebsd_native_spec.spl on the combined compiler. |
+| FreeBSD RISC-V 64 | Local canonical preflight reached the pinned toolchain checks after validating the host tools. The pinned nightly lacks rust-src, and the expected admitted 14.4 VM image is absent. | Provide the pinned rust-src component and admitted image, then run check-freebsd-riscv64-bootstrap-qemu.shs with --preflight, --smoke, --phase0, and --phase1. |
+
+### Linux receipt I/O diagnostic
+
+The traced Linux x86-64 invocation of the #13360 profiling compiler read the
+same 62,993,728-byte executable twice. The worker format probe ran before
+source admission, and receipt preparation hashed the compiler again. Receipt
+preparation opened 839 runtime-source paths and read 13,001,050 bytes across
+757 paths. These are diagnostic counts for the traced run. The format-probe
+candidate in #13408 needs a matched latency comparison; runtime content and
+membership validation still require their existing correctness checks.

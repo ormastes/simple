@@ -178,6 +178,9 @@ impl PlatformLinkConfig {
             // symbols stay unresolved at final link time.
             "Metal",
             "CoreGraphics",
+            // winit references CoreVideo display links and Carbon keyboard input.
+            "CoreVideo",
+            "Carbon",
         ]
     }
 
