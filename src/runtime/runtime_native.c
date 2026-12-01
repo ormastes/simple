@@ -14362,6 +14362,12 @@ int64_t rt_utf8_count_codepoints(int64_t bytes_value) {
  * uses for every other boolean-returning rt_* export. A refused decode is
  * `false`, matching the Rust `else` arm. */
 int8_t rt_utf8_validate(int64_t bytes_value) {
+    RtCoreArray* array = rt_core_as_array(bytes_value);
+    if (array && (array->flags & RT_CORE_ARRAY_FLAG_BYTES)) {
+        int64_t len = array->len;
+        const uint8_t* bytes = (const uint8_t*)array->data;
+        return len >= 0 && (len == 0 || bytes) && splc_utf8_valid_up_to(bytes, len) == len;
+    }
     uint8_t* buf = NULL;
     int64_t len = splc_utf8_array_to_bytes(bytes_value, &buf);
     if (len < 0) return 0;
