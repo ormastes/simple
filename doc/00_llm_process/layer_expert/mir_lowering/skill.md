@@ -960,3 +960,27 @@ ordinary binary `+` (`__add__`). Any new "is this mutating" list that names
 `merge` must also name `__plus_merge__`. Pattern E (drop `x = x.merge(..)`)
 was removed: it discarded value-returning `merge` results. Bug:
 `doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md`.
+
+## 2026-12-01 — JIT array release S2: borrowing callees and exit edges
+
+- `array_move.rs` `BorrowSummary` (built once per module in `lower_module`,
+  JIT lane only): free functions whose scalar-array parameters are only
+  borrowed. A local passed to such a parameter stays releasable. Every
+  co-compiled definition of the name must qualify; a direct call can bind to
+  any of them.
+- `ArrayMoveSites.exit_release_locals`: `return` / `break` / `continue` free
+  the proven locals declared before them, keyed by the statement's ADDRESS in
+  the analysed body. Lowering must see the same `&HirStmt` the analysis saw;
+  a cloned statement finds no entry and leaks on that edge (never a wrong
+  free).
+- Trap: each `[T]` annotation registers its own `TypeId`, so comparing an
+  argument's array type with a parameter's by `TypeId` never matches. Compare
+  the element type.
+- Trap: an imported function carries the attribute
+  `__simple_flatten_module_owner__=<path>`; "has no attributes" excludes every
+  imported function.
+- Trap: `hir::lower` (strict, used by the Rust unit tests) rejects a callee
+  that writes its parameter (`x[0] = 9`, W1006); `simple run` only warns.
+- Specs: `jit_block_array_release_s2_spec.spl`, `array_release_tests.rs`.
+  Design: `doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md`
+  section 5a.
