@@ -151,7 +151,8 @@ the bare-`T` body that the interpreter would not pick.
 
 Still open:
 - The static-method note above (class-level type parameters on a
-  `Class__m` bare-name probe) is unchanged.
+  `Class__m` bare-name probe): FIXED on the interpreter lane, see "Static
+  method follow-up" below.
 - Pre-existing, also on the pre-fix seeds: an Any-typed argument relayed
   through an untyped parameter (`fn relay(v): kind(v)` called with an
   `Other`) gives JIT=1 against interpreter=2. The MIR exact match pairs the
@@ -233,3 +234,119 @@ rebuilt; the first build is kept as `-genscore-v1`.
   - argfast: 36.0, 34.8, 41.7 s
   - genscore: 35.3, 34.8, 41.1 s
   - parity, RSS 1295 MB on both
+
+## Static method follow-up (2026-12-01, branch work/seed-static-class-generic-20261201)
+
+Symptom (interpreter lane, seed `simple-local-20261201-genscore.exe`):
+
+```
+class Box<T>:
+    v: T
+    static fn make(v: T) -> i64:
+        1
+    static fn make(t: Thing) -> i64:
+        2
+Box__make(Other(k: 1))   # E1003: argument of class `Other` selects none of the overloads
+```
+
+- `struct Pair<T>` with `static fn of(v: T)` / `of(t: Thing)` fails the same
+  way.
+- `Box__opt(Some(1))` with `opt(v: Option<T>)` beside `opt(o: Other)` ran the
+  `Other` body (6).
+- The dot form `Box.make(..)` was not affected. Its first stage still scores
+  with the method's own params only, but the later
+  `exec_static_method_candidates` stage (`objects.rs`) already includes the
+  class's params (`constructor_scope_type_params`).
+
+Root cause: every static-method registration (`interpreter_eval.rs`,
+`node_exec.rs`, `block_execution.rs`, `evaluation_helpers.rs`) stores a clone
+of the method under `Class__m`. The clone's `generic_params` holds only the
+method's own parameters. When the Priority-4 overload probe in
+`evaluate_call` scores that name, `type_mentions_param(ty,
+&func.generic_params)` does not see `T`:
+- `value_matches_type` compares `T` as a class name, so the generic
+  candidate never scores;
+- `provable_class_rejection` counts the `T` position as a provable mismatch
+  and reports E1003.
+
+Fix (`src/compiler_rust/compiler/src/interpreter_call/mod.rs`):
+- `mangled_static_owner_class(name, classes)` resolves the class through the
+  `classes` table that is already at the call site and that the registration
+  wrote. A struct is in that table too (`struct_def_to_class_def`). Every
+  `__` position is tried, because an owner-mangled class name contains `__`
+  itself. A prefix counts only when it names a generic class that declares a
+  static `m`. It runs once per Priority-4 call, inside the
+  `overloads.len() > 1` branch.
+- `ScopeParams { own, class }` (two borrowed slices, no allocation) replaces
+  `&func.generic_params` in `overload_score_in_scope`,
+  `generic_position_score` and `provable_class_rejection`.
+- The class's params apply PER CANDIDATE, and only when the candidate is one
+  of that class's own methods (same name and declaration span,
+  `static_method_class_params`). `FUNCTION_OVERLOADS` is keyed process-wide,
+  so another module's non-generic `Box__make` is meant to keep its
+  concrete check. This is design intent and is not probed: two modules
+  that both declare `class Box` make `Box__make` unresolvable (E1002 "not
+  found") on genscore and staticgen alike, a separate pre-existing gap.
+- Tie rule: `fewer_type_params` counts the class's params for a candidate
+  whose parameter types spell one of them. `static fn pick(v)` beats
+  `static fn pick(v: T)` in both declaration orders.
+- `import_bound_candidate`, `best_declared` and `select_named_static_overload`
+  pass no class. An import binding names `Box`, not `Box__make`, and the dot
+  path keeps its existing scorer.
+
+A static method in an `impl Box<T>:` block and one in an imported generic
+class (`use blib.{Box, Thing}`) are also covered. Both are observed results
+(cargo tests, probe g7 and `probes/sgi`); the mechanism behind the
+impl-block case was not traced.
+
+Not covered (gaps, unchanged):
+- Enum static methods (`Enum__m`). Enums are not in `classes`.
+- The JIT lane. A bare `Box__make` call does not resolve there ("unresolved
+  external symbol 'Box__make'"), so the module demotes to the interpreter,
+  which is the lane fixed here.
+- Pre-existing, separate: the dot form on the JIT lane, `Box.make(Thing(..))`
+  with `make(v: T)` beside `make(t: Thing)`, gives 1 where the interpreter
+  gives 2. It is the same on genscore and was not changed here.
+
+Evidence (static method follow-up). The seed is
+`C:/dev/keep/seeds/simple-local-20261201-staticgen.exe`, bootstrap profile,
+41 MB, sha256 prefix 5802c773262af9ed, with a `.seed-rev` sidecar.
+
+- cargo, `--test-threads=1`:
+  - `interpreter_generic_fn_class_arg`: 29/29. Eight of these tests are new:
+    - class `T` with a concrete overload;
+    - `[T]` and `Option<T>` shapes;
+    - a single definition;
+    - concrete-only wrong class is still E1003;
+    - untyped vs class `T`, in both declaration orders;
+    - a generic struct;
+    - an impl-block static;
+    - an imported generic class (`probes/sgi`: E1003 on genscore,
+      `a=1 b=2 c=1 d=7` on staticgen).
+  - `generic_overload_compiled_lane`: 4/4.
+  - `call_arg_single_evaluation`: 13/13.
+  - `same_name_fn_binding`: 3/3.
+- Probes, genscore vs staticgen (interpreter lane):
+  - g1, the class `T` set: E1003 before, 121 after (expected 121). JIT
+    demotes and gives the same result.
+  - g2, the `[T]` and `Option<T>` shapes: 76200 before, 66200 after.
+    Before the fix, `Box__opt(Some(1))` ran the `Other` body.
+  - g6, generic struct `Pair__of`: E1003 before, 12 after.
+  - g7, impl-block static: E1003 before, 1 after.
+  - g3 (single definition) gives 7 and g5/g5b (tie order) give 3 on both
+    seeds.
+  - g4 (concrete-only, wrong class) is E1003 on both seeds.
+- #13185's probes on staticgen, interpreter and JIT, are unchanged from the
+  genscore column of the table above:
+  - b1 and b2: 200, 100, 300
+  - c: 2, 1
+  - a: 2 / 1, the pre-existing open item
+  - `main_overload_neg.spl`: rc=1 with "selects none of the overloads" in
+    both modes.
+- `wrong_owner_arg_overload_spec`, with `SIMPLE_BIN` set to staticgen: 4/4.
+- p7 MIR probe (`_cw_logs/p7_mir_off.spl`), CPU seconds, 3 interleaved runs:
+  - genscore: 35.9, 33.6, 32.8 (mean 34.1)
+  - staticgen: 33.9, 33.6, 33.1 (mean 33.5)
+  - parity; RSS 1295 MB on both
+  - genscore run 1 overlapped the spec run (wall 60.7 s against 35.9 s
+    CPU). Runs 2 and 3 alone still show parity.
