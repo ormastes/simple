@@ -36,6 +36,10 @@ pub struct VulkanInstance {
     surface_loader: ash::khr::surface::Instance,
     #[cfg(feature = "vulkan")]
     headless_surface_enabled: bool,
+    /// Every extension this instance was created with. Ash's generated
+    /// loaders abort when asked to load an entry point of an extension that
+    /// was not enabled, so surface constructors check this first.
+    enabled_extensions: Vec<CString>,
     debug_utils: Option<ash::ext::debug_utils::Instance>,
     debug_messenger: Option<vk::DebugUtilsMessengerEXT>,
 }
@@ -297,6 +301,7 @@ impl VulkanInstance {
             surface_loader,
             #[cfg(feature = "vulkan")]
             headless_surface_enabled,
+            enabled_extensions: extension_names_raw,
             debug_utils,
             debug_messenger,
         })
@@ -336,6 +341,16 @@ impl VulkanInstance {
     #[cfg(feature = "vulkan")]
     pub fn has_headless_surface(&self) -> bool {
         self.headless_surface_enabled
+    }
+
+    /// True only when this instance was created with extension `name`.
+    pub fn has_enabled_extension(&self, name: &CStr) -> bool {
+        has_enabled_extension(&self.enabled_extensions, name)
+    }
+
+    /// `Err` naming the first of `required` this instance did not enable.
+    pub fn require_enabled_extensions(&self, required: &[&CStr]) -> VulkanResult<()> {
+        require_enabled_extensions(&self.enabled_extensions, required)
     }
 
     /// Get the surface loader
@@ -539,5 +554,49 @@ impl VulkanPhysicalDevice {
                 }
             })
             .sum()
+    }
+}
+
+fn has_enabled_extension(enabled: &[CString], name: &CStr) -> bool {
+    enabled.iter().any(|e| e.as_c_str() == name)
+}
+
+fn require_enabled_extensions(enabled: &[CString], required: &[&CStr]) -> VulkanResult<()> {
+    for name in required {
+        if !has_enabled_extension(enabled, name) {
+            return Err(VulkanError::NotSupported(format!(
+                "{} was not enabled by this Vulkan instance",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod enabled_extension_tests {
+    use super::*;
+
+    #[test]
+    fn missing_window_surface_extension_is_an_error_not_an_abort() {
+        let enabled = vec![
+            ash::khr::surface::NAME.to_owned(),
+            ash::ext::headless_surface::NAME.to_owned(),
+        ];
+        let err = require_enabled_extensions(&enabled, &[ash::khr::surface::NAME, ash::khr::xlib_surface::NAME])
+            .expect_err("xlib surface was not enabled");
+        assert!(err
+            .to_string()
+            .contains("VK_KHR_xlib_surface was not enabled by this Vulkan instance"));
+    }
+
+    #[test]
+    fn enabled_extensions_pass() {
+        let enabled = vec![
+            ash::khr::surface::NAME.to_owned(),
+            ash::khr::xlib_surface::NAME.to_owned(),
+        ];
+        assert!(require_enabled_extensions(&enabled, &[ash::khr::surface::NAME, ash::khr::xlib_surface::NAME]).is_ok());
+        assert!(require_enabled_extensions(&enabled, &[]).is_ok());
     }
 }

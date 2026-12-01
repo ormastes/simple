@@ -659,3 +659,25 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
   creation failed before 2D render kernel load"): measured 1 of 2 web-perf runs
   on BOTH the old and the new seed. A single `not exercised` cuda row is not a
   regression signal; alternate old/new seeds in one window before calling one.
+
+## Follow-up todos and small fixes (2026-12-01)
+
+- Open follow-ups live in `todo_db.sdn` rows 511-526 with one curated doc,
+  `doc/08_tracking/todo/gpu_offload_followups_2026-12-01.md` (owner lane per row).
+- `CudaBackend.read_pixels()` no longer computes the Simple checksum it
+  dropped (JIT 1280x720 cuda `Engine2D.read_pixels()`: median 25.4 ms ->
+  8.0 ms, 8 runs each); `read_pixels_with_source()` keeps it.
+  `cuda_readback_checksum_count()` pins it.
+- Trap: `Engine2D.create_with_backend(w, h, "cuda")` can come back with
+  `selected_backend_name == "cpu"` on the shared GB10 (intermittent, cause
+  not isolated; see todo 512). Print
+  `selected_backend_name` in any cuda timing probe, or the A/B compares CPU
+  against CPU.
+- Trap: `CudaBackend.create()` + `mirror.init()` alone leaves `w`/`h` at 0,
+  so `read_pixels()` is empty (todo 526); a device-free spec must also set
+  `w`, `h`, `mirror_initialized`, `mirror_current`.
+- Vulkan window surface creation now returns `Err` when the instance lacks
+  the window-system extension (seed change, needs a redeploy); before it
+  aborted rc 134.
+- `build-seed.shs --check` matches the recorded feature set: run it as
+  `SEED_FEATURES=vulkan,cuda sh scripts/setup/build-seed.shs --check`.

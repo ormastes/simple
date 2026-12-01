@@ -40,6 +40,21 @@ var _cuda_region_readbacks: i64 = 0
 fn cuda_region_readback_count() -> i64:
     _cuda_region_readbacks
 
+# Readbacks that computed the pixel checksum. read_pixels() drops the checksum,
+# so it must not pay for it (65-79% of a cuda frame, todo 525).
+var _cuda_readback_checksums: i64 = 0
+
+fn cuda_readback_checksum_count() -> i64:
+    _cuda_readback_checksums
+
+# reason: handle and identity are the existing opaque i64 readback ids of Engine2DReadback.
+# @allow(primitive_api)
+fn _cuda_readback(pixels: [u32], source: text, backend_handle: i64, device_identity: i64, with_checksum: bool) -> Engine2DReadback:
+    if not with_checksum:
+        return Engine2DReadback(pixels: pixels, source: source, backend_handle: backend_handle, device_identity: device_identity, pixel_count: pixels.len().to_i64(), checksum: 0)
+    _cuda_readback_checksums = _cuda_readback_checksums + 1
+    engine2d_readback_with_identity(pixels, source, backend_handle, device_identity)
+
 # Per-op host wall time of the CUDA surface (micros, calls), reset per frame
 # by the caller: where a frame's time goes once text is on the device. Off
 # unless a caller turns it on: then each op reads no clock and its deferred
@@ -1540,9 +1555,12 @@ impl RenderBackend for CudaBackend:
         if self.mirror_initialized:
             self.mirror.present()
     me read_pixels() -> [u32]:
-        self.read_pixels_with_source().pixels
+        self._read_pixels_impl(false).pixels
 
     me read_pixels_with_source() -> Engine2DReadback:
+        self._read_pixels_impl(true)
+
+    me _read_pixels_impl(with_checksum: bool) -> Engine2DReadback:
         val timing_t0 = cuda_timing_start()
         defer cuda_timing_end("read_pixels_with_source", timing_t0)
         if self.session.completion_unknown:
@@ -1566,22 +1584,22 @@ impl RenderBackend for CudaBackend:
                 self.mirror_initialized = true
                 self.mirror_current = true
                 if self.cpu_fallback_used:
-                    return engine2d_readback_with_identity(pixels, "cpu_fallback", 0, 0)
+                    return _cuda_readback(pixels, "cpu_fallback", 0, 0, with_checksum)
                 val device_identity = cuda_device_identity(self.session.device)
                 if device_identity <= 0:
                     return engine2d_readback([], "device_identity_unknown")
-                return engine2d_readback_with_identity(pixels, "device_readback", self.d_framebuffer, device_identity)
+                return _cuda_readback(pixels, "device_readback", self.d_framebuffer, device_identity, with_checksum)
             return engine2d_readback([], "readback_failed")
         if self.mirror_current:
             if self.mirror_initialized:
                 val source = if self.cpu_fallback_used: "cpu_fallback" else: "cpu_mirror"
-                return engine2d_readback(self.mirror.read_pixels(), source)
+                return _cuda_readback(self.mirror.read_pixels(), source, 0, 0, with_checksum)
             if self.w > 0 and self.h > 0:
                 val blank: [u32] = [0u32; self.w * self.h]
-                return engine2d_readback(blank, "cpu_mirror")
+                return _cuda_readback(blank, "cpu_mirror", 0, 0, with_checksum)
         if self.w > 0 and self.h > 0:
             val blank: [u32] = [0u32; self.w * self.h]
-            return engine2d_readback(blank, "cpu_mirror")
+            return _cuda_readback(blank, "cpu_mirror", 0, 0, with_checksum)
         engine2d_readback([], "readback_failed")
     me read_pixels_region(x: i32, y: i32, width: i32, height: i32) -> Engine2DReadback:
         """Device region read: copy only the requested rows off the device.
@@ -1641,5 +1659,5 @@ impl RenderBackend for CudaBackend:
     fn height() -> i32:
         self.h
 
-export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_region_readback_count
+export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_region_readback_count, cuda_readback_checksum_count
 export cuda_timing_enable, cuda_timing_reset, cuda_timing_table

@@ -1,6 +1,6 @@
 # Vulkan window present aborts the process when the instance has no Xlib surface extension (2026-12-01)
 
-**Status:** open. **Severity:** medium (crash instead of a refused backend).
+**Status:** fixed in source 2026-12-01 (todo 519), effective after a seed redeploy; the on-device present itself stays blocked here (todo 518, no window-system surface extension). **Severity:** medium (crash instead of a refused backend).
 
 ## Symptom
 
@@ -53,3 +53,16 @@ content-window path
 (`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`) has no
 end-to-end lane here. Only the external-window entry point was not run; it
 goes through the same `Surface::new_xlib`.
+
+## Fix (2026-12-01, work/gpu-small-fixes-20261201)
+
+`VulkanInstance` keeps the list of extensions it was created with
+(`has_enabled_extension` / `require_enabled_extensions`). `Surface::new_xlib`
+requires `VK_KHR_surface` + `VK_KHR_xlib_surface`, and the winit path checks
+`ash_window::enumerate_required_extensions(display)` before
+`ash_window::create_surface`. Both return
+`Feature not supported: VK_KHR_xlib_surface was not enabled by this Vulkan instance`.
+Repro (`Engine2D.create_vulkan_window_present(256, 256, false)`, `DISPLAY=:99`):
+deployed seed `db800f2d82523104` rc 134; staged seed `d550e0d046c6814e`
+(vulkan,cuda) rc 0 with that Err, nvidia and lavapipe ICDs. The
+external-window entry shares the guarded `Surface::new_xlib` and was not run.
