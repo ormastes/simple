@@ -668,7 +668,9 @@ Traps:
   second `impl Trait for Backend`: the seed JIT keeps one vtable per class and
   dispatches a second trait through the first trait's table (silent wrong values;
   `doc/08_tracking/bug/seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.md`).
-- Cache the adapter in the backend (`pixel_buffer_view`), made on first use: a fresh
-  adapter per call grew JIT RSS ~100 B/call.
+- Build the adapter per call; do NOT cache it in the backend: backend -> adapter ->
+  backend is a reference cycle that no-GC refcounting never frees, and `-T` weak is
+  not enforced yet. Per-call growth under the JIT (~45-80 B) is the generic JIT
+  class-instance leak (a one-field class grows the same), not the adapter.
 - Desktop shell under the JIT: every HIR blocker is cleared; it now overflows the
   64 MB `simple-main` stack (`doc/08_tracking/bug/desktop_shell_jit_stack_overflow_after_lowering_2026-12-01.md`).
