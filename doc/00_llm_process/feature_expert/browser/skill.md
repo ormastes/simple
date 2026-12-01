@@ -560,6 +560,7 @@ Traps:
 - **A released scope is still charged** `JS_SCOPE_STEP_COST`: process RSS grows per call even with frames released (todo 571), so the cap of about 870,000 calls per task stays. Refunding it brought a runaway call loop back to 14 GB.
 - **`git push --force-with-lease` fails the pre-push hook** ("EMPTY ref-rows file"); push a rebased topic branch with `git push origin +<branch>`.
 - **Timing under load above 30 on this 20-core host is unusable** for differences under 30 %; count-based evidence (objects allocated, frames added) is deterministic and belongs in the spec.
+- **Page scripts run Node-compat OFF.** `script_runner` (`run_script_with_type`, `run_page_scripts`, `run_page_scripts_with_dom`) and `web_multi_script_engine` build their runtime with `js_browser_runtime_with_default_logger` (`JsRuntime.new_browser`), like `BrowserSession`; `js_runtime_with_default_logger` (Node compat ON, real host cwd/home/fs) is for Node-host specs only. Deny spec: `page_scripts_bom_globals_spec.spl`.
 
 ## Script turn pump (2026-12-01)
 
