@@ -3,8 +3,9 @@
 - **Id:** native_struct_arg_per_call_leak_2026-12-01
 - **Severity:** P2 (unbounded RSS growth in hot loops; no wrong values)
 - **Status:** partially fixed (2026-12-01, Lane M): read-only leaf callees
-  no longer copy. Callees that are not read-only leaves still leak (see
-  "Remaining" below). Worked around in the spl fp memo (#13234).
+  no longer copy; on the seed, a copy whose parameter does not escape is
+  freed on every return. The pure-Simple twin still leaks for non-leaf
+  callees (see "Remaining" below). Worked around in the spl fp memo (#13234).
 - **Observed:** 2026-12-01, Linux aarch64, perf wave Lane G
 - **Binary:** pure-Simple Stage 2 `da29f6b234079e53` (release/1.0.0
   `e31b8472cb2`), `native-build --mode one-binary --runtime-bundle
@@ -160,17 +161,62 @@ then measured with the record's own command (`native-build --mode one-binary
 `struct: 0 B/call` (was 105 on Stage 2 `da29f6b234079e53`). The
 value-semantics probe printed exactly the seed's output on Stage 2.
 
+## Fix (2026-12-01, Lane M part 2): seed frees a non-escaping copy on exit
+
+When the seed still makes the entry copy (the callee runs user code or
+writes the parameter), it now frees the copy's OUTER block before every
+`return` if the parameter does not escape:
+
+- Escape scan: `struct_param_copy_escapes`
+  (`src/compiler_rust/compiler/src/mir/lower/array_move.rs`). The copy is
+  freed only when every mention of the parameter is the root of a pure
+  `FieldAccess` chain. These all count as escapes: a bare mention (returned,
+  bound, passed, method receiver, array element, `for` pattern), any mention
+  inside a lambda, generator, future or actor body, any `yield`/`await` in
+  the body, and any mention under `Ref`, `Deref`, `PointerNew` or `Cast`. The
+  statement match is exhaustive, so a new `HirStmt` variant fails to compile
+  rather than passing silently.
+- Free: `emit_param_copy_frees` (`lowering_core.rs`). It runs after body
+  lowering and rewrites every block whose terminator is `Return`, which
+  covers early returns and `?` exits. Each rewritten block branches on
+  `copy != incoming`, untags the pointer (`& !7`), calls `rt_free`, then
+  returns. Nested `deep_fields` blocks are not freed, because a field read
+  may have handed one out; only the outer block (one `rt_alloc`) is
+  released.
+
+Evidence (seed, `compile --native`, cranelift, aarch64):
+
+| | base `2b4cc792de4` | fixed |
+|---|---|---|
+| non-leaf callee (early return + tail) | 106 B/call | 0 B/call |
+| mutating callee (`m.length = ...`) | 105 B/call | 0 B/call |
+
+The same numbers hold at `--opt-level aggressive`. A value-semantics probe
+with allocation churn between each read and its print (mutating callees,
+early returns, recursion, returned nested struct, returned text and array
+fields, a field pushed into a global, a global mutated while its copy is
+read) prints byte-identical output on the base and fixed seeds. The
+seed has no `llvm` feature on this host, so the LLVM backend was not
+exercised by the seed.
+
 ## Remaining
 
-- A callee that is not a read-only leaf still copies on entry and never frees
-  the copy (seed `copy_param_if_value_type`, `lowering_core.rs`; twin
-  `copy_struct_value_recursive` call in `function_lowering.spl`, Named arm).
-  Fix direction 2 still applies: free the copy at every exit unless it
-  escapes. Traps: the seed's `AggregateCopy` returns its SOURCE unchanged for
-  an invalid handle (`compile_aggregate_copy`,
-  `codegen/instr/closures_structs.rs`), so the free must be guarded with
-  `copy != incoming`; `MirInst::Drop` emits `rt_rc_release`, not `rt_free`;
-  and nested `deep_fields` blocks are separate allocations.
-- Pre-existing, unrelated: `fn gen<T>(x: T) -> T: x` returns an ALIAS of a
-  struct argument in seed native builds (`val g = gen(a); a.length = 11`
-  makes `g.length` 11). Same on the base seed.
+- **Twin (pure-Simple) does not free the copy yet.** The non-leaf site-J copy
+  is the `copy_struct_value_recursive` call at
+  `src/compiler/50.mir/_MirLowering/function_lowering.spl:1282`. It is not
+  mirrored for two reasons:
+  1. The twin's return exits are not all hooked. `emit_pending_resource_drops`
+     covers 7 of the 15 `terminate_return` sites. The lambda body return at
+     `_MirLoweringExpr/switch_operators_calls.spl:10468-10470` runs in a
+     copied `MirLowering` (`lw`), so a per-function free list would need to
+     be saved and restored around it.
+  2. The twin builds the copy as a `MirInstKind.Aggregate`, and each backend
+     represents it differently. LLVM uses an untagged `rt_alloc` pointer
+     (`70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl:181`). The
+     cranelift adapter and JIT representations were not checked.
+
+  The exact equivalent of the seed is a post-pass over the finished
+  `MirFunction` that rewrites every `Return` terminator, with a
+  per-backend free.
+- Generic `fn gen<T>(x: T) -> T: x` returns an alias of a struct argument:
+  `generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md`.
