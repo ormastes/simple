@@ -2,20 +2,27 @@
 
 # Workspace Root Write Guard - Detailed Implementation Plan
 
-Status: **Complete — all 6 phases implemented and verified** (updated 2026-05-29)
+> **Superseded / consolidated into:** [Simple Workspace, Directory, and Release Architecture](../workspace/workspace_directory_release_architecture.md) (2026-11-30, implemented on `release/1.0.0` 2026-12-02).
 
-## Phase 1 - Policy and Audit — ✅ Complete
+Status: **Hardened (G01–G10 fixed; shared policy under `config/workspace/policy.sdn` and `src/lib/*/workspace_policy/`)** (updated 2026-12-02)
 
-`scripts/check-workspace-root-guard.shs` reads `FILE.md` Quick Reference and
-Root Files tables via awk, derives allowed root entries and declared child paths.
-Supports `audit`, `--staged`, `--path-file`, `--strict`, `--dry-run`, and
-`--self-test` modes. Self-test creates a synthetic workspace and verifies WRG001
-and WRG002 detection.
+## Phase 1 - Policy and Audit — ✅ Hardened
 
-## Phase 2 - Fix/Quarantine — ✅ Complete
+`scripts/check-workspace-root-guard.shs` compiles `FILE.md` (column-1-only table
+parsing, G03), linked child manifests (cycle/escape/missing-manifest fail-closed,
+G04), and `config/workspace/policy.sdn` in a single pass. Enforces root membership
+before mutable-subtree rules (G05), validates every governed ancestor edge (G01),
+removes the implicit tracked-file waiver (G02), handles NUL-delimited Git records
+and dangling symlinks (G08), and eliminates unconditional `git ls-files` loading
+(G10). Measured p95 = 113.8 ms on a 200-boundary / 10,000-declaration / 1,000-path
+fixture with 20,000 unrelated files.
 
-`fix` mode moves violations to `build/workspace_quarantine/<timestamp>/` with a
-manifest. Never deletes files by default.
+## Phase 2 - Fix/Quarantine — ✅ Hardened
+
+`fix` mode moves violations to `.scv/quarantine/root/<timestamp>/` (not the
+obsolete `build/workspace_quarantine/` path) with a structured manifest. `--dry-run`
+makes zero persistent mutations (G06), and policy/infrastructure errors abort
+with exit 2 and zero moves (G07).
 
 ## Phase 3 - Lint Integration — ✅ Complete
 

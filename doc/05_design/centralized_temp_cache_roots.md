@@ -1,6 +1,8 @@
 <!-- codex-design -->
 # Centralized Temp and Cache Roots Detail Design
 
+> **Consolidated architecture:** See [Simple Workspace, Directory, and Release Architecture](../03_plan/infra/workspace/workspace_directory_release_architecture.md) for how `StorageRoots` integrates with workspace setup, `W/workspace/` control state (`StorageClass.WorkspaceControl`), worker confinement, and release staging.
+
 ## Public contracts
 
 ```simple
