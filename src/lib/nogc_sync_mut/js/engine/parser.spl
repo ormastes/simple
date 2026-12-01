@@ -1,7 +1,7 @@
 # JS Parser
 # Parses JavaScript source code into an AST.
 
-use std.js.types.ast_types.{DestructProp, JsStatement, JsExpression}
+use std.js.types.ast_types.{DestructProp, JsStatement, JsExpression, SwitchCase}
 use std.js.engine.js_error.{JsError, JsLogger, js_script_error}
 use std.js.engine.lexer.{JsLexer}
 use std.js.types.js_types.{JsValue}
@@ -65,6 +65,10 @@ fn _js_parse_program_at(ps: JsParseState, d: i64, source: text) -> [JsStatement]
     var i = 0
     while i < parts.len():
         var stmt = parts[i].trim()
+        # `do x++; while (c)` — a brace-less do body ends at its own `;`.
+        if _js_parser_starts_with_keyword(stmt, "do") and not stmt.slice(2, stmt.byte_len()).trim().starts_with("{") and i + 1 < parts.len() and _js_parser_starts_with_keyword(parts[i + 1].trim(), "while"):
+            stmt = stmt + "; " + parts[i + 1].trim()
+            i = i + 1
         while i + 1 < parts.len() and _js_parser_starts_with_keyword(parts[i + 1].trim(), "else"):
             stmt = stmt + "; " + parts[i + 1].trim()
             i = i + 1
@@ -225,6 +229,10 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
         return _js_parser_if_statement(ps, d + 1, stmt)
     if _js_parser_starts_with_keyword(stmt, "class"):
         return _js_parser_class_statement(ps, d + 1, stmt)
+    if _js_parser_starts_with_keyword(stmt, "switch"):
+        return _js_parser_switch_statement(ps, d + 1, stmt)
+    if _js_parser_starts_with_keyword(stmt, "do"):
+        return _js_parser_do_while_statement(ps, d + 1, stmt)
     if stmt.starts_with("{"):
         val be = _js_need_close(ps, _js_parser_matching_brace_d(stmt, 0, d))
         if be >= 0:
@@ -296,6 +304,34 @@ fn _js_parser_leading_construct_end_d(stmt: text, d: i64) -> i64:
                 else:
                     cont = false
         return end
+    if _js_parser_starts_with_keyword(stmt, "switch"):
+        val sw_open = _js_parser_find_char_from(stmt, "(", 0)
+        if sw_open < 0:
+            return -1
+        val sw_close = _js_parser_matching_paren_d(stmt, sw_open, d)
+        if sw_close < 0:
+            return -1
+        val sw_bs = _js_parser_skip_spaces(stmt, sw_close + 1)
+        if sw_bs >= stmt.len() or stmt.slice(sw_bs, sw_bs + 1) != "{":
+            return -1
+        val sw_be = _js_parser_matching_brace_d(stmt, sw_bs, d)
+        if sw_be < 0:
+            return -1
+        return sw_be + 1
+    if _js_parser_starts_with_keyword(stmt, "do"):
+        val do_body_end = _js_parser_body_end_after_d(stmt, 2, d)
+        if do_body_end < 0:
+            return -1
+        val do_w = _js_parser_skip_spaces(stmt, do_body_end)
+        if not _js_parser_starts_with_keyword(stmt.slice(do_w, stmt.byte_len()), "while"):
+            return -1
+        val do_open = _js_parser_find_char_from(stmt, "(", do_w)
+        if do_open < 0:
+            return -1
+        val do_close = _js_parser_matching_paren_d(stmt, do_open, d)
+        if do_close < 0:
+            return -1
+        return do_close + 1
     if _js_parser_starts_with_keyword(stmt, "try"):
         val ts = _js_parser_skip_spaces(stmt, 3)
         if ts >= stmt.len() or stmt.slice(ts, ts + 1) != "{":
@@ -508,6 +544,88 @@ fn _js_parser_while_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
         cond: _js_parser_expression(ps, d + 1, stmt.slice(open + 1, close)),
         body: _js_parser_extract_body(ps, d + 1, stmt, close + 1)
     )
+
+# `do body while (cond)` — the body runs before the first test.
+fn _js_parser_do_while_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
+    val body_end = _js_parser_body_end_after_d(stmt, 2, d)
+    if body_end < 0:
+        return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
+    val w = _js_parser_skip_spaces(stmt, body_end)
+    val open = _js_parser_find_char_from(stmt, "(", w)
+    if open < 0:
+        return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
+    val close = _js_need_close(ps, _js_parser_matching_paren_d(stmt, open, d))
+    if close < 0:
+        return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
+    JsStatement.DoWhile(
+        cond: _js_parser_expression(ps, d + 1, stmt.slice(open + 1, close)),
+        body: _js_parser_extract_body(ps, d + 1, stmt, 2)
+    )
+
+# Start offsets of the top-level `case` / `default` labels in a switch body.
+fn _js_parser_switch_label_starts(body: text, d: i64) -> [i64]:
+    var starts: [i64] = []
+    for kw in ["case", "default"]:
+        var from = 0
+        while from < body.byte_len():
+            val rel = _js_parser_find_top_level_d(body.slice(from, body.byte_len()), kw, d)
+            if rel < 0:
+                break
+            val at = from + rel
+            val before_ok = at == 0 or not _js_bal_is_ident_byte(body.byte_at(at - 1))
+            val after = at + kw.byte_len()
+            val after_ok = after >= body.byte_len() or not _js_bal_is_ident_byte(body.byte_at(after))
+            val not_member = at == 0 or body.byte_at(at - 1) != 46
+            if before_ok and after_ok and not_member:
+                starts.push(at)
+            from = at + 1
+    # Sort ascending (two keyword passes interleave).
+    var i = 1
+    while i < starts.len():
+        val v = starts[i]
+        var j = i - 1
+        while j >= 0 and starts[j] > v:
+            starts[j + 1] = starts[j]
+            j = j - 1
+        starts[j + 1] = v
+        i = i + 1
+    starts
+
+# `switch (d) { case t: ... default: ... }` with fall-through between clauses.
+fn _js_parser_switch_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
+    val open = _js_parser_find_char_from(stmt, "(", 0)
+    if open < 0:
+        return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
+    val close = _js_need_close(ps, _js_parser_matching_paren_d(stmt, open, d))
+    if close < 0:
+        return JsStatement.ExprStmt(_js_parser_expression(ps, d + 1, stmt))
+    val disc = _js_parser_expression(ps, d + 1, stmt.slice(open + 1, close))
+    val bs = _js_parser_skip_spaces(stmt, close + 1)
+    var cases: [SwitchCase] = []
+    if bs >= stmt.len() or stmt.slice(bs, bs + 1) != "{":
+        return JsStatement.Switch(discriminant: disc, cases: cases)
+    val be = _js_need_close(ps, _js_parser_matching_brace_d(stmt, bs, d))
+    if be < 0:
+        return JsStatement.Switch(discriminant: disc, cases: cases)
+    val body = stmt.slice(bs + 1, be)
+    val starts = _js_parser_switch_label_starts(body, d)
+    var k = 0
+    while k < starts.len():
+        val seg_end = if k + 1 < starts.len(): starts[k + 1] else: body.byte_len()
+        val seg = body.slice(starts[k], seg_end)
+        if seg.starts_with("default"):
+            val colon = _js_parser_find_top_level_d(seg, ":", d)
+            val rest = if colon >= 0: seg.slice(colon + 1, seg.byte_len()) else: ""
+            cases.push(SwitchCase(test: None, consequent: _js_parse_program_at(ps, d + 1, rest)))
+        else:
+            val after_kw = seg.slice(4, seg.byte_len())
+            val colon = _js_parser_find_top_level_d(after_kw, ":", d)
+            if colon >= 0:
+                val test = _js_parser_expression(ps, d + 1, after_kw.slice(0, colon).trim())
+                val rest = after_kw.slice(colon + 1, after_kw.byte_len())
+                cases.push(SwitchCase(test: Some(test), consequent: _js_parse_program_at(ps, d + 1, rest)))
+        k = k + 1
+    JsStatement.Switch(discriminant: disc, cases: cases)
 
 fn _js_parser_if_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
     if _js_parse_too_deep(ps, d):
@@ -784,6 +902,8 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
             return JsExpression.Unary(op: "--pre", operand: _js_parser_expression(ps, d + 1, expr.slice(2, elen)))
         if (mask & 256) != 0 and expr.starts_with("-") and elen > 1:
             return JsExpression.Unary(op: "-", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
+        if (mask & 128) != 0 and expr.starts_with("+") and not expr.starts_with("++") and elen > 1:
+            return JsExpression.Unary(op: "+", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
         if (mask & 16) != 0 and expr.starts_with("!") and elen > 1:
             return JsExpression.Unary(op: "!", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
     val first_b = expr.byte_at(0)
@@ -1549,7 +1669,7 @@ fn _js_parser_binary_operator_is_unary(expr: text, pos: i64, op: text) -> bool:
     val n = expr.byte_len()
     if op == "*" and ((pos > 0 and expr.byte_at(pos - 1) == 42) or (pos + 1 < n and expr.byte_at(pos + 1) == 42)):
         return true
-    if op != "-":
+    if op != "-" and op != "+":
         return false
     if pos <= 0:
         return true
@@ -1559,6 +1679,16 @@ fn _js_parser_binary_operator_is_unary(expr: text, pos: i64, op: text) -> bool:
         if _js_is_ws_byte(b):
             i = i - 1
             continue
+        # `a++ + b` / `a-- - b`: a postfix ++/-- before the operator ends an
+        # operand, so the operator is binary.
+        if (b == 43 or b == 45) and i >= 1 and expr.byte_at(i - 1) == b:
+            var j = i - 2
+            while j >= 0 and _js_is_ws_byte(expr.byte_at(j)):
+                j = j - 1
+            if j >= 0:
+                val pb = expr.byte_at(j)
+                if pb == 41 or pb == 93 or _js_bal_is_ident_byte(pb):
+                    return false
         return (b == 40 or b == 91 or b == 123 or b == 44 or b == 58 or b == 61 or
                 b == 43 or b == 45 or b == 42 or b == 47 or b == 37 or b == 60 or
                 b == 62 or b == 33 or b == 38 or b == 124 or b == 63 or b == 94 or b == 126)
