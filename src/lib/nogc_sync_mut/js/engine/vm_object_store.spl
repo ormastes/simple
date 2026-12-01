@@ -3,6 +3,10 @@
 
 use std.js.types.js_types.{JsValue, JsObject, JsProperty}
 
+# An object with at most this many slots answers find_prop_slot by scanning
+# its own slot list instead of the text-keyed dict (see find_prop_slot).
+val OBJ_SHORT_SLOT_LIMIT = 8
+
 class ObjectStore:
     next_id: i64
     prop_obj_ids: [i64]
@@ -26,9 +30,19 @@ class ObjectStore:
     # index when it covers every slot, otherwise it falls back to the scan.
     prop_slot_index: Dict<text, i64>
     prop_slot_indexed: i64
-    # "{obj_id}" -> every slot of that object, ascending (same order a
-    # forward scan visits them). Maintained together with prop_slot_index.
-    obj_slot_index: Dict<text, [i64]>
+    # Every slot of an allocated object, ascending (same order a forward scan
+    # visits them), indexed by object id; maintained with prop_slot_index.
+    # An array, not a Dict: on the seed interpreter `.get` / `.contains_key`
+    # on a Dict field costs O(dict size) per call, an array index does not
+    # (seed_dict_field_get_linear_in_size_2026-12-01).
+    obj_slots_by_id: [[i64]]
+    # Slot count per object id (obj_slots_by_id[id].len() without copying).
+    obj_slot_counts: [i64]
+    # Indexed slots whose owner id is outside 1..next_id+slots-1, so the list
+    # array stays proportional to what is stored (direct store users may
+    # write ids alloc_object never handed out). While > 0, object_slots and
+    # find_prop_slot skip the per-object lists and use the scan / dict paths.
+    unlisted_slot_count: i64
     # Whole-store scan iterations performed as a fallback when the slot
     # index could not answer (or by operations that have not been moved to
     # the index yet). Hot paths must keep this at 0; specs bound property
@@ -54,7 +68,9 @@ impl ObjectStore:
             free_object_ids: [],
             prop_slot_index: {},
             prop_slot_indexed: 0,
-            obj_slot_index: {},
+            obj_slots_by_id: [],
+            obj_slot_counts: [],
+            unlisted_slot_count: 0,
             scan_ops: 0
         )
 
@@ -72,17 +88,24 @@ impl ObjectStore:
             free_object_ids: self.free_object_ids,
             prop_slot_index: self.prop_slot_index,
             prop_slot_indexed: self.prop_slot_indexed,
-            obj_slot_index: self.obj_slot_index,
+            obj_slots_by_id: self.obj_slots_by_id,
+            obj_slot_counts: self.obj_slot_counts,
+            unlisted_slot_count: self.unlisted_slot_count,
             scan_ops: self.scan_ops
         )
 
     me reindex_prop_slots():
         """Rebuild the slot index from scratch. Call after any operation that
         removes or reorders property slots (remove_property, compaction)."""
-        self.prop_slot_index = {}
-        self.obj_slot_index = {}
-        self.prop_slot_indexed = 0
+        self._clear_slot_index()
         self.sync_prop_slots()
+
+    me _clear_slot_index():
+        self.prop_slot_index = {}
+        self.obj_slots_by_id = []
+        self.obj_slot_counts = []
+        self.unlisted_slot_count = 0
+        self.prop_slot_indexed = 0
 
     me sync_prop_slots():
         """Fold appended slots into the index; rebuild if slots were removed."""
@@ -90,25 +113,37 @@ impl ObjectStore:
         if n != self.prop_keys.len():
             return
         if n < self.prop_slot_indexed:
-            self.prop_slot_index = {}
-            self.obj_slot_index = {}
-            self.prop_slot_indexed = 0
+            self._clear_slot_index()
         var i = self.prop_slot_indexed
         while i < n:
             val obj_id = self.prop_obj_ids[i]
             self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[i])] = i
-            val obj_key = "{obj_id}"
-            var slots: [i64] = self.obj_slot_index.get(obj_key) ?? []
-            slots.push(i)
-            self.obj_slot_index[obj_key] = slots
+            if obj_id >= 1 and obj_id < self.next_id + n:
+                while self.obj_slots_by_id.len() <= obj_id:
+                    self.obj_slots_by_id.push([])
+                    self.obj_slot_counts.push(0)
+                var slots: [i64] = self.obj_slots_by_id[obj_id]
+                slots.push(i)
+                self.obj_slots_by_id[obj_id] = slots
+                self.obj_slot_counts[obj_id] = self.obj_slot_counts[obj_id] + 1
+            else:
+                self.unlisted_slot_count = self.unlisted_slot_count + 1
             i = i + 1
         self.prop_slot_indexed = n
 
+    # True when the per-object lists hold every slot (an id without a list
+    # then has no slots).
+    fn _slot_lists_complete() -> bool:
+        val n = self.prop_obj_ids.len()
+        n == self.prop_slot_indexed and n == self.prop_keys.len() and self.unlisted_slot_count == 0
+
     fn object_slots(obj_id: i64) -> [i64]:
         """Every slot of obj_id in ascending order (what a forward scan visits)."""
+        if self._slot_lists_complete():
+            if obj_id >= 1 and obj_id < self.obj_slots_by_id.len():
+                return self.obj_slots_by_id[obj_id]
+            return []
         val n = self.prop_obj_ids.len()
-        if n == self.prop_slot_indexed and n == self.prop_keys.len():
-            return self.obj_slot_index.get("{obj_id}") ?? []
         var slots: [i64] = []
         var i = 0
         while i < n:
@@ -120,8 +155,20 @@ impl ObjectStore:
 
     fn find_prop_slot(obj_id: i64, key: text) -> i64:
         """Latest slot holding (obj_id, key), or -1. Same answer as a backward
-        linear scan; O(1) when the index is in sync, the scan otherwise."""
+        linear scan; O(1) when the index is in sync, the scan otherwise. A
+        short object scans its own slot list backward (latest first)."""
         val n = self.prop_obj_ids.len()
+        if self._slot_lists_complete():
+            if obj_id < 1 or obj_id >= self.obj_slot_counts.len():
+                return -1
+            if self.obj_slot_counts[obj_id] <= OBJ_SHORT_SLOT_LIMIT:
+                val own = self.obj_slots_by_id[obj_id]
+                var k = own.len() - 1
+                while k >= 0:
+                    if self.prop_keys[own[k]] == key:
+                        return own[k]
+                    k = k - 1
+                return -1
         if n == self.prop_slot_indexed and n == self.prop_keys.len():
             val slot = self.prop_slot_index.get(_prop_slot_key(obj_id, key)) ?? -1
             if slot < 0:
@@ -312,9 +359,7 @@ impl ObjectStore:
 
     # A writable, configurable, NON-enumerable own slot (Error `message` /
     # `name`): skipped by Object.keys/values/entries, JSON.stringify, for-in.
-    # The flag is pushed, not written by index afterwards: an indexed write
-    # into the store-wide array grew with the store size on the seed
-    # (js_engine_new_fixed_cost_regression_after_13213_2026-12-01).
+    # The flag is pushed with the slot rather than written by index after it.
     me append_hidden_slot(obj_id: i64, key: text, value: JsValue):
         self._push_slot(obj_id, key, value, false)
 

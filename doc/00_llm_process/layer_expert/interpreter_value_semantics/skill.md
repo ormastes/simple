@@ -55,3 +55,13 @@ fallback accepts by source name
 Object/Struct) and `store_place`s the result. Plain `a + b` on a class still
 has no `__add__` dispatch in `eval_binop` — a known gap. Bug:
 `doc/08_tracking/bug/hir_interp_desugared_merge_unresolved_2026-12-01.md`.
+
+## `Dict.get` on a field is O(dict size) (2026-12-01)
+
+In the seed interpreter, `self.d.get(k)` and `self.d.contains_key(k)` on a
+field get slower as the dict grows. Measured on seed sha256 `f5e6d28e…`: 5000
+calls take 53 ms at 0 entries and 125 ms at 25k. `self.d[k] = v`, `self.d[k]`,
+array push and array indexing stay flat. A missing key read with `self.d[k]`
+gives `nil`, so in safe code index an array by a dense id instead. The JS
+`ObjectStore` does this (`obj_slots_by_id`, with a short-object scan in
+`find_prop_slot`). Bug: `doc/08_tracking/bug/seed_dict_field_get_linear_in_size_2026-12-01.md`.
