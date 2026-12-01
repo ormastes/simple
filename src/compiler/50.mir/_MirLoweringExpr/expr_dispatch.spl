@@ -5789,6 +5789,13 @@ impl MirLowering:
             typed_u8_runtime_read = _sffi_enum_discriminant(result_kind) == _sffi_enum_discriminant(MirTypeKind.U8)
             typed_u32_runtime_read = _sffi_enum_discriminant(result_kind) == _sffi_enum_discriminant(MirTypeKind.U32)
             typed_u64_runtime_read = _sffi_enum_discriminant(result_kind) == _sffi_enum_discriminant(MirTypeKind.U64)
+        # Packed f64 lane: a statically `[f64]` receiver read as f64. Erased
+        # generic elements, tuple members and arrays with a recorded element
+        # owner keep the generic tagged read.
+        var typed_f64_runtime_read = false
+        if runtime_array and erased_element_hir.is_none() and tuple_member_record == "":
+            if _sffi_enum_discriminant(result_type.kind) == _sffi_enum_discriminant(MirTypeKind.F64):
+                typed_f64_runtime_read = self.array_receiver_is_f64_v1(base_local) and (self.array_element_struct_syms.get(base_local.id) ?? "") == ""
         # Unsafe `Any` read: the receiver is an erased runtime value that may
         # hold a byte-packed `[u8]`, whose slots are raw octets. A raw GEP+load
         # (or rt_array_get under SIMPLE_BOOTSTRAP) misreads them, so go through
@@ -5833,6 +5840,19 @@ impl MirLowering:
             # allocation-free, and one direct runtime dispatch.
             # Checked word getters also normalize boxed and packed layouts.
             # Their result is raw bits, so it must bypass tagged-value decode.
+            if typed_f64_runtime_read:
+                # rt_typed_f64_at returns the raw double for a packed array and
+                # unboxes an ordinary one itself: no rt_array_get, no decode,
+                # and never an int->float cast of the result.
+                val f64_getter = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_typed_f64_at"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.f64(), false), MirType.i64()], return_type: MirType.f64(), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_f64_get = self.builder
+                val f64_value = b_f64_get.emit_call_value(f64_getter, [mir_operand_copy(base_local), mir_operand_copy(index_local)], MirType.f64())
+                self.builder = b_f64_get
+                self.remember_array_index_projection_provenance(base_local, f64_value)
+                return f64_value
             val getter_name = if typed_u8_runtime_read:
                 "rt_bytes_u8_at"
             elif typed_u32_runtime_read:

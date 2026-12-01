@@ -1,0 +1,70 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl 5%
+"""
+## Purpose and audience
+Pins job ordering for a real page: an inline `<script>` loaded through
+`BrowserSession` must run sync code, then microtasks (Promise reactions and
+`queueMicrotask` in FIFO order), then timers, and DOM writes made by those
+jobs must reach the rendered document. Expected strings are what Chrome
+produces for the same page.
+Readers: browser engine maintainers.
+Category: Runtime.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/js/engine/async/js_page_job_ordering_spec.spl
+## Compatibility and limitations
+Time is the session's virtual clock (`advance_time`), never wall time.
+## Verification guidance and troubleshooting
+A missing word means a job never ran on the page loop; a swapped pair means
+the session pumped timers before the microtask checkpoint finished.
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/js_async/skill.md
+# @manual_section: primary
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+describe "Page script job ordering":
+    it "runs sync code, microtasks, then timers on the page loop":
+        # @req JSASYNC-PAGE-001
+        step("load a page that queues a Promise job, a microtask and two timers")
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='out'>none</div><script>" +
+            "var log = 's1';" +
+            "setTimeout(() => { log = log + ' t0'; document.title = log; }, 0);" +
+            "setTimeout(() => { log = log + ' t10'; document.title = log; }, 10);" +
+            "Promise.resolve().then(() => { log = log + ' p'; });" +
+            "queueMicrotask(() => { log = log + ' q'; document.getElementById('out').textContent = log; });" +
+            "log = log + ' s2';" +
+            "</script></body></html>"
+        match session.open_html("https://example.test/job-order.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("expected page to load: {err}")
+
+        step("the microtask checkpoint ran before the zero-delay timer")
+        # oracle: Chrome — body "s1 s2 p q", title after the 0 ms timer "s1 s2 p q t0"
+        assert_contains(session.render_html_document(), "s1 s2 p q")
+        expect(session.current_title).to_equal("s1 s2 p q t0")
+
+        step("the 10 ms timer fires only once virtual time reaches it")
+        val _ = session.advance_time(20)
+        expect(session.current_title).to_equal("s1 s2 p q t0 t10")
+
+    it "finishes a microtask chain longer than the per-drain budget before a timer":
+        # @req JSASYNC-PAGE-003
+        step("load a page whose 2500-step queueMicrotask chain races a 0 ms timer")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>" +
+            "var n = 0; var log = '';" +
+            "function step() { n++; if (n < 2500) { queueMicrotask(step); } else { log = log + 'done' + n; document.title = log; } }" +
+            "step();" +
+            "setTimeout(() => { log = log + ' t'; document.title = log; }, 0);" +
+            "</script></body></html>"
+        match session.open_html("https://example.test/long-chain.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("expected page to load: {err}")
+
+        step("no job is dropped and the timer still runs after the chain")
+        # oracle: Chrome — "done2500 t"
+        val _ = session.advance_time(1)
+        expect(session.current_title).to_equal("done2500 t")

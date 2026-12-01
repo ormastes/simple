@@ -33,6 +33,7 @@ use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest,
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter, NATIVE_PROMISE_ALL_SETTLED, NATIVE_PROMISE_ANY}
 
 val JS_TIMER_TASK_LIMIT: i64 = 4096
 val JS_ANIMATION_FRAME_INTERVAL_MS: i64 = 16
@@ -57,6 +58,8 @@ fn _native_join_args(args: [JsValue]) -> text:
 
 impl JsInterpreter:
     me _dispatch_native_with_receiver(native_id: i64, this_val: JsValue, arg_vals: [JsValue], env: i64) -> JsValue:
+        if native_id <= -900 and native_id >= -999:
+            return self._dispatch_async_native(native_id, this_val, arg_vals, env)
         if native_id == NATIVE_ERROR_TO_STRING:
             return JsValue.String(v: self._native_error_to_string(this_val))
         if native_id == NATIVE_DOM_EVENT_TARGET_ADD:
@@ -8769,6 +8772,8 @@ impl JsInterpreter:
         self._define_method_on(promise_ctor_id, "reject", NATIVE_PROMISE_REJECT)
         self._define_method_on(promise_ctor_id, "all", NATIVE_PROMISE_ALL)
         self._define_method_on(promise_ctor_id, "race", NATIVE_PROMISE_RACE)
+        self._define_method_on(promise_ctor_id, "allSettled", NATIVE_PROMISE_ALL_SETTLED)
+        self._define_method_on(promise_ctor_id, "any", NATIVE_PROMISE_ANY)
         val proto_id = self.create_object()
         self._define_method_on(proto_id, "then", NATIVE_PROMISE_THEN)
         self._define_method_on(proto_id, "catch", NATIVE_PROMISE_CATCH)
@@ -8779,21 +8784,13 @@ impl JsInterpreter:
 
     me _native_promise_resolve(arg_vals: [JsValue]) -> JsValue:
         val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
-        match value:
-            JsValue.Object(id: obj_id):
-                match self.get_object_property(obj_id, "__simple_promise_host"):
-                    JsValue.Boolean(is_host):
-                        if is_host:
-                            return value
-                    _:
-                        pass_dn
-            _:
-                pass_dn
-        JsValue.Object(id: self._create_settled_promise_object(value, false))
+        self._promise_from_value(value)
 
     me _native_promise_reject(arg_vals: [JsValue]) -> JsValue:
         val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
-        JsValue.Object(id: self._create_settled_promise_object(value, true))
+        val promise_id = self._create_settled_promise_object(value, true)
+        self._track_unhandled_rejection(promise_id)
+        JsValue.Object(id: promise_id)
 
     # Promise.all / Promise.race aggregation. Each element is adopted through
     # `_native_promise_resolve` (host promises keep identity; plain values are
@@ -8891,6 +8888,8 @@ impl JsInterpreter:
         if _simple_fetch_state(agg_id, self.object_store) != "pending":
             return JsValue.Undefined
         val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
+        if self._promise_combinator_step(parts[0], agg_id, index, native_id == NATIVE_PROMISE_AGG_REJECT, value):
+            return JsValue.Undefined
         if native_id == NATIVE_PROMISE_AGG_REJECT:
             self._settle_promise(agg_id, value, true)
             return JsValue.Undefined

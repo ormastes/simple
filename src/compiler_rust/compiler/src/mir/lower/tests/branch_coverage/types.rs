@@ -28,7 +28,8 @@ fn tuple_with_mixed_types() {
 
 #[test]
 fn array_float_element_boxing() {
-    let mir = compile_to_mir("fn test():\n    val arr = [1.5, 2.5]\n").unwrap();
+    // `[f32]`: a `[f64]` literal bound to a `[f64]` slot is packed, not boxed.
+    let mir = compile_to_mir("fn test():\n    val arr = [1.5f32, 2.5f32]\n").unwrap();
     assert!(has_inst(&mir, |i| matches!(i, MirInst::BoxFloat { .. })));
 }
 
@@ -135,8 +136,8 @@ fn i64_word_lane_off_emits_no_word_lane_symbols() {
 
 #[test]
 fn array_index_dispatch() {
-    // `[i64]` reads go through the layout-aware signed accessor; any other
-    // element type keeps rt_array_get.
+    // `[i64]` reads go through the layout-aware signed accessor and `[f64]`
+    // reads through the packed-f64 accessor; neither uses rt_index_get.
     let mir = compile_to_mir("fn test():\n    val arr = [10, 20]\n    val x = arr[0]\n").unwrap();
     assert!(has_inst(&mir, |i| {
         matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_typed_words_i64_at"))
@@ -146,7 +147,7 @@ fn array_index_dispatch() {
     }));
     let mir = compile_to_mir("fn test():\n    val arr: [f64] = [10.0, 20.0]\n    val x = arr[0]\n").unwrap();
     assert!(has_inst(&mir, |i| {
-        matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_get"))
+        matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_typed_f64_at"))
     }));
     assert!(!has_inst(&mir, |i| {
         matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_index_get"))
@@ -381,7 +382,8 @@ fn text_times_int_lowers_to_string_repeat() {
 
 #[test]
 fn index_float_unboxing() {
-    let mir = compile_to_mir("fn test() -> f64:\n    val arr = [1.5, 2.5]\n    return arr[0]\n").unwrap();
+    // `[f32]`: a `[f64]` read is a raw double from the packed lane.
+    let mir = compile_to_mir("fn test() -> f32:\n    val arr = [1.5f32, 2.5f32]\n    return arr[0]\n").unwrap();
     assert!(has_inst(&mir, |i| matches!(i, MirInst::UnboxFloat { .. })));
 }
 

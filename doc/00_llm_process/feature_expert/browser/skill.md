@@ -117,6 +117,7 @@ current handoff notes.
     parser now supports `function name() {}` DECLARATIONS (it previously
     dropped them AND the statement after the closing brace). Gates:
     `browser_script_execution_spec.spl`, `browser_animation_clock_spec.spl`.
+    Promise / microtask / timer ordering: [js_async](../js_async/skill.md).
   - **Sandbox**: research + gap list in
     `doc/01_research/app/browser/browser_sandbox_model_research_2026-08-15.md`;
     page-script node natives (`require("process")`/`os`, `process.exit/cwd`)
@@ -562,6 +563,7 @@ Traps:
 - **Bytecode tier (`bytecode_tier.spl`, `_bytecode_run`):** plain global functions made of `var`, `if`, `while`, `return` and expressions are compiled on first call; anything else stays on the tree-walker (todo 597). A sub-expression that names no local is evaluated by the tree-walker in the global scope. Turn the tier off per interpreter with `interpreter.bytecode.enabled` (copy out, set, store back) to compare tiers; `bytecode.states[fn_id] >= 2` means compiled.
 - **A compiled call has no `Environment` and no call frame**, so anything that needs one (`this`, `arguments`, closures) must keep the function off the tier in `js_compile_function`.
 - **Coroutine bodies never compile:** `_bytecode_index` refuses a body whose first statement is the `__simple_coroutine:<kind>` directive the async/generator parser adds (`js_bc_coroutine_body`), so async functions and generators keep returning a Promise / generator. The tier is OFF by default (`js_bytecode_cache_new`) until todo 598: the walker keeps an undeclared assignment in the function frame where the tier makes a global, and the walker cannot just define the global because it does not hoist `var`.
+- **Page scripts run Node-compat OFF.** `script_runner` (`run_script_with_type`, `run_page_scripts`, `run_page_scripts_with_dom`) and `web_multi_script_engine` build their runtime with `js_browser_runtime_with_default_logger` (`JsRuntime.new_browser`), like `BrowserSession`; `js_runtime_with_default_logger` (Node compat ON, real host cwd/home/fs) is for Node-host specs only. Deny spec: `page_scripts_bom_globals_spec.spl`.
 
 ## Script turn pump (2026-12-01)
 

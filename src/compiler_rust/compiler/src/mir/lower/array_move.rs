@@ -366,6 +366,7 @@ pub(crate) fn compute_borrow_summary(
                 a: &a,
                 bad: HashSet::new(),
                 init_ok: HashSet::new(),
+                obj_init_ok: HashSet::new(),
                 deps: Some(Vec::new()),
                 fresh: None,
             };
@@ -556,6 +557,7 @@ fn compute_fresh_returns(
                 a: &a,
                 bad: HashSet::new(),
                 init_ok: HashSet::new(),
+                obj_init_ok: HashSet::new(),
                 deps: None,
                 fresh: Some(FreshScan {
                     exempt,
@@ -1597,6 +1599,10 @@ struct ReleaseScan<'x, 'a> {
     bad: HashSet<usize>,
     /// Locals whose (single) `Let` initializer is a fresh literal or a place.
     init_ok: HashSet<usize>,
+    /// Struct/class locals whose `Let` initializer is a constructor literal
+    /// of exactly the slot's type (`release_object_fields`). Kept apart from
+    /// `init_ok` so no array verdict depends on them.
+    obj_init_ok: HashSet<usize>,
     /// Summary mode (`compute_borrow_summary`): instead of consulting the
     /// summary, record each array local passed as a direct-call argument as
     /// `(local, callee, position, argument count)` and allow the mention.
@@ -1636,6 +1642,58 @@ impl ReleaseScan<'_, '_> {
     /// mention may dispatch elsewhere.
     fn typed_as_local(&self, receiver: &HirExpr, idx: usize) -> bool {
         receiver.ty == self.a.local_ty(idx)
+    }
+
+    /// Declared fields of a struct/class type whose literal lowers to one
+    /// `rt_alloc` block (`MirInst::StructInit`), else `None`. Generic
+    /// templates and `#[snapshot]` types are excluded.
+    fn release_object_fields(&self, ty: TypeId) -> Option<&[(String, TypeId)]> {
+        if matches!(ty, TypeId::STRING | TypeId::I64 | TypeId::ANY) {
+            return None;
+        }
+        match self.a.registry.get(ty) {
+            Some(HirType::Struct {
+                fields,
+                has_snapshot: false,
+                is_generic_template: false,
+                ..
+            }) => Some(fields.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Object release runs only in the plain release scan: the summary modes
+    /// (`deps`, `fresh`) keep their exact pre-existing verdicts.
+    fn object_mode(&self) -> bool {
+        self.deps.is_none() && self.fresh.is_none()
+    }
+
+    /// A struct/class-typed local: none of the array/string allowances
+    /// (`len`, scalar index) applies to it, since a user method or operator
+    /// can retain `self`.
+    fn is_object_local(&self, idx: usize) -> bool {
+        self.release_object_fields(self.a.local_ty(idx)).is_some()
+    }
+
+    /// `p.f` read or written on a struct/class local at its declared type,
+    /// with `f` a declared field of that exact type: the only mention an
+    /// object release candidate may have besides its `Let`. Freeing the
+    /// block later cannot invalidate the value read (fields are 8-byte
+    /// slots; a heap field value is its own allocation).
+    fn object_field_access(&self, e: &HirExpr) -> bool {
+        let HirExprKind::FieldAccess { receiver, field_index } = &e.kind else {
+            return false;
+        };
+        let HirExprKind::Local(idx) = &receiver.kind else {
+            return false;
+        };
+        let ty = self.a.local_ty(*idx);
+        self.object_mode()
+            && receiver.ty == ty
+            && self
+                .release_object_fields(ty)
+                .and_then(|fields| fields.get(*field_index))
+                .is_some_and(|(_, field_ty)| *field_ty == e.ty)
     }
 
     /// Loop invariants are not lowered today; a local they mention is
@@ -1738,6 +1796,16 @@ impl ReleaseScan<'_, '_> {
                 if literal || fresh_call || fresh_string {
                     self.init_ok.insert(*local_index);
                 }
+                // A constructor literal of exactly the slot's type. Lowering
+                // additionally confirms the stored register is that
+                // `StructInit`'s result (not an `@inject` constructor call).
+                if self.object_mode()
+                    && matches!(&value.kind, HirExprKind::StructInit { ty, .. } if *ty == slot_ty)
+                    && value.ty == slot_ty
+                    && self.release_object_fields(slot_ty).is_some()
+                {
+                    self.obj_init_ok.insert(*local_index);
+                }
                 if let Some(fresh_scan) = self.fresh.as_mut() {
                     if literal && !is_place(&value.kind) {
                         fresh_scan.init.insert(*local_index, None);
@@ -1752,10 +1820,11 @@ impl ReleaseScan<'_, '_> {
                     // `a[i] = scalar`
                     HirExprKind::Index { receiver, index } if matches!(receiver.kind, HirExprKind::Local(_)) => {
                         if let HirExprKind::Local(idx) = &receiver.kind {
-                            if !(is_release_scalar(target.ty)
-                                && is_release_scalar(value.ty)
-                                && is_release_index_ty(index.ty)
-                                && self.typed_as_local(receiver, *idx))
+                            if self.is_object_local(*idx)
+                                || !(is_release_scalar(target.ty)
+                                    && is_release_scalar(value.ty)
+                                    && is_release_index_ty(index.ty)
+                                    && self.typed_as_local(receiver, *idx))
                             {
                                 self.bad.insert(*idx);
                             }
@@ -1823,6 +1892,22 @@ impl ReleaseScan<'_, '_> {
         if scan_pure_string_consumer(self, e) {
             return;
         }
+        // A place taken by reference (`&p.f`, `new &T(p.f)`) may point into
+        // the block and outlive its release.
+        if let HirExprKind::Ref(inner) | HirExprKind::PointerNew { value: inner, .. } = &e.kind {
+            if self.object_mode() {
+                let mut locals = HashSet::new();
+                collect_locals_expr(inner, &mut locals);
+                for idx in locals {
+                    if self.is_object_local(idx) {
+                        self.bad.insert(idx);
+                    }
+                }
+            }
+        }
+        if self.object_field_access(e) {
+            return;
+        }
         match &e.kind {
             HirExprKind::Local(idx) => {
                 let result = self
@@ -1836,7 +1921,10 @@ impl ReleaseScan<'_, '_> {
             // `a[i]` read yielding a scalar.
             HirExprKind::Index { receiver, index } => {
                 if let HirExprKind::Local(idx) = &receiver.kind {
-                    if !(is_release_scalar(e.ty) && is_release_index_ty(index.ty) && self.typed_as_local(receiver, *idx))
+                    if self.is_object_local(*idx)
+                        || !(is_release_scalar(e.ty)
+                            && is_release_index_ty(index.ty)
+                            && self.typed_as_local(receiver, *idx))
                     {
                         self.bad.insert(*idx);
                     }
@@ -1854,10 +1942,11 @@ impl ReleaseScan<'_, '_> {
             } => {
                 if let HirExprKind::Local(idx) = &receiver.kind {
                     let read_only_method = matches!(method.as_str(), "len" | "char_count" | "byte_len");
-                    if !(read_only_method
-                        && args.is_empty()
-                        && is_release_index_ty(e.ty)
-                        && self.typed_as_local(receiver, *idx))
+                    if self.is_object_local(*idx)
+                        || !(read_only_method
+                            && args.is_empty()
+                            && is_release_index_ty(e.ty)
+                            && self.typed_as_local(receiver, *idx))
                     {
                         self.bad.insert(*idx);
                     }
@@ -2141,6 +2230,7 @@ impl Analysis<'_> {
             a: self,
             bad: HashSet::new(),
             init_ok: HashSet::new(),
+            obj_init_ok: HashSet::new(),
             deps: None,
             fresh: None,
         };
@@ -2153,9 +2243,13 @@ impl Analysis<'_> {
         for idx in uses {
             *total.entry(idx).or_insert(0) += 1;
         }
+        // Object candidates (`obj_init_ok`) join the same proof: one `Let`,
+        // no closure capture, and every other mention a field access
+        // (`ReleaseScan::object_field_access`); any escape marks them `bad`.
         let candidates: HashSet<usize> = scan
             .init_ok
             .iter()
+            .chain(scan.obj_init_ok.iter())
             .copied()
             .filter(|idx| {
                 *idx >= self.nparams
