@@ -77,6 +77,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.gpu.engine2d.backend_capability.{BackendCapability, backend_capability_default}
 use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name, file_exists, file_read_bytes_result}
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gc_async_mut.text_layout.font_renderer.{
     FontCacheStats, FontGlyphRun, FontRenderBatch, FontRenderConfig, FontRenderQuad, FontRenderer,
     FontExecutionPolicy,
@@ -3396,15 +3397,29 @@ class Engine2D with DrawIrRenderTarget:
         val n = w * h
         if n <= 0 or n > _GLYPH_QUAD_MEMO_MAX_PIXELS:
             return false
+        # Scratch ownership: `dst`, `uniform`, `cells` (unless the memo keeps
+        # it) and `patched` are fresh arrays only this function holds, and
+        # `draw_image` copies its pixels into the surface (the memo runs on the
+        # CPU lanes alone, `_glyph_quad_memo_eligible`). Under the seed JIT an
+        # array a function receives from a call is not freed when it returns,
+        # so each is released after its last read: four quad-sized arrays per
+        # glyph per frame otherwise (about 485 KB per paragraph at 1920x1080,
+        # doc/10_metrics/ui/gpu_offload/4k_sweep_2026-12-01.md). `composed` is
+        # never released: it is the memo's own entry, or becomes one.
         val dst = self.backend.read_pixels_region_raw(dst_x, dst_y, quad.width, quad.height)
         if dst.len() != n:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(dst)
             return false
         # Top-right: a left neighbour's overlap lands in the first columns.
         val bg = dst[w - 1]
         if (bg >> 24) != 0xFFu32:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(dst)
             return false
         val uniform: [u32] = [bg; n]
         val all_bg = dst == uniform
+        var cells_kept = false
         var cells: [u32] = [0u32; n]
         var row: i64 = 0
         # cpu-lane-loop-ok: one native span copy per quad row
@@ -3433,15 +3448,28 @@ class Engine2D with DrawIrRenderTarget:
                 _glyph_quad_memo_lcd = []
             _glyph_quad_memo_slots[key] = _glyph_quad_memo_cells.len()
             _glyph_quad_memo_cells = _glyph_quad_memo_cells.push(cells)
+            cells_kept = true
             _glyph_quad_memo_pixels = _glyph_quad_memo_pixels.push(composed)
             _glyph_quad_memo_lcd = _glyph_quad_memo_lcd.push(kind_lcd)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(uniform)
         if all_bg:
             self.draw_image(dst_x, dst_y, quad.width, quad.height, composed)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(dst)
+                if not cells_kept:
+                    heap_release_sole_u32_array(cells)
             return true
         val patched = _engine2d_glyph_quad_patch(composed, cells, dst, w, bg, quad.color, kind_lcd)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(dst)
+            if not cells_kept:
+                heap_release_sole_u32_array(cells)
         if patched.len() != n:
             return false
         self.draw_image(dst_x, dst_y, quad.width, quad.height, patched)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(patched)
         true
 
     me _draw_font_batch_cpu_suffix(x: i32, y: i32, batch: FontRenderBatch, submitted: i64) -> i64:

@@ -158,3 +158,9 @@ NOT visible to the caller — return the value through the handle
 `thread_spawn` must not call private fns of the defining module
 (`lambda_private_fn_visibility_at_callee_2026-11-12`; `_host_run_publish` is
 `pub` for that reason). The scheduler's work-stealing queues are still unused.
+
+## Browser script pump
+
+The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
+(`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.

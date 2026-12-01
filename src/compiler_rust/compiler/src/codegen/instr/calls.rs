@@ -3600,6 +3600,12 @@ pub fn text_arg_indices(func_name: &str) -> Option<&'static [usize]> {
         // doc/08_tracking/bug/seed_jit_host_dynlib_open_text_arg_not_split_2026-11-06.md
         "rt_host_dynlib_open" => Some(&[0]),
         "rt_host_dynlib_symbol" => Some(&[1]),
+        // `{expr:spec}` lowers to `rt_value_format_string(value, spec)` while
+        // both runtimes take `(value, spec_ptr, spec_len)`. Unsplit, the spec
+        // handle arrived as the pointer and the length as 0, so every spec was
+        // ignored. The LLVM lane reaches this table through its fallback. See
+        // doc/08_tracking/bug/native_fstring_format_spec_f64_prints_value_handle_2026-12-01.md
+        "rt_value_format_string" => Some(&[1]),
 
         "rt_linux_group_available_capacity_v1" => Some(&[0]),
         "rt_linux_group_parent_acquire_v1" => Some(&[0, 1]),
