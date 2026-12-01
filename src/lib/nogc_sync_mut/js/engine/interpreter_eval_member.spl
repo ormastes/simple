@@ -470,10 +470,35 @@ impl JsInterpreter:
         var receiver = this_val
         # Array methods applied to an array-like (`arguments`, NodeList)
         # run on a real array copy, as the generic Array.prototype methods do.
+        # A real array is its own receiver (`[].push.apply(arr, items)`
+        # mutates arr); a mutating method on an array-like writes the copy's
+        # elements and length back (`push.apply(this, elems)` in jQuery).
         val recv_obj_id = _get_obj_id(this_val)
-        if recv_obj_id >= 0 and _is_array_method(method) and method != "length":
-            receiver = self._array_like_to_array(recv_obj_id)
-        self.eval_call(JsExpression.Member(object: JsExpression.Literal(value: receiver), property: method), lit_args, env)
+        var array_like = false
+        match this_val:
+            JsValue.Array(_): pass_dn
+            _:
+                if recv_obj_id >= 0 and _is_array_method(method) and method != "length":
+                    receiver = self._array_like_to_array(recv_obj_id)
+                    array_like = true
+        val out = self.eval_call(JsExpression.Member(object: JsExpression.Literal(value: receiver), property: method), lit_args, env)?
+        val mutating = method == "push" or method == "pop" or method == "shift" or method == "unshift" or method == "splice" or method == "sort" or method == "reverse" or method == "fill"
+        if array_like and mutating:
+            val copy_id = _get_obj_id(receiver)
+            val new_len = self.object_store.array_length(copy_id)
+            var old_len = 0
+            match self.get_object_property(recv_obj_id, "length"):
+                JsValue.Number(n): old_len = f64_to_i64(n)
+                _: pass_dn
+            var wi = 0
+            while wi < new_len:
+                self.set_object_property(recv_obj_id, wi.to_text(), self.object_store.get_by_index(copy_id, wi))
+                wi = wi + 1
+            while wi < old_len:
+                self.object_store.remove_property(recv_obj_id, wi.to_text())
+                wi = wi + 1
+            self.set_object_property(recv_obj_id, "length", JsValue.Number(v: new_len.to_f64()))
+        Ok(out)
 
     # Number.prototype methods on a number receiver, or None.
     me _number_method_call(x: f64, method: text, arg_vals: [JsValue]) -> Option<JsValue>:
@@ -813,6 +838,19 @@ impl JsInterpreter:
                 Ok(v): return v
                 Err(_): return JsValue.Undefined
         raw
+
+    # `{...source}`: copy source's own enumerable properties (getters run),
+    # like Object.assign; null / undefined / primitives copy nothing.
+    me _copy_own_enumerables(target_id: i64, source: JsValue):
+        val source_id = self._js_prop_id(source)
+        if source_id < 0:
+            return
+        val src_obj = self.object_store.get_enumerable_object(source_id)
+        var pi = 0
+        while pi < src_obj.properties.len():
+            val prop = src_obj.properties[pi]
+            self.set_object_property(target_id, prop.key, self._own_slot_value(source_id, prop.key, prop.value))
+            pi = pi + 1
 
     # A fresh array holding `obj_id[0 .. length)`.
     me _array_like_to_array(obj_id: i64) -> JsValue:
@@ -1390,6 +1428,17 @@ impl JsInterpreter:
     me _write_member_value(obj_val: JsValue, property: text, rhs: JsValue):
         val obj_id = self._js_prop_id_w(obj_val)
         if obj_id >= 0:
+            # `a.length = n` drops the elements at n and above.
+            if property == "length":
+                match obj_val:
+                    JsValue.Array(_):
+                        match rhs:
+                            JsValue.Number(n):
+                                val new_len = f64_to_i64(n)
+                                if new_len >= 0 and new_len < self.object_store.array_length(obj_id):
+                                    self.object_store.truncate_array(obj_id, new_len)
+                            _: pass_dn
+                    _: pass_dn
             self._assign_object_property(obj_id, property, rhs)
 
     # Compound assignment `t op= v` (the parser marks it as value
@@ -1524,8 +1573,14 @@ impl JsInterpreter:
                                 idx = idx + 1
                                 si = si + 1
                         _:
-                            self.set_object_property(arr_id, "{idx}", spread_val)
-                            idx = idx + 1
+                            val spread_items = self._js_iteration_values(spread_val, env)?
+                            if val Some(items) = spread_items:
+                                for item in items:
+                                    self.set_object_property(arr_id, "{idx}", item)
+                                    idx = idx + 1
+                            else:
+                                self.set_object_property(arr_id, "{idx}", spread_val)
+                                idx = idx + 1
                 _:
                     val elem = self.eval_expression(elem_expr, env)?
                     self.set_object_property(arr_id, "{idx}", elem)
@@ -1541,8 +1596,24 @@ impl JsInterpreter:
         val len = properties.len()
         while i < len:
             val prop = properties[i]
+            # Reserved keys from _js_parser_object_member.
+            if prop.key == "[]":
+                match prop.value:
+                    JsExpression.Array(pair):
+                        val kv = self.eval_expression(pair[0], env)?
+                        val vv = self.eval_expression(pair[1], env)?
+                        self.set_object_property(obj_id, _js_computed_member_key(kv), vv)
+                    _: pass_dn
+                i = i + 1
+                continue
             val pv = self.eval_expression(prop.value, env)?
-            self.set_object_property(obj_id, prop.key, pv)
+            if prop.key == "...":
+                self._copy_own_enumerables(obj_id, pv)
+            elif prop.key.starts_with("__simple_get_") or prop.key.starts_with("__simple_set_"):
+                self.has_accessors = true
+                self._set_hidden_property(obj_id, prop.key, pv)
+            else:
+                self.set_object_property(obj_id, prop.key, pv)
             i = i + 1
         Ok(JsValue.Object(id: obj_id))
 

@@ -521,6 +521,15 @@ impl JsInterpreter:
         Ok(out)
 
     # Allocate a JS array holding `values`; returns its object id.
+    # `this` inside an arrow function: the `this` its creating function
+    # bound in the arrow's closure scope; the global object at top level.
+    me _arrow_lexical_this(closure_env: i64) -> JsValue:
+        if val Some(tv) = self.env_stack.get_var(closure_env, "this"):
+            return tv
+        if self.host_window_id >= 0:
+            return JsValue.Object(id: self.host_window_id)
+        JsValue.Undefined
+
     me _js_array_from(values: [JsValue]) -> i64:
         val arr_id = self.create_object()
         var i = 0
@@ -612,12 +621,14 @@ impl JsInterpreter:
             ai = ai + 1
         self.set_object_property(args_obj_id, "length", JsValue.Number(v: arg_vals.len().to_f64()))
         self.env_stack.define_var(fn_env, "arguments", JsValue.Object(id: args_obj_id))
-        self.env_stack.define_var(fn_env, "this", this_val)
+        # An arrow function has no own `this`: it keeps its creator's.
+        val call_this = if js_fn.is_arrow: self._arrow_lexical_this(js_fn.closure_env) else: this_val
+        self.env_stack.define_var(fn_env, "this", call_this)
         # A class constructor reached through super() keeps its own super.
         val invoke_super_fn = self._class_parent_fn(fn_id)
         if invoke_super_fn >= 0:
             self.env_stack.define_var(fn_env, "__simple_super", JsValue.Function(id: invoke_super_fn))
-        val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
+        val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: call_this)
         self.call_stack.push(frame)
         val saved = self.control_return
         self.control_return = false

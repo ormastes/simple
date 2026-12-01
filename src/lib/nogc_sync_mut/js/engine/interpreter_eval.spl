@@ -430,6 +430,31 @@ impl JsInterpreter:
         self.object_store.sync_prop_slots()
         JsValue.Object(id: obj_id)
 
+    # An engine-raised error travels as its "<Kind>Error: <message>" text; a
+    # catch clause binds it as a real error object (`e.name`, `e.message`,
+    # `e instanceof TypeError`). Any other thrown value is bound unchanged.
+    me _caught_error_value(thrown: JsValue) -> JsValue:
+        match thrown:
+            JsValue.String(s):
+                val colon = s.index_of(": ")
+                if colon <= 0:
+                    return thrown
+                val kind = s.substring(0, colon)
+                if kind != "TypeError" and kind != "ReferenceError" and kind != "RangeError" and kind != "SyntaxError" and kind != "Error":
+                    return thrown
+                match self.lookup_global_value(kind):
+                    Some(ctor):
+                        match ctor:
+                            JsValue.Function(fn_id):
+                                val proto_id = self._builtin_error_ctor_proto(fn_id)
+                                if proto_id < 0:
+                                    return thrown
+                                val msg = s.substring(colon + 2, s.byte_len())
+                                return self._construct_builtin_error(fn_id, proto_id, [JsValue.String(v: msg)])
+                            _: return thrown
+                    None: return thrown
+            _: return thrown
+
     me _is_non_constructor_fn(fn_id: i64) -> bool:
         var cur_id = fn_id
         var depth = 0
@@ -787,8 +812,14 @@ impl JsInterpreter:
                     # THROW a ReferenceError (see the Identifier arm above);
                     # typeof must suppress that throw too, otherwise browser
                     # runtime init (`typeof require + ...`) fails.
+                    val thrown_before = self.control_thrown
                     match self.eval_expression(operand, env):
                         Ok(v):
+                            if self.control_thrown and not thrown_before:
+                                # Unresolvable reference: typeof yields "undefined".
+                                self.control_thrown = false
+                                self.thrown_value = JsValue.Undefined
+                                return Ok(JsValue.String(v: "undefined"))
                             # Constructors modeled as namespace objects still
                             # report "function" per spec.
                             if name == "Promise" and typeof_value(v) == "object":
@@ -1923,6 +1954,8 @@ impl JsInterpreter:
                     var this_val = JsValue.Undefined
                     if is_member:
                         this_val = this_val_for_call
+                    if js_fn.is_arrow:
+                        this_val = self._arrow_lexical_this(js_fn.closure_env)
                     self.env_stack.define_var(fn_env, "this", this_val)
 
                     # Push call frame
