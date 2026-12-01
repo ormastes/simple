@@ -2584,8 +2584,8 @@ impl<'a> MirLowerer<'a> {
             }
             let mut order: Vec<&str> = Vec::new();
             for func in &hir.functions {
-                // Free functions only — methods are `Type.method`-qualified and
-                // cannot collide this way. Both `_`-prefixed private helpers AND
+                // Free functions and static methods; instance methods are
+                // skipped below. Both `_`-prefixed private helpers AND
                 // public functions are considered: the previous `_`-only gate
                 // left every colliding PUBLIC name with no `$dupN` variants at
                 // all, so its call sites fell through to plain last-write-wins.
@@ -2593,7 +2593,12 @@ impl<'a> MirLowerer<'a> {
                 // test/01_unit/compiler/driver/public_dup_signature_dispatch_spec.spl,
                 // where a caller that selectively imports `m1.pick(i64)` and
                 // passes an i64 executes `m2.pick(bool)`'s body instead.
-                if func.name.contains('.') {
+                // Only INSTANCE methods (`Type.method` with a `self` parameter)
+                // are skipped: they dispatch on the receiver. A static method
+                // `Type.m` is called directly by name, so overloads of it
+                // (`make(v: T)` beside `make(t: Thing)`) collide like free
+                // functions and need the same per-call-site selection.
+                if func.name.contains('.') && func.params.iter().any(|p| p.name == "self") {
                     continue;
                 }
                 let sig: Vec<TypeId> = func.params.iter().filter(|p| p.name != "self").map(|p| p.ty).collect();
