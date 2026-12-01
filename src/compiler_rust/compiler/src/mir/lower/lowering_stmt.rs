@@ -506,6 +506,22 @@ impl<'a> MirLowerer<'a> {
                         && value_ty == TypeId::STRING
                         && super::array_move::is_fresh_string_expr(val))
                     .then_some(vreg);
+                    // Object release: the register is the result of the
+                    // `StructInit` just emitted (one `rt_alloc` block), not an
+                    // `@inject` constructor call or a builtin conversion.
+                    let fresh_object_vreg = if matches!(val.kind, HirExprKind::StructInit { .. })
+                        && self.array_move_sites.block_release_locals.contains(&local_idx)
+                    {
+                        self.with_func(|func, current_block| {
+                            func.block_mut(current_block).is_some_and(|block| {
+                                matches!(block.instructions.last(),
+                                    Some(MirInst::StructInit { dest, .. }) if *dest == vreg)
+                            })
+                        })?
+                        .then_some(vreg)
+                    } else {
+                        None
+                    };
 
                     // Wrap value in union if assigning to a union type
                     let vreg = self.emit_union_wrap_if_needed(effective_declared_ty, value_ty, vreg)?;
@@ -564,7 +580,9 @@ impl<'a> MirLowerer<'a> {
                     };
 
                     if self.block_array_release
-                        && (fresh_array_vreg == Some(vreg) || fresh_string_vreg == Some(vreg))
+                        && (fresh_array_vreg == Some(vreg)
+                            || fresh_string_vreg == Some(vreg)
+                            || fresh_object_vreg == Some(vreg))
                         && self.array_move_sites.block_release_locals.contains(&local_idx)
                     {
                         self.block_release_ready.insert(local_idx, effective_declared_ty);
@@ -2889,6 +2907,45 @@ impl<'a> MirLowerer<'a> {
     }
 
     fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        let is_object = self
+            .type_registry
+            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })));
+        if is_object {
+            // A struct/class literal is an `rt_alloc` block tagged with bit
+            // 0 (`compile_struct_init`, vtable header included); field access
+            // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
+            return self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let value = func.new_vreg();
+                let mask = func.new_vreg();
+                let base = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: value,
+                    addr,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::ConstInt {
+                    dest: mask,
+                    value: !0x7i64,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: base,
+                    op: BinOp::BitAnd,
+                    left: value,
+                    right: mask,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_free"),
+                    args: vec![base],
+                });
+            });
+        }
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
             let value = func.new_vreg();

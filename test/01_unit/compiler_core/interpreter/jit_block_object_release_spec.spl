@@ -1,0 +1,242 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (S1 rule, extended to objects)
+#
+# The seed JIT allocates every class/struct literal with `rt_alloc` and, before
+# this fix, never freed one: a loop that built 1,000,000 short-lived
+# `Pt(x: i, y: 1)` grew RSS by ~72 MB (the interpreter stays flat).
+#
+# A struct/class local whose single `Let` stores a fresh constructor literal,
+# and whose every other mention is a field read or field write on it, is
+# released (`rt_free`) when its declaring statement list falls through or is
+# left by `break` / `continue` / `return`.
+#
+# Positive examples: 500,000 iterations stay under 16 MB of RSS growth (the
+# leak is ~36 MB for that count). Negative examples: the instance escapes
+# (array, field, global, return, alias, method receiver, closure), so it must
+# NOT be freed and every kept instance still reads its own values afterwards.
+#
+# @jit_spec_entry
+# RSS only moves on the JIT lane; the interpreter never leaked.
+
+use std.spec.step
+use std.io_runtime.{file_exists, file_read}
+
+class Pt:
+    x: i64
+    y: i64
+
+    fn sum() -> i64:
+        self.x + self.y
+
+    fn keep():
+        g_kept.push(self)
+
+class Named:
+    name: text
+    n: i64
+
+class Box2:
+    cell: Pt
+    tag: i64
+
+var g_kept: [Pt] = []
+var g_last: Pt = Pt(x: 0, y: 0)
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    -1
+
+# ---- positive bodies: the instance dies in its iteration ----------------------
+
+fn p_read(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val p = Pt(x: i, y: 1)
+        acc = acc + p.x + p.y
+        i = i + 1
+    acc
+
+fn p_write(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        var p = Pt(x: i, y: 0)
+        p.y = 2
+        acc = acc + p.y
+        i = i + 1
+    acc
+
+fn p_text_field(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val q = Named(name: "ab", n: i)
+        acc = acc + q.name.len() + q.n - i
+        i = i + 1
+    acc
+
+fn p_continue(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        i = i + 1
+        val p = Pt(x: i, y: 1)
+        if p.x % 2 == 0:
+            continue
+        acc = acc + p.y
+    acc
+
+fn p_early_return(n: i64) -> i64:
+    val p = Pt(x: n, y: 3)
+    if p.x > 10:
+        return p.y
+    p.x
+
+fn p_return_calls(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        acc = acc + p_early_return(i % 20)
+        i = i + 1
+    acc
+
+# ---- negative bodies: the instance escapes and must stay alive ----------------
+
+fn n_array() -> i64:
+    var keep: [Pt] = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 7)
+        keep.push(p)
+        i = i + 1
+    var acc = 0
+    for k in keep:
+        acc = acc + k.x + k.y
+    acc
+
+fn n_field() -> i64:
+    var boxes: [Box2] = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 1)
+        var b = Box2(cell: Pt(x: 0, y: 0), tag: i)
+        b.cell = p
+        boxes.push(b)
+        i = i + 1
+    var acc = 0
+    for b in boxes:
+        acc = acc + b.cell.x + b.tag
+    acc
+
+fn n_global() -> i64:
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 5)
+        g_last = p
+        i = i + 1
+    g_last.x + g_last.y
+
+fn mk_kept_pt(i: i64) -> Pt:
+    val p = Pt(x: i, y: 2)
+    p
+
+fn n_return() -> i64:
+    var keep: [Pt] = []
+    var i = 0
+    while i < 1000:
+        keep.push(mk_kept_pt(i))
+        i = i + 1
+    var acc = 0
+    for k in keep:
+        acc = acc + k.x + k.y
+    acc
+
+fn n_alias() -> i64:
+    var keep: [Pt] = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 3)
+        val q = p
+        keep.push(q)
+        i = i + 1
+    var acc = 0
+    for k in keep:
+        acc = acc + k.x + k.y
+    acc
+
+fn n_method() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 4)
+        p.keep()
+        acc = acc + p.sum()
+        i = i + 1
+    var acc2 = 0
+    for k in g_kept:
+        acc2 = acc2 + k.x + k.y
+    acc + acc2
+
+fn n_closure() -> i64:
+    var fs: [fn() -> i64] = []
+    var i = 0
+    while i < 1000:
+        val p = Pt(x: i, y: 6)
+        fs.push(\: p.x + p.y)
+        i = i + 1
+    var acc = 0
+    for f in fs:
+        acc = acc + f()
+    acc
+
+describe "seed JIT releases a short-lived class instance":
+    it "field reads: 500,000 instances stay under 16 MB of RSS growth":
+        step("Verify: the loop result is exact and RSS does not grow per instance")
+        var acc = p_read(1000)
+        val before = _rss_kb()
+        acc = acc + p_read(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(124999750000 + 499500 + 1000 + 500000)
+        expect(before > 0).to_equal(true)
+        print "[rss] class instance x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+    it "field writes and a text field":
+        step("Verify: written fields read back and text fields survive the read")
+        expect(p_write(1000)).to_equal(2000)
+        expect(p_text_field(1000)).to_equal(2000)
+
+    it "continue and early return release on their own edge":
+        step("Verify: exact results across continue and return exits")
+        expect(p_continue(1000)).to_equal(500)
+        expect(p_return_calls(1000)).to_equal(4100)
+
+describe "seed JIT keeps a class instance that escapes":
+    it "pushed into an array":
+        expect(n_array()).to_equal(499500 + 7000)
+
+    it "stored into another object's field":
+        expect(n_field()).to_equal(499500 + 499500)
+
+    it "stored into a global":
+        expect(n_global()).to_equal(999 + 5)
+
+    it "returned from the declaring function":
+        expect(n_return()).to_equal(499500 + 2000)
+
+    it "aliased by another local":
+        expect(n_alias()).to_equal(499500 + 3000)
+
+    it "registered by its own method":
+        expect(n_method()).to_equal(2 * (499500 + 4000))
+
+    it "captured by a closure":
+        expect(n_closure()).to_equal(499500 + 6000)

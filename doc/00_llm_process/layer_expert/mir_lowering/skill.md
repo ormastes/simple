@@ -1040,3 +1040,23 @@ was removed: it discarded value-returning `merge` results. Bug:
   no concat (seen 2026-12-01).
 - Spec: `test/01_unit/compiler/mir/string_temp_drop_spec.spl` (asserts no MIR
   lowering errors, so a fixture that fails to lower cannot pass vacuously).
+
+## 2026-12-01 — JIT block-end release of struct/class locals
+
+- A struct/class literal is `MirInst::StructInit` -> `rt_alloc` block tagged
+  with bit 0 (vtable at offset 0 of the same block). Nothing freed it before
+  its transient scope ended: ~72 bytes per instance, linear
+  (bug `seed_jit_class_instance_never_freed_2026-12-01.md`).
+- `ReleaseScan.obj_init_ok`: a local whose single `Let` is a `StructInit` of
+  exactly its non-generic, non-snapshot `HirType::Struct` joins the S1
+  candidates. Its only allowed mention is `p.f` (read or write target) at
+  the declared field type (`object_field_access`); method receivers
+  (including a user `len()`), index, arguments, aliases, stores and returns
+  all mark it bad. Summary modes (`deps`, `fresh`) skip it.
+- Lowering trusts the slot only when the stored register is the `dest` of the
+  `StructInit` just emitted (not an `@inject` constructor call). Release =
+  `Load(I64)`, `& !0x7`, `rt_free` (no new `rt_*` symbol).
+- Not covered: receivers, call arguments, factory results, unbound
+  temporaries, module-init loops, and the field values of a freed block.
+- Specs: `jit_block_object_release_spec.spl` (RSS budget + escape cases; run
+  it with `SIMPLE_MEM_HARDEN=1` too), `object_release_tests.rs`.
