@@ -1,9 +1,15 @@
 use std.spec.*
+use std.nogc_sync_mut.composition.abi_digest.{simple_abi_digest_to_hex_v1}
+use std.nogc_sync_mut.composition.provider_contract.{SimpleAbiDigest256V1}
 use std.nogc_sync_mut.composition.environment_variants.contracts_v1.*
 use std.nogc_sync_mut.composition.environment_variants.artifact_admission_v1.*
 use std.nogc_sync_mut.composition.environment_variants.publication_admission_v1.*
 use std.nogc_sync_mut.composition.environment_variants.receipt_v1.*
 use std.nogc_sync_mut.composition.environment_variants.receipt_publication_bridge_v1.*
+use std.nogc_sync_mut.composition.environment_variants.signed_native_publication_v1.{
+    environment_signed_native_binding_evidence_v1, environment_validate_signed_native_publication_v1
+}
+use std.nogc_sync_mut.sffi.admission.{SffiExpectedNativeImageV1}
 
 fn d(value: u64) -> EnvironmentDigest256V1:
     EnvironmentDigest256V1(w0: value, w1: 0u64, w2: 0u64, w3: 0u64)
@@ -122,3 +128,47 @@ describe "Receipt publication bridge V1":
         expect(environment_receipt_mark_admitted_mapping_v1(
             eligible, receipt_identity, admission_b, 42u64))
             .to_equal(Err(EnvironmentReceiptPublicationBridgeErrorV1.MappingPlanMismatch))
+
+
+describe "Published signed native image":
+    it "binds the root file and dependency closure to one exact signed evidence record":
+        val signed = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val other = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val id = identity(7u64)
+        var published = admission(7u64)
+        var root = artifact_evidence()
+        var trust = trust_receipt()
+        val binding = environment_signed_native_binding_evidence_v1(
+            id.provider_identity, id.variant_identity, id.artifact_digest,
+            published.dependency_closure_digest, signed).unwrap()
+        val encoded = simple_abi_digest_to_hex_v1(SimpleAbiDigest256V1(
+            w0: binding.w0, w1: binding.w1, w2: binding.w2, w3: binding.w3))
+        expect(encoded).to_equal("526f73167a1ee791b776fa2ffb493fe3b953edf0ed9ae64674db826e61260d26")
+        trust.verification_evidence_digest = binding
+        root.trust_receipt = trust
+        published.admitted_artifacts = [root]
+        var expected = SffiExpectedNativeImageV1(provider_identity: "test.provider",
+            target_identity: "aarch64-linux",
+            artifact_sha256: "0000000000000003000000000000000000000000000000000000000000000000",
+            abi_registry_sha256: other, signed_evidence_sha256: signed,
+            verification_report_sha256: other)
+        val eligible = environment_validate_signed_native_publication_v1(
+            discovered(7u64), id, published, expected).unwrap()
+        expect(eligible.state).to_equal(EnvironmentVariantReceiptStateV1.Eligible)
+        expect(eligible.mapping_handle).to_equal(0u64)
+
+        expected.signed_evidence_sha256 = other
+        expect(environment_validate_signed_native_publication_v1(
+            discovered(7u64), id, published, expected))
+            .to_equal(Err("environment-signed-native-dependency-closure-mismatch"))
+
+        expected.signed_evidence_sha256 = signed
+        published.dependency_closure_digest = d(99u64)
+        expect(environment_validate_signed_native_publication_v1(
+            discovered(7u64), id, published, expected))
+            .to_equal(Err("environment-signed-native-dependency-closure-mismatch"))
+
+        expected.artifact_sha256 = other
+        expect(environment_validate_signed_native_publication_v1(
+            discovered(7u64), id, published, expected))
+            .to_equal(Err("environment-signed-native-artifact-mismatch"))

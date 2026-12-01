@@ -2,11 +2,14 @@
 
 use std.common.processing.arrow_primitive_slice.{
     ProcessingArrowPrimitiveSlice, ProcessingArrowValidity,
-    processing_arrow_materialize_u32, processing_arrow_materialize_present_f16
+    processing_arrow_materialize_u32, processing_arrow_materialize_f64, processing_arrow_materialize_present_f16, processing_arrow_materialize_selection_f16
 }
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
 use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
-use std.common.processing.selection_tile_ir.{ProcessingSelectionTileIr, processing_selection_tile_validate_inputs}
+use std.common.processing.selection_tile_ir.{
+    ProcessingSelectionTileIr, ProcessingSelectionTilePresenceIrV2, processing_selection_tile_validate_inputs,
+    processing_selection_tile_validate_presence_v2
+}
 
 # @allow(primitive_api) These metadata fields preserve Arrow schema flags, child count and encoding markers.
 pub struct ProcessingArrowFieldSchema:
@@ -83,6 +86,15 @@ pub fn processing_arrow_read_u32_field(batch: ProcessingArrowRecordBatch, name: 
     val column = _field_slice(batch, indices, name, "I", false)?
     _materialize_u32_field(batch, indices, name, column)
 
+pub fn processing_arrow_read_f64_field(batch: ProcessingArrowRecordBatch, name: text) -> Result<[f64?], text>:
+    val indices = _field_indices(batch)?
+    val column = _field_slice(batch, indices, name, "g", false)?
+    match processing_arrow_materialize_f64(column, batch.fields[indices[name]].flags == 0, batch.schema.flags == 0):
+        case Ok(values): Ok(values)
+        case Err(reason):
+            if reason == "arrow-primitive-unexpected-null": return Err("arrow-record-unexpected-null:" + name)
+            Err(reason)
+
 # @allow(primitive_api) The range endpoints and epilogue flag bind directly to the existing scan and GEMM descriptors.
 pub fn processing_arrow_selection_tile_ir(batch: ProcessingArrowRecordBatch, key: text, operand: text,
         minimum: u32, maximum: u32, right: [u16], relu: bool) -> Result<ProcessingSelectionTileIr, text>:
@@ -95,3 +107,33 @@ pub fn processing_arrow_selection_tile_ir(batch: ProcessingArrowRecordBatch, key
     val scan = ProcessingDbFilterU32Ir(values: keys.values, minimum: minimum, maximum: maximum)
     processing_selection_tile_validate_inputs(scan, binary16)?
     Ok(ProcessingSelectionTileIr(scan: scan, left: binary16, right: right, relu: relu))
+
+# @allow(primitive_api) Endpoints and epilogue keep their existing numeric semantics.
+pub fn processing_arrow_selection_tile_presence_ir_v2(batch: ProcessingArrowRecordBatch, key: text, operand: text,
+        minimum: u32, maximum: u32, right: [u16], relu: bool) -> Result<ProcessingSelectionTilePresenceIrV2, text>:
+    """Admit nullable keys while retaining each visible Arrow row's logical ordinal."""
+    if minimum > maximum: return Err("db-filter-range-invalid")
+    val indices = _field_indices(batch)?
+    val key_slice = _field_slice(batch, indices, key, "I", false)?
+    val operand_slice = _field_slice(batch, indices, operand, "e", false)?
+    val keys = _materialize_u32_field(batch, indices, key, key_slice)?
+    val operand_field = batch.fields[indices[operand]]
+    val left = match processing_arrow_materialize_selection_f16(operand_slice, keys.present,
+            operand_field.flags == 0, batch.schema.flags == 0):
+        case Ok(values): values
+        case Err(reason):
+            if reason == "arrow-primitive-unexpected-null":
+                return Err("arrow-record-unexpected-null:" + operand)
+            return Err(reason)
+    var frozen_right: [u16] = []
+    for value in right:
+        frozen_right.push(value)
+    val operand_presence: [bool]? = if operand_field.flags == 0: None else: Some(left.present)
+    val result = ProcessingSelectionTilePresenceIrV2(keys: keys, minimum: minimum, maximum: maximum,
+        left: left.values, right: frozen_right, relu: relu, left_present: operand_presence)
+    match processing_selection_tile_validate_presence_v2(result):
+        case Ok(_): Ok(result)
+        case Err(reason):
+            if reason == "selection-tile-selection-operand-null":
+                return Err("arrow-record-selection-operand-null:" + operand)
+            Err(reason)

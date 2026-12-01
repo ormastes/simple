@@ -1,13 +1,19 @@
 # Request-owned collection metadata and pre-MIR HIR evidence.
 # The caller supplies source bytes and independently resolved bindings once;
 # no filesystem, environment, source-name inference or rewrite is performed.
+use compiler.driver.processing_query_expansion.{expand_processing_query_module}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.semantics.perf_facts.types.{CollectionOperationRegistry}
 use compiler.semantics.perf_facts.registry.{
     CollectionRegistryBindingV1, collection_registry_parse, collection_registry_bind_modules
 }
-use compiler.semantics.perf.collection_plan_analysis.{analyze_collection_module_v1}
-use compiler.hir.hir_types.{SymbolId}
+use compiler.semantics.perf.collection_plan_analysis.{analyze_collection_module_v1, collection_has_declared_u32_ranges, collection_scope_u32_ranges}
+use compiler.hir.hir_types.{SymbolId, HirModule}
+use compiler.hir.hir_codec.{hir_module_encode}
+use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
+use compiler.semantics.perf.collection_u32_column.{collection_declared_u32_range_indexed}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.processing.declared_u32_column.{ProcessingDeclaredU32Range}
 
 use compiler.driver.collection_driver_binding_v1.{collection_driver_validate_binding_v1}
 
@@ -46,6 +52,16 @@ impl CompilerDriver:
         self.collection_archived_analyses = {}
         if not hir_phase_admitted:
             return false
+        var expansions: Dict<text, HirModule> = {}
+        for name in self.ctx.hir_modules.keys():
+            match expand_processing_query_module(self.ctx.hir_modules[name]):
+                case Ok(Some(expanded)): expansions[name] = expanded
+                case Ok(None): ()
+                case Err(reason):
+                    self.ctx.add_error(reason)
+                    return false
+        for name in expansions.keys():
+            self.ctx.hir_modules[name] = expansions[name]
         if not self.collection_registry_configured:
             return true
         if self.collection_registry_error != "":
@@ -92,7 +108,40 @@ impl CompilerDriver:
                 self.collection_registries[module.path]
             else:
                 CollectionOperationRegistry.new(self.collection_registry_version)
-            self.collection_analyses[name] = analyze_collection_module_v1(module, registry)
+            var analysis = analyze_collection_module_v1(module, registry)
+            if collection_has_declared_u32_ranges(analysis):
+                val encoded = hir_module_encode(module)
+                if encoded != "":
+                    analysis = collection_scope_u32_ranges(module, analysis, sha256_text(encoded))
+            self.collection_analyses[name] = analysis
         true
+
+    me declared_u32_ranges_for_module(module_name: text) -> Result<Dict<i64, ProcessingDeclaredU32Range>, text>:
+        """Return a detached descriptor per eligible plan, verifying the live HIR once for the region."""
+        if not self.collection_analyses.has(module_name) or not self.ctx.hir_modules.has(module_name):
+            return Err("collection-column-module-unavailable")
+        val analysis = self.collection_analyses[module_name]
+        var descriptors: Dict<i64, ProcessingDeclaredU32Range> = {}
+        if not collection_has_declared_u32_ranges(analysis): return Ok(descriptors)
+        if analysis.declaration_body_digest == "":
+            return Err("collection-column-module-encoding-unavailable")
+        val module = self.ctx.hir_modules[module_name]
+        # Resolution can replace ctx.hir_modules[name] independently of the stored analysis.
+        # Verify the original admission before exporting any plan in the module.
+        val encoded = hir_module_encode(module)
+        if encoded == "" or sha256_text(encoded) != analysis.declaration_body_digest:
+            return Err("collection-column-analysis-stale")
+        val declarations = U32DeclarationIndex.new(module.structs)
+        for index in analysis.declared_u32_ranges.keys():
+            if index < 0 or index >= analysis.plans.len():
+                return Err("collection-column-analysis-stale")
+            val projected = collection_declared_u32_range_indexed(analysis.plans[index], module.path,
+                analysis.declaration_body_digest, declarations)?
+            val original = analysis.declared_u32_ranges[index]
+            if projected.schema != original.schema or projected.member != original.member or
+                    projected.minimum != original.minimum or projected.maximum != original.maximum:
+                return Err("collection-column-analysis-stale")
+            descriptors[index] = projected
+        Ok(descriptors)
 
 export collection_driver_validate_binding_v1

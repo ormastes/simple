@@ -1,0 +1,51 @@
+"""Scalar-equality projection of optional binary64 keys to shared U32 operations."""
+
+use std.common.binary_io.{f64_to_bits}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+
+pub struct ProcessingDbF64EqualityKeys:
+    first: ProcessingDbJoinU32Column
+    second: ProcessingDbJoinU32Column
+
+val _MAX_ROWS_PER_COLUMN: i64 = 16777216
+val _MAGNITUDE: u64 = 0x7fffffffffffffffu64
+val _INFINITY: u64 = 0x7ff0000000000000u64
+
+pub fn processing_db_f64_equality_keys(first: [f64?], second: [f64?]) -> Result<ProcessingDbF64EqualityKeys, text>:
+    """Encode both batches in one equality domain, in input order.
+
+    Scalar equality merges signed zeros. Every present NaN gets its own code,
+    including repeated payloads. Missingness stays in the presence column and
+    is decided by the receiving operation's missing-key policy.
+    """
+    if first.len() > _MAX_ROWS_PER_COLUMN or second.len() > _MAX_ROWS_PER_COLUMN:
+        return Err("db-f64-equality-key-input-limit")
+    var dictionary: Dict<i64, i64> = {}
+    var next_code: i64 = 0
+    var columns: [ProcessingDbJoinU32Column] = []
+    for source in [first, second]:
+        var values: [u32] = []
+        var present: [bool] = []
+        for item in source:
+            if item.is_none():
+                values.push(0u32)
+                present.push(false)
+                continue
+            val bits = f64_to_bits(item.unwrap())
+            val magnitude = bits & _MAGNITUDE
+            var code = next_code
+            if magnitude > _INFINITY:
+                next_code = next_code + 1
+            else:
+                val unsigned_key = magnitude as i64
+                val key = if magnitude != 0u64 and bits > _MAGNITUDE: -1i64 - unsigned_key else: unsigned_key
+                if dictionary.has(key):
+                    code = dictionary[key]
+                else:
+                    dictionary[key] = code
+                    next_code = next_code + 1
+            # At most two bounded input columns contribute codes.
+            values.push(code as u32)
+            present.push(true)
+        columns.push(ProcessingDbJoinU32Column(values: values, present: present))
+    Ok(ProcessingDbF64EqualityKeys(first: columns[0], second: columns[1]))

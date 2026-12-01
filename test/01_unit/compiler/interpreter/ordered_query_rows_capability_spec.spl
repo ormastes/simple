@@ -1,0 +1,75 @@
+use std.spec.{describe, it, expect}
+use compiler.core.interpreter.mod.{core_interpret}
+use compiler.core.interpreter.eval.{eval_get_error, eval_has_error}
+use compiler.core.interpreter.value.{val_get_int}
+
+val rows_header = "use std.common.core.collections.{List as RowList}\nstruct Row:\n    score: u32\n"
+val bracket_diagnostic = "collection query bracket requires an array of records"
+
+describe "Ordered row capabilities in the core interpreter":
+    it "projects empty and populated standard Lists through a typed alias and function return":
+        val source = rows_header + "fn forward(rows: RowList<Row>) -> RowList<Row>:\n    rows\n" +
+            "fn main() -> i64:\n    var rows: RowList<Row> = RowList.new()\n    val alias = forward(rows)\n" +
+            "    val first = alias[.score]\n    rows.push(Row(score: 7u32))\n    rows.push(Row(score: 5u32))\n" +
+            "    val second = forward(alias)[.score]\n    if first.len() != 0 or second.len() != 2: return 0\n" +
+            "    if second[0] != 7u32 or second[1] != 5u32: return 0\n    417\n"
+        val result = core_interpret(source, "ordered_list_alias.spl")
+        expect(eval_has_error()).to_equal(false)
+        expect(val_get_int(result)).to_equal(417)
+
+    it "refuses an empty standard List of primitives":
+        val source = rows_header + "fn main() -> i64:\n    val rows: RowList<u32> = RowList.new()\n    val bad = rows[.score]\n    1\n"
+        _ = core_interpret(source, "ordered_list_primitive.spl")
+        expect(eval_has_error()).to_equal(true)
+        expect(eval_get_error()).to_contain(bracket_diagnostic)
+
+    it "rejects a malformed declaration before invoking its callback":
+        val source = "struct Row:\n    score: u32\nclass Source:\n    items: [Row]\n" +
+            "    pub fn ordered_query_rows_v1(extra: i64 = 0) -> [Row]:\n        panic(\"invalid callback invoked\")\n        self.items\n" +
+            "fn main() -> i64:\n    val source = Source(items: [])\n    val bad = source[.score]\n    1\n"
+        _ = core_interpret(source, "ordered_invalid_method.spl")
+        expect(eval_has_error()).to_equal(true)
+        expect(eval_get_error()).to_contain(bracket_diagnostic)
+
+    it "accepts a declared instance snapshot method on a custom class":
+        val source = "struct Row:\n    score: u32\nclass Source:\n    items: [Row]\n" +
+            "    pub fn ordered_query_rows_v1() -> [Row]:\n        self.items\n" +
+            "fn main() -> i64:\n    val source = Source(items: [Row(score: 7u32), Row(score: 5u32)])\n" +
+            "    val scores = source[.score]\n    if scores.len() != 2: return 0\n" +
+            "    if scores[0] != 7u32 or scores[1] != 5u32: return 0\n    421\n"
+        val result = core_interpret(source, "ordered_instance_member.spl")
+        expect(eval_has_error()).to_equal(false)
+        expect(val_get_int(result)).to_equal(421)
+
+    it "does not treat an owner-local free function as a declared snapshot method":
+        val source = "struct Row:\n    score: u32\nclass Source:\n    items: [Row]\n" +
+            "pub fn Source__ordered_query_rows_v1(self: Source) -> [Row]:\n    self.items\n" +
+            "fn main() -> i64:\n    val source = Source(items: [Row(score: 9u32)])\n" +
+            "    val direct = Source__ordered_query_rows_v1(source)\n    if direct.len() != 1: return 0\n" +
+            "    val bad = source[.score]\n    bad.len()\n"
+        _ = core_interpret(source, "ordered_flattened_free_function.spl")
+        expect(eval_has_error()).to_equal(true)
+        expect(eval_get_error()).to_contain(bracket_diagnostic)
+
+    it "does not turn an erased function result into a fresh generic construction":
+        val source = rows_header + "fn erased() -> any:\n    RowList.new()\n" +
+            "fn main() -> i64:\n    val rows: RowList<Row> = erased()\n    val bad = rows[.score]\n    1\n"
+        _ = core_interpret(source, "ordered_erased_result.spl")
+        expect(eval_has_error()).to_equal(true)
+        expect(eval_get_error()).to_contain(bracket_diagnostic)
+
+    it "retains the row declaration for eager global val and var factories":
+        val source = rows_header + "val empty: RowList<Row> = RowList.new()\nvar active: RowList<Row> = RowList.new()\n" +
+            "fn main() -> i64:\n    val before = empty[.score]\n    val alias = active\n    alias.push(Row(score: 9u32))\n" +
+            "    val after = active[.score]\n    if before.len() != 0 or after.len() != 1: return 0\n" +
+            "    if after[0] != 9u32: return 0\n    419\n"
+        val result = core_interpret(source, "ordered_global_val_var.spl")
+        expect(eval_has_error()).to_equal(false)
+        expect(val_get_int(result)).to_equal(419)
+
+    it "refuses to retag an existing generic instance in a global initializer":
+        val source = rows_header + "struct Other:\n    score: u32\n" +
+            "val original: RowList<Row> = RowList.new()\nval other: RowList<Other> = original\nfn main() -> i64:\n    1\n"
+        _ = core_interpret(source, "ordered_global_conflicting_alias.spl")
+        expect(eval_has_error()).to_equal(true)
+        expect(eval_get_error()).to_contain("ordered collection instantiation mismatch")

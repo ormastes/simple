@@ -1,0 +1,193 @@
+"""Typed record joins over one borrowed, caller-serialized SOSIX scope."""
+
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingCompletion, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket,
+    processing_take_as_result, processing_ticket_snapshot
+}
+use std.common.processing.db_f64_equality_keys.{processing_db_f64_equality_keys}
+use std.common.processing.db_text_equality_keys.{processing_db_text_equality_keys}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind, ProcessingDbJoinU32Ir}
+use std.common.processing.db_join_u32_records.{
+    ProcessingDbJoinedRow, processing_db_gather_joined_records, processing_db_join_u32_key_column,
+    processing_db_join_snapshot_rows
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+struct ProcessingU32RecordJoinRows<L, R>:
+    rows: [ProcessingDbJoinedRow<L, R>]
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+    device_readback_bytes: u64?
+
+struct _ProcessingU32JoinBatches<L, R>:
+    left: [L]
+    right: [R]
+
+fn _gather_record_join<L, R>(batches: _ProcessingU32JoinBatches<L, R>,
+        completed: ProcessingSosixResult) -> Result<ProcessingU32RecordJoinRows<L, R>, text>:
+    match completed.output:
+        case ProcessingCpuOutput.JoinU32(pairs):
+            val rows = processing_db_gather_joined_records(batches.left, batches.right, pairs)?
+            Ok(ProcessingU32RecordJoinRows<L, R>(rows: rows, completion: completed.completion,
+                origin: completed.origin, device: completed.device, device_readback_bytes: completed.device_readback_bytes))
+        case _: Err("processing-join-output-kind-mismatch")
+
+class ProcessingU32RecordJoin<L, R>:
+    operations: ProcessingReadyOperationsV1
+    accepted_ticket: ProcessingTicket
+    var retained: _ProcessingU32JoinBatches<L, R>?
+
+    fn ticket() -> ProcessingTicket:
+        processing_ticket_snapshot(self.accepted_ticket)
+
+    fn observe() -> Result<ProcessingObservation, text>:
+        if self.retained.is_none():
+            return Err("processing-join-stale-ticket")
+        self.operations.observe(self.accepted_ticket)
+
+    me take_records_with_disposition() -> ProcessingTakeDisposition<ProcessingU32RecordJoinRows<L, R>>:
+        val batches = match self.retained:
+            case Some(value): value
+            case None: return ProcessingTakeDisposition.Retained("processing-join-stale-ticket")
+        match self.operations.take_result_with_disposition(self.accepted_ticket):
+            case ProcessingTakeDisposition.Retained(reason):
+                ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                self.retained = None
+                match result:
+                    case Err(error): ProcessingTakeDisposition.Consumed(Err(error))
+                    case Ok(completed): ProcessingTakeDisposition.Consumed(_gather_record_join(batches, completed))
+
+    me take_records() -> Result<ProcessingU32RecordJoinRows<L, R>, text>:
+        processing_take_as_result(self.take_records_with_disposition())
+
+    # @allow(primitive_api) Reports whether this borrowed stage has released its accepted batches.
+    fn shutdown() -> bool:
+        self.retained.is_none()
+
+fn _prepare_and_submit_record_join<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], ir: ProcessingDbJoinU32Ir, snapshotted: bool) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    if left.len() != ir.left.values.len():
+        return Err("processing-join-left-record-column-length-mismatch")
+    if right.len() != ir.right.values.len():
+        return Err("processing-join-right-record-column-length-mismatch")
+    val plan = operations.prepare(ProcessingCpuOperation.JoinU32(ir))?
+    val retained_left = if snapshotted: left else: processing_db_join_snapshot_rows(left)
+    val retained_right = if snapshotted: right else: processing_db_join_snapshot_rows(right)
+    val batches = _ProcessingU32JoinBatches<L, R>(left: retained_left, right: retained_right)
+    val ticket = operations.submit(plan)?
+    Ok(ProcessingU32RecordJoin<L, R>(operations: operations, accepted_ticket: processing_ticket_snapshot(ticket),
+        retained: Some(batches)))
+
+fn processing_submit_u32_record_join_ready<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], ir: ProcessingDbJoinU32Ir) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    """Retain membership of both batches before publishing a positional join."""
+    _prepare_and_submit_record_join(operations, left, right, ir, false)
+
+fn processing_submit_u32_join_by_ready<L, R>(operations: ProcessingReadyOperationsV1, left: [L], right: [R],
+        left_key: fn(L) -> u32?, right_key: fn(R) -> u32?, kind: ProcessingDbJoinKind,
+        match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    """Freeze both memberships before evaluating the left and then right key selectors."""
+    val retained_left = processing_db_join_snapshot_rows(left)
+    val retained_right = processing_db_join_snapshot_rows(right)
+    val left_keys = processing_db_join_u32_key_column(retained_left, left_key)
+    val right_keys = processing_db_join_u32_key_column(retained_right, right_key)
+    _prepare_and_submit_record_join(operations, retained_left, retained_right,
+        ProcessingDbJoinU32Ir(left: left_keys, right: right_keys, kind: kind,
+            match_missing: match_missing, max_pairs: max_pairs), true)
+
+export ProcessingU32RecordJoinRows, ProcessingU32RecordJoin, processing_submit_u32_record_join_ready
+export processing_submit_u32_join_by_ready
+
+fn processing_submit_text_join_by_ready<L, R>(operations: ProcessingReadyOperationsV1, left: [L], right: [R],
+        left_key: fn(L) -> text?, right_key: fn(R) -> text?, kind: ProcessingDbJoinKind,
+        match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    """Capture original text keys once, then use the shared positional join."""
+    val retained_left = processing_db_join_snapshot_rows(left)
+    val retained_right = processing_db_join_snapshot_rows(right)
+    var left_values: [text?] = []
+    var right_values: [text?] = []
+    for row in retained_left:
+        left_values.push(left_key(row))
+    for row in retained_right:
+        right_values.push(right_key(row))
+    val keys = processing_db_text_equality_keys(left_values, right_values)?
+    _prepare_and_submit_record_join(operations, retained_left, retained_right,
+        ProcessingDbJoinU32Ir(left: keys.first, right: keys.second, kind: kind,
+            match_missing: match_missing, max_pairs: max_pairs), true)
+
+export processing_submit_text_join_by_ready
+
+fn _submit_f64_join_keys_ready<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], left_keys: [f64?], right_keys: [f64?],
+        kind: ProcessingDbJoinKind, match_missing: bool, max_pairs: i64,
+        snapshotted: bool) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    val keys = processing_db_f64_equality_keys(left_keys, right_keys)?
+    _prepare_and_submit_record_join(operations, left, right,
+        ProcessingDbJoinU32Ir(left: keys.first, right: keys.second, kind: kind,
+            match_missing: match_missing, max_pairs: max_pairs), snapshotted)
+
+fn processing_submit_f64_join_by_ready<L, R>(operations: ProcessingReadyOperationsV1, left: [L], right: [R],
+        left_key: fn(L) -> f64?, right_key: fn(R) -> f64?, kind: ProcessingDbJoinKind,
+        match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    """Freeze both batches before evaluating each left key and then each right key."""
+    val retained_left = processing_db_join_snapshot_rows(left)
+    val retained_right = processing_db_join_snapshot_rows(right)
+    var left_keys: [f64?] = []
+    var right_keys: [f64?] = []
+    for row in retained_left:
+        left_keys.push(left_key(row))
+    for row in retained_right:
+        right_keys.push(right_key(row))
+    _submit_f64_join_keys_ready(operations, retained_left, retained_right, left_keys, right_keys,
+        kind, match_missing, max_pairs, true)
+
+fn processing_submit_f64_join_projection_ready<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], left_keys: [f64?], right_keys: [f64?],
+        kind: ProcessingDbJoinKind, match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    _submit_f64_join_keys_ready(operations, left, right, left_keys, right_keys, kind, match_missing, max_pairs, false)
+
+# The request driver authenticates both positional key projections before MIR.
+extern fn processing_submit_f64_join_query_ready<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], left_project: fn([L]) -> [f64?], right_project: fn([R]) -> [f64?],
+        kind: ProcessingDbJoinKind, match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>
+
+export processing_submit_f64_join_by_ready, processing_submit_f64_join_projection_ready
+export processing_submit_f64_join_query_ready
+
+fn processing_submit_text_join_projection_ready<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], left_keys: [text?], right_keys: [text?],
+        kind: ProcessingDbJoinKind, match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    val keys = processing_db_text_equality_keys(left_keys, right_keys)?
+    processing_submit_u32_record_join_ready(operations, left, right,
+        ProcessingDbJoinU32Ir(left: keys.first, right: keys.second, kind: kind,
+            match_missing: match_missing, max_pairs: max_pairs))
+
+extern fn processing_submit_text_join_query_ready<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], left_project: fn([L]) -> [text?], right_project: fn([R]) -> [text?],
+        kind: ProcessingDbJoinKind, match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>
+
+export processing_submit_text_join_query_ready, processing_submit_text_join_projection_ready
+
+fn _projected_join_key(value: u32?) -> u32?:
+    value
+
+fn processing_submit_u32_join_projection_ready<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], left_keys: [u32?], right_keys: [u32?],
+        kind: ProcessingDbJoinKind, match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>:
+    val left_column = processing_db_join_u32_key_column(left_keys, _projected_join_key)
+    val right_column = processing_db_join_u32_key_column(right_keys, _projected_join_key)
+    processing_submit_u32_record_join_ready(operations, left, right,
+        ProcessingDbJoinU32Ir(left: left_column, right: right_column, kind: kind,
+            match_missing: match_missing, max_pairs: max_pairs))
+
+# The request driver must authenticate both positional projections before MIR.
+extern fn processing_submit_u32_join_query_ready<L, R>(operations: ProcessingReadyOperationsV1,
+        left: [L], right: [R], left_project: fn([L]) -> [u32?], right_project: fn([R]) -> [u32?],
+        kind: ProcessingDbJoinKind, match_missing: bool, max_pairs: i64) -> Result<ProcessingU32RecordJoin<L, R>, text>
+
+export processing_submit_u32_join_query_ready, processing_submit_u32_join_projection_ready

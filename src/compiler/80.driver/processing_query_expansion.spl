@@ -1,0 +1,975 @@
+# Authorize direct submissions in local bindings and tail expressions before MIR.
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_types.{HirModule, SymbolTable, HirType, HirTypeKind, SymbolKind, ScopeKind, SymbolId}
+use compiler.hir.hir_definitions.*
+use compiler.hir.function_cold_attrs_v1.{cold_verification_contract_v1}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.hir.hir_codec.{hir_module_encode, hir_module_decode}
+use compiler.hir.generated.hir_children.{HirChildFrame, HirChildFrameSink, hir_expand_child_frames_reverse}
+use compiler.semantics.perf.collection_u32_column.{collection_named_u32_scan_recipe, collection_formal_u32_scan_recipe, collection_unary_direct_optional_u32_projection_field, collection_unary_direct_optional_f64_projection_field, collection_unary_direct_optional_text_projection_field,
+    collection_unary_optional_u32_projection_field, collection_formal_direct_optional_u32_projection_field}
+use compiler.semantics.perf.collection_plan_field_uses.{CollectionFieldStep}
+use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
+use std.common.crypto.sha256.{sha256_text}
+
+fn processing_expr(kind: HirExprKind, type_: HirType, span: Span) -> HirExpr:
+    HirExpr(kind: kind, has_type_: true, type_: type_, span: span)
+
+fn processing_ref_id(expr: HirExpr) -> SymbolId?:
+    match expr.kind:
+        case HirExprKind.Var(id) | HirExprKind.NamedVar(id, _): Some(id)
+        case _: None
+
+class ProcessingQuerySites:
+    authority: Dict<i64, bool>
+    var needs_range_digest: bool
+    work: [HirChildFrame]
+
+    fn is_authority(expr: HirExpr) -> bool:
+        if val id = processing_ref_id(expr): return self.authority.has(id.id)
+        false
+
+    fn is_direct_submission(expr: HirExpr) -> bool:
+        match expr.kind:
+            case HirExprKind.Call(callee, _, _): self.is_authority(callee)
+            case _: false
+
+    fn direct_submission_count(block: HirBlock) -> i64:
+        var count = 0
+        for stmt in block.stmts:
+            match stmt.kind:
+                case HirStmtKind.Let(_, _, init):
+                    if self.is_direct_submission(init): count = count + 1
+                case _: ()
+        if block.has and self.is_direct_submission(block.value): count = count + 1
+        count
+
+    me reference_count(root: HirChildFrame) -> i64:
+        var count = 0
+        self.work = [root]
+        while self.work.len() > 0:
+            val frame = self.work.pop().unwrap()
+            match frame:
+                case HirChildFrame.Expr(expr):
+                    if val id = processing_ref_id(expr):
+                        if self.authority.has(id.id):
+                            count = count + 1
+                            if self.authority[id.id]: self.needs_range_digest = true
+                case _: ()
+            hir_expand_child_frames_reverse(frame, self)
+        count
+
+    me function_metadata_uses(function: HirFunction) -> bool:
+        for param in function.params:
+            if param.has_default and self.reference_count(HirChildFrame.Expr(param.default)) > 0: return true
+        if val contract = cold_verification_contract_v1(function.cold):
+            for clause in contract.clauses:
+                if self.reference_count(HirChildFrame.Expr(clause.predicate)) > 0: return true
+        false
+
+impl HirChildFrameSink for ProcessingQuerySites:
+    me push_hir_child_frame(frame: HirChildFrame):
+        self.work.push(frame)
+
+fn processing_arg(value: HirExpr) -> HirCallArg:
+    HirCallArg(has_name: false, name: "", value: value, span: value.span)
+
+struct ExpandedProcessingSubmission:
+    block: HirExpr
+    symbols: SymbolTable
+
+fn processing_named_owner(module: HirModule, id: SymbolId, path: text, name: text) -> bool:
+    if val symbol = module.symbols.get_symbol(Some(id)):
+        if val owner = symbol.defining_module:
+            return (owner == "lib." + path or owner == "std." + path) and
+                (symbol.name == name or symbol.name == owner + "." + name)
+    false
+
+fn processing_helper_types(module: HirModule, params: [HirType], returned: HirType,
+        concrete: HirType, row: HirType, ready: bool) -> bool:
+    if params.len() != 5: return false
+    match params[0].kind:
+        case HirTypeKind.Named(id, args):
+            if args.len() != 0: return false
+            if ready:
+                if not processing_named_owner(module, id, "gc_async_mut.processing.ready_sosix_v1", "ProcessingReadyOperationsV1"): return false
+            elif not processing_named_owner(module, id, "gc_async_mut.processing.configured_sosix", "ConfiguredSosixProcessingExecutor"): return false
+        case _: return false
+    match params[1].kind:
+        case HirTypeKind.Int(64, true): ()
+        case _: return false
+    match params[4].kind:
+        case HirTypeKind.Named(id, args):
+            if args.len() != 0 or not processing_named_owner(module, id, "common.processing.declared_u32_column", "ProcessingDeclaredU32Range"): return false
+        case _: return false
+    match params[3].kind:
+        case HirTypeKind.Array(key, extent):
+            if extent.?: return false
+            match key.kind:
+                case HirTypeKind.Int(32, false): ()
+                case _: return false
+        case _: return false
+    match params[2].kind:
+        case HirTypeKind.Array(formal, extent):
+            if extent.?: return false
+            match formal.kind:
+                case HirTypeKind.TypeParam(_, _): ()
+                case _: return false
+            match returned.kind:
+                case HirTypeKind.Result(ok, err):
+                    match err.kind:
+                        case HirTypeKind.Str: ()
+                        case _: return false
+                    match ok.kind:
+                        case HirTypeKind.Named(id, args):
+                            if args.len() != 1 or not hir_types_equal(args[0], formal) or
+                                    not processing_named_owner(module, id, "gc_async_mut.processing.dataframe_u32_scan", "ProcessingU32RecordScan"): return false
+                            match concrete.kind:
+                                case HirTypeKind.Result(actual, reason):
+                                    if not hir_types_equal(reason, err): return false
+                                    match actual.kind:
+                                        case HirTypeKind.Named(actual_id, actual_args):
+                                            return actual_id.id == id.id and actual_args.len() == 1 and hir_types_equal(actual_args[0], row)
+                                        case _: return false
+                                case _: return false
+                        case _: return false
+                case _: return false
+        case _: return false
+
+fn expand_processing_submission(module: HirModule, function: HirFunction, call: HirExpr, args: [HirCallArg],
+        helper: SymbolId, ready: bool, digest: text, declarations: U32DeclarationIndex) -> Result<ExpandedProcessingSubmission, text>:
+    if args.len() != 4 or not call.has_type_: return Err("prepared-query-requires-typed-four-argument-call")
+    for arg in args:
+        if arg.has_name: return Err("prepared-query-requires-positional-operands")
+    val batch = args[2].value
+    if not batch.has_type_ or not args[0].value.has_type_ or not args[1].value.has_type_:
+        return Err("prepared-query-missing-operand-type")
+    val query = args[3].value
+    val recipe = match query.kind:
+        case HirExprKind.Lambda(params, body, captures):
+            if params.len() != 1 or captures.len() != 0: return Err("prepared-query-requires-closed-unary")
+            collection_formal_u32_scan_recipe(body, params[0], function.symbol, module.path, digest, declarations)?
+        case HirExprKind.Var(id) | HirExprKind.NamedVar(id, _):
+            collection_named_u32_scan_recipe(module, id, digest, declarations)?
+        case _: return Err("prepared-query-requires-unary-query")
+    val descriptor = recipe.descriptor
+    if not hir_types_equal(recipe.batch, batch.type_): return Err("prepared-query-batch-type-mismatch")
+    val span = call.span
+    val u32_type = HirType(kind: HirTypeKind.Int(32, false), span: span)
+    val text_type = HirType(kind: HirTypeKind.Str, span: span)
+    val row_type = HirType(kind: HirTypeKind.Named(recipe.record, []), span: span)
+    var actual_helper = helper
+    if recipe.empty:
+        val alias = if ready: ":processing:u32-query:empty-ready-submit" else: ":processing:u32-query:empty-submit"
+        val physical = if ready: "processing_submit_u32_empty_record_scan_ready" else: "processing_submit_u32_empty_record_scan"
+        actual_helper = module.symbols.lookup_or_invalid(alias)
+        if not processing_named_owner(module, actual_helper, "gc_async_mut.processing.dataframe_u32_scan", physical):
+            return Err("prepared-empty-query-missing-helper-owner")
+    val target = module.symbols.get_symbol(Some(actual_helper)).unwrap()
+    if target.kind != SymbolKind.Function or target.generic_param_count != 1: return Err("prepared-query-invalid-helper-owner")
+    if not target.type_.?: return Err("prepared-query-helper-signature-unavailable")
+    val target_type = target.type_.unwrap()
+    val descriptor_type = match target_type.kind:
+        case HirTypeKind.Function(params, returned, _):
+            if not processing_helper_types(module, params, returned, call.type_, row_type, ready) or not hir_types_equal(params[0], args[0].value.type_) or
+                    not hir_types_equal(params[1], args[1].value.type_):
+                return Err("prepared-query-helper-signature-mismatch")
+            params[4]
+        case _: return Err("prepared-query-helper-signature-mismatch")
+    val keys_type = HirType(kind: HirTypeKind.Array(u32_type, None), span: span)
+    var symbols = module.symbols
+    symbols.push_scope(ScopeKind.Block)
+    var stmts: [HirStmt] = []
+    var forwarded: [HirCallArg] = []
+    for i in 0..3:
+        val value = args[i].value
+        val id = symbols.define(":processing:operand:{i}", SymbolKind.Variable, Some(value.type_), value.span, Visibility.Private, false, None)
+        stmts.push(HirStmt(kind: HirStmtKind.Let(id, value.type_, value), span: value.span))
+        forwarded.push(processing_arg(processing_expr(HirExprKind.Var(id), value.type_, value.span)))
+    if recipe.empty:
+        forwarded.push(processing_arg(processing_expr(HirExprKind.ArrayLit([], None), keys_type, span)))
+    else:
+        val row = symbols.define(":processing:key-row", SymbolKind.Variable, Some(row_type), span, Visibility.Private, false, None)
+        val row_ref = processing_expr(HirExprKind.Var(row), row_type, span)
+        val key = processing_expr(HirExprKind.Field(row_ref, descriptor.member, Some(recipe.field)), u32_type, span)
+        val clause = HirCompClause(kind: HirCompClauseKind.For(row, forwarded[2].value), span: span)
+        forwarded.push(processing_arg(processing_expr(HirExprKind.Comprehension(HirComprehensionKind.List, key, [clause]), keys_type, span)))
+    val fields: [(text, HirExpr)] = [
+        ("schema", processing_expr(HirExprKind.StringLit(descriptor.schema, None), text_type, span)),
+        ("member", processing_expr(HirExprKind.StringLit(descriptor.member, None), text_type, span)),
+        ("minimum", processing_expr(HirExprKind.IntLit(descriptor.minimum.to_i64(), Some("u32")), u32_type, span)),
+        ("maximum", processing_expr(HirExprKind.IntLit(descriptor.maximum.to_i64(), Some("u32")), u32_type, span))]
+    forwarded.push(processing_arg(processing_expr(HirExprKind.StructLit(descriptor_type, fields), descriptor_type, span)))
+    val callee = processing_expr(HirExprKind.Var(actual_helper), target_type, span)
+    val submission = processing_expr(HirExprKind.Call(callee, forwarded, [row_type]), call.type_, span)
+    symbols.pop_scope()
+    val block = processing_expr(HirExprKind.Block(HirBlock(stmts: stmts, has: true, value: submission, span: span)), call.type_, span)
+    Ok(ExpandedProcessingSubmission(block: block, symbols: symbols))
+
+fn window_ready_type(module: HirModule, type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Named(id, args):
+            args.len() == 0 and processing_named_owner(module, id,
+                "gc_async_mut.processing.ready_sosix_v1", "ProcessingReadyOperationsV1")
+        case _: false
+
+fn processing_result_owned_without_params(module: HirModule, type_: HirType, path: text, name: text) -> bool:
+    match type_.kind:
+        case HirTypeKind.Result(value, reason):
+            match reason.kind:
+                case HirTypeKind.Str: pass
+                case _: return false
+            match value.kind:
+                case HirTypeKind.Named(id, args):
+                    args.len() == 0 and processing_named_owner(module, id, path, name)
+                case _: false
+        case _: false
+
+fn window_projected_type(type_: HirType, scalar: HirTypeKind = HirTypeKind.Int(32, false)) -> bool:
+    match type_.kind:
+        case HirTypeKind.Array(element, extent):
+            if extent.?: return false
+            match element.kind:
+                case HirTypeKind.Optional(inner):
+                    inner.kind == scalar
+                case _: false
+        case _: false
+
+fn window_projector_matches(type_: HirType, input: HirType, output: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Function(params, projected, effects):
+            params.len() == 1 and effects.len() == 0 and hir_types_equal(params[0], input) and
+                hir_types_equal(projected, output)
+        case _: false
+
+struct NamedProjection:
+    field: CollectionFieldStep
+    batch: HirType
+
+# One immutable pre-expansion HIR snapshot owns these proofs. Candidate
+# functions may be rewritten; the proof source never changes underneath them.
+class ProjectionProofs:
+    source: HirModule
+    direct_u32: Dict<i64, NamedProjection>
+    direct_f64: Dict<i64, NamedProjection>
+    direct_text: Dict<i64, NamedProjection>
+    reduction: Dict<i64, NamedProjection>
+
+    me named_projection(id: SymbolId, scalar: HirTypeKind = HirTypeKind.Int(32, false)) -> Result<NamedProjection, text>:
+        if scalar == HirTypeKind.Str and self.direct_text.has(id.id): return Ok(self.direct_text[id.id])
+        if scalar == HirTypeKind.Float(64) and self.direct_f64.has(id.id): return Ok(self.direct_f64[id.id])
+        if scalar == HirTypeKind.Int(32, false) and self.direct_u32.has(id.id): return Ok(self.direct_u32[id.id])
+        val symbol = match self.source.symbols.get_symbol(Some(id)):
+            case Some(bound): bound
+            case None: return Err("collection-query-function-unavailable")
+        if symbol.id.id != id.id or symbol.kind != SymbolKind.Function:
+            return Err("collection-query-function-unavailable")
+        val field = if scalar == HirTypeKind.Str: collection_unary_direct_optional_text_projection_field(self.source, id)?
+            elif scalar == HirTypeKind.Float(64): collection_unary_direct_optional_f64_projection_field(self.source, id)?
+            else: collection_unary_direct_optional_u32_projection_field(self.source, id)?
+        val proof = NamedProjection(field: field, batch: self.source.functions[id].params[0].type_)
+        if scalar == HirTypeKind.Str:
+            self.direct_text[id.id] = proof
+        elif scalar == HirTypeKind.Float(64):
+            self.direct_f64[id.id] = proof
+        else:
+            self.direct_u32[id.id] = proof
+        Ok(proof)
+
+    me named_reduction(id: SymbolId, declarations: U32DeclarationIndex) -> Result<NamedProjection, text>:
+        if self.reduction.has(id.id): return Ok(self.reduction[id.id])
+        val field = collection_unary_optional_u32_projection_field(self.source, id, declarations)?
+        val proof = NamedProjection(field: field, batch: self.source.functions[id].params[0].type_)
+        self.reduction[id.id] = proof
+        Ok(proof)
+
+fn window_row_type(batch: HirType) -> HirType?:
+    match batch.kind:
+        case HirTypeKind.Array(element, extent):
+            if not extent.?: return Some(element)
+        case _: pass
+    None
+
+fn window_output_type(module: HirModule, type_: HirType) -> bool:
+    processing_result_owned_without_params(module, type_,
+        "gc_async_mut.processing.dataframe_u32_window_sum", "ProcessingU32WindowSum")
+
+fn positional_result_type(module: HirModule, type_: HirType, row: HirType, label: text, scalar: HirTypeKind) -> bool:
+    if label == "window":
+        return window_output_type(module, type_)
+    match type_.kind:
+        case HirTypeKind.Result(value, reason):
+            match reason.kind:
+                case HirTypeKind.Str: pass
+                case _: return false
+            match value.kind:
+                case HirTypeKind.Named(id, args):
+                    if args.len() != 1 or not hir_types_equal(args[0], row): return false
+                    if positional_f64_rank(label, scalar):
+                        return processing_named_owner(module, id, "gc_async_mut.processing.dataframe_f64_rank", "ProcessingF64RecordRank")
+                    processing_named_owner(module, id, "gc_async_mut.processing.dataframe_u32_selection", "ProcessingU32RecordSelection")
+                case _: false
+        case _: false
+
+fn positional_f64_rank(label: text, scalar: HirTypeKind) -> bool:
+    (label == "sort" or label == "top-k") and scalar == HirTypeKind.Float(64)
+
+fn positional_arity(label: text, scalar: HirTypeKind) -> i64:
+    val ordinary = if label == "top-k": 6 else: 5
+    if positional_f64_rank(label, scalar): ordinary + 1 else: ordinary
+
+fn positional_signatures_match(module: HirModule, authored: HirType, helper: HirType, label: text, scalar: HirTypeKind) -> bool:
+    match authored.kind:
+        case HirTypeKind.Function(args, result, _):
+            if args.len() != positional_arity(label, scalar) or not window_ready_type(module, args[0]):
+                return false
+            if label == "window":
+                if args[3].kind != HirTypeKind.Int(64, true) or args[4].kind != HirTypeKind.Int(64, true): return false
+            elif label == "distinct":
+                if args[3].kind != HirTypeKind.Bool or args[4].kind != HirTypeKind.Int(64, true): return false
+            else:
+                if label == "top-k" and args[3].kind != HirTypeKind.Int(64, true): return false
+                val first_flag = if label == "top-k": 4 else: 3
+                for index in first_flag..args.len():
+                    if args[index].kind != HirTypeKind.Bool: return false
+            val row = window_row_type(args[1])
+            if not row.? or not positional_result_type(module, result, row.unwrap(), label, scalar): return false
+            match row.unwrap().kind:
+                case HirTypeKind.TypeParam(_, _): pass
+                case _: return false
+            match helper.kind:
+                case HirTypeKind.Function(formals, returned, _):
+                    if formals.len() != positional_arity(label, scalar) or not hir_types_equal(result, returned): return false
+                    for i in 0..args.len():
+                        if i == 2: continue
+                        if not hir_types_equal(args[i], formals[i]): return false
+                    window_projected_type(formals[2], scalar) and window_projector_matches(args[2], args[1], formals[2])
+                case _: false
+        case _: false
+
+fn expand_positional_submission(module: HirModule, call: HirExpr, args: [HirCallArg],
+        helper: SymbolId, proofs: ProjectionProofs, label: text, scalar: HirTypeKind) -> Result<ExpandedProcessingSubmission, text>:
+    if args.len() != positional_arity(label, scalar) or not call.has_type_:
+        if positional_f64_rank(label, scalar): return Err("prepared-f64-{label}-requires-typed-rank-controls")
+        if label == "top-k": return Err("prepared-top-k-requires-typed-six-argument-call")
+        return Err("prepared-{label}-requires-typed-five-argument-call")
+    for arg in args:
+        if arg.has_name: return Err("prepared-{label}-requires-positional-operands")
+        if not arg.value.has_type_: return Err("prepared-{label}-missing-operand-type")
+    val batch = args[1].value
+    val row = window_row_type(batch.type_)
+    if not row.?: return Err("prepared-{label}-batch-type-mismatch")
+    if not positional_result_type(module, call.type_, row.unwrap(), label, scalar): return Err("prepared-{label}-result-type-mismatch")
+    val query = args[2].value
+    val projector = match processing_ref_id(query):
+        case Some(id): id
+        case None: return Err("prepared-{label}-requires-named-value-projection")
+    val proof = match proofs.named_projection(projector, scalar):
+        case Ok(value): value
+        case Err(reason):
+            if label == "distinct" and reason == "prepared-window-requires-positional-projection":
+                return Err("prepared-distinct-requires-positional-projection")
+            return Err(reason)
+    if not hir_types_equal(batch.type_, proof.batch): return Err("prepared-{label}-batch-type-mismatch")
+    val target = module.symbols.get_symbol(Some(helper)).unwrap()
+    if not target.type_.?: return Err("prepared-query-helper-signature-unavailable")
+    val target_type = target.type_.unwrap()
+    val projected_type = match target_type.kind:
+        case HirTypeKind.Function(formals, result, _):
+            if formals.len() != positional_arity(label, scalar) or (label == "window" and not hir_types_equal(call.type_, result)):
+                return Err("prepared-{label}-helper-signature-mismatch")
+            for i in 0..args.len():
+                if i == 1 or i == 2: continue
+                if not hir_types_equal(args[i].value.type_, formals[i]):
+                    return Err("prepared-{label}-helper-signature-mismatch")
+            if not window_projector_matches(query.type_, batch.type_, formals[2]):
+                return Err("prepared-{label}-projection-signature-mismatch")
+            match formals[2].kind:
+                case HirTypeKind.Array(element, _):
+                    if not hir_types_equal(element, proof.field.type_):
+                        return Err("prepared-{label}-projection-signature-mismatch")
+                case _: return Err("prepared-{label}-projection-signature-mismatch")
+            formals[2]
+        case _: return Err("prepared-{label}-helper-signature-mismatch")
+
+    var symbols = module.symbols
+    symbols.push_scope(ScopeKind.Block)
+    var statements: [HirStmt] = []
+    var actuals: [HirCallArg] = []
+    # An authenticated function reference has no operand evaluation effects.
+    # Bind all written values in order before projecting the batch once.
+    for i in 0..args.len():
+        if i == 2: continue
+        val arg = args[i].value
+        val id = symbols.define(":processing:{label}-operand:{i}", SymbolKind.Variable,
+            Some(arg.type_), arg.span, Visibility.Private, false, None)
+        statements.push(HirStmt(kind: HirStmtKind.Let(id, arg.type_, arg), span: arg.span))
+        actuals.push(processing_arg(processing_expr(HirExprKind.Var(id), arg.type_, arg.span)))
+    val canonical = processing_expr(HirExprKind.Var(projector), query.type_, query.span)
+    val projected = processing_expr(HirExprKind.Call(canonical, [actuals[1]], []), projected_type, query.span)
+    val projected_id = symbols.define(":processing:{label}-projected", SymbolKind.Variable, Some(projected_type),
+        query.span, Visibility.Private, false, None)
+    statements.push(HirStmt(kind: HirStmtKind.Let(projected_id, projected_type, projected), span: query.span))
+    val projected_arg = processing_arg(processing_expr(HirExprKind.Var(projected_id), projected_type, query.span))
+    val callee = processing_expr(HirExprKind.Var(helper), target_type, call.span)
+    var operands = [actuals[0], actuals[1], projected_arg]
+    for i in 2..actuals.len(): operands.push(actuals[i])
+    val submission = processing_expr(HirExprKind.Call(callee, operands, [row.unwrap()]), call.type_, call.span)
+    symbols.pop_scope()
+    val body = HirBlock(stmts: statements, has: true, value: submission, span: call.span)
+    Ok(ExpandedProcessingSubmission(block: processing_expr(HirExprKind.Block(body), call.type_, call.span), symbols: symbols))
+
+fn group_signatures_match(module: HirModule, authored: HirType, helper: HirType) -> bool:
+    match (authored.kind, helper.kind):
+        case (HirTypeKind.Function(args, result, effects), HirTypeKind.Function(params, returned, helper_effects)):
+            if args.len() != 6 or params.len() != 4 or effects.len() != 0 or helper_effects.len() != 0: return false
+            val owner = "gc_async_mut.processing.dataframe_u32_group_count"
+            if not window_ready_type(module, args[0]) or not hir_types_equal(result, returned) or
+                    not processing_result_owned_without_params(module, result, owner, "ProcessingU32GroupCount"): return false
+            if not hir_types_equal(args[0], params[0]) or not hir_types_equal(args[4], params[2]) or
+                    not hir_types_equal(args[5], params[3]): return false
+            match (args[4].kind, args[5].kind):
+                case (HirTypeKind.Bool, HirTypeKind.Int(64, true)): pass
+                case _: return false
+            val row = window_row_type(args[1])
+            val entry = window_row_type(params[1])
+            if not row.? or not entry.?: return false
+            match (row.unwrap().kind, entry.unwrap().kind):
+                case (HirTypeKind.TypeParam(_, _), HirTypeKind.Named(id, arguments)):
+                    if arguments.len() != 0 or not processing_named_owner(module, id, owner, "ProcessingU32GroupInput"): return false
+                case _: return false
+            for i in [2, 3]:
+                match args[i].kind:
+                    case HirTypeKind.Function(_, output, _):
+                        if not window_projector_matches(args[i], args[1], output): return false
+                        if not window_projected_type(output): return false
+                    case _: return false
+            true
+        case _: false
+
+fn expand_u32_group(module: HirModule, call: HirExpr, args: [HirCallArg], helper: SymbolId,
+        proofs: ProjectionProofs) -> Result<ExpandedProcessingSubmission, text>:
+    if args.len() != 6 or not call.has_type_: return Err("prepared-group-call-shape")
+    for arg in args:
+        if arg.has_name or not arg.value.has_type_: return Err("prepared-group-call-shape")
+    val target = module.symbols.get_symbol(Some(helper)).unwrap().type_.unwrap()
+    val params = match target.kind:
+        case HirTypeKind.Function(types, returned, _):
+            if not hir_types_equal(call.type_, returned): return Err("prepared-group-result-type")
+            types
+        case _: return Err("prepared-group-helper-signature")
+    if not hir_types_equal(args[0].value.type_, params[0]) or not hir_types_equal(args[4].value.type_, params[2]) or
+            not hir_types_equal(args[5].value.type_, params[3]): return Err("prepared-group-operand-type")
+    val batch = args[1].value.type_
+    val row = window_row_type(batch)
+    if not row.?: return Err("prepared-group-batch-type")
+    var fields: [CollectionFieldStep] = []
+    for i in [2, 3]:
+        val id = processing_ref_id(args[i].value)
+        if not id.?: return Err("prepared-group-requires-named-projections")
+        val proof = match proofs.named_projection(id.unwrap()):
+            case Ok(value): value
+            case Err(reason):
+                if reason == "prepared-window-requires-positional-projection":
+                    return Err("prepared-group-requires-positional-projections")
+                return Err(reason)
+        if not hir_types_equal(proof.batch, batch): return Err("prepared-group-batch-type")
+        val output = HirType(kind: HirTypeKind.Array(proof.field.type_, None), span: call.span)
+        if not window_projector_matches(args[i].value.type_, batch, output): return Err("prepared-group-selector-type")
+        fields.push(proof.field)
+    if fields[0].owner.id != fields[1].owner.id: return Err("prepared-group-batch-type")
+    val span = call.span
+    var symbols = module.symbols
+    symbols.push_scope(ScopeKind.Block)
+    var statements: [HirStmt] = []
+    var values: [HirExpr] = []
+    for i in [0, 1, 4, 5]:
+        val value = args[i].value
+        val id = symbols.define(":processing:group:{i}", SymbolKind.Variable, Some(value.type_), value.span, Visibility.Private, false, None)
+        statements.push(HirStmt(kind: HirStmtKind.Let(id, value.type_, value), span: value.span))
+        values.push(processing_expr(HirExprKind.Var(id), value.type_, value.span))
+    val binder = symbols.define(":processing:group-row", SymbolKind.Variable, row, span, Visibility.Private, false, None)
+    val row_ref = processing_expr(HirExprKind.Var(binder), row.unwrap(), span)
+    var members: [(text, HirExpr)] = []
+    for i in [0, 1]:
+        val field = fields[i]
+        val read = processing_expr(HirExprKind.Field(row_ref, field.name, Some(field.member)), field.type_, span)
+        if i == 0:
+            members.push(("key", read))
+        else:
+            members.push(("value", read))
+    val entry = window_row_type(params[1]).unwrap()
+    val item = processing_expr(HirExprKind.StructLit(entry, members), entry, span)
+    val clause = HirCompClause(kind: HirCompClauseKind.For(binder, values[1]), span: span)
+    val packed = processing_expr(HirExprKind.Comprehension(HirComprehensionKind.List, item, [clause]), params[1], span)
+    val forwarded = [processing_arg(values[0]), processing_arg(packed), processing_arg(values[2]), processing_arg(values[3])]
+    val body = processing_expr(HirExprKind.Call(processing_expr(HirExprKind.Var(helper), target, span), forwarded, []), call.type_, span)
+    symbols.pop_scope()
+    val block = HirBlock(stmts: statements, has: true, value: body, span: span)
+    Ok(ExpandedProcessingSubmission(block: processing_expr(HirExprKind.Block(block), call.type_, span), symbols: symbols))
+
+fn join_result_matches(module: HirModule, result: HirType, left: HirType, right: HirType) -> bool:
+    match result.kind:
+        case HirTypeKind.Result(value, reason):
+            match reason.kind:
+                case HirTypeKind.Str: pass
+                case _: return false
+            match value.kind:
+                case HirTypeKind.Named(id, operands):
+                    return operands.len() == 2 and
+                        processing_named_owner(module, id, "gc_async_mut.processing.dataframe_u32_join", "ProcessingU32RecordJoin") and
+                        hir_types_equal(operands[0], left) and hir_types_equal(operands[1], right)
+                case _: return false
+        case _: return false
+
+fn join_contract_matches(module: HirModule, kind: HirType, missing: HirType, limit: HirType) -> bool:
+    match kind.kind:
+        case HirTypeKind.Named(id, args):
+            if args.len() != 0 or not processing_named_owner(module, id,
+                    "common.processing.db_join_u32_ir", "ProcessingDbJoinKind"): return false
+        case _: return false
+    match (missing.kind, limit.kind):
+        case (HirTypeKind.Bool, HirTypeKind.Int(64, true)): true
+        case _: false
+
+fn join_signatures_match(module: HirModule, authored: HirType, helper: HirType, scalar: HirTypeKind) -> bool:
+    match authored.kind:
+        case HirTypeKind.Function(args, result, _):
+            if args.len() != 8 or not window_ready_type(module, args[0]): return false
+            if not join_contract_matches(module, args[5], args[6], args[7]): return false
+            val left = window_row_type(args[1])
+            val right = window_row_type(args[2])
+            if not left.? or not right.?: return false
+            match (left.unwrap().kind, right.unwrap().kind):
+                case (HirTypeKind.TypeParam(l, _), HirTypeKind.TypeParam(r, _)):
+                    if l == r: return false
+                case _: return false
+            if not join_result_matches(module, result, left.unwrap(), right.unwrap()): return false
+            match helper.kind:
+                case HirTypeKind.Function(formals, returned, _):
+                    if formals.len() != 8 or not hir_types_equal(result, returned): return false
+                    for i in [0, 1, 2, 5, 6, 7]:
+                        if not hir_types_equal(args[i], formals[i]): return false
+                    for i in 3..5:
+                        if not window_projected_type(formals[i], scalar) or
+                                not window_projector_matches(args[i], args[i - 2], formals[i]): return false
+                    true
+                case _: false
+        case _: false
+
+fn expand_join_submission(module: HirModule, call: HirExpr, args: [HirCallArg],
+        helper: SymbolId, proofs: ProjectionProofs, scalar: HirTypeKind) -> Result<ExpandedProcessingSubmission, text>:
+    if args.len() != 8 or not call.has_type_: return Err("prepared-join-requires-typed-eight-argument-call")
+    for arg in args:
+        if arg.has_name: return Err("prepared-join-requires-positional-operands")
+        if not arg.value.has_type_: return Err("prepared-join-missing-operand-type")
+    val left = window_row_type(args[1].value.type_)
+    val right = window_row_type(args[2].value.type_)
+    if not left.? or not right.?: return Err("prepared-join-batch-type-mismatch")
+    if not join_result_matches(module, call.type_, left.unwrap(), right.unwrap()):
+        return Err("prepared-join-result-type-mismatch")
+    val target = module.symbols.get_symbol(Some(helper)).unwrap()
+    if not target.type_.?: return Err("prepared-query-helper-signature-unavailable")
+    val target_type = target.type_.unwrap()
+    val formals = match target_type.kind:
+        case HirTypeKind.Function(params, _, _): params
+        case _: return Err("prepared-join-helper-signature-mismatch")
+    if formals.len() != 8: return Err("prepared-join-helper-signature-mismatch")
+    for i in [0, 5, 6, 7]:
+        if not hir_types_equal(args[i].value.type_, formals[i]): return Err("prepared-join-helper-signature-mismatch")
+
+    var projectors: [SymbolId] = []
+    for i in 3..5:
+        val query = args[i].value
+        val id = match processing_ref_id(query):
+            case Some(value): value
+            case None: return Err("prepared-join-requires-named-key-projection")
+        val proof = proofs.named_projection(id, scalar)?
+        val batch = args[i - 2].value.type_
+        if not hir_types_equal(batch, proof.batch):
+            return Err("prepared-join-batch-type-mismatch")
+        if not window_projector_matches(query.type_, batch, formals[i]):
+            return Err("prepared-join-key-projection-signature-mismatch")
+        match formals[i].kind:
+            case HirTypeKind.Array(element, _):
+                if not hir_types_equal(element, proof.field.type_):
+                    return Err("prepared-join-key-projection-signature-mismatch")
+            case _: return Err("prepared-join-key-projection-signature-mismatch")
+        projectors.push(id)
+
+    var symbols = module.symbols
+    symbols.push_scope(ScopeKind.Block)
+    var statements: [HirStmt] = []
+    var actuals: [HirCallArg] = []
+    # Only authenticated function references are skipped. All source operand
+    # effects run in argument order before either positional key projection.
+    for i in [0, 1, 2, 5, 6, 7]:
+        val arg = args[i].value
+        val id = symbols.define(":processing:join-operand:{i}", SymbolKind.Variable,
+            Some(arg.type_), arg.span, Visibility.Private, false, None)
+        statements.push(HirStmt(kind: HirStmtKind.Let(id, arg.type_, arg), span: arg.span))
+        actuals.push(processing_arg(processing_expr(HirExprKind.Var(id), arg.type_, arg.span)))
+    var forwarded = [actuals[0], actuals[1], actuals[2]]
+    for i in 3..5:
+        val span = args[i].value.span
+        val query = processing_expr(HirExprKind.Var(projectors[i - 3]), args[i].value.type_, span)
+        val projected_type = formals[i]
+        val keys = processing_expr(HirExprKind.Call(query, [actuals[i - 2]], []), projected_type, span)
+        val id = symbols.define(":processing:join-keys:{i}", SymbolKind.Variable, Some(projected_type),
+            span, Visibility.Private, false, None)
+        statements.push(HirStmt(kind: HirStmtKind.Let(id, projected_type, keys), span: span))
+        forwarded.push(processing_arg(processing_expr(HirExprKind.Var(id), projected_type, span)))
+    for i in 3..6:
+        forwarded.push(actuals[i])
+    val callee = processing_expr(HirExprKind.Var(helper), target_type, call.span)
+    val submission = processing_expr(HirExprKind.Call(callee, forwarded, [left.unwrap(), right.unwrap()]),
+        call.type_, call.span)
+    symbols.pop_scope()
+    val body = HirBlock(stmts: statements, has: true, value: submission, span: call.span)
+    Ok(ExpandedProcessingSubmission(block: processing_expr(HirExprKind.Block(body), call.type_, call.span), symbols: symbols))
+
+fn reduction_query_signatures_match(module: HirModule, authored: HirType, helper: HirType) -> bool:
+    match authored.kind:
+        case HirTypeKind.Function(args, result, _):
+            if args.len() != 3 or not window_ready_type(module, args[0]) or not processing_result_owned_without_params(module, result,
+                    "gc_async_mut.processing.dataframe_u32_reduce", "ProcessingU32Reduction"):
+                return false
+            match args[1].kind:
+                case HirTypeKind.Array(element, extent):
+                    if extent.?: return false
+                    match element.kind:
+                        case HirTypeKind.TypeParam(_, _): pass
+                        case _: return false
+                case _: return false
+            match helper.kind:
+                case HirTypeKind.Function(formals, returned, _):
+                    formals.len() == 2 and hir_types_equal(result, returned) and
+                        hir_types_equal(args[0], formals[0]) and window_projected_type(formals[1]) and
+                        window_projector_matches(args[2], args[1], formals[1])
+                case _: false
+        case _: false
+
+fn expand_reduction_submission(module: HirModule, function_symbol: SymbolId, call: HirExpr, args: [HirCallArg],
+        helper: SymbolId, proofs: ProjectionProofs, declarations: U32DeclarationIndex) -> Result<ExpandedProcessingSubmission, text>:
+    if args.len() != 3 or not call.has_type_: return Err("prepared-reduction-requires-typed-three-argument-call")
+    for arg in args:
+        if arg.has_name: return Err("prepared-reduction-requires-positional-operands")
+    val batch = args[1].value
+    if not batch.has_type_ or not args[0].value.has_type_:
+        return Err("prepared-reduction-missing-operand-type")
+    val query = args[2].value
+    var inline_projection = false
+    val field = match query.kind:
+        case HirExprKind.Lambda(params, body, captures):
+            if params.len() != 1 or captures.len() != 0:
+                return Err("prepared-reduction-requires-closed-unary")
+            if not hir_types_equal(params[0].type_, batch.type_):
+                return Err("prepared-reduction-batch-type-mismatch")
+            inline_projection = true
+            collection_formal_direct_optional_u32_projection_field(body, params[0], function_symbol, module.structs, declarations)?
+        case HirExprKind.Var(id) | HirExprKind.NamedVar(id, _):
+            if not query.has_type_: return Err("prepared-reduction-missing-operand-type")
+            val proof = proofs.named_reduction(id, declarations)?
+            if not hir_types_equal(batch.type_, proof.batch):
+                return Err("prepared-reduction-batch-type-mismatch")
+            proof.field
+        case _: return Err("prepared-reduction-requires-unary-projection")
+    val target = module.symbols.get_symbol(Some(helper)).unwrap()
+    if not target.type_.?: return Err("prepared-query-helper-signature-unavailable")
+    val target_type = target.type_.unwrap()
+    val projected_type = match target_type.kind:
+        case HirTypeKind.Function(params, returned, _):
+            if params.len() != 2 or not hir_types_equal(params[0], args[0].value.type_) or
+                    not hir_types_equal(returned, call.type_) or not window_projected_type(params[1]) or
+                    (not inline_projection and not window_projector_matches(query.type_, batch.type_, params[1])):
+                return Err("prepared-reduction-helper-signature-mismatch")
+            match params[1].kind:
+                case HirTypeKind.Array(element, _):
+                    if not hir_types_equal(element, field.type_): return Err("prepared-reduction-projection-type-mismatch")
+                case _: return Err("prepared-reduction-projection-type-mismatch")
+            params[1]
+        case _: return Err("prepared-reduction-helper-signature-mismatch")
+
+    var symbols = module.symbols
+    symbols.push_scope(ScopeKind.Block)
+    var statements: [HirStmt] = []
+    var evaluated: [HirExpr] = []
+    for i in 0..2:
+        val value = args[i].value
+        val id = symbols.define(":processing:reduction-operand:{i}", SymbolKind.Variable,
+            Some(value.type_), value.span, Visibility.Private, false, None)
+        statements.push(HirStmt(kind: HirStmtKind.Let(id, value.type_, value), span: value.span))
+        evaluated.push(processing_expr(HirExprKind.Var(id), value.type_, value.span))
+    val projected = if inline_projection:
+        val row_type = match batch.type_.kind:
+            case HirTypeKind.Array(element, _): element
+            case _: return Err("prepared-reduction-batch-type-mismatch")
+        val row = symbols.define(":processing:reduction-row", SymbolKind.Variable, Some(row_type),
+            query.span, Visibility.Private, false, None)
+        val row_ref = processing_expr(HirExprKind.Var(row), row_type, query.span)
+        val member = processing_expr(HirExprKind.Field(row_ref, field.name, Some(field.member)), field.type_, query.span)
+        val clause = HirCompClause(kind: HirCompClauseKind.For(row, evaluated[1]), span: query.span)
+        processing_expr(HirExprKind.Comprehension(HirComprehensionKind.List, member, [clause]), projected_type, query.span)
+    else:
+        processing_expr(HirExprKind.Call(query, [processing_arg(evaluated[1])], []), projected_type, query.span)
+    val callee = processing_expr(HirExprKind.Var(helper), target_type, call.span)
+    val submission = processing_expr(HirExprKind.Call(callee,
+        [processing_arg(evaluated[0]), processing_arg(projected)], []), call.type_, call.span)
+    symbols.pop_scope()
+    val body = HirBlock(stmts: statements, has: true, value: submission, span: call.span)
+    Ok(ExpandedProcessingSubmission(block: processing_expr(HirExprKind.Block(body), call.type_, call.span), symbols: symbols))
+
+fn processing_query_signatures_match(authored: HirType, helper: HirType) -> bool:
+    match authored.kind:
+        case HirTypeKind.Function(args, result, _):
+            match helper.kind:
+                case HirTypeKind.Function(formals, target_result, _):
+                    if args.len() != 4 or formals.len() != 5 or not hir_types_equal(result, target_result): return false
+                    for i in 0..3:
+                        if not hir_types_equal(args[i], formals[i]): return false
+                    match args[3].kind:
+                        case HirTypeKind.Function(batch, filtered, effects):
+                            return batch.len() == 1 and effects.len() == 0 and hir_types_equal(batch[0], args[2]) and hir_types_equal(filtered, args[2])
+                        case _: return false
+                case _: return false
+        case _: return false
+
+enum ProcessingQueryKind:
+    Scan
+    ReadyScan
+    ReadyWindow
+    ReadyU32Distinct
+    ReadyF64Distinct
+    ReadyF64Join
+    ReadyU32Join
+    ReadyTextJoin
+    ReadyU32Sort
+    ReadyU32TopK
+    ReadyTextSort
+    ReadyTextTopK
+    ReadyF64Sort
+    ReadyF64TopK
+    ReadyGroup
+    ReadyReduce
+
+fn positional_query_label(kind: ProcessingQueryKind) -> text?:
+    match kind:
+        case ProcessingQueryKind.ReadyWindow: Some("window")
+        case ProcessingQueryKind.ReadyU32Distinct | ProcessingQueryKind.ReadyF64Distinct: Some("distinct")
+        case ProcessingQueryKind.ReadyU32Sort | ProcessingQueryKind.ReadyTextSort | ProcessingQueryKind.ReadyF64Sort: Some("sort")
+        case ProcessingQueryKind.ReadyU32TopK | ProcessingQueryKind.ReadyTextTopK | ProcessingQueryKind.ReadyF64TopK: Some("top-k")
+        case _: None
+
+fn positional_query_scalar(kind: ProcessingQueryKind) -> HirTypeKind:
+    match kind:
+        case ProcessingQueryKind.ReadyF64Distinct | ProcessingQueryKind.ReadyF64Sort | ProcessingQueryKind.ReadyF64TopK: HirTypeKind.Float(64)
+        case ProcessingQueryKind.ReadyTextSort | ProcessingQueryKind.ReadyTextTopK: HirTypeKind.Str
+        case _: HirTypeKind.Int(32, false)
+
+struct ProcessingQueryTarget:
+    helper: SymbolId
+    kind: ProcessingQueryKind
+
+fn expand_bound_submission(module: HirModule, function: HirFunction, call: HirExpr, args: [HirCallArg],
+        target: ProcessingQueryTarget, digest: text, declarations: U32DeclarationIndex,
+        projections: ProjectionProofs) -> Result<ExpandedProcessingSubmission, text>:
+    if target.kind == ProcessingQueryKind.ReadyReduce:
+        return expand_reduction_submission(module, function.symbol, call, args, target.helper, projections, declarations)
+    if target.kind == ProcessingQueryKind.ReadyGroup:
+        return expand_u32_group(module, call, args, target.helper, projections)
+    if target.kind == ProcessingQueryKind.ReadyF64Join:
+        return expand_join_submission(module, call, args, target.helper, projections, HirTypeKind.Float(64))
+    if target.kind == ProcessingQueryKind.ReadyU32Join:
+        return expand_join_submission(module, call, args, target.helper, projections, HirTypeKind.Int(32, false))
+    if target.kind == ProcessingQueryKind.ReadyTextJoin:
+        return expand_join_submission(module, call, args, target.helper, projections, HirTypeKind.Str)
+    if val label = positional_query_label(target.kind):
+        return expand_positional_submission(module, call, args, target.helper, projections, label, positional_query_scalar(target.kind))
+    expand_processing_submission(module, function, call, args, target.helper,
+        target.kind == ProcessingQueryKind.ReadyScan, digest, declarations)
+
+pub fn expand_processing_query_module(module: HirModule) -> Result<HirModule?, text>:
+    val direct = module.symbols.lookup(":processing:u32-query:record-submit")
+    val scoped = module.symbols.lookup(":processing:u32-query:ready-submit")
+    val window = module.symbols.lookup(":processing:u32-query:window-submit")
+    val group = module.symbols.lookup(":processing:u32-query:group-submit")
+    val u32_distinct = module.symbols.lookup(":processing:u32-query:distinct-submit")
+    val f64_distinct = module.symbols.lookup(":processing:f64-query:distinct-submit")
+    val u32_join = module.symbols.lookup(":processing:u32-query:join-submit")
+    val text_join = module.symbols.lookup(":processing:text-query:join-submit")
+    val f64_join = module.symbols.lookup(":processing:f64-query:join-submit")
+    val u32_sort = module.symbols.lookup(":processing:u32-query:sort-submit")
+    val u32_top_k = module.symbols.lookup(":processing:u32-query:top_k-submit")
+    val text_sort = module.symbols.lookup(":processing:text-query:sort-submit")
+    val f64_sort = module.symbols.lookup(":processing:f64-record-query:sort-submit")
+    val text_top_k = module.symbols.lookup(":processing:text-query:top_k-submit")
+    val f64_top_k = module.symbols.lookup(":processing:f64-record-query:top_k-submit")
+    val reduction = module.symbols.lookup(":processing:u32-query:reduction-submit")
+    if not direct.? and not scoped.? and not window.? and not group.? and not u32_distinct.? and not f64_distinct.? and not f64_join.? and not u32_join.? and not text_join.? and not reduction.? and
+            not u32_sort.? and not u32_top_k.? and not text_sort.? and not text_top_k.? and not f64_sort.? and not f64_top_k.?:
+        return Ok(None)
+    var ids: Dict<i64, bool> = {}
+    var targets: Dict<i64, ProcessingQueryTarget> = {}
+    for kind in [ProcessingQueryKind.Scan, ProcessingQueryKind.ReadyScan,
+                 ProcessingQueryKind.ReadyWindow, ProcessingQueryKind.ReadyU32Distinct, ProcessingQueryKind.ReadyF64Distinct,
+                 ProcessingQueryKind.ReadyGroup, ProcessingQueryKind.ReadyF64Join, ProcessingQueryKind.ReadyU32Join, ProcessingQueryKind.ReadyTextJoin, ProcessingQueryKind.ReadyReduce,
+                 ProcessingQueryKind.ReadyU32Sort, ProcessingQueryKind.ReadyU32TopK, ProcessingQueryKind.ReadyTextSort, ProcessingQueryKind.ReadyTextTopK, ProcessingQueryKind.ReadyF64Sort, ProcessingQueryKind.ReadyF64TopK]:
+        val (bound, path, physical, authored, helper_generics, authored_generics) = match kind:
+            case ProcessingQueryKind.Scan:
+                (direct, "gc_async_mut.processing.dataframe_u32_scan", "processing_submit_u32_record_scan",
+                    "processing_submit_u32_query", 1, 1)
+            case ProcessingQueryKind.ReadyScan:
+                (scoped, "gc_async_mut.processing.dataframe_u32_scan", "processing_submit_u32_record_scan_ready",
+                    "processing_submit_u32_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyGroup:
+                (group, "gc_async_mut.processing.dataframe_u32_group_count", "processing_submit_u32_group_projection_ready",
+                    "processing_submit_u32_group_query_ready", 0, 1)
+            case ProcessingQueryKind.ReadyReduce:
+                (reduction, "gc_async_mut.processing.dataframe_u32_reduce", "processing_submit_u32_reduce_projection_ready",
+                    "processing_submit_u32_reduction_query_ready", 0, 1)
+            case ProcessingQueryKind.ReadyF64Join:
+                (f64_join, "gc_async_mut.processing.dataframe_u32_join", "processing_submit_f64_join_projection_ready",
+                    "processing_submit_f64_join_query_ready", 2, 2)
+            case ProcessingQueryKind.ReadyU32Sort:
+                (u32_sort, "gc_async_mut.processing.dataframe_u32_selection", "processing_submit_u32_sort_projection_ready",
+                    "processing_submit_u32_sort_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyU32TopK:
+                (u32_top_k, "gc_async_mut.processing.dataframe_u32_selection", "processing_submit_u32_top_k_projection_ready",
+                    "processing_submit_u32_top_k_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyF64Sort:
+                (f64_sort, "gc_async_mut.processing.dataframe_f64_rank", "processing_submit_f64_sort_records_projection_ready",
+                    "processing_submit_f64_sort_records_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyTextSort:
+                (text_sort, "gc_async_mut.processing.dataframe_u32_selection", "processing_submit_text_sort_projection_ready",
+                    "processing_submit_text_sort_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyF64TopK:
+                (f64_top_k, "gc_async_mut.processing.dataframe_f64_rank", "processing_submit_f64_top_k_records_projection_ready",
+                    "processing_submit_f64_top_k_records_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyTextTopK:
+                (text_top_k, "gc_async_mut.processing.dataframe_u32_selection", "processing_submit_text_top_k_projection_ready",
+                    "processing_submit_text_top_k_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyU32Distinct:
+                (u32_distinct, "gc_async_mut.processing.dataframe_u32_selection", "processing_submit_u32_distinct_projection_ready",
+                    "processing_submit_u32_distinct_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyU32Join:
+                (u32_join, "gc_async_mut.processing.dataframe_u32_join", "processing_submit_u32_join_projection_ready",
+                    "processing_submit_u32_join_query_ready", 2, 2)
+            case ProcessingQueryKind.ReadyTextJoin:
+                (text_join, "gc_async_mut.processing.dataframe_u32_join", "processing_submit_text_join_projection_ready",
+                    "processing_submit_text_join_query_ready", 2, 2)
+            case ProcessingQueryKind.ReadyF64Distinct:
+                (f64_distinct, "gc_async_mut.processing.dataframe_u32_selection", "processing_submit_f64_distinct_projection_ready",
+                    "processing_submit_f64_distinct_query_ready", 1, 1)
+            case ProcessingQueryKind.ReadyWindow:
+                (window, "gc_async_mut.processing.dataframe_u32_window_sum", "processing_submit_u32_window_projection_ready",
+                    "processing_submit_u32_window_sum_query_ready", 1, 1)
+        if not bound.?: continue
+        val helper = module.symbols.get_symbol(bound)
+        if not helper.? or not helper.unwrap().defining_module.?: return Err("prepared-query-missing-helper-owner")
+        val target = helper.unwrap()
+        val owner = target.defining_module.unwrap()
+        if (owner != "lib." + path and owner != "std." + path) or
+                target.kind != SymbolKind.Function or target.generic_param_count != helper_generics or
+                (target.name != physical and target.name != owner + "." + physical):
+            return Err("prepared-query-invalid-helper-owner")
+        for symbol in module.symbols.symbols.values():
+            if symbol.kind == SymbolKind.Function and symbol.defining_module == Some(owner) and
+                    symbol.generic_param_count == authored_generics and (symbol.name == authored or symbol.name == owner + "." + authored):
+                if not symbol.type_.? or not target.type_.?: return Err("prepared-query-authored-signature-mismatch")
+                val matching = match kind:
+                    case ProcessingQueryKind.ReadyGroup:
+                        group_signatures_match(module, symbol.type_.unwrap(), target.type_.unwrap())
+                    case ProcessingQueryKind.ReadyReduce:
+                        reduction_query_signatures_match(module, symbol.type_.unwrap(), target.type_.unwrap())
+                    case ProcessingQueryKind.ReadyF64Join:
+                        join_signatures_match(module, symbol.type_.unwrap(), target.type_.unwrap(), HirTypeKind.Float(64))
+                    case ProcessingQueryKind.ReadyU32Join:
+                        join_signatures_match(module, symbol.type_.unwrap(), target.type_.unwrap(), HirTypeKind.Int(32, false))
+                    case ProcessingQueryKind.ReadyTextJoin:
+                        join_signatures_match(module, symbol.type_.unwrap(), target.type_.unwrap(), HirTypeKind.Str)
+                    case ProcessingQueryKind.ReadyWindow | ProcessingQueryKind.ReadyU32Distinct | ProcessingQueryKind.ReadyF64Distinct | ProcessingQueryKind.ReadyU32Sort | ProcessingQueryKind.ReadyU32TopK | ProcessingQueryKind.ReadyTextSort | ProcessingQueryKind.ReadyTextTopK | ProcessingQueryKind.ReadyF64Sort | ProcessingQueryKind.ReadyF64TopK:
+                        positional_signatures_match(module, symbol.type_.unwrap(), target.type_.unwrap(),
+                            positional_query_label(kind).unwrap(), positional_query_scalar(kind))
+                    case _: processing_query_signatures_match(symbol.type_.unwrap(), target.type_.unwrap())
+                if not matching: return Err("prepared-query-authored-signature-mismatch")
+                ids[symbol.id.id] = kind == ProcessingQueryKind.Scan or kind == ProcessingQueryKind.ReadyScan
+                targets[symbol.id.id] = ProcessingQueryTarget(helper: bound.unwrap(), kind: kind)
+    var sites = ProcessingQuerySites(authority: ids, work: [], needs_range_digest: false)
+    var functions: [SymbolId] = []
+    for constant in module.constants.values():
+        if sites.reference_count(HirChildFrame.Expr(constant.value)) > 0: return Err("prepared-query-requires-direct-tail-call")
+    for decl in module.structs.values():
+        for field in decl.fields:
+            if field.has_default and sites.reference_count(HirChildFrame.Expr(field.default)) > 0:
+                return Err("prepared-query-requires-direct-tail-call")
+    for decl in module.classes.values():
+        for field in decl.fields:
+            if field.has_default and sites.reference_count(HirChildFrame.Expr(field.default)) > 0:
+                return Err("prepared-query-requires-direct-tail-call")
+    for assertion in module.static_asserts:
+        if sites.reference_count(HirChildFrame.Expr(assertion.condition)) > 0: return Err("prepared-query-requires-direct-tail-call")
+    for enumeration in module.enums.values():
+        for variant in enumeration.variants:
+            if variant.has_discriminant and sites.reference_count(HirChildFrame.Expr(variant.discriminant)) > 0: return Err("prepared-query-requires-direct-tail-call")
+            match variant.kind:
+                case HirVariantKind.Struct(fields):
+                    for field in fields:
+                        if field.has_default and sites.reference_count(HirChildFrame.Expr(field.default)) > 0: return Err("prepared-query-requires-direct-tail-call")
+                case _: ()
+    # Class/impl method bodies live in module.functions. Trait defaults and
+    # required methods are separately owned HirFunction values.
+    for trait_ in module.traits.values():
+        for method in trait_.methods:
+            if sites.function_metadata_uses(method) or sites.reference_count(HirChildFrame.Block(method.body)) > 0: return Err("prepared-query-unsupported-trait-site")
+        for method in trait_.defaults:
+            if sites.function_metadata_uses(method) or sites.reference_count(HirChildFrame.Block(method.body)) > 0: return Err("prepared-query-unsupported-trait-site")
+    for function in module.functions.values():
+        if sites.function_metadata_uses(function): return Err("prepared-query-requires-direct-tail-call")
+        if function.is_extern: continue
+        val count = sites.reference_count(HirChildFrame.Block(function.body))
+        if count == 0: continue
+        if count != sites.direct_submission_count(function.body):
+            return Err("prepared-query-requires-direct-binding-or-tail-call")
+        functions.push(function.symbol)
+    if functions.len() == 0: return Ok(None)
+    # The independent decoded object keeps the original archive and live input
+    # unchanged on rejection, including all compiler-generated local IDs.
+    val before = hir_module_encode(module)
+    if before == "": return Err("prepared-query-module-encoding-unavailable")
+    val digest = if sites.needs_range_digest: sha256_text(before) else: ""
+    val detached = hir_module_decode(before)
+    if not detached.?: return Err("prepared-query-module-clone-unavailable")
+    var candidate = detached.unwrap()
+    val declarations = U32DeclarationIndex.new(module.structs)
+    val projections = ProjectionProofs(source: module, direct_u32: {}, direct_f64: {}, direct_text: {}, reduction: {})
+    for id in functions:
+        var function = candidate.functions[id]
+        var stmts = function.body.stmts
+        for i in 0..stmts.len():
+            val stmt = stmts[i]
+            match stmt.kind:
+                case HirStmtKind.Let(local, type_, init):
+                    match init.kind:
+                        case HirExprKind.Call(callee, args, _):
+                            if val callee_id = processing_ref_id(callee):
+                                if not targets.has(callee_id.id): continue
+                                val expanded = expand_bound_submission(candidate, function, init, args,
+                                    targets[callee_id.id], digest, declarations, projections)?
+                                candidate.symbols = expanded.symbols
+                                stmts[i] = HirStmt(kind: HirStmtKind.Let(local, type_, expanded.block), span: stmt.span)
+                        case _: ()
+                case _: ()
+        function.body.stmts = stmts
+        val call = function.body.value
+        if function.body.has and sites.is_direct_submission(call):
+            match call.kind:
+                case HirExprKind.Call(callee, args, _):
+                    val callee_id = processing_ref_id(callee).unwrap()
+                    val expanded = expand_bound_submission(candidate, function, call, args,
+                        targets[callee_id.id], digest, declarations, projections)?
+                    candidate.symbols = expanded.symbols
+                    function.body.value = expanded.block
+                case _: ()
+        candidate.functions[id] = function
+    Ok(Some(candidate))

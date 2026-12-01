@@ -1,0 +1,71 @@
+"""Typed record layout for the signed Tile executor and its legacy-stream submission."""
+
+use std.nogc_sync_mut.ptr.raw.{raw_read_i32, raw_write_i64, rt_ptr_read_i64}
+
+# These constants follow simple_cublas_tile_aot_v1.h and its V1 result header.
+# The hosted callback checks the bytes produced here against those C structs.
+val TILE_AOT_PREPARE_BYTES_V1: i64 = 40
+val TILE_AOT_LIFECYCLE_RESULT_BYTES_V1: i64 = 32
+val TILE_AOT_LEGACY_STREAM_V1: i64 = 0
+val _TILE_AOT_ABI_VERSION_V1: i64 = 1
+val _TILE_AOT_OPERATION_PLAIN_V1: i64 = 1
+val _TILE_AOT_OPERATION_RELU_V1: i64 = 2
+val _TILE_AOT_STATUS_OK_V1: i64 = 0
+val _TILE_AOT_STATUS_BAD_ABI_V1: i64 = 1
+val _TILE_AOT_STATUS_INITIALIZE_FAILED_V1: i64 = 8
+val _TILE_AOT_PHASE_PRE_SUBMISSION_V1: i32 = 0
+val _TILE_AOT_PHASE_ENQUEUED_V1: i32 = 2
+
+enum TileAotLifecycleResultV1:
+    Ready
+    Refused
+    Unknown
+
+fn tile_aot_write_executor_prepare_v1(record: i64, m: i64, n: i64, k: i64,
+        relu: bool, context: i64):
+    val operations = if relu: _TILE_AOT_OPERATION_RELU_V1 else: _TILE_AOT_OPERATION_PLAIN_V1
+    raw_write_i64(record, 0, (_TILE_AOT_ABI_VERSION_V1 << 32) + TILE_AOT_PREPARE_BYTES_V1)
+    raw_write_i64(record, 8, (n << 32) + m)
+    raw_write_i64(record, 16, (operations << 32) + k)
+    raw_write_i64(record, 24, context)
+    raw_write_i64(record, 32, TILE_AOT_LEGACY_STREAM_V1)
+
+fn tile_aot_write_submit_route_v1(record: i64, context: i64):
+    raw_write_i64(record, 0, (_TILE_AOT_ABI_VERSION_V1 << 32) + 40)
+    raw_write_i64(record, 8, context)
+    raw_write_i64(record, 16, TILE_AOT_LEGACY_STREAM_V1)
+    raw_write_i64(record, 24, 0)
+    raw_write_i64(record, 32, 0)
+
+fn tile_aot_init_lifecycle_result_v1(result: i64):
+    raw_write_i64(result, 0, (_TILE_AOT_ABI_VERSION_V1 << 32) + TILE_AOT_LIFECYCLE_RESULT_BYTES_V1)
+    raw_write_i64(result, 8, -1)
+    raw_write_i64(result, 16, -1)
+    raw_write_i64(result, 24, 0)
+
+fn _tile_aot_read_prepared_reply_v1(result: i64, status: i64, success_phase: i32) -> TileAotLifecycleResultV1:
+    # workspace_bytes describes caller-supplied workspace. The prepared child
+    # may separately own private workspace for its entire prepared lifetime.
+    if rt_ptr_read_i64(result, 0) != (_TILE_AOT_ABI_VERSION_V1 << 32) + TILE_AOT_LIFECYCLE_RESULT_BYTES_V1 or
+            raw_read_i32(result, 8).to_i64() != status or rt_ptr_read_i64(result, 24) != 0:
+        return TileAotLifecycleResultV1.Unknown
+    val phase = raw_read_i32(result, 20)
+    if status == _TILE_AOT_STATUS_OK_V1:
+        if phase == success_phase and raw_read_i32(result, 12) == 0i32 and raw_read_i32(result, 16) == 0i32:
+            return TileAotLifecycleResultV1.Ready
+    if phase == _TILE_AOT_PHASE_PRE_SUBMISSION_V1 and
+            status >= _TILE_AOT_STATUS_BAD_ABI_V1 and status <= _TILE_AOT_STATUS_INITIALIZE_FAILED_V1:
+        return TileAotLifecycleResultV1.Refused
+    TileAotLifecycleResultV1.Unknown
+
+fn tile_aot_read_lifecycle_result_v1(result: i64, status: i64) -> TileAotLifecycleResultV1:
+    _tile_aot_read_prepared_reply_v1(result, status, _TILE_AOT_PHASE_PRE_SUBMISSION_V1)
+
+# Ready confirms enqueue only. Completion is still established by the owner.
+fn tile_aot_read_prepared_submit_result_v1(result: i64, status: i64) -> TileAotLifecycleResultV1:
+    _tile_aot_read_prepared_reply_v1(result, status, _TILE_AOT_PHASE_ENQUEUED_V1)
+
+export TILE_AOT_PREPARE_BYTES_V1, TILE_AOT_LIFECYCLE_RESULT_BYTES_V1, TILE_AOT_LEGACY_STREAM_V1
+export TileAotLifecycleResultV1, tile_aot_write_executor_prepare_v1, tile_aot_write_submit_route_v1
+export tile_aot_init_lifecycle_result_v1, tile_aot_read_lifecycle_result_v1
+export tile_aot_read_prepared_submit_result_v1

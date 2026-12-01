@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+    printf 'Usage: %s <isolated-python> <cuda-toolkit-root> <new-output-dir>\n' "$0" >&2
+    exit 2
+fi
+
+python=$1
+cuda_root=$(cd "$2" && pwd)
+output_name=$(basename "$3")
+output_parent=$(cd "$(dirname "$3")" && pwd)
+output="$output_parent/$output_name"
+if [[ -e "$output" || -L "$output" ]]; then
+    printf 'Output already exists: %s\n' "$output" >&2
+    exit 2
+fi
+
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+addon="$repo/src/runtime/sffi/tilelang_aot"
+abi="$repo/src/runtime/sffi/cutlass_aot"
+nvcc="$cuda_root/bin/nvcc"
+sdk="$cuda_root/targets/sbsa-linux"
+if [[ "$(uname -m)" != aarch64 || ! -d "$sdk/include" ]] ||
+    [[ $("$nvcc" --version) != *V13.0.88* ]]; then
+    printf 'This artifact requires Linux AArch64 and CUDA Toolkit 13.0.88.\n' >&2
+    exit 2
+fi
+
+export CUDA_VISIBLE_DEVICES=''
+export PYTHONNOUSERSITE=1
+tilelang_root=$("$python" -c '
+from pathlib import Path
+import tilelang
+if tilelang.__version__ != "0.1.15":
+    raise SystemExit("This artifact requires TileLang 0.1.15.")
+print(Path(tilelang.__file__).resolve().parent)
+')
+cutlass_include="$tilelang_root/3rdparty/cutlass/include"
+if [[ ! -d "$tilelang_root/src/tl_templates/cuda" || ! -f "$cutlass_include/cutlass/half.h" ]]; then
+    printf 'The pinned TileLang CUDA template headers are missing.\n' >&2
+    exit 2
+fi
+
+stage=$(mktemp -d "$output_parent/.tilelang-aot.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+"$python" "$addon/ordered_tile.py" --output "$stage/generated_tile_plain.cu"
+"$python" "$addon/ordered_tile.py" --relu --output "$stage/generated_tile_relu.cu"
+
+"$nvcc" -std=c++17 -gencode arch=compute_121,code=sm_121 --fmad=false --ftz=false \
+    --frandom-seed=tilelang-ordered-kernels-v1 \
+    -Xcompiler=-fPIC,-fvisibility=hidden -I"$tilelang_root/src" -I"$cutlass_include" -I"$stage" \
+    -c "$addon/ordered_tile_kernels.cu" -o "$stage/kernels.o" > "$stage/nvcc.log" 2>&1 || {
+    tail -n 24 "$stage/nvcc.log" >&2
+    exit 1
+}
+# Remove NVCC’s process-specific temporary compiler filename from the ELF symbol table.
+objcopy --strip-debug "$stage/kernels.o"
+g++ -std=c++17 -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
+    -isystem "$sdk/include" -isystem "$cutlass_include" \
+    -c "$addon/simple_tilelang_aot_v1.cpp" -o "$stage/wrapper.o"
+g++ -shared -Wl,--no-undefined -Wl,--version-script="$abi/sffi_relu_symbols.map" \
+    "$stage/wrapper.o" "$stage/kernels.o" -L"$sdk/lib" -lcudart -L"$sdk/lib/stubs" -lcuda \
+    -o "$stage/libsimple_tilelang_aot.so"
+rm -- "$stage/wrapper.o" "$stage/kernels.o"
+(
+    cd "$stage"
+    sha256sum generated_tile_plain.cu generated_tile_relu.cu libsimple_tilelang_aot.so > artifacts.sha256
+)
+mv -T -n -- "$stage" "$output"
+if [[ -e "$stage" ]]; then
+    printf 'Output appeared during the build: %s\n' "$output" >&2
+    exit 2
+fi
+cat "$output/artifacts.sha256"

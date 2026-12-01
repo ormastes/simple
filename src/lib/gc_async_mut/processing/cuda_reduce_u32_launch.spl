@@ -1,0 +1,48 @@
+"""Enqueue both device summary passes on the owning CUDA context's default stream."""
+
+use std.common.processing.db_reduce_u32_word_abi.{
+    PROCESSING_DB_REDUCE_U32_GROUP_ROWS, ProcessingDbReduceU32WordLayout,
+    processing_db_reduce_u32_push
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaProcessingCompanion, CudaSession}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64}
+
+enum ProcessingCudaReduceU32Enqueue:
+    Rejected(text)
+    Unknown(text)
+    Enqueued
+
+# Kernel parameters have one pointer and five U32s, in pointer-sized host slots.
+# @allow(primitive_api)
+fn processing_cuda_reduce_u32_enqueue(session: CudaSession, device_words: i64,
+        layout: ProcessingDbReduceU32WordLayout) -> ProcessingCudaReduceU32Enqueue:
+    if device_words <= 0 or layout.groups <= 0 or layout.groups > 512:
+        return ProcessingCudaReduceU32Enqueue.Rejected("cuda-reduce-u32-invalid-dispatch")
+    val slots = 6
+    val parameter_bytes = slots * 8
+    val parameters = raw_alloc(parameter_bytes * 2)
+    if parameters <= 0:
+        return ProcessingCudaReduceU32Enqueue.Rejected("cuda-reduce-u32-parameter-allocation-failed")
+    val arguments = parameters + parameter_bytes
+    raw_write_i64(parameters, 0, device_words)
+    for index in 0..slots:
+        val offset = index * 8
+        raw_write_i64(arguments, offset, parameters + offset)
+    var submitted_all = true
+    for phase in 0..2:
+        val push = processing_db_reduce_u32_push(layout, phase)
+        for index in 0..push.len():
+            raw_write_i64(parameters, (index + 1) * 8, push[index].to_i64())
+        val blocks = if phase == 0: layout.groups else: 1
+        if session.launch_processing_module(CudaProcessingCompanion.ReduceU32, "reduce_optional_u32_v1",
+                blocks, PROCESSING_DB_REDUCE_U32_GROUP_ROWS, arguments) != CUDA_SUCCESS:
+            submitted_all = false
+            break
+    raw_free(parameters, parameter_bytes * 2)
+    if not submitted_all:
+        session.quarantine_completion_unknown()
+        return ProcessingCudaReduceU32Enqueue.Unknown("cuda-reduce-u32-completion-unknown")
+    ProcessingCudaReduceU32Enqueue.Enqueued
+
+export ProcessingCudaReduceU32Enqueue, processing_cuda_reduce_u32_enqueue

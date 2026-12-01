@@ -97,6 +97,11 @@ bool rt_is_jit_runtime(void);
 /* Optional selected physical device controls v1. Bit 0 is FP32 RTE.
  * Bit 1 is FP32 signed-zero, infinity and NaN preservation.
  * Zero denotes unavailable or no reported capability. */
+int64_t rt_vulkan_selected_device_core_api_versions_v1(int64_t expected_token);
+int64_t rt_vulkan_selected_device_compute_queue_v1(int64_t expected_token);
+int64_t rt_vulkan_selected_device_compute_limits_v1(int64_t expected_token, int64_t selector);
+int64_t rt_vulkan_selected_device_resource_bounds_v1(int64_t expected_token, int64_t selector);
+int64_t rt_vulkan_async_session_static_origin_v1(int64_t session, int64_t expected_device_token);
 int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token);
 
 /* Runtime-owned gate for Simple's Vulkan dependency quarantine. */
@@ -459,11 +464,45 @@ int64_t  rt_gpu_provider_backend_bits(int64_t backend_bit);
 int64_t  rt_gpu_provider_capability_bits(int64_t backend_bit);
 int64_t  rt_gpu_provider_identity(int64_t backend_bit);
 int64_t  rt_gpu_provider_generation(int64_t backend_bit);
+/* Retain the exact active authenticated CUDA mapping. No CUDA context or
+ * provider session is created. A positive token blocks mapping retirement.
+ * Release exactly once after the caller proves all dependent CUDA objects
+ * retired. These operations never load or select another provider. */
+int64_t  rt_cuda_provider_mapping_retain_v1(int64_t identity, int64_t generation);
+int64_t  rt_cuda_provider_mapping_release_v1(int64_t token, int64_t identity, int64_t generation);
+/* Observe the physical identity of the existing raw CUDA context route
+ * (ordinal and handle 0) through the exact retained authenticated mapping.
+ * With an owned detached context, only its creating thread can observe
+ * this witness while the context is outside a bracket. Returns 0 when
+ * unavailable. No mapping or CUDA context is created. */
+int64_t  rt_cuda_provider_mapping_selected_identity_v1(int64_t token, int64_t identity, int64_t generation);
+/* Bracket use of an exclusively owned, detached context from this mapping
+ * on the current thread. Enter returns a positive guard, 0 for unavailable,
+ * or a negative SIMPLE_GPU_STATUS_* error. A live or uncertain guard
+ * blocks mapping release and unload. Leave requires the same thread and
+ * guard. Success verifies exact restoration of the previous context. */
+int64_t  rt_cuda_provider_context_scope_enter_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t context);
+int64_t  rt_cuda_provider_context_scope_leave_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t guard);
+/* Create one owned, detached Processing context on CUDA device handle 0.
+ * Its optional raw surface must be present before any context mutation.
+ * Returns a positive handle only after restoring the previous context.
+ * Destruction must use its exact mapping, context and creating thread with
+ * no bracket active. Uncertain mutation keeps the mapping quarantined. */
+int64_t  rt_cuda_provider_context_create_detached_v1(int64_t mapping, int64_t identity,
+        int64_t generation);
+int64_t  rt_cuda_provider_context_destroy_detached_v1(int64_t mapping, int64_t identity,
+        int64_t generation, int64_t context);
+
 int64_t  rt_gpu_provider_artifact_digest_word(int64_t backend_bit, int64_t word);
 /* Bounded thread-local copy; valid until the next path query on this thread. */
 const char* rt_gpu_provider_path(int64_t backend_bit);
 /* Returns 0 while pinned calls are draining; retry to perform the close. */
 int64_t  rt_gpu_provider_unload(int64_t backend_bit);
+int64_t  rt_cuda_processing_buffer_probe_begin_v1(
+    int64_t ordinal, int64_t bytes, int64_t packet, int64_t size);
+int64_t  rt_cuda_processing_buffer_probe_drain_v1(int64_t packet, int64_t size);
 int64_t  rt_gpu_provider_session_open(int64_t backend_bit, int64_t device);
 int64_t  rt_gpu_provider_session_close(int64_t backend_bit, int64_t session);
 int64_t  rt_gpu_provider_resource_alloc(int64_t backend_bit, int64_t session,
@@ -2003,6 +2042,13 @@ int64_t spl_dlclose(int64_t handle);
 int64_t spl_wffi_try_call_i64_c(void* fptr, const int64_t* args, int64_t nargs, int64_t* out);
 int64_t spl_wffi_call_i64_c(void* fptr, int64_t* args, int64_t nargs);
 int64_t spl_wffi_call_i64(int64_t fptr, int64_t args_value, int64_t nargs);
+/* Raw addresses from a pinned, admitted CUTLASS V1 mapping and owned records. */
+int64_t spl_wffi_cutlass_gemm_inspect_v1(int64_t fptr, int64_t gemm, int64_t result);
+int64_t spl_wffi_cutlass_gemm_submit_v1(int64_t fptr, int64_t gemm,
+                                       int64_t submission, int64_t result);
+int64_t spl_wffi_tile_aot_executor_prepare_v1(int64_t fptr, int64_t prepare, int64_t result);
+int64_t spl_wffi_tile_aot_executor_retire_v1(int64_t fptr, int64_t context,
+                                            int64_t stream, int64_t result);
 int64_t spl_wffi_call_i32_i64_u32_u32_f64_bits(int64_t fptr, int64_t arg0,
                                                  int64_t arg1, int64_t arg2,
                                                  int64_t arg3_bits);

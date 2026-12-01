@@ -117,7 +117,7 @@ int32_t simple_arrow_fixed_span(const struct ArrowArray *leaf, size_t width,
         return EINVAL;
     }
     memset(out, 0, sizeof(*out));
-    if (!leaf || !leaf->release || (width != 2 && width != 4) ||
+    if (!leaf || !leaf->release || (width != 2 && width != 4 && width != 8) ||
         leaf->offset < 0 || leaf->length < 0 || leaf->null_count < -1 ||
         leaf->null_count > leaf->length || leaf->n_children != 0 ||
         leaf->dictionary || leaf->n_buffers != 2 || !leaf->buffers) {
@@ -181,7 +181,13 @@ static int snapshot_supported_schema(const struct ArrowSchema *schema) {
 static unsigned snapshot_field_width(const struct ArrowSchema *field) {
     if (!snapshot_supported_schema(field) || field->n_children || !field->name) return 0;
     const char tag = field->format[0];
-    return (tag == 'I' || tag == 'e') && field->format[1] == '\0' ? (tag == 'I' ? 4 : 2) : 0;
+    if (tag == '\0' || field->format[1] != '\0') return 0;
+    switch (tag) {
+        case 'e': return 2;
+        case 'I': return 4;
+        case 'g': return 8;
+        default: return 0;
+    }
 }
 
 static int snapshot_validity(struct SnapshotWriter *writer, const struct SimpleArrowFixedSpan *span) {

@@ -87,4 +87,56 @@ done:
 }
 """
 
+fn processing_cuda_tile_outer_product_entry(rows: i64, cols: i64, relu: bool) -> text:
+    val mode = if relu: "relu" else: "plain"
+    "processing_tile_outer_product_fixed_{rows}x{cols}_{mode}"
+
+fn processing_cuda_tile_outer_product_specialized_ptx(rows: i64, cols: i64) -> text:
+    if not processing_cuda_tile_outer_product_eligible(rows, cols, 1, rows, cols):
+        return ""
+    val template = TILE_CUDA_OUTER_PRODUCT_SPECIALIZED_TEMPLATE.replace("MROWS", rows.to_text()).replace("NCOLS", cols.to_text())
+    val plain = template.replace("MODE", "plain").replace("RELU_EPILOGUE", "")
+    val relu_epilogue = "    setp.lt.f32 %p1, %f2, 0f00000000;\n    @%p1 mov.f32 %f2, 0f00000000;"
+    val relu = template.replace("MODE", "relu").replace("RELU_EPILOGUE", relu_epilogue)
+    ".version 7.0\n.target sm_53\n.address_size 64\n\n" + plain + "\n" + relu + "\n"
+
+# A shape-specific module holds exactly two immutable entries, one per epilogue.
+val TILE_CUDA_OUTER_PRODUCT_SPECIALIZED_TEMPLATE: text = """.visible .entry processing_tile_outer_product_fixed_MROWSxNCOLS_MODE(
+    .param .u64 output,
+    .param .u64 left_input,
+    .param .u64 right_input
+)
+.reqntid NCOLS, MROWS, 1
+{
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<3>;
+    .reg .b64 %d<3>;
+    .reg .f32 %f<3>;
+
+    // Device launch proof handles block extent via .reqntid. No caller
+    // may launch a multi-block grid against the same compact result.
+
+    mov.u32 %r0, %tid.x;
+    mov.u32 %r1, %tid.y;
+    mad.lo.u32 %r2, %r1, NCOLS, %r0;
+    ld.param.u64 %d0, [left_input];
+    ld.param.u64 %d1, [right_input];
+    ld.param.u64 %d2, [output];
+    mad.wide.u32 %d0, %r1, 2, %d0;
+    mad.wide.u32 %d1, %r0, 2, %d1;
+    mad.wide.u32 %d2, %r2, 4, %d2;
+    ld.global.b16 %h0, [%d0];
+    ld.global.b16 %h1, [%d1];
+    cvt.f32.f16 %f0, %h0;
+    cvt.f32.f16 %f1, %h1;
+    fma.rn.f32 %f2, %f0, %f1, 0f00000000;
+RELU_EPILOGUE
+    st.global.f32 [%d2], %f2;
+done:
+    ret;
+}
+"""
+
+export processing_cuda_tile_outer_product_entry, processing_cuda_tile_outer_product_specialized_ptx
 export TILE_CUDA_OUTER_PRODUCT_PTX_BODY, processing_cuda_tile_outer_product_eligible

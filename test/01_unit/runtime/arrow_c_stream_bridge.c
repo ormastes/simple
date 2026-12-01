@@ -299,7 +299,7 @@ int main(int argc, char **argv) {
     assert(span.length == 5 && span.null_count == -1);
     assert(simple_arrow_fixed_span(&batch, 4, sizeof(words) - 1, sizeof(validity), &span) == ERANGE);
     assert(simple_arrow_fixed_span(&batch, 4, sizeof(words), 1, &span) == ERANGE);
-    assert(simple_arrow_fixed_span(&batch, 8, sizeof(words), sizeof(validity), &span) == EINVAL);
+    assert(simple_arrow_fixed_span(&batch, 3, sizeof(words), sizeof(validity), &span) == EINVAL);
     simple_arrow_batch_release(&batch);
     simple_arrow_batch_release(&batch);
     assert(probe.batch_releases == 1);

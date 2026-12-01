@@ -1976,3 +1976,23 @@ No central decision of §1 changes. Every row below is a statement about what ex
 | Pipeline slot verifier, layouts, LSP schedule view (TL1/TL4) | **missing** | — |
 
 The §17 file map and §18 phases carry inline callouts with the same findings. Lanes, dependencies, and the TDD spec names are in the companion plan.
+
+---
+
+## 24. Candidate update on 2026-12-01
+
+The 2026-11-30 audit above describes its pinned source. The subsequent
+`release/1.0.0` candidate has these additional implementation and
+qualification facts.
+
+| Contract area | Current candidate | Qualification still required |
+|---|---|---|
+| Portable authoring | Typed HIR resolves the declared `tiles` and `pipeline` domains in a supported cooperative region. The dense two-slot form submits `gemm_region_two_slot_ready` to the existing Ready owner and preserves declared defaults and output geometry. | Run the authored LLVM and selected-profile fixtures. Wider pipeline, fragment and effect coverage remains in the original delivery phases. |
+| Provider selection | The existing Processing profile selects CPU, CUDA, or Vulkan. The explicit required-AOT variation and producer-specific offline artifacts use existing admission and resource owners. | Qualify installation and signed activation for each advertised producer, operation, and target. |
+| Device proofs and throughput | GB10 ran the prepared GEMM comparator and exact command witness. The prepared fused 128³, 256³, and 1024³ routes beat their measured peers. | Close the strict plain 256³ and fused 257×769×511 timing gaps and run the native SSpec itself. |
+| Numeric requirements | Prepared integral timing and ordered FP32 conformance have distinct admission and evidence. One observed cuBLASLt odd fused realization maps certain NaNs to zero. | Preserve the ordered ReLU NaN class on every route that advertises the ordered contract. |
+| Selection and Tile residency | The common Ready result carries measured scan, Tile and intermediate transfers for the implemented native copied and resident paths. | Run the current signed Vulkan copy and resident cutback fixtures from the checked source projection. |
+
+[Shared delivery and signed replay](../../03_plan/dataframe_tile_processing_delivery.md)
+and [executable performance spec manual](../../06_spec/05_perf/processing/cuda_tile_library_parity_spec.md)
+carry route-specific evidence and remaining gates.

@@ -1,0 +1,105 @@
+"""Stable numeric binary64 ordering through two existing unsigned rank passes."""
+
+use std.common.binary_io.{f64_to_bits}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_sort_u32_ir.{ProcessingDbSortU32Ir, processing_db_sort_u32_cpu}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir, processing_db_top_k_u32_cpu}
+
+pub struct ProcessingDbRankF64Ir:
+    keys: [f64?]
+    # @allow(primitive_api) reason: Carries the output count cap to the native rank stage.
+    limit: i64
+    # @allow(primitive_api) reason: Uses the shared comparator direction bit in CPU and native rank plans.
+    descending: bool
+    # @allow(primitive_api) reason: Uses the shared missing-key ordering bit in CPU and native rank plans.
+    missing_last: bool
+    # @allow(primitive_api) reason: Controls the binary64 NaN sentinel placement before the two U32 rank passes.
+    nan_last: bool
+
+pub struct ProcessingDbRankF64Plan:
+    low: ProcessingDbSortU32Ir
+    high: ProcessingDbJoinU32Column
+    # @allow(primitive_api) reason: Carries the output count cap to the native rank stage.
+    limit: i64
+
+val _MAX_ROWS: i64 = 16777216
+val _SIGN: u64 = 0x8000000000000000u64
+val _MAGNITUDE: u64 = 0x7fffffffffffffffu64
+val _INFINITY: u64 = 0x7ff0000000000000u64
+val _WORD_MASK: u64 = 0xffffffffu64
+val _MAX_KEY: u64 = 0xffffffffffffffffu64
+
+pub fn processing_db_rank_f64_plan(ir: ProcessingDbRankF64Ir) -> Result<ProcessingDbRankF64Plan, text>:
+    if ir.keys.len() > _MAX_ROWS: return Err("db-f64-rank-input-limit")
+    if ir.limit < 0: return Err("db-f64-rank-negative-limit")
+    var low: [u32] = []
+    var high: [u32] = []
+    var present: [bool] = []
+    if ir.limit > 0:
+        val nan_key = if ir.nan_last != ir.descending: _MAX_KEY else: 0u64
+        for item in ir.keys:
+            val exists = item.is_some()
+            var key = 0u64
+            if exists:
+                val bits = f64_to_bits(item.unwrap())
+                val magnitude = bits & _MAGNITUDE
+                if magnitude > _INFINITY:
+                    key = nan_key
+                elif magnitude == 0u64:
+                    key = _SIGN
+                elif (bits & _SIGN) != 0u64:
+                    key = bits xor _MAX_KEY
+                else:
+                    key = bits xor _SIGN
+            low.push((key & _WORD_MASK) as u32)
+            high.push((key >> 32) as u32)
+            present.push(exists)
+    val low_column = ProcessingDbJoinU32Column(values: low, present: present)
+    val high_column = ProcessingDbJoinU32Column(values: high, present: present)
+    Ok(ProcessingDbRankF64Plan(low: ProcessingDbSortU32Ir(keys: low_column,
+        descending: ir.descending, missing_last: ir.missing_last), high: high_column,
+        limit: ir.limit))
+
+pub fn processing_db_rank_f64_high(plan: ProcessingDbRankF64Plan,
+        low_rows: [i64]) -> Result<ProcessingDbTopKU32Ir, text>:
+    val rows = plan.high.values.len()
+    if rows != low_rows.len() or rows != plan.high.present.len():
+        return Err("db-f64-rank-low-result-length")
+    var seen: [bool] = []
+    for row in 0..rows:
+        seen.push(false)
+    var values: [u32] = []
+    var present: [bool] = []
+    for row in low_rows:
+        if row < 0 or row >= rows or seen[row]: return Err("db-f64-rank-low-result-permutation")
+        seen[row] = true
+        values.push(plan.high.values[row])
+        present.push(plan.high.present[row])
+    Ok(ProcessingDbTopKU32Ir(keys: ProcessingDbJoinU32Column(values: values, present: present),
+        k: plan.limit, descending: plan.low.descending, missing_last: plan.low.missing_last))
+
+# @allow(primitive_api) reason: The second-stage result limit is checked against the native row-ordinal permutation.
+pub fn processing_db_rank_f64_ordinals(low_rows: [i64], high_rows: [i64],
+        limit: i64) -> Result<[i64], text>:
+    val expected = if limit < low_rows.len(): limit else: low_rows.len()
+    if high_rows.len() != expected: return Err("db-f64-rank-high-result-length")
+    var seen: [bool] = []
+    for row in 0..low_rows.len():
+        seen.push(false)
+    var ordinals: [i64] = []
+    for row in high_rows:
+        if row < 0 or row >= low_rows.len(): return Err("db-f64-rank-high-result-ordinals")
+        val source = low_rows[row]
+        if source < 0 or source >= low_rows.len() or seen[source]:
+            return Err("db-f64-rank-high-result-ordinals")
+        seen[source] = true
+        ordinals.push(source)
+    Ok(ordinals)
+
+pub fn processing_db_rank_f64_cpu(ir: ProcessingDbRankF64Ir) -> Result<[i64], text>:
+    val plan = processing_db_rank_f64_plan(ir)?
+    if plan.high.values.is_empty(): return Ok([])
+    val low_rows = processing_db_sort_u32_cpu(plan.low)?
+    val high = processing_db_rank_f64_high(plan, low_rows)?
+    val high_rows = processing_db_top_k_u32_cpu(high)?
+    processing_db_rank_f64_ordinals(low_rows, high_rows, plan.limit)

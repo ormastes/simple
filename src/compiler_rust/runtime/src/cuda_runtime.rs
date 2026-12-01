@@ -244,11 +244,15 @@ mod cuda_driver {
     type CuDeviceGet = unsafe extern "C" fn(*mut CUdevice, c_int) -> c_int;
     type CuDeviceGetName = unsafe extern "C" fn(*mut c_char, c_int, CUdevice) -> c_int;
     type CuDeviceGetUuid = unsafe extern "C" fn(*mut CUuuid, CUdevice) -> c_int;
+    type CuDriverGetVersion = unsafe extern "C" fn(*mut c_int) -> c_int;
+    type CuDeviceTotalMem = unsafe extern "C" fn(*mut usize, CUdevice) -> c_int;
     type CuDeviceGetAttribute = unsafe extern "C" fn(*mut c_int, c_int, CUdevice) -> c_int;
     type CuCtxCreate = unsafe extern "C" fn(*mut CUcontext, c_uint, CUdevice) -> c_int;
     type CuCtxDestroy = unsafe extern "C" fn(CUcontext) -> c_int;
     type CuCtxGetCurrent = unsafe extern "C" fn(*mut CUcontext) -> c_int;
     type CuCtxSetCurrent = unsafe extern "C" fn(CUcontext) -> c_int;
+    type CuCtxPushCurrent = unsafe extern "C" fn(CUcontext) -> c_int;
+    type CuCtxPopCurrent = unsafe extern "C" fn(*mut CUcontext) -> c_int;
     type CuModuleLoadData = unsafe extern "C" fn(*mut CUmodule, *const c_void) -> c_int;
     type CuModuleUnload = unsafe extern "C" fn(CUmodule) -> c_int;
     type CuModuleGetFunction = unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> c_int;
@@ -316,11 +320,15 @@ mod cuda_driver {
         cuDeviceGet: CuDeviceGet,
         cuDeviceGetName: CuDeviceGetName,
         cuDeviceGetUuid: CuDeviceGetUuid,
+        cuDriverGetVersion: Option<CuDriverGetVersion>,
+        cuDeviceTotalMem_v2: Option<CuDeviceTotalMem>,
         cuDeviceGetAttribute: CuDeviceGetAttribute,
         cuCtxCreate_v2: CuCtxCreate,
         cuCtxDestroy_v2: CuCtxDestroy,
         cuCtxGetCurrent: CuCtxGetCurrent,
         cuCtxSetCurrent: CuCtxSetCurrent,
+        cuCtxPushCurrent_v2: Option<CuCtxPushCurrent>,
+        cuCtxPopCurrent_v2: Option<CuCtxPopCurrent>,
         cuModuleLoadData: CuModuleLoadData,
         cuModuleUnload: CuModuleUnload,
         cuModuleGetFunction: CuModuleGetFunction,
@@ -412,11 +420,25 @@ mod cuda_driver {
             cuDeviceGet: sym!(b"cuDeviceGet\0", CuDeviceGet),
             cuDeviceGetName: sym!(b"cuDeviceGetName\0", CuDeviceGetName),
             cuDeviceGetUuid: cu_device_get_uuid,
+            // Snapshot queries are additive. The rest of the CUDA provider
+            // remains usable when these driver entry points are absent.
+            cuDriverGetVersion: unsafe {
+                lib.get::<CuDriverGetVersion>(b"cuDriverGetVersion\0").ok().map(|symbol| *symbol)
+            },
+            cuDeviceTotalMem_v2: unsafe {
+                lib.get::<CuDeviceTotalMem>(b"cuDeviceTotalMem_v2\0").ok().map(|symbol| *symbol)
+            },
             cuDeviceGetAttribute: sym!(b"cuDeviceGetAttribute\0", CuDeviceGetAttribute),
             cuCtxCreate_v2: sym!(b"cuCtxCreate_v2\0", CuCtxCreate),
             cuCtxDestroy_v2: sym!(b"cuCtxDestroy_v2\0", CuCtxDestroy),
             cuCtxGetCurrent: sym!(b"cuCtxGetCurrent\0", CuCtxGetCurrent),
             cuCtxSetCurrent: sym!(b"cuCtxSetCurrent\0", CuCtxSetCurrent),
+            cuCtxPushCurrent_v2: unsafe {
+                lib.get::<CuCtxPushCurrent>(b"cuCtxPushCurrent_v2\0").ok().map(|symbol| *symbol)
+            },
+            cuCtxPopCurrent_v2: unsafe {
+                lib.get::<CuCtxPopCurrent>(b"cuCtxPopCurrent_v2\0").ok().map(|symbol| *symbol)
+            },
             cuModuleLoadData: sym!(b"cuModuleLoadData\0", CuModuleLoadData),
             cuModuleUnload: sym!(b"cuModuleUnload\0", CuModuleUnload),
             cuModuleGetFunction: sym!(b"cuModuleGetFunction\0", CuModuleGetFunction),
@@ -494,6 +516,47 @@ mod cuda_driver {
         dispatch!(cuDeviceGetUuid(uuid, dev))
     }
 
+    pub unsafe fn snapshot_device_v1(ordinal: c_int) -> Result<([u8; 16], [u64; 6]), c_int> {
+        // CUDA_ERROR_NOT_SUPPORTED, distinct from invalid input.
+        let driver = fns().map_err(|err| err as c_int)?;
+        let driver_version = driver.cuDriverGetVersion.ok_or(801)?;
+        let total_mem = driver.cuDeviceTotalMem_v2.ok_or(801)?;
+        fn check(status: c_int) -> Result<(), c_int> {
+            if status == 0 { Ok(()) } else { Err(status) }
+        }
+        let mut count = 0;
+        let mut device = 0;
+        let mut uuid = CUuuid::default();
+        let mut version = 0;
+        let mut major = 0;
+        let mut minor = 0;
+        let mut threads = 0;
+        let mut bytes = 0;
+        unsafe {
+            check((driver.cuInit)(0))?;
+            check((driver.cuDeviceGetCount)(&mut count))?;
+            if ordinal < 0 || ordinal >= count {
+                return Err(101); // CUDA_ERROR_INVALID_DEVICE
+            }
+            check((driver.cuDeviceGet)(&mut device, ordinal))?;
+            check((driver.cuDeviceGetUuid)(&mut uuid, device))?;
+            check(driver_version(&mut version))?;
+            check((driver.cuDeviceGetAttribute)(&mut major, 75, device))?;
+            check((driver.cuDeviceGetAttribute)(&mut minor, 76, device))?;
+            check((driver.cuDeviceGetAttribute)(&mut threads, 1, device))?;
+            check(total_mem(&mut bytes, device))?;
+        }
+        let identity = super::cuda_device_uuid_identity(&uuid.bytes);
+        if identity == 0 || version <= 0 || major <= 0 || !(0..=9).contains(&minor) ||
+            threads <= 0 || bytes == 0 {
+            return Err(1);
+        }
+        Ok((uuid.bytes, [
+            identity as u64, version as u64, (major as u64) * 10 + minor as u64,
+            threads as u64, count as u64, bytes as u64,
+        ]))
+    }
+
     pub unsafe fn cuDeviceGetAttribute(pi: *mut c_int, attrib: c_int, dev: CUdevice) -> c_int {
         dispatch!(cuDeviceGetAttribute(pi, attrib, dev))
     }
@@ -512,6 +575,28 @@ mod cuda_driver {
 
     pub unsafe fn cuCtxSetCurrent(ctx: CUcontext) -> c_int {
         dispatch!(cuCtxSetCurrent(ctx))
+    }
+
+    // Optional host stack operations. Numeric selectors are shared with the
+    // hosted runtime's simple_cuda_processing_context_stack_v1 adapter.
+    pub unsafe fn processing_context_stack_v1(action: i64, context: i64) -> i64 {
+        const SUPPORTED: i64 = 0;
+        const CURRENT: i64 = 1;
+        const PUSH: i64 = 2;
+        const POP: i64 = 3;
+        let Ok(driver) = fns() else { return -1; };
+        let (Some(push), Some(pop)) = (driver.cuCtxPushCurrent_v2, driver.cuCtxPopCurrent_v2)
+            else { return -1; };
+        let mut current: CUcontext = ptr::null_mut();
+        let result = match (action, context) {
+            (SUPPORTED, 0) => return 1,
+            (CURRENT, 0) => unsafe { (driver.cuCtxGetCurrent)(&mut current) },
+            (PUSH, handle) if handle > 0 => unsafe { push(handle as CUcontext) },
+            (POP, 0) => unsafe { pop(&mut current) },
+            _ => return -1,
+        };
+        if result != 0 { return -i64::from(result); }
+        current as i64
     }
 
     pub unsafe fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> c_int {
@@ -1857,6 +1942,126 @@ pub extern "C" fn rt_cuda_device_identity(device: i64) -> i64 {
 #[no_mangle]
 #[cfg(not(feature = "cuda"))]
 pub extern "C" fn rt_cuda_device_identity(_device: i64) -> i64 {
+    0
+}
+
+/// Versioned optional cold query. The 64-byte little-endian output is written
+/// only after all driver operations succeed; no CUDA context or buffer is made.
+#[no_mangle]
+#[cfg(feature = "cuda")]
+pub extern "C" fn rt_cuda_processing_device_snapshot_v1(ordinal: i64, output: i64, size: i64) -> i64 {
+    let Ok(ordinal) = c_int::try_from(ordinal) else {
+        return -1;
+    };
+    if ordinal < 0 || output <= 0 || size != 64 {
+        return -1;
+    }
+    let (uuid, words) = match unsafe { snapshot_device_v1(ordinal) } {
+        Ok(result) => result,
+        Err(status) => return -i64::from(status),
+    };
+    // The caller establishes the exact writable extent of this ABI packet.
+    let output = unsafe { std::slice::from_raw_parts_mut(output as *mut u8, 64) };
+    output[..16].copy_from_slice(&uuid);
+    for (chunk, value) in output[16..].chunks_exact_mut(8).zip(words) {
+        chunk.copy_from_slice(&value.to_le_bytes());
+    }
+    0
+}
+
+#[no_mangle]
+#[cfg(not(feature = "cuda"))]
+pub extern "C" fn rt_cuda_processing_device_snapshot_v1(_ordinal: i64, _output: i64, _size: i64) -> i64 {
+    -3
+}
+
+/// Optional provider export used only under a retained hosted CUDA mapping.
+/// Both driver stack operations must be available before the host mutates it.
+#[no_mangle]
+#[cfg(feature = "cuda")]
+unsafe extern "C" fn simple_cuda_processing_context_stack_v1(action: i64, context: i64) -> i64 {
+    unsafe { processing_context_stack_v1(action, context) }
+}
+
+/// An optional native-provider callback. The host pins the exact provider
+/// generation and retains this state until the callback reports it empty.
+#[repr(C)]
+#[cfg(feature = "cuda")]
+struct CudaProcessingBufferAttemptV1 {
+    uuid: [u8; 16],
+    context: u64,
+    allocation: u64,
+}
+
+#[no_mangle]
+#[cfg(feature = "cuda")]
+unsafe extern "C" fn simple_cuda_processing_buffer_attempt_v1(
+    ordinal: i64,
+    requested_bytes: i64,
+    attempt: *mut CudaProcessingBufferAttemptV1,
+) -> i64 {
+    let Some(attempt) = (unsafe { attempt.as_mut() }) else { return -1; };
+    let mut current: CUcontext = ptr::null_mut();
+    if requested_bytes != 0 {
+        let (Ok(ordinal), Ok(bytes)) = (c_int::try_from(ordinal), usize::try_from(requested_bytes))
+        else { return -1; };
+        if bytes == 0 || attempt.context != 0 || attempt.allocation != 0 {
+            return -1;
+        }
+        let Ok((uuid, words)) = (unsafe { snapshot_device_v1(ordinal) }) else { return -3; };
+        if uuid != attempt.uuid || bytes as u64 > words[5] {
+            return -1;
+        }
+        let mut device = 0;
+        let mut device_uuid = CUuuid::default();
+        if unsafe { cuDeviceGet(&mut device, ordinal) } != 0 ||
+            unsafe { cuDeviceGetUuid(&mut device_uuid, device) } != 0 ||
+            device_uuid.bytes != attempt.uuid ||
+            unsafe { cuCtxGetCurrent(&mut current) } != 0 || !current.is_null() {
+            return -1;
+        }
+        let mut owned: CUcontext = ptr::null_mut();
+        let create = unsafe { cuCtxCreate_v2(&mut owned, 0, device) };
+        attempt.context = owned as u64;
+        if create != 0 || owned.is_null() {
+            return if create != 0 { -i64::from(create) } else { -1 };
+        }
+        if unsafe { cuCtxGetCurrent(&mut current) } != 0 || current != owned {
+            return -1;
+        }
+        let allocate = unsafe { cuMemAlloc_v2(&mut attempt.allocation, bytes) };
+        let allocated = allocate == 0 && attempt.allocation != 0;
+        let cleanup = unsafe { retire_processing_buffer_attempt_v1(attempt) };
+        return if cleanup != 0 { cleanup } else if allocated { 0 }
+            else if allocate != 0 { -i64::from(allocate) } else { -1 };
+    }
+    unsafe { retire_processing_buffer_attempt_v1(attempt) }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn retire_processing_buffer_attempt_v1(attempt: &mut CudaProcessingBufferAttemptV1) -> i64 {
+    let context = attempt.context as CUcontext;
+    if context.is_null() {
+        return if attempt.allocation == 0 { 0 } else { -1 };
+    }
+    let mut current: CUcontext = ptr::null_mut();
+    let get = unsafe { cuCtxGetCurrent(&mut current) };
+    if get != 0 { return -i64::from(get); }
+    if !current.is_null() && current != context { return -1; }
+    if attempt.allocation != 0 {
+        // Allocation cleanup requires the exact owning context current. Leave
+        // it on the same caller thread for a later retry if the driver refuses.
+        if current != context { return -1; }
+        let free = unsafe { cuMemFree_v2(attempt.allocation) };
+        if free != 0 { return -i64::from(free); }
+        attempt.allocation = 0;
+    }
+    let destroy = unsafe { cuCtxDestroy_v2(context) };
+    if destroy != 0 { return -i64::from(destroy); }
+    attempt.context = 0;
+    let get = unsafe { cuCtxGetCurrent(&mut current) };
+    if get != 0 { return -i64::from(get); }
+    if !current.is_null() { return -1; }
     0
 }
 

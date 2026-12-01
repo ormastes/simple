@@ -1,9 +1,9 @@
 # Interpreter eval: call/function/method dispatch and numeric/array methods.
 # Explicit owners for names the seed resolved through its flat namespace;
 # the pure-Simple HIR resolves per module and reported them as unresolved.
-use compiler.core.ast.{decl_get, decl_get_field_types, decl_get_param_muts, decl_get_is_async, expr_get, stmts_contain_yield}
-use compiler.core.ast_expr.{EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_IDENT, EXPR_LAMBDA, EXPR_METHOD_CALL, expr_owner_int}
-use compiler.core.ast_expr.{EXPR_SPREAD, expr_get_arg_names, expr_get_left, expr_get_tag}
+use compiler.core.ast.{decl_get, decl_get_field_types, decl_get_param_muts, decl_get_is_async, decl_struct_def, expr_get, stmts_contain_yield}
+use compiler.core.ast_expr.{EXPR_CALL, EXPR_FIELD_ACCESS, EXPR_IDENT, EXPR_LAMBDA, EXPR_METHOD_CALL, EXPR_TUPLE, expr_owner_int, expr_owner_int_set}
+use compiler.core.ast_expr.{EXPR_SPREAD, expr_get_arg_names, expr_get_left, expr_get_str, expr_get_tag}
 use compiler.core.interpreter.eval_state.{eval_current_decl_id, eval_defer_depth, eval_had_error, eval_implicit_new_stack, eval_return_value, eval_returning, eval_yield_stack}
 use compiler.core.interpreter.eval.{eval_block, eval_expr, eval_run_scope_defers, eval_set_error}
 use compiler.core.interpreter.eval.{eval_caller_file, type_check_value, val_is_boxed_enum}
@@ -14,7 +14,14 @@ use compiler.core.interpreter.eval_tables.{enum_table_lookup, func_flat_lookup_f
 use compiler.core.interpreter.eval_tables.{func_table_lookup_owned, struct_decl_is_shared_name, struct_decl_owner, struct_resolve_for_caller, struct_resolve_module_member_for_caller, struct_member_decl, struct_decl_name_for}
 use compiler.core.interpreter.eval_tables.{FUNC_LOOKUP_AMBIGUOUS, func_ambiguous_call_message, func_owners_of, func_yield_cache_get, func_yield_cache_set}
 use compiler.core.types.{TYPE_I16, TYPE_I32, TYPE_I8, TYPE_U16, TYPE_U32}
-use compiler.core.types.{TYPE_U64, TYPE_U8}
+use compiler.core.types.{TYPE_U64, TYPE_U8, TYPE_NAMED_BASE, named_generic_instance_index, named_generic_instance_base, named_generic_instance_arg_tags, type_tag_name, is_array_generic_tag, array_generic_tag_to_id, array_generic_type_get_elem}
+use compiler.core.ast.{DECL_FN, decl_get_is_pub, decl_get_type_params, decl_get_body}
+use compiler.core.ast_expr.{expr_get_call_type_args}
+use compiler.core.ast_stmt.{STMT_EXPR, STMT_RETURN}
+use compiler.core.{stmt_get_tag, stmt_get_expr}
+use compiler.core.interpreter.eval_tables.{func_is_ordered_query_method_v1, struct_resolve_declared_owner_v1}
+use compiler.core.interpreter.value.{val_ordered_row_decl_v1, val_record_ordered_construction_v1, val_count}
+use compiler.core.interpreter.value.{VAL_BOOL}
 use compiler.frontend.core.interpreter.eval_ops.*
 # Core Interpreter — Complex Expression Evaluators
 #
@@ -333,7 +340,7 @@ pub fn eval_function_call(decl_id: i64, arg_eids: [i64], arg_names: [text]) -> i
             if pi < param_types.len():
                 val expected_type = param_types[pi]
                 if expected_type != 0:  # 0 = TYPE_VOID means no type annotation
-                    val type_matches = type_check_value(av, expected_type)
+                    val type_matches = ordered_argument_check_v1(av, expected_type, decl_id)
                     if not type_matches:
                         val param_name = param_names[pi]
                         eval_set_error("type error: argument '" + param_name + "' in function '" + fn_name + "' type mismatch")
@@ -617,6 +624,213 @@ fn eval_bdd_matcher(expect_eid: i64, method_name: text, arg_eids: [i64], arg_nam
 
 # ===== Method Call =====
 
+fn collection_projection_path(selector: i64, row_name: text) -> [i64]:
+    var path: [i64] = []
+    var cursor = selector
+    while cursor >= 0:
+        val tag = expr_get_tag(cursor)
+        val name = expr_get_str(cursor)
+        if tag == EXPR_IDENT and name == row_name: return path
+        if tag != EXPR_FIELD_ACCESS or name == "": break
+        path.push(cursor)
+        cursor = expr_get_left(cursor)
+    []
+
+fn eval_collection_projection_field(row: i64, path: [i64]) -> i64:
+    var value = row
+    var step = path.len()
+    while step > 0:
+        step = step - 1
+        val selector = path[step]
+        val name = expr_get_str(selector)
+        var field_index = expr_owner_int(selector)
+        if field_index < 0 or not val_struct_check_field_idx(value, field_index, name):
+            field_index = val_struct_find_field_idx(value, name)
+            if field_index < 0:
+                eval_set_error("collection projection field '" + name + "' is missing")
+                return -1
+            expr_owner_int_set(selector, field_index)
+        value = val_struct_get_field_idx(value, field_index)
+    value
+
+fn eval_named_collection_projection(receiver: i64, args: [i64]) -> i64:
+    if args.len() != 1:
+        eval_set_error("collection projection requires one implicit row selector")
+        return -1
+    val lambda = expr_get(args[0])
+    if lambda.tag != EXPR_LAMBDA or lambda.args.len() != 1 or lambda.stmts.len() != 1:
+        eval_set_error("collection projection requires one implicit row selector")
+        return -1
+    val binder = expr_get(lambda.args[0])
+    val body = expr_get(lambda.stmts[0])
+    if binder.tag != EXPR_IDENT or not binder.s_val.starts_with(":collection-row:") or
+            body.tag != EXPR_TUPLE or body.args.len() < 2:
+        eval_set_error("collection projection requires ordered row field paths")
+        return -1
+
+    var paths: [[i64]] = []
+    var names: [text] = []
+    var types: [i64] = []
+    var seen: Dict<text, bool> = {}
+    var key_parts: [text] = [":collection-project:interpreter:"]
+    for selector in body.args:
+        val path = collection_projection_path(selector, binder.s_val)
+        if path.len() == 0:
+            eval_set_error("collection projection requires ordered row field paths")
+            return -1
+        val name = expr_get_str(selector)
+        if seen.has(name):
+            eval_set_error("collection projection requires distinct row field paths")
+            return -1
+        seen[name] = true
+        paths.push(path)
+        names.push(name)
+        types.push(TYPE_ANY)
+        key_parts.push(":" + path.len().to_text() + ":")
+        for field in path:
+            val segment = expr_get_str(field)
+            key_parts.push(segment.len().to_text() + ":" + segment)
+
+    val count = val_array_len(receiver)
+    if count == 0: return val_make_array([])
+    val source = val_get_struct_decl(val_array_at(receiver, 0))
+    if source < 0 or not decl_get(source).is_value_type:
+        eval_set_error("collection query bracket requires an array of records")
+        return -1
+    key_parts.push(":" + source.to_text())
+    val schema = key_parts.join("")
+    var projection_decl = struct_table_lookup(schema)
+    if projection_decl < 0:
+        projection_decl = decl_struct_def(schema, names, types, [], [], 0)
+        struct_table_register(schema, projection_decl)
+
+    var projected: [i64] = []
+    for index in 0..count:
+        val row = val_array_at(receiver, index)
+        if val_get_struct_decl(row) != source:
+            eval_set_error("collection projection requires one record type")
+            return -1
+        var values: [i64] = []
+        for path in paths:
+            val value = eval_collection_projection_field(row, path)
+            if eval_had_error: return -1
+            values.push(val_copy_if_value_struct(value))
+        val record = val_make_struct(schema, names, values)
+        val_set_struct_decl(record, projection_decl)
+        projected.push(record)
+    val_make_array(projected)
+
+# An annotation can specialize a fresh constructor, never an already erased
+# value. For a factory, require its sole result to be the owner's direct
+# field constructor, with its one type parameter forwarded as declared.
+fn ordered_fresh_factory_v1(owner: i64, function_: i64) -> bool:
+    if function_ < 0 or decl_get_is_async(function_) != 1 or decl_get(function_).param_names.len() != 0: return false
+    val binders = decl_get_type_params(owner)
+    if binders.len() != 1 or decl_get_type_params(function_).len() != 0: return false
+    val applied = named_generic_instance_index(decl_get(function_).ret_type)
+    if applied < 0: return false
+    val name = struct_decl_name_for(owner, "")
+    val args = named_generic_instance_arg_tags(applied)
+    if named_generic_instance_base(applied) != name or args.len() != 1 or type_tag_name(args[0]) != binders[0]: return false
+    val body = decl_get_body(function_)
+    if body.len() != 1: return false
+    val tag = stmt_get_tag(body[0])
+    if tag != STMT_EXPR and tag != STMT_RETURN: return false
+    val call = stmt_get_expr(body[0])
+    if call < 0 or expr_get_tag(call) != EXPR_CALL: return false
+    val target = expr_get_left(call)
+    if expr_get_tag(target) != EXPR_IDENT or expr_get_str(target) != name: return false
+    # Nonempty field arguments use eval_struct_constructor directly; no
+    # implicit factory, alternate instantiation, or returned alias is allowed.
+    expr_get(call).args.len() > 0 and expr_get_call_type_args(call).len() == 0
+
+fn ordered_concrete_row_v1(caller: text, arg: i64) -> i64:
+    if arg < TYPE_NAMED_BASE or named_generic_instance_index(arg) >= 0: return -1
+    val row = struct_resolve_declared_owner_v1(caller, type_tag_name(arg))
+    if row < 0 or not decl_get(row).is_value_type: return -1
+    row
+
+# Existing witnessed values preserve class identity through argument/return
+# forwarding. An annotation may compare a witness but cannot issue one.
+# @allow(primitive_api) Compares the interpreter's arena handles and type tag at its argument check.
+pub fn ordered_argument_check_v1(value: i64, expected: i64, declaration: i64) -> bool:
+    if expected >= TYPE_NAMED_BASE and val_get_struct_decl(value) >= 0:
+        val row = val_ordered_row_decl_v1(value)
+        if row >= 0:
+            val index = named_generic_instance_index(expected)
+            if index >= 0:
+                val caller = struct_decl_owner(declaration)
+                val owner = struct_resolve_declared_owner_v1(caller,named_generic_instance_base(index))
+                val args = named_generic_instance_arg_tags(index)
+                if owner != val_get_struct_decl(value) or args.len() != 1: return false
+                return ordered_concrete_row_v1(caller,args[0]) == row
+    type_check_value(value,expected)
+
+pub fn eval_ordered_typed_initializer_v1(eid: i64, expected: i64, global_decl: i64 = -1) -> i64:
+    if expected < TYPE_NAMED_BASE: return eval_expr(eid)
+    val applied = named_generic_instance_index(expected)
+    if applied < 0: return eval_expr(eid)
+    val args = named_generic_instance_arg_tags(applied)
+    if args.len() != 1: return eval_expr(eid)
+    # Imported module globals can initialize during another file's call.
+    # Resolve the annotation in its declaring file; locals use the frame.
+    val caller = if global_decl >= 0: struct_decl_owner(global_decl) else: eval_caller_file()
+    val owner = struct_resolve_declared_owner_v1(caller, named_generic_instance_base(applied))
+    val row = ordered_concrete_row_v1(caller,args[0])
+    val floor = val_count()
+    val value = eval_expr(eid)
+    if eval_had_error or owner < 0 or val_get_struct_decl(value) != owner: return value
+    val previous = val_ordered_row_decl_v1(value)
+    if previous >= 0 and previous != row and (row >= 0 or args[0] < TYPE_NAMED_BASE):
+        eval_set_error("ordered collection instantiation mismatch")
+        return -1
+    if previous >= 0 or row < 0 or value < floor: return value
+    val node = expr_get(eid)
+    if node.tag != EXPR_METHOD_CALL and node.tag != EXPR_CALL: return value
+    val base = node.left
+    if expr_get_tag(base) != EXPR_IDENT or struct_resolve_declared_owner_v1(caller,expr_get_str(base)) != owner: return value
+    val explicit_args = if node.tag == EXPR_METHOD_CALL: expr_get_call_type_args(base) else: expr_get_call_type_args(eid)
+    if explicit_args.len() > 0:
+        if explicit_args.len() != 1 or ordered_concrete_row_v1(caller,explicit_args[0]) != row:
+            eval_set_error("ordered collection instantiation mismatch")
+            return -1
+    if node.tag == EXPR_METHOD_CALL:
+        if env_lookup(expr_get_str(base)) >= 0 or node.args.len() != 0: return value
+        val factory_name = struct_decl_name_for(owner,"") + "__" + node.s_val
+        val factory = func_table_lookup_owned(struct_decl_owner(owner),factory_name)
+        if factory != struct_member_decl(owner,struct_decl_name_for(owner,""),node.s_val) or not ordered_fresh_factory_v1(owner,factory):
+            return value
+    elif node.args.len() == 0:
+        return value
+    val_record_ordered_construction_v1(value,row)
+    value
+
+fn eval_ordered_query_snapshot_v1(receiver: i64) -> i64:
+    val owner = val_get_struct_decl(receiver)
+    if owner < 0: return -1
+    val module_name = struct_decl_owner(owner)
+    val name = struct_decl_name_for(owner,"")
+    val method = func_table_lookup_owned(module_name,name + "__ordered_query_rows_v1")
+    if method < 0 or not func_is_ordered_query_method_v1(method) or not decl_get_is_pub(method) or
+            decl_get_is_async(method) != 0 or decl_get_type_params(method).len() != 0:
+        return -1
+    val header = decl_get(method)
+    if header.tag != DECL_FN or header.param_names.len() != 1 or header.param_names[0] != "self" or
+            not is_array_generic_tag(header.ret_type): return -1
+    val element = array_generic_type_get_elem(array_generic_tag_to_id(header.ret_type))
+    val binders = decl_get_type_params(owner)
+    var row = -1
+    if binders.len() == 1 and type_tag_name(element) == binders[0]:
+        row = val_ordered_row_decl_v1(receiver)
+    else:
+        row = ordered_concrete_row_v1(module_name,element)
+    if row < 0: return -1
+    val rows = eval_method_with_cow_args(method,[val_copy_if_value_struct(receiver)],[],[],[],[])
+    if eval_had_error or val_get_kind(rows) != VAL_ARRAY: return -1
+    for i in 0..val_array_len(rows):
+        if val_get_struct_decl(val_array_at(rows,i)) != row: return -1
+    rows
+
 pub fn eval_method_call(eid: i64) -> i64:
     val e_node = expr_get(eid)
     val receiver_eid = e_node.left
@@ -683,6 +897,17 @@ pub fn eval_method_call(eid: i64) -> i64:
         if receiver_struct_decl >= 0:
             val static_decl = struct_member_decl(receiver_struct_decl, struct_decl_name_for(receiver_struct_decl, type_name), method_name)
             if static_decl >= 0:
+                val applied = expr_get_call_type_args(receiver_eid)
+                if applied.len() == 1 and arg_eids.len() == 0 and
+                   struct_resolve_declared_owner_v1(eval_caller_file(),type_name) == receiver_struct_decl and
+                   static_decl == func_table_lookup_owned(struct_decl_owner(receiver_struct_decl),struct_decl_name_for(receiver_struct_decl,type_name) + "__" + method_name) and
+                   ordered_fresh_factory_v1(receiver_struct_decl,static_decl):
+                    val row = ordered_concrete_row_v1(eval_caller_file(),applied[0])
+                    val floor = val_count()
+                    val value = eval_function_call(static_decl,arg_eids,arg_names)
+                    if not eval_had_error and row >= 0 and value >= floor and val_get_struct_decl(value) == receiver_struct_decl:
+                        val_record_ordered_construction_v1(value,row)
+                    return value
                 return eval_function_call(static_decl, arg_eids, arg_names)
 
     # Namespace-qualified static call: `ns.Type.method(args)`, where `ns` is a
@@ -708,6 +933,17 @@ pub fn eval_method_call(eid: i64) -> i64:
 
     # Built-in methods on types
     val kind = val_get_kind(receiver)
+    if method_name == ":collection:column" or method_name == ":collection:filter" or method_name == ":collection:project":
+        if kind != VAL_ARRAY:
+            val rows = if kind == VAL_STRUCT: eval_ordered_query_snapshot_v1(receiver) else: -1
+            if rows < 0:
+                if not eval_had_error: eval_set_error("collection query bracket requires an array of records")
+                return -1
+            if method_name == ":collection:project": return eval_named_collection_projection(rows,arg_eids)
+            return eval_array_method(rows,method_name,arg_eids)
+        if method_name == ":collection:project":
+            return eval_named_collection_projection(receiver, arg_eids)
+        return eval_array_method_at_place(receiver, method_name, arg_eids, receiver_place)
 
     # Unit values (`60_kmph`): value/to_text/to_i64 and scale-based
     # to_<sfx> conversion; -2 means "not a unit method", fall through.
@@ -1213,7 +1449,7 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
             return val_make_int(-1)
         return val_make_int(-1)
 
-    if method_name == "map":
+    if method_name == "map" or method_name == ":collection:column":
         if arg_eids.len() > 0:
             val fn_vid = eval_expr(arg_eids[0])
             if eval_had_error: return -1
@@ -1227,7 +1463,7 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
                 return val_make_array(map_result)
         return val_make_array_snapshot(elements)
 
-    if method_name == "filter":
+    if method_name == "filter" or method_name == ":collection:filter":
         if arg_eids.len() > 0:
             val fn_vid = eval_expr(arg_eids[0])
             if eval_had_error: return -1
@@ -1237,6 +1473,9 @@ fn eval_array_read_method(read_receiver: i64, method_name: text, arg_eids: [i64]
                 for item in elements:
                     val keep = eval_method_with_args(fn_decl, [item], [], [])
                     if eval_had_error: return -1
+                    if method_name == ":collection:filter" and val_get_kind(keep) != VAL_BOOL:
+                        eval_set_error("collection query filter requires a Boolean predicate")
+                        return -1
                     if val_is_truthy(keep):
                         filter_result.push(val_copy_if_value_struct(item))
                 return val_make_array(filter_result)

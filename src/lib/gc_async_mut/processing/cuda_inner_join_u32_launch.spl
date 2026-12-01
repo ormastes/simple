@@ -1,0 +1,152 @@
+"""Enqueue bounded inner join phases after the right rank on the same CUDA stream."""
+
+use std.common.processing.db_inner_join_u32_word_abi.{
+    ProcessingDbInnerJoinU32Submission, processing_db_inner_join_u32_layout,
+    processing_db_inner_join_u32_groups, processing_db_inner_join_u32_push
+}
+use std.common.processing.db_outer_join_u32_word_abi.{
+    ProcessingDbOuterJoinU32Submission, processing_db_outer_join_u32_layout,
+    processing_db_outer_join_u32_groups, processing_db_outer_join_u32_push
+}
+use std.common.processing.db_existence_join_u32_word_abi.{
+    ProcessingDbExistenceJoinU32Submission, processing_db_existence_join_u32_layout,
+    processing_db_existence_join_u32_groups, processing_db_existence_join_u32_push
+}
+use std.common.processing.db_full_join_u32_word_abi.{
+    ProcessingDbFullJoinU32Submission, processing_db_full_join_u32_layout,
+    processing_db_full_join_u32_groups, processing_db_full_join_u32_push
+}
+use std.common.processing.db_rank_u32_word_abi.{PROCESSING_DB_RANK_U32_GROUP_ROWS, ProcessingDbRankU32WordLayout}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaProcessingCompanion, CudaSession}
+use std.gc_async_mut.processing.cuda_inner_join_u32_kernel.{CUDA_INNER_JOIN_U32_PTX}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_write_i64}
+
+val _JOIN_PUSH_WORDS: i64 = 13
+
+enum ProcessingCudaJoinSubmission:
+    Inner(ProcessingDbInnerJoinU32Submission)
+    Outer(ProcessingDbOuterJoinU32Submission)
+    Existence(ProcessingDbExistenceJoinU32Submission)
+    Full(ProcessingDbFullJoinU32Submission)
+
+struct _CudaJoinPhase:
+    groups: i64
+    push: [u32]
+
+struct ProcessingCudaJoinDispatch:
+    rank: ProcessingDbRankU32WordLayout
+    probe_rows: i64
+    probe_values_offset: i64
+    probe_mask_words: i64
+    expected_pairs: i64
+    header_offset: i64
+    pairs_offset: i64
+    total_words: i64
+    phases: [_CudaJoinPhase]
+
+fn processing_cuda_join_dispatch(submission: ProcessingCudaJoinSubmission) -> Result<ProcessingCudaJoinDispatch, text>:
+    var phases: [_CudaJoinPhase] = []
+    match submission:
+        case ProcessingCudaJoinSubmission.Inner(frozen):
+            val layout = match processing_db_inner_join_u32_layout(frozen):
+                case Err(reason): return Err(reason)
+                case Ok(value): value
+            for phase in 0..3:
+                val groups = processing_db_inner_join_u32_groups(layout, phase)
+                if groups > 0: phases.push(_CudaJoinPhase(groups: groups,
+                    push: processing_db_inner_join_u32_push(layout, phase)))
+            Ok(ProcessingCudaJoinDispatch(rank: layout.rank, probe_rows: layout.left_rows,
+                probe_values_offset: layout.left_values_offset, probe_mask_words: layout.first_offset - layout.left_mask_offset,
+                expected_pairs: layout.expected_pairs, header_offset: layout.header_offset,
+                pairs_offset: layout.pairs_offset, total_words: layout.total_words, phases: phases))
+        case ProcessingCudaJoinSubmission.Outer(frozen):
+            val layout = match processing_db_outer_join_u32_layout(frozen):
+                case Err(reason): return Err(reason)
+                case Ok(value): value
+            for phase in 0..3:
+                val groups = processing_db_outer_join_u32_groups(layout, phase)
+                if groups > 0: phases.push(_CudaJoinPhase(groups: groups,
+                    push: processing_db_outer_join_u32_push(layout, phase)))
+            Ok(ProcessingCudaJoinDispatch(rank: layout.rank, probe_rows: layout.probe_rows,
+                probe_values_offset: layout.probe_values_offset, probe_mask_words: layout.first_offset - layout.probe_mask_offset,
+                expected_pairs: layout.expected_pairs, header_offset: layout.header_offset,
+                pairs_offset: layout.pairs_offset, total_words: layout.total_words, phases: phases))
+        case ProcessingCudaJoinSubmission.Existence(frozen):
+            val layout = match processing_db_existence_join_u32_layout(frozen):
+                case Err(reason): return Err(reason)
+                case Ok(value): value
+            val ordered: [i64] = [layout.match_phase, 5, 6]
+            for phase in ordered:
+                val groups = processing_db_existence_join_u32_groups(layout, phase)
+                if groups > 0:
+                    phases.push(_CudaJoinPhase(groups: groups,
+                        push: processing_db_existence_join_u32_push(layout, phase)))
+            val words = layout.words
+            Ok(ProcessingCudaJoinDispatch(rank: words.rank, probe_rows: words.left_rows,
+                probe_values_offset: words.left_values_offset, probe_mask_words: words.first_offset - words.left_mask_offset,
+                expected_pairs: words.expected_pairs, header_offset: words.header_offset,
+                pairs_offset: words.pairs_offset, total_words: words.total_words, phases: phases))
+        case ProcessingCudaJoinSubmission.Full(frozen):
+            val layout = match processing_db_full_join_u32_layout(frozen):
+                case Err(reason): return Err(reason)
+                case Ok(value): value
+            for phase in 7..13:
+                val groups = processing_db_full_join_u32_groups(layout, phase)
+                if groups > 0:
+                    phases.push(_CudaJoinPhase(groups: groups,
+                        push: processing_db_full_join_u32_push(layout, phase)))
+            Ok(ProcessingCudaJoinDispatch(rank: layout.rank, probe_rows: layout.probe_rows,
+                probe_values_offset: layout.probe_values_offset,
+                probe_mask_words: layout.first_offset - layout.probe_mask_offset,
+                expected_pairs: layout.expected_pairs, header_offset: layout.header_offset,
+                pairs_offset: layout.pairs_offset, total_words: layout.total_words, phases: phases))
+
+enum ProcessingCudaInnerJoinU32Enqueue:
+    Rejected(text)
+    Enqueued
+    Unknown(text)
+
+fn processing_cuda_inner_join_u32_prepare(session: CudaSession) -> text:
+    if not session.is_valid(): return "cuda-inner-join-context-unavailable"
+    if session.inner_join_module_cache == 0 and
+            not session.install_processing_module(CudaProcessingCompanion.InnerJoinU32, CUDA_INNER_JOIN_U32_PTX):
+        return "cuda-inner-join-module-load-failed"
+    ""
+
+# @allow(primitive_api) the serialized prepared owner retains one device storage lease.
+fn processing_cuda_inner_join_u32_enqueue(session: CudaSession, device_words: i64,
+        layout: ProcessingCudaJoinDispatch) -> ProcessingCudaInnerJoinU32Enqueue:
+    if not session.is_valid() or session.inner_join_module_cache <= 0 or device_words <= 0:
+        return ProcessingCudaInnerJoinU32Enqueue.Rejected("cuda-inner-join-module-unavailable")
+    if layout.phases.len() < 2 or layout.phases.len() > 6:
+        return ProcessingCudaInnerJoinU32Enqueue.Rejected("cuda-inner-join-invalid-dispatch")
+    for phase in layout.phases:
+        if phase.push.len() != _JOIN_PUSH_WORDS:
+            return ProcessingCudaInnerJoinU32Enqueue.Rejected("cuda-inner-join-invalid-dispatch")
+    val parameter_bytes = (1 + _JOIN_PUSH_WORDS) * 8
+    val parameters = raw_alloc(parameter_bytes * 2)
+    if parameters <= 0:
+        return ProcessingCudaInnerJoinU32Enqueue.Rejected("cuda-inner-join-parameter-allocation-failed")
+    val arguments = parameters + parameter_bytes
+    raw_write_i64(parameters, 0, device_words)
+    for index in 0..(1 + _JOIN_PUSH_WORDS):
+        val offset = index * 8
+        raw_write_i64(arguments, offset, parameters + offset)
+    var submitted_all = true
+    for phase in layout.phases:
+        val push = phase.push
+        for index in 0.._JOIN_PUSH_WORDS:
+            raw_write_i64(parameters, (index + 1) * 8, push[index].to_i64())
+        if session.launch_processing_module(CudaProcessingCompanion.InnerJoinU32, "join_inner_optional_u32_v1",
+                phase.groups, PROCESSING_DB_RANK_U32_GROUP_ROWS, arguments) != CUDA_SUCCESS:
+            submitted_all = false
+            break
+    raw_free(parameters, parameter_bytes * 2)
+    if not submitted_all:
+        session.quarantine_completion_unknown()
+        return ProcessingCudaInnerJoinU32Enqueue.Unknown("cuda-inner-join-completion-unknown")
+    ProcessingCudaInnerJoinU32Enqueue.Enqueued
+
+export ProcessingCudaInnerJoinU32Enqueue, processing_cuda_inner_join_u32_prepare, processing_cuda_inner_join_u32_enqueue
+export ProcessingCudaJoinSubmission, ProcessingCudaJoinDispatch, processing_cuda_join_dispatch

@@ -1,0 +1,208 @@
+"""Observed row reads in an admitted logical stage, scoped to the supplied module."""
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirField, HirStruct}
+use compiler.hir.hir_types.{SymbolId, HirType, HirTypeKind}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.semantics.perf.collection_plan.{CollectionPlan, CollectionPlanNode, CollectionPlanKind, validate_collection_plan}
+
+pub struct CollectionFieldStep:
+    owner: SymbolId
+    member: SymbolId
+    name: text
+    type_: HirType
+
+pub struct CollectionFieldPath:
+    steps: [CollectionFieldStep]
+
+pub enum CollectionFieldUse:
+    Unknown
+    Paths(reads: [CollectionFieldPath], forwards_row: bool, reads_composite: bool)
+
+# Exists only while one validated plan is being inspected. An empty member
+# index also caches a missing or malformed record, so misses never rescan it.
+class CollectionFieldIndex:
+    declarations: Dict<SymbolId, HirStruct>
+    records: Dict<i64, Dict<text, HirField>>
+
+    fn index_fields(owner: SymbolId) -> Dict<text, HirField>:
+        if not self.declarations.has(owner): return {}
+        val record: HirStruct = self.declarations[owner]
+        if owner.id < 0 or record.symbol.id != owner.id or record.type_params.len() != 0 or record.has_specialization_of: return {}
+        var fields: Dict<text, HirField> = {}
+        var ids: Dict<i64, bool> = {}
+        for raw in record.fields:
+            val field: HirField = raw
+            if field.name == "" or field.symbol.id < 0 or fields.has(field.name) or ids.has(field.symbol.id): return {}
+            fields[field.name] = field
+            ids[field.symbol.id] = true
+        fields
+
+    me declared_step(type_: HirType, name: text, recorded: SymbolId?) -> CollectionFieldStep?:
+        match type_.kind:
+            case HirTypeKind.Named(owner, args):
+                if args.len() != 0: return None
+                if not self.records.has(owner.id):
+                    self.records[owner.id] = self.index_fields(owner)
+                val fields = self.records[owner.id]
+                if not fields.has(name): return None
+                val field: HirField = fields[name]
+                if field.is_volatile or field.has_fixed_address or field.has_bits_attr: return None
+                if val id = recorded:
+                    if id.id != field.symbol.id: return None
+                Some(CollectionFieldStep(owner: owner, member: field.symbol, name: name, type_: field.type_))
+            case _: None
+
+    me field_path(value: HirExpr, root: SymbolId, row_type: HirType) -> CollectionFieldPath?:
+        var cursor = value
+        var leaves: [HirExpr] = []
+        var walking = true
+        while walking:
+            match cursor.kind:
+                case HirExprKind.Field(base, _, _):
+                    leaves.push(cursor)
+                    cursor = base
+                case HirExprKind.Var(id) | HirExprKind.NamedVar(id, _):
+                    if id.id != root.id: return None
+                    walking = false
+                case _: return None
+        var steps: [CollectionFieldStep] = []
+        var ty = row_type
+        while leaves.len() > 0:
+            val leaf = leaves.pop().unwrap()
+            match leaf.kind:
+                case HirExprKind.Field(_, name, recorded):
+                    val found = self.declared_step(ty, name, recorded)
+                    if not found.?: return None
+                    val step = found.unwrap()
+                    if not leaf.has_type_ or not hir_types_equal(leaf.type_, step.type_): return None
+                    steps.push(step)
+                    ty = step.type_
+                case _: return None
+        Some(CollectionFieldPath(steps: steps))
+
+    me stage_uses(node: CollectionPlanNode) -> CollectionFieldUse:
+        if not node.bracket.? and not node.u32_range.?: return CollectionFieldUse.Unknown
+        if val bracket = node.bracket:
+            if val declared = bracket.projected_record:
+                if not self.declarations.has(declared.symbol): return CollectionFieldUse.Unknown
+                val current: HirStruct = self.declarations[declared.symbol]
+                if current.symbol.id != declared.symbol.id or current.name != declared.name or current.fields.len() != declared.fields.len():
+                    return CollectionFieldUse.Unknown
+                var index = 0
+                for field in current.fields:
+                    val expected = declared.fields[index]
+                    if field.symbol.id != expected.symbol.id or field.name != expected.name or not hir_types_equal(field.type_, expected.type_):
+                        return CollectionFieldUse.Unknown
+                    index = index + 1
+        if node.call_arguments.len() != 1: return CollectionFieldUse.Unknown
+        match node.call_arguments[0].value.kind:
+            case HirExprKind.Lambda(params, body, captures):
+                if params.len() != 1: return CollectionFieldUse.Unknown
+                val row = params[0]
+                var capture_ids: Dict<i64, bool> = {}
+                for capture in captures: capture_ids[capture.id] = true
+                var work = [body]
+                var reads: [CollectionFieldPath] = []
+                var composite = false
+                while work.len() > 0:
+                    val term = work.pop().unwrap()
+                    match term.kind:
+                        case HirExprKind.Field(_, _, _):
+                            val path = self.field_path(term, row.symbol, row.type_)
+                            if not path.?: return CollectionFieldUse.Unknown
+                            reads.push(path.unwrap())
+                            match term.type_.kind:
+                                case HirTypeKind.Str | HirTypeKind.Char | HirTypeKind.Bool | HirTypeKind.Float(_) | HirTypeKind.Int(_, _): ()
+                                case _: composite = true
+                        case HirExprKind.Binary(_, left, right) | HirExprKind.NullCoalesce(left, right):
+                            work.push(right)
+                            work.push(left)
+                        case HirExprKind.Unary(_, operand) | HirExprKind.Cast(operand, _): work.push(operand)
+                        case HirExprKind.StructLit(_, fields):
+                            var index = fields.len()
+                            while index > 0:
+                                index = index - 1
+                                val (_, value) = fields[index]
+                                work.push(value)
+                        case HirExprKind.NilLit | HirExprKind.CharLit(_) | HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _) | HirExprKind.StringLit(_, _) | HirExprKind.BoolLit(_): ()
+                        case HirExprKind.Var(id) | HirExprKind.NamedVar(id, _):
+                            if not capture_ids.has(id.id): return CollectionFieldUse.Unknown
+                        case _: return CollectionFieldUse.Unknown
+                CollectionFieldUse.Paths(reads, node.kind == CollectionPlanKind.Filter, composite)
+            case _: CollectionFieldUse.Unknown
+
+pub fn collection_plan_field_uses(plan: CollectionPlan, structs: Dict<SymbolId, HirStruct>) -> Result<[CollectionFieldUse], text>:
+    """Return one entry per node, preserving callback operand and projection order."""
+    val checked = validate_collection_plan(plan)?
+    var index = CollectionFieldIndex(declarations: structs, records: {})
+    var uses: [CollectionFieldUse] = []
+    for node in plan.nodes:
+        uses.push(index.stage_uses(node))
+    Ok(uses)
+
+# Intern path prefixes by declaration identity. A field reached through two
+# distinct record members needs two entries even if the terminal ID matches.
+class CollectionFieldReadSet:
+    edges: Dict<i64, Dict<i64, i64>>
+    terminals: Dict<i64, bool>
+    paths: [CollectionFieldPath]
+    var next_id: i64
+
+    me add(path: CollectionFieldPath):
+        var parent: i64 = 0
+        for step in path.steps:
+            var children: Dict<i64, i64> = if self.edges.has(parent): self.edges[parent] else: {}
+            val member = step.member.id
+            if not children.has(member):
+                children[member] = self.next_id
+                self.next_id = self.next_id + 1
+                self.edges[parent] = children
+            parent = children[member]
+        if not self.terminals.has(parent):
+            self.terminals[parent] = true
+            self.paths.push(path)
+
+impl CollectionFieldIndex:
+    me source_reads(plan: CollectionPlan) -> Result<CollectionFieldUse, text>:
+        val checked = validate_collection_plan(plan)?
+        if plan.output_id != plan.nodes.len() - 1 or plan.nodes[0].kind != CollectionPlanKind.Source:
+            return Ok(CollectionFieldUse.Unknown)
+        var source_reads = CollectionFieldReadSet(edges: {}, terminals: {}, paths: [], next_id: 1)
+        var forwards_source = true
+        var reads_composite = false
+        for i in 1..plan.nodes.len():
+            val node = plan.nodes[i]
+            if node.inputs.len() != 1 or node.inputs[0] != i - 1:
+                return Ok(CollectionFieldUse.Unknown)
+            match self.stage_uses(node):
+                case CollectionFieldUse.Unknown: return Ok(CollectionFieldUse.Unknown)
+                case CollectionFieldUse.Paths(reads, forwards_row, composite):
+                    if forwards_source:
+                        for path in reads:
+                            source_reads.add(path)
+                        reads_composite = reads_composite or composite
+                        forwards_source = forwards_row
+        # Predicates still have explicit reads when the output forwards every
+        # original row field. Preserve that distinction in the result.
+        Ok(CollectionFieldUse.Paths(source_reads.paths, forwards_source, reads_composite))
+
+pub fn collection_plan_source_reads(plan: CollectionPlan, structs: Dict<SymbolId, HirStruct>) -> Result<CollectionFieldUse, text>:
+    """Summarize explicit source reads in a typed linear filter/projection pipeline."""
+    var index = CollectionFieldIndex(declarations: structs, records: {})
+    index.source_reads(plan)
+
+pub fn collection_module_source_reads(plans: [CollectionPlan], structs: Dict<SymbolId, HirStruct>) -> Dict<i64, CollectionFieldUse>:
+    """Publish known source reads, reusing one declaration index across the module."""
+    var index = CollectionFieldIndex(declarations: structs, records: {})
+    var result: Dict<i64, CollectionFieldUse> = {}
+    for i in 0..plans.len():
+        val plan = plans[i]
+        if plan.output_id < 0 or plan.output_id >= plan.nodes.len(): continue
+        val output = plan.nodes[plan.output_id]
+        if not output.bracket.? and not output.u32_range.?: continue
+        match index.source_reads(plan):
+            case Ok(observed):
+                match observed:
+                    case CollectionFieldUse.Paths(_, _, _): result[i] = observed
+                    case CollectionFieldUse.Unknown: pass
+            case Err(_): pass
+    result

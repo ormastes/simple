@@ -493,6 +493,33 @@ SPL_HOSTED_UNAVAILABLE_WEAK const char* rt_vulkan_selected_device_identity_v1(in
     return "";
 }
 
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_selected_device_core_api_versions_v1(int64_t expected_token) {
+    (void)expected_token;
+    return 0;
+}
+
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_selected_device_compute_queue_v1(int64_t expected_token) {
+    (void)expected_token;
+    return 0;
+}
+
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_selected_device_compute_limits_v1(int64_t expected_token, int64_t selector) {
+    (void)expected_token;
+    (void)selector;
+    return 0;
+}
+
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_selected_device_resource_bounds_v1(int64_t expected_token, int64_t selector) {
+    (void)expected_token;
+    (void)selector;
+    return 0;
+}
+
+SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_async_session_static_origin_v1(int64_t session, int64_t expected_device_token) {
+    (void)session;
+    (void)expected_device_token;
+    return 0;
+}
 SPL_HOSTED_UNAVAILABLE_WEAK int64_t rt_vulkan_selected_device_fp32_controls_v1(int64_t expected_token) {
     (void)expected_token;
     return 0;
@@ -12414,6 +12441,49 @@ int64_t spl_wffi_call_i32_i64_u32_u32_f64_bits(int64_t fptr, int64_t arg0,
     if (!fptr || arg1 <= 0 || arg2 <= 0 || arg1 > UINT32_MAX || arg2 > UINT32_MAX) return -1;
     memcpy(&arg3, &arg3_bits, sizeof(arg3));
     return (int64_t)((Fn)(uintptr_t)fptr)(arg0, (uint32_t)arg1, (uint32_t)arg2, arg3);
+}
+
+struct SimpleCutlassGemmV1;
+struct SimpleCutlassSubmitV1;
+struct SimpleCutlassGemmResultV1;
+struct SimpleCuBlasLtPrepareV1;
+
+int64_t spl_wffi_cutlass_gemm_inspect_v1(int64_t fptr, int64_t gemm, int64_t result) {
+    typedef int32_t (*Fn)(const struct SimpleCutlassGemmV1 *,
+                          struct SimpleCutlassGemmResultV1 *);
+    if (!fptr || !gemm || !result) return -1;
+    return ((Fn)(uintptr_t)fptr)(
+        (const struct SimpleCutlassGemmV1 *)(uintptr_t)gemm,
+        (struct SimpleCutlassGemmResultV1 *)(uintptr_t)result);
+}
+
+int64_t spl_wffi_cutlass_gemm_submit_v1(int64_t fptr, int64_t gemm,
+                                       int64_t submission, int64_t result) {
+    typedef int32_t (*Fn)(const struct SimpleCutlassGemmV1 *,
+                          const struct SimpleCutlassSubmitV1 *,
+                          struct SimpleCutlassGemmResultV1 *);
+    if (!fptr || !gemm || !submission || !result) return -1;
+    return ((Fn)(uintptr_t)fptr)(
+        (const struct SimpleCutlassGemmV1 *)(uintptr_t)gemm,
+        (const struct SimpleCutlassSubmitV1 *)(uintptr_t)submission,
+        (struct SimpleCutlassGemmResultV1 *)(uintptr_t)result);
+}
+
+int64_t spl_wffi_tile_aot_executor_prepare_v1(int64_t fptr, int64_t prepare, int64_t result) {
+    typedef int32_t (*Fn)(const struct SimpleCuBlasLtPrepareV1 *,
+                          struct SimpleCutlassGemmResultV1 *);
+    if (!fptr || !prepare || !result) return -1;
+    return ((Fn)(uintptr_t)fptr)(
+        (const struct SimpleCuBlasLtPrepareV1 *)(uintptr_t)prepare,
+        (struct SimpleCutlassGemmResultV1 *)(uintptr_t)result);
+}
+
+int64_t spl_wffi_tile_aot_executor_retire_v1(int64_t fptr, int64_t context,
+                                            int64_t stream, int64_t result) {
+    typedef int32_t (*Fn)(uint64_t, uint64_t, struct SimpleCutlassGemmResultV1 *);
+    if (!fptr || context <= 0 || stream < 0 || !result) return -1;
+    return ((Fn)(uintptr_t)fptr)((uint64_t)context, (uint64_t)stream,
+                                (struct SimpleCutlassGemmResultV1 *)(uintptr_t)result);
 }
 
 /* Checked integer-only WFFI transport: [status, value]. */
