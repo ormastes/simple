@@ -1,7 +1,7 @@
 # P4 interpreter: orchestrator/container row specs stop on interpreter runtime errors (final6)
 
 - **Date:** 2026-12-01
-- **Status:** open. One cause is measured (`secure_temp_dir` fails, the self-hosted interpreter binds no `rt_secure_temp_dir_*`). The other four errors are not triaged.
+- **Status:** fixed in source on `release/1.0.0` (branch `work/p4-interp-orch-rows-20261201`), 2026-12-01. All five errors are traced to a root cause in the release interpreter and each has a red→green seed spec. **Not yet verified on a P4 binary:** final6's interpreter is compiled in, so the fixes only reach P4 after a rebuild. Remaining risk: many more externs have no interpreter arm (see "Unbound extern census").
 - **Area:** self-hosted HIR interpreter (`src/compiler/70.backend/backend/interpreter_*.spl`) running release specs
 - **Seen in:** P4 diagnostic `final6` (hand-packaged by the Rust seed interpreter; backports #13146/#13194/#13235/#13266/#13323/#13333/#13339 as `@workaround`), exe sha256 `ca27041c…7f84`, `libsimple-std.so` `bcb6249da871…`, `libsimple-compiler.so` `23b3e8bbe04a…`.
 - **Follows:** TODO 510 (`p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md`). With the MC/DC manifest fix these specs now get past HIR and into their examples, which is where these errors appear.
@@ -54,12 +54,98 @@ contract is the split slot pair, so a twin must keep the parent and prefix
 per interpreter thread and `make` must consume both. A one-call twin over
 `rt_secure_temp_dir` would also do.
 
-## Not triaged
+## Root causes and fixes (2026-12-01)
 
-- `no such field: mounts`: `LinuxOciRequestV1` (`providers/linux/request_v1.spl`) has a defaulted `mounts` field that the spec's constructor omits. That the interpreter does not fill omitted default fields is **inferred**, not measured.
-- `invalid operands for <` (pipeline_runner, after example 2), `indexing requires an array` (oci_restart_recover_live) and `field access on non-struct value` (caret_controller_cli): sites not located. The earlier `<=` case of the same shape was an unbound extern returning nil (`hir_interpreter_extern_rt_atomic_int_new_unbound_le_on_nil_2026-12-01.md`), so nil from another unbound extern is the first thing to check.
+Method: each failing spec was run with `SIMPLE_INTERP_TRACE=1` on a byte copy of
+final6 (`rel/` copied out of the P4 lane; exe sha256 `ca27041c…7f84`,
+`$ORIGIN` runpath), from a fresh `release/1.0.0` worktree at `a415802821c`.
+The last `[EE]` lines name the failing site. Each site was then reduced to a
+spec example and run red→green on the Rust seed. The seed is **diagnostic**
+(binary sha256 `b71aa5634bc1…`); it interprets the release interpreter source.
+
+A fresh worktree needs its SCV cache seeded first. Otherwise every P4 `run`
+stops with `SCV-E-ADMISSION: snapshot-chunk-publish-failed:src/app/__init__.spl`.
+The seed used here is the Stage 2 `native-build` of `hello_world.spl` (`preseed.log`).
+
+| Spec | Error | Root cause | Fix | Seed spec red → green |
+|---|---|---|---|---|
+| pipeline_runner (example 2) | `secure_temp_dir` returned `Err` | `rt_secure_temp_dir_set_parent`/`_set_prefix`/`_make` had no arm, so `set_parent` read as nil | `interpreter_run_abi` passes through to the compiled SOSIX facades. The slots stay per host thread. | `native_interpreter_gaps_spec` "binds the rt_secure_temp_dir slot pair": `parent-unset` → path under `/tmp` |
+| pipeline_runner (example 3) | `invalid operands for <` | `rt_time_now_unix_micros` had no arm. `time_ops.time_now_unix_micros` compared nil with 0 (first call: `current_time_ms()` for the nonce). Not caused by `secure_temp_dir`. | arm backed by `time_sample_unix_micros_or_failure` | "binds rt_time_now_unix_micros": `invalid operands for >` → `int:1` |
+| oci_runtime_v1 | `no such field: mounts` | `try_construct_struct` bound only the fields the call named. A defaulted field the call omits (`LinuxOciRequestV1.mounts = []`) was never set. | Evaluate each omitted default in the declaring module. A default's eval error now propagates (signature `Result<Value, BackendError>?`). | same-module: "fills struct and class fields the constructor call omits" `no such field: mounts` → `int:39`; imported: `interpreter_backend_cross_module_spec` → `int:7` |
+| oci_restart_recover_live | `indexing requires an array` | `rt_process_run_timeout` had no arm, so `io_runtime._io_runtime_process_run_timeout_raw` returned nil and its caller read `r[0]` | arm backed by `process_ops._process_run_timeout_raw`, returning the same `(stdout, stderr, exit)` tuple | "binds rt_process_run_timeout": `indexing requires an array` → `string:out\|err\|3` |
+| caret_controller_cli_acceptance | `field access on non-struct value` | `skip_governance.spl` imports the enum without braces (`use …policy_schema.AssuranceStrictness`). `AssuranceStrictness.Critical` then lowers to `Field(NamedVar, "Critical")`, not `EnumLit`, and the interpreter has no record to read. The same code with `use m.{E}` works. Present on both release and the frozen tree. | On that former error path only, build the unit variant from the enum declaration the module carries. Such a variant lowers as `Tuple([])` as well as `Unit`. | `interpreter_backend_cross_module_spec` "reads unit variants of an imported enum…": `field access on non-struct value` → `int:1010` |
+
+Seed runs, release base → this branch:
+- `native_interpreter_gaps_spec`: 34/34 → 40/40, with six new examples, each red before its fix.
+- `interpreter_backend_cross_module_spec`: 4/6 → 6/6. Its two new failing examples are the imported default and the no-brace enum.
+
+Regression check on the seed: these interpreter specs pass unchanged.
+- `interpreter_backend_spec`
+- `interpreter_backend_walker_slice1`–`5`
+- `call_frame`
+- `extern_atomic_mutex`
+- `hotpath_perf`
+- `option_methods_tls`
+
+`interpreter_process_governor_abi_spec` (4/5) and `interpreter_binary_file_abi_spec`
+(0/1) fail identically on the base, so neither failure comes from this change.
+
+Memory and time, seed (same binary): `native_interpreter_gaps_spec` peaks at
+either ~278 MB or ~850–875 MB on both base and branch. The bimodality is
+runner-side and appears in back-to-back runs of the same tree. Wall time is
+15–24 s on both. The struct-default loop runs once per construction and only
+over declared fields. The enum fallback runs only where the interpreter used
+to return an error.
+
+### HIR shape left in place
+
+The no-brace import case is fixed in the interpreter only. HIR lowering
+(`declared_enum_unit_value_expr`) still emits `Field` for it, because the
+imported type's symbol is not the declaring owner. Compiled code is not known
+to be affected. Changing the lowering is a compile-wide change and was not
+made here.
+
+## Unbound extern census (remaining risk)
+
+All five errors share one class: an extern with no arm in `interpreter_run_abi`
+runs its empty body and returns nil. The failure then appears one call
+later, as a type error. Externs declared in
+`src/lib/nogc_sync_mut/io_runtime.spl` and `io/time_ops.spl` that have no arm
+in `interpreter_run_abi.spl` or `interpreter_calls.spl` (2026-12-01):
+
+```
+rt_dir_create rt_dir_create_all rt_dir_exists rt_dir_list rt_dir_remove
+rt_dir_remove_all rt_dir_walk rt_env_cwd rt_env_get rt_env_get_i64
+rt_env_remove rt_env_set rt_exit rt_file_copy rt_file_delete rt_file_exists
+rt_file_hash_sha256 rt_file_is_char_device rt_file_move rt_file_read_bytes
+rt_file_read_text rt_file_rename rt_file_size rt_file_write_text rt_getpid
+rt_hash_text rt_process_is_running rt_process_kill rt_process_run
+rt_process_spawn_async_value rt_shell_exec rt_thread_sleep
+rt_time_now_monotonic_ms rt_time_format rt_time_now_micros
+rt_time_now_nanos rt_time_now_seconds
+```
+
+Some are reached only through std wrappers that `lookup_builtin_tag`
+intercepts by wrapper name, for example `file_exists`, `file_read` and
+`env_get`. Those wrappers are safe. A direct call to the extern is not: a
+`gap_run` probe showed `rt_dir_exists`, `rt_file_read_text` and
+`rt_time_now_monotonic_ms` all returning nil. Only externs on a measured
+failing path were bound here. Two ways to close the class:
+- A fail-closed default: an unbound extern becomes an interpreter error, not nil.
+- A table-driven pass-through over the compiled std raw wrappers.
+
+Either way it needs an owner decision. See `unregistered_extern_silent_nil`.
+
+## Next
+
+Rebuild P4 with these rows (`interpreter_run_abi`, `interpreter_places`,
+`interpreter_expr`) and re-run the four orchestrator/container rows. The next
+unbound extern on each path will then show up.
 
 ## Evidence
 
 Logs, not committed: `/home/yoon/dev/orch-p4-evidence-20261201/final6/`
 (`<row>.log`, `direct_<row>.log`, `probe13333.spl` / `.log`).
+Fix-lane traces and seed red/green logs: `/home/yoon/dev/interp-orch-rows-ev/`
+(`*_trace.tail`, `gaps_red*.log`/`gaps_green*.log`, `xm_base.log`, `xm3.log`,
+`reg_*.log`, `base_*.log`, `lane_on|off.*`).
