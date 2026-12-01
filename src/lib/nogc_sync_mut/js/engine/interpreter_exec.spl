@@ -398,47 +398,54 @@ impl JsInterpreter:
 
         Ok(result)
 
-    # Switch statement
+    # Switch statement. Every `case` test runs first (in order); `default`
+    # is the entry point only when none matches, wherever it appears, and
+    # execution falls through from the entry clause onward.
     me exec_switch(discriminant: JsExpression, cases: [SwitchCase], env: i64) -> JsBrowserResult<JsValue>:
         val disc_val = self.eval_expression(discriminant, env)?
         var result = JsValue.Undefined
-        var matched = false
         var should_exit = false
-        var ci = 0
         val case_count = cases.len()
+        var start = -1
+        var default_index = -1
+        var ti = 0
+        while ti < case_count and start < 0:
+            if val Some(test) = cases[ti].test:
+                val test_val = self.eval_expression(test, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                if strict_equals(disc_val, test_val):
+                    start = ti
+            elif default_index < 0:
+                default_index = ti
+            ti = ti + 1
+        if start < 0:
+            start = default_index
+        if start < 0:
+            return Ok(result)
+        var ci = start
         while ci < case_count:
             val sc = cases[ci]
-            if not matched:
-                if val Some(test) = sc.test:
-                    val test_val = self.eval_expression(test, env)?
-                    if strict_equals(disc_val, test_val):
-                        matched = true
-                else:
-                    # default clause
-                    matched = true
-            if matched:
-                val case_env = self.env_stack.create_env(env)
-                var si = 0
-                val slen = sc.consequent.len()
-                while si < slen:
-                    val stmt_result = self.exec_statement(sc.consequent[si], case_env)?
-                    if self.control_break:
-                        self.control_break = false
-                        should_exit = true
-                        break
-                    result = stmt_result
-                    if self.control_return or self.control_thrown:
-                        should_exit = true
-                        break
-                    if self.control_continue:
-                        should_exit = true
-                        break
-                    si = si + 1
-                if should_exit:
+            val case_env = self.env_stack.create_env(env)
+            var si = 0
+            val slen = sc.consequent.len()
+            while si < slen:
+                val stmt_result = self.exec_statement(sc.consequent[si], case_env)?
+                if self.control_break:
+                    self.control_break = false
+                    should_exit = true
                     break
-            ci = ci + 1
+                result = stmt_result
+                if self.control_return or self.control_thrown:
+                    should_exit = true
+                    break
+                if self.control_continue:
+                    should_exit = true
+                    break
+                si = si + 1
             if should_exit:
                 break
+            ci = ci + 1
         Ok(result)
 
     # For-in loop: iterate object keys
