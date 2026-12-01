@@ -23,6 +23,12 @@
 #          says why.
 #   3. the whole module set: >= set_pct (70) % of decisions AND of conditions,
 #      merged over unit + integration + system specs;
+#   A module absent from every report is not-loaded (FAIL), except a
+#   DECLARATION-ONLY module: no fn/method definition and no decision keyword
+#   outside comments and docstrings. The collector writes a file's rows (and
+#   its `sources` row) only for executed lines/decisions/conditions, so such a
+#   module can never be listed and has nothing to cover; it is reported as
+#   "declarations only" and adds nothing to the set denominator.
 #   4. spec-as-document step (REQUIRED per set): `sspec-maintain scan` per spec
 #      with the set's `sspec |set, min_score, deny_severity|` policy. A set with
 #      no sspec row is ERROR; --no-sspec downgrades an otherwise green verdict
@@ -342,6 +348,26 @@ function fallback_state(m, j,   n, other) {
     if (other > 0) return "name-defined-in-another-source"
     return ""
 }
+# decl_only: 1 when module m declares no fn/method and no line outside comments
+# and docstrings carries a decision keyword. The collector writes rows (and so a
+# `sources` row) only for files with executed lines/decisions/conditions, so such
+# a module can never appear in a report; it has nothing to cover. Anything else
+# absent from the report is not-loaded.
+function decl_only(m,   path, line, sl, indoc, w, n2, toks, k, bad) {
+    path = root "/" m; indoc = 0; bad = 0
+    while ((getline line < path) > 0) {
+        sl = strip(line)
+        if (sl == "") continue
+        if (indoc) { if (index(line, "\"\"\"") > 0) indoc = 0; continue }
+        if (index(sl, "\"\"\"") == 1) { w = line; if (gsub("\"\"\"", "", w) == 1) indoc = 1; continue }
+        if (defname(line) != "") { bad = 1; break }
+        n2 = split(sl, toks, /[^A-Za-z0-9_]+/)
+        for (k = 1; k <= n2; k++) if (toks[k] ~ /^(if|elif|else|while|match|case|for|and|or|not|loop)$/) { bad = 1; break }
+        if (bad) break
+    }
+    close(path)
+    return bad ? 0 : 1
+}
 function entered_fn(m, j,   l) {
     for (l = fs[j]; l <= fe[j]; l++) if ((m SUBSEP l) in hl) return 1
     return (fallback_state(m, j) == "") ? 1 : 0
@@ -372,7 +398,10 @@ END {
     printf "T %-58s %-19s %-19s\n", "[" setn "] module (unit specs)", "decisions", "conditions"
     for (i = 1; i <= nm; i++) {
         m = mod[i]
-        if (!(m in a)) { print "F " m "(not-loaded)"; printf "T %-58s not loaded\n", m; continue }
+        if (!(m in a)) {
+            if (decl_only(m)) { printf "T %-58s declarations only (no fn, no decision): nothing to record\n", m; continue }
+            print "F " m "(not-loaded)"; printf "T %-58s not loaded\n", m; continue
+        }
         split(a[m], x, " "); sdt += x[1]; sdc += x[2]; sct += x[3]; scc += x[4]
         if (m in u) split(u[m], y, " "); else { y[1] = y[2] = y[3] = y[4] = 0 }
         printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", m, pct(y[2], y[1]), y[2], y[1], pct(y[4], y[3]), y[4], y[3]
@@ -771,6 +800,17 @@ sspec |set, min_score, deny_severity|
     expect "zero-decision module passes vacuously" 0 PASS "$st/zero.sdn" || return 1
     for r in u i s; do printf '# Coverage Report\nfunctions |name, call_count|\n    zfn, 4\n\nsources |file, crc32|\n    %s, 0\n' "$WZ" >"$st/rep/${r}_spec.sdn"; done
     expect "set with no denominator is ERROR" 2 ERROR "$st/zeroset.sdn" || return 1
+    # Declaration-only modules: the collector never lists them (no executable rows).
+    printf '# types only\nuse x.{A}\n\npub struct D:\n    """doc: if this or that"""\n    a: i64\n    b: [text] = []\n' >"$ROOT/src/d0.spl"
+    printf 'pub struct D:\n    a: i64\n\nval K = if true: 1 else: 2\n' >"$ROOT/src/dv.spl"
+    printf 'pub struct D:\n    a: i64\n\nimpl D:\n    me get() -> i64:\n        self.a\n' >"$ROOT/src/dm.spl"
+    cfg "$st/decl.sdn" "src/m.spl, true" "src/d0.spl, true"
+    cfg "$st/declv.sdn" "src/m.spl, true" "src/dv.spl, true"
+    cfg "$st/declm.sdn" "src/m.spl, true" "src/dm.spl, true"
+    mkall "$W" 100 3
+    expect "an unlisted declaration-only module has nothing to record" 0 PASS "$st/decl.sdn" || return 1
+    expect "an unlisted module with a top-level decision is not loaded" 1 FAIL "$st/declv.sdn" "dv.spl(not-loaded" || return 1
+    expect "an unlisted module with a method is not loaded" 1 FAIL "$st/declm.sdn" "dm.spl(not-loaded" || return 1
 
     # --changed against a real scratch repository.
     gitr init -q 2>/dev/null || return 1
