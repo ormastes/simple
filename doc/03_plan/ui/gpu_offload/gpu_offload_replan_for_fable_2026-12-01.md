@@ -25,7 +25,7 @@ gui. ... modern sspec test to check perf, and feature working with simple ide."
 | #13176 | CUDA GUI content parity fixed (glass composited on CPU for cuda lanes); gui cuda budget rows |
 | #13180 | sfnt parse leak workaround (27.6 -> ~20 MB/frame software GUI) |
 | #13191 | one retained CPU engine per GUI window, SimpleOS compositor + desktop shell (23 -> 1.1 MB/frame JIT) |
-| #13199 | Simple IDE on vulkan / cuda / cuda_vulkan: 0 px, ide_*_permille ratchets; `simple ide` follows SIMPLE_GUI_BACKEND |
+| #13199 | Simple IDE on vulkan / cuda / cuda_vulkan: 0 px, ide_*_permille ratchets; `simple ide --gui-frame-once` follows SIMPLE_GUI_BACKEND (and `--backend`) |
 | #13160 | seed: interpreter serves every handle-bound rt_vulkan_* from one device -> cuda_vulkan under `simple test` |
 
 Other sessions landed Metal offload for 2D / web layout+text / GUI
@@ -34,8 +34,10 @@ spec hardening (`ce5ad9e4eca`).
 
 ## The honest perf picture
 
-Interpreter (`simple test`): GPU lanes beat software by 20-70x in 2D
-(cuda_vulkan 14 permille). That is not a product claim — software is
+Interpreter (`simple test`): GPU lanes beat software by 14.5-71x in the
+initial 2026-11-30 2D measurements (`engine2d_vulkan` 69 permille ..
+`engine2d_cuda_vulkan` 14 permille; 17.9-90.9x under the 2026-12-01
+corrected harness). That is not a product claim — software is
 interpreted there.
 
 JIT (the product path): on the small 320x200 web JIT lane (`test/05_perf/gui/gpu_offload_perf_budgets.sdn:59-61`), `web_vulkan` (median `978` permille) and `web_cuda_vulkan` (median `899` permille) marginally beat software (`1000`), while `web_cuda` (median `1860` permille) and the 2D 256x256 JIT lanes (`engine2d_vulkan` `1470`, `engine2d_cuda` `3084`, `engine2d_cuda_vulkan` `1223`) lose; on the web compare pages (`~320-800 px`), software wins every lane (`38-49 ms` vs vulkan `64-374`, cuda `69-618`, cuda_vulkan `51-658`). GUI windows beat software on every GPU lane after `#13176` (`gui_vulkan` `278` = `3.60x`, `gui_cuda_vulkan` `266` = `3.76x`, `gui_cuda` `379` = `2.64x`). **2D JIT crossover measured 2026-12-01** (`doc/10_metrics/ui/gpu_offload/jit_size_sweep_2026-12-01.md`):

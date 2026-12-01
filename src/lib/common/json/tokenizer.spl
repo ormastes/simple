@@ -8,18 +8,39 @@
 # - Validation: json_string_escapes_are_valid, json_number_is_valid
 # - Unescaping: json_unescape_string
 
-# One tuple per punctuation/keyword token kind, built once per process and
-# pushed for every such token: tuples are immutable, and a fresh tuple per
-# token was 11 of the 18 heap objects tokenizing a 4-member object.
-val _JSON_TOK_LBRACE: (text, text) = ("LBRACE", "{{")
-val _JSON_TOK_RBRACE: (text, text) = ("RBRACE", "}")
-val _JSON_TOK_LBRACKET: (text, text) = ("LBRACKET", "[")
-val _JSON_TOK_RBRACKET: (text, text) = ("RBRACKET", "]")
-val _JSON_TOK_COLON: (text, text) = ("COLON", ":")
-val _JSON_TOK_COMMA: (text, text) = ("COMMA", ",")
-val _JSON_TOK_TRUE: (text, text) = ("TRUE", "true")
-val _JSON_TOK_FALSE: (text, text) = ("FALSE", "false")
-val _JSON_TOK_NULL: (text, text) = ("NULL", "null")
+# Process-wide punctuation/keyword token table initialized lazily on first use.
+# Using a literal-false `var` readiness flag + mutable `var` table avoids Stage-2
+# LLVM `.rodata` dynamic-init faults (from module-level `val` tuples), avoids `nil`
+# outside `unsafe` (`NIL-UNSAFE-001`), and prevents `--entry` zero-init reads.
+var _JSON_TOK_READY: bool = false
+var _JSON_TOK_TABLE: [(text, text)] = []
+
+val _JSON_IDX_LBRACE: i64 = 0
+val _JSON_IDX_RBRACE: i64 = 1
+val _JSON_IDX_LBRACKET: i64 = 2
+val _JSON_IDX_RBRACKET: i64 = 3
+val _JSON_IDX_COLON: i64 = 4
+val _JSON_IDX_COMMA: i64 = 5
+val _JSON_IDX_TRUE: i64 = 6
+val _JSON_IDX_FALSE: i64 = 7
+val _JSON_IDX_NULL: i64 = 8
+
+fn _json_tok_table() -> [(text, text)]:
+    if _JSON_TOK_READY:
+        return _JSON_TOK_TABLE
+    _JSON_TOK_TABLE = [
+        ("LBRACE", "{{"),
+        ("RBRACE", "}"),
+        ("LBRACKET", "["),
+        ("RBRACKET", "]"),
+        ("COLON", ":"),
+        ("COMMA", ","),
+        ("TRUE", "true"),
+        ("FALSE", "false"),
+        ("NULL", "null")
+    ]
+    _JSON_TOK_READY = true
+    _JSON_TOK_TABLE
 
 fn json_skip_whitespace(text: text, pos: i64) -> i64:
     """Skip whitespace characters.
@@ -193,6 +214,7 @@ fn json_tokenize(text: text) -> [(text, text)]:
     """
     val n = text.byte_len()
     var tokens: [(text, text)] = []
+    val tok_table = _json_tok_table()
     var pos = 0
     while pos < n:
         while pos < n:
@@ -205,22 +227,22 @@ fn json_tokenize(text: text) -> [(text, text)]:
             break
         val b = text.byte_at(pos)
         if b == 123: # '{'
-            tokens.push(_JSON_TOK_LBRACE)
+            tokens.push(tok_table[_JSON_IDX_LBRACE])
             pos = pos + 1
         elif b == 125: # '}'
-            tokens.push(_JSON_TOK_RBRACE)
+            tokens.push(tok_table[_JSON_IDX_RBRACE])
             pos = pos + 1
         elif b == 91: # '['
-            tokens.push(_JSON_TOK_LBRACKET)
+            tokens.push(tok_table[_JSON_IDX_LBRACKET])
             pos = pos + 1
         elif b == 93: # ']'
-            tokens.push(_JSON_TOK_RBRACKET)
+            tokens.push(tok_table[_JSON_IDX_RBRACKET])
             pos = pos + 1
         elif b == 58: # ':'
-            tokens.push(_JSON_TOK_COLON)
+            tokens.push(tok_table[_JSON_IDX_COLON])
             pos = pos + 1
         elif b == 44: # ','
-            tokens.push(_JSON_TOK_COMMA)
+            tokens.push(tok_table[_JSON_IDX_COMMA])
             pos = pos + 1
         elif b == 34: # '"'
             val str_start = pos + 1
@@ -235,21 +257,21 @@ fn json_tokenize(text: text) -> [(text, text)]:
             pos = str_end + 1
         elif b == 116: # 't'
             if pos + 4 <= n and text.byte_at(pos + 1) == 114 and text.byte_at(pos + 2) == 117 and text.byte_at(pos + 3) == 101:
-                tokens.push(_JSON_TOK_TRUE)
+                tokens.push(tok_table[_JSON_IDX_TRUE])
                 pos = pos + 4
             else:
                 tokens.push(("INVALID", text.slice(pos, pos + 1)))
                 pos = pos + 1
         elif b == 102: # 'f'
             if pos + 5 <= n and text.byte_at(pos + 1) == 97 and text.byte_at(pos + 2) == 108 and text.byte_at(pos + 3) == 115 and text.byte_at(pos + 4) == 101:
-                tokens.push(_JSON_TOK_FALSE)
+                tokens.push(tok_table[_JSON_IDX_FALSE])
                 pos = pos + 5
             else:
                 tokens.push(("INVALID", text.slice(pos, pos + 1)))
                 pos = pos + 1
         elif b == 110: # 'n'
             if pos + 4 <= n and text.byte_at(pos + 1) == 117 and text.byte_at(pos + 2) == 108 and text.byte_at(pos + 3) == 108:
-                tokens.push(_JSON_TOK_NULL)
+                tokens.push(tok_table[_JSON_IDX_NULL])
                 pos = pos + 4
             else:
                 tokens.push(("INVALID", text.slice(pos, pos + 1)))
@@ -274,6 +296,7 @@ fn json_tokenize_bounded(text: text, max_source_bytes: i64, max_tokens: i64) -> 
     if n > max_source_bytes:
         return (false, [], "JSON source exceeds max_source_bytes budget")
     var tokens: [(text, text)] = []
+    val tok_table = _json_tok_table()
     var pos = 0
     while pos < n:
         while pos < n:
@@ -288,22 +311,22 @@ fn json_tokenize_bounded(text: text, max_source_bytes: i64, max_tokens: i64) -> 
             return (false, [], "JSON token count exceeds max_tokens budget")
         val b = text.byte_at(pos)
         if b == 123: # '{'
-            tokens.push(_JSON_TOK_LBRACE)
+            tokens.push(tok_table[_JSON_IDX_LBRACE])
             pos = pos + 1
         elif b == 125: # '}'
-            tokens.push(_JSON_TOK_RBRACE)
+            tokens.push(tok_table[_JSON_IDX_RBRACE])
             pos = pos + 1
         elif b == 91: # '['
-            tokens.push(_JSON_TOK_LBRACKET)
+            tokens.push(tok_table[_JSON_IDX_LBRACKET])
             pos = pos + 1
         elif b == 93: # ']'
-            tokens.push(_JSON_TOK_RBRACKET)
+            tokens.push(tok_table[_JSON_IDX_RBRACKET])
             pos = pos + 1
         elif b == 58: # ':'
-            tokens.push(_JSON_TOK_COLON)
+            tokens.push(tok_table[_JSON_IDX_COLON])
             pos = pos + 1
         elif b == 44: # ','
-            tokens.push(_JSON_TOK_COMMA)
+            tokens.push(tok_table[_JSON_IDX_COMMA])
             pos = pos + 1
         elif b == 34: # '"'
             val str_start = pos + 1
@@ -316,19 +339,19 @@ fn json_tokenize_bounded(text: text, max_source_bytes: i64, max_tokens: i64) -> 
             pos = str_end + 1
         elif b == 116: # 't'
             if pos + 4 <= n and text.byte_at(pos + 1) == 114 and text.byte_at(pos + 2) == 117 and text.byte_at(pos + 3) == 101:
-                tokens.push(_JSON_TOK_TRUE)
+                tokens.push(tok_table[_JSON_IDX_TRUE])
                 pos = pos + 4
             else:
                 return (false, [], "Unexpected token: " + text.slice(pos, pos + 1))
         elif b == 102: # 'f'
             if pos + 5 <= n and text.byte_at(pos + 1) == 97 and text.byte_at(pos + 2) == 108 and text.byte_at(pos + 3) == 115 and text.byte_at(pos + 4) == 101:
-                tokens.push(_JSON_TOK_FALSE)
+                tokens.push(tok_table[_JSON_IDX_FALSE])
                 pos = pos + 5
             else:
                 return (false, [], "Unexpected token: " + text.slice(pos, pos + 1))
         elif b == 110: # 'n'
             if pos + 4 <= n and text.byte_at(pos + 1) == 117 and text.byte_at(pos + 2) == 108 and text.byte_at(pos + 3) == 108:
-                tokens.push(_JSON_TOK_NULL)
+                tokens.push(tok_table[_JSON_IDX_NULL])
                 pos = pos + 4
             else:
                 return (false, [], "Unexpected token: " + text.slice(pos, pos + 1))

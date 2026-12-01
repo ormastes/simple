@@ -1150,13 +1150,67 @@ fn button_content_centre_pass(nodes: [HNode], styles: [Style], child_index: Html
 # ONE line is reordered (a wrapped run or runs on several lines keep logical
 # order; an atomic piece on another line is not detected), and an override on
 # a BLOCK box with several inline children is not reordered.
+fn _bidi_override_plain_inline(node: HNode, st: Style) -> bool:
+    st.display == "inline" and st.unicode_bidi == "normal" and node.tag != "bdi" and not attr_present(node.attrs_raw, "dir") and not grid_item_is_replaced(node) and not form_control_tag(node.tag)
+
+fn _bidi_override_reorder_container(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, container: i32, bx: [i32], by: [i32], bw: [i32], wrap_starts: [[i32]], pen_n: i32) -> PositionOffsetResult:
+    var direct_units: [i32] = []
+    var k = child_index.first_child[container]
+    while k >= 0:  # cpu-lane-loop-ok: collects ONE inline box's direct children; bound is its child count
+        val kst = styles[k]
+        if kst.display != "none":
+            if nodes[k].tag != "#text" or bw[k] > 0:
+                direct_units.push(k)
+        k = child_index.next_sibling[k]
+    var out_bx = bx
+    var out_by = by
+    if direct_units.len() >= 2:
+        var lefts: [i64] = []
+        var widths: [i64] = []
+        for u in direct_units:
+            if nodes[u].tag == "#text":
+                val pen: i64 = if u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
+                val err = inline_item_width_err_milli(nodes, styles, child_index, u, bw, wrap_starts)
+                lefts.push((out_bx[u] as i64) * 1000 + pen)
+                widths.push((bw[u] as i64) * 1000 + (if err != INLINE_PEN_ERR_UNKNOWN: err else: 0))
+            else:
+                val ust = styles[u]
+                lefts.push(((out_bx[u] - ust.margin_l) as i64) * 1000)
+                widths.push(((bw[u] + ust.margin_l + ust.margin_r) as i64) * 1000)
+        var lo = lefts[0]
+        var hi = lefts[0] + widths[0]
+        var q = 0
+        while q < direct_units.len():  # cpu-lane-loop-ok: bounds ONE container's direct pieces; bound is its piece count
+            if lefts[q] < lo:
+                lo = lefts[q]
+            if lefts[q] + widths[q] > hi:
+                hi = lefts[q] + widths[q]
+            q = q + 1
+        q = 0
+        while q < direct_units.len():  # cpu-lane-loop-ok: moves ONE container's direct pieces; bound is its piece count
+            val u = direct_units[q]
+            val dx_milli = lo + hi - widths[q] - 2 * lefts[q]
+            val dx_px = (if dx_milli >= 0: (dx_milli + 500) / 1000 else: -((500 - dx_milli) / 1000)) as i32
+            val moved = offset_layout_subtree(child_index, u, dx_px, 0, out_bx, out_by)
+            out_bx = moved.bx
+            out_by = moved.by
+            if nodes[u].tag == "#text":
+                val pen: i64 = if u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
+                text_pen_origin_record(nodes.len() as i32, u, (pen + dx_milli - (dx_px as i64) * 1000) as i32)
+            q = q + 1
+    for u in direct_units:
+        if nodes[u].tag != "#text" and _bidi_override_plain_inline(nodes[u], styles[u]):
+            val nested = _bidi_override_reorder_container(nodes, styles, child_index, u, out_bx, out_by, bw, wrap_starts, pen_n)
+            out_bx = nested.bx
+            out_by = nested.by
+    PositionOffsetResult(bx: out_bx, by: out_by)
+
 # @allow(primitive_api): internal sibling-module layout pass over flat i32 box coordinate arrays
 pub fn bidi_override_inline_reorder(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, root: i32, bx: [i32], by: [i32], bw: [i32], wrap_starts: [[i32]]) -> PositionOffsetResult:
     val rst = styles[root]
     if not rst.direction_rtl or rst.display != "inline" or (rst.unicode_bidi != "bidi-override" and rst.unicode_bidi != "isolate-override"):
         return PositionOffsetResult(bx: bx, by: by)
-    var units: [i32] = []
-    var boxes: [i32] = []
+    var unit_count: i32 = 0
     var stack: [i32] = []
     var k = child_index.first_child[root]
     while k >= 0:  # cpu-lane-loop-ok: seeds the walk with ONE override box's children; bound is its child count
@@ -1178,74 +1232,21 @@ pub fn bidi_override_inline_reorder(nodes: [HNode], styles: [Style], child_index
                     line_y = by[n]
                 elif (by[n] - line_y) * 2 >= style_line_h(rst) or (line_y - by[n]) * 2 >= style_line_h(rst):
                     return PositionOffsetResult(bx: bx, by: by)
-                units.push(n)
-        elif nst.display == "inline" and nst.unicode_bidi == "normal" and nodes[n].tag != "bdi" and not attr_present(nodes[n].attrs_raw, "dir") and not grid_item_is_replaced(nodes[n]) and not form_control_tag(nodes[n].tag):
-            boxes.push(n)
+                unit_count = unit_count + 1
+        elif _bidi_override_plain_inline(nodes[n], nst):
             var kc = child_index.first_child[n]
             while kc >= 0:  # cpu-lane-loop-ok: pushes ONE plain inline box's children; bound is its child count
                 stack.push(kc)
                 kc = child_index.next_sibling[kc]
         else:
-            units.push(n)
-    if units.len() < 2:
+            unit_count = unit_count + 1
+    if unit_count < 2:
         return PositionOffsetResult(bx: bx, by: by)
-    # Every piece is mirrored with its OWN exact extent in milli-px, about
-    # the extent of all of them: a run from `bx * 1000 + pen_origin_milli`
-    # over `bw * 1000 + inline_item_width_err_milli` (its whole-px `bw` is a
-    # ceil), an isolating subtree over its margin box. The plain boxes
-    # between them are mirrored about the same extent over their margin
-    # boxes, so a padded `<b>` keeps its text inside its padding (Chrome 159:
-    # `<bdo dir=rtl>ab<b style="padding:0 10px">cd</b>ef</bdo>` paints `dc`
-    # 10 px inside the box on both sides).
+    # Mirror each level's direct children around their own outer extent so
+    # plain inline boxes keep their physical margin/border/padding sides while
+    # multi-piece content inside them still reverses within their content box.
     val pen_n = g_text_pen_origin_milli.len().to_i32()
-    var lefts: [i64] = []
-    var widths: [i64] = []
-    for u in units:
-        if nodes[u].tag == "#text":
-            val pen: i64 = if u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
-            val err = inline_item_width_err_milli(nodes, styles, child_index, u, bw, wrap_starts)
-            lefts.push((bx[u] as i64) * 1000 + pen)
-            widths.push((bw[u] as i64) * 1000 + (if err != INLINE_PEN_ERR_UNKNOWN: err else: 0))
-        else:
-            val ust = styles[u]
-            lefts.push(((bx[u] - ust.margin_l) as i64) * 1000)
-            widths.push(((bw[u] + ust.margin_l + ust.margin_r) as i64) * 1000)
-    var lo = lefts[0]
-    var hi = lefts[0] + widths[0]
-    var q = 0
-    while q < units.len():  # cpu-lane-loop-ok: bounds ONE override box's pieces; bound is its piece count
-        if lefts[q] < lo:
-            lo = lefts[q]
-        if lefts[q] + widths[q] > hi:
-            hi = lefts[q] + widths[q]
-        q = q + 1
-    for b in boxes:
-        val bst = styles[b]
-        val b_lo = ((bx[b] - bst.margin_l) as i64) * 1000
-        val b_hi = ((bx[b] + bw[b] + bst.margin_r) as i64) * 1000
-        if b_lo < lo:
-            lo = b_lo
-        if b_hi > hi:
-            hi = b_hi
-    var out_bx = bx
-    var out_by = by
-    q = 0
-    while q < units.len():  # cpu-lane-loop-ok: moves ONE override box's pieces; bound is its piece count
-        val u = units[q]
-        val dx_milli = lo + hi - widths[q] - 2 * lefts[q]
-        val dx_px = (if dx_milli >= 0: (dx_milli + 500) / 1000 else: -((500 - dx_milli) / 1000)) as i32
-        val moved = offset_layout_subtree(child_index, u, dx_px, 0, out_bx, out_by)
-        out_bx = moved.bx
-        out_by = moved.by
-        if nodes[u].tag == "#text":
-            val pen: i64 = if u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
-            text_pen_origin_record(nodes.len() as i32, u, (pen + dx_milli - (dx_px as i64) * 1000) as i32)
-        q = q + 1
-    for b in boxes:
-        val bst = styles[b]
-        val new_left_milli = lo + hi - ((bx[b] + bw[b] + bst.margin_r) as i64) * 1000
-        out_bx[b] = (if new_left_milli >= 0: (new_left_milli + 500) / 1000 else: -((500 - new_left_milli) / 1000)) as i32 + bst.margin_l
-    PositionOffsetResult(bx: out_bx, by: out_by)
+    _bidi_override_reorder_container(nodes, styles, child_index, root, bx, by, bw, wrap_starts, pen_n)
 
 
 # @allow(primitive_api): internal sibling-module layout pass over flat i32 box coordinate arrays

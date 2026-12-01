@@ -1,12 +1,13 @@
 # Parent-owned per-child journal: one manifest and one durable file per index.
 use std.test_runner.test_runner_types.{TestFileResult, TestOptions, TEST_OUTPUT_CAPTURE_BYTES, execution_mode_to_string, test_file_result_outcome_class}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write_bytes_durable, file_read_under_root_bytes, file_exists}
+use std.nogc_sync_mut.io.external_file.{external_file_read_bytes_at}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.common.text_bytes.{text_to_utf8_bytes}
 use std.io_runtime.{getpid}
-use std.nogc_sync_mut.fs.host_path.{host_path_canonical}
+use std.nogc_sync_mut.fs.host_path.{host_path_canonical, host_path_canonical_for}
 
 pub struct CollectedCapturePaths:
     policy: text
@@ -125,18 +126,37 @@ fn collected_result_receipt(result: TestFileResult, index: i64, token: i64, obse
     lines.push("}")
     lines.join("\n") + "\n"
 
-fn retain_collected_capture(source: text, directory: text, relative: text) -> Result<text, text>:
-    if source == "" or not file_exists(source): return Ok("")
-    # One bounded extra read is necessary to escrow exact raw failure bytes.
-    # Keep these copies outside the runtime's disposable capture namespace.
-    val path = host_path_canonical(source)
+fn _capture_parent_and_leaf_for(source: text, windows: bool) -> (text, text):
+    val path = if windows: host_path_canonical_for(source, "windows") else: host_path_canonical(source)
     val segments = path.split("/")
     val leaf = segments[segments.len() - 1]
     var parent = "."
     if segments.len() > 1:
         parent = segments[0:segments.len() - 1].join("/")
-        if parent == "": parent = "/"
-    val data = file_read_under_root_bytes(parent, leaf, TEST_OUTPUT_CAPTURE_BYTES + 4096)?
+        if parent == "":
+            parent = "/"
+        elif windows and parent.len() == 2 and parent[1:2] == ":":
+            parent = parent + "/"
+    (parent, leaf)
+
+fn retain_collected_capture(source: text, directory: text, relative: text) -> Result<text, text>:
+    if source == "" or not file_exists(source): return Ok("")
+    # One bounded extra read is necessary to escrow exact raw failure bytes.
+    # Keep these copies outside the runtime's disposable capture namespace.
+    val (parent, leaf) = _capture_parent_and_leaf_for(source, host_path_canonical("\\") == "/")
+    val capture_limit = TEST_OUTPUT_CAPTURE_BYTES + 4096
+    val data = match file_read_under_root_bytes(parent, leaf, capture_limit):
+        case Ok(bytes): bytes
+        case Err(reason):
+            if reason == "under-root-failed: larger than the read bound":
+                # file_read_under_root_bytes already verified no-follow/regular-file
+                # ownership before checking the size bound; retain a bounded prefix
+                # instead of aborting the parallel test runner.
+                match external_file_read_bytes_at(source, 0, capture_limit):
+                    case Ok(prefix): prefix
+                    case Err(_): return Err("cannot retain oversized child capture")
+            else:
+                return Err(reason)
     if not file_atomic_write_bytes_durable(directory + "/" + relative, data):
         return Err("cannot durably retain bounded child capture")
     Ok(relative)

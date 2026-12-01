@@ -69,7 +69,7 @@ Filed: `doc/08_tracking/bug/vulkan_readback_host_mirror_copy_dominates_4k_2026-1
 
 - Under the JIT, Vulkan 2D already beats software for 512x512 .. 1280x720
   frames (with readback every frame), and GUI windows on every GPU lane
-  (#13176: vulkan ~5x, cuda_vulkan 3.7x, cuda 2.6x).
+  (#13176: vulkan 3.60x, cuda_vulkan 3.76x, cuda 2.64x).
 - Above 1080p every lane is bound by the host-side copy of the readback, not by
   the GPU. Removing that copy (or not reading back at all when the frame is
   presented on the device) is the next perf item, ahead of any GPU kernel work.

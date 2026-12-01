@@ -149,20 +149,30 @@ static void check_pipe(void) {
     close(fds[0]);
 }
 
+static void* wide_writer(void* arg) {
+    int fd = *(int*)arg;
+    enum { WIDE = 9000 };
+    char* data = (char*)malloc(WIDE);
+    if (!data) { perror("malloc"); exit(2); }
+    memset(data, 'z', WIDE);
+    send_all(fd, data, WIDE);
+    free(data);
+    close(fd);
+    return NULL;
+}
+
 static void check_drain(void) {
     int pair[2]; stream_pair(pair);
     send_all(pair[1], "abc\ndef\n", 8);
     CHECK(rt_io_tcp_drain_line(pair[0]) == 4, "drain consumes one line");
     CHECK(line_is(rt_io_tcp_read_line(pair[0]), "def\n"), "the line after a drained line");
     enum { WIDE = 9000 };
-    char* data = (char*)malloc(WIDE);
-    memset(data, 'z', WIDE);
-    send_all(pair[1], data, WIDE);
-    free(data);
-    close(pair[1]);
+    pthread_t writer;
+    if (pthread_create(&writer, NULL, wide_writer, &pair[1]) != 0) { perror("pthread_create"); exit(2); }
     CHECK(rt_io_tcp_drain_line(pair[0]) == 8192, "drain caps at 8192 bytes");
     CHECK(rt_io_tcp_drain_line(pair[0]) == WIDE - 8192, "drain of the remainder");
     CHECK(rt_io_tcp_drain_line(pair[0]) == -1, "drain reports -1 at end of stream");
+    pthread_join(writer, NULL);
     close(pair[0]);
 }
 
