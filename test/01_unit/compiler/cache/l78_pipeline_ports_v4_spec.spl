@@ -234,29 +234,41 @@ fn request_for(packet: ThreePayloadDurablePublicationPacketV1,
         limits: limits(),
     )
 
+struct FakePipelineHarness:
+    ports: L78PipelinePortsV4
+    scope: L78FakeScopePortV4
+    affected: L78FakeAffectedDomainPortV4
+    namespace_port: L78FakeNamespacePortV4
+    publication: L78FakePublicationPortV4
+
 fn fake_ports(
     attempt: L78AttemptKeyV4,
     scope_case: text,
     affected_case: text,
     namespace_case: text,
     publication_case: text,
-) -> L78PipelinePortsV4<L78FakeScopePortV4, L78FakeAffectedDomainPortV4, L78FakeNamespacePortV4, L78FakePublicationPortV4>:
-    l78_fake_pipeline_ports_v4(
-        l78_fake_scope_port_v4(scope_case, 101, attempt, limits()),
-        l78_fake_affected_domain_port_v4(
-            affected_case, 202, attempt, limits(), affected_seed()),
-        l78_fake_namespace_port_v4(
-            namespace_case, 303, attempt, limits(), namespace_seed_for(attempt)),
-        l78_fake_publication_port_v4(
-            publication_case, 404, attempt, limits(),
-            publication_seed(attempt, L78PublicationPhaseV4.Committed)),
+) -> FakePipelineHarness:
+    val scope = l78_fake_scope_port_v4(scope_case, 101, attempt, limits())
+    val affected = l78_fake_affected_domain_port_v4(
+        affected_case, 202, attempt, limits(), affected_seed())
+    val namespace_port = l78_fake_namespace_port_v4(
+        namespace_case, 303, attempt, limits(), namespace_seed_for(attempt))
+    val publication = l78_fake_publication_port_v4(
+        publication_case, 404, attempt, limits(),
+        publication_seed(attempt, L78PublicationPhaseV4.Committed))
+    FakePipelineHarness(
+        ports: l78_fake_pipeline_ports_v4(scope, affected, namespace_port, publication),
+        scope: scope,
+        affected: affected,
+        namespace_port: namespace_port,
+        publication: publication,
     )
 
-fn event_count(ports: L78PipelinePortsV4<L78FakeScopePortV4, L78FakeAffectedDomainPortV4, L78FakeNamespacePortV4, L78FakePublicationPortV4>) -> i64:
+fn event_count(ports: FakePipelineHarness) -> i64:
     ports.scope.events.len() + ports.affected.events.len() +
         ports.namespace_port.events.len() + ports.publication.events.len()
 
-fn successful_trace(ports: L78PipelinePortsV4<L78FakeScopePortV4, L78FakeAffectedDomainPortV4, L78FakeNamespacePortV4, L78FakePublicationPortV4>) -> [text]:
+fn successful_trace(ports: FakePipelineHarness) -> [text]:
     [
         ports.scope.events[0],
         ports.scope.events[1],
@@ -275,7 +287,7 @@ fn expect_released(active: [i64], revoked: [i64]) -> ():
     for slot in active:
         expect(revoked.contains(slot)).to_equal(true)
 
-fn expect_safe_cleanup(ports: L78PipelinePortsV4<L78FakeScopePortV4, L78FakeAffectedDomainPortV4, L78FakeNamespacePortV4, L78FakePublicationPortV4>) -> ():
+fn expect_safe_cleanup(ports: FakePipelineHarness) -> ():
     expect_released(ports.scope.active_slots, ports.scope.revoked_slots)
     expect_released(ports.affected.active_slots, ports.affected.revoked_slots)
     expect_released(ports.namespace_port.active_slots,
@@ -286,9 +298,10 @@ describe "L7/L8 V4 pipeline ports":
         step("Run scope affected namespace publication and safe release in order")
         val packet = durable_packet("committed", 7)
         val attempt = attempt_for(packet, "committed")
+        val harness = fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
+            "publish_committed")
         val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
-                "publish_committed"),
+            harness.ports,
             request_for(packet, attempt),
         )
         val observation = run.outcome.unwrap()
@@ -297,14 +310,14 @@ describe "L7/L8 V4 pipeline ports":
         expect(observation.publication.unwrap().phase).to_equal(
             L78PublicationPhaseV4.Committed)
         expect(observation.retained_tokens.len()).to_equal(0)
-        l78_expect_pipeline_trace_v4(observation, successful_trace(run.owner), [
+        l78_expect_pipeline_trace_v4(observation, successful_trace(harness), [
             "scope.acquire", "scope.validate",
             "affected.plan", "affected.validate",
             "namespace.begin", "namespace.roots", "namespace.closure",
             "publication.commit", "namespace.finish", "affected.close",
             "scope.close",
         ])
-        expect_safe_cleanup(run.owner)
+        expect_safe_cleanup(harness)
 
     it "rejects an invalid request before stage one touches any port":
         step("Validate request and attempt identity before scope acquisition")
@@ -312,83 +325,87 @@ describe "L7/L8 V4 pipeline ports":
         val attempt = attempt_for(packet, "invalid")
         var request = request_for(packet, attempt)
         request.attempt.operation_digest = "not-a-digest"
-        val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
-                "publish_committed"), request)
+        val harness = fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
+            "publish_committed")
+        val run = l78_plan_publish_with_ports_v4(harness.ports, request)
         expect(run.outcome).to_equal(Err(L78BoundaryErrorV4.InvalidRequest))
-        expect(event_count(run.owner)).to_equal(0)
-        expect_safe_cleanup(run.owner)
+        expect(event_count(harness)).to_equal(0)
+        expect_safe_cleanup(harness)
 
     it "returns the updated owner after an early scope refusal":
         step("Stop at scope acquire and retain its refusal event")
         val packet = durable_packet("scope-refusal", 9)
         val attempt = attempt_for(packet, "scope-refusal")
+        val harness = fake_ports(attempt, "scope_unavailable", "rr_ok", "namespace_ok",
+            "publish_committed")
         val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_unavailable", "rr_ok", "namespace_ok",
-                "publish_committed"), request_for(packet, attempt))
+            harness.ports, request_for(packet, attempt))
         expect(run.outcome).to_equal(Err(L78BoundaryErrorV4.Unavailable))
-        expect(run.owner.scope.events).to_equal(["scope.acquire"])
-        expect(event_count(run.owner)).to_equal(1)
-        expect_safe_cleanup(run.owner)
+        expect(harness.scope.events).to_equal(["scope.acquire"])
+        expect(event_count(harness)).to_equal(1)
+        expect_safe_cleanup(harness)
 
     it "closes the scope when affected-domain planning fails":
         step("Release stage one after a stage two refusal")
         val packet = durable_packet("rr-refusal", 10)
         val attempt = attempt_for(packet, "rr-refusal")
+        val harness = fake_ports(attempt, "scope_ok", "rr_missing_absence",
+            "namespace_ok", "publish_committed")
         val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_ok", "rr_missing_absence",
-                "namespace_ok", "publish_committed"),
-            request_for(packet, attempt))
+            harness.ports, request_for(packet, attempt))
         expect(run.outcome).to_equal(Err(L78BoundaryErrorV4.Incomplete))
-        expect(run.owner.scope.events).to_equal(
+        expect(harness.scope.events).to_equal(
             ["scope.acquire", "scope.validate", "scope.close"])
-        expect(run.owner.affected.events).to_equal(["affected.plan"])
-        expect(run.owner.namespace_port.events.len()).to_equal(0)
-        expect(run.owner.publication.events.len()).to_equal(0)
-        expect_safe_cleanup(run.owner)
+        expect(harness.affected.events).to_equal(["affected.plan"])
+        expect(harness.namespace_port.events.len()).to_equal(0)
+        expect(harness.publication.events.len()).to_equal(0)
+        expect_safe_cleanup(harness)
 
     it "closes affected and scope owners when namespace begin refuses":
         step("Clean earlier stages after a stage three refusal")
         val packet = durable_packet("namespace-refusal", 11)
         val attempt = attempt_for(packet, "namespace-refusal")
+        val harness = fake_ports(attempt, "scope_ok", "rr_ok", "namespace_unavailable",
+            "publish_committed")
         val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_ok", "rr_ok", "namespace_unavailable",
-                "publish_committed"), request_for(packet, attempt))
+            harness.ports, request_for(packet, attempt))
         expect(run.outcome).to_equal(Err(L78BoundaryErrorV4.Unavailable))
-        expect(run.owner.affected.events).to_equal(
+        expect(harness.affected.events).to_equal(
             ["affected.plan", "affected.validate", "affected.close"])
-        expect(run.owner.namespace_port.events).to_equal(["namespace.begin"])
-        expect(run.owner.scope.events).to_equal(
+        expect(harness.namespace_port.events).to_equal(["namespace.begin"])
+        expect(harness.scope.events).to_equal(
             ["scope.acquire", "scope.validate", "scope.close"])
-        expect(run.owner.publication.events.len()).to_equal(0)
-        expect_safe_cleanup(run.owner)
+        expect(harness.publication.events.len()).to_equal(0)
+        expect_safe_cleanup(harness)
 
     it "aborts and releases all owners after a precommit conflict":
         step("Treat conflict as an unmutated refusal and perform safe cleanup")
         val packet = durable_packet("conflict", 12)
         val attempt = attempt_for(packet, "conflict")
+        val harness = fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
+            "publish_conflict")
         val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
-                "publish_conflict"), request_for(packet, attempt))
+            harness.ports, request_for(packet, attempt))
         expect(run.outcome).to_equal(Err(L78BoundaryErrorV4.Conflict))
-        expect(run.owner.publication.events).to_equal(["publication.commit"])
-        expect(run.owner.namespace_port.events).to_equal([
+        expect(harness.publication.events).to_equal(["publication.commit"])
+        expect(harness.namespace_port.events).to_equal([
             "namespace.begin", "namespace.roots", "namespace.closure",
             "namespace.abort",
         ])
-        expect(run.owner.affected.events).to_equal(
+        expect(harness.affected.events).to_equal(
             ["affected.plan", "affected.validate", "affected.close"])
-        expect(run.owner.scope.events).to_equal(
+        expect(harness.scope.events).to_equal(
             ["scope.acquire", "scope.validate", "scope.close"])
-        expect_safe_cleanup(run.owner)
+        expect_safe_cleanup(harness)
 
     it "retains scope affected namespace and closure tokens on Unknown":
         step("Keep every outstanding owner after postmutation outcome becomes Unknown")
         val packet = durable_packet("unknown", 13)
         val attempt = attempt_for(packet, "unknown")
+        val harness = fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
+            "publish_unknown")
         val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
-                "publish_unknown"), request_for(packet, attempt))
+            harness.ports, request_for(packet, attempt))
         val observation = run.outcome.unwrap()
         expect(observation.last_completed_stage).to_equal(4)
         # The publish_unknown fake refuses BOTH commit and the exact resolve
@@ -398,51 +415,53 @@ describe "L7/L8 V4 pipeline ports":
         # assert the expected old head, so it reports none and retains all four.
         expect(observation.publication).to_equal(nil)
         expect(observation.retained_tokens.len()).to_equal(4)
-        expect(run.owner.publication.events).to_equal(
+        expect(harness.publication.events).to_equal(
             ["publication.commit", "publication.resolve"])
-        expect(run.owner.scope.active_slots.len()).to_equal(1)
-        expect(run.owner.affected.active_slots.len()).to_equal(1)
-        expect(run.owner.namespace_port.active_slots.len()).to_equal(2)
-        expect(run.owner.namespace_port.events.contains(
+        expect(harness.scope.active_slots.len()).to_equal(1)
+        expect(harness.affected.active_slots.len()).to_equal(1)
+        expect(harness.namespace_port.active_slots.len()).to_equal(2)
+        expect(harness.namespace_port.events.contains(
             "namespace.finish")).to_equal(false)
-        expect(run.owner.namespace_port.events.contains(
+        expect(harness.namespace_port.events.contains(
             "namespace.abort")).to_equal(false)
-        expect(run.owner.scope.events.contains("scope.close")).to_equal(false)
-        expect(run.owner.affected.events.contains("affected.close")).to_equal(false)
+        expect(harness.scope.events.contains("scope.close")).to_equal(false)
+        expect(harness.affected.events.contains("affected.close")).to_equal(false)
 
     it "resolves an Unknown commit exactly once before safe cleanup":
         step("Resolve the same operation as committed without replaying publication")
         val packet = durable_packet("resolved", 14)
         val attempt = attempt_for(packet, "resolved")
+        val harness = fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
+            "publish_unknown_then_committed")
         val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_ok", "rr_ok", "namespace_ok",
-                "publish_unknown_then_committed"), request_for(packet, attempt))
+            harness.ports, request_for(packet, attempt))
         val observation = run.outcome.unwrap()
         expect(observation.last_completed_stage).to_equal(5)
         expect(observation.publication.unwrap().phase).to_equal(
             L78PublicationPhaseV4.Committed)
         expect(observation.retained_tokens.len()).to_equal(0)
-        expect(run.owner.publication.events).to_equal(
+        expect(harness.publication.events).to_equal(
             ["publication.commit", "publication.resolve"])
-        expect_safe_cleanup(run.owner)
+        expect_safe_cleanup(harness)
 
     it "retains all outstanding owners when committed cleanup is Unknown":
         step("Keep committed authority while namespace finish remains unresolved")
         val packet = durable_packet("finish-unknown", 15)
         val attempt = attempt_for(packet, "finish-unknown")
+        val harness = fake_ports(attempt, "scope_ok", "rr_ok", "namespace_unknown_finish",
+            "publish_committed")
         val run = l78_plan_publish_with_ports_v4(
-            fake_ports(attempt, "scope_ok", "rr_ok", "namespace_unknown_finish",
-                "publish_committed"), request_for(packet, attempt))
+            harness.ports, request_for(packet, attempt))
         val observation = run.outcome.unwrap()
         expect(observation.last_completed_stage).to_equal(4)
         expect(observation.publication.unwrap().phase).to_equal(
             L78PublicationPhaseV4.Committed)
         expect(observation.retained_tokens.len()).to_equal(4)
-        expect(run.owner.namespace_port.events).to_equal([
+        expect(harness.namespace_port.events).to_equal([
             "namespace.begin", "namespace.roots", "namespace.closure",
             "namespace.finish",
         ])
-        expect(run.owner.scope.events.contains("scope.close")).to_equal(false)
+        expect(harness.scope.events.contains("scope.close")).to_equal(false)
         expect(run.owner.affected.events.contains("affected.close")).to_equal(false)
 
     it "does not expose fake-port injection through the production entry":
