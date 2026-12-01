@@ -15,7 +15,7 @@ Interim seed `f43f68c218e`, bare `JsInterpreter` (the `run_js` harness in `test/
 
 Writes alias too: `fn.x = 1` stores `x` on the object that shares the function's id.
 
-## Current mitigation
+## Mitigation before the fix (superseded)
 
 `'k' in fn` answers only the properties every function has (`length`, `name`, `call`, `apply`, `bind`, and `prototype` for non-arrows). It does not consult the store. As a result, `fn.x = 1; 'x' in fn` is `false` (node: `true`) until functions get their own property key space.
 
@@ -27,7 +27,7 @@ Give each function its own property-store id: allocate an object when the functi
 
 Each function now owns a separate property object, allocated on its first
 property write and recorded in `JsInterpreter.fn_prop_fns` / `fn_prop_ids`
-(GC-rooted in `collect_garbage`). `_js_prop_id` / `_js_prop_id_w`
+(GC-rooted in `collect_garbage`, together with `class_proto_ids`, which were not rooted before). `_js_prop_id` / `_js_prop_id_w`
 (`interpreter_eval_member.spl`) map a value to its store id; they replace
 `_get_obj_id` at member read/write, computed read, member-call receiver,
 `Object.keys/values/entries/assign/freeze/isFrozen`, and `in`. `'k' in fn`
@@ -35,6 +35,6 @@ again consults the function's own properties, so `fn.x = 1; 'x' in fn` is
 `true` (node: `true`). Spec: `js_parser_depth_spec.spl`, "keeps function
 properties apart from object properties".
 
-Remaining `_get_obj_id(Function)` callers (array callbacks, async, wasm, typed
-arrays) still map a function to its raw id; none of them read or write
-script-visible function properties.
+Not yet routed: other `_get_obj_id(Function)` callers (array callbacks, async, wasm, typed
+arrays) still map a function to its raw id. They were not audited one by one;
+`delete fn.x` and `for (k in fn)` were not checked against node.
