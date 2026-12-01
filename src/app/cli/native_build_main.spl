@@ -106,7 +106,8 @@ use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newes
 use compiler.driver.compile_failure_policy.{compile_fail_fast_requested}
 use compiler.driver.driver_hir_worker_surface_v1.{parse_shard_skeleton_env_v1}
 use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace,
-    build_trace_list, build_trace_detail}
+    build_trace_list, build_trace_detail,
+    native_build_coordinator_span_start_v1, native_build_coordinator_span_end_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_imports_enabled_v1, tldr_closure_walk_check_v1}
 use app.cli.native_build_hir_warmup_outcome.{mir_shard_pool_parallel_v1, native_build_mir_fork_root_plan_v1}
 use app.cli.native_build_streaming_request_owner.{native_build_streaming_surfaces}
@@ -2710,17 +2711,6 @@ pub fn native_build_cache_scope_retention_at_start_v1(args: [text], lease: Nativ
     if removed > 0:
         print "[native-cache] build-start retention removed {removed} idle scope dir(s) under {cache_dir}"
 
-# Use absolute monotonic timestamps so the runner can merge coordinator
-# and worker intervals without depending on their separate log origins.
-fn native_build_coordinator_span_start_v1() -> i64:
-    if build_trace_enabled(): time_now_monotonic_ms() else: -1
-
-fn native_build_coordinator_span_end_v1(phase: text, start_ms: i64):
-    if start_ms >= 0:
-        val end_ms = time_now_monotonic_ms()
-        val pid = getpid()
-        log_build_trace("coordinator:span phase={phase} pid={pid} start_ms={start_ms} end_ms={end_ms}")
-
 # A HIR/MIR ledger shard child that fails leaves an exit receipt beside its
 # ledger (Windows async spawn carries no child stderr; see
 # BUG-WIN-HIR-WORKER-DIAGNOSTICS-20261010).
@@ -2952,6 +2942,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
             return 0
         print "[native-build-warm] final artifact restore refused; running normal worker"
+    val closure_admission_start_ms = native_build_coordinator_span_start_v1()
     val old_warm_candidate = native_build_env_saved_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV)
     # Never leak a caller's stale candidate into warm-up children. The real
     # worker receives only this invocation's pid-private path below.
@@ -2984,6 +2975,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
                 native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
                 native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
                 return 1
+    native_build_coordinator_span_end_v1("closure_admission", closure_admission_start_ms)
+    val shard_preparation_start_ms = native_build_coordinator_span_start_v1()
     # Bound every shard phase by the coordinator-published parse closure so
     # each shard process reuses the preloaded closure without re-walking
     # load_sources before claiming a unit; a tiny closure still runs faster
@@ -3116,6 +3109,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             val mir_blocked_note = if mir_blocked_why == "": "" else: " (first blocked: " + mir_blocked_why + ")"
             eprint "error: MIR shard aggregate failure{mir_blocked_note}; link and artifact publication blocked"
             return 1
+    native_build_coordinator_span_end_v1("shard_preparation", shard_preparation_start_ms)
+    val worker_launch_prepare_start_ms = native_build_coordinator_span_start_v1()
     # Publish the candidate path only for the real worker. Parse-shard_main
     # computes its closure before setting SIMPLE_PARSE_SHARD, so inheriting this
     # env into warm-up children would let a partial child author the candidate.
@@ -3146,6 +3141,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     var ice_relaunched = false
     var code: i64 = 0
     var output_ok = false
+    native_build_coordinator_span_end_v1("worker_launch_prepare", worker_launch_prepare_start_ms)
     while true:
         val (attempt_stdout, attempt_stderr, attempt_code) = process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)
         val (relaunch_stdout, relaunch_stderr, relaunch_code) = native_build_relaunch_past_ice_crashes(
