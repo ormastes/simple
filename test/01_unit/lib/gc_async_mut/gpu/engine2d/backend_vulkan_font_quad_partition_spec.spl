@@ -243,6 +243,29 @@ describe "The near-linear partition matches the all-pairs reference exactly":
             i = i + 1
         expect(chained > 100).to_equal(true)
 
+    it "matches buckets and chain ids with page-spanning quads among glyphs":
+        # Quads over 16 grid cells are tested directly, not filed; glyphs test
+        # them from the `big` list. Mixed big/small pairs, both orders.
+        var qs: [FontRenderQuad] = [quad(-5i32, -5i32, 900i32, 40i32)]
+        for q in text_fixture(600):
+            qs.push(q)
+            if qs.len().to_i64() == 300:
+                qs.push(quad(0i32, 0i32, 600i32, 600i32))
+        qs.push(quad(10i32, 100i32, 880i32, 300i32))
+        expect(same_ids(vulkan_font_partition_quads(qs), oracle_partition(qs))).to_equal(true)
+        expect(same_ids(vulkan_font_chain_ids(qs), oracle_chain_ids(qs))).to_equal(true)
+        # Non-vacuity: glyphs after the first big quad join its chain, and the
+        # later big quads each overlap earlier glyphs.
+        val ids = oracle_chain_ids(qs)
+        var joined: i64 = 0
+        var i: i64 = 1
+        while i < ids.len().to_i64():
+            if ids[i] == 0: joined = joined + 1
+            i = i + 1
+        expect(joined > 10).to_equal(true)
+        val buckets = oracle_partition(qs)
+        expect(buckets[300] > 0 and buckets[qs.len().to_i64() - 1] > 0).to_equal(true)
+
     it "partitions and chains a 2000-quad page in near-linear time":
         # The perf pin. The all-pairs scan was ~2M rect tests here (~475 ms per
         # 4 frames on html.html at only ~500 quads per frame); the grid tests
@@ -255,3 +278,30 @@ describe "The near-linear partition matches the all-pairs reference exactly":
         print "partition+chain 2000 quads: {spent_ms} ms"
         expect(buckets.len().to_i64() + ids.len().to_i64()).to_equal(4000)
         expect(spent_ms < 2000).to_equal(true)
+
+    it "partitions and chains 500 stacked large quads no slower than all-pairs":
+        # The worst case of a fixed glyph-sized grid: quads large next to the
+        # page each land in ~100 cells, so every quad re-walked ~100 crowded
+        # lists -- many times the n^2/2 rect tests of the all-pairs scan (18 s
+        # here). A quad spanning more than 16 cells is now tested against the
+        # earlier quads directly, so nothing walks more than 16 cells.
+        var qs: [FontRenderQuad] = []
+        var i: i64 = 0
+        while i < 500:
+            qs.push(quad((i * 2).to_i32(), (i * 2).to_i32(), 600i32, 600i32))
+            i = i + 1
+        val t0 = time_now_unix_micros()
+        val buckets = vulkan_font_partition_quads(qs)
+        val ids = vulkan_font_chain_ids(qs)
+        val spent_ms = (time_now_unix_micros() - t0) / 1000
+        val t1 = time_now_unix_micros()
+        val oracle_buckets = oracle_partition(qs)
+        val oracle_ids = oracle_chain_ids(qs)
+        val oracle_ms = (time_now_unix_micros() - t1) / 1000
+        print "partition+chain 500 stacked large quads: {spent_ms} ms (all-pairs oracle {oracle_ms} ms)"
+        expect(same_ids(buckets, oracle_buckets)).to_equal(true)
+        expect(same_ids(ids, oracle_ids)).to_equal(true)
+        expect(vulkan_font_partition_bucket_count(buckets) > 100).to_equal(true)
+        # Relative to the all-pairs scan timed here; the cell walk was ~10x it
+        # (15,375 vs 1,596 ms).
+        expect(spent_ms < 2 * oracle_ms + 500).to_equal(true)

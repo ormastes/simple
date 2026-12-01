@@ -410,6 +410,11 @@ fn _vulkan_font_earlier_overlaps(quads: [FontRenderQuad]) -> [i64]:
     lies in both inclusive extents, zero-size and negative-size rects included
     -- and the intersection test itself is the unchanged exact one, so the
     neighbour SET is exactly what the all-pairs scan found.
+
+    A quad touching more than 16 cells is never filed: it tests every earlier
+    quad directly, and every later quad tests it from the `big` list. No quad
+    walks more than 16 cells: quads large next to the page (500 stacked
+    600 px quads) each walked ~100 crowded cells, ~10x the all-pairs scan.
     """
     val n = quads.len().to_i64()
     var out: [i64] = []
@@ -451,6 +456,8 @@ fn _vulkan_font_earlier_overlaps(quads: [FontRenderQuad]) -> [i64]:
     var entry_next: [i64] = []
     # seen[j] == i + 1 once quad j has been tested against quad i.
     var seen: [i64] = [0; n]
+    # Earlier quads spanning more than 16 cells, never filed in the grid.
+    var big: [i64] = []
     i = 0
     while i < n:
         val al = ql[i]
@@ -463,6 +470,19 @@ fn _vulkan_font_earlier_overlaps(quads: [FontRenderQuad]) -> [i64]:
         val r1 = ((if at < ab: ab else: at) - min_y) / cell
         val count_at = out.len().to_i64()
         out.push(0)
+        if (c1 - c0 + 1) * (r1 - r0 + 1) > 16:
+            var j: i64 = 0
+            while j < i:
+                if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                    out.push(j)
+                j = j + 1
+            big.push(i)
+            out[count_at] = out.len().to_i64() - count_at - 1
+            i = i + 1
+            continue
+        for j in big:
+            if al < qr[j] and ql[j] < ar and at < qb[j] and qt[j] < ab:
+                out.push(j)
         var r = r0
         while r <= r1:
             var c = c0
@@ -509,9 +529,10 @@ fn vulkan_font_partition_quads(quads: [FontRenderQuad]) -> [i64]:
     is the common case: measured on `css-layout.html`, 900x760 has 19
     overlapping pairs across 496 quads and 300x253 has none.
     """
-    val n = quads.len().to_i64()
+    _vulkan_font_partition_from_overlaps(quads.len().to_i64(), _vulkan_font_earlier_overlaps(quads))
+
+fn _vulkan_font_partition_from_overlaps(n: i64, overlaps: [i64]) -> [i64]:
     var buckets: [i64] = [0; n]
-    val overlaps = _vulkan_font_earlier_overlaps(quads)
     var at: i64 = 0
     var i: i64 = 0
     while i < n:
@@ -537,16 +558,17 @@ fn vulkan_font_chain_ids(quads: [FontRenderQuad]) -> [i64]:
     glyphs of a word form one chain, and `vulkan_font_partition_quads` would
     cost one dispatch per glyph of the longest word.
     """
+    _vulkan_font_chain_ids_from_overlaps(quads.len().to_i64(), _vulkan_font_earlier_overlaps(quads))
+
+fn _vulkan_font_chain_ids_from_overlaps(n: i64, overlaps: [i64]) -> [i64]:
     # Union-find over the overlap edges, always linking the larger root under
     # the smaller, so `ids[x] <= x` holds throughout and every root is its
     # chain's lowest index -- the label the old relabel-on-merge loop produced.
-    val n = quads.len().to_i64()
     var ids: [i64] = [0; n]
     var i: i64 = 0
     while i < n:
         ids[i] = i
         i = i + 1
-    val overlaps = _vulkan_font_earlier_overlaps(quads)
     var at: i64 = 0
     i = 0
     while i < n:
@@ -1571,7 +1593,9 @@ impl VulkanBackend:
             batch
         else:
             _vulkan_font_batch_with_quads(batch, drawn_quads, batch.dirty_rects)
-        val buckets = vulkan_font_partition_quads(drawn.quads)
+        # One overlap list serves both the partition and, below, the chain ids.
+        val drawn_overlaps = _vulkan_font_earlier_overlaps(drawn.quads)
+        val buckets = _vulkan_font_partition_from_overlaps(drawn.quads.len().to_i64(), drawn_overlaps)
         val bucket_count = vulkan_font_partition_bucket_count(buckets)
         # An overlapping batch that will carry the LCD trailer stays ONE
         # dispatch: the pinned kernel blends each chain of overlapping quads in
@@ -1584,7 +1608,7 @@ impl VulkanBackend:
             chained = lcd_colors > 0 and lcd_colors <= VULKAN_FONT_LCD_MAX_COLORS
         var chain_quads: [FontRenderQuad] = []
         if chained:
-            val ids = vulkan_font_chain_ids(drawn.quads)
+            val ids = _vulkan_font_chain_ids_from_overlaps(drawn.quads.len().to_i64(), drawn_overlaps)
             for source in vulkan_font_chain_order(ids):
                 chain_quads.push(drawn.quads[source])
             self.font_lcd_chain_lens = vulkan_font_chain_lens(ids)
