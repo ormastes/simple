@@ -117,6 +117,16 @@ pub fn raise_held() -> bool {
     HOLD.try_with(|h| h.get() != 0).unwrap_or(false)
 }
 
+/// The `hold_raise` count on this thread, for `restore_hold` after a
+/// non-local exit skipped the `HoldRaise` drops below it.
+pub fn hold_depth() -> u32 {
+    HOLD.try_with(|h| h.get()).unwrap_or(0)
+}
+
+pub fn restore_hold(depth: u32) {
+    let _ = HOLD.try_with(|h| h.set(depth));
+}
+
 pub struct HoldRaise(());
 
 impl Drop for HoldRaise {

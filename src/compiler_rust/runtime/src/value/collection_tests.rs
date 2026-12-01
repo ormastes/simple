@@ -4237,3 +4237,20 @@ fn test_typed_words_writers_trap_on_byte_packed_arrays() {
         );
     }
 }
+
+#[test]
+fn test_array_sorted_survives_orders_that_are_not_total() {
+    // NaN and values of different kinds compare equal (C parity), which is
+    // not a total order: `slice::sort_by` panicked on these.
+    let text = text_value("s");
+    let nan = RuntimeValue::from_float(f64::NAN);
+    for odd in [text, RuntimeValue::from_bool(true), nan] {
+        let input = rt_array_new(64);
+        for i in 0..64i64 {
+            let value = if i % 3 == 0 { odd } else if odd.is_float() { RuntimeValue::from_float((64 - i) as f64) } else { RuntimeValue::from_int(64 - i) };
+            assert!(rt_array_push(input, value));
+        }
+        let output = rt_array_sorted(input);
+        assert_eq!(rt_array_len(output), 64);
+    }
+}

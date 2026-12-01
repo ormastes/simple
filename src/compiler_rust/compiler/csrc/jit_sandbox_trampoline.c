@@ -77,6 +77,12 @@ __attribute__((noinline)) int64_t spl_jit_sandbox_enter(void *function, int64_t 
     return result;
 }
 
+/* Non-zero while a spl_jit_sandbox_enter frame is live on this thread, so
+ * spl_jit_sandbox_raise has somewhere to go. */
+int64_t spl_jit_sandbox_active(void) {
+    return spl_sandbox_top != 0;
+}
+
 /* Unwind to the innermost spl_jit_sandbox_enter with a non-zero code. With no
  * active entry there is nowhere safe to go. */
 _Noreturn void spl_jit_sandbox_raise(int64_t code) {
@@ -138,6 +144,41 @@ static void spl_sandbox_fault(int sig, siginfo_t *info, void *context) {
     signal(sig, SIG_DFL);
 }
 
+
+/*
+ * Panic exit. A Rust panic in a runtime function cannot unwind through its
+ * `extern "C"` edge: Rust calls abort() there. The sandbox's panic hook
+ * (codegen/jit_sandbox.rs) marks the thread and returns, so std finishes its
+ * panic bookkeeping and releases its hook lock; the SIGABRT that follows
+ * leaves the innermost sandbox entry with status 6. An abort with no panic
+ * pending gets the previous handler, unchanged.
+ */
+static _Thread_local int spl_sandbox_panic_pending;
+static struct sigaction spl_sandbox_previous_abrt;
+
+void spl_jit_sandbox_set_panic_pending(int64_t pending) {
+    spl_sandbox_panic_pending = pending != 0;
+}
+
+static void spl_sandbox_abort(int sig, siginfo_t *info, void *context) {
+    if (spl_sandbox_panic_pending && spl_sandbox_armed && spl_sandbox_top != 0) {
+        spl_sandbox_panic_pending = 0;
+        spl_sandbox_armed = 0;
+        spl_sandbox_code = 6;
+        _longjmp(spl_sandbox_top->jump_buffer, 1);
+    }
+    struct sigaction *previous = &spl_sandbox_previous_abrt;
+    if ((previous->sa_flags & SA_SIGINFO) && previous->sa_sigaction != 0) {
+        previous->sa_sigaction(sig, info, context);
+        return;
+    }
+    if (previous->sa_handler != SIG_DFL && previous->sa_handler != SIG_IGN) {
+        previous->sa_handler(sig);
+        return;
+    }
+    /* abort() restores the default action and raises again. */
+    signal(sig, SIG_DFL);
+}
 /* Install the handler once per process. Returns 1 when it is in place. */
 int64_t spl_jit_sandbox_install_fault_guard(void) {
     int expected = 0;
@@ -151,6 +192,10 @@ int64_t spl_jit_sandbox_install_fault_guard(void) {
     action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
     if (sigaction(SIGSEGV, &action, &spl_sandbox_previous_segv) != 0 ||
         sigaction(SIGBUS, &action, &spl_sandbox_previous_bus) != 0) {
+        return 0;
+    }
+    action.sa_sigaction = spl_sandbox_abort;
+    if (sigaction(SIGABRT, &action, &spl_sandbox_previous_abrt) != 0) {
         return 0;
     }
     atomic_store(&spl_sandbox_handler_state, 2);
@@ -182,6 +227,7 @@ int64_t spl_jit_sandbox_arm(int64_t armed, uint64_t stack_low) {
 }
 #else
 int64_t spl_jit_sandbox_install_fault_guard(void) { return 0; }
+void spl_jit_sandbox_set_panic_pending(int64_t pending) { (void)pending; }
 int64_t spl_jit_sandbox_arm(int64_t armed, uint64_t stack_low) {
     (void)armed;
     (void)stack_low;

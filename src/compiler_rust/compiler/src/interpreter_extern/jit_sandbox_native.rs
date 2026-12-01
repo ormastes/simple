@@ -649,11 +649,16 @@ fn run_guarded<F: FnOnce() -> R, R>(f: F) -> Result<R, i64> {
     let mut slot = Slot { f: Some(f), r: None };
     let ctx = [&mut slot as *mut Slot<F, R> as i64];
     let previous = crate::codegen::jit_sandbox::arm_fault_guard(true, thread_stack_low().unwrap_or(0));
+    // Armed, so a panic in the compiler leaves through the panic hook.
+    let polling = simple_runtime::sandbox_exit::set_thread_armed(true);
+    let hold = simple_runtime::sandbox_exit::hold_depth();
     let mut trap = 0i64;
     // SAFETY: `shim` takes one word and returns one word.
     unsafe { spl_jit_sandbox_enter(shim::<F, R> as *const u8, 1, ctx.as_ptr(), &mut trap) };
+    simple_runtime::sandbox_exit::set_thread_armed(polling);
     crate::codegen::jit_sandbox::restore_fault_guard(previous);
     if trap != 0 {
+        simple_runtime::sandbox_exit::restore_hold(hold);
         std::mem::forget(slot);
         return Err(trap);
     }
@@ -776,6 +781,7 @@ fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -
         inner.jit.take().ok_or("sandbox: instance has no JIT")?
     };
     let outcome = run_guarded(|| compile_pipeline(sandbox, source, allow_all_native, &mut jit));
+    let panic = crate::codegen::jit_sandbox::take_panic_message();
     let mut inner = sandbox.inner.lock().unwrap();
     match outcome {
         Ok(Ok(module)) => {
@@ -796,7 +802,9 @@ fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -
         Err(trap) => {
             // The compiler was cut off mid-way; nothing of it is reused.
             std::mem::forget(jit);
-            Err(if trap == TRAP_STACK {
+            Err(if let Some(message) = panic {
+                format!("sandbox: the compiler panicked on this source: {message}")
+            } else if trap == TRAP_STACK {
                 "sandbox: source nests too deeply for the compiler (host stack exhausted)".to_string()
             } else {
                 "sandbox: the compiler faulted on this source".to_string()
@@ -939,7 +947,12 @@ fn enter(sandbox: &Sandbox, function: usize, argv: &[i64]) -> (i64, i64) {
         unsafe { crate::codegen::jit_sandbox::enter_compiled(sandbox.state.get(), thread_stack_low().unwrap_or(0)) };
     // SAFETY: `function` is a finalized function of a live sandbox instance
     // with `argv.len()` word-sized parameters (checked by the caller).
+    let hold = simple_runtime::sandbox_exit::hold_depth();
     let result = unsafe { spl_jit_sandbox_enter(function as *const u8, argv.len() as i64, argv.as_ptr(), &mut trap) };
+    if trap != 0 {
+        // The exit skipped every `HoldRaise` drop below this frame.
+        simple_runtime::sandbox_exit::restore_hold(hold);
+    }
     crate::codegen::jit_sandbox::leave_compiled(scope);
     (result, trap)
 }
@@ -1033,6 +1046,7 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
     };
 
     let mut status = 0i64;
+    let mut panic = None;
     let mut init_failed = false;
     let mut task_started = false;
     let mut result = 0i64;
@@ -1068,6 +1082,7 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         if status == 0 {
             (result, status) = enter(sandbox, function.ptr, &argv);
         }
+        panic = crate::codegen::jit_sandbox::take_panic_message();
         HOST_CONTEXT.with(|c| c.set(previous_host));
         CURRENT.with(|c| {
             c.borrow_mut().pop();
@@ -1114,6 +1129,13 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         inner.compiled = false;
         inner.functions.clear();
         inner.error = format!("module initializer failed: {}", status_message(status));
+    }
+    if let Some(message) = panic {
+        // The panic may have cut a runtime call off mid-update: nothing may
+        // run on this module again.
+        inner.compiled = false;
+        inner.functions.clear();
+        inner.error = format!("runtime panic in compiled code: {message}");
     }
     match returned {
         Some(Value::Int(v)) => inner.result_int = v,

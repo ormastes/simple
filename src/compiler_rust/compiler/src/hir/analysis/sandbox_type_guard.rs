@@ -264,11 +264,14 @@ fn walk_expr(ctx: &Ctx<'_>, walk: &mut Walk, expr: &HirExpr) {
         HirExprKind::MethodCall {
             receiver, method, args, ..
         } => {
-            let receiver_struct = match ctx.module.types.get(receiver.ty) {
-                Some(HirType::Struct { name, .. }) => Some(name.clone()),
+            // Structs and enums are user types (an optional is a pointer, not
+            // an enum), so a method on either must be a function of this
+            // module whose parameters are checked.
+            let receiver_user = match ctx.module.types.get(receiver.ty) {
+                Some(HirType::Struct { name, .. } | HirType::Enum { name, .. }) => Some(name.clone()),
                 _ => None,
             };
-            match receiver_struct {
+            match receiver_user {
                 Some(owner) => {
                     // A method of a user type must be a function of this
                     // module, so its parameters are known.
@@ -287,6 +290,24 @@ fn walk_expr(ctx: &Ctx<'_>, walk: &mut Walk, expr: &HirExpr) {
                         }
                         None => ctx.unsupported(walk, "call of a method this module does not define"),
                     }
+                }
+                // A receiver of no known built-in type (`any`, a pointer) may
+                // dispatch to a method of this module, whose arguments are
+                // then unchecked.
+                None if !matches!(
+                    ctx.module.types.get(receiver.ty),
+                    Some(
+                        HirType::Array { .. }
+                            | HirType::Dict { .. }
+                            | HirType::String
+                            | HirType::Bool
+                            | HirType::Char
+                            | HirType::Int { .. }
+                            | HirType::Float { .. }
+                    )
+                ) && ctx.module.functions.iter().any(|f| f.name.ends_with(&format!(".{method}"))) =>
+                {
+                    ctx.unsupported(walk, "call of a method of this module on a receiver of unknown type")
                 }
                 None => walk.container_calls.push(ContainerCall {
                     function: ctx.func.name.clone(),
@@ -564,7 +585,11 @@ fn same_shape(module: &HirModule, a: TypeId, b: TypeId) -> bool {
 /// May a value of type `value` (with `shape`) enter a slot of type `slot`?
 fn may_enter(module: &HirModule, slot: TypeId, value: TypeId, shape: &ValueShape) -> bool {
     match class_of(module, slot) {
-        Class::Scalar | Class::Unit => return true,
+        // A heap value read as a scalar is its address: a guest that holds an
+        // address can aim a forged pointer at memory that really exists. An
+        // untyped value (a closure result) still enters: TODO 589.
+        Class::Scalar => return class_of(module, value) != Class::Heap,
+        Class::Unit => return true,
         Class::Opaque => {
             // A function with heap parameters must not lose its type: a call
             // through `any` checks no argument.
@@ -627,7 +652,12 @@ fn container_call_violation(module: &HirModule, call: &ContainerCall) -> Option<
         Some(HirType::Dict { key, value }) => (vec![*key, *value], call.receiver),
         _ => return None,
     };
-    if !elements.iter().any(|element| class_of(module, *element) == Class::Heap) {
+    // Elements of `any` take every value; scalar elements refuse a heap value
+    // (its address would be read as a number).
+    if !elements
+        .iter()
+        .any(|element| matches!(class_of(module, *element), Class::Heap | Class::Scalar))
+    {
         return None;
     }
     for (index, arg) in call.args.iter().enumerate() {

@@ -985,11 +985,86 @@ fn sorted_text_bytes<'a>(value: RuntimeValue) -> Option<&'a [u8]> {
 }
 
 fn scalar_array_sort(values: &mut [RuntimeValue]) {
-    values.sort_by(rt_sorted_value_cmp);
+    if sorted_value_order_is_total(values) {
+        values.sort_by(rt_sorted_value_cmp);
+    } else {
+        stable_merge_sort(values, rt_sorted_value_cmp);
+    }
+}
+
+/// True when `rt_sorted_value_cmp` is a total order on `values`: all text,
+/// all integers, or all floats with no NaN. Then `sort_by` (faster, and as
+/// stable as the merge) cannot panic.
+fn sorted_value_order_is_total(values: &[RuntimeValue]) -> bool {
+    let kind = |value: &RuntimeValue| {
+        if value.is_int() || value.as_heap_u64().is_some() {
+            Some(0)
+        } else if value.is_float() {
+            (!value.as_float().is_nan()).then_some(1)
+        } else if sorted_text_bytes(*value).is_some() {
+            Some(2)
+        } else {
+            None
+        }
+    };
+    let Some(first) = values.first().map(kind) else {
+        return true;
+    };
+    first.is_some() && values.iter().all(|value| kind(value) == first)
+}
+
+/// Stable bottom-up merge sort, the twin of the C runtime's `rt_array_sorted`
+/// merge (`src/runtime/runtime_native.c`). `rt_sorted_value_cmp` is not a
+/// total order (NaN and values of different kinds compare equal), on purpose
+/// for C parity; `slice::sort_by` panics on such an order, and that panic at
+/// an `extern "C"` edge aborts the process. A merge only ever asks "is the
+/// right element smaller", so any comparator gives some permutation.
+fn stable_merge_sort<T: Copy>(values: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    let n = values.len();
+    if n < 2 {
+        return;
+    }
+    let mut scratch = values.to_vec();
+    let mut width = 1;
+    // `in_values`: the current run layout lives in `values`, else in `scratch`.
+    let mut in_values = true;
+    while width < n {
+        let (src, dst): (&[T], &mut [T]) = if in_values {
+            (&*values, &mut scratch[..])
+        } else {
+            (&scratch[..], &mut *values)
+        };
+        let mut left = 0;
+        while left < n {
+            let middle = (left + width).min(n);
+            let right = (middle + width).min(n);
+            let (mut i, mut j, mut out) = (left, middle, left);
+            while i < middle && j < right {
+                if cmp(&src[i], &src[j]) != Ordering::Greater {
+                    dst[out] = src[i];
+                    i += 1;
+                } else {
+                    dst[out] = src[j];
+                    j += 1;
+                }
+                out += 1;
+            }
+            dst[out..out + (middle - i)].copy_from_slice(&src[i..middle]);
+            out += middle - i;
+            dst[out..out + (right - j)].copy_from_slice(&src[j..right]);
+            left = right;
+        }
+        in_values = !in_values;
+        width *= 2;
+    }
+    if !in_values {
+        values.copy_from_slice(&scratch);
+    }
 }
 
 /// Sort for a thread running sandboxed code (`sandbox_exit::thread_armed`): the
-/// same order, with a deadline poll every `POLL_INTERVAL` comparisons.
+/// same order, with a deadline poll every `POLL_INTERVAL` comparisons. `cmp`
+/// must be a total order on `values` (`slice::sort_by` panics otherwise).
 fn sandbox_polled_sort<T>(values: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
     let mut poller = crate::sandbox_exit::Poller::new();
     values.sort_by(|a, b| {
@@ -6406,7 +6481,9 @@ pub extern "C" fn rt_string_split(string: RuntimeValue, delimiter: RuntimeValue)
         let parts = (collection_providers().byte_split)(s, d);
         let result = rt_array_new(parts.len() as u64);
         for (start, end) in parts {
-            let part = &s[start..end];
+            // Byte ranges: text is byte-sliced, so a delimiter can be part of
+            // one UTF-8 character and `&s[start..end]` would panic.
+            let part = &s.as_bytes()[start..end];
             let part_rv = rt_string_new(part.as_ptr(), part.len() as u64);
             rt_array_push(result, part_rv);
         }
@@ -6458,14 +6535,15 @@ pub extern "C" fn rt_string_split_limit(string: RuntimeValue, delimiter: Runtime
         }
         let mut start = 0usize;
         let mut count = 1i64;
+        // Byte offsets, as in `rt_string_split`: a byte-sliced delimiter can
+        // end inside a UTF-8 character, and `s[start..]` would panic there.
         while count < limit {
-            let Some(relative) = s[start..].find(d) else { break };
-            let end = start + relative;
-            rt_array_push(result, rt_string_new(s[start..end].as_ptr(), (end - start) as u64));
+            let Some(end) = scalar_byte_find(s.as_bytes(), d.as_bytes(), start) else { break };
+            rt_array_push(result, rt_string_new(s.as_ptr().add(start), (end - start) as u64));
             start = end + d.len();
             count += 1;
         }
-        rt_array_push(result, rt_string_new(s[start..].as_ptr(), (s.len() - start) as u64));
+        rt_array_push(result, rt_string_new(s.as_ptr().add(start), (s.len() - start) as u64));
         result
     }
 }
@@ -7669,7 +7747,15 @@ pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
         }
         let slice = (*arr).as_mut_slice();
         if polled {
-            sandbox_polled_sort(slice, rt_sorted_value_cmp);
+            if sorted_value_order_is_total(slice) {
+                sandbox_polled_sort(slice, rt_sorted_value_cmp);
+            } else {
+                let mut poller = crate::sandbox_exit::Poller::new();
+                stable_merge_sort(slice, |a, b| {
+                    poller.tick();
+                    rt_sorted_value_cmp(a, b)
+                });
+            }
             return true;
         }
         let providers = collection_providers();

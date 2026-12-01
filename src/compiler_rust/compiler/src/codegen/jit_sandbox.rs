@@ -368,6 +368,8 @@ pub fn emit_div_zero_guard(builder: &mut FunctionBuilder, call_conv: CallConv, d
 extern "C" {
     fn spl_jit_sandbox_install_fault_guard() -> i64;
     fn spl_jit_sandbox_arm(armed: i64, stack_low: u64) -> i64;
+    fn spl_jit_sandbox_active() -> i64;
+    fn spl_jit_sandbox_set_panic_pending(pending: i64);
 }
 
 thread_local! {
@@ -421,7 +423,57 @@ fn check_deadline(state: &mut SandboxState) {
     }
 }
 
-/// Install the process-wide hooks once: the runtime fatal hook and the
+thread_local! {
+    /// The message of a panic that left the sandbox, for the instance error.
+    static PANIC_MESSAGE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A panic in sandboxed code reaches an `extern "C"` edge (every runtime
+/// function is one), where Rust aborts the process. While compiled code or
+/// the sandboxed compiler runs on this thread, record the panic and mark the
+/// thread; the abort that follows leaves the sandbox with `TRAP_CODE`
+/// (`spl_sandbox_abort`, csrc/jit_sandbox_trampoline.c). Host functions run
+/// disarmed and keep the previous hook.
+///
+/// The hook returns rather than leaving from here: std holds its hook lock
+/// while a hook runs, and an exit from inside would leave it taken (every
+/// later `set_hook`, and every panic queued behind it, would block). The
+/// thread keeps a non-zero panic count afterwards, so
+/// `std::thread::panicking()` stays true on it.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // SAFETY: thread-local reads.
+        if simple_runtime::sandbox_exit::thread_armed() && unsafe { spl_jit_sandbox_active() } != 0 {
+            // The first panic carries the message; the "cannot unwind" panic
+            // at the `extern "C"` edge follows it.
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panic".to_string());
+            let _ = PANIC_MESSAGE.try_with(|m| {
+                m.borrow_mut().get_or_insert(message);
+            });
+            // SAFETY: thread-local flag update.
+            unsafe { spl_jit_sandbox_set_panic_pending(1) };
+            return;
+        }
+        previous(info)
+    }));
+}
+
+/// The message of the panic that left the sandbox on this thread, if one
+/// did; also clears the pending mark (a panic caught inside the runtime
+/// never reached the abort).
+pub fn take_panic_message() -> Option<String> {
+    // SAFETY: thread-local flag update.
+    unsafe { spl_jit_sandbox_set_panic_pending(0) };
+    PANIC_MESSAGE.try_with(|m| m.take()).ok().flatten()
+}
+
+/// Install the process-wide hooks once: the runtime fatal hook, the panic hook and the
 /// SIGSEGV/SIGBUS fault guard. Returns false when the fault guard is not
 /// available on this platform.
 pub fn install_process_hooks() -> bool {
@@ -429,6 +481,7 @@ pub fn install_process_hooks() -> bool {
     *INSTALLED.get_or_init(|| {
         simple_runtime::sandbox_exit::set_sandbox_fatal_hook(sandbox_fatal_hook);
         simple_runtime::sandbox_exit::set_sandbox_poll_hook(sandbox_poll_hook);
+        install_panic_hook();
         // SAFETY: plain sigaction setup, done once.
         unsafe { spl_jit_sandbox_install_fault_guard() == 1 }
     })

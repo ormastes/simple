@@ -476,12 +476,26 @@ fn type_checker_runs_and_its_known_gaps_are_pinned() {
         cleanup(h);
     }
     eprintln!("sandbox type-check coverage: {}", report.join("; "));
+
+    // Known gap (TODO 589): an untyped value enters a scalar slot, so a heap
+    // value laundered through `any` reads as its address. It cannot become a
+    // pointer again (scalar to heap is refused), but it discloses one.
+    let leak = "struct Q:\n    y: i64\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val a: i64 = id(Q(y: n))\n    a\n";
+    let h = create("");
+    assert_eq!(compile(h, leak), "", "the any-to-scalar address leak is a pinned gap; move it to FORGES once refused");
+    cleanup(h);
 }
 
 /// The benign corpus the language runtime subset is derived from. Every
 /// program must compile and run with an EMPTY allow-list.
 const CORPUS: &[(&str, &str, i64, i64)] = &[
     ("fib", FIB, 15, 610),
+    (
+        "ep",
+        "struct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn ep(n: i64) -> i64:\n    E.A.peek(P(x: n))\n",
+        9,
+        9,
+    ),
     (
         "t",
         "struct P:\n    x: i64\n    y: i64\n\nfn t(n: i64) -> i64:\n    val p: P = P(x: n, y: 2)\n    match p.x:\n        7: p.x * p.y\n        _: 0\n",
@@ -711,6 +725,16 @@ const FORGES: &[(&str, &str)] = &[
     ("method argument", "struct P:\n    x: i64\n\nclass Box:\n    p: P\n\n    me put(q: P):\n        self.p = q\n\nfn f(n: i64) -> i64:\n    var b = Box(p: P(x: 1))\n    b.put(n)\n    b.p.x\n"),
     ("nested array", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val xs: [[P]] = [[n]]\n    xs[0][0].x\n"),
     ("tuple element", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val t: (P, i64) = (n, 1)\n    t.0.x\n"),
+    // A heap value read as an integer is its address.
+    ("heap to scalar", "struct Q:\n    y: i64\n\nfn f(n: i64) -> i64:\n    val a: i64 = Q(y: n)\n    a\n"),
+    // Methods of an enum take arguments like any other function.
+    ("enum method read", "struct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    E.A.peek(n)\n"),
+    ("enum method write", "class P:\n    x: i64\n\n    me set(v: i64):\n        self.x = v\n\nenum E:\n    A\n\nimpl E:\n    fn poke(self, p: P, v: i64):\n        p.set(v)\n\nfn f(n: i64) -> i64:\n    E.A.poke(n, 4242)\n    0\n"),
+    ("heap into a scalar array", "struct Q:\n    y: i64\n\nfn f(n: i64) -> i64:\n    var xs: [i64] = []\n    xs.push(Q(y: n))\n    xs[0]\n"),
+    ("heap cast to scalar", "struct Q:\n    y: i64\n\nfn f(n: i64) -> i64:\n    Q(y: n) as i64\n"),
+    ("method through any", "struct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    val e: any = E.A\n    e.peek(n)\n"),
+    // The reviewer's chain: leak an address, then read through it.
+    ("leak and peek", "struct Q:\n    y: i64\n\nstruct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    val a: i64 = Q(y: 1234567)\n    E.A.peek(a)\n"),
 ];
 
 /// Prints what lowering holds at every flow of the forges and the corpus.
@@ -921,4 +945,54 @@ fn the_stack_limit_fails_closed_near_the_stack_floor() {
     // Far above it: a limit at most SANDBOX_STACK_BYTES below `here`.
     let here = low + STACK_RESERVE_BYTES + 4 * SANDBOX_STACK_BYTES;
     assert_eq!(stack_limit_for(here), Some(here - SANDBOX_STACK_BYTES));
+}
+
+/// Stands in for a runtime function with a panicking bug: the panic reaches
+/// an `extern "C"` edge, where Rust aborts the process unless the sandbox's
+/// panic hook leaves the sandbox first.
+extern "C" fn panicking_runtime_call(_n: i64) -> i64 {
+    panic!("runtime bug reached from guest data")
+}
+
+#[test]
+fn a_runtime_panic_is_a_code_trap_and_the_host_survives() {
+    // Its own thread: the panic leaves that thread's panic count raised.
+    std::thread::spawn(|| {
+        let panic_once = || {
+            let h = compiled("", "fn f(n: i64) -> i64:\n    n\n");
+            let sandbox = SANDBOXES.lock().unwrap().get(&h).cloned().expect("live handle");
+            sandbox.inner.lock().unwrap().functions.get_mut("f").expect("f").ptr = panicking_runtime_call as usize;
+            let (status, _) = call1(h, "f", 1);
+            assert_eq!(status, TRAP_CODE);
+            let error = error_text(h);
+            assert!(error.contains("runtime bug reached from guest data"), "error: {error}");
+            // The module may be half way through any state change: poisoned.
+            assert_ne!(call1(h, "f", 1).0, 0);
+            cleanup(h);
+        };
+        panic_once();
+        // A second panic on the same thread is contained the same way.
+        panic_once();
+        // The host's own panics still unwind and are caught.
+        assert!(std::panic::catch_unwind(|| panic!("host panic")).is_err());
+        // And the thread still runs sandboxed code.
+        let h = compiled("", "fn f(n: i64) -> i64:\n    n + 1\n");
+        assert_eq!(call1(h, "f", 41), (0, 42));
+        cleanup(h);
+    })
+    .join()
+    .expect("the host thread survives");
+}
+
+#[test]
+fn a_compiler_panic_is_an_error_and_the_host_survives() {
+    std::thread::spawn(|| {
+        crate::codegen::jit_sandbox::install_process_hooks();
+        let outcome: Result<i64, i64> = run_guarded(|| panic!("compiler bug reached from guest source"));
+        assert_eq!(outcome, Err(TRAP_CODE));
+        let message = crate::codegen::jit_sandbox::take_panic_message();
+        assert_eq!(message.as_deref(), Some("compiler bug reached from guest source"));
+    })
+    .join()
+    .expect("the host thread survives");
 }

@@ -581,19 +581,67 @@ Added in the second round (same PR, 2026-12-02):
   at most what the instance was charged, to the process budget. Thirty
   create / 64 MiB / cleanup rounds now all succeed under a 512 MiB cap.
 
+Added in the third round (re-review FIX-FIRST, 2026-12-02):
+
+- **A Rust panic in sandboxed code is status 6, not a host abort.** A panic
+  in a runtime function cannot unwind through its `extern "C"` edge; Rust
+  calls `abort()` there. `jit_sandbox::install_panic_hook` (chained before
+  the driver's hook) only records the message and marks the thread
+  (`spl_jit_sandbox_set_panic_pending`) while the thread is armed and a
+  sandbox entry is live, then *returns*. Leaving from inside the hook is
+  wrong: std holds its hook lock while a hook runs, so a longjmp there left
+  it read-locked and the next `set_hook` (libtest's, at exit) blocked
+  forever. The `abort()` that follows raises SIGABRT, and
+  `spl_sandbox_abort` (csrc/jit_sandbox_trampoline.c) leaves the innermost
+  entry with status 6; with no panic pending it forwards to the previous
+  handler. `invoke` poisons the instance ("runtime panic in compiled code:
+  <message>"); a compiler panic is a compile error. The compiler runs armed
+  (`run_guarded`), and a trap restores the `hold_raise` depth the exit
+  skipped. Pinned by `a_runtime_panic_is_a_code_trap_and_the_host_survives`
+  (two panics on one thread, then host `catch_unwind` and a fresh module
+  still work) and `a_compiler_panic_is_an_error_and_the_host_survives`.
+  Traps: std still prints "thread caused non-unwinding panic. aborting."
+  before the exit; the thread's panic count stays raised
+  (`std::thread::panicking()` is true on it); Windows has no SIGABRT exit.
+- **Sorting tagged values no longer panics.** `rt_sorted_value_cmp` is not a
+  total order on purpose (NaN and values of different kinds compare equal,
+  as in the C runtime, pinned by
+  `test_array_sorted_text_mixed_pairs_preserve_existing_ordering`), and
+  `slice::sort_by` panics on such an order. `stable_merge_sort` is the Rust
+  twin of C's bottom-up merge in `rt_array_sorted`, so the order matches C
+  and no input panics. Do not make the comparator total to fix a panic: that
+  breaks Rust / C parity. `rt_string_split` and `rt_string_split_limit` cut
+  at byte offsets: a byte-sliced delimiter can end inside a UTF-8 character.
+- **Type guard, more doors closed:** a heap value may not enter a scalar
+  slot (`val a: i64 = q` leaked the address); a method on an enum receiver
+  checks its arguments like a struct method; a module method called on a
+  receiver of unknown type is refused; arrays and dicts of scalars check
+  their arguments too. New forges: `heap to scalar`, `enum method read`,
+  `enum method write`, `leak and peek`, `heap into a scalar array`,
+  `heap cast to scalar`, `method through any`.
+
 Open, measured on the seed built from this change:
 
 - Hostile trust stays refused: the type guard closes the forges it knows,
-  but `val` reassignment, `i64 == text` and a non-bool condition still
-  compile (TODO 589), and the guard has not been fuzzed.
+  but `val` reassignment, `i64 == text`, a non-bool condition and an
+  untyped value (`any`, a closure result) entering a scalar slot still
+  compile (TODO 589; the last discloses an address laundered through
+  `any`, pinned in `type_checker_runs_and_its_known_gaps_are_pinned`), and
+  the guard has not been fuzzed.
+- Trust is a caller-chosen string. Nothing under `src/` calls
+  `rt_jit_sandbox_*` yet; the wrapper that does must derive trust from
+  provenance, never from page text.
 - A trap that skips a Rust frame (the heap guard inside `alloc`, a fault,
   fatal or poll hook inside a runtime function, a trap in a closure called by
   `rt_array_map`, a compiler cut off by the stack guard) leaks what that
   frame owned, and a `Mutex` guard or `RefCell` borrow it held stays taken
   for the process. Poll sites hold none; the rest is not audited.
 - A runtime call linear in its input still runs to completion past the
-  deadline (one `contains` over the memory budget is tens of ms), and a Rust
-  panic in a runtime function still aborts the host.
+  deadline: `replace` on a 64 MiB text returned status 2 after 129 ms
+  against a 20 ms deadline.
+- 28 runtime text functions view text bytes as `str` without validation;
+  a byte-sliced text is not UTF-8, so that is undefined behaviour, bounded
+  only by the panic and fault exits.
 - Objects allocated outside `track_transient_heap` (and code pages) are not
   freed at cleanup; the refund is measured, so they stay charged.
 - The compile-time stack overflow (a 60,000-term chain) is stopped by the
