@@ -560,3 +560,285 @@ fn length_source_map_does_not_leak_into_the_next_function() {
     assert!(calls_in(&mir, "a", "rt_array_data_ptr") >= 1);
     assert_eq!(calls_in(&mir, "b", "rt_array_data_ptr"), 0);
 }
+
+// ---- S3: fresh call results ------------------------------------------------
+
+const S3_DEFS: &str = "fn mk(n: i64) -> [i64]:
+    [n, 1, 2]
+
+fn mk_fwd(n: i64) -> [i64]:
+    mk(n)
+
+fn mk_local(n: i64) -> [i64]:
+    var a = [0, 0, 0]
+    a[0] = n
+    a[1] = rd(a, 0)
+    a
+
+fn mk_from_call(n: i64) -> [i64]:
+    val a = mk(n)
+    a
+
+fn mk_either(n: i64) -> [i64]:
+    if n > 0:
+        return [n, 1]
+    [0, 1]
+
+fn mk_rec(n: i64) -> [i64]:
+    if n <= 0:
+        return [7, 8]
+    mk_rec(n - 1)
+
+fn mk_global(n: i64) -> [i64]:
+    g_arr
+
+fn mk_param(n: i64, p: [i64]) -> [i64]:
+    if n > 0:
+        return p
+    [0, 1]
+
+fn mk_kept(n: i64) -> [i64]:
+    val a = [n, 1, 2]
+    g_slot = a
+    a
+
+fn mk_kept_by_callee(n: i64) -> [i64]:
+    val a = [n, 1, 2]
+    val k = keep_global(a)
+    a
+
+fn mk_place(n: i64) -> [i64]:
+    val a = g_arr
+    a
+
+fn mk_via_ident(n: i64) -> [i64]:
+    ident(g_arr)
+
+class Bx:
+    xs: [i64]
+    ys: [i64]
+
+    me mk_stored(n: i64) -> [i64]:
+        val a = [n, 1, 2]
+        self.xs = a
+        a
+
+fn mk_generic<T>(v: T) -> [i64]:
+    [1, 2]
+
+";
+
+fn s3_frees(body: &str) -> usize {
+    let source = format!("{S3_DEFS}{}", loop_fn("", body));
+    frees_in(&lower(&source, true), "f")
+}
+
+#[track_caller]
+fn s3_releases(call: &str) {
+    let body = format!("        val a = {call}\n        acc = acc + a[1]\n");
+    assert_eq!(s3_frees(&body), 1, "expected the fresh result of {call} to be released");
+}
+
+#[track_caller]
+fn s3_keeps(call: &str) {
+    let body = format!("        val a = {call}\n        acc = acc + a[1]\n");
+    assert_eq!(s3_frees(&body), 0, "the result of {call} must not be released");
+}
+
+#[test]
+fn s3_releases_result_of_literal_returning_function() {
+    s3_releases("mk(i)");
+}
+
+#[test]
+fn s3_releases_result_of_forwarding_function() {
+    s3_releases("mk_fwd(i)");
+}
+
+#[test]
+fn s3_releases_result_local_of_callee() {
+    s3_releases("mk_local(i)");
+    s3_releases("mk_from_call(i)");
+}
+
+#[test]
+fn s3_releases_when_every_return_path_is_fresh() {
+    s3_releases("mk_either(i)");
+    s3_releases("mk_rec(i)");
+}
+
+#[test]
+fn s3_releases_result_lent_to_borrowing_callee() {
+    assert_eq!(
+        s3_frees("        val a = mk(i)\n        acc = acc + rd(a, 1) + take_len(a)\n"),
+        1
+    );
+}
+
+#[test]
+fn s3_keeps_result_that_is_a_place() {
+    s3_keeps("ident(p)");
+    s3_keeps("mk_global(i)");
+    s3_keeps("mk_param(i, p)");
+    s3_keeps("mk_place(i)");
+    s3_keeps("mk_via_ident(i)");
+}
+
+#[test]
+fn s3_keeps_result_local_with_another_holder() {
+    s3_keeps("mk_kept(i)");
+    s3_keeps("mk_kept_by_callee(i)");
+}
+
+/// A method is not summarized, and its result local was stored to a field.
+#[test]
+fn s3_keeps_result_of_method_that_stored_its_result() {
+    let source = format!(
+        "{S3_DEFS}fn f(b: Bx, n: i64) -> i64:\n    val a = b.mk_stored(n)\n    a[1]\n"
+    );
+    assert_eq!(frees_in(&lower(&source, true), "f"), 0);
+}
+
+#[test]
+fn s3_keeps_result_of_generic_function() {
+    s3_keeps("mk_generic(i)");
+}
+
+#[test]
+fn s3_keeps_result_the_caller_hands_on() {
+    assert_eq!(s3_frees("        val a = mk(i)\n        acc = acc + keep_global(a)\n"), 0);
+    assert_eq!(s3_frees("        val a = mk(i)\n        g_slot = a\n"), 0);
+    let source = format!("{S3_DEFS}fn f(n: i64) -> [i64]:\n    val a = mk(n)\n    a\n");
+    assert_eq!(frees_in(&lower(&source, true), "f"), 0);
+}
+
+#[test]
+fn s3_fresh_result_is_not_released_off_the_jit_lane() {
+    let source = format!(
+        "{S3_DEFS}{}",
+        loop_fn("", "        val a = mk(i)\n        acc = acc + a[1]\n")
+    );
+    assert_eq!(frees_in(&lower(&source, false), "f"), 0);
+}
+
+/// Only a DIRECT call result is fresh to the lowering: the result of a call
+/// through a function value is kept, whatever the callee.
+#[test]
+fn s3_keeps_result_of_call_through_a_function_value() {
+    let source = format!("{S3_DEFS}fn f(n: i64) -> i64:\n    val g = mk\n    val b = g(n)\n    b[1]\n");
+    assert_eq!(frees_in(&lower(&source, true), "f"), 0);
+}
+
+// ---- S3: field store of a released local -------------------------------------
+
+/// `body` is the body of a `me` method of `Bx`, indented by 8 spaces.
+fn store_fn(ret: &str, body: &str, jit: bool) -> MirModule {
+    lower(&format!("class Sx:\n    xs: [i64]\n    ys: [i64]\n\n    me f(n: i64) -> {ret}:\n{body}\n{S3_DEFS}"), jit)
+}
+
+#[track_caller]
+fn store_shape(body: &str, copies: usize, frees: usize) {
+    let mir = store_fn("i64", body, true);
+    assert_eq!(calls_in(&mir, "Sx.f", "rt_array_copy"), copies, "rt_array_copy count");
+    assert_eq!(frees_in(&mir, "Sx.f"), frees, "rt_array_free count");
+}
+
+#[test]
+fn s3_last_mention_field_store_hands_the_buffer_over() {
+    store_shape("        val a = [n, 1, 2]\n        self.xs = a\n        n\n", 0, 0);
+    store_shape(
+        "        var a = [n, 1, 2]\n        a[0] = 5\n        val k = rd(a, 0)\n        self.xs = a\n        k\n",
+        0,
+        0,
+    );
+    store_shape("        val a = mk(n)\n        self.xs = a\n        n\n", 0, 0);
+}
+
+#[test]
+fn s3_field_store_followed_by_a_use_copies_and_releases() {
+    store_shape("        val a = [n, 1, 2]\n        self.xs = a\n        a[1]\n", 1, 1);
+    store_shape(
+        "        var a = [n, 1, 2]\n        self.xs = a\n        a[0] = 9\n        rd(a, 0)\n",
+        1,
+        1,
+    );
+}
+
+#[test]
+fn s3_two_field_stores_copy_once_and_hand_over_once() {
+    store_shape(
+        "        val a = [n, 1, 2]\n        self.xs = a\n        self.ys = a\n        n\n",
+        1,
+        0,
+    );
+}
+
+#[test]
+fn s3_nested_field_store_copies_and_releases_at_block_end() {
+    store_shape(
+        "        val a = [n, 1, 2]\n        if n > 0:\n            self.xs = a\n        n\n",
+        1,
+        1,
+    );
+    store_shape(
+        "        val a = [n, 1, 2]\n        var i = 0\n        while i < 3:\n            self.xs = a\n            i = i + 1\n        n\n",
+        1,
+        1,
+    );
+}
+
+/// The return edge before the store releases; the store hands over; the
+/// block end after the store releases nothing.
+#[test]
+fn s3_early_return_before_the_hand_over_releases_on_that_edge_only() {
+    store_shape(
+        "        val a = [n, 1, 2]\n        if n > 100:\n            return 0\n        self.xs = a\n        n\n",
+        0,
+        1,
+    );
+}
+
+/// After the hand-over the field owns the buffer: a later `return` in the
+/// same list must not release it.
+#[test]
+fn s3_return_after_the_hand_over_releases_nothing() {
+    store_shape(
+        "        val a = [n, 1, 2]\n        self.xs = a\n        if n > 100:\n            return 0\n        n\n",
+        0,
+        0,
+    );
+}
+
+#[test]
+fn s3_stored_then_returned_local_copies_and_is_kept() {
+    let mir = store_fn("[i64]", "        val a = [n, 1, 2]\n        self.xs = a\n        a\n", true);
+    assert_eq!(calls_in(&mir, "Sx.f", "rt_array_copy"), 1);
+    assert_eq!(frees_in(&mir, "Sx.f"), 0);
+}
+
+/// A parameter stored to a field is copied, but nothing confirms that copy
+/// for the caller: the callee is not a borrower and the argument is kept.
+#[test]
+fn s3_parameter_field_store_does_not_make_the_callee_a_borrower() {
+    let source = "var g_h: Holder = Holder(xs: [0], n: 0)\n\nfn keep_field(x: [i64]) -> i64:\n    g_h.xs = x\n    1\n\nfn f(n: i64) -> i64:\n    val a = [n, 1, 2]\n    keep_field(a) + a[0]\n";
+    assert_eq!(frees_in(&lower(source, true), "f"), 0);
+}
+
+/// The `var` hand-over of the move pass (`field_store_locals`) stores the
+/// buffer without a copy; such a local must never also be released.
+#[test]
+fn s3_move_pass_hand_over_is_never_released() {
+    let source = "fn f(n: i64) -> i64:\n    var st = Holder(xs: [0], n: 0)\n    var i = 0\n    var acc = 0\n    while i < n:\n        var o = [i, 1]\n        o.push(2)\n        st.xs = o\n        acc = acc + st.n\n        i = i + 1\n    acc\n";
+    let mir = lower(source, true);
+    assert_eq!(calls_in(&mir, "f", "rt_array_copy"), 0);
+    // The one free is the replaced field buffer (`field_release_structs`),
+    // inside the loop; the local `o` itself is never released.
+    assert!(frees_in(&mir, "f") <= 1);
+}
+
+#[test]
+fn s3_field_store_is_unchanged_off_the_jit_lane() {
+    let mir = store_fn("i64", "        val a = [n, 1, 2]\n        self.xs = a\n        n\n", false);
+    assert_eq!(calls_in(&mir, "Sx.f", "rt_array_copy"), 1);
+    assert_eq!(frees_in(&mir, "Sx.f"), 0);
+}
