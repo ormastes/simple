@@ -25,6 +25,29 @@ fn run_js(source: text) -> text:
                 Err(error): "ERR: {error.message}"
         Err(error): "PARSE-ERR: {error.message}"
 
+# Run `first`, collect garbage, allocate, then run `second` on the same
+# interpreter (with runtime globals) and return the global `r`.
+fn run_js_across_gc(first: text, second: text) -> text:
+    val logger = JsLogger.new("js-parser-depth-spec", LogLevel.Error)
+    var interpreter = JsInterpreter.new(logger)
+    interpreter.setup_globals()
+    match JsParser.new(first, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_): pass_dn
+                Err(error): return "ERR: {error.message}"
+        Err(error): return "PARSE-ERR: {error.message}"
+    interpreter.collect_garbage()
+    match JsParser.new(second, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
 # Run `source` through JsRuntime.eval and return its completion value.
 fn eval_js(source: text) -> text:
     var rt = js_runtime_with_default_logger("js-parser-depth-spec")
@@ -245,3 +268,6 @@ describe "JS parser review fixes (PR 13141)":
         expect(eval_js(r"[String(new Error('x')), String(new TypeError('t')), new Error('x').toString(), String(new Error())].join('|')")).to_equal("Error: x|TypeError: t|Error: x|Error")
         expect(eval_js(r"[new Error('x') instanceof TypeError, new TypeError('t') instanceof RangeError, new TypeError('t') instanceof Error].join(',')")).to_equal("false,false,true")
         expect(eval_js(r"var E = TypeError; var MyError = Error; [new E('q').name, new MyError().name].join(',')")).to_equal("TypeError,Error")
+
+    it "keeps Error prototypes and function properties across garbage collection":
+        expect(run_js_across_gc(r"var f = function() {}; f.x = 41; var junk = [{a: 1}, {b: 2}];", r"junk = null; var objs = []; for (var i = 0; i < 20; i++) objs.push({q: i}); var r = [String(new TypeError('t')), new TypeError('t') instanceof Error, new RangeError('g') instanceof TypeError, f.x + 1].join(',');")).to_equal("TypeError: t,true,false,42")
