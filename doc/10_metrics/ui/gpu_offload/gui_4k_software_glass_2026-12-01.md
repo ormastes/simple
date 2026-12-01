@@ -1,0 +1,105 @@
+# GUI 4K on software: the window glass, not the engine (2026-12-01)
+
+**Question (owner, 2026-12-01):** the 4K sweep
+(`4k_sweep_2026-12-01.md`) measured a retained 4K GUI window at 1.12-1.15 s a
+frame on software against 55-142 ms on the GPU lanes, and said the CPU path
+builds a fresh 4K engine every frame. Which path bypasses the retained
+engine, what is the rest of the cost, and where may `auto` now pick a GPU at
+3840x2160?
+
+## The engine is retained
+
+`GuiContentEngineCache.render_selected` with `"software"`/`"cpu"`/`"auto"`
+renders on the window's retained CPU engine. Over N software 4K frames the
+cache reports `engines_created=1 released=0 live=1` (phase probe, seed JIT).
+All three production callers (`compositor.spl`, `host_compositor_core.spl`,
+`shell_runtime_methods.spl`) go through `render_selected`. No steady-state
+path bypasses the cache; the sweep's "fresh engine" attribution was wrong.
+The only one-shot CPU engine left is the CPU re-render after a GPU frame
+fails (`render_selected` fallback), which is not on the steady path.
+
+## Phase split (software, 3840x2160, seed JIT, before the fix)
+
+| phase | ms |
+|---|---|
+| `submit_widget_draw_ir` (12 commands, 1 batch) | 1-2 |
+| `clear` | 3-4 |
+| Draw IR execution | 1,085-1,101 |
+| of which: the full-surface window glass rect (one command) | 1,062 |
+| of which: `engine2d_draw_ir_glass_material_pixels` alone | 955-963 |
+| every other command (incl. text, readback copy each) | ~19-27 each |
+
+Glass split by knobs (one call, flat 4K backdrop): all on 956 ms; blur 0
+289 ms; saturation 1000 865 ms; gradient off 862 ms; all off 131 ms. The box
+blur's per-pixel average/pack was ~670 ms, saturate ~90, gradient ~95. A plain
+read pass over the 8.3 M pixels is 14 ms, so the cost was per-pixel helper
+calls, not memory traffic.
+
+## Fix
+
+`draw_ir_glass_material.spl`, exact reuse only (all inputs equal ⇒ output
+equal): the horizontal window keeps its average when the entering and leaving
+pixels are equal; a column keeps its vertical sums when the leaving and
+entering rows are equal there; the blurred pixel is reused for equal column
+sums and valid-row count; the saturate/blend tail is reused for an equal
+blurred pixel and row gradient tint. No new allocation.
+
+Spec `test/05_perf/gui/gui_cpu_glass_material_4k_perf_spec.spl` keeps the old
+filter verbatim as the oracle: 0 px over 108 configs (blur 0/1/4, radius
+0/18, gradient off/layered/plain, saturation 1000/1700, three rects including
+one clipped at the framebuffer edge) on a non-uniform backdrop, and 0 px at
+4K flat and noisy. Red before the fix (permille 1000 vs budget), green after.
+
+| 4K glass call (seed `db800f2d82523104`) | oracle ms | product ms | permille |
+|---|---|---|---|
+| flat backdrop | 955 | 135 | 141 |
+| noisy backdrop | 953 | 702 | 737 |
+
+## Before / after: retained GUI window, 3840x2160, software
+
+Probe `test/05_perf/graphics_2d/gpu_4k_sweep_probe.spl` (`gui`, 8 timed
+frames), seed sha256 `2452139b6d7fa17e`, before = tree `bd6bbcf2049`, after =
+`ef38f28a90b` (same base + the fix), run order B A / A B / B A, every cell
+under the GPU perf lock. The host was at load 46-55 from other lanes, so
+absolute times are high; compare within a round.
+
+| round | before median / first ms | after median / first ms |
+|---|---|---|
+| 1 (B, A) | 1695 / 2973 | 314 / 329 |
+| 2 (A, B) | 1761 / 3690 | 533 / 938 |
+| 3 (B, A) | 1155 / 2799 | 618 / 451 |
+
+0 px against the software oracle on every frame; `cap_kb_per_frame` 659 on
+both sides in every run (memory unchanged); RSS per frame is noise
+(-2567..+1568 KB both sides). On an idle host earlier the same day (seed
+`db800f2d82523104`) the phase probe gave 1,118-1,121 ms before and 310-316 ms
+after.
+
+## `auto` at 3840x2160 (after the fix, seed `2452139b6d7fa17e`)
+
+Three rounds, lane order alternated, load 52-77, 0 px, GPU frames
+`device_readback`:
+
+| scene | software median | vulkan median | vulkan/software | software first | vulkan first |
+|---|---|---|---|---|---|
+| scene2d r1 | 95.1 | 40.4 | 0.42 | 1215 | 2720 |
+| scene2d r2 | 58.0 | 44.8 | 0.77 | 185 | 2506 |
+| scene2d r3 | 112.9 | 27.6 | 0.24 | 859 | 761 |
+| gui r1 | 421 | 136 | 0.32 | 1283 | 1762 |
+| gui r2 | 695 | 228 | 0.33 | 2352 | 4237 |
+| gui r3 | 771 | 144 | 0.19 | 806 | 2732 |
+
+Rule change (`auto_lane.spl`): the 2D band now ends at 3840x2160
+(`ENGINE2D_AUTO_2D_MAX_PIXELS`); vulkan wins steady in every round, and its
+device start is repaid after 0-180 frames. Web keeps its 1920x1080 cap
+(`ENGINE2D_AUTO_WEB_MAX_PIXELS`): at 4K the sparse page wins but the text page
+loses and the list page ties (`4k_sweep_2026-12-01.md`), and "web" is one
+workload. GUI stays on software in the rule: compositor GUI content does not
+read the rule (`"auto"` renders on CPU by contract in
+`gui_content_renderer.spl`), and the rule's only GUI reader is the IDE, which
+was not measured at 4K. Moving compositor GUI `auto` to a GPU at 4K is an
+owner decision (vulkan 0.19-0.33x software above). `cuda` is never picked;
+explicit pins are unchanged.
+
+The 152x84 GUI ratchet (`gpu_offload_gui_perf_spec`) after the fix: vulkan
+526, cuda 1221, cuda_vulkan 1192 permille, all within budget.
