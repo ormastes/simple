@@ -8,6 +8,47 @@ For the Windows & macOS cross-platform Caret + Orchestrator verification and
 fix matrix (`src/app/orchestrator/**`, `src/app/llm_caret/**`), see
 [orchestrator_caret_windows_macos.md](orchestrator_caret_windows_macos.md).
 
+## Server + client rows — 2026-12-01 (Claude session)
+
+Against `release/1.0.0` at `ab8d0c19209`, on this aarch64 Linux host. Every
+row is **Rust seed interpreter, diagnostic**: seed
+`~/.cache/simple-interim-seed/f43f68c218e/simple`, sha256 `f5e6d28ee6bb…`.
+`bin/simple` points at it and says it is a bootstrap seed. No native peer
+and no full-CLI binary exist (see the P4 sections below), so none of this is
+native qualification. Every run was capped with `systemd-run --user --scope
+-p MemoryMax=8G -p MemorySwapMax=0` and run one at a time. No source changed.
+
+The "binaries" are two shell wrappers, `orch-seed.sh` (sha256 `d364001c…`)
+and `caret-seed.sh` (sha256 `3f892da8…`). Each one `cd`s to the worktree and
+`exec`s `<seed> run src/app/{orchestrator,llm_caret}/main.spl "$@"`. **They
+send the seed's stderr to a file**, which is the only way the fixture's
+`stderr == ""` check holds, because the seed prints visibility and gc warnings
+on every start. A wrapper's sha is not a pinned compiled binary, so these runs
+do not close todo 495 and do not flip any BLOCKED row. Evidence: the
+`caret1/`, `ccli/` and `cancel/` directories plus the wrappers are in
+`/home/yoon/dev/orch-srv-client-evidence-20261201/` (not committed).
+
+| Row | Command | Result |
+|---|---|---|
+| `caret-serve` start + `caret-client` status/shutdown | Wrapper: `caret-serve --runtime-dir <rt> --config servers.sdn --controller-id ctrl-seed` in the background, then `caret_native_loopback_spec.spl` with `SIMPLE_CARET_LOOPBACK_{BINARY,CONFIG,ROOT,CONTROLLER}` pointing at it | **PASS (seed, diagnostic)**: `executed=1 passed=1`. `server.sdn` appeared about 10 s after start, with `listenAddr 127.0.0.1:39171`. The client printed `status=running` with the expected controller, then `shutdown=stopped`. The server process exited by itself, the runtime dir was removed, and a later `status` returned exit 1 with `orchestrator-caret-server-not-running`. This was a single run, and the margin is thin: the spec bounds each client call at 10 s, and a seed start takes about 5–10 s. |
+| Caret → controller metadata CLI (submit/inspect, replay, conflict, wrong controller, relative exe, extra arg) | `caret_controller_cli_acceptance_spec.spl` with `SIMPLE_CARET_ACCEPTANCE_*` / `SIMPLE_ORCHESTRATOR_ACCEPTANCE_*` set to the wrappers | **5 of 6 passed (seed, diagnostic)**; `outcome=ERROR executed=6 failed=1`. The failure is in "identical replay": the replay submit got `code: controller-timeout` (exit 1). Caret bounds the controller child at 10 s (`orchestrator_client.spl:164`), and here that child is a whole seed start. The same replay passed twice in the manual flow below (caret round trip 14.2–15.0 s, of which the controller child took about 4.7 s). This is classed as a seed-speed timeout rather than a product defect; the bound was not raised. |
+| Controller cancel (no spec case covers it) | `cancel/transcript.txt`: `local-init → submit (caret) → inspect (caret) → cancel → inspect (caret) → cancel again → cancel with the wrong digest → resubmit the same UID (caret) → inspect` | **PASS (seed, diagnostic)**. Cancel returned `intent-cancelled` with `terminationObserved: false`. Inspect then showed `desiredState: cancellation-requested`, `runtimeState: unobserved` and `executionAuthorized: false`. A repeat cancel is idempotent (same receipt, exit 0). A wrong digest is refused with `desired-cancel-source-mismatch` (exit 1, `reconciliationRequired: true`). A resubmit of the cancelled UID is refused through caret with `controller-error` (exit 1). A direct controller call takes about 4.6–6.1 s, and a caret round trip 11.6–15.0 s. |
+| `gateway-stdio-v1` (SSH gateway server) | `echo '{}' \| <seed> run src/app/orchestrator/main.spl gateway-stdio-v1`, with no gateway config | Exit 1, empty stdout: the config load fails first (`~/.config/simple/orchestrator-gateway.sdn` is absent). The SSH round trip stays **BLOCKED** for the reason recorded on 2026-11-26 (the seed has no `rt_stdin_read`/`rt_stdout_write`, so it needs a compiled `simple-orchestrator` peer). That reason was not re-tested today. |
+
+Still open for these rows:
+
+- **Native rows stay NOT_RUN or BLOCKED.** That covers `caret_native_loopback`
+  with a native peer, `caret_controller_cli` with pinned compiled binaries
+  (todo 495), the qualification `--only ssh` row, and the stdio gateway round
+  trip. They wait on a linked `simple-orchestrator` peer or the P4 full CLI.
+  Resume with the same two specs and the same env names, pointed at absolute
+  native binary paths and their sha256 values.
+- **`controller-service-*` was not exercised.** Every verb except install
+  first opens an installed V3 controller local root
+  (`controller_local_root_open_v3`, which is pinned by config digest), and
+  dispatch then needs an enrolled Host. Neither is provisioned on this host
+  (see the blocked-rows table below).
+
 ## Status — 2026-11-29 (Claude session)
 
 Against `release/1.0.0` at `16af389b28d`. Spec evidence below is from the
