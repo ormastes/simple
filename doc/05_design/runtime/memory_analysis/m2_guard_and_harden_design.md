@@ -76,7 +76,12 @@ catch without per-alloc mmap cost.
   refuse a pointer absent from the live map (`heap.rs:266-280`); the debug
   allocator additionally checks `QUARANTINE` on that miss and reports "double
   free of quarantined block, freed at <freed_at>" — a strict upgrade of the
-  existing gate, not a new one.
+  existing gate, not a new one. Implemented 2026-12-02 (todo 625) in both
+  `runtime_memory.c` and `interpreter_extern/memory.rs`: the diagnostic
+  names the address, size and free distance (sites are not tracked, so no
+  `<freed_at>`) and the process exits 86. It had been a silent refusal,
+  which hid real double frees under HARDEN. A double free after the block
+  left the ring, or a foreign pointer, is still not reported (see todo 625).
 - `mem_guard_looks_poisoned(bytes) -> bool` (a run of 0xDE) lets fixtures
   assert read-after-free without needing a real page fault.
 

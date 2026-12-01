@@ -10,6 +10,7 @@ const volatile int rt_alloc_observer_memory_owner_v1 = 1;
  */
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include "runtime_env_owned.h"
 #include <string.h>
@@ -315,18 +316,23 @@ int32_t rt_transient_raw_scope_end(void) {
  * rt_free can recover the block's length without changing the rt_free ABI.
  * rt_free then poisons the user bytes with 0xDE and defers the real free()
  * into a small fixed-size FIFO quarantine ring instead of releasing the
- * block immediately; a double-free of a pointer still sitting in the ring
- * is refused (no-op) rather than acted on twice.
+ * block immediately. A second free of a pointer still sitting in the ring
+ * is a double free: it prints a diagnostic and exits the process with
+ * RT_MEM_HARDEN_DOUBLE_FREE_EXIT (todo 625 -- a silent refusal here hid
+ * real double frees that glibc caught without HARDEN).
  */
 
 #define RT_MEM_HARDEN_POISON_BYTE 0xDE
 #define RT_MEM_HARDEN_HEADER_BYTES (sizeof(size_t))
 #define RT_MEM_QUARANTINE_SLOTS 64
+/* Distinct from glibc's own double-free abort (SIGABRT, 134). */
+#define RT_MEM_HARDEN_DOUBLE_FREE_EXIT 86
 
 typedef struct RtMemQuarantineSlot {
     uint8_t* user_ptr;  /* pointer as handed out by rt_alloc / seen by rt_free */
     uint8_t* base_ptr;  /* real malloc'd base (user_ptr - header); NULL = empty slot */
     size_t size;        /* user-visible size, for poisoning + tamper scan */
+    size_t seq;         /* rt_mem_quarantine_write value when it was quarantined */
 } RtMemQuarantineSlot;
 
 static RtMemQuarantineSlot rt_mem_quarantine[RT_MEM_QUARANTINE_SLOTS];
@@ -340,13 +346,27 @@ static int rt_mem_harden_enabled(void) {
     return cached;
 }
 
-static int rt_mem_quarantine_contains(uint8_t* ptr) {
+static RtMemQuarantineSlot* rt_mem_quarantine_find(uint8_t* ptr) {
     for (size_t i = 0; i < RT_MEM_QUARANTINE_SLOTS; i++) {
         if (rt_mem_quarantine[i].base_ptr != NULL && rt_mem_quarantine[i].user_ptr == ptr) {
-            return 1;
+            return &rt_mem_quarantine[i];
         }
     }
-    return 0;
+    return NULL;
+}
+
+/* A second free of a block still in the quarantine ring. Fail loudly: the
+ * allocation and first-free sites are not tracked, so the address, size and
+ * free distance are what the diagnostic can name. */
+static void rt_mem_harden_double_free(const RtMemQuarantineSlot* slot) {
+    fprintf(stderr,
+            "SIMPLE_MEM_HARDEN: double free of block %p (size %zu bytes); "
+            "first freed %zu free(s) ago and still quarantined "
+            "(alloc/free sites not tracked)\n",
+            (void*)slot->user_ptr, slot->size,
+            rt_mem_quarantine_write - slot->seq);
+    fflush(stderr);
+    _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
 }
 
 /* FIFO by construction: slot index cycles 0..N-1 as writes happen, so the
@@ -362,6 +382,7 @@ static void rt_mem_quarantine_push(uint8_t* user_ptr, uint8_t* base_ptr, size_t 
     slot->user_ptr = user_ptr;
     slot->base_ptr = base_ptr;
     slot->size = size;
+    slot->seq = rt_mem_quarantine_write;
     rt_mem_quarantine_write++;
 }
 
@@ -618,9 +639,9 @@ static void rt_free_struct_unregistered(uint8_t* ptr) {
         return;
     }
     if (rt_mem_harden_enabled()) {
-        if (rt_mem_quarantine_contains(ptr)) {
-            /* Double free of a quarantined block: refused, not acted on. */
-            return;
+        RtMemQuarantineSlot* quarantined = rt_mem_quarantine_find(ptr);
+        if (quarantined != NULL) {
+            rt_mem_harden_double_free(quarantined);
         }
         rt_persistent_raw_unregister(ptr);
         rt_transient_raw_erase(ptr);
