@@ -171,7 +171,7 @@ sub admit_auxiliary {
         exists($generations{$sha}) or die "CURRENT has no authenticated generation\n";
         if (@rows) {
             my $version = shift @rows;
-            $version =~ /\Asimple-compile-event-cursor-v([123])\z/ or die "invalid SCV cursor version\n";
+            $version =~ /\Asimple-compile-event-cursor-v([1234])\z/ or die "invalid SCV cursor version\n";
             my $v = $1; my %cursor;
             for my $row (@rows) {
                 my ($key, $value) = split /=/, $row, 2;
@@ -181,6 +181,7 @@ sub admit_auxiliary {
             my @keys = qw(git_head filesystem_rows filesystem_digest inventory_digest inventory_generation);
             push @keys, qw(untracked_src_digest untracked_test_digest) if $v >= 2;
             push @keys, 'untracked_membership_digest' if $v >= 3;
+            push @keys, 'untracked_examples_tooling_digest' if $v >= 4;
             join(',', sort keys %cursor) eq join(',', sort @keys) or die "SCV cursor fields differ\n";
             $cursor{git_head} =~ /\A[0-9a-f]{40}\z/ && $cursor{filesystem_rows} =~ /\A[0-9]+\z/ &&
                 $cursor{inventory_digest} eq $sha && $cursor{inventory_generation} eq $generations{$sha}
