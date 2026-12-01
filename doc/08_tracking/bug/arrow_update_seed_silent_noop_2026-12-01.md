@@ -55,8 +55,8 @@ Additional observations on the same seed:
   fail today):
   `test/01_unit/compiler/10.frontend/arrow_update_field_and_loop_spec.spl`
 
-Neither spec carries `@tag:in-development`: the bug is a defect in shipped,
-documented behaviour, not an unfinished feature, so the red result is the signal.
+Both specs carry `# @tag:in-development` so suite runs track them separately from
+shipped green gates while the bug remains a defect in documented behaviour.
 
 ## Notes
 

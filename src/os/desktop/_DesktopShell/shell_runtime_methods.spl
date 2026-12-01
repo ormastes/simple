@@ -427,25 +427,32 @@ impl DesktopShell:
 
     me runtime_content_frames(scene_revision: i64) -> [WmContentFrame]:
         var frames: [WmContentFrame] = []
-        for surface in self.compositor.surfaces:
+        # Stage3 materializes `self.compositor.method()` receivers as
+        # discardable copies (same pattern as line 196); keep gui_content_engines
+        # in a local handle during the render pass and commit it back once.
+        var compositor = self.compositor
+        var gui_engines = compositor.gui_content_engines
+        var touched_gui_engines = false
+        for surface in compositor.surfaces:
             if surface.visible:
                 val content_w = surface.width - 8
                 val content_h = surface.height - 36
                 if content_w > 0 and content_h > 0:
                     if surface.content_kind == WM_CONTENT_KIND_GUI_SESSION:
-                        val registry_index = self.compositor.gui_content_index(
+                        val registry_index = compositor.gui_content_index(
                             surface.content_handle
                         )
                         if registry_index >= 0:
                             var session = UISession.new(
-                                self.compositor.gui_content_trees[registry_index]
+                                compositor.gui_content_trees[registry_index]
                             )
-                            val focused_id = self.compositor.gui_content_focused_ids[registry_index]
+                            val focused_id = compositor.gui_content_focused_ids[registry_index]
                             if focused_id != "":
                                 session.dispatch(UIEvent.FocusEvent(
                                     focused_id, "focus"
                                 ))
-                            frames.push(self.compositor.gui_content_engines.render_selected(
+                            touched_gui_engines = true
+                            frames.push(gui_engines.render_selected(
                                 session, surface.id.to_text(), "", 0, 0,
                                 content_w, content_h, scene_revision,
                                 surface.content_revision, [], "cpu"
@@ -519,6 +526,9 @@ impl DesktopShell:
                                 surface.content_revision,
                                 content_theme_id
                             ))
+        if touched_gui_engines:
+            compositor.gui_content_engines = gui_engines
+            self.compositor = compositor
         frames
 
     fn runtime_scene_snapshot() -> SharedWmScene:
