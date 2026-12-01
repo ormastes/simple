@@ -463,7 +463,7 @@ comparison. The previously reported three paired observations remain a pilot.
 [Candidate build](https://github.com/ormastes/simple/actions/runs/46600202329)
 
 The FreeBSD x64 VM built and ran Hello from repair revision
-1f09ae35baa183a400e7f4a2af625aae5861a0a1. Its provisionally admitted rung-1
+1f09ae35baa183a400e7f4a2af625aae5861a0a1. Its provisional rung-1
 image was verified against the retained attempt and published asset. SHA-256
 0cea7f15b1e5ed253659d29ebf5627bc9f23979b2e5be20b24756d9b3fa6f59a identifies
 the image. [FreeBSD ladder job](https://github.com/ormastes/simple/actions/runs/46604297222/job/142493049136)
