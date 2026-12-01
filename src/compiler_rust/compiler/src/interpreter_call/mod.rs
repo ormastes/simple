@@ -207,6 +207,25 @@ fn value_matches_type(value: &Value, ty: &Type) -> bool {
     }
 }
 
+/// The generic class or enum whose static methods a mangled `Owner__m` call
+/// name denotes: just the two fields scoring reads, so a `ClassDef` and an
+/// `EnumDef` (enums are not in the `classes` table) share one path.
+#[derive(Clone, Copy)]
+struct StaticOwner<'a> {
+    generic_params: &'a [String],
+    methods: &'a [FunctionDef],
+}
+
+impl<'a> StaticOwner<'a> {
+    fn of_class(class: &'a ClassDef) -> Self {
+        Self { generic_params: &class.generic_params, methods: &class.methods }
+    }
+
+    fn of_enum(def: &'a EnumDef) -> Self {
+        Self { generic_params: &def.generic_params, methods: &def.methods }
+    }
+}
+
 /// The type parameters in scope for one candidate's parameter types: its own
 /// (`fn f<T>`) plus, for a static method reached by its mangled `Class__m`
 /// name, the owning class's (`class Box<T>: static fn make(v: T)`). The
@@ -219,10 +238,10 @@ struct ScopeParams<'a> {
 }
 
 impl<'a> ScopeParams<'a> {
-    fn of(func: &'a FunctionDef, owner: Option<&'a ClassDef>) -> Self {
+    fn of(func: &'a FunctionDef, owner: Option<StaticOwner<'a>>) -> Self {
         Self {
             own: &func.generic_params,
-            class: owner.map_or(&[][..], |class| static_method_class_params(func, class)),
+            class: owner.map_or(&[][..], |owner| static_method_class_params(func, owner)),
         }
     }
 
@@ -249,35 +268,111 @@ impl<'a> ScopeParams<'a> {
 /// methods (same name and declaration span), else none. Per candidate: the
 /// overload set of a mangled name is keyed process-wide, so another module's
 /// non-generic `Box` contributes its own `Box__make` to the same set.
-fn static_method_class_params<'a>(func: &FunctionDef, class: &'a ClassDef) -> &'a [String] {
+fn static_method_class_params<'a>(func: &FunctionDef, class: StaticOwner<'a>) -> &'a [String] {
     let declared_here = class
         .methods
         .iter()
         .any(|m| m.name == func.name && m.span == func.span);
     if declared_here {
-        &class.generic_params
+        class.generic_params
     } else {
         &[]
     }
 }
 
-/// The generic class whose static method a mangled `Class__m` call name
-/// denotes, resolved through the call site's `classes` table (the same table
-/// the registration wrote). `None` for a plain name, a non-generic class, or
-/// a prefix that names no class declaring a static `m`. Every `__` position
-/// is tried, since an owner-mangled class name itself contains `__`.
-fn mangled_static_owner_class<'a>(name: &str, classes: &'a HashMap<String, Arc<ClassDef>>) -> Option<&'a ClassDef> {
+/// The generic class or enum whose static method a mangled `Owner__m` call
+/// name denotes, resolved through the call site's `classes` / `enums` tables
+/// (the same tables the registration wrote). `None` for a plain name, a
+/// non-generic owner, or a prefix that names no owner declaring a static `m`.
+/// Every `__` position is tried, since an owner-mangled name itself contains
+/// `__`.
+fn mangled_static_owner<'a>(
+    name: &str,
+    classes: &'a HashMap<String, Arc<ClassDef>>,
+    enums: &'a HashMap<String, Arc<EnumDef>>,
+) -> Option<StaticOwner<'a>> {
     name.match_indices("__").find_map(|(at, _)| {
         let (prefix, method) = (&name[..at], &name[at + 2..]);
         if prefix.is_empty() || method.is_empty() {
             return None;
         }
-        let class = classes.get(prefix)?;
-        let has_static = class.methods.iter().any(|m| {
+        let owner = match classes.get(prefix) {
+            Some(class) => StaticOwner::of_class(class),
+            None => StaticOwner::of_enum(enums.get(prefix)?),
+        };
+        let has_static = owner.methods.iter().any(|m| {
             m.name == method && (m.is_static || !m.params.iter().any(|p| p.name == METHOD_SELF))
         });
-        (!class.generic_params.is_empty() && has_static).then_some(&**class)
+        (!owner.generic_params.is_empty() && has_static).then_some(owner)
     })
+}
+
+/// Static method `method` of the class the calling module's import binds to
+/// `class`: walks the module's import binding (and re-export facades, bounded)
+/// to the declaring owner and takes that owner's `<identity>__method`.
+fn imported_class_static(
+    class: &str,
+    method: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<Arc<FunctionDef>> {
+    let current = CURRENT_EXEC_MODULE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| Arc::from("<entry>"));
+    let (mut owner, mut source) =
+        crate::interpreter::owner_bindings(&current).and_then(|b| b.get(class).map(std::borrow::Cow::into_owned))?;
+    for _ in 0..16 {
+        let identity = crate::interpreter::flatten_owner_mangled_name(&owner, &source);
+        if let Some(def) = functions.get(&format!("{identity}__{method}")) {
+            return Some(Arc::clone(def));
+        }
+        let (next_owner, next_source) =
+            crate::interpreter::owner_bindings(&owner).and_then(|b| b.get(&source).map(std::borrow::Cow::into_owned))?;
+        if next_owner == owner && next_source == source {
+            return None;
+        }
+        owner = next_owner;
+        source = next_source;
+    }
+    None
+}
+
+/// Static method `Class__m` of a class whose name several modules declare.
+/// Registration then stores each one under its owner identity
+/// (`<identity>__m`), so the bare `Class__m` names none of them. The class the
+/// calling scope binds to `Class` (its import) picks the owner. With no
+/// binding in scope and two or more owner-mangled candidates the reference is
+/// ambiguous, which is an error rather than "not found". `None` when `name`
+/// is not such a reference.
+fn scoped_static_function(
+    name: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Result<Option<Arc<FunctionDef>>, CompileError> {
+    for (at, _) in name.match_indices("__") {
+        let (class, method) = (&name[..at], &name[at + 2..]);
+        if class.is_empty() || method.is_empty() {
+            continue;
+        }
+        if let Some(def) = imported_class_static(class, method, functions) {
+            return Ok(Some(def));
+        }
+        let suffix = format!("__{name}");
+        let mut owners: Vec<&str> = functions
+            .keys()
+            .filter(|key| key.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX) && key.ends_with(&suffix))
+            .map(String::as_str)
+            .collect();
+        if owners.len() > 1 {
+            owners.sort_unstable();
+            return Err(CompileError::semantic_with_context(
+                format!("reference to `{name}` is ambiguous: {} modules declare class `{class}`", owners.len()),
+                ErrorContext::new()
+                    .with_code(codes::UNDEFINED_FUNCTION)
+                    .with_help(format!("import one `{class}` into this module, or qualify the call through the module that declares it"))
+                    .with_note(format!("candidates: {}", owners.join(", "))),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// Score of `value` against a parameter type `ty` that mentions one of the
@@ -319,11 +414,11 @@ fn generic_position_score(value: &Value, ty: &Type, params: ScopeParams<'_>) -> 
 /// the choice never depends on declaration order. A class-level parameter
 /// counts for a static method whose parameter types spell it
 /// (`static fn make(v)` over `static fn make(v: T)` in `class Box<T>`).
-fn fewer_type_params(new: &FunctionDef, best: &FunctionDef, class: Option<&ClassDef>) -> bool {
+fn fewer_type_params(new: &FunctionDef, best: &FunctionDef, class: Option<StaticOwner<'_>>) -> bool {
     ScopeParams::of(new, class).generic_count(new) < ScopeParams::of(best, class).generic_count(best)
 }
 
-fn overload_score(func: &FunctionDef, class: Option<&ClassDef>, values: &[Value]) -> Option<usize> {
+fn overload_score(func: &FunctionDef, class: Option<StaticOwner<'_>>, values: &[Value]) -> Option<usize> {
     // A parameter type is spelled in the CANDIDATE's module: score an
     // owner-exact class instance (`__spl_flat_...`) through that scope.
     let owner_exact = crate::interpreter::renamed_classes_present()
@@ -339,7 +434,7 @@ fn overload_score(func: &FunctionDef, class: Option<&ClassDef>, values: &[Value]
     overload_score_in_scope(func, class, values)
 }
 
-fn overload_score_in_scope(func: &FunctionDef, class: Option<&ClassDef>, values: &[Value]) -> Option<usize> {
+fn overload_score_in_scope(func: &FunctionDef, class: Option<StaticOwner<'_>>, values: &[Value]) -> Option<usize> {
     // Defaulted parameters are optional at the call site: `fn f(a, b = 1)`
     // called with one value must still score, otherwise any overloaded fn
     // whose signature carries a default becomes uncallable with the defaults
@@ -1055,7 +1150,7 @@ fn type_mentions_param(ty: &Type, params: &[String]) -> bool {
 fn provable_class_rejection(
     candidates: &[Arc<FunctionDef>],
     values: &[Value],
-    class: Option<&ClassDef>,
+    class: Option<StaticOwner<'_>>,
 ) -> Option<String> {
     let owner_exact = crate::interpreter::renamed_classes_present()
         && values.iter().any(|value| {
@@ -1155,7 +1250,7 @@ fn no_matching_overload_error(name: &str, rejected_class: &str) -> CompileError 
 fn select_overload(
     candidates: &[Arc<FunctionDef>],
     values: &[Value],
-    class: Option<&ClassDef>,
+    class: Option<StaticOwner<'_>>,
 ) -> Option<Arc<FunctionDef>> {
     let mut best: Option<(usize, Arc<FunctionDef>)> = None;
     for func in candidates {
@@ -1684,7 +1779,7 @@ fn evaluate_identifier_user_call(
             // interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
             // A mangled `Class__m` static-method call scores the candidates the
             // class declares with the class's type parameters in scope.
-            let static_owner = mangled_static_owner_class(name, classes);
+            let static_owner = mangled_static_owner(name, classes, enums);
             let rejected_class = provable_class_rejection(&overloads, &evaluated_args, static_owner);
             let selected = select_overload(&own, &evaluated_args, static_owner)
                 .or_else(|| select_overload(&overloads, &evaluated_args, static_owner))
@@ -1916,6 +2011,21 @@ fn evaluate_identifier_user_call(
     if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
         refuse_reevaluation(name, "lazy-import retry", &pre_evaluated)?;
         return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
+    }
+
+    // `Box__make(..)` where several modules declare `class Box`: each Box is
+    // registered under its owner identity, so no bare `Box__make` exists. Follow
+    // the class `Box` names in the calling scope.
+    if let Some(def) = scoped_static_function(name, functions)? {
+        refuse_reevaluation(name, "owner-scoped static method", &pre_evaluated)?;
+        let callee = Value::Function {
+            name: name.clone(),
+            def,
+            captured_env: Env::shared_empty(),
+        };
+        if let Some(result) = call_value_as_callable_once(callee, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
+            return Ok(result);
+        }
     }
 
     // If we reach here with an identifier name, the function is not found
