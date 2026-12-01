@@ -488,3 +488,17 @@ The [configured signed Tile receipt](evidence/configured_signed_tile_gb10_2026-1
 The [configured CUDA wide Tile receipt](evidence/cuda_two_slot_tile_16x16x8_ready_gb10_2026-11-30.sdn) records both staged schedules, 16×16×8 and 2×2×2, and their owned stores on GB10 under the same strict selector. Configured Vulkan and authored frontend qualification remain open.
 
 The [strict CUDA SelectionTile copy receipt](evidence/cuda_selection_tile_copy_strict_gb10_2026-11-30.sdn) verifies native scan and Tile arithmetic with a host gather, empty selections, zero output width, capacity refusal and retry. It compares logical results with CUDA Hybrid and checks actual byte counts, ticket generations and one-time consumption. Vulkan copy and resident qualification are separate.
+
+## Deferred release qualification
+
+### TODO 719
+
+Qualify authored DataFrame and Tile execution with release-matched LLVM.
+
+Run the [authored LLVM driver fixture](../../test/fixtures/compiler/ready_authored_driver_llvm.spl) and the [cooperative Tile fixture](../../test/fixtures/compiler/tile_two_slot_cooperative/main.spl) against a release-matched compiler and runtime. Verify declaration-bound call ownership, typed DataFrame results, cooperative Tile results, and the negative fixtures. The earlier full LLVM build exceeded 150 minutes. Partial HIR, parser, and FFI checks leave this item open.
+
+### TODO 720
+
+Run the compiler library MCP and LSP smoke checks with an admitted self-hosted CLI.
+
+Use the admitted release runtime to run `check src/compiler`, `check src/lib`, `check src/app/mcp`, and `check src/app/simple_lsp_mcp`. Run `SIMPLE_LIB=src <runtime> test test/02_integration/app/mcp_stdio_integration_spec.spl --mode=interpreter` and the applicable native MCP smoke checks. Keep diagnostic hand-linked CLI and seed results scoped to their original runs.
