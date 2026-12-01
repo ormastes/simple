@@ -514,3 +514,36 @@ Spec: `test/01_unit/browser_engine/form_control_chrome159_geometry_spec.spl`
   overflowed sub-expression yields none (index 0), not an abort.
 - Each plan cache is dropped once it holds 4096 plans. Text `.length` / `.len()`
   count bytes, matching byte indexing `s[i]`.
+
+## JS libraries in the page engine (2026-12-01, lane work/js-libs-gui-effects-20261201)
+
+Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
+~80 s, BrowserSession page per it). Engine: `src/lib/nogc_sync_mut/js/engine/`.
+
+- **Global object.** `window`/`globalThis`/top-level `this` are one namespace:
+  an identifier miss falls back to the window object's slot, and a window
+  property miss falls back to the global scope (`interpreter_eval.spl`
+  identifier arm, `interpreter_object.spl` `get_object_property` tail). UMD
+  bundles write `root.X = ...` and read `X` bare.
+- **Builtin values.** Native method stubs are cached per name as hidden globals
+  (`_cached_native_value`, `__simple_native_*`) — never `_register_native` on a
+  hot read, it grows the function table per read. `NATIVE_PROTO_METHOD` (-2001)
+  = `Array.prototype.slice` & co; `NATIVE_STATIC_METHOD` (-2002) = `Object.keys`
+  read as a value; it re-enters `eval_call` by NAME (`Member(Identifier(ctor))`),
+  so it is only listed for statics a by-name arm implements (`_is_call_site_static`).
+- **Trap: stub recursion.** A proto-method stub that re-dispatches through
+  `eval_call` lands in `_member_call_fallback` on a miss, which calls the stub
+  again — stack overflow (underscore/handlebars, rc=134). Answer such methods
+  directly in `_invoke_proto_method` (hasOwnProperty, propertyIsEnumerable,
+  isPrototypeOf, toString, call/apply/bind).
+- **Accessors.** `Object.defineProperty` get/set live in hidden
+  `__simple_get_<k>` / `__simple_set_<k>` slots; reads/writes consult them only
+  when `has_accessors` is set (cold path). Getters in object literals are NOT
+  implemented.
+- **Unary `+`** did not parse (`+"5"` was `undefined + "5"`); fixed in
+  `_js_parser_binary_operator_is_unary` with a `a++ + b` guard. ToPrimitive now
+  runs for unary +/-/~ and numeric binary ops, gated on an object operand first.
+- **Probe harness.** Seed `run` of a driver that opens a `BrowserSession` and
+  evaluates a library file, then a probe that assigns `__r`; read globals via
+  `window.X`. Simple string literals interpolate `{...}` — escape JS object
+  literals as `{{ }}` in specs.
