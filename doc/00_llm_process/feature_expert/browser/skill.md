@@ -547,3 +547,20 @@ Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
   evaluates a library file, then a probe that assigns `__r`; read globals via
   `window.X`. Simple string literals interpolate `{...}` — escape JS object
   literals as `{{ }}` in specs.
+- **Library sanity suite** (2026-12-01): `test/03_system/feature/js/libs/` —
+  one green `*_sanity_spec.spl` + one `@tag:in-development` spec per area
+  (utility, date, template, ui, chart), fixtures + licenses in
+  `test/fixtures/js/libs/`. Each `it` loads fixtures into a BrowserSession page
+  (`run_after_libraries`), 30-220 s per file. Flip an in-development scenario
+  by moving it to the sanity file; open rows are todo 527-534.
+- **ES2015 params** are lowered in the PARSER (`_js_parser_lower_params`):
+  defaults/rest/destructuring become a JS prologue on the body source. The
+  interpreter still binds params by plain name — keep it that way (perf lane).
+- **Date/Map/Set/WeakMap/WeakSet** are JS source (`JS_BUILTIN_POLYFILL_SOURCE`,
+  `interpreter_object.spl`) installed on the first identifier miss of one of
+  those names. Date is UTC with a deterministic clock (`NATIVE_CLOCK_NOW` =
+  2026-01-01Z + `timer_current_time_ms`, so `advance_time` moves it).
+  keys/values/entries return arrays — no iterator protocol yet (todo 533).
+- **Trap: `splice`/`pop` leave stale index slots** (length drops, storage does
+  not), so `slice()`/`JSON.stringify` still see removed elements. Polyfills must
+  rebuild arrays instead of splicing until todo 532 lands.
