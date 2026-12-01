@@ -1188,7 +1188,6 @@ impl<'a> MirLowerer<'a> {
                 None => None,
                 Some(candidates) => {
                     let arg_tys: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
-                    let exact = candidates.iter().find(|(param_tys, _)| *param_tys == arg_tys);
                     // No exact match: the ONE candidate whose every other slot
                     // is an Any parameter (a generic `T` lowers to a
                     // registered `HirType::Any`, not the `TypeId::ANY`
@@ -1218,6 +1217,30 @@ impl<'a> MirLowerer<'a> {
                             .zip(&arg_tys)
                             .any(|(p, a)| p != a && is_class(*p) && is_class(*a))
                     };
+                    // Every OTHER same-arity candidate provably rejects the
+                    // call (see `provably_rejects`).
+                    let others_reject = |selected: &String| {
+                        candidates
+                            .iter()
+                            .filter(|(param_tys, mangled)| mangled != selected && param_tys.len() == arg_tys.len())
+                            .all(|(param_tys, _)| provably_rejects(param_tys))
+                    };
+                    // An Any-typed argument (an untyped parameter relayed as
+                    // `relay(v) -> kind(v)`) "exactly" matches an Any slot --
+                    // a generic `T` or an untyped parameter -- but the
+                    // interpreter dispatches on the RUNTIME value, so
+                    // `kind(o: Other)` would run for an `Other`. With an Any
+                    // argument the exact match is therefore taken only when
+                    // every other same-arity candidate provably rejects the
+                    // call; otherwise the call falls through to the error and
+                    // the module demotes, matching the interpreter.
+                    // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30
+                    // (probe `a`).
+                    let any_arg = arg_tys.iter().any(|a| is_any_slot(*a));
+                    let exact = candidates
+                        .iter()
+                        .find(|(param_tys, _)| *param_tys == arg_tys)
+                        .filter(|(_, mangled)| !any_arg || others_reject(mangled));
                     let generic_fit = || {
                         let fits = |param_tys: &[TypeId]| {
                             param_tys.len() == arg_tys.len()
@@ -1228,11 +1251,7 @@ impl<'a> MirLowerer<'a> {
                             (Some(only), None) => only,
                             _ => return None,
                         };
-                        candidates
-                            .iter()
-                            .filter(|(param_tys, mangled)| mangled != &only.1 && param_tys.len() == arg_tys.len())
-                            .all(|(param_tys, _)| provably_rejects(param_tys))
-                            .then_some(only)
+                        others_reject(&only.1).then_some(only)
                     };
                     // No exact type match (args may have inferred as Any): if the
                     // arity singles out one candidate, that is still unambiguous.
