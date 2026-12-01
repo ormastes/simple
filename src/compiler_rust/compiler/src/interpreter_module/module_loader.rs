@@ -647,7 +647,7 @@ fn is_declared_friend_path(friends: &[Vec<String>], caller_raw: &str) -> bool {
 /// `friend` package (`lib.nogc_sync_mut.io`), while keeping non-friends rejected.
 fn is_bs_p2_2_friend_legacy(owner: &str, name: &str) -> bool {
     let clean_owner = clean_visibility_path(owner);
-    clean_owner.ends_with("src/lib/nogc_sync_mut/task_runner/distributed_operation_owner_health_v2.spl")
+    clean_owner.ends_with("src/lib/common/task_runner/distributed_operation_owner_health_v2.spl")
         && matches!(
             name,
             "operation_health_end_v2"
