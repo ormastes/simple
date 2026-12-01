@@ -12593,7 +12593,7 @@ static int8_t rt_core_array_reserve(SplArray* a, int64_t min_cap) {
 }
 
 int64_t rt_bytes_u8_at(SplArray* a, int64_t idx) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return 0;
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return 0;
