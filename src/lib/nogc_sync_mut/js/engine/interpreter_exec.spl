@@ -11,6 +11,7 @@ use std.js.types.ast_types.SwitchCase
 use std.js.engine.interpreter_types.{JS_MAX_NESTING, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 
 fn _stmt_is_lexical_decl(stmt: JsStatement) -> bool:
@@ -194,6 +195,18 @@ impl JsInterpreter:
                             i = i + 1
                     _: pass_dn
             JsExpression.ArrayPattern(elements):
+                # `var [a, b] = gen()` destructures any iterable, taking only
+                # one value per slot unless a rest element wants them all.
+                var want = elements.len()
+                for el in elements:
+                    match el:
+                        JsExpression.SpreadElement(_): want = -1
+                        _: pass_dn
+                match self.iterable_values_up_to(value, want):
+                    Ok(Some(values)):
+                        self._bind_pattern(pattern, JsValue.Array(id: self.object_store.create_array_from(values)), env)
+                        return
+                    _: pass_dn
                 match value:
                     JsValue.Array(id):
                         var i = 0
@@ -653,7 +666,7 @@ impl JsInterpreter:
                     self.set_object_property(id, "__simple_stream_cursor", JsValue.Number(v: (cursor + i).to_f64()))
                     self.set_object_property(id, "readableLength", JsValue.Number(v: (length - i).to_f64()))
                 else:
-                    self.logger.warn("for...of requires an iterable")
+                    return self.exec_for_of_iterator(binding, iter_val, body, env)
             _:
                 self.logger.warn("for...of requires an iterable")
         Ok(result)

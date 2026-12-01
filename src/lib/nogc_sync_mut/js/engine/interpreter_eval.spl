@@ -19,6 +19,8 @@ use std.js.node.buffer_module.{buffer_byteLength}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_BUILTIN_POLYFILL_SOURCE, _js_is_polyfilled_builtin}
 use std.js.engine.parser.{js_parse_program_subset}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.js.builtins.array.{array_isArray, array_from_values}
 
 # Binary operators whose operands go through ToNumber (so objects first
@@ -36,6 +38,12 @@ impl JsInterpreter:
     # ── JsExpression evaluation ────────────────────────────────────────────
 
     me eval_expression(expr: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        # Inside a coroutine leaf, at the leaf's own call depth: memoize so a
+        # resumed statement does not evaluate its finished parts again.
+        if self.co_memo_stack == self.call_stack.len():
+            if not self.co_memo_reentry:
+                return self._co_memo_eval(expr, env)
+            self.co_memo_reentry = false
         val env_count = self.env_stack.next_id
         if env_count != self.execution_env_seen:
             self._charge_new_scopes()
@@ -893,6 +901,15 @@ impl JsInterpreter:
 
     # Unary operators
     me eval_unary(op: text, operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        # Coroutine suspension points (jobs/coroutine.spl).
+        if op == "await":
+            return self.eval_await(operand, env)
+        if op == "yield":
+            return self.eval_yield(operand, env)
+        if op == "yield*":
+            return self.eval_yield_star(operand, env)
+        if op == "for-await":
+            return Err(js_script_error("SyntaxError: for await is only valid in async functions"))
         if op == "typeof":
             match operand:
                 JsExpression.Identifier(name):
@@ -1816,7 +1833,9 @@ impl JsInterpreter:
                     val arg = self.eval_expression(args[0], env)?
                     if self.control_thrown:
                         return Ok(JsValue.Undefined)
-                    val iterated_opt = self._js_iteration_values(arg, env)?
+                    var iterated_opt = self._js_iteration_values(arg, env)?
+                    if iterated_opt.is_none():
+                        iterated_opt = self.spread_iterable_values(arg)?
                     if val Some(iterated) = iterated_opt:
                         items = iterated
                     else:
@@ -2019,6 +2038,9 @@ impl JsInterpreter:
                     if err_proto >= 0:
                         return Ok(self._construct_builtin_error(fn_id, err_proto, arg_vals))
                     val js_fn = self.functions[fn_id]
+                    # A compiled function runs on the bytecode tier (bytecode_tier.spl).
+                    if self._bytecode_index(fn_id) >= 0:
+                        return self._invoke_function_with_this(fn_id, arg_vals, env, this_val_for_call)
                     # Create function scope from closure env
                     val fn_env = self.env_stack.create_env(js_fn.closure_env)
                     val functions_before = self.functions.len()
@@ -2044,6 +2066,12 @@ impl JsInterpreter:
                     if js_fn.is_arrow:
                         this_val = self._arrow_lexical_this(js_fn.closure_env)
                     self.env_stack.define_var(fn_env, "this", this_val)
+
+                    # async function / generator: the call returns a promise
+                    # or generator object; the body runs as a coroutine.
+                    val co_kind = js_coroutine_kind(js_fn.body)
+                    if co_kind != JS_CO_NONE:
+                        return Ok(self._co_start(co_kind, fn_id, fn_env, this_val))
 
                     # Push call frame
                     if self.js_nesting >= JS_MAX_CALL_NESTING:

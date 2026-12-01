@@ -271,6 +271,29 @@ pub(super) struct PendingSpecialization {
 
 pub type MirLowerResult<T> = Result<T, MirLowerError>;
 
+/// One lambda body being lowered (see `MirLowerer::lambda_frames`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LambdaFrame {
+    /// The return type of the lambda's outlined function.
+    pub(super) return_type: TypeId,
+    /// The HIR type of the lambda body (`return_type` folds nil, void and
+    /// bool bodies into I64).
+    pub(super) body_type: TypeId,
+    /// `defer` stack length when the lambda body began: defers above it are
+    /// the lambda's own and run on every exit from the lambda.
+    pub(super) defer_depth: usize,
+}
+
+/// One inlined BDD example (`it`/`test`/... lowered by the HIR to
+/// `rt_bdd_it_start_rv`, body, `rt_bdd_it_end` in the ENCLOSING function).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExampleScope {
+    /// The block holding `rt_bdd_it_end`: a `return` in the body jumps here.
+    pub(super) exit: crate::mir::BlockId,
+    /// `lambda_frames.len()` when the example began; the innermost scope wins.
+    pub(super) lambda_depth: usize,
+}
+
 /// Lowers HIR to MIR with explicit state tracking
 pub struct MirLowerer<'a> {
     pub(super) state: LowererState,
@@ -453,6 +476,16 @@ pub struct MirLowerer<'a> {
     /// (`recover_receiver_type`): `val f = \i: xs[i]` read `f`'s own slot type
     /// for `i` and indexed with the tagged word.
     pub(super) lambda_param_types: Vec<(usize, TypeId)>,
+    /// Lambda bodies being lowered, innermost last. A `return` inside a lambda
+    /// body leaves the lambda, so it is typed by the return type the outlined
+    /// function DECLARES (see `expand_with_outlined`), never by the enclosing
+    /// function, and runs none of the enclosing function's contracts, defers
+    /// or drops.
+    pub(super) lambda_frames: Vec<LambdaFrame>,
+    /// Inlined BDD examples being lowered, innermost last. A `return` in an
+    /// example body leaves the EXAMPLE (jumps to its `rt_bdd_it_end`), not the
+    /// enclosing function.
+    pub(super) example_scopes: Vec<ExampleScope>,
     /// HIR functions indexed by name for generic/const-generic specialization.
     pub(super) hir_functions_by_name: HashMap<String, HirFunction>,
     /// Queue of specialized HIR functions discovered while lowering call sites.
@@ -524,6 +557,8 @@ impl<'a> MirLowerer<'a> {
             array_push_returns_header: false,
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
+            lambda_frames: Vec::new(),
+            example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
@@ -583,6 +618,8 @@ impl<'a> MirLowerer<'a> {
             array_push_returns_header: false,
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
+            lambda_frames: Vec::new(),
+            example_scopes: Vec::new(),
             decision_counter: 0,
             condition_counters: HashMap::new(),
             path_counter: 0,
@@ -2388,6 +2425,26 @@ impl<'a> MirLowerer<'a> {
         self.state.try_defer_stack_mut().map(|stack| stack.push(body))
     }
 
+    /// Emit the defers registered at or above `depth` in LIFO order, keeping
+    /// the tail value (see `emit_deferred_blocks`). Used on a lambda's exits:
+    /// the lambda's own defers, never the enclosing function's.
+    pub(super) fn emit_deferred_blocks_from(&mut self, depth: usize) -> MirLowerResult<()> {
+        let deferred: Vec<Vec<HirStmt>> = self
+            .state
+            .try_defer_stack()?
+            .get(depth..)
+            .map(|d| d.to_vec())
+            .unwrap_or_default();
+        let tail_value = self.last_expr_value;
+        for body in deferred.iter().rev() {
+            for stmt in body {
+                self.lower_stmt(stmt, None)?;
+            }
+        }
+        self.last_expr_value = tail_value;
+        Ok(())
+    }
+
     /// Emit all deferred blocks in LIFO order (reverse of defer registration order).
     /// This should be called at scope exit points: return, break, continue, end of function.
     pub(super) fn emit_deferred_blocks(&mut self, contract: Option<&HirContract>) -> MirLowerResult<()> {
@@ -3046,6 +3103,9 @@ impl<'a> MirLowerer<'a> {
         }
         self.block_release_ready.clear();
         self.last_plain_call = None;
+        // Return scopes are per function body; never inherit a stale one.
+        self.lambda_frames.clear();
+        self.example_scopes.clear();
         // Keyed by function-scoped local indices: a stale entry would make a
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();

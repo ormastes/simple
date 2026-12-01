@@ -3,10 +3,13 @@
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
 use std.js.types.js_types.JsValue
 use std.js.types.ast_types.JsExpression
-use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.nogc_sync_mut.js.engine.bytecode_tier.{js_compile_function, js_bc_coroutine_body, JS_BC_WIDTH, JS_BC_LOADK, JS_BC_MOVE, JS_BC_EVAL, JS_BC_BIN, JS_BC_JMP, JS_BC_JMPF, JS_BC_JMPT, JS_BC_CALL, JS_BC_RET, JS_BC_UN, JS_BC_GETM, JS_BC_CALLM, JS_BC_SETM, JS_BC_GETI, JS_BC_SETG, JS_BC_FAST_NONE, JS_BC_FAST_ADD, JS_BC_FAST_SUB, JS_BC_FAST_MUL, JS_BC_FAST_LT, JS_BC_FAST_LE, JS_BC_FAST_GT}
+use std.js.engine.interpreter_types.{is_truthy, JS_SCOPE_STEP_COST, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use common.js.engine.string_trim.{js_trim_text}
 use std.js.builtins.regexp.{RegExpObj, MatchResult, regexp_exec}
@@ -611,6 +614,9 @@ impl JsInterpreter:
             bound_i = bound_i + 1
         if fn_id < 0 or fn_id >= self.functions.len():
             return self._nest_out(Ok(JsValue.Undefined), JS_REENTRY_WEIGHT)
+        val code_index = self._bytecode_index(fn_id)
+        if code_index >= 0:
+            return self._nest_out(self._bytecode_run(code_index, arg_vals), JS_REENTRY_WEIGHT)
         val js_fn = self.functions[fn_id]
         if js_fn.closure_env < 0 and js_fn.body.len() == 0:
             # A native reached through call/apply/bind or a host callback
@@ -641,6 +647,9 @@ impl JsInterpreter:
         val invoke_super_fn = self._class_parent_fn(fn_id)
         if invoke_super_fn >= 0:
             self.env_stack.define_var(fn_env, "__simple_super", JsValue.Function(id: invoke_super_fn))
+        val co_kind = js_coroutine_kind(js_fn.body)
+        if co_kind != JS_CO_NONE:
+            return Ok(self._co_start(co_kind, fn_id, fn_env, this_val))
         val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: call_this)
         self.call_stack.push(frame)
         val saved = self.control_return
@@ -683,5 +692,190 @@ impl JsInterpreter:
         if env_count > self.execution_env_seen:
             self.execution_steps_remaining = self.execution_steps_remaining - (env_count - self.execution_env_seen) * JS_SCOPE_STEP_COST
         self.execution_env_seen = env_count
+
+    # Index of the bytecode for `fn_id`, compiled on first use, or -1 when the
+    # function stays on the tree-walker. Only a plain function that closes
+    # over the global scope is compiled: its locals then live in registers
+    # and nothing else can name them.
+    me _bytecode_index(fn_id: i64) -> i64:
+        if not self.bytecode.enabled or fn_id < 0 or fn_id >= self.functions.len():
+            return -1
+        val state = self.bytecode.state_of(fn_id)
+        if state >= 2:
+            return state - 2
+        if state == 1:
+            return -1
+        val js_fn = self.functions[fn_id]
+        var index = -1
+        if js_fn.closure_env == self.global_env and not js_fn.is_arrow and js_fn.body.len() > 0 and self._class_parent_fn(fn_id) < 0 and not js_bc_coroutine_body(js_fn.body):
+            match js_compile_function(js_fn.params, js_fn.body):
+                Some(code): index = self.bytecode.add_code(code)
+                None: pass_dn
+        self.bytecode.set_state(fn_id, if index >= 0: index + 2 else: 1)
+        index
+
+    # Evaluate an expression that names no local. A plain name bound by the
+    # script is read directly; everything else goes to the tree-walker.
+    me _bytecode_global(expr: JsExpression, scope: i64) -> JsBrowserResult<JsValue>:
+        match expr:
+            JsExpression.Identifier(name):
+                val bound = self._script_binding(name, scope)
+                if val Some(value) = bound:
+                    return Ok(value)
+            _: pass_dn
+        self.eval_expression(expr, scope)
+
+    # Run compiled code. Every instruction costs one watchdog step. Values
+    # that are not two numbers go through the tree-walker's own helpers, so
+    # coercion and builtin dispatch are the same in both tiers.
+    me _bytecode_run(code_index: i64, arg_vals: [JsValue]) -> JsBrowserResult<JsValue>:
+        val code = self.bytecode.codes[code_index]
+        val ops = code.ops
+        val global_scope = self.global_env
+        var regs: [JsValue] = []
+        var ri = 0
+        while ri < code.register_count:
+            if ri < code.param_count and ri < arg_vals.len():
+                regs.push(arg_vals[ri])
+            else:
+                regs.push(JsValue.Undefined)
+            ri = ri + 1
+        var pc = 0
+        while true:
+            self.execution_steps_remaining = self.execution_steps_remaining - 1
+            if self.execution_steps_remaining <= 0:
+                if not self.execution_limit_hit:
+                    self.logger.warn("Script execution step limit reached")
+                    self.execution_limit_hit = true
+                return Err(js_script_error("RangeError: Script execution step limit reached"))
+            val at = pc * JS_BC_WIDTH
+            val op = ops[at]
+            val a = ops[at + 1]
+            val b = ops[at + 2]
+            val c = ops[at + 3]
+            val d = ops[at + 4]
+            val e = ops[at + 5]
+            pc = pc + 1
+            if op == JS_BC_MOVE:
+                regs[a] = regs[b]
+            elif op == JS_BC_LOADK:
+                regs[a] = code.consts[b]
+            elif op == JS_BC_BIN:
+                val lv = regs[b]
+                val rv = regs[c]
+                var fast = false
+                if d != JS_BC_FAST_NONE:
+                    match lv:
+                        JsValue.Number(x):
+                            match rv:
+                                JsValue.Number(y):
+                                    fast = true
+                                    if d == JS_BC_FAST_ADD:
+                                        regs[a] = JsValue.Number(v: x + y)
+                                    elif d == JS_BC_FAST_SUB:
+                                        regs[a] = JsValue.Number(v: x - y)
+                                    elif d == JS_BC_FAST_MUL:
+                                        regs[a] = JsValue.Number(v: x * y)
+                                    elif d == JS_BC_FAST_LT:
+                                        regs[a] = JsValue.Boolean(v: x < y)
+                                    elif d == JS_BC_FAST_LE:
+                                        regs[a] = JsValue.Boolean(v: x <= y)
+                                    elif d == JS_BC_FAST_GT:
+                                        regs[a] = JsValue.Boolean(v: x > y)
+                                    else:
+                                        regs[a] = JsValue.Boolean(v: x >= y)
+                                _: pass_dn
+                        _: pass_dn
+                if not fast:
+                    regs[a] = self.eval_binary(code.names[e], JsExpression.Literal(value: lv), JsExpression.Literal(value: rv), global_scope)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+            elif op == JS_BC_JMPF:
+                if not is_truthy(regs[a]):
+                    pc = b
+            elif op == JS_BC_JMP:
+                pc = a
+            elif op == JS_BC_JMPT:
+                if is_truthy(regs[a]):
+                    pc = b
+            elif op == JS_BC_RET:
+                return Ok(regs[a])
+            elif op == JS_BC_CALL or op == JS_BC_CALLM:
+                # A call costs what a scope costs on the tree-walker, so the
+                # watchdog bounds call-heavy code the same way in both tiers.
+                self.execution_steps_remaining = self.execution_steps_remaining - JS_SCOPE_STEP_COST
+                # Compiled callee: run it here, without the tree-walker.
+                var direct = -1
+                if op == JS_BC_CALL:
+                    var fn_value = JsValue.Undefined
+                    if b < 0:
+                        fn_value = self._bytecode_global(code.exprs[e], global_scope)?
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
+                    else:
+                        fn_value = regs[b]
+                    match fn_value:
+                        JsValue.Function(target_id): direct = self._bytecode_index(target_id)
+                        _: pass_dn
+                if direct >= 0:
+                    if self.js_nesting >= JS_MAX_CALL_NESTING:
+                        return self._js_nesting_range_error()
+                    var direct_args: [JsValue] = []
+                    var di = 0
+                    while di < d:
+                        direct_args.push(regs[c + di])
+                        di = di + 1
+                    self.js_nesting = self.js_nesting + JS_REENTRY_WEIGHT
+                    val outcome = self._bytecode_run(direct, direct_args)
+                    self.js_nesting = self.js_nesting - JS_REENTRY_WEIGHT
+                    regs[a] = outcome?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                else:
+                    var call_args: [JsExpression] = []
+                    var ai = 0
+                    while ai < d:
+                        call_args.push(JsExpression.Literal(value: regs[c + ai]))
+                        ai = ai + 1
+                    var callee_expr = JsExpression.Literal(value: JsValue.Undefined)
+                    if op == JS_BC_CALLM:
+                        if b < 0:
+                            callee_expr = JsExpression.Member(object: code.exprs[0 - b - 1], property: code.names[e])
+                        else:
+                            callee_expr = JsExpression.Member(object: JsExpression.Literal(value: regs[b]), property: code.names[e])
+                    elif b < 0:
+                        callee_expr = code.exprs[e]
+                    else:
+                        callee_expr = JsExpression.Literal(value: regs[b])
+                    regs[a] = self.eval_call(callee_expr, call_args, global_scope)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+            elif op == JS_BC_EVAL:
+                regs[a] = self._bytecode_global(code.exprs[e], global_scope)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+            elif op == JS_BC_UN:
+                regs[a] = self.eval_unary(code.names[e], JsExpression.Literal(value: regs[b]), global_scope)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+            elif op == JS_BC_GETM:
+                regs[a] = self.eval_member(JsExpression.Literal(value: regs[b]), code.names[e], global_scope)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+            elif op == JS_BC_GETI:
+                regs[a] = self.eval_expression(JsExpression.ComputedMember(object: JsExpression.Literal(value: regs[b]), property: JsExpression.Literal(value: regs[c])), global_scope)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+            elif op == JS_BC_SETM:
+                self._write_member_value(regs[b], code.names[e], regs[a])
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+            elif op == JS_BC_SETG:
+                val stored = self.eval_assignment(code.exprs[e], JsExpression.Literal(value: regs[a]), global_scope)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+            else:
+                return Err(js_script_error("InternalError: unknown bytecode instruction {op}"))
+        Ok(JsValue.Undefined)
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}

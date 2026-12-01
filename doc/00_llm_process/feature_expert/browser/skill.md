@@ -555,7 +555,7 @@ Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
   (utility, date, template, ui, chart), fixtures + licenses in
   `test/fixtures/js/libs/`. Each `it` loads fixtures into a BrowserSession page
   (`run_after_libraries`), 30-220 s per file. Flip an in-development scenario
-  by moving it to the sanity file; open rows are todo 692-699.
+  by moving it to the sanity file; open rows are todo 698-705.
 - **ES2015 params** are lowered in the PARSER (`_js_parser_lower_params`):
   defaults/rest/destructuring become a JS prologue on the body source. The
   interpreter still binds params by plain name — keep it that way (perf lane).
@@ -563,7 +563,7 @@ Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
   `interpreter_object.spl`) installed on the first identifier miss of one of
   those names. Date is UTC with a deterministic clock (`NATIVE_CLOCK_NOW` =
   2026-01-01Z + `timer_current_time_ms`, so `advance_time` moves it).
-  keys/values/entries return arrays — no iterator protocol yet (todo 698).
+  keys/values/entries return arrays — no iterator protocol yet (todo 704).
 - **Truncation is real now.** `pop`/`shift`/`splice`/`length = n` call
   `ObjectStore.truncate_array`, which marks detached index slots
   `DEAD_SLOT_OWNER` (-7); `sync_prop_slots` must skip them. Polyfills may splice.
@@ -594,7 +594,7 @@ slots, array ToPrimitive, Map/Set for-of/spread, shorthand methods).
   `String.prototype.search` added (Mustache); `fn.length` = params before rest (underscore sizes `Array(fn.length)`).
 - **Trap: do not make an identifier miss throw ReferenceError.** Without `var`
   hoisting, react-dom/Vue/rxjs read vars before their assignment and die.
-  Catchable ReferenceError waits on scope resolution (JS perf lane); todo 697.
+  Catchable ReferenceError waits on scope resolution (JS perf lane); todo 703.
 ## Simple page scripts (`<script type="text/simple">`) — 2026-12-01
 
 Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its shared-component table before touching script execution in either the JS engine or the Simple page path.
@@ -610,6 +610,33 @@ Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its 
 - The seed JIT entry is not the full frontend: it skips the type checker (`val` reassignment and `1 == "1"` compile), and a trap kills the process (`10 / 0` is SIGILL, unbounded recursion aborts). TODO 588 and 589. Probe such cases one per process.
 - DOM capability (S2, first slice): `script/dom_capability.spl` holds `DomCapabilityContext` (authority bits, per-task `mutations`, first `denied` reason). The VM's `getAttribute` / `hasAttribute` / `setAttribute` / `removeAttribute` go through `vm.dom_ctx`; a refused operation stops the script. Setting an attribute to its current value records nothing and no longer dirties the DOM. Operation ids are meant to become `HostOperation.op_id` values (`std.common.exec_contract`). `dom_api.spl`'s `node_get_attribute` reports a present-but-empty attribute as absent; the capability does not.
 - Document lookups (`getElementById`, `querySelector`, `querySelectorAll`, `document.body`, `document.title`) pass `_admit_dom_read`, the same gate as `_find_node`; without it an attribute selector is a value oracle. Option `selected` changes from `selectedIndex` and `value` are recorded: `browser_select_update` is shared with BrowserSession, so the VM replays each changed option through `dom_ctx`.
+
+## JS codec answers come from execution, not exact source (2026-12-01, D14)
+
+`JsRuntime.eval` checks `_eval_browser_host_fast_path` (runtime.spl) before
+parsing. Its 15 TextEncoder/TextDecoder/WebAssembly.validate exact-string
+entries were deleted: they ignored runtime state, such as a global replaced by an
+earlier eval. Traps found behind them:
+- Plain `JsRuntime.new` had no `Uint8Array`/`ArrayBuffer` globals; only
+  BrowserSession registered them. They are now in `setup_globals`.
+- `encodeInto` counted `read` in bytes and split multibyte sequences. It is now
+  WHATWG (whole sequences, UTF-16 `read`).
+- The honest cost of `new TextEncoder().encode('hello')` is ~10 ms/eval on the
+  seed (TODO 693). JS strings are code-point based (TODO 694).
+  `String.fromCharCode` is missing (TODO 692).
+- `node_api_conformance_spec` `_eval_str` calls `JsLogger.new(LogLevel.Error)`
+  (arity error), so 215 of its 218 failures never reach `eval`. Use
+  `JsLogger(level: ...)`. Evidence specs: `test/03_system/feature/js/text_codec_general_spec.spl`
+  and `test/03_system/app/browser/feature/wasm_validate_general_spec.spl` (node 22 oracle).
+- About 100 other exact strings (process/os/Buffer/require/fs/http) remain in
+  the same function and in `_eval_node_file_fast_path`. They are the same D14 class.
+- A native throws a real Error object with `_native_throw_error(kind, msg)`
+  (interpreter_native.spl); a thrown string has no `e.name`. The decoder is the
+  WHATWG state machine (`_native_utf8_decode_from`, one U+FFFD per maximal
+  subpart). `WebAssembly.validate` checks section ids/order and
+  function/code counts only (TODO 628).
+- `new Object()` evaluates to undefined (TODO 629): build options objects with
+  literals in specs, or they silently lose their properties.
 
 ## JS engine execution speed and watchdog (2026-12-01)
 
@@ -629,7 +656,7 @@ Traps:
 - **The global frame holds only script declarations.** Builtins are in `global_var_names` (`define_global_value` appends, never replaces, and `lookup_global_value` scans it linearly).
 - **`do { } while ()` is not parsed** (todo 576): the body never runs and `while (true)` after it does not loop.
 - **Benchmarks under 100 ms are noise** on the shared host (2x between runs). Use 100,000+ iterations, a base worktree pinned to a sha, alternating order, and time `execute()` in-process: start-up is 8 to 14 s wall and 1.2 GB.
-- **`simple test` runs a spec as a `simple run` child**, so specs and `run` benchmarks execute in the same (JIT) mode. A spec file outside the repository tree reports `executed=0`.
+- **`simple test` runs a spec as a `simple run` child, but most engine specs run in the seed interpreter**: reading `error.message` from an untyped `Err` fails JIT lowering and drops the whole spec to interpreter mode (about 45x slower). Never let a spec use the default step budget, and time with a harness that does not read `.message`. A spec file outside the repository tree reports `executed=0`.
 - **`browser_session_security_boundary_spec.spl` does not finish** within the runner's 900 s budget; run single cases from a temporary copy inside `test/`.
 - **`Dict.get` on a field is O(size)** in the seed interpreter; use `has` then `d[k]`, or arrays indexed by id.
 - **Lazy `arguments`:** a call's frame keeps `pending_args`; the object is built on first read (`_materialize_arguments`) and the pending values are GC roots. A new call path must call `env_stack.set_pending_args`, or `arguments` is undefined in it.
@@ -637,6 +664,9 @@ Traps:
 - **A released scope is still charged** `JS_SCOPE_STEP_COST`: process RSS grows per call even with frames released (todo 571), so the cap of about 870,000 calls per task stays. Refunding it brought a runaway call loop back to 14 GB.
 - **`git push --force-with-lease` fails the pre-push hook** ("EMPTY ref-rows file"); push a rebased topic branch with `git push origin +<branch>`.
 - **Timing under load above 30 on this 20-core host is unusable** for differences under 30 %; count-based evidence (objects allocated, frames added) is deterministic and belongs in the spec.
+- **Bytecode tier (`bytecode_tier.spl`, `_bytecode_run`):** plain global functions made of `var`, `if`, `while`, `return` and expressions are compiled on first call; anything else stays on the tree-walker (todo 597). A sub-expression that names no local is evaluated by the tree-walker in the global scope. Turn the tier off per interpreter with `interpreter.bytecode.enabled` (copy out, set, store back) to compare tiers; `bytecode.states[fn_id] >= 2` means compiled.
+- **A compiled call has no `Environment` and no call frame**, so anything that needs one (`this`, `arguments`, closures) must keep the function off the tier in `js_compile_function`.
+- **Coroutine bodies never compile:** `_bytecode_index` refuses a body whose first statement is the `__simple_coroutine:<kind>` directive the async/generator parser adds (`js_bc_coroutine_body`), so async functions and generators keep returning a Promise / generator. The tier is OFF by default (`js_bytecode_cache_new`) until todo 598: the walker keeps an undeclared assignment in the function frame where the tier makes a global, and the walker cannot just define the global because it does not hoist `var`.
 - **Page scripts run Node-compat OFF.** `script_runner` (`run_script_with_type`, `run_page_scripts`, `run_page_scripts_with_dom`) and `web_multi_script_engine` build their runtime with `js_browser_runtime_with_default_logger` (`JsRuntime.new_browser`), like `BrowserSession`; `js_runtime_with_default_logger` (Node compat ON, real host cwd/home/fs) is for Node-host specs only. Deny spec: `page_scripts_bom_globals_spec.spl`.
 
 ## Script turn pump (2026-12-01)

@@ -9,9 +9,10 @@ use std.js.types.ast_types.{JsExpression}
 use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime_ids.{NATIVE_MATH_EXT_LAST, JS_MATH_EXT_NAMES}
-use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_ERROR_TO_STRING}
+use std.js.engine.runtime.{NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_ERROR_TO_STRING, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR}
 use std.common.js.engine.response_body.{JS_RESPONSE_HOST_KEY, JS_RESPONSE_CONSUMED_KEY, JS_RESPONSE_BODY_USED_KEY}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoroutine, JS_CO_STATE_RUNNING, JS_CO_STATE_DONE}
 
 val JS_STORAGE_ENTRY_LIMIT: i64 = 1024
 val JS_STORAGE_TEXT_LIMIT: i64 = 5 * 1024 * 1024
@@ -147,6 +148,36 @@ impl JsInterpreter:
                         pass_dn
         for promise_task in self.pending_promise_tasks:
             roots.push(promise_task.promise_id)
+        for co in self.coroutines:
+            roots.push(co.promise_id)
+            for req_promise in co.req_promises:
+                roots.push(req_promise)
+            var co_values: [JsValue] = [co.this_val]
+            for req_value in co.req_values:
+                co_values.push(req_value)
+            for frame in co.frames:
+                co_values.push(frame.value)
+                co_values.push(frame.value2)
+                for replay_value in frame.replay:
+                    co_values.push(replay_value)
+                for memo_value in frame.memo_values:
+                    co_values.push(memo_value)
+            for co_value in co_values:
+                match co_value:
+                    JsValue.Object(id): roots.push(id)
+                    JsValue.Array(id): roots.push(id)
+                    _: pass_dn
+        # The leaf being evaluated: values finished before its suspension.
+        var leaf_values: [JsValue] = []
+        for memo_value in self.co_memo_values:
+            leaf_values.push(memo_value)
+        for rec_value in self.co_rec_values:
+            leaf_values.push(rec_value)
+        for leaf_value in leaf_values:
+            match leaf_value:
+                JsValue.Object(id): roots.push(id)
+                JsValue.Array(id): roots.push(id)
+                _: pass_dn
         for async_job in self.async_jobs:
             roots.push(async_job.target_id)
             match async_job.value:
@@ -275,7 +306,40 @@ impl JsInterpreter:
             roots.push(class_proto_id)
         for fn_prop_id in self.fn_prop_ids:
             roots.push(fn_prop_id)
-        self.object_store.collect_unreachable(roots)
+        val reclaimed = self.object_store.collect_unreachable(roots)
+        # A generator whose object was just collected can never be called
+        # again: release its slot. One with queued async requests or a pending
+        # await still has work; it is marked orphaned (gen_obj_id -2, since the
+        # object id may be reused) and released by a later collection once idle.
+        var freed: [bool] = []
+        while freed.len() <= self.object_store.obj_proto_ids.len():
+            freed.push(false)
+        for free_id in self.object_store.free_object_ids:
+            if free_id >= 0 and free_id < freed.len():
+                freed[free_id] = true
+        var ci = 0
+        while ci < self.coroutines.len():
+            var co = self.coroutines[ci]
+            val dead = co.gen_obj_id == -2 or (co.gen_obj_id >= 0 and co.gen_obj_id < freed.len() and freed[co.gen_obj_id])
+            if dead:
+                if co.state != JS_CO_STATE_RUNNING and not co.awaiting and co.req_kinds.len() == 0:
+                    self._co_release(ci)
+                elif co.gen_obj_id != -2:
+                    co.gen_obj_id = -2
+                    self.coroutines[ci] = co
+            ci = ci + 1
+        reclaimed
+
+    # Drop everything a finished coroutine holds and make its slot reusable;
+    # the resume/throw natives stay with the slot.
+    me _co_release(co_id: i64):
+        val old = self.coroutines[co_id]
+        var blank = JsCoroutine.create(old.kind, "", [], -1, JsValue.Undefined)
+        blank.state = JS_CO_STATE_DONE
+        blank.resume_fn = old.resume_fn
+        blank.throw_fn = old.throw_fn
+        self.coroutines[co_id] = blank
+        self.co_free_ids.push(co_id)
 
     me _storage_api_property(key: text) -> bool:
         key == "__proto__" or key == "getItem" or key == "setItem" or
@@ -656,7 +720,10 @@ impl JsInterpreter:
         # HTML queueMicrotask (NATIVE_QUEUE_MICROTASK, jobs/promise_jobs.spl).
         self._define_global_native("queueMicrotask", -901)
 
-        # Text encoding host constructors
+        # Binary data and text encoding constructors (ES2015 / WHATWG
+        # globals; TextEncoder.encodeInto and TextDecoder.decode take Uint8Array)
+        self._define_global_native("ArrayBuffer", NATIVE_ARRAY_BUFFER_CONSTRUCTOR)
+        self._define_global_native("Uint8Array", NATIVE_UINT8_ARRAY_CONSTRUCTOR)
         self._define_global_native("TextEncoder", -86)
         self._define_global_native("TextDecoder", -88)
         self._define_global_native("DataView", -168)
