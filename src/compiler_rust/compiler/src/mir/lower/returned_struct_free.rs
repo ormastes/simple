@@ -240,7 +240,7 @@ fn expr_has_transient_scope_call(e: &HirExpr) -> bool {
     children.into_iter().any(expr_has_transient_scope_call)
 }
 
-fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
+pub(super) fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
     let mut found = false;
     visit_lists(stmts, &mut |list| {
         if found {
