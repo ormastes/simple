@@ -11,7 +11,8 @@ use std.spec.step
 use std.gc_async_mut.cuda.{cuda_available}
 use std.gc_async_mut.gpu.engine2d.backend_session.{BackendSessionKind}
 use std.gc_async_mut.gpu.engine2d.generated_kernel_dispatch.{GENERATED_2D_BITMAP_GLYPH_RASTER, GENERATED_2D_FILL}
-use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession, cuda_session_ctx_failure_status, cuda_ctx_create_retry_delay_ms, cuda_result_name, CUDA_CTX_CREATE_RETRY_BUDGET_MS}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession, CudaCtxCreateOutcome, cuda_session_ctx_failure_status, cuda_ctx_create_retry_delay_ms, cuda_ctx_create_attempts, cuda_result_name, CUDA_CTX_CREATE_RETRY_BUDGET_MS}
+use std.nogc_sync_mut.atomic.{atomic_i64_new, MemoryOrdering}
 use std.gpu.engine2d.sffi_cuda.{CudaFfi}
 
 # @req: REQ-ENGINE2D-CudaSessionContract-001
@@ -188,20 +189,45 @@ describe "CudaSession compute contract":
         val stop = "{cuda_ctx_create_retry_delay_ms(0, 1, 0)} {cuda_ctx_create_retry_delay_ms(1, 1, 0)} {cuda_ctx_create_retry_delay_ms(100, 1, 0)} {cuda_ctx_create_retry_delay_ms(201, 1, 0)} {cuda_ctx_create_retry_delay_ms(2, 99, CUDA_CTX_CREATE_RETRY_BUDGET_MS)} {cuda_ctx_create_retry_delay_ms(2, 1, CUDA_CTX_CREATE_RETRY_BUDGET_MS - 10)}"
         expect(stop).to_equal("-1 -1 -1 -1 -1 -1")
 
-    it "recovers a scripted -2, -2, handle sequence and bounds a persistent -2":
+    it "probe path makes ONE cuCtxCreate attempt and never sleeps on an injected -2":
         # @req: REQ-ENGINE2D-CudaSessionContract-001
-        step("Verify: replaying the retry policy over scripted cuCtxCreate results")
-        val recovered = _replay_ctx_create([-2, -2, 4096])
-        expect(recovered).to_equal("status=0 attempts=3 waited=150")
-        var always_oom: [i64] = []
+        # Tracks: cuda_context_create_transient_oom_2026-12-01
+        step("Verify: retry=false (probe/auto/dispatch) stops after the first OUT_OF_MEMORY")
+        var script = _CtxScript(results: [-2, -2, 4096], calls: 0, slept: [])
+        val out = cuda_ctx_create_attempts(\: script.next(), \ms: script.sleep(ms), false, atomic_i64_new(0))
+        expect(_outcome_text(out, script)).to_equal("status=2 attempts=1 waited=0 calls=1 slept=[]")
+
+    it "explicit lane recovers a scripted -2, -2, handle sequence with backoff":
+        # @req: REQ-ENGINE2D-CudaSessionContract-001
+        step("Verify: retry=true sleeps 50 then 100 ms and returns the handle")
+        var script = _CtxScript(results: [-2, -2, 4096], calls: 0, slept: [])
+        val out = cuda_ctx_create_attempts(\: script.next(), \ms: script.sleep(ms), true, atomic_i64_new(0))
+        expect(_outcome_text(out, script)).to_equal("status=0 attempts=3 waited=150 calls=3 slept=[50, 100]")
+        expect(out.raw).to_equal(4096)
+
+    it "bounds a persistent -2 by the shared process budget and never retries other statuses":
+        # @req: REQ-ENGINE2D-CudaSessionContract-001
+        step("Verify: one shared atomic budget caps total backoff across inits")
+        val budget = atomic_i64_new(0)
+        var oom: [i64] = []
         var i = 0
         while i < 64:
-            always_oom.push(-2)
+            oom.push(-2)
             i = i + 1
-        val exhausted = _replay_ctx_create(always_oom)
-        expect(exhausted).to_equal("status=2 attempts=16 waited=9550")
-        expect(_replay_ctx_create([-201, 4096])).to_equal("status=201 attempts=1 waited=0")
-        expect(_replay_ctx_create([4096])).to_equal("status=0 attempts=1 waited=0")
+        var first = _CtxScript(results: oom, calls: 0, slept: [])
+        val a = cuda_ctx_create_attempts(\: first.next(), \ms: first.sleep(ms), true, budget)
+        expect("status={a.status} attempts={a.attempts} waited={a.waited_ms}").to_equal("status=2 attempts=16 waited=9550")
+        # A second init in the same process only gets the 450 ms left (9550 + 350 <= 10000).
+        var second = _CtxScript(results: oom, calls: 0, slept: [])
+        val b = cuda_ctx_create_attempts(\: second.next(), \ms: second.sleep(ms), true, budget)
+        expect(_outcome_text(b, second)).to_equal("status=2 attempts=4 waited=350 calls=4 slept=[50, 100, 200]")
+        var third = _CtxScript(results: oom, calls: 0, slept: [])
+        val t = cuda_ctx_create_attempts(\: third.next(), \ms: third.sleep(ms), true, budget)
+        expect(_outcome_text(t, third)).to_equal("status=2 attempts=2 waited=50 calls=2 slept=[50]")
+        expect(budget.load(MemoryOrdering.SeqCst)).to_equal(9950)
+        var invalid = _CtxScript(results: [-201, 4096], calls: 0, slept: [])
+        val c = cuda_ctx_create_attempts(\: invalid.next(), \ms: invalid.sleep(ms), true, atomic_i64_new(0))
+        expect(_outcome_text(c, invalid)).to_equal("status=201 attempts=1 waited=0 calls=1 slept=[]")
 
     it "names the CUresult a failed context create reports":
         # @req: REQ-ENGINE2D-CudaSessionContract-001
@@ -209,16 +235,20 @@ describe "CudaSession compute contract":
         val names = "{cuda_result_name(2)} {cuda_result_name(100)} {cuda_result_name(999)}"
         expect(names).to_equal("CUDA_ERROR_OUT_OF_MEMORY CUDA_ERROR_NO_DEVICE CUresult(999)")
 
-fn _replay_ctx_create(results: [i64]) -> text:
-    """Drive cuda_ctx_create_retry_delay_ms exactly as CudaSession.init does."""
-    var attempts = 1
-    var waited = 0
-    var status = cuda_session_ctx_failure_status(results[0])
-    while status != 0 and attempts < results.len():
-        val delay = cuda_ctx_create_retry_delay_ms(status, attempts, waited)
-        if delay < 0:
-            break
-        waited = waited + delay
-        status = cuda_session_ctx_failure_status(results[attempts])
-        attempts = attempts + 1
-    "status={status} attempts={attempts} waited={waited}"
+
+class _CtxScript:
+    """Scripted cuCtxCreate results and a sleep recorder for cuda_ctx_create_attempts."""
+    results: [i64]
+    calls: i64
+    slept: [i64]
+
+    me next() -> i64:
+        val r = self.results[self.calls]
+        self.calls = self.calls + 1
+        r
+
+    me sleep(ms: i64):
+        self.slept.push(ms)
+
+fn _outcome_text(out: CudaCtxCreateOutcome, script: _CtxScript) -> text:
+    "status={out.status} attempts={out.attempts} waited={out.waited_ms} calls={script.calls} slept={script.slept}"

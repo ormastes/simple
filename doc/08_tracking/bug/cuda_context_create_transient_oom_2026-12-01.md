@@ -60,13 +60,22 @@ make `vkCreateDevice` fail in other processes.)
 
 ## Fix (src/lib only, no seed change)
 
-1. **Bounded retry**, `CudaSession.init` (`cuda_session.spl`). `cuCtxCreate` is
-   retried only on `CUDA_ERROR_OUT_OF_MEMORY`, after 50, 100, 200, 400 ms, then
-   800 ms per attempt.
+1. **Bounded retry, explicit lanes only**, `CudaSession.init_with_retry`
+   (`cuda_session.spl`). `cuCtxCreate` is retried only on
+   `CUDA_ERROR_OUT_OF_MEMORY`, after 50, 100, 200, 400 ms, then 800 ms per attempt.
+   - Only explicitly requested CUDA lanes retry: `CudaBackend.init` (via
+     `cuda_shared_session_with_retry`) and `CudaVulkanBackend.init`. Probe,
+     auto-selection and dispatch paths make ONE attempt and report the CUresult:
+     `CudaSession.init`, `cuda_shared_session`, `probe_cuda`,
+     `Engine2D.probe_backend("cuda")` (`ctx_retry = false`) and
+     `Engine2D.probe_backend_viable` (which runs `probe_cuda` first). So startup
+     never waits on an OOM-stuck host. `BackendProber.probe_cuda`, used by
+     `ComputeDispatch` and `probe_all_summary`, never creates a context at all.
    - The policy is `cuda_ctx_create_retry_delay_ms`. Every other status fails at once.
-   - Total sleep is capped at `CUDA_CTX_CREATE_RETRY_BUDGET_MS` = 10 s, and the
-     cap applies to the whole process: every `init()` draws from one pool, so a
-     host that never recovers pays it once, not once per probe or spec case.
+   - Total sleep is capped at `CUDA_CTX_CREATE_RETRY_BUDGET_MS` = 10 s for the
+     whole process. Every retrying init reserves its next delay from one
+     `AtomicI64` with a lockless compare-exchange, so concurrent inits cannot
+     each wait the full budget, and a host that never recovers pays it once.
    - The success path makes one call and never sleeps.
 2. **CUresult surfaced.** `CudaSession.init_failure_text()` gives the CUresult
    name, attempt count and backoff. `cuda_shared_session_error()` passes it
@@ -81,14 +90,25 @@ make `vkCreateDevice` fail in other processes.)
    (`_cuda_2d_kernel_gap`).
 
 Spec: `test/01_unit/lib/gpu/engine2d/cuda_session_contract_spec.spl`.
-- Red: 11 passed, 3 failed.
-- Green: 14 passed. Covers the backoff schedule; non-OOM statuses are never
-  retried; a spent process-wide budget stops at once; `-2,-2,handle` recovers in
-  3 attempts; a persistent `-2` stops after 16 attempts and 9550 ms; CUresult names.
+- Red: 11 passed, 3 failed; later the probe/explicit cases failed against the
+  previous head (`cuda_ctx_create_attempts` did not exist).
+- Green: 16/16 in the interpreter and under JIT. The cases drive the real
+  `cuda_ctx_create_attempts` with injected create and sleep closures. Covered:
+  the probe path makes one attempt and never sleeps on `-2`; the explicit path
+  recovers `-2,-2,handle` after sleeping 50 and 100 ms; one shared atomic budget
+  caps a persistent `-2` across inits (16 attempts and 9550 ms, then 350, then
+  50, never above 10 s); non-OOM statuses are never retried; CUresult names.
 
 ## Evidence (A/B, fresh processes)
 
 Seed `bin/local/simple`, sha256 `db800f2d82523104`, features vulkan and cuda.
+
+**This table was measured at the first PR head, where `probe_cuda` itself retried.**
+The probe, auto-selection and dispatch paths now make ONE attempt, as the
+reviewer required, so a probe-gated lane on an OOM-stuck host sees roughly the
+base column again. It now reports the CUresult instead of a bare "context
+creation failed". Explicit CUDA lanes keep the retry; see "Explicit vs probe
+under induced contention" below.
 
 Method: each run is one fresh process running a probe script that calls
 `probe_cuda()` and then `probe_cuda_vulkan_2d()`. Base is the unpatched tree at

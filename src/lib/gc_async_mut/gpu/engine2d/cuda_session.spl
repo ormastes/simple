@@ -31,6 +31,7 @@ use std.gc_async_mut.gpu.engine2d.sffi_cuda.{CudaFfi}
 use std.common.crypto.sha256.{sha256_text}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_ENTRY}
 use std.gc_async_mut.gpu.engine2d.host_ops.{sleep_nanos}
+use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
 
 pub val CUDA_FONT_PTX_MAX_BYTES: i64 = 16777216
 
@@ -39,13 +40,65 @@ pub val CUDA_FONT_PTX_MAX_BYTES: i64 = 16777216
 # buffer allocation (NVRM kgrctxAllocMainCtxBuffer NV_ERR_NO_MEMORY) while the
 # host has no free order-9 pages; a plain C cuCtxCreate fails the same way, and
 # it recovers once the kernel compacts memory, measured within ~3 s.
-# Total backoff sleep is bounded PROCESS-WIDE by this budget (every init()
-# draws from one pool), so a host that never recovers pays it once, not per
-# probe or per spec case; the success path never sleeps. See
+# Retry is opt-in: only an explicitly requested CUDA lane (init_with_retry)
+# waits; probe, auto-selection and dispatch paths make ONE attempt and report
+# the CUresult, so startup never waits on an OOM-stuck host.
+# Total backoff sleep is bounded PROCESS-WIDE by this budget: every retrying
+# init() reserves its sleep from one lockless atomic pool (CAS), so concurrent
+# inits cannot each wait the full budget, and a host that never recovers pays
+# it once. The success path never sleeps. See
 # doc/08_tracking/bug/cuda_context_create_transient_oom_2026-12-01.md.
 pub val CUDA_CTX_CREATE_RETRY_BUDGET_MS: i64 = 10000
 val CUDA_CTX_CREATE_OOM_STATUS: i64 = 2
-var _CUDA_CTX_CREATE_WAITED_MS_TOTAL: i64 = 0
+var _CUDA_CTX_CREATE_WAITED_MS: AtomicI64 = atomic_i64_new(0)
+
+class CudaCtxCreateOutcome:
+    raw: i64        # context handle (> 0) or negative CUresult of the last attempt
+    status: i64     # cuda_session_ctx_failure_status(raw): 0 on success
+    attempts: i64   # cuCtxCreate calls made
+    waited_ms: i64  # backoff slept by this call
+
+# reason: reserves backoff milliseconds from a process-wide atomic budget
+# @allow(primitive_api)
+fn _cuda_ctx_reserve_delay_ms(status: i64, attempt: i64, budget: AtomicI64) -> i64:
+    """CAS-reserve the next backoff from `budget`, or -1 when the policy stops."""
+    while true:
+        val spent = budget.load(MemoryOrdering.SeqCst)
+        val delay = cuda_ctx_create_retry_delay_ms(status, attempt, spent)
+        if delay < 0:
+            return -1
+        if budget.compare_exchange(spent, spent + delay, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+            return delay
+    -1
+
+fn cuda_ctx_create_attempts(create: fn() -> i64, sleep_ms: fn(i64), retry: bool, budget: AtomicI64) -> CudaCtxCreateOutcome:
+    """Run cuCtxCreate through `create`. Without `retry`, exactly one attempt
+    and no sleep. With it, a CUDA_ERROR_OUT_OF_MEMORY result is retried with
+    the cuda_ctx_create_retry_delay_ms backoff reserved from `budget`."""
+    var raw = create()
+    var status = cuda_session_ctx_failure_status(raw)
+    var attempts = 1
+    var waited = 0
+    while retry and status != 0:
+        val delay = _cuda_ctx_reserve_delay_ms(status, attempts, budget)
+        if delay < 0:
+            break
+        sleep_ms(delay)
+        waited = waited + delay
+        raw = create()
+        status = cuda_session_ctx_failure_status(raw)
+        attempts = attempts + 1
+    CudaCtxCreateOutcome(raw: raw, status: status, attempts: attempts, waited_ms: waited)
+
+# reason: raw cuCtxCreate result (handle or negative CUresult)
+# @allow(primitive_api)
+fn _cuda_ctx_create_raw(ffi: CudaFfi?, device: i64) -> i64:
+    if ffi.is_some():
+        return ffi.unwrap().ctx_create(device)
+    cuda_ctx_create(device)
+
+fn _cuda_ctx_sleep_ms(ms: i64):
+    sleep_nanos(ms * 1000000)
 
 # reason: retry policy over raw CUresult status codes and millisecond counts
 # @allow(primitive_api)
@@ -188,11 +241,19 @@ class CudaSession:
         cuda_available()
 
     me init() -> i64:
-        """Create CUDA device and context.
-
-        Returns 0 (CUDA_SUCCESS) on success.  On failure all handles are zeroed
-        and is_initialized remains false.
+        """Create CUDA device and context with ONE cuCtxCreate attempt (probe,
+        auto-selection and dispatch paths). Explicit CUDA lanes use
+        init_with_retry(). Returns 0 (CUDA_SUCCESS) on success; on failure all
+        handles are zeroed and is_initialized remains false.
         """
+        self._init(false)
+
+    me init_with_retry() -> i64:
+        """init(), but a transient CUDA_ERROR_OUT_OF_MEMORY from cuCtxCreate is
+        retried under the process-wide CUDA_CTX_CREATE_RETRY_BUDGET_MS."""
+        self._init(true)
+
+    me _init(retry: bool) -> i64:
         if self.ctx != 0 or self.is_initialized or self.completion_unknown:
             return 1
         self.init_status = 1
@@ -219,27 +280,18 @@ class CudaSession:
         # CUDA device (index 0 = first GPU)
         self.device = 0
 
-        # Create a CUDA context on device 0; a transient OUT_OF_MEMORY is
-        # retried with bounded backoff (cuda_ctx_create_retry_delay_ms).
-        var raw_ctx = self._ctx_create_once()
-        var status = cuda_session_ctx_failure_status(raw_ctx)
-        self.ctx_create_attempts = 1
-        while status != 0:
-            val delay = cuda_ctx_create_retry_delay_ms(status, self.ctx_create_attempts, _CUDA_CTX_CREATE_WAITED_MS_TOTAL)
-            if delay < 0:
-                break
-            sleep_nanos(delay * 1000000)
-            self.ctx_create_waited_ms = self.ctx_create_waited_ms + delay
-            _CUDA_CTX_CREATE_WAITED_MS_TOTAL = _CUDA_CTX_CREATE_WAITED_MS_TOTAL + delay
-            raw_ctx = self._ctx_create_once()
-            status = cuda_session_ctx_failure_status(raw_ctx)
-            self.ctx_create_attempts = self.ctx_create_attempts + 1
-        self.init_status = status
-        if status != 0:
+        # Create a CUDA context on device 0 (retry only when requested).
+        val ffi = self.ffi
+        val device = self.device
+        val outcome = cuda_ctx_create_attempts(\: _cuda_ctx_create_raw(ffi, device), \ms: _cuda_ctx_sleep_ms(ms), retry, _CUDA_CTX_CREATE_WAITED_MS)
+        self.ctx_create_attempts = outcome.attempts
+        self.ctx_create_waited_ms = outcome.waited_ms
+        self.init_status = outcome.status
+        if outcome.status != 0:
             self.ctx = 0
             self.device = 0
-            return status
-        self.ctx = raw_ctx
+            return outcome.status
+        self.ctx = outcome.raw
 
         self.module_cache = 0
         self.ext_module_cache = 0
@@ -252,13 +304,6 @@ class CudaSession:
         self.completion_unknown = false
         self.generation = self.generation + 1
         CUDA_SUCCESS
-
-    # reason: raw cuCtxCreate result (handle or negative CUresult)
-    # @allow(primitive_api)
-    me _ctx_create_once() -> i64:
-        if self.ffi.is_some():
-            return self.ffi.ctx_create(self.device)
-        cuda_ctx_create(self.device)
 
     fn init_failure_text() -> text:
         """CUresult name, attempts and backoff of the last init(), for probe reasons."""

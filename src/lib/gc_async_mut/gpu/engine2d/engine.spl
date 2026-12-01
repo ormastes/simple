@@ -39,7 +39,7 @@ use std.gpu.engine2d.backend_emu.{
 use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
 use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
 use std.gpu.engine2d.backend_cpu.{CpuBackend}
-use std.gpu.engine2d.backend_cuda.{CudaBackend}
+use std.gpu.engine2d.backend_cuda.{CudaBackend, probe_cuda}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
 use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
@@ -2415,6 +2415,7 @@ class Engine2D with DrawIrRenderTarget:
             return baremetal_refusal.unwrap()
         if requested_backend == "cuda":
             var b = CudaBackend.create()
+            b.ctx_retry = false  # probe: one cuCtxCreate attempt, no OOM wait
             if b.init(width, height):
                 val probe = b.last_probe
                 b.shutdown()
@@ -2605,6 +2606,13 @@ class Engine2D with DrawIrRenderTarget:
         val canon = backend_canonical_name(backend_name)
         if canon == "software" or canon == "cpu" or canon == "cpu_simd":
             return Engine2D.probe_backend(8, 8, canon)
+        if canon == "cuda" or canon == "cuda_vulkan":
+            # Auto/viability probe: one cuCtxCreate attempt (probe_cuda), never
+            # the explicit-lane OOM retry, so auto-resolution never waits; on
+            # success the shared CUDA session is cached for the create below.
+            val cuda_probe = probe_cuda()
+            if not backend_probe_initialized(cuda_probe):
+                return BackendProbeResult.failed(canon, cuda_probe.reason)
         var engine = Engine2D.create_with_backend(8, 8, canon)
         val created_name = engine.backend_name()
         if created_name != canon:
