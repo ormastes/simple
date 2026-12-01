@@ -13,6 +13,7 @@ use std.nogc_async_mut.async_host.runtime.{HostRuntime}
 use std.nogc_async_mut.async_host.combinators.{join_all, race, timeout}
 use std.nogc_async_mut.async_host.waker.{Context, Waker}
 use std.nogc_async_mut.async_host.unordered.{HostFuturesUnordered}
+use std.nogc_async_mut.async_host.joinset.{HostJoinSet}
 use std.nogc_async_mut.async_host.{HostFuture as PackageFuture, HostRuntime as PackageRuntime}
 use std.nogc_async_mut.async.cancellation.{CancellationToken, cancellation_registry_capacity, cancellation_registry_live_count}
 
@@ -21,6 +22,9 @@ var scenario_visits: i64 = 0
 fn scenario_task() -> i64:
     scenario_visits = scenario_visits + 1
     5
+
+fn failing_task() -> Result<i64, text>:
+    Err("scenario failure")
 
 fn handle_id_is_set(handle: HostTaskHandle<i64>) -> bool:
     handle.id() >= 0
@@ -187,6 +191,47 @@ describe "async_host shared scenarios":
         expect(pending_handle.try_join().is_none()).to_be(true)
         pending_handle.cancel()
         runtime.run()
+
+    it "surfaces a run task's value and a failed task's AsyncError through try_join_result":
+        var runtime = HostRuntime.new()
+        val ok_handle = runtime.run_task(scenario_task)
+        val err_handle = runtime.run_result_task(failing_task)
+        runtime.run()
+        match ok_handle.try_join_result():
+            case Some(Ok(value)): expect(value).to_equal(5)
+            case _: expect("completed task result").to_equal("Some(Ok(5))")
+        val surfaced = runtime.drain_result_errors(err_handle, Some("scenario failure"))
+        match surfaced.try_join_result():
+            case Some(Err(AsyncError.JoinError(message))): expect(message).to_equal("scenario failure")
+            case _: expect("failed task result").to_equal("Some(Err(JoinError))")
+
+    it "drains each joined task exactly once":
+        var set = HostJoinSet<i64>.new()
+        val first = set.add_task(scenario_task)
+        val second = set.add_task(scenario_task)
+        expect(first == second).to_be(false)
+        var seen: i64 = 0
+        var guard: i64 = 0
+        while guard < 4:
+            match set.try_join_next():
+                case Some(entry): seen = seen + 1
+                case None: pass
+            guard = guard + 1
+        expect(seen).to_equal(2)
+        expect(set.try_join_next().is_none()).to_be(true)
+
+    it "joins a run task's value through block_on and fails a failed one without draining":
+        var runtime = HostRuntime.new()
+        val handle = runtime.run_task(scenario_task)
+        expect(runtime.block_on(handle.join())).to_equal(5)
+        expect(handle.is_finished()).to_be(true)
+        val failed = runtime.run_result_task(failing_task)
+        runtime.run()
+        match failed.try_join_result():
+            case Some(Err(AsyncError.JoinError(message))): expect(message).to_equal("scenario failure")
+            case _: expect("failed task result").to_equal("Some(Err(JoinError))")
+        expect(failed.try_join().is_none()).to_be(true)
+
 
     it "exposes the package facade names":
         val ready: HostFuture<i64> = PackageFuture<i64>.ready(4)

@@ -140,3 +140,11 @@ test daemon may refuse it ("does not support pinned native execution").
 Step 4: `async_host/` has no `nil` left (it returned `nil` where the type is
 `Option`, so `.is_none()` on an empty `try_next()` / unfinished `try_join()`
 raised "method is_none not found on nil"). Keep it `None`.
+
+`HostTaskHandle` result model (2026-12-01): the handle holds `outcome:
+HostFuture<T>`, the same cell the scheduled thunk publishes into
+(`_host_run_publish` / `_host_run_result_publish` in `runtime.spl`, free
+functions on purpose — see the JIT-closure comment there). `join()` returns
+that cell; `state` is only the construction-time admission snapshot.
+`HostJoinSet` owns a single-threaded `HostRuntime` and drives it from
+`try_join_next`.
