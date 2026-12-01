@@ -11,6 +11,9 @@ use std.common.processing.backend_profile.{
     PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_CUDA_NATIVE, PROCESSING_GROUP_VULKAN_RING
 }
 use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
+use std.gc_async_mut.processing.tile_vulkan_ring_provider.{
+    TILE_VULKAN_RING_PROVIDER_GROUP, TileVulkanRingProviderGate
+}
 use std.gc_async_mut.processing.profile_dispatch.{
     PROCESSING_PROVIDER_ABI_VERSION,
     ProcessingProviderOrigin, ProcessingProviderReceipt, ProcessingProviderSelection,
@@ -229,6 +232,8 @@ fn _prepare_vulkan_portable_db_u32(owner: _VulkanProfileOwner,
 class ConfiguredSosixProcessingExecutor:
     provider: _SosixProfileOwner
     provider_origin: ProcessingProviderOrigin
+    route: ProcessingProfileRoute? = None
+    tile_gate: TileVulkanRingProviderGate? = None
 
     # @allow(primitive_api) Reports whether this configured owner still accepts the prepared SOSIX binding.
     pub(package) fn matches_preparation_binding(expected: ProcessingBinding) -> bool:
@@ -240,6 +245,22 @@ class ConfiguredSosixProcessingExecutor:
 
     fn admitted_provider_origin() -> ProcessingProviderOrigin:
         self.provider_origin
+
+    me _admit_vulkan_tile_gate(owner: _VulkanProfileOwner) -> Result<(), text>:
+        if val gate = self.tile_gate:
+            val eff_route = match self.route:
+                case Some(r): r
+                case None: ProcessingProfileRoute(
+                    group: TILE_VULKAN_RING_PROVIDER_GROUP,
+                    required_caps: [],
+                    strict: owner.ring.strict_scan
+                )
+            var mut_gate = gate
+            val sel = mut_gate.select_for_route(eff_route)?
+            self.tile_gate = Some(mut_gate)
+            if sel.host_fallback:
+                return Err("SPL-PROVIDER-ABI-001: provider-revoked: " + TILE_VULKAN_RING_PROVIDER_GROUP + ": host-fallback-on-vulkan-ring")
+        Ok(())
 
     # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
     static fn open(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
@@ -268,6 +289,28 @@ class ConfiguredSosixProcessingExecutor:
         ConfiguredSosixProcessingExecutor.open_with_selection(session, selection, slot_index)
 
     # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+    static fn open_with_tile_gate(session: SosixCapabilityRef, route: ProcessingProfileRoute,
+            slot_index: u32, tile_gate: TileVulkanRingProviderGate) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        var gate = tile_gate
+        val selection = match gate.select_for_route(route):
+            case Ok(s): s
+            case Err(reason): return Err(reason)
+        var exec = ConfiguredSosixProcessingExecutor.open_with_selection(session, selection, slot_index)?
+        exec.route = Some(route)
+        exec.tile_gate = Some(gate)
+        match exec.provider:
+            case _SosixProfileOwner.Vulkan(owner):
+                var ring = owner.ring
+                ring.tile.gate = Some(gate)
+                ring.tile.route = Some(route)
+                exec.provider = _SosixProfileOwner.Vulkan(_VulkanProfileOwner(
+                    ring: ring, expected_device_token: owner.expected_device_token))
+            case _: pass
+        Ok(exec)
+
+    # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
     static fn open_with_receipt(session: SosixCapabilityRef, receipt: ProcessingProviderReceipt,
             slot_index: u32) -> Result<ConfiguredSosixProcessingExecutor, text>:
         if not sosix_capability_ref_is_valid(session):
@@ -289,7 +332,7 @@ class ConfiguredSosixProcessingExecutor:
     static fn _open_by_receipt(session: SosixCapabilityRef, receipt: ProcessingProviderReceipt,
             host_fallback: bool, slot_index: u32) -> Result<ConfiguredSosixProcessingExecutor, text>:
         val origin = _origin_from_receipt(receipt, host_fallback)
-        if receipt.provider_id == PROCESSING_GROUP_VULKAN_RING:
+        if receipt.provider_id == PROCESSING_GROUP_VULKAN_RING or receipt.provider_id == TILE_VULKAN_RING_PROVIDER_GROUP:
             # The host service owns selection. Open secures the ring lease.
             # Prepare checks the selected generation. Shutdown retires the lease
             # even if preparation fails.
@@ -375,6 +418,7 @@ class ConfiguredSosixProcessingExecutor:
                         if not validation.valid:
                             return Err(validation.reason)
                         if processing_tile_gemm_has_output(ir):
+                            _ = self._admit_vulkan_tile_gate(owner)?
                             match owner.ring.prepare_tile(owner.expected_device_token):
                                 case Err(reason): return Err(reason)
                                 case Ok(_): pass
@@ -565,6 +609,7 @@ class ConfiguredSosixProcessingExecutor:
                         if not processing_bindings_match(tile_plan.binding, owner.ring.binding):
                             return Err("processing-plan-binding-mismatch")
                         if processing_tile_gemm_has_output(tile_plan.ir):
+                            _ = self._admit_vulkan_tile_gate(owner)?
                             match owner.ring.prepare_tile(owner.expected_device_token):
                                 case Err(reason): return Err(reason)
                                 case Ok(_): pass

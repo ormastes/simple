@@ -1,14 +1,40 @@
 """Typed binary16-to-binary32 Tile GEMM on the leased Vulkan ring."""
 
 use std.common.binary_io.{f32_from_bits}
+use std.common.processing.backend_profile.{
+    ProcessingProfileRoute, PROCESSING_GROUP_CPU_REFERENCE
+}
 use std.common.processing.tile_ir.{
     ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate,
     processing_tile_pack_f16_view_words
 }
 use std.common.processing.tile_two_slot_word_abi.{ProcessingTileTwoSlotProgram}
-use std.gc_async_mut.processing.vulkan_ring_dispatch.{
-    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome, processing_vulkan_tile_two_slot_key
+use std.gc_async_mut.processing.profile_dispatch.{ProcessingProviderSelection}
+use std.gc_async_mut.processing.tile_vulkan_ring_provider.{
+    TILE_VULKAN_RING_PROVIDER_GROUP, TILE_VULKAN_RING_REQUIRED_CAPS,
+    TileVulkanRingProviderGate
 }
+use std.gc_async_mut.processing.vulkan_ring_dispatch.{
+    ProcessingVulkanProgramKey, ProcessingVulkanRingDispatch, ProcessingVulkanRingDispatchOutcome,
+    processing_vulkan_tile_two_slot_key
+}
+use std.gc_async_mut.processing.vulkan_tile_shader.{processing_vulkan_tile_shader_words}
+
+# STile provider identity, admitted through PL0/PL1/PL3 (`admit_backend_provider_abi`
+# + `processing_select_route_provider` + `TileVulkanRingProviderGate`).
+pub val PROCESSING_VULKAN_RING_TILE_PROVIDER_GROUP: text = TILE_VULKAN_RING_PROVIDER_GROUP
+pub val PROCESSING_VULKAN_RING_TILE_DESCRIPTOR: text = "config/providers/tile_vulkan_ring.sdn"
+
+pub fn processing_vulkan_ring_tile_required_caps() -> [text]:
+    TILE_VULKAN_RING_REQUIRED_CAPS
+
+# @allow(primitive_api) reason: `strict` controls fail-closed refusal vs portable fallback.
+pub fn processing_vulkan_ring_tile_default_route(strict: bool = true) -> ProcessingProfileRoute:
+    ProcessingProfileRoute(
+        group: TILE_VULKAN_RING_PROVIDER_GROUP,
+        required_caps: TILE_VULKAN_RING_REQUIRED_CAPS,
+        strict: strict
+    )
 
 struct ProcessingVulkanTileOutput:
     device_uuid: text
@@ -24,31 +50,87 @@ enum ProcessingVulkanRingTileOutcome:
     NoWork(ProcessingTileGemmResult)
     Completed(ProcessingVulkanTileOutput)
 
+# @allow(primitive_api) reason: `provider_fallback` records portable cpu-reference fallback state.
 class ProcessingVulkanRingTile:
     dispatch: ProcessingVulkanRingDispatch
     rows: i64
     columns: i64
 
     expected_program: ProcessingVulkanProgramKey = ProcessingVulkanProgramKey.Tile
+    gate: TileVulkanRingProviderGate? = None
+    route: ProcessingProfileRoute? = None
+    provider_receipt_id: text = ""
+    provider_fallback: bool = false
 
     static fn open() -> ProcessingVulkanRingTile:
         ProcessingVulkanRingTile(dispatch: ProcessingVulkanRingDispatch.open(ProcessingVulkanProgramKey.Tile), rows: 0, columns: 0)
 
+    static fn open_with_gate(gate: TileVulkanRingProviderGate,
+            route: ProcessingProfileRoute? = None) -> ProcessingVulkanRingTile:
+        ProcessingVulkanRingTile(
+            dispatch: ProcessingVulkanRingDispatch.open(ProcessingVulkanProgramKey.Tile),
+            rows: 0, columns: 0,
+            gate: Some(gate), route: route
+        )
+
+    me _ensure_gate() -> TileVulkanRingProviderGate:
+        if val existing = self.gate:
+            return existing
+        val created = TileVulkanRingProviderGate.create()
+        self.gate = Some(created)
+        created
+
+    fn _effective_route() -> ProcessingProfileRoute:
+        if val r = self.route:
+            return r
+        processing_vulkan_ring_tile_default_route(true)
+
+    me admit_provider() -> Result<ProcessingProviderSelection, text>:
+        val eff_route = self._effective_route()
+        var gate = self._ensure_gate()
+        val sel = gate.select_for_route(eff_route)
+        self.gate = Some(gate)
+        sel
+
     me prepare(expected_device_token: i64) -> Result<bool, text>:
-        self.dispatch.prepare(expected_device_token, ProcessingVulkanProgramKey.Tile)
+        val eff_route = self._effective_route()
+        if eff_route.group == PROCESSING_GROUP_CPU_REFERENCE:
+            self.provider_fallback = true
+            self.provider_receipt_id = ""
+            return Ok(false)
+        val sel = self.admit_provider()?
+        if sel.host_fallback:
+            self.provider_fallback = true
+            self.provider_receipt_id = sel.receipt.receipt_identity
+            return Ok(false)
+        self.provider_fallback = false
+        self.provider_receipt_id = sel.receipt.receipt_identity
+        val words = processing_vulkan_tile_shader_words()
+        self.dispatch.prepare_tile_with_shader(expected_device_token, words)
 
     me submit(ir: ProcessingTileGemmIr) -> ProcessingVulkanRingTileOutcome:
         val valid = processing_tile_gemm_validate(ir)
         if not valid.valid:
             return ProcessingVulkanRingTileOutcome.Rejected(valid.reason)
-        if not self.dispatch.is_ready(ProcessingVulkanProgramKey.Tile):
-            return ProcessingVulkanRingTileOutcome.Rejected("vulkan-ring-tile-not-ready")
         val rows = ir.left.rows
         val cols = ir.right.cols
         val inner = ir.left.cols
         if rows == 0 or cols == 0:
             return ProcessingVulkanRingTileOutcome.NoWork(
                 ProcessingTileGemmResult(valid: true, reason: "no-work", rows: rows, cols: cols, values: []))
+        val eff_route = self._effective_route()
+        if eff_route.group == PROCESSING_GROUP_CPU_REFERENCE:
+            return ProcessingVulkanRingTileOutcome.Rejected(
+                "SPL-PROVIDER-ABI-001: backend-dispatch: cpu-reference-route-no-vulkan-submit")
+        match self.admit_provider():
+            case Err(refusal):
+                return ProcessingVulkanRingTileOutcome.Rejected(refusal)
+            case Ok(sel):
+                if sel.host_fallback or (self.provider_receipt_id != "" and sel.receipt.receipt_identity != self.provider_receipt_id):
+                    return ProcessingVulkanRingTileOutcome.Rejected(
+                        "SPL-PROVIDER-ABI-001: provider-revoked: " + TILE_VULKAN_RING_PROVIDER_GROUP + ": revoked-before-submit")
+        if not self.dispatch.is_ready(ProcessingVulkanProgramKey.Tile):
+            return ProcessingVulkanRingTileOutcome.Rejected("vulkan-ring-tile-not-ready")
         val left = match processing_tile_pack_f16_view_words(ir.left):
             case Ok(words): words
             case Err(reason): return ProcessingVulkanRingTileOutcome.Rejected(reason)
@@ -111,4 +193,6 @@ class ProcessingVulkanRingTile:
                     tile: ProcessingTileGemmResult(valid: true, reason: "ok", rows: self.rows,
                         cols: self.columns, values: values)))
 
+export PROCESSING_VULKAN_RING_TILE_PROVIDER_GROUP, PROCESSING_VULKAN_RING_TILE_DESCRIPTOR
+export processing_vulkan_ring_tile_required_caps, processing_vulkan_ring_tile_default_route
 export ProcessingVulkanRingTile, ProcessingVulkanRingTileOutcome, ProcessingVulkanTileOutput

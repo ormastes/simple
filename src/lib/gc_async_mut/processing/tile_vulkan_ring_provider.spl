@@ -1,0 +1,156 @@
+"""STile (Simple Tile) Vulkan ring provider admission (lane PL3).
+
+The Vulkan ring tile GEMM and SPIR-V artifact pipeline run only after the
+`config/providers/tile_vulkan_ring*.sdn` descriptor passes the PL0
+`admit_backend_provider_abi` gate and PL1 `processing_select_route_provider`
+dispatch. Refusals use the stable `SPL-PROVIDER-ABI-001` prefix so strict or
+HW-specific routes fail before submission or shader compilation. The descriptor
+is read lazily on the first Vulkan tile or SPIR-V artifact request, so builds
+and CPU / zero-output paths load nothing.
+"""
+
+use std.common.processing.backend_profile.{
+    ProcessingProfileRoute, PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_VULKAN_RING
+}
+use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
+use std.gc_async_mut.processing.profile_dispatch.{
+    PROCESSING_PROVIDER_HOST, ProcessingProviderSelection, processing_select_route_provider
+}
+use std.gc_async_mut.processing.provider_descriptor.{
+    processing_provider_refuse, processing_provider_host_triple,
+    processing_provider_descriptor_path, processing_parse_provider_descriptor_v1,
+    processing_admit_provider_descriptor_v1
+}
+use std.nogc_sync_mut.io_runtime.{file_read, file_exists}
+
+pub val TILE_VULKAN_RING_PROVIDER_GROUP: text = "tile_vulkan_ring"
+pub val TILE_VULKAN_RING_DESCRIPTOR_STEM: text = "tile_vulkan_ring"
+pub val TILE_VULKAN_RING_REQUIRED_CAPS: [text] = [
+    "jit_execute", "tile.op.gemm", "tile.route.vulkan_ring"
+]
+
+pub fn tile_vulkan_ring_host_triple() -> text:
+    processing_provider_host_triple()
+
+pub fn tile_vulkan_ring_descriptor_path(host_triple: text) -> text:
+    processing_provider_descriptor_path(TILE_VULKAN_RING_DESCRIPTOR_STEM, host_triple)
+
+pub fn tile_vulkan_ring_parse_descriptor(source: text) -> Result<BackendProviderDescriptor, text>:
+    processing_parse_provider_descriptor_v1(source)
+
+pub fn tile_vulkan_ring_admit_descriptor(source: text, host_triple: text,
+        required_caps: [text]) -> Result<BackendProviderDescriptor, text>:
+    processing_admit_provider_descriptor_v1(TILE_VULKAN_RING_PROVIDER_GROUP, source, host_triple, required_caps)
+
+pub fn tile_vulkan_ring_admit_source(source: text, host_triple: text, required_caps: [text]) -> text:
+    """Empty text = admitted; otherwise the refusal."""
+    match tile_vulkan_ring_admit_descriptor(source, host_triple, required_caps):
+        case Ok(_): ""
+        case Err(refusal): refusal
+
+pub fn tile_vulkan_ring_admit() -> text:
+    val triple = tile_vulkan_ring_host_triple()
+    val path = tile_vulkan_ring_descriptor_path(triple)
+    if triple == "" or not file_exists(path):
+        return processing_provider_refuse(TILE_VULKAN_RING_PROVIDER_GROUP, "provider-missing", path)
+    tile_vulkan_ring_admit_source(file_read(path), triple, TILE_VULKAN_RING_REQUIRED_CAPS)
+
+# @allow(primitive_api) reason: Laziness flag tracks whether the provider descriptor was loaded.
+class TileVulkanRingProviderGate:
+    loaded: bool
+    refusal: text
+    descriptor: BackendProviderDescriptor?
+    override_source: text?
+    override_triple: text?
+    override_refusal: text?
+    required_caps: [text]
+
+    static fn create(required_caps: [text] = TILE_VULKAN_RING_REQUIRED_CAPS) -> TileVulkanRingProviderGate:
+        TileVulkanRingProviderGate(
+            loaded: false, refusal: "", descriptor: None,
+            override_source: None, override_triple: None, override_refusal: None,
+            required_caps: required_caps
+        )
+
+    static fn from_source(source: text, host_triple: text = "",
+            required_caps: [text] = TILE_VULKAN_RING_REQUIRED_CAPS) -> TileVulkanRingProviderGate:
+        TileVulkanRingProviderGate(
+            loaded: false, refusal: "", descriptor: None,
+            override_source: Some(source),
+            override_triple: if host_triple != "": Some(host_triple) else: None,
+            override_refusal: None,
+            required_caps: required_caps
+        )
+
+    static fn refused(reason: text) -> TileVulkanRingProviderGate:
+        val msg = if reason != "": reason else: processing_provider_refuse(TILE_VULKAN_RING_PROVIDER_GROUP, "provider-refused", "refused")
+        TileVulkanRingProviderGate(
+            loaded: false, refusal: "", descriptor: None,
+            override_source: None, override_triple: None, override_refusal: Some(msg),
+            required_caps: TILE_VULKAN_RING_REQUIRED_CAPS
+        )
+
+    me revoke(reason: text = "") -> text:
+        val msg = if reason != "": reason else: processing_provider_refuse(TILE_VULKAN_RING_PROVIDER_GROUP, "provider-revoked", "revoked")
+        self.override_refusal = Some(msg)
+        self.refusal = msg
+        self.descriptor = None
+        self.loaded = true
+        msg
+
+    me admit() -> text:
+        if val forced = self.override_refusal:
+            self.refusal = forced
+            self.descriptor = None
+            self.loaded = true
+            return forced
+        if not self.loaded:
+            val triple = match self.override_triple:
+                case Some(t): t
+                case None: tile_vulkan_ring_host_triple()
+            val result: Result<BackendProviderDescriptor, text> = match self.override_source:
+                case Some(src):
+                    tile_vulkan_ring_admit_descriptor(src, triple, self.required_caps)
+                case None:
+                    val path = tile_vulkan_ring_descriptor_path(triple)
+                    if triple == "" or not file_exists(path):
+                        Err(processing_provider_refuse(TILE_VULKAN_RING_PROVIDER_GROUP, "provider-missing", path))
+                    else:
+                        tile_vulkan_ring_admit_descriptor(
+                            file_read(path), triple, self.required_caps)
+            match result:
+                case Ok(d):
+                    self.refusal = ""
+                    self.descriptor = Some(d)
+                case Err(reason):
+                    self.refusal = reason
+                    self.descriptor = None
+            self.loaded = true
+        self.refusal
+
+    me select_for_route(route: ProcessingProfileRoute) -> Result<ProcessingProviderSelection, text>:
+        if route.group == PROCESSING_GROUP_CPU_REFERENCE:
+            return processing_select_route_provider(route, [])
+        val routes_vulkan_ring = (route.group == PROCESSING_GROUP_VULKAN_RING or
+            route.group == TILE_VULKAN_RING_PROVIDER_GROUP)
+        if not routes_vulkan_ring:
+            return processing_select_route_provider(route, [])
+        val gate_refusal = self.admit()
+        if gate_refusal != "":
+            return match processing_select_route_provider(route, []):
+                case Ok(sel): Ok(sel)
+                case Err(_): Err(gate_refusal)
+        if val desc = self.descriptor:
+            val reg = [BackendProviderDescriptor(
+                group: route.group,
+                abi_version: desc.abi_version,
+                host_triple: PROCESSING_PROVIDER_HOST,
+                capabilities: desc.capabilities
+            )]
+            return processing_select_route_provider(route, reg)
+        processing_select_route_provider(route, [])
+
+export TileVulkanRingProviderGate, TILE_VULKAN_RING_PROVIDER_GROUP, TILE_VULKAN_RING_REQUIRED_CAPS
+export tile_vulkan_ring_host_triple, tile_vulkan_ring_descriptor_path
+export tile_vulkan_ring_parse_descriptor, tile_vulkan_ring_admit_descriptor
+export tile_vulkan_ring_admit_source, tile_vulkan_ring_admit

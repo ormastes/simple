@@ -1,4 +1,23 @@
-"""Embedded shader words for the canonical Vulkan Tile GEMM program."""
+"""Embedded shader words for the canonical Vulkan Tile GEMM program.
+
+Exposes a provider-gated shader descriptor (`ProcessingVulkanTileShaderProvider`)
+so `vulkan_ring_dispatch` never statically imports or materializes tile shader
+words on non-tile routes (P1/P3).
+"""
+
+use std.common.processing.backend_profile.{ProcessingProfileRoute}
+use std.gc_async_mut.processing.tile_vulkan_ring_provider.{
+    TILE_VULKAN_RING_PROVIDER_GROUP, TILE_VULKAN_RING_REQUIRED_CAPS,
+    TileVulkanRingProviderGate
+}
+
+pub val PROCESSING_VULKAN_TILE_SHADER_ENTRY: text = "main"
+
+struct ProcessingVulkanTileShaderProvider:
+    provider_id: text
+    entry_point: text
+    required_caps: [text]
+    load_words: fn() -> [u32]
 
 # Vulkan 1.2 SPIR-V from test/03_system/feature/processing/fixtures/vulkan_tile_gemm.comp.
 # Build and SHA-256 provenance are recorded in the Vulkan Tile GEMM SDN receipt.
@@ -249,4 +268,23 @@ fn processing_vulkan_tile_shader_words() -> [u32]:
         307u32, 306u32, 131326u32, 307u32, 65592u32,
     ]
 
+fn processing_vulkan_tile_shader_provider() -> ProcessingVulkanTileShaderProvider:
+    ProcessingVulkanTileShaderProvider(
+        provider_id: TILE_VULKAN_RING_PROVIDER_GROUP,
+        entry_point: PROCESSING_VULKAN_TILE_SHADER_ENTRY,
+        required_caps: TILE_VULKAN_RING_REQUIRED_CAPS,
+        load_words: \: processing_vulkan_tile_shader_words()
+    )
+
+fn processing_vulkan_tile_shader_admit_words(gate: TileVulkanRingProviderGate,
+        route: ProcessingProfileRoute) -> Result<[u32], text>:
+    match gate.select_for_route(route):
+        case Err(refusal): Err(refusal)
+        case Ok(sel):
+            if sel.host_fallback:
+                return Err("SPL-PROVIDER-ABI-001: backend-admission: host-fallback-no-tile-shader: " + TILE_VULKAN_RING_PROVIDER_GROUP)
+            Ok(processing_vulkan_tile_shader_words())
+
+export PROCESSING_VULKAN_TILE_SHADER_ENTRY, ProcessingVulkanTileShaderProvider
+export processing_vulkan_tile_shader_provider, processing_vulkan_tile_shader_admit_words
 export processing_vulkan_tile_shader_words

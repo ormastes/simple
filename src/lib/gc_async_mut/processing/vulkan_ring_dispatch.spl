@@ -11,7 +11,6 @@ use std.gc_async_mut.gpu.engine2d.vulkan_async_submission.{
 }
 use std.gc_async_mut.processing.vulkan_db_filter_u32.{processing_scan_vulkan_shader_words}
 use std.gc_async_mut.processing.vulkan_scan_strict_shader.{processing_vulkan_strict_scan_shader_words}
-use std.gc_async_mut.processing.vulkan_tile_shader.{processing_vulkan_tile_shader_words}
 use std.nogc_sync_mut.gpu.engine2d.vulkan_word_io.{vulkan_compile_words, vulkan_upload_words_at, vulkan_push_words, vulkan_read_words_at,
     VULKAN_WORD_TRANSFER_LIMIT, VULKAN_STORAGE_WORD_LIMIT}
 use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
@@ -272,6 +271,7 @@ class ProcessingVulkanRingDispatch:
     output_offset: i64
     group_input_rows: i64 = 0
     db_words_limit: i64 = 0
+    tile_shader_words: [u32] = []
     poisoned: bool
     closing: bool
 
@@ -282,8 +282,19 @@ class ProcessingVulkanRingDispatch:
             operation: operation, device_uuid: "", driver_uuid: "", active: None, standby: None,
             retain_standby: retain_standby, program_creations: 0, descriptor: 0, companion_descriptor: 0, selection_tile: None, buffer: 0, token: 0, count: 0, output_offset: 0, poisoned: false, closing: false)
 
+    me set_tile_shader_words(words: [u32]):
+        self.tile_shader_words = words
+
+    me prepare_tile_with_shader(expected_device_token: i64, words: [u32]) -> Result<bool, text>:
+        if words.len() == 0:
+            return Err("SPL-PROVIDER-ABI-001: backend-dispatch: missing-tile-shader: tile_vulkan_ring")
+        self.tile_shader_words = words
+        self.prepare(expected_device_token, ProcessingVulkanProgramKey.Tile)
+
     me prepare(expected_device_token: i64, operation: ProcessingVulkanProgramKey,
             db_words: i64 = 0) -> Result<bool, text>:
+        if operation == ProcessingVulkanProgramKey.Tile and self.tile_shader_words.len() == 0:
+            return Err("SPL-PROVIDER-ABI-001: backend-dispatch: tile-shader-provider-not-admitted: tile_vulkan_ring")
         if not self.ring.is_open() or self.closing or self.poisoned:
             return Err("vulkan-ring-unavailable")
         val identity = match vulkan_sffi_selected_device_identity_v1(expected_device_token):
@@ -476,7 +487,7 @@ class ProcessingVulkanRingDispatch:
             case ProcessingVulkanProgramKey.ScanStrict: processing_vulkan_strict_scan_shader_words()
             case ProcessingVulkanProgramKey.TileTwoSlot: processing_vulkan_tile_two_slot_shader_words()
             case ProcessingVulkanProgramKey.TileTwoSlotWide: processing_vulkan_tile_two_slot_16x16x8_shader_words()
-            case ProcessingVulkanProgramKey.Tile: processing_vulkan_tile_shader_words()
+            case ProcessingVulkanProgramKey.Tile: self.tile_shader_words
             case ProcessingVulkanProgramKey.TileRowReduction: processing_vulkan_tile_row_reduce_shader_words()
             case ProcessingVulkanProgramKey.TileRowMinimum: processing_vulkan_tile_row_min_shader_words()
             case ProcessingVulkanProgramKey.TileRowPrefix: processing_vulkan_tile_row_prefix_shader_words()
