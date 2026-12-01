@@ -470,8 +470,8 @@ Not covered: the JIT lane (still demotes), enum statics.
   but do not discriminate; the bare-name hazard stays unproven by a probe.
 
 - FIXED 2026-12-01: statics of IMPORTED types were never overload-tracked (class, struct, enum and `impl` alike; the earlier note that imported class statics already were was wrong). `register_definitions` in `evaluation_helpers.rs` put each mangled `Type__m` in `local_functions`/`global_functions`/`exports`, which keep only the LAST overload; `FUNCTION_OVERLOADS` was fed solely by the use-unpack path, which pushes that one exported def. So `Opt__make("s")` with a generic `make(v: T)` beside `make(v: i64)` had a single candidate and ran the concrete one. New `track_static_overload` (ptr_eq-deduped, so the later unpack push does not double-register) is called at the four static-registration sites; variant constructors are untouched. Evidence: `tests/interpreter_imported_enum_static_overload.rs` (entry parsed alone so imports load through the runtime registration path): `imported_enum_mangled_static_scores_generic_overload` and `imported_class_mangled_static_scores_generic_overload` fail before (`Ok(2)` vs `Ok(0)`), pass after; seed probe `Opt__make("s")` printed `concrete` before.
-  Still open: the dotted form `Opt.make(..)` on an imported enum goes through the `functions.get("Opt__make")` fallback in `interpreter_call/mod.rs` (~2938) with no scoring, so it runs the last-registered overload (`Opt.make(5)` -> generic in the probe).
-  Still open (Opus review 2026-12-01): enum statics key by the bare enum name (`evaluation_helpers.rs` ~427), while class and struct statics key by an owner-mangled identity. If two imported modules declare an enum with the same name, all of their overloads now pool under one `Opt__make`. Nothing filters that pool by owner: the `own` filter is empty for an importer, `import_bound_candidate` finds no binding, and the span match only picks type params. A foreign concrete overload can therefore outscore the generic one. This is not new (each module's last export already pooled, and `global_enums` is last-wins by bare name), but this fix widens it from one foreign overload to all of them. Fix: key enum statics by owner identity, as classes do.
+  Fixed 2026-12-02 (see Follow-up below): the dotted form `Opt.make(..)` on an imported enum goes through the `functions.get("Opt__make")` fallback in `interpreter_call/mod.rs` (~2938) with no scoring, so it runs the last-registered overload (`Opt.make(5)` -> generic in the probe).
+  Fixed 2026-12-02 (see Follow-up below; Opus review 2026-12-01): enum statics key by the bare enum name (`evaluation_helpers.rs` ~427), while class and struct statics key by an owner-mangled identity. If two imported modules declare an enum with the same name, all of their overloads now pool under one `Opt__make`. Nothing filters that pool by owner: the `own` filter is empty for an importer, `import_bound_candidate` finds no binding, and the span match only picks type params. A foreign concrete overload can therefore outscore the generic one. This is not new (each module's last export already pooled, and `global_enums` is last-wins by bare name), but this fix widens it from one foreign overload to all of them. Fix: key enum statics by owner identity, as classes do.
 
 ### Static-method overloads on the compiled lane (2026-12-01, branch work/seed-jit-static-parity-20261201)
 
@@ -518,3 +518,86 @@ cargo `--test-threads=1`: `generic_overload_compiled_lane` 13/13,
 p7 MIR probe (interpreter lane, 3 interleaved runs, CPU): anyrelay 32.5, 31.7,
 31.2 s; jitstatic 30.8, 31.7, 31.9 s; `mir_hash=483848787` and RSS 1303 MB
 identical.
+
+### Follow-up (2026-12-02, `work/seed-enum-static-owner-key-20261201`)
+
+Both "Still open" items above are fixed.
+
+- Dotted `Opt.make(..)`. The real route for an imported enum is not the
+  `functions.get("Opt__make")` fallback in `interpreter_call/mod.rs`: an
+  `EnumType` receiver goes through `evaluate_method_call`
+  (`interpreter_method/mod.rs`), which ran the first static of that name in
+  `enum_def.methods` with no scoring (`Opt.make(5)` printed 1 beside a
+  `make(v: i64)` overload). Both routes now call `mangled_static_name` and
+  dispatch the result through `evaluate_identifier_user_call`, the same path as
+  `Opt__make(..)` (`FUNCTION_OVERLOADS`, `mangled_static_owner`).
+- Enum statics keyed by bare name. `register_definitions` now computes
+  `lazy_class_identity` for an enum and registers its statics as
+  `<identity>__m`; the enum stays registered by bare name (variants carry the
+  bare name), and a renamed enum is also put in the flat tables under its
+  identity so scoring finds its type parameters. An `impl Opt:` of the same
+  module uses that identity for its statics. Enum owners join the class owner
+  census (`note_enum_owner`), so `class_name_is_shared` / `scoped_static_name`
+  (the former `scoped_static_function` core) apply unchanged.
+- Resolving through the caller. The first-loaded enum keeps the bare
+  `Opt__m`, so a caller that sees the second `Opt` would still hit it. Bare
+  names of a renamed enum are recorded (`note_shared_enum_static`, empty unless
+  two modules declare one enum name) and `evaluate_identifier_user_call`
+  redirects those to the caller's identity via `owner_module_def`. Generic
+  parameters come from the enum the caller sees (`scoped_static_enum`), because
+  the flat `enums` table is last-wins by bare name.
+- The entry module's own `use m.{Opt}` recorded no owner binding in the
+  unflattened (runtime-import) lane, so the walk from `<entry>` found nothing.
+  It now records one for enum items only.
+- Tests (`tests/interpreter_enum_static_owner_key.rs`, all 4 fail before):
+  `dotted_call_on_imported_enum_scores_overloads`,
+  `same_named_enums_do_not_pool_statics_first_loaded_is_imported`,
+  `same_named_enums_do_not_pool_statics_second_loaded_is_imported`,
+  `concrete_enum_resolves_to_its_own_statics_when_loaded_second`.
+- Not covered: a same-named enum and an in-file `impl` of an enum declared by
+  ANOTHER module still key by the bare name (as for classes). The flattened
+  lane (`node_exec.rs` / `interpreter_eval.rs` enum registration) still keys
+  enum statics by the bare name; this change covers the runtime-import lane.
+- Seed evidence (`<seed> run`, multi-module probes in
+  `C:/dev/lanes/enum-owner-key-probes/src/pkg`, interpreter mode). genscore seed
+  (before) vs `simple-local-20261201-enumkey.exe` (after, bootstrap profile,
+  built at the fix commit):
+  - `main1` (generic `Opt` only): `dot5=1 dots=1 mg5=2 mgs=2` -> `dot5=2 dots=1 mg5=2 mgs=1`.
+  - `main3` (imports the concrete `Opt`, generic one loaded second):
+    `dot5=10 dots=10 mg5=2 mgs=2` -> `dot5=20 dots=10 mg5=20 mgs=10`.
+  - `main2` (imports the generic `Opt`, concrete one loaded second) is NOT
+    fixed under `run`: `mg5=20 mgs=20` -> `dot5=2 dots=10 mg5=2 mgs=10`
+    (`dots`/`mgs` should be 1). The seed's `run` registers imported enums through
+    the flattened-AST lane (`interpreter_eval.rs`, the source of the
+    `enum-bare-name-ambiguous` warning), not `register_definitions`; the
+    cargo tests exercise the runtime-import lane, where the same shape passes.
+    Enum statics there (`interpreter_eval.rs` ~957, `interpreter/node_exec.rs`
+    ~1063, `interpreter_call/block_execution.rs`) still key by the bare name.
+    Still open.
+- p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
+  genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
+  36.3), RSS 1305 MB on both. Parity.
+
+### Review corrections (2026-12-02)
+
+- Enum owners now have their own census (`ENUM_NAME_OWNERS`), cleared with
+  `CLASS_NAME_OWNERS` and `SHARED_ENUM_STATICS` in `clear_module_cache`. An
+  enum and a class of one name never rename each other (pinned by
+  `enum_and_class_census_are_independent` and
+  `enum_and_class_of_one_name_do_not_rename_each_other`).
+- Correction to the cost wording above: the per-call probe is NOT a single
+  emptiness check once `SHARED_ENUM_STATICS` is non-empty (two modules declare
+  an enum of one name). Then every identifier call hashes its name against the
+  set, and an overloaded static call additionally runs
+  `shared_enum_statics_present()` plus a `scoped_static_enum` lookup. Programs
+  with no same-named enums pay only the emptiness check.
+- Still open: an `impl Opt:` that appears BEFORE the enum in the same file
+  finds no `enum_identities` entry and registers its statics under the bare
+  name.
+- Fixed (Opus re-review): statics from an `impl Opt:` block of a renamed enum
+  registered under the identity but never entered `SHARED_ENUM_STATICS`, so
+  `scoped_static_enum` and the bare-name redirect were skipped and the
+  generic-overload scoring bug returned for a second-loaded generic enum whose
+  overloads come only from `impl`. The impl static loop now notes them too.
+  Pinned by `impl_only_generic_statics_of_second_loaded_enum_are_scored`
+  (fails without the fix: `Opt.make("s")` ran the concrete overload).
