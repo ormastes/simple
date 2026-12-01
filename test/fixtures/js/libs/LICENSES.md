@@ -2,8 +2,13 @@
 
 Unmodified UMD builds from the npm registry (`npm pack <name>@<version>`),
 loaded by `test/03_system/feature/js/libs/*_spec.spl` to check that each
-library loads and runs in the Simple browser. Each file keeps its upstream
-license banner. Only MIT, BSD and Apache-2.0 builds are checked in. d3 (ISC)
+library loads and runs in the Simple browser. Each fixture directory carries the upstream `LICENSE` file from the same npm
+package (`react/LICENSE.react-dom` for react-dom; alpinejs ships none, so
+`alpine/LICENSE` is the MIT text with the copyright line from the upstream
+repository). `rxjs/rxjs.umd.min.js` also embeds a Microsoft tslib notice
+(0BSD: "Permission to use, copy, modify, and/or distribute this software for
+any purpose with or without fee is hereby granted"), which needs no copy
+of its text. Only MIT, BSD and Apache-2.0 builds are checked in. d3 (ISC)
 is not checked in, and three.js (MIT, 614 KB) is left out to keep the fixtures
 small.
 
