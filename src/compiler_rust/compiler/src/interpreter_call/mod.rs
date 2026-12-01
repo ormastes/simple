@@ -307,72 +307,53 @@ fn mangled_static_owner<'a>(
     })
 }
 
-/// Static method `method` of the class the calling module's import binds to
-/// `class`: walks the module's import binding (and re-export facades, bounded)
-/// to the declaring owner and takes that owner's `<identity>__method`.
-fn imported_class_static(
-    class: &str,
-    method: &str,
-    functions: &HashMap<String, Arc<FunctionDef>>,
-) -> Option<Arc<FunctionDef>> {
-    let current = CURRENT_EXEC_MODULE
-        .with(|cell| cell.borrow().clone())
-        .unwrap_or_else(|| Arc::from("<entry>"));
-    let (mut owner, mut source) =
-        crate::interpreter::owner_bindings(&current).and_then(|b| b.get(class).map(std::borrow::Cow::into_owned))?;
-    for _ in 0..16 {
-        let identity = crate::interpreter::flatten_owner_mangled_name(&owner, &source);
-        if let Some(def) = functions.get(&format!("{identity}__{method}")) {
-            return Some(Arc::clone(def));
-        }
-        let (next_owner, next_source) =
-            crate::interpreter::owner_bindings(&owner).and_then(|b| b.get(&source).map(std::borrow::Cow::into_owned))?;
-        if next_owner == owner && next_source == source {
-            return None;
-        }
-        owner = next_owner;
-        source = next_source;
-    }
-    None
+/// `(class, method)` for every `__` split of a `Class__method` name whose
+/// class name is declared by several modules.
+fn shared_class_splits(name: &str) -> impl Iterator<Item = (&str, &str)> {
+    name.match_indices("__")
+        .map(|(at, _)| (&name[..at], &name[at + 2..]))
+        .filter(|(class, method)| {
+            !class.is_empty() && !method.is_empty() && crate::interpreter::class_name_is_shared(class)
+        })
 }
 
 /// Static method `Class__m` of a class whose name several modules declare.
-/// Registration then stores each one under its owner identity
-/// (`<identity>__m`), so the bare `Class__m` names none of them. The class the
-/// calling scope binds to `Class` (its import) picks the owner. With no
-/// binding in scope and two or more owner-mangled candidates the reference is
-/// ambiguous, which is an error rather than "not found". `None` when `name`
-/// is not such a reference.
-fn scoped_static_function(
-    name: &str,
-    functions: &HashMap<String, Arc<FunctionDef>>,
-) -> Result<Option<Arc<FunctionDef>>, CompileError> {
-    for (at, _) in name.match_indices("__") {
-        let (class, method) = (&name[..at], &name[at + 2..]);
-        if class.is_empty() || method.is_empty() {
-            continue;
-        }
-        if let Some(def) = imported_class_static(class, method, functions) {
-            return Ok(Some(def));
-        }
-        let suffix = format!("__{name}");
-        let mut owners: Vec<&str> = functions
-            .keys()
-            .filter(|key| key.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX) && key.ends_with(&suffix))
-            .map(String::as_str)
-            .collect();
-        if owners.len() > 1 {
-            owners.sort_unstable();
-            return Err(CompileError::semantic_with_context(
-                format!("reference to `{name}` is ambiguous: {} modules declare class `{class}`", owners.len()),
-                ErrorContext::new()
-                    .with_code(codes::UNDEFINED_FUNCTION)
-                    .with_help(format!("import one `{class}` into this module, or qualify the call through the module that declares it"))
-                    .with_note(format!("candidates: {}", owners.join(", "))),
-            ));
-        }
+/// Registration stores every class after the first under its owner identity
+/// (`<identity>__m`); the first keeps the bare name. The class the calling
+/// module sees as `Class` (its own declaration, an import, a facade or glob
+/// re-export) picks the owner, so a bare `Class__m` that belongs to ANOTHER
+/// module's `Class` is not run in its place. `None` when `name` is not such a
+/// reference or the caller's `Class` is the bare-named first one.
+fn scoped_static_function(name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<Arc<FunctionDef>> {
+    shared_class_splits(name).find_map(|(class, method)| {
+        crate::interpreter::owner_module_def(class, |owner, class| {
+            let identity = crate::interpreter::flatten_owner_mangled_name(owner, class);
+            functions.get(&format!("{identity}__{method}")).cloned()
+        })
+    })
+}
+
+/// The error for `Class__m` when nothing is registered under that name, no
+/// scope binds `Class`, and two or more owner-mangled `Class__m` exist.
+fn ambiguous_static_reference(name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<CompileError> {
+    let suffix = format!("__{name}");
+    let mut owners: Vec<&str> = functions
+        .keys()
+        .filter(|key| key.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX) && key.ends_with(&suffix))
+        .map(String::as_str)
+        .collect();
+    if owners.len() < 2 {
+        return None;
     }
-    Ok(None)
+    owners.sort_unstable();
+    let (class, _) = shared_class_splits(name).next()?;
+    Some(CompileError::semantic_with_context(
+        format!("reference to `{name}` is ambiguous: {} modules declare class `{class}`", owners.len()),
+        ErrorContext::new()
+            .with_code(codes::UNDEFINED_FUNCTION)
+            .with_help(format!("import one `{class}` into this module, or qualify the call through the module that declares it"))
+            .with_note(format!("candidates: {}", owners.join(", "))),
+    ))
 }
 
 /// Score of `value` against a parameter type `ty` that mentions one of the
@@ -2013,10 +1994,9 @@ fn evaluate_identifier_user_call(
         return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
     }
 
-    // `Box__make(..)` where several modules declare `class Box`: each Box is
-    // registered under its owner identity, so no bare `Box__make` exists. Follow
-    // the class `Box` names in the calling scope.
-    if let Some(def) = scoped_static_function(name, functions)? {
+    // `Box__make(..)` where several modules declare `class Box`: no bare
+    // registration answered, so follow the `Box` the calling module sees.
+    if let Some(def) = scoped_static_function(name, functions) {
         refuse_reevaluation(name, "owner-scoped static method", &pre_evaluated)?;
         let callee = Value::Function {
             name: name.clone(),
@@ -2026,6 +2006,12 @@ fn evaluate_identifier_user_call(
         if let Some(result) = call_value_as_callable_once(callee, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
             return Ok(result);
         }
+    }
+
+    // `Box__make(..)` with no registration and no `Box` in scope while several
+    // modules declare it: say so instead of "not found".
+    if let Some(error) = ambiguous_static_reference(name, functions) {
+        return Err(error);
     }
 
     // If we reach here with an identifier name, the function is not found

@@ -2859,3 +2859,95 @@ fn expr_children<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
         | HirExprKind::ConstGeneric(_) => {}
     }
 }
+
+/// Site-J free-on-exit gate: `true` unless every mention of parameter `p` is
+/// the root of a pure `FieldAccess` chain. A bare mention (returned, bound,
+/// passed, stored, method receiver, array element), a lambda capture, any
+/// mention inside a deferred body (lambda, generator, future, actor) or any
+/// suspension point (`yield` / `await`) means the entry copy's outer block may
+/// outlive the frame, so it must not be freed. Field reads only hand out
+/// inner words (text, arrays, nested blocks), never the outer block.
+pub(super) fn struct_param_copy_escapes(body: &[HirStmt], p: usize) -> bool {
+    body.iter().any(|s| stmt_param_escapes(s, p))
+}
+
+fn stmt_param_escapes(stmt: &HirStmt, p: usize) -> bool {
+    match stmt {
+        HirStmt::Let { local_index, value, .. } => {
+            *local_index == p || value.as_ref().is_some_and(|v| expr_param_escapes(v, p))
+        }
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_param_escapes(condition, p)
+                || then_block.iter().any(|s| stmt_param_escapes(s, p))
+                || else_block
+                    .as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_param_escapes(s, p)))
+        }
+        HirStmt::While { condition, body, .. } => {
+            expr_param_escapes(condition, p) || body.iter().any(|s| stmt_param_escapes(s, p))
+        }
+        HirStmt::Loop { body, .. } | HirStmt::Defer { body } => body.iter().any(|s| stmt_param_escapes(s, p)),
+        HirStmt::For {
+            pattern_local,
+            iterable,
+            body,
+            ..
+        } => {
+            *pattern_local == Some(p)
+                || expr_param_escapes(iterable, p)
+                || body.iter().any(|s| stmt_param_escapes(s, p))
+        }
+        HirStmt::Assign { .. }
+        | HirStmt::Return(_)
+        | HirStmt::Expr(_)
+        | HirStmt::Assert { .. }
+        | HirStmt::Assume { .. }
+        | HirStmt::Admit { .. }
+        | HirStmt::Calc { .. }
+        | HirStmt::InlineAsm { .. } => stmt_direct_exprs(stmt).into_iter().any(|e| expr_param_escapes(e, p)),
+        HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } => false,
+    }
+}
+
+fn expr_param_escapes(e: &HirExpr, p: usize) -> bool {
+    match &e.kind {
+        HirExprKind::FieldAccess { .. } if field_chain_root(e) == Some(p) => false,
+        HirExprKind::Local(idx) => *idx == p,
+        HirExprKind::Yield(_) | HirExprKind::Await(_) => true,
+        // An address, raw pointer or cast may point INTO the outer block; a
+        // deferred body (lambda, generator, future, actor) may outlive the frame.
+        HirExprKind::Ref(_)
+        | HirExprKind::Deref(_)
+        | HirExprKind::PointerNew { .. }
+        | HirExprKind::Cast { .. }
+        | HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. } => count_mentions_expr(e, p) > 0,
+        HirExprKind::LetIn { local_idx, value, body } => {
+            *local_idx == p || expr_param_escapes(value, p) || expr_param_escapes(body, p)
+        }
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts.iter().any(|s| stmt_param_escapes(s, p))
+        }
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(|c| expr_param_escapes(c, p))
+        }
+    }
+}
+
+/// The local at the root of a chain made only of `FieldAccess` nodes.
+fn field_chain_root(e: &HirExpr) -> Option<usize> {
+    match &e.kind {
+        HirExprKind::Local(idx) => Some(*idx),
+        HirExprKind::FieldAccess { receiver, .. } => field_chain_root(receiver),
+        _ => None,
+    }
+}

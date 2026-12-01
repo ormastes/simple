@@ -117,6 +117,45 @@ bounded and fail closed, and is never held across await or I/O. Architecture:
 `doc/04_architecture/language/concurrency/concurrency_architecture.md`; MDSOC+:
 `doc/04_architecture/compiler/mdsoc/mdsoc_architecture_tobe.md#concurrency-lockless-by-default`.
 
+## GC / no-GC async unification (added 2026-12-01)
+
+Plan: `doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md`
+(owner decisions D1-D6 at its end; step status in its "Step status" section).
+`gc_async_mut` reuses `nogc_async_mut/async_host` and `async_core` through
+declaration-free same-path mirror shims (D1). New and migrated imports name
+their tier (D2): the resolvers disagree on tier order for a tier-less
+`use std.X` — see `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md`.
+
+Step 1 state: `src/lib/gc_async_mut/{async_core.spl,async_host/*,async/cancellation.spl}`
+are pure `export use std.nogc_async_mut....{names}` mirrors. Pinned by the twin
+pair `test/01_unit/lib/{nogc_async_mut,gc_async_mut}/async_host_shared_scenarios_spec.spl`
+(must differ only in imports + the GC identity case). Traps found there:
+`arr.remove(idx)` returns the removed element (never reassign it); a
+`HostFuture.poll` needs a `Context`; a task value never reaches its
+`HostTaskHandle` (`async_host_task_result_never_reaches_handle_2026-12-01.md`),
+so pass values out through a captured `HostPromise`.
+
+Step 2 (GC-payload gate) did NOT pass: values survive the GC mirror on the
+seed interpreter, but `HostRuntime.multi_threaded` spawns no workers
+(`async_host_multi_threaded_runtime_spawns_no_workers_2026-12-01.md`) and
+cyclic payloads leak with no callable collector
+(`gc_payload_cycles_never_reclaimed_2026-12-01.md`). Steps 3/5/6/7 of the plan
+are held. To run a GC-profile spec compiled: `--library-mode=gc-async-mut`
+(not `gc`), `--native-backend=...`, `--kind=unit`, on a directory; the shared
+test daemon may refuse it ("does not support pinned native execution").
+
+Step 4: `async_host/` has no `nil` left (it returned `nil` where the type is
+`Option`, so `.is_none()` on an empty `try_next()` / unfinished `try_join()`
+raised "method is_none not found on nil"). Keep it `None`.
+
+`HostTaskHandle` result model (2026-12-01): the handle holds `outcome:
+HostFuture<T>`, the same cell the scheduled thunk publishes into
+(`_host_run_publish` / `_host_run_result_publish` in `runtime.spl`, free
+functions on purpose — see the JIT-closure comment there). `join()` returns
+that cell; `state` is only the construction-time admission snapshot.
+`HostJoinSet` owns a single-threaded `HostRuntime` and drives it from
+`try_join_next`.
+
 ## Browser script pump
 
 The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
