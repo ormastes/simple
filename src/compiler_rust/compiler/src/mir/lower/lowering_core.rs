@@ -1239,6 +1239,71 @@ impl<'a> MirLowerer<'a> {
         Ok(Some((vreg, copied)))
     }
 
+    /// Site J at the CALL site, for a generic parameter.
+    ///
+    /// A type parameter `T` erases to `ANY`, so the callee's entry copy
+    /// (`copy_param_if_value_type`) cannot tell that `x: T` holds a struct and
+    /// `fn gen<T>(x: T) -> T: x` handed back the caller's own storage. The
+    /// caller still knows the argument's type, so the copy is made here, with
+    /// the callee's site-J rules: only a non-`mut` parameter, not when the
+    /// callee's body leaves the copy unobservable (read-only leaf, #13342),
+    /// and `copy_if_value_type` declines class, scalar and text arguments.
+    /// The tree interpreter copies every value-type argument at bind
+    /// (`copy_value_type_params`), whatever the declared parameter type.
+    ///
+    /// Only callees whose HIR is in this module are handled: mutability and
+    /// the body are needed. `callee_name` may be a `$__spec_N` specialization.
+    /// Indirect calls (closures) are not handled.
+    /// Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+    pub(super) fn copy_struct_args_for_erased_params(
+        &mut self,
+        callee_name: &str,
+        args: &[HirExpr],
+        arg_regs: &mut [VReg],
+    ) -> MirLowerResult<()> {
+        let base_name = callee_name.split("$__spec_").next().unwrap_or(callee_name);
+        // Co-compiled same-name definitions share one `hir_functions_by_name`
+        // slot (last wins), so the body and mutability read here may not be
+        // the callee's: decline.
+        if self.private_dup_overloads.contains_key(base_name) {
+            return Ok(());
+        }
+        let Some(callee) = self.hir_functions_by_name.get(base_name) else {
+            return Ok(());
+        };
+        let any_mut_param = callee.params.iter().any(|p| p.is_mutable());
+        // Argument index of every erased, non-`mut` parameter whose body can
+        // observe a copy (`self` is not an argument but is local 0).
+        let candidates: Vec<usize> = callee
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.name != "self")
+            .enumerate()
+            .filter(|(_, (local_idx, p))| {
+                // A declared type parameter (`x: T`, incl. an impl/class `T`).
+                // `any` and unannotated parameters also erase to ANY but are
+                // left as they were.
+                p.ty == TypeId::ANY
+                    && p
+                        .type_name_hint
+                        .as_deref()
+                        .is_some_and(|hint| callee.generic_params.iter().any(|g| g == hint))
+                    && !p.is_mutable()
+                    && !(!any_mut_param && self.struct_param_is_read_only_leaf(&callee.body, *local_idx))
+            })
+            .map(|(arg_idx, _)| arg_idx)
+            .collect();
+        for arg_idx in candidates {
+            let (Some(arg), Some(reg)) = (args.get(arg_idx), arg_regs.get(arg_idx).copied()) else {
+                continue;
+            };
+            let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
+            arg_regs[arg_idx] = self.copy_if_value_type(reg, arg_ty)?;
+        }
+        Ok(())
+    }
+
     /// Site-J free-on-exit: before every `return` of the current function,
     /// release each listed entry copy's OUTER block with `rt_free`.
     ///

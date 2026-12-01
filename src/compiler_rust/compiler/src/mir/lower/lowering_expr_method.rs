@@ -63,6 +63,7 @@ impl<'a> MirLowerer<'a> {
             arg_regs[0] = self.box_arg_for_any_param(arg_regs[0], &args[0])?;
             return Ok(());
         }
+        self.copy_struct_args_for_erased_params(func_name, args, arg_regs)?;
         let params = self.function_param_types.get(func_name).cloned().unwrap_or_default();
         self.coerce_args_for_param_slots(&params, args, arg_regs, false)
     }
