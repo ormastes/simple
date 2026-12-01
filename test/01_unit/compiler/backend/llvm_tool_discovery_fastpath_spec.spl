@@ -1,0 +1,62 @@
+# Purpose and audience: regression evidence for fast LLVM tool discovery and single-sort MIR->LLVM codegen.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_nullable, env_set, env_remove_process, cwd, host_os, file_write, dir_create_all, dir_remove_all, process_run}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.backend.io_compat.{backend_tool_on_path}
+use compiler.backend.llvm_version.{detect_tool_version_at, parse_llvm_version}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _restore_env(name: text, saved: text?):
+    if saved.is_some():
+        env_set(name, saved!)
+    else:
+        env_remove_process(name)
+
+describe "LLVM tool discovery fast path":
+    it "returns unknown version when given an empty path without spawning a shell":
+        val ver = detect_tool_version_at("")
+        expect(ver.major).to_equal(0)
+        expect(ver.is_known()).to_equal(false)
+
+    it "skips missing PATH directories and honors quoted valid directories":
+        val saved_path = env_get_nullable("PATH")
+        val saved_pathext = env_get_nullable("PATHEXT")
+        val root = "{cwd()}/build/tmp_llvm_tool_fastpath_{getpid()}"
+        val missing = "{root}/does_not_exist"
+        val real_dir = "{root}/bin"
+        val ok_dir = dir_create_all(real_dir)
+        val sep = if host_os() == "windows": ";" else: ":"
+        val tool_name = if host_os() == "windows": "fastpath-llc.exe" else: "fastpath-llc"
+        val ok_file = file_write("{real_dir}/{tool_name}", "#!/bin/sh\nexit 0\n")
+        if ok_file and host_os() != "windows":
+            val (_co, _ce, _cc) = process_run("/bin/sh", ["-c", "chmod +x '{real_dir}/{tool_name}'"])
+        if host_os() == "windows":
+            env_set("PATHEXT", ".EXE")
+            env_set("PATH", "{missing}{sep}\"{real_dir}\"")
+        else:
+            env_set("PATH", "{missing}{sep}{real_dir}")
+        val resolved = backend_tool_on_path(["fastpath-llc-99", "fastpath-llc"])
+        _restore_env("PATH", saved_path)
+        _restore_env("PATHEXT", saved_pathext)
+        val _cleaned = dir_remove_all(root)
+        expect(ok_dir).to_equal(true)
+        expect(ok_file).to_equal(true)
+        expect(resolved).to_contain(tool_name)
+
+    it "wires detect_tool_version_at into llc, opt, and clang capability probes":
+        val cap_src = rt_file_read_text("src/compiler/70.backend/backend/llvm_capability.spl") ?? ""
+        expect(cap_src).to_contain("LlvmToolStatus.found(\"llc\", path, detect_tool_version_at(path))")
+        expect(cap_src).to_contain("detect_tool_version_at(opt_path)")
+        expect(cap_src).to_contain("detect_tool_version_at(clang_path)")
+
+    it "avoids redundant mir_module_functions_sorted and absent-tool where spawns":
+        val codegen_src = rt_file_read_text("src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl") ?? ""
+        val tools_src = rt_file_read_text("src/compiler/95.interp/interpreter/llvm/tools.spl") ?? ""
+        val version_src = rt_file_read_text("src/compiler/70.backend/backend/llvm_version.spl") ?? ""
+        expect(codegen_src).to_contain("val sorted_funcs = mir_module_functions_sorted(module)")
+        expect(tools_src).to_contain("if on_windows and (on_path != \"\" or step_res.had_existing_candidate):")
+        expect(version_src).to_contain("process_run(path, [\"--version\"])")

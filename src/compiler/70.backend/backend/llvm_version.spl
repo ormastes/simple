@@ -7,6 +7,8 @@
 # Policy: warn on too-new, error on too-old, error on mismatch
 
 use compiler.backend.io_compat.{backend_shell_tuple, backend_tool_on_path}
+use std.nogc_sync_mut.io.process_ops.{process_run}
+use std.io_runtime.{host_os}
 
 # ============================================================================
 # Version Constants
@@ -144,53 +146,49 @@ fn _digit_value(ch: text) -> i64:
 # Version Detection
 # ============================================================================
 
+fn detect_tool_version_at(path: text) -> LlvmVersionInfo:
+    """Detect LLVM/Clang version directly from an already-resolved tool path."""
+    if path == "":
+        return LlvmVersionInfo.unknown()
+    if host_os() == "windows":
+        val lower = path.lower()
+        if lower.ends_with(".bat") or lower.ends_with(".cmd"):
+            val (out, err, code) = backend_shell_tuple("\"{path}\" --version 2>&1")
+            if code == 0:
+                return parse_llvm_version(if out != "": out else: err)
+            return LlvmVersionInfo.unknown()
+    val (out, err, code) = process_run(path, ["--version"])
+    if code == 0:
+        return parse_llvm_version(if out != "": out else: err)
+    LlvmVersionInfo.unknown()
+
+fn _detect_version_for_candidates(candidates: [text]) -> LlvmVersionInfo:
+    for candidate in candidates:
+        val resolved = backend_tool_on_path([candidate])
+        if resolved != "":
+            val ver = detect_tool_version_at(resolved)
+            if ver.is_known():
+                return ver
+    LlvmVersionInfo.unknown()
+
 fn detect_llc_version() -> LlvmVersionInfo:
     """Detect LLVM version from llc --version output."""
-    # Try versioned binaries first (match tool discovery order)
-    val candidates: [text] = ["llc-19", "llc-18", "llc-17", "llc-16", "llc"]
-    for candidate in candidates:
-        # Only spawn for a name the shell would actually resolve: an absent
-        # tool exited non-zero and was skipped, but each attempt cost a
-        # cmd.exe spawn (~1 s on Windows). Same result, no spawn.
-        if backend_tool_on_path([candidate]) != "":
-            val (out, err, code) = backend_shell_tuple("{candidate} --version 2>&1")
-            if code == 0:
-                return parse_llvm_version(out)
-    LlvmVersionInfo.unknown()
+    _detect_version_for_candidates(["llc-19", "llc-18", "llc-17", "llc-16", "llc"])
 
 fn detect_opt_version() -> LlvmVersionInfo:
     """Detect LLVM version from opt --version output."""
-    val candidates: [text] = ["opt-19", "opt-18", "opt-17", "opt-16", "opt"]
-    for candidate in candidates:
-        if backend_tool_on_path([candidate]) != "":
-            val (out, err, code) = backend_shell_tuple("{candidate} --version 2>&1")
-            if code == 0:
-                return parse_llvm_version(out)
-    LlvmVersionInfo.unknown()
+    _detect_version_for_candidates(["opt-19", "opt-18", "opt-17", "opt-16", "opt"])
 
 fn detect_clang_version() -> LlvmVersionInfo:
     """Detect clang version from clang --version output."""
-    val candidates: [text] = ["clang-19", "clang-18", "clang-17", "clang-16", "clang"]
-    for candidate in candidates:
-        if backend_tool_on_path([candidate]) != "":
-            val (out, err, code) = backend_shell_tuple("{candidate} --version 2>&1")
-            if code == 0:
-                return parse_llvm_version(out)
-    LlvmVersionInfo.unknown()
+    _detect_version_for_candidates(["clang-19", "clang-18", "clang-17", "clang-16", "clang"])
 
 fn detect_libllvm_version() -> LlvmVersionInfo:
     """Detect libLLVM version if available.
 
     Uses llvm-config or probes shared library naming.
     """
-    # Try llvm-config variants
-    val candidates: [text] = ["llvm-config-19", "llvm-config-18", "llvm-config-17", "llvm-config-16", "llvm-config"]
-    for candidate in candidates:
-        if backend_tool_on_path([candidate]) != "":
-            val (out, err, code) = backend_shell_tuple("{candidate} --version 2>&1")
-            if code == 0:
-                return parse_llvm_version(out)
-    LlvmVersionInfo.unknown()
+    _detect_version_for_candidates(["llvm-config-19", "llvm-config-18", "llvm-config-17", "llvm-config-16", "llvm-config"])
 
 # ============================================================================
 # Version Compatibility Checks
@@ -262,7 +260,7 @@ fn check_version_mismatch(llc_ver: LlvmVersionInfo, lib_ver: LlvmVersionInfo) ->
 
 export LLVM_VERSION_MIN, LLVM_VERSION_MAX, LLVM_VERSION_PRIMARY
 export LlvmVersionInfo, LlvmVersionStatus
-export parse_llvm_version, detect_llc_version, detect_opt_version
+export parse_llvm_version, detect_tool_version_at, detect_llc_version, detect_opt_version
 export detect_clang_version, detect_libllvm_version
 export check_version_compatibility, version_diagnostic
 # ============================================================================
