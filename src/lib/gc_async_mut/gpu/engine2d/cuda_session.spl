@@ -32,6 +32,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_ENTRY}
 use std.gc_async_mut.gpu.engine2d.host_ops.{sleep_nanos}
 use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
+use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 
 pub val CUDA_FONT_PTX_MAX_BYTES: i64 = 16777216
 
@@ -51,6 +52,23 @@ pub val CUDA_FONT_PTX_MAX_BYTES: i64 = 16777216
 pub val CUDA_CTX_CREATE_RETRY_BUDGET_MS: i64 = 10000
 val CUDA_CTX_CREATE_OOM_STATUS: i64 = 2
 var _CUDA_CTX_CREATE_WAITED_MS: AtomicI64 = atomic_i64_new(0)
+
+# Per-call cap on one retrying init, on top of the shared sleep budget: it stops
+# at this many cuCtxCreate attempts, or when the next retry would end past this
+# much wall time since its first attempt (attempt time included), whichever
+# comes first. Same limits as the vkCreateDevice retry, so a named cuda_vulkan
+# call is bounded in both of its phases.
+pub val CUDA_CTX_CREATE_MAX_ATTEMPTS: i64 = 8
+pub val CUDA_CTX_CREATE_RETRY_CEILING_MS: i64 = 10000
+
+# reason: per-call retry limit over attempt counts and millisecond values
+# @allow(primitive_api)
+pub fn cuda_ctx_create_retry_within_limits(attempts: i64, elapsed_ms: i64, delay_ms: i64) -> bool:
+    """True when one more cuCtxCreate retry after `delay_ms` stays within the
+    per-call attempt cap and wall ceiling; false for a stopping delay (< 0)."""
+    if delay_ms < 0 or attempts >= CUDA_CTX_CREATE_MAX_ATTEMPTS:
+        return false
+    elapsed_ms + delay_ms <= CUDA_CTX_CREATE_RETRY_CEILING_MS
 
 # Spec hook: the next N context creates fail with CUDA_ERROR_OUT_OF_MEMORY
 # before reaching the driver, so specs can drive the real Engine2D probe paths
@@ -90,15 +108,21 @@ fn _cuda_ctx_reserve_delay_ms(status: i64, attempt: i64, budget: AtomicI64) -> i
             return delay
     -1
 
-fn cuda_ctx_create_attempts(create: fn() -> i64, sleep_ms: fn(i64), retry: bool, budget: AtomicI64) -> CudaCtxCreateOutcome:
+fn cuda_ctx_create_attempts(create: fn() -> i64, sleep_ms: fn(i64), now_ms: fn() -> i64, retry: bool, budget: AtomicI64) -> CudaCtxCreateOutcome:
     """Run cuCtxCreate through `create`. Without `retry`, exactly one attempt
     and no sleep. With it, a CUDA_ERROR_OUT_OF_MEMORY result is retried with
-    the cuda_ctx_create_retry_delay_ms backoff reserved from `budget`."""
+    the cuda_ctx_create_retry_delay_ms backoff reserved from `budget`, within
+    the per-call cap (cuda_ctx_create_retry_within_limits, wall time read
+    through `now_ms` since the first attempt)."""
+    val first_ms = now_ms()
     var raw = create()
     var status = cuda_session_ctx_failure_status(raw)
     var attempts = 1
     var waited = 0
     while retry and status != 0:
+        val next_delay = cuda_ctx_create_retry_delay_ms(status, attempts, 0)
+        if not cuda_ctx_create_retry_within_limits(attempts, now_ms() - first_ms, next_delay):
+            break
         val delay = _cuda_ctx_reserve_delay_ms(status, attempts, budget)
         if delay < 0:
             break
@@ -304,7 +328,8 @@ class CudaSession:
         # Create a CUDA context on device 0 (retry only when requested).
         val ffi = self.ffi
         val device = self.device
-        val outcome = cuda_ctx_create_attempts(\: _cuda_ctx_create_raw(ffi, device), \ms: _cuda_ctx_sleep_ms(ms), retry, _CUDA_CTX_CREATE_WAITED_MS)
+        val clock = default_frame_clock()
+        val outcome = cuda_ctx_create_attempts(\: _cuda_ctx_create_raw(ffi, device), \ms: _cuda_ctx_sleep_ms(ms), \: clock.now_micros() / 1000, retry, _CUDA_CTX_CREATE_WAITED_MS)
         self.ctx_create_attempts = outcome.attempts
         self.ctx_create_waited_ms = outcome.waited_ms
         self.init_status = outcome.status
