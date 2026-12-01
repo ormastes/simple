@@ -111,18 +111,18 @@ passes 1 of 3; on the fixed staged seed it passes 3 of 3.
   - Probe: `future(\: ... return 5 ...)` inside an `it` routes correctly,
     because its argument is a lambda.
   - The awaited value is a handle-like integer on both the baseline and the
-    fix (todo 615).
+    fix (todo 624).
 
 ## Still open (tracked)
 
-- todo 611: a `return` at `describe` level on the JIT spec entry.
-- todo 612: a bare `return` in a lambda with a raw value body (`i64`, `f64`,
+- todo 620: a `return` at `describe` level on the JIT spec entry.
+- todo 621: a bare `return` in a lambda with a raw value body (`i64`, `f64`,
   handle) still hits the fail-fast trap.
-- todo 613 / bug `interp_lambda_bare_return_ends_main_2026-12-01`: under the
+- todo 622 / bug `interp_lambda_bare_return_ends_main_2026-12-01`: under the
   interpreter, a bare `return` inside a `.filter(\x: ...)` lambda ends `main`
   silently (exit 0). The JIT gives `kept=[2, 4]`.
-- todo 614: the interpreter never runs a `defer` registered inside a lambda.
-- todo 615: `await(future(\: ...))` prints a handle-like integer under the JIT.
+- todo 623: the interpreter never runs a `defer` registered inside a lambda.
+- todo 624: `await(future(\: ...))` prints a handle-like integer under the JIT.
 - `test/01_unit/lib/gpu/engine2d/vulkan_named_retry_spec.spl` keeps its
   `if/else` form until `bin/local/simple` is redeployed from a seed carrying
   this fix.
