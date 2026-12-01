@@ -22,12 +22,18 @@ pub extern "C" fn rt_value_compare(a: RuntimeValue, b: RuntimeValue) -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn rt_native_eq(a: i64, b: i64) -> i64 {
-    if a == b {
-        return 1;
-    }
-
     let au = a as u64;
     let bu = b as u64;
+    if a == b {
+        // Identical words are equal unless they are one heap-boxed NaN
+        // float, which `value_eq` rejects. Non-heap words (raw scalars
+        // reach this compare too) keep the identity answer.
+        if au & tags::TAG_MASK != tags::TAG_HEAP {
+            return 1;
+        }
+        return rt_value_eq(RuntimeValue::from_raw(au), RuntimeValue::from_raw(bu)) as i64;
+    }
+
     if (au & tags::TAG_MASK) == tags::TAG_HEAP && (bu & tags::TAG_MASK) == tags::TAG_HEAP {
         return rt_value_eq(RuntimeValue::from_raw(au), RuntimeValue::from_raw(bu)) as i64;
     }
@@ -224,7 +230,9 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
 
 fn value_eq_inner(a: RuntimeValue, b: RuntimeValue, visited: &mut Vec<(usize, usize)>) -> bool {
     if a.to_raw() == b.to_raw() {
-        return true;
+        // One handle to a NaN float is still unequal to itself, as `==` on
+        // f64 is: an `any` holding NaN must not find itself in `contains`.
+        return !a.as_heap_float_ptr().is_some_and(|p| unsafe { (*p).value }.is_nan());
     }
 
     // One registry probe per operand. `is_float`/`as_heap_u64`/`heap_type`/
