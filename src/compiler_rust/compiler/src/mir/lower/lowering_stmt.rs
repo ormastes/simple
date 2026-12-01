@@ -533,6 +533,25 @@ impl<'a> MirLowerer<'a> {
                             })
                         })?
                         .then_some(vreg)
+                    } else if self.array_move_sites.block_release_locals.contains(&local_idx) {
+                        // Todo 611: the result of a fresh class factory,
+                        // confirmed to be the register its plain call
+                        // produced. Any other dispatch is simply not released.
+                        match &val.kind {
+                            HirExprKind::Call { func, .. } => match &func.kind {
+                                HirExprKind::Global(name)
+                                    if self.borrow_summary.returns_fresh_object(name) == Some(effective_declared_ty)
+                                        && self
+                                            .last_plain_call
+                                            .as_ref()
+                                            .is_some_and(|(n, r)| n == name && *r == vreg) =>
+                                {
+                                    Some(vreg)
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
                     } else {
                         None
                     };
@@ -603,7 +622,10 @@ impl<'a> MirLowerer<'a> {
                         self.struct_release_ready.insert(local_idx);
                     }
 
+                    // Never two release mechanisms for one slot: a local the
+                    // returned-struct pass frees is not also block-released.
                     if self.block_array_release
+                        && !self.struct_release_ready.contains(&local_idx)
                         && (fresh_array_vreg == Some(vreg)
                             || fresh_string_vreg == Some(vreg)
                             || fresh_object_vreg == Some(vreg))

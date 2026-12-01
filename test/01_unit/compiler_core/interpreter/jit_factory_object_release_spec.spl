@@ -1,0 +1,399 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md (todo 611)
+# design: doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md (S1/S2 rules, extended to objects)
+#
+# Sibling of jit_receiver_object_release_spec.spl. That spec releases a class
+# literal lent to a borrowing receiver or call argument. This one covers the
+# two shapes todo 611 still listed: a CLASS FACTORY result (`val p = mk(i)`,
+# where every result of `mk` is a fresh instance nothing else holds), and a
+# local lent as a METHOD ARGUMENT (`q.plus(p)`) whose parameter only borrows.
+#
+# Positive examples: 500,000 iterations stay under 16 MB of RSS growth (the
+# leak is ~36 MB for that count). Negative examples: the factory stores the
+# instance into a global, an array, a field or a registry, returns a cached
+# or aliased instance, captures it in a closure, hands it to a keeping trait
+# method, is generic, or recurses into a cached result; or the method keeps
+# its argument. The instance must NOT be freed: after the loop, fresh
+# same-size instances are allocated, and every kept instance must still read
+# its own values (a wrong free lets those reuse the block).
+#
+# @jit_spec_entry
+# RSS only moves on the JIT lane; the interpreter never leaked.
+
+use std.spec.step
+use std.io_runtime.{file_exists, file_read}
+
+class Pt:
+    x: i64
+    y: i64
+
+    fn sum() -> i64:
+        self.x + self.y
+
+    fn plus(o: Pt) -> i64:
+        self.x + o.x
+
+    fn adopt(o: Pt):
+        g_last = o
+
+class Box2:
+    cell: Pt
+    tag: i64
+
+trait Area:
+    fn area() -> i64
+
+class Sq:
+    s: i64
+
+impl Area for Sq:
+    fn area() -> i64:
+        g_sq.push(self)
+        self.s * self.s
+
+var g_kept: [Pt] = []
+var g_last: Pt = Pt(x: 0, y: 0)
+var g_box: Box2 = Box2(cell: Pt(x: 0, y: 0), tag: 0)
+var g_cache: Pt = Pt(x: 77, y: 88)
+var g_reg: [Pt] = []
+var g_sq: [Sq] = []
+var g_fs: [fn() -> i64] = []
+
+fn borrow_y(p: Pt) -> i64:
+    p.y
+
+fn take(p: Pt) -> i64:
+    p.x + borrow_y(p)
+
+fn stash(p: Pt):
+    g_kept.push(p)
+
+# ---- fresh factories ---------------------------------------------------------
+
+fn mk(i: i64) -> Pt:
+    Pt(x: i, y: 1)
+
+fn mk_local(i: i64) -> Pt:
+    var p = Pt(x: i, y: 0)
+    p.y = p.x + borrow_y(p) + 1
+    p
+
+fn mk_rec(n: i64, i: i64) -> Pt:
+    if n <= 0:
+        return Pt(x: i, y: 1)
+    mk_rec(n - 1, i)
+
+# ---- escaping factories ------------------------------------------------------
+
+fn mk_global(i: i64) -> Pt:
+    val p = Pt(x: i, y: 2)
+    g_last = p
+    p
+
+fn mk_array(i: i64) -> Pt:
+    val p = Pt(x: i, y: 3)
+    g_kept.push(p)
+    p
+
+fn mk_field(i: i64) -> Pt:
+    val p = Pt(x: i, y: 4)
+    g_box.cell = p
+    p
+
+fn mk_cached(i: i64) -> Pt:
+    g_cache
+
+fn mk_registry(i: i64) -> Pt:
+    if g_reg.len() > 0:
+        return g_reg[0]
+    val p = Pt(x: 55, y: 66)
+    g_reg.push(p)
+    p
+
+fn mk_alias(i: i64) -> Pt:
+    val p = Pt(x: i, y: 5)
+    stash(p)
+    val q = p
+    q
+
+fn mk_closure(i: i64) -> Pt:
+    val p = Pt(x: i, y: 6)
+    g_fs.push(\: p.x + p.y)
+    p
+
+fn mk_rec_cached(n: i64) -> Pt:
+    if n <= 0:
+        return g_cache
+    mk_rec_cached(n - 1)
+
+fn mk_sq(i: i64) -> Sq:
+    val s = Sq(s: i)
+    val a = s.area()
+    s
+
+fn mk_generic<T>(t: T, i: i64) -> Pt:
+    val p = Pt(x: i, y: 7)
+    g_kept.push(p)
+    p
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    -1
+
+# ---- positive bodies: the instance dies in its iteration ----------------------
+
+fn p_factory(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val p = mk(i)
+        acc = acc + p.x + p.y
+        i = i + 1
+    acc
+
+fn p_factory_lent(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val p = mk_local(i)
+        acc = acc + p.sum() + take(p)
+        i = i + 1
+    acc
+
+fn p_method_argument(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        val a = Pt(x: i, y: 1)
+        val b = mk_rec(2, i)
+        acc = acc + a.plus(b)
+        i = i + 1
+    acc
+
+# ---- negative bodies: something keeps the instance ---------------------------
+
+# Allocate fresh same-size instances that would reuse a wrongly freed block.
+fn churn() -> i64:
+    var i = 0
+    var acc = 0
+    var junk: [Pt] = []
+    while i < 2000:
+        junk.push(Pt(x: -1, y: -1))
+        i = i + 1
+    for j in junk:
+        acc = acc + j.x
+    acc + 2000
+
+# Kept instances in g_kept that still hold x == their index.
+fn intact_kept() -> i64:
+    var intact = 0
+    var j = 0
+    for k in g_kept:
+        if k.x == j:
+            intact = intact + 1
+        j = j + 1
+    intact
+
+fn n_global() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_global(i)
+        acc = acc + p.x
+        i = i + 1
+    acc + churn() + g_last.x + g_last.y
+
+fn n_array() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_array(i)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn n_field() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_field(i)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + g_box.cell.x + g_box.cell.y
+
+fn n_cached() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_cached(i)
+        acc = acc + p.x
+        val q = Pt(x: i, y: i)
+        acc = acc + q.y - i
+        i = i + 1
+    acc + churn() + g_cache.x + g_cache.y
+
+fn n_registry() -> i64:
+    g_reg = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_registry(i)
+        acc = acc + p.x
+        i = i + 1
+    acc + churn() + g_reg[0].x + g_reg[0].y
+
+fn n_alias() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_alias(i)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn n_closure() -> i64:
+    g_fs = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_closure(i)
+        acc = acc + p.y
+        i = i + 1
+    acc = acc + churn()
+    for f in g_fs:
+        acc = acc + f()
+    acc
+
+fn n_rec_cached() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_rec_cached(3)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + g_cache.x + g_cache.y
+
+fn n_trait_method() -> i64:
+    g_sq = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val s = mk_sq(i)
+        acc = acc + s.s
+        i = i + 1
+    acc = acc + churn()
+    var intact = 0
+    var j = 0
+    for k in g_sq:
+        if k.s == j:
+            intact = intact + 1
+        j = j + 1
+    acc + intact
+
+fn n_generic() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk_generic(0, i)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+fn n_method_keeps_argument() -> i64:
+    var i = 0
+    var acc = 0
+    val holder = Pt(x: 0, y: 0)
+    while i < 1000:
+        val p = Pt(x: i, y: 9)
+        holder.adopt(p)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + g_last.x + g_last.y
+
+fn n_method_argument_to_array() -> i64:
+    g_kept = []
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val p = mk(i)
+        g_kept.push(p)
+        acc = acc + p.y
+        i = i + 1
+    acc + churn() + intact_kept()
+
+describe "seed JIT releases a class factory result and a borrowed method argument":
+    it "class factory: 500,000 results stay under 16 MB of RSS growth":
+        step("Verify: the loop result is exact and RSS does not grow per instance")
+        var acc = p_factory(1000)
+        val before = _rss_kb()
+        acc = acc + p_factory(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(499500 + 1000 + 124999750000 + 500000)
+        expect(before > 0).to_equal(true)
+        print "[rss] factory x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+    it "local-bound factory result lent to borrowing receivers and arguments":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_factory_lent(1000)
+        val before = _rss_kb()
+        acc = acc + p_factory_lent(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(2000000 + 500000000000)
+        print "[rss] factory lent x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+    it "method argument of a borrowing method, from a recursive factory":
+        step("Verify: exact result and no per-instance RSS growth")
+        var acc = p_method_argument(1000)
+        val before = _rss_kb()
+        acc = acc + p_method_argument(500000)
+        val after = _rss_kb()
+        expect(acc).to_equal(999000 + 249999500000)
+        print "[rss] method argument x500000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)
+
+describe "seed JIT keeps an instance a factory or method lets escape":
+    it "a factory stores the instance into a global":
+        expect(n_global()).to_equal(499500 + 0 + 999 + 2)
+
+    it "a factory pushes the instance into an array":
+        expect(n_array()).to_equal(3000 + 0 + 1000)
+
+    it "a factory stores the instance into another object's field":
+        expect(n_field()).to_equal(4000 + 0 + 999 + 4)
+
+    it "a caching factory returns a held instance":
+        expect(n_cached()).to_equal(77000 + 0 + 77 + 88)
+
+    it "a registry factory returns a registered instance":
+        expect(n_registry()).to_equal(55000 + 0 + 55 + 66)
+
+    it "a factory returns an alias of a stored instance":
+        expect(n_alias()).to_equal(5000 + 0 + 1000)
+
+    it "a factory captures the instance in a closure":
+        expect(n_closure()).to_equal(6000 + 0 + 499500 + 6000)
+
+    it "a recursive factory bottoms out in a cached instance":
+        expect(n_rec_cached()).to_equal(88000 + 0 + 77 + 88)
+
+    it "a factory lends the instance to a keeping trait impl method":
+        expect(n_trait_method()).to_equal(499500 + 0 + 1000)
+
+    it "a generic factory keeps the instance":
+        expect(n_generic()).to_equal(7000 + 0 + 1000)
+
+    it "a method keeps its argument":
+        expect(n_method_keeps_argument()).to_equal(9000 + 0 + 999 + 9)
+
+    it "a factory result pushed into an array is kept":
+        expect(n_method_argument_to_array()).to_equal(1000 + 0 + 1000)

@@ -251,6 +251,10 @@ pub(crate) struct BorrowSummary {
     /// Kept apart from `params`: no array verdict and no `contains` answer
     /// depends on it.
     obj_params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Todo 611: class factories whose every result is a fresh block of the
+    /// recorded type (`object_borrow::compute_fresh_objects`). Not part of
+    /// `contains`: a call that does not lower plain is simply not released.
+    fresh_objects: HashMap<String, TypeId>,
 }
 
 impl BorrowSummary {
@@ -270,6 +274,15 @@ impl BorrowSummary {
     /// the body only borrows.
     pub(crate) fn object_param_borrows(&self, name: &str, pos: usize, nargs: usize, ty: TypeId) -> bool {
         super::object_borrow::borrows(&self.obj_params, name, pos, nargs, ty)
+    }
+
+    /// Class type of the fresh block every call to `name` returns (todo 611).
+    pub(crate) fn returns_fresh_object(&self, name: &str) -> Option<TypeId> {
+        self.fresh_objects.get(name).copied()
+    }
+
+    pub(crate) fn set_fresh_objects(&mut self, fresh: HashMap<String, TypeId>) {
+        self.fresh_objects = fresh;
     }
 
     /// Borrowed object parameter positions of `name` (todo 611).
@@ -1781,6 +1794,19 @@ impl ReleaseScan<'_, '_> {
                 .is_some_and(|key| self.a.borrow.is_some_and(|b| b.object_param_borrows(&key, 0, nargs + 1, ty)))
     }
 
+    /// Todo 611: `q.method(.., Local(idx), ..)` with a struct/class local as
+    /// argument `pos`, where the receiver's static type binds `Q.method`
+    /// statically and that parameter (`pos + 1`, after `self`) is only
+    /// borrowed. Lowering re-checks the dispatch (`check_object_lend`).
+    fn lent_method_arg(&self, receiver: &HirExpr, method: &str, pos: usize, nargs: usize, arg: &HirExpr, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        self.object_mode()
+            && self.is_object_local(idx)
+            && arg.ty == ty
+            && super::object_borrow::receiver_method_key(self.a.registry, receiver.ty, method)
+                .is_some_and(|key| self.a.borrow.is_some_and(|b| b.object_param_borrows(&key, pos + 1, nargs + 1, ty)))
+    }
+
     /// S3: `obj.f = Local(idx)` into a scalar-array field of a struct or
     /// class. Lowering stores a private `rt_array_copy` there (and refuses to
     /// lower the store any other way for a released local), so the field is
@@ -1852,6 +1878,19 @@ impl ReleaseScan<'_, '_> {
                     && matches!(&value.kind, HirExprKind::StructInit { ty, .. } if *ty == slot_ty)
                     && value.ty == slot_ty
                     && self.release_object_fields(slot_ty).is_some()
+                {
+                    self.obj_init_ok.insert(*local_index);
+                }
+                // Todo 611: the result of a class factory every definition of
+                // which returns a fresh block of exactly the slot's type
+                // (`object_borrow::compute_fresh_objects`). Lowering confirms
+                // the stored register is that plain call's result.
+                if self.object_mode()
+                    && value.ty == slot_ty
+                    && self.release_object_fields(slot_ty).is_some()
+                    && matches!(&value.kind, HirExprKind::Call { func, .. }
+                        if matches!(&func.kind, HirExprKind::Global(name)
+                            if self.a.borrow.and_then(|b| b.returns_fresh_object(name)) == Some(slot_ty)))
                 {
                     self.obj_init_ok.insert(*local_index);
                 }
@@ -2015,7 +2054,12 @@ impl ReleaseScan<'_, '_> {
                 } else {
                     self.expr(receiver);
                 }
-                for arg in args {
+                for (pos, arg) in args.iter().enumerate() {
+                    if let HirExprKind::Local(idx) = &arg.kind {
+                        if self.lent_method_arg(receiver, method, pos, args.len(), arg, *idx) {
+                            continue;
+                        }
+                    }
                     self.expr(arg);
                 }
             }

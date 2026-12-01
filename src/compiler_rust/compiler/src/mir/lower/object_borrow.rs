@@ -174,10 +174,22 @@ fn collect_lends_expr(
     match &e.kind {
         HirExprKind::MethodCall {
             receiver, method, args, ..
-        } if matches!(receiver.kind, HirExprKind::Local(idx) if idx == p) && receiver.ty == ty => {
-            if let Some(key) = receiver_method_key(registry, ty, method) {
-                ex.exprs.insert(&**receiver as *const HirExpr);
-                out.push((key, 0, args.len() + 1, ty));
+        } => {
+            if matches!(receiver.kind, HirExprKind::Local(idx) if idx == p) && receiver.ty == ty {
+                if let Some(key) = receiver_method_key(registry, ty, method) {
+                    ex.exprs.insert(&**receiver as *const HirExpr);
+                    out.push((key, 0, args.len() + 1, ty));
+                }
+            }
+            // A method argument `q.m(.., p, ..)`: position `pos + 1` of the
+            // `Q.m` the receiver's static type binds (`self` is position 0).
+            if let Some(key) = receiver_method_key(registry, receiver.ty, method) {
+                for (pos, arg) in args.iter().enumerate() {
+                    if matches!(arg.kind, HirExprKind::Local(idx) if idx == p) && arg.ty == ty {
+                        ex.exprs.insert(arg as *const HirExpr);
+                        out.push((key.clone(), pos + 1, args.len() + 1, ty));
+                    }
+                }
             }
         }
         HirExprKind::Call { func, args } => {
@@ -359,6 +371,153 @@ pub(crate) fn compute_object_borrows(
     summary
 }
 
+/// One definition's fresh-object result shape (see [`compute_fresh_objects`]).
+pub(super) struct FreshObjectDef<'e> {
+    /// Constructor literals and calls whose lowered register must be the
+    /// fresh block itself (a `StructInit` dest, or the plain call of a fresh
+    /// factory): every result leaf, and the `Let` initializer of every
+    /// result local.
+    pub checks: Vec<&'e HirExpr>,
+    /// Factories this definition's results come from.
+    pub calls: Vec<String>,
+    /// Locals returned as a result. Each is bound once and otherwise only
+    /// read through field chains or lent to a borrowing callee.
+    pub result_locals: HashSet<usize>,
+}
+
+/// Every result of `def` is a block of type `ret` that nothing else holds:
+/// a constructor literal, a call of a fresh factory (`calls`, settled by the
+/// caller's fixpoint), or a local bound once to one of those whose other
+/// mentions are field chains and lends to borrowing callees (`borrows`).
+pub(super) fn fresh_object_def<'e>(
+    def: &'e HirFunction,
+    ret: TypeId,
+    registry: &TypeRegistry,
+    borrows: &dyn Fn(&str, usize, usize, TypeId) -> bool,
+) -> Option<FreshObjectDef<'e>> {
+    let leaves = super::array_move::return_leaves(&def.body)?;
+    let nparams = def.params.len();
+    let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
+    let mut out = FreshObjectDef {
+        checks: Vec::new(),
+        calls: Vec::new(),
+        result_locals: HashSet::new(),
+    };
+    // A fresh source: a literal of exactly `ret`, or a direct call by plain name.
+    let source = |e: &'e HirExpr, out: &mut FreshObjectDef<'e>| -> bool {
+        if e.ty != ret {
+            return false;
+        }
+        match &e.kind {
+            HirExprKind::StructInit { ty, .. } if *ty == ret => {}
+            HirExprKind::Call { func, .. } => match &func.kind {
+                HirExprKind::Global(name) if borrow_summary_name_ok(name) => out.calls.push(name.clone()),
+                _ => return false,
+            },
+            _ => return false,
+        }
+        out.checks.push(e);
+        true
+    };
+    for leaf in &leaves {
+        match &leaf.kind {
+            HirExprKind::Local(idx)
+                if *idx >= nparams && leaf.ty == ret && def.locals.get(*idx - nparams).is_some_and(|l| l.ty == ret) =>
+            {
+                out.result_locals.insert(*idx);
+            }
+            _ => {
+                if !source(leaf, &mut out) {
+                    return None;
+                }
+            }
+        }
+    }
+    for &idx in &out.result_locals.clone() {
+        let stmt = super::returned_struct_free::find_let(&def.body, idx)?;
+        let HirStmt::Let { value: Some(value), .. } = stmt else {
+            return None;
+        };
+        if !source(value, &mut out) {
+            return None;
+        }
+        let mut ex = EscapeExempt {
+            exprs: leaf_ptrs.clone(),
+            let_stmt: Some(stmt as *const HirStmt),
+        };
+        let mut lends = Vec::new();
+        collect_lends(&def.body, idx, ret, registry, &mut ex, &mut lends);
+        if lends.iter().any(|(callee, pos, nargs, ty)| !borrows(callee, *pos, *nargs, *ty))
+            || local_escapes_except(&def.body, idx, &ex)
+        {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Todo 611 (class factories): free functions whose every result is a fresh
+/// class block of the recorded type, so a caller binding `val p = f(..)` is
+/// its only holder and may release it like a literal. `eligible(ret)` is the
+/// caller's type gate (classes only: value structs belong to
+/// `returned_struct_free`); `excluded` the S2 exclusions plus `$dupN` names.
+/// `borrows` is the finished object-parameter summary. Greatest fixpoint
+/// over factory-to-factory results, so a recursive factory that bottoms out
+/// in literals is admitted and one that returns anything held is not.
+pub(crate) fn compute_fresh_objects(
+    functions: &[HirFunction],
+    registry: &TypeRegistry,
+    excluded: &dyn Fn(&str) -> bool,
+    eligible: &dyn Fn(TypeId) -> bool,
+    borrows: &dyn Fn(&str, usize, usize, TypeId) -> bool,
+) -> HashMap<String, TypeId> {
+    let tails = QualifiedTails::new(functions);
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh: HashMap<String, TypeId> = HashMap::new();
+    let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) || tails.conflicts(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        if object_type_name(registry, ret).is_none() || !eligible(ret) {
+            continue;
+        }
+        let mut calls = Vec::new();
+        for def in defs {
+            if def.return_type != ret
+                || !borrow_summary_def_ok(def)
+                || super::returned_struct_free::has_transient_scope_control(&def.body)
+            {
+                continue 'names;
+            }
+            match fresh_object_def(def, ret, registry, borrows) {
+                Some(shape) => calls.extend(shape.calls),
+                None => continue 'names,
+            }
+        }
+        fresh.insert(name.to_string(), ret);
+        deps.insert(name.to_string(), calls);
+    }
+    loop {
+        let dropped: Vec<String> = fresh
+            .iter()
+            .filter(|(name, ret)| deps[*name].iter().any(|callee| fresh.get(callee) != Some(*ret)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if dropped.is_empty() {
+            break;
+        }
+        for name in dropped {
+            fresh.remove(&name);
+        }
+    }
+    fresh
+}
+
 pub(super) fn borrows(
     summary: &HashMap<String, Vec<Option<TypeId>>>,
     name: &str,
@@ -382,8 +541,95 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         let registry = self.type_registry?;
         let released =
             self.array_move_sites.block_release_locals.contains(&idx) && object_type_name(registry, e.ty).is_some();
-        (released || self.borrowed_obj_params.contains(&idx)).then_some(idx)
+        let fresh_result = self.fresh_obj_result_locals.contains(&idx) && object_type_name(registry, e.ty).is_some();
+        (released || fresh_result || self.borrowed_obj_params.contains(&idx)).then_some(idx)
     }
+
+    /// Per-function setup for a summarized class factory (todo 611): re-derive
+    /// its result shape from the tree actually lowered (it may be a rewritten
+    /// clone of the summarized one) and arm the checks that every result
+    /// source lowers to a fresh block and every lend of a result local
+    /// reaches a borrowing body. A shape that no longer holds is a hard
+    /// error: callers already release the result.
+    pub(super) fn arm_fresh_object_checks(&mut self, func: &HirFunction) -> super::lowering_core::MirLowerResult<()> {
+        self.fresh_obj_pending.clear();
+        self.fresh_obj_result_locals.clear();
+        let Some(ret) = self.borrow_summary.returns_fresh_object(&func.name) else {
+            return Ok(());
+        };
+        let shape = match self.type_registry {
+            Some(registry) if func.return_type == ret => {
+                let summary = &self.borrow_summary;
+                fresh_object_def(func, ret, registry, &|name, pos, nargs, ty| {
+                    summary.object_param_borrows(name, pos, nargs, ty)
+                })
+                .map(|shape| {
+                    let checks = shape.checks.iter().map(|e| *e as *const HirExpr as usize).collect::<HashSet<_>>();
+                    (checks, shape.calls, shape.result_locals)
+                })
+            }
+            _ => None,
+        };
+        let Some((checks, calls, result_locals)) = shape else {
+            return Err(fresh_object_error(&func.name, "its body no longer has a fresh-result shape"));
+        };
+        if let Some(callee) = calls.iter().find(|c| self.borrow_summary.returns_fresh_object(c) != Some(ret)) {
+            return Err(fresh_object_error(&func.name, &format!("its result comes from non-fresh `{callee}`")));
+        }
+        self.fresh_obj_pending = checks;
+        self.fresh_obj_result_locals = result_locals;
+        Ok(())
+    }
+
+    /// `expr` is a result source of the class factory being lowered: its
+    /// register must be the `StructInit` just emitted, or the plain call of a
+    /// fresh factory of the same type.
+    pub(super) fn confirm_fresh_object_source(
+        &mut self,
+        expr: &HirExpr,
+        reg: crate::mir::VReg,
+    ) -> super::lowering_core::MirLowerResult<()> {
+        let ok = match &expr.kind {
+            HirExprKind::StructInit { .. } => self.with_func(|func, current_block| {
+                func.block_mut(current_block).is_some_and(|block| {
+                    matches!(block.instructions.last(), Some(crate::mir::MirInst::StructInit { dest, .. }) if *dest == reg)
+                })
+            })?,
+            HirExprKind::Call { func, .. } => match &func.kind {
+                HirExprKind::Global(name) => {
+                    self.borrow_summary.returns_fresh_object(name) == Some(expr.ty)
+                        && self.last_plain_call.as_ref().is_some_and(|(n, r)| n == name && *r == reg)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if !ok {
+            let name = self.try_contract_ctx().map(|c| c.func_name.clone()).unwrap_or_default();
+            return Err(fresh_object_error(&name, "a result did not lower to a fresh block"));
+        }
+        self.fresh_obj_pending.remove(&(expr as *const HirExpr as usize));
+        Ok(())
+    }
+
+    /// End of a summarized factory: every result source was confirmed.
+    pub(super) fn finish_fresh_object_checks(&mut self, name: &str) -> super::lowering_core::MirLowerResult<()> {
+        self.fresh_obj_result_locals.clear();
+        if self.fresh_obj_pending.is_empty() {
+            return Ok(());
+        }
+        self.fresh_obj_pending.clear();
+        Err(fresh_object_error(name, "a result source was never lowered"))
+    }
+}
+
+fn fresh_object_error(name: &str, why: &str) -> super::lowering_core::MirLowerError {
+    super::lowering_core::MirLowerError::Unsupported(format!(
+        "internal: class factory `{name}` was summarized as returning a fresh instance (todo 611), but {why}"
+    ))
+}
+
+impl<'a> super::lowering_core::MirLowerer<'a> {
 
     /// Fail closed when a lend the release proof relied on did not lower to a
     /// body the summary analysed. `lent` lists (position, type) of the lent
