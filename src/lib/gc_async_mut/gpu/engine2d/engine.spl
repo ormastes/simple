@@ -40,7 +40,7 @@ use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
 use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
 use std.gpu.engine2d.backend_cpu.{CpuBackend}
 use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error}
-use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
 use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CUDA_FONT_PTX_MAX_BYTES}
@@ -52,7 +52,7 @@ use std.gpu.engine2d.backend_vulkan_font
 use std.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{vulkan_font_promote_flushed_batch_for}
 use std.gpu.engine2d.helpers_text.{text_aa_blit_buffer}
-use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession, vulkan_shared_session, vulkan_shared_session_with_retry}
 use std.gpu.engine2d.backend_directx.{DirectXBackend}
 use std.gpu.engine2d.backend_opencl.{OpenClBackend}
 use std.gpu.engine2d.backend_opengl.{OpenGLBackend}
@@ -2436,7 +2436,7 @@ class Engine2D with DrawIrRenderTarget:
             return b.last_probe
 
         if requested_backend == "cuda_vulkan":
-            return probe_cuda_vulkan_2d()
+            return if ctx_retry: probe_cuda_vulkan_2d_with_retry() else: probe_cuda_vulkan_2d()
 
         if requested_backend == "vulkan":
             var b = VulkanBackend.create()
@@ -2636,6 +2636,13 @@ class Engine2D with DrawIrRenderTarget:
             val cuda_sess = if ctx_retry: cuda_shared_session_with_retry() else: cuda_shared_session()
             if not cuda_sess.is_valid():
                 return BackendProbeResult.failed(canon, cuda_shared_session_error())
+        if canon == "cuda_vulkan":
+            # Same for the shared Vulkan device: vkCreateDevice is retried on a
+            # transient VK_ERROR_INITIALIZATION_FAILED only for a named caller;
+            # a candidate makes ONE attempt and reports the VkResult.
+            val vk_sess = if ctx_retry: vulkan_shared_session_with_retry() else: vulkan_shared_session()
+            if not vk_sess.is_valid():
+                return BackendProbeResult.failed(canon, vk_sess.init_error)
         var engine = Engine2D.create_with_backend(8, 8, canon)
         val created_name = engine.backend_name()
         if created_name != canon:
