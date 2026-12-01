@@ -1,0 +1,122 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/os/desktop/_DesktopShell/shell_runtime_methods.spl 5%
+# @tag: perf, gui, desktop_shell, rss
+"""Desktop shell GUI-session windows keep host memory bounded.
+
+`DesktopShell.render_baremetal_frame` gathers each window's content frame
+(`runtime_content_frames`, GUI windows through
+`GuiContentEngineCache.render_selected(..., "cpu")`) and hands them to the
+`Engine2dWmFrameExecutor`. Under the seed JIT the GUI frame arrays were never
+freed: one content-sized array per GUI window per frame.
+
+This spec drives the real `render_baremetal_frame` on a cpu executor for 30
+frames, alternating the window's tree so every frame re-renders, and
+requires 0 px on every frame against a fresh shell's first render of the same
+tree, and array capacity growth below `MAX_CAPACITY_KB_PER_FRAME`. The only
+array it releases is its own `read_pixels` copy, which it owns.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/memory/desktop_shell_gui_frame_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.io_runtime.{file_read, env_get}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UITree}
+use os.compositor.compositor.{Compositor}
+use os.compositor.host_compositor_entry.{HeadlessHostCompositorBackend}
+use os.compositor.engine2d_wm_frame_executor.{Engine2dWmFrameExecutor}
+use os.desktop.shell.{DesktopShell}
+use os.drivers.framebuffer.fb_driver.{FramebufferDriver}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use common.ui.wm_chrome_theme.{reset_wm_chrome_theme}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val SCREEN_W: i32 = 1280
+val SCREEN_H: i32 = 800
+val WIN_W: i32 = 808
+val WIN_H: i32 = 636
+val WARM_FRAMES: i64 = 4
+val STEADY_FRAMES: i64 = 30
+# One 800x600 JIT content frame is 3,750 KB.
+val MAX_CAPACITY_KB_PER_FRAME: i64 = 1024
+val MAX_RSS_KB_PER_FRAME: i64 = 2000
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn scene_tree(checked: bool) -> UITree:
+    build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+    ]))
+
+fn new_shell(checked: bool) -> (DesktopShell, u64):
+    var compositor = Compositor.with_backends(
+        HeadlessHostCompositorBackend.new(SCREEN_W, SCREEN_H), nil, SCREEN_W, SCREEN_H)
+    val id = compositor.create_window_with_tree("Settings", 40, 40, WIN_W, WIN_H, scene_tree(checked))
+    (DesktopShell.new(compositor), id.value)
+
+fn new_executor() -> Engine2dWmFrameExecutor:
+    Engine2dWmFrameExecutor.create(
+        Engine2D.create_with_backend(SCREEN_W, SCREEN_H, "cpu"),
+        FramebufferDriver.from_buffer(SCREEN_W, SCREEN_H), SCREEN_W.to_i64(), SCREEN_H.to_i64())
+
+fn oracle(checked: bool) -> [u32]:
+    var (shell, _id) = new_shell(checked)
+    var executor = new_executor()
+    expect(shell.render_baremetal_frame(executor) > 0).to_equal(true)
+    executor.engine.read_pixels()
+
+describe "Desktop shell GUI-session frames":
+    it "keeps array capacity bounded over 30 render_baremetal_frame frames":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val _theme = install_default_host_wm_theme()
+        step("First render of a fresh shell for both checkbox states")
+        val oracle_on = oracle(true)
+        val oracle_off = oracle(false)
+        expect(gpu_perf_count_mismatches(oracle_on, oracle_off) > 0).to_equal(true)
+        step("Warm frames, then 30 steady frames")
+        var (shell, id) = new_shell(true)
+        var executor = new_executor()
+        var k: i64 = 0
+        while k < WARM_FRAMES:
+            shell.compositor.update_window_tree(id, scene_tree((k % 2) == 0))
+            expect(shell.render_baremetal_frame(executor) > 0).to_equal(true)
+            k = k + 1
+        val cap0 = heap_array_capacity_bytes()
+        val rss0 = _rss_kb()
+        var mismatches: i64 = 0
+        var not_rendered: i64 = 0
+        var n: i64 = 1
+        while n <= STEADY_FRAMES:
+            val on = (n % 2) == 0
+            shell.compositor.update_window_tree(id, scene_tree(on))
+            if shell.render_baremetal_frame(executor) <= 0:
+                not_rendered = not_rendered + 1
+            val got = executor.engine.read_pixels()
+            mismatches = mismatches + gpu_perf_count_mismatches(got, if on: oracle_on else: oracle_off)
+            # The spec's own readback copy: this local is its only holder.
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(got)
+            n = n + 1
+        val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+        val rss_kb = (_rss_kb() - rss0) / STEADY_FRAMES
+        print "[shell-frame-memory] content 800x600: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} mismatches={mismatches} not_rendered={not_rendered}"
+        expect(not_rendered).to_equal(0)
+        expect(mismatches).to_equal(0)
+        expect(cap_kb < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)
+        if env_get("SIMPLE_ARRAY_FREE_QUARANTINE") != "1":
+            expect(rss_kb < MAX_RSS_KB_PER_FRAME).to_equal(true)
+        reset_wm_chrome_theme()
