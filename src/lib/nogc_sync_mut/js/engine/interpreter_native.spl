@@ -45,6 +45,17 @@ fn _native_js_err_msg(err: JsError) -> text:
 fn _native_js_floor(x: f64) -> f64:
     js_math_floor(x)
 
+# Canonical order of non-custom wasm sections (tag 13 sits after memory,
+# data-count 12 before code); 0 for an unknown id.
+fn _wasm_section_rank(section_id: i64) -> i64:
+    val order = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11]
+    var i = 0
+    while i < order.len():
+        if order[i] == section_id:
+            return i + 1
+        i = i + 1
+    0
+
 fn _native_join_args(args: [JsValue]) -> text:
     var out = ""
     var i = 0
@@ -4840,17 +4851,19 @@ impl JsInterpreter:
         JsValue.Object(id: result_id)
 
     me _native_text_decoder(arg_vals: [JsValue]) -> JsValue:
-        var encoding = "utf-8"
+        val encoding = "utf-8"
         var fatal = false
         var ignore_bom = false
         if arg_vals.len() > 0:
             match arg_vals[0]:
-                JsValue.String(v):
-                    val clean = v.trim().lower()
-                    if clean == "utf8" or clean == "utf-8":
-                        encoding = "utf-8"
-                _:
+                JsValue.Undefined:
                     pass_dn
+                _:
+                    # ponytail: only the WHATWG UTF-8 labels are decodable here;
+                    # other valid labels (latin1, utf-16le, ...) throw too (TODO 627).
+                    val clean = js_to_string(arg_vals[0]).trim().lower()
+                    if not (clean == "utf-8" or clean == "utf8" or clean == "unicode-1-1-utf-8" or clean == "unicode11utf8" or clean == "unicode20utf8" or clean == "x-unicode20utf8"):
+                        return self._native_throw_error("RangeError", "The \"{clean}\" encoding is not supported")
         if arg_vals.len() > 1:
             val options_id = _get_obj_id(arg_vals[1])
             if options_id >= 0:
@@ -4867,7 +4880,33 @@ impl JsInterpreter:
     me _native_text_decoder_decode(this_val: JsValue, arg_vals: [JsValue]) -> JsValue:
         if arg_vals.len() == 0:
             return JsValue.String(v: "")
-        JsValue.String(v: self._native_utf8_decode(self._native_indexed_bytes(arg_vals[0])))
+        var fatal = false
+        var ignore_bom = false
+        val self_id = _get_obj_id(this_val)
+        if self_id >= 0:
+            fatal = to_boolean(self.get_object_property(self_id, "fatal"))
+            ignore_bom = to_boolean(self.get_object_property(self_id, "ignoreBOM"))
+        val bytes = self._native_indexed_bytes(arg_vals[0])
+        var start = 0
+        if not ignore_bom and bytes.len() >= 3 and bytes[0] == 239 and bytes[1] == 187 and bytes[2] == 191:
+            start = 3
+        val decoded = self._native_utf8_decode_from(bytes, start)
+        if fatal and decoded.1:
+            return self._native_throw_error("TypeError", "The encoded data was not valid for encoding utf-8")
+        JsValue.String(v: decoded.0)
+
+    # Throws a `kind` error object (Error.prototype chain, so `e.name` works)
+    # from a native; the evaluator propagates `control_thrown`.
+    me _native_throw_error(kind: text, message: text) -> JsValue:
+        val err_id = self.create_object()
+        if val Some(ctor) = self.lookup_global_value(kind):
+            val proto_id = self._find_class_proto(_get_fn_id(ctor))
+            if proto_id >= 0:
+                self.set_object_property(err_id, "__proto__", JsValue.Object(id: proto_id))
+        self.set_object_property(err_id, "message", JsValue.String(v: message))
+        self.thrown_value = JsValue.Object(id: err_id)
+        self.control_thrown = true
+        JsValue.Undefined
 
     me _native_indexed_bytes(value: JsValue) -> [i64]:
         var out: [i64] = []
@@ -4906,53 +4945,63 @@ impl JsInterpreter:
             i = i + 1
         out
 
-    me _native_utf8_decode(bytes: [i64]) -> text:
+    # WHATWG UTF-8 decoder from `start`: one U+FFFD per maximal subpart.
+    # Returns (text, saw_error) so `fatal` decoders can throw.
+    me _native_utf8_decode_from(bytes: [i64], start: i64) -> (text, bool):
         var out = ""
-        var i = 0
-        while i < bytes.len():
+        var error = false
+        var i = start
+        val n = bytes.len()
+        while i < n:
             val b0 = bytes[i]
             if b0 < 128:
                 out = out + b0.chr()
                 i = i + 1
+                continue
+            var need = 0
+            var lo = 128
+            var hi = 191
+            var cp = 0
+            if b0 >= 194 and b0 <= 223:
+                need = 1
+                cp = b0 & 31
+            elif b0 >= 224 and b0 <= 239:
+                need = 2
+                cp = b0 & 15
+                if b0 == 224:
+                    lo = 160
+                if b0 == 237:
+                    hi = 159
+            elif b0 >= 240 and b0 <= 244:
+                need = 3
+                cp = b0 & 7
+                if b0 == 240:
+                    lo = 144
+                if b0 == 244:
+                    hi = 143
             else:
-                if b0 >= 194 and b0 < 224 and i + 1 < bytes.len() and self._native_utf8_is_continuation(bytes[i + 1]):
-                    val b1 = bytes[i + 1]
-                    out = out + (((b0 & 31) << 6) | (b1 & 63)).chr()
-                    i = i + 2
-                else:
-                    if b0 >= 224 and b0 < 240 and i + 2 < bytes.len() and self._native_utf8_is_continuation(bytes[i + 1]) and self._native_utf8_is_continuation(bytes[i + 2]) and self._native_utf8_three_byte_allowed(b0, bytes[i + 1]):
-                        val b1 = bytes[i + 1]
-                        val b2 = bytes[i + 2]
-                        out = out + (((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)).chr()
-                        i = i + 3
-                    else:
-                        if b0 >= 240 and b0 < 245 and i + 3 < bytes.len() and self._native_utf8_is_continuation(bytes[i + 1]) and self._native_utf8_is_continuation(bytes[i + 2]) and self._native_utf8_is_continuation(bytes[i + 3]) and self._native_utf8_four_byte_allowed(b0, bytes[i + 1]):
-                            val b1 = bytes[i + 1]
-                            val b2 = bytes[i + 2]
-                            val b3 = bytes[i + 3]
-                            out = out + (((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)).chr()
-                            i = i + 4
-                        else:
-                            out = out + 65533.chr()
-                            i = i + 1
-        out
-
-    me _native_utf8_is_continuation(byte: i64) -> bool:
-        byte >= 128 and byte < 192
-
-    me _native_utf8_three_byte_allowed(lead: i64, cont: i64) -> bool:
-        if lead == 224:
-            return cont >= 160
-        if lead == 237:
-            return cont < 160
-        true
-
-    me _native_utf8_four_byte_allowed(lead: i64, cont: i64) -> bool:
-        if lead == 240:
-            return cont >= 144
-        if lead == 244:
-            return cont < 144
-        true
+                out = out + 65533.chr()
+                error = true
+                i = i + 1
+                continue
+            var j = 1
+            var ok = true
+            while j <= need:
+                if i + j >= n or bytes[i + j] < lo or bytes[i + j] > hi:
+                    ok = false
+                    break
+                cp = (cp << 6) | (bytes[i + j] & 63)
+                lo = 128
+                hi = 191
+                j = j + 1
+            if ok:
+                out = out + cp.chr()
+                i = i + need + 1
+            else:
+                out = out + 65533.chr()
+                error = true
+                i = i + j
+        (out, error)
 
     me _native_copy_indexed_bytes(src_id: i64, dst_id: i64, length: i64):
         var dst_base_offset = 0
@@ -4993,7 +5042,49 @@ impl JsInterpreter:
             i = i + 1
 
     me _native_webassembly_validate(arg_vals: [JsValue]) -> JsValue:
-        JsValue.Boolean(v: self._native_webassembly_valid_hex_payload(arg_vals))
+        # A hex text payload is the host-internal convention (wasm host
+        # spec); node would throw for a JS string too (TODO 628).
+        val is_text = if arg_vals.len() > 0: typeof_value(arg_vals[0]) == "string" else: false
+        if arg_vals.len() == 0 or (_get_obj_id(arg_vals[0]) < 0 and not is_text):
+            return self._native_throw_error("TypeError", "WebAssembly.validate(): Argument 0 must be a buffer source")
+        if not self._native_webassembly_valid_hex_payload(arg_vals):
+            return JsValue.Boolean(v: false)
+        JsValue.Boolean(v: self._native_webassembly_structure_valid(self._native_webassembly_payload_hex(arg_vals)))
+
+    # Known section ids in canonical order (custom sections anywhere) and
+    # function/code count agreement.
+    # ponytail: no type-index or instruction/body type validation (TODO 628).
+    me _native_webassembly_structure_valid(hex: text) -> bool:
+        val byte_len = hex.len() / 2
+        var pos = 8
+        var last_rank = 0
+        var type_count = 0
+        var func_count = 0
+        var code_count = 0
+        while pos < byte_len:
+            val section_id = self._native_webassembly_hex_byte_at(hex, pos)
+            pos = pos + 1
+            val payload_len = self._native_webassembly_read_leb_value(hex, pos)
+            val body = self._native_webassembly_read_leb_next(hex, pos)
+            if section_id != 0:
+                val rank = _wasm_section_rank(section_id)
+                if rank <= last_rank:
+                    return false
+                last_rank = rank
+                if section_id == 1 or section_id == 3 or section_id == 10:
+                    val count = if payload_len > 0: self._native_webassembly_read_leb_value(hex, body) else: -1
+                    if count < 0:
+                        return false
+                    if section_id == 1:
+                        type_count = count
+                    elif section_id == 3:
+                        func_count = count
+                    else:
+                        code_count = count
+            pos = body + payload_len
+        if func_count > 0 and type_count == 0:
+            return false
+        func_count == code_count
 
     me _native_webassembly_module(arg_vals: [JsValue]) -> JsValue:
         val payload_hex = self._native_webassembly_payload_hex(arg_vals)
