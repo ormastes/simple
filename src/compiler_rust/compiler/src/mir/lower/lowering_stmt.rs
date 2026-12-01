@@ -3077,7 +3077,7 @@ impl<'a> MirLowerer<'a> {
                 let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
                 Some(self.unbox_scalar_for_raw_slot(ret_ty, v.ty, reg)?)
             }
-            // A bare `return` leaves with nil, as the interpreter does, where
+            // A bare `return` leaves with nil (Simple's missing value) where
             // the body has a nil-like value: tagged nil for a nil/void/`any`
             // body, false (0) for a bool body (raw in the I64 slot; tagged nil
             // there would read as true). A bare `return` from a raw value body

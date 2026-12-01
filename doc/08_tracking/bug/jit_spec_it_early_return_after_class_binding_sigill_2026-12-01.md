@@ -76,7 +76,7 @@ There are two paths, and both reach the same trap. `codegen/instr/body.rs` lower
 - `MirLowerer::lambda_frames` records the return type each lambda's outlined
   function declares. One rule, `codegen::lambda_outlined_return_type`, is also
   used by `create_outlined_function`. `lower_lambda_return` types the value by
-  that frame and skips the parent's contracts, defers, drops and array
+  that frame, runs only the lambda's own defers, and skips the parent's contracts, drops and array
   releases.
 - A bare `return` gives tagged nil for a nil/void/`any` body and `0` (false)
   for a bool body. For a raw value body (`i64`, `f64`, a handle) it keeps the
@@ -91,13 +91,38 @@ Spec: `test/01_unit/compiler/driver/jit_lambda_early_return_spec.spl`, with
 fixtures in `test/fixtures/jit_lambda_early_return/`. On `b71aa5634bc1117e` it
 passes 1 of 3; on the fixed staged seed it passes 3 of 3.
 
-## Still open
+## Follow-up fixes (review of #13451)
 
+- **Lambda defers.** A `defer` inside a lambda body was pushed onto the
+  function-wide defer stack and never popped. It therefore ran at the PARENT's
+  exits, not the lambda's. The baseline printed `lambda-defer` twice and after
+  `ld-r=5`. `lower_lambda_expr` now records the defer depth on entry. The
+  lambda's own defers run on its tail exit and on each `return`
+  (`emit_deferred_blocks_from`), and the stack is truncated before the parent
+  resumes.
+  - Array releases and drops are deliberately not emitted on a lambda
+    `return`. `array_move.rs` disqualifies lambda bodies from the S2 release
+    analysis, and return-edge drops are scalar no-ops.
+  - The spec pins the order `lambda-defer, ld-r=5, tail-defer, ld-t=7`.
+- **Generator/future bodies** are outlined into their own function.
+  `lower_outlined_body_expr` hides the enclosing lambda and example scopes
+  while lowering them, so a `return` there can never jump to an example exit
+  in the parent.
+  - Probe: `future(\: ... return 5 ...)` inside an `it` routes correctly,
+    because its argument is a lambda.
+  - The awaited value is a handle-like integer on both the baseline and the
+    fix (todo 615).
+
+## Still open (tracked)
+
+- todo 611: a `return` at `describe` level on the JIT spec entry.
+- todo 612: a bare `return` in a lambda with a raw value body (`i64`, `f64`,
+  handle) still hits the fail-fast trap.
+- todo 613 / bug `interp_lambda_bare_return_ends_main_2026-12-01`: under the
+  interpreter, a bare `return` inside a `.filter(\x: ...)` lambda ends `main`
+  silently (exit 0). The JIT gives `kept=[2, 4]`.
+- todo 614: the interpreter never runs a `defer` registered inside a lambda.
+- todo 615: `await(future(\: ...))` prints a handle-like integer under the JIT.
 - `test/01_unit/lib/gpu/engine2d/vulkan_named_retry_spec.spl` keeps its
   `if/else` form until `bin/local/simple` is redeployed from a seed carrying
   this fix.
-- A `return` at `describe` level (outside any `it`) is not handled on the JIT
-  spec entry.
-- Interpreter divergence, not fixed here: under `SIMPLE_EXECUTION_MODE=interpret`,
-  a bare `return` inside a `.filter(\x: ...)` lambda ends `main` silently (exit
-  0, later prints missing). The JIT now gives `kept=[2, 4]`.
