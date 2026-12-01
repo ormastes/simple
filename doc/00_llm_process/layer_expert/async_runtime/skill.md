@@ -128,6 +128,15 @@ pair `test/01_unit/lib/{nogc_async_mut,gc_async_mut}/async_host_shared_scenarios
 `HostTaskHandle` (`async_host_task_result_never_reaches_handle_2026-12-01.md`),
 so pass values out through a captured `HostPromise`.
 
+Step 2 (GC-payload gate) did NOT pass: values survive the GC mirror on the
+seed interpreter, but `HostRuntime.multi_threaded` spawns no workers
+(`async_host_multi_threaded_runtime_spawns_no_workers_2026-12-01.md`) and
+cyclic payloads leak with no callable collector
+(`gc_payload_cycles_never_reclaimed_2026-12-01.md`). Steps 3/5/6/7 of the plan
+are held. To run a GC-profile spec compiled: `--library-mode=gc-async-mut`
+(not `gc`), `--native-backend=...`, `--kind=unit`, on a directory; the shared
+test daemon may refuse it ("does not support pinned native execution").
+
 ## Browser script pump
 
 The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
