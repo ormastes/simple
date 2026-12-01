@@ -73,6 +73,7 @@ struct EncClosure:
     order: [text]
     hop_line: [i64]
     seen: Dict<text, i64>
+    edges: [[i64]]
 
 class EncMemo:
     mod_index: Dict<text, i64>
@@ -167,17 +168,26 @@ fn _enc_parse_module(source: text, path: text) -> EncModule:
     var in_attr = false
     var i = 0
     while i < lines.len():
-        val raw = _enc_strip_comment(lines[i])
-        val orig_t = _enc_strip_comment(orig[i]).trim()
-        val orig_indented = orig[i].starts_with(" ") or orig[i].starts_with("\t")
-        if orig_t != "" and not orig_indented:
-            in_attr = orig_t.starts_with("@") and orig_t.ends_with(":")
+        val line0 = lines[i]
+        val orig0 = orig[i]
+        val orig_indented = orig0.starts_with(" ") or orig0.starts_with("\t")
+        if not orig_indented and orig0 != "":
+            val orig_t = _enc_strip_comment(orig0).trim()
+            if orig_t != "":
+                in_attr = orig_t.starts_with("@") and orig_t.ends_with(":")
         val line_no = i + 1
         i = i + 1
+        if line0 == "":
+            continue
+        val indented = line0.starts_with(" ") or line0.starts_with("\t")
+        # Fast skip: an indented body line matters only for `use`, `extern fn`,
+        # or an item of an indented @when/@cfg block.
+        if indented and not in_attr and not line0.contains("use ") and not line0.contains("extern fn "):
+            continue
+        val raw = _enc_strip_comment(line0)
         var t = raw.trim()
         if t == "":
             continue
-        val indented = raw.starts_with(" ") or raw.starts_with("\t")
         val module_level = not indented or (in_attr and _enc_first_level(raw))
         if module_level and t.starts_with("mod "):
             val nm = _enc_ident(t.substring(4, t.byte_len()))
@@ -465,11 +475,13 @@ fn _enc_sees_extern(path: text, m: EncModule, name: text, memo: EncMemo) -> bool
     false
 
 # Modules loaded by `start` (itself plus every import, transitively), in BFS
-# order, with the root import line that leads to each (0 for `start`).
+# order, with the root import line that leads to each (0 for `start`) and the
+# import edges between them (indices into `order`).
 fn _enc_closure(start: text, memo: EncMemo) -> EncClosure:
     var order: [text] = [start]
     var hop_line: [i64] = [0]
     var depth_of: [i64] = [0]
+    var edges: [[i64]] = []
     var seen: Dict<text, i64> = {}
     seen[start] = 0
     var q = 0
@@ -478,18 +490,43 @@ fn _enc_closure(start: text, memo: EncMemo) -> EncClosure:
         val depth = depth_of[q]
         val hop = hop_line[q]
         q = q + 1
-        if depth >= ENC_CLOSURE_MAX_DEPTH:
-            continue
-        for imp in _enc_module(path, memo).imports:
-            val target = _enc_import_target(imp, path)
-            if target == "" or seen.contains_key(target):
-                continue
-            seen[target] = order.len()
-            order.push(target)
-            val next_hop = if path == start: imp.line else: hop
-            hop_line.push(next_hop)
-            depth_of.push(depth + 1)
-    EncClosure(order: order, hop_line: hop_line, seen: seen)
+        var out_edges: [i64] = []
+        if depth < ENC_CLOSURE_MAX_DEPTH:
+            for imp in _enc_module(path, memo).imports:
+                val target = _enc_import_target(imp, path)
+                if target == "":
+                    continue
+                if seen.contains_key(target):
+                    out_edges.push(seen[target])
+                    continue
+                seen[target] = order.len()
+                out_edges.push(order.len())
+                order.push(target)
+                val next_hop = if path == start: imp.line else: hop
+                hop_line.push(next_hop)
+                depth_of.push(depth + 1)
+        edges.push(out_edges)
+    EncClosure(order: order, hop_line: hop_line, seen: seen, edges: edges)
+
+# Root direct-import indices whose closure contains module `target` (reverse
+# reachability over the unit's import edges; the root itself is not walked).
+fn _enc_directs_reaching(unit: EncClosure, preds: [[i64]], target: i64) -> Dict<i64, bool>:
+    var seen: Dict<i64, bool> = {}
+    var queue: [i64] = [target]
+    var qi = 0
+    seen[target] = true
+    while qi < queue.len():
+        val x = queue[qi]
+        qi = qi + 1
+        for p in preds[x]:
+            if p != 0 and not seen.contains_key(p):
+                seen[p] = true
+                queue.push(p)
+    var out: Dict<i64, bool> = {}
+    for d in unit.edges[0]:
+        if seen.contains_key(d):
+            out[d] = true
+    out
 
 # Scope 2: a bare call to an extern binds a Simple fn of the same name defined
 # anywhere in the linted file's import closure (the program unit). Reported only
@@ -498,63 +535,64 @@ fn _enc_closure(start: text, memo: EncMemo) -> EncClosure:
 # finding, not the importer's.
 fn _enc_unit_scope(root: text, memo: EncMemo) -> [StaticLintFinding]:
     val unit = _enc_closure(root, memo)
-    var externs: [EncDef] = []
-    var extern_names: [text] = []
+    var simple_names: Dict<text, bool> = {}
     for path in unit.order:
         for d in _enc_module(path, memo).defs:
-            if d.is_extern and not extern_names.contains(d.name) and not memo.reported.contains(d.name):
-                extern_names.push(d.name)
+            if not d.is_extern:
+                simple_names[d.name] = true
+    var externs: [EncDef] = []
+    var extern_seen: Dict<text, bool> = {}
+    for path in unit.order:
+        for d in _enc_module(path, memo).defs:
+            if d.is_extern and simple_names.contains_key(d.name) and not extern_seen.contains_key(d.name) and not memo.reported.contains(d.name):
+                extern_seen[d.name] = true
                 externs.push(d)
     var out: [StaticLintFinding] = []
-    var below: [EncClosure] = []
-    var below_ready = false
+    if externs.len() == 0:
+        return out
+    var preds: [[i64]] = []
+    for _e in unit.order:
+        preds.push([])
+    var src = 0
+    while src < unit.edges.len():
+        for dst in unit.edges[src]:
+            var lst = preds[dst]
+            lst.push(src)
+            preds[dst] = lst
+        src = src + 1
     for e in externs:
+        var simple_idx: [i64] = []
         var simple_defs: [EncDef] = []
-        for path in unit.order:
-            for d in _enc_module(path, memo).defs:
-                if not d.is_extern and d.name == e.name:
-                    simple_defs.push(d)
-        if simple_defs.len() == 0:
-            continue
-        var call_paths: [text] = []
-        var call_lines: [i64] = []
-        var call_hops: [i64] = []
         var k = 0
         while k < unit.order.len():
+            for d in _enc_module(unit.order[k], memo).defs:
+                if not d.is_extern and d.name == e.name:
+                    simple_idx.push(k)
+                    simple_defs.push(d)
+            k = k + 1
+        var done = false
+        k = 0
+        while k < unit.order.len() and not done:
             val path = unit.order[k]
             val m = _enc_module(path, memo)
             val call = _enc_bare_call_line(m, e.name)
             if call > 0 and _enc_sees_extern(path, m, e.name, memo):
-                call_paths.push(path)
-                call_lines.push(call)
-                call_hops.push(unit.hop_line[k])
+                val call_directs = _enc_directs_reaching(unit, preds, k)
+                var j = 0
+                while j < simple_idx.len() and not done:
+                    var joined_below = false
+                    if k != 0 and simple_idx[j] != 0:
+                        for d in _enc_directs_reaching(unit, preds, simple_idx[j]).keys():
+                            if call_directs.contains_key(d):
+                                joined_below = true
+                    if not joined_below:
+                        done = true
+                        memo.reported.push(e.name)
+                        val s = simple_defs[j]
+                        val line = if k == 0: call else: unit.hop_line[k]
+                        out.push(_enc_finding("call to extern `{e.name}` at {_enc_short(path)}:{call} (extern fn at {_enc_short(e.path)}:{e.line}) binds the Simple fn at {_enc_short(s.path)}:{s.line}, which is co-compiled in this unit; the interpreter and the JIT pick the Simple body whether or not it is imported or aliased", e.name, line))
+                    j = j + 1
             k = k + 1
-        if call_paths.len() == 0:
-            continue
-        if not below_ready:
-            below_ready = true
-            for imp in _enc_module(root, memo).imports:
-                val target = _enc_import_target(imp, root)
-                if target != "" and target != root:
-                    below.push(_enc_closure(target, memo))
-        var c = 0
-        var done = false
-        while c < call_paths.len() and not done:
-            for s in simple_defs:
-                if done:
-                    break
-                var joined_below = false
-                for sub in below:
-                    if sub.seen.contains_key(call_paths[c]) and sub.seen.contains_key(s.path):
-                        joined_below = true
-                        break
-                if joined_below:
-                    continue
-                done = true
-                memo.reported.push(e.name)
-                val line = if call_paths[c] == root: call_lines[c] else: call_hops[c]
-                out.push(_enc_finding("call to extern `{e.name}` at {_enc_short(call_paths[c])}:{call_lines[c]} (extern fn at {_enc_short(e.path)}:{e.line}) binds the Simple fn at {_enc_short(s.path)}:{s.line}, which is co-compiled in this unit; the interpreter and the JIT pick the Simple body whether or not it is imported or aliased", e.name, line))
-            c = c + 1
     out
 
 # reason: rule entry takes the canonical LintUnit (path/content text) at the lint API boundary
