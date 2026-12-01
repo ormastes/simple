@@ -3085,6 +3085,6 @@ fn field_chain_root(e: &HirExpr) -> Option<usize> {
 }
 
 /// The statement the HIR emits to open an inlined sspec example.
-fn is_bdd_example_start(stmt: &HirStmt) -> bool {
+pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
     matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if name == "rt_bdd_it_start_rv")
 }
