@@ -579,6 +579,16 @@ impl<'a> MirLowerer<'a> {
                         vreg
                     };
 
+                    // Returned-struct release (b): the slot holds exactly the
+                    // block a fresh-struct callee returned through the plain
+                    // call arm. See `returned_struct_free`.
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.release_locals.contains(&local_idx)
+                        && self.is_plain_fresh_struct_call(val, raw_vreg)
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
+
                     if self.block_array_release
                         && (fresh_array_vreg == Some(vreg)
                             || fresh_string_vreg == Some(vreg)
@@ -1666,6 +1676,20 @@ impl<'a> MirLowerer<'a> {
                 }
 
                 let vreg = self.lower_expr(expr)?;
+                // Returned-struct release (a): a non-tail call statement to a
+                // fresh-struct callee drops the only reference to the block.
+                // The value is gone, so nothing may read it as a block or
+                // implicit-return value either. See `returned_struct_free`.
+                if self
+                    .struct_return_releases
+                    .discarded_calls
+                    .contains(&(stmt as *const HirStmt as usize))
+                    && self.is_plain_fresh_struct_call(expr, vreg)
+                {
+                    self.emit_guarded_struct_free(vreg)?;
+                    self.last_expr_value = None;
+                    return Ok(());
+                }
                 // Track the last expression value for implicit returns.
                 //
                 // An expression statement in tail position IS the return value
@@ -2887,6 +2911,7 @@ impl<'a> MirLowerer<'a> {
     // an unconditional free would then free a buffer another holder reads.
     // doc/03_plan/compiler/memory_model/unified_memory_model_plan.md
     pub(super) fn emit_block_array_releases(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
+        self.emit_block_struct_releases(stmts)?;
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
@@ -2974,6 +2999,7 @@ impl<'a> MirLowerer<'a> {
     /// (`block_release_ready`). Any value the exit carries is already
     /// computed, and it is never one of these arrays.
     fn emit_exit_array_releases(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
+        self.emit_exit_struct_releases(stmt)?;
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
@@ -2989,6 +3015,136 @@ impl<'a> MirLowerer<'a> {
                 continue;
             };
             self.emit_array_release_of_local(local_index, ty)?;
+        }
+        Ok(())
+    }
+
+    /// `expr` is a direct call to a fresh-struct function
+    /// (`fresh_struct_returns`) that lowered through the plain call arm into
+    /// exactly `result` (no `$__spec_N` redirect, no other dispatch).
+    pub(super) fn is_plain_fresh_struct_call(&self, expr: &HirExpr, result: VReg) -> bool {
+        let HirExprKind::Call { func, .. } = &expr.kind else {
+            return false;
+        };
+        let HirExprKind::Global(name) = &func.kind else {
+            return false;
+        };
+        self.fresh_struct_returns.get(name) == Some(&expr.ty)
+            && self
+                .last_plain_call
+                .as_ref()
+                .is_some_and(|(n, r)| n == name && *r == result)
+    }
+
+    /// Free the OUTER block of a struct handle in `value` with `rt_free`,
+    /// only if it is a heap-tagged handle (`(value & 7) == 1`). A param-copy
+    /// result can be its source unchanged when that source is nil or not a
+    /// heap handle (`compile_aggregate_copy`); those are left alone, and
+    /// `rt_free(NULL)` is a no-op. Lowering continues in the join block.
+    pub(super) fn emit_guarded_struct_free(&mut self, value: VReg) -> MirLowerResult<()> {
+        let join = self.with_func(|func, current_block| {
+            let seven = func.new_vreg();
+            let tag = func.new_vreg();
+            let one = func.new_vreg();
+            let is_heap = func.new_vreg();
+            let free_block = func.new_block();
+            let join = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: seven, value: 7 });
+            block.instructions.push(MirInst::BinOp {
+                dest: tag,
+                op: BinOp::BitAnd,
+                left: value,
+                right: seven,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_heap,
+                op: BinOp::Eq,
+                left: tag,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_heap,
+                then_block: free_block,
+                else_block: join,
+            };
+            let mask = func.new_vreg();
+            let untagged = func.new_vreg();
+            let fb = func.block_mut(free_block).unwrap();
+            fb.instructions.push(MirInst::ConstInt {
+                dest: mask,
+                value: !7i64,
+            });
+            fb.instructions.push(MirInst::BinOp {
+                dest: untagged,
+                op: BinOp::BitAnd,
+                left: value,
+                right: mask,
+            });
+            fb.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_free"),
+                args: vec![untagged],
+            });
+            fb.terminator = Terminator::Jump(join);
+            join
+        })?;
+        self.set_current_block(join)
+    }
+
+    fn emit_struct_release_of_local(&mut self, local_index: usize) -> MirLowerResult<()> {
+        let value = self.with_func(|func, current_block| {
+            let nparams = func.params.len();
+            let ty = if local_index < nparams {
+                func.params[local_index].ty
+            } else {
+                func.locals[local_index - nparams].ty
+            };
+            let addr = func.new_vreg();
+            let value = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load { dest: value, addr, ty });
+            value
+        })?;
+        self.emit_guarded_struct_free(value)
+    }
+
+    /// Returned-struct release (b), list fall-through: free each
+    /// `release_locals` member declared directly in `stmts` whose `Let`
+    /// stored the fresh call result (`struct_release_ready`).
+    fn emit_block_struct_releases(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
+        if self.struct_release_ready.is_empty() {
+            return Ok(());
+        }
+        for stmt in stmts {
+            if let HirStmt::Let { local_index, .. } = stmt {
+                if self.struct_release_ready.contains(local_index) {
+                    self.emit_struct_release_of_local(*local_index)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returned-struct release (b), exit edge: `stmt` is a `return` whose
+    /// value is already computed; free the locals the plan attributed to it.
+    fn emit_exit_struct_releases(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
+        if self.struct_release_ready.is_empty() {
+            return Ok(());
+        }
+        let key = stmt as *const HirStmt as usize;
+        let Some(locals) = self.struct_return_releases.exit_releases.get(&key).cloned() else {
+            return Ok(());
+        };
+        for local_index in locals {
+            if self.struct_release_ready.contains(&local_index) {
+                self.emit_struct_release_of_local(local_index)?;
+            }
         }
         Ok(())
     }

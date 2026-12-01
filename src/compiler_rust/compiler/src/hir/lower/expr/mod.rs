@@ -293,6 +293,19 @@ impl Lowerer {
         }
     }
 
+    /// `Class.m` and its return type for a bare `Class__m` that spells a
+    /// declared static method.
+    fn static_method_by_bare_name(&self, name: &str) -> Option<(String, TypeId)> {
+        name.match_indices("__").find_map(|(at, _)| {
+            let dotted = format!("{}.{}", &name[..at], &name[at + 2..]);
+            if !self.static_method_names.contains(&dotted) {
+                return None;
+            }
+            let ty = *self.globals.get(&dotted)?;
+            Some((dotted, ty))
+        })
+    }
+
     fn validate_option_unwrap_or_args(&self, receiver: &HirExpr, hir_args: &[HirExpr]) -> LowerResult<()> {
         use crate::hir::lower::option_pattern_shape_diag::SHAPE_ERROR_TAG;
         if hir_args.len() != 1 || self.has_declared_user_method(receiver.ty, "unwrap_or") {
@@ -795,6 +808,14 @@ impl Lowerer {
             let symbol = self.import_alias_symbol(name);
             Ok(HirExpr {
                 kind: HirExprKind::Global(symbol),
+                ty,
+            })
+        } else if let Some((dotted, ty)) = self.static_method_by_bare_name(name) {
+            // `Class__m` is the name the interpreter registers a static method
+            // under; it is the same function as `Class.m`, so the call takes
+            // that symbol and its return type.
+            Ok(HirExpr {
+                kind: HirExprKind::Global(dotted),
                 ty,
             })
         } else {

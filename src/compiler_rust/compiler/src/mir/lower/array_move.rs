@@ -270,7 +270,7 @@ impl BorrowSummary {
 /// Names a direct call can only reach through the plain `MirInst::Call`
 /// path of `lower_call_expr`: no method/enum qualification, no `$dupN`
 /// spelling, no option/result constructor.
-fn borrow_summary_name_ok(name: &str) -> bool {
+pub(super) fn borrow_summary_name_ok(name: &str) -> bool {
     !name.contains(['.', ':', '$']) && !matches!(name, "Some" | "None" | "Ok" | "Err")
 }
 
@@ -278,7 +278,7 @@ fn borrow_summary_name_ok(name: &str) -> bool {
 /// body: not generic (never specialized), no injected parameters, no
 /// suspension, no contract or attribute that could wrap or defer it (the
 /// flatten-owner marker only records which module an import came from).
-fn borrow_summary_def_ok(func: &HirFunction) -> bool {
+pub(super) fn borrow_summary_def_ok(func: &HirFunction) -> bool {
     func.generic_params.is_empty()
         && func.generic_bounds.is_empty()
         && !func.inject
@@ -421,7 +421,7 @@ pub(crate) fn compute_borrow_summary(
 /// `return` value, with an `if` expression split into its branches. `None`
 /// when a result cannot be enumerated (no trailing value, a bare `return`,
 /// an `if` without `else`).
-fn return_leaves(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
+pub(super) fn return_leaves(body: &[HirStmt]) -> Option<Vec<&HirExpr>> {
     fn split<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) -> bool {
         match &e.kind {
             HirExprKind::If {
@@ -853,7 +853,7 @@ fn scan_take_uses(
 }
 
 /// Statement lists nested directly in `stmt` (not expression-embedded blocks).
-fn child_stmt_lists(stmt: &HirStmt) -> Vec<&[HirStmt]> {
+pub(super) fn child_stmt_lists(stmt: &HirStmt) -> Vec<&[HirStmt]> {
     match stmt {
         HirStmt::If {
             then_block, else_block, ..
@@ -2749,7 +2749,7 @@ fn root_local(e: &HirExpr) -> Option<usize> {
     }
 }
 
-fn stmt_direct_exprs(stmt: &HirStmt) -> Vec<&HirExpr> {
+pub(super) fn stmt_direct_exprs(stmt: &HirStmt) -> Vec<&HirExpr> {
     match stmt {
         HirStmt::Let { value: Some(v), .. } => vec![v],
         HirStmt::Assign { target, value } => vec![target, value],
@@ -2765,7 +2765,7 @@ fn stmt_direct_exprs(stmt: &HirStmt) -> Vec<&HirExpr> {
     }
 }
 
-fn count_mentions_stmt(stmt: &HirStmt, s: usize) -> usize {
+pub(super) fn count_mentions_stmt(stmt: &HirStmt, s: usize) -> usize {
     let mut locals = Vec::new();
     collect_local_uses_stmt(stmt, &mut locals);
     locals.into_iter().filter(|l| *l == s).count()
@@ -2876,7 +2876,7 @@ fn collect_local_uses_expr(e: &HirExpr, out: &mut Vec<usize>) {
 
 /// Direct sub-expressions of `e` (statement-list and lambda bodies excluded;
 /// callers that need them handle those variants first).
-fn expr_children<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
+pub(super) fn expr_children<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
     match &e.kind {
         HirExprKind::Binary { left, right, .. } => {
             out.push(left);
@@ -2962,13 +2962,30 @@ fn expr_children<'e>(e: &'e HirExpr, out: &mut Vec<&'e HirExpr>) {
 /// outlive the frame, so it must not be freed. Field reads only hand out
 /// inner words (text, arrays, nested blocks), never the outer block.
 pub(super) fn struct_param_copy_escapes(body: &[HirStmt], p: usize) -> bool {
-    body.iter().any(|s| stmt_param_escapes(s, p))
+    local_escapes_except(body, p, &EscapeExempt::default())
 }
 
-fn stmt_param_escapes(stmt: &HirStmt, p: usize) -> bool {
+/// Mentions [`local_escapes_except`] does not count as escapes: listed
+/// expression nodes (a callee's own result leaves) and the one `Let` that
+/// binds the local (`returned_struct_free`).
+#[derive(Debug, Default)]
+pub(super) struct EscapeExempt {
+    pub exprs: HashSet<*const HirExpr>,
+    pub let_stmt: Option<*const HirStmt>,
+}
+
+/// [`struct_param_copy_escapes`] for any local, with `ex` exempted. Any
+/// other `Let`, `for` binding or `LetIn` of the local is an escape, so with
+/// `ex.let_stmt` set the local is bound exactly once.
+pub(super) fn local_escapes_except(body: &[HirStmt], p: usize, ex: &EscapeExempt) -> bool {
+    body.iter().any(|s| stmt_param_escapes(s, p, ex))
+}
+
+fn stmt_param_escapes(stmt: &HirStmt, p: usize, ex: &EscapeExempt) -> bool {
     match stmt {
         HirStmt::Let { local_index, value, .. } => {
-            *local_index == p || value.as_ref().is_some_and(|v| expr_param_escapes(v, p))
+            (*local_index == p && ex.let_stmt != Some(stmt as *const HirStmt))
+                || value.as_ref().is_some_and(|v| expr_param_escapes(v, p, ex))
         }
         HirStmt::If {
             condition,
@@ -2976,16 +2993,16 @@ fn stmt_param_escapes(stmt: &HirStmt, p: usize) -> bool {
             else_block,
             ..
         } => {
-            expr_param_escapes(condition, p)
-                || then_block.iter().any(|s| stmt_param_escapes(s, p))
+            expr_param_escapes(condition, p, ex)
+                || then_block.iter().any(|s| stmt_param_escapes(s, p, ex))
                 || else_block
                     .as_ref()
-                    .is_some_and(|b| b.iter().any(|s| stmt_param_escapes(s, p)))
+                    .is_some_and(|b| b.iter().any(|s| stmt_param_escapes(s, p, ex)))
         }
         HirStmt::While { condition, body, .. } => {
-            expr_param_escapes(condition, p) || body.iter().any(|s| stmt_param_escapes(s, p))
+            expr_param_escapes(condition, p, ex) || body.iter().any(|s| stmt_param_escapes(s, p, ex))
         }
-        HirStmt::Loop { body, .. } | HirStmt::Defer { body } => body.iter().any(|s| stmt_param_escapes(s, p)),
+        HirStmt::Loop { body, .. } | HirStmt::Defer { body } => body.iter().any(|s| stmt_param_escapes(s, p, ex)),
         HirStmt::For {
             pattern_local,
             iterable,
@@ -2993,8 +3010,8 @@ fn stmt_param_escapes(stmt: &HirStmt, p: usize) -> bool {
             ..
         } => {
             *pattern_local == Some(p)
-                || expr_param_escapes(iterable, p)
-                || body.iter().any(|s| stmt_param_escapes(s, p))
+                || expr_param_escapes(iterable, p, ex)
+                || body.iter().any(|s| stmt_param_escapes(s, p, ex))
         }
         HirStmt::Assign { .. }
         | HirStmt::Return(_)
@@ -3003,12 +3020,17 @@ fn stmt_param_escapes(stmt: &HirStmt, p: usize) -> bool {
         | HirStmt::Assume { .. }
         | HirStmt::Admit { .. }
         | HirStmt::Calc { .. }
-        | HirStmt::InlineAsm { .. } => stmt_direct_exprs(stmt).into_iter().any(|e| expr_param_escapes(e, p)),
+        | HirStmt::InlineAsm { .. } => stmt_direct_exprs(stmt)
+            .into_iter()
+            .any(|e| expr_param_escapes(e, p, ex)),
         HirStmt::Break | HirStmt::Continue | HirStmt::ProofHint { .. } => false,
     }
 }
 
-fn expr_param_escapes(e: &HirExpr, p: usize) -> bool {
+fn expr_param_escapes(e: &HirExpr, p: usize, ex: &EscapeExempt) -> bool {
+    if ex.exprs.contains(&(e as *const HirExpr)) {
+        return false;
+    }
     match &e.kind {
         HirExprKind::FieldAccess { .. } if field_chain_root(e) == Some(p) => false,
         HirExprKind::Local(idx) => *idx == p,
@@ -3024,15 +3046,15 @@ fn expr_param_escapes(e: &HirExpr, p: usize) -> bool {
         | HirExprKind::FutureCreate { .. }
         | HirExprKind::ActorSpawn { .. } => count_mentions_expr(e, p) > 0,
         HirExprKind::LetIn { local_idx, value, body } => {
-            *local_idx == p || expr_param_escapes(value, p) || expr_param_escapes(body, p)
+            *local_idx == p || expr_param_escapes(value, p, ex) || expr_param_escapes(body, p, ex)
         }
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            stmts.iter().any(|s| stmt_param_escapes(s, p))
+            stmts.iter().any(|s| stmt_param_escapes(s, p, ex))
         }
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
-            children.into_iter().any(|c| expr_param_escapes(c, p))
+            children.into_iter().any(|c| expr_param_escapes(c, p, ex))
         }
     }
 }
