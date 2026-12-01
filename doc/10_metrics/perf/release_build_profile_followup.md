@@ -467,3 +467,57 @@ The FreeBSD x64 VM built and ran Hello from repair revision
 image was verified against the retained attempt and published asset. SHA-256
 0cea7f15b1e5ed253659d29ebf5627bc9f23979b2e5be20b24756d9b3fa6f59a identifies
 the image. [FreeBSD ladder job](https://github.com/ormastes/simple/actions/runs/46604297222/job/142493049136)
+
+## Paired pilot on read-only tracked input
+
+Three WSL2 Linux x64 pairs shared the verified checkout
+6b43e3ed2b27e8411db83ba459aadaf0bd28468d. The harness compared all 10,975 tracked
+files and modes with their Git blobs. The source and Git metadata mount was
+read-only. A separate writable mount held Simple state under the untracked
+build directory. Both output directories and dependency caches were outside
+that source mount. The shared checkout preparation took 3.263242 s, including
+copying, verification and mount setup. The table reports build-only time.
+Separate capture-inclusive runs are pending.
+
+Simple was provisional rung 1 from 37faaaf3d51be124eb229693a4ce08d07df2935e,
+SHA-256 8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d,
+with Cranelift, the default prod profile, core-c-bootstrap and two requested
+threads. Go was 1.27.4, SHA-256
+de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050, with
+GOMAXPROCS=2, module mode and cgo disabled, and VCS stamping disabled for the
+timed builds. The two producers warmed their dependencies with a different
+seed. Simple preserved the digests of all 54 cached runtime objects, and its
+three targets compiled and linked. Each Go target produced a new executable
+and main-package cache action. A separate tool-execution diagnostic on the
+same frozen fixture captured one Go compile and one link for the cold target,
+and zero of each for the exact repeat. All timed executables ran successfully.
+
+| Pair | Order | Simple wall s | Simple peak RSS KiB | Go wall s | Go peak RSS KiB |
+|---|---|---:|---:|---:|---:|
+| hello1 | Simple, Go | 5.328326 | 160448 | 0.310629 | 59796 |
+| hello2 | Go, Simple | 5.358002 | 160328 | 0.335168 | 59088 |
+| hello3 | Simple, Go | 5.295669 | 160412 | 0.301640 | 59760 |
+| Median | | 5.328326 | | 0.310629 | |
+
+The last two pairs resumed with the same fixture and role caches after the
+receipt collector was corrected. Separate timing and action diagnostics were
+retained. This is a pilot on the shared prepared checkout.
+
+## Additional platform blockers
+
+On Windows x64 the exact routing candidate built and ran the tracked target,
+and the exact repeat restored its executable with the worker skipped. A
+same-size edit with preserved mtime then restored the previous executable.
+The ordinary Git index returned an empty status for the edit. A private index
+reconstructed from staged paths detected it without modifying the original
+index. That whole-scope diagnostic took about 3.3 s for 10,970 paths.
+The routing PR requires an ordinary Windows preserved-mtime regression pass.
+[Routing review](https://github.com/ormastes/simple/pull/13282#pullrequestreview-6128977076)
+
+On the verified RV64 compiler from aac8b4ecb536de0df50002670cf95e55df247de1,
+an ordinary SMF compile produced architecture tag 4 and x86-64 code beginning
+with bytes 50 48 8d 3d. In a separate diagnostic an explicit RV64 target
+produced tag 4 and RV64 code beginning with bytes 41 11 06 e4. The default
+Cranelift target mapping follow-up requires a new artifact and an ordinary
+SMF test without a target override.
+[RV64 follow-up](https://github.com/ormastes/simple/actions/runs/46625071404)
