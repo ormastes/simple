@@ -7154,3 +7154,86 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   (the qualcomm `auto` fallback has no LCD path).
 - **Not measured:** bare text in column and wrapping flex containers against
   Chrome (only the row and grid cases are pinned).
+
+## 2026-12-01 — underline skip-ink and kana sound marks (`work/web-skipink-kana-20261201`)
+
+- **Skip-ink (`text-decoration-skip-ink: auto`, the initial value).** Blink
+  asks Skia for each glyph's x intercept with the underline band
+  (`SkTextBlob::getIntercepts` -> `SkGlyph` path intercepts: the band's top
+  and bottom lines cut every line / quad segment, and every on- or
+  off-curve point inside the band widens the interval). It widens each
+  interval by the dilation min(thickness, 13) device px on both sides and
+  clips it out with a NON-antialiased rect, so a gap edge is round(x) of a
+  device column. Here: `sfnt_glyph_band_intercepts_milli` (sfnt_glyf.spl,
+  unhinted outline, kerned `hmtx` pens) -> `browser_face_skip_ink_intercepts_milli`
+  (font_renderer.spl, primary face) -> `_html_draw_ir_skip_ink_cuts` /
+  `_html_draw_ir_skip_ink_spans` (paint_layout.spl), which split the one
+  underline rect into one rect per unclipped span (`device-rect` dx per span
+  at k > 1).
+- **Band, fitted (not derived):** device [gap + k/4, gap + k/4 + t] below the
+  baseline, t the UNFLOORED thickness (font-size / 10 for `auto`). Shifts
+  0.25..0.375 x k fit all six measured rows (Liberation Sans 16/24/40 px at
+  k = 1 and 4); 0 fails 40 px at k = 1 by one column. Letter- and
+  word-spacing move each later glyph's intercept as paint's spaced pens do.
+- **Trap — `text-decoration-color` is not inherited.** It travels with the
+  decoration from the element that declares `text-decoration`. A probe that
+  puts the color on the parent and `text-decoration:underline` on the child
+  paints a BLACK underline in Chrome; use `text-decoration: underline #0f0`.
+- **Trap — skip-ink is read from the TEXT's style.** `skip-ink: none` on the
+  decorating box and `auto` on a child: Chrome cuts the child's underline.
+  `text_decoration_skip_ink_none` is an inherited Style field
+  (`apply_authored_style_metadata`), not part of the `text-decoration`
+  shorthand.
+- **Residual (measured, not fixed):** the `y` LEFT edge (its tail) cuts ~1
+  device px wider than Chrome at 20 px (Liberation with letter-spacing,
+  DejaVu Sans without); no band shift or height fits it together with the
+  six rows above, so the remaining difference is elsewhere (candidate: Skia
+  builds the intercept path at its canonical 64 px size with slight hinting,
+  which can move the tail's y). Shaped runs and fallback-face runs get no
+  cuts (the primary face's cmap would answer the wrong glyphs). Simple paints
+  the underline AFTER the text; Chrome paints it before, so with
+  `skip-ink: none` black descenders show through Chrome's rule and not ours.
+  `text-underline-offset: 2px` puts Chrome's rule at baseline + 2 (the offset
+  REPLACES the auto gap); ours is gap + offset, 2 rows low (pre-existing).
+- **Kana sound marks U+3099 / U+309A.** HarfBuzz composes a kana base with
+  its mark to the precomposed kana (`か` + U+3099 inks and advances exactly as
+  `が`). `text_compose_kana_voicing` (utf8.spl, table in
+  `kana_voicing_compose`) runs when the HTML tree builder creates or merges a
+  `#text` node, so measure, wrap and paint all see `が`. A mark with no
+  composition (`ん` + U+3099, `x` + U+3099) is now cluster-extend (zero
+  advance) but is NOT centred: CJK faces draw it left of its own origin, over
+  the upper right of the previous char, and Chrome keeps that
+  (`font_batch_center_marks` and the gray `ttf_*` lane both skip it). The
+  CJK-fallback check still counts the two marks as CJK, unlike U+FE0F.
+- **Limits:** generated content (`content:`), input values and button labels
+  are not composed. `font: 'Noto Sans CJK JP'` does not resolve to the same
+  face as Chrome for Latin letters (thin `x`), and this engine's CJK glyphs
+  sit 2-3 device px off Chrome's at k = 4 (pre-existing), so the kana spec
+  compares composed and precomposed bands on the same engine.
+- **Probe without Python:** a scratch Node PNG/PPM reader prints the green
+  column runs of an underline row (Chrome `--disable-gpu`, `#0f0` rule);
+  intercept fits ran as a scratch `.spl` over `sfnt_glyph_band_intercepts_milli`
+  scanning the band shift against every measured row at once.
+- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-3,
+  `kana_voicing_mark_compose_chrome159_spec.spl` AC-1..AC-3 (red on base
+  151b7911bc9, green on the lane). `list_marker_italic_underline_paint_spec`
+  AC-7 now accepts the split rule (`working anchor`: cut around the `g`).
+- **Catalog vs Chrome `--disable-gpu`** (scratch Node differ, px over tol 8,
+  seed f43f68c218e, base 151b7911bc9 -> lane, render order alternated):
+
+  | Frame | overview | css-layout | css-paint | other 5 pages |
+  |---|---|---|---|---|
+  | 900x760 cpu_simd | 137 -> 128 | 104 = | 0 = | equal |
+  | 900x760 k=4 cpu_simd | 1582 -> 1417 | 2204 = | 1153 = | equal |
+  | 3840x2160 cpu_simd | 137 -> 128 | 117 -> 112 (max 209 -> 79) | 7 -> 2 (max 185 -> 70) | equal |
+  | 3840x2160 vulkan | 137 -> 128 | 117 -> 112 (max 209 -> 79) | 7 -> 2 (max 185 -> 70) | equal |
+
+  No ratchet row moves at its two-decimal resolution. Overview's remaining
+  max-255 cluster is the `working anchor` rule's right END (Chrome ends on an
+  antialiased column, ours one full column later), not skip-ink.
+- **Perf:** the intercepts reuse the glyph parse memo (`_sfnt_font_memo`, a
+  byte-equal blob hit) and a kern index kept with the blob; a first version
+  that called `sfnt_glyf_measure_codepoint_advances_kerned` re-parsed the
+  table directory twice and the kern table once per underlined run. Measured
+  html / overview at k = 4 cpu_simd, 3 alternated rounds, median wall: base
+  20.9 / 11.8 s, lane 20.5 / 10.5 s; max RSS 3.1 GB both.
