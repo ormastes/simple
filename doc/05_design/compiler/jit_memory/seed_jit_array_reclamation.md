@@ -501,7 +501,7 @@ Release at fall-through block end, for an array local when all hold:
 6. the local is not mentioned outside its declaring statement list. On this seed such a
    mention fails to compile on both lanes (measured: `val a` in one `if` body read in a
    sibling body), but the release must not depend on that;
-7. the function is not a module-init function and the local is not also a global.
+7. the function is not a module-init function (todo 611 Fix 4: object locals there are admitted, arrays and strings are not) and the local is not also a global.
 
 The same change makes `rt_array_free` remove the handle from any open transient scope or
 session (risk table, Option A).

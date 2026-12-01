@@ -424,9 +424,10 @@ anywhere. Array and string locals keep the module-init gate.
 **Evidence.** All runs use JIT, `MemoryMax=12G` and `/usr/bin/time`. Each
 figure is the median of 3 alternated rounds (B F F B B F) over 1,000,000
 iterations.
-- Baseline: `bin/local/simple`, `eca223acbab18f43`.
+- Baseline: `bin/local/simple`, `eca223acbab18f43` (built before Fix 3).
 - Fixed: staged seed `77b760f8bf908b9b` (`SEED_FEATURES=vulkan,cuda`,
-  `.seed-rev` `cc2e5152f86`), not deployed.
+  `.seed-rev` `cc2e5152f86`, before the merge of release/1.0.0 into the
+  branch; that merge touched no `mir/lower` file), not deployed.
 
 | shape | baseline | fixed |
 |---|---|---|
@@ -434,6 +435,7 @@ iterations.
 | `Pt(x: i, y: 1).sum()` | 108,616 KB / 0.25 s | 36,960 KB / 0.13 s |
 | `take(make_pt(i))` | 108,436 KB / 0.23 s | 36,944 KB / 0.12 s |
 | discarded `make_pt(i)` | 108,556 KB / 0.24 s | 36,812 KB / 0.13 s |
+| `print(make_pt(i).x)` (stdout to `/dev/null`) | 107,928 KB / 0.80 s | 36,936 KB / 0.68 s |
 | loop in a global initializer (module init) | 108,560 KB / 0.23 s | 36,840 KB / 0.13 s |
 | field reads of a local (Fix 1 control) | 36,736 KB / 0.13 s | 36,952 KB / 0.13 s |
 
@@ -451,7 +453,7 @@ The sibling specs also pass on the fixed seed, plain and with HARDEN:
   `it_loop_receiver_release.spl` now also has a literal receiver, a factory
   argument and a literal field read after the early `return`.
 
-**Mutation check.** Seed `seed-stage-leak611c-mut` forces the guard off:
+**Mutation check.** Seed `02b4eff217ffd8e2` (deleted after the run) forces the guard off:
 - any class-typed call counts as a source;
 - every lend counts as borrowed, in the plan and in the lowering re-check.
 
@@ -484,8 +486,12 @@ whole-object interpolation.
 `mir::` unit tests: 860 pass, plus the 1 pre-existing parse failure
 (`deref_assignment_after_multiline_call_lowers_to_mir`).
 
-**`jit_*` sweep.** 75 files. Fixed: 61 pass. The 14 failures are the same
-files with the same counts on the baseline.
+**`jit_*` sweep.** 75 files. Fixed: 61 pass; baseline: 59 pass. The two
+extra baseline failures are the new spec (red by design) and
+`jit_factory_object_release_spec` (12/15): the baseline `eca223acbab18f43`
+predates Fix 3 (#13492). The other 14 failures are the same files with the
+same counts on both seeds. Exact pre-change control: the MIR pins on the
+unchanged lowering (58 pass; 9 of the 14 new pins fail).
 
 **GPU frame-memory specs** (nvidia ICD, serialized under the GPU flock).
 All runs pass with `mismatches=0`. Each has exactly one
