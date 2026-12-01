@@ -24292,10 +24292,42 @@ SPL_RT_TRAP1(rt_wait)
 /* Dynamic dispatch: the emitter passes no vtable identity the C runtime can
  * resolve, so any answer would be a wrong method address. */
 SPL_RT_TRAP2(rt_vtable_lookup)
-/* Format a tagged RuntimeValue using the canonical core-C representation.
- * `fmt` is the compiler-emitted byte span ABI, copied into a bounded local
- * buffer before parsing.  The value itself is never treated as a generic
- * pointer: strings and boxed floats go through registry-gated core helpers. */
+/* Format a tagged RuntimeValue for `{expr:spec}`.  Grammar and output match
+ * the Rust twin `format_runtime_value` (runtime/src/value/sffi/io_print.rs):
+ *   [[fill]align][sign][#][0][width][,|_][.precision][type]
+ * Default alignment is left; a `0` flag with no align pads zeros after the
+ * sign.  A float with a precision and no type code is fixed point (`.2` ==
+ * `.2f`).  NaN renders "NaN" and infinities "inf"/"-inf", as in Rust, never
+ * printf's "nan".  `fmt` is the compiler-emitted (ptr, len) span, copied into
+ * a bounded local buffer before parsing.  The value itself is never treated as
+ * a generic pointer: strings and boxed floats go through registry-gated core
+ * helpers.  See
+ * doc/08_tracking/bug/native_fstring_format_spec_f64_prints_value_handle_2026-12-01.md */
+static int rt_fmt_fixed(char* out, size_t cap, double value, int precision, char sign_flag) {
+    const char* sign = "";
+    if (isnan(value)) return snprintf(out, cap, "NaN");
+    if (signbit(value)) sign = "-";
+    else if (sign_flag == '+') sign = "+";
+    else if (sign_flag == ' ') sign = " ";
+    if (isinf(value)) return snprintf(out, cap, "%sinf", sign);
+    return snprintf(out, cap, "%s%.*f", sign, precision, fabs(value));
+}
+
+static int rt_fmt_scientific(char* out, size_t cap, double value, int precision, int upper) {
+    if (isnan(value)) return snprintf(out, cap, "NaN");
+    if (isinf(value)) return snprintf(out, cap, "%sinf", value < 0 ? "-" : "");
+    /* Rust `{:.Ne}` prints the exponent without padding or a `+` sign
+     * ("3.14e0"); printf prints "3.14e+00".  Rebuild the exponent. */
+    char tmp[400];
+    int n = snprintf(tmp, sizeof(tmp), "%.*e", precision, value);
+    if (n < 0 || n >= (int)sizeof(tmp)) return -1;
+    char* e = strchr(tmp, 'e');
+    if (!e) return snprintf(out, cap, "%s", tmp);
+    *e = '\0';
+    long exp = strtol(e + 1, NULL, 10);
+    return snprintf(out, cap, "%s%c%ld", tmp, upper ? 'E' : 'e', exp);
+}
+
 int64_t rt_value_format_string(int64_t v, const uint8_t* fmt, uint64_t fmt_len) {
     char spec[65];
     uint64_t n = 0;
@@ -24305,73 +24337,141 @@ int64_t rt_value_format_string(int64_t v, const uint8_t* fmt, uint64_t fmt_len) 
     }
     spec[n] = '\0';
 
-    char type = n > 0 ? spec[n - 1] : '\0';
-    int precision = -1;
-    int width = 0;
-    int zero_pad = n > 0 && spec[0] == '0';
-    for (uint64_t i = 0; i < n; i++) {
-        if (spec[i] == '.') {
-            precision = 0;
-            for (uint64_t j = i + 1; j < n && spec[j] >= '0' && spec[j] <= '9'; j++) {
-                int digit = spec[j] - '0';
-                precision = precision > (64 - digit) / 10 ? 64 : precision * 10 + digit;
-            }
-            break;
-        }
-        if (spec[i] >= '0' && spec[i] <= '9') {
-            int digit = spec[i] - '0';
+    /* ---- parse (mirrors parse_format_spec) ---- */
+    char fill = ' ', align = '\0', sign_flag = '\0', type = '\0';
+    int alt_form = 0, zero_pad = 0, width = -1, precision = -1;
+    uint64_t pos = 0;
+    if (n >= 2 && (spec[1] == '<' || spec[1] == '>' || spec[1] == '^' || spec[1] == '=')) {
+        fill = spec[0]; align = spec[1]; pos = 2;
+    } else if (n >= 1 && (spec[0] == '<' || spec[0] == '>' || spec[0] == '^' || spec[0] == '=')) {
+        align = spec[0]; pos = 1;
+    }
+    if (pos < n && (spec[pos] == '+' || spec[pos] == '-' || spec[pos] == ' ')) sign_flag = spec[pos++];
+    if (pos < n && spec[pos] == '#') { alt_form = 1; pos++; }
+    if (pos < n && spec[pos] == '0') { zero_pad = 1; pos++; }
+    if (pos < n && spec[pos] >= '0' && spec[pos] <= '9') {
+        width = 0;
+        while (pos < n && spec[pos] >= '0' && spec[pos] <= '9') {
+            int digit = spec[pos++] - '0';
             width = width > (256 - digit) / 10 ? 256 : width * 10 + digit;
         }
     }
-
-    if (type == '\0' || type == 's') {
-        if (rt_core_is_special(v)) {
-            switch (rt_core_special_payload(v)) {
-                case RT_VALUE_SPECIAL_NIL: return rt_string_new((const uint8_t*)"nil", 3);
-                case RT_VALUE_SPECIAL_ERROR: return rt_string_new((const uint8_t*)"error", 5);
-                default: break;
-            }
+    if (pos < n && (spec[pos] == ',' || spec[pos] == '_')) pos++;
+    if (pos < n && spec[pos] == '.') {
+        pos++;
+        precision = 0;
+        while (pos < n && spec[pos] >= '0' && spec[pos] <= '9') {
+            int digit = spec[pos++] - '0';
+            precision = precision > (64 - digit) / 10 ? 64 : precision * 10 + digit;
         }
-        return rt_to_string(v);
     }
+    if (pos < n) type = spec[pos];
 
+    /* ---- render the raw text ---- */
     char out[512];
+    const char* raw = out;
     int len = -1;
-    if (rt_core_is_int(v)) {
-        long long value = (long long)rt_core_as_int(v);
-        switch (type) {
-            case 'd': break;
-            case 'x': len = snprintf(out, sizeof(out), zero_pad ? "%0*llx" : "%*llx", width, (unsigned long long)value); break;
-            case 'X': len = snprintf(out, sizeof(out), zero_pad ? "%0*llX" : "%*llX", width, (unsigned long long)value); break;
-            case 'o': len = snprintf(out, sizeof(out), zero_pad ? "%0*llo" : "%*llo", width, (unsigned long long)value); break;
-            default: break;
+    int64_t display = 0;
+    int is_float = rt_core_is_float(v);
+    int is_int = rt_core_is_int(v);
+    double fv = is_float ? rt_core_as_float(v) : (is_int ? (double)rt_core_as_int(v) : 0.0);
+    int p = precision >= 0 ? precision : 6;
+    switch (type) {
+        case 'f': case 'F':
+            len = rt_fmt_fixed(out, sizeof(out), fv, p, sign_flag);
+            break;
+        case 'e': case 'E':
+            len = rt_fmt_scientific(out, sizeof(out), fv, p, type == 'E');
+            break;
+        case '%':
+            if (isnan(fv)) len = snprintf(out, sizeof(out), "NaN%%");
+            else len = snprintf(out, sizeof(out), "%.*f%%", p, fv * 100.0);
+            break;
+        case 'd': {
+            /* Rust `f as i64`: NaN -> 0, out-of-range saturates. */
+            long long iv = is_int ? (long long)rt_core_as_int(v)
+                         : (!is_float || fv != fv) ? 0
+                         : fv >= 9223372036854775807.0 ? LLONG_MAX
+                         : fv <= -9223372036854775808.0 ? LLONG_MIN
+                         : (long long)fv;
+            unsigned long long mag = iv < 0 ? 0ULL - (unsigned long long)iv : (unsigned long long)iv;
+            const char* sg = iv < 0 ? "-" : (sign_flag == '+' ? "+" : (sign_flag == ' ' ? " " : ""));
+            len = snprintf(out, sizeof(out), "%s%llu", sg, mag);
+            break;
         }
-        if (type == 'd')
-            len = snprintf(out, sizeof(out), zero_pad ? "%0*lld" : "%*lld", width, value);
-        if (type == 'b') {
-            uint64_t bits = (uint64_t)value;
-            char digits[65];
-            int used = 0;
-            do { digits[used++] = (char)('0' + (bits & 1)); bits >>= 1; } while (bits && used < 64);
-            int pad_count = width > used ? width - used : 0;
-            len = 0;
-            while (pad_count-- > 0 && len < (int)sizeof(out) - 1) out[len++] = zero_pad ? '0' : ' ';
-            while (used > 0 && len < (int)sizeof(out) - 1) out[len++] = digits[--used];
-            out[len] = '\0';
+        case 'x': case 'X': case 'o': case 'b': {
+            unsigned long long bits = is_int ? (unsigned long long)rt_core_as_int(v) : 0ULL;
+            const char* prefix = "";
+            if (alt_form) prefix = type == 'x' ? "0x" : type == 'X' ? "0X" : type == 'o' ? "0o" : "0b";
+            if (type == 'b') {
+                char digits[65];
+                int used = 0;
+                do { digits[used++] = (char)('0' + (bits & 1)); bits >>= 1; } while (bits && used < 64);
+                len = snprintf(out, sizeof(out), "%s", prefix);
+                while (used > 0 && len < (int)sizeof(out) - 1) out[len++] = digits[--used];
+                out[len] = '\0';
+            } else {
+                len = snprintf(out, sizeof(out), type == 'x' ? "%s%llx" : type == 'X' ? "%s%llX" : "%s%llo",
+                               prefix, bits);
+            }
+            break;
         }
-    } else if (rt_core_is_float(v) && (type == 'f' || type == 'F' || type == 'e' || type == 'E' || type == '%')) {
-        double value = rt_core_as_float(v);
-        if (type == '%') value *= 100.0;
-        int p = precision >= 0 ? precision : 6;
-        if (type == 'e' || type == 'E')
-            len = snprintf(out, sizeof(out), type == 'E' ? "%.*E" : "%.*e", p, value);
-        else
-            len = snprintf(out, sizeof(out), "%.*f", p, value);
-        if (type == '%' && len >= 0 && len < (int)sizeof(out) - 1) out[len++] = '%';
+        default:
+            if (type == '\0' && precision >= 0 && is_float) {
+                len = rt_fmt_fixed(out, sizeof(out), fv, precision, sign_flag);
+                break;
+            }
+            if (rt_core_is_special(v) && rt_core_special_payload(v) == RT_VALUE_SPECIAL_ERROR) {
+                len = snprintf(out, sizeof(out), "error");
+                break;
+            }
+            display = (rt_core_is_special(v) && rt_core_special_payload(v) == RT_VALUE_SPECIAL_NIL)
+                ? rt_string_new((const uint8_t*)"nil", 3) : rt_to_string(v);
+            {
+                uint64_t dlen = 0;
+                const uint8_t* bytes = rt_core_string_bytes(display, &dlen);
+                if (!bytes) dlen = 0;
+                if ((type == 's' || type == '\0') && precision >= 0 && (uint64_t)precision < dlen) dlen = (uint64_t)precision;
+                if (width <= 0 || dlen >= (uint64_t)width) {
+                    if ((type == 's' || type == '\0') && precision >= 0 && bytes) { int64_t cut = rt_string_new(bytes, dlen); if (display != v) rt_string_free(display); return cut; }
+                    return display;
+                }
+                raw = (const char*)bytes;
+                len = (int)dlen;
+            }
+            break;
     }
     if (len < 0) return rt_to_string(v);
-    if (len >= (int)sizeof(out)) len = (int)sizeof(out) - 1;
-    return rt_string_new((const uint8_t*)out, (uint64_t)len);
+    if (raw == out && len >= (int)sizeof(out)) len = (int)sizeof(out) - 1;
+
+    /* ---- apply width / alignment (mirrors apply_alignment) ---- */
+    int64_t result;
+    if (width <= len) { result = rt_string_new((const uint8_t*)raw, (uint64_t)len); goto done; }
+    int padding = width - len;
+    char padch = (zero_pad && align == '\0') ? '0' : fill;
+    char eff = align ? align : (zero_pad ? '>' : '<');
+    char buf[1024];
+    int at = 0;
+    int signed_raw = len > 0 && (raw[0] == '+' || raw[0] == '-' || raw[0] == ' ');
+    int left = 0, right = 0, sign_first = 0;
+    if (eff == '>') { left = padding; sign_first = padch == '0' && signed_raw; }
+    else if (eff == '<') { right = padding; }
+    else if (eff == '^') { left = padding / 2; right = padding - left; }
+    else if (eff == '=') { left = padding; sign_first = signed_raw; }
+    else { result = rt_string_new((const uint8_t*)raw, (uint64_t)len); goto done; }
+    if (len + padding > (int)sizeof(buf)) { result = rt_string_new((const uint8_t*)raw, (uint64_t)len); goto done; }
+    int start = 0;
+    if (sign_first) buf[at++] = raw[start++];
+    for (int i = 0; i < left; i++) buf[at++] = padch;
+    memcpy(buf + at, raw + start, (size_t)(len - start));
+    at += len - start;
+    for (int i = 0; i < right; i++) buf[at++] = padch;
+    result = rt_string_new((const uint8_t*)buf, (uint64_t)at);
+done:
+    /* `raw` may point into the rt_to_string temporary: release it only now,
+     * and never when rt_to_string handed back the caller's own string. */
+    if (display != 0 && display != v) rt_string_free(display);
+    return result;
 }
 SPL_RT_TRAP2(rt_fstring_format)
 /* interpreter_bridge.rs:112 -- requires a hosted interpreter. */
