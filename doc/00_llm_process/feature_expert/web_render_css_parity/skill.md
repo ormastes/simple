@@ -6993,3 +6993,56 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   `_resolved_font_cjk_fallback_family` counts any codepoint >= U+2E80 the face
   lacks as "missing CJK" — U+FE0F sent whole Latin runs to Noto Sans SC.
   Cluster-extend codepoints are excluded there now. Spec AC-7/AC-8.
+
+## 2026-12-01 — LCD preblend uses Skia's quantized gamma/contrast (html 4K 597 -> 159 px vs Chrome GPU)
+
+- **The remaining 4K html gap was two classes, not four.** Diff each Simple
+  frame against BOTH Chrome references (GPU and `--disable-gpu`), not just GPU.
+  - Bullets (15 x 5x5) and the four header icons are the Chrome GPU-vs-raster
+    split itself. Simple's disc equals the raster disc to 1 level. Chrome GPU
+    draws circles with analytic distance coverage
+    (`clamp(r + 0.5 - |p - c|, 0, 1)` at pixel centres); raster does not. The
+    GPU-vs-no-GPU diff is exactly these 19 components (157 px). No disc fits
+    both references (bottom corner 192 raster vs 215 GPU). Do NOT "fix" them:
+    the ratchet reference is `--disable-gpu`, and every page with a bullet
+    would regress.
+  - The 1x6 stems and the "isolated single pixels" were one bug: five
+    coverage entries one LCD16 step off for #172033 text. Simple sat 7 from
+    raster (hidden under tol 8) and 10 from GPU.
+- **How it was found.** Decode each channel of text pixels (#172033 on white)
+  back to its s32 step `k` on both sides and cross-tabulate Simple `k` against
+  Chrome `k`, including the matches. Only R k = 11, 14, 20, 23 (one step up)
+  and G/B k = 13 (one step down) split. A split that depends on the luminance
+  table and nothing else is a preblend-table error, not a raster or pen error.
+- **Cause.** `SkScalerContextRec` stores device gamma as a truncated 2.6 byte
+  (`InternalGammaFromExternal`: `(uint8_t)(1.2f * 64)` = 76, so 1.1875). It
+  stores contrast as `round(c * 255) / 255` (0.2 stays 0.2). The 2026-11-23
+  lane used 1.2 and fitted contrast 0.2125 on black text, which hid the
+  truncation. With 76/64 and 51/255 (`lcd_s32_tables.spl`):
+  - The node replica differs from the old tables in exactly the observed
+    entries: bits 0 c97/c122/c164/c189 and bits 1 c102.
+  - f64 and float32 builds of the new tables are byte-identical for all eight
+    luminance tables.
+  - `glyph_raster_shape_chrome159_spec` (the calibration spec) and the other
+    LCD specs stay green.
+- **Result** (interim seed f43f68c218e, interpreter, NVIDIA GB10; Vulkan and
+  cpu_simd identical, 2 alternating rounds):
+
+  | Frame | Before | After |
+  |---|---|---|
+  | html 3840x2160 vs Chrome GPU | 597 px / max 24 | 159 px / max 24 |
+  | html 900x760 vs Chrome GPU | 186 px / max 24 | 61 px / max 24 |
+  | html 3840x2160 vs Chrome `--disable-gpu` | 2 px / max 14 | 0 px / max 3 |
+
+  - The 159 left at 4K is exactly the 19 bullet and icon components of the
+    GPU-vs-raster floor.
+  - Warm frame time is unchanged (only table values changed).
+  - Catalog vs Chrome `--disable-gpu` (px over tol 8, base -> head): at
+    900x760 and at 3840x2160 on Vulkan and cpu_simd, html 2 -> 0 and
+    tab-bar 5 -> 0. The other six pages are identical. 900x760 html row
+    0.02 -> 0.00; the 4K rows were already 0.00.
+- **Twin not changed:** `src/lib/skia/feature/text/text_render_parity.spl`
+  carries the same 1.2 / 0.2125 pair. It is the Skia-parity lib, not the web
+  paint path.
+- Spec: `test/01_unit/lib/gc_async_mut/gpu/engine2d/lcd_preblend_quantized_gamma_chrome159_spec.spl`
+  (Chrome raster values as expected, GPU value in the header comment).

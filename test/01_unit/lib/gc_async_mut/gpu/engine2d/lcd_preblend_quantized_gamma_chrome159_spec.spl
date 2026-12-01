@@ -1,0 +1,50 @@
+# Purpose and audience: pin the LCD coverage preblend to the gamma and contrast
+# Skia actually uses, for the engine2d text maintainers. SkScalerContextRec keeps
+# the device gamma as a 2.6 fixed-point byte, truncated
+# (InternalGammaFromExternal: (uint8_t)(1.2f * 64) = 76, so 76/64 = 1.1875), and the
+# contrast as round(c * 255) / 255 (0.2 -> 51/255 = 0.2). Chrome 159 builds its
+# SkMaskGamma tables from those quantized values, not from 1.2 / 0.2.
+# Expected values are Chrome 159 raster (`--disable-gpu`) pixels measured on the
+# web catalog html page at 3840x2160: #172033 text on white. Chrome GPU reads
+# 143 where raster reads 146; Simple painted 153 (one LCD16 step light).
+# @req REQ-SSPEC-UNIT
+# @tag: unit, engine2d, font, lcd
+
+use std.spec.*
+use std.gc_async_mut.gpu.engine2d.helpers.lcd_s32_tables.{engine2d_lcd_s32_tables}
+
+val TEXT: u32 = 0xFF172033u32
+
+fn _blend(src: i64, dst: i64, s32: i64) -> i64:
+    dst + (((src - dst) * s32) >> 5)
+
+describe "LCD preblend uses Skia's quantized gamma 76/64 and contrast 51/255":
+    it "puts the #172033 red channel stem at Chrome's step (146 on white, was 153)":
+        val t = engine2d_lcd_s32_tables(TEXT)
+        expect(t[122]).to_equal(15)
+        expect(_blend(0x17, 255, t[122])).to_equal(146)
+
+    it "matches Chrome on every red-channel boundary the html page exposed":
+        val t = engine2d_lcd_s32_tables(TEXT)
+        expect(t[96]).to_equal(11)
+        expect(t[97]).to_equal(12)
+        expect(t[121]).to_equal(14)
+        expect(t[164]).to_equal(21)
+        expect(t[189]).to_equal(24)
+        expect(_blend(0x17, 255, t[97])).to_equal(168)
+        expect(_blend(0x17, 255, t[164])).to_equal(102)
+        expect(_blend(0x17, 255, t[189])).to_equal(81)
+
+    it "moves the luminance-1 green and blue channels one step down at coverage 102":
+        val t = engine2d_lcd_s32_tables(TEXT)
+        expect(t[256 + 102]).to_equal(12)
+        expect(t[512 + 102]).to_equal(12)
+        expect(t[512 + 103]).to_equal(13)
+        expect(_blend(0x20, 255, t[256 + 102])).to_equal(171)
+        expect(_blend(0x33, 255, t[512 + 102])).to_equal(178)
+
+    it "keeps full coverage at the text colour":
+        val t = engine2d_lcd_s32_tables(TEXT)
+        expect(t[255]).to_equal(32)
+        expect(t[511]).to_equal(32)
+        expect(t[767]).to_equal(32)
