@@ -333,6 +333,9 @@ pub fn spl_backend_plugin_describe_v1(args: &[Value]) -> Result<Value, CompileEr
             }) else {
                 return finish(backend_envelope(105, 0, &[], &[]));
             };
+            if bytes.len() > u32::MAX as usize {
+                return finish(backend_envelope(105, 0, &[], &[]));
+            }
             payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             payload.extend_from_slice(&bytes);
         }
@@ -345,6 +348,9 @@ pub fn spl_backend_plugin_describe_v1(args: &[Value]) -> Result<Value, CompileEr
         }) else {
             return finish(backend_envelope(105, 0, &[], &[]));
         };
+        if targets.len() > u32::MAX as usize {
+            return finish(backend_envelope(105, 0, &[], &[]));
+        }
         payload.extend_from_slice(&(targets.len() as u32).to_le_bytes());
         payload.extend_from_slice(&targets);
         finish(backend_envelope(0, 5, &payload, &[]))

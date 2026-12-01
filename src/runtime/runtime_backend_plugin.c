@@ -433,7 +433,8 @@ int64_t spl_backend_plugin_describe_v1(int64_t provider_value) {
         size_t total = 4 * 5 + 16;
         int ok = 1;
         for (int i = 0; i < 5; ++i) {
-            if (f[i].size > UINT32_MAX || (f[i].size && !f[i].data)) ok = 0;
+            if (f[i].size > UINT32_MAX || (f[i].size && !f[i].data) ||
+                (size_t)f[i].size > SIZE_MAX - total) ok = 0;
             else total += (size_t)f[i].size;
         }
         uint8_t *payload = ok ? (uint8_t *)calloc(1, total) : NULL;
