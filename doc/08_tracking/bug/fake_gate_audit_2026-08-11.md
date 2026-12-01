@@ -339,3 +339,7 @@ list would be a new policy artefact. That choice is for the owner. Remaining wor
 a scoped `test/` corpus) and then wire it into `code-idiom-gates.yml`;
 (b) the ~100 literal-only blocks in sections 2+ of `command_dispatch_spec.spl`;
 (c) the 553 V0 files.
+
+## Resolved 2026-12-01
+
+- `test/01_unit/app/test_runner/quickcheck_spec.spl` and `test/01_unit/app/test_runner/integration_spec.spl` were deleted (100% `pass` skeletons, zero `expect`, API `Rng`/`IntGen`/`ExpectedResult` absent from `src/`); implement-or-delete.
