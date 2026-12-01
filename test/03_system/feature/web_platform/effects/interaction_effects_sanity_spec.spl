@@ -1,0 +1,208 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+"""
+## Purpose and audience
+Sanity guard for common interaction effects written in plain JavaScript (focus, mouse drag, classList toggling, DOM create/remove, event delegation, requestAnimationFrame loops, timer fades, smooth scroll) inside a Simple browser page. Each scenario drives the effect from script and compares the observable DOM state with Chrome. Readers: web-platform maintainers deciding whether a DOM-shim or event change broke a real page pattern. Category: Runtime.
+## Operator workflow
+bin/simple test test/03_system/feature/web_platform/effects/interaction_effects_sanity_spec.spl
+## Compatibility and limitations
+Expected values come from Chrome 1255 headless driven over CDP with real frames (same HTML and script). Time advances in 16 ms steps, like display frames.
+## Verification guidance and troubleshooting
+An Error result names the first uncaught page error; the session warnings list unsupported calls.
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/browser/skill.md
+# @manual_section: primary
+
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_find_by_tag}
+use std.js.types.js_types.{JsValue}
+
+fn _value_text(v: JsValue) -> text:
+    match v:
+        JsValue.Undefined: "undefined"
+        JsValue.Null: "null"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                s = s.slice(0, s.len() - 2)
+            s
+        JsValue.String(s): s
+        _: "[object]"
+
+fn _route(session: BrowserSession, id_val: text) -> DomNodeRoute:
+    val node = if id_val == "body": be_dom_find_by_tag(session.current_dom, "body")[0] else: be_dom_find_by_id(session.current_dom, id_val).unwrap()
+    DomNodeRoute(generation: session.document_generation(), node_id: node.node_id)
+
+# @step: Open the page and run each step, stopping at the first error. A step is a script, "adv:N" (advance N ms in 16 ms frames), or a user gesture through the host: "click:<id>", "down:<id>:x,y", "move:<id>:x,y", "up:<id>:x,y" (<id> "body" names the body)
+fn run_effect(html: text, steps: [text]) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        return "OpenError: {e}"
+    var last = ""
+    var now: i64 = 0
+    for step_src in steps:
+        if step_src.starts_with("adv:"):
+            val target = now + step_src.slice(4, step_src.len()).to_int()
+            while now < target:
+                now = now + 16
+                session.advance_time(now)
+        elif step_src.starts_with("click:") or step_src.starts_with("down:") or step_src.starts_with("move:") or step_src.starts_with("up:"):
+            val parts = step_src.split(":")
+            val r = _route(session, parts[1])
+            var ok = true
+            if parts[0] == "click":
+                ok = session.dispatch_dom_primary_pointer_down_at(r, 1, 1, 1, 1).is_ok() and session.dispatch_dom_primary_pointer_up_at(r, 1, 1, 1, 1, false, true).is_ok()
+            else:
+                val xy = parts[2].split(",")
+                val x = xy[0].to_int()
+                val y = xy[1].to_int()
+                if parts[0] == "down":
+                    ok = session.dispatch_dom_primary_pointer_down_at(r, x, y, x, y).is_ok()
+                elif parts[0] == "move":
+                    ok = session.dispatch_dom_pointer_move_at(r, x, y, x, y, 1).is_ok()
+                else:
+                    ok = session.dispatch_dom_primary_pointer_up_at(r, x, y, x, y, false, false).is_ok()
+            if not ok:
+                return "GestureError: {step_src}"
+        else:
+            match session.eval_script(step_src):
+                Ok(v): last = _value_text(v)
+                Err(e): return "Error: {e}"
+    last
+
+describe "GUI interaction effects in a Simple page":
+
+    it "moves focus between controls":
+        # @req REQ-WEBFX-INTERACT-001
+        step("Focus the input, then the button")
+        # @capture(exec): activeElement after each focus
+        val got = run_effect(r"<input id='i'><button id='o'>x</button>", [
+            r"var i = document.getElementById('i'); i.focus(); var a = document.activeElement === i; document.getElementById('o').focus(); [a, document.activeElement.id].join(',')"
+        ])
+        step("Verify focus matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("true,o")
+
+    it "drags a box with mousedown, mousemove and mouseup":
+        # @req REQ-WEBFX-INTERACT-002
+        step("Register drag listeners, then press, move, release and move again with the mouse")
+        # @capture(exec): box left after the drag
+        val got = run_effect(r"<div id='box' style='position:absolute;left:0px;top:0px;width:20px;height:20px;background:red'></div>", [
+            r"var box = document.getElementById('box'); var sx = 0; var dragging = false; box.addEventListener('mousedown', function (e) { dragging = true; sx = e.clientX; }); document.addEventListener('mousemove', function (e) { if (dragging) { box.style.left = (e.clientX - sx) + 'px'; } }); document.addEventListener('mouseup', function () { dragging = false; }); 'set'",
+            "down:box:5,5",
+            "move:body:45,5",
+            "up:body:45,5",
+            "move:body:90,5",
+            r"box.style.left"
+        ])
+        step("Verify the position matches Chrome")
+        # oracle: Chrome 1255 over CDP (real mouse events), same page
+        expect(got).to_equal("40px")
+
+    it "toggles, adds and replaces classes":
+        # @req REQ-WEBFX-INTERACT-003
+        step("Run toggle, add, replace and a forced toggle")
+        # @capture(exec): className, contains, forced toggle result, length
+        val got = run_effect(r"<div id='c' class='a b'></div>", [
+            r"var c = document.getElementById('c'); c.classList.toggle('a'); c.classList.add('x'); c.classList.replace('b', 'y'); var t = c.classList.toggle('z', false); [c.className, c.classList.contains('x'), t, c.classList.length].join(',')"
+        ])
+        step("Verify the class list matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("y x,true,false,2")
+
+    it "creates and removes DOM nodes":
+        # @req REQ-WEBFX-INTERACT-004
+        step("Append a list item, then remove the first one")
+        # @capture(exec): child counts and remaining text
+        val got = run_effect(r"<ul id='l'><li>a</li></ul>", [
+            r"var l = document.getElementById('l'); var li = document.createElement('li'); li.textContent = 'b'; l.appendChild(li); var n1 = l.children.length; l.firstElementChild.remove(); [n1, l.children.length, l.textContent].join(',')"
+        ])
+        step("Verify the list matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("2,1,b")
+
+    it "delegates clicks from list items to the list":
+        # @req REQ-WEBFX-INTERACT-005
+        step("Register one listener on the list, then click two items")
+        # @capture(exec): data-id values seen by the listener
+        val got = run_effect(r"<ul id='list'><li id='i1' data-id='1'>one</li><li id='i2' data-id='2'>two</li></ul>", [
+            r"var got = []; document.getElementById('list').addEventListener('click', function (e) { var li = e.target.closest('li'); if (li) { got.push(li.getAttribute('data-id')); } }); 'set'",
+            "click:i2",
+            "click:i1",
+            r"got.join(',')"
+        ])
+        step("Verify the order matches Chrome")
+        # oracle: Chrome 1255 over CDP (real mouse clicks), same page
+        expect(got).to_equal("2,1")
+
+    it "runs a requestAnimationFrame loop for five frames":
+        # @req REQ-WEBFX-INTERACT-006
+        step("Start the loop and advance one second")
+        # @capture(exec): frame count
+        val got = run_effect(r"<div id='r'></div>", [
+            r"var frames = 0; function loop() { frames++; if (frames < 5) { requestAnimationFrame(loop); } } requestAnimationFrame(loop); 'set'",
+            "adv:1000",
+            r"String(frames)"
+        ])
+        step("Verify the count matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("5")
+
+    it "fades an element in with a timer loop":
+        # @req REQ-WEBFX-INTERACT-007
+        step("Step opacity by 0.25 every 16 ms, advance 200 ms")
+        # @capture(exec): inline opacity at the end
+        val got = run_effect(r"<div id='f' style='opacity:0'>x</div>", [
+            r"var f = document.getElementById('f'); var o = 0; function step() { o = o + 0.25; f.style.opacity = String(o); if (o < 1) { setTimeout(step, 16); } } step(); 'set'",
+            "adv:200",
+            r"f.style.opacity"
+        ])
+        step("Verify the opacity matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("1")
+
+    it "smooth-scrolls the window to a target offset":
+        # @req REQ-WEBFX-INTERACT-008
+        step("Request a smooth scroll and advance two seconds")
+        # @capture(exec): scrollY at the end
+        val got = run_effect(r"<div style='height:3000px'>tall</div>", [
+            r"window.scrollTo({ top: 300, behavior: 'smooth' }); 'set'",
+            "adv:2000",
+            r"String(window.scrollY)"
+        ])
+        step("Verify the offset matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("300")
+
+    it "delivers script-originated click and dispatchEvent to listeners":
+        # @req REQ-WEBFX-INTERACT-009
+        step("Register listeners, then call el.click() and dispatchEvent from script")
+        # @capture(exec): listener log
+        # Regression guard for synchronous script dispatch: the interpreter walks
+        # the single host listener table (capture -> target -> bubble).
+        val got = run_effect(r"<ul id='list'><li id='i1'>one</li></ul>", [
+            r"var log = []; document.getElementById('list').addEventListener('click', function (e) { log.push(e.target.id); }); document.getElementById('i1').addEventListener('ping', function () { log.push('ping'); }); 'set'",
+            r"document.getElementById('i1').click(); document.getElementById('i1').dispatchEvent(new CustomEvent('ping')); log.join(',')"
+        ])
+        step("Verify the log matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("i1,ping")
+
+    it "keeps a once listener retired and rejects re-dispatch from a host click":
+        # @req REQ-WEBFX-INTERACT-010
+        step("Click through the host; a listener re-dispatches a new and the current event")
+        # @capture(exec): once-listener count and the re-dispatch error name
+        val got = run_effect(r"<button id='b'>x</button>", [
+            r"var n = 0; var again = true; var r = 'none'; var b = document.getElementById('b'); b.addEventListener('click', function () { n++; }, { once: true }); b.addEventListener('click', function (e) { if (again) { again = false; b.dispatchEvent(new Event('click')); try { b.dispatchEvent(e); r = 'no-throw'; } catch (x) { r = String(x).indexOf('InvalidStateError') >= 0 ? 'InvalidStateError' : String(x); } } }); 'set'",
+            "click:b",
+            r"[n, r].join(',')"
+        ])
+        step("Verify the DOM-standard result")
+        # oracle: DOM standard (a once listener is removed before it runs; dispatching an
+        # event whose dispatch flag is set throws InvalidStateError). Chrome gesture replay
+        # over CDP timed out on 2026-12-01, so this case is not Chrome-replayed.
+        expect(got).to_equal("1,InvalidStateError")
