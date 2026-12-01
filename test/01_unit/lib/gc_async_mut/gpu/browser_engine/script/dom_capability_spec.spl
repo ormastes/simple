@@ -361,3 +361,69 @@ describe "SimpleScript VM text and tree through the DOM capability":
         expect(vm.error).to_equal("SimpleScript: dom-capability-denied: appendChild")
         expect(vm.staged_nodes.len()).to_equal(1)
         expect(vm.dom_ctx.mutations.len()).to_equal(0)
+
+fn _dc_tree_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><ul id='list'><li id='a'>A</li><li id='b'>B</li></ul><p id='out'>old</p></body></html>"), true)
+    vm
+
+fn _dc_tree_unchanged(vm: SimpleScriptDomVm) -> bool:
+    val list_opt = be_dom_find_by_id(vm.dom, "list")
+    if list_opt.is_none():
+        return false
+    val list = list_opt.unwrap()
+    if list.children.len() != 2:
+        return false
+    if be_dom_get_attr(list.children[0], "id") != "a" or be_dom_get_attr(list.children[1], "id") != "b":
+        return false
+    val out_opt = be_dom_find_by_id(vm.dom, "out")
+    if out_opt.is_none():
+        return false
+    be_dom_get_text_content(out_opt.unwrap()) == "old"
+
+describe "SimpleScript VM refuses an insert that would make a cycle":
+    it "throws HierarchyRequestError when appending an ancestor into its descendant":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nval a = document.getElementById(\"a\")\na.appendChild(list)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: appendChild")
+        expect(vm.logs).to_equal([])
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+    it "throws HierarchyRequestError when appending a node into itself":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nlist.appendChild(list)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: appendChild")
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+    it "throws HierarchyRequestError when appending a leaf element into itself":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val out = document.getElementById(\"out\")\nout.appendChild(out)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: appendChild")
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+    it "throws HierarchyRequestError when inserting an ancestor before a node in its subtree":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nval a = document.getElementById(\"a\")\na.insertBefore(list, a)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: insertBefore")
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+    it "still moves a sibling, which is not an ancestor of the parent":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nlist.appendChild(document.getElementById(\"a\"))\n")
+        expect(ok).to_equal(true)
+        val list = be_dom_find_by_id(vm.dom, "list").unwrap()
+        expect(list.children.len()).to_equal(2)
+        expect(be_dom_get_attr(list.children[0], "id")).to_equal("b")
+        expect(be_dom_get_attr(list.children[1], "id")).to_equal("a")
+        var ops: [i64] = []
+        for m in vm.dom_ctx.mutations:
+            ops.push(m.op_id)
+        expect(ops).to_equal([DOM_OP_REMOVE_CHILD, DOM_OP_INSERT_CHILD])

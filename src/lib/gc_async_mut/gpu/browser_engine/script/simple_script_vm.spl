@@ -328,6 +328,16 @@ fn _ss_find_parent_id(root: BeDomNode, target_id: i64) -> i64:
             return nested
     -1
 
+# True when `target_id` is `node` or any node in its subtree, so `node` is an
+# inclusive ancestor of `target_id`.
+fn _ss_subtree_contains(node: BeDomNode, target_id: i64) -> bool:
+    if node.node_id == target_id:
+        return true
+    for child in node.children:
+        if _ss_subtree_contains(child, target_id):
+            return true
+    false
+
 fn _ss_select_index(node: BeDomNode) -> i64:
     var idx: i64 = 0
     var fallback: i64 = -1
@@ -1870,13 +1880,22 @@ impl SimpleScriptDomVm:
             self.node_cache_valid = false
 
     me _append_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
-        self._insert_before(parent_id, child_id, -1)
+        self._insert_child_op("appendChild", parent_id, child_id, -1)
+
+    me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
+        self._insert_child_op("insertBefore", parent_id, child_id, ref_id)
 
     # Moves `child_id` under `parent_id`, before `ref_id` or last when no
     # child has that handle. Every tree change goes through the DOM capability.
-    me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
+    # Inserting a node into itself or into its own subtree is a DOM
+    # HierarchyRequestError: the script stops before any detach, so the tree
+    # stays unchanged and no mutation record is published.
+    me _insert_child_op(op: text, parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
         if val Some(parent) = self._find_node(parent_id):
             if val Some(child) = self._find_node(child_id):
+                if _ss_subtree_contains(child, parent_id):
+                    self._halt("SimpleScript: HierarchyRequestError: {op}")
+                    return SimpleScriptVal.none()
                 # Detach from previous live parent if any
                 val old_parent_id = _ss_find_parent_id(self.dom, child_id)
                 if old_parent_id >= 0:
