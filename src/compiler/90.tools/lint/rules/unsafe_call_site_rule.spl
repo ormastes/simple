@@ -1,0 +1,381 @@
+# UNSAFE-CALL-001: an `@unsafe` function is callable only inside `unsafe`.
+#
+# A call to a function declared `@unsafe(reason: ..., capabilities: [...])`
+# (a body function or an `extern fn`; also the `unsafe extern fn` keyword form)
+# must be lexically inside a scope that grants at least the callee's declared
+# capabilities:
+#   - `unsafe(capabilities: [a, b]):` / `danger(...)` block: grants exactly
+#     that list (a header with no `capabilities:` key grants everything);
+#   - bare `unsafe:` / `danger:` block, or the one-line `unsafe: expr` form:
+#     grants everything (legacy, unrestricted);
+#   - the body of an `@unsafe` function: grants that function's capabilities.
+# Enclosing scopes union. Capabilities compare by name (canonical spellings in
+# 00.common/assurance/unsafe_capabilities.spl); an `@unsafe` with no list is
+# satisfied by any unsafe scope. Closures are lexical: a lambda written inside
+# an unsafe block is covered by it.
+#
+# Callee resolution: same-file top-level declarations, plus names imported by
+# `use m.{f, g as h}` / `use m (f)` / `use m.*`, resolved to the module file
+# with the W0407 resolver (35.semantics/lint/use_resolution.spl) and scanned
+# for top-level `@unsafe` declarations. Not resolved (documented gaps in the
+# bug record): `@unsafe` methods (`x.m(...)`), re-exports through
+# `__init__.spl`, and a callee passed as a value instead of called.
+#
+# Default level warn. NEW violations are blocked by the ratchet
+# scripts/check/check-unsafe-call-site-ratchet.shs (sh/awk twin of this rule).
+use compiler.tools.lint.lint_rule_api.{LintParamsV1, LintUnit, StaticLintCategory, StaticLintFinding, StaticLintLevel, StaticLintRule, lint_rule_provider_iface, static_lint_rule}
+use compiler.tools.lint.rules.nil_outside_unsafe_rule.{nil_lint_indent_of, nil_lint_is_word_char, nil_lint_blank_triple_spans, nil_lint_triple_quote_count}
+use compiler.semantics.lint.use_resolution.{use_resolution_src_root, use_resolution_module_file}
+use std.nogc_sync_mut.io_runtime.{file_read}
+
+pub struct UnsafeCallDecl:
+    name: text
+    caps: [text]
+
+struct UcsScope:
+    indent: i64
+    caps: [text]
+    grants_all: bool
+
+fn ucs_code_of(line: text) -> text:
+    # Blank string bodies (keeping `{...}` interpolation) and drop a comment.
+    var out = ""
+    var quote = ""
+    var depth = 0
+    var i = 0
+    while i < line.byte_len():
+        val ch = line.substring(i, i + 1)
+        if quote != "" and depth == 0:
+            if ch == "\\":
+                out = out + "  "
+                i = i + 2
+                continue
+            if ch == quote:
+                quote = ""
+                out = out + ch
+            elif ch == "{{" and quote == "\"":
+                depth = 1
+                out = out + ch
+            else:
+                out = out + " "
+        elif quote != "":
+            if ch == "{{": depth = depth + 1
+            if ch == "}}": depth = depth - 1
+            out = out + ch
+        elif ch == "\"" or ch == "'":
+            quote = ch
+            out = out + ch
+        elif ch == "#":
+            return out
+        else:
+            out = out + ch
+        i = i + 1
+    out
+
+fn ucs_paren_balance(code: text) -> i64:
+    var n = 0
+    var i = 0
+    while i < code.byte_len():
+        val ch = code.substring(i, i + 1)
+        if ch == "(" or ch == "[": n = n + 1
+        if ch == ")" or ch == "]": n = n - 1
+        i = i + 1
+    n
+
+fn ucs_caps_of(attr: text) -> [text]:
+    var caps: [text] = []
+    val key = attr.index_of("capabilities")
+    if key < 0: return caps
+    val open = attr.index_of("[", key)
+    val close = attr.index_of("]", key)
+    if open < 0 or close <= open: return caps
+    for part in attr.substring(open + 1, close).split(","):
+        val cap = part.trim().replace("\"", "")
+        if cap != "": caps.push(cap)
+    caps
+
+fn ucs_strip_modifiers(trimmed: text) -> text:
+    var t = trimmed
+    for prefix in ["pub(package) ", "pub ", "export ", "static ", "async ", "unsafe "]:
+        if t.starts_with(prefix): t = t.substring(prefix.byte_len(), t.byte_len()).trim()
+    t
+
+fn ucs_fn_name(trimmed: text) -> text:
+    # Name of a `fn` / `extern fn` / `me` header, or "".
+    var t = ucs_strip_modifiers(trimmed)
+    if t.starts_with("extern "): t = t.substring(7, t.byte_len()).trim()
+    if t.starts_with("fn "): t = t.substring(3, t.byte_len())
+    elif t.starts_with("me "): t = t.substring(3, t.byte_len())
+    else: return ""
+    var end = 0
+    while end < t.byte_len() and nil_lint_is_word_char(t.substring(end, end + 1)):
+        end = end + 1
+    t.substring(0, end)
+
+fn ucs_is_word_end(code: text, at: i64, keyword: text) -> bool:
+    at >= 0 and (at == 0 or not nil_lint_is_word_char(code.substring(at - 1, at))) and code.substring(at, at + keyword.byte_len()) == keyword
+
+fn ucs_unsafe_keyword_at(code: text) -> i64:
+    # Column of the first word-bounded `unsafe` / `danger` that opens a scope
+    # (followed by `:` or `(`), or -1.
+    for keyword in ["unsafe", "danger"]:
+        var start = 0
+        while start < code.byte_len():
+            val at = code.index_of(keyword, start)
+            if at < 0: break
+            val next_at = at + keyword.byte_len()
+            val next = if next_at < code.byte_len(): code.substring(next_at, next_at + 1) else: ""
+            if ucs_is_word_end(code, at, keyword) and (next == ":" or next == "("):
+                return at
+            start = next_at
+    -1
+
+fn ucs_scope_from_header(header: text) -> UcsScope:
+    if header.contains("capabilities"):
+        return UcsScope(indent: 0, caps: ucs_caps_of(header), grants_all: false)
+    UcsScope(indent: 0, caps: [], grants_all: true)
+
+pub fn unsafe_call_decls_in(content: text) -> [UnsafeCallDecl]:
+    """Top-level `@unsafe` declarations (and `unsafe extern fn`) of a file."""
+    var decls: [UnsafeCallDecl] = []
+    if not content.contains("@unsafe") and not content.contains("unsafe extern"): return decls
+    var in_doc = false
+    var pending = false
+    var pending_caps: [text] = []
+    var attr_text = ""
+    var attr_depth = 0
+    for line in content.split("\n"):
+        val quotes = if line.contains("\"\"\""): nil_lint_triple_quote_count(line) else: 0
+        if in_doc:
+            if quotes % 2 == 1: in_doc = false
+            continue
+        if quotes % 2 == 1:
+            in_doc = true
+            continue
+        val code = ucs_code_of(if quotes > 0: nil_lint_blank_triple_spans(line) else: line)
+        val trimmed = code.trim()
+        if attr_depth > 0:
+            attr_text = attr_text + " " + trimmed
+            attr_depth = attr_depth + ucs_paren_balance(trimmed)
+            if attr_depth <= 0 and attr_text.starts_with("@unsafe"):
+                pending = true
+                pending_caps = ucs_caps_of(attr_text)
+            continue
+        if trimmed == "": continue
+        if nil_lint_indent_of(code) > 0:
+            pending = false
+            continue
+        if trimmed.starts_with("@"):
+            attr_text = trimmed
+            attr_depth = ucs_paren_balance(trimmed)
+            if attr_depth <= 0 and trimmed.starts_with("@unsafe"):
+                pending = true
+                pending_caps = ucs_caps_of(trimmed)
+            continue
+        val name = ucs_fn_name(trimmed)
+        val keyword_unsafe = trimmed.starts_with("unsafe extern ") or trimmed.starts_with("pub unsafe extern ")
+        if name != "" and (pending or keyword_unsafe):
+            decls.push(UnsafeCallDecl(name: name, caps: if pending: pending_caps else: []))
+        pending = false
+    decls
+
+fn ucs_covered(stack: [UcsScope], inline_scope: UcsScope, use_inline: bool, need: [text]) -> [text]:
+    # Missing capabilities ([] = covered); ["<scope>"] when no scope at all.
+    var granted: [text] = []
+    var any_scope = use_inline
+    if use_inline:
+        if inline_scope.grants_all: return []
+        granted = granted + inline_scope.caps
+    for scope in stack:
+        any_scope = true
+        if scope.grants_all: return []
+        granted = granted + scope.caps
+    if not any_scope: return ["<scope>"]
+    var missing: [text] = []
+    for cap in need:
+        if not granted.contains(cap): missing.push(cap)
+    missing
+
+pub fn check_unsafe_call_sites(content: text, external: [UnsafeCallDecl]) -> [StaticLintFinding]:
+    var table: {text: [text]} = {}
+    for decl in unsafe_call_decls_in(content) + external:
+        table[decl.name] = decl.caps
+    var findings: [StaticLintFinding] = []
+    if table.keys().len() == 0: return findings
+    var stack: [UcsScope] = []
+    var in_doc = false
+    var pending_fn = false
+    var pending_caps: [text] = []
+    var header_text = ""
+    var header_depth = 0
+    var header_indent = 0
+    var header_is_attr = false
+    var sig_depth = 0
+    var line_num = 0
+    for line in content.split("\n"):
+        line_num = line_num + 1
+        val quotes = if line.contains("\"\"\""): nil_lint_triple_quote_count(line) else: 0
+        if in_doc:
+            if quotes % 2 == 1: in_doc = false
+            continue
+        if quotes % 2 == 1:
+            in_doc = true
+            continue
+        val code = ucs_code_of(if quotes > 0: nil_lint_blank_triple_spans(line) else: line)
+        val trimmed = code.trim()
+        if sig_depth > 0:
+            # Continuation of a multi-line fn signature: no scope change.
+            sig_depth = sig_depth + ucs_paren_balance(trimmed)
+            continue
+        if header_depth > 0:
+            # Continuation of a multi-line `@unsafe(...)` or `unsafe(...)` header.
+            header_text = header_text + " " + trimmed
+            header_depth = header_depth + ucs_paren_balance(trimmed)
+            if header_depth <= 0:
+                if header_is_attr:
+                    if header_text.starts_with("@unsafe"):
+                        pending_fn = true
+                        pending_caps = ucs_caps_of(header_text)
+                elif trimmed.ends_with(":"):
+                    val scope = ucs_scope_from_header(header_text)
+                    stack.push(UcsScope(indent: header_indent, caps: scope.caps, grants_all: scope.grants_all))
+            continue
+        if trimmed == "": continue
+        val indent = nil_lint_indent_of(code)
+        while stack.len() > 0 and stack[stack.len() - 1].indent >= indent:
+            stack.pop()
+        if trimmed.starts_with("@"):
+            header_is_attr = true
+            header_text = trimmed
+            header_depth = ucs_paren_balance(trimmed)
+            if header_depth <= 0 and trimmed.starts_with("@unsafe"):
+                pending_fn = true
+                pending_caps = ucs_caps_of(trimmed)
+            continue
+        val fn_name = ucs_fn_name(trimmed)
+        var skip_at = -1
+        if fn_name != "":
+            if pending_fn:
+                stack.push(UcsScope(indent: indent, caps: pending_caps, grants_all: false))
+            pending_fn = false
+            val sig_balance = ucs_paren_balance(code)
+            if sig_balance > 0:
+                sig_depth = sig_balance
+                continue
+            if trimmed.ends_with(":"): continue
+            # One-line body or bodiless extern: skip only the declared name.
+            skip_at = code.index_of(" " + fn_name + "(") + 1
+        pending_fn = false
+        # Unsafe block header: whole-line form opens a scope for the body;
+        # the one-line form covers the rest of this line.
+        val kw = ucs_unsafe_keyword_at(code)
+        var inline_scope = UcsScope(indent: indent, caps: [], grants_all: true)
+        var inline_col = -1
+        if kw >= 0:
+            val head = code.substring(kw, code.byte_len())
+            val balance = ucs_paren_balance(head)
+            if balance > 0:
+                header_is_attr = false
+                header_text = head
+                header_depth = balance
+                header_indent = indent
+                continue
+            if trimmed.ends_with(":"):
+                val scope = ucs_scope_from_header(head)
+                stack.push(UcsScope(indent: indent, caps: scope.caps, grants_all: scope.grants_all))
+                continue
+            inline_scope = ucs_scope_from_header(head)
+            inline_col = kw
+        # Calls: `name(` with `name` word-bounded, not `.name(` and not a header.
+        var pos = code.index_of("(")
+        while pos >= 0:
+            var start = pos
+            while start > 0 and nil_lint_is_word_char(code.substring(start - 1, start)):
+                start = start - 1
+            if start < pos and start != skip_at:
+                val name = code.substring(start, pos)
+                val prev = if start > 0: code.substring(start - 1, start) else: ""
+                if prev != "." and table.contains_key(name):
+                    val need = table[name]
+                    val missing = ucs_covered(stack, inline_scope, inline_col >= 0 and start > inline_col, need)
+                    if missing.len() > 0:
+                        val need_text = need.join(", ")
+                        val missing_text = missing.join(", ")
+                        val message = if missing[0] == "<scope>": "call to `@unsafe` fn `{name}` outside an `unsafe` scope (requires [{need_text}])" else: "call to `@unsafe` fn `{name}` in an `unsafe` scope missing capabilities [{missing_text}]"
+                        findings.push(StaticLintFinding(
+                            "UNSAFE-CALL-001", StaticLintLevel.Warn, StaticLintCategory.Safety,
+                            message,
+                            "wrap the call in `unsafe(reason: \"...\", capabilities: [{need_text}]):` or call it from an `@unsafe` function granting them",
+                            line_num, start + 1))
+            pos = code.index_of("(", pos + 1)
+    findings
+
+fn ucs_use_items(content: text) -> [text]:
+    # "module|name|local" rows for brace/paren imports; "module|*|*" for globs.
+    var rows: [text] = []
+    var module = ""
+    var buffer = ""
+    var open = false
+    for line in content.split("\n"):
+        val raw = line.trim()
+        if not open and not (raw.starts_with("use ") or raw.starts_with("pub use ") or raw.starts_with("export use ")): continue
+        val trimmed = ucs_code_of(line).trim()
+        if not open:
+            if not trimmed.starts_with("use ") and not trimmed.starts_with("pub use ") and not trimmed.starts_with("export use "): continue
+            val body = trimmed.substring(trimmed.index_of("use ") + 4, trimmed.byte_len()).trim()
+            if body.ends_with(".*"):
+                rows.push(body.substring(0, body.byte_len() - 2) + "|*|*")
+                continue
+            var brace = body.index_of("{{")
+            if brace < 0: brace = body.index_of("(")
+            if brace < 0: continue
+            module = body.substring(0, brace).trim()
+            if module.ends_with("."): module = module.substring(0, module.byte_len() - 1)
+            buffer = body.substring(brace + 1, body.byte_len())
+            open = true
+        else:
+            buffer = buffer + "," + trimmed
+        if buffer.contains("}}") or buffer.contains(")"):
+            open = false
+            for part in buffer.replace("}}", "").replace(")", "").split(","):
+                val item = part.trim()
+                if item == "": continue
+                val as_at = item.index_of(" as ")
+                if as_at > 0:
+                    rows.push(module + "|" + item.substring(0, as_at).trim() + "|" + item.substring(as_at + 4, item.byte_len()).trim())
+                else:
+                    rows.push(module + "|" + item + "|" + item)
+    rows
+
+var _UCS_MODULE_DECLS: {text: [UnsafeCallDecl]} = {}
+
+fn ucs_module_decls(src_root: text, module: text) -> [UnsafeCallDecl]:
+    val key = src_root + "|" + module
+    if _UCS_MODULE_DECLS.contains_key(key): return _UCS_MODULE_DECLS[key]
+    val file = use_resolution_module_file(src_root, module)
+    val decls = if file == "": [] else: unsafe_call_decls_in(file_read(file))
+    _UCS_MODULE_DECLS[key] = decls
+    decls
+
+pub fn unsafe_call_imported_decls(path: text, content: text) -> [UnsafeCallDecl]:
+    """`@unsafe` declarations reachable through this file's `use` imports,
+    keyed by the local (possibly aliased) name."""
+    var out: [UnsafeCallDecl] = []
+    val src_root = use_resolution_src_root(path)
+    if src_root == "" or not content.contains("use "): return out
+    for row in ucs_use_items(content):
+        val parts = row.split("|")
+        for decl in ucs_module_decls(src_root, parts[0]):
+            if parts[1] == "*":
+                out.push(decl)
+            elif decl.name == parts[1]:
+                out.push(UnsafeCallDecl(name: parts[2], caps: decl.caps))
+    out
+
+fn unsafe_call_site_check_rule(params: LintParamsV1, unit: LintUnit) -> [StaticLintFinding]:
+    val _ = params
+    if unit.path.contains("/vendor/"): return []
+    check_unsafe_call_sites(unit.content, unsafe_call_imported_decls(unit.path, unit.content))
+
+pub fn unsafe_call_site_lint_rule() -> StaticLintRule:
+    static_lint_rule("unsafe_call_site", lint_rule_provider_iface("unsafe_call_site"), unsafe_call_site_check_rule)

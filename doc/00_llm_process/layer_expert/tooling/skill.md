@@ -42,3 +42,20 @@ Sealed `*.sdn` files carry an empty `X.<algo>_<hex>.csm` sidecar (xxh3 default; 
 `config/check/sdn_seal_policy.sdn`; states OK/CORRUPT/MERGED_UNSEALED/MISSING/LEGACY). Reseal with
 `scripts/check/reseal-sdn-crc32.shs`, verify with `check-sdn-crc32-sealed.shs`. Details:
 `doc/00_llm_process/feature_expert/sdn_csm_seals/skill.md`.
+
+## `@unsafe` call-site lint (2026-12-01)
+
+- `UNSAFE-CALL-001` (`90.tools/lint/rules/unsafe_call_site_rule.spl`, warn):
+  a call to an `@unsafe` fn / extern fn must sit inside an unsafe scope whose
+  capabilities cover the callee's (declared ⊆ granted; bare `unsafe:` grants
+  all; an `@unsafe` fn body grants its own list). Imports are resolved through
+  `use_resolution_module_file` (the W0407 resolver).
+- New sites are blocked by the `ci` row `ci-unsafe-call-site-ratchet`
+  (`scripts/check/check-unsafe-call-site-ratchet.shs`, sh/awk twin, per-file
+  baseline). Keep the twin and the rule in step: change both, and re-run the
+  twin's `--selftest` and the spec `test/01_unit/compiler/lint/unsafe_call_site_rule_spec.spl`.
+- Trap: in Simple test sources, a `{` inside a string literal is
+  interpolation; fixture code containing `use m.{f}` or `"{f(x)}"` must spell
+  the braces `{{` / `}}`.
+- Gaps: `@unsafe` methods, `__init__` re-exports, qualified `m.f(...)` calls.
+  Record: `doc/08_tracking/bug/unsafe_fn_attribute_not_enforced_at_call_sites_2026-12-01.md`.
