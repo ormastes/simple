@@ -219,6 +219,8 @@ every step is reverting that PR; none changes a public name.
 | R5 | Drop the `Host` prefix behind `std.async` (`Future` = `HostFuture`), i.e. retire the legacy `async/` stack | 138 tier-less `std.async.` lines |
 | R6 | Collapse the stale `gc_async_mut` and `nogc_async_mut` JS `interpreter_async.spl` copies into mirrors of the `nogc_sync_mut` one | 34 + 22 src import lines |
 
+R3 follow-up (coordinator, 2026-12-01): a third `struct EventLoop` (the SDL init handle in `nogc_sync_mut/io/window_sffi.spl`) is renamed `SdlEventLoop` (`WindowEventLoop` is already taken by `common/io/window_event.spl`), so after R3 `EventLoop` names only the I/O readiness loop.
+
 ## 6. Where the browser scripts and the JS engine sit
 
 > Cross-reference (2026-12-01): the browser-side ownership in this section is

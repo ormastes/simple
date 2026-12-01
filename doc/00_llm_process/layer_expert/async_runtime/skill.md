@@ -88,6 +88,9 @@ compatibility adapters; add one native provider at a time; then gate compiler
 lowering and retire legacy executors only after parity, boundedness, stale-token,
 exact-wake, and cancellation evidence.
 
+Name note: the SDL window init handle in `nogc_sync_mut/io/window_sffi.spl` is
+`SdlEventLoop`; `EventLoop` is the I/O readiness loop (`io/event_loop.spl`).
+
 ## Update rule
 
 Update this page whenever a layer owner, public facade, invariant, focused test,
