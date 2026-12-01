@@ -546,6 +546,13 @@ earlier eval. Traps found behind them:
   and `test/03_system/app/browser/feature/wasm_validate_general_spec.spl` (node 22 oracle).
 - About 100 other exact strings (process/os/Buffer/require/fs/http) remain in
   the same function and in `_eval_node_file_fast_path`. They are the same D14 class.
+- A native throws a real Error object with `_native_throw_error(kind, msg)`
+  (interpreter_native.spl); a thrown string has no `e.name`. The decoder is the
+  WHATWG state machine (`_native_utf8_decode_from`, one U+FFFD per maximal
+  subpart). `WebAssembly.validate` checks section ids/order and
+  function/code counts only (TODO 628).
+- `new Object()` evaluates to undefined (TODO 629): build options objects with
+  literals in specs, or they silently lose their properties.
 
 ## JS engine execution speed and watchdog (2026-12-01)
 
