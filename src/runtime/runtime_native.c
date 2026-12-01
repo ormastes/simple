@@ -16066,7 +16066,10 @@ bool rt_io_file_close(int64_t fd) {
 /* Read from the descriptor's current position through EOF into the canonical
  * packed-byte array representation used by `[u8]`. The descriptor remains
  * open and retains its advanced position. */
-int64_t rt_io_file_read_all(int64_t fd) {
+static int64_t io_file_read_all_impl(int64_t fd, bool binary_descriptor) {
+#if !defined(_WIN32)
+    (void)binary_descriptor;
+#endif
     if (fd < 0 || fd > INT_MAX) return rt_core_nil();
     size_t len = 0;
     size_t cap = 4096;
@@ -16096,13 +16099,18 @@ int64_t rt_io_file_read_all(int64_t fd) {
                     uint64_t remaining = (uint64_t)(extent.QuadPart - position.QuadPart);
                     if (remaining >= cap && remaining < 64 * 1024 * 1024 - len) {
                         size_t hint = len + (size_t)remaining;
-                        size_t requested = next_cap;
-                        while (requested <= hint) requested *= 2;
-                        uint8_t* preallocated = (uint8_t*)rt_observed_realloc_v1(bytes, requested);
-                        if (preallocated) {
-                            bytes = preallocated;
-                            reserved_cap = requested;
+                        if (binary_descriptor) {
                             planned_length = hint;
+                            next_cap = hint + 1;
+                        } else {
+                            size_t requested = next_cap;
+                            while (requested <= hint) requested *= 2;
+                            uint8_t* preallocated = (uint8_t*)rt_observed_realloc_v1(bytes, requested);
+                            if (preallocated) {
+                                bytes = preallocated;
+                                reserved_cap = requested;
+                                planned_length = hint;
+                            }
                         }
                     }
                 }
@@ -16172,6 +16180,16 @@ int64_t rt_io_file_read_all(int64_t fd) {
     free(bytes);
     return (int64_t)(uintptr_t)result;
 }
+
+int64_t rt_io_file_read_all(int64_t fd) {
+    return io_file_read_all_impl(fd, false);
+}
+
+/* Only for a descriptor opened explicitly in binary mode by its caller. */
+int64_t rt_io_file_read_all_binary(int64_t fd) {
+    return io_file_read_all_impl(fd, true);
+}
+
 
 /* ---------------------------------------------------------------------------
  * Stage2 link census (doc/08_tracking/bug/
