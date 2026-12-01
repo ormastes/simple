@@ -725,7 +725,7 @@ pub(crate) fn compute_temp_object_releases(
         super::returned_struct_free::collect_discarded_calls(
             &func.body,
             func.return_type == TypeId::VOID,
-            &fresh,
+            &|e| super::returned_struct_free::fresh_call_name(e, &fresh).is_some(),
             &mut plan.discarded_calls,
         );
     }

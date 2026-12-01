@@ -965,6 +965,8 @@ int64_t  rt_enum_new_none(int32_t enum_id, int32_t discriminant, int64_t payload
 int64_t  rt_enum_id(int64_t value);
 int64_t  rt_enum_discriminant(int64_t value);
 int64_t  rt_enum_payload(int64_t value);
+/* Free a compiler-proven dropped enum box; refuses (0) shared/scoped boxes. */
+int64_t  rt_enum_release_fresh(int64_t value);
 /* Formation probe for heap-typed enum/Option payloads at fail-closed
  * handoffs: 1 for a tagged or raw/untagged class reference outside the zero
  * page. This is a FORMATION check, not liveness -- see runtime_native.c. */

@@ -382,6 +382,9 @@ pub struct MirLowerer<'a> {
     /// Functions of the module being lowered whose every result is a fresh
     /// struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_struct_returns: HashMap<String, TypeId>,
+    /// Functions whose every result is a fresh `Result`/`Option` around a
+    /// fresh struct block (all lanes); see `returned_struct_free`.
+    pub(super) fresh_wrapped_returns: HashMap<String, TypeId>,
     /// Per-function plan for freeing returned struct blocks the caller drops.
     pub(super) struct_return_releases: super::returned_struct_free::StructReturnReleases,
     /// `struct_return_releases.release_locals` whose `Let` stored the call's
@@ -543,6 +546,7 @@ impl<'a> MirLowerer<'a> {
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
+            fresh_wrapped_returns: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -617,6 +621,7 @@ impl<'a> MirLowerer<'a> {
             temp_object_releases: Default::default(),
             temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
+            fresh_wrapped_returns: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
@@ -1242,6 +1247,30 @@ impl<'a> MirLowerer<'a> {
         };
         self.type_value_kinds.get(name) == Some(&true)
             && matches!(registry.get(ty), Some(crate::hir::HirType::Struct { fields, .. }) if !fields.is_empty())
+    }
+
+    /// `ty` is the builtin `Result<S, E>` / `Option<S>` (by name, with its
+    /// variants materialized) whose `Ok` / `Some` payload `S` is a value
+    /// struct ([`Self::copies_as_value_struct`]).
+    pub(super) fn wrapped_value_struct(&self, ty: TypeId) -> Option<super::returned_struct_free::WrappedStruct> {
+        let registry = self.type_registry?;
+        let is_option = match registry.get_type_name(ty)? {
+            "Result" => false,
+            "Option" => true,
+            _ => return None,
+        };
+        let Some(crate::hir::HirType::Enum { variants, .. }) = registry.get(ty) else {
+            return None;
+        };
+        let wanted = if is_option { "Some" } else { "Ok" };
+        let payload = variants
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .and_then(|(_, payload)| payload.as_ref())
+            .filter(|fields| fields.len() == 1)
+            .map(|fields| fields[0])?;
+        self.copies_as_value_struct(payload)
+            .then_some(super::returned_struct_free::WrappedStruct { payload, is_option })
     }
 
     /// Build the recursive deep-copy descriptor for a struct's fields. A field
@@ -2883,27 +2912,36 @@ impl<'a> MirLowerer<'a> {
         // Returned-struct release (all lanes): functions whose every result
         // is a fresh struct block. AOP advice can wrap a call and return
         // something else, so a module with advice frees nothing.
-        self.fresh_struct_returns = if hir.aop_advices.is_empty() {
+        (self.fresh_struct_returns, self.fresh_wrapped_returns) = if hir.aop_advices.is_empty() {
             let this = &self;
-            super::returned_struct_free::compute_fresh_struct_returns(
-                &hir.functions,
-                // Same exclusions as the S2 summary, plus co-compiled
-                // same-name private definitions (`$dupN` dispatch).
-                &|name: &str| {
-                    this.extern_fn_name_set.contains(name)
-                        || this.function_value_globals.contains(name)
-                        || this.private_dup_overloads.contains_key(name)
-                        || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
-                        || name.starts_with("rt_")
-                        || name.starts_with("__")
-                        || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
-                        || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
-                },
-                &|ty| this.copies_as_value_struct(ty),
-                &|def, i| this.site_j_keeps_entry_copy(def, i),
+            // Same exclusions as the S2 summary, plus co-compiled same-name
+            // private definitions (`$dupN` dispatch).
+            let excluded = |name: &str| {
+                this.extern_fn_name_set.contains(name)
+                    || this.function_value_globals.contains(name)
+                    || this.private_dup_overloads.contains_key(name)
+                    || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
+                    || name.starts_with("rt_")
+                    || name.starts_with("__")
+                    || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
+                    || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
+            };
+            (
+                super::returned_struct_free::compute_fresh_struct_returns(
+                    &hir.functions,
+                    &excluded,
+                    &|ty| this.copies_as_value_struct(ty),
+                    &|def, i| this.site_j_keeps_entry_copy(def, i),
+                ),
+                super::returned_struct_free::compute_fresh_wrapped_returns(
+                    &hir.functions,
+                    &excluded,
+                    &|ty| this.wrapped_value_struct(ty),
+                    &|def, i| this.site_j_keeps_entry_copy(def, i),
+                ),
             )
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new())
         };
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
@@ -3198,7 +3236,11 @@ impl<'a> MirLowerer<'a> {
             );
         self.struct_release_ready.clear();
         self.struct_return_releases =
-            super::returned_struct_free::compute_struct_return_releases(func, &self.fresh_struct_returns);
+            super::returned_struct_free::compute_struct_return_releases(
+                func,
+                &self.fresh_struct_returns,
+                &self.fresh_wrapped_returns,
+            );
         self.temp_object_regs.clear();
         self.temp_object_releases = match self.type_registry {
             Some(registry) if self.block_array_release => {

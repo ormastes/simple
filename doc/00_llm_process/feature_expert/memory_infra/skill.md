@@ -246,3 +246,15 @@ Stage 2 (aarch64, LLVM): `"k{i}_v"` x200k peak RSS 45.9 MB -> 14.6 MB;
 `terminal_ansi_throughput` 8.0 MB -> 2.2 MB. Outputs did not change.
 The rest of the probe's memory is probably named locals that are never
 released.
+
+## Dropped returned structs and Result/Option wrappers (seed, 2026-12-02)
+
+The seed frees the outer block of a returned struct, and the box plus outer
+payload block of a returned `Result<Struct, E>`/`Option<Struct>`, when the
+caller drops it (`compiler/src/mir/lower/returned_struct_free.rs`). Trap: an
+enum box is NOT private even when the callee builds it fresh. `rt_enum_new`
+interns by payload (first 4096 keys), shares unit-payload singletons, and
+registers every box. Never `rt_free` an enum box; use the fail-closed
+`rt_enum_release_fresh` (C + Rust twin), which refuses shared or scoped boxes.
+`descriptor_stat_snapshot_v1` went from 299 to 149 B/call. Record:
+`doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md`.

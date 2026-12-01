@@ -817,6 +817,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_enum_id", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_discriminant", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_enum_payload", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_enum_release_fresh", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_unwrap_or_self", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_option_float_bits", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_option_float_tag", &[I64], &[I64]),

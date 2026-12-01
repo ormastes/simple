@@ -314,6 +314,12 @@ pub(super) fn borrow_summary_name_ok(name: &str) -> bool {
 /// suspension, no contract or attribute that could wrap or defer it (the
 /// flatten-owner marker only records which module an import came from).
 pub(super) fn borrow_summary_def_ok(func: &HirFunction) -> bool {
+    borrow_summary_def_ok_with(func, &|_| false)
+}
+
+/// [`borrow_summary_def_ok`], also admitting the attributes `extra_attr_ok`
+/// accepts (directives that never wrap or defer a call).
+pub(super) fn borrow_summary_def_ok_with(func: &HirFunction, extra_attr_ok: &dyn Fn(&str) -> bool) -> bool {
     func.generic_params.is_empty()
         && func.generic_bounds.is_empty()
         && !func.inject
@@ -323,7 +329,7 @@ pub(super) fn borrow_summary_def_ok(func: &HirFunction) -> bool {
         && func
             .attributes
             .iter()
-            .all(|attr| attr.starts_with("__simple_flatten_module_owner__="))
+            .all(|attr| attr.starts_with("__simple_flatten_module_owner__=") || extra_attr_ok(attr))
         && func.effects.is_empty()
         && !is_module_init_function(&func.name)
         && func.params.iter().all(|p| !p.inject)
