@@ -10,11 +10,9 @@ bin/simple test test/01_unit/lib/nogc_sync_mut/js/engine/async/js_async_await_sp
 ## Compatibility and limitations
 Timers run on a virtual clock (`run_until_idle`). for-in, labelled continue
 across an await and `yield*` in async generators are not resumable yet
-(todo 529); a call evaluated before an await in the same statement re-runs
-on resume (todo 530); switch is not parsed at all (todo 531); the 100000-step
-script budget ends a script silently (todo 532); `for (let ...)` has no
-per-iteration binding (todo 533). No case here
-depends on any of these.
+(todo 610); `for (let ...)` has no per-iteration binding (todo 611).
+`switch` parsing (#13317) and a visible step-budget error (#13312) land
+separately. No case here depends on any of these.
 ## Verification guidance and troubleshooting
 A RED shows the engine's log next to node's. Awaiting a native promise costs
 one tick; returning a promise from an async function costs two more.
@@ -84,7 +82,7 @@ describe "JS async functions, generators and for-await, checked against node 22"
 
     it "resumes await inside expressions and control flow":
         # @req JSASYNC-AWAIT-003
-        step("await inside arithmetic and a conditional (switch is not parsed yet, todo 531)")
+        step("await inside arithmetic and a conditional")
         # oracle: node 22.14 output
         expect(js_log_after_event_loop(r"(async () => { const v = 1 + await Promise.resolve(2) * 3; log(v); })();")).to_equal("7")
         expect(js_log_after_event_loop(r"(async () => { log(await Promise.resolve(true) ? 'y' : 'n'); })();")).to_equal("y")
@@ -151,3 +149,17 @@ describe "JS async functions, generators and for-await, checked against node 22"
         expect(js_log_after_event_loop(r"var o = { [Symbol.asyncIterator]() { var i = 0; return { next() { i++; return Promise.resolve({ value: i, done: i > 2 }); } }; } }; (async () => { for await (const x of o) log(x); })();")).to_equal("1 2")
         step("An async generator's next() returns a promise of an iterator result")
         expect(js_log_after_event_loop(r"async function* g() { yield 1; } var it = g(); it.next().then(r => log(r.value + ':' + r.done)); it.next().then(r => log(r.done));")).to_equal("1:false true")
+
+    it "evaluates each subexpression once across a suspension":
+        # @req JSASYNC-AWAIT-008
+        step("calls and updates before an await in the same statement run once")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"function f(a, b) { return b; } (async () => { log(f(log('a'), await Promise.resolve('b'))); })();")).to_equal("a b")
+        expect(js_log_after_event_loop(r"function f(a, b, c, d) { return b + d; } (async () => { log(f(log('a'), await Promise.resolve('b'), log('c'), await Promise.resolve('d'))); })();")).to_equal("a c bd")
+        expect(js_log_after_event_loop(r"(async () => { var a = []; var i = 0; a[i++] = await Promise.resolve(7); log(i + ':' + a[0]); })();")).to_equal("1:7")
+        expect(js_log_after_event_loop(r"async function inner() { log('in'); return 1; } (async () => { log((await inner()) + (await inner())); })();")).to_equal("in in 2")
+        step("a value read before the await is not re-read after it")
+        expect(js_log_after_event_loop(r"var x = 1; (async () => { log(x + await new Promise(r => setTimeout(() => { x = 10; r(5); }, 0))); })();")).to_equal("6")
+        step("the same holds across yield")
+        expect(js_log_after_event_loop(r"function f(a, b) { return b; } function* g() { log(f(log('a'), yield 1)); } var it = g(); it.next(); it.next('b');")).to_equal("a b")
+        expect(js_log_after_event_loop(r"function* g() { var n = 0; log((n++, yield 1) + (n++, yield 2) + ':' + n); } var it = g(); it.next(); it.next('x'); it.next('y');")).to_equal("xy:2")

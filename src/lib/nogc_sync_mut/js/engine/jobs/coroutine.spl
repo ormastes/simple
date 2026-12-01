@@ -15,7 +15,7 @@
 #   - an await or yield that is its own statement or declaration;
 #   - an await or yield that is the first operand evaluated.
 # `for-in`, labels on `continue`, and `yield*` inside async generators are not
-# resumable (todo 529).
+# resumable (todo 610).
 
 use std.js.engine.js_error.{JsError, js_script_error, JsBrowserResult}
 use std.js.types.js_types.JsValue
@@ -153,16 +153,19 @@ impl JsInterpreter:
         self.co_suspend_kind = kind
         self._co_signal_err(CO_SIGNAL_SUSPEND, value)
 
-    # `await operand` (Unary "await").
+    # `await operand` (Unary "await"). The operand is evaluated first even on
+    # a resume: the leaf memo returns its finished value without running it
+    # again, and keeps entry indices and replay order aligned with the first
+    # pass. Then the next replay entry, if any, is this await's result.
     me eval_await(operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         if self.co_active < 0 or self.coroutines[self.co_active].kind == JS_CO_GENERATOR:
             return Err(js_script_error("SyntaxError: await is only valid in async functions and the top level bodies of modules"))
-        val k = self._co_take_replay()
-        if k >= 0:
-            return self._co_replayed(k)
         val v = self.eval_expression(operand, env)?
         if self.control_thrown:
             return Ok(JsValue.Undefined)
+        val k = self._co_take_replay()
+        if k >= 0:
+            return self._co_replayed(k)
         self._co_suspend(CO_SUSPEND_AWAIT, v)
 
     # `yield operand` (Unary "yield"). In an async generator the operand is
@@ -171,6 +174,9 @@ impl JsInterpreter:
         if self.co_active < 0 or self.coroutines[self.co_active].kind == JS_CO_ASYNC:
             return Err(js_script_error("SyntaxError: yield is only valid in generator functions"))
         val is_async_gen = self.coroutines[self.co_active].kind == JS_CO_ASYNC_GENERATOR
+        val v = self.eval_expression(operand, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
         val k = self._co_take_replay()
         if k >= 0 and not is_async_gen:
             return self._co_replayed(k)
@@ -180,9 +186,6 @@ impl JsInterpreter:
             if k2 >= 0:
                 return self._co_replayed(k2)
             return self._co_suspend(CO_SUSPEND_YIELD, awaited)
-        val v = self.eval_expression(operand, env)?
-        if self.control_thrown:
-            return Ok(JsValue.Undefined)
         if is_async_gen:
             return self._co_suspend(CO_SUSPEND_AWAIT, v)
         self._co_suspend(CO_SUSPEND_YIELD, v)
@@ -192,6 +195,9 @@ impl JsInterpreter:
     me eval_yield_star(operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         if self.co_active < 0 or self.coroutines[self.co_active].kind != JS_CO_GENERATOR:
             return Err(js_script_error("SyntaxError: yield* is only supported in generator functions"))
+        val source = self.eval_expression(operand, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
         var iter = JsValue.Undefined
         var send_kind = CO_RESUME_NORMAL
         var send = JsValue.Undefined
@@ -204,9 +210,6 @@ impl JsInterpreter:
                 send_kind = self.co_replay_kinds[k2]
                 send = self.co_replay[k2]
         else:
-            val source = self.eval_expression(operand, env)?
-            if self.control_thrown:
-                return Ok(JsValue.Undefined)
             iter = self._co_get_iterator(source, false)?
             if self.control_thrown:
                 return Ok(JsValue.Undefined)
@@ -246,6 +249,51 @@ impl JsInterpreter:
         f.aux = aux
         self.co_suspend_frames.push(f)
 
+    # ---- leaf memo --------------------------------------------------------
+    #
+    # Every expression evaluated at the leaf's call depth gets an entry index
+    # (pre-order). A finished one is recorded with its value, the number of
+    # entries its subtree used and the replay entries it consumed; a finished
+    # node's descendants are dropped, so the record is the frontier of
+    # finished subtrees in entry order. On resume the same walk reaches the
+    # same indices, and a recorded node returns its value without being
+    # evaluated: calls, updates and reads before the suspension run once.
+
+    me _co_memo_eval(expr: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        val k = self.co_memo_counter
+        self.co_memo_counter = k + 1
+        while self.co_memo_cursor < self.co_memo_index.len() and self.co_memo_index[self.co_memo_cursor] < k:
+            self.co_memo_cursor = self.co_memo_cursor + 1
+        if self.co_memo_cursor < self.co_memo_index.len() and self.co_memo_index[self.co_memo_cursor] == k:
+            val c = self.co_memo_cursor
+            self.co_memo_cursor = c + 1
+            val span = self.co_memo_span[c]
+            val consumed = self.co_memo_skip[c]
+            val v = self.co_memo_values[c]
+            self.co_memo_counter = k + span
+            self.co_replay_cursor = self.co_replay_cursor + consumed
+            self._co_memo_record(k, span, consumed, v)
+            return Ok(v)
+        val replay_before = self.co_replay_cursor
+        self.co_memo_reentry = true
+        val r = self.eval_expression(expr, env)
+        if self.co_memo_stack >= 0:
+            match r:
+                Ok(v): self._co_memo_record(k, self.co_memo_counter - k, self.co_replay_cursor - replay_before, v)
+                Err(_): pass_dn
+        r
+
+    me _co_memo_record(k: i64, span: i64, consumed: i64, v: JsValue):
+        while self.co_rec_index.len() > 0 and self.co_rec_index[self.co_rec_index.len() - 1] >= k:
+            self.co_rec_index.pop()
+            self.co_rec_span.pop()
+            self.co_rec_skip.pop()
+            self.co_rec_values.pop()
+        self.co_rec_index.push(k)
+        self.co_rec_span.push(span)
+        self.co_rec_skip.push(consumed)
+        self.co_rec_values.push(v)
+
     # ---- leaves -----------------------------------------------------------
 
     # Evaluate one expression that may suspend. On SIG_OK the value is in
@@ -255,13 +303,35 @@ impl JsInterpreter:
             val f = self._co_take_frame()
             self.co_replay = f.replay
             self.co_replay_kinds = f.replay_kinds
+            self.co_memo_index = f.memo_index
+            self.co_memo_span = f.memo_span
+            self.co_memo_skip = f.memo_skip
+            self.co_memo_values = f.memo_values
         else:
             self.co_replay = []
             self.co_replay_kinds = []
+            self.co_memo_index = []
+            self.co_memo_span = []
+            self.co_memo_skip = []
+            self.co_memo_values = []
         self.co_replay_cursor = 0
         self.co_replay_keep = -1
         self.co_signal = CO_SIGNAL_NONE
-        match self.eval_expression(expr, env):
+        self.co_memo_counter = 0
+        self.co_memo_cursor = 0
+        self.co_memo_reentry = false
+        self.co_rec_index = []
+        self.co_rec_span = []
+        self.co_rec_skip = []
+        self.co_rec_values = []
+        self.co_memo_stack = self.call_stack.len()
+        val result = self.eval_expression(expr, env)
+        self.co_memo_stack = -1
+        self.co_memo_index = []
+        self.co_memo_span = []
+        self.co_memo_skip = []
+        self.co_memo_values = []
+        match result:
             Ok(v):
                 self.co_leaf_value = v
                 return SIG_OK
@@ -286,6 +356,10 @@ impl JsInterpreter:
             var f = JsCoFrame.at(F_LEAF, 0, env)
             f.replay = replay
             f.replay_kinds = kinds
+            f.memo_index = self.co_rec_index
+            f.memo_span = self.co_rec_span
+            f.memo_skip = self.co_rec_skip
+            f.memo_values = self.co_rec_values
             self._co_push(f)
             return SIG_SUSPEND
         if signal == CO_SIGNAL_THROW:
@@ -958,6 +1032,20 @@ impl JsInterpreter:
         val saved_thrown_value = self.thrown_value
         val saved_stack_len = self.call_stack.len()
         val saved_nesting = self.js_nesting
+        # A coroutine started inside another's leaf must not disturb its memo.
+        val saved_co_memo_stack = self.co_memo_stack
+        val saved_co_memo_reentry = self.co_memo_reentry
+        val saved_co_memo_counter = self.co_memo_counter
+        val saved_co_memo_cursor = self.co_memo_cursor
+        val saved_co_memo_index = self.co_memo_index
+        val saved_co_memo_span = self.co_memo_span
+        val saved_co_memo_skip = self.co_memo_skip
+        val saved_co_memo_values = self.co_memo_values
+        val saved_co_rec_index = self.co_rec_index
+        val saved_co_rec_span = self.co_rec_span
+        val saved_co_rec_skip = self.co_rec_skip
+        val saved_co_rec_values = self.co_rec_values
+        self.co_memo_stack = -1
         self.co_active = co_id
         self.co_frames = frames
         self.co_frame_cursor = 0
@@ -993,6 +1081,18 @@ impl JsInterpreter:
         while self.call_stack.len() > saved_stack_len:
             self.call_stack.pop()
         self.js_nesting = saved_nesting
+        self.co_memo_stack = saved_co_memo_stack
+        self.co_memo_reentry = saved_co_memo_reentry
+        self.co_memo_counter = saved_co_memo_counter
+        self.co_memo_cursor = saved_co_memo_cursor
+        self.co_memo_index = saved_co_memo_index
+        self.co_memo_span = saved_co_memo_span
+        self.co_memo_skip = saved_co_memo_skip
+        self.co_memo_values = saved_co_memo_values
+        self.co_rec_index = saved_co_rec_index
+        self.co_rec_span = saved_co_rec_span
+        self.co_rec_skip = saved_co_rec_skip
+        self.co_rec_values = saved_co_rec_values
         var done_co = self.coroutines[co_id]
         done_co.frames = new_frames
         done_co.state = state

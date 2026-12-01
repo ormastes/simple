@@ -76,11 +76,21 @@ generators and Simple-language async page scripts.
   `ForOf(x, Unary("for-await", y))`. Outside a coroutine they are errors.
 - Suspension: the walker (`_co_list`/`_co_stmt`/...) pushes `JsCoFrame`s on
   the way out (unwound by a sentinel Err, `co_signal`), then on resume walks
-  the same statements, popping frames, and REPLAYS each await/yield leaf from
-  `replay`. Only await/yield results are replayed: other calls in the
-  suspended statement run again (todo 530). Add a statement kind to the
-  walker only with its own frame tag; anything unhandled falls back to
-  `exec_statement` and cannot suspend (for-in, labelled continue: todo 529).
+  the same statements, popping frames. Inside the suspended statement (a
+  leaf) every expression at the leaf's call depth gets a pre-order entry
+  index; `_co_memo_eval` records finished subtrees (value, entry span,
+  replay entries consumed) and the leaf frame keeps that frontier
+  (`memo_*`). A resume returns a recorded node's value without evaluating
+  it, so calls, updates and reads before the await/yield run exactly once.
+  `await`/`yield` therefore evaluate their operand FIRST, even on a resume
+  (it is a memo hit), and only then take the next `replay` entry: taking the
+  replay first misaligns indices (`1 + await p * 3` read the operand as `3`).
+  Hook: the first lines of `eval_expression` (`co_memo_stack` is -1 outside
+  a leaf; `_co_run` saves/restores all `co_memo_*`/`co_rec_*` fields so a
+  nested coroutine never disturbs its caller's leaf).
+- Add a statement kind to the walker only with its own frame tag; anything
+  unhandled falls back to `exec_statement` and cannot suspend (for-in,
+  labelled continue: todo 610).
 - An `await` is `PromiseResolve` + `then(resume_fn, throw_fn)` with no
   derived promise: one tick for a native promise.
 - Sync for-of over a non-array uses the iterator protocol
@@ -88,13 +98,13 @@ generators and Simple-language async page scripts.
   go through `spread_iterable_values`; `break` calls `return()`.
 - Loop caps (`CO_MAX_ITERATIONS`) count passes since the last suspension and
   throw a RangeError (`_co_loop_cap`), never a silent exit. The engine-wide
-  100000-step script budget still ends a script silently (todo 532) and is hit
-  first by a tight loop.
+  100000-step script budget is hit first by a tight loop; on this base it ends
+  the script silently, and #13312 turns it into a visible RangeError.
 - `var` in a for init binds in the function env; only a lexical init gets the
-  loop env. Neither executor gives `let` a per-iteration binding (todo 533).
+  loop env. Neither executor gives `let` a per-iteration binding (todo 611).
 - Parser: `await`/`typeof`/`void`/`return`/... before `-`/`+` make the sign
   unary (`_js_parser_binary_operator_is_unary`); a leading `+` is unary plus.
-  `switch` is never parsed (todo 531), so `_co_switch` is unreachable.
+  `switch` is not parsed here yet (#13317), so `_co_switch` is unreachable.
 
 ## Verification
 
