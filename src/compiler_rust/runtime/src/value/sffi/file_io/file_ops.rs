@@ -16,6 +16,7 @@ use crate::value::collections::{
 };
 use crate::value::{HeapHeader, RuntimeValue};
 use memmap2::MmapOptions;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
@@ -1376,7 +1377,7 @@ pub unsafe extern "C" fn rt_file_hash_sha256(path_ptr: *const u8, path_len: u64)
         Err(_) => return RuntimeValue::NIL,
     };
 
-    let mut hasher = Sha256::new();
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     // Compiler and runtime identities hash large native artifacts. Keep this
     // scratch bounded rather than retaining an entire executable in memory.
     let mut buffer = [0_u8; 64 * 1024];
@@ -1388,8 +1389,13 @@ pub unsafe extern "C" fn rt_file_hash_sha256(path_ptr: *const u8, path_len: u64)
             Err(_) => return RuntimeValue::NIL,
         }
     }
-    let digest = hasher.finalize();
-    let hex = format!("{:x}", digest);
+    let digest = hasher.finish();
+    const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0_u8; 64];
+    for (output, byte) in hex.chunks_exact_mut(2).zip(digest.as_ref().iter().copied()) {
+        output[0] = LOWER_HEX[(byte >> 4) as usize];
+        output[1] = LOWER_HEX[(byte & 15) as usize];
+    }
     rt_string_new(hex.as_ptr(), hex.len() as u64)
 }
 
