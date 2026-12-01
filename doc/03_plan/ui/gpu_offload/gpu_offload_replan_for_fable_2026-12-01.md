@@ -43,9 +43,15 @@ Vulkan wins 2.7-4x from 512x512 to 720p, ties at 1080p, loses 5.5x at 4K;
 above 1080p every lane is bound by the host-mirror copy of the readback
 (`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`), not the GPU.
 
+**Corrected 2026-12-01 (item 3 below):** the 2D and GUI permille figures in the
+paragraph above compared unequal work (software without the readback checksum
+in 2D; a one-shot software engine in GUI) and its budget-file line numbers are
+stale. With equal work: 2D 256x256 JIT vulkan 318, cuda_vulkan 228, cuda 1047
+permille; GUI form JIT vulkan 971, cuda 1391, cuda_vulkan 1441 permille.
+
 ## Proposed order (Fable to confirm)
 
-1. **JIT size sweep** — DONE 2D 2026-12-01 (metrics doc above); web page sweep still open.
+1. **JIT size sweep** — DONE 2D 2026-12-01 (metrics doc above); web page sweep DONE 2026-12-01 (`doc/10_metrics/ui/gpu_offload/web_jit_size_sweep_2026-12-01.md`).
    320x200, 1280x720, 1920x1080, 3840x2160; 2D scene + a web page; software
    vs vulkan / cuda / cuda_vulkan; steady median+p95, first frame, RSS,
    0 px. Phase split: record/submit, device time, readback, host copy. Find the
@@ -102,10 +108,54 @@ Basis: this doc and the 2D size sweep; no code read, nothing re-measured.
 2. **Seed redeploy via sanctioned bootstrap, nested-enum fix (old 8) batched in**
    (up) — until then plain `bin/simple test` runs no GPU spec; every ratchet is
    unenforced.
-3. **Web page sweep** (after 1) — before 1 it re-measures the same copy.
+3. **Web page sweep** — DONE 2026-12-01
+   (`doc/10_metrics/ui/gpu_offload/web_jit_size_sweep_2026-12-01.md`, seed
+   `966cc231b23a79b8`, JIT, 0 px and `device_readback` on every counted frame).
+   The crossover depends on the page: on a text-heavy page `vulkan` and
+   `cuda_vulkan` win from 1280x720 up (0.53-0.73x software) and tie at
+   320x200; on a sparse page `cuda_vulkan` wins from 1280x720 up (0.5-0.95x)
+   and plain `vulkan` never wins (0.95-1.2x). `cuda` loses or ties everywhere.
+   At 3840x2160 software is not steady state (+300-500 MB RSS per frame,
+   64-2160 ms frames), `vulkan` is steady but slow (100-104 ms on the sparse
+   page), and the text-heavy page is killed at 12 GB on `vulkan` /
+   `cuda_vulkan`
+   (`doc/08_tracking/bug/web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md`).
    (One pre-fix point, JIT 320x200, 24-row list page, 0 px all lanes:
-   software 3.9 ms, vulkan 1040, cuda 3169, cuda_vulkan 1315 permille.)
-4. **Cut small-page per-frame overhead** (keep, driven by 3).
+   software 3.9 ms, vulkan 1040, cuda 3169, cuda_vulkan 1315 permille. That
+   probe page was not kept; a 24-row list now gives vulkan 690-1210, cuda
+   2140-2210, cuda_vulkan 770-920 permille.)
+   **Ratchet harness corrected in the same change:** the 2D spec timed
+   software without the readback checksum and the GUI spec timed software on
+   a one-shot engine. With every lane doing the product's work, JIT 2D
+   256x256 is vulkan 318, cuda_vulkan 228, cuda 1047 permille (was 1470 / 1223
+   / 3084), and the JIT GUI form is vulkan 971, cuda 1391, cuda_vulkan 1441
+   permille (was 278 / 379 / 266). **The "GUI windows beat software 2.6-3.8x"
+   claim above was the one-shot software engine; against the retained CPU
+   engine the compositor uses since #13191 no GPU lane clearly wins on that
+   152x84 form.** Interpreter rows did not move.
+4. **Cut small-page per-frame overhead** — scoped by 3, not started. Measured
+   on the 320x200 page (phase split in the sweep doc), in this order:
+   1. Text command execution, host work on every lane
+      (`_engine2d_draw_ir_render_text_into_state` -> `select_font_identity` +
+      `draw_text_with_advances`): 3.1-5.3 ms of a 7-9 ms frame on software,
+      vulkan and cuda_vulkan; 21-24 ms on cuda. **The biggest small-page
+      cost.** The device does not reduce it until a page has tens of runs.
+   2. Vulkan font evidence pass on every readback
+      (`vulkan_font_promote_flushed_batch`: checksum + non-blank count over
+      the whole frame in Simple): 0.56 ms at 320x200, 8.0 ms at 1280x720
+      (38% of the sparse-page frame). It is the whole gap between `vulkan`
+      and `cuda_vulkan` (also 4K: 102 vs 27-30 ms). Cheapest in code, but
+      the two values feed the font evidence fields (`font_device_checksum`,
+      `font_readback_nonblank_pixels` and their `vector_` forms), which 10
+      files reference today (3 in `src/lib`, 1 in `src/app`, 6 specs); settle
+      what they must carry first.
+   3. Per-command executor overhead: 22-37 us per non-text command on every
+      lane (1.7 ms per 45 commands).
+   4. Software readback checksum in Simple: 1.2 ms at 320x200, 28 ms at
+      1280x720 on a filled page. Cutting it makes software faster, so it
+      moves every ratio up.
+   GPU submit + fence + download are 0.5-1.0 ms (about 10%): not the target.
+   Each fix: red perf spec first, 0 px kept, before/after with binary identity.
 5. **Add: on-device present path that skips readback** — readback is the whole
    frame cost from 1080p up.
    (Design + verdict 2026-12-01, `ondevice_present_path_2026-12-01.md`: the
