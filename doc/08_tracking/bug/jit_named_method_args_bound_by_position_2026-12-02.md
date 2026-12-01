@@ -109,7 +109,21 @@ here.
 
 - Red: `test/01_unit/compiler/driver/jit_named_method_args_spec.spl` on the
   baseline seed gave `passed=1 failed=3`.
-- Green: see the PR body for the staged seed sha and the before/after spec sweep.
+- Green: staged seed `/home/yoon/.cache/seed-stage-namedargs/simple`, sha256 `c370f72ac3d2a6e3`
+  (`.seed-rev` 08e2bbd2f6e, `vulkan,cuda`) gave `passed=4 failed=0`. The fixture runs on
+  `engine=cranelift-jit demoted=no`, and every line matches the interpreter.
+- Sweep: 205 specs (74 `jit_*_spec.spl` plus 131 specs that use named method args),
+  run before (`eca223acbab18f43`) and after.
+  - `bin/simple test` lane (mostly interpreted): 160 to 161 OK, with identical demotion counts.
+    The one change is `jit_factory_object_release_spec` (12/3 to 15/0). That comes from the
+    todo 611 seed commits between the baseline rev and this base, not from this fix.
+  - `SIMPLE_JIT_SPEC_ENTRY=1` cranelift-jit lane: same as above, and also
+    `test/01_unit/compiler/mir/loop_resource_account_v1_spec.spl`. It aborted on the baseline
+    (`called unwrap on Err`, rc=134) because `account.reserve(5, blocks: 1, edges: 2, output_bytes: 2)`
+    skipped defaulted slots and was bound by position. It now gets 3/7. The remaining 4
+    failures are `expect(account.snapshot()).to_equal(observed)` comparing struct POINTERS
+    on the JIT; the interpreter passes 7/7. That is a separate JIT struct-equality gap,
+    not filed here. No other spec changed verdict or demotion count.
 - Rust: `hir/lower/tests/control_flow_tests.rs`
   (`named_method_args_*`, `positional_before_named_fills_slot_the_name_left_free`).
   `imported_default_metadata_tests::named_call_errors_instead_of_nil_padding` now
