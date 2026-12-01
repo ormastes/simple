@@ -648,6 +648,12 @@ later edge of that list (exits lexically before the store still release it).
 - A parameter stored to a field is copied too, but nothing confirms that copy
   for the caller, so the callee is still not a borrower.
 
+**Not checked for a result local.** S1 rule 6 (every mention lies in the
+declaring list after the `Let`) is applied to the caller's local, not to the
+callee's result local. A mention outside that list does not compile on this
+seed (section 5, rule 6), and the result local is never released in the
+callee, so the rule has nothing to protect there today.
+
 **Not in this slice.**
 
 - The REPLACED field value. `self.f = x` through a parameter receiver (every
@@ -681,14 +687,15 @@ release. GUI is 3.2 frame-sized arrays per frame, web 4K 1.26.
 `8ef66ef9979587d6`; the deployed seed `966cc231b23a79b8` gives the same red
 rows as the base.
 
-- `jit_block_array_release_s3_spec.spl`: 15 of 29 failed on the deployed
-  seed, 29 pass. Nine positives for fresh results (one is 20 calls of a
-  1,000,000-element `[u32]`: +137,992 KB before, 0 KB after), eleven
+- `jit_block_array_release_s3_spec.spl`: 16 of 31 failed on the deployed
+  seed, 31 pass. Ten positives for fresh results (one is 20 calls of a
+  1,000,000-element `[u32]`: +137,992 and +142,768 KB before in two runs,
+  0 KB after), eleven
   negatives (callee returns a parameter, a global, a field, a pushed local,
   an aliased local, a global on one path, a non-fresh call, a captured local;
-  function value; caller returns or pushes the result), nine field-store rows
-  (hand-over, copy and release, early return, branch, two stores, stored then
-  returned, store in a loop).
+  function value; caller returns or pushes the result), ten field-store rows
+  (hand-over, the move pass's own hand-over, copy and release, early return,
+  branch, two stores, stored then returned, store in a loop).
 - Field-store rows: 2 arrays per store before, 1 after (the replaced value).
 - Bug repro of `web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md`: the two
   bare rows go from +5,454 / +8,192 KB per call to 0 (noise); the two struct

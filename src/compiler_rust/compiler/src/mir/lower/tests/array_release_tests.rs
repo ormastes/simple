@@ -836,6 +836,23 @@ fn s3_move_pass_hand_over_is_never_released() {
     assert!(frees_in(&mir, "f") <= 1);
 }
 
+/// Same invariant through a parameter receiver, where no replaced-buffer
+/// free exists: a `var` with index mentions only is dead after the store, so
+/// the move pass hands it over. A release of it would free the field's buffer.
+#[test]
+fn s3_move_pass_hand_over_through_self_emits_no_copy_and_no_free() {
+    store_shape("        var o = [n, 1]\n        o[0] = 5\n        self.xs = o\n        n\n", 0, 0);
+}
+
+#[test]
+fn s3_releases_result_when_one_path_returns_an_empty_literal() {
+    let source = format!(
+        "fn mk_empty_or(n: i64) -> [i64]:\n    if n > 0:\n        return []\n    [n, 1]\n\n{}",
+        loop_fn("", "        val a = mk_empty_or(i)\n        acc = acc + a.len()\n")
+    );
+    assert_eq!(frees_in(&lower(&source, true), "f"), 1);
+}
+
 #[test]
 fn s3_field_store_is_unchanged_off_the_jit_lane() {
     let mir = store_fn("i64", "        val a = [n, 1, 2]\n        self.xs = a\n        n\n", false);

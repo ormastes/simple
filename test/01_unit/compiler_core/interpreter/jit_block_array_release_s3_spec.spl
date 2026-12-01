@@ -53,6 +53,12 @@ class Back:
         self.host_buf = px
         k
 
+    me store_var_index_only(n: i64) -> i64:
+        var px = [7u32; n]
+        px[0] = 9u32
+        self.host_buf = px
+        n
+
     me store_fresh_call(n: i64) -> i64:
         val px = make_bare(n)
         self.host_buf = px
@@ -138,6 +144,11 @@ fn make_either(n: i64) -> [i64]:
     if n % 2 == 0:
         return [n, 2, 2]
     [n, 3, 3]
+
+fn make_empty_or(n: i64) -> [i64]:
+    if n % 2 == 0:
+        return []
+    [n, 1]
 
 fn make_rec(n: i64) -> [i64]:
     if n <= 0:
@@ -242,6 +253,15 @@ fn p_fresh_either() -> i64:
     while i < 1000:
         val a = make_either(i)
         acc = acc + a[1]
+        i = i + 1
+    acc
+
+fn p_fresh_empty_or() -> i64:
+    var i = 0
+    var acc = 0
+    while i < 1000:
+        val a = make_empty_or(i)
+        acc = acc + a.len()
         i = i + 1
     acc
 
@@ -437,6 +457,14 @@ describe "seed JIT releases a local bound to a fresh call result":
         expect(live_arrays() - before <= 2).to_equal(true)
         expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
 
+    it "callee returns an empty literal on one path":
+        step("Verify: `return []` is a fresh array like any other literal")
+        val before = live_arrays()
+        val frees = rt_heap_free_count()
+        expect(p_fresh_empty_or()).to_equal(1000)
+        expect(live_arrays() - before <= 2).to_equal(true)
+        expect(rt_heap_free_count() - frees >= 1000).to_equal(true)
+
     it "recursive callee":
         step("Verify: recursion bottoms out in a literal")
         val before = live_arrays()
@@ -551,6 +579,21 @@ describe "seed JIT field store of an array local":
         expect(live_arrays() - before <= 1002).to_equal(true)
         expect(b.host_buf[1] as i64).to_equal(9)
         expect(b.host_buf[0] as i64).to_equal(7)
+
+    it "var with index stores only, dead after the store":
+        step("Verify: the move pass hands the buffer over and nothing releases it")
+        var b = Back(host_buf: [], other_buf: [], w: 1)
+        val before = live_arrays()
+        var i = 0
+        var acc = 0
+        while i < 1000:
+            acc = acc + b.store_var_index_only(4)
+            i = i + 1
+        expect(acc).to_equal(4000)
+        expect(live_arrays() - before <= 1002).to_equal(true)
+        expect(b.host_buf.len()).to_equal(4)
+        expect(b.host_buf[0] as i64).to_equal(9)
+        expect(b.host_buf[1] as i64).to_equal(7)
 
     it "last mention of a fresh call result":
         step("Verify: a call result is handed to the field")
