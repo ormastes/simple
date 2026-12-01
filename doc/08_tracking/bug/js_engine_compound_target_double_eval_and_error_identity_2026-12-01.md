@@ -90,3 +90,9 @@ have no `prototype`. Constructors reached through `super()` get their own
 super binding (bound in `_invoke_function_with_this`), and a parent with no own
 constructor forwards `super(args)` to its parent, so three-level chains reach
 the grandparent.
+
+Round 3: `new` links an instance through a hidden `__proto__` slot, so
+`Object.keys`, `for-in`, `Object.values/entries` and `JSON.stringify` no
+longer list it, for plain-function and class instances alike. The
+constructor-to-prototype lookup is now an array indexed by function id
+(`class_proto_by_fn`), not a scan over all classes.
