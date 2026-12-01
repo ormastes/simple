@@ -10,6 +10,7 @@ use compiler.backend.backend_helpers.{
     compile_module_with_backend_scoped_v1,
     get_effective_backend_name
 }
+use compiler.backend.mir_target_context_provider.{backend_requested_aot_target_triple}
 use compiler.backend.linker.linker_wrapper.{
     link_to_smf,
     link_to_self_contained,
@@ -199,21 +200,28 @@ impl CompilerDriver:
         val ctx: CompileContext = self.ctx
         val backend_name = ctx.options.backend
         val opt_level = compileoptions_effective_mir_opt_level(ctx.options)
+        val target = Target.host()
+        # Reuse the host identity written into SMF launch metadata. The
+        # cross-built Cranelift provider can resolve its empty triple to x86-64
+        # even when the driver is building an RV64 SMF.
+        val retained_target: text? = if target.os == "linux" and target.arch == "riscv64":
+            val requested = backend_requested_aot_target_triple(target.arch)
+            if requested == "": "riscv64gc-unknown-linux-gnu" else: requested
+        else:
+            None
         for name in names:
             if not ctx.mir_modules.contains_key(name):
                 continue
             smf_log_trace(ctx.logger, "compiling module for SMF: {name}")
             val module = ctx.mir_modules[name]
-            # Same arguments as the unscoped chain (target_cpu "", no storage
-            # bindings, nil retained options) so the object bytes are unchanged;
-            # the per-module transient scope reclaims the codegen scratch, which
-            # a MIR-shard worker otherwise holds until exit (+3.28 GiB on a
-            # 401K-instruction claim).
+            # The per-module transient scope reclaims the codegen scratch,
+            # which a MIR-shard worker otherwise holds until exit (+3.28 GiB on
+            # a 401K-instruction claim).
             val compiled = compile_module_with_backend_scoped_v1(
                 backend_name,
                 module,
                 ctx.options.release,
-                opt_level, "", [], None, None, None, None, []
+                opt_level, "", [], None, None, retained_target, None, []
             )
             match compiled:
                 case Err(err):
