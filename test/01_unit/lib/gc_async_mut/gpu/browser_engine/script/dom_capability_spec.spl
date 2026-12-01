@@ -187,3 +187,38 @@ describe "SimpleScript VM: no mutation path bypasses the DOM capability":
         val inp = be_dom_find_by_id(vm.dom, "inp").unwrap()
         expect(be_dom_get_attr(inp, "value")).to_equal("w")
         expect(be_dom_has_attr(inp, "disabled")).to_equal(true)
+
+    it "stops every document-level read without read authority":
+        for line in ["print(document.querySelector(\"[title=t]\") != nil)", "print(document.querySelector(\"[title=nope]\") != nil)", "print(document.querySelectorAll(\"div\").len())", "print(document.getElementById(\"box\") != nil)", "print(document.body != nil)", "print(document.title)"]:
+            var vm = _dc_form_vm()
+            vm.dom_ctx.caps = DomCapabilitySet.none()
+            val ok = vm.execute(line + "\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_equal("SimpleScript: dom-capability-denied: DOM read")
+            expect(vm.logs).to_equal([])
+
+fn _dc_select_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><select id='sel'><option value='a' selected>A</option><option value='b'>B</option></select></body></html>"), true)
+    vm
+
+describe "SimpleScript VM: select option state goes through the DOM capability":
+    it "records the option selected changes of selectedIndex and value":
+        for line in ["sel.selectedIndex = 1", "sel.value = \"b\""]:
+            var vm = _dc_select_vm()
+            val ok = vm.execute("val sel = document.getElementById(\"sel\")\n" + line + "\nprint(sel.selectedIndex)\n")
+            expect(ok).to_equal(true)
+            expect(vm.logs).to_equal(["1"])
+            var rows: [text] = []
+            for m in vm.dom_ctx.mutations:
+                rows.push("{m.op_id}:{m.name}")
+            expect(rows).to_equal(["{DOM_OP_REMOVE_ATTRIBUTE}:selected", "{DOM_OP_SET_ATTRIBUTE}:selected", "{DOM_OP_SET_ATTRIBUTE}:value"])
+
+    it "leaves option state alone when selecting the already selected option":
+        var vm = _dc_select_vm()
+        val ok = vm.execute("val sel = document.getElementById(\"sel\")\nsel.selectedIndex = 0\nsel.value = \"a\"\n")
+        expect(ok).to_equal(true)
+        var names: [text] = []
+        for m in vm.dom_ctx.mutations:
+            names.push(m.name)
+        expect(names).to_equal(["value"])
