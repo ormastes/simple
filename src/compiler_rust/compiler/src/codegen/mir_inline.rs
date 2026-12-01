@@ -195,6 +195,23 @@ fn inline_call(
         block_map.insert(block.id, caller.new_block());
     }
 
+    // Blocks the callee can actually reach. MIR lowering leaves an unreachable
+    // block after an explicit `return`, and its implicit return carries a
+    // stale value of any type; letting it define `call_dest` re-typed a float
+    // result as that value (a compared `g() != 1.0` then read integer bits).
+    let mut reachable = std::collections::HashSet::from([callee.entry_block]);
+    let mut pending = vec![callee.entry_block];
+    while let Some(id) = pending.pop() {
+        let Some(block) = callee.blocks.iter().find(|block| block.id == id) else {
+            continue;
+        };
+        for successor in block.terminator.successors() {
+            if reachable.insert(successor) {
+                pending.push(successor);
+            }
+        }
+    }
+
     let mut vreg_map = HashMap::new();
     for block in &callee.blocks {
         let new_block = block_map[&block.id];
@@ -228,7 +245,7 @@ fn inline_call(
             &block.terminator,
             &mut vreg_map,
             &block_map,
-            call_dest,
+            call_dest.filter(|_| reachable.contains(&block.id)),
             continuation,
         );
         let target = caller.block_mut(new_block).unwrap();
@@ -673,5 +690,45 @@ mod tests {
                 .iter()
                 .any(|inst| matches!(inst, MirInst::Call { target, .. } if target.name() == "looping"))
         }));
+    }
+    #[test]
+    fn unreachable_callee_return_does_not_write_the_call_result() {
+        // `return 1.0` followed by the lowering's unreachable trailing block,
+        // whose implicit return carries a stale non-float value. Only the
+        // reachable return may define the caller's result.
+        let mut callee = MirFunction::new("early".to_string(), TypeId::F64, Visibility::Private);
+        let stale = callee.new_vreg();
+        let value = callee.new_vreg();
+        callee.blocks[0].instructions.push(MirInst::ConstInt { dest: stale, value: 7 });
+        callee.blocks[0]
+            .instructions
+            .push(MirInst::ConstFloat { dest: value, value: 1.0 });
+        callee.blocks[0].terminator = Terminator::Return(Some(value));
+        let dead = callee.new_block();
+        callee.block_mut(dead).unwrap().terminator = Terminator::Return(Some(stale));
+
+        let mut caller = MirFunction::new("caller".to_string(), TypeId::F64, Visibility::Private);
+        let result = caller.new_vreg();
+        caller.blocks[0].instructions.push(MirInst::Call {
+            dest: Some(result),
+            target: CallTarget::from_name("early"),
+            args: vec![],
+        });
+        caller.blocks[0].terminator = Terminator::Return(Some(result));
+
+        let mut module = MirModule::new();
+        module.functions.push(callee);
+        module.functions.push(caller);
+
+        let functions = inline_small_pure_functions(&module, module.functions.clone());
+        let caller = functions.iter().find(|f| f.name == "caller").unwrap();
+        assert!(!call_target_remains(caller, "early"));
+        let result_writes = caller
+            .blocks
+            .iter()
+            .flat_map(|block| block.instructions.iter())
+            .filter(|inst| matches!(inst, MirInst::Copy { dest, .. } if *dest == result))
+            .count();
+        assert_eq!(result_writes, 1);
     }
 }

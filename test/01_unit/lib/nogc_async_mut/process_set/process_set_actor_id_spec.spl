@@ -1,0 +1,48 @@
+# @req REQ-SSPEC-UNIT
+# One actor id counter (async unify R4 review): a ProcessManager Actor-mode
+# cast must not reuse the id of an actor the caller already spawned. Kept in
+# its own file so the counter state is fresh: the first actor here is id 1.
+use std.spec.*
+use std.spec.step
+use std.nogc_async_mut.process_set.types.{ProcessMode, default_process_config}
+use std.nogc_async_mut.process_set.manager.{ProcessManager}
+use std.nogc_async_mut.actor.actor.{HandlerTable}
+use std.nogc_async_mut.actor.spawn.{spawn_on}
+use std.nogc_async_mut.actor.scheduler.{get_scheduler}
+use std.log.{log_context_snapshot}
+
+class IdRecorder:
+    ran: i64
+    actor_id: i64
+
+    me record(args: [text]) -> text:
+        self.ran = self.ran + 1
+        self.actor_id = log_context_snapshot().actor_id
+        "ok"
+
+fn idle_handler(args: [text]) -> text:
+    "idle"
+
+describe "ProcessManager Actor mode actor ids":
+    it "gives a top-level cast its own actor while a caller actor is alive":
+        step("Spawn a caller actor first, then cast through the manager")
+        var scheduler = get_scheduler()
+        var caller_handlers = HandlerTable.new()
+        caller_handlers.register("idle", idle_handler)
+        val caller = spawn_on(scheduler, caller_handlers)
+        var config = default_process_config()
+        config.mode = ProcessMode.Actor
+        match ProcessManager.from_config(config):
+            case Ok(created):
+                var manager = created
+                var handlers = HandlerTable.new()
+                var recorder = IdRecorder(ran: 0, actor_id: 0)
+                handlers.register("record", \args: recorder.record(args))
+                manager.register_handler("svc", handlers)
+                expect(manager.cast("svc", "record", "payload").is_ok()).to_be(true)
+                expect(recorder.ran).to_equal(1)
+                expect(recorder.actor_id == caller.actor_id).to_be(false)
+                expect(scheduler.get_actor(caller.actor_id).is_some()).to_be(true)
+                caller.stop()
+            case Err(_):
+                expect("ProcessManager").to_equal("created")

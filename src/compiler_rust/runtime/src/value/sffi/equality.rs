@@ -170,6 +170,14 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                             RuntimeValue::from_int(*((*ap).data as *const u8).add(index) as i64),
                             depth + 1,
                         )
+                    } else if (*ap).is_f64_packed() {
+                        // Same hash as the boxed float element (by value,
+                        // -0.0 folded into 0.0); no box is allocated.
+                        let mut d = (*ap).f64_at(index);
+                        if d == 0.0 {
+                            d = 0.0;
+                        }
+                        fnv1a_bits(d.to_bits())
                     } else if (*ap).is_u64_packed() {
                         let word = *((*ap).data as *const u64).add(index);
                         let signed = word as i64;
@@ -386,6 +394,19 @@ unsafe fn array_eq(left: *const RuntimeArray, right: *const RuntimeArray, visite
     equal
 }
 
+/// Element `index` as a double when it is a float: the raw double of a packed
+/// `[f64]` array, or a float slot of a tagged array. None for an integer
+/// (BYTES / word-packed) array or a non-float slot.
+unsafe fn array_f64_element(array: *const RuntimeArray, index: usize) -> Option<f64> {
+    if (*array).is_f64_packed() {
+        return Some((*array).f64_at(index));
+    }
+    if (*array).is_byte_packed() || (*array).is_u64_packed() {
+        return None;
+    }
+    crate::value::collections::f64_store_value(*(*array).data.add(index))
+}
+
 unsafe fn array_eq_contents(
     left: *const RuntimeArray,
     right: *const RuntimeArray,
@@ -394,6 +415,17 @@ unsafe fn array_eq_contents(
     let len = (*left).len as usize;
     if len > 0 && ((*left).data.is_null() || (*right).data.is_null()) {
         return false;
+    }
+    if (*left).is_f64_packed() || (*right).is_f64_packed() {
+        // A packed `[f64]` element equals only a float of the same value (the
+        // rule two boxed floats follow), so an integer array is never equal.
+        for index in 0..len {
+            match (array_f64_element(left, index), array_f64_element(right, index)) {
+                (Some(a), Some(b)) if a == b => {}
+                _ => return false,
+            }
+        }
+        return true;
     }
     let left_bytes = (*left).is_byte_packed();
     let right_bytes = (*right).is_byte_packed();

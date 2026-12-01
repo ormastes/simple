@@ -109,6 +109,19 @@ and must not import the hosted capsule. Enforced by
 `scripts/check/check-sosix-capsule-boundaries.shs`. Feature wiki:
 `doc/00_llm_process/feature_expert/sosix_runtime_unification/skill.md`.
 
+Actors: one runtime, `std.nogc_async_mut.actor` (`HandlerTable`, `spawn`/`spawn_on`,
+`get_scheduler`); `actors/` was retired (async unify R4). Dispatch stamps
+`std.log`'s context with the actor id per handler call. Library code calls
+`spawn_on(get_scheduler(), ...)`: a bare imported `spawn(...)` can bind to the
+language builtin (`imported_spawn_binds_language_builtin_in_run_2026-12-01`).
+Trap: importing through the `std.nogc_async_mut.actor` facade gave
+`process_set/manager.spl` a second `_next_actor_id`, so its cast actors
+reused live ids (`actor_facade_bare_export_loads_second_module_copy_2026-12-01`).
+Library code imports `actor.actor` / `actor.spawn` / `actor.scheduler`
+directly. Actor-mode `cast` drives the global scheduler on the caller stack
+and fails closed if its message is still queued when the
+scheduler stops making progress.
+
 ## Lockless by default (added 2026-11-04)
 
 Concurrency is lockless by default. Use immutable or content-addressed values,
@@ -192,3 +205,13 @@ cannot pin it (`worker_thread_panic_escapes_spec_catch_panic_2026-12-01`).
 The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
 (`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
 Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.
+
+`async_core` is the import point for `Poll` / `CancellationToken` and their
+helpers (async unify R5a): `use std.<tier>_async_mut.async_core.{Poll,
+poll_unwrap, poll_is_ready, CancellationToken, cancellation_token_new,
+cancellation_registry_capacity, cancellation_registry_live_count}`. It
+re-exports the legacy `async/` module, so there is one cancellation registry
+(`async_core_reexport_spec`). Trap: a spec importing a name a module does NOT
+export still passes (test private exemption; only a `[use-warning]` line in
+the log), while `bin/simple run` fails with "private fn ... is not visible" —
+prove a new re-export with a `run` probe, not only a spec.

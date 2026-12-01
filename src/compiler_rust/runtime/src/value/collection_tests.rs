@@ -4254,3 +4254,707 @@ fn test_array_sorted_survives_orders_that_are_not_total() {
         assert_eq!(rt_array_len(output), 64);
     }
 }
+
+// Packed `[f64]` lane (`gc_flags::F64_PACKED`): raw doubles in `data`. Twin of
+// the C lane's packed f64 selfcheck; plan
+// doc/03_plan/compiler/native_codegen/unboxed_f64_array_storage.md § 6-7.
+mod packed_f64_tests {
+    use super::super::*;
+    use crate::value::objects::{rt_closure_new, rt_enum_payload, rt_is_none};
+    use crate::value::sffi::equality::{rt_value_eq, value_hash};
+    use crate::value::sffi::rt_value_to_string;
+    use crate::value::{rt_dict_get, rt_dict_new, rt_dict_set};
+
+    const NAN_PAYLOAD: u64 = 0x7ff8_0000_dead_beef;
+
+    fn edge_values() -> Vec<f64> {
+        vec![
+            1.5,
+            -0.0,
+            0.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::from_bits(1), // smallest subnormal
+            f64::from_bits(NAN_PAYLOAD),
+            -2.25,
+            1.5,
+            0.1,
+        ]
+    }
+
+    fn packed(values: &[f64]) -> RuntimeValue {
+        let array = rt_array_new_with_cap_f64(values.len() as i64);
+        for v in values {
+            assert!(rt_typed_f64_push(array, *v));
+        }
+        array
+    }
+
+    fn boxed(values: &[f64]) -> RuntimeValue {
+        let array = rt_array_new(values.len() as u64);
+        for v in values {
+            assert!(rt_array_push(array, RuntimeValue::from_float(*v)));
+        }
+        array
+    }
+
+    fn flags(array: RuntimeValue) -> u8 {
+        let ptr = get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array).expect("array");
+        unsafe { (*ptr).header.gc_flags }
+    }
+
+    fn assert_packed_f64(array: RuntimeValue) {
+        let packed_bits = gc_flags::BYTE_PACKED
+            | gc_flags::U64_PACKED
+            | gc_flags::LAZY_WORDS
+            | gc_flags::NO_REPACK
+            | gc_flags::F64_PACKED;
+        assert_eq!(
+            flags(array) & packed_bits,
+            gc_flags::U64_PACKED | gc_flags::F64_PACKED,
+            "a packed [f64] array keeps exactly U64_PACKED | F64_PACKED"
+        );
+    }
+
+    fn text(v: RuntimeValue) -> String {
+        let len = rt_string_len(v) as usize;
+        let data = rt_string_data(v);
+        if len == 0 || data.is_null() {
+            return String::new();
+        }
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, len) }).into_owned()
+    }
+
+    /// Bit-exact structural rendering, so NaN payloads and -0.0 are compared
+    /// too. A word-packed array of doubles that lost its f64 flag would render
+    /// integers here and fail the comparison with the boxed result.
+    fn render(v: RuntimeValue) -> String {
+        if v.is_nil() {
+            return "nil".into();
+        }
+        if v.is_bool() {
+            return format!("b:{}", v.as_bool());
+        }
+        if v.is_int() {
+            return format!("i:{}", v.as_int());
+        }
+        if v.is_float() {
+            return format!("f:{:016x}", v.as_float().to_bits());
+        }
+        match v.heap_type() {
+            Some(HeapObjectType::Array) => {
+                let items: Vec<String> = (0..rt_array_len(v)).map(|i| render(rt_array_get(v, i))).collect();
+                format!("[{}]", items.join(","))
+            }
+            Some(HeapObjectType::Tuple) => {
+                let items: Vec<String> = (0..rt_tuple_len(v)).map(|i| render(rt_tuple_get(v, i as u64))).collect();
+                format!("({})", items.join(","))
+            }
+            Some(HeapObjectType::String) => format!("s:{}", text(v)),
+            Some(HeapObjectType::Enum) => {
+                if rt_is_none(v) {
+                    "none".into()
+                } else {
+                    format!("some({})", render(rt_enum_payload(v)))
+                }
+            }
+            other => format!("?{other:?}"),
+        }
+    }
+
+    fn f(v: f64) -> RuntimeValue {
+        RuntimeValue::from_float(v)
+    }
+
+    #[test]
+    fn new_array_is_empty_and_carries_the_composite_flag() {
+        for cap in [-3, 0, 1, 16] {
+            let array = rt_array_new_with_cap_f64(cap);
+            assert_eq!(rt_array_len(array), 0);
+            assert_packed_f64(array);
+        }
+    }
+
+    #[test]
+    fn typed_round_trip_is_bit_exact() {
+        let values = edge_values();
+        let array = packed(&values);
+        assert_packed_f64(array);
+        assert_eq!(rt_array_len(array), values.len() as i64);
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(rt_typed_f64_at(array, i as i64).to_bits(), v.to_bits(), "typed read {i}");
+            // negative index counts from the end
+            let neg = i as i64 - values.len() as i64;
+            assert_eq!(rt_typed_f64_at(array, neg).to_bits(), v.to_bits(), "typed read {neg}");
+        }
+        // typed set, forwards and through a negative index
+        for (i, v) in values.iter().rev().enumerate() {
+            assert!(rt_typed_f64_set(array, i as i64, *v));
+        }
+        for (i, v) in values.iter().rev().enumerate() {
+            assert_eq!(rt_typed_f64_at(array, i as i64).to_bits(), v.to_bits());
+        }
+        assert!(rt_typed_f64_set(array, -1, f64::from_bits(NAN_PAYLOAD)));
+        assert_eq!(rt_typed_f64_at(array, values.len() as i64 - 1).to_bits(), NAN_PAYLOAD);
+        // out of bounds: read 0.0, write refused, nothing changes
+        let before = render(array);
+        assert_eq!(rt_typed_f64_at(array, values.len() as i64).to_bits(), 0.0f64.to_bits());
+        assert_eq!(rt_typed_f64_at(array, -(values.len() as i64) - 1).to_bits(), 0.0f64.to_bits());
+        assert!(!rt_typed_f64_set(array, values.len() as i64, 9.0));
+        assert!(!rt_typed_f64_set(array, -(values.len() as i64) - 1, 9.0));
+        assert_eq!(render(array), before);
+        assert_packed_f64(array);
+    }
+
+    #[test]
+    fn generic_read_boxes_bit_exact_and_generic_float_write_unboxes() {
+        let values = edge_values();
+        let array = packed(&values);
+        let n = values.len() as i64;
+        for (i, v) in values.iter().enumerate() {
+            let i = i as i64;
+            for got in [
+                rt_array_get(array, i),
+                rt_index_get(array, RuntimeValue::from_int(i)),
+                rt_enum_payload(rt_array_at(array, i)),
+                rt_enum_payload(rt_get(array, RuntimeValue::from_int(i))),
+                rt_enum_payload(rt_at(array, i)),
+            ] {
+                assert!(got.is_float(), "generic read {i} must be a boxed float");
+                assert_eq!(got.as_float().to_bits(), v.to_bits(), "generic read {i}");
+            }
+        }
+        assert!(rt_array_get(array, n).is_nil());
+        assert!(rt_is_none(rt_array_at(array, n)));
+        assert_eq!(rt_array_first(array).as_float().to_bits(), values[0].to_bits());
+        assert_eq!(rt_array_last(array).as_float().to_bits(), values[values.len() - 1].to_bits());
+
+        // Generic float writes: heap-boxed float through every generic writer.
+        let w = packed(&[0.0, 0.0, 0.0]);
+        assert!(rt_array_set(w, 0, f(f64::from_bits(NAN_PAYLOAD))));
+        assert!(rt_index_set(w, RuntimeValue::from_int(1), f(-0.0)));
+        assert!(rt_collection_set(w, RuntimeValue::from_int(2), f(f64::from_bits(1))).as_bool());
+        assert!(rt_array_push(w, f(f64::NEG_INFINITY)));
+        rt_push(w, f(2.5));
+        assert!(rt_array_reserve(w, 8));
+        assert!(rt_array_push_no_grow(w, f(3.5)));
+        assert!(rt_array_insert(w, 1, f(7.25)));
+        assert_packed_f64(w);
+        let want = [f64::from_bits(NAN_PAYLOAD), 7.25, -0.0, f64::from_bits(1), f64::NEG_INFINITY, 2.5, 3.5];
+        assert_eq!(rt_array_len(w), want.len() as i64);
+        for (i, v) in want.iter().enumerate() {
+            assert_eq!(rt_typed_f64_at(w, i as i64).to_bits(), v.to_bits(), "slot {i}");
+        }
+        // out-of-range generic set of a float: refused, unchanged
+        assert!(!rt_array_set(w, 99, f(1.0)));
+        assert_eq!(render(w), render(boxed(&want)));
+    }
+
+    #[test]
+    fn aliasing_and_copies() {
+        let a = packed(&[1.0, 2.0, 3.0]);
+        let b = a; // same handle
+        let copy = rt_array_copy(a);
+        let x = rt_array_get(a, 0); // an `any` taken before the store
+        assert!(rt_typed_f64_set(a, 0, 9.5));
+        assert_eq!(rt_typed_f64_at(b, 0), 9.5, "an alias sees the store");
+        assert_eq!(rt_typed_f64_at(copy, 0), 1.0, "a copy does not");
+        assert_eq!(x.as_float(), 1.0, "a value read earlier is not a view into the array");
+        assert_packed_f64(copy);
+        assert!(rt_typed_f64_push(copy, 4.0));
+        assert_eq!(rt_array_len(a), 3);
+    }
+
+    #[test]
+    fn boxed_and_foreign_values_reach_the_typed_accessors() {
+        let values = edge_values();
+        let b = boxed(&values);
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(rt_typed_f64_at(b, i as i64).to_bits(), v.to_bits());
+        }
+        assert_eq!(rt_typed_f64_at(b, -1).to_bits(), values[values.len() - 1].to_bits());
+        assert!(rt_typed_f64_set(b, 0, f64::from_bits(NAN_PAYLOAD)));
+        assert!(rt_typed_f64_set(b, -1, -0.0));
+        assert!(!rt_typed_f64_set(b, values.len() as i64, 1.0));
+        assert!(rt_typed_f64_push(b, 6.5));
+        assert_eq!(flags(b) & (gc_flags::U64_PACKED | gc_flags::F64_PACKED), 0, "a boxed array stays boxed");
+        assert_eq!(rt_array_get(b, 0).as_float().to_bits(), NAN_PAYLOAD);
+        assert_eq!(rt_array_get(b, values.len() as i64 - 1).as_float().to_bits(), (-0.0f64).to_bits());
+        assert_eq!(rt_array_get(b, values.len() as i64).as_float(), 6.5);
+        // `rt_f64_array_alloc` stays a boxed array and works through the typed lane.
+        let z = rt_f64_array_alloc(3);
+        assert_eq!(flags(z) & gc_flags::F64_PACKED, 0);
+        assert!(rt_typed_f64_set(z, 1, 4.25));
+        assert_eq!(rt_typed_f64_at(z, 1), 4.25);
+        assert_eq!(rt_typed_f64_at(z, 0), 0.0);
+        // not an array
+        assert!(!rt_typed_f64_set(RuntimeValue::NIL, 0, 1.0));
+        assert!(!rt_typed_f64_push(RuntimeValue::NIL, 1.0));
+        assert!(!rt_typed_f64_push(RuntimeValue::from_int(5), 1.0));
+    }
+
+    #[test]
+    fn equality_and_hash_match_a_boxed_array() {
+        let values = [1.5, -0.0, f64::INFINITY, f64::from_bits(1), -2.25];
+        let p = packed(&values);
+        let q = packed(&values);
+        let b = boxed(&values);
+        assert_eq!(rt_value_eq(p, q), 1);
+        assert_eq!(rt_value_eq(p, b), 1);
+        assert_eq!(rt_value_eq(b, p), 1);
+        assert_eq!(rt_value_eq(p, p), 1);
+        assert_eq!(value_hash(p), value_hash(b));
+        assert_eq!(value_hash(p), value_hash(q));
+        // -0.0 == 0.0 by value, with one hash, as for boxed floats
+        let zeros_p = packed(&[0.0, -0.0]);
+        let zeros_b = boxed(&[-0.0, 0.0]);
+        assert_eq!(rt_value_eq(zeros_p, zeros_b), rt_value_eq(boxed(&[0.0, -0.0]), zeros_b));
+        assert_eq!(rt_value_eq(zeros_p, zeros_b), 1);
+        assert_eq!(value_hash(zeros_p), value_hash(zeros_b));
+        // differing value / length
+        assert_eq!(rt_value_eq(p, packed(&[1.5, -0.0, f64::INFINITY, f64::from_bits(1), -2.5])), 0);
+        assert_eq!(rt_value_eq(p, boxed(&[1.5, -0.0, f64::INFINITY, f64::from_bits(1)])), 0);
+        // NaN is unequal to NaN across distinct boxes; packed agrees
+        let nan = [f64::from_bits(NAN_PAYLOAD)];
+        assert_eq!(rt_value_eq(boxed(&nan), boxed(&nan)), 0);
+        assert_eq!(rt_value_eq(packed(&nan), boxed(&nan)), 0);
+        assert_eq!(rt_value_eq(packed(&nan), packed(&nan)), 0);
+        // a float never equals an integer: packed vs integer arrays (tagged,
+        // word-packed, bytes) is unequal in both directions, as boxed is
+        let ints = rt_array_new(2);
+        rt_array_push(ints, RuntimeValue::from_int(1));
+        rt_array_push(ints, RuntimeValue::from_int(2));
+        let words = rt_array_new_with_cap_u64(2);
+        rt_typed_words_u64_push(words, 1.0f64.to_bits() as i64);
+        rt_typed_words_u64_push(words, 2.0f64.to_bits() as i64);
+        let bytes = rt_byte_array_new(2);
+        rt_typed_bytes_u8_push(bytes, 1);
+        rt_typed_bytes_u8_push(bytes, 2);
+        let one_two = [1.0, 2.0];
+        for other in [ints, words, bytes] {
+            assert_eq!(rt_value_eq(boxed(&one_two), other), 0);
+            assert_eq!(rt_value_eq(packed(&one_two), other), 0);
+            assert_eq!(rt_value_eq(other, packed(&one_two)), 0);
+        }
+        // dict key: a packed array finds the entry stored under an equal boxed one
+        let dict = rt_dict_new(8);
+        assert!(rt_dict_set(dict, b, RuntimeValue::from_int(42)));
+        assert_eq!(rt_dict_get(dict, p).as_int(), 42);
+    }
+
+    extern "C" fn double_it(_c: RuntimeValue, item: RuntimeValue) -> RuntimeValue {
+        assert!(item.is_float(), "closure must receive a boxed float");
+        RuntimeValue::from_float(item.as_float() * 2.0)
+    }
+    extern "C" fn is_positive(_c: RuntimeValue, item: RuntimeValue) -> RuntimeValue {
+        assert!(item.is_float(), "closure must receive a boxed float");
+        RuntimeValue::from_bool(item.as_float() > 0.0)
+    }
+    extern "C" fn add(_c: RuntimeValue, acc: RuntimeValue, item: RuntimeValue) -> RuntimeValue {
+        assert!(item.is_float(), "closure must receive a boxed float");
+        RuntimeValue::from_float(acc.as_float() + item.as_float())
+    }
+    fn closure2(func: extern "C" fn(RuntimeValue, RuntimeValue) -> RuntimeValue) -> RuntimeValue {
+        rt_closure_new(func as *const () as *const u8, 0)
+    }
+
+    type Op = (&'static str, Box<dyn Fn(RuntimeValue) -> String>);
+
+    /// Every generic array operation the crate exports. Each one gets a fresh
+    /// array and answers a rendering of its result plus the array afterwards.
+    fn generic_ops() -> Vec<Op> {
+        fn op(name: &'static str, run: impl Fn(RuntimeValue) -> RuntimeValue + 'static) -> Op {
+            (name, Box::new(move |a| format!("{} / {}", render(run(a)), render(a))))
+        }
+        fn int(v: i64) -> RuntimeValue {
+            RuntimeValue::from_int(v)
+        }
+        fn flag(v: bool) -> RuntimeValue {
+            RuntimeValue::from_bool(v)
+        }
+        let nan = || f(f64::from_bits(NAN_PAYLOAD));
+        vec![
+            op("len", |a| int(rt_array_len(a))),
+            op("len_safe", |a| int(rt_array_len_safe(a))),
+            op("rt_len", |a| int(rt_len(a))),
+            op("get", |a| rt_array_get(a, 3)),
+            op("get_neg", |a| rt_array_get(a, -2)),
+            op("get_oob", |a| rt_array_get(a, 99)),
+            op("get_text", |a| rt_array_get_text(a, 1)),
+            op("at", |a| rt_array_at(a, 6)),
+            op("at_oob", |a| rt_array_at(a, -1)),
+            op("rt_at", |a| rt_at(a, 1)),
+            op("rt_get", |a| rt_get(a, int(4))),
+            op("index_get", |a| rt_index_get(a, int(5))),
+            op("rt_find", |a| int(rt_find(a, f(-2.25)))),
+            op("arm_get_byte", |a| int(rt_arm_array_get_byte_u32(a, 0))),
+            op("slice_text_bytes", |a| rt_slice_text_bytes(a, 1, 3, 1)),
+            op("first", |a| rt_array_first(a)),
+            op("last", |a| rt_array_last(a)),
+            op("set", |a| flag(rt_array_set(a, 2, f(8.5)))),
+            op("set_neg", |a| flag(rt_array_set(a, -1, f(-0.0)))),
+            op("set_oob", |a| flag(rt_array_set(a, 99, f(8.5)))),
+            op("set_text", |a| flag(rt_array_set_text(a, 0, f(4.5)))),
+            op("index_set", |a| flag(rt_index_set(a, int(1), f(f64::NAN)))),
+            op("collection_set", |a| rt_collection_set(a, int(0), f(6.0))),
+            op("push", |a| flag(rt_array_push(a, f(-7.5)))),
+            op("push_grow", |a| flag(rt_array_push_grow(a, f(f64::from_bits(1))))),
+            op("push_no_grow", |a| {
+                rt_array_reserve(a, 4);
+                flag(rt_array_push_no_grow(a, f(3.0)))
+            }),
+            op("rt_push", |a| rt_push(a, f(1.25))),
+            op("pop", |a| rt_array_pop(a)),
+            op("rt_pop", |a| rt_pop(a)),
+            op("remove", |a| rt_array_remove(a, 1)),
+            op("remove_oob", |a| rt_array_remove(a, 99)),
+            op("collection_remove", |a| rt_collection_remove(a, int(6))),
+            op("insert_front", |a| flag(rt_array_insert(a, 0, f(-1.0)))),
+            op("insert_mid", |a| flag(rt_array_insert(a, 4, f(f64::INFINITY)))),
+            op("insert_end", |a| flag(rt_array_insert(a, rt_array_len(a), f(2.0)))),
+            op("clear", |a| flag(rt_array_clear(a))),
+            op("rt_clear", |a| rt_clear(a)),
+            op("reserve", |a| flag(rt_array_reserve(a, 100))),
+            op("copy", |a| rt_array_copy(a)),
+            op("slice", |a| rt_slice(a, 1, 8, 1)),
+            op("slice_step", |a| rt_slice(a, 0, -1, 3)),
+            op("slice_empty", |a| rt_slice(a, 5, 2, 1)),
+            op("reverse", |a| flag(rt_array_reverse(a))),
+            op("reversed", |a| rt_array_reversed(a)),
+            op("rt_reverse", |a| rt_reverse(a)),
+            op("rt_reverse_mut", |a| rt_reverse_mut(a)),
+            op("sort", |a| flag(rt_array_sort(a))),
+            op("sorted", |a| rt_array_sorted(a)),
+            op("sort_desc", |a| flag(rt_array_sort_desc(a))),
+            op("rt_sort", |a| rt_sort(a)),
+            op("index_of", |a| int(rt_array_index_of(a, f(1.5)))),
+            op("index_of_zero", |a| int(rt_array_index_of(a, f(0.0)))),
+            op("index_of_nan", move |a| int(rt_array_index_of(a, nan()))),
+            op("index_of_int", |a| int(rt_array_index_of(a, int(0)))),
+            op("index_of_missing", |a| int(rt_array_index_of(a, f(123.0)))),
+            op("rt_index_of", |a| int(rt_index_of(a, f(-2.25)))),
+            op("last_index_of", |a| int(rt_array_last_index_of(a, f(1.5)))),
+            op("last_index_of_zero", |a| int(rt_array_last_index_of(a, f(-0.0)))),
+            op("contains", |a| int(rt_contains(a, f(f64::INFINITY)) as i64)),
+            op("contains_nan", move |a| int(rt_contains(a, nan()) as i64)),
+            op("contains_int", |a| int(rt_contains(a, int(1)) as i64)),
+            op("contains_missing", |a| int(rt_contains(a, f(42.0)) as i64)),
+            op("count", |a| int(rt_array_count(a, f(1.5)))),
+            op("count_zero", |a| int(rt_array_count(a, f(0.0)))),
+            op("count_int", |a| int(rt_array_count(a, int(0)))),
+            op("sum", |a| rt_array_sum(a)),
+            op("min", |a| rt_array_min(a)),
+            op("max", |a| rt_array_max(a)),
+            op("all_truthy", |a| int(rt_array_all_truthy(a))),
+            op("any_truthy", |a| int(rt_array_any_truthy(a))),
+            op("all_nil_closure", |a| int(rt_array_all(a, RuntimeValue::NIL))),
+            op("any_nil_closure", |a| int(rt_array_any(a, RuntimeValue::NIL))),
+            op("all", |a| int(rt_array_all(a, closure2(is_positive)))),
+            op("any", |a| int(rt_array_any(a, closure2(is_positive)))),
+            op("map", |a| rt_array_map(a, closure2(double_it))),
+            op("rt_map", |a| rt_map(a, closure2(double_it))),
+            op("filter", |a| rt_array_filter(a, closure2(is_positive))),
+            op("find", |a| rt_array_find(a, closure2(is_positive))),
+            op("each", |a| rt_array_each(a, closure2(double_it))),
+            op("reduce", |a| {
+                let add3: extern "C" fn(RuntimeValue, RuntimeValue, RuntimeValue) -> RuntimeValue = add;
+                rt_array_reduce(a, f(0.5), rt_closure_new(add3 as *const () as *const u8, 0))
+            }),
+            op("zip_self", |a| rt_array_zip(a, a)),
+            op("enumerate", |a| rt_array_enumerate(a)),
+            op("flatten", |a| rt_array_flatten(a)),
+            op("unique", |a| rt_array_unique(a)),
+            op("take", |a| rt_array_take(a, 4)),
+            op("drop", |a| rt_array_drop(a, 7)),
+            op("rt_take", |a| rt_take(a, 3)),
+            op("rt_drop", |a| rt_drop(a, 2)),
+            op("join", |a| rt_array_join(a, rt_string_new(b", ".as_ptr(), 2))),
+            op("fill", |a| flag(rt_array_fill(a, f(f64::from_bits(NAN_PAYLOAD))))),
+            op("to_string", |a| rt_to_string(a)),
+            op("value_to_string", |a| rt_value_to_string(a)),
+            op("for_iterable", |a| int((rt_for_iterable(a) == a) as i64)),
+            op("hash", |a| int((value_hash(a) >> 4) as i64)),
+            op("eq_self", |a| int(rt_value_eq(a, a) as i64)),
+            op("concat_self", |a| rt_array_concat(a, a)),
+            op("extend_self", |a| flag(rt_array_extend_i64(a, a, 3))),
+            op("write_span_self", |a| {
+                let n = rt_array_len(a);
+                int(rt_array_write_span(a, a, 0, n - n / 2, n / 2))
+            }),
+            op("free", |a| {
+                let copy = rt_array_copy(a);
+                rt_array_free(copy);
+                RuntimeValue::NIL
+            }),
+            // (its return value counts freed objects: a packed array has no element boxes)
+            op("free_deep", |a| {
+                rt_array_free_deep(rt_array_copy(a));
+                RuntimeValue::NIL
+            }),
+            op("rc_children", |a| int(rc_graph_children(a).map_or(-1, |c| c.len() as i64))),
+        ]
+    }
+
+    #[test]
+    fn every_generic_op_matches_the_boxed_array() {
+        for values in [edge_values(), vec![2.0, -1.0, 3.5, 2.0], vec![4.0], vec![]] {
+            for (name, run) in generic_ops() {
+                let p = packed(&values);
+                let want = if name == "rc_children" {
+                    // a boxed array lists its float boxes; a packed one has no children
+                    let b = boxed(&values);
+                    format!("{} / {}", render(RuntimeValue::from_int(0)), render(b))
+                } else {
+                    run(boxed(&values))
+                };
+                let got = run(p);
+                assert_eq!(got, want, "op `{name}` over {} element(s)", values.len());
+                // never unpacked, never de-specialised
+                assert_packed_f64(p);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_representation_binary_ops_match_boxed() {
+        let left = [1.5, -0.0, f64::from_bits(NAN_PAYLOAD)];
+        let right = [f64::NEG_INFINITY, 0.25];
+        let want_concat = render(rt_array_concat(boxed(&left), boxed(&right)));
+        assert_eq!(render(rt_array_concat(packed(&left), packed(&right))), want_concat);
+        assert_eq!(render(rt_array_concat(packed(&left), boxed(&right))), want_concat);
+        assert_eq!(render(rt_array_concat(boxed(&left), packed(&right))), want_concat);
+        assert_packed_f64(rt_array_concat(packed(&left), packed(&right)));
+        // a packed [f64] next to a plain word array is rebuilt, not word-copied
+        let words = rt_array_new_with_cap_u64(1);
+        rt_typed_words_u64_push(words, 7);
+        let mixed = rt_array_concat(packed(&right), words);
+        assert_eq!(flags(mixed) & gc_flags::U64_PACKED, 0);
+        assert_eq!(render(mixed), format!("[f:{:016x},f:{:016x},i:7]", right[0].to_bits(), right[1].to_bits()));
+
+        // extend: packed <- boxed, boxed <- packed, packed <- packed
+        for (dst_packed, src_packed) in [(true, false), (false, true), (true, true)] {
+            let dst = if dst_packed { packed(&left) } else { boxed(&left) };
+            let src = if src_packed { packed(&right) } else { boxed(&right) };
+            assert!(rt_array_extend_i64(dst, src, 2));
+            assert_eq!(render(dst), want_concat, "extend dst_packed={dst_packed} src_packed={src_packed}");
+            if dst_packed {
+                assert_packed_f64(dst);
+            } else {
+                assert_eq!(flags(dst) & (gc_flags::U64_PACKED | gc_flags::F64_PACKED), 0);
+            }
+        }
+
+        // write_span across representations
+        let want_span = {
+            let dst = boxed(&left);
+            assert_eq!(rt_array_write_span(dst, boxed(&right), 1, 0, 2), 2);
+            render(dst)
+        };
+        // (exactly one packed side is a type error: see the trap test)
+        let dst = packed(&left);
+        assert_eq!(rt_array_write_span(dst, packed(&right), 1, 0, 2), 2);
+        assert_eq!(render(dst), want_span);
+        assert_packed_f64(dst);
+
+        // zip of packed with boxed
+        assert_eq!(
+            render(rt_array_zip(packed(&right), boxed(&left))),
+            render(rt_array_zip(boxed(&right), boxed(&left)))
+        );
+    }
+
+    /// An `[f64]` array reaching `[i64]`/`[u64]`-typed code through `any`: the
+    /// word readers see the raw bits, in bounds, and the array stays packed.
+    #[test]
+    fn packed_f64_through_the_integer_word_accessors_is_memory_safe() {
+        let values = edge_values();
+        let array = packed(&values);
+        for (i, v) in values.iter().enumerate() {
+            assert_eq!(rt_typed_words_i64_at(array, i as i64), v.to_bits() as i64);
+            assert_eq!(rt_typed_words_u64_at(array, i as i64), v.to_bits() as i64);
+        }
+        assert_eq!(rt_typed_words_i64_at(array, values.len() as i64), 0);
+        assert_eq!(rt_typed_words_i64_at(array, -(values.len() as i64) - 1), 0);
+        assert_eq!(rt_typed_words_u32_at(array, 0), (values[0].to_bits() & 0xFFFF_FFFF) as i64);
+        // (the word WRITERS trap: see the trap test)
+        assert!(!rt_typed_words_i64_set(array, 99, 1), "out of range is refused before the type check");
+        assert_packed_f64(array);
+        assert_eq!(rt_array_len(array), values.len() as i64);
+        // the lazy-word unpack and the thread-start sweep leave it alone
+        let ptr = get_typed_ptr_mut_packed::<RuntimeArray>(array, HeapObjectType::Array).unwrap();
+        unsafe { unpack_lazy_words(ptr) };
+        let _ = get_typed_ptr::<RuntimeArray>(array, HeapObjectType::Array);
+        assert_packed_f64(array);
+        assert_eq!(rt_typed_f64_at(array, 1).to_bits(), values[1].to_bits());
+    }
+
+    /// Known difference: boxed arrays that share one NaN box compare equal
+    /// through the identity fast path; a packed array has no box identity.
+    #[test]
+    fn nan_identity_difference_from_boxed_is_pinned() {
+        let nan = [f64::from_bits(NAN_PAYLOAD), 1.0];
+        let b = boxed(&nan);
+        let p = packed(&nan);
+        assert_eq!(rt_value_eq(b, rt_array_copy(b)), 1, "boxed copy shares the NaN box");
+        assert_eq!(rt_value_eq(p, rt_array_copy(p)), 0, "packed compares NaN by value");
+        assert_eq!(rt_array_index_of(b, rt_array_get(b, 0)), 0);
+        assert_eq!(rt_array_index_of(p, rt_array_get(p, 0)), -1);
+    }
+
+    #[test]
+    fn non_floats_are_not_storable() {
+        let text = rt_string_new(b"x".as_ptr(), 1);
+        for value in [
+            text,
+            RuntimeValue::from_int(1),
+            RuntimeValue::from_int(0),
+            RuntimeValue::NIL,
+            RuntimeValue::from_bool(true),
+            RuntimeValue::from_bool(false),
+            rt_array_new(0),
+        ] {
+            assert!(f64_store_value(value).is_none(), "{} must not be storable", render(value));
+        }
+        let got = f64_store_value(f(f64::from_bits(NAN_PAYLOAD))).expect("a float is storable");
+        assert_eq!(got.to_bits(), NAN_PAYLOAD);
+    }
+
+    const F64_TRAP_ENV: &str = "SIMPLE_TEST_F64_STORE_TRAP_OP";
+    const F64_STORE_PANIC_LINE: &str =
+        "Runtime error: f64 array store: only a float can be stored into a packed [f64] array (an integer is not converted). Refusing to store another type.";
+    const TRAP_WRITERS: [&str; 26] = [
+        "words_i64_set",
+        "words_i64_push",
+        "words_u64_set",
+        "words_u64_push",
+        "words_u32_set",
+        "words_u32_push",
+        "words_u64_push_known_at",
+        "words_u64_store_known_data_at",
+        "bytes_u8_set",
+        "bytes_u8_push",
+        "write_span_from_packed",
+        "array_set",
+        "array_set_text",
+        "index_set",
+        "collection_set",
+        "array_push",
+        "array_push_grow",
+        "array_push_no_grow",
+        "rt_push",
+        "array_insert",
+        "array_fill",
+        "extend",
+        "write_span",
+        "fill_span",
+        "push_i64_raw",
+        "trap_entry",
+    ];
+    const TRAP_KINDS: [&str; 4] = ["text", "int", "nil", "bool"];
+
+    #[test]
+    fn packed_f64_store_trap_child() {
+        let Ok(op) = std::env::var(F64_TRAP_ENV) else {
+            return;
+        };
+        let (writer, kind) = op.split_once(':').expect("writer:kind");
+        let value = match kind {
+            "text" => rt_string_new(b"x".as_ptr(), 1),
+            "int" => RuntimeValue::from_int(3),
+            "nil" => RuntimeValue::NIL,
+            "bool" => RuntimeValue::from_bool(true),
+            other => panic!("unknown kind {other}"),
+        };
+        let array = packed(&[1.0, 2.0, 3.0]);
+        rt_array_reserve(array, 8);
+        // a boxed source holding one float and then the offending value
+        let source = rt_array_new(2);
+        rt_array_push(source, f(9.0));
+        rt_array_push(source, value);
+        match writer {
+            "array_set" => drop(rt_array_set(array, 1, value)),
+            "array_set_text" => drop(rt_array_set_text(array, 1, value)),
+            "index_set" => drop(rt_index_set(array, RuntimeValue::from_int(1), value)),
+            "collection_set" => drop(rt_collection_set(array, RuntimeValue::from_int(1), value)),
+            "array_push" => drop(rt_array_push(array, value)),
+            "array_push_grow" => drop(rt_array_push_grow(array, value)),
+            "array_push_no_grow" => drop(rt_array_push_no_grow(array, value)),
+            "rt_push" => drop(rt_push(array, value)),
+            "array_insert" => drop(rt_array_insert(array, 1, value)),
+            "array_fill" => drop(rt_array_fill(array, value)),
+            "extend" => drop(rt_array_extend_i64(array, source, 2)),
+            "write_span" => drop(rt_array_write_span(array, source, 0, 0, 2)),
+            "fill_span" => drop(rt_array_fill_span(array, 0, 2, 7)),
+            "push_i64_raw" => drop(rt_array_push_i64_raw(array, value.to_raw() as i64)),
+            // Integer-word and byte kernels: an integer is not a float.
+            "words_i64_set" => drop(rt_typed_words_i64_set(array, 1, 7)),
+            "words_i64_push" => drop(rt_typed_words_i64_push(array, 7)),
+            "words_u64_set" => drop(rt_typed_words_u64_set(array, 1, 7)),
+            "words_u64_push" => drop(rt_typed_words_u64_push(array, 7)),
+            "words_u32_set" => drop(rt_typed_words_u32_set(array, 1, 7)),
+            "words_u32_push" => drop(rt_typed_words_u32_push(array, 7)),
+            "words_u64_push_known_at" => drop(rt_typed_words_u64_push_known_at(array, 3, 7)),
+            "words_u64_store_known_data_at" => drop(rt_typed_words_u64_store_known_data_at(
+                rt_array_header_ptr(array),
+                rt_array_data_ptr(array),
+                1,
+                7,
+            )),
+            "bytes_u8_set" => drop(rt_bytes_u8_set(array, 1, 7)),
+            "bytes_u8_push" => drop(rt_typed_bytes_u8_push(array, 7)),
+            // a packed source into a boxed destination is refused too
+            "write_span_from_packed" => drop(rt_array_write_span(source, array, 0, 0, 2)),
+            "trap_entry" => rt_typed_f64_store_type_trap(),
+            other => panic!("unknown writer {other}"),
+        }
+        println!("NO-TRAP {op} {}", render(array));
+    }
+
+    #[test]
+    fn non_float_store_into_packed_f64_traps() {
+        let exe = std::env::current_exe().expect("test binary");
+        for writer in TRAP_WRITERS {
+            for kind in TRAP_KINDS {
+                let op = format!("{writer}:{kind}");
+                let out = std::process::Command::new(&exe)
+                    .args([
+                        "--exact",
+                        "value::collections::tests::packed_f64_tests::packed_f64_store_trap_child",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(F64_TRAP_ENV, &op)
+                    .output()
+                    .expect("spawn child");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(!stdout.contains("NO-TRAP"), "{op}: store returned: {stdout}");
+                // Same report and status as the C lane's rt_typed_f64_store_type_trap.
+                assert_eq!(out.status.code(), Some(70), "{op}: status {:?}: {stderr}", out.status);
+                assert!(
+                    stderr.lines().any(|line| line == F64_STORE_PANIC_LINE),
+                    "{op}: {stderr}"
+                );
+            }
+        }
+    }
+
+    /// The same child with a float value stores normally: the trap test above
+    /// is not passing for an unrelated reason.
+    #[test]
+    fn float_store_child_shape_does_not_trap() {
+        let array = packed(&[1.0, 2.0, 3.0]);
+        let source = boxed(&[9.0, 8.0]);
+        assert!(rt_array_extend_i64(array, source, 2));
+        assert_eq!(rt_array_write_span(array, packed(&[9.0, 8.0]), 0, 0, 2), 2);
+        assert!(rt_array_fill(packed(&[1.0]), f(2.0)));
+        assert_eq!(render(array), render(boxed(&[9.0, 8.0, 3.0, 9.0, 8.0])));
+    }
+
+    #[test]
+    fn simd_consumers_read_packed_doubles() {
+        use crate::value::simd::rt_vec_sum;
+        let values = [1.5, 2.25, -0.75, 4.0];
+        assert_eq!(render(rt_vec_sum(packed(&values))), render(rt_vec_sum(boxed(&values))));
+    }
+}

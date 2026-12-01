@@ -694,11 +694,32 @@ unsafe fn unpack_for_foreign_value(arr: *mut RuntimeArray, value: RuntimeValue) 
 /// The word a u64-packed array stores for `value`: integers (inline or
 /// heap-boxed wide) decode to their word; anything else keeps `as_int`.
 #[inline]
-unsafe fn packed_store_word(_arr: *mut RuntimeArray, value: RuntimeValue) -> u64 {
+unsafe fn packed_store_word(arr: *mut RuntimeArray, value: RuntimeValue) -> u64 {
+    if (*arr).is_f64_packed() {
+        return f64_store_bits(value);
+    }
     if slot_is_int_like(value) {
         slot_word(value) as u64
     } else {
         value.as_int() as u64
+    }
+}
+
+/// The double a generic (type-erased) store may put into a packed `[f64]`
+/// array: `Some` for a float (heap-boxed or legacy inline), `None` for
+/// anything else, an integer included (no implicit int -> f64).
+#[inline]
+pub(crate) fn f64_store_value(value: RuntimeValue) -> Option<f64> {
+    value.is_float().then(|| value.as_float())
+}
+
+/// Raw bits a generic store writes into a packed `[f64]` array; a non-float
+/// value is a runtime type error and nothing is written.
+#[inline]
+fn f64_store_bits(value: RuntimeValue) -> u64 {
+    match f64_store_value(value) {
+        Some(d) => d.to_bits(),
+        None => typed_f64_store_type_trap(),
     }
 }
 
@@ -1264,6 +1285,56 @@ impl RuntimeArray {
         self.header.gc_flags & gc_flags::U64_PACKED != 0
     }
 
+    /// True when `data` holds raw doubles (see `gc_flags::F64_PACKED`); such an
+    /// array also reports `is_u64_packed()`.
+    #[inline]
+    pub fn is_f64_packed(&self) -> bool {
+        self.header.gc_flags & gc_flags::F64_PACKED != 0
+    }
+
+    /// Word-packed integers: `is_u64_packed()` minus the packed `[f64]` lane.
+    #[inline]
+    pub fn is_int_word_packed(&self) -> bool {
+        self.header.gc_flags & (gc_flags::U64_PACKED | gc_flags::F64_PACKED) == gc_flags::U64_PACKED
+    }
+
+    /// Raw double `i` of a packed `[f64]` array (caller guarantees the flag
+    /// and `i < len`).
+    ///
+    /// # Safety
+    /// The caller must ensure the RuntimeArray was properly allocated.
+    #[inline]
+    pub unsafe fn f64_at(&self, i: usize) -> f64 {
+        *(self.data as *const f64).add(i)
+    }
+
+    /// The raw doubles of a packed `[f64]` array, for allocation-free scans;
+    /// None for any other array.
+    ///
+    /// # Safety
+    /// The caller must ensure the RuntimeArray was properly allocated.
+    unsafe fn packed_f64s(&self) -> Option<&[f64]> {
+        if !self.is_f64_packed() {
+            return None;
+        }
+        let len = self.len as usize;
+        Some(if self.data.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(self.data as *const f64, len) })
+    }
+
+    /// The elements as tagged values: borrowed for a tagged array, freshly
+    /// boxed floats for a packed `[f64]` one, so one scan serves both and
+    /// gives the boxed array's answer. Not for BYTES / integer-word arrays.
+    ///
+    /// # Safety
+    /// The caller must ensure the RuntimeArray was properly allocated.
+    pub unsafe fn tagged_view(&self) -> std::borrow::Cow<'_, [RuntimeValue]> {
+        if self.is_f64_packed() {
+            std::borrow::Cow::Owned(self.elements().collect())
+        } else {
+            std::borrow::Cow::Borrowed(self.as_slice())
+        }
+    }
+
     /// True for a tagged array that a typed signed-word store packed in place
     /// (see `gc_flags::LAZY_WORDS`).
     #[inline]
@@ -1296,6 +1367,9 @@ impl RuntimeArray {
         if self.is_byte_packed() {
             return RuntimeValue::from_int(*(self.data as *const u8).add(i) as i64);
         }
+        if self.is_f64_packed() {
+            return RuntimeValue::from_float(self.f64_at(i));
+        }
         if self.is_u64_packed() {
             return RuntimeValue::from_int(*(self.data as *const u64).add(i) as i64);
         }
@@ -1324,10 +1398,12 @@ impl RuntimeArray {
             let bytes = if self.data.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(self.data as *const u8, len) };
             return Some(PackedWords::Bytes(bytes));
         }
-        if self.is_u64_packed() {
+        if self.is_int_word_packed() {
             let words = if self.data.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(self.data as *const u64, len) };
             return Some(PackedWords::Words(words));
         }
+        // A packed `[f64]` array is not an integer scan: callers go on to
+        // `tagged_view()`.
         None
     }
 
@@ -1571,7 +1647,7 @@ pub(crate) fn byte_array_write(value: RuntimeValue, bytes: &[u8]) -> bool {
         return false;
     };
     let array = unsafe { &mut *array };
-    if array.len > array.capacity || array.data.is_null() || bytes.len() > array.len as usize {
+    if array.len > array.capacity || array.data.is_null() || bytes.len() > array.len as usize || array.is_f64_packed() {
         return false;
     }
     if array.is_byte_packed() {
@@ -1791,11 +1867,16 @@ fn rt_array_new_uninit(capacity: u64) -> RuntimeValue {
 /// Packed-word array that inherits the signed-word semantics of `lazy_src`
 /// (`gc_flags::LAZY_WORDS`), so a copy/slice/concat of a packed `[i64]` is
 /// still ordered as signed by the generic consumers.
-fn array_new_uninit_u64_like(capacity: u64, lazy_src: bool) -> RuntimeValue {
+///
+/// `src_flags` are the source array's `gc_flags`: the result also inherits
+/// `F64_PACKED`, so a copy of a packed `[f64]` holds doubles under the f64
+/// flag, never under the plain word flag.
+fn array_new_uninit_u64_like(capacity: u64, src_flags: u8) -> RuntimeValue {
     let array = rt_array_new_uninit_u64(capacity);
-    if lazy_src && !array.is_nil() {
+    let inherit = src_flags & (gc_flags::LAZY_WORDS | gc_flags::F64_PACKED);
+    if inherit != 0 && !array.is_nil() {
         if let Some(ptr) = get_typed_ptr_mut_packed::<RuntimeArray>(array, HeapObjectType::Array) {
-            unsafe { (*ptr).header.gc_flags |= gc_flags::LAZY_WORDS };
+            unsafe { (*ptr).header.gc_flags |= inherit };
         }
     }
     array
@@ -1959,6 +2040,9 @@ pub extern "C" fn rt_array_get(array: RuntimeValue, index: i64) -> RuntimeValue 
         if (*arr).is_byte_packed() {
             return RuntimeValue::from_int(*((*arr).data as *const u8).add(idx as usize) as i64);
         }
+        if (*arr).is_f64_packed() {
+            return RuntimeValue::from_float((*arr).f64_at(idx as usize));
+        }
         if (*arr).is_u64_packed() {
             return RuntimeValue::from_int(*((*arr).data as *const u64).add(idx as usize) as i64);
         }
@@ -2016,6 +2100,8 @@ pub extern "C" fn rt_array_at(array: RuntimeValue, index: i64) -> RuntimeValue {
         }
         let elem = if (*arr).is_byte_packed() {
             RuntimeValue::from_int(*((*arr).data as *const u8).add(index as usize) as i64)
+        } else if (*arr).is_f64_packed() {
+            RuntimeValue::from_float((*arr).f64_at(index as usize))
         } else if (*arr).is_u64_packed() {
             RuntimeValue::from_int(*((*arr).data as *const u64).add(index as usize) as i64)
         } else {
@@ -2406,6 +2492,9 @@ pub extern "C" fn rt_bytes_u8_set(array: RuntimeValue, index: i64, value: i64) -
         if idx < 0 || idx >= len {
             return false;
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if (*arr).is_byte_packed() {
             *((*arr).data as *mut u8).add(idx as usize) = (value & 0xff) as u8;
             return true;
@@ -2444,6 +2533,9 @@ pub extern "C" fn rt_typed_words_u32_set(array: RuntimeValue, index: i64, value:
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         let len = (*arr).len as i64;
         let idx = normalize_index(index, len);
         if idx < 0 || idx >= len {
@@ -2461,6 +2553,9 @@ pub extern "C" fn rt_typed_words_u64_set(array: RuntimeValue, index: i64, value:
     unsafe {
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
+        }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
         }
         let len = (*arr).len as i64;
         let idx = normalize_index(index, len);
@@ -2520,6 +2615,9 @@ pub extern "C" fn rt_typed_words_i64_set(array: RuntimeValue, index: i64, value:
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if !(*arr).is_u64_packed() && RuntimeValue::fits_inline_int(value) {
             *(*arr).data.add(idx as usize) = RuntimeValue::from_int(value);
             return true;
@@ -2543,6 +2641,9 @@ pub extern "C" fn rt_typed_words_i64_push(array: RuntimeValue, value: i64) -> bo
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if !(*arr).is_u64_packed() && !RuntimeValue::fits_inline_int(value) {
             pack_tagged_words_in_place(arr);
         }
@@ -2551,6 +2652,84 @@ pub extern "C" fn rt_typed_words_i64_push(array: RuntimeValue, value: i64) -> bo
 }
 
 /// Push an element to an array (no grow, returns false if full)
+/// A non-float value stored into a packed `[f64]` array is a runtime type
+/// error (owner decision 2026-12-01): the array is never de-specialised and an
+/// integer is not converted. Report and exit status are the C lane's
+/// `rt_typed_f64_store_type_trap` (the `rt_refuse_*` shape: message, exit 70).
+fn typed_f64_store_type_trap() -> ! {
+    eprintln!(
+        "Runtime error: f64 array store: only a float can be stored into a packed [f64] array (an integer is not converted). Refusing to store another type."
+    );
+    std::process::exit(70);
+}
+
+/// Entry for compiled code that detects a non-float store into a packed
+/// `[f64]` array itself.
+#[no_mangle]
+pub extern "C" fn rt_typed_f64_store_type_trap() {
+    typed_f64_store_type_trap();
+}
+
+/// Empty packed `[f64]` array: `data` holds raw doubles
+/// (`gc_flags::F64_PACKED`, always together with `U64_PACKED`).
+#[no_mangle]
+pub extern "C" fn rt_array_new_with_cap_f64(cap: i64) -> RuntimeValue {
+    array_new_uninit_u64_like(cap.max(0) as u64, gc_flags::F64_PACKED)
+}
+
+/// Read element `index` (raw i64, negative counts from the end) of an
+/// `[f64]`-typed array as a raw double. A packed array answers from `data`
+/// (0.0 out of bounds); any other value takes the boxed path
+/// `rt_value_as_float(rt_array_get(..))`, since the static type does not prove
+/// the representation.
+#[no_mangle]
+pub extern "C" fn rt_typed_f64_at(array: RuntimeValue, index: i64) -> f64 {
+    if let Some(arr) = get_typed_ptr_packed::<RuntimeArray>(array, HeapObjectType::Array) {
+        unsafe {
+            if (*arr).is_f64_packed() {
+                let len = (*arr).len as i64;
+                let idx = normalize_index(index, len);
+                if idx < 0 || idx >= len {
+                    return 0.0;
+                }
+                return (*arr).f64_at(idx as usize);
+            }
+        }
+    }
+    rt_array_get(array, index).as_float()
+}
+
+/// Store a raw double at `index` of an `[f64]`-typed array: raw into a packed
+/// array, as a boxed float through `rt_array_set` otherwise. False when out of
+/// bounds or not an array.
+#[no_mangle]
+pub extern "C" fn rt_typed_f64_set(array: RuntimeValue, index: i64, value: f64) -> bool {
+    let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
+    unsafe {
+        if (*arr).is_f64_packed() {
+            let len = (*arr).len as i64;
+            let idx = normalize_index(index, len);
+            if idx < 0 || idx >= len {
+                return false;
+            }
+            *((*arr).data as *mut f64).add(idx as usize) = value;
+            return true;
+        }
+    }
+    rt_array_set(array, index, RuntimeValue::from_float(value))
+}
+
+/// Append a raw double to an `[f64]`-typed array: raw into a packed array, as
+/// a boxed float through `rt_array_push` otherwise.
+#[no_mangle]
+pub extern "C" fn rt_typed_f64_push(array: RuntimeValue, value: f64) -> bool {
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, false);
+    if unsafe { (*arr).is_f64_packed() } {
+        return push_raw_word(array, value.to_bits() as i64, RuntimeValue::from_int);
+    }
+    rt_array_push(array, RuntimeValue::from_float(value))
+}
+
 #[no_mangle]
 pub extern "C" fn rt_array_push(array: RuntimeValue, value: RuntimeValue) -> bool {
     rt_array_push_grow(array, value)
@@ -2566,6 +2745,9 @@ pub extern "C" fn rt_array_push_i64_raw(array: RuntimeValue, value: i64) -> bool
 pub extern "C" fn rt_typed_bytes_u8_push(array: RuntimeValue, value: i64) -> bool {
     let arr = as_typed_ptr!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if (*arr).len >= (*arr).capacity {
             let old_cap = (*arr).capacity;
             let new_cap = (old_cap * 2).max(4);
@@ -2619,6 +2801,9 @@ pub extern "C" fn rt_typed_words_u32_push(array: RuntimeValue, value: i64) -> bo
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if (*arr).len >= (*arr).capacity {
             let old_cap = (*arr).capacity;
             let new_cap = (old_cap * 2).max(4);
@@ -2648,6 +2833,16 @@ pub extern "C" fn rt_typed_words_u32_push(array: RuntimeValue, value: i64) -> bo
 }
 
 fn typed_words_push_word(array: RuntimeValue, value: i64, encode_unpacked: fn(i64) -> RuntimeValue) -> bool {
+    let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, false);
+    if unsafe { (*arr).is_f64_packed() } {
+        // an integer word is not a float
+        typed_f64_store_type_trap();
+    }
+    push_raw_word(array, value, encode_unpacked)
+}
+
+/// Append one raw 8-byte word (the caller owns the meaning of the bits).
+fn push_raw_word(array: RuntimeValue, value: i64, encode_unpacked: fn(i64) -> RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
         if (*arr).is_byte_packed() {
@@ -2699,6 +2894,9 @@ pub extern "C" fn rt_typed_words_u32_push_known_at(array: RuntimeValue, index: i
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if index < 0 || index as u64 >= (*arr).capacity {
             return false;
         }
@@ -2715,6 +2913,9 @@ pub extern "C" fn rt_typed_words_u64_push_known_at(array: RuntimeValue, index: i
     unsafe {
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
+        }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
         }
         if index < 0 || index as u64 >= (*arr).capacity {
             return false;
@@ -2745,6 +2946,9 @@ pub extern "C" fn rt_typed_words_u32_push_known_data_at(
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
         }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if index as u64 >= (*arr).capacity {
             return false;
         }
@@ -2769,6 +2973,9 @@ pub extern "C" fn rt_typed_words_u64_push_known_data_at(
         let arr = header_ptr as *mut RuntimeArray;
         if (*arr).is_byte_packed() {
             typed_words_byte_write_trap();
+        }
+        if (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
         }
         if index as u64 >= (*arr).capacity {
             return false;
@@ -2813,6 +3020,9 @@ pub extern "C" fn rt_typed_words_u64_store_known_data_at(
     }
     unsafe {
         let arr = _header_ptr as *const RuntimeArray;
+        if _header_ptr != 0 && (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         if _header_ptr != 0 && (*arr).is_u64_packed() {
             *((data_ptr as *mut u64).add(index as usize)) = value as u64;
         } else {
@@ -2938,6 +3148,23 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
         let src_len = (*src_arr).len;
         if n > src_len {
             return false;
+        }
+        let dst_f64 = (*dst_arr).is_f64_packed();
+        if dst_f64 != (*src_arr).is_f64_packed() && (dst_f64 || !(*dst_arr).is_byte_packed()) {
+            // Exactly one side holds raw doubles: copy element by element
+            // through the generic accessors. A packed destination checks every
+            // source element first, so a non-float leaves it unchanged.
+            if dst_f64 {
+                for i in 0..n as usize {
+                    f64_store_bits((*src_arr).element_at(i));
+                }
+            }
+            for i in 0..n as usize {
+                if !rt_array_push_grow(dst, (*src_arr).element_at(i)) {
+                    return false;
+                }
+            }
+            return true;
         }
         if (*dst_arr).is_byte_packed() || (*src_arr).is_byte_packed() {
             if !(*dst_arr).is_byte_packed() || !(*src_arr).is_byte_packed() {
@@ -3074,6 +3301,9 @@ pub extern "C" fn rt_array_pop(array: RuntimeValue) -> RuntimeValue {
         if (*arr).is_byte_packed() {
             return RuntimeValue::from_int(*((*arr).data as *const u8).add((*arr).len as usize) as i64);
         }
+        if (*arr).is_f64_packed() {
+            return RuntimeValue::from_float((*arr).f64_at((*arr).len as usize));
+        }
         if (*arr).is_u64_packed() {
             return RuntimeValue::from_int(*((*arr).data as *const u64).add((*arr).len as usize) as i64);
         }
@@ -3135,9 +3365,11 @@ pub extern "C" fn rt_array_remove(array: RuntimeValue, index: i64) -> RuntimeVal
             let removed = *base.add(idx) as i64;
             std::ptr::copy(base.add(idx + 1), base.add(idx), last - idx);
             (*arr).len -= 1;
+            if (*arr).is_f64_packed() {
+                return RuntimeValue::from_float(f64::from_bits(removed as u64));
+            }
             return RuntimeValue::from_int(removed);
         }
-
         let base = (*arr).data;
         let removed = *base.add(idx);
         std::ptr::copy(base.add(idx + 1), base.add(idx), last - idx);
@@ -7484,7 +7716,7 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
                     let result = if bytes {
                         rt_byte_array_new(result_len.max(1))
                     } else {
-                        array_new_uninit_u64_like(result_len.max(1), (*arr).is_lazy_words())
+                        array_new_uninit_u64_like(result_len.max(1), (*arr).header.gc_flags)
                     };
                     if result.is_nil() {
                         return result;
@@ -7714,6 +7946,20 @@ pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
                 } else {
                     words.sort_unstable();
                 }
+            }
+            return true;
+        }
+        if (*arr).is_f64_packed() {
+            // Order boxed mirrors with the boxed array's own sorter, then store
+            // the doubles back: the same order a boxed `[f64]` gets.
+            let mut boxed: Vec<RuntimeValue> = (*arr).elements().collect();
+            let providers = collection_providers();
+            let report = primitive_sort::sort_runtime_values(&mut boxed, providers.simd_tier);
+            if report.fallback.is_some() {
+                (providers.array_sort)(&mut boxed);
+            }
+            for (i, value) in boxed.iter().enumerate() {
+                *((*arr).data as *mut f64).add(i) = value.as_float();
             }
             return true;
         }
@@ -8090,11 +8336,16 @@ pub extern "C" fn rt_array_index_of(array: RuntimeValue, value: RuntimeValue) ->
 
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            let Some(want) = f64_store_value(value) else { return -1 };
+            return doubles.iter().position(|&d| d == want).map_or(-1, |i| i as i64);
+        }
         if let Some(words) = (*arr).packed_words() {
             let Some(want) = words.needle(value) else { return -1 };
             return words.position(want, false).map_or(-1, |i| i as i64);
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         for (i, item) in slice.iter().enumerate() {
             if rt_value_eq(*item, value) != 0 {
                 return i as i64;
@@ -8137,11 +8388,16 @@ pub extern "C" fn rt_array_last_index_of(array: RuntimeValue, value: RuntimeValu
 
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            let Some(want) = f64_store_value(value) else { return -1 };
+            return doubles.iter().rposition(|&d| d == want).map_or(-1, |i| i as i64);
+        }
         if let Some(words) = (*arr).packed_words() {
             let Some(want) = words.needle(value) else { return -1 };
             return words.position(want, true).map_or(-1, |i| i as i64);
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         for (i, item) in slice.iter().enumerate().rev() {
             if rt_value_eq(*item, value) != 0 {
                 return i as i64;
@@ -8192,9 +8448,11 @@ pub extern "C" fn rt_array_concat(a: RuntimeValue, b: RuntimeValue) -> RuntimeVa
             (*dst).len = total;
             return result;
         }
-        if a_words && b_words {
+        // Two word arrays share a raw copy only when both hold integers or both
+        // hold doubles; a mix is rebuilt element by element below.
+        if a_words && b_words && (*arr_a).is_f64_packed() == (*arr_b).is_f64_packed() {
             let total = len_a + len_b;
-            let result = array_new_uninit_u64_like(total.max(1), (*arr_a).is_lazy_words() || (*arr_b).is_lazy_words());
+            let result = array_new_uninit_u64_like(total.max(1), (*arr_a).header.gc_flags | (*arr_b).header.gc_flags);
             if result.is_nil() {
                 return result;
             }
@@ -8261,7 +8519,7 @@ pub extern "C" fn rt_array_copy(array: RuntimeValue) -> RuntimeValue {
         // are 8 bytes wide for both the packed-u64 and the generic layout, and
         // one byte wide for the byte-packed layout.
         if (*arr).is_u64_packed() {
-            let result = array_new_uninit_u64_like(len.max(1), (*arr).is_lazy_words());
+            let result = array_new_uninit_u64_like(len.max(1), (*arr).header.gc_flags);
             if result.is_nil() {
                 return result;
             }
@@ -8335,7 +8593,8 @@ pub extern "C" fn rt_array_sum(array: RuntimeValue) -> RuntimeValue {
             // non-wrapping `+=`.
             return RuntimeValue::from_int(words.sum());
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         if slice.is_empty() {
             return RuntimeValue::from_int(0);
         }
@@ -8389,7 +8648,7 @@ pub extern "C" fn rt_array_min(array: RuntimeValue) -> RuntimeValue {
         // directly (`as_slice()` read a `[u8]` past its buffer, and a word of
         // 2^63 or more is negative once tagged).
         let len = (*arr).len as usize;
-        if (*arr).is_byte_packed() || (*arr).is_u64_packed() {
+        if (*arr).is_byte_packed() || (*arr).is_int_word_packed() {
             if len == 0 || (*arr).data.is_null() {
                 return RuntimeValue::NIL;
             }
@@ -8400,7 +8659,8 @@ pub extern "C" fn rt_array_min(array: RuntimeValue) -> RuntimeValue {
             };
             return best.map_or(RuntimeValue::NIL, |w| RuntimeValue::from_int(w as i64));
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         if slice.is_empty() {
             return RuntimeValue::NIL;
         }
@@ -8446,7 +8706,7 @@ pub extern "C" fn rt_array_max(array: RuntimeValue) -> RuntimeValue {
         // directly (`as_slice()` read a `[u8]` past its buffer, and a word of
         // 2^63 or more is negative once tagged).
         let len = (*arr).len as usize;
-        if (*arr).is_byte_packed() || (*arr).is_u64_packed() {
+        if (*arr).is_byte_packed() || (*arr).is_int_word_packed() {
             if len == 0 || (*arr).data.is_null() {
                 return RuntimeValue::NIL;
             }
@@ -8457,7 +8717,8 @@ pub extern "C" fn rt_array_max(array: RuntimeValue) -> RuntimeValue {
             };
             return best.map_or(RuntimeValue::NIL, |w| RuntimeValue::from_int(w as i64));
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         if slice.is_empty() {
             return RuntimeValue::NIL;
         }
@@ -8491,11 +8752,16 @@ pub extern "C" fn rt_array_count(array: RuntimeValue, value: RuntimeValue) -> i6
 
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, -1);
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            let Some(want) = f64_store_value(value) else { return 0 };
+            return doubles.iter().filter(|&&d| d == want).count() as i64;
+        }
         if let Some(words) = (*arr).packed_words() {
             let Some(want) = words.needle(value) else { return 0 };
             return words.count(want) as i64;
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         let mut count = 0i64;
         for item in slice {
             if rt_value_eq(*item, value) != 0 {
@@ -8721,10 +8987,14 @@ pub extern "C" fn rt_array_all_truthy(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
 
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            return doubles.iter().all(|&d| d != 0.0) as i64;
+        }
         if let Some(words) = (*arr).packed_words() {
             return words.all_nonzero() as i64;
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         for item in slice {
             // Check if falsy: nil, false, 0, 0.0
             if item.is_nil() {
@@ -8797,10 +9067,14 @@ pub extern "C" fn rt_array_any_truthy(array: RuntimeValue) -> i64 {
     let arr = as_typed_ptr_packed!(array, HeapObjectType::Array, RuntimeArray, 0);
 
     unsafe {
+        if let Some(doubles) = (*arr).packed_f64s() {
+            return doubles.iter().any(|&d| d != 0.0) as i64;
+        }
         if let Some(words) = (*arr).packed_words() {
             return words.any_nonzero() as i64;
         }
-        let slice = (*arr).as_slice();
+        let view = (*arr).tagged_view();
+        let slice = &view[..];
         for item in slice {
             // Check if truthy: not (nil, false, 0, 0.0)
             if item.is_nil() {
@@ -8918,6 +9192,13 @@ pub extern "C" fn rt_array_write_span(
         if let Err(message) = write_span_range_check(dst_off, src_off, count, dst_len, src_len) {
             write_span_fail(&message);
         }
+        let dst_f64 = (*dst_arr).is_f64_packed();
+        if dst_f64 != (*src_arr).is_f64_packed() {
+            // Exactly one side holds raw doubles: this word kernel cannot copy
+            // between the layouts (two packed `[f64]` arrays take the raw word
+            // copy below). Same rule as the C lane.
+            typed_f64_store_type_trap();
+        }
         let dst_bytes = (*dst_arr).is_byte_packed();
         let src_bytes = (*src_arr).is_byte_packed();
         let dst_words = (*dst_arr).is_u64_packed();
@@ -9030,6 +9311,10 @@ pub extern "C" fn rt_array_fill_span(dst: RuntimeValue, dst_off: i64, count: i64
             write_span_fail(&format!(
                 "fill_span out of range: dst_off={dst_off} count={count} dst_len={dst_len}"
             ));
+        }
+        if (*dst_arr).is_f64_packed() {
+            // `value` is an integer word: a non-float store.
+            typed_f64_store_type_trap();
         }
         let (off, n) = (dst_off as usize, count as usize);
         if (*dst_arr).is_byte_packed() {
@@ -9264,11 +9549,16 @@ pub extern "C" fn rt_contains(collection: RuntimeValue, value: RuntimeValue) -> 
                 return 0;
             };
             unsafe {
+                if let Some(doubles) = (*arr).packed_f64s() {
+                    let Some(want) = f64_store_value(value) else { return 0 };
+                    return doubles.iter().any(|&d| d == want) as u8;
+                }
                 if let Some(words) = (*arr).packed_words() {
                     let Some(want) = words.needle(value) else { return 0 };
                     return words.position(want, false).is_some() as u8;
                 }
-                let slice = (*arr).as_slice();
+                let view = (*arr).tagged_view();
+                let slice = &view[..];
                 for item in slice {
                     if rt_value_eq(*item, value) != 0 {
                         return 1;

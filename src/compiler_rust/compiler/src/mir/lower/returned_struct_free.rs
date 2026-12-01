@@ -45,7 +45,7 @@ use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt, TypeId};
 
 use super::array_move::{
     borrow_summary_def_ok, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
-    local_escapes_except, return_leaves, stmt_direct_exprs, EscapeExempt,
+    is_bdd_example_start, local_escapes_except, return_leaves, stmt_direct_exprs, EscapeExempt,
 };
 
 /// Per-function release plan (see the module doc).
@@ -303,6 +303,14 @@ pub(crate) fn compute_struct_return_releases(
         &mut plan.discarded_calls,
     );
     visit_lists(&func.body, &mut |list| {
+        // An inlined sspec example in this list: its `return` jumps forward to
+        // `rt_bdd_it_end` past `Let`s, so a list-end or exit release here
+        // could free a slot whose `Let` never ran (a previous iteration's
+        // freed block in a loop). Its direct `Let`s are not released (they
+        // leak); same rule as `array_move.rs` `ExitReleaseWalk::list`.
+        if list.iter().any(is_bdd_example_start) {
+            return;
+        }
         for (i, stmt) in list.iter().enumerate() {
             match stmt {
                 HirStmt::Let {

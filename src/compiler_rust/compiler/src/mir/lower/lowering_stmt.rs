@@ -225,6 +225,20 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn lower_stmt(&mut self, stmt: &HirStmt, contract: Option<&HirContract>) -> MirLowerResult<()> {
+        match Self::bdd_example_marker(stmt) {
+            Some(true) => {
+                self.lower_stmt_kind(stmt, contract)?;
+                self.open_example_scope()
+            }
+            Some(false) => {
+                self.close_example_scope()?;
+                self.lower_stmt_kind(stmt, contract)
+            }
+            None => self.lower_stmt_kind(stmt, contract),
+        }
+    }
+
+    fn lower_stmt_kind(&mut self, stmt: &HirStmt, contract: Option<&HirContract>) -> MirLowerResult<()> {
         match stmt {
             HirStmt::Let {
                 local_index,
@@ -400,7 +414,7 @@ impl<'a> MirLowerer<'a> {
                             _ => self.lower_expr(val)?,
                         }
                     } else {
-                        self.lower_expr(val)?
+                        self.lower_expr_for_slot(effective_declared_ty, val)?
                     };
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
@@ -506,6 +520,22 @@ impl<'a> MirLowerer<'a> {
                         && value_ty == TypeId::STRING
                         && super::array_move::is_fresh_string_expr(val))
                     .then_some(vreg);
+                    // Object release: the register is the result of the
+                    // `StructInit` just emitted (one `rt_alloc` block), not an
+                    // `@inject` constructor call or a builtin conversion.
+                    let fresh_object_vreg = if matches!(val.kind, HirExprKind::StructInit { .. })
+                        && self.array_move_sites.block_release_locals.contains(&local_idx)
+                    {
+                        self.with_func(|func, current_block| {
+                            func.block_mut(current_block).is_some_and(|block| {
+                                matches!(block.instructions.last(),
+                                    Some(MirInst::StructInit { dest, .. }) if *dest == vreg)
+                            })
+                        })?
+                        .then_some(vreg)
+                    } else {
+                        None
+                    };
 
                     // Wrap value in union if assigning to a union type
                     let vreg = self.emit_union_wrap_if_needed(effective_declared_ty, value_ty, vreg)?;
@@ -574,7 +604,9 @@ impl<'a> MirLowerer<'a> {
                     }
 
                     if self.block_array_release
-                        && (fresh_array_vreg == Some(vreg) || fresh_string_vreg == Some(vreg))
+                        && (fresh_array_vreg == Some(vreg)
+                            || fresh_string_vreg == Some(vreg)
+                            || fresh_object_vreg == Some(vreg))
                         && self.array_move_sites.block_release_locals.contains(&local_idx)
                     {
                         self.block_release_ready.insert(local_idx, effective_declared_ty);
@@ -607,7 +639,7 @@ impl<'a> MirLowerer<'a> {
                     self.record_len_local_source(*local_index, None);
                     self.record_array_capacity_local_source(*local_index, None);
                 }
-                let raw_val_reg = self.lower_expr(value)?;
+                let raw_val_reg = self.lower_expr_for_slot(target.ty, value)?;
                 // `z = 4` into an f32/f64 local or field is a float constant.
                 let val_reg = self.float_slot_from_int_literal(target.ty, value, raw_val_reg)?;
                 let ty = if val_reg != raw_val_reg { target.ty } else { value.ty };
@@ -979,7 +1011,34 @@ impl<'a> MirLowerer<'a> {
                             && self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(
                                 |ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::STRING),
                             );
-                        if is_u8_array_set {
+                        // `ty`, not `value.ty`: an integer literal was already
+                        // rewritten to a float constant for an f64 slot above.
+                        let is_f64_array_set = ty == TypeId::F64
+                            && matches!(
+                                index.ty,
+                                TypeId::I8
+                                    | TypeId::I16
+                                    | TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U8
+                                    | TypeId::U16
+                                    | TypeId::U32
+                                    | TypeId::U64
+                            )
+                            && self.is_f64_lane_array(receiver.ty);
+                        if is_f64_array_set {
+                            // Packed `[f64]` store: raw index, raw double, no
+                            // box. The runtime checks the layout, so a boxed
+                            // array behind a `[f64]` type still stores correctly.
+                            self.with_func(|func, current_block| {
+                                let block = func.block_mut(current_block).unwrap();
+                                block.instructions.push(MirInst::Call {
+                                    dest: None,
+                                    target: crate::mir::CallTarget::from_name("rt_typed_f64_set"),
+                                    args: vec![receiver_reg, index_reg, val_reg],
+                                });
+                            })?;
+                        } else if is_u8_array_set {
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1441,6 +1500,16 @@ impl<'a> MirLowerer<'a> {
             }
 
             HirStmt::Return(value) => {
+                // The innermost of an enclosing lambda / inlined example wins.
+                let lambda_depth = self.lambda_frames.len();
+                if let Some(scope) = self.example_scopes.last().copied() {
+                    if scope.lambda_depth == lambda_depth {
+                        return self.lower_example_return(value.as_ref(), scope);
+                    }
+                }
+                if let Some(frame) = self.lambda_frames.last().copied() {
+                    return self.lower_lambda_return(value.as_ref(), frame);
+                }
                 let ret_reg = if let Some(v) = value {
                     let reg = self.lower_expr(v)?;
                     // `fn give() -> i64?: return 7` returns into a tagged-value
@@ -1542,6 +1611,10 @@ impl<'a> MirLowerer<'a> {
                                 )
                             {
                                 Some("rt_typed_words_i64_push")
+                            } else if (args[0].ty == TypeId::F64 || Self::int_literal_value(&args[0]).is_some())
+                                && self.is_f64_lane_array(receiver.ty)
+                            {
+                                Some("rt_typed_f64_push")
                             } else {
                                 None
                             };
@@ -1554,18 +1627,21 @@ impl<'a> MirLowerer<'a> {
                             // `out.push(block_out[k])` stored 104 as 0x40).
                             let value_reg = if target == "rt_typed_bytes_u8_push" && args[0].ty == TypeId::ANY {
                                 self.unbox_scalar_for_raw_slot(TypeId::U8, TypeId::ANY, value_reg)?
+                            } else if target == "rt_typed_f64_push" {
+                                // `xs.push(3)` into `[f64]` pushes the float constant.
+                                self.float_slot_from_int_literal(TypeId::F64, &args[0], value_reg)?
                             } else {
                                 value_reg
                             };
-                            // The signed push has no known-slot variants: it always
+                            // The signed and f64 pushes have no known-slot variants: each always
                             // takes (array, value), so skip the append-index proof.
-                            let is_i64_push = target == "rt_typed_words_i64_push";
-                            let append_ptrs = if is_i64_push {
+                            let no_known_slot_push = matches!(target, "rt_typed_words_i64_push" | "rt_typed_f64_push");
+                            let append_ptrs = if no_known_slot_push {
                                 None
                             } else {
                                 self.active_array_append_ptrs(receiver)
                             };
-                            let append_index = if is_i64_push {
+                            let append_index = if no_known_slot_push {
                                 None
                             } else {
                                 append_ptrs
@@ -2495,7 +2571,10 @@ impl<'a> MirLowerer<'a> {
                 // generic read (their arrays have a different layout).
                 let typed_i64_read =
                     iterable_is_array && element_ty == crate::hir::TypeId::I64 && self.signed_word_lane;
-                let typed_word_read = typed_u64_read || typed_i64_read;
+                // A `[f64]` element is read raw through the packed-f64 accessor
+                // (it boxes nothing and falls back for a boxed array).
+                let typed_f64_read = iterable_is_array && self.is_f64_lane_array(iterable.ty);
+                let typed_word_read = typed_u64_read || typed_i64_read || typed_f64_read;
                 // Match lower_index_expr for `[u8]`: the typed accessor reads
                 // both packed bytes and tagged slots as a raw byte. The core-C
                 // rt_array_get returns packed bytes raw, so UnboxInt after it
@@ -2557,7 +2636,9 @@ impl<'a> MirLowerer<'a> {
                         let _ = boxed_idx;
                         block.instructions.push(MirInst::Call {
                             dest: Some(raw_element),
-                            target: crate::mir::CallTarget::from_name(if typed_i64_read {
+                            target: crate::mir::CallTarget::from_name(if typed_f64_read {
+                                "rt_typed_f64_at"
+                            } else if typed_i64_read {
                                 "rt_typed_words_i64_at"
                             } else if typed_u64_read {
                                 "rt_typed_words_u64_at"
@@ -2602,7 +2683,7 @@ impl<'a> MirLowerer<'a> {
                                 overflow: UnitOverflowBehavior::Wrap,
                             });
                         }
-                    } else if needs_float_unbox {
+                    } else if needs_float_unbox && !typed_f64_read {
                         block.instructions.push(MirInst::UnboxFloat {
                             dest: element,
                             value: raw_element,
@@ -2914,6 +2995,45 @@ impl<'a> MirLowerer<'a> {
     }
 
     fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        let is_object = self
+            .type_registry
+            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })));
+        if is_object {
+            // A struct/class literal is an `rt_alloc` block tagged with bit
+            // 0 (`compile_struct_init`, vtable header included); field access
+            // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
+            return self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let value = func.new_vreg();
+                let mask = func.new_vreg();
+                let base = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: value,
+                    addr,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::ConstInt {
+                    dest: mask,
+                    value: !0x7i64,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: base,
+                    op: BinOp::BitAnd,
+                    left: value,
+                    right: mask,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_free"),
+                    args: vec![base],
+                });
+            });
+        }
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
             let value = func.new_vreg();
@@ -2933,6 +3053,119 @@ impl<'a> MirLowerer<'a> {
                 });
             }
         })
+    }
+
+    /// A `return` inside a lambda body (`\:` lambda, trailing block) leaves
+    /// the LAMBDA's outlined function, typed by the return type that function
+    /// declares, and runs the lambda's own defers. It used to take the enclosing
+    /// function's path: `return 7` was boxed or bit-cast for the PARENT's slot
+    /// (`-> i64?` parent: 56), the parent's contracts and defers ran inside
+    /// the lambda, and a bare `return` became `Return(None)` in an outlined
+    /// function declared I64, which codegen lowers to the fail-fast `ud2` trap
+    /// (SIGILL, exit 132).
+    /// doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md
+    fn lower_lambda_return(
+        &mut self,
+        value: Option<&HirExpr>,
+        frame: super::lowering_core::LambdaFrame,
+    ) -> MirLowerResult<()> {
+        let ret_ty = frame.return_type;
+        let ret_reg = match value {
+            Some(v) => {
+                let reg = self.lower_expr(v)?;
+                let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
+                let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
+                Some(self.unbox_scalar_for_raw_slot(ret_ty, v.ty, reg)?)
+            }
+            // A bare `return` leaves with nil (Simple's missing value) where
+            // the body has a nil-like value: tagged nil for a nil/void/`any`
+            // body, false (0) for a bool body (raw in the I64 slot; tagged nil
+            // there would read as true). A bare `return` from a raw value body
+            // (`i64`, `f64`, a handle) has no value to give, so it keeps the
+            // codegen fail-fast trap instead of returning a made-up one.
+            None if matches!(frame.body_type, TypeId::VOID | TypeId::NIL | TypeId::ANY) => Some(self.lower_nil_expr()?),
+            None if frame.body_type == TypeId::BOOL => Some(self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt { dest, value: 0 });
+                dest
+            })?),
+            None => None,
+        };
+        // The lambda's own defers; its locals are outside the S2 array-release
+        // analysis (`array_move.rs` disqualifies lambda bodies) and its
+        // return-edge drops would only be scalar no-ops, so neither is emitted.
+        self.emit_deferred_blocks_from(frame.defer_depth)?;
+        self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block).unwrap();
+            block.terminator = Terminator::Return(ret_reg);
+        })?;
+        self.start_unreachable_block()
+    }
+
+    /// A `return` inside an inlined BDD example body leaves the EXAMPLE: the
+    /// HIR lowers `it "x": body` to `rt_bdd_it_start_rv`, body,
+    /// `rt_bdd_it_end` inline in the enclosing function (the JIT spec entry's
+    /// `main`), so a `return` there used to leave `main` itself, skipping
+    /// `rt_bdd_it_end` and every later example, and as `Return(None)` in a
+    /// non-void `main` it hit the codegen `ud2` trap (SIGILL, exit 132). The
+    /// value, if any, is evaluated for its effects and dropped. No defers or
+    /// array releases run here: the example's locals are the enclosing
+    /// function's locals and are released on its own exit.
+    fn lower_example_return(
+        &mut self,
+        value: Option<&HirExpr>,
+        scope: super::lowering_core::ExampleScope,
+    ) -> MirLowerResult<()> {
+        if let Some(v) = value {
+            self.lower_expr(v)?;
+        }
+        self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block).unwrap();
+            block.terminator = Terminator::Jump(scope.exit);
+        })?;
+        self.start_unreachable_block()
+    }
+
+    /// `Some(true)` for the `rt_bdd_it_start_rv` statement that opens an
+    /// inlined BDD example, `Some(false)` for the `rt_bdd_it_end` that closes
+    /// it (see `lower_example_return`).
+    fn bdd_example_marker(stmt: &HirStmt) -> Option<bool> {
+        match stmt {
+            HirStmt::Expr(HirExpr {
+                kind: HirExprKind::BuiltinCall { name, .. },
+                ..
+            }) => match name.as_str() {
+                "rt_bdd_it_start_rv" => Some(true),
+                "rt_bdd_it_end" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// After `rt_bdd_it_start_rv`: reserve the example's exit block.
+    fn open_example_scope(&mut self) -> MirLowerResult<()> {
+        let exit = self.with_func(|func, _| func.new_block())?;
+        self.example_scopes.push(super::lowering_core::ExampleScope {
+            exit,
+            lambda_depth: self.lambda_frames.len(),
+        });
+        Ok(())
+    }
+
+    /// Before `rt_bdd_it_end`: fall into the exit block and continue there. An
+    /// end with no open scope at this lambda depth is left alone.
+    fn close_example_scope(&mut self) -> MirLowerResult<()> {
+        let Some(scope) = self.example_scopes.last().copied() else {
+            return Ok(());
+        };
+        if scope.lambda_depth != self.lambda_frames.len() {
+            return Ok(());
+        }
+        self.example_scopes.pop();
+        self.finalize_block_jump(scope.exit)?;
+        self.set_current_block(scope.exit)
     }
 
     /// S2 exit-edge release: `stmt` is a `return` / `break` / `continue`
