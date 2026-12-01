@@ -2014,6 +2014,8 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cuda_device_get", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_identity", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_processing_device_snapshot_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_processing_buffer_probe_begin_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_processing_buffer_probe_drain_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_name", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_compute_capability", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_vulkan_interop_supported", &[I64], &[I64]),

@@ -2176,7 +2176,15 @@ GPU_CALL1(int64_t, rt_cuda_device_get, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_
 GPU_CALL1(int64_t, rt_cuda_device_compute_capability, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_compute_capability", 0, int64_t)
 GPU_CALL1(int64_t, rt_cuda_device_identity, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_device_identity", 0, int64_t)
 /* Optional capability query: deliberately absent from mandatory exports. */
-GPU_CALL3(int64_t, rt_cuda_processing_device_snapshot_v1, SIMPLE_GPU_BACKEND_CUDA, "rt_cuda_processing_device_snapshot_v1", -3, int64_t, int64_t, int64_t)
+int64_t rt_cuda_processing_device_snapshot_v1(int64_t ordinal, int64_t output, int64_t size) {
+    typedef int64_t (*Snapshot)(int64_t, int64_t, int64_t);
+    SimpleGpuCallPinV1 pin;
+    if (!simple_gpu_call_acquire_v1(SIMPLE_GPU_BACKEND_CUDA,
+            "rt_cuda_processing_device_snapshot_v1", &pin)) return -3;
+    int64_t status = ((Snapshot)pin.symbol)(ordinal, output, size);
+    simple_gpu_call_release_v1(&pin);
+    return status;
+}
 
 typedef struct SimpleCudaProcessingBufferLeaseV1 {
     SimpleGpuProviderState *provider;

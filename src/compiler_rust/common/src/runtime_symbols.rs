@@ -1892,6 +1892,8 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     "rt_cuda_device_count",
     "rt_cuda_device_identity",
     "rt_cuda_processing_device_snapshot_v1",
+    "rt_cuda_processing_buffer_probe_begin_v1",
+    "rt_cuda_processing_buffer_probe_drain_v1",
     "rt_cuda_device_name",
     "rt_cuda_vulkan_interop_supported",
     "rt_cuda_import_external_memory_fd",

@@ -46,6 +46,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
+#[cfg(feature = "cuda")]
+use crate::cuda_processing_buffer_probe::CudaProcessingBufferAttemptV1;
 use crate::value::{byte_array_bytes, RuntimeValue};
 
 /// CUDA error codes (subset)
@@ -1983,19 +1985,11 @@ unsafe extern "C" fn simple_cuda_processing_context_stack_v1(action: i64, contex
     unsafe { processing_context_stack_v1(action, context) }
 }
 
-/// An optional native-provider callback. The host pins the exact provider
-/// generation and retains this state until the callback reports it empty.
-#[repr(C)]
-#[cfg(feature = "cuda")]
-struct CudaProcessingBufferAttemptV1 {
-    uuid: [u8; 16],
-    context: u64,
-    allocation: u64,
-}
-
+/// The hosted C lane calls this under its retained provider mapping. The
+/// Rust lane hosts the same callback in its process-lifetime CUDA runtime.
 #[no_mangle]
 #[cfg(feature = "cuda")]
-unsafe extern "C" fn simple_cuda_processing_buffer_attempt_v1(
+pub(crate) unsafe extern "C" fn simple_cuda_processing_buffer_attempt_v1(
     ordinal: i64,
     requested_bytes: i64,
     attempt: *mut CudaProcessingBufferAttemptV1,
