@@ -192,3 +192,39 @@ of a comparison use the same font at the same size.
   warm up first.
 - The SimpleOS `Compositor` and `DesktopShell` GUI paths are still CPU-only.
   GPU backends are refused in-guest (`engine2d_baremetal_hardware_refusal`).
+
+## Warm-frame hot path on html.html (2026-12-01)
+
+- Measured in the seed interpreter (`SIMPLE_EXECUTION_MODE=interpreter`,
+  `SIMPLE_WEB_HIDE_SCROLLBARS=1`, `SIMPLE_TIMEOUT_SECONDS=0`) with
+  `examples/06_io/ui/web_render_page_bench.spl` at 900x760. A warm frame is
+  paint only (the layout/Draw IR cache hits).
+  - Vulkan warm frame: ~1.91 s -> ~1.28 s.
+  - cpu_simd: unchanged at ~1.2-1.27 s.
+  - The frames are byte-identical (`cmp`) at 900x760 and at 3840x2160.
+- **Fix 1.** `vulkan_font_pixels_checksum` cost ~675 ms of the Vulkan frame.
+  - It runs on every readback through `vulkan_font_promote_flushed_batch`.
+  - It was an indexed i64 FNV walk; it is now a `for px in pixels` u64 loop.
+  - The output bits are the same, pinned in `backend_vulkan_font_spec`.
+- **Fix 2.** `_draw_shadow_rect_device` built both coverage profiles over the
+  whole padded shadow region.
+  - Two catalog sections are ~10,000 px tall, so that was 10,058 rows (~287 ms).
+  - It now crops to the surface first, as `emu_draw_shadow_rect_outside` does.
+  - It uses the global-coordinate `engine2d_blur_step_profile`, which is
+    translation invariant.
+  - Spec: `backend_vulkan_shadow_frame_crop_spec`. A wrong profile origin
+    fails 3 of its 5 examples.
+- Trap: in the default hybrid mode the same page renders in 50-120 ms. Run in
+  interpreter mode, or these costs are invisible.
+- Trap: the interim seed `f43f68c218e` has no `vulkan` cargo feature, so a
+  Vulkan run quietly falls back. Use a `--features vulkan` seed and set
+  `SIMPLE_2D_BACKEND_STRICT=1`.
+- Remaining warm cpu_simd cost (~1.26 s), ranked:
+  1. Styled rects ~605 ms: box background 282, shadow 139, borders 116,
+     typed parse 79.
+  2. Text ~485 ms: `draw_text_with_advances` 317, `select_font` 89.
+     - 17 face switches per frame each re-parse the font (~4.8 ms each).
+     - A per-face parsed-font cache is the next win.
+  3. Style-property linear scans ~100 ms.
+     - A typed-binding variant is ~2x faster.
+     - The binding is deliberate native hardening (4d3f37e3e9e), so it was left alone.

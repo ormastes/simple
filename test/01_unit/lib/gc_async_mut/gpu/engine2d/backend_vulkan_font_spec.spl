@@ -55,6 +55,19 @@ use std.common.crypto.sha256.{sha256_text, sha256_u8_hex}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION, font_atlas_composite_vulkan_glsl_source}
 
 
+# The indexed i64 FNV-1a walk `vulkan_font_pixels_checksum` used before its
+# `for`/u64 rewrite (2026-12-01); the rewrite must give the same bits.
+fn _reference_pixels_checksum(pixels: [u32]) -> i64:
+    if pixels.len() == 0:
+        return 0
+    var checksum: i64 = -3750763034362895579
+    var i: i64 = 0
+    while i < pixels.len():
+        checksum = checksum xor (pixels[i] as i64)
+        checksum = ((checksum as u64) * (1099511628211 as u64)) as i64
+        i = i + 1
+    checksum
+
 fn _font_quad_batch(version: i64) -> FontRenderBatch:
     FontRenderBatch(program_version: version, font_identity: "unit-font", face_generation: 1,
         valid: true, atlas_width: 1, atlas_height: 1, atlas_pixels: [0xffffffffu32],
@@ -130,6 +143,26 @@ describe "Vulkan font atlas composite companion":
         expect(first).to_not_equal(0)
         expect(vulkan_font_pixels_checksum([0u32, 1u32])).to_equal(first)
         assert_not_equal(vulkan_font_pixels_checksum([1u32, 0u32]), first)
+
+    it "keeps the FNV-1a bits of the indexed walk it replaced":
+        step("Checksum fixed streams and a mixed 4099-word frame with both walks")
+        # @req REQ-GPU-VKFONT-005
+        # oracle: values printed by the pre-2026-12-01 indexed i64 walk
+        expect(vulkan_font_pixels_checksum([0u32, 1u32])).to_equal(590682968308805178)
+        expect(vulkan_font_pixels_checksum([0xFFFFFFFFu32])).to_equal(7718450949043144302)
+        var frame: [u32] = [0xFFEEF2FFu32; 4099]
+        var i: i64 = 0
+        while i < 4099:
+            if i % 7 == 0:
+                frame[i] = (i as u32) * 2654435761u32
+            if i % 13 == 0:
+                frame[i] = 0xFFFFFFFFu32
+            if i % 29 == 0:
+                frame[i] = 0u32
+            i = i + 1
+        expect(vulkan_font_pixels_checksum(frame)).to_equal(_reference_pixels_checksum(frame))
+        expect(vulkan_font_pixels_checksum([0x80000000u32, 7u32, 0x7FFFFFFFu32])).to_equal(
+            _reference_pixels_checksum([0x80000000u32, 7u32, 0x7FFFFFFFu32]))
 
     it "requires exact packed pixel equality for parity":
         step("Compare pixel streams that are equal, differ in one pixel, and differ in length")
