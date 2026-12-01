@@ -1017,3 +1017,72 @@ was removed: it discarded value-returning `merge` results. Bug:
   (W1006); pin field stores through a `me` method of a class.
 - Specs: `jit_block_array_release_s3_spec.spl`, `array_release_tests.rs`
   (`s3_*`). Design section 5b.
+
+## 2026-12-01 — pure-Simple twin frees consumed string temporaries (Lane P)
+
+- Bug: `doc/08_tracking/bug/pure_simple_twin_string_temporaries_never_dropped_2026-12-01.md`;
+  port of the seed's #13318. After each `rt_strcat_tagged` (`+` arm and
+  `lower_string_interpolation` in `_MirLoweringExpr/expr_dispatch.spl`, `+=`
+  in `mir_lowering_stmts.spl` `lower_compound_combine`) the lowering calls
+  `rt_string_free` on consumed operands marked in `fresh_text_temps`: concat
+  results, scalar renders made by `coerce_concat_operand`, interpolation
+  segments. A pass-through operand is freed only when its HIR expression is a
+  `+` or an interpolated literal (`hir_expr_is_fresh_text`), so a let-bound
+  value that reuses the temp's LocalId is never freed.
+- Trap: `MirInstKind.Drop` is a no-op in LLVM codegen; emit the runtime call.
+- Trap: never mark `rt_value_to_string` / `rt_to_string` results fresh: the C
+  runtime returns a string argument unchanged.
+- Trap: every new runtime symbol the lowering emits for all lanes must also be
+  in `baremetal_runtime_symbol_names_v1` and `bm_rt.spl` / `bm_rt32.spl`
+  (here a no-op `rt_string_free`; the arena has no per-object free).
+- Gap: `s += "x{i}"` keeps the right-hand interpolation (no HIR expression at
+  `lower_compound_combine`). The twin lowers `"{x:.2}"` with no renderer and
+  no concat (seen 2026-12-01).
+- Spec: `test/01_unit/compiler/mir/string_temp_drop_spec.spl` (asserts no MIR
+  lowering errors, so a fixture that fails to lower cannot pass vacuously).
+
+## 2026-12-01 — JIT block-end release of struct/class locals
+
+- A struct/class literal is `MirInst::StructInit` -> `rt_alloc` block tagged
+  with bit 0 (vtable at offset 0 of the same block). Nothing freed it before
+  its transient scope ended: ~72 bytes per instance, linear
+  (bug `seed_jit_class_instance_never_freed_2026-12-01.md`).
+- `ReleaseScan.obj_init_ok`: a local whose single `Let` is a `StructInit` of
+  exactly its non-generic, non-snapshot `HirType::Struct` joins the S1
+  candidates. Its only allowed mention is `p.f` (read or write target) at
+  the declared field type (`object_field_access`); method receivers
+  (including a user `len()`), index, arguments, aliases, stores and returns
+  all mark it bad. Summary modes (`deps`, `fresh`) skip it. `&p.f` and `new &T(p.f)` disqualify; any `defer` already poisons the function.
+- Lowering trusts the slot only when the stored register is the `dest` of the
+  `StructInit` just emitted (not an `@inject` constructor call). Release =
+  `Load(I64)`, `& !0x7`, `rt_free` (no new `rt_*` symbol).
+- Not covered: receivers, call arguments, factory results, unbound
+  temporaries, module-init loops, and the field values of a freed block.
+- Specs: `jit_block_object_release_spec.spl` (RSS budget + escape cases; run
+  it with `SIMPLE_MEM_HARDEN=1` too), `object_release_tests.rs`.
+
+## 2026-12-01 — `return` inside a lambda or an inlined `it` is scoped to it
+
+Two lowering contexts look like a function body but are not one. (1) A lambda
+body is lowered into the PARENT's blocks and outlined later, so
+`HirStmt::Return` there used to read the parent's `return_type`, contracts,
+defers and drops. A bare `return` in a nil-bodied lambda became `Return(None)`
+in an outlined function declared I64, which codegen lowers to `ud2` (SIGILL,
+exit 132). `return 7` was boxed for a `-> i64?` parent and came back as 56.
+(2) On the JIT spec entry an sspec `it` is INLINED into `main`, between
+`rt_bdd_it_start_rv` and `rt_bdd_it_end`, so its `return` left `main`.
+
+The fix: `lambda_frames` (whose declared type comes from
+`codegen::lambda_outlined_return_type`, the same rule as
+`create_outlined_function`) plus `lower_lambda_return`, and `example_scopes`
+plus `lower_example_return`, which jumps to the block holding
+`rt_bdd_it_end`. The innermost scope wins. A lambda's `defer` is scoped to the lambda
+(depth recorded on entry, run on every lambda exit, stack truncated after), and
+generator/future bodies hide both scope stacks (`lower_outlined_body_expr`).
+Because an example `return` skips forward over spliced `Let`s, `ExitReleaseWalk`
+denies S1 release for `Let`s declared directly in a list holding
+`rt_bdd_it_start_rv` (they leak; releasing them double-freed in a loop), and
+`compute_struct_return_releases` skips such lists for the returned-struct plan.
+Spec:
+`test/01_unit/compiler/driver/jit_lambda_early_return_spec.spl`. Bug:
+`doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md`.

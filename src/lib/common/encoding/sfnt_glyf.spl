@@ -4323,3 +4323,187 @@ pub fn sfnt_glyf_measure_codepoint_advances_kerned(blob: [u8], codepoints: [i64]
                 advs[ci - 1] = advs[ci - 1] + (kern_milli as f64) / 1000.0
         ci = ci + 1
     advs
+
+# Underline skip-ink (`text-decoration-skip-ink: auto`): for each codepoint of a
+# run, the x interval its UNHINTED outline covers inside the horizontal band
+# [band_top_milli, band_bottom_milli] (milli px below the baseline, y down), as
+# Skia's `SkGlyph::ensureIntercepts` answers it for `SkTextBlob::getIntercepts`:
+# the band's top and bottom lines cut every line and quadratic segment, and
+# every on- or off-curve point strictly inside the band widens the interval.
+# Returns two milli-px values per codepoint, relative to the RUN origin (the
+# glyph's pen is the sum of the earlier `hmtx` advances plus the `kern` pairs
+# of `kern_info`, from `sfnt_blob_kern_face_info(blob)`, which the caller keeps
+# with its blob); a codepoint whose outline misses the band gives left > right.
+# [] when any codepoint has no glyph in this face or is a bidi control.
+# The directory and outlines come from the parse memo.
+# reason: an SFNT blob, codepoints and milli-px band edges are the font-table domain.
+# @allow(primitive_api)
+pub fn sfnt_glyph_band_intercepts_milli(blob: [u8], kern_info: [i64], codepoints: [i64], size_milli: i64, band_top_milli: i64, band_bottom_milli: i64) -> [i64]:
+    var out: [i64] = []
+    if codepoints.len() == 0 or blob.len() == 0 or size_milli <= 0 or band_bottom_milli <= band_top_milli:
+        return out
+    val font = match _sfnt_font_memo(blob):
+        Some(value): value
+        None: return out
+    val head_table = match find_table(font, 1751474532):
+        Some(value): value
+        None: return out
+    val hhea_table = match find_table(font, 1751672161):
+        Some(value): value
+        None: return out
+    if not _table_is_bounded(font, head_table, 54) or not _table_is_bounded(font, hhea_table, 36):
+        return out
+    val units_per_em = read_u16_be(font.blob, head_table.offset as i64 + 18) as i64
+    val long_metrics = read_u16_be(font.blob, hhea_table.offset as i64 + 34) as i64
+    if units_per_em <= 0 or long_metrics <= 0:
+        return out
+    val size_px = size_milli as f64 / 1000.0
+    val n = codepoints.len()
+    var gids: [i64] = [0; n]
+    sfnt_cmap_glyph_ids_into(font, codepoints, gids)
+    # A run with any codepoint this face has no glyph for is either painted in
+    # a fallback face (CJK, Hangul, emoji, symbols, a kana sound mark, U+FEFF)
+    # or advanced by the painter differently from this walk's `.notdef`
+    # (U+FE0F ~12 px, a `pre` tab or U+2060 ~4 px at 16 px), and a bidi control
+    # moves the painted ink though its own pen does not: answer no intercepts.
+    if not _band_gids_cover(codepoints, gids, false):
+        return out
+    val scale = size_px / units_per_em as f64
+    # The band in font units, y up: below the baseline is negative.
+    val lo = 0.0 - (band_bottom_milli as f64 / 1000.0) / scale
+    val hi = 0.0 - (band_top_milli as f64 / 1000.0) / scale
+    val kerned = kern_info.len() >= 4
+    var pen = 0.0
+    var ci: i64 = 0
+    while ci < n:
+        val gid = if gids[ci] > 0: gids[ci] else: 0
+        var left = 1.0
+        var right = 0.0
+        if gid > 0:
+            match _sfnt_outline_memo(font, gid as u32):
+                Some(outline):
+                    val span = _band_intercept(outline.commands, lo, hi)
+                    if span.len() == 2:
+                        left = span[0] * scale
+                        right = span[1] * scale
+                None: ()
+        out.push(((pen + left) * 1000.0).round() as i64)
+        out.push(((pen + right) * 1000.0).round() as i64)
+        val metric = _hmtx(font, long_metrics, gid as u32)
+        pen = pen + (if metric.is_some(): (metric.unwrap()[0] as f64) * scale else: size_px * 0.6)
+        if kerned and ci + 1 < n and gid > 0 and gids[ci + 1] > 0:
+            val kern_milli = sfnt_kern_face_pair_size_milli_px(blob, kern_info, gid, gids[ci + 1], size_milli)
+            if kern_milli != 0:
+                pen = pen + (kern_milli as f64) / 1000.0
+        ci = ci + 1
+    out
+
+# Whether the face in `blob` has a glyph for every codepoint of a `#text`
+# node's whole text, with no bidi control (`_band_codepoint_bidi_control`);
+# only source whitespace that layout collapses before it reaches a run (tab,
+# newline, form feed, carriage return) may lack a glyph. False for an
+# unreadable blob. Skip-ink asks it once per node before cutting any line.
+# reason: an SFNT blob and Unicode codepoints are the font-table domain.
+# @allow(primitive_api)
+pub fn sfnt_blob_covers_codepoints(blob: [u8], codepoints: [i64]) -> bool:
+    if blob.len() == 0:
+        return false
+    val font = match _sfnt_font_memo(blob):
+        Some(value): value
+        None: return false
+    var gids: [i64] = [0; codepoints.len()]
+    sfnt_cmap_glyph_ids_into(font, codepoints, gids)
+    _band_gids_cover(codepoints, gids, true)
+
+# `node_text`: the codepoints are a whole source text node, whose collapsible
+# whitespace never reaches a run; for a run (`false`) every codepoint needs a
+# glyph, since a `pre` tab that does reach it is advanced by the painter, not
+# by `hmtx`.
+fn _band_gids_cover(codepoints: [i64], gids: [i64], node_text: bool) -> bool:
+    var i: i64 = 0
+    while i < codepoints.len():
+        val cp = codepoints[i]
+        if _band_codepoint_bidi_control(cp):
+            return false
+        if gids[i] <= 0 and not (node_text and (cp == 9 or cp == 10 or cp == 12 or cp == 13)):
+            return false
+        i = i + 1
+    true
+
+# ALM, LRM / RLM, the embeddings and overrides U+202A..202E and the isolates
+# U+2066..2069: the painter moves later ink for them (U+200E ~4 px left at
+# 16 px) while the pen walk does not, whether or not the face maps them.
+fn _band_codepoint_bidi_control(cp: i64) -> bool:
+    cp == 0x061C or cp == 0x200E or cp == 0x200F or (cp >= 0x202A and cp <= 0x202E) or
+        (cp >= 0x2066 and cp <= 0x2069)
+
+# [min x, max x] of the outline inside lo < y < hi (font units), [] if none.
+fn _band_intercept(commands: [SfntGlyfCommand], lo: f64, hi: f64) -> [f64]:
+    var span: [f64] = [1.0e30, -1.0e30]
+    var sx = 0.0
+    var sy = 0.0
+    var cx = 0.0
+    var cy = 0.0
+    for command in commands:
+        if command.verb == SFNT_GLYF_MOVE:
+            sx = command.x1
+            sy = command.y1
+            cx = sx
+            cy = sy
+        elif command.verb == SFNT_GLYF_LINE or command.verb == SFNT_GLYF_CLOSE:
+            val ex = if command.verb == SFNT_GLYF_LINE: command.x1 else: sx
+            val ey = if command.verb == SFNT_GLYF_LINE: command.y1 else: sy
+            _band_line(span, cx, cy, ex, ey, lo)
+            _band_line(span, cx, cy, ex, ey, hi)
+            _band_point(span, cx, cy, lo, hi)
+            _band_point(span, ex, ey, lo, hi)
+            cx = ex
+            cy = ey
+        elif command.verb == SFNT_GLYF_QUAD:
+            _band_quad(span, cx, cy, command.x1, command.y1, command.x2, command.y2, lo)
+            _band_quad(span, cx, cy, command.x1, command.y1, command.x2, command.y2, hi)
+            _band_point(span, cx, cy, lo, hi)
+            _band_point(span, command.x1, command.y1, lo, hi)
+            _band_point(span, command.x2, command.y2, lo, hi)
+            cx = command.x2
+            cy = command.y2
+    if span[0] > span[1]:
+        return []
+    span
+
+fn _band_widen(mut span: [f64], x: f64):
+    if x < span[0]:
+        span[0] = x
+    if x > span[1]:
+        span[1] = x
+
+fn _band_point(mut span: [f64], x: f64, y: f64, lo: f64, hi: f64):
+    if y > lo and y < hi:
+        _band_widen(span, x)
+
+fn _band_line(mut span: [f64], x0: f64, y0: f64, x1: f64, y1: f64, y: f64):
+    val dy = y1 - y0
+    if dy == 0.0:
+        return
+    val t = (y - y0) / dy
+    if t >= 0.0 and t <= 1.0:
+        _band_widen(span, x0 + t * (x1 - x0))
+
+fn _band_quad(mut span: [f64], x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, y: f64):
+    val a = y0 - 2.0 * y1 + y2
+    val b = 2.0 * (y1 - y0)
+    val c = y0 - y
+    var roots: [f64] = []
+    if a == 0.0:
+        if b != 0.0:
+            roots.push(0.0 - c / b)
+    else:
+        val disc = b * b - 4.0 * a * c
+        if disc >= 0.0:
+            val sq = disc.sqrt()
+            roots.push((0.0 - b + sq) / (2.0 * a))
+            roots.push((0.0 - b - sq) / (2.0 * a))
+    for t in roots:
+        if t >= 0.0 and t <= 1.0:
+            val u = 1.0 - t
+            _band_widen(span, u * u * x0 + 2.0 * u * t * x1 + t * t * x2)

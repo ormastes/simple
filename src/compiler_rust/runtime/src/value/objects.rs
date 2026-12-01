@@ -782,6 +782,7 @@ pub extern "C" fn rt_unwrap_or_trap(value: RuntimeValue) -> RuntimeValue {
     // "called unwrap on None" for a runtime flat-nil receiver.
     if value.is_nil() {
         eprintln!("error: called unwrap on None");
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
     let Some(p) = get_typed_ptr::<RuntimeEnum>(value, HeapObjectType::Enum) else {
@@ -797,6 +798,7 @@ pub extern "C" fn rt_unwrap_or_trap(value: RuntimeValue) -> RuntimeValue {
         }
         if discriminant == hash_variant_discriminant("None") {
             eprintln!("error: called unwrap on None");
+            crate::sandbox_exit::before_fatal();
             std::process::abort();
         }
         return value;
@@ -808,6 +810,7 @@ pub extern "C" fn rt_unwrap_or_trap(value: RuntimeValue) -> RuntimeValue {
         }
         if discriminant == hash_variant_discriminant("Err") {
             eprintln!("error: called unwrap on Err");
+            crate::sandbox_exit::before_fatal();
             std::process::abort();
         }
     }
@@ -887,6 +890,7 @@ pub extern "C" fn rt_expect_or_trap(value: RuntimeValue, msg: RuntimeValue) -> R
             String::from_utf8_lossy(bytes).into_owned()
         };
         eprintln!("{message}");
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     };
 

@@ -1,9 +1,48 @@
 #!/bin/sh
+# Compatibility storage helper for tool wrappers.
+# Validates segment names and reconciles worktree ownership against markers
+# rather than blindly trusting inherited SIMPLE_WORKTREE_STORAGE_ROOT across worktrees.
+
+simple_tool_validate_segment() {
+    _seg=$1
+    case "$_seg" in
+        ""|.|..|*[!A-Za-z0-9._-]*|*.) return 1 ;;
+    esac
+    if [ "${#_seg}" -gt 120 ]; then
+        return 1
+    fi
+    _upper=$(printf '%s' "$_seg" | tr '[:lower:]' '[:upper:]')
+    case "$_upper" in
+        CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]) return 1 ;;
+    esac
+    return 0
+}
+
+simple_tool_worktree_owner_check() {
+    _wt_root=$1
+    _wt_storage=$2
+    _marker="$_wt_storage/.simple-storage-root-v1"
+    [ -f "$_marker" ] || return 0
+    _recorded=$(awk -F= '$1 == "worktree_repo" { print substr($0, index($0, "=") + 1); exit }' "$_marker" 2>/dev/null || true)
+    if [ -n "$_recorded" ]; then
+        _cur_real=$(CDPATH= cd -- "$_wt_root" 2>/dev/null && pwd -P || printf '%s' "$_wt_root")
+        if [ "$_recorded" != "$_cur_real" ]; then
+            echo "storage-roots: ERROR: SIMPLE_WORKTREE_STORAGE_ROOT ($_wt_storage) is owned by another worktree ($_recorded != $_cur_real)" >&2
+            return 2
+        fi
+    fi
+    return 0
+}
 
 simple_tool_storage_init() {
     simple_tool_root=$1
     simple_tool_id=$2
+    simple_tool_validate_segment "$simple_tool_id" || {
+        echo "storage-roots: ERROR: invalid tool identifier: $simple_tool_id" >&2
+        return 2
+    }
     : "${SIMPLE_WORKTREE_STORAGE_ROOT:=$simple_tool_root/.simple/storage}"
+    simple_tool_worktree_owner_check "$simple_tool_root" "$SIMPLE_WORKTREE_STORAGE_ROOT" || return $?
     if [ -z "${SIMPLE_USER_STORAGE_ROOT:-}" ]; then
         case $(uname -s 2>/dev/null || printf unknown) in
             Darwin) SIMPLE_USER_STORAGE_ROOT=${HOME:?HOME is required}/Library/Caches/simple/storage ;;
@@ -20,6 +59,10 @@ simple_tool_storage_init() {
 
 simple_tool_mktemp_dir() {
     operation=$1
+    simple_tool_validate_segment "$operation" || {
+        echo "storage-roots: ERROR: invalid operation segment: $operation" >&2
+        return 2
+    }
     mkdir -p "$SIMPLE_TOOL_TMP_ROOT/$operation"
     mktemp -d "$SIMPLE_TOOL_TMP_ROOT/$operation/session.XXXXXX"
 }

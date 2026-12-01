@@ -339,6 +339,61 @@ bootstrap_tree_rss_probe_host() {
   bootstrap_tree_rss_host_total_source=unknown
 }
 
+# Enclosing cgroup v2 memory limit (2026-12-01). /proc/meminfo is the HOST;
+# a lane that wraps the bootstrap in `systemd-run --user --scope -p
+# MemoryMax=18G` is bounded by the scope, which /proc/meminfo never shows.
+# Measured that day on the 121 GiB aarch64 host: the whole-build plan priced
+# a 41943040 KiB cap from host MemAvailable inside an 18 GiB scope, the
+# kernel memcg OOM killer killed compiler.snapshot at anon-rss 18.5 GiB
+# 7-20 min into stage2-compiler-tests, and systemd (DefaultOOMPolicy=stop)
+# then stopped the scope with SIGTERM, so the run ended as
+# "VERDICT - ABORTED ... exit=143 signal=TERM" with no RSS-cap receipt.
+# Four runs (three lanes) died that way. Sets bootstrap_tree_rss_cgroup_limit_kib
+# (smallest memory.max on the path from the process's cgroup to the root,
+# empty when unlimited or not cgroup v2), bootstrap_tree_rss_cgroup_current_kib
+# (memory.current minus memory.stat `file` of that cgroup: page cache from the
+# earlier cargo/Stage 2 build is reclaimable, as MemAvailable treats it) and
+# bootstrap_tree_rss_cgroup_limit_path. Test hooks, honoured only with
+# BOOTSTRAP_TREE_RSS_TEST_FIXTURE=1: BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT (stands
+# in for /sys/fs/cgroup) and BOOTSTRAP_TREE_RSS_CGROUP_SELF (/proc/self/cgroup).
+bootstrap_tree_rss_probe_cgroup() {
+  bootstrap_tree_rss_cgroup_limit_kib=
+  bootstrap_tree_rss_cgroup_current_kib=
+  bootstrap_tree_rss_cgroup_limit_path=
+  btr_cg_fs=/sys/fs/cgroup
+  btr_cg_self=/proc/self/cgroup
+  if [ "${BOOTSTRAP_TREE_RSS_TEST_FIXTURE:-}" = 1 ]; then
+    btr_cg_fs=${BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT:-$btr_cg_fs}
+    btr_cg_self=${BOOTSTRAP_TREE_RSS_CGROUP_SELF:-$btr_cg_self}
+  fi
+  [ -r "$btr_cg_self" ] || return 0
+  btr_cg_path=$(sed -n 's/^0:://p' "$btr_cg_self" 2>/dev/null | head -n 1)
+  case "$btr_cg_path" in /*) ;; *) return 0 ;; esac
+  while :; do
+    btr_cg_max=
+    [ -r "$btr_cg_fs$btr_cg_path/memory.max" ] &&
+      btr_cg_max=$(cat "$btr_cg_fs$btr_cg_path/memory.max" 2>/dev/null)
+    if bootstrap_tree_rss_is_uint "$btr_cg_max" 18; then
+      btr_cg_kib=$((btr_cg_max / 1024))
+      if [ -z "$bootstrap_tree_rss_cgroup_limit_kib" ] ||
+         [ "$btr_cg_kib" -lt "$bootstrap_tree_rss_cgroup_limit_kib" ]; then
+        bootstrap_tree_rss_cgroup_limit_kib=$btr_cg_kib
+        bootstrap_tree_rss_cgroup_limit_path=$btr_cg_path
+        btr_cg_cur=$(cat "$btr_cg_fs$btr_cg_path/memory.current" 2>/dev/null) || btr_cg_cur=
+        btr_cg_file=$(sed -n 's/^file //p' "$btr_cg_fs$btr_cg_path/memory.stat" 2>/dev/null | head -n 1)
+        bootstrap_tree_rss_is_uint "$btr_cg_file" 18 || btr_cg_file=0
+        bootstrap_tree_rss_cgroup_current_kib=0
+        if bootstrap_tree_rss_is_uint "$btr_cg_cur" 18 && [ "$btr_cg_cur" -gt "$btr_cg_file" ]; then
+          bootstrap_tree_rss_cgroup_current_kib=$(((btr_cg_cur - btr_cg_file) / 1024))
+        fi
+      fi
+    fi
+    [ "$btr_cg_path" != / ] && [ -n "$btr_cg_path" ] || break
+    btr_cg_path=${btr_cg_path%/*}
+    [ -n "$btr_cg_path" ] || btr_cg_path=/
+  done
+}
+
 # bootstrap_tree_rss_ceiling_kib JOBS HOST_TOTAL_KIB -> hard ceiling. JOBS 0
 # (undeclared) or an empty HOST_TOTAL_KIB yields the static ceiling.
 bootstrap_tree_rss_ceiling_kib() {
@@ -970,6 +1025,29 @@ bootstrap_tree_rss_whole_build_plan() {
     bootstrap_tree_rss_refusal="tree RSS policy: whole-build phase needs host RAM evidence (host RAM unknown via ${bootstrap_tree_rss_host_total_source}): one full-CLI build worker requires ${btr_wb_one} KiB (${btr_wb_price}) and cannot be bounded without the host total"
     return 1
   }
+  # Enclosing cgroup limit (bootstrap_tree_rss_probe_cgroup). A host-memory
+  # fixture run probes it only with its own cgroup fixture, so selftests stay
+  # independent of the scope that runs them.
+  bootstrap_tree_rss_cgroup_limit_kib=
+  btr_wb_cg_note=
+  if [ -z "${BOOTSTRAP_TREE_RSS_MEMINFO_PATH+x}" ] || [ -n "${BOOTSTRAP_TREE_RSS_CGROUP_SELF:-}" ]; then
+    bootstrap_tree_rss_probe_cgroup
+  fi
+  if [ -n "$bootstrap_tree_rss_cgroup_limit_kib" ]; then
+    btr_wb_cg_need=$((BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB + BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB))
+    [ "$bootstrap_tree_rss_cgroup_limit_kib" -ge "$btr_wb_cg_need" ] || {
+      bootstrap_tree_rss_refusal="tree RSS policy: whole-build phase runs in cgroup ${bootstrap_tree_rss_cgroup_limit_path} with memory.max ${bootstrap_tree_rss_cgroup_limit_kib} KiB, below one full-CLI build worker's floor ${btr_wb_cg_need} KiB (base ${BOOTSTRAP_TREE_RSS_PHASE_BASE_KIB} + worker floor ${BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB}); the memcg OOM killer would end the phase and systemd would report it as SIGTERM (exit 143). Raise the scope limit (systemd-run -p MemoryMax) well above ${btr_wb_one} KiB (one worker at floor x margin): the plan still keeps 3/4 of available and the host reserve inside the scope"
+      return 1
+    }
+    # Only AVAILABLE is clamped: every plan budget is already bounded by 3/4
+    # of it, and pricing host_pct off the scope would demote a dedicated
+    # scope to small-host mode.
+    btr_wb_cg_free=$((bootstrap_tree_rss_cgroup_limit_kib - bootstrap_tree_rss_cgroup_current_kib))
+    if [ -z "$bootstrap_tree_rss_host_available_kib" ] || [ "$btr_wb_cg_free" -lt "$bootstrap_tree_rss_host_available_kib" ]; then
+      bootstrap_tree_rss_host_available_kib=$btr_wb_cg_free
+    fi
+    btr_wb_cg_note="; bounded by cgroup ${bootstrap_tree_rss_cgroup_limit_path} memory.max ${bootstrap_tree_rss_cgroup_limit_kib} KiB (current ${bootstrap_tree_rss_cgroup_current_kib} KiB)"
+  fi
   bootstrap_tree_rss_knob HOST_PCT tree_rss_host_pct "$BOOTSTRAP_TREE_RSS_HOST_PCT_DEFAULT" 2 "$btr_wb_root" || return 1
   btr_wb_pct=$btr_k_value
   [ "$btr_wb_pct" -le "$BOOTSTRAP_TREE_RSS_HOST_PCT_MAX" ] || {
@@ -1131,7 +1209,7 @@ bootstrap_tree_rss_whole_build_plan() {
       return 1
     }
   fi
-  bootstrap_tree_rss_plan_summary="whole-build phase: workers ${bootstrap_tree_rss_plan_workers} (requested ${btr_wb_requested}, host budget fits ${btr_wb_fit}, timeout scale x${bootstrap_tree_rss_plan_timeout_scale}), cap ${bootstrap_tree_rss_plan_cap_kib} KiB = ${btr_wb_price}$([ "$btr_wb_small" = 1 ] || printf ' x %s' "$bootstrap_tree_rss_plan_workers"), host budget ${btr_wb_budget} KiB (${btr_wb_budget_bound}; host RAM via ${bootstrap_tree_rss_host_total_source}), default ceiling ${btr_wb_default_ceiling} KiB, elevated ceiling ${bootstrap_tree_rss_plan_ceiling_kib} KiB, bound ${bootstrap_tree_rss_plan_bound}${btr_wb_avail_note}${btr_wb_cli_note}${btr_wb_floor_note}"
+  bootstrap_tree_rss_plan_summary="whole-build phase: workers ${bootstrap_tree_rss_plan_workers} (requested ${btr_wb_requested}, host budget fits ${btr_wb_fit}, timeout scale x${bootstrap_tree_rss_plan_timeout_scale}), cap ${bootstrap_tree_rss_plan_cap_kib} KiB = ${btr_wb_price}$([ "$btr_wb_small" = 1 ] || printf ' x %s' "$bootstrap_tree_rss_plan_workers"), host budget ${btr_wb_budget} KiB (${btr_wb_budget_bound}; host RAM via ${bootstrap_tree_rss_host_total_source}), default ceiling ${btr_wb_default_ceiling} KiB, elevated ceiling ${bootstrap_tree_rss_plan_ceiling_kib} KiB, bound ${bootstrap_tree_rss_plan_bound}${btr_wb_avail_note}${btr_wb_cg_note}${btr_wb_cli_note}${btr_wb_floor_note}"
 }
 
 # bootstrap_tree_rss_whole_build_export REQUESTED_WORKERS [REPO_ROOT]
@@ -1660,6 +1738,34 @@ bootstrap_tree_rss__selftest() {
   # ceiling, so every two-worker plan needs the elevated-ceiling admission
   # (3/4 of available: 84033264 KiB here); one worker stays plain worker-floor.
   btr_st_plan aarch64-8-threads aarch64 8 2:60817408:60817408:worker-floor-elevated
+  # Enclosing cgroup (2026-12-01): an 18 GiB systemd-run scope on the same
+  # host planned 41943040 KiB from host MemAvailable and was memcg-OOM-killed
+  # (exit 143 TERM). Below base + floor it is refused before the phase runs;
+  # a larger scope bounds AVAILABLE, so the cap never exceeds the scope.
+  mkdir -p "$btr_st_dir/cg/user.slice/s18.scope" "$btr_st_dir/cg/user.slice/s48.scope"
+  printf 'max\n' >"$btr_st_dir/cg/user.slice/memory.max"
+  printf '19327352832\n' >"$btr_st_dir/cg/user.slice/s18.scope/memory.max"
+  printf '51539607552\n' >"$btr_st_dir/cg/user.slice/s48.scope/memory.max"
+  printf '1073741824\n' >"$btr_st_dir/cg/user.slice/s18.scope/memory.current"
+  # 9 GiB charged, 8 GiB of it page cache: only 1 GiB counts as used.
+  printf '9663676416\n' >"$btr_st_dir/cg/user.slice/s48.scope/memory.current"
+  printf 'anon 1073741824\nfile 8589934592\n' >"$btr_st_dir/cg/user.slice/s48.scope/memory.stat"
+  printf '0::/user.slice/s18.scope\n' >"$btr_st_dir/cg-self-18"
+  printf '0::/user.slice/s48.scope\n' >"$btr_st_dir/cg-self-48"
+  printf '0::/user.slice\n' >"$btr_st_dir/cg-self-unlimited"
+  btr_st_cg() { printf 'BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT=%s/cg BOOTSTRAP_TREE_RSS_CGROUP_SELF=%s/%s' "$btr_st_dir" "$btr_st_dir" "$1"; }
+  btr_st_plan cgroup-18g-refused aarch64 5 'REFUSED=memory.max 18874368 KiB, below one full-CLI build worker' "$(btr_st_cg cg-self-18)"
+  btr_st_plan cgroup-48g-bounds-available aarch64 5 1:32505856:0:worker-floor "$(btr_st_cg cg-self-48)"
+  btr_st_plan cgroup-unlimited-is-host aarch64 8 2:60817408:60817408:worker-floor-elevated "$(btr_st_cg cg-self-unlimited)"
+  # The hooks are test-only: without the fixture switch the real cgroup is read.
+  btr_st_n=$((btr_st_n + 1))
+  btr_st_got=$(
+    unset BOOTSTRAP_TREE_RSS_TEST_FIXTURE
+    BOOTSTRAP_TREE_RSS_CGROUP_FS_ROOT="$btr_st_dir/cg" BOOTSTRAP_TREE_RSS_CGROUP_SELF="$btr_st_dir/cg-self-18"
+    bootstrap_tree_rss_probe_cgroup
+    printf '%s' "$bootstrap_tree_rss_cgroup_limit_path"
+  )
+  case "$btr_st_got" in /user.slice/s18.scope) echo "selftest FAIL: cgroup hooks honoured without BOOTSTRAP_TREE_RSS_TEST_FIXTURE=1" >&2; btr_st_fail=1 ;; esac
   # Runaway: the cap is base + workers x floor x margin, finite and strictly
   # below the host budget (63800400 KiB), never the host total or fraction.
   btr_st_n=$((btr_st_n + 1))
@@ -2145,6 +2251,8 @@ bootstrap_tree_rss__selftest() {
     else
       case "$bootstrap_tree_rss_refusal" in
         (*'cannot fit one full-CLI build worker'*"worker floor ${BOOTSTRAP_TREE_RSS_PHASE_WORKER_FLOOR_KIB} KiB"*) printf TOO-SMALL ;;
+        # The selftest itself running in a small systemd-run scope.
+        (*'runs in cgroup '*"below one full-CLI build worker's floor"*) printf TOO-SMALL ;;
         (*'compiler ceiling '*' refused (previous='*'available_bound='*)
           # Only a real headroom shortfall may refuse here: the plan was
           # within 3/4 of MemAvailable at plan time, admission re-read it.

@@ -657,3 +657,20 @@ Traps:
 - The empty desktop's framebuffer hash is not stable across wall-clock time;
   assert colour counts, not hash equality between runs.
 - Measured: two-process spec 74 s, in-process spec 33 s (interpreted).
+
+## Pixel-buffer capability (2026-12-01)
+
+- `glass_dispatch.cap_*` and `text_render.draw_text_*` take `backend: CompositorBackend`
+  and reach pixels through `backend.as_pixel_buffer() -> CompositorPixelBuffer?`
+  (`common.ui.compositor_backend_core`; default `None` = draws nothing, reads 0).
+  Browser and Engine2d opt in; Gpu (`GpuCompositorBackend`) is not a `CompositorBackend`.
+- Implement the capability on an ADAPTER class that holds the backend, never as a
+  second `impl Trait for Backend`: the seed JIT keeps one vtable per class and
+  dispatches a second trait through the first trait's table (silent wrong values;
+  `doc/08_tracking/bug/seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.md`).
+- Build the adapter per call; do NOT cache it in the backend: backend -> adapter ->
+  backend is a reference cycle that no-GC refcounting never frees, and `-T` weak is
+  not enforced yet. Per-call growth under the JIT (~45-80 B) is the generic JIT
+  class-instance leak (a one-field class grows the same), not the adapter.
+- Desktop shell under the JIT: every HIR blocker is cleared; it now overflows the
+  64 MB `simple-main` stack (`doc/08_tracking/bug/desktop_shell_jit_stack_overflow_after_lowering_2026-12-01.md`).

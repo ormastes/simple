@@ -43,12 +43,29 @@ fn targets_built() -> Option<String> {
     None
 }
 
+/// The sandboxed-JIT entry trampoline calls `_setjmp`, which Rust cannot call soundly, so it is C and
+/// built with clang (never GCC), like the runtime crate's C sources.
+fn build_jit_sandbox_trampoline() {
+    println!("cargo:rerun-if-changed=csrc/jit_sandbox_trampoline.c");
+    println!("cargo:rerun-if-env-changed=CC");
+    let mut build = cc::Build::new();
+    if std::env::var_os("CC").is_none() && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        build.compiler("clang");
+    }
+    build
+        .file("csrc/jit_sandbox_trampoline.c")
+        .opt_level(2)
+        .warnings(false)
+        .compile("simple_jit_sandbox_trampoline");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=LLVM_SYS_231_PREFIX");
     if let Some(p) = std::env::var_os("LLVM_SYS_231_PREFIX") {
         println!("cargo:rerun-if-changed={}", PathBuf::from(p).display());
     }
+    build_jit_sandbox_trampoline();
     println!("cargo::rustc-check-cfg=cfg(llvm_has_arm)");
     println!("cargo::rustc-check-cfg=cfg(llvm_has_riscv)");
     println!("cargo::rustc-check-cfg=cfg(llvm_has_aarch64)");

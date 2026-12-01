@@ -1,0 +1,234 @@
+#![allow(primitive_api)] # Raw sandbox handles, status codes and step counts of the seed JIT externs
+# Seed externs `rt_jit_sandbox_*`: the in-process source JIT for hostile page
+# scripts. Each example pins one sandbox property; on a seed without these
+# externs (before `work/seed-jit-sandbox-20261201`) every example fails.
+#
+# Seed side: src/compiler_rust/compiler/src/interpreter_extern/jit_sandbox_native.rs
+# Design: doc/05_design/ui/web/simple_page_script_shared_execution.md
+
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_create(imports: text) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_set_budget(handle: i64, steps: i64, task_micros: i64, memory_units: i64) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_compile(handle: i64, source: text, trust: text) -> text
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_has_function(handle: i64, name: text) -> bool
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_arg_i64(handle: i64, value: i64) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_arg_text(handle: i64, value: text) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_invoke(handle: i64, name: text) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_result_i64(handle: i64) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_result_text(handle: i64) -> text
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_error(handle: i64) -> text
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_steps_used(handle: i64) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64
+
+val STATUS_OK: i64 = 0
+val STATUS_STEPS: i64 = 1
+val STATUS_DEADLINE: i64 = 2
+val STATUS_MEMORY: i64 = 3
+val STATUS_DIV_ZERO: i64 = 4
+val STATUS_STACK: i64 = 5
+val STATUS_TRAP: i64 = 6
+val STATUS_HOST: i64 = 8
+val STATUS_CALL_ERROR: i64 = 9
+
+val FIB_SOURCE = "fn fib(n: i64) -> i64:\n    if n < 2:\n        return n\n    fib(n - 1) + fib(n - 2)\n"
+val SPIN_SOURCE = "fn spin(n: i64) -> i64:\n    var i = 0\n    while true:\n        i = i + 1\n    i\n"
+
+# Host functions the sandboxed module may import as `host:<name>`.
+var host_log: text = ""
+
+fn host_add(a: i64, b: i64) -> i64:
+    a + b
+
+fn host_set_text(id: i64, value: text) -> i64:
+    host_log = host_log + "[{id}={value}]"
+    id
+
+fn host_label(id: i64) -> text:
+    "node-{id}"
+
+fn sandbox_compile(imports: text, source: text) -> i64:
+    var handle: i64 = 0
+    unsafe(capabilities: [ffi]):
+        handle = rt_jit_sandbox_create(imports)
+        val err = rt_jit_sandbox_compile(handle, source, "trusted_bundle")
+        if err != "":
+            rt_jit_sandbox_cleanup(handle)
+            handle = 0
+    handle
+
+fn sandbox_compile_error(imports: text, source: text) -> text:
+    var err = ""
+    unsafe(capabilities: [ffi]):
+        val handle = rt_jit_sandbox_create(imports)
+        err = rt_jit_sandbox_compile(handle, source, "trusted_bundle")
+        rt_jit_sandbox_cleanup(handle)
+    err
+
+fn sandbox_call(handle: i64, name: text, arg: i64) -> i64:
+    var status: i64 = 0
+    unsafe(capabilities: [ffi]):
+        rt_jit_sandbox_arg_i64(handle, arg)
+        status = rt_jit_sandbox_invoke(handle, name)
+    status
+
+fn sandbox_result(handle: i64) -> i64:
+    var value: i64 = 0
+    unsafe(capabilities: [ffi]):
+        value = rt_jit_sandbox_result_i64(handle)
+    value
+
+fn sandbox_error(handle: i64) -> text:
+    var value = ""
+    unsafe(capabilities: [ffi]):
+        value = rt_jit_sandbox_error(handle)
+    value
+
+var reenter_handle: i64 = 0
+
+fn host_reenter(n: i64) -> i64:
+    sandbox_call(reenter_handle, "leaf", n)
+    val leaf = sandbox_result(reenter_handle)
+    val failed = sandbox_call(reenter_handle, "boom", n)
+    leaf + failed
+
+fn sandbox_budget(handle: i64, steps: i64, micros: i64):
+    unsafe(capabilities: [ffi]):
+        rt_jit_sandbox_set_budget(handle, steps, micros, 0)
+
+fn sandbox_close(handle: i64):
+    unsafe(capabilities: [ffi]):
+        rt_jit_sandbox_cleanup(handle)
+
+describe "seed JIT sandbox":
+    it "compiles and runs Simple source with an empty allow-list":
+        val h = sandbox_compile("", FIB_SOURCE)
+        expect(h > 0).to_equal(true)
+        expect(sandbox_call(h, "fib", 20)).to_equal(STATUS_OK)
+        expect(sandbox_result(h)).to_equal(6765)
+        sandbox_close(h)
+
+    it "refuses an extern outside the import allow-list at compile time":
+        val evil = "extern fn rt_env_get(name: text) -> text\nfn leak(n: i64) -> i64:\n    val v = rt_env_get(\"HOME\")\n    v.len()\n"
+        expect(sandbox_compile_error("", evil)).to_equal("sandbox: extern 'rt_env_get' is not in the import allow-list")
+        expect(sandbox_compile("", evil)).to_equal(0)
+        # Codegen links the language runtime; source may not name any of it.
+        val raw = "extern fn rt_alloc(size: i64) -> i64\nfn f(n: i64) -> i64:\n    n\n"
+        expect(sandbox_compile_error("", raw)).to_equal("sandbox: extern 'rt_alloc' is not in the import allow-list")
+
+    it "refuses an undeclared call to a runtime symbol":
+        expect(sandbox_compile_error("", "fn f(n: i64) -> i64:\n    rt_alloc(n)\n")).to_equal("type: Undefined(\"undefined identifier: rt_alloc\")")
+        expect(sandbox_compile_error("", "fn f(n: i64) -> i64:\n    rt_cstring_to_text(n).len()\n")).to_equal("type: Undefined(\"undefined identifier: rt_cstring_to_text\")")
+        expect(sandbox_compile_error("", "fn f(n: i64) -> i64:\n    rt_env_get(\"HOME\").len()\n")).to_equal("type: Undefined(\"undefined identifier: rt_env_get\")")
+
+    it "stops a runaway loop at the step limit and reports it":
+        val h = sandbox_compile("", SPIN_SOURCE)
+        sandbox_budget(h, 100000, 0)
+        expect(sandbox_call(h, "spin", 0)).to_equal(STATUS_STEPS)
+        expect(sandbox_error(h)).to_equal("script execution step limit reached")
+        var used: i64 = 0
+        unsafe(capabilities: [ffi]):
+            used = rt_jit_sandbox_steps_used(h)
+        expect(used).to_equal(100000)
+        sandbox_close(h)
+
+    it "stops a runaway loop at the deadline":
+        val h = sandbox_compile("", SPIN_SOURCE)
+        sandbox_budget(h, 9000000000000000000, 50000)
+        expect(sandbox_call(h, "spin", 0)).to_equal(STATUS_DEADLINE)
+        expect(sandbox_error(h)).to_equal("script execution deadline reached")
+        sandbox_close(h)
+
+    it "returns a trap code for integer division by zero":
+        val h = sandbox_compile("", "fn div(n: i64) -> i64:\n    10 / n\n\nfn rem(n: i64) -> i64:\n    10 % n\n")
+        expect(sandbox_call(h, "div", 0)).to_equal(STATUS_DIV_ZERO)
+        expect(sandbox_call(h, "rem", 0)).to_equal(STATUS_DIV_ZERO)
+        expect(sandbox_call(h, "div", 5)).to_equal(STATUS_OK)
+        expect(sandbox_result(h)).to_equal(2)
+        sandbox_close(h)
+
+    it "returns a trap code for unbounded recursion":
+        val h = sandbox_compile("", "fn down(n: i64) -> i64:\n    down(n + 1) + 1\n")
+        sandbox_budget(h, 9000000000000000000, 0)
+        expect(sandbox_call(h, "down", 0)).to_equal(STATUS_STACK)
+        expect(sandbox_error(h)).to_equal("stack overflow")
+        sandbox_close(h)
+
+    it "marshals text arguments and results":
+        val h = sandbox_compile("", "fn greet(name: text) -> text:\n    \"hi \" + name\n")
+        var status: i64 = 0
+        var greeting = ""
+        unsafe(capabilities: [ffi]):
+            rt_jit_sandbox_arg_text(h, "page")
+            status = rt_jit_sandbox_invoke(h, "greet")
+            greeting = rt_jit_sandbox_result_text(h)
+        expect(status).to_equal(STATUS_OK)
+        expect(greeting).to_equal("hi page")
+        sandbox_close(h)
+
+    it "lets compiled code call allow-listed host functions with handles and text":
+        val page = "extern fn host_add(a: i64, b: i64) -> i64\nextern fn host_set_text(id: i64, value: text) -> i64\nextern fn host_label(id: i64) -> text\n\nfn run(n: i64) -> i64:\n    val id = host_add(n, 40)\n    host_set_text(id, host_label(id) + \"!\")\n"
+        val h = sandbox_compile("host:host_add host:host_set_text host:host_label", page)
+        expect(h > 0).to_equal(true)
+        host_log = ""
+        expect(sandbox_call(h, "run", 2)).to_equal(STATUS_OK)
+        expect(sandbox_result(h)).to_equal(42)
+        expect(host_log).to_equal("[42=node-42!]")
+        sandbox_close(h)
+
+    it "lets a host function re-enter the instance and survive a nested trap":
+        val page = "extern fn host_reenter(n: i64) -> i64\n\nfn leaf(n: i64) -> i64:\n    n * 2\n\nfn boom(n: i64) -> i64:\n    n / 0\n\nfn run(n: i64) -> i64:\n    host_reenter(n) + 1\n"
+        val h = sandbox_compile("host:host_reenter", page)
+        expect(h > 0).to_equal(true)
+        reenter_handle = h
+        expect(sandbox_call(h, "run", 5)).to_equal(STATUS_OK)
+        # leaf(5) = 10, the nested boom(5) status = 4, plus 1.
+        expect(sandbox_result(h)).to_equal(15)
+        sandbox_close(h)
+
+    it "stops a task that grows the heap past the memory limit":
+        val h = sandbox_compile("", "fn grow(n: i64) -> i64:\n    var xs: [i64] = []\n    while true:\n        xs.push(n)\n    xs.len()\n")
+        unsafe(capabilities: [ffi]):
+            rt_jit_sandbox_set_budget(h, 9000000000000000000, 0, 67108864)
+        expect(sandbox_call(h, "grow", 1)).to_equal(STATUS_MEMORY)
+        expect(sandbox_error(h)).to_equal("script execution memory limit reached")
+        sandbox_close(h)
+
+    it "stops geometric text growth before the allocator fails":
+        val h = sandbox_compile("", "fn f(n: i64) -> i64:\n    var s = \"xxxxxxxxxxxxxxxx\"\n    var i = 0\n    while i < n:\n        s = s + s\n        i = i + 1\n    s.len()\n")
+        unsafe(capabilities: [ffi]):
+            rt_jit_sandbox_set_budget(h, 1000000, 0, 67108864)
+        expect(sandbox_call(h, "f", 40)).to_equal(STATUS_MEMORY)
+        sandbox_close(h)
+
+    it "returns a trap code for a field read on nil":
+        val h = sandbox_compile("", "struct P:\n    x: i64\n\nfn g(n: i64) -> P?:\n    None\n\nfn f(n: i64) -> i64:\n    val p = g(n)\n    p.x\n")
+        expect(sandbox_call(h, "f", 1)).to_equal(STATUS_TRAP)
+        expect(sandbox_error(h)).to_equal("runtime trap in compiled code")
+        sandbox_close(h)
+
+    it "refuses a host function the allow-list does not name":
+        val page = "extern fn host_add(a: i64, b: i64) -> i64\nfn run(n: i64) -> i64:\n    host_add(n, 1)\n"
+        expect(sandbox_compile_error("host:host_label", page)).to_equal("sandbox: extern 'host_add' is not in the import allow-list")
+
+    it "reports a call error for an unknown function or a wrong argument":
+        val h = sandbox_compile("", FIB_SOURCE)
+        expect(sandbox_call(h, "no_such", 1)).to_equal(STATUS_CALL_ERROR)
+        var status: i64 = 0
+        unsafe(capabilities: [ffi]):
+            rt_jit_sandbox_arg_text(h, "x")
+            status = rt_jit_sandbox_invoke(h, "fib")
+        expect(status).to_equal(STATUS_CALL_ERROR)
+        expect(sandbox_call(h, "fib", 10)).to_equal(STATUS_OK)
+        expect(sandbox_result(h)).to_equal(55)
+        sandbox_close(h)

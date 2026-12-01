@@ -16,9 +16,12 @@ use std.js.builtins.json.{json_parse}
 use std.js.builtins.array.{array_map, array_filter, array_reduce, array_forEach, array_find, array_findIndex, array_some, array_every, array_sort_with, array_isArray, array_from_values}
 # ── Types, helpers, coercion (extracted to interpreter_types.spl) ────────
 use std.js.engine.interpreter_types.{env_stack_new, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.nogc_sync_mut.js.engine.bytecode_tier.{JsBytecodeCache, js_bytecode_cache_new}
 
 # ── Object store (imported from vm.spl — single canonical definition) ────
 use std.js.engine.vm_object_store.{ObjectStore}
+use std.nogc_sync_mut.js.engine.jobs.async_job_types.{JsAsyncJob}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoroutine, JsCoFrame}
 
 # ── Helper ───────────────────────────────────────────────────────────────
 
@@ -462,6 +465,43 @@ class JsInterpreter:
     promise_handlers: [PromiseHandlerRecord]
     promise_handler_registrations: [PromiseHandlerRegistration]
     next_promise_handler_id: i64
+    # Non-reaction microtask jobs (jobs/async_job_types.spl) and rejection bookkeeping.
+    async_jobs: [JsAsyncJob]
+    unhandled_rejection_ids: [i64]
+    unhandled_rejection_reports: [text]
+    # Coroutines (jobs/coroutine.spl): async functions and generators, plus
+    # the transient state of the one currently running (co_active).
+    coroutines: [JsCoroutine]
+    # Released coroutine slots, reused by the next coroutine (with their
+    # resume/throw natives, which name the slot).
+    co_free_ids: [i64]
+    co_active: i64
+    co_frames: [JsCoFrame]
+    co_frame_cursor: i64
+    co_suspend_frames: [JsCoFrame]
+    co_replay: [JsValue]
+    co_replay_kinds: [i64]
+    co_replay_cursor: i64
+    co_replay_keep: i64
+    co_signal: i64
+    co_signal_value: JsValue
+    co_suspend_kind: i64
+    co_leaf_value: JsValue
+    co_error: JsError
+    co_out_value: JsValue
+    # Leaf memo (coroutine.spl _co_memo_eval): -1 when no leaf is recording.
+    co_memo_stack: i64
+    co_memo_reentry: bool
+    co_memo_counter: i64
+    co_memo_cursor: i64
+    co_memo_index: [i64]
+    co_memo_span: [i64]
+    co_memo_skip: [i64]
+    co_memo_values: [JsValue]
+    co_rec_index: [i64]
+    co_rec_span: [i64]
+    co_rec_skip: [i64]
+    co_rec_values: [JsValue]
     next_timer_id: i64
     pending_timer_tasks: [PendingTimerTask]
     timer_handle_ids: [i64]
@@ -517,6 +557,12 @@ class JsInterpreter:
     # since then costs JS_SCOPE_STEP_COST steps: frames are never released,
     # so the step budget also has to bound the memory of one task.
     execution_env_seen: i64
+    # Native ids of the lazily created globals already registered, and their
+    # function ids (_lazy_native_global).
+    lazy_native_ids: [i64]
+    lazy_native_fn_ids: [i64]
+    # Compiled function bodies (bytecode_tier.spl).
+    bytecode: JsBytecodeCache
     js_nesting: i64
     execution_limit_hit: bool
     ast_cache_sources: [text]
@@ -611,6 +657,37 @@ class JsInterpreter:
             promise_handlers: [],
             promise_handler_registrations: [],
             next_promise_handler_id: 1,
+            async_jobs: [],
+            unhandled_rejection_ids: [],
+            unhandled_rejection_reports: [],
+            coroutines: [],
+            co_free_ids: [],
+            co_active: -1,
+            co_frames: [],
+            co_frame_cursor: 0,
+            co_suspend_frames: [],
+            co_replay: [],
+            co_replay_kinds: [],
+            co_replay_cursor: 0,
+            co_replay_keep: -1,
+            co_signal: 0,
+            co_signal_value: JsValue.Undefined,
+            co_suspend_kind: 0,
+            co_leaf_value: JsValue.Undefined,
+            co_error: js_script_error(""),
+            co_out_value: JsValue.Undefined,
+            co_memo_stack: -1,
+            co_memo_reentry: false,
+            co_memo_counter: 0,
+            co_memo_cursor: 0,
+            co_memo_index: [],
+            co_memo_span: [],
+            co_memo_skip: [],
+            co_memo_values: [],
+            co_rec_index: [],
+            co_rec_span: [],
+            co_rec_skip: [],
+            co_rec_values: [],
             next_timer_id: 1,
             pending_timer_tasks: [],
             timer_handle_ids: [],
@@ -660,6 +737,9 @@ class JsInterpreter:
             execution_steps_remaining: MAX_SCRIPT_EXECUTION_STEPS,
             execution_step_budget: MAX_SCRIPT_EXECUTION_STEPS,
             execution_env_seen: 0,
+            lazy_native_ids: [],
+            lazy_native_fn_ids: [],
+            bytecode: js_bytecode_cache_new(),
             js_nesting: 0,
             execution_limit_hit: false,
             ast_cache_sources: [],
@@ -793,6 +873,37 @@ class JsInterpreter:
             promise_handlers: self.promise_handlers,
             promise_handler_registrations: self.promise_handler_registrations,
             next_promise_handler_id: self.next_promise_handler_id,
+            async_jobs: self.async_jobs,
+            unhandled_rejection_ids: self.unhandled_rejection_ids,
+            unhandled_rejection_reports: self.unhandled_rejection_reports,
+            coroutines: self.coroutines,
+            co_free_ids: self.co_free_ids,
+            co_active: self.co_active,
+            co_frames: self.co_frames,
+            co_frame_cursor: self.co_frame_cursor,
+            co_suspend_frames: self.co_suspend_frames,
+            co_replay: self.co_replay,
+            co_replay_kinds: self.co_replay_kinds,
+            co_replay_cursor: self.co_replay_cursor,
+            co_replay_keep: self.co_replay_keep,
+            co_signal: self.co_signal,
+            co_signal_value: self.co_signal_value,
+            co_suspend_kind: self.co_suspend_kind,
+            co_leaf_value: self.co_leaf_value,
+            co_error: self.co_error,
+            co_out_value: self.co_out_value,
+            co_memo_stack: self.co_memo_stack,
+            co_memo_reentry: self.co_memo_reentry,
+            co_memo_counter: self.co_memo_counter,
+            co_memo_cursor: self.co_memo_cursor,
+            co_memo_index: self.co_memo_index,
+            co_memo_span: self.co_memo_span,
+            co_memo_skip: self.co_memo_skip,
+            co_memo_values: self.co_memo_values,
+            co_rec_index: self.co_rec_index,
+            co_rec_span: self.co_rec_span,
+            co_rec_skip: self.co_rec_skip,
+            co_rec_values: self.co_rec_values,
             next_timer_id: self.next_timer_id,
             pending_timer_tasks: self.pending_timer_tasks,
             timer_handle_ids: self.timer_handle_ids,
@@ -842,6 +953,9 @@ class JsInterpreter:
             execution_steps_remaining: self.execution_steps_remaining,
             execution_step_budget: self.execution_step_budget,
             execution_env_seen: self.execution_env_seen,
+            lazy_native_ids: self.lazy_native_ids,
+            lazy_native_fn_ids: self.lazy_native_fn_ids,
+            bytecode: self.bytecode.clone(),
             js_nesting: self.js_nesting,
             execution_limit_hit: self.execution_limit_hit,
             ast_cache_sources: self.ast_cache_sources,
@@ -858,5 +972,7 @@ use std.nogc_sync_mut.js.engine.interpreter_eval_member.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_array_methods.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_native.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 
 export JsInterpreter

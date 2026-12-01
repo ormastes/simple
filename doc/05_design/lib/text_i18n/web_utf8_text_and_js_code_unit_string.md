@@ -178,6 +178,15 @@ loop iteration, so string indexing is under 3% of it. Fixing indexing will not
 show up in JS benchmarks until the eval core is faster; the targets in
 section 8 are therefore stated on the string primitives.
 
+Engine note (added with step 1): the figures above are from the seed's
+interpreter. `simple run` tries the JIT first and falls back silently; both
+probe programs fell back because `run_js` could not be lowered. On the JIT the
+same `char_code_at` read costs 6 to 15 ns on ASCII, 3 to 9 us on 131k BMP
+characters and 6 to 29 us on 131k astral characters, so the O(n) shape is the
+same and the constants are about 100 times smaller on ASCII. The 0.5 ms per JS
+loop iteration is the JS engine running on the interpreter, which is how the
+seed runs it today.
+
 Containers, 131,072 elements: `[i64]` index inside a struct field is 5 to 6 ns
 and flat in `n`; `[i64]` concatenation `a + a` is about 20 ms (about 80 ns per
 element). `[u8]` and `[u16]` arrays are accepted by the seed.
@@ -211,6 +220,7 @@ struct JsString:
     units: [u16]        # the content when ill-formed; [] otherwise
     unit_len: i64       # length in UTF-16 code units
     shape: JsStringShape
+    marks: [i64]        # index checkpoints, see Indexing; [] when none
 
 enum JsStringShape:
     Ascii               # unit index == byte offset == code-point index
@@ -233,15 +243,17 @@ Invariants:
   ASCII case free of a scan.
 
 Indexing:
-
 - `Ascii`: `byte_at(i)`.
-- `Bmp`: the runtime's code-point index. This inherits its cursor cache and its
-  O(n) cold lookup (section 2.6) until `IndexedText` checkpoints exist; then it
-  is the same checkpoint lookup as `Astral`.
-- `Astral`: `IndexedText`-style checkpoints built on first non-sequential
-  index: one `(unit offset, byte offset)` pair every 64 code units, plus a
-  last-position cursor. Sequential access is amortized O(1); random access is a
-  checkpoint lookup plus at most 63 steps.
+- `Bmp`: the runtime's code-point index below 65,536 units; checkpoints from
+  there up, where the runtime's O(n) lookup (section 2.6) costs more than a
+  checkpoint lookup.
+- `Astral`: checkpoints, one every 16 code units, built when the string is
+  constructed and extended on concatenation. Each records the byte offset of
+  the character holding that unit and whether the unit is its low surrogate.
+  A lookup reads one checkpoint and walks at most 15 characters. The
+  checkpoints are an `[i64]` array (`marks`). Appending to a 262,144-unit
+  string costs the same with and without them within noise (3.9 ms against
+  3.3 ms, 200 appends, four runs); the text copy dominates.
 - `IllFormed`: `units[i]`.
 
 Other operations:
@@ -383,13 +395,17 @@ No JS benchmark target is set for step 2: interpreter overhead hides it.
 
 ## 10. Open points and owner decisions
 
-1. **Unit array element type.** `[u16]` is the design; `utf16.spl` uses
-   `[i64]`. Step 1 uses `[u16]` if the self-hosted backends handle it in a
-   struct field, otherwise `[i64]` with a filed follow-up.
-2. **Where the lazy index lives.** `JsString` is a value; a lazily built index
-   needs either a side table keyed by string identity (the pattern recommended
-   in `char_code_at_quadratic_scan_fix_design.md`) or runtime support in the
-   string header. Decide with `IndexedText`.
+1. **Unit array element type.** Decided 2026-12-01: `[u16]`. On the seed,
+   `[u16]` and `[i64]` index and concatenate at the same speed within noise
+   (index 295 to 1,385 ns against 286 to 1,286 ns through a struct argument).
+2. **Where the index lives.** For step 2 (review of PR #13385): a side table
+   on `JsInterpreter`, keyed by content, as a ring of 4 to 8 slots, each a
+   `text` and its `JsString`. A hit is equal byte length and equal text.
+   ASCII strings bypass it (`byte_len() == len()` answers length and index
+   directly), which also keeps them off the struct-argument call cost
+   (`doc/08_tracking/bug/jit_struct_argument_call_cost_2026-12-01.md`).
+   `JsValue.String` keeps its `text` payload. Runtime support in the string
+   header stays open with `IndexedText`.
 3. **DOM storage of ill-formed DOMStrings.** The DOM standard lets
    `CharacterData.data` and attribute values hold lone surrogates. This design
    stores `text` and keeps a `JsString` side value only for nodes that received

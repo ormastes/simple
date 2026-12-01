@@ -7,9 +7,16 @@
 # the candidate index's selected paths, preserving receipt and containment checks.
 # The private-import baseline is candidate data that the BASE checker ratchets.
 #
+# Shrink-only ratchet baselines (bug trusted_base_gate_stale_baseline_row_catch22):
+# the baselines named in SHRINK_ONLY_BASELINES are rebuilt as the BASE rows the
+# candidate still carries. A PR that fixes a baselined site and deletes its row
+# no longer FAILs "STALE baseline row" against the BASE copy; a row the PR ADDS
+# is never installed, so the violation it would excuse stays NEW.
+#
 # Usage:
 #   sh scripts/check/run-trusted-base-gate.shs --base <BASE_SHA> --ref <HEAD_SHA> \
 #       [--tier local] [--range <B..H>] [--jobs 8] [--budget 240] [--repo <ROOT>]
+#   sh scripts/check/run-trusted-base-gate.shs --selftest
 
 set -eu
 
@@ -20,9 +27,149 @@ RANGE=""
 JOBS=8
 BUDGET=240
 REPO_ROOT=""
+SELFTEST=0
+
+die() { echo "run-trusted-base-gate: ERROR — $*" >&2; exit 2; }
+
+# BASE-authored (this launcher is itself extracted from BASE). Only baselines
+# where every data row excuses one existing violation, that a row of the local
+# tier (local rows + push rows with push_blocking=true) reads from the overlaid
+# working tree, and whose gate FAILs on a stale row: push-text-len-unit-mix and
+# local-module-file-dir-ambiguity. Deleting a whole row can only tighten these.
+# Not listed: floors, counts, coverage or required lists; baselines whose gate
+# reads them from a commit (nil_option_reader_mix, lib_common_no_os_import,
+# continuity_proven_setter_allowlist, rt_dual_implementation), which the
+# overlay cannot reach; and baselines of rows outside the local tier. Add a
+# path here only after checking all three properties for its row.
+# private_import_baseline has its own exception below.
+SHRINK_ONLY_BASELINES="
+scripts/check/text_len_unit_mix_baseline.txt
+scripts/check/text_len_bounded_byte_scan_baseline.txt
+scripts/check/module_file_dir_ambiguity_baseline.txt
+"
+
+# overlay_shrink_only_baselines REPO BASE TROOT WORK PATH...
+# For each PATH present at BASE, write into TROOT the BASE lines that also occur
+# as exact whole lines in TROOT's stage-0 index blob (comment and blank lines of
+# BASE are always kept). The result is a subset of BASE by construction; no
+# candidate byte is installed. A path absent from the candidate keeps BASE.
+overlay_shrink_only_baselines() {
+    so_repo=$1 so_base=$2 so_troot=$3 so_work=$4
+    shift 4
+    for so_path in "$@"; do
+        case "$so_path" in
+            scripts/check/*|config/check/*) ;;
+            *) die "shrink-only baseline outside the overlay: $so_path" ;;
+        esac
+        case "$so_path" in *..*) die "noncanonical shrink-only baseline: $so_path" ;; esac
+        git -C "$so_repo" cat-file -e "$so_base:$so_path" 2>/dev/null || continue
+        so_entry=$(git -C "$so_troot" ls-files --stage -- "$so_path")
+        if [ -z "$so_entry" ]; then
+            echo "run-trusted-base-gate: NOTE — $so_path absent from candidate; BASE copy kept"
+            continue
+        fi
+        # shellcheck disable=SC2086
+        set -- $so_entry
+        [ "$#" -eq 4 ] && [ "$3" = 0 ] && [ "$4" = "$so_path" ] ||
+            die "candidate $so_path has no unique stage-0 entry"
+        case "$1" in 100644|100755) ;; *) die "candidate $so_path is not a regular file" ;; esac
+        [ ! -L "$so_troot/$so_path" ] || die "BASE $so_path is a symlink"
+        git -C "$so_troot" cat-file blob "$2" > "$so_work/cand" || die "cannot read candidate $so_path"
+        git -C "$so_repo" cat-file blob "$so_base:$so_path" > "$so_work/base" || die "cannot read BASE $so_path"
+        awk -v cand="$so_work/cand" '
+            BEGIN { while ((getline line < cand) > 0) keep[line] = 1; close(cand) }
+            /^[[:space:]]*(#|$)/ || ($0 in keep)
+        ' "$so_work/base" > "$so_work/kept" || die "cannot intersect $so_path"
+        so_removed=$(( $(wc -l < "$so_work/base") - $(wc -l < "$so_work/kept") ))
+        so_ignored=$(awk -v base="$so_work/base" '
+            BEGIN { while ((getline line < base) > 0) have[line] = 1; close(base) }
+            !($0 in have) { n++ } END { print n + 0 }
+        ' "$so_work/cand") || die "cannot count added rows of $so_path"
+        [ "$so_ignored" -eq 0 ] ||
+            echo "run-trusted-base-gate: NOTE — $so_path: $so_ignored candidate row(s) not in BASE ignored (shrink-only)"
+        if [ "$so_removed" -gt 0 ]; then
+            cp -- "$so_work/kept" "$so_troot/$so_path" || die "cannot write $so_path"
+            echo "run-trusted-base-gate: $so_path: $so_removed BASE row(s) the candidate removed are dropped (shrink-only)"
+        fi
+    done
+}
+
+# selftest_ratchet ROOT BASELINE — toy ratchet with the real gates' verdict
+# shape: a src/ file containing BAD and absent from the baseline is NEW, a
+# baseline row with no such file is STALE; either one FAILs (exit 1).
+selftest_ratchet() {
+    st_hits=$(cd "$1" && grep -rl BAD src | LC_ALL=C sort)
+    st_rows=$(grep -v '^#' "$2" | LC_ALL=C sort)
+    printf '%s\n' "$st_rows" | grep . > "$3/rows" || :
+    printf '%s\n' "$st_hits" | grep . > "$3/hits" || :
+    st_new=$(LC_ALL=C comm -23 "$3/hits" "$3/rows")
+    st_stale=$(LC_ALL=C comm -13 "$3/hits" "$3/rows")
+    [ -z "$st_new" ] && [ -z "$st_stale" ]
+}
+
+run_selftest() {
+    st=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-selftest.XXXXXX")
+    st=$(CDPATH= cd -- "$st" && pwd -P)
+    r="$st/repo"
+    # A hook or caller may export GIT_DIR and friends; never let a fixture
+    # command reach a real repository.
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_PREFIX || :
+    g() { git -C "$r" -c core.hooksPath=/dev/null -c user.name=selftest -c user.email=selftest@invalid -c commit.gpgsign=false "$@"; }
+    mkdir -p "$r/src" "$r/scripts/check" "$r/config/check"
+    git init -q "$r"
+    printf 'BAD\n' > "$r/src/a.txt"; printf 'BAD\n' > "$r/src/b.txt"; printf 'fine\n' > "$r/src/ok.txt"
+    printf '# demo ratchet baseline\nsrc/a.txt\nsrc/b.txt\n' > "$r/scripts/check/demo_baseline.txt"
+    printf 'x\n' > "$r/config/check/keep.sdn"
+    g add -A >/dev/null && g commit -q -m base || { rm -rf "$st"; echo "selftest: ERROR — fixture base commit"; return 2; }
+    base=$(g rev-parse HEAD)
+    fails=0
+    # case NAME EXPECT_RC SETUP — SETUP edits the candidate tree; then the
+    # trusted tree is built the way the launcher builds it and ratcheted.
+    case_run() {
+        c_name=$1 c_expect=$2 c_setup=$3
+        g checkout -q --detach "$base" && g clean -qfdx || return 2
+        ( cd "$r" && eval "$c_setup" ) || return 2
+        g add -A >/dev/null && g commit -q --allow-empty -m "$c_name" || return 2
+        t="$st/t-$c_name"; w="$st/w-$c_name"; mkdir -p "$w"
+        g worktree add -q --detach "$t" HEAD || return 2
+        rm -rf -- "$t/scripts/check" "$t/config/check"
+        git -C "$r" archive "$base" scripts/check config/check | tar -xf - -C "$t"
+        ( overlay_shrink_only_baselines "$r" "$base" "$t" "$w" scripts/check/demo_baseline.txt ) > "$w/log" 2>&1 || {
+            echo "selftest: $c_name: overlay errored: $(cat "$w/log")"; return 1; }
+        selftest_ratchet "$t" "$t/scripts/check/demo_baseline.txt" "$w"
+        c_rc=$?
+        if [ "$c_rc" -ne "$c_expect" ]; then
+            echo "selftest: FAIL $c_name: ratchet rc=$c_rc, expected $c_expect ($(cat "$w/log"))"
+            return 1
+        fi
+        if grep -q 'src/c.txt' "$t/scripts/check/demo_baseline.txt"; then
+            echo "selftest: FAIL $c_name: a candidate-added row reached the trusted baseline"
+            return 1
+        fi
+        echo "selftest: ok $c_name (rc=$c_rc)"
+    }
+    rmrow='grep -v "^src/b.txt$" scripts/check/demo_baseline.txt > .x; mv .x scripts/check/demo_baseline.txt'
+    addrow='printf "src/c.txt\n" >> scripts/check/demo_baseline.txt'
+    case_run remove-fixed-row 0 "printf 'fine\n' > src/b.txt; $rmrow" || fails=$((fails + 1))
+    case_run add-row-with-violation 1 "printf 'BAD\n' > src/c.txt; $addrow" || fails=$((fails + 1))
+    case_run violation-without-row 1 "printf 'BAD\n' > src/c.txt" || fails=$((fails + 1))
+    case_run swap-row 1 "printf 'fine\n' > src/b.txt; $rmrow; printf 'BAD\n' > src/c.txt; $addrow" || fails=$((fails + 1))
+    case_run fixed-but-row-kept 1 "printf 'fine\n' > src/b.txt" || fails=$((fails + 1))
+    case_run unchanged 0 ":" || fails=$((fails + 1))
+    case_run baseline-deleted 1 "printf 'fine\n' > src/b.txt; rm scripts/check/demo_baseline.txt" || fails=$((fails + 1))
+    for wt in "$st"/t-*; do [ -d "$wt" ] && git -C "$r" worktree remove --force "$wt" 2>/dev/null; done
+    rm -rf -- "$st"
+    if [ "$fails" -ne 0 ]; then
+        echo "FAIL — run-trusted-base-gate selftest: $fails of 7 fixture(s) failed"
+        return 1
+    fi
+    echo "PASS — run-trusted-base-gate selftest: 7 fixture(s) checked"
+}
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --selftest) SELFTEST=1; shift ;;
         --base) BASE_SHA="$2"; shift 2 ;;
         --ref) HEAD_SHA="$2"; shift 2 ;;
         --tier) TIER="$2"; shift 2 ;;
@@ -36,6 +183,10 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$SELFTEST" -eq 1 ]; then
+    if run_selftest; then exit 0; else exit 1; fi
+fi
 
 if [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
     echo "run-trusted-base-gate: ERROR — --base and --ref are required" >&2
@@ -58,8 +209,6 @@ if ! git -C "$REPO_ROOT" cat-file -e "$BASE_SHA:config/check/must_check_gates.sd
     echo "run-trusted-base-gate: ERROR — BASE $BASE_SHA lacks config/check/must_check_gates.sdn" >&2
     exit 2
 fi
-
-die() { echo "run-trusted-base-gate: ERROR — $*" >&2; exit 2; }
 
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/simple-trusted-base-gate.XXXXXX")
 scratch=$(CDPATH= cd -- "$scratch" && pwd -P)
@@ -244,6 +393,11 @@ if [ -n "$baseline_entry" ]; then
 elif [ -e "$TRUSTED_ROOT/$baseline" ] || [ -L "$TRUSTED_ROOT/$baseline" ]; then
     die "candidate private-import baseline is missing"
 fi
+
+# Ratchet baselines a PR may only shrink: see SHRINK_ONLY_BASELINES above.
+mkdir "$scratch/shrink-only"
+# shellcheck disable=SC2086
+overlay_shrink_only_baselines "$REPO_ROOT" "$BASE_SHA" "$TRUSTED_ROOT" "$scratch/shrink-only" $SHRINK_ONLY_BASELINES
 
 # Only the manifest and its one empty seal cross the trust boundary. Everything
 # interpreting them (including permission, seal policy, tools and gate list)

@@ -350,6 +350,17 @@ _Static_assert(RT_VALUE_HEAP_CLOSURE == 0x06U, "RtCore closure tag must match He
 #define RT_VALUE_HEAP_UINT 0x55494E54U
 #define RT_CORE_ARRAY_FLAG_BYTES 0x08U
 #define RT_CORE_ARRAY_FLAG_U64_PACKED 0x10U
+/* Packed [f64]: `data` holds raw doubles, one 8-byte word per element. Always
+ * set TOGETHER with RT_CORE_ARRAY_FLAG_U64_PACKED (RT_CORE_ARRAY_F64_FLAGS):
+ * every site that treats a word-packed array as a leaf of raw words (deep
+ * free, rc child walk, transient promote/adopt) is then right for it without
+ * knowing this bit, so a site that misses it can produce a wrong number but
+ * never follows double bits as a heap pointer. A site that decodes or stores
+ * elements tests this bit FIRST. The array is never de-specialised.
+ * Same value as the Rust lane's HeapHeader F64_PACKED.
+ * Plan: doc/03_plan/compiler/native_codegen/unboxed_f64_array_storage.md */
+#define RT_CORE_ARRAY_FLAG_F64_PACKED 0x80U
+#define RT_CORE_ARRAY_F64_FLAGS (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED)
 /* Internal-only marker distinguishing a tuple from a plain array. Both share
  * the exact same RtCoreArray representation (rt_tuple_new is literally
  * rt_array_new -- see rt_tuple_new below) and the SAME RT_VALUE_HEAP_ARRAY
@@ -3206,7 +3217,11 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
+#if defined(__APPLE__)
+extern void rt_heap_set_external_ptr_checker(uintptr_t checker) __attribute__((weak_import));
+#else
 extern void rt_heap_set_external_ptr_checker(uintptr_t checker) __attribute__((weak));
+#endif
 
 static int rt_core_is_registered_heap_ptr_bridge(void* ptr) {
     return rt_core_is_registered_immortal_ptr(ptr);
@@ -4978,6 +4993,18 @@ double rt_value_as_float(int64_t value) {
     return rt_core_as_float(value);
 }
 
+/* Give back a float box this runtime made for its own use and handed to
+ * nothing that keeps it: the box a generic helper needs to format, compare or
+ * hash one element of a packed [f64] array. Only a permanent-scope slab box is
+ * released; a box of a transient scope goes with its scope. */
+static void spl_core_scratch_float_release(int64_t boxed) {
+    if (!rt_core_is_heap(boxed)) return;
+    void* p = (void*)(uintptr_t)(((uint64_t)boxed) & ~RT_VALUE_TAG_MASK);
+    if (core_float_slab_live(p) && core_float_slab_release(p)) {
+        atomic_fetch_sub_explicit(&rt_core_heap_registry_count, 1, memory_order_relaxed);
+    }
+}
+
 /* Detect a float (heap-boxed or legacy inline TAG_FLOAT). */
 int8_t rt_value_is_float(int64_t value) {
     return rt_core_is_float(value) ? 1 : 0;
@@ -5849,6 +5876,10 @@ static int64_t rt_core_format_array_like(RtCoreArray* array, int is_tuple) {
         if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
             int rl = snprintf(raw_buf, sizeof(raw_buf), "%d", (int)((uint8_t*)array->data)[i]);
             elem_str = rt_string_new((const uint8_t*)raw_buf, rl > 0 ? (uint64_t)rl : 0);
+        } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+            int64_t boxed = rt_value_float(((const double*)array->data)[i]);
+            elem_str = rt_to_string(boxed);
+            spl_core_scratch_float_release(boxed);
         } else if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
             /* Unsigned, like the interpreter: a word >= 2^63 is not -1. */
             int rl = snprintf(raw_buf, sizeof(raw_buf), "%llu", (unsigned long long)((uint64_t*)array->data)[i]);
@@ -6296,6 +6327,7 @@ static int rt_core_generic_int_eq(int64_t value, int64_t expected_raw) {
     return 0;
 }
 
+static int64_t spl_core_slot_value(const RtCoreArray* array, int64_t i);
 static int rt_core_array_eq(
     RtCoreArray* left,
     RtCoreArray* right,
@@ -6313,6 +6345,20 @@ static int rt_core_array_eq(
     int right_bytes = (right->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
     int left_u64 = (left->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     int right_u64 = (right->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+    if ((left->flags | right->flags) & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        /* Packed f64 on either side: compare element VALUES, exactly as two
+         * boxed arrays compare (NaN is unequal to itself, -0.0 equals 0.0, a
+         * float never equals an integer), never raw words. */
+        for (int64_t i = 0; i < left->len; i++) {
+            int64_t lhs = spl_core_slot_value(left, i);
+            int64_t rhs = spl_core_slot_value(right, i);
+            int same = rt_core_value_eq_inner(lhs, rhs, visited, visited_len);
+            if (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) spl_core_scratch_float_release(lhs);
+            if (right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) spl_core_scratch_float_release(rhs);
+            if (!same) return 0;
+        }
+        return 1;
+    }
     if (left_bytes && right_bytes) {
         return left->len == 0 || memcmp(left->data, right->data, (size_t)left->len) == 0;
     }
@@ -6719,9 +6765,11 @@ int64_t rt_slice(int64_t value, int64_t start, int64_t end, int64_t step) {
         for (int64_t i = begin; (step > 0) ? i < finish : i > finish; i += step) count++;
         SplArray* result = (array->flags & RT_CORE_ARRAY_FLAG_BYTES)
             ? rt_byte_array_new((uint64_t)count)
-            : ((array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)
-                ? rt_array_new_with_cap_u64(count)
-                : rt_array_new(count));
+            : ((array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)
+                ? rt_array_new_with_cap_f64(count)
+                : ((array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)
+                    ? rt_array_new_with_cap_u64(count)
+                    : rt_array_new(count)));
         RtCoreArray* out = rt_core_as_array((int64_t)(uintptr_t)result);
         if (!out) return rt_core_nil();
         for (int64_t i = begin; (step > 0) ? i < finish : i > finish; i += step) {
@@ -7237,6 +7285,9 @@ static int64_t spl_core_slot_value(const RtCoreArray* array, int64_t i) {
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         return rt_value_int((int64_t)((const uint8_t*)array->data)[i]);
     }
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        return rt_value_float(((const double*)array->data)[i]);
+    }
     if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
         return rt_value_int(((const int64_t*)array->data)[i]);
     }
@@ -7263,6 +7314,7 @@ int64_t rt_string_join(int64_t array_value, int64_t separator) {
         int64_t value = spl_core_slot_value(array, i);
         RtCoreString* item = rt_core_as_string_or_data(value);
         if (!item) item = rt_core_as_string(rt_to_string(value));
+        if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) spl_core_scratch_float_release(value);
         items[i] = item;
         if (item) total += item->len;
         if (i + 1 < array->len) total += sep->len;
@@ -7327,7 +7379,11 @@ int64_t rt_array_join_any(int64_t array_value, int64_t separator) {
     if ((array->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) && array->len > 0) {
         rendered = (int64_t*)rt_observed_malloc_v1((size_t)array->len * sizeof(int64_t));
         if (!rendered) return rt_string_new(NULL, 0);
-        for (int64_t i = 0; i < array->len; i++) rendered[i] = rt_to_string(spl_core_slot_value(array, i));
+        for (int64_t i = 0; i < array->len; i++) {
+            int64_t value = spl_core_slot_value(array, i);
+            rendered[i] = rt_to_string(value);
+            if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) spl_core_scratch_float_release(value);
+        }
     }
     const int64_t* slots = rendered ? rendered : (const int64_t*)array->data;
     int64_t result = 0; /* 0 = failed: empty text, as before */
@@ -8210,6 +8266,16 @@ int64_t rt_reverse_mut(int64_t receiver) {
             }
             return receiver;
         }
+        if (packed && (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) {
+            /* Swap the raw doubles: the get/set pair below would box each. */
+            double* values = (double*)packed->data;
+            for (int64_t i = 0, j = n - 1; i < j; i++, j--) {
+                double tmp = values[i];
+                values[i] = values[j];
+                values[j] = tmp;
+            }
+            return receiver;
+        }
         for (int64_t i = 0, j = n - 1; i < j; i++, j--) {
             int64_t tmp = rt_array_get(arr, i);
             rt_array_set(arr, i, rt_array_get(arr, j));
@@ -8317,6 +8383,21 @@ int64_t rt_sort(int64_t receiver) {
          * (56 -> 7) and compared raw bytes as tagged words. Equal integers
          * are indistinguishable, so qsort's instability is unobservable. */
         qsort(packed->data, (size_t)n, sizeof(uint8_t), rt_sorted_byte_cmp);
+        return receiver;
+    }
+    if (packed && (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) {
+        /* The stable insertion sort below, on the raw doubles: rt_sort_cmp of
+         * two floats is `>`, and a NaN pair compares Equal. */
+        double* values = (double*)packed->data;
+        for (int64_t i = 1; i < n; i++) {
+            double key = values[i];
+            int64_t j = i - 1;
+            while (j >= 0 && values[j] > key) {
+                values[j + 1] = values[j];
+                j--;
+            }
+            values[j + 1] = key;
+        }
         return receiver;
     }
     if (packed && (packed->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)) {
@@ -8427,20 +8508,28 @@ int64_t rt_array_sorted(int64_t receiver) {
         qsort(array->data, n, sizeof(uint8_t), rt_sorted_byte_cmp);
         return (int64_t)(uintptr_t)copy;
     }
-    if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
+    int is_f64 = (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    if (!is_f64 && (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED)) {
         qsort(array->data, n, sizeof(uint64_t), rt_sorted_u64_cmp);
         return (int64_t)(uintptr_t)copy;
     }
-    if (n > SIZE_MAX / sizeof(int64_t)) {
+    if (n > SIZE_MAX / (2 * sizeof(int64_t))) {
         rt_array_free(copy);
         return rt_core_nil();
     }
-    int64_t* scratch = (int64_t*)rt_observed_malloc_v1(n * sizeof(int64_t));
+    /* Packed f64 runs the same merge over scratch boxes of its doubles (the
+     * second half of the buffer), so the order -- NaN and signed zeros
+     * included -- is the boxed array's; the doubles are written back below. */
+    int64_t* scratch = (int64_t*)rt_observed_malloc_v1(n * sizeof(int64_t) * (is_f64 ? 2 : 1));
     if (!scratch) {
         rt_array_free(copy);
         return rt_core_nil();
     }
     int64_t* data = (int64_t*)array->data;
+    if (is_f64) {
+        data = scratch + n;
+        for (size_t i = 0; i < n; i++) data[i] = rt_value_float(((const double*)array->data)[i]);
+    }
     int64_t* src = data;
     int64_t* dst = scratch;
     for (size_t width = 1; width < n; ) {
@@ -8464,6 +8553,12 @@ int64_t rt_array_sorted(int64_t receiver) {
         width *= 2;
     }
     if (src != data) memcpy(data, src, n * sizeof(int64_t));
+    if (is_f64) {
+        for (size_t i = 0; i < n; i++) {
+            ((double*)array->data)[i] = rt_core_as_float(data[i]);
+            spl_core_scratch_float_release(data[i]);
+        }
+    }
     free(scratch);
     return (int64_t)(uintptr_t)copy;
 }
@@ -8472,6 +8567,15 @@ int64_t rt_array_max(int64_t receiver) {
     SplArray* arr = rt_core_as_array(receiver) ? (SplArray*)(uintptr_t)receiver : NULL;
     if (!arr || rt_array_len(arr) <= 0) return rt_core_nil();
     RtCoreArray* packed = rt_core_array_ptr(arr);
+    if (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        /* rt_sort_cmp of two floats, on the raw doubles; one box for the result. */
+        const double* values = (const double*)packed->data;
+        double best = values[0];
+        for (int64_t i = 1; i < packed->len; i++) {
+            if (best < values[i]) best = values[i];
+        }
+        return rt_value_float(best);
+    }
     if (packed->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) {
         /* Raw unsigned elements: compare them as such. A word of 2^63 or more
          * is negative once tagged, so the tagged comparison ranked it low. */
@@ -8499,6 +8603,15 @@ int64_t rt_array_min(int64_t receiver) {
     SplArray* arr = rt_core_as_array(receiver) ? (SplArray*)(uintptr_t)receiver : NULL;
     if (!arr || rt_array_len(arr) <= 0) return rt_core_nil();
     RtCoreArray* packed = rt_core_array_ptr(arr);
+    if (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        /* rt_sort_cmp of two floats, on the raw doubles; one box for the result. */
+        const double* values = (const double*)packed->data;
+        double best = values[0];
+        for (int64_t i = 1; i < packed->len; i++) {
+            if (values[i] < best) best = values[i];
+        }
+        return rt_value_float(best);
+    }
     if (packed->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) {
         int is_bytes = (packed->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
         uint64_t best = UINT64_MAX;
@@ -10213,6 +10326,12 @@ SplArray* rt_array_new_with_cap_u64(int64_t cap) {
     return rt_core_array_new(cap, RT_CORE_ARRAY_FLAG_U64_PACKED);
 }
 
+/* A packed [f64] array: `cap` slots reserved, len 0. Compilers create one only
+ * for a literal or `[]` whose declared element type is exactly f64. */
+SplArray* rt_array_new_with_cap_f64(int64_t cap) {
+    return rt_core_array_new(cap, RT_CORE_ARRAY_F64_FLAGS);
+}
+
 /* C twins of the Rust runtime's rt_array_new_with_cap family
  * (compiler_rust/runtime/src/value/collections.rs): `cap` slots RESERVED,
  * `len == 0`, tagged-slot representation -- i.e. exactly rt_array_new(cap).
@@ -11789,6 +11908,11 @@ int64_t rt_array_get(SplArray* a, int64_t idx) {
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         return (int64_t)((uint8_t*)array->data)[idx];
     }
+    /* Packed f64 has no raw-word contract: compiled code that reaches it
+     * through this entry decodes the result with rt_value_as_float. */
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        return rt_value_float(((const double*)array->data)[idx]);
+    }
     return ((int64_t*)array->data)[idx];
 }
 
@@ -11862,6 +11986,28 @@ static int64_t spl_core_packed_element_arg(int64_t val) {
     return rt_core_numeric_arg(val);
 }
 
+/* A generic store into a packed [f64] array takes a float and nothing else:
+ * an integer, nil, a bool or text is a runtime type error (owner decision
+ * 2026-12-01; float <-> int mixing is a type error, so there is no implicit
+ * conversion), and the array is never de-specialised. Type-checked code cannot
+ * reach the trap; an `any` / unsafe boundary can. Dual-lane entry, like
+ * rt_typed_words_byte_write_trap, but self-contained (message + exit 70, the
+ * rt_refuse_* shape): every generic array store reaches it, and the gates that
+ * link this file alone under --gc-sections have no spl_panic to resolve. */
+void rt_typed_f64_store_type_trap(void) {
+    fprintf(stderr,
+            "Runtime error: f64 array store: only a float can be stored into a packed [f64] "
+            "array (an integer is not converted). Refusing to store another type.\n");
+    exit(70);
+}
+
+/* The double a generic store carries, or the trap. Callers decode BEFORE they
+ * change the array, so a trapped store leaves it untouched. */
+static inline double spl_core_f64_store_arg(int64_t val) {
+    if (!rt_core_is_float(val)) rt_typed_f64_store_type_trap();
+    return rt_core_as_float(val);
+}
+
 /* RuntimeValue write side, the mirror of spl_core_slot_value, for the entry
  * points compiled code hands a RuntimeValue (rt_index_set, rt_push): BYTES and
  * U64_PACKED arrays store the RAW element, so the value is decoded first --
@@ -11872,6 +12018,8 @@ static int64_t spl_core_packed_element_arg(int64_t val) {
 static void spl_core_store_element(RtCoreArray* array, int64_t idx, int64_t val) {
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         ((uint8_t*)array->data)[idx] = (uint8_t)(spl_core_packed_element_arg(val) & 0xff);
+    } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        ((double*)array->data)[idx] = spl_core_f64_store_arg(val);
     } else if (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) {
         ((int64_t*)array->data)[idx] = spl_core_packed_element_arg(val);
     } else {
@@ -11886,6 +12034,8 @@ int8_t rt_array_set(SplArray* a, int64_t idx, int64_t val) {
     if (idx < 0 || idx >= array->len) return 0;
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         ((uint8_t*)array->data)[idx] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
+    } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        ((double*)array->data)[idx] = spl_core_f64_store_arg(val);
     } else {
         ((int64_t*)array->data)[idx] = val;
     }
@@ -11901,9 +12051,13 @@ int8_t rt_array_set_text(SplArray* a, int64_t idx, int64_t val) {
 int8_t rt_array_push(SplArray* a, int64_t val) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    double f64_val = 0.0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) f64_val = spl_core_f64_store_arg(val);
     if (!rt_core_array_reserve(a, array->len + 1)) return 0;
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         ((uint8_t*)array->data)[array->len++] = (uint8_t)(rt_core_numeric_arg(val) & 0xff);
+    } else if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        ((double*)array->data)[array->len++] = f64_val;
     } else {
         ((int64_t*)array->data)[array->len++] = val;
     }
@@ -11968,6 +12122,8 @@ int64_t rt_push(int64_t receiver, int64_t value) {
     SplArray* array = (SplArray*)(uintptr_t)receiver;
     RtCoreArray* core = rt_core_array_ptr(array);
     if (core) {
+        /* Decode first: a trapped store must not have grown the array. */
+        if (core->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) (void)spl_core_f64_store_arg(value);
         if (!rt_core_array_reserve(array, core->len + 1)) return rt_core_nil();
         spl_core_store_element(core, core->len, value);
         core->len++;
@@ -12048,6 +12204,11 @@ int64_t rt_array_write_span(SplArray* dst, SplArray* src, int64_t dst_off,
     int s_bytes = (s->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
     int d_u64 = (d->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     int s_u64 = (s->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+    /* write_span moves integer words. Packed f64 joins it only as f64 -> f64
+     * (the raw memmove below); doubles into an integer layout, or integer
+     * words into a packed f64 array, are the type error of any other
+     * non-float store. */
+    if (((d->flags ^ s->flags) & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0) rt_typed_f64_store_type_trap();
     if (d_bytes == s_bytes && d_u64 == s_u64) {
         size_t esz = d_bytes ? sizeof(uint8_t) : sizeof(int64_t);
         memmove((uint8_t*)d->data + (size_t)dst_off * esz,
@@ -12091,6 +12252,8 @@ int64_t rt_array_fill_span(SplArray* dst, int64_t dst_off, int64_t count, int64_
                 (long long)dst_off, (long long)count, (long long)d->len);
         exit(1);
     }
+    /* `value` is an integer word by this entry's contract, never a float. */
+    if (d->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     if (d->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         volatile uint8_t* p = (volatile uint8_t*)d->data + dst_off;
         for (int64_t i = 0; i < count; i++) p[i] = (uint8_t)(value & 0xff);
@@ -12118,20 +12281,31 @@ SplArray* rt_array_concat(SplArray* a, SplArray* b) {
     int right_bytes = (right->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
     if (!rt_core_array_capacity_valid(total,
             left_bytes && right_bytes ? RT_CORE_ARRAY_FLAG_BYTES : 0)) return NULL;
-    int left_u64 = (left->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
-    int right_u64 = (right->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+    /* Packed f64 + packed f64 stays packed (raw word copy). Packed f64 with
+     * anything else concatenates as the boxed array it stands for: its
+     * elements are boxed into a tagged result. */
+    int left_f64 = (left->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    int right_f64 = (right->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+    int both_f64 = left_f64 && right_f64;
+    int left_u64 = !left_f64 && (left->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+    int right_u64 = !right_f64 && (right->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     if (left_u64 != right_u64) return NULL;
 
     SplArray* result = left_bytes && right_bytes
         ? rt_byte_array_new((uint64_t)total)
-        : (left_u64 && right_u64 ? rt_array_new_with_cap_u64(total) : rt_array_new(total));
+        : (both_f64 ? rt_array_new_with_cap_f64(total)
+            : (left_u64 && right_u64 ? rt_array_new_with_cap_u64(total) : rt_array_new(total)));
     RtCoreArray* out = rt_core_array_ptr(result);
     if (!out) return NULL;
 
     if (left_bytes && right_bytes) {
         if (left->len > 0) memcpy(out->data, left->data, (size_t)left->len);
         if (right->len > 0) memcpy((uint8_t*)out->data + left->len, right->data, (size_t)right->len);
-    } else if (left_u64 && right_u64) {
+    } else if (left_f64 != right_f64) {
+        int64_t* items = (int64_t*)out->data;
+        for (int64_t i = 0; i < left->len; i++) items[i] = spl_core_slot_value(left, i);
+        for (int64_t i = 0; i < right->len; i++) items[left->len + i] = spl_core_slot_value(right, i);
+    } else if ((left_u64 && right_u64) || both_f64) {
         if (left->len > 0) memcpy(out->data, left->data, (size_t)left->len * sizeof(uint64_t));
         if (right->len > 0) {
             memcpy((uint64_t*)out->data + left->len, right->data, (size_t)right->len * sizeof(uint64_t));
@@ -12170,7 +12344,9 @@ SplArray* rt_array_copy(SplArray* a) {
     int is_u64 = (src->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     SplArray* result = is_bytes
         ? rt_byte_array_new((uint64_t)src->len)
-        : (is_u64 ? rt_array_new_with_cap_u64(src->len) : rt_array_new(src->len));
+        : ((src->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)
+            ? rt_array_new_with_cap_f64(src->len)
+            : (is_u64 ? rt_array_new_with_cap_u64(src->len) : rt_array_new(src->len)));
     RtCoreArray* out = rt_core_array_ptr(result);
     if (!out) return result;
     if (src->len > 0) {
@@ -12644,6 +12820,8 @@ int64_t rt_bytes_u64_le_at(SplArray* a, int64_t idx) {
 int8_t rt_bytes_u8_set(SplArray* a, int64_t idx, int64_t val) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    /* An integer byte is not a float (packed [f64] store type error). */
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     val &= 0xff;
     if (idx < 0) idx = array->len + idx;
     if (idx < 0 || idx >= array->len) return 0;
@@ -12658,6 +12836,8 @@ int8_t rt_bytes_u8_set(SplArray* a, int64_t idx, int64_t val) {
 int8_t rt_typed_bytes_u8_push(SplArray* a, int64_t val) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    /* An integer byte is not a float (packed [f64] store type error). */
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     val = val & 0xff;
     if (!rt_core_array_reserve(a, array->len + 1)) return 0;
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
@@ -12701,6 +12881,8 @@ int64_t rt_typed_bytes_u64_le_unchecked(SplArray* a, int64_t idx) {
 static int8_t rt_typed_bytes_le_set(SplArray* a, int64_t idx, uint64_t v, int nbytes) {
     RtCoreArray* array = rt_core_array_ptr(a);
     if (!array) return 0;
+    /* An integer byte is not a float (packed [f64] store type error). */
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     if (idx < 0 || idx + nbytes > array->len) return 0;
     for (int shift = 0; shift < nbytes; shift++) {
         int64_t byte = (int64_t)((v >> (shift * 8)) & 0xff);
@@ -12760,6 +12942,8 @@ static int64_t* rt_typed_words_slot_push(SplArray* a, RtCoreArray** out_array) {
     if (!array) return NULL;
     /* Readers decode BYTES before calling this, so only a writer gets here. */
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) rt_typed_words_byte_write_trap();
+    /* An integer word is not a float: same type error as a generic store. */
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     if (!rt_core_array_reserve(a, array->len + 1)) return NULL;
     *out_array = array;
     return &((int64_t*)array->data)[array->len++];
@@ -12789,6 +12973,7 @@ int8_t rt_typed_words_u32_set(SplArray* a, int64_t idx, int64_t val) {
     RtCoreArray* array;
     int64_t* slot = rt_typed_words_slot_at(a, idx, &array);
     if (!slot) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     val &= 0xffffffffLL;
     *slot = (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? val : rt_value_int(val);
     return 1;
@@ -12815,6 +13000,7 @@ int8_t rt_typed_words_u64_set(SplArray* a, int64_t idx, int64_t val) {
     RtCoreArray* array;
     int64_t* slot = rt_typed_words_slot_at(a, idx, &array);
     if (!slot) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     *slot = (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? val : rt_core_value_u64_compact(val);
     return 1;
 }
@@ -12845,7 +13031,52 @@ int8_t rt_typed_words_i64_set(SplArray* a, int64_t idx, int64_t val) {
     RtCoreArray* array;
     int64_t* slot = rt_typed_words_slot_at(a, idx, &array);
     if (!slot) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     *slot = (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? val : rt_value_int(val);
+    return 1;
+}
+
+/* Packed `[f64]` lane. Twin of the Rust runtime's rt_typed_f64_*. Compilers
+ * emit these where the static element type is exactly f64; that type is not
+ * proof of representation (a [f64] variable can hold a boxed array), so each
+ * entry tests the flag: a packed array moves the raw double, any other array
+ * takes the boxed sequence these calls replaced (rt_array_get +
+ * rt_value_as_float; rt_value_float + the generic element store). Validity
+ * goes through the recent-hit path of the word lane. An out-of-bounds read is
+ * 0.0 and an out-of-bounds store is refused, as before. */
+double rt_typed_f64_at(SplArray* a, int64_t idx) {
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
+    if (array && (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED)) {
+        if (idx < 0) idx = array->len + idx;
+        if (idx < 0 || idx >= array->len) return 0.0;
+        return ((const double*)array->data)[idx];
+    }
+    return rt_value_as_float(rt_array_get(a, idx));
+}
+
+int8_t rt_typed_f64_set(SplArray* a, int64_t idx, double val) {
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
+    if (!array) return 0;
+    if (idx < 0) idx = array->len + idx;
+    if (idx < 0 || idx >= array->len) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        ((double*)array->data)[idx] = val;
+    } else {
+        spl_core_store_element(array, idx, rt_value_float(val));
+    }
+    return 1;
+}
+
+int8_t rt_typed_f64_push(SplArray* a, double val) {
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
+    if (!array) return 0;
+    if (!rt_core_array_reserve(a, array->len + 1)) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        ((double*)array->data)[array->len++] = val;
+    } else {
+        spl_core_store_element(array, array->len, rt_value_float(val));
+        array->len++;
+    }
     return 1;
 }
 
@@ -12863,6 +13094,7 @@ int8_t rt_typed_words_u64_store_known_data_at(
     int64_t val) {
     RtCoreArray* array = rt_core_as_array(header_ptr);
     if (!array || data_ptr == 0 || idx < 0 || idx >= array->cap) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) rt_typed_f64_store_type_trap();
     ((int64_t*)(uintptr_t)data_ptr)[idx] =
         (array->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) ? val : rt_core_value_u64_compact(val);
     return 1;
@@ -12884,6 +13116,10 @@ int8_t rt_tuple_set(int64_t tuple, int64_t idx, int64_t value) {
     RtCoreArray* array = rt_core_as_array(tuple);
     if (!array) return 0;
     if (idx < 0 || idx >= array->len) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        ((double*)array->data)[idx] = spl_core_f64_store_arg(value);
+        return 1;
+    }
     ((int64_t*)array->data)[idx] = value;
     return 1;
 }
@@ -12892,6 +13128,7 @@ int64_t rt_tuple_get(int64_t tuple, int64_t idx) {
     RtCoreArray* array = rt_core_as_array(tuple);
     if (!array) return rt_core_nil();
     if (idx < 0 || idx >= array->len) return rt_core_nil();
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) return spl_core_slot_value(array, idx);
     return ((int64_t*)array->data)[idx];
 }
 
@@ -13656,6 +13893,16 @@ int64_t rt_array_any(SplArray* array, int64_t closure_value) {
 int64_t rt_array_index_of(SplArray* array, int64_t value) {
     RtCoreArray* packed = rt_core_array_ptr(array);
     if (!packed) return -1;
+    if (packed->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        /* rt_native_eq of two floats is `==` (NaN never matches, -0.0
+         * matches 0.0); a float never equals a non-float needle. */
+        if (!rt_core_is_float(value)) return -1;
+        double want = rt_core_as_float(value);
+        for (int64_t i = 0; i < packed->len; i++) {
+            if (((const double*)packed->data)[i] == want) return i;
+        }
+        return -1;
+    }
     if (packed->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)) {
         /* Packed arrays store RAW slots, while the needle arrives as a tagged
          * int or a heap u64 box. Comparing a raw slot with rt_native_eq would
@@ -14145,6 +14392,10 @@ static int splc_numeric_to_f64(int64_t value, double* out) {
  * splc_utf8_array_to_bytes). Returns 0 for an out-of-range index. */
 static int splc_array_numeric_at(RtCoreArray* array, int64_t index, double* out) {
     if (!array->data || index < 0 || index >= array->len) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        *out = ((const double*)array->data)[index];
+        return 1;
+    }
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         *out = (double)(int64_t)((uint8_t*)array->data)[index];
         return 1;
@@ -14219,6 +14470,14 @@ int64_t rt_array_remove(int64_t array_value, int64_t index) {
     int64_t len = array->len;
     if (!array->data || index < 0 || index >= len) return rt_core_nil();
     int64_t tail = len - 1 - index;
+
+    if (array->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        double* base = (double*)array->data;
+        double removed = base[index];
+        memmove(base + index, base + index + 1, (size_t)tail * sizeof(double));
+        array->len -= 1;
+        return rt_value_float(removed);
+    }
 
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         uint8_t* base = (uint8_t*)array->data;
@@ -14545,10 +14804,16 @@ static uint64_t rt_core_dict_array_hash(RtCoreArray* a, int depth) {
     if (depth > RT_CORE_DICT_HASH_MAX_DEPTH) return h;
     int bytes = (a->flags & RT_CORE_ARRAY_FLAG_BYTES) != 0;
     int u64 = (a->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+    int f64 = (a->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
     for (int64_t i = 0; i < a->len; i++) {
+        /* Packed f64 hashes each element as the float box it stands for, so
+         * the key meets an equal boxed array in the same bucket. */
+        int64_t boxed = f64 ? rt_value_float(((const double*)a->data)[i]) : 0;
         uint64_t element = bytes ? rt_core_dict_int_hash((uint64_t)((uint8_t*)a->data)[i])
+            : f64 ? rt_core_dict_element_hash(boxed, depth)
             : u64 ? rt_core_dict_int_hash(((uint64_t*)a->data)[i])
             : rt_core_dict_element_hash(((int64_t*)a->data)[i], depth);
+        if (f64) spl_core_scratch_float_release(boxed);
         h = (h * 1099511628211ULL) ^ element;
     }
     return h;
@@ -23988,6 +24253,15 @@ int64_t rt_array_enumerate(int64_t array) {
 int64_t rt_array_sum(int64_t array) {
     RtCoreArray* ca = rt_core_as_array(array);
     if (!ca) return rt_core_nil();
+    if (ca->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) {
+        /* The float arm of the loop below, on the raw doubles: summed in
+         * order from 0.0, and an empty array sums to the integer 0. */
+        const double* values = (const double*)ca->data;
+        double float_sum = 0.0;
+        if (ca->len <= 0) return rt_value_int(0);
+        for (int64_t i = 0; i < ca->len; i++) float_sum += values[i];
+        return rt_value_float((double)(int64_t)0 + float_sum);
+    }
     if (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         const uint8_t* bytes = (const uint8_t*)ca->data;
         uint64_t sum = 0;
@@ -24031,7 +24305,7 @@ int64_t rt_array_take(int64_t array, int64_t n) {
     if (!ca) return rt_core_nil();
     int64_t len = ca->len;
     int64_t take = n < 0 ? 0 : (n < len ? n : len);
-    SplArray* out = rt_core_array_new(take, (uint8_t)(ca->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_FLAG_U64_PACKED)));
+    SplArray* out = rt_core_array_new(take, (uint8_t)(ca->flags & (RT_CORE_ARRAY_FLAG_BYTES | RT_CORE_ARRAY_F64_FLAGS)));
     RtCoreArray* co = out ? rt_core_array_ptr(out) : NULL;
     if (!co) return rt_core_nil();
     size_t elem_size = (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
@@ -24061,6 +24335,8 @@ int64_t rt_write_u32s_to_raw(int64_t ptr, int64_t values) {
     if (ptr == 0) return 0;
     ca = rt_core_as_array(values);
     if (!ca) return 0;
+    /* u32 words only: a packed [f64] array holds no integer to narrow. */
+    if (ca->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) return 0;
     a = (SplArray*)(uintptr_t)values;
     len = rt_array_len(a);
     if (len <= 0) return 0;
@@ -24085,6 +24361,8 @@ int64_t rt_write_fill_u32s_to_raw_checksum(int64_t ptr, int64_t values, int64_t 
     if (ptr == 0 || count <= 0 || expected < 0 || expected > (int64_t)UINT32_MAX) return 0;
     ca = rt_core_as_array(values);
     if (!ca) return 0;
+    /* u32 words only: a packed [f64] array holds no integer to narrow. */
+    if (ca->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) return 0;
     a = (SplArray*)(uintptr_t)values;
     if (count != rt_array_len(a)) return 0;
     dst = (uint32_t*)(uintptr_t)ptr;
@@ -24138,6 +24416,26 @@ int8_t rt_array_extend_i64(int64_t dst, int64_t src, int64_t count) {
         {
             int d_u64 = da && (da->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
             int s_u64 = sa && (sa->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
+            int d_f64 = da && (da->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+            int s_f64 = sa && (sa->flags & RT_CORE_ARRAY_FLAG_F64_PACKED) != 0;
+            if (d_f64 != s_f64) {
+                /* Packed f64 on one side only: no raw word copy. Elements go
+                 * through the value-level store; into a packed f64 array every
+                 * one must be a float, checked before the first append so a
+                 * trapped extend changes nothing. */
+                if (n <= 0) return 1;
+                if (!da || !sa) return 0;
+                if (d_f64) {
+                    if (s_u64) rt_typed_f64_store_type_trap();
+                    for (i = 0; i < n; i++) (void)spl_core_f64_store_arg(((const int64_t*)sa->data)[i]);
+                }
+                if (!rt_core_array_reserve(d, da->len + n)) return 0;
+                for (i = 0; i < n; i++) {
+                    spl_core_store_element(da, da->len, spl_core_slot_value(sa, i));
+                    da->len++;
+                }
+                return 1;
+            }
             if (d_u64 || s_u64) {
                 if (n <= 0) return 1;
                 if (!rt_core_array_reserve(d, da->len + n)) return 0;

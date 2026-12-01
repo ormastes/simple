@@ -862,15 +862,21 @@ fn package_bare_export_definers(module_path: &Path, items: &[Node]) -> Option<Rc
     let mut sources: Vec<Option<String>> = Vec::with_capacity(siblings.len());
     let mut candidates: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut matches_any: Vec<usize> = Vec::new();
+    // Glob-re-exporting sibling -> the sources its `pub use m.*` /
+    // `export use m.*` lines name (`None`: unparsed or unresolvable).
+    let mut glob_reexport_sources: HashMap<usize, Option<Vec<String>>> = HashMap::new();
     for (index, path) in siblings.iter().enumerate() {
         let Ok(source) = fs::read_to_string(path) else {
             sources.push(None);
             continue;
         };
-        // A glob re-export line makes the heuristic accept any name.
+        // A glob re-export line makes the heuristic accept any name; such a
+        // sibling is still scanned below, so its OWN definitions count.
         if source.contains(".*") && source_might_define_requested_symbol(&source, &["\u{1}".to_string()]) {
             matches_any.push(index);
-        } else {
+            glob_reexport_sources.insert(index, glob_reexport_target_sources(path, &source));
+        }
+        {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut in_triple_quote = false;
             for line in source.lines() {
@@ -907,7 +913,22 @@ fn package_bare_export_definers(module_path: &Path, items: &[Node]) -> Option<Rc
                     .is_some_and(|source| source_might_define_requested_symbol(source, &wanted_one))
             });
         }
-        all.extend(matches_any.iter().copied());
+        // A glob-re-exporting sibling is a candidate only when one of the
+        // modules it globs might define `name`. It used to be a candidate for
+        // EVERY name, so one `pub use abi.*` sibling made the package's bare
+        // `export file_exists` resolve to nothing (fail-closed: ambiguous).
+        // Unknown targets stay candidates for every name. A sibling that
+        // defines `name` itself is already in `all` from the line scan.
+        let wanted_one = [name.clone()];
+        let own = all.clone();
+        all.extend(matches_any.iter().copied().filter(|index| !own.contains(index)).filter(|index| {
+            match glob_reexport_sources.get(index) {
+                Some(Some(targets)) => targets
+                    .iter()
+                    .any(|target| source_might_define_requested_symbol(target, &wanted_one)),
+                _ => true,
+            }
+        }));
         if let [only] = all.as_slice() {
             definers.insert(name.clone(), siblings[*only].clone());
         }
@@ -915,6 +936,41 @@ fn package_bare_export_definers(module_path: &Path, items: &[Node]) -> Option<Rc
     let definers = Rc::new(definers);
     PACKAGE_BARE_EXPORT_DEFINERS.with(|c| c.borrow_mut().insert(module_path.to_path_buf(), Rc::clone(&definers)));
     Some(definers)
+}
+
+/// Sources of the modules a package sibling re-exports wholesale
+/// (`pub use m.*` / `export use m.*`), for `package_bare_export_definers`.
+/// `None` when the sibling does not parse or a target does not resolve: the
+/// caller then keeps the sibling a candidate for every name (fail-closed).
+/// A target that itself glob-re-exports matches any name in
+/// `source_might_define_requested_symbol`, so nesting stays conservative.
+fn glob_reexport_target_sources(sibling: &Path, source: &str) -> Option<Vec<String>> {
+    let module = Parser::new(source).parse().ok()?;
+    let base = sibling.parent().unwrap_or(Path::new("."));
+    let mut targets = Vec::new();
+    for item in &module.items {
+        let Node::ExportUseStmt(export_use) = item else {
+            continue;
+        };
+        if export_use.path.segments.is_empty() || !matches!(export_use.target, ImportTarget::Glob) {
+            continue;
+        }
+        let as_use = UseStmt {
+            span: export_use.span,
+            path: export_use.path.clone(),
+            target: ImportTarget::Glob,
+            is_type_only: false,
+            is_lazy: false,
+            attributes: Vec::new(),
+        };
+        let resolved = resolve_use_to_path(&as_use, base)?;
+        targets.push(fs::read_to_string(&resolved).ok()?);
+    }
+    if targets.is_empty() {
+        // The `.*` the caller saw is not a parsed glob re-export: unknown.
+        return None;
+    }
+    Some(targets)
 }
 
 fn module_namespace_marker_name(importer: &str, local: &str, source_owner: &str) -> String {
@@ -1523,9 +1579,17 @@ fn load_matching_package_siblings(
         // sibling first (the innermost tag wins), or a re-exported class is
         // credited to two owners and renamed to an owner-exact symbol no
         // scope table holds (bug: init bare-export class identity).
+        //
+        // The sibling's own `use` statements must be turned into import
+        // binding markers HERE, under the sibling's path. Left as `UseStmt`
+        // nodes, the package's strip pass recorded them as imports OF THE
+        // `__init__`: the sibling had no bindings at all ("neither defines
+        // nor imports" -> ambiguous call), and a sibling's `use std.io.{f}`
+        // overwrote the `__init__`'s own `export use m.{f}` edge.
+        // Bug: doc/08_tracking/bug/seed_jit_package_sibling_imports_attributed_to_init_2026-12-01.md
         let sibling_owner = normalize_path_key(&sibling_path);
         let sibling_owner = sibling_owner.to_string_lossy();
-        let mut items = imported.items;
+        let mut items = strip_flattened_import_nodes(imported, &sibling_path).items;
         for item in &mut items {
             tag_node_function_owners(item, &sibling_owner);
         }

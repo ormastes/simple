@@ -111,6 +111,7 @@ pub mod cranelift;
 pub mod jit_jir;
 #[cfg(not(doctest))]
 pub mod jit_native;
+pub mod jit_sandbox_native;
 pub mod sandbox;
 pub mod mock_policy;
 pub mod sffi_value;
@@ -1984,6 +1985,22 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         insert_simple!("rt_jit_create", jit_native::rt_jit_create);
         insert_simple!("rt_jit_create_for_target", jit_native::rt_jit_create_for_target);
         insert_simple!("rt_jit_has_function", jit_native::rt_jit_has_function);
+        insert_simple!("rt_jit_sandbox_arg_i64", jit_sandbox_native::rt_jit_sandbox_arg_i64);
+        insert_simple!("rt_jit_sandbox_arg_text", jit_sandbox_native::rt_jit_sandbox_arg_text);
+        insert_simple!("rt_jit_sandbox_cleanup", jit_sandbox_native::rt_jit_sandbox_cleanup);
+        insert_simple!("rt_jit_sandbox_compile", jit_sandbox_native::rt_jit_sandbox_compile);
+        insert_simple!("rt_jit_sandbox_create", jit_sandbox_native::rt_jit_sandbox_create);
+        insert_simple!("rt_jit_sandbox_error", jit_sandbox_native::rt_jit_sandbox_error);
+        insert_simple!("rt_jit_sandbox_has_function", jit_sandbox_native::rt_jit_sandbox_has_function);
+        m.insert("rt_jit_sandbox_invoke", jit_sandbox_native::rt_jit_sandbox_invoke as ExternHandler);
+        insert_simple!("rt_jit_sandbox_result_i64", jit_sandbox_native::rt_jit_sandbox_result_i64);
+        insert_simple!("rt_jit_sandbox_result_text", jit_sandbox_native::rt_jit_sandbox_result_text);
+        insert_simple!("rt_jit_sandbox_set_budget", jit_sandbox_native::rt_jit_sandbox_set_budget);
+        insert_simple!(
+            "rt_jit_sandbox_set_process_memory",
+            jit_sandbox_native::rt_jit_sandbox_set_process_memory
+        );
+        insert_simple!("rt_jit_sandbox_steps_used", jit_sandbox_native::rt_jit_sandbox_steps_used);
     }
     insert_simple!("rt_math_acos", math::rt_math_acos_fn);
     insert_simple!("rt_math_asin", math::rt_math_asin_fn);

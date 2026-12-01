@@ -589,6 +589,11 @@ pub enum MirInst {
         receiver: VReg,
         /// Vtable slot index (computed at compile time)
         vtable_slot: u32,
+        /// Trait whose vtable `vtable_slot` indexes (the `trait_infos` key).
+        /// An object's header holds only its FIRST impl's table, so codegen
+        /// uses this to redirect a class whose table for this trait differs.
+        /// `None` when unknown (hand-built MIR): header table as before.
+        trait_name: Option<String>,
         /// Method signature for indirect call
         param_types: Vec<TypeId>,
         return_type: TypeId,

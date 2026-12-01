@@ -85,6 +85,14 @@ fn layout_key_bare_name(layout_key: text) -> text:
         return layout_key
     val last: text = parts[parts.len() - 1]
     last
+
+# Typed element-access helpers for empty-initialized arrays (`var xs: [T] = []`)
+# so self-hosted Stage-3/Phase-4 lowering preserves HirType/text element ABI on indexed reads.
+fn mir_hir_type_at_v1(items: [HirType], idx: i64) -> HirType:
+    items[idx]
+
+fn mir_text_at_v1(items: [text], idx: i64) -> text:
+    items[idx]
 # Explicit import, not an ambient builtin: the Rust seed resolves `eprint`
 # ambiently but the self-hosted HIR resolver does not, so a Stage-3 build fails
 # with "unresolved name: eprint" without this (same fix as mir_data.spl:27).
@@ -411,7 +419,7 @@ impl MirLowering:
                 var seen = false
                 var i = 0
                 while i < bares.len():
-                    if bares[i] == bare and discs[i] == d and units[i] == is_unit:
+                    if mir_text_at_v1(bares, i) == bare and discs[i] == d and units[i] == is_unit:
                         seen = true
                     i = i + 1
                 if not seen:
@@ -4337,7 +4345,7 @@ impl MirLowering:
             var index = 0
             while index < all_ids.len():
                 if missing_set.has(all_ids[index]):
-                    missing_names.push(all_names[index])
+                    missing_names.push(mir_text_at_v1(all_names, index))
                 index = index + 1
             self.error_fatal("E-COMPLETE-001: non-exhaustive static match over '" +
                 owner_key + "'. Missing: " + missing_names.join(", ") +
@@ -5150,7 +5158,7 @@ impl MirLowering:
                         val tc_slot = tc_pos[tci]
                         var tc_shape = ""
                         if tc_slot >= 0 and tc_slot < tc_slot_types.len():
-                            tc_shape = hir_type_shape_key(tc_slot_types[tc_slot], not tc_enum_generic)
+                            tc_shape = hir_type_shape_key(mir_hir_type_at_v1(tc_slot_types, tc_slot), not tc_enum_generic)
                         val tc_id = tc_syms[tci].id
                         if shared_bind_shape.contains(tc_id):
                             val prev_shape = shared_bind_shape[tc_id]
@@ -5888,7 +5896,7 @@ impl MirLowering:
                         if slot_index < 0 or slot_index >= native_tuple_fields.len():
                             self.error_fatal("declared wrapper tuple pattern slot out of bounds", Some(scrutinee.span))
                         else:
-                            val field_type = self.lower_type(native_tuple_fields[slot_index])
+                            val field_type = self.lower_type(mir_hir_type_at_v1(native_tuple_fields, slot_index))
                             gr = Some(bget.emit_get_field(mir_operand_copy(tuple_local), slot_index, field_type))
                     else:
                         gr = bget.emit_call(gf, [mir_operand_copy(tuple_local), mir_operand_copy(idx_local)], MirType.i64())
@@ -5899,7 +5907,7 @@ impl MirLowering:
                         var bound_slot = gl
                         var slot_resolved_non_text = false
                         if native_tuple_type != None:
-                            val declared_field: HirType = native_tuple_fields[slot_index]
+                            val declared_field: HirType = mir_hir_type_at_v1(native_tuple_fields, slot_index)
                             self.remember_local_hir_type(gl.id, declared_field, 0, 0)
                             self.mark_native_tuple_projection(gl, self.lower_type(declared_field))
                             match declared_field.kind:
@@ -10019,7 +10027,7 @@ impl MirLowering:
                     mir_params = mir_params.push(MirType.i64())
                 var mpi = 0
                 while mpi < arity:
-                    mir_params = mir_params.push(if declared_return != None: self.lower_type(declared_params[mpi]) else: MirType.i64())
+                    mir_params = mir_params.push(if declared_return != None: self.lower_type(mir_hir_type_at_v1(declared_params, mpi)) else: MirType.i64())
                     mpi = mpi + 1
                 var return_type = MirType.i64()
                 if val typed_return = declared_return:
@@ -10254,8 +10262,8 @@ impl MirLowering:
                                     argument_local = lw.decode_runtime_value(argument_local, lw.lower_type(argument_hir))
                             lw.remember_local_hir_type(argument_local.id, argument_hir, 0, 0)
                         elif declared_return != None:
-                            var param_hir: HirType = declared_params[qi]
-                            val binder_name = self.erased_type_param_name_v1(declared_params[qi])
+                            var param_hir: HirType = mir_hir_type_at_v1(declared_params, qi)
+                            val binder_name = self.erased_type_param_name_v1(mir_hir_type_at_v1(declared_params, qi))
                             if binder_name != "":
                                 # An erased binder arrives as the tagged
                                 # word; a record passes through as its
@@ -10274,12 +10282,12 @@ impl MirLowering:
                                     if self.erased_hir_binding_promotable_v1(bound_hir):
                                         param_hir = bound_hir
                             else:
-                                match declared_params[qi].kind:
+                                match mir_hir_type_at_v1(declared_params, qi).kind:
                                     case HirTypeKind.Named(_, _):
                                         # A declared record slot (`fn(S) -> i64`):
                                         # the parameter is that record. Without
                                         # this, `\f: f.c` read field 0.
-                                        val declared_record = self.optional_payload_struct_name(declared_params[qi])
+                                        val declared_record = self.optional_payload_struct_name(mir_hir_type_at_v1(declared_params, qi))
                                         if declared_record != "":
                                             lw.struct_value_syms[argument_local.id] = declared_record
                                     case _: ()
@@ -11074,7 +11082,7 @@ impl MirLowering:
                     return self.builder.emit_const_int(0)
                 val original = args[source_index]
                 source_call_args.push(HirCallArg(has_name: false, name: "", value: original.value, span: original.span))
-                source_call_types.push(call_param_types[slot])
+                source_call_types.push(mir_hir_type_at_v1(call_param_types, slot))
                 source_index = source_index + 1
         val supplied_semantic_arity = if named_slots.len() > 0: call_param_types.len() else: args.len()
         var direct_runtime_value_abi: i64 = 0
@@ -11127,14 +11135,14 @@ impl MirLowering:
             direct_arg_index = direct_arg_index + 1
             val arg_value: HirExpr = arg.value
             val arg_kind: HirExprKind = arg_value.kind
-            if current_arg_index < call_param_types.len() and self.callable_has_any_word_abi(call_param_types[current_arg_index]):
-                if val adapted = self.lower_any_callable_argument(arg_value, call_param_types[current_arg_index]):
+            if current_arg_index < call_param_types.len() and self.callable_has_any_word_abi(mir_hir_type_at_v1(call_param_types, current_arg_index)):
+                if val adapted = self.lower_any_callable_argument(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)):
                     arg_operands = arg_operands.push(adapted)
                     continue
                 self.error_fatal("unable to materialize admitted dynamic callback adapter", Some(arg_value.span))
                 return self.lower_expr(HirExpr(kind: HirExprKind.IntLit(0, None), has_type_: true, type_: HirType(kind: HirTypeKind.Int(64, true), span: arg_value.span), span: arg_value.span))
             if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
-                val (adapted_opt_fn_opt, adapted_opt_inner_opt) = self.adapt_erased_opt_callable_arg_with_inner_v1(arg_value, call_param_types[current_arg_index], is_direct, direct_symbol, call_type_args, source_call_args, source_call_types, arg_operands)
+                val (adapted_opt_fn_opt, adapted_opt_inner_opt) = self.adapt_erased_opt_callable_arg_with_inner_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index), is_direct, direct_symbol, call_type_args, source_call_args, source_call_types, arg_operands)
                 if val adapted_opt_inner = adapted_opt_inner_opt:
                     erased_opt_callable_inners[arg_operands.len()] = adapted_opt_inner
                 if val adapted_opt_fn = adapted_opt_fn_opt:
@@ -11160,7 +11168,7 @@ impl MirLowering:
             val lambda_disc = _sffi_enum_discriminant(HirExprKind.Lambda([], arg_value, []))
             if _sffi_enum_discriminant(arg_kind) == lambda_disc:
                 val expected_lambda_type: HirType? = if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
-                    Some(call_param_types[current_arg_index])
+                    Some(mir_hir_type_at_v1(call_param_types, current_arg_index))
                 else: None
                 # `callback_compare(a, z, \l, r: l.value - r.value)`: the
                 # callee's `fn(T, T) -> i64` slot says nothing about the
@@ -11177,34 +11185,34 @@ impl MirLowering:
             # `x: mut <primitive>` param: pass a stack-slot address and write back
             # (bug mut_param_annotation_no_reference_propagation_2026-07-20).
             if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0 or not is_direct):
-                val mut_ref_prep = self.prepare_mut_ref_primitive_expr_v1(arg_value, call_param_types[current_arg_index], None)
+                val mut_ref_prep = self.prepare_mut_ref_primitive_expr_v1(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index), None)
                 if mut_ref_prep.matched:
                     arg_operands = arg_operands.push(mut_ref_prep.operand)
                     if mut_ref_prep.has_writeback:
                         mut_ref_writebacks = mut_ref_writebacks.push(mut_ref_prep.writeback)
                     continue
             var arg_local = if current_arg_index < call_param_types.len() and (not arg.has_name or named_slots.len() > 0):
-                self.lower_expr_for_slot(arg_value, call_param_types[current_arg_index])
+                self.lower_expr_for_slot(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index))
             elif current_arg_index < call_param_types.len():
                 # Named free-call args are passed in SOURCE order (HIR
                 # call_arity rejects a misbinding positional), so this slot's
                 # declared type is the one the value lands in: `takef(x: 3)`
                 # with `x: f64` is the float 3.0, not an i64 word.
-                self.lower_int_literal_for_float_slot(arg_value, call_param_types[current_arg_index]) ?? self.lower_expr(arg_value)
+                self.lower_int_literal_for_float_slot(arg_value, mir_hir_type_at_v1(call_param_types, current_arg_index)) ?? self.lower_expr(arg_value)
             else:
                 self.lower_expr(arg_value)
             if current_arg_index < call_param_types.len():
-                if hir_unsuffixed_int_literal_value(arg_value) != None and hir_type_is_declared_float_slot(call_param_types[current_arg_index]):
+                if hir_unsuffixed_int_literal_value(arg_value) != None and hir_type_is_declared_float_slot(mir_hir_type_at_v1(call_param_types, current_arg_index)):
                     int_literal_coerced_arg_indices = int_literal_coerced_arg_indices.push(current_arg_index)
                 # Before option_scalar_payload_of below erases the evidence.
-                if val optional_refusal = self.call_arg_optional_into_non_optional_message(direct_name, current_arg_index, call_param_types[current_arg_index], arg_value, arg_local):
+                if val optional_refusal = self.call_arg_optional_into_non_optional_message(direct_name, current_arg_index, mir_hir_type_at_v1(call_param_types, current_arg_index), arg_value, arg_local):
                     self.error_fatal(optional_refusal, Some(arg_value.span))
             arg_source_locals[arg_operands.len()] = arg_local.id
             var boundary_transfer_mode = MirTransferMode.Copy
             var boundary_transfer_payload = MirTransferPayload.InlineCopy
             var boundary_runtime_classify = true
             if current_arg_index < call_param_types.len():
-                val declared_param_type = call_param_types[current_arg_index]
+                val declared_param_type = mir_hir_type_at_v1(call_param_types, current_arg_index)
                 self.refuse_struct_key_generic_call_v1(direct_name, direct_symbol, call_param_types, current_arg_index, arg_value, arg_local)
                 arg_local = self.coerce_native_trait_object(arg_local, arg_value, declared_param_type)
                 # A scalar Optional passed where the plain scalar is declared
