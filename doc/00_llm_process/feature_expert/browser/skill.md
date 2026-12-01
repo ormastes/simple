@@ -7,6 +7,8 @@ Own feature-specific process knowledge for **Simple Browser** — the
 when work touches `src/app/browser/`, its wiring into
 `src/app/wm_showcase/`, or its specs.
 
+**Read first for any script, VM, JIT or web-text work:** [simple_web_shared_execution](../simple_web_shared_execution/skill.md) (decisions D01-D14, owner decisions, lane map, TODO id ranges).
+
 ## Pipeline Links
 
 Invoke as slash-commands (`/research`, `/design`, …); sources live in `.claude/skills/`:
