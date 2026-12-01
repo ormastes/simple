@@ -266,14 +266,17 @@ pub(crate) fn flatten_owner_mangled_name(owner: &str, name: &str) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     // A readable stem keeps the symbol diagnosable in a symbol table dump.
-    let stem: String = owner
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(owner)
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    format!("{FLATTEN_OWNER_SYMBOL_PREFIX}{stem}_{hash:016x}__{name}")
+    // Built in one allocation: the interpreter's import-bound call path
+    // mangles on every call.
+    let stem = owner.rsplit(['/', '\\']).next().unwrap_or(owner);
+    let mut mangled = String::with_capacity(FLATTEN_OWNER_SYMBOL_PREFIX.len() + stem.len() + 19 + name.len());
+    mangled.push_str(FLATTEN_OWNER_SYMBOL_PREFIX);
+    mangled.extend(stem.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }));
+    {
+        use std::fmt::Write as _;
+        let _ = write!(mangled, "_{hash:016x}__{name}");
+    }
+    mangled
 }
 
 /// Source-level name behind a [`flatten_owner_mangled_name`] symbol
