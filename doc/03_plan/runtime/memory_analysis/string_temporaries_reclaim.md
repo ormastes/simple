@@ -2,6 +2,7 @@
 
 Date: 2026-12-01. Lane K, `release/1.0.0` at `0a91b52faef`.
 Status: plan only. No runtime change ships with this document; section 5 says why.
+Update 2026-12-01 (Lane K2): item 1 landed in the seed (`lowering_expr_builtin.rs`, `array_move.rs`); `"k{i}_v"` x 200k is now 14.9 MB. Trap: the C runtime's `rt_to_string` returns a string argument unchanged, so a conversion counts as fresh only for a scalar source. The pure-Simple twin is open: `doc/08_tracking/bug/pure_simple_twin_string_temporaries_never_dropped_2026-12-01.md`.
 
 ## 1. What was measured, and with which binary
 

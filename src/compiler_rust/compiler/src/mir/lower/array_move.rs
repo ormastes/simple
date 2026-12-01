@@ -79,36 +79,44 @@ pub(super) fn is_fresh_string_expr(e: &HirExpr) -> bool {
         HirExprKind::Binary { op: crate::hir::BinOp::Add, left, right } => {
             e.ty == TypeId::STRING && (left.ty == TypeId::STRING || right.ty == TypeId::STRING)
         }
-        HirExprKind::BuiltinCall { name, .. } => matches!(
-            name.as_str(),
-            "rt_value_to_string"
-                | "rt_value_format_string"
-                | "rt_raw_i64_to_string"
-                | "rt_raw_u64_to_string"
-                | "rt_string_concat"
-        ),
+        // A generic conversion is fresh only for a scalar source: the C
+        // runtime's `rt_to_string` returns a string argument unchanged, so
+        // converting an ANY / optional / union / generic piece may yield the
+        // caller's own string, which must not be dropped.
+        HirExprKind::BuiltinCall { name, args } => match name.as_str() {
+            "rt_value_to_string" | "rt_value_format_string" => {
+                args.first().is_some_and(|a| is_scalar_text_source(a.ty))
+            }
+            "rt_raw_i64_to_string" | "rt_raw_u64_to_string" | "rt_string_concat" => true,
+            _ => false,
+        },
         HirExprKind::MethodCall { receiver, method, args, .. } => {
             e.ty == TypeId::STRING
                 && args.is_empty()
                 && matches!(method.as_str(), "to_text" | "to_string")
-                && matches!(
-                    receiver.ty,
-                    TypeId::BOOL
-                        | TypeId::CHAR
-                        | TypeId::I8
-                        | TypeId::I16
-                        | TypeId::I32
-                        | TypeId::I64
-                        | TypeId::U8
-                        | TypeId::U16
-                        | TypeId::U32
-                        | TypeId::U64
-                        | TypeId::F32
-                        | TypeId::F64
-                )
+                && is_scalar_text_source(receiver.ty)
         }
         _ => false,
     }
+}
+
+/// Scalar types whose text conversion always allocates a new string.
+fn is_scalar_text_source(ty: TypeId) -> bool {
+    matches!(
+        ty,
+        TypeId::BOOL
+            | TypeId::CHAR
+            | TypeId::I8
+            | TypeId::I16
+            | TypeId::I32
+            | TypeId::I64
+            | TypeId::U8
+            | TypeId::U16
+            | TypeId::U32
+            | TypeId::U64
+            | TypeId::F32
+            | TypeId::F64
+    )
 }
 
 /// True if `e` mentions `HirExprKind::Local(target_idx)` anywhere.

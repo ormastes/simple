@@ -983,11 +983,15 @@ impl<'a> MirLowerer<'a> {
             arg_regs.push(self.lower_expr(arg)?);
         }
 
-        let fresh_string_args: Vec<VReg> = if self.block_array_release
-            && matches!(
-                name,
-                "rt_string_concat" | "rt_value_to_string" | "rt_value_format_string"
-            ) {
+        // Drop fresh pieces of an interpolation chain after the call that
+        // consumed them, exactly as string `+` does (lowering_expr_ops.rs).
+        // `rt_string_concat` always copies both operands, so on every lane.
+        // The conversions stay JIT-only: the C runtime's `rt_to_string`
+        // returns a string argument unchanged, so freeing that argument could
+        // free the result.
+        let fresh_string_args: Vec<VReg> = if name == "rt_string_concat"
+            || (self.block_array_release && matches!(name, "rt_value_to_string" | "rt_value_format_string"))
+        {
             args.iter()
                 .zip(arg_regs.iter())
                 .filter_map(|(arg, reg)| super::array_move::is_fresh_string_expr(arg).then_some(*reg))
