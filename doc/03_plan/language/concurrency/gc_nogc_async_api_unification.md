@@ -306,3 +306,10 @@ The lane should not wait on the library steps for engine work:
 - **D3:** GC `message_transfer` returns `out_of_memory` instead of a fake success, then becomes a mirror.
 - **D4:** approved, all of R1–R6: priority direction, the duplicate `Task`/`TaskState`, two `Waker` and two `EventLoop` types, `actor/` vs `actors/`, retiring legacy `async/`, and collapsing the stale JS `interpreter_async` copies.
 - **D5, D6:** use the plan's defaults (documented lock exceptions; no GC channels or actors before a caller exists).
+
+## Step status
+
+| # | Status | PR / evidence |
+|---|---|---|
+| 0 | done — `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md` (re-read at `151b7911bc9`; adds the loader's `TIER_DIAGNOSTIC_ORDER_V1` list, which section 1 omitted) | step 0 PR |
+| 1-7 | not started | — |
