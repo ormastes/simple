@@ -69,9 +69,17 @@ static int owned_win_input_prepare(OwnedWinLease* slot, HANDLE* child_input,
      * never learn the private process lease capability from it. */
     RtOwnedProcessTokenV2 nonce;
     if (!owned_win_random_token(&nonce)) return EIO;
-    WCHAR name[128];
-    swprintf(name, sizeof(name) / sizeof(name[0]), L"\\\\.\\pipe\\simple-owned-input-%016llx%016llx",
-        (unsigned long long)nonce.high, (unsigned long long)nonce.low);
+    static const WCHAR prefix[] = L"\\\\.\\pipe\\simple-owned-input-";
+    static const WCHAR digits[] = L"0123456789abcdef";
+    const size_t prefix_len = sizeof(prefix) / sizeof(prefix[0]) - 1;
+    WCHAR name[sizeof(prefix) / sizeof(prefix[0]) + 32];
+    memcpy(name, prefix, prefix_len * sizeof(name[0]));
+    for (size_t index = 0; index < 16; index++) {
+        const unsigned shift = (unsigned)((15 - index) * 4);
+        name[prefix_len + index] = digits[(nonce.high >> shift) & 15];
+        name[prefix_len + 16 + index] = digits[(nonce.low >> shift) & 15];
+    }
+    name[prefix_len + 32] = L'\0';
     slot->input_pipe = CreateNamedPipeW(name,
         PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
