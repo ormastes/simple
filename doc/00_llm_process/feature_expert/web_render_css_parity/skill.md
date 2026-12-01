@@ -6950,3 +6950,46 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   shrink-to-fit collapsed table, so the catalog ratchet rows are unchanged.
 - Specs: `bdo_bidi_override_chrome159_spec.spl` AC-4..AC-12,
   `table_caption_collapse_center_chrome159_spec.spl` AC-3..AC-4.
+
+## 2026-12-01 — a combining mark takes no advance and sits over its base
+
+- **Bug:** `olle&#x301;h` put the `h` 4 px right of Chrome; a mark got its
+  own `hmtx` advance like a spacing glyph. Chrome 159 (HarfBuzz) zeroes it.
+- **One predicate:** `codepoint_is_cluster_extend` in
+  `std.common.encoding.utf8` (Mn subset + ZWJ + variation selectors). The bdo
+  reversal (`reverse_text_for_paint`), the pen model and both paint lanes read
+  it, so measure, wrap, alignment and paint agree.
+- **Where the advance lives (three pens):** `FontRenderer._text_pen_milli`
+  (font_renderer.spl; feeds `measure_text_advances`, the exact width, LCD/gray
+  pen phases and therefore layout + the cpu_simd Draw IR lane),
+  `ttf_measure_text_px_milli` and `ttf_paint_text_aa_clip_range_adv`
+  (gray `ttf_*` raster lane). A mark takes no step and no kern; the base stays
+  the kerning neighbour. The style-advance clamp in `core.spl` must not floor
+  a mark to 1 px.
+- **cpu_simd does NOT paint through `ttf_paint_text_aa_clip_range_adv`** —
+  a trace there never fired for a `cpu_simd` render. It stages quads in
+  `_stage_text_with_advances_active`; marks are re-centred there by
+  `font_batch_center_marks` (font_advance_layout.spl) after the pen phases.
+- **Placement rule (measured, 64 px, Chrome 159 default sans = Liberation
+  metrics):** Chrome's mark ink centre is the base's advance centre + ~2.5 px
+  for `e`, `l`, `m` (GPOS anchors). Simple centres the mark's quad box on the
+  advance centre: ~2.5 px left at 64 px (< 1 px at 16 px). Vertical: Simple
+  keeps the font's design height (acute y 5..13 at 64 px); Chrome lowers it
+  ~9 px over an x-height base (`e`: 14..23) and raises it over `l` (3..10).
+  No mark-to-mark stacking. Chrome also COMPOSES `A`+U+0301 to `Á` (other
+  kern pairs); Simple does not.
+- **Kern across a mark:** the base's kern with the next glyph must land on
+  the base; left on the mark it is a NEGATIVE step and
+  `font_batch_apply_advances` drops the staged run (`_text_pen_milli`
+  back-fills the pending marks' boundaries after the kern).
+- **Gray `ttf_*` mark branch is unexercised** by any spec (cpu_simd never
+  reaches it).
+- Spec: `combining_mark_zero_advance_chrome159_spec.spl` AC-1..AC-6 (40 px
+  band pitch: at 20 px stacked marks leak into the band above). AC-6 is red
+  without the quad centring, AC-5 red without the kern back-fill.
+- **Glyphless marks (review fix):** a cluster-extend codepoint without a
+  glyph, and always ZWJ / U+FE00..FE0F, paints nothing (cpu_simd: its quads
+  are emptied in `font_batch_center_marks`; gray lane: skipped). TRAP:
+  `_resolved_font_cjk_fallback_family` counts any codepoint >= U+2E80 the face
+  lacks as "missing CJK" — U+FE0F sent whole Latin runs to Noto Sans SC.
+  Cluster-extend codepoints are excluded there now. Spec AC-7/AC-8.
