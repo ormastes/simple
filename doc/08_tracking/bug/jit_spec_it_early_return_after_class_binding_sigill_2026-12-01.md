@@ -129,6 +129,18 @@ released: they leak, as they did before #13452. `Let`s in nested lists are
 released only at their own list's end or exits, which the jump skips, so at
 worst they leak too.
 
+The returned-struct release plan (`returned_struct_free.rs`
+`compute_struct_return_releases`: a `Let` bound to a call that returns a
+fresh struct, freed at list end or on a `return`) is a separate mechanism
+and had the same hole (reviewer repro: `val b = mk(...)` in the loop, exit
+134 on seed `bb02cc54`). It now skips any statement list that holds
+`rt_bdd_it_start_rv`. Audit of list-end/exit release paths:
+`emit_block_array_releases` (S1/S2 arrays, strings, objects: denied in
+`ExitReleaseWalk`) and `emit_block_struct_releases` /
+`emit_exit_struct_releases` (denied here). Parameter-copy frees are keyed to
+the function's `Return` blocks, which an example `return` never creates.
+Fixture: `it_loop_struct_return.spl`.
+
 `SIMPLE_MEM_HARDEN=1` does not reveal the double free: its quarantine refuses
 a second free of a quarantined block without reporting it. The spec therefore
 runs the fixture `it_loop_release.spl` both plain (the proof) and hardened.
@@ -143,6 +155,8 @@ runs the fixture `it_loop_release.spl` both plain (the proof) and hardened.
   silently (exit 0). The JIT gives `kept=[2, 4]`.
 - todo 623: the interpreter never runs a `defer` registered inside a lambda.
 - todo 624: `await(future(\: ...))` prints a handle-like integer under the JIT.
+- todo 625: `SIMPLE_MEM_HARDEN=1` silently swallows a second free of a
+  quarantined block, so hardened runs cannot detect double frees.
 - `test/01_unit/lib/gpu/engine2d/vulkan_named_retry_spec.spl` keeps its
   `if/else` form until `bin/local/simple` is redeployed from a seed carrying
   this fix.
