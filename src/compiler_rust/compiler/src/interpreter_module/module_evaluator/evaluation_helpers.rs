@@ -382,6 +382,9 @@ pub(super) fn register_definitions(
                         let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                         if is_static {
                             let mangled = format!("{}__{}", static_owner_name, method.name);
+                            if static_owner_name != global_type_name && enum_identities.contains_key(&type_name) {
+                                crate::interpreter::note_shared_enum_static(format!("{type_name}__{}", method.name));
+                            }
                             let arc_method = Arc::new(method.clone());
                             record_function_owner(&arc_method, module_ident.as_ref());
                             local_functions.insert(mangled.clone(), Arc::clone(&arc_method));

@@ -148,3 +148,33 @@ fn main() -> i64:
     interpreter::set_current_file(None);
     assert_eq!(result, Ok(0));
 }
+
+/// The generic enum's overloaded statics come only from an `impl` block, and
+/// it loads second: they are keyed by its owner identity and must still be
+/// scored with the enum's type parameters, dotted and mangled.
+#[test]
+fn impl_only_generic_statics_of_second_loaded_enum_are_scored() {
+    let dir: TempDir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("src").join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("ia.spl"),
+        "enum Opt:\n    Yes\n    No\n\n    static fn make(v: text) -> i64:\n        10\n    static fn make(v: i64) -> i64:\n        20\n\nfn ival() -> i64:\n    7\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("ib.spl"),
+        "enum Opt<T>:\n    Some(T)\n    Nope\n\nimpl Opt:\n    static fn make(v: T) -> i64:\n        1\n    static fn make(v: i64) -> i64:\n        2\n",
+    )
+    .unwrap();
+    let main = format!("use pkg.ia.{{ival}}\nuse pkg.ib.{{Opt}}\n\nfn main() -> i64:\n    if ival() != 7:\n        return 9\n{GENERIC_CHECKS}");
+    let main_path = pkg.join("main.spl");
+    fs::write(&main_path, &main).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    interpreter::set_current_file(Some(main_path.clone()));
+    let ast = simple_parser::Parser::new(&main).parse().unwrap();
+    let result = interpreter::evaluate_module(&ast.items).map_err(|error| error.to_string());
+    interpreter::set_current_file(None);
+    assert_eq!(result, Ok(0));
+}

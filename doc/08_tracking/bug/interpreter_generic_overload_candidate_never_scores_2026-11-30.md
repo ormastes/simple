@@ -594,3 +594,10 @@ Both "Still open" items above are fixed.
 - Still open: an `impl Opt:` that appears BEFORE the enum in the same file
   finds no `enum_identities` entry and registers its statics under the bare
   name.
+- Fixed (Opus re-review): statics from an `impl Opt:` block of a renamed enum
+  registered under the identity but never entered `SHARED_ENUM_STATICS`, so
+  `scoped_static_enum` and the bare-name redirect were skipped and the
+  generic-overload scoring bug returned for a second-loaded generic enum whose
+  overloads come only from `impl`. The impl static loop now notes them too.
+  Pinned by `impl_only_generic_statics_of_second_loaded_enum_are_scored`
+  (fails without the fix: `Opt.make("s")` ran the concrete overload).
