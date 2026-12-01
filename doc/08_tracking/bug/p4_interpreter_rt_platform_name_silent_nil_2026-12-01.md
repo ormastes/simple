@@ -14,9 +14,10 @@ include scope stopped with:
 unresolved method call: lower (receiver kind nil) at src/lib/nogc_sync_mut/fs/host_path.spl:46:16
 ```
 
-`46:16` is `val name = platform.lower()` in `_host_is_windows`, which is the
-file as it stood from `4e266c671ee` to `10c69a462d1`. The interpreted source
-was that older revision.
+`46:16` is `val name = platform.lower()` in `_host_is_windows`. That matches the
+file only as it stood from `4e266c671ee` to `10c69a462d1`. So the interpreted
+source is **inferred** to be that older revision. The original failing log was
+not found.
 
 ## Root cause
 
@@ -49,13 +50,15 @@ the host.
 `platform_name_raw()` for every declaring module. All declarers return
 non-optional `text`. No nil acceptance was added.
 
-Spec: `test/01_unit/compiler/backend/interpreter_binary_file_abi_spec.spl`,
-"Interpreted platform-name ABI". On the Rust seed (diagnostic, sha256
-`db800f2d8252…`) it was red before (`expected Option::None to equal
-Option::Some(Result::Ok(Value::String(linux)))`) and green after.
+Spec: `test/01_unit/compiler/backend/native_interpreter_gaps_spec.spl`, "binds
+rt_platform_name instead of returning nil from the extern body". It declares and
+calls the extern from source, through parse, HIR and the interpreter.
 
-The other example in that file fails on the seed both before and after. The
-cause is unrelated seed visibility: `_read_no_follow_failure_code` is private.
+On the Rust seed (diagnostic, sha256 `db800f2d8252…`):
+
+- Red against the release `interpreter_run_abi.spl`: the call returned
+  `Result::Ok(BackendResult::Value(Value::Nil))`.
+- Green with the binding.
 
 ## Second defect behind it: `text.lower()` unresolved
 
@@ -73,9 +76,12 @@ platform name would have failed in the older `host_path`. The fix adds `lower` a
 
 Spec: `native_interpreter_gaps_spec.spl`, "accepts the lower and upper spellings
 that std uses". On the seed it was red before, with the exact P4 message, and green
-after (33/33).
+after. The whole file passes, 34/34.
 
 ## Not verified
+
+What fails on P4 after `spec.spl:50` is unknown until a rebuilt P4 runs.
+
 
 The binding takes effect only in a P4 rebuilt from a tree that carries it
 (TODO 508). Re-verify there:
