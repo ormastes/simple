@@ -6,7 +6,10 @@ expose a minimal browser global surface (window/self/globalThis, navigator,
 location) instead of leaving them undefined.
 """
 use std.spec.*
-use std.gc_async_mut.gpu.browser_engine.script.script_runner.{run_page_scripts}
+use std.gc_async_mut.gpu.browser_engine.script.script_runner.{run_page_scripts, run_page_scripts_with_dom, run_script_with_type, ScriptRunner}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.web_multi_script_engine.{web_multi_script_run_and_render_html}
+use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 
 fn _one(src: text) -> text:
     val r = run_page_scripts([src])
@@ -85,3 +88,40 @@ describe "run_page_scripts DOM element bridge":
         expect(r[2]).to_equal("true")
         expect(r[3]).to_equal("red")
 
+
+# Page JS runs on a browser runtime (Node compatibility off): no require,
+# process or fs, so it cannot read the host cwd, home or files.
+val NODE_HOST_PROBES = ["typeof require", "typeof process", "require('os').homedir()", "require('process').cwd()", "process.cwd()", "require('fs').existsSync('/etc/passwd')"]
+
+fn _expect_no_node_host(r: [text]):
+    expect(r[0]).to_equal("undefined")
+    expect(r[1]).to_equal("undefined")
+    var i = 2
+    while i < r.len():
+        expect(r[i]).to_start_with("js-error")
+        i = i + 1
+
+describe "page scripts do not reach Node host values":
+    it "run_page_scripts has no require, process or fs":
+        _expect_no_node_host(run_page_scripts(NODE_HOST_PROBES))
+
+    it "run_page_scripts_with_dom has no require, process or fs":
+        _expect_no_node_host(run_page_scripts_with_dom(html_tree_builder_build("<html><body></body></html>"), NODE_HOST_PROBES))
+
+    it "run_script_with_type has no require, process or fs":
+        var r: [text] = []
+        for src in NODE_HOST_PROBES:
+            r.push(run_script_with_type(ScriptRunner.new(), src, "text/javascript"))
+        _expect_no_node_host(r)
+
+    it "the multi-script page engine has no require, process or fs":
+        # One <script> per probe: a refused call errors that script and the
+        # target keeps its "x"; with Node compatibility on it held the host value.
+        val empty: [SimpleOsHostGpuImageResource] = []
+        val page = "<html><body><div id='o'>x</div><div id='h'>x</div><div id='c'>x</div><div id='f'>x</div><script>document.getElementById('o').textContent = typeof require + '|' + typeof process</script><script>document.getElementById('h').textContent = require('os').homedir()</script><script>document.getElementById('c').textContent = process.cwd()</script><script>document.getElementById('f').textContent = 'fs:' + require('fs').existsSync('/etc/passwd')</script></body></html>"
+        val res = web_multi_script_run_and_render_html(page, 8, 8, empty)
+        expect(res.mutated_html).to_contain("<div id=\"o\">undefined|undefined</div>")
+        expect(res.mutated_html).to_contain("<div id=\"h\">x</div>")
+        expect(res.mutated_html).to_contain("<div id=\"c\">x</div>")
+        expect(res.mutated_html).to_contain("<div id=\"f\">x</div>")
+        expect(res.errors.len()).to_equal(3)

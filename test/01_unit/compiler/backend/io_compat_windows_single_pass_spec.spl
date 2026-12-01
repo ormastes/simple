@@ -1,0 +1,105 @@
+# Purpose and audience: regression evidence for single-pass Windows PATH indexing and tool version fallback.
+# @req REQ-SSPEC-COMPILER
+# research: doc/01_research/domain/sspec_documentization_maintenance.md ; plan: doc/03_plan/sspec_modernization_plan.md ; architecture: doc/04_architecture/sspec_documentization_maintenance.md ; design: doc/05_design/infra/sspec/modern_sspec_typed_evidence_design.md
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_get_nullable, env_set, env_remove_process, cwd, host_os, file_write, dir_create_all, dir_remove_all, process_run}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid}
+use compiler.backend.io_compat.{backend_tool_on_path}
+use compiler.backend.llvm_version.{parse_llvm_version, detect_tool_version_at}
+
+fn _restore_env(name: text, saved: text?):
+    if saved.is_some():
+        env_set(name, saved!)
+    else:
+        env_remove_process(name)
+
+fn _make_exec(path: text) -> bool:
+    _make_script(path, "#!/bin/sh\nexit 0\n")
+
+fn _make_script(path: text, content: text) -> bool:
+    if not file_write(path, content):
+        return false
+    if host_os() == "windows":
+        return true
+    val (_o, _e, code) = process_run("/bin/sh", ["-c", "chmod +x '{path}'"])
+    code == 0
+
+describe "io_compat single-pass PATH indexing and version parsing":
+    it "preserves candidate priority across multiple directories with duplicate PATH entries":
+        val saved_path = env_get_nullable("PATH")
+        val saved_pathext = env_get_nullable("PATHEXT")
+        val root = "{cwd()}/build/tmp_io_compat_sp_{getpid()}"
+        val dir0 = "{root}/d0"
+        val dir1 = "{root}/d1"
+        val ok0 = dir_create_all(dir0)
+        val ok1 = dir_create_all(dir1)
+        val sep = if host_os() == "windows": ";" else: ":"
+        val ext = if host_os() == "windows": ".exe" else: ""
+        val ok_base = _make_exec("{dir0}/batchtool{ext}")
+        val ok_ver = _make_exec("{dir1}/batchtool-19{ext}")
+        if host_os() == "windows":
+            env_set("PATHEXT", ".COM;.EXE;.BAT")
+        env_set("PATH", "{dir0}{sep}{dir0}{sep}{dir1}")
+        val resolved = backend_tool_on_path(["batchtool-20", "batchtool-19", "batchtool"])
+        _restore_env("PATH", saved_path)
+        _restore_env("PATHEXT", saved_pathext)
+        val _cleaned = dir_remove_all(root)
+        expect(ok0).to_equal(true)
+        expect(ok1).to_equal(true)
+        expect(ok_base).to_equal(true)
+        expect(ok_ver).to_equal(true)
+        expect(resolved).to_contain("batchtool-19")
+
+    it "prefers direct hit over later bare candidates while letting earlier bare candidates win":
+        val saved_path = env_get_nullable("PATH")
+        val saved_pathext = env_get_nullable("PATHEXT")
+        val root = "{cwd()}/build/tmp_io_compat_mix_{getpid()}"
+        val dir0 = "{root}/d0"
+        val dir1 = "{root}/d1"
+        val ok0 = dir_create_all(dir0)
+        val ok1 = dir_create_all(dir1)
+        val ext = if host_os() == "windows": ".exe" else: ""
+        val ok_d = _make_exec("{dir0}/directonly{ext}")
+        val ok_b = _make_exec("{dir1}/laterbare{ext}")
+        if host_os() == "windows":
+            env_set("PATHEXT", ".EXE")
+        env_set("PATH", dir1)
+        val direct_target = "{dir0}/directonly{ext}"
+        val winner = backend_tool_on_path(["absent", direct_target, "laterbare"])
+        val bare_first = backend_tool_on_path(["laterbare", direct_target])
+        _restore_env("PATH", saved_path)
+        _restore_env("PATHEXT", saved_pathext)
+        val _cleaned = dir_remove_all(root)
+        expect(ok0).to_equal(true)
+        expect(ok1).to_equal(true)
+        expect(ok_d).to_equal(true)
+        expect(ok_b).to_equal(true)
+        expect(winner).to_contain("directonly")
+        expect(bare_first).to_contain("laterbare")
+
+    it "parses valid LLVM version strings, falls back to stderr, and rejects empty/error tool output":
+        val v_empty = detect_tool_version_at("")
+        val v_ok = parse_llvm_version("LLVM version 18.1.3")
+        val root = "{cwd()}/build/tmp_llvm_ver_{getpid()}"
+        val ok_dir = dir_create_all(root)
+        val ext = if host_os() == "windows": ".cmd" else: ".sh"
+        val err_body = if host_os() == "windows": "@echo off\r\necho warning only\r\necho LLVM version 19.0.1 1>&2\r\nexit /b 0\r\n" else: "#!/bin/sh\necho warning only\necho 'LLVM version 19.0.1' >&2\nexit 0\n"
+        val nz_body = if host_os() == "windows": "@echo off\r\necho LLVM version 19.0.1\r\nexit /b 1\r\n" else: "#!/bin/sh\necho 'LLVM version 19.0.1'\nexit 1\n"
+        val err_tool = "{root}/ver_err{ext}"
+        val nz_tool = "{root}/ver_nz{ext}"
+        val ok_err = _make_script(err_tool, err_body)
+        val ok_nz = _make_script(nz_tool, nz_body)
+        val v_err = detect_tool_version_at(err_tool)
+        val v_nz = detect_tool_version_at(nz_tool)
+        val _cleaned = dir_remove_all(root)
+        expect(v_empty.is_known()).to_equal(false)
+        expect(ok_dir).to_equal(true)
+        expect(ok_err).to_equal(true)
+        expect(ok_nz).to_equal(true)
+        expect(v_ok.major).to_equal(18)
+        expect(v_ok.minor).to_equal(1)
+        expect(v_ok.patch).to_equal(3)
+        expect(v_err.is_known()).to_equal(true)
+        expect(v_err.major).to_equal(19)
+        expect(v_nz.is_known()).to_equal(false)

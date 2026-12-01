@@ -13,6 +13,7 @@ use std.nogc_sync_mut.js.engine.interpreter.{
     JsInterpreter
 }
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 
 fn _next_host_generation(generation: i64) -> i64:
     if generation >= 9223372036854775807:
@@ -377,6 +378,12 @@ impl JsInterpreter:
                 val len_val = self.get_object_property(obj_id, "length")
                 if not strict_equals(len_val, JsValue.Undefined):
                     return Ok(len_val)
+                # Host-built arrays (create_array_from: Promise.all results,
+                # AggregateError.errors) carry no `length` slot.
+                match obj_val:
+                    JsValue.Array(_):
+                        return Ok(JsValue.Number(v: self.object_store.array_length(obj_id).to_f64()))
+                    _: pass_dn
             val proto_val = self._proto_lookup(obj_id, property)
             if strict_equals(proto_val, JsValue.Undefined) and _is_array_method(property):
                 # Builtin prototype methods are dispatched by name at call
@@ -918,8 +925,14 @@ impl JsInterpreter:
                                 idx = idx + 1
                                 si = si + 1
                         _:
-                            self.set_object_property(arr_id, "{idx}", spread_val)
-                            idx = idx + 1
+                            match self.spread_iterable_values(spread_val)?:
+                                Some(values):
+                                    for sv in values:
+                                        self.set_object_property(arr_id, "{idx}", sv)
+                                        idx = idx + 1
+                                None:
+                                    self.set_object_property(arr_id, "{idx}", spread_val)
+                                    idx = idx + 1
                 _:
                     val elem = self.eval_expression(elem_expr, env)?
                     self.set_object_property(arr_id, "{idx}", elem)

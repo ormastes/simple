@@ -170,6 +170,14 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
                             RuntimeValue::from_int(*((*ap).data as *const u8).add(index) as i64),
                             depth + 1,
                         )
+                    } else if (*ap).is_f64_packed() {
+                        // Same hash as the boxed float element (by value,
+                        // -0.0 folded into 0.0); no box is allocated.
+                        let mut d = (*ap).f64_at(index);
+                        if d == 0.0 {
+                            d = 0.0;
+                        }
+                        fnv1a_bits(d.to_bits())
                     } else if (*ap).is_u64_packed() {
                         let word = *((*ap).data as *const u64).add(index);
                         let signed = word as i64;
@@ -273,7 +281,14 @@ unsafe fn heap_value_eq(
 ) -> bool {
     match (ta, tb) {
         (Some(HeapObjectType::String), Some(HeapObjectType::String)) => {
-            (*typed::<RuntimeString>(a)).as_bytes() == (*typed::<RuntimeString>(b)).as_bytes()
+            let (left, right) = ((*typed::<RuntimeString>(a)).as_bytes(), (*typed::<RuntimeString>(b)).as_bytes());
+            // An element loop of text comparisons is the costliest thing one
+            // runtime call can do: the sandbox deadline is read every
+            // `POLL_WORK` bytes compared.
+            if left.len() == right.len() {
+                crate::sandbox_exit::charge(left.len());
+            }
+            left == right
         }
         (Some(HeapObjectType::Int), Some(HeapObjectType::Int)) => {
             (*typed::<HeapInt>(a)).value == (*typed::<HeapInt>(b)).value
@@ -286,6 +301,7 @@ unsafe fn heap_value_eq(
                 && value_eq_inner((*ea).payload, (*eb).payload, visited)
         }
         (Some(HeapObjectType::Array), Some(HeapObjectType::Array)) => {
+            crate::sandbox_exit::charge((*typed::<RuntimeArray>(a)).len as usize);
             array_eq(typed::<RuntimeArray>(a), typed::<RuntimeArray>(b), visited)
         }
         (Some(HeapObjectType::Object), Some(HeapObjectType::Object)) => {
@@ -378,6 +394,19 @@ unsafe fn array_eq(left: *const RuntimeArray, right: *const RuntimeArray, visite
     equal
 }
 
+/// Element `index` as a double when it is a float: the raw double of a packed
+/// `[f64]` array, or a float slot of a tagged array. None for an integer
+/// (BYTES / word-packed) array or a non-float slot.
+unsafe fn array_f64_element(array: *const RuntimeArray, index: usize) -> Option<f64> {
+    if (*array).is_f64_packed() {
+        return Some((*array).f64_at(index));
+    }
+    if (*array).is_byte_packed() || (*array).is_u64_packed() {
+        return None;
+    }
+    crate::value::collections::f64_store_value(*(*array).data.add(index))
+}
+
 unsafe fn array_eq_contents(
     left: *const RuntimeArray,
     right: *const RuntimeArray,
@@ -386,6 +415,17 @@ unsafe fn array_eq_contents(
     let len = (*left).len as usize;
     if len > 0 && ((*left).data.is_null() || (*right).data.is_null()) {
         return false;
+    }
+    if (*left).is_f64_packed() || (*right).is_f64_packed() {
+        // A packed `[f64]` element equals only a float of the same value (the
+        // rule two boxed floats follow), so an integer array is never equal.
+        for index in 0..len {
+            match (array_f64_element(left, index), array_f64_element(right, index)) {
+                (Some(a), Some(b)) if a == b => {}
+                _ => return false,
+            }
+        }
+        return true;
     }
     let left_bytes = (*left).is_byte_packed();
     let right_bytes = (*right).is_byte_packed();
@@ -510,7 +550,11 @@ fn value_compare(a: RuntimeValue, b: RuntimeValue) -> i64 {
 fn compare_heap_strings(a: RuntimeValue, b: RuntimeValue) -> Option<i64> {
     let sa = get_typed_ptr::<RuntimeString>(a, HeapObjectType::String)?;
     let sb = get_typed_ptr::<RuntimeString>(b, HeapObjectType::String)?;
-    unsafe { Some(compare_bytes((*sa).as_bytes(), (*sb).as_bytes())) }
+    unsafe {
+        let (left, right) = ((*sa).as_bytes(), (*sb).as_bytes());
+        crate::sandbox_exit::charge(left.len().min(right.len()));
+        Some(compare_bytes(left, right))
+    }
 }
 
 fn compare_bytes(a: &[u8], b: &[u8]) -> i64 {

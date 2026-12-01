@@ -200,6 +200,7 @@ fn direct_method_call_virtual() {
             dest: Some(dest),
             receiver,
             vtable_slot: 0,
+            trait_name: None,
             param_types: vec![hir::TypeId::I64],
             return_type: hir::TypeId::I64,
             args: vec![arg],

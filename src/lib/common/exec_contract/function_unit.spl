@@ -1,0 +1,126 @@
+#![allow(primitive_api)] # FunctionUnit contract: numeric identity axes and budgets carry the design widths (section 5.1)
+# MDSOC: feature dimension
+# Shared execution contract: FunctionUnit, tier eligibility, compile budget.
+#
+# Design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md §5.1, §7.
+#
+# A unit is immutable once registered. Identity is numeric; `debug_name` and
+# `source_map` are diagnostics and are never consulted on a hot path. The IR is
+# an opaque handle to IR the provider already validated - never source text.
+use std.common.exec_contract.abi.{AbiDescriptor, abi_descriptor_check}
+use std.common.exec_contract.host_operation.{HostOperation, host_operation_table_find}
+
+pub enum ExecLanguage:
+    Simple
+    SimpleScript
+    Js
+    Wasm
+
+pub fn exec_language_code(language: ExecLanguage) -> i64:
+    match language:
+        case Simple: 1
+        case SimpleScript: 2
+        case Js: 3
+        case Wasm: 4
+
+pub struct IrHandle:
+    id: u64
+    validated: bool
+
+pub enum GcContract:
+    NoManagedRefs
+    RootedSafepoints
+
+fn _gc_contract_is_managed(gc: GcContract) -> bool:
+    match gc:
+        case NoManagedRefs: false
+        case RootedSafepoints: true
+
+# Independent limits. Bytes are never added to time.
+pub struct CompileBudget:
+    compile_ns: i64
+    code_bytes: i64
+    transient_bytes: i64
+
+fn _budget_min(a: i64, b: i64) -> i64:
+    if a < b: return a
+    b
+
+# The service may only tighten a provider's hint.
+pub fn compile_budget_tighten(hint: CompileBudget, service: CompileBudget) -> CompileBudget:
+    CompileBudget(compile_ns: _budget_min(hint.compile_ns, service.compile_ns),
+        code_bytes: _budget_min(hint.code_bytes, service.code_bytes),
+        transient_bytes: _budget_min(hint.transient_bytes, service.transient_bytes))
+
+pub struct FunctionUnit:
+    module_id: u64
+    language: ExecLanguage
+    semantic_version: u32
+    function_index: u32
+    site_count: u32
+    ir: IrHandle
+    abi: AbiDescriptor
+    gc: GcContract
+    required_features: u64
+    host_imports: [u32]
+    dependencies: [u64]
+    budget_hint: CompileBudget
+    debug_name: text
+    source_map: u64
+
+pub fn function_unit_same_identity(a: FunctionUnit, b: FunctionUnit) -> bool:
+    if a.module_id != b.module_id: return false
+    if exec_language_code(a.language) != exec_language_code(b.language): return false
+    if a.semantic_version != b.semantic_version: return false
+    a.function_index == b.function_index
+
+# Registration check: "" admits the unit, otherwise a stable reason.
+# `bound` is the host operation table of the calling context.
+pub fn function_unit_admission(unit: FunctionUnit, bound: [HostOperation]) -> text:
+    if not unit.ir.validated: return "unit-ir-not-validated"
+    val abi = abi_descriptor_check(unit.abi)
+    if abi != "": return abi
+    for op_id in unit.host_imports:
+        if host_operation_table_find(bound, op_id) < 0: return "unit-import-unbound"
+    ""
+
+pub enum ExecTier:
+    Interpreter
+    BaselineNative
+    OptimizingNative
+    SpeculativeNative
+
+pub fn exec_tier_code(tier: ExecTier) -> i64:
+    match tier:
+        case Interpreter: 0
+        case BaselineNative: 1
+        case OptimizingNative: 2
+        case SpeculativeNative: 3
+
+# The executable mechanism that resumes a frame in a lower tier.
+pub enum RecoveryCapability:
+    NoRecovery
+    LocalSlowPath
+    FrameState
+
+fn _recovery_is_none(recovery: RecoveryCapability) -> bool:
+    match recovery:
+        case NoRecovery: true
+        case LocalSlowPath: false
+        case FrameState: false
+
+pub struct TierEligibility:
+    max_tier: ExecTier
+    reason: text
+
+# Computed, never declared: a unit is capped at the highest tier whose
+# prerequisites exist in code. No optimizing compiler runs today, so that cap
+# is baseline whatever `recovery` the caller names.
+pub fn function_unit_eligibility(unit: FunctionUnit, recovery: RecoveryCapability) -> TierEligibility:
+    if not unit.ir.validated:
+        return TierEligibility(max_tier: ExecTier.Interpreter, reason: "unit-ir-not-validated")
+    if _gc_contract_is_managed(unit.gc):
+        return TierEligibility(max_tier: ExecTier.Interpreter, reason: "gc-safepoint-metadata-missing")
+    if unit.dependencies.len() > 0 and _recovery_is_none(recovery):
+        return TierEligibility(max_tier: ExecTier.Interpreter, reason: "dependency-needs-recovery")
+    TierEligibility(max_tier: ExecTier.BaselineNative, reason: "no-optimizing-compiler")

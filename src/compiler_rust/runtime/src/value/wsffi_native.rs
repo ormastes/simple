@@ -21,6 +21,8 @@ unsafe extern "C" {
         request_bytes: RuntimeValue,
         mir_bytes: RuntimeValue,
     ) -> RuntimeValue;
+    /// Native C twin: reports the provider's real descriptor.
+    pub fn spl_backend_plugin_describe_v1(provider_bytes: RuntimeValue) -> RuntimeValue;
 }
 
 fn store_i64_output(out: RuntimeValue, value: i64) -> bool {

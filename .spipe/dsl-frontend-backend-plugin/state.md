@@ -33,7 +33,7 @@ feature
 
 ## Phase Checklist
 - [x] 1-dev — 2026-12-01 (plan doc saved verbatim)
-- [ ] 2-research — re-verify plan section 2 rows at current tip (M0)
+- [x] 2-research — 2026-12-01 M0 source inventory: `doc/01_research/compiler/dsl_plugin/m0_inventory_2026-12-01.md` (binary baselines still open)
 - [ ] 3/4-arch+design — plan doc covers; per-milestone deltas recorded below
 - [ ] 5-implement — one PR per milestone slice, each wiring a real consumer
 - [ ] 6-refactor
@@ -43,12 +43,12 @@ feature
 ## Milestones
 | M | Status | PRs | Notes |
 |---|---|---|---|
-| M0 | open | | inventory + baseline |
-| M1 | open | | |
+| M0 | partial | #13397, #13437, #13469, #13486, #13487 | inventory + owned fixes landed (CUDA entry, wasm group, shs extension table w/ Rust parity spec, one backend alias table); link maps, startup/RSS/compile baselines and CUDA produced-export check need a built full CLI (resume: after Phase 4 CLI deploy) |
+| M1 | in progress | #13463, #13491 | contract split landed; session catalog: seeded isolated sessions + typed rejection of invalid alias/metadata (this PR). Remaining: production consumer — thread catalog through outline_lexer TreeSitter (replaces BlockRegistry field, 3 ctors) |
 | M2 | open | | |
 | M3 | open | | |
 | M4 | open | | |
 | M5 | open | | |
-| M6 | open | | |
-| M7 | open | | |
+| M6 | in progress | #13449, #13479 (landed) | C bridge matches targets_wire; describe_v1 reports the real descriptor and loader admits it (opt-in SIMPLE_BACKEND_PLUGIN_DESCRIBE=1). Remaining: deploy a seed exporting spl_backend_plugin_describe_v1, flip default on, un-tag dynamic_real_descriptor_spec; unix describe untested |
+| M7 | in progress | #13419 (landed) | slice 1 landed: one region-kind table (parser, outline, W-STR-BRACE-001); shs table (#13486) and backend alias table (#13487) landed; next: catalog-driven region kinds |
 | M8 | open | | needs cross-host closure/perf rows |

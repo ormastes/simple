@@ -326,6 +326,14 @@ pub(crate) fn compile_binop<M: Module>(
 
     // Coerce operands to matching types (handles mixed int/float)
     let (lhs, rhs, is_float) = coerce_binop_operands(builder, lhs, rhs);
+    // Sandboxed module: a zero integer divisor leaves the sandbox with a trap
+    // code instead of raising #DE (SIGFPE/SIGILL) in the host process.
+    if !is_float
+        && matches!(op, BinOp::Div | BinOp::Mod)
+        && crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_some()
+    {
+        crate::codegen::jit_sandbox::emit_div_zero_guard(builder, ctx.module.isa().default_call_conv(), rhs);
+    }
     let lhs_type = builder.func.dfg.value_type(lhs);
 
     let val = match op {

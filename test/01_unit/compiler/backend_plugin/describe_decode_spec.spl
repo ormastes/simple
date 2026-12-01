@@ -1,0 +1,79 @@
+# Pure (extern-free at call time) decoders for the V1 describe response:
+# targets_wire grammar, target admission, and the describe payload envelope.
+
+use std.spec.{describe, it, expect}
+use std.common.string_core.{text_to_bytes}
+use compiler.backend_plugin.transport.{
+    backend_plugin_envelope_encode_v1, backend_plugin_describe_decode_v1,
+    backend_plugin_targets_wire_decode_v1, backend_plugin_targets_admit_v1,
+    BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1}
+
+fn dd_u32(out: [u8], value: i64):
+    for shift in [0, 8, 16, 24]: out.push(((value >> shift) & 255) as u8)
+
+fn dd_u64(out: [u8], value: i64):
+    dd_u32(out, value)
+    dd_u32(out, 0)
+
+fn dd_field(out: [u8], value: text):
+    val bytes = text_to_bytes(value)
+    dd_u32(out, bytes.len())
+    for byte in bytes: out.push(byte)
+
+fn dd_payload(targets: text) -> [u8]:
+    var out: [u8] = []
+    dd_field(out, "prov")
+    dd_field(out, "1.0")
+    dd_field(out, "build")
+    dd_field(out, "digest")
+    dd_u64(out, 2)
+    dd_u64(out, 3)
+    val wire = text_to_bytes(targets)
+    dd_u32(out, wire.len())
+    for byte in wire: out.push(byte)
+    out
+
+fn dd_admits(wire: text, target: text) -> bool:
+    match backend_plugin_targets_wire_decode_v1(text_to_bytes(wire)):
+        case Ok(entries): backend_plugin_targets_admit_v1(entries, target)
+        case Err(_): false
+
+describe "backend plugin describe decoding":
+    it "admits well-formed target entries":
+        expect(dd_admits("*", "x86_64")).to_equal(true)
+        expect(dd_admits("1:*", "x86_64")).to_equal(true)
+        expect(dd_admits("6:x86_64", "x86_64-unknown-linux-gnu")).to_equal(true)
+        expect(dd_admits("5:amd64", "x86_64")).to_equal(true)
+        expect(dd_admits("10:X86_64-a-b", "x86_64-A-b")).to_equal(true)
+        expect(dd_admits("4:host", "host")).to_equal(true)
+
+    it "rejects mismatched or malformed target entries":
+        expect(dd_admits("7:aarch64", "x86_64")).to_equal(false)
+        expect(dd_admits("4:host", "x86_64-pc-windows-msvc")).to_equal(false)
+        expect(dd_admits("", "x86_64")).to_equal(false)
+        expect(dd_admits("04:host", "host")).to_equal(false)
+        expect(dd_admits("4:host4:", "host")).to_equal(false)
+        expect(dd_admits("*x", "x86_64")).to_equal(false)
+
+    it "decodes a valid describe envelope":
+        val response = backend_plugin_envelope_encode_v1(
+            0, BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1, dd_payload("6:x86_64"), "")
+        val wire = backend_plugin_describe_decode_v1(response).ok().unwrap()
+        expect(wire.provider_identity).to_equal("prov")
+        expect(wire.provider_version).to_equal("1.0")
+        expect(wire.build_id).to_equal("build")
+        expect(wire.mir_abi_digest).to_equal("digest")
+        expect(wire.roles.len()).to_equal(1)
+        expect(wire.target_entries).to_equal(["x86_64"])
+
+    it "rejects truncated and trailing-byte describe payloads":
+        val good = backend_plugin_envelope_encode_v1(
+            0, BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1, dd_payload("6:x86_64"), "")
+        var truncated: [u8] = []
+        for index in 0..(good.len() - 1): truncated.push(good[index])
+        expect(backend_plugin_describe_decode_v1(truncated).is_err()).to_equal(true)
+        var padded = dd_payload("6:x86_64")
+        padded.push(0)
+        val trailing = backend_plugin_envelope_encode_v1(
+            0, BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1, padded, "")
+        expect(backend_plugin_describe_decode_v1(trailing).is_err()).to_equal(true)

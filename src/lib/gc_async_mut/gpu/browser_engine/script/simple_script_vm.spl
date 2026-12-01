@@ -4,6 +4,7 @@
 # form control properties, DataTransfer, console logging, and capture/bubble
 # DOM event listener dispatch without spawning host compilers or processes.
 
+use std.common.script_host.execution_budget.{ScriptExecutionBudget}
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, BeDomEvent}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_attr, be_dom_has_attr, be_dom_get_text_content,
@@ -13,13 +14,16 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
 }
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{DomCapabilityContext, DomCapabilitySet}
 use std.gc_async_mut.gpu.browser_engine.style_block.{CssDecl}
 use std.gc_async_mut.gpu.browser_engine.style_block_parse.{parse_declarations}
 use std.gc_async_mut.web.browser_session_form.{
     browser_select_value, browser_select_update
 }
 
-val SIMPLE_SCRIPT_VM_MAX_LOOP: i64 = 4096
+# Default per-task step budget: one step per loop iteration and per script
+# function call. Exhausting it stops the script with an error.
+val SIMPLE_SCRIPT_VM_DEFAULT_STEPS: i64 = 262144
 # Host-recursion guard in evaluator nesting units (one script call costs ~4,
 # ~1.25 host frames per unit). Kept well under the interpreter's 1000-frame
 # host limit so the VM reports the overflow itself.
@@ -169,6 +173,7 @@ val SS_X_CALL: i64 = 15
 val SS_X_INDEX: i64 = 16
 val SS_X_PROP: i64 = 17
 val SS_X_NAME: i64 = 18
+val SS_X_UNSUPPORTED: i64 = 19
 
 # Fields by kind: binary ops use a/b (op holds the operator); LAMBDA keeps
 # params in parts and the body in a; LIST items and CALL args live in parts;
@@ -187,6 +192,7 @@ class SimpleScriptExprPlan:
 val SS_S_EXPR: i64 = 0
 val SS_S_ASSIGN: i64 = 1
 val SS_S_SKIP: i64 = 2
+val SS_S_UNSUPPORTED: i64 = 3
 
 # Assignment target kinds
 val SS_T_VAR: i64 = 0
@@ -334,24 +340,49 @@ fn _ss_select_index(node: BeDomNode) -> i64:
             idx = idx + 1
     fallback
 
-fn _ss_select_by_index(node: BeDomNode, target_idx: i64) -> BeDomNode:
-    var next = node
-    var opt_idx: i64 = 0
-    var new_children: [BeDomNode] = []
-    for child in next.children:
-        var c = child
-        if c.tag_name == "option":
-            if opt_idx == target_idx and not be_dom_has_attr(c, "disabled"):
-                c.set_attr("selected", "selected")
-            else:
-                c.remove_attr("selected")
-            opt_idx = opt_idx + 1
-        new_children.push(c)
-    next.children = new_children
-    next
+# Option descendants of a select in document order (through optgroups).
+fn _ss_select_options(node: BeDomNode) -> [BeDomNode]:
+    var out: [BeDomNode] = []
+    for child in node.children:
+        if child.tag_name == "option":
+            out.push(child)
+        else:
+            for o in _ss_select_options(child):
+                out.push(o)
+    out
 
 fn _ss_is_ident_byte(b: i64) -> bool:
     (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+# Real-Simple constructs this VM cannot run. A statement line whose first
+# word is one of them stops the script: evaluating it as an unknown name would
+# run every `match` arm in order, run a `pub` or `try` body unconditionally,
+# and make `break` a no-op. The word must end at a non-identifier byte, so
+# `match(x):` and `match x == 1:` are caught and `matcher` is not.
+fn _ss_first_word(line: text) -> text:
+    val n = line.byte_len()
+    var end: i64 = 0
+    while end < n and _ss_is_ident_byte(line.byte_at(end)):
+        end = end + 1
+    line.substring(0, end)
+
+fn _ss_unsupported_keyword(line: text) -> text:
+    val first = _ss_first_word(line)
+    if first == "":
+        return ""
+    for word in ["match", "class", "struct", "enum", "impl", "trait", "use", "import", "break", "continue", "pub", "loop", "try", "catch", "unsafe", "with", "defer"]:
+        if first == word:
+            return word
+    ""
+
+# A block header that reaches statement planning was not taken as a block: it
+# has an inline body (`if c: stmt`), which this VM would drop without running.
+fn _ss_inline_block_word(line: text) -> text:
+    val first = _ss_first_word(line)
+    for word in ["if", "elif", "else", "while", "for"]:
+        if first == word:
+            return word
+    ""
 
 fn _ss_is_digit_byte(b: i64) -> bool:
     b >= 48 and b <= 57
@@ -425,18 +456,41 @@ fn _ss_is_scientific_sign(expr: text, pos: i64) -> bool:
             break
     saw_digit
 
+fn _ss_try_parse_i64(raw: text) -> i64?:
+    val n = raw.byte_len()
+    if n == 0:
+        return None
+    var neg = false
+    var i: i64 = 0
+    val b0 = raw.byte_at(0)
+    if b0 == 45:
+        neg = true
+        i = 1
+    elif b0 == 43:
+        i = 1
+    if i >= n or (n - i) > 18:
+        return None
+    var acc: i64 = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b < 48 or b > 57:
+            return None
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    Some(if neg: -acc else: acc)
+
 fn _ss_parse_number_literal(raw: text) -> SimpleScriptVal?:
     val expr = raw.trim()
     if expr == "":
         return None
-    if val Some(iv) = expr.parse_i64():
-        return Some(SimpleScriptVal.from_int(iv))
     val n = expr.byte_len()
     val first_b = expr.byte_at(0)
     val second_b = if n > 1: expr.byte_at(1) else: -1
     val starts_num = _ss_is_digit_byte(first_b) or (first_b == 46 and n > 1 and _ss_is_digit_byte(second_b)) or ((first_b == 45 or first_b == 43) and n > 1 and (_ss_is_digit_byte(second_b) or second_b == 46))
     if not starts_num:
         return None
+    if val Some(iv) = _ss_try_parse_i64(expr):
+        return Some(SimpleScriptVal.from_int(iv))
     var e_pos: i64 = -1
     var i: i64 = 0
     while i < n:
@@ -456,7 +510,7 @@ fn _ss_parse_number_literal(raw: text) -> SimpleScriptVal?:
     if mant_str == "" or exp_str == "":
         return None
     val mant_opt = mant_str.parse_f64()
-    val exp_opt = exp_str.parse_i64()
+    val exp_opt = _ss_try_parse_i64(exp_str)
     if val Some(mant) = mant_opt:
         if val Some(exp_v) = exp_opt:
             var out = mant
@@ -873,14 +927,48 @@ fn _ss_xplan(kind: i64, op: text, a: text, b: text, parts: [text]) -> SimpleScri
 fn _ss_xplan_lit(v: SimpleScriptVal) -> SimpleScriptExprPlan:
     SimpleScriptExprPlan(kind: SS_X_LIT, op: "", a: "", b: "", parts: [], keys: [], lit: v)
 
-# Pure parse of one expression text. Mirrors the decision order of the former
-# inline `_eval_expr` exactly, including every fall-through.
+fn _ss_binary_plan(kind: i64, op: text, expr: text, split_pos: i64, op_len: i64) -> SimpleScriptExprPlan:
+    val lhs = expr.substring(0, split_pos).trim()
+    val rhs = expr.substring(split_pos + op_len, expr.byte_len()).trim()
+    if lhs == "" or rhs == "":
+        return _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
+    _ss_xplan(kind, op, lhs, rhs, [])
+
+fn _ss_is_ident_expr(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    val b0 = name.byte_at(0)
+    val first_ok = (b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95 or b0 == 36
+    if not first_ok:
+        return false
+    var i: i64 = 1
+    while i < n:
+        val b = name.byte_at(i)
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 36
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+# Pure parse of one expression text. Unrecognized or malformed forms fail closed
+# with SS_X_UNSUPPORTED rather than falling through to an empty name lookup.
 fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
     var expr = raw_expr.trim()
     while _ss_is_wrapped_parens(expr):
         expr = expr.substring(1, expr.byte_len() - 1).trim()
     if expr == "":
         return _ss_xplan(SS_X_NONE, "", "", "", [])
+    # A keyword this VM cannot run stops the script wherever it starts an
+    # expression: a right-hand side, a return operand, a call argument.
+    val unsupported = _ss_unsupported_keyword(expr)
+    if unsupported != "":
+        return _ss_xplan(SS_X_UNSUPPORTED, unsupported, "", "", [])
+    # The VM has no if/while/for expression form: evaluating `if c: a else: b`
+    # as a name would yield an empty value and keep running.
+    val block_word = _ss_inline_block_word(expr)
+    if block_word != "":
+        return _ss_xplan(SS_X_UNSUPPORTED, "{block_word} expression", "", "", [])
 
     # Inline lambda expression: fn(p1, p2): body_expr
     if expr.starts_with("fn("):
@@ -925,7 +1013,7 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
             or_idx = or_sym_idx
             or_len = 2
         if or_idx >= 0:
-            return _ss_xplan(SS_X_OR, "", expr.substring(0, or_idx), expr.substring(or_idx + or_len, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_OR, "", expr, or_idx, or_len)
 
     if (op_mask & (SS_OP_AND_WORD | SS_OP_AMP)) != 0:
         val and_word_idx = if (op_mask & SS_OP_AND_WORD) != 0: _ss_find_top_level_op(expr, " and ") else: -1
@@ -939,7 +1027,7 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
             and_idx = and_sym_idx
             and_len = 2
         if and_idx >= 0:
-            return _ss_xplan(SS_X_AND, "", expr.substring(0, and_idx), expr.substring(and_idx + and_len, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_AND, "", expr, and_idx, and_len)
 
     if (op_mask & (SS_OP_EQ | SS_OP_LT | SS_OP_GT)) != 0:
         val has_eq = (op_mask & SS_OP_EQ) != 0
@@ -981,15 +1069,15 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
             cmp_idx = gt_idx
             cmp_op = ">"
         if cmp_idx >= 0:
-            return _ss_xplan(SS_X_CMP, cmp_op, expr.substring(0, cmp_idx), expr.substring(cmp_idx + cmp_op.byte_len(), expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_CMP, cmp_op, expr, cmp_idx, cmp_op.byte_len())
 
     if (op_mask & (SS_OP_PLUS | SS_OP_MINUS)) != 0:
         val add_idx = if (op_mask & SS_OP_PLUS) != 0: _ss_find_top_level_op(expr, "+") else: -1
         val sub_idx = if (op_mask & SS_OP_MINUS) != 0: _ss_find_top_level_op(expr, "-") else: -1
         if add_idx > 0 and add_idx > sub_idx:
-            return _ss_xplan(SS_X_ADD, "", expr.substring(0, add_idx), expr.substring(add_idx + 1, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_ADD, "", expr, add_idx, 1)
         if sub_idx > 0 and sub_idx > add_idx:
-            return _ss_xplan(SS_X_SUB, "", expr.substring(0, sub_idx), expr.substring(sub_idx + 1, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_SUB, "", expr, sub_idx, 1)
 
     if (op_mask & (SS_OP_STAR | SS_OP_SLASH | SS_OP_PERCENT)) != 0:
         val mul_idx = if (op_mask & SS_OP_STAR) != 0: _ss_find_top_level_op(expr, "*") else: -1
@@ -1007,15 +1095,24 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
             mul_pos = mod_idx
             mul_op = "%"
         if mul_pos > 0:
-            return _ss_xplan(SS_X_MUL, mul_op, expr.substring(0, mul_pos), expr.substring(mul_pos + 1, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_MUL, mul_op, expr, mul_pos, 1)
 
     # Unary operators
     if expr.starts_with("not "):
-        return _ss_xplan(SS_X_NOT, "", expr.substring(4, expr.byte_len()), "", [])
+        val unary_arg = expr.substring(4, expr.byte_len()).trim()
+        if unary_arg == "":
+            return _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
+        return _ss_xplan(SS_X_NOT, "", unary_arg, "", [])
     if expr.byte_at(0) == 33:
-        return _ss_xplan(SS_X_NOT, "", expr.substring(1, expr.byte_len()), "", [])
+        val unary_arg = expr.substring(1, expr.byte_len()).trim()
+        if unary_arg == "":
+            return _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
+        return _ss_xplan(SS_X_NOT, "", unary_arg, "", [])
     if expr.byte_at(0) == 45:
-        return _ss_xplan(SS_X_NEG, "", expr.substring(1, expr.byte_len()), "", [])
+        val unary_arg = expr.substring(1, expr.byte_len()).trim()
+        if unary_arg == "":
+            return _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
+        return _ss_xplan(SS_X_NEG, "", unary_arg, "", [])
 
     # Literals
     val first_ch_b = expr.byte_at(0)
@@ -1067,14 +1164,26 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
     if val Some(nv) = _ss_parse_number_literal(expr):
         return _ss_xplan_lit(nv)
 
-    # Variable or function name lookup
-    _ss_xplan(SS_X_NAME, "", expr, "", [])
+    # Variable or function name lookup; fail closed on malformed expressions
+    if _ss_is_ident_expr(expr):
+        return _ss_xplan(SS_X_NAME, "", expr, "", [])
+    _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
 
 # Pure parse of one plain statement line: assignment (with its operator and
 # target split) or expression statement. Mirrors the former inline checks of
 # `_exec_block` and `_exec_assignment`.
 fn _ss_plan_stmt(line: text) -> SimpleScriptStmtPlan:
     var plan = SimpleScriptStmtPlan(kind: SS_S_EXPR, declare_local: false, op: "", lhs: "", rhs: "", target: SS_T_VAR, recv: "", prop: "")
+    val unsupported = _ss_unsupported_keyword(line)
+    if unsupported != "":
+        plan.kind = SS_S_UNSUPPORTED
+        plan.op = unsupported
+        return plan
+    val inline_word = _ss_inline_block_word(line)
+    if inline_word != "":
+        plan.kind = SS_S_UNSUPPORTED
+        plan.op = "inline {inline_word} body"
+        return plan
     val stmt_has_decl = line.starts_with("val ") or line.starts_with("var ")
     val stmt_mask = if stmt_has_decl: SS_OP_EQ else: _ss_top_level_op_mask(line)
     if not (stmt_has_decl or (stmt_mask & SS_OP_EQ) != 0):
@@ -1262,6 +1371,11 @@ pub class SimpleScriptDomVm:
     stmt_plan_ids: Dict<text, i64>
     stmt_plans: [SimpleScriptStmtPlan]
     depth_exceeded: bool
+    # Loop iterations and script function calls allowed per task (one execute
+    # or one dispatch_event). A host may lower or raise `budget.step_limit`.
+    budget: ScriptExecutionBudget
+    # DOM authority of this realm and the mutations of the current task.
+    dom_ctx: DomCapabilityContext
     # Evidence counters (design §2.1 SS event setup, Appendix R L3): whole-tree
     # walks and lookup-cache resets performed by install_document.
     document_scan_count: i64
@@ -1320,6 +1434,8 @@ impl SimpleScriptDomVm:
             stmt_plan_ids: {},
             stmt_plans: [],
             depth_exceeded: false,
+            budget: ScriptExecutionBudget.with_steps(SIMPLE_SCRIPT_VM_DEFAULT_STEPS),
+            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all()),
             document_scan_count: 0,
             cache_reset_count: 0
         )
@@ -1369,13 +1485,73 @@ impl SimpleScriptDomVm:
         self.logs.push(msg)
         self.console.append("log", msg, 0)
 
-    # Records the first depth-limit hit; afterwards every evaluation yields
-    # none and blocks/loops stop, so no partial result is written anywhere.
-    me _depth_limit_hit() -> SimpleScriptVal:
+    # Stops the script at the first limit or unsupported construct; afterwards
+    # every evaluation yields none and blocks/loops stop, so no partial result
+    # is written anywhere.
+    me _halt(message: text):
         if not self.depth_exceeded:
             self.depth_exceeded = true
-            self.error = "SimpleScript: maximum recursion depth exceeded"
+            self.error = message
             self.console.append("error", self.error, 0)
+
+    # Stops the script when the DOM capability refused an operation.
+    me _dom_denied() -> bool:
+        if self.dom_ctx.denied == "":
+            return false
+        self._halt("SimpleScript: {self.dom_ctx.denied}")
+        true
+
+    # Sets the attribute, or removes it when the value is empty.
+    me _set_or_remove_attr(node: BeDomNode, name: text, value: text) -> BeDomNode:
+        if value == "":
+            return self.dom_ctx.remove_attribute(node, name)
+        self.dom_ctx.set_attribute(node, name, value)
+
+    # Boolean attribute: present with its own name as value, or absent.
+    me _set_bool_attr(node: BeDomNode, name: text, on: bool) -> BeDomNode:
+        if on:
+            return self.dom_ctx.set_attribute(node, name, name)
+        self.dom_ctx.remove_attribute(node, name)
+
+    # Selects option `target_idx` among the select's option children. Each
+    # option change goes through the capability, so it is recorded.
+    me _select_by_index(node: BeDomNode, target_idx: i64) -> BeDomNode:
+        var next = node
+        var opt_idx: i64 = 0
+        var new_children: [BeDomNode] = []
+        for child in next.children:
+            var c = child
+            if c.tag_name == "option":
+                if opt_idx == target_idx and not be_dom_has_attr(c, "disabled"):
+                    if not be_dom_has_attr(c, "selected"):
+                        c = self.dom_ctx.set_attribute(c, "selected", "selected")
+                else:
+                    c = self.dom_ctx.remove_attribute(c, "selected")
+                opt_idx = opt_idx + 1
+            new_children.push(c)
+        next.children = new_children
+        next
+
+    # browser_select_update (shared with BrowserSession) writes option state
+    # directly. Replay each option it changed through the capability: undo the
+    # raw write, then redo it as a recorded set or remove. `options` alias the
+    # live nodes, so `before` is their state ahead of the update.
+    me _record_option_changes(options: [BeDomNode], before: [bool]):
+        var i: i64 = 0
+        while i < options.len():
+            var o = options[i]
+            val now = be_dom_has_attr(o, "selected")
+            if now != before[i]:
+                if now:
+                    o.remove_attr("selected")
+                    o = self.dom_ctx.set_attribute(o, "selected", "selected")
+                else:
+                    o.set_attr("selected", "selected")
+                    o = self.dom_ctx.remove_attribute(o, "selected")
+            i = i + 1
+
+    me _depth_limit_hit() -> SimpleScriptVal:
+        self._halt("SimpleScript: maximum recursion depth exceeded")
         SimpleScriptVal.none()
 
     me _get_scroll_top(node_id: i64) -> i32:
@@ -1395,6 +1571,9 @@ impl SimpleScriptDomVm:
         0
 
     me _set_scroll_top(node_id: i64, val_in: i32):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         val clamped = if val_in < 0: 0 else: val_in
         var i: i64 = 0
         while i < self.scroll_node_ids.len():
@@ -1409,6 +1588,9 @@ impl SimpleScriptDomVm:
         self.dom_dirty = true
 
     me _set_scroll_left(node_id: i64, val_in: i32):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         val clamped = if val_in < 0: 0 else: val_in
         var i: i64 = 0
         while i < self.scroll_node_ids.len():
@@ -1571,7 +1753,17 @@ impl SimpleScriptDomVm:
         self.nid_to_node = nid_map
         self.node_cache_valid = true
 
+    # The read gate: a refused read stops the script.
+    me _admit_dom_read() -> bool:
+        if self.dom_ctx.admit_read():
+            return true
+        val _ = self._dom_denied()
+        false
+
+    # Every node read starts here; document lookups call _admit_dom_read.
     me _find_node(node_id: i64) -> BeDomNode?:
+        if not self._admit_dom_read():
+            return None
         if node_id < 0:
             return None
         self._ensure_node_cache()
@@ -1579,7 +1771,18 @@ impl SimpleScriptDomVm:
             return Some(self.nid_to_node[node_id])
         None
 
+    # BeDomNode is a class: `var next = node` aliases the live tree node, so a
+    # field write or `set_attr` on it changes the DOM at once, before this
+    # call. Authority is therefore checked BEFORE each write: by the capability
+    # operation that performs it, or by `admit_mutation` at the top of the
+    # helper that does (`_set_prop`, `_set_element_text`,
+    # `_set_element_inner_html`, the tree helpers, the scroll setters). The
+    # check here is a backstop: it keeps a write that slipped past those from
+    # being cached and published as dirty, it does not undo it.
     me _commit_node(node: BeDomNode):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         if self.node_cache_valid and not self.nid_to_node.contains_key(node.node_id):
             return
         var ancestors: [BeDomNode] = []
@@ -1618,6 +1821,9 @@ impl SimpleScriptDomVm:
         id
 
     me _set_element_text(node_id: i64, content: text):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         if val Some(node) = self._find_node(node_id):
             var has_elem_child = false
             var old_child_ids: [i64] = []
@@ -1650,6 +1856,9 @@ impl SimpleScriptDomVm:
                     self.nid_to_node[nc.node_id] = nc
 
     me _set_element_inner_html(node_id: i64, html_frag: text):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         if val Some(node) = self._find_node(node_id):
             val parsed = html_tree_builder_build("<html><body>" + html_frag + "</body></html>")
             val bodies = be_dom_find_by_tag(parsed, "body")
@@ -1667,6 +1876,9 @@ impl SimpleScriptDomVm:
             self.node_cache_valid = false
 
     me _append_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return SimpleScriptVal.none()
         if val Some(parent) = self._find_node(parent_id):
             if val Some(child) = self._find_node(child_id):
                 # Detach from previous live parent if any
@@ -1691,6 +1903,9 @@ impl SimpleScriptDomVm:
         SimpleScriptVal.none()
 
     me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return SimpleScriptVal.none()
         if ref_id < 0:
             return self._append_child(parent_id, child_id)
         if val Some(parent) = self._find_node(parent_id):
@@ -1723,6 +1938,9 @@ impl SimpleScriptDomVm:
         SimpleScriptVal.none()
 
     me _remove_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return SimpleScriptVal.none()
         if val Some(parent) = self._find_node(parent_id):
             var kept: [BeDomNode] = []
             for c in parent.children:
@@ -1781,6 +1999,9 @@ impl SimpleScriptDomVm:
     me _call_fn_struct(f: SimpleScriptFn, args: [SimpleScriptVal], depth: i64) -> SimpleScriptVal:
         if depth > SIMPLE_SCRIPT_VM_MAX_DEPTH:
             return self._depth_limit_hit()
+        if not self.budget.charge_steps(1):
+            self._halt("SimpleScript: {self.budget.stop_reason}")
+            return SimpleScriptVal.none()
         var sub = SimpleScriptExecFrame(
             is_module: false,
             closure_env_id: f.closure_env_id,
@@ -1946,6 +2167,11 @@ impl SimpleScriptDomVm:
             return SimpleScriptVal.none()
 
         if recv.kind == "global_document":
+            # Document lookups read the tree (and attribute values through
+            # selectors), so they pass the same read gate as a node read.
+            if method == "getElementById" or method == "querySelector" or method == "querySelectorAll":
+                if not self._admit_dom_read():
+                    return SimpleScriptVal.none()
             if method == "getElementById" and args.len() >= 1:
                 val target_id = args[0].as_text()
                 if target_id == "":
@@ -2091,31 +2317,42 @@ impl SimpleScriptDomVm:
             val nid = recv.node_id
             if method == "getAttribute" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
-                    val key = args[0].as_text()
-                    if be_dom_has_attr(n, key):
-                        return SimpleScriptVal.from_text(be_dom_get_attr(n, key))
+                    val got = self.dom_ctx.get_attribute(n, args[0].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if got.found:
+                        return SimpleScriptVal.from_text(got.value)
                 return SimpleScriptVal.none()
             if method == "hasAttribute" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
-                    return SimpleScriptVal.from_bool(be_dom_has_attr(n, args[0].as_text()))
+                    val got = self.dom_ctx.get_attribute(n, args[0].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.from_bool(false)
+                    return SimpleScriptVal.from_bool(got.found)
                 return SimpleScriptVal.from_bool(false)
             if method == "setAttribute" and args.len() >= 2:
                 if val Some(n) = self._find_node(nid):
                     val attr_k = args[0].as_text()
-                    var next = n
-                    next.set_attr(attr_k, args[1].as_text())
-                    self._commit_node(next)
-                    if attr_k == "id":
-                        self.node_cache_valid = false
+                    val before = self.dom_ctx.mutations.len()
+                    val next = self.dom_ctx.set_attribute(n, attr_k, args[1].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if self.dom_ctx.mutations.len() > before:
+                        self._commit_node(next)
+                        if attr_k == "id":
+                            self.node_cache_valid = false
                 return SimpleScriptVal.none()
             if method == "removeAttribute" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
                     val attr_k = args[0].as_text()
-                    var next = n
-                    next.remove_attr(attr_k)
-                    self._commit_node(next)
-                    if attr_k == "id":
-                        self.node_cache_valid = false
+                    val before = self.dom_ctx.mutations.len()
+                    val next = self.dom_ctx.remove_attribute(n, attr_k)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if self.dom_ctx.mutations.len() > before:
+                        self._commit_node(next)
+                        if attr_k == "id":
+                            self.node_cache_valid = false
                 return SimpleScriptVal.none()
             if method == "appendChild" and args.len() >= 1:
                 return self._append_child(nid, args[0].node_id)
@@ -2157,7 +2394,7 @@ impl SimpleScriptDomVm:
             if method == "focus":
                 if val Some(n) = self._find_node(nid):
                     var next = n
-                    next.set_attr("data-focused", "true")
+                    next = self.dom_ctx.set_attribute(next, "data-focused", "true")
                     self._commit_node(next)
                 return SimpleScriptVal.none()
             if method == "scrollTo" and args.len() >= 2:
@@ -2171,8 +2408,8 @@ impl SimpleScriptDomVm:
                     self._set_scroll_left(nid, cx.to_i32())
                     self._set_scroll_top(nid, cy.to_i32())
                     var next = n
-                    next.set_attr("data-scroll-left", "{cx}")
-                    next.set_attr("data-scroll-top", "{cy}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{cx}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{cy}")
                     self._commit_node(next)
                 return SimpleScriptVal.none()
             if method == "scrollBy" and args.len() >= 2:
@@ -2188,8 +2425,8 @@ impl SimpleScriptDomVm:
                     self._set_scroll_left(nid, cx.to_i32())
                     self._set_scroll_top(nid, cy.to_i32())
                     var next = n
-                    next.set_attr("data-scroll-left", "{cx}")
-                    next.set_attr("data-scroll-top", "{cy}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{cx}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{cy}")
                     self._commit_node(next)
                 return SimpleScriptVal.none()
             return SimpleScriptVal.none()
@@ -2220,7 +2457,7 @@ impl SimpleScriptDomVm:
                                 cls_list.push(target)
                     var next = n
                     val joined = cls_list.join(" ")
-                    if joined == "": next.remove_attr("class") else: next.set_attr("class", joined)
+                    next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
                     return SimpleScriptVal.none()
                 if method == "remove" and args.len() >= 1:
@@ -2233,7 +2470,7 @@ impl SimpleScriptDomVm:
                             kept.push(c)
                     var next = n
                     val joined = kept.join(" ")
-                    if joined == "": next.remove_attr("class") else: next.set_attr("class", joined)
+                    next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
                     return SimpleScriptVal.none()
                 if method == "toggle" and args.len() >= 1:
@@ -2251,7 +2488,7 @@ impl SimpleScriptDomVm:
                         added = true
                     var next = n
                     val joined = kept.join(" ")
-                    if joined == "": next.remove_attr("class") else: next.set_attr("class", joined)
+                    next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
                     return SimpleScriptVal.from_bool(added)
             return SimpleScriptVal.none()
@@ -2262,7 +2499,7 @@ impl SimpleScriptDomVm:
                 if method == "setProperty" and args.len() >= 2:
                     var next = n
                     val updated = _ss_style_set(cur_style, args[0].as_text(), args[1].as_text())
-                    if updated == "": next.remove_attr("style") else: next.set_attr("style", updated)
+                    next = self._set_or_remove_attr(next, "style", updated)
                     self._commit_node(next)
                     return SimpleScriptVal.none()
                 if method == "getPropertyValue" and args.len() >= 1:
@@ -2271,7 +2508,7 @@ impl SimpleScriptDomVm:
                     val old = _ss_style_get(cur_style, args[0].as_text())
                     var next = n
                     val updated = _ss_style_set(cur_style, args[0].as_text(), "")
-                    if updated == "": next.remove_attr("style") else: next.set_attr("style", updated)
+                    next = self._set_or_remove_attr(next, "style", updated)
                     self._commit_node(next)
                     return SimpleScriptVal.from_text(old)
             return SimpleScriptVal.none()
@@ -2411,6 +2648,9 @@ impl SimpleScriptDomVm:
             return SimpleScriptVal.none()
 
         if recv.kind == "global_document":
+            if prop == "title" or prop == "body":
+                if not self._admit_dom_read():
+                    return SimpleScriptVal.none()
             if prop == "title":
                 return SimpleScriptVal.from_text(self.title)
             if prop == "body":
@@ -2505,6 +2745,11 @@ impl SimpleScriptDomVm:
         SimpleScriptVal.none()
 
     me _set_prop(recv: SimpleScriptVal, prop: text, value: SimpleScriptVal):
+        # A property write on the document or a node changes page state.
+        if recv.kind == "dom" or recv.kind == "global_document":
+            if not self.dom_ctx.admit_mutation():
+                val _ = self._dom_denied()
+                return
         if recv.kind == "global_document":
             if prop == "title":
                 self.title = value.as_text()
@@ -2521,10 +2766,10 @@ impl SimpleScriptDomVm:
                     self._set_element_inner_html(n.node_id, value.as_text())
                     return
                 if prop == "selectedIndex" and n.tag_name == "select":
-                    var next = _ss_select_by_index(n, value.as_int())
+                    var next = self._select_by_index(n, value.as_int())
                     val next_val = browser_select_value(next)
                     if next_val != "":
-                        next.set_attr("value", next_val)
+                        next = self.dom_ctx.set_attribute(next, "value", next_val)
                     self._commit_node(next)
                     return
                 if prop == "scrollTop":
@@ -2534,7 +2779,7 @@ impl SimpleScriptDomVm:
                     if max_st >= 0 and st > max_st: st = max_st
                     self._set_scroll_top(n.node_id, st.to_i32())
                     var next = n
-                    next.set_attr("data-scroll-top", "{st}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{st}")
                     self._commit_node(next)
                     return
                 if prop == "scrollLeft":
@@ -2542,37 +2787,42 @@ impl SimpleScriptDomVm:
                     if sl < 0: sl = 0
                     self._set_scroll_left(n.node_id, sl.to_i32())
                     var next = n
-                    next.set_attr("data-scroll-left", "{sl}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{sl}")
                     self._commit_node(next)
                     return
                 if prop == "value" and n.tag_name == "select":
+                    val options = _ss_select_options(n)
+                    var before: [bool] = []
+                    for o in options:
+                        before.push(be_dom_has_attr(o, "selected"))
                     val upd = browser_select_update(n, value.as_text())
+                    self._record_option_changes(options, before)
                     if upd.found:
                         var next_sel = upd.node
-                        next_sel.set_attr("value", browser_select_value(next_sel))
+                        next_sel = self.dom_ctx.set_attribute(next_sel, "value", browser_select_value(next_sel))
                         self._commit_node(next_sel)
                     return
                 var next = n
                 if prop == "id":
                     val s = value.as_text()
-                    if s == "": next.remove_attr("id") else: next.set_attr("id", s)
+                    next = self._set_or_remove_attr(next, "id", s)
                     self._commit_node(next)
                     self.node_cache_valid = false
                     return
                 elif prop == "className":
                     val s = value.as_text()
-                    if s == "": next.remove_attr("class") else: next.set_attr("class", s)
+                    next = self._set_or_remove_attr(next, "class", s)
                 elif prop == "value":
                     if next.tag_name == "textarea":
                         self._set_element_text(n.node_id, value.as_text())
                         return
-                    next.set_attr("value", value.as_text())
+                    next = self.dom_ctx.set_attribute(next, "value", value.as_text())
                 elif prop == "checked":
-                    if value.is_truthy(): next.set_attr("checked", "checked") else: next.remove_attr("checked")
+                    next = self._set_bool_attr(next, "checked", value.is_truthy())
                 elif prop == "disabled":
-                    if value.is_truthy(): next.set_attr("disabled", "disabled") else: next.remove_attr("disabled")
+                    next = self._set_bool_attr(next, "disabled", value.is_truthy())
                 elif prop == "selected":
-                    if value.is_truthy(): next.set_attr("selected", "selected") else: next.remove_attr("selected")
+                    next = self._set_bool_attr(next, "selected", value.is_truthy())
                 self._commit_node(next)
             return
         if recv.kind == "style":
@@ -2580,10 +2830,10 @@ impl SimpleScriptDomVm:
                 var next = n
                 if prop == "cssText":
                     val s = value.as_text().trim()
-                    if s == "": next.remove_attr("style") else: next.set_attr("style", s)
+                    next = self._set_or_remove_attr(next, "style", s)
                 else:
                     val updated = _ss_style_set(be_dom_get_attr(n, "style"), prop, value.as_text())
-                    if updated == "": next.remove_attr("style") else: next.set_attr("style", updated)
+                    next = self._set_or_remove_attr(next, "style", updated)
                 self._commit_node(next)
             return
         if recv.kind == "map":
@@ -2607,6 +2857,9 @@ impl SimpleScriptDomVm:
             return self._depth_limit_hit()
         val p = self._expr_plan(raw_expr)
         val kind = p.kind
+        if kind == SS_X_UNSUPPORTED:
+            self._halt("SimpleScript: unsupported construct: {p.op}")
+            return SimpleScriptVal.none()
         if kind == SS_X_NAME:
             if val Some(v) = self._get_var(frame, p.a):
                 return v
@@ -3041,13 +3294,14 @@ impl SimpleScriptDomVm:
                 var body_end = idx + 1
                 while body_end < end_idx and (lines[body_end] == "" or indents[body_end] > indent):
                     body_end = body_end + 1
-                var iter: i64 = 0
-                while iter < SIMPLE_SCRIPT_VM_MAX_LOOP and not frame.returned:
+                while not frame.returned and not self.depth_exceeded:
                     val cv = self._eval_expr(cond_expr, frame, depth + 1)
                     if not cv.is_truthy():
                         break
+                    if not self.budget.charge_steps(1):
+                        self._halt("SimpleScript: {self.budget.stop_reason}")
+                        break
                     self._exec_block(lines, indents, idx + 1, body_end, frame, depth + 1)
-                    iter = iter + 1
                 idx = body_end
                 continue
 
@@ -3063,7 +3317,10 @@ impl SimpleScriptDomVm:
                     val list_expr = header.substring(in_pos + 4, header.byte_len()).trim()
                     val list_val = self._eval_expr(list_expr, frame, depth + 1)
                     var ii: i64 = 0
-                    while ii < list_val.items.len() and ii < SIMPLE_SCRIPT_VM_MAX_LOOP and not frame.returned and not self.depth_exceeded:
+                    while ii < list_val.items.len() and not frame.returned and not self.depth_exceeded:
+                        if not self.budget.charge_steps(1):
+                            self._halt("SimpleScript: {self.budget.stop_reason}")
+                            break
                         self._set_var(frame, var_name, list_val.items[ii], not frame.is_module)
                         self._exec_block(lines, indents, idx + 1, body_end, frame, depth + 1)
                         ii = ii + 1
@@ -3087,6 +3344,9 @@ impl SimpleScriptDomVm:
                 self._exec_assignment(sp, frame, depth + 1)
                 idx = idx + 1
                 continue
+            if sp.kind == SS_S_UNSUPPORTED:
+                self._halt("SimpleScript: unsupported construct: {sp.op}")
+                return
             if sp.kind == SS_S_SKIP:
                 idx = idx + 1
                 continue
@@ -3099,6 +3359,8 @@ impl SimpleScriptDomVm:
     me execute(source: text) -> bool:
         self.error = ""
         self.depth_exceeded = false
+        self.budget.begin_task(0)
+        self.dom_ctx.begin_task()
         val sec = simple_script_security_check(source)
         if sec != "":
             self.error = sec
@@ -3126,6 +3388,8 @@ impl SimpleScriptDomVm:
     ) -> (bool, bool):
         val norm = event_type.trim().lower()
         self.depth_exceeded = false
+        self.budget.begin_task(0)
+        self.dom_ctx.begin_task()
         self.error = ""
         self.current_event_type = norm
         self.current_target_id = target_node_id
