@@ -129,7 +129,11 @@ impl JsInterpreter:
             JsValue.Function(fn_id): self._fn_prop_id(fn_id, true)
             _: _get_obj_id(v)
 
+    # `create` marks a write to the property object, so it also drops the
+    # cached `new` prototype (F.prototype = ..., Object.assign(F, ...)).
     me _fn_prop_id(fn_id: i64, create: bool) -> i64:
+        if create:
+            self._forget_ctor_proto(fn_id)
         if fn_id >= 0 and fn_id < self.fn_prop_by_fn.len():
             val existing = self.fn_prop_by_fn[fn_id]
             if existing >= 0 or not create:
@@ -142,6 +146,10 @@ impl JsInterpreter:
             self.fn_prop_by_fn.push(-1)
         self.fn_prop_by_fn[fn_id] = prop_id
         prop_id
+
+    me _forget_ctor_proto(fn_id: i64):
+        if fn_id >= 0 and fn_id < self.ctor_proto_by_fn.len():
+            self.ctor_proto_by_fn[fn_id] = -1
 
     # Prototype object instances of `fn_id` link to: a class (or builtin
     # Error) prototype, else the function's own `prototype` property object.
@@ -162,9 +170,23 @@ impl JsInterpreter:
         val class_proto = self._find_class_proto(fn_id)
         if class_proto >= 0:
             return class_proto
+        self._fn_plain_proto_id(fn_id, fn_val)
+
+    # `_fn_new_proto_id` for a function that is not a class (the caller
+    # checked `_find_class_proto`). An object prototype is cached per fn id,
+    # so a repeated `new F` does no text-keyed lookup.
+    me _fn_plain_proto_id(fn_id: i64, fn_val: JsValue) -> i64:
+        if fn_id >= 0 and fn_id < self.ctor_proto_by_fn.len():
+            val cached = self.ctor_proto_by_fn[fn_id]
+            if cached >= 0:
+                return cached
         val store = self._fn_prop_id(fn_id, false)
-        if store >= 0 and self.object_store.find_prop_slot(store, "prototype") >= 0:
-            return _get_obj_id(self.get_object_property(store, "prototype"))
+        if store >= 0:
+            val slot = self.object_store.find_prop_slot(store, "prototype")
+            if slot >= 0:
+                val stored_id = _get_obj_id(self.object_store.prop_values[slot])
+                self._remember_ctor_proto(fn_id, stored_id)
+                return stored_id
         if fn_id < 0 or fn_id >= self.functions.len():
             return -1
         val js_fn = self.functions[fn_id]
@@ -176,12 +198,21 @@ impl JsInterpreter:
         self.object_store.append_hidden_slot(default_proto, "constructor", fn_val)
         self.object_store.append_hidden_slot(fn_store, "prototype", JsValue.Object(id: default_proto))
         self.object_store.sync_prop_slots()
+        self._remember_ctor_proto(fn_id, default_proto)
         default_proto
+
+    # Cache an object prototype id (a non-object one is never cached).
+    me _remember_ctor_proto(fn_id: i64, proto_id: i64):
+        if fn_id < 0 or proto_id < 0:
+            return
+        while self.ctor_proto_by_fn.len() <= fn_id:
+            self.ctor_proto_by_fn.push(-1)
+        self.ctor_proto_by_fn[fn_id] = proto_id
 
     # Link a fresh instance to its prototype through a NON-enumerable
     # `__proto__` slot, so Object.keys / for-in / JSON.stringify skip it.
+    # One trailing sync folds every pending append, so none is needed before.
     me _link_proto_hidden(obj_id: i64, proto_id: i64):
-        self.object_store.sync_prop_slots()
         self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
         self.object_store.sync_prop_slots()
 
@@ -888,6 +919,7 @@ impl JsInterpreter:
                             self._mark_host_dom_mutation()
                         return Ok(JsValue.Boolean(v: true))
                     JsValue.Function(fn_id):
+                        self._forget_ctor_proto(fn_id)
                         val fn_prop_id = self._fn_prop_id(fn_id, false)
                         if fn_prop_id >= 0:
                             self.object_store.remove_property(fn_prop_id, property)
