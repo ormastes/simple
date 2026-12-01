@@ -292,3 +292,11 @@ The lane should not wait on the library steps for engine work:
 - Whether the stale JS interpreter copies are reachable outside the listed
   importers.
 - Importer counts may undercount multi-line imports.
+
+## Owner decisions (2026-12-01)
+
+- **D1:** yes. GC mirror shims that re-export no-GC modules are the sanctioned reuse form. The lint is left as is, and step 2's GC-payload survival check still gates steps 3, 5, 6 and 7.
+- **D2:** tier-explicit imports. New and migrated code names its tier; the resolver-order inconsistency is filed as a bug (step 0).
+- **D3:** GC `message_transfer` returns `out_of_memory` instead of a fake success, then becomes a mirror.
+- **D4:** approved, all of R1–R6: priority direction, the duplicate `Task`/`TaskState`, two `Waker` and two `EventLoop` types, `actor/` vs `actors/`, retiring legacy `async/`, and collapsing the stale JS `interpreter_async` copies.
+- **D5, D6:** use the plan's defaults (documented lock exceptions; no GC channels or actors before a caller exists).
