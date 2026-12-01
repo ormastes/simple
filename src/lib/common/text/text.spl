@@ -15,18 +15,37 @@ class Text:
         """Number of Unicode scalar values."""
         utf8_decode_all(self.bytes).len()
 
-    # TODO: join regional-indicator pairs, Hangul jamo and spacing marks (UAX #29).
     fn len_graphemes() -> i64:
-        """Approximate grapheme count: combining marks, variation selectors,
-        skin-tone modifiers and ZWJ sequences join the previous cluster.
+        """Grapheme cluster count (UAX #29 GB6-GB13 subset):
+        combining marks, variation selectors, skin-tone modifiers, ZWJ
+        sequences, spacing marks, Hangul jamo sequences, and regional-indicator
+        pairs join the previous cluster.
         """
-        val cps = utf8_decode_all(self.bytes)
+        val n = self.bytes.len()
+        var idx: i64 = 0
         var count = 0
         var after_zwj = false
-        for cp in cps:
-            if count == 0 or not (after_zwj or _text_is_grapheme_extend(cp)):
+        var ri_odd = false
+        var prev_hangul = 0
+        while idx < n:
+            val dec = utf8_decode_one(self.bytes, idx)
+            val cp = dec[0]
+            val step = dec[1]
+            val is_ri = _text_is_regional_indicator(cp)
+            val cur_hangul = _text_hangul_jamo_class(cp)
+            val joins_ri = is_ri and ri_odd
+            val joins_hangul = _text_hangul_joins(prev_hangul, cur_hangul)
+            val joins = count > 0 and (after_zwj or _text_is_grapheme_extend(cp) or _text_is_spacing_mark(cp) or joins_ri or joins_hangul)
+            if not joins:
                 count = count + 1
             after_zwj = cp == 0x200D
+            if is_ri:
+                ri_odd = not ri_odd
+            else:
+                ri_odd = false
+            prev_hangul = cur_hangul
+            val next_idx = idx + (if step > 0: step else: 1)
+            idx = next_idx
         count
 
     fn cp_at(i: i64) -> i64:
@@ -87,7 +106,67 @@ fn _text_cp_byte_offset(bytes: [i64], cp_index: i64) -> i64:
     pos
 
 fn _text_is_grapheme_extend(cp: i64) -> bool:
-    """Codepoints that never start a grapheme cluster."""
-    (cp >= 0x0300 and cp <= 0x036F) or cp == 0x200D or (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0x1F3FB and cp <= 0x1F3FF) or (cp >= 0x20D0 and cp <= 0x20FF)
+    """Codepoints that never start a grapheme cluster (Extend)."""
+    (cp >= 0x0300 and cp <= 0x036F) or
+    cp == 0x200D or
+    (cp >= 0xFE00 and cp <= 0xFE0F) or
+    (cp >= 0x1F3FB and cp <= 0x1F3FF) or
+    (cp >= 0x20D0 and cp <= 0x20FF) or
+    (cp >= 0x0900 and cp <= 0x0902) or
+    cp == 0x093C or
+    (cp >= 0x0941 and cp <= 0x0948) or
+    cp == 0x094D
+
+fn _text_is_spacing_mark(cp: i64) -> bool:
+    """UAX #29 SpacingMark codepoints that join the preceding grapheme cluster (GB9a)."""
+    cp == 0x0903 or cp == 0x093B or (cp >= 0x093E and cp <= 0x0940) or
+    (cp >= 0x0949 and cp <= 0x094C) or (cp >= 0x094E and cp <= 0x094F) or
+    (cp >= 0x0982 and cp <= 0x0983) or (cp >= 0x09BF and cp <= 0x09C0) or
+    (cp >= 0x09C7 and cp <= 0x09C8) or (cp >= 0x09CB and cp <= 0x09CC) or
+    cp == 0x0A03 or (cp >= 0x0A3E and cp <= 0x0A40) or cp == 0x0A83 or
+    (cp >= 0x0ABE and cp <= 0x0AC0) or cp == 0x0AC9 or (cp >= 0x0ACB and cp <= 0x0ACC) or
+    (cp >= 0x0B02 and cp <= 0x0B03) or cp == 0x0B40 or
+    (cp >= 0x0B47 and cp <= 0x0B48) or (cp >= 0x0B4B and cp <= 0x0B4C) or
+    cp == 0x0BBF or (cp >= 0x0BC1 and cp <= 0x0BC2) or
+    (cp >= 0x0BC6 and cp <= 0x0BC8) or (cp >= 0x0BCA and cp <= 0x0BCC) or
+    (cp >= 0x0C82 and cp <= 0x0C83) or cp == 0x0CBE or
+    (cp >= 0x0CC0 and cp <= 0x0CC1) or (cp >= 0x0CC3 and cp <= 0x0CC4) or
+    (cp >= 0x0CC7 and cp <= 0x0CC8) or (cp >= 0x0CCA and cp <= 0x0CCB) or
+    (cp >= 0x0D02 and cp <= 0x0D03) or (cp >= 0x0D3F and cp <= 0x0D40) or
+    (cp >= 0x0D46 and cp <= 0x0D48) or (cp >= 0x0D4A and cp <= 0x0D4C) or
+    (cp >= 0x0D82 and cp <= 0x0D83) or (cp >= 0x0DD0 and cp <= 0x0DD1) or
+    (cp >= 0x0DD8 and cp <= 0x0DDF) or (cp >= 0x0DF2 and cp <= 0x0DF3) or
+    cp == 0x0E33 or cp == 0x0EB3 or
+    (cp >= 0x102B and cp <= 0x102C) or cp == 0x1031 or cp == 0x1038 or
+    (cp >= 0x103B and cp <= 0x103C) or cp == 0x17B6 or
+    (cp >= 0x17BE and cp <= 0x17C5) or (cp >= 0x17C7 and cp <= 0x17C8)
+
+fn _text_is_regional_indicator(cp: i64) -> bool:
+    """UAX #29 Regional_Indicator range (U+1F1E6..U+1F1FF)."""
+    cp >= 0x1F1E6 and cp <= 0x1F1FF
+
+fn _text_hangul_jamo_class(cp: i64) -> i64:
+    """Classify Hangul jamo/syllable codepoints: 0=none, 1=L, 2=V, 3=T, 4=LV, 5=LVT."""
+    if (cp >= 0x1100 and cp <= 0x115F) or (cp >= 0xA960 and cp <= 0xA97C):
+        return 1
+    if (cp >= 0x1160 and cp <= 0x11A7) or (cp >= 0xD7B0 and cp <= 0xD7C6):
+        return 2
+    if (cp >= 0x11A8 and cp <= 0x11FF) or (cp >= 0xD7CB and cp <= 0xD7FB):
+        return 3
+    if cp >= 0xAC00 and cp <= 0xD7A3:
+        if (cp - 0xAC00) % 28 == 0:
+            return 4
+        return 5
+    0
+
+fn _text_hangul_joins(prev: i64, cur: i64) -> bool:
+    """UAX #29 GB6/GB7/GB8 Hangul syllable joining rules."""
+    if prev == 1 and (cur == 1 or cur == 2 or cur == 4 or cur == 5):
+        return true
+    if (prev == 4 or prev == 2) and (cur == 2 or cur == 3):
+        return true
+    if (prev == 5 or prev == 3) and cur == 3:
+        return true
+    false
 
 export Text
