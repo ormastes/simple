@@ -1425,9 +1425,14 @@ fn rem_s_by_minus_one_is_answered_by_the_lowering() {
     assert_eq!(minus_one, 1, "one compare against -1 before the remainder");
     // The block that stores 0 for a -1 divisor never reaches a Mod.
     let guarded = function.blocks.iter().any(|b| {
-        b.instructions.iter().any(|i| matches!(i, MirInst::ConstInt { value: 0, .. }))
+        b.instructions
+            .iter()
+            .any(|i| matches!(i, MirInst::ConstInt { value: 0, .. }))
             && b.instructions.iter().any(|i| matches!(i, MirInst::Store { .. }))
-            && !b.instructions.iter().any(|i| matches!(i, MirInst::BinOp { op: BinOp::Mod, .. }))
+            && !b
+                .instructions
+                .iter()
+                .any(|i| matches!(i, MirInst::BinOp { op: BinOp::Mod, .. }))
             && matches!(b.terminator, Terminator::Jump(_))
     });
     assert!(guarded, "a -1 divisor takes a branch that stores 0");
@@ -1437,7 +1442,11 @@ fn rem_s_by_minus_one_is_answered_by_the_lowering() {
     );
     let handle = new_handle();
     assert_eq!(
-        compile(handle, 1, &module(&[I64_I64_TO_I64], &[binary_function(OP_REM_S)], None)),
+        compile(
+            handle,
+            1,
+            &module(&[I64_I64_TO_I64], &[binary_function(OP_REM_S)], None)
+        ),
         Ok(())
     );
     let desc = [TYPE_I64, TYPE_I64, TYPE_I64];
@@ -1459,7 +1468,18 @@ fn malformed_containers_are_refused_by_validation_never_by_a_codegen_panic() {
     let good = sum_to_module(Some(&[EVIDENCE_ENTRY_COUNTER]));
     let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
     // Truncations.
-    for length in [0usize, 1, 4, 8, 16, JIR_HEADER_LEN - 1, JIR_HEADER_LEN, JIR_HEADER_LEN + 3, good.len() / 2, good.len() - 1] {
+    for length in [
+        0usize,
+        1,
+        4,
+        8,
+        16,
+        JIR_HEADER_LEN - 1,
+        JIR_HEADER_LEN,
+        JIR_HEADER_LEN + 3,
+        good.len() / 2,
+        good.len() - 1,
+    ] {
         cases.push((format!("truncated to {length}"), good[..length].to_vec()));
     }
     // Header fields: total length, section count, version, magic.
@@ -1479,18 +1499,31 @@ fn malformed_containers_are_refused_by_validation_never_by_a_codegen_panic() {
     let mut huge_params = Vec::new();
     put_u32(&mut huge_params, 1);
     put_u32(&mut huge_params, u32::MAX);
-    cases.push(("param count u32::MAX".into(), container(&[(SECTION_TYPES, huge_params)])));
+    cases.push((
+        "param count u32::MAX".into(),
+        container(&[(SECTION_TYPES, huge_params)]),
+    ));
     let mut huge_functions = types_section(&[I64_TO_I64]);
     cases.push((
         "function count u32::MAX".into(),
-        container(&[(SECTION_TYPES, huge_functions), (SECTION_FUNCTIONS, u32::MAX.to_le_bytes().to_vec())]),
+        container(&[
+            (SECTION_TYPES, huge_functions),
+            (SECTION_FUNCTIONS, u32::MAX.to_le_bytes().to_vec()),
+        ]),
     ));
-    let huge_locals = Func { signature: 0, locals: vec![], blocks: vec![] };
+    let huge_locals = Func {
+        signature: 0,
+        locals: vec![],
+        blocks: vec![],
+    };
     let mut section = functions_section(&[huge_locals]);
     section[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
     cases.push((
         "local count u32::MAX".into(),
-        container(&[(SECTION_TYPES, types_section(&[I64_TO_I64])), (SECTION_FUNCTIONS, section)]),
+        container(&[
+            (SECTION_TYPES, types_section(&[I64_TO_I64])),
+            (SECTION_FUNCTIONS, section),
+        ]),
     ));
     cases.push((
         "switch case count u32::MAX".into(),
@@ -1502,27 +1535,99 @@ fn malformed_containers_are_refused_by_validation_never_by_a_codegen_panic() {
         }),
     ));
     // Bad indices.
-    cases.push(("signature index 9".into(), module(&[I64_TO_I64], &[Func { signature: 9, locals: vec![], blocks: vec![block(vec![], ret(0))] }], None)));
-    cases.push(("register 99 read".into(), one_block(I64_TO_I64, vec![TYPE_I64], vec![op3(OP_ADD, 1, 0, 99)], ret(1))));
-    cases.push(("register 99 written".into(), one_block(I64_TO_I64, vec![], vec![const_i64(99, 1)], ret(0))));
-    cases.push(("return register 99".into(), one_block(I64_TO_I64, vec![], vec![], ret(99))));
+    cases.push((
+        "signature index 9".into(),
+        module(
+            &[I64_TO_I64],
+            &[Func {
+                signature: 9,
+                locals: vec![],
+                blocks: vec![block(vec![], ret(0))],
+            }],
+            None,
+        ),
+    ));
+    cases.push((
+        "register 99 read".into(),
+        one_block(I64_TO_I64, vec![TYPE_I64], vec![op3(OP_ADD, 1, 0, 99)], ret(1)),
+    ));
+    cases.push((
+        "register 99 written".into(),
+        one_block(I64_TO_I64, vec![], vec![const_i64(99, 1)], ret(0)),
+    ));
+    cases.push((
+        "return register 99".into(),
+        one_block(I64_TO_I64, vec![], vec![], ret(99)),
+    ));
     cases.push(("jump to block 7".into(), one_block(I64_TO_I64, vec![], vec![], jump(7))));
-    cases.push(("branch to block 7".into(), one_block(I64_TO_I64, vec![TYPE_BOOL], vec![const_bool(1, 1)], branch(1, 7, 0))));
-    cases.push(("switch target 7".into(), one_block(I64_TO_I64, vec![], vec![], switch(0, &[(-1, 7)], 0))));
-    cases.push(("switch default 7".into(), one_block(I64_TO_I64, vec![], vec![], switch(0, &[(1, 0)], 7))));
-    cases.push(("unknown opcode".into(), one_block(I64_TO_I64, vec![TYPE_I64], vec![op3(0xEE, 1, 0, 0)], ret(1))));
-    cases.push(("unknown terminator".into(), one_block(I64_TO_I64, vec![], vec![], vec![0xEE])));
-    cases.push(("unknown type code".into(), one_block((&[0xEE], TYPE_I64), vec![], vec![], ret(0))));
+    cases.push((
+        "branch to block 7".into(),
+        one_block(I64_TO_I64, vec![TYPE_BOOL], vec![const_bool(1, 1)], branch(1, 7, 0)),
+    ));
+    cases.push((
+        "switch target 7".into(),
+        one_block(I64_TO_I64, vec![], vec![], switch(0, &[(-1, 7)], 0)),
+    ));
+    cases.push((
+        "switch default 7".into(),
+        one_block(I64_TO_I64, vec![], vec![], switch(0, &[(1, 0)], 7)),
+    ));
+    cases.push((
+        "unknown opcode".into(),
+        one_block(I64_TO_I64, vec![TYPE_I64], vec![op3(0xEE, 1, 0, 0)], ret(1)),
+    ));
+    cases.push((
+        "unknown terminator".into(),
+        one_block(I64_TO_I64, vec![], vec![], vec![0xEE]),
+    ));
+    cases.push((
+        "unknown type code".into(),
+        one_block((&[0xEE], TYPE_I64), vec![], vec![], ret(0)),
+    ));
     cases.push(("unknown section id".into(), container(&[(0xEE, vec![0; 4])])));
     // Type mismatches.
-    cases.push(("branch on an i64".into(), one_block(I64_TO_I64, vec![], vec![], branch(0, 0, 0))));
-    cases.push(("add of a bool".into(), one_block(I64_TO_I64, vec![TYPE_BOOL, TYPE_I64], vec![const_bool(1, 1), op3(OP_ADD, 2, 0, 1)], ret(2))));
-    cases.push(("return a bool from an i64 function".into(), one_block(I64_TO_I64, vec![TYPE_BOOL], vec![const_bool(1, 0)], ret(1))));
-    cases.push(("unit return from an i64 function".into(), one_block(I64_TO_I64, vec![], vec![], ret_unit())));
-    cases.push(("switch on a bool".into(), one_block(I64_TO_I64, vec![TYPE_BOOL], vec![const_bool(1, 0)], switch(1, &[(0, 0)], 0))));
-    cases.push(("compare into an i64".into(), one_block(I64_TO_I64, vec![TYPE_I64], vec![op3(OP_LT_S, 1, 0, 0)], ret(1))));
-    cases.push(("read before write".into(), one_block(I64_TO_I64, vec![TYPE_I64], vec![], ret(1))));
-    cases.push(("duplicate switch case".into(), one_block(I64_TO_I64, vec![], vec![], switch(0, &[(-1, 0), (-1, 0)], 0))));
+    cases.push((
+        "branch on an i64".into(),
+        one_block(I64_TO_I64, vec![], vec![], branch(0, 0, 0)),
+    ));
+    cases.push((
+        "add of a bool".into(),
+        one_block(
+            I64_TO_I64,
+            vec![TYPE_BOOL, TYPE_I64],
+            vec![const_bool(1, 1), op3(OP_ADD, 2, 0, 1)],
+            ret(2),
+        ),
+    ));
+    cases.push((
+        "return a bool from an i64 function".into(),
+        one_block(I64_TO_I64, vec![TYPE_BOOL], vec![const_bool(1, 0)], ret(1)),
+    ));
+    cases.push((
+        "unit return from an i64 function".into(),
+        one_block(I64_TO_I64, vec![], vec![], ret_unit()),
+    ));
+    cases.push((
+        "switch on a bool".into(),
+        one_block(
+            I64_TO_I64,
+            vec![TYPE_BOOL],
+            vec![const_bool(1, 0)],
+            switch(1, &[(0, 0)], 0),
+        ),
+    ));
+    cases.push((
+        "compare into an i64".into(),
+        one_block(I64_TO_I64, vec![TYPE_I64], vec![op3(OP_LT_S, 1, 0, 0)], ret(1)),
+    ));
+    cases.push((
+        "read before write".into(),
+        one_block(I64_TO_I64, vec![TYPE_I64], vec![], ret(1)),
+    ));
+    cases.push((
+        "duplicate switch case".into(),
+        one_block(I64_TO_I64, vec![], vec![], switch(0, &[(-1, 0), (-1, 0)], 0)),
+    ));
     // Trailing garbage after a valid module.
     let mut trailing = good.clone();
     trailing.extend_from_slice(&[0xAB; 7]);
@@ -1564,7 +1669,10 @@ fn malformed_containers_are_refused_by_validation_never_by_a_codegen_panic() {
             }
         }
     }
-    eprintln!("jir-fuzz: {} malformed containers refused; {compiled} single-byte corruptions still valid and compiled", cases.len());
+    eprintln!(
+        "jir-fuzz: {} malformed containers refused; {compiled} single-byte corruptions still valid and compiled",
+        cases.len()
+    );
 }
 
 /// Past the caps, 16,000 `div_s` lower to 48,004 MIR blocks. The shared
@@ -1577,6 +1685,7 @@ fn malformed_containers_are_refused_by_validation_never_by_a_codegen_panic() {
 /// block cap keeps every admitted module far below that (about 0.4 s at the
 /// cap); see doc/08_tracking/bug/jit_verifier_dominance_walk_quadratic_long_chain_2026-12-02.md.
 #[test]
+#[cfg_attr(debug_assertions, ignore = "wall-clock bound measured in release builds")]
 fn a_long_chain_of_checked_divisions_skips_the_quadratic_outline_walk() {
     use crate::codegen::local_execution::{JitBackend, LocalExecutionManager};
     let unlimited = JirLimits {

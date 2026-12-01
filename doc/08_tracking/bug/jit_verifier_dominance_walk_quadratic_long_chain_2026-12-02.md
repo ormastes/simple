@@ -29,7 +29,9 @@ blocks in a chain) compiles in, on aarch64 release:
    (`vendor/cranelift-codegen/src/dominator_tree.rs:161`). A parameter that is
    never reassigned resolves, through single-predecessor blocks, to its entry
    value, so every block of the chain pays a walk proportional to its depth.
-   Three of four stack samples at *n* = 16,000 were in `Verifier::run`.
+   Measured: three of four stack samples at *n* = 16,000 were in
+   `Verifier::run` (gdb, no frame below it resolved). The idom-walk mechanism
+   above is from reading the vendored source, not confirmed by a profile.
 
 ## Bound today
 
