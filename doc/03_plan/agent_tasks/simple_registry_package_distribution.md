@@ -12,6 +12,17 @@ GitHub validated the exact [publisher submission](https://github.com/ormastes/si
 and the trusted-main workflow produced the approved
 [greeting namespace record](https://github.com/ormastes/simple_registry/pull/4).
 The updated registry pin landed through [release-line PR #13116](https://github.com/ormastes/simple/pull/13116).
+The package preview, both executable manual specs, and their companion manuals
+landed through [release-line PR #13037](https://github.com/ormastes/simple/pull/13037).
+The registry's read-only GitHub intake landed in [registry PR #5](https://github.com/ormastes/simple_registry/pull/5).
+Its exact snapshot is pinned through [release-line PR #13196](https://github.com/ormastes/simple/pull/13196).
+Native qualification for the later POSIX update, signed offline search, plain
+manual generator, and archived Windows promotion preflight is tracked through
+[release-line PR #13200](https://github.com/ormastes/simple/pull/13200).
+The first plain native generator linked, then the package manual reached a
+checked array access with index `-1` in the renderer. Docgen now calculates
+explicit nonnegative indexes and slice bounds. Generation requires a new run
+with those changes.
 Release artifact admission, signed public catalog deployment, platform
 qualification, and performance acceptance remain pending.
 
