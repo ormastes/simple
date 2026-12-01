@@ -177,6 +177,17 @@ static void check_utf8(void) {
         expect_i64(label, rt_utf8_find_invalid(value), cases[i].first_invalid);
         snprintf(label, sizeof(label), "rt_utf8_count_codepoints(%s)", cases[i].name);
         expect_i64(label, rt_utf8_count_codepoints(value), cases[i].codepoints);
+
+        SplArray* packed = rt_byte_array_new_len(cases[i].len);
+        expect_i64("allocate packed UTF-8 test bytes", packed != NULL, 1);
+        if (!packed) continue;
+        for (int64_t j = 0; j < cases[i].len; j++) {
+            expect_i64("set packed UTF-8 test byte",
+                       rt_array_set(packed, j, rt_value_int(cases[i].bytes[j])), 1);
+        }
+        snprintf(label, sizeof(label), "rt_utf8_validate(packed %s)", cases[i].name);
+        expect_i64(label, (int64_t)rt_utf8_validate((int64_t)(uintptr_t)packed), cases[i].valid);
+        rt_array_free(packed);
     }
 
     /* Refusal convention, mirrored from the Rust twin's `else` arms: a
