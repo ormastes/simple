@@ -49,3 +49,22 @@ describe "Page script job ordering":
         step("the 10 ms timer fires only once virtual time reaches it")
         val _ = session.advance_time(20)
         expect(session.current_title).to_equal("s1 s2 p q t0 t10")
+
+    it "finishes a microtask chain longer than the per-drain budget before a timer":
+        # @req JSASYNC-PAGE-003
+        step("load a page whose 2500-step queueMicrotask chain races a 0 ms timer")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>" +
+            "var n = 0; var log = '';" +
+            "function step() { n++; if (n < 2500) { queueMicrotask(step); } else { log = log + 'done' + n; document.title = log; } }" +
+            "step();" +
+            "setTimeout(() => { log = log + ' t'; document.title = log; }, 0);" +
+            "</script></body></html>"
+        match session.open_html("https://example.test/long-chain.html", html):
+            Ok(_): pass_do_nothing
+            Err(err): fail("expected page to load: {err}")
+
+        step("no job is dropped and the timer still runs after the chain")
+        # oracle: Chrome — "done2500 t"
+        val _ = session.advance_time(1)
+        expect(session.current_title).to_equal("done2500 t")
