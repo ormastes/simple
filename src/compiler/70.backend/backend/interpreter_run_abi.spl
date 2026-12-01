@@ -12,7 +12,7 @@ use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw, platform_name_ra
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
     file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_timeout_raw}
 use std.nogc_sync_mut.sosix.secure_temp_dir.{
     sosix_secure_temp_dir_set_parent, sosix_secure_temp_dir_set_prefix,
     sosix_secure_temp_dir_make}
@@ -476,6 +476,30 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
         val made = sosix_secure_temp_dir_make()
         if made.len() <= 0: return Some(Ok(Value.String("")))
         return Some(Ok(Value.String(made)))
+    # rt_process_run_timeout had no arm, so the extern read as nil and every
+    # caller's r[0] failed with "indexing requires an array"
+    # (oci_restart_recover_live_spec under P4). Same tuple as the C runtime.
+    if name == "rt_process_run_timeout":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_process_run_timeout takes (cmd, args, timeout_ms)", None)))
+        var prt_cmd = ""
+        match args[0]:
+            case Value.String(v): prt_cmd = v
+            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout cmd must be text", None)))
+        var prt_argv: [text] = []
+        match args[1]:
+            case Value.Array(items):
+                for item in items:
+                    match item:
+                        case Value.String(v): prt_argv.push(v)
+                        case _: return Some(Err(BackendError.type_error("rt_process_run_timeout args must be [text]", None)))
+            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout args must be [text]", None)))
+        var prt_timeout: i64 = 0
+        match args[2]:
+            case Value.Int(v): prt_timeout = v
+            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout timeout_ms must be integer", None)))
+        val (prt_out, prt_err, prt_code) = _process_run_timeout_raw(prt_cmd, prt_argv, prt_timeout)
+        return Some(Ok(Value.Tuple([Value.String(prt_out), Value.String(prt_err), Value.Int(prt_code.to_i64())])))
     if name == "rt_package_host_evidence" and module_name == "lib.nogc_sync_mut.sffi.platform" and args.len() == 0:
         return Some(Ok(Value.String(package_host_evidence_raw())))
     if name == "rt_bytes_to_text" and (module_name == "lib.common.base_encoding.utilities" or module_name == "lib.common.text_bytes"):
