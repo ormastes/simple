@@ -32,3 +32,9 @@ CLI; seeds and stale deployed binaries are diagnostic, not closure evidence.
   Pin each new arm with a `gap_run` example that calls the extern from source,
   not only a direct `interpreter_run_abi` call.
   Bug: `doc/08_tracking/bug/p4_interpreter_rt_platform_name_silent_nil_2026-12-01.md`.
+
+## Web script text
+
+JS / DOM strings index UTF-16 code units; Simple `text` keeps its byte-offset and code-point rules.
+The boundary type is decided in `doc/05_design/ui/web/simple_web_shared_execution.md` appendix R.4 b.
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first; TODO ids 640 and up.

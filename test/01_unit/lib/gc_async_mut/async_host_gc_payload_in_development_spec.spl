@@ -1,0 +1,35 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/bug/gc_payload_cycles_never_reclaimed_2026-12-01.md
+# @req REQ-MC-006
+# Step 2 of doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md,
+# the part that cannot pass yet: reclaiming a dropped future's cyclic payload.
+# The worker hop passes now (async_host_gc_payload_spec.spl).
+use std.spec.*
+use std.gc_async_mut.async_host.promise.{HostPromise}
+
+extern fn rt_process_rss_kib() -> i64
+
+class PayloadNode:
+    label: text
+    weight: i64
+    next: PayloadNode?
+
+fn cyclic_pair() -> PayloadNode:
+    var first = PayloadNode(label: "first", weight: 3, next: None)
+    val second = PayloadNode(label: "second", weight: 4, next: Some(first))
+    first.next = Some(second)
+    first
+
+describe "GC payload through the async_host mirror (in development)":
+    it "reclaims dropped futures holding cyclic payloads (RSS plateaus)":
+        var round: i64 = 0
+        var warm_rss: i64 = 0
+        while round < 9000:
+            if round == 1000:
+                warm_rss = rt_process_rss_kib()
+            var pair = HostPromise<PayloadNode>.new()
+            var promise = pair[1]
+            promise.complete(PayloadNode(label: "p-" + round.to_text() + "x".repeat(1024), weight: round, next: Some(cyclic_pair())))
+            round = round + 1
+        expect(warm_rss > 0).to_be(true)
+        expect(rt_process_rss_kib() - warm_rss < 4096).to_be(true)

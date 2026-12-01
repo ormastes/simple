@@ -1179,12 +1179,18 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
     val pixels = engine2d_draw_ir_glass_material_pixels(glass_snapshot, config)
     # On a host-memory backend the snapshot is a fresh copy
     # (`_sw_snapshot_buffer`) that the glass filter only reads and never
-    # returns, so this call is its only holder. Other backends' `read_pixels`
-    # are not proven fresh here and keep theirs.
+    # returns, so this call is its only holder. CUDA's `read_pixels` is fresh
+    # too: a new download whose copy (never the array) refreshes the host
+    # mirror, or a `_sw_snapshot_buffer` of the mirror; and its `draw_image`
+    # copies the pixels to a host staging buffer or into the mirror. Without
+    # the release the JIT kept two frames per cuda GUI frame
+    # (cuda_gui_frame_memory_spec). Other backends' `read_pixels` are not
+    # proven fresh here and keep theirs.
     val glass_backend = eng.backend_name()
-    val glass_host_memory = (glass_backend == "cpu" or
-        glass_backend == "cpu_simd" or glass_backend == "software")
-    if glass_host_memory:
+    val glass_frames_sole = (glass_backend == "cpu" or
+        glass_backend == "cpu_simd" or glass_backend == "software" or
+        glass_backend == "cuda")
+    if glass_frames_sole:
         unsafe(capabilities: [ffi]):
             heap_release_sole_u32_array(glass_snapshot)
     val expected_glass_pixels = glass_w.to_i64() * glass_h.to_i64()
@@ -1194,8 +1200,8 @@ fn _engine2d_draw_ir_render_glass_material(engine: Engine2D, command: DrawIrComm
         return Engine2dDrawIrGlassOutcome(
             engine: eng, composited: false, execution: unavailable)
     eng.draw_image(glass_x, glass_y, glass_w, glass_h, pixels)
-    if glass_host_memory:
-        # `pixels` is the filter's fresh `output`; the host-memory
+    if glass_frames_sole:
+        # `pixels` is the filter's fresh `output`; these backends'
         # `draw_image` copies its rows into the surface and keeps nothing.
         unsafe(capabilities: [ffi]):
             heap_release_sole_u32_array(pixels)

@@ -214,12 +214,18 @@ every step is reverting that PR; none changes a public name.
 |---|---|---|
 | R1 | One priority direction: `async_core.Priority` (lower = urgent) vs `async/task.spl` i32 (higher = urgent) | every `with_priority` caller |
 | R2 | `Task` / `TaskState` defined twice in `async/` (`task.spl`, `runtime.spl`) | legacy `std.async` importers |
-| R3 | Two `Waker` types; two `EventLoop` types (rename the script one, e.g. `ScriptEventLoop`) | 8 src + 4 test files for the script loop |
+| R3 | Two `Waker` types; two `EventLoop` types (rename the script one, e.g. `ScriptEventLoop`) | 8 src + 4 test files for the script loop. **Done (R3 PR):** script loop renamed `ScriptEventLoop` (8 src + 1 tool + 4 specs + 1 fixture); the io callback `Waker` had no constructor call and was deleted with its 5 re-exports. A third `struct EventLoop` (window handle, `nogc_sync_mut/io/window_sffi.spl`) was not counted here and is left alone |
 | R4 | `actor/` vs `actors/` (two full copies) | 5 + 3 src files |
 | R5 | Drop the `Host` prefix behind `std.async` (`Future` = `HostFuture`), i.e. retire the legacy `async/` stack | 138 tier-less `std.async.` lines |
 | R6 | Collapse the stale `gc_async_mut` and `nogc_async_mut` JS `interpreter_async.spl` copies into mirrors of the `nogc_sync_mut` one | 34 + 22 src import lines |
 
 ## 6. Where the browser scripts and the JS engine sit
+
+> Cross-reference (2026-12-01): the browser-side ownership in this section is
+> also governed by `doc/05_design/ui/web/simple_web_shared_execution.md`
+> (section 2.2 "async plan", appendix R.4 e and lane L7). That appendix records
+> an open question on whether step 6 may start while the step 2 gate is not
+> passed; this plan is not changed by it.
 
 Current shape: `BrowserSession` owns a `JsRuntime` (from
 `std.nogc_sync_mut.js.engine`, via `gpu/browser_js_host.spl`) and a
@@ -300,3 +306,23 @@ The lane should not wait on the library steps for engine work:
 - **D3:** GC `message_transfer` returns `out_of_memory` instead of a fake success, then becomes a mirror.
 - **D4:** approved, all of R1–R6: priority direction, the duplicate `Task`/`TaskState`, two `Waker` and two `EventLoop` types, `actor/` vs `actors/`, retiring legacy `async/`, and collapsing the stale JS `interpreter_async` copies.
 - **D5, D6:** use the plan's defaults (documented lock exceptions; no GC channels or actors before a caller exists).
+
+## Step status
+
+| # | Status | PR / evidence |
+|---|---|---|
+| 0 | done — `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md` (re-read at `151b7911bc9`; adds the loader's `TIER_DIAGNOSTIC_ORDER_V1` list, which section 1 omitted) | #13330 |
+| 1 | done — 11 GC mirror shims (`gc_async_mut/async_core.spl`, `async_host/{__init__,future,promise,handle,runtime,combinators,joinset,unordered,waker}.spl`, `async/cancellation.spl`); twin specs `async_host_shared_scenarios_spec.spl` (13 no-GC / 14 GC incl. identity case, green on seed `f43f68c218e`, interpreter) and `async_host_shared_in_development_spec.spl` (2 scenarios red: missing implementations, bugs `async_host_task_result_never_reaches_handle_2026-12-01`, `async_host_joinset_add_task_drops_body_2026-12-01`). The scenarios found and this step fixed: combinators/unordered `poll()` without a `Context`, `Waker.wake` hitting a private `async_sffi` fn, `arr.remove(idx)` reassigned. Tier-less `std.async_core`, `std.async_host.future`, `std.async.cancellation` still bind to `nogc_async_mut` (`tier_ambiguity_warning_spec.spl`); no ambiguity warning on the seed | #13338 |
+| 2 | **gate NOT passed — steps 3, 5, 6, 7 held.** Green (seed `f43f68c218e`, interpreter): i64, a cyclic graph and a closure capturing a GC object survive `HostPromise` -> `HostFuture` -> `block_on` through the GC mirror; dropped futures with acyclic payloads are reclaimed (`async_host_gc_payload_spec.spl`). Not established, pinned in `async_host_gc_payload_in_development_spec.spl`: (1) no worker hop — `multi_threaded(2)` runs the task on the caller thread (bug `async_host_multi_threaded_runtime_spawns_no_workers_2026-12-01`); (2) dropped cyclic payloads leak ~2 KiB per cycle, with or without a promise, and no Simple-callable collector exists, so "across a forced collection" cannot be run (bug `gc_payload_cycles_never_reclaimed_2026-12-01`); (3) no compiled run — `--mode=native --native-backend=cranelift --library-mode=gc-async-mut` is refused by the shared test daemon ("does not support pinned native execution") and `--no-session-daemon` refuses compiled lanes. (4) untested whether the mirrors resolve under the GC profile at all: `library_mode_policy_v1("gc-async-mut")` sets `allowed_families: [gc_async_mut, common]`, and the no-GC files the mirrors re-export import `std.async_core`, `std.async_host.*` and `std.thread_sffi` tier-less, which that filter would exclude (bears on D1). Cost: GC path in-runner 441/762/1055/816 ms vs no-GC 910/937/1864/1624 ms (alternating order), max RSS ~330 MB both; mirror adds no measurable cost | #13341 |
+| 3, 5, 6, 7 | held by the step 2 gate | — |
+| 4 | done — 15 `nil` -> `None` in 6 `async_host` files (`handle` 1, `joinset` 4, `runtime` 5, `scheduler` 1 — `stolen != nil` on an `Option` became `.is_some()`, `task_identity` 1, `unordered` 3). Red first: new twin scenario "reports an empty or unfinished slot as None" failed with "method is_none not found on nil"; green after (no-GC 14/14, GC 15/15). No `== nil` reader of these slots in src/test/examples/tools/scripts; `check-nil-option-reader-mix.shs` PASS, 0 new | #13349 |
+
+### async_host repair (coordinator follow-up, 2026-12-01)
+
+| Item | Status | PR |
+|---|---|---|
+| Task value never reaches `HostTaskHandle` | fixed: `outcome: HostFuture<T>` result cell completed by the scheduled thunk; `join()` returns it, so `block_on(handle.join())` returns the value; `run_result_task` fails the cell with `JoinError(msg)` | #13358 |
+| `HostJoinSet.add_task` drops `f` | fixed: the set owns a single-threaded `HostRuntime`; `try_join_next` runs one scheduler step when nothing has finished | #13358 |
+| `multi_threaded` spawns no workers | fixed: each task body runs on an OS worker thread, at most `n` in flight; the owner-thread poll self-wakes until the worker is done, joins it, then publishes into the handle cell (single writer, join as the happens-before edge, no lock). Scheduler work-stealing queues remain unused | (this PR) |
+| `multi_threaded` cancel leaks the worker slot (review of #13366) | fixed: spawning registers a task cleanup that detaches the worker and frees the slot on cancel; a failed wake or missing context completes the poll synchronously; waiting polls back off to 1 ms sleeps | #13366 |
+| Step-2 gate re-attempt (worker hop) | hop established: a cyclic graph built on a worker thread reaches `block_on(handle.join())` intact (`async_host_gc_payload_spec.spl`). Gate items (2) cyclic reclaim and (3) compiled lane still not established, (4) GC-profile resolution untested, so steps 3, 5, 6, 7 stay held | (this PR) |
