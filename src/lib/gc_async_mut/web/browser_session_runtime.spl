@@ -1422,6 +1422,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, form_route)
         if path.len() == 0:
             return Ok(false)
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(
             path, form_reset(path[path.len() - 1])
         )
@@ -1901,6 +1902,7 @@ impl BrowserSession:
     ):
         if source.render_node_id < 0:
             return
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _set_node_image_render_key(
             self.current_dom, source.render_node_id,
             source.render_node_kind, source.resolved_url,
@@ -2135,6 +2137,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, route)
         if path.len() == 0:
             return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, next_target)
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
@@ -2188,6 +2191,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, route)
         if path.len() == 0:
             return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, target)
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "scroll", false, false)?
@@ -2646,7 +2650,11 @@ impl BrowserSession:
             for pnode in dispatch_path:
                 path_ids.push(pnode.node_id)
             var vm = self.simple_script_executor.dom_vm
-            vm.install_document(self.current_dom, false)
+            # Document-wide setup only when current_dom changed since the VM
+            # last saw it (design §2.1 "SS event setup").
+            if self.ss_vm_dom_revision != self.dom_revision:
+                vm.install_document(self.current_dom, false)
+                self.ss_vm_dom_revision = self.dom_revision
             vm.data_transfer_keys = self.drag_data_transfer_keys
             vm.data_transfer_vals = self.drag_data_transfer_vals
             vm.current_delta_x = if self.pending_wheel_delta_x != 0.0: self.pending_wheel_delta_x else: self.wheel_delta_x
@@ -2683,7 +2691,9 @@ impl BrowserSession:
                 vm.dom_dirty = false
                 vm.structural_dirty = false
                 self.simple_script_executor.dom_vm = vm
-                val _ = self._publish_runtime_body_candidate(next_vm_dom, vm_structural)
+                if self._publish_runtime_body_candidate(next_vm_dom, vm_structural).is_err():
+                    # The VM holds an unpublished DOM: force a re-install next turn.
+                    self.ss_vm_dom_revision = -1
             else:
                 self.simple_script_executor.dom_vm = vm
             self._sync_simple_script_scroll_tops()
@@ -3149,6 +3159,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, route)
         if path.len() == 0:
             return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, update.node)
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
@@ -3278,9 +3289,11 @@ impl BrowserSession:
             "set-attr:value=" + next_value
         else:
             "set-text:" + next_value
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = script_host_apply_action_to_route(
             self.current_dom, index, route, value_action, false, false
         )
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = script_host_apply_action_to_route(
             self.current_dom, index, route,
             "set-attr:data-input-dirty=true", false, false
@@ -3314,11 +3327,13 @@ impl BrowserSession:
             index = match self._live_dom_index_for_route(route):
                 Ok(value): value
                 Err(_): return Ok(change_dispatch)
+            self.dom_revision = self.dom_revision + 1
             self.current_dom = script_host_apply_action_to_route(
                 self.current_dom, index, route,
                 "remove-attr:data-input-dirty", false, false
             )
         index = self._live_dom_index_for_route(route)?
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = script_host_apply_action_to_route(
             self.current_dom, index, route,
             "remove-attr:data-focused", false, false
@@ -3357,10 +3372,12 @@ impl BrowserSession:
     me discard_dom_focus_for_navigation():
         if val Some(route) = self.focused_dom_route():
             if val Ok(index) = self._live_dom_index_for_route(route):
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = script_host_apply_action_to_route(
                     self.current_dom, index, route,
                     "remove-attr:data-focused", false, false
                 )
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = script_host_apply_action_to_route(
                     self.current_dom, index, route,
                     "remove-attr:data-input-dirty", false, false
@@ -3526,6 +3543,7 @@ impl BrowserSession:
         ))
         match dom_identity_index_build(closed_dom, closed_generation):
             Ok(index):
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = closed_dom
                 self.dom_generation = closed_generation
                 self.dom_identity_index = Some(index)
@@ -3534,6 +3552,7 @@ impl BrowserSession:
         self.simple_script_executor = SimpleScriptExecutor.new(
             ScriptEventLoop.new(), ConsoleBuffer.new()
         )
+        self.ss_vm_dom_revision = -1
         self.pending_space_activation_route = nil
         self.text_selection_route = nil
         self.text_selection_anchor_byte = 0
