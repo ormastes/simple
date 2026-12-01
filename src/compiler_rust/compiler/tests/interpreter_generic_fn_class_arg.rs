@@ -43,6 +43,27 @@ pub fn g<T>(v: T) -> i64:\n    400\n\npub fn g(v) -> i64:\n    300\n";
 // same-named fn that is NOT imported.
 const LA: &str = "pub fn f(a: i64) -> i64:\n    1\n\npub fn f(x) -> i64:\n    2\n";
 const LB: &str = "pub fn f(s: text) -> i64:\n    3\n\npub fn other() -> i64:\n    0\n";
+// A generic class with mangled-callable static methods, in an IMPORTED module.
+const BLIB: &str = concat!(
+    "pub class Thing:
+    n: i64
+
+pub class Box<T>:
+    v: T
+
+",
+    "    static fn make(v: T) -> i64:
+        1
+
+",
+    "    static fn make(t: Thing) -> i64:
+        2
+
+",
+    "    static fn one(v: T) -> i64:
+        7
+",
+);
 
 // Same-named class in two modules, concrete overloads only (no type parameter).
 const QB: &str = "pub class Thing:\n    n: i64\n\npub fn show(n: i64) -> i64:\n    22\n\npub fn show(t: Thing) -> i64:\n    11\n";
@@ -62,6 +83,7 @@ fn run_program(main: &str) -> Result<i32, String> {
     fs::write(pkg.join("glib2.spl"), GLIB2).unwrap();
     fs::write(pkg.join("la.spl"), LA).unwrap();
     fs::write(pkg.join("lb.spl"), LB).unwrap();
+    fs::write(pkg.join("blib.spl"), BLIB).unwrap();
     let main_path = pkg.join("main.spl");
     fs::write(&main_path, main).unwrap();
     interpreter::clear_module_cache();
@@ -269,4 +291,95 @@ fn generic_overload_set_mut_param_writes_back_to_the_caller() {
         "use gen_lib.{{Other, bump}}\n\n{BOX}fn main() -> i64:\n    var b = Box(n: 3)\n    val r = bump(b)\n    b.n * 10 + r\n"
     );
     assert_eq!(run_program(&main), Ok(131));
+}
+
+// A generic class whose static methods are called by their mangled
+// `Class__m` names. The mangled registration is a clone of the method, so
+// its own `generic_params` lack the class's `T`; the call site resolves the
+// class and puts its parameters in scope for the candidates it declares.
+const GBOX: &str = concat!(
+    "class Other:\n    k: i64\n\nclass Thing:\n    n: i64\n\nclass Gadget:\n    g: i64\n\n",
+    "class Box<T>:\n    v: T\n\n",
+    "    static fn make(v: T) -> i64:\n        1\n\n",
+    "    static fn make(t: Thing) -> i64:\n        2\n\n",
+    "    static fn only(t: Thing) -> i64:\n        3\n\n",
+    "    static fn only(o: Other) -> i64:\n        4\n\n",
+    "    static fn sz(xs: [T]) -> i64:\n        100\n\n",
+    "    static fn sz(o: Other) -> i64:\n        200\n\n",
+    "    static fn opt(v: Option<T>) -> i64:\n        5\n\n",
+    "    static fn opt(o: Other) -> i64:\n        6\n\n",
+    "    static fn one(v: T) -> i64:\n        7\n\n",
+);
+
+#[test]
+fn mangled_static_method_sees_the_class_type_parameter() {
+    // Before the fix: "ambiguous call to `Box__make`: argument of class
+    // `Other` selects none of the overloads" (`T` compared as a class name).
+    let main = format!(
+        "{GBOX}fn main() -> i64:\n    Box__make(Other(k: 1)) * 100 + Box__make(Thing(n: 1)) * 10 + Box__make(5)\n"
+    );
+    assert_eq!(run_program(&main), Ok(121));
+}
+
+#[test]
+fn mangled_static_method_class_param_keeps_the_outer_shape() {
+    // `[T]` still needs an array and `Option<T>` an Option; the concrete
+    // `Other` overload wins for an `Other`.
+    let main = format!(
+        "{GBOX}fn main() -> i64:\n    Box__sz([1, 2]) * 100 + Box__sz(Other(k: 1)) + Box__opt(Some(1)) * 10000 + Box__opt(Other(k: 1)) * 1000\n"
+    );
+    assert_eq!(run_program(&main), Ok(10_000 + 200 + 50_000 + 6_000));
+}
+
+#[test]
+fn mangled_static_method_single_definition_takes_a_class_instance() {
+    let main = format!("{GBOX}fn main() -> i64:\n    Box__one(Other(k: 1))\n");
+    assert_eq!(run_program(&main), Ok(7));
+}
+
+#[test]
+fn mangled_static_method_concrete_overloads_still_reject_a_wrong_class() {
+    // No candidate mentions `T`: a class neither concrete overload accepts is
+    // still a type error.
+    let main = format!("{GBOX}fn main() -> i64:\n    Box__only(Gadget(g: 1))\n");
+    let result = run_program(&main);
+    assert!(
+        matches!(&result, Err(e) if e.contains("selects none of the overloads")),
+        "a class no overload declares must still be rejected: {result:?}"
+    );
+}
+
+#[test]
+fn mangled_static_untyped_beats_class_generic_in_both_declaration_orders() {
+    // `pick(v)` and `pick(v: T)` both score 0; the class-level `T` counts as
+    // a type parameter for the tie, so the untyped one wins in either order.
+    for (first, second) in [("v", "v: T"), ("v: T", "v")] {
+        let (a, b) = if first == "v" { (3, 4) } else { (4, 3) };
+        let main = format!(
+            "class Box<T>:\n    v: T\n\n    static fn pick({first}) -> i64:\n        {a}\n\n    static fn pick({second}) -> i64:\n        {b}\n\nfn main() -> i64:\n    Box__pick(5)\n"
+        );
+        assert_eq!(run_program(&main), Ok(3), "order: pick({first}) first");
+    }
+}
+
+#[test]
+fn mangled_static_method_of_a_generic_struct_sees_the_struct_type_parameter() {
+    let main = "class Other:\n    k: i64\n\nclass Thing:\n    n: i64\n\n\
+struct Pair<T>:\n    a: T\n\n    static fn of(v: T) -> i64:\n        1\n\n    static fn of(t: Thing) -> i64:\n        2\n\n\
+fn main() -> i64:\n    Pair__of(Other(k: 1)) * 10 + Pair__of(Thing(n: 1))\n";
+    assert_eq!(run_program(main), Ok(12));
+}
+
+#[test]
+fn mangled_static_method_of_an_imported_generic_class_sees_its_type_parameter() {
+    let main = "use blib.{Box, Thing}\n\nclass Other:\n    k: i64\n\nfn main() -> i64:\n    Box__make(Other(k: 1)) * 1000 + Box__make(Thing(n: 1)) * 100 + Box__make(5) * 10 + Box__one(Other(k: 1))\n";
+    assert_eq!(run_program(main), Ok(1217));
+}
+
+#[test]
+fn mangled_static_method_from_an_impl_block_sees_the_type_parameter() {
+    let main = "class Other:\n    k: i64\n\nclass Thing:\n    n: i64\n\nclass Box<T>:\n    v: T\n\n\
+impl Box<T>:\n    static fn make(v: T) -> i64:\n        1\n\n    static fn make(t: Thing) -> i64:\n        2\n\n\
+fn main() -> i64:\n    Box__make(Other(k: 1)) * 10 + Box__make(Thing(n: 1))\n";
+    assert_eq!(run_program(main), Ok(12));
 }

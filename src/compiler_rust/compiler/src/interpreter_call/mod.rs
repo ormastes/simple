@@ -207,8 +207,81 @@ fn value_matches_type(value: &Value, ty: &Type) -> bool {
     }
 }
 
+/// The type parameters in scope for one candidate's parameter types: its own
+/// (`fn f<T>`) plus, for a static method reached by its mangled `Class__m`
+/// name, the owning class's (`class Box<T>: static fn make(v: T)`). The
+/// mangled registration is a clone of the method, so `own` alone lacks the
+/// class's parameters and `T` would be compared as a class name.
+#[derive(Clone, Copy)]
+struct ScopeParams<'a> {
+    own: &'a [String],
+    class: &'a [String],
+}
+
+impl<'a> ScopeParams<'a> {
+    fn of(func: &'a FunctionDef, owner: Option<&'a ClassDef>) -> Self {
+        Self {
+            own: &func.generic_params,
+            class: owner.map_or(&[][..], |class| static_method_class_params(func, class)),
+        }
+    }
+
+    fn names(self, name: &str) -> bool {
+        self.own.iter().chain(self.class).any(|p| p == name)
+    }
+
+    fn mentioned_in(self, ty: &Type) -> bool {
+        type_mentions_param(ty, self.own) || type_mentions_param(ty, self.class)
+    }
+
+    /// Type parameters the candidate is generic over, for the tie rule: its
+    /// own, plus the class's when a parameter type spells one of them.
+    fn generic_count(self, func: &FunctionDef) -> usize {
+        let class_used = func
+            .params
+            .iter()
+            .any(|p| p.ty.as_ref().is_some_and(|ty| type_mentions_param(ty, self.class)));
+        self.own.len() + if class_used { self.class.len() } else { 0 }
+    }
+}
+
+/// `class`'s type parameters when `func` is one of `class`'s own static
+/// methods (same name and declaration span), else none. Per candidate: the
+/// overload set of a mangled name is keyed process-wide, so another module's
+/// non-generic `Box` contributes its own `Box__make` to the same set.
+fn static_method_class_params<'a>(func: &FunctionDef, class: &'a ClassDef) -> &'a [String] {
+    let declared_here = class
+        .methods
+        .iter()
+        .any(|m| m.name == func.name && m.span == func.span);
+    if declared_here {
+        &class.generic_params
+    } else {
+        &[]
+    }
+}
+
+/// The generic class whose static method a mangled `Class__m` call name
+/// denotes, resolved through the call site's `classes` table (the same table
+/// the registration wrote). `None` for a plain name, a non-generic class, or
+/// a prefix that names no class declaring a static `m`. Every `__` position
+/// is tried, since an owner-mangled class name itself contains `__`.
+fn mangled_static_owner_class<'a>(name: &str, classes: &'a HashMap<String, Arc<ClassDef>>) -> Option<&'a ClassDef> {
+    name.match_indices("__").find_map(|(at, _)| {
+        let (prefix, method) = (&name[..at], &name[at + 2..]);
+        if prefix.is_empty() || method.is_empty() {
+            return None;
+        }
+        let class = classes.get(prefix)?;
+        let has_static = class.methods.iter().any(|m| {
+            m.name == method && (m.is_static || !m.params.iter().any(|p| p.name == METHOD_SELF))
+        });
+        (!class.generic_params.is_empty() && has_static).then_some(&**class)
+    })
+}
+
 /// Score of `value` against a parameter type `ty` that mentions one of the
-/// candidate's own type parameters `params`, or `None` when the value's
+/// type parameters in scope for the candidate (`params`), or `None` when the value's
 /// outer shape rejects it. The parameter itself matches anything; the shape
 /// around it is checked exactly as `value_matches_type` checks a concrete
 /// type, with the same per-shape scores as `overload_score_in_scope`:
@@ -216,13 +289,13 @@ fn value_matches_type(value: &Value, ty: &Type) -> bool {
 ///  - `[E]`: an array-like value (first element checked against `E`), 4;
 ///  - `Name<..>` (`Option<T>`, `Dict<K, V>`, ...): the outer name, 2;
 ///  - anything else (`T?`, tuples, fn types): accepted, 1, as before.
-fn generic_position_score(value: &Value, ty: &Type, params: &[String]) -> Option<usize> {
+fn generic_position_score(value: &Value, ty: &Type, params: ScopeParams<'_>) -> Option<usize> {
     match ty {
-        Type::Simple(name) | Type::Generic { name, .. } if params.iter().any(|p| p == name) => Some(0),
+        Type::Simple(name) | Type::Generic { name, .. } if params.names(name) => Some(0),
         Type::Generic { name, .. } => value_type_matches_name(value, name).then_some(2),
         Type::Array { element, .. } => {
             let element_ok = |item: &Value| {
-                if type_mentions_param(element, params) {
+                if params.mentioned_in(element) {
                     generic_position_score(item, element, params).is_some()
                 } else {
                     value_matches_type(item, element)
@@ -243,12 +316,14 @@ fn generic_position_score(value: &Value, ty: &Type, params: &[String]) -> Option
 
 /// Exact score tie between two candidates: the one with fewer type
 /// parameters is the more specific and wins (`g(v)` over `g<T>(v: T)`), so
-/// the choice never depends on declaration order.
-fn fewer_type_params(new: &FunctionDef, best: &FunctionDef) -> bool {
-    new.generic_params.len() < best.generic_params.len()
+/// the choice never depends on declaration order. A class-level parameter
+/// counts for a static method whose parameter types spell it
+/// (`static fn make(v)` over `static fn make(v: T)` in `class Box<T>`).
+fn fewer_type_params(new: &FunctionDef, best: &FunctionDef, class: Option<&ClassDef>) -> bool {
+    ScopeParams::of(new, class).generic_count(new) < ScopeParams::of(best, class).generic_count(best)
 }
 
-fn overload_score(func: &FunctionDef, values: &[Value]) -> Option<usize> {
+fn overload_score(func: &FunctionDef, class: Option<&ClassDef>, values: &[Value]) -> Option<usize> {
     // A parameter type is spelled in the CANDIDATE's module: score an
     // owner-exact class instance (`__spl_flat_...`) through that scope.
     let owner_exact = crate::interpreter::renamed_classes_present()
@@ -259,12 +334,12 @@ fn overload_score(func: &FunctionDef, values: &[Value]) -> Option<usize> {
     });
     if owner_exact {
         let owner = self::core::function_exec::function_module_owner(func);
-        return crate::interpreter::with_exec_owner(owner, || overload_score_in_scope(func, values));
+        return crate::interpreter::with_exec_owner(owner, || overload_score_in_scope(func, class, values));
     }
-    overload_score_in_scope(func, values)
+    overload_score_in_scope(func, class, values)
 }
 
-fn overload_score_in_scope(func: &FunctionDef, values: &[Value]) -> Option<usize> {
+fn overload_score_in_scope(func: &FunctionDef, class: Option<&ClassDef>, values: &[Value]) -> Option<usize> {
     // Defaulted parameters are optional at the call site: `fn f(a, b = 1)`
     // called with one value must still score, otherwise any overloaded fn
     // whose signature carries a default becomes uncallable with the defaults
@@ -275,6 +350,7 @@ fn overload_score_in_scope(func: &FunctionDef, values: &[Value]) -> Option<usize
     }
 
     let debug_overloads = debug_overload_select();
+    let scope = ScopeParams::of(func, class);
     let mut score = 0usize;
     for (param, value) in func.params.iter().zip(values.iter()) {
         if debug_overloads {
@@ -288,15 +364,16 @@ fn overload_score_in_scope(func: &FunctionDef, values: &[Value]) -> Option<usize
             );
         }
         if let Some(ty) = &param.ty {
-            // A position spelled with one of the candidate's own type
-            // parameters keeps its outer shape check (`[T]` still needs an
+            // A position spelled with one of the candidate's type parameters
+            // (its own, or for a mangled `Class__m` static method its
+            // class's) keeps its outer shape check (`[T]` still needs an
             // array, `Dict<K, V>` a Dict); only the parameter itself is not
             // compared as a class name. A bare `T` accepts any value and
             // ranks like an untyped one (score 0), so a concrete overload
             // that matches still wins and the generic one is chosen
             // otherwise. Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30.
-            if type_mentions_param(ty, &func.generic_params) {
-                match generic_position_score(value, ty, &func.generic_params) {
+            if scope.mentioned_in(ty) {
+                match generic_position_score(value, ty, scope) {
                     Some(s) => {
                         score += s;
                         continue;
@@ -716,7 +793,7 @@ fn import_bound_candidate(
             function_module_owner(&target)
         );
     }
-    Ok(best_declared(&target, import_pool, &|f| overload_score(f, values)).map(|(_, f)| f))
+    Ok(best_declared(&target, import_pool, &|f| overload_score(f, None, values)).map(|(_, f)| f))
 }
 
 /// The best-scoring definition among `first` and every other definition in
@@ -754,7 +831,7 @@ fn best_declared(
         if let Some(s) = score(candidate) {
             let better = match &best {
                 None => true,
-                Some((b, current)) => s > *b || (s == *b && fewer_type_params(candidate, current)),
+                Some((b, current)) => s > *b || (s == *b && fewer_type_params(candidate, current, None)),
             };
             if better {
                 best = Some((s, candidate));
@@ -794,7 +871,7 @@ fn own_vs_import_bound(
             let required = f.params.iter().filter(|p| p.default.is_none()).count();
             (values.len() >= required && values.len() <= f.params.len()).then_some(0)
         } else {
-            overload_score(f, values)
+            overload_score(f, None, values)
         }
     };
     let Some((import_score, import)) = best_declared(import, import_pool, &score) else {
@@ -975,7 +1052,11 @@ fn type_mentions_param(ty: &Type, params: &[String]) -> bool {
 /// identity can never match across tiers (byte-identical per-tier
 /// re-declarations of one struct).
 /// Bug: interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
-fn provable_class_rejection(candidates: &[Arc<FunctionDef>], values: &[Value]) -> Option<String> {
+fn provable_class_rejection(
+    candidates: &[Arc<FunctionDef>],
+    values: &[Value],
+    class: Option<&ClassDef>,
+) -> Option<String> {
     let owner_exact = crate::interpreter::renamed_classes_present()
         && values.iter().any(|value| {
             value
@@ -1007,13 +1088,14 @@ fn provable_class_rejection(candidates: &[Arc<FunctionDef>], values: &[Value]) -
                 accepted = true;
                 break;
             };
-            // A parameter whose type mentions one of the candidate's own type
-            // parameters (`fn f<T>(value: T)`, `Option<T>`, `[T]`, ...) cannot
+            // A parameter whose type mentions one of the candidate's type
+            // parameters (`fn f<T>(value: T)`, `Option<T>`, `[T]`, ..., or a
+            // class-level `T` of a mangled `Class__m` static method) cannot
             // prove a mismatch, exactly like an untyped one;
             // `value_matches_type` compares `T` (or `Option`) as a class name
             // and would turn every class argument into a rejection.
             // Regression of interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
-            if type_mentions_param(ty, &func.generic_params) {
+            if ScopeParams::of(func, class).mentioned_in(ty) {
                 accepted = true;
                 break;
             }
@@ -1070,10 +1152,14 @@ fn no_matching_overload_error(name: &str, rejected_class: &str) -> CompileError 
     )
 }
 
-fn select_overload(candidates: &[Arc<FunctionDef>], values: &[Value]) -> Option<Arc<FunctionDef>> {
+fn select_overload(
+    candidates: &[Arc<FunctionDef>],
+    values: &[Value],
+    class: Option<&ClassDef>,
+) -> Option<Arc<FunctionDef>> {
     let mut best: Option<(usize, Arc<FunctionDef>)> = None;
     for func in candidates {
-        if let Some(score) = overload_score(func, values) {
+        if let Some(score) = overload_score(func, class, values) {
             match &best {
                 // Exact tie: keep the existing first-registered candidate
                 // UNLESS the new one is the candidate defined in the calling
@@ -1090,7 +1176,7 @@ fn select_overload(candidates: &[Arc<FunctionDef>], values: &[Value]) -> Option<
                 // generic/untyped tie does not depend on declaration order.
                 Some((best_score, best_func)) if *best_score == score => {
                     let (best_cur, new_cur) = (is_current_module_candidate(best_func), is_current_module_candidate(func));
-                    if (!best_cur && new_cur) || (best_cur == new_cur && fewer_type_params(func, best_func)) {
+                    if (!best_cur && new_cur) || (best_cur == new_cur && fewer_type_params(func, best_func, class)) {
                         best = Some((score, Arc::clone(func)));
                     }
                 }
@@ -1150,7 +1236,7 @@ where
     match named.len() {
         0 => None,
         1 => named.into_iter().next(),
-        _ => select_overload(&named, values),
+        _ => select_overload(&named, values, None),
     }
 }
 
@@ -1596,9 +1682,12 @@ fn evaluate_identifier_user_call(
             // no scoring) run some overload. Owner decision 2026-11-09 (no
             // last-definition fallback); interpreter lane of
             // interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
-            let rejected_class = provable_class_rejection(&overloads, &evaluated_args);
-            let selected = select_overload(&own, &evaluated_args)
-                .or_else(|| select_overload(&overloads, &evaluated_args))
+            // A mangled `Class__m` static-method call scores the candidates the
+            // class declares with the class's type parameters in scope.
+            let static_owner = mangled_static_owner_class(name, classes);
+            let rejected_class = provable_class_rejection(&overloads, &evaluated_args, static_owner);
+            let selected = select_overload(&own, &evaluated_args, static_owner)
+                .or_else(|| select_overload(&overloads, &evaluated_args, static_owner))
                 .or_else(|| {
                     if rejected_class.is_some() {
                         return None;
