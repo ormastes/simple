@@ -19,6 +19,10 @@ Its exact snapshot is pinned through [release-line PR #13196](https://github.com
 Native qualification for the later POSIX update, signed offline search, plain
 manual generator, and archived Windows promotion preflight is tracked through
 [release-line PR #13200](https://github.com/ormastes/simple/pull/13200).
+The Windows native search build at `e782a10822a` passed the signed metadata-only
+fixture, including the moderation decision and refusal of an incomplete shard
+set. Its executable SHA-256 was
+`c503a2c2334481e1b061972c7830c8b4ea84891b08b89a5d761689099a567b1f`.
 The first plain native generator linked, then the package manual reached a
 checked array access with index `-1` in the renderer. Docgen now calculates
 explicit nonnegative indexes and slice bounds. Generation requires a new run
