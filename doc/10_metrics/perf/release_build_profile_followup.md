@@ -2,7 +2,7 @@
 
 The full-matrix Hello profile measures subprocess elapsed time with a monotonic clock. It records peak child RSS in KiB and requires the Simple output to execute successfully and print the expected message. Phase rows contain the first and last trace markers relative to their producer's clock. They cannot account for whole-build wall time until the traces share an invocation clock and actual span boundaries.
 
-The measurement change passed WSL shell syntax and focused runner checks for child exit status, launch errors, LF and CRLF, split output, and trace markers. Windows Git Bash parsed the script and ran its help route. Its Hello profile reports unavailable. The runner reports the same limitation when Python is absent. The existing SPipe peer budgets and admission classes are unchanged.
+The measurement change passed WSL shell syntax and focused runner checks for child exit status, launch errors, LF and CRLF, split output, and trace markers. Windows Git Bash parsed the script and ran its help route. The Windows Hello profile was unavailable at that point. The runner reports the same limitation when Python is absent. The existing SPipe peer budgets and admission classes are unchanged.
 
 ## Diagnostic pilot
 
@@ -42,7 +42,7 @@ The Simple repeat missed the final-artifact reuse observed in the published base
 |---|---|
 | Linux x86-64 | Run the matrix with a current admitted compiler, collect the process census, and pass the SPipe compile-pipeline peer specification. Explain the repeat miss before using the pilot for comparison. |
 | Linux AArch64 | Run the same compiler, receipt, and executable checks on a native AArch64 host. Record its own runtime, linker, and cache identities. |
-| Windows x86-64 and AArch64 | Exercise the native compiler with Git Bash and a Windows-native process timer and census. Verify the executable oracle, unchanged warm input, and junction retarget invalidation. The current Hello profile reports unavailable. |
+| Windows x86-64 and AArch64 | Exercise the native compiler with Git Bash and a Windows-native process timer and census. Verify the executable oracle, unchanged warm input, and junction retarget invalidation. The x86-64 timer now has native host coverage. The AArch64 compiler profile remains unavailable. |
 | macOS x86-64 and AArch64 | Exercise the runner on each native target, confirm the RSS units, and collect a native process census when strace is absent. Check executable and cache publication. |
 | FreeBSD | Run the existing FreeBSD QEMU bootstrap smoke check, then run the matrix and the SPipe peer spec with a qualified guest compiler and a supported process census. |
 
@@ -86,3 +86,13 @@ independently confirm runtime dependency reuse, or isolate compiler work from se
 A separate correctness check reused the first opt-out target's cache and output path. Editing the tracked message without changing the file's length or modification timestamp forced a rebuild and link. The new executable printed the edited message and exited zero.
 
 Before changing routing defaults, qualify the policy using an admitted release producer, a tracked one-module closure, and a multi-module closure. Preserve explicit worker settings and leave incomplete closure evidence on the existing route. Run the bootstrap pure native build routing, capsule shard wiring, source authority roots, and native warm receipt SPipe specs on the selected compiler. Repeat the phase/action comparison separately on each supported host.
+
+## Native Windows Hello timing
+
+The full-matrix runner now profiles native Windows x86-64 Hello builds with the same compiler target and toolchain settings as its compile rows. The process timer preserves the compiler's exit code and merged output, records monotonic wall time, and collects peak working set from the actual Windows child. It reports RSS as unavailable if Windows cannot supply the counter. The runner checks the Simple and C executables before marking their profile rows complete.
+
+The shared timer checks passed on native Windows x86-64 and WSL Linux. They start a real child and check process status, ordered stdout and stderr, arguments and paths containing spaces, peak RSS, and launch failure. Run them on other hosts with this command.
+
+    python3 scripts/check/tests/test_profile_build_process.py
+
+A native Windows clang compile also passed through the matrix timer. The emitted executable printed the expected message and exited zero. This was a timer smoke test. The local Windows Simple compiler reached SCV admission and returned compile-event-root-create-failed in the WSL-backed smoke checkout. Native Windows Simple build performance still needs a qualified compiler and a supported checkout. The Windows process census and native AArch64 compiler profile remain open.
