@@ -1,6 +1,6 @@
 # MSYS child-spawn starvation aborts the Windows bootstrap before Stage 2
 
-- Status: open (tagged workaround landed; root cause not fixed)
+- Status: verification-pending (tagged workaround landed; root cause not fixed)
 - Found: 2026-11-30 / 2026-12-01 (lane rbnative-1, release/1.0.0 `75a58639853`)
 - Severity: blocks every Windows `--full-bootstrap` run on a loaded host
 - Repro: run `sh scripts/bootstrap/bootstrap-from-scratch.sh --full-bootstrap --stop-after-stage2 --jobs=20`
@@ -44,3 +44,10 @@ Remove the workaround when spawn starvation is fixed at its source. That means
 either bootstrap preflight refusing to start below a free-commit/process
 threshold, or the host concurrency budget holding enough headroom for MSYS
 children. Then delete the retry loop and its check, and close this bug.
+
+## Review notes (Fable, 2026-12-01)
+- "Fails closed" is at function level only: `export X="$(to_win_path ...)"` callers
+  (materialize-symlinks-windows.shs ~:1389-1392) discard the exit status, so after an
+  exhausted retry the empty string still reaches PowerShell, and the ProbeTarget
+  rejection is what aborts. That behaviour predates this workaround and is out of scope.
+- `MATERIALIZER_SPAWN_RETRY_SLEEP` exists only for the fixture; remove it with the workaround.
