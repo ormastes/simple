@@ -23,3 +23,4 @@ mod int_literal_float_slot_tests;
 mod bdd_matcher_boxing;
 mod bdd_fail_twin;
 mod bdd_skip_count;
+mod string_interp_drop_tests;
