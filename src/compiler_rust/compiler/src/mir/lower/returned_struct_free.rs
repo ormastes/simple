@@ -149,7 +149,7 @@ fn def_returns_fresh(def: &HirFunction, ret: TypeId, param_copied: &dyn Fn(&HirF
 
 /// The first `Let` of `idx`, searching nested lists and block expressions
 /// (not deferred bodies such as lambdas).
-fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
+pub(super) fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
     let mut found = None;
     visit_lists(stmts, &mut |list| {
         if found.is_none() {

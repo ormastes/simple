@@ -188,6 +188,15 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn lower_expr(&mut self, expr: &HirExpr) -> MirLowerResult<VReg> {
+        if self.fresh_obj_pending.is_empty() || !self.fresh_obj_pending.contains(&(expr as *const HirExpr as usize)) {
+            return self.lower_expr_kind(expr);
+        }
+        let reg = self.lower_expr_kind(expr)?;
+        self.confirm_fresh_object_source(expr, reg)?;
+        Ok(reg)
+    }
+
+    fn lower_expr_kind(&mut self, expr: &HirExpr) -> MirLowerResult<VReg> {
         let expr_ty = expr.ty;
 
         match &expr.kind {
@@ -216,7 +225,13 @@ impl<'a> MirLowerer<'a> {
             } => {
                 // Todo 611: a receiver the object release proof lent to `T.method`
                 // must reach exactly that static call (`check_object_lend`).
-                let lent = self.lent_object_local(receiver).map(|_| [(0usize, receiver.ty)]);
+                // Arguments lent to `self`-relative position `pos + 1` too.
+                let lent: Vec<(usize, TypeId)> = std::iter::once(&**receiver)
+                    .chain(args.iter())
+                    .enumerate()
+                    .filter_map(|(pos, e)| self.lent_object_local(e).map(|_| (pos, e.ty)))
+                    .collect();
+                let lent = (!lent.is_empty()).then_some(lent);
                 if lent.is_some() {
                     self.last_plain_method = None;
                 }

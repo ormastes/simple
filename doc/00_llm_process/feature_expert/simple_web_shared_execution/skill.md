@@ -86,3 +86,21 @@ PRs numbered from 527 independently: renumber into the range before landing.
   IR entry (TODO 584, design R.4 a).
 - "Tier 2", `safe_deopt` and a selected backend are policy values today, not a
   running optimizing compiler (`tiered_jit_manager.spl:194`).
+
+## Shared execution contracts (lane L10, TODO 660-666)
+
+- `src/lib/common/exec_contract/` holds the pure contracts: `abi.spl`
+  (`AbiValueKind`, `AbiDescriptor`), `host_operation.spl`, `function_unit.spl`
+  (`FunctionUnit`, `function_unit_admission`, `function_unit_eligibility`,
+  `CompileBudget`), `profile_key.spl` (`ProfileKey`, `ProfileTable`). It imports
+  no compiler and no browser module; keep it that way and at 10 files or fewer.
+- Checks return `""` or a stable reason text (`unit-ir-not-validated`,
+  `unit-import-unbound`, `host-authority-missing`, ...). Specs compare those
+  texts, so treat them as contract.
+- Eligibility is computed and capped at baseline: naming
+  `RecoveryCapability.FrameState` does not raise it while no optimizing compiler
+  runs.
+- `AbiValueKind` codes 1..5 are also the JIR v1 type codes; do not renumber.
+- Spec: `test/01_unit/lib/common/exec_contract/exec_contract_spec.spl`.
+- Not there yet (TODO 660): benefit estimate, `CodeVersion` states, failure
+  suppression, the `host_abi_id` digest.
