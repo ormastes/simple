@@ -95,6 +95,10 @@ fixed 0.23-0.36 s / 73.5 MB; the concrete `fn relay(x: Memo) -> Memo: x`
 measures 0.27-0.36 s / 73.4 MB on BOTH seeds. The 72 MB is the pre-existing
 unfreed escaping site-J copy (returned, so #13383 does not free it), now
 reached by the generic path too; it is not a new leak class.
+(Lane T, 2026-12-01: the CONCRETE `relay` result is now freed by its caller when
+the caller drops it or only reads fields of it -- 73 MB -> 1.5 MB; see
+`native_struct_arg_per_call_leak_2026-12-01.md`. Generic callees are not
+admitted by that proof, so this generic cost is unchanged.)
 Seed test: `compiler/tests/generic_struct_arg_value_semantics_jit.rs` (the
 same program run through the base seed in JIT mode stops at case 1; the
 interpreter returns 0 on both).
