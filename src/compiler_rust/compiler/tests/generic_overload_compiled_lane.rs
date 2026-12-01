@@ -31,7 +31,7 @@ fn lower_hir(files: &[(&str, &str)], main: &str) -> hir::HirModule {
     simple_compiler::interpreter::clear_interpreter_state();
     let module = simple_compiler::pipeline::module_loader::load_module_with_imports(&main_path, &mut HashSet::new())
         .expect("flatten");
-    hir::lower(&module).expect("hir")
+    hir::lower_with_context_lenient(&module, &main_path).expect("hir")
 }
 
 const KLIB: &str = "pub class Other:\n    k: i64\n\npub fn kind<T>(value: T) -> i64:\n    1\n\npub fn kind(o: Other) -> i64:\n    2\n";
@@ -93,4 +93,56 @@ fn array_argument_compiles_like_the_interpreter_or_demotes() {
         Ok(mir_module) => assert_eq!(run_main(&mir_module), 100),
         Err(error) => assert!(error.contains("select none of them"), "{error}"),
     }
+}
+
+#[test]
+fn any_typed_argument_to_a_mixed_set_matches_the_interpreter_or_demotes() {
+    // `relay(v)` forwards an untyped (Any) argument to `kind`. The interpreter
+    // dispatches on the runtime value and runs `kind(o: Other)` (2) for an
+    // `Other`; MIR must not pick the generic body statically. It must agree
+    // (2) or report the call so the module demotes.
+    match lower(
+        &[("klib.spl", KLIB)],
+        "use klib.{Other, kind}\n\nfn relay(v) -> i64:\n    kind(v)\n\nfn main() -> i64:\n    relay(Other(k: 1))\n",
+    ) {
+        Ok(mir_module) => assert_eq!(run_main(&mir_module), 2),
+        Err(error) => assert!(error.contains("select none of them"), "{error}"),
+    }
+}
+
+#[test]
+fn statically_typed_class_argument_still_compiles_directly() {
+    // A parameter annotated `Other` gives the argument a concrete static type:
+    // the concrete candidate is selected at compile time (no demotion).
+    let mir_module = lower(
+        &[("klib.spl", KLIB)],
+        "use klib.{Other, kind}\n\nfn relay(v: Other) -> i64:\n    kind(v)\n\nfn main() -> i64:\n    relay(Other(k: 1))\n",
+    )
+    .expect("a statically typed Other selects the concrete candidate");
+    assert_eq!(run_main(&mir_module), 2);
+}
+
+#[test]
+fn any_argument_with_a_scalar_rival_that_cannot_accept_still_compiles_directly() {
+    // `f(x, n: i64)` beside `f(x, s: text)`, called `f(v, 3)` with `v`
+    // untyped: the `text` overload can never accept the `3`, so the exact
+    // match on the Any slot is unambiguous and must not demote.
+    let flib = "pub fn f(x, n: i64) -> i64:\n    1\n\npub fn f(x, s: text) -> i64:\n    2\n";
+    let mir_module = lower(
+        &[("flib.spl", flib)],
+        "use flib.{f}\n\nfn relay(v) -> i64:\n    f(v, 3)\n\nfn main() -> i64:\n    relay(5)\n",
+    )
+    .expect("the text rival provably rejects the i64 argument");
+    assert_eq!(run_main(&mir_module), 1);
+}
+
+#[test]
+fn text_argument_to_an_untyped_beside_i64_set_selects_the_untyped_body() {
+    // Probe c: `f(a: i64)` beside `f(x)`. The interpreter runs `f(x)` (2) for
+    // `f("s")`; the `i64` rival provably rejects text, so the compiled lane
+    // selects `f(x)` directly instead of demoting.
+    let la = "pub fn f(a: i64) -> i64:\n    1\n\npub fn f(x) -> i64:\n    2\n";
+    let mir_module = lower(&[("la.spl", la)], "use la.{f}\n\nfn main() -> i64:\n    f(\"s\")\n")
+        .expect("the i64 rival rejects text");
+    assert_eq!(run_main(&mir_module), 2);
 }
