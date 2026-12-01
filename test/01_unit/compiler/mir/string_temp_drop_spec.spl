@@ -55,6 +55,10 @@ class DropReport:
     used_after_free: i64
     # Locals freed more than once.
     double_frees: i64
+    # MIR lowering errors: a fixture that did not lower proves nothing.
+    errors: i64
+    # rt_strcat_tagged calls in the function (the concat was really lowered).
+    concats: i64
 
 fn op_local(op: MirOperand) -> i64:
     match op.kind:
@@ -101,6 +105,7 @@ fn report_for(function: MirFunction) -> DropReport:
                 case Move(dest, _): producer[dest.id] = "<copy>"
                 case _: ()
     var producers: [text] = []
+    var concats = 0
     var freed: Dict<i64, bool> = {}
     var used_after = 0
     var doubles = 0
@@ -110,6 +115,8 @@ fn report_for(function: MirFunction) -> DropReport:
         while i < insts.len():
             match insts[i].kind:
                 case Call(_, func, args):
+                    if callee_name(func) == "rt_strcat_tagged":
+                        concats = concats + 1
                     if callee_name(func) == "rt_string_free" and args.len() == 1:
                         val id = op_local(args[0])
                         producers.push(producer.get(id) ?? "<none>")
@@ -125,7 +132,7 @@ fn report_for(function: MirFunction) -> DropReport:
                             used_after = used_after + 1
                 case _: ()
             i = i + 1
-    DropReport(found: true, producers: producers, used_after_free: used_after, double_frees: doubles)
+    DropReport(found: true, producers: producers, used_after_free: used_after, double_frees: doubles, errors: 0, concats: concats)
 
 fn lower_report(src: text, name: text, bootstrap: text) -> DropReport:
     val module = parse_full_frontend(src, "string_temp_drop.spl", "string_temp_drop.spl", Logger(level: 0))
@@ -135,12 +142,16 @@ fn lower_report(src: text, name: text, bootstrap: text) -> DropReport:
     var mir_lowering = MirLowering.new(hir.symbols)
     val mir = mir_lowering.lower_module(hir)
     env_set("SIMPLE_BOOTSTRAP", "")
+    val error_count = mir_lowering.errors.len()
+    for err in mir_lowering.errors:
+        print("MIR lowering error (boot={bootstrap}, fn={name}): {err.message}")
     for function in mir.functions.values():
         val dot = function.name.rfind(".")
         val short = if dot >= 0: function.name.substring(dot + 1, function.name.len()) else: function.name
         if short == name:
-            return report_for(function)
-    DropReport(found: false, producers: [], used_after_free: 0, double_frees: 0)
+            val r = report_for(function)
+            return DropReport(found: true, producers: r.producers, used_after_free: r.used_after_free, double_frees: r.double_frees, errors: error_count, concats: r.concats)
+    DropReport(found: false, producers: [], used_after_free: 0, double_frees: 0, errors: error_count, concats: 0)
 
 fn count_of(r: DropReport, name: text) -> i64:
     var n = 0
@@ -200,19 +211,23 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
             expect(count_of(r, "rt_raw_i64_to_string")).to_equal(1)
             expect(count_of(r, "rt_strcat_tagged")).to_equal(1)
 
     it "interpolation with a format spec drops only temporaries":
-        # The twin has no format-spec lowering of its own (the seed's
-        # rt_value_format_string): HIR desugars the slot, so only the
-        # no-wrong-free half of the seed case applies here.
+        # The seed's case drops the rt_value_format_string piece. The twin
+        # lowers `"v={x:.2}!"` with no concat and no renderer at all (measured
+        # 2026-12-01: the only runtime call is rt_string_char_count), so there
+        # is nothing to free; this pins that no free appears.
         val src = PRELUDE + "fn f(x: f64) -> i64:" + NL + "    val t = \"v={{x:.2}}!\"" + NL + "    t.len()" + NL
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
-            expect(only_temporaries(r)).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.producers.len()).to_equal(0)
 
     it "interpolation keeps named text pieces":
         val src = PRELUDE + "fn f(s: text, h: Holder) -> text:" + NL +
@@ -223,6 +238,8 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
             # Typed path: every piece is text, nothing is rendered. On the
             # flat bootstrap path `h.name` loads as an i64 word and goes
@@ -240,6 +257,9 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             for name in ["a", "b", "c", "d"]:
                 val r = lower_report(src, name, boot)
+                expect(r.found).to_equal(true)
+                expect(r.errors).to_equal(0)
+                expect(r.concats > 0).to_equal(true)
                 expect(only_temporaries(r)).to_equal(true)
                 expect(count_of(r, "rt_value_to_string")).to_equal(0)
                 expect(count_of(r, "rt_to_string")).to_equal(0)
@@ -255,6 +275,8 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
 
     it "returned interpolation result is never freed":
@@ -262,6 +284,8 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
             expect(count_of(r, "rt_raw_i64_to_string")).to_equal(1)
 
@@ -270,6 +294,8 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
             expect(count_of(r, "rt_strcat_tagged")).to_equal(1)
 
@@ -278,6 +304,8 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
             expect(count_of(r, "rt_raw_i64_to_string")).to_equal(1)
 
@@ -286,6 +314,8 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
             expect(count_of(r, "rt_strcat_tagged") >= 2).to_equal(true)
 
@@ -297,6 +327,8 @@ describe "pure-Simple MIR lowering frees string temporaries":
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
             # Fresh: the interpolation's own intermediate and `t + u`
             # (consumed by `+ c`). t and u are named and stay alive.
@@ -307,12 +339,15 @@ describe "pure-Simple MIR lowering frees string temporaries":
             "    var xs: [text] = []" + NL +
             "    xs.push(a + b)" + NL +
             "    xs.push(\"{{a}}!\")" + NL +
-            "    val k = Holder(name: a + b, n: 1)" + NL +
+            "    var k = h" + NL +
+            "    k.name = a + b" + NL +
             "    xs.push(k.name)" + NL +
             "    xs" + NL
         for boot in BOOT_PATHS:
             val r = lower_report(src, "f", boot)
             expect(r.found).to_equal(true)
+            expect(r.errors).to_equal(0)
+            expect(r.concats > 0).to_equal(true)
             expect(only_temporaries(r)).to_equal(true)
             # Only the interpolation's own intermediate concat; neither
             # pushed value nor the stored field is freed.

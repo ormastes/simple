@@ -77,14 +77,25 @@ Status: fixed in the pure-Simple twin, pending review/landing.
 - An explicit call, not `MirInstKind.Drop`: Drop is a no-op in LLVM codegen.
 - `string_builder_opt` sinks those frees below the concat's copy-back, so the
   opt-in builder rewrite still matches and frees after the push.
-- Not ported: the seed's `rt_value_format_string` argument drop. The twin has
-  no format-spec lowering of its own (HIR desugars the slot), so that case
-  only checks for wrong frees.
+- Not ported: the seed's `rt_value_format_string` argument drop. The twin
+  lowers `"v={x:.2}!"` with no renderer and no concat at all (only
+  `rt_string_char_count` appears), so nothing is freed; the spec pins that.
+- Not freed yet: the right-hand interpolation of `s += "x{i}"`.
+  `lower_compound_combine` gets no HIR expression, so only scalars it renders
+  itself are freed.
+- Freestanding runtime: `bm_rt.spl` / `bm_rt32.spl` define a no-op
+  `rt_string_free` (the arena has no per-object free), and the symbol is in
+  `baremetal_runtime_symbol_names_v1`. The live EFI boot check was not run.
+  The Rust runtime's `rt_string_free` also refuses shared and unregistered
+  strings.
 
-Pins: `test/01_unit/compiler/mir/string_temp_drop_spec.spl` (12 cases, both
-`SIMPLE_BOOTSTRAP` paths, plus an LLVM-IR check that each free takes the
-producer's own handle; 7 of them red before the fix) and a new
-`string_builder_opt_spec.spl` case.
+Pins:
+- `test/01_unit/compiler/mir/string_temp_drop_spec.spl`: 11 MIR cases on both
+  `SIMPLE_BOOTSTRAP` paths. Each asserts zero MIR lowering errors.
+- One LLVM-IR case, on the default path only, checks that each free takes the
+  producer's own handle.
+- 8 of the 12 cases fail on the base source.
+- A new `string_builder_opt_spec.spl` case.
 
 Stage 2 evidence (aarch64, LLVM backend, `native-build --opt-level=0`):
 fix binary sha256 `36f98ff3348c5d29` (Stage 2 of `d5a3bd7165b`); base
@@ -106,6 +117,9 @@ Residual (not measured further): the `"k{i}_v"` probe still keeps ~12 MB,
 most likely the named local `t`, which the twin never releases (no
 named-local ownership; the seed handles it in its string-overwrite pass).
 
-The Stage 2 run reached `stage2-compiler-tests` and stopped there with
-`VERDICT — ABORTED ... exit=143 signal=TERM`, the same verdict Lane G's base
-Stage 2 run recorded at the same step; Stage 2 itself was built and admitted.
+The Stage 2 run reached `stage2-compiler-tests` and stopped there about 8
+minutes in, with `VERDICT — ABORTED ... exit=143 signal=TERM`. Cause not
+determined: the matrix log ends after its RSS-cap and timeout lines. Its
+tree RSS cap of 41.9 GB is above the 18 GB scope `MemoryMax`. Lane G's base
+run recorded the same verdict at the same step. Stage 2 itself was built and
+admitted.
