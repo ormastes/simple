@@ -272,8 +272,19 @@ equals declared order for every candidate, and anything else is a lowering error
 The binder is now two-pass (named first, then positional), so `f(2, a: 1)` is
 a=1, b=2, as in the interpreter.
 
-Still open: the JIT evaluates re-bound arguments in declared order, while the
-interpreter evaluates them in source order.
+Evaluation order (fixed 2026-12-02): `keep_source_evaluation_order`, at the end
+of `bind_named_call_args`, classifies arguments as inert (literal, immutable
+local), pure (var/global read, field chain, closure, literal of pure parts) or
+impure. Only a conflicting out-of-order pair binds the source-earlier non-inert
+arguments to `LetIn` temporaries inside slot 0 (after a method receiver). With
+no conflict, the HIR is unchanged. Trap: a binding hides a class temporary from
+the todo 611 release (`LetIn` locals are never released), so constructor
+literals bind their FIELDS, and bindings go inside the first operand of a slot-0
+literal or direct call. An overtaken fresh-factory result or `var` class local
+still leaks (documented, never a double free). Spec:
+`test/01_unit/compiler/driver/jit_named_arg_eval_order_spec.spl`.
+Still open: a constructor `Pt(y: next(), x: next())` evaluates its fields in
+declared order on the JIT (field_order 1 2 vs interpreter 2 1); separate site.
 
 Spec: `test/01_unit/compiler/driver/jit_named_method_args_spec.spl`. Bug:
 `doc/08_tracking/bug/jit_named_method_args_bound_by_position_2026-12-02.md`.

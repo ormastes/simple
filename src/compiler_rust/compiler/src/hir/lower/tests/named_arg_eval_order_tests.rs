@@ -117,3 +117,18 @@ fn constructor_literal_binds_its_fields_not_itself() {
     assert!(matches!(fields[0].kind, HirExprKind::Local(_)), "{args:?}");
     assert!(matches!(fields[1].kind, HirExprKind::Integer(4)), "{args:?}");
 }
+
+#[test]
+fn slot_zero_direct_call_takes_the_bindings_in_its_first_argument() {
+    let module = parse_and_lower(&format!(
+        "{PRELUDE}fn mk(x: i64) -> Pt:\n    Pt(x: x, y: 1)\n\n\
+         fn t(w: W) -> i64:\n    return w.plus(b: Pt(x: next(), y: 4), a: mk(next()))\n"
+    ))
+    .expect("lower ok");
+    let args = returned_call_args(&module, "t");
+    // `mk(..)` stays a direct call (a fresh-factory temporary todo 611 frees).
+    let HirExprKind::Call { args: inner, .. } = &args[0].kind else {
+        panic!("slot 0 must stay a direct call: {args:?}");
+    };
+    assert!(matches!(inner[0].kind, HirExprKind::LetIn { .. }), "{args:?}");
+}

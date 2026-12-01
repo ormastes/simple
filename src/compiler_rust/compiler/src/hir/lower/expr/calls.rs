@@ -890,10 +890,12 @@ impl Lowerer {
     /// The bindings wrap slot 0, the first argument the call evaluates, so
     /// they still run after the receiver of a method call. A constructor
     /// literal (`Pt(x: next())`) binds its fields, not itself, so it stays
-    /// the direct argument the unbound-temporary release frees (todo 611).
-    /// Any other bound class value (an overtaken fresh-factory call) is a
-    /// `LetIn` local, which no object release proof admits: it leaks, it is
-    /// never freed twice
+    /// the direct argument the unbound-temporary release frees (todo 611);
+    /// bindings that land in a slot-0 literal or direct call go inside its
+    /// first operand for the same reason. Any other bound class value (an
+    /// overtaken fresh-factory call, an overtaken `var` class local) is a
+    /// `LetIn` local or mention, which no object release proof admits: it
+    /// leaks, it is never freed twice
     /// (jit_named_method_args_bound_by_position_2026-12-02).
     fn keep_source_evaluation_order(
         &self,
@@ -989,6 +991,15 @@ impl Lowerer {
                     let head = fields.remove(0);
                     fields.insert(0, wrap_first(head, bindings));
                     HirExpr { kind: HirExprKind::StructInit { ty, fields }, ty: e.ty }
+                }
+                // Likewise the first argument of a direct call, so a
+                // fresh-factory call in slot 0 stays a direct argument.
+                HirExprKind::Call { func, mut args }
+                    if !args.is_empty() && matches!(func.kind, HirExprKind::Global(_)) =>
+                {
+                    let head = args.remove(0);
+                    args.insert(0, wrap_first(head, bindings));
+                    HirExpr { kind: HirExprKind::Call { func, args }, ty: e.ty }
                 }
                 kind => {
                     let ty = e.ty;

@@ -45,6 +45,24 @@ fn _nao_kb(out: text, key: text) -> i64:
             return line.replace(key + " ", "").trim().to_int() ?? -1
     -1
 
+fn _nao_check_rss(mode_env: text):
+    val result = _nao_run_file("rss.spl", mode_env)
+    expect(result.stdout).to_contain("exit=0")
+    expect(result.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+    expect(result.stdout).to_contain("acc 1750021529000")
+    expect(result.stdout).to_contain("rss_pure_kb ")
+    expect(result.stdout).to_contain("rss_impure_kb ")
+    expect(result.stdout).to_contain("rss_slot0_kb ")
+    val pure = _nao_kb(result.stdout, "rss_pure_kb")
+    val impure = _nao_kb(result.stdout, "rss_impure_kb")
+    val slot0 = _nao_kb(result.stdout, "rss_slot0_kb")
+    # The overtaken fresh-factory result and `var` class local are documented
+    # leaks; printed only.
+    print "[rss] named-arg temporaries x500000 ({mode_env}): pure_kb={pure} impure_kb={impure} slot0_kb={slot0} factory_kb={_nao_kb(result.stdout, "rss_factory_kb")} varlocal_kb={_nao_kb(result.stdout, "rss_varlocal_kb")}"
+    expect(pure < 16384).to_equal(true)
+    expect(impure < 16384).to_equal(true)
+    expect(slot0 < 16384).to_equal(true)
+
 fn _nao_expect_source_order(out: text):
     expect(out).to_contain("free 21\nfree3 231\nfree_pos 132\nfree_default 217\nfree_local 15\nfree_read 10\nfree_inorder 23\n")
     expect(out).to_contain("method 21\nstatic 21\nrecv 1 32\nrecv_expr 32 3\n")
@@ -76,15 +94,8 @@ describe "named argument evaluation order":
 
     it "keeps lent constructor literals freed (500,000 calls stay under 16 MB)":
         step("Run the RSS probe on the JIT lane")
-        val result = _nao_run_file("rss.spl", "SIMPLE_EXECUTION_MODE=jit")
-        expect(result.stdout).to_contain("exit=0")
-        expect(result.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
-        expect(result.stdout).to_contain("acc 1000014020000")
-        expect(result.stdout).to_contain("rss_pure_kb ")
-        expect(result.stdout).to_contain("rss_impure_kb ")
-        val pure = _nao_kb(result.stdout, "rss_pure_kb")
-        val impure = _nao_kb(result.stdout, "rss_impure_kb")
-        # The overtaken fresh-factory result is a documented leak; printed only.
-        print "[rss] named-arg temporaries x500000: pure_kb={pure} impure_kb={impure} factory_kb={_nao_kb(result.stdout, "rss_factory_kb")}"
-        expect(pure < 16384).to_equal(true)
-        expect(impure < 16384).to_equal(true)
+        _nao_check_rss("SIMPLE_EXECUTION_MODE=jit")
+
+    it "keeps lent constructor literals freed under hardening":
+        step("Run the RSS probe with SIMPLE_MEM_HARDEN=1 (exit 86 on a double free)")
+        _nao_check_rss("SIMPLE_MEM_HARDEN=1 SIMPLE_EXECUTION_MODE=jit")
