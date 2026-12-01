@@ -2,7 +2,9 @@
 
 Status: **Fixed for literal-bound locals** (branch `work/jit-class-instance-leak-20261201`),
 **and for locals lent to a borrowing receiver or argument** (branch
-`work/jit-leak-611-receivers-20261202`, section "Fix 2").
+`work/jit-leak-611-receivers-20261202`, section "Fix 2"), for class factory results and
+method arguments ("Fix 3"), and for unbound temporaries and module-init
+object locals (branch `work/jit-leak-611-temporaries-20261202`, "Fix 4").
 Residual shapes are still open: see "Not covered" below and todo row 611.
 
 ## Symptom
@@ -340,14 +342,180 @@ With `SIMPLE_MEM_HARDEN=1` on the fixed seed, `web_frame_memory` and
 double free, and no `object release proof` or `class factory` refusal. The
 baseline and fixed logs have no `jit-bail` lines.
 
+## Fix 4 (2026-12-02, todo 611): unbound temporaries and module-init loops
+
+**Unbound temporaries.** A temporary is a class literal (`Pt(x: i, y: 1)`)
+or a fresh-factory call (`make_pt(i)`) that no name binds. It is freed from
+its REGISTER right after its direct consumer, when that consumer is one of
+these:
+- a field read: `Pt(..).x`, `make_pt(i).y`, also inside an interpolation
+  (`"{Pt(..).x}"`);
+- a borrowing receiver: `Pt(..).sum()`, where the statically bound `T.m`
+  borrows `self`;
+- a borrowing argument: `take(make_pt(i))` or `h.plus(Pt(..))`;
+- a discarded factory call statement: `make_pt(i)` alone. This reuses
+  `returned_struct_free::collect_discarded_calls`, so a tail value is never
+  freed.
+
+The plan is `object_borrow::compute_temp_object_releases`. It reuses the
+borrow and fresh-factory summaries (`object_param_borrows`,
+`returns_fresh_object`, `receiver_method_key`) and the class gate of the
+factory summary, so value structs and `@inject` types are excluded. These
+are never walked:
+- functions that suspend or run transient-scope control;
+- lambda, generator, future, actor and `defer` bodies;
+- the operand of `&` or pointer creation;
+- assignment targets;
+- statements spliced directly into a list that opens an inlined sspec
+  example. This is the #13451 `it` denial; nested lists are still walked.
+
+Lowering re-checks every release, and anything unconfirmed is simply not
+freed (a leak, never an error or a wrong free):
+- `record_temp_object`: the temporary's register must be the `StructInit`
+  just emitted, or the plain call of the fresh factory. A second lowering of
+  the same node poisons the entry.
+- `release_temp_objects`: the register must be an operand of the
+  instruction that defined the consumer's result. That is the `FieldGet`
+  object, or a `Call`/`MethodCallStatic` naming the plain callee. Every
+  position where the register appears must be borrowed in the summarized
+  signature.
+
+The position is read from the EMITTED instruction, not from the HIR
+argument order. This lane does not touch argument-order code (the JIT
+named-argument lane does).
+
+The release is `& !0x7` then `rt_free`, the same sequence as a block-end
+local release. There is no slot, so a path that skips the temporary
+(an early `return`, an inlined `it` jump) can only leak.
+
+Negative shapes:
+- `Pt(..).ident().sum()`, where `ident` returns `self`. The inner receiver
+  is not borrowed, and a method result is never a temporary source, so
+  nothing is freed and nothing is freed twice.
+- `same(Pt(..)).x`, with `fn same(p) -> Pt: p`. The argument is not
+  borrowed and `same` is not fresh.
+
+**Module-init loops.** Top-level loops never reach a module-init function
+on the JIT:
+- In a `main`-less spec (`SIMPLE_JIT_SPEC_ENTRY=1`), `synthesize_spec_main`
+  moves them into `main`, where they were already released. Measured: an
+  `rt_free` in the MIR dump, and peak RSS flat from 4k to 4M iterations.
+- A module with `fn main` falls back to the interpreter, or silently skips
+  the loop: `seed_module_top_level_loop_skipped_with_main_2026-12-02.md`.
+
+The synthesized `__module_init_*_dynamic` / `__dyninit_part_*` functions
+hold only `Assign { Global }`. Their `Let`s come from expressions inside a
+global's initializer. For example:
+
+```simple
+val H = if true:
+    var s = 0
+    while ...:
+        val p = Pt(..)
+        s = s + p.x
+    s
+```
+
+Before this fix, such a loop leaked: 324,836 KB at 4M iterations.
+`block_release_locals` now admits object locals (`obj_init_ok`) in
+module-init functions. A store into a global is an escape there as
+anywhere. Array and string locals keep the module-init gate.
+
+**Evidence.** All runs use JIT, `MemoryMax=12G` and `/usr/bin/time`. Each
+figure is the median of 3 alternated rounds (B F F B B F) over 1,000,000
+iterations.
+- Baseline: `bin/local/simple`, `eca223acbab18f43`.
+- Fixed: staged seed `77b760f8bf908b9b` (`SEED_FEATURES=vulkan,cuda`,
+  `.seed-rev` `cc2e5152f86`), not deployed.
+
+| shape | baseline | fixed |
+|---|---|---|
+| `Pt(x: i, y: 1).x` | 108,840 KB / 0.24 s | 36,676 KB / 0.13 s |
+| `Pt(x: i, y: 1).sum()` | 108,616 KB / 0.25 s | 36,960 KB / 0.13 s |
+| `take(make_pt(i))` | 108,436 KB / 0.23 s | 36,944 KB / 0.12 s |
+| discarded `make_pt(i)` | 108,556 KB / 0.24 s | 36,812 KB / 0.13 s |
+| loop in a global initializer (module init) | 108,560 KB / 0.23 s | 36,840 KB / 0.13 s |
+| field reads of a local (Fix 1 control) | 36,736 KB / 0.13 s | 36,952 KB / 0.13 s |
+
+**Red to green.** The spec is
+`test/01_unit/compiler_core/interpreter/jit_temporary_object_release_spec.spl`:
+500,000 iterations against a 16,384 KB budget.
+- Baseline: field +63,944 KB, lent +64,016 KB, method argument and
+  discarded call +96,792 KB, so 11 of 14 pass.
+- Fixed: +0 KB on all three, 14 of 14 pass, plain and with
+  `SIMPLE_MEM_HARDEN=1`.
+
+The sibling specs also pass on the fixed seed, plain and with HARDEN:
+- block 11/11, receiver 12/12, factory 15/15;
+- `jit_lambda_early_return_spec` 6/6. Its fixture
+  `it_loop_receiver_release.spl` now also has a literal receiver, a factory
+  argument and a literal field read after the early `return`.
+
+**Mutation check.** Seed `seed-stage-leak611c-mut` forces the guard off:
+- any class-typed call counts as a source;
+- every lend counts as borrowed, in the plan and in the lowering re-check.
+
+Each negative case was run alone as a program. 7 of 11 fail WITHOUT
+HARDEN:
+- keeping function, keeping method, keeping receiver, returned-through-a-
+  function and chain-through-`ident` read clobbered values;
+- the trait-impl case loses 1000 intact entries;
+- `same(Pt(..)).x` aborts with glibc `double free detected in tcache 2`
+  (exit 134). With HARDEN it reports `double free of block` (exit 86).
+
+The other 4 cases stay green because they are no consumer shape even with
+the guard off: array push (no receiver key), field store, global store,
+whole-object interpolation.
+
+**MIR pins.** `object_release_tests.rs` gains 14 pins:
+- releases: literal and factory field reads, borrowing receivers, borrowed
+  arguments (function and method), receiver plus argument (2 frees), a
+  discarded factory call, a `Box2(cell: make(..)).cell.x` chain (outer
+  only), and an interpolated field read;
+- keeps: a keeping function or method, array, global and field stores,
+  keeping and `self`-parking receivers, `ident()` chains, an identity
+  function, escaping factories, trait-typed and transient-scope receivers,
+  a closure-returning receiver, whole-object interpolation, a returned
+  temporary and a tail factory value;
+- the interpreter lane gets 0 frees;
+- module init: 1 free for a loop object local, 0 when it reaches a global,
+  and 0 array frees.
+
+`mir::` unit tests: 860 pass, plus the 1 pre-existing parse failure
+(`deref_assignment_after_multiline_call_lowers_to_mir`).
+
+**`jit_*` sweep.** 75 files. Fixed: 61 pass. The 14 failures are the same
+files with the same counts on the baseline.
+
+**GPU frame-memory specs** (nvidia ICD, serialized under the GPU flock).
+All runs pass with `mismatches=0`. Each has exactly one
+`[engine-demotion] reason=hybrid-interp-splice` line, naming the same
+extern set on both seeds (64 for the GUI spec, 65 for the web specs). No
+log has a `double free` or an `internal:` line.
+
+Runs were alternated B F, then B F again, then F with HARDEN. Wall times
+are from the second round, where both sides ran through the test daemon.
+The first fixed round ran "directly" while the `jit_*` sweep held the
+daemon, so its times are not comparable.
+
+| spec | baseline (round 2) | fixed (round 2) | fixed + HARDEN |
+|---|---|---|---|
+| `gui_retained_vulkan_frame_memory` | pass, 14.2 s; capacity 307; rss/frame 829, 272 | pass, 14.8 s; capacity 307; rss/frame -173, 515 | pass; rss/frame 673 |
+| `web_frame_memory` | pass, 25.1 s; capacity 3225/2935/2903; rss/frame 4761-11283 | pass, 25.5 s; identical capacity; rss/frame 4756-11970 | pass; rss/frame 5775-12445 |
+| `web_vulkan_glyph_cap_rss` | pass, 20.3 s; rss/frame 6632-15453 | pass, 19.3 s; rss/frame 4204-10665 | pass; rss/frame 11968-13916 |
+
+RSS per frame moves inside the documented run-to-run noise. These specs'
+per-frame growth is frame-sized arrays, not class temporaries.
+
 ## Not covered (still leaks)
 
 These shapes still leak (todo 611, narrowed 2026-12-02):
 - lends to a trait-typed, generic, `mut`/`me` or extern parameter, to an
   array/builtin receiver, or to a callee that lets the instance escape (by
   design: these are escapes);
-- unbound temporaries (`Pt(x: 1, y: 2).x`, a discarded `mk(i)` call
-  statement of a class factory);
+- unbound temporaries of a VALUE struct (`V(a: 1, b: 2).a`), and class
+  temporaries whose consumer is not a field read or a borrowing call
+  (`print(mk(i))`, `"{C(1)}"`, an operator or builtin method);
 - static or method factories (`C.make(..)`, `self.build()`): only free
   functions are summarized;
 - factories whose result reaches the tail only through an `if` STATEMENT
@@ -356,7 +524,8 @@ These shapes still leak (todo 611, narrowed 2026-12-02):
 - the site-J entry copy of a VALUE-struct parameter that the callee lends on
   (`struct_param_copy_escapes` does not consult the borrow summary, so that
   copy is kept, never freed);
-- module-init loops (`is_module_init_function`);
+- array and string locals in a module-init function (only object locals
+  were admitted, Fix 4);
 - the field values an instance holds when it is freed. Only the block itself
   is released; a heap field value stays allocated.
 
