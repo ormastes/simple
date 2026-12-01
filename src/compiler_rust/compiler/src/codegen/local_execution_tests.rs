@@ -225,11 +225,17 @@ fn test_cranelift_jit_vtable_dispatch_partial_impl_compaction() {
     // (unaffected by the impl's omission), `size_x` (real slot 2) reads past
     // the end of a 2-entry (16-byte) vtable blob -> out-of-bounds garbage
     // function pointer -> wild jump when called.
+    //
+    // The impl block skips `write_x`, so it must be a DEFAULT method: an impl
+    // that omits an ABSTRACT method is a lowering error since 2026-12-01
+    // (hir/lower/module_lowering/trait_impl_conformance.rs), like the
+    // interpreter. Slot 2 is still dispatched past the omitted middle method.
     let mut em = LocalExecutionManager::cranelift().expect("cranelift init");
     let mir = source_to_mir(
         "trait Dev:\n\
          \x20   fn read_x() -> i64\n\
-         \x20   fn write_x(v: i64) -> bool\n\
+         \x20   fn write_x(v: i64) -> bool:\n\
+         \x20       return false\n\
          \x20   fn size_x() -> i64\n\
          \n\
          struct DevB:\n\
