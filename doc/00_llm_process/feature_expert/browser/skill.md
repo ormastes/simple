@@ -532,7 +532,7 @@ Engine: `src/lib/nogc_sync_mut/js/engine/` (`JsInterpreter`), a tree-walker the 
 Roadmap and all numbers: `doc/05_design/lib/js_engine/js_engine_execution_perf_roadmap.md`.
 
 - **Speed today:** 150x to 1,700x slower than a cold V8 run on five micro-benchmarks, about 5,000x on a long hot run. About 7 µs per `s = s + i` loop iteration, 18 µs per call, 0.4 µs floor per node. Tree-walker tuning cannot reach the 2x goal; that needs the bytecode and compiling tiers (todos 528, 529).
-- **Step watchdog:** `JsInterpreter.execution_step_budget` (default 200,000,000). At the limit `eval_expression` returns `Err("RangeError: Script execution step limit reached")`. Lower the budget in a spec; never test exhaustion with the default. Loops have no cap of their own.
+- **Step watchdog:** `JsInterpreter.execution_step_budget` (default 20,000,000; creating a scope costs 20 steps because environment frames are never released). Every task starts through `_begin_task_budget`. At the limit `eval_expression` returns `Err("RangeError: Script execution step limit reached")`. Lower the budget in a spec; never test exhaustion with the default. Loops have no cap of their own.
 - **Identifier lookup order:** `this`, then `_script_binding` (scope chain, including the global frame), then the host and lazy-global name chain, then `global_var_names`. A global-frame binding that is `undefined`, or is named like a host object (`window`, `document`, ...), still goes through the chain.
 
 Traps:
