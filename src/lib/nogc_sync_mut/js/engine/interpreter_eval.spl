@@ -8,15 +8,16 @@ use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
-use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
+use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_FETCH}
-use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD}
+use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD, NATIVE_CLOCK_NOW}
 use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR, NATIVE_BOOLEAN_CONSTRUCTOR}
 use std.js.engine.runtime.{NATIVE_UINT8_ARRAY_SUBARRAY, NATIVE_SET_IMMEDIATE, NATIVE_CLEAR_IMMEDIATE, NATIVE_SET_TIMEOUT, NATIVE_CLEAR_TIMEOUT, NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_WEBASSEMBLY_COMPILE_CATCH, NATIVE_WEBASSEMBLY_COMPILE_THEN, NATIVE_WEBASSEMBLY_EXPORT_FUNCTION, NATIVE_WEBASSEMBLY_INSTANTIATE_THEN}
 use std.js.node.buffer_module.{buffer_byteLength}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
-use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_BUILTIN_POLYFILL_SOURCE, _js_is_polyfilled_builtin}
+use std.js.engine.parser.{js_parse_program_subset}
 use std.js.builtins.array.{array_isArray, array_from_values}
 
 # Binary operators whose operands go through ToNumber (so objects first
@@ -142,6 +143,10 @@ impl JsInterpreter:
                 val global_lookup = self.lookup_global_value(name)
                 if val Some(v) = global_lookup:
                     return self._nest_out(Ok(v), 2)
+                if not self.builtin_polyfills_installed and _js_is_polyfilled_builtin(name):
+                    self._install_builtin_polyfills()
+                    if val Some(v) = self.lookup_global_value(name):
+                        return self._nest_out(Ok(v), 2)
                 # Array/Object/Function calls dispatch by name at call sites;
                 # read as a value (`var C = Array`, `typeof Object`) each is a
                 # named function, so `x instanceof C` answers by its name.
@@ -302,6 +307,30 @@ impl JsInterpreter:
     # gaps: the Promise global is a host object, and a builtin name this
     # engine leaves undefined (`Date`, `Map`, the Error family ...) still
     # answers by name instead of throwing.
+    # Runs JS_BUILTIN_POLYFILL_SOURCE into the global scope once, without
+    # disturbing the running script: its control flags, thrown value and
+    # step budget are restored afterwards.
+    me _install_builtin_polyfills():
+        self.builtin_polyfills_installed = true
+        self.define_global_value("__simple_now", JsValue.Function(id: self._register_native("__simple_now", NATIVE_CLOCK_NOW)))
+        val saved_steps = self.execution_steps_remaining
+        val saved_return = self.control_return
+        val saved_break = self.control_break
+        val saved_continue = self.control_continue
+        val saved_thrown = self.control_thrown
+        val saved_thrown_value = self.thrown_value
+        self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
+        for stmt in js_parse_program_subset(JS_BUILTIN_POLYFILL_SOURCE):
+            val installed = self.exec_statement(stmt, self.global_env)
+            if val Err(e) = installed:
+                self.logger.warn("builtin polyfill: {e.message}")
+        self.execution_steps_remaining = saved_steps
+        self.control_return = saved_return
+        self.control_break = saved_break
+        self.control_continue = saved_continue
+        self.control_thrown = saved_thrown
+        self.thrown_value = saved_thrown_value
+
     me _js_instanceof_rhs_ok(ctor: JsValue, ctor_expr: JsExpression) -> bool:
         match ctor:
             JsValue.Function(_): return true

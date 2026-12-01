@@ -747,6 +747,12 @@ impl JsInterpreter:
                     ei = ei + 1
                 return "\"" + escaped + "\""
             JsValue.Object(id):
+                # SerializeJSONProperty: a callable toJSON (Date) replaces the value.
+                val to_json = _get_fn_id(self._proto_lookup(id, "toJSON"))
+                if to_json >= 0 and to_json < self.functions.len() and self.functions[to_json].closure_env >= 0:
+                    match self._invoke_function_with_this(to_json, [], self.global_env, value):
+                        Ok(replaced): return self._json_stringify(replaced)
+                        Err(_): pass_dn
                 val obj = self.object_store.get_enumerable_object(id)
                 var result = "{"
                 var oi = 0
@@ -754,8 +760,10 @@ impl JsInterpreter:
                 val plen = obj.properties.len()
                 while oi < plen:
                     val prop = obj.properties[oi]
-                    # Skip internal __proto__ property
-                    if prop.key != "__proto__":
+                    # Skip __proto__, engine-internal __simple_* slots and the values
+                    # JSON omits (undefined, functions).
+                    val omitted = typeof_value(prop.value) == "undefined" or typeof_value(prop.value) == "function"
+                    if prop.key != "__proto__" and not omitted and not prop.key.starts_with("__simple_"):
                         if not first:
                             result = result + ","
                         result = result + "\"" + prop.key + "\":" + self._json_stringify(self._own_slot_value(id, prop.key, prop.value))
@@ -770,7 +778,9 @@ impl JsInterpreter:
                     if ai > 0:
                         result = result + ","
                     val elem = self.object_store.get_by_index(id, ai)
-                    result = result + self._json_stringify(elem)
+                    val elem_kind = typeof_value(elem)
+                    # In arrays undefined and functions serialize as null.
+                    result = result + (if elem_kind == "undefined" or elem_kind == "function": "null" else: self._json_stringify(elem))
                     ai = ai + 1
                 return result + "]"
             JsValue.Function(id): return "null"

@@ -500,21 +500,15 @@ fn _js_parser_class_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
         if close < 0 or close >= body_end:
             break
         val params_text = stmt.slice(open + 1, close)
-        val param_parts = _js_parser_split_top_level_d(params_text, ",", d)
-        var params: [text] = []
-        var pi = 0
-        while pi < param_parts.len():
-            val p = param_parts[pi].trim()
-            if p != "":
-                params.push(p)
-            pi = pi + 1
+        val lowered = _js_parser_lower_params(params_text, d)
+        val params = lowered.names
         val body_start = _js_parser_skip_spaces(stmt, close + 1)
         if body_start >= stmt.len() or stmt.slice(body_start, body_start + 1) != "{":
             break
         val mbe = _js_parser_matching_brace_d(stmt, body_start, d)
         if mbe < 0 or mbe > body_end:
             break
-        val mbody = _js_parse_program_at(ps, d + 1, stmt.slice(body_start + 1, mbe))
+        val mbody = _js_parse_program_at(ps, d + 1, lowered.prologue + stmt.slice(body_start + 1, mbe))
         if mname == "constructor":
             constructor = JsStatement.FnDecl(mname, params, mbody)
         else:
@@ -1038,21 +1032,17 @@ fn _js_parser_arrow_expression(ps: JsParseState, d: i64, expr: text, arrow: i64)
     var params_text = expr.slice(0, arrow).trim()
     if params_text.starts_with("(") and params_text.ends_with(")"):
         params_text = params_text.slice(1, params_text.byte_len() - 1).trim()
-    val param_parts = _js_parser_split_top_level_d(params_text, ",", d)
-    var params: [text] = []
-    var pi = 0
-    while pi < param_parts.len():
-        val p = param_parts[pi].trim()
-        if p != "":
-            params.push(p)
-        pi = pi + 1
+    val lowered = _js_parser_lower_params(params_text, d)
+    val params = lowered.names
     val body_text = expr.slice(arrow + 2, expr.byte_len()).trim()
     if body_text.starts_with("{"):
         val body_end = _js_need_close(ps, _js_parser_matching_brace_d(body_text, 0, d))
         if body_end >= 0:
-            return JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, body_text.slice(1, body_end)), is_arrow: true)
+            return JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, lowered.prologue + body_text.slice(1, body_end)), is_arrow: true)
         return JsExpression.ArrowFunction(params: params, body: [], is_arrow: true)
-    JsExpression.ArrowFunction(params: params, body: [JsStatement.Return(value: _js_parser_expression(ps, d + 1, body_text))], is_arrow: true)
+    var expr_body: [JsStatement] = if lowered.prologue == "": [] else: _js_parse_program_at(ps, d + 1, lowered.prologue)
+    expr_body.push(JsStatement.Return(value: _js_parser_expression(ps, d + 1, body_text)))
+    JsExpression.ArrowFunction(params: params, body: expr_body, is_arrow: true)
 
 fn _js_parser_postfix(ps: JsParseState, d: i64, expr: text) -> JsExpression:
     val n = expr.byte_len()
@@ -1300,14 +1290,8 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
     if close < 0:
         return JsExpression.Literal(value: JsValue.Undefined)
     val params_text = expr.slice(open + 1, close)
-    val param_parts = _js_parser_split_top_level_d(params_text, ",", d)
-    var params: [text] = []
-    var pi = 0
-    while pi < param_parts.len():
-        val p = param_parts[pi].trim()
-        if p != "":
-            params.push(p)
-        pi = pi + 1
+    val lowered = _js_parser_lower_params(params_text, d)
+    val params = lowered.names
     val body_start = _js_parser_find_function_body_start_d(expr, pos, d)
     if body_start < 0:
         return JsExpression.ArrowFunction(params: params, body: [], is_arrow: false)
@@ -1315,7 +1299,7 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
     if body_end < 0:
         return JsExpression.ArrowFunction(params: params, body: [], is_arrow: false)
     val body_text = expr.slice(body_start + 1, body_end)
-    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d, body_text), is_arrow: false)
+    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d, lowered.prologue + body_text), is_arrow: false)
 
 fn _js_parser_is_digit(ch: text) -> bool:
     ch >= "0" and ch <= "9"
@@ -1700,6 +1684,39 @@ fn _js_parser_binary_operator_is_unary(expr: text, pos: i64, op: text) -> bool:
                 b == 62 or b == 33 or b == 38 or b == 124 or b == 63 or b == 94 or b == 126)
     true
 
+
+# A parameter list lowered to plain names plus a JS source prologue for the
+# body: `b = 2` -> `if (b === undefined) { b = 2; }`, `...rest` -> a slice of
+# `arguments`, and a destructuring pattern -> a hidden name destructured by a
+# `var`. The interpreter binds parameters by name only, so this keeps ES2015
+# parameters out of the call path.
+class JsLoweredParams:
+    names: [text]
+    prologue: text
+
+fn _js_parser_lower_params(params_text: text, d: i64) -> JsLoweredParams:
+    var names: [text] = []
+    var prologue = ""
+    for raw in _js_parser_split_top_level_d(params_text, ",", d):
+        val p = raw.trim()
+        if p == "":
+            continue
+        val index = names.len()
+        if p.starts_with("..."):
+            val rest_name = p.slice(3, p.byte_len()).trim()
+            prologue = prologue + "var " + rest_name + " = Array.prototype.slice.call(arguments, " + "{index}" + "); "
+            names.push("__simple_rest_" + "{index}")
+            continue
+        val eq = _js_parser_find_top_level_assignment_d(p, d)
+        val target = if eq > 0: p.slice(0, eq).trim() else: p
+        val is_pattern = target.starts_with("{{") or target.starts_with("[")
+        val name = if is_pattern: "__simple_param_" + "{index}" else: target
+        names.push(name)
+        if eq > 0:
+            prologue = prologue + "if (" + name + " === undefined) {{ " + name + " = " + p.slice(eq + 1, p.byte_len()).trim() + "; }} "
+        if is_pattern:
+            prologue = prologue + "var " + target + " = " + name + "; "
+    JsLoweredParams(names: names, prologue: prologue)
 fn _js_parser_find_top_level_assignment_d(expr: text, d: i64) -> i64:
     val n = expr.byte_len()
     var depth = 0
