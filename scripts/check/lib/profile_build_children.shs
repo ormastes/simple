@@ -1,0 +1,42 @@
+# Record successful execve calls in a diagnostic run, with raw output per PID.
+# record_children <workload> <language> <exe> <args...>
+record_children() (
+    _workload=$1; _language=$2; shift 2
+    [ -n "$STRACE_BIN" ] || return 0
+    _trace_dir=$(mktemp -d "$ARTIFACT_DIR/exec-$_language.XXXXXX") || return 1
+
+    # Separate files keep execve paths and return statuses together when
+    # workers execute concurrently. Retain the build log on trace failure.
+    if "$STRACE_BIN" -ff -qq -e trace=execve -o "$_trace_dir/exec" "$@" >"$_trace_dir/command.log" 2>&1; then
+        :
+    else
+        _trace_exit=$?
+        printf 'trace command exited %s\n' "$_trace_exit" >>"$_trace_dir/command.log"
+        return 1
+    fi
+
+    set -- "$_trace_dir"/exec.*
+    if [ ! -f "$1" ]; then
+        printf '%s\n' 'trace produced no exec logs' >>"$_trace_dir/command.log"
+        return 1
+    fi
+    if ! awk -v wk="$_workload" -v lang="$_language" '
+        /^execve\("/ && /=[[:space:]]+0[[:space:]]*$/ {
+            path = $0
+            sub(/^execve\("/, "", path)
+            sub(/".*$/, "", path)
+            n = split(path, parts, "/")
+            count[parts[n]]++
+            total++
+        }
+        END {
+            if (total == 0) exit 1
+            for (exe in count) printf "%s\t%s\t%s\t%s\n", wk, lang, exe, count[exe]
+            printf "%s\t%s\ttotal\t%s\n", wk, lang, total
+        }
+    ' "$@" >"$_trace_dir/counts.tsv"; then
+        printf '%s\n' 'trace produced no successful execve records' >>"$_trace_dir/command.log"
+        return 1
+    fi
+    LC_ALL=C sort "$_trace_dir/counts.tsv" >>"$CHILDREN_TSV"
+)

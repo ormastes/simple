@@ -96,3 +96,28 @@ The shared timer checks passed on native Windows x86-64 and WSL Linux. They star
     python3 scripts/check/tests/test_profile_build_process.py
 
 A native Windows clang compile also passed through the matrix timer. The emitted executable printed the expected message and exited zero. This was a timer smoke test. The local Windows Simple compiler reached SCV admission and returned compile-event-root-create-failed in the WSL-backed smoke checkout. Native Windows Simple build performance still needs a qualified compiler and a supported checkout. The Windows process census and native AArch64 compiler profile remain open.
+
+## Two-module routing control
+
+The pinned provisional compiler for the earlier WSL pilot built a separate tracked entry with a relative import from checkout 8c2e2d822a24f331a5f846d3275aad790fe8a792. A seed used the same imported module and printed a different message. Each route had private project and final-artifact caches and a copy of the earlier runtime cache. The cold target and exact repeat both ran their emitted executables. The following values are one screening pair and its warm-up runs.
+
+| Route | Scenario | Wall seconds | Peak RSS KiB |
+|---|---|---:|---:|
+| Default pool | warmup | 113.361536 | 650076 |
+| Default pool | cold-target | 42.085834 | 242844 |
+| Default pool | exact-repeat | 41.266371 | 241220 |
+| Pool opt-out | warmup | 48.442211 | 247596 |
+| Pool opt-out | cold-target | 15.189268 | 247824 |
+| Pool opt-out | exact-repeat | 4.709650 | 222924 |
+
+The cold logs selected two source files for both routes. Each built both project units and linked. The default rebuilt both units and relinked the exact repeat. The opt-out restored the executable and skipped the worker. Runtime dependency reuse was not independently measured. These results add a multi-module control for the candidate and do not qualify a wider automatic cutoff.
+
+## Process census evidence
+
+The matrix retains the diagnostic build log and individual process traces in the artifact directory. It counts successful execve calls, including the traced root process. A failed diagnostic invocation or missing exec records makes the receipt census unavailable. Run the focused Linux test with strace installed or pass its executable as the first argument.
+
+    sh scripts/check/tests/test_profile_build_children.shs
+
+The Linux test counted two actual Python launches and excluded a failed execve. Its negative controls preserved the existing census after a failed diagnostic command and an invocation that produced no traces.
+
+A separate traced two-module repeat captured 94 successful execs with the default pool and 9 with the opt-out. The compiler image launched 16 times and once, respectively. The default also launched clang four times. Each route made two Git status calls and one ls-files call. The sums of Git process durations were 10.453796 s and 10.785402 s under tracing. These are per-process diagnostic durations. The uninstrumented latency samples are in the preceding table. Raw per-PID logs and Git Trace2 events were retained in the WSL experiment directory.
