@@ -33,7 +33,7 @@ static void check(int cond, const char* what) {
 }
 
 static void check_file_read_scope(void) {
-    const uint8_t payload[4097] = {0x81, [4096] = 0xfe};
+    const uint8_t payload[8193] = {0x81, [8192] = 0xfe};
     const int64_t length = sizeof(payload);
 #if defined(_WIN32)
     long pid = _getpid();
@@ -61,7 +61,7 @@ static void check_file_read_scope(void) {
         int64_t result = rt_io_file_read_all(fd);
         SplArray* bytes = (SplArray*)(uintptr_t)result;
         check(rt_array_len_safe(result) == length &&
-              rt_array_get(bytes, 0) == 0x81 && rt_array_get(bytes, 4096) == 0xfe,
+              rt_array_get(bytes, 0) == 0x81 && rt_array_get(bytes, length - 1) == 0xfe,
               "whole-file read returns the packed data");
         check(rt_heap_aux_live_bytes() - base_aux == length &&
               rt_heap_array_capacity_bytes() - base_cap == length,

@@ -15779,13 +15779,34 @@ int64_t rt_io_file_read_all(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) return rt_core_nil();
     size_t len = 0;
     size_t cap = 4096;
+    size_t planned_length = 0;
     uint8_t* bytes = (uint8_t*)rt_observed_malloc_v1(cap);
     if (!bytes) return rt_core_nil();
     for (;;) {
         if (len == cap) {
             if (cap > SIZE_MAX / 2) { free(bytes); return rt_core_nil(); }
             size_t next_cap = cap * 2;
+#if !defined(_WIN32) && !defined(__simpleos__)
+            if (cap == 4096) {
+                struct stat st;
+                if (fstat((int)fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                    off_t offset = lseek((int)fd, 0, SEEK_CUR);
+                    if (offset >= 0 && offset < st.st_size) {
+                        uint64_t remaining = (uint64_t)(st.st_size - offset);
+                        if (remaining >= cap && remaining < 16 * 1024 * 1024 - len) {
+                            planned_length = len + (size_t)remaining;
+                            next_cap = planned_length + 1;
+                        }
+                    }
+                }
+            }
+#endif
             uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(bytes, next_cap);
+            if (!grown && next_cap != cap * 2) {
+                planned_length = 0;
+                next_cap = cap * 2;
+                grown = (uint8_t*)rt_observed_realloc_v1(bytes, next_cap);
+            }
             if (!grown) { free(bytes); return rt_core_nil(); }
             bytes = grown;
             cap = next_cap;
@@ -15802,7 +15823,7 @@ int64_t rt_io_file_read_all(int64_t fd) {
         free(bytes);
         return rt_core_nil();
     }
-    if (len >= 4 && len <= INT64_MAX &&
+    if (planned_length && len == planned_length && len <= INT64_MAX &&
             rt_core_array_capacity_valid((int64_t)len, RT_CORE_ARRAY_FLAG_BYTES)) {
         /* Give the completed buffer the same logical capacity as the copied array.
          * On shrink failure the input buffer still belongs to the copy path. */
