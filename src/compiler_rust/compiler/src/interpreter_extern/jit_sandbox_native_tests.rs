@@ -740,6 +740,11 @@ const FORGES: &[(&str, &str)] = &[
     ("method on text", "struct P:\n    x: i64\n\nimpl text:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    \"a\".peek(n)\n"),
     // The reviewer's chain: leak an address, then read through it.
     ("leak and peek", "struct Q:\n    y: i64\n\nstruct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    val a: i64 = Q(y: 1234567)\n    E.A.peek(a)\n"),
+    // A match on an `any` value checked the variant index only, so a B value
+    // matched an A pattern and bound B's payload as A's (re-review of 61763460b0a).
+    ("enum confusion", "enum A:\n    Hold(i64)\n\nenum B:\n    Num(any)\n\nfn f(n: i64) -> i64:\n    val v: any = B.Num(5)\n    match v:\n        case A.Hold(p):\n            return 77\n        case _:\n            return -1\n    0\n"),
+    ("enum confusion read", "struct Q:\n    y: i64\n\nstruct P:\n    x: i64\n\nstruct Holder:\n    raw: i64\n\nstruct Boxed:\n    inner: P\n\nenum A:\n    Hold(Boxed)\n\nenum B:\n    Num(any)\n\nfn f(n: i64) -> i64:\n    val target = Q(y: 1234567)\n    val leak: any = target\n    val addr: i64 = leak\n    val h = Holder(raw: addr + n)\n    val v: any = B.Num(h)\n    match v:\n        case A.Hold(b):\n            return b.inner.x\n        case _:\n            return -1\n    0\n"),
+    ("enum confusion write", "struct Q:\n    y: i64\n\nclass P:\n    x: i64\n\n    me set(v: i64):\n        self.x = v\n\nstruct Holder:\n    raw: i64\n\nstruct Boxed:\n    inner: P\n\nenum A:\n    Hold(Boxed)\n\nenum B:\n    Num(any)\n\nfn f(n: i64) -> i64:\n    val target = Q(y: 1234567)\n    val leak: any = target\n    val addr: i64 = leak\n    val h = Holder(raw: addr + n)\n    val v: any = B.Num(h)\n    match v:\n        case A.Hold(b):\n            b.inner.set(4242)\n            return target.y\n        case _:\n            return -1\n    0\n"),
 ];
 
 /// Prints what lowering holds at every flow of the forges and the corpus.

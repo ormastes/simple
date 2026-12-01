@@ -634,6 +634,17 @@ Added in the third round (re-review FIX-FIRST, 2026-12-02):
   packed-`[f64]` branch of `rt_array_sort` polls while armed
   (`a_long_packed_f64_sort_stops_at_the_deadline`).
 
+- **Enum identity on a match.** `rt_enum_check_variant(v, id, disc)` with
+  `id == 0` compares the index only. Lowering takes `id` from the SUBJECT's
+  static type, so a match on `any` passes 0 and a `B.Num(..)` value matched
+  `case A.Hold(b)`, binding B's payload as A's; with the `any` address leak
+  that was arbitrary read and write. The guard refuses an id-0 variant test
+  whose subject is not statically an enum (`enum confusion`,
+  `enum confusion read`, `enum confusion write`). Do not "fix" it by taking
+  the id from the pattern: co-compiled enums carry their flattened owner
+  name's id and the bare pattern name would miss them
+  (`enum_runtime_id_for_slot_pattern`).
+
 Open, measured on the seed built from this change:
 
 - Hostile trust stays refused: the type guard closes the forges it knows,
@@ -649,13 +660,17 @@ Open, measured on the seed built from this change:
   fatal or poll hook inside a runtime function, a trap in a closure called by
   `rt_array_map`, a compiler cut off by the stack guard) leaks what that
   frame owned, and a `Mutex` guard or `RefCell` borrow it held stays taken
-  for the process. Poll sites hold none; the rest is not audited.
+  for the process. Poll sites hold none; the rest is not audited. A
+  contained panic is the same: under `panic=unwind` a `Mutex` its frame held
+  is poisoned, under `panic=abort` it stays locked (not demonstrated in the
+  binary: no reachable panic in an allow-listed function is known).
 - A runtime call linear in its input still runs to completion past the
   deadline: `replace` on a 64 MiB text returned status 2 after 129 ms
   against a 20 ms deadline.
 - 28 runtime text functions view text bytes as `str` without validation;
   a byte-sliced text is not UTF-8, so that is undefined behaviour, bounded
-  only by the panic and fault exits.
+  only by the panic and fault exits. `"héllo".slice(2,3).chars()` loops
+  allocating to the memory budget (TODO 692).
 - Objects allocated outside `track_transient_heap` (and code pages) are not
   freed at cleanup; the refund is measured, so they stay charged.
 - The compile-time stack overflow (a 60,000-term chain) is stopped by the

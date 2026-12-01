@@ -418,7 +418,22 @@ fn walk_expr(ctx: &Ctx<'_>, walk: &mut Walk, expr: &HirExpr) {
         HirExprKind::Yield(_) | HirExprKind::GeneratorCreate { .. } => ctx.unsupported(walk, "generator"),
         HirExprKind::FutureCreate { .. } | HirExprKind::Await(_) => ctx.unsupported(walk, "async operation"),
         HirExprKind::ActorSpawn { .. } => ctx.unsupported(walk, "actor operation"),
-        HirExprKind::BuiltinCall { args, .. } => walk_exprs(ctx, walk, args),
+        HirExprKind::BuiltinCall { name, args } => {
+            // A variant test with enum id 0 checks the index alone, so over a
+            // subject that is not statically an enum (`any`, a struct) a value
+            // of another enum passes and its payload is bound as this
+            // pattern's type. Lowering only knows the identity from the
+            // subject's static type, so refuse what it cannot check.
+            if name == "rt_enum_check_variant"
+                && matches!(args.get(1).map(|id| &id.kind), Some(HirExprKind::Integer(0)))
+                && !args
+                    .first()
+                    .is_some_and(|subject| matches!(ctx.module.types.get(subject.ty), Some(HirType::Enum { .. })))
+            {
+                ctx.unsupported(walk, "enum pattern on a value whose enum is not known statically");
+            }
+            walk_exprs(ctx, walk, args)
+        }
         HirExprKind::ContractOld(inner) => walk_expr(ctx, walk, inner),
         HirExprKind::GpuIntrinsic { .. } | HirExprKind::NeighborAccess { .. } => ctx.unsupported(walk, "GPU operation"),
         HirExprKind::LetIn { local_idx, value, body } => {
