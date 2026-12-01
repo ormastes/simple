@@ -601,6 +601,8 @@ pub fn clear_module_cache() {
     MODULE_EXPORT_OWNERS.with(|cache| cache.borrow_mut().clear());
     MODULE_CLASSES_CACHE.with(|cache| cache.borrow_mut().clear());
     CLASS_NAME_OWNERS.with(|t| t.borrow_mut().clear());
+    ENUM_NAME_OWNERS.with(|t| t.borrow_mut().clear());
+    SHARED_ENUM_STATICS.with(|names| names.borrow_mut().clear());
     FLATTEN_OWNER_CLASSES.with(|t| t.borrow_mut().clear());
     MODULE_FUNCTIONS_CACHE.with(|cache| cache.borrow_mut().clear());
     MODULE_ENUMS_CACHE.with(|cache| cache.borrow_mut().clear());
@@ -1831,6 +1833,56 @@ fn note_class_owner(name: &str, owner: &str) {
     });
 }
 
+thread_local! {
+    /// Every owner that declares an enum of a given bare name. Separate from
+    /// `CLASS_NAME_OWNERS`: an enum and a class sharing a name never rename
+    /// one another.
+    static ENUM_NAME_OWNERS: RefCell<HashMap<String, Vec<Arc<str>>>> = RefCell::new(HashMap::new());
+    /// Bare `Enum__m` names whose enum another module also declares: the first
+    /// owner registered them bare, so a call from a module that sees the other
+    /// `Enum` must resolve through its scope instead of taking the bare entry.
+    /// Empty unless two modules declare an enum of one name; while non-empty,
+    /// every identifier call hashes its name against it.
+    static SHARED_ENUM_STATICS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+pub(crate) fn note_shared_enum_static(bare_name: String) {
+    SHARED_ENUM_STATICS.with(|names| names.borrow_mut().insert(bare_name));
+}
+
+pub(crate) fn is_shared_enum_static(name: &str) -> bool {
+    SHARED_ENUM_STATICS.with(|names| {
+        let names = names.borrow();
+        !names.is_empty() && names.contains(name)
+    })
+}
+
+/// Whether any enum static is shared (see `SHARED_ENUM_STATICS`).
+pub(crate) fn shared_enum_statics_present() -> bool {
+    SHARED_ENUM_STATICS.with(|names| !names.borrow().is_empty())
+}
+
+/// Record `owner` as a declarer of enum `name`.
+pub(crate) fn note_enum_owner(name: &str, owner: &str) {
+    ENUM_NAME_OWNERS.with(|t| {
+        let mut t = t.borrow_mut();
+        let owners = t.entry(name.to_owned()).or_default();
+        if !owners.iter().any(|o| **o == *owner) {
+            owners.push(Arc::from(owner));
+        }
+    });
+}
+
+/// Whether a module other than `owner` already declared an enum named `name`.
+pub(crate) fn enum_name_owned_elsewhere(name: &str, owner: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.iter().any(|o| **o != *owner)))
+}
+
+/// Whether several modules declare an enum named `name`.
+pub(crate) fn enum_name_is_shared(name: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.len() > 1))
+}
+
 pub(crate) fn class_name_is_shared(name: &str) -> bool {
     CLASS_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.len() > 1))
 }
@@ -2556,6 +2608,17 @@ mod class_collision_tests {
         let got = with_exec_module(Some(use_a), || resolve_class_in_scope(&scope, "Vec3"));
         assert!(Arc::ptr_eq(&got.unwrap().unwrap(), &a));
         uncache(&[geo_a, geo_b, use_a]);
+    }
+
+    #[test]
+    fn enum_and_class_census_are_independent() {
+        note_enum_owner("CensusColor", "/census/enum.spl");
+        assert!(!class_name_owned_elsewhere("CensusColor", "/census/class.spl"));
+        note_class_owner("CensusShape", "/census/class.spl");
+        assert!(!enum_name_owned_elsewhere("CensusShape", "/census/enum.spl"));
+        assert!(enum_name_owned_elsewhere("CensusColor", "/census/class.spl"));
+        clear_module_cache();
+        assert!(!enum_name_owned_elsewhere("CensusColor", "/census/class.spl"));
     }
 
     #[test]

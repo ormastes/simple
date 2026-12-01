@@ -1061,6 +1061,56 @@ was removed: it discarded value-returning `merge` results. Bug:
 - Specs: `jit_block_object_release_spec.spl` (RSS budget + escape cases; run
   it with `SIMPLE_MEM_HARDEN=1` too), `object_release_tests.rs`.
 
+## 2026-12-02 — object release through borrowing receivers and arguments (todo 611)
+
+- `object_borrow.rs` -> `BorrowSummary.obj_params`: per function or `T.m`
+  method, which struct/class params are only BORROWED (every mention a
+  field-chain root via `local_escapes_except`, or lent on to another
+  borrowing receiver/direct-call param; greatest fixpoint). `ReleaseScan`
+  then admits `p.m(..)` (`lent_receiver`) and `f(.., p, ..)`
+  (`borrowed_call_arg`) for an object candidate.
+- Trap: the summary is HIR, the dispatch is chosen later. Lowering re-checks
+  each lend in the releasing function AND in every summarized body
+  (`borrowed_obj_params`): receiver -> `last_plain_method` set only by the
+  two final `MethodCallStatic` arms; argument -> `last_plain_call`.
+  Mismatch = hard `internal:` error (`check_object_lend`), never a late
+  demotion: an exit-edge release inside an inner loop may already be
+  emitted.
+- Trap: a `p.m = v` target can stay a `MethodCall` (property setter, by-name
+  store); it is never a lend on either side.
+- Trap: a trait-typed parameter (`Sq` into `Area`) is refused by the exact
+  `arg.ty == param.ty == local_ty` rule, not by the summary.
+- (Fix 3) Method arguments: `q.m(.., p, ..)` lends `p` to position `pos + 1`
+  of the static `Q.m` (`lent_method_arg`; the lowering re-check lists arg
+  positions too).
+- (Fix 3) Class factories: `compute_fresh_objects` (greatest fixpoint) ->
+  `BorrowSummary.fresh_objects`; the caller releases `val p = f(..)` like a
+  literal once `last_plain_call` confirms the register. Classes only
+  (`!copies_as_value_struct`, never two mechanisms for one slot), no
+  `@inject` ctor types, no `$dupN`. Trap: the factory body may be lowered
+  from a rewritten clone, so `arm_fresh_object_checks` re-derives its shape
+  from the lowered tree and confirms every result source in `lower_expr`
+  (`fresh_obj_pending`), failing closed. Trap: `return_leaves` does not
+  enumerate an if-STATEMENT tail; write `return` or an if-expression.
+- Not covered: static/method factories, site-J entry copies, field values of
+  a freed block, value-struct temporaries, array/string module-init locals.
+- Specs: `jit_receiver_object_release_spec.spl` (red on `dfb9e76b`, run plain
+  AND with HARDEN), `it_loop_receiver_release.spl` (it-denial),
+  `object_release_tests.rs`. Fix 3: `jit_factory_object_release_spec.spl`.
+- Fix 4 (temporaries): `object_borrow::compute_temp_object_releases` plans
+  address-keyed (consumer -> temporaries); `lower_expr` records the temp's
+  register (`record_temp_object`), the consumer arm frees it after checking
+  the EMITTED instruction (`release_temp_objects`: `FieldGet` object or a
+  `Call`/`MethodCallStatic` operand at a borrowed position). Unconfirmed =
+  not freed, never `internal:`. Module-init functions admit object locals
+  only (their `Let`s come from global-initializer expressions). Spec:
+  `jit_temporary_object_release_spec.spl`.
+- Traps: a module-level `val r = _rss_kb()` is a global initialised BEFORE
+  the spec-entry `main` runs the top-level loop, so two such reads are equal;
+  `/usr/bin/time %M` of `bin/simple test` is the daemon client unless the log
+  says "running directly"; a spec factory named `mk` is never summarized
+  (use `make_pt`).
+
 ## 2026-12-01 — `return` inside a lambda or an inlined `it` is scoped to it
 
 Two lowering contexts look like a function body but are not one. (1) A lambda

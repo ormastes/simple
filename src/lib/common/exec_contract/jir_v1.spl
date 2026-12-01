@@ -1,0 +1,601 @@
+#![allow(primitive_api)] # JIR v1 wire container: type codes, opcodes, register indexes and lengths are wire scalars
+# MDSOC: feature dimension
+# JIR v1: the narrow, versioned IR container a language provider hands to the
+# seed JIT. Producer side: model, encoder and validator, in pure Simple.
+#
+# Design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md §8.
+# Seed twin (decodes, re-validates, lowers): src/compiler_rust/compiler/src/
+# interpreter_extern/jit_jir.rs. The seed trusts nothing this file checked.
+#
+# Container, little-endian:
+#   header (40 bytes): "SJIR", version u32 = 1, language u32, semantic_version
+#     u32, target_id u64, host_abi_id u64, section_count u32, total_length u32
+#   sections in ascending id order, each `id u32, length u32, payload`:
+#     1 types      count u32; each: param_count u32, param type u8.., result u8
+#     2 imports    count u32; each: op_id u32, signature u32, effects u32
+#     3 memories   count u32 (0 or 1); each: min_pages u32, max_pages u32
+#     4 functions  count u32; each: signature u32, local_count u32, local type
+#                  u8.., block_count u32; each block: inst_count u32,
+#                  instructions, terminator
+#     5 evidence   count u32 (= function count); each: flags u8 (bit 0 = entry
+#                  counter in the function prologue)
+# Registers are numbered parameters first, then locals. They are typed and
+# mutable; every read must follow a write on every path from the entry block.
+#
+# Type codes: I32 1, I64 2, F32 3, F64 4, Bool 5; a result may also be Unit 9
+# (the AbiValueKind codes). Opcode and terminator numbers below are frozen for
+# version 1, including the phase-A operations no producer here emits yet.
+
+pub val JIR_VERSION: i64 = 1
+pub val JIR_HEADER_LEN: i64 = 40
+
+pub val JIR_SECTION_TYPES: i64 = 1
+pub val JIR_SECTION_IMPORTS: i64 = 2
+pub val JIR_SECTION_MEMORIES: i64 = 3
+pub val JIR_SECTION_FUNCTIONS: i64 = 4
+pub val JIR_SECTION_EVIDENCE: i64 = 5
+
+pub val JIR_TYPE_I32: i64 = 1
+pub val JIR_TYPE_I64: i64 = 2
+pub val JIR_TYPE_F32: i64 = 3
+pub val JIR_TYPE_F64: i64 = 4
+pub val JIR_TYPE_BOOL: i64 = 5
+pub val JIR_TYPE_UNIT: i64 = 9
+
+# Instructions. `dst, a, b` are register indexes (u32 each).
+pub val JIR_OP_CONST_I32: i64 = 0x01
+pub val JIR_OP_CONST_I64: i64 = 0x02   # dst, imm i64
+pub val JIR_OP_CONST_F32: i64 = 0x03
+pub val JIR_OP_CONST_F64: i64 = 0x04
+pub val JIR_OP_CONST_BOOL: i64 = 0x05  # dst, imm u8 (0 or 1)
+pub val JIR_OP_COPY: i64 = 0x06        # dst, src
+pub val JIR_OP_ADD: i64 = 0x10         # dst, a, b; wrapping
+pub val JIR_OP_SUB: i64 = 0x11
+pub val JIR_OP_MUL: i64 = 0x12
+pub val JIR_OP_DIV_S: i64 = 0x13       # traps on zero and on MIN / -1
+pub val JIR_OP_DIV_U: i64 = 0x14       # traps on zero
+pub val JIR_OP_REM_S: i64 = 0x15       # traps on zero; MIN % -1 = 0
+pub val JIR_OP_REM_U: i64 = 0x16       # traps on zero
+pub val JIR_OP_AND: i64 = 0x17
+pub val JIR_OP_OR: i64 = 0x18
+pub val JIR_OP_XOR: i64 = 0x19
+pub val JIR_OP_SHL: i64 = 0x1A         # count masked to the operand width
+pub val JIR_OP_SHR_S: i64 = 0x1B
+pub val JIR_OP_SHR_U: i64 = 0x1C
+pub val JIR_OP_ROTL: i64 = 0x1D
+pub val JIR_OP_ROTR: i64 = 0x1E
+pub val JIR_OP_CLZ: i64 = 0x20
+pub val JIR_OP_CTZ: i64 = 0x21
+pub val JIR_OP_POPCNT: i64 = 0x22
+pub val JIR_OP_EQ: i64 = 0x30          # dst (Bool), a, b
+pub val JIR_OP_NE: i64 = 0x31
+pub val JIR_OP_LT_S: i64 = 0x32
+pub val JIR_OP_LT_U: i64 = 0x33
+pub val JIR_OP_LE_S: i64 = 0x34
+pub val JIR_OP_LE_U: i64 = 0x35
+pub val JIR_OP_GT_S: i64 = 0x36
+pub val JIR_OP_GT_U: i64 = 0x37
+pub val JIR_OP_GE_S: i64 = 0x38
+pub val JIR_OP_GE_U: i64 = 0x39
+# 0x40..0x42 integer width conversions, 0x50..0x53 float arithmetic,
+# 0x58..0x5D float comparisons, 0x60..0x65 float conversions.
+pub val JIR_OP_SELECT: i64 = 0x70
+pub val JIR_OP_CALL: i64 = 0x78
+pub val JIR_OP_HOST_CALL: i64 = 0x79
+
+pub val JIR_TERM_RET: i64 = 0x01       # has_value u8, then reg u32 when 1
+pub val JIR_TERM_JUMP: i64 = 0x02      # block u32
+pub val JIR_TERM_BRANCH: i64 = 0x03    # cond reg, then block, else block
+pub val JIR_TERM_SWITCH: i64 = 0x04    # reg, case_count, (value i64, block u32).., default block
+pub val JIR_TERM_TRAP: i64 = 0x05      # code u32, non-zero
+
+pub val JIR_EVIDENCE_ENTRY_COUNTER: i64 = 0x01
+
+# Stable refusal codes, the same numbers the seed reports as `E-JIR-<code>`.
+pub val JIR_E_TYPE_CODE: i64 = 10
+pub val JIR_E_SIGNATURE_INDEX: i64 = 11
+pub val JIR_E_LIMIT: i64 = 12
+pub val JIR_E_OPCODE: i64 = 20
+pub val JIR_E_REGISTER_INDEX: i64 = 21
+pub val JIR_E_OPERAND_TYPE: i64 = 22
+pub val JIR_E_UNDEFINED_REGISTER: i64 = 23
+pub val JIR_E_BLOCK_INDEX: i64 = 24
+pub val JIR_E_TERMINATOR: i64 = 25
+pub val JIR_E_RETURN_TYPE: i64 = 26
+pub val JIR_E_NO_BLOCKS: i64 = 27
+pub val JIR_E_HEADER_FIELD: i64 = 28
+pub val JIR_E_IMMEDIATE: i64 = 30
+pub val JIR_E_SWITCH_DUPLICATE: i64 = 31
+pub val JIR_E_TRAP_CODE: i64 = 32
+pub val JIR_E_NOT_LOWERED: i64 = 900
+
+pub struct JirSignature:
+    params: [i64]
+    result: i64
+
+pub struct JirInst:
+    op: i64
+    dst: i64
+    a: i64
+    b: i64
+    imm: i64
+
+pub struct JirTerminator:
+    tag: i64
+    reg: i64
+    target: i64
+    other: i64
+    case_values: [i64]
+    case_blocks: [i64]
+    code: i64
+
+pub struct JirBlock:
+    insts: [JirInst]
+    term: JirTerminator
+
+pub struct JirFunction:
+    signature: i64
+    locals: [i64]
+    blocks: [JirBlock]
+    entry_counter: bool
+
+pub struct JirModule:
+    language: i64
+    semantic_version: i64
+    target_id: i64
+    host_abi_id: i64
+    signatures: [JirSignature]
+    functions: [JirFunction]
+
+pub struct JirLimits:
+    max_functions: i64
+    max_blocks: i64
+    max_instructions: i64
+    max_registers: i64
+
+# The seed's hard caps. A caller may only lower them. `max_blocks` and
+# `max_instructions` are totals over the module, charged as
+# `jir_lowered_block_count` and `jir_instruction_units`; a single function's
+# JIR block count and its registers are capped too.
+pub fn jir_limits_hard() -> JirLimits:
+    JirLimits(max_functions: 1024, max_blocks: 4096, max_instructions: 65536, max_registers: 1024)
+
+pub fn jir_const_i64(dst: i64, value: i64) -> JirInst:
+    JirInst(op: JIR_OP_CONST_I64, dst: dst, a: 0, b: 0, imm: value)
+
+pub fn jir_const_bool(dst: i64, value: bool) -> JirInst:
+    var imm = 0
+    if value:
+        imm = 1
+    JirInst(op: JIR_OP_CONST_BOOL, dst: dst, a: 0, b: 0, imm: imm)
+
+pub fn jir_copy(dst: i64, src: i64) -> JirInst:
+    JirInst(op: JIR_OP_COPY, dst: dst, a: src, b: 0, imm: 0)
+
+# Binary arithmetic or a comparison: `dst = a op b`.
+pub fn jir_op(op: i64, dst: i64, a: i64, b: i64) -> JirInst:
+    JirInst(op: op, dst: dst, a: a, b: b, imm: 0)
+
+pub fn jir_ret(reg: i64) -> JirTerminator:
+    JirTerminator(tag: JIR_TERM_RET, reg: reg, target: 0, other: 0, case_values: [], case_blocks: [], code: 1)
+
+# `code` doubles as the has-value flag of a ret.
+pub fn jir_ret_unit() -> JirTerminator:
+    JirTerminator(tag: JIR_TERM_RET, reg: 0, target: 0, other: 0, case_values: [], case_blocks: [], code: 0)
+
+pub fn jir_jump(block: i64) -> JirTerminator:
+    JirTerminator(tag: JIR_TERM_JUMP, reg: 0, target: block, other: 0, case_values: [], case_blocks: [], code: 0)
+
+pub fn jir_branch(cond: i64, then_block: i64, else_block: i64) -> JirTerminator:
+    JirTerminator(tag: JIR_TERM_BRANCH, reg: cond, target: then_block, other: else_block, case_values: [], case_blocks: [], code: 0)
+
+pub fn jir_switch(reg: i64, case_values: [i64], case_blocks: [i64], default_block: i64) -> JirTerminator:
+    JirTerminator(tag: JIR_TERM_SWITCH, reg: reg, target: default_block, other: 0, case_values: case_values, case_blocks: case_blocks, code: 0)
+
+pub fn jir_trap(code: i64) -> JirTerminator:
+    JirTerminator(tag: JIR_TERM_TRAP, reg: 0, target: 0, other: 0, case_values: [], case_blocks: [], code: code)
+
+# --- classification ---------------------------------------------------------
+
+fn _jir_is_value_type(code: i64) -> bool:
+    code >= JIR_TYPE_I32 and code <= JIR_TYPE_BOOL
+
+fn _jir_is_binary(op: i64) -> bool:
+    op >= JIR_OP_ADD and op <= JIR_OP_SHR_U
+
+fn _jir_is_compare(op: i64) -> bool:
+    op >= JIR_OP_EQ and op <= JIR_OP_GE_U
+
+# Phase-A operations with a frozen number that the seed does not lower yet.
+fn _jir_is_reserved(op: i64) -> bool:
+    if op == JIR_OP_CONST_I32 or op == JIR_OP_CONST_F32 or op == JIR_OP_CONST_F64: return true
+    if op == JIR_OP_ROTL or op == JIR_OP_ROTR: return true
+    if op >= JIR_OP_CLZ and op <= JIR_OP_POPCNT: return true
+    if op >= 0x40 and op <= 0x42: return true
+    if op >= 0x50 and op <= 0x53: return true
+    if op >= 0x58 and op <= 0x5D: return true
+    if op >= 0x60 and op <= 0x65: return true
+    op == JIR_OP_SELECT or op == JIR_OP_CALL or op == JIR_OP_HOST_CALL
+
+# --- encoder ----------------------------------------------------------------
+
+fn _jir_put(bytes: [u8], value: i64, width: i64) -> [u8]:
+    var output = bytes
+    var index = 0
+    while index < width:
+        output.push(((value >> (index * 8)) & 255) as u8)
+        index = index + 1
+    output
+
+fn _jir_append(bytes: [u8], more: [u8]) -> [u8]:
+    var output = bytes
+    for byte in more:
+        output.push(byte)
+    output
+
+fn _jir_encode_inst(bytes: [u8], inst: JirInst) -> [u8]:
+    var output = _jir_put(bytes, inst.op, 1)
+    output = _jir_put(output, inst.dst, 4)
+    if inst.op == JIR_OP_CONST_I64:
+        return _jir_put(output, inst.imm, 8)
+    if inst.op == JIR_OP_CONST_BOOL:
+        return _jir_put(output, inst.imm, 1)
+    output = _jir_put(output, inst.a, 4)
+    if inst.op == JIR_OP_COPY:
+        return output
+    _jir_put(output, inst.b, 4)
+
+fn _jir_encode_term(bytes: [u8], term: JirTerminator) -> [u8]:
+    var output = _jir_put(bytes, term.tag, 1)
+    if term.tag == JIR_TERM_RET:
+        output = _jir_put(output, term.code, 1)
+        if term.code == 1:
+            output = _jir_put(output, term.reg, 4)
+        return output
+    if term.tag == JIR_TERM_JUMP:
+        return _jir_put(output, term.target, 4)
+    if term.tag == JIR_TERM_BRANCH:
+        output = _jir_put(output, term.reg, 4)
+        output = _jir_put(output, term.target, 4)
+        return _jir_put(output, term.other, 4)
+    if term.tag == JIR_TERM_SWITCH:
+        output = _jir_put(output, term.reg, 4)
+        output = _jir_put(output, term.case_values.len(), 4)
+        for index in 0..term.case_values.len():
+            output = _jir_put(output, term.case_values[index], 8)
+            output = _jir_put(output, term.case_blocks[index], 4)
+        return _jir_put(output, term.target, 4)
+    _jir_put(output, term.code, 4)
+
+fn _jir_types_payload(module: JirModule) -> [u8]:
+    var payload: [u8] = []
+    payload = _jir_put(payload, module.signatures.len(), 4)
+    for signature in module.signatures:
+        payload = _jir_put(payload, signature.params.len(), 4)
+        for code in signature.params:
+            payload = _jir_put(payload, code, 1)
+        payload = _jir_put(payload, signature.result, 1)
+    payload
+
+fn _jir_functions_payload(module: JirModule) -> [u8]:
+    var payload: [u8] = []
+    payload = _jir_put(payload, module.functions.len(), 4)
+    for function in module.functions:
+        payload = _jir_put(payload, function.signature, 4)
+        payload = _jir_put(payload, function.locals.len(), 4)
+        for code in function.locals:
+            payload = _jir_put(payload, code, 1)
+        payload = _jir_put(payload, function.blocks.len(), 4)
+        for block in function.blocks:
+            payload = _jir_put(payload, block.insts.len(), 4)
+            for inst in block.insts:
+                payload = _jir_encode_inst(payload, inst)
+            payload = _jir_encode_term(payload, block.term)
+    payload
+
+fn _jir_wants_evidence(module: JirModule) -> bool:
+    for function in module.functions:
+        if function.entry_counter: return true
+    false
+
+fn _jir_evidence_payload(module: JirModule) -> [u8]:
+    var payload: [u8] = []
+    payload = _jir_put(payload, module.functions.len(), 4)
+    for function in module.functions:
+        if function.entry_counter:
+            payload = _jir_put(payload, JIR_EVIDENCE_ENTRY_COUNTER, 1)
+        else:
+            payload = _jir_put(payload, 0, 1)
+    payload
+
+fn _jir_section(body: [u8], id: i64, payload: [u8]) -> [u8]:
+    var output = _jir_put(body, id, 4)
+    output = _jir_put(output, payload.len(), 4)
+    _jir_append(output, payload)
+
+# Encode a module. The evidence section is written only when some function
+# asks for an entry counter. Encoding does not validate: call `jir_validate`.
+pub fn jir_encode(module: JirModule) -> [u8]:
+    var body: [u8] = []
+    var section_count = 2
+    body = _jir_section(body, JIR_SECTION_TYPES, _jir_types_payload(module))
+    body = _jir_section(body, JIR_SECTION_FUNCTIONS, _jir_functions_payload(module))
+    if _jir_wants_evidence(module):
+        body = _jir_section(body, JIR_SECTION_EVIDENCE, _jir_evidence_payload(module))
+        section_count = 3
+    var output: [u8] = [0x53u8, 0x4Au8, 0x49u8, 0x52u8]
+    output = _jir_put(output, JIR_VERSION, 4)
+    output = _jir_put(output, module.language, 4)
+    output = _jir_put(output, module.semantic_version, 4)
+    output = _jir_put(output, module.target_id, 8)
+    output = _jir_put(output, module.host_abi_id, 8)
+    output = _jir_put(output, section_count, 4)
+    output = _jir_put(output, JIR_HEADER_LEN + body.len(), 4)
+    _jir_append(output, body)
+
+# Limits blob of the seed entry: four little-endian u32.
+pub fn jir_encode_limits(limits: JirLimits) -> [u8]:
+    var output: [u8] = []
+    output = _jir_put(output, limits.max_functions, 4)
+    output = _jir_put(output, limits.max_blocks, 4)
+    output = _jir_put(output, limits.max_instructions, 4)
+    _jir_put(output, limits.max_registers, 4)
+
+# Typed call descriptor of a signature: parameter kinds, then the result kind.
+pub fn jir_call_descriptor(signature: JirSignature) -> [u8]:
+    var output: [u8] = []
+    for code in signature.params:
+        output = _jir_put(output, code, 1)
+    _jir_put(output, signature.result, 1)
+
+# --- validator --------------------------------------------------------------
+
+fn _jir_reg_types(module: JirModule, function: JirFunction) -> [i64]:
+    var types: [i64] = []
+    for code in module.signatures[function.signature].params:
+        types.push(code)
+    for code in function.locals:
+        types.push(code)
+    types
+
+# 0 when `reg` exists and has type `want`, otherwise the refusal code.
+fn _jir_expect(types: [i64], reg: i64, want: i64) -> i64:
+    if reg < 0 or reg >= types.len(): return JIR_E_REGISTER_INDEX
+    if types[reg] != want: return JIR_E_OPERAND_TYPE
+    0
+
+fn _jir_check_inst(types: [i64], inst: JirInst) -> i64:
+    if inst.op == JIR_OP_CONST_I64:
+        return _jir_expect(types, inst.dst, JIR_TYPE_I64)
+    if inst.op == JIR_OP_CONST_BOOL:
+        if inst.imm != 0 and inst.imm != 1: return JIR_E_IMMEDIATE
+        return _jir_expect(types, inst.dst, JIR_TYPE_BOOL)
+    if inst.op == JIR_OP_COPY:
+        if inst.a < 0 or inst.a >= types.len(): return JIR_E_REGISTER_INDEX
+        return _jir_expect(types, inst.dst, types[inst.a])
+    if _jir_is_binary(inst.op) or _jir_is_compare(inst.op):
+        val left = _jir_expect(types, inst.a, JIR_TYPE_I64)
+        if left != 0: return left
+        val right = _jir_expect(types, inst.b, JIR_TYPE_I64)
+        if right != 0: return right
+        if _jir_is_compare(inst.op):
+            return _jir_expect(types, inst.dst, JIR_TYPE_BOOL)
+        return _jir_expect(types, inst.dst, JIR_TYPE_I64)
+    if _jir_is_reserved(inst.op): return JIR_E_NOT_LOWERED
+    JIR_E_OPCODE
+
+fn _jir_check_block_index(block_count: i64, block: i64) -> i64:
+    if block < 0 or block >= block_count: return JIR_E_BLOCK_INDEX
+    0
+
+fn _jir_check_term(types: [i64], block_count: i64, result: i64, term: JirTerminator) -> i64:
+    if term.tag == JIR_TERM_RET:
+        if term.code != 0 and term.code != 1: return JIR_E_IMMEDIATE
+        if term.code == 0:
+            if result != JIR_TYPE_UNIT: return JIR_E_RETURN_TYPE
+            return 0
+        if term.reg < 0 or term.reg >= types.len(): return JIR_E_REGISTER_INDEX
+        if types[term.reg] != result: return JIR_E_RETURN_TYPE
+        return 0
+    if term.tag == JIR_TERM_JUMP:
+        return _jir_check_block_index(block_count, term.target)
+    if term.tag == JIR_TERM_BRANCH:
+        val cond = _jir_expect(types, term.reg, JIR_TYPE_BOOL)
+        if cond != 0: return cond
+        val then_block = _jir_check_block_index(block_count, term.target)
+        if then_block != 0: return then_block
+        return _jir_check_block_index(block_count, term.other)
+    if term.tag == JIR_TERM_SWITCH:
+        val discriminant = _jir_expect(types, term.reg, JIR_TYPE_I64)
+        if discriminant != 0: return discriminant
+        val default_block = _jir_check_block_index(block_count, term.target)
+        if default_block != 0: return default_block
+        if term.case_values.len() != term.case_blocks.len(): return JIR_E_TERMINATOR
+        for index in 0..term.case_values.len():
+            val target = _jir_check_block_index(block_count, term.case_blocks[index])
+            if target != 0: return target
+            for earlier in 0..index:
+                if term.case_values[earlier] == term.case_values[index]: return JIR_E_SWITCH_DUPLICATE
+        return 0
+    if term.tag == JIR_TERM_TRAP:
+        if term.code <= 0: return JIR_E_TRAP_CODE
+        return 0
+    JIR_E_TERMINATOR
+
+fn _jir_successors(term: JirTerminator) -> [i64]:
+    if term.tag == JIR_TERM_JUMP: return [term.target]
+    if term.tag == JIR_TERM_BRANCH: return [term.target, term.other]
+    if term.tag == JIR_TERM_SWITCH:
+        var targets: [i64] = []
+        for block in term.case_blocks:
+            targets.push(block)
+        targets.push(term.target)
+        return targets
+    []
+
+fn _jir_inst_reads_a(inst: JirInst) -> bool:
+    inst.op == JIR_OP_COPY or _jir_is_binary(inst.op) or _jir_is_compare(inst.op)
+
+fn _jir_inst_reads_b(inst: JirInst) -> bool:
+    _jir_is_binary(inst.op) or _jir_is_compare(inst.op)
+
+fn _jir_term_reads(term: JirTerminator) -> bool:
+    if term.tag == JIR_TERM_RET: return term.code == 1
+    term.tag == JIR_TERM_BRANCH or term.tag == JIR_TERM_SWITCH
+
+# Every register is written before it is read on every path from the entry
+# block. Forward dataflow over definitely-assigned sets, one flat bool array of
+# `block_count * reg_count`; parameters start defined. A block the entry cannot
+# reach is not checked here (its index and type rules still are).
+fn _jir_check_definite_assignment(function: JirFunction, param_count: i64, reg_count: i64) -> i64:
+    val block_count = function.blocks.len()
+    var defined: [bool] = []
+    var visited: [bool] = []
+    for block in 0..block_count:
+        visited.push(false)
+        for reg in 0..reg_count:
+            defined.push(block == 0 and reg < param_count)
+    visited[0] = true
+    var worklist: [i64] = [0]
+    while worklist.len() > 0:
+        val index = worklist[worklist.len() - 1]
+        worklist.pop()
+        var state: [bool] = []
+        for reg in 0..reg_count:
+            state.push(defined[index * reg_count + reg])
+        for inst in function.blocks[index].insts:
+            state[inst.dst] = true
+        for target in _jir_successors(function.blocks[index].term):
+            if not visited[target]:
+                visited[target] = true
+                for reg in 0..reg_count:
+                    defined[target * reg_count + reg] = state[reg]
+                worklist.push(target)
+            else:
+                var changed = false
+                for reg in 0..reg_count:
+                    if defined[target * reg_count + reg] and not state[reg]:
+                        defined[target * reg_count + reg] = false
+                        changed = true
+                if changed:
+                    worklist.push(target)
+    for index in 0..block_count:
+        if visited[index]:
+            var state: [bool] = []
+            for reg in 0..reg_count:
+                state.push(defined[index * reg_count + reg])
+            for inst in function.blocks[index].insts:
+                if _jir_inst_reads_a(inst) and not state[inst.a]: return JIR_E_UNDEFINED_REGISTER
+                if _jir_inst_reads_b(inst) and not state[inst.b]: return JIR_E_UNDEFINED_REGISTER
+                state[inst.dst] = true
+            val term = function.blocks[index].term
+            if _jir_term_reads(term) and not state[term.reg]: return JIR_E_UNDEFINED_REGISTER
+    0
+
+fn _jir_check_function(module: JirModule, function: JirFunction, limits: JirLimits) -> i64:
+    if function.signature < 0 or function.signature >= module.signatures.len(): return JIR_E_SIGNATURE_INDEX
+    val signature = module.signatures[function.signature]
+    for code in function.locals:
+        if not _jir_is_value_type(code): return JIR_E_TYPE_CODE
+    val types = _jir_reg_types(module, function)
+    if types.len() > limits.max_registers: return JIR_E_LIMIT
+    val block_count = function.blocks.len()
+    if block_count == 0: return JIR_E_NO_BLOCKS
+    if block_count > limits.max_blocks: return JIR_E_LIMIT
+    for block in function.blocks:
+        for inst in block.insts:
+            val inst_code = _jir_check_inst(types, inst)
+            if inst_code != 0: return inst_code
+        val term_code = _jir_check_term(types, block_count, signature.result, block.term)
+        if term_code != 0: return term_code
+    _jir_check_definite_assignment(function, signature.params.len(), types.len())
+
+# What one function charges against `max_instructions`, a module total: its
+# instructions, its switch cases and its local registers.
+pub fn jir_instruction_units(function: JirFunction) -> i64:
+    var units = function.locals.len()
+    for block in function.blocks:
+        units = units + block.insts.len() + block.term.case_values.len()
+    units
+
+fn _jir_switch_has_negative_case(term: JirTerminator) -> bool:
+    if term.tag != JIR_TERM_SWITCH: return false
+    for value in term.case_values:
+        if value < 0: return true
+    false
+
+fn _jir_push_unique(codes: [i64], code: i64) -> [i64]:
+    for existing in codes:
+        if existing == code: return codes
+    var output = codes
+    output.push(code)
+    output
+
+# What one function charges against `max_blocks`, a module total: the blocks
+# the seed's lowering produces, not the JIR blocks. That is the prologue, one
+# per JIR block, three per `div_s`, one per `div_u`/`rem_s`/`rem_u`, the extra
+# compare blocks of a switch with a negative case, and one per distinct trap
+# code (1 divide by zero, 2 overflow, and each `trap` terminator's code).
+pub fn jir_lowered_block_count(function: JirFunction) -> i64:
+    var count = 1 + function.blocks.len()
+    var trap_codes: [i64] = []
+    for block in function.blocks:
+        for inst in block.insts:
+            if inst.op == JIR_OP_DIV_S:
+                count = count + 3
+                trap_codes = _jir_push_unique(trap_codes, 1)
+                trap_codes = _jir_push_unique(trap_codes, 2)
+            if inst.op == JIR_OP_REM_S:
+                # zero check, then the -1 split: zero, remainder, join
+                count = count + 4
+                trap_codes = _jir_push_unique(trap_codes, 1)
+            if inst.op == JIR_OP_DIV_U or inst.op == JIR_OP_REM_U:
+                count = count + 1
+                trap_codes = _jir_push_unique(trap_codes, 1)
+        if _jir_switch_has_negative_case(block.term):
+            count = count + block.term.case_values.len() - 1
+        if block.term.tag == JIR_TERM_TRAP:
+            trap_codes = _jir_push_unique(trap_codes, block.term.code)
+    count + trap_codes.len()
+
+# The types the seed lowers today: i64 parameters, an i64 or unit result, and
+# i64 or bool registers.
+fn _jir_check_lowerable(module: JirModule) -> i64:
+    for function in module.functions:
+        val signature = module.signatures[function.signature]
+        for code in signature.params:
+            if code != JIR_TYPE_I64: return JIR_E_NOT_LOWERED
+        if signature.result != JIR_TYPE_I64 and signature.result != JIR_TYPE_UNIT: return JIR_E_NOT_LOWERED
+        for code in function.locals:
+            if code != JIR_TYPE_I64 and code != JIR_TYPE_BOOL: return JIR_E_NOT_LOWERED
+    0
+
+# Producer-side validation: 0 when the seed is expected to accept the module,
+# otherwise the refusal code the seed would report (`E-JIR-<code>`). The seed
+# repeats every check on the encoded bytes.
+pub fn jir_validate(module: JirModule, limits: JirLimits) -> i64:
+    if module.language < 1 or module.language > 4: return JIR_E_HEADER_FIELD
+    for signature in module.signatures:
+        if signature.params.len() > limits.max_registers: return JIR_E_LIMIT
+        for code in signature.params:
+            if not _jir_is_value_type(code): return JIR_E_TYPE_CODE
+        if not _jir_is_value_type(signature.result) and signature.result != JIR_TYPE_UNIT: return JIR_E_TYPE_CODE
+    if module.functions.len() > limits.max_functions: return JIR_E_LIMIT
+    var instruction_units = 0
+    for function in module.functions:
+        instruction_units = instruction_units + jir_instruction_units(function)
+    if instruction_units > limits.max_instructions: return JIR_E_LIMIT
+    for function in module.functions:
+        val code = _jir_check_function(module, function, limits)
+        if code != 0: return code
+    var lowered_blocks = 0
+    for function in module.functions:
+        lowered_blocks = lowered_blocks + jir_lowered_block_count(function)
+    if lowered_blocks > limits.max_blocks: return JIR_E_LIMIT
+    _jir_check_lowerable(module)
+
+# Text form of a refusal code, as the seed prints it before the detail.
+pub fn jir_error_text(code: i64) -> text:
+    if code < 10: return "E-JIR-00{code}"
+    if code < 100: return "E-JIR-0{code}"
+    "E-JIR-{code}"

@@ -397,17 +397,72 @@ raw address). The implementation PR must either add these to the lowering
 target or lower them to explicit compare-and-branch-to-trap sequences, and must
 say which.
 
-### 8.4 Externs (design vocabulary; final shapes are the seed lane's)
+### 8.4 Externs (phase A, as implemented)
+
+Source: `src/compiler_rust/compiler/src/interpreter_extern/jit_jir.rs`.
+`handle` is an `rt_jit_create` handle. `module_id` is chosen by the caller and
+is unique per handle; a function index is an index inside that module.
 
 ```
-rt_jit_compile_ir(handle: i64, module: [u8], limits: [u8]) -> text
-    # "" on success; otherwise "E-JIR-<code>: <detail>". Nothing is published on error.
+rt_jit_compile_ir(handle: i64, module_id: i64, module: [u8], limits: [u8]) -> text
+    # "" on success; otherwise "E-JIR-<code>: <detail>". Nothing is compiled or
+    # recorded on a refusal, and the module id stays free.
+    # limits = [] for the hard caps, or four little-endian u32
+    # (functions, blocks, instructions, registers), each no larger than its cap.
 rt_jit_ir_function_count(handle: i64, module_id: i64) -> i64
-rt_jit_call_desc(handle: i64, function_index: i64, desc: [u8], args: [u8], result: [u8]) -> i64
-    # desc = typed call descriptor (ABI kinds for params/result); args/result are
-    # fixed-width little-endian slots. Return = 0 ok, or a trap/error code.
-rt_jit_entry_count(handle: i64, function_index: i64) -> i64     # evidence, §9
+    # function count, or -1 when the module is not compiled on this handle
+rt_jit_call_desc(handle: i64, module_id: i64, function_index: i64,
+                 desc: [u8], args: [i64]) -> [i64]
+    # desc = parameter kind codes, then the result kind code.
+    # Returns [status, value].
+rt_jit_entry_count(handle: i64, module_id: i64, function_index: i64) -> i64
+    # evidence, §9: 0 for a function compiled without the evidence flag,
+    # -1 for an unknown module or function
 ```
+
+`rt_jit_call_desc` status:
+
+| Status | Meaning |
+|---|---|
+| 0 | returned; `value` is the result (0 for a unit result) |
+| > 0 | trap code; `value` is 0. 1 = integer divide by zero, 2 = integer overflow, otherwise the producer's `trap(code)`. Provisional until the seed sandbox lane defines the shared table (§8.5) |
+| -1 | unknown module or function; no code entered |
+| -2 | descriptor differs from the compiled signature; no code entered |
+| -3 | more than two arguments: not supported by the interim call path (item 664) |
+| -4 | argument count differs from the signature; no code entered |
+
+An unknown handle or a malformed argument is a runtime error, not a status.
+
+Caps bound what reaches `compile_module`, not only the JIR. `blocks` charges
+the MIR blocks that lowering produces (a checked division lowers to several)
+and, like `instructions` (instructions, switch cases and local registers), is a
+total over the module. Hard caps: 1024 functions, 4096 lowered blocks, 65536
+instruction units, 1024 registers per function. Measured on aarch64 release:
+a module at the block cap (1364 `div_s`) compiles in about 0.1 s, 65535 `add`
+in about 0.26 s. Past the caps compile time is still superlinear in the
+Cranelift verifier's dominance walk (bug
+`jit_verifier_dominance_walk_quadratic_long_chain_2026-12-02.md`); the cap is
+what bounds it.
+
+Lowering answers (the "lower them to explicit compare-and-branch" choice
+above): `div_s`, `div_u`, `rem_s`, `rem_u` branch to trap 1 on a zero divisor;
+`div_s` branches to trap 2 on `INT64_MIN / -1`; `rem_s` by -1 takes a branch
+that stores 0, so `INT64_MIN % -1` never reaches an x86_64 `idiv`; shift counts
+are masked with `& 63`; a `switch` with a negative case lowers to a compare
+chain. A malformed or hostile container is refused by validation
+(`E-JIR-0xx`) and never reaches codegen; `E-JIR-050` means a seed defect.
+
+**Unfuelled gate.** Compiled JIR has no fuel, so a module that never returns
+holds the process-wide JIT lock. Until JIR compiles on a fuelled sandbox handle
+(§8.5), `rt_jit_compile_ir` refuses with `E-JIR-060` unless the process sets
+`SIMPLE_JIT_IR_UNFUELLED=1`. No guest path (item 661, §8.6) may set it; the
+change that adds fuel deletes the gate.
+
+Differences from the first draft of this section: `module_id` is passed to
+compile, call and evidence (the draft's compile call returned no id), and
+`rt_jit_call_desc` takes `[i64]` arguments and returns `[status, value]`
+instead of filling a result buffer. Item 664 owns the fixed-width slot form
+that non-i64 kinds and more than two arguments need.
 
 Typed call descriptors replace `rt_jit_call_i64`/`_void`/`_i64_i64` for IR-fed
 code. A descriptor that does not match the compiled signature is rejected
@@ -451,6 +506,9 @@ Order: (1) phase-A JIR + seed entry + typed call + evidence, proven with a
 hand-built JIR module in a spec; (2) WASM numeric functions through it;
 (3) phase B memory; (4) imports via `HostOperation`; (5) SS-web through the
 normal Simple frontend's IR; (6) JS baseline.
+
+Step (2) and every later step is blocked on fuel for JIR code (TODO 583,
+§8.5): the unfuelled gate of §8.4 stays closed for guest input.
 
 ## 9. Entered-code evidence (D14)
 
@@ -499,8 +557,9 @@ RSS before/after N registrations.
 ## 11. Work items
 
 Ids are reserved for this lane (≥ 660) and are **not yet rows in the todo DB**;
-the implementation PRs register them. Item 663 implements existing TODO 584
-(§2.7) and closes that row instead of duplicating it.
+the implementation PRs register them. Item 663 implements the IR-entry half of
+existing TODO 584 (§2.7). Row 584 stays open for its guard-exit half until
+§12 item 7 is decided; it is not closed by 663.
 
 | Id | Item | Blocked on |
 |---|---|---|

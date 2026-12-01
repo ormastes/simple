@@ -4238,6 +4238,23 @@ fn test_typed_words_writers_trap_on_byte_packed_arrays() {
     }
 }
 
+#[test]
+fn test_array_sorted_survives_orders_that_are_not_total() {
+    // NaN and values of different kinds compare equal (C parity), which is
+    // not a total order: `slice::sort_by` panicked on these.
+    let text = text_value("s");
+    let nan = RuntimeValue::from_float(f64::NAN);
+    for odd in [text, RuntimeValue::from_bool(true), nan] {
+        let input = rt_array_new(64);
+        for i in 0..64i64 {
+            let value = if i % 3 == 0 { odd } else if odd.is_float() { RuntimeValue::from_float((64 - i) as f64) } else { RuntimeValue::from_int(64 - i) };
+            assert!(rt_array_push(input, value));
+        }
+        let output = rt_array_sorted(input);
+        assert_eq!(rt_array_len(output), 64);
+    }
+}
+
 // Packed `[f64]` lane (`gc_flags::F64_PACKED`): raw doubles in `data`. Twin of
 // the C lane's packed f64 selfcheck; plan
 // doc/03_plan/compiler/native_codegen/unboxed_f64_array_storage.md § 6-7.
@@ -4940,4 +4957,18 @@ mod packed_f64_tests {
         let values = [1.5, 2.25, -0.75, 4.0];
         assert_eq!(render(rt_vec_sum(packed(&values))), render(rt_vec_sum(boxed(&values))));
     }
+}
+
+/// A byte-sliced delimiter can be one byte of a UTF-8 character ("é" is
+/// C3 A9); splitting on it slices inside that character, which panicked in
+/// `rt_string_split` and `rt_string_split_limit`. The parts are byte ranges.
+#[test]
+fn split_on_a_byte_inside_a_utf8_character_does_not_panic() {
+    let text = "h\u{e9}llo";
+    let lone = [0xA9u8];
+    let delimiter = super::rt_string_new(lone.as_ptr(), 1);
+    let split = collections::rt_string_split(text_value(text), delimiter);
+    assert_eq!(rt_array_len(split), 2);
+    let limited = collections::rt_string_split_limit(text_value(text), delimiter, 5);
+    assert_eq!(rt_array_len(limited), 2);
 }
