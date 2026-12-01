@@ -1,7 +1,12 @@
 use std.spec.{describe, it, expect}
 use app.pkg.archive_integrity.{package_bytes_sha256}
-use app.pkg.registry_hosted_readback.{_hosted_publication_object_target, _verify_hosted_publication_object}
-use app.pkg.registry_snapshot_publication.{PackageRegistryObjectPresenceV1, PackageRegistryPublicationMediaV1}
+use app.pkg.registry_binding.{PackageRegistryBinding, PackageSnapshotSignatureRoute}
+use app.pkg.registry_hosted_readback.{_hosted_publication_object_target, _verify_hosted_publication_object,
+    verify_hosted_package_snapshot_dependencies_v1}
+use app.pkg.registry_snapshot_export.{PackageUnsignedRegistryObject, PackageUnsignedSnapshotExport}
+use app.pkg.registry_snapshot_publication.{PackageRegistryObjectPresenceV1, PackageRegistryPublicationMediaV1,
+    PackageRegistryPublicationStateV1, PackageSnapshotPublicationApprovalV1}
+use app.pkg.registry_snapshot_signing.{PackageSnapshotDetachedSignatures, PackageSnapshotSigningScope}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_v1}
 use std.nogc_sync_mut.http_client.bounded_response_v1.{bounded_http_response_length_for_media_v1}
@@ -69,3 +74,25 @@ describe "Hosted registry publication readback":
         expect(bounded_http_response_length_for_media_v1(signature, 64, "application/sdn").is_err()).to_equal(true)
         expect(bounded_http_response_length_for_media_v1(plain, 13, "application/sdn").is_err()).to_equal(true)
         expect(bounded_http_response_length_for_media_v1(encoded, 13, "application/sdn").is_err()).to_equal(true)
+
+    it "refuses a client role key that differs from the admission":
+        val snapshot = PackageUnsignedRegistryObject(relative_path: "snapshot.sdn", sha256: DOCUMENT_DIGEST, bytes: [])
+        val unsigned = PackageUnsignedSnapshotExport(objects: [], snapshot: snapshot, signing_requests: [],
+            denial_content_sha256: DOCUMENT_DIGEST)
+        val signed = PackageSnapshotDetachedSignatures(registry: "simple.official", snapshot_sha256: DOCUMENT_DIGEST,
+            denial_content_sha256: DOCUMENT_DIGEST, signatures: [])
+        val snapshot_key = text_to_bytes_linear("snapshot public key fixture")
+        val shard_key = text_to_bytes_linear("shard public key fixture")
+        val scope = PackageSnapshotSigningScope(registry: "simple.official", generation: 1, policy_revision: 1,
+            now_unix_seconds: 100, snapshot_sha256: DOCUMENT_DIGEST, denial_content_sha256: DOCUMENT_DIGEST,
+            snapshot_public_key: snapshot_key, release_shard_public_key: shard_key)
+        val approval = PackageSnapshotPublicationApprovalV1(signing_scope: scope, approval_receipt_sha256: DOCUMENT_DIGEST,
+            signature_route: PackageSnapshotSignatureRoute.ContentAddressed)
+        val binding = PackageRegistryBinding(registry: "simple.official", metadata: _hosted_base(),
+            snapshot_signature_route: PackageSnapshotSignatureRoute.ContentAddressed,
+            snapshot_key: snapshot_key, release_shard_key: text_to_bytes_linear("different public key fixture"))
+        val checked = verify_hosted_package_snapshot_dependencies_v1(unsigned, signed, approval,
+            PackageRegistryPublicationStateV1.Uninitialized, binding, 1000)
+        match checked:
+            case Ok(_): panic("unexpectedly accepted a mismatched client binding")
+            case Err(reason): expect(reason).to_equal("hosted_publication_binding_mismatch")
