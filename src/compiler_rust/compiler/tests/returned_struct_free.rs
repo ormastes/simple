@@ -1,0 +1,403 @@
+//! Free the OUTER block of a struct returned by a call when the caller drops
+//! it (an expression statement whose value is unused) or binds it with `val`
+//! and only reads fields of it.
+//!
+//! Only a callee whose every result is provably fresh qualifies
+//! (`returned_struct_free::compute_fresh_struct_returns`): a struct literal, a
+//! local bound once to a struct literal, or a parameter that receives the
+//! site-J entry copy. `Return` makes no copy, so a callee that returns a
+//! global, a field, an array element, a `mut` parameter or a stored parameter
+//! hands back an alias that the caller must never free.
+//!
+//! SABOTAGE CHECK: making `compute_fresh_struct_returns` accept every
+//! struct-returning function makes the `*_not_freed` alias tests fail; making
+//! it return nothing makes the `*_is_freed` tests fail.
+//!
+//! Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+//! (Cost section) and native_struct_arg_per_call_leak_2026-12-01.md.
+
+mod common;
+
+use common::{lower_to_mir, parse_and_lower};
+
+const SOURCE: &str = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+struct Holder:
+    m: Memo
+
+class Cell:
+    n: i64
+
+val G_MEMO = Memo(content: "g", length: 1, inner: Inner(v: 1))
+
+var STASH: [Memo] = []
+
+fn helper(x: i64) -> i64:
+    return x + 1
+
+fn take(m: Memo) -> i64:
+    STASH.push(m)
+    m.length
+
+fn make(n: i64) -> Memo:
+    Memo(content: "m", length: n, inner: Inner(v: n))
+
+fn make_local(n: i64) -> Memo:
+    var m = Memo(content: "m", length: n, inner: Inner(v: 0))
+    m.length = helper(n)
+    m
+
+fn make_branch(n: i64) -> Memo:
+    if n < 0:
+        return Memo(content: "neg", length: 0, inner: Inner(v: 0))
+    if n > 10:
+        return Memo(content: "big", length: n, inner: Inner(v: n))
+    Memo(content: "s", length: n, inner: Inner(v: 1))
+
+fn relay(x: Memo) -> Memo:
+    x
+
+fn relay_early(x: Memo, n: i64) -> Memo:
+    if n > 0:
+        return x
+    Memo(content: "z", length: 0, inner: Inner(v: 0))
+
+fn relay_mut(mut x: Memo) -> Memo:
+    x
+
+fn relay_stash(x: Memo) -> Memo:
+    STASH.push(x)
+    x
+
+fn relay_reassigned(x: Memo) -> Memo:
+    x = G_MEMO
+    x
+
+fn get_global() -> Memo:
+    G_MEMO
+
+fn get_field(h: Holder) -> Memo:
+    h.m
+
+fn get_elem(n: i64) -> Memo:
+    STASH[n]
+
+fn pick(n: i64) -> Memo:
+    if n > 0:
+        return Memo(content: "p", length: n, inner: Inner(v: n))
+    G_MEMO
+
+fn via_call(n: i64) -> Memo:
+    make(n)
+
+fn local_escapes(n: i64) -> Memo:
+    val m = Memo(content: "m", length: n, inner: Inner(v: 0))
+    STASH.push(m)
+    m
+
+fn make_cell(n: i64) -> Cell:
+    Cell(n: n)
+
+# ---- callers: case (a), a dropped result -----------------------------------
+
+fn drop_make() -> i64:
+    make(1)
+    0
+
+fn drop_make_local() -> i64:
+    make_local(1)
+    0
+
+fn drop_make_branch() -> i64:
+    make_branch(2)
+    0
+
+fn drop_relay() -> i64:
+    val m = make(5)
+    relay(m)
+    relay_early(m, 1)
+    m.length
+
+fn drop_aliases(h: Holder) -> i64:
+    get_global()
+    get_field(h)
+    get_elem(0)
+    pick(1)
+    via_call(1)
+    local_escapes(1)
+    make_cell(1)
+    0
+
+fn drop_alias_params() -> i64:
+    var a = make(1)
+    relay_mut(a)
+    relay_stash(a)
+    relay_reassigned(a)
+    a.length
+
+fn tail_value() -> Memo:
+    make(1)
+
+fn tail_assign() -> Memo:
+    make(5)
+    var x = 2
+    x = 3
+
+fn tail_if(n: i64) -> Memo:
+    if n > 0:
+        make(1)
+    else:
+        make(2)
+
+fn loop_tail():
+    var i = 0
+    while i < 3:
+        i = i + 1
+        make(i)
+
+# ---- callers: case (b), only field reads of a `val` result -----------------
+
+fn read_fields() -> i64:
+    val r = make(2)
+    r.length + r.inner.v
+
+fn read_fields_early(n: i64) -> i64:
+    val r = make(n)
+    if n > 3:
+        return r.length
+    helper(r.inner.v)
+
+fn read_in_loop() -> i64:
+    var acc = 0
+    var i = 0
+    while i < 3:
+        val r = relay(make(i))
+        acc = acc + r.length
+        i = i + 1
+    acc
+
+fn result_returned() -> Memo:
+    val r = make(1)
+    r
+
+fn result_in_array() -> i64:
+    val r = make(1)
+    val xs = [r]
+    xs.len()
+
+fn result_in_field() -> i64:
+    var h = Holder(m: make(0))
+    val r = make(1)
+    h.m = r
+    h.m.length
+
+fn result_passed() -> i64:
+    val r = make(1)
+    take(r)
+
+fn result_captured() -> i64:
+    val r = make(1)
+    val f = \x: x + r.length
+    f(1)
+
+fn result_rebound() -> i64:
+    val r = make(1)
+    val s = r
+    s.length
+
+fn result_loop_carried() -> i64:
+    var r = make(0)
+    var i = 0
+    while i < 3:
+        r = make(i)
+        i = i + 1
+    r.length
+
+fn result_of_alias() -> i64:
+    val r = get_global()
+    r.length
+
+fn result_receiver() -> i64:
+    val r = make(1)
+    r.total()
+
+impl Memo:
+    fn total() -> i64:
+        self.length + self.inner.v
+"#;
+
+fn count_in(func_name: &str, pred: &dyn Fn(&simple_compiler::mir::MirInst) -> bool) -> usize {
+    let hir = parse_and_lower(SOURCE);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let funcs: Vec<_> = mir.functions.iter().filter(|f| f.name == func_name).collect();
+    assert_eq!(funcs.len(), 1, "fixture must lower exactly one {func_name}");
+    funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| pred(i))
+        .count()
+}
+
+fn frees_in(func_name: &str) -> usize {
+    count_in(
+        func_name,
+        &|i| matches!(i, simple_compiler::mir::MirInst::Call { target, .. } if target.name() == "rt_free"),
+    )
+}
+
+// ---- case (a) ----------------------------------------------------------------
+
+#[test]
+fn dropped_fresh_literal_result_is_freed() {
+    assert_eq!(frees_in("drop_make"), 1);
+}
+
+#[test]
+fn dropped_fresh_local_result_is_freed() {
+    assert_eq!(frees_in("drop_make_local"), 1);
+}
+
+#[test]
+fn dropped_fresh_branch_result_is_freed() {
+    assert_eq!(frees_in("drop_make_branch"), 1);
+}
+
+#[test]
+fn dropped_relay_result_is_freed() {
+    // `relay(x) -> x` returns its site-J entry copy, never the caller's `m`.
+    assert_eq!(frees_in("drop_relay"), 2);
+    // The proof leans on that copy (`site_j_keeps_entry_copy`): if a widened
+    // elision ever dropped it, `relay` would return the caller's own block.
+    for callee in ["relay", "relay_early"] {
+        assert!(
+            count_in(callee, &|i| matches!(
+                i,
+                simple_compiler::mir::MirInst::AggregateCopy { .. }
+            )) >= 1,
+            "{callee} must keep its entry copy"
+        );
+    }
+}
+
+#[test]
+fn dropped_alias_results_not_freed() {
+    // global, field, array element, a mixed branch, a call leaf (not proven in
+    // v1), a stored local, and a class.
+    assert_eq!(frees_in("drop_aliases"), 0);
+}
+
+#[test]
+fn dropped_mut_stashed_or_reassigned_param_results_not_freed() {
+    assert_eq!(frees_in("drop_alias_params"), 0);
+}
+
+#[test]
+fn tail_call_value_not_freed() {
+    assert_eq!(frees_in("tail_value"), 0);
+}
+
+#[test]
+fn call_value_flowing_out_of_its_list_not_freed() {
+    // The seed returns `make(5)` from `tail_assign`: a trailing non-`Expr`
+    // statement does not end the list's value.
+    assert_eq!(frees_in("tail_assign"), 0);
+    assert_eq!(frees_in("tail_if"), 0);
+}
+
+#[test]
+fn loop_body_tail_call_in_void_function_is_freed() {
+    assert_eq!(frees_in("loop_tail"), 1);
+}
+
+/// `(b)` shapes where a mention is not after the `Let` in its own list. HIR
+/// may reject them as use-before-declaration; if it accepts them, no free.
+fn frees_in_source(src: &str, func_name: &str) -> Option<usize> {
+    let mut parser = simple_parser::Parser::new(src);
+    let ast = parser.parse().ok()?;
+    let hir = simple_compiler::hir::lower(&ast).ok()?;
+    let mir = lower_to_mir(&hir, None).ok()?;
+    let f = mir.functions.iter().find(|f| f.name == func_name)?;
+    Some(
+        f.blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i, simple_compiler::mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+            .count(),
+    )
+}
+
+const MISPLACED_HEAD: &str = r#"
+struct Memo:
+    length: i64
+
+fn make(n: i64) -> Memo:
+    Memo(length: n)
+"#;
+
+#[test]
+fn field_read_result_mentioned_outside_its_list_not_freed() {
+    let cases = [
+        (
+            "before_let",
+            "fn before_let() -> i64:\n    var acc = 0\n    var i = 0\n    while i < 3:\n        if i > 0:\n            acc = acc + r.length\n        val r = make(i)\n        acc = acc + r.length\n        i = i + 1\n    acc\n",
+        ),
+        (
+            "after_list",
+            "fn after_list(n: i64) -> i64:\n    var acc = 0\n    if n > 0:\n        val r = make(n)\n        acc = r.length\n    acc + r.length\n",
+        ),
+        (
+            "self_init",
+            "fn self_init() -> i64:\n    val r = make(r.length)\n    r.length\n",
+        ),
+    ];
+    for (name, body) in cases {
+        let src = format!("{MISPLACED_HEAD}\n{body}");
+        let got = frees_in_source(&src, name);
+        assert!(got.is_none() || got == Some(0), "{name}: {got:?}");
+    }
+    // Control: the same harness does see a well-placed `(b)` release.
+    let control = format!("{MISPLACED_HEAD}\nfn control() -> i64:\n    val r = make(2)\n    r.length\n");
+    assert_eq!(frees_in_source(&control, "control"), Some(1));
+}
+
+// ---- case (b) ----------------------------------------------------------------
+
+#[test]
+fn field_read_result_is_freed_at_scope_end() {
+    assert_eq!(frees_in("read_fields"), 1);
+}
+
+#[test]
+fn field_read_result_is_freed_on_early_return_too() {
+    assert_eq!(frees_in("read_fields_early"), 2);
+}
+
+#[test]
+fn field_read_result_in_loop_body_is_freed_each_iteration() {
+    assert_eq!(frees_in("read_in_loop"), 1);
+}
+
+#[test]
+fn escaping_results_not_freed() {
+    for name in [
+        "result_returned",
+        "result_in_array",
+        "result_in_field",
+        "result_passed",
+        "result_captured",
+        "result_rebound",
+        "result_loop_carried",
+        "result_of_alias",
+        "result_receiver",
+    ] {
+        assert_eq!(frees_in(name), 0, "{name} must not free the call result");
+    }
+}

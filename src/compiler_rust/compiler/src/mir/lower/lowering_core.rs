@@ -337,6 +337,14 @@ pub struct MirLowerer<'a> {
     /// (`borrow_summary`) must be lowered that way, and a `Let` treats a call
     /// result as a fresh array only when it is exactly this register.
     pub(super) last_plain_call: Option<(String, crate::mir::VReg)>,
+    /// Functions of the module being lowered whose every result is a fresh
+    /// struct block (all lanes); see `returned_struct_free`.
+    pub(super) fresh_struct_returns: HashMap<String, TypeId>,
+    /// Per-function plan for freeing returned struct blocks the caller drops.
+    pub(super) struct_return_releases: super::returned_struct_free::StructReturnReleases,
+    /// `struct_return_releases.release_locals` whose `Let` stored the call's
+    /// own result register into the slot.
+    pub(super) struct_release_ready: std::collections::HashSet<usize>,
     /// Reference to trait infos for vtable slot resolution (static polymorphism)
     pub(super) trait_infos: Option<&'a std::collections::HashMap<String, crate::hir::HirTraitInfo>>,
     /// Project-wide trait implementations for cross-module vtable dispatch.
@@ -476,6 +484,9 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            fresh_struct_returns: HashMap::new(),
+            struct_return_releases: Default::default(),
+            struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -539,6 +550,9 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            fresh_struct_returns: HashMap::new(),
+            struct_return_releases: Default::default(),
+            struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -1104,7 +1118,13 @@ impl<'a> MirLowerer<'a> {
     /// Any of those failing leaves the existing aliasing behaviour in place.
     /// That keeps the change monotone: it can only move `struct` toward value
     /// semantics, and can never start copying an identity type.
+    ///
+    /// The gate itself is [`Self::copies_as_value_struct`], which the
+    /// returned-struct release (`returned_struct_free`) also reads.
     pub(super) fn copy_if_value_type(&mut self, src: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if !self.copies_as_value_struct(ty) {
+            return Ok(src);
+        }
         let Some(registry) = self.type_registry else {
             return Ok(src);
         };
@@ -1141,6 +1161,19 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })
+    }
+
+    /// `true` when `copy_if_value_type` copies a value of type `ty`: a
+    /// declared `struct` with a concrete, non-empty field list.
+    pub(super) fn copies_as_value_struct(&self, ty: TypeId) -> bool {
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        let Some(name) = registry.get_type_name(ty) else {
+            return false;
+        };
+        self.type_value_kinds.get(name) == Some(&true)
+            && matches!(registry.get(ty), Some(crate::hir::HirType::Struct { fields, .. }) if !fields.is_empty())
     }
 
     /// Build the recursive deep-copy descriptor for a struct's fields. A field
@@ -1383,6 +1416,23 @@ impl<'a> MirLowerer<'a> {
     ///
     /// The walk is a whitelist: any statement or expression form not listed
     /// returns `false` and the copy is kept.
+    /// Site J: whether `lower_function` keeps the entry copy of parameter
+    /// `i` of `func` (the copy itself is then made by
+    /// `copy_param_if_value_type` when the type is a value struct). A `mut`
+    /// parameter aliases by contract; a read-only leaf use elides the copy
+    /// unless a `mut` sibling could alias it.
+    ///
+    /// The returned-struct release (`returned_struct_free`) reads this same
+    /// predicate to decide that a returned parameter is the callee's private
+    /// copy. Changing the elision here changes that proof with it.
+    pub(super) fn site_j_keeps_entry_copy(&self, func: &HirFunction, i: usize) -> bool {
+        let Some(param) = func.params.get(i) else {
+            return false;
+        };
+        let any_mut_param = func.params.iter().any(|p| p.is_mutable());
+        !param.is_mutable() && !(!any_mut_param && self.struct_param_is_read_only_leaf(&func.body, i))
+    }
+
     pub(super) fn struct_param_is_read_only_leaf(&self, body: &[HirStmt], param: usize) -> bool {
         body.iter().all(|s| self.leaf_stmt_ok(s, param))
     }
@@ -2686,6 +2736,32 @@ impl<'a> MirLowerer<'a> {
             Default::default()
         };
 
+        // Returned-struct release (all lanes): functions whose every result
+        // is a fresh struct block. AOP advice can wrap a call and return
+        // something else, so a module with advice frees nothing.
+        self.fresh_struct_returns = if hir.aop_advices.is_empty() {
+            let this = &self;
+            super::returned_struct_free::compute_fresh_struct_returns(
+                &hir.functions,
+                // Same exclusions as the S2 summary, plus co-compiled
+                // same-name private definitions (`$dupN` dispatch).
+                &|name: &str| {
+                    this.extern_fn_name_set.contains(name)
+                        || this.function_value_globals.contains(name)
+                        || this.private_dup_overloads.contains_key(name)
+                        || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
+                        || name.starts_with("rt_")
+                        || name.starts_with("__")
+                        || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
+                        || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
+                },
+                &|ty| this.copies_as_value_struct(ty),
+                &|def, i| this.site_j_keeps_entry_copy(def, i),
+            )
+        } else {
+            HashMap::new()
+        };
+
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
         for func in &hir.functions {
             let mut mir_func = self.lower_function(func)?;
@@ -2966,6 +3042,9 @@ impl<'a> MirLowerer<'a> {
                 &self.inject_functions,
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        self.struct_release_ready.clear();
+        self.struct_return_releases =
+            super::returned_struct_free::compute_struct_return_releases(func, &self.fresh_struct_returns);
         self.local_type_name_hints = func
             .params
             .iter()
@@ -3032,13 +3111,9 @@ impl<'a> MirLowerer<'a> {
         // Free on exit: a copy that is still made is released before every
         // return when only field chains mention the parameter
         // (`array_move::struct_param_copy_escapes`, `emit_param_copy_frees`).
-        let any_mut_param = func.params.iter().any(|p| p.is_mutable());
         let mut freed_param_copies: Vec<(VReg, VReg)> = Vec::new();
         for (i, param) in func.params.iter().enumerate() {
-            if !param.is_mutable() {
-                if !any_mut_param && self.struct_param_is_read_only_leaf(&func.body, i) {
-                    continue;
-                }
+            if self.site_j_keeps_entry_copy(func, i) {
                 if let Some(pair) = self.copy_param_if_value_type(i, param.ty)? {
                     if !super::array_move::struct_param_copy_escapes(&func.body, i) {
                         freed_param_copies.push(pair);
