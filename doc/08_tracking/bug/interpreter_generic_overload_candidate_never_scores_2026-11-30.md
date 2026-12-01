@@ -558,3 +558,22 @@ Both "Still open" items above are fixed.
   ANOTHER module still key by the bare name (as for classes). The flattened
   lane (`node_exec.rs` / `interpreter_eval.rs` enum registration) still keys
   enum statics by the bare name; this change covers the runtime-import lane.
+- Seed evidence (`<seed> run`, multi-module probes in
+  `C:/dev/lanes/enum-owner-key-probes/src/pkg`, interpreter mode). genscore seed
+  (before) vs `simple-local-20261201-enumkey.exe` (after, bootstrap profile,
+  built at the fix commit):
+  - `main1` (generic `Opt` only): `dot5=1 dots=1 mg5=2 mgs=2` -> `dot5=2 dots=1 mg5=2 mgs=1`.
+  - `main3` (imports the concrete `Opt`, generic one loaded second):
+    `dot5=10 dots=10 mg5=2 mgs=2` -> `dot5=20 dots=10 mg5=20 mgs=10`.
+  - `main2` (imports the generic `Opt`, concrete one loaded second) is NOT
+    fixed under `run`: `mg5=20 mgs=20` -> `dot5=2 dots=10 mg5=2 mgs=10`
+    (`dots`/`mgs` should be 1). The seed's `run` registers imported enums through
+    the flattened-AST lane (`interpreter_eval.rs`, the source of the
+    `enum-bare-name-ambiguous` warning), not `register_definitions`; the
+    cargo tests exercise the runtime-import lane, where the same shape passes.
+    Enum statics there (`interpreter_eval.rs` ~957, `interpreter/node_exec.rs`
+    ~1063, `interpreter_call/block_execution.rs`) still key by the bare name.
+    Still open.
+- p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
+  genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
+  36.3), RSS 1305 MB on both. Parity.
