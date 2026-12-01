@@ -390,26 +390,55 @@ fn _cuda_2d_run_self_test(session: CudaSession, module: i64, device_name: text) 
 var _SHARED_CUDA_SESSION: CudaSession? = None
 var _CUDA_SELF_TEST_PASSED: bool = false
 var _CUDA_SELF_TEST_DEVICE_NAME: text = ""
+var _CUDA_SHARED_SESSION_ERROR: text = ""
+var _CUDA_SHARED_SESSION_MODULE_FAILED: bool = false
 
 fn cuda_shared_session() -> CudaSession:
-    """Process-global CUDA context + compiled PTX modules (singleton)."""
+    """Process-global CUDA context + compiled PTX modules (singleton). Makes ONE
+    cuCtxCreate attempt: used by probes, auto-selection and dispatch."""
+    _cuda_shared_session(false)
+
+fn cuda_shared_session_with_retry() -> CudaSession:
+    """cuda_shared_session() for an explicitly requested CUDA lane: a transient
+    CUDA_ERROR_OUT_OF_MEMORY is retried under the process-wide budget."""
+    _cuda_shared_session(true)
+
+fn _cuda_shared_session(retry: bool) -> CudaSession:
     if _SHARED_CUDA_SESSION.?:
         var existing = _SHARED_CUDA_SESSION.unwrap()
         if existing.is_valid() and existing.module_cache != 0:
             existing.activate()
             return existing
     var s = CudaSession.create()
-    val status = s.init()
-    if status == CUDA_SUCCESS and s.is_valid():
-        val m = s.load_module(cuda_2d_ptx_source())
-        if m > 0:
-            s.module_cache = m
-            s.ensure_ext_module(cuda_2d_ext_ptx_source())
-            s.retain()
-            _SHARED_CUDA_SESSION = Some(s)
+    val status = if retry: s.init_with_retry() else: s.init()
+    if status != CUDA_SUCCESS or not s.is_valid():
+        _CUDA_SHARED_SESSION_ERROR = "CUDA context creation failed: " + s.init_failure_text()
+        _CUDA_SHARED_SESSION_MODULE_FAILED = false
+        return s
+    val m = s.load_module(cuda_2d_ptx_source())
+    if m <= 0:
+        _CUDA_SHARED_SESSION_ERROR = "CUDA 2D PTX module load failed (rc {m})"
+        _CUDA_SHARED_SESSION_MODULE_FAILED = true
+        # Destroy the context rather than leak one per failed call.
+        s.release()
+        return s
+    s.module_cache = m
+    s.ensure_ext_module(cuda_2d_ext_ptx_source())
+    s.retain()
+    _SHARED_CUDA_SESSION = Some(s)
+    _CUDA_SHARED_SESSION_ERROR = ""
+    _CUDA_SHARED_SESSION_MODULE_FAILED = false
     s
 
+fn cuda_shared_session_error() -> text:
+    """Why the last cuda_shared_session() call returned an invalid session."""
+    _CUDA_SHARED_SESSION_ERROR
+
 fn probe_cuda_2d() -> BackendProbeResult:
+    """The caller named CUDA: a transient context OOM is retried."""
+    _probe_cuda_2d(true)
+
+fn _probe_cuda_2d(ctx_retry: bool) -> BackendProbeResult:
     if _CUDA_SELF_TEST_PASSED and _SHARED_CUDA_SESSION.?:
         val s = _SHARED_CUDA_SESSION.unwrap()
         if s.is_valid() and s.module_cache != 0:
@@ -433,12 +462,12 @@ fn probe_cuda_2d() -> BackendProbeResult:
         no_device.feature_gate = "cuda-device-unavailable"
         no_device.shader_format = "ptx"
         return no_device
-    var session = cuda_shared_session()
+    var session = if ctx_retry: cuda_shared_session_with_retry() else: cuda_shared_session()
     if not session.is_valid():
-        return _cuda_context_failure("CUDA context creation failed before 2D render kernel load")
+        if _CUDA_SHARED_SESSION_MODULE_FAILED:
+            return _cuda_2d_kernel_gap(cuda_device_name(0))
+        return _cuda_context_failure(_CUDA_SHARED_SESSION_ERROR + " (before 2D render kernel load)")
     val device_name = cuda_device_name(0)
-    if session.module_cache == 0:
-        return _cuda_2d_kernel_gap(device_name)
     val self_test = _cuda_2d_run_self_test(session, session.module_cache, device_name)
     if backend_probe_initialized(self_test):
         _CUDA_SELF_TEST_PASSED = true
@@ -500,6 +529,7 @@ class CudaBackend:
     device_current: bool
     mirror_current: bool
     last_probe: BackendProbeResult
+    ctx_retry: bool   # caller named CUDA: retry a transient cuCtxCreate OOM; candidate-iterating auto probes set false
 
     static fn create() -> CudaBackend:
         CudaBackend(
@@ -543,7 +573,8 @@ class CudaBackend:
             completion_unknown: false,
             device_current: false,
             mirror_current: true,
-            last_probe: BackendProbeResult.unavailable("cuda", "not probed")
+            last_probe: BackendProbeResult.unavailable("cuda", "not probed"),
+            ctx_retry: true
         )
 
     me init_with_session(width: i32, height: i32, session: CudaSession) -> bool:
@@ -1209,13 +1240,14 @@ impl RenderBackend for CudaBackend:
         "cuda"
 
     me init(width: i32, height: i32) -> bool:
-        self.last_probe = probe_cuda_2d()
+        # ctx_retry: false only for candidate-iterating auto probes.
+        self.last_probe = _probe_cuda_2d(self.ctx_retry)
         if not backend_probe_initialized(self.last_probe):
             self.initialized = false
             return false
         var session = cuda_shared_session()
         if not session.is_valid():
-            self.last_probe = _cuda_context_failure("CUDA shared session initialization failed")
+            self.last_probe = _cuda_context_failure("CUDA shared session initialization failed: " + cuda_shared_session_error())
             self.initialized = false
             return false
         if not self.init_with_session(width, height, session):
@@ -1659,5 +1691,5 @@ impl RenderBackend for CudaBackend:
     fn height() -> i32:
         self.h
 
-export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_region_readback_count, cuda_readback_checksum_count
+export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error, cuda_region_readback_count, cuda_readback_checksum_count
 export cuda_timing_enable, cuda_timing_reset, cuda_timing_table
