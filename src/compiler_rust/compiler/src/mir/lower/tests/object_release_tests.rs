@@ -26,6 +26,41 @@ const PRELUDE: &str = "class Pt:
     fn keep():
         g_kept.push(self)
 
+    fn twice() -> i64:
+        self.sum() * 2 + borrow_y(self)
+
+    fn park():
+        g_last = self
+
+    fn ident() -> Pt:
+        self
+
+    fn hand():
+        stash(self)
+
+    fn plus(o: Pt) -> i64:
+        self.x + o.x
+
+    fn attach():
+        g_box.cell = self
+
+    fn later() -> fn() -> i64:
+        \\: self.x
+
+    fn relay() -> i64:
+        self.twice() + self.keep_count()
+
+    fn keep_count() -> i64:
+        self.keep()
+        1
+
+struct V:
+    a: i64
+    b: i64
+
+    fn tot() -> i64:
+        self.a + self.b
+
 class Named:
     name: text
     n: i64
@@ -50,6 +85,19 @@ var g_box: Box2 = Box2(cell: Pt(x: 0, y: 0), tag: 0)
 
 fn take(p: Pt) -> i64:
     p.x
+
+fn borrow_y(p: Pt) -> i64:
+    p.y
+
+fn stash(p: Pt):
+    g_kept.push(p)
+
+fn via_trait(a: Area) -> i64:
+    a.area()
+
+fn take2(b: Box2, q: Pt) -> i64:
+    g_box = b
+    q.x
 
 ";
 
@@ -158,13 +206,15 @@ fn keeps_aliased() {
 }
 
 #[test]
-fn keeps_passed_to_call() {
-    keeps("        val p = Pt(x: i, y: 1)\n        acc = acc + take(p)\n");
+fn releases_argument_of_borrowing_function() {
+    // Todo 611: `take` only reads `p.x` (object borrow summary).
+    releases("        val p = Pt(x: i, y: 1)\n        acc = acc + take(p)\n");
 }
 
 #[test]
-fn keeps_method_receiver() {
-    keeps("        val p = Pt(x: i, y: 1)\n        acc = acc + p.sum()\n");
+fn releases_receiver_of_borrowing_method() {
+    // Todo 611: `Pt.sum` only reads fields of `self`.
+    releases("        val p = Pt(x: i, y: 1)\n        acc = acc + p.sum()\n");
 }
 
 #[test]
@@ -219,11 +269,138 @@ fn releases_only_the_container_when_the_inner_is_stored() {
 fn keeps_when_a_defer_reads_the_local() {
     // Any `defer` poisons the function's release analysis: the deferred body
     // runs after the block-end release point.
-    let src = "fn f(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    defer:\n        g_last = Pt(x: p.x, y: 0)\n    p.y\n";
+    let src =
+        "fn f(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    defer:\n        g_last = Pt(x: p.x, y: 0)\n    p.y\n";
     assert_eq!(frees_in(&lower(src, true), "f"), 0);
 }
 
 #[test]
 fn keeps_field_taken_by_reference() {
     keeps("        val p = Pt(x: i, y: 1)\n        val r = &p.x\n        acc = acc + p.y\n");
+}
+
+// ---- todo 611: receivers and arguments lent to a borrowing callee ----------
+
+#[test]
+fn releases_receiver_lent_on_through_methods_and_functions() {
+    // `twice` passes `self` to `sum` (a method) and `borrow_y` (a function),
+    // both of which only borrow it.
+    releases("        val p = Pt(x: i, y: 1)\n        acc = acc + p.twice() + take(p) + p.x\n");
+}
+
+#[test]
+fn releases_receiver_on_continue_edge_too() {
+    assert_eq!(
+        jit_frees("        val p = Pt(x: i, y: 1)\n        if p.sum() > 3:\n            i = i + 1\n            continue\n        acc = acc + p.sum()\n"),
+        2
+    );
+}
+
+#[test]
+fn releases_value_struct_receiver() {
+    releases("        val v = V(a: i, b: 1)\n        acc = acc + v.tot()\n");
+}
+
+#[test]
+fn releases_trait_class_receiver_of_static_impl_method() {
+    releases("        val s = Sq(s: i)\n        acc = acc + s.area()\n");
+}
+
+#[test]
+fn keeps_receiver_of_method_storing_self_in_global() {
+    keeps("        val p = Pt(x: i, y: 1)\n        p.park()\n        acc = acc + p.x\n");
+}
+
+#[test]
+fn keeps_receiver_of_method_storing_self_in_field() {
+    keeps("        val p = Pt(x: i, y: 1)\n        p.attach()\n        acc = acc + p.y\n");
+}
+
+#[test]
+fn keeps_receiver_of_method_returning_self() {
+    keeps("        val p = Pt(x: i, y: 1)\n        acc = acc + p.ident().x\n");
+}
+
+#[test]
+fn keeps_receiver_of_method_passing_self_to_keeping_function() {
+    keeps("        val p = Pt(x: i, y: 1)\n        p.hand()\n");
+}
+
+#[test]
+fn keeps_receiver_of_method_capturing_self() {
+    keeps("        val p = Pt(x: i, y: 1)\n        val g = p.later()\n        acc = acc + g()\n");
+}
+
+#[test]
+fn keeps_receiver_when_a_transitive_callee_escapes() {
+    // `relay` -> `keep_count` -> `keep` pushes `self` (fixpoint).
+    keeps("        val p = Pt(x: i, y: 1)\n        acc = acc + p.relay()\n");
+}
+
+#[test]
+fn keeps_argument_of_keeping_function() {
+    keeps("        val p = Pt(x: i, y: 1)\n        stash(p)\n");
+}
+
+#[test]
+fn keeps_argument_of_trait_typed_parameter() {
+    keeps("        val s = Sq(s: i)\n        acc = acc + via_trait(s)\n");
+}
+
+#[test]
+fn keeps_local_lent_as_method_argument() {
+    // Only receivers and direct-call arguments are lends: `o` of `Pt.plus`
+    // only borrows, but a method argument is not summarized. `p` (the
+    // receiver) is released, `q` is not.
+    assert_eq!(
+        jit_frees("        val p = Pt(x: i, y: 1)\n        val q = Pt(x: 0, y: 0)\n        acc = acc + p.plus(q)\n"),
+        1
+    );
+}
+
+#[test]
+fn releases_only_the_borrowed_argument_position() {
+    // `take2` stores `b` into a global and only reads `q`.
+    assert_eq!(
+        jit_frees("        val b = Box2(cell: Pt(x: 0, y: 0), tag: i)\n        val q = Pt(x: i, y: 0)\n        acc = acc + take2(b, q)\n"),
+        1
+    );
+}
+
+#[test]
+fn summary_marks_only_borrowing_parameters() {
+    let src = format!("{PRELUDE}fn f(n: i64) -> i64:\n    n\n");
+    let mut parser = Parser::new(&src);
+    let ast = parser.parse().expect("parse failed");
+    let hir_module = hir::lower(&ast).expect("hir lower failed");
+    let registry = &hir_module.types;
+    let summary = crate::mir::lower::object_borrow::compute_object_borrows(
+        &hir_module.functions,
+        registry,
+        &|_| false,
+        &|_, _, _| true,
+    );
+    let borrowed = |name: &str| {
+        summary
+            .get(name)
+            .is_some_and(|p| p.first().is_some_and(Option::is_some))
+    };
+    for name in ["Pt.sum", "Pt.twice", "take", "borrow_y", "V.tot", "Sq.area"] {
+        assert!(borrowed(name), "{name} only borrows its first parameter");
+    }
+    for name in [
+        "Pt.keep",
+        "Pt.park",
+        "Pt.ident",
+        "Pt.hand",
+        "Pt.attach",
+        "Pt.later",
+        "Pt.relay",
+        "Pt.keep_count",
+        "stash",
+        "via_trait",
+        "Pt.len",
+    ] {
+        assert!(!borrowed(name), "{name} lets its first parameter escape");
+    }
 }
