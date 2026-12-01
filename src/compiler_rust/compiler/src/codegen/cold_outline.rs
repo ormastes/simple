@@ -205,9 +205,10 @@ fn plan_block_outlines(
             _ => continue,
         };
         let pred = preds[0];
-        if block_is_in_cycle(func, block.id, pred, index_of) {
-            continue;
-        }
+        // The O(1)-per-block filters come before the cycle walk, which visits
+        // every block reachable from this one: run on every single-predecessor
+        // block it made a long branch chain quadratic (16,000 JIR `div_s`,
+        // 48,004 blocks: 54 s).
         let call_count = block.instructions.iter().filter(|i| is_call_like(i)).count();
         if call_count < min_calls {
             continue;
@@ -217,6 +218,9 @@ fn plan_block_outlines(
             Terminator::Return(Some(v)) => *v,
             _ => continue,
         };
+        if block_is_in_cycle(func, block.id, pred, index_of) {
+            continue;
+        }
         let defs_here: HashSet<VReg> = block.instructions.iter().filter_map(|i| i.dest()).collect();
         if !defs_here.contains(&ret_vreg) {
             continue;
