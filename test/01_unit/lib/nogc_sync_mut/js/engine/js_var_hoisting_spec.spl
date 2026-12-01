@@ -1,0 +1,89 @@
+# JS `var` hoisting (todo 598, 637) and ReferenceError on an unresolvable
+# read (todo 703). Every script runs on the tree-walker and again with the
+# bytecode tier on; both must give the same `r`. Expected values are node
+# v22's.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# The global `r` after running `source` on one tier.
+fn run_r(source: text, bytecode: bool) -> text:
+    val logger = JsLogger.new("js-var-hoisting-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    var cache = interpreter.bytecode
+    cache.enabled = bytecode
+    interpreter.bytecode = cache
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# `r` when both tiers agree, else both values.
+fn hoisted(source: text) -> text:
+    val walked = run_r(source, false)
+    val compiled = run_r(source, true)
+    if walked == compiled:
+        return walked
+    "DIFF walker={walked} bytecode={compiled}"
+
+describe "JS var hoisting":
+    it "keeps a parameter when a var of the same name has no initialiser":
+        expect(hoisted("function f(a) { var a; return a; } var r = '' + f(3);")).to_equal("3")
+        expect(hoisted("function f(a) { var a = a + 1; return a; } var r = '' + f(1);")).to_equal("2")
+
+    it "does not reset a binding on a second var without initialiser":
+        expect(hoisted("function f() { var a = 5; var a; return a; } var r = '' + f();")).to_equal("5")
+        expect(hoisted("var r = 'kept'; var r;")).to_equal("kept")
+
+    it "keeps a function declaration over a later bare var":
+        expect(hoisted("function f() { function g() { return 1; } var g; return typeof g; } var r = f();")).to_equal("function")
+        expect(hoisted("function f() { var g; function g() { return 1; } return typeof g; } var r = f();")).to_equal("function")
+
+    it "hoists a var to undefined before the body runs":
+        expect(hoisted("var x = 1; function f() { var y = x; var x = 2; return '' + y; } var r = f() + ':' + x;")).to_equal("undefined:1")
+        expect(hoisted("function f() { var a = b; var b = 2; return typeof a + ':' + b; } var r = f();")).to_equal("undefined:2")
+        expect(hoisted("var r = typeof later + ':' + String(later); var later = 1;")).to_equal("undefined:undefined")
+
+    it "hoists a var from a block with a lexical declaration":
+        expect(hoisted("function f() { { let q = 1; var x = 2; } return '' + x; } var r = f();")).to_equal("2")
+        expect(hoisted("function f(c) { if (c) { const q = 1; var x = 2; } return typeof x; } var r = f(false) + f(true);")).to_equal("undefinednumber")
+
+    it "hoists a var from try, catch and finally":
+        expect(hoisted("function f() { try { var t = 1; } catch (e) { var u = 2; } finally { var v = 3; } return t + ':' + typeof u + ':' + v; } var r = f();")).to_equal("1:undefined:3")
+
+    it "hoists a var from loop bodies and heads":
+        expect(hoisted("function f() { for (var i = 0; i < 3; i = i + 1) { var last = i; } return i + ':' + last; } var r = f();")).to_equal("3:2")
+        expect(hoisted("function f() { var n = 0; for (var k in { a: 1, b: 2 }) { n = n + 1; } return typeof k + n; } var r = f();")).to_equal("string2")
+        expect(hoisted("function f() { for (var k in {}) { } return typeof k; } var r = f();")).to_equal("undefined")
+        expect(hoisted("function f() { for (var v of [4, 5]) { } return '' + v; } var r = f();")).to_equal("5")
+        expect(hoisted("function f() { var n = 0; while (n < 2) { var w = n; n = n + 1; } return '' + w; } var r = f();")).to_equal("1")
+
+    it "does not hoist a nested function's var into the outer function":
+        expect(hoisted("function f() { function g() { var inner = 1; } g(); return typeof inner; } var r = f();")).to_equal("undefined")
+        expect(hoisted("var f = () => { var a; a = 3; return a; }; var r = f() + ':' + typeof a;")).to_equal("3:undefined")
+
+    it "hoists in class methods and generators":
+        expect(hoisted("class C { m() { var v = typeof w; var w = 1; return v; } } var r = new C().m();")).to_equal("undefined")
+        expect(hoisted("function* g() { var x = 1; yield x; var x; } var r = '' + g().next().value;")).to_equal("1")
+
+    it "keeps an assignment before the declaration local":
+        expect(hoisted("function f() { x = 1; return x; var x; } var r = f() + ':' + typeof x;")).to_equal("1:undefined")
+        expect(hoisted("function f() { for (i = 0; i < 3; i = i + 1) { } return i; var i; } var r = f() + ':' + typeof i;")).to_equal("3:undefined")
+
+    it "creates a global on a sloppy assignment to an undeclared name":
+        expect(hoisted("function f() { zz = 5; } f(); var r = typeof zz;")).to_equal("number")
+        expect(hoisted("function f() { function g() { yy = 7; } g(); } f(); var r = '' + yy;")).to_equal("7")
+
+    it "throws a catchable ReferenceError on reading an undeclared name":
+        expect(hoisted("var r; try { r = nope; } catch (e) { r = String(e); }")).to_equal("ReferenceError: nope is not defined")
+        expect(hoisted("function f() { return nope + 1; } var r; try { f(); } catch (e) { r = String(e); }")).to_equal("ReferenceError: nope is not defined")
+        expect(hoisted("var r = typeof nope;")).to_equal("undefined")
