@@ -222,8 +222,7 @@ pub extern "C" fn rt_io_udp_set_read_timeout(handle: i64, ms: i64) -> bool {
 
 #[no_mangle]
 pub extern "C" fn rt_io_udp_set_nonblocking(handle: i64, enabled: bool) -> bool {
-    let registry = SOCKET_REGISTRY.lock().unwrap();
-    let Some(SocketEntry::UdpSocket(socket)) = registry.get(&handle) else {
+    let Some(socket) = socket_arc!(handle, UdpSocket) else {
         return false;
     };
     socket.set_nonblocking(enabled).is_ok()
@@ -231,8 +230,7 @@ pub extern "C" fn rt_io_udp_set_nonblocking(handle: i64, enabled: bool) -> bool 
 
 #[no_mangle]
 pub extern "C" fn rt_io_udp_set_multicast_loop(handle: i64, enabled: bool) -> bool {
-    let registry = SOCKET_REGISTRY.lock().unwrap();
-    let Some(SocketEntry::UdpSocket(socket)) = registry.get(&handle) else {
+    let Some(socket) = socket_arc!(handle, UdpSocket) else {
         return false;
     };
     match socket.local_addr().map(|address| address.ip()) {
@@ -256,8 +254,7 @@ fn rt_io_udp_multicast_membership(
     let Some(multicast_addr) = runtime_multicast_addr(multicast_addr) else {
         return false;
     };
-    let registry = SOCKET_REGISTRY.lock().unwrap();
-    let Some(SocketEntry::UdpSocket(socket)) = registry.get(&handle) else {
+    let Some(socket) = socket_arc!(handle, UdpSocket) else {
         return false;
     };
     match multicast_addr {
@@ -495,8 +492,7 @@ pub extern "C" fn rt_io_udp_recv(handle: i64, size: i64) -> crate::value::Runtim
         return crate::value::RuntimeValue::NIL;
     };
     let result = {
-        let registry = SOCKET_REGISTRY.lock().unwrap();
-        let Some(SocketEntry::UdpSocket(socket)) = registry.get(&handle) else {
+        let Some(socket) = socket_arc!(handle, UdpSocket) else {
             crate::value::collections::rt_array_free(array);
             return crate::value::RuntimeValue::NIL;
         };
@@ -521,8 +517,7 @@ pub extern "C" fn rt_io_udp_recv_from(handle: i64, size: i64) -> crate::value::R
         return crate::value::RuntimeValue::NIL;
     };
     let result = {
-        let registry = SOCKET_REGISTRY.lock().unwrap();
-        let Some(SocketEntry::UdpSocket(socket)) = registry.get(&handle) else {
+        let Some(socket) = socket_arc!(handle, UdpSocket) else {
             crate::value::collections::rt_array_free(array);
             return crate::value::RuntimeValue::NIL;
         };
@@ -559,8 +554,7 @@ pub extern "C" fn rt_io_udp_send(handle: i64, data: crate::value::RuntimeValue) 
     let Some((data, len)) = runtime_packed_bytes(data) else {
         return -(NetError::InvalidInput as i64);
     };
-    let registry = SOCKET_REGISTRY.lock().unwrap();
-    let Some(SocketEntry::UdpSocket(socket)) = registry.get(&handle) else {
+    let Some(socket) = socket_arc!(handle, UdpSocket) else {
         return -(NetError::InvalidHandle as i64);
     };
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
@@ -585,8 +579,7 @@ pub extern "C" fn rt_io_udp_send_to(
             Err(error) => return -(error as i64),
         }
     };
-    let registry = SOCKET_REGISTRY.lock().unwrap();
-    let Some(SocketEntry::UdpSocket(socket)) = registry.get(&handle) else {
+    let Some(socket) = socket_arc!(handle, UdpSocket) else {
         return -(NetError::InvalidHandle as i64);
     };
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
@@ -599,8 +592,7 @@ pub extern "C" fn rt_io_udp_send_to(
 #[no_mangle]
 pub extern "C" fn rt_io_udp_local_addr(handle: i64) -> crate::value::RuntimeValue {
     let result = {
-        let registry = SOCKET_REGISTRY.lock().unwrap();
-        let Some(SocketEntry::UdpSocket(socket)) = registry.get(&handle) else {
+        let Some(socket) = socket_arc!(handle, UdpSocket) else {
             return crate::value::RuntimeValue::NIL;
         };
         socket.local_addr()

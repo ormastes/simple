@@ -8,6 +8,65 @@ For the Windows & macOS cross-platform Caret + Orchestrator verification and
 fix matrix (`src/app/orchestrator/**`, `src/app/llm_caret/**`), see
 [orchestrator_caret_windows_macos.md](orchestrator_caret_windows_macos.md).
 
+## P4 diagnostic final6 re-run of the server/client and container rows — 2026-12-01 (Claude session)
+
+**Binary.** P4 diagnostic `final6` (hand-packaged by the Rust seed interpreter;
+backports #13146/#13194/#13235/#13266/#13323/#13333/#13339 as `@workaround`):
+`/home/yoon/dev/p4-lane-20261130/handlink/final6/rel/simple`. Its exe sha256
+`ca27041c…7f84` is the same as `final5`'s because the code is in `rel/lib`:
+`libsimple-compiler.so` `23b3e8bbe04a…`, `libsimple-std.so` `bcb6249da871…`.
+It is `final5` with four rows rebuilt by P3a from the hand tree:
+`ast_coverage_inventory` (#13323, the MC/DC manifest that made `test` need
+11 GB), `interpreter_control` and `interpreter_run_abi` (#13333), and the
+library `test_executor_parsing` (#13339). Every result here is "P4 diagnostic
+final6", not qualification.
+
+**How it ran.** Same as the `final5` section below: cwd a fresh
+`release/1.0.0` worktree at `f538ac35fd5` (Stage 2 SCV preseed first, same
+workaround). Runs went one at a time, runner under `systemd-run --user --scope
+-p MemoryMax=24G -p MemorySwapMax=0`, child `--max-mem=22`, full MC/DC scope
+(no `SIMPLE_MCDC_INCLUDE`), host MemAvailable >= 40G at start. "Child" is the
+interpreter `run <spec>` process; its VmHWM was sampled every 3 s. On the two
+timed-out rows `/usr/bin/time` on the runner reported only 6.4 GB, so it
+appears not to count a child the runner kills (inferred from those two rows).
+Logs: `/home/yoon/dev/orch-p4-evidence-20261201/final6/` (not committed).
+
+**Control:** `tiny_spec` `outcome=OK executed=2 passed=2`. The child peaked at
+**3.29 GB, down from 11.02 GB** on `final5`; the whole `test` tree went from
+11.05 GB to 6.37 GB. `SIMPLE_MCDC_MODE=on run tiny_spec.spl` emits the same
+full manifest as on `final5` (7,986 rows, 1,019,892 B) at 3.09 GB instead of
+11.05 GB. The manifest part of TODO 510 is verified. TODO 510 stays open for
+the rest: the largest process in `test` is now the test-db side lane at
+6.3 GB, and large closures still need about 18 GB.
+
+| Row | Result on final6 | Child peak | Wall |
+|---|---|---|---|
+| `pipeline_runner_spec` | **FAIL (P4 interpreter).** `outcome=ERROR declared>=2 executed=2 passed=1 failed=1`, rc=1. Example 2 failed `Expected 0 to be greater than 0`, because `secure_temp_dir` returns `Err` under P4. Then `invalid operands for <` stopped the file after 2 of 8 examples. | 5.3 GB | 5:15 |
+| `oci_runtime_v1_spec` | **FAIL (P4 interpreter).** `outcome=ERROR executed=1 passed=0 failed=1` (`Process exited with code 1`). Direct `run`: `no such field: mounts`. | 4.7 GB | 3:41 |
+| `oci_restart_recover_live_spec` (TODO 194, Podman rootless) | **FAIL (P4 interpreter).** `outcome=ERROR executed=1 passed=0 failed=1`. Direct `run`: `indexing requires an array`. No container was created; `podman ps -a` was empty after every row. | 6.3 GB | 4:01 |
+| `caret_native_loopback_spec` | **BLOCKED (memory/time).** `executed=1 failed=1 timeout=1 reason=aggregate-lane-timeout budget_ms=900411`. The child had reached 18.5 GB, still rising slowly, when the 900 s lane budget ran out. | 18.5 GB | 17:05 |
+| `caret_controller_cli_acceptance_spec` | Default run: `COVER ADMISSION FAILED … (missing header # @cover; test not executed)`. That gate belongs to the frozen P4 runner, and this release spec still has no `# @cover`. With `--no-cover-check`: **FAIL (P4 interpreter)**, `outcome=ERROR executed=1 failed=1`. Direct `run`: `field access on non-struct value`. | 6.5 GB | 3:46 |
+| `host_identity_v1_spec` | **BLOCKED (memory/time).** `executed=1 failed=1 timeout=1 reason=aggregate-lane-timeout budget_ms=900447`. The child reached 18.1 GB. | 18.1 GB | 16:56 |
+
+What changed since `final5`: no row is killed at 22 GB any more. Four rows
+now reach their examples and stop on P4 interpreter runtime errors, filed in
+`doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
+One is measured: `secure_temp_dir` returns `Err` under P4. The inferred cause
+is that the self-hosted interpreter binds no `rt_secure_temp_dir_*`, on
+release too. The other three are not triaged. The
+two caret/host-identity rows have the largest closures; their children still
+need more than 18 GB, which is the per-closure interpreter footprint, not the
+MC/DC manifest. The two timeouts are not a memory ceiling: they never reached
+the 22 GB cap. The host was shared with other build lanes; load average was
+about 35 earlier that evening and was not sampled during these rows, so the
+wall times may be inflated. #13333 is verified on this binary: a `run` probe printed
+`platform=linux lower=linux upper=AB`.
+
+**Guest route not run.** Its precondition was a P4 that fits under about 7 GB.
+`final6` does not: the test-db side lane alone is 6.3 GB, row children reach
+4.7–18.5 GB, and the guest's 8G cap is unchanged. The guest leg stays BLOCKED
+(memory), as in the guest section below.
+
 ## P4 diagnostic (hand-packaged) re-run of the server/client and container rows — 2026-12-01 (Claude session)
 
 First self-hosted attempt at the rows below. Binary: the P4 full CLI
