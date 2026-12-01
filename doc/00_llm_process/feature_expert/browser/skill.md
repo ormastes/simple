@@ -545,7 +545,7 @@ Traps:
 - **The global frame holds only script declarations.** Builtins are in `global_var_names` (`define_global_value` appends, never replaces, and `lookup_global_value` scans it linearly).
 - **`do { } while ()` is not parsed** (todo 576): the body never runs and `while (true)` after it does not loop.
 - **Benchmarks under 100 ms are noise** on the shared host (2x between runs). Use 100,000+ iterations, a base worktree pinned to a sha, alternating order, and time `execute()` in-process: start-up is 8 to 14 s wall and 1.2 GB.
-- **`simple test` runs a spec as a `simple run` child**, so specs and `run` benchmarks execute in the same (JIT) mode. A spec file outside the repository tree reports `executed=0`.
+- **`simple test` runs a spec as a `simple run` child, but most engine specs run in the seed interpreter**: reading `error.message` from an untyped `Err` fails JIT lowering and drops the whole spec to interpreter mode (about 45x slower). Never let a spec use the default step budget, and time with a harness that does not read `.message`. A spec file outside the repository tree reports `executed=0`.
 - **`browser_session_security_boundary_spec.spl` does not finish** within the runner's 900 s budget; run single cases from a temporary copy inside `test/`.
 - **`Dict.get` on a field is O(size)** in the seed interpreter; use `has` then `d[k]`, or arrays indexed by id.
 - **Lazy `arguments`:** a call's frame keeps `pending_args`; the object is built on first read (`_materialize_arguments`) and the pending values are GC roots. A new call path must call `env_stack.set_pending_args`, or `arguments` is undefined in it.
@@ -553,3 +553,5 @@ Traps:
 - **A released scope is still charged** `JS_SCOPE_STEP_COST`: process RSS grows per call even with frames released (todo 571), so the cap of about 870,000 calls per task stays. Refunding it brought a runaway call loop back to 14 GB.
 - **`git push --force-with-lease` fails the pre-push hook** ("EMPTY ref-rows file"); push a rebased topic branch with `git push origin +<branch>`.
 - **Timing under load above 30 on this 20-core host is unusable** for differences under 30 %; count-based evidence (objects allocated, frames added) is deterministic and belongs in the spec.
+- **Bytecode tier (`bytecode_tier.spl`, `_bytecode_run`):** plain global functions made of `var`, `if`, `while`, `return` and expressions are compiled on first call; anything else stays on the tree-walker (todo 597). A sub-expression that names no local is evaluated by the tree-walker in the global scope. Turn the tier off per interpreter with `interpreter.bytecode.enabled` (copy out, set, store back) to compare tiers; `bytecode.states[fn_id] >= 2` means compiled.
+- **A compiled call has no `Environment` and no call frame**, so anything that needs one (`this`, `arguments`, closures) must keep the function off the tier in `js_compile_function`.

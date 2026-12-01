@@ -1,0 +1,513 @@
+# JS register bytecode: code objects and the compiler from the AST.
+#
+# A function is compiled on its first call when js_compile_function accepts
+# every node in its body; any other function stays on the tree-walker. The
+# virtual machine is JsInterpreter._bytecode_run (interpreter_string_methods.spl).
+# Design: doc/05_design/lib/js_engine/js_engine_execution_perf_roadmap.md,
+# "Steps 6 and 7".
+#
+# Locals (parameters and `var` names) live in registers. Everything that is
+# not a local is evaluated by the tree-walker in the global scope, so name
+# lookup, coercion and builtin dispatch stay in one place.
+
+use std.js.types.js_types.JsValue
+use std.js.types.ast_types.JsExpression
+use std.js.types.ast_types.JsStatement
+
+# Instructions are six integers: opcode, a, b, c, d, e.
+pub val JS_BC_WIDTH: i64 = 6
+
+pub val JS_BC_LOADK: i64 = 1      # r[a] = consts[b]
+pub val JS_BC_MOVE: i64 = 2       # r[a] = r[b]
+pub val JS_BC_EVAL: i64 = 3       # r[a] = tree-walk exprs[e] in the global scope
+pub val JS_BC_BIN: i64 = 4        # r[a] = r[b] <names[e]> r[c]; d = number fast path
+pub val JS_BC_JMP: i64 = 5        # pc = a
+pub val JS_BC_JMPF: i64 = 6       # if not truthy(r[a]): pc = b
+pub val JS_BC_JMPT: i64 = 7       # if truthy(r[a]): pc = b
+pub val JS_BC_CALL: i64 = 8       # r[a] = call r[b] (or exprs[e] when b < 0) with r[c .. c+d)
+pub val JS_BC_RET: i64 = 9        # return r[a]
+pub val JS_BC_UN: i64 = 10        # r[a] = <names[e]> r[b]
+pub val JS_BC_GETM: i64 = 11      # r[a] = r[b].names[e]
+pub val JS_BC_CALLM: i64 = 12     # r[a] = r[b].names[e](r[c .. c+d)); b < 0: receiver is exprs[-b - 1]
+pub val JS_BC_SETM: i64 = 13      # r[b].names[e] = r[a]
+pub val JS_BC_GETI: i64 = 14      # r[a] = r[b][r[c]]
+pub val JS_BC_SETG: i64 = 15      # global exprs[e] = r[a]
+
+# Number fast paths of JS_BC_BIN (operand d).
+pub val JS_BC_FAST_NONE: i64 = 0
+pub val JS_BC_FAST_ADD: i64 = 1
+pub val JS_BC_FAST_SUB: i64 = 2
+pub val JS_BC_FAST_MUL: i64 = 3
+pub val JS_BC_FAST_LT: i64 = 4
+pub val JS_BC_FAST_LE: i64 = 5
+pub val JS_BC_FAST_GT: i64 = 6
+pub val JS_BC_FAST_GE: i64 = 7
+
+class JsCode:
+    ops: [i64]
+    consts: [JsValue]
+    exprs: [JsExpression]
+    names: [text]
+    register_count: i64
+    param_count: i64
+
+# Per-interpreter table: for each function id, 0 = not tried, 1 = stays on the
+# tree-walker, n >= 2 = compiled, code at codes[n - 2].
+class JsBytecodeCache:
+    enabled: bool
+    states: [i64]
+    codes: [JsCode]
+
+impl JsBytecodeCache:
+    fn state_of(fn_id: i64) -> i64:
+        if fn_id >= self.states.len():
+            return 0
+        self.states[fn_id]
+
+    me set_state(fn_id: i64, state: i64):
+        while self.states.len() <= fn_id:
+            self.states.push(0)
+        self.states[fn_id] = state
+
+    fn clone() -> JsBytecodeCache:
+        var states: [i64] = []
+        var i = 0
+        while i < self.states.len():
+            states.push(self.states[i])
+            i = i + 1
+        var codes: [JsCode] = []
+        var j = 0
+        while j < self.codes.len():
+            codes.push(self.codes[j])
+            j = j + 1
+        JsBytecodeCache(enabled: self.enabled, states: states, codes: codes)
+
+    me add_code(code: JsCode) -> i64:
+        self.codes.push(code)
+        self.codes.len() - 1
+
+fn js_bytecode_cache_new() -> JsBytecodeCache:
+    JsBytecodeCache(enabled: true, states: [], codes: [])
+
+fn _js_bc_fast_code(op: text) -> i64:
+    if op == "+":
+        return JS_BC_FAST_ADD
+    if op == "-":
+        return JS_BC_FAST_SUB
+    if op == "*":
+        return JS_BC_FAST_MUL
+    if op == "<":
+        return JS_BC_FAST_LT
+    if op == "<=":
+        return JS_BC_FAST_LE
+    if op == ">":
+        return JS_BC_FAST_GT
+    if op == ">=":
+        return JS_BC_FAST_GE
+    JS_BC_FAST_NONE
+
+# Binary operators the machine evaluates from two register values. Short-
+# circuit and sequence operators are compiled to jumps or rejected.
+fn _js_bc_value_binary(op: text) -> bool:
+    (op == "+" or op == "-" or op == "*" or op == "/" or op == "%" or op == "<" or op == "<="
+        or op == ">" or op == ">=" or op == "==" or op == "===" or op == "!=" or op == "!=="
+        or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" or op == ">>>")
+
+# The base operator of a compound assignment operator ("+=" gives "+"), or "".
+fn _js_bc_compound_base(op: text) -> text:
+    val n = op.byte_len()
+    if n < 2 or op.byte_at(n - 1) != 61:
+        return ""
+    if op == "==" or op == "===" or op == "!=" or op == "!==" or op == "<=" or op == ">=":
+        return ""
+    op.slice(0, n - 1)
+
+# True for a parameter that is one identifier: letters, digits, `_` and `$`.
+fn _js_bc_plain_name(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    var i = 0
+    while i < n:
+        val b = name.byte_at(i)
+        val plain = (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95 or b == 36
+        if not plain:
+            return false
+        i = i + 1
+    true
+
+class JsCodeBuilder:
+    ops: [i64]
+    consts: [JsValue]
+    exprs: [JsExpression]
+    names: [text]
+    locals: [text]
+    next_register: i64
+    register_count: i64
+    ok: bool
+
+    fn local_index(name: text) -> i64:
+        var i = 0
+        while i < self.locals.len():
+            if self.locals[i] == name:
+                return i
+            i = i + 1
+        -1
+
+    me add_local(name: text):
+        if self.local_index(name) < 0:
+            self.locals.push(name)
+
+    me temp() -> i64:
+        val r = self.next_register
+        self.next_register = r + 1
+        if self.next_register > self.register_count:
+            self.register_count = self.next_register
+        r
+
+    me emit(op: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64:
+        val at = self.ops.len() / JS_BC_WIDTH
+        self.ops.push(op)
+        self.ops.push(a)
+        self.ops.push(b)
+        self.ops.push(c)
+        self.ops.push(d)
+        self.ops.push(e)
+        at
+
+    fn here() -> i64:
+        self.ops.len() / JS_BC_WIDTH
+
+    me patch(at: i64, operand: i64, value: i64):
+        self.ops[at * JS_BC_WIDTH + operand] = value
+
+    me name_index(name: text) -> i64:
+        var i = 0
+        while i < self.names.len():
+            if self.names[i] == name:
+                return i
+            i = i + 1
+        self.names.push(name)
+        self.names.len() - 1
+
+    me expr_index(expr: JsExpression) -> i64:
+        self.exprs.push(expr)
+        self.exprs.len() - 1
+
+    me load_const(value: JsValue) -> i64:
+        self.consts.push(value)
+        val r = self.temp()
+        self.emit(JS_BC_LOADK, r, self.consts.len() - 1, 0, 0, 0)
+        r
+
+    # True when the tree-walker can evaluate `expr` in the global scope: it
+    # names no local, no `this` or `arguments`, and holds only node kinds
+    # listed here. Anything else answers false.
+    fn global_only(expr: JsExpression) -> bool:
+        match expr:
+            JsExpression.Literal(_): true
+            JsExpression.Identifier(name):
+                name != "this" and name != "arguments" and name != "super" and self.local_index(name) < 0
+            JsExpression.Member(object, _): self.global_only(object)
+            JsExpression.ComputedMember(object, property): self.global_only(object) and self.global_only(property)
+            JsExpression.Binary(_, left, right): self.global_only(left) and self.global_only(right)
+            JsExpression.Unary(op, operand):
+                op != "++pre" and op != "++post" and op != "--pre" and op != "--post" and self.global_only(operand)
+            JsExpression.Ternary(condition, consequent, alternate):
+                self.global_only(condition) and self.global_only(consequent) and self.global_only(alternate)
+            JsExpression.Call(callee, args): self.global_only(callee) and self.all_global_only(args)
+            JsExpression.NewExpr(callee, args): self.global_only(callee) and self.all_global_only(args)
+            JsExpression.Array(elements): self.all_global_only(elements)
+            _: false
+
+    fn all_global_only(exprs: [JsExpression]) -> bool:
+        var i = 0
+        while i < exprs.len():
+            if not self.global_only(exprs[i]):
+                return false
+            i = i + 1
+        true
+
+    # Compile the arguments into consecutive registers; returns the first.
+    me compile_args(args: [JsExpression]) -> i64:
+        var arg_registers: [i64] = []
+        var i = 0
+        while i < args.len():
+            match args[i]:
+                JsExpression.SpreadElement(_): self.ok = false
+                _: pass_dn
+            arg_registers.push(self.compile_expr(args[i]))
+            i = i + 1
+        val first = self.next_register
+        var j = 0
+        while j < arg_registers.len():
+            val slot = self.temp()
+            self.emit(JS_BC_MOVE, slot, arg_registers[j], 0, 0, 0)
+            j = j + 1
+        first
+
+    # Compile `expr`; returns the register that holds its value. Sets ok to
+    # false for a node this compiler does not handle.
+    me compile_expr(expr: JsExpression) -> i64:
+        if not self.ok:
+            return 0
+        if self.global_only(expr):
+            match expr:
+                JsExpression.Literal(value):
+                    return self.load_const(value)
+                _: pass_dn
+            val r = self.temp()
+            self.emit(JS_BC_EVAL, r, 0, 0, 0, self.expr_index(expr))
+            return r
+        match expr:
+            JsExpression.Identifier(name):
+                val local = self.local_index(name)
+                if local < 0:
+                    self.ok = false
+                    return 0
+                # A copy, so a later assignment in the same expression does
+                # not change an operand already read.
+                val r = self.temp()
+                self.emit(JS_BC_MOVE, r, local, 0, 0, 0)
+                return r
+            JsExpression.Binary(op, left, right):
+                if op == "&&" or op == "||":
+                    val result = self.temp()
+                    val lhs = self.compile_expr(left)
+                    self.emit(JS_BC_MOVE, result, lhs, 0, 0, 0)
+                    val jump_op = if op == "&&": JS_BC_JMPF else: JS_BC_JMPT
+                    val skip = self.emit(jump_op, result, 0, 0, 0, 0)
+                    val rhs = self.compile_expr(right)
+                    self.emit(JS_BC_MOVE, result, rhs, 0, 0, 0)
+                    self.patch(skip, 2, self.here())
+                    return result
+                if not _js_bc_value_binary(op):
+                    self.ok = false
+                    return 0
+                val lhs = self.compile_expr(left)
+                val rhs = self.compile_expr(right)
+                val r = self.temp()
+                self.emit(JS_BC_BIN, r, lhs, rhs, _js_bc_fast_code(op), self.name_index(op))
+                return r
+            JsExpression.Unary(op, operand):
+                if op == "++pre" or op == "++post" or op == "--pre" or op == "--post":
+                    return self.compile_step(op, operand)
+                if op != "-" and op != "!" and op != "+" and op != "typeof":
+                    self.ok = false
+                    return 0
+                val src = self.compile_expr(operand)
+                val r = self.temp()
+                self.emit(JS_BC_UN, r, src, 0, 0, self.name_index(op))
+                return r
+            JsExpression.Ternary(condition, consequent, alternate):
+                val result = self.temp()
+                val cond = self.compile_expr(condition)
+                val to_else = self.emit(JS_BC_JMPF, cond, 0, 0, 0, 0)
+                val then_value = self.compile_expr(consequent)
+                self.emit(JS_BC_MOVE, result, then_value, 0, 0, 0)
+                val to_end = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+                self.patch(to_else, 2, self.here())
+                val else_value = self.compile_expr(alternate)
+                self.emit(JS_BC_MOVE, result, else_value, 0, 0, 0)
+                self.patch(to_end, 1, self.here())
+                return result
+            JsExpression.Assignment(target, value):
+                return self.compile_assignment(target, value)
+            JsExpression.Member(object, property):
+                val obj = self.compile_expr(object)
+                val r = self.temp()
+                self.emit(JS_BC_GETM, r, obj, 0, 0, self.name_index(property))
+                return r
+            JsExpression.ComputedMember(object, property):
+                val obj = self.compile_expr(object)
+                val key = self.compile_expr(property)
+                val r = self.temp()
+                self.emit(JS_BC_GETI, r, obj, key, 0, 0)
+                return r
+            JsExpression.Call(callee, args):
+                return self.compile_call(callee, args)
+            _:
+                self.ok = false
+                return 0
+
+    # `x++`, `++x`, `x--`, `--x` on a local.
+    me compile_step(op: text, operand: JsExpression) -> i64:
+        var local = -1
+        match operand:
+            JsExpression.Identifier(name): local = self.local_index(name)
+            _: pass_dn
+        if local < 0:
+            self.ok = false
+            return 0
+        val old = self.temp()
+        self.emit(JS_BC_MOVE, old, local, 0, 0, 0)
+        # Subtraction converts both operands to numbers, as the step
+        # operators do: x + 1 would concatenate for a string.
+        val delta = if op == "++pre" or op == "++post": -1.0 else: 1.0
+        val amount = self.load_const(JsValue.Number(v: delta))
+        val stepped = self.temp()
+        self.emit(JS_BC_BIN, stepped, old, amount, JS_BC_FAST_SUB, self.name_index("-"))
+        self.emit(JS_BC_MOVE, local, stepped, 0, 0, 0)
+        if op == "++pre" or op == "--pre":
+            return stepped
+        old
+
+    me compile_assignment(target: JsExpression, value: JsExpression) -> i64:
+        var rhs_expr = value
+        var base_op = ""
+        match value:
+            JsExpression.Binary(op, left, right):
+                base_op = _js_bc_compound_base(op)
+                if base_op != "":
+                    rhs_expr = right
+            _: pass_dn
+        if base_op != "" and not _js_bc_value_binary(base_op):
+            self.ok = false
+            return 0
+        match target:
+            JsExpression.Identifier(name):
+                val local = self.local_index(name)
+                if local < 0 and (name == "this" or name == "arguments"):
+                    self.ok = false
+                    return 0
+                var result = 0
+                if base_op != "":
+                    val current = self.compile_expr(target)
+                    val rhs = self.compile_expr(rhs_expr)
+                    result = self.temp()
+                    self.emit(JS_BC_BIN, result, current, rhs, _js_bc_fast_code(base_op), self.name_index(base_op))
+                else:
+                    result = self.compile_expr(rhs_expr)
+                if local >= 0:
+                    self.emit(JS_BC_MOVE, local, result, 0, 0, 0)
+                else:
+                    self.emit(JS_BC_SETG, result, 0, 0, 0, self.expr_index(target))
+                return result
+            JsExpression.Member(object, property):
+                if base_op != "":
+                    self.ok = false
+                    return 0
+                val obj = self.compile_expr(object)
+                val rhs = self.compile_expr(rhs_expr)
+                self.emit(JS_BC_SETM, rhs, obj, 0, 0, self.name_index(property))
+                return rhs
+            _:
+                self.ok = false
+                return 0
+
+    me compile_call(callee: JsExpression, args: [JsExpression]) -> i64:
+        match callee:
+            JsExpression.Member(object, property):
+                # A global receiver keeps its expression: the tree-walker
+                # dispatches `Math.max`, `Object.keys` and others by name.
+                var obj = 0
+                if self.global_only(object):
+                    obj = 0 - (self.expr_index(object) + 1)
+                else:
+                    obj = self.compile_expr(object)
+                val first = self.compile_args(args)
+                val r = self.temp()
+                self.emit(JS_BC_CALLM, r, obj, first, args.len(), self.name_index(property))
+                return r
+            JsExpression.Identifier(name):
+                if name == "super":
+                    self.ok = false
+                    return 0
+                if self.local_index(name) < 0:
+                    # A global callee keeps its expression: the tree-walker
+                    # dispatches some builtins by the callee's name.
+                    val first = self.compile_args(args)
+                    val r = self.temp()
+                    self.emit(JS_BC_CALL, r, -1, first, args.len(), self.expr_index(callee))
+                    return r
+            _: pass_dn
+        val fn_register = self.compile_expr(callee)
+        val first = self.compile_args(args)
+        val r = self.temp()
+        self.emit(JS_BC_CALL, r, fn_register, first, args.len(), 0)
+        r
+
+    me compile_block(stmts: [JsStatement]):
+        var i = 0
+        while i < stmts.len() and self.ok:
+            self.compile_statement(stmts[i])
+            i = i + 1
+
+    me compile_statement(stmt: JsStatement):
+        # Temporaries do not outlive a statement.
+        self.next_register = self.locals.len()
+        match stmt:
+            JsStatement.VarDecl(name, init):
+                val value = self.compile_expr(init)
+                self.emit(JS_BC_MOVE, self.local_index(name), value, 0, 0, 0)
+            JsStatement.ExprStmt(expr):
+                val unused = self.compile_expr(expr)
+            JsStatement.Return(value):
+                val result = self.compile_expr(value)
+                self.emit(JS_BC_RET, result, 0, 0, 0, 0)
+            JsStatement.If(cond, then_body, else_body):
+                val test = self.compile_expr(cond)
+                val to_else = self.emit(JS_BC_JMPF, test, 0, 0, 0, 0)
+                self.compile_block(then_body)
+                val to_end = self.emit(JS_BC_JMP, 0, 0, 0, 0, 0)
+                self.patch(to_else, 2, self.here())
+                self.compile_block(else_body)
+                self.patch(to_end, 1, self.here())
+            JsStatement.While(cond, body):
+                val top = self.here()
+                val test = self.compile_expr(cond)
+                val to_end = self.emit(JS_BC_JMPF, test, 0, 0, 0, 0)
+                self.compile_block(body)
+                self.emit(JS_BC_JMP, top, 0, 0, 0, 0)
+                self.patch(to_end, 2, self.here())
+            JsStatement.Block(stmts):
+                self.compile_block(stmts)
+            _:
+                self.ok = false
+
+    # Collect `var` names so a use before the declaration is a local.
+    me collect_vars(stmts: [JsStatement]):
+        var i = 0
+        while i < stmts.len():
+            match stmts[i]:
+                JsStatement.VarDecl(name, _): self.add_local(name)
+                JsStatement.If(_, then_body, else_body):
+                    self.collect_vars(then_body)
+                    self.collect_vars(else_body)
+                JsStatement.While(_, body): self.collect_vars(body)
+                JsStatement.Block(stmts_inner): self.collect_vars(stmts_inner)
+                _: pass_dn
+            i = i + 1
+
+# Compile a function body, or None when it uses a node the compiler does not
+# handle. The caller checks that the function closes over the global scope
+# only.
+fn js_compile_function(params: [text], body: [JsStatement]) -> Option<JsCode>:
+    var builder = JsCodeBuilder(ops: [], consts: [], exprs: [], names: [], locals: [], next_register: 0, register_count: 0, ok: true)
+    var p = 0
+    while p < params.len():
+        # Rest, default and destructured parameters are not plain names.
+        if not _js_bc_plain_name(params[p]):
+            return None
+        if builder.local_index(params[p]) >= 0:
+            return None
+        builder.add_local(params[p])
+        p = p + 1
+    builder.collect_vars(body)
+    builder.next_register = builder.locals.len()
+    builder.register_count = builder.locals.len()
+    builder.compile_block(body)
+    if not builder.ok:
+        return None
+    builder.next_register = builder.locals.len()
+    val last = builder.load_const(JsValue.Undefined)
+    builder.emit(JS_BC_RET, last, 0, 0, 0, 0)
+    Some(JsCode(ops: builder.ops, consts: builder.consts, exprs: builder.exprs, names: builder.names, register_count: builder.register_count, param_count: params.len()))
+
+export JsCode
+export JsBytecodeCache
+export js_bytecode_cache_new
+export js_compile_function
+export JS_BC_WIDTH, JS_BC_LOADK, JS_BC_MOVE, JS_BC_EVAL, JS_BC_BIN, JS_BC_JMP, JS_BC_JMPF, JS_BC_JMPT
+export JS_BC_CALL, JS_BC_RET, JS_BC_UN, JS_BC_GETM, JS_BC_CALLM, JS_BC_SETM, JS_BC_GETI, JS_BC_SETG
+export JS_BC_FAST_NONE, JS_BC_FAST_ADD, JS_BC_FAST_SUB, JS_BC_FAST_MUL, JS_BC_FAST_LT, JS_BC_FAST_LE, JS_BC_FAST_GT, JS_BC_FAST_GE
