@@ -178,6 +178,15 @@ loop iteration, so string indexing is under 3% of it. Fixing indexing will not
 show up in JS benchmarks until the eval core is faster; the targets in
 section 8 are therefore stated on the string primitives.
 
+Engine note (added with step 1): the figures above are from the seed's
+interpreter. `simple run` tries the JIT first and falls back silently; both
+probe programs fell back because `run_js` could not be lowered. On the JIT the
+same `char_code_at` read costs 6 to 15 ns on ASCII, 3 to 9 us on 131k BMP
+characters and 6 to 29 us on 131k astral characters, so the O(n) shape is the
+same and the constants are about 100 times smaller on ASCII. The 0.5 ms per JS
+loop iteration is the JS engine running on the interpreter, which is how the
+seed runs it today.
+
 Containers, 131,072 elements: `[i64]` index inside a struct field is 5 to 6 ns
 and flat in `n`; `[i64]` concatenation `a + a` is about 20 ms (about 80 ns per
 element). `[u8]` and `[u16]` arrays are accepted by the seed.
@@ -211,7 +220,7 @@ struct JsString:
     units: [u16]        # the content when ill-formed; [] otherwise
     unit_len: i64       # length in UTF-16 code units
     shape: JsStringShape
-    marks: text         # index checkpoints, see Indexing; "" when none
+    marks: [i64]        # index checkpoints, see Indexing; [] when none
 
 enum JsStringShape:
     Ascii               # unit index == byte offset == code-point index
@@ -242,11 +251,9 @@ Indexing:
   constructed and extended on concatenation. Each records the byte offset of
   the character holding that unit and whether the unit is its low surrogate.
   A lookup reads one checkpoint and walks at most 15 characters. The
-  checkpoints are fixed-width records in a `text` field (`marks`), not an
-  array: an `[i64]` array is copied element by element on every append
-  (60 to 80 ns per element measured), which made appending to a 262k-unit
-  string cost about 5 ms against about 0.05 ms with text records.
-- `IllFormed`: `units[i]`.
+  checkpoints are an `[i64]` array (`marks`). Appending to a 262,144-unit
+  string costs the same with and without them within noise (3.9 ms against
+  3.3 ms, 200 appends, four runs); the text copy dominates.
 - `IllFormed`: `units[i]`.
 
 Other operations:

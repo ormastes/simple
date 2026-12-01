@@ -19,18 +19,12 @@
 # Checkpoint k describes code unit k * JS_STRING_MARK_STEP and is stored as
 # `byte_offset * 2 + low`: `byte_offset` is the start of the character that
 # holds that unit, and `low` is 1 when the unit is the low surrogate of that
-# (4-byte) character. Checkpoints are fixed-width records in a `text`, not an
-# array: concatenation then extends them with a byte copy. An [i64] array is
-# copied element by element on every append (measured about 60 to 80 ns per
-# element on the seed), which made appending to a long non-ASCII string 30 to
-# 250 times slower.
+# (4-byte) character.
 
 use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
 
 val JS_STRING_MARK_STEP = 16
 val JS_STRING_BMP_MARK_MIN = 65536
-val JS_STRING_MARK_WIDTH = 6
-val JS_STRING_MARK_DIGITS = "0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmno"
 
 enum JsStringShape:
     Ascii
@@ -43,10 +37,10 @@ struct JsString:
     units: [u16]
     unit_len: i64
     shape: JsStringShape
-    marks: text
+    marks: [i64]
 
 struct JsStringScan:
-    marks: text
+    marks: [i64]
     unit_len: i64
     astral: i64
 
@@ -82,37 +76,12 @@ fn _decode_at(t: text, off: i64, width: i64) -> i64:
         return ((b0 - 0xE0) * 4096) + ((t.byte_at(off + 1) - 0x80) * 64) + (t.byte_at(off + 2) - 0x80)
     ((b0 - 0xF0) * 262144) + ((t.byte_at(off + 1) - 0x80) * 4096) + ((t.byte_at(off + 2) - 0x80) * 64) + (t.byte_at(off + 3) - 0x80)
 
-fn _mark_text(value: i64) -> text:
-    """One checkpoint as JS_STRING_MARK_WIDTH characters, most significant
-    digit first, six bits per character."""
-    var v = value
-    var out = ""
-    var i = 0
-    while i < JS_STRING_MARK_WIDTH:
-        val d = v % 64
-        out = JS_STRING_MARK_DIGITS.substring(d, d + 1) + out
-        v = v / 64
-        i = i + 1
-    out
-
-fn _mark_get(marks: text, k: i64) -> i64:
-    val base = k * JS_STRING_MARK_WIDTH
-    var v = 0
-    var i = 0
-    while i < JS_STRING_MARK_WIDTH:
-        v = (v * 64) + (marks.byte_at(base + i) - 48)
-        i = i + 1
-    v
-
-fn _mark_count(marks: text) -> i64:
-    marks.byte_len() / JS_STRING_MARK_WIDTH
-
 fn _scan(t: text, byte_base: i64, unit_base: i64, have: i64, want_marks: bool) -> JsStringScan:
     """Walk `t` once, one step per character. Counts code units and 4-byte
     characters and returns the checkpoints that fall inside `t`, as if `t`
     started at byte `byte_base` and code unit `unit_base` of a longer string
     that already has `have` checkpoints. With `want_marks` false it only counts."""
-    var parts: [text] = []
+    var out: [i64] = []
     var next_unit = have * JS_STRING_MARK_STEP
     var u = unit_base
     var astral = 0
@@ -125,22 +94,22 @@ fn _scan(t: text, byte_base: i64, unit_base: i64, have: i64, want_marks: bool) -
             span = 2
             astral = astral + 1
         while want_marks and next_unit < u + span:
-            parts.push(_mark_text(((byte_base + off) * 2) + (next_unit - u)))
+            out.push(((byte_base + off) * 2) + (next_unit - u))
             next_unit = next_unit + JS_STRING_MARK_STEP
         u = u + span
         off = off + width
-    JsStringScan(marks: parts.join(""), unit_len: u - unit_base, astral: astral)
+    JsStringScan(marks: out, unit_len: u - unit_base, astral: astral)
 
-fn _ascii_marks(byte_base: i64, unit_base: i64, unit_len: i64, have: i64) -> text:
+fn _ascii_marks(byte_base: i64, unit_base: i64, unit_len: i64, have: i64) -> [i64]:
     """Checkpoints for an ASCII run, without reading it."""
-    var parts: [text] = []
+    var out: [i64] = []
     var next_unit = have * JS_STRING_MARK_STEP
     while next_unit < unit_base + unit_len:
-        parts.push(_mark_text((byte_base + (next_unit - unit_base)) * 2))
+        out.push((byte_base + (next_unit - unit_base)) * 2)
         next_unit = next_unit + JS_STRING_MARK_STEP
-    parts.join("")
+    out
 
-fn _marks_for(s: JsString, byte_base: i64, unit_base: i64, have: i64) -> text:
+fn _marks_for(s: JsString, byte_base: i64, unit_base: i64, have: i64) -> [i64]:
     """The checkpoints `s` contributes at that position."""
     match s.shape:
         JsStringShape.Ascii:
@@ -149,7 +118,7 @@ fn _marks_for(s: JsString, byte_base: i64, unit_base: i64, have: i64) -> text:
             return _scan(s.wf, byte_base, unit_base, have, true).marks
 
 fn _empty() -> JsString:
-    JsString(wf: "", units: [], unit_len: 0, shape: JsStringShape.Ascii, marks: "")
+    JsString(wf: "", units: [], unit_len: 0, shape: JsStringShape.Ascii, marks: [])
 
 pub fn js_string_shape_name(s: JsString) -> text:
     match s.shape:
@@ -163,7 +132,7 @@ pub fn js_string_shape_name(s: JsString) -> text:
 pub fn js_string_checkpoint_count(s: JsString) -> i64:
     """Number of index checkpoints held. Astral strings and BMP strings of at
     least JS_STRING_BMP_MARK_MIN units have them."""
-    _mark_count(s.marks)
+    s.marks.len()
 
 pub fn js_string_from_text(t: text) -> JsString:
     """Wrap validated UTF-8 text. No scan for ASCII; one counting pass for
@@ -171,13 +140,13 @@ pub fn js_string_from_text(t: text) -> JsString:
     val bytes = t.byte_len()
     val chars = t.len()
     if bytes == chars:
-        return JsString(wf: t, units: [], unit_len: bytes, shape: JsStringShape.Ascii, marks: "")
+        return JsString(wf: t, units: [], unit_len: bytes, shape: JsStringShape.Ascii, marks: [])
     # Only 4-byte characters take two code units, and the byte and character
     # counts alone do not say whether there are any, so count first. The
     # checkpoints are built in a second pass only for a string that keeps them.
     val counted = _scan(t, 0, 0, 0, false)
     if counted.astral == 0 and chars < JS_STRING_BMP_MARK_MIN:
-        return JsString(wf: t, units: [], unit_len: chars, shape: JsStringShape.Bmp, marks: "")
+        return JsString(wf: t, units: [], unit_len: chars, shape: JsStringShape.Bmp, marks: [])
     val scan = _scan(t, 0, 0, 0, true)
     if scan.astral > 0:
         return JsString(wf: t, units: [], unit_len: scan.unit_len, shape: JsStringShape.Astral, marks: scan.marks)
@@ -226,7 +195,7 @@ pub fn js_string_from_units(units: [u16]) -> JsString:
             parts.push(char_from_codepoint(u))
             i = i + 1
     if lone:
-        return JsString(wf: "", units: units, unit_len: n, shape: JsStringShape.IllFormed, marks: "")
+        return JsString(wf: "", units: units, unit_len: n, shape: JsStringShape.IllFormed, marks: [])
     js_string_from_text(parts.join(""))
 
 # reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
@@ -246,7 +215,7 @@ fn _seek(s: JsString, index: i64) -> i64:
     if index >= s.unit_len:
         return s.wf.byte_len() * 2
     val k = index / JS_STRING_MARK_STEP
-    val mark = _mark_get(s.marks, k)
+    val mark = s.marks[k]
     var off = mark / 2
     var u = (k * JS_STRING_MARK_STEP) - (mark % 2)
     var found = -1
@@ -263,14 +232,14 @@ fn _units_before(s: JsString, byte_off: i64) -> i64:
     """For a string with checkpoints: code units before the character boundary
     at `byte_off`. Binary search over the checkpoints, then a short walk."""
     var lo = 0
-    var hi = _mark_count(s.marks) - 1
+    var hi = s.marks.len() - 1
     while lo < hi:
         val mid = (lo + hi + 1) / 2
-        if _mark_get(s.marks, mid) / 2 <= byte_off:
+        if s.marks[mid] / 2 <= byte_off:
             lo = mid
         else:
             hi = mid - 1
-    val mark = _mark_get(s.marks, lo)
+    val mark = s.marks[lo]
     var off = mark / 2
     var u = (lo * JS_STRING_MARK_STEP) - (mark % 2)
     while off < byte_off:
@@ -301,7 +270,7 @@ pub fn js_string_unit_at(s: JsString, index: i64) -> i64:
         JsStringShape.Ascii:
             return s.wf.byte_at(index)
         JsStringShape.Bmp:
-            if s.marks.byte_len() > 0:
+            if s.marks.len() > 0:
                 return _unit_at_marked(s, index)
             return s.wf.char_code_at(index)
         JsStringShape.IllFormed:
@@ -317,11 +286,13 @@ pub fn js_string_concat(a: JsString, b: JsString) -> JsString:
         val unit_len = a.unit_len + b.unit_len
         val shape = if ra >= rb: a.shape else: b.shape
         val rank = if ra >= rb: ra else: rb
-        val marked = rank == 2 or (rank == 1 and (a.marks.byte_len() > 0 or unit_len >= JS_STRING_BMP_MARK_MIN))
+        val marked = rank == 2 or (rank == 1 and (a.marks.len() > 0 or unit_len >= JS_STRING_BMP_MARK_MIN))
         if not marked:
-            return JsString(wf: a.wf + b.wf, units: [], unit_len: unit_len, shape: shape, marks: "")
-        val head = if a.marks.byte_len() > 0: a.marks else: _marks_for(a, 0, 0, 0)
-        val marks = head + _marks_for(b, a.wf.byte_len(), a.unit_len, _mark_count(head))
+            return JsString(wf: a.wf + b.wf, units: [], unit_len: unit_len, shape: shape, marks: [])
+        val head = if a.marks.len() > 0: a.marks else: _marks_for(a, 0, 0, 0)
+        var marks = head
+        for m in _marks_for(b, a.wf.byte_len(), a.unit_len, head.len()):
+            marks.push(m)
         return JsString(wf: a.wf + b.wf, units: [], unit_len: unit_len, shape: shape, marks: marks)
     var joined: [u16] = []
     for u in _units_of(a):
@@ -352,7 +323,7 @@ pub fn js_string_slice(s: JsString, start: i64, end: i64) -> JsString:
         return _empty()
     match s.shape:
         JsStringShape.Ascii:
-            return JsString(wf: s.wf.substring(a, b), units: [], unit_len: b - a, shape: JsStringShape.Ascii, marks: "")
+            return JsString(wf: s.wf.substring(a, b), units: [], unit_len: b - a, shape: JsStringShape.Ascii, marks: [])
         JsStringShape.IllFormed:
             var part: [u16] = []
             var i = a
@@ -361,7 +332,7 @@ pub fn js_string_slice(s: JsString, start: i64, end: i64) -> JsString:
                 i = i + 1
             return js_string_from_units(part)
         _:
-            if s.marks.byte_len() == 0:
+            if s.marks.len() == 0:
                 return js_string_from_text(s.wf[a:b])
             val pa = _seek(s, a)
             val pb = _seek(s, b)
@@ -482,7 +453,7 @@ pub fn js_string_index_of(s: JsString, needle: JsString, from: i64) -> i64:
         return -1
     # Both well-formed: a code-unit match is a UTF-8 byte match on character
     # boundaries, so search bytes and convert the offsets.
-    val marked = s.marks.byte_len() > 0
+    val marked = s.marks.len() > 0
     var byte_from = start
     if marked:
         val pos = _seek(s, start)
