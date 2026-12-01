@@ -27,7 +27,8 @@ This design reuses those names and adds exactly one new type, `JsString`.
    and the DOM/Web-API binding layer may name it. The `text_i18n` rule "never
    add a competing text object" still holds.
 3. A well-formed JS string is stored as the same `text` value the DOM and
-   Simple code use. Crossing between them copies nothing and scans nothing.
+   Simple code use. Crossing between them copies nothing; a non-ASCII string
+   is scanned once to learn its shape and unit length.
 4. Ill-formed data (a lone surrogate) never rides inside `text`.
 5. Bytes are bytes. Network bodies, WASM modules, images and `ArrayBuffer`
    contents are `[u8]` and are never passed through `text` or hex text.
@@ -64,11 +65,11 @@ executed with the seed `f43f68c218e` (`/home/yoon/.cache/simple-interim-seed/f43
 
 ### 2.2 JS engine strings
 
-`JsValue.String(v: text)` (`lib/js/types/js_types.spl:10`). 1,304 construction
+`JsValue.String(v: text)` (`lib/js/types/js_types.spl:8`; a second, different definition file is `lib/common/js/types/js_types.spl:10`). 1,304 construction
 or match sites in 63 files under `src/lib`. A JS string is a Simple `text`;
 every JS string operation uses Simple's code-point units.
 
-Engines: `nogc_sync_mut/js/engine` (21,752 lines, the one the browser uses),
+Engines: `nogc_sync_mut/js/engine` (21,752 lines; `gc_async_mut/web/browser_session.spl:68-72` imports its `runtime` and the `gc_async_mut` interpreter),
 `gc_async_mut` (4,911), `nogc_async_mut` (3,967), `common` (6,591: lexer,
 parser, bytecode VM, JIT), `gc_sync_mut` (27 lines of re-export facades). The
 three interpreter copies each carry their own `interpreter_string_methods.spl`
@@ -81,11 +82,12 @@ with the same code-point logic (for example
 | `nogc_sync_mut/js/engine/interpreter_string_methods.spl:221-236` | `charAt`, `charCodeAt` index by code point and return the code point |
 | same file `:47-213` | `indexOf`, `slice`, `substring`, `split` mix `len()` with index arithmetic in code points |
 | `nogc_sync_mut/js/engine/interpreter_eval.spl:636-643` | `<`, `>`, `<=`, `>=` always call `to_number`; strings are never compared as strings |
-| `common/js/engine/lexer.spl:202-215`, `common/js/engine/js_token.spl:16-115` | `\uXXXX` goes through a table: printable ASCII plus U+00E9, U+4E16, U+754C; anything else becomes `""` |
+| `nogc_sync_mut/js/engine/parser.spl:1896-1911` | the string scanner the sync engine runs (probed): `\uXXXX` becomes `(code).chr()`, which works for BMP scalars and yields an empty string for a surrogate; `\u{...}` is not recognised and stays as literal characters |
+| `common/js/engine/lexer.spl:202-215`, `common/js/engine/js_token.spl:16-115` | a second decoder in the common lexer (read): a table of printable ASCII plus U+00E9, U+4E16, U+754C; anything else becomes `""` |
 | `common/js/builtins/string.spl:247-301` | `string_fromCharCode`: ASCII table, `"?"` otherwise; nothing calls it |
 | `nogc_sync_mut/js/engine/interpreter_types.spl:375-382` | `fromCharCode` is listed as a method name; `String.fromCharCode` is not defined at run time |
 | `common/js/engine/lexer.spl:25-31` `text_char_len` | counts characters with a `char_at` loop |
-| `js/builtins/json.spl:200-211`, `common/js/builtins/json.spl:131-142` | JSON `\u` escapes: pairs are combined; lone surrogate handling (read, not probed) |
+| `js/builtins/json.spl:200-211`, `common/js/builtins/json.spl:131-142` | JSON `\u` escapes: source combines surrogate pairs (read), but the probe `JSON.parse` of an escaped pair returned length 0; not traced |
 | `nogc_sync_mut/js/engine/runtime.spl:332,540-569` | `_eval_browser_host_fast_path`: 16 `TextEncoder`/`TextDecoder` answers keyed on the exact script source |
 
 Probe results against node 22 (probed; 51 cases, 35 differ; full output in the
@@ -280,7 +282,7 @@ working unchanged.
 | `TextEncoder.encode` / `encodeInto` | `JsString` to bytes | `to_text_lossy()` then the UTF-8 bytes; `read` counts code units, `written` counts bytes, and a character is never split |
 | `TextDecoder.decode` | bytes to `JsString` | per label; `fatal` and `ignoreBOM` honoured |
 | JS to DOM (`textContent`, `setAttribute`, ...) | `JsString` to `text` | zero-copy when well-formed |
-| DOM to JS | `text` to `JsString` | zero-copy; shape computed lazily on first `length` or index |
+| DOM to JS | `text` to `JsString` | zero-copy; ASCII needs no scan (cached runtime flag); non-ASCII takes the one shape scan of section 3.3 |
 | JS to WASM (`WebAssembly.instantiate`, memory views) | bytes | no text conversion; module bytes are `[u8]` from the network to the validator |
 | WASM string helpers, component-model strings | per the API | the caller names UTF-8 or UTF-16; no default transcoding of memory |
 | URL and form encoding | `text` to percent-encoded bytes | UTF-8 unless the form's `accept-charset` or document encoding says otherwise |
@@ -355,8 +357,8 @@ Measured with the binary identity recorded, alternating run order.
 | `unit_at` on ASCII, any length | 0.8 us | no slower |
 | `unit_at` on BMP, 131k units, random | 7.1 us | within 2x of ASCII |
 | `unit_at` on astral, 131k units, random | 13.2 us | within 4x of ASCII after the first lookup |
-| `length` | O(n) first call | O(1) after construction |
-| DOM to JS and JS to DOM, well-formed | copy plus possible rescan | zero copies, zero scans |
+| `length` | code points, O(n) first call | code units, O(1) after the construction scan |
+| DOM to JS and JS to DOM, well-formed | `text` passed through, wrong units | zero copies; zero scans for ASCII, one scan for non-ASCII (none if open point 2 puts the shape in the string header) |
 | concat of two well-formed strings | `text` concat | unchanged |
 | `dom_string_text` | copy plus validation per read | no per-read validation |
 | layout text run | decode per measure/render entry (10 sites) | one decode per run |
