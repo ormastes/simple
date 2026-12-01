@@ -212,11 +212,11 @@ every step is reverting that PR; none changes a public name.
 
 | | Rename or change | Affects |
 |---|---|---|
-| R1 | One priority direction: `async_core.Priority` (lower = urgent) vs `async/task.spl` i32 (higher = urgent) | every `with_priority` caller |
+| R1 | One priority direction: `async_core.Priority` (lower = urgent) vs `async/task.spl` i32 (higher = urgent) | every `with_priority` caller. **Designed (R5.3):** no caller exists to invert; the legacy field goes with R5d; red ordering spec on `HostScheduler` |
 | R2 | `Task` / `TaskState` defined twice in `async/` (`task.spl`, `runtime.spl`) | legacy `std.async` importers |
 | R3 | Two `Waker` types; two `EventLoop` types (rename the script one, e.g. `ScriptEventLoop`) | 8 src + 4 test files for the script loop. **Done (R3 PR):** script loop renamed `ScriptEventLoop` (8 src + 1 tool + 4 specs + 1 fixture); the io callback `Waker` had no constructor call and was deleted with its 5 re-exports. A third `struct EventLoop` (window handle, `nogc_sync_mut/io/window_sffi.spl`) was not counted here and is left alone |
 | R4 | `actor/` vs `actors/` (two full copies) | 5 + 3 src files |
-| R5 | Drop the `Host` prefix behind `std.async` (`Future` = `HostFuture`), i.e. retire the legacy `async/` stack | 138 tier-less `std.async.` lines |
+| R5 | Drop the `Host` prefix behind `std.async` (`Future` = `HostFuture`), i.e. retire the legacy `async/` stack | 138 tier-less `std.async.` lines. **Designed, not implemented:** substeps R5a-R5e in "R5 design decisions" below |
 | R6 | Collapse the stale `gc_async_mut` and `nogc_async_mut` JS `interpreter_async.spl` copies into mirrors of the `nogc_sync_mut` one | 34 + 22 src import lines. **Done (R6 PR):** all nine `interpreter*.spl` modules in both async tiers are now one-line mirrors of the canonical `nogc_sync_mut` engine (8,856 stale lines deleted, including `impl JsInterpreter` bodies that attached to the canonical class). The three stale-only caps had canonical equivalents with no external users (`JS_TIMER_TASK_LIMIT`, `JS_ASYNC_REQUEST_LIMIT`; the per-drain timer cap is the literal 1000 in canonical `drain_due_timers`). The Buffer guard tripwire now reads the canonical source. Pinned by `engine_tier_mirror_spec` |
 
 R3 follow-up (coordinator, 2026-12-01): a third `struct EventLoop` (the SDL init handle in `nogc_sync_mut/io/window_sffi.spl`) is renamed `SdlEventLoop` (`WindowEventLoop` is already taken by `common/io/window_event.spl`), so after R3 `EventLoop` names only the I/O readiness loop.
@@ -328,3 +328,284 @@ The lane should not wait on the library steps for engine work:
 | `multi_threaded` spawns no workers | fixed: each task body runs on an OS worker thread, at most `n` in flight; the owner-thread poll self-wakes until the worker is done, joins it, then publishes into the handle cell (single writer, join as the happens-before edge, no lock). Scheduler work-stealing queues remain unused | (this PR) |
 | `multi_threaded` cancel leaks the worker slot (review of #13366) | fixed: spawning registers a task cleanup that detaches the worker and frees the slot on cancel; a failed wake or missing context completes the poll synchronously; waiting polls back off to 1 ms sleeps | #13366 |
 | Step-2 gate re-attempt (worker hop) | hop established: a cyclic graph built on a worker thread reaches `block_on(handle.join())` intact (`async_host_gc_payload_spec.spl`). Gate items (2) cyclic reclaim and (3) compiled lane still not established, (4) GC-profile resolution untested, so steps 3, 5, 6, 7 stay held | (this PR) |
+
+## R5 design decisions (2026-12-01)
+
+**Status:** design only; no source changed. Read at `50de475be92`
+(`origin/release/1.0.0`). Probes ran on seed
+`~/.cache/simple-interim-seed/f43f68c218e/simple` from a checkout of that pin,
+`simple run <file>`, in two modes: default (JIT) and
+`SIMPLE_EXECUTION_MODE=interpret`. No pure-Simple compiler binary was run, so
+every statement about the pure-Simple desugar/HIR path is from reading source.
+Counts are import *lines* by `/usr/bin/grep -rnE` unless they say files. The
+census handed to this design was re-checked; where it differs, the numbers
+below replace it.
+
+### R5.0 Scope: the stack is retired, the `async/` directory is not
+
+`src/lib/nogc_async_mut/async/` stays as the `std.async` package. R5 deletes
+the legacy *implementations* inside it and the sibling `async.spl`. Reasons:
+
+- `async_core.spl:11-13` re-exports `Poll`, `TaskState` and
+  `CancellationToken` **from** `std.async.{poll,task,cancellation}`; the
+  "common" module depends on the legacy directory, not the reverse.
+- `async_infrastructure.md:64-87` keeps `std.async` as the user vocabulary and
+  names `std.async.async_ref` and `std.async.resource` as modules to add.
+- `async/cancellation.spl` has 11 src + 12 test import lines and a step-1 GC
+  mirror at the same sub-path.
+
+Substeps (defined here; the R5 row above only named the goal):
+
+| | Substep | Needs |
+|---|---|---|
+| R5a | Value contracts leave the legacy stack: `Poll` and `TaskState` are defined in `async_core.spl`; `CancellationToken` loses its legacy-`Future` dependency | nothing |
+| R5b | Each module with no `async_host` counterpart gets a home (table R5.2) | R5a |
+| R5c | Compiler and seed bind the async wrapper by a constructor hook, not by the name `Future` or its field layout (R5.1) | seed PR S1 deployed |
+| R5d | Callers move from legacy `Future`/`Promise`/`Task`/`Executor`/`Scheduler`/`Runtime` to the `Host*` types, tier-explicit; legacy files and `async.spl` are deleted; R1 and R2 fall out | R5b, R5c |
+| R5e | `Host` prefix dropped; `std.async` is a declaration-free facade (R5.4) | R5d, seed >= S1 |
+
+### R5.1 R5c: how the compiler and the seed bind the async wrapper
+
+**What binds today (verified):**
+
+| Site | Evidence | Kind |
+|---|---|---|
+| Desugar return type | `10.frontend/desugar/desugar_async.spl:73` `TypeKind.Named("Future", [T])` | bare name |
+| Desugar ready body | `desugar_async.spl:205-206` `MethodCall(Ident("Future"), "from_value", ..)` | bare name |
+| Desugar suspension body | `desugar_async.spl:253-254` `Call(Field(Ident("Future"), "from_generator"))`, taken whenever `analysis.suspension_points.len() > 0` (`:132`) | bare name; **`fn from_generator` is defined nowhere** in `src/lib` or `src/compiler`, and this is the `Call(Field(Ident))` shape that the comment at `:199-202` says native MIR rejects as `undefined variable Future` |
+| Poll in generated poll fns | `desugar/poll_generator.spl:473-474`, `:492-493` `Ident("Poll")`; `desugar/state_enum.spl:165,225` `make_future_type` | bare name |
+| Second desugar copy | `90.tools/desugar_async.spl:161,198` | bare name |
+| HIR | `20.hir/hir_lowering/async.spl:68` `symbols.lookup_or_invalid("Future")`; `:45`, `:57` `sym.name == "Future"`; `:90`, `:102` `sym.name == "Poll"`; one error text, `:79` "import std.async.future"; called from `_Items/declaration_lowering.spl:585` | scope lookup + name equality |
+| Seed interpreter, call | `compiler_rust/compiler/src/interpreter_call/core/async_support.rs:47-64`, called at `function_exec.rs:1067` with `classes.contains_key("Future")` | name trigger + **fabricated fields** `state: []`, `poll_result: Poll.Ready(v)` |
+| Seed interpreter, await | `compiler_rust/compiler/src/interpreter/async_support.rs:10-18`: unwraps `Value::Future` and objects of class `"Promise"` (the seed's own shape, built at `interpreter_call/core/async_support.rs:30`); anything else is returned as-is | name trigger |
+| Library, by field | `async/cancellation.spl:134,138` `Future<bool>(state: [], poll_result: ..)` | layout |
+| Not a binding | `_FlatAstBridge/convert_nodes.spl:443-448`, `10.frontend/core/types.spl:548-552,646-650` map fixed type tags to the spellings `Future`/`Poll`/`Task`; a user-written name round-trips and resolves through the user's own import. Only these lines were read, not their callers | spelling |
+
+The desugar is on the production path (`10.frontend/frontend.spl:333`,
+`80.driver/managed_parse_group.spl:139,164`).
+
+**Probes (seed `f43f68c218e`), `async fn f() -> i64: 41 + 1`:**
+
+| Program | Default (JIT) | `SIMPLE_EXECUTION_MODE=interpret` |
+|---|---|---|
+| no import | `f()` = `42`, `await f()` = `42` | `f()` = `Promise(state: Resolved(42), ..)`, `await` = `42` |
+| imports legacy `Future` | `f()` = `42`; `f().is_ready()` fails, "Function 'i64.is_ready' not found" | `f().is_ready()` = true; **`await f()` returns the `Future` object, not 42** |
+| declares its own unrelated `class Future` (one `text` field) | `42` | **`f()` = `Future(poll_result: Poll::Ready(42), state: [])`** — the user's class is hijacked |
+| imports only `async_host.future.{HostFuture}` | `42` | `f()` = legacy-shaped `Future` (the legacy class is loaded transitively) |
+| `use ...async_host.future.{HostFuture as Future}` | `42` | `f()` = legacy-shaped object; **"method `is_ready` not found on type `Future`"** |
+| `HostFuture.ready(7).is_ready()` | true | true |
+
+So one seed gives three different results for the same call, `await` does not
+unwrap the object the seed itself builds, any class named `Future` captures
+the wrapper, and **renaming `HostFuture` to `Future` on this seed breaks every
+interpreted `async fn`** (row 5). That last row fixes the landing order.
+
+**Decision: neither (a) nor (b) as posed. One wrapper class, bound through a
+reserved constructor hook; no layout in the compiler or the seed; no alias
+class.**
+
+1. **The wrapper is `HostFuture<T>` itself** (`async_host/future.spl:9`), the
+   same class before and after R5e. No compiler-known `Future` that wraps it:
+   a wrapper would be a second result cell, which section 3 rules out. Not (a)
+   either: building `state: FutureState<T>`, `wakers`, `deadline`
+   (`future.spl:15-17`) in Rust repeats the coupling that row 3 and row 5
+   show failing, and every later field change would need a seed rebuild.
+2. **Constructor hook in the library, called by both producers.** Add to
+   `async_host/future.spl` two functions with reserved names:
+   `__async_ready<T>(value: T) -> HostFuture<T>` (body: `HostFuture.ready(value)`,
+   `future.spl:25`) and `__async_await<T>(f: HostFuture<T>) -> T` (Ready ->
+   value; Failed -> the error; Pending -> runtime error, as the seed already
+   does for a pending `Promise`). They are the only thing the seed and the
+   desugar know: no field name, no class name. They are not a duplicate of
+   `ready`; they are the binding point that keeps layout and the R5e rename
+   out of Rust. `HostFuture` gains **no** `from_value`: the legacy constructor
+   name is rewritten to `ready` at its callers in R5d (`Future.from_value(`:
+   111 src lines outside the legacy directory, 104 test/example lines).
+3. **Not rebindable.** The desugar injects, into each module that declares an
+   `async fn`, a hidden tier-explicit import of the hooks and of the wrapper
+   type under a reserved alias (alias imports exist, e.g.
+   `gc_async_mut/perf.spl:6`), emits `Call(Ident("__async_ready"), [body])`,
+   and types the return as the alias. HIR compares the wrapper by the
+   `SymbolId` that import resolved, replacing `lookup_or_invalid("Future")`
+   and `sym.name ==`. HIR rejects a user declaration whose name starts with
+   `__async_` (no such rule was found; it is new and needs its own spec). A
+   fully qualified path *expression* was rejected as the mechanism: by
+   `desugar_async.spl:199-202` HIR resolves a static call on a type owner only
+   through `MethodCall(Ident)`, so a path-shaped callee would need new HIR
+   work, while a plain function call through an injected import uses what
+   exists. The `:79` error text goes away with the injected import.
+4. **Tier-explicit, family-aware (D2).** The injected path is
+   `std.nogc_async_mut.async_host.future` for no-GC library modes and
+   `std.gc_async_mut.async_host.future` (the step-1 mirror, which must
+   re-export the two hooks) under `gc-async-mut`. The GC half is **held by
+   step-2 gate item (4)** (whether the mirrors resolve under the GC profile is
+   untested); R5c lands for the no-GC family and pins the GC selection in an
+   in-development spec. Profiles with no `async_host` (noalloc) get a
+   diagnostic naming the missing module, not a fallback.
+5. **`from_generator`: not implemented, and not deleted without the owner.**
+   The call it emits has never had a target, so it is not a legacy-stack
+   dependency. R5c removes the emission (`:142-155`, `make_generator_call`
+   `:217-258`, and the same in `90.tools`) and takes the ready branch for
+   every `async fn`, i.e. eager body, which is what the seed does today and
+   what `test/01_unit/compiler/interpreter/async_await_eager_value_spec.spl`
+   is named for. A real suspension target would add a poll closure to the
+   stable `HostFuture` or an ambient-runtime task; neither is designed, and
+   no `async fn` with `await` exists in `src/lib`, `src/app`, `src/os` or
+   `src/compiler` (7 `async fn`, all in
+   `nogc_sync_mut/enterprise_finance/finance_async.spl`, none awaits; the 3
+   hits in `src/compiler` are docstrings). 6 test and 3 example files have
+   both. The building blocks (`state_enum.spl`, `poll_generator.spl`,
+   `suspension_analysis.spl`, HIR `check_poll_function_signature` /
+   `check_state_enum_structure`) then have no production caller but are
+   pinned by `test/01_unit/compiler/async/{async_state_machine,poll_generator,state_enum,suspension_analysis,async_frame_analysis,async_desugar_integration}_spec.spl`
+   and `hir/hir_async*_spec.spl`. "No unused code" says delete; "never remove
+   tests without approval" says ask: **owner decision D7**, default keep them
+   untouched and file the missing suspension target as a feature request.
+6. **Lockless / no-GC.** The hooks add no lock, no `nil`, no `any` (generic
+   `T`), and no allocation beyond the one `HostFuture.ready` cell; the eager
+   cell has a single writer and is never published across threads before it is
+   Ready. `HostFuture.wakers` stays a growable array (the sigil hazard of
+   section 2 is unchanged, not widened).
+
+**Bootstrap note (exact order).** The seed's async wrapping is *not* on the
+self-compile path: `src/compiler` has no real `async fn`, and the 14 legacy
+import lines in `80.driver` (12 `Future`, 2 `Poll`, in 12 files; 32
+`Future.from_value(`, 6 `Future.pending(`, 5 context-less `.poll()`) are
+ordinary library calls. So the bootstrap below deploys binaries; it is not
+needed for the compiler to compile itself.
+
+1. **S1, seed PR (Rust only).** `wrap_async_result` calls the registered
+   `__async_ready`; `await_value` calls `__async_await` on an object whose
+   class is the one named by that function's declared return type (read from
+   its `FunctionDef`, so no class name is written in Rust). With no hook
+   registered the seed behaves exactly as today, including the legacy
+   fabrication, so the tree at this pin keeps working. The seed's private
+   `"Promise"` shape is renamed to a reserved class name in the same PR,
+   because R5e makes `Promise` a public std class and `await_value` keys on
+   that name (not probed; verify). Gate: `cargo check --release --bin simple`.
+   Build with `sh scripts/setup/build-seed.shs`; deploy through
+   `scripts/bootstrap/bootstrap-from-scratch.sh --from-seed`, never by copying
+   a cargo binary over `bin/simple` (`.claude/rules/bootstrap.md:105`).
+   Record the new seed sha: it is the **minimum seed** for steps 2 and 4.
+2. **L1, library PR (no build; stdlib is read as source).** Add the hooks and
+   the mirror exports, and in the same PR move every consumer of an
+   `async fn` *result* off the legacy API (`finance_async.spl` callers, the 13
+   test and 3 example files with `async fn`), because on an S1 seed the hook
+   is live as soon as `async_host.future` is loaded and `f()` starts returning
+   `HostFuture`. On a pre-S1 seed L1 is inert.
+3. **C1, compiler PR (pure Simple).** Desugar + HIR as decided above. It uses
+   no new seed feature, so `scripts/bootstrap/bootstrap-from-scratch.sh
+   --pure-simple --deploy` is enough.
+4. **R5e only on seed >= S1** (probe row 5). The R5e PR states the seed sha
+   its red and green ran on. The compiler's injected alias names the class,
+   so R5e changes that string and needs one more `--pure-simple --deploy`
+   before a deployed pure-Simple binary compiles `async fn` again; no seed
+   rebuild.
+5. The legacy fabrication branch in the seed is removed in a later seed PR,
+   after R5d deletes `async/future.spl`; nothing waits on it.
+
+Red specs before any of it, one file per row of the probe table, each run in
+both seed modes and (when a binary exists) the pure-Simple compiler: a user
+`class Future` must not change what `async fn` returns; `await f()` yields
+`T`; `f()` is the same type in every lane; a module declaring
+`__async_ready` is rejected. The JIT lane returning bare `T` is filed as a bug
+with these specs as its repro; R5c does not fix the seed JIT (the seed is
+bootstrap-only).
+
+### R5.2 R5b: modules with no `async_host` counterpart
+
+Importer columns: lines importing `async.<module>` (with or without `std.` /
+`nogc_async_mut.`) in `src` outside the legacy directory, then in
+`test` + `examples` + `tools`. The reported "9/9/4/5/3/2/1 callers" did not
+reproduce under this definition. Spec-only use is **not** a production caller,
+but a spec is still a test: no module below is deleted without its scenarios
+being re-pointed in the same PR and any dropped case listed for the owner.
+
+| Module (lines) | src / test | Decision | Why |
+|---|---|---|---|
+| `poll.spl` (35): `Poll`, `poll_is_ready`, `poll_unwrap` — *omitted from the census* | 8 / 37 | **Move the definition into `async_core.spl` (R5a)**; `async/poll.spl` becomes a re-export of it | Inverts `async_core.spl:11`; no call site changes; `async_host/future.spl:5` already imports `Poll` from `async_core` |
+| `task.spl`: `TaskState` (`:8`) — *omitted* | 2 / 3 | **Move into `async_core.spl` (R5a)**; `Task` (`:24`) deleted in R5d | Inverts `async_core.spl:12`; R2 resolves because `runtime.spl:32` `Task<T>`/`TaskState<T>` go with the legacy runtime |
+| `cancellation.spl` (141) — *omitted* | 11 / 12 | **Keep in place.** Remove the method `guard_future` (`:130-138`) and re-home it as a free function returning `HostFuture<bool>` in `async_host/combinators.spl` (R5a) | Returning `HostFuture` from the token would close a cycle: `async_core.spl:13` -> cancellation -> `async_host.future` -> `async_core` (`future.spl:5`). Callers of `guard_future`: 2 cases in `test/01_unit/lib/async/async_primitives_spec.spl:80-87`, none in src. Whether `cancellation.spl:4` still needs `Poll` afterwards was not checked |
+| `sync.spl` (278): `AsyncMutex`, `AsyncMutexLease`, `HostedAsyncMutex`, `AsyncSemaphore` | 1 / 3 | **Keep as its own module at `async/sync.spl`**; convert the legacy half to `HostFuture` in R5d | Half of it is already host-bound (`:112-114`, `HostTaskContext`); the other half imports legacy `Future`/`Poll` (`:7-8`, `acquire() -> Future<()>` `:41`, `:91`). Its production consumer is the re-export at `concurrent/mutex.spl:23` (48 `concurrent.mutex` import lines; symbol users found only in 3 specs). Moving it into `async_host/` buys nothing and churns that path |
+| `async_ref.spl` (7) | 0 / 4 | **No change.** | It is already a re-export of the owner `async_ring/async_ref.spl`, and is the `std.async.async_ref` facade named at `async_infrastructure.md:86`. The owner's real users (4 files in `80.driver`) import `async_ring` directly |
+| `resource_pool.spl` (232) | 0 / 2 | **Keep in place**; convert `acquire() -> Future<AsyncResourceLease>` (`:146-159`) to `HostFuture` in R5d | No counterpart; lock-free (atomics, `:24`); pinned by a forged-lease regression spec. `RecyclePool<T>` in the architecture table is the intended facade for it |
+| `sleep.spl` (78) | 0 / 1 | **Delete in R5d**; re-point `sleep_go_style_spec.spl` at `HostFuture.delay` | Duplicate of `HostFuture.delay(millis)` (`future.spl:37`); only other mention is a comment at `runtime.spl:170`, deleted with it |
+| `timer.spl` (89): `TimerFuture`, `timer_new`, `timeout_with_deadline(Future<text>, ..)` | 0 / 1 | **Delete in R5d**; re-point the cases in `async_primitives_spec.spl` at `HostFuture.delay` and `async_host/combinators.timeout` | Text-only duplicate of the generic combinator. Not the same code as `nogc_async_mut_noalloc/async/timer.spl` (tick-based, `timer_now`/`timer_after`; the two files differ on 180 diff lines), which stays |
+| `promise.spl` (63) | 1 / 2 | **Delete in R5d.** | It *has* a counterpart, `HostPromise` (`async_host/promise.spl:8`), and lacks `fail`. `async_promise_pair_spec.spl` and `..._persistence_spec.spl` move to `HostPromise` |
+| `io.spl` (89): `AsyncIO` | 1 / 1 | **Delete in R5d**, no replacement | Wraps the synchronous `file_read_bytes`/`file_write_bytes` (`:17`) in a `Future`, the relabelling step 7 forbids; its `sleep` (`:38`) returns a future that nothing completes. Also drop the export in `nogc_async_mut/__init__.spl` |
+
+Nothing is copied: every "keep" is the single existing file, and every
+"move" leaves a re-export, not a second definition.
+
+### R5.3 R1: priority direction
+
+- Confirmed: `async_core.Priority.to_i32` is 0..3 with smaller = more urgent
+  (`async_core.spl:26-45`); legacy `Task.priority` is `i32`, higher = more
+  urgent (`async/task.spl:35`), bucketed at `>= 5` and `< 0`
+  (`async/scheduler.spl:41-43`).
+- **There is no caller to invert.** `Task.with_priority(` has no call site;
+  the two at `async/scheduler.spl:16-17` are inside the class docstring
+  (opens `:9`), and the only write of the field is `task.spl:69`. The legacy
+  field and `Scheduler` are deleted in R5d. The surviving direction is
+  `async_core.Priority`. If R5d meets an out-of-tree style caller, the mapping
+  is `>= 5 -> High`, `0..4 -> Normal`, `< 0 -> Low`, never a numeric negation.
+- **Red ordering spec (lands before R5d):**
+  `HostScheduler.schedule` special-cases only `Critical` (prepend,
+  `async_host/scheduler.spl:365-372`); `High`, `Normal` and `Low` share one
+  FIFO (`:374`). Spec: schedule `Low`, `Normal`, `High` on one worker, run,
+  expect `High, Normal, Low`; today it yields `Low, Normal, High`. Second
+  case: FIFO within one level. It must keep what
+  `owner_thread_queue_behavior_spec.spl:68-80` pins (`Critical` ahead of the
+  live suffix, LIFO among criticals, `[0, 3, 2, 1]`). Green by one FIFO per
+  non-critical level, no lock, `schedule` still amortised O(1); record
+  before/after timing with binary identity.
+
+### R5.4 What `std.async` resolves to
+
+- Today the file `nogc_async_mut/async.spl` (75 lines: `use` lines only,
+  **no `export`**) sits beside the package `async/__init__.spl` (which
+  exports). On the seed interpreter `use std.async.{CancellationToken}` binds
+  the *file* and warns that `std.async` "does not provide" the name. The
+  pure-Simple interpreter loader documents file-then-package
+  (`module_loader_resolve.spl:192`); under `TIER_PRECEDENCE` (section 1) a
+  tier-less `std.async` reaches `nogc_async_mut_noalloc/async/__init__.spl`
+  first. No file in `src`, `test`, `examples` or `tools` imports bare
+  `std.async`; all 138 tier-less lines (64 in `src`) name a submodule.
+- **Decision.** Delete `async.spl` in R5d. After R5e, `std.async` is the
+  package `nogc_async_mut/async/__init__.spl`: a declaration-free facade of
+  explicit `export use std.nogc_async_mut....{names}` lists (no `*`) over
+  `async_host` (`Future`, `Promise`, `TaskHandle`, `Runtime`, `JoinSet`,
+  `FuturesUnordered`, `Waker`, `Context`, combinators), `async_core` (`Poll`,
+  `AsyncError`, `Priority`, `TaskState`) and the kept modules
+  (`cancellation`, `sync`, `resource_pool`, `async_ref`). `async/future.spl`
+  and `async/promise.spl` become one-line re-exports of the `async_host`
+  owners, so `std.async.future.Future` keeps resolving and means the host
+  future. The classes stay physically in `async_host/`, as the architecture
+  table says. The `Host*` names are removed, not aliased.
+- Per D2, in-repo code imports `std.nogc_async_mut.async...` or
+  `std.gc_async_mut.async...`; the 138 tier-less lines are rewritten as R5d
+  touches them. The tier-less spelling remains for users and is pinned by a
+  new case in `tier_ambiguity_warning_spec.spl`; its `TIER_PRECEDENCE`
+  binding is the step-0 bug, not something R5 hides. The GC tree gets the
+  matching `gc_async_mut/async/__init__.spl` mirror only after step-2 item (4).
+- The same sibling pattern exists for `async_host.spl` (52 lines, 9 exports)
+  beside `async_host/__init__.spl` (353 lines, 12 exports). Same rule: one
+  package file. Their export sets were not compared; R5e does that before
+  deleting the sibling.
+
+### R5.5 Owner decision added, and what this design did not establish
+
+| | Decision | Default if unanswered |
+|---|---|---|
+| D7 | After R5c the async state-machine generator has no caller: delete it with its 6+ unit specs, or keep it for a future suspension target | Keep code and specs untouched; file the missing target as a feature request |
+
+Not established: how `95.interp/mir_interpreter.spl:704` (`Await`) and the
+native backends treat a `HostFuture` operand; whether the generator specs or
+the 6 `async fn` + `await` test files pass today, on any lane; whether the
+seed can find a function's declared return class the way S1 assumes; whether
+the seed's `"Promise"` branch can misfire on a std `Promise` object;
+`truthiness.rs:121` and `35.semantics/semantics/truthiness.spl` (both name
+`"Future"`; grep hit only); `async_ring/future_compat_adapter.spl:9-10`
+(imports legacy `Future`/`Poll`; 2 specs) is an R5d caller whose target shape
+was not designed here; `HostFuture.poll` needs a `Context`, so the 5
+context-less `.poll()` calls in `80.driver` need a per-site decision in R5d.
