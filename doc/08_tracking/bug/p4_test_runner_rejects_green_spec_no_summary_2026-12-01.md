@@ -1,7 +1,7 @@
 # P4 `simple test` fails a green two-example spec: no parseable summary, or a false memory-limit kill
 
 - **Date:** 2026-12-01
-- **Status:** fixed in source (path 1); path 2 re-diagnosed: real OOM kill, label fixed. P4 re-test pending.
+- **Status:** path 1 fixed and verified on P4 (2026-12-01, see "P4 re-test" below); path 2 re-diagnosed as a real OOM kill, label fixed.
 - **Area:** pure-Simple test runner (`src/lib/nogc_sync_mut/test_runner/`, `src/app/test_runner_new/`)
 - **Seen in:** the hand-linked diagnostic P4 `p4-lane-20261130/handlink/final4/rel/simple`.
   - It is P3a-built from frozen `be698e8279c`, with #13146, #13194 and #13235 backported as `@workaround`.
@@ -89,9 +89,24 @@ Residual: a self-hosted run that exits 0 after printing only some of its rows, w
 
 ## Not yet done
 
-- Re-test on a P4 built from a tree that carries the fix.
+- ~~Re-test on a P4 built from a tree that carries the fix.~~ Done; see "P4 re-test".
 - P4 interpreter child exceeds 8 GiB on a two-example spec (path 2 above).
 - The interpreter child should print a terminal summary or verdict line. That would remove the residual above.
 - `app/test_daemon/daemon.spl` (native session worker) calls `parse_test_output` directly with no marker fallback. That is not the interpreter path, and it is unchanged.
 
 The evidence logs are in the lane directory, not in git: `final4/san/test.log`, `run_spec.log` and `test_single.log`.
+
+## P4 re-test (2026-12-01)
+
+- **Binary:** `final5`, which is `final4` with #13266 backported into the hand tree as `@workaround`.
+  - Only the four library rows were recompiled: `resource_scope`, `test_executor_parsing`, `test_runner_execute`, `test_runner_metrics`.
+  - `app.test_runner_new.test_runner_single` is not in the P4 row set. Its own hand compile still fails MIR with `unresolved method call: contains_key`.
+- **Build and run:**
+  - Packaged by the Rust seed interpreter, so this is diagnostic.
+  - `libsimple-std.so` sha256 starts `cfb557b6bc8c`.
+  - Run from a git checkout with `MemoryMax=24G`.
+
+| Spec | Result |
+|---|---|
+| `tiny_spec.spl` (2 green examples) | rc=0, `outcome=OK declared>=2 executed=2 passed=2 failed=0` |
+| `red_spec.spl` (1 green, 1 deliberately failing) | rc=1, `outcome=ERROR executed=2 passed=1 failed=1` |
