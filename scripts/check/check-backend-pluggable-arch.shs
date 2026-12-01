@@ -1,0 +1,95 @@
+#!/bin/sh
+# check-backend-pluggable-arch.shs — ratchet on frontend->backend coupling.
+# Counts, in frontend layers 00-60 of src/compiler, the coupling patterns from
+# doc/04_architecture/compiler/backend_pluggable_arch_audit_2026-12-01.md and
+# FAILs when any count exceeds its baseline. STile files are excluded.
+# Usage: check-backend-pluggable-arch.shs [--selftest] [--advisory] [--root DIR]
+#        [--baseline FILE] [--generate-baseline]
+# Verdict (last stdout line): PASS — ... exit 0 | FAIL — ... exit 1 | ERROR — nothing was checked exit 2
+set -u
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+BASELINE=""
+ADVISORY=0
+GEN=0
+SELFTEST_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --selftest) SELFTEST_ONLY=1 ;;
+    --advisory) ADVISORY=1 ;;
+    --generate-baseline) GEN=1 ;;
+    --root) shift; ROOT="$1" ;;
+    --baseline) shift; BASELINE="$1" ;;
+    *) echo "ERROR — nothing was checked (unknown arg $1)"; exit 2 ;;
+  esac
+  shift
+done
+[ -n "$BASELINE" ] || BASELINE="$ROOT/scripts/check/backend_pluggable_arch_baseline.txt"
+
+LAYERS="00.common 10.frontend 15.blocks 20.hir 25.traits 30.types 35.semantics 40.mono 50.mir 55.borrow 60.mir_opt"
+# id|extended-regex
+PATTERNS='backend_import|^[[:space:]]*(pub )?use compiler\.backend\.
+target_literal|"(cuda|vulkan|opencl|hip|metal|ptx|spirv|wasm[0-9]*|cranelift)"
+target_case|case (Cuda|Vulkan|Hip|OpenCL|OpenCl|Metal|Wasm|Ptx|Spirv|Cranelift|Llvm)\b
+backend_kind|BackendKind\.
+gpu_target_compare|current_gpu_kernel_target[[:space:]]*(==|!=)'
+
+# scan SRCROOT -> prints "id count" lines; sets FILES_SCANNED
+scan() {
+  srcroot="$1"
+  list=$(mktemp)
+  for l in $LAYERS; do
+    [ -d "$srcroot/$l" ] && find "$srcroot/$l" -name '*.spl' | grep -Ev '/(tile|gpu/tile)[^/]*|processing/tile' >> "$list"
+  done
+  FILES_SCANNED=$(wc -l < "$list" | tr -d ' ')
+  echo "$PATTERNS" | while IFS='|' read -r id re; do
+    n=0
+    if [ "$FILES_SCANNED" -gt 0 ]; then
+      n=$(tr '\n' '\0' < "$list" | xargs -0 grep -Ec -- "$re" 2>/dev/null | awk -F: '{s+=$NF} END{print s+0}')
+    fi
+    echo "$id $n"
+  done
+  rm -f "$list"
+}
+
+compare() { # counts_file baseline_file -> prints offenders, returns count
+  awk 'NR==FNR{b[$1]=$2; next} { if (!($1 in b)) {print $1" (no baseline)"; bad++} else if ($2>b[$1]) {print $1" "$2">"b[$1]; bad++} } END{exit bad>0}' "$2" "$1"
+}
+
+selftest() {
+  t=$(mktemp -d)
+  mkdir -p "$t/src/compiler/50.mir" "$t/src/compiler/70.backend"
+  printf 'fn f():\n    val x = 1\n' > "$t/src/compiler/50.mir/a.spl"
+  printf 'use compiler.backend.x\n' > "$t/src/compiler/70.backend/b.spl"
+  c="$t/c"; scan "$t/src/compiler" > "$c"
+  [ "$FILES_SCANNED" = 1 ] || { echo "selftest: clean scan count $FILES_SCANNED"; return 1; }
+  awk '{s+=$2} END{exit s!=0}' "$c" || { echo "selftest: clean fixture not zero (backend layer leaked)"; return 1; }
+  cp "$c" "$t/base"
+  printf 'use compiler.backend.gpu\nif current_gpu_kernel_target == "vulkan": 1\n' >> "$t/src/compiler/50.mir/a.spl"
+  scan "$t/src/compiler" > "$c"
+  compare "$c" "$t/base" > /dev/null && { echo "selftest: coupling fixture passed"; return 1; }
+  mkdir -p "$t/src/compiler/50.mir/gpu"; printf '"cuda"\n' > "$t/src/compiler/50.mir/gpu/tile_x.spl"
+  scan "$t/src/compiler" > "$t/c2"
+  diff "$c" "$t/c2" > /dev/null || { echo "selftest: STile file not excluded"; return 1; }
+  mkdir -p "$t/empty"; scan "$t/empty" > /dev/null
+  [ "$FILES_SCANNED" = 0 ] || { echo "selftest: empty tree scanned files"; return 1; }
+  rm -rf "$t"; return 0
+}
+
+selftest || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
+[ "$SELFTEST_ONLY" = 1 ] && { echo "PASS — selftest 4 fixture(s) checked"; exit 0; }
+
+counts=$(mktemp)
+scan "$ROOT/src/compiler" > "$counts"
+[ "$FILES_SCANNED" -gt 0 ] || { echo "ERROR — nothing was checked (no frontend files under $ROOT/src/compiler)"; exit 2; }
+total=$(awk '{s+=$2} END{print s}' "$counts")
+if [ "$GEN" = 1 ]; then cp "$counts" "$BASELINE"; echo "PASS — baseline written: $total coupling site(s) in $FILES_SCANNED file(s)"; exit 0; fi
+summary=$(tr '\n' ' ' < "$counts")
+if [ ! -f "$BASELINE" ]; then
+  echo "ERROR — nothing was checked (missing baseline $BASELINE)"; exit 2
+fi
+if off=$(compare "$counts" "$BASELINE"); then
+  echo "PASS — $FILES_SCANNED file(s) scanned, $total coupling site(s), none above baseline [$summary]"; exit 0
+fi
+msg="FAIL — $FILES_SCANNED file(s) scanned, coupling grew: $(echo "$off" | tr '\n' ';')"
+if [ "$ADVISORY" = 1 ]; then echo "advisory: $msg" >&2; echo "PASS — advisory mode, $FILES_SCANNED file(s) scanned; $msg"; exit 0; fi
+echo "$msg"; exit 1
