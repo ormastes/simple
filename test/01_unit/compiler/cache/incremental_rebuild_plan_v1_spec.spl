@@ -1,4 +1,60 @@
-"""Incremental rebuild plan: changed src + TLDR iface + AOP pointcut set; object-equal link skip."""
+"""
+# Incremental rebuild plan: what to recompile and whether to relink
+
+## Purpose and audience
+
+Purpose: document and pin `src/compiler/80.driver/cache/incremental_rebuild_plan_v1.spl`.
+A module is recompiled when its source changed, when an import's TLDR
+interface digest changed (or is unknown), or when a pointcut change alters
+the woven code of a file it owns. The link step relinks only when an object
+digest changed; when every object is byte-identical and the cached output
+exists, the cached output is placed as-is.
+
+Scope: `incremental_rebuild_plan_v1`, `pointcut_affected_files_v1` and
+`incremental_link_decision_v1`. Pointcut matching itself is pinned by
+`aspect_match_shard_v1_spec.spl`.
+
+Audience: compiler engineers working on incremental builds and the aspect
+cache, and reviewers checking that an edit never under-invalidates.
+
+## Assumptions and preconditions
+
+Digests are opaque; the empty string means "unknown" and always widens the
+plan. Pointcut changes carry both directory inventories, both match shards
+(computed from those inventories) and both apply-key maps.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/cache/incremental_rebuild_plan_v1_spec.spl`.
+2. Measure decision/condition coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/dir_tldr_aspect.md
+Plan: doc/03_plan/compiler/aspect_cache/aspect_tldr_async_trace_plan.md (AW-0)
+Architecture: doc/04_architecture/compiler/aspect_dynload/typed_facet_pipeline_2026-08-22.md
+Design: doc/05_design/compiler/cache/aspect_tldr_async_trace.md
+
+## Compatibility and limitations
+
+Unsupported: partial knowledge. An incomplete inventory, an incomplete
+shard or a changed guard root makes a pointcut change inexact, and then
+every member file of both inventories is recompiled.
+
+## Verification guidance and troubleshooting
+
+`plan.reasons` records `<path>\0<reason>` for every recompiled module
+(`changed-source`, `unknown-import:<dep>`, `iface:<dep>`, `pointcut`). If a
+module is rebuilt unexpectedly, read its reason first; recovery from an
+over-wide plan is to supply the missing digest, never to drop the module.
+
+Requirement ids: REQ-INC-PLAN-001 (source and interface cascade),
+REQ-INC-PLAN-002 (pointcut-affected owners), REQ-INC-PLAN-003 (link decision).
+"""
+
+# @manual_section: incremental rebuild plan
 
 use std.spec.*
 use compiler.driver.cache.incremental_rebuild_plan_v1.{IncrementalModuleV1, PointcutDirChangeV1,
@@ -18,10 +74,22 @@ fn jp(file: text, sym: text, attrs: [text]) -> JoinPointFactV1:
     JoinPointFactV1(id: file + "::" + sym, kind: "forward", symbol: sym, attrs: attrs,
         owner_file: file, base_body_digest: "b")
 
-fn facts(points: [JoinPointFactV1], guard_on: bool) -> DirectoryJoinPointFactsV1:
-    directory_join_point_facts_guarded_v1("a", ["a/x.spl", "a/y.spl"], points, [], true,
+fn facts_of(points: [JoinPointFactV1], guard_on: bool, complete: bool) -> DirectoryJoinPointFactsV1:
+    directory_join_point_facts_guarded_v1("a", ["a/x.spl", "a/y.spl"], points, [], complete,
         active_guard_root_v1("p", [GuardEvalV1(guard: guard_id_v1("when", "f"), evaluable: true,
             active: guard_on)]))
+
+fn facts(points: [JoinPointFactV1], guard_on: bool) -> DirectoryJoinPointFactsV1:
+    facts_of(points, guard_on, true)
+
+fn applied(old_points: [JoinPointFactV1], new_points: [JoinPointFactV1],
+        old_apply: Dict<text, text>, new_apply: Dict<text, text>) -> PointcutDirChangeV1:
+    val sel = pointcut_selector_parse_v1("attr(logged)")
+    val of = facts(old_points, true)
+    val nf = facts(new_points, true)
+    PointcutDirChangeV1(old_facts: of, new_facts: nf,
+        old_shard: pointcut_match_shard_compute_v1(sel, of),
+        new_shard: pointcut_match_shard_compute_v1(sel, nf), old_apply: old_apply, new_apply: new_apply)
 
 fn change(old_points: [JoinPointFactV1], new_points: [JoinPointFactV1], old_guard: bool,
         new_guard: bool) -> PointcutDirChangeV1:
@@ -32,52 +100,155 @@ fn change(old_points: [JoinPointFactV1], new_points: [JoinPointFactV1], old_guar
         old_shard: pointcut_match_shard_compute_v1(sel, of),
         new_shard: pointcut_match_shard_compute_v1(sel, nf), old_apply: {}, new_apply: {})
 
-describe "incremental rebuild plan":
+fn obj(path: text, old_digest: text, new_digest: text) -> IncrementalObjectV1:
+    IncrementalObjectV1(path: path, old_object_digest: old_digest, new_object_digest: new_digest)
+
+describe "incremental rebuild plan: source and interface cascade":
     it "recompiles only changed sources and importers of a changed TLDR interface":
+        # @req REQ-INC-PLAN-001
+        step("Plan a build where a.spl changed its source and interface, b imports a, c imports b, d is independent")
         val mods = [m("a.spl", "s1", "s2", [], "i1", "i2"),
             m("b.spl", "s1", "s1", ["a.spl"], "j", "j"),
             m("c.spl", "s1", "s1", ["b.spl"], "k", "k"),
             m("d.spl", "s1", "s1", [], "l", "l")]
         val plan = incremental_rebuild_plan_v1(mods, [])
+        # @capture(exec): recompile set
+        step("Observe only a and its direct importer b are recompiled")
         expect(plan.recompile).to_equal(["a.spl", "b.spl"])
 
     it "stops the cascade when a changed source keeps its interface digest":
+        # @req REQ-INC-PLAN-001
+        step("Plan a build where a.spl changed its source but kept its interface")
         val mods = [m("a.spl", "s1", "s2", [], "i1", "i1"), m("b.spl", "s1", "s1", ["a.spl"], "j", "j")]
+        # @capture(exec): recompile set
+        step("Observe the importer is not recompiled")
         expect(incremental_rebuild_plan_v1(mods, []).recompile).to_equal(["a.spl"])
 
     it "widens on an unknown import or unknown interface digest":
+        # @req REQ-INC-PLAN-001
+        step("Plan a build with an import of a missing module and an import whose interface digest is unknown")
         val mods = [m("b.spl", "s1", "s1", ["gone.spl"], "j", "j"),
             m("c.spl", "s1", "s1", ["e.spl"], "k", "k"), m("e.spl", "s1", "s1", [], "", "")]
+        # @capture(exec): recompile set
+        step("Observe both importers are recompiled")
         expect(incremental_rebuild_plan_v1(mods, []).recompile).to_equal(["b.spl", "c.spl"])
 
+    it "treats an unknown source digest as changed and records a reason per module":
+        # @req REQ-INC-PLAN-001
+        step("Plan a build where one module has no old source digest and one has no new source digest")
+        val mods = [m("p.spl", "", "s1", [], "i", "i"), m("q.spl", "s1", "", [], "j", "j"),
+            m("r.spl", "s1", "s1", ["q.spl"], "k", "k"), m("s.spl", "s1", "s1", ["t.spl"], "l", "l"),
+            m("t.spl", "s1", "s1", [], "x", "")]
+        val plan = incremental_rebuild_plan_v1(mods, [])
+        # @capture(exec): recompile set and reasons
+        step("Observe both unknown-source modules and the importer of an unknown new interface are rebuilt with their reasons")
+        expect(plan.recompile).to_equal(["p.spl", "q.spl", "s.spl"])
+        expect(plan.reasons).to_contain("p.spl\u0000changed-source")
+        expect(plan.reasons).to_contain("s.spl\u0000iface:t.spl")
+        expect(plan.reasons.len()).to_equal(3)  # oracle: one reason per recompiled module
+
+describe "incremental rebuild plan: pointcut-affected owners":
     it "adds the owner files of newly matched pointcut join points":
+        # @req REQ-INC-PLAN-002
+        step("Give foo the logged attribute so attr(logged) newly matches it, then plan")
         val old_pts = [jp("a/x.spl", "foo", []), jp("a/y.spl", "bar", [])]
         val new_pts = [jp("a/x.spl", "foo", ["logged"]), jp("a/y.spl", "bar", [])]
         val mods = [m("a/x.spl", "s1", "s1", [], "i", "i"), m("a/y.spl", "s1", "s1", [], "j", "j")]
         val plan = incremental_rebuild_plan_v1(mods, [change(old_pts, new_pts, true, true)])
+        # @capture(exec): affected owners and recompile set
+        step("Observe only foo's owner file is affected and recompiled")
         expect(plan.pointcut_affected).to_equal(["a/x.spl"])
         expect(plan.recompile).to_equal(["a/x.spl"])
 
     it "an unchanged directory contributes nothing":
+        # @req REQ-INC-PLAN-002
+        step("Compare a directory with itself")
         val pts = [jp("a/x.spl", "foo", ["logged"])]
+        # @capture(exec): affected owners
+        step("Observe no file is affected")
         expect(pointcut_affected_files_v1([change(pts, pts, true, true)])).to_equal([])
 
     it "a GuardIdV1 guard flip invalidates every member file of the directory":
+        # @req REQ-INC-PLAN-002
+        step("Flip the active guard between the two inventories")
         val pts = [jp("a/x.spl", "foo", ["logged"])]
+        # @capture(exec): affected owners
+        step("Observe every member file is affected")
         expect(pointcut_affected_files_v1([change(pts, pts, true, false)])).to_equal(["a/x.spl", "a/y.spl"])
+
+    it "an incomplete inventory invalidates every member file of the directory":
+        # @req REQ-INC-PLAN-002
+        step("Mark the new inventory incomplete and compare")
+        val pts = [jp("a/x.spl", "foo", ["logged"])]
+        val sel = pointcut_selector_parse_v1("attr(logged)")
+        val of = facts(pts, true)
+        val nf = facts_of(pts, true, false)
+        val c = PointcutDirChangeV1(old_facts: of, new_facts: nf, old_shard: pointcut_match_shard_compute_v1(sel, of),
+            new_shard: pointcut_match_shard_compute_v1(sel, nf), old_apply: {}, new_apply: {})
+        # @capture(exec): affected owners
+        step("Observe every member file is affected")
+        expect(pointcut_affected_files_v1([c])).to_equal(["a/x.spl", "a/y.spl"])
+
+    it "reweaves the owner when an apply key changes, is added, or names another point":
+        # @req REQ-INC-PLAN-002
+        val pts = [jp("a/x.spl", "foo", ["logged"])]
+        val id = "a/x.spl::foo"
+        step("Compare the same match with a changed apply key, a newly present key, and a key for a different point")
+        val changed = applied(pts, pts, {id: "k1"}, {id: "k2"})
+        val added = applied(pts, pts, {}, {id: "k1"})
+        val other = applied(pts, pts, {id: "k1"}, {"a/y.spl::bar": "k1"})
+        val same = applied(pts, pts, {id: "k1"}, {id: "k1"})
+        # @capture(exec): affected owners per apply-map edit
+        step("Observe each edit affects foo's owner and identical apply keys affect nothing")
+        expect(pointcut_affected_files_v1([changed])).to_equal(["a/x.spl"])
+        expect(pointcut_affected_files_v1([added])).to_equal(["a/x.spl"])
+        expect(pointcut_affected_files_v1([other])).to_equal(["a/x.spl"])
+        expect(pointcut_affected_files_v1([same])).to_equal([])
+
+    it "drops a removed match whose id no inventory owns and de-duplicates owners":
+        # @req REQ-INC-PLAN-002
+        step("Pair a shard that matched a ghost point with an inventory that never listed it, plus a duplicate change")
+        val sel = pointcut_selector_parse_v1("attr(logged)")
+        val ghost = facts([jp("a/x.spl", "ghost", ["logged"])], true)
+        val plain = facts([jp("a/x.spl", "foo", [])], true)
+        val c = PointcutDirChangeV1(old_facts: plain, new_facts: plain,
+            old_shard: pointcut_match_shard_compute_v1(sel, ghost),
+            new_shard: pointcut_match_shard_compute_v1(sel, plain), old_apply: {}, new_apply: {})
+        val pts = [jp("a/x.spl", "foo", ["logged"])]
+        val twice = applied(pts, pts, {"a/x.spl::foo": "k1"}, {"a/x.spl::foo": "k2"})
+        # @capture(exec): affected owners
+        step("Observe the unowned id contributes no file and a repeated owner is listed once")
+        expect(pointcut_affected_files_v1([c])).to_equal([])
+        expect(pointcut_affected_files_v1([twice, twice])).to_equal(["a/x.spl"])
 
 describe "incremental link decision":
     it "places the cached output when every object hash is unchanged":
-        val objs = [IncrementalObjectV1(path: "a.o", old_object_digest: "h1", new_object_digest: "h1")]
-        val d = incremental_link_decision_v1(objs, true)
+        # @req REQ-INC-PLAN-003
+        step("Decide the link for one unchanged object with the cached output present")
+        val d = incremental_link_decision_v1([obj("a.o", "h1", "h1")], true)
+        # @capture(exec): link decision
+        step("Observe no relink and the cached output is placed")
         expect(d.relink).to_equal(false)
         expect(d.place_cached).to_equal(true)
 
-    it "relinks when an object changed or the cached output is missing":
-        val same = [IncrementalObjectV1(path: "a.o", old_object_digest: "h1", new_object_digest: "h1")]
-        expect(incremental_link_decision_v1(same, false).relink).to_equal(true)
-        val diff = [IncrementalObjectV1(path: "a.o", old_object_digest: "h1", new_object_digest: "h2"),
-            IncrementalObjectV1(path: "b.o", old_object_digest: "", new_object_digest: "h3")]
-        val d = incremental_link_decision_v1(diff, true)
+    it "relinks when an object changed, appeared, or the cached output is missing":
+        # @req REQ-INC-PLAN-003
+        step("Decide the link with the cached output missing, then with a changed and a new object")
+        val missing = incremental_link_decision_v1([obj("a.o", "h1", "h1")], false)
+        val d = incremental_link_decision_v1([obj("b.o", "", "h3"), obj("a.o", "h1", "h2")], true)
+        # @capture(exec): link decisions and changed objects
+        step("Observe both relink and the changed objects are listed sorted")
+        expect(missing.relink).to_equal(true)
         expect(d.relink).to_equal(true)
         expect(d.changed_objects).to_equal(["a.o", "b.o"])
+
+    it "relinks an empty object set and a removed object":
+        # @req REQ-INC-PLAN-003
+        step("Decide the link for no objects, and for one object whose new digest is gone")
+        val empty = incremental_link_decision_v1([], true)
+        val removed = incremental_link_decision_v1([obj("a.o", "h1", "")], true)
+        # @capture(exec): link decisions
+        step("Observe nothing is placed from cache in either case")
+        expect(empty.relink).to_equal(true)
+        expect(empty.place_cached).to_equal(false)
+        expect(removed.changed_objects).to_equal(["a.o"])
