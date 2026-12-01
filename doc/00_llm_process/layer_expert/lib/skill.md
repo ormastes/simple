@@ -147,3 +147,10 @@ append-only dirs `pins/<id>/owner` + `pins/<id>/refs/<key>`; GC is list-first
 with re-check/restore. Also `storage_view_v1` and `scv_adapter_v1` (opt-in via
 `scv store-init`). Details:
 `doc/00_llm_process/feature_expert/simple_container_store/skill.md`.
+
+## Native retention of boxed returns in per-file loops (2026-12-01)
+
+- Native runtimes (C and Rust) never reclaim boxed returns or string temporaries outside a transient scope. A `Result<Struct, _>` stat costs ~260 B retained per call, and a 3-part interpolated line costs ~1.1 KB. The interpreter frees them, so `simple test` cannot show the cost. Measure natively with `test/05_perf/io/stat_walk_rss_probe.spl`.
+- For hot walks, stat through `descriptor_stat_snapshot_into_v1` with one buffer per walk (0-4 B/call), and use transient scopes per file for string work.
+- The seed interpreter has no `rt_fd_stat_snapshot_v1` extern, so a filled-buffer stat cannot run under `<seed> test`.
+- Evidence: `doc/08_tracking/bug/spl_fp_memo_parse_fails_only_in_stage2_compiler_2026-11-30.md`, RSS section.

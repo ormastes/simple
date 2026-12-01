@@ -73,23 +73,50 @@ Suspects, unverified:
 
 Even when every file is rehashed, the `src/lib` walk raises RSS by
 105-118 MB (73 → 179-196 MB). A warm build of the before binary peaks at
-73-99 MB in total. The extra memory comes from the per-file descriptor
-snapshot path. Each file costs `file_open`, `rt_alloc(80)`, and a
-`Result<DescriptorFileStatV1>` plus `Some(SplFpStatV1)`; the key strings
-come on top. That works out to roughly 10 KB retained per file, so these
-allocations are apparently never reclaimed. The per-walk
-`[SplFpMemoEntryV1]` array was already removed in `45458dd2dc1` and did not
-change this. Any fix must keep the warm-build RSS within +10 MB of
-baseline.
+73-99 MB in total. The per-walk `[SplFpMemoEntryV1]` array was already
+removed in `45458dd2dc1` and did not change this. Any fix must keep the
+warm-build RSS within +10 MB of baseline.
+
+**Attribution (Lane E, 2026-12-01).** The descriptor path is NOT the main
+cost, and nothing leaks a handle or buffer. Stage 2 `stage2_v3` (Rust
+runtime), `src/lib` = 9,992 files, VmRSS read under gdb at phase
+boundaries of `native_build_spl_tree_fingerprint`:
+
+| phase | RSS delta | per file |
+|---|---|---|
+| memo load + parse (malformed) | +13.4 MB | — |
+| walk: stat + hash + line | +38.1 MB | 3.8 KB |
+| rows pass: re-stat + key/row strings | +51.3 MB | 5.1 KB |
+| render + seal + write + final join | +24.4 MB | — |
+
+The base walker (no memo, before binary `lane_c/stage2_simple`) retains
+~1.4 KB/file, about 14 MB for `src/lib`. So ~100 MB of the 113 MB is
+string temporaries built by the memo code (stat key, rows, render), which
+the native runtimes never reclaim. Per-call retention in the C runtime
+(9,992 calls, linear at 10x). The committed native probe
+`test/05_perf/io/stat_walk_rss_probe.spl` measures `file_open`+`file_close`
+at 0 B, `descriptor_stat_snapshot_v1` at 255-262 B (struct in `Result`),
+and the base walker line at 1,113 B. A scratch probe, not committed,
+measured `rt_alloc`/`rt_free` at 2 B, the digest string at 136 B and a
+two-part interpolation at 376 B. The boxing-free
+`descriptor_stat_snapshot_into_v1` (one reused buffer) retains 0-4 B/call.
+For the memo walker's two stat passes that is an estimated ~5 MB of the
+113 MB. The estimate applies the C-runtime rate and is not measured in
+Stage 2 (Rust runtime). The larger lever is a
+transient scope per file: the base walker line drops 1,113 → 402 B/file
+with `transient_scope_begin`/`transient_promote`/`transient_scope_end`
+(probe mode 10; the kept lines read back with the same total bytes as
+mode 8). That is untested inside a live build session heap.
 
 ## Next steps
 
 1. Bisect the parse inside the compiler. The trace hook is already in
    `45458dd2dc1`: add a reason per `return None` in
    `spl_fp_memo_parse_v1` (header, count, row, field) and rebuild once.
-2. Measure per-file RSS of `descriptor_stat_snapshot_v1` + `file_open` in a
-   probe. If it is retained, use a single runtime call that returns stat
-   fields without boxed intermediates, or a per-walk reusable buffer.
+2. Measured (see Attribution above). The memo walker should stat through
+   `descriptor_stat_snapshot_into_v1` with one buffer per walk, keep the stat
+   key as integers instead of building strings, drop the second stat pass,
+   and wrap each file's work in a transient scope.
 3. Acceptance: on a warm hello build the memo hits (`rehashed` close to 0),
    warm wall time is below the before binary, and RSS is within +10 MB of
    before. Prove a touched file still invalidates: editing
