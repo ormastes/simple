@@ -15,6 +15,8 @@ use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR,
 use std.js.engine.runtime.{NATIVE_UINT8_ARRAY_SUBARRAY, NATIVE_SET_IMMEDIATE, NATIVE_CLEAR_IMMEDIATE, NATIVE_SET_TIMEOUT, NATIVE_CLEAR_TIMEOUT, NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_WEBASSEMBLY_COMPILE_CATCH, NATIVE_WEBASSEMBLY_COMPILE_THEN, NATIVE_WEBASSEMBLY_EXPORT_FUNCTION, NATIVE_WEBASSEMBLY_INSTANTIATE_THEN}
 use std.js.node.buffer_module.{buffer_byteLength}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use std.js.builtins.array.{array_isArray, array_from_values}
 
@@ -688,6 +690,15 @@ impl JsInterpreter:
 
     # Unary operators
     me eval_unary(op: text, operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        # Coroutine suspension points (jobs/coroutine.spl).
+        if op == "await":
+            return self.eval_await(operand, env)
+        if op == "yield":
+            return self.eval_yield(operand, env)
+        if op == "yield*":
+            return self.eval_yield_star(operand, env)
+        if op == "for-await":
+            return Err(js_script_error("SyntaxError: for await is only valid in async functions"))
         if op == "typeof":
             match operand:
                 JsExpression.Identifier(name):
@@ -1796,6 +1807,12 @@ impl JsInterpreter:
                     if is_member:
                         this_val = this_val_for_call
                     self.env_stack.define_var(fn_env, "this", this_val)
+
+                    # async function / generator: the call returns a promise
+                    # or generator object; the body runs as a coroutine.
+                    val co_kind = js_coroutine_kind(js_fn.body)
+                    if co_kind != JS_CO_NONE:
+                        return Ok(self._co_start(co_kind, fn_id, fn_env, this_val))
 
                     # Push call frame
                     if self.js_nesting >= JS_MAX_CALL_NESTING:

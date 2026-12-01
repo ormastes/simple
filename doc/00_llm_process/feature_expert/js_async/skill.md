@@ -4,7 +4,7 @@
 
 Own process knowledge for asynchronous scripting in the Simple browser's
 JS engine: Promise semantics, the microtask (job) queue, timers on the
-virtual clock, unhandled-rejection reporting, and (later PRs) async/await,
+virtual clock, unhandled-rejection reporting, and async/await,
 generators and Simple-language async page scripts.
 
 ## Pipeline Links
@@ -61,6 +61,34 @@ generators and Simple-language async page scripts.
   `setInterval`, `Error` are missing and fail silently into empty logs).
   Call `setup_globals()` (browser: `node_compat_enabled = false` first).
 
+## Coroutines (async / generators / for-await)
+
+- Files: `jobs/coroutine_types.spl` (JsCoroutine, JsCoFrame, body marker),
+  `jobs/coroutine.spl` (resumable walker, generator/async-generator objects,
+  natives `-904..-909`). Spec: `async/js_async_await_spec.spl` (node 22).
+- The parser marks a coroutine body with a leading
+  `ExprStmt(Literal("__simple_coroutine:<kind>"))` (`js_coroutine_mark_body`);
+  the two call paths (`interpreter_eval.spl` main call,
+  `_invoke_function_with_this`) and `_invoke_promise_callback` check
+  `js_coroutine_kind(body)` and call `_co_start` instead of running the body.
+  A new call path that skips this check runs the body as a plain function.
+- `await`, `yield`, `yield*` are `Unary` nodes; `for await (x of y)` is
+  `ForOf(x, Unary("for-await", y))`. Outside a coroutine they are errors.
+- Suspension: the walker (`_co_list`/`_co_stmt`/...) pushes `JsCoFrame`s on
+  the way out (unwound by a sentinel Err, `co_signal`), then on resume walks
+  the same statements, popping frames, and REPLAYS each await/yield leaf from
+  `replay`. Only await/yield results are replayed: other calls in the
+  suspended statement run again (todo 530). Add a statement kind to the
+  walker only with its own frame tag; anything unhandled falls back to
+  `exec_statement` and cannot suspend (for-in, labelled continue: todo 529).
+- An `await` is `PromiseResolve` + `then(resume_fn, throw_fn)` with no
+  derived promise: one tick for a native promise.
+- Sync for-of over a non-array uses the iterator protocol
+  (`exec_for_of_iterator`), and `[...it]` spreads iterables
+  (`spread_iterable_values`); `break` calls `return()`.
+- Parser gap: `switch` is never parsed (todo 531), so `_co_switch` is
+  unreachable until it is.
+
 ## Verification
 
 ```bash
@@ -71,10 +99,10 @@ systemd-run --user --scope -q -p MemoryMax=12G $SEED test \
 
 Non-regression set: es5 conformance 47/54, es2015 38/38,
 `browser_session_wasm_host` 107/107, `js_parser_depth_spec`,
-`js_promise_microtask_limit_spec`.
+`js_promise_microtask_limit_spec`, `async/js_async_await_spec` 6/6.
 
 ## Status / Handoff
 
 - PR1 (Promise + job queue): this skill's first version.
-- Next: async/await (coroutine executor, `jobs/coroutine*.spl`), generators
-  + for-await, Simple-language async page scripts.
+- PR2 (async/await, generators, async generators, for-await): coroutine section above.
+- Next: Simple-language async page scripts (nogc_async_mut async_host/async_core).
