@@ -1,0 +1,185 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/todo/todo_db.sdn rows 713-715
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+"""
+## Purpose and audience
+In-development: GUI effects the Simple page cannot reproduce yet. (1) A script that appends a new element directly under body fails the DOM publish with invalid_document (the host body bridge requires an unchanged element count and the refresh path cannot bind new nodes), which breaks tooltips and toasts. (2) CSS-driven effects whose result scripts read back through layout and computed style (transitions, keyframe animations, transforms, CSS variables set from JS, sticky positioning, flex and grid reflow after a DOM change). The page DOM shim has no getComputedStyle and no layout-backed geometry (getBoundingClientRect returns a fixed rect, offsetWidth/offsetTop are missing), so these fail until layout results are bridged to script. Readers: web-platform maintainers deciding whether a DOM-shim or event change broke a real page pattern. Category: Runtime.
+## Operator workflow
+bin/simple test test/03_system/feature/web_platform/effects/gui_effects_in_development_spec.spl
+## Compatibility and limitations
+Expected values come from Chrome 1255 headless driven over CDP with real frames (same HTML and script). Time advances in 16 ms steps, like display frames.
+## Verification guidance and troubleshooting
+An Error result names the first uncaught page error; the session warnings list unsupported calls.
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/browser/skill.md
+# @manual_section: primary
+
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_find_by_tag}
+use std.js.types.js_types.{JsValue}
+
+fn _value_text(v: JsValue) -> text:
+    match v:
+        JsValue.Undefined: "undefined"
+        JsValue.Null: "null"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                s = s.slice(0, s.len() - 2)
+            s
+        JsValue.String(s): s
+        _: "[object]"
+
+fn _route(session: BrowserSession, id_val: text) -> DomNodeRoute:
+    val node = if id_val == "body": be_dom_find_by_tag(session.current_dom, "body")[0] else: be_dom_find_by_id(session.current_dom, id_val).unwrap()
+    DomNodeRoute(generation: session.document_generation(), node_id: node.node_id)
+
+# @step: Open the page and run each step, stopping at the first error. A step is a script, "adv:N" (advance N ms in 16 ms frames), or a user gesture through the host: "click:<id>", "down:<id>:x,y", "move:<id>:x,y", "up:<id>:x,y" (<id> "body" names the body)
+fn run_effect(html: text, steps: [text]) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        return "OpenError: {e}"
+    var last = ""
+    var now: i64 = 0
+    for step_src in steps:
+        if step_src.starts_with("adv:"):
+            val target = now + step_src.slice(4, step_src.len()).to_int()
+            while now < target:
+                now = now + 16
+                session.advance_time(now)
+        elif step_src.starts_with("click:") or step_src.starts_with("down:") or step_src.starts_with("move:") or step_src.starts_with("up:"):
+            val parts = step_src.split(":")
+            val r = _route(session, parts[1])
+            var ok = true
+            if parts[0] == "click":
+                ok = session.dispatch_dom_primary_pointer_down_at(r, 1, 1, 1, 1).is_ok() and session.dispatch_dom_primary_pointer_up_at(r, 1, 1, 1, 1, false, true).is_ok()
+            else:
+                val xy = parts[2].split(",")
+                val x = xy[0].to_int()
+                val y = xy[1].to_int()
+                if parts[0] == "down":
+                    ok = session.dispatch_dom_primary_pointer_down_at(r, x, y, x, y).is_ok()
+                elif parts[0] == "move":
+                    ok = session.dispatch_dom_pointer_move_at(r, x, y, x, y, 1).is_ok()
+                else:
+                    ok = session.dispatch_dom_primary_pointer_up_at(r, x, y, x, y, false, false).is_ok()
+            if not ok:
+                return "GestureError: {step_src}"
+        else:
+            match session.eval_script(step_src):
+                Ok(v): last = _value_text(v)
+                Err(e): return "Error: {e}"
+    last
+
+describe "GUI effects not yet reproduced in a Simple page (in development)":
+
+    it "finishes a width transition and fires transitionend":
+        # @req REQ-WEBFX-CSS-001
+        step("Change the width under a 200 ms transition, advance 500 ms")
+        # @capture(exec): computed width and transitionend count
+        val got = run_effect(r"<div id='b' style='width:10px;height:10px;transition:width 200ms linear'></div>", [
+            r"var b = document.getElementById('b'); var ev = 0; b.addEventListener('transitionend', function () { ev++; }); getComputedStyle(b).width; b.style.width = '100px'; 'set'",
+            "adv:500",
+            r"[getComputedStyle(b).width, ev].join(',')"
+        ])
+        step("Verify the end state matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("100px,1")
+
+    it "fills a keyframe animation forwards and fires animationend":
+        # @req REQ-WEBFX-CSS-002
+        step("Run a 100 ms opacity animation, advance 400 ms")
+        # @capture(exec): computed opacity and animationend count
+        val got = run_effect(r"<style>@keyframes g { from { opacity: 0 } to { opacity: 1 } } #a { animation: g 100ms forwards }</style><div id='a'>x</div>", [
+            r"var a = document.getElementById('a'); var n = 0; a.addEventListener('animationend', function () { n++; }); 'set'",
+            "adv:400",
+            r"[getComputedStyle(a).opacity, n].join(',')"
+        ])
+        step("Verify the end state matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("1,1")
+
+    it "reports a transform matrix and the transformed box size":
+        # @req REQ-WEBFX-CSS-003
+        step("Read the computed transform and the bounding box")
+        # @capture(exec): matrix text and box width
+        val got = run_effect(r"<div id='t' style='width:50px;height:50px;transform:translate(10px, 20px) scale(2)'></div>", [
+            r"var t = document.getElementById('t'); [getComputedStyle(t).transform, t.getBoundingClientRect().width].join(',')"
+        ])
+        step("Verify the values match Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("matrix(2, 0, 0, 2, 10, 20),100")
+
+    it "applies a CSS variable set from script":
+        # @req REQ-WEBFX-CSS-004
+        step("Set --c on the root element and read the computed color")
+        # @capture(exec): computed color and the custom property value
+        val got = run_effect(r"<style>#v { color: var(--c, black) }</style><div id='v'>x</div>", [
+            r"document.documentElement.style.setProperty('--c', 'rgb(1, 2, 3)'); [getComputedStyle(document.getElementById('v')).color, document.documentElement.style.getPropertyValue('--c')].join(',')"
+        ])
+        step("Verify the color matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("rgb(1, 2, 3),rgb(1, 2, 3)")
+
+    it "keeps a sticky header at the top after scrolling":
+        # @req REQ-WEBFX-CSS-005
+        step("Read the header top, scroll 500 px, read it again")
+        # @capture(exec): header top before and after the scroll
+        val got = run_effect(r"<div style='height:3000px'><div style='height:100px'>top</div><header id='h' style='position:sticky;top:0;height:20px'>H</header></div>", [
+            r"var h = document.getElementById('h'); var before = h.getBoundingClientRect().top; window.scrollTo(0, 500); [before, h.getBoundingClientRect().top].join(',')"
+        ])
+        step("Verify the positions match Chrome")
+        # oracle: Chrome 1255 over CDP, same page (8 px default body margin)
+        expect(got).to_equal("108,0")
+
+    it "reflows flex items after appending a child":
+        # @req REQ-WEBFX-CSS-006
+        step("Read the first item width, append a third item, read it again")
+        # @capture(exec): widths before and after
+        val got = run_effect(r"<div id='fx' style='display:flex;width:300px'><div style='flex:1'>a</div><div style='flex:1'>b</div></div>", [
+            r"var fx = document.getElementById('fx'); var w1 = fx.firstElementChild.offsetWidth; var c = document.createElement('div'); c.style.flex = '1'; c.textContent = 'c'; fx.appendChild(c); [w1, fx.firstElementChild.offsetWidth].join(',')"
+        ])
+        step("Verify the widths match Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("150,100")
+
+    it "places an appended grid item on the next row":
+        # @req REQ-WEBFX-CSS-007
+        step("Append a fourth item to a three-column grid")
+        # @capture(exec): offset of the new item inside the grid
+        val got = run_effect(r"<div id='g' style='display:grid;grid-template-columns:100px 100px 100px'><div style='height:30px'>1</div><div>2</div><div>3</div></div>", [
+            r"var g = document.getElementById('g'); var d = document.createElement('div'); d.textContent = '4'; g.appendChild(d); [d.offsetTop - g.offsetTop, d.offsetLeft - g.offsetLeft].join(',')"
+        ])
+        step("Verify the offsets match Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("30,0")
+
+    it "reads the computed opacity after a timer fade":
+        # @req REQ-WEBFX-CSS-008
+        step("Fade with a timer loop, advance 200 ms, read computed opacity")
+        # @capture(exec): computed opacity
+        val got = run_effect(r"<div id='f' style='opacity:0'>x</div>", [
+            r"var f = document.getElementById('f'); var o = 0; function step() { o = o + 0.25; f.style.opacity = String(o); if (o < 1) { setTimeout(step, 16); } } step(); 'set'",
+            "adv:200",
+            r"getComputedStyle(f).opacity"
+        ])
+        step("Verify the opacity matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("1")
+
+    it "shows and removes a tooltip on mouseenter and mouseleave":
+        # @req REQ-WEBFX-CSS-009
+        step("Register the listeners, then dispatch mouseenter and mouseleave")
+        # @capture(exec): tooltip text while shown, removed afterwards
+        val got = run_effect(r"<span id='tip'>hover me</span>", [
+            r"var tip = document.getElementById('tip'); tip.addEventListener('mouseenter', function () { var d = document.createElement('div'); d.id = 'tt'; d.textContent = 'Tooltip'; document.body.appendChild(d); }); tip.addEventListener('mouseleave', function () { var d = document.getElementById('tt'); if (d) { d.remove(); } }); 'set'",
+            r"tip.dispatchEvent(new MouseEvent('mouseenter')); var shown = document.getElementById('tt').textContent; tip.dispatchEvent(new MouseEvent('mouseleave')); [shown, document.getElementById('tt') === null].join(',')"
+        ])
+        step("Verify the tooltip matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("Tooltip,true")

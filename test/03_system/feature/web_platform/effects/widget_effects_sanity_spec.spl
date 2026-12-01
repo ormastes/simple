@@ -1,0 +1,152 @@
+# @cover src/lib/gc_async_mut/web/browser_session.spl
+"""
+## Purpose and audience
+Sanity guard for common GUI widget effects written in plain JavaScript (details/summary, tabs, modal dialog, carousel, dropdown) inside a Simple browser page. Each scenario drives the widget with host user gestures (pointer down/up, moves) or script and compares the observable DOM state with Chrome. Readers: web-platform maintainers deciding whether a DOM-shim or event change broke a real page pattern. Category: Runtime.
+## Operator workflow
+bin/simple test test/03_system/feature/web_platform/effects/widget_effects_sanity_spec.spl
+## Compatibility and limitations
+Expected values come from Chrome 1255 headless driven over CDP with real frames (same HTML and script). Time advances in 16 ms steps, like display frames.
+## Verification guidance and troubleshooting
+An Error result names the first uncaught page error; the session warnings list unsupported calls.
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/browser/skill.md
+# @manual_section: primary
+
+use std.spec
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.gpu.browser_engine.dom.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_find_by_tag}
+use std.js.types.js_types.{JsValue}
+
+fn _value_text(v: JsValue) -> text:
+    match v:
+        JsValue.Undefined: "undefined"
+        JsValue.Null: "null"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                s = s.slice(0, s.len() - 2)
+            s
+        JsValue.String(s): s
+        _: "[object]"
+
+fn _route(session: BrowserSession, id_val: text) -> DomNodeRoute:
+    val node = if id_val == "body": be_dom_find_by_tag(session.current_dom, "body")[0] else: be_dom_find_by_id(session.current_dom, id_val).unwrap()
+    DomNodeRoute(generation: session.document_generation(), node_id: node.node_id)
+
+# @step: Open the page and run each step, stopping at the first error. A step is a script, "adv:N" (advance N ms in 16 ms frames), or a user gesture through the host: "click:<id>", "down:<id>:x,y", "move:<id>:x,y", "up:<id>:x,y" (<id> "body" names the body)
+fn run_effect(html: text, steps: [text]) -> text:
+    var session = BrowserSession.new()
+    if val Err(e) = session.open_html("https://fx.test/index.html", html):
+        return "OpenError: {e}"
+    var last = ""
+    var now: i64 = 0
+    for step_src in steps:
+        if step_src.starts_with("adv:"):
+            val target = now + step_src.slice(4, step_src.len()).to_int()
+            while now < target:
+                now = now + 16
+                session.advance_time(now)
+        elif step_src.starts_with("click:") or step_src.starts_with("down:") or step_src.starts_with("move:") or step_src.starts_with("up:"):
+            val parts = step_src.split(":")
+            val r = _route(session, parts[1])
+            var ok = true
+            if parts[0] == "click":
+                ok = session.dispatch_dom_primary_pointer_down_at(r, 1, 1, 1, 1).is_ok() and session.dispatch_dom_primary_pointer_up_at(r, 1, 1, 1, 1, false, true).is_ok()
+            else:
+                val xy = parts[2].split(",")
+                val x = xy[0].to_int()
+                val y = xy[1].to_int()
+                if parts[0] == "down":
+                    ok = session.dispatch_dom_primary_pointer_down_at(r, x, y, x, y).is_ok()
+                elif parts[0] == "move":
+                    ok = session.dispatch_dom_pointer_move_at(r, x, y, x, y, 1).is_ok()
+                else:
+                    ok = session.dispatch_dom_primary_pointer_up_at(r, x, y, x, y, false, false).is_ok()
+            if not ok:
+                return "GestureError: {step_src}"
+        else:
+            match session.eval_script(step_src):
+                Ok(v): last = _value_text(v)
+                Err(e): return "Error: {e}"
+    last
+
+describe "GUI widget effects in a Simple page":
+
+    it "opens a details element when the user clicks its summary":
+        # @req REQ-WEBFX-WIDGET-001
+        step("Click the summary, then close the details from script")
+        # @capture(exec): open state after the click, after closing, and the open attribute
+        val got = run_effect(r"<details id='d'><summary id='s'>More</summary><p>Body</p></details>", [
+            "click:s",
+            r"var d = document.getElementById('d'); var first = d.open; d.open = false; [first, d.open, d.hasAttribute('open')].join(',')"
+        ])
+        step("Verify the state matches Chrome")
+        # oracle: Chrome 1255 over CDP (real mouse click), same page
+        expect(got).to_equal("true,false,false")
+
+    it "switches tabs through a delegated click listener":
+        # @req REQ-WEBFX-WIDGET-002
+        step("Register the tab listener, then click the second tab")
+        # @capture(exec): hidden flags of both panels
+        val got = run_effect(r"<div id='tabs'><button id='t1' data-tab='p1'>A</button><button id='t2' data-tab='p2'>B</button></div><div id='p1'>one</div><div id='p2' hidden>two</div>", [
+            r"document.getElementById('tabs').addEventListener('click', function (e) { var t = e.target.getAttribute('data-tab'); if (!t) { return; } ['p1', 'p2'].forEach(function (id) { document.getElementById(id).hidden = id !== t; }); }); 'set'",
+            "click:t2",
+            r"[document.getElementById('p1').hidden, document.getElementById('p2').hidden].join(',')"
+        ])
+        step("Verify the panels match Chrome")
+        # oracle: Chrome 1255 over CDP (real mouse click), same page
+        expect(got).to_equal("true,false")
+
+    it "opens and closes a modal dialog with a return value":
+        # @req REQ-WEBFX-WIDGET-003
+        step("showModal, then close with a value")
+        # @capture(exec): open flag before and after, returnValue
+        val got = run_effect(r"<dialog id='m'><p>Hi</p></dialog>", [
+            r"var m = document.getElementById('m'); m.showModal(); var a = m.open; m.close('ok'); [a, m.open, m.returnValue].join(',')"
+        ])
+        step("Verify the dialog state matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("true,false,ok")
+
+    it "advances a carousel on an interval timer":
+        # @req REQ-WEBFX-WIDGET-004
+        step("Start a 300 ms interval, advance 700 ms, stop it")
+        # @capture(exec): slide index and track transform
+        val got = run_effect(r"<div id='track' style='transform:translateX(0%)'><div>1</div><div>2</div><div>3</div></div>", [
+            r"var idx = 0; var track = document.getElementById('track'); var id = setInterval(function () { idx = (idx + 1) % 3; track.style.transform = 'translateX(' + (-100 * idx) + '%)'; }, 300); 'set'",
+            "adv:700",
+            r"clearInterval(id); [idx, track.style.transform].join(',')"
+        ])
+        step("Verify the slide matches Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("2,translateX(-200%)")
+
+    it "toggles a dropdown and closes it on an outside click":
+        # @req REQ-WEBFX-WIDGET-005
+        step("Register the listeners, click the button, then click outside")
+        # @capture(exec): open state seen by each listener
+        val got = run_effect(r"<button id='btn'>Menu</button><ul id='menu' class='menu'><li>a</li></ul><p id='out'>outside</p>", [
+            r"var btn = document.getElementById('btn'); var menu = document.getElementById('menu'); var seen = []; btn.addEventListener('click', function (e) { e.stopPropagation(); menu.classList.toggle('open'); seen.push(menu.classList.contains('open')); }); document.addEventListener('click', function () { menu.classList.remove('open'); seen.push(menu.classList.contains('open')); }); 'set'",
+            "click:btn",
+            "click:out",
+            r"seen.join(',')"
+        ])
+        step("Verify the menu state matches Chrome")
+        # oracle: Chrome 1255 over CDP (real mouse clicks), same page
+        expect(got).to_equal("true,false")
+
+    it "switches tabs and delegates list clicks through el.click()":
+        # @req REQ-WEBFX-WIDGET-006
+        step("Drive the same delegated listeners from script with el.click()")
+        # @capture(exec): panel visibility after two clicks, then the delegated ids
+        val got = run_effect(r"<div id='tabs'><button id='t1' data-tab='p1'>A</button><button id='t2' data-tab='p2'>B</button></div><div id='p1'>one</div><div id='p2' hidden>two</div><ul id='list'><li id='i1' data-id='1'>one</li><li id='i2' data-id='2'><b id='in'>two</b></li></ul>", [
+            r"document.getElementById('tabs').addEventListener('click', function (e) { var t = e.target.getAttribute('data-tab'); if (!t) { return; } ['p1', 'p2'].forEach(function (id) { document.getElementById(id).hidden = id !== t; }); }); var got = []; document.getElementById('list').addEventListener('click', function (e) { var li = e.target.closest('li'); if (li) { got.push(li.getAttribute('data-id')); } }); 'set'",
+            r"document.getElementById('t2').click(); var a = [document.getElementById('p1').hidden, document.getElementById('p2').hidden].join(','); document.getElementById('t1').click(); document.getElementById('in').click(); document.getElementById('i1').click(); [a, document.getElementById('p1').hidden, document.getElementById('p2').hidden, got.join('/')].join(',')"
+        ])
+        step("Verify the panels and ids match Chrome")
+        # oracle: Chrome 1255 over CDP, same page
+        expect(got).to_equal("true,false,false,true,2/1")

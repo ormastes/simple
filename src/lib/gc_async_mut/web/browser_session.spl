@@ -118,6 +118,81 @@ val BROWSER_HISTORY_MAX_ENTRIES: i32 = 64
 val BROWSER_WARNING_MAX_ENTRIES: i64 = 128
 val BROWSER_WARNING_MAX_BYTES: i64 = 4096
 val BROWSER_PENDING_SCRIPT_COOKIE_WRITE_MAX_ENTRIES: i64 = 32
+# Script-side DOM members shared by every element (assigned, never re-created
+# per element). Event constructors are script objects; dispatchEvent and
+# click() run listeners synchronously through the interpreter's walk over the
+# host listener table (_native_dom_event_dispatch), the same table host
+# events use. click() keeps Chrome's activation: a checkbox toggles before
+# dispatch, reverts when the click is canceled, else fires input and change;
+# a summary toggles its details after an uncanceled click.
+# ponytail: classList.length is refreshed by classList calls, not by a direct
+# className write; details/dialog `open` set as a property is not mirrored to
+# the attribute snapshot. Upgrade path: accessors once property reads stay
+# cheap with accessors on.
+val BROWSER_DOM_SHARED_MEMBERS_JS: text = r"""
+if (typeof Event === 'undefined') {
+  var Event = function (type, init) { var i = init || {}; this.type = String(type); this.bubbles = !!i.bubbles; this.cancelable = !!i.cancelable; this.composed = !!i.composed; this.defaultPrevented = false; this.propagationStopped = false; this.immediatePropagationStopped = false; this.target = null; this.currentTarget = null; this.eventPhase = 0; this.isTrusted = false; this.timeStamp = 0; };
+  Event.prototype.preventDefault = function () { if (this.cancelable) { this.defaultPrevented = true; } };
+  Event.prototype.stopPropagation = function () { this.propagationStopped = true; };
+  Event.prototype.stopImmediatePropagation = function () { this.propagationStopped = true; this.immediatePropagationStopped = true; };
+  var __simple_event_kind = function (base, fill) { var ctor = function (type, init) { base.call(this, type, init); fill(this, init || {}); }; ctor.prototype = Object.create(base.prototype); return ctor; };
+  var __simple_ui_fill = function (e, i) { e.detail = Number(i.detail || 0); e.view = i.view || null; };
+  var UIEvent = __simple_event_kind(Event, __simple_ui_fill);
+  var MouseEvent = __simple_event_kind(UIEvent, function (e, i) { __simple_ui_fill(e, i); e.clientX = Number(i.clientX || 0); e.clientY = Number(i.clientY || 0); e.screenX = Number(i.screenX || 0); e.screenY = Number(i.screenY || 0); e.pageX = e.clientX; e.pageY = e.clientY; e.button = Number(i.button || 0); e.buttons = Number(i.buttons || 0); e.ctrlKey = !!i.ctrlKey; e.shiftKey = !!i.shiftKey; e.altKey = !!i.altKey; e.metaKey = !!i.metaKey; e.relatedTarget = i.relatedTarget || null; });
+  var KeyboardEvent = __simple_event_kind(UIEvent, function (e, i) { __simple_ui_fill(e, i); e.key = String(i.key || ''); e.code = String(i.code || ''); e.repeat = !!i.repeat; e.ctrlKey = !!i.ctrlKey; e.shiftKey = !!i.shiftKey; e.altKey = !!i.altKey; e.metaKey = !!i.metaKey; });
+  var FocusEvent = __simple_event_kind(UIEvent, function (e, i) { __simple_ui_fill(e, i); e.relatedTarget = i.relatedTarget || null; });
+  var CustomEvent = __simple_event_kind(Event, function (e, i) { e.detail = i.detail === undefined ? null : i.detail; });
+  window.Event = Event; window.UIEvent = UIEvent; window.MouseEvent = MouseEvent; window.KeyboardEvent = KeyboardEvent; window.FocusEvent = FocusEvent; window.CustomEvent = CustomEvent;
+}
+function __simple_el_click() {
+  if (this.disabled || this.__simple_clicking) { return; }
+  this.__simple_clicking = true;
+  var box = this.tagName === 'INPUT' && String(this.getAttribute('type') || '').toLowerCase() === 'checkbox';
+  var was = this.checked;
+  if (box) { this.checked = !was; }
+  var ok = this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: window, detail: 0 }));
+  this.__simple_clicking = false;
+  if (!ok) { if (box) { this.checked = was; } return; }
+  if (box) { this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); this.dispatchEvent(new Event('change', { bubbles: true })); }
+  var p = this.parentNode;
+  if (this.tagName === 'SUMMARY' && p && p.tagName === 'DETAILS' && p.firstElementChild === this) { p.open = !p.open; if (p.open) { p.__attrs.open = ''; } else { p.__attrs.open = undefined; } }
+}
+function __simple_el_closest(sel) { var n = this; while (n && n.nodeType === 1) { if (__simple_dom_matches(n, String(sel))) { return n; } n = n.parentNode; } return null; }
+function __simple_el_matches(sel) { return __simple_dom_matches(this, String(sel)); }
+function __simple_el_remove() { if (this.parentNode && this.parentNode.removeChild) { this.parentNode.removeChild(this); } }
+function __simple_sync_kids(el) {
+  var ch = el.children || [];
+  el.firstElementChild = ch.length > 0 ? ch[0] : null;
+  el.lastElementChild = ch.length > 0 ? ch[ch.length - 1] : null;
+  el.childElementCount = ch.length;
+  var nodes = el.childNodes || ch;
+  el.firstChild = nodes.length > 0 ? nodes[0] : null;
+  el.lastChild = nodes.length > 0 ? nodes[nodes.length - 1] : null;
+}
+function __simple_cl_store(cl, list) { var joined = list.join(' '); cl.__el.className = joined; cl.__el.__attrs['class'] = joined; cl.length = list.length; }
+function __simple_cl_toggle(c, force) {
+  if (force === true) { this.add(c); return true; }
+  if (force === false) { this.remove(c); return false; }
+  if (this.contains(c)) { this.remove(c); return false; }
+  this.add(c); return true;
+}
+function __simple_cl_replace(a, b) {
+  if (!this.contains(a)) { return false; }
+  var list = __simple_split_ws(this.__el.className); var out = [];
+  for (var i = 0; i < list.length; i = i + 1) { var t = list[i] === String(a) ? String(b) : list[i]; if (out.indexOf(t) < 0) { out.push(t); } }
+  __simple_cl_store(this, out);
+  return true;
+}
+function __simple_cl_item(i) { var list = __simple_split_ws(this.__el.className); return i >= 0 && i < list.length ? list[i] : null; }
+function __simple_dialog_show() { this.open = true; this.__attrs.open = ''; }
+function __simple_dialog_close(v) {
+  if (!this.open) { return; }
+  if (v !== undefined) { this.returnValue = String(v); }
+  this.open = false; this.__attrs.open = undefined;
+}
+function __simple_is_connected(n) { var top = n; while (top.parentNode) { top = top.parentNode; } return top === document.documentElement || top === document.body; }
+function __simple_find_id_in(n, k) { var ch = n.children || []; for (var i = 0; i < ch.length; i = i + 1) { if (ch[i].id === k) { return ch[i]; } var hit = __simple_find_id_in(ch[i], k); if (hit) { return hit; } } return null; }
+"""
 # BROWSER_MAX_IMAGE_RESOURCES / BROWSER_MAX_IMAGE_PIXELS moved to
 # browser_session_limits.spl: browser_session_html.spl and
 # browser_session_loading.spl import this module back, and a val import from a
@@ -769,6 +844,34 @@ fn _browser_dom_same_callable(left: JsValue, right: JsValue) -> bool:
                 JsValue.Function(right_id): left_id == right_id
                 _: false
         _: false
+
+# Publish the host listener table to the interpreter as its read-only view
+# (tombstones skipped). Script-originated dispatchEvent walks this view plus
+# the pending registrations; the session table stays the only registry.
+fn _browser_dom_listener_view(
+    runtime: JsRuntime, listeners: [BrowserDomCallableListener]
+) -> JsRuntime:
+    var next_runtime = runtime
+    var interpreter = next_runtime.interpreter
+    var target_ids: [i64] = []
+    var types: [text] = []
+    var callbacks: [JsValue] = []
+    var captures: [bool] = []
+    var onces: [bool] = []
+    for listener in listeners:
+        if listener.event_type != "":
+            target_ids.push(listener.target_object_id)
+            types.push(listener.event_type)
+            callbacks.push(listener.callback)
+            captures.push(listener.capture)
+            onces.push(listener.once)
+    interpreter.host_listener_view_target_ids = target_ids
+    interpreter.host_listener_view_types = types
+    interpreter.host_listener_view_callbacks = callbacks
+    interpreter.host_listener_view_captures = captures
+    interpreter.host_listener_view_onces = onces
+    next_runtime.interpreter = interpreter
+    next_runtime
 
 fn _browser_dom_route_key(route: DomNodeRoute) -> text:
     route.generation.value.to_text() + ":" + route.node_id.to_text()
@@ -1590,6 +1693,9 @@ impl BrowserRuntimeState:
                 buckets[key] = indices
             index = index + 1
         self.dom_listener_indices_by_target_event = buckets
+        self.runtime = _browser_dom_listener_view(
+            self.runtime, self.dom_callable_listeners
+        )
 
     fn has_event_type_listener(event_type: text) -> bool:
         val norm = normalize_dom_event_type(event_type)
@@ -2125,6 +2231,7 @@ impl BrowserRuntimeState:
         if replaces_document:
             self.dom_callable_listeners = []
             self.dom_listener_indices_by_target_event = {}
+            self.runtime = _browser_dom_listener_view(self.runtime, [])
 
         var runtime = self.runtime
         val element_list_id = if replaces_document:
@@ -2159,6 +2266,7 @@ impl BrowserRuntimeState:
         )
         if replaces_document:
             if val Err(_) = runtime.eval(
+                BROWSER_DOM_SHARED_MEMBERS_JS +
                 "function __simple_array_slice(start, end) { var src = this; if (src === null || src === undefined) { return []; } var len = Number(src.length || 0); var s = start === undefined ? 0 : Number(start); if (s < 0) { s = Math.max(len + s, 0); } else if (s > len) { s = len; } var e = end === undefined ? len : Number(end); if (e < 0) { e = Math.max(len + e, 0); } else if (e > len) { e = len; } var out = []; for (var i = s; i < e; i = i + 1) { out.push(src[i]); } return out; } " +
                 "if (typeof Array === 'undefined') { var Array = { prototype: { slice: __simple_array_slice } }; window.Array = Array; } else if (Array && Array.prototype && !Array.prototype.slice) { Array.prototype.slice = __simple_array_slice; } " +
                 "function __simple_split_ws(s) { var raw = String(s || '').trim(); if (raw === '') { return []; } var out = []; var parts = raw.split(' '); for (var i = 0; i < parts.length; i = i + 1) { var p = parts[i].trim(); if (p !== '') { out.push(p); } } return out; } " +
@@ -2169,31 +2277,30 @@ impl BrowserRuntimeState:
                 "function __simple_serialize_node(n) { if (n === null || n === undefined) { return ''; } if (n.nodeType === 3) { return __simple_esc_html(n.data || n.textContent || ''); } var tag = String(n.tagName || 'div').toLowerCase(); var attrs = ''; if (n.id) { attrs = attrs + ' id=\"' + String(n.id) + '\"'; } if (n.className) { attrs = attrs + ' class=\"' + String(n.className) + '\"'; } if (n.value !== undefined && n.value !== '' && (tag === 'input' || tag === 'textarea')) { attrs = attrs + ' value=\"' + String(n.value) + '\"'; } if (n.checked) { attrs = attrs + ' checked=\"checked\"'; } if (n.disabled) { attrs = attrs + ' disabled=\"disabled\"'; } if (n.hidden) { attrs = attrs + ' hidden=\"hidden\"'; } if (n.__attrs) { for (var k in n.__attrs) { if (k !== 'id' && k !== 'class' && k !== 'value' && k !== 'checked' && k !== 'disabled' && k !== 'selected' && k !== 'hidden' && k !== 'style' && n.__attrs[k] !== undefined && n.__attrs[k] !== null) { var av = (k === 'tabindex' && n.tabIndex !== undefined && n.tabIndex !== null) ? String(n.tabIndex) : String(n.__attrs[k]); attrs = attrs + ' ' + k + '=\"' + av + '\"'; } } } var st = ''; if (n.style) { if (n.style.cssText) { st = String(n.style.cssText); } for (var sk in n.style) { if (sk !== 'cssText' && sk !== 'setProperty' && sk !== 'getPropertyValue' && sk !== 'removeProperty' && sk.slice(0, 2) !== '__' && typeof n.style[sk] === 'string' && n.style[sk] !== '') { var cssk = sk.replace(/([A-Z])/g, function(m) { return '-' + m.toLowerCase(); }); st = st + cssk + ':' + n.style[sk] + ';'; } } } if (st !== '') { attrs = attrs + ' style=\"' + st + '\"'; } if (tag === 'br' || tag === 'hr' || tag === 'img' || tag === 'input') { return '<' + tag + attrs + '>'; } var inner = __simple_serialize_children(n); return '<' + tag + attrs + '>' + inner + '</' + tag + '>'; } " +
                 "function __simple_serialize_children(el) { var ch = el.childNodes || el.children || []; if (ch.length === 0) { return el.textContent ? __simple_esc_html(el.textContent) : ''; } var out = ''; for (var i = 0; i < ch.length; i = i + 1) { out = out + __simple_serialize_node(ch[i]); } return out; } " +
                 "function __simple_collect_text(el) { if (!el) { return ''; } if (el.nodeType === 3) { return String(el.data || el.textContent || ''); } var ch = el.childNodes || el.children || []; if (ch.length === 0) { return String(el.textContent || ''); } var out = ''; for (var i = 0; i < ch.length; i = i + 1) { out = out + __simple_collect_text(ch[i]); } return out; } " +
-                "document.getElementById = function(id) { var k = String(id); if (document.__simple_by_id) { var hit = document.__simple_by_id[k]; if (hit && hit.id === k) { return hit; } } var all = document.__simple_elements; for (var i = 0; i < all.length; i = i + 1) { if (all[i].id === k) { if (document.__simple_by_id) { document.__simple_by_id[k] = all[i]; } return all[i]; } } return null; }; " +
+                "document.getElementById = function(id) { var k = String(id); if (document.__simple_by_id) { var hit = document.__simple_by_id[k]; if (hit && hit.id === k && __simple_is_connected(hit)) { return hit; } } var all = document.__simple_elements; for (var i = 0; i < all.length; i = i + 1) { if (all[i].id === k && __simple_is_connected(all[i])) { if (document.__simple_by_id) { document.__simple_by_id[k] = all[i]; } return all[i]; } } return document.documentElement ? __simple_find_id_in(document.documentElement, k) : null; }; " +
                 "document.querySelector = function(selector) { var all = document.__simple_elements; for (var i = 0; i < all.length; i = i + 1) { if (__simple_dom_matches(all[i], String(selector))) { return all[i]; } } return null; }; " +
                 "document.querySelectorAll = function(selector) { var all = document.__simple_elements; var out = []; for (var i = 0; i < all.length; i = i + 1) { if (__simple_dom_matches(all[i], String(selector))) { out.push(all[i]); } } return out; }; " +
                 "document.createElement = function(tag) { var upper = String(tag || 'div').toUpperCase(); var defaultTi = (upper === 'BUTTON' || upper === 'INPUT' || upper === 'SELECT' || upper === 'TEXTAREA' || upper === 'A') ? 0 : -1; var el = { nodeType: 1, tagName: upper, nodeName: upper, id: '', className: '', value: '', checked: false, disabled: false, selected: false, hidden: false, tabIndex: defaultTi, scrollTop: 0, scrollLeft: 0, textContent: '', innerText: '', innerHTML: '', parentNode: null, children: [], childNodes: [], __attrs: {}, style: { cssText: '' } }; return __simple_dom_install(el); }; " +
                 "document.createTextNode = function(txt) { var s = String(txt || ''); return { nodeType: 3, tagName: '#text', nodeName: '#text', data: s, nodeValue: s, textContent: s, parentNode: null, children: [], childNodes: [] }; }; " +
                 "function __simple_walk_subtree(root, sel, firstOnly, out) { var ch = root.children || []; for (var i = 0; i < ch.length; i = i + 1) { var n = ch[i]; if (n.nodeType !== 3 && __simple_dom_matches(n, sel)) { out.push(n); if (firstOnly) { return true; } } if (__simple_walk_subtree(n, sel, firstOnly, out) && firstOnly) { return true; } } return false; } " +
-                "function __simple_dom_install(el) { if (!el || el.__simple_dom_ready) { return el; } el.__simple_dom_ready = true; if (!el.__attrs) { el.__attrs = {}; } if (!el.children) { el.children = []; } if (!el.childNodes) { el.childNodes = el.children; } if (el.parentNode === undefined) { el.parentNode = null; } if (el.hidden === undefined) { el.hidden = el.__attrs.hidden !== undefined; } if (el.tabIndex === undefined) { var __tag = String(el.tagName || '').toUpperCase(); el.tabIndex = el.__attrs.tabindex !== undefined ? Number(el.__attrs.tabindex) : ((__tag === 'BUTTON' || __tag === 'INPUT' || __tag === 'SELECT' || __tag === 'TEXTAREA' || __tag === 'A') ? 0 : -1); } if (el.scrollTop === undefined) { el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); } if (el.scrollLeft === undefined) { el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); } if (!el.addEventListener) { el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; } " +
+                "function __simple_dom_install(el) { if (!el || el.__simple_dom_ready) { return el; } el.__simple_dom_ready = true; if (!el.__attrs) { el.__attrs = {}; } if (!el.children) { el.children = []; } if (!el.childNodes) { el.childNodes = el.children; } if (el.parentNode === undefined) { el.parentNode = null; } if (el.hidden === undefined) { el.hidden = el.__attrs.hidden !== undefined; } if (el.tabIndex === undefined) { var __tag = String(el.tagName || '').toUpperCase(); el.tabIndex = el.__attrs.tabindex !== undefined ? Number(el.__attrs.tabindex) : ((__tag === 'BUTTON' || __tag === 'INPUT' || __tag === 'SELECT' || __tag === 'TEXTAREA' || __tag === 'A') ? 0 : -1); } if (el.scrollTop === undefined) { el.scrollTop = Number(el.__attrs['data-scroll-top'] || 0); } if (el.scrollLeft === undefined) { el.scrollLeft = Number(el.__attrs['data-scroll-left'] || 0); } if (!el.addEventListener) { el.addEventListener = document.addEventListener; el.removeEventListener = document.removeEventListener; el.dispatchEvent = document.dispatchEvent; } el.closest = __simple_el_closest; el.matches = __simple_el_matches; el.remove = __simple_el_remove; el.click = __simple_el_click; if (el.tagName === 'DETAILS' || el.tagName === 'DIALOG') { el.open = el.__attrs.open !== undefined && el.__attrs.open !== null; } if (el.tagName === 'DIALOG') { el.returnValue = ''; el.show = __simple_dialog_show; el.showModal = __simple_dialog_show; el.close = __simple_dialog_close; } " +
                 "el.style.setProperty = function(name, value) { this[__simple_css_key(name)] = String(value); }; el.style.getPropertyValue = function(name) { var value = this[__simple_css_key(name)]; return value === undefined || value === null ? '' : String(value); }; el.style.removeProperty = function(name) { var key = __simple_css_key(name); var old = this.getPropertyValue(name); this[key] = ''; return old; }; " +
                 "el.getAttribute = function(name) { var k = String(name); if (k === 'id') { return this.id === '' ? (this.__attrs.id !== undefined ? String(this.__attrs.id) : null) : String(this.id); } if (k === 'class') { return this.className === '' ? (this.__attrs['class'] !== undefined ? String(this.__attrs['class']) : null) : String(this.className); } if (k === 'value') { return this.__attrs.value !== undefined ? String(this.__attrs.value) : (this.value !== '' ? String(this.value) : null); } if (k === 'hidden') { return this.hidden ? (this.__attrs.hidden !== undefined && this.__attrs.hidden !== null ? String(this.__attrs.hidden) : '') : null; } if (k === 'tabindex') { return (this.__attrs.tabindex !== undefined && this.__attrs.tabindex !== null) ? String(this.tabIndex) : null; } var v = this.__attrs[k]; return v === undefined || v === null ? null : String(v); }; " +
-                "el.hasAttribute = function(name) { var k = String(name); if (k === 'checked') { return !!this.checked || this.__attrs.checked !== undefined; } if (k === 'disabled') { return !!this.disabled || this.__attrs.disabled !== undefined; } if (k === 'selected') { return !!this.selected || this.__attrs.selected !== undefined; } if (k === 'hidden') { return !!this.hidden; } return this.getAttribute(k) !== null; }; " +
-                "el.setAttribute = function(name, value) { var k = String(name); var s = String(value); this.__attrs[k] = s; if (k === 'id') { this.id = s; if (document.__simple_by_id && s !== '') { document.__simple_by_id[s] = this; } } else if (k === 'class') { this.className = s; } else if (k === 'value') { this.value = s; } else if (k === 'style') { this.style.cssText = s; } else if (k === 'checked') { this.checked = true; } else if (k === 'disabled') { this.disabled = true; } else if (k === 'selected') { this.selected = true; } else if (k === 'hidden') { this.hidden = true; } else if (k === 'tabindex') { this.__simple_tabindex_removed = false; var ti = parseInt(s, 10); if (!isNaN(ti)) { this.tabIndex = ti; } } }; " +
-                "el.removeAttribute = function(name) { var k = String(name); this.__attrs[k] = undefined; if (k === 'id') { if (document.__simple_by_id && this.id !== '') { document.__simple_by_id[String(this.id)] = undefined; } this.id = ''; } else if (k === 'class') { this.className = ''; } else if (k === 'value') { this.value = ''; } else if (k === 'style') { this.style.cssText = ''; } else if (k === 'checked') { this.checked = false; } else if (k === 'disabled') { this.disabled = false; } else if (k === 'selected') { this.selected = false; } else if (k === 'hidden') { this.hidden = false; } else if (k === 'tabindex') { this.__simple_tabindex_removed = true; var rmTag = String(this.tagName || '').toUpperCase(); this.tabIndex = (rmTag === 'BUTTON' || rmTag === 'INPUT' || rmTag === 'SELECT' || rmTag === 'TEXTAREA' || rmTag === 'A') ? 0 : -1; } }; " +
-                "el.classList = { __el: el, contains: function(c) { var list = __simple_split_ws(this.__el.className); for (var i = 0; i < list.length; i = i + 1) { if (list[i] === String(c)) { return true; } } return false; }, add: function() { var list = __simple_split_ws(this.__el.className); for (var a = 0; a < arguments.length; a = a + 1) { var c = String(arguments[a] || '').trim(); if (c !== '') { var has = false; for (var i = 0; i < list.length; i = i + 1) { if (list[i] === c) { has = true; break; } } if (!has) { list.push(c); } } } var joined = list.join(' '); this.__el.className = joined; this.__el.__attrs['class'] = joined; }, remove: function() { var list = __simple_split_ws(this.__el.className); var kept = []; for (var i = 0; i < list.length; i = i + 1) { var drop = false; for (var a = 0; a < arguments.length; a = a + 1) { if (list[i] === String(arguments[a])) { drop = true; break; } } if (!drop) { kept.push(list[i]); } } var joined = kept.join(' '); this.__el.className = joined; this.__el.__attrs['class'] = joined; }, toggle: function(c) { if (this.contains(c)) { this.remove(c); return false; } this.add(c); return true; } }; " +
-                "el.appendChild = function(child) { if (!child) { return child; } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; this.childNodes.push(child); if (child.nodeType !== 3 && this.children !== this.childNodes) { this.children.push(child); } this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; return child; }; " +
-                "el.insertBefore = function(child, refNode) { if (!child) { return child; } if (!refNode) { return this.appendChild(child); } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; var next = []; var inserted = false; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] === refNode && !inserted) { next.push(child); inserted = true; } next.push(this.childNodes[i]); } if (!inserted) { next.push(child); } this.childNodes = next; var els = []; for (var j = 0; j < next.length; j = j + 1) { if (next[j].nodeType !== 3) { els.push(next[j]); } } this.children = els; this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; return child; }; " +
-                "el.removeChild = function(child) { var next = []; var els = []; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] !== child) { next.push(this.childNodes[i]); if (this.childNodes[i].nodeType !== 3) { els.push(this.childNodes[i]); } } } this.childNodes = next; this.children = els; if (child) { child.parentNode = null; } this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; return child; }; " +
+                "el.hasAttribute = function(name) { var k = String(name); if (k === 'checked') { return !!this.checked || this.__attrs.checked !== undefined; } if (k === 'disabled') { return !!this.disabled || this.__attrs.disabled !== undefined; } if (k === 'selected') { return !!this.selected || this.__attrs.selected !== undefined; } if (k === 'hidden') { return !!this.hidden; } if (k === 'open' && (this.tagName === 'DETAILS' || this.tagName === 'DIALOG')) { return !!this.open; } return this.getAttribute(k) !== null; }; " +
+                "el.setAttribute = function(name, value) { var k = String(name); var s = String(value); this.__attrs[k] = s; if (k === 'id') { this.id = s; if (document.__simple_by_id && s !== '') { document.__simple_by_id[s] = this; } } else if (k === 'class') { this.className = s; } else if (k === 'value') { this.value = s; } else if (k === 'style') { this.style.cssText = s; } else if (k === 'checked') { this.checked = true; } else if (k === 'disabled') { this.disabled = true; } else if (k === 'selected') { this.selected = true; } else if (k === 'hidden') { this.hidden = true; } else if (k === 'open') { this.open = true; } else if (k === 'tabindex') { this.__simple_tabindex_removed = false; var ti = parseInt(s, 10); if (!isNaN(ti)) { this.tabIndex = ti; } } }; " +
+                "el.removeAttribute = function(name) { var k = String(name); this.__attrs[k] = undefined; if (k === 'id') { if (document.__simple_by_id && this.id !== '') { document.__simple_by_id[String(this.id)] = undefined; } this.id = ''; } else if (k === 'class') { this.className = ''; } else if (k === 'value') { this.value = ''; } else if (k === 'style') { this.style.cssText = ''; } else if (k === 'checked') { this.checked = false; } else if (k === 'disabled') { this.disabled = false; } else if (k === 'selected') { this.selected = false; } else if (k === 'hidden') { this.hidden = false; } else if (k === 'open') { this.open = false; } else if (k === 'tabindex') { this.__simple_tabindex_removed = true; var rmTag = String(this.tagName || '').toUpperCase(); this.tabIndex = (rmTag === 'BUTTON' || rmTag === 'INPUT' || rmTag === 'SELECT' || rmTag === 'TEXTAREA' || rmTag === 'A') ? 0 : -1; } }; " +
+                "el.classList = { __el: el, contains: function(c) { var list = __simple_split_ws(this.__el.className); for (var i = 0; i < list.length; i = i + 1) { if (list[i] === String(c)) { return true; } } return false; }, add: function() { var list = __simple_split_ws(this.__el.className); for (var a = 0; a < arguments.length; a = a + 1) { var c = String(arguments[a] || '').trim(); if (c !== '') { var has = false; for (var i = 0; i < list.length; i = i + 1) { if (list[i] === c) { has = true; break; } } if (!has) { list.push(c); } } } var joined = list.join(' '); this.__el.className = joined; this.__el.__attrs['class'] = joined; this.length = list.length; }, remove: function() { var list = __simple_split_ws(this.__el.className); var kept = []; for (var i = 0; i < list.length; i = i + 1) { var drop = false; for (var a = 0; a < arguments.length; a = a + 1) { if (list[i] === String(arguments[a])) { drop = true; break; } } if (!drop) { kept.push(list[i]); } } var joined = kept.join(' '); this.__el.className = joined; this.__el.__attrs['class'] = joined; this.length = kept.length; }, toggle: __simple_cl_toggle, replace: __simple_cl_replace, item: __simple_cl_item, length: __simple_split_ws(el.className).length }; " +
+                "el.appendChild = function(child) { if (!child) { return child; } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; this.childNodes.push(child); if (child.nodeType !== 3 && this.children !== this.childNodes) { this.children.push(child); } this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; __simple_sync_kids(this); return child; }; " +
+                "el.insertBefore = function(child, refNode) { if (!child) { return child; } if (!refNode) { return this.appendChild(child); } if (child.parentNode && child.parentNode.removeChild) { child.parentNode.removeChild(child); } child.parentNode = this; var next = []; var inserted = false; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] === refNode && !inserted) { next.push(child); inserted = true; } next.push(this.childNodes[i]); } if (!inserted) { next.push(child); } this.childNodes = next; var els = []; for (var j = 0; j < next.length; j = j + 1) { if (next[j].nodeType !== 3) { els.push(next[j]); } } this.children = els; this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; __simple_sync_kids(this); return child; }; " +
+                "el.removeChild = function(child) { var next = []; var els = []; for (var i = 0; i < this.childNodes.length; i = i + 1) { if (this.childNodes[i] !== child) { next.push(this.childNodes[i]); if (this.childNodes[i].nodeType !== 3) { els.push(this.childNodes[i]); } } } this.childNodes = next; this.children = els; if (child) { child.parentNode = null; } this.innerHTML = __simple_serialize_children(this); var t = __simple_collect_text(this); this.textContent = t; this.innerText = t; this.__simple_children_dirty = true; __simple_sync_kids(this); return child; }; " +
                 "el.querySelector = function(sel) { var out = []; __simple_walk_subtree(this, String(sel), true, out); return out.length > 0 ? out[0] : null; }; " +
                 "el.querySelectorAll = function(sel) { var out = []; __simple_walk_subtree(this, String(sel), false, out); return out; }; " +
                 "el.focus = function() { if (document.activeElement && document.activeElement !== this && document.activeElement.removeAttribute) { document.activeElement.removeAttribute('data-focused'); } var prevFocused = document.querySelector('[data-focused=\"true\"]'); if (prevFocused && prevFocused !== this && prevFocused.removeAttribute) { prevFocused.removeAttribute('data-focused'); } document.activeElement = this; this.setAttribute('data-focused', 'true'); }; " +
                 "el.blur = function() { if (document.activeElement === this) { document.activeElement = document.body || null; } this.removeAttribute('data-focused'); }; " +
-                "el.click = function() { if (this.tagName === 'INPUT' && this.getAttribute('type') === 'checkbox') { this.checked = !this.checked; } if (typeof this.dispatchEvent === 'function') { this.dispatchEvent({ type: 'click', target: this, currentTarget: this, bubbles: true, cancelable: true, preventDefault: function(){}, stopPropagation: function(){} }); } }; " +
                 "el.getBoundingClientRect = function() { return this.__simple_rect || { left: 0, top: 0, width: 200, height: 32, right: 200, bottom: 32 }; }; return el; } " +
-                "function __simple_link_tree() { var all = document.__simple_elements; var byId = {}; var byAuthorId = {}; for (var i = 0; i < all.length; i = i + 1) { var el = all[i]; __simple_dom_install(el); el.children = []; el.childNodes = el.children; el.parentNode = null; byId[String(el.__simple_id)] = el; if (el.id) { byAuthorId[String(el.id)] = el; } } document.__simple_by_id = byAuthorId; for (var j = 0; j < all.length; j = j + 1) { var c = all[j]; var p = byId[String(c.__simple_parent_id)]; if (p) { c.parentNode = p; p.children.push(c); } } } " +
+                "function __simple_link_tree() { var all = document.__simple_elements; var byId = {}; var byAuthorId = {}; for (var i = 0; i < all.length; i = i + 1) { var el = all[i]; __simple_dom_install(el); el.children = []; el.childNodes = el.children; el.parentNode = null; byId[String(el.__simple_id)] = el; if (el.id) { byAuthorId[String(el.id)] = el; } } document.__simple_by_id = byAuthorId; for (var j = 0; j < all.length; j = j + 1) { var c = all[j]; var p = byId[String(c.__simple_parent_id)]; if (p) { c.parentNode = p; p.children.push(c); } } for (var m = 0; m < all.length; m = m + 1) { __simple_sync_kids(all[m]); if (all[m].tagName === 'HTML') { document.documentElement = all[m]; } } if (!document.documentElement) { document.documentElement = document.body || null; } } " +
                 "window.__simple_bind_dt = function(dt) { if (!dt) { return; } if (!dt.__map) { dt.__map = {}; } dt.setData = function(k, v) { this.__map[String(k)] = String(v); }; dt.getData = function(k) { var v = this.__map[String(k)]; return v === undefined || v === null ? '' : String(v); }; dt.clearData = function(k) { if (k === undefined) { this.__map = {}; } else { this.__map[String(k)] = undefined; } }; }; " +
-                "if (window.scrollX === undefined) { window.scrollX = 0; } if (window.scrollY === undefined) { window.scrollY = 0; } if (!window.scrollTo) { window.scrollTo = function(x, y) { window.scrollX = Math.max(0, Number(x || 0)); window.scrollY = Math.max(0, Number(y || 0)); }; } " +
+                "if (window.scrollX === undefined) { window.scrollX = 0; } if (window.scrollY === undefined) { window.scrollY = 0; } if (!window.scrollTo) { window.scrollTo = function(x, y) { if (x && typeof x === 'object') { y = x.top === undefined ? window.scrollY : x.top; x = x.left === undefined ? window.scrollX : x.left; } window.scrollX = Math.max(0, Number(x || 0)); window.scrollY = Math.max(0, Number(y || 0)); }; } " +
                 "document.activeElement = document.body || null; __simple_link_tree();"
             ):
                 return false
@@ -3935,16 +4042,6 @@ impl BrowserSession:
                     if event_state.drain_dom_callable_listener_ops():
                         self.runtime_state = Some(event_state)
                         progress = true
-                    var event_runtime = event_state.runtime
-                    var event_interpreter = event_runtime.interpreter
-                    if event_interpreter.host_event_sync_dispatch_blocked:
-                        event_interpreter.host_event_sync_dispatch_blocked = false
-                        event_runtime.interpreter = event_interpreter
-                        event_state.runtime = event_runtime
-                        self.runtime_state = Some(event_state)
-                        self._append_warning(
-                            "synchronous script dispatchEvent is unsupported"
-                        )
                 if self._drain_runtime_async_requests():
                     progress = true
                 if val Some(loop_state) = self.runtime_state:
