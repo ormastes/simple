@@ -13,6 +13,8 @@ use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use app.cli.native_build_parse_closure_scratch.{NativeBuildParseClosureSessionV1,
     native_build_parse_closure_session_open_v1,
     native_build_parse_closure_stage_end_v1, native_build_parse_closure_session_end_v1}
+use compiler.driver.driver_log_helpers.{native_build_coordinator_span_start_v1,
+    native_build_coordinator_span_end_v1}
 use compiler.driver.driver_source_loading.{driver_entry_scan_cache_release}
 use compiler.driver.driver_admitted_epoch.{driver_admitted_epoch_active_v1}
 use app.io._CliCompile.native_build_closure.{_native_build_entry_closure_chunked_v1,
@@ -81,6 +83,7 @@ fn native_build_parse_closure_finish_session_v1(session: NativeBuildParseClosure
 fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
         entry_identity: text, policy_digest: text, producer: text,
         frontend_cache_dir: text, library_mode: text) -> NativeBuildParseClosurePublicationV1:
+    val authority_start_ms = native_build_coordinator_span_start_v1()
     val authority = compiler_source_authority_open_published_v1(source_root)
     if not authority.valid:
         return NativeBuildParseClosurePublicationV1("", "", 0,
@@ -88,6 +91,8 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
     if not native_build_parse_closure_checkpoint_v1(authority):
         return NativeBuildParseClosurePublicationV1("", "", 0,
             "parse-shard closure authority scratch retirement failed")
+    native_build_coordinator_span_end_v1("closure_authority", authority_start_ms)
+    val walk_start_ms = native_build_coordinator_span_start_v1()
     # These caller-owned values are used after every walk chunk. Allocate them
     # between scopes so the first chunk cannot retire them with walk scratch.
     val canonical = native_build_closure_roots_v1(source_root,
@@ -116,10 +121,14 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
             not transient_scope_begin():
         return NativeBuildParseClosurePublicationV1("", "", 0,
             "parse-shard closure walk scratch retirement failed")
+    native_build_coordinator_span_end_v1("closure_walk", walk_start_ms)
+    val producer_identity_start_ms = native_build_coordinator_span_start_v1()
     val producer_digest = file_hash_sha256(producer)
+    native_build_coordinator_span_end_v1("closure_producer_identity", producer_identity_start_ms)
     if producer_digest.is_none():
         return NativeBuildParseClosurePublicationV1("", "", 0,
             "parse-shard closure producer could not be hashed: " + producer)
+    val selection_start_ms = native_build_coordinator_span_start_v1()
     val binding = NativeEntryClosureBindingV1(authority.snapshot.revision_id,
         authority.snapshot.commit_id, authority.snapshot.tree_id,
         authority.snapshot.inventory_digest, entry_identity, walk.roots,
@@ -134,6 +143,7 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
             not transient_scope_begin():
         return NativeBuildParseClosurePublicationV1("", "", 0,
             "parse-shard closure selection scratch retirement failed")
+    native_build_coordinator_span_end_v1("closure_selection", selection_start_ms)
     # pid + start time: file_create_exclusive below must not collide with a
     # dead coordinator's leftover request under a reused pid.
     val request_root = frontend_cache_dir + "/closure-request-" + getpid().to_text() +
@@ -148,6 +158,7 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
     # Keep the independent final byte/generation/manifest authentication. Its
     # inventory no longer overlaps the earlier authority, walker or selection
     # scratch. No cached proof replaces a fresh physical admission.
+    val readmission_start_ms = native_build_coordinator_span_start_v1()
     val admitted = native_entry_closure_admit_v1(source_root, authority.snapshot,
         authority.source_inventory_digest, authority.inventory_generation,
         selection.binding, selection.records)
@@ -156,6 +167,8 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
             val _cleaned = dir_remove_all(request_root)
         return NativeBuildParseClosurePublicationV1("", "", 0,
             "parse-shard closure publication rejected: " + admitted.unwrap_err())
+    native_build_coordinator_span_end_v1("closure_readmission", readmission_start_ms)
+    val record_publish_start_ms = native_build_coordinator_span_start_v1()
     val published = native_entry_closure_publish_records_v1(selection_path, admitted.unwrap())
     if published.is_err():
         if not pre_existing_root and not keep_request:
@@ -172,6 +185,7 @@ fn native_build_parse_closure_write_v1(source_root: text, roots: [text],
             val _cleaned = dir_remove_all(request_root)
         return NativeBuildParseClosurePublicationV1("", "", 0,
             "parse-shard closure request publication failed: " + request_digest.unwrap_err())
+    native_build_coordinator_span_end_v1("closure_record_publish", record_publish_start_ms)
     NativeBuildParseClosurePublicationV1(request_path, request_digest.unwrap(), walk.paths.len(), "")
 
 # Publish-once decision for an inherited closure request (true-per-file PR1).
