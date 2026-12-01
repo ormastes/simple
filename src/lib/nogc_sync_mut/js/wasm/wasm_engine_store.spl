@@ -62,21 +62,44 @@ class WasmJsCall:
     static fn unhandled() -> WasmJsCall:
         WasmJsCall(handled: false, status: 0, trap: "", results: [], result_types: [])
 
-# Decode + instantiate for the JS bridge. Returns the instance; a non-empty
-# `inst.trap` (or module.error) means the engine declines this module.
-pub fn wasm_engine_prepare(payload_hex: text) -> WasmInstance:
+# Decode `payload_hex` into an unlinked instance. Function and global imports
+# are resolved by the embedder (wasm_engine_link); table/memory imports are
+# not bridged yet and reject the module.
+pub fn wasm_engine_decode(payload_hex: text) -> WasmInstance:
     val m = wasm_decode_module(wasm_hex_to_bytes(payload_hex))
     var inst = wasm_instance_new(m)
     if m.error != "":
         inst.trap = "decode: " + m.error
         return inst
-    if m.func_import_count > 1 or m.global_import_count > 0 or m.table_import_count > 0 or m.memory_import_count > 0:
-        inst.trap = "imports beyond a single function are bridged by the JS API lane"
+    if m.table_import_count > 0 or m.memory_import_count > 0:
+        inst.trap = "table/memory imports are not bridged yet"
+    inst
+
+# Bind imported global values (JS numbers, in import order) and run the
+# module initialisers.
+pub fn wasm_engine_link(inst: WasmInstance, global_values: [f64]) -> WasmInstance:
+    if inst.trap != "":
         return inst
+    var gi = 0
+    while gi < inst.module.global_import_count and gi < global_values.len():
+        inst.globals[gi] = wasm_js_number_to_slot(inst.module.globals[gi].value_type, global_values[gi])
+        gi = gi + 1
     val init = wasm_instance_initialize(inst)
     if init != "":
         inst.trap = "init: " + init
     inst
+
+# Index into `m.imports` of the n-th import of `kind`, or -1.
+pub fn wasm_import_of_kind(m: WasmModule, kind: i64, n: i64) -> i64:
+    var seen = 0
+    var i = 0
+    while i < m.imports.len():
+        if m.imports[i].kind == kind:
+            if seen == n:
+                return i
+            seen = seen + 1
+        i = i + 1
+    -1
 
 # JS number -> slot value for a wasm value type (ToInt32 / ToNumber semantics
 # for i32/f32/f64; i64 takes the integral double until the BigInt boundary lands).
@@ -111,4 +134,4 @@ pub fn wasm_slot_to_js_number(value_type: i64, v: i64) -> f64:
 pub fn wasm_trap_slug(trap: text) -> text:
     trap.replace(" ", "-")
 
-export WasmEngineStore, WasmJsCall, wasm_engine_prepare, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug
+export WasmEngineStore, WasmJsCall, wasm_engine_decode, wasm_engine_link, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug

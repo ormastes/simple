@@ -1,0 +1,44 @@
+# WebAssembly JS API through the browser session, differential against node 22 (V8):
+# each script ran verbatim in node; the expected text is V8's output.
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+fn _display_js(value: JsValue) -> text:
+    match value:
+        JsValue.Undefined: "undefined"
+        JsValue.Null: "null"
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                s = s.slice(0, s.len() - 2)
+            s
+        JsValue.String(s): s
+        _: "[object]"
+
+fn _eval(script: text) -> text:
+    var session = BrowserSession.new()
+    session.open_html("https://example.com/wasm.html", "<html><body>wasm</body></html>")
+    match session.eval_script(script):
+        Ok(value): _display_js(value)
+        Err(err): "js error: {err}"
+
+describe "WebAssembly JS API (engine-backed)":
+    it "multi matches V8":
+        expect(_eval("var logged = 0; var m = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,16,3,96,2,127,127,1,127,96,1,127,0,96,1,127,1,127,2,33,3,3,101,110,118,3,97,100,100,0,0,3,101,110,118,3,108,111,103,0,1,3,101,110,118,4,98,97,115,101,3,127,0,3,2,1,2,7,7,1,3,114,117,110,0,2,10,20,1,18,1,1,127,32,0,35,0,16,0,33,1,32,1,16,1,32,1,11])); var i = new WebAssembly.Instance(m, { env: { add: function(a, b) { return a + b; }, log: function(v) { logged = v; }, base: 5 } }); var r = i.exports.run(10); r + ':' + logged")).to_equal("15:15")
+
+    it "fib matches V8":
+        expect(_eval("var i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,7,1,3,102,105,98,0,0,10,30,1,28,0,32,0,65,2,72,4,127,32,0,5,32,0,65,1,107,16,0,32,0,65,2,107,16,0,106,11,11]))); '' + i.exports.fib(20)")).to_equal("6765")
+
+    it "f64 matches V8":
+        expect(_eval("var i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,12,2,96,2,124,124,1,124,96,1,125,1,125,3,3,2,0,1,7,13,2,3,97,100,100,0,0,3,102,51,50,0,1,10,14,2,7,0,32,0,32,1,160,11,4,0,32,0,11]))); i.exports.add(0.1, 0.2) + ':' + i.exports.f32(0.1)")).to_equal("0.30000000000000004:0.10000000149011612")
+
+    it "reenter matches V8":
+        expect(_eval("var i; i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,2,10,1,3,101,110,118,2,99,98,0,0,3,3,2,0,0,7,17,2,5,111,117,116,101,114,0,1,5,105,110,110,101,114,0,2,10,20,2,9,0,32,0,16,0,65,2,108,11,8,0,32,0,65,228,0,106,11])), { env: { cb: function(x) { return i.exports.inner(x); } } }); '' + i.exports.outer(5)")).to_equal("210")
+
+    it "mem matches V8":
+        expect(_eval("var i = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,6,1,96,2,127,127,0,3,2,1,0,5,3,1,0,1,7,17,2,6,109,101,109,111,114,121,2,0,4,102,105,108,108,0,0,10,13,1,11,0,65,0,32,0,32,1,252,11,0,11]))); i.exports.fill(9, 4); var b = new Uint8Array(i.exports.memory.buffer); b[0] + ',' + b[3] + ',' + b[4]")).to_equal("9,9,0")
+

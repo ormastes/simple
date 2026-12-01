@@ -121,6 +121,18 @@ Honest bottom line: the 2x-of-Chrome target is reachable only with step 4
 (native code). Steps 2-3 are expected to bring the interpreter to ~4-6 ns/op,
 still ~50-200x behind optimised V8 on tight loops and ~5-30x behind Liftoff.
 
+## Feature coverage (JS API PR 2)
+
+| area | state | spec |
+|---|---|---|
+| MVP i32/i64/f32/f64, control, calls, call_indirect, memory, tables | done (engine) | `wasm_engine_core_spec` 12/12 |
+| multi-value, sign-ext, sat trunc, bulk memory, reference types, mutable globals | done (engine) | core spec |
+| several function imports + imported globals (number or `WebAssembly.Global`) | done (PR 2) | `wasm_js_api_spec` 5/5 |
+| traps as `WebAssembly.RuntimeError`, CompileError/LinkError classes, `validate` of invalid bytes, `Module.customSections` | open (old contract returns `"wasm-trap:<slug>"` strings, 107-test host spec depends on it) | `wasm_js_api_pending_spec` (in-development) |
+| BigInt i64 boundary | blocked, todo 718 | pending spec |
+| SIMD128, tail calls, exceptions | not implemented (decoder rejects `0xFD`) | pending spec |
+| table/memory imports, per-Instance state | open | — |
+
 ## Traps
 
 - **Whole-program JIT demotion.** If ANY function fails Cranelift compile (e.g.

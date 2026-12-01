@@ -47,5 +47,17 @@ to the `WebAssembly.*` JS API. Use when work touches
   (`inst.memory = mem`) or specs and benches disagree.
 - JS `Number` i64 args/results are lossy until `JsValue` grows a BigInt variant.
 - Engine state is keyed by the JS *module* object (legacy contract: tests read
-  `runtimeMemoryPages` / `runtimeGlobalValue{n}` on the module); per-Instance
-  state arrives with the JS-API PR.
+  `runtimeMemoryPages` / `runtimeGlobalValue{n}` on the module); the imports
+  object is stored there too (`__simple_wasm_imports`), so a second Instance of
+  the same Module shares state. Per-Instance state is still open.
+- Imports: `wasm_engine_decode` -> bind imported globals (JS number or a
+  `WebAssembly.Global`'s `value`) -> `wasm_engine_link`. Function imports are
+  resolved per call by module/field (`wasm_import_of_kind`). Modules with >1
+  import are link-checked by the engine decoder; table/memory imports still fail.
+- `BrowserSession` specs under `simple test` need
+  `use std.gc_async_mut.web.browser_session_loading.*` and
+  `..._runtime.*`, or every eval dies with
+  `method '_prune_admitted_image_sources_to_resources' not found`.
+- JS-API coverage: `wasm_js_api_spec.spl` (green, V8-oracled) and
+  `wasm_js_api_pending_spec.spl` (`@tag:in-development`: trap-as-RuntimeError,
+  BigInt, SIMD, tail calls, customSections, error classes, validate).
