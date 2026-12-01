@@ -108,6 +108,10 @@ Basis: this doc and the 2D size sweep; no code read, nothing re-measured.
 4. **Cut small-page per-frame overhead** (keep, driven by 3).
 5. **Add: on-device present path that skips readback** — readback is the whole
    frame cost from 1080p up.
+   (Design + verdict 2026-12-01, `ondevice_present_path_2026-12-01.md`: the
+   swapchain present and the device layer composite exist and are proven at
+   0 px, 1080p 16 ms -> 0.5 ms, 4K 230-590 ms -> 1.2 ms; the GUI content
+   window -> compositor hop is not wired in 1.0.0.)
 6. **CUDA 2D: cut tuning** — 2.6–17x slower at every size; one launch/sync
    split, then keep as a correctness lane; `cuda_vulkan` is the perf lane.
 7. **Software GUI leak remainder: move out** — it is seed JIT S2, a compiler bug.
