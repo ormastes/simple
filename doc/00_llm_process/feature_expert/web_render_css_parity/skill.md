@@ -6890,28 +6890,34 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 
 - **The override reaches descendants through plain inlines.** `unicode-bidi`
   stays non-inherited; a `#text` run walks up its inline ancestors
-  (`unicode-bidi: normal`, same direction, `display: inline`) to the nearest
-  `bidi-override` / `isolate-override` and paints with it (`core.spl`, the
-  `#text` fast path). A direction change, any other `unicode-bidi` value,
-  an HTML-UA isolate (`<bdi>`, any element with a `dir` attribute -- the
-  engine does not compute `isolate` for them, so both walks test the tag and
-  attribute directly), or
-  a non-inline box ends the walk, so `<span dir=rtl>ab<b>cd</b>ef</span>`
-  stays `abcdef` (negative case AC-9).
+  (`unicode-bidi: normal`, `display: inline`) to the nearest
+  `bidi-override` / `isolate-override` and paints with it AND with that
+  box's direction (`core.spl`, the `#text` fast path). A CSS `direction`
+  change alone does not stop it: Chrome reverses `mi` in
+  `<bdo dir=rtl>ab<span style="direction:ltr">mi</span>ef</bdo>` (AC-12).
+  Any other `unicode-bidi` value, an HTML-UA isolate (`<bdi>`, any element
+  with a `dir` attribute -- the engine does not compute `isolate` for them,
+  so both walks test the tag and attribute directly), or a non-inline box
+  ends the walk, so `<span dir=rtl>ab<b>cd</b>ef</span>` stays `abcdef`
+  (negative case AC-9).
 - **Pieces are reordered, not just runs.** `bidi_override_inline_reorder`
   (`layout_engine.spl`) runs right after an rtl override inline box's own
   layout, inside the inline loop. It is NOT a post-pass beside
   `button_content_centre_pass`: the subtree-relayout path re-runs those
   post-passes on retained boxes and a mirror is not idempotent. Pieces are
-  `#text` runs or whole isolating subtrees (own `unicode-bidi`, other
-  direction, `dir` attribute, `<bdi>`, non-inline / replaced box); plain
-  inline boxes between them
-  (`<b>`) are mirrored as boxes and walked into.
-  - Mirror in exact milli-px: a run's logical left is `bx * 1000 +
-    pen_origin_milli`; each piece spans to the next piece's left; the last is
-    `bw * 1000 + inline_item_width_err_milli`. Mirroring whole-px `bw` put
-    `dc` 2 px left of Chrome (`bw` is a ceil, pieces overlap by 1 px).
+  `#text` runs or whole isolating subtrees (own `unicode-bidi`, `dir`
+  attribute, `<bdi>`, non-inline / replaced box); plain inline boxes between
+  them (`<b>`) are mirrored as boxes and walked into.
+  - Mirror every piece with its OWN exact extent about the common one: a run
+    from `bx * 1000 + pen_origin_milli` over `bw * 1000 +
+    inline_item_width_err_milli` (whole-px `bw` is a ceil -- it put `dc`
+    2 px off), an isolating subtree and each plain box over its margin box.
     Each run keeps its sub-pixel remainder in `pen_origin_milli`.
+  - Trap (review of #13193): taking a piece's width as "the gap to the next
+    piece" charges an inline box's padding/border/margin to the piece before
+    it, so after mirroring `<b style="padding:0 10px">` had its `dc` 0 px
+    from one edge and 20 px from the other, and box and text disagreed.
+    AC-11 pins padding, a 2 px `<code>` border and margin against Chrome.
   - Line check: `by` of the runs differs by 1 px before baseline alignment
     (bold `<b>`), so "same line" is "within half a line height".
   - Chrome: `<bdo dir=rtl>ab<X>mi</X>ef</bdo>` paints `femiba` for X =
@@ -6942,5 +6948,5 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   use a table background to read the box width.
 - Catalog: no page has a nested inline in `<bdo>`, a combining mark, or a
   shrink-to-fit collapsed table, so the catalog ratchet rows are unchanged.
-- Specs: `bdo_bidi_override_chrome159_spec.spl` AC-4..AC-10,
+- Specs: `bdo_bidi_override_chrome159_spec.spl` AC-4..AC-12,
   `table_caption_collapse_center_chrome159_spec.spl` AC-3..AC-4.

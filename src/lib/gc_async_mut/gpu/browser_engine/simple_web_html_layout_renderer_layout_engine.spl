@@ -1138,21 +1138,18 @@ fn button_content_centre_pass(nodes: [HNode], styles: [Style], child_index: Html
 # Visual order of the pieces inside an rtl `bidi-override` / `isolate-override`
 # inline box (`<bdo dir=rtl>`), applied right after the box's own inline
 # layout. Its #text runs already paint reversed (`bidi_visual_text_for_style`);
-# this puts the PIECES in reverse order too, mirroring every piece's box
-# about the box's content extent: Chrome 159 paints
-# `<bdo dir=rtl>ab<b>cd</b>ef</bdo>` as `fedcba`. A piece is a #text run, or a
-# whole subtree that isolates its content -- an element with its own
-# `unicode-bidi`, another direction, a `dir` attribute or `<bdi>` (the HTML UA
-# sheet isolates both: `<span dir=rtl>`, `<bdo dir=ltr>`), or a
-# non-inline / replaced box -- which moves as a unit and keeps its inner order.
-# Plain inline elements between them (`<b>`) are mirrored as boxes and their
-# content is visited. Pieces are mirrored at exact milli-px (a run starts at
-# `bx * 1000 + pen_origin_milli`) and a moved run keeps its sub-pixel part
-# in `pen_origin_milli`; whole-px `bw` is a ceil and put pieces 2 px off.
-# Limit, stated: only a box
-# whose content sits on ONE line is reordered (a wrapped run or pieces on
-# several lines keep logical order), and an override on a BLOCK box with
-# several inline children is not reordered.
+# this puts the PIECES in reverse order too, mirroring each piece about the
+# common extent: Chrome 159 paints `<bdo dir=rtl>ab<b>cd</b>ef</bdo>` as
+# `fedcba`. A piece is a #text run, or a whole subtree that isolates its
+# content -- an element with its own `unicode-bidi`, a `dir` attribute or
+# `<bdi>` (the HTML UA sheet isolates both: `<span dir=rtl>`, `<bdo dir=ltr>`),
+# or a non-inline / replaced box -- which moves as a unit and keeps its inner
+# order. Plain inline elements between them (`<b>`, also one that only sets
+# CSS `direction`, which Chrome still reverses) are mirrored as boxes and
+# their content is visited. Limit, stated: only a box whose content sits on
+# ONE line is reordered (a wrapped run or runs on several lines keep logical
+# order; an atomic piece on another line is not detected), and an override on
+# a BLOCK box with several inline children is not reordered.
 # @allow(primitive_api): internal sibling-module layout pass over flat i32 box coordinate arrays
 pub fn bidi_override_inline_reorder(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, root: i32, bx: [i32], by: [i32], bw: [i32], wrap_starts: [[i32]]) -> PositionOffsetResult:
     val rst = styles[root]
@@ -1182,7 +1179,7 @@ pub fn bidi_override_inline_reorder(nodes: [HNode], styles: [Style], child_index
                 elif (by[n] - line_y) * 2 >= style_line_h(rst) or (line_y - by[n]) * 2 >= style_line_h(rst):
                     return PositionOffsetResult(bx: bx, by: by)
                 units.push(n)
-        elif nst.display == "inline" and nst.unicode_bidi == "normal" and nst.direction_rtl and nodes[n].tag != "bdi" and not attr_present(nodes[n].attrs_raw, "dir") and not grid_item_is_replaced(nodes[n]) and not form_control_tag(nodes[n].tag):
+        elif nst.display == "inline" and nst.unicode_bidi == "normal" and nodes[n].tag != "bdi" and not attr_present(nodes[n].attrs_raw, "dir") and not grid_item_is_replaced(nodes[n]) and not form_control_tag(nodes[n].tag):
             boxes.push(n)
             var kc = child_index.first_child[n]
             while kc >= 0:  # cpu-lane-loop-ok: pushes ONE plain inline box's children; bound is its child count
@@ -1192,40 +1189,50 @@ pub fn bidi_override_inline_reorder(nodes: [HNode], styles: [Style], child_index
             units.push(n)
     if units.len() < 2:
         return PositionOffsetResult(bx: bx, by: by)
-    # Exact (milli-px) logical left of each piece: a run's pen starts
-    # `pen_origin_milli` past its whole-px box. Sort the pieces by it.
+    # Every piece is mirrored with its OWN exact extent in milli-px, about
+    # the extent of all of them: a run from `bx * 1000 + pen_origin_milli`
+    # over `bw * 1000 + inline_item_width_err_milli` (its whole-px `bw` is a
+    # ceil), an isolating subtree over its margin box. The plain boxes
+    # between them are mirrored about the same extent over their margin
+    # boxes, so a padded `<b>` keeps its text inside its padding (Chrome 159:
+    # `<bdo dir=rtl>ab<b style="padding:0 10px">cd</b>ef</bdo>` paints `dc`
+    # 10 px inside the box on both sides).
     val pen_n = g_text_pen_origin_milli.len().to_i32()
     var lefts: [i64] = []
+    var widths: [i64] = []
     for u in units:
-        val pen: i64 = if nodes[u].tag == "#text" and u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
-        lefts.push((bx[u] as i64) * 1000 + pen)
-    var a = 1
-    while a < units.len():  # cpu-lane-loop-ok: insertion-sorts ONE override box's pieces; bound is its piece count
-        var j = a
-        while j > 0 and lefts[j - 1] > lefts[j]:
-            val tu = units[j]
-            units[j] = units[j - 1]
-            units[j - 1] = tu
-            val tl = lefts[j]
-            lefts[j] = lefts[j - 1]
-            lefts[j - 1] = tl
-            j = j - 1
-        a = a + 1
-    # Each piece spans to the next one's left; the last one is its exact
-    # LayoutUnit width when known, its box width otherwise.
-    val last = units.len() - 1
-    val last_u = units[last]
-    val last_err = inline_item_width_err_milli(nodes, styles, child_index, last_u, bw, wrap_starts)
-    val last_w: i64 = (bw[last_u] as i64) * 1000 + (if last_err != INLINE_PEN_ERR_UNKNOWN: last_err else: 0)
-    val lo = lefts[0]
-    val hi = lefts[last] + last_w
+        if nodes[u].tag == "#text":
+            val pen: i64 = if u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
+            val err = inline_item_width_err_milli(nodes, styles, child_index, u, bw, wrap_starts)
+            lefts.push((bx[u] as i64) * 1000 + pen)
+            widths.push((bw[u] as i64) * 1000 + (if err != INLINE_PEN_ERR_UNKNOWN: err else: 0))
+        else:
+            val ust = styles[u]
+            lefts.push(((bx[u] - ust.margin_l) as i64) * 1000)
+            widths.push(((bw[u] + ust.margin_l + ust.margin_r) as i64) * 1000)
+    var lo = lefts[0]
+    var hi = lefts[0] + widths[0]
+    var q = 0
+    while q < units.len():  # cpu-lane-loop-ok: bounds ONE override box's pieces; bound is its piece count
+        if lefts[q] < lo:
+            lo = lefts[q]
+        if lefts[q] + widths[q] > hi:
+            hi = lefts[q] + widths[q]
+        q = q + 1
+    for b in boxes:
+        val bst = styles[b]
+        val b_lo = ((bx[b] - bst.margin_l) as i64) * 1000
+        val b_hi = ((bx[b] + bw[b] + bst.margin_r) as i64) * 1000
+        if b_lo < lo:
+            lo = b_lo
+        if b_hi > hi:
+            hi = b_hi
     var out_bx = bx
     var out_by = by
-    var q = 0
-    while q <= last:  # cpu-lane-loop-ok: moves ONE override box's pieces; bound is its piece count
+    q = 0
+    while q < units.len():  # cpu-lane-loop-ok: moves ONE override box's pieces; bound is its piece count
         val u = units[q]
-        val w_milli = if q < last: lefts[q + 1] - lefts[q] else: last_w
-        val dx_milli = lo + hi - lefts[q] - w_milli - lefts[q]
+        val dx_milli = lo + hi - widths[q] - 2 * lefts[q]
         val dx_px = (if dx_milli >= 0: (dx_milli + 500) / 1000 else: -((500 - dx_milli) / 1000)) as i32
         val moved = offset_layout_subtree(child_index, u, dx_px, 0, out_bx, out_by)
         out_bx = moved.bx
@@ -1234,11 +1241,12 @@ pub fn bidi_override_inline_reorder(nodes: [HNode], styles: [Style], child_index
             val pen: i64 = if u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
             text_pen_origin_record(nodes.len() as i32, u, (pen + dx_milli - (dx_px as i64) * 1000) as i32)
         q = q + 1
-    val lo_px = ((lo + 500) / 1000) as i32
-    val hi_px = ((hi + 500) / 1000) as i32
     for b in boxes:
-        out_bx[b] = lo_px + hi_px - bx[b] - bw[b]
+        val bst = styles[b]
+        val new_left_milli = lo + hi - ((bx[b] + bw[b] + bst.margin_r) as i64) * 1000
+        out_bx[b] = (if new_left_milli >= 0: (new_left_milli + 500) / 1000 else: -((500 - new_left_milli) / 1000)) as i32 + bst.margin_l
     PositionOffsetResult(bx: out_bx, by: out_by)
+
 
 # @allow(primitive_api): internal sibling-module layout pass over flat i32 box coordinate arrays
 pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, x: i32, y: i32, w: i32, viewport_w: i32, viewport_h: i32, bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_starts: [[i32]], wrap_ends: [[i32]], intrinsic_widths: [i32]) -> LayoutResult:
