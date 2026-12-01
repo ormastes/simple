@@ -65,3 +65,30 @@ controls. Add nonrecursive if/elif and canonical fib20 with output `6765`.
 Compilation alone is insufficient; retain executable identity, output and
 actual executor evidence. No build, test or runtime rerun accompanies this
 note, and the earlier native-build budget remains exhausted.
+
+## Follow-up source inventory, 2026-12-02
+
+Read-only inspection of remote-tracking release `3d65bbd567d` found commit
+`8810d0de866` (typed HirType/text index accessors in
+`switch_operators_calls.spl`). It repairs selected metadata reads but does not
+replace the array decoder registrations described above. Its presence is not
+proof that a rebuilt RC73-equivalent compiler executes the failing path.
+The exact RC73 producer source/object/MIR decision remains unidentified.
+
+Prepared native falsification input:
+`test/fixtures/compiler/enum_array_payload/enum_array_payload_record_loop.spl`.
+It uses a two-field enum carrying `[PayloadRow]`, indexes its bound array in a
+while loop and reads record fields. Direct-array and raw native tuple field
+controls distinguish collection handling from tuple layout. Empty-array and
+payloadless-variant cases retain observable expected results. Expected stdout
+is `enum_array_payload=171`; five value assertions precede it.
+
+This is an unexecuted compiler input, not a passing spec or MIR/IR assertion.
+After a separately authorized build budget and admitted producer are available,
+compile the fixture through the real native-build entry with isolated output,
+execute that output and retain all five assertions plus stdout. Inspect emitted
+MIR/IR or disassembly for runtime-array access in `enum_rows` and direct tuple
+field access in `tuple_rows`. Retain a separate raw-pointer layout control;
+the tuple case alone does not qualify pointers. Repeat the original fib20 only
+on that new identified artifact. No build or runtime rerun was performed in
+this follow-up, and no compiler source change is proposed.

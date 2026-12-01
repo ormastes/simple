@@ -215,7 +215,8 @@ fn native_group_batch_rollback(loader: LazyModuleLoader,
         moduleloader_unload(loader, staged[index])
 
 fn native_group_batch_apply_relocations(loader: LazyModuleLoader,
-        image: NativeGroupBatchImageV1) -> Result<(), text>:
+        image: NativeGroupBatchImageV1,
+        addresses: Dict<text, i64>) -> Result<(), text>:
     val module = loader.modules[image.path]
     var resolved: [ResolvedSymbol] = []
     var code_symbols: [SmfSymbol] = []
@@ -244,7 +245,7 @@ fn native_group_batch_apply_relocations(loader: LazyModuleLoader,
             return Err("native group Code RW transition failed: {symbol.name}")
         val applied = apply_smf_relocations(loaded.address,
             loaded.size, bucket, resolved,
-            loader.global_symbol_addresses)
+            addresses)
         if applied.is_err():
             return Err("native group Code relocation failed: {applied.unwrap_err()}")
         val got = applied.unwrap()
@@ -275,7 +276,7 @@ fn native_group_batch_apply_relocations(loader: LazyModuleLoader,
         if bucket.len() > 0:
             val applied = apply_smf_relocations(section.address,
                 section.size, bucket, resolved,
-                loader.global_symbol_addresses)
+                addresses)
             if applied.is_err():
                 return Err("native group data relocation failed: {applied.unwrap_err()}")
             val got = applied.unwrap()
@@ -348,8 +349,22 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
                     loader.global_symbol_addresses.has(symbol.name) and
                     loader.global_symbol_addresses[symbol.name] == 0:
                 return Err("native group batch import has no address {symbol.name}")
+            if symbol.section_index == -1 and not public_names.has(symbol.name):
+                if not loader.global_symbols.has(symbol.name):
+                    return Err("native group batch import lifetime owner is unavailable: {symbol.name}")
+                val dependency = loader.global_symbols[symbol.name]
+                if dependency[0] == "" or not loader.modules.has(dependency[0]) or
+                        dependency[1].address != loader.global_symbol_addresses[symbol.name]:
+                    return Err("native group batch import lifetime owner is inconsistent: {symbol.name}")
 
     var staged: [text] = []
+    # Relocation needs the complete SCC address closure, but public lookup must
+    # not expose unrelocated/unsealed candidates. Copy existing bindings into a
+    # private table rather than aliasing the loader-owned dictionary.
+    var addresses: Dict<text, i64> = {}
+    for name in loader.global_symbol_addresses.keys():
+        addresses[name] = loader.global_symbol_addresses[name]
+    var exports: Dict<text, (text, LoadedSymbol)> = {}
     val lifecycle = moduleloader_ensure_lifecycle(loader)
     val jit = moduleloader_ensure_jit(loader)
     for image in images:
@@ -419,11 +434,11 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
                 reader: image.reader, symbols: mapped,
                 load_time: current_time(), version: 1)
             if not local:
-                loader.global_symbols[symbol.name] = (path, loaded)
-                loader.global_symbol_addresses[symbol.name] = address
+                exports[symbol.name] = (path, loaded)
+                addresses[symbol.name] = address
 
     for image in images:
-        val result = native_group_batch_apply_relocations(loader, image)
+        val result = native_group_batch_apply_relocations(loader, image, addresses)
         if result.is_err():
             val message = result.unwrap_err()
             native_group_batch_rollback(loader, staged)
@@ -445,9 +460,22 @@ pub fn moduleloader_load_native_batch_v1(loader: LazyModuleLoader,
             return Err("native group hot-swap pin failed: {image.path}: {pinned.unwrap_err()}")
         if val slot = pinned.unwrap():
             slots.push((image.path, slot))
+    # There is no executable drain protocol. Retain the exact mapped keys and
+    # data/GOT owners for every batch member before exposing any callable root.
+    # A direct cross-module relocation also retains its existing dependency.
+    for image in images:
+        jit.exec_mapper.retain_owner(image.path)
+        for symbol in image.symbols:
+            if symbol.section_index == -1 and loader.global_symbols.has(symbol.name):
+                val dependency = loader.global_symbols[symbol.name]
+                jit.exec_mapper.retain_owner(dependency[0])
     for entry in slots:
         val (path, slot) = entry
         loader.hot_swap_slots[path] = slot
+    for name in exports.keys():
+        val exported = exports[name]
+        loader.global_symbols[name] = exported
+        loader.global_symbol_addresses[name] = exported[1].address
     Ok(staged)
 
 # Ok(None) = legacy image without a unit identity record (not pinned).

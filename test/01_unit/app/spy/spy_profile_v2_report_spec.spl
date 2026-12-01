@@ -1,0 +1,46 @@
+# @cover src/app/spy/main.spl
+# @req REQ-04 REQ-09
+use std.spec.{describe, it, expect}
+use app.spy.main.{spy_profile_report_v2, spy_profile_lines_v2}
+use std.common.trace.observer_contract_v1.{TraceEventV1, TraceEventKindV1}
+use std.common.trace.observer_event_codec_v1.{trace_event_encode_v1}
+
+fn spy_profile_event(kind: TraceEventKindV1, module_id: u64, sequence: u64, ticks: u64) -> TraceEventV1:
+    TraceEventV1(kind: kind, flags: 0, generation: 1, module_instance: module_id,
+        function_id: 7, site_id: 7, context_id: 1, sequence: sequence,
+        timestamp: ticks, span_token: 0, payload0: 0, payload1: 0, payload2: 0)
+
+describe "Spy profile V2 report used by the CLI":
+    it "prints exact module identity and raw ticks with unknown clock conversion":
+        val bytes = trace_event_encode_v1(spy_profile_event(TraceEventKindV1.Entry, 1, 1, 10)) +
+            trace_event_encode_v1(spy_profile_event(TraceEventKindV1.Exit, 1, 2, 20)) +
+            trace_event_encode_v1(spy_profile_event(TraceEventKindV1.Entry, 2, 3, 30)) +
+            trace_event_encode_v1(spy_profile_event(TraceEventKindV1.Exit, 2, 4, 50))
+        val report = spy_profile_report_v2(bytes)
+        val lines = spy_profile_lines_v2(report)
+        expect(report.profile.functions.len()).to_equal(2)
+        expect(lines[1]).to_equal("clock: unknown (raw ticks; no nanosecond conversion)")
+        expect(lines[3]).to_equal("1  1  7  1  1  10  10  1  0")
+        expect(lines[4]).to_equal("2  1  7  1  1  20  20  1  0")
+        expect(lines[lines.len() - 1]).to_equal("status: complete")
+
+    it "never pairs across a rejected record even when surrounding edges decode":
+        var invalid = trace_event_encode_v1(spy_profile_event(TraceEventKindV1.Entry, 1, 1, 10))
+        invalid[0] = 255u8
+        val bytes = trace_event_encode_v1(spy_profile_event(TraceEventKindV1.Entry, 1, 1, 10)) + invalid +
+            trace_event_encode_v1(spy_profile_event(TraceEventKindV1.Exit, 1, 2, 20))
+        val report = spy_profile_report_v2(bytes)
+        expect(report.rejected_records).to_equal(1u64)
+        expect(report.profile.open_entries).to_equal(1u64)
+        expect(report.profile.unmatched_exits).to_equal(1u64)
+        expect(report.profile.functions[0].calls).to_equal(0u64)
+        val lines = spy_profile_lines_v2(report)
+        expect(lines[lines.len() - 1]).to_start_with("status: incomplete")
+
+    it "discloses trailing bytes and refuses to certify an open span":
+        val bytes = trace_event_encode_v1(spy_profile_event(TraceEventKindV1.Entry, 1, 1, 10)) + [0u8]
+        val report = spy_profile_report_v2(bytes)
+        expect(report.trailing_bytes).to_equal(1u64)
+        expect(report.profile.discontinuities).to_equal(1u64)
+        expect(report.profile.open_entries).to_equal(1u64)
+        expect(report.profile.functions[0].inclusive_ticks).to_equal(0u64)

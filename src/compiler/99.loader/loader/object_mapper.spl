@@ -44,6 +44,11 @@ class SharedExecMapper:
     mapped_owner_count: i32
     total_bytes: i64
     generation: i32
+    # Exact key -> generation retained after callable exposure. No release API
+    # exists until call/export/dependency draining is integrated. These are
+    # ownership records, not a claim that image-byte reader pins protect code.
+    retained_generations: Dict<text, i32>
+    retained_owners: Dict<text, bool>
 
 impl SharedExecMapper:
     static fn new(config: SharedExecMapperConfig) -> SharedExecMapper:
@@ -54,7 +59,9 @@ impl SharedExecMapper:
             mapped_symbol_count: 0,
             mapped_owner_count: 0,
             total_bytes: 0,
-            generation: 0
+            generation: 0,
+            retained_generations: {},
+            retained_owners: {}
         )
 
     me track_owner(owner_id: text):
@@ -120,9 +127,13 @@ impl SharedExecMapper:
         val code_size = code.len() as i64
         if code_size <= 0:
             return Err("Cannot map empty code for symbol {symbol}")
+        if self.generation >= 2147483647:
+            return Err("SMF-E-LIFETIME-CAPACITY: executable mapping generation exhausted")
 
         # Replace path is allowed for JIT re-instantiation and hot-reload flows.
         if self.records.has(symbol):
+            if self.retained_generations.has(symbol):
+                return Err("SMF-E-LIFETIME-UNQUALIFIED: retained executable mapping {symbol} cannot be replaced")
             if not allow_replace:
                 return Err("Symbol already mapped: {symbol}")
             val old = self.records[symbol]
@@ -164,6 +175,33 @@ impl SharedExecMapper:
             print "[exec-mapper] mapped {symbol} owner={owner_id} addr=0x{fn_ptr} size={code_size}"
 
         Ok(fn_ptr)
+
+    # Called by the publication owner before returning a callable address.
+    # The address check prevents retaining an unrelated or stale mapping key.
+    me retain_symbol(key: text, address: i64) -> bool:
+        if not self.records.has(key): return false
+        val record = self.records[key]
+        if record.address != address or address == 0: return false
+        if self.retained_generations.has(key):
+            return self.retained_generations[key] == record.generation
+        self.retained_generations[key] = record.generation
+        self.retained_owners[record.owner_id] = true
+        true
+
+    me retain_owner(owner_id: text):
+        # Segment/data/GOT ownership also needs retention even when executable
+        # sections do not have individual SharedExecMapper records.
+        for key in self.records.keys():
+            val record = self.records[key]
+            if record.owner_id == owner_id:
+                self.retained_generations[key] = record.generation
+        self.retained_owners[owner_id] = true
+
+    fn owner_is_retained(owner_id: text) -> bool:
+        self.retained_owners.has(owner_id)
+
+    fn has_retained_owners() -> bool:
+        self.retained_owners.len() > 0
 
     fn lookup(symbol: text) -> i64?:
         if self.records.has(symbol):
@@ -224,6 +262,9 @@ impl SharedExecMapper:
         true
 
     me unmap_symbol(symbol: text) -> bool:
+        # Unknown dynamic extent is not a drain proof. Preserve the exact code
+        # and its GOT even when an age policy, unload, or clear requests release.
+        if self.retained_generations.has(symbol): return false
         if not self.records.has(symbol):
             return false
 
@@ -326,7 +367,11 @@ impl JitMapper:
             self.config.default_owner
         else:
             owner_id
-        exec_mapper.map_symbol(effective_owner, symbol, code, self.config.allow_replace)
+        val mapped = exec_mapper.map_symbol(effective_owner, symbol, code, self.config.allow_replace)
+        if mapped.is_err(): return mapped
+        if not exec_mapper.retain_symbol(symbol, mapped.unwrap()):
+            return Err("SMF-E-LIFETIME-UNQUALIFIED: JIT mapping identity changed before exposure: {symbol}")
+        mapped
 
     me unmap_owner(exec_mapper: SharedExecMapper, owner_id: text) -> i32:
         exec_mapper.unmap_owner(owner_id)

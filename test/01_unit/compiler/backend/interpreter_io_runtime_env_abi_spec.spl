@@ -1,0 +1,58 @@
+# @req REQ-01
+use std.spec.{describe, it, expect}
+use std.io_runtime.{env_set, env_remove_process, getpid}
+use std.nogc_sync_mut.io.time_ops.{time_now_micros}
+use compiler.backend.backend_types.{Value}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+
+fn env_abi_observation(name: text, owner: text, external: bool, args: [Value]) -> text:
+    if val response = interpreter_run_abi(name, owner, external, args, []):
+        match response:
+            case Err(error): return "error: " + error.message
+            case Ok(value):
+                match value:
+                    case Value.Bool(b): return if b: "true" else: "false"
+                    case Value.Option(inner):
+                        match inner:
+                            case None: return "None"
+                            case Some(item):
+                                match item:
+                                    case Value.String(s): return "Some: " + s
+                                    case _: return "wrong option payload"
+                    case _: return "wrong result type"
+    "unhandled"
+
+fn observe_private_env_binding_v1():
+    val key = "SIMPLE_TEST_INTERPRETER_IO_ENV_ABI_V1_{getpid()}_{time_now_micros()}"
+    val args = [Value.String(key)]
+    val initial = env_abi_observation("rt_env_get", "std.nogc_sync_mut.io_runtime", true, args)
+    expect(initial).to_equal("None")
+    if initial != "None": return
+    val set_full = env_set(key, "nonempty")
+    val full = env_abi_observation("rt_env_get", "std.nogc_sync_mut.io_runtime", true, args)
+    val set_empty = env_set(key, "")
+    val empty = env_abi_observation("rt_env_get", "lib.nogc_sync_mut.io_runtime", true, args)
+    val removed = env_abi_observation("rt_env_remove", "lib.nogc_sync_mut.io_runtime", true, args)
+    val absent = env_abi_observation("rt_env_get", "lib.nogc_sync_mut.io_runtime", true, args)
+    if absent != "None": env_remove_process(key)
+    expect(set_full).to_equal(true)
+    expect(full).to_equal("Some: nonempty")
+    expect(set_empty).to_equal(true)
+    expect(empty).to_equal("Some: ")
+    expect(removed).to_equal("true")
+    expect(absent).to_equal("None")
+
+describe "canonical io_runtime environment externs in the HIR interpreter":
+    it "reads exact nullable text and removes the process binding":
+        observe_private_env_binding_v1()
+
+    it "leaves ordinary functions, foreign declarations and the legacy text builtin to their owners":
+        val args = [Value.String("SIMPLE_TEST_INTERPRETER_IO_ENV_ABI_V1")]
+        expect(env_abi_observation("rt_env_get", "std.nogc_sync_mut.io_runtime", false, args)).to_equal("unhandled")
+        expect(env_abi_observation("rt_env_remove", "some.user.module", true, args)).to_equal("unhandled")
+        expect(env_abi_observation("rt_env_remove", "lib.nogc_sync_mut.io_runtime", false, args)).to_equal("unhandled")
+        expect(env_abi_observation("env_get", "std.nogc_sync_mut.io_runtime", true, args)).to_equal("unhandled")
+
+    it "rejects malformed arguments before reading or removing a binding":
+        expect(env_abi_observation("rt_env_remove", "std.nogc_sync_mut.io_runtime", true, [])).to_equal("error: rt_env_remove takes one key")
+        expect(env_abi_observation("rt_env_remove", "std.nogc_sync_mut.io_runtime", true, [Value.Int(7)])).to_equal("error: rt_env_remove key must be text")
