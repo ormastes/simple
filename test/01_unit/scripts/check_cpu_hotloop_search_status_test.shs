@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
+gate="$ROOT/scripts/check/check-cpu-hotloop-idiom.shs"
+fixture=$(mktemp -d)
+trap 'rm -f "$fixture"/source.spl "$fixture"/files.txt "$fixture"/baseline.txt "$fixture"/result.log "$fixture"/bin/rg; rmdir "$fixture"/bin "$fixture"' EXIT
+mkdir "$fixture/bin"
+printf '%s\n' "$fixture/source.spl" > "$fixture/files.txt"
+: > "$fixture/baseline.txt"
+
+run_gate() {
+    want="$1"
+    shift
+    got=0
+    "$@" sh "$gate" --file-list "$fixture/files.txt" --baseline "$fixture/baseline.txt" \
+        > "$fixture/result.log" 2>&1 || got=$?
+    if [ "$got" -ne "$want" ]; then
+        cat "$fixture/result.log" >&2
+        echo "expected gate exit $want, got $got" >&2
+        exit 1
+    fi
+}
+
+printf '%s\n' 'val answer = 42' > "$fixture/source.spl"
+run_gate 0 env
+grep -Fq 'cpu_lane_hotloop_ok=true' "$fixture/result.log"
+
+printf '%s\n' 'val piece = buffer.substring(i, i + 1)' > "$fixture/source.spl"
+run_gate 1 env
+grep -Fq 'cpu_lane_hotloop_ok=false' "$fixture/result.log"
+
+# The entry is executable and discoverable, but its interpreter does not exist.
+printf '#!%s\n' "$fixture/missing-interpreter" > "$fixture/bin/rg"
+chmod +x "$fixture/bin/rg"
+run_gate 2 env PATH="$fixture/bin:$PATH"
+grep -Fq 'search failed (single-line loops)' "$fixture/result.log"
+
+# Delegate every initial batch to real grep and fail only the byte-index lookup.
+cat > "$fixture/bin/rg" <<'MATCHER'
+#!/bin/sh
+for arg do
+    case "$arg" in
+        '\bdata\['*) echo 'fixture: byte-index read failed' >&2; exit 2 ;;
+    esac
+done
+exec grep -E "$@"
+MATCHER
+printf '%s\n' 'fn first(data: [u8], index: i64) -> u8:' '    data[index]' > "$fixture/source.spl"
+run_gate 1 env
+run_gate 2 env PATH="$fixture/bin:$PATH"
+grep -Fq 'fixture: byte-index read failed' "$fixture/result.log"
+grep -Fq 'search failed (byte-array indexing in ' "$fixture/result.log"
+echo 'PASS — five CPU hot-loop search status cases checked'
