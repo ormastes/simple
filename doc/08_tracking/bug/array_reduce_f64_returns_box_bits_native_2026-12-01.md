@@ -75,10 +75,10 @@ Nothing changed in `rt_array_reduce` or in the packed `[f64]` paths.
 
 ## Evidence (seed `f43f68c218e` base vs lane build, same per-side runtime archive)
 
-Probe: `test/01_unit/bugs/f64_reduce_probe.spl`.
+Probes: `test/01_unit/bugs/f64_reduce_probe.spl` (typed `[f64]` literals, packed lane of #13465: `rt_typed_f64_push`) and `test/01_unit/bugs/f64_reduce_boxed_probe.spl` (every `[f64]` from `.map`, boxed). Rebased on `release/1.0.0` @ `b046e01687a` (includes #13465); base and fixed seeds and runtime archives built from the same tree.
 - Base: JIT and native disagree with the interpreter on sum, product, init,
   negzero, f32, int and fold.
-- Fixed: all 14 lines identical across interpreter, JIT and native.
+- Fixed: every line identical across interpreter, JIT and native, for both the packed and the boxed probe.
 
 JIT test: `src/compiler_rust/compiler/tests/array_reduce_init_result_jit.rs`.
 - Red without the init fix: `f64_reduce_sum_product_and_init` and
