@@ -17,6 +17,30 @@ use compiler.backend.interpreter.{
 use compiler.backend.interpreter_calls.*
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
 
+# `Enum.Unit` as the EnumLit arm would build it, for an enum the current module
+# carries (an imported enum's declaration is lowered into the importing module
+# too); nil when it has no such payload-free variant. Reached only on the
+# former error path, so it costs nothing otherwise.
+fn interp_enum_unit_value(enum_name: text, variant: text, ctx: EvalContext) -> Value?:
+    for e_ in ctx.module.enums.values():
+        val e: HirEnum = e_
+        if e.name == enum_name and e.type_params.len() == 0:
+            for v_ in e.variants:
+                val v: HirVariant = v_
+                if v.name == variant:
+                    # A unit variant lowers as Tuple([]) as well as Unit.
+                    match v.kind:
+                        case HirVariantKind.Unit:
+                            val no_payload: EnumPayloadValue? = None
+                            return Some(Value.Enum(e.name, variant, no_payload))
+                        case HirVariantKind.Tuple(types):
+                            if types.len() == 0:
+                                val no_payload: EnumPayloadValue? = None
+                                return Some(Value.Enum(e.name, variant, no_payload))
+                            return None
+                        case _: return None
+    None
+
 impl InterpreterBackendImpl:
     fn eval_expr(expr: HirExpr, ctx: EvalContext) -> Result<Value, BackendError>:
         val ee_disc: i64 = interp_enum_discriminant_raw(expr.kind)
@@ -59,6 +83,17 @@ impl InterpreterBackendImpl:
                                 return Ok(sf[fld_name_t])
                             return Err(BackendError.runtime_error("no such field: {fld_name_t}", Some(expr.span)))
                         case _:
+                            # `use m.Enum` (no braces) leaves `Enum.Unit` as a
+                            # Field over the type's NamedVar, whose value is not
+                            # a record (a function value on P4, an env binding
+                            # on the seed): skip_governance's
+                            # `AssuranceStrictness.Critical` stopped P4 with
+                            # "field access on non-struct value".
+                            match fld_base_t.kind:
+                                case HirExprKind.NamedVar(_, base_name):
+                                    if val unit_v = interp_enum_unit_value(base_name, fld_name_t, ctx):
+                                        return Ok(unit_v)
+                                case _: ()
                             return Err(BackendError.runtime_error("field access on non-struct value", Some(expr.span)))
                 case _:
                     pass
