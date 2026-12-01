@@ -10125,6 +10125,21 @@ int64_t rt_strcmp(const char* a, const char* b) {
  * Array Operations
  * ================================================================ */
 
+/* Takes ownership of the header and data, including on registration failure. */
+static SplArray* rt_core_array_publish_owned_data(RtCoreArray* a) {
+    if (!a->data) {
+        free(a);
+        return NULL;
+    }
+    if (!rt_core_register_array(a)) {
+        free(a->data);
+        free(a);
+        return NULL;
+    }
+    core_aux_note_array(core_aux_array_data_bytes(a));
+    return (SplArray*)(((uintptr_t)a) | RT_VALUE_TAG_HEAP);
+}
+
 static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_items) {
     int64_t actual_cap = cap > 4 ? cap : 4;
     if (!rt_core_array_capacity_valid(actual_cap, flags)) {
@@ -10137,17 +10152,7 @@ static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_ite
     a->cap = actual_cap;
     size_t elem_size = (flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
     a->data = zero_items ? rt_observed_calloc_v1((size_t)actual_cap, elem_size) : rt_observed_malloc_v1((size_t)actual_cap * elem_size);
-    if (!a->data) {
-        free(a);
-        return NULL;
-    }
-    if (!rt_core_register_array(a)) {
-        free(a->data);
-        free(a);
-        return NULL;
-    }
-    core_aux_note_array(core_aux_array_data_bytes(a));
-    return (SplArray*)(((uintptr_t)a) | RT_VALUE_TAG_HEAP);
+    return rt_core_array_publish_owned_data(a);
 }
 
 static SplArray* rt_core_array_new(int64_t cap, uint8_t flags) {
@@ -15796,6 +15801,23 @@ int64_t rt_io_file_read_all(int64_t fd) {
         if (errno == EINTR) continue;
         free(bytes);
         return rt_core_nil();
+    }
+    if (len >= 4 && len <= INT64_MAX &&
+            rt_core_array_capacity_valid((int64_t)len, RT_CORE_ARRAY_FLAG_BYTES)) {
+        /* Give the completed buffer the same logical capacity as the copied array.
+         * On shrink failure the input buffer still belongs to the copy path. */
+        uint8_t* owned = (uint8_t*)rt_observed_realloc_v1(bytes, len);
+        if (owned) {
+            RtCoreArray* array = (RtCoreArray*)rt_observed_calloc_v1(1, sizeof(RtCoreArray));
+            if (!array) { free(owned); return rt_core_nil(); }
+            array->kind = RT_VALUE_HEAP_ARRAY;
+            array->flags = RT_CORE_ARRAY_FLAG_BYTES;
+            array->len = (int64_t)len;
+            array->cap = (int64_t)len;
+            array->data = owned;
+            SplArray* result = rt_core_array_publish_owned_data(array);
+            return result ? (int64_t)(uintptr_t)result : rt_core_nil();
+        }
     }
     SplArray* result = rt_byte_array_new_len((uint64_t)len);
     RtCoreArray* array = rt_core_array_ptr(result);
