@@ -21,11 +21,17 @@
 # doc/05_design/ui/web/simple_web_shared_execution.md (D08).
 
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
-use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_attr, be_dom_has_attr}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
+    be_dom_get_attr, be_dom_has_attr, be_dom_get_text_content, be_dom_set_children
+}
 
 pub val DOM_OP_GET_ATTRIBUTE: i64 = 1
 pub val DOM_OP_SET_ATTRIBUTE: i64 = 2
 pub val DOM_OP_REMOVE_ATTRIBUTE: i64 = 3
+pub val DOM_OP_GET_TEXT: i64 = 4
+pub val DOM_OP_SET_TEXT: i64 = 5
+pub val DOM_OP_INSERT_CHILD: i64 = 6
+pub val DOM_OP_REMOVE_CHILD: i64 = 7
 
 pub val DOM_AUTHORITY_READ: i64 = 1
 pub val DOM_AUTHORITY_MUTATE: i64 = 2
@@ -33,11 +39,23 @@ pub val DOM_AUTHORITY_MUTATE: i64 = 2
 pub fn dom_op_authority(op_id: i64) -> i64:
     """Authority bit an execution context must hold; 0 for an unknown id,
     which no capability set allows."""
-    if op_id == DOM_OP_GET_ATTRIBUTE:
+    if op_id == DOM_OP_GET_ATTRIBUTE or op_id == DOM_OP_GET_TEXT:
         return DOM_AUTHORITY_READ
     if op_id == DOM_OP_SET_ATTRIBUTE or op_id == DOM_OP_REMOVE_ATTRIBUTE:
         return DOM_AUTHORITY_MUTATE
+    if op_id == DOM_OP_SET_TEXT or op_id == DOM_OP_INSERT_CHILD or op_id == DOM_OP_REMOVE_CHILD:
+        return DOM_AUTHORITY_MUTATE
     0
+
+pub fn dom_subtree_contains(node: BeDomNode, target_id: i64) -> bool:
+    """True when `target_id` is `node` or a node in its subtree, so `node` is
+    an inclusive ancestor of `target_id`."""
+    if node.node_id == target_id:
+        return true
+    for child in node.children:
+        if dom_subtree_contains(child, target_id):
+            return true
+    false
 
 pub fn dom_op_name(op_id: i64) -> text:
     if op_id == DOM_OP_GET_ATTRIBUTE:
@@ -46,6 +64,12 @@ pub fn dom_op_name(op_id: i64) -> text:
         return "setAttribute"
     if op_id == DOM_OP_REMOVE_ATTRIBUTE:
         return "removeAttribute"
+    if op_id == DOM_OP_GET_TEXT or op_id == DOM_OP_SET_TEXT:
+        return "textContent"
+    if op_id == DOM_OP_INSERT_CHILD:
+        return "appendChild"
+    if op_id == DOM_OP_REMOVE_CHILD:
+        return "removeChild"
     "unknown"
 # The session stores the resource it resolved for an authored `src`, `poster`
 # or `style` under a hidden key that `set_attr` drops. Writing the same value
@@ -74,7 +98,10 @@ pub struct DomCapabilitySet:
 pub struct DomMutationRecord:
     op_id: i64
     node_id: i64
+    # Attribute name; "" for text and tree operations.
     name: text
+    # Child handle of a tree operation; -1 otherwise.
+    related_id: i64
 
 pub struct DomAttributeRead:
     found: bool
@@ -117,7 +144,7 @@ pub class DomCapabilityContext:
             return node
         var next = node
         next.set_attr(name, value)
-        self.mutations.push(DomMutationRecord(op_id: DOM_OP_SET_ATTRIBUTE, node_id: node.node_id, name: name))
+        self.mutations.push(DomMutationRecord(op_id: DOM_OP_SET_ATTRIBUTE, node_id: node.node_id, name: name, related_id: -1))
         next
 
     me remove_attribute(node: BeDomNode, name: text) -> BeDomNode:
@@ -127,7 +154,7 @@ pub class DomCapabilityContext:
             return node
         var next = node
         next.remove_attr(name)
-        self.mutations.push(DomMutationRecord(op_id: DOM_OP_REMOVE_ATTRIBUTE, node_id: node.node_id, name: name))
+        self.mutations.push(DomMutationRecord(op_id: DOM_OP_REMOVE_ATTRIBUTE, node_id: node.node_id, name: name, related_id: -1))
         next
 
     me admit_mutation() -> bool:
@@ -146,3 +173,70 @@ pub class DomCapabilityContext:
         if self.denied == "":
             self.denied = "dom-capability-denied: DOM read"
         false
+
+    me get_text(node: BeDomNode) -> text:
+        if not self._admit(DOM_OP_GET_TEXT):
+            return ""
+        be_dom_get_text_content(node)
+
+    me set_text(node: BeDomNode, content: text, new_text_id: i64) -> BeDomNode:
+        """Return the node with its text replaced. A text node gets `content`
+        as data; an element gets no children for "" and otherwise one text
+        child whose handle is `new_text_id` (the DOM owner allocates it). A
+        call that would change nothing returns the node as given and records
+        nothing."""
+        if not self._admit(DOM_OP_SET_TEXT):
+            return node
+        var next = node
+        if node.tag_name == "#text":
+            if node.data == content:
+                return node
+            next.data = content
+        elif content == "":
+            if node.children.len() == 0:
+                return node
+            next.children = []
+        else:
+            if node.children.len() == 1 and node.children[0].tag_name == "#text" and node.children[0].data == content:
+                return node
+            next.children = [BeDomNode.text_node(new_text_id, content)]
+        self.mutations.push(DomMutationRecord(op_id: DOM_OP_SET_TEXT, node_id: node.node_id, name: "", related_id: -1))
+        next
+
+    me insert_child(parent: BeDomNode, child: BeDomNode, before_id: i64) -> BeDomNode:
+        """Return `parent` with `child` inserted before the child whose handle
+        is `before_id`, or appended when no child has that handle. The caller
+        detaches `child` from its old parent first. Inserting a node into
+        itself or its own subtree is a HierarchyRequestError: refused with
+        no change and no record."""
+        if not self._admit(DOM_OP_INSERT_CHILD):
+            return parent
+        if dom_subtree_contains(child, parent.node_id):
+            if self.denied == "":
+                self.denied = "HierarchyRequestError: {dom_op_name(DOM_OP_INSERT_CHILD)}"
+            return parent
+        var placed = child
+        placed.parent_id = parent.node_id
+        var next_children: [BeDomNode] = []
+        var inserted = false
+        for c in parent.children:
+            if c.node_id == before_id and not inserted:
+                next_children.push(placed)
+                inserted = true
+            next_children.push(c)
+        if not inserted:
+            next_children.push(placed)
+        self.mutations.push(DomMutationRecord(op_id: DOM_OP_INSERT_CHILD, node_id: parent.node_id, name: "", related_id: child.node_id))
+        be_dom_set_children(parent, next_children)
+
+    me remove_child(parent: BeDomNode, child_id: i64) -> BeDomNode:
+        if not self._admit(DOM_OP_REMOVE_CHILD):
+            return parent
+        var kept: [BeDomNode] = []
+        for c in parent.children:
+            if c.node_id != child_id:
+                kept.push(c)
+        if kept.len() == parent.children.len():
+            return parent
+        self.mutations.push(DomMutationRecord(op_id: DOM_OP_REMOVE_CHILD, node_id: parent.node_id, name: "", related_id: child_id))
+        be_dom_set_children(parent, kept)

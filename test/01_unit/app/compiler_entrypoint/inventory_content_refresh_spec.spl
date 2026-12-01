@@ -1,0 +1,39 @@
+use std.spec.{describe, it, expect, fail}
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.io_runtime.{dir_create, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{file_write, secure_temp_dir_raw}
+use std.scv.compile_source_inventory.{CompileSourceInventoryEntryV1, compile_source_inventory_git_event_v1}
+use app.compiler_entrypoint.inventory_events.{compiler_inventory_content_changes_v1}
+
+describe "compile inventory byte recheck":
+    it "emits a same-size change missing from the observed Git batch":
+        val root = secure_temp_dir_raw(".", ".inventory-content-test-")
+        if root == "":
+            fail("could not create inventory test directory")
+            return
+        val directory = root + "/src"
+        val path = "src/probe.spl"
+        val original = "val value = 1\n"
+        val edited = "val value = 2\n"
+        val original_event = compile_source_inventory_git_event_v1("modify", path, original)
+        val entry = CompileSourceInventoryEntryV1(
+            source_identity: path, content_digest: original_event.content_digest,
+            semantic_digest: original_event.semantic_digest, export_digest: original_event.export_digest,
+            initializer_digest: original_event.initializer_digest, provider_digest: original_event.provider_digest,
+            byte_count: original_event.byte_count)
+        if not dir_create(directory, true) or not file_write(root + "/" + path, edited):
+            dir_remove_all(root)
+            fail("could not write inventory test source")
+            return
+        expect(edited.len()).to_equal(original.len())
+        match compiler_inventory_content_changes_v1(root, ["src"], [entry], []):
+            case Ok(events):
+                expect(events.len()).to_equal(1)
+                if events.len() == 1:
+                    expect(events[0].source_identity).to_equal(path)
+                    expect(events[0].content_digest).to_equal(sha256_text(edited))
+                    match compiler_inventory_content_changes_v1(root, ["src"], [entry], events):
+                        case Ok(repeated): expect(repeated.len()).to_equal(0)
+                        case Err(reason): fail(reason)
+            case Err(reason): fail(reason)
+        dir_remove_all(root)

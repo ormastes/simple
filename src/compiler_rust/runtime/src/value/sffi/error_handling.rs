@@ -70,6 +70,7 @@ fn abort_dispatch_gap() -> ! {
     use std::io::Write;
     let _ = std::io::stderr().flush();
     let _ = std::io::stdout().flush();
+    crate::sandbox_exit::before_fatal();
     std::process::exit(NOT_FOUND_EXIT_CODE)
 }
 

@@ -18,6 +18,9 @@ use std.gpu.engine2d.sffi_dispatch.{
     GpuFfiMode, FfiDispatchBase, try_load_gpu_lib,
     gpu_sffi_uses_interpreter_array_abi
 }
+use std.nogc_sync_mut.ptr.raw.{
+    raw_alloc, raw_free, raw_read_u32s, rt_write_u32s_to_raw, rt_ptr_write_i64
+}
 
 # ============================================================================
 # Static extern declarations (resolved at link time against Rust runtime)
@@ -104,10 +107,26 @@ extern fn rt_vulkan_readback_u32_array_checksum(handle: i64, pixel_count: i64, o
 extern fn rt_vulkan_copy_u32_slots(dst: [u32], src: [u32], count: i64) -> i64
 @unsafe(reason: "raw Vulkan ABI; foreign implementation is not compiler-validated", capabilities: [ffi])
 extern fn rt_byte_array_new_len(len: i64) -> [u8]?
+@unsafe(reason: "raw core-C byte-array storage pointer for call-scoped raw Vulkan transfers", capabilities: [ffi, raw_ptr])
+extern fn rt_array_data_ptr(array: [u8]) -> i64
 @unsafe(reason: "raw Vulkan ABI; foreign implementation is not compiler-validated", capabilities: [ffi])
 extern fn rt_vulkan_compile_spirv(spirv_bytes: [u8]) -> i64
 @unsafe(reason: "raw Vulkan ABI; foreign implementation is not compiler-validated", capabilities: [ffi])
 extern fn rt_vulkan_compile_spirv_array(bytes: [u8]) -> i64
+@unsafe(reason: "raw Vulkan SPIR-V AOT ABI; call-scoped byte pointer", capabilities: [ffi, raw_ptr])
+extern fn rt_vulkan_compile_spirv_raw(data_ptr: i64, byte_count: i64) -> i64
+@unsafe(reason: "raw Vulkan upload AOT ABI; call-scoped byte pointer", capabilities: [ffi, raw_ptr])
+extern fn rt_vulkan_copy_to_buffer_raw(handle: i64, data_ptr: i64, byte_count: i64, offset: i64) -> i64
+@unsafe(reason: "raw Vulkan download AOT ABI; call-scoped byte pointer", capabilities: [ffi, raw_ptr])
+extern fn rt_vulkan_copy_from_buffer_raw(data_ptr: i64, byte_count: i64, handle: i64, offset: i64) -> i64
+@unsafe(reason: "raw Vulkan strided download AOT ABI; call-scoped byte pointer", capabilities: [ffi, raw_ptr])
+extern fn rt_vulkan_copy_from_buffer_strided_raw(data_ptr: i64, data_len: i64, handle: i64, src_offset: i64, row_bytes: i64, row_count: i64, src_stride: i64) -> i64
+@unsafe(reason: "raw Vulkan region download AOT ABI; call-scoped byte pointers", capabilities: [ffi, raw_ptr])
+extern fn rt_vulkan_copy_from_buffer_regions_raw(data_ptr: i64, data_len: i64, handle: i64, regions_ptr: i64, regions_len: i64) -> i64
+@unsafe(reason: "raw Vulkan push-constant AOT ABI; call-scoped byte pointer", capabilities: [ffi, raw_ptr])
+extern fn rt_vulkan_push_constants_raw(cmd: i64, pipe: i64, data_ptr: i64, byte_count: i64) -> i64
+@unsafe(reason: "raw Vulkan region present AOT ABI; call-scoped i64 rect pointer", capabilities: [ffi, raw_ptr])
+extern fn rt_vulkan_present_buffer_regions_raw(sc: i64, buffer: i64, w: i64, h: i64, content_revision: i64, rects_ptr: i64, rects_len: i64) -> i64
 @unsafe(reason: "raw Vulkan ABI; foreign implementation is not compiler-validated", capabilities: [ffi])
 extern fn rt_vulkan_compile_glsl(glsl_source: text) -> i64
 @unsafe(reason: "raw Vulkan ABI; foreign implementation is not compiler-validated", capabilities: [ffi])
@@ -217,31 +236,91 @@ extern fn rt_vulkan_async_session_snapshot(session: i64) -> i64
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 extern fn rt_vulkan_async_session_snapshot_word(session: i64, snapshot: i64, index: i64) -> i64
 
-@unsafe(reason: "raw Vulkan buffer upload ABI selector", capabilities: [ffi])
+@unsafe(reason: "pack core-C [u8] prefix into a contiguous byte buffer for raw Vulkan ABI", capabilities: [ffi, raw_ptr])
+fn _vulkan_pack_u8_prefix(data: [u8], byte_count: i64) -> [u8]?:
+    if byte_count <= 0 or byte_count > data.len().to_i64():
+        return None
+    val packed_opt = rt_byte_array_new_len(byte_count)
+    if not packed_opt.?:
+        return None
+    var packed = packed_opt.unwrap()
+    packed.write_span(data, 0, 0, byte_count)
+    packed
+
+@unsafe(reason: "pack [i64] records into raw little-endian i64 storage for raw Vulkan ABI", capabilities: [ffi, raw_ptr])
+fn _vulkan_pack_i64_raw(values: [i64]) -> i64:
+    val count = values.len().to_i64()
+    if count <= 0:
+        return 0
+    val addr = raw_alloc(count * 8)
+    if addr <= 0:
+        return 0
+    var i: i64 = 0
+    while i < count:
+        rt_ptr_write_i64(addr, i * 8, values[i])
+        i = i + 1
+    addr
+
+@unsafe(reason: "raw Vulkan buffer upload ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_copy_to_buffer_abi(handle: i64, data: [u8], offset: i64) -> bool:
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_copy_to_buffer(handle, data, offset)
-    rt_vulkan_copy_to_buffer_array(handle, data, data.len().to_i64(), offset)
+    val byte_count = data.len().to_i64()
+    if byte_count == 0:
+        return rt_vulkan_copy_to_buffer_raw(handle, 0, 0, offset) == 1
+    val packed_opt = _vulkan_pack_u8_prefix(data, byte_count)
+    if not packed_opt.?:
+        return false
+    val packed = packed_opt.unwrap()
+    rt_vulkan_copy_to_buffer_raw(handle, rt_array_data_ptr(packed), byte_count, offset) == 1
 
-@unsafe(reason: "raw Vulkan typed word-upload ABI selector", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan typed word-upload ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_copy_to_buffer_u32_abi(handle: i64, words: [u32], offset: i64) -> bool:
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_copy_to_buffer_u32(handle, words, offset)
-    rt_vulkan_copy_to_buffer_u32_array(handle, words, words.len().to_i64(), offset)
+    val count = words.len().to_i64()
+    if count == 0:
+        return rt_vulkan_copy_to_buffer_raw(handle, 0, 0, offset) == 1
+    if count < 0 or count > 67108864:
+        return false
+    val byte_count = count * 4
+    val addr = raw_alloc(byte_count)
+    if addr <= 0:
+        return false
+    if rt_write_u32s_to_raw(addr, words) != count:
+        raw_free(addr, byte_count)
+        return false
+    val ok = rt_vulkan_copy_to_buffer_raw(handle, addr, byte_count, offset)
+    raw_free(addr, byte_count)
+    ok == 1
 
-@unsafe(reason: "raw Vulkan shader ABI selector", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan shader ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_compile_spirv_abi(spirv_bytes: [u8]) -> i64:
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_compile_spirv(spirv_bytes)
-    rt_vulkan_compile_spirv_array(spirv_bytes)
+    val byte_count = spirv_bytes.len().to_i64()
+    if byte_count < 20:
+        return 0
+    val packed_opt = _vulkan_pack_u8_prefix(spirv_bytes, byte_count)
+    if not packed_opt.?:
+        return 0
+    val packed = packed_opt.unwrap()
+    rt_vulkan_compile_spirv_raw(rt_array_data_ptr(packed), byte_count)
 
-@unsafe(reason: "raw Vulkan push-constant ABI selector", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan push-constant ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_push_constants_abi(cmd: i64, pipe: i64, data: [u8]) -> bool:
     if gpu_sffi_uses_interpreter_array_abi():
         return rt_vulkan_push_constants(cmd, pipe, data)
-    rt_vulkan_push_constants_array(cmd, pipe, data, data.len().to_i64())
+    val byte_count = data.len().to_i64()
+    if byte_count <= 0:
+        return false
+    val packed_opt = _vulkan_pack_u8_prefix(data, byte_count)
+    if not packed_opt.?:
+        return false
+    val packed = packed_opt.unwrap()
+    rt_vulkan_push_constants_raw(cmd, pipe, rt_array_data_ptr(packed), byte_count) == 1
 
-@unsafe(reason: "raw Vulkan buffer read and allocation ABI selector", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan buffer read and allocation ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_read_buffer_bytes_abi(handle: i64, byte_count: i64, offset: i64) -> [u8]:
     if byte_count <= 0:
         return []
@@ -251,11 +330,11 @@ fn _vulkan_read_buffer_bytes_abi(handle: i64, byte_count: i64, offset: i64) -> [
     if bytes_opt == nil:
         return []
     val bytes = bytes_opt.unwrap()
-    if not rt_vulkan_copy_from_buffer_array(bytes, byte_count, handle, offset):
+    if rt_vulkan_copy_from_buffer_raw(rt_array_data_ptr(bytes), byte_count, handle, offset) != 1:
         return []
     bytes
 
-@unsafe(reason: "raw Vulkan strided buffer read ABI selector", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan strided buffer read ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_read_buffer_strided_bytes_abi(handle: i64, src_offset: i64, row_bytes: i64, row_count: i64, src_stride: i64) -> [u8]:
     if src_offset < 0 or row_bytes <= 0 or row_count <= 0:
         return []
@@ -282,16 +361,16 @@ fn _vulkan_read_buffer_strided_bytes_abi(handle: i64, src_offset: i64, row_bytes
             row += 1
         return packed
     val packed_opt = rt_byte_array_new_len(byte_count)
-    if packed_opt == nil:
+    if not packed_opt.?:
         return []
     val packed = packed_opt.unwrap()
-    if not rt_vulkan_copy_from_buffer_strided(
-        packed, handle, src_offset,
-        row_bytes, row_count, src_stride):
+    if rt_vulkan_copy_from_buffer_strided_raw(
+        rt_array_data_ptr(packed), byte_count, handle, src_offset,
+        row_bytes, row_count, src_stride) != 1:
         return []
     packed
 
-@unsafe(reason: "raw Vulkan region buffer read ABI selector", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan region buffer read ABI selector", capabilities: [ffi, raw_ptr])
 fn _vulkan_read_buffer_regions_bytes_abi(handle: i64, regions: [i64]) -> [u8]:
     # Flat tuples: source offset, row bytes, row count, source stride.
     if regions.len() == 0 or (regions.len() % 4) != 0 or regions.len() > 4096:
@@ -331,10 +410,17 @@ fn _vulkan_read_buffer_regions_bytes_abi(handle: i64, regions: [i64]) -> [u8]:
             i += 4
         return packed
     val packed_opt = rt_byte_array_new_len(total_bytes)
-    if packed_opt == nil:
+    if not packed_opt.?:
         return []
     val packed = packed_opt.unwrap()
-    if not rt_vulkan_copy_from_buffer_regions(packed, handle, regions):
+    val regions_bytes = regions.len().to_i64() * 8
+    val regions_ptr = _vulkan_pack_i64_raw(regions)
+    if regions_ptr <= 0:
+        return []
+    val ok = rt_vulkan_copy_from_buffer_regions_raw(
+        rt_array_data_ptr(packed), total_bytes, handle, regions_ptr, regions_bytes)
+    raw_free(regions_ptr, regions_bytes)
+    if ok != 1:
         return []
     packed
 
@@ -1256,12 +1342,21 @@ fn vulkan_sffi_selected_processing_device_v1(expected_token: i64) -> Result<Vulk
         compute_limits: compute_limits,
         async_ring_abi_supported: ring_abi, tile_fp32_admitted: tile_fp32))
 
-@unsafe(reason: "raw Vulkan buffer-download facade", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan buffer-download facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_copy_from_buffer(data: [u8], handle: i64, offset: i64) -> bool:
     if gpu_sffi_uses_interpreter_array_abi():
         return false
-    rt_vulkan_copy_from_buffer_array(
-        data, data.len().to_i64(), handle, offset)
+    val n = data.len().to_i64()
+    if n <= 0:
+        return n == 0
+    val packed_opt = rt_byte_array_new_len(n)
+    if not packed_opt.?:
+        return false
+    val packed = packed_opt.unwrap()
+    if rt_vulkan_copy_from_buffer_raw(rt_array_data_ptr(packed), n, handle, offset) != 1:
+        return false
+    data.write_span(packed, 0, 0, n)
+    true
 
 @unsafe(reason: "raw Vulkan buffer-read facade", capabilities: [ffi])
 fn vulkan_sffi_read_buffer_bytes(handle: i64, byte_count: i64, offset: i64) -> [u8]:
@@ -1341,7 +1436,7 @@ fn vulkan_sffi_readback_u32_alloc_checksum(handle: i64, pixel_count: i32, offset
         return -1
     rt_vulkan_readback_u32_array_checksum(handle, pixel_count.to_i64(), offset)
 
-@unsafe(reason: "raw Vulkan one-call pixel readback facade", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan one-call pixel readback facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_readback_u32_into(dest: [u32], handle: i64, pixel_count: i32, offset: i64) -> i64:
     """Download pixels into a CALLER-OWNED [u32] and return the readback
     identity checksum. Returns -1 on failure (a valid checksum is >= 0).
@@ -1374,7 +1469,28 @@ fn vulkan_sffi_readback_u32_into(dest: [u32], handle: i64, pixel_count: i32, off
             checksum = (checksum + px) % 2147483647
             i = i + 1
         return checksum
-    rt_vulkan_readback_u32_checksum(dest, pixel_count.to_i64(), handle, offset)
+    val count = pixel_count.to_i64()
+    if count > 67108864:
+        return -1
+    val byte_count = count * 4
+    val addr = raw_alloc(byte_count)
+    if addr <= 0:
+        return -1
+    if rt_vulkan_copy_from_buffer_raw(addr, byte_count, handle, offset) != 1:
+        raw_free(addr, byte_count)
+        return -1
+    val words = raw_read_u32s(addr, count)
+    raw_free(addr, byte_count)
+    if words.len().to_i64() != count:
+        return -1
+    dest.write_span(words, 0, 0, count)
+    var i: i64 = 0
+    var checksum: i64 = 0
+    while i < count:
+        val px = words[i].to_i64() & 0xffffffff
+        checksum = (checksum + px) % 2147483647
+        i = i + 1
+    checksum
 
 @unsafe(reason: "raw Vulkan pixel-slot bulk copy facade", capabilities: [ffi])
 fn vulkan_sffi_copy_u32_into(dest: [u32], src: [u32], count: i32) -> bool:
@@ -1399,22 +1515,7 @@ fn vulkan_sffi_copy_u32_into(dest: [u32], src: [u32], count: i32) -> bool:
         return true
     if dest.len().to_i64() < count.to_i64() or src.len().to_i64() < count.to_i64():
         return false
-    if not gpu_sffi_uses_interpreter_array_abi():
-        if rt_vulkan_copy_u32_slots(dest, src, count.to_i64()) == count.to_i64():
-            return true
-    # Fall back to the element loop on ANY native refusal. Externs that pass a
-    # runtime array are rejected outright on the interpreter path, and
-    # `gpu_sffi_uses_interpreter_array_abi()` does not predict that reliably:
-    # whether a given method reaches the JIT or the interpreter is decided per
-    # function, so a lane can answer "native ABI" and still execute this call
-    # interpreted. Treating the refusal as a readback FAILURE returned an empty
-    # framebuffer and made both pixel gates unable to compare anything. Correct
-    # pixels on every lane come first; the speedup applies wherever the native
-    # call is genuinely available.
-    var i: i64 = 0
-    while i < count.to_i64():
-        dest[i] = src[i]
-        i = i + 1
+    dest.write_span(src, 0, 0, count.to_i64())
     true
 
 @unsafe(reason: "raw Vulkan strided buffer-read facade", capabilities: [ffi])
@@ -1450,7 +1551,7 @@ pub fn vulkan_sffi_copy_to_buffer_u32_admitted() -> bool:
     `rt_vulkan_copy_to_buffer_u32_array`)."""
     true
 
-@unsafe(reason: "raw Vulkan bounded-prefix buffer upload facade", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan bounded-prefix buffer upload facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_copy_to_buffer_prefix(handle: i64, data: [u8], byte_count: i64, offset: i64) -> bool:
     """Upload only the initialized prefix of a reusable host scratch array.
 
@@ -1467,7 +1568,11 @@ fn vulkan_sffi_copy_to_buffer_prefix(handle: i64, data: [u8], byte_count: i64, o
         if byte_count != data.len().to_i64():
             return false
         return rt_vulkan_copy_to_buffer(handle, data, offset)
-    rt_vulkan_copy_to_buffer_array(handle, data, byte_count, offset)
+    val packed_opt = _vulkan_pack_u8_prefix(data, byte_count)
+    if not packed_opt.?:
+        return false
+    val packed = packed_opt.unwrap()
+    rt_vulkan_copy_to_buffer_raw(handle, rt_array_data_ptr(packed), byte_count, offset) == 1
 
 @unsafe(reason: "raw blocking Vulkan idle facade", capabilities: [ffi])
 fn vulkan_sffi_wait_idle() -> bool:
@@ -1494,7 +1599,7 @@ fn vulkan_sffi_init_external_window_present(kind: i64, display: i64, window: i64
 fn vulkan_sffi_present_buffer(swapchain: i64, buffer: i64, width: i64, height: i64, content_revision: i64) -> i64:
     rt_vulkan_present_buffer(swapchain, buffer, width, height, content_revision)
 
-@unsafe(reason: "raw Vulkan region presentation facade", capabilities: [ffi])
+@unsafe(reason: "raw Vulkan region presentation facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_present_buffer_regions(swapchain: i64, buffer: i64, width: i64, height: i64, content_revision: i64, rects: [i64]) -> i64:
     if rects.len() == 0 or rects.len() % 4 != 0 or rects.len() > 4096:
         return 0
@@ -1506,8 +1611,14 @@ fn vulkan_sffi_present_buffer_regions(swapchain: i64, buffer: i64, width: i64, h
         if rects[i] < 0 or rects[i + 1] < 0 or rects[i + 2] < 0 or rects[i + 3] < 0:
             return 0
         i += 4
-    rt_vulkan_present_buffer_regions(
-        swapchain, buffer, width, height, content_revision, rects)
+    val rects_bytes = rects.len().to_i64() * 8
+    val rects_ptr = _vulkan_pack_i64_raw(rects)
+    if rects_ptr <= 0:
+        return 0
+    val presented = rt_vulkan_present_buffer_regions_raw(
+        swapchain, buffer, width, height, content_revision, rects_ptr, rects_bytes)
+    raw_free(rects_ptr, rects_bytes)
+    presented
 
 @unsafe(reason: "raw Vulkan presentation statistic facade", capabilities: [ffi])
 fn vulkan_sffi_last_present_copy_bytes(swapchain: i64) -> i64:

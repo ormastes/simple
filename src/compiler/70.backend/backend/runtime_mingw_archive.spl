@@ -1,0 +1,142 @@
+# Shorten ordinary MinGW executables by allowing the linker to extract only
+# referenced standalone runtime members. The Windows object CAS already
+# authenticates private copies and publishes immutable blobs atomically.
+use compiler.backend.linker.coff.coff_object.{coff_parse_object, CoffObject, COFF_MACHINE_AMD64}
+use compiler.backend.runtime_object_cache.{runtime_object_cache_digest_valid_v1,
+    runtime_object_cache_material_v1, runtime_object_cache_key_v1,
+    runtime_object_cache_lookup_v1, runtime_object_cache_publish_v1}
+use std.io_runtime.{file_copy, file_hash_sha256_or_empty, process_run}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all, file_read_bytes}
+
+fn _mingw_eager_owner(source: text) -> bool:
+    # MinGW resolves a loose weak alias before searching archives. Preserve the
+    # owners of weak aliases, the competing strong SDL2 definitions and the
+    # runtime members that contribute Windows thread-local storage.
+    ["runtime_native", "runtime_prof_sample", "runtime_packed_span", "runtime_process",
+        "runtime_thread", "runtime_sdl2", "runtime_memory", "runtime_dynload", "runtime_image",
+        "runtime_simd_dispatch", "runtime_timestamp"].contains(source)
+
+fn _mingw_provider_names(object: CoffObject) -> [text]:
+    var names: [text] = []
+    for symbol in object.symbols:
+        if symbol.is_external() and (symbol.is_weak_external() or symbol.is_defined() or
+                symbol.is_absolute() or symbol.value > 0):
+            names.push(symbol.name)
+    names
+
+fn _mingw_lazy_member(object: CoffObject) -> bool:
+    for section in object.sections:
+        val name = section.name
+        if name.starts_with(".ctors") or name.starts_with(".dtors") or
+                name.starts_with(".CRT") or name == ".drectve" or name.starts_with(".tls") or
+                name.starts_with(".edata") or name.starts_with(".idata") or
+                name.starts_with(".rsrc"): return false
+    for symbol in object.symbols:
+        if symbol.is_weak_external(): return false
+        if symbol.is_external() and (symbol.is_absolute() or
+                (not symbol.is_defined() and symbol.value > 0) or
+                symbol.name == "_tls_used" or symbol.name == "_load_config_used"): return false
+    true
+
+fn _mingw_build_archive(stage: text, archiver: text, tool_digest: text,
+        names: [text], paths: [text], digests: [text], eager_count: i64,
+        application_providers: [text]) -> bool:
+    val archive = stage + "/runtime.a"
+    var args: [text] = ["rcsD", archive]
+    var inventory_names: [text] = []
+    var providers: {text: bool} = {}
+    for provider in application_providers: providers[provider] = true
+    var i = 0
+    while i < names.len():
+        val member = stage + "/" + names[i]
+        if not file_copy(paths[i], member) or file_hash_sha256_or_empty(member) != digests[i]:
+            return false
+        val parsed = coff_parse_object(file_read_bytes(member))
+        if parsed.is_err(): return false
+        val object = parsed.unwrap()
+        if object.machine != COFF_MACHINE_AMD64: return false
+        for section in object.sections:
+            if section.name == ".drectve": return false
+        val lazy = i >= eager_count
+        if lazy:
+            if not _mingw_lazy_member(object): return false
+            args.push(member)
+            inventory_names.push(names[i])
+        for provider in _mingw_provider_names(object):
+            if lazy and providers.has(provider): return false
+            providers[provider] = true
+        i = i + 1
+    val (_, _, status) = process_run(archiver, args)
+    if status != 0: return false
+    val (inventory, _, checked) = process_run(archiver, ["t", archive])
+    checked == 0 and inventory.replace("\r", "").trim() == inventory_names.join("\n") and
+        file_hash_sha256_or_empty(archiver) == tool_digest
+
+pub fn runtime_mingw_archive_inputs_v1(root: text, compiler: text, toolchain: text,
+        compiler_digest: text, target: text, sources: [text], objects: [text],
+        destination: text, application_objects: [text] = []) -> [text]?:
+    if root == "" or sources.len() != objects.len(): return None
+    if not sources.contains("runtime_native") or not sources.contains("runtime_prof_sample"): return None
+    val cc = compiler.replace("\\", "/")
+    val separator = cc.rfind("/")
+    if separator < 0: return None
+    # Use the same LLVM distribution that compiled the objects. A missing
+    # sibling archiver leaves the caller's ordinary loose-object link intact.
+    val archiver = cc[0:separator] + "/llvm-ar.exe"
+    val tool_digest = file_hash_sha256_or_empty(archiver)
+    if not runtime_object_cache_digest_valid_v1(tool_digest): return None
+    # The generated entry has a weak startup provider. A Simple object may also
+    # supply weak, common or strong overrides of runtime symbols.
+    var application_providers: [text] = ["main", "__simple_startup_before_main"]
+    for path in application_objects:
+        val parsed = coff_parse_object(file_read_bytes(path))
+        if parsed.is_err(): return None
+        val object = parsed.unwrap()
+        if object.machine != COFF_MACHINE_AMD64: return None
+        for section in object.sections:
+            if section.name == ".drectve": return None
+        for provider in _mingw_provider_names(object): application_providers.push(provider)
+    var options: [text] = ["standalone-mingw-runtime-archive-v2", target,
+        str(application_providers.len())]
+    for provider in application_providers: options.push(provider)
+    var names: [text] = []
+    var paths: [text] = []
+    var digests: [text] = []
+    var eager: [text] = []
+    # Visit eager definitions before lazy candidates so a weak fallback cannot
+    # mask a stronger definition from a runtime object moved into the archive.
+    for eager_pass in [true, false]:
+        var i = 0
+        while i < sources.len():
+            val source = sources[i]
+            if _mingw_eager_owner(source) == eager_pass:
+                val name = source.replace("/", "_") + ".o"
+                if name.contains("\\") or name.contains(":") or names.contains(name): return None
+                val digest = file_hash_sha256_or_empty(objects[i])
+                if not runtime_object_cache_digest_valid_v1(digest): return None
+                names.push(name)
+                paths.push(objects[i])
+                digests.push(digest)
+                if eager_pass: eager.push(objects[i])
+                options.push(name)
+                options.push(digest)
+            i = i + 1
+    if eager.len() == names.len(): return None
+    val material = runtime_object_cache_material_v1(compiler_digest, toolchain, tool_digest, options)
+    if material.is_err(): return None
+    val cache_key = runtime_object_cache_key_v1(root, material.unwrap())
+    if cache_key.is_err(): return None
+    val key = cache_key.unwrap()
+    if not runtime_object_cache_lookup_v1(root, key, destination):
+        val temporary = secure_temp_dir(root, "mingw-archive-")
+        if temporary.is_err(): return None
+        val stage = temporary.unwrap()
+        var ready = false
+        if _mingw_build_archive(stage, archiver, tool_digest, names, paths, digests, eager.len(), application_providers):
+            val archive = stage + "/runtime.a"
+            if runtime_object_cache_publish_v1(root, key, archive):
+                ready = runtime_object_cache_lookup_v1(root, key, destination)
+        dir_remove_all(stage)
+        if not ready: return None
+    Some(eager.push(destination))

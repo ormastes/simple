@@ -40,6 +40,9 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #include "runtime.h"
 #include "runtime_crt_file.h"
 #include "runtime_simd_dispatch.h"
+#if SIMD_HAS_SSE2 && (defined(__SSE2__) || defined(_M_X64)) && !defined(__simpleos__)
+#include <emmintrin.h>
+#endif
 #include "rt_sve_vl.h"
 #include "runtime_memory_guard.h"
 #include "runtime_env_owned.h"
@@ -6442,7 +6445,13 @@ static int rt_core_enum_eq(
  * int, special, string). Returns 0/1 when decided, -1 when the operands may be
  * containers and the caller must compare them structurally. */
 static int rt_core_eq_leaf(int64_t left, int64_t right) {
-    if (left == right) return 1;
+    if (left == right) {
+        /* One handle to a heap-boxed NaN is still unequal to itself, as `==`
+         * on f64 is (Rust twin: value_eq_inner). Raw non-heap words keep the
+         * identity answer. */
+        RtCoreFloat* same = rt_core_as_heap_float(left);
+        return !(same && isnan(same->value));
+    }
     if (rt_core_is_float(left) || rt_core_is_float(right)) {
         return rt_core_is_float(left) && rt_core_is_float(right) &&
             rt_core_as_float(left) == rt_core_as_float(right);
@@ -10265,6 +10274,21 @@ int64_t rt_strcmp(const char* a, const char* b) {
  * Array Operations
  * ================================================================ */
 
+/* Takes ownership of the header and data, including on registration failure. */
+static SplArray* rt_core_array_publish_owned_data(RtCoreArray* a) {
+    if (!a->data) {
+        free(a);
+        return NULL;
+    }
+    if (!rt_core_register_array(a)) {
+        free(a->data);
+        free(a);
+        return NULL;
+    }
+    core_aux_note_array(core_aux_array_data_bytes(a));
+    return (SplArray*)(((uintptr_t)a) | RT_VALUE_TAG_HEAP);
+}
+
 static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_items) {
     int64_t actual_cap = cap > 4 ? cap : 4;
     if (!rt_core_array_capacity_valid(actual_cap, flags)) {
@@ -10277,17 +10301,7 @@ static SplArray* rt_core_array_new_fill(int64_t cap, uint8_t flags, int zero_ite
     a->cap = actual_cap;
     size_t elem_size = (flags & RT_CORE_ARRAY_FLAG_BYTES) ? sizeof(uint8_t) : sizeof(int64_t);
     a->data = zero_items ? rt_observed_calloc_v1((size_t)actual_cap, elem_size) : rt_observed_malloc_v1((size_t)actual_cap * elem_size);
-    if (!a->data) {
-        free(a);
-        return NULL;
-    }
-    if (!rt_core_register_array(a)) {
-        free(a->data);
-        free(a);
-        return NULL;
-    }
-    core_aux_note_array(core_aux_array_data_bytes(a));
-    return (SplArray*)(((uintptr_t)a) | RT_VALUE_TAG_HEAP);
+    return rt_core_array_publish_owned_data(a);
 }
 
 static SplArray* rt_core_array_new(int64_t cap, uint8_t flags) {
@@ -14360,7 +14374,18 @@ static int64_t splc_utf8_valid_up_to(const uint8_t* b, int64_t len) {
     int64_t i = 0;
     while (i < len) {
         uint8_t first = b[i];
-        if (first < 0x80) { i++; continue; }
+        if (first < 0x80) {
+            if (len - i >= 8) {
+                uint64_t word;
+                memcpy(&word, b + i, sizeof(word));
+                if (!(word & UINT64_C(0x8080808080808080))) {
+                    i += 8;
+                    continue;
+                }
+            }
+            i++;
+            continue;
+        }
         int width;
         if (first < 0xC2) return i;       /* continuation byte, or overlong C0/C1 lead */
         else if (first < 0xE0) width = 2;
@@ -14426,6 +14451,12 @@ int64_t rt_utf8_count_codepoints(int64_t bytes_value) {
  * uses for every other boolean-returning rt_* export. A refused decode is
  * `false`, matching the Rust `else` arm. */
 int8_t rt_utf8_validate(int64_t bytes_value) {
+    RtCoreArray* array = rt_core_as_array(bytes_value);
+    if (array && (array->flags & RT_CORE_ARRAY_FLAG_BYTES)) {
+        int64_t len = array->len;
+        const uint8_t* bytes = (const uint8_t*)array->data;
+        return len >= 0 && (len == 0 || bytes) && splc_utf8_valid_up_to(bytes, len) == len;
+    }
     uint8_t* buf = NULL;
     int64_t len = splc_utf8_array_to_bytes(bytes_value, &buf);
     if (len < 0) return 0;
@@ -16109,13 +16140,68 @@ int64_t rt_io_file_read_all(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) return rt_core_nil();
     size_t len = 0;
     size_t cap = 4096;
+#if defined(_WIN32)
+    /* Reserve storage separately from the CRT read window. Text descriptors
+     * can place their cursor differently when the request size changes. */
+    size_t reserved_cap = cap;
+#endif
+    size_t planned_length = 0;
     uint8_t* bytes = (uint8_t*)rt_observed_malloc_v1(cap);
     if (!bytes) return rt_core_nil();
     for (;;) {
         if (len == cap) {
             if (cap > SIZE_MAX / 2) { free(bytes); return rt_core_nil(); }
             size_t next_cap = cap * 2;
+#if defined(_WIN32)
+            if (cap == 4096) {
+                intptr_t raw_handle = _get_osfhandle((int)fd);
+                LARGE_INTEGER extent;
+                LARGE_INTEGER position;
+                LARGE_INTEGER zero_distance = {0};
+                if (raw_handle != -1 &&
+                        GetFileType((HANDLE)raw_handle) == FILE_TYPE_DISK &&
+                        GetFileSizeEx((HANDLE)raw_handle, &extent) &&
+                        SetFilePointerEx((HANDLE)raw_handle, zero_distance, &position, FILE_CURRENT) &&
+                        position.QuadPart >= 0 && position.QuadPart < extent.QuadPart) {
+                    uint64_t remaining = (uint64_t)(extent.QuadPart - position.QuadPart);
+                    if (remaining >= cap && remaining < 64 * 1024 * 1024 - len) {
+                        size_t hint = len + (size_t)remaining;
+                        size_t requested = next_cap;
+                        while (requested <= hint) requested *= 2;
+                        uint8_t* preallocated = (uint8_t*)rt_observed_realloc_v1(bytes, requested);
+                        if (preallocated) {
+                            bytes = preallocated;
+                            reserved_cap = requested;
+                            planned_length = hint;
+                        }
+                    }
+                }
+            }
+            if (next_cap <= reserved_cap) {
+                cap = next_cap;
+                continue;
+            }
+#elif !defined(__simpleos__)
+            if (cap == 4096) {
+                struct stat st;
+                if (fstat((int)fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                    off_t offset = lseek((int)fd, 0, SEEK_CUR);
+                    if (offset >= 0 && offset < st.st_size) {
+                        uint64_t remaining = (uint64_t)(st.st_size - offset);
+                        if (remaining >= cap && remaining < 64 * 1024 * 1024 - len) {
+                            planned_length = len + (size_t)remaining;
+                            next_cap = planned_length + 1;
+                        }
+                    }
+                }
+            }
+#endif
             uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(bytes, next_cap);
+            if (!grown && next_cap != cap * 2) {
+                planned_length = 0;
+                next_cap = cap * 2;
+                grown = (uint8_t*)rt_observed_realloc_v1(bytes, next_cap);
+            }
             if (!grown) { free(bytes); return rt_core_nil(); }
             bytes = grown;
             cap = next_cap;
@@ -16131,6 +16217,23 @@ int64_t rt_io_file_read_all(int64_t fd) {
         if (errno == EINTR) continue;
         free(bytes);
         return rt_core_nil();
+    }
+    if (planned_length && len == planned_length && len <= INT64_MAX &&
+            rt_core_array_capacity_valid((int64_t)len, RT_CORE_ARRAY_FLAG_BYTES)) {
+        /* Give the completed buffer the same logical capacity as the copied array.
+         * On shrink failure the input buffer still belongs to the copy path. */
+        uint8_t* owned = (uint8_t*)rt_observed_realloc_v1(bytes, len);
+        if (owned) {
+            RtCoreArray* array = (RtCoreArray*)rt_observed_calloc_v1(1, sizeof(RtCoreArray));
+            if (!array) { free(owned); return rt_core_nil(); }
+            array->kind = RT_VALUE_HEAP_ARRAY;
+            array->flags = RT_CORE_ARRAY_FLAG_BYTES;
+            array->len = (int64_t)len;
+            array->cap = (int64_t)len;
+            array->data = owned;
+            SplArray* result = rt_core_array_publish_owned_data(array);
+            return result ? (int64_t)(uintptr_t)result : rt_core_nil();
+        }
     }
     SplArray* result = rt_byte_array_new_len((uint64_t)len);
     RtCoreArray* array = rt_core_array_ptr(result);
@@ -24335,17 +24438,37 @@ int64_t rt_array_sum(int64_t array) {
     if (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         const uint8_t* bytes = (const uint8_t*)ca->data;
         uint64_t sum = 0;
-        for (int64_t i = 0; i < ca->len; i++) sum += bytes[i];
+        int64_t i = 0;
+#if SIMD_HAS_SSE2 && (defined(__SSE2__) || defined(_M_X64)) && !defined(__simpleos__)
+        if (ca->len >= 32) {
+            const __m128i zero = _mm_setzero_si128();
+            __m128i first = zero;
+            __m128i second = zero;
+            for (; ca->len - i >= 32; i += 32) {
+                __m128i a;
+                __m128i b;
+                memcpy(&a, bytes + i, sizeof(a));
+                memcpy(&b, bytes + i + sizeof(a), sizeof(b));
+                first = _mm_add_epi64(first, _mm_sad_epu8(a, zero));
+                second = _mm_add_epi64(second, _mm_sad_epu8(b, zero));
+            }
+            __m128i totals = _mm_add_epi64(first, second);
+            uint64_t lanes[2];
+            memcpy(lanes, &totals, sizeof(lanes));
+            sum = lanes[0] + lanes[1];
+        }
+#endif
+        for (; i < ca->len; i++) sum += bytes[i];
         return rt_value_int((int64_t)sum);
     }
-    SplArray* a = (SplArray*)(uintptr_t)array;
-    int64_t n = rt_array_len(a);
+    const int64_t* values = (const int64_t*)ca->data;
+    int64_t n = ca->len;
     int raw_slots = (ca->flags & RT_CORE_ARRAY_FLAG_U64_PACKED) != 0;
     uint64_t int_sum = 0;
     double float_sum = 0.0;
     int has_float = 0;
     for (int64_t i = 0; i < n; i++) {
-        int64_t v = rt_array_get(a, i);
+        int64_t v = values[i];
         RtCoreWideInt* wide;
         if (raw_slots) {
             int_sum += (uint64_t)v;

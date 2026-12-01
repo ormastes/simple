@@ -1,0 +1,75 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/jit_named_method_args_bound_by_position_2026-12-02.md
+#
+# Named arguments on METHOD calls must bind by NAME on the seed JIT, exactly as
+# the interpreter binds them. The HIR re-ordered named arguments only for a
+# directly named free function (`bind_named_call_args`); every method shape -
+# instance, static, `me`, generic, trait-dispatched, class/enum body, imported
+# owner - passed them in SOURCE order, so `q.m(b: p, a: o)` bound `p` to `a`,
+# and an omitted defaulted slot in a named call was never filled. A positional
+# argument before a named one (`f(2, a: 1)`) collided in the single-pass binder
+# and dropped the whole module to the interpreter.
+#
+# Fixtures: test/fixtures/jit_named_method_args/{main.spl,qmod.spl,unknown_name.spl,duplicate_name.spl}.
+#
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/mod.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/simd.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/module_pass.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _nma_seed_bin() -> text:
+    # SIMPLE_BIN lets a lane point this at a freshly built candidate.
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _nma_run(file: text, mode_env: text) -> ProcessResult:
+    val seed = _nma_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/jit_named_method_args") ?? ""
+    shell("cd {dir} && out=$(SIMPLE_RUST_SEED_WARNING=0 SIMPLE_ENGINE_RECEIPT=1 {mode_env} {seed} run {file} 2>&1); rc=$?; printf '%s\\n' \"$out\" | grep -v -E '^(\\[[a-z-]+-warning\\]|warning:)'; echo \"exit=$rc\"")
+
+fn _nma_expect_bound_by_name(out: text):
+    expect(out).to_contain("free 12\nfree_pos_then_named 12\n")
+    expect(out).to_contain("method 12\nstatic 12\nmixed 12\npos_then_named 12\n")
+    expect(out).to_contain("default_named 13\ndefault_omit 17\ngeneric 2\nmut 12\n")
+    expect(out).to_contain("trait_direct 12\ntrait_generic 12\n")
+    expect(out).to_contain("class 12\nself 12\nchain 12\nenum 12\n")
+    expect(out).to_contain("enum_default_pos 17\nenum_default_named 17\ngeneric_owner 12\nnamesake 12\n")
+    expect(out).to_contain("import 12\nimport_default_omit 17\nimport_default_named 13\ndone")
+
+describe "named arguments on method calls":
+    it "bind by name on cranelift-jit with no engine demotion":
+        step("Run the method fixture on the JIT lane")
+        val result = _nma_run("main.spl", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.stdout).to_contain("exit=0")
+        expect(result.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+        expect(result.stdout).to_not_contain("engine-demotion")
+        expect(result.stdout).to_not_contain("jit-fallback")
+        _nma_expect_bound_by_name(result.stdout)
+
+    it "agree with the interpreter":
+        step("Run the same fixture interpreted")
+        val result = _nma_run("main.spl", "SIMPLE_EXECUTION_MODE=interpret")
+        expect(result.stdout).to_contain("exit=0")
+        _nma_expect_bound_by_name(result.stdout)
+
+    it "reject an unknown name with the interpreter's error text":
+        step("An unknown parameter name is never bound to a slot")
+        val result = _nma_run("unknown_name.spl", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.stdout).to_contain("unknown argument 'c'")
+        expect(result.stdout).to_not_contain("r=")
+        expect(result.stdout).to_not_contain("exit=0")
+
+    it "reject a duplicated name with the interpreter's error text":
+        step("A name passed twice leaves the other parameter unbound")
+        val result = _nma_run("duplicate_name.spl", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.stdout).to_contain("function expects argument for parameter 'b', but none was provided")
+        expect(result.stdout).to_not_contain("r=")
+        expect(result.stdout).to_not_contain("exit=0")

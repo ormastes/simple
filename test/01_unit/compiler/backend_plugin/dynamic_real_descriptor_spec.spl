@@ -1,0 +1,153 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/bug/windows_production_dynamic_backend_provider_incomplete_2026-10-05.md (Update 2026-12-02: needs a deployed seed exporting spl_backend_plugin_describe_v1)
+# @req REQ-010
+# Dynlib V1: the loader admits the provider's real descriptor (via
+# spl_backend_plugin_describe_v1) and rejects targets the provider does not list.
+
+use std.spec.*
+use std.spec.step
+use std.io.{process_run, env_set}
+use std.nogc_sync_mut.test_runner.test_kinds.{test_kind_c_compiler}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
+use std.nogc_sync_mut.io_runtime.{dir_remove_all, file_exists, file_write, host_os}
+use compiler.common.backend_plugin.model.{
+    BackendRole, BackendCapability, BackendPluginRequestV1,
+    backend_plugin_is_bridge_projected_v2
+}
+use compiler.backend.backend_plugin.registry.{BUILTIN_MIR_ABI_DIGEST_V1}
+use compiler.backend.backend_plugin.loader.{load_backend}
+
+fn _parity_provider_c_source() -> text:
+    var lines: [text] = []
+    lines.push("#include \"simple_backend_plugin_v1.h\"")
+    lines.push("#include <stdlib.h>")
+    lines.push("#include <string.h>")
+    lines.push("typedef struct {{ uint8_t opt_byte; uint8_t feature_count; }} parity_session_t;")
+    lines.push("static int32_t parity_open(const simple_backend_request_v1 *r, uint64_t *s) {{")
+    lines.push("    if (!r || !s || r->abi_version != 1 || r->struct_size < sizeof(*r)) return 20;")
+    lines.push("    parity_session_t *st = (parity_session_t *)calloc(1, sizeof(*st));")
+    lines.push("    if (!st) return 23;")
+    lines.push("    st->opt_byte = (r->optimization.data && r->optimization.size > 0) ? r->optimization.data[0] : 0u;")
+    lines.push("    uint32_t fc = 0;")
+    lines.push("    if (r->features_wire.data && r->features_wire.size >= 4) memcpy(&fc, r->features_wire.data, 4);")
+    lines.push("    st->feature_count = (uint8_t)(fc & 255u);")
+    lines.push("    *s = (uint64_t)(uintptr_t)st;")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.push("static int32_t parity_compile(uint64_t s, simple_backend_slice_v1 m, simple_backend_compile_result_v1 *o) {{")
+    lines.push("    if (!s || !m.data || m.size == 0 || !o) return 30;")
+    lines.push("    uint8_t *buf = (uint8_t *)malloc(4);")
+    lines.push("    if (!buf) return 31;")
+    lines.push("    memcpy(buf, \"MIR1\", 4);")
+    lines.push("    o->abi_version = 1; o->struct_size = sizeof(*o); o->result_kind = 1; o->status = 0;")
+    lines.push("    o->payload = (simple_backend_owned_buffer_v1){{buf, 4, (uint64_t)(uintptr_t)buf}};")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.push("static int32_t parity_finalize(uint64_t s, simple_backend_compile_result_v1 *o) {{")
+    lines.push("    if (!s || !o) return 40;")
+    lines.push("    parity_session_t *st = (parity_session_t *)(uintptr_t)s;")
+    lines.push("    uint8_t *obj = (uint8_t *)malloc(8);")
+    lines.push("    if (!obj) return 41;")
+    lines.push("    obj[0] = 0x7Fu; obj[1] = 0x45u; obj[2] = 0x4Cu; obj[3] = 0x46u;")
+    lines.push("    obj[4] = st->opt_byte; obj[5] = st->feature_count; obj[6] = 1u; obj[7] = 0u;")
+    lines.push("    o->abi_version = 1; o->struct_size = sizeof(*o); o->result_kind = 2; o->status = 0;")
+    lines.push("    o->payload = (simple_backend_owned_buffer_v1){{obj, 8, (uint64_t)(uintptr_t)obj}};")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.push("static int32_t parity_diag(uint64_t s, simple_backend_owned_buffer_v1 *o) {{")
+    lines.push("    if (!s || !o) return 50;")
+    lines.push("    *o = (simple_backend_owned_buffer_v1){{NULL, 0, 0}};")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.push("static int32_t parity_release(uint64_t s, simple_backend_owned_buffer_v1 b) {{")
+    lines.push("    if (!s || !b.data || b.owner_token != (uint64_t)(uintptr_t)b.data) return 60;")
+    lines.push("    free((void *)(uintptr_t)b.owner_token);")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.push("static int32_t parity_close(uint64_t s) {{")
+    lines.push("    if (!s) return 70;")
+    lines.push("    free((void *)(uintptr_t)s);")
+    lines.push("    return 0;")
+    lines.push("}}")
+    lines.push("static const simple_backend_vtable_v1 vt = {{1, sizeof(vt), parity_open, parity_compile, parity_finalize, parity_diag, parity_close, parity_release}};")
+    lines.push("static const uint8_t id[] = \"dyn-parity\", ver[] = \"2.0.0\", build[] = \"dyn-parity-build\", digest[] = \"simple-mir-v1\", targets[] = \"6:x86_64\";")
+    lines.push("static const simple_backend_descriptor_v1 desc = {{1, sizeof(desc), {{id, sizeof(id)-1}}, {{ver, sizeof(ver)-1}}, {{build, sizeof(build)-1}}, {{digest, sizeof(digest)-1}}, 3, 63, {{targets, sizeof(targets)-1}}, &vt}};")
+    lines.push("SIMPLE_BACKEND_PLUGIN_EXPORT const simple_backend_descriptor_v1 *simple_backend_plugin_v1(void) {{ return &desc; }}")
+    lines.join("\n") + "\n"
+
+fn _parity_work_dir(prefix: text) -> text:
+    _ = dir_create_all("build/test-artifacts")
+    secure_temp_dir_raw("build/test-artifacts", prefix)
+
+fn _build_parity_provider_dll(work_dir: text) -> text:
+    val src_path = work_dir + "/parity_provider.c"
+    expect(file_write(src_path, _parity_provider_c_source())).to_equal(true)
+    if host_os() == "windows":
+        val dll_path = work_dir + "/parity_provider.dll"
+        val (out, err, code) = process_run(test_kind_c_compiler(), [
+            "-std=c11", "-shared",
+            "-Isrc/compiler/70.backend/backend_plugin/abi",
+            src_path, "-o", dll_path
+        ])
+        expect(code).to_equal(0)
+        expect(file_exists(dll_path)).to_equal(true)
+        return dll_path
+    if host_os() == "macos":
+        val dylib_path = work_dir + "/parity_provider.dylib"
+        val (out, err, code) = process_run("clang", [
+            "-std=c11", "-dynamiclib",
+            "-Isrc/compiler/70.backend/backend_plugin/abi",
+            src_path, "-o", dylib_path
+        ])
+        expect(code).to_equal(0)
+        expect(file_exists(dylib_path)).to_equal(true)
+        return dylib_path
+    val so_path = work_dir + "/parity_provider.so"
+    val (out, err, code) = process_run("cc", [
+        "-std=c11", "-fPIC", "-shared",
+        "-Isrc/compiler/70.backend/backend_plugin/abi",
+        src_path, "-o", so_path
+    ])
+    expect(code).to_equal(0)
+    expect(file_exists(so_path)).to_equal(true)
+    so_path
+
+fn _parity_request(
+    plugin_path: text,
+    target: text = "x86_64",
+    cpu: text = "znver4",
+    features: [text] = [],
+    optimization: text = "o2"
+) -> BackendPluginRequestV1:
+    BackendPluginRequestV1(
+        BackendRole.CompilerAot, "dyn-parity", target, cpu, features,
+        optimization, BUILTIN_MIR_ABI_DIGEST_V1,
+        [BackendCapability.ObjectEmit, BackendCapability.Optimization],
+        plugin_path, true)
+
+describe "dynamic V1 real provider descriptor admission":
+    it "admits the provider's real descriptor and rejects a request target the provider does not list":
+        env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "1")
+        val work_dir = _parity_work_dir("dyn-real-descriptor")
+        expect(work_dir == "").to_equal(false)
+        val dll_path = _build_parity_provider_dll(work_dir)
+
+        step("Descriptor fields come from the provider, not from the request")
+        var session = load_backend(_parity_request(dll_path, "x86_64")).ok().unwrap()
+        expect(session.descriptor.provider_identity).to_equal("dyn-parity")
+        expect(session.descriptor.provider_version).to_equal("2.0.0")
+        expect(session.descriptor.build_id).to_equal("dyn-parity-build")
+        expect(backend_plugin_is_bridge_projected_v2(session.descriptor)).to_equal(true)
+        expect(session.close()).to_equal(true)
+
+        step("The provider's `6:x86_64` arch selector admits any x86_64 triple")
+        var triple_session = load_backend(
+            _parity_request(dll_path, "x86_64-unknown-linux-gnu")).ok().unwrap()
+        expect(triple_session.close()).to_equal(true)
+
+        step("A request for aarch64 is rejected before a session exists")
+        val rejected = load_backend(_parity_request(dll_path, "aarch64"))
+        expect(rejected.err().unwrap().code()).to_equal("BACKEND_PLUGIN_TARGET")
+        expect(dir_remove_all(work_dir)).to_equal(true)
+        env_set("SIMPLE_BACKEND_PLUGIN_DESCRIBE", "0")

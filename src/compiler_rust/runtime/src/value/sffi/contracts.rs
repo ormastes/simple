@@ -16,6 +16,7 @@ pub unsafe extern "C" fn rt_panic(message_ptr: *const u8, message_len: u64) {
         message
     };
     eprintln!("{message}");
+    crate::sandbox_exit::before_fatal();
     std::process::abort();
 }
 
@@ -45,6 +46,7 @@ pub unsafe extern "C" fn simple_contract_check(
     let kind_name = contract_kind_name(kind);
     let func_name = string_arg_or_unknown(func_name_ptr, func_name_len);
     eprintln!("{kind_name} violation in function '{func_name}': contract condition failed");
+    crate::sandbox_exit::before_fatal();
     std::process::abort();
 }
 
@@ -68,6 +70,7 @@ pub unsafe extern "C" fn simple_contract_check_msg(
     } else {
         eprintln!("{kind_name} violation in function '{func_name}': contract condition failed");
     }
+    crate::sandbox_exit::before_fatal();
     std::process::abort();
 }
 

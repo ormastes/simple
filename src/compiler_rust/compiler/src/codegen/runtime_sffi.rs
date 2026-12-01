@@ -2602,6 +2602,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_gpu_provider_device_image_authority_word", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlopen", &[I64], &[I64]),
     RuntimeFuncSpec::new("spl_backend_plugin_run_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("spl_backend_plugin_describe_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlopen_checked", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlsym", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlsym_checked", &[I64, I64, I64], &[I64]),

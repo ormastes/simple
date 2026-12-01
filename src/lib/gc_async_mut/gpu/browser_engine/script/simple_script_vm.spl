@@ -14,7 +14,7 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
 }
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
-use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{DomCapabilityContext, DomCapabilitySet}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{DomCapabilityContext, DomCapabilitySet, dom_subtree_contains}
 use std.gc_async_mut.gpu.browser_engine.style_block.{CssDecl}
 use std.gc_async_mut.gpu.browser_engine.style_block_parse.{parse_declarations}
 use std.gc_async_mut.web.browser_session_form.{
@@ -456,18 +456,41 @@ fn _ss_is_scientific_sign(expr: text, pos: i64) -> bool:
             break
     saw_digit
 
+fn _ss_try_parse_i64(raw: text) -> i64?:
+    val n = raw.byte_len()
+    if n == 0:
+        return None
+    var neg = false
+    var i: i64 = 0
+    val b0 = raw.byte_at(0)
+    if b0 == 45:
+        neg = true
+        i = 1
+    elif b0 == 43:
+        i = 1
+    if i >= n or (n - i) > 18:
+        return None
+    var acc: i64 = 0
+    while i < n:
+        val b = raw.byte_at(i)
+        if b < 48 or b > 57:
+            return None
+        acc = acc * 10 + (b - 48)
+        i = i + 1
+    Some(if neg: -acc else: acc)
+
 fn _ss_parse_number_literal(raw: text) -> SimpleScriptVal?:
     val expr = raw.trim()
     if expr == "":
         return None
-    if val Some(iv) = expr.parse_i64():
-        return Some(SimpleScriptVal.from_int(iv))
     val n = expr.byte_len()
     val first_b = expr.byte_at(0)
     val second_b = if n > 1: expr.byte_at(1) else: -1
     val starts_num = _ss_is_digit_byte(first_b) or (first_b == 46 and n > 1 and _ss_is_digit_byte(second_b)) or ((first_b == 45 or first_b == 43) and n > 1 and (_ss_is_digit_byte(second_b) or second_b == 46))
     if not starts_num:
         return None
+    if val Some(iv) = _ss_try_parse_i64(expr):
+        return Some(SimpleScriptVal.from_int(iv))
     var e_pos: i64 = -1
     var i: i64 = 0
     while i < n:
@@ -487,7 +510,7 @@ fn _ss_parse_number_literal(raw: text) -> SimpleScriptVal?:
     if mant_str == "" or exp_str == "":
         return None
     val mant_opt = mant_str.parse_f64()
-    val exp_opt = exp_str.parse_i64()
+    val exp_opt = _ss_try_parse_i64(exp_str)
     if val Some(mant) = mant_opt:
         if val Some(exp_v) = exp_opt:
             var out = mant
@@ -904,8 +927,32 @@ fn _ss_xplan(kind: i64, op: text, a: text, b: text, parts: [text]) -> SimpleScri
 fn _ss_xplan_lit(v: SimpleScriptVal) -> SimpleScriptExprPlan:
     SimpleScriptExprPlan(kind: SS_X_LIT, op: "", a: "", b: "", parts: [], keys: [], lit: v)
 
-# Pure parse of one expression text. Mirrors the decision order of the former
-# inline `_eval_expr` exactly, including every fall-through.
+fn _ss_binary_plan(kind: i64, op: text, expr: text, split_pos: i64, op_len: i64) -> SimpleScriptExprPlan:
+    val lhs = expr.substring(0, split_pos).trim()
+    val rhs = expr.substring(split_pos + op_len, expr.byte_len()).trim()
+    if lhs == "" or rhs == "":
+        return _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
+    _ss_xplan(kind, op, lhs, rhs, [])
+
+fn _ss_is_ident_expr(name: text) -> bool:
+    val n = name.byte_len()
+    if n == 0:
+        return false
+    val b0 = name.byte_at(0)
+    val first_ok = (b0 >= 65 and b0 <= 90) or (b0 >= 97 and b0 <= 122) or b0 == 95 or b0 == 36
+    if not first_ok:
+        return false
+    var i: i64 = 1
+    while i < n:
+        val b = name.byte_at(i)
+        val ok = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 95 or b == 36
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+# Pure parse of one expression text. Unrecognized or malformed forms fail closed
+# with SS_X_UNSUPPORTED rather than falling through to an empty name lookup.
 fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
     var expr = raw_expr.trim()
     while _ss_is_wrapped_parens(expr):
@@ -966,7 +1013,7 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
             or_idx = or_sym_idx
             or_len = 2
         if or_idx >= 0:
-            return _ss_xplan(SS_X_OR, "", expr.substring(0, or_idx), expr.substring(or_idx + or_len, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_OR, "", expr, or_idx, or_len)
 
     if (op_mask & (SS_OP_AND_WORD | SS_OP_AMP)) != 0:
         val and_word_idx = if (op_mask & SS_OP_AND_WORD) != 0: _ss_find_top_level_op(expr, " and ") else: -1
@@ -980,7 +1027,7 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
             and_idx = and_sym_idx
             and_len = 2
         if and_idx >= 0:
-            return _ss_xplan(SS_X_AND, "", expr.substring(0, and_idx), expr.substring(and_idx + and_len, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_AND, "", expr, and_idx, and_len)
 
     if (op_mask & (SS_OP_EQ | SS_OP_LT | SS_OP_GT)) != 0:
         val has_eq = (op_mask & SS_OP_EQ) != 0
@@ -1022,15 +1069,15 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
             cmp_idx = gt_idx
             cmp_op = ">"
         if cmp_idx >= 0:
-            return _ss_xplan(SS_X_CMP, cmp_op, expr.substring(0, cmp_idx), expr.substring(cmp_idx + cmp_op.byte_len(), expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_CMP, cmp_op, expr, cmp_idx, cmp_op.byte_len())
 
     if (op_mask & (SS_OP_PLUS | SS_OP_MINUS)) != 0:
         val add_idx = if (op_mask & SS_OP_PLUS) != 0: _ss_find_top_level_op(expr, "+") else: -1
         val sub_idx = if (op_mask & SS_OP_MINUS) != 0: _ss_find_top_level_op(expr, "-") else: -1
         if add_idx > 0 and add_idx > sub_idx:
-            return _ss_xplan(SS_X_ADD, "", expr.substring(0, add_idx), expr.substring(add_idx + 1, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_ADD, "", expr, add_idx, 1)
         if sub_idx > 0 and sub_idx > add_idx:
-            return _ss_xplan(SS_X_SUB, "", expr.substring(0, sub_idx), expr.substring(sub_idx + 1, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_SUB, "", expr, sub_idx, 1)
 
     if (op_mask & (SS_OP_STAR | SS_OP_SLASH | SS_OP_PERCENT)) != 0:
         val mul_idx = if (op_mask & SS_OP_STAR) != 0: _ss_find_top_level_op(expr, "*") else: -1
@@ -1048,15 +1095,24 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
             mul_pos = mod_idx
             mul_op = "%"
         if mul_pos > 0:
-            return _ss_xplan(SS_X_MUL, mul_op, expr.substring(0, mul_pos), expr.substring(mul_pos + 1, expr.byte_len()), [])
+            return _ss_binary_plan(SS_X_MUL, mul_op, expr, mul_pos, 1)
 
     # Unary operators
     if expr.starts_with("not "):
-        return _ss_xplan(SS_X_NOT, "", expr.substring(4, expr.byte_len()), "", [])
+        val unary_arg = expr.substring(4, expr.byte_len()).trim()
+        if unary_arg == "":
+            return _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
+        return _ss_xplan(SS_X_NOT, "", unary_arg, "", [])
     if expr.byte_at(0) == 33:
-        return _ss_xplan(SS_X_NOT, "", expr.substring(1, expr.byte_len()), "", [])
+        val unary_arg = expr.substring(1, expr.byte_len()).trim()
+        if unary_arg == "":
+            return _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
+        return _ss_xplan(SS_X_NOT, "", unary_arg, "", [])
     if expr.byte_at(0) == 45:
-        return _ss_xplan(SS_X_NEG, "", expr.substring(1, expr.byte_len()), "", [])
+        val unary_arg = expr.substring(1, expr.byte_len()).trim()
+        if unary_arg == "":
+            return _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
+        return _ss_xplan(SS_X_NEG, "", unary_arg, "", [])
 
     # Literals
     val first_ch_b = expr.byte_at(0)
@@ -1108,8 +1164,10 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
     if val Some(nv) = _ss_parse_number_literal(expr):
         return _ss_xplan_lit(nv)
 
-    # Variable or function name lookup
-    _ss_xplan(SS_X_NAME, "", expr, "", [])
+    # Variable or function name lookup; fail closed on malformed expressions
+    if _ss_is_ident_expr(expr):
+        return _ss_xplan(SS_X_NAME, "", expr, "", [])
+    _ss_xplan(SS_X_UNSUPPORTED, "malformed expression", "", "", [])
 
 # Pure parse of one plain statement line: assignment (with its operator and
 # target split) or expression statement. Mirrors the former inline checks of
@@ -1671,7 +1729,8 @@ impl SimpleScriptDomVm:
         var nid_map: Dict<i64, BeDomNode> = {}
         var stack: [BeDomNode] = [self.dom]
         while stack.len() > 0:
-            val cur = stack.pop()
+            val cur = stack[stack.len() - 1]
+            val _pop_cur = stack.pop()
             nid_map[cur.node_id] = cur
             val id_val = be_dom_get_attr(cur, "id")
             if id_val != "" and not id_map.contains_key(id_val):
@@ -1684,7 +1743,8 @@ impl SimpleScriptDomVm:
         while si < self.staged_nodes.len():
             var s_stack: [BeDomNode] = [self.staged_nodes[si]]
             while s_stack.len() > 0:
-                val cur = s_stack.pop()
+                val cur = s_stack[s_stack.len() - 1]
+                val _pop_scur = s_stack.pop()
                 nid_map[cur.node_id] = cur
                 var sci = cur.children.len() - 1
                 while sci >= 0:
@@ -1774,19 +1834,13 @@ impl SimpleScriptDomVm:
                     has_elem_child = true
                     break
                 old_child_ids.push(oc.node_id)
-            var next = node
-            if next.tag_name == "#text":
-                next.data = content
-            elif next.tag_name == "textarea":
-                if content == "":
-                    next.children = []
-                else:
-                    next.children = [BeDomNode.text_node(self._alloc_id(), content)]
-            else:
-                if content == "":
-                    next.children = []
-                else:
-                    next.children = [BeDomNode.text_node(self._alloc_id(), content)]
+            var new_text_id: i64 = -1
+            if node.tag_name != "#text" and content != "":
+                new_text_id = self._alloc_id()
+            val before = self.dom_ctx.mutations.len()
+            val next = self.dom_ctx.set_text(node, content, new_text_id)
+            if self._dom_denied() or self.dom_ctx.mutations.len() == before:
+                return
             self._commit_node(next)
             if has_elem_child:
                 self.node_cache_valid = false
@@ -1818,62 +1872,38 @@ impl SimpleScriptDomVm:
             self.node_cache_valid = false
 
     me _append_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
-        if not self.dom_ctx.admit_mutation():
-            val _ = self._dom_denied()
-            return SimpleScriptVal.none()
+        self._insert_child_op("appendChild", parent_id, child_id, -1)
+
+    me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
+        self._insert_child_op("insertBefore", parent_id, child_id, ref_id)
+
+    # Moves `child_id` under `parent_id`, before `ref_id` or last when no
+    # child has that handle. Every tree change goes through the DOM capability.
+    # Inserting a node into itself or into its own subtree is a DOM
+    # HierarchyRequestError: the script stops before any detach, so the tree
+    # stays unchanged and no mutation record is published.
+    me _insert_child_op(op: text, parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
         if val Some(parent) = self._find_node(parent_id):
             if val Some(child) = self._find_node(child_id):
+                if dom_subtree_contains(child, parent_id):
+                    self._halt("SimpleScript: HierarchyRequestError: {op}")
+                    return SimpleScriptVal.none()
                 # Detach from previous live parent if any
                 val old_parent_id = _ss_find_parent_id(self.dom, child_id)
                 if old_parent_id >= 0:
                     if val Some(old_parent) = self._find_node(old_parent_id):
-                        var kept: [BeDomNode] = []
-                        for c in old_parent.children:
-                            if c.node_id != child_id:
-                                kept.push(c)
-                        self._commit_node(be_dom_set_children(old_parent, kept))
-                self._remove_staged_root(child_id)
+                        val detached = self.dom_ctx.remove_child(old_parent, child_id)
+                        if self._dom_denied():
+                            return SimpleScriptVal.none()
+                        self._commit_node(detached)
                 if val Some(fresh_parent) = self._find_node(parent_id):
-                    var updated_child = child
-                    updated_child.parent_id = parent_id
-                    var next_children = fresh_parent.children
-                    next_children.push(updated_child)
-                    self._commit_node(be_dom_set_children(fresh_parent, next_children))
-                    self.structural_dirty = true
-                    self.node_cache_valid = false
-                    return SimpleScriptVal.dom(child_id)
-        SimpleScriptVal.none()
-
-    me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
-        if not self.dom_ctx.admit_mutation():
-            val _ = self._dom_denied()
-            return SimpleScriptVal.none()
-        if ref_id < 0:
-            return self._append_child(parent_id, child_id)
-        if val Some(parent) = self._find_node(parent_id):
-            if val Some(child) = self._find_node(child_id):
-                val old_parent_id = _ss_find_parent_id(self.dom, child_id)
-                if old_parent_id >= 0:
-                    if val Some(old_parent) = self._find_node(old_parent_id):
-                        var kept: [BeDomNode] = []
-                        for c in old_parent.children:
-                            if c.node_id != child_id:
-                                kept.push(c)
-                        self._commit_node(be_dom_set_children(old_parent, kept))
-                self._remove_staged_root(child_id)
-                if val Some(fresh_parent) = self._find_node(parent_id):
-                    var updated_child = child
-                    updated_child.parent_id = parent_id
-                    var next_children: [BeDomNode] = []
-                    var inserted = false
-                    for c in fresh_parent.children:
-                        if c.node_id == ref_id and not inserted:
-                            next_children.push(updated_child)
-                            inserted = true
-                        next_children.push(c)
-                    if not inserted:
-                        next_children.push(updated_child)
-                    self._commit_node(be_dom_set_children(fresh_parent, next_children))
+                    val updated = self.dom_ctx.insert_child(fresh_parent, child, ref_id)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    # A created node leaves the staged list only once the
+                    # insert is admitted; a refused one stays detached.
+                    self._remove_staged_root(child_id)
+                    self._commit_node(updated)
                     self.structural_dirty = true
                     self.node_cache_valid = false
                     return SimpleScriptVal.dom(child_id)
@@ -1884,13 +1914,14 @@ impl SimpleScriptDomVm:
             val _ = self._dom_denied()
             return SimpleScriptVal.none()
         if val Some(parent) = self._find_node(parent_id):
-            var kept: [BeDomNode] = []
-            for c in parent.children:
-                if c.node_id != child_id:
-                    kept.push(c)
-            self._commit_node(be_dom_set_children(parent, kept))
-            self.structural_dirty = true
-            self.node_cache_valid = false
+            val before = self.dom_ctx.mutations.len()
+            val updated = self.dom_ctx.remove_child(parent, child_id)
+            if self._dom_denied():
+                return SimpleScriptVal.none()
+            if self.dom_ctx.mutations.len() > before:
+                self._commit_node(updated)
+                self.structural_dirty = true
+                self.node_cache_valid = false
             return SimpleScriptVal.dom(child_id)
         SimpleScriptVal.none()
 
@@ -2633,7 +2664,11 @@ impl SimpleScriptDomVm:
                 if prop == "clientHeight":
                     val raw_ch = be_dom_get_attr(n, "data-client-height").trim()
                     return SimpleScriptVal.from_int(raw_ch.parse_i64() ?? 0)
-                if prop == "textContent" or prop == "innerText": return SimpleScriptVal.from_text(be_dom_get_text_content(n))
+                if prop == "textContent" or prop == "innerText":
+                    val text_now = self.dom_ctx.get_text(n)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    return SimpleScriptVal.from_text(text_now)
                 if prop == "innerHTML": return SimpleScriptVal.from_text(be_dom_serialize_children(n))
                 if prop == "style": return SimpleScriptVal.obj("style", n.node_id)
                 if prop == "classList": return SimpleScriptVal.obj("classlist", n.node_id)

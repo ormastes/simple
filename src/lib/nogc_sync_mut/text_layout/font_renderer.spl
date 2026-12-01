@@ -17,6 +17,7 @@
 # second concurrently-live face/size) uses a small bounded overflow list
 # (native Dict.get()/.len() are unreliable per doc/07_guide/language/
 # dict_native_pitfalls.md -- plain arrays + counters only).
+
 val _ADV_ASCII_LO: i32 = 32
 val _ADV_ASCII_HI: i32 = 126
 val _ADV_ASCII_SPAN: i32 = 95
@@ -40,15 +41,35 @@ var _adv_ascii_identity: [text] = []
 var _adv_ascii_size: [i32] = []
 var _adv_ascii_vals: [[i32]] = []
 var _adv_ascii_cursor: i32 = 0
+var _fr_tables_ready: bool = false
 
-fn _adv_ascii_ensure():
-    if _adv_ascii_size.len() == 0:
-        _adv_ascii_identity = [""; 8]
-        _adv_ascii_size = [-1; 8]
-        _adv_ascii_vals = [[-1; 95]; 8]
+fn _ensure_font_renderer_tables():
+    if _fr_tables_ready:
+        return
+    _fr_tables_ready = true
+    _adv_ascii_identity = ["", "", "", "", "", "", "", ""]
+    _adv_ascii_size = [-1, -1, -1, -1, -1, -1, -1, -1]
+    _adv_ascii_vals = [
+        [-1; 95], [-1; 95], [-1; 95], [-1; 95],
+        [-1; 95], [-1; 95], [-1; 95], [-1; 95]
+    ]
+    _gid_identity = ["", "", "", ""]
+    _gid_vals = [[0; 95], [0; 95], [0; 95], [0; 95]]
+    _gid_kern = [[0], [0], [0], [0]]
+    _advw_identity = ["", "", "", "", "", "", "", ""]
+    _advw_size = [0, 0, 0, 0, 0, 0, 0, 0]
+    _advw_vals = [
+        [0; 95], [0; 95], [0; 95], [0; 95],
+        [0; 95], [0; 95], [0; 95], [0; 95]
+    ]
+    _advw_px = [
+        [0; 95], [0; 95], [0; 95], [0; 95],
+        [0; 95], [0; 95], [0; 95], [0; 95]
+    ]
+    _kern_ascii_vals = [_KERN_EMPTY; 72200]
 
 fn _adv_ascii_slot(identity: text, font_size: i32) -> i32:
-    _adv_ascii_ensure()
+    _ensure_font_renderer_tables()
     var i: i32 = 0
     while i < _ADV_ASCII_SLOTS:  # cpu-lane-loop-ok: scans the 8 fixed ASCII advance-cache buckets for a matching (face identity, size) pair
         if _adv_ascii_size[i] == font_size and _adv_ascii_identity[i] == identity:
@@ -83,10 +104,7 @@ var _gid_kern: [[i64]] = []
 var _gid_cursor: i32 = 0
 
 fn _gid_ensure():
-    if _gid_identity.len() == 0:
-        _gid_identity = [""; 4]
-        _gid_vals = [[0; 95]; 4]
-        _gid_kern = [[0]; 4]
+    _ensure_font_renderer_tables()
 
 fn _gid_slot(identity: text) -> i32:
     _gid_ensure()
@@ -99,6 +117,7 @@ fn _gid_slot(identity: text) -> i32:
 
 # Warm one face's ASCII glyph ids from a single cmap parse. Returns the slot.
 fn _gid_warm(identity: text, blob: [u8]) -> i32:
+    _ensure_font_renderer_tables()
     if identity == "" or blob.len() == 0:
         return -1
     val existing = _gid_slot(identity)
@@ -141,11 +160,7 @@ var _advw_px: [[i64]] = []
 var _advw_cursor: i32 = 0
 
 fn _advw_ensure():
-    if _advw_size.len() == 0:
-        _advw_identity = [""; 8]
-        _advw_size = [0; 8]
-        _advw_vals = [[0; 95]; 8]
-        _advw_px = [[0; 95]; 8]
+    _ensure_font_renderer_tables()
 
 fn _advw_slot(identity: text, size: i32) -> i32:
     _advw_ensure()
@@ -160,6 +175,7 @@ fn _advw_slot(identity: text, size: i32) -> i32:
 # glyph ids come from the already-warmed `_gid_vals` slot, so no cmap work is
 # repeated here either. Returns the slot.
 fn _advw_warm(identity: text, size: i32, gid_slot: i32, blob: [u8]) -> i32:
+    _ensure_font_renderer_tables()
     if identity == "" or blob.len() == 0 or gid_slot < 0:
         return -1
     val existing = _advw_slot(identity, size)
@@ -218,8 +234,7 @@ val _KERN_SQUARE: i32 = 9025          # 95 * 95
 var _kern_ascii_vals: [i32] = []
 
 fn _kern_ascii_ensure():
-    if _kern_ascii_vals.len() == 0:
-        _kern_ascii_vals = [_KERN_EMPTY; 72200]   # 8 slots * 9025
+    _ensure_font_renderer_tables()
 
 # Clear one slot's kern square. Called only when the advance cache evicts that
 # slot to a different (identity, size) pair, which is rare.
@@ -274,7 +289,7 @@ fn _run_memo_store(identity: text, font_size: i32, content: text, advances: [i32
 fn _adv_cache_lookup_slot(slot: i32, codepoint: i32) -> i32:
     if slot < 0 or codepoint < _ADV_ASCII_LO or codepoint > _ADV_ASCII_HI:
         return -1
-    _adv_ascii_ensure()
+    _ensure_font_renderer_tables()
     _adv_ascii_vals[slot][codepoint - _ADV_ASCII_LO]
 
 fn _kern_cache_lookup_slot(slot: i32, left: i32, right: i32) -> i32:
@@ -462,6 +477,7 @@ fn _adv_cache_lookup(identity: text, font_size: i32, codepoint: i32) -> i32:
     -1
 
 fn _adv_cache_store(identity: text, font_size: i32, codepoint: i32, advance: i32):
+    _ensure_font_renderer_tables()
     if advance <= 0:
         return
     if codepoint >= _ADV_ASCII_LO and codepoint <= _ADV_ASCII_HI:
@@ -2272,7 +2288,8 @@ class FontRenderer:
             var placed: i64 = 0
             var k: i64 = 0
             while k <= n:
-                pens[k] = pens[k] + extra
+                val next_pen = pens[k] + extra
+                pens[k] = next_pen
                 whole[k] = placed
                 val gap = pens[k] - placed * 1000
                 if gap > 3000 or gap < -3000:

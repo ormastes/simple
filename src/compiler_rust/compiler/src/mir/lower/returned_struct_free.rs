@@ -149,7 +149,7 @@ fn def_returns_fresh(def: &HirFunction, ret: TypeId, param_copied: &dyn Fn(&HirF
 
 /// The first `Let` of `idx`, searching nested lists and block expressions
 /// (not deferred bodies such as lambdas).
-fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
+pub(super) fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
     let mut found = None;
     visit_lists(stmts, &mut |list| {
         if found.is_none() {
@@ -240,7 +240,7 @@ fn expr_has_transient_scope_call(e: &HirExpr) -> bool {
     children.into_iter().any(expr_has_transient_scope_call)
 }
 
-fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
+pub(super) fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
     let mut found = false;
     visit_lists(stmts, &mut |list| {
         if found {
@@ -267,7 +267,7 @@ fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
 /// overwrite, or a void function's end). The seed accepts
 /// `fn f() -> Memo: make(5); x = 3` and returns `make(5)`, so a trailing
 /// non-`Expr` statement does not end the value.
-fn collect_discarded_calls(
+pub(super) fn collect_discarded_calls(
     stmts: &[HirStmt],
     value_dead_after: bool,
     fresh: &HashMap<String, TypeId>,

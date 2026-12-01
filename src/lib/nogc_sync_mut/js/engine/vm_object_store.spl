@@ -7,6 +7,10 @@ use std.js.types.js_types.{JsValue, JsObject, JsProperty}
 # its own slot list instead of the text-keyed dict (see find_prop_slot).
 val OBJ_SHORT_SLOT_LIMIT = 8
 
+# Owner id of a slot detached by truncate_array: no object ever has it, the
+# slot index skips it, and collect_unreachable drops it.
+val DEAD_SLOT_OWNER: i64 = -7
+
 class ObjectStore:
     next_id: i64
     prop_obj_ids: [i64]
@@ -117,6 +121,9 @@ impl ObjectStore:
         var i = self.prop_slot_indexed
         while i < n:
             val obj_id = self.prop_obj_ids[i]
+            if obj_id == DEAD_SLOT_OWNER:
+                i = i + 1
+                continue
             self.prop_slot_index[_prop_slot_key(obj_id, self.prop_keys[i])] = i
             if obj_id >= 1 and obj_id < self.next_id + n:
                 while self.obj_slots_by_id.len() <= obj_id:
@@ -349,6 +356,9 @@ impl ObjectStore:
     # the seed interpreter drops a nested `self.object_store.<array>.push(x)` /
     # `[i] = x` made from another class's `me` method (the array is read as a
     # copy), while a `me` call on the nested store mutates it in place.
+    me set_slot_enumerable(i: i64, enumerable: bool):
+        self.prop_enumerables[i] = enumerable
+
     me update_slot(i: i64, value: JsValue):
         self.prop_values[i] = value
         self.prop_ref_tags[i] = 0
@@ -398,6 +408,29 @@ impl ObjectStore:
                 self.prop_configurables.remove(s)
             i = i - 1
         self.reindex_prop_slots()
+
+    # Drop every index slot `k >= new_len` of an array (pop / shift / splice /
+    # `a.length = n`). The slots are detached in place — their owner becomes
+    # DEAD_SLOT_OWNER and they leave the per-object list and the key index —
+    # so the cost is O(slots of this array), not the O(all slots) shrink +
+    # full reindex remove_property pays. Detached slots are dropped by the
+    # next collect_unreachable compaction.
+    me truncate_array(arr_id: i64, new_len: i64):
+        self.sync_prop_slots()
+        val slots = self.object_slots(arr_id)
+        var kept: [i64] = []
+        var dropped = 0
+        for s in slots:
+            val idx = self.prop_keys[s].parse_int() ?? -1
+            if idx >= new_len and self.prop_keys[s] == "{idx}":
+                self.prop_slot_index[_prop_slot_key(arr_id, self.prop_keys[s])] = -1
+                self.prop_obj_ids[s] = DEAD_SLOT_OWNER
+                dropped = dropped + 1
+            else:
+                kept.push(s)
+        if dropped > 0 and arr_id >= 1 and arr_id < self.obj_slots_by_id.len():
+            self.obj_slots_by_id[arr_id] = kept
+            self.obj_slot_counts[arr_id] = kept.len()
 
     me array_length(arr_id: i64) -> i64:
         # Only this object's slots can hold its element keys.

@@ -52,7 +52,7 @@ static void counted_free(void* p) { if (p) freed++; free(p); }
 #define RT_OWNED_HOST_FREE counted_free
 static void owned_win_close(HANDLE* p) { if (*p && *p != INVALID_HANDLE_VALUE) closed++; *p = NULL; }
 static void owned_win_lease_error(OwnedWinLease* s, int e) { if (!s->runtime_error) s->runtime_error = e; }
-static int owned_win_random_token(RtOwnedProcessTokenV2* t) { t->high = 1; t->low = 2; return 1; }
+static int owned_win_random_token(RtOwnedProcessTokenV2* t) { t->high = UINT64_C(0x0123456789abcdef); t->low = UINT64_C(0xfedcba9876543210); return 1; }
 static DWORD GetLastError(void) { return last_error; }
 static int CancelIoEx(HANDLE h, OVERLAPPED* o) { (void)h; (void)o; cancellations++; return 1; }
 static int GetOverlappedResult(HANDLE h, OVERLAPPED* o, DWORD* n, int wait) {
@@ -66,7 +66,7 @@ static int WriteFile(HANDLE h, const void* p, DWORD n, DWORD* wrote, OVERLAPPED*
 }
 static HANDLE CreateNamedPipeW(const WCHAR* name, DWORD mode, DWORD pipe_mode,
     DWORD instances, DWORD out, DWORD in, DWORD timeout, void* security) {
-    assert(wcsstr(name, L"\\\\.\\pipe\\simple-owned-input-") == name);
+    assert(wcscmp(name, L"\\\\.\\pipe\\simple-owned-input-0123456789abcdeffedcba9876543210") == 0);
     assert(mode == (PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE));
     assert(pipe_mode == PIPE_REJECT_REMOTE_CLIENTS && instances == 1 && out == 16384 && in == 16384);
     assert(!timeout && !security); return (HANDLE)(uintptr_t)1;

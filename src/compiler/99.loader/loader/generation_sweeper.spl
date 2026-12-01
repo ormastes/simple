@@ -1,7 +1,8 @@
-# Generation Sweeper — epoch-based LRU eviction for JIT symbols.
+# Generation Sweeper — epoch-based stale-candidate tracking for JIT symbols.
 #
 # Tracks last-used epoch per symbol. Symbols not used within `max_age`
-# epochs are candidates for eviction via SharedExecMapper.unmap_symbol.
+# epochs remain candidates. Age does not prove that native frames, callbacks,
+# exports or direct callers have drained, so this owner never unmaps code.
 #
 # Primary use: reclaim stale JIT-compiled code pages in long-running
 # processes (REPL, server) where modules are loaded/unloaded over time.
@@ -9,7 +10,7 @@
 # Integration:
 #   - sweeper_mark_used(symbol) called on each symbol resolution
 #   - sweeper_advance_epoch() called periodically (e.g., every N calls)
-#   - sweeper_sweep() finds and unmaps stale symbols
+#   - sweeper_sweep() forgets stale tracking only when the mapping is absent
 
 use .object_mapper.{SharedExecMapper}
 
@@ -69,13 +70,12 @@ fn sweeper_mark_used(self: GenerationSweeper, symbol: text):
     self.symbol_last_used[symbol] = self.current_epoch
 
 # ============================================================================
-# Sweep — find and unmap stale symbols
+# Sweep — retain mapped candidates until a lifetime owner admits reclamation
 # ============================================================================
 
 fn sweeper_sweep(self: GenerationSweeper, exec_mapper: SharedExecMapper, jit_origin: Dict<text, text>) -> i64:
-    """Find symbols older than max_age and unmap them. Returns count freed."""
+    """Forget absent stale entries; retain mapped code. Returns count freed."""
     val threshold = self.current_epoch - self.config.max_age
-    var freed: i64 = 0
 
     # Collect stale symbols first (cannot modify dict during iteration).
     var stale: [text] = []
@@ -96,20 +96,10 @@ fn sweeper_sweep(self: GenerationSweeper, exec_mapper: SharedExecMapper, jit_ori
             else:
                 stale = stale.push(symbol)
 
-    # Unmap and remove stale symbols.
+    # No lease/drain evidence is available here. Do not even request unmapping:
+    # a symbol may have been resolved once and still be executing much later.
     for symbol in stale:
-        var retire_tracking = false
-        if exec_mapper.unmap_symbol(symbol):
-            freed = freed + 1
-            retire_tracking = true
-            if self.config.verbose:
-                print "[sweeper] evicted stale symbol: {symbol} (age > {self.config.max_age})"
-        elif not exec_mapper.get_record(symbol).?:
-            # A symbol already absent from the mapper needs no retry.
-            retire_tracking = true
-        # A failed native free remains mapped and must stay eligible for a
-        # later sweep; never report or forget an unsuccessful eviction.
-        if retire_tracking:
+        if not exec_mapper.get_record(symbol).?:
             # `Dict.remove(k)` returns a NEW dict interpreted but the REMOVED VALUE
             # natively (rt_dict_remove); assigning it back destroys the map on the
             # compiled lane. Rebuild without the key. See doc/08_tracking/bug/
@@ -121,7 +111,7 @@ fn sweeper_sweep(self: GenerationSweeper, exec_mapper: SharedExecMapper, jit_ori
             self.symbol_last_used = _kept_self_symbol_last_used
             self.tracked_count = self.tracked_count - 1
 
-    freed
+    0
 
 # ============================================================================
 # Query

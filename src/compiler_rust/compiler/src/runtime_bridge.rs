@@ -189,6 +189,27 @@ pub fn runtime_to_value(rv: RuntimeValue) -> Value {
     object_bridge::with_crossing(|| runtime_to_value_inner(rv))
 }
 
+thread_local! {
+    /// Nesting of the `runtime_to_value_inner` calls running on this thread,
+    /// the depth at which they stop, and whether one stopped.
+    static TO_VALUE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TO_VALUE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static TO_VALUE_CUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `runtime_to_value` for a value the host does not trust (JIT sandbox
+/// results): `None` when it nests deeper than `max_depth`, instead of
+/// recursing past the host stack.
+pub fn runtime_to_value_bounded(rv: RuntimeValue, max_depth: usize) -> Option<Value> {
+    let base = TO_VALUE_DEPTH.with(|depth| depth.get());
+    let previous = TO_VALUE_LIMIT.with(|limit| limit.replace(base.saturating_add(max_depth)));
+    let was_cut = TO_VALUE_CUT.with(|cut| cut.replace(false));
+    let value = runtime_to_value(rv);
+    TO_VALUE_LIMIT.with(|limit| limit.set(previous));
+    let cut = TO_VALUE_CUT.with(|cut| cut.replace(was_cut));
+    (!cut).then_some(value)
+}
+
 /// Class instances and struct values across the interpreter <-> native
 /// boundary.
 ///
@@ -459,6 +480,23 @@ fn values_to_runtime_array<'a>(items: impl IntoIterator<Item = &'a Value>) -> Ru
 
 /// Convert a RuntimeValue to an interpreter Value (one level; see `runtime_to_value`).
 fn runtime_to_value_inner(rv: RuntimeValue) -> Value {
+    struct Level;
+    impl Drop for Level {
+        fn drop(&mut self) {
+            TO_VALUE_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+    let depth = TO_VALUE_DEPTH.with(|depth| depth.get());
+    if depth >= TO_VALUE_LIMIT.with(|limit| limit.get()) {
+        TO_VALUE_CUT.with(|cut| cut.set(true));
+        return Value::Nil;
+    }
+    TO_VALUE_DEPTH.with(|d| d.set(depth + 1));
+    let _level = Level;
+    runtime_to_value_level(rv)
+}
+
+fn runtime_to_value_level(rv: RuntimeValue) -> Value {
     use simple_runtime::value::tags as rt_tags;
 
     // Full-precision floats use HeapObjectType::Float at erased/Any/container

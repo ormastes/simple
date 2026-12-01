@@ -5,8 +5,8 @@
 # JitHotspotPlan facts that drive the tiered JIT compile decision.
 #
 # Design: sprof records arrive as (function_name: text, call_count: i64).
-# Source text is empty for externally-profiled functions (JIT cannot re-
-# specialize without it, so eligible=false unless source is supplied).
+# Source text may accompany observations, but neither source nor counters
+# establish typed MIR, deoptimization state or semantic rewrite proofs.
 #
 # This bridge satisfies Win 3 of the compiler_perf_codegen plan:
 #   doc/03_plan/compiler/perf/pure_simple_profile_guided_executable_optimization_2026-06-01.md
@@ -44,7 +44,7 @@ pub fn sprof_hotspot_new(function_name: text, call_count: i64) -> SprofHotspot:
     )
 
 pub fn sprof_hotspot_with_source(function_name: text, call_count: i64, source: text) -> SprofHotspot:
-    """Create a hotspot record with JIT source for potential specialization."""
+    """Retain source as an advisory input for later compiler validation."""
     SprofHotspot(
         function_name: function_name,
         call_count: call_count,
@@ -58,20 +58,18 @@ pub fn sprof_hotspot_with_source(function_name: text, call_count: i64, source: t
 pub fn sprof_hotspot_to_profile(h: SprofHotspot) -> FunctionProfile:
     """Convert a compiler-side sprof record to a FunctionProfile for JIT planning.
 
-    typed_mir and safe_deopt are set to true when source is provided (the
-    compiler has full type information for its own source). When source is
-    empty (external profile), they are false — the plan will be ineligible
-    but the call_count is still recorded for layout/ordering decisions.
+    Imported source is not compiler-issued analysis evidence. Both proof
+    flags remain false; counts and source stay available for layout,
+    scheduling and an independent baseline compilation request.
     """
-    val has_source = h.source.len() > 0
     FunctionProfile(
         name: h.function_name,
         call_count: h.call_count,
         tier: JitTier.Interpreted,
         compile_time_ms: 0.0,
         source: h.source,
-        typed_mir: has_source,
-        safe_deopt: has_source,
+        typed_mir: false,
+        safe_deopt: false,
         hotspot_specialized_source: "",
         hotspot_semantic_proof: false,
         var_facts: jit_var_optimization_facts_none()
@@ -80,16 +78,16 @@ pub fn sprof_hotspot_to_profile(h: SprofHotspot) -> FunctionProfile:
 pub fn sprof_hotspot_plan(h: SprofHotspot, config: TieredJitConfig) -> text:
     """Return the eligibility reason for a sprof-derived hotspot plan.
 
-    Returns "ready" when the function is hot and has source; returns the
-    blocking reason otherwise. Callers use this to decide whether to
-    enqueue a JIT compile.
+    A hot source-bearing observation still reports missing typed_mir.
+    This is optimization admission, separate from requesting a compiler
+    to validate the original source for baseline execution.
     """
     val profile = sprof_hotspot_to_profile(h)
     val plan = jit_hotspot_plan_from_profile(profile, config, profile.typed_mir, profile.safe_deopt)
     plan.reason
 
 pub fn sprof_hotspot_is_eligible(h: SprofHotspot, config: TieredJitConfig) -> bool:
-    """Returns true if this sprof record meets the hotspot threshold and has source."""
+    """Check optimization admission; observations alone cannot authorize it."""
     val profile = sprof_hotspot_to_profile(h)
     val plan = jit_hotspot_plan_from_profile(profile, config, profile.typed_mir, profile.safe_deopt)
     plan.eligible

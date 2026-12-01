@@ -22,12 +22,18 @@ pub extern "C" fn rt_value_compare(a: RuntimeValue, b: RuntimeValue) -> i64 {
 }
 #[no_mangle]
 pub extern "C" fn rt_native_eq(a: i64, b: i64) -> i64 {
-    if a == b {
-        return 1;
-    }
-
     let au = a as u64;
     let bu = b as u64;
+    if a == b {
+        // Identical words are equal unless they are one heap-boxed NaN
+        // float, which `value_eq` rejects. Non-heap words (raw scalars
+        // reach this compare too) keep the identity answer.
+        if au & tags::TAG_MASK != tags::TAG_HEAP {
+            return 1;
+        }
+        return rt_value_eq(RuntimeValue::from_raw(au), RuntimeValue::from_raw(bu)) as i64;
+    }
+
     if (au & tags::TAG_MASK) == tags::TAG_HEAP && (bu & tags::TAG_MASK) == tags::TAG_HEAP {
         return rt_value_eq(RuntimeValue::from_raw(au), RuntimeValue::from_raw(bu)) as i64;
     }
@@ -224,7 +230,9 @@ fn value_hash_inner(v: RuntimeValue, depth: u32) -> u64 {
 
 fn value_eq_inner(a: RuntimeValue, b: RuntimeValue, visited: &mut Vec<(usize, usize)>) -> bool {
     if a.to_raw() == b.to_raw() {
-        return true;
+        // One handle to a NaN float is still unequal to itself, as `==` on
+        // f64 is: an `any` holding NaN must not find itself in `contains`.
+        return !a.as_heap_float_ptr().is_some_and(|p| unsafe { (*p).value }.is_nan());
     }
 
     // One registry probe per operand. `is_float`/`as_heap_u64`/`heap_type`/
@@ -281,7 +289,14 @@ unsafe fn heap_value_eq(
 ) -> bool {
     match (ta, tb) {
         (Some(HeapObjectType::String), Some(HeapObjectType::String)) => {
-            (*typed::<RuntimeString>(a)).as_bytes() == (*typed::<RuntimeString>(b)).as_bytes()
+            let (left, right) = ((*typed::<RuntimeString>(a)).as_bytes(), (*typed::<RuntimeString>(b)).as_bytes());
+            // An element loop of text comparisons is the costliest thing one
+            // runtime call can do: the sandbox deadline is read every
+            // `POLL_WORK` bytes compared.
+            if left.len() == right.len() {
+                crate::sandbox_exit::charge(left.len());
+            }
+            left == right
         }
         (Some(HeapObjectType::Int), Some(HeapObjectType::Int)) => {
             (*typed::<HeapInt>(a)).value == (*typed::<HeapInt>(b)).value
@@ -294,6 +309,7 @@ unsafe fn heap_value_eq(
                 && value_eq_inner((*ea).payload, (*eb).payload, visited)
         }
         (Some(HeapObjectType::Array), Some(HeapObjectType::Array)) => {
+            crate::sandbox_exit::charge((*typed::<RuntimeArray>(a)).len as usize);
             array_eq(typed::<RuntimeArray>(a), typed::<RuntimeArray>(b), visited)
         }
         (Some(HeapObjectType::Object), Some(HeapObjectType::Object)) => {
@@ -542,7 +558,11 @@ fn value_compare(a: RuntimeValue, b: RuntimeValue) -> i64 {
 fn compare_heap_strings(a: RuntimeValue, b: RuntimeValue) -> Option<i64> {
     let sa = get_typed_ptr::<RuntimeString>(a, HeapObjectType::String)?;
     let sb = get_typed_ptr::<RuntimeString>(b, HeapObjectType::String)?;
-    unsafe { Some(compare_bytes((*sa).as_bytes(), (*sb).as_bytes())) }
+    unsafe {
+        let (left, right) = ((*sa).as_bytes(), (*sb).as_bytes());
+        crate::sandbox_exit::charge(left.len().min(right.len()));
+        Some(compare_bytes(left, right))
+    }
 }
 
 fn compare_bytes(a: &[u8], b: &[u8]) -> i64 {
