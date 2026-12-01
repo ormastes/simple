@@ -1,0 +1,157 @@
+#![allow(primitive_api)] # Raw JIT handles, module ids and status codes of the seed IR-entry externs
+# Purpose and audience: end-to-end specification of the seed IR entry
+# (`rt_jit_compile_ir` and friends) for engineers building a language provider
+# on JIR v1. A module built by the pure-Simple producer is compiled by the seed,
+# entered natively, and proven entered by a counter that generated code owns.
+# @tag:in-development
+# Tracks: TODO 663 - needs a deployed seed that carries rt_jit_compile_ir; on an
+# older seed every example fails with an unknown extern.
+# @cover src/lib/common/exec_contract/jir_v1.spl
+# @req REQ-SSPEC-LIB
+# design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md (sections 8, 9)
+# Seed side: src/compiler_rust/compiler/src/interpreter_extern/jit_jir.rs
+
+"""
+Seed IR Entry Specification
+
+The seed re-validates a JIR v1 container, lowers it to MIR and compiles it. A
+refused module compiles nothing and answers a stable `E-JIR-<code>`.
+
+Evidence level reached here is **E3**: the entry count is incremented by an
+instruction sequence in the compiled function's own prologue and read back
+through `rt_jit_entry_count`. A returned value alone would not be evidence,
+because an interpreter computes the same value.
+
+Run (seed with the IR entry): `simple test test/01_unit/jit/jir_seed_entry_spec.spl`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.common.exec_contract.jir_v1.*
+
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_create() -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_cleanup(handle: i64) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_compile_ir(handle: i64, module_id: i64, module: [u8], limits: [u8]) -> text
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_ir_function_count(handle: i64, module_id: i64) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_call_desc(handle: i64, module_id: i64, function_index: i64, desc: [u8], args: [i64]) -> [i64]
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_entry_count(handle: i64, module_id: i64, function_index: i64) -> i64
+
+fn i64_to_i64() -> JirSignature:
+    JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_I64)
+
+# sum_to(n) = 1 + 2 + ... + n as a counted loop.
+fn sum_to_module(entry_counter: bool) -> JirModule:
+    val function = JirFunction(signature: 0,
+        locals: [JIR_TYPE_I64, JIR_TYPE_I64, JIR_TYPE_BOOL, JIR_TYPE_I64],
+        blocks: [
+            JirBlock(insts: [jir_const_i64(1, 0), jir_const_i64(2, 0), jir_const_i64(4, 1)], term: jir_jump(1)),
+            JirBlock(insts: [jir_op(JIR_OP_LT_S, 3, 2, 0)], term: jir_branch(3, 2, 3)),
+            JirBlock(insts: [jir_op(JIR_OP_ADD, 2, 2, 4), jir_op(JIR_OP_ADD, 1, 1, 2)], term: jir_jump(1)),
+            JirBlock(insts: [], term: jir_ret(1))],
+        entry_counter: entry_counter)
+    JirModule(language: 4, semantic_version: 1, target_id: 5, host_abi_id: 6,
+        signatures: [i64_to_i64()], functions: [function])
+
+# div(a, b) = a / b, signed.
+fn div_module() -> JirModule:
+    val function = JirFunction(signature: 0, locals: [JIR_TYPE_I64],
+        blocks: [JirBlock(insts: [jir_op(JIR_OP_DIV_S, 2, 0, 1)], term: jir_ret(2))],
+        entry_counter: true)
+    JirModule(language: 4, semantic_version: 1, target_id: 5, host_abi_id: 6,
+        signatures: [JirSignature(params: [JIR_TYPE_I64, JIR_TYPE_I64], result: JIR_TYPE_I64)],
+        functions: [function])
+
+describe "seed IR entry":
+    # @manual scenario evidence
+    """
+    Compile from JIR, enter natively, prove entry with a generated-code counter.
+    """
+    it "runs a JIR loop natively and counts each entry in generated code (E3)":
+        # @req REQ-SSPEC-LIB
+        step("compile the validated sum_to module with the evidence flag")
+        val module = sum_to_module(true)
+        expect(jir_validate(module, jir_limits_hard())).to_equal(0)
+        val handle = rt_jit_create()
+        expect(rt_jit_compile_ir(handle, 1, jir_encode(module), [])).to_equal("")
+        expect(rt_jit_ir_function_count(handle, 1)).to_equal(1)
+        expect(rt_jit_entry_count(handle, 1, 0)).to_equal(0)
+        step("call it with inputs computed at run time")
+        val desc = jir_call_descriptor(i64_to_i64())
+        var calls = 0
+        for n in [0, 1, 10, 100, 1000]:
+            val result = rt_jit_call_desc(handle, 1, 0, desc, [n])
+            # oracle: closed form n * (n + 1) / 2
+            expect(result).to_equal([0, n * (n + 1) / 2])
+            calls = calls + 1
+            expect(rt_jit_entry_count(handle, 1, 0)).to_equal(calls)
+        rt_jit_cleanup(handle)
+
+    it "reads zero entries for the same module compiled without the evidence flag":
+        # @req REQ-SSPEC-LIB
+        val handle = rt_jit_create()
+        expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(false)), [])).to_equal("")
+        val desc = jir_call_descriptor(i64_to_i64())
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [10])).to_equal([0, 55])
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [10])).to_equal([0, 55])
+        expect(rt_jit_entry_count(handle, 1, 0)).to_equal(0)
+        rt_jit_cleanup(handle)
+
+    it "compiles nothing from a refused module and answers a stable code":
+        # @req REQ-SSPEC-LIB
+        val handle = rt_jit_create()
+        var bytes = jir_encode(sum_to_module(true))
+        bytes[0] = 0x58u8
+        expect(rt_jit_compile_ir(handle, 1, bytes, [])).to_start_with("E-JIR-002")
+        expect(rt_jit_ir_function_count(handle, 1)).to_equal(-1)
+        step("a module the producer-side validator refuses is refused by the seed with the same code")
+        val untyped = JirModule(language: 4, semantic_version: 1, target_id: 5, host_abi_id: 6,
+            signatures: [i64_to_i64()],
+            functions: [JirFunction(signature: 0, locals: [JIR_TYPE_BOOL],
+                blocks: [JirBlock(insts: [jir_op(JIR_OP_ADD, 1, 0, 0)], term: jir_ret(0))], entry_counter: false)])
+        val code = jir_validate(untyped, jir_limits_hard())
+        expect(code).to_equal(JIR_E_OPERAND_TYPE)
+        expect(rt_jit_compile_ir(handle, 1, jir_encode(untyped), [])).to_start_with(jir_error_text(code))
+        expect(rt_jit_ir_function_count(handle, 1)).to_equal(-1)
+        step("the id is still free for a valid module")
+        expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(true)), [])).to_equal("")
+        expect(rt_jit_call_desc(handle, 1, 0, jir_call_descriptor(i64_to_i64()), [4])).to_equal([0, 10])
+        rt_jit_cleanup(handle)
+
+    it "refuses a module over the caller's limits":
+        # @req REQ-SSPEC-LIB
+        val handle = rt_jit_create()
+        val tight = jir_encode_limits(JirLimits(max_functions: 1, max_blocks: 3, max_instructions: 6, max_registers: 5))
+        expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(false)), tight)).to_start_with("E-JIR-012")
+        expect(rt_jit_ir_function_count(handle, 1)).to_equal(-1)
+        rt_jit_cleanup(handle)
+
+    it "traps on division by zero and on signed overflow instead of faulting the host":
+        # @req REQ-SSPEC-LIB
+        val handle = rt_jit_create()
+        val module = div_module()
+        expect(rt_jit_compile_ir(handle, 1, jir_encode(module), [])).to_equal("")
+        val desc = jir_call_descriptor(module.signatures[0])
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [84, 2])).to_equal([0, 42])
+        # oracle: trap 1 = integer divide by zero, trap 2 = integer overflow
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [84, 0])).to_equal([1, 0])
+        val min = 0 - 9223372036854775807 - 1
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [min, -1])).to_equal([2, 0])
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [-9, 3])).to_equal([0, -3])
+        # oracle: the trapping calls entered the function too
+        expect(rt_jit_entry_count(handle, 1, 0)).to_equal(4)
+        rt_jit_cleanup(handle)
+
+    it "refuses a call whose descriptor differs from the compiled signature":
+        # @req REQ-SSPEC-LIB
+        val handle = rt_jit_create()
+        expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(true)), [])).to_equal("")
+        val wrong = jir_call_descriptor(JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_BOOL))
+        expect(rt_jit_call_desc(handle, 1, 0, wrong, [3])).to_equal([-2, 0])
+        expect(rt_jit_entry_count(handle, 1, 0)).to_equal(0)
+        rt_jit_cleanup(handle)

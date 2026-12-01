@@ -15,13 +15,14 @@ use crate::mir::lower_to_mir;
 use crate::value::Value;
 use simple_parser::Parser;
 
-static JIT_INSTANCES: LazyLock<Mutex<HashMap<i64, LocalExecutionManager>>> =
+pub(super) static JIT_INSTANCES: LazyLock<Mutex<HashMap<i64, LocalExecutionManager>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static NEXT_HANDLE: LazyLock<Mutex<i64>> = LazyLock::new(|| Mutex::new(1));
 
 pub(crate) fn cleanup_handle(handle: i64) -> i64 {
     JIT_INSTANCES.lock().unwrap().remove(&handle);
+    super::jit_jir::forget_handle(handle);
     0
 }
 

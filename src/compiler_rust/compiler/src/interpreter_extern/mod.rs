@@ -108,6 +108,7 @@ pub mod capability_gap;
 pub mod coverage;
 pub mod cranelift;
 #[cfg(not(doctest))]
+pub mod jit_jir;
 pub mod jit_native;
 pub mod sandbox;
 pub mod mock_policy;
@@ -1969,6 +1970,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_is_macro_trace_enabled", system::rt_is_macro_trace_enabled);
     #[cfg(not(doctest))]
     {
+        insert_simple!("rt_jit_call_desc", jit_jir::rt_jit_call_desc);
+        insert_simple!("rt_jit_compile_ir", jit_jir::rt_jit_compile_ir);
+        insert_simple!("rt_jit_entry_count", jit_jir::rt_jit_entry_count);
+        insert_simple!("rt_jit_ir_function_count", jit_jir::rt_jit_ir_function_count);
         insert_simple!("rt_jit_backend_name", jit_native::rt_jit_backend_name);
         insert_simple!("rt_jit_call_i64_i64", jit_native::rt_jit_call_i64_i64);
         insert_simple!("rt_jit_call_i64", jit_native::rt_jit_call_i64);
