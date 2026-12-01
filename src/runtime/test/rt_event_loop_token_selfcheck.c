@@ -16,6 +16,10 @@
 int main(void){return 77;}
 #else
 #include <sys/socket.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/resource.h>
+#endif
 int main(void) {
     int sv[2];
     CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
@@ -38,6 +42,25 @@ int main(void) {
     CHECK(rt_event_loop_register(b, sv[1], 1, 444, 0) == 1);
     CHECK(rt_event_loop_deregister(b, sv[1]) == 1);
     CHECK(rt_event_loop_poll(b, 8, 0) == 0);
+#if defined(__linux__)
+    /* The old process-wide token table silently lost tokens above 65535. */
+    const int high_fd_min = 65536;
+    struct rlimit files;
+    CHECK(getrlimit(RLIMIT_NOFILE, &files) == 0);
+    if (files.rlim_cur > (rlim_t)high_fd_min) {
+        int high = fcntl(sv[0], F_DUPFD_CLOEXEC, high_fd_min);
+        CHECK(high >= high_fd_min);
+        CHECK(rt_event_loop_register(b, high, 0, 555, 0) == 1);
+        CHECK(rt_event_loop_poll(b, 8, 1000) == 1);
+        CHECK(rt_event_loop_poll_get_fd(0) == high);
+        CHECK(rt_event_loop_poll_get_token(0) == 555);
+        CHECK(rt_event_loop_deregister(b, high) == 1);
+        close(high);
+    } else {
+        fprintf(stderr, "SKIP high-fd epoll token case: RLIMIT_NOFILE <= %d\n",
+                high_fd_min);
+    }
+#endif
     CHECK(rt_event_loop_close(a) == 1); /* bool ABI: true on success */
     CHECK(rt_event_loop_close(b) == 1);
     CHECK(rt_event_loop_close(-1) == 0);
