@@ -86,3 +86,49 @@ Land the complete plan, TLDR and this candid status as documentation. Keep the
 source/spec candidates local until real execution and paired measurements can
 justify acceptance. Release tags/publication are outside this milestone.
 The full requested optimization and CPU/OS program remains open.
+
+## Continuation: source admission and final bounded probe
+
+The preceding goal turn made progress by landing the plan and preserving failed
+probes. This continuation checked the current candidates and fetched the release
+branch, then collected two distinct new diagnostics. No scenario or performance
+acceptance was executed, and no candidate source is landed.
+
+**Attempt 5, warm coordinator with boundary tracing:** terminated with
+`SCV-E-ADMISSION: untracked-membership-reconcile-failed`. Astra traced it to
+`src/app/compiler_entrypoint/inventory_events.spl`. The inventory had been
+captured before the sparse index was complete and retained 15,440 supposedly
+untracked paths. Only the two candidate specs were currently untracked. The
+reconciler attempted one Git command containing 15,438 removed paths and
+894,537 command-line characters. A read-only reconstruction failed on Windows
+with error 206 before Git ran. Adding the specs was not the direct cause.
+Preserve the stale inventory and blobs. See the
+[specific admission blocker](../../08_tracking/bug/scv_untracked_reconcile_windows_argv_2026-12-01.md).
+
+**Routing correction:** Astra inspected the retained producer's bootstrap source.
+The marked `run src/app/cli/native_build_worker.spl` command dispatches to a worker
+entry linked into that executable. The earlier phrase "source worker" described
+the command-line spelling and did not establish source interpretation. That
+spelling does not establish a compiler-to-interpreter routing root cause.
+
+**Attempt 6, in-process single-file route:** used the same identified producer,
+installed LLVM-MinGW CC, GNU target, runtime bundle and preserved cache, with
+`SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`, one positional Hello file, `--threads=1`,
+boundary tracing and no-fallback settings. It reported one source, parse/HIR,
+MIR optimization and AOP completion at about 35.8 s. The per-process trace then
+recorded codegen at 285.442 s, a 738-byte AOT object at 299.861 s and link start
+at 300.049 s. Runtime C compilation reached item 2 of 45 before the supervisor
+stop. The object remains in the preserved producer-bound cache; no executable
+or Hello output run was obtained. LLDB captured a sample with the main thread
+in `WaitForSingleObjectEx` and worker threads sleeping. That sample does not
+establish a deadlock or identify a responsible lock, scheduler or backend.
+LLDB detached before the supervisor stopped the owned process tree. This was
+an incomplete diagnostic build, not a natural successful compiler exit.
+
+The sixth attempt ends this investigation's build-retry budget. No seventh
+build is authorized by this report. Preserve `warm-trace.*`, `direct-trace.*`,
+`direct-build-trace.*`, `direct-stack.*`, supervisor records and producer-bound
+caches under `build/jit-loader-evidence/`. Further qualification needs completed
+runtime linking and an identified self-hosted full CLI/runner. Continuing this
+build investigation requires an explicitly extended retry budget. The original
+full CPU/OS and optimization requirements remain unchanged.
