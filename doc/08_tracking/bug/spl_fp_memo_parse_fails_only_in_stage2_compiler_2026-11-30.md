@@ -156,3 +156,38 @@ stat walk split it about evenly:
   split before any row is parsed: a resealed memo that is rejected at the
   count check already costs +14 MB.
 - **Stat walk:** the descriptor-stat path; Lane E is working on it.
+
+### Round 2 (2026-12-01): zero-copy load, one stat buffer
+
+The memo (schema v2, eight fields per row) is now validated and read in
+place by byte offset: no `split`, no per-row strings or structs; a hit
+allocates only its 64-byte digest. The walk uses one buffer for every stat
+(`descriptor_stat_snapshot_into_v1`, #13209/#13292). Stage 2 `da29f6b2` was
+built from release/1.0.0 at `e31b8472cb2`; the tip now builds. Warm hello,
+5 alternating runs:
+
+| binary | wall s | max RSS MB |
+|---|---|---|
+| before `7f05eeac` | 1.97-2.24 | 72.3-73.3 |
+| after `da29f6b2` | 0.51-0.54 | 88.5-88.9 |
+
+The wall time is now 4x lower, but RSS is still +15.6 MB against the +10 MB
+target. Per-phase RSS split (warm, KiB, from the trace):
+
+| root | memo load | walk (stat + lookup + manifest) |
+|---|---|---|
+| `src/compiler` (2,887) | +2,736 | +4,696 |
+| `src/lib` (10,015) | +9,604 | +15,196 |
+| `src/compiler/10.frontend` (226) | +56 | +1,252 |
+
+The before binary has no trace, so its own walk cost cannot be subtracted
+here. Its whole run peaks at 73 MB, starting from the same ~41 MB.
+
+Remaining suspects, unmeasured:
+- **`src/lib` load:** about four copies of the 2.3 MB memo: the
+  read-to-text conversion and the sidecar seal's file hash.
+- **Walk:** about 1.5 KB per file. Each file's `file_open` path conversion
+  and its manifest line (`path|size|digest`) are never freed. The manifest
+  line is kept in both binaries.
+- **Cold walk (no memo):** +72 MB for `src/lib`. That is the rehash plus
+  the second stat pass for the rewrite.
