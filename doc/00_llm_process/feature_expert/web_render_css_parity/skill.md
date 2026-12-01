@@ -7170,10 +7170,11 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   `_html_draw_ir_skip_ink_spans` (paint_layout.spl), which split the one
   underline rect into one rect per unclipped span (`device-rect` dx per span
   at k > 1).
-- **Band, fitted (not derived):** device [gap + k/4, gap + k/4 + t] below the
+- **Band, fitted (not derived):** device [gap + 0.5, gap + 0.5 + t] below the
   baseline, t the UNFLOORED thickness (font-size / 10 for `auto`). Shifts
-  0.25..0.375 x k fit all six measured rows (Liberation Sans 16/24/40 px at
-  k = 1 and 4); 0 fails 40 px at k = 1 by one column. Letter- and
+  0.25..0.8 device px, NOT scaled by k, fit all seven measured rows (Liberation
+  Sans 16/24/40 px at k = 1 and 4, 20 px letter-spaced at k = 4); 0 fails 40 px
+  at k = 1 and k/4 fails the letter-spaced row, each by one column. Letter- and
   word-spacing move each later glyph's intercept as paint's spaced pens do.
 - **Trap — `text-decoration-color` is not inherited.** It travels with the
   decoration from the element that declares `text-decoration`. A probe that
@@ -7184,10 +7185,10 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   `text_decoration_skip_ink_none` is an inherited Style field
   (`apply_authored_style_metadata`), not part of the `text-decoration`
   shorthand.
-- **Residual (measured, not fixed):** the `y` LEFT edge (its tail) cuts ~1
+- **Residual (measured, not fixed):** the `y` and `j` LEFT edges (their tails) cut ~1
   device px wider than Chrome at 20 px (Liberation with letter-spacing,
   DejaVu Sans without); no band shift or height fits it together with the
-  six rows above, so the remaining difference is elsewhere (candidate: Skia
+  seven rows above, so the remaining difference is elsewhere (candidate: Skia
   builds the intercept path at its canonical 64 px size with slight hinting,
   which can move the tail's y). Shaped runs and fallback-face runs get no
   cuts (the primary face's cmap would answer the wrong glyphs). Simple paints
@@ -7206,16 +7207,19 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   (`font_batch_center_marks` and the gray `ttf_*` lane both skip it). The
   CJK-fallback check still counts the two marks as CJK, unlike U+FE0F.
 - **Limits:** generated content (`content:`), input values and button labels
-  are not composed. `font: 'Noto Sans CJK JP'` does not resolve to the same
-  face as Chrome for Latin letters (thin `x`), and this engine's CJK glyphs
-  sit 2-3 device px off Chrome's at k = 4 (pre-existing), so the kana spec
-  compares composed and precomposed bands on the same engine.
+  are not composed. `font-family: 'Noto Sans CJK JP'` resolves here to Noto
+  Sans SC variable at `wght=100` (Draw IR `font-identity ...;axes=wght=100`),
+  a thin face; Chrome uses NotoSansCJK-Regular.ttc index 0. Kana glyphs
+  therefore differ from Chrome in face and weight (pre-existing font
+  resolution, not this lane), so the kana spec compares composed and
+  precomposed bands on the same engine. Its AC-4 (`キ` + U+3099 keeps the
+  mark's design placement) is red with the centring re-enabled.
 - **Probe without Python:** a scratch Node PNG/PPM reader prints the green
   column runs of an underline row (Chrome `--disable-gpu`, `#0f0` rule);
   intercept fits ran as a scratch `.spl` over `sfnt_glyph_band_intercepts_milli`
   scanning the band shift against every measured row at once.
-- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-3,
-  `kana_voicing_mark_compose_chrome159_spec.spl` AC-1..AC-3 (red on base
+- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-4 (AC-4: letter-spaced k = 4),
+  `kana_voicing_mark_compose_chrome159_spec.spl` AC-1..AC-4 (red on base
   151b7911bc9, green on the lane). `list_marker_italic_underline_paint_spec`
   AC-7 now accepts the split rule (`working anchor`: cut around the `g`).
 - **Catalog vs Chrome `--disable-gpu`** (scratch Node differ, px over tol 8,
