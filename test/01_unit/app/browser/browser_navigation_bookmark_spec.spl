@@ -1,0 +1,372 @@
+# @cover src/app/browser/navigation_controller.spl 85%
+# @cover src/app/browser/bookmark_store.spl 85%
+# @cover src/app/browser/interactive_shell.spl 80%
+# @req REQ-APP-BROWSER-NAV-001 REQ-APP-BROWSER-BOOKMARK-001 REQ-APP-BROWSER-SHELL-001
+"""
+# Simple Browser Navigation, Bookmarks, and Interactive Shell Spec
+
+**Category:** Browser / Shell
+**Status:** Active
+
+## Purpose and Audience
+
+Executable unit contract for Browser Lane B1:
+1. Single-truth navigation (`Go`, `Back`, `Forward`, `Refresh`/`Stop`),
+   editable `Address Input` (`address_draft`, click-to-focus, typing, Backspace,
+   Delete, Enter to Go, Escape to revert, `Cmd/Ctrl+L`), and top-level scheme
+   enforcement (`simple://home`, `http://`, `https://` only).
+2. `bookmarks.sdn` atomic persistence + fail-closed corruption handling +
+   explicit opt-in `export_bookmarks_json` / `import_bookmarks_json`.
+3. Shared `BrowserChromeLayout` bounds & pointer hit-testing, 2D `SoftwareBackend`
+   compositor buffer reuse, `gui_window.spl` isolation, and UI access hooks.
+"""
+
+use std.spec.{describe, it, expect, step}
+use common.ui.key_code.{
+    CANON_L, CANON_R, CANON_ENTER, CANON_ESCAPE, CANON_BACKSPACE, CANON_DELETE,
+    CANON_LEFT
+}
+use common.ui.access.{WinTextActionRequest}
+use std.common.js.types.pair.{Pair}
+use std.gc_async_mut.web.browser_session.{BrowserBookmarkSnapshot}
+use std.io_runtime.{file_write_exact, file_read_result, file_delete, getpid, time_now_unix_micros}
+use app.browser.browser_types.{
+    BrowserFlag, BrowserModifierFlag, BrowserModifiers,
+    BrowserWindowEvent, BrowserWindowEventKind,
+    BrowserBackendPreference, BrowserSecurityLevel, BrowserFocusTarget,
+    BrowserChromeTargetKind, BrowserPoint, BrowserViewportExtent,
+    BrowserCoord, BrowserPixelSize, BrowserKeyCode, BrowserScanCode,
+    BrowserMouseButton, BrowserWheelDelta, BrowserPortNumber, BrowserShellConfig
+}
+use app.browser.navigation_controller.{
+    BrowserNavigationController, browser_normalize_top_level_url,
+    browser_url_security_level, browser_security_badge_text
+}
+use app.browser.bookmark_store.{
+    bookmark_store_encode_sdn, bookmark_store_decode_sdn,
+    bookmark_store_load_sdn, bookmark_store_save_sdn,
+    export_bookmarks_json, import_bookmarks_json,
+    export_bookmarks_json_file, import_bookmarks_json_file
+}
+use app.browser.interactive_shell.{
+    browser_compute_chrome_layout, browser_chrome_hit_test,
+    BrowserShellSession
+}
+use app.browser.render_lane.{browser_backend_preference_from_text}
+
+fn _tmp_path(tag: text, ext: text) -> text:
+    "/tmp/simple_browser_{tag}_{getpid()}_{time_now_unix_micros()}.{ext}"
+
+fn _center_point(x: i32, y: i32, w: i32, h: i32) -> BrowserPoint:
+    BrowserPoint(
+        x: BrowserCoord(value: x + w / 2),
+        y: BrowserCoord(value: y + h / 2)
+    )
+
+fn _click_event(pt: BrowserPoint) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.MouseDown,
+        x: pt.x,
+        y: pt.y,
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: 0),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers.none()
+    )
+
+fn _key_event(canon_code: i64, ctrl: BrowserModifierFlag) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.KeyDown,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: canon_code),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers(
+            shift: BrowserModifierFlag.Unset,
+            ctrl: ctrl,
+            alt: BrowserModifierFlag.Unset,
+            meta: BrowserModifierFlag.Unset
+        )
+    )
+
+fn _text_event(ch: text) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.TextInput,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        wheel_y: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: 0),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: ch,
+        modifiers: BrowserModifiers.none()
+    )
+
+fn _test_config(bpath: text) -> BrowserShellConfig:
+    BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: bpath,
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off
+    )
+
+describe "Top-level navigation scheme enforcement and security badge":
+    it "permits only simple://home, http://, and https://":
+        step("Allow simple://home, http://, and https://")
+        expect(browser_normalize_top_level_url("simple://home").is_ok()).to_equal(true)
+        expect(browser_normalize_top_level_url("http://example.com").is_ok()).to_equal(true)
+        expect(browser_normalize_top_level_url("https://example.com/a").is_ok()).to_equal(true)
+
+        step("Reject file://, javascript:, data:, blob:, ftp:, about:, and unknown simple://")
+        expect(browser_normalize_top_level_url("file:///etc/passwd").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("javascript:alert(1)").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("data:text/html,<b>hi</b>").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("blob:https://example.com/1").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("ftp://example.com/file").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("about:blank").is_err()).to_equal(true)
+        expect(browser_normalize_top_level_url("simple://other").is_err()).to_equal(true)
+
+    it "classifies security badges accurately":
+        expect(browser_security_badge_text(browser_url_security_level("simple://home"))).to_equal("Simple")
+        expect(browser_security_badge_text(browser_url_security_level("https://example.com"))).to_equal("HTTPS")
+        expect(browser_security_badge_text(browser_url_security_level("http://example.com"))).to_equal("HTTP")
+        expect(browser_security_badge_text(browser_url_security_level("file:///etc/passwd"))).to_equal("Blocked")
+
+describe "BrowserNavigationController primitive navigation and address editing":
+    it "drives Go, Back, Forward, Refresh, Stop, and Bookmark toggle against BrowserSession":
+        var ctrl = BrowserNavigationController.create_headless("")
+        ctrl.session.register_resource(
+            "https://example.com/one",
+            "<html><head><title>Page One</title></head><body><h1>One</h1></body></html>"
+        )
+        ctrl.session.register_resource(
+            "https://example.com/two",
+            "<html><head><title>Page Two</title></head><body><h1>Two</h1></body></html>"
+        )
+
+        step("Navigate from simple://home to one then two")
+        val home_out = ctrl.navigate_to("simple://home")
+        expect(home_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.current_url).to_equal("simple://home")
+
+        val one_out = ctrl.navigate_to("https://example.com/one")
+        expect(one_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.current_url).to_equal("https://example.com/one")
+        expect(ctrl.session.can_go_back()).to_equal(true)
+
+        val two_out = ctrl.navigate_to("https://example.com/two")
+        expect(two_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.current_url).to_equal("https://example.com/two")
+
+        step("Go Back and Forward through BrowserSession history")
+        val back_out = ctrl.go_back()
+        expect(back_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.current_url).to_equal("https://example.com/one")
+        expect(ctrl.session.can_go_forward()).to_equal(true)
+
+        val fwd_out = ctrl.go_forward()
+        expect(fwd_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.current_url).to_equal("https://example.com/two")
+
+        step("Reload committed page")
+        val rel_out = ctrl.reload()
+        expect(rel_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.current_url).to_equal("https://example.com/two")
+
+        step("Stop a pending network load without losing the active page")
+        val pending_out = ctrl.navigate_to("https://pending.example/slow")
+        expect(pending_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.can_stop_loading()).to_equal(true)
+        val stop_out = ctrl.reload_or_stop()
+        expect(stop_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.can_stop_loading()).to_equal(false)
+        expect(ctrl.session.current_url).to_equal("https://example.com/two")
+
+        step("Toggle bookmark (*) on current HTTPS page")
+        val added = ctrl.toggle_current_bookmark()
+        expect(added == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.is_favorite("https://example.com/two")).to_equal(true)
+        val removed = ctrl.toggle_current_bookmark()
+        expect(removed == BrowserFlag.Off).to_equal(true)
+        expect(ctrl.session.is_favorite("https://example.com/two")).to_equal(false)
+
+    it "handles editable address_draft: focus, typing, backspace, delete, escape revert, enter submit":
+        var ctrl = BrowserNavigationController.create_headless("")
+        ctrl.session.register_resource(
+            "https://example.com/typed",
+            "<html><head><title>Typed</title></head><body>Typed</body></html>"
+        )
+        val _ = ctrl.navigate_to("simple://home")
+
+        step("Cmd/Ctrl+L focuses address bar and selects all; typing replaces draft")
+        ctrl.focus_address_bar(BrowserFlag.On)
+        expect(ctrl.address_focused == BrowserFocusTarget.AddressInput).to_equal(true)
+        expect(ctrl.type_address_text("https://example.com/typeX") == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.address_draft).to_equal("https://example.com/typeX")
+
+        step("Backspace removes trailing X, typing d restores typed")
+        expect(ctrl.backspace_address() == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.address_draft).to_equal("https://example.com/type")
+        expect(ctrl.type_address_text("dZ") == BrowserFlag.On).to_equal(true)
+        ctrl.move_address_cursor(BrowserCoord(value: -1))
+        expect(ctrl.delete_address() == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.address_draft).to_equal("https://example.com/typed")
+
+        step("Escape reverts address_draft back to current_url")
+        ctrl.revert_address_bar()
+        expect(ctrl.address_focused == BrowserFocusTarget.Page).to_equal(true)
+        expect(ctrl.current_display_address()).to_equal("simple://home")
+
+        step("Refocus, type URL, and submit")
+        ctrl.focus_address_bar(BrowserFlag.On)
+        val _ = ctrl.type_address_text("https://example.com/typed")
+        val sub_out = ctrl.submit_address()
+        expect(sub_out.accepted == BrowserFlag.On).to_equal(true)
+        expect(ctrl.session.current_url).to_equal("https://example.com/typed")
+
+describe "Bookmark persistence (bookmarks.sdn + atomic write + JSON export/import)":
+    it "persists bookmarks atomically in bookmarks.sdn and restores into BrowserSession":
+        val bpath = _tmp_path("bookmarks", "sdn")
+        val snap = BrowserBookmarkSnapshot.create([
+            Pair(first: "https://example.com/docs", second: "Docs"),
+            Pair(first: "https://simple-lang.org/", second: "Simple")
+        ])
+        val saved = bookmark_store_save_sdn(bpath, snap)
+        expect(saved.is_ok()).to_equal(true)
+        expect(saved.unwrap().value).to_equal(2)
+
+        val loaded = bookmark_store_load_sdn(bpath)
+        expect(loaded.is_ok()).to_equal(true)
+        expect(loaded.unwrap().entries.len()).to_equal(2)
+        expect(loaded.unwrap().entries[0].first).to_equal("https://example.com/docs")
+        expect(loaded.unwrap().entries[0].second).to_equal("Docs")
+        val _ = file_delete(bpath)
+
+    it "fails closed on corrupt bookmarks.sdn without truncating":
+        val bpath = _tmp_path("corrupt", "sdn")
+        val corrupt_body = "this is not valid bookmarks sdn"
+        expect(file_write_exact(bpath, corrupt_body)).to_equal(true)
+
+        val loaded = bookmark_store_load_sdn(bpath)
+        expect(loaded.is_err()).to_equal(true)
+        val after = file_read_result(bpath)
+        expect(after.is_ok()).to_equal(true)
+        expect(after.unwrap()).to_equal(corrupt_body)
+
+        val unsafe_sdn = "schema: \"simple-browser-bookmarks-v1\", version: 1, bookmarks: [{url: \"javascript:alert(1)\", title: \"Bad\"}]"
+        expect(bookmark_store_decode_sdn(unsafe_sdn).is_err()).to_equal(true)
+        val _ = file_delete(bpath)
+
+    it "supports explicit opt-in JSON export and import via std.common.json":
+        val jpath = _tmp_path("bookmarks_export", "json")
+        val snap = BrowserBookmarkSnapshot.create([
+            Pair(first: "https://example.com/a", second: "Alpha")
+        ])
+        val exp = export_bookmarks_json_file(jpath, snap)
+        expect(exp.is_ok()).to_equal(true)
+
+        val imp = import_bookmarks_json_file(jpath)
+        expect(imp.is_ok()).to_equal(true)
+        expect(imp.unwrap().entries.len()).to_equal(1)
+        expect(imp.unwrap().entries[0].first).to_equal("https://example.com/a")
+        expect(imp.unwrap().entries[0].second).to_equal("Alpha")
+
+        expect(import_bookmarks_json("{\"schema\":\"wrong\",\"version\":1,\"bookmarks\":[]}").is_err()).to_equal(true)
+        val _ = file_delete(jpath)
+
+describe "Interactive shell layout, hit-testing, 2D painting, and isolation":
+    it "aligns painted chrome bounds and pointer hit-rects identically":
+        val extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 1024),
+            height: BrowserPixelSize(value: 768)
+        )
+        val bpath = _tmp_path("shell_bookmarks", "sdn")
+        var shell = BrowserShellSession.create_headless(_test_config(bpath), extent).unwrap()
+        shell.controller.session.register_resource(
+            "https://example.com/book",
+            "<html><head><title>Bookmarked</title></head><body>Book</body></html>"
+        )
+        val _ = shell.controller.navigate_to("https://example.com/book")
+        val _ = shell.controller.toggle_current_bookmark()
+
+        val layout = shell.current_chrome_layout()
+        expect(layout.bookmark_rects.len()).to_equal(1)
+
+        val back_pt = _center_point(layout.back_rect.x.value, layout.back_rect.y.value, layout.back_rect.width.value, layout.back_rect.height.value)
+        expect(browser_chrome_hit_test(layout, back_pt).kind == BrowserChromeTargetKind.BackButton).to_equal(true)
+
+        val addr_pt = _center_point(layout.address_rect.x.value, layout.address_rect.y.value, layout.address_rect.width.value, layout.address_rect.height.value)
+        expect(browser_chrome_hit_test(layout, addr_pt).kind == BrowserChromeTargetKind.AddressInput).to_equal(true)
+
+        val star_pt = _center_point(layout.bookmark_toggle_rect.x.value, layout.bookmark_toggle_rect.y.value, layout.bookmark_toggle_rect.width.value, layout.bookmark_toggle_rect.height.value)
+        expect(browser_chrome_hit_test(layout, star_pt).kind == BrowserChromeTargetKind.BookmarkToggleButton).to_equal(true)
+
+        val bm_pt = _center_point(layout.bookmark_rects[0].x.value, layout.bookmark_rects[0].y.value, layout.bookmark_rects[0].width.value, layout.bookmark_rects[0].height.value)
+        val bm_hit = browser_chrome_hit_test(layout, bm_pt)
+        expect(bm_hit.kind == BrowserChromeTargetKind.BookmarkBarItem).to_equal(true)
+        expect(bm_hit.bookmark_url).to_equal("https://example.com/book")
+
+        step("Drive click-to-focus, Cmd/Ctrl+L, typing, Enter, and Back via window events")
+        val _ = shell.apply_window_event(_click_event(back_pt))
+        expect(shell.controller.session.current_url).to_equal("simple://home")
+
+        val _ = shell.apply_window_event(_key_event(CANON_L, BrowserModifierFlag.Active))
+        expect(shell.controller.address_focused == BrowserFocusTarget.AddressInput).to_equal(true)
+        val _ = shell.apply_window_event(_text_event("https://example.com/book"))
+        val _ = shell.apply_window_event(_key_event(CANON_ENTER, BrowserModifierFlag.Unset))
+        expect(shell.controller.session.current_url).to_equal("https://example.com/book")
+
+        step("Render chrome + content through SoftwareBackend dirty buffer reuse")
+        val small_extent = BrowserViewportExtent(
+            width: BrowserPixelSize(value: 320),
+            height: BrowserPixelSize(value: 200)
+        )
+        shell.compositor.resize(small_extent)
+        shell.compositor.page_dirty = BrowserFlag.Off
+        shell.compositor.chrome_dirty = BrowserFlag.On
+        val frame = shell.render_current_frame()
+        expect(frame.pixels.len()).to_equal(320 * 200)
+        expect(frame.backend).to_equal("cpu")
+
+        step("Verify UI access snapshot & action hook")
+        val snap = shell.ui_access_snapshot()
+        expect(snap.nodes.len() > 0).to_equal(true)
+        val act_res = shell.ui_access_act(WinTextActionRequest(
+            target_id: "browser:session#back",
+            action: "click",
+            text_value: ""
+        ))
+        expect(act_res.ok).to_equal(true)
+        expect(shell.controller.session.current_url).to_equal("simple://home")
+        val _ = file_delete(bpath)
+
+    it "keeps gui_window.spl strictly isolated from browser_engine and BrowserSession":
+        val gw = file_read_result("src/app/browser/gui_window.spl")
+        expect(gw.is_ok()).to_equal(true)
+        val src = gw.unwrap()
+        expect(src.contains("use std.gc_async_mut.gpu.browser_engine")).to_equal(false)
+        expect(src.contains("use std.gc_async_mut.web")).to_equal(false)
+        expect(src.contains("BrowserSession.")).to_equal(false)
+
+    it "parses backend preference flag values honestly":
+        expect(browser_backend_preference_from_text("vulkan").is_ok()).to_equal(true)
+        expect(browser_backend_preference_from_text("cpu").is_ok()).to_equal(true)
+        expect(browser_backend_preference_from_text("auto").is_ok()).to_equal(true)
+        expect(browser_backend_preference_from_text("bogus").is_err()).to_equal(true)

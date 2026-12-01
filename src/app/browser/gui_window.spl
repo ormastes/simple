@@ -15,9 +15,17 @@
 
 use nogc_sync_mut.ui.gui_renderer.{
     GuiRenderer, GUI_EVT_NONE, GUI_EVT_CLOSE, GUI_EVT_RESIZED,
-    GUI_EVT_KEYBOARD, GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL
+    GUI_EVT_MOVED, GUI_EVT_FOCUSED, GUI_EVT_UNFOCUSED, GUI_EVT_SCALE_CHANGED,
+    GUI_EVT_KEYBOARD, GUI_EVT_TEXT_INPUT,
+    GUI_EVT_MOUSE_BUTTON, GUI_EVT_MOUSE_MOVED, GUI_EVT_MOUSE_WHEEL
 }
-use nogc_sync_mut.src.time.{sleep_ms}
+use nogc_sync_mut.io.time_ops.{sleep_ms}
+use app.browser.browser_types.{
+    BrowserWindowEvent, BrowserWindowEventKind, BrowserModifiers, BrowserModifierFlag,
+    BrowserCoord, BrowserPixelSize, BrowserWheelDelta, BrowserMouseButton,
+    BrowserKeyCode, BrowserScanCode, BrowserTimeMillis,
+    BrowserRenderFrameBuffer, BrowserFlag, BrowserViewportExtent
+}
 
 pub enum BrowserWindowAction:
     None
@@ -69,8 +77,8 @@ pub fn browser_window_wait_action(g: GuiRenderer, width: i32, height: i32) -> Br
         if ev.kind == GUI_EVT_CLOSE:
             return BrowserWindowAction.Close
         elif ev.kind == GUI_EVT_RESIZED:
-            val nw = ev.x.to_i64().to_i32()
-            val nh = ev.y.to_i64().to_i32()
+            val nw = _coord_f64_to_i32(ev.x)
+            val nh = _coord_f64_to_i32(ev.y)
             if nw > 0 and nh > 0:
                 pending_w = nw
                 pending_h = nh
@@ -78,20 +86,16 @@ pub fn browser_window_wait_action(g: GuiRenderer, width: i32, height: i32) -> Br
         elif ev.kind == GUI_EVT_MOUSE_BUTTON:
             if ev.btn == 0 and ev.pressed:
                 return BrowserWindowAction.Click(
-                    x: ev.x.to_i64().to_i32(),
-                    y: ev.y.to_i64().to_i32()
+                    x: _coord_f64_to_i32(ev.x),
+                    y: _coord_f64_to_i32(ev.y)
                 )
         elif ev.kind == GUI_EVT_MOUSE_MOVED:
             return BrowserWindowAction.Move(
-                x: ev.x.to_i64().to_i32(),
-                y: ev.y.to_i64().to_i32()
+                x: _coord_f64_to_i32(ev.x),
+                y: _coord_f64_to_i32(ev.y)
             )
         elif ev.kind == GUI_EVT_MOUSE_WHEEL:
-            var dy = 0 - (ev.y * 40.0).to_i64().to_i32()
-            if ev.y > 0.0 and dy == 0:
-                dy = -40
-            elif ev.y < 0.0 and dy == 0:
-                dy = 40
+            val dy = 0 - _wheel_step(ev.y)
             if dy != 0:
                 return BrowserWindowAction.Wheel(dy: dy)
         elif ev.kind == GUI_EVT_KEYBOARD:
@@ -164,3 +168,213 @@ pub fn run_browser_window_gui_frames(
                         running = false
             g.close()
             0
+
+fn _mods_from_raw(raw_mods: i64) -> BrowserModifiers:
+    val shift_flag = if (raw_mods & 1) != 0: BrowserModifierFlag.Active else: BrowserModifierFlag.Unset
+    val ctrl_flag = if (raw_mods & 2) != 0: BrowserModifierFlag.Active else: BrowserModifierFlag.Unset
+    val alt_flag = if (raw_mods & 4) != 0: BrowserModifierFlag.Active else: BrowserModifierFlag.Unset
+    val meta_flag = if (raw_mods & 8) != 0: BrowserModifierFlag.Active else: BrowserModifierFlag.Unset
+    BrowserModifiers(
+        shift: shift_flag,
+        ctrl: ctrl_flag,
+        alt: alt_flag,
+        meta: meta_flag
+    )
+
+fn _coord_f64_to_i32(v: f64) -> i32:
+    v.to_i64().to_i32()
+
+fn _wheel_step(raw_delta: f64) -> i32:
+    var step = (raw_delta * 40.0).to_i64().to_i32()
+    if raw_delta > 0.0 and step == 0:
+        step = 40
+    elif raw_delta < 0.0 and step == 0:
+        step = -40
+    step
+
+pub fn browser_window_open_extent(url: text, extent: BrowserViewportExtent) -> GuiRenderer?:
+    """Open a real OS window using nominal viewport dimensions."""
+    GuiRenderer.create("auto", extent.width.value, extent.height.value, "Simple Browser - {url}")
+
+pub fn browser_window_drawable_extent(g: GuiRenderer, fallback: BrowserViewportExtent) -> BrowserViewportExtent:
+    """Query the window's physical drawable size as a nominal BrowserViewportExtent."""
+    val size = g.inner_size()
+    if size[0] > 0 and size[1] > 0:
+        BrowserViewportExtent(
+            width: BrowserPixelSize(value: size[0].to_i32()),
+            height: BrowserPixelSize(value: size[1].to_i32())
+        )
+    else:
+        fallback
+
+pub fn browser_window_present_frame(g: GuiRenderer, frame: BrowserRenderFrameBuffer) -> BrowserFlag:
+    """Present a nominal pixel frame 1:1 to the OS window via GuiRenderer.present_argb_u32."""
+    val w = frame.width.value
+    val h = frame.height.value
+    if w <= 0 or h <= 0:
+        return BrowserFlag.Off
+    if frame.pixels.len() != (w * h).to_i64():
+        return BrowserFlag.Off
+    if g.present_argb_u32(w.to_i64(), h.to_i64(), frame.pixels):
+        return BrowserFlag.On
+    print "Error: failed to present the rendered frame to the window"
+    BrowserFlag.Off
+
+pub fn browser_window_sleep(duration: BrowserTimeMillis):
+    """Sleep for a nominal millisecond interval while polling events."""
+    if duration.value > 0:
+        sleep_ms(duration.value)
+
+pub fn browser_window_poll_event(g: GuiRenderer) -> BrowserWindowEvent:
+    """Poll one raw OS window event from GuiRenderer.poll_event() as a nominal BrowserWindowEvent."""
+    val ev = g.poll_event()
+    if ev.kind == GUI_EVT_NONE:
+        return BrowserWindowEvent.none()
+    if ev.kind == GUI_EVT_CLOSE:
+        return BrowserWindowEvent(
+            kind: BrowserWindowEventKind.Close,
+            x: BrowserCoord(value: 0),
+            y: BrowserCoord(value: 0),
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 0),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        )
+    if ev.kind == GUI_EVT_RESIZED:
+        return BrowserWindowEvent(
+            kind: BrowserWindowEventKind.Resized,
+            x: BrowserCoord(value: 0),
+            y: BrowserCoord(value: 0),
+            width: BrowserPixelSize(value: _coord_f64_to_i32(ev.x)),
+            height: BrowserPixelSize(value: _coord_f64_to_i32(ev.y)),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        )
+    if ev.kind == GUI_EVT_SCALE_CHANGED:
+        return BrowserWindowEvent(
+            kind: BrowserWindowEventKind.ScaleChanged,
+            x: BrowserCoord(value: 0),
+            y: BrowserCoord(value: 0),
+            width: BrowserPixelSize(value: _coord_f64_to_i32(ev.x)),
+            height: BrowserPixelSize(value: _coord_f64_to_i32(ev.y)),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        )
+    if ev.kind == GUI_EVT_MOVED:
+        return BrowserWindowEvent(
+            kind: BrowserWindowEventKind.Moved,
+            x: BrowserCoord(value: _coord_f64_to_i32(ev.x)),
+            y: BrowserCoord(value: _coord_f64_to_i32(ev.y)),
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 0),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        )
+    if ev.kind == GUI_EVT_FOCUSED:
+        var out = BrowserWindowEvent.none()
+        out.kind = BrowserWindowEventKind.Focused
+        return out
+    if ev.kind == GUI_EVT_UNFOCUSED:
+        var out = BrowserWindowEvent.none()
+        out.kind = BrowserWindowEventKind.Unfocused
+        return out
+    if ev.kind == GUI_EVT_KEYBOARD:
+        val kind = if ev.pressed: BrowserWindowEventKind.KeyDown else: BrowserWindowEventKind.KeyUp
+        return BrowserWindowEvent(
+            kind: kind,
+            x: BrowserCoord(value: 0),
+            y: BrowserCoord(value: 0),
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 0),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: ev.keycode),
+            scancode: BrowserScanCode(value: ev.scancode),
+            text_ch: "",
+            modifiers: _mods_from_raw(ev.mods)
+        )
+    if ev.kind == GUI_EVT_TEXT_INPUT:
+        return BrowserWindowEvent(
+            kind: BrowserWindowEventKind.TextInput,
+            x: BrowserCoord(value: 0),
+            y: BrowserCoord(value: 0),
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 0),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: ev.keycode),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: ev.text_ch,
+            modifiers: _mods_from_raw(ev.mods)
+        )
+    if ev.kind == GUI_EVT_MOUSE_BUTTON:
+        val kind = if ev.pressed: BrowserWindowEventKind.MouseDown else: BrowserWindowEventKind.MouseUp
+        return BrowserWindowEvent(
+            kind: kind,
+            x: BrowserCoord(value: _coord_f64_to_i32(ev.x)),
+            y: BrowserCoord(value: _coord_f64_to_i32(ev.y)),
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 0),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: ev.btn),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        )
+    if ev.kind == GUI_EVT_MOUSE_MOVED:
+        return BrowserWindowEvent(
+            kind: BrowserWindowEventKind.MouseMove,
+            x: BrowserCoord(value: _coord_f64_to_i32(ev.x)),
+            y: BrowserCoord(value: _coord_f64_to_i32(ev.y)),
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 0),
+            wheel_x: BrowserWheelDelta(value: 0),
+            wheel_y: BrowserWheelDelta(value: 0),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        )
+    if ev.kind == GUI_EVT_MOUSE_WHEEL:
+        val wy = 0 - _wheel_step(ev.y)
+        val wx = _wheel_step(ev.x)
+        return BrowserWindowEvent(
+            kind: BrowserWindowEventKind.MouseWheel,
+            x: BrowserCoord(value: 0),
+            y: BrowserCoord(value: 0),
+            width: BrowserPixelSize(value: 0),
+            height: BrowserPixelSize(value: 0),
+            wheel_x: BrowserWheelDelta(value: wx),
+            wheel_y: BrowserWheelDelta(value: wy),
+            button: BrowserMouseButton(value: 0),
+            keycode: BrowserKeyCode(value: 0),
+            scancode: BrowserScanCode(value: 0),
+            text_ch: "",
+            modifiers: BrowserModifiers.none()
+        )
+    BrowserWindowEvent.none()

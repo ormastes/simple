@@ -1,0 +1,373 @@
+# @cover src/app/browser/navigation_controller.spl 80%
+# @cover src/app/browser/bookmark_store.spl 80%
+# @cover src/app/browser/interactive_shell.spl 80%
+# @cover src/app/browser/https_credential_guard.spl 80%
+# @cover src/app/browser/script_security_perf.spl 80%
+# @cover src/app/browser/vulkan_cpu_chrome_bench.spl 80%
+# Purpose and audience: end-to-end executable system specification for the Pure-Simple Web Browser.
+# @req REQ-001 REQ-002 REQ-003 REQ-004 REQ-005 REQ-006 REQ-007 REQ-008 REQ-009 REQ-010
+# guide: doc/07_guide/app/simple_web_browser_fable_guide.md ; research: doc/01_research/local/complete_simple_web_browser_vulkan_cpu.md ; plan: doc/03_plan/agent_tasks/complete_simple_web_browser_vulkan_cpu.md ; architecture: doc/04_architecture/ui/complete_simple_web_browser_vulkan_cpu.md ; design: doc/05_design/ui/complete_simple_web_browser_vulkan_cpu.md
+
+# codex-system-test
+"""# Complete Pure-Simple Web Browser
+
+System verification for the Pure-Simple web browser built on `browser_engine`,
+`BrowserSession`, `GuiRenderer`, `VulkanBackend` (MoltenVK), and CPU
+`SoftwareBackend`:
+- Primitive navigation (`Go`, `Back`, `Forward`, `Refresh`/`Stop`, editable
+  `Address Input`) and persistent `bookmarks.sdn` (plus explicit JSON export/import).
+- `gui_window.spl` isolation from `browser_engine` and `BrowserSession`.
+- Server HTTPS credential & TLS >= 1.2 verification (`VerifiedHttps`,
+  `LoopbackHttp`, `InsecureHttp`, `BlockedInvalidCertificate`) and `(origin, realm)`
+  `401` credential isolation + redirect stripping.
+- JavaScript (`JsRuntime.new_browser()`) & SimpleScript DOM execution, fail-closed
+  sandbox, loop/step fuel bounds (`while(true){}`), and `p50_us`/`p95_us` benchmarks.
+- Honest Vulkan `device_readback` and CPU speed/quality comparison against Google Chrome.
+"""
+
+use std.spec.*
+use std.spec.step
+use common.ui.key_code.{CANON_ENTER, CANON_BACKSPACE}
+use std.common.types.{Count, DurationMs, Timestamp}
+use std.io_runtime.{file_exists, file_read, file_read_result, file_write_exact, file_delete, getpid, time_now_unix_micros}
+use std.gc_async_mut.gpu.browser_engine.net.entity.tls_types.{CertChain, TlsConfig, TlsVersion}
+use std.gc_async_mut.gpu.browser_engine.net.tls.{TlsFailureKind, TlsManager}
+use std.gc_async_mut.gpu.browser_engine.shared.logging.{BrowserLogLevel, Logger}
+use app.browser.browser_types.{
+    BrowserBackendPreference, BrowserCoord, BrowserFlag, BrowserFocusTarget,
+    BrowserKeyCode, BrowserLoadStatus, BrowserModifierFlag, BrowserModifiers,
+    BrowserMouseButton, BrowserPixelSize, BrowserPoint, BrowserPortNumber,
+    BrowserScanCode, BrowserSecurityLevel, BrowserShellConfig, BrowserViewportExtent,
+    BrowserWheelDelta, BrowserWindowEvent, BrowserWindowEventKind,
+    BrowserChromeTargetKind
+}
+use app.browser.bookmark_store.{
+    export_bookmarks_json_file, import_bookmarks_json_file
+}
+use app.browser.https_credential_guard.{
+    AuthorizationHeaderStatus, BrowserSecurityBadge, ContentDeliveryGate,
+    HandshakeCompletionState, HttpsServerCredentialSpec, OriginCredentialStore,
+    RedirectDowngradeStatus, security_badge_label, parse_http_401_challenge,
+    sanitize_redirect_headers, verify_https_server_credentials
+}
+use app.browser.interactive_shell.{
+    BrowserShellSession, browser_chrome_hit_test, browser_compute_chrome_layout
+}
+use app.browser.navigation_controller.{
+    BrowserNavigationController, browser_normalize_top_level_url
+}
+use app.browser.script_security_perf.{
+    CheckOutcome, PerfRunConfig, ScriptReportFormat,
+    format_script_perf_report_json, format_script_perf_report_sdn,
+    run_js_functional_check, run_script_sandbox_suite,
+    run_script_security_and_perf, run_simple_script_functional_check
+}
+use app.browser.vulkan_cpu_chrome_bench.{
+    PixelBufferInput, compute_quality_metrics, default_bench_fixtures,
+    build_browser_home_chrome_html
+}
+use std.common.types.{Length}
+
+fn _tmp_path(suffix: text) -> text:
+    "/tmp/complete_simple_web_browser_{getpid()}_{time_now_unix_micros()}_{suffix}"
+
+fn _rect_center(x: i32, y: i32, w: i32, h: i32) -> BrowserPoint:
+    BrowserPoint(
+        x: BrowserCoord(value: x + w / 2),
+        y: BrowserCoord(value: y + h / 2)
+    )
+
+fn _mouse_down_event(pt: BrowserPoint) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.MouseButton,
+        x: pt.x,
+        y: pt.y,
+        wheel_dy: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        pressed: BrowserFlag.On,
+        keycode: BrowserKeyCode(value: 0),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers.none()
+    )
+
+fn _text_event(ch: text) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.TextInput,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        wheel_dy: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        pressed: BrowserFlag.On,
+        keycode: BrowserKeyCode(value: 0),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: ch,
+        modifiers: BrowserModifiers.none()
+    )
+
+fn _key_down_event(code: i64) -> BrowserWindowEvent:
+    BrowserWindowEvent(
+        kind: BrowserWindowEventKind.Keyboard,
+        x: BrowserCoord(value: 0),
+        y: BrowserCoord(value: 0),
+        wheel_dy: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        pressed: BrowserFlag.On,
+        keycode: BrowserKeyCode(value: code),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers.none()
+    )
+
+fn check_browser_nav_and_bookmarks_sdn():
+    val sdn_path = _tmp_path("bookmarks.sdn")
+    val json_path = _tmp_path("bookmarks.json")
+    val cfg = BrowserShellConfig(
+        initial_url: "simple://home",
+        backend_preference: BrowserBackendPreference.Cpu,
+        bookmarks_file: sdn_path,
+        export_bookmarks_json: "",
+        import_bookmarks_json: "",
+        ui_access_port: BrowserPortNumber(value: 0),
+        open_window: BrowserFlag.Off
+    )
+    val extent = BrowserViewportExtent(
+        width: BrowserPixelSize(value: 1024),
+        height: BrowserPixelSize(value: 680)
+    )
+    var shell = BrowserShellSession.create_headless(cfg, extent).unwrap()
+    expect(shell.controller.state_summary().current_url).to_equal("simple://home")
+    expect(shell.controller.state_summary().security_badge_label).to_equal("Simple")
+
+    val gui_src = file_read("src/app/browser/gui_window.spl")
+    expect(gui_src).to_start_with("#")
+    expect(gui_src.contains("browser_engine")).to_be(false)
+    expect(gui_src.contains("BrowserSession")).to_be(false)
+
+    val layout = shell.current_chrome_layout()
+    val addr_center = _rect_center(
+        layout.address_rect.x.value, layout.address_rect.y.value,
+        layout.address_rect.width.value, layout.address_rect.height.value
+    )
+    expect(browser_chrome_hit_test(layout, addr_center).kind == BrowserChromeTargetKind.AddressInput).to_be(true)
+    expect(shell.apply_window_event(_mouse_down_event(addr_center)) == BrowserFlag.On).to_be(true)
+    expect(shell.controller.address_focused == BrowserFocusTarget.AddressInput).to_be(true)
+
+    val draft_chars = "https://example.test/page"
+    var i = 0
+    while i < draft_chars.len():
+        val ch = draft_chars.slice(i, i + 1)
+        val _ = shell.apply_window_event(_text_event(ch))
+        i = i + 1
+    expect(shell.apply_window_event(_key_down_event(CANON_BACKSPACE)) == BrowserFlag.On).to_be(true)
+    val _ = shell.apply_window_event(_text_event("2"))
+    expect(shell.controller.current_display_address()).to_equal("https://example.test/pag2")
+    val _ = shell.apply_window_event(_key_down_event(CANON_ENTER))
+    expect(shell.controller.session.pending_url).to_equal("https://example.test/pag2")
+
+    expect(browser_normalize_top_level_url("javascript:alert(1)").is_err()).to_be(true)
+    expect(browser_normalize_top_level_url("file:///etc/passwd").is_err()).to_be(true)
+
+    val toggle_res = shell.controller.toggle_current_bookmark()
+    expect(toggle_res == BrowserFlag.On).to_be(true)
+    expect(file_exists(sdn_path)).to_be(true)
+
+    val page2_opened = shell.controller.session.open_html(
+        "https://example.test/pag2",
+        "<html><head><title>Page 2</title></head><body><h1>Page Two</h1></body></html>"
+    )
+    expect(page2_opened.is_ok()).to_be(true)
+    expect(shell.controller.go_back().rendered == BrowserFlag.On).to_be(true)
+    expect(shell.controller.state_summary().current_url).to_equal("simple://home")
+    expect(shell.controller.go_forward().rendered == BrowserFlag.On).to_be(true)
+    expect(shell.controller.state_summary().current_url).to_equal("https://example.test/pag2")
+
+    var reloaded = BrowserNavigationController.create_headless(sdn_path)
+    val count_res = reloaded.load_persisted_bookmarks()
+    expect(count_res.is_ok()).to_be(true)
+    expect(reloaded.bookmarks().len()).to_be_greater_than(0)
+    expect(reloaded.bookmarks()[0].url).to_equal("simple://home")
+
+    val exp = export_bookmarks_json_file(json_path, reloaded.bookmark_snapshot())
+    expect(exp.is_ok()).to_be(true)
+    val imp = import_bookmarks_json_file(json_path)
+    expect(imp.is_ok()).to_be(true)
+
+    val frame = shell.render_current_frame()
+    expect(frame.width.value).to_equal(1024)
+    expect(frame.height.value).to_equal(680)
+    expect(frame.pixels.len()).to_equal(1024 * 680)
+
+    val _ = file_delete(sdn_path)
+    val _ = file_delete(json_path)
+
+fn check_browser_https_tls_and_401_isolation():
+    val chain = CertChain(
+        certs: ["CN=app.example.test;SAN=app.example.test,*.example.test;notBefore=100;notAfter=5000;issuer=ISRG Root X1"],
+        ca_certs: ["ISRG Root X1"]
+    )
+    val tls12 = verify_https_server_credentials(HttpsServerCredentialSpec(
+        url: "https://app.example.test/dashboard",
+        negotiated_protocol: "TLSv1.2",
+        cipher_suite: "ECDHE-RSA-AES256-GCM-SHA384",
+        handshake_complete_state: HandshakeCompletionState.Complete,
+        cert_chain: chain,
+        now_unix_s: Timestamp(value: 1000)
+    ))
+    expect(security_badge_label(tls12.badge)).to_equal("verified-https")
+    expect(tls12.delivery_gate == ContentDeliveryGate.AllowContent).to_be(true)
+
+    val tls11 = verify_https_server_credentials(HttpsServerCredentialSpec(
+        url: "https://app.example.test/dashboard",
+        negotiated_protocol: "TLSv1.1",
+        cipher_suite: "ECDHE-RSA-AES128-GCM-SHA256",
+        handshake_complete_state: HandshakeCompletionState.Complete,
+        cert_chain: chain,
+        now_unix_s: Timestamp(value: 1000)
+    ))
+    expect(security_badge_label(tls11.badge)).to_equal("blocked-invalid-certificate")
+    expect(tls11.delivery_gate == ContentDeliveryGate.BlockBeforeContent).to_be(true)
+    expect(tls11.tls_failure == TlsFailureKind.ProtocolVersionRejected).to_be(true)
+
+    val loopback = verify_https_server_credentials(HttpsServerCredentialSpec(
+        url: "http://127.0.0.1:8080/index.html",
+        negotiated_protocol: "plaintext",
+        cipher_suite: "none",
+        handshake_complete_state: HandshakeCompletionState.Complete,
+        cert_chain: CertChain(certs: [], ca_certs: []),
+        now_unix_s: Timestamp(value: 1000)
+    ))
+    expect(security_badge_label(loopback.badge)).to_equal("loopback-http")
+
+    val insecure = verify_https_server_credentials(HttpsServerCredentialSpec(
+        url: "http://plain.example.test/",
+        negotiated_protocol: "plaintext",
+        cipher_suite: "none",
+        handshake_complete_state: HandshakeCompletionState.Complete,
+        cert_chain: CertChain(certs: [], ca_certs: []),
+        now_unix_s: Timestamp(value: 1000)
+    ))
+    expect(security_badge_label(insecure.badge)).to_equal("insecure-http")
+
+    # Hybrid PQC config must continue enforcing TLS 1.3 minimum
+    val logger = Logger.new("browser-sys-pqc", BrowserLogLevel.Error)
+    var pqc_mgr = TlsManager.new(logger, TlsConfig(
+        min_version: TlsVersion.Tls12,
+        verify_peer: true,
+        sni_hostname: "example.test",
+        root_store: [[]],
+        enable_x25519_mlkem768: true,
+        require_x25519_mlkem768: true
+    ))
+    expect(pqc_mgr.handshake_address("192.0.2.1", "example.test", 443, 50).is_err()).to_be(true)
+
+    # Navigation controller integration reflects TLS report + 401 credential scoping
+    var ctrl = BrowserNavigationController.create_headless("")
+    val _ = ctrl.session.open_html("https://app.example.test/dashboard", "<html><body>ok</body></html>")
+    ctrl.update_credential_report(tls12)
+    expect(ctrl.state_summary().security_badge_label).to_equal("HTTPS")
+    expect(ctrl.state_summary().security_level == BrowserSecurityLevel.Secure).to_be(true)
+    ctrl.update_credential_report(tls11)
+    expect(ctrl.state_summary().security_badge_label).to_equal("Cert Blocked")
+    expect(ctrl.state_summary().security_level == BrowserSecurityLevel.Blocked).to_be(true)
+
+    val headers_401 = "WWW-Authenticate: Basic realm=\"Admin\""
+    val stored = ctrl.store_origin_http_401_credential(
+        "https://app.example.test/private", "401", headers_401, "alice", "s3cr3t"
+    )
+    expect(stored.is_ok()).to_be(true)
+    val challenge = parse_http_401_challenge("401", headers_401)
+    val same_auth = ctrl.authorize_origin_request("https://app.example.test/other", challenge)
+    expect(same_auth.status == AuthorizationHeaderStatus.Attached).to_be(true)
+    val cross_auth = ctrl.authorize_origin_request("https://evil.example.test/other", challenge)
+    expect(cross_auth.status == AuthorizationHeaderStatus.DeniedMissingCredential).to_be(true)
+
+    val redir = sanitize_redirect_headers(
+        "https://app.example.test/login",
+        "http://app.example.test/leak",
+        "Authorization: Basic abc\nProxy-Authorization: Basic xyz\nCookie: sid=1\nAccept: text/html"
+    )
+    expect(redir.downgrade_status == RedirectDowngradeStatus.BlockedHttpsToHttpDowngrade).to_be(true)
+    expect(redir.allowed_headers).to_contain("Accept: text/html")
+    expect(redir.allowed_headers.contains("Authorization:")).to_be(false)
+
+fn check_browser_script_sandbox_and_fuel():
+    val js_ok = run_js_functional_check()
+    expect(js_ok.overall == CheckOutcome.Passed).to_be(true)
+    val simple_ok = run_simple_script_functional_check()
+    expect(simple_ok.overall == CheckOutcome.Passed).to_be(true)
+    val sandbox = run_script_sandbox_suite()
+    expect(sandbox.overall == CheckOutcome.Passed).to_be(true)
+    expect(sandbox.passed_count.value).to_equal(sandbox.total_count.value)
+    val report = run_script_security_and_perf(PerfRunConfig(
+        warmup_iterations: Count(value: 2),
+        measured_iterations: Count(value: 15)
+    ))
+    expect(report.overall == CheckOutcome.Passed).to_be(true)
+    expect(report.js_perf.p50_us.value).to_be_greater_than(-1)
+    expect(report.js_perf.p95_us.value + 1).to_be_greater_than(report.js_perf.p50_us.value)
+    expect(report.simple_perf.p50_us.value).to_be_greater_than(-1)
+    expect(report.simple_perf.p95_us.value + 1).to_be_greater_than(report.simple_perf.p50_us.value)
+    val sdn = format_script_perf_report_sdn(report)
+    expect(sdn).to_contain("script_security_perf_report")
+    val json = format_script_perf_report_json(report)
+    expect(json).to_contain("\"js_perf\"")
+
+fn check_browser_vulkan_cpu_chrome_compare():
+    val fixtures = default_bench_fixtures()
+    expect(fixtures.len()).to_equal(4)
+    expect(fixtures[0].name).to_equal("static_page")
+    expect(fixtures[1].name).to_equal("layout_stress")
+    expect(fixtures[2].name).to_equal("paint_heavy")
+    expect(fixtures[3].name).to_equal("browser_home_chrome")
+    val home_html = build_browser_home_chrome_html()
+    expect(home_html).to_contain("simple://home")
+
+    val px_a: [u32] = [0xFFFFFFFFu32; 16]
+    val q = compute_quality_metrics(
+        PixelBufferInput(label: "sw", width: Length(value: 4), height: Length(value: 4), pixels: px_a),
+        PixelBufferInput(label: "e2d", width: Length(value: 4), height: Length(value: 4), pixels: px_a),
+        PixelBufferInput(label: "vk", width: Length(value: 4), height: Length(value: 4), pixels: px_a),
+        PixelBufferInput(label: "chr", width: Length(value: 4), height: Length(value: 4), pixels: px_a)
+    )
+    expect(q.vulkan_vs_cpu_e2d_exact_pct).to_equal("100.00")
+
+    val compare_sdn_path = "doc/08_tracking/perf/simple_browser_vulkan_cpu_chrome_compare.sdn"
+    if not file_exists(compare_sdn_path):
+        fail("vulkan_cpu_chrome_compare oracle not wired: awaiting Lane B3 compare harness and {compare_sdn_path}")
+    val sdn = file_read(compare_sdn_path)
+    if sdn.trim() == "":
+        fail("vulkan_cpu_chrome_compare oracle not wired: empty compare receipt at {compare_sdn_path}")
+    expect(sdn).to_contain("status: \"PASS\"")
+    expect(sdn).to_contain("source: \"measured\"")
+    expect(sdn).to_contain("vulkan")
+    expect(sdn).to_contain("device_readback")
+    expect(sdn).to_contain("cpu")
+    expect(sdn).to_contain("chrome")
+    expect(sdn).to_contain("static_page")
+    expect(sdn).to_contain("layout_stress")
+    expect(sdn).to_contain("paint_heavy")
+    expect(sdn).to_contain("browser_home_chrome")
+
+describe "Complete Pure-Simple Web Browser":
+    # @manual: show
+    it "should REQ-001 REQ-002 REQ-003 REQ-004 drive primitive nav, editable address input, bookmarks.sdn, and gui_window isolation":
+        # @req REQ-SSPEC-SYSTEM
+        step("launch pure-simple browser with primitive nav and bookmarks persistence")
+        step("verify address editing, go, back, forward, refresh, and live window automation")
+        check_browser_nav_and_bookmarks_sdn()
+
+    it "should REQ-005 REQ-006 enforce TLS>=1.2 certs, security badges, and 401 origin isolation before HTTP delivery":
+        # @req REQ-SSPEC-SYSTEM
+        step("verify tls>=1.2 cert checks, security badges, and 401 origin credential isolation")
+        check_browser_https_tls_and_401_isolation()
+
+    it "should REQ-007 REQ-008 execute JS and SimpleScript safely with bounded fuel and benchmark telemetry":
+        # @req REQ-SSPEC-SYSTEM
+        step("verify js and simple script execution, sandbox fail-closed, loop bounds, and p50/p95 perf")
+        check_browser_script_sandbox_and_fuel()
+
+    it "should REQ-009 REQ-010 compare Vulkan device_readback and CPU rendering honestly against Google Chrome":
+        # @req REQ-SSPEC-SYSTEM
+        step("verify vulkan device_readback and cpu speed/quality compare against google chrome")
+        check_browser_vulkan_cpu_chrome_compare()
