@@ -8,15 +8,20 @@
 //! * the local is the receiver of `p.m(..)`, a statically bound `T.m` whose
 //!   `self` is borrowed;
 //! * the local is argument `pos` of a direct call `f(.., p, ..)` whose
-//!   parameter `pos` is borrowed.
+//!   parameter `pos` is borrowed;
+//! * the local is argument `pos` of a method call `q.m(.., p, ..)` whose
+//!   statically bound `Q.m` borrows parameter `pos + 1`.
+//!
+//! It also computes the class-factory summary (`compute_fresh_objects`):
+//! functions whose every result is a fresh instance nothing else holds, so a
+//! caller may release `val p = f(..)` like a literal.
 //!
 //! A parameter is borrowed when every mention of it in every co-compiled
 //! definition of the function is the root of a field chain
 //! (`local_escapes_except`, the site-J predicate), or is itself lent the same
 //! way to a callee whose parameter is borrowed (greatest fixpoint, so
 //! recursion is fine). Storing it anywhere, returning it, binding it to
-//! another name, passing it to any other kind of call (method argument,
-//! indirect call, extern, generic or trait-typed parameter), taking its
+//! another name, passing it to any other kind of call (indirect call, extern, generic or trait-typed parameter), taking its
 //! address, casting it, or capturing it in a closure/generator/future/actor
 //! is an escape.
 //!

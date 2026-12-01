@@ -207,17 +207,144 @@ run-to-run noise (baseline software 7233-7456, vulkan 7919-8854, cuda_vulkan
 `mismatches=0` everywhere.
 
 
+## Fix 3 (2026-12-02, todo 611): class factory results and method arguments
+
+**Class factories.** `object_borrow::compute_fresh_objects` adds a
+"returns a fresh, unaliased instance" summary (`BorrowSummary.fresh_objects`,
+JIT lane, no AOP advice). A free function qualifies when every result leaf
+(`return_leaves`) is one of these:
+- a class literal of the return type;
+- a plain call of another fresh factory. A greatest fixpoint handles this,
+  so a recursive factory that bottoms out in literals qualifies;
+- a local bound once to one of those two, whose other mentions are field
+  chains or lends to borrowing callees (`collect_lends` plus the finished
+  object-parameter summary).
+
+The caller's S1 scan then treats `val p = f(..)` like a literal. Lowering
+releases the local only when the stored register is the result of that
+plain call (`last_plain_call`). Any other dispatch is not released and is
+not an error.
+
+These are excluded:
+- value structs (`copies_as_value_struct`), which belong to
+  `returned_struct_free`. The `Let` lowering also never block-releases a
+  slot that the returned-struct pass frees, so no slot gets two frees;
+- types with an `@inject` constructor;
+- generic, async, contract and injected definitions;
+- externs, function values, `$dupN` overloads, aliases and
+  module-qualified twins (`QualifiedTails`).
+
+The factory body is re-checked when it is lowered
+(`arm_fresh_object_checks`). Its shape is re-derived from the tree actually
+being lowered. Every result source must lower to its `StructInit` dest or
+to a plain fresh call, and every lend of a result local is confirmed by
+`check_object_lend`. An unconfirmed source is a hard `internal:` error.
+
+**Method arguments.** `q.m(.., p, ..)` now lends `p` to position `pos + 1`
+of the statically bound `Q.m`. This covers the caller scan
+(`lent_method_arg`), the summary's lend collection, and the lowering
+re-check, which now lists argument positions as well as the receiver.
+#13482 gave no reason for leaving this out, and its PR body only lists
+method arguments as an escape. The lowering path is the same
+`MethodCallStatic` arm as for receivers, with no `any` boxing for object
+parameters. Array and other non-object receivers (`keep.push(p)`) have no
+key, so passing `p` to them is still an escape.
+
+Evidence. All runs use JIT, `MemoryMax=12G` and `/usr/bin/time`. Each
+figure is the median of 3 alternated rounds over 1,000,000 instances.
+- Baseline: `bin/local/simple`, `eca223acbab18f43`, built from `4cfb0b18038`.
+- Fixed: staged seed `84b7a1917c284d2d` (`SEED_FEATURES=vulkan,cuda`,
+  `.seed-rev` `b142bc15e76`), not deployed.
+
+| shape | baseline | fixed |
+|---|---|---|
+| factory `val p = mk(i)`, field reads | 108,480 KB / 0.26 s | 36,996 KB / 0.16 s |
+| factory result as receiver `p.sum()` | 108,400 KB / 0.25 s | 36,996 KB / 0.15 s |
+| method argument `a.plus(b)` (two literals) | 108,424 KB / 0.35 s | 36,996 KB / 0.24 s |
+| field reads (Fix 1 control) | 36,800 KB / 0.16 s | 36,992 KB / 0.15 s |
+
+**Red to green.** The spec is
+`test/01_unit/compiler_core/interpreter/jit_factory_object_release_spec.spl`:
+500,000 instances against a 16,384 KB budget.
+- Baseline: factory +31,968 KB, local-bound factory +32,008 KB, method
+  argument +48,396 KB, so 12 of 15 pass.
+- Fixed: +0 KB on all three, 15 of 15 pass, both plain and with
+  `SIMPLE_MEM_HARDEN=1`.
+
+**Mutation check.** Seed `79a04d79a8354dd2` forces the fresh summary to
+admit every eligible factory, disables the factory re-check, and forces
+method-argument borrows with the argument re-check off. Each negative case
+was run alone:
+- 10 of 12 fail WITHOUT HARDEN.
+- Global, array, field, alias, closure, trait-impl method and
+  method-keeps-argument read clobbered values.
+- Cached, registry and recursive-cached abort with glibc `double free
+  detected in tcache 2`. With HARDEN the same three report `double free of
+  block`.
+- Two stay green because gates the mutation keeps exclude them: the
+  generic factory (`borrow_summary_def_ok`) and a push onto an array
+  receiver (no receiver key).
+
+**MIR pins.** `object_release_tests.rs` now has 53 pins:
+- releases: factory literal, local-bound, forwarding, recursive and
+  branching factories; a factory result lent on or passed as a method
+  argument; `p.plus(q)` frees both locals; `p.plus(p)`;
+- keeps (zero frees) for global, array, field, cached, registry, alias,
+  parameter, keeping function, keeping method, method-stored argument,
+  closure, recursive-cached, factory-through-keeper, extern and
+  trait-typed results; a method argument the method stores; an
+  array-receiver argument;
+- a value-struct factory gets exactly 1 free;
+- the interpreter lane gets 0 frees;
+- a summary unit test.
+
+`mir::` unit tests: 846 pass, plus the 1 pre-existing parse failure
+(`deref_assignment_after_multiline_call_lowers_to_mir`).
+`compiler/tests/returned_struct_free.rs`: 15 of 15 pass.
+
+The `it` denial still applies. `test/fixtures/jit_lambda_early_return/it_loop_receiver_release.spl`
+now also binds `c = mk(..)` and lends it as a method argument after the
+early `return`. `jit_lambda_early_return_spec` passes 6 of 6, plain and
+with HARDEN.
+
+The full `jit_*` spec sweep (74 files) gives 60 passes on the fixed seed.
+The 14 failures fail with identical counts on the baseline.
+
+Spec note: in the spec module a factory named `mk` was never summarized,
+because one of the conservative exclusions (most likely a co-compiled
+module-qualified twin) dropped it. The leak therefore stayed, which is the
+fail-safe direction. The spec names its factory `make_pt`. The cause was
+not pinned down.
+
+GPU frame-memory specs (nvidia ICD, serialized under the GPU flock, runs
+alternated B F F B). All 12 runs pass. Each has exactly one
+`[engine-demotion] reason=hybrid-interp-splice` line, an extern splice only,
+naming the same set of externs on both seeds: 64 for the GUI spec, 65 for
+the two web specs. No log has a `internal: class factory` refusal.
+
+| spec | baseline | fixed |
+|---|---|---|
+| `gui_retained_vulkan_frame_memory` | pass; capacity 307; rss/frame 243, 582 | pass; capacity 307; rss/frame 875, 607 |
+| `web_frame_memory` | pass; capacity 3225/2935/2903; rss/frame 6685-12294 | pass; identical capacity; rss/frame 5859-11244 |
+| `web_vulkan_glyph_cap_rss` | pass; rss/frame -1144-12710 | pass; rss/frame 7148-14201 |
+
+Capacity per frame is identical on both seeds. RSS per frame moves inside
+the documented run-to-run noise in both directions. `mismatches=0`
+everywhere.
+
 ## Not covered (still leaks)
 
-These shapes still leak:
-- a local lent as a METHOD ARGUMENT (`q.f(p)`), to a trait-typed, generic,
-  `mut`/`me` or extern parameter, or to a callee that lets it escape;
-- factory or call results (`val p = make()`). `returned_struct_free.rs`
-  frees a returned VALUE-struct block when the caller only reads fields,
-  but it deliberately admits no class results (`value_struct(ret)` gate) and
-  no receiver/argument mentions of the bound local; a class factory still
-  leaks ~72 bytes per call (table above);
-- unbound temporaries (`Pt(x: 1, y: 2).x`);
+These shapes still leak (todo 611, narrowed 2026-12-02):
+- lends to a trait-typed, generic, `mut`/`me` or extern parameter, to an
+  array/builtin receiver, or to a callee that lets the instance escape (by
+  design: these are escapes);
+- unbound temporaries (`Pt(x: 1, y: 2).x`, a discarded `mk(i)` call
+  statement of a class factory);
+- static or method factories (`C.make(..)`, `self.build()`): only free
+  functions are summarized;
+- factories whose result reaches the tail only through an `if` STATEMENT
+  (`if c: A(..) else: mk(..)` as the last statement). `return_leaves` does
+  not enumerate those; an explicit `return` or an `if` expression works;
 - the site-J entry copy of a VALUE-struct parameter that the callee lends on
   (`struct_param_copy_escapes` does not consult the borrow summary, so that
   copy is kept, never freed);
@@ -225,10 +352,7 @@ These shapes still leak:
 - the field values an instance holds when it is freed. Only the block itself
   is released; a heap field value stays allocated.
 
-The callee borrow summary these needed now exists for receivers and direct-call
-arguments (Fix 2, `object_borrow.rs`); method arguments, factory results and
-temporaries need it extended (and a class-result rule in
-`returned_struct_free.rs`). This is the same design item as
+This is the same design item as
 `caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.md`.
 
 Related: `seed_jit_field_store_array_copy_never_freed_2026-11-04.md`,
