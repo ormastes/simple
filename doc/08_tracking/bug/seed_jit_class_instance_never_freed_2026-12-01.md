@@ -1,6 +1,8 @@
 # Seed JIT never frees short-lived class instances (2026-12-01)
 
-Status: **Fixed for literal-bound locals** (branch `work/jit-class-instance-leak-20261201`).
+Status: **Fixed for literal-bound locals** (branch `work/jit-class-instance-leak-20261201`),
+**and for locals lent to a borrowing receiver or argument** (branch
+`work/jit-leak-611-receivers-20261202`, section "Fix 2").
 Residual shapes are still open: see "Not covered" below and todo row 611.
 
 ## Symptom
@@ -114,18 +116,119 @@ Regression runs:
   move them. Both also pass under `SIMPLE_MEM_HARDEN=1` on the final seed
   (mismatches=0), which exercises releases inside real library code.
 
+## Fix 2 (2026-12-02, todo 611): receivers and arguments of borrowing callees
+
+A literal-bound local may now also be
+- the receiver of `p.m(..)`, when the statically bound `T.m` only borrows
+  `self`;
+- argument `pos` of a direct call `f(.., p, ..)`, when every co-compiled
+  definition of `f` only borrows that parameter.
+
+The summary (`mir/lower/object_borrow.rs`, stored as
+`BorrowSummary.obj_params`, JIT lane only, no AOP advice) marks a
+parameter borrowed when every mention of it is the root of a field chain
+(the site-J predicate `local_escapes_except`) or is itself lent, the same
+way, to a borrowing callee. A greatest fixpoint handles recursion. Escapes:
+storing it (array, field, global), returning it, binding it, passing it to
+any other call shape (method argument, indirect call, extern, a
+trait-typed or generic parameter), `&`, cast, closure/generator/future/actor
+capture, a `mut`/`me` receiver, a property-setter target. Conservative
+exclusions: generic or `#[snapshot]` types, generic/injected/async/contract
+functions, builtin-shaped method names (`len`, `hash`, `get`, `push`, ...),
+names codegen could bind to a module-qualified twin, and any `T.m` that
+lowering would dispatch through a trait vtable
+(`find_trait_for_method_on_receiver`).
+
+Lowering re-checks every lend it relies on, in the releasing function AND
+inside each summarized body: a lent receiver must come out of the final
+`MethodCallStatic` arms naming a borrowing method (`last_plain_method`), a
+lent argument the plain `MirInst::Call` of a borrowing function
+(`last_plain_call`). Anything else is a hard `internal:` lowering error,
+never a silent release (`MirLowerer::check_object_lend`).
+
+Release emission is unchanged (S1 list end, `ExitReleaseWalk` exits), so
+the inlined-`it` denial (#13451) still applies; pinned by
+`test/fixtures/jit_lambda_early_return/it_loop_receiver_release.spl`.
+
+Evidence (JIT, `MemoryMax=12G`, `/usr/bin/time`, median of 3 alternated
+rounds, 1,000,000 instances). Baseline `bin/local/simple`
+`dfb9e76b659f6126`; fixed: staged seed `b21eb90fe3654ff1`
+(`SEED_FEATURES=vulkan,cuda`, this branch, not deployed).
+
+| shape | baseline | fixed |
+|---|---|---|
+| receiver `p.sum()` | 107,856 KB / 0.24 s | 36,728 KB / 0.15 s |
+| argument `take(p)` | 107,756 KB / 0.25 s | 36,592 KB / 0.16 s |
+| field reads (Fix 1 control) | 36,212 KB / 0.16 s | 36,724 KB / 0.15 s |
+| class factory `val p = mk(i)` (not covered) | 107,756 KB / 0.25 s | 108,272 KB / 0.24 s |
+
+Red to green: `test/01_unit/compiler_core/interpreter/jit_receiver_object_release_spec.spl`
+(500,000 instances, 16,384 KB budget). Baseline: receiver +31,964 KB,
+receiver chain +32,004 KB, argument +48,400 KB, all three RSS cases fail
+(9/12 pass). Fixed: +0 KB on all three, 12/12, plain and with
+`SIMPLE_MEM_HARDEN=1`. Mutation check (summary forced to "everything
+borrows" and the lowering re-check disabled, seed `16a769c7be36d35f`): 8
+of the 9 escape cases fail plain. The trait-impl case counts intact
+`g_sq[j].s == j` entries, so a freed-and-reused block fails it without
+HARDEN. The trait-object parameter case stays green under the
+mutation because the caller already refuses a lend whose argument type
+differs from the parameter type (`Sq` into `Area`); the MIR pin
+`keeps_argument_of_trait_typed_parameter` covers it. A first mutation
+that kept the lowering re-check was refused at compile time by
+`check_object_lend` (whole module fell back), which is the fail-closed
+path working.
+
+`object_release_tests.rs`: 37 MIR pins (receiver, chained receiver,
+`continue` edge, value-struct receiver, trait-impl class receiver,
+borrowed argument position; zero frees for every escape: global, field,
+returned self, passed to a keeping function, closure capture, transitive
+escape through the fixpoint, keeping function, trait-typed parameter,
+method argument; plus a summary unit test). `mir::` unit tests: 830 pass,
+1 pre-existing parse failure
+(`deref_assignment_after_multiline_call_lowers_to_mir`).
+
+GPU offload perf/memory specs (nvidia ICD, serialized under the GPU flock,
+runs alternated B F F B, then F with `SIMPLE_MEM_HARDEN=1`):
+
+| spec | baseline | fixed | fixed + HARDEN |
+|---|---|---|---|
+| `web_frame_memory` | pass, 19.5 / 26.2 s | pass, 20.6 / 25.1 s | pass, 43.0 s |
+| `web_vulkan_glyph_cap_rss` | pass, 12.0 / 14.5 s | pass, 12.2 / 13.3 s | pass, 15.3 s |
+| `gpu_offload_2d_perf` | pass, 13.8 s | pass, 14.2 s | - |
+| `cuda_gui_frame_memory` | pass, 37.5 s | pass, 36.2 s | - |
+| `gpu_offload_web_perf` (engine=interp, not exercised) | pass, 13.3 s | pass, 13.8 s | - |
+| `gpu_offload_gui_perf` | FAIL | FAIL (pre-existing, same on baseline) | - |
+
+`web_frame_memory` `capacity_kb_per_frame` is identical on both sides
+(software 3225, vulkan 2935, cuda_vulkan 2903). `rss_kb_per_frame` is within
+run-to-run noise (baseline software 7233-7456, vulkan 7919-8854, cuda_vulkan
+10834-11013; fixed 5519-5886, 8220-8464, 10964-11616). Glyph-cap
+`rss_kb_per_frame`: baseline 14066 / 12320, fixed 6046 / 10141, HARDEN 14112.
+`mismatches=0` everywhere.
+
+
 ## Not covered (still leaks)
 
 These shapes still leak:
-- instances that are only ever a method receiver or a call argument;
-- factory or call results (`val p = make()`);
+- a local lent as a METHOD ARGUMENT (`q.f(p)`), to a trait-typed, generic,
+  `mut`/`me` or extern parameter, or to a callee that lets it escape;
+- factory or call results (`val p = make()`). `returned_struct_free.rs`
+  frees a returned VALUE-struct block when the caller only reads fields,
+  but it deliberately admits no class results (`value_struct(ret)` gate) and
+  no receiver/argument mentions of the bound local; a class factory still
+  leaks ~72 bytes per call (table above);
 - unbound temporaries (`Pt(x: 1, y: 2).x`);
+- the site-J entry copy of a VALUE-struct parameter that the callee lends on
+  (`struct_param_copy_escapes` does not consult the borrow summary, so that
+  copy is kept, never freed);
 - module-init loops (`is_module_init_function`);
 - the field values an instance holds when it is freed. Only the block itself
   is released; a heap field value stays allocated.
 
-Releasing any of these needs a borrow summary for methods and callees, as
-S2/S3 did for arrays. This is the same design item as
+The callee borrow summary these needed now exists for receivers and direct-call
+arguments (Fix 2, `object_borrow.rs`); method arguments, factory results and
+temporaries need it extended (and a class-result rule in
+`returned_struct_free.rs`). This is the same design item as
 `caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.md`.
 
 Related: `seed_jit_field_store_array_copy_never_freed_2026-11-04.md`,

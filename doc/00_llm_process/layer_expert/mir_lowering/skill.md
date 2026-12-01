@@ -1061,6 +1061,32 @@ was removed: it discarded value-returning `merge` results. Bug:
 - Specs: `jit_block_object_release_spec.spl` (RSS budget + escape cases; run
   it with `SIMPLE_MEM_HARDEN=1` too), `object_release_tests.rs`.
 
+## 2026-12-02 — object release through borrowing receivers and arguments (todo 611)
+
+- `object_borrow.rs` -> `BorrowSummary.obj_params`: per function or `T.m`
+  method, which struct/class params are only BORROWED (every mention a
+  field-chain root via `local_escapes_except`, or lent on to another
+  borrowing receiver/direct-call param; greatest fixpoint). `ReleaseScan`
+  then admits `p.m(..)` (`lent_receiver`) and `f(.., p, ..)`
+  (`borrowed_call_arg`) for an object candidate.
+- Trap: the summary is HIR, the dispatch is chosen later. Lowering re-checks
+  each lend in the releasing function AND in every summarized body
+  (`borrowed_obj_params`): receiver -> `last_plain_method` set only by the
+  two final `MethodCallStatic` arms; argument -> `last_plain_call`.
+  Mismatch = hard `internal:` error (`check_object_lend`), never a late
+  demotion: an exit-edge release inside an inner loop may already be
+  emitted.
+- Trap: a `p.m = v` target can stay a `MethodCall` (property setter, by-name
+  store); it is never a lend on either side.
+- Trap: a trait-typed parameter (`Sq` into `Area`) is refused by the exact
+  `arg.ty == param.ty == local_ty` rule, not by the summary.
+- Not covered: method arguments, class factory results
+  (`returned_struct_free.rs` is value-struct only), temporaries,
+  module-init loops, field values of a freed block.
+- Specs: `jit_receiver_object_release_spec.spl` (red on `dfb9e76b`, run plain
+  AND with HARDEN), `it_loop_receiver_release.spl` (it-denial),
+  `object_release_tests.rs`.
+
 ## 2026-12-01 — `return` inside a lambda or an inlined `it` is scoped to it
 
 Two lowering contexts look like a function body but are not one. (1) A lambda
