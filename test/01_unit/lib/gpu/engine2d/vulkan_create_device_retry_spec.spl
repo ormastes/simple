@@ -18,10 +18,12 @@ Audience: engineers maintaining the Engine2D GPU lanes.
 """
 
 use std.spec.step
+use std.common.ui.ui_frame_clock.{FixedStepClock}
 use std.gc_async_mut.gpu.engine2d.vulkan_session.{
     vulkan_init_error_create_device_result, vk_create_device_retry_delay_ms,
     vulkan_init_inject_create_device_failure_for_spec, vulkan_create_device_retry_count,
-    VK_CREATE_DEVICE_RETRY_BUDGET_MS, VulkanSession
+    VK_CREATE_DEVICE_RETRY_BUDGET_MS, VulkanSession, vk_create_device_retry_within_limits,
+    VK_CREATE_DEVICE_MAX_ATTEMPTS, VK_CREATE_DEVICE_RETRY_CEILING_MS
 }
 use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_is_available}
 use std.gc_async_mut.cuda.{cuda_available}
@@ -87,27 +89,36 @@ describe "vkCreateDevice transient-failure retry":
         expect(backend_probe_initialized(probe)).to_equal(true)
         expect(vulkan_create_device_retry_count() - before >= 2).to_equal(true)
 
-    it "a persistent -3 stops at the process budget and names the attempts":
+    it "caps one named call by attempts and by wall time since its first attempt":
         # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
-        step("Verify: a named caller pays the budget once, then fails closed with the VkResult")
-        # Runs LAST: it spends the process-wide budget.
+        step("Verify: at most 8 inits, and no retry that would end past 10 s since the first attempt")
+        expect(VK_CREATE_DEVICE_MAX_ATTEMPTS).to_equal(8)
+        expect(VK_CREATE_DEVICE_RETRY_CEILING_MS).to_equal(10000)
+        expect(vk_create_device_retry_within_limits(1, 0, 50)).to_equal(true)
+        expect(vk_create_device_retry_within_limits(7, 0, 800)).to_equal(true)
+        expect(vk_create_device_retry_within_limits(8, 0, 50)).to_equal(false)
+        expect(vk_create_device_retry_within_limits(3, 9200, 800)).to_equal(true)
+        expect(vk_create_device_retry_within_limits(3, 9201, 800)).to_equal(false)
+        expect(vk_create_device_retry_within_limits(1, 12000, 50)).to_equal(false)
+        expect(vk_create_device_retry_within_limits(1, 0, -1)).to_equal(false)
+
+    it "a persistent -3 stops at the attempt cap and names the attempts":
+        # @req: REQ-ENGINE2D-VkCreateDeviceRetry-001
+        step("Verify: a named caller on a host where -3 never clears stops after at most 8 inits")
+        # Runs LAST: it spends the process-wide sleep budget. The test clock
+        # makes the backoff instant (the budget is still reserved).
         if not vulkan_sffi_is_available():
-            print "[vk-create-device-retry] budget: not exercised (no Vulkan runtime)"
+            print "[vk-create-device-retry] cap: not exercised (no Vulkan runtime)"
             return
+        val before = vulkan_create_device_retry_count()
         var session = VulkanSession.create()
+        session.clock = FixedStepClock.new(0)
         vulkan_init_inject_create_device_failure_for_spec(1000)
         val rc = session.init_with_retry()
         vulkan_init_inject_create_device_failure_for_spec(0)
+        val retries = vulkan_create_device_retry_count() - before
+        print "[vk-create-device-retry] cap: rc={rc} retries={retries} error={session.init_error}"
         expect(rc).to_equal(2)
         expect(session.init_error).to_contain("VK_ERROR_INITIALIZATION_FAILED (-3) after ")
-        expect(session.init_error).to_contain("init attempt(s), ")
-        # The budget is spent: a second persistent failure retries at most the
-        # few short delays that still fit, never another full backoff run.
-        val before = vulkan_create_device_retry_count()
-        var again = VulkanSession.create()
-        vulkan_init_inject_create_device_failure_for_spec(1000)
-        val rc2 = again.init_with_retry()
-        vulkan_init_inject_create_device_failure_for_spec(0)
-        expect(rc2).to_equal(2)
-        expect(again.init_error).to_contain("init attempt(s), ")
-        expect(vulkan_create_device_retry_count() - before < 4).to_equal(true)
+        expect(session.init_error).to_contain(" ms total")
+        expect(retries <= VK_CREATE_DEVICE_MAX_ATTEMPTS - 1).to_equal(true)

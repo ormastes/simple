@@ -68,8 +68,13 @@ Same policy as `CudaSession.init_with_retry`:
   charged the failed attempts' wall time; under a CUDA-context contender one seed-level
   init (5 driver attempts) alone took over 10 s, so that draft never retried in exactly
   the window it exists for (fresh-process A/B round 1: the one fix-side failure carried
-  no retry). Worst-case wall time for a named caller is therefore the 10 s of sleep plus
-  the attempts themselves.
+  no retry).
+- **Per-call cap (review of #13370):** a named call stops at 8 inits or when the next retry
+  would end past 10 s of wall time since its first attempt (attempts included), whichever
+  comes first; both are checked before reserving from the shared budget. On a host where
+  -3 is permanent a named call therefore costs at most 8 inits (each up to 5 driver tries
+  plus the seed's 750 ms), instead of ~16 inits and >= 22 s. A single attempt longer than
+  10 s still gets no retry: the ceiling trades that case for bounded startup.
 - **Who retries:** callers that name cuda_vulkan: `CudaVulkanBackend.init`
   (`create_with_backend` / `create_requested_backend`), `Engine2D.probe_backend("cuda_vulkan")`
   and `probe_backend_viable("cuda_vulkan")` (through `probe_cuda_vulkan_2d_with_retry` /
@@ -78,7 +83,7 @@ Same policy as `CudaSession.init_with_retry`:
   candidate probes `probe_backend_candidate` / `probe_backend_viable_candidate` used by
   auto selection; the viable candidate fails fast with the VkResult before creating.
 - A failed retry names its attempts:
-  `... VK_ERROR_INITIALIZATION_FAILED (-3) after 6 init attempt(s), 1550 ms backoff`.
+  `... VK_ERROR_INITIALIZATION_FAILED (-3) after 8 init attempt(s), 3150 ms backoff, 3150 ms total`.
 - Spec hook `vulkan_init_inject_create_device_failure_for_spec(n)` makes the next n inits
   fail with a synthetic -3 before reaching the driver.
 
@@ -89,9 +94,9 @@ to it is a separate decision.
 
 Spec `test/01_unit/lib/gpu/engine2d/vulkan_create_device_retry_spec.spl` (seed
 `2452139b6d7fa17e`): red on `release/1.0.0` `d447e0775b8` (0 of 5, the API does not
-exist), green with the fix (5 of 5): parse, policy, candidate = one attempt with the
+exist), green with the fix (6 of 6): parse, policy, candidate = one attempt with the
 VkResult in the reason, explicit name = recovers two injected -3 and the lane comes up,
-persistent -3 = stops at the process budget and names the attempts. One green run hit
+cap and ceiling limits, persistent -3 = stops after 8 inits and names them. One green run hit
 a real bad window: the explicit probe retried 15 times (2 injected + 13 real -3) and
 the lane came up.
 

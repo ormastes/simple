@@ -73,11 +73,17 @@ val _VS_MAX_FONT_SPIRV_BYTES: i64 = 16777216
 # (init_with_retry) retries, only on -3, with 50/100/200/400 then 800 ms
 # backoff; candidate/auto probes make ONE attempt. The sleep budget is
 # PROCESS-WIDE, reserved lockless (CAS), so concurrent inits share it and a
-# host that never recovers pays it once. It counts sleeps only, as on CUDA:
-# under contention one seed-level init (5 driver attempts) alone took over
-# 10 s, so charging attempt time would forbid the very retry the bad window
-# needs. The success path never sleeps.
+# host that never recovers pays it once. It counts sleeps only, as on CUDA.
+# Each named call is separately capped by attempts and by wall time since
+# its first attempt (below), so a permanent -3 cannot stretch startup. The
+# success path never sleeps.
 pub val VK_CREATE_DEVICE_RETRY_BUDGET_MS: i64 = 10000
+# Per named call, whichever comes first: at most this many inits (one init is
+# already up to 5 driver attempts and 750 ms of seed-side retry), and no
+# retry that would end past this much wall time since the first attempt,
+# attempts included. Bounds startup on a host where -3 is permanent.
+pub val VK_CREATE_DEVICE_MAX_ATTEMPTS: i64 = 8
+pub val VK_CREATE_DEVICE_RETRY_CEILING_MS: i64 = 10000
 val _VK_ERROR_INITIALIZATION_FAILED: i64 = -3
 var _VK_CREATE_DEVICE_RETRY_SPENT_MS: AtomicI64 = atomic_i64_new(0)
 # Retried init attempts in this process (each one after a transient failure).
@@ -140,6 +146,15 @@ pub fn vk_create_device_retry_delay_ms(vk_result: i64, attempt: i64, spent_ms: i
     if spent_ms + delay > VK_CREATE_DEVICE_RETRY_BUDGET_MS:
         return -1
     delay
+
+# reason: per-call attempt count and millisecond limits of the retry policy
+# @allow(primitive_api)
+pub fn vk_create_device_retry_within_limits(attempts: i64, elapsed_ms: i64, delay_ms: i64) -> bool:
+    """Whether one named call may sleep `delay_ms` and try again after
+    `attempts` inits and `elapsed_ms` since its first attempt."""
+    if delay_ms < 0 or attempts >= VK_CREATE_DEVICE_MAX_ATTEMPTS:
+        return false
+    elapsed_ms + delay_ms <= VK_CREATE_DEVICE_RETRY_CEILING_MS
 
 # reason: reserves retry milliseconds from the process-wide atomic budget
 # @allow(primitive_api)
@@ -353,9 +368,12 @@ class VulkanSession:
 
     me init_with_retry() -> i64:
         """init(), but a transient vkCreateDevice VK_ERROR_INITIALIZATION_FAILED
-        is retried under the process-wide VK_CREATE_DEVICE_RETRY_BUDGET_MS.
+        is retried: at most VK_CREATE_DEVICE_MAX_ATTEMPTS inits within
+        VK_CREATE_DEVICE_RETRY_CEILING_MS of wall time (attempts included),
+        sleeping from the process-wide VK_CREATE_DEVICE_RETRY_BUDGET_MS.
         For callers that named a Vulkan-backed lane; auto/candidate probes use
         init(). A retried failure's init_error names the attempts."""
+        val first_us = self.clock.now_micros()
         var rc = self.init()
         var attempts = 1
         var waited_ms: i64 = 0
@@ -363,6 +381,11 @@ class VulkanSession:
         while rc == 2:
             val vk_result = vulkan_init_error_create_device_result(self.init_error)
             transient = vk_result == _VK_ERROR_INITIALIZATION_FAILED
+            # Check the per-call cap and ceiling before touching the shared
+            # sleep budget, so a call that must stop reserves nothing.
+            val elapsed_ms = (self.clock.now_micros() - first_us) / 1000
+            if not vk_create_device_retry_within_limits(attempts, elapsed_ms, vk_create_device_retry_delay_ms(vk_result, attempts, 0)):
+                break
             val delay = _vk_reserve_retry_ms(vk_result, attempts)
             if delay < 0:
                 break
@@ -372,7 +395,8 @@ class VulkanSession:
             rc = self.init()
             attempts = attempts + 1
         if rc == 2 and transient:
-            self.init_error = "{self.init_error} after {attempts} init attempt(s), {waited_ms} ms backoff"
+            val total_ms = (self.clock.now_micros() - first_us) / 1000
+            self.init_error = "{self.init_error} after {attempts} init attempt(s), {waited_ms} ms backoff, {total_ms} ms total"
         rc
 
     me init() -> i64:
