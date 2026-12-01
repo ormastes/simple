@@ -472,3 +472,49 @@ Not covered: the JIT lane (still demotes), enum statics.
 - FIXED 2026-12-01: statics of IMPORTED types were never overload-tracked (class, struct, enum and `impl` alike; the earlier note that imported class statics already were was wrong). `register_definitions` in `evaluation_helpers.rs` put each mangled `Type__m` in `local_functions`/`global_functions`/`exports`, which keep only the LAST overload; `FUNCTION_OVERLOADS` was fed solely by the use-unpack path, which pushes that one exported def. So `Opt__make("s")` with a generic `make(v: T)` beside `make(v: i64)` had a single candidate and ran the concrete one. New `track_static_overload` (ptr_eq-deduped, so the later unpack push does not double-register) is called at the four static-registration sites; variant constructors are untouched. Evidence: `tests/interpreter_imported_enum_static_overload.rs` (entry parsed alone so imports load through the runtime registration path): `imported_enum_mangled_static_scores_generic_overload` and `imported_class_mangled_static_scores_generic_overload` fail before (`Ok(2)` vs `Ok(0)`), pass after; seed probe `Opt__make("s")` printed `concrete` before.
   Still open: the dotted form `Opt.make(..)` on an imported enum goes through the `functions.get("Opt__make")` fallback in `interpreter_call/mod.rs` (~2938) with no scoring, so it runs the last-registered overload (`Opt.make(5)` -> generic in the probe).
   Still open (Opus review 2026-12-01): enum statics key by the bare enum name (`evaluation_helpers.rs` ~427), while class and struct statics key by an owner-mangled identity. If two imported modules declare an enum with the same name, all of their overloads now pool under one `Opt__make`. Nothing filters that pool by owner: the `own` filter is empty for an importer, `import_bound_candidate` finds no binding, and the span match only picks type params. A foreign concrete overload can therefore outscore the generic one. This is not new (each module's last export already pooled, and `global_enums` is last-wins by bare name), but this fix widens it from one foreign overload to all of them. Fix: key enum statics by owner identity, as classes do.
+
+### Static-method overloads on the compiled lane (2026-12-01, branch work/seed-jit-static-parity-20261201)
+
+Root cause. The co-compiled overload registry in
+`mir/lower/lowering_core.rs` skipped every function whose name contains `.`,
+on the grounds that `Type.method` cannot collide. A static method has no
+`self`, is called directly by name, and CAN be overloaded: `make(v: T)` beside
+`make(t: Thing)` in `class Box<T>` were both emitted as `Box.make`, and the
+call `Box.make(Thing(..))` ran the first definition (1; interpreter 2).
+Separately, the interpreter-registered bare name `Box__make` is no function in
+the MIR module, so the call was an unresolved external and the whole module
+demoted.
+
+Fix (`lowering_core.rs`, `hir/lower/expr/mod.rs`):
+- only INSTANCE methods (a `self` parameter) are skipped; static methods enter
+  `private_dup_overloads` and use the same exact / `generic_fit` / arity /
+  "select none" selection as free functions.
+- HIR (`hir/lower/expr/mod.rs`, `static_method_by_bare_name`): a bare
+  `Class__m` that no scope resolves and that spells a declared static method
+  lowers to `Global("Class.m")` with its return type, so it takes the same
+  selection. Release has the interpreter selecting like `Box.make` for the
+  bare name (#13352). Resolving it in MIR only compiled but typed the result
+  as untyped (an interpolated call printed `0.0`/`nil`), hence HIR.
+
+Tests (`tests/generic_overload_compiled_lane.rs`, 13/13; 4 fail before the
+fix): `Box.make(Thing)` = 2; `Box.make(Other / 5 / "s")` = 1;
+`Box__make(Thing)` = 2; `Box__make(Other / 5)` = 1; an interpolated `Box__make(..)` keeps its `i64`
+type.
+
+Verification (seed `simple-local-20261201-jitstatic.exe`, bootstrap profile;
+cargo `--test-threads=1`: `generic_overload_compiled_lane` 13/13,
+`interpreter_generic_fn_class_arg` 31/31, `call_arg_single_evaluation` 13/13,
+`same_name_fn_binding` 3/3). Interpreter / JIT:
+
+| probe | anyrelay interp | anyrelay jit | jitstatic interp | jitstatic jit |
+|---|---|---|---|---|
+| a | 2 | demoted, 2 | 2 | demoted, 2 |
+| b1, b2 | 200 100 300 | demoted, same | same | demoted, same |
+| c | 2 1 0 | same | same | same |
+| `Box.make(Thing)` | 2 | 1 (wrong) | 2 | 2 |
+| `Box.make(Thing/Other/5/"s")` | 2 1 1 1 | 1 1 1 1 | 2 1 1 1 | 2 1 1 1 |
+| `Box__make(Thing/Other/5)` | 2 1 1 | demoted (unresolved symbol) | 2 1 1 | 2 1 1 compiled |
+
+p7 MIR probe (interpreter lane, 3 interleaved runs, CPU): anyrelay 32.5, 31.7,
+31.2 s; jitstatic 30.8, 31.7, 31.9 s; `mir_hash=483848787` and RSS 1303 MB
+identical.
