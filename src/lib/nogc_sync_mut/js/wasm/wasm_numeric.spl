@@ -126,11 +126,14 @@ pub fn wasm_f32_to_f64(bits32: i64) -> f64:
     if e == 0:
         if m == 0:
             return wasm_f64(sign << 63)
-        # subnormal: m * 2^-149 is exact in f64
-        val mag = m.to_f64() * wasm_f64((1023 - 149) << 52)
-        if sign == 1:
-            return 0.0 - mag
-        return mag
+        # Normalize 23-bit f32 subnormal mantissa directly into f64 IEEE bits
+        # (avoids float multiplication by an extern-returned f64).
+        var mant = m
+        var f64_exp = 1023 - 126
+        while (mant & 0x800000) == 0:
+            mant = mant << 1
+            f64_exp = f64_exp - 1
+        return wasm_f64((sign << 63) | (f64_exp << 52) | ((mant & 0x7FFFFF) << 29))
     wasm_f64((sign << 63) | ((e - 127 + 1023) << 52) | (m << 29))
 
 fn _round_shift(full: i64, shift: i64) -> i64:
@@ -170,9 +173,6 @@ pub fn wasm_f64_to_f32_bits(x: f64) -> i64:
     if shift > 54:
         return sign32
     sign32 | _round_shift(full, shift)
-
-pub fn wasm_f32_from_f64(x: f64) -> i64:
-    wasm_f64_to_f32_bits(x)
 
 # ---------------------------------------------------------------------------
 # Rounding helpers (operate on doubles; results are integral so f32 demote is exact)
@@ -359,11 +359,11 @@ pub fn wasm_trunc_sat(x: f64, signed: bool, bits64: bool) -> i64:
         return 2147483647
     if x < 0.0:
         return 0
-    -1
+    return -1
 
 export wasm_wrap32, wasm_u32, wasm_shr_u64, wasm_clz64, wasm_ctz64, wasm_popcnt64, wasm_rotl64, wasm_rotl32
 export wasm_lt_u64, wasm_div_u64, wasm_rem_u64, wasm_f64, wasm_f64_bits, wasm_f64_is_nan_bits, wasm_f32_is_nan_bits
-export wasm_f32_to_f64, wasm_f64_to_f32_bits, wasm_f32_from_f64, wasm_trunc_f64, wasm_floor_f64, wasm_ceil_f64
+export wasm_f32_to_f64, wasm_f64_to_f32_bits, wasm_trunc_f64, wasm_floor_f64, wasm_ceil_f64
 export wasm_nearest_f64, wasm_sqrt_f64, wasm_fmin_bits64, wasm_fmax_bits64, wasm_fmin_bits32, wasm_fmax_bits32
 export wasm_u64_to_f64, wasm_u64_to_f32_bits, wasm_i64_to_f32_bits, wasm_trunc_to_int, wasm_trunc_sat
 export WASM_I64_MIN, WASM_F32_CANON_NAN, WASM_F64_CANON_NAN

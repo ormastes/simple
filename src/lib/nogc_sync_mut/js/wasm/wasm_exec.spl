@@ -18,7 +18,7 @@
 #              `wasm_resume(inst)`.
 
 use std.nogc_sync_mut.js.wasm.wasm_module.*
-use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32, wasm_u32, wasm_lt_u64}
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32, wasm_u32}
 use std.nogc_sync_mut.js.wasm.wasm_numeric_ops.{wasm_numeric_unary, wasm_numeric_binary}
 
 pub val WASM_STATUS_OK: i64 = 0
@@ -28,8 +28,12 @@ pub val WASM_STATUS_HOST_CALL: i64 = 2
 pub val WASM_PAGE_SIZE: i64 = 65536
 # Engine cap on linear memory growth (pages). 16384 pages = 1 GiB.
 pub val WASM_MAX_PAGES: i64 = 16384
+# Engine cap on table entries (prevents OOM on malicious table min/grow).
+pub val WASM_MAX_TABLE_ENTRIES: i64 = 100000
 pub val WASM_MAX_CALL_DEPTH: i64 = 12000
 pub val WASM_MAX_STACK_SLOTS: i64 = 4194304
+# Step budget per top-level invocation (matches JS MAX_SCRIPT_EXECUTION_STEPS).
+pub val WASM_MAX_STEPS: i64 = 20000000
 
 class WasmInstance:
     module: WasmModule
@@ -64,6 +68,7 @@ class WasmInstance:
     # nested invocations saved while a host call is outstanding
     saved: [i64]
     steps: i64
+    max_steps: i64
 
     fn host_args() -> [i64]:
         val ft = self.module.func_type(self.pending_import)
@@ -179,12 +184,24 @@ fn _filled(n: i64, v: i64) -> [i64]:
 # Create an instance; imported globals/memory sizes may be adjusted by the
 # embedder before calling wasm_instance_initialize.
 pub fn wasm_instance_new(m: WasmModule) -> WasmInstance:
+    if m.error != "":
+        return WasmInstance(module: m, memory: [], mem_pages: 0, mem_max: -1, globals: [],
+            tables: [], table_max: [], data_dropped: [], elem_dropped: [],
+            canon_types: [], stack: [], frame_func: [], frame_pc: [],
+            frame_fp: [], fsp: 0, s_func: -1, s_pc: 0, s_sp: 0, s_fp: 0, entry_fsp: 0, running: false,
+            pending_import: -1, host_arg_base: 0, results: [], trap: "decode: " + m.error, dirty_lo: -1, dirty_hi: -1, saved: [], steps: 0, max_steps: WASM_MAX_STEPS)
     var globals: [i64] = _zeros(m.globals.len())
     var tables: [[i64]] = []
     var table_max: [i64] = []
+    var init_trap = ""
     var ti = 0
     while ti < m.tables.len():
-        tables.push(_filled(m.tables[ti].limit_min, -1))
+        val tmin = m.tables[ti].limit_min
+        if tmin < 0 or tmin > WASM_MAX_TABLE_ENTRIES:
+            init_trap = "table size exceeds engine limit"
+            tables.push([])
+        else:
+            tables.push(_filled(tmin, -1))
         table_max.push(m.tables[ti].limit_max)
         ti = ti + 1
     var data_dropped: [bool] = []
@@ -201,8 +218,8 @@ pub fn wasm_instance_new(m: WasmModule) -> WasmInstance:
         tables: tables, table_max: table_max, data_dropped: data_dropped, elem_dropped: elem_dropped,
         canon_types: _canon_types(m), stack: _zeros(4096), frame_func: _zeros(256), frame_pc: _zeros(256),
         frame_fp: _zeros(256), fsp: 0, s_func: -1, s_pc: 0, s_sp: 0, s_fp: 0, entry_fsp: 0, running: false,
-        pending_import: -1, host_arg_base: 0, results: [], trap: "", dirty_lo: -1, dirty_hi: -1, saved: [], steps: 0)
-    if m.has_memory:
+        pending_import: -1, host_arg_base: 0, results: [], trap: init_trap, dirty_lo: -1, dirty_hi: -1, saved: [], steps: 0, max_steps: WASM_MAX_STEPS)
+    if init_trap == "" and m.has_memory:
         if inst.grow_memory(m.memory_min) < 0:
             inst.trap = "memory size exceeds engine limit"
     inst
@@ -281,6 +298,8 @@ pub fn wasm_invoke(inst: WasmInstance, func_index: i64, args: [i64]) -> i64:
         inst.saved.push(inst.pending_import)
         inst.saved.push(inst.host_arg_base)
         base = inst.s_sp
+    else:
+        inst.steps = 0
     if not inst.ensure_stack(base + args.len() + 16):
         inst.trap = "call stack exhausted"
         return WASM_STATUS_TRAP
@@ -328,6 +347,13 @@ pub fn wasm_resume(inst: WasmInstance) -> i64:
         inst.results = out
         return _finish(inst, WASM_STATUS_OK)
     _finish(inst, _wasm_run(inst))
+
+# Abort a suspended HOST_CALL invocation (e.g. when the host callback threw)
+# so the instance returns to a clean state for subsequent calls.
+pub fn wasm_abort(inst: WasmInstance, reason: text) -> i64:
+    inst.pending_import = -1
+    inst.trap = reason
+    _finish(inst, WASM_STATUS_TRAP)
 
 fn _pending_entry_import(inst: WasmInstance) -> i64:
     inst.s_pc
@@ -435,8 +461,16 @@ fn _wasm_run(inst: WasmInstance) -> i64:
     var dirty_hi = inst.dirty_hi
     var trap_out: [text] = [""]
     var status = WASM_STATUS_OK
+    var steps = inst.steps
+    val max_steps = inst.max_steps
     var running = true
     while running:
+        steps = steps + 1
+        if steps > max_steps:
+            trap_out[0] = "step budget exceeded"
+            status = WASM_STATUS_TRAP
+            running = false
+            break
         val op = code[pc]
         if op == 0x20:
             stack[sp] = stack[fp + code[pc + 1]]
@@ -485,7 +519,7 @@ fn _wasm_run(inst: WasmInstance) -> i64:
         elif op >= 0x28 and op <= 0x35:
             val a = (stack[sp - 1] & 0xFFFFFFFF) + code[pc + 1]
             val width = _load_width(op)
-            if a + width > mem_len:
+            if a < 0 or a + width > mem_len:
                 trap_out[0] = "out of bounds memory access"
                 status = WASM_STATUS_TRAP
                 running = false
@@ -501,7 +535,7 @@ fn _wasm_run(inst: WasmInstance) -> i64:
         elif op >= 0x36 and op <= 0x3E:
             val a = (stack[sp - 2] & 0xFFFFFFFF) + code[pc + 1]
             val width = _store_width(op)
-            if a + width > mem_len:
+            if a < 0 or a + width > mem_len:
                 trap_out[0] = "out of bounds memory access"
                 status = WASM_STATUS_TRAP
                 running = false
@@ -652,16 +686,19 @@ fn _wasm_run(inst: WasmInstance) -> i64:
                 val idx = stack[sp] & 0xFFFFFFFF
                 val tab = code[pc + 2]
                 callee = -2
-                if tab < inst.tables.len():
+                if tab >= 0 and tab < inst.tables.len():
                     val table = inst.tables[tab]
-                    if idx < table.len():
+                    if idx >= 0 and idx < table.len():
                         callee = table[idx]
                     else:
                         trap_out[0] = "undefined element"
                 if callee == -1:
                     trap_out[0] = "uninitialized element"
                 if callee >= 0:
-                    if inst.canon_types[m.func_type_indices[callee]] != inst.canon_types[code[pc + 1]]:
+                    if callee >= m.func_type_indices.len():
+                        trap_out[0] = "undefined element"
+                        callee = -3
+                    elif inst.canon_types[m.func_type_indices[callee]] != inst.canon_types[code[pc + 1]]:
                         trap_out[0] = "indirect call type mismatch"
                         callee = -3
                 if callee < 0:
@@ -810,6 +847,7 @@ fn _wasm_run(inst: WasmInstance) -> i64:
     inst.s_sp = sp
     inst.s_fp = fp
     inst.fsp = fsp
+    inst.steps = steps
     if status == WASM_STATUS_TRAP:
         inst.trap = trap_out[0]
     status
@@ -823,12 +861,14 @@ fn _ext_width(op: i64) -> i64:
 
 fn _oob(trap_out: [text], msg: text) -> i64:
     trap_out[0] = msg
-    -1
+    return -1
 
 # Bulk memory + reference-type table ops. Returns new sp, or -1 on trap.
 fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, stack: [i64], trap_out: [text]) -> i64:
     if op == 0x25:
         val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
         val i = stack[sp - 1] & 0xFFFFFFFF
         val table = inst.tables[t]
         if i >= table.len():
@@ -837,6 +877,8 @@ fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, st
         return sp
     if op == 0x26:
         val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
         val i = stack[sp - 2] & 0xFFFFFFFF
         var table = inst.tables[t]
         if i >= table.len():
@@ -846,6 +888,8 @@ fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, st
         return sp - 2
     if op == 0x108:
         val seg = code[pc + 1]
+        if seg < 0 or seg >= inst.module.datas.len() or seg >= inst.data_dropped.len():
+            return _oob(trap_out, "unknown data segment")
         val n = stack[sp - 1] & 0xFFFFFFFF
         val s = stack[sp - 2] & 0xFFFFFFFF
         val d = stack[sp - 3] & 0xFFFFFFFF
@@ -863,7 +907,10 @@ fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, st
             inst.mark_dirty(d, d + n)
         return sp - 3
     if op == 0x109:
-        inst.data_dropped[code[pc + 1]] = true
+        val seg = code[pc + 1]
+        if seg < 0 or seg >= inst.data_dropped.len():
+            return _oob(trap_out, "unknown data segment")
+        inst.data_dropped[seg] = true
         return sp
     if op == 0x10A:
         val n = stack[sp - 1] & 0xFFFFFFFF
@@ -905,6 +952,10 @@ fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, st
     if op == 0x10C:
         val seg = code[pc + 1]
         val t = code[pc + 2]
+        if seg < 0 or seg >= inst.module.elems.len() or seg >= inst.elem_dropped.len():
+            return _oob(trap_out, "unknown elem segment")
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
         val n = stack[sp - 1] & 0xFFFFFFFF
         val s = stack[sp - 2] & 0xFFFFFFFF
         val d = stack[sp - 3] & 0xFFFFFFFF
@@ -920,11 +971,16 @@ fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, st
         inst.tables[t] = table
         return sp - 3
     if op == 0x10D:
-        inst.elem_dropped[code[pc + 1]] = true
+        val seg = code[pc + 1]
+        if seg < 0 or seg >= inst.elem_dropped.len():
+            return _oob(trap_out, "unknown elem segment")
+        inst.elem_dropped[seg] = true
         return sp
     if op == 0x10E:
         val dt = code[pc + 1]
         val st = code[pc + 2]
+        if dt < 0 or dt >= inst.tables.len() or st < 0 or st >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
         val n = stack[sp - 1] & 0xFFFFFFFF
         val s = stack[sp - 2] & 0xFFFFFFFF
         val d = stack[sp - 3] & 0xFFFFFFFF
@@ -945,15 +1001,22 @@ fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, st
         return sp - 3
     if op == 0x10F:
         val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
         val n = stack[sp - 1] & 0xFFFFFFFF
         val init = stack[sp - 2]
         stack[sp - 2] = wasm_table_grow(inst, t, n, init)
         return sp - 1
     if op == 0x110:
-        stack[sp] = inst.tables[code[pc + 1]].len()
+        val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
+        stack[sp] = inst.tables[t].len()
         return sp + 1
     if op == 0x111:
         val t = code[pc + 1]
+        if t < 0 or t >= inst.tables.len():
+            return _oob(trap_out, "unknown table")
         val n = stack[sp - 1] & 0xFFFFFFFF
         val v = stack[sp - 2]
         val i = stack[sp - 3] & 0xFFFFFFFF
@@ -969,9 +1032,11 @@ fn _wasm_exec_ext(inst: WasmInstance, op: i64, code: [i64], pc: i64, sp: i64, st
     _oob(trap_out, "unsupported opcode {op}")
 
 pub fn wasm_table_grow(inst: WasmInstance, t: i64, n: i64, init: i64) -> i64:
+    if t < 0 or t >= inst.tables.len() or n < 0:
+        return -1
     var table = inst.tables[t]
     val old = table.len()
-    var limit = 10000000
+    var limit = WASM_MAX_TABLE_ENTRIES
     val mx = inst.table_max[t]
     if mx >= 0 and mx < limit:
         limit = mx
@@ -984,5 +1049,5 @@ pub fn wasm_table_grow(inst: WasmInstance, t: i64, n: i64, init: i64) -> i64:
     inst.tables[t] = table
     old
 
-export WasmInstance, wasm_instance_new, wasm_instance_initialize, wasm_invoke, wasm_resume, wasm_table_grow
-export WASM_STATUS_OK, WASM_STATUS_TRAP, WASM_STATUS_HOST_CALL, WASM_PAGE_SIZE, WASM_MAX_PAGES
+export WasmInstance, wasm_instance_new, wasm_instance_initialize, wasm_invoke, wasm_resume, wasm_abort, wasm_table_grow
+export WASM_STATUS_OK, WASM_STATUS_TRAP, WASM_STATUS_HOST_CALL, WASM_PAGE_SIZE, WASM_MAX_PAGES, WASM_MAX_TABLE_ENTRIES, WASM_MAX_STEPS

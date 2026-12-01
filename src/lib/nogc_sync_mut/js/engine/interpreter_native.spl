@@ -34,9 +34,9 @@ use std.js.node.os_module.{os_platform, os_arch, os_type, os_release, os_homedir
 use std.js.node.crypto_module.{crypto_normalize_algorithm, crypto_hash_digest_text}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, js_timer_deadline_ms}
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
-use std.nogc_sync_mut.js.wasm.wasm_module.{WASM_EXT_FUNC, WASM_EXT_GLOBAL}
+use std.nogc_sync_mut.js.wasm.wasm_module.{WASM_EXT_FUNC, WASM_EXT_GLOBAL, WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, wasm_valtype_name}
 use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore, WasmJsCall, wasm_engine_decode, wasm_engine_link, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug}
-use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_invoke, wasm_resume, WASM_STATUS_HOST_CALL, WASM_STATUS_TRAP}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_invoke, wasm_resume, wasm_abort, WASM_STATUS_HOST_CALL, WASM_STATUS_TRAP, WASM_MAX_STEPS}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_CLOCK_EPOCH_MS}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter, NATIVE_PROMISE_ALL_SETTLED, NATIVE_PROMISE_ANY}
@@ -5619,6 +5619,8 @@ impl JsInterpreter:
         match self.get_object_property(module_id, "firstImportKind"):
             JsValue.String(v): import_kind = v
             _: pass_dn
+        if import_kind == "global":
+            return self._native_webassembly_engine_imports_satisfied(module_id, imports_value)
         match self.get_object_property(module_id, "firstImportModuleName"):
             JsValue.String(v): module_name = v
             _: pass_dn
@@ -5658,28 +5660,75 @@ impl JsInterpreter:
                 return JsValue.Function(id: fn_id)
         JsValue.Undefined
 
-    # A global import binds a JS number or a WebAssembly.Global's `value`.
-    me _native_webassembly_bound_import_global(imports_value: JsValue, module_name: text, field_name: text) -> JsValue:
+    # Raw import lookup for (module_name, field_name) on imports_value.
+    me _native_webassembly_bound_import_raw(imports_value: JsValue, module_name: text, field_name: text) -> JsValue:
         val imports_id = _get_obj_id(imports_value)
         if imports_id < 0:
             return JsValue.Undefined
         val import_module_id = _get_obj_id(self.get_object_property(imports_id, module_name))
         if import_module_id < 0:
             return JsValue.Undefined
-        val bound = self.get_object_property(import_module_id, field_name)
+        self.get_object_property(import_module_id, field_name)
+
+    # A global import binds a JS number (immutable i32/f32/f64 only) or a
+    # WebAssembly.Global's `value`.
+    me _native_webassembly_bound_import_global(imports_value: JsValue, module_name: text, field_name: text) -> JsValue:
+        val bound = self._native_webassembly_bound_import_raw(imports_value, module_name, field_name)
         match bound:
             JsValue.Number(_): return bound
             _: pass_dn
         val global_id = _get_obj_id(bound)
         if global_id >= 0:
-            match self.get_object_property(global_id, "value"):
-                JsValue.Number(v): return JsValue.Number(v: v)
+            match self.get_object_property(global_id, "__simple_wasm_global"):
+                JsValue.Boolean(is_g):
+                    if is_g:
+                        match self.get_object_property(global_id, "value"):
+                            JsValue.Number(v): return JsValue.Number(v: v)
+                            _: pass_dn
                 _: pass_dn
         JsValue.Undefined
 
-    # Link check for modules with several imports (decoded by the engine):
-    # every function import must be callable and every global import numeric.
-    # Table/memory imports are not bridged yet and fail the link.
+    # Validate that the imported JS value matches the declared global type and
+    # mutability (LinkError conditions in the WebAssembly JS API).
+    me _native_webassembly_global_import_matches(imports_value: JsValue, module_name: text, field_name: text, value_type: i64, expected_mutable: bool) -> bool:
+        if value_type == WASM_T_I64:
+            # BigInt is not yet supported in JsValue; a JS Number is a LinkError for i64.
+            return false
+        if value_type != WASM_T_I32 and value_type != WASM_T_F32 and value_type != WASM_T_F64:
+            return false
+        val bound = self._native_webassembly_bound_import_raw(imports_value, module_name, field_name)
+        val global_id = _get_obj_id(bound)
+        if global_id >= 0:
+            var is_wasm_global = false
+            match self.get_object_property(global_id, "__simple_wasm_global"):
+                JsValue.Boolean(v): is_wasm_global = v
+                _: pass_dn
+            if not is_wasm_global:
+                return false
+            var got_type = ""
+            match self.get_object_property(global_id, "valueType"):
+                JsValue.String(v): got_type = v
+                _: pass_dn
+            if got_type != wasm_valtype_name(value_type):
+                return false
+            var got_mut = false
+            match self.get_object_property(global_id, "mutable"):
+                JsValue.Boolean(v): got_mut = v
+                _: pass_dn
+            if got_mut != expected_mutable:
+                return false
+            match self.get_object_property(global_id, "value"):
+                JsValue.Number(_): return true
+                _: return false
+        if expected_mutable:
+            return false
+        match bound:
+            JsValue.Number(_): true
+            _: false
+
+    # Link check for modules with global or multi-imports (decoded by the engine):
+    # every function import must be callable and every global import must match
+    # type and mutability. Table/memory/tag imports are not bridged yet and fail.
     me _native_webassembly_engine_imports_satisfied(module_id: i64, imports_value: JsValue) -> bool:
         var hex = ""
         match self.get_object_property(module_id, "payloadHex"):
@@ -5695,12 +5744,57 @@ impl JsInterpreter:
             if imp.kind == WASM_EXT_FUNC:
                 if _get_fn_id(self._native_webassembly_bound_import_function(imports_value, imp.module_name, imp.field_name)) < 0:
                     return false
+            elif imp.kind == WASM_EXT_GLOBAL:
+                if not self._native_webassembly_global_import_matches(imports_value, imp.module_name, imp.field_name, imp.type_index, imp.global_mutable):
+                    return false
             else:
-                match self._native_webassembly_bound_import_global(imports_value, imp.module_name, imp.field_name):
-                    JsValue.Number(_): pass_dn
-                    _: return false
+                return false
             i = i + 1
         true
+
+    # Capture resolved function import fn_ids and global import values/cells at
+    # instantiation time so post-instantiation mutations of the imports object
+    # do not affect calls.
+    me _native_webassembly_capture_engine_imports(module_id: i64, imports_value: JsValue):
+        if not self._native_webassembly_requires_imports(module_id):
+            self.set_object_property(module_id, "__simple_wasm_captured_imports", JsValue.Boolean(v: false))
+            return
+        var hex = ""
+        match self.get_object_property(module_id, "payloadHex"):
+            JsValue.String(v): hex = v
+            _: pass_dn
+        val decoded = wasm_engine_decode(hex)
+        if decoded.trap != "":
+            self.set_object_property(module_id, "__simple_wasm_captured_imports", JsValue.Boolean(v: false))
+            return
+        val m = decoded.module
+        var fk = 0
+        while fk < m.func_import_count:
+            val fimp = wasm_import_of_kind(m, WASM_EXT_FUNC, fk)
+            val bound_fn = if fimp >= 0: _get_fn_id(self._native_webassembly_bound_import_function(imports_value, m.imports[fimp].module_name, m.imports[fimp].field_name)) else: -1
+            self.set_object_property(module_id, "__simple_wasm_captured_fn_{fk}", JsValue.Number(v: bound_fn.to_f64()))
+            fk = fk + 1
+        var gk = 0
+        while gk < m.global_import_count:
+            val gimp_idx = wasm_import_of_kind(m, WASM_EXT_GLOBAL, gk)
+            var gval = 0.0
+            var gobj_id = -1
+            if gimp_idx >= 0:
+                val gimp = m.imports[gimp_idx]
+                gval = to_number(self._native_webassembly_bound_import_global(imports_value, gimp.module_name, gimp.field_name))
+                if gimp.global_mutable:
+                    val raw = self._native_webassembly_bound_import_raw(imports_value, gimp.module_name, gimp.field_name)
+                    val gid = _get_obj_id(raw)
+                    if gid >= 0:
+                        match self.get_object_property(gid, "__simple_wasm_global"):
+                            JsValue.Boolean(is_g):
+                                if is_g:
+                                    gobj_id = gid
+                            _: pass_dn
+            self.set_object_property(module_id, "__simple_wasm_captured_global_{gk}", JsValue.Number(v: gval))
+            self.set_object_property(module_id, "__simple_wasm_captured_global_obj_{gk}", JsValue.Number(v: gobj_id.to_f64()))
+            gk = gk + 1
+        self.set_object_property(module_id, "__simple_wasm_captured_imports", JsValue.Boolean(v: true))
 
     me _native_webassembly_bound_import_function_for_module(module_id: i64) -> JsValue:
         if module_id < 0:
@@ -5965,9 +6059,10 @@ impl JsInterpreter:
 
     me _native_webassembly_create_exports_object(module_id: i64, imports_value: JsValue) -> i64:
         val exports_id = self.create_object()
-        # ponytail: one import object per Module (the engine caches one
-        # instance per module id); per-Instance state needs an instance-keyed store.
+        # Capture resolved imports at instantiation time (one engine instance
+        # per module id; per-Instance state is tracked by todo 722).
         self.set_object_property(module_id, "__simple_wasm_imports", imports_value)
+        self._native_webassembly_capture_engine_imports(module_id, imports_value)
         var has_memory = false
         var memory_name = ""
         var memory_pages = 0
@@ -7054,31 +7149,140 @@ impl JsInterpreter:
         # (host imports, memory), so it stays on the bounded legacy evaluator.
         self._native_webassembly_legacy_i32_result_with_args_at(module_id, index, [])
 
+    # Sync mutable imported WebAssembly.Global JS cells <-> engine globals.
+    me _native_webassembly_sync_mutable_globals_in(module_id: i64, inst: WasmInstance):
+        val m = inst.module
+        var globs = inst.globals
+        var changed = false
+        var gk = 0
+        while gk < m.global_import_count:
+            if m.globals[gk].mutable:
+                var obj_id = -1
+                match self.get_object_property(module_id, "__simple_wasm_captured_global_obj_{gk}"):
+                    JsValue.Number(v): obj_id = f64_to_i64(v)
+                    _: pass_dn
+                if obj_id >= 0:
+                    val jv = self.get_object_property(obj_id, "value")
+                    globs[gk] = wasm_js_number_to_slot(m.globals[gk].value_type, to_number(jv))
+                    changed = true
+            gk = gk + 1
+        if changed:
+            inst.globals = globs
+
+    me _native_webassembly_sync_mutable_globals_out(module_id: i64, inst: WasmInstance):
+        val m = inst.module
+        var gk = 0
+        while gk < m.global_import_count:
+            if m.globals[gk].mutable:
+                var obj_id = -1
+                match self.get_object_property(module_id, "__simple_wasm_captured_global_obj_{gk}"):
+                    JsValue.Number(v): obj_id = f64_to_i64(v)
+                    _: pass_dn
+                if obj_id >= 0:
+                    val js_num = wasm_slot_to_js_number(m.globals[gk].value_type, inst.globals[gk])
+                    self.set_object_property(obj_id, "value", JsValue.Number(v: js_num))
+            gk = gk + 1
+
     # Compiled-engine path (std.nogc_sync_mut.js.wasm); the legacy hex walker
-    # below only runs for modules the engine declines (imports it cannot bridge yet).
+    # below only runs for modules the engine declines as unbridged (imports it
+    # cannot bridge yet). Malformed / init-failed modules return a handled trap
+    # instead of falling through to the legacy walker.
+    me _native_webassembly_engine_drive_host_calls(module_id: i64, inst: WasmInstance, initial_status: i64) -> i64:
+        val m = inst.module
+        var st = initial_status
+        while st == WASM_STATUS_HOST_CALL:
+            val ift = m.func_type(inst.pending_import)
+            val hargs = inst.host_args()
+            var js_args: [JsValue] = []
+            var hi = 0
+            while hi < hargs.len():
+                js_args.push(JsValue.Number(v: wasm_slot_to_js_number(ift.params[hi], hargs[hi])))
+                hi = hi + 1
+            # the import may read module memory or mutable imported globals
+            self._native_webassembly_engine_mirror_memory(module_id, inst, true)
+            self._native_webassembly_sync_mutable_globals_out(module_id, inst)
+            var bound_fn = -1
+            match self.get_object_property(module_id, "__simple_wasm_captured_fn_{inst.pending_import}"):
+                JsValue.Number(v): bound_fn = f64_to_i64(v)
+                _: pass_dn
+            if bound_fn < 0:
+                bound_fn = _get_fn_id(self._native_webassembly_bound_import_function_for_module(module_id))
+            var imported = JsValue.Undefined
+            var host_threw = false
+            if bound_fn >= 0:
+                match self._invoke_promise_callback(bound_fn, js_args):
+                    Ok(v): imported = v
+                    Err(_): host_threw = true
+                if self.control_thrown:
+                    host_threw = true
+            if host_threw:
+                return wasm_abort(inst, "host exception")
+            self._native_webassembly_sync_mutable_globals_in(module_id, inst)
+            var outs: [i64] = []
+            if ift.results.len() == 1:
+                outs.push(wasm_js_number_to_slot(ift.results[0], to_number(imported)))
+            elif ift.results.len() > 1:
+                var ri = 0
+                while ri < ift.results.len():
+                    var elem = JsValue.Undefined
+                    match imported:
+                        JsValue.Array(arr_id):
+                            elem = self.get_object_property(arr_id, ri.to_text())
+                        JsValue.Object(obj_id):
+                            elem = self.get_object_property(obj_id, ri.to_text())
+                        _: pass_dn
+                    outs.push(wasm_js_number_to_slot(ift.results[ri], to_number(elem)))
+                    ri = ri + 1
+            inst.host_return(outs)
+            st = wasm_resume(inst)
+        st
+
     me _native_webassembly_engine_call(module_id: i64, index: i64, arg_vals: [JsValue]) -> WasmJsCall:
         if module_id < 0:
             return WasmJsCall.unhandled()
         var slot = self.wasm_engine.find(module_id)
         if slot < 0:
-            if self.wasm_engine.rejection(module_id) != "":
-                return WasmJsCall.unhandled()
+            val prev_rej = self.wasm_engine.rejection(module_id)
+            if prev_rej != "":
+                if prev_rej.starts_with("unbridged:"):
+                    return WasmJsCall.unhandled()
+                return WasmJsCall(handled: true, status: WASM_STATUS_TRAP, trap: prev_rej, results: [], result_types: [])
             var hex = ""
             match self.get_object_property(module_id, "payloadHex"):
                 JsValue.String(v): hex = v
                 _: pass_dn
             val decoded = wasm_engine_decode(hex)
+            var has_captured = false
+            match self.get_object_property(module_id, "__simple_wasm_captured_imports"):
+                JsValue.Boolean(v): has_captured = v
+                _: pass_dn
             val link_imports = self.get_object_property(module_id, "__simple_wasm_imports")
             var global_values: [f64] = []
             var gk = 0
             while gk < decoded.module.global_import_count:
-                val gimp = decoded.module.imports[wasm_import_of_kind(decoded.module, WASM_EXT_GLOBAL, gk)]
-                global_values.push(to_number(self._native_webassembly_bound_import_global(link_imports, gimp.module_name, gimp.field_name)))
+                if has_captured:
+                    global_values.push(to_number(self.get_object_property(module_id, "__simple_wasm_captured_global_{gk}")))
+                else:
+                    val gimp = decoded.module.imports[wasm_import_of_kind(decoded.module, WASM_EXT_GLOBAL, gk)]
+                    global_values.push(to_number(self._native_webassembly_bound_import_global(link_imports, gimp.module_name, gimp.field_name)))
                 gk = gk + 1
-            val prepared = wasm_engine_link(decoded, global_values)
+            var prepared = wasm_engine_link(decoded, global_values)
             if prepared.trap != "":
                 self.wasm_engine.reject(module_id, prepared.trap)
-                return WasmJsCall.unhandled()
+                if prepared.trap.starts_with("unbridged:"):
+                    return WasmJsCall.unhandled()
+                return WasmJsCall(handled: true, status: WASM_STATUS_TRAP, trap: prepared.trap, results: [], result_types: [])
+            if self.execution_step_budget > 0 and self.execution_step_budget < WASM_MAX_STEPS:
+                prepared.max_steps = self.execution_step_budget
+            if prepared.module.start_func >= 0:
+                self._native_webassembly_sync_mutable_globals_in(module_id, prepared)
+                val start_st = self._native_webassembly_engine_drive_host_calls(module_id, prepared, wasm_invoke(prepared, prepared.module.start_func, []))
+                self._native_webassembly_sync_mutable_globals_out(module_id, prepared)
+                if start_st == WASM_STATUS_TRAP:
+                    val start_err = "start: " + prepared.trap
+                    self.wasm_engine.reject(module_id, start_err)
+                    return WasmJsCall(handled: true, status: WASM_STATUS_TRAP, trap: start_err, results: [], result_types: [])
+                self._native_webassembly_engine_mirror_memory(module_id, prepared, prepared.module.func_import_count > 0)
             slot = self.wasm_engine.add(module_id, prepared)
         var inst = self.wasm_engine.instances[slot]
         val m = inst.module
@@ -7097,33 +7301,14 @@ impl JsInterpreter:
                 x = to_number(arg_vals[ai])
             args.push(wasm_js_number_to_slot(ft.params[ai], x))
             ai = ai + 1
+        if self.execution_step_budget > 0 and self.execution_step_budget < WASM_MAX_STEPS:
+            inst.max_steps = self.execution_step_budget
+        else:
+            inst.max_steps = WASM_MAX_STEPS
+        self._native_webassembly_sync_mutable_globals_in(module_id, inst)
         self.set_object_property(module_id, "lastWasmI32MinusOneValid", JsValue.Boolean(v: false))
-        val imports_value = self.get_object_property(module_id, "__simple_wasm_imports")
-        var st = wasm_invoke(inst, wasm_index, args)
-        while st == WASM_STATUS_HOST_CALL:
-            val ift = m.func_type(inst.pending_import)
-            val hargs = inst.host_args()
-            var js_args: [JsValue] = []
-            var hi = 0
-            while hi < hargs.len():
-                js_args.push(JsValue.Number(v: wasm_slot_to_js_number(ift.params[hi], hargs[hi])))
-                hi = hi + 1
-            # the import may read the module memory (legacy runtimeMemoryByte{n} + buffer)
-            self._native_webassembly_engine_mirror_memory(module_id, inst, true)
-            var imported = JsValue.Undefined
-            val fimp = wasm_import_of_kind(m, WASM_EXT_FUNC, inst.pending_import)
-            val bound_fn = if fimp >= 0: _get_fn_id(self._native_webassembly_bound_import_function(imports_value, m.imports[fimp].module_name, m.imports[fimp].field_name)) else: -1
-            if bound_fn >= 0:
-                match self._invoke_promise_callback(bound_fn, js_args):
-                    Ok(value): imported = value
-                    Err(_): pass_dn
-            else:
-                imported = self._native_webassembly_call_import_value(module_id, js_args)
-            var outs: [i64] = []
-            if ift.results.len() == 1:
-                outs.push(wasm_js_number_to_slot(ift.results[0], to_number(imported)))
-            inst.host_return(outs)
-            st = wasm_resume(inst)
+        val st = self._native_webassembly_engine_drive_host_calls(module_id, inst, wasm_invoke(inst, wasm_index, args))
+        self._native_webassembly_sync_mutable_globals_out(module_id, inst)
         self.set_object_property(module_id, "runtimeMemoryPages", JsValue.Number(v: inst.mem_pages.to_f64()))
         var gi = 0
         while gi < inst.globals.len():

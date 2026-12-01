@@ -17,6 +17,7 @@ use std.spec.*
 use std.nogc_sync_mut.js.wasm.wasm_module.{WasmModule}
 use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
 use std.nogc_sync_mut.js.wasm.wasm_exec.*
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_f32_to_f64, wasm_f64_bits}
 
 class WasmSpecSession:
     module: WasmModule
@@ -175,4 +176,59 @@ describe "WebAssembly engine core":
     it "runs the hostcall module like V8":
         var s = _session("0061736d0100000001060160017f017f020c0103656e76046164643100000302010007090105747769636500010a0a0108002000100010000b")
         expect(_call(s, "twice", [5])).to_equal("7")
+
+    it "widens f32 subnormals accurately to IEEE-754 f64 bits":
+        # 2^-149 (smallest positive f32 subnormal, bits = 1) -> f64 exp 1023-149=874, frac 0
+        expect(wasm_f64_bits(wasm_f32_to_f64(1))).to_equal(3936146074321813504)
+        # -2^-149 (bits = 0x80000001)
+        expect(wasm_f64_bits(wasm_f32_to_f64(0x80000001))).to_equal(3936146074321813504 | (-9223372036854775807 - 1))
+        # largest f32 subnormal 0x007FFFFF = (2^23 - 1) * 2^-149
+        expect(wasm_f64_bits(wasm_f32_to_f64(0x007FFFFF))).to_equal((896 << 52) | (0x7FFFFE << 29))
+        # f32.const 1e-40 (bits 0x00000047 = 71) -> f64.promote_f32 (0xBB) -> f64 bits
+        # 71 = 0b1000111 -> shift left 17 -> 0x8E0000, exp = 897 - 17 = 880, frac = 0x0E0000
+        var s = _session("0061736d010000000105016000017c03020100070501016600000a0a0108004347000000bb0b")
+        expect(_call(s, "f", [])).to_equal("{(880 << 52) | (0x0E0000 << 29)}")
+
+    it "stops infinite loops with step budget exceeded":
+        # (module (func (export "spin") (loop (br 0))))
+        var s = _session("0061736d0100000001040160000003020100070801047370696e00000a0901070003400c000b0b")
+        expect(s.error).to_equal("")
+        s.inst.max_steps = 500
+        expect(_call(s, "spin", [])).to_equal("trap:step budget exceeded")
+
+    it "caps malicious table min without OOM":
+        # (module (table 0xFFFFFFFF funcref))
+        val m = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000408017000ffffffff0f"))
+        expect(m.error).to_equal("")
+        val inst = wasm_instance_new(m)
+        expect(inst.trap).to_equal("table size exceeds engine limit")
+
+    it "rejects malformed modules instead of faulting":
+        # memory.init 5 without datacount / data segment
+        val bad_mem_init = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000104016000000302010005030100010a0e010c00410041004100fc0805000b"))
+        expect(bad_mem_init.error).to_contain("data")
+        # elem segment referencing out-of-bounds func index 99
+        val bad_elem = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010401600000030201000404017000020907010041000b01630a040102000b"))
+        expect(bad_elem.error).to_equal("unknown function")
+        # br depth out of bounds
+        val bad_br = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010401600000030201000a060104000c050b"))
+        expect(bad_br.error).to_equal("unknown label")
+        # local.get out of bounds
+        val bad_local = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000105016000017f030201000a0601040020050b"))
+        expect(bad_local.error).to_equal("unknown local")
+        # global.set on immutable global
+        val bad_gset = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010401600000030201000606017f0041010b0a08010600410524000b"))
+        expect(bad_gset.error).to_equal("global is immutable")
+        # over-long LEB128 offset in i32.load (10 bytes -> negative i64 offset)
+        val bad_leb = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000105016000017f0302010005030100010a1201100041652802ffffffffffffffffff010b"))
+        expect(bad_leb.error).to_contain("integer")
+        # empty body for i32-returning function (stack height mismatch at end)
+        val bad_empty = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000105016000017f030201000a040102000b"))
+        expect(bad_empty.error).to_contain("type mismatch")
+        # alignment larger than natural width (align=3 on i32.load)
+        val bad_align = wasm_decode_module(wasm_hex_to_bytes("0061736d010000000105016000017f0302010005030100010a0901070041002803000b"))
+        expect(bad_align.error).to_contain("alignment")
+        # truncated block type (0x02 at end of body)
+        val bad_bt = wasm_decode_module(wasm_hex_to_bytes("0061736d01000000010401600000030201000a0401020002"))
+        expect(bad_bt.error).to_equal("unexpected end")
 
