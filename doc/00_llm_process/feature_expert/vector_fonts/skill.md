@@ -237,12 +237,22 @@ measuring, laying out, staging and pen-phasing them again.
 - A hit goes through `_stage_batch` with the atlas as it is now and no dirty
   rect, which is what staging the run again would publish.
 - Never kept: tile plans, invalid / overflowed / refused payloads, a renderer
-  without a live rasterizer, a run whose pixel bytes alone exceed the cap.
+  without a live rasterizer, a run whose coverage alone exceeds the cap.
 - Bounded at `FONT_STAGED_RUN_CACHE_LIMIT` (4096) runs and
-  `FONT_STAGED_RUN_CACHE_BYTES` (64 MiB of quad pixel bytes, w*h*4). Past
-  either, `_evict_staged_runs` drops every run last used at or before the
-  midpoint of the oldest and newest use (LRU age clock `staged_run_used`,
-  one pass, no sort). It was dropped whole at 1024: a renderer cycling 1500
+  `FONT_STAGED_RUN_CACHE_COVERAGE` (64 MiB of RGBA quad coverage, w*h*4).
+  The second cap was named `_BYTES` until 2026-12-01; it bounds the SCREEN
+  AREA the kept runs draw (a cell drawn by 96 runs counts 96 times), NOT
+  their heap (quads, advances, key text). Renamed rather than switched to a
+  quad-count cap: the smaller change. Past either cap, `_evict_staged_runs`
+  drops the oldest half BY COUNT (`n / 2`, at least one; the threshold is
+  bisected over the distinct LRU clock values in `staged_run_used`, no
+  sort). The old age-range midpoint freed one run when one ancient run sat
+  among recent ones (AC-12). A key kept again with other advances is
+  replaced in its slot (AC-13), and `_retain_staged_runs` returns before
+  rebuilding when no run matches (every glyph-tile reset hits that):
+  1000 kept runs, x50, seed f5e6d28e: no-match retain 326 -> 117 ms,
+  replace 445 -> 90 ms; staging 8192 runs past the limit unchanged
+  (27.3 s vs 25.9-28.8 s). It was dropped whole at 1024: a renderer cycling 1500
   runs did 73,955 glyph lookups over 5 warm frames; after, 0 — that win is
   the 4096 limit (no eviction fires at 1500); LRU is what keeps hot runs
   past the limit (AC-8). Cycling more than 4096 runs is unmeasured.
@@ -251,10 +261,29 @@ measuring, laying out, staging and pen-phasing them again.
 - Specs: `test/01_unit/lib/nogc_sync_mut/text_layout/staged_run_cache_spec.spl`,
   `test/01_unit/lib/gc_async_mut/gpu/browser_engine/web_text_restage_invalidation_spec.spl`.
   Removing the wipe in `_reset_font_atlas` fails AC-5; dropping color and pen
-  origin from the key fails AC-4; a whole-cache drop fails AC-8, no byte cap
-  AC-9, a reset that drops parked owners' runs AC-11.
+  origin from the key fails AC-4; a whole-cache drop fails AC-8, no coverage
+  cap AC-9, a reset that drops parked owners' runs AC-11, age-range eviction
+  AC-12, a rebuild on replace AC-13.
 - Black LCD text has red fringe pixels: a "no red ink" assertion on a black
   run is wrong (14 px on one 16 px word).
+
+### Vulkan quad overlap grid (`backend_vulkan_font.spl`)
+
+- `_vulkan_font_earlier_overlaps` feeds both `vulkan_font_partition_quads`
+  and `vulkan_font_chain_ids` from a uniform grid (glyph-sized cells, grown
+  to at most ~4n+64 cells). A quad touching more than 16 cells is not filed:
+  it tests every earlier quad directly and later quads test it from a `big`
+  list. Before 2026-12-01 such quads walked every cell they touched: 500
+  stacked 600 px quads took 15,375-17,967 ms (~10x the all-pairs oracle's
+  1,596 ms), now 955-1,669 ms. A quad of up to 16 cells still walks up to 16
+  cell lists, so this bounds the walk per quad, not the total below n^2/2; the 2000-quad text page
+  is unchanged (5 reps, alternated: 1,068-1,098 ms vs 1,050-1,299 ms).
+- The chained LCD composite computes the overlap list once and feeds both
+  `_vulkan_font_partition_from_overlaps` and `_vulkan_font_chain_ids_from_overlaps`
+  (CPU proxy, 2000-quad page, 6 alternated reps: 1,563 -> 949 ms).
+- Spec: `test/01_unit/lib/gc_async_mut/gpu/engine2d/backend_vulkan_font_quad_partition_spec.spl`
+  (all-pairs oracle equality incl. page-spanning quads among glyphs,
+  2000-quad and 500-stacked-quad time bounds).
 
 ## Update Rule
 

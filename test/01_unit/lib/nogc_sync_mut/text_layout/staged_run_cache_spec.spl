@@ -15,13 +15,13 @@ Audience: text-layout / Engine2D font maintainers.
 """
 
 """
-Traceability: REQ-TEXT-LAYOUT-STAGED-RUN-CACHE-001 — an unchanged run is staged once; any change to text, advances, color, pen, size, spacing, LCD mode, face or atlas stages again; past the run or byte cap the least recently used runs go, never the whole cache.
+Traceability: REQ-TEXT-LAYOUT-STAGED-RUN-CACHE-001 — an unchanged run is staged once; any change to text, advances, color, pen, size, spacing, LCD mode, face or atlas stages again; past the run or coverage cap the least recently used runs go, never the whole cache.
 """
 # @tag: unit, text_layout, font, engine2d
 # @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 1%
 use std.spec.*
 use std.nogc_sync_mut.sffi.io.{file_exists}
-use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, font_render_config_default_for_size, FONT_STAGED_RUN_CACHE_LIMIT, FONT_STAGED_RUN_CACHE_BYTES}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, font_render_config_default_for_size, FONT_STAGED_RUN_CACHE_LIMIT, FONT_STAGED_RUN_CACHE_COVERAGE}
 
 val SANS = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
 val MONO = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
@@ -198,7 +198,7 @@ describe "the staged-run cache":
         expect(staged_text(r)).to_equal(first)
         expect(r.staged_runs.len()).to_be_less_than(FONT_STAGED_RUN_CACHE_LIMIT + 1)
 
-    it "AC-9: the pixel bytes the kept runs cover stay under the byte cap":
+    it "AC-9: the screen coverage of the kept runs stays under the coverage cap":
         var r = lcd_renderer(sans_face())
         val big = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         val adv = r.measure_text_advances(big, 160)
@@ -212,7 +212,7 @@ describe "the staged-run cache":
             for q in run.quads:
                 bytes = bytes + q.width.to_i64() * q.height.to_i64() * 4
         expect(bytes).to_be_greater_than(0)
-        expect(bytes).to_be_less_than(FONT_STAGED_RUN_CACHE_BYTES + 1)
+        expect(bytes).to_be_less_than(FONT_STAGED_RUN_CACHE_COVERAGE + 1)
 
     it "AC-10: size, spacing and LCD mode with the same advances never collide":
         val face = sans_face()
@@ -259,3 +259,52 @@ describe "the staged-run cache":
         stage(r, RUN, adv, BLACK, 16, 0)
         expect(staged_text(r)).to_equal(fresh_text(sans_face(), RUN, adv, BLACK, 16, 0))
         expect(glyph_lookups(r) - lookups).to_equal(0)
+
+    it "AC-12: one eviction drops the oldest half by count, even with skewed ages":
+        var r = lcd_renderer(sans_face())
+        step("r0 is ancient; r1 is touched often, so the others' ages bunch up near now")
+        stage(r, "r0", r.measure_text_advances("r0", 16), BLACK, 16, 0)
+        val adv1 = r.measure_text_advances("r1", 16)
+        var t: i64 = 0
+        while t < 64:
+            stage(r, "r1", adv1, BLACK, 16, 0)
+            t = t + 1
+        var i: i64 = 2
+        while i < 8:
+            val content = "r{i}"
+            stage(r, content, r.measure_text_advances(content, 16), BLACK, 16, 0)
+            i = i + 1
+        expect(r.staged_runs.len()).to_equal(8)
+        step("an age-range midpoint freed only r0 here; the oldest four go")
+        r._evict_staged_runs()
+        expect(r.staged_runs.len()).to_equal(4)
+        step("the four most recently used are kept: r4..r7")
+        val adv7 = r.measure_text_advances("r7", 16)
+        val lookups = glyph_lookups(r)
+        stage(r, "r7", adv7, BLACK, 16, 0)
+        expect(glyph_lookups(r) - lookups).to_equal(0)
+        val lookups0 = glyph_lookups(r)
+        stage(r, "r0", r.measure_text_advances("r0", 16), BLACK, 16, 0)
+        expect(glyph_lookups(r) - lookups0).to_be_greater_than(0)
+
+    it "AC-13: a run kept again with other advances is replaced in its slot":
+        val face = sans_face()
+        var r = lcd_renderer(face)
+        val adv = r.measure_text_advances(RUN, 16)
+        stage(r, RUN, adv, BLACK, 16, 0)
+        stage(r, "second", r.measure_text_advances("second", 16), BLACK, 16, 0)
+        stage(r, "third", r.measure_text_advances("third", 16), BLACK, 16, 0)
+        var wide: [i32] = []
+        for a in adv:
+            wide.push(a + 1)
+        stage(r, RUN, wide, BLACK, 16, 0)
+        expect(r.staged_runs.len()).to_equal(3)
+        step("the replaced run keeps slot 0 instead of the list being rebuilt")
+        expect(r.staged_runs[0].advances[0]).to_equal(wide[0])
+        var coverage: i64 = 0
+        for run in r.staged_runs:
+            coverage = coverage + run.coverage
+        expect(r.staged_run_coverage).to_equal(coverage)
+        step("and it still draws what a fresh renderer draws for those advances")
+        stage(r, RUN, wide, BLACK, 16, 0)
+        expect(staged_text(r)).to_equal(fresh_text(face, RUN, wide, BLACK, 16, 0))
