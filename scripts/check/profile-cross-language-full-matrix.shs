@@ -1263,38 +1263,41 @@ if [ -z "$SIMPLE_SEED_BIN" ] && [ -n "$SIMPLE_INTERP_BIN" ] && \
     SIMPLE_SEED_BIN="$SIMPLE_INTERP_BIN"
 fi
 
-# Same build knobs as compile_simple_native, so the profile rows and the
-# compile_tiny metrics row describe one build configuration.
-# The runtime object cache dir is NOT shared with the metrics rows: each
-# profile gets a fresh one (cold really is cold; the compiler's default is
-# /tmp/simple-rt-objcache, shared across runs), and warm reuses it.
-PROFILE_SN_KNOBS="SIMPLE_RT_OBJ_CACHE=${SIMPLE_RT_OBJ_CACHE:-1} SIMPLE_SCV_INVENTORY_COLD_INIT=0 SIMPLE_SCV_FREEZE_FALLBACK=1 SIMPLE_MIR_SHARD_COUNT=1 SIMPLE_MIR_SHARDING=0 SIMPLE_FILE_WORKERS=0 SIMPLE_FILE_FIBERS=0 SIMPLE_PARSE_SHARDING=0"
+HELLO_PROFILE_PROCESS="$ROOT/scripts/check/lib/profile_build_process.py"
 
-# profile_one <log> <exe> <args...>: measure the whole child invocation with
-# a monotonic clock and collect peak child RSS where the host exposes it.
+# profile_one <log> <exe> <args...>: measure the whole child invocation.
 profile_one() {
-    _profile_log=$1; shift
-    "$PYTHON_BIN" - "$_profile_log" "$@" <<'PY_PROFILE'
-import resource
-import subprocess
-import sys
-import time
-
-with open(sys.argv[1], "wb") as log:
-    start = time.perf_counter_ns()
-    try:
-        rc = subprocess.run(sys.argv[2:], stdout=log, stderr=subprocess.STDOUT).returncode
-    except OSError as error:
-        log.write((str(error) + "\n").encode())
-        rc = 127
-    wall_us = (time.perf_counter_ns() - start) // 1000
-
-peak_rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-if sys.platform == "darwin":
-    peak_rss = (peak_rss + 1023) // 1024
-print(wall_us, peak_rss, rc)
-PY_PROFILE
+    _profile_log=$(native_path "$1")
+    _profile_exe=$(native_path "$2")
+    shift 2
+    "$PYTHON_BIN" "$(native_path "$HELLO_PROFILE_PROCESS")" "$_profile_log" "$_profile_exe" "$@"
 }
+
+# with_hello_native_args <exe> <source> <output> <cache> <runtime-cache> <command...>
+# Match compile_simple_native and give the profile and census the same arguments.
+with_hello_native_args() (
+    _profile_compiler=$1; _profile_src=$2; _profile_out=$3
+    _profile_cache=$4; _profile_rt=$5; shift 5
+    cd "$ROOT"
+    export SIMPLE_LIB="$(native_path "$ROOT/src")"
+    export SIMPLE_RT_OBJ_CACHE_DIR="$(native_path "$_profile_rt")"
+    export SIMPLE_SCV_INVENTORY_COLD_INIT=0 SIMPLE_SCV_FREEZE_FALLBACK=1
+    export SIMPLE_MIR_SHARD_COUNT=1 SIMPLE_MIR_SHARDING=0 SIMPLE_FILE_WORKERS=0
+    export SIMPLE_FILE_FIBERS=0 SIMPLE_PARSE_SHARDING=0
+    if [ "$IS_WINDOWS" = 1 ]; then
+        export SIMPLE_RT_OBJ_CACHE="${SIMPLE_RT_OBJ_CACHE:-0}"
+        export SIMPLE_LLVM_MINGW_ROOT SIMPLE_LLVM_BIN
+        export CC="$SIMPLE_LLVM_MINGW_ROOT/bin/clang.exe"
+        _profile_target="--target x86_64-pc-windows-gnu"
+    else
+        export SIMPLE_RT_OBJ_CACHE="${SIMPLE_RT_OBJ_CACHE:-1}"
+        _profile_target=""
+    fi
+    "$@" "$_profile_compiler" native-build "$(native_path "$_profile_src")" \
+        --runtime-bundle core-c-bootstrap --mode one-binary $_profile_flag --opt-level=0 \
+        --backend llvm $_profile_target --threads 1 --cache-dir "$(native_path "$_profile_cache")" \
+        --output "$(native_path "$_profile_out")"
+)
 
 # record_phases <workload> <lang> <mode> <log>: first and last trace markers
 # per phase label. These timestamps are relative to the trace producer.
@@ -1331,6 +1334,12 @@ record_children() {
     ' "$_st" | sort >>"$CHILDREN_TSV"
 }
 
+profile_hello_matches() {
+    [ -x "$1" ] || return 1
+    _hello_actual=$("$1" 2>/dev/null) || return 1
+    [ "${_hello_actual%"$(printf '\r')"}" = "$ORACLE_HELLO" ]
+}
+
 # profile_hello <lang> <admission> <kind>: kind=native-build (Stage 2/3) or
 # compile-native (Rust seed). Cold and warm share one cache dir.
 profile_hello() {
@@ -1344,38 +1353,37 @@ profile_hello() {
         _hlog="$ARTIFACT_DIR/profile-${_hl}-${_hm}.log"
         rm -f "$_hout"
         if [ "$_hk" = native-build ]; then
-            set -- env SIMPLE_LIB="$ROOT/src" $PROFILE_SN_KNOBS SIMPLE_RT_OBJ_CACHE_DIR="$_hrt" \
-                "$_hbin" native-build "$_hsrc" --runtime-bundle core-c-bootstrap --mode one-binary \
-                $_profile_flag --opt-level=0 --backend llvm --threads 1 --cache-dir "$_hc" --output "$_hout"
+            set -- with_hello_native_args "$_hbin" "$_hsrc" "$_hout" "$_hc" "$_hrt" \
+                profile_one "$_hlog"
         else
-            set -- env SIMPLE_LIB="$ROOT/src" "$_hbin" compile "$_hsrc" -o "$_hout" --native
+            set -- profile_one "$_hlog" "$_hbin" compile "$(native_path "$_hsrc")" \
+                -o "$(native_path "$_hout")" --native
         fi
         read -r _hw _hr _hrc <<EOF
-$(profile_one "$_hlog" "$@")
+$(SIMPLE_LIB="$(native_path "$ROOT/src")" "$@")
 EOF
         _hst=complete
-        if [ "$_hrc" -ne 0 ] || [ ! -x "$_hout" ] ||
-            ! _hello_actual=$("$_hout" 2>/dev/null) ||
-            [ "${_hello_actual%"$(printf '\r')"}" != "$ORACLE_HELLO" ]; then
+        if [ "$_hrc" -ne 0 ] || ! profile_hello_matches "$_hout"; then
             _hst=failed
         fi
         printf 'compile_tiny\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_hl" "$_ha" "$_hm" "$_hst" "$_hw" "$_hr" "$(bytes_of "$_hout")" >>"$PROFILE_TSV"
         record_phases compile_tiny "$_hl" "$_hm" "$_hlog"
     done
     if [ "$_hk" = native-build ]; then
-        record_children compile_tiny "$_hl" env SIMPLE_LIB="$ROOT/src" $PROFILE_SN_KNOBS SIMPLE_RT_OBJ_CACHE_DIR="$_hrt2" \
-            "$_hbin" native-build "$_hsrc" --runtime-bundle core-c-bootstrap --mode one-binary \
-            $_profile_flag --opt-level=0 --backend llvm --threads 1 --cache-dir "$_hc2" --output "$SCRATCH/out/profile_${_hl}_strace${EXT}"
+        with_hello_native_args "$_hbin" "$_hsrc" "$SCRATCH/out/profile_${_hl}_strace${EXT}" \
+            "$_hc2" "$_hrt2" record_children compile_tiny "$_hl"
     else
-        record_children compile_tiny "$_hl" env SIMPLE_LIB="$ROOT/src" "$_hbin" compile "$_hsrc" -o "$SCRATCH/out/profile_${_hl}_strace${EXT}" --native
+        record_children compile_tiny "$_hl" env SIMPLE_LIB="$ROOT/src" \
+            "$_hbin" compile "$_hsrc" -o "$SCRATCH/out/profile_${_hl}_strace${EXT}" --native
     fi
 }
 
 HELLO_PROFILE_STATUS=available
 if [ -n "$ONLY_EXEC" ]; then
     HELLO_PROFILE_STATUS=skipped-exec-only
-elif [ "$IS_WINDOWS" = 1 ]; then
-    HELLO_PROFILE_STATUS=unavailable-windows
+elif [ "$IS_WINDOWS" = 1 ] &&
+    { [ "$HOST_ARCH" != x86_64 ] || [ "${PROCESSOR_ARCHITEW6432:-}" = ARM64 ]; }; then
+    HELLO_PROFILE_STATUS=unavailable-windows-arch
 elif [ -z "$PYTHON_BIN" ]; then
     HELLO_PROFILE_STATUS=unavailable-python
 fi
@@ -1391,9 +1399,12 @@ if [ "$HELLO_PROFILE_STATUS" = available ]; then
     if is_avail c; then
         profile_hello_c_out="$SCRATCH/out/profile_c${EXT}"
         read -r _cw _cr _crc <<EOF
-$(profile_one "$ARTIFACT_DIR/profile-c-cold.log" "$CC_BIN" -O0 "$SRC_DIR/hello.c" -o "$profile_hello_c_out")
+$(profile_one "$ARTIFACT_DIR/profile-c-cold.log" "$CC_BIN" -O0 "$(native_path "$SRC_DIR/hello.c")" -o "$(native_path "$profile_hello_c_out")")
 EOF
-        _cst=complete; [ "$_crc" -eq 0 ] || _cst=failed
+        _cst=complete
+        if [ "$_crc" -ne 0 ] || ! profile_hello_matches "$profile_hello_c_out"; then
+            _cst=failed
+        fi
         printf 'compile_tiny\tc\tdetected\tcold\t%s\t%s\t%s\t%s\n' "$_cst" "$_cw" "$_cr" "$(bytes_of "$profile_hello_c_out")" >>"$PROFILE_TSV"
         record_children compile_tiny c "$CC_BIN" -O0 "$SRC_DIR/hello.c" -o "$SCRATCH/out/profile_c_strace${EXT}"
     fi
