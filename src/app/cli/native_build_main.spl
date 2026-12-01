@@ -67,6 +67,7 @@ use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_dir}
 use compiler.driver.driver_build.incremental.{native_build_cache_scope_key, native_build_frontend_identity}
 use std.io_runtime.{get_args}
 use std.io_runtime.{file_exists, file_delete, file_read, file_read_bytes, file_read_bytes_at}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable}
 use std.io_runtime.{file_write}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{getpid}
@@ -95,7 +96,7 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_worker_estimate_clamped_kib_v1, native_mir_shard_fallback_action_v1,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
     shard_pool_estimate_budget_cap_kib_v1}
-use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib}
+use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib, proc_status_kib}
 use app.io.sysinfo_ops.{process_peak_rss_kb, cpu_count}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1, host_capacity_text_v1,
     host_capacity_headroom_kib_v1, host_capacity_reserve_kib_v1, host_live_worker_slots_v1}
@@ -1225,26 +1226,58 @@ pub fn native_build_peak_record_write_v1(path: text, peak_kib: i64) -> bool:
             return false
     file_atomic_write(path, "{peak_kib}")
 
-# Read all persisted worker peak_kib records under `root` for `producer`.
-# reason: reads recorded worker KiB peaks under a ledger root
+# Per-process Linux `/proc/<pid>/status` peak RSS (`VmHWM:` falling back to `VmRSS:`).
+# reason: decodes process RSS status text without sibling-process commit noise
 @allow(primitive_api)
-pub fn native_build_recorded_worker_peaks_for_root_v1(root: text, producer: text) -> [i64]:
+pub fn native_build_proc_status_peak_kib_v1(table: text) -> i64:
+    val hwm = proc_status_kib(table, "VmHWM:")
+    if hwm > 0: return hwm
+    val rss = proc_status_kib(table, "VmRSS:")
+    if rss > 0: rss else: 0
+
+fn native_build_live_children_peak_kib_v1(pids: [i64]) -> i64:
+    var best: i64 = 0
+    for pid in pids:
+        if pid > 1:
+            val content = file_read_nullable("/proc/{pid}/status") ?? ""
+            if content != "":
+                val p = native_build_proc_status_peak_kib_v1(content)
+                if p > best: best = p
+    best
+
+# Read persisted worker peak_kib records under `root` for `producer` matching `labels`.
+# reason: reads role-filtered recorded worker KiB peaks under a ledger root
+@allow(primitive_api)
+pub fn native_build_recorded_worker_peaks_for_labels_v1(root: text, producer: text, labels: [text]) -> [i64]:
     var peaks: [i64] = []
     if root == "":
         return peaks
-    for label in ["hir-shard", "mir-shard", "file-worker"]:
+    for label in labels:
         val rec = native_build_peak_record_path_v1(root, label, producer)
         val v = native_build_peak_record_read_v1(rec)
         if v > 0: peaks = peaks.push(v)
     peaks
 
-# Per-WORKER peaks recorded by run_ledger_shards beside the ledgers (one record
-# per worker role label, written only from live worker private-commit samples,
-# never from the coordinator). Missing/invalid records are skipped.
+# Read all persisted worker peak_kib records under `root` for `producer`.
+# reason: reads recorded worker KiB peaks under a ledger root
+@allow(primitive_api)
+pub fn native_build_recorded_worker_peaks_for_root_v1(root: text, producer: text) -> [i64]:
+    native_build_recorded_worker_peaks_for_labels_v1(root, producer, ["hir-shard", "mir-shard", "file-worker"])
+
+# Per-WORKER peaks recorded by run_ledger_shards beside the ledgers for HIR /
+# per-file admission. Excludes whole-program `mir-shard` records so a heavy MIR
+# run never inflates HIR or unit file-worker estimates.
 fn native_build_recorded_worker_peaks_v1(args: [text]) -> [i64]:
     val (root, _sel) = shard_ledger_root_v1(args)
     val producer = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
-    native_build_recorded_worker_peaks_for_root_v1(root, producer)
+    val labels = if native_build_unit_pool_selected_v1(): ["file-worker"] else: ["hir-shard", "file-worker"]
+    native_build_recorded_worker_peaks_for_labels_v1(root, producer, labels)
+
+fn native_build_recorded_mir_worker_peaks_v1(args: [text]) -> [i64]:
+    val (root, _sel) = shard_ledger_root_v1(args)
+    val producer = env_get("SIMPLE_FRONTEND_CACHE_SCOPE") ?? ""
+    val labels = if native_build_unit_pool_selected_v1(): ["file-worker"] else: ["mir-shard"]
+    native_build_recorded_worker_peaks_for_labels_v1(root, producer, labels)
 
 fn shard_ledger_queue_dir(args: [text], prefix: text, label: text) -> text:
     val (root, cache_selection) = shard_ledger_root_v1(args)
@@ -1499,8 +1532,14 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
             if shard_pool_headroom_probe_due_v1(probe_at_ms, round_ms, probed_live, pids.len(), SHARD_POOL_HEADROOM_PROBE_MS):
                 now_headroom = if pool_base_headroom < 0: -1 else: host_commit_avail_kib()
                 live_private = shard_commit_live_footprint_v1(pool_base_headroom, now_headroom, pids.len())
-                if live_private.len() > 0 and live_private[0] > observed_peak_kib:
-                    observed_peak_kib = live_private[0]
+                val sample_peak_kib = if host_os() == "linux":
+                    if label != "hir-shard": native_build_live_children_peak_kib_v1(pids) else: 0
+                elif live_private.len() > 0:
+                    live_private[0]
+                else:
+                    0
+                if sample_peak_kib > observed_peak_kib:
+                    observed_peak_kib = sample_peak_kib
                     if observed_peak_kib > persisted_peak_kib:
                         if native_build_peak_record_write_v1(peak_record, observed_peak_kib):
                             persisted_peak_kib = observed_peak_kib
@@ -1824,7 +1863,7 @@ fn native_build_mir_admission_budget_kb_v1(args: [text]) -> i64:
     val mir_default = native_build_mir_worker_budget_kb_v1()
     val mir_override = shard_mem_available_kb_from_field(env_get("SIMPLE_MIR_SHARD_WORKER_KB") ?? "")
     file_worker_pool_addressable_budget_kb_v1(
-        shard_worker_estimate_kib_v1(mir_default, native_build_recorded_worker_peaks_v1(args), mir_override),
+        shard_worker_estimate_kib_v1(mir_default, native_build_recorded_mir_worker_peaks_v1(args), mir_override),
         file_worker_pool_host_pointer_bits_v1())
 
 fn native_build_mir_admitted_workers_v1(args: [text]) -> i64:
@@ -2192,9 +2231,13 @@ pub fn native_build_focused_capsule_shards_v1(base: [text], args: [text], allow_
                 if capsule_fork_workers > 0:
                     print "[capsule-shard] fork_workers={capsule_fork_workers} (experimental): one root worker"
                 print "[capsule-shard] mir shards={capsule_count} parallel={capsule_parallel} ledger={mir_queue}"
+                val old_capsule_live_owners = native_build_env_saved_v1("SIMPLE_NATIVE_FILE_WORKERS")
+                val capsule_live_owners = if capsule_parallel > 0: capsule_parallel else: capsule_count
+                env_set("SIMPLE_NATIVE_FILE_WORKERS", "{capsule_live_owners}")
                 val mir_run = run_ledger_shards("mir-shard", "--mir-shard", "SIMPLE_MIR_SHARD_QUEUE",
                     "SIMPLE_MIR_SHARD_OWNER", base, mir_queue, args, capsule_count, capsule_parallel,
                     simple_bin, timeout_ms)
+                native_build_env_restore_v1("SIMPLE_NATIVE_FILE_WORKERS", old_capsule_live_owners)
                 val ledger_outcome = native_build_mir_outcome_after_hir_failures_v1(
                     native_mir_shard_outcome_after_hir_errors_v1(
                     native_mir_shard_outcome_v1(mir_run.code, mir_run.failed_modules,

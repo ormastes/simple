@@ -1126,6 +1126,57 @@ pub fn shard_standalone_host_cap_v1(requested: i64, budget_kb: i64,
     if slots >= requested: return requested
     slots
 
+# Standalone and calibrated-tree admission cap after resolving host/tree probes:
+# - Never double-deducts host reserve (`headroom_kb`) from `pct_ceiling_kb`:
+#   free RAM reserves `max(headroom_kb, parent_peak_kb)`, while `pct_ceiling_kb`
+#   and `tree_kb` reserve only `max(0, parent_peak_kb)`.
+# - Treats `host_pct > 60` consistently as lifting the legacy 60% haircut.
+# reason: deterministic unit-testable admission arithmetic over KiB memory limits
+@allow(primitive_api)
+pub fn shard_threads_mem_cap_for_v1(bounded: i64, budget_kb: i64, parent_peak_kb: i64,
+        avail_kb: i64, declared_kb: i64, cgroup_kb: i64, rss_cap: i64,
+        headroom_kb: i64, host_pct: i64, total_kib: i64, host_clamp: bool) -> i64:
+    val cap_kb = shard_pool_cap_kb_for_v1(rss_cap, cgroup_kb)
+    val tree_kb = shard_tree_budget_kb_for(declared_kb, if parent_peak_kb >= 0: cap_kb else: cgroup_kb)
+    val pct_ceiling_kb = if host_pct > 0: shard_host_ram_ceiling_kib_v1(total_kib, host_pct) else: 0
+    val pct_worker_budget = if pct_ceiling_kb > 0:
+        if parent_peak_kb > 0:
+            if pct_ceiling_kb > parent_peak_kb: pct_ceiling_kb - parent_peak_kb else: 0
+        else:
+            pct_ceiling_kb
+    else:
+        0
+    val standalone_calibrated = host_clamp and tree_kb <= 0 and cap_kb <= 0 and headroom_kb > 0
+    val effective = shard_pool_effective_budget_for_v1(avail_kb, declared_kb, cgroup_kb, rss_cap, headroom_kb)
+    val use_calibrated_tree = (host_pct > 60 or
+        (headroom_kb > 0 and headroom_kb < BUILD_MEMORY_RESERVE_CAP_KIB_V1 and
+            (parent_peak_kb < 0 or tree_kb > 2 * SHARD_FLOOR_UNKNOWN_PARENT_KB_V1))) and
+        effective >= 0 and (tree_kb > 0 or cap_kb > 0)
+    if standalone_calibrated:
+        var cap = shard_standalone_host_cap_v1(bounded, budget_kb, avail_kb, headroom_kb, parent_peak_kb)
+        if pct_ceiling_kb > 0:
+            var pct_slots = shard_pool_workers_v1(pct_worker_budget, budget_kb)
+            if parent_peak_kb < 0 and pct_slots < 1 and pct_worker_budget > 0:
+                pct_slots = 1
+            if pct_slots < cap:
+                cap = pct_slots
+        return cap
+    if use_calibrated_tree:
+        var budget_for_workers = effective
+        if pct_ceiling_kb > 0 and pct_worker_budget < budget_for_workers:
+            budget_for_workers = pct_worker_budget
+        if parent_peak_kb >= 0 and tree_kb > 0:
+            val tree_rem = if tree_kb > parent_peak_kb: tree_kb - parent_peak_kb else: 0
+            if tree_rem < budget_for_workers:
+                budget_for_workers = tree_rem
+        var slots = shard_pool_workers_v1(budget_for_workers, budget_kb)
+        if parent_peak_kb < 0 and slots < 1 and budget_for_workers > 0:
+            slots = 1
+        return if slots > bounded: bounded else: slots
+    if parent_peak_kb >= 0:
+        return shard_threads_parent_cap_for(bounded, budget_kb, avail_kb, tree_kb, host_clamp, parent_peak_kb)
+    shard_threads_tree_cap_for(bounded, budget_kb, avail_kb, tree_kb, host_clamp)
+
 pub fn shard_threads_mem_cap(requested: i64, budget_kb: i64, parent_peak_kb: i64 = -1) -> i64:
     if requested <= 1 and parent_peak_kb < 0:
         return requested
@@ -1142,32 +1193,10 @@ pub fn shard_threads_mem_cap(requested: i64, budget_kb: i64, parent_peak_kb: i64
     val tree_kb = shard_tree_budget_kb_for(declared_kb, if parent_peak_kb >= 0: cap_kb else: cgroup_kb)
     val headroom_kb = shard_tree_headroom_kib_v1()
     val host_pct = host_limit_i64("tree_rss_host_pct", 0)
-    val pct_ceiling_kb = if host_pct > 0: shard_host_ram_ceiling_kib_v1(build_host_memory_total_kib(), host_pct) else: 0
-    val standalone_calibrated = host_clamp and tree_kb <= 0 and cap_kb <= 0 and headroom_kb > 0
-    val standalone_avail_kb = if pct_ceiling_kb > 0 and avail_kb > pct_ceiling_kb: pct_ceiling_kb else: avail_kb
+    val total_kib = if host_pct > 0: build_host_memory_total_kib() else: 0
     val effective = shard_pool_effective_budget_for_v1(avail_kb, declared_kb, cgroup_kb, rss_cap, headroom_kb)
-    val use_calibrated_tree = (host_pct > 75 or
-        (headroom_kb > 0 and headroom_kb < BUILD_MEMORY_RESERVE_CAP_KIB_V1 and
-            (parent_peak_kb < 0 or tree_kb > 2 * SHARD_FLOOR_UNKNOWN_PARENT_KB_V1))) and
-        effective >= 0 and (tree_kb > 0 or cap_kb > 0)
-    val cap0 = if standalone_calibrated:
-        shard_standalone_host_cap_v1(bounded, budget_kb, standalone_avail_kb, headroom_kb, parent_peak_kb)
-    elif use_calibrated_tree:
-        var budget_for_workers = effective
-        if pct_ceiling_kb > 0 and budget_for_workers > pct_ceiling_kb:
-            budget_for_workers = pct_ceiling_kb
-        if parent_peak_kb >= 0 and tree_kb > 0:
-            val tree_rem = if tree_kb > parent_peak_kb: tree_kb - parent_peak_kb else: 0
-            if tree_rem < budget_for_workers:
-                budget_for_workers = tree_rem
-        var slots = shard_pool_workers_v1(budget_for_workers, budget_kb)
-        if parent_peak_kb < 0 and slots < 1 and budget_for_workers > 0:
-            slots = 1
-        if slots > bounded: bounded else: slots
-    elif parent_peak_kb >= 0:
-        shard_threads_parent_cap_for(bounded, budget_kb, avail_kb, tree_kb, host_clamp, parent_peak_kb)
-    else:
-        shard_threads_tree_cap_for(bounded, budget_kb, avail_kb, tree_kb, host_clamp)
+    val cap0 = shard_threads_mem_cap_for_v1(bounded, budget_kb, parent_peak_kb,
+        avail_kb, declared_kb, cgroup_kb, rss_cap, headroom_kb, host_pct, total_kib, host_clamp)
     var cap = cap0
     if parent_peak_kb >= 0:
         if effective >= 0:
