@@ -7024,7 +7024,13 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   - f64 and float32 builds of the new tables are byte-identical for all eight
     luminance tables.
   - `glyph_raster_shape_chrome159_spec` (the calibration spec) and the other
-    LCD specs stay green.
+    `lcd_*_chrome159` specs keep their base results. `engine_lcd_text_paint_small_spec`
+    is red on base and head (stale frame-hash pins); this change moves the
+    hash again and does not re-pin it.
+  - All eight luminance tables move, not just the two #172033 uses: tables
+    0..7 move 4, 1, 2, 5, 9, 11, 14 and 23 entries. White text moves the most.
+    White 16 / 13 px on black (200x48) is byte-identical to Chrome 159
+    `--disable-gpu` after the change; base was 394 px off, by up to 16.
 - **Result** (interim seed f43f68c218e, interpreter, NVIDIA GB10; Vulkan and
   cpu_simd identical, 2 alternating rounds):
 
@@ -7046,4 +7052,13 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   carries the same 1.2 / 0.2125 pair. It is the Skia-parity lib, not the web
   paint path.
 - Spec: `test/01_unit/lib/gc_async_mut/gpu/engine2d/lcd_preblend_quantized_gamma_chrome159_spec.spl`
-  (Chrome raster values as expected, GPU value in the header comment).
+  (Chrome raster values as expected, GPU value in the header comment; rows
+  for #172033 tables, white-on-black, and #0f172a wrapped text).
+- **Trap — "auto" backend falls back to qualcomm.** When CUDA context
+  creation fails (two GPU-using runs at once), `_resolved_backend_name(..., "auto")`
+  selects `qualcomm`, which has no LCD path. Text then paints gray and
+  Chrome-pinned LCD pixels go red on base and head alike. Seen on
+  `simple_web_renderer_spec` "uses explicit line-height for wrapped text
+  layout" (0x4B3E5A: 1 px on cpu_simd / vulkan / cuda, 0 on qualcomm, both
+  sides). Read the `[backend-resolve] selected` line before trusting an LCD
+  failure; pin a backend in new specs.
