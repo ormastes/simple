@@ -798,39 +798,48 @@ impl Lowerer {
         args_hir: Vec<HirExpr>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<Vec<HirExpr>> {
+        // Two passes, as the interpreter binds: every NAMED argument takes its
+        // declared slot first, then positional arguments fill the lowest
+        // UNFILLED slots in order. So `f(1, c: 3, 2, 4)` is a=1, b=2, c=3, d=4
+        // and `f(2, a: 1)` is a=1, b=2. A single pass that let a positional
+        // argument claim slot 0 before a LATER `a:` collided ("parameter N
+        // more than once or beyond its arity") and demoted the whole module
+        // (seed_jit_hir_positional_after_named_arg_2026-11-04,
+        // jit_named_method_args_bound_by_position_2026-12-02).
         let mut slots: Vec<Option<HirExpr>> = (0..names.len()).map(|_| None).collect();
-        let mut next_positional = 0usize;
+        let mut positional: Vec<HirExpr> = Vec::new();
         for (arg, hir) in args.iter().zip(args_hir) {
-            let index = match arg.name.as_deref() {
-                None => {
-                    // Positional arguments fill the lowest UNFILLED slots in
-                    // order: a named argument may precede them (the
-                    // interpreter binds `f(1, c: 3, 2, 4)` as a=1, b=2, c=3,
-                    // d=4), so the cursor must skip slots a named argument
-                    // already took. Advancing blindly from the argument
-                    // position collided with earlier named slots ("parameter
-                    // N more than once or beyond its arity",
-                    // seed_jit_hir_positional_after_named_arg_2026-11-04).
-                    while next_positional < slots.len() && slots[next_positional].is_some() {
-                        next_positional += 1;
-                    }
-                    let i = next_positional;
-                    next_positional += 1;
-                    i
-                }
-                Some(n) => names.iter().position(|p| p == n).ok_or_else(|| {
-                    LowerError::Unsupported(format!("call to `{callee}` names unknown parameter `{n}`"))
-                })?,
+            let Some(n) = arg.name.as_deref() else {
+                positional.push(hir);
+                continue;
             };
+            let index = names.iter().position(|p| p == n).ok_or_else(|| {
+                LowerError::Unsupported(format!("call to `{callee}` names unknown parameter `{n}`"))
+            })?;
             match slots.get_mut(index) {
                 Some(slot @ None) => *slot = Some(hir),
                 _ => {
                     return Err(LowerError::Unsupported(format!(
-                        "call to `{callee}` passes parameter {} more than once or beyond its arity",
-                        index + 1
+                        "call to `{callee}` passes parameter `{n}` more than once"
                     )));
                 }
             }
+        }
+        let mut next_positional = 0usize;
+        for hir in positional {
+            while next_positional < slots.len() && slots[next_positional].is_some() {
+                next_positional += 1;
+            }
+            match slots.get_mut(next_positional) {
+                Some(slot) => *slot = Some(hir),
+                None => {
+                    return Err(LowerError::Unsupported(format!(
+                        "call to `{callee}` passes more arguments than its {} parameter(s)",
+                        names.len()
+                    )));
+                }
+            }
+            next_positional += 1;
         }
         let mut out = Vec::with_capacity(slots.len());
         for (index, slot) in slots.into_iter().enumerate() {
@@ -895,6 +904,62 @@ impl Lowerer {
             }
         }
         Ok(())
+    }
+
+    /// Named arguments on a METHOD call (`q.m(b: p, a: o)`, `Q.s(b:, a:)`):
+    /// map them onto the declared slots exactly like a free function
+    /// (`bind_named_call_args`). The declared names come from
+    /// `method_param_names[Owner.method]`; when the receiver's owner is not a
+    /// recorded type (a receiver typed only by a trait bound, or erased),
+    /// every recorded `*.method` row must agree. Without this the arguments
+    /// were passed in SOURCE order: `p` bound to `a`
+    /// (jit_named_method_args_bound_by_position_2026-12-02). Names that cannot
+    /// be resolved are a lowering error (the module runs interpreted, which
+    /// binds by name) - never a silent positional bind.
+    pub(super) fn bind_named_method_args(
+        &mut self,
+        owner: Option<&str>,
+        method: &str,
+        args: &[ast::Argument],
+        args_hir: Vec<HirExpr>,
+        ctx: &mut FunctionContext,
+    ) -> LowerResult<Vec<HirExpr>> {
+        let owned_key = owner
+            .map(|o| format!("{o}.{method}"))
+            .filter(|k| self.method_param_names.get(k).is_some_and(|row| !row.is_empty()));
+        let (key, names) = match owned_key {
+            Some(key) => {
+                let names = self.method_param_names[&key].clone();
+                (key, names)
+            }
+            None => {
+                let mut rows = self
+                    .method_param_names
+                    .iter()
+                    .filter(|(k, _)| k.rsplit_once('.').is_some_and(|(_, m)| m == method));
+                let first = rows.next();
+                let agreed = match first {
+                    Some((k, row)) if !row.is_empty() && rows.all(|(_, other)| other == row) => {
+                        Some((k.clone(), row.clone()))
+                    }
+                    _ => None,
+                };
+                agreed.ok_or_else(|| {
+                    LowerError::Unsupported(format!(
+                        "method call `.{method}(...)` uses named arguments but the declared parameter \
+                         names of `{}.{method}` are unknown here; pass the arguments positionally",
+                        owner.unwrap_or("?")
+                    ))
+                })?
+            }
+        };
+        let defaults = self
+            .fn_param_defaults
+            .get(&key)
+            .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&key)))
+            .cloned()
+            .unwrap_or_else(|| vec![None; names.len()]);
+        self.bind_named_call_args(&key, &names, &defaults, args, args_hir, ctx)
     }
 
     fn lower_default_expr_in_callee_scope(

@@ -1793,6 +1793,9 @@ impl Lowerer {
                     self.fill_omitted_default_args(&key, &params, &mut hir_args, ctx)?;
                 }
             }
+        } else if !args.iter().any(|arg| matches!(arg.value, Expr::Spread(_))) {
+            let owner = self.module.types.get_type_name(receiver_hir.ty).map(|s| s.to_string());
+            hir_args = self.bind_named_method_args(owner.as_deref(), method, args, hir_args, ctx)?;
         }
 
         // A statically typed tuple `.get(constant_index)` has a precise

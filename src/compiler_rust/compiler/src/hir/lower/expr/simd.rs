@@ -367,6 +367,9 @@ impl Lowerer {
                 .cloned() {
                 self.fill_omitted_default_args(&qualified_name, &params, &mut args_hir, ctx)?;
             }
+        } else if !args.iter().any(|arg| matches!(arg.value, ast::Expr::Spread(_))) {
+            let owner = class_name.rsplit('.').next().unwrap_or(class_name).to_string();
+            args_hir = self.bind_named_method_args(Some(&owner), method, args, args_hir, ctx)?;
         }
 
         // Look up the return type from the module's functions

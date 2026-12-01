@@ -144,6 +144,24 @@ impl Lowerer {
         }
     }
 
+    /// Parameter names and defaults of an imported enum or trait method: lets a
+    /// named-argument method call bind by name (and fill omitted defaults).
+    fn record_imported_method_names(&mut self, owner: &str, methods: &[simple_parser::ast::FunctionDef]) {
+        for method in methods {
+            let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
+                &method.params[1..]
+            } else {
+                &method.params[..]
+            };
+            self.record_method_param_names(owner, &method.name, user_params);
+            if user_params.iter().any(|p| p.default.is_some()) {
+                self.fn_param_defaults
+                    .entry(format!("{}.{}", owner, method.name))
+                    .or_insert_with(|| user_params.iter().map(|p| p.default.clone()).collect());
+            }
+        }
+    }
+
     fn import_target_cache_key(target: &ImportTarget) -> String {
         format!("{:?}", target)
     }
@@ -608,6 +626,7 @@ impl Lowerer {
                 }
                 Node::Enum(enum_def) => {
                     if self.should_import_symbol(&enum_def.name, target) && self.claim_imported_enum_name(&enum_def.name, declaration_file) {
+                        self.record_imported_method_names(&enum_def.name, &enum_def.methods);
                         let variants = enum_def
                             .variants
                             .iter()
@@ -801,6 +820,7 @@ impl Lowerer {
                 Node::Trait(trait_def) => {
                     if self.should_import_symbol(&trait_def.name, target) {
                         self.register_trait_in_file(trait_def, Some(declaration_file))?;
+                        self.record_imported_method_names(&trait_def.name, &trait_def.methods);
                         imported_count += 1;
                     }
                 }
