@@ -1,0 +1,140 @@
+# @cover src/lib/nogc_sync_mut/js/engine/interpreter_async.spl 60%
+"""
+## Purpose and audience
+Pins the order in which the browser JS engine runs synchronous code, Promise
+reaction jobs (microtasks) and timer tasks (macrotasks). Every expected string
+is the exact `log` order node 22.14 prints for the same source, so a page that
+depends on HTML/ECMAScript job ordering behaves as it does in Chrome.
+Readers: engine maintainers and anyone debugging "my `.then` ran too early".
+Category: Runtime.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/js/engine/async/js_promise_job_ordering_spec.spl
+## Compatibility and limitations
+Timers run on a virtual clock (`run_until_idle`), never wall time. Only syntax
+the engine already parses is used here; async/await and generators have their
+own specs.
+## Verification guidance and troubleshooting
+A RED shows the engine's log next to node's. A missing entry usually means a
+job was dropped; a swapped pair means a job ran a tick early or late. Thenable
+adoption costs two extra ticks (NewPromiseResolveThenableJob + its reaction).
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/js_async/skill.md
+# @manual_section: primary
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.interpreter_async.*
+
+# Run `body` with a `log(x)` helper, drive the event loop to idle on the
+# virtual clock, and return the space-joined log (plus any loop error).
+fn js_log_after_event_loop(body: text) -> text:
+    val src = r"var __r = ''; function log(x) { __r = __r + ' ' + x; } " + body
+    val logger = JsLogger.new("js-job-order", LogLevel.Error)
+    val parser = JsParser.new(src, logger)
+    match parser.parse_program():
+        Ok(statements):
+            var interp = JsInterpreter.new(logger)
+            interp.node_compat_enabled = false
+            interp.setup_globals()
+            var tail = ""
+            match interp.execute(statements):
+                Ok(_):
+                    match interp.run_until_idle(10000):
+                        Ok(_): tail = ""
+                        Err(e): tail = " LOOP-ERR:" + e
+                Err(e): tail = " EXEC-ERR:" + e.message
+            match interp.lookup_global_value("__r"):
+                Some(v): js_to_string(v).trim() + tail
+                None: "<no log>" + tail
+        Err(e): "PARSE-ERR:" + e.message
+
+describe "JS job ordering (microtasks vs macrotasks), checked against node 22":
+    it "runs sync code, then every microtask, then timers":
+        # @req JSASYNC-ORDER-001
+        # @capture(stdout)
+        step("Log twice synchronously, queue a timer, a reaction and a queueMicrotask callback")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"log('s1'); setTimeout(() => log('t'), 0); Promise.resolve().then(() => log('p')); queueMicrotask(() => log('q')); log('s2');")).to_equal("s1 s2 p q t")
+        step("Microtasks queued by a microtask run in the same checkpoint, FIFO")
+        expect(js_log_after_event_loop(r"queueMicrotask(() => { log('a'); queueMicrotask(() => log('c')); }); queueMicrotask(() => log('b'));")).to_equal("a b c")
+        step("Two independent chains interleave one reaction per tick")
+        expect(js_log_after_event_loop(r"Promise.resolve().then(() => log('a1')).then(() => log('a2')); Promise.resolve().then(() => log('b1')).then(() => log('b2'));")).to_equal("a1 b1 a2 b2")
+
+    it "takes two extra ticks to adopt a promise or thenable":
+        # @req JSASYNC-ORDER-002
+        step("A then-callback returning a promise delays its chain by two ticks")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"Promise.resolve().then(() => { log('a'); return Promise.resolve(); }).then(() => log('a-done')); Promise.resolve().then(() => log('b1')).then(() => log('b2')).then(() => log('b3')).then(() => log('b4'));")).to_equal("a b1 b2 b3 a-done b4")
+        step("Resolving an executor with a promise delays the outer promise by two ticks")
+        expect(js_log_after_event_loop(r"new Promise(r => r(Promise.resolve())).then(() => log('x')); Promise.resolve().then(() => log('a')).then(() => log('b')).then(() => log('c'));")).to_equal("a b x c")
+        step("A plain object with a then method is called in a later job")
+        expect(js_log_after_event_loop(r"Promise.resolve({ then(r) { log('then'); r(1); } }).then(v => log('v' + v)); log('s');")).to_equal("s then v1")
+        step("Promise.resolve keeps the identity of a native promise")
+        expect(js_log_after_event_loop(r"var p = Promise.resolve(1); log(Promise.resolve(p) === p);")).to_equal("true")
+
+    it "turns throws into rejections":
+        # @req JSASYNC-ORDER-003
+        step("A throwing executor rejects its promise")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"new Promise(() => { throw 'boom'; }).catch(e => log(e));")).to_equal("boom")
+        step("A throwing reaction rejects the derived promise")
+        expect(js_log_after_event_loop(r"Promise.resolve().then(() => { throw new Error('x'); }).catch(e => log(e.message));")).to_equal("x")
+        step("finally passes the settled value or reason through")
+        expect(js_log_after_event_loop(r"Promise.resolve(3).finally(() => log('f')).then(v => log(v));")).to_equal("f 3")
+        expect(js_log_after_event_loop(r"Promise.reject(4).finally(() => log('f')).catch(v => log('c' + v));")).to_equal("f c4")
+
+    it "combines promises with all, allSettled, any and race":
+        # @req JSASYNC-ORDER-004
+        step("Promise.all keeps input order and rejects on the first rejection")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"Promise.all([1, Promise.resolve(2), 3]).then(v => log(v.join('-')));")).to_equal("1-2-3")
+        expect(js_log_after_event_loop(r"Promise.all([]).then(v => log('empty' + v.length));")).to_equal("empty0")
+        expect(js_log_after_event_loop(r"Promise.all([Promise.resolve(1), Promise.reject('no')]).catch(e => log('c' + e));")).to_equal("cno")
+        step("Promise.allSettled reports every outcome")
+        expect(js_log_after_event_loop(r"Promise.allSettled([Promise.resolve(1), Promise.reject(2)]).then(r => log(r.map(x => x.status).join(',')));")).to_equal("fulfilled,rejected")
+        expect(js_log_after_event_loop(r"Promise.allSettled([Promise.reject(2)]).then(r => log(r[0].reason));")).to_equal("2")
+        step("Promise.any takes the first fulfilment, or an AggregateError of all reasons")
+        expect(js_log_after_event_loop(r"Promise.any([Promise.reject(1), Promise.resolve(2)]).then(v => log(v));")).to_equal("2")
+        expect(js_log_after_event_loop(r"Promise.any([Promise.reject(1), Promise.reject(2)]).catch(e => log(e.name + ':' + e.errors.length));")).to_equal("AggregateError:2")
+        step("Promise.race settles with the first settled input")
+        expect(js_log_after_event_loop(r"Promise.race([new Promise(r => setTimeout(() => r('slow'), 10)), Promise.resolve('fast')]).then(v => log(v));")).to_equal("fast")
+
+    it "orders timers by deadline and drains microtasks after each one":
+        # @req JSASYNC-ORDER-005
+        step("Microtasks queued by a timer run before the next timer")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"setTimeout(() => { log('t1'); Promise.resolve().then(() => log('p1')); }, 0); setTimeout(() => log('t2'), 0);")).to_equal("t1 p1 t2")
+        step("Timers fire in deadline order, not registration order")
+        expect(js_log_after_event_loop(r"setTimeout(() => log('t10'), 10); setTimeout(() => log('t5'), 5); setTimeout(() => log('t0'), 0);")).to_equal("t0 t5 t10")
+        step("An interval repeats until cleared; a cleared timeout never fires")
+        expect(js_log_after_event_loop(r"var n = 0; var h = setInterval(() => { n++; log('i' + n); if (n == 3) clearInterval(h); }, 5);")).to_equal("i1 i2 i3")
+        expect(js_log_after_event_loop(r"var h = setTimeout(() => log('no'), 0); clearTimeout(h); setTimeout(() => log('yes'), 0);")).to_equal("yes")
+
+    it "never drops microtasks past the per-drain budget":
+        # @req JSASYNC-ORDER-006
+        step("A 2500-step microtask chain (2.5x the 1000-job drain budget) finishes before the timer queued beside it")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"var n = 0; function step() { n++; if (n < 2500) { queueMicrotask(step); } else { log('done' + n); } } step(); setTimeout(() => log('t'), 0);")).to_equal("done2500 t")
+
+    it "reports a rejection nobody handles":
+        # @req JSASYNC-ORDER-007
+        step("An unhandled rejection is reported once the microtask checkpoint ends")
+        val logger = JsLogger.new("js-unhandled", LogLevel.Error)
+        val parser = JsParser.new(r"Promise.reject('lost'); Promise.reject('kept').catch(e => e);", logger)
+        match parser.parse_program():
+            Ok(statements):
+                var interp = JsInterpreter.new(logger)
+                interp.node_compat_enabled = false
+                interp.setup_globals()
+                val ran = interp.execute(statements)
+                expect(ran.is_ok()).to_equal(true)
+                val looped = interp.run_until_idle(100)
+                expect(looped.is_ok()).to_equal(true)
+                # oracle: Chrome reports "Uncaught (in promise) lost" and nothing for the handled one
+                expect(interp.unhandled_rejection_reports.join("|")).to_equal("Uncaught (in promise) lost")
+            Err(e):
+                expect(e.message).to_equal("")
