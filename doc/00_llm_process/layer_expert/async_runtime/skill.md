@@ -137,6 +137,10 @@ are held. To run a GC-profile spec compiled: `--library-mode=gc-async-mut`
 (not `gc`), `--native-backend=...`, `--kind=unit`, on a directory; the shared
 test daemon may refuse it ("does not support pinned native execution").
 
+Step 4: `async_host/` has no `nil` left (it returned `nil` where the type is
+`Option`, so `.is_none()` on an empty `try_next()` / unfinished `try_join()`
+raised "method is_none not found on nil"). Keep it `None`.
+
 ## Browser script pump
 
 The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
