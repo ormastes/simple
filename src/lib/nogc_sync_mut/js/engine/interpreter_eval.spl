@@ -18,6 +18,13 @@ use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use std.js.builtins.array.{array_isArray, array_from_values}
 
+# Names eval_expression answers from the host object ids when a host is
+# attached.
+fn _js_is_host_object_name(name: text) -> bool:
+    (name == "window" or name == "self" or name == "document" or name == "location"
+        or name == "navigator" or name == "chrome" or name == "sessionStorage"
+        or name == "localStorage")
+
 impl JsInterpreter:
     # ── JsExpression evaluation ────────────────────────────────────────────
 
@@ -51,6 +58,11 @@ impl JsInterpreter:
                         val frame = self.call_stack[self.call_stack.len() - 1]
                         return self._nest_out(Ok(frame.this_value), 2)
                     return self._nest_out(Ok(JsValue.Undefined), 2)
+                # A binding the script declared shadows the host and lazily
+                # created globals below, and skips their name comparisons.
+                val script_binding = self._script_binding(name, env)
+                if val Some(bound) = script_binding:
+                    return self._nest_out(Ok(bound), 2)
                 if name == "window" and self.host_window_id >= 0:
                     return self._nest_out(Ok(JsValue.Object(id: self.host_window_id)), 2)
                 if name == "self" and self.host_window_id >= 0:
@@ -253,6 +265,26 @@ impl JsInterpreter:
 
     # `key in obj`: an own slot (even one holding undefined), a computed
     # property (array `length`), or a slot on the `__proto__` chain.
+    # The value of `name` when a scope the script created binds it, walking
+    # from `env` to the global frame; None sends the caller to the host and
+    # lazy-global chain. The global frame holds only script declarations
+    # (builtins live in global_var_names). Two global-frame cases stay with
+    # the chain: an undefined value (`var Number;` must not hide the builtin),
+    # and the host object names, which Chromium does not let a script replace.
+    me _script_binding(name: text, env: i64) -> Option<JsValue>:
+        val holder = self.env_stack._resolve_env(env, name)
+        if holder < 0:
+            return None
+        val frame = self.env_stack.frames[holder]
+        val value = frame.bindings[name]
+        if holder == self.global_env:
+            match value:
+                JsValue.Undefined: return None
+                _: pass_dn
+            if _js_is_host_object_name(name):
+                return None
+        Some(value)
+
     me _js_has_property(obj_id: i64, key: text) -> bool:
         var current_id = obj_id
         var depth = 0
