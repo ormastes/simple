@@ -44,7 +44,7 @@ feature
 | M | Status | PRs | Notes |
 |---|---|---|---|
 | M0 | partial | #13397 (plan) | source inventory done; link maps, startup/RSS/compile baselines and CUDA produced-export check need a built full CLI (resume: after Phase 4 CLI deploy) |
-| M1 | open | | SessionBlockCatalog has zero production callers; first wiring target = outline path |
+| M1 | in progress | #M1PR | slice 1: generic BlockRegistry contract no longer imports concrete providers (default_composition.spl owns them + the global registry); next: SessionBlockCatalog production consumer |
 | M2 | open | | |
 | M3 | open | | |
 | M4 | open | | |
