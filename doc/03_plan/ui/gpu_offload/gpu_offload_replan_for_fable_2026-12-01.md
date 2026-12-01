@@ -184,14 +184,14 @@ Basis: this doc and the 2D size sweep; no code read, nothing re-measured.
    `SIMPLE_2D_BACKEND`, any named create) is never changed.
    Before this, `Engine2D.create()` and the web `auto` resolver walked the
    probe order and picked `cuda` on this host at every size: 1.3x software on
-   a 320x200 2D frame, 3x on a 320x200 page, after a 200-370 ms create.
+   a 320x200 2D frame, 3x on a 320x200 page, after a 300 ms create.
    Not picked, on purpose: `cuda` (loses or ties everywhere); `cuda_vulkan`
    (context creation fails intermittently on the GB10, 3840x2160 is bimodal);
    any GPU lane above 1920x1080 (kept-frame 4K loses two runs of three, no
    steady 4K web run); any GPU lane for GUI (the one measured form ties).
    Left open: platforms other than hosted Linux keep the old probe order,
    which still lists `cuda` before `vulkan`, because nothing was measured
-   there; the first Vulkan engine of a process costs about 330 ms, so a
+   there; device start costs 300-340 ms once per process, so a
    process that draws fewer than about 9 2D frames at 1920x1080 (17 at
    1280x720) is slower than software end to end.
 
