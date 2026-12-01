@@ -45,6 +45,22 @@ The plan has three ordered responsibilities for the authenticated writer:
    approval, current state and trusted time before commit; do not activate after
    its signed expiry. The plan is not an ordinary unconditional PUT permission.
 
+`verify_hosted_package_snapshot_dependencies_v1` provides the read-only
+hosting check between these steps. The caller supplies a preselected client
+binding with the same registry and role keys as the independent approval.
+The verifier rebuilds the signed plan, then reads its immutable set from that
+exact HTTPS endpoint using the client transport. Each response must match its
+required media type, byte length and SHA-256. A detached signature's filename
+uses the digest of its signed document. Its verification uses the digest of
+the signature bytes. A single monotonic budget covers planning and reads, and
+each request is capped at the bounded client deadline.
+
+Run this check after immutable writes. The check returns the verified plan
+for the hosted publisher, which still owns the fresh authorization, expiry
+and compare-and-exchange checks immediately before advancing the pointer.
+This check neither writes objects nor advances the pointer. Hosted deployment
+must demonstrate that the serving endpoint exposes these exact bytes.
+
 The CAS expectation includes registry, generation, snapshot digest, policy
 revision, denial-content digest and the canonical immutable-object-set digest.
 That set digest binds all dependency paths/lengths/hashes, including the exact
