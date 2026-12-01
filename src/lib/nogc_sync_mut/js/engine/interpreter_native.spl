@@ -34,6 +34,8 @@ use std.js.node.os_module.{os_platform, os_arch, os_type, os_release, os_homedir
 use std.js.node.crypto_module.{crypto_normalize_algorithm, crypto_hash_digest_text}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, js_timer_deadline_ms}
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
+use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore, WasmJsCall, wasm_engine_prepare, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_invoke, wasm_resume, WASM_STATUS_HOST_CALL, WASM_STATUS_TRAP}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_CLOCK_EPOCH_MS}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter, NATIVE_PROMISE_ALL_SETTLED, NATIVE_PROMISE_ANY}
@@ -5773,7 +5775,10 @@ impl JsInterpreter:
                 if self.wasm_export_body_fn_ids[mapped_body_i] == lookup_fn_id:
                     val mapped_module_id = self.wasm_export_body_module_ids[mapped_body_i]
                     val mapped_body_index = self.wasm_export_body_indices[mapped_body_i]
-                    val mapped_result = self._native_webassembly_module_function_export_i32_result_with_args_at(mapped_module_id, mapped_body_index, arg_vals)
+                    val engine_call = self._native_webassembly_engine_call(mapped_module_id, mapped_body_index, arg_vals)
+                    if engine_call.handled:
+                        return self._native_webassembly_engine_js_result(engine_call)
+                    val mapped_result = self._native_webassembly_legacy_i32_result_with_args_at(mapped_module_id, mapped_body_index, arg_vals)
                     if mapped_result == -1:
                         var minus_one_is_value = false
                         match self.get_object_property(mapped_module_id, "lastWasmI32MinusOneValid"):
@@ -6710,9 +6715,129 @@ impl JsInterpreter:
             _: ""
 
     me _native_webassembly_module_function_export_i32_result_at(module_id: i64, index: i64) -> i64:
-        self._native_webassembly_module_function_export_i32_result_with_args_at(module_id, index, [])
+        # Instantiation-time constant probe: must not run bodies with side effects
+        # (host imports, memory), so it stays on the bounded legacy evaluator.
+        self._native_webassembly_legacy_i32_result_with_args_at(module_id, index, [])
+
+    # Compiled-engine path (std.nogc_sync_mut.js.wasm); the legacy hex walker
+    # below only runs for modules the engine declines (imports it cannot bridge yet).
+    me _native_webassembly_engine_call(module_id: i64, index: i64, arg_vals: [JsValue]) -> WasmJsCall:
+        if module_id < 0:
+            return WasmJsCall.unhandled()
+        var slot = self.wasm_engine.find(module_id)
+        if slot < 0:
+            if self.wasm_engine.rejection(module_id) != "":
+                return WasmJsCall.unhandled()
+            var hex = ""
+            match self.get_object_property(module_id, "payloadHex"):
+                JsValue.String(v): hex = v
+                _: pass_dn
+            val prepared = wasm_engine_prepare(hex)
+            if prepared.trap != "":
+                self.wasm_engine.reject(module_id, prepared.trap)
+                return WasmJsCall.unhandled()
+            slot = self.wasm_engine.add(module_id, prepared)
+        var inst = self.wasm_engine.instances[slot]
+        val m = inst.module
+        var wasm_index = -1
+        match self.get_object_property(module_id, "functionExportWasmIndex{index}"):
+            JsValue.Number(v): wasm_index = f64_to_i64(v)
+            _: pass_dn
+        if wasm_index < m.func_import_count or wasm_index >= m.func_type_indices.len():
+            return WasmJsCall.unhandled()
+        val ft = m.func_type(wasm_index)
+        var args: [i64] = []
+        var ai = 0
+        while ai < ft.params.len():
+            var x = 0.0 / 0.0
+            if ai < arg_vals.len():
+                x = to_number(arg_vals[ai])
+            args.push(wasm_js_number_to_slot(ft.params[ai], x))
+            ai = ai + 1
+        self.set_object_property(module_id, "lastWasmI32MinusOneValid", JsValue.Boolean(v: false))
+        var st = wasm_invoke(inst, wasm_index, args)
+        while st == WASM_STATUS_HOST_CALL:
+            val ift = m.func_type(inst.pending_import)
+            val hargs = inst.host_args()
+            var js_args: [JsValue] = []
+            var hi = 0
+            while hi < hargs.len():
+                js_args.push(JsValue.Number(v: wasm_slot_to_js_number(ift.params[hi], hargs[hi])))
+                hi = hi + 1
+            # the import may read the module memory (legacy runtimeMemoryByte{n} + buffer)
+            self._native_webassembly_engine_mirror_memory(module_id, inst, true)
+            val imported = self._native_webassembly_call_import_value(module_id, js_args)
+            var outs: [i64] = []
+            if ift.results.len() == 1:
+                outs.push(wasm_js_number_to_slot(ift.results[0], to_number(imported)))
+            inst.host_return(outs)
+            st = wasm_resume(inst)
+        self.set_object_property(module_id, "runtimeMemoryPages", JsValue.Number(v: inst.mem_pages.to_f64()))
+        var gi = 0
+        while gi < inst.globals.len():
+            if m.globals[gi].value_type == 0x7F:
+                self.set_object_property(module_id, "runtimeGlobalValue{gi}", JsValue.Number(v: inst.globals[gi].to_f64()))
+            gi = gi + 1
+        self._native_webassembly_engine_mirror_memory(module_id, inst, m.func_import_count > 0)
+        WasmJsCall(handled: true, status: st, trap: inst.trap, results: inst.results, result_types: ft.results)
+
+    # Copy bytes written since the last mirror into the exported memory's
+    # JS buffer object (the JS ArrayBuffer is not yet backed by engine memory,
+    # todo 717). `legacy` also writes the module's runtimeMemoryByte{n} slots,
+    # which host imports of the WebGPU bridge read during the call.
+    me _native_webassembly_engine_mirror_memory(module_id: i64, inst: WasmInstance, legacy: bool):
+        var buffer_id = -1
+        match self.get_object_property(module_id, "__simple_wasm_runtime_memory_buffer"):
+            JsValue.Number(v): buffer_id = f64_to_i64(v)
+            _: pass_dn
+        if inst.dirty_lo < 0 or (buffer_id < 0 and not legacy):
+            return
+        val range = inst.take_dirty()
+        var a = range[0]
+        while a < range[1]:
+            val byte_value = JsValue.Number(v: inst.memory[a].to_i64().to_f64())
+            if legacy:
+                self.set_object_property(module_id, "runtimeMemoryByte{a}", byte_value)
+            if buffer_id >= 0:
+                self.set_object_property(buffer_id, a.to_text(), byte_value)
+            a = a + 1
+
+    me _native_webassembly_engine_js_result(call: WasmJsCall) -> JsValue:
+        if call.status == WASM_STATUS_TRAP:
+            return JsValue.String(v: "wasm-trap:" + wasm_trap_slug(call.trap))
+        if call.results.len() == 0:
+            return JsValue.Undefined
+        if call.results.len() == 1:
+            return JsValue.Number(v: wasm_slot_to_js_number(call.result_types[0], call.results[0]))
+        var values: [JsValue] = []
+        var i = 0
+        while i < call.results.len():
+            values.push(JsValue.Number(v: wasm_slot_to_js_number(call.result_types[i], call.results[i])))
+            i = i + 1
+        JsValue.Array(id: self.object_store.create_array_from(values))
 
     me _native_webassembly_module_function_export_i32_result_with_args_at(module_id: i64, index: i64, arg_vals: [JsValue]) -> i64:
+        val call = self._native_webassembly_engine_call(module_id, index, arg_vals)
+        if not call.handled:
+            return self._native_webassembly_legacy_i32_result_with_args_at(module_id, index, arg_vals)
+        if call.status == WASM_STATUS_TRAP:
+            if call.trap == "integer divide by zero":
+                return -2
+            if call.trap == "unreachable":
+                return -3
+            if call.trap == "integer overflow":
+                return -4
+            if call.trap == "out of bounds memory access":
+                return -5
+            return -1
+        if call.results.len() == 0 or call.result_types[0] != 0x7F:
+            return -1
+        val r = call.results[0]
+        if r == -1:
+            self.set_object_property(module_id, "lastWasmI32MinusOneValid", JsValue.Boolean(v: true))
+        r
+
+    me _native_webassembly_legacy_i32_result_with_args_at(module_id: i64, index: i64, arg_vals: [JsValue]) -> i64:
         var hex = ""
         match self.get_object_property(module_id, "payloadHex"):
             JsValue.String(v): hex = v
