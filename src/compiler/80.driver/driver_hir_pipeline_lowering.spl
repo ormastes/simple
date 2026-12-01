@@ -36,8 +36,7 @@ use compiler.common.assurance.policy_schema.{AssuranceStrictness}
 use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable, sosix_cwd}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
 use compiler.driver.cache.cold_hir_semantic_seed_v1.{
-    cold_hir_typed_receipts_from_reader_owned_lowered_sources_v1,
-    cold_hir_typed_receipts_from_reader_owned_held_sources_v1,
+    cold_hir_typed_receipts_from_reader_owned_snapshot_v1,
     cold_hir_source_mismatch_evidence_v1, cold_hir_receipt_capture_scope_v1
 }
 use compiler.driver.smf.runtime_std_hir_emission_types_v1.{
@@ -45,11 +44,8 @@ use compiler.driver.smf.runtime_std_hir_emission_types_v1.{
 }
 use compiler.driver.cache.driver_cold_hir_emission_lease_v1.{driver_cold_hir_emit_v1}
 use compiler.backend.backend_helpers.{get_effective_backend_name}
-use std.scv.compile_source_inventory.{compile_source_inventory_read_admitted_digest_v1,
-    CompileSourceInventoryBindingV1, compile_source_inventory_binding_reason_v1,
+use std.scv.compile_source_inventory.{CompileSourceInventoryBindingV1,
     compile_source_inventory_snapshot_cache_root_v1}
-use std.scv.compile_snapshot.{scv_compile_snapshot_open_v1}
-use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded}
 use compiler.driver.perf.compiler_work_counters.{compiler_work_hir_schedule_v1}
 use compiler.common.driver_core_types.{SourceFile}
 use compiler.hir.hir.*
@@ -494,140 +490,83 @@ impl CompilerDriver:
             self.ctx.add_error("cold HIR receipt capture refused: {capture_scope}")
             return false
         val held_subset = capture_scope == "held-subset"
+        val checkout_root = sosix_cwd()
+        val revision_id = sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? ""
         val inventory_cache_root = compile_source_inventory_snapshot_cache_root_v1(
-            sosix_cwd(), source_root,
-            sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? "")
+            checkout_root, source_root, revision_id)
         if inventory_cache_root == "":
             self.ctx.add_error("cold HIR inventory snapshot owner invalid")
             return false
-        # Other build lanes may publish a newer CURRENT while this snapshot is
-        # lowering. Its admitted digest owns this read, not the moving pointer.
-        val admitted = compile_source_inventory_read_admitted_digest_v1(
-            inventory_cache_root, inventory_binding.source_inventory_digest)
-        if not admitted.valid:
-            self.ctx.add_error("cold HIR inventory admission failed: {admitted.reason}")
-            return false
-        val binding_reason = compile_source_inventory_binding_reason_v1(
-            inventory_binding, admitted.digest)
-        if binding_reason != "ok":
-            self.ctx.add_error("cold HIR inventory admission failed: {binding_reason}")
-            return false
-        val revision_id = sosix_env_get_nullable("SIMPLE_SCV_REVISION_ID") ?? ""
-        val snapshot = scv_compile_snapshot_open_v1(
-            sosix_cwd(), source_root, revision_id,
+        val captured = cold_hir_typed_receipts_from_reader_owned_snapshot_v1(
+            checkout_root, source_root, inventory_cache_root, inventory_binding,
+            sosix_env_get_nullable("SIMPLE_SCV_INVENTORY_GENERATION") ?? "",
+            revision_id,
             sosix_env_get_nullable("SIMPLE_SCV_COMMIT_ID") ?? "",
             sosix_env_get_nullable("SIMPLE_SCV_TREE_ID") ?? "",
-            inventory_binding.snapshot_manifest_digest)
-        if not snapshot.valid:
-            self.ctx.add_error("cold HIR snapshot admission failed: {snapshot.reason}")
-            return false
-        val inventory_generation_text = sosix_env_get_nullable("SIMPLE_SCV_INVENTORY_GENERATION") ?? ""
-        # The snapshot digest covers selected source rows, while CURRENT also
-        # includes facets and tests. Validate both encodings independently.
-        val snapshot_inventory = match file_read_regular_no_follow_bounded(
-                "{source_root}/SCV_COMPILE_INVENTORY", 256 * 1024 * 1024):
-            case Ok(content): content
+            held_subset, self.ctx.source_paths_owner, self.ctx.source_identities_owner,
+            self.ctx.source_byte_lengths_owner, self.ctx.source_module_names_owner,
+            self.ctx.hir_modules)
+        match captured:
             case Err(reason):
-                self.ctx.add_error("cold HIR snapshot inventory read failed: {reason}")
+                if reason == "cold HIR receipt capture failed: cold-hir-module-source-mismatch":
+                    # Guarded evidence construction lives in
+                    # cold_hir_source_mismatch_evidence_v1 (bounds-checked
+                    # source/module iteration, hir_modules.has(name)
+                    # before any dict index, 256-char bounding).
+                    self.ctx.add_error(cold_hir_source_mismatch_evidence_v1(
+                        source_root, self.ctx.source_paths_owner,
+                        self.ctx.source_module_names_owner,
+                        self.ctx.hir_modules))
+                self.ctx.add_error(reason)
                 return false
-        match admitted.inventory:
-            case Some(inventory):
-                # The authority publisher writes str(inventory_generation).
-                # Compare that canonical text directly: native Stage 2 can
-                # retain the source text handle through to_i64() ?? -1.
-                if inventory.generation < 0 or
-                        inventory_generation_text != "{inventory.generation}":
-                    val bounded_generation_text = if inventory_generation_text.len() > 32:
-                        inventory_generation_text[:32]
-                    else:
-                        inventory_generation_text
-                    self.ctx.add_error(
-                        "cold HIR inventory generation mismatch: raw='{bounded_generation_text}' raw_len={inventory_generation_text.len()} admitted={inventory.generation} admitted_digest={admitted.digest}")
-                    return false
-                val captured = if held_subset:
-                    cold_hir_typed_receipts_from_reader_owned_held_sources_v1(
-                        source_root, inventory_binding.source_inventory_digest,
-                        inventory_cache_root,
-                        snapshot_inventory, inventory_binding.snapshot_manifest_digest,
-                        self.ctx.source_paths_owner,
-                        self.ctx.source_identities_owner,
-                        self.ctx.source_byte_lengths_owner,
-                        self.ctx.source_module_names_owner,
-                        self.ctx.hir_modules)
-                else:
-                    cold_hir_typed_receipts_from_reader_owned_lowered_sources_v1(
-                        source_root, inventory_binding.source_inventory_digest,
-                        inventory_cache_root,
-                        snapshot_inventory, inventory_binding.snapshot_manifest_digest,
-                        self.ctx.source_paths_owner,
-                        self.ctx.source_identities_owner,
-                        self.ctx.source_byte_lengths_owner,
-                        self.ctx.source_module_names_owner,
-                        self.ctx.hir_modules)
-                match captured:
-                    case Err(reason):
-                        if reason == "cold-hir-module-source-mismatch":
-                            # Guarded evidence construction lives in
-                            # cold_hir_source_mismatch_evidence_v1 (bounds-checked
-                            # source/module iteration, hir_modules.has(name)
-                            # before any dict index, 256-char bounding).
-                            self.ctx.add_error(cold_hir_source_mismatch_evidence_v1(
-                                source_root, self.ctx.source_paths_owner,
-                                self.ctx.source_module_names_owner,
-                                self.ctx.hir_modules))
-                        self.ctx.add_error("cold HIR receipt capture failed: {reason}")
+            case Ok(receipts):
+                if full_inventory_cold:
+                    val expected_count = (
+                        sosix_env_get_nullable(
+                            "SIMPLE_PACKAGE_INDEX_EXPECTED_SOURCE_COUNT") ??
+                        "").to_i64() ?? -1
+                    if expected_count < 1 or
+                            self.ctx.source_paths_owner.len() !=
+                                expected_count or
+                            receipts.len() != expected_count:
+                        self.ctx.add_error(
+                            "full inventory cold HIR receipt count mismatch: expected={expected_count} sources={self.ctx.source_paths_owner.len()} receipts={receipts.len()}")
                         return false
-                    case Ok(receipts):
-                        if full_inventory_cold:
-                            val expected_count = (
-                                sosix_env_get_nullable(
-                                    "SIMPLE_PACKAGE_INDEX_EXPECTED_SOURCE_COUNT") ??
-                                "").to_i64() ?? -1
-                            if expected_count < 1 or
-                                    self.ctx.source_paths_owner.len() !=
-                                        expected_count or
-                                    receipts.len() != expected_count:
-                                self.ctx.add_error(
-                                    "full inventory cold HIR receipt count mismatch: expected={expected_count} sources={self.ctx.source_paths_owner.len()} receipts={receipts.len()}")
+                    var emitted: Dict<text, RuntimeStdHirModuleEmissionV1> = {}
+                    for receipt in receipts:
+                        val seed = receipt.seed
+                        if not self.ctx.runtime_std_cfg_decisions.has(seed.source_identity) or
+                                not frontend_cfg_receipt_valid_v1(
+                                    self.ctx.runtime_std_cfg_decisions[seed.source_identity],
+                                    seed.source_identity, seed.source_digest,
+                                    self.ctx.native_target):
+                            self.ctx.add_error("full inventory target cfg HIR source receipt mismatch: {seed.source_identity}")
+                            return false
+                        if emitted.contains_key(seed.source_identity) or
+                                not self.ctx.hir_modules.contains_key(seed.module_identity):
+                            self.ctx.add_error("full inventory typed HIR emission owner mismatch: {seed.source_identity}")
+                            return false
+                        val backend = get_effective_backend_name(
+                            self.ctx.options.backend, self.ctx.options.release)
+                        match driver_cold_hir_emit_v1(
+                                self.ctx.hir_modules[seed.module_identity],
+                                seed.module_identity,
+                                seed.source_identity, seed.source_digest,
+                                typed_hir_artifact_root, self.ctx.native_target, backend):
+                            case Err(failure):
+                                if failure.kind == "owner":
+                                    self.ctx.add_error("full inventory typed HIR module identity changed: {seed.source_identity}")
+                                elif failure.kind == "witness":
+                                    self.ctx.add_error("full inventory live HIR native emit witness failed: {failure.reason}")
+                                else:
+                                    self.ctx.add_error("full inventory typed HIR emission failed: {failure.reason}")
                                 return false
-                            var emitted: Dict<text, RuntimeStdHirModuleEmissionV1> = {}
-                            for receipt in receipts:
-                                val seed = receipt.seed
-                                if not self.ctx.runtime_std_cfg_decisions.has(seed.source_identity) or
-                                        not frontend_cfg_receipt_valid_v1(
-                                            self.ctx.runtime_std_cfg_decisions[seed.source_identity],
-                                            seed.source_identity, seed.source_digest,
-                                            self.ctx.native_target):
-                                    self.ctx.add_error("full inventory target cfg HIR source receipt mismatch: {seed.source_identity}")
-                                    return false
-                                if emitted.contains_key(seed.source_identity) or
-                                        not self.ctx.hir_modules.contains_key(seed.module_identity):
-                                    self.ctx.add_error("full inventory typed HIR emission owner mismatch: {seed.source_identity}")
-                                    return false
-                                val backend = get_effective_backend_name(
-                                    self.ctx.options.backend, self.ctx.options.release)
-                                match driver_cold_hir_emit_v1(
-                                        self.ctx.hir_modules[seed.module_identity],
-                                        seed.module_identity,
-                                        seed.source_identity, seed.source_digest,
-                                        typed_hir_artifact_root, self.ctx.native_target, backend):
-                                    case Err(failure):
-                                        if failure.kind == "owner":
-                                            self.ctx.add_error("full inventory typed HIR module identity changed: {seed.source_identity}")
-                                        elif failure.kind == "witness":
-                                            self.ctx.add_error("full inventory live HIR native emit witness failed: {failure.reason}")
-                                        else:
-                                            self.ctx.add_error("full inventory typed HIR emission failed: {failure.reason}")
-                                        return false
-                                    case Ok(value):
-                                        emitted[seed.source_identity] = value
-                            self.ctx.runtime_std_hir_emissions = emitted
-                        self.ctx.cold_hir_typed_receipts = receipts
-                        log_phase("phase3:cold-hir-receipts:done scope={capture_scope} count={receipts.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
-                        return true
-            case _:
-                self.ctx.add_error("cold HIR inventory payload missing")
-                false
+                            case Ok(value):
+                                emitted[seed.source_identity] = value
+                    self.ctx.runtime_std_hir_emissions = emitted
+                self.ctx.cold_hir_typed_receipts = receipts
+                log_phase("phase3:cold-hir-receipts:done scope={capture_scope} count={receipts.len()}", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+                return true
 
     # The normal Stage-3 path retains the phase-2 ParserModule graph, but the
     # HIR graph and all lowering scratch allocated from it are per-source.  A
