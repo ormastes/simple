@@ -471,6 +471,13 @@ def protocol(binary, kind, timeout, profile="baseline", child_environment=None, 
                 process.stdin.close()
                 require(process.wait(timeout=timeout) == 0, "MCPGDB EOF cleanup did not exit normally")
                 checks += 1
+            if profile == "t32_lsp_mcp":
+                # Prove natural client-EOF exit before finally may terminate
+                # the owned process. Timeout/nonzero must fail acceptance.
+                process.stdin.close()
+                require(process.wait(timeout=timeout) == 0,
+                        "T32 LSP MCP stdin EOF did not exit normally")
+                checks += 1
             return checks
         finally:
             metrics.finish()
@@ -494,10 +501,20 @@ def cli(binary, timeout, profile="baseline"):
             "--help missing TRACE32 usage")
     checks = 1
     if profile == "t32_cli":
-        commands = subprocess.run([str(binary), "cmm-commands", "--search", "ENDDO"],
+        commands = subprocess.run([str(binary), "cmm-commands", "--search=ENDDO"],
                                   capture_output=True, timeout=timeout)
         require(commands.returncode == 0, "offline cmm-commands failed")
         require(b"ENDDO" in commands.stdout, "offline command lookup missing ENDDO")
+        require(b"CMM Commands (1 matches)" in commands.stdout and b"Data.dump" not in commands.stdout,
+                "offline command lookup did not filter the catalogue")
+        checks += 1
+        absent = "phase4-no-cmm-command-" + secrets.token_hex(16)
+        empty = subprocess.run([str(binary), "cmm-commands", "--search=" + absent],
+                               capture_output=True, timeout=timeout)
+        require(empty.returncode == 0, "offline no-match lookup failed")
+        require(b"CMM Commands (0 matches)" in empty.stdout and
+                b"ENDDO" not in empty.stdout and b"Data.dump" not in empty.stdout,
+                "offline no-match lookup returned catalogue entries")
         checks += 1
         unknown = "--phase4-unknown-command-" + secrets.token_hex(16)
         negative = subprocess.run([str(binary), unknown], capture_output=True, timeout=timeout)

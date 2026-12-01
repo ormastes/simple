@@ -1,5 +1,5 @@
 # Narrow adapters for canonical runtime externs used by source run capture.
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_option_v1}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1}
 use std.nogc_sync_mut.sffi.collection_capture.{
     collection_capture_note_size, collection_capture_note_lookup,
     collection_capture_note_materialization, collection_capture_note_hash_probe,
@@ -8,19 +8,81 @@ use std.nogc_sync_mut.sffi.collection_capture.{
 
 use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
 use std.nogc_sync_mut.sffi.fs.{io_file_open}
-use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw}
+use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw, platform_name_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
     file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code}
-use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
+use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_timeout_raw}
+use std.nogc_sync_mut.sosix.secure_temp_dir.{
+    sosix_secure_temp_dir_set_parent, sosix_secure_temp_dir_set_prefix,
+    sosix_secure_temp_dir_make}
 use std.nogc_sync_mut.io.process_governor.{
     rt_atomic_int_new, rt_atomic_int_load, rt_atomic_int_compare_exchange,
     spl_thread_cpu_count
 }
 use std.nogc_sync_mut.sffi.math.{random_i64_raw}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
 use std.common.hash.xxh3.{xxh3_128_hex}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.text_bytes.{text_to_utf8_bytes}
+use std.common.math.math.{
+    math_abs, math_cbrt, math_cos, math_exp, math_fma, math_hypot,
+    math_max, math_min, math_pow, math_round, math_sin, math_sqrt,
+    math_tan, math_trunc
+}
+use std.nogc_sync_mut.io.math.{
+    math_acos, math_asin, math_atan, math_atan2, math_ceil, math_cosh,
+    math_floor, math_log, math_log10, math_log2, math_sinh, math_tanh
+}
+
+fn _interp_abi_f64(v: Value) -> f64?:
+    match v:
+        case Value.Float(x): Some(x)
+        case Value.Int(n): Some(n as f64)
+        case _: None
+
+fn interpreter_math_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if args.len() == 1:
+        val x = _interp_abi_f64(args[0]) ?? return Some(Err(BackendError.type_error(name + " argument must be numeric", None)))
+        match name:
+            case "rt_math_sqrt": return Some(Ok(backend_value_float_v1(math_sqrt(x))))
+            case "rt_math_cbrt": return Some(Ok(backend_value_float_v1(math_cbrt(x))))
+            case "rt_math_sin": return Some(Ok(backend_value_float_v1(math_sin(x))))
+            case "rt_math_cos": return Some(Ok(backend_value_float_v1(math_cos(x))))
+            case "rt_math_tan": return Some(Ok(backend_value_float_v1(math_tan(x))))
+            case "rt_math_asin": return Some(Ok(backend_value_float_v1(math_asin(x))))
+            case "rt_math_acos": return Some(Ok(backend_value_float_v1(math_acos(x))))
+            case "rt_math_atan": return Some(Ok(backend_value_float_v1(math_atan(x))))
+            case "rt_math_sinh": return Some(Ok(backend_value_float_v1(math_sinh(x))))
+            case "rt_math_cosh": return Some(Ok(backend_value_float_v1(math_cosh(x))))
+            case "rt_math_tanh": return Some(Ok(backend_value_float_v1(math_tanh(x))))
+            case "rt_math_exp": return Some(Ok(backend_value_float_v1(math_exp(x))))
+            case "rt_math_log": return Some(Ok(backend_value_float_v1(math_log(x))))
+            case "rt_math_log2": return Some(Ok(backend_value_float_v1(math_log2(x))))
+            case "rt_math_log10": return Some(Ok(backend_value_float_v1(math_log10(x))))
+            case "rt_math_floor": return Some(Ok(backend_value_float_v1(math_floor(x))))
+            case "rt_math_ceil": return Some(Ok(backend_value_float_v1(math_ceil(x))))
+            case "rt_math_round": return Some(Ok(backend_value_float_v1(math_round(x))))
+            case "rt_math_trunc": return Some(Ok(backend_value_float_v1(math_trunc(x))))
+            case "rt_math_abs": return Some(Ok(backend_value_float_v1(math_abs(x))))
+            case _: ()
+    if args.len() == 2:
+        val x = _interp_abi_f64(args[0]) ?? return Some(Err(BackendError.type_error(name + " first argument must be numeric", None)))
+        val y = _interp_abi_f64(args[1]) ?? return Some(Err(BackendError.type_error(name + " second argument must be numeric", None)))
+        match name:
+            case "rt_math_pow": return Some(Ok(backend_value_float_v1(math_pow(x, y))))
+            case "rt_math_atan2": return Some(Ok(backend_value_float_v1(math_atan2(x, y))))
+            case "rt_math_hypot": return Some(Ok(backend_value_float_v1(math_hypot(x, y))))
+            case "rt_math_min": return Some(Ok(backend_value_float_v1(math_min(x, y))))
+            case "rt_math_max": return Some(Ok(backend_value_float_v1(math_max(x, y))))
+            case _: ()
+    if args.len() == 3 and name == "rt_math_fma":
+        val x = _interp_abi_f64(args[0]) ?? return Some(Err(BackendError.type_error(name + " first argument must be numeric", None)))
+        val y = _interp_abi_f64(args[1]) ?? return Some(Err(BackendError.type_error(name + " second argument must be numeric", None)))
+        val z = _interp_abi_f64(args[2]) ?? return Some(Err(BackendError.type_error(name + " third argument must be numeric", None)))
+        return Some(Ok(backend_value_float_v1(math_fma(x, y, z))))
+    None
 
 # Interpreted text has no stable machine address, so `rt_string_data` hands the
 # interpreted `rt_io_file_open_*(ptr, len)` twins an opaque handle (base + index)
@@ -422,12 +484,141 @@ fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendErro
         rt_file_open_under_root_read_v1(values[0], values[1], values[2], values[3])
     Ok(Value.Int(handle))
 
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_env_get(name: text) -> text?
+
+fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Bind direct `extern fn rt_file_*` / `rt_env_get` declarations for the HIR interpreter."""
+    if name == "rt_file_exists":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_exists takes one argument", None)))
+        match args[0]:
+            case Value.String(path): return Some(Ok(Value.Bool(rt_file_exists(path))))
+            case _: return Some(Err(BackendError.type_error("rt_file_exists requires string path", None)))
+    if name == "rt_file_read_text":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_read_text takes one argument", None)))
+        match args[0]:
+            case Value.String(path):
+                val read_opt = rt_file_read_text(path)
+                if read_opt.is_none():
+                    return Some(Ok(backend_value_option_v1(None)))
+                return Some(Ok(backend_value_option_v1(Some(Value.String(read_opt.unwrap())))))
+            case _: return Some(Err(BackendError.type_error("rt_file_read_text requires string path", None)))
+    if name == "rt_file_write_text":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_write_text takes two arguments", None)))
+        match args[0]:
+            case Value.String(path):
+                match args[1]:
+                    case Value.String(content): return Some(Ok(Value.Bool(rt_file_write_text(path, content))))
+                    case _: return Some(Err(BackendError.type_error("rt_file_write_text requires string content", None)))
+            case _: return Some(Err(BackendError.type_error("rt_file_write_text requires string path", None)))
+    if name == "rt_env_get":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_env_get takes one argument", None)))
+        match args[0]:
+            case Value.String(key):
+                val env_opt = rt_env_get(key)
+                if env_opt.is_none():
+                    return Some(Ok(backend_value_option_v1(None)))
+                return Some(Ok(backend_value_option_v1(Some(Value.String(env_opt.unwrap())))))
+            case _: return Some(Err(BackendError.type_error("rt_env_get requires string key", None)))
+    None
+
+fn interpreter_cuda_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Mirror runtime_dynload.c unavailable CUDA sentinels when no CUDA provider is loaded."""
+    if not name.starts_with("rt_cuda_"):
+        return None
+    if name == "rt_cuda_available" or name == "rt_cuda_device_count":
+        return Some(Ok(Value.Int(0)))
+    if name == "rt_cuda_init":
+        return Some(Ok(Value.Int(3)))
+    if name == "rt_cuda_event_elapsed_ms":
+        return Some(Ok(Value.Float(-3.0)))
+    if name == "rt_cuda_get_error_string" or name == "rt_cuda_device_name":
+        return Some(Ok(Value.String("")))
+    Some(Ok(Value.Int(-3)))
+
+fn _simd_float_field(fields: Dict<text, Value>, key: text) -> f64?:
+    if not fields.has(key):
+        return None
+    match fields[key]:
+        case Value.Float(v): Some(v)
+        case Value.Int(v): Some(v as f64)
+        case _: None
+
+fn _simd_vec_op(op: text, args: [Value]) -> Result<Value, BackendError>?:
+    val need = if op == "fma": 3 else: 2
+    if args.len() != need:
+        return Some(Err(BackendError.runtime_error("simd {op} expects {need} vector arguments", None)))
+    match args[0]:
+        case Value.Struct(stype, fa):
+            match args[1]:
+                case Value.Struct(_, fb):
+                    var fc: Dict<text, Value> = {}
+                    if need == 3:
+                        match args[2]:
+                            case Value.Struct(_, cfields): fc = cfields
+                            case _: return Some(Err(BackendError.type_error("simd fma requires struct vector arguments", None)))
+                    var out: Dict<text, Value> = {}
+                    for k in fa.keys():
+                        val va = _simd_float_field(fa, k)
+                        val vb = _simd_float_field(fb, k)
+                        if va.is_none() or vb.is_none():
+                            return Some(Err(BackendError.type_error("simd {op}: non-float lane '{k}'", None)))
+                        val a = va.unwrap()
+                        val b = vb.unwrap()
+                        var res: f64 = 0.0
+                        if op == "add": res = a + b
+                        elif op == "sub": res = a - b
+                        elif op == "mul": res = a * b
+                        elif op == "div": res = a / b
+                        else:
+                            val vc = _simd_float_field(fc, k)
+                            if vc.is_none():
+                                return Some(Err(BackendError.type_error("simd fma: non-float lane '{k}'", None)))
+                            res = a * b + vc.unwrap()
+                        out[k] = backend_value_float_v1(res)
+                    Some(Ok(backend_value_struct_v1(stype, out)))
+                case _: Some(Err(BackendError.type_error("simd {op} requires struct vector arguments", None)))
+        case _: Some(Err(BackendError.type_error("simd {op} requires struct vector arguments", None)))
+
+fn interpreter_simd_vec_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Evaluate f32x4 / f32x8 / f64x4 lane-wise SIMD externs in the HIR interpreter."""
+    if not name.starts_with("rt_simd_"):
+        return None
+    val rest = name.substring(8)
+    if rest.ends_with("_f32x4") or rest.ends_with("_f32x8") or rest.ends_with("_f64x4"):
+        val op = rest.substring(0, rest.byte_len() - 6)
+        if op == "add" or op == "sub" or op == "mul" or op == "div" or op == "fma":
+            return _simd_vec_op(op, args)
+    None
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     if not external: return None
+    if val fs_env_res = interpreter_fs_env_abi(name, args):
+        return Some(fs_env_res)
+    if val simd_vec_res = interpreter_simd_vec_abi(name, args):
+        return Some(simd_vec_res)
+    if val cuda_res = interpreter_cuda_abi(name, args):
+        return Some(cuda_res)
     if name == "rt_random_i64":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_random_i64 takes no arguments", None)))
         return Some(Ok(Value.Int(random_i64_raw())))
+    if name == "rt_simd_detect_profile":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_simd_detect_profile takes no arguments", None)))
+        val profile_code = if has_avx2(): 2 elif has_sse(): 1 elif has_neon(): 4 elif has_rvv(): 7 else: 0
+        return Some(Ok(Value.Int(profile_code)))
+    if name == "rt_simd_profile_name":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_simd_profile_name takes no arguments", None)))
+        val pname = if has_avx2(): "x86_64_avx2" elif has_sse(): "x86_64_sse2" elif has_neon(): "aarch64_neon" elif has_rvv(): "riscv64_rvv" else: "scalar"
+        return Some(Ok(Value.String(pname)))
     # rt_xxh3_128_text has no interpreter binding; without this it returned nil
     # (unregistered_extern_silent_nil class). Back it with the pure-Simple oracle.
     if name == "rt_xxh3_128_text":
@@ -444,6 +635,67 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
     if name.starts_with("rt_mutex_"): return interpreter_mutex_abi(name, args)
     if name.starts_with("rt_thread_local_"): return interpreter_thread_local_abi(name, args)
     if name.starts_with("rt_atomic_bool_"): return interpreter_atomic_bool_abi(name, args)
+    if name.starts_with("rt_math_"): return interpreter_math_abi(name, args)
+    # rt_platform_name had no binding here, so the extern's empty body returned
+    # nil (unregistered_extern_silent_nil class) and host_path called .lower()
+    # on it. Every declarer types it as non-optional text; the name is one
+    # runtime symbol, so it is bound for every declaring module.
+    if name == "rt_platform_name":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_platform_name takes no arguments", None)))
+        return Some(Ok(Value.String(platform_name_raw())))
+    # The rt_secure_temp_dir slot pair had no arm, so set_parent read as nil,
+    # not 1, and file_ops.secure_temp_dir returned Err (pipeline_runner_spec
+    # under P4). Pass through to the compiled SOSIX facades: the slots are the
+    # runtime's per-thread ones, so set and make must stay on this host thread,
+    # which they do. `+ ""` hands the crossing a heap string (a literal text
+    # crosses the text ABI as (NULL, len)).
+    if name == "rt_secure_temp_dir_set_parent" or name == "rt_secure_temp_dir_set_prefix":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error(name + " takes one argument", None)))
+        match args[0]:
+            case Value.String(s):
+                if name == "rt_secure_temp_dir_set_parent":
+                    return Some(Ok(Value.Int(sosix_secure_temp_dir_set_parent(s + ""))))
+                return Some(Ok(Value.Int(sosix_secure_temp_dir_set_prefix(s + ""))))
+            case _: return Some(Err(BackendError.type_error(name + " argument must be text", None)))
+    if name == "rt_secure_temp_dir_make":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_secure_temp_dir_make takes no arguments", None)))
+        val made = sosix_secure_temp_dir_make()
+        if made.len() <= 0: return Some(Ok(Value.String("")))
+        return Some(Ok(Value.String(made)))
+    # rt_time_now_unix_micros had no arm: time_ops compared its nil with 0 and
+    # pipeline_runner_spec stopped with "invalid operands for <" under P4.
+    # The provider's negative failure sentinel passes through unchanged.
+    if name == "rt_time_now_unix_micros":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_time_now_unix_micros takes no arguments", None)))
+        return Some(Ok(Value.Int(time_sample_unix_micros_or_failure())))
+    # rt_process_run_timeout had no arm, so the extern read as nil and every
+    # caller's r[0] failed with "indexing requires an array"
+    # (oci_restart_recover_live_spec under P4). Same tuple as the C runtime.
+    if name == "rt_process_run_timeout":
+        if args.len() != 3:
+            return Some(Err(BackendError.runtime_error("rt_process_run_timeout takes (cmd, args, timeout_ms)", None)))
+        var prt_cmd = ""
+        match args[0]:
+            case Value.String(v): prt_cmd = v
+            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout cmd must be text", None)))
+        var prt_argv: [text] = []
+        match args[1]:
+            case Value.Array(items):
+                for item in items:
+                    match item:
+                        case Value.String(v): prt_argv.push(v)
+                        case _: return Some(Err(BackendError.type_error("rt_process_run_timeout args must be [text]", None)))
+            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout args must be [text]", None)))
+        var prt_timeout: i64 = 0
+        match args[2]:
+            case Value.Int(v): prt_timeout = v
+            case _: return Some(Err(BackendError.type_error("rt_process_run_timeout timeout_ms must be integer", None)))
+        val (prt_out, prt_err, prt_code) = _process_run_timeout_raw(prt_cmd, prt_argv, prt_timeout)
+        return Some(Ok(Value.Tuple([Value.String(prt_out), Value.String(prt_err), Value.Int(prt_code.to_i64())])))
     if name == "rt_package_host_evidence" and module_name == "lib.nogc_sync_mut.sffi.platform" and args.len() == 0:
         return Some(Ok(Value.String(package_host_evidence_raw())))
     if name == "rt_bytes_to_text" and (module_name == "lib.common.base_encoding.utilities" or module_name == "lib.common.text_bytes"):
@@ -466,9 +718,12 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
         return interpreter_io_abi(name, args)
     if name == "rt_string_data" or name == "rt_string_len":
         if module_name == "lib.nogc_sync_mut.sffi.fs": return interpreter_io_abi(name, args)
-    if name == "rt_get_args" and (module_name == "lib.nogc_sync_mut.sffi.system" or module_name == "lib.nogc_sync_mut.sffi.host" or module_name == "lib.nogc_sync_mut.src.config"):
+    # sys_get_args (cli_args, io_runtime) had no arm: cli_get_args returned nil
+    # and the test-db side lane stopped at its args loop under P4. It is the
+    # same argument vector as rt_get_args, for every declaring module.
+    if name == "sys_get_args" or (name == "rt_get_args" and (module_name == "lib.nogc_sync_mut.sffi.system" or module_name == "lib.nogc_sync_mut.sffi.host" or module_name == "lib.nogc_sync_mut.src.config")):
         if args.len() != 0:
-            return Some(Err(BackendError.runtime_error("rt_get_args takes no arguments", None)))
+            return Some(Err(BackendError.runtime_error(name + " takes no arguments", None)))
         var values: [Value] = []
         for arg in program_args: values.push(Value.String(arg))
         return Some(Ok(Value.Array(values)))

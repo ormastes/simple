@@ -61,7 +61,7 @@ use std.gc_async_mut.gpu.browser_engine.script.agent_script.{
     agent_script_is_type, execute_agent_script
 }
 use std.gc_async_mut.gpu.browser_engine.script.event_loop.{
-    EventLoop, event_loop_clock_micros
+    ScriptEventLoop, event_loop_clock_micros
 }
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
 use std.gc_async_mut.gpu.browser_engine.script.form_api.{
@@ -114,6 +114,8 @@ use std.common.string_core.{text_to_bytes}
 val BROWSER_STORAGE_MAX_ORIGINS: i32 = 64
 val BROWSER_STORAGE_MAX_RETAINED_BYTES: i64 = 16777216
 val BROWSER_INLINE_STYLE_MAX_DEPTH: i32 = 256
+# Timer deadlines one advance_time call steps through (see advance_time).
+val BROWSER_PUMP_MAX_STEPS: i64 = 256
 
 fn _queue_inline_style_background_images(
     node: BeDomNode, load: BrowserLoadState, document_url: text, depth: i32,
@@ -1422,6 +1424,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, form_route)
         if path.len() == 0:
             return Ok(false)
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(
             path, form_reset(path[path.len() - 1])
         )
@@ -1655,7 +1658,7 @@ impl BrowserSession:
             self._append_warning("agent script error: {err}")
         if receipt.mutations > 0:
             val prior_logs = self.simple_script_executor.dom_vm.logs
-            val force_structural = script.contains("drag") or script.contains("set_html") or script.contains("append_html")
+            val force_structural = receipt.structural_mutations > 0
             var used_structural = force_structural
             if force_structural:
                 self._publish_runtime_body_candidate(res.dom, true)?
@@ -1675,13 +1678,52 @@ impl BrowserSession:
         Ok(sdn)
 
     me advance_time(current_time_ms: i64) -> i64:
-        """Advance browser time, then run admitted page timers that are due."""
+        """Advance browser time, then run admitted page timers that are due.
+
+        Time moves through each JS / Simple-script timer deadline before
+        `current_time_ms` with one `pump_script_turn` per deadline, so an
+        interval fires once per period across a jump, as it would if time had
+        advanced in small steps. Animation frames add no steps: one that is
+        due runs at the next step. At most BROWSER_PUMP_MAX_STEPS deadlines
+        per call; whatever is still due runs in the final turn at
+        `current_time_ms`.
+        """
         if current_time_ms < 0:
             return 0
+        if not self.csp_sandbox_policy.allow_scripts:
+            if current_time_ms > self.monotonic_time_ms:
+                self.monotonic_time_ms = current_time_ms
+            return 0
+        var ran: i64 = 0
+        var steps = 0
+        while steps < BROWSER_PUMP_MAX_STEPS:
+            val due = self._next_timer_step_ms()
+            if due < 0 or due >= current_time_ms:
+                break
+            if due > self.monotonic_time_ms:
+                self.monotonic_time_ms = due
+            val step_ran = self.pump_script_turn(self.monotonic_time_ms)
+            if step_ran <= 0:
+                break
+            ran = ran + step_ran
+            steps = steps + 1
         if current_time_ms > self.monotonic_time_ms:
             self.monotonic_time_ms = current_time_ms
-        if not self.csp_sandbox_policy.allow_scripts:
-            return 0
+        ran + self.pump_script_turn(self.monotonic_time_ms)
+
+    me pump_script_turn(now_ms: i64) -> i64:
+        """Run one script turn at `now_ms` (async plan step 6, design S3).
+
+        Order: JS microtasks, the due JS timers (`drain_due_timers` runs
+        queued microtasks first and after each callback; JS animation-frame
+        callbacks are JS timers), then due Simple-script timers and Simple
+        animation frames (`SimpleScriptExecutor.tick`). The JS part publishes
+        as one transaction; a failed publish rolls it back and ends the turn
+        with 0. Returns the number of callbacks and jobs that ran; the next
+        deadline is `next_script_timer_due_ms()`. Milliseconds, not micros:
+        the JS clock spans the whole i64 ms range and a micros round-trip
+        saturates near its top (drain-cap specs run there).
+        """
         var ran: i64 = 0
         if val Some(state) = self.runtime_state:
             # A due timer's effects are tentative until its runtime/DOM mirrors
@@ -1710,7 +1752,7 @@ impl BrowserSession:
             val previous_current_title = self.current_title
             val previous_body_html = self.current_body_html
             var runtime = state.runtime
-            val js_ran = runtime.drain_due_timers(self.monotonic_time_ms)
+            val js_ran = runtime.drain_due_timers(now_ms)
             state.runtime = runtime
             self.runtime_state = Some(state)
             if js_ran > 0:
@@ -1737,7 +1779,7 @@ impl BrowserSession:
                     return 0
             ran = ran + js_ran
         val simple_callbacks = self.simple_script_executor.tick(
-            event_loop_clock_micros(self.monotonic_time_ms)
+            event_loop_clock_micros(now_ms)
         )
         val simple_generation = self.dom_generation
         for callback_source in simple_callbacks:
@@ -1746,6 +1788,17 @@ impl BrowserSession:
             self._execute_simple_script(callback_source, nil)
             ran = ran + 1
         ran
+
+    # Earliest JS or Simple-script timer deadline in ms, animation frames
+    # excluded; -1 when none is queued.
+    fn _next_timer_step_ms() -> i64:
+        var earliest = self.simple_script_executor.next_timer_due_ms()
+        if val Some(state) = self.runtime_state:
+            for task in state.runtime.interpreter.pending_timer_tasks:
+                val due = task.due_at_ms()
+                if not task.is_animation_frame and due >= 0 and (earliest < 0 or due < earliest):
+                    earliest = due
+        earliest
 
     fn next_script_timer_due_ms() -> i64:
         val simple_due = self.simple_script_executor.next_due_ms()
@@ -1901,6 +1954,7 @@ impl BrowserSession:
     ):
         if source.render_node_id < 0:
             return
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _set_node_image_render_key(
             self.current_dom, source.render_node_id,
             source.render_node_kind, source.resolved_url,
@@ -2135,6 +2189,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, route)
         if path.len() == 0:
             return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, next_target)
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
@@ -2188,6 +2243,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, route)
         if path.len() == 0:
             return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, target)
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "scroll", false, false)?
@@ -2646,7 +2702,11 @@ impl BrowserSession:
             for pnode in dispatch_path:
                 path_ids.push(pnode.node_id)
             var vm = self.simple_script_executor.dom_vm
-            vm.install_document(self.current_dom, false)
+            # Document-wide setup only when current_dom changed since the VM
+            # last saw it (design §2.1 "SS event setup").
+            if self.ss_vm_dom_revision != self.dom_revision:
+                vm.install_document(self.current_dom, false)
+                self.ss_vm_dom_revision = self.dom_revision
             vm.data_transfer_keys = self.drag_data_transfer_keys
             vm.data_transfer_vals = self.drag_data_transfer_vals
             vm.current_delta_x = if self.pending_wheel_delta_x != 0.0: self.pending_wheel_delta_x else: self.wheel_delta_x
@@ -2683,7 +2743,9 @@ impl BrowserSession:
                 vm.dom_dirty = false
                 vm.structural_dirty = false
                 self.simple_script_executor.dom_vm = vm
-                val _ = self._publish_runtime_body_candidate(next_vm_dom, vm_structural)
+                if self._publish_runtime_body_candidate(next_vm_dom, vm_structural).is_err():
+                    # The VM holds an unpublished DOM: force a re-install next turn.
+                    self.ss_vm_dom_revision = -1
             else:
                 self.simple_script_executor.dom_vm = vm
             self._sync_simple_script_scroll_tops()
@@ -3149,6 +3211,7 @@ impl BrowserSession:
         val path = be_dom_path_for_route(self.current_dom, index, route)
         if path.len() == 0:
             return Err("stale_target")
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = _browser_session_replace_dom_path(path, update.node)
         self._sync_runtime_body_from_dom()
         val _ = self.dispatch_dom_event_route(route, "input", true, false)?
@@ -3278,9 +3341,11 @@ impl BrowserSession:
             "set-attr:value=" + next_value
         else:
             "set-text:" + next_value
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = script_host_apply_action_to_route(
             self.current_dom, index, route, value_action, false, false
         )
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = script_host_apply_action_to_route(
             self.current_dom, index, route,
             "set-attr:data-input-dirty=true", false, false
@@ -3314,11 +3379,13 @@ impl BrowserSession:
             index = match self._live_dom_index_for_route(route):
                 Ok(value): value
                 Err(_): return Ok(change_dispatch)
+            self.dom_revision = self.dom_revision + 1
             self.current_dom = script_host_apply_action_to_route(
                 self.current_dom, index, route,
                 "remove-attr:data-input-dirty", false, false
             )
         index = self._live_dom_index_for_route(route)?
+        self.dom_revision = self.dom_revision + 1
         self.current_dom = script_host_apply_action_to_route(
             self.current_dom, index, route,
             "remove-attr:data-focused", false, false
@@ -3357,10 +3424,12 @@ impl BrowserSession:
     me discard_dom_focus_for_navigation():
         if val Some(route) = self.focused_dom_route():
             if val Ok(index) = self._live_dom_index_for_route(route):
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = script_host_apply_action_to_route(
                     self.current_dom, index, route,
                     "remove-attr:data-focused", false, false
                 )
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = script_host_apply_action_to_route(
                     self.current_dom, index, route,
                     "remove-attr:data-input-dirty", false, false
@@ -3526,14 +3595,16 @@ impl BrowserSession:
         ))
         match dom_identity_index_build(closed_dom, closed_generation):
             Ok(index):
+                self.dom_revision = self.dom_revision + 1
                 self.current_dom = closed_dom
                 self.dom_generation = closed_generation
                 self.dom_identity_index = Some(index)
             Err(_):
                 self._append_warning("DOM identity publication failed")
         self.simple_script_executor = SimpleScriptExecutor.new(
-            EventLoop.new(), ConsoleBuffer.new()
+            ScriptEventLoop.new(), ConsoleBuffer.new()
         )
+        self.ss_vm_dom_revision = -1
         self.pending_space_activation_route = nil
         self.text_selection_route = nil
         self.text_selection_anchor_byte = 0

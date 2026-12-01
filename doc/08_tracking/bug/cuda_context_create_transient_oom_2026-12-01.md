@@ -1,0 +1,155 @@
+# CUDA context creation fails transiently on GB10 (CUDA_ERROR_OUT_OF_MEMORY)
+
+- **Date:** 2026-12-01
+- **Status:** mitigated in-repo (bounded retry + CUresult reporting); cause is outside the repo
+- **Host:** NVIDIA GB10 (aarch64, unified memory), compute mode `Default`, GPU shared by many sessions
+- **Symptom:** `probe_cuda` reports `CUDA context creation failed before 2D render kernel load`;
+  GUI/web lanes print `not exercised (probe not initialized)`; cuda_vulkan reports
+  `shared CUDA session failed`. Same on old and new seeds.
+
+## The CUresult (logged, not guessed)
+
+`rt_cuda_ctx_create` (`cuCtxCreate_v2`) returns `-2` = `CUDA_ERROR_OUT_OF_MEMORY`.
+`cuInit`, `cuDeviceGet` and device count always succeed. The kernel driver logs,
+for every failure:
+
+```
+NVRM: ... Out of memory [NV_ERR_NO_MEMORY] returned from kgrctxAllocMainCtxBuffer(...) @ kernel_graphics_context.c:1387
+NVRM: ... Out of memory [NV_ERR_NO_MEMORY] returned from _memdescAllocInternal(pMemDesc) @ mem_desc.c:1359
+```
+
+339 such events in 30 minutes on this host. That window includes this
+investigation's own tight-loop probes, so the count does not measure how often
+other sessions hit it.
+
+## Root cause: outside the repo
+
+The NVIDIA kernel driver cannot allocate a graphics-context buffer from host memory.
+
+- A plain C program (`cuInit`, `cuCtxCreate_v2`, `cuCtxDestroy`; no Simple
+  code) fails the same way: 22 of 40 fresh processes at 4-way concurrency when
+  `/proc/buddyinfo` showed 0 free order-9 (2 MiB) blocks in zone Normal; 1 of 40
+  when order-9 blocks were present.
+- `cuDevicePrimaryCtxRetain` is no better: in alternated rounds it failed 22 and 11 of 40, against 1 and 9 of 40 for
+  `cuCtxCreate`. Switching to the primary context would not fix it.
+- `/proc/vmstat` showed `compact_fail 17389872` against `compact_success 793335`,
+  so direct compaction fails about 95% of the time on this host. The failure
+  clears when kcompactd or another process frees contiguous memory.
+- It is transient in most cases. With 50/100/200/400/800 ms backoff, 8 of 120
+  fresh C processes needed a retry, and all 8 recovered in 2 to 5 attempts within
+  3.0 s. That is only 8 samples, and the patched Simple probe ran out of a 6 s
+  budget 3 times in a worse window (order-9 at 0). A single
+  failed `cuCtxCreate` costs 0.1 to 1.6 s.
+- The in-process singleton is not at fault. `cuda_shared_session()` returns the
+  same context on repeated calls in both the interpreter and
+  `SIMPLE_JIT_SPEC_ENTRY=1`, so one process makes one create.
+- Holding contexts causes the same failure. One process holding contexts runs
+  out at 58 to 93 CUDA contexts: more when order-9 blocks are free, fewer when
+  they are not. While it holds 93, order-9 is 0 and a fresh `cuCtxCreate` in
+  another process fails 2 of 3 times. With 50 held in one process, a second
+  process got only 26. This is the shared fragmentation cause, not a
+  per-process cap. Note that each live context, including GPU work held by other
+  sessions, consumes the same pool.
+
+`vkCreateDevice` returning `VK_ERROR_INITIALIZATION_FAILED` under the same load
+(see `vulkan_runtime_init_nvidia_create_device_contention_2026-11-13.md`) was
+not tied to these NVRM events by timestamp. Whether it shares this cause, or that
+document's "driver-side limit on concurrent clients", has not been tested. (One
+process stops at 63 `VkDevice`s with `-3`, but a process in that state does not
+make `vkCreateDevice` fail in other processes.)
+
+## Fix (src/lib only, no seed change)
+
+1. **Bounded retry for callers that name CUDA**, `CudaSession.init_with_retry`
+   (`cuda_session.spl`). `cuCtxCreate` is retried only on
+   `CUDA_ERROR_OUT_OF_MEMORY`, after 50, 100, 200, 400 ms, then 800 ms per attempt.
+   - **Who retries.** Any caller that names cuda or cuda_vulkan (owner order
+     "CUDA context creation fail should be fixed"; coordinator decision):
+     - `probe_cuda`
+     - `Engine2D.probe_backend("cuda")`
+     - `Engine2D.probe_backend_viable("cuda" | "cuda_vulkan")`, which is the
+       gate the GUI, web and IDE specs and lanes use before creating
+     - `create_with_backend`, through `CudaBackend.init` and `CudaVulkanBackend.init`
+   - **Who makes ONE attempt.** Only auto/unrequested selection, which iterates
+     candidates through `Engine2D.probe_backend_candidate` and
+     `probe_backend_viable_candidate`: `detect_best_backend`,
+     `detect_best_backend_viable`, `list_backends`, the auto lane and
+     `create_with_priority` (which gates each entry on one `cuda_shared_session()`
+     / `vulkan_shared_session()` attempt before the named create). They report
+     the CUresult, so startup never waits on an OOM-stuck host.
+   - `CudaSession.init` and `cuda_shared_session` are the one-attempt primitives.
+   - `BackendProber.probe_cuda`, used by `ComputeDispatch` and
+     `probe_all_summary`, never creates a context at all.
+   - The policy is `cuda_ctx_create_retry_delay_ms`. Every other status fails at once.
+   - Total sleep is capped at `CUDA_CTX_CREATE_RETRY_BUDGET_MS` = 10 s for the
+     whole process. Every retrying init reserves its next delay from one
+     `AtomicI64` with a lockless compare-exchange, so concurrent inits cannot
+     each wait the full budget, and a host that never recovers pays it once.
+   - **Per-call cap (2026-12-01):** one retrying init also stops at
+     `CUDA_CTX_CREATE_MAX_ATTEMPTS` = 8 attempts, or when its elapsed time since the
+     first attempt (attempt time included) plus the next backoff would pass
+     `CUDA_CTX_CREATE_RETRY_CEILING_MS` = 10 s, whichever comes first. The check
+     runs before each retry, so a call can still end up to one attempt's duration
+     past 10 s (the scripted 3 s-per-attempt case ends at 12350 ms); the same limits as the
+     `vkCreateDevice` retry, so a named `cuda_vulkan` call is bounded in both
+     phases. `cuda_ctx_create_attempts` reads wall time through a `now_ms` closure.
+   - The success path makes one call and never sleeps.
+2. **CUresult surfaced.** `CudaSession.init_failure_text()` gives the CUresult
+   name, attempt count and backoff. `cuda_shared_session_error()` passes it
+   through to `probe_cuda`, `CudaBackend.init` and `CudaVulkanBackend.init`.
+   Example: `CUDA context creation failed: CUDA_ERROR_OUT_OF_MEMORY (2) after 8
+   cuCtxCreate attempt(s), 3150 ms backoff`.
+3. **`CudaFfi.ctx_create` now returns the negative CUresult** instead of 0, so
+   the injected-FFI path can be classified and retried too.
+4. **Context leak fixed.** When the 2D PTX module failed to load,
+   `cuda_shared_session()` returned a live, uncached context, and the next call
+   created another. It now releases that context and reports the module failure
+   (`_cuda_2d_kernel_gap`).
+
+Spec: `test/01_unit/lib/gpu/engine2d/cuda_session_contract_spec.spl`.
+- Red: 11 passed, 3 failed; later the probe/explicit cases failed against the
+  previous head (`cuda_ctx_create_attempts` did not exist).
+- Green: 16/16 in the interpreter and under JIT. The cases drive the real
+  `cuda_ctx_create_attempts` with injected create and sleep closures. Covered:
+  the probe path makes one attempt and never sleeps on `-2`; the explicit path
+  recovers `-2,-2,handle` after sleeping 50 and 100 ms; one shared atomic budget
+  caps a persistent `-2` across inits (16 attempts and 9550 ms, then 350, then
+  50, never above 10 s); non-OOM statuses are never retried; CUresult names.
+- Per-call cap: each call in the shared-budget case now stops at 8 attempts
+  (3150 ms), and a scripted 3 s create stops at the 10 s wall ceiling after 4
+  attempts. The real-device explicit example asserts bounds (3..8 attempts or a
+  named CUresult), not an exact count: a real OOM window on this host added
+  attempts (5 to 9) and made the old `attempts=3` assertion flaky on every tree.
+
+## Evidence (A/B, fresh processes)
+
+Seed `bin/local/simple`, sha256 `db800f2d82523104`, features vulkan and cuda.
+
+**This table was measured at the first PR head, where `probe_cuda` already retried.**
+Callers that name CUDA still retry; only candidate-iterating auto selection
+makes one attempt.
+
+Method: each run is one fresh process running a probe script that calls
+`probe_cuda()` and then `probe_cuda_vulkan_2d()`. Base is the unpatched tree at
+`f47ed73a8d1`. Base and patch alternate per process, with the same script on
+both sides. Other sessions were using the GPU throughout. Order-9 free blocks
+ranged from 0 to about 3000 during the runs.
+
+| condition | base: cuda ok | patch: cuda ok | base: cuda_vulkan ok | patch: cuda_vulkan ok |
+|---|---|---|---|---|
+| serial, interpreter | 20/20 | 20/20 | 20/20 | 20/20 |
+| 4 concurrent loops, interpreter | 16/20 | **20/20** | 20/20 | 20/20 |
+| serial, `SIMPLE_JIT_SPEC_ENTRY=1` | 7/10 | **10/10** | 10/10 | 10/10 |
+| total | 43/50 | **50/50** | 50/50 | 50/50 |
+
+In an earlier patched-only round taken while order-9 sat at 0, recoveries
+needed 2 to 11 attempts. Three processes exhausted that run's then-6 s budget
+(since raised to 10 s), and 12 of 20 `vkCreateDevice` calls failed; see Residual.
+
+## Residual
+
+- If no contiguous memory comes free within 10 s of process-wide backoff, the
+  probe still fails, now with the full CUresult text. Nothing in user space can
+  compact host memory without root (`/proc/sys/vm/compact_memory`).
+- `vkCreateDevice` -3 has the same cause and the same policy since #13370:
+  `cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md`.

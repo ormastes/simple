@@ -5,42 +5,24 @@ use std.js.types.pair.{Pair}
 use std.js.types.js_types.JsValue
 use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
-use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, js_timer_deadline_ms}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter, NATIVE_CO_RESUME, NATIVE_CO_THROW}
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
 use std.nogc_sync_mut.http.types.{status_text}
 use std.js.engine.runtime.{NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_BLOB_TEXT, NATIVE_FETCH, NATIVE_JSON_PARSE, NATIVE_PROMISE_AGG_FULFILL, NATIVE_PROMISE_AGG_REJECT, NATIVE_PROMISE_CATCH, NATIVE_PROMISE_FINALLY, NATIVE_PROMISE_REJECT, NATIVE_PROMISE_RESOLVE, NATIVE_PROMISE_THEN, NATIVE_RESPONSE_ARRAY_BUFFER, NATIVE_RESPONSE_BLOB, NATIVE_RESPONSE_JSON, NATIVE_RESPONSE_TEXT, NATIVE_SET_TIMEOUT, NATIVE_SET_INTERVAL, NATIVE_CLEAR_TIMEOUT, NATIVE_CLEAR_INTERVAL, NATIVE_STORAGE_GET_ITEM, NATIVE_STORAGE_SET_ITEM, NATIVE_STORAGE_REMOVE_ITEM, NATIVE_STORAGE_CLEAR, NATIVE_STORAGE_KEY}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.async_job_types.{JS_ASYNC_JOB_MARKER}
+use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter}
 
 val MAX_PROMISE_CALLBACKS_PER_DRAIN: i64 = 1000
 val MAX_PENDING_PROMISE_HANDLERS: i64 = 4096
 
 fn _async_js_err_msg(err: JsError) -> text:
     err.message
-
-# Promise id carried by a `__simple_promise_settle:<id>` native name, or -1.
-fn _promise_id_from_settler_name(name: text) -> i64:
-    val prefix = "__simple_promise_settle:"
-    if name.len() <= prefix.len() or name.slice(0, prefix.len()) != prefix:
-        return -1
-    val digits = "0123456789"
-    var n = 0
-    var i = prefix.len()
-    while i < name.len():
-        val ch = name.slice(i, i + 1)
-        var d = -1
-        var k = 0
-        while k < 10:
-            if digits.slice(k, k + 1) == ch:
-                d = k
-            k = k + 1
-        if d < 0:
-            return -1
-        n = n * 10 + d
-        i = i + 1
-    n
 
 impl JsInterpreter:
     me take_pending_async_request() -> i64?:
@@ -66,9 +48,15 @@ impl JsInterpreter:
             drain_count = drain_count + 1
             val task = self.pending_promise_tasks[self.pending_promise_task_head]
             self.pending_promise_task_head = self.pending_promise_task_head + 1
-            self._run_promise_task(task.promise_id, task.handler_id)
+            if task.promise_id == JS_ASYNC_JOB_MARKER:
+                self._run_async_job(task.handler_id)
+            else:
+                self._run_promise_task(task.promise_id, task.handler_id)
+        # Checkpoint complete: no queued task names an async job any more.
         self.pending_promise_tasks = []
         self.pending_promise_task_head = 0
+        self.async_jobs = []
+        self._report_unhandled_rejections()
         drain_count
 
     me _compact_pending_promise_tasks():
@@ -83,18 +71,23 @@ impl JsInterpreter:
         self.pending_promise_task_head = 0
 
     me drain_pending_microtasks() -> bool:
-        self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
-        self.execution_limit_hit = false
+        self._begin_task_budget()
         self._drain_pending_microtasks_up_to(
             MAX_PROMISE_CALLBACKS_PER_DRAIN
         ) > 0
 
     me drain_due_timers(current_time_ms: i64) -> i64:
-        self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
-        self.execution_limit_hit = false
+        self._begin_task_budget()
         if current_time_ms > self.timer_current_time_ms:
             self.timer_current_time_ms = current_time_ms
+        # HTML event loop: a timer task never starts while microtasks from the
+        # previous task are still queued. Over budget, yield to the caller.
+        # Drained jobs count as ran: callers publish/keep state only on > 0.
         var ran_count = 0
+        if self.pending_promise_task_head < self.pending_promise_tasks.len():
+            ran_count = self._drain_pending_microtasks_up_to(MAX_PROMISE_CALLBACKS_PER_DRAIN)
+            if self.pending_promise_task_head < self.pending_promise_tasks.len():
+                return ran_count
         var drained_count = 0
         var microtask_budget = MAX_PROMISE_CALLBACKS_PER_DRAIN
         var keep_scanning = true
@@ -152,6 +145,7 @@ impl JsInterpreter:
                         ]
                     val saved_timer_stack_len = self.call_stack.len()
                     val saved_timer_nesting = self.js_nesting
+                    self._begin_task_budget()
                     # A timer callback is a new task: an uncaught throw left by
                     # the previous one must not make this one skip its callbacks.
                     self.control_return = false
@@ -267,50 +261,24 @@ impl JsInterpreter:
             idx = idx + 1
         Err("unknown async fetch request: {request_id}")
 
-    # `new Promise(executor)`: run the executor synchronously with resolve /
-    # reject functions bound to a fresh pending promise. (The subset parser
-    # has no `throw`, so executor/handler throws are not observable here.)
+    # `new Promise(executor)`: run the executor synchronously with a fresh
+    # resolving-function pair (jobs/promise_jobs.spl). A throw from the
+    # executor rejects the promise unless the pair already resolved it.
     me _construct_promise(arg_vals: [JsValue], env: i64) -> JsBrowserResult<JsValue>:
         val promise_id = self._create_pending_promise_object()
         if arg_vals.len() > 0:
             val executor_id = _get_fn_id(arg_vals[0])
             if executor_id >= 0:
-                val settlers = [
-                    JsValue.Function(id: self._promise_settler_fn(promise_id, NATIVE_PROMISE_EXECUTOR_RESOLVE)),
-                    JsValue.Function(id: self._promise_settler_fn(promise_id, NATIVE_PROMISE_EXECUTOR_REJECT))
-                ]
+                val settlers = self._promise_settler_pair(promise_id)
+                val gen = self._promise_resolve_gen(promise_id)
                 val _ = self._invoke_function(executor_id, settlers, env)?
+                if self.control_thrown:
+                    val reason = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = JsValue.Undefined
+                    if gen == self._promise_resolve_gen(promise_id):
+                        self._settle_promise(promise_id, reason, true)
         Ok(JsValue.Object(id: promise_id))
-
-    # A native resolve/reject function whose target promise id rides in its name.
-    me _promise_settler_fn(promise_id: i64, native_id: i64) -> i64:
-        self._register_native("__simple_promise_settle:{promise_id}", native_id)
-
-    me _native_promise_executor_settle(fn_id: i64, native_id: i64, arg_vals: [JsValue]) -> JsValue:
-        if fn_id < 0 or fn_id >= self.functions.len():
-            return JsValue.Undefined
-        val promise_id = _promise_id_from_settler_name(self.functions[fn_id].name)
-        if promise_id < 0 or _simple_fetch_state(promise_id, self.object_store) != "pending":
-            return JsValue.Undefined
-        val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
-        if native_id == NATIVE_PROMISE_EXECUTOR_REJECT:
-            self._settle_promise(promise_id, value, true)
-            return JsValue.Undefined
-        # resolve(thenable): adopt the inner promise's state.
-        val inner_id = _get_obj_id(value)
-        if inner_id >= 0 and to_boolean(self.get_object_property(inner_id, "__simple_promise_host")):
-            val inner_state = _simple_fetch_state(inner_id, self.object_store)
-            if inner_state == "pending":
-                val settlers = [
-                    JsValue.Function(id: self._promise_settler_fn(promise_id, NATIVE_PROMISE_EXECUTOR_RESOLVE)),
-                    JsValue.Function(id: self._promise_settler_fn(promise_id, NATIVE_PROMISE_EXECUTOR_REJECT))
-                ]
-                val _ = self._native_promise_then(value, settlers)
-                return JsValue.Undefined
-            self._settle_promise(promise_id, _simple_fetch_value(inner_id, self.object_store), inner_state == "rejected")
-            return JsValue.Undefined
-        self._settle_promise(promise_id, value, false)
-        JsValue.Undefined
 
     # Native id registered for `fn_id`, or 0 when it is a script function.
     me _native_id_of_fn(fn_id: i64) -> i64:
@@ -374,6 +342,7 @@ impl JsInterpreter:
     me _append_handler(promise_id: i64, handler_id: i64):
         if handler_id < 0:
             return
+        self._mark_rejection_handled(promise_id)
         var on_fulfilled = -1
         var on_rejected = -1
         var next_promise_id = -1
@@ -388,10 +357,8 @@ impl JsInterpreter:
                 kind = handler.kind
                 hi = self.promise_handlers.len()
             hi = hi + 1
-        self.set_object_property(promise_id, "__simple_handler_on_fulfilled:{handler_id}", JsValue.Number(v: on_fulfilled.to_f64()))
-        self.set_object_property(promise_id, "__simple_handler_on_rejected:{handler_id}", JsValue.Number(v: on_rejected.to_f64()))
-        self.set_object_property(promise_id, "__simple_handler_next:{handler_id}", JsValue.Number(v: next_promise_id.to_f64()))
-        self.set_object_property(promise_id, "__simple_handler_kind:{handler_id}", JsValue.String(v: kind))
+        # The registration is the only record: per-handler object props cost
+        # a full slot reindex on removal (O(all props) per reaction).
         self.promise_handler_registrations.push(PromiseHandlerRegistration.create(promise_id, handler_id, on_fulfilled, on_rejected, next_promise_id, kind))
 
     me _promise_id_for_request_id(request_id: text) -> i64:
@@ -426,18 +393,6 @@ impl JsInterpreter:
             ):
                 registrations.push(registration)
         self.promise_handler_registrations = registrations
-        self.object_store.remove_property(
-            promise_id, "__simple_handler_on_fulfilled:{handler_id}"
-        )
-        self.object_store.remove_property(
-            promise_id, "__simple_handler_on_rejected:{handler_id}"
-        )
-        self.object_store.remove_property(
-            promise_id, "__simple_handler_next:{handler_id}"
-        )
-        self.object_store.remove_property(
-            promise_id, "__simple_handler_kind:{handler_id}"
-        )
 
     me _invoke_promise_callback(fn_id: i64, arg_vals: [JsValue]) -> JsBrowserResult<JsValue>:
         if fn_id < 0 or fn_id >= self.functions.len():
@@ -447,6 +402,8 @@ impl JsInterpreter:
             return Ok(self._native_promise_executor_settle(fn_id, native_id, arg_vals))
         if native_id == NATIVE_PROMISE_AGG_FULFILL or native_id == NATIVE_PROMISE_AGG_REJECT:
             return Ok(self._native_promise_agg_step(fn_id, native_id, arg_vals))
+        if native_id == NATIVE_CO_RESUME or native_id == NATIVE_CO_THROW:
+            return Ok(self._co_resume_native(fn_id, native_id, arg_vals))
         if native_id != 0:
             return Ok(self._dispatch_native_with_receiver(native_id, JsValue.Undefined, arg_vals, self.global_env))
         val js_fn = self.functions[fn_id]
@@ -463,6 +420,9 @@ impl JsInterpreter:
             self.env_stack.define_var(fn_env, js_fn.params[pi], pv)
             pi = pi + 1
         self.env_stack.define_var(fn_env, "this", JsValue.Undefined)
+        val co_kind = js_coroutine_kind(js_fn.body)
+        if co_kind != JS_CO_NONE:
+            return Ok(self._co_start(co_kind, fn_id, fn_env, JsValue.Undefined))
         val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: JsValue.Undefined)
         self.call_stack.push(frame)
         val saved = self.control_return
@@ -486,48 +446,29 @@ impl JsInterpreter:
         self.control_return = saved
         Ok(result)
 
+    # Settle the promise derived by `then` from its reaction's outcome. A
+    # rejection never adopts; a fulfilment value goes through the Promise
+    # Resolve Function, so a returned promise/thenable costs the spec's two
+    # extra ticks (jobs/promise_jobs.spl _resolve_promise_value).
     me _resolve_promise_from_callback_result(next_promise_id: i64, value: JsValue, rejected: bool) -> bool:
-        var next_value = value
-        var propagate_rejection = rejected
-        match next_value:
-            JsValue.Object(inner_promise_id):
-                if val JsValue.Boolean(true) = self.get_object_property(inner_promise_id, "__simple_promise_host"):
-                    val inner_state = _simple_fetch_state(inner_promise_id, self.object_store)
-                    if inner_state == "pending":
-                        val adopt_handler_id = self._create_promise_handler(-1, -1, next_promise_id, "then")
-                        self._append_handler(inner_promise_id, adopt_handler_id)
-                        return false
-                    propagate_rejection = inner_state == "rejected"
-                    next_value = _simple_fetch_value(inner_promise_id, self.object_store)
-                    match next_value:
-                        JsValue.Object(nested_promise_id):
-                            if val JsValue.Boolean(true) = self.get_object_property(nested_promise_id, "__simple_promise_host"):
-                                val nested_state = _simple_fetch_state(nested_promise_id, self.object_store)
-                                if nested_state != "pending":
-                                    next_value = _simple_fetch_value(nested_promise_id, self.object_store)
-                                    propagate_rejection = nested_state == "rejected"
-                        _:
-                            pass_dn
-                else:
-                    val then_id = _get_fn_id(self.get_object_property(inner_promise_id, "then"))
-                    if then_id >= 0:
-                        match self.get_object_property(inner_promise_id, "status"):
-                            JsValue.String(status):
-                                if status == "compiled":
-                                    val module_value = self.get_object_property(inner_promise_id, "module")
-                                    next_value = module_value
-                                    propagate_rejection = false
-                                elif status == "instantiated":
-                                    next_value = JsValue.Object(id: inner_promise_id)
-                                    propagate_rejection = false
-                                elif status == "invalid":
-                                    next_value = JsValue.Object(id: inner_promise_id)
-                                    propagate_rejection = true
-                            _:
-                                pass_dn
-            _:
-                pass_dn
-        self._settle_promise(next_promise_id, next_value, propagate_rejection)
+        if rejected:
+            self._settle_promise(next_promise_id, value, true)
+            return true
+        val obj_id = _get_obj_id(value)
+        if obj_id >= 0 and not to_boolean(self.get_object_property(obj_id, "__simple_promise_host")):
+            # WebAssembly host results expose `then` plus a `status`; they
+            # settle from that status instead of being called as thenables.
+            match self.get_object_property(obj_id, "status"):
+                JsValue.String(status):
+                    if _get_fn_id(self.get_object_property(obj_id, "then")) >= 0:
+                        if status == "compiled":
+                            self._settle_promise(next_promise_id, self.get_object_property(obj_id, "module"), false)
+                        else:
+                            self._settle_promise(next_promise_id, value, status == "invalid")
+                        return true
+                _:
+                    pass_dn
+        self._resolve_promise_value(next_promise_id, value)
         true
 
     me _settle_promise(promise_id: i64, value: JsValue, rejected: bool):
@@ -539,12 +480,16 @@ impl JsInterpreter:
             JsValue.String(v: if rejected: "rejected" else: "fulfilled")
         )
         self.set_object_property(promise_id, "__simple_value", value)
+        var reactions = 0
         var i = 0
         while i < self.promise_handler_registrations.len():
             val registration = self.promise_handler_registrations[i]
             if registration.promise_id == promise_id:
                 self._enqueue_promise_task(promise_id, registration.handler_id)
+                reactions = reactions + 1
             i = i + 1
+        if rejected and reactions == 0:
+            self._track_unhandled_rejection(promise_id)
 
     me _run_promise_task(promise_id: i64, handler_id: i64):
                         val state = _simple_fetch_state(promise_id, self.object_store)
@@ -563,28 +508,14 @@ impl JsInterpreter:
                         var on_fulfilled = -1
                         var on_rejected = -1
                         var next_promise_id = -1
-                        match self.get_object_property(promise_id, "__simple_handler_on_fulfilled:{handler_id}"):
-                            JsValue.Number(v):
-                                on_fulfilled = f64_to_i64(v)
-                            _: pass_dn
-                        match self.get_object_property(promise_id, "__simple_handler_on_rejected:{handler_id}"):
-                            JsValue.Number(v): on_rejected = f64_to_i64(v)
-                            _: pass_dn
-                        match self.get_object_property(promise_id, "__simple_handler_next:{handler_id}"):
-                            JsValue.Number(v): next_promise_id = f64_to_i64(v)
-                            _: pass_dn
-                        match self.get_object_property(promise_id, "__simple_handler_kind:{handler_id}"):
-                            JsValue.String(v): handler_kind = v
-                            _: pass_dn
                         var hi = 0
                         while hi < self.promise_handler_registrations.len():
                             val registration = self.promise_handler_registrations[hi]
                             if registration.promise_id == promise_id and registration.handler_id == handler_id:
-                                if next_promise_id < 0:
-                                    handler_kind = registration.kind
-                                    on_fulfilled = registration.on_fulfilled
-                                    on_rejected = registration.on_rejected
-                                    next_promise_id = registration.next_promise_id
+                                handler_kind = registration.kind
+                                on_fulfilled = registration.on_fulfilled
+                                on_rejected = registration.on_rejected
+                                next_promise_id = registration.next_promise_id
                                 hi = self.promise_handler_registrations.len()
                             hi = hi + 1
                         self._remove_promise_handler(promise_id, handler_id)
@@ -717,8 +648,26 @@ impl JsInterpreter:
                     kept.push(trimmed)
         kept.join("\n")
 
-    # Recursive JSON serialization (needs object_store access)
+    # JSON.stringify(value): SerializeJSONProperty with the holder key "".
     me _json_stringify(value: JsValue) -> text:
+        self._json_serialize(self._json_apply_to_json(value, ""))
+
+    # A callable `toJSON` replaces the value, called with the property key
+    # (the member name, or the array index as a string). Applied once per
+    # property: its result is serialized as is, never re-run through toJSON.
+    me _json_apply_to_json(value: JsValue, key: text) -> JsValue:
+        match value:
+            JsValue.Object(id):
+                val to_json = _get_fn_id(self._proto_lookup(id, "toJSON"))
+                if to_json >= 0 and to_json < self.functions.len() and self.functions[to_json].closure_env >= 0:
+                    match self._invoke_function_with_this(to_json, [JsValue.String(v: key)], self.global_env, value):
+                        Ok(replaced): return replaced
+                        Err(_): pass_dn
+            _: pass_dn
+        value
+
+    # Recursive JSON serialization of a value whose toJSON is already applied.
+    me _json_serialize(value: JsValue) -> text:
         match value:
             JsValue.Undefined: return "undefined"
             JsValue.Null: return "null"
@@ -755,12 +704,16 @@ impl JsInterpreter:
                 val plen = obj.properties.len()
                 while oi < plen:
                     val prop = obj.properties[oi]
-                    # Skip internal __proto__ property
-                    if prop.key != "__proto__":
-                        if not first:
-                            result = result + ","
-                        result = result + "\"" + prop.key + "\":" + self._json_stringify(prop.value)
-                        first = false
+                    # Skip __proto__, engine-internal __simple_* slots and the values
+                    # JSON omits (undefined, functions) — tested after toJSON.
+                    if prop.key != "__proto__" and not prop.key.starts_with("__simple_"):
+                        val member = self._json_apply_to_json(self._own_slot_value(id, prop.key, prop.value), prop.key)
+                        val member_kind = typeof_value(member)
+                        if member_kind != "undefined" and member_kind != "function":
+                            if not first:
+                                result = result + ","
+                            result = result + "\"" + prop.key + "\":" + self._json_serialize(member)
+                            first = false
                     oi = oi + 1
                 return result + "}"
             JsValue.Array(id):
@@ -770,8 +723,10 @@ impl JsInterpreter:
                 while ai < arr_len:
                     if ai > 0:
                         result = result + ","
-                    val elem = self.object_store.get_by_index(id, ai)
-                    result = result + self._json_stringify(elem)
+                    val elem = self._json_apply_to_json(self.object_store.get_by_index(id, ai), "{ai}")
+                    val elem_kind = typeof_value(elem)
+                    # In arrays undefined and functions serialize as null.
+                    result = result + (if elem_kind == "undefined" or elem_kind == "function": "null" else: self._json_serialize(elem))
                     ai = ai + 1
                 return result + "]"
             JsValue.Function(id): return "null"

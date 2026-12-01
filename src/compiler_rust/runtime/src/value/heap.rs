@@ -119,6 +119,14 @@ pub mod gc_flags {
     /// store / generic-consumer loop cannot re-box the whole array every
     /// iteration (it degrades to the pre-lane behaviour: one box per wide store).
     pub const NO_REPACK: u8 = 0b100_0000;
+    /// RuntimeArray stores raw IEEE-754 doubles in data (`[f64]` lane). Always
+    /// set TOGETHER with `U64_PACKED`, so every site that treats a word-packed
+    /// array as leaf words (free, child walks, promote) stays memory-safe;
+    /// never combined with `LAZY_WORDS` / `NO_REPACK`, and never cleared: a
+    /// packed f64 array is not unpacked. Sites that decode or store elements
+    /// test this bit BEFORE `U64_PACKED`. Same value as the C lane's
+    /// `RT_CORE_ARRAY_FLAG_F64_PACKED`.
+    pub const F64_PACKED: u8 = 0b1000_0000;
 }
 
 impl HeapHeader {
@@ -812,6 +820,7 @@ fn array_free_quarantine_check(addr: usize) {
     };
     if set.lock().is_ok_and(|set| set.contains(&addr)) {
         eprintln!("[array-free-quarantine] HIT: use of freed array at {addr:#x} (SIMPLE_ARRAY_FREE_QUARANTINE=1)");
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
 }

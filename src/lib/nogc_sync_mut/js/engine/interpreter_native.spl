@@ -13,6 +13,9 @@ use std.js.engine.runtime.{NATIVE_DATA_VIEW_GET_INT8, NATIVE_DATA_VIEW_SET_INT8,
 use std.js.engine.runtime.{NATIVE_NODE_STREAM_READABLE_DESTROY, NATIVE_NODE_STREAM_READABLE_UNPIPE}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_REQUEST_DESTROY}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_GET, NATIVE_NODE_HTTPS_GET}
+use std.js.engine.runtime_ids.{NATIVE_MATH_EXT_FIRST, NATIVE_MATH_EXT_LAST, JS_MATH_EXT_NAMES, NATIVE_CLOCK_NOW}
+use std.math.math.{math_sin, math_cos, math_tan, math_exp, math_cbrt}
+use std.io.math.{math_log, math_log10, math_log2, math_atan2, math_asin, math_acos, math_atan, math_sinh, math_cosh, math_tanh}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_REGEXP_TEST, NATIVE_REGEXP_EXEC}
 use std.js.builtins.regexp.{RegExpObj, MatchResult, regexp_exec}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_RESPONSE_PAUSE, NATIVE_NODE_HTTP_RESPONSE_RESUME, NATIVE_NODE_HTTP_RESPONSE_IS_PAUSED, NATIVE_NODE_HTTP_RESPONSE_DESTROY, NATIVE_NODE_HTTP_RESPONSE_READ, NATIVE_NODE_HTTP_RESPONSE_SET_ENCODING, NATIVE_NODE_HTTP_RESPONSE_PIPE, NATIVE_NODE_HTTP_RESPONSE_UNPIPE, NATIVE_NODE_HTTP_RESPONSE_ITERATOR_NEXT}
@@ -34,8 +37,9 @@ use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script,
 use std.nogc_sync_mut.js.wasm.wasm_module.{WASM_EXT_FUNC, WASM_EXT_GLOBAL}
 use std.nogc_sync_mut.js.wasm.wasm_engine_store.{WasmEngineStore, WasmJsCall, wasm_engine_decode, wasm_engine_link, wasm_import_of_kind, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug}
 use std.nogc_sync_mut.js.wasm.wasm_exec.{WasmInstance, wasm_invoke, wasm_resume, WASM_STATUS_HOST_CALL, WASM_STATUS_TRAP}
-use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_CLOCK_EPOCH_MS}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter, NATIVE_PROMISE_ALL_SETTLED, NATIVE_PROMISE_ANY}
 
 val JS_TIMER_TASK_LIMIT: i64 = 4096
 val JS_ANIMATION_FRAME_INTERVAL_MS: i64 = 16
@@ -47,6 +51,104 @@ fn _native_js_err_msg(err: JsError) -> text:
 
 fn _native_js_floor(x: f64) -> f64:
     js_math_floor(x)
+
+fn _js_math_arg(args: [JsValue], i: i64) -> f64:
+    if i < args.len(): to_number(args[i]) else: js_nan()
+
+fn _js_math_trunc(x: f64) -> f64:
+    if x != x or x - x != 0.0:
+        return x
+    if x < 0.0: 0.0 - js_math_floor(0.0 - x) else: js_math_floor(x)
+
+fn _js_math_to_int32(x: f64) -> i64:
+    if x != x or x - x != 0.0:
+        return 0
+    val t = _js_math_trunc(x)
+    val two32 = 4294967296.0
+    var m = t - two32 * js_math_floor(t / two32)
+    if m >= 2147483648.0:
+        m = m - two32
+    f64_to_i64(m)
+
+# Math.<name>(args) for a NATIVE_MATH_EXT_* id.
+fn js_math_ext_native(native_id: i64, args: [JsValue]) -> JsValue:
+    val index = NATIVE_MATH_EXT_LAST - native_id
+    val name = if index >= 0 and index < JS_MATH_EXT_NAMES.len(): JS_MATH_EXT_NAMES[index] else: ""
+    val x = _js_math_arg(args, 0)
+    if name == "sign":
+        if x != x: return JsValue.Number(v: x)
+        if x > 0.0: return JsValue.Number(v: 1.0)
+        if x < 0.0: return JsValue.Number(v: -1.0)
+        return JsValue.Number(v: x)
+    if name == "trunc": return JsValue.Number(v: _js_math_trunc(x))
+    if name == "log":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log(x))
+    if name == "log2":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log2(x))
+    if name == "log10":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log10(x))
+    if name == "exp": return JsValue.Number(v: math_exp(x))
+    if name == "sin": return JsValue.Number(v: math_sin(x))
+    if name == "cos": return JsValue.Number(v: math_cos(x))
+    if name == "tan": return JsValue.Number(v: math_tan(x))
+    if name == "asin": return JsValue.Number(v: math_asin(x))
+    if name == "acos": return JsValue.Number(v: math_acos(x))
+    if name == "atan": return JsValue.Number(v: math_atan(x))
+    if name == "atan2": return JsValue.Number(v: math_atan2(x, _js_math_arg(args, 1)))
+    if name == "sinh": return JsValue.Number(v: math_sinh(x))
+    if name == "cosh": return JsValue.Number(v: math_cosh(x))
+    if name == "tanh": return JsValue.Number(v: math_tanh(x))
+    # Extern f64 results are bound to a typed val before arithmetic: the
+    # interim seed JIT miscompiles arithmetic applied directly to them
+    # (doc/08_tracking/bug/js_math_extern_f64_jit_miscompile_2026-12-01.md).
+    if name == "cbrt":
+        val cbrt_abs: f64 = math_cbrt(if x < 0.0: 0.0 - x else: x)
+        return JsValue.Number(v: if x < 0.0: 0.0 - cbrt_abs else: cbrt_abs)
+    if name == "hypot":
+        var sum = 0.0
+        for a in args:
+            val v = to_number(a)
+            sum = sum + v * v
+        return JsValue.Number(v: sum ** 0.5)
+    if name == "expm1":
+        val exp_x: f64 = math_exp(x)
+        return JsValue.Number(v: exp_x - 1.0)
+    if name == "log1p": return JsValue.Number(v: if x <= -1.0: (if x == -1.0: js_neg_infinity() else: js_nan()) else: math_log(1.0 + x))
+    if name == "fround": return JsValue.Number(v: x)
+    if name == "imul":
+        val prod = _js_math_to_int32(x) * _js_math_to_int32(_js_math_arg(args, 1))
+        return JsValue.Number(v: _js_math_to_int32(prod.to_f64()).to_f64())
+    if name == "clz32":
+        var u = _js_math_to_int32(x)
+        if u < 0:
+            return JsValue.Number(v: 0.0)
+        var bits = 32
+        while u > 0:
+            u = u / 2
+            bits = bits - 1
+        return JsValue.Number(v: bits.to_f64())
+    if name == "asinh": return JsValue.Number(v: math_log(x + (x * x + 1.0) ** 0.5))
+    if name == "acosh": return JsValue.Number(v: math_log(x + (x * x - 1.0) ** 0.5))
+    if name == "atanh":
+        val atanh_log: f64 = math_log((1.0 + x) / (1.0 - x))
+        return JsValue.Number(v: 0.5 * atanh_log)
+    JsValue.Number(v: js_nan())
+# Canonical order of non-custom wasm sections (tag 13 sits after memory,
+# data-count 12 before code); 0 for an unknown id.
+fn _wasm_section_rank(section_id: i64) -> i64:
+    val order = [1, 2, 3, 4, 5, 13, 6, 7, 8, 9, 12, 10, 11]
+    var i = 0
+    while i < order.len():
+        if order[i] == section_id:
+            return i + 1
+        i = i + 1
+    0
 
 fn _native_join_args(args: [JsValue]) -> text:
     var out = ""
@@ -60,6 +162,8 @@ fn _native_join_args(args: [JsValue]) -> text:
 
 impl JsInterpreter:
     me _dispatch_native_with_receiver(native_id: i64, this_val: JsValue, arg_vals: [JsValue], env: i64) -> JsValue:
+        if native_id <= -900 and native_id >= -999:
+            return self._dispatch_async_native(native_id, this_val, arg_vals, env)
         if native_id == NATIVE_ERROR_TO_STRING:
             return JsValue.String(v: self._native_error_to_string(this_val))
         if native_id == NATIVE_DOM_EVENT_TARGET_ADD:
@@ -552,6 +656,10 @@ impl JsInterpreter:
         self._dispatch_basic_native(native_id, arg_vals)
 
     me _dispatch_basic_native(fn_id: i64, args: [JsValue]) -> JsValue:
+        if fn_id >= NATIVE_MATH_EXT_FIRST and fn_id <= NATIVE_MATH_EXT_LAST:
+            return js_math_ext_native(fn_id, args)
+        if fn_id == NATIVE_CLOCK_NOW:
+            return JsValue.Number(v: (JS_CLOCK_EPOCH_MS + self.timer_current_time_ms).to_f64())
         if fn_id == NATIVE_CONSOLE_LOG:
             self.logger.info(_native_join_args(args))
             return JsValue.Undefined
@@ -4825,26 +4933,37 @@ impl JsInterpreter:
                         dst_len = f64_to_i64(v)
                     _:
                         pass_dn
-                while written < bytes.len() and written < dst_len:
-                    self.set_object_property(dst_id, "{written}", JsValue.Number(v: (bytes[written] as i64).to_f64()))
-                    read = read + 1
-                    written = written + 1
+                # WHATWG encodeInto: write whole UTF-8 sequences only; `read`
+                # counts UTF-16 code units (a 4-byte sequence is a surrogate pair).
+                while written < bytes.len():
+                    val lead = bytes[written] as i64
+                    val seq_len = if lead < 0x80: 1 elif lead < 0xE0: 2 elif lead < 0xF0: 3 else: 4
+                    if written + seq_len > dst_len or written + seq_len > bytes.len():
+                        break
+                    var k = 0
+                    while k < seq_len:
+                        self.set_object_property(dst_id, "{written + k}", JsValue.Number(v: (bytes[written + k] as i64).to_f64()))
+                        k = k + 1
+                    written = written + seq_len
+                    read = read + (if seq_len == 4: 2 else: 1)
         self.set_object_property(result_id, "read", JsValue.Number(v: read.to_f64()))
         self.set_object_property(result_id, "written", JsValue.Number(v: written.to_f64()))
         JsValue.Object(id: result_id)
 
     me _native_text_decoder(arg_vals: [JsValue]) -> JsValue:
-        var encoding = "utf-8"
+        val encoding = "utf-8"
         var fatal = false
         var ignore_bom = false
         if arg_vals.len() > 0:
             match arg_vals[0]:
-                JsValue.String(v):
-                    val clean = v.trim().lower()
-                    if clean == "utf8" or clean == "utf-8":
-                        encoding = "utf-8"
-                _:
+                JsValue.Undefined:
                     pass_dn
+                _:
+                    # ponytail: only the WHATWG UTF-8 labels are decodable here;
+                    # other valid labels (latin1, utf-16le, ...) throw too (TODO 627).
+                    val clean = js_to_string(arg_vals[0]).trim().lower()
+                    if not (clean == "utf-8" or clean == "utf8" or clean == "unicode-1-1-utf-8" or clean == "unicode11utf8" or clean == "unicode20utf8" or clean == "x-unicode20utf8"):
+                        return self._native_throw_error("RangeError", "The \"{clean}\" encoding is not supported")
         if arg_vals.len() > 1:
             val options_id = _get_obj_id(arg_vals[1])
             if options_id >= 0:
@@ -4861,7 +4980,33 @@ impl JsInterpreter:
     me _native_text_decoder_decode(this_val: JsValue, arg_vals: [JsValue]) -> JsValue:
         if arg_vals.len() == 0:
             return JsValue.String(v: "")
-        JsValue.String(v: self._native_utf8_decode(self._native_indexed_bytes(arg_vals[0])))
+        var fatal = false
+        var ignore_bom = false
+        val self_id = _get_obj_id(this_val)
+        if self_id >= 0:
+            fatal = to_boolean(self.get_object_property(self_id, "fatal"))
+            ignore_bom = to_boolean(self.get_object_property(self_id, "ignoreBOM"))
+        val bytes = self._native_indexed_bytes(arg_vals[0])
+        var start = 0
+        if not ignore_bom and bytes.len() >= 3 and bytes[0] == 239 and bytes[1] == 187 and bytes[2] == 191:
+            start = 3
+        val decoded = self._native_utf8_decode_from(bytes, start)
+        if fatal and decoded.1:
+            return self._native_throw_error("TypeError", "The encoded data was not valid for encoding utf-8")
+        JsValue.String(v: decoded.0)
+
+    # Throws a `kind` error object (Error.prototype chain, so `e.name` works)
+    # from a native; the evaluator propagates `control_thrown`.
+    me _native_throw_error(kind: text, message: text) -> JsValue:
+        val err_id = self.create_object()
+        if val Some(ctor) = self.lookup_global_value(kind):
+            val proto_id = self._find_class_proto(_get_fn_id(ctor))
+            if proto_id >= 0:
+                self.set_object_property(err_id, "__proto__", JsValue.Object(id: proto_id))
+        self.set_object_property(err_id, "message", JsValue.String(v: message))
+        self.thrown_value = JsValue.Object(id: err_id)
+        self.control_thrown = true
+        JsValue.Undefined
 
     me _native_indexed_bytes(value: JsValue) -> [i64]:
         var out: [i64] = []
@@ -4900,53 +5045,63 @@ impl JsInterpreter:
             i = i + 1
         out
 
-    me _native_utf8_decode(bytes: [i64]) -> text:
+    # WHATWG UTF-8 decoder from `start`: one U+FFFD per maximal subpart.
+    # Returns (text, saw_error) so `fatal` decoders can throw.
+    me _native_utf8_decode_from(bytes: [i64], start: i64) -> (text, bool):
         var out = ""
-        var i = 0
-        while i < bytes.len():
+        var error = false
+        var i = start
+        val n = bytes.len()
+        while i < n:
             val b0 = bytes[i]
             if b0 < 128:
                 out = out + b0.chr()
                 i = i + 1
+                continue
+            var need = 0
+            var lo = 128
+            var hi = 191
+            var cp = 0
+            if b0 >= 194 and b0 <= 223:
+                need = 1
+                cp = b0 & 31
+            elif b0 >= 224 and b0 <= 239:
+                need = 2
+                cp = b0 & 15
+                if b0 == 224:
+                    lo = 160
+                if b0 == 237:
+                    hi = 159
+            elif b0 >= 240 and b0 <= 244:
+                need = 3
+                cp = b0 & 7
+                if b0 == 240:
+                    lo = 144
+                if b0 == 244:
+                    hi = 143
             else:
-                if b0 >= 194 and b0 < 224 and i + 1 < bytes.len() and self._native_utf8_is_continuation(bytes[i + 1]):
-                    val b1 = bytes[i + 1]
-                    out = out + (((b0 & 31) << 6) | (b1 & 63)).chr()
-                    i = i + 2
-                else:
-                    if b0 >= 224 and b0 < 240 and i + 2 < bytes.len() and self._native_utf8_is_continuation(bytes[i + 1]) and self._native_utf8_is_continuation(bytes[i + 2]) and self._native_utf8_three_byte_allowed(b0, bytes[i + 1]):
-                        val b1 = bytes[i + 1]
-                        val b2 = bytes[i + 2]
-                        out = out + (((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)).chr()
-                        i = i + 3
-                    else:
-                        if b0 >= 240 and b0 < 245 and i + 3 < bytes.len() and self._native_utf8_is_continuation(bytes[i + 1]) and self._native_utf8_is_continuation(bytes[i + 2]) and self._native_utf8_is_continuation(bytes[i + 3]) and self._native_utf8_four_byte_allowed(b0, bytes[i + 1]):
-                            val b1 = bytes[i + 1]
-                            val b2 = bytes[i + 2]
-                            val b3 = bytes[i + 3]
-                            out = out + (((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)).chr()
-                            i = i + 4
-                        else:
-                            out = out + 65533.chr()
-                            i = i + 1
-        out
-
-    me _native_utf8_is_continuation(byte: i64) -> bool:
-        byte >= 128 and byte < 192
-
-    me _native_utf8_three_byte_allowed(lead: i64, cont: i64) -> bool:
-        if lead == 224:
-            return cont >= 160
-        if lead == 237:
-            return cont < 160
-        true
-
-    me _native_utf8_four_byte_allowed(lead: i64, cont: i64) -> bool:
-        if lead == 240:
-            return cont >= 144
-        if lead == 244:
-            return cont < 144
-        true
+                out = out + 65533.chr()
+                error = true
+                i = i + 1
+                continue
+            var j = 1
+            var ok = true
+            while j <= need:
+                if i + j >= n or bytes[i + j] < lo or bytes[i + j] > hi:
+                    ok = false
+                    break
+                cp = (cp << 6) | (bytes[i + j] & 63)
+                lo = 128
+                hi = 191
+                j = j + 1
+            if ok:
+                out = out + cp.chr()
+                i = i + need + 1
+            else:
+                out = out + 65533.chr()
+                error = true
+                i = i + j
+        (out, error)
 
     me _native_copy_indexed_bytes(src_id: i64, dst_id: i64, length: i64):
         var dst_base_offset = 0
@@ -4987,7 +5142,50 @@ impl JsInterpreter:
             i = i + 1
 
     me _native_webassembly_validate(arg_vals: [JsValue]) -> JsValue:
-        JsValue.Boolean(v: self._native_webassembly_valid_hex_payload(arg_vals))
+        # Only an ArrayBuffer or a typed array is a buffer source here; node
+        # v22.14.0 throws for arrays, plain objects, strings and DataView.
+        val src_id = if arg_vals.len() > 0: _get_obj_id(arg_vals[0]) else: -1
+        val is_buffer_source = src_id >= 0 and (to_boolean(self.get_object_property(src_id, "__simple_array_buffer")) or to_boolean(self.get_object_property(src_id, "__simple_typed_array")))
+        if not is_buffer_source:
+            return self._native_throw_error("TypeError", "WebAssembly.validate(): Argument 0 must be a buffer source")
+        if not self._native_webassembly_valid_hex_payload(arg_vals):
+            return JsValue.Boolean(v: false)
+        JsValue.Boolean(v: self._native_webassembly_structure_valid(self._native_webassembly_payload_hex(arg_vals)))
+
+    # Known section ids in canonical order (custom sections anywhere) and
+    # function/code count agreement.
+    # ponytail: no type-index or instruction/body type validation (TODO 628).
+    me _native_webassembly_structure_valid(hex: text) -> bool:
+        val byte_len = hex.len() / 2
+        var pos = 8
+        var last_rank = 0
+        var type_count = 0
+        var func_count = 0
+        var code_count = 0
+        while pos < byte_len:
+            val section_id = self._native_webassembly_hex_byte_at(hex, pos)
+            pos = pos + 1
+            val payload_len = self._native_webassembly_read_leb_value(hex, pos)
+            val body = self._native_webassembly_read_leb_next(hex, pos)
+            if section_id != 0:
+                val rank = _wasm_section_rank(section_id)
+                if rank <= last_rank:
+                    return false
+                last_rank = rank
+                if section_id == 1 or section_id == 3 or section_id == 10:
+                    val count = if payload_len > 0: self._native_webassembly_read_leb_value(hex, body) else: -1
+                    if count < 0:
+                        return false
+                    if section_id == 1:
+                        type_count = count
+                    elif section_id == 3:
+                        func_count = count
+                    else:
+                        code_count = count
+            pos = body + payload_len
+        if func_count > 0 and type_count == 0:
+            return false
+        func_count == code_count
 
     me _native_webassembly_module(arg_vals: [JsValue]) -> JsValue:
         val payload_hex = self._native_webassembly_payload_hex(arg_vals)
@@ -8961,6 +9159,8 @@ impl JsInterpreter:
         self._define_method_on(promise_ctor_id, "reject", NATIVE_PROMISE_REJECT)
         self._define_method_on(promise_ctor_id, "all", NATIVE_PROMISE_ALL)
         self._define_method_on(promise_ctor_id, "race", NATIVE_PROMISE_RACE)
+        self._define_method_on(promise_ctor_id, "allSettled", NATIVE_PROMISE_ALL_SETTLED)
+        self._define_method_on(promise_ctor_id, "any", NATIVE_PROMISE_ANY)
         val proto_id = self.create_object()
         self._define_method_on(proto_id, "then", NATIVE_PROMISE_THEN)
         self._define_method_on(proto_id, "catch", NATIVE_PROMISE_CATCH)
@@ -8971,21 +9171,13 @@ impl JsInterpreter:
 
     me _native_promise_resolve(arg_vals: [JsValue]) -> JsValue:
         val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
-        match value:
-            JsValue.Object(id: obj_id):
-                match self.get_object_property(obj_id, "__simple_promise_host"):
-                    JsValue.Boolean(is_host):
-                        if is_host:
-                            return value
-                    _:
-                        pass_dn
-            _:
-                pass_dn
-        JsValue.Object(id: self._create_settled_promise_object(value, false))
+        self._promise_from_value(value)
 
     me _native_promise_reject(arg_vals: [JsValue]) -> JsValue:
         val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
-        JsValue.Object(id: self._create_settled_promise_object(value, true))
+        val promise_id = self._create_settled_promise_object(value, true)
+        self._track_unhandled_rejection(promise_id)
+        JsValue.Object(id: promise_id)
 
     # Promise.all / Promise.race aggregation. Each element is adopted through
     # `_native_promise_resolve` (host promises keep identity; plain values are
@@ -9083,6 +9275,8 @@ impl JsInterpreter:
         if _simple_fetch_state(agg_id, self.object_store) != "pending":
             return JsValue.Undefined
         val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
+        if self._promise_combinator_step(parts[0], agg_id, index, native_id == NATIVE_PROMISE_AGG_REJECT, value):
+            return JsValue.Undefined
         if native_id == NATIVE_PROMISE_AGG_REJECT:
             self._settle_promise(agg_id, value, true)
             return JsValue.Undefined

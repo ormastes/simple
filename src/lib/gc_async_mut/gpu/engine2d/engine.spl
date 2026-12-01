@@ -39,8 +39,8 @@ use std.gpu.engine2d.backend_emu.{
 use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
 use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
 use std.gpu.engine2d.backend_cpu.{CpuBackend}
-use std.gpu.engine2d.backend_cuda.{CudaBackend}
-use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
+use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
 use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CUDA_FONT_PTX_MAX_BYTES}
@@ -52,7 +52,7 @@ use std.gpu.engine2d.backend_vulkan_font
 use std.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{vulkan_font_promote_flushed_batch_for}
 use std.gpu.engine2d.helpers_text.{text_aa_blit_buffer}
-use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession, vulkan_shared_session, vulkan_shared_session_with_retry}
 use std.gpu.engine2d.backend_directx.{DirectXBackend}
 use std.gpu.engine2d.backend_opencl.{OpenClBackend}
 use std.gpu.engine2d.backend_opengl.{OpenGLBackend}
@@ -77,6 +77,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.gpu.engine2d.backend_capability.{BackendCapability, backend_capability_default}
 use std.gc_async_mut.gpu.engine2d_host_io.{env_get, platform_name, file_exists, file_read_bytes_result}
 use std.nogc_sync_mut.text_layout.font_types.{FONT_RENDER_MAX_SIZE_PX}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gc_async_mut.text_layout.font_renderer.{
     FontCacheStats, FontGlyphRun, FontRenderBatch, FontRenderConfig, FontRenderQuad, FontRenderer,
     FontExecutionPolicy,
@@ -1727,7 +1728,7 @@ class Engine2D with DrawIrRenderTarget:
         """Create the engine for an unpinned 2D request.
 
         On hosted Linux the measured rule decides (auto_lane.spl): vulkan from
-        512x512 to 1920x1080, software otherwise and whenever the device
+        512x512 to 3840x2160, software otherwise and whenever the device
         refuses; cuda is never picked. Other platforms, and a SIMPLE_2D_BACKEND
         override, use the probe order: metal, cuda, rocm/hip, qualcomm, vulkan,
         directx, opencl, opengl, intel, webgpu, cpu_simd, software, cpu.
@@ -1768,16 +1769,29 @@ class Engine2D with DrawIrRenderTarget:
                 reason = _engine2d_auto_gpu_refusal
             else:
                 _engine2d_auto_gpu_create_attempts = _engine2d_auto_gpu_create_attempts + 1
-                match Engine2D.create_requested_backend(width, height, lane):
-                    Ok(gpu):
-                        # An init-only create does not prove the lane for the
-                        # web resolver; only its deep viability probe does.
-                        return Engine2DAutoLane(engine: gpu, workload: workload, picked_lane: lane,
-                            resolved_backend: gpu.selected_backend_name, fallback_reason: "")
-                    Err(create_error):
-                        reason = lane + ": " + create_error
-                        _engine2d_auto_gpu_refusal = reason
-                        print "[engine2d] auto lane {lane} unavailable, using software: {create_error}"
+                # The lane is a candidate, not a name the caller gave: ONE
+                # vkCreateDevice attempt here. A valid session is cached, so the
+                # named create below reuses it and never enters the retry.
+                var vk_gate = ""
+                if lane == "vulkan":
+                    val vk_sess = vulkan_shared_session()
+                    if not vk_sess.is_valid():
+                        vk_gate = if vk_sess.init_error == "": "shared-session-invalid" else: vk_sess.init_error
+                if vk_gate != "":
+                    reason = lane + ": " + vk_gate
+                    _engine2d_auto_gpu_refusal = reason
+                    print "[engine2d] auto lane {lane} unavailable, using software: {vk_gate}"
+                else:
+                    match Engine2D.create_requested_backend(width, height, lane):
+                        Ok(gpu):
+                            # An init-only create does not prove the lane for the
+                            # web resolver; only its deep viability probe does.
+                            return Engine2DAutoLane(engine: gpu, workload: workload, picked_lane: lane,
+                                resolved_backend: gpu.selected_backend_name, fallback_reason: "")
+                        Err(create_error):
+                            reason = lane + ": " + create_error
+                            _engine2d_auto_gpu_refusal = reason
+                            print "[engine2d] auto lane {lane} unavailable, using software: {create_error}"
         val cpu = Engine2D.create_with_backend(width, height, "software")
         Engine2DAutoLane(engine: cpu, workload: workload, picked_lane: lane,
             resolved_backend: cpu.selected_backend_name, fallback_reason: reason)
@@ -1800,7 +1814,7 @@ class Engine2D with DrawIrRenderTarget:
         if _engine2d_auto_gpu_proven == lane:
             return (lane, "")
         _engine2d_auto_gpu_create_attempts = _engine2d_auto_gpu_create_attempts + 1
-        val probe = Engine2D.probe_backend_viable(lane)
+        val probe = Engine2D.probe_backend_viable_candidate(lane)
         if backend_probe_initialized(probe):
             _engine2d_auto_gpu_proven = lane
             return (lane, "")
@@ -2113,7 +2127,7 @@ class Engine2D with DrawIrRenderTarget:
 
         if requested_backend == "vulkan":
             var vulkan = VulkanBackend.create()
-            if vulkan.init_shared(width, height):
+            if vulkan.init_shared_with_retry(width, height):
                 vulkan.enable_frame_batching()
                 return Ok(Engine2D(
                     backend: vulkan, capability: backend_capability_default(),
@@ -2261,7 +2275,7 @@ class Engine2D with DrawIrRenderTarget:
     static fn create_vulkan_backend_shared(width: i32, height: i32) -> Result<Engine2D, text>:
         """Create canonical Vulkan sharing the process-global VulkanSession cache."""
         var vulkan = VulkanBackend.create()
-        if vulkan.init_shared(width, height):
+        if vulkan.init_shared_with_retry(width, height):
             vulkan.enable_frame_batching()
             return Ok(Engine2D(
                 backend: vulkan, capability: backend_capability_default(),
@@ -2406,7 +2420,19 @@ class Engine2D with DrawIrRenderTarget:
         Err(BackendProbeResult.failed(backend_canonical_name(backend_name), "unreachable"))
 
     static fn probe_backend(width: i32, height: i32, backend_name: text) -> BackendProbeResult:
-        """Probe whether a backend is available without creating an engine."""
+        """Probe whether a backend is available without creating an engine.
+
+        The caller NAMED the backend, so a transient CUDA context OOM is retried
+        (cuda_ctx_create_attempts, process-wide budget). Candidate-iterating
+        auto paths call probe_backend_candidate instead (one attempt)."""
+        Engine2D._probe_backend_ctx(width, height, backend_name, true)
+
+    static fn probe_backend_candidate(width: i32, height: i32, backend_name: text) -> BackendProbeResult:
+        """probe_backend for auto/unrequested candidate iteration: ONE cuCtxCreate
+        attempt, never the OOM backoff, so auto-resolution never waits."""
+        Engine2D._probe_backend_ctx(width, height, backend_name, false)
+
+    static fn _probe_backend_ctx(width: i32, height: i32, backend_name: text, ctx_retry: bool) -> BackendProbeResult:
         val requested_backend = backend_canonical_name(backend_name)
         if engine2d_injected_probe_fault(requested_backend):
             return BackendProbeResult.unavailable(requested_backend, "injected probe fault (SIMPLE_2D_PROBE_FAULT)")
@@ -2415,6 +2441,7 @@ class Engine2D with DrawIrRenderTarget:
             return baremetal_refusal.unwrap()
         if requested_backend == "cuda":
             var b = CudaBackend.create()
+            b.ctx_retry = ctx_retry
             if b.init(width, height):
                 val probe = b.last_probe
                 b.shutdown()
@@ -2422,11 +2449,12 @@ class Engine2D with DrawIrRenderTarget:
             return b.last_probe
 
         if requested_backend == "cuda_vulkan":
-            return probe_cuda_vulkan_2d()
+            return if ctx_retry: probe_cuda_vulkan_2d_with_retry() else: probe_cuda_vulkan_2d()
 
         if requested_backend == "vulkan":
             var b = VulkanBackend.create()
-            if b.init_shared(width, height):
+            val vk_ok = if ctx_retry: b.init_shared_with_retry(width, height) else: b.init_shared(width, height)
+            if vk_ok:
                 b.shutdown()
                 return BackendProbeResult.success("vulkan", "Vulkan initialized")
             if b.last_error != "":
@@ -2576,15 +2604,26 @@ class Engine2D with DrawIrRenderTarget:
         val order_len = order.len()
         while idx < order_len:
             val name = order[idx]
-            val probe = Engine2D.probe_backend(1, 1, name)
+            val probe = Engine2D.probe_backend_candidate(1, 1, name)
             if backend_probe_initialized(probe):
-                val viable = Engine2D.probe_backend_viable(name)
+                val viable = Engine2D.probe_backend_viable_candidate(name)
                 if backend_probe_initialized(viable):
                     return name
             idx = idx + 1
         "cpu"
 
     static fn probe_backend_viable(backend_name: text) -> BackendProbeResult:
+        """Deep viability probe for a backend the caller NAMED: a transient CUDA
+        context OOM is retried. Candidate-iterating auto paths call
+        probe_backend_viable_candidate (one attempt)."""
+        Engine2D._probe_backend_viable_ctx(backend_name, true)
+
+    static fn probe_backend_viable_candidate(backend_name: text) -> BackendProbeResult:
+        """probe_backend_viable for auto/unrequested candidate iteration: ONE
+        cuCtxCreate attempt, never the OOM backoff."""
+        Engine2D._probe_backend_viable_ctx(backend_name, false)
+
+    static fn _probe_backend_viable_ctx(backend_name: text, ctx_retry: bool) -> BackendProbeResult:
         """Deep viability probe: init + trivial draw + present + provenance readback.
 
         Catches the seems-available-but-cannot-render case (e.g. CUDA on a
@@ -2605,6 +2644,20 @@ class Engine2D with DrawIrRenderTarget:
         val canon = backend_canonical_name(backend_name)
         if canon == "software" or canon == "cpu" or canon == "cpu_simd":
             return Engine2D.probe_backend(8, 8, canon)
+        if canon == "cuda" or canon == "cuda_vulkan":
+            # Create the shared CUDA context here, with the OOM retry only when
+            # the caller named the backend; the create below reuses it.
+            val cuda_sess = if ctx_retry: cuda_shared_session_with_retry() else: cuda_shared_session()
+            if not cuda_sess.is_valid():
+                return BackendProbeResult.failed(canon, cuda_shared_session_error())
+        if canon == "cuda_vulkan" or canon == "vulkan":
+            # Same for the shared Vulkan device (both Vulkan lanes): vkCreateDevice is retried on a
+            # transient VK_ERROR_INITIALIZATION_FAILED only for a named caller;
+            # a candidate makes ONE attempt and reports the VkResult.
+            # Valid = cached, so the create below reuses it and never retries.
+            val vk_sess = if ctx_retry: vulkan_shared_session_with_retry() else: vulkan_shared_session()
+            if not vk_sess.is_valid():
+                return BackendProbeResult.failed(canon, vk_sess.init_error)
         var engine = Engine2D.create_with_backend(8, 8, canon)
         val created_name = engine.backend_name()
         if created_name != canon:
@@ -2734,9 +2787,9 @@ class Engine2D with DrawIrRenderTarget:
         val order_len = order.len()
         while idx < order_len:
             val name = order[idx]
-            val shallow = Engine2D.probe_backend(1, 1, name)
+            val shallow = Engine2D.probe_backend_candidate(1, 1, name)
             if backend_probe_initialized(shallow):
-                val deep = Engine2D.probe_backend_viable(name)
+                val deep = Engine2D.probe_backend_viable_candidate(name)
                 if backend_probe_initialized(deep):
                     print("[backend-resolve] selected {name}")
                     _viable_auto_backend_cache = name
@@ -2762,7 +2815,7 @@ class Engine2D with DrawIrRenderTarget:
         val order_len = order.len()
         while idx < order_len:
             val name = order[idx]
-            val probe = Engine2D.probe_backend(1, 1, name)
+            val probe = Engine2D.probe_backend_candidate(1, 1, name)
             if backend_probe_initialized(probe):
                 available.push(name)
             idx = idx + 1
@@ -2784,6 +2837,10 @@ class Engine2D with DrawIrRenderTarget:
         """
         for backend_name in priority:
             val requested_backend = backend_canonical_name(backend_name)
+            # Each entry is a candidate, not a name the caller insists on: ONE
+            # device attempt (create_with_priority_candidate_spec).
+            if not Engine2D._candidate_device_ready(requested_backend):
+                continue
             val engine = Engine2D.create_requested_backend(width, height, requested_backend)
             match engine:
                 Ok(value):
@@ -2792,6 +2849,18 @@ class Engine2D with DrawIrRenderTarget:
                     pass_do_nothing
         # Fallback
         Engine2D.create_with_backend(width, height, "cpu")
+
+    static fn _candidate_device_ready(canon: text) -> bool:
+        """One attempt at the shared device sessions a candidate needs. The
+        named create retries a transient context failure; a valid session is
+        cached, so that create reuses it and never enters the retry."""
+        if canon == "cuda" or canon == "cuda_vulkan":
+            if not cuda_shared_session().is_valid():
+                return false
+        if canon == "vulkan" or canon == "cuda_vulkan":
+            if not vulkan_shared_session().is_valid():
+                return false
+        true
 
     # ========================================================================
     # Backend Info
@@ -3366,15 +3435,29 @@ class Engine2D with DrawIrRenderTarget:
         val n = w * h
         if n <= 0 or n > _GLYPH_QUAD_MEMO_MAX_PIXELS:
             return false
+        # Scratch ownership: `dst`, `uniform`, `cells` (unless the memo keeps
+        # it) and `patched` are fresh arrays only this function holds, and
+        # `draw_image` copies its pixels into the surface (the memo runs on the
+        # CPU lanes alone, `_glyph_quad_memo_eligible`). Under the seed JIT an
+        # array a function receives from a call is not freed when it returns,
+        # so each is released after its last read: four quad-sized arrays per
+        # glyph per frame otherwise (about 485 KB per paragraph at 1920x1080,
+        # doc/10_metrics/ui/gpu_offload/4k_sweep_2026-12-01.md). `composed` is
+        # never released: it is the memo's own entry, or becomes one.
         val dst = self.backend.read_pixels_region_raw(dst_x, dst_y, quad.width, quad.height)
         if dst.len() != n:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(dst)
             return false
         # Top-right: a left neighbour's overlap lands in the first columns.
         val bg = dst[w - 1]
         if (bg >> 24) != 0xFFu32:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(dst)
             return false
         val uniform: [u32] = [bg; n]
         val all_bg = dst == uniform
+        var cells_kept = false
         var cells: [u32] = [0u32; n]
         var row: i64 = 0
         # cpu-lane-loop-ok: one native span copy per quad row
@@ -3403,15 +3486,28 @@ class Engine2D with DrawIrRenderTarget:
                 _glyph_quad_memo_lcd = []
             _glyph_quad_memo_slots[key] = _glyph_quad_memo_cells.len()
             _glyph_quad_memo_cells = _glyph_quad_memo_cells.push(cells)
+            cells_kept = true
             _glyph_quad_memo_pixels = _glyph_quad_memo_pixels.push(composed)
             _glyph_quad_memo_lcd = _glyph_quad_memo_lcd.push(kind_lcd)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(uniform)
         if all_bg:
             self.draw_image(dst_x, dst_y, quad.width, quad.height, composed)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(dst)
+                if not cells_kept:
+                    heap_release_sole_u32_array(cells)
             return true
         val patched = _engine2d_glyph_quad_patch(composed, cells, dst, w, bg, quad.color, kind_lcd)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(dst)
+            if not cells_kept:
+                heap_release_sole_u32_array(cells)
         if patched.len() != n:
             return false
         self.draw_image(dst_x, dst_y, quad.width, quad.height, patched)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(patched)
         true
 
     me _draw_font_batch_cpu_suffix(x: i32, y: i32, batch: FontRenderBatch, submitted: i64) -> i64:
@@ -4476,7 +4572,7 @@ class Engine2D with DrawIrRenderTarget:
                         # which is Chrome 159's inline background height at
                         # every size (Liberation Sans 16/40/64/160/600 px:
                         # 17/44/72/179/670; huge_font_caps_unified spec).
-                        val ad = sfnt_line_metric_units_ascent_descent_px(sfnt_blob_line_metric_units(fonts.selected_outline_blob), font_size as i64)
+                        val ad = sfnt_line_metric_units_ascent_descent_px(sfnt_blob_line_metric_units(fonts.selected_outline.bytes), font_size as i64)
                         if ad.len() == 2:
                             line_height = (ad[0] + ad[1]) as i32
                     self._install_active_fonts(fonts)

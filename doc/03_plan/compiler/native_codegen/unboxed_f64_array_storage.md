@@ -2,8 +2,9 @@
 
 Date: 2026-12-01 (trap decision and first-slice sequencing added the same day).
 Base of the measurements: `release/1.0.0` @ `0ec534d056b`. Host: aarch64 Linux.
-Status: **plan only — nothing implemented.** The storage change is too large to
-land safely in one session (reasons in § 4); this file is the scope it produced.
+Status: **S1 + S2 implemented** (C runtime, Rust runtime twin, seed lowering,
+pure-Simple lowering); S3 (inline access) is not started. As-built notes and
+evidence are in § 9 and § 10; § 4 records why the work was first scoped as a plan.
 
 ## 1. Problem
 
@@ -187,3 +188,75 @@ S2; the remaining gap to C is S3's.
 
 Struct/class f64 fields (already raw in the seed; pure-Simple to be confirmed),
 `[f32]`, nested `[[f64]]` beyond the leaf arrays, dict values, tuples.
+
+## 9. S2 as built — C lane site classification
+
+`RT_CORE_ARRAY_FLAG_F64_PACKED` is **0x80**, not the 0x20 of § 5 (0x20 / 0x40
+are `LAZY_WORDS` / `NO_REPACK` in the Rust lane; one value serves both lanes),
+and it is always set together with `U64_PACKED`. Every site that already
+treated a word-packed array as a leaf of raw words is therefore right for
+packed f64 without knowing the new bit, and a missed site can yield a wrong
+number but cannot follow double bits as a heap pointer.
+
+The 180 array-pointer acquisitions in `runtime_native.c` (142 functions; the
+other C translation units reach arrays only through this file's API) fall
+into seven classes. `src/runtime/test/rt_f64_array_semantics_selfcheck.c`
+runs every generic entry of classes C and D over a packed and a boxed array
+of the same doubles and compares results.
+
+| class | what it does with a packed f64 array | functions |
+|---|---|---|
+| A. lifecycle, leaf through the `U64_PACKED` bit | no element is read | `core_reclaim_tracked_object_locked`, `rt_transient_heap_promote` / `_adopt`, `core_adopt_module_owned`, `rt_core_deep_free_classify` / `_run`, `rt_array_free` / `_free_deep`, `core_rc_scope_slot` / `_child_count` / `_child_at` / `_node_bytes` / `_free_node`, `core_aux_array_data_bytes` / `_free`, `rt_core_array_reserve`, `rt_core_array_new_fill` |
+| B. header only | len, flags or the data pointer | `rt_len`, `rt_array_len`, `rt_is_present`, `rt_array_clear`, `rt_clear`, `rt_array_reserve`, `rt_array_header_ptr`, `rt_array_set_len_known`, `rt_array_is_byte_packed`, `rt_tuple_len`, `rt_array_data_ptr` (raw doubles), `rt_to_string` / `rt_core_format_enum` dispatch |
+| C. element decode, f64 tested first | reads box a fresh float; copies stay packed or box | `spl_core_slot_value` and everything routed through it (`spl_core_array_value_at`, `rt_index_get`, `rt_get`, `rt_array_at`, `rt_at`, `rt_array_last`, `rt_take`, `rt_drop`, `rt_array_filter` / `_find` / `_map` / `_all` / `_any`, `rt_array_all_truthy` / `_any_truthy`, `rt_array_enumerate`, `rt_array_pop`, `rt_pop`, `rt_string_join`, `rt_array_join_any`), `rt_array_get`, `rt_tuple_get`, `rt_core_format_array_like`, `rt_core_array_eq` (`rt_native_eq`, `rt_bdd_expect_eq_rv`), `rt_core_dict_array_hash`, `rt_contains`, `rt_array_index_of`, `rt_find`, `rt_sort`, `rt_array_sorted`, `rt_array_max` / `_min`, `rt_array_sum`, `splc_array_numeric_at` (`rt_numeric_sum_f64`, `rt_numeric_dot_f64`), `rt_array_remove`, `rt_collection_remove`, `rt_reverse`, `rt_reverse_mut`, `rt_slice`, `rt_array_copy`, `rt_array_concat`, `rt_array_take`, `rt_typed_f64_at` |
+| D. value store | a float is unboxed, anything else traps before the array changes | `spl_core_store_element` (`rt_index_set`, `rt_push`), `rt_array_set` / `_set_text`, `rt_array_push`, `rt_array_insert`, `rt_tuple_set`, `rt_array_extend_i64`, `rt_typed_f64_set` / `_push` |
+| E. integer-word writers | the word is never a float: trap | `rt_typed_words_{u32,u64,i64}_{set,push}`, `rt_typed_words_u64_store_known_data_at`, `rt_array_fill_span`, `rt_array_write_span` (f64 on one side only; f64 -> f64 is a raw copy), `rt_bytes_u8_set`, `rt_typed_bytes_u8_push`, `rt_typed_bytes_{u32,u64}_le_set` |
+| F. integer / byte readers | refuse, or read the words as integers: tag tests, shifts and registry-checked boxes, no dereference | `rt_typed_words_*_at`, `typed_words_byte_at`, `rt_bytes_u8_at`, `rt_bytes_le_at`, `rt_typed_bytes_*_unchecked`, `rt_arm_array_get_byte_u32`, `rt_core_array_bytes_validate` / `_copy_checked`, `rt_array_bytes_store_checked`, `rt_array_bytes_basis_len` / `_ptr`, `rt_bytes_to_text`, `rt_tls_wire_from_bytes`, `rt_tls13_sha256`, `spl_sha2_512_family_digest`, `rt_pbkdf2_hmac_sha512`, `splc_utf8_array_to_bytes`, `spl_wffi_*`, `rt_write_u32s_to_raw`, `rt_write_fill_u32s_to_raw_checksum`, `rt_vulkan_copy_u32_slots`, `rt_http_headers_valid`, `rt_io_tcp_write`, `rt_io_socket_send_nosigpipe`, `rt_io_udp_send*`, `rt_gui_get_glyph_8x16` |
+| G. arrays the function creates itself | not reachable | `rt_byte_array_new_len`, `rt_random_bytes_c`, `rt_text_to_bytes`, `rt_string_bytes`, `rt_io_file_read*`, `rt_file_*read*bytes`, `rt_http_v2_tuple`, `rt_win_*`, `rt_bytes_from_raw`, `rt_io_recv_buffer_new`, `rt_tuple_new`, `rt_array_repeat`, `rt_array_new_uninit` |
+
+Decided differences from the boxed array, each pinned in the selfcheck:
+
+- A non-float store traps (§ 5 item 3). The C trap prints a runtime error and
+  exits 70 (the `rt_refuse_*` shape) instead of calling `spl_panic`: every
+  generic store reaches it, and the gates that link `runtime_native.c` alone
+  under `--gc-sections` have no `spl_panic` to resolve.
+- A packed array holding NaN is unequal to its own copy. A boxed copy shares
+  the float boxes, and one box equals itself.
+- `rt_array_join_any` prints the numbers; over a boxed float array it prints
+  the box header (`doc/08_tracking/bug/array_join_any_boxed_float_reads_box_as_text_2026-12-01.md`).
+- `rt_array_fill_span` and a mixed `rt_array_write_span` trap. Over a boxed
+  float array they stored the box pointer as an integer.
+
+Not given the lane, like the signed `[i64]` lane before it: the pure-Simple
+runtime twin (`src/runtime/simple_core/`) and the freestanding / baremetal C
+runtimes. Both compilers keep the lowering off for freestanding targets.
+
+## 10. S2 as built — compilers and the boxed-vs-packed differential
+
+Both compilers create a packed array only for a literal or `[]` in a slot
+declared `[f64]`, and emit `rt_typed_f64_at` / `_set` / `_push` only for a
+statically `[f64]` receiver. The seed gates this on its existing
+`signed_word_lane` flag (off for baremetal, WASM and FAM targets); pure-Simple
+on `packed_f64_lane_target_v1` (off for `baremetal`, `simpleos`, `none`). The
+seed's inline Cranelift `rt_array_get` / `rt_array_set` fast paths test the
+0x80 bit first and box / defer to the runtime. Literals in other positions
+(call argument, return value, struct field, `[x; n]`) stay boxed in the seed;
+for-in and the read half of `a[i] += v` stay generic in pure-Simple. All of
+these remain correct through the generic accessors.
+
+Source-level differential: one program runs 31 generic operations (print,
+to_text, interpolation, len, contains, index_of, `==` / `!=`, sorted, sort,
+rev, reverse, slice, `+`, join, map, filter, sum / min / max, first / last,
+any / all, for-in, enumerate, typed read loop, pass through `[any]`, push,
+insert, pop, remove, indexed store, compound store, clear, dict key, dict
+value, nested array, tuple member) over four value sets (signed zeros and
+extremes; +/-inf and NaN; one element; a pushed array). Compiled `--native`
+with a seed built from the base commit (every array boxed) and with the
+branch seed (packed): **145 output lines, 0 differences.**
+
+Two cases are left out of that program because the boxed result depends on
+box identity, not on values: an array holding NaN compared with, or looked up
+as a dict key through, a copy that shares its float boxes (boxed: equal;
+packed: unequal, as for two boxed arrays built separately). `reduce` is left
+out because its result is wrong on the base as well
+(`doc/08_tracking/bug/array_reduce_f64_returns_box_bits_native_2026-12-01.md`).

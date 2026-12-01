@@ -111,11 +111,11 @@ Decode cost: the 1.3 KB bench module decodes + compiles in 0.5 ms.
 | step | what | expected effect | status |
 |---|---|---|---|
 | 1 | decode-once flat code, frame stack, i64 slots, dense memory | ~580 -> ~11 ns/op; kernels run | **done (PR 1)** |
-| 2 | superinstructions + register-ish operands: fuse `local.get a; local.get b; i32.add; local.set c`, `i32.const; i32.add`, compare+`br_if`; cache `local.get` targets | ~2-3x fewer dispatches -> ~4-6 ns/op | todo 527 |
-| 3 | word-sized memory: `[i64]` 8-byte cells or native byte buffer extern for aligned i32/i64 load/store (today 4 `to_i64` + shifts per i32 load) | memory kernels ~2x | todo 528 |
-| 4 | wasm -> Simple MIR -> Cranelift JIT per function (the seed already JITs Simple via Cranelift); keep the interpreter as tier 0 | the only route into the 1-5x band of V8 Liftoff/TurboFan; needs a runtime code-load API from library code | todo 529 (blocked: no in-process JIT entry for library code) |
-| 5 | engine memory as the JS `ArrayBuffer` backing store (today bytes are mirrored per write into a property-keyed JS object) | removes O(bytes written) mirroring per call | todo 530 (JS lane owns ArrayBuffer) |
-| 6 | BigInt i64 boundary | correctness, not speed | todo 531 (blocked: `JsValue` has no BigInt variant) |
+| 2 | superinstructions + register-ish operands: fuse `local.get a; local.get b; i32.add; local.set c`, `i32.const; i32.add`, compare+`br_if`; cache `local.get` targets | ~2-3x fewer dispatches -> ~4-6 ns/op | todo 714 |
+| 3 | word-sized memory: `[i64]` 8-byte cells or native byte buffer extern for aligned i32/i64 load/store (today 4 `to_i64` + shifts per i32 load) | memory kernels ~2x | todo 715 |
+| 4 | wasm -> Simple MIR -> Cranelift JIT per function (the seed already JITs Simple via Cranelift); keep the interpreter as tier 0 | the only route into the 1-5x band of V8 Liftoff/TurboFan; needs a runtime code-load API from library code | todo 716 (blocked: no in-process JIT entry for library code) |
+| 5 | engine memory as the JS `ArrayBuffer` backing store (today bytes are mirrored per write into a property-keyed JS object) | removes O(bytes written) mirroring per call | todo 717 (JS lane owns ArrayBuffer) |
+| 6 | BigInt i64 boundary | correctness, not speed | todo 718 (blocked: `JsValue` has no BigInt variant) |
 
 Honest bottom line: the 2x-of-Chrome target is reachable only with step 4
 (native code). Steps 2-3 are expected to bring the interpreter to ~4-6 ns/op,
@@ -129,7 +129,7 @@ still ~50-200x behind optimised V8 on tight loops and ~5-30x behind Liftoff.
 | multi-value, sign-ext, sat trunc, bulk memory, reference types, mutable globals | done (engine) | core spec |
 | several function imports + imported globals (number or `WebAssembly.Global`) | done (PR 2) | `wasm_js_api_spec` 5/5 |
 | traps as `WebAssembly.RuntimeError`, CompileError/LinkError classes, `validate` of invalid bytes, `Module.customSections` | open (old contract returns `"wasm-trap:<slug>"` strings, 107-test host spec depends on it) | `wasm_js_api_pending_spec` (in-development) |
-| BigInt i64 boundary | blocked, todo 531 | pending spec |
+| BigInt i64 boundary | blocked, todo 718 | pending spec |
 | SIMD128, tail calls, exceptions | not implemented (decoder rejects `0xFD`) | pending spec |
 | table/memory imports, per-Instance state | open | — |
 

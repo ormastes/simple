@@ -108,7 +108,10 @@ pub mod capability_gap;
 pub mod coverage;
 pub mod cranelift;
 #[cfg(not(doctest))]
+pub mod jit_jir;
+#[cfg(not(doctest))]
 pub mod jit_native;
+pub mod jit_sandbox_native;
 pub mod sandbox;
 pub mod mock_policy;
 pub mod sffi_value;
@@ -1969,6 +1972,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_is_macro_trace_enabled", system::rt_is_macro_trace_enabled);
     #[cfg(not(doctest))]
     {
+        insert_simple!("rt_jit_call_desc", jit_jir::rt_jit_call_desc);
+        insert_simple!("rt_jit_compile_ir", jit_jir::rt_jit_compile_ir);
+        insert_simple!("rt_jit_entry_count", jit_jir::rt_jit_entry_count);
+        insert_simple!("rt_jit_ir_function_count", jit_jir::rt_jit_ir_function_count);
         insert_simple!("rt_jit_backend_name", jit_native::rt_jit_backend_name);
         insert_simple!("rt_jit_call_i64_i64", jit_native::rt_jit_call_i64_i64);
         insert_simple!("rt_jit_call_i64", jit_native::rt_jit_call_i64);
@@ -1978,6 +1985,22 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         insert_simple!("rt_jit_create", jit_native::rt_jit_create);
         insert_simple!("rt_jit_create_for_target", jit_native::rt_jit_create_for_target);
         insert_simple!("rt_jit_has_function", jit_native::rt_jit_has_function);
+        insert_simple!("rt_jit_sandbox_arg_i64", jit_sandbox_native::rt_jit_sandbox_arg_i64);
+        insert_simple!("rt_jit_sandbox_arg_text", jit_sandbox_native::rt_jit_sandbox_arg_text);
+        insert_simple!("rt_jit_sandbox_cleanup", jit_sandbox_native::rt_jit_sandbox_cleanup);
+        insert_simple!("rt_jit_sandbox_compile", jit_sandbox_native::rt_jit_sandbox_compile);
+        insert_simple!("rt_jit_sandbox_create", jit_sandbox_native::rt_jit_sandbox_create);
+        insert_simple!("rt_jit_sandbox_error", jit_sandbox_native::rt_jit_sandbox_error);
+        insert_simple!("rt_jit_sandbox_has_function", jit_sandbox_native::rt_jit_sandbox_has_function);
+        m.insert("rt_jit_sandbox_invoke", jit_sandbox_native::rt_jit_sandbox_invoke as ExternHandler);
+        insert_simple!("rt_jit_sandbox_result_i64", jit_sandbox_native::rt_jit_sandbox_result_i64);
+        insert_simple!("rt_jit_sandbox_result_text", jit_sandbox_native::rt_jit_sandbox_result_text);
+        insert_simple!("rt_jit_sandbox_set_budget", jit_sandbox_native::rt_jit_sandbox_set_budget);
+        insert_simple!(
+            "rt_jit_sandbox_set_process_memory",
+            jit_sandbox_native::rt_jit_sandbox_set_process_memory
+        );
+        insert_simple!("rt_jit_sandbox_steps_used", jit_sandbox_native::rt_jit_sandbox_steps_used);
     }
     insert_simple!("rt_math_acos", math::rt_math_acos_fn);
     insert_simple!("rt_math_asin", math::rt_math_asin_fn);
@@ -3241,6 +3264,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("spl_dlclose", wsffi::spl_dlclose);
     insert_simple!("spl_dlopen", wsffi::spl_dlopen);
     insert_simple!("spl_backend_plugin_run_v1", wsffi::spl_backend_plugin_run_v1);
+    insert_simple!("spl_backend_plugin_describe_v1", wsffi::spl_backend_plugin_describe_v1);
     insert_simple!("spl_dlopen_checked", wsffi::spl_dlopen_checked);
     insert_simple!("spl_dlsym", wsffi::spl_dlsym);
     insert_simple!("spl_dlsym_checked", wsffi::spl_dlsym_checked);

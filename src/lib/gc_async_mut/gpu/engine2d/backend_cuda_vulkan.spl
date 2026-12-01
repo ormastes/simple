@@ -13,12 +13,12 @@
 
 use std.gc_async_mut.gpu.engine2d.backend.{RenderBackend, Engine2DReadback, engine2d_readback, engine2d_readback_with_identity}
 use std.gc_async_mut.gpu.engine2d.backend_probe.{BackendProbeResult, BackendStatus, backend_probe_initialized}
-use std.gc_async_mut.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_device_name}
+use std.gc_async_mut.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session_with_retry, cuda_shared_session_error, cuda_device_name}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{
     VulkanBackend,
     vulkan_set_pending_wait_semaphore, vulkan_take_pending_wait_semaphore
 }
-use std.gc_async_mut.gpu.engine2d.vulkan_session.{vulkan_shared_session}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{vulkan_shared_session, vulkan_shared_session_with_retry}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
 use std.gc_async_mut.gpu.engine2d.draw_ir_glass_material.{Engine2dGlassMaterialConfig}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch}
@@ -45,12 +45,22 @@ val _VK_EXTERNAL_FB_USAGE: i64 = 0x83
 val _VK_FENCE_TIMEOUT_NS: i64 = 5000000000
 
 pub fn probe_cuda_vulkan_2d() -> BackendProbeResult:
-    """Probe whether CUDA + Vulkan zero-copy external memory/semaphore interop is supported."""
+    """Probe whether CUDA + Vulkan zero-copy external memory/semaphore interop
+    is supported. ONE vkCreateDevice attempt (auto/candidate probes)."""
+    _probe_cuda_vulkan_2d(false)
+
+pub fn probe_cuda_vulkan_2d_with_retry() -> BackendProbeResult:
+    """probe_cuda_vulkan_2d() for a caller that named cuda_vulkan: a transient
+    vkCreateDevice VK_ERROR_INITIALIZATION_FAILED is retried
+    (vulkan_shared_session_with_retry)."""
+    _probe_cuda_vulkan_2d(true)
+
+fn _probe_cuda_vulkan_2d(vk_retry: bool) -> BackendProbeResult:
     if not vulkan_sffi_is_available():
         return BackendProbeResult.unavailable("cuda_vulkan", "Vulkan runtime unavailable for cuda_vulkan interop")
-    val vk_sess = vulkan_shared_session()
+    val vk_sess = if vk_retry: vulkan_shared_session_with_retry() else: vulkan_shared_session()
     if not vk_sess.is_valid():
-        val err = vulkan_sffi_last_error()
+        val err = if vk_sess.init_error != "": vk_sess.init_error else: vulkan_sffi_last_error()
         return BackendProbeResult.unavailable("cuda_vulkan", if err != "": err else: "Vulkan shared session unavailable for cuda_vulkan interop")
     if not vulkan_sffi_supports_external_interop():
         return BackendProbeResult.unavailable("cuda_vulkan", "Vulkan external memory/semaphore FD interop unavailable")
@@ -536,20 +546,23 @@ impl RenderBackend for CudaVulkanBackend:
             self.last_error = "invalid cuda_vulkan framebuffer dimensions"
             self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
             return false
-        val probe = probe_cuda_vulkan_2d()
+        # init() runs only for a caller that created cuda_vulkan by name, so a
+        # transient vkCreateDevice failure is retried; candidate probes fail
+        # fast before reaching here (Engine2D._probe_backend_viable_ctx).
+        val probe = probe_cuda_vulkan_2d_with_retry()
         if not backend_probe_initialized(probe):
             self.last_probe = probe
             self.last_error = probe.reason
             return false
-        val vk_sess = vulkan_shared_session()
+        val vk_sess = vulkan_shared_session_with_retry()
         if not vk_sess.is_valid():
             val vk_err = vulkan_sffi_last_error()
             self.last_error = if vk_err != "": vk_err else: "shared Vulkan session failed"
             self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
             return false
-        val cuda_sess = cuda_shared_session()
+        val cuda_sess = cuda_shared_session_with_retry()
         if not cuda_sess.is_valid():
-            self.last_error = "shared CUDA session failed"
+            self.last_error = "shared CUDA session failed: " + cuda_shared_session_error()
             self.last_probe = BackendProbeResult.failed("cuda_vulkan", self.last_error)
             return false
         val byte_size = (width as i64) * (height as i64) * 4
@@ -794,4 +807,4 @@ impl RenderBackend for CudaVulkanBackend:
     fn width() -> i32: self.w
     fn height() -> i32: self.h
 
-export CudaVulkanBackend, probe_cuda_vulkan_2d
+export CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry

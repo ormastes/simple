@@ -37,6 +37,13 @@ fn guard_nonnull_receiver<M: Module>(
     // it on needs every seed struct producer moved to rt_struct_alloc, plus a
     // cost check of a locked hash lookup per field access.
     // doc/08_tracking/bug/seed_field_receiver_guard_neutralized_and_predicate_unlinkable_2026-10-24.md
+    if crate::codegen::jit_sandbox::sandbox_state_addr(ctx.func).is_some() {
+        // Sandboxed module: a nil receiver is a returned trap code, never a
+        // SIGSEGV in the host process.
+        let call_conv = ctx.module.isa().default_call_conv();
+        crate::codegen::jit_sandbox::emit_low_pointer_guard(builder, call_conv, receiver);
+        return Ok(());
+    }
     if std::env::var("SIMPLE_SEED_FIELD_GUARD").is_err() {
         return Ok(());
     }
@@ -51,6 +58,7 @@ fn guard_nonnull_receiver<M: Module>(
     builder.seal_block(err_block);
     let (msg_ptr, msg_len) = create_string_constant(ctx, builder, "runtime error: invalid field receiver")?;
     call_runtime_2_void(ctx, builder, "rt_eprintln_str", msg_ptr, msg_len);
+    crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
     builder.ins().trap(TrapCode::unwrap_user(12));
 
     builder.switch_to_block(ok_block);

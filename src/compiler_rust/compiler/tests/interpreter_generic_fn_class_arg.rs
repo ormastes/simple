@@ -383,3 +383,25 @@ impl Box<T>:\n    static fn make(v: T) -> i64:\n        1\n\n    static fn make(
 fn main() -> i64:\n    Box__make(Other(k: 1)) * 10 + Box__make(Thing(n: 1))\n";
     assert_eq!(run_program(main), Ok(12));
 }
+
+#[test]
+fn mangled_static_method_of_a_generic_enum_sees_the_enum_type_parameter() {
+    // Enums are not in the `classes` table: `T` was compared as a class name
+    // and `Opt__make(Other(..))` failed "selects none of the overloads".
+    let main = "class Other:\n    k: i64\n\nclass Thing:\n    n: i64\n\n\
+enum Opt<T>:\n    Has(T)\n    Nope\n\n    static fn make(v: T) -> i64:\n        1\n\n    static fn make(t: Thing) -> i64:\n        2\n\n\
+fn main() -> i64:\n    Opt__make(Other(k: 1)) * 100 + Opt__make(Thing(n: 1)) * 10 + Opt__make(5)\n";
+    assert_eq!(run_program(main), Ok(121));
+}
+
+#[test]
+fn mangled_static_method_of_a_concrete_enum_still_rejects_a_wrong_class() {
+    let main = "class Other:\n    k: i64\n\nclass Thing:\n    n: i64\n\nclass Gadget:\n    g: i64\n\n\
+enum Kind:\n    A\n    B\n\n    static fn only(t: Thing) -> i64:\n        3\n\n    static fn only(o: Other) -> i64:\n        4\n\n\
+fn main() -> i64:\n    Kind__only(Gadget(g: 1))\n";
+    let result = run_program(main);
+    assert!(
+        matches!(&result, Err(e) if e.contains("selects none of the overloads")),
+        "a class no overload declares must still be rejected: {result:?}"
+    );
+}

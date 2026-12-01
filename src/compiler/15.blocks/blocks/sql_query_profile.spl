@@ -1,0 +1,133 @@
+# SQL query profile: one shared entry for inline `sql{...}` blocks and external
+# `.sql` files. Framing (comments, quoted strings, placeholders) is normalized
+# here. Hard errors (diagnostics) are only what the profile detects reliably:
+# empty query and unterminated quote. The embedded engine's parser supports a
+# SUBSET of SQL (no "Ident" quoting, /* */ comments, `::` casts, `||`, and it
+# ignores trailing input), so its failures are reported as non-fatal warnings.
+# Quotes ' and " (doubled-quote escapes) protect their content; -- and /* */
+# comments are stripped outside quotes; $N, :name and ? placeholders are recorded.
+
+use compiler.blocks.value.{SqlQuery, SqlKind, SqlParam}
+use compiler.blocks.builtin_blocks_helpers.{sql_query_kind}
+use std.io_runtime.{file_read, file_exists}
+use std.nogc_sync_mut.db.dbfs_engine.sql_parser.{sql_parse}
+
+pub struct SqlProfileResult:
+    """Normalized profile result. origin_kind/origin are provenance only and
+    are excluded from block/file equivalence."""
+    origin_kind: text
+    origin: text
+    query: SqlQuery
+    normalized: text
+    diagnostics: [text]
+    warnings: [text]
+
+fn _sql_is_alpha(c: text) -> bool:
+    (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+
+fn _sql_is_digit(c: text) -> bool:
+    c >= "0" and c <= "9"
+
+fn _sql_is_space(c: text) -> bool:
+    c == " " or c == "\t" or c == "\n" or c == "\r"
+
+@allow(primitive_api)  # profile entry takes raw SQL text plus origin tags
+pub fn sql_query_profile(source: text, origin_kind: text, origin: text) -> SqlProfileResult:
+    val n = source.byte_len()
+    var norm = ""
+    var bound = ""
+    var params: [SqlParam] = []
+    var diags: [text] = []
+    var warns: [text] = []
+    var pending_space = false
+    var quote = ""
+    var i: i64 = 0
+    while i < n:
+        val c = source.substring(i, i + 1)
+        val nxt = if i + 1 < n: source.substring(i + 1, i + 2) else: ""
+        if quote != "":
+            norm = norm + c
+            bound = bound + c
+            if c == quote and nxt == quote:
+                norm = norm + nxt
+                bound = bound + nxt
+                i = i + 1
+            elif c == quote:
+                quote = ""
+            i = i + 1
+            continue
+        if c == "-" and nxt == "-":
+            while i < n and source.substring(i, i + 1) != "\n":
+                i = i + 1
+            pending_space = true
+            continue
+        if c == "/" and nxt == "*":
+            i = i + 2
+            while i < n and not (source.substring(i, i + 1) == "*" and i + 1 < n and source.substring(i + 1, i + 2) == "/"):
+                i = i + 1
+            i = i + 2
+            pending_space = true
+            continue
+        if _sql_is_space(c):
+            pending_space = true
+            i = i + 1
+            continue
+        if pending_space and norm != "":
+            norm = norm + " "
+            bound = bound + " "
+        pending_space = false
+        if c == "'" or c == "\"":
+            quote = c
+            norm = norm + c
+            bound = bound + c
+            i = i + 1
+            continue
+        if c == ":" and nxt == ":":
+            norm = norm + "::"
+            bound = bound + "::"
+            i = i + 2
+            continue
+        var is_param = false
+        var j = i + 1
+        if c == "?":
+            is_param = true
+        elif c == "$" and _sql_is_digit(nxt):
+            while j < n and _sql_is_digit(source.substring(j, j + 1)):
+                j = j + 1
+            is_param = true
+        elif c == ":" and _sql_is_alpha(nxt):
+            while j < n and (_sql_is_alpha(source.substring(j, j + 1)) or _sql_is_digit(source.substring(j, j + 1))):
+                j = j + 1
+            is_param = true
+        if is_param:
+            val name = source.substring(i, j)
+            params.push(SqlParam(name: name, position: params.len()))
+            norm = norm + name
+            bound = bound + "?"
+            i = j
+            continue
+        norm = norm + c
+        bound = bound + c
+        i = i + 1
+    if quote != "":
+        diags.push("unterminated string literal")
+    while norm.ends_with(";"):
+        norm = norm.substring(0, norm.byte_len() - 1).trim()
+        bound = bound.substring(0, bound.byte_len() - 1).trim()
+    if norm == "":
+        diags.push("Empty SQL query")
+    val kind = sql_query_kind(norm)
+    val checked = kind == SqlKind.Select or kind == SqlKind.Insert or kind == SqlKind.Update or kind == SqlKind.Delete
+    if diags.len() == 0 and checked:
+        match sql_parse(bound):
+            case Ok(_): pass
+            case Err(message): warns.push(message)
+    val query = SqlQuery(raw: source.trim(), kind: kind, tables: [], columns: [], params: params)
+    SqlProfileResult(origin_kind: origin_kind, origin: origin, query: query, normalized: norm, diagnostics: diags, warnings: warns)
+
+@allow(primitive_api)  # external `.sql` entry addressed by file path
+pub fn sql_query_profile_file(path: text) -> SqlProfileResult:
+    if not file_exists(path):
+        val query = SqlQuery(raw: "", kind: SqlKind.Other, tables: [], columns: [], params: [])
+        return SqlProfileResult(origin_kind: "file", origin: path, query: query, normalized: "", diagnostics: ["cannot read SQL file"], warnings: [])
+    sql_query_profile(file_read(path), "file", path)

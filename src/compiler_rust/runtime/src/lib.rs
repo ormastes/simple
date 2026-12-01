@@ -55,6 +55,7 @@ mod runtime_export_scan;
 mod runtime_signature_scan;
 
 pub mod hir_core;
+pub mod sandbox_exit;
 pub mod loader;
 pub mod aop;
 pub mod async_runtime;
@@ -1091,6 +1092,11 @@ pub use value::{
     rt_typed_words_i64_push,
     rt_typed_words_i64_set,
     rt_typed_words_byte_write_trap,
+    rt_array_new_with_cap_f64,
+    rt_typed_f64_at,
+    rt_typed_f64_push,
+    rt_typed_f64_set,
+    rt_typed_f64_store_type_trap,
     rt_for_iterable,
     rt_index_get,
     rt_get,

@@ -24,7 +24,7 @@ End-to-end over the public owners only: one target-neutral `HirCfgDeclV1` list p
 | Design | doc/05_design/generic_rr_hir_variant_obj.md |
 | Research | doc/01_research/local/generic_rr_hir_variant_obj.md |
 | Source | `test/03_system/compiler/feature/generic_rr_hir_variant_obj_spec.spl` |
-| Updated | 2026-11-01 |
+| Updated | 2026-12-01 |
 | Generator | `simple spipe-docgen` (Simple) |
 
 ## Overview
@@ -41,6 +41,50 @@ Evidence: Rust-seed interpreter runs only (attributed to the seed; the positive 
 decode control is seed-RED because the seed misreads the envelope).
 NFR-GRR-001 (first object within 10 s) is a live worker measurement and is
 deliberately not asserted here; see the test plan for its command.
+
+## Purpose and audience
+
+Purpose: prove at system level that a generic template edit invalidates
+exactly the objects it must (the template object, and every caller only for
+signature and bound edits) across target partitions, and that HIR-variant
+object keys stay distinct per target.
+
+Audience: compiler engineers on the generic RR / HIR-variant object lane and
+reviewers of its invalidation exactness.
+
+Scope: the public owners from cfg projection to the generic invalidation
+plan. Persistence and the native object path are out of scope.
+
+## Assumptions and preconditions
+
+All inputs are built in memory; no disk is touched. Both target partitions
+(linux, windows) are projected from one target-neutral declaration list.
+
+## Operator workflow
+
+1. Run `bin/simple test test/03_system/compiler/feature/generic_rr_hir_variant_obj_spec.spl`.
+2. Measure decision/condition coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/generic_rr_hir_variant_obj.md
+Plan: doc/03_plan/sys_test/generic_rr_hir_variant_obj.md
+Architecture: doc/04_architecture/generic_rr_hir_variant_obj.md
+Design: doc/05_design/generic_rr_hir_variant_obj.md
+
+## Compatibility and limitations
+
+Unsupported: NFR-GRR-001 timing and on-disk RR persistence; both are owned
+elsewhere (see Evidence above).
+
+## Verification guidance and troubleshooting
+
+Each scenario asserts the affected set; an over-wide set means a facet leaked
+into an unrelated read, an under-wide set means a caller read was not
+recorded. Recovery is to rebuild the RR shards from the forward manifests,
+which the concurrent-rebuild scenario proves is order-independent.
 
 ## Scenarios
 
@@ -78,7 +122,7 @@ expect(plan.affected_partitions).to_equal([part(linux())])
 
 - Retype a Pair field and plan (REQ-GRR-002)
    - Expected: plan.accepted is true
-   - Expected: plan.affected.len() equals `3`
+   - Expected: plan.affected.len() equals `3)  # oracle: the template object plus callers C1 and C2`
    - Expected: ids(plan.affected) contains `pkg_b.C1`
    - Expected: ids(plan.affected) contains `pkg_b.C2`
    - Expected: ids(plan.affected) does not contain `pkg_c.D`
@@ -95,7 +139,7 @@ Reproduction: this block contains the complete executable scenario source.
 step("Retype a Pair field and plan (REQ-GRR-002)")
 val plan = plan_edit(entry("i64", "trait:pkg_a.Eq", "body-v1"))
 expect(plan.accepted).to_equal(true)
-expect(plan.affected.len()).to_equal(3)
+expect(plan.affected.len()).to_equal(3)  # oracle: the template object plus callers C1 and C2
 expect(ids(plan.affected).contains("pkg_b.C1")).to_equal(true)
 expect(ids(plan.affected).contains("pkg_b.C2")).to_equal(true)
 expect(ids(plan.affected).contains("pkg_c.D")).to_equal(false)
@@ -111,7 +155,7 @@ expect(ids(plan.affected).contains("app-windows")).to_equal(false)
 - Change the Pair bound and plan (REQ-GRR-003)
    - Expected: plan.accepted is true
    - Expected: plan.changed_facets equals `[GENERIC_FACET_BOUND_V1]`
-   - Expected: plan.affected.len() equals `3`
+   - Expected: plan.affected.len() equals `3)  # oracle: the template object plus callers C1 and C2`
    - Expected: ids(plan.affected) contains `pkg_a.Pair#object`
    - Expected: ids(plan.affected) contains `pkg_b.C1`
    - Expected: ids(plan.affected) contains `pkg_b.C2`
@@ -130,7 +174,7 @@ step("Change the Pair bound and plan (REQ-GRR-003)")
 val plan = plan_edit(entry("Second", "trait:pkg_a.Ord", "body-v1"))
 expect(plan.accepted).to_equal(true)
 expect(plan.changed_facets).to_equal([GENERIC_FACET_BOUND_V1])
-expect(plan.affected.len()).to_equal(3)
+expect(plan.affected.len()).to_equal(3)  # oracle: the template object plus callers C1 and C2
 expect(ids(plan.affected).contains("pkg_a.Pair#object")).to_equal(true)
 expect(ids(plan.affected).contains("pkg_b.C1")).to_equal(true)
 expect(ids(plan.affected).contains("pkg_b.C2")).to_equal(true)
@@ -214,8 +258,8 @@ expect(result.affected[0].partition_id == part(linux())).to_equal(false)
 - Plan a comment-only edit that moves the source digest but no facet (REQ-GRR-006)
    - Expected: new_e.source_digest == old_entry().source_digest is false
    - Expected: plan.accepted is true
-   - Expected: plan.changed_facets.len() equals `0`
-   - Expected: plan.affected.len() equals `0`
+   - Expected: plan.changed_facets.len() equals `0)  # oracle: a comment edit moves no facet`
+   - Expected: plan.affected.len() equals `0)  # oracle: no facet moved, so nothing is invalidated`
 
 
 <details>
@@ -230,8 +274,8 @@ val new_e = unrelated_entry()
 expect(new_e.source_digest == old_entry().source_digest).to_equal(false)
 val plan = plan_edit(new_e)
 expect(plan.accepted).to_equal(true)
-expect(plan.changed_facets.len()).to_equal(0)
-expect(plan.affected.len()).to_equal(0)
+expect(plan.changed_facets.len()).to_equal(0)  # oracle: a comment edit moves no facet
+expect(plan.affected.len()).to_equal(0)  # oracle: no facet moved, so nothing is invalidated
 ```
 
 </details>
@@ -243,7 +287,7 @@ expect(plan.affected.len()).to_equal(0)
 - Stage the C1 edit twice concurrently from one prior, then replay (REQ-GRR-007)
    - Expected: a.accepted is true
    - Expected: encode_all(a.shards) equals `encode_all(b.shards)`
-   - Expected: a.shards.len() equals `2`
+   - Expected: a.shards.len() equals `2)  # oracle: one shard per target partition`
    - Expected: encode_all(replay.shards) equals `encode_all(a.shards)`
 
 
@@ -260,7 +304,7 @@ val a = stage_reverse_shards_v1(prior, Some(c1_old()), c1_new(), true)
 val b = stage_reverse_shards_v1(prior, Some(c1_old()), c1_new(), true)
 expect(a.accepted).to_equal(true)
 expect(encode_all(a.shards)).to_equal(encode_all(b.shards))
-expect(a.shards.len()).to_equal(2)
+expect(a.shards.len()).to_equal(2)  # oracle: one shard per target partition
 val replay = stage_reverse_shards_v1(a.shards, Some(c1_new()), c1_new(), true)
 expect(encode_all(replay.shards)).to_equal(encode_all(a.shards))
 ```
@@ -309,8 +353,8 @@ expect(generic_template_section_decode_v1(section).ok).to_equal(true)
 #### derives two distinct deterministic keys for one module (REQ-GRR-009)
 
 - Key the module for linux and windows from the same HIR, twice (REQ-GRR-009)
-   - Expected: kl.len() equals `64`
-   - Expected: kw.len() equals `64`
+   - Expected: kl.len() equals `64)  # oracle: sha256 hex width`
+   - Expected: kw.len() equals `64)  # oracle: sha256 hex width`
    - Expected: kl == kw is false
    - Expected: hir_variant_object_key_v1(MODULE, projection(linux(), "w-v1"), TOOLCHAIN) equals `kl`
    - Expected: hir_variant_object_key_v1(MODULE, projection(windows(), "w-v1"), TOOLCHAIN) equals `kw`
@@ -327,8 +371,8 @@ Reproduction: this block contains the complete executable scenario source.
 step("Key the module for linux and windows from the same HIR, twice (REQ-GRR-009)")
 val kl = hir_variant_object_key_v1(MODULE, projection(linux(), "w-v1"), TOOLCHAIN)
 val kw = hir_variant_object_key_v1(MODULE, projection(windows(), "w-v1"), TOOLCHAIN)
-expect(kl.len()).to_equal(64)
-expect(kw.len()).to_equal(64)
+expect(kl.len()).to_equal(64)  # oracle: sha256 hex width
+expect(kw.len()).to_equal(64)  # oracle: sha256 hex width
 expect(kl == kw).to_equal(false)
 expect(hir_variant_object_key_v1(MODULE, projection(linux(), "w-v1"), TOOLCHAIN)).to_equal(kl)
 expect(hir_variant_object_key_v1(MODULE, projection(windows(), "w-v1"), TOOLCHAIN)).to_equal(kw)
@@ -357,3 +401,44 @@ expect(part(linux()) == part(windows())).to_equal(false)
 
 
 </details>
+
+<!-- sspec-maintain:traceability:start -->
+## Traceability
+
+Requirements covered by the scenarios in this manual:
+
+- `REQ-GRR-001`
+- `REQ-GRR-002`
+- `REQ-GRR-003`
+- `REQ-GRR-004`
+- `REQ-GRR-005`
+- `REQ-GRR-006`
+- `REQ-GRR-007`
+- `REQ-GRR-008`
+- `REQ-GRR-009`
+<!-- sspec-maintain:traceability:end -->
+
+<!-- sspec-maintain:provenance:start -->
+## Generation history
+
+- Canonical SPipe generation for source `75de7cac33b32ce6b69caf0696234fe1d6d530ae6d6b26d036ad4fd18c5b97e1`; maintenance tool `1`, rules `ssdoc-rules/1`.
+
+Source SHA-256: `75de7cac33b32ce6b69caf0696234fe1d6d530ae6d6b26d036ad4fd18c5b97e1`.
+<!-- sspec-maintain:provenance:end -->
+
+<!-- sspec-maintain:scorecard:start -->
+## SSpec documentization scorecard
+
+Source SHA-256: `75de7cac33b32ce6b69caf0696234fe1d6d530ae6d6b26d036ad4fd18c5b97e1`  
+Analyzer: `1`; rules: `ssdoc-rules/1`  
+Raw score: **100/100**; effective score: **100/100**; blockers: **0**.
+
+SSpec documentization score: 100/100
+source: 03_system/compiler/feature/generic_rr_hir_variant_obj_spec.spl
+mirror: doc/06_spec/03_system/compiler/feature/generic_rr_hir_variant_obj_spec.md (current)
+findings: 0 blockers: 0
+  narrative=100 structure=100 oracle=100
+  traceability=100 evidence=100 coverage=100 maintainability=100
+  cache=not-used suppressed=0
+  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
+<!-- sspec-maintain:scorecard:end -->

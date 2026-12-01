@@ -749,6 +749,7 @@ mod interpreter_branch_coverage {
                 dest: None,
                 receiver: VReg(0),
                 vtable_slot: 0,
+                trait_name: None,
                 param_types: vec![],
                 return_type: TypeId::VOID,
                 args: vec![],

@@ -23,9 +23,62 @@ impl<'a> MirLowerer<'a> {
         let outer_lambda_params = self.lambda_param_types.len();
         self.lambda_param_types
             .extend(param_local_indices.iter().copied().zip(params.iter().map(|(_, ty)| *ty)));
-        let body_reg = self.lower_expr(body);
+        // A `return` in the body leaves the lambda, not the enclosing function,
+        // and a `defer` in the body belongs to the lambda: it runs on each of
+        // the lambda's exits (here and in `lower_lambda_return`) and is popped
+        // before the parent resumes, so the parent's exits never run it.
+        let defer_depth = self.state.try_defer_stack()?.len();
+        self.lambda_frames.push(super::lowering_core::LambdaFrame {
+            return_type: crate::codegen::lambda_outlined_return_type(body.ty),
+            body_type: body.ty,
+            defer_depth,
+        });
+        let body_reg = self
+            .lower_expr(body)
+            .and_then(|reg| self.emit_deferred_blocks_from(defer_depth).map(|()| reg));
+        self.lambda_frames.pop();
+        self.state.try_defer_stack_mut()?.truncate(defer_depth);
         self.lambda_param_types.truncate(outer_lambda_params);
         let body_reg = body_reg?;
+
+        // HIR drops a lambda's locals (its params and any `val` in a block
+        // body) once the body is lowered, so their indices can lie past the
+        // enclosing function's local table. The backends infer "implicit param
+        // slots" as `max(LocalAddr index) + 1 - (params + locals)`
+        // (`codegen::shared::implicit_local_param_slots`), so one such index
+        // shifted EVERY local of the enclosing function onto its neighbour's
+        // Cranelift variable: `val s: f64 = e.reduce(0.0, \acc, x: x)` stored
+        // into the `[f64]` local's i64 slot and read back 0.0, and an `[i64]`
+        // local after an `[f32]` reduce read as 0. Declare the indices the
+        // lambda's blocks use so the count stays exact.
+        // doc/08_tracking/bug/array_reduce_f64_returns_box_bits_native_2026-12-01.md
+        self.with_func(|func, _| {
+            let max_index = func
+                .blocks
+                .iter()
+                .filter(|block| block.id.0 >= body_block.0)
+                .flat_map(|block| block.instructions.iter())
+                .filter_map(|inst| match inst {
+                    MirInst::LocalAddr { local_index, .. } => Some(*local_index),
+                    _ => None,
+                })
+                .max();
+            if let Some(max_index) = max_index {
+                while func.params.len() + func.locals.len() <= max_index {
+                    let index = func.params.len() + func.locals.len();
+                    let ty = param_local_indices
+                        .iter()
+                        .position(|&p| p == index)
+                        .map_or(TypeId::ANY, |i| params[i].1);
+                    func.locals.push(crate::mir::function::MirLocal {
+                        name: format!("$lambda_local_{index}"),
+                        ty,
+                        kind: crate::mir::effects::LocalKind::Local,
+                        is_ghost: false,
+                    });
+                }
+            }
+        })?;
 
         // Add return terminator to body block
         self.with_func(|func, current_block| {
@@ -115,8 +168,11 @@ impl<'a> MirLowerer<'a> {
         let body_block = self.with_func(|func, _| func.new_block())?;
         self.set_current_block(body_block)?;
 
-        // Lower body expression INTO the body_block
-        let body_reg = self.lower_expr(body)?;
+        // Lower body expression INTO the body_block. It is outlined into its
+        // own function, so an enclosing lambda's or inlined example's return
+        // scope must not route a `return` in it (a jump to the example exit
+        // would pull the parent's blocks into the outlined body).
+        let body_reg = self.lower_outlined_body_expr(body)?;
 
         // Add return terminator to body_block
         self.with_func(|func, current_block| {
@@ -144,8 +200,11 @@ impl<'a> MirLowerer<'a> {
         let body_block = self.with_func(|func, _| func.new_block())?;
         self.set_current_block(body_block)?;
 
-        // Lower body expression INTO the body_block
-        let body_reg = self.lower_expr(body)?;
+        // Lower body expression INTO the body_block. It is outlined into its
+        // own function, so an enclosing lambda's or inlined example's return
+        // scope must not route a `return` in it (a jump to the example exit
+        // would pull the parent's blocks into the outlined body).
+        let body_reg = self.lower_outlined_body_expr(body)?;
 
         // Add return terminator to body_block
         self.with_func(|func, current_block| {
@@ -192,5 +251,17 @@ impl<'a> MirLowerer<'a> {
             block.instructions.push(MirInst::ActorSpawn { dest, body_block });
             dest
         })
+    }
+}
+
+impl<'a> MirLowerer<'a> {
+    /// Lower a generator/future body with the enclosing return scopes hidden.
+    fn lower_outlined_body_expr(&mut self, body: &HirExpr) -> MirLowerResult<VReg> {
+        let lambda_frames = std::mem::take(&mut self.lambda_frames);
+        let example_scopes = std::mem::take(&mut self.example_scopes);
+        let result = self.lower_expr(body);
+        self.lambda_frames = lambda_frames;
+        self.example_scopes = example_scopes;
+        result
     }
 }

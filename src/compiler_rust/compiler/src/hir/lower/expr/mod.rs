@@ -293,6 +293,19 @@ impl Lowerer {
         }
     }
 
+    /// `Class.m` and its return type for a bare `Class__m` that spells a
+    /// declared static method.
+    fn static_method_by_bare_name(&self, name: &str) -> Option<(String, TypeId)> {
+        name.match_indices("__").find_map(|(at, _)| {
+            let dotted = format!("{}.{}", &name[..at], &name[at + 2..]);
+            if !self.static_method_names.contains(&dotted) {
+                return None;
+            }
+            let ty = *self.globals.get(&dotted)?;
+            Some((dotted, ty))
+        })
+    }
+
     fn validate_option_unwrap_or_args(&self, receiver: &HirExpr, hir_args: &[HirExpr]) -> LowerResult<()> {
         use crate::hir::lower::option_pattern_shape_diag::SHAPE_ERROR_TAG;
         if hir_args.len() != 1 || self.has_declared_user_method(receiver.ty, "unwrap_or") {
@@ -795,6 +808,14 @@ impl Lowerer {
             let symbol = self.import_alias_symbol(name);
             Ok(HirExpr {
                 kind: HirExprKind::Global(symbol),
+                ty,
+            })
+        } else if let Some((dotted, ty)) = self.static_method_by_bare_name(name) {
+            // `Class__m` is the name the interpreter registers a static method
+            // under; it is the same function as `Class.m`, so the call takes
+            // that symbol and its return type.
+            Ok(HirExpr {
+                kind: HirExprKind::Global(dotted),
                 ty,
             })
         } else {
@@ -1759,6 +1780,9 @@ impl Lowerer {
             }
             None => self.lower_call_args(args, ctx)?,
         };
+        // Source arguments for the name-keyed per-slot checks; `None` once
+        // named arguments have been bound into declared slot order.
+        let mut row_args: Option<&[ast::Argument]> = Some(args);
         // Use the concrete receiver owner in the default lookup.  A bare
         // method-name table would let same-named methods on unrelated classes
         // supply each other's defaults.  MethodCall args exclude the receiver,
@@ -1771,6 +1795,15 @@ impl Lowerer {
                     .cloned() {
                     self.fill_omitted_default_args(&key, &params, &mut hir_args, ctx)?;
                 }
+            }
+        } else if !args.iter().any(|arg| matches!(arg.value, Expr::Spread(_))) {
+            let owner = self.module.types.get_type_name(receiver_hir.ty).map(|s| s.to_string());
+            let (bound, reordered) = self.bind_named_method_args(owner.as_deref(), method, args, hir_args, ctx)?;
+            hir_args = bound;
+            if reordered {
+                // `hir_args` is now in declared slot order: the per-slot
+                // checks below must not re-map it through the source names.
+                row_args = None;
             }
         }
 
@@ -1835,7 +1868,7 @@ impl Lowerer {
                         .is_some_and(|decl_file| *decl_file == self.current_file);
                 if has_u8_array_arg {
                     if let Some(row) = self.method_param_array_elems.get(&format!("{bare_owner}.{method}")) {
-                        self.reject_u8_arrays_in_row(row, Some(args), &hir_args, &format!("{bare_owner}.{method}"))?;
+                        self.reject_u8_arrays_in_row(row, row_args, &hir_args, &format!("{bare_owner}.{method}"))?;
                     }
                 }
                 if declared_here || has_float_arg {
@@ -1859,7 +1892,7 @@ impl Lowerer {
             }
             if has_float_arg || has_u8_array_arg {
                 if let Some((trait_name, names, array_row)) = self.trait_method_param_rows(&receiver_hir, method, ctx) {
-                    self.reject_u8_arrays_in_row(&array_row, Some(args), &hir_args, &format!("{trait_name}.{method}"))?;
+                    self.reject_u8_arrays_in_row(&array_row, row_args, &hir_args, &format!("{trait_name}.{method}"))?;
                     if positional {
                         for (i, (arg, name)) in hir_args.iter().zip(names.iter()).enumerate() {
                             if let Some(pty) = name.as_deref().and_then(|n| self.module.types.lookup(n)) {

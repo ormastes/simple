@@ -1,44 +1,182 @@
-"""P4: reweave from the immutable pre-advice base body (idempotent, no stacking)."""
+"""
+# Forward-advice weaving from an immutable base body
 
-use std.spec.{describe, it, expect}
+## Purpose and audience
+
+Purpose: document and pin the incremental half of
+`src/compiler/35.semantics/aspect_weave.spl`. A forwarder's pre-advice BASE
+body is recorded once per join-point body digest; when a pointcut or the
+advice list changes, the forwarder is rebuilt as base body plus the ordered
+advice, so advice never stacks on an already-woven body. The same file turns
+validated aspect contracts into weave claims and applies one claim to one
+module; both filters are pinned here.
+
+Scope: the base-body store, `aspect_weave_from_base_v1`,
+`aspect_forward_weave_contract_claims_v1` and
+`weave_forward_advice_claim_in_module_v1`. Registry-driven validation is
+covered by `aspect_weave_spec.spl`.
+
+Audience: compiler engineers working on the aspect cache
+(P4 incremental weave) and reviewers checking that a reweave is idempotent.
+
+## Assumptions and preconditions
+
+The function is lowered from real source, and a join point is a pure
+forwarder (its body only delegates). Contracts were already validated by the
+aspect validator; this layer only filters them.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/semantics/aspect_weave_base_v1_spec.spl`.
+2. Measure decision/condition coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/dir_tldr_aspect.md
+Plan: doc/03_plan/compiler/cache/generic_aop_macro_semantic_cache_plan_2026-10-24.md (P4)
+Architecture: doc/04_architecture/compiler/aspect_dynload/typed_facet_pipeline_2026-08-22.md
+Design: doc/05_design/compiler/cache/aspect_tldr_async_trace.md
+
+## Compatibility and limitations
+
+Unsupported: weaving into a function that is not a pure forwarder; such a
+function (or a missing base) is returned unchanged and the existing path
+owns it. Only `forward` join points in `static` mode are claimed.
+
+## Verification guidance and troubleshooting
+
+Each scenario compares statement counts against the unwoven forwarder: one
+extra statement per advice. If a count grows on every reweave, advice is
+stacking on a woven body: check that the base was recorded before the first
+weave. Recovery is to drop the stored base and re-record it from the
+lowered source.
+
+Requirement ids: REQ-AOP-WEAVE-BASE-001 (reweave from base, no stacking),
+REQ-AOP-WEAVE-BASE-002 (claim filtering), REQ-AOP-WEAVE-BASE-003 (per-module
+claim application).
+"""
+
+# @manual_section: incremental forward weave
+
+use std.spec.*
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
 use compiler.hir.hir_types.*
 use compiler.hir.hir_definitions.*
 use compiler.common.config.{Logger}
+use compiler.semantics.join_point_model.{ForwardJoinPoint}
+use compiler.semantics.aspect_validation.{AspectContractClaimV1}
 use compiler.semantics.aspect_weave.{aspect_weave_base_bodies_new_v1,
-    aspect_weave_base_record_v1, aspect_weave_from_base_v1}
+    aspect_weave_base_record_v1, aspect_weave_from_base_v1,
+    aspect_forward_weave_contract_claims_v1, weave_forward_advice_claim_in_module_v1,
+    AspectForwardWeaveClaimV1}
 
 val SRC = "fn submit_impl(n: i64) -> i64:\n    n + 1\n\nfn submit_view(n: i64) -> i64:\n    submit_impl(n)\n"
 
-fn base_view() -> HirFunction:
+fn lowered() -> HirModule:
     val module = parse_full_frontend(SRC, "wb_probe.spl", "wb_probe", Logger(level: 0))
     var lowering = HirLowering.with_filename("wb_probe.spl")
-    val hir = lowering.lower_module(module)
+    lowering.lower_module(module)
+
+fn named(hir: HirModule, name: text) -> HirFunction:
     var out = hir.functions[hir.functions.keys()[0]]
     for sym in hir.functions.keys():
-        if hir.functions[sym].name == "submit_view":
+        if hir.functions[sym].name == name:
             out = hir.functions[sym]
     out
 
-describe "aspect_weave_from_base_v1":
+fn base_view() -> HirFunction:
+    named(lowered(), "submit_view")
+
+fn stmts_of(hir: HirModule, name: text) -> i64:
+    named(hir, name).body.stmts.len()
+
+fn contract(path: text, advice: text, kind: text, selector: text, mode: text) -> AspectContractClaimV1:
+    AspectContractClaimV1(registry_key: "k:" + advice + ":" + selector, path: path, advice_fn: advice, kind: kind,
+        selector: selector, mode: mode, readonly: true, noalloc: true, bounded_time: true)
+
+fn forwards() -> [ForwardJoinPoint]:
+    [ForwardJoinPoint(kind: "forward", source_symbol: "submit_view", target_symbol: "submit_impl", logical_join_point_id: 1)]
+
+fn ids(keys: [text]) -> Dict<text, bool>:
+    var out: Dict<text, bool> = {}
+    for k in keys: out[k] = true
+    out
+
+describe "incremental forward weave: reweave from the base body":
     it "reweaves from the base body: advice edits never stack":
+        # @req REQ-AOP-WEAVE-BASE-001
         val base = base_view()
         val n0 = base.body.stmts.len()
+        step("Record the forwarder's base body and weave one advice")
         val store = aspect_weave_base_record_v1(aspect_weave_base_bodies_new_v1(), "d1", base.body)
         val w1 = aspect_weave_from_base_v1(store, "d1", base, ["log_a"])
-        expect(w1.body.stmts.len()).to_equal(n0 + 1)
-        # Selector/advice change: reweave the already-woven live function from base.
+        step("Change the advice list twice, each time reweaving the already-woven function from base")
         val w2 = aspect_weave_from_base_v1(store, "d1", w1, ["log_b", "log_c"])
-        expect(w2.body.stmts.len()).to_equal(n0 + 2)
         val w3 = aspect_weave_from_base_v1(store, "d1", w2, [])
+        # @capture(exec): statement counts after each reweave
+        step("Observe one statement per current advice, never accumulated")
+        expect(w1.body.stmts.len()).to_equal(n0 + 1)
+        expect(w2.body.stmts.len()).to_equal(n0 + 2)
         expect(w3.body.stmts.len()).to_equal(n0)
-    it "first recorded base wins and a missing base leaves the function unchanged":
+
+    it "keeps the first recorded base and leaves a function without a usable base unchanged":
+        # @req REQ-AOP-WEAVE-BASE-001
         val base = base_view()
         val n0 = base.body.stmts.len()
+        step("Record a base, weave it, then try to record the woven body under the same digest")
         val s1 = aspect_weave_base_record_v1(aspect_weave_base_bodies_new_v1(), "d1", base.body)
         val woven = aspect_weave_from_base_v1(s1, "d1", base, ["log_a"])
         val s2 = aspect_weave_base_record_v1(s1, "d1", woven.body)
+        step("Record a non-forwarder body as the base of another digest")
+        val impl_fn = named(lowered(), "submit_impl")
+        val s3 = aspect_weave_base_record_v1(s2, "d2", impl_fn.body)
+        # @capture(exec): statement counts for first-wins, missing and non-forwarder bases
+        step("Observe the first base wins, a missing digest and a non-forwarder base change nothing")
         expect(aspect_weave_from_base_v1(s2, "d1", base, []).body.stmts.len()).to_equal(n0)
         expect(aspect_weave_from_base_v1(s2, "missing", woven, []).body.stmts.len()).to_equal(n0 + 1)
+        expect(aspect_weave_from_base_v1(s3, "d2", impl_fn, ["log_a"]).body.stmts.len()).to_equal(impl_fn.body.stmts.len())
+
+describe "incremental forward weave: claims and per-module application":
+    it "claims only an in-scope static forward contract whose selector names a real forwarder":
+        # @req REQ-AOP-WEAVE-BASE-002
+        val scope = ids(["pkg/a.spl"])
+        val good = contract("pkg/a.spl", "log_a", "forward", "submit_view", "static")
+        step("Filter the valid contract together with one contract broken in each way")
+        val rejected = [
+            contract("pkg/a.spl", "", "forward", "submit_view", "static"),
+            contract("pkg/other.spl", "log_b", "forward", "submit_view", "static"),
+            contract("pkg/a.spl", "log_c", "around", "submit_view", "static"),
+            contract("pkg/a.spl", "log_d", "forward", "submit_view", "dynamic"),
+            contract("pkg/a.spl", "log_e", "forward", "", "static"),
+            contract("pkg/a.spl", "log_f", "forward", "no_such_fn", "static")]
+        val claims = aspect_forward_weave_contract_claims_v1(scope, forwards(), [good] + rejected)
+        val none = aspect_forward_weave_contract_claims_v1(scope, forwards(), [])
+        # @capture(exec): the surviving claims
+        step("Observe only the valid contract becomes a claim, and no contracts give no claims")
+        expect(claims.len()).to_equal(1)  # oracle: the six broken contracts are each filtered out
+        expect(claims[0].advice_fn).to_equal("log_a")
+        expect(claims[0].selector).to_equal("submit_view")
+        expect(none.len()).to_equal(0)  # oracle: no contracts were supplied
+
+    it "applies a claim to the forwarders of an in-scope module only":
+        # @req REQ-AOP-WEAVE-BASE-003
+        val hir = lowered()
+        val n_view = stmts_of(hir, "submit_view")
+        val n_impl = stmts_of(hir, "submit_impl")
+        val on_view = AspectForwardWeaveClaimV1(registry_key: "k", selector: "submit_view", advice_fn: "log_a")
+        val on_impl = AspectForwardWeaveClaimV1(registry_key: "k", selector: "submit_impl", advice_fn: "log_a")
+        step("Apply the claim with the module out of scope, then in scope, then aimed at a non-forwarder")
+        val outside = weave_forward_advice_claim_in_module_v1("key", hir, ids(["other"]), on_view)
+        val inside = weave_forward_advice_claim_in_module_v1("key", hir, ids(["key"]), on_view)
+        val not_forwarder = weave_forward_advice_claim_in_module_v1("key", hir, ids(["key"]), on_impl)
+        # @capture(exec): woven counts and statement counts
+        step("Observe only the in-scope forwarder gains the advice")
+        expect(outside.1).to_equal(0)  # oracle: the module is not in scope
+        expect(inside.1).to_equal(1)  # oracle: exactly one function is named submit_view
+        expect(stmts_of(inside.0, "submit_view")).to_equal(n_view + 1)
+        expect(not_forwarder.1).to_equal(0)  # oracle: submit_impl computes, it does not forward
+        expect(stmts_of(not_forwarder.0, "submit_impl")).to_equal(n_impl)

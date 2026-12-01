@@ -90,7 +90,7 @@ use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_last_present_copy_bytes, vulkan_sffi_last_present_copy_rects,
     vulkan_sffi_destroy_swapchain
 }
-use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession, vulkan_shared_session}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession, vulkan_shared_session, vulkan_shared_session_with_retry}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontPipelineEvidence}
 # Constants this module originally defined and still owes its consumers (the
 # gc_sync_mut facade, specs, and sibling modules) after they moved to the
@@ -917,9 +917,19 @@ impl RenderBackend for VulkanBackend:
         "vulkan"
 
     me init_shared(width: i32, height: i32) -> bool:
-        """Initialise this surface reusing the process-global VulkanSession cache."""
+        """Initialise this surface reusing the process-global VulkanSession cache.
+        ONE device attempt: auto and candidate probes use this."""
+        self._init_shared(width, height, false)
+
+    me init_shared_with_retry(width: i32, height: i32) -> bool:
+        """init_shared for a caller that NAMED the vulkan lane: a transient
+        vkCreateDevice VK_ERROR_INITIALIZATION_FAILED is retried within the
+        shared budget and the per-call cap (VulkanSession.init_with_retry)."""
+        self._init_shared(width, height, true)
+
+    me _init_shared(width: i32, height: i32, retry: bool) -> bool:
         self.last_error = ""
-        var session = vulkan_shared_session()
+        var session = if retry: vulkan_shared_session_with_retry() else: vulkan_shared_session()
         if not session.is_valid():
             val reason = if session.init_error == "": "shared-session-invalid" else: session.init_error
             self.last_error = "Vulkan shared session initialization failed: " + reason
@@ -1633,7 +1643,7 @@ impl RenderBackend for VulkanBackend:
             not self.cpu_fallback_host_surface and
             self.d_framebuffer > 0 and
             (self.pipe_affine_coverage_rect > 0 or
-                (self.owns_session and not self.session.affine_coverage_attempted)) and
+                not self.session.affine_coverage_attempted) and
             self.mask_buf.len() == 0)
 
     me draw_affine_rect_coverage(rx: i32, ry: i32, rw: i32, rh: i32,
@@ -1643,7 +1653,7 @@ impl RenderBackend for VulkanBackend:
         if (not self.affine_coverage_ready() or rw <= 0 or rh <= 0 or
             color_a(color) != 255 or self.mask_buf.len() != 0):
             return false
-        if self.pipe_affine_coverage_rect <= 0 and self.owns_session:
+        if self.pipe_affine_coverage_rect <= 0:
             self.pipe_affine_coverage_rect = self.session.ensure_affine_coverage_pipeline()
             self.shader_affine_coverage_rect = self.session.shader_affine_coverage_rect
         if self.pipe_affine_coverage_rect <= 0:
@@ -1912,7 +1922,7 @@ impl RenderBackend for VulkanBackend:
         if self.clip_enabled and (self.clip_w <= 0 or self.clip_h <= 0):
             return
         if not self.cpu_fallback_host_surface and self.mask_buf.len() == 0:
-            if self.pipe_rounded_rect <= 0 and self.owns_session:
+            if self.pipe_rounded_rect <= 0:
                 self.pipe_rounded_rect = self.session.ensure_rounded_rect_pipeline()
                 self.shader_rounded_rect = self.session.shader_rounded_rect
             if self.pipe_rounded_rect > 0 and self.d_framebuffer > 0:
@@ -3355,7 +3365,7 @@ impl RenderBackend for VulkanBackend:
         if self.cpu_fallback_host_surface:
             self.last_error = "glass-device-host-surface-active"
             return false
-        if self.owns_session and self.session.pipe_glass_material <= 0:
+        if self.session.pipe_glass_material <= 0:
             self.session.ensure_glass_material_pipeline()
         if self.pipe_blit <= 0 or self.session.pipe_glass_material <= 0:
             self.last_error = if self.session.glass_error != "":
@@ -3461,7 +3471,7 @@ impl RenderBackend for VulkanBackend:
             return false
         if self.cpu_fallback_host_surface:
             return false
-        if self.owns_session and self.session.pipe_blur_rect <= 0:
+        if self.session.pipe_blur_rect <= 0:
             self.session.ensure_blur_rect_pipeline()
         if self.pipe_blit <= 0 or self.session.pipe_blur_rect <= 0:
             return false
@@ -3571,7 +3581,7 @@ impl RenderBackend for VulkanBackend:
             return false
         if self.cpu_fallback_host_surface:
             return false
-        if self.owns_session and self.session.pipe_shadow_rect <= 0:
+        if self.session.pipe_shadow_rect <= 0:
             self.session.ensure_shadow_rect_pipeline()
         if self.pipe_blit <= 0 or self.session.pipe_shadow_rect <= 0:
             return false
@@ -3717,7 +3727,7 @@ impl RenderBackend for VulkanBackend:
         """
         if self.completion_unknown or not self.initialized or self.d_framebuffer <= 0 or layer_buf <= 0:
             return false
-        if self.owns_session and self.session.pipe_css_group_restore <= 0:
+        if self.session.pipe_css_group_restore <= 0:
             self.session.ensure_css_group_restore_pipeline()
         if self.session.pipe_css_group_restore <= 0 or self.cpu_fallback_used or self.cpu_fallback_host_surface:
             return false
@@ -3825,6 +3835,11 @@ impl RenderBackend for VulkanBackend:
         if self.completion_unknown: return
         if w <= 0 or h <= 0:
             return
+        if blur_r <= 0:
+            # Zero-blur shadow in emu_draw_shadow_rect is just draw_rect_filled(x + offset_x, y + offset_y, w, h, color);
+            # dispatch directly on the device instead of tripping host readback fallback.
+            self.draw_rect_filled(x + offset_x, y + offset_y, w, h, color)
+            return
         # TWIN PARITY: every backend renders a box-shadow through the
         # `emu_draw_shadow_rect` formula -- a separable coverage profile over a
         # region padded by 2*blur_r, blended at each pixel's own falloff.
@@ -3861,7 +3876,7 @@ impl RenderBackend for VulkanBackend:
             return false
         if self.cpu_fallback_host_surface:
             return false
-        if self.owns_session and self.session.pipe_gradient_layer <= 0:
+        if self.session.pipe_gradient_layer <= 0:
             self.session.ensure_gradient_layer_pipeline()
         if self.pipe_blit <= 0 or self.session.pipe_gradient_layer <= 0:
             return false
@@ -4214,9 +4229,18 @@ val VK_T_IMAGE_BYTE_FALLBACK: i64 = 33
 var _vk_timing_armed: bool = false
 var _vk_timing_resolved: bool = false
 
-var _vk_t_us: [i64] = [0; 34]
-var _vk_t_n: [i64] = [0; 34]
-var _vk_t_max: [i64] = [0; 34]
+var _vk_t_us: [i64] = []
+var _vk_t_n: [i64] = []
+var _vk_t_max: [i64] = []
+var _vk_t_ready: bool = false
+
+fn _ensure_vk_timing_tables():
+    if _vk_t_ready:
+        return
+    _vk_t_ready = true
+    _vk_t_us = [0; 34]
+    _vk_t_n = [0; 34]
+    _vk_t_max = [0; 34]
 
 pub fn vulkan_timing_enabled() -> bool:
     """True when `SIMPLE_VK_TIMING=1`. The environment is read exactly once."""
@@ -4237,10 +4261,12 @@ pub fn vulkan_timing_add(bucket: i64, started_us: i64):
         return
     if bucket < 0 or bucket >= VK_T_COUNT:
         return
+    _ensure_vk_timing_tables()
     val elapsed = default_frame_clock().now_micros() - started_us
     if elapsed < 0:
         return
-    _vk_t_us[bucket] = _vk_t_us[bucket] + elapsed
+    val next_t_us = _vk_t_us[bucket] + elapsed
+    _vk_t_us[bucket] = next_t_us
     _vk_t_n[bucket] = _vk_t_n[bucket] + 1
     if elapsed > _vk_t_max[bucket]:
         _vk_t_max[bucket] = elapsed
@@ -4310,12 +4336,15 @@ pub fn vulkan_timing_note(bucket: i64, elapsed_us: i64):
         return
     if bucket < 0 or bucket >= VK_T_COUNT or elapsed_us < 0:
         return
-    _vk_t_us[bucket] = _vk_t_us[bucket] + elapsed_us
+    _ensure_vk_timing_tables()
+    val next_t_us = _vk_t_us[bucket] + elapsed_us
+    _vk_t_us[bucket] = next_t_us
     _vk_t_n[bucket] = _vk_t_n[bucket] + 1
     if elapsed_us > _vk_t_max[bucket]:
         _vk_t_max[bucket] = elapsed_us
 
 pub fn vulkan_timing_reset():
+    _ensure_vk_timing_tables()
     vulkan_font_dirty_reset()
     vulkan_image_stats_reset()
     var i: i64 = 0
@@ -4554,17 +4583,25 @@ val VK_IMG_R_UPLOAD: i64 = 6
 val VK_IMG_R_DISPATCH: i64 = 7
 val VK_IMG_R_COUNT: i64 = 8
 
-var _vk_img_reason: [i64] = [0; 8]
+var _vk_img_reason: [i64] = []
+var _vk_img_reason_ready: bool = false
 var _vk_img_full_surface: i64 = 0
 var _vk_img_small: i64 = 0
 var _vk_img_full_surface_us: i64 = 0
 var _vk_img_small_us: i64 = 0
 var _vk_img_max_px: i64 = 0
 
+fn _ensure_vk_img_reason():
+    if _vk_img_reason_ready:
+        return
+    _vk_img_reason_ready = true
+    _vk_img_reason = [0, 0, 0, 0, 0, 0, 0, 0]
+
 pub fn vulkan_image_reason_note(reason: i64):
     """Record the exit taken by one `_draw_image_composite_native_impl` call."""
     if reason < 0 or reason >= VK_IMG_R_COUNT:
         return
+    _ensure_vk_img_reason()
     _vk_img_reason[reason] = _vk_img_reason[reason] + 1
 
 pub fn vulkan_image_size_note(pixel_count: i64, surface_pixels: i64, elapsed_us: i64):
@@ -4594,6 +4631,7 @@ fn _vk_img_reason_name(reason: i64) -> text:
     "reason{reason}"
 
 pub fn vulkan_image_stats_line() -> text:
+    _ensure_vk_img_reason()
     var reasons = ""
     var i: i64 = 0
     while i < VK_IMG_R_COUNT:
@@ -4615,9 +4653,11 @@ pub fn vulkan_image_small_count() -> i64:
 
 pub fn vulkan_image_reason_count(reason: i64) -> i64:
     if reason < 0 or reason >= VK_IMG_R_COUNT: return 0
+    _ensure_vk_img_reason()
     _vk_img_reason[reason]
 
 pub fn vulkan_image_stats_reset():
+    _ensure_vk_img_reason()
     var i: i64 = 0
     while i < VK_IMG_R_COUNT:
         _vk_img_reason[i] = 0
@@ -4630,16 +4670,19 @@ pub fn vulkan_image_stats_reset():
 
 pub fn vulkan_timing_count(bucket: i64) -> i64:
     if bucket < 0 or bucket >= VK_T_COUNT: return 0
+    _ensure_vk_timing_tables()
     _vk_t_n[bucket]
 
 pub fn vulkan_timing_total_us(bucket: i64) -> i64:
     if bucket < 0 or bucket >= VK_T_COUNT: return 0
+    _ensure_vk_timing_tables()
     _vk_t_us[bucket]
 
 pub fn vulkan_timing_table() -> text:
     """Multi-line `bucket n total_ms max_ms` table, or one line when disarmed."""
     if not vulkan_timing_enabled():
         return "vk-timing: disarmed (set SIMPLE_VK_TIMING=1)"
+    _ensure_vk_timing_tables()
     var out = ("vk-timing bucket n total_ms max_ms\n  " + vulkan_font_dirty_line() +
         "\n  " + vulkan_image_stats_line())
     if vulkan_font_overlap_enabled():
