@@ -279,6 +279,9 @@ pub(super) struct LambdaFrame {
     /// The HIR type of the lambda body (`return_type` folds nil, void and
     /// bool bodies into I64).
     pub(super) body_type: TypeId,
+    /// `defer` stack length when the lambda body began: defers above it are
+    /// the lambda's own and run on every exit from the lambda.
+    pub(super) defer_depth: usize,
 }
 
 /// One inlined BDD example (`it`/`test`/... lowered by the HIR to
@@ -2420,6 +2423,26 @@ impl<'a> MirLowerer<'a> {
     /// Push a defer body onto the defer stack
     pub(super) fn push_defer(&mut self, body: Vec<HirStmt>) -> MirLowerResult<()> {
         self.state.try_defer_stack_mut().map(|stack| stack.push(body))
+    }
+
+    /// Emit the defers registered at or above `depth` in LIFO order, keeping
+    /// the tail value (see `emit_deferred_blocks`). Used on a lambda's exits:
+    /// the lambda's own defers, never the enclosing function's.
+    pub(super) fn emit_deferred_blocks_from(&mut self, depth: usize) -> MirLowerResult<()> {
+        let deferred: Vec<Vec<HirStmt>> = self
+            .state
+            .try_defer_stack()?
+            .get(depth..)
+            .map(|d| d.to_vec())
+            .unwrap_or_default();
+        let tail_value = self.last_expr_value;
+        for body in deferred.iter().rev() {
+            for stmt in body {
+                self.lower_stmt(stmt, None)?;
+            }
+        }
+        self.last_expr_value = tail_value;
+        Ok(())
     }
 
     /// Emit all deferred blocks in LIFO order (reverse of defer registration order).

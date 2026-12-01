@@ -3057,11 +3057,12 @@ impl<'a> MirLowerer<'a> {
 
     /// A `return` inside a lambda body (`\:` lambda, trailing block) leaves
     /// the LAMBDA's outlined function, typed by the return type that function
-    /// declares. It used to take the enclosing function's path: `return 7` was
-    /// boxed or bit-cast for the PARENT's slot (`-> i64?` parent: 56), the
-    /// parent's contracts, defers and drops ran inside the lambda, and a bare
-    /// `return` became `Return(None)` in an outlined function declared I64,
-    /// which codegen lowers to the fail-fast `ud2` trap (SIGILL, exit 132).
+    /// declares, and runs the lambda's own defers. It used to take the enclosing
+    /// function's path: `return 7` was boxed or bit-cast for the PARENT's slot
+    /// (`-> i64?` parent: 56), the parent's contracts and defers ran inside
+    /// the lambda, and a bare `return` became `Return(None)` in an outlined
+    /// function declared I64, which codegen lowers to the fail-fast `ud2` trap
+    /// (SIGILL, exit 132).
     /// doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md
     fn lower_lambda_return(
         &mut self,
@@ -3082,9 +3083,7 @@ impl<'a> MirLowerer<'a> {
             // there would read as true). A bare `return` from a raw value body
             // (`i64`, `f64`, a handle) has no value to give, so it keeps the
             // codegen fail-fast trap instead of returning a made-up one.
-            None if matches!(frame.body_type, TypeId::VOID | TypeId::NIL | TypeId::ANY) => Some(self.lower_nil_expr()?),| TypeId::NIL | TypeId::ANY) => {
-                Some(self.lower_nil_expr()?)
-            }
+            None if matches!(frame.body_type, TypeId::VOID | TypeId::NIL | TypeId::ANY) => Some(self.lower_nil_expr()?),
             None if frame.body_type == TypeId::BOOL => Some(self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
                 let block = func.block_mut(current_block).unwrap();
@@ -3093,6 +3092,10 @@ impl<'a> MirLowerer<'a> {
             })?),
             None => None,
         };
+        // The lambda's own defers; its locals are outside the S2 array-release
+        // analysis (`array_move.rs` disqualifies lambda bodies) and its
+        // return-edge drops would only be scalar no-ops, so neither is emitted.
+        self.emit_deferred_blocks_from(frame.defer_depth)?;
         self.with_func(|func, current_block| {
             let block = func.block_mut(current_block).unwrap();
             block.terminator = Terminator::Return(ret_reg);
