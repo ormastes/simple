@@ -1,0 +1,306 @@
+# Live restart/recover and churn of the Linux OCI provider on rootless Podman.
+#
+# @req ORCH-006
+# **Requirements:** N/A
+# **Plan:** doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md
+# **Design:** N/A
+# **Research:** doc/01_research/os/container/simple_orchestrator_and_container_2026-09-06.md
+#
+# ## Overview
+#
+# A provider instance is the runner's in-memory view; the intent journal in its
+# state directory and the engine's labelled container are the durable truth. A
+# runner restart is modelled as a NEW `LinuxOciRuntimeProviderV1` over the same
+# state directory, node boot id and provider generation: it must recover the
+# container from the engine (identity labels + status), keep controlling it,
+# reconcile an exit that happened while no provider was watching, and honour a
+# destroyed tombstone without recreating the container.
+#
+# Live only. When Podman cannot launch the locally stored, digest-pinned
+# BusyBox, each example records pending("BLOCKED: ...") and returns, which is
+# counted, never a pass. This spec never pulls an image.
+#
+# ## Examples
+#
+# A child runner process launches a container and is SIGKILLed; a new runner
+# recovers it (identity, nonce in its logs), refuses a foreign generation, stops
+# and destroys it, then honours the tombstone. An out-of-band container kill is
+# reconciled with its real exit status 137. A journaled create that never
+# reached the engine is proven absent (not an inspect failure) and the same
+# attempt then runs. Finally
+# create/start/wait/destroy churn prints latency percentiles, raw samples and
+# runner RSS before and after (`SIMPLEORCH_CHURN_N`, default 10).
+
+use std.spec.*
+use app.io.mod.{current_time_ms, process_run_timeout}
+use std.io_runtime.{file_read, env_get_opt, dir_remove_all}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.common.contracts.container.runtime_v1.*
+use std.nogc_sync_mut.spec.engine_probe.{self_exe_path}
+use std.nogc_async_mut.container.providers.linux.oci_runtime_v1.*
+
+val LOCAL_BUSYBOX = "docker.io/library/busybox:1.36"
+val GENERATION = 1
+
+fn local_busybox_digest_ref() -> text:
+    val r = process_run_timeout("podman", ["image", "inspect", "--format",
+        "{{{{.Digest}}}}", LOCAL_BUSYBOX], 15000)
+    val digest = r.0.trim()
+    if r.2.to_i64() != 0 or not digest.starts_with("sha256:"):
+        return ""
+    "docker.io/library/busybox@" + digest
+
+# Empty when the lane can run the pinned image; otherwise the BLOCKED reason.
+fn live_lane_blocker(image: text) -> text:
+    if image == "":
+        return LOCAL_BUSYBOX + " is not in local Podman storage (this spec never pulls)"
+    val r = process_run_timeout("podman", ["run", "--rm", "--pull=never", image,
+        "/bin/true"], 60000)
+    if r.2.to_i64() != 0:
+        return "rootless podman run of the pinned BusyBox failed: " + r.1.trim()
+    ""
+
+fn boot_id() -> text:
+    (file_read("/proc/sys/kernel/random/boot_id") ?? "").trim()
+
+fn live_request(pod_uid: text, image: text, argv: [text]) -> LinuxOciRequestV1:
+    LinuxOciRequestV1(pod_uid: pod_uid, attempt: 1, operation_id: "",
+        image: image, bundle_path: "", command: argv, args: [],
+        timeout_ms: 60000, cpu_limit_millis: 500,
+        memory_limit_bytes: 67108864, pid_limit: 64,
+        network_policy: "bridge", filesystem_policy: "read-only",
+        replace_entrypoint: true)
+
+# One runner lifetime: a fresh provider over the shared durable state.
+fn runner(state_dir: text) -> LinuxOciRuntimeProviderV1:
+    LinuxOciRuntimeProviderV1.new("linux", OCI_ENGINE_PODMAN, state_dir,
+        boot_id(), GENERATION, true, 60000)
+
+fn launch(provider: LinuxOciRuntimeProviderV1, r: LinuxOciRequestV1) -> text:
+    if provider.prepare_pod(r).status != RUNTIME_STATUS_OK: return ""
+    val created = provider.create(r)
+    if created.status != RUNTIME_STATUS_OK: return ""
+    if provider.start(r).status != RUNTIME_STATUS_OK: return ""
+    created.state.identity.native_id
+
+# `podman container exists`: 0 present, 1 absent, other = error.
+fn container_exists_rc(native_id: text) -> i64:
+    process_run_timeout("podman", ["container", "exists", native_id], 15000).2.to_i64()
+
+fn rss_kib() -> i64:
+    for line in (file_read("/proc/self/status") ?? "").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.substring(6).trim().split(" ")[0].to_i64()
+    -1
+
+fn sorted(values: [i64]) -> [i64]:
+    var out: [i64] = []
+    for v in values:
+        var placed: [i64] = []
+        var inserted = false
+        for o in out:
+            if not inserted and v < o:
+                placed = placed.push(v)
+                inserted = true
+            placed = placed.push(o)
+        if not inserted: placed = placed.push(v)
+        out = placed
+    out
+
+fn percentile(sorted_values: [i64], pct: i64) -> i64:
+    val n = sorted_values.len()
+    var rank = (pct * n + 99) / 100
+    if rank < 1: rank = 1
+    sorted_values[rank - 1]
+
+fn sleeper(nonce: text) -> [text]:
+    ["/bin/busybox", "sh", "-c", "echo " + nonce + "; sleep 60"]
+
+# `podman ps` lookup by the provider's own identity label, independent of the journal.
+fn labelled_ids(pod_uid: text) -> text:
+    process_run_timeout("podman", ["ps", "-a", "-q", "--no-trunc", "--filter",
+        "label=io.simpleorch.pod_uid=" + pod_uid], 15000).0.trim()
+
+val live_image = local_busybox_digest_ref()
+val live_blocker = live_lane_blocker(live_image)
+val child_script = "test/02_integration/lib/container/oci_restart_runner_child.spl"
+
+describe "Linux OCI provider survives a runner restart on rootless Podman":
+    it "recovers a container after its runner process is SIGKILLed and controls it":
+        if live_blocker != "":
+            pending("BLOCKED: " + live_blocker)
+            return
+        val exe = self_exe_path() ?? ""
+        expect(exe).to_not_equal("")
+        val state_dir = match secure_temp_dir("/tmp", "simpleorch-restart-live-"):
+            case Ok(path): path
+            case Err(_): ""
+        if state_dir == "":
+            expect(state_dir).to_not_equal("")
+            return
+        val tag = current_time_ms().to_text()
+        val nonce = "SIMPLEORCH-RESTART-" + tag
+        val pod_uid = "restart-run-" + tag
+        val r = live_request(pod_uid, live_image, sleeper(nonce))
+
+        step("A child runner launches the container, then is SIGKILLed mid-run")
+        val child = process_run_timeout(exe, ["run", child_script, state_dir, pod_uid,
+            live_image, boot_id(), nonce], 120000)
+        # The seed's process_run_timeout reports SIGKILL as -137; a shell says 137.
+        val child_rc = child.2.to_i64()
+        expect(child_rc == -137 or child_rc == 137).to_be(true)
+        val engine_ids = labelled_ids(pod_uid)
+        expect(engine_ids.len()).to_equal(64)
+
+        step("A runner of another provider generation may not adopt the container")
+        # The journal is keyed by generation, so it finds no binding at all.
+        val stale = LinuxOciRuntimeProviderV1.new("linux", OCI_ENGINE_PODMAN, state_dir,
+            boot_id(), GENERATION + 1, true, 60000)
+        val refused = stale.recover(r)
+        expect(refused.status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(refused.reason).to_equal("intent-binding-required")
+        expect(container_exists_rc(engine_ids)).to_equal(0)
+
+        step("The restarted runner recovers it from the journal and the engine")
+        val restarted = runner(state_dir)
+        expect(restarted.state_for(r).phase).to_equal(RUNTIME_PHASE_UNKNOWN)
+        val recovered = restarted.recover(r)
+        expect(recovered.status).to_equal(RUNTIME_STATUS_OK)
+        expect(recovered.state.phase).to_equal(RUNTIME_PHASE_RUNNING)
+        expect(recovered.state.identity.native_id).to_equal(engine_ids)
+        expect(recovered.state.identity.provider_generation).to_equal(GENERATION)
+        expect(restarted.logs(r).stdout).to_contain(nonce)
+
+        step("The restarted runner stops and destroys the recovered container")
+        val stopped = restarted.stop(r)
+        expect(stopped.status).to_equal(RUNTIME_STATUS_OK)
+        expect(stopped.state.phase).to_equal(RUNTIME_PHASE_STOPPED)
+        val destroyed = restarted.destroy(r, false)
+        expect(destroyed.status).to_equal(RUNTIME_STATUS_OK)
+        expect(destroyed.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        expect(container_exists_rc(engine_ids)).to_equal(1)
+
+        step("A third lifetime honours the destroyed tombstone and never recreates")
+        val third = runner(state_dir)
+        val tomb = third.recover(r)
+        expect(tomb.status).to_equal(RUNTIME_STATUS_OK)
+        expect(tomb.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        expect(tomb.command.args.len()).to_equal(0)
+        val recreate = third.create(r)
+        expect(recreate.status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(recreate.reason).to_equal("attempt-already-destroyed")
+        expect(labelled_ids(pod_uid)).to_equal("")
+        expect(dir_remove_all(state_dir)).to_equal(true)
+
+    it "reconciles a kill that happened while no runner was watching":
+        if live_blocker != "":
+            pending("BLOCKED: " + live_blocker)
+            return
+        val state_dir = match secure_temp_dir("/tmp", "simpleorch-reconcile-live-"):
+            case Ok(path): path
+            case Err(_): ""
+        if state_dir == "":
+            expect(state_dir).to_not_equal("")
+            return
+        val nonce = "SIMPLEORCH-RECONCILE-" + current_time_ms().to_text()
+        val r = live_request("reconcile-run-" + current_time_ms().to_text(), live_image,
+            sleeper(nonce))
+
+        step("Launch, then SIGKILL the container out of band with no provider alive")
+        val native_id = launch(runner(state_dir), r)
+        expect(native_id.len()).to_be_greater_than(0)
+        val killed = process_run_timeout("podman", ["kill", native_id], 30000)
+        expect(killed.2.to_i64()).to_equal(0)
+
+        step("The restarted runner observes the terminal state, exit status and output")
+        val restarted = runner(state_dir)
+        val recovered = restarted.recover(r)
+        expect(recovered.status).to_equal(RUNTIME_STATUS_OK)
+        expect(recovered.state.phase).to_equal(RUNTIME_PHASE_EXITED)
+        expect(recovered.state.identity.native_id).to_equal(native_id)
+        val waited = restarted.wait(r, true)
+        expect(waited.status).to_equal(RUNTIME_STATUS_OK)
+        expect(waited.state.exit_code).to_equal(137)
+        expect(restarted.logs(r).stdout).to_contain(nonce)
+        expect(restarted.stop(r).reason).to_equal("idempotent terminal stop")
+        val destroyed = restarted.destroy(r, false)
+        expect(destroyed.status).to_equal(RUNTIME_STATUS_OK)
+        expect(container_exists_rc(native_id)).to_equal(1)
+        expect(dir_remove_all(state_dir)).to_equal(true)
+
+    it "proves a journaled create absent and then lets the attempt run":
+        if live_blocker != "":
+            pending("BLOCKED: " + live_blocker)
+            return
+        val state_dir = match secure_temp_dir("/tmp", "simpleorch-absent-live-"):
+            case Ok(path): path
+            case Err(_): ""
+        if state_dir == "":
+            expect(state_dir).to_not_equal("")
+            return
+        val r = live_request("absent-run-" + current_time_ms().to_text(), live_image,
+            ["/bin/busybox", "echo", "SIMPLEORCH-ABSENT"])
+
+        step("Journal the pre-create intent, then restart before any engine call")
+        expect(runner(state_dir).persist_intent(r, "create-1")).to_equal(true)
+
+        step("Recovery proves the container absent instead of an inspect failure")
+        val recovered = runner(state_dir).recover(r)
+        expect(recovered.status).to_equal(RUNTIME_STATUS_REJECTED)
+        expect(recovered.reason).to_equal("native-recover-not-found")
+
+        step("Proven absence lets the same attempt be created, run and destroyed")
+        val retry = runner(state_dir)
+        val native_id = launch(retry, r)
+        expect(native_id.len()).to_be_greater_than(0)
+        expect(retry.wait(r).state.exit_code).to_equal(0)
+        expect(retry.destroy(r, false).state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+        expect(container_exists_rc(native_id)).to_equal(1)
+        expect(dir_remove_all(state_dir)).to_equal(true)
+
+    it "churns create/start/wait/destroy cycles and leaves nothing behind":
+        if live_blocker != "":
+            pending("BLOCKED: " + live_blocker)
+            return
+        val n = (env_get_opt("SIMPLEORCH_CHURN_N") ?? "10").to_i64()
+        val state_dir = match secure_temp_dir("/tmp", "simpleorch-churn-live-"):
+            case Ok(path): path
+            case Err(_): ""
+        if state_dir == "":
+            expect(state_dir).to_not_equal("")
+            return
+        val provider = runner(state_dir)
+        val tag = current_time_ms().to_text()
+        val rss_before = rss_kib()
+        var samples: [i64] = []
+        var raw = ""
+        var leftovers = 0
+        var index = 0
+        while index < n:
+            val r = live_request("churn-" + tag + "-" + index.to_text(), live_image,
+                ["/bin/busybox", "true"])
+            val began = current_time_ms()
+            val native_id = launch(provider, r)
+            val waited = provider.wait(r)
+            val destroyed = provider.destroy(r, false)
+            val took = current_time_ms() - began
+            samples = samples.push(took)
+            raw = raw + " " + took.to_text()
+            expect(native_id.len()).to_be_greater_than(0)
+            expect(waited.state.exit_code).to_equal(0)
+            expect(destroyed.state.phase).to_equal(RUNTIME_PHASE_DESTROYED)
+            if container_exists_rc(native_id) != 1: leftovers = leftovers + 1
+            index = index + 1
+        val rss_after = rss_kib()
+        val ordered = sorted(samples)
+        print("SIMPLEORCH-CHURN n=" + n.to_text() +
+            " p50_ms=" + percentile(ordered, 50).to_text() +
+            " p95_ms=" + percentile(ordered, 95).to_text() +
+            " max_ms=" + ordered[ordered.len() - 1].to_text() +
+            " rss_before_kib=" + rss_before.to_text() +
+            " rss_after_kib=" + rss_after.to_text() +
+            " retained_states=" + provider.retained_state_count().to_text() +
+            " leftovers=" + leftovers.to_text())
+        print("SIMPLEORCH-CHURN-SAMPLES-MS" + raw)
+        expect(leftovers).to_equal(0)
+        expect(dir_remove_all(state_dir)).to_equal(true)
