@@ -8,6 +8,11 @@
 # its own mutable DOM copy. The session publishes `mutations` instead of
 # inferring change from script source.
 #
+# `BeDomNode` is a class, so the node an operation returns is the node it was
+# given: a write changes the live tree node in place. An operation therefore
+# checks authority before it touches the node, and a refused call has changed
+# nothing.
+#
 # Operation ids are the `op_id` values of the shared `HostOperation` contract
 # (std.common.exec_contract.host_operation); the descriptor table binds here
 # once that contract lands.
@@ -42,6 +47,13 @@ pub fn dom_op_name(op_id: i64) -> text:
     if op_id == DOM_OP_REMOVE_ATTRIBUTE:
         return "removeAttribute"
     "unknown"
+# The session stores the resource it resolved for an authored `src`, `poster`
+# or `style` under a hidden key that `set_attr` drops. Writing the same value
+# again must still drop it, so such a write is never treated as a no-op.
+fn _dom_has_render_key(node: BeDomNode, name: text) -> bool:
+    if name == "src" or name == "poster" or name == "style":
+        return node.has_attr("\u0000simple-render-image-" + name)
+    false
 
 pub struct DomCapabilitySet:
     bits: i64
@@ -101,7 +113,7 @@ pub class DomCapabilityContext:
         returns the node as given and records nothing."""
         if not self._admit(DOM_OP_SET_ATTRIBUTE):
             return node
-        if be_dom_has_attr(node, name) and be_dom_get_attr(node, name) == value:
+        if be_dom_has_attr(node, name) and be_dom_get_attr(node, name) == value and not _dom_has_render_key(node, name):
             return node
         var next = node
         next.set_attr(name, value)
@@ -117,3 +129,20 @@ pub class DomCapabilityContext:
         next.remove_attr(name)
         self.mutations.push(DomMutationRecord(op_id: DOM_OP_REMOVE_ATTRIBUTE, node_id: node.node_id, name: name))
         next
+
+    me admit_mutation() -> bool:
+        """Gate for a write whose typed operation is not wired yet. It checks
+        mutate authority and records nothing."""
+        if (self.caps.bits & DOM_AUTHORITY_MUTATE) != 0:
+            return true
+        if self.denied == "":
+            self.denied = "dom-capability-denied: DOM mutation"
+        false
+
+    me admit_read() -> bool:
+        """Gate for a node read whose typed operation is not wired yet."""
+        if (self.caps.bits & DOM_AUTHORITY_READ) != 0:
+            return true
+        if self.denied == "":
+            self.denied = "dom-capability-denied: DOM read"
+        false

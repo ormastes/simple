@@ -1435,6 +1435,18 @@ impl SimpleScriptDomVm:
         self._halt("SimpleScript: {self.dom_ctx.denied}")
         true
 
+    # Sets the attribute, or removes it when the value is empty.
+    me _set_or_remove_attr(node: BeDomNode, name: text, value: text) -> BeDomNode:
+        if value == "":
+            return self.dom_ctx.remove_attribute(node, name)
+        self.dom_ctx.set_attribute(node, name, value)
+
+    # Boolean attribute: present with its own name as value, or absent.
+    me _set_bool_attr(node: BeDomNode, name: text, on: bool) -> BeDomNode:
+        if on:
+            return self.dom_ctx.set_attribute(node, name, name)
+        self.dom_ctx.remove_attribute(node, name)
+
     me _depth_limit_hit() -> SimpleScriptVal:
         self._halt("SimpleScript: maximum recursion depth exceeded")
         SimpleScriptVal.none()
@@ -1456,6 +1468,9 @@ impl SimpleScriptDomVm:
         0
 
     me _set_scroll_top(node_id: i64, val_in: i32):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         val clamped = if val_in < 0: 0 else: val_in
         var i: i64 = 0
         while i < self.scroll_node_ids.len():
@@ -1470,6 +1485,9 @@ impl SimpleScriptDomVm:
         self.dom_dirty = true
 
     me _set_scroll_left(node_id: i64, val_in: i32):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         val clamped = if val_in < 0: 0 else: val_in
         var i: i64 = 0
         while i < self.scroll_node_ids.len():
@@ -1632,7 +1650,11 @@ impl SimpleScriptDomVm:
         self.nid_to_node = nid_map
         self.node_cache_valid = true
 
+    # Every node read starts here, so this is the one read gate.
     me _find_node(node_id: i64) -> BeDomNode?:
+        if not self.dom_ctx.admit_read():
+            val _ = self._dom_denied()
+            return None
         if node_id < 0:
             return None
         self._ensure_node_cache()
@@ -1640,7 +1662,18 @@ impl SimpleScriptDomVm:
             return Some(self.nid_to_node[node_id])
         None
 
+    # BeDomNode is a class: `var next = node` aliases the live tree node, so a
+    # field write or `set_attr` on it changes the DOM at once, before this
+    # call. Authority is therefore checked BEFORE each write: by the capability
+    # operation that performs it, or by `admit_mutation` at the top of the
+    # helper that does (`_set_prop`, `_set_element_text`,
+    # `_set_element_inner_html`, the tree helpers, the scroll setters). The
+    # check here is a backstop: it keeps a write that slipped past those from
+    # being cached and published as dirty, it does not undo it.
     me _commit_node(node: BeDomNode):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         if self.node_cache_valid and not self.nid_to_node.contains_key(node.node_id):
             return
         var ancestors: [BeDomNode] = []
@@ -1679,6 +1712,9 @@ impl SimpleScriptDomVm:
         id
 
     me _set_element_text(node_id: i64, content: text):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         if val Some(node) = self._find_node(node_id):
             var has_elem_child = false
             var old_child_ids: [i64] = []
@@ -1711,6 +1747,9 @@ impl SimpleScriptDomVm:
                     self.nid_to_node[nc.node_id] = nc
 
     me _set_element_inner_html(node_id: i64, html_frag: text):
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return
         if val Some(node) = self._find_node(node_id):
             val parsed = html_tree_builder_build("<html><body>" + html_frag + "</body></html>")
             val bodies = be_dom_find_by_tag(parsed, "body")
@@ -1728,6 +1767,9 @@ impl SimpleScriptDomVm:
             self.node_cache_valid = false
 
     me _append_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return SimpleScriptVal.none()
         if val Some(parent) = self._find_node(parent_id):
             if val Some(child) = self._find_node(child_id):
                 # Detach from previous live parent if any
@@ -1752,6 +1794,9 @@ impl SimpleScriptDomVm:
         SimpleScriptVal.none()
 
     me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return SimpleScriptVal.none()
         if ref_id < 0:
             return self._append_child(parent_id, child_id)
         if val Some(parent) = self._find_node(parent_id):
@@ -1784,6 +1829,9 @@ impl SimpleScriptDomVm:
         SimpleScriptVal.none()
 
     me _remove_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
+        if not self.dom_ctx.admit_mutation():
+            val _ = self._dom_denied()
+            return SimpleScriptVal.none()
         if val Some(parent) = self._find_node(parent_id):
             var kept: [BeDomNode] = []
             for c in parent.children:
@@ -2232,7 +2280,7 @@ impl SimpleScriptDomVm:
             if method == "focus":
                 if val Some(n) = self._find_node(nid):
                     var next = n
-                    next.set_attr("data-focused", "true")
+                    next = self.dom_ctx.set_attribute(next, "data-focused", "true")
                     self._commit_node(next)
                 return SimpleScriptVal.none()
             if method == "scrollTo" and args.len() >= 2:
@@ -2246,8 +2294,8 @@ impl SimpleScriptDomVm:
                     self._set_scroll_left(nid, cx.to_i32())
                     self._set_scroll_top(nid, cy.to_i32())
                     var next = n
-                    next.set_attr("data-scroll-left", "{cx}")
-                    next.set_attr("data-scroll-top", "{cy}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{cx}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{cy}")
                     self._commit_node(next)
                 return SimpleScriptVal.none()
             if method == "scrollBy" and args.len() >= 2:
@@ -2263,8 +2311,8 @@ impl SimpleScriptDomVm:
                     self._set_scroll_left(nid, cx.to_i32())
                     self._set_scroll_top(nid, cy.to_i32())
                     var next = n
-                    next.set_attr("data-scroll-left", "{cx}")
-                    next.set_attr("data-scroll-top", "{cy}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{cx}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{cy}")
                     self._commit_node(next)
                 return SimpleScriptVal.none()
             return SimpleScriptVal.none()
@@ -2295,7 +2343,7 @@ impl SimpleScriptDomVm:
                                 cls_list.push(target)
                     var next = n
                     val joined = cls_list.join(" ")
-                    if joined == "": next.remove_attr("class") else: next.set_attr("class", joined)
+                    next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
                     return SimpleScriptVal.none()
                 if method == "remove" and args.len() >= 1:
@@ -2308,7 +2356,7 @@ impl SimpleScriptDomVm:
                             kept.push(c)
                     var next = n
                     val joined = kept.join(" ")
-                    if joined == "": next.remove_attr("class") else: next.set_attr("class", joined)
+                    next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
                     return SimpleScriptVal.none()
                 if method == "toggle" and args.len() >= 1:
@@ -2326,7 +2374,7 @@ impl SimpleScriptDomVm:
                         added = true
                     var next = n
                     val joined = kept.join(" ")
-                    if joined == "": next.remove_attr("class") else: next.set_attr("class", joined)
+                    next = self._set_or_remove_attr(next, "class", joined)
                     self._commit_node(next)
                     return SimpleScriptVal.from_bool(added)
             return SimpleScriptVal.none()
@@ -2337,7 +2385,7 @@ impl SimpleScriptDomVm:
                 if method == "setProperty" and args.len() >= 2:
                     var next = n
                     val updated = _ss_style_set(cur_style, args[0].as_text(), args[1].as_text())
-                    if updated == "": next.remove_attr("style") else: next.set_attr("style", updated)
+                    next = self._set_or_remove_attr(next, "style", updated)
                     self._commit_node(next)
                     return SimpleScriptVal.none()
                 if method == "getPropertyValue" and args.len() >= 1:
@@ -2346,7 +2394,7 @@ impl SimpleScriptDomVm:
                     val old = _ss_style_get(cur_style, args[0].as_text())
                     var next = n
                     val updated = _ss_style_set(cur_style, args[0].as_text(), "")
-                    if updated == "": next.remove_attr("style") else: next.set_attr("style", updated)
+                    next = self._set_or_remove_attr(next, "style", updated)
                     self._commit_node(next)
                     return SimpleScriptVal.from_text(old)
             return SimpleScriptVal.none()
@@ -2580,6 +2628,11 @@ impl SimpleScriptDomVm:
         SimpleScriptVal.none()
 
     me _set_prop(recv: SimpleScriptVal, prop: text, value: SimpleScriptVal):
+        # A property write on the document or a node changes page state.
+        if recv.kind == "dom" or recv.kind == "global_document":
+            if not self.dom_ctx.admit_mutation():
+                val _ = self._dom_denied()
+                return
         if recv.kind == "global_document":
             if prop == "title":
                 self.title = value.as_text()
@@ -2599,7 +2652,7 @@ impl SimpleScriptDomVm:
                     var next = _ss_select_by_index(n, value.as_int())
                     val next_val = browser_select_value(next)
                     if next_val != "":
-                        next.set_attr("value", next_val)
+                        next = self.dom_ctx.set_attribute(next, "value", next_val)
                     self._commit_node(next)
                     return
                 if prop == "scrollTop":
@@ -2609,7 +2662,7 @@ impl SimpleScriptDomVm:
                     if max_st >= 0 and st > max_st: st = max_st
                     self._set_scroll_top(n.node_id, st.to_i32())
                     var next = n
-                    next.set_attr("data-scroll-top", "{st}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-top", "{st}")
                     self._commit_node(next)
                     return
                 if prop == "scrollLeft":
@@ -2617,37 +2670,37 @@ impl SimpleScriptDomVm:
                     if sl < 0: sl = 0
                     self._set_scroll_left(n.node_id, sl.to_i32())
                     var next = n
-                    next.set_attr("data-scroll-left", "{sl}")
+                    next = self.dom_ctx.set_attribute(next, "data-scroll-left", "{sl}")
                     self._commit_node(next)
                     return
                 if prop == "value" and n.tag_name == "select":
                     val upd = browser_select_update(n, value.as_text())
                     if upd.found:
                         var next_sel = upd.node
-                        next_sel.set_attr("value", browser_select_value(next_sel))
+                        next_sel = self.dom_ctx.set_attribute(next_sel, "value", browser_select_value(next_sel))
                         self._commit_node(next_sel)
                     return
                 var next = n
                 if prop == "id":
                     val s = value.as_text()
-                    if s == "": next.remove_attr("id") else: next.set_attr("id", s)
+                    next = self._set_or_remove_attr(next, "id", s)
                     self._commit_node(next)
                     self.node_cache_valid = false
                     return
                 elif prop == "className":
                     val s = value.as_text()
-                    if s == "": next.remove_attr("class") else: next.set_attr("class", s)
+                    next = self._set_or_remove_attr(next, "class", s)
                 elif prop == "value":
                     if next.tag_name == "textarea":
                         self._set_element_text(n.node_id, value.as_text())
                         return
-                    next.set_attr("value", value.as_text())
+                    next = self.dom_ctx.set_attribute(next, "value", value.as_text())
                 elif prop == "checked":
-                    if value.is_truthy(): next.set_attr("checked", "checked") else: next.remove_attr("checked")
+                    next = self._set_bool_attr(next, "checked", value.is_truthy())
                 elif prop == "disabled":
-                    if value.is_truthy(): next.set_attr("disabled", "disabled") else: next.remove_attr("disabled")
+                    next = self._set_bool_attr(next, "disabled", value.is_truthy())
                 elif prop == "selected":
-                    if value.is_truthy(): next.set_attr("selected", "selected") else: next.remove_attr("selected")
+                    next = self._set_bool_attr(next, "selected", value.is_truthy())
                 self._commit_node(next)
             return
         if recv.kind == "style":
@@ -2655,10 +2708,10 @@ impl SimpleScriptDomVm:
                 var next = n
                 if prop == "cssText":
                     val s = value.as_text().trim()
-                    if s == "": next.remove_attr("style") else: next.set_attr("style", s)
+                    next = self._set_or_remove_attr(next, "style", s)
                 else:
                     val updated = _ss_style_set(be_dom_get_attr(n, "style"), prop, value.as_text())
-                    if updated == "": next.remove_attr("style") else: next.set_attr("style", updated)
+                    next = self._set_or_remove_attr(next, "style", updated)
                 self._commit_node(next)
             return
         if recv.kind == "map":

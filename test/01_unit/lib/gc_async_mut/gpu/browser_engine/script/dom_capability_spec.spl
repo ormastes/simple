@@ -1,7 +1,7 @@
 # DomCapabilityContext: typed DOM operations with an authority check and
 # incremental mutation records, shared by page-script engines.
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
-use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_attr, be_dom_has_attr}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_attr, be_dom_has_attr, be_dom_get_text_content}
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
 use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
@@ -113,3 +113,77 @@ describe "SimpleScript VM through the DOM capability":
         expect(vm.error).to_equal("SimpleScript: dom-capability-denied: setAttribute")
         expect(vm.logs).to_equal(["t"])
         expect(be_dom_has_attr(be_dom_find_by_id(vm.dom, "box").unwrap(), "data-k")).to_equal(false)
+
+fn _dc_form_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='box' title='t'>x</div><input id='inp' value='v'></body></html>"), true)
+    vm
+
+val DC_PRELUDE = "val box = document.getElementById(\"box\")\nval inp = document.getElementById(\"inp\")\n"
+
+describe "DomCapabilityContext gates for paths without a typed operation yet":
+    it "admits an untyped mutation only with mutate authority":
+        var full = DomCapabilityContext.new(DomCapabilitySet.all())
+        expect(full.admit_mutation()).to_equal(true)
+        expect(full.denied).to_equal("")
+        var ro = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        expect(ro.admit_mutation()).to_equal(false)
+        expect(ro.denied).to_equal("dom-capability-denied: DOM mutation")
+
+    it "admits a node read only with read authority":
+        var ro = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        expect(ro.admit_read()).to_equal(true)
+        var none = DomCapabilityContext.new(DomCapabilitySet.none())
+        expect(none.admit_read()).to_equal(false)
+        expect(none.denied).to_equal("dom-capability-denied: DOM read")
+
+    it "performs a same-value set when the node carries a resolved render key for it":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        var img = _dc_node()
+        img.set_attr("src", "a.png")
+        img.set_attr("\u0000simple-render-image-src", "resolved-key")
+        val next = ctx.set_attribute(img, "src", "a.png")
+        expect(be_dom_has_attr(next, "\u0000simple-render-image-src")).to_equal(false)
+        expect(ctx.mutations.len()).to_equal(1)
+
+describe "SimpleScript VM: no mutation path bypasses the DOM capability":
+    it "stops every write path under read-only authority and leaves the DOM alone":
+        for line in ["box.id = \"x\"", "box.className = \"y\"", "box.classList.add(\"z\")", "box.style.color = \"blue\"", "inp.value = \"w\"", "inp.disabled = true", "box.textContent = \"q\"", "box.innerHTML = \"<b>q</b>\"", "box.scrollTop = 5", "box.setAttribute(\"data-k\", \"v\")", "box.removeAttribute(\"title\")", "document.title = \"t2\""]:
+            var vm = _dc_form_vm()
+            vm.dom_ctx.caps = DomCapabilitySet.read_only()
+            val ok = vm.execute(DC_PRELUDE + line + "\nprint(\"after\")\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_start_with("SimpleScript: dom-capability-denied:")
+            expect(vm.logs).to_equal([])
+            expect(vm.dom_dirty).to_equal(false)
+            expect(vm.dom_ctx.mutations.len()).to_equal(0)
+            val box = be_dom_find_by_id(vm.dom, "box").unwrap()
+            expect(be_dom_get_attr(box, "title")).to_equal("t")
+            expect(be_dom_has_attr(box, "class")).to_equal(false)
+            expect(be_dom_has_attr(box, "style")).to_equal(false)
+            expect(be_dom_get_text_content(box)).to_equal("x")
+            val inp = be_dom_find_by_id(vm.dom, "inp").unwrap()
+            expect(be_dom_get_attr(inp, "value")).to_equal("v")
+            expect(be_dom_has_attr(inp, "disabled")).to_equal(false)
+            expect(vm.title_dirty).to_equal(false)
+
+    it "stops every read path without read authority":
+        for line in ["print(box.id)", "print(box.className)", "print(box.getAttribute(\"title\"))", "print(box.textContent)", "print(inp.value)"]:
+            var vm = _dc_form_vm()
+            vm.dom_ctx.caps = DomCapabilitySet.none()
+            val ok = vm.execute(DC_PRELUDE + line + "\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_start_with("SimpleScript: dom-capability-denied:")
+            expect(vm.logs).to_equal([])
+
+    it "records property writes the same way as setAttribute":
+        var vm = _dc_form_vm()
+        val ok = vm.execute(DC_PRELUDE + "box.id = \"box2\"\nbox.className = \"y\"\nbox.classList.add(\"z\")\nbox.style.color = \"blue\"\ninp.value = \"w\"\ninp.disabled = true\n")
+        expect(ok).to_equal(true)
+        var names: [text] = []
+        for m in vm.dom_ctx.mutations:
+            names.push(m.name)
+        expect(names).to_equal(["id", "class", "class", "style", "value", "disabled"])
+        val inp = be_dom_find_by_id(vm.dom, "inp").unwrap()
+        expect(be_dom_get_attr(inp, "value")).to_equal("w")
+        expect(be_dom_has_attr(inp, "disabled")).to_equal(true)
