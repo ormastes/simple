@@ -2,6 +2,7 @@
 
 use std.common.binary_io.{f32_from_bits, f32_to_bits}
 use std.common.processing.processing_ir.{ProcessingIrValidation}
+use std.common.processing.tile_validation.{tile_view_extent_valid, clipped_end}
 
 # The reference implementation allocates an owned output of at most 64 MiB.
 val REFERENCE_MAX_OUTPUT_VALUES: i64 = 16777216
@@ -146,18 +147,6 @@ struct ProcessingTileGemmResult:
     cols: i64
     values: [f32]
 
-fn tile_view_bounds_valid(length: i64, rows: i64, cols: i64,
-                          offset: i64, row_stride: i64) -> bool:
-    if rows < 0 or cols < 0 or offset < 0 or offset > length:
-        return false
-    if row_stride < cols:
-        return false
-    if rows == 0 or cols == 0:
-        return true
-    val remaining = length - offset
-    # Check the last valid row without multiplying untrusted extents.
-    remaining >= cols and rows - 1 <= (remaining - cols) / row_stride
-
 fn tile_f16_stride_is_injective(rows: i64, cols: i64, row_stride: i64, column_stride: i64) -> bool:
     # Either axis may separate disjoint lines. Division avoids a second
     # multiplication even for the largest admitted positive strides.
@@ -176,7 +165,7 @@ fn tile_f16_stride_is_injective(rows: i64, cols: i64, row_stride: i64, column_st
 fn tile_view_valid(view: ProcessingTileF16View) -> bool:
     val length = view.values.len().to_i64()
     if view.column_stride == 1 and view.row_stride >= view.cols:
-        return tile_view_bounds_valid(length, view.rows, view.cols, view.offset, view.row_stride)
+        return tile_view_extent_valid(length, view.rows, view.cols, view.offset, view.row_stride)
     if view.rows < 0 or view.cols < 0 or view.offset < 0 or view.offset > length or
             view.row_stride < 0 or view.column_stride < 0:
         return false
@@ -729,7 +718,7 @@ impl ProcessingTileF32Accumulator:
 
 fn tile_store_output_validation(output: ProcessingTileF32OutputView) -> text:
     val length = output.values.len().to_i64()
-    if not tile_view_bounds_valid(length, output.rows, output.cols, output.offset, output.row_stride):
+    if not tile_view_extent_valid(length, output.rows, output.cols, output.offset, output.row_stride):
         return "tile-store-invalid-output"
     if length > REFERENCE_MAX_OUTPUT_VALUES:
         return "tile-store-size-limit"
@@ -810,11 +799,6 @@ impl ProcessingTileF32OutputView:
         match processing_tile_store_cpu_execute(ProcessingTileStoreIr(destination: self, fragment: fragment, region: region)):
             case Ok(result): Ok(result.destination)
             case Err(reason): Err(reason)
-
-fn clipped_end(begin: i64, size: i64, limit: i64) -> i64:
-    if size >= limit - begin:
-        return limit
-    begin + size
 
 fn tile_gemm_cell(ir: ProcessingTileGemmIr, row: i64, col: i64) -> f32:
     var sum = 0.0 as f32
