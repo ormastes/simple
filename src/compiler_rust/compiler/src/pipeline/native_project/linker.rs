@@ -4562,7 +4562,9 @@ mod linker_tests {
 
         assert!(args.iter().any(|arg| arg == "-Wl,-dead_strip"));
         assert!(args.iter().any(|arg| arg == "-lc++"));
-        assert!(args.windows(2).any(|pair| pair == ["-framework", "Metal"]));
+        for framework in ["Metal", "CoreVideo", "Carbon"] {
+            assert!(args.windows(2).any(|pair| pair == ["-framework", framework]));
+        }
     }
 
     #[test]
