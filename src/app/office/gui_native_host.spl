@@ -1,0 +1,758 @@
+# Simple Office Native OS Window Host (Engine2D + GuiRenderer, zero Electron).
+#
+# Opens a real OS window via nogc_sync_mut.ui.gui_renderer.GuiRenderer,
+# renders Simple Office (Launcher, Sheets, Counter, Slides, Word, Mail, Planner)
+# via Engine2D, handles local mouse/key input, and exposes an optional
+# --ui-access-port HTTP/JSON control server.
+
+use app.office.counter.{CounterApp, counter_apply_action}
+use app.office.word.word_app.{WordApp}
+use app.office.slides.slides_app.{SlidesApp}
+use app.office.mail.mail_app.{MailApp}
+use app.office.planner.planner_app.{PlannerApp}
+use app.office.sheets.spreadsheet.{Sheet}
+use app.office.sheets.cell.{CellValue, cell_ref_to_string, parse_cell_ref, col_to_letter, cell_display_text}
+use app.office.file_formats.{recalculate_formula_cells}
+use app.office.gui.{SheetGuiSession, session_new, session_select, session_edit}
+use common.office.file_ops.{RecentFileStore}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D, engine2d_sfnt_resolve_path}
+use std.gc_async_mut.gpu.engine2d.color.{rgb, rgba}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GUI_EVT_NONE,
+    GUI_EVT_CLOSE,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
+    GUI_EVT_MOUSE_BUTTON
+}
+use common.ui.key_code.{
+    winit_keycode_to_canon,
+    CANON_BACKSPACE,
+    CANON_ENTER
+}
+use app.ui.native_gui_control.{
+    argb_u32_to_xrgb_i64,
+    save_argb_png,
+    native_http_read_request,
+    native_http_write_json,
+    json_field_text,
+    json_field_int,
+    json_kv_str,
+    json_kv_int,
+    json_kv_bool,
+    gui_coord_to_i64
+}
+use std.nogc_sync_mut.io.tcp.{
+    tcp_listener_bind_fd,
+    tcp_listener_accept_fd_timeout,
+    tcp_fd_set_read_timeout,
+    tcp_fd_close
+}
+use std.io_runtime.{thread_sleep}
+
+val OFFICE_WIN_W: i32 = 960
+val OFFICE_WIN_H: i32 = 600
+
+# reason: native Office rendered frame buffer shared with host and spec
+@allow(primitive_api)
+pub struct OfficeNativeFrame:
+    pixels: [u32]
+    width: i32
+    height: i32
+    checksum: i64
+    resolved_backend: text
+
+# reason: native Office host state shared with system spec
+@allow(primitive_api)
+pub struct OfficeNativeState:
+    active_app: text
+    backend: text
+    sheet_session: SheetGuiSession
+    counter_value: i64
+    slide_index: i64
+    slide_titles: [text]
+    slide_bodies: [text]
+    word_text: text
+    mail_selected: i64
+    last_frame: OfficeNativeFrame
+    running: bool
+    last_hit: text
+    render_count: i64
+
+fn _office_rect_hit(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
+    x >= rx and x < rx + rw and y >= ry and y < ry + rh
+
+fn _office_canonical(name: text) -> text:
+    match name:
+        "writer" => "word"
+        "calc" => "sheets"
+        "launcher" => "launcher"
+        "word" => "word"
+        "sheets" => "sheets"
+        "slides" => "slides"
+        "mail" => "mail"
+        "planner" => "planner"
+        "counter" => "counter"
+        _ => "launcher"
+
+fn _office_title(canonical: text) -> text:
+    match canonical:
+        "word" => "Simple Word"
+        "sheets" => "Simple Sheets"
+        "slides" => "Simple Slides"
+        "mail" => "Simple Mail"
+        "planner" => "Simple Planner"
+        "counter" => "Simple Counter"
+        _ => "Simple Office"
+
+fn _office_accent(canonical: text) -> u32:
+    match canonical:
+        "word" => rgb(37, 99, 235)
+        "sheets" => rgb(22, 163, 74)
+        "slides" => rgb(217, 119, 6)
+        "mail" => rgb(2, 132, 199)
+        "planner" => rgb(124, 58, 237)
+        "counter" => rgb(71, 85, 105)
+        _ => rgb(15, 23, 42)
+
+fn _office_fit(s: text, max_chars: i64) -> text:
+    if max_chars <= 0:
+        return ""
+    if s.len() <= max_chars:
+        return s
+    if max_chars <= 3:
+        return s[0:max_chars]
+    s[0:max_chars - 3] + "..."
+
+fn _office_draw_text(eng: Engine2D, sfnt_path: text, x: i32, y: i32, txt: text, color: u32, size_px: i32):
+    if txt == "":
+        return
+    if sfnt_path != "":
+        val baseline_y = y + (size_px * 4) / 5 + 2
+        eng.draw_text_sfnt_baseline_aa(x, baseline_y, txt, color, size_px as f64, sfnt_path)
+    else:
+        eng.draw_text(x, y, txt, color, size_px)
+
+fn _office_demo_sheet_session() -> SheetGuiSession:
+    var sheet = Sheet.new("Budget")
+    sheet.set_value("A1", "Item")
+    sheet.set_value("B1", "Price")
+    sheet.set_value("C1", "Qty")
+    sheet.set_value("D1", "Subtotal")
+    sheet.set_value("A2", "Alpha")
+    sheet.set_value("B2", "10")
+    sheet.set_value("C2", "2")
+    sheet.set_value("D2", "=B2*C2")
+    sheet.set_value("A3", "Beta")
+    sheet.set_value("B3", "20")
+    sheet.set_value("C3", "3")
+    sheet.set_value("D3", "=B3*C3")
+    sheet.set_value("A4", "Gamma")
+    sheet.set_value("A5", "Total")
+    sheet.set_value("D5", "=SUM(D2:D3)")
+    sheet = recalculate_formula_cells(sheet)
+    session_new(sheet, "B2")
+
+fn _office_sheet_cell_text(sheet: Sheet, ref_str: text) -> text:
+    val cell = sheet.get_cell(ref_str)
+    cell_display_text(cell)
+
+fn _office_sheet_raw_text(sheet: Sheet, ref_str: text) -> text:
+    val cell = sheet.get_cell(ref_str)
+    match cell.value:
+        CellValue.FormulaVal(expr, _): "={expr}"
+        _: cell_display_text(cell)
+
+fn _office_word_count(txt: text) -> i64:
+    val app = WordApp.open("draft.md", txt)
+    app.word_count().to_i64()
+
+fn _office_render_state(state: OfficeNativeState) -> OfficeNativeFrame:
+    val rw = OFFICE_WIN_W
+    val rh = OFFICE_WIN_H
+    val canonical = _office_canonical(state.active_app)
+    val accent = _office_accent(canonical)
+    val title = _office_title(canonical)
+
+    var eng = Engine2D.create_with_backend(rw, rh, state.backend)
+    val sfnt_path = engine2d_sfnt_resolve_path("")
+    eng.clear(rgb(241, 245, 249))
+
+    val nav_h: i32 = 46
+    val tool_h: i32 = 34
+    val stat_h: i32 = 26
+    eng.draw_rect_filled(0, 0, rw, nav_h, accent)
+    _office_draw_text(eng, sfnt_path, 18, 12, title, rgb(255, 255, 255), 17)
+    if canonical != "launcher":
+        eng.draw_rounded_rect(784, 9, 158, 28, 6, rgba(255, 255, 255, 42))
+        eng.draw_rounded_rect_outline(784, 9, 158, 28, 6, rgba(255, 255, 255, 160), 1)
+        _office_draw_text(eng, sfnt_path, 818, 16, "< Launcher", rgb(255, 255, 255), 12)
+    else:
+        _office_draw_text(eng, sfnt_path, rw - 170, 15, "Desktop GUI", rgba(255, 255, 255, 230), 12)
+
+    eng.draw_rect_filled(0, nav_h, rw, tool_h, rgb(255, 255, 255))
+    eng.draw_rect_filled(0, nav_h + tool_h - 1, rw, 1, rgb(203, 213, 225))
+    _office_draw_text(eng, sfnt_path, 18, nav_h + 9, "File    Edit    View    Insert    Format    Share", rgb(71, 85, 105), 12)
+
+    val body_x: i32 = 18
+    val body_y: i32 = nav_h + tool_h + 14
+    val body_w: i32 = rw - 36
+    val body_h: i32 = rh - body_y - stat_h - 10
+    eng.set_clip(body_x, body_y, body_w, body_h)
+
+    if canonical == "launcher":
+        val recent = RecentFileStore.new(20).get_recent(6)
+        val left_w: i32 = (body_w * 2) / 3 - 14
+        val right_x: i32 = body_x + left_w + 16
+        val right_w: i32 = body_w - left_w - 16
+        val card_cols: i32 = 3
+        val gap: i32 = 12
+        val card_w: i32 = (left_w - (card_cols - 1) * gap) / card_cols
+        val card_h: i32 = 120
+        val names: [text] = ["Word", "Sheets", "Slides", "Mail", "Planner", "Counter"]
+        val subs: [text] = ["Documents", "Spreadsheets", "Decks", "Inbox & Threads", "Kanban Board", "Pilot Widget"]
+        val cols: [u32] = [
+            rgb(37, 99, 235), rgb(22, 163, 74), rgb(217, 119, 6),
+            rgb(2, 132, 199), rgb(124, 58, 237), rgb(71, 85, 105)
+        ]
+        _office_draw_text(eng, sfnt_path, body_x, body_y + 4, "Suite Applications", rgb(15, 23, 42), 15)
+        var i: i64 = 0
+        while i < names.len():
+            val r: i32 = (i / 3) as i32
+            val c: i32 = (i % 3) as i32
+            val cx: i32 = body_x + c * (card_w + gap)
+            val cy: i32 = body_y + 32 + r * (card_h + gap)
+            eng.draw_rounded_rect(cx, cy, card_w, card_h, 8, rgb(255, 255, 255))
+            eng.draw_rounded_rect_outline(cx, cy, card_w, card_h, 8, rgb(203, 213, 225), 1)
+            eng.draw_rounded_rect(cx + 14, cy + 16, 36, 32, 6, cols[i])
+            _office_draw_text(eng, sfnt_path, cx + 14, cy + 62, names[i], rgb(15, 23, 42), 15)
+            _office_draw_text(eng, sfnt_path, cx + 14, cy + 86, subs[i], rgb(100, 116, 139), 11)
+            i = i + 1
+        eng.draw_rounded_rect(right_x, body_y + 32, right_w, body_h - 44, 8, rgba(255, 255, 255, 240))
+        eng.draw_rounded_rect_outline(right_x, body_y + 32, right_w, body_h - 44, 8, rgb(203, 213, 225), 1)
+        _office_draw_text(eng, sfnt_path, right_x + 16, body_y + 48, "Recent Files (" + recent.len().to_text() + ")", rgb(15, 23, 42), 14)
+        _office_draw_text(eng, sfnt_path, right_x + 16, body_y + 80, if recent.len() == 0: "No recent documents yet" else: recent[0].path, rgb(100, 116, 139), 12)
+    elif canonical == "sheets":
+        val sess = state.sheet_session
+        val fbar_h: i32 = 34
+        val sel_val = if sess.pending_input != "": sess.pending_input else: _office_sheet_raw_text(sess.sheet, sess.selected_ref)
+        eng.draw_rounded_rect(body_x, body_y, body_w, fbar_h, 6, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(body_x, body_y, body_w, fbar_h, 6, rgb(203, 213, 225), 1)
+        _office_draw_text(eng, sfnt_path, body_x + 12, body_y + 9, sess.selected_ref + "   fx   " + sel_val, rgb(15, 23, 42), 13)
+
+        val grid_y: i32 = body_y + fbar_h + 10
+        val grid_h: i32 = body_h - fbar_h - 20
+        eng.draw_rounded_rect(body_x, grid_y, body_w, grid_h, 6, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(body_x, grid_y, body_w, grid_h, 6, rgb(203, 213, 225), 1)
+
+        val cols_n: i32 = 5
+        val rows_n: i32 = 6
+        val row_hdr_w: i32 = 52
+        val cell_w: i32 = (body_w - row_hdr_w) / cols_n
+        val row_h: i32 = 34
+        eng.draw_rect_filled(body_x + 1, grid_y + 1, body_w - 2, row_h, rgb(241, 245, 249))
+        val col_titles: [text] = ["A", "B", "C", "D", "E"]
+        var ci: i64 = 0
+        while ci < col_titles.len():
+            val cx = body_x + row_hdr_w + (ci as i32) * cell_w
+            eng.draw_rect_filled(cx, grid_y, 1, rows_n * row_h, rgb(226, 232, 240))
+            _office_draw_text(eng, sfnt_path, cx + 14, grid_y + 9, col_titles[ci], rgb(71, 85, 105), 12)
+            ci = ci + 1
+        var ri: i32 = 1
+        while ri < rows_n:
+            val ry = grid_y + ri * row_h
+            eng.draw_rect_filled(body_x + 1, ry, body_w - 2, 1, rgb(226, 232, 240))
+            _office_draw_text(eng, sfnt_path, body_x + 18, ry + 9, ri.to_text(), rgb(100, 116, 139), 12)
+            var cc: i32 = 0
+            while cc < cols_n:
+                val ref_str = col_titles[cc] + ri.to_text()
+                val disp = _office_sheet_cell_text(sess.sheet, ref_str)
+                val cx = body_x + row_hdr_w + cc * cell_w
+                if ref_str == sess.selected_ref and sess.pending_input != "":
+                    _office_draw_text(eng, sfnt_path, cx + 12, ry + 9, sess.pending_input + "_", rgb(22, 163, 74), 12)
+                elif disp != "":
+                    val tc = if cc == 3 and ri >= 2: rgb(22, 163, 74) else: rgb(15, 23, 42)
+                    _office_draw_text(eng, sfnt_path, cx + 12, ry + 9, _office_fit(disp, 18), tc, 12)
+                if ref_str == sess.selected_ref:
+                    eng.draw_rect(cx, ry, cell_w, row_h, rgb(22, 163, 74))
+                cc = cc + 1
+            ri = ri + 1
+    elif canonical == "counter":
+        val card_w: i32 = 360
+        val card_h: i32 = 180
+        val cx: i32 = body_x + (body_w - card_w) / 2
+        val cy: i32 = body_y + (body_h - card_h) / 2
+        eng.draw_rounded_rect(cx, cy, card_w, card_h, 10, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(cx, cy, card_w, card_h, 10, rgb(203, 213, 225), 1)
+        _office_draw_text(eng, sfnt_path, cx + 28, cy + 28, "Counter Value: " + state.counter_value.to_text(), rgb(15, 23, 42), 20)
+        eng.draw_rounded_rect(cx + 28, cy + 96, 90, 38, 6, rgb(37, 99, 235))
+        _office_draw_text(eng, sfnt_path, cx + 64, cy + 107, "+1", rgb(255, 255, 255), 14)
+        eng.draw_rounded_rect(cx + 134, cy + 96, 90, 38, 6, rgb(226, 232, 240))
+        _office_draw_text(eng, sfnt_path, cx + 170, cy + 107, "-1", rgb(15, 23, 42), 14)
+    elif canonical == "slides":
+        val rail_w: i32 = 186
+        eng.draw_rounded_rect(body_x, body_y, rail_w, body_h - 10, 8, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(body_x, body_y, rail_w, body_h - 10, 8, rgb(203, 213, 225), 1)
+        var si: i64 = 0
+        while si < state.slide_titles.len() and si < 3:
+            val ty = body_y + 14 + (si as i32) * 94
+            val bdr = if si == state.slide_index: rgb(217, 119, 6) else: rgb(203, 213, 225)
+            eng.draw_rounded_rect(body_x + 14, ty, rail_w - 28, 80, 6, rgb(248, 250, 252))
+            eng.draw_rounded_rect_outline(body_x + 14, ty, rail_w - 28, 80, 6, bdr, 2)
+            _office_draw_text(eng, sfnt_path, body_x + 24, ty + 20, "Slide " + (si + 1).to_text(), rgb(51, 65, 85), 12)
+            _office_draw_text(eng, sfnt_path, body_x + 24, ty + 42, _office_fit(state.slide_titles[si], 16), rgb(100, 116, 139), 10)
+            si = si + 1
+        val stage_x: i32 = body_x + rail_w + 20
+        val stage_w: i32 = body_w - rail_w - 20
+        val notes_h: i32 = 66
+        val canvas_h: i32 = body_h - notes_h - 20
+        val cur_idx = if state.slide_index >= 0 and state.slide_index < state.slide_titles.len(): state.slide_index else: 0
+        eng.draw_rounded_rect(stage_x, body_y, stage_w, canvas_h, 8, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(stage_x, body_y, stage_w, canvas_h, 8, rgb(203, 213, 225), 1)
+        eng.draw_rect_filled(stage_x + 36, body_y + 38, 64, 5, rgb(217, 119, 6))
+        _office_draw_text(eng, sfnt_path, stage_x + 36, body_y + 56, _office_fit(state.slide_titles[cur_idx], 34), rgb(15, 23, 42), 22)
+        _office_draw_text(eng, sfnt_path, stage_x + 36, body_y + 104, _office_fit(state.slide_bodies[cur_idx], 56), rgb(100, 116, 139), 14)
+        val notes_y: i32 = body_y + canvas_h + 10
+        eng.draw_rounded_rect(stage_x, notes_y, stage_w, notes_h, 6, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(stage_x, notes_y, stage_w, notes_h, 6, rgb(203, 213, 225), 1)
+        _office_draw_text(eng, sfnt_path, stage_x + 14, notes_y + 18, "Speaker Notes: Slide " + (cur_idx + 1).to_text() + " active on Engine2D stage.", rgb(71, 85, 105), 12)
+    elif canonical == "word":
+        val side_w: i32 = 200
+        eng.draw_rounded_rect(body_x, body_y, side_w, body_h - 10, 8, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(body_x, body_y, side_w, body_h - 10, 8, rgb(203, 213, 225), 1)
+        _office_draw_text(eng, sfnt_path, body_x + 14, body_y + 14, "DOCUMENT OUTLINE", rgb(100, 116, 139), 11)
+        _office_draw_text(eng, sfnt_path, body_x + 14, body_y + 44, "1. Overview", rgb(37, 99, 235), 12)
+        _office_draw_text(eng, sfnt_path, body_x + 14, body_y + 70, "2. Draft Summary", rgb(51, 65, 85), 12)
+
+        val page_x: i32 = body_x + side_w + 24
+        val page_w: i32 = body_w - side_w - 48
+        eng.draw_rounded_rect(page_x, body_y, page_w, body_h - 10, 6, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(page_x, body_y, page_w, body_h - 10, 6, rgb(203, 213, 225), 1)
+        _office_draw_text(eng, sfnt_path, page_x + 36, body_y + 34, "Quarterly Architecture Report", rgb(15, 23, 42), 20)
+        eng.draw_rect_filled(page_x + 36, body_y + 70, page_w - 72, 1, rgb(226, 232, 240))
+        val lines = state.word_text.split("\n")
+        var li: i64 = 0
+        while li < lines.len() and li < 10:
+            _office_draw_text(eng, sfnt_path, page_x + 36, body_y + 90 + (li as i32) * 24, _office_fit(lines[li], 64), rgb(51, 65, 85), 13)
+            li = li + 1
+        _office_draw_text(eng, sfnt_path, page_x + 36, body_y + body_h - 46, "Words: " + _office_word_count(state.word_text).to_text() + " | Mode: Page View | Theme: Light", rgb(100, 116, 139), 12)
+    elif canonical == "mail":
+        val app = MailApp.new()
+        val filtered = app.filtered_emails()
+        val f_w: i32 = 176
+        val m_w: i32 = 290
+        val d_x: i32 = body_x + f_w + m_w + 24
+        val d_w: i32 = body_w - f_w - m_w - 24
+        val col_h: i32 = body_h - 10
+        eng.draw_rounded_rect(body_x, body_y, f_w, col_h, 8, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(body_x, body_y, f_w, col_h, 8, rgb(203, 213, 225), 1)
+        _office_draw_text(eng, sfnt_path, body_x + 14, body_y + 14, "FOLDERS", rgb(100, 116, 139), 11)
+        _office_draw_text(eng, sfnt_path, body_x + 16, body_y + 46, "Inbox (" + app.unread_count().to_text() + ")", rgb(2, 132, 199), 13)
+        val m_x: i32 = body_x + f_w + 12
+        eng.draw_rounded_rect(m_x, body_y, m_w, col_h, 8, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(m_x, body_y, m_w, col_h, 8, rgb(203, 213, 225), 1)
+        _office_draw_text(eng, sfnt_path, m_x + 14, body_y + 14, "MESSAGES (" + filtered.len().to_text() + ")", rgb(100, 116, 139), 11)
+        var mi: i64 = 0
+        while mi < filtered.len() and mi < 4:
+            val email = filtered[mi]
+            val ry = body_y + 40 + (mi as i32) * 74
+            val fill = if mi == state.mail_selected: rgba(2, 132, 199, 26) else: rgb(248, 250, 252)
+            eng.draw_rounded_rect(m_x + 10, ry, m_w - 20, 64, 6, fill)
+            eng.draw_rounded_rect_outline(m_x + 10, ry, m_w - 20, 64, 6, rgb(226, 232, 240), 1)
+            _office_draw_text(eng, sfnt_path, m_x + 18, ry + 10, _office_fit(email.subject, 28), rgb(15, 23, 42), 12)
+            mi = mi + 1
+        eng.draw_rounded_rect(d_x, body_y, d_w, col_h, 8, rgb(255, 255, 255))
+        eng.draw_rounded_rect_outline(d_x, body_y, d_w, col_h, 8, rgb(203, 213, 225), 1)
+        if filtered.len() > 0:
+            val sel_m = if state.mail_selected >= 0 and state.mail_selected < filtered.len(): filtered[state.mail_selected] else: filtered[0]
+            _office_draw_text(eng, sfnt_path, d_x + 18, body_y + 20, _office_fit(sel_m.subject, 32), rgb(15, 23, 42), 16)
+            _office_draw_text(eng, sfnt_path, d_x + 18, body_y + 72, _office_fit(sel_m.body, 44), rgb(51, 65, 85), 13)
+    else:
+        val app = PlannerApp.new()
+        val gap: i32 = 14
+        val col_w: i32 = (body_w - 2 * gap) / 3
+        val titles: [text] = ["To Do", "In Progress", "Done"]
+        val tasks: [text] = ["Review GUI parity spec", "Render Native Engine2D", "Commit clean branch"]
+        var ci: i64 = 0
+        while ci < titles.len():
+            val cx = body_x + (ci as i32) * (col_w + gap)
+            eng.draw_rounded_rect(cx, body_y, col_w, body_h - 10, 8, rgb(241, 245, 249))
+            eng.draw_rounded_rect_outline(cx, body_y, col_w, body_h - 10, 8, rgb(203, 213, 225), 1)
+            _office_draw_text(eng, sfnt_path, cx + 14, body_y + 14, titles[ci], rgb(15, 23, 42), 14)
+            _office_draw_text(eng, sfnt_path, cx + 22, body_y + 62, tasks[ci], rgb(30, 41, 59), 12)
+            _office_draw_text(eng, sfnt_path, cx + 22, body_y + 88, _office_fit(app.project.title, 22), rgb(100, 116, 139), 11)
+            ci = ci + 1
+
+    eng.clear_clip()
+    val stat_y: i32 = rh - stat_h
+    eng.draw_rect_filled(0, stat_y, rw, stat_h, rgb(30, 41, 59))
+    _office_draw_text(eng, sfnt_path, 16, stat_y + 6, title + "  |  app=" + canonical + "  |  Ready", rgb(226, 232, 240), 11)
+
+    val rb = eng.read_pixels_with_source()
+    val resolved = eng.backend_name()
+    eng.present()
+    eng.shutdown()
+    OfficeNativeFrame(
+        pixels: rb.pixels,
+        width: rw,
+        height: rh,
+        checksum: rb.checksum,
+        resolved_backend: resolved
+    )
+
+pub fn office_native_state_new(initial_app: text, backend: text) -> OfficeNativeState:
+    val canon = _office_canonical(initial_app)
+    val bkd = if backend != "": backend else: "software"
+    var s = OfficeNativeState(
+        active_app: canon,
+        backend: bkd,
+        sheet_session: _office_demo_sheet_session(),
+        counter_value: 0,
+        slide_index: 0,
+        slide_titles: ["Quarterly Architecture", "Engine2D Native GUI", "Caret Suite & Office"],
+        slide_bodies: [
+            "Pure-Simple desktop suite powered by Engine2D and GuiRenderer.",
+            "Direct OS windowing without Electron, Node, or WebView.",
+            "Unified native IDE, Office suite, and Caret multi-agent studio."
+        ],
+        word_text: "Rich document canvas with outline navigation and live stats.",
+        mail_selected: 0,
+        last_frame: OfficeNativeFrame(pixels: [], width: 0, height: 0, checksum: 0, resolved_backend: bkd),
+        running: true,
+        last_hit: "",
+        render_count: 1
+    )
+    s.last_frame = _office_render_state(s)
+    s
+
+fn _office_rerender(state: OfficeNativeState) -> OfficeNativeState:
+    var s = state
+    s.last_frame = _office_render_state(s)
+    s.render_count = s.render_count + 1
+    s
+
+# reason: coordinate hit-test entrypoint used by host loop and system spec
+@allow(primitive_api)
+pub fn office_native_click(state: OfficeNativeState, x: i64, y: i64) -> (OfficeNativeState, text):
+    var s = state
+    var hit = ""
+
+    if s.active_app != "launcher" and _office_rect_hit(x, y, 784, 9, 158, 28):
+        s.active_app = "launcher"
+        hit = "nav_launcher"
+    elif s.active_app == "launcher":
+        val app_ids: [text] = ["word", "sheets", "slides", "mail", "planner", "counter"]
+        val card_w: i64 = 192
+        val card_h: i64 = 120
+        val gap: i64 = 12
+        var i: i64 = 0
+        while i < app_ids.len():
+            val r = i / 3
+            val c = i % 3
+            val cx = 18 + c * (card_w + gap)
+            val cy = 126 + r * (card_h + gap)
+            if _office_rect_hit(x, y, cx, cy, card_w, card_h):
+                s.active_app = app_ids[i]
+                hit = "launcher_" + app_ids[i]
+                break
+            i = i + 1
+    elif s.active_app == "sheets":
+        val grid_y: i64 = 138
+        val row_hdr_w: i64 = 52
+        val cell_w: i64 = 174
+        val row_h: i64 = 34
+        val col_titles: [text] = ["A", "B", "C", "D", "E"]
+        var r: i64 = 1
+        while r < 6 and hit == "":
+            var c: i64 = 0
+            while c < 5:
+                val cx = 18 + row_hdr_w + c * cell_w
+                val ry = grid_y + r * row_h
+                if _office_rect_hit(x, y, cx, ry, cell_w, row_h):
+                    val ref_str = col_titles[c] + r.to_text()
+                    s.sheet_session = session_select(s.sheet_session, ref_str, 6, 5)
+                    hit = "cell_" + ref_str
+                    break
+                c = c + 1
+            r = r + 1
+    elif s.active_app == "counter":
+        if _office_rect_hit(x, y, 328, 335, 90, 38):
+            val tr = counter_apply_action(s.counter_value, "counter_increment")
+            s.counter_value = tr.value
+            hit = "counter_increment"
+        elif _office_rect_hit(x, y, 434, 335, 90, 38):
+            val tr = counter_apply_action(s.counter_value, "counter_decrement")
+            s.counter_value = tr.value
+            hit = "counter_decrement"
+    elif s.active_app == "slides":
+        var si: i64 = 0
+        while si < 3:
+            val ty = 108 + si * 94
+            if _office_rect_hit(x, y, 32, ty, 158, 80):
+                s.slide_index = si
+                hit = "slide_thumb_" + si.to_text()
+                break
+            si = si + 1
+    elif s.active_app == "mail":
+        var mi: i64 = 0
+        while mi < 4:
+            val ry = 134 + mi * 74
+            if _office_rect_hit(x, y, 216, ry, 270, 64):
+                s.mail_selected = mi
+                hit = "mail_row_" + mi.to_text()
+                break
+            mi = mi + 1
+
+    if hit == "":
+        hit = "background"
+    s.last_hit = hit
+    s = _office_rerender(s)
+    (s, hit)
+
+fn _office_drop_last(s: text) -> text:
+    if s.len() <= 0:
+        return ""
+    s[0:s.len() - 1]
+
+pub fn office_native_type(state: OfficeNativeState, input_text: text) -> OfficeNativeState:
+    var s = state
+    if s.active_app == "sheets":
+        var sess = s.sheet_session
+        if input_text == "enter":
+            if sess.pending_input != "":
+                sess = session_edit(sess, sess.selected_ref, sess.pending_input)
+                sess = SheetGuiSession(
+                    sheet: sess.sheet,
+                    selected_ref: sess.selected_ref,
+                    pending_input: "",
+                    view_top_row: sess.view_top_row,
+                    view_left_col: sess.view_left_col
+                )
+        elif input_text == "backspace":
+            sess = SheetGuiSession(
+                sheet: sess.sheet,
+                selected_ref: sess.selected_ref,
+                pending_input: _office_drop_last(sess.pending_input),
+                view_top_row: sess.view_top_row,
+                view_left_col: sess.view_left_col
+            )
+        elif input_text.ends_with("\n"):
+            val trimmed = input_text[0:input_text.len() - 1]
+            val commit_val = sess.pending_input + trimmed
+            sess = session_edit(sess, sess.selected_ref, commit_val)
+            sess = SheetGuiSession(
+                sheet: sess.sheet,
+                selected_ref: sess.selected_ref,
+                pending_input: "",
+                view_top_row: sess.view_top_row,
+                view_left_col: sess.view_left_col
+            )
+        elif input_text != "":
+            sess = SheetGuiSession(
+                sheet: sess.sheet,
+                selected_ref: sess.selected_ref,
+                pending_input: sess.pending_input + input_text,
+                view_top_row: sess.view_top_row,
+                view_left_col: sess.view_left_col
+            )
+        s.sheet_session = sess
+    elif s.active_app == "word":
+        if input_text == "enter":
+            s.word_text = s.word_text + "\n"
+        elif input_text == "backspace":
+            s.word_text = _office_drop_last(s.word_text)
+        elif input_text != "":
+            s.word_text = s.word_text + input_text
+    _office_rerender(s)
+
+pub fn office_native_snapshot_json(state: OfficeNativeState) -> text:
+    val sheet = state.sheet_session.sheet
+    val fields = [
+        json_kv_bool("ok", true),
+        json_kv_str("app", "office"),
+        json_kv_str("active_app", state.active_app),
+        json_kv_str("selected_cell", state.sheet_session.selected_ref),
+        json_kv_str("pending_input", state.sheet_session.pending_input),
+        json_kv_str("b2_value", _office_sheet_cell_text(sheet, "B2")),
+        json_kv_str("d2_value", _office_sheet_cell_text(sheet, "D2")),
+        json_kv_str("d3_value", _office_sheet_cell_text(sheet, "D3")),
+        json_kv_str("d5_value", _office_sheet_cell_text(sheet, "D5")),
+        json_kv_int("counter_value", state.counter_value),
+        json_kv_int("slide_index", state.slide_index),
+        json_kv_str("word_text", state.word_text),
+        json_kv_int("word_count", _office_word_count(state.word_text)),
+        json_kv_int("checksum", state.last_frame.checksum),
+        json_kv_int("width", state.last_frame.width.to_i64()),
+        json_kv_int("height", state.last_frame.height.to_i64()),
+        json_kv_str("resolved_backend", state.last_frame.resolved_backend),
+        json_kv_str("last_hit", state.last_hit),
+        json_kv_int("render_count", state.render_count)
+    ]
+    "{" + fields.join(",") + "}"
+
+fn _office_present(renderer: GuiRenderer, frame: OfficeNativeFrame) -> bool:
+    val xrgb = argb_u32_to_xrgb_i64(frame.pixels)
+    renderer.present_rgba(frame.width.to_i64(), frame.height.to_i64(), xrgb)
+
+fn _office_handle_http(fd: i64, state: OfficeNativeState, renderer: GuiRenderer) -> OfficeNativeState:
+    var s = state
+    val req = native_http_read_request(fd)
+    if req.method == "" or req.path == "":
+        return s
+
+    if req.method == "GET" and req.path.starts_with("/api/test/ready"):
+        val ready = "{" + json_kv_bool("ready", true) + "," + json_kv_int("protocol_version", 1) + "," + json_kv_str("app", "office") + "}"
+        native_http_write_json(fd, 200, ready)
+        return s
+
+    if req.method == "GET" and req.path.starts_with("/api/test/ui/snapshot"):
+        native_http_write_json(fd, 200, office_native_snapshot_json(s))
+        return s
+
+    if req.method == "POST" and req.path.starts_with("/api/test/ui/click"):
+        val x = json_field_int(req.body, "x", -1)
+        val y = json_field_int(req.body, "y", -1)
+        val res = office_native_click(s, x, y)
+        s = res.0
+        _ = _office_present(renderer, s.last_frame)
+        native_http_write_json(fd, 200, office_native_snapshot_json(s))
+        return s
+
+    if req.method == "POST" and req.path.starts_with("/api/test/ui/type"):
+        val typed = json_field_text(req.body, "text")
+        s = office_native_type(s, typed)
+        _ = _office_present(renderer, s.last_frame)
+        native_http_write_json(fd, 200, office_native_snapshot_json(s))
+        return s
+
+    if req.method == "POST" and req.path.starts_with("/api/test/ui/capture"):
+        val out_path = json_field_text(req.body, "path")
+        val ok = save_argb_png(out_path, s.last_frame.pixels, s.last_frame.width, s.last_frame.height)
+        val status: i32 = if ok: 200 else: 400
+        val body = "{" + [
+            json_kv_bool("ok", ok),
+            json_kv_str("path", out_path),
+            json_kv_int("width", s.last_frame.width.to_i64()),
+            json_kv_int("height", s.last_frame.height.to_i64()),
+            json_kv_int("checksum", s.last_frame.checksum)
+        ].join(",") + "}"
+        native_http_write_json(fd, status, body)
+        return s
+
+    if req.method == "POST" and req.path.starts_with("/api/test/ui/quit"):
+        s.running = false
+        native_http_write_json(fd, 200, "{" + json_kv_bool("ok", true) + "," + json_kv_bool("quit", true) + "}")
+        return s
+
+    native_http_write_json(fd, 404, "{" + json_kv_str("error", "not_found") + "}")
+    s
+
+fn _office_parse_port(args: [text]) -> i32:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--ui-access-port" and i + 1 < args.len():
+            return args[i + 1].to_i64().to_i32()
+        if a.starts_with("--ui-access-port="):
+            return a[17:a.len()].to_i64().to_i32()
+        i = i + 1
+    0
+
+fn _office_parse_capture_png(args: [text]) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--capture-png" and i + 1 < args.len():
+            return args[i + 1]
+        if a.starts_with("--capture-png="):
+            return a[14:a.len()]
+        i = i + 1
+    ""
+
+fn _office_parse_backend(args: [text]) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--backend" and i + 1 < args.len():
+            return args[i + 1]
+        if a.starts_with("--backend="):
+            return a[10:a.len()]
+        i = i + 1
+    "software"
+
+# reason: CLI/GUI entrypoint returns POSIX i32 exit code
+@allow(primitive_api)
+pub fn run_office_native_gui(initial_app: text, args: [text]) -> i32:
+    val backend = _office_parse_backend(args)
+    val access_port = _office_parse_port(args)
+    val capture_png = _office_parse_capture_png(args)
+
+    val created = GuiRenderer.create("auto", OFFICE_WIN_W, OFFICE_WIN_H, "Simple Office")
+    if created.is_none():
+        print "Error: failed to open native Simple Office window (requires SIMPLE_GUI=1 and build/sffi/libspl_winit.dylib)"
+        return 1
+    var renderer = created.unwrap()
+    var state = office_native_state_new(initial_app, backend)
+    if not _office_present(renderer, state.last_frame):
+        print "Error: failed to present initial Office frame"
+        _ = renderer.close()
+        return 1
+
+    if capture_png != "":
+        _ = save_argb_png(capture_png, state.last_frame.pixels, state.last_frame.width, state.last_frame.height)
+
+    var listener_fd: i64 = -1
+    if access_port > 0:
+        val addr = "127.0.0.1:" + access_port.to_text()
+        listener_fd = tcp_listener_bind_fd(addr)
+        if listener_fd < 0:
+            print "Error: Office UI access bind failed: {addr}"
+            _ = renderer.close()
+            return 1
+        print "[office] UI access ready on http://{addr}/api/test/ready"
+
+    while state.running and renderer.is_open():
+        var dirty = false
+        var ev = renderer.poll_event()
+        while ev.kind != GUI_EVT_NONE:
+            if ev.kind == GUI_EVT_CLOSE:
+                state.running = false
+                break
+            elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.pressed and ev.btn == 0:
+                val lx = gui_coord_to_i64(ev.x)
+                val ly = gui_coord_to_i64(ev.y)
+                val click_res = office_native_click(state, lx, ly)
+                state = click_res.0
+                dirty = true
+            elif ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "":
+                state = office_native_type(state, ev.text_ch)
+                dirty = true
+            elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+                val canon = winit_keycode_to_canon(ev.keycode)
+                if canon == CANON_ENTER or ev.keycode == 13 or ev.keycode == 36:
+                    state = office_native_type(state, "enter")
+                    dirty = true
+                elif canon == CANON_BACKSPACE or ev.keycode == 8 or ev.keycode == 51:
+                    state = office_native_type(state, "backspace")
+                    dirty = true
+            ev = renderer.poll_event()
+
+        if dirty and state.running:
+            _ = _office_present(renderer, state.last_frame)
+
+        if not state.running:
+            break
+
+        if listener_fd >= 0:
+            val client_fd = tcp_listener_accept_fd_timeout(listener_fd, 16)
+            if client_fd >= 0:
+                tcp_fd_set_read_timeout(client_fd, 1000)
+                state = _office_handle_http(client_fd, state, renderer)
+                _ = tcp_fd_close(client_fd)
+        else:
+            thread_sleep(16)
+
+    if listener_fd >= 0:
+        _ = tcp_fd_close(listener_fd)
+    _ = renderer.close()
+    0
