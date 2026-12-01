@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 14 | 14 | 0 | 0 |
+| 17 | 17 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -598,12 +598,116 @@ expect(names(off.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
 
 </details>
 
+### MIR advice injection: placement order and attribute-site edge cases
+
+#### orders instruction advice by block and coordinate whatever order the requests arrive in
+
+- Weave advice listed against source order, within one block and across two blocks
+- Observe each advice sits at its own anchor, and same-anchor advice keeps request order
+   - Exec capture: after_step
+   - Evidence: execution result verified by 2 expected checks
+   - Expected: names(woven.blocks[0]) equals `["in_abort", "original"]`
+   - Expected: names(woven.blocks[1]) equals `["early_in_entry", "in_entry_after", "original", "late_in_entry", "original"]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 13 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-AOP-MIRINJ-003
+step("Weave advice listed against source order, within one block and across two blocks")
+val f = mir_fn("target", 1, [block(9, [nop()], MirTerminator.Abort("failed")),
+    block(4, [nop(), nop()], MirTerminator.Ret(None))], 4)
+val result = WeavingResult(join_points_woven: 4, advices_inserted: 4, advice_calls: [
+    call(JoinPointKind.FunctionCall, "late_in_entry", AdviceForm.Before, 4, 1),
+    call(JoinPointKind.FunctionCall, "early_in_entry", AdviceForm.Before, 4, 0),
+    call(JoinPointKind.FunctionCall, "in_abort", AdviceForm.Before, 9, 0),
+    call(JoinPointKind.FunctionCall, "in_entry_after", AdviceForm.Before, 4, 0)], diagnostics: [])
+val woven = apply_weaving_result_checked_v1(f, result).unwrap()
+step("Observe each advice sits at its own anchor, and same-anchor advice keeps request order")
+expect(names(woven.blocks[0])).to_equal(["in_abort", "original"])
+expect(names(woven.blocks[1])).to_equal(["early_in_entry", "in_entry_after", "original", "late_in_entry", "original"])
+```
+
+</details>
+
+#### collects nothing for a function without blocks and leaves a module without sites unchanged
+
+- Collect for a read site of a function with no block, then weave a module that has no attribute sites
+- Observe no advice is collected, no diagnostic is raised and the function keeps its only instruction
+   - Exec capture: after_step
+   - Evidence: execution result verified by 3 expected checks
+   - Expected: no_block.len() equals `0)  # oracle: there is no instruction to anchor on`
+   - Expected: untouched.1.len() equals `0)  # oracle: nothing to weave, nothing to refuse`
+   - Expected: names(untouched.0.functions[SymbolId(id: 1)].blocks[0]) equals `["original"]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-AOP-MIRINJ-004
+step("Collect for a read site of a function with no block, then weave a module that has no attribute sites")
+val empty = mir_fn("run_eval", 1, [], 0)
+val hot = mir_fn("run_eval", 1, [block(0, [get_field()], MirTerminator.Ret(None))], 0)
+val no_block = mir_collect_attr_site_calls_v1(empty, "compiler.ast",
+    [site(HirAttrAccessKindV1.Read, "run_eval")], field_rules())
+val untouched = weave_mir_attr_sites_v1(module_of([hot], []), field_rules())
+step("Observe no advice is collected, no diagnostic is raised and the function keeps its only instruction")
+expect(no_block.len()).to_equal(0)  # oracle: there is no instruction to anchor on
+expect(untouched.1.len()).to_equal(0)  # oracle: nothing to weave, nothing to refuse
+expect(names(untouched.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
+```
+
+</details>
+
+#### places an after-advice behind a before-advice of the same anchor whichever was requested first
+
+- Weave an after-advice requested before a before-advice at one anchor, and two after-advices at another
+- Observe the before-advice precedes its instruction, the after-advices follow it in request order
+   - Exec capture: after_step
+   - Evidence: execution result verified by 2 expected checks
+   - Expected: names(woven_mixed.blocks[0]) equals `["before_one", "original", "after_one", "original"]`
+   - Expected: names(woven_after.blocks[0]) equals `["original", "original", "after_one", "after_two"]`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-AOP-MIRINJ-003
+step("Weave an after-advice requested before a before-advice at one anchor, and two after-advices at another")
+val f = mir_fn("target", 1, [block(4, [nop(), nop()], MirTerminator.Ret(None))], 4)
+val mixed = WeavingResult(join_points_woven: 2, advices_inserted: 2, advice_calls: [
+    call(JoinPointKind.FunctionCall, "after_one", AdviceForm.AfterSuccess, 4, 0),
+    call(JoinPointKind.FunctionCall, "before_one", AdviceForm.Before, 4, 0)], diagnostics: [])
+val both_after = WeavingResult(join_points_woven: 2, advices_inserted: 2, advice_calls: [
+    call(JoinPointKind.FunctionCall, "after_one", AdviceForm.AfterSuccess, 4, 1),
+    call(JoinPointKind.FunctionCall, "after_two", AdviceForm.AfterSuccess, 4, 1)], diagnostics: [])
+val woven_mixed = apply_weaving_result_checked_v1(f, mixed).unwrap()
+val woven_after = apply_weaving_result_checked_v1(f, both_after).unwrap()
+step("Observe the before-advice precedes its instruction, the after-advices follow it in request order")
+expect(names(woven_mixed.blocks[0])).to_equal(["before_one", "original", "after_one", "original"])
+expect(names(woven_after.blocks[0])).to_equal(["original", "original", "after_one", "after_two"])
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 14 |
-| Active scenarios | 14 |
+| Total scenarios | 17 |
+| Active scenarios | 17 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
@@ -625,15 +729,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `4795f932dfab253521c85ae04514c489785c9587201f1f1631a344eaff8d2ebf`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `393bf8d1f4a6c40ba1aa9fe815ed010eed84326c3d77840ab0e5e6fe08348d6a`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `4795f932dfab253521c85ae04514c489785c9587201f1f1631a344eaff8d2ebf`.
+Source SHA-256: `393bf8d1f4a6c40ba1aa9fe815ed010eed84326c3d77840ab0e5e6fe08348d6a`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `4795f932dfab253521c85ae04514c489785c9587201f1f1631a344eaff8d2ebf`  
+Source SHA-256: `393bf8d1f4a6c40ba1aa9fe815ed010eed84326c3d77840ab0e5e6fe08348d6a`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **100/100**; effective score: **100/100**; blockers: **0**.
 
