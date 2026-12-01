@@ -1,6 +1,8 @@
 # JS engine execution speed: measurements and roadmap
 
 Engine: `src/lib/nogc_sync_mut/js/engine/` (`JsInterpreter`, used by the browser session).
+
+Read first: `doc/05_design/ui/web/simple_web_shared_execution.md` (owner decisions D01 to D14; D02 binds this roadmap) and `doc/05_design/compiler/jit/shared_hotspot_execution_service.md` (the shared hot-spot service and the seed IR entry, section 8).
 Goal set by the owner: at most 2x slower than Chromium V8.
 Status 2026-12-01: 150x to 1,700x slower than a cold V8 run on the micro-benchmarks below, and about 5,000x on a long hot run. Steps 1 and 2 are in two PRs, steps 3 and 5 in two more; the rest is planned here.
 
@@ -159,7 +161,7 @@ Each step lists what it removes. Gains are estimates until measured, except wher
 | 5 | Release a call's frames when it registered no function (in review) | unbounded `frames` growth | frame count flat; the call cap stays until per-call process memory growth is found (todo 571) | — |
 | 6 | Resolve at parse time: intern names to ids, operators to an enum, and identifiers to (depth, slot) pairs in a side table keyed by node | text comparison and hashing on the hot path | 3x to 10x | a resolved-AST type next to `JsExpression` |
 | 7 | Compile function bodies to a register bytecode with resolved slots and a dispatch loop; keep the tree-walker for cold code and unsupported nodes | per-node `Result` boxing and recursion | toward V8 `--jitless`, 100x to 400x off V8 today | step 6 |
-| 8 | JS to Simple IR to Cranelift for hot functions, with number and shape guards and a fallback to the bytecode tier | interpretation itself | the only path to the 2x goal | step 7, and a self-hosted compiler that exposes its JIT to library code (TODO 504 prerequisite) |
+| 8 | Compiling tier: JS bytecode to JIR v1 to the seed backend, through the validated IR entry of the shared hot-spot service. Counters, budget and code cache belong to that service, not to the JS engine. JS is never lowered to Simple source text (D02) | interpretation itself | the only path to the 2x goal | step 7, and the seed IR entry (`shared_hotspot_execution_service.md` section 8, its work item 663, earlier called TODO 584) |
 
 `src/lib/common/js/engine/` holds an older, separate engine (`bytecode_compiler.spl`, `vm.spl`, `jit*.spl`) with its own AST and value types.
 Nothing in the browser path uses it. Step 7 should reuse its opcode set where it fits instead of starting from nothing.
@@ -178,7 +180,7 @@ That lane's design is `doc/05_design/ui/web/simple_page_script_shared_execution.
 - **S1** `ScriptExecutionBudget` in `std.common.script_host.execution_budget`: that lane lands the type, this lane replaces `execution_step_budget`, `execution_steps_remaining` and `JS_SCOPE_STEP_COST` with it, keeping the semantics of step 1 (a full budget per task, exhaustion is an `Err`, nothing stored after the limit). The scope cost becomes `charge_memory(1)`.
 - **S2** one DOM capability module (`...browser_engine.script.dom_capability`); the `NATIVE_DOM_*` handlers call it.
 - **S3** `pump_script_turn(now_micros)` in the session.
-- **S5** the native tier: `rt_jit_compile_source` takes Simple source text only, so the first compiling step for JS is narrower than step 8 as written: when the JS tier proves a function works on numbers alone (no property access, no calls outside the function set), it emits typed Simple source and compiles it through `std.jit.sandboxed_jit`. That design measured fib(35) at 0.090 s on this path. Anything wider needs an IR-level entry and guards, which the seed does not have.
+- **S5** the native tier. JS reaches the seed backend only through the validated IR entry: JS bytecode is encoded as JIR v1 and handed to the shared hot-spot service, which owns the counters, the budget and the code cache. JS and WASM are never translated to Simple source text (owner decision D02); the sandboxed `rt_jit_compile_source` entry is for page Simple only. Nothing on this path has been measured for JS.
 
 The table below is this lane's view of the same split.
 
@@ -190,7 +192,7 @@ What is shared, and where it lives:
 | Step, time and memory budget | **Share the policy, not the counter.** Each engine counts its own unit of work (JS counts `eval_expression` steps and charges retained scopes). The host owns one budget record per task (step budget, wall deadline, memory ceiling) and hands each engine its share; both report exhaustion as the same error. JS already takes its budget from outside: `execution_step_budget` and `_begin_task_budget`. | host layer; extract the record when the Simple-script side has a consumer |
 | Event loop and microtasks | **Share one pump**, as `doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md` §6 specifies: script-internal queues stay in each engine, `pump_script_turn(now_micros)` drains them in a fixed order, and anything that leaves the page is a `HostFuture` held by the session. The JS engine gains no async import. | plan step 6 (J2) |
 | Execution tier (steps 6 and 7) | **Not shared.** Slot resolution and the bytecode are JS-specific: hoisting, `this`, prototype lookup, coercion on every operator and `arguments` have no counterpart in Simple's statically typed IR, and encoding them there would turn each JS operation into a runtime call with none of the IR's type information to use. | `nogc_sync_mut/js/engine` |
-| Compiling tier (step 8) | **Share the backend.** Lower hot JS bytecode to Simple MIR as calls into a JS runtime library plus guarded fast paths for numbers and known shapes, and let the existing Cranelift backend compile it. This needs the compiler's MIR builder and JIT to be callable from library code, which only a self-hosted binary provides. | blocked, todo 575 |
+| Compiling tier (step 8) | **Share the backend and the service.** Encode hot JS bytecode as JIR v1 and compile it through the shared hot-spot service's IR entry; JS semantics (coercion, property lookup, guards) stay in the JS tier and its runtime calls. | blocked on the seed IR entry, todo 575 |
 
 Nothing shared is built in this lane yet: a shared module with one consumer is test-only code. The extraction happens when the Simple-script lane has a second consumer for it.
 
