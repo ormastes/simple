@@ -522,6 +522,50 @@ Cranelift target mapping follow-up requires a new artifact and an ordinary
 SMF test without a target override.
 [RV64 follow-up](https://github.com/ormastes/simple/actions/runs/46625071404)
 
+### Three-engine Linux common-option replay
+
+LLD retained the inputs from a tracked Hello build using the provisional
+seed-native compiler at 37faaaf3d51be124eb229693a4ce08d07df2935e from
+[run 46609115796](https://github.com/ormastes/simple/actions/runs/46609115796).
+The build first warmed the runtime objects using a different tracked seed.
+All runtime-object digests remained unchanged during the measured target build.
+Replaying LLD's original arguments reproduced the executable byte for byte.
+
+The common replay used the same archive and flags for mold 2.30.0, LLD
+18.1.3, and GNU ld.bfd 2.42, with a SHA-1 build ID and no identical code
+folding. All search paths resolved under the archived sysroot. A separate
+syscall run verified all three engines opened the same 18 files. Direct
+calls to each linker measured process wall time and peak RSS. Three
+rounds rotated engine order. All nine outputs ran Hello successfully
+and each engine produced stable bytes across its three runs.
+
+| Linker | Median wall ms | Wall range ms | Median peak RSS KiB | Executable bytes |
+|---|---:|---:|---:|---:|
+| mold | 24.649 | 21.901–25.613 | 11,152 | 41,584 |
+| LLD | 40.241 | 36.501–45.070 | 60,972 | 19,432 |
+| GNU ld.bfd | 41.017 | 40.176–41.829 | 13,884 | 36,768 |
+
+Mold had the lowest median elapsed time and peak RSS. LLD emitted the
+smallest executable. This screening result supports the existing mold
+preference for Linux Hello. Larger workloads, other targets and ordinary
+end-to-end linker selection retain their own qualification.
+
+The first replay profile was excluded when the input census showed LLD
+opening a host library through a relative search path. The final profile
+used absolute archive-rooted search paths for all engines.
+
+| Pair | Linker | Order | Wall µs | Peak RSS KiB | Executable bytes |
+|---|---|---:|---:|---:|---:|
+| 1 | mold | 1 | 21901 | 11152 | 41584 |
+| 1 | lld | 2 | 45070 | 60972 | 19432 |
+| 1 | bfd | 3 | 40176 | 13956 | 36768 |
+| 2 | lld | 1 | 40241 | 61472 | 19432 |
+| 2 | bfd | 2 | 41017 | 13884 | 36768 |
+| 2 | mold | 3 | 24649 | 11120 | 41584 |
+| 3 | bfd | 1 | 41829 | 13864 | 36768 |
+| 3 | mold | 2 | 25613 | 11236 | 41584 |
+| 3 | lld | 3 | 36501 | 60948 | 19432 |
+
 ## Release platform verification checklist
 
 Keep each platform's results separate. These checks concern the exact integrated
