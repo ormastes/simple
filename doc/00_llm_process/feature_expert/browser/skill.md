@@ -546,3 +546,30 @@ earlier eval. Traps found behind them:
   and `test/03_system/app/browser/feature/wasm_validate_general_spec.spl` (node 22 oracle).
 - About 100 other exact strings (process/os/Buffer/require/fs/http) remain in
   the same function and in `_eval_node_file_fast_path`. They are the same D14 class.
+
+## JS engine execution speed and watchdog (2026-12-01)
+
+Engine: `src/lib/nogc_sync_mut/js/engine/` (`JsInterpreter`), a tree-walker the seed JIT-compiles.
+Roadmap and all numbers: `doc/05_design/lib/js_engine/js_engine_execution_perf_roadmap.md`.
+
+- **Speed today:** 150x to 1,700x slower than a cold V8 run on five micro-benchmarks, about 5,000x on a long hot run. About 7 µs per `s = s + i` loop iteration, 18 µs per call, 0.4 µs floor per node. Tree-walker tuning cannot reach the 2x goal; that needs the bytecode and compiling tiers (todos 574, 575).
+- **Step watchdog:** `JsInterpreter.execution_step_budget` (default 20,000,000; creating a scope costs 20 steps because environment frames are never released). Every task starts through `_begin_task_budget`. At the limit `eval_expression` returns `Err("RangeError: Script execution step limit reached")`. Lower the budget in a spec; never test exhaustion with the default. Loops have no cap of their own.
+- **`this`:** the receiver of the running call; an undefined receiver (top level, plain call) is the host window when a host is attached (`_sloppy_this`), `undefined` on a bare interpreter. The engine has no strict mode.
+- **Identifier lookup order:** `this`, then `_script_binding` (scope chain, including the global frame), then the host and lazy-global name chain, then `global_var_names`. A global-frame binding that is `undefined`, or is named like a host object (`window`, `document`, ...), still goes through the chain.
+
+Traps:
+
+- **A spec on a bare `JsInterpreter` does not cover host names.** `window`, `self`, `document` and `this` behave differently with a host attached; test those through `BrowserSession.eval_script` (`browser_session_js_this_spec.spl`). In a spec string, `{ v: 4 }` is read as interpolation: use a raw string `r"..."` for scripts with object literals.
+
+- **Never return a placeholder value at a limit.** The first watchdog fix returned `undefined` and unwound through `control_return`; the script kept evaluating and stored `NaN`. Return `Err` so `?` unwinds.
+- **The global frame holds only script declarations.** Builtins are in `global_var_names` (`define_global_value` appends, never replaces, and `lookup_global_value` scans it linearly).
+- **`do { } while ()` is not parsed** (todo 576): the body never runs and `while (true)` after it does not loop.
+- **Benchmarks under 100 ms are noise** on the shared host (2x between runs). Use 100,000+ iterations, a base worktree pinned to a sha, alternating order, and time `execute()` in-process: start-up is 8 to 14 s wall and 1.2 GB.
+- **`simple test` runs a spec as a `simple run` child**, so specs and `run` benchmarks execute in the same (JIT) mode. A spec file outside the repository tree reports `executed=0`.
+- **`browser_session_security_boundary_spec.spl` does not finish** within the runner's 900 s budget; run single cases from a temporary copy inside `test/`.
+- **`Dict.get` on a field is O(size)** in the seed interpreter; use `has` then `d[k]`, or arrays indexed by id.
+- **Lazy `arguments`:** a call's frame keeps `pending_args`; the object is built on first read (`_materialize_arguments`) and the pending values are GC roots. A new call path must call `env_stack.set_pending_args`, or `arguments` is undefined in it.
+- **Frame release:** a call that registered no function drops its frames (`_release_call_frames`). This is sound only while frame ids live in call frames and `JsFunction.closure_env` alone; anything new that stores a frame id must register a function or block the release.
+- **A released scope is still charged** `JS_SCOPE_STEP_COST`: process RSS grows per call even with frames released (todo 571), so the cap of about 870,000 calls per task stays. Refunding it brought a runaway call loop back to 14 GB.
+- **`git push --force-with-lease` fails the pre-push hook** ("EMPTY ref-rows file"); push a rebased topic branch with `git push origin +<branch>`.
+- **Timing under load above 30 on this 20-core host is unusable** for differences under 30 %; count-based evidence (objects allocated, frames added) is deterministic and belongs in the spec.
