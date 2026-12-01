@@ -579,15 +579,23 @@ mod enabled_extension_tests {
 
     #[test]
     fn missing_window_surface_extension_is_an_error_not_an_abort() {
-        let enabled = vec![ash::khr::surface::NAME.to_owned(), ash::ext::headless_surface::NAME.to_owned()];
+        let enabled = vec![
+            ash::khr::surface::NAME.to_owned(),
+            ash::ext::headless_surface::NAME.to_owned(),
+        ];
         let err = require_enabled_extensions(&enabled, &[ash::khr::surface::NAME, ash::khr::xlib_surface::NAME])
             .expect_err("xlib surface was not enabled");
-        assert!(err.to_string().contains("VK_KHR_xlib_surface was not enabled by this Vulkan instance"));
+        assert!(err
+            .to_string()
+            .contains("VK_KHR_xlib_surface was not enabled by this Vulkan instance"));
     }
 
     #[test]
     fn enabled_extensions_pass() {
-        let enabled = vec![ash::khr::surface::NAME.to_owned(), ash::khr::xlib_surface::NAME.to_owned()];
+        let enabled = vec![
+            ash::khr::surface::NAME.to_owned(),
+            ash::khr::xlib_surface::NAME.to_owned(),
+        ];
         assert!(require_enabled_extensions(&enabled, &[ash::khr::surface::NAME, ash::khr::xlib_surface::NAME]).is_ok());
         assert!(require_enabled_extensions(&enabled, &[]).is_ok());
     }

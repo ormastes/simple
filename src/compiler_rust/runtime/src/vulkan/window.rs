@@ -356,7 +356,10 @@ impl WindowManager {
         // that extension was not enabled. Refuse with an Err instead.
         let required = ash_window::enumerate_required_extensions(display_handle.as_raw())
             .map_err(|e| VulkanError::SurfaceError(format!("Unsupported display for Vulkan surface: {:?}", e)))?;
-        let required: Vec<&std::ffi::CStr> = required.iter().map(|&p| unsafe { std::ffi::CStr::from_ptr(p) }).collect();
+        let required: Vec<&std::ffi::CStr> = required
+            .iter()
+            .map(|&p| unsafe { std::ffi::CStr::from_ptr(p) })
+            .collect();
         instance.require_enabled_extensions(&required)?;
 
         let surface = unsafe {
