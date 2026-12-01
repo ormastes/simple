@@ -1,5 +1,7 @@
 # Explicit test kind retains configured complementary lanes
 
+- **Status:** OPEN (P2) — fixing
+
 The runner advertises one category for `--kind`, but previously translated the kind to ordinary level/documentation flags and then initialized every lane from repository configuration. With all three lanes enabled, a unit-directory request could run documentation complements; a source-doctest directory request could run specs and Markdown too.
 
 The canonical pure lane planner now selects exactly specs for unit/integration/system/perf, Markdown for sdoctest, and source examples for spl-doctest. Main uses the same plan for listing and execution. `--whole` independently preserves global inventory scope, so `test test --whole --kind=unit` selects repository-scoped unit specs without replaying documentation lanes. Without a kind, prior config/path/flag behavior is preserved. Source BDD inspection remains solely an input to legacy source-flag routing.

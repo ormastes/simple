@@ -1,5 +1,7 @@
 # Literal identity assertions in duplicated language smoke specs
 
+- **Status:** OPEN (P2) — fixing
+
 The tracked inventory contains 48 `auto_coverage_N_spec.spl` files: 12 each in app, compiler/coverage, compiler_core and lib. Every file declared 20 cases and began with `check(1 == 1)` and `check("a" == "a")`. All 48 appeared in the captured cold selection, but only the 12 app copies have receipts in the retained 56-file/52-functional-candidate campaign subset. Those receipts contain 240 raw passing verdicts, including 24 literal identities; no execution is inferred for the remaining 36 files.
 
 Only the common prefix changed. The header now attributes these files to language-smoke evidence. The two replacement cases call parameterized integer/text equality helpers with both equal and unequal inputs, so an always-true or always-false implementation fails. The legacy describe-group name remains stable for receipt continuity. Every byte from the `test 3` declaration through EOF is preserved individually in all 48 files, including seven existing body variants. There were no existing mirrored manuals to update and no new features or 48 manuals were invented.

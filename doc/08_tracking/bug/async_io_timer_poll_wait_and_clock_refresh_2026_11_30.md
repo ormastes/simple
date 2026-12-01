@@ -1,5 +1,7 @@
 # IoDriver timer polling does not wait or refresh its clock
 
+- **Status:** OPEN (P2) — fixing
+
 The independently repaired capability-owner imports reveal a real timer bug: the actual driver example submits a 100 ms timeout, polls for up to 200 ms and returns no completion. The original example lacked an assertion, so an exit-zero-only check would hide that failure.
 
 `IoDriver.new` starts with `_ev_fd = -2`. A timer-only queue does not register a descriptor, and `poll_count` only waits when an event loop already exists. It therefore returns immediately. The event-loop path has a second issue: the clock used to compute the wait is cached and reused after the wait, so an elapsed timer can still appear not due.

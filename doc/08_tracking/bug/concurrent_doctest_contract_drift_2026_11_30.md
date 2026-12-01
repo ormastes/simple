@@ -1,5 +1,7 @@
 # Concurrent documentation contract drift
 
+- **Status:** OPEN (P2) — fixing
+
 Observed on the frozen `release/1.0.0` source `edb548cd1500a2df847aafbea1ffa4b8c1c10e74` with the explicitly selected Windows P1 diagnostic producer, `simple-local-20261130-lazy5.exe`.
 
 The whole source-doctest campaign reports three actor examples blocked by private `actor_spawn`, plus three concurrent-module failures. The mutex example treats an optional lock result as its stored integer; the collection example imports a private constructor, mixes value types and calls the absent `has` method.

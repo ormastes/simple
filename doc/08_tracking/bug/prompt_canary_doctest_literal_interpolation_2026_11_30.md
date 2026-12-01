@@ -1,5 +1,7 @@
 # Canary example interpolates an undeclared placeholder
 
+- **Status:** OPEN (P2) — fixing
+
 The frozen Windows whole-test campaign reported four passing examples and one failure in `src/lib/nogc_sync_mut/security/validation/prompt_sanitizer.spl`. Its `inject_canary` example passed the ordinary interpolating string `"Hello {user}"` without declaring `user`, so it failed before the function could execute.
 
 The implementation correctly appends a newline and `[CANARY:<token>]` to the supplied prompt. The documentation must treat its template placeholder as literal data, using `r"Hello {user}"`. The repair adds only that raw-text prefix; the production function body and the other three separately tracked library-family copies remain unchanged.

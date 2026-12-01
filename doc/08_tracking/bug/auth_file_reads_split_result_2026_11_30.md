@@ -1,5 +1,7 @@
 # Auth file readers use the synchronous File API and handle read failures
 
+- **Status:** OPEN (P2) — fixing
+
 Bug: `auth_file_reads_split_result_2026_11_30`. Requirement:
 `REQ-SECURITY-AUTH-FILE-RESULT`.
 

@@ -1,5 +1,7 @@
 # dataloader.spl doc example fails under --spl-doctest
 
+- **Status:** OPEN (P2) — fixing
+
 - Found by: `test/03_system/app/test_runner/comment_kind_real_src_spec.spl`
   ("passes the example of the data loader library file"), left RED on purpose.
 - Repro: `bin/simple test --no-session-daemon --spl-doctest src/lib/gc_async_mut/pure/data/dataloader.spl`

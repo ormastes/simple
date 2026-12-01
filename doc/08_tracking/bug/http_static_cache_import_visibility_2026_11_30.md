@@ -1,5 +1,7 @@
 # Static cache example cannot load existing HTTP imports
 
+- **Status:** OPEN (P2) — fixing
+
 The frozen Windows whole-test campaign reported zero passing examples and one failure for `src/lib/nogc_async_mut/http_server/static_file.spl`. The original cache example failed while importing private `build_file_response` from `std.http_server.response`, before its cache lookup could run.
 
 The focused regression reproduces that exact boundary. It extracts the first Simple fence from the actual static-file owner, appends the original example to the complete owner source, and adds value oracles for a missing cache hit, empty entry storage, and zero current size. This preserves owner-local class semantics without copying production implementations.

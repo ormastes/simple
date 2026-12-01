@@ -1,5 +1,7 @@
 # Text callback examples use the wrong lambda arity
 
+- **Status:** OPEN (P2) — fixing
+
 The frozen Windows whole-test campaign found 28 passing doctests and two failures in `src/lib/common/text_advanced.spl`. The `each_char` and `each_line` examples used zero-argument `\:` lambdas, although both APIs accept `fn(text)` and invoke the callback with one text argument. The original failures reported `too many arguments to lambda`.
 
 The repair names the callback argument (`\ch:` and `\line:`). Production function bodies and the earlier 28 passing examples remain unchanged. This is a documentation defect, not unfinished functionality; no development tag is appropriate.

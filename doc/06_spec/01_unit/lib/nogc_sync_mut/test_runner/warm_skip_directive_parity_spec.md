@@ -198,15 +198,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `59e5ecdb4625bb3778db9f1900c770fff391633562047b6f746683a9d3d439eb`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `4387f0fcfb80b80958dea7823d2fdf0c2108f8e9eff0730ffe058fbaf4ecfc6d`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `59e5ecdb4625bb3778db9f1900c770fff391633562047b6f746683a9d3d439eb`.
+Source SHA-256: `4387f0fcfb80b80958dea7823d2fdf0c2108f8e9eff0730ffe058fbaf4ecfc6d`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `59e5ecdb4625bb3778db9f1900c770fff391633562047b6f746683a9d3d439eb`  
+Source SHA-256: `4387f0fcfb80b80958dea7823d2fdf0c2108f8e9eff0730ffe058fbaf4ecfc6d`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **85/100**; effective score: **85/100**; blockers: **0**.
 

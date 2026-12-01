@@ -1,5 +1,7 @@
 # Warm discovery excludes directive-looking literals
 
+- **Status:** OPEN (P2) — fixing
+
 The captured cold f58 discovery contains 22889 paths. A real-TTL warm selection using a canonically refreshed copy selected 22881 and omitted exactly eight normal specs. Only 13 of 23227 metadata entries carry raw skip/pending flags. The cold path already uses a line-anchored `has_skip_directive` predicate, while the warm default path previously excluded raw substring flags directly.
 
 The default fast branch now reads only those potentially excluded entries and applies the same existing private predicate. It uses the existing public `read_file_text_result` boundary so unreadable files produce a warning and remain runnable for an actual failure, rather than silently qualifying or disappearing. `--only-skipped` and raw metadata/getters remain unchanged; no schema, TTL, version, source admission, or full-scan behavior is altered.
