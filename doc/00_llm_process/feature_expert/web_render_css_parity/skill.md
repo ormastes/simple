@@ -7142,3 +7142,15 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   10753 12917 10918 / 10676 10720 10659 / 10699 10661 10692, head 10726
   10711 10707 / 10676 10631 10663 / 10743 10748 10822 / 10721 10738 10733.
   Max RSS equal (3.24-3.26 GB). html 4K unchanged (2.51-2.55 s both).
+- **More gates (rebased on e1d41e41771):** dpr4 (900x760 CSS px, k=4,
+  cpu_simd) frames of all 8 pages are byte-identical base vs head. The 11
+  `*float*` specs give equal results on both sides, so floats switching to
+  their own line-start error changed nothing measured. The rebased head
+  css-layout 1x frame equals the measured one. Seed sha256
+  `f5e6d28ee6bb6585074b...` (interim f43f68c218e). Frame time was measured on
+  Vulkan only. The change is layout-only, so cpu_simd shares the layout cost.
+  The new pixel ACs render through
+  `simple_web_render_html_to_pixels_with_resolved_engine2d_backend(..., "cpu_simd")`
+  (the qualcomm `auto` fallback has no LCD path).
+- **Not measured:** bare text in column and wrapping flex containers against
+  Chrome (only the row and grid cases are pinned).
