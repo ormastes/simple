@@ -1,7 +1,7 @@
 # The spl-tree fingerprint memo parses in a small native binary but is "malformed" inside the Stage 2 compiler
 
 - **Id:** spl_fp_memo_parse_fails_only_in_stage2_compiler_2026-11-30
-- **Severity:** P2 (blocks a ~1.5 s warm native-build win) — **Status:** root-caused, worked around (2026-12-01); RSS open
+- **Severity:** P2 (blocks a ~1.5 s warm native-build win) — **Status:** root-caused, worked around; RSS within +3 MB (2026-12-01, round 3)
 - **Observed:** 2026-11-30, Linux aarch64, perf wave Lane D
 - **Code:** local branch `work/perf-native-build-warm-path-20261130` (not
   landed), commits `62faa87e9cb`, `2d47059fb93`, `45458dd2dc1`. Files:
@@ -191,3 +191,25 @@ Remaining suspects, unmeasured:
   line is kept in both binaries.
 - **Cold walk (no memo):** +72 MB for `src/lib`. That is the rehash plus
   the second stat pass for the rewrite.
+
+### Round 3 (2026-12-01): no struct arguments, one direct read
+
+A native RSS probe found two more retained costs:
+- the lookups' `SplFpMemoV1` argument cost ~105 B per call
+  (`native_struct_arg_per_call_leak_2026-12-01.md`);
+- `file_read_nullable` retained ~4x the memo size.
+
+Lookups now take the memo text and its length, and the memo is read once
+through the bounded no-follow read. Stage 2 `67d65eaf` was built from
+`a3e583d09f6`. Warm hello, 5 alternating runs:
+
+| binary | wall s | max RSS MB |
+|---|---|---|
+| before `7f05eeac` | 1.87-2.70 | 72.8-73.2 |
+| after `67d65eaf` | 0.45-0.69 (median 0.50) | 75.9-76.3 |
+
+All 12,894 files hit the memo. Per phase (KiB): `src/compiler` load +596 and
+walk +4,092; `src/lib` load +2,224 and walk +13,240. The walk's remainder is
+mostly the manifest lines and digest strings, which the before binary also
+builds. The slowest after run (0.69 s) coincided with a slow before run
+(2.70 s) under host load.
