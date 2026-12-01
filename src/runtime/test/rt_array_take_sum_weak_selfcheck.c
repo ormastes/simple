@@ -37,6 +37,9 @@ extern int64_t rt_shared_new(int64_t value);
 extern int64_t rt_shared_get(int64_t shared);
 extern int64_t rt_shared_downgrade(int64_t shared);
 extern int64_t rt_weak_upgrade(int64_t weak);
+extern SplArray* rt_array_new_with_cap_u64(int64_t cap);
+extern int8_t rt_array_push_i64_raw(SplArray* array, int64_t value);
+extern int64_t rt_value_unbox_int(int64_t value);
 
 #define NIL ((int64_t)3)
 
@@ -98,6 +101,20 @@ int main(void) {
     CHECK(rt_value_is_float(ms) && rt_value_as_float(ms) == 3.5, "sum(1, 2.5) == 3.5 float");
     CHECK(rt_array_sum((int64_t)(intptr_t)rt_array_new(0)) == rt_value_int(0), "sum([]) == 0");
     CHECK(rt_array_sum(rt_value_int(5)) == NIL, "sum(non-array) is nil");
+
+    int64_t wide = INT64_C(1) << 62;
+    SplArray* tagged = rt_array_new(3);
+    CHECK(rt_array_push(tagged, rt_value_int(wide)), "wide element stored");
+    CHECK(rt_array_push(tagged, rt_value_int(-17)), "negative element stored");
+    CHECK(rt_array_push(tagged, NIL), "nonnumeric element stored");
+    CHECK(rt_value_unbox_int(rt_array_sum((int64_t)(intptr_t)tagged)) == wide - 17,
+          "sum(tagged) handles wide and negative integers and ignores nil");
+
+    SplArray* words = rt_array_new_with_cap_u64(2);
+    CHECK(rt_array_push_i64_raw(words, wide), "packed wide word stored");
+    CHECK(rt_array_push_i64_raw(words, -17), "packed negative word stored");
+    CHECK(rt_value_unbox_int(rt_array_sum((int64_t)(intptr_t)words)) == wide - 17,
+          "sum(packed words) reads raw values");
 
     /* 4. weak round trip on a live shared value. */
     int64_t shared = rt_shared_new(rt_value_int(42));
