@@ -76,25 +76,29 @@ Filed: `doc/08_tracking/bug/vulkan_readback_host_mirror_copy_dominates_4k_2026-1
 - CUDA's 2D lane is 3-17x slower than software at every size; its per-op
   launch/sync cost was not split here.
 
-## Update 2026-12-01: readback fixed in the backend
+## Update 2026-12-01: readback copy removed in the backend (partial fix)
 
 `doc/08_tracking/bug/vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`
-(fix, ownership rule and full before/after). The attribution above was
-incomplete: the time was not the copy loop but the two FRESH frame-sized
-arrays per readback (66 MB each at 4K; a fresh one costs 2-340 ms to map on a
-busy host, a reused one ~2 ms). The backend now makes one, hands it to the
-caller, and seeds its mirror in place.
+(fix, ownership rule, full before/after). The attribution above was
+incomplete: the cost is what a FRESH frame-sized array costs (66 MB at 4K:
+2-340 ms on a busy host, mechanism not located; filling an existing one is a
+flat 2.4 ms), and the old readback made two per frame. The backend now makes
+one, hands it to the caller, and seeds its mirror in place.
 
 `test/05_perf/graphics_2d/vulkan_readback_large_frame_perf_spec.spl`, same seed
-(`fde4833268c47bdf`), JIT, 4 runs with lane order alternated, frames released
-by the caller, 0 px and `device_readback` on every frame:
+(`fde4833268c47bdf`), JIT, lane order alternated, 12 frames after 6 warm,
+0 px and `device_readback` on every frame. Ratio = Vulkan median / fastest
+software frame of the same run.
 
-| size | software (fastest frame) | vulkan median | cuda_vulkan median |
+| size, caller | software (fastest frame) | vulkan median | cuda_vulkan median |
 |---|---|---|---|
-| 1920x1080 | 8.2-9.8 ms | 3.7-4.4 ms (0.38-0.53x) | 2.7 ms |
-| 3840x2160 | 31.3-51.0 ms | 9.2-10.8 ms (0.19-0.32x) | 7.4-10.1 ms |
+| 1920x1080, frames released (4 runs) | 8.2-9.8 ms | 3.7-4.4 ms (0.38-0.50x) | 2.7 ms |
+| 3840x2160, frames released (4 runs) | 31.3-51.0 ms | 9.2-10.8 ms (0.19-0.32x) | 7.4-10.1 ms |
+| 1920x1080, frames kept (2 runs) | 14.2 / 8.3 ms | 8.0 / 8.8 ms (0.56x / 1.06x) | 2.5 / 7.2 ms |
+| 3840x2160, frames kept (3 runs) | 65.8 / 347 / 50.2 ms | 344 / 28.8 / 285 ms (5.2x / 0.08x / 5.7x) | 351 / 440 / 263 ms |
 
-So the crossover is gone for a caller that releases its frames: Vulkan and
-cuda_vulkan beat software at every size from 512x512 to 4K. A caller that
-keeps every frame still pays one fresh mapping per readback (4K: 29-344 ms,
-software 66-760 ms in the same runs) -- open item in the bug record.
+The crossover is gone only for a caller that RELEASES each frame
+(`rt_array_free`); no product caller does today. A caller that keeps every
+frame still pays one fresh array per readback, so 4K remains erratic and
+loses to software in two of three runs -- the open item in the bug record
+(seed S2, or consumers releasing the frame they replace).

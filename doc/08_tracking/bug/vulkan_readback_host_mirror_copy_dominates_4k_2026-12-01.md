@@ -1,7 +1,11 @@
 # Vulkan full-frame readback spends its time copying into the host mirror (2026-12-01)
 
-**Status:** FIXED for the backend (2026-12-01, `work/vulkan-readback-inplace-20261201`);
-one item left open below (callers that keep frames). Found by the JIT size sweep
+**Status:** PARTLY FIXED (2026-12-01, `work/vulkan-readback-inplace-20261201`), P2 perf.
+The backend no longer copies or retains a frame, and a kept frame can no
+longer change. The acceptance below (4K <= software, flat RSS) is met ONLY
+when the caller releases each frame; no product caller does today, and for
+those the 4K frame is still allocation-bound. That part needs seed S2 or
+consumer changes -- see "Still open". Found by the JIT size sweep
 (`doc/10_metrics/ui/gpu_offload/jit_size_sweep_2026-12-01.md`).
 
 ## Symptom
@@ -30,14 +34,23 @@ returns `[]` under the JIT, so every JIT frame takes this route.
 
 ## Root cause, corrected
 
-The field store is a full `rt_array_copy` and its previous target is never
-freed -- that part stands (probe: +64.8 MB RSS per store at 4K). But the TIME
-is not the copy loop. A frame-sized `[u32]` is 66 MB of runtime slots, and
-every FRESH one is a fresh mapping: `[0u32; w * h]` (`rt_array_repeat`) alone
-measured 2-340 ms at 4K on a busy host, the same range as the store, while the
-identical fill into an already-mapped array is flat at 2.4 ms. The readback
-made two fresh frame-sized arrays per frame (the local and the mirror copy)
-and leaked one of them.
+The field store is a full `rt_array_copy` into a fresh array and its previous
+target is never freed -- that part stands (probe: +64.8 MB RSS per store at
+4K). But the TIME is not specific to the copy: it is what a FRESH frame-sized
+array costs (66 MB of runtime slots at 4K), and that cost is erratic. Measured
+with the same seed, CPU-only probes:
+
+- 30 fresh `[0u32; 8294400]` + native fill in a quiet process: flat 4.2 ms each;
+- later, with other lanes running on the host, `[0u32; w * h]`
+  (`rt_array_repeat`) alone: 2-340 ms each, and 70-570 ms for the first five
+  readbacks of a process;
+- the same native fill into an array that already exists: flat 2.4 ms, always.
+
+The mechanism behind the slow fresh arrays is NOT located (page-fault /
+huge-page compaction cost under host memory pressure is the guess; attach
+profiling is blocked on this host). What is established is the lever: the old
+readback made two fresh frame-sized arrays per frame (the local and the
+mirror copy) and leaked one; reusing an existing array is cheap and stable.
 
 A second defect was found on the way: under the JIT the staged present-damage
 arm returned `pixels: self.host_buf`, which compiled lanes bind by REFERENCE
@@ -54,12 +67,19 @@ every `Engine2DReadback` belong to the caller.** The two are never one array.
   one native slot copy into the EXISTING `host_buf` (2.4 ms at 4K, no
   allocation). The interpreter keeps its by-value bind (free there).
 - Damage arms: compiled lanes hand out a native copy of the mirror, the
-  interpreter the by-value bind as before.
+  interpreter the by-value bind as before. This copy is new work on the JIT
+  (0.55 ms per 1M px measured): it replaces the alias that let kept frames
+  change. JIT `gpu_offload_gui_perf_spec` Vulkan lane, alternated A/B:
+  2.9 / 4.5 ms before, 4.7 / 5.1 / 5.2 ms after (software 14-18 ms, ratchet
+  556 permille, measured 297-367).
 - The two CPU-fallback mirror refreshes (`_fallback_ensure_host_buf_synced`,
   the `draw_image` dirty refresh) use the same store.
 
 Because the caller owns the frame it may release it (`rt_array_free`); the spec
-does, and the backend's next readback and present are unaffected.
+does, and the backend's next readback and present are unaffected. Checked for
+`VulkanBackend`, the `Engine2D` wrapper (font evidence only folds a checksum
+over the pixels) and `CudaVulkanBackend` (passes the readback through): none
+stores the array. Other backends were not audited.
 
 ## Evidence
 
@@ -79,7 +99,7 @@ Frames released by the caller (the spec's gate):
 | 3840x2160 Vulkan median, ms | 385 / 32.2 / 38.7 / 28.8 | 10.8 / 9.7 / 9.2 / 9.9 |
 | 3840x2160 Vulkan second-slowest, ms | 459 / 35.1 / 40.6 / 29.2 | 12.2 / 10.6 / 9.9 / 10.1 |
 | 3840x2160 fastest software frame, ms | 34.3 / 118 / 37.3 / 147 | 49.8 / 51.0 / 47.6 / 31.3 |
-| retained per frame, 1080p / 4K | 16.4 MB / 65.6 MB (one frame) | <= 20 KB / <= 67 KB |
+| retained per frame, 1080p / 4K | 16.4 MB / 65.6 MB (one frame) | <= 20 KB / <= 67 KB (one later run: 1.4 MB at 1080p) |
 | 3840x2160 cuda_vulkan median, ms | 333 / 521 / 391 / 211 | 10.1 / 7.4 (2 runs initialised) |
 | kept frame changes (staged damage, JIT) | 100 px | 0 px |
 
@@ -89,7 +109,12 @@ Frames kept by the caller (`VK_READBACK_SPEC_KEEP=1`, software first / GPU first
 |---|---|---|
 | retained per frame, 1080p / 4K | 32.6 MB / 130.4 MB (two frames) | 16.3 MB / 64.9 MB (the caller's frame) |
 | 1920x1080 Vulkan median, ms | 24.1 / 14.6 | 8.0 / 8.8 |
-| 3840x2160 Vulkan median, ms | 352 / 142 | 344 / 28.8 |
+| 3840x2160 Vulkan median, ms | 352 / 142 | 344 / 28.8 / 285 |
+| 3840x2160 fastest software frame, ms | 69.8 / 232 | 65.8 / 347 / 50.2 |
+
+Kept frames at 4K therefore still LOSE to software in two of three runs.
+Samples start after 6 warm frames per lane; the slowest warm frame after the
+fix was 29-32 ms at 4K (released), and 100-800 ms in the kept-frame probe.
 
 Interpreter: ownership checks 0 px changed, damage route 200 element writes,
 before and after.
