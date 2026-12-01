@@ -1,0 +1,178 @@
+# @req REQ-MC-006
+# Shared async_host scenarios, no-GC path.
+# Twin: test/01_unit/lib/gc_async_mut/async_host_shared_scenarios_spec.spl.
+# The two files must differ ONLY in their import lines and the GC file's
+# identity case (plan doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md
+# section 4). Anything else in a diff of the two is a review failure.
+use std.spec.*
+use std.nogc_async_mut.async_core.{AsyncError, Poll}
+use std.nogc_async_mut.async_host.future.{HostFuture}
+use std.nogc_async_mut.async_host.promise.{HostPromise}
+use std.nogc_async_mut.async_host.handle.{HostTaskHandle}
+use std.nogc_async_mut.async_host.runtime.{HostRuntime}
+use std.nogc_async_mut.async_host.combinators.{join_all, race, timeout}
+use std.nogc_async_mut.async_host.waker.{Context, Waker}
+use std.nogc_async_mut.async_host.unordered.{HostFuturesUnordered}
+use std.nogc_async_mut.async_host.{HostFuture as PackageFuture, HostRuntime as PackageRuntime}
+use std.nogc_async_mut.async.cancellation.{CancellationToken, cancellation_registry_capacity, cancellation_registry_live_count}
+
+var scenario_visits: i64 = 0
+
+fn scenario_task() -> i64:
+    scenario_visits = scenario_visits + 1
+    5
+
+fn handle_id_is_set(handle: HostTaskHandle<i64>) -> bool:
+    handle.id() >= 0
+
+fn scenario_cx() -> Context:
+    Context.from_waker(Waker.new(0, 0))
+
+fn poll_i64(future: HostFuture<i64>) -> i64:
+    match future.poll(scenario_cx()):
+        case Poll.Ready(value): value
+        case Poll.Pending: -1
+
+fn poll_list_len(future: HostFuture<[i64]>) -> i64:
+    match future.poll(scenario_cx()):
+        case Poll.Ready(values): values.len()
+        case Poll.Pending: -1
+
+fn poll_timeout(future: HostFuture<Result<i64, AsyncError>>) -> text:
+    match future.poll(scenario_cx()):
+        case Poll.Ready(Ok(value)): "ok:{value}"
+        case Poll.Ready(Err(AsyncError.Timeout)): "timeout"
+        case Poll.Ready(Err(_)): "other-error"
+        case Poll.Pending: "pending"
+
+describe "async_host shared scenarios":
+    it "polls a ready future as Ready and a pending one as Pending":
+        expect(poll_i64(HostFuture<i64>.ready(42))).to_equal(42)
+        expect(poll_i64(HostFuture<i64>.pending())).to_equal(-1)
+
+    it "turns Pending into Ready after complete":
+        var future = HostFuture<i64>.pending()
+        expect(poll_i64(future)).to_equal(-1)
+        expect(future.complete(9)).to_be(true)
+        expect(poll_i64(future)).to_equal(9)
+
+    it "rejects a second complete and keeps the first value":
+        var pair = HostPromise<i64>.new()
+        var future = pair[0]
+        var promise = pair[1]
+        expect(promise.complete(1)).to_be(true)
+        expect(promise.complete(2)).to_be(false)
+        expect(poll_i64(future)).to_equal(1)
+
+    it "makes a failed promise terminal without a value":
+        var pair = HostPromise<i64>.new()
+        var future = pair[0]
+        var promise = pair[1]
+        expect(promise.fail(AsyncError.Timeout)).to_be(true)
+        expect(future.is_terminal()).to_be(true)
+        expect(future.is_ready()).to_be(false)
+        expect(promise.complete(3)).to_be(false)
+
+    it "surfaces a refused task's AsyncError through try_join_result":
+        val baseline = cancellation_registry_live_count()
+        var held: [CancellationToken] = []
+        for index in 0..cancellation_registry_capacity():
+            val token = CancellationToken.new()
+            if token.is_valid():
+                held = held.push(token)
+        var runtime = HostRuntime.new()
+        val refused = runtime.run_task(scenario_task)
+        for token in held:
+            token.release()
+        expect(cancellation_registry_live_count()).to_equal(baseline)
+        match refused.try_join_result():
+            case Some(Err(AsyncError.CapacityExceeded)): expect(true).to_be(true)
+            case _: expect("refused task error").to_equal("CapacityExceeded")
+        val accepted = runtime.run_task(scenario_task)
+        expect(accepted.try_join_result().is_none()).to_be(true)
+        accepted.cancel()
+        runtime.run()
+
+
+    it "joins all ready futures in order and stays Pending on one pending":
+        val ready = join_all([HostFuture<i64>.ready(1), HostFuture<i64>.ready(2), HostFuture<i64>.ready(3)])
+        match ready.poll(scenario_cx()):
+            case Poll.Ready(values):
+                expect(values[0]).to_equal(1)
+                expect(values[1]).to_equal(2)
+                expect(values[2]).to_equal(3)
+            case Poll.Pending:
+                expect("join_all").to_equal("Ready")
+        val blocked = join_all([HostFuture<i64>.ready(1), HostFuture<i64>.pending()])
+        expect(poll_list_len(blocked)).to_equal(-1)
+
+    it "races to the first ready future and stays Pending when none is ready":
+        expect(poll_i64(race([HostFuture<i64>.pending(), HostFuture<i64>.ready(7), HostFuture<i64>.ready(9)]))).to_equal(7)
+        expect(poll_i64(race([HostFuture<i64>.pending(), HostFuture<i64>.pending()]))).to_equal(-1)
+
+    it "times out a pending future and passes a ready one through":
+        expect(poll_timeout(timeout(HostFuture<i64>.pending(), 0))).to_equal("timeout")
+        expect(poll_timeout(timeout(HostFuture<i64>.ready(11), 0))).to_equal("ok:11")
+
+    it "does not run a task cancelled before the runtime dispatches it":
+        scenario_visits = 0
+        var runtime = HostRuntime.new()
+        var cancelled = runtime.run_task(scenario_task)
+        val kept = runtime.run_task(scenario_task)
+        cancelled.cancel()
+        expect(cancelled.is_cancelled()).to_be(true)
+        runtime.run()
+        expect(scenario_visits).to_equal(1)
+        expect(kept.is_cancelled()).to_be(false)
+
+    it "does not resurrect a task cancelled after it completed":
+        scenario_visits = 0
+        var runtime = HostRuntime.new()
+        var done = runtime.run_task(scenario_task)
+        runtime.run()
+        expect(scenario_visits).to_equal(1)
+        done.cancel()
+        runtime.run()
+        expect(scenario_visits).to_equal(1)
+
+    it "propagates parent cancellation to a child but not the reverse":
+        var parent = CancellationToken.new()
+        var child = parent.child()
+        expect(child.is_cancelled()).to_be(false)
+        child.cancel()
+        expect(child.is_cancelled()).to_be(true)
+        expect(parent.is_cancelled()).to_be(false)
+        var second = parent.child()
+        parent.cancel()
+        expect(second.is_cancelled()).to_be(true)
+        expect(child.release()).to_be(true)
+        expect(second.release()).to_be(true)
+        expect(parent.release()).to_be(true)
+        expect(parent.release()).to_be(false)
+
+
+    it "yields each ready unordered future once and holds back a pending one":
+        var futures = HostFuturesUnordered<i64>.new()
+        futures.push(HostFuture<i64>.ready(1))
+        futures.push(HostFuture<i64>.pending())
+        futures.push(HostFuture<i64>.ready(2))
+        var total: i64 = 0
+        var yielded: i64 = 0
+        var guard: i64 = 0
+        while guard < 4:
+            match futures.try_next():
+                case Some(value):
+                    total = total + value
+                    yielded = yielded + 1
+                case _: pass
+            guard = guard + 1
+        expect(yielded).to_equal(2)
+        expect(total).to_equal(3)
+        expect(futures.len()).to_equal(1)
+
+    it "exposes the package facade names":
+        val ready: HostFuture<i64> = PackageFuture<i64>.ready(4)
+        expect(poll_i64(ready)).to_equal(4)
+        var runtime = PackageRuntime.new()
+        expect(handle_id_is_set(runtime.run_task(scenario_task))).to_be(true)
+        runtime.run()
