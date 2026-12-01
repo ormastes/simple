@@ -421,14 +421,22 @@ pub(super) fn register_definitions(
                 local_enums.insert(e.name.clone(), Arc::clone(&arc_e));
                 warn_on_ambiguous_bare_enum_name(global_enums.get(&e.name), &arc_e);
                 global_enums.insert(e.name.clone(), Arc::clone(&arc_e));
-                // Statics key by owner identity, like a class's: a second module
+                // Statics key by an owner identity (as a class's do), from the enum census: a second module
                 // declaring an enum of this name must not pool its statics under
                 // the first one's `Name__m`. The identity also names the enum in
                 // the flat tables so scoring finds its type parameters.
-                let identity = lazy_class_identity(&e.name, module_ident.as_ref());
-                if let Some(owner) = module_ident.as_ref() {
-                    crate::interpreter::note_enum_owner(&e.name, owner);
-                }
+                let identity = match module_ident.as_ref() {
+                    Some(owner) => {
+                        let renamed = crate::interpreter::enum_name_owned_elsewhere(&e.name, owner);
+                        crate::interpreter::note_enum_owner(&e.name, owner);
+                        if renamed {
+                            crate::interpreter::flatten_owner_mangled_name(owner, &e.name)
+                        } else {
+                            e.name.clone()
+                        }
+                    }
+                    None => e.name.clone(),
+                };
                 if identity != e.name {
                     local_enums.insert(identity.clone(), Arc::clone(&arc_e));
                     global_enums.insert(identity.clone(), Arc::clone(&arc_e));

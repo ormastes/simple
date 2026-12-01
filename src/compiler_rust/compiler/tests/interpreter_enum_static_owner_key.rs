@@ -108,3 +108,43 @@ fn main() -> i64:
 "#;
     assert_eq!(run(main), Ok(0));
 }
+
+/// A module's `enum Color` and another's `class Color` share a name but not an
+/// identity: the class keeps its bare name and resolves as it always did.
+#[test]
+fn enum_and_class_of_one_name_do_not_rename_each_other() {
+    let dir: TempDir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("src").join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(
+        pkg.join("ce.spl"),
+        "enum Color:\n    Red\n    Blue\n\n    static fn pick(v: i64) -> i64:\n        v + 1000\n\nfn eval() -> i64:\n    4\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg.join("cc.spl"),
+        "class Color:\n    x: i64\n\n    static fn pick(v: i64) -> i64:\n        v + 1\n\n    fn get() -> i64:\n        self.x\n",
+    )
+    .unwrap();
+    let main = r#"use pkg.ce.{eval}
+use pkg.cc.{Color}
+
+fn main() -> i64:
+    if eval() != 4:
+        return 9
+    if Color.pick(5) != 6:
+        return 1
+    if Color(x: 7).get() != 7:
+        return 3
+    0
+"#;
+    let main_path = pkg.join("main.spl");
+    fs::write(&main_path, main).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    interpreter::set_current_file(Some(main_path.clone()));
+    let ast = simple_parser::Parser::new(main).parse().unwrap();
+    let result = interpreter::evaluate_module(&ast.items).map_err(|error| error.to_string());
+    interpreter::set_current_file(None);
+    assert_eq!(result, Ok(0));
+}

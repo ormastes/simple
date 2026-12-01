@@ -367,7 +367,7 @@ fn scoped_static_name(class: &str, method: &str, functions: &HashMap<String, Arc
 /// `Type__m(..)` does. `None` when no such function is registered.
 pub(crate) fn mangled_static_name(type_name: &str, method_name: &str, functions: &HashMap<String, Arc<FunctionDef>>) -> Option<String> {
     let plain = format!("{type_name}__{method_name}");
-    let mangled = if crate::interpreter::class_name_is_shared(type_name) {
+    let mangled = if crate::interpreter::enum_name_is_shared(type_name) || crate::interpreter::class_name_is_shared(type_name) {
         scoped_static_name(type_name, method_name, functions).unwrap_or(plain)
     } else {
         plain
@@ -1726,7 +1726,8 @@ pub(crate) fn evaluate_identifier_user_call(
     // bare entry belongs to the first one loaded: follow the `Opt` the calling
     // module sees.
     if crate::interpreter::is_shared_enum_static(name) {
-        if let Some(scoped) = shared_class_splits(name).find_map(|(class, method)| scoped_static_name(class, method, functions)) {
+        let splits = name.match_indices("__").map(|(at, _)| (&name[..at], &name[at + 2..]));
+        if let Some(scoped) = splits.filter(|(class, method)| !class.is_empty() && !method.is_empty()).find_map(|(class, method)| scoped_static_name(class, method, functions)) {
             return evaluate_identifier_user_call(&scoped, args, env, functions, classes, enums, impl_methods);
         }
     }
@@ -1811,7 +1812,7 @@ pub(crate) fn evaluate_identifier_user_call(
             // interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27.
             // A mangled `Class__m` static-method call scores the candidates the
             // class declares with the class's type parameters in scope.
-            let scoped_enum = crate::interpreter::renamed_classes_present()
+            let scoped_enum = crate::interpreter::shared_enum_statics_present()
                 .then(|| scoped_static_enum(name))
                 .flatten();
             let static_owner = mangled_static_owner(name, classes, enums, scoped_enum.as_deref());

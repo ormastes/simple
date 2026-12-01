@@ -577,3 +577,20 @@ Both "Still open" items above are fixed.
 - p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
   genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
   36.3), RSS 1305 MB on both. Parity.
+
+### Review corrections (2026-12-02)
+
+- Enum owners now have their own census (`ENUM_NAME_OWNERS`), cleared with
+  `CLASS_NAME_OWNERS` and `SHARED_ENUM_STATICS` in `clear_module_cache`. An
+  enum and a class of one name never rename each other (pinned by
+  `enum_and_class_census_are_independent` and
+  `enum_and_class_of_one_name_do_not_rename_each_other`).
+- Correction to the cost wording above: the per-call probe is NOT a single
+  emptiness check once `SHARED_ENUM_STATICS` is non-empty (two modules declare
+  an enum of one name). Then every identifier call hashes its name against the
+  set, and an overloaded static call additionally runs
+  `shared_enum_statics_present()` plus a `scoped_static_enum` lookup. Programs
+  with no same-named enums pay only the emptiness check.
+- Still open: an `impl Opt:` that appears BEFORE the enum in the same file
+  finds no `enum_identities` entry and registers its statics under the bare
+  name.
