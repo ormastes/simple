@@ -7062,3 +7062,83 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   layout" (0x4B3E5A: 1 px on cpu_simd / vulkan / cuda, 0 on qualcomm, both
   sides). Read the `[backend-resolve] selected` line before trusting an LCD
   failure; pin a backend in new specs.
+
+## 2026-12-01 — flex / grid items and abspos spans are blockified for their own line (`work/web-catalog-gap-20261201`)
+
+- **Method (reuse it).** Diff every page against BOTH Chrome 159 frames
+  (GPU = ANGLE Vulkan via `scripts/check/chrome_web_bench.mjs gpu`, and
+  `--disable-gpu`). Count a pixel as Simple-only when it is off both and the
+  two Chrome frames agree; cluster those (16 / 32 px cells, 8-neighbour) and
+  rank by px and max. The headless `--screenshot` "GPU" capture is NOT a GPU
+  frame on this host: it is byte-identical to `--disable-gpu`. Use the CDP
+  bench for the GPU reference (checked on html and overview at both sizes).
+- **Ranked Simple-only clusters on base** (2b5a67b6bd2, interim seed
+  f43f68c218e, NVIDIA GB10, vulkan = cpu_simd byte for byte):
+  1. css-layout 4K, `column-gap` / `row-gap` examples: 945 px, max 209.
+     Text and underline 3 px high.
+  2. css-layout `.badge` (abspos span, `right:10px`): 518 px, max 125, both
+     sizes. Text 0.5 px right.
+  3. forms-media `<summary>Disclosure widget</summary>`: 254 px, max 64.
+     Single glyphs one LCD phase off; cause not found.
+  4. overview `<ol>` markers `1.` / `2.`: 117 px, max 56. Not analysed.
+  5. Underline vs descenders: overview 20 px max 255 (`working anchor` g,
+     and the underline end under `.`), css-layout and css-paint 7 px max
+     209 / 185 (`Sample` p). Chrome skips the underline around descenders
+     (`text-decoration-skip-ink: auto`, gap = ink + ~1 px each side) and
+     AA-ends it at the run's fractional end. Simple has no skip-ink. This is
+     the source of every page's 185-255 max delta outside the floor.
+  6. css-layout `section` shadow edges, 18 + 18 px, max 19.
+- **Cause 1, half-leading.** A flex / grid item is blockified (CSS Display 3
+  §2.7), but the style keeps `display: inline`, so
+  `align_inline_line_baselines` treated the `<span>` item's line as an inline
+  box on a parent line and gave its text no half-leading. A bare run directly
+  in a flex / grid container (anonymous item) is laid out by the `#text`
+  branch and never meets a line, so it lacked it too. Chrome 159: text rect
+  top = item top + 3 (16px/1.5), +7 at `line-height:2`.
+  Fix: `inline_line_owner_is_flex_or_grid_item` joins abspos / float / fixed
+  in the `text_half_leading` condition, and the `#text` branch adds the
+  floored half-leading when its parent is a flex / grid container.
+- **Cause 2, line-start pen.** `layout_with_style_flow` takes a box's line
+  start error from the parent line (`enter_err_milli`) when its style says
+  `inline`. An abspos / fixed / floated span and a flex / grid item span are
+  blockified, so they now take their own `box_line_start_err_at(i)`. The
+  badge's `box_x_snap` already recorded -500 (113.5 snapped to 114); it was
+  dropped.
+- **Cause 3, row flex item pen.** At k = 1 a row flex item snapped
+  `round(exact_left)` and recorded the remainder only for an input button.
+  Every item now records it, so `Second` after a 31.109 px `First` and a
+  12 px gap starts its line at 43.109, not 43. Span AND div items were off.
+- **Result** (px over tol 8 / max, base -> head, vulkan = cpu_simd, both
+  one base and one head round per leg; the first fix alone was run twice):
+
+  | Frame | vs Chrome GPU | vs `--disable-gpu` | Simple-only |
+  |---|---|---|---|
+  | css-layout 900x760 | 634/125 -> 115/24 | 622/126 -> 104/35 | 554 -> 36 |
+  | css-layout 3840x2160 | 1707/209 -> 244/209 | 1577/209 -> 117/209 | 1508 -> 48 |
+
+  The other seven pages are byte-identical base vs head at both sizes on
+  both backends. Ratchet: 900x760 css-layout 0.09 -> 0.01; 4K vulkan /
+  cpu_simd css-layout 0.01 -> 0.00.
+- Specs: `test/01_unit/browser_engine/flex_item_text_half_leading_chrome159_spec.spl`
+  (11 ACs: row / column / centred / grid / `line-height:2` / bare text /
+  padded span, plus span and div item pens; base 1/11, head 11/11) and
+  `abspos_inline_badge_pen_chrome159_spec.spl` (base 2/3, head 3/3; the
+  `<div>` control was already green, which is what pinned the cause).
+- **Not fixed / open:** bare text with `align-items:center` (the alignment
+  pass skips `#text`; not measured); skip-ink (item 5); the summary glyph
+  phase (3) and the `<ol>` markers (4).
+- **Gates vs a fresh base worktree (2b5a67b6bd2, same seed):** 97 flex /
+  grid / abspos / pen / button / tab / half-leading / line-box / renderer
+  specs run one per process on both sides. Two go red -> green
+  (`abspos_fractional_inset_chrome159_spec` AC-1 and
+  `abspos_transform_translate_chrome159_spec` AC-2, both "k=1 abspos text
+  keeps the exact pen"); the 12 that fail on base fail the same names on head.
+- **Perf trap (fixed in the lane):** the first version read the parent's
+  `Style` for every box (`styles[parent].display`) and cost css-layout 4K
+  +0.7 % warm frame on Vulkan (layout phase +75 ms of 2.3 s), measured over
+  4 alternating rounds. The check is now `node_is_flex_or_grid_item`, called
+  only after the cheap `display == "inline"` / `vertical_align` tests. After
+  that, 4 alternating rounds (warm frames, ms): base 10743 10751 10759 /
+  10753 12917 10918 / 10676 10720 10659 / 10699 10661 10692, head 10726
+  10711 10707 / 10676 10631 10663 / 10743 10748 10822 / 10721 10738 10733.
+  Max RSS equal (3.24-3.26 GB). html 4K unchanged (2.51-2.55 s both).

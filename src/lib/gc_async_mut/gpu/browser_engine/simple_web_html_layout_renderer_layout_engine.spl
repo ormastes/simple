@@ -2676,6 +2676,15 @@ fn box_x_snap_clear(n: i32, c: i32):
     box_line_start_err_record(n, c, 0)
     box_device_extra_w_record(n, c, 0)
 
+# Node `i` is a flex or grid item: its parent is a flex / grid container, so
+# it is blockified (CSS Display 3 section 2.7) whatever its own `display`.
+fn node_is_flex_or_grid_item(nodes: [HNode], styles: [Style], i: i32) -> bool:
+    val p = nodes[i].parent as i32
+    if p < 0:
+        return false
+    val d = styles[p].display
+    d == "flex" or d == "inline-flex" or d == "grid" or d == "inline-grid"
+
 # Sub-pixel part (milli-px) that `resolve_horizontal_margin` drops from a
 # style's left / right margin against `cb_w`; 0 for an auto margin.
 fn margin_l_err_milli(cst: Style, cb_w: i32) -> i32:
@@ -3023,6 +3032,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
         val lines = out_wrap_starts[i].len()
         val h = lines * style_line_h(st)
         out_bh[i] = h
+        # A run directly in a flex / grid container is an anonymous item: no
+        # inline line aligns it, so it takes its own half-leading here, as an
+        # inline line gives a block's run (`align_inline_line_baselines`).
+        # Chrome 159: `<div style="display:flex">Plain</div>` text rect top 3.
+        if st.vertical_align == "baseline" and node_is_flex_or_grid_item(nodes, styles, i):
+            val lead = style_line_h(st) - inline_content_area_height(st)
+            out_by[i] = out_by[i] + (if lead >= 0: lead / 2 else: 0 - (1 - lead) / 2)
         return relative_layout_result(child_index, i, st, out_bx, out_by, out_bw, out_bh, out_wrap_starts, out_wrap_ends, out_intrinsic_widths, h)
     if node.tag == "input" or node.tag == "select" or node.tag == "textarea":
         # Form controls are WIDGETS, not block containers: the UA gives them a
@@ -4948,8 +4964,12 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                     # 390 px row the next starts at device 858, not 860).
                     val frac_left_device = layout_device_scale() > 1 and frac_adj_milli != 0
                     draw_x = if margin_frac_row or plain_button_item or frac_left_device: cx + box_x_snap(nodes.len() as i32, fc, frac_adj_milli) else: (exact_left_milli + 500) / 1000
-                    # An input button keeps its left remainder for its label pen.
-                    if not (margin_frac_row or plain_button_item or frac_left_device) and nodes[fc].tag == "input" and input_button_label_text(nodes[fc]) != "":
+                    # The item keeps its left remainder for its own line pen (an
+                    # input button's label too): Chrome 159 starts `Second` after
+                    # a 31.109 px `First` and a 12 px gap at 43.109, so its glyphs
+                    # round from there, not from 43
+                    # (test/01_unit/browser_engine/flex_item_text_half_leading_chrome159_spec.spl).
+                    if not (margin_frac_row or plain_button_item or frac_left_device):
                         box_line_start_err_record(nodes.len() as i32, fc, exact_left_milli - draw_x * 1000)
                     # Only an item with its own remainder has a known exact
                     # width; any other (an `<img>` sized by its own layout)
@@ -5402,7 +5422,14 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
     var inline_err_x = -1
     # Error every line of this box starts with (an auto table cell: its
     # column edge is fractional in Chrome).
-    val line_start_err: i64 = if st.display == "inline": enter_err_milli else: box_line_start_err_at(i)
+    # An abspos / fixed / floated inline element is blockified (CSS 2.2 9.7):
+    # its lines start at its own box edge, whose remainder `box_x_snap`
+    # recorded, not on the parent's line. Chrome 159: a `right:10px` span
+    # 76.5 px wide starts its text at 121.5, as a `<div>` does
+    # (test/01_unit/browser_engine/abspos_inline_badge_pen_chrome159_spec.spl).
+    # A flex / grid item `<span>` is blockified the same way.
+    val inline_on_parent_line = st.display == "inline" and not st.position_absolute and not st.position_fixed and st.float_mode == 0 and not node_is_flex_or_grid_item(nodes, styles, i)
+    val line_start_err: i64 = if inline_on_parent_line: enter_err_milli else: box_line_start_err_at(i)
     var inline_err_y = -1
     var inline_line_h = 0
     var inline_baseline_nodes: [i32] = []
