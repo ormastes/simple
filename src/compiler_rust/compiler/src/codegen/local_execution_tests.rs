@@ -226,16 +226,16 @@ fn test_cranelift_jit_vtable_dispatch_partial_impl_compaction() {
     // the end of a 2-entry (16-byte) vtable blob -> out-of-bounds garbage
     // function pointer -> wild jump when called.
     //
-    // The impl block skips `write_x`, so it must be a DEFAULT method: an impl
-    // that omits an ABSTRACT method is a lowering error since 2026-12-01
-    // (hir/lower/module_lowering/trait_impl_conformance.rs), like the
-    // interpreter. Slot 2 is still dispatched past the omitted middle method.
+    // Source can no longer omit an ABSTRACT method (a lowering error since
+    // 2026-12-01, hir/lower/module_lowering/trait_impl_conformance.rs), and an
+    // omitted DEFAULT method is lowered into the impl, so no source produces
+    // the hole. Lower a full impl, then punch slot 1 out of its vtable row so
+    // `emit_vtable_data_objects` still sees a None middle slot.
     let mut em = LocalExecutionManager::cranelift().expect("cranelift init");
-    let mir = source_to_mir(
+    let mut mir = source_to_mir(
         "trait Dev:\n\
          \x20   fn read_x() -> i64\n\
-         \x20   fn write_x(v: i64) -> bool:\n\
-         \x20       return false\n\
+         \x20   fn write_x(v: i64) -> bool\n\
          \x20   fn size_x() -> i64\n\
          \n\
          struct DevB:\n\
@@ -244,6 +244,8 @@ fn test_cranelift_jit_vtable_dispatch_partial_impl_compaction() {
          impl Dev for DevB:\n\
          \x20   fn read_x() -> i64:\n\
          \x20       return 1\n\
+         \x20   fn write_x(v: i64) -> bool:\n\
+         \x20       return true\n\
          \x20   fn size_x() -> i64:\n\
          \x20       return 88\n\
          \n\
@@ -260,6 +262,13 @@ fn test_cranelift_jit_vtable_dispatch_partial_impl_compaction() {
          \x20   val c = Core2(device: d)\n\
          \x20   return c.get_size()\n",
     );
+    let row = mir
+        .vtable_impls
+        .iter_mut()
+        .find(|(_, name, _, _, _)| name == "DevB")
+        .expect("DevB vtable row");
+    assert_eq!(row.3.len(), 3, "full impl fills all three slots");
+    row.3[1] = None;
 
     em.compile_module(&mir).expect("compile");
     let result = em.execute("run2", &[]).expect("execute");

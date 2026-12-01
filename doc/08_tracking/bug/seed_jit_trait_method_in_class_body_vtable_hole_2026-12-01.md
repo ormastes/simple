@@ -59,6 +59,7 @@ load there); with the new seed they also fail JIT / native lowering:
 - `src/os/services/nvfs/driver/fs_driver_impl.spl` `NvfsDriver` — `opendir` (`FsDriver`)
 - `src/os/services/nvfs/posix/fs_driver_impl.spl` `NvfsPosixDriver` — `opendir`
 - `src/lib/gc_async_mut/gpu/engine3d/backend_metal_ext.spl` `MetalBackend3D` — bind-group methods (`Engine3DExtended`)
+- Added by review (2026-12-01): `DevFs`, `ProcFs`, `WinVfsDriver`, `GcTorchOps`; the trait-conformance lane fixes all ten.
 
 These need real implementations (owner call), not a seed workaround. Census
 method: an awk scan for top-level impls missing abstract methods, each lead
@@ -103,3 +104,23 @@ Staged seed: `/home/yoon/.cache/seed-stage-jittrait/simple`, features
 (`run_ap` 3325 vs 555049) then green; 25 vtable/trait tests pass.
 `test_cranelift_jit_vtable_dispatch_partial_impl_compaction` now uses a default
 middle method (its old source is invalid under the conformance rule).
+
+## Tracked gaps (todo_db 590-594)
+
+- 590: the LLVM backend ignores `MethodCallVirtual.trait_name`.
+- 591: the redirect sees only tables in the same module, so per-unit native split impls are still affected.
+- 592: Fix 1 does not match the interpreter on arity, or on reporting against the closest same-named candidate.
+- 593: when another same-named trait is satisfied, the check returns Ok, but lowering keeps the unsatisfied selected trait, so a vtable hole can survive.
+- 594: the compare chain is a per-call cost (see below).
+
+## Perf: hot second-trait dispatch (2026-12-01)
+
+The benchmark makes 30M trivial calls through `PxBuf`, which is the second trait of 3 classes (one redirect chain of 3 compares). JIT, under the gpu-perf flock, run order alternated, 3 runs. Old seed `34aaa3af2bf15f7a` (it dispatches through the WRONG table, but does the same amount of work); new seed `b71aa5634bc1117e`.
+
+| run | old second / first (us) | new second / first (us) |
+|---|---|---|
+| 1 (old first) | 184413 / 192177 | 210838 / 116735 |
+| 2 (new first) | 182501 / 122341 | 217460 / 108004 |
+| 3 (old first) | 115495 / 116239 | 249625 / 124045 |
+
+Median for the second trait: 217 ms new vs 183 ms old, about +1 to 3 ns per call. On the new seed a second-trait call is about 1.8x a first-trait call. The host was loaded and the numbers are noisy. First-trait calls are unchanged. Tracked as todo 594.
