@@ -308,9 +308,35 @@ Terms (2026-11-30):
   by `for t in gpu.tiles(view, shape: ...)`. Not a scalar loop: one iteration is
   executed by a worker group with uniform control flow, and the compiler owns
   the mapping of tiles to groups.
-- **Fragment** — a logical, register-resident local value or accumulator
-  (`gpu.fragment<T>(shape, fill: ...)`) with no addressable memory; MMA and
-  epilogues produce/consume fragments; a *store* writes only its valid extent.
+- **Fragment** — `Fragment<T>` in `std.gc_async_mut.gpu.tile`: a logical local
+  accumulator or value (`values: [T]`, `rows`, `cols`, `len()`), not a promise of
+  register residency. Built as a plain struct literal; there is no
+  `gpu.fragment<T>(shape, fill: ...)` constructor in source. MMA and epilogues
+  produce/consume fragments; a *store* writes only its valid extent.
+- **TileDomain** — the `gpu.tiles(rows, cols, tile_rows: 64, tile_cols: 64)`
+  value; `tile_count()` counts a tail as one clipped tile and is 0 for any
+  non-positive extent or tile size. Implements the *Tile domain* above.
+- **PipelineRange** — the `gpu.pipeline(start, end, step: 32, stages: 2)` value
+  (`PipelineRange`); `iterations()` is `ceil((end - start) / step)`, 0 for an
+  empty or non-advancing range. Its `stages` is the *Pipeline slot* count.
+- **PendingCopy** — the token for one asynchronous copy (`resource`, `slot`,
+  `generation`); a concrete *Pending operation*. Consume/drain enforcement
+  arrives with the pipeline verifier; the struct alone does not enforce it.
+- **Tile contracts** — plain-data tail, alias, access and numeric contracts in
+  `std.common.processing.tile_contracts`: `TileTailRule` (`total` cut into
+  `tile`-sized tiles; `tile_tail_valid_extent`, `tile_tail_owns`), `TileSpan`
+  (half-open `[start, end)` of one allocation with a `TILE_ACCESS_*` mode;
+  `tile_alias_validate` requires a writable output that overlaps no input) and
+  `TileNumericPolicy` (`TILE_NUMERIC_STANDARD|STRICT|APPROXIMATE`; approximate
+  requires an `accuracy`; `tile_numeric_policy_satisfies` lets a backend only
+  strengthen a policy).
+- **One intent, target decides** — `@simd` is a single data-parallel intent
+  (owner decision 2026-11-30, design §2.2): inside a `gpu.tiles` domain it has
+  cooperative GPU (SIMT) semantics, elsewhere CPU SIMD vectorization. Same
+  annotation; the iteration domain resolves it.
+- **Arrow update** — `acc->mma(...)` means exactly `acc = acc.mma(...)`. The
+  seed accepts it on a value-returning method but silently drops the result
+  (no diagnostic): `doc/08_tracking/bug/arrow_update_seed_silent_noop_2026-12-01.md`.
 - **Pending operation** — a typed handle for device work that has been issued
   but whose completion/visibility is not yet established (async copy, MMA in
   flight). It lives under one submitted operation and never becomes a host
