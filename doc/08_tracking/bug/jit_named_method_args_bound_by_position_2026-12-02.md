@@ -3,7 +3,7 @@
 - Date: 2026-12-02
 - Found: reviewing PR #13492
 - Seed: `bin/local/simple` sha256 `eca223acbab18f43` (`.seed-rev` 4cfb0b18038), cranelift-jit
-- Status: fixed in the Rust seed (HIR lowering). PR branch `work/jit-named-method-args-20261202`
+- Status: fixed in the Rust seed (HIR lowering). PR branch `work/jit-named-method-args-20261202`; evaluation order fixed on `work/jit-named-arg-eval-order-20261202`
 
 ## Symptom
 
@@ -101,17 +101,91 @@ the interpreter reports `unknown argument 'c'`, or `function expects argument fo
 parameter 'b', but none was provided`. So the user-visible text is the
 interpreter's.
 
-## Known remaining divergence (not fixed here)
+## Evaluation order (fixed 2026-12-02, PR branch `work/jit-named-arg-eval-order-20261202`)
 
-**Evaluation order.** The interpreter evaluates arguments in SOURCE order. The
-JIT evaluates them in DECLARED slot order once they are re-bound. Measured on the
-baseline: `f(b: next(), a: next())` gave 34 on the JIT and 43 on the interpreter.
-That free-function behaviour predates this change, and method calls now share it.
+**Symptom.** The interpreter evaluates arguments in SOURCE order and then binds
+them by name. Once `bind_named_call_args` re-bound them into slot order, the JIT
+evaluated them in DECLARED slot order. With a counting `g.next()`,
+`pair(b: g.next(), a: g.next())` gave 21 on the interpreter and 12 on the JIT.
+The same held for methods (`w.m(..)`), static methods (`W.s(..)`), three-slot
+calls (231 vs 123), positional-then-named calls (132 vs 123), and named calls
+that omit a defaulted slot (217 vs 127). Every row ran on
+`engine=cranelift-jit demoted=no`. Baseline seed: `/home/yoon/.cache/seed-stage-rel1202b/simple`,
+sha256 `3cef954b1bd4df77`, `.seed-rev` 8d3a622eff4 (which already includes #13499 and #13502).
 
-Fixing it means hoisting side-effecting arguments into `LetIn` temporaries in
-source order. That changes the temporaries' release points, and the todo 611
-lane (`mir/lower/object_borrow.rs`) is reworking those now, so it was not done
-here.
+**Fix.** The fix is in `keep_source_evaluation_order` (`hir/lower/expr/calls.rs`),
+which runs at the end of `bind_named_call_args`. That one place covers free
+functions, instance methods, static methods and the simd static path. Each
+argument is classified as one of:
+
+- **inert**: a literal or an immutable local. Nothing can change it.
+- **pure**: a `var` local, a global, a field chain, a closure value, or a
+  constructor literal of pure parts. It reads but has no effect.
+- **impure**: everything else.
+
+Two arguments conflict when their order flips, neither is inert, and they are
+not both pure.
+
+- **No conflict:** the call is returned unchanged. This is the common case, and
+  the HIR is byte-for-byte what it was before.
+- **Conflict:** every non-inert argument up to the last overtaken one is bound
+  to a `LetIn` temporary, in source order. The rest stay inline in their slots.
+
+The bindings wrap slot 0, the first argument the call evaluates, so a method
+receiver is still evaluated first (`mkw(g).m(b: g.next(), a: g.next())` gives 32 3).
+
+**Interaction with the todo 611 unbound-temporary release (#13502).**
+
+- **Constructor literal.** It binds its impure FIELDS, never itself. When slot 0
+  is a literal, the bindings go inside its first field, so the literal's
+  `StructInit` is still the last instruction before the consuming call. The
+  literal therefore stays the direct, unbound argument that `TempWalk` registers
+  and `release_temp_objects` confirms from the emitted call, and it is still freed.
+- **No-conflict calls** are unchanged, so `h.plus(b: Pt(..), a: q)` frees exactly as before.
+- **Overtaken fresh-factory result** (`w.plus(b: mk(g.next()), a: mk(g.next()))`):
+  the call is impure and must run in order, so it is bound to a `LetIn` local.
+  `LetIn` locals are disqualified from every release proof (`array_move.rs`
+  scan and `bad` sets), and the argument becomes `Local(t)`, which `is_temp`
+  rejects. The result is never freed: a **documented leak**. It is never a
+  double free or a use-after-free, because no path frees it.
+- **Leak size**, measured by `test/fixtures/jit_named_arg_eval_order/rss.spl`
+  over 500,000 calls: see "Evidence (evaluation order)" below.
+
+## Evidence (evaluation order)
+- **Red.** `test/01_unit/compiler/driver/jit_named_arg_eval_order_spec.spl` failed on the
+  baseline seed (sha256 `3cef954b1bd4df77`, `.seed-rev` 8d3a622eff4) with `passed=2 failed=2`:
+  the JIT example and the hardened example failed, the interpreter and RSS examples passed.
+  The new Rust tests `hir/lower/tests/named_arg_eval_order_tests.rs` gave 3 failed and 3
+  passed against the unpatched `calls.rs`. The 3 that passed are the "call unchanged" cases.
+- **Green.** Staged seed `/home/yoon/.cache/seed-stage-argorder/simple`, sha256 `99ac8f5673e9af50`
+  (`.seed-rev` 778a89b8836, matching the fix commit, `vulkan,cuda`).
+  - The spec gives `passed=4 failed=0`, plain and with `SIMPLE_MEM_HARDEN=1`.
+  - Every fixture line matches the interpreter on `engine=cranelift-jit demoted=no`.
+  - The Rust tests give 6/6.
+- **todo 611 release specs**, plain and hardened, on base and after:
+  - `jit_temporary_object_release_spec` 14/0
+  - `jit_factory_object_release_spec` 15/0
+  - `jit_receiver_object_release_spec` 12/0
+  - `jit_block_object_release_spec` 11/0
+  - `jit_named_method_args_spec` 4/0
+
+  All are identical before and after. No run exited 86 (double free).
+- **RSS** (`rss.spl`, 500,000 calls, JIT):
+  - pure reorder: 0 kB
+  - conflicting constructor literals: 0 kB (still freed)
+  - overtaken fresh-factory result: about 46-64 MB, roughly 100-130 B per call. This is the
+    documented leak. The baseline freed that shape (0 kB), but evaluated it in the wrong order.
+- **`jit_*` sweep**, 77 specs, run before and after: 62 OK and 15 ERROR both times.
+  - Two specs changed verdict. The new spec went from ERROR to OK.
+  - `test/01_unit/lib/nogc_sync_mut/jit/jit_sandbox_host_survival_spec.spl` failed 17/1 once on
+    the new seed ("returns a memory trap for every allocation size the guest picks too large").
+  - Rerun alone, that spec passed 18/0 in 5 of 6 runs on the new seed and 5 of 5 on the base.
+    It is a huge-allocation timing case that does not use named arguments, so it was
+    recorded as a flake and not treated as a regression from this change.
+- **Remaining leak (open).** An overtaken fresh-factory class result in a conflicting named
+  call is bound to a `LetIn` local and never released. Closing it means teaching the
+  todo 611 temporary plan (`object_borrow.rs` `TempWalk`) to admit a single-use `LetIn`
+  local bound to a fresh value and lent at a borrowed position.
 
 ## Evidence
 
