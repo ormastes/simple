@@ -7157,6 +7157,149 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Not measured:** bare text in column and wrapping flex containers against
   Chrome (only the row and grid cases are pinned).
 
+## 2026-12-01 — underline skip-ink and kana sound marks (`work/web-skipink-kana-20261201`)
+
+- **Skip-ink (`text-decoration-skip-ink: auto`, the initial value).** Blink
+  asks Skia for each glyph's x intercept with the underline band
+  (`SkTextBlob::getIntercepts` -> `SkGlyph` path intercepts: the band's top
+  and bottom lines cut every line / quad segment, and every on- or
+  off-curve point inside the band widens the interval). It widens each
+  interval by the dilation min(thickness, 13) device px on both sides and
+  clips it out with a NON-antialiased rect, so a gap edge is round(x) of a
+  device column. Here: `sfnt_glyph_band_intercepts_milli` (sfnt_glyf.spl,
+  unhinted outline, kerned `hmtx` pens) -> `browser_face_skip_ink_intercepts_milli`
+  (font_renderer.spl, primary face) -> `_html_draw_ir_skip_ink_cuts` /
+  `_html_draw_ir_skip_ink_spans` (paint_layout.spl), which split the one
+  underline rect into one rect per unclipped span (`device-rect` dx per span
+  at k > 1).
+- **Band, fitted (not derived):** device [gap + 0.5, gap + 0.5 + t] below the
+  baseline, t the UNFLOORED thickness (font-size / 10 for `auto`). Shifts
+  0.25..0.8 device px, NOT scaled by k, fit all seven measured rows (Liberation
+  Sans 16/24/40 px at k = 1 and 4, 20 px letter-spaced at k = 4); 0 fails 40 px
+  at k = 1 and k/4 fails the letter-spaced row, each by one column. Letter- and
+  word-spacing move each later glyph's intercept as paint's spaced pens do.
+- **Trap — `text-decoration-color` is not inherited.** It travels with the
+  decoration from the element that declares `text-decoration`. A probe that
+  puts the color on the parent and `text-decoration:underline` on the child
+  paints a BLACK underline in Chrome; use `text-decoration: underline #0f0`.
+- **Trap — skip-ink is read from the TEXT's style.** `skip-ink: none` on the
+  decorating box and `auto` on a child: Chrome cuts the child's underline.
+  `text_decoration_skip_ink_none` is an inherited Style field
+  (`apply_authored_style_metadata`), not part of the `text-decoration`
+  shorthand.
+- **Residual (measured, not fixed):** the `y` and `j` LEFT edges (their tails) cut ~1
+  device px wider than Chrome at 20 px (Liberation with letter-spacing,
+  DejaVu Sans without); no band shift or height fits it together with the
+  seven rows above, so the remaining difference is elsewhere (candidate: Skia
+  builds the intercept path at its canonical 64 px size with slight hinting,
+  which can move the tail's y). Shaped runs (`used_face_units` set) get no
+  cuts. A `#text` node the primary face does not fully cover gets no cuts on
+  ANY of its lines: `browser_face_covers_text` (font_renderer.spl, over
+  `sfnt_blob_covers_codepoints`) is asked of `node.text_data` before the line
+  loop, and `sfnt_glyph_band_intercepts_milli` also answers [] for an
+  uncovered run. A RUN is uncovered when ANY codepoint maps to glyph 0 or is a
+  bidi control (U+061C, 200E/200F, 202A..202E, 2066..2069); a NODE may also
+  hold glyph-less tab / LF / FF / CR, which are trimmed before any run.
+- **Trap — no "ignorable" codepoint is safe for the pen walk.** b8153b71a65
+  exempted controls, ZW / bidi format chars, BOM and variation selectors;
+  Fable's pixel probe (16 px, `pre`) found U+FE0F / FE00 cuts ~12 px right,
+  `pre` tab / U+2060 / U+2028 / U+2062 ~4 px right, U+200E / 202A ~4 px left,
+  and U+FEFF sends the run to another face. Spec AC-8 pins seven of them.
+- **Trap — a source newline INSIDE a normal-flow text node is not collapsed.**
+  `gypsy\npage` (or `\t`, `\r\n`) keeps the raw codepoint in the run's
+  `text_value` and paints a box at 53-57 where Chrome paints a space (ink
+  probe, 16 px Liberation Sans) — pre-existing, not skip-ink; such runs now
+  get no cuts. Leading / trailing source whitespace is trimmed and keeps its
+  cuts (AC-8b).
+- **Coverage is decided per NODE (over-suppression, safe).** In a wrapped
+  `gypsy page gypsy 日本語 gypsy jumping` only line 3 reports the fallback
+  `font-identity`; lines 1, 2, 4, 5 are painted in Liberation Sans yet lose
+  their cuts because the node check fails (spec AC-5b pins one rule per line).
+  A per-line check would cut them (14 rects for 5 lines) and is likely right;
+  not switched without a pixel proof.
+- **Trap — this engine falls back per RUN, Chrome per cluster.** One `日`,
+  `✓`, `★`, `⌘`, emoji, Hangul or Thai codepoint (or a kana mark U+3099 in a
+  Latin family, sent to the CJK face by `_resolved_font_cjk_fallback_family`)
+  repaints the WHOLE run in another face with other advances, so cuts walked
+  in the primary face's `hmtx` landed under the wrong glyphs (Fable probe on
+  54e2d9e269d: `日本語 gypsy page` cut under 語 and struck y/p/g; drift also
+  before an emoji). Those runs now keep one unbroken rule (pre-PR behaviour);
+  Chrome would cut their Latin descenders. Computing cuts in the painting face
+  needs that face per segment (emoji have no `glyf` outlines at all) — open.
+  Spec AC-5 / AC-6 also assert the CJK/kana run's Draw IR `font-identity`
+  differs from the Latin control's, so they cannot pass vacuously on a host
+  without the fallback face. Simple paints
+  the underline AFTER the text; Chrome paints it before, so with
+  `skip-ink: none` black descenders show through Chrome's rule and not ours.
+  `text-underline-offset: 2px` puts Chrome's rule at baseline + 2 (the offset
+  REPLACES the auto gap); ours is gap + offset, 2 rows low (pre-existing).
+- **Kana sound marks U+3099 / U+309A.** HarfBuzz composes a kana base with
+  its mark to the precomposed kana (`か` + U+3099 inks and advances exactly as
+  `が`). `text_compose_kana_voicing` (utf8.spl, table in
+  `kana_voicing_compose`) runs when the HTML tree builder creates or merges a
+  `#text` node, so measure, wrap and paint all see `が`. A mark with no
+  composition (`ん` + U+3099, `x` + U+3099) is now cluster-extend (zero
+  advance) but is NOT centred: CJK faces draw it left of its own origin, over
+  the upper right of the previous char, and Chrome keeps that
+  (`font_batch_center_marks` and the gray `ttf_*` lane both skip it). The
+  CJK-fallback check still counts the two marks as CJK, unlike U+FE0F.
+- **Limits:** generated content (`content:`), input values and button labels
+  are not composed. `font-family: 'Noto Sans CJK JP'` resolves here to Noto
+  Sans SC variable at `wght=100` (Draw IR `font-identity ...;axes=wght=100`),
+  a thin face; Chrome uses NotoSansCJK-Regular.ttc index 0. Kana glyphs
+  therefore differ from Chrome in face and weight (pre-existing font
+  resolution, not this lane), so the kana spec compares composed and
+  precomposed bands on the same engine. Its AC-4 (`キ` + U+3099 keeps the
+  mark's design placement) is red with the centring re-enabled.
+- **Probe without Python:** a scratch Node PNG/PPM reader prints the green
+  column runs of an underline row (Chrome `--disable-gpu`, `#0f0` rule);
+  intercept fits ran as a scratch `.spl` over `sfnt_glyph_band_intercepts_milli`
+  scanning the band shift against every measured row at once.
+- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-8b (AC-4: letter-spaced k = 4; AC-5/5b/6: fallback-face runs; AC-7: `initial`; AC-8/8b: glyph-less format chars, trimmed source whitespace),
+  `kana_voicing_mark_compose_chrome159_spec.spl` AC-1..AC-4 (red on base
+  151b7911bc9, green on the lane). `list_marker_italic_underline_paint_spec`
+  AC-7 now accepts the split rule (`working anchor`: cut around the `g`).
+- **Catalog vs Chrome `--disable-gpu`** (scratch Node differ, px over tol 8,
+  seed f43f68c218e, base 151b7911bc9 -> lane, render order alternated):
+
+  | Frame | overview | css-layout | css-paint | other 5 pages |
+  |---|---|---|---|---|
+  | 900x760 cpu_simd | 137 -> 128 | 104 = | 0 = | equal |
+  | 900x760 k=4 cpu_simd | 1582 -> 1417 | 2204 = | 1153 = | equal |
+  | 3840x2160 cpu_simd | 137 -> 128 | 117 -> 112 (max 209 -> 79) | 7 -> 2 (max 185 -> 70) | equal |
+  | 3840x2160 vulkan | 137 -> 128 | 117 -> 112 (max 209 -> 79) | 7 -> 2 (max 185 -> 70) | equal |
+
+  No ratchet row moves at its two-decimal resolution. Overview's remaining
+  max-255 cluster is the `working anchor` rule's right END (Chrome ends on an
+  antialiased column, ours one full column later), not skip-ink.
+- **Perf:** the intercepts reuse the glyph parse memo (`_sfnt_font_memo`, a
+  byte-equal blob hit) and a kern index kept with the blob; a first version
+  that called `sfnt_glyf_measure_codepoint_advances_kerned` re-parsed the
+  table directory twice and the kern table once per underlined run. Measured
+  html / overview at k = 4 cpu_simd, 3 alternated rounds, median wall: base
+  20.9 / 11.8 s, lane 20.5 / 10.5 s; max RSS 3.1 GB both.
+- **Perf, link-heavy page** (300 underlined `<a>` runs, 800x3000 k = 1
+  cpu_simd, one render per process, order alternated, seed f43f68c218e
+  56124544 B, box load 50-60, so wall times are noisy): first-frame auto vs
+  none was 1.3-1.7x before the memo and is unchanged by it (final: auto
+  2.36 / 4.09 / 2.30 s, none 1.37 / 1.46 / 1.09 s) — the review's 2-3x
+  reproduced here only as 1.3-2.8x. The real evidence is the call probe:
+  intercepts are memoized per (family, style, size, band, content), so 300
+  repeat calls go 301 -> 1-5 ms and a repainted frame pays nothing; face
+  blobs + kern index are kept per candidate path, 8 slots, oldest ONE
+  evicted. **Trap (Fable, b8153b71a65):** resolving the face before the memo
+  lookup and clearing the whole blob cache when full re-read font files on
+  every frame past 8 faces. The memo is now looked up first. 12-face page
+  (Liberation Sans / Serif / Mono x 4 styles, 72 underlined lines, Draw IR,
+  warm frames 1-3, two alternated runs, load ~55): before auto 355/152/173
+  and 78/87/80 ms, after auto 86/94/92 and 64/69/67 ms; `none` 44-173 ms
+  either side. The FIRST
+  frame of a page with distinct link texts still pays ~1-3 ms per run (300
+  distinct calls 271-1052 ms under load). A per-(face, glyph, size, band)
+  memo inside the pen walk was NOT built — open.
+- `text-decoration-skip-ink: initial` is `auto` (spec AC-7: a `none` parent
+  with an `initial` child cuts).
+
 ## 2026-12-01 — 1x `<summary>` text pen and `<ol>` marker pen keep Chrome's fraction (`work/web-summary-ol-20261201`)
 
 - **Symptom (3840x2160, DPR 1, vs `--disable-gpu` Chrome).** forms-media: 254 px
