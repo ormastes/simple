@@ -23,6 +23,10 @@ gui. ... modern sspec test to check perf, and feature working with simple ide."
 | #13136 | cuda_vulkan proven under the JIT; compare app fully JIT |
 | #13140 | one retained Engine2D per GPU GUI window (36 -> 2 ms/frame, +3.2 GB -> +27 MB / 50 frames); perf SSpecs + ratchets |
 | #13149, #13162 | Chrome event/animation goldens per lane (Electron, dpr4, near12 ratchet) + review fixes |
+| #13176 | CUDA GUI content parity fixed (glass composited on CPU for cuda lanes); gui cuda budget rows |
+| #13180 | sfnt parse leak workaround (27.6 -> ~20 MB/frame software GUI) |
+| #13191 | one retained CPU engine per GUI window, SimpleOS compositor + desktop shell (23 -> 1.1 MB/frame JIT) |
+| #13199 | Simple IDE on vulkan / cuda / cuda_vulkan: 0 px, ide_*_permille ratchets; `simple ide` follows SIMPLE_GUI_BACKEND |
 | #13160 | seed: interpreter serves every handle-bound rt_vulkan_* from one device -> cuda_vulkan under `simple test` |
 
 Other sessions landed Metal offload for 2D / web layout+text / GUI
@@ -55,18 +59,18 @@ above 1080p every lane is bound by the host-mirror copy of the readback
    fence wait, full-frame readback where a dirty rect would do, per-frame
    pipeline/descriptor setup. Each fix: red perf spec first, 0 px kept,
    before/after with binary identity.
-3. **Seed redeploy** with `--features vulkan,cuda` (owner decision: replaces
+3. **Seed redeploy** — owner approved 2026-12-01 but NOT done: `.claude/rules/bootstrap.md` forbids pointing `bin/simple` at a hand-built cargo seed; needs a sanctioned bootstrap with GPU features. Original item: with `--features vulkan,cuda` (owner decision: replaces
    the shared `bin/simple`). Until then plain `bin/simple test` cannot run any
    of the GPU specs.
-4. **CUDA GUI parity bug** (7764 of 12768 px wrong with a clean device label,
+4. **CUDA GUI parity bug** — DONE #13176. Original item: (7764 of 12768 px wrong with a clean device label,
    `doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`). A
    wrong-pixel frame labelled device_readback is a correctness hole; above perf.
-5. **Software GUI window leak** (~26 MB/frame,
+5. **Software GUI window leak** — reduced to ~1.1 MB/frame (#13180, #13191, owner chose CPU engine reuse); rest is the seed JIT S2 reclamation gap, bug open P2. Original item: (~26 MB/frame,
    `gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md`) —
    the "lower memory" item.
-6. **In-guest SimpleOS GUI offload** — needs a host-GPU protocol design; the
+6. **In-guest SimpleOS GUI offload** — owner 2026-12-01: deferred to Fable. Original item: — needs a host-GPU protocol design; the
    guest refuses GPU backends today. Board-runnable rule applies.
-7. **IDE**: decide whether "feature working with simple ide" means an IDE
+7. **IDE** — DONE #13199 (owner chose: IDE renders on GPU; JIT vulkan 472, cuda_vulkan 891, cuda 1957 permille). Original item: decide whether "feature working with simple ide" means an IDE
    run-test action or rendering the IDE itself on the GPU path (then: one
    spec, 0 px vs software, a budget row). VS Code can already run the perf specs.
 8. **Seed JIT nested enum pattern miss** — remove the `# ponytail:` workaround
