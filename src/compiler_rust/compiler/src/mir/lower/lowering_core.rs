@@ -1206,20 +1206,22 @@ impl<'a> MirLowerer<'a> {
     /// parameter's local slot untouched. Checking the gate before emitting the
     /// load avoids a wasted Load/AggregateCopy/Store triple on every
     /// non-struct parameter (the overwhelming common case).
-    pub(super) fn copy_param_if_value_type(&mut self, local_idx: usize, ty: TypeId) -> MirLowerResult<()> {
+    /// Returns `(incoming, copy)` when a copy was emitted, for the
+    /// free-on-exit pass (`emit_param_copy_frees`).
+    pub(super) fn copy_param_if_value_type(&mut self, local_idx: usize, ty: TypeId) -> MirLowerResult<Option<(VReg, VReg)>> {
         let should_copy = self
             .type_registry
             .and_then(|registry| registry.get_type_name(ty))
             .is_some_and(|name| self.type_value_kinds.get(name) == Some(&true));
         if !should_copy {
-            return Ok(());
+            return Ok(None);
         }
         let vreg = self.lower_local_expr(local_idx, ty)?;
         let copied = self.copy_if_value_type(vreg, ty)?;
         if copied == vreg {
             // Gate declined at the stricter checks inside copy_if_value_type
             // (e.g. no concrete field list) — leave the slot untouched.
-            return Ok(());
+            return Ok(None);
         }
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
@@ -1233,6 +1235,72 @@ impl<'a> MirLowerer<'a> {
                 value: copied,
                 ty,
             });
+        })?;
+        Ok(Some((vreg, copied)))
+    }
+
+    /// Site-J free-on-exit: before every `return` of the current function,
+    /// release each listed entry copy's OUTER block with `rt_free`.
+    ///
+    /// The caller has established (`array_move::struct_param_copy_escapes`)
+    /// that only field chains mention the parameter, so no pointer to the
+    /// outer block leaves the frame. Nested deep-copied blocks are NOT freed:
+    /// a field read may have handed one out.
+    ///
+    /// Guarded at runtime: `AggregateCopy` returns its source unchanged for a
+    /// non-heap handle, and then `copy == incoming` and nothing is freed. The
+    /// pointer is untagged (`& !7`) because the struct ABI tags bit 0.
+    fn emit_param_copy_frees(&mut self, copies: &[(VReg, VReg)]) -> MirLowerResult<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let copies = copies.to_vec();
+        self.with_func(|func, _| {
+            let returning: Vec<BlockId> = func
+                .blocks
+                .iter()
+                .filter(|b| matches!(b.terminator, Terminator::Return(_)))
+                .map(|b| b.id)
+                .collect();
+            for block_id in returning {
+                let mut tail = block_id;
+                for &(incoming, copy) in &copies {
+                    let ret = func.block_mut(tail).unwrap().terminator.clone();
+                    let distinct = func.new_vreg();
+                    let free_block = func.new_block();
+                    let next = func.new_block();
+                    let block = func.block_mut(tail).unwrap();
+                    block.instructions.push(MirInst::BinOp {
+                        dest: distinct,
+                        op: BinOp::NotEq,
+                        left: copy,
+                        right: incoming,
+                    });
+                    block.terminator = Terminator::Branch {
+                        cond: distinct,
+                        then_block: free_block,
+                        else_block: next,
+                    };
+                    let mask = func.new_vreg();
+                    let untagged = func.new_vreg();
+                    let fb = func.block_mut(free_block).unwrap();
+                    fb.instructions.push(MirInst::ConstInt { dest: mask, value: !7i64 });
+                    fb.instructions.push(MirInst::BinOp {
+                        dest: untagged,
+                        op: BinOp::BitAnd,
+                        left: copy,
+                        right: mask,
+                    });
+                    fb.instructions.push(MirInst::Call {
+                        dest: None,
+                        target: CallTarget::from_name("rt_free"),
+                        args: vec![untagged],
+                    });
+                    fb.terminator = Terminator::Jump(next);
+                    func.block_mut(next).unwrap().terminator = ret;
+                    tail = next;
+                }
+            }
         })
     }
 
@@ -2895,13 +2963,22 @@ impl<'a> MirLowerer<'a> {
         // (an rt_alloc that nothing frees) is skipped. See
         // `struct_param_is_read_only_leaf` and
         // doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md.
+        //
+        // Free on exit: a copy that is still made is released before every
+        // return when only field chains mention the parameter
+        // (`array_move::struct_param_copy_escapes`, `emit_param_copy_frees`).
         let any_mut_param = func.params.iter().any(|p| p.is_mutable());
+        let mut freed_param_copies: Vec<(VReg, VReg)> = Vec::new();
         for (i, param) in func.params.iter().enumerate() {
             if !param.is_mutable() {
                 if !any_mut_param && self.struct_param_is_read_only_leaf(&func.body, i) {
                     continue;
                 }
-                self.copy_param_if_value_type(i, param.ty)?;
+                if let Some(pair) = self.copy_param_if_value_type(i, param.ty)? {
+                    if !super::array_move::struct_param_copy_escapes(&func.body, i) {
+                        freed_param_copies.push(pair);
+                    }
+                }
             }
         }
 
@@ -2957,6 +3034,8 @@ impl<'a> MirLowerer<'a> {
                 }
             }
         })?;
+
+        self.emit_param_copy_frees(&freed_param_copies)?;
 
         self.drop_unused_collection_write_results()?;
 

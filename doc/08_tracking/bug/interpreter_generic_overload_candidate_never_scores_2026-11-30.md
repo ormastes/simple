@@ -452,3 +452,19 @@ Not covered: the JIT lane (still demotes), enum statics.
     sets, so the overload sets are present. This does not prove that MIR
     lowering reached the changed call sites. Demotion beyond the probes is
     therefore not measured: probe a now demotes, and probe c no longer does.
+
+### Follow-up (2026-12-01, `work/seed-dup-class-static-followup-20261201`)
+
+- `scoped_static_function` / `ambiguous_static_reference` are split: the
+  ambiguity check no longer sits inside the `__` split loop (it used the whole
+  name on every pass), and only the failure path reports it.
+- The facade walk is the existing `owner_module_def` (now `pub(crate)`), so a
+  `export use m.*` edge resolves and the caller's OWN declaration is found by
+  the first lookup (`flatten_owner_mangled_name(current, class)`).
+- Tests that failed before this change: `caller_declaring_its_own_box_resolves_to_it`,
+  `class_name_containing_double_underscore_resolves`.
+- Item 4 (first-loaded class keeps its bare name; a `Box__make` from the importer of the second `Box` runs the first's static): not reproduced; pinned by test. The case
+  `import_of_second_loaded_class_beats_first_loaded_bare_name` passes on the pre-change code, so no speculative pre-Priority-4 guard was added (it would put a check on every identifier call). The `*`
+  glob facade case (`glob_facade_import_resolves_to_declaring_class`) passed
+  on the pre-change code in this lane, so those two tests guard the behaviour
+  but do not discriminate; the bare-name hazard stays unproven by a probe.
