@@ -1,0 +1,75 @@
+"""
+vkCreateDevice transient-failure retry on the plain `vulkan` lane.
+
+Same policy as cuda_vulkan (`vulkan_create_device_retry_spec`): a caller that
+NAMES "vulkan" retries a vkCreateDevice VK_ERROR_INITIALIZATION_FAILED (-3)
+within the shared budget and the per-call cap; candidate probes and the auto
+lane (which picks "vulkan" as a candidate) make ONE attempt and report the
+VkResult (doc/08_tracking/bug/cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md).
+
+The examples run in order: every one-attempt example runs before the named
+example, which leaves a valid shared Vulkan session in the process.
+Audience: engineers maintaining the Engine2D GPU lanes.
+"""
+
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{
+    vulkan_init_inject_create_device_failure_for_spec, vulkan_create_device_retry_count
+}
+use std.gc_async_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_is_available}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{engine2d_auto_lane_platform_measured}
+use std.gc_async_mut.gpu.engine2d_host_io.{platform_name}
+
+describe "plain vulkan lane vkCreateDevice retry":
+
+    it "candidate probes make ONE attempt on an injected -3":
+        step("Verify: probe_backend_candidate and probe_backend_viable_candidate never wait")
+        if not vulkan_sffi_is_available():
+            print "[vk-named-retry] candidate: not exercised (no Vulkan runtime)"
+            return
+        val before = vulkan_create_device_retry_count()
+        vulkan_init_inject_create_device_failure_for_spec(1)
+        val shallow = Engine2D.probe_backend_candidate(1, 1, "vulkan")
+        vulkan_init_inject_create_device_failure_for_spec(1)
+        val viable = Engine2D.probe_backend_viable_candidate("vulkan")
+        vulkan_init_inject_create_device_failure_for_spec(0)
+        expect(backend_probe_initialized(shallow)).to_equal(false)
+        expect(backend_probe_initialized(viable)).to_equal(false)
+        expect(shallow.reason).to_contain("VK_ERROR_INITIALIZATION_FAILED (-3)")
+        expect(viable.reason).to_contain("VK_ERROR_INITIALIZATION_FAILED (-3)")
+        expect(vulkan_create_device_retry_count() - before).to_equal(0)
+
+    it "the auto lane picks vulkan as a candidate and makes ONE attempt":
+        step("Verify: an unpinned web request in the vulkan band falls back without a retry")
+        if not vulkan_sffi_is_available() or not engine2d_auto_lane_platform_measured(platform_name()):
+            print "[vk-named-retry] auto lane: not exercised (no Vulkan runtime or rule inactive)"
+            return
+        val before = vulkan_create_device_retry_count()
+        vulkan_init_inject_create_device_failure_for_spec(1)
+        val auto = Engine2D.create_auto_lane(1280, 720, "web")
+        vulkan_init_inject_create_device_failure_for_spec(0)
+        print "[vk-named-retry] auto lane: picked={auto.picked_lane} resolved={auto.resolved_backend} reason={auto.fallback_reason}"
+        expect(auto.picked_lane).to_equal("vulkan")
+        expect(auto.resolved_backend == "vulkan").to_equal(false)
+        expect(auto.fallback_reason).to_contain("VK_ERROR_INITIALIZATION_FAILED (-3)")
+        expect(vulkan_create_device_retry_count() - before).to_equal(0)
+
+    it "a caller naming vulkan recovers an injected -3, -3 then a real device":
+        step("Verify: create_requested_backend(\"vulkan\") retries and the lane comes up")
+        if not vulkan_sffi_is_available():
+            print "[vk-named-retry] named: not exercised (no Vulkan runtime)"
+            return
+        val before = vulkan_create_device_retry_count()
+        vulkan_init_inject_create_device_failure_for_spec(2)
+        val created = Engine2D.create_requested_backend(64, 64, "vulkan")
+        vulkan_init_inject_create_device_failure_for_spec(0)
+        val retries = vulkan_create_device_retry_count() - before
+        print "[vk-named-retry] named: ok={created.is_ok()} retries={retries}"
+        expect(created.is_ok()).to_equal(true)
+        expect(retries >= 2).to_equal(true)
+        if val Ok(eng) = created:
+            var e = eng
+            expect(e.selected_backend_name).to_equal("vulkan")
+            e.shutdown()
