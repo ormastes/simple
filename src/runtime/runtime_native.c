@@ -2213,6 +2213,61 @@ static _Thread_local struct {
     RtCoreImmortalShard* shard;
     uint64_t erase_epoch;
 } rt_core_immortal_last_member;
+/* Single-threaded recent-member cache: the last few pointers a
+ * single-threaded table probe found. A hit is a registered pointer without a
+ * hash, a shard load or a table probe. Typed array stores validate their
+ * array on every element (rt_typed_words_slot_at -> rt_core_as_array), and
+ * that probe was 24-49% of sieve/fannkuch/queens samples; a store loop
+ * usually alternates between 1-3 arrays, hence four entries.
+ *
+ * Invariant: every entry is 0 or a pointer currently in the registry.
+ * - Entries are filled and read only while __libc_single_threaded holds, so
+ *   no other thread can remove a pointer between a fill and a read.
+ * - rt_core_immortal_registry_erase clears a pointer from every entry in any
+ *   threading mode, under the shard lock, before it changes the table.
+ * - Every registry removal (live table or fork-child inherited set) goes
+ *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
+ *   every live pointer, so neither needs to clear the cache. */
+#define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
+static _Alignas(64) _Atomic uintptr_t core_immortal_st_recent[RT_CORE_IMMORTAL_ST_RECENT];
+static unsigned core_immortal_st_recent_next; /* written single-threaded only */
+#if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
+/* Selfcheck only: table probes that the recent-member cache did not answer. */
+static _Atomic uint64_t core_immortal_table_probe_count = 0;
+#endif
+
+/* p must be nonzero: an empty entry is 0. */
+static inline int core_immortal_st_recent_has(uintptr_t p) {
+#if defined(RT_HAVE_LIBC_SINGLE_THREADED)
+    if (__builtin_expect(__libc_single_threaded == 0, 0)) return 0;
+    /* Unrolled: the runtime is built -Os, which keeps a loop here. */
+    return (p == atomic_load_explicit(&core_immortal_st_recent[0], memory_order_relaxed)) |
+        (p == atomic_load_explicit(&core_immortal_st_recent[1], memory_order_relaxed)) |
+        (p == atomic_load_explicit(&core_immortal_st_recent[2], memory_order_relaxed)) |
+        (p == atomic_load_explicit(&core_immortal_st_recent[3], memory_order_relaxed));
+#else
+    (void)p;
+    return 0;
+#endif
+}
+
+/* caller: single-threaded, p was just found in the registry */
+static inline void core_immortal_st_recent_note(uintptr_t p) {
+    unsigned i = core_immortal_st_recent_next++ % RT_CORE_IMMORTAL_ST_RECENT;
+    atomic_store_explicit(&core_immortal_st_recent[i], p, memory_order_relaxed);
+}
+
+/* Load first and write only on a match, so an erase from a multi-threaded
+ * program (where the cache is never filled) does not take this line
+ * exclusive. A plain store is enough: fills are single-threaded only, and
+ * the erases of one pointer are serialized by its shard lock. */
+static inline void core_immortal_st_recent_forget(uintptr_t p) {
+    for (int i = 0; i < RT_CORE_IMMORTAL_ST_RECENT; i++) {
+        if (atomic_load_explicit(&core_immortal_st_recent[i], memory_order_relaxed) == p) {
+            atomic_store_explicit(&core_immortal_st_recent[i], 0, memory_order_relaxed);
+        }
+    }
+}
 /* Set once any shard publishes a table or is frozen: cheap "registry empty" reject. */
 static atomic_int rt_core_immortal_nonempty = 0;
 /* Shard 0's writer lock. Kept under the old name for the try-lock gate of the
@@ -2971,6 +3026,9 @@ static int rt_core_immortal_registry_erase(uintptr_t p) {
     if (core_float_slab_live((void*)p)) return core_float_slab_release((void*)p);
     RtCoreImmortalShard* s = core_immortal_shard(p);
     core_immortal_shard_acquire(s);
+    /* Before the table changes, so no instant (a fork included) pairs a
+     * removed pointer with a cache entry naming it. */
+    core_immortal_st_recent_forget(p);
     int erased = core_immortal_live_erase_raw(s, p);
     /* Out of memory for the erased set: refuse the erase (the object stays
      * allocated) rather than report a pointer both live and freed. */
@@ -3095,15 +3153,19 @@ static __attribute__((noinline)) int rt_core_is_registered_immortal_ptr_shared(
 static int core_immortal_table_has_ptr(void* ptr) {
     if (!ptr) return 0;
     uintptr_t p = (uintptr_t)ptr;
+    if (core_immortal_st_recent_has(p)) return 1;
+#if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
+    atomic_fetch_add_explicit(&core_immortal_table_probe_count, 1, memory_order_relaxed);
+#endif
     uint64_t h = rt_core_immortal_hash64(p);
     RtCoreImmortalShard* s = &rt_core_immortal_shards[h >> (64 - RT_CORE_IMMORTAL_SHARD_BITS)];
     int found = 0;
 #if defined(RT_HAVE_LIBC_SINGLE_THREADED)
     /* Single-threaded fast path: glibc clears __libc_single_threaded before any
      * child thread starts (even via raw pthread_create), so no concurrent
-     * table resize or retire can occur and we can skip seq_cst RMWs. The
-     * probe is already cheaper than the last-member cache below, so this
-     * path does not consult or fill it. */
+     * table resize or retire can occur and we can skip seq_cst RMWs. This
+     * path keeps core_immortal_st_recent, not the thread-local last-member
+     * cache of the shared path below. */
     if (__builtin_expect(__libc_single_threaded != 0, 1)) {
         uintptr_t* slots = atomic_load_explicit(&s->published, memory_order_relaxed);
         if (slots) {
@@ -3121,6 +3183,7 @@ static int core_immortal_table_has_ptr(void* ptr) {
             found = core_immortal_frozen_live(s, p);
             core_immortal_shard_release(s);
         }
+        if (found) core_immortal_st_recent_note(p);
         return found;
     }
 #endif
@@ -3582,6 +3645,12 @@ static void rt_core_report_invalid_array_once(int64_t value) {
             (unsigned long long)(uint64_t)value);
 }
 
+/* caller: a is a registered heap pointer */
+static inline int rt_core_array_header_valid(const RtCoreArray* a) {
+    return a->kind == RT_VALUE_HEAP_ARRAY && a->len >= 0 && a->len <= a->cap &&
+        rt_core_array_capacity_valid(a->cap, a->flags);
+}
+
 static inline RtCoreArray* rt_core_as_array_checked(int64_t value, int log_invalid) {
     uintptr_t raw = (uintptr_t)value;
     if (raw < 4096) {
@@ -3604,10 +3673,7 @@ static inline RtCoreArray* rt_core_as_array_checked(int64_t value, int log_inval
         if (log_invalid) rt_core_report_invalid_array_once(value);
         return NULL;
     }
-    if (a->kind != RT_VALUE_HEAP_ARRAY) return NULL;
-    if (a->len < 0 || a->len > a->cap ||
-        !rt_core_array_capacity_valid(a->cap, a->flags)) return NULL;
-    return a;
+    return rt_core_array_header_valid(a) ? a : NULL;
 }
 
 static inline RtCoreArray* rt_core_as_array(int64_t value) {
@@ -3648,6 +3714,23 @@ static inline RtCoreEnum* rt_core_as_registered_enum(int64_t value) {
 
 static inline RtCoreArray* rt_core_array_ptr(SplArray* value) {
     return rt_core_as_array((int64_t)(uintptr_t)value);
+}
+
+/* rt_core_array_ptr for per-element hot paths (typed word get/set). A handle
+ * that a single-threaded registry probe just found (core_immortal_st_recent)
+ * skips the out-of-line registry call; the header is still validated exactly
+ * as rt_core_as_array does. Anything else -- a miss, a tag other than 0 or
+ * HEAP, a second thread -- takes rt_core_array_ptr unchanged. The 4096 test
+ * comes first because an empty cache entry is 0: without it a NULL handle
+ * would "hit" and be dereferenced. */
+static inline __attribute__((always_inline)) RtCoreArray* rt_core_array_ptr_hot(SplArray* value) {
+    uintptr_t raw = (uintptr_t)value;
+    if (raw >= 4096 && (raw & RT_VALUE_TAG_MASK) <= RT_VALUE_TAG_HEAP &&
+            core_immortal_st_recent_has(raw & ~(uintptr_t)RT_VALUE_TAG_MASK)) {
+        RtCoreArray* a = (RtCoreArray*)(raw & ~(uintptr_t)RT_VALUE_TAG_MASK);
+        return rt_core_array_header_valid(a) ? a : NULL;
+    }
+    return rt_core_array_ptr(value);
 }
 
 enum {
@@ -12639,8 +12722,9 @@ void rt_typed_words_byte_write_trap(void) {
     spl_panic("typed word write: a [u8] array cannot be written through a word-typed array parameter ([i64]/[u64]/[u32])");
 }
 
-static int64_t* rt_typed_words_slot_at(SplArray* a, int64_t idx, RtCoreArray** out_array) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+static inline __attribute__((always_inline)) int64_t* rt_typed_words_slot_at(
+        SplArray* a, int64_t idx, RtCoreArray** out_array) {
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return NULL;
     /* Readers decode BYTES before calling this, so only a writer gets here. */
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) rt_typed_words_byte_write_trap();
@@ -12651,7 +12735,7 @@ static int64_t* rt_typed_words_slot_at(SplArray* a, int64_t idx, RtCoreArray** o
 }
 
 static int typed_words_byte_at(SplArray* a, int64_t idx, int64_t* out) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array || !(array->flags & RT_CORE_ARRAY_FLAG_BYTES)) return 0;
     if (idx < 0) idx = array->len + idx;
     *out = (idx < 0 || idx >= array->len) ? 0 : ((const uint8_t*)array->data)[idx];
@@ -12659,7 +12743,7 @@ static int typed_words_byte_at(SplArray* a, int64_t idx, int64_t* out) {
 }
 
 static int64_t* rt_typed_words_slot_push(SplArray* a, RtCoreArray** out_array) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return NULL;
     /* Readers decode BYTES before calling this, so only a writer gets here. */
     if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) rt_typed_words_byte_write_trap();

@@ -262,3 +262,36 @@ The suite's unpinned p50 cannot resolve a 30% change on a ms-scale workload on
 this host: the patched JSON binary measured 16.9 / 27.2 / 27.5 / 28.1 / 28.4 ms
 across five receipts and the unpatched one 23.6 / 42.4 ms. Report the pinned
 A/B (`taskset -c 19`, alternating order) next to the suite number.
+
+## Native array hot path: profiling the seed + C runtime (2026-12-01, lane I)
+
+The `simple_native` column of the cross-language suite is the Rust seed's
+codegen linked against a C runtime archive rebuilt from `src/runtime` (cwd
+relative) on every compile, so a `src/runtime` edit is measurable with
+`<seed> compile <bench.spl> -o <out> --native` and no deploy.
+
+- **Pin to one big core.** The host mixes Cortex-X925 (cpus 15-19, capacity
+  1017-1024) with A725 cores; unpinned p50 of one binary swung 30-60% between
+  runs. `taskset -c 19` with 21-31 alternating runs gave spreads under 2%.
+- **The runtime archive is built `-Os`** (`native_project/tools.rs`). Short
+  loops stay rolled and big static inlines stay out of line, so unroll by
+  hand and check the disassembly of the hot function.
+- **Sampler.** perf is blocked. An `LD_PRELOAD` shim with `setitimer(ITIMER_PROF)`
+  that records `pc` and `x30` (aarch64 link register) from the signal
+  context, aggregated over many runs, gives leaf and caller-pair profiles.
+  The timer ticks about every 1 ms, so run each binary 15-40 times.
+- **`--no-strip` exits 1** on this seed with "genuinely undefined rt_*
+  symbol(s) [rt_heap_set_external_ptr_checker]" (a weak reference), though it
+  writes a working binary. Use it only for symbols. Time stripped builds and
+  check the exit code.
+- **Sample PCs skid.** Samples land on the instruction after a load. A large
+  share at one site does not show that the work at that site is the cost.
+  Lane F's in-function last-member cache cut registry probes to zero and
+  saved only 4%. Removing the out-of-line call saved 24%. Decide with A/B
+  runs, not attribution.
+- **Typed-word element access** (`rt_typed_words_*_set/_at`) validates its
+  array on every element. A handle found by a single-threaded registry probe
+  is answered from `core_immortal_st_recent` (4 entries, cleared by every
+  erase before the table changes). An empty entry is 0, so any caller must
+  reject NULL and low addresses before testing it.
+  Selfcheck: `src/runtime/test/rt_typed_words_hot_path_selfcheck.c`.
