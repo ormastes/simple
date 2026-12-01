@@ -282,6 +282,8 @@ impl JsInterpreter:
             _: receiver
 
     me _script_binding(name: text, env: i64) -> Option<JsValue>:
+        if name == "arguments":
+            self._materialize_arguments(env)
         val holder = self.env_stack._resolve_env(env, name)
         if holder < 0:
             return None
@@ -294,6 +296,21 @@ impl JsInterpreter:
             if _js_is_host_object_name(name):
                 return None
         Some(value)
+
+    # Create the `arguments` object of the call that owns `env`, if that
+    # call has not had one yet, and bind it in the call's frame.
+    me _materialize_arguments(env: i64):
+        val holder = self.env_stack.pending_args_env(env)
+        if holder < 0:
+            return
+        val values = self.env_stack.frames[holder].pending_args
+        val args_obj_id = self.create_object()
+        var ai = 0
+        while ai < values.len():
+            self.set_object_property(args_obj_id, ai.to_text(), values[ai])
+            ai = ai + 1
+        self.set_object_property(args_obj_id, "length", JsValue.Number(v: values.len().to_f64()))
+        self.env_stack.bind_arguments(holder, JsValue.Object(id: args_obj_id))
 
     me _js_has_property(obj_id: i64, key: text) -> bool:
         var current_id = obj_id
@@ -517,6 +534,7 @@ impl JsInterpreter:
                             pv = arg_vals[pi]
                         self.env_stack.define_var(fn_env, params[pi], pv)
                         pi = pi + 1
+                    self.env_stack.set_pending_args(fn_env, arg_vals)
                     self.env_stack.define_var(fn_env, "this", this_val)
                     val super_fn = if class_proto >= 0: self._class_parent_fn(fn_id) else: -1
                     if super_fn >= 0:
@@ -1824,14 +1842,8 @@ impl JsInterpreter:
                         self.env_stack.define_var(fn_env, param_name, param_val)
                         pi = pi + 1
 
-                    # Bind 'arguments' object
-                    val args_obj_id = self.create_object()
-                    var ai = 0
-                    while ai < arg_vals.len():
-                        self.set_object_property(args_obj_id, "{ai}", arg_vals[ai])
-                        ai = ai + 1
-                    self.set_object_property(args_obj_id, "length", JsValue.Number(v: arg_vals.len().to_f64()))
-                    self.env_stack.define_var(fn_env, "arguments", JsValue.Object(id: args_obj_id))
+                    # The `arguments` object is created on first read.
+                    self.env_stack.set_pending_args(fn_env, arg_vals)
 
                     # Bind 'this' — for method calls, the receiver is tracked via callee
                     var this_val = JsValue.Undefined
