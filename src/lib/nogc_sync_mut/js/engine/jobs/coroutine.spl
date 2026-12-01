@@ -19,7 +19,7 @@
 
 use std.js.engine.js_error.{JsError, js_script_error, JsBrowserResult}
 use std.js.types.js_types.JsValue
-use std.js.types.ast_types.{JsStatement, JsExpression, SwitchCase}
+use std.js.types.ast_types.{JsStatement, JsExpression}
 use std.js.engine.interpreter_types.{CallFrame, js_to_string, to_boolean, is_truthy, strict_equals, _get_obj_id, _get_fn_id, f64_to_i64}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, _simple_fetch_state}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
@@ -64,16 +64,6 @@ val CO_OUT_YIELD: i64 = 2
 val CO_OUT_RETURN: i64 = 3
 val CO_OUT_THROW: i64 = 4
 
-# Frame tags (documentation only: each construct knows its own frame).
-val F_LIST: i64 = 1
-val F_LEAF: i64 = 2
-val F_BLOCK: i64 = 3
-val F_IF: i64 = 4
-val F_WHILE: i64 = 5
-val F_FOR: i64 = 7
-val F_FOROF: i64 = 8
-val F_TRY: i64 = 10
-val F_SWITCH: i64 = 11
 
 val CO_SENTINEL: text = "__simple_coroutine_signal"
 val CO_RESUME_PREFIX: text = "__simple_co_resume:"
@@ -244,8 +234,8 @@ impl JsInterpreter:
     me _co_push(f: JsCoFrame):
         self.co_suspend_frames.push(f)
 
-    me _co_push_at(tag: i64, index: i64, env: i64, aux: i64):
-        var f = JsCoFrame.at(tag, index, env)
+    me _co_push_at(index: i64, env: i64, aux: i64):
+        var f = JsCoFrame.at(index, env)
         f.aux = aux
         self.co_suspend_frames.push(f)
 
@@ -353,7 +343,7 @@ impl JsInterpreter:
                     i = i + 1
                 replay = kept
                 kinds = kept_kinds
-            var f = JsCoFrame.at(F_LEAF, 0, env)
+            var f = JsCoFrame.at(0, env)
             f.replay = replay
             f.replay_kinds = kinds
             f.memo_index = self.co_rec_index
@@ -385,7 +375,7 @@ impl JsInterpreter:
         while i < stmts.len():
             val sig = self._co_stmt(stmts[i], env)
             if sig == SIG_SUSPEND:
-                self._co_push(JsCoFrame.at(F_LIST, i, env))
+                self._co_push(JsCoFrame.at(i, env))
                 return SIG_SUSPEND
             if sig == SIG_ERROR:
                 return SIG_ERROR
@@ -429,24 +419,18 @@ impl JsInterpreter:
                     block_env = self.env_stack.create_env(env)
                 val sig = self._co_list(stmts, block_env)
                 if sig == SIG_SUSPEND:
-                    self._co_push(JsCoFrame.at(F_BLOCK, 0, block_env))
+                    self._co_push(JsCoFrame.at(0, block_env))
                 return sig
             JsStatement.If(cond, then_body, else_body):
                 return self._co_if(cond, then_body, else_body, env)
             JsStatement.While(cond, body):
-                return self._co_while(cond, body, env, false)
-            JsStatement.DoWhile(cond, body):
-                return self._co_while(cond, body, env, true)
+                return self._co_while(cond, body, env)
             JsStatement.For(init, cond, update, body):
                 return self._co_for(init, cond, update, body, env)
             JsStatement.ForOf(binding, iterable, body):
                 return self._co_for_of(binding, iterable, body, env)
             JsStatement.TryCatch(try_body, catch_param, catch_body, finally_body):
                 return self._co_try(try_body, catch_param, catch_body, finally_body, env)
-            JsStatement.Switch(discriminant, cases):
-                return self._co_switch(discriminant, cases, env)
-            JsStatement.LabeledStmt(label, body):
-                return self._co_stmt(body, env)
             _:
                 match self.exec_statement(stmt, env):
                     Ok(_): return SIG_OK
@@ -470,7 +454,7 @@ impl JsInterpreter:
         if phase == 0:
             val sig = self._co_leaf(cond, env)
             if sig == SIG_SUSPEND:
-                self._co_push(JsCoFrame.at(F_IF, 0, env))
+                self._co_push(JsCoFrame.at(0, env))
                 return sig
             if self._co_stop(sig):
                 return sig
@@ -480,7 +464,7 @@ impl JsInterpreter:
         val body = if phase == 1: then_body else: else_body
         val sig = self._co_list(body, branch_env)
         if sig == SIG_SUSPEND:
-            self._co_push(JsCoFrame.at(F_IF, phase, branch_env))
+            self._co_push(JsCoFrame.at(phase, branch_env))
         sig
 
     # A loop ran CO_MAX_ITERATIONS passes without suspending: throw a
@@ -501,11 +485,11 @@ impl JsInterpreter:
             self.control_continue = false
         0
 
-    # while (do_first = false) and do-while (do_first = true).
+    # while.
     # Phase 0 evaluates the condition, phase 1 runs the body.
-    me _co_while(cond: JsExpression, body: [JsStatement], env: i64, do_first: bool) -> i64:
+    me _co_while(cond: JsExpression, body: [JsStatement], env: i64) -> i64:
         val needs_loop_env = _co_has_lexical(body)
-        var phase = if do_first: 1 else: 0
+        var phase = 0
         var loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
         var iteration = 0
         if self._co_resuming():
@@ -517,7 +501,7 @@ impl JsInterpreter:
             if phase == 0:
                 val sig = self._co_leaf(cond, env)
                 if sig == SIG_SUSPEND:
-                    self._co_push_at(F_WHILE, 0, loop_env, iteration)
+                    self._co_push_at(0, loop_env, iteration)
                     return sig
                 if self._co_stop(sig):
                     return sig
@@ -527,7 +511,7 @@ impl JsInterpreter:
                 loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
             val sig = self._co_list(body, loop_env)
             if sig == SIG_SUSPEND:
-                self._co_push_at(F_WHILE, 1, loop_env, iteration)
+                self._co_push_at(1, loop_env, iteration)
                 return sig
             if sig == SIG_ERROR:
                 return sig
@@ -565,7 +549,7 @@ impl JsInterpreter:
                     JsStatement.Block(stmts): self._co_list(stmts, for_env)
                     _: self._co_stmt(init_stmt, for_env)
                 if sig == SIG_SUSPEND:
-                    self._co_push(JsCoFrame.at(F_FOR, 0, for_env))
+                    self._co_push(JsCoFrame.at(0, for_env))
                     return sig
                 if self._co_stop(sig):
                     return sig
@@ -575,7 +559,7 @@ impl JsInterpreter:
                 if val Some(c) = cond:
                     val sig = self._co_leaf(c, for_env)
                     if sig == SIG_SUSPEND:
-                        self._co_push_at(F_FOR, 1, for_env, iteration)
+                        self._co_push_at(1, for_env, iteration)
                         return sig
                     if self._co_stop(sig):
                         return sig
@@ -586,7 +570,7 @@ impl JsInterpreter:
             if phase == 2:
                 val sig = self._co_list(body, iter_env)
                 if sig == SIG_SUSPEND:
-                    var f = JsCoFrame.at(F_FOR, 2, for_env)
+                    var f = JsCoFrame.at(2, for_env)
                     f.env2 = iter_env
                     f.aux = iteration
                     self._co_push(f)
@@ -600,7 +584,7 @@ impl JsInterpreter:
                 if val Some(u) = update:
                     val sig = self._co_leaf(u, for_env)
                     if sig == SIG_SUSPEND:
-                        self._co_push_at(F_FOR, 3, for_env, iteration)
+                        self._co_push_at(3, for_env, iteration)
                         return sig
                     if self._co_stop(sig):
                         return sig
@@ -635,7 +619,7 @@ impl JsInterpreter:
         if phase == 0:
             val sig = self._co_leaf(source, env)
             if sig == SIG_SUSPEND:
-                self._co_push(JsCoFrame.at(F_FOROF, 0, env))
+                self._co_push(JsCoFrame.at(0, env))
                 return sig
             if self._co_stop(sig):
                 return sig
@@ -707,7 +691,7 @@ impl JsInterpreter:
         return self._co_loop_cap("for...of")
 
     me _co_for_of_frame(phase: i64, holder_env: i64, body_env: i64, index: i64, array_id: i64) -> JsCoFrame:
-        var f = JsCoFrame.at(F_FOROF, phase, holder_env)
+        var f = JsCoFrame.at(phase, holder_env)
         f.env2 = body_env
         f.aux = index
         f.value = if array_id >= 0: JsValue.Array(id: array_id) else: JsValue.Undefined
@@ -718,7 +702,7 @@ impl JsInterpreter:
         val has_catch = catch_param != "" or catch_body.len() > 0
         var phase = 0
         var phase_env = -1
-        var resumed = JsCoFrame.at(F_TRY, 0, -1)
+        var resumed = JsCoFrame.at(0, -1)
         if self._co_resuming():
             resumed = self._co_take_frame()
             phase = resumed.index
@@ -727,7 +711,7 @@ impl JsInterpreter:
             val try_env = if phase_env >= 0: phase_env else: self.env_stack.create_env(env)
             val sig = self._co_list(try_body, try_env)
             if sig == SIG_SUSPEND:
-                self._co_push(JsCoFrame.at(F_TRY, 0, try_env))
+                self._co_push(JsCoFrame.at(0, try_env))
                 return sig
             if sig == SIG_ERROR:
                 return sig
@@ -745,7 +729,7 @@ impl JsInterpreter:
                         self.env_stack.define_var(catch_env, catch_param, caught)
                 val sig = self._co_list(catch_body, catch_env)
                 if sig == SIG_SUSPEND:
-                    self._co_push(JsCoFrame.at(F_TRY, 1, catch_env))
+                    self._co_push(JsCoFrame.at(1, catch_env))
                     return sig
                 if sig == SIG_ERROR:
                     return sig
@@ -781,7 +765,7 @@ impl JsInterpreter:
             finally_env = self.env_stack.create_env(env)
         val sig = self._co_list(finally_body, finally_env)
         if sig == SIG_SUSPEND:
-            var f = JsCoFrame.at(F_TRY, 2, finally_env)
+            var f = JsCoFrame.at(2, finally_env)
             f.aux = p_flags
             f.value = p_value
             f.value2 = p_return_value
@@ -798,70 +782,6 @@ impl JsInterpreter:
             self.control_continue = (p_flags & 8) != 0
         SIG_OK
 
-    # Phase 0: discriminant, 1: test of case aux, 2: bodies from case aux.
-    me _co_switch(discriminant: JsExpression, cases: [SwitchCase], env: i64) -> i64:
-        var phase = 0
-        var ci = 0
-        var disc = JsValue.Undefined
-        var case_env = env
-        if self._co_resuming():
-            val f = self._co_take_frame()
-            phase = f.index
-            ci = f.aux
-            disc = f.value
-            case_env = f.env
-        if phase == 0:
-            val sig = self._co_leaf(discriminant, env)
-            if sig == SIG_SUSPEND:
-                self._co_push(JsCoFrame.at(F_SWITCH, 0, env))
-                return sig
-            if self._co_stop(sig):
-                return sig
-            disc = self.co_leaf_value
-            phase = 1
-        if phase == 1:
-            var matched = -1
-            var default_ci = -1
-            while ci < cases.len() and matched < 0:
-                if val Some(test) = cases[ci].test:
-                    val sig = self._co_leaf(test, env)
-                    if sig == SIG_SUSPEND:
-                        var f = JsCoFrame.at(F_SWITCH, 1, env)
-                        f.aux = ci
-                        f.value = disc
-                        self._co_push(f)
-                        return sig
-                    if self._co_stop(sig):
-                        return sig
-                    if strict_equals(disc, self.co_leaf_value):
-                        matched = ci
-                elif default_ci < 0:
-                    default_ci = ci
-                ci = ci + 1
-            if matched < 0:
-                matched = default_ci
-            if matched < 0:
-                return SIG_OK
-            ci = matched
-            case_env = self.env_stack.create_env(env)
-        while ci < cases.len():
-            val sig = self._co_list(cases[ci].consequent, case_env)
-            if sig == SIG_SUSPEND:
-                var f = JsCoFrame.at(F_SWITCH, 2, case_env)
-                f.aux = ci
-                f.value = disc
-                self._co_push(f)
-                return sig
-            if sig == SIG_ERROR:
-                return sig
-            if self.control_break:
-                self.control_break = false
-                return SIG_OK
-            if self.control_return or self.control_thrown or self.control_continue:
-                return SIG_OK
-            ci = ci + 1
-        SIG_OK
-
     # ---- iterators ---------------------------------------------------------
 
     # GetIterator(value, sync|async). Arrays get an index iterator object.
@@ -869,6 +789,14 @@ impl JsInterpreter:
         match value:
             JsValue.Array(id):
                 return Ok(self._co_array_iterator(id))
+            JsValue.String(s):
+                # String.prototype[Symbol.iterator]: one character per step.
+                var chars: [JsValue] = []
+                var i = 0
+                while i < s.len():
+                    chars.push(JsValue.String(v: s[i]))
+                    i = i + 1
+                return Ok(self._co_array_iterator(self.object_store.create_array_from(chars)))
             _: pass_dn
         val obj_id = _get_obj_id(value)
         if obj_id >= 0:
@@ -975,6 +903,12 @@ impl JsInterpreter:
     # Spread `[...it]` of a non-array object with a Symbol.iterator method:
     # Some(values), or None when `value` is not such an iterable.
     me spread_iterable_values(value: JsValue) -> JsBrowserResult<[JsValue]?>:
+        self.iterable_values_up_to(value, -1)
+
+    # The first `limit` values (all when limit < 0) of such an iterable. An
+    # iterator stopped before it is done is closed (`return()`), as array
+    # destructuring does.
+    me iterable_values_up_to(value: JsValue, limit: i64) -> JsBrowserResult<[JsValue]?>:
         match value:
             JsValue.Object(_): pass_dn
             _: return Ok(None)
@@ -985,6 +919,9 @@ impl JsInterpreter:
         var out: [JsValue] = []
         var iteration = 0
         while iteration < CO_MAX_ITERATIONS and not self.control_thrown:
+            if limit >= 0 and out.len() >= limit:
+                self._co_iterator_close(iter)
+                return Ok(Some(out))
             val step = self._co_call_method(iter, "next", [JsValue.Undefined])?
             val step_id = _get_obj_id(step)
             if self.control_thrown or step_id < 0 or to_boolean(self.get_object_property(step_id, "done")):
@@ -1072,7 +1009,9 @@ impl JsInterpreter:
             state = JS_CO_STATE_SUSPENDED
         elif sig == SIG_ERROR:
             out = CO_OUT_THROW
-            value = self._js_error_value("Error", self.co_error.message)
+            # No try/catch inside the coroutine saw this host Err (_co_try
+            # passes SIG_ERROR through); the step limit stays a RangeError.
+            value = if self.execution_limit_hit: self._js_error_value("RangeError", "Script execution step limit reached") else: self._js_error_value("Error", self.co_error.message)
         elif self.control_thrown:
             out = CO_OUT_THROW
             value = self.thrown_value
@@ -1096,6 +1035,11 @@ impl JsInterpreter:
         var done_co = self.coroutines[co_id]
         done_co.frames = new_frames
         done_co.state = state
+        if state == JS_CO_STATE_DONE:
+            # Finished: keep no references alive for a generator object
+            # that outlives its run.
+            done_co.body = []
+            done_co.this_val = JsValue.Undefined
         self.coroutines[co_id] = done_co
         self.co_active = saved_active
         self.co_frames = saved_frames
@@ -1119,13 +1063,20 @@ impl JsInterpreter:
     # return what the call evaluates to (a promise or a generator object).
     me _co_start(kind: i64, fn_id: i64, env: i64, this_val: JsValue) -> JsValue:
         val js_fn = self.functions[fn_id]
-        val co_id = self.coroutines.len()
         var co = JsCoroutine.create(kind, js_fn.name, js_fn.body, env, this_val)
-        co.resume_fn = self._register_native("{CO_RESUME_PREFIX}{co_id}", NATIVE_CO_RESUME)
-        co.throw_fn = self._register_native("{CO_RESUME_PREFIX}{co_id}", NATIVE_CO_THROW)
+        var co_id = self.coroutines.len()
+        if self.co_free_ids.len() > 0:
+            co_id = self.co_free_ids[self.co_free_ids.len() - 1]
+            self.co_free_ids.pop()
+            co.resume_fn = self.coroutines[co_id].resume_fn
+            co.throw_fn = self.coroutines[co_id].throw_fn
+        else:
+            co.resume_fn = self._register_native("{CO_RESUME_PREFIX}{co_id}", NATIVE_CO_RESUME)
+            co.throw_fn = self._register_native("{CO_RESUME_PREFIX}{co_id}", NATIVE_CO_THROW)
+            self.coroutines.push(co)
         if kind == JS_CO_ASYNC:
             co.promise_id = self._create_pending_promise_object()
-        self.coroutines.push(co)
+        self.coroutines[co_id] = co
         if kind == JS_CO_ASYNC:
             self._co_async_step(co_id, CO_RESUME_NORMAL, JsValue.Undefined)
             return JsValue.Object(id: co.promise_id)
@@ -1139,10 +1090,13 @@ impl JsInterpreter:
         val promise_id = self.coroutines[co_id].promise_id
         if out == CO_OUT_AWAIT:
             self._co_await(co_id, value)
-        elif out == CO_OUT_THROW:
+            return
+        if out == CO_OUT_THROW:
             self._settle_promise(promise_id, value, true)
         else:
             self._resolve_promise_value(promise_id, value)
+        # Finished: nothing can resume it, so the slot is free again.
+        self._co_release(co_id)
 
     # Await(v): PromiseResolve(v), then PerformPromiseThen with the
     # coroutine's resume/throw functions (no derived promise).
@@ -1175,6 +1129,9 @@ impl JsInterpreter:
     me _co_generator_object(co_id: i64, is_async: bool) -> JsValue:
         val gen_id = self.create_object()
         self.set_object_property(gen_id, "__simple_co_id", JsValue.Number(v: co_id.to_f64()))
+        var co = self.coroutines[co_id]
+        co.gen_obj_id = gen_id
+        self.coroutines[co_id] = co
         self._define_method_on(gen_id, "next", NATIVE_GEN_NEXT)
         self._define_method_on(gen_id, "return", NATIVE_GEN_RETURN)
         self._define_method_on(gen_id, "throw", NATIVE_GEN_THROW)
