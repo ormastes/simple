@@ -6,7 +6,9 @@ use std.io_runtime.{dir_create_all, dir_remove_all, file_exists, file_write}
 use app.cli.native_build_main.{native_build_path_parent_v1,
     native_build_peak_producer_key_v1, native_build_peak_record_path_v1,
     native_build_peak_record_read_v1, native_build_peak_record_write_v1,
-    native_build_recorded_worker_peaks_for_root_v1}
+    native_build_recorded_worker_peaks_for_root_v1,
+    native_build_recorded_worker_peaks_for_labels_v1,
+    native_build_proc_status_peak_kib_v1}
 use app.cli.shard_mem_clamp.{shard_pool_tree_worker_budget_kib_v1,
     shard_pool_estimate_budget_cap_kib_v1, shard_pool_tree_admit_v1,
     shard_pool_spawn_admit_v1, shard_pool_wave0_admitted_count_v1,
@@ -152,3 +154,22 @@ describe "wave-0 pool admission and enclosing tree cap enforcement":
         expect(shard_worker_estimate_kib_v1(9000000, [4000000], 9000000)).to_equal(9000000)
         # Recorded peak above override (25.6 GB + 25% = 32.01 GB) -> must not be hidden.
         expect(shard_worker_estimate_kib_v1(9000000, [25609632], 9000000)).to_equal(32012040)
+
+    it "isolates role-scoped peak records from heavy mir-shard peaks and parses /proc status HWM":
+        val tmp_root = "build/tests/shard_peak_role_isolation_tmp"
+        val _pre = dir_remove_all(tmp_root)
+        val scope = "role-isolation-scope"
+        expect(native_build_peak_record_write_v1(
+            native_build_peak_record_path_v1(tmp_root, "mir-shard", scope), 24000000)).to_equal(true)
+        expect(native_build_peak_record_write_v1(
+            native_build_peak_record_path_v1(tmp_root, "file-worker", scope), 3400000)).to_equal(true)
+        val fw_only = native_build_recorded_worker_peaks_for_labels_v1(tmp_root, scope, ["file-worker"])
+        expect(fw_only).to_equal([3400000])
+        val hir_and_fw = native_build_recorded_worker_peaks_for_labels_v1(tmp_root, scope, ["hir-shard", "file-worker"])
+        expect(hir_and_fw).to_equal([3400000])
+        val _post = dir_remove_all(tmp_root)
+        val status_hwm = "Name:\tsimple\nVmHWM:\t 3456789 kB\nVmRSS:\t 2345678 kB\n"
+        expect(native_build_proc_status_peak_kib_v1(status_hwm)).to_equal(3456789)
+        val status_rss = "Name:\tsimple\nVmRSS:\t 2345678 kB\n"
+        expect(native_build_proc_status_peak_kib_v1(status_rss)).to_equal(2345678)
+        expect(native_build_proc_status_peak_kib_v1("")).to_equal(0)
