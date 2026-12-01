@@ -1863,19 +1863,19 @@ describe "BrowserSession script bridge":
             "},window);"
         ).is_ok()).to_be(true)
 
-        step("Dispatch once and keep the nested attempt fail closed")
+        step("Dispatch once; the nested attempt throws InvalidStateError")
         val first = session.dispatch_dom_event_route(
             _browser_route(session, "run"), "probe", true, true
         ).unwrap()
         expect(first.actions.len()).to_equal(1)  # oracle: the once callback executed exactly once
         match session.eval_script("calls+':'+redispatch"):
             Ok(value):
-                expect(_display_js(value)).to_equal("1:false")
+                # Chrome: re-dispatching an event mid-dispatch throws, so the
+                # assignment never happens.
+                expect(_display_js(value)).to_equal("1:true")
             Err(e):
                 fail("Expected the reentrant once-listener result: {e}")
-        expect(session.warnings.join("|")).to_contain(
-            "synchronous script dispatchEvent is unsupported"
-        )
+        expect(session.warnings.join("|")).to_contain("InvalidStateError")
 
         step("Dispatch again without invoking the retired callback")
         val second = session.dispatch_dom_event_route(
@@ -1935,10 +1935,10 @@ describe "BrowserSession script bridge":
             Err(e):
                 fail("Expected the duplicate once listener to stay retired: {e}")
 
-    it "fails closed for synchronous JavaScript-originated dispatchEvent":
+    it "runs listeners synchronously for JavaScript-originated dispatchEvent":
         # @req REQ-WEB-BROWSER-062
-        # @capture(protocol_json): fails closed for synchronous JavaScript-originated dispatchEvent evidence retained for review
-        step("fails closed for synchronous JavaScript-originated dispatchEvent")
+        # @capture(protocol_json): runs listeners synchronously for JavaScript-originated dispatchEvent evidence retained for review
+        step("runs listeners synchronously for JavaScript-originated dispatchEvent")
         var session = BrowserSession.new()
         expect(session.open_html(
             "https://example.test/script-dispatch",
@@ -1952,11 +1952,11 @@ describe "BrowserSession script bridge":
         )
         match result:
             Ok(value):
-                expect(_display_js(value)).to_equal("false")
+                expect(_display_js(value)).to_equal("true")
             Err(e):
-                fail("Expected dispatchEvent to fail closed: {e}")
-        expect(session.current_title).to_equal("unchanged")
-        expect(session.warnings.join("|")).to_contain(
+                fail("Expected dispatchEvent to run the listener: {e}")
+        expect(session.current_title).to_equal("unexpected")
+        expect(session.warnings.join("|")).not_to_contain(
             "synchronous script dispatchEvent is unsupported"
         )
 

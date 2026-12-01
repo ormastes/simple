@@ -42,6 +42,26 @@ val JS_TIMER_TASK_LIMIT: i64 = 4096
 val JS_ANIMATION_FRAME_INTERVAL_MS: i64 = 16
 val JS_ASYNC_REQUEST_LIMIT: i64 = 1024
 val JS_HOST_EVENT_OP_LIMIT: i64 = 4096
+# Ancestors a script-dispatched event walks before document and window.
+val JS_HOST_EVENT_PATH_LIMIT: i64 = 4096
+
+class JsHostListenerSnapshot:
+    callbacks: [JsValue]
+    captures: [bool]
+    onces: [bool]
+
+fn _js_host_same_callable(left: JsValue, right: JsValue) -> bool:
+    match left:
+        JsValue.Function(left_id):
+            match right:
+                JsValue.Function(right_id): left_id == right_id
+                _: false
+        _: false
+
+fn _js_host_object_id(value: JsValue) -> i64:
+    match value:
+        JsValue.Object(id): id
+        _: -1
 
 fn _native_js_err_msg(err: JsError) -> text:
     err.message
@@ -172,8 +192,7 @@ impl JsInterpreter:
                 "remove", this_val, arg_vals
             )
         if native_id == NATIVE_DOM_EVENT_TARGET_DISPATCH:
-            self.host_event_sync_dispatch_blocked = true
-            return JsValue.Boolean(v: false)
+            return self._native_dom_event_dispatch(this_val, arg_vals)
         if native_id == NATIVE_DOM_EVENT_PREVENT_DEFAULT:
             return self._native_dom_event_control(
                 this_val, "prevent-default"
@@ -793,13 +812,279 @@ impl JsInterpreter:
                     )
                 _:
                     pass_dn
+        self.queue_host_listener_op(
+            operation, target_id, event_type, callback, capture, once
+        )
+        JsValue.Undefined
+
+    # Queue a listener registration change for the host table. Internal
+    # removals (a `once` listener retiring) bypass the queue bound so a
+    # retired listener can never run twice.
+    me queue_host_listener_op(
+        operation: text, target_id: i64, event_type: text,
+        callback: JsValue, capture: bool, once: bool
+    ):
         self.pending_host_event_ops.push(operation)
         self.pending_host_event_target_ids.push(target_id)
         self.pending_host_event_types.push(event_type)
         self.pending_host_event_callbacks.push(callback)
         self.pending_host_event_captures.push(capture)
         self.pending_host_event_once_flags.push(once)
-        JsValue.Undefined
+
+    # Listeners of node_id for event_type, in host-table order: the host
+    # table view with the pending registrations replayed over it.
+    fn _host_listener_snapshot(
+        node_id: i64, event_type: text
+    ) -> JsHostListenerSnapshot:
+        var callbacks: [JsValue] = []
+        var captures: [bool] = []
+        var onces: [bool] = []
+        var i = 0
+        while i < self.host_listener_view_target_ids.len():
+            if (
+                self.host_listener_view_target_ids[i] == node_id and
+                self.host_listener_view_types[i] == event_type
+            ):
+                callbacks.push(self.host_listener_view_callbacks[i])
+                captures.push(self.host_listener_view_captures[i])
+                onces.push(self.host_listener_view_onces[i])
+            i = i + 1
+        var op_index = 0
+        while op_index < self.pending_host_event_ops.len():
+            if (
+                self.pending_host_event_target_ids[op_index] == node_id and
+                self.pending_host_event_types[op_index] == event_type
+            ):
+                val callback = self.pending_host_event_callbacks[op_index]
+                val capture = self.pending_host_event_captures[op_index]
+                var found = -1
+                var j = 0
+                while j < callbacks.len():
+                    if (
+                        captures[j] == capture and
+                        _js_host_same_callable(callbacks[j], callback)
+                    ):
+                        found = j
+                    j = j + 1
+                if self.pending_host_event_ops[op_index] == "add":
+                    if found < 0:
+                        callbacks.push(callback)
+                        captures.push(capture)
+                        onces.push(self.pending_host_event_once_flags[op_index])
+                elif found >= 0:
+                    var next_callbacks: [JsValue] = []
+                    var next_captures: [bool] = []
+                    var next_onces: [bool] = []
+                    var k = 0
+                    while k < callbacks.len():
+                        if k != found:
+                            next_callbacks.push(callbacks[k])
+                            next_captures.push(captures[k])
+                            next_onces.push(onces[k])
+                        k = k + 1
+                    callbacks = next_callbacks
+                    captures = next_captures
+                    onces = next_onces
+            op_index = op_index + 1
+        JsHostListenerSnapshot(
+            callbacks: callbacks, captures: captures, onces: onces
+        )
+
+    # True when a pending removal queued at or after `mark` names this
+    # listener: it was removed while the event was being dispatched.
+    fn _host_listener_removed_since(
+        mark: i64, node_id: i64, event_type: text, callback: JsValue,
+        capture: bool
+    ) -> bool:
+        var op_index = mark
+        while op_index < self.pending_host_event_ops.len():
+            if (
+                self.pending_host_event_ops[op_index] == "remove" and
+                self.pending_host_event_target_ids[op_index] == node_id and
+                self.pending_host_event_types[op_index] == event_type and
+                self.pending_host_event_captures[op_index] == capture and
+                _js_host_same_callable(
+                    self.pending_host_event_callbacks[op_index], callback
+                )
+            ):
+                return true
+            op_index = op_index + 1
+        false
+
+    # Invoke node_id's listeners for one phase. Returns false once
+    # stopImmediatePropagation (or an aborting watchdog) ends the dispatch.
+    me _host_invoke_listeners(
+        node_id: i64, event_id: i64, event_type: text, phase: i64,
+        capture_pass: bool
+    ) -> bool:
+        if to_boolean(self.get_object_property(event_id, "propagationStopped")):
+            return true
+        val snapshot = self._host_listener_snapshot(node_id, event_type)
+        val mark = self.pending_host_event_ops.len()
+        self.set_object_property(
+            event_id, "currentTarget", JsValue.Object(id: node_id)
+        )
+        self.set_object_property(
+            event_id, "eventPhase", JsValue.Number(v: phase.to_f64())
+        )
+        var i = 0
+        while i < snapshot.callbacks.len():
+            val callback = snapshot.callbacks[i]
+            val capture = snapshot.captures[i]
+            if capture == capture_pass and not self._host_listener_removed_since(
+                mark, node_id, event_type, callback, capture
+            ):
+                if snapshot.onces[i]:
+                    self.queue_host_listener_op(
+                        "remove", node_id, event_type, callback, capture,
+                        false
+                    )
+                if val JsValue.Function(fn_id) = callback:
+                    # A nested dispatch may have moved these; each listener
+                    # sees its own phase, like Chrome.
+                    self.set_object_property(
+                        event_id, "currentTarget", JsValue.Object(id: node_id)
+                    )
+                    self.set_object_property(
+                        event_id, "eventPhase",
+                        JsValue.Number(v: phase.to_f64())
+                    )
+                    val saved_stack_len = self.call_stack.len()
+                    val saved_nesting = self.js_nesting
+                    val saved_return = self.control_return
+                    val saved_break = self.control_break
+                    val saved_continue = self.control_continue
+                    val invoked = self._invoke_function_with_this(
+                        fn_id, [JsValue.Object(id: event_id)],
+                        self.global_env, JsValue.Object(id: node_id)
+                    )
+                    while self.call_stack.len() > saved_stack_len:
+                        self.call_stack.pop()
+                    self.js_nesting = saved_nesting
+                    self.control_return = saved_return
+                    self.control_break = saved_break
+                    self.control_continue = saved_continue
+                    if self.execution_limit_hit:
+                        return false
+                    if self.control_thrown or invoked.is_err():
+                        # Chrome reports a listener exception and keeps
+                        # dispatching; it never reaches dispatchEvent's caller.
+                        self.logger.warn(
+                            "Uncaught exception in event listener: " +
+                            js_to_string(self.thrown_value)
+                        )
+                        self.control_thrown = false
+                        self.thrown_value = JsValue.Undefined
+                if to_boolean(self.get_object_property(
+                    event_id, "immediatePropagationStopped"
+                )):
+                    return false
+            i = i + 1
+        true
+
+    # EventTarget.dispatchEvent from script: capture -> target -> bubble over
+    # the parentNode chain (then document and window for a connected node),
+    # walking the single host listener table. Returns !defaultPrevented.
+    me _native_dom_event_dispatch(
+        this_val: JsValue, arg_vals: [JsValue]
+    ) -> JsValue:
+        val target_id = match this_val:
+            JsValue.Object(id): id
+            JsValue.Array(id): id
+            _: -1
+        var event_id: i64 = -1
+        if arg_vals.len() > 0:
+            if val JsValue.Object(id) = arg_vals[0]:
+                event_id = id
+        if target_id < 0 or event_id < 0:
+            # Chrome throws TypeError for a non-Event argument; this engine
+            # stays lenient (no dispatch, false), as it was before script
+            # dispatch existed, so non-browser hosts keep their contract
+            # (script_dom_bridge_spec dispatches a bare type string).
+            return JsValue.Boolean(v: false)
+        for active_id in self.host_event_dispatching_ids:
+            if active_id == event_id:
+                self.thrown_value = JsValue.String(
+                    v: "InvalidStateError: Failed to execute 'dispatchEvent' " +
+                    "on 'EventTarget': The event is already being dispatched."
+                )
+                self.control_thrown = true
+                return JsValue.Undefined
+        val event_type = js_to_string(
+            self.get_object_property(event_id, "type")
+        ).trim().lower()
+        var window_id: i64 = -1
+        var document_id: i64 = -1
+        if val Some(window_value) = self.lookup_global_value("window"):
+            window_id = _js_host_object_id(window_value)
+        if val Some(document_value) = self.lookup_global_value("document"):
+            document_id = _js_host_object_id(document_value)
+        var path: [i64] = [target_id]
+        if target_id != window_id:
+            var current = target_id
+            var depth = 0
+            while depth < JS_HOST_EVENT_PATH_LIMIT and current != document_id:
+                match self.get_object_property(current, "parentNode"):
+                    JsValue.Object(parent_id):
+                        if parent_id == current:
+                            break
+                        path.push(parent_id)
+                        current = parent_id
+                    _:
+                        break
+                depth = depth + 1
+            if current != document_id and document_id >= 0:
+                if val JsValue.Object(root_id) = self.get_object_property(
+                    document_id, "documentElement"
+                ):
+                    if current == root_id:
+                        path.push(document_id)
+                        current = document_id
+            if current == document_id and window_id >= 0:
+                path.push(window_id)
+        self.set_object_property(event_id, "target", JsValue.Object(id: target_id))
+        self.set_object_property(event_id, "isTrusted", JsValue.Boolean(v: false))
+        self.host_event_dispatching_ids.push(event_id)
+        val bubbles = to_boolean(self.get_object_property(event_id, "bubbles"))
+        var running = true
+        var index = path.len() - 1
+        while running and index > 0:
+            running = self._host_invoke_listeners(
+                path[index], event_id, event_type, 1, true
+            )
+            index = index - 1
+        if running:
+            running = self._host_invoke_listeners(
+                target_id, event_id, event_type, 2, true
+            )
+        if running:
+            running = self._host_invoke_listeners(
+                target_id, event_id, event_type, 2, false
+            )
+        if bubbles:
+            index = 1
+            while running and index < path.len():
+                running = self._host_invoke_listeners(
+                    path[index], event_id, event_type, 3, false
+                )
+                index = index + 1
+        val dispatching_len = self.host_event_dispatching_ids.len()
+        if (
+            dispatching_len > 0 and
+            self.host_event_dispatching_ids[dispatching_len - 1] == event_id
+        ):
+            self.host_event_dispatching_ids.pop()
+        self.set_object_property(event_id, "eventPhase", JsValue.Number(v: 0.0))
+        self.set_object_property(event_id, "currentTarget", JsValue.Null)
+        self.set_object_property(
+            event_id, "propagationStopped", JsValue.Boolean(v: false)
+        )
+        self.set_object_property(
+            event_id, "immediatePropagationStopped", JsValue.Boolean(v: false)
+        )
+        JsValue.Boolean(v: not to_boolean(
+            self.get_object_property(event_id, "defaultPrevented")
+        ))
 
     me _native_dom_event_control(
         this_val: JsValue, operation: text
