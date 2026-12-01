@@ -1,5 +1,5 @@
 # Narrow adapters for canonical runtime externs used by source run capture.
-use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_option_v1}
+use compiler.backend.backend_types.{BackendError, Value, backend_value_array_v1, backend_value_float_v1, backend_value_option_v1, backend_value_struct_v1}
 use std.nogc_sync_mut.sffi.collection_capture.{
     collection_capture_note_size, collection_capture_note_lookup,
     collection_capture_note_materialization, collection_capture_note_hash_probe,
@@ -22,6 +22,7 @@ use std.nogc_sync_mut.io.process_governor.{
 }
 use std.nogc_sync_mut.sffi.math.{random_i64_raw}
 use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
 use std.common.hash.xxh3.{xxh3_128_hex}
 use std.common.encoding.external_text.{bytes_to_text_checked}
 use std.common.text_bytes.{text_to_utf8_bytes}
@@ -426,12 +427,141 @@ fn interpreter_payload_root_open_abi(args: [Value]) -> Result<Value, BackendErro
         rt_file_open_under_root_read_v1(values[0], values[1], values[2], values[3])
     Ok(Value.Int(handle))
 
+extern fn rt_file_exists(path: text) -> bool
+extern fn rt_file_read_text(path: text) -> text?
+extern fn rt_file_write_text(path: text, content: text) -> bool
+extern fn rt_env_get(name: text) -> text?
+
+fn interpreter_fs_env_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Bind direct `extern fn rt_file_*` / `rt_env_get` declarations for the HIR interpreter."""
+    if name == "rt_file_exists":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_exists takes one argument", None)))
+        match args[0]:
+            case Value.String(path): return Some(Ok(Value.Bool(rt_file_exists(path))))
+            case _: return Some(Err(BackendError.type_error("rt_file_exists requires string path", None)))
+    if name == "rt_file_read_text":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_file_read_text takes one argument", None)))
+        match args[0]:
+            case Value.String(path):
+                val read_opt = rt_file_read_text(path)
+                if read_opt.is_none():
+                    return Some(Ok(backend_value_option_v1(None)))
+                return Some(Ok(backend_value_option_v1(Some(Value.String(read_opt.unwrap())))))
+            case _: return Some(Err(BackendError.type_error("rt_file_read_text requires string path", None)))
+    if name == "rt_file_write_text":
+        if args.len() != 2:
+            return Some(Err(BackendError.runtime_error("rt_file_write_text takes two arguments", None)))
+        match args[0]:
+            case Value.String(path):
+                match args[1]:
+                    case Value.String(content): return Some(Ok(Value.Bool(rt_file_write_text(path, content))))
+                    case _: return Some(Err(BackendError.type_error("rt_file_write_text requires string content", None)))
+            case _: return Some(Err(BackendError.type_error("rt_file_write_text requires string path", None)))
+    if name == "rt_env_get":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_env_get takes one argument", None)))
+        match args[0]:
+            case Value.String(key):
+                val env_opt = rt_env_get(key)
+                if env_opt.is_none():
+                    return Some(Ok(backend_value_option_v1(None)))
+                return Some(Ok(backend_value_option_v1(Some(Value.String(env_opt.unwrap())))))
+            case _: return Some(Err(BackendError.type_error("rt_env_get requires string key", None)))
+    None
+
+fn interpreter_cuda_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Mirror runtime_dynload.c unavailable CUDA sentinels when no CUDA provider is loaded."""
+    if not name.starts_with("rt_cuda_"):
+        return None
+    if name == "rt_cuda_available" or name == "rt_cuda_device_count":
+        return Some(Ok(Value.Int(0)))
+    if name == "rt_cuda_init":
+        return Some(Ok(Value.Int(3)))
+    if name == "rt_cuda_event_elapsed_ms":
+        return Some(Ok(Value.Float(-3.0)))
+    if name == "rt_cuda_get_error_string" or name == "rt_cuda_device_name":
+        return Some(Ok(Value.String("")))
+    Some(Ok(Value.Int(-3)))
+
+fn _simd_float_field(fields: Dict<text, Value>, key: text) -> f64?:
+    if not fields.has(key):
+        return None
+    match fields[key]:
+        case Value.Float(v): Some(v)
+        case Value.Int(v): Some(v as f64)
+        case _: None
+
+fn _simd_vec_op(op: text, args: [Value]) -> Result<Value, BackendError>?:
+    val need = if op == "fma": 3 else: 2
+    if args.len() != need:
+        return Some(Err(BackendError.runtime_error("simd {op} expects {need} vector arguments", None)))
+    match args[0]:
+        case Value.Struct(stype, fa):
+            match args[1]:
+                case Value.Struct(_, fb):
+                    var fc: Dict<text, Value> = {}
+                    if need == 3:
+                        match args[2]:
+                            case Value.Struct(_, cfields): fc = cfields
+                            case _: return Some(Err(BackendError.type_error("simd fma requires struct vector arguments", None)))
+                    var out: Dict<text, Value> = {}
+                    for k in fa.keys():
+                        val va = _simd_float_field(fa, k)
+                        val vb = _simd_float_field(fb, k)
+                        if va.is_none() or vb.is_none():
+                            return Some(Err(BackendError.type_error("simd {op}: non-float lane '{k}'", None)))
+                        val a = va.unwrap()
+                        val b = vb.unwrap()
+                        var res: f64 = 0.0
+                        if op == "add": res = a + b
+                        elif op == "sub": res = a - b
+                        elif op == "mul": res = a * b
+                        elif op == "div": res = a / b
+                        else:
+                            val vc = _simd_float_field(fc, k)
+                            if vc.is_none():
+                                return Some(Err(BackendError.type_error("simd fma: non-float lane '{k}'", None)))
+                            res = a * b + vc.unwrap()
+                        out[k] = backend_value_float_v1(res)
+                    Some(Ok(backend_value_struct_v1(stype, out)))
+                case _: Some(Err(BackendError.type_error("simd {op} requires struct vector arguments", None)))
+        case _: Some(Err(BackendError.type_error("simd {op} requires struct vector arguments", None)))
+
+fn interpreter_simd_vec_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    """Evaluate f32x4 / f32x8 / f64x4 lane-wise SIMD externs in the HIR interpreter."""
+    if not name.starts_with("rt_simd_"):
+        return None
+    val rest = name.substring(8)
+    if rest.ends_with("_f32x4") or rest.ends_with("_f32x8") or rest.ends_with("_f64x4"):
+        val op = rest.substring(0, rest.byte_len() - 6)
+        if op == "add" or op == "sub" or op == "mul" or op == "div" or op == "fma":
+            return _simd_vec_op(op, args)
+    None
+
 fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], program_args: [text]) -> Result<Value, BackendError>?:
     if not external: return None
+    if val fs_env_res = interpreter_fs_env_abi(name, args):
+        return Some(fs_env_res)
+    if val simd_vec_res = interpreter_simd_vec_abi(name, args):
+        return Some(simd_vec_res)
+    if val cuda_res = interpreter_cuda_abi(name, args):
+        return Some(cuda_res)
     if name == "rt_random_i64":
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_random_i64 takes no arguments", None)))
         return Some(Ok(Value.Int(random_i64_raw())))
+    if name == "rt_simd_detect_profile":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_simd_detect_profile takes no arguments", None)))
+        val profile_code = if has_avx2(): 2 elif has_sse(): 1 elif has_neon(): 4 elif has_rvv(): 7 else: 0
+        return Some(Ok(Value.Int(profile_code)))
+    if name == "rt_simd_profile_name":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_simd_profile_name takes no arguments", None)))
+        val pname = if has_avx2(): "x86_64_avx2" elif has_sse(): "x86_64_sse2" elif has_neon(): "aarch64_neon" elif has_rvv(): "riscv64_rvv" else: "scalar"
+        return Some(Ok(Value.String(pname)))
     # rt_xxh3_128_text has no interpreter binding; without this it returned nil
     # (unregistered_extern_silent_nil class). Back it with the pure-Simple oracle.
     if name == "rt_xxh3_128_text":
