@@ -279,7 +279,7 @@ with no `--record`, under a 16 GB scope. Peak from `/usr/bin/time`.
 | `SIMPLE_MCDC_MODE` | Peak RSS | Wall | End |
 |---|---|---|---|
 | unset | 6.40 GB | 1:43 | `for loop over a non-iterable value` |
-| `on` | 6.43 GB | ~3 min | same |
+| `on` | 6.43 GB | 1:38 | same |
 
 - **MC/DC is not the cause.** On and off are within 0.5%. The manifest fix
   (#13323) already removed that share. Not exporting `SIMPLE_MCDC_MODE` to
@@ -289,10 +289,16 @@ with no `--record`, under a 16 GB scope. Peak from `/usr/bin/time`.
   `tiny_spec` closure is 101 modules at 2.7 GB, so this is the same
   per-closure interpreter footprint as "the 2.7 GB `run` baseline" below, at
   about three times the module count.
-- The big imports are the ones the lane was split out to hold:
-  `std.test_runner.doc_generator`, `test_db_compat`,
-  `std.database.test_extended`/`feature`, and the `common.traceability`
-  codecs.
+- **What the closure holds** (measured from the 287 parsed paths in the run
+  log): `nogc_sync_mut/test_runner` 33, `nogc_sync_mut/io` 29,
+  `compiler/10.frontend/core` 21, `nogc_async_mut/test_runner` 19,
+  `nogc_sync_mut/sffi` 16, `common/traceability` 15, `database` 24 (sync
+  plus async), `common/crypto` 12, and others. 94 of the 287 are test-runner,
+  database, doc-generator or traceability modules, which is what the lane was
+  split out to hold.
+- **21 compiler-frontend modules are also in the closure.** Which import
+  pulls them in was not traced. If they are not needed, cutting that edge is
+  the cheapest trim candidate.
 - **No safe, small memory fix exists in the lane.** Trimming it means moving
   report generation or the DB writer out of process, which is a design change.
   The real lever is the per-module interpreter footprint, shared with every

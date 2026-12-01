@@ -73,7 +73,7 @@ The seed used here is the Stage 2 `native-build` of `hello_world.spl` (`preseed.
 | pipeline_runner (example 3) | `invalid operands for <` | `rt_time_now_unix_micros` had no arm. `time_ops.time_now_unix_micros` compared nil with 0 (first call: `current_time_ms()` for the nonce). Not caused by `secure_temp_dir`. | arm backed by `time_sample_unix_micros_or_failure` | "binds rt_time_now_unix_micros": `invalid operands for >` → `int:1` |
 | oci_runtime_v1 | `no such field: mounts` | `try_construct_struct` bound only the fields the call named. A defaulted field the call omits (`LinuxOciRequestV1.mounts = []`) was never set. | Evaluate each omitted default in the declaring module. A default's eval error now propagates (signature `Result<Value, BackendError>?`). | same-module: "fills struct and class fields the constructor call omits" `no such field: mounts` → `int:39`; imported: `interpreter_backend_cross_module_spec` → `int:7` |
 | oci_restart_recover_live | `indexing requires an array` | `rt_process_run_timeout` had no arm, so `io_runtime._io_runtime_process_run_timeout_raw` returned nil and its caller read `r[0]` | arm backed by `process_ops._process_run_timeout_raw`, returning the same `(stdout, stderr, exit)` tuple | "binds rt_process_run_timeout": `indexing requires an array` → `string:out\|err\|3` |
-| caret_controller_cli_acceptance | `field access on non-struct value` | `skip_governance.spl` imports the enum without braces (`use …policy_schema.AssuranceStrictness`). `AssuranceStrictness.Critical` then lowers to `Field(NamedVar, "Critical")`, not `EnumLit`, and the interpreter has no record to read. The same code with `use m.{E}` works. Present on both release and the frozen tree. | On that former error path only, build the unit variant from the enum declaration the module carries. Such a variant lowers as `Tuple([])` as well as `Unit`. | `interpreter_backend_cross_module_spec` "reads unit variants of an imported enum…": `field access on non-struct value` → `int:1010` |
+| caret_controller_cli_acceptance | `field access on non-struct value` | **P4 site:** the tail `AssuranceStrictness.Moderate` of `AssuranceStrictness.from_name` in `policy_schema.spl`, inside the enum's own module. The trace shows the eight `raw ==` tests of `from_name`, then `Field` over `NamedVar AssuranceStrictness` → `NamedVar fallback`. **That site does not reproduce from source:** a same-module tail unit variant passes on the seed for both release and the frozen tree `be698e8279c`, because source lowering emits `EnumLit` there. P4's natively compiled HIR lowering emitted `Field` instead, so this is a P4 build defect, not a source one. **A second bug one expression later does reproduce from source**, on release and frozen alike. `skip_governance.spl` imports the enum without braces (`use …policy_schema.AssuranceStrictness`), so `AssuranceStrictness.Critical` there lowers to `Field(NamedVar, "Critical")`. | Wherever the interpreter used to error, a `Field` whose base is a `NamedVar` naming an enum in the current module now evaluates to that unit variant. Such a variant lowers as `Tuple([])` as well as `Unit`. That covers the source bug. It is expected to cover the P4 site too, because the arm keys on the same `Field`-over-type shape, but this is **unverified until a P4 rebuild**. It assumes `ctx.module` carries the enum declaration when `from_name` runs. | `interpreter_backend_cross_module_spec` "reads unit variants of an imported enum…": `field access on non-struct value` → `int:1010` |
 
 Seed runs, release base → this branch:
 - `native_interpreter_gaps_spec`: 34/34 → 40/40, with six new examples, each red before its fix.
@@ -86,6 +86,9 @@ Regression check on the seed: these interpreter specs pass unchanged.
 - `extern_atomic_mutex`
 - `hotpath_perf`
 - `option_methods_tls`
+- `value_constructor_retirement`
+- `jit_runtime_extern_interpreter_parity`
+- `strict_mem`
 
 `interpreter_process_governor_abi_spec` (4/5) and `interpreter_binary_file_abi_spec`
 (0/1) fail identically on the base, so neither failure comes from this change.
@@ -104,6 +107,12 @@ The no-brace import case is fixed in the interpreter only. HIR lowering
 imported type's symbol is not the declaring owner. Compiled code is not known
 to be affected. Changing the lowering is a compile-wide change and was not
 made here.
+
+Separately, P4's natively compiled lowering emitted `Field` for a
+same-module `Enum.Unit` (`policy_schema.spl`'s `from_name` tail), where
+source lowering on the seed emits `EnumLit`. That is a P3a/P4 codegen
+divergence in `declared_enum_unit_value_expr` or its callers. It is not
+localised here.
 
 ## Unbound extern census (remaining risk)
 
