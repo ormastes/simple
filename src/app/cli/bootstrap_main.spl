@@ -53,7 +53,7 @@ use app.cli.native_build_main.{run_native_build_worker, run_native_build_entry_v
     native_build_coordinator_prepublish_closure_v1,
     native_build_capsule_admit_preclosed_v1,
     native_build_memory_admission_refusal_v1, native_build_child_bind_parent_v1,
-    native_build_cache_scope_retention_at_start_v1}
+    native_build_cache_scope_retention_at_start_v1, native_build_closure_selected_count_v1}
 use app.io._CliCompile.native_build_snapshot_roots.{native_build_authority_source_roots_v1}
 use app.cli.native_build_hir_warmup_outcome.{native_build_stage3_capsule_shard_entry_selected_v1,
     native_build_stage3_capsule_mir_route_v1}
@@ -403,6 +403,21 @@ fn run_bootstrap_surface_inspection_v1(args: [text]) -> i64:
     native_entry_closure_handoff_clear_v1()
     code
 
+# Only an automatic request with a published one-file closure can skip the pool.
+pub fn bootstrap_native_build_auto_pool_needed_v1(file_workers: text?, closure_files: i64) -> bool:
+    file_workers != nil or closure_files != 1
+
+fn bootstrap_native_build_pool_required_v1(args: [text], file_workers: text?) -> bool:
+    if bootstrap_native_build_auto_pool_needed_v1(file_workers, native_build_closure_selected_count_v1()):
+        return true
+    if bootstrap_native_build_artifact_owner_v1(args, env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") == 0:
+        return true
+    (env_get("SIMPLE_PARSE_SHARDING") ?? "") == "1" or
+        (env_get("SIMPLE_HIR_SHARDING") ?? "") == "1" or
+        (env_get("SIMPLE_MIR_SHARDING") ?? "") == "1" or
+        (env_get("SIMPLE_FILE_FIBERS") ?? "") == "1" or
+        native_file_worker_single_unit_low_memory_admitted_from_env_v1(1, "")
+
 fn run_bootstrap_native_build_coordinator(args: [text], lease: NativeCacheLease) -> i64:
     # The pool re-executes this binary with the same argv plus the role flag;
     # without STAGE3/STAGE4 those children land here, not in the capsule branch.
@@ -421,12 +436,12 @@ fn run_bootstrap_native_build_coordinator(args: [text], lease: NativeCacheLease)
     # pool when selected; the in-process build then links the per-module
     # objects from the sealed ledger (SIMPLE_MIR_SHARD_LINK). A FAILED or
     # OBJECT-PENDING module blocks the link (prepass returns false).
+    val file_workers = env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1)
     if not bootstrap_build_role_child_requested(args) and
             bootstrap_pool_worker_count_usable(args) and
             native_bootstrap_stage3_per_file_selected_v1(
-            env_get_nullable(NATIVE_FILE_WORKERS_ENV_V1) ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
+            file_workers ?? NATIVE_PER_FILE_PIPELINE_DEFAULT_V1,
             env_get(NATIVE_BOOTSTRAP_WHOLE_PROGRAM_ENV_V1) ?? ""):
-        print "[coordinator-route] per-file worker pool + per-module link"
         if not bootstrap_coordinator_publish_authority_v1(worker_args):
             return 1
         # Publish the parse closure once, after authority and BEFORE the
@@ -434,8 +449,12 @@ fn run_bootstrap_native_build_coordinator(args: [text], lease: NativeCacheLease)
         # reuses this publication instead of walking again.
         if not native_build_coordinator_prepublish_closure_v1(worker_args):
             return 1
-        if not bootstrap_capsule_shard_prepass_routed(args, true, true):
-            return 1
+        if bootstrap_native_build_pool_required_v1(args, file_workers):
+            print "[coordinator-route] per-file worker pool + per-module link"
+            if not bootstrap_capsule_shard_prepass_routed(args, true, true):
+                return 1
+        else:
+            print "[coordinator-route] single-file closure, skipping per-file pool"
     run_bootstrap_stage3_process_route(args)
 
 fn native_build_runtime_bundle_is_removed(bundle: text) -> i64:
