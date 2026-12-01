@@ -4,7 +4,7 @@
 - **Severity:** P1 for the `async_host` facade. `HostTaskHandle.try_join`,
   `try_join_result` and `join()` cannot observe a task the runtime ran, so
   `runtime.block_on(handle.join())` never returns for a scheduled task.
-- **Status:** open. Pinned as an in-development scenario in
+- **Status:** fixed 2026-12-01 (async unify hostfix PR): the handle now carries an `outcome: HostFuture<T>` result cell that the scheduled thunk (`_host_run_publish` / `_host_run_result_publish`) completes or fails; `join()` returns that cell. Pinned green in `async_host_shared_scenarios_spec.spl` (both tiers). Originally pinned as an in-development scenario in
   `test/01_unit/lib/{nogc_async_mut,gc_async_mut}/async_host_shared_in_development_spec.spl`.
 - **Observed:** 2026-12-01, `origin/release/1.0.0` `fd79578052b`, Rust seed
   `f43f68c218e` (interpreter), step 1 of

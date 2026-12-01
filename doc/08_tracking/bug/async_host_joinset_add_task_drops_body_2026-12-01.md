@@ -3,7 +3,7 @@
 - **Id:** async_host_joinset_add_task_drops_body_2026-12-01
 - **Severity:** P2. `HostJoinSet` has no importer in `src/`; it is part of the
   `async_host` facade exported by `async_host/__init__.spl`.
-- **Status:** open. Pinned as an in-development scenario in
+- **Status:** fixed 2026-12-01 (async unify hostfix PR): the set owns a single-threaded `HostRuntime`, `add_task` schedules `f` through `run_task`, and `try_join_next` runs one scheduler step when nothing has finished. Pinned green in `async_host_shared_scenarios_spec.spl` (both tiers). Originally pinned as an in-development scenario in
   `test/01_unit/lib/{nogc_async_mut,gc_async_mut}/async_host_shared_in_development_spec.spl`.
 - **Observed:** 2026-12-01, `origin/release/1.0.0` `fd79578052b`, Rust seed
   `f43f68c218e` (interpreter), step 1 of

@@ -6,7 +6,7 @@
 use std.async_core.{AsyncError, CancellationToken, Poll, Priority, TaskState}
 use std.async_host.scheduler.{HostScheduler}
 use std.async_host.handle.{HostTaskHandle}
-use std.async_host.joinset.{HostJoinSet}
+use std.nogc_async_mut.async_host.future.{HostFuture}
 use std.async_host.waker.{Waker, Context}
 use std.thread_sffi.{thread_cpu_count, thread_yield, thread_sleep}
 
@@ -15,13 +15,20 @@ enum RuntimeMode:
     SingleThreaded    # All tasks on main thread
     MultiThreaded     # Tasks distributed across OS threads
 
-# Invoke a generic task body once and encode Ready as the scheduler's i64 poll
-# code. This MUST stay a free function: calling the ANY-returning generic `f`
-# inside a lambda body makes the closure unencodable on the JIT closure ABI
-# and demotes the enclosing method to the interpreter, where stored closures
-# no longer dispatch (the async_host task-handle breakage, 2026-07-29 bug).
-fn _host_run_ready<T>(f: fn() -> T) -> i64:
-    f()
+# Invoke a generic task body once, publish its value into the handle's result
+# cell, and encode Ready as the scheduler's i64 poll code. These MUST stay free
+# functions: calling the ANY-returning generic `f` inside a lambda body makes
+# the closure unencodable on the JIT closure ABI and demotes the enclosing
+# method to the interpreter, where stored closures no longer dispatch (the
+# async_host task-handle breakage, 2026-07-29 bug).
+fn _host_run_publish<T>(f: fn() -> T, cell: HostFuture<T>) -> i64:
+    cell.complete(f())
+    1
+
+fn _host_run_result_publish<T>(f: fn() -> Result<T, text>, cell: HostFuture<T>) -> i64:
+    match f():
+        case Ok(value): cell.complete(value)
+        case Err(message): cell.fail(AsyncError.JoinError(message))
     1
 
 class HostRuntime:
@@ -115,12 +122,16 @@ class HostRuntime:
             case RuntimeMode.MultiThreaded: true
             case RuntimeMode.SingleThreaded: false
 
-    me _schedule_handle<T>(priority: Priority, thunk: fn() -> i64) -> HostTaskHandle<T>:
-        """Bind a handle to the scheduler's admitted lifetime, never a copy owner."""
+    me _schedule_handle<T>(priority: Priority, thunk: fn() -> i64, cell: HostFuture<T>) -> HostTaskHandle<T>:
+        """Bind a handle to the scheduler's admitted lifetime, never a copy owner.
+
+        `cell` is the result cell `thunk` publishes into; the handle keeps the
+        same reference, so `join()` / `try_join*` observe the task's value.
+        """
         match self.scheduler.try_schedule(priority, thunk):
             case Err(message):
                 HostTaskHandle(task_id: 9223372036854775807,
-                    state: TaskState.Cancelled, result: None,
+                    state: TaskState.Cancelled, outcome: cell,
                     error: Some(AsyncError.CapacityExceeded),
                     cancel_token: CancellationToken(token_id: -1, parent_id: -1),
                     wakers: [], context: None)
@@ -128,34 +139,36 @@ class HostRuntime:
                 match self.scheduler.task_context(id):
                     case Ok(context):
                         HostTaskHandle(task_id: id, state: TaskState.Pending,
-                            result: None, error: None, cancel_token: context.lifetime,
+                            outcome: cell, error: None, cancel_token: context.lifetime,
                             wakers: [], context: Some(context))
                     case Err(message):
                         self.scheduler.cancel_task(id)
                         self.scheduler.reap_task(id)
                         HostTaskHandle(task_id: id, state: TaskState.Cancelled,
-                            result: None, error: Some(AsyncError.JoinError(message)),
+                            outcome: cell, error: Some(AsyncError.JoinError(message)),
                             cancel_token: CancellationToken(token_id: -1, parent_id: -1),
                             wakers: [], context: None)
 
     me run_task<T>(f: fn() -> T) -> HostTaskHandle<T>:
         """Run task and return handle."""
-        self._schedule_handle<T>(Priority.Normal, \: _host_run_ready(f))
+        val cell: HostFuture<T> = HostFuture.pending()
+        self._schedule_handle<T>(Priority.Normal, \: _host_run_publish(f, cell), cell)
 
     me run_task_with_priority<T>(f: fn() -> T, priority: Priority) -> HostTaskHandle<T>:
         """Run with specific priority."""
-        self._schedule_handle<T>(priority, \: _host_run_ready(f))
+        val cell: HostFuture<T> = HostFuture.pending()
+        self._schedule_handle<T>(priority, \: _host_run_publish(f, cell), cell)
 
     me run_result_task<T>(f: fn() -> Result<T, text>) -> HostTaskHandle<T>:
         """Run a Result-returning task and surface errors on the handle (W2-5 H3).
 
-        When the task body returns Err(msg), the HostTaskHandle.error field is
-        populated with AsyncError.JoinError(msg) and the scheduler records a
-        death reason keyed by current_unified_task_key().
-        Plain-value task bodies: use run_task() — zero overhead on that path.
+        Ok(v) completes the handle's result cell; Err(msg) fails it with
+        AsyncError.JoinError(msg), so `try_join_result` reports it directly.
+        `drain_result_errors` additionally records the scheduler death reason.
+        Plain-value task bodies: use run_task().
         """
-        # Result publication remains the existing separate caller obligation.
-        self._schedule_handle<T>(Priority.Normal, \: _host_run_ready(f))
+        val cell: HostFuture<T> = HostFuture.pending()
+        self._schedule_handle<T>(Priority.Normal, \: _host_run_result_publish(f, cell), cell)
 
     me drain_result_errors<T>(handle: HostTaskHandle<T>, error_store: Option<text>) -> HostTaskHandle<T>:
         """Populate handle.error from error_store after task completion (W2-5 H3).
@@ -176,7 +189,7 @@ class HostRuntime:
         val cx = Context.from_waker(Waker.new(0, 0))
         var idle_spins: i64 = 0
         while true:
-            while not future.is_ready():
+            while not future.is_terminal():
                 if self.scheduler.run_one():
                     idle_spins = 0
                 else:
