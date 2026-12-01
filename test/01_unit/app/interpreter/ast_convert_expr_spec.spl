@@ -91,6 +91,42 @@ fn call_tree_expr() -> Result<Expr, String>:
     val root = arena.alloc_with_children(Node.create("call_expression", "f(1)", unit_span(4)), [callee, args])
     convert_root(Tree(root_id: root, arena: arena, source: "f(1)", version: 0))
 
+# Builds `kind` with one leaf child per (kind, text) pair, in order.
+fn leaves_tree_expr(kind: text, kids: [(text, text)]) -> Result<Expr, String>:
+    var arena = NodeArena.new()
+    var ids: [i64] = []
+    for kid in kids:
+        val (k, t) = kid
+        ids.push(arena.alloc(Node.create(k, t, unit_span(t.len()))))
+    val root = arena.alloc_with_children(Node.create(kind, "x", unit_span(1)), ids)
+    convert_root(Tree(root_id: root, arena: arena, source: "x", version: 0))
+
+# Builds `kind` whose children are: leaves, then one `group_kind` child holding `group_kids` leaves.
+fn grouped_tree_expr(kind: text, kids: [(text, text)], group_kind: text, group_kids: [(text, text)]) -> Result<Expr, String>:
+    var arena = NodeArena.new()
+    var ids: [i64] = []
+    for kid in kids:
+        val (k, t) = kid
+        ids.push(arena.alloc(Node.create(k, t, unit_span(t.len()))))
+    var gids: [i64] = []
+    for gk in group_kids:
+        val (k2, t2) = gk
+        gids.push(arena.alloc(Node.create(k2, t2, unit_span(t2.len()))))
+    ids.push(arena.alloc_with_children(Node.create(group_kind, "g", unit_span(1)), gids))
+    val root = arena.alloc_with_children(Node.create(kind, "x", unit_span(1)), ids)
+    convert_root(Tree(root_id: root, arena: arena, source: "x", version: 0))
+
+# Builds a dict literal with one `entry_kind` child holding `entry_kids` leaves.
+fn dict_tree_expr(entry_kind: text, entry_kids: [(text, text)]) -> Result<Expr, String>:
+    var arena = NodeArena.new()
+    var eids: [i64] = []
+    for ek in entry_kids:
+        val (k, t) = ek
+        eids.push(arena.alloc(Node.create(k, t, unit_span(t.len()))))
+    val entry = arena.alloc_with_children(Node.create(entry_kind, "e", unit_span(1)), eids)
+    val root = arena.alloc_with_children(Node.create("dict_literal", "x", unit_span(1)), [entry])
+    convert_root(Tree(root_id: root, arena: arena, source: "x", version: 0))
+
 
 # ============================================================================
 # Test Group 1: convert_expression Entry Point
@@ -382,14 +418,16 @@ describe "Call Expression Conversion":
     it "extracts call arguments via convert_arguments":
         # @req REQ-SSPEC-APP
         step("extracts call arguments via convert_arguments")
-        # Tests argument list extraction
-        pass
+        match grouped_tree_expr("call_expression", [("identifier", "f")], "arguments", [("integer", "1"), ("integer", "2")]):
+            case Ok(e): expect_shape("{e}", "Call(", ["args: [Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::Int(2))]", "callee: Expr::Identifier(f)"])
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts method calls via convert_method_call":
         # @req REQ-SSPEC-APP
         step("converts method calls via convert_method_call")
-        # Tests method call node conversion
-        pass
+        match grouped_tree_expr("method_call", [("integer", "1"), ("identifier", "m")], "arguments", [("integer", "2")]):
+            case Ok(e): expect_shape("{e}", "MethodCall(", ["args: [Expr::Literal(Literal::Int(2))]", "object: Expr::Literal(Literal::Int(1))", "method: m"])
+            case Err(msg): fail("conversion failed: {msg}")
 
 
 # ============================================================================
@@ -404,14 +442,23 @@ describe "Access Expression Conversion":
     it "converts index expressions via convert_index_expression":
         # @req REQ-SSPEC-APP
         step("converts index expressions via convert_index_expression")
-        # Tests array/dict indexing
-        pass
+        match leaves_tree_expr("index_expression", [("identifier", "a"), ("integer", "0")]):
+            case Ok(e): expect_shape("{e}", "Index(", ["collection: Expr::Identifier(a)", "index: Expr::Literal(Literal::Int(0))"])
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts field access via convert_field_expression":
         # @req REQ-SSPEC-APP
         step("converts field access via convert_field_expression")
-        # Tests struct field access
-        pass
+        match leaves_tree_expr("field_expression", [("integer", "1"), ("identifier", "f")]):
+            case Ok(e): expect_shape("{e}", "Field(", ["object: Expr::Literal(Literal::Int(1))", "field: f"])
+            case Err(msg): fail("conversion failed: {msg}")
+
+    it "keeps an identifier object in field access":
+        # @req REQ-SSPEC-APP
+        step("keeps an identifier object in field access")
+        match leaves_tree_expr("field_expression", [("identifier", "a"), ("identifier", "b")]):
+            case Ok(e): expect_shape("{e}", "Field(", ["object: Expr::Identifier(a)", "field: b"])
+            case Err(msg): fail("conversion failed: {msg}")
 
 
 # ============================================================================
@@ -426,26 +473,30 @@ describe "Collection Literal Conversion":
     it "converts array literals via convert_array_literal":
         # @req REQ-SSPEC-APP
         step("converts array literals via convert_array_literal")
-        # Tests array literal conversion
-        pass
+        match leaves_tree_expr("array_literal", [("integer", "1"), ("integer", "2")]):
+            case Ok(e): expect("{e}").to_equal("Expr::Array([Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::Int(2))])")
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts dict literals via convert_dict_literal":
         # @req REQ-SSPEC-APP
         step("converts dict literals via convert_dict_literal")
-        # Tests dict literal conversion
-        pass
+        match dict_tree_expr("dict_entry", [("string", "\"k\""), ("integer", "1")]):
+            case Ok(e): expect("{e}").to_equal("Expr::Dict([(Expr::Literal(Literal::String(k)), Expr::Literal(Literal::Int(1)))])")
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts dict entries via convert_dict_entry":
         # @req REQ-SSPEC-APP
         step("converts dict entries via convert_dict_entry")
-        # Tests key-value pair conversion
-        pass
+        match dict_tree_expr("key_value_pair", [("identifier", "a"), ("integer", "2")]):
+            case Ok(e): expect("{e}").to_equal("Expr::Dict([(Expr::Identifier(a), Expr::Literal(Literal::Int(2)))])")
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts tuple literals via convert_tuple_literal":
         # @req REQ-SSPEC-APP
         step("converts tuple literals via convert_tuple_literal")
-        # Tests tuple literal conversion
-        pass
+        match leaves_tree_expr("tuple_literal", [("integer", "1"), ("string", "\"a\"")]):
+            case Ok(e): expect("{e}").to_equal("Expr::Tuple([Expr::Literal(Literal::Int(1)), Expr::Literal(Literal::String(a))])")
+            case Err(msg): fail("conversion failed: {msg}")
 
 
 # ============================================================================
@@ -460,14 +511,16 @@ describe "Lambda Expression Conversion":
     it "converts lambda expressions via convert_lambda":
         # @req REQ-SSPEC-APP
         step("converts lambda expressions via convert_lambda")
-        # Tests lambda expression conversion
-        pass
+        match leaves_tree_expr("lambda_expression", [("identifier", "x"), ("integer", "1")]):
+            case Ok(e): expect_shape("{e}", "Lambda(", ["params: [x]", "body: Expr::Literal(Literal::Int(1))"])
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "extracts lambda parameters via convert_lambda_params":
         # @req REQ-SSPEC-APP
         step("extracts lambda parameters via convert_lambda_params")
-        # Tests parameter list extraction
-        pass
+        match grouped_tree_expr("lambda", [("integer", "1")], "lambda_parameters", [("identifier", "a"), ("identifier", "b")]):
+            case Ok(e): expect_shape("{e}", "Lambda(", ["params: [a, b]", "body: Expr::Literal(Literal::Int(1))"])
+            case Err(msg): fail("conversion failed: {msg}")
 
 
 # ============================================================================
@@ -482,26 +535,33 @@ describe "Control Flow Expression Conversion":
     it "converts if expressions via convert_if_expression":
         # @req REQ-SSPEC-APP
         step("converts if expressions via convert_if_expression")
-        # Tests if-then-else conversion
-        pass
+        match leaves_tree_expr("if_expression", [("true", "true"), ("integer", "1"), ("integer", "2")]):
+            case Ok(e): expect_shape("{e}", "If(", ["cond: Expr::Literal(Literal::Bool(true))", "then_expr: Expr::Literal(Literal::Int(1))", "else_expr: Expr::Literal(Literal::Int(2))"])
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts match expressions via convert_match_expression":
         # @req REQ-SSPEC-APP
         step("converts match expressions via convert_match_expression")
-        # Tests pattern matching conversion
-        pass
+        match leaves_tree_expr("match_expression", [("identifier", "x")]):
+            case Ok(e): expect_shape("{e}", "Match(", ["value: Expr::Identifier(x)", "cases: []"])
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts match arms via convert_match_arm":
         # @req REQ-SSPEC-APP
         step("converts match arms via convert_match_arm")
-        # Tests case clause conversion
-        pass
+        match grouped_tree_expr("match_expression", [("identifier", "x")], "case_clause", [("integer", "1"), ("integer", "2")]):
+            case Ok(e): expect_shape("{e}", "Match(", ["value: Expr::Identifier(x)", "Expr::Literal(Literal::Int(2))"])
+            case Err(msg): fail("conversion failed: {msg}")
 
     it "converts range expressions via convert_range_expression":
         # @req REQ-SSPEC-APP
         step("converts range expressions via convert_range_expression")
-        # Tests range literal conversion
-        pass
+        match leaves_tree_expr("range_expression", [("integer", "1"), ("..", ".."), ("integer", "3")]):
+            case Ok(e): expect_shape("{e}", "Range(", ["start: Expr::Literal(Literal::Int(1))", "end: Expr::Literal(Literal::Int(3))", "inclusive: false"])
+            case Err(msg): fail("conversion failed: {msg}")
+        match leaves_tree_expr("range_expression", [("integer", "1"), ("..=", "..="), ("integer", "3")]):
+            case Ok(e): expect_shape("{e}", "Range(", ["start: Expr::Literal(Literal::Int(1))", "end: Expr::Literal(Literal::Int(3))", "inclusive: true"])
+            case Err(msg): fail("conversion failed: {msg}")
 
 
 # ============================================================================
@@ -600,11 +660,13 @@ describe "Conversion Error Handling":
     it "returns error for await missing expression":
         # @req REQ-SSPEC-APP
         step("returns error for await missing expression")
-        # Tests invalid await
-        pass
+        match leaves_tree_expr("await_expression", []):
+            case Ok(e): fail("expected error, got {e}")
+            case Err(msg): expect(msg).to_equal("Await missing expression")
 
     it "returns error for try missing expression":
         # @req REQ-SSPEC-APP
         step("returns error for try missing expression")
-        # Tests invalid try
-        pass
+        match leaves_tree_expr("try_expression", []):
+            case Ok(e): fail("expected error, got {e}")
+            case Err(msg): expect(msg).to_equal("Try missing expression")
