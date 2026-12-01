@@ -1,6 +1,6 @@
 //! Vulkan image and sampler management
 
-use super::buffer::StagingBuffer;
+use super::buffer::{record_staging_host_read_barrier, StagingBuffer};
 use super::device::{TransferOwner, VulkanDevice};
 use super::error::{VulkanError, VulkanResult};
 use ash::vk;
@@ -448,6 +448,12 @@ impl VulkanImage {
                     &[restore],
                 );
             }
+        }
+
+        // The copy wrote host-mapped staging: make it visible to the host read
+        // below (a fence alone does not; see `download_host_barrier_masks`).
+        unsafe {
+            record_staging_host_read_barrier(&self.device, cmd, &staging);
         }
 
         self.device.submit_transfer_command(cmd)?;

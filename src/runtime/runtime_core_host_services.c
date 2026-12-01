@@ -1520,7 +1520,11 @@ static int spl_topo_read_int(const char* path, int fallback) {
 }
 static void spl_topo_init(void) {
     int32_t n = 0;
+#if defined(__FreeBSD__)
+    long conf = (long)rt_cpu_count();
+#else
     long conf = sysconf(_SC_NPROCESSORS_CONF);
+#endif
     char path[160];
     for (long cpu = 0; cpu < conf && n < RT_TOPO_MAX; cpu++) {
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/online", cpu);

@@ -704,6 +704,17 @@ fn format_value_with_spec_interp(v: &Value, spec: &str) -> String {
             let prec = precision.unwrap_or(6);
             format!("{:.prec$}%", f * 100.0, prec = prec)
         }
+        // A float with a precision and no type code is fixed point (`.2` ==
+        // `.2f`); truncating its display text printed `3.` for 3.14159. Same
+        // rule as the runtimes' `rt_value_format_string`.
+        '\0' if precision.is_some() && matches!(v, Value::Float(_) | Value::Float32(_)) => {
+            let f = match v {
+                Value::Float32(f) => *f as f64,
+                Value::Float(f) => *f,
+                _ => 0.0,
+            };
+            format!("{:.prec$}", f, prec = precision.unwrap_or(6))
+        }
         _ => {
             // Default: string representation, with precision as max length
             let s = v.to_display_string();
