@@ -1775,6 +1775,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_io_file_open_append", io_file::rt_io_file_open_append);
     insert_simple!("rt_io_file_read", io_file::rt_io_file_read);
     insert_simple!("rt_io_file_read_all", io_file::rt_io_file_read_all);
+    insert_simple!("rt_io_file_read_all_binary", io_file::rt_io_file_read_all);
     insert_simple!("rt_io_file_read_line", io_file::rt_io_file_read_line);
     insert_simple!("rt_io_file_write", io_file::rt_io_file_write);
     insert_simple!("rt_io_file_write_all", io_file::rt_io_file_write_all);

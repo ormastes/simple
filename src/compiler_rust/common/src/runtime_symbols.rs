@@ -481,6 +481,7 @@ pub const RUNTIME_SYMBOL_NAMES: &[&str] = &[
     // descriptor members below are the ones this change adds.
     "rt_io_file_read",
     "rt_io_file_read_all",
+    "rt_io_file_read_all_binary",
     "rt_io_file_close",
     "rt_io_file_seek",
     "rt_io_file_flush",

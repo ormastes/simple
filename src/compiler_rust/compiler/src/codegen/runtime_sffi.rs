@@ -2477,6 +2477,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // doc/08_tracking/bug/seed_file_write_bytes_noop_and_timeout_directive_2026-10-24.md).
     RuntimeFuncSpec::new("rt_io_file_read", &[I64, I64], &[I64]),        // fd, size -> RuntimeValue (array)
     RuntimeFuncSpec::new("rt_io_file_read_all", &[I64], &[I64]),         // fd -> RuntimeValue (array)
+    RuntimeFuncSpec::new("rt_io_file_read_all_binary", &[I64], &[I64]),         // fd -> RuntimeValue (array)
     RuntimeFuncSpec::new("rt_io_file_close", &[I64], &[I8]),             // fd -> bool
     RuntimeFuncSpec::new("rt_io_file_seek", &[I64, I64, I64], &[I64]),   // fd, offset, whence -> pos
     RuntimeFuncSpec::new("rt_io_file_flush", &[I64], &[I8]),             // fd -> bool
