@@ -16,6 +16,7 @@ use std.nogc_async_mut.async_host.unordered.{HostFuturesUnordered}
 use std.nogc_async_mut.async_host.joinset.{HostJoinSet}
 use std.nogc_async_mut.async_host.{HostFuture as PackageFuture, HostRuntime as PackageRuntime}
 use std.nogc_async_mut.async.cancellation.{CancellationToken, cancellation_registry_capacity, cancellation_registry_live_count}
+use std.nogc_async_mut.thread_sffi.{thread_current_id}
 
 var scenario_visits: i64 = 0
 
@@ -48,6 +49,9 @@ fn poll_timeout(future: HostFuture<Result<i64, AsyncError>>) -> text:
         case Poll.Ready(Err(AsyncError.Timeout)): "timeout"
         case Poll.Ready(Err(_)): "other-error"
         case Poll.Pending: "pending"
+
+fn worker_thread_id() -> i64:
+    thread_current_id()
 
 describe "async_host shared scenarios":
     it "polls a ready future as Ready and a pending one as Pending":
@@ -251,6 +255,23 @@ describe "async_host shared scenarios":
             set.try_join_next()
             guard = guard + 1
         expect(set.is_empty()).to_be(true)
+
+    it "runs a multi-threaded runtime's tasks on worker threads within its budget":
+        var runtime = HostRuntime.multi_threaded(2)
+        val owner = thread_current_id()
+        val first = runtime.run_task(worker_thread_id)
+        val second = runtime.run_task(scenario_task)
+        val third = runtime.run_task(worker_thread_id)
+        val failed = runtime.run_result_task(failing_task)
+        val first_id = runtime.block_on(first.join())
+        expect(first_id == owner).to_be(false)
+        expect(runtime.block_on(second.join())).to_equal(5)
+        expect(runtime.block_on(third.join()) == owner).to_be(false)
+        runtime.run()
+        match failed.try_join_result():
+            case Some(Err(AsyncError.JoinError(message))): expect(message).to_equal("scenario failure")
+            case _: expect("failed worker result").to_equal("Some(Err(JoinError))")
+        expect(runtime.worker_budget.in_flight).to_equal(0)
 
     it "exposes the package facade names":
         val ready: HostFuture<i64> = PackageFuture<i64>.ready(4)

@@ -6,7 +6,9 @@
 use std.async_core.{AsyncError, CancellationToken, Poll, Priority, TaskState}
 use std.async_host.scheduler.{HostScheduler}
 use std.async_host.handle.{HostTaskHandle}
-use std.nogc_async_mut.async_host.future.{HostFuture}
+use std.nogc_async_mut.async_host.future.{HostFuture, FutureState}
+use std.nogc_async_mut.async_host.task_identity.{current_scheduler_task_id}
+use std.nogc_sync_mut.concurrent.thread.{ThreadHandle, thread_spawn}
 use std.async_host.waker.{Waker, Context}
 use std.thread_sffi.{thread_cpu_count, thread_yield, thread_sleep}
 
@@ -21,15 +23,76 @@ enum RuntimeMode:
 # the closure unencodable on the JIT closure ABI and demotes the enclosing
 # method to the interpreter, where stored closures no longer dispatch (the
 # async_host task-handle breakage, 2026-07-29 bug).
-fn _host_run_publish<T>(f: fn() -> T, cell: HostFuture<T>) -> i64:
+# WORKAROUND(bug: lambda_private_fn_visibility_at_callee_2026-11-12): `pub`
+# because the multi-threaded path invokes the closure from concurrent/thread.spl.
+pub fn _host_run_publish<T>(f: fn() -> T, cell: HostFuture<T>) -> i64:
     cell.complete(f())
     1
 
-fn _host_run_result_publish<T>(f: fn() -> Result<T, text>, cell: HostFuture<T>) -> i64:
+pub fn _host_run_result_publish<T>(f: fn() -> Result<T, text>, cell: HostFuture<T>) -> i64:
     match f():
         case Ok(value): cell.complete(value)
         case Err(message): cell.fail(AsyncError.JoinError(message))
     1
+
+class HostWorkerBudget:
+    """Worker threads in flight for one multi-threaded runtime.
+
+    Read and written only on the runtime's owner thread (inside scheduled
+    polls), so it needs no lock.
+    """
+    in_flight: usize
+    limit: usize
+
+class HostWorkerJob<T>:
+    """One task body handed to an OS worker thread.
+
+    The worker runs `body`, which writes only `result`. The owner thread reads
+    `result` only after joining the worker, so the cell has one writer, a
+    join as its happens-before edge, and no lock. Values cross by the
+    thread runtime's isolation rules (captured class cells are shared).
+    """
+    thread: Option<ThreadHandle>
+    result: HostFuture<T>
+    body: fn() -> i64
+
+fn _host_self_wake(scheduler: HostScheduler):
+    """Re-queue the currently polled task (the poll returns 0 = not ready)."""
+    match current_scheduler_task_id():
+        case Some(id):
+            match scheduler.task_context(id):
+                case Ok(context):
+                    var live = context
+                    live.wake()
+                case Err(_): pass_do_nothing
+        case None: pass_do_nothing
+
+fn _host_worker_poll<T>(job: HostWorkerJob<T>, cell: HostFuture<T>, budget: HostWorkerBudget, scheduler: HostScheduler) -> i64:
+    """Owner-thread poll for a worker-run task.
+
+    First poll spawns the worker when the budget allows; later polls re-queue
+    until the worker is done, then join it and publish into the handle's cell.
+    """
+    match job.thread:
+        case None:
+            if budget.in_flight < budget.limit:
+                job.thread = Some(thread_spawn(job.body))
+                budget.in_flight = budget.in_flight + 1
+            _host_self_wake(scheduler)
+            0
+        case Some(handle):
+            if not handle.is_done():
+                thread_yield()
+                _host_self_wake(scheduler)
+                return 0
+            var finished = handle
+            finished.join()
+            budget.in_flight = budget.in_flight - 1
+            match job.result.state:
+                case FutureState.Ready(value): cell.complete(value)
+                case FutureState.Failed(err): cell.fail(err)
+                case FutureState.Pending: cell.fail(AsyncError.JoinError("worker produced no result"))
+            1
 
 class HostRuntime:
     """Complete async runtime for host applications.
@@ -51,6 +114,7 @@ class HostRuntime:
     next_id: usize
     mode: RuntimeMode
     num_threads: usize
+    worker_budget: HostWorkerBudget
 
     static fn new() -> HostRuntime:
         """Create single-threaded runtime.
@@ -62,7 +126,8 @@ class HostRuntime:
             scheduler: HostScheduler.new(1),
             next_id: 0,
             mode: RuntimeMode.SingleThreaded,
-            num_threads: 1
+            num_threads: 1,
+            worker_budget: HostWorkerBudget(in_flight: 0, limit: 0)
         )
 
     static fn with_workers(count: usize) -> HostRuntime:
@@ -81,7 +146,8 @@ class HostRuntime:
             scheduler: HostScheduler.new(count),
             next_id: 0,
             mode: RuntimeMode.SingleThreaded,
-            num_threads: 1
+            num_threads: 1,
+            worker_budget: HostWorkerBudget(in_flight: 0, limit: 0)
         )
 
     static fn multi_threaded(num_threads: usize) -> HostRuntime:
@@ -109,7 +175,8 @@ class HostRuntime:
             scheduler: HostScheduler.new_multi_threaded(threads),
             next_id: 0,
             mode: RuntimeMode.MultiThreaded,
-            num_threads: threads
+            num_threads: threads,
+            worker_budget: HostWorkerBudget(in_flight: 0, limit: threads)
         )
 
     fn is_multi_threaded() -> bool:
@@ -149,15 +216,32 @@ class HostRuntime:
                             cancel_token: CancellationToken(token_id: -1, parent_id: -1),
                             wakers: [], context: None)
 
+    me _dispatch<T>(priority: Priority, cell: HostFuture<T>, target: HostFuture<T>, body: fn() -> i64) -> HostTaskHandle<T>:
+        """Schedule `body`, which publishes into `target`.
+
+        Single-threaded: `target` is `cell` and `body` runs on the owner
+        thread. Multi-threaded: `body` runs on a worker thread (at most
+        `num_threads` in flight) and the owner copies `target` into `cell`
+        after joining the worker.
+        """
+        if not self.is_multi_threaded():
+            return self._schedule_handle<T>(priority, body, cell)
+        val job = HostWorkerJob(thread: None, result: target, body: body)
+        val budget = self.worker_budget
+        val scheduler = self.scheduler
+        self._schedule_handle<T>(priority, \: _host_worker_poll(job, cell, budget, scheduler), cell)
+
     me run_task<T>(f: fn() -> T) -> HostTaskHandle<T>:
         """Run task and return handle."""
         val cell: HostFuture<T> = HostFuture.pending()
-        self._schedule_handle<T>(Priority.Normal, \: _host_run_publish(f, cell), cell)
+        val target: HostFuture<T> = if self.is_multi_threaded(): HostFuture.pending() else: cell
+        self._dispatch<T>(Priority.Normal, cell, target, \: _host_run_publish(f, target))
 
     me run_task_with_priority<T>(f: fn() -> T, priority: Priority) -> HostTaskHandle<T>:
         """Run with specific priority."""
         val cell: HostFuture<T> = HostFuture.pending()
-        self._schedule_handle<T>(priority, \: _host_run_publish(f, cell), cell)
+        val target: HostFuture<T> = if self.is_multi_threaded(): HostFuture.pending() else: cell
+        self._dispatch<T>(priority, cell, target, \: _host_run_publish(f, target))
 
     me run_result_task<T>(f: fn() -> Result<T, text>) -> HostTaskHandle<T>:
         """Run a Result-returning task and surface errors on the handle (W2-5 H3).
@@ -168,7 +252,8 @@ class HostRuntime:
         Plain-value task bodies: use run_task().
         """
         val cell: HostFuture<T> = HostFuture.pending()
-        self._schedule_handle<T>(Priority.Normal, \: _host_run_result_publish(f, cell), cell)
+        val target: HostFuture<T> = if self.is_multi_threaded(): HostFuture.pending() else: cell
+        self._dispatch<T>(Priority.Normal, cell, target, \: _host_run_result_publish(f, target))
 
     me drain_result_errors<T>(handle: HostTaskHandle<T>, error_store: Option<text>) -> HostTaskHandle<T>:
         """Populate handle.error from error_store after task completion (W2-5 H3).
