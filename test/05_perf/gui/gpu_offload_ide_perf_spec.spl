@@ -1,0 +1,82 @@
+# @req REQ-2D-OFFLOAD-002
+# @cover src/app/editor/ide_gui_frame.spl 60%
+# @tag: perf, gui, ide, engine2d, vulkan, cuda, gpu_offload
+"""Simple IDE frame on the GPU lanes: parity with software, ratcheted perf.
+
+Renders the IDE shell (`ide_render_gui_frame`: activity bar, explorer, tabs,
+editor with real source, status bar) at 1120x720 on software and on every GPU
+lane the host can run. For each exercised lane it asserts
+
+- no CPU fallback and device provenance (`device_readback`);
+- 0 px against the software frame on every steady-state frame;
+- perf: the steady-state median as permille of the software median, measured
+  in this process, within the committed ratchet `ide_<lane>_permille` in
+  `test/05_perf/gui/gpu_offload_perf_budgets.sdn` (`_jit_` rows under the JIT).
+
+A lane the host cannot run prints `not exercised`; a missing budget row fails
+closed.
+
+Run: `bin/simple test test/05_perf/gui/gpu_offload_ide_perf_spec.spl`
+(GPU lanes need a Vulkan ICD, e.g. `VK_ICD_FILENAMES=.../nvidia_icd.json`).
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.editor.core.session.{EditSession}
+use app.editor.ide_gui_frame.{IdeGuiFrame, ide_render_gui_frame}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use test.helpers.gpu_offload_perf_ratchet.{
+    gpu_perf_now_us, gpu_perf_median, gpu_perf_ratio_permille,
+    gpu_perf_count_mismatches, gpu_perf_verdict, gpu_perf_engine
+}
+
+val W: i32 = 1120
+val H: i32 = 720
+val STEADY_FRAMES: i64 = 3
+
+fn ide_session() -> EditSession:
+    var session = EditSession.new()
+    session.open_file("src/app/editor/ide_gui_frame.spl")
+    session
+
+describe "Simple IDE frame on GPU lanes":
+    it "renders the IDE on each GPU lane at software parity and within its ratchet":
+        # @req REQ-2D-OFFLOAD-002
+        val session = ide_session()
+        step("Software IDE frame: the oracle and the steady-state median")
+        val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
+        expect(oracle.pixels.len()).to_equal((W * H).to_i64())
+        var sw_samples: [i64] = []
+        var i: i64 = 0
+        while i < STEADY_FRAMES:
+            val t0 = gpu_perf_now_us()
+            val _f = ide_render_gui_frame(session, "editor", W, H, "software")
+            sw_samples.push(gpu_perf_now_us() - t0)
+            i = i + 1
+        val sw_us = gpu_perf_median(sw_samples)
+        for lane in ["vulkan", "cuda", "cuda_vulkan"]:
+            if not backend_probe_initialized(Engine2D.probe_backend_viable(lane)):
+                print "[perf] ide {lane}: not exercised (probe not initialized)"
+            else:
+                step("IDE frame on the GPU lane")
+                val t1 = gpu_perf_now_us()
+                val first = ide_render_gui_frame(session, "editor", W, H, lane)
+                val first_us = gpu_perf_now_us() - t1
+                expect(first.resolved_backend).to_equal(lane)
+                var samples: [i64] = []
+                var mismatches: i64 = 0
+                var n: i64 = 0
+                while n < STEADY_FRAMES:
+                    val t2 = gpu_perf_now_us()
+                    val got = ide_render_gui_frame(session, "editor", W, H, lane)
+                    samples.push(gpu_perf_now_us() - t2)
+                    expect(got.cpu_fallback_reason).to_equal("")
+                    expect(got.cpu_fallback_used).to_equal(false)
+                    expect(got.readback_source).to_equal("device_readback")
+                    mismatches = mismatches + gpu_perf_count_mismatches(got.pixels, oracle.pixels)
+                    n = n + 1
+                val gpu_us = gpu_perf_median(samples)
+                val permille = gpu_perf_ratio_permille(gpu_us, sw_us)
+                print "[perf] ide {lane}: exercised engine={gpu_perf_engine()} first={first_us}us steady_median={gpu_us}us software_median={sw_us}us permille={permille} mismatches={mismatches} source={first.readback_source} fallback={first.cpu_fallback_reason}"
+                expect(mismatches).to_equal(0)
+                expect(gpu_perf_verdict("ide_" + lane + "_permille", permille)).to_equal("")
