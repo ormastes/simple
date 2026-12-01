@@ -1310,6 +1310,17 @@ impl<'a> Analysis<'a> {
                 self.scan_expr(value, Ctx::Bare);
                 self.scan_expr(body, Ctx::Bare);
             }
+            HirExprKind::Call { func, args, .. } => {
+                if let HirExprKind::Global(name) = &func.kind {
+                    if super::returned_struct_free::is_transient_scope_call(name) {
+                        self.poisoned = true;
+                    }
+                }
+                self.scan_expr(func, Ctx::Bare);
+                for arg in args {
+                    self.scan_expr(arg, Ctx::Bare);
+                }
+            }
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
