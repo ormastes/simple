@@ -10,6 +10,8 @@
 pub const VK_CREATE_DEVICE_RETRY_DELAYS_MS: [u64; 4] = [50, 100, 200, 400];
 
 const VK_ERROR_INITIALIZATION_FAILED: i32 = -3;
+const VK_ERROR_EXTENSION_NOT_PRESENT: i32 = -7;
+const VK_ERROR_FEATURE_NOT_PRESENT: i32 = -8;
 
 pub fn vk_result_name(r: i32) -> &'static str {
     match r {
@@ -19,8 +21,8 @@ pub fn vk_result_name(r: i32) -> &'static str {
         -3 => "VK_ERROR_INITIALIZATION_FAILED",
         -4 => "VK_ERROR_DEVICE_LOST",
         -6 => "VK_ERROR_LAYER_NOT_PRESENT",
-        -7 => "VK_ERROR_EXTENSION_NOT_PRESENT",
-        -8 => "VK_ERROR_FEATURE_NOT_PRESENT",
+        VK_ERROR_EXTENSION_NOT_PRESENT => "VK_ERROR_EXTENSION_NOT_PRESENT",
+        VK_ERROR_FEATURE_NOT_PRESENT => "VK_ERROR_FEATURE_NOT_PRESENT",
         -9 => "VK_ERROR_INCOMPATIBLE_DRIVER",
         -10 => "VK_ERROR_TOO_MANY_OBJECTS",
         5 => "VK_INCOMPLETE",
@@ -78,6 +80,22 @@ pub fn vk_create_device_with_retry<T>(
     (r, attempts)
 }
 
+/// Preserve the baseline device route when an optional extension or feature is
+/// rejected at create time. The success bit describes the created device.
+pub fn vk_create_device_with_optional_feature<T>(
+    try_optional_feature: bool,
+    mut create: impl FnMut(bool) -> Result<T, i32>,
+    mut sleep_ms: impl FnMut(u64),
+) -> (Result<T, i32>, u32, bool) {
+    let (created, attempts) = vk_create_device_with_retry(|| create(try_optional_feature), &mut sleep_ms);
+    if try_optional_feature && matches!(created, Err(VK_ERROR_EXTENSION_NOT_PRESENT | VK_ERROR_FEATURE_NOT_PRESENT)) {
+        let (baseline, retries) = vk_create_device_with_retry(|| create(false), sleep_ms);
+        return (baseline, attempts + retries, false);
+    }
+    let optional_feature_enabled = try_optional_feature && created.is_ok();
+    (created, attempts, optional_feature_enabled)
+}
+
 #[cfg(test)]
 mod vk_create_device_retry_tests {
     use super::*;
@@ -91,6 +109,43 @@ mod vk_create_device_retry_tests {
         } else {
             Ok(*calls)
         }
+    }
+
+    #[test]
+    fn successful_optional_creation_attests_feature_enablement() {
+        let mut requests = Vec::new();
+        let (created, attempts, enabled) =
+            vk_create_device_with_optional_feature(true, |optional| { requests.push(optional); Ok(17) },
+                |_| panic!("unexpected wait"));
+        assert_eq!((created, attempts, enabled), (Ok(17), 1, true));
+        assert_eq!(requests, vec![true]);
+    }
+
+    #[test]
+    fn absent_or_rejected_feature_uses_baseline_without_attesting_enablement() {
+        let mut requests = Vec::new();
+        let result = vk_create_device_with_optional_feature(false,
+            |optional| { requests.push(optional); Ok(17) }, |_| panic!("unexpected wait"));
+        assert_eq!(result, (Ok(17), 1, false));
+        assert_eq!(requests, vec![false]);
+
+        for absent in [VK_ERROR_EXTENSION_NOT_PRESENT, VK_ERROR_FEATURE_NOT_PRESENT] {
+            requests.clear();
+            let result = vk_create_device_with_optional_feature(true,
+                |optional| { requests.push(optional); if optional { Err(absent) } else { Ok(17) } },
+                |_| panic!("unexpected wait"));
+            assert_eq!(result, (Ok(17), 2, false));
+            assert_eq!(requests, vec![true, false]);
+        }
+    }
+
+    #[test]
+    fn optional_route_leaves_unrelated_creation_failure_visible() {
+        let mut requests = Vec::new();
+        let result = vk_create_device_with_optional_feature::<()>(true,
+            |optional| { requests.push(optional); Err(-2) }, |_| panic!("unexpected wait"));
+        assert_eq!(result, (Err(-2), 1, false));
+        assert_eq!(requests, vec![true]);
     }
 
     #[test]
