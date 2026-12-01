@@ -33,7 +33,7 @@ set -eu
 # Besides `metrics`, the receipt carries a hello-build profile per Simple
 # compiler: `compile_profile` (cold and warm wall/RSS on one cache dir),
 # `phases` (from the `[build] phase=` trace) and `children` (execve census via
-# `strace -f`; `children_status: unavailable` when strace is absent, never 0).
+# `strace -ff`; `children_status: unavailable` when strace is absent, never 0).
 
 usage() {
     sed -n '16,36p' "$0"
@@ -1255,8 +1255,9 @@ PHASES_TSV="$SCRATCH/phases.tsv"
 CHILDREN_TSV="$SCRATCH/children.tsv"
 : >"$PROFILE_TSV"; : >"$PHASES_TSV"; : >"$CHILDREN_TSV"
 STRACE_BIN=$(tool_path strace)
+if [ "$IS_WINDOWS" = 1 ]; then STRACE_BIN=""; fi
 CHILDREN_STATUS=unavailable
-[ -n "$STRACE_BIN" ] && [ "$IS_WINDOWS" != 1 ] && CHILDREN_STATUS=available
+[ -n "$STRACE_BIN" ] && CHILDREN_STATUS=available
 
 if [ -z "$SIMPLE_SEED_BIN" ] && [ -n "$SIMPLE_INTERP_BIN" ] && \
         "$SIMPLE_INTERP_BIN" --version 2>&1 | grep -Eq 'bootstrap seed only|Rust-built'; then
@@ -1317,22 +1318,7 @@ record_phases() {
     ' "$4" >>"$PHASES_TSV"
 }
 
-# record_children <workload> <lang> <exe> <args...>: strace execve census by
-# basename, plus a `total` row. Runs on its own fresh cache dir.
-record_children() {
-    _cw=$1; _cl=$2; shift 2
-    [ "$CHILDREN_STATUS" = available ] || return 0
-    _st="$SCRATCH/strace_${_cl}.log"
-    "$STRACE_BIN" -f -qq -e trace=execve -o "$_st" "$@" >/dev/null 2>&1 || :
-    awk -v wk="$_cw" -v l="$_cl" '
-        /execve\("/ && !/= -1 / {
-            p = $0; sub(/^.*execve\("/, "", p); sub(/".*$/, "", p)
-            n = split(p, parts, "/"); b = parts[n]
-            c[b]++; t++
-        }
-        END { for (b in c) printf "%s\t%s\t%s\t%s\n", wk, l, b, c[b]; printf "%s\t%s\ttotal\t%s\n", wk, l, t + 0 }
-    ' "$_st" | sort >>"$CHILDREN_TSV"
-}
+. "$ROOT/scripts/check/lib/profile_build_children.shs"
 
 profile_hello_matches() {
     [ -x "$1" ] || return 1
@@ -1369,13 +1355,16 @@ EOF
         printf 'compile_tiny\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_hl" "$_ha" "$_hm" "$_hst" "$_hw" "$_hr" "$(bytes_of "$_hout")" >>"$PROFILE_TSV"
         record_phases compile_tiny "$_hl" "$_hm" "$_hlog"
     done
-    if [ "$_hk" = native-build ]; then
-        with_hello_native_args "$_hbin" "$_hsrc" "$SCRATCH/out/profile_${_hl}_strace${EXT}" \
-            "$_hc2" "$_hrt2" record_children compile_tiny "$_hl"
-    else
-        record_children compile_tiny "$_hl" env SIMPLE_LIB="$ROOT/src" \
-            "$_hbin" compile "$_hsrc" -o "$SCRATCH/out/profile_${_hl}_strace${EXT}" --native
-    fi
+    case "$_hk" in
+        native-build)
+            with_hello_native_args "$_hbin" "$_hsrc" "$SCRATCH/out/profile_${_hl}_strace${EXT}" \
+                "$_hc2" "$_hrt2" record_children compile_tiny "$_hl"
+            ;;
+        *)
+            record_children compile_tiny "$_hl" env SIMPLE_LIB="$ROOT/src" \
+                "$_hbin" compile "$_hsrc" -o "$SCRATCH/out/profile_${_hl}_strace${EXT}" --native
+            ;;
+    esac || CHILDREN_STATUS=unavailable
 }
 
 HELLO_PROFILE_STATUS=available
@@ -1406,7 +1395,7 @@ EOF
             _cst=failed
         fi
         printf 'compile_tiny\tc\tdetected\tcold\t%s\t%s\t%s\t%s\n' "$_cst" "$_cw" "$_cr" "$(bytes_of "$profile_hello_c_out")" >>"$PROFILE_TSV"
-        record_children compile_tiny c "$CC_BIN" -O0 "$SRC_DIR/hello.c" -o "$SCRATCH/out/profile_c_strace${EXT}"
+        record_children compile_tiny c "$CC_BIN" -O0 "$SRC_DIR/hello.c" -o "$SCRATCH/out/profile_c_strace${EXT}" || CHILDREN_STATUS=unavailable
     fi
 fi
 
@@ -1603,6 +1592,7 @@ measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
     echo "simple_admission: \"$(awk -F '\t' '$1=="simple_native" {print $6; exit}' "$TOOL_TSV")\""
     echo "simple_seed_bin: \"$SIMPLE_SEED_BIN\""
     echo "simple_seed_sha256: \"$( [ -n "$SIMPLE_SEED_BIN" ] && sha256_of "$SIMPLE_SEED_BIN")\""
+    if [ ! -s "$CHILDREN_TSV" ]; then CHILDREN_STATUS=unavailable; fi
     echo "children_status: $CHILDREN_STATUS"
     echo ""
     echo "toolchains |lang, status, binary_path, sha256, version, admission, runtime_bytes|"

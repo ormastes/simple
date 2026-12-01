@@ -49,3 +49,27 @@ The remaining linear growth above is gone for function-local structs: the
 replaced field buffer is released when provably unshared. 100k: 27.8 MB,
 400k: 27.8 MB (flat). Details and proof obligations:
 `seed_jit_array_copy_never_freed_2026-10-19.md` § "Field-store release".
+
+## Follow-up (2026-12-01): slice S3 covers the live-source and `val` cases
+
+Branch `work/seed-jit-s3-20261201`, design
+`doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md` section 5b.
+The 2026-11-04 fix hands over only a `var` that the move pass proves dead and
+uniquely owned; a `val`, a local lent to a callee, a call result, or a local
+used after the store kept the copy AND leaked the local (2 arrays per store).
+
+S3 makes `obj.f = x` an allowed mention in the block-release proof:
+
+- last mention of `x` in its declaring statement list: the field takes the
+  buffer over, no `rt_array_copy`;
+- otherwise the store copies and `x` is released at block end or on the exit
+  edge.
+
+Measured (`jit_block_array_release_s3_spec.spl`, 1,000 stores through a `me`
+method, deployed seed `966cc231b23a79b8` against `8ef66ef9979587d6`): 2,000
+live arrays before, 1,000 after.
+
+**Still open:** the remaining array per store is the REPLACED field value.
+With a parameter receiver (`self.f = x` in any method) nothing proves the
+field is its only holder, so it is not freed. `field_release_structs` frees
+it only for a struct local built in the same function.
