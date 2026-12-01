@@ -1,0 +1,62 @@
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl 80%
+# @cover src/lib/gc_async_mut/web/browser_session_loading.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/agent_script.spl 80%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# "Simple Web — Shared Execution" §2.1 "Structural mutation heuristic": the
+# agent-script publication path decides structural vs. in-place publication
+# by searching the SCRIPT TEXT for `drag`, `set_html`, `append_html`. The
+# decision must come from the mutation effects. Observable: a structural
+# publication advances the document generation (invalidating every held
+# DomNodeRoute); the same effect must publish the same way whatever words
+# appear in its arguments or in log lines.
+"""
+# Agent Script Structural Publication
+
+## Overview
+
+Pairs of agent scripts with identical DOM effects, differing only in text
+that mentions a structural verb, must advance the document generation by the
+same amount.
+"""
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+val PAGE = "<html><body><div id='out'>x</div><ul id='list'><li>a</li></ul></body></html>"
+
+fn _generation_delta(script: text) -> i64:
+    var session = BrowserSession.new()
+    val _ = session.open_html("https://example.com/agent.html", PAGE)
+    val before = session.document_generation().value
+    val _ = session.eval_agent_script(script)
+    session.document_generation().value - before
+
+describe "agent script publication follows mutation effects":
+    it "publishes set_text the same way whether or not its value says drag":
+        expect(_generation_delta("set_text #out \"drag handle\"")).to_equal(_generation_delta("set_text #out \"grip handle\""))
+
+    it "publishes add_class the same way when a log line names set_html":
+        expect(_generation_delta("log \"about to set_html\"\nadd_class #out hot")).to_equal(_generation_delta("log \"about to restyle\"\nadd_class #out hot"))
+
+    it "publishes set_attr the same way when its value names append_html":
+        expect(_generation_delta("set_attr #out data-note \"append_html later\"")).to_equal(_generation_delta("set_attr #out data-note \"later\""))
+
+    it "publishes a real append_html structurally":
+        expect(_generation_delta("append_html #list \"<li>b</li>\"")).to_be_greater_than(0)
+
+fn _load_generation(script: text) -> i64:
+    var session = BrowserSession.new()
+    val page = "<html><body><div id='out'>x</div><ul id='list'><li>a</li></ul>" +
+        "<script type='text/agent'>\n" + script + "\n</script></body></html>"
+    val _ = session.open_html("https://example.com/agent-load.html", page)
+    session.document_generation().value
+
+describe "agent script publication at page load follows mutation effects":
+    it "publishes a load-time set_text the same way whether or not its value says drag":
+        expect(_load_generation("set_text #out \"drag handle\"")).to_equal(_load_generation("set_text #out \"grip handle\""))
+
+    it "publishes a load-time real append_html structurally":
+        expect(_load_generation("append_html #list \"<li>b</li>\"")).to_be_greater_than(_load_generation("log \"no change\""))
