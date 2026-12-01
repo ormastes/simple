@@ -1,29 +1,6 @@
-# Bootstrap Compiler Intensive Tests
+# bootstrap_intensive_spec
 
-> End-to-end testing of the bootstrap compiler self-hosting workflow. Tests the complete compilation of the Simple compiler by itself.
-
-<!-- sdn-diagram:id=bootstrap_intensive_spec.arch -->
-<details class="sdn-source">
-<summary>SDN source</summary>
-
-```sdn id=bootstrap_intensive_spec.arch hash=sha256:auto render=ascii
-@layout dag
-@direction LR
-
-bootstrap_intensive_spec
-```
-
-</details>
-
-<details class="sdn-ascii" open>
-<summary>Diagram</summary>
-
-```ascii generated-from=bootstrap_intensive_spec.arch hash=sha256:auto
-# run: simple md-diagram-update
-```
-
-</details>
-<!-- sdn-diagram:end -->
+> Bootstrap intensive ACCEPTANCE HARNESS is unfinished. This tag describes the
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
@@ -32,49 +9,26 @@ bootstrap_intensive_spec
 <details>
 <summary>Full Scenario Manual</summary>
 
-# Bootstrap Compiler Intensive Tests
+# bootstrap_intensive_spec
 
-End-to-end testing of the bootstrap compiler self-hosting workflow. Tests the complete compilation of the Simple compiler by itself.
+Bootstrap intensive ACCEPTANCE HARNESS is unfinished. This tag describes the
 
 ## At a Glance
 
 | Field | Value |
 |-------|-------|
-| Feature IDs | #1051-1060 |
-| Category | Testing |
-| Difficulty | 5/5 |
-| Status | Implemented |
+| Category | Compiler |
+| Status | Active |
 | Source | `test/02_integration/compiler/bootstrap_intensive_spec.spl` |
-| Updated | 2026-06-01 |
+| Updated | 2026-11-30 |
 | Generator | `simple spipe-docgen` (Simple) |
 
-## Overview
-
-End-to-end testing of the bootstrap compiler self-hosting workflow.
-Tests the complete compilation of the Simple compiler by itself.
-
-## Key Concepts
-
-| Concept | Description |
-|---------|-------------|
-| Self-Hosting | Compiler compiling itself |
-| Bootstrap | Using pre-built runtime to build new runtime |
-| Verification | Ensure bootstrapped compiler works correctly |
-
-## Related Specifications
-
-- [Bootstrap](../../src/compiler/bootstrap/) - Bootstrap compiler
-- [Native](../../src/compiler/native/) - Native code generation
-
-## Examples
-
-```simple
-# Bootstrap workflow
-val stage0 = prebuilt_compiler()
-val stage1 = stage0.compile(compiler_source)
-val stage2 = stage1.compile(compiler_source)
-assert(stage1 == stage2)  # Idempotence
-```
+Bootstrap intensive ACCEPTANCE HARNESS is unfinished. This tag describes the
+test harness, not the compiler or bootstrap product. All36 original criteria
+remain visible as failing debt; no runtime, compilation, performance or platform
+qualification is asserted. Real contract/managed producer evidence is mapped in
+the linked tracking record. Explicit execution stays red until each criterion
+calls its real owner and checks an independent result.
 
 ## Scenarios
 
@@ -82,39 +36,9 @@ assert(stage1 == stage2)  # Idempotence
 
 #### stage 0 - prebuilt runtime
 
-<details>
-<summary>Advanced: validates prebuilt runtime</summary>
+#### validates prebuilt runtime
 
-#### validates prebuilt runtime _(slow)_
-
-1. check
-2. check
-
-
-<details>
-<summary>Executable SSpec</summary>
-
-Runnable source: 3 lines folded for reproduction.
-Reproduction: this block contains the complete executable scenario source.
-
-```simple
-val runtime_path = "bin/simple"
-check(runtime_path.contains("release"))
-check(runtime_path.contains("simple"))
-```
-
-</details>
-
-
-</details>
-
-<details>
-<summary>Advanced: checks runtime version</summary>
-
-#### checks runtime version _(slow)_
-
-1. check
-2. check
+- Unimplemented acceptance criterion: validates prebuilt runtime
 
 
 <details>
@@ -124,144 +48,115 @@ Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val version = "0.5.0"
-val parts = version.split(".")
-check(parts.len() == 3)
-check(parts[0] == "0")
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-01; original criterion retained.
+step("Unimplemented acceptance criterion: validates prebuilt runtime")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-01: validates prebuilt runtime; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### checks runtime version
+
+- Unimplemented acceptance criterion: checks runtime version
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 4 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-02; original criterion retained.
+step("Unimplemented acceptance criterion: checks runtime version")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-02: checks runtime version; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
+```
 
 </details>
 
 #### stage 1 - first compilation
 
-<details>
-<summary>Advanced: compiles core modules</summary>
+#### compiles core modules
 
-#### compiles core modules _(slow)_
-
-1. check
-2. check
+- Unimplemented acceptance criterion: compiles core modules
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val core_modules = [
-    "src/compiler/10.frontend/core/tokens.spl",
-    "src/compiler/10.frontend/core/lexer.spl",
-    "src/compiler/10.frontend/core/parser.spl",
-    "src/compiler/10.frontend/core/ast.spl",
-    "src/compiler/30.types/type_system/builtin_registry.spl"
-]
-
-for module in core_modules:
-    check(module.starts_with("src/compiler/"))
-    check(module.ends_with(".spl"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-03; original criterion retained.
+step("Unimplemented acceptance criterion: compiles core modules")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-03: compiles core modules; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### compiles compiler modules
 
-</details>
-
-<details>
-<summary>Advanced: compiles compiler modules</summary>
-
-#### compiles compiler modules _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles compiler modules
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val compiler_modules = [
-    "src/compiler/native/mod.spl",
-    "src/compiler/bootstrap/mod.spl"
-]
-
-for module in compiler_modules:
-    check(module.contains("/compiler/"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-04; original criterion retained.
+step("Unimplemented acceptance criterion: compiles compiler modules")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-04: compiles compiler modules; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
 #### stage 2 - recompilation
 
-<details>
-<summary>Advanced: recompiles with stage 1</summary>
+#### recompiles with stage 1
 
-#### recompiles with stage 1 _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: recompiles with stage 1
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-# Stage 2 should produce identical output
-val stage1_hash = "abc123def456"
-val stage2_hash = "abc123def456"
-
-check(stage1_hash == stage2_hash)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-05; original criterion retained.
+step("Unimplemented acceptance criterion: recompiles with stage 1")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-05: recompiles with stage 1; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### validates idempotence
 
-</details>
-
-<details>
-<summary>Advanced: validates idempotence</summary>
-
-#### validates idempotence _(slow)_
-
-1. hashes = hashes append
-2. check
+- Unimplemented acceptance criterion: validates idempotence
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 13 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val iterations = 3
-var hashes = []
-
-for i in 0..iterations:
-    hashes = hashes.append("hash123")
-
-# All hashes should be identical
-var all_same = true
-for hash in hashes:
-    if hash != "hash123":
-        all_same = false
-
-check(all_same)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-06; original criterion retained.
+step("Unimplemented acceptance criterion: validates idempotence")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-06: validates idempotence; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -269,197 +164,165 @@ check(all_same)
 
 #### core module compilation
 
-<details>
-<summary>Advanced: compiles tokens module</summary>
+#### compiles tokens module
 
-#### compiles tokens module _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles tokens module
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val module = "src/compiler/10.frontend/core/tokens.spl"
-check(module.ends_with("tokens.spl"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-07; original criterion retained.
+step("Unimplemented acceptance criterion: compiles tokens module")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-07: compiles tokens module; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### compiles lexer module
 
-</details>
-
-<details>
-<summary>Advanced: compiles lexer module</summary>
-
-#### compiles lexer module _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles lexer module
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val module = "src/compiler/10.frontend/core/lexer.spl"
-check(module.ends_with("lexer.spl"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-08; original criterion retained.
+step("Unimplemented acceptance criterion: compiles lexer module")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-08: compiles lexer module; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### compiles parser module
 
-</details>
-
-<details>
-<summary>Advanced: compiles parser module</summary>
-
-#### compiles parser module _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles parser module
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val module = "src/compiler/10.frontend/core/parser.spl"
-check(module.ends_with("parser.spl"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-09; original criterion retained.
+step("Unimplemented acceptance criterion: compiles parser module")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-09: compiles parser module; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### compiles ast module
 
-</details>
-
-<details>
-<summary>Advanced: compiles ast module</summary>
-
-#### compiles ast module _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles ast module
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val module = "src/compiler/10.frontend/core/ast.spl"
-check(module.ends_with("ast.spl"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-10; original criterion retained.
+step("Unimplemented acceptance criterion: compiles ast module")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-10: compiles ast module; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### compiles types module
 
-</details>
-
-<details>
-<summary>Advanced: compiles types module</summary>
-
-#### compiles types module _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles types module
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val module = "src/compiler/30.types/type_system/builtin_registry.spl"
-check(module.ends_with("builtin_registry.spl"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-11; original criterion retained.
+step("Unimplemented acceptance criterion: compiles types module")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-11: compiles types module; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### compiles mir module
 
-</details>
-
-<details>
-<summary>Advanced: compiles mir module</summary>
-
-#### compiles mir module _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles mir module
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val module = "src/compiler/50.mir/mir_data.spl"
-check(module.ends_with("mir_data.spl"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-12; original criterion retained.
+step("Unimplemented acceptance criterion: compiles mir module")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-12: compiles mir module; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
 #### compiler backend compilation
 
-<details>
-<summary>Advanced: compiles native backend</summary>
+#### compiles native backend
 
-#### compiles native backend _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles native backend
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val module = "src/compiler/native/mod.spl"
-check(module.contains("native"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-13; original criterion retained.
+step("Unimplemented acceptance criterion: compiles native backend")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-13: compiles native backend; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### compiles bootstrap backend
 
-</details>
-
-<details>
-<summary>Advanced: compiles bootstrap backend</summary>
-
-#### compiles bootstrap backend _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compiles bootstrap backend
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 2 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val module = "src/compiler/bootstrap/mod.spl"
-check(module.contains("bootstrap"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-14; original criterion retained.
+step("Unimplemented acceptance criterion: compiles bootstrap backend")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-14: compiles bootstrap backend; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -467,128 +330,85 @@ check(module.contains("bootstrap"))
 
 #### dependency tracking
 
-<details>
-<summary>Advanced: builds dependency graph for 50 modules</summary>
+#### builds dependency graph for 50 modules
 
-#### builds dependency graph for 50 modules _(slow)_
-
-1. dependencies = dependencies append
-2. check
+- Unimplemented acceptance criterion: builds dependency graph for 50 modules
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var dependencies = []
-
-for i in 0..50:
-    val dep_list = if i > 0: ["module_{i-1}"] else: []
-    val dep = {"module": "module_{i}", "deps": dep_list}
-    dependencies = dependencies.append(dep)
-
-check(dependencies.len() == 50)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-15; original criterion retained.
+step("Unimplemented acceptance criterion: builds dependency graph for 50 modules")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-15: builds dependency graph for 50 modules; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### detects circular dependencies
 
-</details>
-
-<details>
-<summary>Advanced: detects circular dependencies</summary>
-
-#### detects circular dependencies _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: detects circular dependencies
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val modules = [
-    {"name": "a", "deps": ["b"]},
-    {"name": "b", "deps": ["c"]},
-    {"name": "c", "deps": ["a"]}
-]
-
-# Would form a cycle: a -> b -> c -> a
-check(modules.len() == 3)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-16; original criterion retained.
+step("Unimplemented acceptance criterion: detects circular dependencies")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-16: detects circular dependencies; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
 #### compilation order
 
-<details>
-<summary>Advanced: determines compilation order</summary>
+#### determines compilation order
 
-#### determines compilation order _(slow)_
-
-1. check
-2. check
+- Unimplemented acceptance criterion: determines compilation order
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val modules = [
-    "tokens",    # No deps
-    "lexer",     # Depends on tokens
-    "parser",    # Depends on tokens, lexer
-    "ast",       # Depends on tokens
-    "types"      # Depends on tokens, ast
-]
-
-check(modules[0] == "tokens")
-check(modules.len() == 5)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-17; original criterion retained.
+step("Unimplemented acceptance criterion: determines compilation order")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-17: determines compilation order; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### handles 100 module dependencies
 
-</details>
-
-<details>
-<summary>Advanced: handles 100 module dependencies</summary>
-
-#### handles 100 module dependencies _(slow)_
-
-1. ordered = ordered append
-2. check
+- Unimplemented acceptance criterion: handles 100 module dependencies
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 6 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var ordered = []
-
-for i in 0..100:
-    ordered = ordered.append("mod_{i}")
-
-check(ordered.len() == 100)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-18; original criterion retained.
+step("Unimplemented acceptance criterion: handles 100 module dependencies")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-18: handles 100 module dependencies; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -596,134 +416,85 @@ check(ordered.len() == 100)
 
 #### function code generation
 
-<details>
-<summary>Advanced: generates code for 200 functions</summary>
+#### generates code for 200 functions
 
-#### generates code for 200 functions _(slow)_
-
-1. functions = functions append
-2. check
+- Unimplemented acceptance criterion: generates code for 200 functions
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var functions = []
-
-for i in 0..200:
-    val ret_type = if i % 2 == 0: "i64" else: "text"
-    val func = {"name": "fn_{i}", "params": i % 5, "return_type": ret_type}
-    functions = functions.append(func)
-
-check(functions.len() == 200)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-19; original criterion retained.
+step("Unimplemented acceptance criterion: generates code for 200 functions")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-19: generates code for 200 functions; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### generates class methods
 
-</details>
-
-<details>
-<summary>Advanced: generates class methods</summary>
-
-#### generates class methods _(slow)_
-
-1. methods = methods append
-2. check
+- Unimplemented acceptance criterion: generates class methods
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var methods = []
-
-for i in 0..100:
-    val is_static = i % 3 == 0
-    val method = {"class": "Class_{i / 10}", "name": "method_{i}", "static": is_static}
-    methods = methods.append(method)
-
-check(methods.len() == 100)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-20; original criterion retained.
+step("Unimplemented acceptance criterion: generates class methods")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-20: generates class methods; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
 #### optimization passes
 
-<details>
-<summary>Advanced: applies constant folding</summary>
+#### applies constant folding
 
-#### applies constant folding _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: applies constant folding
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val expressions = [
-    "1 + 2",
-    "3 * 4",
-    "10 - 5",
-    "20 / 4"
-]
-
-# These should be folded to constants
-for expr in expressions:
-    check(expr.contains("+") or expr.contains("*") or expr.contains("-") or expr.contains("/"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-21; original criterion retained.
+step("Unimplemented acceptance criterion: applies constant folding")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-21: applies constant folding; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### performs dead code elimination
 
-</details>
-
-<details>
-<summary>Advanced: performs dead code elimination</summary>
-
-#### performs dead code elimination _(slow)_
-
-1. live code = live code append
-2. dead code = dead code append
-3. check
+- Unimplemented acceptance criterion: performs dead code elimination
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var live_code = []
-var dead_code = []
-
-for i in 0..200:
-    if i % 2 == 0:
-        live_code = live_code.append(i)
-    else:
-        dead_code = dead_code.append(i)
-
-# After DCE, only live_code remains
-check(live_code.len() == 100)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-22; original criterion retained.
+step("Unimplemented acceptance criterion: performs dead code elimination")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-22: performs dead code elimination; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -731,130 +502,85 @@ check(live_code.len() == 100)
 
 #### runtime function calls
 
-<details>
-<summary>Advanced: generates calls to 100 runtime functions</summary>
+#### generates calls to 100 runtime functions
 
-#### generates calls to 100 runtime functions _(slow)_
-
-1. rt calls = rt calls append
-2. check
+- Unimplemented acceptance criterion: generates calls to 100 runtime functions
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var rt_calls = []
-
-for i in 0..100:
-    val call = {"name": "rt_fn_{i}", "args": i % 4}
-    rt_calls = rt_calls.append(call)
-
-check(rt_calls.len() == 100)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-23; original criterion retained.
+step("Unimplemented acceptance criterion: generates calls to 100 runtime functions")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-23: generates calls to 100 runtime functions; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### validates runtime signatures
 
-</details>
-
-<details>
-<summary>Advanced: validates runtime signatures</summary>
-
-#### validates runtime signatures _(slow)_
-
-1. check
-2. check
+- Unimplemented acceptance criterion: validates runtime signatures
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val runtime_fns = [
-    {"name": "rt_print", "args": 1},
-    {"name": "rt_file_read", "args": 1},
-    {"name": "rt_file_write", "args": 2}
-]
-
-for rt_fn in runtime_fns:
-    check(rt_fn["name"].starts_with("rt_"))
-    check(rt_fn["args"] > 0)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-24; original criterion retained.
+step("Unimplemented acceptance criterion: validates runtime signatures")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-24: validates runtime signatures; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
 #### memory management
 
-<details>
-<summary>Advanced: tracks allocations</summary>
+#### tracks allocations
 
-#### tracks allocations _(slow)_
-
-1. allocations = allocations append
-2. check
+- Unimplemented acceptance criterion: tracks allocations
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var allocations = []
-
-for i in 0..500:
-    val alloc = {"size": i * 8, "type": "object"}
-    allocations = allocations.append(alloc)
-
-check(allocations.len() == 500)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-25; original criterion retained.
+step("Unimplemented acceptance criterion: tracks allocations")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-25: tracks allocations; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### simulates garbage collection
 
-</details>
-
-<details>
-<summary>Advanced: simulates garbage collection</summary>
-
-#### simulates garbage collection _(slow)_
-
-1. check
-2. check
+- Unimplemented acceptance criterion: simulates garbage collection
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 10 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var live_objects = 1000
-var collected = 0
-
-for i in 0..10:
-    val gc_freed = 50
-    collected = collected + gc_freed
-    live_objects = live_objects - gc_freed
-
-check(collected == 500)
-check(live_objects == 500)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-26; original criterion retained.
+step("Unimplemented acceptance criterion: simulates garbage collection")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-26: simulates garbage collection; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -862,110 +588,65 @@ check(live_objects == 500)
 
 #### output comparison
 
-<details>
-<summary>Advanced: compares stage 1 and stage 2 outputs</summary>
+#### compares stage 1 and stage 2 outputs
 
-#### compares stage 1 and stage 2 outputs _(slow)_
-
-1. stage1 files = stage1 files append
-2. stage2 files = stage2 files append
-3. check
+- Unimplemented acceptance criterion: compares stage 1 and stage 2 outputs
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var stage1_files = []
-var stage2_files = []
-
-for i in 0..50:
-    stage1_files = stage1_files.append("file_{i}.o")
-    stage2_files = stage2_files.append("file_{i}.o")
-
-check(stage1_files.len() == stage2_files.len())
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-27; original criterion retained.
+step("Unimplemented acceptance criterion: compares stage 1 and stage 2 outputs")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-27: compares stage 1 and stage 2 outputs; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### validates output binaries
 
-</details>
-
-<details>
-<summary>Advanced: validates output binaries</summary>
-
-#### validates output binaries _(slow)_
-
-1. check
-2. check
+- Unimplemented acceptance criterion: validates output binaries
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val binaries = [
-    {"name": "simple", "size": 33000000, "platform": "linux-x64"},
-    {"name": "simple", "size": 35000000, "platform": "macos-arm64"}
-]
-
-for binary in binaries:
-    check(binary["name"] == "simple")
-    check(binary["size"] > 10000000)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-28; original criterion retained.
+step("Unimplemented acceptance criterion: validates output binaries")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-28: validates output binaries; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
 #### regression testing
 
-<details>
-<summary>Advanced: runs 100 regression tests</summary>
+#### runs 100 regression tests
 
-#### runs 100 regression tests _(slow)_
-
-1. tests = tests append
-2. check
-3. check
+- Unimplemented acceptance criterion: runs 100 regression tests
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 18 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var tests = []
-
-for i in 0..100:
-    val t_status = if i % 20 == 0: "fail" else: "pass"
-    val test = {"name": "regression_{i}", "status": t_status}
-    tests = tests.append(test)
-
-var passed = 0
-var failed = 0
-
-for test in tests:
-    if test["status"] == "pass":
-        passed = passed + 1
-    else:
-        failed = failed + 1
-
-check(passed == 95)
-check(failed == 5)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-29; original criterion retained.
+step("Unimplemented acceptance criterion: runs 100 regression tests")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-29: runs 100 regression tests; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -973,96 +654,65 @@ check(failed == 5)
 
 #### compilation speed
 
-<details>
-<summary>Advanced: measures compilation times</summary>
+#### measures compilation times
 
-#### measures compilation times _(slow)_
-
-1. times = times append
-2. check
+- Unimplemented acceptance criterion: measures compilation times
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 11 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var times = []
-
-for i in 0..100:
-    val time_ms = 10 + (i % 50)
-    times = times.append(time_ms)
-
-var total = 0
-for time in times:
-    total = total + time
-
-check(total > 1000)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-30; original criterion retained.
+step("Unimplemented acceptance criterion: measures compilation times")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-30: measures compilation times; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### tracks memory usage
 
-</details>
-
-<details>
-<summary>Advanced: tracks memory usage</summary>
-
-#### tracks memory usage _(slow)_
-
-1. memory samples = memory samples append
-2. check
+- Unimplemented acceptance criterion: tracks memory usage
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var memory_samples = []
-
-for i in 0..200:
-    val mem_mb = 100 + (i / 10)
-    memory_samples = memory_samples.append(mem_mb)
-
-check(memory_samples.len() == 200)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-31; original criterion retained.
+step("Unimplemented acceptance criterion: tracks memory usage")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-31: tracks memory usage; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
 #### optimization impact
 
-<details>
-<summary>Advanced: compares optimized vs unoptimized</summary>
+#### compares optimized vs unoptimized
 
-#### compares optimized vs unoptimized _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: compares optimized vs unoptimized
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val unoptimized_time = 1000
-val optimized_time = 600
-
-# Integer division: 1000/600 = 1, so compare differently
-check(unoptimized_time > optimized_time)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-32; original criterion retained.
+step("Unimplemented acceptance criterion: compares optimized vs unoptimized")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-32: compares optimized vs unoptimized; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -1070,65 +720,43 @@ check(unoptimized_time > optimized_time)
 
 #### platform targets
 
-<details>
-<summary>Advanced: validates platform configurations</summary>
+#### validates platform configurations
 
-#### validates platform configurations _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: validates platform configurations
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 9 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-val platforms = [
-    "linux-x64",
-    "macos-arm64",
-    "macos-x64",
-    "freebsd-x64"
-]
-
-for platform in platforms:
-    check(platform.contains("-"))
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-33; original criterion retained.
+step("Unimplemented acceptance criterion: validates platform configurations")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-33: validates platform configurations; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### generates platform-specific code
 
-</details>
-
-<details>
-<summary>Advanced: generates platform-specific code</summary>
-
-#### generates platform-specific code _(slow)_
-
-1. platform outputs = platform outputs append
-2. check
+- Unimplemented acceptance criterion: generates platform-specific code
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 8 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var platform_outputs = []
-
-for platform in ["linux", "macos", "freebsd"]:
-    for arch in ["x64", "arm64"]:
-        val output = "{platform}-{arch}"
-        platform_outputs = platform_outputs.append(output)
-
-check(platform_outputs.len() == 6)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-34; original criterion retained.
+step("Unimplemented acceptance criterion: generates platform-specific code")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-34: generates platform-specific code; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -1136,60 +764,43 @@ check(platform_outputs.len() == 6)
 
 #### compilation errors
 
-<details>
-<summary>Advanced: handles 50 compilation errors</summary>
+#### handles 50 compilation errors
 
-#### handles 50 compilation errors _(slow)_
-
-1. errors = errors append
-2. check
+- Unimplemented acceptance criterion: handles 50 compilation errors
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 7 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var errors = []
-
-for i in 0..50:
-    val error = {"file": "src/module_{i}.spl", "line": i * 10, "message": "Compilation error"}
-    errors = errors.append(error)
-
-check(errors.len() == 50)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-35; original criterion retained.
+step("Unimplemented acceptance criterion: handles 50 compilation errors")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-35: handles 50 compilation errors; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
 
 </details>
 
+#### recovers from partial failures
 
-</details>
-
-<details>
-<summary>Advanced: recovers from partial failures</summary>
-
-#### recovers from partial failures _(slow)_
-
-1. check
+- Unimplemented acceptance criterion: recovers from partial failures
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 5 lines folded for reproduction.
+Runnable source: 4 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-var total_modules = 100
-var failed_modules = 5
-var successful = total_modules - failed_modules
-
-check(successful == 95)
+# @req: REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001
+# Acceptance debt BOOTSTRAP-INTENSIVE-36; original criterion retained.
+step("Unimplemented acceptance criterion: recovers from partial failures")
+fail("acceptance harness not implemented: BOOTSTRAP-INTENSIVE-36: recovers from partial failures; see doc/08_tracking/bug/bootstrap_intensive_acceptance_harness_fabricated_evidence_2026-12-01.md")
 ```
-
-</details>
-
 
 </details>
 
@@ -1199,9 +810,64 @@ check(successful == 95)
 |--------|------:|
 | Total scenarios | 36 |
 | Active scenarios | 36 |
-| Slow scenarios | 36 |
+| Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
 
 
 </details>
+
+<!-- sspec-maintain:traceability:start -->
+## Traceability
+
+Requirements covered by the scenarios in this manual:
+
+- `REQ-COMPILER-COMPILER_BOOTSTRAP_INTENSIVE-001`
+<!-- sspec-maintain:traceability:end -->
+
+<!-- sspec-maintain:provenance:start -->
+## Generation history
+
+- Canonical SPipe generation for source `7547262d45a223d71d17ae9df54073b098ecf778e301ca54861ad59c923046cc`; maintenance tool `1`, rules `ssdoc-rules/1`.
+
+Source SHA-256: `7547262d45a223d71d17ae9df54073b098ecf778e301ca54861ad59c923046cc`.
+<!-- sspec-maintain:provenance:end -->
+
+<!-- sspec-maintain:scorecard:start -->
+## SSpec documentization scorecard
+
+Source SHA-256: `7547262d45a223d71d17ae9df54073b098ecf778e301ca54861ad59c923046cc`  
+Analyzer: `1`; rules: `ssdoc-rules/1`  
+Raw score: **79/100**; effective score: **49/100**; blockers: **1**.
+
+SSpec documentization score: 49/100
+source: 02_integration/compiler/bootstrap_intensive_spec.spl
+mirror: doc/06_spec/02_integration/compiler/bootstrap_intensive_spec.md (current)
+findings: 7 blockers: 1
+  narrative=80 structure=100 oracle=50
+  traceability=100 evidence=70 coverage=100 maintainability=65
+  cache=not-used suppressed=0
+  lint-owned related rules=SPIPE001,SPIPE002,SPIPE003,SPIPE004,SPIPE005,SPIPE006,SPIPE007
+  raw=79; blocker cap makes effective=49
+02_integration/compiler/bootstrap_intensive_spec.spl:1:1: advice SSDOC-MNT-001 [maintainability] (-15): multiple scenarios form a flat, unfolded presentation
+  why: Long flat dumps obscure the primary workflow.
+  improve: Group secondary detail and keep the primary workflow visible.
+02_integration/compiler/bootstrap_intensive_spec.spl:1:1: warning SSDOC-NAR-001 [narrative] (-20): missing authored purpose and audience
+  why: Readers need scope, audience, and intent before executable detail.
+  improve: Add authored purpose, scope, and audience facts.
+02_integration/compiler/bootstrap_intensive_spec.spl:1:1: blocker SSDOC-ORA-001 [oracle] (-50): no real executed assertion or compiler oracle
+  why: A passing-looking document without an oracle is not conformance evidence.
+  improve: Replace placeholders with an observable production assertion.
+02_integration/compiler/bootstrap_intensive_spec.spl:21:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'validates prebuilt runtime' has no retained capture or evidence
+  why: Professional manuals need retained observable evidence.
+  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
+02_integration/compiler/bootstrap_intensive_spec.spl:27:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'checks runtime version' has no retained capture or evidence
+  why: Professional manuals need retained observable evidence.
+  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
+02_integration/compiler/bootstrap_intensive_spec.spl:34:1: warning SSDOC-EVD-001 [evidence] (-10): visible scenario 'compiles core modules' has no retained capture or evidence
+  why: Professional manuals need retained observable evidence.
+  improve: Capture typed user/operator-facing evidence or explain why the oracle is complete.
+doc/06_spec/02_integration/compiler/bootstrap_intensive_spec.md:1:1: warning SSDOC-MNT-008 [maintainability] (-20): manual is missing: purpose, audience, scope, assumptions/preconditions, unsupported/limitations
+  why: A test dump is not a complete professional specification manual.
+  improve: Author the missing facts in SSpec and regenerate through canonical SPipe docgen.
+<!-- sspec-maintain:scorecard:end -->

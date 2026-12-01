@@ -1,3 +1,24 @@
+"""
+## Purpose and audience
+Reader-pin GC authority refusal acceptance for compiler-cache maintainers. The fixture
+uses canonical absolute, exclusively claimed roots while retaining the original
+positive and hostile-input oracles. This is test portability debt repair.
+
+## Operator workflow
+Review and admit a supported descriptor-bound cache host provider before running
+this spec. Inspect the original typed root/publication failure before any
+secondary digest or readback assertion. Preserve the owned fixture on failure.
+
+## Compatibility and limitations
+Functional status is UNVERIFIED. The selected P1 Windows producer6a34e043
+(recorded source156d68b87ed07d900f0ee4b354a390bd026bf5f0) has an explicitly
+unsupported cache-host authority seam. These known unsupported cases have not
+been rerun. NativeC Windows implementation presence is not RC71 qualification;
+a supported NativeC provider and immutable candidate binding remain pending.
+No permission bypass, fallback, production API change or in-development product
+tag is introduced. Current manual generation is source metadata, not testPASS.
+Tracking: doc/08_tracking/bug/cache_authority_fixture_roots_nonportable_2026_12_01.md
+"""
 # Purpose: exercise the production reader-pin owner while proving that the
 # incomplete GC host primitive cannot be promoted into deletion authority.
 # @req REQ-CSM-008 REQ-CSM-012 REQ-CSM-024
@@ -14,7 +35,22 @@ use common.cache_host_authority_v1.{
     cache_host_open_root_v1, cache_host_close_root_v1,
 }
 
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists, file_delete}
+
 extern fn rt_getpid() -> i64
+
+# Own only a newly claimed absolute fixture root; preserve preexisting paths.
+fn reader_gc_owned_root(suffix: text) -> Result<text, text>:
+    val root = path_absolute(get_temp_dir() + "/simple-reader_gc-{rt_getpid()}-" + suffix).replace("\\", "/")
+    if file_exists(root) or is_dir(root) or not file_create_exclusive(root + ".claim", "owned cache fixture\n"):
+        return Err("existing cache fixture must be preserved")
+    if not dir_create_all(root) or not dir_is_real_no_follow(root):
+        return Err("owned cache fixture root creation failed")
+    Ok(root)
+
 
 fn digest(label: text) -> text: sha256_text(label)
 
@@ -44,9 +80,7 @@ fn release_pin(pin: DirectReadPinV1) -> i64:
 describe "reader pin GC guard":
     it "validates a real pin but refuses the non-generation-bound GC barrier":
         step("Create a real host pin and revalidate every bound identity field")
-        val root_path = "/tmp/simple-reader-pin-gc-guard-{rt_getpid()}"
-        dir_remove_all(root_path)
-        expect(dir_create_all(root_path)).to_equal(true)
+        val root_path = reader_gc_owned_root("guard").unwrap()
         val manifest = digest("manifest")
         val pin = acquire_pin(root_path, 8, 6, manifest, 100)
         expect(reader_pin_authority(pin).opaque_handle > 0).to_equal(true)
@@ -83,11 +117,10 @@ describe "reader pin GC guard":
             Err(ReaderPinGcGuardError.Released))
         expect(guard.close()).to_equal(false)
         dir_remove_all(root_path)
+        expect(file_delete(root_path + ".claim")).to_equal(true)
 
     it "does not mistake caller generation or stale pin fields for host authority":
-        val root_path = "/tmp/simple-reader-pin-gc-mismatch-{rt_getpid()}"
-        dir_remove_all(root_path)
-        expect(dir_create_all(root_path)).to_equal(true)
+        val root_path = reader_gc_owned_root("mismatch").unwrap()
         val pin = acquire_pin(root_path, 12, 9, digest("current"), 200)
         var stale_guard = reader_pin_gc_guard_open(root_path, 12, 8).unwrap()
         expect(stale_guard.validate_live_pin_identity(pin, 201)).to_equal(
@@ -97,6 +130,7 @@ describe "reader pin GC guard":
         expect(stale_guard.close()).to_equal(true)
         expect(release_pin(pin)).to_equal(0)
         dir_remove_all(root_path)
+        expect(file_delete(root_path + ".claim")).to_equal(true)
 
     it "keeps old packs and mature orphans ineligible without complete root authority":
         step("Check two-generation and grace arithmetic as advisory facts only")
@@ -114,9 +148,12 @@ describe "reader pin GC guard":
         expect(reader_pin_gc_retired_generation_must_retain()).to_equal(true)
 
     it "rejects invalid epochs and absent roots before creating a guard":
-        val absent = "/tmp/simple-reader-pin-gc-absent-{rt_getpid()}"
-        dir_remove_all(absent)
+        val owned = reader_gc_owned_root("absent-parent").unwrap()
+        val absent = owned + "/never-created"
+        expect(is_dir(absent)).to_equal(false)
         expect(reader_pin_gc_guard_open(absent, 8, 1)).to_equal(
             Err(ReaderPinGcGuardError.RootUnavailable))
         expect(reader_pin_gc_guard_open(absent, 9, 1)).to_equal(
             Err(ReaderPinGcGuardError.InvalidInput))
+        dir_remove_all(owned)
+        expect(file_delete(owned + ".claim")).to_equal(true)

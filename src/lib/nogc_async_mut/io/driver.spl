@@ -27,6 +27,7 @@ driver.close()
 """
 
 use std.io.net_backend.{NetBackendCapabilities, net_backend_capabilities}
+use std.nogc_async_mut.io.time_ops.{sleep_ms}
 
 val ERR_UNSUPPORTED: i64 = -38
 
@@ -45,6 +46,16 @@ val _OP_UDP_RECV: i64 = 12
 val _OP_UDP_SEND: i64 = 13
 val _OP_UDP_BIND: i64 = 14
 val _OP_SEND_BYTES: i64 = 15
+
+# One timer wait may use only the remaining caller budget and the next
+# deadline. The helper is private; source-context tests supply exact clocks.
+fn io_timer_wait_budget_ms_v1(started_ms: i64, observed_ms: i64, deadline_ms: i64, timeout_ms: i64) -> i64:
+    val timer_remaining = if deadline_ms > observed_ms: deadline_ms - observed_ms else: 0
+    if timeout_ms < 0:
+        return timer_remaining
+    val elapsed = if observed_ms > started_ms: observed_ms - started_ms else: 0
+    val caller_remaining = if timeout_ms > elapsed: timeout_ms - elapsed else: 0
+    if timer_remaining < caller_remaining: timer_remaining else: caller_remaining
 
 @unsafe(reason: "raw accepted descriptor; negative sentinel conflates timeout and failure", capabilities: [ffi])
 extern fn rt_io_tcp_accept_timeout(fd: i64, ms: i64) -> i64
@@ -614,16 +625,21 @@ class IoDriver:
         val total = self._p_id.len()
         if total == 0 or max <= 0:
             return 0
+        val poll_started_ms = self._now_ms()
 
         # Compute effective epoll wait timeout: avoid blocking when non-epoll ops
         # can make immediate progress, and respect earliest pending timer.
         var has_immediate = false
         var has_timer = false
         var min_timer_ms: i64 = 0
+        var min_timer_deadline_ms: i64 = 0
+        var timer_only = true
         var now_ms: i64 = -1
         var scan = 0
         while scan < total:
             val sot = self._p_type[scan]
+            if sot != _OP_TIMEOUT:
+                timer_only = false
             if sot == _OP_TIMEOUT:
                 if now_ms < 0:
                     now_ms = self._now_ms()
@@ -633,6 +649,7 @@ class IoDriver:
                 elif not has_timer or rem < min_timer_ms:
                     has_timer = true
                     min_timer_ms = rem
+                    min_timer_deadline_ms = self._p_time[scan]
             elif sot != _OP_ACCEPT and sot != _OP_RECV and sot != _OP_SEND and sot != _OP_SEND_BYTES and sot != _OP_UDP_RECV:
                 has_immediate = true
             scan = scan + 1
@@ -641,8 +658,7 @@ class IoDriver:
         if has_immediate:
             ev_timeout = 0
         elif has_timer:
-            if ev_timeout < 0 or min_timer_ms < ev_timeout:
-                ev_timeout = min_timer_ms
+            ev_timeout = io_timer_wait_budget_ms_v1(poll_started_ms, self._now_ms(), min_timer_deadline_ms, timeout_ms)
 
         var ready_fds: [i64] = []
         var ready_modes: [i64] = []
@@ -656,6 +672,10 @@ class IoDriver:
                     ready_fds.push(ready_fd)
                     ready_modes.push(rt_event_loop_poll_get_ready(ri))
                 ri = ri + 1
+        elif timer_only and has_timer and ev_timeout > 0:
+            # No descriptor has initialized the event loop. Wait once through
+            # the existing host-time owner rather than busy-polling timers.
+            sleep_ms(ev_timeout)
 
         var write_idx = 0
         var i = 0
@@ -832,8 +852,9 @@ class IoDriver:
                 continue
 
             elif ot == _OP_TIMEOUT:
-                if now_ms < 0:
-                    now_ms = self._now_ms()
+                # A preceding native/fallback wait or I/O call may have moved
+                # time past the deadline; never reuse the pre-wait sample.
+                now_ms = self._now_ms()
                 if now_ms >= self._p_time[i]:
                     self._complete(oid, 0, 0, "")
                     i = i + 1

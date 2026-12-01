@@ -16,6 +16,7 @@ use std.test_runner.test_manifest.{
 }
 use std.test_runner.test_manifest_scanner.{manifest_full_scan, manifest_incremental_update}
 use std.nogc_sync_mut.test_runner.{test_level_of_path}
+use std.test_runner.fixture_discovery.{fixture_directory_is_selected, fixture_path_is_excluded}
 
 # =========================================================================
 # ANSI Stripping
@@ -290,7 +291,9 @@ pub fn discover_test_files_fast_with_manifest_path(
 
     # Fast path: filter manifest entries in-memory
     val start = time_now_unix_micros()
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
     var test_files: [text] = []
+    var excluded_fixtures = 0
 
     for entry in manifest.entries:
         # Path prefix filter
@@ -299,6 +302,10 @@ pub fn discover_test_files_fast_with_manifest_path(
 
         # Level filter
         if not manifest_entry_matches_level(entry, options.level):
+            continue
+
+        if fixture_path_is_excluded(entry.path, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
             continue
 
         # Skip @skip/@pending unless --only-skipped
@@ -366,6 +373,8 @@ pub fn discover_test_files_fast_with_manifest_path(
     val elapsed = time_now_unix_micros() - start
     val elapsed_ms = elapsed / 1000
     print "  Discovery: {elapsed_ms}ms (from manifest, {manifest.entries.len()} indexed)"
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
 
     test_files
 
@@ -415,11 +424,16 @@ fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]:
     # Check if we need content-based filtering at all
     # Always need content if filtering slow tests (default behavior)
     val needs_content = options.list_ignored or options.only_slow or options.only_skipped or options.tag != "" or not options.run_all
+    val fixture_directory_selected = fixture_directory_is_selected(base_path)
     var test_files: [text] = []
+    var excluded_fixtures = 0
     for f in all_files:
         if not is_test_file(f):
             continue
         if not matches_level(f, options.level):
+            continue
+        if fixture_path_is_excluded(f, fixture_directory_selected):
+            excluded_fixtures = excluded_fixtures + 1
             continue
         # Read file content once for @skip check and content-based filters
         val content = read_file_content(f)
@@ -495,6 +509,8 @@ fn discover_test_files_slow(base_path: text, options: TestOptions) -> [text]:
     if options.seed_set:
         test_files = shuffle_files(test_files, options.seed)
 
+    if excluded_fixtures > 0:
+        print "  Excluded by directory convention, NOT run: fixtures={excluded_fixtures} file(s) (name the fixtures directory or file to run controls)"
     test_files
 
 # =========================================================================
