@@ -127,6 +127,9 @@ here.
     todo 611 seed commits between the baseline rev and this base, not from this fix (`b142bc15e76`, the only change to that spec in range).
 - Native: `native-build main.spl --target aarch64-unknown-linux-gnu` with the staged seed prints
   every fixture line correctly. The baseline fails the same build on the HIR error.
+- Re-sweep on the final seed: same verdicts. One exception, `test/03_system/feature/app/easy_fix_spec.spl`,
+  hit SIGSEGV (rc=139) once under the 4-way parallel sweep. Run alone 3 times on each seed, it gives
+  66/1 on both, so it is a load-dependent flake and not this change.
   - `SIMPLE_JIT_SPEC_ENTRY=1` cranelift-jit lane: same as above, and also
     `test/01_unit/compiler/mir/loop_resource_account_v1_spec.spl`. It aborted on the baseline
     (`called unwrap on Err`, rc=134) because `account.reserve(5, blocks: 1, edges: 2, output_bytes: 2)`
