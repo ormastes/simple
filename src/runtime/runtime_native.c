@@ -6415,7 +6415,13 @@ static int rt_core_enum_eq(
  * int, special, string). Returns 0/1 when decided, -1 when the operands may be
  * containers and the caller must compare them structurally. */
 static int rt_core_eq_leaf(int64_t left, int64_t right) {
-    if (left == right) return 1;
+    if (left == right) {
+        /* One handle to a heap-boxed NaN is still unequal to itself, as `==`
+         * on f64 is (Rust twin: value_eq_inner). Raw non-heap words keep the
+         * identity answer. */
+        RtCoreFloat* same = rt_core_as_heap_float(left);
+        return !(same && isnan(same->value));
+    }
     if (rt_core_is_float(left) || rt_core_is_float(right)) {
         return rt_core_is_float(left) && rt_core_is_float(right) &&
             rt_core_as_float(left) == rt_core_as_float(right);

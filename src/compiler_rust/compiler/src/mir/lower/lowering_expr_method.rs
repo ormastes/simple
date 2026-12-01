@@ -2298,6 +2298,20 @@ impl<'a> MirLowerer<'a> {
             })?;
         }
 
+        // `[T].reduce(init, f)` / `.fold(init, f)`: `rt_array_reduce` seeds the
+        // accumulator with `init` and hands it to the closure as a tagged
+        // RuntimeValue, so a scalar init is boxed by its static type here, as
+        // for an `any` parameter. Raw, `reduce(5.0, ..)` read 5.0's bit
+        // pattern as an int and `[i64].reduce(10, ..)` started from a
+        // different word; the codegen arg table boxes no reduce argument. See
+        // doc/08_tracking/bug/array_reduce_f64_returns_box_bits_native_2026-12-01.md
+        if matches!(method, "reduce" | "fold")
+            && args.len() == 2
+            && self.receiver_is_array(receiver, receiver_local_ty)
+        {
+            arg_regs[0] = self.box_arg_for_any_param(arg_regs[0], &args[0])?;
+        }
+
         // Two-arg string `index_of(needle, start)`: byte-offset search from
         // `start` via the existing `rt_text_find(value, needle, start)`
         // runtime primitive (present in all three runtimes, previously
