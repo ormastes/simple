@@ -519,7 +519,7 @@ use std.nogc_sync_mut.text_layout.font_rasterizer.{
     rt_font_glyph_advance
 }
 use std.nogc_sync_mut.text_layout.font_vector_data.{vf_glyph_commands, vf_glyph_width}
-use std.nogc_sync_mut.text_layout.font_advance_layout.{font_batch_apply_advances}
+use std.nogc_sync_mut.text_layout.font_advance_layout.{font_batch_apply_advances, font_batch_center_marks, font_text_has_cluster_extend}
 use std.nogc_sync_mut.io.font_sffi.{font_face_ascent, free_font, font_face_identity, font_face_is_live, load_font}
 use std.nogc_sync_mut.sffi.io.{file_read_bytes, file_exists}
 use std.nogc_sync_mut.io.env_ops.{env_get}
@@ -529,7 +529,7 @@ use std.nogc_sync_mut.io.time_ops.{rt_time_now_micros}
 # a 3-character string 6 times and read phantom zero codepoints past the end —
 # inflating every non-ASCII advance array, width, and rendered run.
 # See doc/08_tracking/bug/live_lane_inline_text_measure_counts_utf8_bytes_2026-08-11.md
-use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len}
+use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len, codepoint_is_cluster_extend}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
 use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, SfntLcdGlyph, SfntLcdOutline}
 use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned}
@@ -3358,6 +3358,7 @@ class FontRenderer:
         var boundaries: [i64] = [0; content_len + 1]
         var cumulative: i64 = 0
         var prev_cp = -1
+        var mark_start = -1
         var ci = 0
         # Slot resolved ONCE for the whole run. Every `self.<field>` read and
         # every `_adv_ascii_slot` identity comparison used to happen per
@@ -3369,6 +3370,16 @@ class FontRenderer:
         var slot = if _run_identity != "": _adv_ascii_slot(_run_identity, font_size) else: -1
         while ci < content_len:
             val cp = content_cps[ci] as i32
+            # A combining mark takes no advance and no kern (Chrome 159 /
+            # HarfBuzz zero a mark's advance and attach it over its base);
+            # `prev_cp` stays on the base so the base kerns with the next
+            # spacing glyph.
+            if cp >= 0x0300 and codepoint_is_cluster_extend(cp as i64):
+                boundaries[ci] = cumulative
+                if mark_start < 0:
+                    mark_start = ci
+                ci = ci + 1
+                continue
             # Kerning is a MILLI-pixel quantity as of round 13
             # (`horizontal_kern_milli`), so it enters the cumulative directly
             # rather than x1000. It is attributed to the PRECEDING glyph
@@ -3387,6 +3398,15 @@ class FontRenderer:
                     _kern_cache_store_slot(slot, prev_cp, cp, kern_live)
                     cumulative = cumulative + (kern_live as i64)
             boundaries[ci] = cumulative
+            # The base's kern with this glyph belongs to the base, not to the
+            # marks between them: their pens move with it, so each mark's step
+            # stays exactly 0 (a negative step fails `font_batch_apply_advances`).
+            if mark_start >= 0:
+                var mk = mark_start
+                while mk < ci:
+                    boundaries[mk] = cumulative
+                    mk = mk + 1
+                mark_start = -1
             # The slot cache stores MILLI-pixels (see `get_glyph_advance_milli`),
             # so this is still exactly one lookup per character.
             val adv_memo = _adv_cache_lookup_slot(slot, cp)
@@ -4540,6 +4560,10 @@ class FontRenderer:
         # A tile plan draws the phase-0 cell: a phase cell is a whole glyph.
         if self.staged_valid and not self.tile_plan_mode:
             self._lcd_apply_pen_phases(content, advance_widths, config.size, pen_origin_milli, size_milli, letter_milli, word_milli)
+        if self.staged_valid and font_text_has_cluster_extend(content):
+            var mark_quads = self.staged_quads
+            font_batch_center_marks(content, advance_widths, mark_quads)
+            self.staged_quads = mark_quads
 
     # Single-aggregate return (was `(CachedGlyph, GlyphCache)`); the cache half
     # now updates `self.cache` in place — see get_glyph above for the channel
