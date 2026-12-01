@@ -169,7 +169,9 @@ Cancelling a task whose worker runs: the spawn registers a task cleanup that
 detaches the worker into `HostWorkerBudget.detached`, where it still counts
 against `n` until a later poll joins it (live OS threads never exceed `n`).
 The slot is freed before `join()`, so a raising body does not leak it. Tasks
-that find every slot taken park on `waiters` and a freed slot wakes one
+that find every slot taken park on `waiters` and a freed slot wakes one (a
+parked task cancelled before its poll hands the wake on; detached workers are
+reaped with `free()`, never `join()`, which would re-raise a panicked body)
 (200 x 5 ms tasks on 2 workers: 6.6 s -> 1.3 s); one backoff counter on the
 budget yields, then sleeps 1 ms once per `n` empty polls after 64. Trap: a
 worker `panic` reaches the joiner as a non-panic error, so `expect_panic`

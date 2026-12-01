@@ -37,6 +37,9 @@ pub fn _host_run_result_publish<T>(f: fn() -> Result<T, text>, cell: HostFuture<
         case Err(message): cell.fail(AsyncError.JoinError(message))
     1
 
+# Cleanup resource id of a parked task (worker cleanups use thread ids).
+val HOST_WORKER_PARK_CLEANUP_ID: i64 = -1
+
 class HostWorkerBudget:
     """Worker threads of one multi-threaded runtime.
 
@@ -64,11 +67,14 @@ class HostWorkerJob<T>:
     thread runtime's isolation rules (captured class cells are shared).
     `released` makes the slot release idempotent: the completing poll joins
     the worker, a cancelled task's cleanup detaches it, whichever runs first.
+    `parked` is set while the task waits on `HostWorkerBudget.waiters` with a
+    cleanup registered that hands its wake on if it is cancelled first.
     """
     thread: Option<ThreadHandle>
     result: HostFuture<T>
     body: fn() -> i64
     released: bool
+    parked: bool
 
 fn _host_worker_wake_waiter(budget: HostWorkerBudget):
     """Wake the first parked task that is still live."""
@@ -78,9 +84,22 @@ fn _host_worker_wake_waiter(budget: HostWorkerBudget):
         if waiter.wake():
             return
         if waiter.is_live():
-            # Ready queue full: keep it parked and stop; the next release retries.
+            # Ready queue full: keep it parked; the next poll of any worker task
+            # retries while a slot is free (`_host_worker_retry_waiters`).
             budget.waiters = [waiter] + budget.waiters
             return
+
+fn _host_worker_pass_wake(budget: HostWorkerBudget) -> i64:
+    """Cleanup of a parked task: if it is cancelled after being woken but
+    before its poll, the freed slot it was woken for goes to the next waiter."""
+    _host_worker_wake_waiter(budget)
+    1
+
+fn _host_worker_retry_waiters(budget: HostWorkerBudget):
+    """Wake a parked task when a slot is free. Covers a wake that failed on a
+    full ready queue, which no later release may retry."""
+    if budget.waiters.len() > 0 and budget.in_flight + budget.detached.len() < budget.limit:
+        _host_worker_wake_waiter(budget)
 
 fn _host_worker_reap(budget: HostWorkerBudget):
     """Release every detached worker that has finished, freeing its slot.
@@ -169,8 +188,12 @@ fn _host_worker_poll<T>(job: HostWorkerJob<T>, cell: HostFuture<T>, budget: Host
     match _host_current_context(scheduler):
         case Some(context):
             var live = context
+            _host_worker_retry_waiters(budget)
             match job.thread:
                 case None:
+                    if job.parked:
+                        live.unregister_cleanup(HOST_WORKER_PARK_CLEANUP_ID)
+                        job.parked = false
                     _host_worker_reap(budget)
                     if budget.in_flight + budget.detached.len() < budget.limit:
                         val spawned = thread_spawn(job.body)
@@ -181,9 +204,13 @@ fn _host_worker_poll<T>(job: HostWorkerJob<T>, cell: HostFuture<T>, budget: Host
                             _host_worker_release(job, budget, false)
                             return _host_publish_worker_result(job, cell)
                     elif budget.in_flight > 0:
-                        # A running worker's join will wake this task.
-                        budget.waiters.push(live)
-                        return 0
+                        # A running worker's join will wake this task; if it is
+                        # cancelled before its poll, the cleanup passes the wake on.
+                        if live.register_cleanup(HOST_WORKER_PARK_CLEANUP_ID, \: _host_worker_pass_wake(budget)):
+                            job.parked = true
+                            budget.waiters.push(live)
+                            return 0
+                        _host_worker_backoff(budget)
                     else:
                         _host_worker_backoff(budget)
                     if live.wake():
@@ -357,7 +384,7 @@ class HostRuntime:
         """
         if not self.is_multi_threaded():
             return self._schedule_handle<T>(priority, body, cell)
-        val job = HostWorkerJob(thread: None, result: target, body: body, released: false)
+        val job = HostWorkerJob(thread: None, result: target, body: body, released: false, parked: false)
         val budget = self.worker_budget
         val scheduler = self.scheduler
         self._schedule_handle<T>(priority, \: _host_worker_poll(job, cell, budget, scheduler), cell)
