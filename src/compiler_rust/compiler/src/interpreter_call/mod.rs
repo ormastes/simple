@@ -280,6 +280,74 @@ fn mangled_static_owner_class<'a>(name: &str, classes: &'a HashMap<String, Arc<C
     })
 }
 
+/// Static method `method` of the class the calling module's import binds to
+/// `class`: walks the module's import binding (and re-export facades, bounded)
+/// to the declaring owner and takes that owner's `<identity>__method`.
+fn imported_class_static(
+    class: &str,
+    method: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Option<Arc<FunctionDef>> {
+    let current = CURRENT_EXEC_MODULE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_else(|| Arc::from("<entry>"));
+    let (mut owner, mut source) =
+        crate::interpreter::owner_bindings(&current).and_then(|b| b.get(class).map(std::borrow::Cow::into_owned))?;
+    for _ in 0..16 {
+        let identity = crate::interpreter::flatten_owner_mangled_name(&owner, &source);
+        if let Some(def) = functions.get(&format!("{identity}__{method}")) {
+            return Some(Arc::clone(def));
+        }
+        let (next_owner, next_source) =
+            crate::interpreter::owner_bindings(&owner).and_then(|b| b.get(&source).map(std::borrow::Cow::into_owned))?;
+        if next_owner == owner && next_source == source {
+            return None;
+        }
+        owner = next_owner;
+        source = next_source;
+    }
+    None
+}
+
+/// Static method `Class__m` of a class whose name several modules declare.
+/// Registration then stores each one under its owner identity
+/// (`<identity>__m`), so the bare `Class__m` names none of them. The class the
+/// calling scope binds to `Class` (its import) picks the owner. With no
+/// binding in scope and two or more owner-mangled candidates the reference is
+/// ambiguous, which is an error rather than "not found". `None` when `name`
+/// is not such a reference.
+fn scoped_static_function(
+    name: &str,
+    functions: &HashMap<String, Arc<FunctionDef>>,
+) -> Result<Option<Arc<FunctionDef>>, CompileError> {
+    for (at, _) in name.match_indices("__") {
+        let (class, method) = (&name[..at], &name[at + 2..]);
+        if class.is_empty() || method.is_empty() {
+            continue;
+        }
+        if let Some(def) = imported_class_static(class, method, functions) {
+            return Ok(Some(def));
+        }
+        let suffix = format!("__{name}");
+        let mut owners: Vec<&str> = functions
+            .keys()
+            .filter(|key| key.starts_with(crate::interpreter::FLATTEN_OWNER_SYMBOL_PREFIX) && key.ends_with(&suffix))
+            .map(String::as_str)
+            .collect();
+        if owners.len() > 1 {
+            owners.sort_unstable();
+            return Err(CompileError::semantic_with_context(
+                format!("reference to `{name}` is ambiguous: {} modules declare class `{class}`", owners.len()),
+                ErrorContext::new()
+                    .with_code(codes::UNDEFINED_FUNCTION)
+                    .with_help(format!("import one `{class}` into this module, or qualify the call through the module that declares it"))
+                    .with_note(format!("candidates: {}", owners.join(", "))),
+            ));
+        }
+    }
+    Ok(None)
+}
+
 /// Score of `value` against a parameter type `ty` that mentions one of the
 /// type parameters in scope for the candidate (`params`), or `None` when the value's
 /// outer shape rejects it. The parameter itself matches anything; the shape
@@ -1916,6 +1984,21 @@ fn evaluate_identifier_user_call(
     if crate::interpreter::interpreter_module::force_lazy_import_for(name, env, functions, classes)? {
         refuse_reevaluation(name, "lazy-import retry", &pre_evaluated)?;
         return evaluate_identifier_user_call(name, args, env, functions, classes, enums, impl_methods);
+    }
+
+    // `Box__make(..)` where several modules declare `class Box`: each Box is
+    // registered under its owner identity, so no bare `Box__make` exists. Follow
+    // the class `Box` names in the calling scope.
+    if let Some(def) = scoped_static_function(name, functions)? {
+        refuse_reevaluation(name, "owner-scoped static method", &pre_evaluated)?;
+        let callee = Value::Function {
+            name: name.clone(),
+            def,
+            captured_env: Env::shared_empty(),
+        };
+        if let Some(result) = call_value_as_callable_once(callee, args, &mut pre_evaluated, env, functions, classes, enums, impl_methods)? {
+            return Ok(result);
+        }
     }
 
     // If we reach here with an identifier name, the function is not found

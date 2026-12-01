@@ -350,3 +350,28 @@ Evidence (static method follow-up). The seed is
   - parity; RSS 1295 MB on both
   - genscore run 1 overlapped the spec run (wall 60.7 s against 35.9 s
     CPU). Runs 2 and 3 alone still show parity.
+
+## Two modules declaring `class Box`: `Box__make` not found (2026-12-01)
+
+Fixed on the interpreter lane. Seed `simple-local-20261201-genscore.exe`
+reproduced `error[E1002]: function `Box__make` not found` when `pa` and `pb`
+both declare `class Box` with `static fn make`, for a call from the importer of
+either (the dot form `Box.make(..)` worked).
+
+Root cause: registration (`evaluation_helpers.rs`) names a static method
+`<identity>__make`, where `identity` is the bare class name only for a class no
+other module owns, and the owner-mangled `__spl_flat_<stem>_<hash>__Box`
+otherwise. With a collision no bare `Box__make` is registered at all, and the
+call path had no step that mapped `Box__make` back through the caller's import.
+
+Fix (`interpreter_call/mod.rs`): before the E1002 error, `scoped_static_function`
+splits the name at each `__`; `imported_class_static` follows the calling
+module's import binding for `Box` (re-export facades, bounded to 16 hops) to the
+declaring owner and calls that owner's `<identity>__make`. Selection is by the
+caller's own import, not by span. With no binding in scope and two or more
+owner-mangled `..__Box__make` candidates the call is rejected as
+"reference to `Box__make` is ambiguous: N modules declare class `Box`".
+The failure-path only; no hot path is touched, so no perf measurement was taken.
+
+Tests: `compiler/tests/interpreter_dup_class_static_mangled_call.rs` (3).
+Not covered: the JIT lane (still demotes), enum statics.
