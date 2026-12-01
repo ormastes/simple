@@ -35,9 +35,9 @@ fn publication_fake(script: text, packet: ThreePayloadDurablePublicationPacketV1
     l78_fake_publication_port_v4(script, 51, attempt,
         L78LimitsV4(max_items: 32, max_bytes: 16777216, max_steps: 8), seed)
 
-fn commit_publication(owner: L78FakePublicationPortV4,
+fn commit_publication(owner: L78PublicationPortV4,
         packet: ThreePayloadDurablePublicationPacketV1
-) -> L78OwnedResultV4<L78FakePublicationPortV4, L78PublishReceiptV4>:
+) -> L78OwnedResultV4<L78PublicationPortV4, L78PublishReceiptV4>:
     l78_commit_with_port_v4(owner,
         publication_input(packet, L78TokenKindV4.Namespace, 1),
         publication_input(packet, L78_KIND_SCOPE_V4, 2),
@@ -49,7 +49,8 @@ describe "U02 publication V4 four-token boundary":
     it "returns a committed receipt and updated TestDouble owner from the production runner":
         step("Forward namespace scope affected-domain and closure tokens together")
         val packet = durable_packet_v1(7, "u02-commit")
-        val committed = commit_publication(publication_fake("publish_committed", packet), packet)
+        val fake = publication_fake("publish_committed", packet)
+        val committed = commit_publication(fake, packet)
         val receipt = committed.outcome.unwrap()
         l78_expect_publication_phase_v4(receipt, L78PublicationPhaseV4.Committed)
         val token = receipt.authority.unwrap()
@@ -57,9 +58,9 @@ describe "U02 publication V4 four-token boundary":
         expect(token.kind).to_equal(L78TokenKindV4.Publication)
         expect(token.owner_instance).to_equal(51)
         expect(token.attempt_digest).to_equal(l78_attempt_key_digest_v4(publication_attempt(packet)).unwrap())
-        expect(committed.owner.active_slots).to_equal([token.slot])
-        expect(committed.owner.events).to_equal(["publication.commit"])
-        expect(committed.owner.step_count).to_equal(1)
+        expect(fake.active_slots).to_equal([token.slot])
+        expect(fake.events).to_equal(["publication.commit"])
+        expect(fake.step_count).to_equal(1)
 
     it "preserves a scripted exact replay receipt with publication-kind authority":
         val packet = durable_packet_v1(7, "u02-replay")
@@ -91,8 +92,8 @@ describe "U02 publication V4 four-token boundary":
             owner.seed = seed
             val rejected = commit_publication(owner, packet)
             expect(rejected.outcome).to_equal(Err(L78BoundaryErrorV4.Rejected))
-            expect(rejected.owner.active_slots.len()).to_equal(0)
-            expect(rejected.owner.next_slot).to_equal(1)
+            expect(owner.active_slots.len()).to_equal(0)
+            expect(owner.next_slot).to_equal(1)
 
     it "rejects wrong-kind and absent-slot tokens independently at every required position":
         for position in 0..4:
@@ -137,50 +138,55 @@ describe "U02 publication V4 four-token boundary":
 
     it "distinguishes precommit conflict from postcommit Unknown without asserting an old head":
         val packet = durable_packet_v1(7, "u02-conflict-unknown")
-        val conflict = commit_publication(publication_fake("publish_conflict", packet), packet)
+        val conflict_fake = publication_fake("publish_conflict", packet)
+        val conflict = commit_publication(conflict_fake, packet)
         expect(conflict.outcome).to_equal(Err(L78BoundaryErrorV4.Conflict))
-        expect(conflict.owner.active_slots.len()).to_equal(0)
-        expect(conflict.owner.next_slot).to_equal(1)
-        val unknown = commit_publication(publication_fake("publish_unknown", packet), packet)
+        expect(conflict_fake.active_slots.len()).to_equal(0)
+        expect(conflict_fake.next_slot).to_equal(1)
+        val unknown_fake = publication_fake("publish_unknown", packet)
+        val unknown = commit_publication(unknown_fake, packet)
         expect(unknown.outcome).to_equal(Err(L78BoundaryErrorV4.Unknown))
-        expect(unknown.owner.active_slots).to_equal([1])
-        expect(unknown.owner.revoked_slots.len()).to_equal(0)
+        expect(unknown_fake.active_slots).to_equal([1])
+        expect(unknown_fake.revoked_slots.len()).to_equal(0)
         var retained = unknown.owner
         expect(retained.resolve(publication_input(packet, L78TokenKindV4.Namespace, 1),
             publication_attempt(packet))).to_equal(Err(L78BoundaryErrorV4.Unknown))
-        expect(retained.active_slots).to_equal([1])
-        expect(retained.events).to_equal(["publication.commit", "publication.resolve"])
+        expect(unknown_fake.active_slots).to_equal([1])
+        expect(unknown_fake.events).to_equal(["publication.commit", "publication.resolve"])
 
     it "returns scripted cancellation before allocating any publication state":
         val packet = durable_packet_v1(7, "u02-cancelled")
-        val cancelled = commit_publication(publication_fake("publish_cancelled", packet), packet)
+        val cancelled_fake = publication_fake("publish_cancelled", packet)
+        val cancelled = commit_publication(cancelled_fake, packet)
         expect(cancelled.outcome).to_equal(Err(L78BoundaryErrorV4.Cancelled))
-        expect(cancelled.owner.events).to_equal(["publication.commit"])
-        expect(cancelled.owner.active_slots.len()).to_equal(0)
-        expect(cancelled.owner.revoked_slots.len()).to_equal(0)
-        expect(cancelled.owner.next_slot).to_equal(1)
+        expect(cancelled_fake.events).to_equal(["publication.commit"])
+        expect(cancelled_fake.active_slots.len()).to_equal(0)
+        expect(cancelled_fake.revoked_slots.len()).to_equal(0)
+        expect(cancelled_fake.next_slot).to_equal(1)
 
     it "retains receipt-phase Unknown and resolves the exact operation to committed":
         step("Keep ownership through an uncertain commit and an exact later resolution")
         val packet = durable_packet_v1(7, "u02-resolution")
-        val unknown = commit_publication(publication_fake("publish_unknown_then_committed", packet), packet)
+        val unknown_fake = publication_fake("publish_unknown_then_committed", packet)
+        val unknown = commit_publication(unknown_fake, packet)
         val pending = unknown.outcome.unwrap()
         l78_expect_publication_phase_v4(pending, L78PublicationPhaseV4.Unknown)
         expect(pending.authority).to_be_nil()
         var owner = unknown.owner
-        val slots = owner.active_slots
+        val slots = unknown_fake.active_slots
         val exact = owner.resolve(publication_input(packet, L78TokenKindV4.Namespace, 1),
             publication_attempt(packet)).unwrap()
         l78_expect_publication_phase_v4(exact, L78PublicationPhaseV4.Committed)
         expect(exact.authority.unwrap().slot).to_equal(slots[0])
-        expect(owner.revoked_slots.len()).to_equal(0)
-        expect(owner.events).to_equal(["publication.commit", "publication.resolve"])
+        expect(unknown_fake.revoked_slots.len()).to_equal(0)
+        expect(unknown_fake.events).to_equal(["publication.commit", "publication.resolve"])
         expect(exact.operation).to_equal(publication_attempt(packet))
 
     it "rejects a different exact operation on the sole resolution attempt and retains ownership":
         for dimension in ["generation", "root", "manifest", "profile", "operation"]:
             val packet = durable_packet_v1(7, "u02-resolution-binding")
-            val unknown = commit_publication(publication_fake("publish_unknown_then_committed", packet), packet)
+            val unknown_fake = publication_fake("publish_unknown_then_committed", packet)
+            val unknown = commit_publication(unknown_fake, packet)
             var owner = unknown.owner
             var wrong = publication_attempt(packet)
             if dimension == "generation": wrong.generation = wrong.generation + 1
@@ -190,9 +196,9 @@ describe "U02 publication V4 four-token boundary":
             if dimension == "operation": wrong.operation_digest = sha256_text("other-operation")
             expect(owner.resolve(publication_input(packet, L78TokenKindV4.Namespace, 1), wrong)).to_equal(
                 Err(L78BoundaryErrorV4.StaleToken))
-            expect(owner.active_slots).to_equal([1])
-            expect(owner.revoked_slots.len()).to_equal(0)
-            expect(owner.events).to_equal(["publication.commit", "publication.resolve"])
+            expect(unknown_fake.active_slots).to_equal([1])
+            expect(unknown_fake.revoked_slots.len()).to_equal(0)
+            expect(unknown_fake.events).to_equal(["publication.commit", "publication.resolve"])
 
     it "rejects mismatched packet identity without allocating publication slots":
         for dimension in ["generation", "manifest", "operation"]:
@@ -221,7 +227,7 @@ describe "U02 publication V4 four-token boundary":
         owner.limits = limits
         val bounded = commit_publication(owner, packet)
         expect(bounded.outcome).to_equal(Err(L78BoundaryErrorV4.Bounds))
-        expect(bounded.owner.active_slots.len()).to_equal(0)
+        expect(owner.active_slots.len()).to_equal(0)
         var closed = l78_closed_publication_port_v4("no live issuer installed")
         expect(closed.commit(publication_input(packet, L78TokenKindV4.Namespace, 1),
             publication_input(packet, L78_KIND_SCOPE_V4, 2),

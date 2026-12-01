@@ -45,7 +45,8 @@ fn begin_namespace(port: L78FakeNamespacePortV4
 describe "U02 namespace V4 TestDouble owner lifecycle":
     it "captures canonical G and O roots through the production owner-returning runner":
         step("Begin a modeled namespace and retain the owner returned by root capture")
-        val begun = begin_namespace(namespace_fake("namespace_ok"))
+        val fake = namespace_fake("namespace_ok")
+        val begun = begin_namespace(fake)
         val token = begun.outcome.unwrap()
         val captured = l78_capture_roots_with_port_v4(begun.owner, token)
         var owner = captured.owner
@@ -53,15 +54,15 @@ describe "U02 namespace V4 TestDouble owner lifecycle":
         expect(roots.canonical_bytes).to_equal(namespace_seed().canonical_bytes)
         expect(roots.generation_roots.len()).to_equal(1)
         expect(roots.protected_objects[0].digest).to_equal(sha256_text("artifact"))
-        expect(owner.events).to_equal(["namespace.begin", "namespace.roots"])
+        expect(fake.events).to_equal(["namespace.begin", "namespace.roots"])
         expect(token.domain).to_equal(L78AuthorityDomainV4.TestDouble)
         val closure = owner.closure(token).unwrap()
         expect(closure.kind).to_equal(L78TokenKindV4.Closure)
         expect(closure.slot == token.slot).to_equal(false)
         expect(closure.attempt_digest).to_equal(token.attempt_digest)
         expect(owner.finish(token)).to_equal(Ok(()))
-        expect(owner.active_slots.len()).to_equal(0)
-        expect(owner.revoked_slots).to_equal([token.slot, closure.slot])
+        expect(fake.active_slots.len()).to_equal(0)
+        expect(fake.revoked_slots).to_equal([token.slot, closure.slot])
         expect(owner.abort(token)).to_equal(Err(L78BoundaryErrorV4.ExpiredToken))
 
     it "retains namespace and closure slots for Unknown finish and abort":
@@ -115,16 +116,17 @@ describe "U02 namespace V4 TestDouble owner lifecycle":
 
     it "refuses missing artifact roots and truncated streams while returning updated ownership":
         for script in ["namespace_missing_artifact", "namespace_truncated_roots"]:
-            val begun = begin_namespace(namespace_fake(script))
+            val fake = namespace_fake(script)
+            val begun = begin_namespace(fake)
             val token = begun.outcome.unwrap()
             val captured = l78_capture_roots_with_port_v4(begun.owner, token)
             expect(captured.outcome).to_equal(Err(L78BoundaryErrorV4.Incomplete))
-            expect(captured.owner.step_count).to_equal(2)
-            l78_expect_namespace_retained_v4(captured.owner, token)
+            expect(fake.step_count).to_equal(2)
+            l78_expect_namespace_retained_v4(fake, token)
             var owner = captured.owner
             expect(owner.closure(token)).to_equal(Err(L78BoundaryErrorV4.Incomplete))
             expect(owner.abort(token)).to_equal(Ok(()))
-            expect(owner.active_slots.len()).to_equal(0)
+            expect(fake.active_slots.len()).to_equal(0)
 
     it "checks real truncated bytes and a seed with a missing protected-object projection":
         for mutation in ["projection", "bytes"]:
@@ -193,29 +195,31 @@ describe "U02 namespace V4 TestDouble owner lifecycle":
 
     it "drives the whole modeled lifecycle through the owner-returning runners":
         step("begin, roots, closure, finish each return the updated owner with its Result")
-        val begun = l78_begin_namespace_with_port_v4(namespace_fake("namespace_ok"),
+        val fake = namespace_fake("namespace_ok")
+        val begun = l78_begin_namespace_with_port_v4(fake,
             CacheNamespaceModeV3.Collect, CacheNamespaceExpectedHeadV3.Genesis,
             namespace_attempt(), namespace_limits())
         val token = begun.outcome.unwrap()
         expect(token.kind).to_equal(L78TokenKindV4.Namespace)
-        expect(begun.owner.events).to_equal(["namespace.begin"])
+        expect(fake.events).to_equal(["namespace.begin"])
         val captured = l78_capture_roots_with_port_v4(begun.owner, token)
         expect(captured.outcome.unwrap().generation_roots.len()).to_equal(1)
         val closed_over = l78_closure_with_port_v4(captured.owner, token)
         val closure = closed_over.outcome.unwrap()
         expect(closure.kind).to_equal(L78TokenKindV4.Closure)
         expect(closure.slot == token.slot).to_equal(false)
-        expect(closed_over.owner.events).to_equal(
+        expect(fake.events).to_equal(
             ["namespace.begin", "namespace.roots", "namespace.closure"])
         val finished = l78_finish_with_port_v4(closed_over.owner, token)
         expect(finished.outcome).to_equal(Ok(()))
-        expect(finished.owner.active_slots.len()).to_equal(0)
-        expect(finished.owner.revoked_slots).to_equal([token.slot, closure.slot])
+        expect(fake.active_slots.len()).to_equal(0)
+        expect(fake.revoked_slots).to_equal([token.slot, closure.slot])
 
     it "returns the retained owner from every runner when finish and abort answer Unknown":
         for script in ["namespace_unknown_finish", "namespace_unknown_abort"]:
             step("Unknown must preserve the owner and its outstanding tokens")
-            val begun = l78_begin_namespace_with_port_v4(namespace_fake(script),
+            val fake = namespace_fake(script)
+            val begun = l78_begin_namespace_with_port_v4(fake,
                 CacheNamespaceModeV3.Collect, CacheNamespaceExpectedHeadV3.Genesis,
                 namespace_attempt(), namespace_limits())
             val token = begun.outcome.unwrap()
@@ -227,13 +231,14 @@ describe "U02 namespace V4 TestDouble owner lifecycle":
             else:
                 l78_abort_with_port_v4(closed_over.owner, token)
             expect(ended.outcome).to_equal(Err(L78BoundaryErrorV4.Unknown))
-            l78_expect_namespace_retained_v4(ended.owner, token)
-            expect(ended.owner.active_slots).to_contain(closure.slot)
-            expect(ended.owner.revoked_slots.len()).to_equal(0)
+            l78_expect_namespace_retained_v4(fake, token)
+            expect(fake.active_slots).to_contain(closure.slot)
+            expect(fake.revoked_slots.len()).to_equal(0)
 
     it "maps stale foreign and out-of-bounds requests to their exact boundary errors":
         step("Every runner reports the port verdict without softening it")
-        val begun = l78_begin_namespace_with_port_v4(namespace_fake("namespace_ok"),
+        val fake = namespace_fake("namespace_ok")
+        val begun = l78_begin_namespace_with_port_v4(fake,
             CacheNamespaceModeV3.Collect, CacheNamespaceExpectedHeadV3.Genesis,
             namespace_attempt(), namespace_limits())
         val issued = begun.outcome.unwrap()
@@ -245,7 +250,7 @@ describe "U02 namespace V4 TestDouble owner lifecycle":
         expect(on_stale.outcome).to_equal(Err(L78BoundaryErrorV4.StaleToken))
         val on_foreign = l78_finish_with_port_v4(on_stale.owner, foreign)
         expect(on_foreign.outcome).to_equal(Err(L78BoundaryErrorV4.ForeignToken))
-        l78_expect_namespace_retained_v4(on_foreign.owner, issued)
+        l78_expect_namespace_retained_v4(fake, issued)
         var bounded = namespace_fake("namespace_ok")
         var tight = bounded.limits
         tight.max_steps = 1
@@ -256,7 +261,7 @@ describe "U02 namespace V4 TestDouble owner lifecycle":
         val bounded_token = bounded_begun.outcome.unwrap()
         val bounded_abort = l78_abort_with_port_v4(bounded_begun.owner, bounded_token)
         expect(bounded_abort.outcome).to_equal(Err(L78BoundaryErrorV4.Bounds))
-        l78_expect_namespace_retained_v4(bounded_abort.owner, bounded_token)
+        l78_expect_namespace_retained_v4(bounded, bounded_token)
 
     it "answers Unavailable on the closed production port for every runner":
         step("A TestDouble token must never be accepted by the closed live adapter")
@@ -265,8 +270,9 @@ describe "U02 namespace V4 TestDouble owner lifecycle":
             namespace_attempt(), namespace_limits())
         val token = begun.outcome.unwrap()
         expect(token.domain).to_equal(L78AuthorityDomainV4.TestDouble)
+        val closed_port = l78_closed_namespace_port_v4("P07 has no live issuer")
         val closed_begin = l78_begin_namespace_with_port_v4(
-            l78_closed_namespace_port_v4("P07 has no live issuer"),
+            closed_port,
             CacheNamespaceModeV3.Collect, CacheNamespaceExpectedHeadV3.Genesis,
             namespace_attempt(), namespace_limits())
         expect(closed_begin.outcome).to_equal(Err(L78BoundaryErrorV4.Unavailable))
@@ -276,7 +282,7 @@ describe "U02 namespace V4 TestDouble owner lifecycle":
         expect(closed_finish.outcome).to_equal(Err(L78BoundaryErrorV4.Unavailable))
         val closed_abort = l78_abort_with_port_v4(closed_finish.owner, token)
         expect(closed_abort.outcome).to_equal(Err(L78BoundaryErrorV4.Unavailable))
-        expect(closed_abort.owner.reason).to_equal("P07 has no live issuer")
+        expect(closed_port.reason).to_equal("P07 has no live issuer")
         expect(l78_namespace_host_capability_v4()).to_equal(
             Err(L78BoundaryErrorV4.Unavailable))
 
