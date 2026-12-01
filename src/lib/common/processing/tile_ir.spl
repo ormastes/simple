@@ -909,3 +909,47 @@ export ProcessingTileF32RowMinimum
 export ProcessingTileRowReductionKind, ProcessingTileRowReductionIr, ProcessingTileRowReductionResult
 export processing_tile_row_reduction_validation_reason, processing_tile_row_reduction_has_output
 export processing_tile_row_reduction_cpu_execute
+
+# STile (Simple Tile) versioned region IR. Bump on any field or meaning change.
+val TILE_IR_VERSION: i64 = 1
+
+# Output region of a GEMM: logical shape, valid-store mask extent, and memory effects.
+struct ProcessingTileRegion:
+    version: i64
+    rows: i64
+    cols: i64
+    inner: i64
+    mask: ProcessingTileOutputRegion
+    effects: [text]
+
+# Lower a GEMM IR and a requested output rectangle to a region whose mask is the
+# request clipped to the logical output.
+fn tile_region_from_gemm(ir: ProcessingTileGemmIr,
+                         request: ProcessingTileOutputRegion) -> Result<ProcessingTileRegion, text>:
+    val checked = processing_tile_gemm_validate(ir)
+    if not checked.valid:
+        return Err(checked.reason)
+    if request.row < 0 or request.col < 0 or request.rows < 0 or request.cols < 0:
+        return Err("tile-region-invalid-request")
+    val rows = ir.left.rows
+    val cols = ir.right.cols
+    if request.row > rows or request.col > cols:
+        return Err("tile-region-request-out-of-bounds")
+    val row_end = clipped_end(request.row, request.rows, rows)
+    val col_end = clipped_end(request.col, request.cols, cols)
+    val mask = ProcessingTileOutputRegion(row: request.row, col: request.col,
+        rows: row_end - request.row, cols: col_end - request.col)
+    Ok(ProcessingTileRegion(version: TILE_IR_VERSION, rows: rows, cols: cols, inner: ir.left.cols,
+        mask: mask, effects: ["read:left", "read:right", "write:output"]))
+
+fn tile_region_validate(region: ProcessingTileRegion) -> ProcessingIrValidation:
+    if region.version != TILE_IR_VERSION:
+        return ProcessingIrValidation(valid: false, reason: "tile-region-version-mismatch")
+    val mask = region.mask
+    if mask.row < 0 or mask.col < 0 or mask.rows < 0 or mask.cols < 0:
+        return ProcessingIrValidation(valid: false, reason: "tile-region-invalid-mask")
+    if mask.row > region.rows or mask.col > region.cols or mask.rows > region.rows - mask.row or mask.cols > region.cols - mask.col:
+        return ProcessingIrValidation(valid: false, reason: "tile-region-mask-out-of-bounds")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+export TILE_IR_VERSION, ProcessingTileRegion, tile_region_from_gemm, tile_region_validate
