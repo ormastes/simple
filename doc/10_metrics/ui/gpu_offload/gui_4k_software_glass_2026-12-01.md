@@ -54,6 +54,8 @@ one clipped at the framebuffer edge) on a non-uniform backdrop, and 0 px at
 |---|---|---|---|
 | flat backdrop | 955 | 135 | 141 |
 | noisy backdrop | 953 | 702 | 737 |
+| flat, seed `2452139b6d7fa17e`, load ~60 | 1471 | 201 | 137 |
+| noisy, seed `2452139b6d7fa17e`, load ~60 | 1243 | 804 | 646 |
 
 ## Before / after: retained GUI window, 3840x2160, software
 
@@ -102,4 +104,6 @@ owner decision (vulkan 0.19-0.33x software above). `cuda` is never picked;
 explicit pins are unchanged.
 
 The 152x84 GUI ratchet (`gpu_offload_gui_perf_spec`) after the fix: vulkan
-526, cuda 1221, cuda_vulkan 1192 permille, all within budget.
+526, cuda 1221, cuda_vulkan 1192 permille (before, same seed: 1257 / 1275 /
+554), all within budget; at 152x84 the glass is a small share and these
+single runs are load noise (52-77), not a ranking.
