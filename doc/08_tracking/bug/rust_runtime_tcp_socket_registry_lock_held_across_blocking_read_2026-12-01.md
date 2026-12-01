@@ -1,7 +1,7 @@
 # Rust runtime holds the global socket lock across a blocking TCP read
 
 **Date:** 2026-12-01
-**Status:** OPEN
+**Status:** FIXED (pending review) — branch `work/fix-rust-runtime-tcp-lock-20261201`, see "Fix (2026-12-01)"
 **Severity:** High (any two threads that share the Rust-runtime socket API can deadlock)
 **Component:** `src/compiler_rust/runtime/src/value/net.rs`, `net_tcp.rs` (Rust runtime)
 
@@ -84,3 +84,92 @@ not reproduce them with a default seed:
 Until this is understood, check the `simple_native` binary size, or look for
 `simple-isolated` / `src/value/net_tcp.rs` strings in it, before you trust a
 suite receipt.
+
+## Fix (2026-12-01)
+
+`SocketEntry` now stores `Arc<TcpStream>`, `Arc<TcpListener>` and
+`Arc<UdpSocket>` (the pre-listen `TcpSocket` stays owned because `listen`
+consumes it). A new `socket_arc!` clones the `Arc` under `SOCKET_REGISTRY`
+with a named guard that is dropped explicitly. `with_socket!` and
+`with_socket_mut!` are built on it, so `$body` and `$error_ret` run without
+the lock. I/O goes through `&TcpStream` (`Read`/`Write` are implemented for
+it), so no per-socket mutex was added and the code stays lockless by default.
+Concurrent I/O on one handle now has plain fd semantics, the same as core-C.
+
+Audit of every registry user:
+
+| site | blocking? | change |
+|---|---|---|
+| all `with_socket!`/`with_socket_mut!` users (tcp read/write/flush/peek/read_line/drain_line/write_text_read_exact_len, udp `native_udp_*`, timeout setters) | yes | fixed by the macro |
+| `native_tcp_accept` (direct lock) | yes, `accept` | `socket_arc!` |
+| `rt_io_udp_recv`, `_recv_from`, `_send`, `_send_to`, `_local_addr`, `_set_nonblocking`, `_set_multicast_loop`, multicast membership (direct lock) | recv/send yes | `socket_arc!` |
+| `rt_io_tcp_local_addr` | **self-deadlock**: the error closure re-entered `with_socket!` while the outer guard was alive, so it hung on any stream handle | fixed by the macro |
+| `rt_io_tcp_accept_timeout`, `rt_io_tcp_set_nonblocking`, bind/listen/reuse on `TcpSocket`, `rt_event_loop_poll` | no (nonblocking or setsockopt; poll already drops the lock) | unchanged |
+| `rt_tls_server_upgrade_tcp` | no | `Arc::try_unwrap`; if another thread still holds the stream, it reinserts and returns -1 (documented contract) |
+| `close_socket` | — | removes the entry; if a clone is still in use, `shutdown(Both)` first so a blocked reader wakes. The fd closes when the last clone drops, so it is never freed or reused under a reader |
+
+Other registries in `net_*.rs`: `UDS_REGISTRY` sockets are all
+`set_nonblocking(true)`, so they are unaffected. The TLS registries already
+clone an `Arc` out of the map; each connection's `Mutex<TlsConnEntry>` is held
+across that connection's own I/O. That lock is per-connection (rustls state),
+not global, and is out of scope here. `net_http_job.rs` was not audited for
+I/O under lock.
+
+**Divergence from core-C:** C `rt_io_tcp_close` is a bare `close(fd)`. On
+Linux that does not wake another thread blocked in `recv` on the same fd. The
+Rust runtime now wakes it with `shutdown`. Success-path semantics are
+identical.
+
+### Evidence
+
+TDD: 6 tests in `net_tcp.rs` `registry_lock_not_held_across_blocking_io_tests`.
+Each registry call runs on a worker thread, and the test thread waits on
+`recv_timeout(5s)`.
+
+- read_line blocked + peer write
+- read_line blocked + unrelated socket op
+- blocked accept + write
+- blocked UDP recv + send
+- close wakes a blocked reader
+- `rt_io_tcp_local_addr` on a stream handle
+
+- **Base `bca77f3057d`:** all 6 FAIL with `Timeout`, each run alone with
+  `--exact` under `timeout 30`.
+- **Fix:** all 6 pass. `value::net::` passes 42/42 with default features and
+  with `runtime-tls,runtime-http`, and 20/20 repeated runs.
+- **Full `simple-runtime --lib`:** 3 runs each on base and fix. The failing
+  set is pre-existing and flaky (union of 49 on both). The sets differ only
+  in global-state collections and `sffi_example` tests, and include no net
+  test.
+
+### How a native binary ends up on the Rust runtime (code read, not reproduced)
+
+The Rust runtime crate is `simple-runtime` with
+`crate-type = ["rlib", "staticlib", "cdylib"]`
+(`src/compiler_rust/runtime/Cargo.toml:36`). Its staticlib is therefore named
+**`libsimple_runtime.a`**, the same file name the native linker looks for
+when it wants the core-C archive. `find_runtime_library`
+(`compiler/src/pipeline/native_project/tools.rs:1687`) checks these places,
+and in each one tries `core-c-bootstrap/` (or `core_c_bootstrap/`) first and
+then the directory root:
+
+1. `RUNTIME_PATH_OVERRIDE` (`--runtime-path`)
+2. `SIMPLE_RUNTIME_PATH`
+3. `current_exe().parent()`
+
+A directory whose root holds the Rust staticlib, with no `core-c-bootstrap/`
+subdirectory, would make it link the Rust runtime. One way to get that is a
+cargo profile dir after `cargo build -p simple-runtime`, which uplifts
+`target/<profile>/libsimple_runtime.a`. That would give the ~10x larger
+binaries with `simple-isolated` threads.
+
+The lane is chosen in `resolve_runtime_lane` (`config.rs:471`). The order is
+`--runtime-bundle`, then `SIMPLE_NATIVE_RUNTIME_BUNDLE`, then
+`--runtime-path`, then auto-detection with
+`find_abi_complete_simple_core_runtime_library`. The `dynamic-runtime`,
+`host-gpu*` and `bootstrap-tools` lanes link Rust-runtime-backed archives on
+purpose.
+
+Which path Lane Q's seed took is still **unverified**. Check
+`SIMPLE_RUNTIME_PATH`, and the seed's exe dir for a root `libsimple_runtime.a`
+without `core-c-bootstrap/`.
