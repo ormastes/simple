@@ -52,6 +52,25 @@ pub val CUDA_CTX_CREATE_RETRY_BUDGET_MS: i64 = 10000
 val CUDA_CTX_CREATE_OOM_STATUS: i64 = 2
 var _CUDA_CTX_CREATE_WAITED_MS: AtomicI64 = atomic_i64_new(0)
 
+# Spec hook: the next N context creates fail with CUDA_ERROR_OUT_OF_MEMORY
+# before reaching the driver, so specs can drive the real Engine2D probe paths
+# through the transient-OOM case on a healthy host. 0 (the default) is inert.
+var _CUDA_CTX_INJECTED_OOM: AtomicI64 = atomic_i64_new(0)
+
+# reason: count of injected cuCtxCreate OOM results for specs
+# @allow(primitive_api)
+fn cuda_ctx_inject_oom_for_spec(count: i64):
+    _CUDA_CTX_INJECTED_OOM.store(count, MemoryOrdering.SeqCst)
+
+fn _cuda_ctx_take_injected_oom() -> bool:
+    while true:
+        val left = _CUDA_CTX_INJECTED_OOM.load(MemoryOrdering.SeqCst)
+        if left <= 0:
+            return false
+        if _CUDA_CTX_INJECTED_OOM.compare_exchange(left, left - 1, MemoryOrdering.SeqCst, MemoryOrdering.SeqCst):
+            return true
+    false
+
 class CudaCtxCreateOutcome:
     raw: i64        # context handle (> 0) or negative CUresult of the last attempt
     status: i64     # cuda_session_ctx_failure_status(raw): 0 on success
@@ -93,6 +112,8 @@ fn cuda_ctx_create_attempts(create: fn() -> i64, sleep_ms: fn(i64), retry: bool,
 # reason: raw cuCtxCreate result (handle or negative CUresult)
 # @allow(primitive_api)
 fn _cuda_ctx_create_raw(ffi: CudaFfi?, device: i64) -> i64:
+    if _cuda_ctx_take_injected_oom():
+        return -CUDA_CTX_CREATE_OOM_STATUS
     if ffi.is_some():
         return ffi.unwrap().ctx_create(device)
     cuda_ctx_create(device)

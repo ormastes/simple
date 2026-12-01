@@ -435,6 +435,10 @@ fn cuda_shared_session_error() -> text:
     _CUDA_SHARED_SESSION_ERROR
 
 fn probe_cuda_2d() -> BackendProbeResult:
+    """The caller named CUDA: a transient context OOM is retried."""
+    _probe_cuda_2d(true)
+
+fn _probe_cuda_2d(ctx_retry: bool) -> BackendProbeResult:
     if _CUDA_SELF_TEST_PASSED and _SHARED_CUDA_SESSION.?:
         val s = _SHARED_CUDA_SESSION.unwrap()
         if s.is_valid() and s.module_cache != 0:
@@ -458,7 +462,7 @@ fn probe_cuda_2d() -> BackendProbeResult:
         no_device.feature_gate = "cuda-device-unavailable"
         no_device.shader_format = "ptx"
         return no_device
-    var session = cuda_shared_session()
+    var session = if ctx_retry: cuda_shared_session_with_retry() else: cuda_shared_session()
     if not session.is_valid():
         if _CUDA_SHARED_SESSION_MODULE_FAILED:
             return _cuda_2d_kernel_gap(cuda_device_name(0))
@@ -525,7 +529,7 @@ class CudaBackend:
     device_current: bool
     mirror_current: bool
     last_probe: BackendProbeResult
-    ctx_retry: bool   # explicit lane: retry a transient cuCtxCreate OOM; probes set false
+    ctx_retry: bool   # caller named CUDA: retry a transient cuCtxCreate OOM; candidate-iterating auto probes set false
 
     static fn create() -> CudaBackend:
         CudaBackend(
@@ -1236,15 +1240,8 @@ impl RenderBackend for CudaBackend:
         "cuda"
 
     me init(width: i32, height: i32) -> bool:
-        if self.ctx_retry:
-            # Explicit lane: create the shared context with OOM retry first;
-            # probe_cuda_2d() below then reuses the cached singleton.
-            val warmed = cuda_shared_session_with_retry()
-            if not warmed.is_valid():
-                self.last_probe = _cuda_context_failure(cuda_shared_session_error())
-                self.initialized = false
-                return false
-        self.last_probe = probe_cuda_2d()
+        # ctx_retry: false only for candidate-iterating auto probes.
+        self.last_probe = _probe_cuda_2d(self.ctx_retry)
         if not backend_probe_initialized(self.last_probe):
             self.initialized = false
             return false

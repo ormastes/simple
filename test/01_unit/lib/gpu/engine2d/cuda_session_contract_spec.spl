@@ -11,8 +11,11 @@ use std.spec.step
 use std.gc_async_mut.cuda.{cuda_available}
 use std.gc_async_mut.gpu.engine2d.backend_session.{BackendSessionKind}
 use std.gc_async_mut.gpu.engine2d.generated_kernel_dispatch.{GENERATED_2D_BITMAP_GLYPH_RASTER, GENERATED_2D_FILL}
-use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession, CudaCtxCreateOutcome, cuda_session_ctx_failure_status, cuda_ctx_create_retry_delay_ms, cuda_ctx_create_attempts, cuda_result_name, CUDA_CTX_CREATE_RETRY_BUDGET_MS}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaSession, CudaCtxCreateOutcome, cuda_session_ctx_failure_status, cuda_ctx_create_retry_delay_ms, cuda_ctx_create_attempts, cuda_ctx_inject_oom_for_spec, cuda_result_name, CUDA_CTX_CREATE_RETRY_BUDGET_MS}
 use std.nogc_sync_mut.atomic.{atomic_i64_new, MemoryOrdering}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_cuda.{cuda_shared_session}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
 use std.gpu.engine2d.sffi_cuda.{CudaFfi}
 
 # @req: REQ-ENGINE2D-CudaSessionContract-001
@@ -235,6 +238,30 @@ describe "CudaSession compute contract":
         val names = "{cuda_result_name(2)} {cuda_result_name(100)} {cuda_result_name(999)}"
         expect(names).to_equal("CUDA_ERROR_OUT_OF_MEMORY CUDA_ERROR_NO_DEVICE CUresult(999)")
 
+
+    it "candidate-iterating viability probe makes ONE attempt on an injected OOM":
+        # @req: REQ-ENGINE2D-CudaSessionContract-001
+        step("Verify: auto/unrequested candidate probes never wait on cuCtxCreate OOM")
+        if not cuda_available():
+            print "[cuda-ctx-retry] candidate probe: not exercised (no CUDA runtime on this host)"
+            return
+        cuda_ctx_inject_oom_for_spec(2)
+        val probe = Engine2D.probe_backend_viable_candidate("cuda")
+        cuda_ctx_inject_oom_for_spec(0)
+        expect(backend_probe_initialized(probe)).to_equal(false)
+        expect(probe.reason).to_contain("CUDA_ERROR_OUT_OF_MEMORY (2) after 1 cuCtxCreate attempt(s), 0 ms backoff")
+
+    it "explicit-name viability probe recovers an injected -2, -2 then a real handle":
+        # @req: REQ-ENGINE2D-CudaSessionContract-001
+        step("Verify: a caller naming cuda gets the OOM retry and the lane comes up")
+        if not cuda_available():
+            print "[cuda-ctx-retry] explicit probe: not exercised (no CUDA runtime on this host)"
+            return
+        cuda_ctx_inject_oom_for_spec(2)
+        val probe = Engine2D.probe_backend_viable("cuda")
+        cuda_ctx_inject_oom_for_spec(0)
+        val s = cuda_shared_session()
+        expect("ok={backend_probe_initialized(probe)} attempts={s.ctx_create_attempts} waited={s.ctx_create_waited_ms}").to_equal("ok=true attempts=3 waited=150")
 
 class _CtxScript:
     """Scripted cuCtxCreate results and a sleep recorder for cuda_ctx_create_attempts."""

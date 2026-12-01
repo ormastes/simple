@@ -39,7 +39,7 @@ use std.gpu.engine2d.backend_emu.{
 use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
 use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
 use std.gpu.engine2d.backend_cpu.{CpuBackend}
-use std.gpu.engine2d.backend_cuda.{CudaBackend, probe_cuda}
+use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
 use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
@@ -1800,7 +1800,7 @@ class Engine2D with DrawIrRenderTarget:
         if _engine2d_auto_gpu_proven == lane:
             return (lane, "")
         _engine2d_auto_gpu_create_attempts = _engine2d_auto_gpu_create_attempts + 1
-        val probe = Engine2D.probe_backend_viable(lane)
+        val probe = Engine2D.probe_backend_viable_candidate(lane)
         if backend_probe_initialized(probe):
             _engine2d_auto_gpu_proven = lane
             return (lane, "")
@@ -2406,7 +2406,19 @@ class Engine2D with DrawIrRenderTarget:
         Err(BackendProbeResult.failed(backend_canonical_name(backend_name), "unreachable"))
 
     static fn probe_backend(width: i32, height: i32, backend_name: text) -> BackendProbeResult:
-        """Probe whether a backend is available without creating an engine."""
+        """Probe whether a backend is available without creating an engine.
+
+        The caller NAMED the backend, so a transient CUDA context OOM is retried
+        (cuda_ctx_create_attempts, process-wide budget). Candidate-iterating
+        auto paths call probe_backend_candidate instead (one attempt)."""
+        Engine2D._probe_backend_ctx(width, height, backend_name, true)
+
+    static fn probe_backend_candidate(width: i32, height: i32, backend_name: text) -> BackendProbeResult:
+        """probe_backend for auto/unrequested candidate iteration: ONE cuCtxCreate
+        attempt, never the OOM backoff, so auto-resolution never waits."""
+        Engine2D._probe_backend_ctx(width, height, backend_name, false)
+
+    static fn _probe_backend_ctx(width: i32, height: i32, backend_name: text, ctx_retry: bool) -> BackendProbeResult:
         val requested_backend = backend_canonical_name(backend_name)
         if engine2d_injected_probe_fault(requested_backend):
             return BackendProbeResult.unavailable(requested_backend, "injected probe fault (SIMPLE_2D_PROBE_FAULT)")
@@ -2415,7 +2427,7 @@ class Engine2D with DrawIrRenderTarget:
             return baremetal_refusal.unwrap()
         if requested_backend == "cuda":
             var b = CudaBackend.create()
-            b.ctx_retry = false  # probe: one cuCtxCreate attempt, no OOM wait
+            b.ctx_retry = ctx_retry
             if b.init(width, height):
                 val probe = b.last_probe
                 b.shutdown()
@@ -2577,15 +2589,26 @@ class Engine2D with DrawIrRenderTarget:
         val order_len = order.len()
         while idx < order_len:
             val name = order[idx]
-            val probe = Engine2D.probe_backend(1, 1, name)
+            val probe = Engine2D.probe_backend_candidate(1, 1, name)
             if backend_probe_initialized(probe):
-                val viable = Engine2D.probe_backend_viable(name)
+                val viable = Engine2D.probe_backend_viable_candidate(name)
                 if backend_probe_initialized(viable):
                     return name
             idx = idx + 1
         "cpu"
 
     static fn probe_backend_viable(backend_name: text) -> BackendProbeResult:
+        """Deep viability probe for a backend the caller NAMED: a transient CUDA
+        context OOM is retried. Candidate-iterating auto paths call
+        probe_backend_viable_candidate (one attempt)."""
+        Engine2D._probe_backend_viable_ctx(backend_name, true)
+
+    static fn probe_backend_viable_candidate(backend_name: text) -> BackendProbeResult:
+        """probe_backend_viable for auto/unrequested candidate iteration: ONE
+        cuCtxCreate attempt, never the OOM backoff."""
+        Engine2D._probe_backend_viable_ctx(backend_name, false)
+
+    static fn _probe_backend_viable_ctx(backend_name: text, ctx_retry: bool) -> BackendProbeResult:
         """Deep viability probe: init + trivial draw + present + provenance readback.
 
         Catches the seems-available-but-cannot-render case (e.g. CUDA on a
@@ -2607,12 +2630,11 @@ class Engine2D with DrawIrRenderTarget:
         if canon == "software" or canon == "cpu" or canon == "cpu_simd":
             return Engine2D.probe_backend(8, 8, canon)
         if canon == "cuda" or canon == "cuda_vulkan":
-            # Auto/viability probe: one cuCtxCreate attempt (probe_cuda), never
-            # the explicit-lane OOM retry, so auto-resolution never waits; on
-            # success the shared CUDA session is cached for the create below.
-            val cuda_probe = probe_cuda()
-            if not backend_probe_initialized(cuda_probe):
-                return BackendProbeResult.failed(canon, cuda_probe.reason)
+            # Create the shared CUDA context here, with the OOM retry only when
+            # the caller named the backend; the create below reuses it.
+            val cuda_sess = if ctx_retry: cuda_shared_session_with_retry() else: cuda_shared_session()
+            if not cuda_sess.is_valid():
+                return BackendProbeResult.failed(canon, cuda_shared_session_error())
         var engine = Engine2D.create_with_backend(8, 8, canon)
         val created_name = engine.backend_name()
         if created_name != canon:
@@ -2742,9 +2764,9 @@ class Engine2D with DrawIrRenderTarget:
         val order_len = order.len()
         while idx < order_len:
             val name = order[idx]
-            val shallow = Engine2D.probe_backend(1, 1, name)
+            val shallow = Engine2D.probe_backend_candidate(1, 1, name)
             if backend_probe_initialized(shallow):
-                val deep = Engine2D.probe_backend_viable(name)
+                val deep = Engine2D.probe_backend_viable_candidate(name)
                 if backend_probe_initialized(deep):
                     print("[backend-resolve] selected {name}")
                     _viable_auto_backend_cache = name
@@ -2770,7 +2792,7 @@ class Engine2D with DrawIrRenderTarget:
         val order_len = order.len()
         while idx < order_len:
             val name = order[idx]
-            val probe = Engine2D.probe_backend(1, 1, name)
+            val probe = Engine2D.probe_backend_candidate(1, 1, name)
             if backend_probe_initialized(probe):
                 available.push(name)
             idx = idx + 1
