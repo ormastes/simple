@@ -107,3 +107,11 @@ The 152x84 GUI ratchet (`gpu_offload_gui_perf_spec`) after the fix: vulkan
 526, cuda 1221, cuda_vulkan 1192 permille (before, same seed: 1257 / 1275 /
 554), all within budget; at 152x84 the glass is a small share and these
 single runs are load noise (52-77), not a ranking.
+
+End to end with `SWEEP_LANE=auto` (scene2d, 3840x2160, 20 frames, seed
+`2452139b6d7fa17e`): after the rule change `resolved=vulkan`, median 36.2 ms,
+first frame 1,907 ms, `device_readback`, 0 px, capacity 41 KB/frame; before,
+`resolved=software`, median 66.0 ms, first 553 ms, `cpu_mirror`, 4,305
+KB/frame. Callers that create an unpinned 2D engine above 1920x1080 (for
+example `Engine2D.create`, the Skia bridge with backend ""/"auto") now get
+vulkan when the device proves viable, and software otherwise.
