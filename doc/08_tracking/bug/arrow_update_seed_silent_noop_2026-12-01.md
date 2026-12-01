@@ -2,7 +2,7 @@
 
 - **Filed:** 2026-12-01
 - **Severity:** P1 / high (silent wrong result, no diagnostic)
-- **Status:** open
+- **Status:** OPEN (P1)
 - **Found by:** Fable review of `doc/03_plan/compiler/tile_dsl/tile_dsl_parser_parity_inventory_2026-11-30.md`
 - **Related design:** `doc/05_design/language/robust_types/robustness_effects_arrow_pin_design_2026-11-17.md`
   section 2 (contract: `x->m(a, b)` is exactly `x = x.m(a, b)`; section 2.1 already

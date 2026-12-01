@@ -1,6 +1,6 @@
 # Vulkan full-frame readback spends its time copying into the host mirror (2026-12-01)
 
-**Status:** OPEN (P2, perf). Found by the JIT size sweep
+**Status:** OPEN (P2) — perf. Found by the JIT size sweep
 (`doc/10_metrics/ui/gpu_offload/jit_size_sweep_2026-12-01.md`).
 
 ## Symptom
