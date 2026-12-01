@@ -19,6 +19,9 @@ use compiler.backend.backend_plugin.registry.{
     resolve_builtin_backend
 }
 use compiler.backend.backend_plugin.session.{BackendSession}
+use compiler.backend.backend_plugin.transport.{
+    backend_plugin_describe_admitted_v1, backend_plugin_targets_admit_v1
+}
 use compiler.backend.backend_plugin.target_context_v2.{
     backend_plugin_attested_target_context_v2,
     upgrade_builtin_target_context_with_attestation_v2
@@ -57,22 +60,47 @@ pub fn load_dynamic_backend_v1(
             "dynamic V1 backend provider has no capability attestation for requested CPU features"))
     val loaded = unsafe(capabilities: [ffi, raw_ptr]):
         load_dynamic_backend_plugin_lease(request.plugin_path)
-    val lease = match loaded:
+    var lease = match loaded:
         case Ok(value): value
         case Err(error): return Err(dynamic_backend_plugin_error_v1(error))
-    # The runtime bridge validates the actual foreign descriptor before any
-    # provider operation. Mark this local projection explicitly as Unknown /
-    # bridge-projected rather than provider-attested.
+    # Ask the runtime bridge for the provider's REAL descriptor under the same
+    # retained mapping production calls use; nothing is projected from the
+    # request. The loader's own staged-bytes identity stays on the lease.
+    val provider_handle = unsafe(capabilities: [ffi, raw_ptr]):
+        lease.begin_admitted_call()
+    if provider_handle <= 0:
+        _ = lease.close()
+        return Err(BackendPluginError.LoadFailed("dynamic backend session is closed"))
+    val described = backend_plugin_describe_admitted_v1(provider_handle)
+    unsafe(capabilities: [ffi, raw_ptr]):
+        lease.end_admitted_call()
+    val actual = match described:
+        case Ok(value): value
+        case Err(reason):
+            _ = lease.close()
+            return Err(BackendPluginError.ProviderRejected(
+                "dynamic provider descriptor unavailable: " + reason))
+    # Attestation stays bridge-projected: the bridge validates the vtable ABI
+    # but the provider never confirmed baseline/feature capability sets.
+    val admitted_targets = if backend_plugin_targets_admit_v1(actual.target_entries, request.target):
+        [request.target]
+    else:
+        actual.target_entries
     val descriptor = BackendPluginDescriptorV1(
         BACKEND_PLUGIN_ABI_VERSION_V1,
         BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
-        request.backend_name,
-        "dynamic-bridge-v1",
-        lease.build_id,
-        request.mir_abi_digest,
-        [request.role], [request.target], request.required_capabilities,
+        actual.provider_identity,
+        actual.provider_version,
+        actual.build_id,
+        actual.mir_abi_digest,
+        actual.roles, admitted_targets, actual.capabilities,
         backend_plugin_vtable_v1_all_operations(),
         backend_capability_attestation_bridge_projected_v2())
+    match admit_backend_plugin_descriptor(request, descriptor):
+        case Err(error):
+            _ = lease.close()
+            return Err(error)
+        case Ok(_): pass
     val receipt = backend_plugin_receipt(descriptor, request)
     val adapter = DynamicBackendAdapter(
         provider_path: lease.provider_path, request: request,

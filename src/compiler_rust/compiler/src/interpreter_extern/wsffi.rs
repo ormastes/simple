@@ -258,6 +258,105 @@ pub fn spl_backend_plugin_run_v1(args: &[Value]) -> Result<Value, CompileError> 
     }
 }
 
+/// Interpreter twin of `spl_backend_plugin_describe_v1`: reports the
+/// provider's real descriptor in the bridge envelope (result kind 5). Accepts
+/// the same retained-handle packet or legacy path as the native bridge. Only
+/// unix hosts load libraries here; other hosts report the same unsupported
+/// status as `spl_backend_plugin_run_v1`.
+pub fn spl_backend_plugin_describe_v1(args: &[Value]) -> Result<Value, CompileError> {
+    let Some(provider) = args.first().and_then(backend_bytes) else {
+        return Ok(backend_envelope(100, 0, &[], &[]));
+    };
+    if args.len() != 1 || provider.is_empty() {
+        return Ok(backend_envelope(100, 0, &[], &[]));
+    }
+
+    #[cfg(unix)]
+    unsafe {
+        let (library, owned) = if provider.len() >= 4 && provider[0..4] == 0x3148_4253u32.to_le_bytes() {
+            if provider.len() != 16 || provider[4..8] != 1u32.to_le_bytes() {
+                return Ok(backend_envelope(107, 0, &[], &[]));
+            }
+            let handle = u64::from_le_bytes(provider[8..16].try_into().unwrap());
+            if handle == 0 {
+                return Ok(backend_envelope(107, 0, &[], &[]));
+            }
+            (handle as usize as *mut libc::c_void, false)
+        } else {
+            let Ok(path) = CString::new(provider) else {
+                return Ok(backend_envelope(100, 0, &[], &[]));
+            };
+            let library = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if library.is_null() {
+                return Ok(backend_envelope(103, 0, &[], &[]));
+            }
+            (library, true)
+        };
+        let finish = |value| {
+            if owned {
+                libc::dlclose(library);
+            }
+            Ok(value)
+        };
+        let symbol = libc::dlsym(library, c"simple_backend_plugin_v1".as_ptr());
+        if symbol.is_null() {
+            return finish(backend_envelope(104, 0, &[], &[]));
+        }
+        let entry: unsafe extern "C" fn() -> *const BackendDescriptorV1 = std::mem::transmute(symbol);
+        let descriptor = entry();
+        if descriptor.is_null()
+            || (*descriptor).abi_version != BACKEND_PLUGIN_ABI_V1
+            || (*descriptor).struct_size < std::mem::size_of::<BackendDescriptorV1>() as u32
+            || (*descriptor).vtable.is_null()
+            || (*(*descriptor).vtable).abi_version != BACKEND_PLUGIN_ABI_V1
+            || (*(*descriptor).vtable).struct_size < std::mem::size_of::<BackendVtableV1>() as u32
+        {
+            return finish(backend_envelope(105, 0, &[], &[]));
+        }
+        let vtable = &*(*descriptor).vtable;
+        if vtable.open_session.is_none()
+            || vtable.compile_module.is_none()
+            || vtable.finalize_object.is_none()
+            || vtable.diagnostics.is_none()
+            || vtable.close_session.is_none()
+            || vtable.release_buffer.is_none()
+        {
+            return finish(backend_envelope(105, 0, &[], &[]));
+        }
+        let d = &*descriptor;
+        let mut payload = Vec::new();
+        for slice in [d.provider_identity, d.provider_version, d.build_id, d.mir_abi_digest] {
+            let Some(bytes) = copy_backend_buffer(BackendOwnedBufferV1 {
+                data: slice.data,
+                size: slice.size,
+                owner_token: 0,
+            }) else {
+                return finish(backend_envelope(105, 0, &[], &[]));
+            };
+            payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&bytes);
+        }
+        payload.extend_from_slice(&d.roles.to_le_bytes());
+        payload.extend_from_slice(&d.capabilities.to_le_bytes());
+        let Some(targets) = copy_backend_buffer(BackendOwnedBufferV1 {
+            data: d.targets_wire.data,
+            size: d.targets_wire.size,
+            owner_token: 0,
+        }) else {
+            return finish(backend_envelope(105, 0, &[], &[]));
+        };
+        payload.extend_from_slice(&(targets.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&targets);
+        finish(backend_envelope(0, 5, &payload, &[]))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = provider;
+        Ok(backend_envelope(102, 0, &[], &[]))
+    }
+}
+
 /// Open a shared library and return its handle as i64.
 ///
 /// Callable from Simple as: `spl_dlopen(path: text) -> i64`
