@@ -24,6 +24,7 @@ mod mir_inline;
 #[cfg(not(doctest))]
 pub mod jit;
 pub(crate) mod jit_dlsym;
+pub mod jit_sandbox;
 pub(crate) mod jit_sffi_bridges;
 pub mod lean;
 pub mod llvm;
@@ -106,4 +107,24 @@ pub fn jit_closure_abi_supports(ty: crate::hir::TypeId) -> bool {
         return false;
     }
     matches!(types_util::type_id_to_cranelift(ty), types::I64 | types::F64)
+}
+
+/// The return type a lambda's outlined function declares, given the type of
+/// the lambda body. `expand_with_outlined` declares it and MIR lowering types
+/// every `return` inside the body by it, so the two cannot disagree.
+///
+/// An `ANY`-typed lambda result is ALREADY a tagged `RuntimeValue` word: MIR
+/// lowering boxes a raw scalar into the `any` return slot (`BoxInt`/`BoxFloat`
+/// before the `Return`). Declaring the outlined function I64 made the boxed
+/// entry (`closure_boxed_entry.rs` `box_result`) tag that word a SECOND time,
+/// so `xs.map(\x: any_fn(x))` over `[1, 2, 3]` answered `[8, 16, 24]`.
+/// Declaring `ANY` keeps the same Cranelift i64 signature and lets the boxed
+/// entry pass the word through. Every other unsupported type (`VOID`, `NIL`,
+/// `BOOL`, ...) declares I64.
+pub fn lambda_outlined_return_type(body_ty: crate::hir::TypeId) -> crate::hir::TypeId {
+    if jit_closure_abi_supports(body_ty) || body_ty == crate::hir::TypeId::ANY {
+        body_ty
+    } else {
+        crate::hir::TypeId::I64
+    }
 }

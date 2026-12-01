@@ -2043,13 +2043,59 @@ impl MirLowering:
                 case _: ()
         false
 
+    me packed_f64_lane_target_v1() -> bool:
+        # Freestanding C runtimes do not define the rt_typed_f64_* /
+        # rt_array_new_with_cap_f64 providers; those targets keep the generic
+        # boxed lowering.
+        val target_os = self.get_target_os()
+        target_os != "baremetal" and target_os != "simpleos" and target_os != "none"
+
+    me array_receiver_is_f64_v1(receiver_local: LocalId) -> bool:
+        # Packed f64 lane twin of array_push_receiver_is_u64_v1: only a
+        # statically `[f64]` receiver selects the raw-double providers. The
+        # providers check the representation at run time, so a boxed array
+        # behind a `[f64]` type is still correct.
+        if not self.packed_f64_lane_target_v1():
+            return false
+        if not self.local_is_runtime_array(receiver_local):
+            return false
+        if val declared = self.find_local_hir_type(receiver_local.id):
+            match declared.kind:
+                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                    val declared_element = self.lower_type(element)
+                    match declared_element.kind:
+                        case MirTypeKind.F64: return true
+                        case _: return false
+                case HirTypeKind.Infer(_, _): ()
+                case _: return false
+        if val receiver_type = self.local_mir_type_of(receiver_local):
+            match receiver_type.kind:
+                case MirTypeKind.Array(element, _) | MirTypeKind.Slice(element):
+                    match element.kind:
+                        case MirTypeKind.F64: return true
+                        case _: return false
+                case _: ()
+        false
+
+    me local_is_raw_f64_v1(local: LocalId) -> bool:
+        # A raw double vreg: MIR type exactly F64 and not a tagged RuntimeValue.
+        if self.is_runtime_value_local(local.id):
+            return false
+        if val local_type = self.local_mir_type_of(local):
+            match local_type.kind:
+                case MirTypeKind.F64: return true
+                case _: return false
+        false
+
     me lower_unresolved_array_push(push_recv: LocalId, push_value: HirExpr, wb_kind: i64, wb_base: LocalId, wb_index: LocalId, wb_field_idx: i64) -> LocalId:
         if not self.local_is_runtime_array(push_recv):
             if val push_recv_ty = self.local_mir_type_of(push_recv):
                 if self.borrowed_runtime_array_inner_mir_type(push_recv_ty).?:
                     self.runtime_array_locals[push_recv.id] = true
         val push_u64_receiver = self.array_push_receiver_is_u64_v1(push_recv)
-        val push_val_raw = self.option_record_element_payload_v1(push_recv, push_value, self.lower_expr(push_value))
+        var push_val_raw = self.option_record_element_payload_v1(push_recv, push_value, self.lower_expr(push_value))
+        if val push_float_literal = self.packed_f64_int_literal_v1(push_recv, push_value.kind):
+            push_val_raw = push_float_literal
         self.note_container_elem_type(push_recv, push_val_raw)
         if push_u64_receiver:
             # The canonical typed helper owns the storage layout: raw U64
@@ -2068,6 +2114,22 @@ impl MirLowering:
             val push_bits = b_push.emit_cast(mir_operand_copy(push_val_raw), MirType.i64())
             b_push.emit_call(push_op, [mir_operand_copy(push_recv), mir_operand_copy(push_bits)], MirType(kind: MirTypeKind.I8))
             self.builder = b_push
+            self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, push_recv)
+            return push_recv
+        if self.array_receiver_is_f64_v1(push_recv) and self.local_is_raw_f64_v1(push_val_raw):
+            # Packed f64 lane: the provider appends the raw double to a packed
+            # array and boxes it itself for an ordinary one.
+            val f64_push_op = MirOperand(kind: MirOperandKind.Const(
+                MirConstValue.Str("rt_typed_f64_push"),
+                MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+                    params: [MirType.ptr(MirType.f64(), false), MirType.f64()],
+                    return_type: MirType(kind: MirTypeKind.I8),
+                    is_variadic: false
+                )))
+            ), call_origin: MirCallOrigin.Runtime)
+            var b_f64_push = self.builder
+            b_f64_push.emit_call(f64_push_op, [mir_operand_copy(push_recv), mir_operand_copy(push_val_raw)], MirType(kind: MirTypeKind.I8))
+            self.builder = b_f64_push
             self.emit_method_writeback(wb_kind, wb_base, wb_index, wb_field_idx, push_recv)
             return push_recv
         val push_val_tagged = self.box_runtime_value(push_val_raw)
@@ -2098,7 +2160,9 @@ impl MirLowering:
                 case MirTypeKind.U64:
                     return self.reject_runtime_array_slice("array insert requires a signed-representable index", Some(args[0].value.span))
                 case _: ()
-        val raw_value = self.lower_expr(args[1].value)
+        var raw_value = self.lower_expr(args[1].value)
+        if val insert_float_literal = self.packed_f64_int_literal_v1(receiver_local, args[1].value.kind):
+            raw_value = insert_float_literal
         self.note_container_elem_type(receiver_local, raw_value)
         val tagged_value = self.box_runtime_value(raw_value)
         val value_operand = self.aggregate_literal_operand(args[1].value, raw_value, tagged_value)

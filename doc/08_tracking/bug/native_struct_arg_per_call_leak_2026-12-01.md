@@ -199,6 +199,130 @@ read) prints byte-identical output on the base and fixed seeds. The
 seed has no `llvm` feature on this host, so the LLVM backend was not
 exercised by the seed.
 
+## Fix (2026-12-01, Lane T): seed frees a returned struct the caller drops
+
+A struct a function returned was never freed either: `fn relay(x: Memo) ->
+Memo: x` called 1M times retained 73 MB (the site-J copy escapes by being
+returned, so the free-on-exit above cannot release it). The CALLER now frees
+the returned block's OUTER allocation in two shapes:
+
+- (a) a call statement whose value nothing reads. Lowering tracks a list's
+  value lexically in `last_expr_value`, and the seed accepts
+  `fn f() -> Memo: make(5); x = 3` and RETURNS `make(5)`, so "not the tail"
+  is not enough: the call must be followed in its list by an `Expr` or
+  `return`, or sit in a list whose value is dead (an `if`/loop body whose
+  enclosing chain reaches such a statement, or a void function's body).
+  Block-expression lists get no inherited deadness. After the free,
+  `last_expr_value` is cleared;
+- (b) `val r = f(..)` where every other mention of `r` is the root of a pure
+  `FieldAccess` chain (escape scan `local_escapes_except`, the site-J scan
+  generalized with an exempt `Let`) and lies after the `Let` in the same
+  statement list (S1's mention-count equality: total mentions == 1 + mentions
+  in `list[i+1..]`; a mention before the `Let` in a loop body, after the
+  list, or in the initializer is rejected -- HIR already rejects all three
+  shapes as use-before-declaration, the guard is defence in depth). `r` is freed when its declaring list
+  falls through and before every `return` lexically after the `Let` in that
+  list; `break`/`continue` edges leak, never double free. A function with
+  `defer` or suspension frees nothing (deferred code runs after list end).
+
+The free is emitted only after a direct call that lowered through the plain
+call arm into exactly the stored register (`last_plain_call`), and is guarded
+at runtime by `(v & 7) == 1` before `rt_free(v & !7)`.
+
+Fresh vs alias. `Return` lowering makes no copy, so a callee that returns a
+global, a field, an array element, a `mut` parameter, or a stored or
+reassigned parameter hands back storage someone else holds. The callee-side
+summary `compute_fresh_struct_returns`
+(`src/compiler_rust/compiler/src/mir/lower/returned_struct_free.rs`) admits a
+function only when every co-compiled definition is a plain non-generic free
+function (S2 summary eligibility, no `self`, not a `$dupN` overload, module
+without AOP advice) whose every result leaf (`return_leaves`) is:
+
+- a struct literal of the return type;
+- a local bound by exactly one `Let` to such a literal, with only field-chain
+  mentions otherwise; or
+- a non-`mut` parameter that keeps its site-J entry copy, with only field-chain
+  mentions otherwise and never assigned. `site_j_keeps_entry_copy`
+  (`lowering_core.rs`) is now the ONE predicate both the entry copy and this
+  proof read, so widening the #13342 elision moves the proof with it; a bare
+  `return x` already defeats the elision. When the copy's source is nil or not
+  a heap handle, `AggregateCopy` returns the source unchanged, and the runtime
+  tag guard skips the free.
+
+The value-struct gate is `copies_as_value_struct` (the same gate
+`copy_if_value_type` now calls). Only the outer block is freed: a field read
+may have handed out a nested block, text or array.
+
+Not handled (recorded, left leaking): a call as a result leaf (no transitive
+freshness), generic callees (#13438 copies at the call site; not admitted),
+methods, closures, a tail statement-level `if` (`return_leaves` declines it),
+`Result`/`Option` wrappers (the struct is extracted and bound, so the payload
+escapes the wrapper; `descriptor_stat_snapshot_v1` is unchanged at 299 B/call
+on both seeds, identical binary), and nested blocks of a freed struct.
+
+Evidence (seed, `compile --native`, cranelift, aarch64, 1M calls, base
+`5a9149b3b3d82fb0` -> fixed `62e239f9a7c79682`, sha256 prefixes):
+
+| probe | base | fixed |
+|---|---|---|
+| Lane Q shape `val r = relay(a); acc += r.length` (`Memo{length}`) | 65 B/call, 73.4 MB max RSS, 0.18 s | 0 B/call, 1.5 MB, 0.09 s |
+| `relay(m)` dropped (`Memo` with text + nested `Inner`) | 131 B/call, 145.6 MB | 65 B/call, 73.3 MB |
+| `val r = relay(m)`, field read | 131 B/call | 65 B/call |
+| `make(i)` (fresh literal) dropped | 230 B/call, 289.6 MB | 131 B/call, 145.5 MB |
+| `val r = make(i)`, field read | 230 B/call | 131 B/call |
+| `descriptor_stat_snapshot_v1(1)` (`Result<Struct, i64>`, 100k) | 299 B/call | 299 B/call |
+
+The remaining bytes for the nested `Memo` are the nested `Inner` block (deep
+copy in relay, literal in make), which is deliberately not freed.
+
+A use-after-free probe (relay, early-return relay, `mut` relay, stashing
+relay, global, field, array element, mixed fresh/global branch, early-return
+caller, loop-body caller, loop-carried `var`, returned result, captured
+result, text field read then freed, copy semantics after the free; 8 struct
+allocations between every free and the next read) prints byte-identical output
+on base and fixed seeds: natively, under `SIMPLE_MEM_HARDEN=1` (freed bytes
+poisoned 0xDE), under glibc 2.39's malloc debugger
+(`LD_PRELOAD=libc_malloc_debug.so.0
+GLIBC_TUNABLES=glibc.malloc.check=3:glibc.malloc.perturb=165`), and on the
+seed JIT lane. Positive control: a seed rebuilt with the summary sabotaged to
+admit every struct-returning function makes the same probe SEGV (rc 139) in
+all three native modes, so the probe does see a wrong free. A two-file probe
+(`use lib_rs.{make, relay, get_global}`) frees the imported `relay` results
+(296 -> 148 B/iter) and leaves the imported global intact. The `make(5); x =
+3` shape still returns `len=5` on the fixed seed. valgrind is not installed;
+ASan was not attempted, because the C runtime archive is built by the seed's
+cargo build script with no sanitizer lane and the native link would need the
+ASan runtime added.
+
+Seed tests: `compiler/tests/returned_struct_free.rs` (14 tests). Red first:
+the first 10-test version ran on the base lowering with 6 free tests failing
+and 4 alias tests passing. Sabotage: admitting every struct-returning function
+fails 3 alias tests. The value-flow tests (`tail_assign`, tail `if`) and the
+misplaced-mention tests (with a positive control through the same harness)
+were added after review. `class_identity_kind_propagation`
+32/32, `generic_struct_arg_value_semantics_jit` 2/2, `--lib mir::` 773 passed,
+1 failed (`deref_assignment_after_multiline_call_lowers_to_mir`, the parser
+failure recorded in the generic-alias bug, unrelated).
+
+Cross-language suite: all 17 workload binaries have byte-identical
+disassembly between the two seeds (no workload drops or field-reads a fresh
+struct result), so time and RSS cannot move; checksums identical for the 16
+that complete (`tcp_echo_loopback` hangs on both, pre-existing). No
+`peer_ratio_budgets` row moved, so none was tightened.
+
+Pure-Simple twin (NOT implemented in this lane; needs Stage 2):
+- callee summary: needs the entry-copy decision at
+  `src/compiler/50.mir/_MirLowering/function_lowering.spl:1231`
+  (`is_read_only_leaf`) and the copy at `:1283`
+  (`copy_struct_value_recursive`) as one shared predicate, plus a module-level
+  pass over the HIR functions before `lower_function` (`:587`);
+- caller (a): the `HirStmtKind.Expr` arm at
+  `src/compiler/50.mir/mir_lowering_stmts.spl:2302`;
+- caller (b): the `Let` arm at `src/compiler/50.mir/mir_lowering_stmts.spl:2306`,
+  with list-end and `return` exits hooked the way `emit_pending_resource_drops`
+  is (7 of 15 `terminate_return` sites are hooked today; see "Remaining").
+  The twin's per-backend aggregate representation (see "Remaining") applies.
+
 ## Remaining
 
 - **Twin (pure-Simple) does not free the copy yet.** The non-leaf site-J copy

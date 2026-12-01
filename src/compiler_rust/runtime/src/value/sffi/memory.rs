@@ -72,6 +72,7 @@ pub extern "C" fn rt_ptr_write_bytes_raw_shim(addr: i64, offset: i64, src: i64, 
         return 0;
     }
     if addr <= 0 || src <= 0 || offset < 0 || len < 0 {
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
     unsafe { c_sffi::rt_ptr_write_bytes_raw(addr, offset, src as usize as *const u8, len) }

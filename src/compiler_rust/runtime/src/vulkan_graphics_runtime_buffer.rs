@@ -674,6 +674,9 @@ pub extern "C" fn rt_vulkan_readback_u32_checksum(
     let Some(arr) = crate::value::heap::get_typed_ptr_mut::<RuntimeArray>(data, HeapObjectType::Array) else {
         return -1;
     };
+    if unsafe { (*arr).is_f64_packed() } {
+        return -1;
+    }
     let (len, data_ptr) = unsafe { ((*arr).len, (*arr).data) };
     let Ok(pixel_count_u64) = u64::try_from(pixel_count) else {
         return -1;
@@ -780,6 +783,10 @@ pub extern "C" fn rt_vulkan_copy_u32_slots(dst: RuntimeValue, src: RuntimeValue,
     let Some(src_arr) = crate::value::heap::get_typed_ptr_mut::<RuntimeArray>(src, HeapObjectType::Array) else {
         return -1;
     };
+    // `[u32]` slot kernel: raw doubles are not slots.
+    if unsafe { (*dst_arr).is_f64_packed() || (*src_arr).is_f64_packed() } {
+        return -1;
+    }
     let (dst_len, dst_ptr) = unsafe { ((*dst_arr).len, (*dst_arr).data) };
     let (src_len, src_ptr) = unsafe { ((*src_arr).len, (*src_arr).data) };
     let Ok(count_u64) = u64::try_from(count) else {
