@@ -1,6 +1,7 @@
 # Unboxed `[f64]` array storage — scope and plan
 
-Date: 2026-12-01. Base: `release/1.0.0` @ `0ec534d056b`. Host: aarch64 Linux.
+Date: 2026-12-01 (trap decision and first-slice sequencing added the same day).
+Base of the measurements: `release/1.0.0` @ `0ec534d056b`. Host: aarch64 Linux.
 Status: **plan only — nothing implemented.** The storage change is too large to
 land safely in one session (reasons in § 4); this file is the scope it produced.
 
@@ -88,50 +89,90 @@ Conclusions:
 - **Two builds to measure**: the suite's `simple_native` column runs a prebuilt
   seed, so it needs a cargo seed rebuild; the pure-Simple side needs a Stage 2.
   A seed-only change is not acceptable by policy.
-- **Overlap with the array get/set hot-path lane** (`rt_array_get`,
+- **The generic array get/set hot path changes** (`rt_array_get`,
   `rt_array_set`, `rt_index_get`, `rt_index_set`, `spl_core_store_element`,
-  `spl_core_array_value_at`) is unavoidable.
+  `spl_core_array_value_at`), on top of #13222, which reworked the typed-word
+  accessors.
 
 ## 5. Design
 
 `RT_CORE_ARRAY_FLAG_F64_PACKED = 0x20`: `data` holds raw `double`s. The flag is
-a storage optimisation only; no program may be able to observe it.
+a storage optimisation: type-checked safe code cannot observe it.
 
 1. **Static `[f64]` is not proof of representation.** A `[f64]`-typed variable
    can hold a boxed array (result of `.map`, `rt_f64_array_alloc`, a cast from
    `[any]`). Typed accessors check the flag and fall back to box/unbox, as
    `rt_typed_words_i64_at` does.
 2. **Generic accessors box on read and unbox on write** when the flag is set.
-3. **Non-float store into a packed array** (through an `[any]` alias): either
-   de-specialise in place (box every slot, clear the flag) or trap like
-   `rt_typed_words_byte_write_trap`. **Owner decision** — the `[u8]` word-write
-   trap was one.
+3. **A non-float store into a packed array traps** (owner decision 2026-12-01).
+   Any generic write (`rt_array_set`, `rt_index_set`, `rt_array_push`,
+   `rt_array_insert`, fill/extend/concat into it) whose value is not a float
+   raises a runtime type error through one dual-lane entry,
+   `rt_typed_f64_store_type_trap`, shaped like `rt_typed_words_byte_write_trap`.
+   An integer is not a float here: this follows the 2026-11-24 owner rule that
+   float <-> int mixing is a type error, so there is no implicit int -> f64
+   conversion on store. Safe code is already type-checked, so the trap is
+   reachable only across an `unsafe` / `any` boundary. The array is never
+   de-specialised: once packed, it stays packed.
 4. New entry points, each with a Rust twin: `rt_array_new_with_cap_f64`,
-   `rt_typed_f64_at`, `rt_typed_f64_set`, `rt_typed_f64_push`.
+   `rt_typed_f64_at`, `rt_typed_f64_set`, `rt_typed_f64_push`,
+   `rt_typed_f64_store_type_trap`.
 5. Compilers create a packed array only for a literal or `[]` whose declared
    element type is exactly `f64`, and emit the typed entry points only where the
    static element type is `f64`.
 
 ## 6. Steps
 
+Sequencing: #13222 (typed-word element access skips the registry probe on a
+recent hit) is merged on `release/1.0.0`. Every step below branches from a base
+that contains it, and the f64 accessors use the same recent-hit validity path
+as the `[i64]` accessors instead of calling `rt_core_as_array_checked` cold.
+
 | step | content | proof |
 |---|---|---|
-| S1 | Characterisation selfcheck of **today's boxed** behaviour: `==`, `contains`, `index_of`, `sort`/`sorted`, `min`/`max`, `sum`, hash-as-dict-key, `to_string`, slice, concat, copy, insert/remove/pop, for NaN, -0.0, +/-inf, subnormal. Lands green, no behaviour change. | new `src/runtime/test/rt_f64_array_semantics_selfcheck.c` |
-| S2 | Runtime flag + four entry points + every one of those ~138 sites classified (handles packed / cannot receive packed, with the reason) in C, then the Rust twin. No compiler emits it. | S1 selfcheck re-run over a packed array must match byte for byte; ASan + TSan builds; deep-free / transient promote / fork-freeze selfchecks over a packed array; `check-dual-run-shadow.shs` |
-| S3 | Seed lowering: literal, read, write, `.push`. Seed rebuild. | nbody / matmul / spectral_norm / all 17, time + RSS, 5 alternating runs, binary identity, identical checksums |
-| S4 | Pure-Simple lowering (the three sites in § 2), both backends. Stage 2 build. | same table from a fresh Stage 2; the compiler's own `[f64]` code now takes this lowering, so a Stage 2 -> Stage 3 pass is part of the proof |
-| S5 | Inline read/write with hoisted data pointer, mirroring `compile_inline_typed_words_*`. | nbody ratio to C |
+| S1 | Characterisation selfcheck of **today's boxed** behaviour: `==`, `contains`, `index_of`, `sort`/`sorted`, `min`/`max`, `sum`, hash-as-dict-key, `to_string`, slice, concat, copy, insert/remove/pop, for NaN, -0.0, +/-inf, subnormal. Test only, no runtime or compiler code. | new `src/runtime/test/rt_f64_array_semantics_selfcheck.c`, green on the unmodified runtime |
+| S2 | **First implementation slice, end to end, one PR**: runtime flag + the five entry points in C and the Rust twin, with every one of the ~138 element-access sites classified (handles packed / cannot receive packed, with the reason); seed lowering for literal, read, write and `.push` (`runtime_symbols.rs`, interpreter extern registry); pure-Simple lowering for the same four sites on both backends. Accessors are out-of-line calls. | below |
+| S3 | Inline read/write with a hoisted data pointer, mirroring `compile_inline_typed_words_*`, in both compilers. | nbody ratio to C; S2's whole proof set again |
 
-S1 and S2 are separately landable and carry no behaviour change. S3 and S4 land
-together or not at all.
+**Why S2 is one PR.** A runtime lane that no compiler emits is unused code, and
+a seed-only lowering is a seed-only perf fix; neither may land alone. S2 is
+therefore the smallest unit in which every new runtime symbol has an emitting
+call site in both compilers. Nothing in S2 may be left for a follow-up: a site
+that cannot be finished is a reason to hold the PR, not to split it.
+
+**S2 proof set.**
+- Red first: the S1 selfcheck extended to run every case over a packed array
+  fails to link (no entry points), then passes and matches the boxed results
+  byte for byte, except the one decided difference — a non-float store traps.
+- Trap: a string, an integer, `nil` and a bool stored through `rt_array_set`,
+  `rt_index_set` and `rt_array_push` each raise the type error; the array is
+  unchanged afterwards. Same cases in the Rust lane.
+- ASan and TSan builds of the selfcheck; deep-free, transient promote/adopt and
+  fork-freeze selfchecks over a packed array.
+- Seed rebuild: nbody / matmul / spectral_norm and all 17 workloads, time and
+  RSS, 5 alternating runs, binary identity, identical checksums.
+- Stage 2 build from the rebuilt seed: the same table; the compiler's own
+  `[f64]` code now takes this lowering, so a Stage 2 -> Stage 3 pass is part of
+  the proof.
+- Gates: `check-c-runtime-compiles-push.shs` (base vs branch),
+  `check-runtime-api-regression-push.shs`,
+  `check-rt-dual-implementation-ratchet.shs`, `check-dual-run-shadow.shs`,
+  `rt_typed_words_hot_path_selfcheck.c` still green, lint of each changed
+  `.spl` one file at a time.
+
+Expected from § 3: about 2.6x on nbody and RSS from 236 MB to under 2 MB after
+S2; the remaining gap to C is S3's.
 
 ## 7. Negative cases every step must keep green
 
 - NaN payload, -0.0, +/-inf, subnormal round-trip bit-exact through store/load.
 - Aliasing: `val b = a` then `a[0] = x` is visible through `b`; `a.copy()` is
   not. `val x: any = a[0]; a[0] = 2.0` leaves `x` unchanged.
-- A packed array passed to untyped / `[any]` code: read, write, `push`, for-in,
-  `len`, `to_string`, equality with a boxed array of the same values.
+- A packed array passed to untyped / `[any]` code: read, float write, float
+  `push`, for-in, `len`, `to_string`, equality with a boxed array of the same
+  values.
+- A non-float written to a packed array from untyped code traps (§ 5 item 3)
+  and never corrupts a slot.
 - A boxed array reaching `[f64]`-typed code.
 - An `[f64]` array reaching an `[i64]`-typed parameter through `any`: no memory
   unsafety (the inline `[i64]` readers test only `U64_PACKED`).
