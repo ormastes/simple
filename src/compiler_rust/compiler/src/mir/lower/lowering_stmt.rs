@@ -400,7 +400,7 @@ impl<'a> MirLowerer<'a> {
                             _ => self.lower_expr(val)?,
                         }
                     } else {
-                        self.lower_expr(val)?
+                        self.lower_expr_for_slot(effective_declared_ty, val)?
                     };
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
@@ -506,6 +506,22 @@ impl<'a> MirLowerer<'a> {
                         && value_ty == TypeId::STRING
                         && super::array_move::is_fresh_string_expr(val))
                     .then_some(vreg);
+                    // Object release: the register is the result of the
+                    // `StructInit` just emitted (one `rt_alloc` block), not an
+                    // `@inject` constructor call or a builtin conversion.
+                    let fresh_object_vreg = if matches!(val.kind, HirExprKind::StructInit { .. })
+                        && self.array_move_sites.block_release_locals.contains(&local_idx)
+                    {
+                        self.with_func(|func, current_block| {
+                            func.block_mut(current_block).is_some_and(|block| {
+                                matches!(block.instructions.last(),
+                                    Some(MirInst::StructInit { dest, .. }) if *dest == vreg)
+                            })
+                        })?
+                        .then_some(vreg)
+                    } else {
+                        None
+                    };
 
                     // Wrap value in union if assigning to a union type
                     let vreg = self.emit_union_wrap_if_needed(effective_declared_ty, value_ty, vreg)?;
@@ -563,8 +579,20 @@ impl<'a> MirLowerer<'a> {
                         vreg
                     };
 
+                    // Returned-struct release (b): the slot holds exactly the
+                    // block a fresh-struct callee returned through the plain
+                    // call arm. See `returned_struct_free`.
+                    if vreg == raw_vreg
+                        && self.struct_return_releases.release_locals.contains(&local_idx)
+                        && self.is_plain_fresh_struct_call(val, raw_vreg)
+                    {
+                        self.struct_release_ready.insert(local_idx);
+                    }
+
                     if self.block_array_release
-                        && (fresh_array_vreg == Some(vreg) || fresh_string_vreg == Some(vreg))
+                        && (fresh_array_vreg == Some(vreg)
+                            || fresh_string_vreg == Some(vreg)
+                            || fresh_object_vreg == Some(vreg))
                         && self.array_move_sites.block_release_locals.contains(&local_idx)
                     {
                         self.block_release_ready.insert(local_idx, effective_declared_ty);
@@ -597,7 +625,7 @@ impl<'a> MirLowerer<'a> {
                     self.record_len_local_source(*local_index, None);
                     self.record_array_capacity_local_source(*local_index, None);
                 }
-                let raw_val_reg = self.lower_expr(value)?;
+                let raw_val_reg = self.lower_expr_for_slot(target.ty, value)?;
                 // `z = 4` into an f32/f64 local or field is a float constant.
                 let val_reg = self.float_slot_from_int_literal(target.ty, value, raw_val_reg)?;
                 let ty = if val_reg != raw_val_reg { target.ty } else { value.ty };
@@ -969,7 +997,34 @@ impl<'a> MirLowerer<'a> {
                             && self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(
                                 |ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::STRING),
                             );
-                        if is_u8_array_set {
+                        // `ty`, not `value.ty`: an integer literal was already
+                        // rewritten to a float constant for an f64 slot above.
+                        let is_f64_array_set = ty == TypeId::F64
+                            && matches!(
+                                index.ty,
+                                TypeId::I8
+                                    | TypeId::I16
+                                    | TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U8
+                                    | TypeId::U16
+                                    | TypeId::U32
+                                    | TypeId::U64
+                            )
+                            && self.is_f64_lane_array(receiver.ty);
+                        if is_f64_array_set {
+                            // Packed `[f64]` store: raw index, raw double, no
+                            // box. The runtime checks the layout, so a boxed
+                            // array behind a `[f64]` type still stores correctly.
+                            self.with_func(|func, current_block| {
+                                let block = func.block_mut(current_block).unwrap();
+                                block.instructions.push(MirInst::Call {
+                                    dest: None,
+                                    target: crate::mir::CallTarget::from_name("rt_typed_f64_set"),
+                                    args: vec![receiver_reg, index_reg, val_reg],
+                                });
+                            })?;
+                        } else if is_u8_array_set {
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1532,6 +1587,10 @@ impl<'a> MirLowerer<'a> {
                                 )
                             {
                                 Some("rt_typed_words_i64_push")
+                            } else if (args[0].ty == TypeId::F64 || Self::int_literal_value(&args[0]).is_some())
+                                && self.is_f64_lane_array(receiver.ty)
+                            {
+                                Some("rt_typed_f64_push")
                             } else {
                                 None
                             };
@@ -1544,18 +1603,21 @@ impl<'a> MirLowerer<'a> {
                             // `out.push(block_out[k])` stored 104 as 0x40).
                             let value_reg = if target == "rt_typed_bytes_u8_push" && args[0].ty == TypeId::ANY {
                                 self.unbox_scalar_for_raw_slot(TypeId::U8, TypeId::ANY, value_reg)?
+                            } else if target == "rt_typed_f64_push" {
+                                // `xs.push(3)` into `[f64]` pushes the float constant.
+                                self.float_slot_from_int_literal(TypeId::F64, &args[0], value_reg)?
                             } else {
                                 value_reg
                             };
-                            // The signed push has no known-slot variants: it always
+                            // The signed and f64 pushes have no known-slot variants: each always
                             // takes (array, value), so skip the append-index proof.
-                            let is_i64_push = target == "rt_typed_words_i64_push";
-                            let append_ptrs = if is_i64_push {
+                            let no_known_slot_push = matches!(target, "rt_typed_words_i64_push" | "rt_typed_f64_push");
+                            let append_ptrs = if no_known_slot_push {
                                 None
                             } else {
                                 self.active_array_append_ptrs(receiver)
                             };
-                            let append_index = if is_i64_push {
+                            let append_index = if no_known_slot_push {
                                 None
                             } else {
                                 append_ptrs
@@ -1648,6 +1710,20 @@ impl<'a> MirLowerer<'a> {
                 }
 
                 let vreg = self.lower_expr(expr)?;
+                // Returned-struct release (a): a non-tail call statement to a
+                // fresh-struct callee drops the only reference to the block.
+                // The value is gone, so nothing may read it as a block or
+                // implicit-return value either. See `returned_struct_free`.
+                if self
+                    .struct_return_releases
+                    .discarded_calls
+                    .contains(&(stmt as *const HirStmt as usize))
+                    && self.is_plain_fresh_struct_call(expr, vreg)
+                {
+                    self.emit_guarded_struct_free(vreg)?;
+                    self.last_expr_value = None;
+                    return Ok(());
+                }
                 // Track the last expression value for implicit returns.
                 //
                 // An expression statement in tail position IS the return value
@@ -2471,7 +2547,10 @@ impl<'a> MirLowerer<'a> {
                 // generic read (their arrays have a different layout).
                 let typed_i64_read =
                     iterable_is_array && element_ty == crate::hir::TypeId::I64 && self.signed_word_lane;
-                let typed_word_read = typed_u64_read || typed_i64_read;
+                // A `[f64]` element is read raw through the packed-f64 accessor
+                // (it boxes nothing and falls back for a boxed array).
+                let typed_f64_read = iterable_is_array && self.is_f64_lane_array(iterable.ty);
+                let typed_word_read = typed_u64_read || typed_i64_read || typed_f64_read;
                 // Match lower_index_expr for `[u8]`: the typed accessor reads
                 // both packed bytes and tagged slots as a raw byte. The core-C
                 // rt_array_get returns packed bytes raw, so UnboxInt after it
@@ -2533,7 +2612,9 @@ impl<'a> MirLowerer<'a> {
                         let _ = boxed_idx;
                         block.instructions.push(MirInst::Call {
                             dest: Some(raw_element),
-                            target: crate::mir::CallTarget::from_name(if typed_i64_read {
+                            target: crate::mir::CallTarget::from_name(if typed_f64_read {
+                                "rt_typed_f64_at"
+                            } else if typed_i64_read {
                                 "rt_typed_words_i64_at"
                             } else if typed_u64_read {
                                 "rt_typed_words_u64_at"
@@ -2578,7 +2659,7 @@ impl<'a> MirLowerer<'a> {
                                 overflow: UnitOverflowBehavior::Wrap,
                             });
                         }
-                    } else if needs_float_unbox {
+                    } else if needs_float_unbox && !typed_f64_read {
                         block.instructions.push(MirInst::UnboxFloat {
                             dest: element,
                             value: raw_element,
@@ -2869,6 +2950,7 @@ impl<'a> MirLowerer<'a> {
     // an unconditional free would then free a buffer another holder reads.
     // doc/03_plan/compiler/memory_model/unified_memory_model_plan.md
     pub(super) fn emit_block_array_releases(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
+        self.emit_block_struct_releases(stmts)?;
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
@@ -2889,6 +2971,45 @@ impl<'a> MirLowerer<'a> {
     }
 
     fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        let is_object = self
+            .type_registry
+            .is_some_and(|tr| matches!(tr.get(ty), Some(HirType::Struct { .. })));
+        if is_object {
+            // A struct/class literal is an `rt_alloc` block tagged with bit
+            // 0 (`compile_struct_init`, vtable header included); field access
+            // masks `!0x7`. Load the slot as a raw word, untag, `rt_free`.
+            return self.with_func(|func, current_block| {
+                let addr = func.new_vreg();
+                let value = func.new_vreg();
+                let mask = func.new_vreg();
+                let base = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::LocalAddr {
+                    dest: addr,
+                    local_index,
+                });
+                block.instructions.push(MirInst::Load {
+                    dest: value,
+                    addr,
+                    ty: TypeId::I64,
+                });
+                block.instructions.push(MirInst::ConstInt {
+                    dest: mask,
+                    value: !0x7i64,
+                });
+                block.instructions.push(MirInst::BinOp {
+                    dest: base,
+                    op: BinOp::BitAnd,
+                    left: value,
+                    right: mask,
+                });
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_free"),
+                    args: vec![base],
+                });
+            });
+        }
         self.with_func(|func, current_block| {
             let addr = func.new_vreg();
             let value = func.new_vreg();
@@ -2917,6 +3038,7 @@ impl<'a> MirLowerer<'a> {
     /// (`block_release_ready`). Any value the exit carries is already
     /// computed, and it is never one of these arrays.
     fn emit_exit_array_releases(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
+        self.emit_exit_struct_releases(stmt)?;
         if !self.block_array_release || self.block_release_ready.is_empty() {
             return Ok(());
         }
@@ -2932,6 +3054,136 @@ impl<'a> MirLowerer<'a> {
                 continue;
             };
             self.emit_array_release_of_local(local_index, ty)?;
+        }
+        Ok(())
+    }
+
+    /// `expr` is a direct call to a fresh-struct function
+    /// (`fresh_struct_returns`) that lowered through the plain call arm into
+    /// exactly `result` (no `$__spec_N` redirect, no other dispatch).
+    pub(super) fn is_plain_fresh_struct_call(&self, expr: &HirExpr, result: VReg) -> bool {
+        let HirExprKind::Call { func, .. } = &expr.kind else {
+            return false;
+        };
+        let HirExprKind::Global(name) = &func.kind else {
+            return false;
+        };
+        self.fresh_struct_returns.get(name) == Some(&expr.ty)
+            && self
+                .last_plain_call
+                .as_ref()
+                .is_some_and(|(n, r)| n == name && *r == result)
+    }
+
+    /// Free the OUTER block of a struct handle in `value` with `rt_free`,
+    /// only if it is a heap-tagged handle (`(value & 7) == 1`). A param-copy
+    /// result can be its source unchanged when that source is nil or not a
+    /// heap handle (`compile_aggregate_copy`); those are left alone, and
+    /// `rt_free(NULL)` is a no-op. Lowering continues in the join block.
+    pub(super) fn emit_guarded_struct_free(&mut self, value: VReg) -> MirLowerResult<()> {
+        let join = self.with_func(|func, current_block| {
+            let seven = func.new_vreg();
+            let tag = func.new_vreg();
+            let one = func.new_vreg();
+            let is_heap = func.new_vreg();
+            let free_block = func.new_block();
+            let join = func.new_block();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt { dest: seven, value: 7 });
+            block.instructions.push(MirInst::BinOp {
+                dest: tag,
+                op: BinOp::BitAnd,
+                left: value,
+                right: seven,
+            });
+            block.instructions.push(MirInst::ConstInt { dest: one, value: 1 });
+            block.instructions.push(MirInst::BinOp {
+                dest: is_heap,
+                op: BinOp::Eq,
+                left: tag,
+                right: one,
+            });
+            block.terminator = Terminator::Branch {
+                cond: is_heap,
+                then_block: free_block,
+                else_block: join,
+            };
+            let mask = func.new_vreg();
+            let untagged = func.new_vreg();
+            let fb = func.block_mut(free_block).unwrap();
+            fb.instructions.push(MirInst::ConstInt {
+                dest: mask,
+                value: !7i64,
+            });
+            fb.instructions.push(MirInst::BinOp {
+                dest: untagged,
+                op: BinOp::BitAnd,
+                left: value,
+                right: mask,
+            });
+            fb.instructions.push(MirInst::Call {
+                dest: None,
+                target: CallTarget::from_name("rt_free"),
+                args: vec![untagged],
+            });
+            fb.terminator = Terminator::Jump(join);
+            join
+        })?;
+        self.set_current_block(join)
+    }
+
+    fn emit_struct_release_of_local(&mut self, local_index: usize) -> MirLowerResult<()> {
+        let value = self.with_func(|func, current_block| {
+            let nparams = func.params.len();
+            let ty = if local_index < nparams {
+                func.params[local_index].ty
+            } else {
+                func.locals[local_index - nparams].ty
+            };
+            let addr = func.new_vreg();
+            let value = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load { dest: value, addr, ty });
+            value
+        })?;
+        self.emit_guarded_struct_free(value)
+    }
+
+    /// Returned-struct release (b), list fall-through: free each
+    /// `release_locals` member declared directly in `stmts` whose `Let`
+    /// stored the fresh call result (`struct_release_ready`).
+    fn emit_block_struct_releases(&mut self, stmts: &[HirStmt]) -> MirLowerResult<()> {
+        if self.struct_release_ready.is_empty() {
+            return Ok(());
+        }
+        for stmt in stmts {
+            if let HirStmt::Let { local_index, .. } = stmt {
+                if self.struct_release_ready.contains(local_index) {
+                    self.emit_struct_release_of_local(*local_index)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returned-struct release (b), exit edge: `stmt` is a `return` whose
+    /// value is already computed; free the locals the plan attributed to it.
+    fn emit_exit_struct_releases(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
+        if self.struct_release_ready.is_empty() {
+            return Ok(());
+        }
+        let key = stmt as *const HirStmt as usize;
+        let Some(locals) = self.struct_return_releases.exit_releases.get(&key).cloned() else {
+            return Ok(());
+        };
+        for local_index in locals {
+            if self.struct_release_ready.contains(&local_index) {
+                self.emit_struct_release_of_local(local_index)?;
+            }
         }
         Ok(())
     }

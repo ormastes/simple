@@ -185,6 +185,8 @@ pub struct InstrContext<'a, M: Module> {
     /// Vtable data IDs by TypeId (HIR TypeId → DataId).
     /// Used by MirInst::StructInit which has type_id, not struct_name.
     pub vtable_type_ids: &'a std::collections::BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
+    /// See CodegenBackend::vtable_trait_redirects.
+    pub vtable_trait_redirects: &'a std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
     /// Per-VReg TypeId map derived from MIR.
     ///
     /// Mirrors the SPIR-V backend's `vreg_types` field (spirv_builder.rs:66). Populated
@@ -330,6 +332,8 @@ impl<'a, M: Module> InstrContext<'a, M> {
             Box::leak(Box::new(std::collections::BTreeMap::new()));
         let vtable_type_ids: &'static std::collections::BTreeMap<TypeId, cranelift_module::DataId> =
             Box::leak(Box::new(std::collections::BTreeMap::new()));
+        let vtable_trait_redirects: &'static std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>> =
+            Box::leak(Box::new(std::collections::BTreeMap::new()));
         let vreg_types: &'a mut HashMap<VReg, TypeId> = Box::leak(Box::new(HashMap::new()));
         let nil_tainted: &'a mut HashMap<VReg, (BlockId, cranelift_codegen::ir::Value)> =
             Box::leak(Box::new(HashMap::new()));
@@ -369,6 +373,7 @@ impl<'a, M: Module> InstrContext<'a, M> {
             data_exports,
             vtable_data_ids,
             vtable_type_ids,
+            vtable_trait_redirects,
             vreg_types,
             nil_tainted,
             nil_tainted_locals,
@@ -1119,6 +1124,7 @@ pub fn compile_instruction<M: Module>(
             dest,
             receiver,
             vtable_slot,
+            trait_name,
             param_types,
             return_type,
             args,
@@ -1129,6 +1135,7 @@ pub fn compile_instruction<M: Module>(
                 dest,
                 *receiver,
                 *vtable_slot as usize,
+                trait_name.as_deref(),
                 param_types,
                 *return_type,
                 args,

@@ -1,0 +1,121 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/nogc_sync_mut/text_layout/font_renderer.spl 2%
+# @tag: perf, web, rendering, font, rss
+"""A font face switch does not copy the face file.
+
+A Simple Web page that alternates faces (bold `h3` + regular `p`) reselects
+the face on every text command: `Engine2D.select_font_identity` ->
+`FontRenderer.try_load_registered_identity`. Under the seed JIT that switch
+made two to three copies of the 410 KB face file (the `[[u8]]` memo read
+handed to a constructor, the `val` binding of the rasterizer's blob, and the
+`[u8]` field store into `selected_outline_blob`), and none was freed: about
+46 MB per steady 3840x2160 frame of the text page on every lane
+(`doc/08_tracking/bug/web_font_face_switch_copies_blob_per_switch_2026-12-01.md`).
+
+The face bytes now live in one resident `FontFaceBytes` holder per face
+(memo and renderer share it), so a switch moves a reference.
+
+1. Twenty Regular <-> Bold switches on one `FontRenderer`: array capacity
+   growth per switch under `MAX_SWITCH_KB`, the selected identity is the asked
+   one, and advances after the switches equal a fresh renderer's.
+2. A page of 12 heading + paragraph pairs at 1280x720 on the software lane:
+   capacity growth per steady frame under `MAX_PAGE_KB_PER_FRAME`, every
+   frame equal to the first.
+
+The interpreter owns arrays by value and never retained these, so the spec
+requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/browser/web_font_face_switch_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer}
+use std.common.encoding.sfnt.{font_unmanaged_face_identity}
+use std.nogc_sync_mut.sffi.io.{file_size}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val REGULAR_PATH: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+val BOLD_PATH: text = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+val SWITCHES: i64 = 20
+# Before: 807 KB per switch (two 401-404 KB copies of the face file).
+val MAX_SWITCH_KB: i64 = 64
+val PAGE_W: i32 = 1280
+val PAGE_H: i32 = 720
+val PAIRS: i64 = 12
+val WARM_FRAMES: i64 = 2
+val STEADY_FRAMES: i64 = 8
+val MAX_PAGE_KB_PER_FRAME: i64 = 6000
+
+fn page_html() -> text:
+    var out = "<html><body style=\"margin:16px;background:#ffffff;font-family:sans-serif\">"
+    var p: i64 = 0
+    while p < PAIRS:
+        out = out + "<h3>Section " + p.to_string() + "</h3><p>The quick brown fox jumps over the lazy dog " +
+            "while the compiler lowers every array store; paragraph " + (p * 13).to_string() + ".</p>"
+        p = p + 1
+    out + "</body></html>"
+
+describe "Font face switch":
+    it "moves the face bytes by reference between Regular and Bold":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val regular = font_unmanaged_face_identity(REGULAR_PATH + "#0", file_size(REGULAR_PATH))
+        val bold = font_unmanaged_face_identity(BOLD_PATH + "#0", file_size(BOLD_PATH))
+        step("Load both faces once (the memo miss reads each file)")
+        var fonts = FontRenderer.new()
+        expect(fonts.try_load_registered_identity(regular)).to_equal(true)
+        expect(fonts.try_load_registered_identity(bold)).to_equal(true)
+        step("Twenty switches")
+        var selected: i64 = 0
+        val cap0 = heap_array_capacity_bytes()
+        var n: i64 = 0
+        while n < SWITCHES:
+            val identity = if (n % 2) == 0: regular else: bold
+            if fonts.try_load_registered_identity(identity) and fonts.current_font_identity() == identity:
+                selected = selected + 1
+            n = n + 1
+        val switch_kb = (heap_array_capacity_bytes() - cap0) / 1024 / SWITCHES
+        step("Advances after the switches equal a fresh renderer's")
+        var fresh = FontRenderer.new()
+        expect(fresh.try_load_registered_identity(bold)).to_equal(true)
+        val got = fonts.measure_text_advances("Section 7 brown fox", 16)
+        val want = fresh.measure_text_advances("Section 7 brown fox", 16)
+        print "[font-face-switch] switches={SWITCHES} capacity_kb_per_switch={switch_kb} selected={selected}"
+        expect(selected).to_equal(SWITCHES)
+        expect(got).to_equal(want)
+        expect(switch_kb < MAX_SWITCH_KB).to_equal(true)
+
+    it "keeps a heading + paragraph page bounded per frame at 1280x720":
+        # @req REQ-2D-OFFLOAD-002
+        val html = page_html()
+        step("Reference frame, then warm frames")
+        val reference = simple_web_render_html_to_readback_with_engine2d_backend(html, PAGE_W, PAGE_H, "software")
+        expect(reference.pixels.len()).to_equal(PAGE_W.to_i64() * PAGE_H.to_i64())
+        var k: i64 = 0
+        while k < WARM_FRAMES:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(simple_web_render_html_to_readback_with_engine2d_backend(
+                    html, PAGE_W, PAGE_H, "software").pixels)
+            k = k + 1
+        step("Steady frames, each released by its caller")
+        val cap0 = heap_array_capacity_bytes()
+        var changed: i64 = 0
+        var n: i64 = 0
+        while n < STEADY_FRAMES:
+            val rb = simple_web_render_html_to_readback_with_engine2d_backend(html, PAGE_W, PAGE_H, "software")
+            changed = changed + gpu_perf_count_mismatches(rb.pixels, reference.pixels)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(rb.pixels)
+            n = n + 1
+        val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+        print "[font-face-switch] page {PAGE_W}x{PAGE_H}: pairs={PAIRS} frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} changed={changed}"
+        expect(changed).to_equal(0)
+        expect(cap_kb < MAX_PAGE_KB_PER_FRAME).to_equal(true)

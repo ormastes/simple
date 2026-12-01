@@ -626,7 +626,12 @@ pub fn hir_unsuffixed_int_literal_value(value: HirExpr) -> i64?:
     or its negation. None for suffixed literals and every other expr, so
     the call-site provenance pin and the coercion share one predicate and
     can never disagree about which arguments crossed int->float."""
-    match value.kind:
+    hir_unsuffixed_int_literal_kind_value(value.kind)
+
+fn hir_unsuffixed_int_literal_kind_value(kind: HirExprKind) -> i64?:
+    """hir_unsuffixed_int_literal_value over an expression KIND, for sites
+    (lower_assign) that receive the kind rather than the expression."""
+    match kind:
         case HirExprKind.IntLit(lit_value, lit_suffix):
             if lit_suffix == None:
                 return Some(lit_value)
@@ -3204,7 +3209,21 @@ impl MirLowering:
                     b_amove.emit_move(amove_local, elem_value)
                     self.builder = b_amove
                     elem_value = amove_local
+                if op.is_none():
+                    if val float_literal = self.packed_f64_int_literal_v1(receiver, value_kind):
+                        elem_value = float_literal
                 self.note_container_elem_type(receiver, elem_value)
+                if self.array_receiver_is_f64_v1(receiver) and self.local_is_raw_f64_v1(elem_value):
+                    # Packed f64 lane: the provider stores the raw double in a
+                    # packed array and boxes it itself for an ordinary one.
+                    val f64_set_op = MirOperand(kind: MirOperandKind.Const(
+                        MirConstValue.Str("rt_typed_f64_set"),
+                        MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.f64(), false), MirType.i64(), MirType.f64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+                    ), call_origin: MirCallOrigin.Runtime)
+                    var b_f64_set = self.builder
+                    b_f64_set.emit_call(f64_set_op, [mir_operand_copy(receiver), mir_operand_copy(index_local), mir_operand_copy(elem_value)], MirType(kind: MirTypeKind.I8))
+                    self.builder = b_f64_set
+                    return
                 val boxed_value = self.box_runtime_value(elem_value)
 
                 # Create function operand for rt_array_set(ptr, i64, i64) -> void.
@@ -3266,6 +3285,111 @@ impl MirLowering:
         else:
             None
 
+    me packed_f64_int_literal_v1(receiver_local: LocalId, value_kind: HirExprKind) -> LocalId?:
+        """An unsuffixed int literal (or its negation) stored into a static
+        [f64] array (push, insert, index store) is the float constant, as the
+        seed does (float_slot_from_int_literal). Boxed as an int it reaches
+        the packed f64 store, which traps on a non-float. None otherwise."""
+        if not self.array_receiver_is_f64_v1(receiver_local):
+            return None
+        if val int_value = hir_unsuffixed_int_literal_kind_value(value_kind):
+            var b = self.builder
+            val result = b.new_temp(MirType.f64())
+            b.emit_const(result, MirConstValue.Float(int_value.to_f64()), MirType.f64())
+            self.builder = b
+            return Some(result)
+        None
+
+    me hir_expr_is_static_f64_v1(expr: HirExpr) -> bool:
+        """True when `expr` is f64 from its own shape: a float literal, an
+        expression HIR typed f64, the negation of one, or `+ - * /` with such
+        an operand (arithmetic with a float operand yields a float)."""
+        match expr.kind:
+            case HirExprKind.FloatLit(_, _) | HirExprKind.FloatLexeme(_, _):
+                return true
+            case HirExprKind.Unary(unary_op, operand):
+                match unary_op:
+                    case HirUnaryOp.Neg: return self.hir_expr_is_static_f64_v1(operand)
+                    case _: ()
+            case HirExprKind.Binary(binary_op, left, right):
+                match binary_op:
+                    case HirBinOp.Add | HirBinOp.Sub | HirBinOp.Mul | HirBinOp.Div:
+                        return self.hir_expr_is_static_f64_v1(left) or self.hir_expr_is_static_f64_v1(right)
+                    case _: ()
+            case _: ()
+        if expr.has_type_:
+            match expr.type_.kind:
+                case HirTypeKind.Float(bits): return bits == 64
+                case _: ()
+        false
+
+    me lower_packed_f64_array_lit_v1(value: HirExpr, declared: HirType) -> LocalId?:
+        """An array literal (or `[]`) flowing into a slot DECLARED `[f64]`
+        builds packed raw-double storage: one rt_array_new_with_cap_f64 allocation plus one
+        rt_typed_f64_push per element, instead of one boxed float per element.
+        Returns None (the generic boxed literal) unless the declared element
+        type is exactly f64 and every element is statically f64
+        (hir_expr_is_static_f64_v1). An element whose lowered local is still not a raw
+        F64 goes through the generic boxed push, which unboxes a float into
+        the packed array."""
+        if not self.packed_f64_lane_target_v1():
+            return None
+        var element_hir = declared
+        match declared.kind:
+            case HirTypeKind.Array(element, _):
+                match element.kind:
+                    case HirTypeKind.Float(bits):
+                        if bits != 64:
+                            return None
+                        element_hir = element
+                    case _:
+                        return None
+            case _:
+                return None
+        var literal_elements: [HirExpr] = []
+        match value.kind:
+            case HirExprKind.ArrayLit(elements, _):
+                literal_elements = elements
+            case _:
+                return None
+        for element_value in literal_elements:
+            if not self.hir_expr_is_static_f64_v1(element_value):
+                return None
+        val array_type = MirType(kind: MirTypeKind.Array(MirType.f64(), literal_elements.len()))
+        var b_new = self.builder
+        val capacity = b_new.emit_const_int(literal_elements.len())
+        val new_call = b_new.emit_call(MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_array_new_with_cap_f64"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: array_type, is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(capacity)], array_type)
+        val arr_local = new_call ?? b_new.new_temp(array_type)
+        self.builder = b_new
+        self.runtime_array_locals[arr_local.id] = true
+        self.runtime_elem_value_type[arr_local.id] = MirType.f64()
+        self.mark_runtime_value_local(arr_local.id)
+        self.remember_local_hir_type(arr_local.id,
+            HirType(kind: HirTypeKind.Array(element_hir, None), span: element_hir.span), 0, 0)
+        for element_value in literal_elements:
+            val element_local = self.lower_expr(element_value)
+            if self.local_is_raw_f64_v1(element_local):
+                val f64_push_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_typed_f64_push"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.f64(), false), MirType.f64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_f64_push = self.builder
+                b_f64_push.emit_call(f64_push_op, [mir_operand_copy(arr_local), mir_operand_copy(element_local)], MirType(kind: MirTypeKind.I8))
+                self.builder = b_f64_push
+            else:
+                val element_tagged = self.box_runtime_value(element_local)
+                val push_op = MirOperand(kind: MirOperandKind.Const(
+                    MirConstValue.Str("rt_array_push"),
+                    MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.ptr(MirType.i64(), false), MirType.i64()], return_type: MirType(kind: MirTypeKind.I8), is_variadic: false)))
+                ), call_origin: MirCallOrigin.Runtime)
+                var b_push = self.builder
+                b_push.emit_call(push_op, [mir_operand_copy(arr_local), mir_operand_copy(element_tagged)], MirType(kind: MirTypeKind.I8))
+                self.builder = b_push
+        Some(arr_local)
+
     me lower_expr_for_slot(source_value: HirExpr, declared: HirType) -> LocalId:
         """Lower `value` for a slot of DECLARED type `declared` (annotated
         binding, parameter, return type).
@@ -3286,6 +3410,8 @@ impl MirLowering:
         if value != None and declared != None:
             if val float_literal = self.lower_int_literal_for_float_slot(value, declared):
                 return float_literal
+            if val packed_f64_literal = self.lower_packed_f64_array_lit_v1(value, declared):
+                return packed_f64_literal
         if value != None and declared != None:
             match declared.kind:
                 case HirTypeKind.Function(_, _, _):
@@ -4083,6 +4209,10 @@ impl MirLowering:
                 self.builder = b_cat
                 if val cat_local = cat_res:
                     self.mark_tagged_text_local(cat_local.id)
+                    # Only a scalar this `+=` rendered is fresh; the place
+                    # and a named right-hand side stay alive.
+                    self.free_concat_operand(cat_left, current, None)
+                    self.free_concat_operand(cat_right, rhs, None)
                     return cat_local
                 self.error_fatal("unable to emit text `+=` concatenation", None)
                 return current

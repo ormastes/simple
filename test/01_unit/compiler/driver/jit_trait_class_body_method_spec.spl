@@ -1,0 +1,64 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_trait_method_in_class_body_vtable_hole_2026-12-01.md
+#
+# An abstract trait method defined only in the CLASS BODY (not in the
+# `impl Trait for Class` block) is not an implementation of the trait: the
+# interpreter rejects it at registration and the self-hosted trait checker
+# (src/compiler/25.traits/trait_impl.spl) reports the missing method. The seed
+# JIT instead built a vtable with a hole at that slot and core-dumped (rc 139)
+# on the first call through a trait-typed receiver. HIR lowering now rejects
+# the impl with the interpreter's exact message, so every lane agrees and none
+# crashes.
+#
+# Fixtures: test/fixtures/jit_trait_class_body_method/{class_body,in_impl,split}.
+#
+# @cover src/compiler_rust/compiler/src/hir/lower/module_lowering/trait_impl_conformance.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+val TRAIT_BODY_ERROR = "type `A` does not implement required method `get_px` from trait `Back`"
+
+fn _trait_body_seed_bin() -> text:
+    # SIMPLE_BIN lets a lane point this at a freshly built candidate.
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _trait_body_run(fixture: text, mode_env: text) -> ProcessResult:
+    val seed = _trait_body_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/jit_trait_class_body_method/{fixture}") ?? ""
+    shell("cd {dir} && SIMPLE_RUST_SEED_WARNING=0 {mode_env} {seed} run main.spl 2>&1")
+
+describe "trait method defined only in the class body":
+    it "is a JIT compile error, not a crash (single file)":
+        step("Run the class-body fixture on the JIT lane")
+        val result = _trait_body_run("class_body", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.exit_code).to_equal(1)
+        expect(result.stdout).to_contain("reason=jit-compile-error detail=")
+        expect(result.stdout).to_contain(TRAIT_BODY_ERROR)
+        expect(result.stdout).to_not_contain("trait=")
+
+    it "is the same error under the interpreter":
+        step("Run the class-body fixture interpreted")
+        val result = _trait_body_run("class_body", "SIMPLE_EXECUTION_MODE=interpret")
+        expect(result.exit_code).to_equal(1)
+        expect(result.stdout).to_contain(TRAIT_BODY_ERROR)
+
+    it "is a JIT compile error when trait, impl and caller are in separate files":
+        step("Run the three-file fixture on the JIT lane")
+        val result = _trait_body_run("split", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.exit_code).to_equal(1)
+        expect(result.stdout).to_contain("reason=jit-compile-error detail=")
+        expect(result.stdout).to_contain(TRAIT_BODY_ERROR)
+
+    it "dispatches through the trait under the JIT when the method is in the impl":
+        step("Run the positive control on the JIT lane")
+        val result = _trait_body_run("in_impl", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.exit_code).to_equal(0)
+        expect(result.stdout).to_contain("trait=42 tag=7")
+        expect(result.stdout).to_not_contain("engine-demotion")

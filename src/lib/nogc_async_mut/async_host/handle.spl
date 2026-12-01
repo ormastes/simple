@@ -3,7 +3,7 @@
 # Handle for spawned tasks with join, abort, and status checking.
 
 use std.async_core.{AsyncError, CancellationToken, TaskState}
-use std.async_host.future.{HostFuture}
+use std.async_host.future.{HostFuture, FutureState}
 use std.async_host.scheduler.{HostTaskContext}
 
 class HostTaskHandle<T>:
@@ -16,7 +16,7 @@ class HostTaskHandle<T>:
     """
     task_id: usize
     state: TaskState
-    result: Option<T>
+    outcome: HostFuture<T>
     error: Option<AsyncError>
     cancel_token: CancellationToken
     wakers: [Waker]
@@ -26,15 +26,21 @@ class HostTaskHandle<T>:
         self.task_id
 
     fn is_finished() -> bool:
-        """Non-blocking completion check."""
-        self.state.is_terminal()
+        """Non-blocking completion check.
+
+        `outcome` is the result cell the scheduled task body publishes into
+        (shared with the runtime's thunk), so completion is observed live
+        rather than through the construction-time `state` snapshot.
+        """
+        self.state.is_terminal() or self.outcome.is_terminal()
 
     fn try_join() -> Option<T>:
         """Non-blocking result retrieval."""
-        if self.is_finished():
-            self.result
-        else:
-            nil
+        if self.error.is_some() or not self.outcome.is_ready():
+            return None
+        match self.outcome.state:
+            case FutureState.Ready(v): Some(v)
+            case _: None
 
     fn try_join_result() -> Option<Result<T, AsyncError>>:
         """Non-blocking result with error."""
@@ -45,33 +51,41 @@ class HostTaskHandle<T>:
             case Some(e):
                 Some(Err(e))
             case None:
-                match self.result:
-                    case Some(v): Some(Ok(v))
-                    case None: Some(Err(AsyncError.JoinError("no result")))
+                match self.outcome.state:
+                    case FutureState.Ready(v): Some(Ok(v))
+                    case FutureState.Failed(e): Some(Err(e))
+                    case FutureState.Pending: Some(Err(AsyncError.JoinError("no result")))
 
     fn join() -> HostFuture<T>:
-        """Awaitable join (returns future)."""
-        if self.is_finished():
-            match self.result:
-                case Some(v):
-                    val ready: HostFuture<T> = HostFuture.ready(v)
-                    ready
-                case None:
-                    val failed: HostFuture<T> = HostFuture.failed(AsyncError.JoinError("no result"))
-                    failed
-        else:
-            # Return pending future linked to this task
-            val pending: HostFuture<T> = HostFuture.pending()
-            pending
+        """Awaitable join: the live result cell, or a failed future on error."""
+        match self.error:
+            case Some(e):
+                val failed: HostFuture<T> = HostFuture.failed(e)
+                failed
+            case None:
+                if self.state.is_terminal() and not self.outcome.is_terminal():
+                    val no_result: HostFuture<T> = HostFuture.failed(AsyncError.JoinError("no result"))
+                    no_result
+                else:
+                    self.outcome
 
     me cancel():
-        """Request task cancellation."""
+        """Request task cancellation.
+
+        A finished task keeps its result. An accepted request fails the result
+        cell (first terminal write wins), so `join()` and `is_finished()` end
+        for a task the scheduler will now never run.
+        """
+        if self.outcome.is_terminal():
+            return
         match self.context:
             case Some(context):
                 if not context.request_cancel():
                     self.error = Some(AsyncError.JoinError("task cancellation request rejected"))
+                    return
             case None:
                 self.cancel_token.cancel()
+        self.outcome.fail(AsyncError.JoinError("task cancelled"))
 
     fn is_cancelled() -> bool:
         """Check if cancellation requested.

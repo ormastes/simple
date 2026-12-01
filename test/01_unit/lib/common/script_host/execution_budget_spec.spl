@@ -1,0 +1,68 @@
+# ScriptExecutionBudget: the step / deadline / memory budget every page-script
+# engine charges against.
+use std.common.script_host.execution_budget.{ScriptExecutionBudget, SCRIPT_BUDGET_STOP_STEPS, SCRIPT_BUDGET_STOP_DEADLINE, SCRIPT_BUDGET_STOP_MEMORY, SCRIPT_BUDGET_STOP_INVALID}
+
+describe "ScriptExecutionBudget":
+    it "accepts charges up to the step limit and refuses the next one":
+        var b = ScriptExecutionBudget.with_steps(3)
+        b.begin_task(0)
+        expect(b.charge_steps(2)).to_equal(true)
+        expect(b.charge_steps(1)).to_equal(true)
+        expect(b.steps_used()).to_equal(3)
+        expect(b.charge_steps(1)).to_equal(false)
+        expect(b.stop_reason).to_equal(SCRIPT_BUDGET_STOP_STEPS)
+
+    it "stays stopped until the next task begins":
+        var b = ScriptExecutionBudget.with_steps(1)
+        b.begin_task(0)
+        expect(b.charge_steps(5)).to_equal(false)
+        expect(b.charge_steps(0)).to_equal(false)
+        expect(b.charge_memory(1)).to_equal(false)
+        expect(b.check_deadline(0)).to_equal(false)
+        expect(b.is_stopped()).to_equal(true)
+        b.begin_task(0)
+        expect(b.is_stopped()).to_equal(false)
+        expect(b.charge_steps(1)).to_equal(true)
+
+    it "stops at the wall deadline measured from begin_task":
+        var b = ScriptExecutionBudget.with_limits(100, 50, 0)
+        b.begin_task(1000)
+        expect(b.check_deadline(1049)).to_equal(true)
+        expect(b.check_deadline(1050)).to_equal(false)
+        expect(b.stop_reason).to_equal(SCRIPT_BUDGET_STOP_DEADLINE)
+
+    it "has no deadline when the task time is zero":
+        var b = ScriptExecutionBudget.with_steps(10)
+        b.begin_task(1000)
+        expect(b.check_deadline(999999999)).to_equal(true)
+
+    it "stops when memory units pass the limit and resets them per task":
+        var b = ScriptExecutionBudget.with_limits(100, 0, 4)
+        b.begin_task(0)
+        expect(b.charge_memory(4)).to_equal(true)
+        expect(b.charge_memory(1)).to_equal(false)
+        expect(b.stop_reason).to_equal(SCRIPT_BUDGET_STOP_MEMORY)
+        b.begin_task(0)
+        expect(b.memory_units_used).to_equal(0)
+        expect(b.charge_memory(4)).to_equal(true)
+
+    it "does not bound memory when the memory limit is zero":
+        var b = ScriptExecutionBudget.with_steps(10)
+        b.begin_task(0)
+        expect(b.charge_memory(1000000)).to_equal(true)
+
+    it "refuses a negative step charge and stops instead of refilling":
+        var b = ScriptExecutionBudget.with_steps(2)
+        b.begin_task(0)
+        expect(b.charge_steps(-100)).to_equal(false)
+        expect(b.steps_remaining).to_equal(2)
+        expect(b.stop_reason).to_equal(SCRIPT_BUDGET_STOP_INVALID)
+        expect(b.charge_steps(1)).to_equal(false)
+
+    it "refuses a negative memory charge and stops":
+        var b = ScriptExecutionBudget.with_limits(10, 0, 4)
+        b.begin_task(0)
+        expect(b.charge_memory(3)).to_equal(true)
+        expect(b.charge_memory(-3)).to_equal(false)
+        expect(b.memory_units_used).to_equal(3)
+        expect(b.stop_reason).to_equal(SCRIPT_BUDGET_STOP_INVALID)
