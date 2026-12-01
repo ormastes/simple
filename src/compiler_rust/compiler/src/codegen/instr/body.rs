@@ -1695,9 +1695,19 @@ pub fn compile_function_body<M: Module>(
                 } else {
                     (1u128 << disc_bits) - 1
                 };
+                // Arms are tried in order, so the first arm for a key wins and
+                // a later duplicate (`case 1: .. case 1: ..`) is unreachable.
+                // Setting the same entry twice panics the switch builder,
+                // which aborts the host under `panic = "abort"`. Dedupe on
+                // the masked key: distinct keys may collide at a narrow width.
+                let mut seen_keys = std::collections::HashSet::new();
                 for (k, target) in cases {
+                    let key = (*k as u128) & key_mask;
+                    if !seen_keys.insert(key) {
+                        continue;
+                    }
                     let target_bl = *blocks.get(target).unwrap();
-                    switch.set_entry((*k as u128) & key_mask, target_bl);
+                    switch.set_entry(key, target_bl);
                 }
                 switch.emit(&mut builder, disc_val, default_bl);
             }

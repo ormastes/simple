@@ -45,7 +45,11 @@ fn try_collect_int_match<'a>(body: &'a HirExpr, local_idx: usize) -> Option<(Vec
             (HirExprKind::Integer(k), HirExprKind::Local(n)) if *n == local_idx => *k,
             _ => return None,
         };
-        cases.push((key, then_branch.as_ref()));
+        // First arm for a key wins (sequential match semantics); a later
+        // duplicate is unreachable and must not reach a Switch consumer.
+        if !cases.iter().any(|(k, _)| *k == key) {
+            cases.push((key, then_branch.as_ref()));
+        }
         node = else_b.as_ref();
     }
 }

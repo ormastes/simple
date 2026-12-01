@@ -1043,3 +1043,17 @@ fn a_dense_match_with_negative_arms_compiles_and_dispatches() {
     }
     cleanup(handle);
 }
+
+/// A dense integer `match` with a duplicate arm (`case 1:` twice) used to make
+/// Cranelift's switch builder panic ("set the same entry twice"), which aborts
+/// the host under `panic = "abort"`. Match arms are tried in order, so the
+/// first `case 1:` wins and the duplicate is unreachable.
+#[test]
+fn a_dense_match_with_a_duplicate_arm_compiles_and_first_arm_wins() {
+    let source = "fn pick(x: i64) -> i64:\n    val r = match x:\n        case 0: 30\n        case 1: 40\n        case 1: 99\n        case 2: 50\n        case 3: 60\n        case _: 7\n    r\n";
+    let handle = compiled("", source);
+    for (input, want) in [(0, 30), (1, 40), (2, 50), (3, 60), (4, 7), (-1, 7)] {
+        assert_eq!(call1(handle, "pick", input), (0, want), "pick({input})");
+    }
+    cleanup(handle);
+}
