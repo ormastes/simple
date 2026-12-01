@@ -58,10 +58,11 @@ use std.gpu.engine2d.backend_emu.{
     emu_draw_rect_blend, emu_draw_image_blend,
     emu_draw_image_scaled, emu_draw_image_scaled_blend,
     emu_draw_triangle_outline,
-    emu_draw_blur_rect, emu_draw_shadow_rect, _emu_shadow_profile,
+    emu_draw_blur_rect, emu_draw_shadow_rect,
     emu_draw_image_transform,
     emu_draw_rect_blend_mode
 }
+use std.gc_async_mut.gpu.engine2d.helpers.blur_kernel.{engine2d_blur_step_profile}
 use std.nogc_sync_mut.gpu.engine2d.sffi_dispatch.{gpu_sffi_uses_interpreter_array_abi}
 use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_is_available,
@@ -3555,7 +3556,7 @@ impl RenderBackend for VulkanBackend:
         the twin.
 
         Instead the two profiles are built HOST-side by the very same
-        `_emu_shadow_profile` the twin calls -- O(mw + mh) work, two 1-D arrays,
+        `engine2d_blur_step_profile` the twin calls -- O(mw + mh) work over the in-frame region, two 1-D arrays,
         no pixel loop -- uploaded into the TAIL of the kernel's own output
         buffer, and one dispatch does the per-pixel coverage blend against
         framebuffer content. Before this, every shadowed rect cost a
@@ -3586,12 +3587,30 @@ impl RenderBackend for VulkanBackend:
         if shadow_a == 0:
             shadow_a = 255
         val pad = 2 * blur_r
-        val mx = sx - pad
-        val my = sy - pad
-        val mw = w + 2 * pad
-        val mh = h + 2 * pad
-        if mw <= 0 or mh <= 0:
+        val full_x = sx - pad
+        val full_y = sy - pad
+        val full_w = w + 2 * pad
+        val full_h = h + 2 * pad
+        if full_w <= 0 or full_h <= 0:
             return false
+        # Dispatch and profile only the in-frame part of the padded region,
+        # as the host twin `emu_draw_shadow_rect_outside` does: the composite
+        # tail never writes outside the surface, each kernel pixel reads only
+        # prof_x[px] / prof_y[py] at its own offset, and a profile sample
+        # depends on the step and the fixed-support kernel, not on the sampled
+        # span. A box 9,986 px tall on a 760 px surface used to build two
+        # 10,058-entry interpreted profiles (~140 ms each per frame) and
+        # dispatch 9.3 M pixels for 0.7 M visible ones. A region entirely off
+        # the surface writes no pixel, so it is done (`true`): returning
+        # `false` would send it to the host twin's readback fallback.
+        val mx = if full_x > 0: full_x else: 0
+        val my = if full_y > 0: full_y else: 0
+        val cx1 = if full_x + full_w < self.w: full_x + full_w else: self.w
+        val cy1 = if full_y + full_h < self.h: full_y + full_h else: self.h
+        if cx1 <= mx or cy1 <= my:
+            return true
+        val mw = cx1 - mx
+        val mh = cy1 - my
         val pixel_count = _i64(mw) * _i64(mh)
         if pixel_count <= 0 or pixel_count > 4294967295 or pixel_count > 9223372036854775807 / 4:
             return false
@@ -3612,8 +3631,8 @@ impl RenderBackend for VulkanBackend:
 
         # The SAME profile builder the host twin uses, so the coverage field is
         # identical by construction rather than by re-derivation.
-        val prof_x = _emu_shadow_profile(mw, pad, w, blur_r)
-        val prof_y = _emu_shadow_profile(mh, pad, h, blur_r)
+        val prof_x = engine2d_blur_step_profile(sx, sx + w, mx, mx + mw, blur_r * 500)
+        val prof_y = engine2d_blur_step_profile(sy, sy + h, my, my + mh, blur_r * 500)
         var profs: [u32] = [0u32; mw + mh]
         var pi = 0
         while pi < mw:  # cpu-lane-loop-ok: 1-D profile, one iteration per column
