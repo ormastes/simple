@@ -146,3 +146,23 @@ link. Its executable ran successfully and printed Hello, world!
 The instrumented parent invocation took 835512 microseconds with 60408 KiB peak RSS. The inputs include the import configuration and the archives it names. The diagnostic retained both commands, their working directories, import configurations, and the Go work tree. A separate exact repeat of hello1.go invoked neither compile nor link and returned a runnable executable. The ordinary latency comparison uses separate uninstrumented runs.
 
 A separate replay of both retained child commands used isolated output paths. Its executable printed the expected message and exited zero.
+
+The matrix exposes this diagnostic directly. Supply a new output directory
+and two distinct tracked Go files in the same checkout. The seed prints
+Warm dependency seed and the target prints Hello, world! Each message has
+a trailing newline.
+
+    sh scripts/check/profile-cross-language-full-matrix.shs \
+        --go-action-profile OUT_DIR SEED.go HELLO.go
+
+The diagnostic keeps Go's work tree, both executable outputs, and per-action
+SDN receipts with the tool, timestamps, arguments, working directory, and
+declared input sizes. It requires one compile and one link on the fresh
+target and zero of each on the exact repeat. The ordinary matrix and its
+SPipe peer receipts use their existing measurement route.
+
+The WSL Linux check used an output path containing spaces and passed the
+executable oracles and action counts. The retained commands replayed with
+new output paths. The diagnostic also refused an existing output directory
+and an untracked target before building. Native Windows execution of this
+Go diagnostic remains a separate platform check.
