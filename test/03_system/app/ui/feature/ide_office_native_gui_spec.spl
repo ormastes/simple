@@ -1,0 +1,108 @@
+# Purpose and audience: executable specification evidence for native OS GUI windows across Simple IDE and Simple Office.
+# @req REQ-NATIVE-GUI-001
+# architecture: doc/04_architecture/ui/simple_gui_stack.md
+
+use std.spec.{describe, it, expect, step}
+use std.editor.core.session.{EditSession}
+use std.io_runtime.{read_file, file_exists}
+use app.ui.native_gui_control.{gui_coord_to_i64, argb_u32_to_xrgb_i64, json_field_int, json_field_text}
+use app.ide.gui_native_host.{ide_native_state_new, ide_native_click, ide_native_type, ide_native_snapshot_json}
+use app.office.gui_native_host.{office_native_state_new, office_native_click, office_native_type, office_native_snapshot_json}
+
+describe "IDE and Office pure-Simple native GUI hosts":
+    it "converts GuiWindowEvent logical float coordinates and ARGB pixels cleanly without Electron":
+        # @req REQ-NATIVE-GUI-001
+        step("Convert GuiWindowEvent logical coordinates through typed f64 helper and verify XRGB packing")
+        expect(gui_coord_to_i64(0.0)).to_equal(0)
+        expect(gui_coord_to_i64(140.0)).to_equal(140)
+        expect(gui_coord_to_i64(79.6)).to_equal(79)
+        expect(gui_coord_to_i64(905.2)).to_equal(905)
+        val xrgb = argb_u32_to_xrgb_i64([0xFF1E222A, 0xFF38BDF8])
+        expect(xrgb.len()).to_equal(2)
+        expect(xrgb[0]).to_equal(0x001E222A)
+        expect(xrgb[1]).to_equal(0x0038BDF8)
+
+    it "supports live click, edit, and profile switching in Simple IDE native host":
+        # @req REQ-NATIVE-GUI-002
+        step("Open two documents in EditSession and drive explorer click, editor typing, and profile switch")
+        var session = EditSession.new()
+        _ = session.open_file("README.md")
+        _ = session.open_file("src/app/ide/main.spl")
+        var st = ide_native_state_new(session, "editor", "software")
+        val initial_snap = ide_native_snapshot_json(st)
+        val initial_checksum = json_field_int(initial_snap, "checksum", 0)
+        expect(json_field_text(initial_snap, "app")).to_equal("ide")
+        expect(json_field_int(initial_snap, "active_index", -1)).to_equal(0)
+        expect(initial_checksum).to_be_greater_than(0)
+
+        val click1 = ide_native_click(st, 140, 79)
+        st = click1.0
+        expect(click1.1).to_equal("explorer_item_1")
+        st = ide_native_type(st, "# live native edit")
+        st = ide_native_type(st, "enter")
+        val click2 = ide_native_click(st, 23, 64)
+        st = click2.0
+        expect(click2.1).to_equal("activity_search")
+        val after_snap = ide_native_snapshot_json(st)
+        expect(json_field_int(after_snap, "active_index", -1)).to_equal(1)
+        expect(json_field_text(after_snap, "profile")).to_equal("search")
+        expect(json_field_text(after_snap, "line_0")).to_contain("# live native edit")
+        expect(json_field_int(after_snap, "checksum", 0) != initial_checksum).to_equal(true)
+
+    it "supports Launcher switching and live Sheets formula recalculation, Counter, Slides, and Word in Office native host":
+        # @req REQ-NATIVE-GUI-003
+        step("Drive Office Launcher -> Sheets B2=40 recalculation -> Counter +2 -> Slides thumb 2 -> Word live edit")
+        var st = office_native_state_new("launcher", "software")
+        val s0 = office_native_snapshot_json(st)
+        expect(json_field_text(s0, "active_app")).to_equal("launcher")
+
+        # Click Sheets card on Launcher -> click B2 -> enter 40 -> Enter
+        st = office_native_click(st, 318, 186).0
+        expect(json_field_text(office_native_snapshot_json(st), "active_app")).to_equal("sheets")
+        st = office_native_click(st, 331, 223).0
+        st = office_native_type(st, "40")
+        st = office_native_type(st, "enter")
+        val s_sheets = office_native_snapshot_json(st)
+        expect(json_field_text(s_sheets, "b2_value")).to_equal("40")
+        expect(json_field_text(s_sheets, "d2_value")).to_equal("80")
+        expect(json_field_text(s_sheets, "d5_value")).to_equal("140")
+
+        # Back to Launcher -> Counter -> click +1 twice
+        st = office_native_click(st, 860, 23).0
+        st = office_native_click(st, 522, 318).0
+        st = office_native_click(st, 373, 354).0
+        st = office_native_click(st, 373, 354).0
+        val s_counter = office_native_snapshot_json(st)
+        expect(json_field_text(s_counter, "active_app")).to_equal("counter")
+        expect(json_field_int(s_counter, "counter_value", 0)).to_equal(2)
+
+        # Back to Launcher -> Slides -> thumb #2
+        st = office_native_click(st, 860, 23).0
+        st = office_native_click(st, 522, 186).0
+        st = office_native_click(st, 111, 242).0
+        val s_slides = office_native_snapshot_json(st)
+        expect(json_field_text(s_slides, "active_app")).to_equal("slides")
+        expect(json_field_int(s_slides, "slide_index", -1)).to_equal(1)
+
+        # Back to Launcher -> Word -> type live text
+        st = office_native_click(st, 860, 23).0
+        st = office_native_click(st, 114, 186).0
+        st = office_native_type(st, " Native Word")
+        val s_word = office_native_snapshot_json(st)
+        expect(json_field_text(s_word, "active_app")).to_equal("word")
+        expect(json_field_text(s_word, "word_text")).to_contain("Native Word")
+
+    it "wires IDE and Office entrypoints directly to pure-Simple GuiRenderer without Electron":
+        # @req REQ-NATIVE-GUI-001
+        step("Inspect CLI entrypoints and native host wrappers for GuiRenderer.create and zero Electron")
+        expect(file_exists("src/app/ui/native_gui_control.spl")).to_equal(true)
+        val ide_src = read_file("src/app/ide/main.spl")
+        val office_src = read_file("src/app/office/mod.spl")
+        expect(ide_src).to_contain("run_ide_native_gui")
+        expect(office_src).to_contain("run_office_native_gui")
+        val ide_host = read_file("src/app/ide/gui_native_host.spl")
+        val office_host = read_file("src/app/office/gui_native_host.spl")
+        expect(ide_host).to_contain("GuiRenderer.create(")
+        expect(office_host).to_contain("GuiRenderer.create(")
+        expect(ide_host.contains("electron")).to_equal(false)
+        expect(office_host.contains("electron")).to_equal(false)
