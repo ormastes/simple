@@ -53,6 +53,13 @@ can be wrapped by a future adapter. Compatibility work must report the legacy
 surface, mapping/fallback grade, blocking behavior, ownership transfer, and
 completion semantics.
 
+One `Waker`: `async_host/waker.spl` (`Waker`/`Context`). The callback `Waker`
+once in `io/event_loop.spl` had no constructor call anywhere and was deleted
+(async unify R3). The browser's virtual-clock timer/rAF loop is
+`ScriptEventLoop` (`gpu/browser_engine/script/event_loop.spl`); `EventLoop`
+means the I/O readiness loop in `io/event_loop.spl`. A third, unrelated
+`struct EventLoop` (window handle) lives in `nogc_sync_mut/io/window_sffi.spl`.
+
 ## Tests and evidence
 
 Use the focused specs:
