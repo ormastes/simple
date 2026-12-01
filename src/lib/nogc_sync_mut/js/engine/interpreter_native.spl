@@ -13,6 +13,9 @@ use std.js.engine.runtime.{NATIVE_DATA_VIEW_GET_INT8, NATIVE_DATA_VIEW_SET_INT8,
 use std.js.engine.runtime.{NATIVE_NODE_STREAM_READABLE_DESTROY, NATIVE_NODE_STREAM_READABLE_UNPIPE}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_REQUEST_DESTROY}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_GET, NATIVE_NODE_HTTPS_GET}
+use std.js.engine.runtime_ids.{NATIVE_MATH_EXT_FIRST, NATIVE_MATH_EXT_LAST, JS_MATH_EXT_NAMES, NATIVE_CLOCK_NOW}
+use std.math.math.{math_sin, math_cos, math_tan, math_exp, math_cbrt}
+use std.io.math.{math_log, math_log10, math_log2, math_atan2, math_asin, math_acos, math_atan, math_sinh, math_cosh, math_tanh}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_REGEXP_TEST, NATIVE_REGEXP_EXEC}
 use std.js.builtins.regexp.{RegExpObj, MatchResult, regexp_exec}
 use std.js.engine.runtime.{NATIVE_NODE_HTTP_RESPONSE_PAUSE, NATIVE_NODE_HTTP_RESPONSE_RESUME, NATIVE_NODE_HTTP_RESPONSE_IS_PAUSED, NATIVE_NODE_HTTP_RESPONSE_DESTROY, NATIVE_NODE_HTTP_RESPONSE_READ, NATIVE_NODE_HTTP_RESPONSE_SET_ENCODING, NATIVE_NODE_HTTP_RESPONSE_PIPE, NATIVE_NODE_HTTP_RESPONSE_UNPIPE, NATIVE_NODE_HTTP_RESPONSE_ITERATOR_NEXT}
@@ -31,7 +34,7 @@ use std.js.node.os_module.{os_platform, os_arch, os_type, os_release, os_homedir
 use std.js.node.crypto_module.{crypto_normalize_algorithm, crypto_hash_digest_text}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingAsyncRequest, PendingPromiseTask, PromiseHandlerRecord, PromiseHandlerRegistration, PendingTimerTask, js_timer_deadline_ms}
 use std.nogc_sync_mut.js.engine.interpreter.{filter_response_headers_for_script, parse_non_negative_i64_text, text_equals_exact, _simple_fetch_state, _simple_fetch_value}
-use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_CLOCK_EPOCH_MS}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter, NATIVE_PROMISE_ALL_SETTLED, NATIVE_PROMISE_ANY}
 
@@ -46,6 +49,93 @@ fn _native_js_err_msg(err: JsError) -> text:
 fn _native_js_floor(x: f64) -> f64:
     js_math_floor(x)
 
+fn _js_math_arg(args: [JsValue], i: i64) -> f64:
+    if i < args.len(): to_number(args[i]) else: js_nan()
+
+fn _js_math_trunc(x: f64) -> f64:
+    if x != x or x - x != 0.0:
+        return x
+    if x < 0.0: 0.0 - js_math_floor(0.0 - x) else: js_math_floor(x)
+
+fn _js_math_to_int32(x: f64) -> i64:
+    if x != x or x - x != 0.0:
+        return 0
+    val t = _js_math_trunc(x)
+    val two32 = 4294967296.0
+    var m = t - two32 * js_math_floor(t / two32)
+    if m >= 2147483648.0:
+        m = m - two32
+    f64_to_i64(m)
+
+# Math.<name>(args) for a NATIVE_MATH_EXT_* id.
+fn js_math_ext_native(native_id: i64, args: [JsValue]) -> JsValue:
+    val index = NATIVE_MATH_EXT_LAST - native_id
+    val name = if index >= 0 and index < JS_MATH_EXT_NAMES.len(): JS_MATH_EXT_NAMES[index] else: ""
+    val x = _js_math_arg(args, 0)
+    if name == "sign":
+        if x != x: return JsValue.Number(v: x)
+        if x > 0.0: return JsValue.Number(v: 1.0)
+        if x < 0.0: return JsValue.Number(v: -1.0)
+        return JsValue.Number(v: x)
+    if name == "trunc": return JsValue.Number(v: _js_math_trunc(x))
+    if name == "log":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log(x))
+    if name == "log2":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log2(x))
+    if name == "log10":
+        if x < 0.0: return JsValue.Number(v: js_nan())
+        if x == 0.0: return JsValue.Number(v: js_neg_infinity())
+        return JsValue.Number(v: math_log10(x))
+    if name == "exp": return JsValue.Number(v: math_exp(x))
+    if name == "sin": return JsValue.Number(v: math_sin(x))
+    if name == "cos": return JsValue.Number(v: math_cos(x))
+    if name == "tan": return JsValue.Number(v: math_tan(x))
+    if name == "asin": return JsValue.Number(v: math_asin(x))
+    if name == "acos": return JsValue.Number(v: math_acos(x))
+    if name == "atan": return JsValue.Number(v: math_atan(x))
+    if name == "atan2": return JsValue.Number(v: math_atan2(x, _js_math_arg(args, 1)))
+    if name == "sinh": return JsValue.Number(v: math_sinh(x))
+    if name == "cosh": return JsValue.Number(v: math_cosh(x))
+    if name == "tanh": return JsValue.Number(v: math_tanh(x))
+    # Extern f64 results are bound to a typed val before arithmetic: the
+    # interim seed JIT miscompiles arithmetic applied directly to them
+    # (doc/08_tracking/bug/js_math_extern_f64_jit_miscompile_2026-12-01.md).
+    if name == "cbrt":
+        val cbrt_abs: f64 = math_cbrt(if x < 0.0: 0.0 - x else: x)
+        return JsValue.Number(v: if x < 0.0: 0.0 - cbrt_abs else: cbrt_abs)
+    if name == "hypot":
+        var sum = 0.0
+        for a in args:
+            val v = to_number(a)
+            sum = sum + v * v
+        return JsValue.Number(v: sum ** 0.5)
+    if name == "expm1":
+        val exp_x: f64 = math_exp(x)
+        return JsValue.Number(v: exp_x - 1.0)
+    if name == "log1p": return JsValue.Number(v: if x <= -1.0: (if x == -1.0: js_neg_infinity() else: js_nan()) else: math_log(1.0 + x))
+    if name == "fround": return JsValue.Number(v: x)
+    if name == "imul":
+        val prod = _js_math_to_int32(x) * _js_math_to_int32(_js_math_arg(args, 1))
+        return JsValue.Number(v: _js_math_to_int32(prod.to_f64()).to_f64())
+    if name == "clz32":
+        var u = _js_math_to_int32(x)
+        if u < 0:
+            return JsValue.Number(v: 0.0)
+        var bits = 32
+        while u > 0:
+            u = u / 2
+            bits = bits - 1
+        return JsValue.Number(v: bits.to_f64())
+    if name == "asinh": return JsValue.Number(v: math_log(x + (x * x + 1.0) ** 0.5))
+    if name == "acosh": return JsValue.Number(v: math_log(x + (x * x - 1.0) ** 0.5))
+    if name == "atanh":
+        val atanh_log: f64 = math_log((1.0 + x) / (1.0 - x))
+        return JsValue.Number(v: 0.5 * atanh_log)
+    JsValue.Number(v: js_nan())
 # Canonical order of non-custom wasm sections (tag 13 sits after memory,
 # data-count 12 before code); 0 for an unknown id.
 fn _wasm_section_rank(section_id: i64) -> i64:
@@ -563,6 +653,10 @@ impl JsInterpreter:
         self._dispatch_basic_native(native_id, arg_vals)
 
     me _dispatch_basic_native(fn_id: i64, args: [JsValue]) -> JsValue:
+        if fn_id >= NATIVE_MATH_EXT_FIRST and fn_id <= NATIVE_MATH_EXT_LAST:
+            return js_math_ext_native(fn_id, args)
+        if fn_id == NATIVE_CLOCK_NOW:
+            return JsValue.Number(v: (JS_CLOCK_EPOCH_MS + self.timer_current_time_ms).to_f64())
         if fn_id == NATIVE_CONSOLE_LOG:
             self.logger.info(_native_join_args(args))
             return JsValue.Undefined

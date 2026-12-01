@@ -60,7 +60,14 @@ elif role == 'serial_mcp':
             print(json.dumps({'jsonrpc':'2.0','id':request['id'],'error':{'code':-32601,'message':'Method not found'}}), flush=True)
             continue
         else:
-            message = 'Missing required argument: device' if mode != 'accepts-invalid' else 'Connected'
+            if method == 'tools/call' and request['params']['name'] == 'serial_open':
+                device = request['params']['arguments']['device']
+                if mode == 'creates-device': Path(device).parent.mkdir()
+                message = ('Connected' if mode == 'accepts-device' else
+                           'Failed to open serial port: wrong at 115200 baud' if mode == 'wrong-device' else
+                           'Failed to open serial port: ' + device + ' at 115200 baud')
+            else:
+                message = 'Missing required argument: device' if mode != 'accepts-invalid' else 'Connected'
             result = {'content': [{'type':'text','text':message}]}
         print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':result}), flush=True)
 elif role == 'sj':
@@ -122,17 +129,17 @@ class AdditionalAcceptanceTests(unittest.TestCase):
             return evidence.checks
 
     def test_serial_held_open_real_handler_validation(self):
-        self.assertEqual(self.exercise("serial_mcp"), 6)
+        self.assertEqual(self.exercise("serial_mcp"), 7)
 
     def test_serial_schema_and_unknown_method_parity(self):
-        self.assertEqual(self.exercise("serial_mcp"), 6)
+        self.assertEqual(self.exercise("serial_mcp"), 7)
 
-    def test_serial_metrics_record_only_existing_four_requests(self):
+    def test_serial_metrics_record_existing_requests_and_absent_device_probe(self):
         self.exercise("serial_mcp")
         observations = self.last_evidence.performance_observations
-        self.assertEqual([item["id"] for item in observations["request_latencies"]], [1, 2, 3, 4])
+        self.assertEqual([item["id"] for item in observations["request_latencies"]], [1, 2, 3, 30, 4])
         self.assertIsNotNone(observations["spawn_to_initialize_ready_ms"])
-        self.assertEqual(self.last_evidence.checks, 6)
+        self.assertEqual(self.last_evidence.checks, 7)
 
     def test_serial_rejects_missing_input_schema(self):
         with self.assertRaisesRegex(AssertionError, "input schema"):
@@ -556,6 +563,26 @@ class InterpreterCompanionTests(unittest.TestCase):
                     acceptance.simple_test_runner(Path(sys.executable), evidence, compiler)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(evidence.runner_calibrations_started, 0)
+
+
+class SerialAbsentDeviceAcceptanceTests(unittest.TestCase):
+    """Absent ordinary paths only; no physical port or native artifact is opened."""
+    def test_absent_path_failure_remains_live_and_records_new_request(self):
+        self.assertEqual(AdditionalAcceptanceTests.exercise(self, "serial_mcp"), 7)
+        requests = self.last_evidence.performance_observations["request_latencies"]
+        self.assertEqual([item["id"] for item in requests], [1, 2, 3, 30, 4])
+
+    def test_accepting_absent_device_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, "did not reject a nonexistent device pathname"):
+            AdditionalAcceptanceTests.exercise(self, "serial_mcp", "accepts-device")
+
+    def test_wrong_device_diagnostic_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, "did not reject a nonexistent device pathname"):
+            AdditionalAcceptanceTests.exercise(self, "serial_mcp", "wrong-device")
+
+    def test_creating_absent_fixture_is_rejected(self):
+        with self.assertRaisesRegex(AssertionError, "created the absent device fixture"):
+            AdditionalAcceptanceTests.exercise(self, "serial_mcp", "creates-device")
 
 
 if __name__ == "__main__":

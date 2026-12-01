@@ -14,7 +14,7 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
 }
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
-use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{DomCapabilityContext, DomCapabilitySet}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{DomCapabilityContext, DomCapabilitySet, dom_subtree_contains}
 use std.gc_async_mut.gpu.browser_engine.style_block.{CssDecl}
 use std.gc_async_mut.gpu.browser_engine.style_block_parse.{parse_declarations}
 use std.gc_async_mut.web.browser_session_form.{
@@ -1832,19 +1832,13 @@ impl SimpleScriptDomVm:
                     has_elem_child = true
                     break
                 old_child_ids.push(oc.node_id)
-            var next = node
-            if next.tag_name == "#text":
-                next.data = content
-            elif next.tag_name == "textarea":
-                if content == "":
-                    next.children = []
-                else:
-                    next.children = [BeDomNode.text_node(self._alloc_id(), content)]
-            else:
-                if content == "":
-                    next.children = []
-                else:
-                    next.children = [BeDomNode.text_node(self._alloc_id(), content)]
+            var new_text_id: i64 = -1
+            if node.tag_name != "#text" and content != "":
+                new_text_id = self._alloc_id()
+            val before = self.dom_ctx.mutations.len()
+            val next = self.dom_ctx.set_text(node, content, new_text_id)
+            if self._dom_denied() or self.dom_ctx.mutations.len() == before:
+                return
             self._commit_node(next)
             if has_elem_child:
                 self.node_cache_valid = false
@@ -1876,62 +1870,38 @@ impl SimpleScriptDomVm:
             self.node_cache_valid = false
 
     me _append_child(parent_id: i64, child_id: i64) -> SimpleScriptVal:
-        if not self.dom_ctx.admit_mutation():
-            val _ = self._dom_denied()
-            return SimpleScriptVal.none()
+        self._insert_child_op("appendChild", parent_id, child_id, -1)
+
+    me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
+        self._insert_child_op("insertBefore", parent_id, child_id, ref_id)
+
+    # Moves `child_id` under `parent_id`, before `ref_id` or last when no
+    # child has that handle. Every tree change goes through the DOM capability.
+    # Inserting a node into itself or into its own subtree is a DOM
+    # HierarchyRequestError: the script stops before any detach, so the tree
+    # stays unchanged and no mutation record is published.
+    me _insert_child_op(op: text, parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
         if val Some(parent) = self._find_node(parent_id):
             if val Some(child) = self._find_node(child_id):
+                if dom_subtree_contains(child, parent_id):
+                    self._halt("SimpleScript: HierarchyRequestError: {op}")
+                    return SimpleScriptVal.none()
                 # Detach from previous live parent if any
                 val old_parent_id = _ss_find_parent_id(self.dom, child_id)
                 if old_parent_id >= 0:
                     if val Some(old_parent) = self._find_node(old_parent_id):
-                        var kept: [BeDomNode] = []
-                        for c in old_parent.children:
-                            if c.node_id != child_id:
-                                kept.push(c)
-                        self._commit_node(be_dom_set_children(old_parent, kept))
-                self._remove_staged_root(child_id)
+                        val detached = self.dom_ctx.remove_child(old_parent, child_id)
+                        if self._dom_denied():
+                            return SimpleScriptVal.none()
+                        self._commit_node(detached)
                 if val Some(fresh_parent) = self._find_node(parent_id):
-                    var updated_child = child
-                    updated_child.parent_id = parent_id
-                    var next_children = fresh_parent.children
-                    next_children.push(updated_child)
-                    self._commit_node(be_dom_set_children(fresh_parent, next_children))
-                    self.structural_dirty = true
-                    self.node_cache_valid = false
-                    return SimpleScriptVal.dom(child_id)
-        SimpleScriptVal.none()
-
-    me _insert_before(parent_id: i64, child_id: i64, ref_id: i64) -> SimpleScriptVal:
-        if not self.dom_ctx.admit_mutation():
-            val _ = self._dom_denied()
-            return SimpleScriptVal.none()
-        if ref_id < 0:
-            return self._append_child(parent_id, child_id)
-        if val Some(parent) = self._find_node(parent_id):
-            if val Some(child) = self._find_node(child_id):
-                val old_parent_id = _ss_find_parent_id(self.dom, child_id)
-                if old_parent_id >= 0:
-                    if val Some(old_parent) = self._find_node(old_parent_id):
-                        var kept: [BeDomNode] = []
-                        for c in old_parent.children:
-                            if c.node_id != child_id:
-                                kept.push(c)
-                        self._commit_node(be_dom_set_children(old_parent, kept))
-                self._remove_staged_root(child_id)
-                if val Some(fresh_parent) = self._find_node(parent_id):
-                    var updated_child = child
-                    updated_child.parent_id = parent_id
-                    var next_children: [BeDomNode] = []
-                    var inserted = false
-                    for c in fresh_parent.children:
-                        if c.node_id == ref_id and not inserted:
-                            next_children.push(updated_child)
-                            inserted = true
-                        next_children.push(c)
-                    if not inserted:
-                        next_children.push(updated_child)
-                    self._commit_node(be_dom_set_children(fresh_parent, next_children))
+                    val updated = self.dom_ctx.insert_child(fresh_parent, child, ref_id)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    # A created node leaves the staged list only once the
+                    # insert is admitted; a refused one stays detached.
+                    self._remove_staged_root(child_id)
+                    self._commit_node(updated)
                     self.structural_dirty = true
                     self.node_cache_valid = false
                     return SimpleScriptVal.dom(child_id)
@@ -1942,13 +1912,14 @@ impl SimpleScriptDomVm:
             val _ = self._dom_denied()
             return SimpleScriptVal.none()
         if val Some(parent) = self._find_node(parent_id):
-            var kept: [BeDomNode] = []
-            for c in parent.children:
-                if c.node_id != child_id:
-                    kept.push(c)
-            self._commit_node(be_dom_set_children(parent, kept))
-            self.structural_dirty = true
-            self.node_cache_valid = false
+            val before = self.dom_ctx.mutations.len()
+            val updated = self.dom_ctx.remove_child(parent, child_id)
+            if self._dom_denied():
+                return SimpleScriptVal.none()
+            if self.dom_ctx.mutations.len() > before:
+                self._commit_node(updated)
+                self.structural_dirty = true
+                self.node_cache_valid = false
             return SimpleScriptVal.dom(child_id)
         SimpleScriptVal.none()
 
@@ -2691,7 +2662,11 @@ impl SimpleScriptDomVm:
                 if prop == "clientHeight":
                     val raw_ch = be_dom_get_attr(n, "data-client-height").trim()
                     return SimpleScriptVal.from_int(raw_ch.parse_i64() ?? 0)
-                if prop == "textContent" or prop == "innerText": return SimpleScriptVal.from_text(be_dom_get_text_content(n))
+                if prop == "textContent" or prop == "innerText":
+                    val text_now = self.dom_ctx.get_text(n)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    return SimpleScriptVal.from_text(text_now)
                 if prop == "innerHTML": return SimpleScriptVal.from_text(be_dom_serialize_children(n))
                 if prop == "style": return SimpleScriptVal.obj("style", n.node_id)
                 if prop == "classList": return SimpleScriptVal.obj("classlist", n.node_id)

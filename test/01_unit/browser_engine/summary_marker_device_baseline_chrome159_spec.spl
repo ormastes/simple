@@ -1,0 +1,98 @@
+"""
+## Purpose and audience
+Purpose: Pin the `<summary>` disclosure triangle at device scale 4 against
+Chrome 159. Under zoom-for-dsf Chrome ends the triangle on the DEVICE strut
+baseline (face ascent / descent at fs x k, half-leading floored in device px)
+and sizes it from the device font (0.66em of fs x k). This engine took the
+CSS baseline and multiplied by 4: 16px/1.5 sits 2 device rows high
+(4 x 17 = 68 vs Chrome's 70), the web catalog's `Disclosure widget` row was
+the largest forms-media cluster at k=4 (1483 px, max 232).
+Audience: web renderer list-marker / summary paint maintainers.
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --force-device-scale-factor=K`, window
+400x300, the page below. First / last device row with green < 128 in the
+triangle's left columns (x 8..17 CSS px, i.e. 32..39 device px at K=4).
+
+| summary              | K=1 rows | K=4 rows (Chrome) | K=4 base 32ff8f3d066 |
+|----------------------|----------|-------------------|----------------------|
+| 16px / 1.5, closed   | 7-16     | 28-69             | 26-67                |
+| 20px / normal        | 29-41    | 117-168           | 116-167              |
+| 24px / 1.5           | 58-72    | 229-291           | 229-291              |
+| 13px / 23px          | 91-98    | 361-394           | 362-395              |
+| 16px / 1.5, open     | 113-115  | 455-467           | 453-465              |
+
+The 20px top row is one AA row off on the fixed engine too (116, coverage
+just over the threshold), so only its bottom row is pinned.
+"""
+
+"""
+Traceability: REQ-WEB-SUMMARY-MARKER-DEVICE-001 — a summary disclosure marker ends on the device-px strut baseline at device scale k.
+"""
+# @tag: unit, browser_engine, paint, list_marker, device_scale, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 300
+
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>*{{box-sizing:border-box}} body{{margin:0;font:16px/1.5 sans-serif;color:#000;background:#fff}} details{{margin:0 0 0 8px}}</style></head><body><details><summary>Aa</summary></details><details style=\"font-size:20px;line-height:normal\"><summary>Aa</summary></details><details style=\"font-size:24px\"><summary>Aa</summary></details><details style=\"font-size:13px;line-height:23px\"><summary>Aa</summary></details><details open><summary>Aa</summary><p style=\"margin:0\">x</p></details></body></html>"
+
+# [r0, r1]: first and last row in [y0, y1) with a pixel of green < 128 in
+# device columns [x0, x1).
+fn _rows(px: [u32], k: i32, x0: i32, x1: i32, y0: i32, y1: i32) -> [i32]:
+    val w = CSS_W * k
+    var r0 = -1
+    var r1 = -1
+    var y = y0
+    while y < y1:
+        var x = x0
+        while x < x1:
+            if ((px[y * w + x] >> 8u32) & 255u32) < 128u32:
+                if r0 < 0:
+                    r0 = y
+                r1 = y
+            x = x + 1
+        y = y + 1
+    [r0, r1]
+
+var g_px1: [u32] = []
+var g_px4: [u32] = []
+
+fn _p1() -> [u32]:
+    if g_px1.len() == 0:
+        g_px1 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+    g_px1
+
+fn _p4() -> [u32]:
+    if g_px4.len() == 0:
+        g_px4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+    g_px4
+
+describe "Summary disclosure markers end on the device strut baseline (Chrome 159)":
+    it "AC-1: at device scale 4 the closed triangles sit on Chrome's rows":
+        step("render is non-empty")
+        expect(_p4().len()).to_equal(CSS_W * 4 * CSS_H * 4)
+        step("16px / 1.5: Chrome rows 28..69 (device baseline 70, not 4 x 17)")
+        expect(_rows(_p4(), 4, 32, 40, 0, 100)).to_equal([28, 69])
+        step("20px / normal: Chrome bottom row 168")
+        expect(_rows(_p4(), 4, 32, 40, 100, 200)[1]).to_equal(168)
+        step("24px / 1.5: Chrome rows 229..291 (control, already equal)")
+        expect(_rows(_p4(), 4, 32, 40, 200, 320)).to_equal([229, 291])
+        step("13px / 23px: Chrome rows 361..394")
+        expect(_rows(_p4(), 4, 32, 40, 340, 420)).to_equal([361, 394])
+
+    it "AC-2: at device scale 4 the open triangle sits on Chrome's rows":
+        step("16px / 1.5 open: Chrome rows 455..467 in the left columns")
+        expect(_rows(_p4(), 4, 32, 40, 430, 520)).to_equal([455, 467])
+
+    it "AC-3: device scale 1 is unchanged":
+        step("16px / 1.5: rows 7..16")
+        expect(_rows(_p1(), 1, 8, 10, 0, 25)).to_equal([7, 16])
+        step("13px / 23px: rows 91..98")
+        expect(_rows(_p1(), 1, 8, 10, 85, 105)).to_equal([91, 98])
+        step("16px / 1.5 open: rows 113..115")
+        expect(_rows(_p1(), 1, 8, 10, 105, 130)).to_equal([113, 115])
