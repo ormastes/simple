@@ -245,8 +245,8 @@ fn software_frames(w: i32, h: i32, patch: [u32], keep: bool) -> [i64]:
 
 fn gpu_frames(lane: text, w: i32, h: i32, patch: [u32], oracle: [u32], keep: bool) -> [i64]:
     """Steady-state samples (us) followed by [mismatches, not_device,
-    rss_kb_per_frame, slowest warm frame (us)]; [] when the lane cannot be
-    created."""
+    rss_kb_per_frame, slowest warm frame (us), rss_readings_ok (1/0)]; [] when
+    the lane cannot be created."""
     val created = Engine2D.create_requested_backend(w, h, lane)
     var out: [i64] = []
     if val Ok(live) = created:
@@ -275,12 +275,16 @@ fn gpu_frames(lane: text, w: i32, h: i32, patch: [u32], oracle: [u32], keep: boo
             if not keep:
                 unsafe(capabilities: [ffi]): rt_array_free(rb.pixels)
             n = n + 1
-        val rss_kb = (_rss_kb() - rss0) / STEADY_FRAMES
+        val rss1 = _rss_kb()
+        val rss_kb = (rss1 - rss0) / STEADY_FRAMES
         eng.shutdown()
         out.push(mismatches)
         out.push(not_device)
         out.push(rss_kb)
         out.push(warm_max)
+        # `_rss_kb` answers -1 when /proc/self/status cannot be read; two
+        # failed readings would subtract to a "flat" 0.
+        out.push(if rss0 > 0 and rss1 > 0: 1 else: 0)
     out
 
 describe "Vulkan 2D frame with full readback at large sizes":
@@ -352,7 +356,7 @@ describe "Vulkan 2D frame with full readback at large sizes":
                 for lane in ["vulkan", "cuda_vulkan"]:
                     val r = lanes[li]
                     li = li + 1
-                    if r.len() != STEADY_FRAMES + 4:
+                    if r.len() != STEADY_FRAMES + 5:
                         print "[perf] {lane} readback {w}x{h}: not exercised"
                         expect(lane != "vulkan").to_equal(true)
                     else:
@@ -368,6 +372,8 @@ describe "Vulkan 2D frame with full readback at large sizes":
                         print "[perf] {lane} readback {w}x{h}: engine=jit order={if vulkan_first: "gpu_first" else: "software_first"} frames={if keep: "kept" else: "released"} median={gpu_us}us second_slowest={tail_us}us slowest_warm={warm_us}us software_median={sw_us}us software_min={sw_min}us permille={permille} mismatches={mismatches} not_device={not_device} retained_kb_per_frame={rss_kb} frame_kb={frame_kb} samples_us={samples} software_samples_us={sw_samples}"
                         expect(mismatches).to_equal(0)
                         expect(not_device).to_equal(0)
+                        # The RSS gate below is only a gate if RSS was read.
+                        expect(r[STEADY_FRAMES + 4]).to_equal(1)
                         if lane == "vulkan" and keep:
                             # Time is printed, not gated: a kept frame is a
                             # freshly mapped array per readback on every lane.

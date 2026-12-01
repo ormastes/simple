@@ -72,8 +72,9 @@ every `Engine2DReadback` belong to the caller.** The two are never one array.
   change. JIT `gpu_offload_gui_perf_spec` Vulkan lane, alternated A/B:
   2.9 / 4.5 ms before, 4.7 / 5.1 / 5.2 ms after (software 14-18 ms, ratchet
   556 permille, measured 297-367).
-- The two CPU-fallback mirror refreshes (`_fallback_ensure_host_buf_synced`,
-  the `draw_image` dirty refresh) use the same store.
+- The three CPU-fallback mirror refreshes (`_fallback_ensure_host_buf_synced`,
+  the `draw_image` dirty refresh, the legacy text fallback in
+  `backend_vulkan_helpers.spl`) use the same store.
 
 Because the caller owns the frame it may release it (`rt_array_free`); the spec
 does, and the backend's next readback and present are unaffected. Checked for
@@ -118,6 +119,24 @@ fix was 29-32 ms at 4K (released), and 100-800 ms in the kept-frame probe.
 
 Interpreter: ownership checks 0 px changed, damage route 200 element writes,
 before and after.
+
+### GUI content frames, kept by the caller (review follow-up)
+
+`GuiContentEngineCache.render_selected` on the JIT Vulkan lane hands each
+frame to its caller, which never releases it, and its damage frames take the
+staged arm that now copies the mirror. Measured at 1280x800 (frame = 8.0 MB),
+30 frames after 4 warm, static scene and a checkbox toggled every frame, four
+rounds with the order alternated (before first twice, after first twice):
+
+| | before | after |
+|---|---|---|
+| RSS growth per frame, MB | 27.1-30.7 (8 runs) | 18.4-21.4 (7 runs), 25.9 (1 run) |
+| frame median, ms | 29.3-32.3 (8 runs) | 28.3-30.0 (6 runs), 46.5 / 47.1 (one round) |
+
+RSS per frame does not grow; it drops by about one frame, because the full
+arm no longer leaks a mirror copy. The copy on the staged arm is therefore not
+an added leak here, and no consumer-side release was added. The remaining
+~19 MB per frame is the pre-existing kept-frame growth (open item above).
 
 ## Still open: callers that keep (or drop without releasing) every frame
 
