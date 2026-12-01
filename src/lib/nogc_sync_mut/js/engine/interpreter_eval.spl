@@ -8,7 +8,7 @@ use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
-use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
+use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, _js_is_number_like, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_FETCH}
 use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD, NATIVE_CLOCK_NOW}
@@ -455,6 +455,35 @@ impl JsInterpreter:
                     None: return thrown
             _: return thrown
 
+    # `Array(n)` / `new Array(n)`: n elements (stored as undefined, so
+    # `Array(3).join('0')` is "00"); `Array(a, b)` / `Array('x')`: those items.
+    me _js_array_ctor_call(args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
+        var items: [JsValue] = []
+        for a in args:
+            items.push(self.eval_expression(a, env)?)
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+        if items.len() == 1:
+            match items[0]:
+                JsValue.Number(n):
+                    val count = f64_to_i64(n)
+                    if count.to_f64() != n or count < 0:
+                        return self._throw_range_error("Invalid array length")
+                    var filled: [JsValue] = []
+                    var k = 0
+                    while k < count:
+                        filled.push(JsValue.Undefined)
+                        k = k + 1
+                    items = filled
+                _: pass_dn
+        val arr_id = self._js_array_from(items)
+        Ok(JsValue.Array(id: arr_id))
+
+    me _throw_range_error(message: text) -> JsBrowserResult<JsValue>:
+        self.thrown_value = JsValue.String(v: "RangeError: " + message)
+        self.control_thrown = true
+        Ok(JsValue.Undefined)
+
     me _is_non_constructor_fn(fn_id: i64) -> bool:
         var cur_id = fn_id
         var depth = 0
@@ -534,6 +563,11 @@ impl JsInterpreter:
             JsValue.Function(fn_id):
                 if self._is_non_constructor_fn(fn_id):
                     return self._throw_not_constructor(callee_val)
+                if self.functions[fn_id].name == "Array" and self.functions[fn_id].closure_env < 0:
+                    var lit_args: [JsExpression] = []
+                    for a in arg_vals:
+                        lit_args.push(JsExpression.Literal(value: a))
+                    return self._js_array_ctor_call(lit_args, env)
                 val eval_new_native_id = self._lookup_native_id(fn_id)
                 if eval_new_native_id != 0:
                     return Ok(self._dispatch_native_with_receiver(eval_new_native_id, JsValue.Undefined, arg_vals, env))
@@ -751,12 +785,18 @@ impl JsInterpreter:
             return Ok(JsValue.Boolean(v: to_number(lv) >= to_number(rv)))
 
         # Equality
-        if op == "==":
-            return Ok(JsValue.Boolean(v: abstract_equals(lv, rv)))
+        if op == "==" or op == "!=":
+            var la = lv
+            var ra = rv
+            # An object compared with a primitive compares its ToPrimitive.
+            if _get_obj_id(la) >= 0 and _get_obj_id(ra) < 0 and _js_is_number_like(ra):
+                la = self._js_to_primitive(la, false, env)?
+            elif _get_obj_id(ra) >= 0 and _get_obj_id(la) < 0 and _js_is_number_like(la):
+                ra = self._js_to_primitive(ra, false, env)?
+            val loose = abstract_equals(la, ra)
+            return Ok(JsValue.Boolean(v: if op == "==": loose else: not loose))
         if op == "===":
             return Ok(JsValue.Boolean(v: strict_equals(lv, rv)))
-        if op == "!=":
-            return Ok(JsValue.Boolean(v: not abstract_equals(lv, rv)))
         if op == "!==":
             return Ok(JsValue.Boolean(v: not strict_equals(lv, rv)))
 
@@ -913,6 +953,8 @@ impl JsInterpreter:
                     if val Some(tv) = self.env_stack.get_var(env, "this"):
                         super_this = tv
                     return self._js_super_call(super_fn, super_args, env, super_this)
+                if callee_name == "Array":
+                    return self._js_array_ctor_call(args, env)
             _: pass_dn
         # Array method dispatch — avoid nested match/return (interpreter mode issue)
         var is_member = false
