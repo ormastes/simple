@@ -691,7 +691,10 @@ impl JsInterpreter:
         None
 
     # [[DefineOwnProperty]] from a descriptor object: accessors are kept in
-    # hidden `__simple_get_<key>` / `__simple_set_<key>` slots; a data
+    # hidden `__simple_get_<key>` / `__simple_set_<key>` slots plus a
+    # placeholder `<key>` slot (enumerable or hidden) so `in`,
+    # hasOwnProperty, Object.keys and for-in see the property; reads and
+    # writes consult the accessor slots first (_accessor_owner). A data
     # property without `enumerable: true` is non-enumerable.
     me _define_own_property(target_id: i64, key: text, desc: JsValue):
         val desc_id = self._js_prop_id(desc)
@@ -699,21 +702,39 @@ impl JsInterpreter:
             return
         val getter = self._proto_lookup(desc_id, "get")
         val setter = self._proto_lookup(desc_id, "set")
+        val enumerable = is_truthy(self._proto_lookup(desc_id, "enumerable"))
+        val has_enumerable = self._js_has_property(desc_id, "enumerable")
         if _get_fn_id(getter) >= 0 or _get_fn_id(setter) >= 0:
             self.has_accessors = true
             if _get_fn_id(getter) >= 0:
                 self._set_hidden_property(target_id, "__simple_get_" + key, getter)
             if _get_fn_id(setter) >= 0:
                 self._set_hidden_property(target_id, "__simple_set_" + key, setter)
+            # Redefining keeps the current enumerability unless named; the
+            # old data value is dropped so the getter wins.
+            var placeholder_enumerable = enumerable
+            val old_slot = self.object_store.find_prop_slot(target_id, key)
+            if old_slot >= 0:
+                if not has_enumerable:
+                    placeholder_enumerable = self.object_store.prop_enumerables[old_slot]
+                self.object_store.remove_property(target_id, key)
+            if placeholder_enumerable:
+                self.set_object_property(target_id, key, JsValue.Undefined)
+            else:
+                self._set_hidden_property(target_id, key, JsValue.Undefined)
             return
+        if self.has_accessors and self._accessor_owner(target_id, key) == target_id:
+            # Accessor -> data: drop the accessor slots; the placeholder
+            # becomes the data slot below.
+            self.object_store.remove_property(target_id, "__simple_get_" + key)
+            self.object_store.remove_property(target_id, "__simple_set_" + key)
         val value = self._proto_lookup(desc_id, "value")
-        val enumerable = is_truthy(self._proto_lookup(desc_id, "enumerable"))
         # A partial descriptor on an existing property changes only the
         # attributes it names: an absent `value` keeps the current value.
         if self.object_store.find_prop_slot(target_id, key) >= 0:
             if self._js_has_property(desc_id, "value"):
                 self.set_object_property(target_id, key, value)
-            if self._js_has_property(desc_id, "enumerable"):
+            if has_enumerable:
                 self.object_store.set_slot_enumerable(self.object_store.find_prop_slot(target_id, key), enumerable)
         elif enumerable:
             self.set_object_property(target_id, key, value)
@@ -734,14 +755,42 @@ impl JsInterpreter:
         self.object_store.append_hidden_slot(obj_id, key, value)
         self.object_store.sync_prop_slots()
 
-    # Getter for `property` on obj_id's chain, invoked with `this_val`;
-    # None when no accessor defines it.
-    me _accessor_get(obj_id: i64, property: text, this_val: JsValue) -> Option<JsBrowserResult<JsValue>>:
-        val getter = self._proto_lookup(obj_id, "__simple_get_" + property)
-        val gid = _get_fn_id(getter)
+    # The object on obj_id's `__proto__` chain whose own `property` is an
+    # accessor, or -1 when a data property is found first (or none at all).
+    # Only meaningful once has_accessors is set; callers gate on it.
+    me _accessor_owner(obj_id: i64, property: text) -> i64:
+        val get_key = "__simple_get_" + property
+        val set_key = "__simple_set_" + property
+        var current_id = obj_id
+        var depth = 0
+        while current_id >= 0 and depth < 64:
+            if self.object_store.find_prop_slot(current_id, get_key) >= 0 or self.object_store.find_prop_slot(current_id, set_key) >= 0:
+                return current_id
+            if self.object_store.find_prop_slot(current_id, property) >= 0:
+                return -1
+            val proto_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+            if proto_id == current_id:
+                return -1
+            current_id = proto_id
+            depth = depth + 1
+        -1
+
+    # [[Get]] through the accessor `property` owned by owner_id; undefined
+    # for a setter-only accessor.
+    me _accessor_call_get(owner_id: i64, property: text, this_val: JsValue) -> JsBrowserResult<JsValue>:
+        val gid = _get_fn_id(self.get_object_property(owner_id, "__simple_get_" + property))
         if gid < 0:
-            return None
-        Some(self._invoke_function_with_this(gid, [], self.global_env, this_val))
+            return Ok(JsValue.Undefined)
+        self._invoke_function_with_this(gid, [], self.global_env, this_val)
+
+    # An own enumerable slot's value for copy/serialise paths (Object.assign,
+    # JSON.stringify): an accessor slot holds a placeholder, so its getter runs.
+    me _own_slot_value(obj_id: i64, key: text, raw: JsValue) -> JsValue:
+        if self.has_accessors and self.object_store.find_prop_slot(obj_id, "__simple_get_" + key) >= 0:
+            match self._accessor_call_get(obj_id, key, JsValue.Object(id: obj_id)):
+                Ok(v): return v
+                Err(_): return JsValue.Undefined
+        raw
 
     # A fresh array holding `obj_id[0 .. length)`.
     me _array_like_to_array(obj_id: i64) -> JsValue:
@@ -828,6 +877,10 @@ impl JsInterpreter:
                     if builtin_proto >= 0:
                         return Ok(JsValue.Object(id: builtin_proto))
         if obj_id >= 0:
+            if self.has_accessors:
+                val acc_owner = self._accessor_owner(obj_id, property)
+                if acc_owner >= 0:
+                    return self._accessor_call_get(acc_owner, property, obj_val)
             if obj_id == self.host_document_id:
                 if property == "title" and not strict_equals(self.host_document_title_value, JsValue.Undefined):
                     return Ok(self.host_document_title_value)
@@ -873,9 +926,6 @@ impl JsInterpreter:
                         if not self._js_has_property(obj_id, "constructor"):
                             return Ok(self._js_builtin_ctor("Object"))
             if strict_equals(proto_val, JsValue.Undefined):
-                if self.has_accessors:
-                    if val Some(got) = self._accessor_get(obj_id, property, obj_val):
-                        return got
                 if _get_fn_id(obj_val) >= 0:
                     return Ok(self._fn_member_miss_value(obj_val, property))
             return Ok(proto_val)
@@ -1176,12 +1226,17 @@ impl JsInterpreter:
         )
 
     me _assign_object_property(obj_id: i64, property: text, rhs: JsValue):
-        if self.has_accessors and self.object_store.find_prop_slot(obj_id, property) < 0:
-            val setter_id = _get_fn_id(self._proto_lookup(obj_id, "__simple_set_" + property))
-            if setter_id >= 0:
-                # ponytail: a throwing setter is dropped here (unit return); route
-                # it through thrown_value when a library needs setter errors.
-                val _set_result = self._invoke_function_with_this(setter_id, [rhs], self.global_env, JsValue.Object(id: obj_id))
+        if self.has_accessors:
+            val acc_owner = self._accessor_owner(obj_id, property)
+            if acc_owner >= 0:
+                # An accessor (own or inherited) takes the write; a getter-only
+                # one ignores it (non-strict) instead of adding a shadowing
+                # data slot.
+                val setter_id = _get_fn_id(self.get_object_property(acc_owner, "__simple_set_" + property))
+                if setter_id >= 0:
+                    # ponytail: a throwing setter is dropped here (unit return); route
+                    # it through thrown_value when a library needs setter errors.
+                    val _set_result = self._invoke_function_with_this(setter_id, [rhs], self.global_env, JsValue.Object(id: obj_id))
                 return
         if obj_id == self.host_document_id:
             if property == "title":
@@ -1274,6 +1329,41 @@ impl JsInterpreter:
              not strict_equals(before, stored))
         ):
             self._mark_host_dom_mutation()
+
+    # `o.x++` / `++o[k]` / `--`: the target object and key are evaluated
+    # once, read through [[Get]] (getters) and written back through the
+    # member write path (setters); postfix yields ToNumber(old value).
+    me _eval_member_update(op: text, operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        var obj_val = JsValue.Undefined
+        var key = ""
+        var once = operand
+        match operand:
+            JsExpression.Member(object, property):
+                obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                key = property
+                once = JsExpression.Member(object: JsExpression.Literal(value: obj_val), property: property)
+            JsExpression.ComputedMember(object, property):
+                obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val key_val = self.eval_expression(property, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                key = _js_computed_member_key(key_val)
+                once = JsExpression.ComputedMember(object: JsExpression.Literal(value: obj_val), property: JsExpression.Literal(value: key_val))
+            _: pass_dn
+        val old_val = self.eval_expression(once, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        val n = to_number(old_val)
+        val new_n = if op.starts_with("++"): n + 1.0 else: n - 1.0
+        val new_val = JsValue.Number(v: new_n)
+        self._write_member_value(obj_val, key, new_val)
+        if op.ends_with("pre"):
+            return Ok(new_val)
+        Ok(JsValue.Number(v: n))
 
     me _write_member_value(obj_val: JsValue, property: text, rhs: JsValue):
         val obj_id = self._js_prop_id_w(obj_val)

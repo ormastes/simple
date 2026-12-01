@@ -246,6 +246,12 @@ impl JsInterpreter:
                         key_str = "{f64_to_i64(n)}"
                     _:
                         pass_dn
+                if self.has_accessors:
+                    val acc_obj_id = self._js_prop_id(obj_val)
+                    if acc_obj_id >= 0:
+                        val acc_owner = self._accessor_owner(acc_obj_id, key_str)
+                        if acc_owner >= 0:
+                            return self._nest_out(self._accessor_call_get(acc_owner, key_str, obj_val), 2)
                 match obj_val:
                     JsValue.Object(id):
                         return self._nest_out(Ok(self.get_object_property(id, key_str)), 2)
@@ -756,6 +762,13 @@ impl JsInterpreter:
                 _:
                     return self.eval_new(operand, [], env)
 
+        if op == "++post" or op == "++pre" or op == "--post" or op == "--pre":
+            match operand:
+                JsExpression.Member(_, _):
+                    return self._eval_member_update(op, operand, env)
+                JsExpression.ComputedMember(_, _):
+                    return self._eval_member_update(op, operand, env)
+                _: pass_dn
         var v = self.eval_expression(operand, env)?
         if self.control_thrown:
             return Ok(JsValue.Undefined)
@@ -1417,7 +1430,7 @@ impl JsInterpreter:
                         var ki = 0
                         while ki < obj.properties.len():
                             val prop = obj.properties[ki]
-                            self.set_object_property(result_id, "{ki}", prop.value)
+                            self.set_object_property(result_id, "{ki}", self._own_slot_value(arg_id, prop.key, prop.value))
                             ki = ki + 1
                         self.set_object_property(result_id, "length", JsValue.Number(v: ki.to_f64()))
                         return Ok(JsValue.Array(id: result_id))
@@ -1437,7 +1450,7 @@ impl JsInterpreter:
                             val prop = obj.properties[ki]
                             val entry_id = self.create_object()
                             self.set_object_property(entry_id, "0", JsValue.String(v: prop.key))
-                            self.set_object_property(entry_id, "1", prop.value)
+                            self.set_object_property(entry_id, "1", self._own_slot_value(arg_id, prop.key, prop.value))
                             self.set_object_property(entry_id, "length", JsValue.Number(v: 2.0))
                             self.set_object_property(result_id, "{ki}", JsValue.Array(id: entry_id))
                             ki = ki + 1
@@ -1463,7 +1476,7 @@ impl JsInterpreter:
                                 while pi < src_obj.properties.len():
                                     val prop = src_obj.properties[pi]
                                     self._assign_object_property(
-                                        target_id, prop.key, prop.value
+                                        target_id, prop.key, self._own_slot_value(source_id, prop.key, prop.value)
                                     )
                                     pi = pi + 1
                             ai = ai + 1
@@ -1655,6 +1668,12 @@ impl JsInterpreter:
             val member_obj_id = self._js_prop_id(this_val_for_call)
             if member_obj_id >= 0:
                 callee_val = self._proto_lookup(member_obj_id, member_method)
+                if self.has_accessors:
+                    val acc_owner = self._accessor_owner(member_obj_id, member_method)
+                    if acc_owner >= 0:
+                        callee_val = self._accessor_call_get(acc_owner, member_method, this_val_for_call)?
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
             else:
                 callee_val = JsValue.Undefined
         else:
