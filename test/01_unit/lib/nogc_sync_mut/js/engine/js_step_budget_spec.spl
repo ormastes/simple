@@ -1,0 +1,99 @@
+# JS engine execution-step watchdog, checked against Chromium as the oracle:
+# a long but finite script runs to completion (Chromium has no step cap), and
+# a script that exhausts the watchdog budget fails with a visible RangeError
+# instead of returning Ok with its later statements silently skipped.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` with the default budget (`budget` <= 0) or a small one, and
+# return global `r` as text.
+fn run_js_budget(source: text, budget: i64) -> text:
+    val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            if budget > 0:
+                interpreter.execution_step_budget = budget
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Exhaust a small budget, then run a second script on the same interpreter.
+fn run_js_after_exhaustion() -> text:
+    val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    interpreter.execution_step_budget = 2000
+    var first = "<first ok>"
+    match JsParser.new("var n = 0; while (true) { n = n + 1; }", logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_): first = "<first ok>"
+                Err(error): first = "ERR"
+        Err(error): first = "PARSE-ERR"
+    match JsParser.new("var r = 'second:' + (1 + 2);", logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): first + " " + js_to_string(v)
+                        None: first + " <no r>"
+                Err(error): first + " ERR2: {error.message}"
+        Err(error): first + " PARSE-ERR2"
+
+describe "JS execution step watchdog":
+    it "runs a 20,000-iteration for loop to completion and sets later globals":
+        expect(run_js_budget("var s = 0; for (var i = 0; i < 20000; i++) { s = s + i; } var r = String(s);", 0)).to_equal("199990000")
+
+    it "runs more than 100,000 iterations of one for loop":
+        expect(run_js_budget("var n = 0; for (var i = 0; i < 120000; i++) { n = i; } var r = String(n) + ':' + String(i);", 0)).to_equal("119999:120000")
+
+    it "runs more than 100,000 iterations of one while loop":
+        expect(run_js_budget("var i = 0; while (i < 120000) { i = i + 1; } var r = String(i);", 0)).to_equal("120000")
+
+    it "reports an exhausted budget as a RangeError, not as a successful script":
+        expect(run_js_budget("var r = 'before'; while (true) { } r = 'after';", 5000)).to_equal("ERR: RangeError: Script execution step limit reached")
+
+    it "does not let try/catch swallow an exhausted budget":
+        expect(run_js_budget("var r = 'before'; try { for (;;) { } } catch (e) { r = 'caught'; } r = 'after';", 5000)).to_equal("ERR: RangeError: Script execution step limit reached")
+
+    it "reports exhaustion inside a called function":
+        expect(run_js_budget("function spin() { var k = 0; while (true) { k = k + 1; } return k; } var r = 'before'; r = String(spin());", 5000)).to_equal("ERR: RangeError: Script execution step limit reached")
+
+    it "starts the next script with a fresh budget":
+        expect(run_js_after_exhaustion()).to_equal("ERR second:3")
+
+    it "stores nothing computed after the budget ran out":
+        # Consecutive budgets stop the loop at every point of `n = n + 1`.
+        var bad = ""
+        var budget = 2000
+        while budget < 2012:
+            val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+            val interpreter = JsInterpreter.new(logger)
+            interpreter.execution_step_budget = budget
+            match JsParser.new("var n = 0; while (true) { n = n + 1; }", logger).parse_program():
+                Ok(statements):
+                    val stopped = interpreter.execute(statements)
+                    if stopped.is_ok():
+                        bad = bad + " ok@{budget}"
+                Err(error): bad = bad + " parse@{budget}"
+            match JsParser.new("var r = '' + (n === n && n > 0);", logger).parse_program():
+                Ok(statements):
+                    val checked = interpreter.execute(statements)
+                    match interpreter.lookup_global_value("r"):
+                        Some(v):
+                            if js_to_string(v) != "true":
+                                bad = bad + " n@{budget}"
+                        None: bad = bad + " no-r@{budget}"
+                Err(error): bad = bad + " parse2@{budget}"
+            budget = budget + 1
+        expect(bad).to_equal("")
