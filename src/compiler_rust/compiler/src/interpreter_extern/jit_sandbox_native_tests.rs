@@ -1020,3 +1020,26 @@ fn a_compiler_panic_is_an_error_and_the_host_survives() {
     .join()
     .expect("the host thread survives");
 }
+
+/// A dense integer `match` lowers to a MIR `Switch`; a negative arm used to
+/// panic Cranelift's switch builder (an `i64` key sign-extended past the
+/// discriminant's range), refusing the module as a compiler panic.
+#[test]
+fn a_dense_match_with_negative_arms_compiles_and_dispatches() {
+    let source = "fn pick(x: i64) -> i64:\n    val r = match x:\n        case -2: 20\n        case -1: 10\n        case 0: 30\n        case 1: 40\n        case 2: 50\n        case _: 7\n    r\n";
+    let handle = compiled("", source);
+    for (input, want) in [
+        (-2, 20),
+        (-1, 10),
+        (0, 30),
+        (1, 40),
+        (2, 50),
+        (3, 7),
+        (-3, 7),
+        (i64::MIN, 7),
+        (i64::MAX, 7),
+    ] {
+        assert_eq!(call1(handle, "pick", input), (0, want), "pick({input})");
+    }
+    cleanup(handle);
+}
