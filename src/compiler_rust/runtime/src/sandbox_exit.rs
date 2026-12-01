@@ -1,34 +1,144 @@
-//! Hook that lets the JIT sandbox turn a process-ending runtime error into a
-//! trap of the sandboxed call.
+//! Hooks that let the JIT sandbox turn a process-ending runtime error into a
+//! trap of the sandboxed call, and stop a long runtime call at its deadline.
 //!
 //! Several runtime functions end the process on a contract violation
 //! (`str.repeat` overflow, a typed-array write of the wrong width, an
 //! unresolved dispatch). That is right for a program the user launched and
 //! wrong for hostile page source running inside a host. Every such site in
-//! the functions a sandboxed module may link calls `before_fatal()` first.
+//! the functions a sandboxed module may link calls `before_fatal()` (or
+//! `before_fatal_memory()` when the cause is a size the guest chose) first.
 //! With no hook installed, or when the calling thread is not running
 //! sandboxed code, the hook returns and the process ends as before.
 //!
+//! Runtime functions whose cost is not bounded by one pass over the memory
+//! budget (element loops that compare long texts, sorts, `unique`, repeat
+//! loops) call `poll()` or `Poller::tick()`. While compiled sandbox code runs
+//! on the thread (`set_thread_armed`), that calls the poll hook, which leaves
+//! the sandbox when the task is past its deadline. A poll site must hold no
+//! lock: leaving skips the Rust frames above the compiled code.
+//!
 //! Installed by `simple-compiler` (codegen/jit_sandbox.rs).
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-static FATAL_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// `before_fatal`: a runtime contract trap.
+pub const FATAL_TRAP: i64 = 0;
+/// `before_fatal_memory`: an allocation size the caller cannot have.
+pub const FATAL_MEMORY: i64 = 1;
 
-/// Install the hook. It must either not return (it left the sandbox) or
-/// return to let the caller end the process.
-pub fn set_sandbox_fatal_hook(hook: extern "C" fn()) {
+/// Units of work between two polls in `Poller`.
+pub const POLL_INTERVAL: u32 = 4096;
+/// Text length from which a single comparison polls first.
+pub const POLL_BYTES: usize = 64 * 1024;
+
+static FATAL_HOOK: AtomicUsize = AtomicUsize::new(0);
+static POLL_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Install the fatal hook. It must either not return (it left the sandbox)
+/// or return to let the caller end the process. Its argument is
+/// `FATAL_TRAP` or `FATAL_MEMORY`.
+pub fn set_sandbox_fatal_hook(hook: extern "C" fn(i64)) {
     FATAL_HOOK.store(hook as usize, Ordering::Relaxed);
+}
+
+/// Install the poll hook. It either returns (keep going) or leaves the
+/// sandbox.
+pub fn set_sandbox_poll_hook(hook: extern "C" fn()) {
+    POLL_HOOK.store(hook as usize, Ordering::Relaxed);
+}
+
+/// Mark this thread as running (`true`) or not running sandboxed code.
+/// Returns the previous mark.
+pub fn set_thread_armed(armed: bool) -> bool {
+    ARMED.try_with(|a| a.replace(armed)).unwrap_or(false)
+}
+
+/// True while compiled sandbox code runs on this thread.
+#[inline]
+pub fn thread_armed() -> bool {
+    ARMED.try_with(|a| a.get()).unwrap_or(false)
+}
+
+fn call_fatal(kind: i64) {
+    let hook = FATAL_HOOK.load(Ordering::Relaxed);
+    if hook != 0 {
+        // SAFETY: only `set_sandbox_fatal_hook` stores here, with a valid
+        // `extern "C" fn(i64)`.
+        let hook: extern "C" fn(i64) = unsafe { std::mem::transmute(hook) };
+        hook(kind);
+    }
 }
 
 /// Call before ending the process from a runtime function.
 #[inline]
 pub fn before_fatal() {
-    let hook = FATAL_HOOK.load(Ordering::Relaxed);
+    call_fatal(FATAL_TRAP);
+}
+
+/// Call before ending the process because a guest-chosen size cannot be
+/// allocated (overflow, or past `isize::MAX`). Inside the sandbox this is a
+/// memory-budget trap.
+#[inline]
+pub fn before_fatal_memory() {
+    call_fatal(FATAL_MEMORY);
+}
+
+/// Leave the sandbox if the running task is past its deadline. A no-op on a
+/// thread that is not running sandboxed code.
+#[inline]
+pub fn poll() {
+    if thread_armed() {
+        poll_slow();
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn poll_slow() {
+    let hook = POLL_HOOK.load(Ordering::Relaxed);
     if hook != 0 {
-        // SAFETY: only `set_sandbox_fatal_hook` stores here, with a valid
+        // SAFETY: only `set_sandbox_poll_hook` stores here, with a valid
         // `extern "C" fn()`.
         let hook: extern "C" fn() = unsafe { std::mem::transmute(hook) };
         hook();
+    }
+}
+
+/// Polls once every `POLL_INTERVAL` ticks.
+#[derive(Default)]
+pub struct Poller {
+    count: u32,
+}
+
+impl Poller {
+    pub const fn new() -> Self {
+        Self { count: 0 }
+    }
+
+    #[inline]
+    pub fn tick(&mut self) {
+        self.count += 1;
+        if self.count >= POLL_INTERVAL {
+            self.count = 0;
+            poll();
+        }
+    }
+}
+
+/// `Layout::from_size_align(size, align)`, or a memory trap (sandbox) or
+/// process end when the size cannot be expressed.
+pub fn checked_layout(size: Option<usize>, align: usize) -> std::alloc::Layout {
+    match size.and_then(|size| std::alloc::Layout::from_size_align(size, align).ok()) {
+        Some(layout) => layout,
+        None => {
+            before_fatal_memory();
+            eprintln!("Runtime error: allocation size overflow");
+            std::process::abort();
+        }
     }
 }

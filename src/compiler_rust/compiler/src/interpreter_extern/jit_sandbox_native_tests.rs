@@ -771,3 +771,89 @@ fn the_let_forge_names_the_slot_and_the_value() {
     );
     cleanup(h);
 }
+
+#[test]
+fn guest_sized_allocations_that_cannot_exist_are_memory_traps() {
+    // 1 << 62 elements or repetitions: the size overflows. It used to end the
+    // process (`str.repeat`) or wrap to a short buffer and write past it
+    // (`[0; n]`, SIGSEGV after corrupting the heap).
+    for (name, source) in [
+        ("text repeat", "fn f(n: i64) -> i64:\n    val s = \"ab\".repeat(n)\n    s.len()\n"),
+        ("array repeat", "fn f(n: i64) -> i64:\n    val xs = [0; n]\n    xs.len()\n"),
+    ] {
+        let h = compiled("", source);
+        set_budget(h, 1_000_000, 0);
+        assert_eq!(call1(h, "f", 1 << 62).0, 3, "{name}: {}", error_text(h));
+        assert_eq!(error_text(h), "script execution memory limit reached", "{name}");
+        cleanup(h);
+    }
+}
+
+#[test]
+fn a_long_runtime_call_stops_at_the_deadline() {
+    // One `contains` over 65,536 elements of 4 MiB that differ in the last
+    // byte: about 256 GB of comparison inside a single runtime call, which
+    // the deadline check after the call cannot stop.
+    let source = "fn f(n: i64) -> i64:\n    val s = \"a\".repeat(4194304)\n    val t = \"a\".repeat(4194303) + \"b\"\n    val xs = [s; n]\n    if xs.contains(t):\n        return 1\n    0\n";
+    let h = compiled("", source);
+    set_budget(h, 20_000_000, 50_000);
+    let started = std::time::Instant::now();
+    assert_eq!(call1(h, "f", 65_536).0, 2, "{}", error_text(h));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1), "{:?}", started.elapsed());
+    cleanup(h);
+}
+
+#[test]
+fn a_long_sort_stops_at_the_deadline() {
+    // Sorting four million texts is seconds inside one runtime call.
+    let source = "fn build(n: i64) -> [text]:\n    var xs: [text] = []\n    var i = 0\n    while i < n:\n        xs.push(\"k{(i * 7919) % n}\")\n        i = i + 1\n    xs\n\nfn unsorted(n: i64) -> i64:\n    build(n).len()\n\nfn sorted(n: i64) -> i64:\n    build(n).sorted().len()\n";
+    let n = 4_000_000;
+    let timed = |name: &str, micros: i64| -> (i64, std::time::Duration) {
+        let h = compiled("", source);
+        set_budget(h, 200_000_000, micros);
+        let started = std::time::Instant::now();
+        let status = call1(h, name, n).0;
+        let elapsed = started.elapsed();
+        assert!(status == 0 || status == 2, "{name}: {status} {}", error_text(h));
+        cleanup(h);
+        (status, elapsed)
+    };
+    let (status, build) = timed("unsorted", 0);
+    assert_eq!(status, 0);
+    let (status, full) = timed("sorted", 0);
+    assert_eq!(status, 0);
+    let sort = full.saturating_sub(build);
+    assert!(sort > std::time::Duration::from_millis(200), "sort too quick to measure: {sort:?}");
+    // The deadline falls a tenth of the way into the sort.
+    let (status, stopped) = timed("sorted", (build + sort / 10).as_micros() as i64);
+    assert_eq!(status, 2);
+    assert!(stopped < build + sort / 2, "stopped after {stopped:?}; build {build:?}, sort {sort:?}");
+}
+
+#[test]
+fn a_deeply_nested_result_is_refused_not_a_host_stack_overflow() {
+    let source = "fn f(n: i64) -> any:\n    var x: any = [1]\n    var i = 0\n    while i < n:\n        x = [x]\n        i = i + 1\n    x\n";
+    let h = compiled("", source);
+    set_budget(h, 20_000_000, 0);
+    assert_eq!(call1(h, "f", 400_000).0, 5);
+    assert_eq!(error_text(h), "result nests deeper than 1024 levels");
+    // A shallow result still crosses.
+    assert_eq!(call1(h, "f", 3).0, 0);
+    cleanup(h);
+}
+
+#[test]
+fn cleanup_frees_what_the_module_allocated() {
+    let source = "var keep: text = \"\"\n\nfn f(n: i64) -> i64:\n    var s = \"abcdefgh\"\n    var i = 0\n    while i < 22:\n        s = s + s\n        i = i + 1\n    keep = s\n    s.len()\n";
+    let h = compiled("", source);
+    assert_eq!(call1(h, "f", 0), (0, 32 * 1024 * 1024));
+    extern "C" {
+        fn rt_heap_live_bytes() -> i64;
+    }
+    // SAFETY: a counter read.
+    let before = unsafe { rt_heap_live_bytes() };
+    cleanup(h);
+    let freed = before - unsafe { rt_heap_live_bytes() };
+    // `keep` alone is 32 MiB; other tests allocate concurrently.
+    assert!(freed >= 24 * 1024 * 1024, "freed {freed} bytes");
+}

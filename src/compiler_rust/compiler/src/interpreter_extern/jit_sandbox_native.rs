@@ -34,7 +34,7 @@ use crate::codegen::jit_sandbox::{
 use crate::error::CompileError;
 use crate::hir::{self, TypeId};
 use crate::mir::{lower_to_mir, MirInst, MirModule};
-use crate::runtime_bridge::{runtime_to_value, value_to_runtime};
+use crate::runtime_bridge::{runtime_to_value_bounded, value_to_runtime};
 use crate::value::{Env, Value};
 use simple_runtime::RuntimeValue;
 
@@ -162,6 +162,9 @@ struct Inner {
     error: String,
     depth: usize,
     owner: Option<std::thread::ThreadId>,
+    /// Objects the module allocated, while no call of it runs (a running call
+    /// holds them as this thread's session heap).
+    heap: Option<simple_runtime::value::SandboxHeap>,
 }
 
 struct Sandbox {
@@ -198,6 +201,9 @@ struct HostContext {
 thread_local! {
     static CURRENT: RefCell<Vec<Arc<Sandbox>>> = const { RefCell::new(Vec::new()) };
     static HOST_CONTEXT: Cell<*const HostContext> = const { Cell::new(std::ptr::null()) };
+    /// For each `invoke` running on this thread, innermost last: the session
+    /// heap its instance heap replaced (the host's, or an outer instance's).
+    static OUTER_HEAPS: RefCell<Vec<Option<simple_runtime::value::SandboxHeap>>> = const { RefCell::new(Vec::new()) };
 }
 
 extern "C" {
@@ -318,13 +324,25 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
     }
     let mut args = Vec::with_capacity(sig.params.len());
     for (index, kind) in sig.params.iter().enumerate() {
-        args.push(raw_to_value(raw[index], *kind));
+        match raw_to_value(raw[index], *kind) {
+            Some(value) => args.push(value),
+            None => {
+                return Err(fail(format!(
+                    "host function '{name}': argument {index} nests deeper than {MAX_VALUE_DEPTH} levels"
+                )))
+            }
+        }
     }
     // SAFETY: `ctx` points at the HostContext of the rt_jit_sandbox_invoke
     // frame below us on this thread; its references are not used again until
     // the compiled call returns.
     // The host function runs in the interpreter: its allocations are the
-    // host's, and the heap guard must not unwind through its frames.
+    // host's (the session heap the instance heap replaced goes back in; the
+    // instance heap waits in `inner` for a nested call of this instance),
+    // and the heap guard must not unwind through its frames.
+    let outer = OUTER_HEAPS.with(|heaps| heaps.borrow_mut().pop()).flatten();
+    let mine = simple_runtime::value::sandbox_heap_swap(outer);
+    sandbox.inner.lock().unwrap().heap = mine;
     let host_scope = crate::codegen::jit_sandbox::suspend_compiled();
     let result = unsafe {
         let ctx = &*ctx;
@@ -345,6 +363,9 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
         }
     };
     crate::codegen::jit_sandbox::leave_compiled(host_scope);
+    let mine = sandbox.inner.lock().unwrap().heap.take();
+    let outer = simple_runtime::value::sandbox_heap_swap(mine);
+    OUTER_HEAPS.with(|heaps| heaps.borrow_mut().push(outer));
     match result {
         Ok(value) => {
             value_to_raw(&value, sig.ret).map_err(|message| fail(format!("host function '{name}': {message}")))
@@ -378,12 +399,18 @@ fn host_thunk_address(slot: usize) -> *const u8 {
 // Marshalling
 // ---------------------------------------------------------------------------
 
-fn raw_to_value(raw: i64, kind: Kind) -> Value {
+/// Deepest value that crosses out of a sandbox; anything deeper is refused
+/// instead of recursing past the host stack while it is copied.
+const MAX_VALUE_DEPTH: usize = 1024;
+
+/// Copy a raw word of compiled code into a host value; `None` when it nests
+/// deeper than `MAX_VALUE_DEPTH`.
+fn raw_to_value(raw: i64, kind: Kind) -> Option<Value> {
     match kind {
-        Kind::Int => Value::Int(raw),
-        Kind::Bool => Value::Bool(raw & 0xff != 0),
-        Kind::Text | Kind::Any => runtime_to_value(RuntimeValue::from_raw(raw as u64)),
-        Kind::Void | Kind::Unsupported => Value::Nil,
+        Kind::Int => Some(Value::Int(raw)),
+        Kind::Bool => Some(Value::Bool(raw & 0xff != 0)),
+        Kind::Text | Kind::Any => runtime_to_value_bounded(RuntimeValue::from_raw(raw as u64), MAX_VALUE_DEPTH),
+        Kind::Void | Kind::Unsupported => Some(Value::Nil),
     }
 }
 
@@ -957,13 +984,21 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
                 format!("function '{name}' returns a type that cannot cross the boundary"),
             );
         }
+        // Everything the call allocates, from its text arguments on, belongs
+        // to the instance and is freed by rt_jit_sandbox_cleanup.
+        let heap = inner.heap.take().or_else(simple_runtime::value::sandbox_heap_new);
+        let outer = simple_runtime::value::sandbox_heap_swap(heap);
         let mut argv = Vec::with_capacity(staged.len());
         for (arg, kind) in staged.iter().zip(&function.sig.params) {
             match staged_to_raw(arg, *kind) {
                 Ok(raw) => argv.push(raw),
-                Err(message) => return call_error(&mut inner, format!("function '{name}': {message}")),
+                Err(message) => {
+                    inner.heap = simple_runtime::value::sandbox_heap_swap(outer);
+                    return call_error(&mut inner, format!("function '{name}': {message}"));
+                }
             }
         }
+        OUTER_HEAPS.with(|heaps| heaps.borrow_mut().push(outer));
         let init = if inner.module_init_ran { None } else { inner.module_init };
         inner.module_init_ran = true;
         let top_level = inner.depth == 0;
@@ -1039,9 +1074,17 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         });
     }
 
+    let mut too_deep = false;
     let returned = if status == 0 {
         match function.sig.ret {
-            Kind::Text | Kind::Any => Some(runtime_to_value(RuntimeValue::from_raw(result as u64))),
+            Kind::Text | Kind::Any => {
+                let value = raw_to_value(result, function.sig.ret);
+                if value.is_none() {
+                    too_deep = true;
+                    status = TRAP_STACK;
+                }
+                value
+            }
             Kind::Bool => Some(Value::Int((result & 0xff != 0) as i64)),
             Kind::Int => Some(Value::Int(result)),
             Kind::Void | Kind::Unsupported => None,
@@ -1049,8 +1092,11 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
     } else {
         None
     };
+    let outer = OUTER_HEAPS.with(|heaps| heaps.borrow_mut().pop()).flatten();
+    let heap = simple_runtime::value::sandbox_heap_swap(outer);
     let mut inner = sandbox.inner.lock().unwrap();
     inner.depth -= 1;
+    inner.heap = heap;
     if inner.depth == 0 {
         inner.owner = None;
     }
@@ -1074,6 +1120,9 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         Some(Value::Bool(v)) => inner.result_int = v as i64,
         Some(Value::Str(text)) => inner.result_text = text.as_str().to_string(),
         _ => {}
+    }
+    if too_deep {
+        inner.error = format!("result nests deeper than {MAX_VALUE_DEPTH} levels");
     }
     if status != 0 && inner.error.is_empty() {
         inner.error = status_message(status).to_string();
@@ -1288,9 +1337,11 @@ pub fn rt_jit_sandbox_steps_used(args: &[Value]) -> Result<Value, CompileError> 
 }
 
 /// rt_jit_sandbox_cleanup(handle) -> i64
-/// Drops the instance. Refused (-1) while one of its calls is running. The
+/// Drops the instance and frees every object its module allocated; the heap
+/// growth charged to the process budget is returned, up to the bytes that
+/// freeing gave back. Refused (-1) while one of its calls is running. The
 /// code pages are NOT returned to the system (cranelift-jit forgets them on
-/// drop, as for `rt_jit_cleanup`), nor is anything the module allocated.
+/// drop, as for `rt_jit_cleanup`).
 pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
     let handle = int_arg(args, 0, "rt_jit_sandbox_cleanup")?;
     let mut sandboxes = SANDBOXES.lock().unwrap();
@@ -1299,10 +1350,26 @@ pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
             "rt_jit_sandbox_cleanup: invalid sandbox handle {handle}"
         )));
     };
-    if sandbox.inner.lock().unwrap().depth != 0 {
-        return Ok(Value::Int(-1));
-    }
+    let (heap, charged) = {
+        let mut inner = sandbox.inner.lock().unwrap();
+        if inner.depth != 0 {
+            return Ok(Value::Int(-1));
+        }
+        // A call that already holds this instance (it took it from the table
+        // before the remove below) finds no module and runs nothing on the
+        // objects freed here.
+        inner.compiled = false;
+        inner.functions.clear();
+        (inner.heap.take(), std::mem::take(&mut inner.memory_charged))
+    };
     sandboxes.remove(&handle);
+    drop(sandboxes);
+    if let Some(heap) = heap {
+        let before = crate::mem_trace::live();
+        simple_runtime::value::sandbox_heap_free(heap);
+        let freed = before.saturating_sub(crate::mem_trace::live()) as i64;
+        PROCESS_MEMORY_CHARGED.fetch_sub(freed.min(charged), std::sync::atomic::Ordering::Relaxed);
+    }
     Ok(Value::Int(0))
 }
 

@@ -985,6 +985,16 @@ fn scalar_array_sort(values: &mut [RuntimeValue]) {
     values.sort_by(rt_sorted_value_cmp);
 }
 
+/// Sort for a thread running sandboxed code (`sandbox_exit::thread_armed`): the
+/// same order, with a deadline poll every `POLL_INTERVAL` comparisons.
+fn sandbox_polled_sort<T>(values: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    let mut poller = crate::sandbox_exit::Poller::new();
+    values.sort_by(|a, b| {
+        poller.tick();
+        cmp(a, b)
+    });
+}
+
 /// Rust-lane twin of the C runtime's `rt_sorted_byte_cmp` static comparator
 /// (`src/runtime/runtime_native.c`): plain ascending `u8` order. Used by
 /// `rt_array_sort`'s byte-packed branch below, matching C's `qsort` over the
@@ -1055,8 +1065,8 @@ impl RuntimeString {
 /// # Safety
 /// The caller must initialize the string data and hash.
 pub(crate) unsafe fn alloc_runtime_string(len: u64) -> Option<*mut RuntimeString> {
-    let size = std::mem::size_of::<RuntimeString>() + len as usize;
-    let layout = std::alloc::Layout::from_size_align(size, 8).unwrap();
+    let layout = crate::sandbox_exit::checked_layout(std::mem::size_of::<RuntimeString>().checked_add(len as usize), 8);
+    let size = layout.size();
     let ptr = std::alloc::alloc(layout) as *mut RuntimeString;
     if ptr.is_null() {
         return None;
@@ -1579,11 +1589,12 @@ pub extern "C" fn rt_array_bytes_basis_ptr(raw: i64) -> i64 {
 /// requirement.
 fn array_data_layout(capacity: u64) -> std::alloc::Layout {
     let cap = capacity.max(1) as usize;
-    std::alloc::Layout::from_size_align(
-        cap * std::mem::size_of::<RuntimeValue>(),
+    // A guest-chosen capacity: an overflowing size is a memory trap in the
+    // sandbox, never a wrapped (short) buffer.
+    crate::sandbox_exit::checked_layout(
+        cap.checked_mul(std::mem::size_of::<RuntimeValue>()),
         std::mem::align_of::<RuntimeValue>(),
     )
-    .expect("valid array data layout")
 }
 
 /// Byte-packed element buffers are 8-aligned by contract: the hoisted-loop
@@ -1594,7 +1605,7 @@ const BYTE_ARRAY_DATA_ALIGN: usize = 8;
 
 fn byte_array_data_layout(capacity: u64) -> std::alloc::Layout {
     let cap = capacity.max(1) as usize;
-    std::alloc::Layout::from_size_align(cap, BYTE_ARRAY_DATA_ALIGN).expect("valid byte array data layout")
+    crate::sandbox_exit::checked_layout(Some(cap), BYTE_ARRAY_DATA_ALIGN)
 }
 
 /// Aux-byte accounting for an array element-buffer replacement (grow path).
@@ -4027,6 +4038,67 @@ pub extern "C" fn rt_session_heap_id() -> u32 {
     SESSION_HEAP.with(|slot| slot.borrow().as_ref().map_or(0, |session| session.id))
 }
 
+// ============================================================================
+// Sandbox heaps (JIT sandbox, compiler/src/interpreter_extern/jit_sandbox_native.rs)
+// ============================================================================
+
+/// A session heap that belongs to a JIT sandbox instance rather than to a
+/// thread. The instance installs it as this thread's session heap while its
+/// compiled code runs, so every object that code allocates is owned by the
+/// instance, and frees all of them when the instance is cleaned up.
+/// `alloc_depth` is 1, so objects go to it even inside a running module scope.
+pub struct SandboxHeap(SessionHeap);
+
+/// A new, empty sandbox heap; `None` when the session id space is exhausted.
+pub fn sandbox_heap_new() -> Option<SandboxHeap> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut id = SESSION_HEAP_NEXT_ID.load(Relaxed);
+    while id != 0 {
+        match SESSION_HEAP_NEXT_ID.compare_exchange_weak(id, id.wrapping_add(1), Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(current) => id = current,
+        }
+    }
+    if id == 0 {
+        return None;
+    }
+    let inbox = Arc::new(ForeignUntrackInbox::new());
+    let inbox_reg = register_foreign_untrack_inbox(&inbox);
+    Some(SandboxHeap(SessionHeap {
+        id,
+        alloc_depth: 1,
+        objects: Vec::new(),
+        owned: Default::default(),
+        inbox,
+        inbox_reg: Some(inbox_reg),
+    }))
+}
+
+/// Make `heap` this thread's session heap (or none) and return the one it
+/// replaces, which may be the host's own session or another instance's heap.
+/// Every install is undone by a later swap with the returned value.
+pub fn sandbox_heap_swap(heap: Option<SandboxHeap>) -> Option<SandboxHeap> {
+    SESSION_HEAP.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        std::mem::replace(&mut *slot, heap.map(|heap| heap.0)).map(SandboxHeap)
+    })
+}
+
+/// Free every object `heap` still owns, in one sweep (like
+/// `rt_session_heap_end`). Strings shared with process-wide caches and pinned
+/// closures are left alone, as there.
+pub fn sandbox_heap_free(heap: SandboxHeap) {
+    let mut heap = heap.0;
+    heap.inbox_reg.take();
+    heap.drain_pending();
+    let owned = std::mem::take(&mut heap.owned);
+    heap.objects
+        .retain(|object| object.is_heap() && owned.contains(&(object.as_heap_ptr() as usize)));
+    drop(owned);
+    free_transient_objects(&heap.objects);
+    drop(heap);
+}
+
 /// Move the module-owned part of `value`'s graph to the live session: nodes
 /// the ACTIVE paused module scope owns leave its list and join the session;
 /// the walk stops at any node the module scope does not own (I2), so the cost
@@ -5764,7 +5836,11 @@ pub extern "C" fn rt_string_sorted(string: RuntimeValue) -> RuntimeValue {
         refuse_non_text_receiver("sorted", string);
     };
     let mut chars: Vec<char> = s.chars().collect();
-    chars.sort_unstable();
+    if crate::sandbox_exit::thread_armed() {
+        sandbox_polled_sort(&mut chars, char::cmp);
+    } else {
+        chars.sort_unstable();
+    }
     new_string(&chars.into_iter().collect::<String>())
 }
 
@@ -6544,7 +6620,7 @@ pub extern "C" fn rt_string_repeat(string: RuntimeValue, count: i64) -> RuntimeV
         Some(total) if total <= isize::MAX as u64 => total as usize,
         _ => {
             eprintln!("Runtime error: str.repeat overflow (len={str_len}, count={count})");
-            crate::sandbox_exit::before_fatal();
+            crate::sandbox_exit::before_fatal_memory();
             std::process::exit(70);
         }
     };
@@ -6552,8 +6628,10 @@ pub extern "C" fn rt_string_repeat(string: RuntimeValue, count: i64) -> RuntimeV
     unsafe {
         let bytes = std::slice::from_raw_parts(data, str_len as usize);
         let mut out = Vec::with_capacity(total);
+        let mut poller = crate::sandbox_exit::Poller::new();
         for _ in 0..count {
             out.extend_from_slice(bytes);
+            poller.tick();
         }
         rt_string_new(out.as_ptr(), out.len() as u64)
     }
@@ -7544,18 +7622,28 @@ pub extern "C" fn rt_array_reversed(array: RuntimeValue) -> RuntimeValue {
 pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
     let arr = as_typed_ptr_packed!(mut array, HeapObjectType::Array, RuntimeArray, false);
     unsafe {
+        let polled = crate::sandbox_exit::thread_armed();
         if (*arr).is_lazy_words() {
             // Packed `[i64]`: the raw words are signed, sort them as such.
             let len = (*arr).len as usize;
             if len > 1 && !(*arr).data.is_null() {
-                std::slice::from_raw_parts_mut((*arr).data as *mut i64, len).sort_unstable();
+                let words = std::slice::from_raw_parts_mut((*arr).data as *mut i64, len);
+                if polled {
+                    sandbox_polled_sort(words, i64::cmp);
+                } else {
+                    words.sort_unstable();
+                }
             }
             return true;
         }
         if (*arr).is_byte_packed() {
             let len = (*arr).len as usize;
             let mut bytes: Vec<u8> = (0..len).map(|i| rt_array_get(array, i as i64).as_int() as u8).collect();
-            bytes.sort_by(rt_sorted_byte_cmp);
+            if polled {
+                sandbox_polled_sort(&mut bytes, rt_sorted_byte_cmp);
+            } else {
+                bytes.sort_by(rt_sorted_byte_cmp);
+            }
             for (i, b) in bytes.into_iter().enumerate() {
                 rt_array_set(array, i as i64, RuntimeValue::from_int(b as i64));
             }
@@ -7566,13 +7654,21 @@ pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
             let mut words: Vec<u64> = (0..len)
                 .map(|i| rt_array_get(array, i as i64).as_int() as u64)
                 .collect();
-            words.sort_by(rt_sorted_u64_cmp);
+            if polled {
+                sandbox_polled_sort(&mut words, rt_sorted_u64_cmp);
+            } else {
+                words.sort_by(rt_sorted_u64_cmp);
+            }
             for (i, w) in words.into_iter().enumerate() {
                 rt_array_set(array, i as i64, RuntimeValue::from_int(w as i64));
             }
             return true;
         }
         let slice = (*arr).as_mut_slice();
+        if polled {
+            sandbox_polled_sort(slice, rt_sorted_value_cmp);
+            return true;
+        }
         let providers = collection_providers();
         let report = primitive_sort::sort_runtime_values(slice, providers.simd_tier);
         if report.fallback.is_some() {
@@ -8431,8 +8527,10 @@ pub extern "C" fn rt_array_unique(array: RuntimeValue) -> RuntimeValue {
 
         let result_arr = get_typed_ptr::<RuntimeArray>(result, HeapObjectType::Array).unwrap();
 
+        // Quadratic: the sandbox deadline is read once per element.
         for item in (*arr).elements() {
             // Check if item already exists in result
+            crate::sandbox_exit::poll();
             let mut found = false;
             for existing in (*result_arr).as_slice() {
                 if rt_value_eq(*existing, item) != 0 {

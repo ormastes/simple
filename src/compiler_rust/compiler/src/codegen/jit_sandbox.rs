@@ -383,13 +383,41 @@ pub struct CompiledScope {
     state: *mut SandboxState,
     armed: i64,
     guard: (usize, usize),
+    /// `simple_runtime::sandbox_exit` thread mark (long runtime calls poll).
+    polling: bool,
 }
 
 /// Runtime sites that would end the process leave the sandbox instead while
-/// compiled code runs on this thread (runtime/src/sandbox_exit.rs).
-extern "C" fn sandbox_fatal_hook() {
-    if !ACTIVE_STATE.with(|s| s.get()).is_null() {
-        sandbox_raise(TRAP_CODE);
+/// compiled code runs on this thread (runtime/src/sandbox_exit.rs). A size the
+/// guest chose that cannot be allocated is a memory-budget trap.
+extern "C" fn sandbox_fatal_hook(kind: i64) {
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if state.is_null() {
+        return;
+    }
+    if kind == simple_runtime::sandbox_exit::FATAL_MEMORY {
+        // SAFETY: set by `enter_compiled` for the call running on this thread.
+        unsafe { (*state).stop = TRAP_MEMORY };
+        sandbox_raise(TRAP_MEMORY);
+    }
+    sandbox_raise(TRAP_CODE);
+}
+
+/// Long runtime calls poll here (runtime/src/sandbox_exit.rs): leave the
+/// sandbox once the task is past its deadline.
+extern "C" fn sandbox_poll_hook() {
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if !state.is_null() {
+        // SAFETY: set by `enter_compiled` for the call running on this thread.
+        unsafe { check_deadline(&mut *state) };
+    }
+}
+
+/// Leave the sandbox with `TRAP_DEADLINE` when `state`'s task is past it.
+fn check_deadline(state: &mut SandboxState) {
+    if state.deadline_ticks != 0 && now_ticks() >= state.deadline_ticks {
+        state.stop = TRAP_DEADLINE;
+        sandbox_raise(TRAP_DEADLINE);
     }
 }
 
@@ -400,6 +428,7 @@ pub fn install_process_hooks() -> bool {
     static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *INSTALLED.get_or_init(|| {
         simple_runtime::sandbox_exit::set_sandbox_fatal_hook(sandbox_fatal_hook);
+        simple_runtime::sandbox_exit::set_sandbox_poll_hook(sandbox_poll_hook);
         // SAFETY: plain sigaction setup, done once.
         unsafe { spl_jit_sandbox_install_fault_guard() == 1 }
     })
@@ -429,6 +458,7 @@ pub unsafe fn enter_compiled(state: *mut SandboxState, stack_low: u64) -> Compil
         state: ACTIVE_STATE.with(|s| s.replace(state)),
         armed: spl_jit_sandbox_arm(1, stack_low),
         guard: crate::mem_trace::sandbox_guard_set(limit, base),
+        polling: simple_runtime::sandbox_exit::set_thread_armed(true),
     }
 }
 
@@ -440,6 +470,7 @@ pub fn suspend_compiled() -> CompiledScope {
         // SAFETY: thread-local flag update.
         armed: unsafe { spl_jit_sandbox_arm(0, 0) },
         guard: crate::mem_trace::sandbox_guard_set(0, 0),
+        polling: simple_runtime::sandbox_exit::set_thread_armed(false),
     }
 }
 
@@ -449,6 +480,7 @@ pub fn leave_compiled(scope: CompiledScope) {
     // SAFETY: thread-local flag update.
     unsafe { spl_jit_sandbox_arm(scope.armed, 0) };
     crate::mem_trace::sandbox_guard_set(scope.guard.0, scope.guard.1);
+    simple_runtime::sandbox_exit::set_thread_armed(scope.polling);
 }
 
 // ---------------------------------------------------------------------------
@@ -493,10 +525,17 @@ static RUNTIME_THUNK_TARGETS: [std::sync::atomic::AtomicUsize; RUNTIME_THUNK_SLO
 static RUNTIME_THUNK_NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
 /// A sandboxed module calls an allow-listed runtime function through this:
-/// the deadline is read when the call returns, so a task cannot outrun it by
-/// more than one runtime call (a 64 MB `contains` never ticks the fuel cell).
+/// the deadline is read before the call and when it returns (a 64 MB
+/// `contains` never ticks the fuel cell). Inside the call, functions whose
+/// cost is not one pass over the memory budget poll it themselves
+/// (runtime/src/sandbox_exit.rs).
 extern "C" fn runtime_thunk<const SLOT: usize>(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
     let target = RUNTIME_THUNK_TARGETS[SLOT].load(std::sync::atomic::Ordering::Relaxed);
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if !state.is_null() {
+        // SAFETY: set by `enter_compiled` for the call running on this thread.
+        check_deadline(unsafe { &mut *state });
+    }
     // SAFETY: the slot was filled by `runtime_thunk_for` with a runtime
     // function of at most six integer-class parameters and one integer-class
     // result; unused argument registers are ignored by the callee.
@@ -504,12 +543,8 @@ extern "C" fn runtime_thunk<const SLOT: usize>(a0: i64, a1: i64, a2: i64, a3: i6
     let result = real(a0, a1, a2, a3, a4, a5);
     let state = ACTIVE_STATE.with(|s| s.get());
     if !state.is_null() {
-        // SAFETY: set by `enter_compiled` for the call running on this thread.
-        let state = unsafe { &mut *state };
-        if state.deadline_ticks != 0 && now_ticks() >= state.deadline_ticks {
-            state.stop = TRAP_DEADLINE;
-            sandbox_raise(TRAP_DEADLINE);
-        }
+        // SAFETY: as above.
+        check_deadline(unsafe { &mut *state });
     }
     result
 }

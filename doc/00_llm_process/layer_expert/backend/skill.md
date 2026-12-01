@@ -533,23 +533,61 @@ Added after review (same PR):
 - The stack limit fails closed where the thread's stack floor is unknown
   (only Linux and macOS report it).
 
+Added in the second round (same PR, 2026-12-02):
+
+- **Type guard** (`hir/analysis/sandbox_type_guard.rs`, sandbox compile
+  only): a value may not enter a slot of another representation (an integer
+  or `any` into a struct, text, array, dict, tuple, enum, optional or
+  function slot; a struct into another struct). The forges in
+  `jit_sandbox_native_tests.rs::FORGES` are compile errors.
+- **Guest-sized allocations are memory traps (status 3).** `[0; 1 << 62]`
+  wrapped `cap * 8` to a short buffer and filled past it (heap corruption,
+  then SIGSEGV that the fault guard could not contain). `array_data_layout`,
+  the byte-array layout and `alloc_runtime_string` now go through
+  `sandbox_exit::checked_layout`, which calls `before_fatal_memory()`; the
+  `str.repeat` overflow does the same. Sizes that fit `isize` are stopped by
+  the heap guard before the allocator runs.
+- **Results are copied with a depth bound.** `runtime_to_value` ran after
+  `enter` returned, outside the fault guard, so returning a 400,000-deep
+  `any` aborted the host. `runtime_bridge::runtime_to_value_bounded` stops at
+  1024 levels; the call returns status 5 ("result nests deeper than 1024
+  levels"). Host-function arguments use the same bound.
+- **The deadline is read inside long runtime calls.** `runtime_thunk` checks
+  before the call as well as after. Runtime code whose cost is not one pass
+  over the memory budget polls `sandbox_exit::poll()` while the thread runs
+  sandboxed code (`set_thread_armed`, toggled by `enter_compiled` /
+  `suspend_compiled` / `leave_compiled`): a text comparison of 64 KiB or more
+  in `value_eq` / `value_compare`, each element of `rt_array_unique`, every
+  4096 comparisons of `rt_array_sort` / `sorted` / `rt_string_sorted` (a
+  polled `sort_by` replaces the unpolled kernels only while armed), and
+  every 4096 rounds of the `repeat` loop. A poll site must hold no lock.
+- **Cleanup frees the instance's objects.** Each instance owns a
+  `SandboxHeap` (a session heap with `alloc_depth` 1, `collections.rs`),
+  installed as the thread's session heap for the whole `invoke` (staged text
+  arguments included) and swapped back to the host's around every host
+  function; a nested `invoke` of the same instance finds it in `inner.heap`.
+  `rt_jit_sandbox_cleanup` frees it in one sweep (shared strings and pinned
+  closures excluded, as `rt_session_heap_end`) and returns the freed bytes,
+  at most what the instance was charged, to the process budget. Thirty
+  create / 64 MiB / cleanup rounds now all succeed under a 512 MiB cap.
+
 Open, measured on the seed built from this change:
 
-- Not memory-safe for hostile source, which is why hostile trust is refused.
-  `val p: P = n` (an integer bound to a struct-typed name), an integer passed
-  for a struct parameter and `any -> struct` all type-check, and the field
-  read dereferences the value. An unmapped address now returns status 6
-  through the fault guard; a mapped one is read or written.
-  `val` reassignment, `i64 == text` and a non-bool condition also compile.
-- A trap that skips a Rust frame (the heap guard inside `alloc`, a fault or
-  fatal hook inside a runtime function, a trap in a closure called by
+- Hostile trust stays refused: the type guard closes the forges it knows,
+  but `val` reassignment, `i64 == text` and a non-bool condition still
+  compile (TODO 589), and the guard has not been fuzzed.
+- A trap that skips a Rust frame (the heap guard inside `alloc`, a fault,
+  fatal or poll hook inside a runtime function, a trap in a closure called by
   `rt_array_map`, a compiler cut off by the stack guard) leaks what that
   frame owned, and a `Mutex` guard or `RefCell` borrow it held stays taken
-  for the process. Not observed; not audited.
-- One runtime call still runs to completion past the deadline, and a Rust
+  for the process. Poll sites hold none; the rest is not audited.
+- A runtime call linear in its input still runs to completion past the
+  deadline (one `contains` over the memory budget is tens of ms), and a Rust
   panic in a runtime function still aborts the host.
-- Sandbox memory is never returned to the system; a long-lived host reaches
-  the process cap and every later task returns status 3.
+- Objects allocated outside `track_transient_heap` (and code pages) are not
+  freed at cleanup; the refund is measured, so they stay charged.
+- The compile-time stack overflow (a 60,000-term chain) is stopped by the
+  guard page, not by a depth bound.
 - Function-entry fuel misses the 5 percent overhead target on call-heavy
   recursion (see the PR for the table).
 - No f64 or function values across the boundary; at most 6 arguments and 64

@@ -12,6 +12,7 @@ extern fn rt_jit_sandbox_invoke(handle: i64, name: text) -> i64
 extern fn rt_jit_sandbox_result_i64(handle: i64) -> i64
 extern fn rt_jit_sandbox_error(handle: i64) -> text
 extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64
+extern fn rt_jit_sandbox_set_process_memory(bytes: i64) -> i64
 extern fn rt_env_get(key: text) -> text
 extern fn rt_process_rss_kib() -> i64
 extern fn rt_time_now_nanos() -> i64
@@ -53,10 +54,37 @@ fn chain_source(terms: i64) -> text:
         left = left / 2
     "fn f(n: i64) -> i64:\n    " + body + "\n"
 
+# Host function of the "reenter" case: it calls back into the instance that
+# called it, so the nested call must find that instance's heap.
+fn host_twice(h: i64, n: i64) -> i64:
+    rt_jit_sandbox_arg_i64(h, n * 2)
+    val status = rt_jit_sandbox_invoke(h, "inner")
+    rt_jit_sandbox_result_i64(h) + status * 1000
+
 val which = rt_env_get("SANDBOX_CHILD_CASE")
 
 if which == "repeat":
     run_one("repeat", "fn f(n: i64) -> i64:\n    val s = \"ab\".repeat(n)\n    s.len()\n", 4611686018427387904, 1000000, 0, 256 * MIB)
+
+# Allocations sized by the guest: each must be a memory trap (status 3), not
+# an exit, an abort or a hang.
+if which == "huge_repeat_big":
+    run_one("huge_repeat_big", "fn f(n: i64) -> i64:\n    val s = \"ab\".repeat(n)\n    s.len()\n", 1099511627776, 1000000, 0, 256 * MIB)
+if which == "huge_array_repeat":
+    run_one("huge_array_repeat", "fn f(n: i64) -> i64:\n    val xs = [0; n]\n    xs.len()\n", 4611686018427387904, 1000000, 0, 256 * MIB)
+if which == "huge_array_repeat_big":
+    run_one("huge_array_repeat_big", "fn f(n: i64) -> i64:\n    val xs = [0; n]\n    xs.len()\n", 1099511627776, 1000000, 0, 256 * MIB)
+if which == "huge_pad":
+    run_one("huge_pad", "fn f(n: i64) -> i64:\n    val s = \"a\".pad_left(n, \" \")\n    s.len()\n", 4611686018427387904, 1000000, 0, 256 * MIB)
+if which == "huge_center":
+    run_one("huge_center", "fn f(n: i64) -> i64:\n    val s = \"a\".center(n, \" \")\n    s.len()\n", 4611686018427387904, 1000000, 0, 256 * MIB)
+if which == "huge_zfill":
+    run_one("huge_zfill", "fn f(n: i64) -> i64:\n    val s = \"1\".zfill(n)\n    s.len()\n", 4611686018427387904, 1000000, 0, 256 * MIB)
+
+# A value nested 400,000 deep returned as `any`: marshalling it back to the
+# host must not recurse past the host stack.
+if which == "deep_any_return":
+    run_one("deep_any_return", "fn f(n: i64) -> any:\n    var x: any = [1]\n    var i = 0\n    while i < n:\n        x = [x]\n        i = i + 1\n    x\n", 400000, 20000000, 0, 256 * MIB)
 
 if which == "nest_format":
     val lb = 123.to_char()
@@ -81,6 +109,34 @@ if which == "chain_under_limit":
 
 if which == "deadline":
     run_one("deadline", "fn f(n: i64) -> i64:\n    var s = \"abcdefgh\"\n    var i = 0\n    while i < 23:\n        s = s + s\n        i = i + 1\n    var c = 0\n    var k = 0\n    while k < n:\n        if s.contains(\"zq\"):\n            c = c + 1\n        k = k + 1\n    c\n", 400, 20000000, 50000, 256 * MIB)
+
+# One runtime call that compares 65,536 elements of 4 MiB each (about 256 GB
+# of memcmp): the deadline must stop it inside the call, not after it.
+if which == "deadline_in_call":
+    run_one("deadline_in_call", "fn f(n: i64) -> i64:\n    val s = \"a\".repeat(4194304)\n    val t = \"a\".repeat(4194303) + \"b\"\n    val xs = [s; n]\n    if xs.contains(t):\n        return 1\n    0\n", 65536, 20000000, 50000, 256 * MIB)
+
+# Thirty instances, each holding 64 MiB of text, created and cleaned up one
+# after another under a 512 MiB process budget: cleanup must return what the
+# instance charged, and free it.
+if which == "release":
+    rt_jit_sandbox_set_process_memory(512 * MIB)
+    var ok = 0
+    var k = 0
+    var last_error = ""
+    while k < 30:
+        val h = compile_trusted("var keep: text = \"\"\n\nfn f(n: i64) -> i64:\n    var s = \"abcdefgh\"\n    var i = 0\n    while i < 23:\n        s = s + s\n        i = i + 1\n    keep = s\n    s.len()\n")
+        rt_jit_sandbox_arg_i64(h, 0)
+        val status = rt_jit_sandbox_invoke(h, "f")
+        if status == 0 and rt_jit_sandbox_result_i64(h) == 67108864:
+            ok = ok + 1
+        else:
+            last_error = rt_jit_sandbox_error(h)
+        rt_jit_sandbox_cleanup(h)
+        k = k + 1
+    var bounded = 0
+    if rt_process_rss_kib() < 1024 * 1024:
+        bounded = 1
+    print "CASE release ok={ok} bounded={bounded} error=[{last_error}]"
 
 if which == "heap":
     val h = compile_trusted("fn f(n: i64) -> i64:\n    var s = \"abcdefgh\"\n    var i = 0\n    while i < 24:\n        s = s + s\n        i = i + 1\n    s.len()\n")
@@ -121,5 +177,15 @@ if which == "hostile":
     if err.starts_with("sandbox: hostile page source is refused"):
         refused = 1
     print "CASE hostile refused={refused}"
+
+if which == "reenter":
+    val h = rt_jit_sandbox_create("host:host_twice")
+    val err = rt_jit_sandbox_compile(h, "extern fn host_twice(h: i64, n: i64) -> i64\n\nfn inner(n: i64) -> i64:\n    val s = \"x\".repeat(n)\n    s.len()\n\nfn outer(h: i64, n: i64) -> i64:\n    val keep = \"y\".repeat(n)\n    host_twice(h, n) + keep.len()\n", "trusted_bundle")
+    rt_jit_sandbox_arg_i64(h, h)
+    rt_jit_sandbox_arg_i64(h, 50)
+    val status = rt_jit_sandbox_invoke(h, "outer")
+    val result = rt_jit_sandbox_result_i64(h)
+    val error = rt_jit_sandbox_error(h)
+    print "CASE reenter compile=[{err}] status={status} result={result} cleanup={rt_jit_sandbox_cleanup(h)} error=[{error}]"
 
 print "HOST-ALIVE"
