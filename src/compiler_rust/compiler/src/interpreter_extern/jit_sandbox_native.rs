@@ -60,6 +60,12 @@ const STACK_RESERVE_BYTES: u64 = 512 * 1024;
 /// Parameters plus locals of one sandboxed function; bounds its frame, which
 /// is entered before the stack-limit check runs.
 const MAX_FUNCTION_SLOTS: usize = 4096;
+/// Source one instance may compile. Bounds the depth the parser and the
+/// lowering passes can recurse to on one expression.
+const MAX_SOURCE_BYTES: usize = 256 * 1024;
+/// Heap growth all sandboxed tasks of the process may cause together until the
+/// host sets another limit. The seed runtime never returns that memory.
+const DEFAULT_PROCESS_MEMORY_BYTES: i64 = 1024 * 1024 * 1024;
 
 /// How one value crosses the sandbox boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +154,8 @@ struct Inner {
     steps: i64,
     task_micros: i64,
     memory_bytes: i64,
+    /// Heap growth charged to this instance so far.
+    memory_charged: i64,
     staged: Vec<StagedArg>,
     result_int: i64,
     result_text: String,
@@ -171,6 +179,11 @@ unsafe impl Sync for Sandbox {}
 
 static SANDBOXES: LazyLock<Mutex<HashMap<i64, Arc<Sandbox>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_HANDLE: LazyLock<Mutex<i64>> = LazyLock::new(|| Mutex::new(1));
+/// Heap growth charged to sandboxed tasks of this process, and its limit
+/// (0 = unbounded).
+static PROCESS_MEMORY_CHARGED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static PROCESS_MEMORY_LIMIT: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(DEFAULT_PROCESS_MEMORY_BYTES);
 
 /// Interpreter state of the extern call that entered the sandbox; host
 /// functions called from compiled code run against it.
@@ -199,7 +212,11 @@ extern "C" {
 /// value construction and inspection, text, arrays, dicts, tuples, options,
 /// enums, structs and closures. Derived from the imports of the benign corpus
 /// in the tests; nothing here touches the file system, environment, process,
-/// network, threads, raw memory or the interpreter bridge.
+/// network, threads or the interpreter bridge. It does include allocation and
+/// raw-pointer helpers codegen calls itself (`rt_alloc`, `rt_cstring_to_text`,
+/// `rt_string_data`, `rt_array_data_ptr_text`, the `*_free` names): source
+/// cannot name them, and whether a language construct can steer codegen into
+/// one with guest-chosen arguments has not been audited.
 #[rustfmt::skip]
 const LANGUAGE_RUNTIME: &[&str] = &[
     "rt_alloc", "rt_any_add", "rt_any_cast_int", "rt_any_div", "rt_any_ge", "rt_any_gt", "rt_any_le", "rt_any_lt",
@@ -308,7 +325,7 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
     // the compiled call returns.
     // The host function runs in the interpreter: its allocations are the
     // host's, and the heap guard must not unwind through its frames.
-    let previous_guard = crate::mem_trace::sandbox_guard_set(0, 0);
+    let host_scope = crate::codegen::jit_sandbox::suspend_compiled();
     let result = unsafe {
         let ctx = &*ctx;
         let function = (*ctx.functions).get(&name).cloned();
@@ -327,7 +344,7 @@ fn host_dispatch(slot: usize, raw: [i64; MAX_ARGS]) -> Result<i64, i64> {
             ))),
         }
     };
-    crate::mem_trace::sandbox_guard_set(previous_guard.0, previous_guard.1);
+    crate::codegen::jit_sandbox::leave_compiled(host_scope);
     match result {
         Ok(value) => {
             value_to_raw(&value, sig.ret).map_err(|message| fail(format!("host function '{name}': {message}")))
@@ -578,72 +595,108 @@ fn import_report(jit: &JitCompiler, mir: &MirModule, sandbox: &Sandbox) -> (Vec<
     (denied, imported_data, all)
 }
 
-/// Compile `source` into the instance. Returns its function imports (see
-/// `import_report`).
-fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -> Result<Vec<String>, String> {
-    let mut inner = sandbox.inner.lock().unwrap();
-    if inner.compiled {
-        return Err("sandbox: a module is already compiled in this instance".to_string());
-    }
-    if inner.depth != 0 {
-        return Err("sandbox: cannot compile while a call is running".to_string());
-    }
+/// What a successful compile produced, before it is stored in the instance.
+struct CompiledModule {
+    functions: HashMap<String, CompiledFn>,
+    host_sigs: Vec<Option<Signature>>,
+    module_init: Option<usize>,
+    imports: Vec<String>,
+}
 
+/// Run `f` below a sandbox entry with the fault guard armed, so a host stack
+/// overflow or a fault inside it comes back as a trap code instead of ending
+/// the process. On a trap everything `f` owned is leaked.
+fn run_guarded<F: FnOnce() -> R, R>(f: F) -> Result<R, i64> {
+    struct Slot<F, R> {
+        f: Option<F>,
+        r: Option<R>,
+    }
+    extern "C" fn shim<F: FnOnce() -> R, R>(ctx: i64) -> i64 {
+        // SAFETY: `ctx` is the `Slot` on the frame of `run_guarded` below us.
+        let slot = unsafe { &mut *(ctx as *mut Slot<F, R>) };
+        if let Some(f) = slot.f.take() {
+            slot.r = Some(f());
+        }
+        0
+    }
+    let mut slot = Slot { f: Some(f), r: None };
+    let ctx = [&mut slot as *mut Slot<F, R> as i64];
+    let previous = crate::codegen::jit_sandbox::arm_fault_guard(true, thread_stack_low().unwrap_or(0));
+    let mut trap = 0i64;
+    // SAFETY: `shim` takes one word and returns one word.
+    unsafe { spl_jit_sandbox_enter(shim::<F, R> as *const u8, 1, ctx.as_ptr(), &mut trap) };
+    crate::codegen::jit_sandbox::restore_fault_guard(previous);
+    if trap != 0 {
+        std::mem::forget(slot);
+        return Err(trap);
+    }
+    slot.r.take().ok_or(TRAP_CODE)
+}
+
+/// Parse, check, lower and generate code for `source` into `jit`. The bool of
+/// an error says whether `jit` may hold part of the module and must be
+/// dropped.
+fn compile_pipeline(
+    sandbox: &Sandbox,
+    source: &str,
+    allow_all_native: bool,
+    jit: &mut JitCompiler,
+) -> Result<CompiledModule, (String, bool)> {
+    let keep = |message: String| (message, false);
     let mut parser = Parser::new(source);
-    let ast = parser.parse().map_err(|e| format!("parse: {e:?}"))?;
-    simple_type::check(&ast.items).map_err(|e| format!("type: {e:?}"))?;
+    let ast = parser.parse().map_err(|e| keep(format!("parse: {e:?}")))?;
+    simple_type::check(&ast.items).map_err(|e| keep(format!("type: {e:?}")))?;
     let declared_externs = extern_signatures(&ast);
-    let hir_module = hir::lower(&ast).map_err(|e| format!("hir: {e:?}"))?;
-    let mut mir = lower_to_mir(&hir_module).map_err(|e| format!("mir: {e:?}"))?;
+    let hir_module = hir::lower(&ast).map_err(|e| keep(format!("hir: {e:?}")))?;
+    let mut mir = lower_to_mir(&hir_module).map_err(|e| keep(format!("mir: {e:?}")))?;
     strip_pool_safepoints(&mut mir);
     if !allow_all_native {
         if let Some(violation) = mir_violation(&mir, sandbox) {
-            return Err(format!("sandbox: {violation}"));
+            return Err(keep(format!("sandbox: {violation}")));
         }
     }
 
     let mut host_sigs = vec![None; sandbox.host_names.len()];
     for (slot, name) in sandbox.host_names.iter().enumerate() {
         if mir.functions.iter().any(|f| &f.name == name && !f.blocks.is_empty()) {
-            return Err(format!(
+            return Err(keep(format!(
                 "sandbox: '{name}' is a host import and cannot be defined by the module"
-            ));
+            )));
         }
         let Some(sig) = declared_externs.get(name).cloned() else {
             continue;
         };
         if sig.params.len() > MAX_ARGS {
-            return Err(format!(
+            return Err(keep(format!(
                 "sandbox: host function '{name}' takes more than {MAX_ARGS} arguments"
-            ));
+            )));
         }
         if sig.params.iter().any(|k| matches!(k, Kind::Unsupported | Kind::Void)) || sig.ret == Kind::Unsupported {
-            return Err(format!(
+            return Err(keep(format!(
                 "sandbox: host function '{name}' may only use i64, bool, text and any in its signature"
-            ));
+            )));
         }
         host_sigs[slot] = Some(sig);
     }
 
-    let jit = inner.jit.as_mut().ok_or("sandbox: instance has no JIT")?;
-    jit.compile_module(&mir).map_err(|e| format!("codegen: {e}"))?;
+    jit.compile_module(&mir).map_err(|e| (format!("codegen: {e}"), true))?;
 
     // Fail closed on the module's final import set. A referenced import that
     // is not allowed is a compile error; an unreferenced one is bound to the
     // denied stub by `JitCompiler::new_sandboxed` either way.
-    let (denied, imported_data, all_imports) = import_report(jit, &mir, sandbox);
+    let (denied, imported_data, imports) = import_report(jit, &mir, sandbox);
     if !allow_all_native {
         if let Some(name) = imported_data.first() {
-            inner.jit = None;
-            return Err(format!("sandbox: data import '{name}' is not allowed"));
+            return Err((format!("sandbox: data import '{name}' is not allowed"), true));
         }
         if let Some(name) = denied.first() {
-            inner.jit = None;
-            return Err(format!("sandbox: import '{name}' is not in the import allow-list"));
+            return Err((
+                format!("sandbox: import '{name}' is not in the import allow-list"),
+                true,
+            ));
         }
     }
 
-    let jit = inner.jit.as_ref().ok_or("sandbox: instance has no JIT")?;
     let mut functions = HashMap::new();
     for func in mir.functions.iter().filter(|f| !f.blocks.is_empty()) {
         if let Some(ptr) = jit.get_function_ptr(&func.name) {
@@ -659,17 +712,70 @@ fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -
             );
         }
     }
-    let module_init = jit.get_function_ptr("__module_init").map(|p| p as usize);
-    inner.functions = functions;
-    inner.host_sigs = host_sigs;
-    inner.module_init = module_init;
-    inner.module_init_ran = false;
-    inner.compiled = true;
-    Ok(all_imports)
+    Ok(CompiledModule {
+        functions,
+        host_sigs,
+        module_init: jit.get_function_ptr("__module_init").map(|p| p as usize),
+        imports,
+    })
+}
+
+/// Compile `source` into the instance. Returns its function imports (see
+/// `import_report`).
+fn compile_in_sandbox(sandbox: &Sandbox, source: &str, allow_all_native: bool) -> Result<Vec<String>, String> {
+    if source.len() > MAX_SOURCE_BYTES {
+        return Err(format!(
+            "sandbox: source is {} bytes, more than the {MAX_SOURCE_BYTES} byte limit",
+            source.len()
+        ));
+    }
+    // The instance lock is not held while compiling: a trap below would
+    // never release it.
+    let mut jit = {
+        let mut inner = sandbox.inner.lock().unwrap();
+        if inner.compiled {
+            return Err("sandbox: a module is already compiled in this instance".to_string());
+        }
+        if inner.depth != 0 {
+            return Err("sandbox: cannot compile while a call is running".to_string());
+        }
+        inner.jit.take().ok_or("sandbox: instance has no JIT")?
+    };
+    let outcome = run_guarded(|| compile_pipeline(sandbox, source, allow_all_native, &mut jit));
+    let mut inner = sandbox.inner.lock().unwrap();
+    match outcome {
+        Ok(Ok(module)) => {
+            inner.jit = Some(jit);
+            inner.functions = module.functions;
+            inner.host_sigs = module.host_sigs;
+            inner.module_init = module.module_init;
+            inner.module_init_ran = false;
+            inner.compiled = true;
+            Ok(module.imports)
+        }
+        Ok(Err((message, drop_jit))) => {
+            if !drop_jit {
+                inner.jit = Some(jit);
+            }
+            Err(message)
+        }
+        Err(trap) => {
+            // The compiler was cut off mid-way; nothing of it is reused.
+            std::mem::forget(jit);
+            Err(if trap == TRAP_STACK {
+                "sandbox: source nests too deeply for the compiler (host stack exhausted)".to_string()
+            } else {
+                "sandbox: the compiler faulted on this source".to_string()
+            })
+        }
+    }
 }
 
 fn create_sandbox(imports: &str, allow_all_native: bool) -> Result<i64, String> {
     let spec = parse_imports(imports)?;
+    // The runtime fatal hook and the fault guard; a platform without the
+    // fault guard still gets the explicit checks.
+    crate::codegen::jit_sandbox::install_process_hooks();
     let provider = default_runtime_provider();
     for name in &spec.native {
         if !crate::codegen::jit::jit_import_resolves_without_dlsym(provider.as_ref(), name) {
@@ -750,29 +856,32 @@ fn thread_stack_low() -> Option<u64> {
         }
         Some(addr as u64)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    // SAFETY: plain pthread queries on the calling thread.
+    unsafe {
+        let thread = libc::pthread_self();
+        let top = libc::pthread_get_stackaddr_np(thread) as u64;
+        let size = libc::pthread_get_stacksize_np(thread) as u64;
+        (top > size).then(|| top - size)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
 }
 
-/// The stack limit for a call entered at about `here`, or `None` when the
-/// thread has too little stack left to run sandboxed code at all.
+/// The stack limit for a call entered at about `here`. `None` when the thread
+/// has too little stack left, or when the platform cannot say where its stack
+/// ends: without that floor the limit would be a guess, so the call is
+/// refused.
 fn stack_limit_for(here: u64) -> Option<u64> {
-    let wanted = here.saturating_sub(SANDBOX_STACK_BYTES);
-    match thread_stack_low() {
-        Some(low) => {
-            let floor = low + STACK_RESERVE_BYTES;
-            if here <= floor + 64 * 1024 {
-                None
-            } else {
-                Some(wanted.max(floor))
-            }
-        }
-        None => Some(wanted),
+    let low = thread_stack_low()?;
+    let floor = low + STACK_RESERVE_BYTES;
+    if here <= floor + 64 * 1024 {
+        return None;
     }
+    Some(here.saturating_sub(SANDBOX_STACK_BYTES).max(floor))
 }
-
 fn status_message(status: i64) -> &'static str {
     match status {
         0 => "",
@@ -790,17 +899,14 @@ fn status_message(status: i64) -> &'static str {
 
 fn enter(sandbox: &Sandbox, function: usize, argv: &[i64]) -> (i64, i64) {
     let mut trap = 0i64;
-    // SAFETY: the calling thread owns the running task (see `invoke`).
-    let (limit, base) = unsafe {
-        let state = &*sandbox.state.get();
-        (state.memory_limit, state.memory_base)
-    };
-    // Large allocations made below this point count against the task.
-    let previous_guard = crate::mem_trace::sandbox_guard_set(limit, base);
+    // SAFETY: the calling thread owns the running task (see `invoke`), and
+    // the state cell outlives the call.
+    let scope =
+        unsafe { crate::codegen::jit_sandbox::enter_compiled(sandbox.state.get(), thread_stack_low().unwrap_or(0)) };
     // SAFETY: `function` is a finalized function of a live sandbox instance
     // with `argv.len()` word-sized parameters (checked by the caller).
     let result = unsafe { spl_jit_sandbox_enter(function as *const u8, argv.len() as i64, argv.as_ptr(), &mut trap) };
-    crate::mem_trace::sandbox_guard_set(previous_guard.0, previous_guard.1);
+    crate::codegen::jit_sandbox::leave_compiled(scope);
     (result, trap)
 }
 
@@ -812,7 +918,7 @@ fn call_error(inner: &mut Inner, message: String) -> i64 {
 /// Run `name` with the staged arguments. Returns the status code.
 fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
     let here = &sandbox as *const _ as u64;
-    let (function, argv, init, top_level, steps, task_micros, memory_bytes) = {
+    let (function, argv, init, top_level, steps, task_micros, memory_bytes, memory_exhausted) = {
         let mut inner = sandbox.inner.lock().unwrap();
         let staged = std::mem::take(&mut inner.staged);
         inner.result_int = 0;
@@ -856,6 +962,22 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
         let top_level = inner.depth == 0;
         inner.depth += 1;
         inner.owner = Some(thread);
+        // What is left of the instance budget and of the process budget; 0
+        // means neither bounds this task.
+        let instance_left = if inner.memory_bytes > 0 {
+            inner.memory_bytes - inner.memory_charged
+        } else {
+            i64::MAX
+        };
+        let process_limit = PROCESS_MEMORY_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let process_left = if process_limit > 0 {
+            process_limit - PROCESS_MEMORY_CHARGED.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            i64::MAX
+        };
+        let left = instance_left.min(process_left);
+        let memory_exhausted = left <= 0;
+        let task_memory = if left == i64::MAX { 0 } else { left.max(1) };
         (
             function,
             argv,
@@ -863,12 +985,14 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
             top_level,
             inner.steps,
             inner.task_micros,
-            inner.memory_bytes,
+            task_memory,
+            memory_exhausted,
         )
     };
 
     let mut status = 0i64;
     let mut init_failed = false;
+    let mut task_started = false;
     let mut result = 0i64;
     if top_level {
         match stack_limit_for(here) {
@@ -878,8 +1002,18 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
                 // SAFETY: this thread owns the running call; nothing else
                 // touches the state cell until `depth` returns to 0.
                 unsafe { (*sandbox.state.get()).begin_task(steps, deadline, memory_bytes as usize, limit) };
+                task_started = true;
             }
-            None => status = TRAP_STACK,
+            None => {
+                status = TRAP_STACK;
+                // The initializer did not run; the instance must not be
+                // used as if it had.
+                init_failed = init.is_some();
+            }
+        }
+        if status == 0 && memory_exhausted {
+            status = TRAP_MEMORY;
+            init_failed = init.is_some();
         }
     }
     if status == 0 {
@@ -912,6 +1046,15 @@ fn invoke(sandbox: &Arc<Sandbox>, name: &str, host: *const HostContext) -> i64 {
     inner.depth -= 1;
     if inner.depth == 0 {
         inner.owner = None;
+    }
+    if top_level && task_started {
+        // The seed runtime never frees what a task allocated, so its heap
+        // growth is charged for the lifetime of the instance and the process.
+        // SAFETY: the task is over; this thread still owns the state cell.
+        let base = unsafe { (*sandbox.state.get()).memory_base };
+        let grown = crate::mem_trace::live().saturating_sub(base) as i64;
+        inner.memory_charged = inner.memory_charged.saturating_add(grown);
+        PROCESS_MEMORY_CHARGED.fetch_add(grown, std::sync::atomic::Ordering::Relaxed);
     }
     if init_failed {
         // Module-level state is half initialised: nothing may run on it.
@@ -984,9 +1127,13 @@ pub fn rt_jit_sandbox_create(args: &[Value]) -> Result<Value, CompileError> {
 /// Budget of every following top-level call: `steps` fuel ticks (one per
 /// function entry and per loop iteration; 0 stops the first tick),
 /// `task_micros` wall time (0 = unbounded) and `memory_bytes` of process
-/// heap growth (0 = unbounded; 256 MiB until set). Heap growth is sampled
-/// every 16384 ticks, and an allocation of 64 KiB or more that would pass the
-/// limit stops the task before it is made. Returns 0.
+/// heap growth (0 = unbounded; 256 MiB until set). The memory budget is
+/// for the LIFETIME of the instance: the seed runtime never frees what a
+/// task allocated, so growth is charged per instance and per process (see
+/// rt_jit_sandbox_set_process_memory) and an exhausted instance returns
+/// status 3 at once. Growth is sampled every 16384 ticks, and an allocation
+/// of 64 KiB or more that would pass the limit stops the task before it is
+/// made. The deadline is also read after every runtime call. Returns 0.
 pub fn rt_jit_sandbox_set_budget(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_set_budget")?;
     let steps = int_arg(args, 1, "rt_jit_sandbox_set_budget")?;
@@ -999,16 +1146,48 @@ pub fn rt_jit_sandbox_set_budget(args: &[Value]) -> Result<Value, CompileError> 
     Ok(Value::Int(0))
 }
 
-/// rt_jit_sandbox_compile(handle, source: text) -> text
+/// Trust levels `rt_jit_sandbox_compile` accepts (the consumer's `ScriptTrust`).
+pub const TRUST_TRUSTED_BUNDLE: &str = "trusted_bundle";
+pub const TRUST_HOSTILE_PAGE: &str = "hostile_page";
+
+/// rt_jit_sandbox_compile(handle, source: text, trust: text) -> text
 /// Type-checks and compiles `source`. Returns "" or the error. One module
-/// per instance.
+/// per instance. `trust` is "trusted_bundle" or "hostile_page"; hostile
+/// source is REFUSED until the frontend rejects ill-typed programs (TODO 588,
+/// 589): a forged pointer is still dereferenced by compiled code. Any other
+/// trust value is refused too.
 pub fn rt_jit_sandbox_compile(args: &[Value]) -> Result<Value, CompileError> {
     let sandbox = sandbox_arg(args, "rt_jit_sandbox_compile")?;
     let source = text_arg(args, 1, "rt_jit_sandbox_compile")?;
+    let trust = text_arg(args, 2, "rt_jit_sandbox_compile")?;
+    let refusal = match trust {
+        TRUST_TRUSTED_BUNDLE => None,
+        TRUST_HOSTILE_PAGE => Some(
+            "sandbox: hostile page source is refused: compiled code is not memory-safe for ill-typed source yet (TODO 588, 589)"
+                .to_string(),
+        ),
+        other => Some(format!("sandbox: unknown trust level '{other}'")),
+    };
+    if let Some(message) = refusal {
+        return Ok(Value::text(message));
+    }
     match compile_in_sandbox(&sandbox, source, false) {
         Ok(_) => Ok(Value::text(String::new())),
         Err(message) => Ok(Value::text(message)),
     }
+}
+
+/// rt_jit_sandbox_set_process_memory(bytes: i64) -> i64
+/// Heap growth all sandboxed tasks of this process may cause together
+/// (default 1 GiB, 0 = unbounded). The seed runtime never returns what a task
+/// allocated, so the charge only grows; once it is spent every invoke returns
+/// status 3. Returns the bytes charged so far.
+pub fn rt_jit_sandbox_set_process_memory(args: &[Value]) -> Result<Value, CompileError> {
+    let bytes = int_arg(args, 0, "rt_jit_sandbox_set_process_memory")?;
+    PROCESS_MEMORY_LIMIT.store(bytes.max(0), std::sync::atomic::Ordering::Relaxed);
+    Ok(Value::Int(
+        PROCESS_MEMORY_CHARGED.load(std::sync::atomic::Ordering::Relaxed),
+    ))
 }
 
 /// rt_jit_sandbox_has_function(handle, name: text) -> bool
@@ -1102,7 +1281,9 @@ pub fn rt_jit_sandbox_steps_used(args: &[Value]) -> Result<Value, CompileError> 
 }
 
 /// rt_jit_sandbox_cleanup(handle) -> i64
-/// Drops the instance. Refused (-1) while one of its calls is running.
+/// Drops the instance. Refused (-1) while one of its calls is running. The
+/// code pages are NOT returned to the system (cranelift-jit forgets them on
+/// drop, as for `rt_jit_cleanup`), nor is anything the module allocated.
 pub fn rt_jit_sandbox_cleanup(args: &[Value]) -> Result<Value, CompileError> {
     let handle = int_arg(args, 0, "rt_jit_sandbox_cleanup")?;
     let mut sandboxes = SANDBOXES.lock().unwrap();

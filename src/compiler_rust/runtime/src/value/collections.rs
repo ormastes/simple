@@ -2337,6 +2337,7 @@ fn typed_words_byte_write_trap() -> ! {
     eprintln!(
         "PANIC: typed word write: a [u8] array cannot be written through a word-typed array parameter ([i64]/[u64]/[u32])"
     );
+    crate::sandbox_exit::before_fatal();
     std::process::exit(1);
 }
 
@@ -4794,6 +4795,7 @@ pub extern "C" fn rt_tagged_add(left: RuntimeValue, right: RuntimeValue) -> Runt
 
 fn tagged_add_fail(message: &str) -> ! {
     eprintln!("panic: {message}");
+    crate::sandbox_exit::before_fatal();
     std::process::exit(1)
 }
 
@@ -5469,6 +5471,7 @@ fn refuse_non_text_receiver(method: &str, receiver: RuntimeValue) -> ! {
              substitute a value. receiver={raw:#x}"
         );
     }
+    crate::sandbox_exit::before_fatal();
     std::process::exit(70);
 }
 
@@ -5552,6 +5555,7 @@ fn refuse_non_array_sort_receiver() -> ! {
          type `str`\"), so there is no correct value to return. Refusing to \
          substitute one."
     );
+    crate::sandbox_exit::before_fatal();
     std::process::exit(70);
 }
 
@@ -6540,6 +6544,7 @@ pub extern "C" fn rt_string_repeat(string: RuntimeValue, count: i64) -> RuntimeV
         Some(total) if total <= isize::MAX as u64 => total as usize,
         _ => {
             eprintln!("Runtime error: str.repeat overflow (len={str_len}, count={count})");
+            crate::sandbox_exit::before_fatal();
             std::process::exit(70);
         }
     };
@@ -7185,6 +7190,7 @@ pub extern "C" fn rt_index_get(collection: RuntimeValue, index: RuntimeValue) ->
                     None => {
                         let msg = format!("error: string index {idx} out of bounds");
                         unsafe { super::sffi::contracts::rt_panic(msg.as_ptr(), msg.len() as u64) };
+                        crate::sandbox_exit::before_fatal();
                         std::process::abort();
                     }
                 },
@@ -7275,6 +7281,7 @@ pub extern "C" fn rt_slice(collection: RuntimeValue, start: i64, end: i64, step:
         eprintln!(
             "error: negative slice step is not supported -- use .reversed() to reverse a string, array, or tuple"
         );
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
 
@@ -8802,6 +8809,7 @@ fn write_span_range_check(dst_off: i64, src_off: i64, count: i64, dst_len: i64, 
 /// `error: semantic: <message>` on stderr, exit status 1.
 fn write_span_fail(message: &str) -> ! {
     eprintln!("error: semantic: {message}");
+    crate::sandbox_exit::before_fatal();
     std::process::exit(1);
 }
 
@@ -9133,6 +9141,7 @@ pub extern "C" fn rt_contains(collection: RuntimeValue, value: RuntimeValue) -> 
 pub extern "C" fn __simple_intrinsic_bounds_check(index: i64, len: i64) -> i64 {
     if index < 0 || index >= len {
         eprintln!("PANIC: bounds_check intrinsic index={index} len={len}");
+        crate::sandbox_exit::before_fatal();
         std::process::exit(1);
     }
     0

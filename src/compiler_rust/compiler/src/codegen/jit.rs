@@ -118,7 +118,10 @@ impl JitCompiler {
         let mut builder = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
         for (name, ptr) in seed_jit_runtime_symbol_table(provider.as_ref()) {
             if native_allowed(name) {
-                builder.symbol(name, ptr);
+                // Through a thunk where the ABI allows, so the deadline is read
+                // when the call returns (codegen/jit_sandbox.rs).
+                let linked = super::jit_sandbox::runtime_thunk_for(name, ptr).unwrap_or(ptr);
+                builder.symbol(name, linked);
             }
         }
         for (name, ptr) in host_symbols {

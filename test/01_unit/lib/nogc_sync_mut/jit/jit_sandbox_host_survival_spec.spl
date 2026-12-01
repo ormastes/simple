@@ -1,0 +1,81 @@
+#![allow(primitive_api)] # Child exit codes and raw process output of the seed binary under test
+# Sources that used to END THE HOST PROCESS through the seed JIT sandbox
+# (`rt_jit_sandbox_*`). Each runs in a child process, because on a seed
+# without the fix the child dies (exit 70, SIGSEGV or SIGABRT) and would take
+# the spec runner with it.
+#
+# The child is jit_sandbox_child_probe.spl next to this file, run by the
+# binary named in SIMPLE_BINARY (or SIMPLE_BIN, or bin/simple).
+#
+# Seed side: src/compiler_rust/compiler/src/interpreter_extern/jit_sandbox_native.rs
+
+@unsafe(reason: "spawns the seed binary under test", capabilities: [process])
+extern fn rt_process_run_timeout(cmd: text, args: [text], timeout_ms: i64) -> (text, text, i32)
+@unsafe(reason: "reads the binary under test from the environment", capabilities: [env])
+extern fn rt_env_get(key: text) -> text
+
+val CHILD = "test/01_unit/lib/nogc_sync_mut/jit/jit_sandbox_child_probe.spl"
+
+fn seed_binary() -> text:
+    var path = ""
+    unsafe(capabilities: [env]):
+        path = rt_env_get("SIMPLE_BINARY")
+        if path == "":
+            path = rt_env_get("SIMPLE_BIN")
+    if path == "":
+        path = "bin/simple"
+    path
+
+fn child_output(which: text) -> text:
+    """Run one case in a child with core dumps off. The exit code is appended
+    as `EXIT=<n>` so one string carries everything the example checks."""
+    val script = "ulimit -c 0; SANDBOX_CHILD_CASE=" + which + " \"" + seed_binary() + "\" run " + CHILD + " 2>&1; echo EXIT=$?"
+    var out = ""
+    unsafe(capabilities: [process]):
+        val (stdout, _stderr, _rc) = rt_process_run_timeout("/bin/sh", ["-c", script], 240000)
+        out = stdout
+    out
+
+describe "seed JIT sandbox keeps the host alive":
+    it "returns a trap code when a runtime function would exit the process":
+        val out = child_output("repeat")
+        expect(out.contains("CASE repeat status=6")).to_equal(true)
+        expect(out.contains("HOST-ALIVE")).to_equal(true)
+        expect(out.contains("EXIT=0")).to_equal(true)
+
+    it "returns a trap code when a runtime function recurses past the host stack":
+        val out = child_output("nest_format")
+        expect(out.contains("CASE nest_format status=5")).to_equal(true)
+        expect(out.contains("HOST-ALIVE")).to_equal(true)
+        expect(out.contains("EXIT=0")).to_equal(true)
+
+    it "refuses source over the size limit before parsing it":
+        val out = child_output("chain_over_limit")
+        expect(out.contains("CASE chain_over_limit refused=1")).to_equal(true)
+        expect(out.contains("EXIT=0")).to_equal(true)
+
+    it "answers for the longest operator chain the size limit admits":
+        val out = child_output("chain_under_limit")
+        expect(out.contains("CASE chain_under_limit answered=1")).to_equal(true)
+        expect(out.contains("EXIT=0")).to_equal(true)
+
+    it "enforces the deadline across long runtime calls":
+        val out = child_output("deadline")
+        expect(out.contains("CASE deadline status=2 quick=1")).to_equal(true)
+        expect(out.contains("EXIT=0")).to_equal(true)
+
+    it "charges heap growth for the lifetime of the instance":
+        val out = child_output("heap")
+        expect(out.contains("CASE heap some_refused=1 bounded=1")).to_equal(true)
+        expect(out.contains("EXIT=0")).to_equal(true)
+
+    it "returns a trap code for a forged struct pointer in trusted source":
+        val out = child_output("forged")
+        expect(out.contains("CASE forged status=6")).to_equal(true)
+        expect(out.contains("HOST-ALIVE")).to_equal(true)
+        expect(out.contains("EXIT=0")).to_equal(true)
+
+    it "refuses hostile page source outright":
+        val out = child_output("hostile")
+        expect(out.contains("CASE hostile refused=1")).to_equal(true)
+        expect(out.contains("EXIT=0")).to_equal(true)

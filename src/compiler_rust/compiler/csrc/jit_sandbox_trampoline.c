@@ -15,10 +15,15 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#if defined(_WIN32)
+#if defined(_WIN32) && (defined(__x86_64__) || defined(__i386__))
 typedef void *spl_sandbox_jmp_buf[5];
 #define SPL_SANDBOX_SETJMP(buffer) __builtin_setjmp(buffer)
 #define SPL_SANDBOX_LONGJMP(buffer) __builtin_longjmp(buffer, 1)
+#elif defined(_WIN32)
+#include <setjmp.h>
+typedef jmp_buf spl_sandbox_jmp_buf;
+#define SPL_SANDBOX_SETJMP(buffer) setjmp(buffer)
+#define SPL_SANDBOX_LONGJMP(buffer) longjmp(buffer, 1)
 #else
 #include <setjmp.h>
 typedef jmp_buf spl_sandbox_jmp_buf;
@@ -81,3 +86,105 @@ _Noreturn void spl_jit_sandbox_raise(int64_t code) {
     spl_sandbox_code = code == 0 ? 6 : code;
     SPL_SANDBOX_LONGJMP(spl_sandbox_top->jump_buffer);
 }
+
+/*
+ * Fault guard.
+ *
+ * Compiled code is bounded by its own stack-limit check, but the runtime
+ * functions it calls recurse on guest data (formatting or comparing a deeply
+ * nested value), and a nil or ill-typed receiver can still be dereferenced.
+ * While a thread is armed, SIGSEGV and SIGBUS on it leave the innermost
+ * sandbox entry with status 5 (the fault is at the thread's stack guard) or
+ * status 6, instead of ending the host. A thread that is not armed gets the
+ * previous handler, unchanged.
+ *
+ * The handler runs on the thread's alternate signal stack (Rust gives one to
+ * the main thread and to every thread it spawns; one is added here when a
+ * thread has none), so a stack overflow can be handled at all.
+ */
+#if !defined(_WIN32)
+#include <signal.h>
+#include <stdatomic.h>
+
+static _Thread_local int spl_sandbox_armed;
+static _Thread_local uintptr_t spl_sandbox_stack_low;
+static _Thread_local int spl_sandbox_has_altstack;
+static struct sigaction spl_sandbox_previous_segv;
+static struct sigaction spl_sandbox_previous_bus;
+static atomic_int spl_sandbox_handler_state;
+
+#define SPL_SANDBOX_GUARD_BELOW ((uintptr_t)16 << 20)
+#define SPL_SANDBOX_GUARD_ABOVE ((uintptr_t)256 << 10)
+
+static void spl_sandbox_fault(int sig, siginfo_t *info, void *context) {
+    if (spl_sandbox_armed && spl_sandbox_top != 0) {
+        uintptr_t address = (uintptr_t)info->si_addr;
+        uintptr_t low = spl_sandbox_stack_low;
+        int at_stack_guard = low != 0 && address + SPL_SANDBOX_GUARD_BELOW >= low && address < low + SPL_SANDBOX_GUARD_ABOVE;
+        spl_sandbox_armed = 0;
+        spl_sandbox_code = at_stack_guard ? 5 : 6;
+        _longjmp(spl_sandbox_top->jump_buffer, 1);
+    }
+    struct sigaction *previous = sig == SIGSEGV ? &spl_sandbox_previous_segv : &spl_sandbox_previous_bus;
+    if ((previous->sa_flags & SA_SIGINFO) && previous->sa_sigaction != 0) {
+        previous->sa_sigaction(sig, info, context);
+        return;
+    }
+    if (previous->sa_handler != SIG_DFL && previous->sa_handler != SIG_IGN) {
+        previous->sa_handler(sig);
+        return;
+    }
+    /* Default action: put it back and return, so the instruction faults again. */
+    signal(sig, SIG_DFL);
+}
+
+/* Install the handler once per process. Returns 1 when it is in place. */
+int64_t spl_jit_sandbox_install_fault_guard(void) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&spl_sandbox_handler_state, &expected, 1)) {
+        return atomic_load(&spl_sandbox_handler_state) == 2;
+    }
+    struct sigaction action;
+    action.sa_sigaction = spl_sandbox_fault;
+    sigemptyset(&action.sa_mask);
+    /* SA_NODEFER: the handler leaves with _longjmp, which restores no mask. */
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    if (sigaction(SIGSEGV, &action, &spl_sandbox_previous_segv) != 0 ||
+        sigaction(SIGBUS, &action, &spl_sandbox_previous_bus) != 0) {
+        return 0;
+    }
+    atomic_store(&spl_sandbox_handler_state, 2);
+    return 1;
+}
+
+/* Arm (1) or disarm (0) the calling thread; `stack_low` is the lowest address
+ * of its stack, or 0 to keep the last one. Returns the previous state. */
+int64_t spl_jit_sandbox_arm(int64_t armed, uint64_t stack_low) {
+    int previous = spl_sandbox_armed;
+    if (armed && !spl_sandbox_has_altstack) {
+        stack_t current;
+        if (sigaltstack(0, &current) == 0 && (current.ss_flags & SS_DISABLE)) {
+            stack_t fresh;
+            fresh.ss_size = 64 * 1024;
+            fresh.ss_sp = malloc(fresh.ss_size);
+            fresh.ss_flags = 0;
+            if (fresh.ss_sp != 0) {
+                sigaltstack(&fresh, 0);
+            }
+        }
+        spl_sandbox_has_altstack = 1;
+    }
+    if (stack_low != 0) {
+        spl_sandbox_stack_low = (uintptr_t)stack_low;
+    }
+    spl_sandbox_armed = armed != 0;
+    return previous;
+}
+#else
+int64_t spl_jit_sandbox_install_fault_guard(void) { return 0; }
+int64_t spl_jit_sandbox_arm(int64_t armed, uint64_t stack_low) {
+    (void)armed;
+    (void)stack_low;
+    return 0;
+}
+#endif

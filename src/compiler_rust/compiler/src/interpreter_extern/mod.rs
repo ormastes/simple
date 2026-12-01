@@ -1990,6 +1990,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         insert_simple!("rt_jit_sandbox_result_i64", jit_sandbox_native::rt_jit_sandbox_result_i64);
         insert_simple!("rt_jit_sandbox_result_text", jit_sandbox_native::rt_jit_sandbox_result_text);
         insert_simple!("rt_jit_sandbox_set_budget", jit_sandbox_native::rt_jit_sandbox_set_budget);
+        insert_simple!(
+            "rt_jit_sandbox_set_process_memory",
+            jit_sandbox_native::rt_jit_sandbox_set_process_memory
+        );
         insert_simple!("rt_jit_sandbox_steps_used", jit_sandbox_native::rt_jit_sandbox_steps_used);
     }
     insert_simple!("rt_math_acos", math::rt_math_acos_fn);

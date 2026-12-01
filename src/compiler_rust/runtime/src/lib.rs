@@ -55,6 +55,7 @@ mod runtime_export_scan;
 mod runtime_signature_scan;
 
 pub mod hir_core;
+pub mod sandbox_exit;
 pub mod loader;
 pub mod aop;
 pub mod async_runtime;

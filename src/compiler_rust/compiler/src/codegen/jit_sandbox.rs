@@ -56,6 +56,9 @@ pub struct SandboxState {
     pub step_limit: i64,
     /// Monotonic deadline of the running task; `None` when unbounded.
     pub deadline: Option<std::time::Instant>,
+    /// The same deadline on the `now_ticks` clock, read after every runtime
+    /// call; 0 when unbounded.
+    pub deadline_ticks: u64,
     /// Sticky budget trap of the running task (0 while it may run).
     pub stop: i64,
     /// Heap growth the running task may cause, in bytes; 0 when unbounded.
@@ -72,6 +75,7 @@ impl SandboxState {
             reserve: 0,
             step_limit: 0,
             deadline: None,
+            deadline_ticks: 0,
             stop: TRAP_STEPS,
             memory_limit: 0,
             memory_base: 0,
@@ -95,6 +99,15 @@ impl SandboxState {
         self.fuel = first;
         self.reserve = steps - first;
         self.deadline = deadline;
+        self.deadline_ticks = match deadline {
+            Some(deadline) => {
+                let left = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_micros() as u64;
+                (now_ticks() + left.saturating_mul(ticks_per_second()) / 1_000_000).max(1)
+            }
+            None => 0,
+        };
         self.stack_limit = stack_limit;
         self.stop = 0;
     }
@@ -346,6 +359,197 @@ pub fn emit_div_zero_guard(builder: &mut FunctionBuilder, call_conv: CallConv, d
 
     builder.switch_to_block(ok_block);
     builder.seal_block(ok_block);
+}
+
+// ---------------------------------------------------------------------------
+// Thread state while compiled sandbox code runs
+// ---------------------------------------------------------------------------
+
+extern "C" {
+    fn spl_jit_sandbox_install_fault_guard() -> i64;
+    fn spl_jit_sandbox_arm(armed: i64, stack_low: u64) -> i64;
+}
+
+thread_local! {
+    /// Budget cell of the sandboxed call running on this thread; null while
+    /// the thread runs host code (also inside a host function called from
+    /// compiled code).
+    static ACTIVE_STATE: std::cell::Cell<*mut SandboxState> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// What `enter_compiled` or `suspend_compiled` replaced; hand it back to
+/// `leave_compiled`.
+pub struct CompiledScope {
+    state: *mut SandboxState,
+    armed: i64,
+    guard: (usize, usize),
+}
+
+/// Runtime sites that would end the process leave the sandbox instead while
+/// compiled code runs on this thread (runtime/src/sandbox_exit.rs).
+extern "C" fn sandbox_fatal_hook() {
+    if !ACTIVE_STATE.with(|s| s.get()).is_null() {
+        sandbox_raise(TRAP_CODE);
+    }
+}
+
+/// Install the process-wide hooks once: the runtime fatal hook and the
+/// SIGSEGV/SIGBUS fault guard. Returns false when the fault guard is not
+/// available on this platform.
+pub fn install_process_hooks() -> bool {
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        simple_runtime::sandbox_exit::set_sandbox_fatal_hook(sandbox_fatal_hook);
+        // SAFETY: plain sigaction setup, done once.
+        unsafe { spl_jit_sandbox_install_fault_guard() == 1 }
+    })
+}
+
+/// Arm or disarm only the fault guard on this thread (used around the
+/// compiler, which has no budget cell). Returns the previous state for
+/// `restore_fault_guard`.
+pub fn arm_fault_guard(armed: bool, stack_low: u64) -> i64 {
+    // SAFETY: thread-local flag update.
+    unsafe { spl_jit_sandbox_arm(armed as i64, stack_low) }
+}
+
+pub fn restore_fault_guard(previous: i64) {
+    // SAFETY: thread-local flag update.
+    unsafe { spl_jit_sandbox_arm(previous, 0) };
+}
+
+/// Mark this thread as running compiled code of `state`: arm the fault guard
+/// and the heap guard, and make the budget visible to runtime thunks.
+///
+/// # Safety
+/// `state` must stay valid until the matching `leave_compiled`.
+pub unsafe fn enter_compiled(state: *mut SandboxState, stack_low: u64) -> CompiledScope {
+    let (limit, base) = ((*state).memory_limit, (*state).memory_base);
+    CompiledScope {
+        state: ACTIVE_STATE.with(|s| s.replace(state)),
+        armed: spl_jit_sandbox_arm(1, stack_low),
+        guard: crate::mem_trace::sandbox_guard_set(limit, base),
+    }
+}
+
+/// Mark this thread as running host code again (a host function called from
+/// compiled code): nothing may unwind through its frames.
+pub fn suspend_compiled() -> CompiledScope {
+    CompiledScope {
+        state: ACTIVE_STATE.with(|s| s.replace(std::ptr::null_mut())),
+        // SAFETY: thread-local flag update.
+        armed: unsafe { spl_jit_sandbox_arm(0, 0) },
+        guard: crate::mem_trace::sandbox_guard_set(0, 0),
+    }
+}
+
+/// Restore what `enter_compiled` or `suspend_compiled` replaced.
+pub fn leave_compiled(scope: CompiledScope) {
+    ACTIVE_STATE.with(|s| s.set(scope.state));
+    // SAFETY: thread-local flag update.
+    unsafe { spl_jit_sandbox_arm(scope.armed, 0) };
+    crate::mem_trace::sandbox_guard_set(scope.guard.0, scope.guard.1);
+}
+
+// ---------------------------------------------------------------------------
+// Deadline at runtime-call boundaries
+// ---------------------------------------------------------------------------
+
+/// A cheap monotonic counter and its frequency in ticks per second.
+#[inline]
+pub fn now_ticks() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: CNTVCT_EL0 is readable from user space on Linux, macOS and FreeBSD.
+    unsafe {
+        let ticks: u64;
+        std::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) ticks, options(nomem, nostack, preserves_flags));
+        ticks
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+}
+
+pub fn ticks_per_second() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: CNTFRQ_EL0 is readable from user space.
+    unsafe {
+        let frequency: u64;
+        std::arch::asm!("mrs {f}, cntfrq_el0", f = out(reg) frequency, options(nomem, nostack, preserves_flags));
+        frequency.max(1)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        1_000_000_000
+    }
+}
+
+/// Runtime functions wrapped by `runtime_thunk`: slot -> real address.
+const RUNTIME_THUNK_SLOTS: usize = 320;
+static RUNTIME_THUNK_TARGETS: [std::sync::atomic::AtomicUsize; RUNTIME_THUNK_SLOTS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; RUNTIME_THUNK_SLOTS];
+static RUNTIME_THUNK_NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// A sandboxed module calls an allow-listed runtime function through this:
+/// the deadline is read when the call returns, so a task cannot outrun it by
+/// more than one runtime call (a 64 MB `contains` never ticks the fuel cell).
+extern "C" fn runtime_thunk<const SLOT: usize>(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 {
+    let target = RUNTIME_THUNK_TARGETS[SLOT].load(std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: the slot was filled by `runtime_thunk_for` with a runtime
+    // function of at most six integer-class parameters and one integer-class
+    // result; unused argument registers are ignored by the callee.
+    let real: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 = unsafe { std::mem::transmute(target) };
+    let result = real(a0, a1, a2, a3, a4, a5);
+    let state = ACTIVE_STATE.with(|s| s.get());
+    if !state.is_null() {
+        // SAFETY: set by `enter_compiled` for the call running on this thread.
+        let state = unsafe { &mut *state };
+        if state.deadline_ticks != 0 && now_ticks() >= state.deadline_ticks {
+            state.stop = TRAP_DEADLINE;
+            sandbox_raise(TRAP_DEADLINE);
+        }
+    }
+    result
+}
+
+macro_rules! runtime_thunk_table {
+    ($($slot:literal)*) => {
+        [$(runtime_thunk::<$slot> as *const u8),*]
+    };
+}
+
+/// The thunk to link in place of runtime function `name` at `real`, or
+/// `None` when its ABI cannot go through the thunk (float or more than six
+/// parameters, more than one result, or no signature on record).
+pub fn runtime_thunk_for(name: &'static str, real: *const u8) -> Option<*const u8> {
+    use cranelift_codegen::ir::types::{F32, F64};
+    let spec = super::runtime_sffi::RUNTIME_FUNCS
+        .iter()
+        .find(|spec| spec.name == name)?;
+    let is_float = |ty: &cranelift_codegen::ir::Type| *ty == F32 || *ty == F64;
+    if spec.params.len() > 6
+        || spec.returns.len() > 1
+        || spec.params.iter().any(is_float)
+        || spec.returns.iter().any(is_float)
+    {
+        return None;
+    }
+    let table: [*const u8; RUNTIME_THUNK_SLOTS] = runtime_thunk_table!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255 256 257 258 259 260 261 262 263 264 265 266 267 268 269 270 271 272 273 274 275 276 277 278 279 280 281 282 283 284 285 286 287 288 289 290 291 292 293 294 295 296 297 298 299 300 301 302 303 304 305 306 307 308 309 310 311 312 313 314 315 316 317 318 319);
+    let mut names = RUNTIME_THUNK_NAMES.lock().unwrap();
+    let slot = match names.iter().position(|known| *known == name) {
+        Some(slot) => slot,
+        None => {
+            if names.len() >= RUNTIME_THUNK_SLOTS {
+                return None;
+            }
+            names.push(name);
+            names.len() - 1
+        }
+    };
+    RUNTIME_THUNK_TARGETS[slot].store(real as usize, std::sync::atomic::Ordering::Relaxed);
+    Some(table[slot])
 }
 
 #[cfg(test)]

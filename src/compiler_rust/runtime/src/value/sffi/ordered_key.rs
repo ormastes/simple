@@ -160,6 +160,7 @@ pub extern "C" fn spl_ordered_key_cmp(left: i64, right: i64) -> i64 {
 pub extern "C" fn spl_erased_key_hash(value: i64) -> i64 {
     fn refuse(what: &str) -> ! {
         eprintln!("spl_erased_key_hash: key type has no supported native hash ({})", what);
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
     let registered_leaf = match registered_kind(value) {

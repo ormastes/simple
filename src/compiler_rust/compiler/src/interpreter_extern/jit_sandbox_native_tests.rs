@@ -57,7 +57,13 @@ fn create(imports: &str) -> i64 {
 }
 
 fn compile(handle: i64, source: &str) -> String {
-    match rt_jit_sandbox_compile(&[Value::Int(handle), Value::text(source)]).expect("compile") {
+    match rt_jit_sandbox_compile(&[
+        Value::Int(handle),
+        Value::text(source),
+        Value::text(TRUST_TRUSTED_BUNDLE),
+    ])
+    .expect("compile")
+    {
         Value::Str(text) => text.as_str().to_string(),
         other => panic!("compile must return text, got {other:?}"),
     }
@@ -600,4 +606,75 @@ fn loops_run_without_the_pool_safepoint_import() {
     );
     assert_eq!(call1(handle, "count", 1000), (0, 1000));
     cleanup(handle);
+}
+
+#[test]
+fn hostile_or_unknown_trust_is_refused_before_compiling() {
+    let h = create("");
+    for (trust, expected) in [
+        (
+            TRUST_HOSTILE_PAGE,
+            "sandbox: hostile page source is refused: compiled code is not memory-safe for ill-typed source yet (TODO 588, 589)",
+        ),
+        ("", "sandbox: unknown trust level ''"),
+        ("HostilePage", "sandbox: unknown trust level 'HostilePage'"),
+    ] {
+        let result = rt_jit_sandbox_compile(&[Value::Int(h), Value::text(FIB), Value::text(trust)]).expect("compile");
+        assert_eq!(result, Value::text(expected));
+    }
+    assert_eq!(
+        rt_jit_sandbox_has_function(&[Value::Int(h), Value::text("fib")]).unwrap(),
+        Value::Bool(false)
+    );
+    // The trust argument is required.
+    assert!(rt_jit_sandbox_compile(&[Value::Int(h), Value::text(FIB)]).is_err());
+    cleanup(h);
+}
+
+#[test]
+fn oversized_source_is_refused_before_parsing() {
+    let mut source = String::from("fn f(n: i64) -> i64:\n    n\n");
+    while source.len() <= 256 * 1024 {
+        source.push_str("# padding padding padding padding padding padding padding\n");
+    }
+    let h = create("");
+    let error = compile(h, &source);
+    assert!(
+        error.starts_with("sandbox: source is ") && error.ends_with("more than the 262144 byte limit"),
+        "{error}"
+    );
+    cleanup(h);
+}
+
+#[test]
+fn a_long_operator_chain_is_an_error_not_a_host_stack_overflow() {
+    // 60,000 terms: just under the source limit. Either it compiles or the
+    // compiler runs out of host stack and reports it; the test process lives.
+    let mut source = String::from("fn f(n: i64) -> i64:\n    n");
+    for _ in 0..60_000 {
+        source.push_str(" + 1");
+    }
+    source.push('\n');
+    let h = create("");
+    let error = compile(h, &source);
+    if error.is_empty() {
+        set_budget(h, 1000, 0);
+        assert_eq!(call1(h, "f", 1), (0, 60_001));
+    } else {
+        assert_eq!(
+            error,
+            "sandbox: source nests too deeply for the compiler (host stack exhausted)"
+        );
+    }
+    cleanup(h);
+}
+
+#[test]
+fn a_failed_compile_leaves_no_half_built_module() {
+    let h = create("");
+    assert!(compile(h, "fn f(n: i64) -> i64:\n    n +\n").starts_with("parse: "));
+    // A source error before code generation keeps the instance usable.
+    assert_eq!(compile(h, FIB), "");
+    assert_eq!(call1(h, "fib", 10), (0, 55));
+    cleanup(h);
 }

@@ -1,0 +1,113 @@
+#![allow(primitive_api)] # Raw sandbox handles and status codes of the seed JIT externs
+# Child-process fixture of jit_sandbox_host_survival_spec.spl. Each case runs
+# source that used to end the host process; the parent checks that this
+# process is still alive afterwards. Not a spec: it is run with
+# `simple run <this file>` and SANDBOX_CHILD_CASE=<case>.
+
+extern fn rt_jit_sandbox_create(imports: text) -> i64
+extern fn rt_jit_sandbox_set_budget(handle: i64, steps: i64, task_micros: i64, memory_bytes: i64) -> i64
+extern fn rt_jit_sandbox_compile(handle: i64, source: text, trust: text) -> text
+extern fn rt_jit_sandbox_arg_i64(handle: i64, value: i64) -> i64
+extern fn rt_jit_sandbox_invoke(handle: i64, name: text) -> i64
+extern fn rt_jit_sandbox_result_i64(handle: i64) -> i64
+extern fn rt_jit_sandbox_error(handle: i64) -> text
+extern fn rt_jit_sandbox_cleanup(handle: i64) -> i64
+extern fn rt_env_get(key: text) -> text
+extern fn rt_process_rss_kib() -> i64
+extern fn rt_time_now_nanos() -> i64
+
+val MIB: i64 = 1048576
+
+fn compile_trusted(source: text) -> i64:
+    val h = rt_jit_sandbox_create("")
+    val err = rt_jit_sandbox_compile(h, source, "trusted_bundle")
+    if err != "":
+        print "COMPILE-ERROR {err}"
+        return 0
+    h
+
+fn run_one(label: text, source: text, arg: i64, steps: i64, micros: i64, memory: i64):
+    val h = compile_trusted(source)
+    if h == 0:
+        print "CASE {label} not-compiled"
+        return
+    rt_jit_sandbox_set_budget(h, steps, micros, memory)
+    rt_jit_sandbox_arg_i64(h, arg)
+    val t0 = rt_time_now_nanos()
+    val status = rt_jit_sandbox_invoke(h, "f")
+    val millis = (rt_time_now_nanos() - t0) / 1000000
+    var quick = 0
+    if millis < 1000:
+        quick = 1
+    print "CASE {label} status={status} quick={quick} error=[{rt_jit_sandbox_error(h)}]"
+
+fn chain_source(terms: i64) -> text:
+    var body = "1"
+    var piece = " + 1"
+    var left = terms
+    # Doubling keeps the host-side build short.
+    while left > 0:
+        if left % 2 == 1:
+            body = body + piece
+        piece = piece + piece
+        left = left / 2
+    "fn f(n: i64) -> i64:\n    " + body + "\n"
+
+val which = rt_env_get("SANDBOX_CHILD_CASE")
+
+if which == "repeat":
+    run_one("repeat", "fn f(n: i64) -> i64:\n    val s = \"ab\".repeat(n)\n    s.len()\n", 4611686018427387904, 1000000, 0, 256 * MIB)
+
+if which == "nest_format":
+    val lb = 123.to_char()
+    val rb = 125.to_char()
+    run_one("nest_format", "fn f(n: i64) -> i64:\n    var x: any = [1]\n    var i = 0\n    while i < n:\n        x = [x]\n        i = i + 1\n    val s = \"" + lb + "x" + rb + "\"\n    s.len()\n", 400000, 20000000, 0, 256 * MIB)
+
+if which == "chain_over_limit":
+    val h = rt_jit_sandbox_create("")
+    val err = rt_jit_sandbox_compile(h, chain_source(131072), "trusted_bundle")
+    var refused = 0
+    if err.starts_with("sandbox: source is "):
+        refused = 1
+    print "CASE chain_over_limit refused={refused}"
+
+if which == "chain_under_limit":
+    val h = rt_jit_sandbox_create("")
+    val err = rt_jit_sandbox_compile(h, chain_source(60000), "trusted_bundle")
+    var answered = 0
+    if err == "" or err.starts_with("sandbox: "):
+        answered = 1
+    print "CASE chain_under_limit answered={answered}"
+
+if which == "deadline":
+    run_one("deadline", "fn f(n: i64) -> i64:\n    var s = \"abcdefgh\"\n    var i = 0\n    while i < 23:\n        s = s + s\n        i = i + 1\n    var c = 0\n    var k = 0\n    while k < n:\n        if s.contains(\"zq\"):\n            c = c + 1\n        k = k + 1\n    c\n", 400, 20000000, 50000, 256 * MIB)
+
+if which == "heap":
+    val h = compile_trusted("fn f(n: i64) -> i64:\n    var s = \"abcdefgh\"\n    var i = 0\n    while i < 24:\n        s = s + s\n        i = i + 1\n    s.len()\n")
+    var k = 0
+    var refused = 0
+    while k < 30:
+        rt_jit_sandbox_arg_i64(h, 0)
+        if rt_jit_sandbox_invoke(h, "f") == 3:
+            refused = refused + 1
+        k = k + 1
+    var bounded = 0
+    if rt_process_rss_kib() < 1536 * 1024:
+        bounded = 1
+    var some_refused = 0
+    if refused > 0:
+        some_refused = 1
+    print "CASE heap some_refused={some_refused} bounded={bounded}"
+
+if which == "forged":
+    run_one("forged", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val p: P = n\n    p.x\n", 1099511627776, 1000000, 0, 256 * MIB)
+
+if which == "hostile":
+    val h = rt_jit_sandbox_create("")
+    val err = rt_jit_sandbox_compile(h, "fn f(n: i64) -> i64:\n    n\n", "hostile_page")
+    var refused = 0
+    if err.starts_with("sandbox: hostile page source is refused"):
+        refused = 1
+    print "CASE hostile refused={refused}"
+
+print "HOST-ALIVE"
