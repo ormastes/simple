@@ -820,6 +820,7 @@ fn array_free_quarantine_check(addr: usize) {
     };
     if set.lock().is_ok_and(|set| set.contains(&addr)) {
         eprintln!("[array-free-quarantine] HIT: use of freed array at {addr:#x} (SIMPLE_ARRAY_FREE_QUARANTINE=1)");
+        crate::sandbox_exit::before_fatal();
         std::process::abort();
     }
 }
