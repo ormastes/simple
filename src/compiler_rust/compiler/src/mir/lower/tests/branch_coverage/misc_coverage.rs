@@ -126,7 +126,7 @@ fn coverage_for_each_index_get() {
     // A statically-typed array iterable reads elements with a typed accessor
     // directly (the call rt_index_get's Array arm makes), not the generic
     // IndexGet dispatcher, which re-validated the handle per element. `[i64]`
-    // uses the layout-aware signed lane; other element types use rt_array_get.
+    // uses the layout-aware signed lane and `[f64]` the packed-f64 lane.
     let mir = compile_to_mir(
         "fn test() -> i64:\n    val arr = [1, 2, 3]\n    var sum: i64 = 0\n    for x in arr:\n        sum = sum + x\n    return sum\n",
     )
@@ -140,7 +140,7 @@ fn coverage_for_each_index_get() {
     )
     .unwrap();
     assert!(has_inst(&mir, |i| {
-        matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_get"))
+        matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_typed_f64_at"))
     }));
     assert!(!has_inst(&mir, |i| matches!(i, MirInst::IndexGet { .. })));
 }

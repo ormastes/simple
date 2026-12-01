@@ -81,6 +81,64 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// An array literal that becomes a packed `[f64]`: the slot it is bound to
+    /// is exactly `[f64]` and every element is statically `f64`. A large literal
+    /// of one repeated scalar keeps its single `rt_array_repeat` (boxed).
+    pub(super) fn is_f64_lane_literal(&self, elements: &[HirExpr], array_ty: TypeId) -> bool {
+        self.is_f64_lane_array(array_ty)
+            && elements.iter().all(|elem| elem.ty == TypeId::F64)
+            && !(elements.len() > ARRAY_LITERAL_REPEAT_MIN
+                && Self::repeat_scalar_element(&elements[0])
+                && elements.iter().all(|elem| elem == &elements[0]))
+    }
+
+    /// Lower `expr` as the value of a slot declared `slot_ty` (a binding or an
+    /// assignment target). An array literal becomes a packed `[f64]` only here,
+    /// where the DECLARED type says so: a literal typed `[f64]` by its elements
+    /// may still be bound to an `[any]` slot, which must stay boxed.
+    pub(super) fn lower_expr_for_slot(&mut self, slot_ty: TypeId, expr: &HirExpr) -> MirLowerResult<VReg> {
+        match &expr.kind {
+            HirExprKind::Array(elements) if self.is_f64_lane_literal(elements, slot_ty) => {
+                self.lower_f64_lane_literal(elements)
+            }
+            _ => self.lower_expr(expr),
+        }
+    }
+
+    /// Packed `[f64]` literal: raw doubles pushed straight into the buffer, no
+    /// heap box per element. The typed push returns a bool, never the header
+    /// (the lane is off for the FAM push ABI).
+    fn lower_f64_lane_literal(&mut self, elements: &[HirExpr]) -> MirLowerResult<VReg> {
+        let capacity = if elements.is_empty() { 16 } else { elements.len() as i64 };
+        let array_reg = self.with_func(|func, current_block| {
+            let capacity_reg = func.new_vreg();
+            let dest = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::ConstInt {
+                dest: capacity_reg,
+                value: capacity,
+            });
+            block.instructions.push(MirInst::Call {
+                dest: Some(dest),
+                target: CallTarget::from_name("rt_array_new_with_cap_f64"),
+                args: vec![capacity_reg],
+            });
+            dest
+        })?;
+        for elem in elements {
+            let value_reg = self.lower_expr(elem)?;
+            self.with_func(|func, current_block| {
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_typed_f64_push"),
+                    args: vec![array_reg, value_reg],
+                });
+            })?;
+        }
+        Ok(array_reg)
+    }
+
     pub(super) fn lower_array_expr(&mut self, elements: &[HirExpr], outer_ty: TypeId) -> MirLowerResult<VReg> {
         // Detect u8 byte-array: elements typed U8, OR outer declared type is [u8] (elements may
         // be untyped I64 integer literals even when the declaration says [u8]).

@@ -2121,6 +2121,25 @@ impl<'a> MirLowerer<'a> {
                 receiver_reg
             });
         }
+        if is_array_append_method
+            && args.len() == 1
+            && (args[0].ty == TypeId::F64 || Self::int_literal_value(&args[0]).is_some())
+            && self.is_f64_lane_array(receiver.ty)
+        {
+            // Packed `[f64]` push of a raw double (`xs.push(3)` pushes the float
+            // constant). The lane is off for the FAM push ABI, so the push
+            // returns bool and the array is the value.
+            let value_reg = self.float_slot_from_int_literal(TypeId::F64, &args[0], arg_regs[0])?;
+            return self.with_func(|func, current_block| {
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: crate::mir::effects::CallTarget::from_name("rt_typed_f64_push"),
+                    args: vec![receiver_reg, value_reg],
+                });
+                receiver_reg
+            });
+        }
 
         // Box integer arguments for array .push() — matches IndexGet unbox at line 1236.
         // Without this, wrap_value (no-op) passes raw integers to rt_array_push,

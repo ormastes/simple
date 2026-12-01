@@ -400,7 +400,7 @@ impl<'a> MirLowerer<'a> {
                             _ => self.lower_expr(val)?,
                         }
                     } else {
-                        self.lower_expr(val)?
+                        self.lower_expr_for_slot(effective_declared_ty, val)?
                     };
                     // `val y: f64 = 3` — the literal is a float constant.
                     let vreg = self.float_slot_from_int_literal(effective_declared_ty, val, raw_vreg)?;
@@ -597,7 +597,7 @@ impl<'a> MirLowerer<'a> {
                     self.record_len_local_source(*local_index, None);
                     self.record_array_capacity_local_source(*local_index, None);
                 }
-                let raw_val_reg = self.lower_expr(value)?;
+                let raw_val_reg = self.lower_expr_for_slot(target.ty, value)?;
                 // `z = 4` into an f32/f64 local or field is a float constant.
                 let val_reg = self.float_slot_from_int_literal(target.ty, value, raw_val_reg)?;
                 let ty = if val_reg != raw_val_reg { target.ty } else { value.ty };
@@ -969,7 +969,34 @@ impl<'a> MirLowerer<'a> {
                             && self.type_registry.and_then(|tr| tr.get(receiver.ty)).is_some_and(
                                 |ty| matches!(ty, HirType::Array { element, .. } if *element == TypeId::STRING),
                             );
-                        if is_u8_array_set {
+                        // `ty`, not `value.ty`: an integer literal was already
+                        // rewritten to a float constant for an f64 slot above.
+                        let is_f64_array_set = ty == TypeId::F64
+                            && matches!(
+                                index.ty,
+                                TypeId::I8
+                                    | TypeId::I16
+                                    | TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U8
+                                    | TypeId::U16
+                                    | TypeId::U32
+                                    | TypeId::U64
+                            )
+                            && self.is_f64_lane_array(receiver.ty);
+                        if is_f64_array_set {
+                            // Packed `[f64]` store: raw index, raw double, no
+                            // box. The runtime checks the layout, so a boxed
+                            // array behind a `[f64]` type still stores correctly.
+                            self.with_func(|func, current_block| {
+                                let block = func.block_mut(current_block).unwrap();
+                                block.instructions.push(MirInst::Call {
+                                    dest: None,
+                                    target: crate::mir::CallTarget::from_name("rt_typed_f64_set"),
+                                    args: vec![receiver_reg, index_reg, val_reg],
+                                });
+                            })?;
+                        } else if is_u8_array_set {
                             self.with_func(|func, current_block| {
                                 let block = func.block_mut(current_block).unwrap();
                                 block.instructions.push(MirInst::Call {
@@ -1532,6 +1559,10 @@ impl<'a> MirLowerer<'a> {
                                 )
                             {
                                 Some("rt_typed_words_i64_push")
+                            } else if (args[0].ty == TypeId::F64 || Self::int_literal_value(&args[0]).is_some())
+                                && self.is_f64_lane_array(receiver.ty)
+                            {
+                                Some("rt_typed_f64_push")
                             } else {
                                 None
                             };
@@ -1544,18 +1575,21 @@ impl<'a> MirLowerer<'a> {
                             // `out.push(block_out[k])` stored 104 as 0x40).
                             let value_reg = if target == "rt_typed_bytes_u8_push" && args[0].ty == TypeId::ANY {
                                 self.unbox_scalar_for_raw_slot(TypeId::U8, TypeId::ANY, value_reg)?
+                            } else if target == "rt_typed_f64_push" {
+                                // `xs.push(3)` into `[f64]` pushes the float constant.
+                                self.float_slot_from_int_literal(TypeId::F64, &args[0], value_reg)?
                             } else {
                                 value_reg
                             };
-                            // The signed push has no known-slot variants: it always
+                            // The signed and f64 pushes have no known-slot variants: each always
                             // takes (array, value), so skip the append-index proof.
-                            let is_i64_push = target == "rt_typed_words_i64_push";
-                            let append_ptrs = if is_i64_push {
+                            let no_known_slot_push = matches!(target, "rt_typed_words_i64_push" | "rt_typed_f64_push");
+                            let append_ptrs = if no_known_slot_push {
                                 None
                             } else {
                                 self.active_array_append_ptrs(receiver)
                             };
-                            let append_index = if is_i64_push {
+                            let append_index = if no_known_slot_push {
                                 None
                             } else {
                                 append_ptrs
@@ -2471,7 +2505,10 @@ impl<'a> MirLowerer<'a> {
                 // generic read (their arrays have a different layout).
                 let typed_i64_read =
                     iterable_is_array && element_ty == crate::hir::TypeId::I64 && self.signed_word_lane;
-                let typed_word_read = typed_u64_read || typed_i64_read;
+                // A `[f64]` element is read raw through the packed-f64 accessor
+                // (it boxes nothing and falls back for a boxed array).
+                let typed_f64_read = iterable_is_array && self.is_f64_lane_array(iterable.ty);
+                let typed_word_read = typed_u64_read || typed_i64_read || typed_f64_read;
                 // Match lower_index_expr for `[u8]`: the typed accessor reads
                 // both packed bytes and tagged slots as a raw byte. The core-C
                 // rt_array_get returns packed bytes raw, so UnboxInt after it
@@ -2533,7 +2570,9 @@ impl<'a> MirLowerer<'a> {
                         let _ = boxed_idx;
                         block.instructions.push(MirInst::Call {
                             dest: Some(raw_element),
-                            target: crate::mir::CallTarget::from_name(if typed_i64_read {
+                            target: crate::mir::CallTarget::from_name(if typed_f64_read {
+                                "rt_typed_f64_at"
+                            } else if typed_i64_read {
                                 "rt_typed_words_i64_at"
                             } else if typed_u64_read {
                                 "rt_typed_words_u64_at"
@@ -2578,7 +2617,7 @@ impl<'a> MirLowerer<'a> {
                                 overflow: UnitOverflowBehavior::Wrap,
                             });
                         }
-                    } else if needs_float_unbox {
+                    } else if needs_float_unbox && !typed_f64_read {
                         block.instructions.push(MirInst::UnboxFloat {
                             dest: element,
                             value: raw_element,
