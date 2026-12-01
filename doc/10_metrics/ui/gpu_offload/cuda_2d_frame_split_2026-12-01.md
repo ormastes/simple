@@ -19,7 +19,7 @@ lane and `cuda_vulkan` is the perf lane.
   (`gpu_perf_engine()` = `jit`).
 - GB10 (aarch64), tree `origin/release/1.0.0` at `bb47476e4a4`,
   `systemd-run --user --scope -p MemoryMax=12G`, all runs serialized under the
-  shared GPU perf lock. Host load was 11-15 from other lanes.
+  shared GPU perf lock. Host load was 11-15 from other lanes when sampled (around the late runs).
 - Scene: the scaled `gpu_offload_2d_perf_spec.spl` scene of
   `jit_size_sweep_2026-12-01.md` (13 device ops per frame, two 32x32 images).
 - One retained engine, one warm frame, 5 frames of `draw_scene` +
@@ -30,8 +30,10 @@ lane and `cuda_vulkan` is the perf lane.
   temporary sub-timers inside `read_pixels_with_source` and
   `_launch_image_kernel` (sync, D2H, `_read_u32_pixels_from_host`, mirror
   store, `engine2d_readback_with_identity`). The sub-timers and the probe are
-  not committed. Two runs per size, timed pass first in one and second in the
-  other.
+  not committed. Timed pass first in one run and second in another at each
+  size. 1080p and 4K columns show both runs. The 512x512 column is the one
+  quiet run; the other three 512x512 runs, under load, gave 9.8, 49 and 70 ms
+  frames with the same CUDA-side numbers.
 
 ## Split (ms per frame)
 
@@ -60,10 +62,12 @@ pixels are already in host memory.
   `engine2d_pixel_checksum` in Simple over every pixel: 12-16 ns per pixel
   under the JIT. The Vulkan lane does not pay it: its native readback
   (`vulkan_sffi_readback_u32_into`) returns the checksum.
-- **The published ratios compare unequal work.** The sweep and the perf spec
-  time the software lane with `read_pixels()`, which computes no checksum, and
-  the GPU lanes with `read_pixels_with_source()`, which does. Most of the
-  "2.6-17x slower" is that checksum.
+- **The ratios compare unequal work.** `gpu_offload_2d_perf_spec.spl` and this
+  probe time the software lane with `read_pixels()`, which computes no
+  checksum, and the GPU lanes with `read_pixels_with_source()`, which does.
+  The sweep's 12 ms software frame at 1080p is consistent with the same shape
+  (the checksum alone is 32 ms there). Most of the "2.6-17x slower" is that
+  checksum.
 - **4K is not steady state.** In the run with the timed pass second, the same
   engine went from 138 ms to 866 ms per frame (checksum 497 ms, mirror store
   219 ms, array build 149 ms). In the other order, frames after the timed pass
@@ -77,15 +81,18 @@ pixels are already in host memory.
 
 ## Candidates and decision
 
-Bar, set before the A/B: one change local to the CUDA lane that cuts the
-1080p frame by at least 20% at 0 px.
+Bar: one change local to the CUDA lane that cuts the
+1080p frame by at least 20% at 0 px. Only the row-width candidate was run as an A/B (same
+pixels, both orders); the sync and mirror-store savings are read off the
+sub-timers.
 
 | candidate | 1080p saving | verdict |
 |---|---|---|
 | one sync per frame instead of one per image | < 0.02 ms (0.04%) | no |
 | pass the real row width to the checksum (`row_len = w`, not 0) | 2.6-2.9 ms of 33 (5% of frame); checksums equal | no |
 | drop the mirror store on readback, download lazily | 5-6 ms (11%) | no: below the bar, and a CPU-path op after a readback would pay a new download (GUI cuda glass) |
-| native checksum over the host buffer | about 32 ms (65%) | not cheap: needs a new seed extern (`rt_write_u32s_to_raw_checksum` uses a different formula and is not registered) |
+| native checksum over the host buffer | about 32 ms (65%) | not cheap: needs a new seed extern (`rt_write_u32s_to_raw_checksum` uses a different formula) |
+| checksum-free `CudaBackend.read_pixels()` (today it is `read_pixels_with_source().pixels`: computes the checksum and drops it) | 0 for this frame, which needs `source`; up to 65% for `Engine2D.read_pixels()` callers | not measured: follow-up, see below |
 
 **No product change.** Even with a native checksum the 1080p frame would be
 about 18 ms against software's 10 ms, because the native array build alone is
@@ -93,6 +100,13 @@ about 18 ms against software's 10 ms, because the native array build alone is
 Simple array at all, which is the on-device present path
 (`doc/03_plan/ui/gpu_offload/ondevice_present_path_2026-12-01.md`); `cuda_vulkan`
 reads back through the Vulkan native path.
+
+**Follow-up, not done here:** `Engine2D.read_pixels()` is documented as the
+checksum-free readback, but on the `cuda` lane it still pays the checksum.
+Callers exist outside tests (`web_render_engine2d_surface.spl`,
+`bridge_drawing_compositor.spl`, `render_scene/engine2d_executor.spl`). Which
+of them run per frame on a cuda GUI, web or IDE lane was not traced, so the
+gain is unmeasured.
 
 `cuda` is kept as a correctness lane: 0 px and `device_readback` stay asserted,
 and the existing `*_cuda_*permille` rows in
