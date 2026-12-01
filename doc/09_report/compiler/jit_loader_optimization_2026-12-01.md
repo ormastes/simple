@@ -56,8 +56,11 @@ not immediately precede the affected block. No Hello executable/run was obtained
 
 The host has an installed LLVM-MinGW toolchain with `include/stdlib.h`; no MSVC
 SDK was found in the standard locations. A separate explicit-CC GNU-target probe
-was started with its own preserved cache. Its terminal outcome must be appended
-before treating it as evidence; a started build is not PASS.
+used its own preserved cache. After more than 12 minutes it still had no native
+executable: parse/MIR completed, the log reported incomplete workaround coverage,
+and codegen delegated to the source worker without further phase completion.
+The supervisor stopped the owned process tree and preserved the cache and logs.
+Outcome: TIMED_OUT, no native Hello output run and no qualification credit.
 
 Raw attempts and caches are retained under the isolated lane's
 `build/jit-loader-evidence/`; they are not release artifacts. The first interrupted

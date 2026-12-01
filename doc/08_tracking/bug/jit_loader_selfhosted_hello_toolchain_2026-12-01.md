@@ -22,13 +22,16 @@ The same log rejects the retained-manual wrapper's line-2 workaround annotation
 because it does not immediately precede the affected block; diagnose this
 independently rather than deleting or bypassing the guard.
 
-An explicit installed LLVM-MinGW CC / GNU-target diagnostic was started with a
-separate cache. Despite the one-file source root, its inventory log reports
+An explicit installed LLVM-MinGW CC / GNU-target diagnostic used a separate
+cache and was stopped by its supervisor after more than 12 minutes without an
+executable or output run. Parse/MIR completed, then the log reported incomplete
+workaround coverage and delegated codegen without a terminal result. Despite
+the one-file source root, its inventory log reports
 decode progress against 15,441 records, twice at each displayed milestone.
 Investigate whether retained source identity is unnecessarily rescanning unrelated
 records. No before/after regression ratio or current-source cause is established.
 
-Required next evidence: terminal GNU probe status; a successful identified
+Required next evidence: diagnose the GNU codegen stall; a successful identified
 native Hello compile and output run; then the canonical runner's green/red/zero
 calibration and real candidate specs. Preserve caches and failed logs; do not
 substitute the Rust seed or weaken admission. See the
