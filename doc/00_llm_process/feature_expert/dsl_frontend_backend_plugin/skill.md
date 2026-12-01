@@ -10,7 +10,7 @@ pair admission.
 ## Invariants
 
 - Extend `SessionBlockCatalog`, `BlockDefinition`, the backend loader and common
-  admission (D08). No second registry, manifest language, or per-DSL AST node.
+  admission (D08). No competing registry, unrelated plugin manager, or per-DSL core AST variant.
 - A Simple-compatible DSL never gets its own parser; foreign syntax always sits in
   an imported `alias{...}` region or an external file bound to the same profile.
 - `BackendPortV1` and `simple_backend_plugin_v1` keep their meaning and layout.

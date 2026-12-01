@@ -22,12 +22,14 @@ feature
       inline `sql{...}` block and as an external `.sql` file (SRC-01, CAP-01/02).
 - [ ] AC-3 (#3, #4): a Simple-compatible DSL (UI) reuses the Simple parser and is
       checked by bounded SDN rules bound to resolved identity (SRC-03, RULE-01/02).
-- [ ] AC-4 (#5): compiler and LSP consume the same catalog, parse services and
-      diagnostics; complete-source analysis agrees (LSP-01, LSP-02, LSP-08).
+- [ ] AC-4 (#5): compiler and LSP consume the same catalog, parse services, source
+      maps, semantic identities and diagnostics; complete-source analysis agrees
+      (LSP-01, LSP-02, LSP-08).
 - [ ] AC-5 (#6, #7): pair admission uses actual descriptors, rejects wrong
       identity/target/IR before emission, and V1 fixtures still pass (PAIR-01, ABI-01).
-- [ ] AC-6 (#9): closure, load-trace and performance evidence measured against
-      the M0 baseline; rows this host cannot produce stay open with a resume plan.
+- [ ] AC-6 (#9): binary closure, runtime loading, semantic parity, editor behavior
+      and performance have measured evidence (plan 18.2, 18.3) against the M0
+      baseline; per spipe, rows this host cannot produce stay open with a resume plan.
 
 ## Phase Checklist
 - [x] 1-dev — 2026-12-01 (plan doc saved verbatim)
