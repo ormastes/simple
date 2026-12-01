@@ -269,7 +269,7 @@ function defname(line,   s) {
 }
 # scan_fns: every fn/method of module m -> fs/fe (line range), fnm, fgate (gated
 # as exported), fmeth, ftail (body is one tail expression); modcount[name].
-function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, indoc, first, he, hl2, w, w2, n2, exl) {
+function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, bi, l, indoc, first, he, hl2, w, w2, n2, exl) {
     delete fs; delete fe; delete fnm; delete fgate; delete fmeth; delete ftail; delete find; delete fext
     delete fdone; delete srcl; delete ctx; delete modcount; delete expn
     nf = 0; ln = 0; path = root "/" m
@@ -278,6 +278,7 @@ function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, ind
         sl = strip(line)
         if (sl == "") continue
         ind = indent(line)
+        if (sl ~ /^[])}]/) continue    # a closing bracket at the margin continues a multi-line signature; it never ends a definition
         for (j = 1; j <= nf; j++) if (!fdone[j] && find[j] >= ind) { fdone[j] = 1; fe[j] = ln - 1 }
         for (d = ind; d < 40; d++) delete ctx[d]
         nm2 = defname(line)
@@ -310,13 +311,14 @@ function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, ind
             if (strip(srcl[fs[j]]) ~ /\)[ \t]*(->[^:]*)?:[ \t]*[^ \t]/) ftail[j] = 1
             continue
         }
-        nb = 0; indoc = 0; first = ""
+        nb = 0; indoc = 0; first = ""; bi = -1
         for (l = he + 1; l <= fe[j]; l++) {
             sl = strip(srcl[l])
             if (sl == "") continue
             if (indoc) { if (index(srcl[l], "\"\"\"") > 0) indoc = 0; continue }
             if (index(sl, "\"\"\"") == 1) { w = srcl[l]; if (gsub("\"\"\"", "", w) == 1) indoc = 1; continue }
-            nb++; if (nb == 1) { first = sl; sub(/[ \t(:].*$/, "", first) }
+            if (nb >= 1 && indent(srcl[l]) > bi) continue    # continuation line of the first statement
+            nb++; if (nb == 1) { bi = indent(srcl[l]); first = sl; sub(/[ \t(:].*$/, "", first) }
         }
         if (nb == 1 && first !~ /^(return|val|var|if|elif|else|for|while|match|case|break|continue|pass|print|assert|use|throw|raise|defer|loop|unsafe|with|fn|me|static|pub|export)$/) ftail[j] = 1
     }
@@ -634,7 +636,7 @@ mkreport() {
         print "# Coverage Report"; print "version: 1.0"; print ""
         print "functions |name, call_count|"; print "    a, 3"; print "    b, " b
         for (i = 1; i <= tr; i++) print "    tail, " tc
-        print "    tail_m, 5"; print "    zfn, 4"; print ""
+        print "    tail_m, 5"; print "    tail2, 5"; print "    zfn, 4"; print ""
         print "lines |file, line, hit_count|"; print "    " f ", 2, 3"; if (b + 0 > 0) print "    " f ", 4, " b; print ""
         print "decisions |id, file, line, column, true_count, false_count|"
         for (i = 1; i <= 100; i++) { cov = (i >= first && i <= c); printf "    %d, %s, %d, 1, %d, %d\n", i, f, i, (cov ? 1 : 0), (cov ? (one == 1 ? 0 : 1) : 0) }
@@ -793,6 +795,19 @@ sspec |set, min_score, deny_severity|
     expect "an extern declaration is not gated" 1 FAIL "$st/ex.sdn" "" "ext(fn-not-entered" || return 1
     mkall "$W" 100 3 "$WC" 100
     expect "CRLF sources parse like LF sources" 0 PASS "$st/crlf.sdn" || return 1
+
+    # A closing bracket at the margin continues a multi-line signature; a tail
+    # expression may continue on deeper lines. Both used to hide a real body.
+    cp "$ROOT/src/m.spl" "$st/m.keep"
+    printf 'pub fn b(\n) -> i64:\n    val v = 2\n    return v\n' >"$ROOT/src/m.spl"
+    mkall "$W" 100 3
+    expect "a multi-line signature does not end the fn at its closing bracket" 0 PASS "$st/ok.sdn" || return 1
+    cp "$st/m.keep" "$ROOT/src/m.spl"
+    printf 'pub fn tail2() -> i64:\n    wrap(7,\n        0)\n' >"$ROOT/src/tl.spl"
+    WT=$(printf '%s' "$W" | sed 's/m\.spl$/tl.spl/')
+    cfg "$st/tl.sdn" "src/m.spl, true" "src/tl.spl, true"
+    mkall "$W" 100 3 "$WT" 100
+    expect "a tail expression continued on deeper lines is still one tail expression" 0 PASS "$st/tl.sdn" || return 1
 
     # Zero-decision modules.
     printf 'pub fn zfn() -> i64:\n    5\n' >"$ROOT/src/z0.spl"

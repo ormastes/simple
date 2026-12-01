@@ -35,6 +35,10 @@ pub class AgentScriptReceipt:
     passed: i64
     failed: i64
     mutations: i64
+    # Successful mutations that insert, replace or move nodes (set_html,
+    # append_html, drag). Hosts publish structurally from this effect count,
+    # never from the script text.
+    structural_mutations: i64
     logs: [text]
     errors: [text]
     ok: bool
@@ -46,6 +50,7 @@ impl AgentScriptReceipt:
             passed: 0,
             failed: 0,
             mutations: 0,
+            structural_mutations: 0,
             logs: [],
             errors: [],
             ok: true
@@ -582,9 +587,14 @@ impl AgentScriptExecutor:
                 val sel = toks[1]
                 val val_arg = toks[2]
                 val res = dom_tree_apply_selector_op(self.dom, sel, verb, "", val_arg, self.next_node_id)
+                # Node set changed: the verbs that replace children, or any op
+                # that minted node ids (textarea `fill` replaces its text node).
+                val minted = res.2 != self.next_node_id
                 self.dom = res.0
                 self.next_node_id = res.2
                 self._record_mutation(res.1, "line {line_idx}: {verb} selector not found: {sel}")
+                if res.1 and (minted or verb == "set_html" or verb == "append_html" or verb == "set_text"):
+                    self.receipt.structural_mutations = self.receipt.structural_mutations + 1
                 continue
 
             if verb == "set_attr" or verb == "set_style":
@@ -598,6 +608,9 @@ impl AgentScriptExecutor:
                 self.dom = res.0
                 self.next_node_id = res.2
                 self._record_mutation(res.1, "line {line_idx}: {verb} selector not found: {sel}")
+                # Identity attributes, as in _browser_session_dom_action_replaces_document.
+                if res.1 and verb == "set_attr" and (k == "id" or k == "name" or k == "form" or k == "for" or k == "type"):
+                    self.receipt.structural_mutations = self.receipt.structural_mutations + 1
                 continue
 
             if verb == "drag":
@@ -609,6 +622,8 @@ impl AgentScriptExecutor:
                 val moved = dom_tree_move_selector(self.dom, src_sel, dst_sel)
                 self.dom = moved.0
                 self._record_mutation(moved.1, "line {line_idx}: drag failed ({src_sel} -> {dst_sel})")
+                if moved.1:
+                    self.receipt.structural_mutations = self.receipt.structural_mutations + 1
                 continue
 
             if verb == "expect_text":

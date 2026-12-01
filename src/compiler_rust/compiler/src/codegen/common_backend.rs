@@ -926,6 +926,10 @@ pub struct CodegenBackend<M: Module> {
     /// Vtable data object IDs by TypeId (HIR TypeId -> DataId).
     /// Used by MirInst::StructInit dispatch which has type_id, not struct_name.
     pub vtable_type_ids: BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
+    /// Trait-qualified vtable redirects: trait name -> [(header table, this
+    /// trait's table)] for every struct whose header (FIRST impl) table is not
+    /// its table for that trait. Read by compile_method_call_virtual.
+    pub vtable_trait_redirects: std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
     /// Worker threads for Cranelift codegen in `compile_all_functions` (0/1 =
     /// serial). MIR->CLIF translation stays on the calling thread (it needs
     /// `&mut module`); each translated `Context` is compiled on a worker and
@@ -1021,6 +1025,7 @@ struct XlateInputs<'a> {
     data_exports: &'a Arc<HashSet<String>>,
     vtable_data_ids: &'a BTreeMap<String, cranelift_module::DataId>,
     vtable_type_ids: &'a BTreeMap<crate::hir::TypeId, cranelift_module::DataId>,
+    vtable_trait_redirects: &'a std::collections::BTreeMap<String, Vec<(cranelift_module::DataId, cranelift_module::DataId)>>,
     fn_arities: &'a Arc<HashMap<String, usize>>,
     function_return_types: &'a HashMap<String, TypeId>,
     enum_defs: &'a Arc<HashMap<String, Vec<(String, Option<Vec<simple_parser::Type>>)>>>,
@@ -1097,6 +1102,7 @@ fn translate_body<M: Module>(
             inputs.data_exports,
             inputs.vtable_data_ids,
             inputs.vtable_type_ids,
+            inputs.vtable_trait_redirects,
             inputs.fn_arities,
             inputs.function_return_types,
             inputs.enum_defs,
@@ -1822,6 +1828,7 @@ impl<M: Module> CodegenBackend<M> {
             tag_runtime_pool_join_result: false,
             vtable_data_ids: BTreeMap::new(),
             vtable_type_ids: BTreeMap::new(),
+            vtable_trait_redirects: BTreeMap::new(),
             codegen_workers: 0,
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
@@ -2544,6 +2551,7 @@ impl<M: Module> CodegenBackend<M> {
             data_exports,
             vtable_data_ids,
             vtable_type_ids,
+            vtable_trait_redirects,
             fn_arities,
             function_return_types,
             enum_defs,
@@ -2562,6 +2570,7 @@ impl<M: Module> CodegenBackend<M> {
             data_exports,
             vtable_data_ids,
             vtable_type_ids,
+            vtable_trait_redirects,
             fn_arities,
             function_return_types,
             enum_defs,
@@ -2826,6 +2835,7 @@ impl<M: Module> CodegenBackend<M> {
             data_exports: &self.data_exports,
             vtable_data_ids: &self.vtable_data_ids,
             vtable_type_ids: &self.vtable_type_ids,
+            vtable_trait_redirects: &self.vtable_trait_redirects,
             fn_arities: &self.fn_arities,
             function_return_types: &self.function_return_types,
             enum_defs: &self.enum_defs,
@@ -2891,6 +2901,7 @@ impl<M: Module> CodegenBackend<M> {
         vtable_impls: &[(crate::hir::TypeId, String, String, Vec<Option<String>>, bool)],
         selfless_slots: &std::collections::HashSet<String>,
     ) -> BackendResult<()> {
+        let mut per_trait_tables: Vec<(String, String, cranelift_module::DataId)> = Vec::new();
         for (struct_type_id, struct_name, vtable_sym, method_fns, export_symbol) in vtable_impls {
             // `method_fns` is INDEXED BY CANONICAL TRAIT VTABLE SLOT (index i ==
             // slot i, see MirModule::vtable_impls doc comment) — NOT compacted to
@@ -3001,6 +3012,20 @@ impl<M: Module> CodegenBackend<M> {
             // Symptom B.
             self.vtable_data_ids.entry(struct_name.clone()).or_insert(data_id);
             self.vtable_type_ids.entry(*struct_type_id).or_insert(data_id);
+            if let Some((_, trait_name)) = vtable_sym.rsplit_once("__for__") {
+                per_trait_tables.push((struct_name.clone(), trait_name.to_string(), data_id));
+            }
+        }
+        // The header keeps the FIRST impl's table (above). A call through any
+        // other trait the struct implements must index THAT trait's table, so
+        // record header -> table per trait; compile_method_call_virtual swaps
+        // the loaded header for the right table. Bug
+        // seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.
+        for (struct_name, trait_name, table) in per_trait_tables {
+            let Some(&header) = self.vtable_data_ids.get(&struct_name) else { continue };
+            if header != table {
+                self.vtable_trait_redirects.entry(trait_name).or_default().push((header, table));
+            }
         }
         Ok(())
     }
