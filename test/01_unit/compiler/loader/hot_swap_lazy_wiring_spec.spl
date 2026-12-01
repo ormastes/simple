@@ -6,10 +6,9 @@
 # image is now accepted by the batch preflight and auto-pinned; mapping-free
 # coverage: hot_swap_identity_accept_spec.
 # @req: REQ-BUILD-SRC-001
-# RB-LOAD-02: LazyModuleLoader.moduleloader_replace_live routes hot reload of a
-# pinned SMF module through the identity-checked hot-swap slot. The swap is
-# committed only after the candidate mapped and relocated, so a refusal keeps
-# the live module and the slot image.
+# Identity refusal remains specific. A matching replacement is also refused
+# until executable call/export/dependency draining is qualified; image-byte
+# reader pins alone cannot authorize freeing old machine code.
 # todo (remaining scope): doc/08_tracking/todo/rb_load_hot_swap_pinning_2026-11-22.md
 use std.spec.*
 use std.spec.step
@@ -27,6 +26,7 @@ use compiler.driver.watcher.smf_manifest.{SmfManifestEntry, smf_manifest_entry_n
 use compiler.loader.module_loader.{LazyModuleLoader, LoadResult, lazymoduleloader_with_defaults, moduleloader_reload, moduleloader_pin_hot_swap, moduleloader_hot_swap_read_begin}
 use compiler.loader.hot_swap_pin.{hot_swap_read_end}
 use compiler.loader.smf_group_batch_load.{moduleloader_load_native_batch_v1}
+use compiler.loader.loader.smf_mmap_native.{native_exec_memory_count}
 
 fn good_identity() -> UnitIdentity:
     UnitIdentity(
@@ -82,17 +82,30 @@ describe "RB-LOAD-02: lazy loader live replace goes through the hot-swap slot":
         hot_swap_read_end(read)
         file_delete(path)
 
-    it "admits a matching live replace and readers then use the new image":
+    it "refuses a matching replacement without allocating or changing live code and image":
         val path = "build/test_tmp/hs_lazy_admit.smf"
-        expect(write_fixture(path, image_with(good_identity(), 0x90))).to_equal(true)
+        val v0 = image_with(good_identity(), 0x90)
+        expect(write_fixture(path, v0)).to_equal(true)
         var loader = lazymoduleloader_with_defaults()
         expect(moduleloader_load_native_batch_v1(loader, [path], 4096).is_ok()).to_equal(true)
         expect(moduleloader_pin_hot_swap(loader, path, pinned_row(path)).is_ok()).to_equal(true)
+        val version0 = loader.modules[path].version
+        val globals0 = loader.global_symbol_addresses.len()
+        var addresses0: Dict<text, i64> = {}
+        for name in loader.modules[path].symbols.keys():
+            addresses0[name] = loader.modules[path].symbols[name].address
+        val memory0 = native_exec_memory_count()
         val v1 = image_with(good_identity(), 0x92)
         expect(write_fixture(path, v1)).to_equal(true)
-        expect(is_success(moduleloader_reload(loader, path))).to_equal(true)
+        val replacement = moduleloader_reload(loader, path)
+        expect(error_text(replacement)).to_contain("SMF-E-LIFETIME-UNQUALIFIED")
+        expect(loader.modules[path].version).to_equal(version0)
+        expect(loader.global_symbol_addresses.len()).to_equal(globals0)
+        for name in addresses0.keys():
+            expect(loader.modules[path].symbols[name].address).to_equal(addresses0[name])
+        expect(native_exec_memory_count()).to_equal(memory0)
         val read = moduleloader_hot_swap_read_begin(loader, path).unwrap()
-        expect(read.generation()).to_equal(1)
-        expect(read.image() == v1).to_equal(true)
+        expect(read.generation()).to_equal(0)
+        expect(read.image() == v0).to_equal(true)
         hot_swap_read_end(read)
         file_delete(path)

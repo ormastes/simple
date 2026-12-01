@@ -3,7 +3,13 @@
 # source inventory. Git commands are read-only; all writes stay under build/scv.
 
 use app.io.mod.{dir_create, file_exists, file_read, process_run_bounded}
+use app.compiler_entrypoint.inventory_git_batches.{
+    compiler_inventory_git_pathspec_batches_v1,
+    compiler_inventory_git_membership_rows_v1,
+    compiler_inventory_git_family_membership_rows_v1,
+    compiler_inventory_git_capture_fits_v1}
 use app.io.env_ops.{env_get}
+use std.nogc_sync_mut.io_runtime.{host_os}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use app.compiler_entrypoint.inventory_trace.{CompilerInventoryTraceV1, inventory_trace_create_v1}
 use std.common.crypto.sha256.{sha256_text}
@@ -19,9 +25,9 @@ use std.scv.compile_source_inventory_core.{compile_source_inventory_identity_cmp
 use std.nogc_sync_mut.io.dir_ops.{dir_walk, dir_list}
 use std.nogc_sync_mut.io.file_ops.{
     file_delete, file_is_regular_no_follow, file_size, file_atomic_write,
-    file_read_regular_no_follow_bounded, file_modified_time
+    file_read_regular_no_follow_bounded, file_modified_time, file_hash_sha256
 }
-use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_micros}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
 use app.compiler_entrypoint.inventory_scratch.{compiler_inventory_file_event_cost_v1}
 use app.compiler_entrypoint.inventory_binding_scratch.{compiler_inventory_binding_reason_v1}
@@ -839,6 +845,32 @@ fn compiler_inventory_membership_merge_v1(
                 if compiler_inventory_family_v1(path) == family: merged.push(path)
     merged
 
+# Git for Windows can omit a tracked edit that preserves its size and mtime.
+# Recheck admitted bytes and feed missed changes through the normal event path.
+fn compiler_inventory_content_changes_v1(
+    root: text, source_roots: [text], entries: [CompileSourceInventoryEntryV1],
+    observed: [CompileSourceEventV1], cost: ScvCompileCostV1? = None
+) -> Result<[CompileSourceEventV1], text>:
+    var seen: Dict<text, bool> = {}
+    for event in observed: seen[event.source_identity] = true
+    var changes: [CompileSourceEventV1] = []
+    for entry in entries:
+        val path = entry.source_identity
+        if seen.has(path) or not compiler_inventory_path_selected_v1(path, source_roots):
+            continue
+        val absolute = root + "/" + path
+        val digest = file_hash_sha256(absolute)
+        if digest.is_some() and digest! == entry.content_digest: continue
+        if digest.is_none() and file_exists(absolute):
+            return Err("content-read-failed:" + path)
+        val operation = if digest.is_none(): "delete" else: "modify"
+        match _compiler_inventory_event_for_path_cost_v1(root, operation, path, cost):
+            case Ok(event):
+                if event.is_none(): return Err("content-event-missing:" + path)
+                changes.push(event!)
+            case Err(reason): return Err(reason)
+    Ok(changes)
+
 fn compiler_inventory_untracked_deletions_v1(
     root: text, previous: [text], current: [text], source_roots: [text]
 ) -> [CompileSourceEventV1]?:
@@ -852,28 +884,51 @@ fn compiler_inventory_untracked_deletions_v1(
             removed.push(path)
     if removed.len() == 0:
         return Some([])
+    if source_roots.len() == 0: return None
+    for family in source_roots:
+        if not compiler_inventory_scope_valid_v1(family): return None
     # A former untracked file may have been staged. Ask Git about only the
     # changed names: listing every cached src/test path builds a full tracked
     # map for a one-file transition. Literal pathspecs keep names containing
     # Git glob characters exact.
-    var removed_names: Dict<text, bool> = {}
-    var pathspecs: [text] = []
-    for path in removed:
-        removed_names[path] = true
-        pathspecs.push(":(literal){path}")
-    val listed = compiler_inventory_git_lines_v1(
-        root, ["-c", "core.quotePath=false", "ls-files", "--cached", "--"] +
-            pathspecs)
-    if listed.is_none():
-        return None
+    val started = time_now_micros()
+    # The time owner rejects provider failure. Keep deadline arithmetic valid
+    # and fail closed on a backwards sample rather than extending the budget.
+    if started < 0 or started > 9223372036734775807: return None
+    val deadline = started + compiler_inventory_git_bound_ms_v1() * 1000
+    val capture_budget = 16 * 1024 * 1024
     var tracked: Dict<text, bool> = {}
-    for path in listed!.split("\n"):
-        if path == "":
-            continue
-        if path.starts_with("\"") or path.contains("\r"):
-            return None
-        if not removed_names.has(path):
-            return None
+    val planned = compiler_inventory_git_pathspec_batches_v1(root, removed)
+    val family_query = planned.len() > 1
+    var query: [text] = []
+    if family_query:
+        # Sequential live-index queries could combine incompatible snapshots.
+        # One family-scoped query trades extra read volume for a single view.
+        for family in source_roots:
+            query.push(":(literal){family}/")
+    else:
+        query = planned[0]
+    val before = time_now_micros()
+    if before < started or before >= deadline: return None
+    val remaining_ms = (deadline - before) / 1000
+    if remaining_ms <= 0: return None
+    # One query and one scheduling/capture budget. The existing process
+    # facade resolves tools before its admission check (including POSIX
+    # `which`); that pre-existing resolver is not hard wall-bounded here.
+    val (stdout, stderr, status) = process_run_bounded(
+        "git", ["-C", root, "--no-optional-locks", "-c",
+            "core.quotePath=false", "ls-files", "--cached", "--"] + query,
+        remaining_ms, capture_budget + 1)
+    val after = time_now_micros()
+    if status != 0 or after < before or after >= deadline: return None
+    if not compiler_inventory_git_capture_fits_v1(stdout, stderr, capture_budget):
+        return None
+    val rows = if family_query:
+        compiler_inventory_git_family_membership_rows_v1(stdout, removed, source_roots)
+    else:
+        compiler_inventory_git_membership_rows_v1(stdout, query)
+    if rows.is_none(): return None
+    for path in rows!:
         tracked[path] = true
     var deletions: [CompileSourceEventV1] = []
     for path in removed:
@@ -998,8 +1053,22 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         logical_members.join("\n"), source_roots)
     if not logical_digests.valid:
         return compiler_inventory_invalid_v1("directory-alias-membership-invalid")
+    val reported = direct.events + aliases.events
+    val rechecked: [CompileSourceEventV1] = if not cold_init and host_os() == "windows":
+        val admitted = compile_source_inventory_read_admitted_digest_v1(
+            cache_root, cursor.inventory_digest, true)
+        if not admitted.valid or admitted.inventory.is_none() or
+                admitted.inventory!.generation != cursor.inventory_generation:
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        match compiler_inventory_content_changes_v1(
+                root, source_roots, admitted.inventory!.entries, reported, cost):
+            case Ok(events): events
+            case Err(reason):
+                return compiler_inventory_invalid_v1("windows-content-refresh-failed:" + reason)
+    else:
+        []
     val observed = CompilerInventoryGitEventsV1(
-        direct.events + aliases.events, logical_digests.src_digest,
+        reported + rechecked, logical_digests.src_digest,
         logical_digests.test_digest, logical_digests.paths, logical_digests.examples_tooling_digest)
     if trace.is_some():
         trace!.observed(observed.events.len(), observed.untracked_paths.len(),
@@ -1050,7 +1119,9 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             git_events.push(event)
         next_membership_paths = compiler_inventory_membership_merge_v1(
             previous!, observed.untracked_paths, source_roots)
-    var next_dirty = direct.dirty_paths
+    var current_dirty = direct.dirty_paths
+    for event in rechecked: current_dirty.push(event.source_identity)
+    var next_dirty = current_dirty
     if previous_dirty.is_some():
         var still_listed: Dict<text, bool> = {}
         for path in direct.dirty_paths: still_listed[path] = true
@@ -1065,7 +1136,7 @@ fn _compiler_inventory_refresh_observed_cost_v1(
                     return compiler_inventory_invalid_v1("dirty-tracked-reconcile-failed")
                 git_events = next!
         next_dirty = compiler_inventory_membership_merge_v1(
-            previous_dirty!, direct.dirty_paths, source_roots)
+            previous_dirty!, current_dirty, source_roots)
     val untracked_src_digest = if observed.untracked_src_digest != "":
         observed.untracked_src_digest
     elif cursor.valid and cursor.untracked_src_digest != "":
@@ -1471,6 +1542,7 @@ export compiler_inventory_refresh_traced_v1
 export compiler_inventory_refresh_traced_cost_v1
 export CompilerInventoryRefreshV1
 export compiler_inventory_refresh_v1
+export compiler_inventory_content_changes_v1
 export compiler_inventory_parse_name_status_v1
 export compiler_inventory_listed_row_refusal_v1
 export compiler_inventory_parse_porcelain_v1

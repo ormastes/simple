@@ -1097,6 +1097,51 @@ describe "internal freestanding Windows linker":
         expect(inspected.sections[0].name).to_equal(".text")
         expect(inspected.sections[1].name).to_equal(".idata")
 
+    it "omits a DLL referenced exclusively by collected sections and honors import roots":
+        val caller = _cl_set_section_name(_cl_importing_object(), ".text$x")
+        val request = CoffLinkRequest(objects: [_cl_comdat_object("main", 0xc3), caller],
+            archives: [_cl_archive(_cl_short_import())], entry: "main")
+        val policy = PeImagePolicy.default()
+        val collected = coff_link_amd64_retained_image_policy_gc(
+            request, [], policy, 0x140000000, true).unwrap()
+        expect(pe_inspect(collected).unwrap().sections.len()).to_equal(1)
+        for root in ["_start", "ExitProcess", "__imp_ExitProcess"]:
+            val retained = coff_link_amd64_retained_image_policy_gc(
+                request, [root], policy, 0x140000000, true).unwrap()
+            expect(pe_inspect(retained).unwrap().sections[1].name).to_equal(".idata")
+            expect(retained.len()).to_be_greater_than(collected.len())
+
+    it "uses an alternate import only when the live primary is unresolved":
+        val caller = _cl_comdat_reference_object("main", "win")
+        val unused = _cl_comdat_reference_object("dead", "fallback")
+        val redirects = _cl_directive_object("/alternatename:win=ExitProcess /alternatename:fallback=ExitProcess")
+        val archive = _cl_archive(_cl_short_import())
+        val bound = CoffLinkRequest(objects: [caller, unused, redirects,
+            _cl_comdat_object("win", 0xc3)], archives: [archive], entry: "main")
+        val fallback = CoffLinkRequest(objects: [caller, unused, redirects],
+            archives: [archive], entry: "main")
+        val policy = PeImagePolicy.default()
+        val local = coff_link_amd64_retained_image_policy_gc(bound, [], policy, 0x140000000, true).unwrap()
+        val imported = coff_link_amd64_retained_image_policy_gc(fallback, [], policy, 0x140000000, true).unwrap()
+        expect(pe_inspect(local).unwrap().sections.len()).to_equal(1)
+        expect(pe_inspect(imported).unwrap().sections[1].name).to_equal(".idata")
+
+    it "keeps the import fallback of SEARCH_LIBRARY only when its primary loses":
+        var caller = _cl_weak_calling_object()
+        caller[116] = 2  # Weak auxiliary record Characteristics = SEARCH_LIBRARY.
+        val unused = _cl_comdat_reference_object("dead", "fallback")
+        val redirects = _cl_directive_object("/alternatename:strong=ExitProcess /alternatename:fallback=ExitProcess")
+        val archive = _cl_archive(_cl_short_import())
+        val bound = CoffLinkRequest(objects: [caller, unused, redirects,
+            _cl_comdat_object("weak", 0xc3)], archives: [archive], entry: "_start")
+        val fallback = CoffLinkRequest(objects: [caller, unused, redirects],
+            archives: [archive], entry: "_start")
+        val policy = PeImagePolicy.default()
+        val local = coff_link_amd64_retained_image_policy_gc(bound, [], policy, 0x140000000, true).unwrap()
+        val imported = coff_link_amd64_retained_image_policy_gc(fallback, [], policy, 0x140000000, true).unwrap()
+        expect(pe_inspect(local).unwrap().sections.len()).to_equal(1)
+        expect(pe_inspect(imported).unwrap().sections[1].name).to_equal(".idata")
+
     it "allocates unresolved nonzero common symbols in zero-file-byte BSS":
         var object = _cl_importing_object()
         object[74] = 3

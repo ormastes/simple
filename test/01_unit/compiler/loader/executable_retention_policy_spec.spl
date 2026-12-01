@@ -1,0 +1,71 @@
+# @req REQ-08
+# Policy tests use inert records and never execute or allocate machine code.
+# Native active-frame/export/GC/unwind qualification remains a separate gate.
+use std.spec.{describe, it, expect, step}
+use compiler.loader.loader.object_mapper.{SharedExecMapper, SharedExecMapperConfig, SharedExecRecord}
+use compiler.loader.loader.generation_sweeper.{
+    sweeper_new, SweeperConfig, sweeper_mark_used, sweeper_advance_epoch,
+    sweeper_sweep, sweeper_tracked_count, sweeper_stale_count}
+
+fn retention_policy_record_v1(key: text, owner: text, generation: i32) -> SharedExecRecord:
+    SharedExecRecord(owner_id: owner, symbol: key, address: 4096, size: 16,
+        generation: generation, got_base: 8192, got_size: 8)
+
+describe "published executable retention policy":
+    it "binds retention to an exact mapping key, address and generation":
+        val mapper = SharedExecMapper.new(SharedExecMapperConfig.default())
+        val key = "module.smf#gen2:entry"
+        mapper.records[key] = retention_policy_record_v1(key, "module.smf", 2)
+        step("Reject public-name and stale-address aliases before recording retention")
+        expect(mapper.retain_symbol("entry", 4096)).to_equal(false)
+        expect(mapper.retain_symbol(key, 4097)).to_equal(false)
+        expect(mapper.retained_generations.len()).to_equal(0)
+        step("Retain the actual code mapping generation and its owner")
+        expect(mapper.retain_symbol(key, 4096)).to_equal(true)
+        expect(mapper.retained_generations[key]).to_equal(2)
+        expect(mapper.owner_is_retained("module.smf")).to_equal(true)
+        mapper.records[key] = retention_policy_record_v1(key, "module.smf", 3)
+        expect(mapper.retain_symbol(key, 4096)).to_equal(false)
+
+    it "refuses replacement and reclamation before touching retained code or GOT":
+        val mapper = SharedExecMapper.new(SharedExecMapperConfig.default())
+        val key = "module.smf#gen2:entry"
+        mapper.records[key] = retention_policy_record_v1(key, "module.smf", 2)
+        mapper.mapped_symbol_count = 1
+        mapper.total_bytes = 16
+        expect(mapper.retain_symbol(key, 4096)).to_equal(true)
+        step("A replacement request cannot free the old mapping first")
+        val replacement = mapper.map_symbol("module.smf", key, [195u8], true)
+        expect(replacement.is_err()).to_equal(true)
+        if replacement.is_err():
+            expect(replacement.unwrap_err().starts_with("SMF-E-LIFETIME-UNQUALIFIED:")).to_equal(true)
+        expect(mapper.unmap_symbol(key)).to_equal(false)
+        mapper.clear()
+        val retained = mapper.get_record(key)
+        expect(retained.is_some()).to_equal(true)
+        if retained.is_some():
+            expect(retained!.address).to_equal(4096)
+            expect(retained!.got_base).to_equal(8192)
+        expect(mapper.total_bytes).to_equal(16)
+        expect(mapper.mapped_symbol_count).to_equal(1)
+
+    it "retains owner resources even without per-symbol executable records":
+        val mapper = SharedExecMapper.new(SharedExecMapperConfig.default())
+        expect(mapper.has_retained_owners()).to_equal(false)
+        mapper.retain_owner("segment-mapped.smf")
+        expect(mapper.owner_is_retained("segment-mapped.smf")).to_equal(true)
+        expect(mapper.has_retained_owners()).to_equal(true)
+        expect(mapper.retained_generations.len()).to_equal(0)
+
+    it "keeps stale mapped generations and forgets only already absent entries":
+        val mapper = SharedExecMapper.new(SharedExecMapperConfig.default())
+        mapper.records["entry"] = retention_policy_record_v1("entry", "__jit__", 1)
+        expect(mapper.retain_symbol("entry", 4096)).to_equal(true)
+        val sweeper = sweeper_new(SweeperConfig(max_age: 0, jit_only: true, verbose: false))
+        sweeper_mark_used(sweeper, "entry")
+        sweeper_mark_used(sweeper, "already-absent")
+        sweeper_advance_epoch(sweeper)
+        expect(sweeper_stale_count(sweeper)).to_equal(2)
+        expect(sweeper_sweep(sweeper, mapper, {})).to_equal(0)
+        expect(sweeper_tracked_count(sweeper)).to_equal(1)
+        expect(mapper.get_record("entry").is_some()).to_equal(true)
