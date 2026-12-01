@@ -76,3 +76,10 @@ were not replayed; older closed CLI/native budgets were not reopened. Per-bug
 provider usage, comparable cohort and ratio are unavailable from session tools,
 so none is estimated. Structured closeout:
 `doc/08_tracking/bug/windows_parallel_checkpoint_false_green_2026_12_01.sdn`.
+
+CI run `46567447350` rejected three newly added `nil` comparisons; the other
+95 structural rows passed. The correction reads once with `?? ""` and retains
+the existing owner-prefix checks. Since every owner marker is nonempty, absent,
+nil, empty, and foreign values still refuse, while owned values behave exactly
+as before. Astra reviewed that equivalence. This syntax correction was not
+used to reopen or replay the closed runtime verification budget.
