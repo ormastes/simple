@@ -43,6 +43,45 @@ val BD_CHROME: [[i32]] = [
     [1, 12, 25, 37, 45]
 ]
 
+# Page 2 (same harness, 13 bands): nested inline inside a bdo, nested
+# isolates with their own `dir`, multibyte UTF-8, a combining mark,
+# `<bdo dir=ltr>` and a `dir=rtl` span (no override) around a nested
+# inline; each case is followed by the plain text Chrome paints
+# for it.
+fn bd_page2() -> text:
+    "<!DOCTYPE html><html><body style=\"margin:0;background:#fff;color:#000;font:16px sans-serif\">" + bd_band("<bdo dir=\"rtl\">ab<b>cd</b>ef</bdo>") + bd_band("fe<b>dc</b>ba") + bd_band("<bdo dir=\"rtl\">ab<bdo dir=\"ltr\">mi</bdo>ef</bdo>") + bd_band("<bdo dir=\"rtl\">ab<span dir=\"ltr\">mi</span>ef</bdo>") + bd_band("femiba") + bd_band("<bdo dir=\"rtl\">héllo wörld</bdo>") + bd_band("dlröw olléh") + bd_band("<bdo dir=\"rtl\">e&#x301;ab</bdo>") + bd_band("bae&#x301;") + bd_band("<bdo dir=\"ltr\">Direction override</bdo>") + bd_band("Direction override") + bd_band("<span dir=\"rtl\">ab<b>cd</b>ef</span>") + bd_band("ab<b>cd</b>ef") + "</body></html>"
+
+val BD_CHROME2: [[i32]] = [
+    [0, 5, 14, 24, 33, 42],
+    [0, 5, 14, 24, 33, 42],
+    [0, 5, 15, 28, 31, 40],
+    [0, 5, 15, 28, 31, 40],
+    [0, 5, 15, 28, 31, 40],
+    [1, 10, 14, 19, 27, 44, 53, 57, 60, 69],
+    [1, 10, 14, 19, 27, 44, 53, 57, 60, 69],
+    [1, 10, 19],
+    [1, 10, 19],
+    [1, 13, 16, 21, 30, 38, 43, 46, 56, 68, 77, 85, 95, 100, 105, 108, 117],
+    [1, 13, 16, 21, 30, 38, 43, 46, 56, 68, 77, 85, 95, 100, 105, 108, 117],
+    [1, 10, 19, 28, 37, 46],
+    [1, 10, 19, 28, 37, 46]
+]
+
+# Page 3 (4 bands): same-direction isolates inside a reversed bdo. Chrome 159
+# keeps `mi` in logical order for a nested `<span dir=rtl>` (the HTML UA sheet
+# makes any `[dir]` element `unicode-bidi: isolate`), a `<bdi>` and an
+# authored `unicode-bidi: isolate`; band 3 is the plain `femiba` they all
+# paint. A missed isolate paints `feimba` (run 3 at 18, not 28).
+fn bd_page3() -> text:
+    "<!DOCTYPE html><html><body style=\"margin:0;background:#fff;color:#000;font:16px sans-serif\">" + bd_band("<bdo dir=\"rtl\">ab<span dir=\"rtl\">mi</span>ef</bdo>") + bd_band("<bdo dir=\"rtl\">ab<bdi>mi</bdi>ef</bdo>") + bd_band("<bdo dir=\"rtl\">ab<span style=\"unicode-bidi:isolate\">mi</span>ef</bdo>") + bd_band("femiba") + "</body></html>"
+
+val BD_CHROME3: [[i32]] = [
+    [0, 5, 15, 28, 31, 40],
+    [0, 5, 15, 28, 31, 40],
+    [0, 5, 15, 28, 31, 40],
+    [0, 5, 15, 28, 31, 40]
+]
+
 fn bd_dark_col(px: [u32], x: i32, y0: i32) -> bool:
     var y = y0
     while y < y0 + 20:
@@ -53,12 +92,15 @@ fn bd_dark_col(px: [u32], x: i32, y0: i32) -> bool:
     false
 
 fn bd_mismatches(px: [u32], first_band: i32, last_band: i32) -> i32:
+    bd_mismatches_in(px, BD_CHROME, first_band, last_band)
+
+fn bd_mismatches_in(px: [u32], chrome: [[i32]], first_band: i32, last_band: i32) -> i32:
     if px.len() != BD_W * BD_H:
         return 99
     var bad = 0
     var band = first_band
     while band <= last_band:
-        val want = BD_CHROME[band]
+        val want = chrome[band]
         var starts: [i32] = []
         var x = 0
         while x < BD_W:
@@ -91,3 +133,31 @@ describe "bdo and unicode-bidi override paint in reversed visual order like Chro
     it "AC-3: authored unicode-bidi:bidi-override with direction:rtl reverses (cpu_simd)":
         step("band 3 paints the ink of the reversed string in band 4")
         expect(bd_mismatches(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page(), BD_W, BD_H, "cpu_simd"), 3, 4)).to_equal(0)
+
+    it "AC-4: the override reaches a nested inline and reorders the pieces (cpu_simd)":
+        step("<bdo dir=rtl>ab<b>cd</b>ef</bdo> paints fe<b>dc</b>ba")
+        expect(bd_mismatches_in(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page2(), BD_W, BD_H, "cpu_simd"), BD_CHROME2, 0, 1)).to_equal(0)
+
+    it "AC-5: a nested dir=ltr isolate keeps its own order inside a reversed bdo (cpu_simd)":
+        step("nested <bdo dir=ltr> and <span dir=ltr> both paint femiba (mi keeps its order)")
+        expect(bd_mismatches_in(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page2(), BD_W, BD_H, "cpu_simd"), BD_CHROME2, 2, 4)).to_equal(0)
+
+    it "AC-6: multibyte UTF-8 reverses by character (cpu_simd)":
+        step("<bdo dir=rtl>héllo wörld</bdo> paints dlröw olléh")
+        expect(bd_mismatches_in(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page2(), BD_W, BD_H, "cpu_simd"), BD_CHROME2, 5, 6)).to_equal(0)
+
+    it "AC-7: a combining mark stays after its base (cpu_simd)":
+        step("<bdo dir=rtl>e&#x301;ab</bdo> paints bae&#x301;: the mark is not moved before b")
+        expect(bd_mismatches_in(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page2(), BD_W, BD_H, "cpu_simd"), BD_CHROME2, 7, 8)).to_equal(0)
+
+    it "AC-8: <bdo dir=ltr> keeps logical order (cpu_simd)":
+        step("negative case: an ltr override paints the logical text")
+        expect(bd_mismatches_in(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page2(), BD_W, BD_H, "cpu_simd"), BD_CHROME2, 9, 10)).to_equal(0)
+
+    it "AC-9: a dir=rtl span without an override leaves a nested inline in logical order (cpu_simd)":
+        step("negative case: <span dir=rtl>ab<b>cd</b>ef</span> paints abcdef")
+        expect(bd_mismatches_in(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page2(), BD_W, BD_H, "cpu_simd"), BD_CHROME2, 11, 12)).to_equal(0)
+
+    it "AC-10: a same-direction isolate (span dir=rtl, bdi, unicode-bidi:isolate) keeps its order (cpu_simd)":
+        step("each paints femiba: the isolate moves as one piece, its text is not reversed")
+        expect(bd_mismatches_in(simple_web_render_html_to_pixels_with_resolved_engine2d_backend(bd_page3(), BD_W, BD_H, "cpu_simd"), BD_CHROME3, 0, 3)).to_equal(0)

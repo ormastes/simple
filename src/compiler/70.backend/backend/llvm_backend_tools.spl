@@ -14,9 +14,9 @@ use compiler.backend.llvm_diagnostic_admission.{llvm_llc_error_diagnostic}
 use compiler.mir_opt.mod.{OptLevel}
 use compiler.interp.interpreter.llvm.tools.*
 use compiler.backend.io_compat.{backend_shell_tuple}
-use std.nogc_sync_mut.io.file_ops.{file_copy, file_delete, file_exists,
-    file_is_regular_no_follow, file_size_raw, file_read_text}
-use std.nogc_sync_mut.io_runtime.{file_write_bytes}
+use std.nogc_sync_mut.io.file_ops.{file_delete, file_exists,
+    file_is_regular_no_follow, file_size_raw, file_read_text, secure_temp_dir_raw}
+use std.nogc_sync_mut.io_runtime.{env_get, file_copy, file_write_bytes}
 use std.nogc_sync_mut.sffi.io.{file_write as llvm_native_write_text}
 use std.nogc_sync_mut.fs.host_path.{host_path_native}
 use std.common.text_bytes.{text_to_bytes}
@@ -90,8 +90,6 @@ pub fn llvm_write_ir_file_v1(path: text, llvm_ir: text) -> Result<(), text>:
     # Canonicalize at the same host boundary used by file_size_raw/file_delete.
     val native_path = host_path_native(path)
     val expected_bytes = llvm_ir.byte_len()
-    if expected_bytes == 0:
-        return Err("Failed to write LLVM IR to {native_path}: empty LLVM IR")
     val wrote = llvm_native_write_text(native_path, llvm_ir)
     val actual_bytes = file_size_raw(native_path)
     if not wrote or actual_bytes != expected_bytes:
@@ -439,16 +437,18 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
 
     Tries llc-18, llc-17, llc-16, llc in order (newer versions preferred).
     """
+    if llvm_ir.byte_len() == 0:
+        return Err("Cannot compile empty LLVM IR")
     val codegen_error = llvm_codegen_error_from_ir(llvm_ir)
     if codegen_error != "":
         return Err(codegen_error)
-    val bootstrap_io = (rt_env_get("SIMPLE_BOOTSTRAP") ?? "") == "1"
+    val bootstrap_io = env_get("SIMPLE_BOOTSTRAP") == "1"
     if bootstrap_io and host_os() == "windows":
         val last_obj = llvm_bootstrap_last_object_path()
         if file_exists(last_obj):
             if not file_delete(last_obj) and file_exists(last_obj):
                 return Err("Failed to clear previous bootstrap LLVM object at {last_obj}")
-        val stage = rt_secure_temp_dir(_get_temp_dir(), "simple-llvm-bootstrap")
+        val stage = secure_temp_dir_raw(_get_temp_dir(), "simple-llvm-bootstrap")
         if stage.len() <= 0:
             return Err("Could not create private bootstrap LLVM staging directory")
         val result = llvm_compile_ir_at_paths_v1(llvm_ir, config, opt_level, retain_target_arguments,
@@ -456,9 +456,9 @@ pub fn compile_ir_to_object(llvm_ir: text, config: LlvmTargetConfig, opt_level: 
         if result.is_ok():
             if not file_copy(stage + "/module.o", last_obj):
                 return Err("Failed to retain bootstrap LLVM object at {last_obj}")
-            val keep_intermediates = (rt_env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") ?? "") == "1"
-            val keep_ir = (rt_env_get("SIMPLE_KEEP_LLVM_IR") ?? "") == "1"
-            val bitcode_debug = (rt_env_get("SIMPLE_LLVM_BITCODE_DEBUG") ?? "") == "1"
+            val keep_intermediates = env_get("SIMPLE_KEEP_BUILD_INTERMEDIATES") == "1"
+            val keep_ir = env_get("SIMPLE_KEEP_LLVM_IR") == "1"
+            val bitcode_debug = env_get("SIMPLE_LLVM_BITCODE_DEBUG") == "1"
             if (keep_intermediates or keep_ir) and file_exists(stage + "/module.ll"):
                 val (ll_path, _bc_path, _obj_path) = llvm_debug_artifact_paths()
                 val _copied_ir = file_copy(stage + "/module.ll", ll_path)
@@ -680,6 +680,9 @@ pub fn compile_ir_to_object_path(
     obj_path: text, diagnostic_path: text, retain_target_arguments: bool = false
 ) -> i64:
     """Compile directly into caller-owned storage and return scalar status."""
+    if llvm_ir.byte_len() == 0:
+        backend_aot_write_diagnostic(diagnostic_path, "Cannot compile empty LLVM IR")
+        return 1
     val codegen_error = llvm_codegen_error_from_ir(llvm_ir)
     if codegen_error != "":
         backend_aot_write_diagnostic(diagnostic_path, codegen_error)
