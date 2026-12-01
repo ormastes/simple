@@ -531,11 +531,38 @@ prior qualification forward as evidence about its recorded producer.
 | Platform | Recorded evidence | Outstanding check |
 |---|---|---|
 | Linux x86-64 | Tracked cold compile and link, verified output, and same-size edit; paired SCV results above. A diagnostic native classifier exercised six files, including ELF, valid PE, truncated PE, MZ without a PE header, wrong signature, and a missing file. | On the combined compiler, confirm cold compile and link, exact artifact restore, and changed output after a preserved-timestamp edit. Run native_build_worker_host_runnable_spec.spl and compile_snapshot_revision_reuse_acquire_spec.spl. |
-| Windows x86-64 | Exact PR #13387 compiler built and ran Hello. A retained-cache edit changed the executable and its output with equal source size, preserved modification time, and empty Git status. The preceding unchanged repeat built successfully without restoring the final artifact. | With #13282 and #13387 integrated, establish an exact artifact restore before editing and repeat the preserved-timestamp check on NTFS. Run inventory_content_refresh_spec.spl and native_build_worker_host_runnable_spec.spl. |
+| Windows x86-64 | With #13282 and #13387 integrated at 7bc9d444, the ordinary NTFS invocation compiled and linked Hello, restored the byte-identical executable on repeat, and rebuilt the changed output after an equal-length edit with its timestamp restored and Git status empty. The index remained unchanged. [Exact artifact and regression](https://github.com/ormastes/simple/pull/13387#pullrequestreview-6131919463) | Repeat the ordinary sequence on the combined performance finalists. Run inventory_content_refresh_spec.spl and native_build_worker_host_runnable_spec.spl through a working standalone CLI. |
 | Linux RISC-V 64 | QEMU exercised the compiler. An explicit Cranelift target produced RISC-V instructions under the RISC-V SMF tag. The preceding default emitted x86-64 bytes despite carrying that tag. | On #13413, unset the target override, check the tag and actual emitted instruction bytes, reject invalid source, then link and execute the native result. |
 | macOS ARM64 and Intel | Both hosted native Hello jobs produced the expected output and matching architectures in [run 46612752941](https://github.com/ormastes/simple/actions/runs/46612752941). | Repeat the native Hello checks and item4_macos_native_spec.spl on the combined compiler for both architectures. |
 | FreeBSD x86-64 | Native VM Hello passed in [run 46604297222](https://github.com/ormastes/simple/actions/runs/46604297222). | Run the canonical check-freebsd-bootstrap-qemu.shs smoke and full modes and item4_freebsd_native_spec.spl on the combined compiler. |
 | FreeBSD RISC-V 64 | Local canonical preflight reached the pinned toolchain checks after validating the host tools. The pinned nightly lacks rust-src, and the expected admitted 14.4 VM image is absent. | Provide the pinned rust-src component and admitted image, then run check-freebsd-riscv64-bootstrap-qemu.shs with --preflight, --smoke, --phase0, and --phase1. |
+
+### Windows standalone test execution
+
+The published MinGW Phase 4 CLI from rc-1.0.0-rc.73 launched and entered the
+test runner on Windows x64. The tracked SPipe smoke fixture reported one
+executed case, zero passes, and one error. Its compiler child exited with
+access violation 0xC0000005. The Application event reported fault offset
+0x1A981AF in the release executable. Its COFF symbol table resolves that
+offset to HirLowering.lower_hir_expr. This verifies the failing owner and
+leaves the source-level cause open. The native freshness sequence above
+uses a different compiler and verifies native artifact invalidation.
+[Phase 4 release and provenance](https://github.com/ormastes/simple/releases/tag/rc-1.0.0-rc.73)
+
+### Linux warm snapshot cost
+
+One native traced repeat on #13402 restored the exact executable with zero
+snapshot materializations. Inventory read and validation took 350.712 ms,
+selection 20.162 ms, manifest planning 0.095 ms, and verified reopen
+0.386 ms. The encompassing snapshot interval was 371.996 ms. The
+diagnostic ran with per-file workers disabled.
+[Exact native observation](https://github.com/ormastes/simple/pull/13402#pullrequestreview-6131774009)
+
+The earlier #13360 syscall trace opened the same 3,797,549-byte generation
+twice and read 7,595,098 bytes over 38 calls. The recorded opens and reads
+totaled 12.003 ms in syscalls. This trace and the subspan observation used
+different producers. The syscall count identifies the repeated read and
+leaves user-space hashing and decode cost to a separate measurement.
 
 ### Linux receipt I/O diagnostic
 
