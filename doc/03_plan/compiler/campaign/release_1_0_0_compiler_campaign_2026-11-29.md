@@ -80,7 +80,7 @@ Plan: [xray_v1_integration_status_2026-11-03.md](../aspect_dynload/xray_v1_integ
 ## 8. Coverage gate
 | Item | Status | Next |
 |---|---|---|
-| decision-coverage gate script | landed #12769 (shared module decision/condition coverage gate) | not wired: no row in `config/check/must_check_gates.sdn` yet |
+| decision-coverage gate script | landed #12769 (shared module decision/condition coverage gate) | wired as advisory row `push-module-decision-coverage` (`config/check/must_check_gates.sdn`, `--changed {range}`) |
 | `expect_panic` spec matcher | landed #12822; panic-branch MC/DC specs landed #12851 | native variant blocked (native lane) |
 
 ## Owner decisions

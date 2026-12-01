@@ -1,7 +1,68 @@
-use compiler.common.cache_contract.directory_tldr_snapshot_v2.{DirectoryTldrSourceSnapshotV2}
-"""P4/P6: the real forward weave reuses per-directory pointcut match shards."""
+"""
+# AOP match-cache driver: forward weave over per-directory pointcut shards
 
-use std.spec.{describe, it, expect}
+## Purpose and audience
+
+Purpose: document and pin `src/compiler/80.driver/cache/aop_match_cache_driver_v1.spl`
+(P4/P6 of the generic AOP semantic cache plan). The real forward weave groups
+HIR modules into per-directory join-point inventories, acquires one pointcut
+match shard per (selector, directory) from a persistent cache with
+single-flight production, and visits only the modules that own a matched
+join point. Anything it cannot prove complete falls back to visiting every
+module, which is the legacy result.
+
+Scope: directory facts from HIR, the weave loop (live facts and captured
+snapshots), the bounded selector-plan table, the snapshot structural check,
+and the plugin / builtin-provider match acquisition.
+
+Audience: compiler engineers working on the aspect cache and reviewers
+checking that a cached weave never weaves less than the legacy path.
+
+## Assumptions and preconditions
+
+Fixtures are lowered from real source. Guard evaluation reads module
+sources; `state.sources` supplies them in memory, and a module missing from
+that map is read from its path. Snapshot digests must be 64-hex sha256
+values.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/driver/aop_match_cache_driver_v1_spec.spl`.
+2. Measure decision/condition coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/dir_tldr_aspect.md
+Plan: doc/03_plan/compiler/cache/generic_aop_macro_semantic_cache_plan_2026-10-24.md (section 5)
+Architecture: doc/04_architecture/compiler/aspect_dynload/typed_facet_pipeline_2026-08-22.md
+Design: doc/05_design/compiler/cache/aspect_tldr_async_trace.md
+
+## Compatibility and limitations
+
+Unsupported: partial knowledge. An unevaluable guard, an incomplete
+inventory, a snapshot set that does not cover every module exactly once, or
+a snapshot without executing-image identity makes the weave fall back to
+every module. An unsupported selector is refused by the plugin path.
+
+## Verification guidance and troubleshooting
+
+`state.shard_hits`, `state.shard_misses` and `state.fallbacks` are the
+evidence. If a weave count differs from the legacy `weave_forward_advice`
+result, check `fallbacks` first: zero fallbacks with a lower count means a
+shard dropped a match. Recovery is to clear the state (a fresh
+`AopMatchDriverStateV1.create()`), which rebuilds every shard.
+
+Requirement ids: REQ-AOP-MATCHDRV-001 (directory facts), REQ-AOP-MATCHDRV-002
+(cached weave and fallback), REQ-AOP-MATCHDRV-003 (selector plans),
+REQ-AOP-MATCHDRV-004 (snapshot and plugin acquisition).
+"""
+
+# @manual_section: AOP match-cache driver
+
+use std.spec.*
+use compiler.common.cache_contract.directory_tldr_snapshot_v2.{DirectoryTldrSourceSnapshotV2}
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
@@ -10,14 +71,16 @@ use compiler.hir.hir_definitions.*
 use compiler.common.config.{Logger}
 use compiler.semantics.aspect_validation.{validate_aspect_contracts}
 use compiler.driver.cache.aop_match_cache_driver_v1.{AopMatchDriverStateV1,
-    aop_directory_facts_from_hir_v1, aop_weave_with_match_cache_v1}
+    aop_directory_facts_from_hir_v1, aop_weave_with_match_cache_v1, aop_selector_plan_acquire_v1,
+    aop_directory_snapshot_matches_v2, aop_builtin_forward_match_acquire_v1}
 use compiler.common.cache_contract.aspect_match_shard_v1.{pointcut_match_shard_compute_v1,
-    pointcut_selector_parse_v1}
+    pointcut_selector_parse_v1, DirectoryJoinPointFactsV1}
 
 val FORWARDER = "fn submit_impl(n: i64) -> i64:\n    n + 1\n\nfn submit_view(n: i64) -> i64:\n    submit_impl(n)\n\n"
 val ADVICE_V1 = "\n@advice(forward, submit_view)\n@readonly\n@noalloc\n@bounded_time\nfn trace_submit():\n    val z: i64 = 0\n"
 val ADVICE_V2 = "\n@advice(forward, submit_view)\n@readonly\n@noalloc\n@bounded_time\nfn trace_submit():\n    val z: i64 = 1\n"
 val OTHER = "fn other_impl(n: i64) -> i64:\n    n\n\nfn other_view(n: i64) -> i64:\n    other_impl(n)\n"
+val HEX_A = "a".repeat(64)
 
 fn lower(src: text, path: text, name: text) -> HirModule:
     val module = parse_full_frontend(src, path, name, Logger(level: 0))
@@ -32,105 +95,290 @@ fn modules_with(advice: text, b_src: text) -> Dict<text, HirModule>:
     {"am_a": lower(FORWARDER + advice, "a/am_a.spl", "am_a"),
      "am_b": lower(b_src, "b/am_b.spl", "am_b")}
 
-describe "aop_weave_with_match_cache_v1":
+fn snapshot_of(directory: DirectoryJoinPointFactsV1, image: text) -> DirectoryTldrSourceSnapshotV2:
+    DirectoryTldrSourceSnapshotV2(scope_id: directory.scope_id, inventory_digest: HEX_A,
+        declared_producer_digest: "b".repeat(64), executing_image_digest: image,
+        file_tldr_root_digest: "c".repeat(64), facts: directory)
+
+fn snapshots_of(facts: [DirectoryJoinPointFactsV1], image: text) -> [DirectoryTldrSourceSnapshotV2]:
+    var out: [DirectoryTldrSourceSnapshotV2] = []
+    for directory in facts:
+        out.push(snapshot_of(directory, image))
+    out
+
+fn a_facts(modules: Dict<text, HirModule>, sources: Dict<text, text>) -> DirectoryJoinPointFactsV1:
+    val dirs = aop_directory_facts_from_hir_v1(modules, sources)
+    if dirs[0].scope_id == "a": dirs[0] else: dirs[1]
+
+fn ready_state() -> AopMatchDriverStateV1:
+    val state = AopMatchDriverStateV1.create()
+    state.sources = no_guards()
+    state
+
+describe "AOP match-cache driver: directory facts":
     it "builds one complete facts shard per directory":
+        # @req REQ-AOP-MATCHDRV-001
+        step("Build directory facts for two modules in two directories")
         val dirs = aop_directory_facts_from_hir_v1(modules_with(ADVICE_V1, OTHER), no_guards())
-        expect(dirs.len()).to_equal(2)
+        var complete = 0
         for d in dirs:
-            expect(d.complete).to_equal(true)
-    it "weaves like the legacy path and reuses shards on an advice-body edit":
-        val state = AopMatchDriverStateV1.create()
-        state.sources = no_guards()
-        val m1 = modules_with(ADVICE_V1, OTHER)
-        expect(validate_aspect_contracts(m1).len()).to_equal(0)
-        expect(aop_weave_with_match_cache_v1(state, m1)).to_equal(1)
-        expect(state.shard_misses).to_equal(2)
-        expect(state.shard_hits).to_equal(0)
-        # Advice body edit: directory facts and selector unchanged -> all hits.
-        val m2 = modules_with(ADVICE_V2, OTHER)
-        expect(aop_weave_with_match_cache_v1(state, m2)).to_equal(1)
-        expect(state.shard_misses).to_equal(2)
-        expect(state.shard_hits).to_equal(2)
-        expect(state.fallbacks).to_equal(0)
-    it "a new matching forwarder in one directory misses only that shard":
-        val state = AopMatchDriverStateV1.create()
-        state.sources = no_guards()
-        expect(aop_weave_with_match_cache_v1(state, modules_with(ADVICE_V1, OTHER))).to_equal(1)
-        val grown = modules_with(ADVICE_V1, OTHER + "\n" + FORWARDER)
-        expect(aop_weave_with_match_cache_v1(state, grown)).to_equal(2)
-        expect(state.shard_hits).to_equal(1)
-        expect(state.shard_misses).to_equal(3)
+            if d.complete: complete = complete + 1
+        # @capture(exec): directory count and completeness
+        step("Observe two complete directories")
+        expect(dirs.len()).to_equal(2)  # oracle: a/ and b/
+        expect(complete).to_equal(2)  # oracle: no guard directive is unevaluable
+
     it "carries function attributes into facts so attr(...) selectors match":
+        # @req REQ-AOP-MATCHDRV-001
+        step("Build facts for a module with two @logged functions, one of them a forwarder")
         val src = "@logged\nfn sv_impl(n: i64) -> i64:\n    n\n\n@logged\nfn sv_view(n: i64) -> i64:\n    sv_impl(n)\n\nfn plain_view(n: i64) -> i64:\n    sv_impl(n)\n"
         val m: Dict<text, HirModule> = {"am_c": lower(src, "c/am_c.spl", "am_c")}
         val dirs = aop_directory_facts_from_hir_v1(m, no_guards())
         val r = pointcut_match_shard_compute_v1(pointcut_selector_parse_v1("attr(logged)"), dirs[0])
+        # @capture(exec): matched join point ids
+        step("Observe only the @logged forwarder matches")
         expect(r.sorted_matching_ids).to_equal(["am_c::sv_view"])
+
     it "a real @when flip changes only that directory's guard root":
+        # @req REQ-AOP-MATCHDRV-001
+        step("Build facts with b/'s guard on, then off")
         val m = modules_with(ADVICE_V1, OTHER)
         val on_src = "@when(true):\nfn g():\n    pass\n@end\n"
         val off_src = "@when(false):\nfn g():\n    pass\n@end\n"
         val on = aop_directory_facts_from_hir_v1(m, {"a/am_a.spl": "", "b/am_b.spl": on_src})
         val off = aop_directory_facts_from_hir_v1(m, {"a/am_a.spl": "", "b/am_b.spl": off_src})
         var changed = 0
+        var complete = 0
         for i in 0..on.len():
-            expect(on[i].complete).to_equal(true)
+            if on[i].complete: complete = complete + 1
             if on[i].facts_key != off[i].facts_key:
                 changed = changed + 1
-        expect(changed).to_equal(1)
+        # @capture(exec): completeness and changed facts keys
+        step("Observe every directory stays complete and exactly one facts key changes")
+        expect(complete).to_equal(2)  # oracle: both guards are evaluable
+        expect(changed).to_equal(1)  # oracle: only b/ holds the flipped guard
+
+    it "an unevaluable or unreadable guard source makes its directory incomplete":
+        # @req REQ-AOP-MATCHDRV-001
+        step("Build facts with an unknown @when atom in a/, then with no in-memory sources at all")
+        val bad = aop_directory_facts_from_hir_v1(modules_with(ADVICE_V1, OTHER),
+            {"a/am_a.spl": "@when(no_such_atom_xyz):\nfn g():\n    pass\n@end\n", "b/am_b.spl": ""})
+        val unread = aop_directory_facts_from_hir_v1(modules_with(ADVICE_V1, OTHER), {})
+        var bad_incomplete = 0
+        for d in bad:
+            if not d.complete: bad_incomplete = bad_incomplete + 1
+        var unread_incomplete = 0
+        for d in unread:
+            if not d.complete: unread_incomplete = unread_incomplete + 1
+        # @capture(exec): incomplete directory counts
+        step("Observe one incomplete directory for the bad atom and two for the unreadable fixture paths")
+        expect(bad_incomplete).to_equal(1)  # oracle: only a/ has the unknown atom
+        expect(unread_incomplete).to_equal(2)  # oracle: neither fixture path exists on disk
+
+    it "groups modules whose paths have no directory under one empty scope":
+        # @req REQ-AOP-MATCHDRV-001
+        step("Build facts for two modules lowered from bare file names")
+        val m: Dict<text, HirModule> = {"am_flat": lower(FORWARDER, "am_flat.spl", "am_flat"),
+            "am_flat2": lower(OTHER, "am_flat2.spl", "am_flat2")}
+        val dirs = aop_directory_facts_from_hir_v1(m, {"am_flat.spl": "", "am_flat2.spl": ""})
+        # @capture(exec): directory scope ids and members
+        step("Observe one directory with the empty scope id holding both files")
+        expect(dirs.len()).to_equal(1)  # oracle: both modules share the empty directory
+        expect(dirs[0].scope_id).to_equal("")
+        expect(dirs[0].sorted_member_files.len()).to_equal(2)  # oracle: am_flat.spl and am_flat2.spl
+
+describe "AOP match-cache driver: cached weave and fallback":
+    it "weaves like the legacy path and reuses shards on an advice-body edit":
+        # @req REQ-AOP-MATCHDRV-002
+        step("Weave once, then weave again after editing only the advice body")
+        val state = ready_state()
+        val m1 = modules_with(ADVICE_V1, OTHER)
+        val diagnostics = validate_aspect_contracts(m1)
+        val first = aop_weave_with_match_cache_v1(state, m1)
+        val misses_after_first = state.shard_misses
+        val hits_after_first = state.shard_hits
+        val second = aop_weave_with_match_cache_v1(state, modules_with(ADVICE_V2, OTHER))
+        # @capture(exec): weave counts and shard counters
+        step("Observe the second weave hits every shard")
+        expect(diagnostics.len()).to_equal(0)  # oracle: all obligations are declared
+        expect(first).to_equal(1)  # oracle: one forwarder named submit_view
+        expect(misses_after_first).to_equal(2)  # oracle: one shard per directory, all cold
+        expect(hits_after_first).to_equal(0)  # oracle: the cache started empty
+        expect(second).to_equal(1)  # oracle: same forwarder, same claim
+        expect(state.shard_misses).to_equal(2)  # oracle: directory facts and selector are unchanged
+        expect(state.shard_hits).to_equal(2)  # oracle: both shards reused
+        expect(state.fallbacks).to_equal(0)  # oracle: every directory is complete
+
+    it "a new matching forwarder in one directory misses only that shard":
+        # @req REQ-AOP-MATCHDRV-002
+        step("Weave, then add a second submit_view forwarder in b/ and weave again")
+        val state = ready_state()
+        val first = aop_weave_with_match_cache_v1(state, modules_with(ADVICE_V1, OTHER))
+        val grown = aop_weave_with_match_cache_v1(state, modules_with(ADVICE_V1, OTHER + "\n" + FORWARDER))
+        # @capture(exec): weave counts and shard counters
+        step("Observe a/ hits, b/ misses, and both forwarders are woven")
+        expect(first).to_equal(1)  # oracle: one forwarder before the edit
+        expect(grown).to_equal(2)  # oracle: a/ and b/ each own one submit_view
+        expect(state.shard_hits).to_equal(1)  # oracle: a/ is unchanged
+        expect(state.shard_misses).to_equal(3)  # oracle: two cold shards plus b/'s new facts
+
     it "an unevaluable @when makes the directory incomplete so the weave falls back":
+        # @req REQ-AOP-MATCHDRV-002
+        step("Weave with an unknown @when atom in a/")
         val state = AopMatchDriverStateV1.create()
         state.sources = {"a/am_a.spl": "@when(no_such_atom_xyz):\nfn g():\n    pass\n@end\n", "b/am_b.spl": ""}
-        expect(aop_weave_with_match_cache_v1(state, modules_with(ADVICE_V1, OTHER))).to_equal(1)
-        expect(state.fallbacks).to_equal(1)
-        val dirs = aop_directory_facts_from_hir_v1(modules_with(ADVICE_V1, OTHER), state.sources)
-        var incomplete = 0
-        for d in dirs:
-            if not d.complete:
-                incomplete = incomplete + 1
-        expect(incomplete).to_equal(1)
+        val woven = aop_weave_with_match_cache_v1(state, modules_with(ADVICE_V1, OTHER))
+        # @capture(exec): weave count and fallbacks
+        step("Observe the weave still fires and records one fallback")
+        expect(woven).to_equal(1)  # oracle: fallback visits every module, legacy result
+        expect(state.fallbacks).to_equal(1)  # oracle: a/'s shard is not cacheable
 
-    it "visits the full existing weave when production capture is unavailable":
+    it "does nothing when no forward advice is registered":
+        # @req REQ-AOP-MATCHDRV-002
+        step("Weave modules that declare no advice")
+        val state = ready_state()
+        val woven = aop_weave_with_match_cache_v1(state, {"am_b": lower(OTHER, "b/am_b.spl", "am_b")})
+        # @capture(exec): weave count and shard counters
+        step("Observe no weave and no shard acquisition")
+        expect(woven).to_equal(0)  # oracle: no claims
+        expect(state.shard_misses).to_equal(0)  # oracle: the loop returns before building facts
+
+describe "AOP match-cache driver: selector plans":
+    it "rejects a non-positive plan capacity":
+        # @req REQ-AOP-MATCHDRV-003
+        step("Create driver state with capacity 0 and with capacity 1")
+        val zero = AopMatchDriverStateV1.create_with_selector_capacity(0)
+        val one = AopMatchDriverStateV1.create_with_selector_capacity(1)
+        # @capture(exec): creation results
+        step("Observe 0 is refused and 1 is accepted")
+        expect(zero.is_err()).to_equal(true)
+        expect(zero.unwrap_err()).to_equal("selector-plan-capacity-invalid")
+        expect(one.is_ok()).to_equal(true)
+
+    it "reuses an exact plan, keeps the first spelling of an alias, and evicts the oldest at capacity":
+        # @req REQ-AOP-MATCHDRV-003
+        step("Acquire a selector twice, then a whitespace alias of it")
         val state = AopMatchDriverStateV1.create()
-        state.sources = no_guards()
-        val modules = modules_with(ADVICE_V1, OTHER)
-        expect(aop_weave_with_match_cache_v1(state, modules, Some([]))).to_equal(1)
-        expect(state.shard_misses).to_equal(0)
-        expect(state.shard_hits).to_equal(0)
+        val first = aop_selector_plan_acquire_v1(state, "submit_view")
+        val again = aop_selector_plan_acquire_v1(state, "submit_view")
+        val alias = aop_selector_plan_acquire_v1(state, "  submit_view  ")
+        step("With capacity 1, acquire two different selectors")
+        val small = AopMatchDriverStateV1.create_with_selector_capacity(1).unwrap()
+        val _a = aop_selector_plan_acquire_v1(small, "submit_view")
+        val _b = aop_selector_plan_acquire_v1(small, "other_view")
+        # @capture(exec): plan counters and retained keys
+        step("Observe one exact hit, a canonical alias, and one eviction")
+        expect(again.selector_digest).to_equal(first.selector_digest)
+        expect(state.selector_plan_hits).to_equal(1)  # oracle: the second exact spelling
+        expect(state.selector_parse_count).to_equal(2)  # oracle: the alias is a new key and is parsed
+        expect(alias.source).to_equal("submit_view")
+        expect(small.selector_plan_evictions).to_equal(1)  # oracle: the second insert exceeds capacity 1
+        expect(small.selector_plan_keys.len()).to_equal(1)  # oracle: the capacity
+
+describe "AOP match-cache driver: snapshots and plugin acquisition":
+    it "visits the full existing weave when production capture is unavailable":
+        # @req REQ-AOP-MATCHDRV-004
+        step("Weave with an empty snapshot list")
+        val state = ready_state()
+        val woven = aop_weave_with_match_cache_v1(state, modules_with(ADVICE_V1, OTHER), Some([]))
+        # @capture(exec): weave count and shard counters
+        step("Observe the legacy weave and no shard acquisition")
+        expect(woven).to_equal(1)  # oracle: fallback visits every module
+        expect(state.shard_misses).to_equal(0)  # oracle: no snapshot, no directory to acquire
+        expect(state.shard_hits).to_equal(0)  # oracle: no snapshot, no directory to acquire
 
     it "consumes captured facts without rereading a changed guard source":
+        # @req REQ-AOP-MATCHDRV-004
+        step("Capture snapshots, then poison the mutable source map and weave from the snapshots")
         val state = AopMatchDriverStateV1.create()
         val modules = modules_with(ADVICE_V1, OTHER)
-        val facts = aop_directory_facts_from_hir_v1(modules, no_guards())
-        var snapshots: [DirectoryTldrSourceSnapshotV2] = []
-        for directory in facts:
-            snapshots.push(DirectoryTldrSourceSnapshotV2(scope_id: directory.scope_id,
-                inventory_digest: "a".repeat(64), declared_producer_digest: "b".repeat(64), executing_image_digest: "e".repeat(64),
-                file_tldr_root_digest: "c".repeat(64), facts: directory))
-        # The capture owner has already frozen source input. The consumer must
-        # not rebuild a different semantic snapshot from this mutable map.
+        val snapshots = snapshots_of(aop_directory_facts_from_hir_v1(modules, no_guards()), "e".repeat(64))
         state.sources = {"a/am_a.spl": "@when(unknown_atom):\nfn g():\n    pass\n@end\n"}
-        expect(aop_weave_with_match_cache_v1(state, modules, Some(snapshots))).to_equal(1)
-        expect(state.fallbacks).to_equal(0)
+        val woven = aop_weave_with_match_cache_v1(state, modules, Some(snapshots))
+        # @capture(exec): weave count and fallbacks
+        step("Observe the weave uses the frozen facts without falling back")
+        expect(woven).to_equal(1)  # oracle: one forwarder named submit_view
+        expect(state.fallbacks).to_equal(0)  # oracle: the snapshots cover every module
 
-    it "does not treat a directory subset as complete snapshot coverage":
-        val state = AopMatchDriverStateV1.create()
+    it "does not treat a directory subset or a duplicate scope as complete snapshot coverage":
+        # @req REQ-AOP-MATCHDRV-004
+        step("Weave from one directory's snapshot only, then from a set listing one scope twice")
         val modules = modules_with(ADVICE_V1, OTHER)
         val facts = aop_directory_facts_from_hir_v1(modules, no_guards())
-        val partial = DirectoryTldrSourceSnapshotV2(scope_id: facts[0].scope_id,
-            inventory_digest: "a".repeat(64), declared_producer_digest: "b".repeat(64), executing_image_digest: "e".repeat(64),
-            file_tldr_root_digest: "c".repeat(64), facts: facts[0])
-        expect(aop_weave_with_match_cache_v1(state, modules, Some([partial]))).to_equal(1)
+        val partial_state = AopMatchDriverStateV1.create()
+        val partial = aop_weave_with_match_cache_v1(partial_state, modules, Some([snapshot_of(facts[0], "e".repeat(64))]))
+        val dup_state = AopMatchDriverStateV1.create()
+        val twice = snapshots_of(facts, "e".repeat(64)) + [snapshot_of(facts[0], "e".repeat(64))]
+        val dup = aop_weave_with_match_cache_v1(dup_state, modules_with(ADVICE_V1, OTHER), Some(twice))
+        # @capture(exec): weave counts and fallbacks
+        step("Observe both still weave through the fallback")
+        expect(partial).to_equal(1)  # oracle: fallback visits every module
+        expect(partial_state.fallbacks > 0).to_equal(true)
+        expect(dup).to_equal(1)  # oracle: fallback visits every module
+        expect(dup_state.fallbacks > 0).to_equal(true)
 
     it "falls back when a snapshot lacks executing-image identity":
+        # @req REQ-AOP-MATCHDRV-004
+        step("Weave from snapshots whose executing image digest is empty")
         val state = AopMatchDriverStateV1.create()
         val modules = modules_with(ADVICE_V1, OTHER)
-        val facts = aop_directory_facts_from_hir_v1(modules, no_guards())
-        var snapshots: [DirectoryTldrSourceSnapshotV2] = []
-        for directory in facts:
-            snapshots.push(DirectoryTldrSourceSnapshotV2(scope_id: directory.scope_id,
-                inventory_digest: "a".repeat(64), declared_producer_digest: "b".repeat(64),
-                executing_image_digest: "", file_tldr_root_digest: "c".repeat(64), facts: directory))
-        expect(aop_weave_with_match_cache_v1(state, modules, Some(snapshots))).to_equal(1)
-        expect(state.shard_misses).to_equal(0)
+        val snapshots = snapshots_of(aop_directory_facts_from_hir_v1(modules, no_guards()), "")
+        val woven = aop_weave_with_match_cache_v1(state, modules, Some(snapshots))
+        # @capture(exec): weave count, shard counters and fallbacks
+        step("Observe no shard is acquired and the weave falls back")
+        expect(woven).to_equal(1)  # oracle: fallback visits every module
+        expect(state.shard_misses).to_equal(0)  # oracle: no snapshot passes the structural check
         expect(state.fallbacks > 0).to_equal(true)
+
+    it "checks a snapshot structurally against the live directory facts":
+        # @req REQ-AOP-MATCHDRV-004
+        step("Build a/'s live facts plus variants with a guard flip, an extra member file and an unevaluable guard")
+        val g_on = "@when(true):\nfn g():\n    pass\n@end\n"
+        val live = a_facts(modules_with(ADVICE_V1, OTHER), {"a/am_a.spl": g_on, "b/am_b.spl": ""})
+        val flipped = a_facts(modules_with(ADVICE_V1, OTHER), {"a/am_a.spl": "@when(false):\nfn g():\n    pass\n@end\n", "b/am_b.spl": ""})
+        var grown_modules = modules_with(ADVICE_V1, OTHER)
+        grown_modules["am_a2"] = lower(OTHER, "a/am_a2.spl", "am_a2")
+        val grown = a_facts(grown_modules, {"a/am_a.spl": g_on, "a/am_a2.spl": "", "b/am_b.spl": ""})
+        val partial = a_facts(modules_with(ADVICE_V1, OTHER), {"a/am_a.spl": "@when(no_such_atom_xyz):\nfn g():\n    pass\n@end\n", "b/am_b.spl": ""})
+        val good = snapshot_of(live, "e".repeat(64))
+        val img = "e".repeat(64)
+        step("Compare the good snapshot and one snapshot broken in each field against the live facts")
+        val other_scope = aop_directory_facts_from_hir_v1(modules_with(ADVICE_V1, OTHER), no_guards())
+        val b_dir = if other_scope[0].scope_id == "b": other_scope[0] else: other_scope[1]
+        val bad_inventory = DirectoryTldrSourceSnapshotV2(scope_id: "a", inventory_digest: "x", declared_producer_digest: HEX_A,
+            executing_image_digest: img, file_tldr_root_digest: HEX_A, facts: live)
+        val bad_producer = DirectoryTldrSourceSnapshotV2(scope_id: "a", inventory_digest: HEX_A, declared_producer_digest: "x",
+            executing_image_digest: img, file_tldr_root_digest: HEX_A, facts: live)
+        val bad_root = DirectoryTldrSourceSnapshotV2(scope_id: "a", inventory_digest: HEX_A, declared_producer_digest: HEX_A,
+            executing_image_digest: img, file_tldr_root_digest: "x", facts: live)
+        # @capture(exec): structural verdicts
+        step("Observe only the matching, well-formed snapshot passes")
+        expect(aop_directory_snapshot_matches_v2(good, live)).to_equal(true)
+        expect(aop_directory_snapshot_matches_v2(good, b_dir)).to_equal(false)
+        expect(aop_directory_snapshot_matches_v2(good, flipped)).to_equal(false)
+        expect(aop_directory_snapshot_matches_v2(good, grown)).to_equal(false)
+        expect(aop_directory_snapshot_matches_v2(good, partial)).to_equal(false)
+        expect(aop_directory_snapshot_matches_v2(snapshot_of(partial, img), partial)).to_equal(false)
+        expect(aop_directory_snapshot_matches_v2(snapshot_of(live, "not-a-digest"), live)).to_equal(false)
+        expect(aop_directory_snapshot_matches_v2(bad_inventory, live)).to_equal(false)
+        expect(aop_directory_snapshot_matches_v2(bad_producer, live)).to_equal(false)
+        expect(aop_directory_snapshot_matches_v2(bad_root, live)).to_equal(false)
+
+    it "acquires a builtin-provider match, reuses its instance, and refuses an unsupported selector":
+        # @req REQ-AOP-MATCHDRV-004
+        step("Acquire the builtin forward match twice for the same directory, then with a malformed selector and provider")
+        val state = AopMatchDriverStateV1.create()
+        val facts = aop_directory_facts_from_hir_v1(modules_with(ADVICE_V1, OTHER), no_guards())
+        val a_dir = if facts[0].scope_id == "a": facts[0] else: facts[1]
+        val first = aop_builtin_forward_match_acquire_v1(state, HEX_A, "submit_view", a_dir, "r1")
+        val again = aop_builtin_forward_match_acquire_v1(state, HEX_A, "submit_view", a_dir, "r2")
+        val unsupported = aop_builtin_forward_match_acquire_v1(state, HEX_A, "attr(", a_dir, "r3")
+        val bad_provider = aop_builtin_forward_match_acquire_v1(state, "xyz", "submit_view", a_dir, "r4")
+        # @capture(exec): acquisition results
+        step("Observe a cold then warm instance with the matched id, and two refusals")
+        expect(first.is_ok()).to_equal(true)
+        expect(first.unwrap().instance_hit).to_equal(false)
+        expect(first.unwrap().shard.sorted_matching_ids).to_equal(["am_a::submit_view"])
+        expect(again.unwrap().instance_hit).to_equal(true)
+        expect(unsupported.unwrap_err()).to_equal("plugin-match-incomplete")
+        expect(bad_provider.is_err()).to_equal(true)
