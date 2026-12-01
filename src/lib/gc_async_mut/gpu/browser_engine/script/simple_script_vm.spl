@@ -357,12 +357,21 @@ fn _ss_select_by_index(node: BeDomNode, target_idx: i64) -> BeDomNode:
 fn _ss_is_ident_byte(b: i64) -> bool:
     (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
 
-# Real-Simple constructs this VM cannot run. A statement line that begins with
-# one of them stops the script: evaluating it as an unknown name would run
-# every `match` arm in order and make `break` a no-op.
+# Real-Simple constructs this VM cannot run. A statement line whose first
+# word is one of them stops the script: evaluating it as an unknown name would
+# run every `match` arm in order, run a `pub` or `try` body unconditionally,
+# and make `break` a no-op. The word must end at a non-identifier byte, so
+# `match(x):` and `match x == 1:` are caught and `matcher` is not.
 fn _ss_unsupported_keyword(line: text) -> text:
-    for word in ["match", "class", "struct", "enum", "impl", "trait", "use", "import", "break", "continue"]:
-        if line == word or line.starts_with(word + " "):
+    val n = line.byte_len()
+    var end: i64 = 0
+    while end < n and _ss_is_ident_byte(line.byte_at(end)):
+        end = end + 1
+    if end == 0:
+        return ""
+    val first = line.substring(0, end)
+    for word in ["match", "class", "struct", "enum", "impl", "trait", "use", "import", "break", "continue", "pub", "loop", "try", "catch"]:
+        if first == word:
             return word
     ""
 
@@ -1088,13 +1097,14 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
 # `_exec_block` and `_exec_assignment`.
 fn _ss_plan_stmt(line: text) -> SimpleScriptStmtPlan:
     var plan = SimpleScriptStmtPlan(kind: SS_S_EXPR, declare_local: false, op: "", lhs: "", rhs: "", target: SS_T_VAR, recv: "", prop: "")
+    val unsupported = _ss_unsupported_keyword(line)
+    if unsupported != "":
+        plan.kind = SS_S_UNSUPPORTED
+        plan.op = unsupported
+        return plan
     val stmt_has_decl = line.starts_with("val ") or line.starts_with("var ")
     val stmt_mask = if stmt_has_decl: SS_OP_EQ else: _ss_top_level_op_mask(line)
     if not (stmt_has_decl or (stmt_mask & SS_OP_EQ) != 0):
-        val unsupported = _ss_unsupported_keyword(line)
-        if unsupported != "":
-            plan.kind = SS_S_UNSUPPORTED
-            plan.op = unsupported
         return plan
     val eq_pos = if stmt_has_decl: -1 else: _ss_find_top_level_char(line, "=", false)
     var is_cmp_eq = false
