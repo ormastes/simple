@@ -1,3 +1,24 @@
+"""
+## Purpose and audience
+Descriptor-pinned cache gateway acceptance for compiler-cache maintainers. The fixture
+uses canonical absolute, exclusively claimed roots while retaining the original
+positive and hostile-input oracles. This is test portability debt repair.
+
+## Operator workflow
+Review and admit a supported descriptor-bound cache host provider before running
+this spec. Inspect the original typed root/publication failure before any
+secondary digest or readback assertion. Preserve the owned fixture on failure.
+
+## Compatibility and limitations
+Functional status is UNVERIFIED. The selected P1 Windows producer6a34e043
+(recorded source156d68b87ed07d900f0ee4b354a390bd026bf5f0) has an explicitly
+unsupported cache-host authority seam. These known unsupported cases have not
+been rerun. NativeC Windows implementation presence is not RC71 qualification;
+a supported NativeC provider and immutable candidate binding remain pending.
+No permission bypass, fallback, production API change or in-development product
+tag is introduced. Current manual generation is source metadata, not testPASS.
+Tracking: doc/08_tracking/bug/cache_authority_fixture_roots_nonportable_2026_12_01.md
+"""
 # @req REQ-CSM-001 REQ-CSM-003 REQ-CSM-006
 # @cover src/compiler/80.driver/cache/gateway/cache_gateway_adapter.spl 85%
 # @cover src/compiler/80.driver/cache/cas/verified_cas_store.spl 85%
@@ -22,7 +43,22 @@ use common.cache_host_authority_v1.{cache_host_open_root_v1,
     cache_host_reader_gc_begin_v1, cache_host_reader_gc_end_v1,
     cache_host_close_root_v1}
 
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use app.io.file_ops.{path_absolute}
+use std.nogc_sync_mut.io.dir_ops.{is_dir, dir_is_real_no_follow}
+use std.nogc_sync_mut.io.file_ops.{file_create_exclusive, file_exists, file_delete}
+
 extern fn rt_getpid() -> i64
+
+# Own only a newly claimed absolute fixture root; preserve preexisting paths.
+fn gateway_reader_owned_root(suffix: text) -> Result<text, text>:
+    val root = path_absolute(get_temp_dir() + "/simple-gateway_reader-{rt_getpid()}-" + suffix).replace("\\", "/")
+    if file_exists(root) or is_dir(root) or not file_create_exclusive(root + ".claim", "owned cache fixture\n"):
+        return Err("existing cache fixture must be preserved")
+    if not dir_create_all(root) or not dir_is_real_no_follow(root):
+        return Err("owned cache fixture root creation failed")
+    Ok(root)
+
 
 fn digest(ch: text) -> text: ch.repeat(64)
 
@@ -39,9 +75,7 @@ fn gateway(root: text, catalog: CacheCatalogProjectionV1,
 describe "descriptor-pinned cache gateway":
     it "serves only a canonical object whose catalog generation and manifest match":
         step("Publish canonical bytes, pin one even generation, and verify the descriptor-backed hit")
-        val root = "/tmp/simple-cache-gateway-reader-{rt_getpid()}"
-        dir_remove_all(root)
-        expect(dir_create_all(root)).to_equal(true)
+        val root = gateway_reader_owned_root("reader").unwrap()
         val envelope = canonical_cache_encode_envelope_v1(
             canonical_cache_kind_source_blob_v1(), 1, [1, 2, 3])
         val object = verified_cas_put_v1(root, "source_blob", envelope).unwrap()
@@ -57,12 +91,11 @@ describe "descriptor-pinned cache gateway":
         expect(hit.canonical_bytes).to_equal(envelope)
         expect(subject.release_direct_read_pin(pin).is_ok()).to_equal(true)
         dir_remove_all(root)
+        expect(file_delete(root + ".claim")).to_equal(true)
 
     it "rejects corruption, forged and expired pins, generation changes, and odd GC admission":
         step("Exercise every fail-closed reader authority boundary")
-        val root = "/tmp/simple-cache-gateway-reader-hostile-{rt_getpid()}"
-        dir_remove_all(root)
-        expect(dir_create_all(root)).to_equal(true)
+        val root = gateway_reader_owned_root("hostile").unwrap()
         val envelope = canonical_cache_encode_envelope_v1(
             canonical_cache_kind_source_blob_v1(), 1, [7, 8, 9])
         val object = verified_cas_put_v1(root, "source_blob", envelope).unwrap()
@@ -125,7 +158,8 @@ describe "descriptor-pinned cache gateway":
         expect(subject.get_verified("source_blob", object,
             CacheLimitsV1(max_bytes: 1024, max_entries: 1), fresh).is_err()).to_equal(true)
         dir_remove_all(root)
+        expect(file_delete(root + ".claim")).to_equal(true)
 
     it "keeps native_object fail closed until a canonical codec tag exists":
-        val root = "/tmp/simple-cache-gateway-native-object-{rt_getpid()}"
+        val root = path_absolute(get_temp_dir() + "/simple-cache-gateway-native-object-{rt_getpid()}")
         expect(verified_cas_object_path_v1(root, "native_object", digest("a")).is_err()).to_equal(true)

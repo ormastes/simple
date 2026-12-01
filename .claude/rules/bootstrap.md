@@ -467,6 +467,11 @@ installs atomically to the gitignored `bin/local/simple.exe` (point
 `SIMPLE_BINARY` at it); `--in-place` overwrites the tracked `bin/simple.exe`
 and warns not to commit it. A locked target fails with exit 1 and no temp
 left behind. The seed source revision goes to the untracked `<dest>.seed-rev`.
+`SEED_FEATURES=vulkan,cuda` (comma-separated `simple-driver` cargo features,
+default none, recorded in `<dest>.seed-features`) builds a seed whose hosted
+`test` runs the GPU specs; the bootstrap script itself never passes GPU
+features, and a self-hosted binary reaches GPU through the provider DSOs
+(`doc/05_design/gpu_dynamic_backend_provider.md`), not seed features.
 `--check` reports FRESH/STALE/DIRTY/UNKNOWN against the last commit and any
 uncommitted change under `src/compiler_rust`/`src/runtime` (exit 0/1/1/2;
 setup.shs prints it); `--selftest` runs 8 fixtures.

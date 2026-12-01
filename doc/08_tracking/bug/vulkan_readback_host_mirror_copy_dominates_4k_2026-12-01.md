@@ -1,6 +1,6 @@
 # Vulkan full-frame readback spends its time copying into the host mirror (2026-12-01)
 
-**Status:** PARTLY FIXED (2026-12-01, `work/vulkan-readback-inplace-20261201`), P2 perf.
+**Status:** OPEN (P2) — perf. Backend part fixed 2026-12-01 (`work/vulkan-readback-inplace-20261201`).
 The backend no longer copies or retains a frame, and a kept frame can no
 longer change. The acceptance below (4K <= software, flat RSS) is met ONLY
 when the caller releases each frame; no product caller does today, and for

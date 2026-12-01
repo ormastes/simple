@@ -1464,22 +1464,25 @@ class FontAtlasPark:
 # `quads` point into the atlas of `owner` (its park key), so an entry is
 # dropped when THAT atlas is wiped or its park evicted, and only then: a run
 # of a parked face stays good while another face's atlas resets.
-# Past FONT_STAGED_RUN_CACHE_LIMIT runs or FONT_STAGED_RUN_CACHE_BYTES the
-# least recently used half is evicted (`_evict_staged_runs`), never the whole
+# Past FONT_STAGED_RUN_CACHE_LIMIT runs or FONT_STAGED_RUN_CACHE_COVERAGE the
+# least recently used half (by count) is evicted (`_evict_staged_runs`), never the whole
 # cache: dropping it whole made a page with more runs than the limit restage
 # every run on every frame.
 class FontStagedRun:
     key: text
     owner: text
-    # Pixel bytes the quads cover: sum of width * height * 4.
-    bytes: i64
+    # Screen coverage of the quads, in RGBA bytes: sum of width * height * 4.
+    # Not heap: no pixel is copied per run, and a cell drawn by many runs is
+    # counted once per run.
+    coverage: i64
     advances: [i32]
     quads: [FontRenderQuad]
 
 pub val FONT_STAGED_RUN_CACHE_LIMIT: i64 = 4096
-# Cap on the summed `FontStagedRun.bytes` of the kept runs. 64 MiB covers
-# twice the pixels of a 3840x2160 frame.
-pub val FONT_STAGED_RUN_CACHE_BYTES: i64 = 64 * 1024 * 1024
+# Cap on the summed `FontStagedRun.coverage` of the kept runs: 64 MiB of RGBA
+# coverage is twice the area of a 3840x2160 frame. It bounds how much screen
+# the kept runs draw, not their heap (quads, advances and key text).
+pub val FONT_STAGED_RUN_CACHE_COVERAGE: i64 = 64 * 1024 * 1024
 
 fn font_atlas_park_key(font_identity: text, face_generation: i64) -> text:
     "font-atlas-park-v1|" + font_identity.len().to_string() + ":" + font_identity +
@@ -1622,10 +1625,10 @@ class FontRenderer:
     staged_runs: [FontStagedRun] = []
     staged_run_index: Dict<text, i64> = {}
     # `staged_run_clock` value at the last stage or reuse of each run (LRU
-    # age), parallel to `staged_runs`; and the summed bytes of the kept runs.
+    # age), parallel to `staged_runs`; and the summed coverage of the kept runs.
     staged_run_used: [i64] = []
     staged_run_clock: i64 = 0
-    staged_run_bytes: i64 = 0
+    staged_run_coverage: i64 = 0
     # Boolean-only native diagnostic receipts for the array-bearing batch
     # boundary. They distinguish local quad production, inbound aggregate
     # transport, and final staged-field storage without returning an aggregate
@@ -1662,7 +1665,7 @@ class FontRenderer:
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
             atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
-            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_bytes: 0
+            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_coverage: 0
         )
         renderer
 
@@ -1679,7 +1682,7 @@ class FontRenderer:
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
             atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
-            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_bytes: 0
+            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_coverage: 0
         )
         renderer
 
@@ -1704,7 +1707,7 @@ class FontRenderer:
             atlas_xs: [], atlas_ys: [], atlas_widths: [], atlas_heights: [],
             atlas_cursor_x: 0, atlas_cursor_y: 0, atlas_row_height: 0,
             atlas_generation: 0, atlas_face_generation: -1, atlas_font_identity: "",
-            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_bytes: 0
+            staged_runs: [], staged_run_index: {}, staged_run_used: [], staged_run_clock: 0, staged_run_coverage: 0
         )
         renderer
 
@@ -4445,15 +4448,32 @@ class FontRenderer:
     me _keep_staged_run(key: text, advance_widths: [i32]):
         if not self.staged_valid or self.staged_atlas_overflow or self.staged_reject_reason != "":
             return
-        var bytes: i64 = 0
+        var coverage: i64 = 0
         for q in self.staged_quads:
-            bytes = bytes + q.width.to_i64() * q.height.to_i64() * 4
-        if bytes > FONT_STAGED_RUN_CACHE_BYTES:
+            coverage = coverage + q.width.to_i64() * q.height.to_i64() * 4
+        if coverage > FONT_STAGED_RUN_CACHE_COVERAGE:
             return
-        # A run kept with other advances is replaced: drop the old entry.
-        if self.staged_run_index.contains_key(key):
-            self._retain_staged_runs(key, key, -1, false)
-        while self.staged_runs.len() > 0 and (self.staged_runs.len() >= FONT_STAGED_RUN_CACHE_LIMIT or self.staged_run_bytes + bytes > FONT_STAGED_RUN_CACHE_BYTES):
+        # A run kept with other advances is replaced in its slot.
+        if val slot = self.staged_run_index.get(key):
+            self.staged_run_clock = self.staged_run_clock + 1
+            # Taken off the fields so the stores do not copy the lists
+            # (bug=interpreter_field_array_write_span_copies_whole_array_2026-11-23).
+            var runs = self.staged_runs
+            var used = self.staged_run_used
+            self.staged_runs = []
+            self.staged_run_used = []
+            val replaced = runs[slot].coverage
+            runs[slot] = FontStagedRun(key: key, owner: self.atlas_active_park_key, coverage: coverage, advances: advance_widths, quads: self.staged_quads)
+            used[slot] = self.staged_run_clock
+            self.staged_runs = runs
+            self.staged_run_used = used
+            self.staged_run_coverage = self.staged_run_coverage - replaced + coverage
+            # It is now the newest run, so an eviction never takes it while
+            # another run is kept, and alone it fits the cap (checked above).
+            while self.staged_runs.len() > 1 and self.staged_run_coverage > FONT_STAGED_RUN_CACHE_COVERAGE:
+                self._evict_staged_runs()
+            return
+        while self.staged_runs.len() > 0 and (self.staged_runs.len() >= FONT_STAGED_RUN_CACHE_LIMIT or self.staged_run_coverage + coverage > FONT_STAGED_RUN_CACHE_COVERAGE):
             self._evict_staged_runs()
         self.staged_run_clock = self.staged_run_clock + 1
         var runs = self.staged_runs
@@ -4463,56 +4483,76 @@ class FontRenderer:
         self.staged_run_used = []
         self.staged_run_index = {}
         index[key] = runs.len()
-        runs = runs.push(FontStagedRun(key: key, owner: self.atlas_active_park_key, bytes: bytes, advances: advance_widths, quads: self.staged_quads))
+        runs = runs.push(FontStagedRun(key: key, owner: self.atlas_active_park_key, coverage: coverage, advances: advance_widths, quads: self.staged_quads))
         used = used.push(self.staged_run_clock)
         self.staged_runs = runs
         self.staged_run_used = used
         self.staged_run_index = index
-        self.staged_run_bytes = self.staged_run_bytes + bytes
+        self.staged_run_coverage = self.staged_run_coverage + coverage
 
-    # Evict the least recently used half of the kept runs by age: every run
-    # used at or before the midpoint of the oldest and newest use. One pass
-    # (no sort), and it always frees the oldest run.
+    # Evict the least recently used half of the kept runs by count: the
+    # oldest `n / 2` (at least one). Uses are distinct clock values, so the
+    # last use of the `n / 2`-th oldest run, found by bisecting the clock range
+    # (no sort), drops exactly that many. An age-range midpoint freed a single
+    # run when one ancient run sat among recent ones.
     me _evict_staged_runs():
         val used = self.staged_run_used
         if used.len() == 0:
             return
-        var oldest = used[0]
-        var newest = used[0]
+        val want = if used.len() > 1: used.len() / 2 else: 1
+        var lo = used[0]
+        var hi = used[0]
         for u in used:
-            if u < oldest:
-                oldest = u
-            if u > newest:
-                newest = u
-        self._retain_staged_runs("", "", oldest + (newest - oldest) / 2, false)
+            if u < lo:
+                lo = u
+            if u > hi:
+                hi = u
+        while lo < hi:
+            val mid = lo + (hi - lo) / 2
+            var at_or_before: i64 = 0
+            for u in used:
+                if u <= mid:
+                    at_or_before = at_or_before + 1
+            if at_or_before >= want:
+                hi = mid
+            else:
+                lo = mid + 1
+        self._retain_staged_runs("", "", lo, false)
 
-    # Rebuild the kept runs without those whose key or owner is `drop_a` or
-    # `drop_b`, or last used at or before `used_max` (-1: none by age); all
-    # of them when `drop_all`. A `drop_a`/`drop_b` of "" matches nothing; an
-    # owner key never equals a run key (they have different prefixes).
+    # Rebuild the kept runs without those whose owner is `drop_a` or `drop_b`,
+    # or last used at or before `used_max` (-1: none by age); all of them when
+    # `drop_all`. A `drop_a`/`drop_b` of "" matches nothing. Nothing is rebuilt
+    # when no run matches: every glyph-tile atlas reset (`stage_atlas_tile`)
+    # lands here with only other owners' runs kept.
     me _retain_staged_runs(drop_a: text, drop_b: text, used_max: i64, drop_all: bool):
         val runs = self.staged_runs
         val used = self.staged_run_used
+        var i: i64 = 0
+        var any_dropped = drop_all
+        while i < runs.len() and not any_dropped:
+            val owner = runs[i].owner
+            any_dropped = (drop_a != "" and owner == drop_a) or (drop_b != "" and owner == drop_b) or used[i] <= used_max
+            i = i + 1
+        if not any_dropped:
+            return
         var kept_runs: [FontStagedRun] = []
         var kept_used: [i64] = []
         var index: Dict<text, i64> = {}
-        var bytes: i64 = 0
-        var i: i64 = 0
+        var coverage: i64 = 0
+        i = 0
         while i < runs.len() and not drop_all:
             val run = runs[i]
-            val by_a = drop_a != "" and (run.owner == drop_a or run.key == drop_a)
-            val by_b = drop_b != "" and (run.owner == drop_b or run.key == drop_b)
-            val drop = by_a or by_b or used[i] <= used_max
-            if not drop:
+            val dropped = (drop_a != "" and run.owner == drop_a) or (drop_b != "" and run.owner == drop_b) or used[i] <= used_max
+            if not dropped:
                 index[run.key] = kept_runs.len()
                 kept_runs = kept_runs.push(run)
                 kept_used = kept_used.push(used[i])
-                bytes = bytes + run.bytes
+                coverage = coverage + run.coverage
             i = i + 1
         self.staged_runs = kept_runs
         self.staged_run_used = kept_used
         self.staged_run_index = index
-        self.staged_run_bytes = bytes
+        self.staged_run_coverage = coverage
 
     me _stage_text_with_advances_active(content: text, advance_widths: [i32], color: u32, config: FontRenderConfig, pen_origin_milli: i64, size_milli: i64, letter_milli: i64, word_milli: i64):
         # `natural_advances` must describe the pen the quads were ACTUALLY

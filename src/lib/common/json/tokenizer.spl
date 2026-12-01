@@ -8,6 +8,19 @@
 # - Validation: json_string_escapes_are_valid, json_number_is_valid
 # - Unescaping: json_unescape_string
 
+# One tuple per punctuation/keyword token kind, built once per process and
+# pushed for every such token: tuples are immutable, and a fresh tuple per
+# token was 11 of the 18 heap objects tokenizing a 4-member object.
+val _JSON_TOK_LBRACE: (text, text) = ("LBRACE", "{{")
+val _JSON_TOK_RBRACE: (text, text) = ("RBRACE", "}")
+val _JSON_TOK_LBRACKET: (text, text) = ("LBRACKET", "[")
+val _JSON_TOK_RBRACKET: (text, text) = ("RBRACKET", "]")
+val _JSON_TOK_COLON: (text, text) = ("COLON", ":")
+val _JSON_TOK_COMMA: (text, text) = ("COMMA", ",")
+val _JSON_TOK_TRUE: (text, text) = ("TRUE", "true")
+val _JSON_TOK_FALSE: (text, text) = ("FALSE", "false")
+val _JSON_TOK_NULL: (text, text) = ("NULL", "null")
+
 fn json_skip_whitespace(text: text, pos: i64) -> i64:
     """Skip whitespace characters.
 
@@ -118,18 +131,23 @@ fn _json_number_span_is_valid(s: text, start: i64, end: i64) -> bool:
 fn json_number_is_valid(s: text) -> bool:
     _json_number_span_is_valid(s, 0, s.byte_len())
 
-fn _json_scan_string(text: text, start_after_quote: i64, n: i64) -> (bool, bool, i64):
-    """Scan JSON string body starting after opening quote.
-    Returns (closed, valid_escapes, quote_or_eof_pos)."""
+fn _json_scan_string(text: text, start_after_quote: i64, n: i64) -> i64:
+    """Scan a JSON string body starting after the opening quote.
+    Returns the closing quote position, -1 when the string is unterminated,
+    or -2 when it is closed but holds an invalid escape or control byte.
+    One i64 instead of a (closed, valid, pos) tuple: the tokenizer calls this
+    once per string token and the tuple was a heap allocation each time."""
     var p = start_after_quote
     var valid = true
     while p < n:
         val b = text.byte_at(p)
         if b == 34:
-            return (true, valid, p)
+            if valid:
+                return p
+            return -2
         elif b == 92:
             if p + 1 >= n:
-                return (false, false, n)
+                return -1
             val esc = text.byte_at(p + 1)
             if esc == 34 or esc == 92 or esc == 47 or esc == 98 or esc == 102 or esc == 110 or esc == 114 or esc == 116:
                 p = p + 2
@@ -147,7 +165,7 @@ fn _json_scan_string(text: text, start_after_quote: i64, n: i64) -> (bool, bool,
             p = p + 1
         else:
             p = p + 1
-    (false, valid, n)
+    -1
 
 fn _json_scan_number_end(text: text, start: i64, n: i64) -> i64:
     var p = start
@@ -187,51 +205,51 @@ fn json_tokenize(text: text) -> [(text, text)]:
             break
         val b = text.byte_at(pos)
         if b == 123: # '{'
-            tokens.push(("LBRACE", "{{"))
+            tokens.push(_JSON_TOK_LBRACE)
             pos = pos + 1
         elif b == 125: # '}'
-            tokens.push(("RBRACE", "}"))
+            tokens.push(_JSON_TOK_RBRACE)
             pos = pos + 1
         elif b == 91: # '['
-            tokens.push(("LBRACKET", "["))
+            tokens.push(_JSON_TOK_LBRACKET)
             pos = pos + 1
         elif b == 93: # ']'
-            tokens.push(("RBRACKET", "]"))
+            tokens.push(_JSON_TOK_RBRACKET)
             pos = pos + 1
         elif b == 58: # ':'
-            tokens.push(("COLON", ":"))
+            tokens.push(_JSON_TOK_COLON)
             pos = pos + 1
         elif b == 44: # ','
-            tokens.push(("COMMA", ","))
+            tokens.push(_JSON_TOK_COMMA)
             pos = pos + 1
         elif b == 34: # '"'
             val str_start = pos + 1
-            val scan = _json_scan_string(text, str_start, n)
-            if not scan.0:
+            val str_end = _json_scan_string(text, str_start, n)
+            if str_end == -1:
                 tokens.push(("INVALID", "Unterminated string"))
                 break
-            if not scan.1:
+            if str_end == -2:
                 tokens.push(("INVALID", "Invalid string escape"))
                 break
-            tokens.push(("STRING", text.slice(str_start, scan.2)))
-            pos = scan.2 + 1
+            tokens.push(("STRING", text.slice(str_start, str_end)))
+            pos = str_end + 1
         elif b == 116: # 't'
             if pos + 4 <= n and text.byte_at(pos + 1) == 114 and text.byte_at(pos + 2) == 117 and text.byte_at(pos + 3) == 101:
-                tokens.push(("TRUE", "true"))
+                tokens.push(_JSON_TOK_TRUE)
                 pos = pos + 4
             else:
                 tokens.push(("INVALID", text.slice(pos, pos + 1)))
                 pos = pos + 1
         elif b == 102: # 'f'
             if pos + 5 <= n and text.byte_at(pos + 1) == 97 and text.byte_at(pos + 2) == 108 and text.byte_at(pos + 3) == 115 and text.byte_at(pos + 4) == 101:
-                tokens.push(("FALSE", "false"))
+                tokens.push(_JSON_TOK_FALSE)
                 pos = pos + 5
             else:
                 tokens.push(("INVALID", text.slice(pos, pos + 1)))
                 pos = pos + 1
         elif b == 110: # 'n'
             if pos + 4 <= n and text.byte_at(pos + 1) == 117 and text.byte_at(pos + 2) == 108 and text.byte_at(pos + 3) == 108:
-                tokens.push(("NULL", "null"))
+                tokens.push(_JSON_TOK_NULL)
                 pos = pos + 4
             else:
                 tokens.push(("INVALID", text.slice(pos, pos + 1)))
@@ -270,47 +288,47 @@ fn json_tokenize_bounded(text: text, max_source_bytes: i64, max_tokens: i64) -> 
             return (false, [], "JSON token count exceeds max_tokens budget")
         val b = text.byte_at(pos)
         if b == 123: # '{'
-            tokens.push(("LBRACE", "{{"))
+            tokens.push(_JSON_TOK_LBRACE)
             pos = pos + 1
         elif b == 125: # '}'
-            tokens.push(("RBRACE", "}"))
+            tokens.push(_JSON_TOK_RBRACE)
             pos = pos + 1
         elif b == 91: # '['
-            tokens.push(("LBRACKET", "["))
+            tokens.push(_JSON_TOK_LBRACKET)
             pos = pos + 1
         elif b == 93: # ']'
-            tokens.push(("RBRACKET", "]"))
+            tokens.push(_JSON_TOK_RBRACKET)
             pos = pos + 1
         elif b == 58: # ':'
-            tokens.push(("COLON", ":"))
+            tokens.push(_JSON_TOK_COLON)
             pos = pos + 1
         elif b == 44: # ','
-            tokens.push(("COMMA", ","))
+            tokens.push(_JSON_TOK_COMMA)
             pos = pos + 1
         elif b == 34: # '"'
             val str_start = pos + 1
-            val scan = _json_scan_string(text, str_start, n)
-            if not scan.0:
+            val str_end = _json_scan_string(text, str_start, n)
+            if str_end == -1:
                 return (false, [], "Unterminated string")
-            if not scan.1:
+            if str_end == -2:
                 return (false, [], "Invalid string escape")
-            tokens.push(("STRING", text.slice(str_start, scan.2)))
-            pos = scan.2 + 1
+            tokens.push(("STRING", text.slice(str_start, str_end)))
+            pos = str_end + 1
         elif b == 116: # 't'
             if pos + 4 <= n and text.byte_at(pos + 1) == 114 and text.byte_at(pos + 2) == 117 and text.byte_at(pos + 3) == 101:
-                tokens.push(("TRUE", "true"))
+                tokens.push(_JSON_TOK_TRUE)
                 pos = pos + 4
             else:
                 return (false, [], "Unexpected token: " + text.slice(pos, pos + 1))
         elif b == 102: # 'f'
             if pos + 5 <= n and text.byte_at(pos + 1) == 97 and text.byte_at(pos + 2) == 108 and text.byte_at(pos + 3) == 115 and text.byte_at(pos + 4) == 101:
-                tokens.push(("FALSE", "false"))
+                tokens.push(_JSON_TOK_FALSE)
                 pos = pos + 5
             else:
                 return (false, [], "Unexpected token: " + text.slice(pos, pos + 1))
         elif b == 110: # 'n'
             if pos + 4 <= n and text.byte_at(pos + 1) == 117 and text.byte_at(pos + 2) == 108 and text.byte_at(pos + 3) == 108:
-                tokens.push(("NULL", "null"))
+                tokens.push(_JSON_TOK_NULL)
                 pos = pos + 4
             else:
                 return (false, [], "Unexpected token: " + text.slice(pos, pos + 1))

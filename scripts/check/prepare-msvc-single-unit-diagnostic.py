@@ -294,6 +294,28 @@ def evidence(args):
         stream.write("safe=true\n")
 
 
+def selector_failure_capture():
+    """Describe a bounded prefix of Bash's captured input, not producer stdout."""
+    limit = 65536
+    observed = sys.stdin.buffer.read(limit + 1)
+    retained = observed[:limit]
+    truncated = len(observed) > limit
+    values = {
+        "schema": "phase-c-selector-failure-capture-v1",
+        "scope": "Bash post-command-substitution input; not raw producer stdout",
+        "encoding": "hex",
+        "retained_bytes": len(retained),
+        "observed_at_least": len(observed),
+        "total_known": not truncated,
+        "total_bytes": "unknown" if truncated else len(observed),
+        "truncated": truncated,
+        "prefix_hex": retained.hex(),
+    }
+    frame = "".join(key + ": " + json.dumps(value) + "\n" for key, value in values.items())
+    sys.stdout.buffer.write(frame.encode("utf-8"))
+    sys.stdout.buffer.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -304,6 +326,7 @@ def main():
     final = commands.add_parser("evidence")
     final.add_argument("--workspace", required=True)
     final.add_argument("--github-output", required=True)
+    commands.add_parser("capture-selector-failure")
     for name in ("metadata", "restore", "activate"):
         child = commands.add_parser(name)
         child.add_argument("--workspace", required=True)
@@ -326,13 +349,20 @@ def main():
             restore(args)
         elif args.command == "evidence":
             evidence(args)
+        elif args.command == "capture-selector-failure":
+            selector_failure_capture()
         else:
             actual = subprocess.check_output(["git", "-C", args.source_root, "rev-parse", "HEAD"], text=True, timeout=30).strip()
             require(actual == args.current_source and sha(Path(args.compiler).read_bytes()) == args.compiler_sha,
                     "current source/parent compiler identity mismatch")
+            lines = []
             for key, value in activation(args.request, args.workspace, actual, args.compiler_sha, args.phase, args.platform).items():
                 require("\n" not in value and "\r" not in value, "invalid environment transport")
-                print(key + "=" + value)
+                lines.append(key + "=" + value + "\n")
+            # Validate the complete frame before emitting any selector. Native
+            # Windows text stdout otherwise translates LF into CRLF.
+            sys.stdout.buffer.write("".join(lines).encode("utf-8"))
+            sys.stdout.buffer.flush()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print("single-unit diagnostic refusal: " + str(error), file=sys.stderr)
         return 2

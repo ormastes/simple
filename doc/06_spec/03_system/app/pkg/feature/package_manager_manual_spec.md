@@ -4,12 +4,12 @@ The SSpec runs have yet to produce a passing scenario receipt. See
 [execution blockers](../../../../../bug_report/package_manager_candidate_execution_2026_11_30.md).
 The native pack and inspection smoke is documented below.
 
-**Evidence status ? execution attempted, scenario qualification pending.**
-This authored companion to [the executable SSpec](../../../../../../test/03_system/app/pkg/feature/package_manager_manual_spec.spl)
-includes shell commands and independently checked archive bytes. The SSpec
-interpreter child exited with status 1 and the result database lane also
-failed. Passing scenario receipts, generated output, and capture remain
-pending.
+**Evidence status.**
+The native generator rendered seven authored scenarios with zero stubs. The
+SSpec interpreter child exited with status 1 and the result database lane also
+failed. The generated steps describe expected results. Passing scenario
+receipts and captures remain pending. See
+[the executable SSpec](../../../../../../test/03_system/app/pkg/feature/package_manager_manual_spec.spl).
 
 ## Inspect a local archive
 
@@ -230,10 +230,430 @@ The executable source contains implemented fixture helpers, production calls,
 manual `step(...)` labels, and explicit exec capture annotations. Fixture and
 future capture artifacts belong under
 `build/test-artifacts/03_system/app/pkg/feature/package_manager_manual/`.
-No captures have been produced yet. The mirrored generated executable block
-will be supplied by `spipe-docgen` after qualified execution becomes available.
+No captures have been produced yet. The generated scenarios and folded
+executable checks follow below.
 
 </details>
 
 See [the test plan](../../../../../03_plan/sys_test/package_manager_manual.md)
 for traceability, fixture settings, execution commands, and remaining gates.
+
+## SSpec steps and expected results
+
+The native SSpec generator rendered these steps and assertions from the linked
+spec. Capture annotations identify planned evidence collection.
+
+### Package manager author and installation manual
+
+#### should report a missing archive argument to the shell
+
+- Open the package manager help
+   - Expected: help_status equals `0`
+- Inspect an archive without supplying its filename
+   - Expected: inspect_status equals `1`
+- Install a scoped release without selecting a trusted registry binding
+   - Expected: install_status equals `1`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 17 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PKG-MANUAL-003
+val binary = package_manual_cli()
+if binary == "" or not file_exists(binary):
+    fail("Set SIMPLE_PACKAGE_CLI to a native package-client preview or use the full CLI under test")
+    return
+step("Open the package manager help")
+val (help, _, help_status) = process_run(binary, ["pkg", "--help"])
+expect(help_status).to_equal(0)
+expect(help).to_contain("inspect --archive")
+step("Inspect an archive without supplying its filename")
+val (output, errors, inspect_status) = process_run(binary, ["pkg", "inspect", "--archive"])
+expect(inspect_status).to_equal(1)
+expect(output + errors).to_contain("Specify one archive using --archive <file.spk>")
+step("Install a scoped release without selecting a trusted registry binding")
+val (install_output, install_errors, install_status) = process_run(binary, ["pkg", "install", "@manual/greeting@1.0.0"])
+expect(install_status).to_equal(1)
+expect(install_output + install_errors).to_contain("--registry-binding=FILE")
+```
+
+</details>
+
+#### should pack a declared greeting payload and inspect the new archive
+
+- Stage the declared library payload and write the pack plan
+- Pack the exact target without replacing existing files
+   - Expected: pack_status equals `0`
+   - Expected: replace_status equals `1`
+- Inspect the new archive and read its payload inventory
+   - Expected: inspect_status equals `0`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 36 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req PACK-01
+val binary = package_manual_cli()
+if binary == "" or not file_exists(binary):
+    fail("Set SIMPLE_PACKAGE_CLI to a native package-client preview or use the full CLI under test")
+    return
+val root = match prepare_package_fixture("pack"):
+    case Ok(path): path
+    case Err(message):
+        fail(message)
+        return
+val plan = "{root}/pack.sdn"
+val target = "x86_64-pc-windows-msvc"
+val plan_source = "{{schema: simple-package-pack-plan/1, descriptor: {{package: {{schema: simple-package/1, registry: simple.official, name: \"@manual/greeting\", version: \"1.0.0\", kind: library}}, archive: {{format: simple-spk-archive/1, container: tar, compression: gzip}}, artifact: {{role: distribution}}, platform: {{host: {target}, profile: release}}, compatibility: {{package_epoch: 3}}}}, entries: [{{path: \"lib/greeting/greeting.spl\", mode: 420}}]}}"
+step("Stage the declared library payload and write the pack plan")
+if not dir_create_all("{root}/payload/lib/greeting"):
+    fail("Cannot create the package payload directory")
+    return
+if not file_write("{root}/payload/lib/greeting/greeting.spl", LIBRARY_PAYLOAD) or not file_write(plan, plan_source):
+    fail("Cannot write the declared package payload and pack plan")
+    return
+val output = "{root}/greeting.spk"
+step("Pack the exact target without replacing existing files")
+val args = ["pkg", "pack", "--plan={plan}", "--payload-root={root}/payload", "--output={output}", "--target={target}"]
+val (packed, pack_errors, pack_status) = process_run(binary, args)
+expect(pack_status).to_equal(0)
+expect(packed + pack_errors).to_contain("sha256")
+expect(file_exists(output)).to_be(true)
+val (replace_output, replace_errors, replace_status) = process_run(binary, args)
+expect(replace_status).to_equal(1)
+expect(replace_output + replace_errors).to_contain("output already exists")
+step("Inspect the new archive and read its payload inventory")
+val (inspection, _, inspect_status) = process_run(binary, ["pkg", "inspect", "--archive", output])
+expect(inspect_status).to_equal(0)
+expect(inspection).to_contain("metadata/package.sdn")
+expect(inspection).to_contain("metadata/integrity.sdn")
+expect(inspection).to_contain("lib/greeting/greeting.spl")
+```
+
+</details>
+
+#### should create a publisher repository containing the actual package payload
+
+- Create a publisher repository
+   - Exec capture: after_step
+- Check the committed package source
+   - Expected: status equals `0`
+   - Expected: stderr equals ``
+   - Expected: payload equals `LIBRARY_PAYLOAD`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 18 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PKG-MANUAL-001
+val root = match prepare_package_fixture("repository"):
+    case Ok(path): path
+    case Err(message):
+        fail(message)
+        return
+step("Create a publisher repository")
+val commit = match create_publisher_repository(root):
+    case Ok(identity): identity
+    case Err(message):
+        fail(message)
+        return
+expect(commit.len()).to_be_greater_than(39)
+step("Check the committed package source")
+val (payload, stderr, status) = process_run("git", ["-C", "{root}/publisher", "show", "HEAD:src/greeting.spl"])
+expect(status).to_equal(0)
+expect(stderr).to_equal("")
+expect(payload).to_equal(LIBRARY_PAYLOAD)
+```
+
+</details>
+
+#### should install a local development package with its real source files
+
+- Install a package
+   - Exec capture: after_step
+   - Capture oracle checks: 1 expected check
+   - Expected: status equals `0`
+- Read the installed payload and durable lock record
+   - Expected: payload equals `LIBRARY_PAYLOAD`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 19 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PKG-MANUAL-003
+val root = match prepare_package_fixture("installation"):
+    case Ok(path): path
+    case Err(message):
+        fail(message)
+        return
+step("Install a package")
+val status = do_install("{root}/consumer", false, false, false)
+expect(status).to_equal(0)
+if status != 0:
+    return
+step("Read the installed payload and durable lock record")
+val payload = match read_file_text_result("{root}/consumer/packages/manual-greeting/src/greeting.spl"):
+    case Ok(content): content
+    case Err(message):
+        fail(message)
+        return
+expect(payload).to_equal(LIBRARY_PAYLOAD)
+expect(file_exists("{root}/consumer/package.lock.sdn")).to_be(true)
+```
+
+</details>
+
+#### should submit an unverified development registration to an explicit local registry
+
+- Register a package
+   - Exec capture: after_step
+- Read the submission record without trusting printed success
+   - Expected: registration_text(record, "schema") equals `simple-registry-registration/1`
+   - Expected: registration_text(record, "request_id") equals `submission.request_id`
+   - Expected: registration_text(record, "registry_id") equals `manual.fixture`
+   - Expected: registration_text(record, "package_id") equals `@manual/greeting`
+   - Expected: registration_text(record, "repository") equals `repository`
+   - Expected: registration_text(record, "status") equals `submitted`
+   - Expected: registration_text(record, "authority") equals `local_development`
+- Retry the same submission without changing its identity
+   - Expected: repeated.request_id equals `submission.request_id`
+   - Expected: repeated.record_path equals `submission.record_path`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 53 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PKG-MANUAL-002
+val root = match prepare_package_fixture("registration"):
+    case Ok(path): path
+    case Err(message):
+        fail(message)
+        return
+if not dir_create_all("{root}/registry"):
+    fail("Cannot create controlled development registry")
+    return
+val descriptor = "registry:\n    id: manual.fixture\n    protocol: 1\n    status: development\n"
+if not file_write("{root}/registry/registry.sdn", descriptor):
+    fail("Cannot write explicit development registry descriptor")
+    return
+step("Register a package")
+val repository = "https://github.com/manual-fixture/greeting"
+val submission = match register_local_submission("{root}/registry", "@manual/greeting", repository):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+step("Read the submission record without trusting printed success")
+val bytes = match read_file_text_result(submission.record_path):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+val record = match parse(bytes):
+    case Ok(value): value
+    case Err(_):
+        fail("Registration record is not valid SDN")
+        return
+expect(registration_text(record, "schema")).to_equal("simple-registry-registration/1")
+expect(registration_text(record, "request_id")).to_equal(submission.request_id)
+expect(registration_text(record, "registry_id")).to_equal("manual.fixture")
+expect(registration_text(record, "package_id")).to_equal("@manual/greeting")
+expect(registration_text(record, "repository")).to_equal(repository)
+expect(registration_text(record, "status")).to_equal("submitted")
+expect(registration_text(record, "authority")).to_equal("local_development")
+val identity_verified = match record.get("identity_verified"):
+    case Some(SdnValue.Bool(value)): value
+    case _:
+        fail("Missing typed identity_verified field")
+        return
+expect(identity_verified).to_be(false)
+step("Retry the same submission without changing its identity")
+val repeated = match register_local_submission("{root}/registry", "@manual/greeting", repository):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+expect(repeated.request_id).to_equal(submission.request_id)
+expect(repeated.record_path).to_equal(submission.record_path)
+expect(repeated.reused).to_be(true)
+```
+
+</details>
+
+<details>
+<summary>Advanced: should replay the exact Git commit on cold and warm cache after the publisher branch moves</summary>
+
+#### should replay the exact Git commit on cold and warm cache after the publisher branch moves
+
+- Create a publisher repository
+- Move the publisher branch to different source bytes
+- Resolve the locked commit with an empty object cache
+   - Exec capture: after_step
+   - Capture oracle checks: 5 expected checks
+   - Expected: cold.git_commit equals `locked_commit`
+   - Expected: cold_code equals `0`
+   - Expected: cold_error equals ``
+   - Expected: cold_head.trim() equals `locked_commit`
+   - Expected: cold_payload equals `LIBRARY_PAYLOAD`
+- Resolve again from the warm cache without following the moved branch
+   - Expected: warm.git_commit equals `locked_commit`
+   - Expected: warm.cache_path equals `cold.cache_path`
+   - Expected: warm_code equals `0`
+   - Expected: warm_error equals ``
+   - Expected: warm_payload equals `LIBRARY_PAYLOAD`
+- Refuse a cached checkout with locally modified bytes
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 83 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req LOCK-01
+val workspace = cwd().replace("\\", "/")
+val configured_store = env_get("SIMPLE_USER_STORAGE_ROOT")
+if configured_store == nil or configured_store == "":
+    fail("Set SIMPLE_USER_STORAGE_ROOT to an isolated path below the package manual artifact root before running Git replay")
+    return
+val isolated_store = configured_store.replace("\\", "/")
+if not isolated_store.starts_with("{workspace}/{MANUAL_ARTIFACT_ROOT}/"):
+    fail("Git replay requires owned isolated package storage, never an ambient user cache")
+    return
+val root = match prepare_package_fixture("git-replay"):
+    case Ok(path): path
+    case Err(message):
+        fail(message)
+        return
+step("Create a publisher repository")
+val locked_commit = match create_publisher_repository(root):
+    case Ok(identity): identity
+    case Err(message):
+        fail(message)
+        return
+step("Move the publisher branch to different source bytes")
+if not file_write("{root}/publisher/src/greeting.spl", "fn greeting() -> text:\n    \"Changed after locking\"\n"):
+    fail("Cannot move publisher payload")
+    return
+val moved_commit = match create_publisher_repository(root):
+    case Ok(identity): identity
+    case Err(message):
+        fail(message)
+        return
+expect(moved_commit == locked_commit).to_be(false)
+val dependency = Dependency(name: "manual-greeting", version_constraint: "*",
+    git_url: "{root}/publisher", git_branch: "main", git_tag: "", git_rev: "", path: "")
+val entry = LockEntry(name: "manual-greeting", version: "1.0.0", source_type: "git",
+    git_url: dependency.git_url, git_commit: locked_commit, path: "")
+val pinned = match locked_git_dependency(dependency, entry):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+val selected = match resolve_package_storage(pinned.cache_key()):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+expect(file_exists("{selected.path.value}/.git")).to_be(false)
+if file_exists("{selected.path.value}/.git"):
+    fail("Unique cold-cache fixture unexpectedly exists")
+    return
+step("Resolve the locked commit with an empty object cache")
+val cold = match resolve_dep(dependency, isolated_store, Some(entry)):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+expect(cold.git_commit).to_equal(locked_commit)
+val (cold_head, cold_error, cold_code) = process_run("git", ["-C", cold.cache_path, "rev-parse", "HEAD"])
+expect(cold_code).to_equal(0)
+expect(cold_error).to_equal("")
+expect(cold_head.trim()).to_equal(locked_commit)
+val cold_payload = match read_file_text_result("{cold.cache_path}/src/greeting.spl"):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+expect(cold_payload).to_equal(LIBRARY_PAYLOAD)
+step("Resolve again from the warm cache without following the moved branch")
+val warm = match resolve_dep(dependency, isolated_store, Some(entry)):
+    case Ok(value): value
+    case Err(message):
+        fail(message)
+        return
+expect(warm.git_commit).to_equal(locked_commit)
+expect(warm.cache_path).to_equal(cold.cache_path)
+val (warm_payload, warm_error, warm_code) = process_run("git", ["-C", warm.cache_path, "show", "HEAD:src/greeting.spl"])
+expect(warm_code).to_equal(0)
+expect(warm_error).to_equal("")
+expect(warm_payload).to_equal(LIBRARY_PAYLOAD)
+step("Refuse a cached checkout with locally modified bytes")
+if not file_write("{warm.cache_path}/src/greeting.spl", "# changed after checkout\n"):
+    fail("Could not modify the owned cache fixture")
+    return
+expect(resolve_dep(dependency, isolated_store, Some(entry)).is_err()).to_be(true)
+```
+
+</details>
+
+
+</details>
+
+<details>
+<summary>Advanced: should refuse unsupported registry installation without fabricating package files</summary>
+
+#### should refuse unsupported registry installation without fabricating package files
+
+- Refuse an unsupported registry dependency
+   - Expected: do_install("{root}/consumer", false, false, false) equals `1`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 14 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+# @req REQ-PKG-MANUAL-003
+val root = match prepare_package_fixture("unsupported-registry"):
+    case Ok(path): path
+    case Err(message):
+        fail(message)
+        return
+val manifest = "name: manual-consumer\nversion: 0.1.0\ndependencies:\n    unavailable-manual-package: \"1.0.0\"\n"
+if not file_write("{root}/consumer/package.sdn", manifest):
+    fail("Cannot write registry-refusal fixture")
+    return
+step("Refuse an unsupported registry dependency")
+expect(do_install("{root}/consumer", false, false, false)).to_equal(1)
+expect(file_exists("{root}/consumer/packages/unavailable-manual-package/src/main.spl")).to_be(false)
+expect(file_exists("{root}/consumer/package.lock.sdn")).to_be(false)
+```
+
+</details>
+
+
+</details>
