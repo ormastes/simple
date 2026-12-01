@@ -16,7 +16,7 @@ use std.gc_async_mut.async_host.unordered.{HostFuturesUnordered}
 use std.gc_async_mut.async_host.joinset.{HostJoinSet}
 use std.gc_async_mut.async_host.{HostFuture as PackageFuture, HostRuntime as PackageRuntime}
 use std.gc_async_mut.async.cancellation.{CancellationToken, cancellation_registry_capacity, cancellation_registry_live_count}
-use std.nogc_async_mut.thread_sffi.{thread_current_id}
+use std.nogc_async_mut.thread_sffi.{thread_current_id, thread_sleep}
 use std.nogc_async_mut.async_host.future.{HostFuture as NogcHostFuture}
 
 var scenario_visits: i64 = 0
@@ -56,6 +56,10 @@ fn poll_timeout(future: HostFuture<Result<i64, AsyncError>>) -> text:
 
 fn worker_thread_id() -> i64:
     thread_current_id()
+
+fn slow_worker_task() -> i64:
+    thread_sleep(300)
+    7
 
 describe "async_host shared scenarios":
     it "polls a ready future as Ready and a pending one as Pending":
@@ -276,6 +280,27 @@ describe "async_host shared scenarios":
             case Some(Err(AsyncError.JoinError(message))): expect(message).to_equal("scenario failure")
             case _: expect("failed worker result").to_equal("Some(Err(JoinError))")
         expect(runtime.worker_budget.in_flight).to_equal(0)
+
+    it "releases the worker slot of a task cancelled while its worker runs":
+        var runtime = HostRuntime.multi_threaded(1)
+        var slow = runtime.run_task(slow_worker_task)
+        runtime.scheduler.run_one()
+        expect(runtime.worker_budget.in_flight).to_equal(1)
+        slow.cancel()
+        thread_sleep(700)
+        var step: i64 = 0
+        while step < 8:
+            runtime.scheduler.run_one()
+            step = step + 1
+        expect(slow.is_finished()).to_be(true)
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+        val next = runtime.run_task(scenario_task)
+        var steps: i64 = 0
+        while steps < 3000 and not next.is_finished():
+            runtime.scheduler.run_one()
+            steps = steps + 1
+        expect(next.is_finished()).to_be(true)
+        expect(next.try_join().unwrap_or(-1)).to_equal(5)
 
     it "exposes the package facade names":
         val ready: HostFuture<i64> = PackageFuture<i64>.ready(4)

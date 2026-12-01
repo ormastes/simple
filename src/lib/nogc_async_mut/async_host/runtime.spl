@@ -4,7 +4,7 @@
 # Supports both single-threaded and multi-threaded execution.
 
 use std.async_core.{AsyncError, CancellationToken, Poll, Priority, TaskState}
-use std.async_host.scheduler.{HostScheduler}
+use std.nogc_async_mut.async_host.scheduler.{HostScheduler, HostTaskContext}
 use std.async_host.handle.{HostTaskHandle}
 use std.nogc_async_mut.async_host.future.{HostFuture, FutureState}
 use std.nogc_async_mut.async_host.task_identity.{current_scheduler_task_id}
@@ -53,48 +53,103 @@ class HostWorkerJob<T>:
     `result` only after joining the worker, so the cell has one writer, a
     join as its happens-before edge, and no lock. Values cross by the
     thread runtime's isolation rules (captured class cells are shared).
+    `released` makes the slot release idempotent: the completing poll joins
+    the worker, a cancelled task's cleanup detaches it, whichever runs first.
     """
     thread: Option<ThreadHandle>
     result: HostFuture<T>
     body: fn() -> i64
+    released: bool
+    pending_polls: i64
 
-fn _host_self_wake(scheduler: HostScheduler):
-    """Re-queue the currently polled task (the poll returns 0 = not ready)."""
+fn _host_worker_release<T>(job: HostWorkerJob<T>, budget: HostWorkerBudget, detach: bool) -> i64:
+    """Join (or, for a cancelled task, detach) the worker once and free its slot."""
+    if job.released:
+        return 1
+    match job.thread:
+        case Some(handle):
+            var owned = handle
+            if detach:
+                owned.free()
+            else:
+                owned.join()
+            job.released = true
+            budget.in_flight = budget.in_flight - 1
+        case None: pass_do_nothing
+    1
+
+fn _host_publish_worker_result<T>(job: HostWorkerJob<T>, cell: HostFuture<T>) -> i64:
+    match job.result.state:
+        case FutureState.Ready(value): cell.complete(value)
+        case FutureState.Failed(err): cell.fail(err)
+        case FutureState.Pending: cell.fail(AsyncError.JoinError("worker produced no result"))
+    1
+
+fn _host_current_context(scheduler: HostScheduler) -> Option<HostTaskContext>:
+    """The context of the task being polled, if it is still live."""
     match current_scheduler_task_id():
         case Some(id):
             match scheduler.task_context(id):
-                case Ok(context):
-                    var live = context
-                    live.wake()
-                case Err(_): pass_do_nothing
-        case None: pass_do_nothing
+                case Ok(context): Some(context)
+                case Err(_): None
+        case None: None
+
+fn _host_worker_backoff<T>(job: HostWorkerJob<T>):
+    """Yield while a worker runs; after 64 empty polls, sleep 1 ms per poll so a
+    waiting runtime does not spin a core."""
+    job.pending_polls = job.pending_polls + 1
+    if job.pending_polls > 64:
+        thread_sleep(1)
+    else:
+        thread_yield()
 
 fn _host_worker_poll<T>(job: HostWorkerJob<T>, cell: HostFuture<T>, budget: HostWorkerBudget, scheduler: HostScheduler) -> i64:
     """Owner-thread poll for a worker-run task.
 
-    First poll spawns the worker when the budget allows; later polls re-queue
-    until the worker is done, then join it and publish into the handle's cell.
+    The first poll spawns the worker when the budget allows and registers a
+    cleanup on the task context, so cancelling the task detaches the worker
+    and frees its slot. Later polls re-queue until the worker is done, then
+    join it and publish into the handle's cell. When the task cannot be
+    re-queued (no live context, or a failed wake), the poll completes
+    synchronously instead of leaving the task unpolled.
     """
-    match job.thread:
+    match _host_current_context(scheduler):
+        case Some(context):
+            var live = context
+            match job.thread:
+                case None:
+                    if budget.in_flight < budget.limit:
+                        val spawned = thread_spawn(job.body)
+                        job.thread = Some(spawned)
+                        budget.in_flight = budget.in_flight + 1
+                        if not live.register_cleanup(spawned.id(), \: _host_worker_release(job, budget, true)):
+                            _host_worker_release(job, budget, false)
+                            return _host_publish_worker_result(job, cell)
+                    else:
+                        _host_worker_backoff(job)
+                    if live.wake():
+                        return 0
+                    match job.thread:
+                        case Some(_):
+                            _host_worker_release(job, budget, false)
+                        case None:
+                            job.body()
+                    _host_publish_worker_result(job, cell)
+                case Some(handle):
+                    if not handle.is_done():
+                        _host_worker_backoff(job)
+                        if live.wake():
+                            return 0
+                    live.unregister_cleanup(handle.id())
+                    _host_worker_release(job, budget, false)
+                    _host_publish_worker_result(job, cell)
         case None:
-            if budget.in_flight < budget.limit:
-                job.thread = Some(thread_spawn(job.body))
-                budget.in_flight = budget.in_flight + 1
-            _host_self_wake(scheduler)
-            0
-        case Some(handle):
-            if not handle.is_done():
-                thread_yield()
-                _host_self_wake(scheduler)
-                return 0
-            var finished = handle
-            finished.join()
-            budget.in_flight = budget.in_flight - 1
-            match job.result.state:
-                case FutureState.Ready(value): cell.complete(value)
-                case FutureState.Failed(err): cell.fail(err)
-                case FutureState.Pending: cell.fail(AsyncError.JoinError("worker produced no result"))
-            1
+            match job.thread:
+                case Some(_):
+                    _host_worker_release(job, budget, false)
+                case None:
+                    job.body()
+            _host_publish_worker_result(job, cell)
 
 class HostRuntime:
     """Complete async runtime for host applications.
@@ -111,6 +166,16 @@ class HostRuntime:
         val runtime = HostRuntime.multi_threaded(4)
         val handle = runtime.run_task(async: work())
         runtime.block_on(handle.join())
+
+    Multi-threaded task-body contract: the body runs on a worker OS thread.
+    Its return value reaches the handle through the join (ordered, no lock).
+    Anything else the body captures is shared with the owner thread with no
+    ordering: on the seed interpreter captured class objects are shared and
+    internally locked, which is the only lane this has been run on. Return
+    values through the handle; do not complete a promise the owner is
+    awaiting from inside a body if the code must hold on a compiled lane.
+    Cancelling a task whose worker runs detaches the worker and frees its
+    slot; the body still runs to the end and its result is dropped.
     """
     scheduler: HostScheduler
     next_id: usize
@@ -228,7 +293,7 @@ class HostRuntime:
         """
         if not self.is_multi_threaded():
             return self._schedule_handle<T>(priority, body, cell)
-        val job = HostWorkerJob(thread: None, result: target, body: body)
+        val job = HostWorkerJob(thread: None, result: target, body: body, released: false, pending_polls: 0)
         val budget = self.worker_budget
         val scheduler = self.scheduler
         self._schedule_handle<T>(priority, \: _host_worker_poll(job, cell, budget, scheduler), cell)

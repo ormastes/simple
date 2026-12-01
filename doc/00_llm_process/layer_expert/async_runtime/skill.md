@@ -158,6 +158,9 @@ NOT visible to the caller — return the value through the handle
 `thread_spawn` must not call private fns of the defining module
 (`lambda_private_fn_visibility_at_callee_2026-11-12`; `_host_run_publish` is
 `pub` for that reason). The scheduler's work-stealing queues are still unused.
+Cancelling a task whose worker runs: the spawn registers a task cleanup that
+detaches the worker and frees its slot (`_host_worker_release`); a waiting poll
+yields, then sleeps 1 ms per poll after 64 empty polls.
 
 ## Browser script pump
 
