@@ -81,3 +81,12 @@ had to be linked to them:
 Function and class prototype objects are rooted for the interpreter's
 lifetime, like `self.functions` itself, so a property graph hung on a function
 that becomes unreachable is retained.
+
+Round 2: `new F` creates a script function's default prototype when the
+`prototype` slot is absent, so reading `F.prototype` later no longer
+unlinks earlier instances. A stored non-object `prototype` (`null`, `5`)
+reads back unchanged, and `new` then links to no prototype. Bound functions
+have no `prototype`. Constructors reached through `super()` get their own
+super binding (bound in `_invoke_function_with_this`), and a parent with no own
+constructor forwards `super(args)` to its parent, so three-level chains reach
+the grandparent.
