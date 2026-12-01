@@ -1431,7 +1431,19 @@ validate_materialized_directory() {
 to_win_path() {
     # POSIX path -> native Windows path, for PowerShell
     if command -v cygpath >/dev/null 2>&1; then
-        cygpath -w "$1"
+        # WORKAROUND(host-spawn-starvation, bug msys_child_spawn_starvation_bootstrap_2026-12-01):
+        # a starved host makes the MSYS cygpath child fail to spawn (Win32 299 /
+        # fork ENOMEM) with empty stdout, which reached ProbeTarget as an illegal
+        # path. Ceiling: 3 attempts, backoff 1s then 2s; still failing => rc 1,
+        # unchanged fail-closed behaviour. Remove once the bug is closed (spawn
+        # starvation fixed at the host/bootstrap-concurrency level).
+        twp_try=1
+        while :; do
+            twp_out=$(cygpath -w "$1") && [ -n "$twp_out" ] && { printf '%s\n' "$twp_out"; return 0; }
+            [ "$twp_try" -ge 3 ] && return 1
+            sleep "${MATERIALIZER_SPAWN_RETRY_SLEEP:-$twp_try}"
+            twp_try=$((twp_try + 1))
+        done
     else
         printf '%s' "$1" | sed -E 's#^/([A-Za-z])/#\1:/#' | sed 's#/#\\#g'
     fi
