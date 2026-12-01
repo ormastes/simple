@@ -246,6 +246,11 @@ pub(crate) struct BorrowSummary {
     /// that no other name can reach, or the result of another such function.
     /// The caller is the buffer's only holder. Same eligibility as `params`.
     fresh_returns: HashMap<String, TypeId>,
+    /// Todo 611: functions and `T.m` methods whose struct/class parameter
+    /// at a position is only borrowed (`object_borrow::compute_object_borrows`).
+    /// Kept apart from `params`: no array verdict and no `contains` answer
+    /// depends on it.
+    obj_params: HashMap<String, Vec<Option<TypeId>>>,
 }
 
 impl BorrowSummary {
@@ -258,6 +263,18 @@ impl BorrowSummary {
     /// Element type of the fresh scalar array every call to `name` returns.
     pub(crate) fn returns_fresh(&self, name: &str) -> Option<TypeId> {
         self.fresh_returns.get(name).copied()
+    }
+
+    /// Todo 611: parameter `pos` of every definition of `name` (a function, or
+    /// a `T.m` method with `self` at 0) is a struct/class of exactly `ty` that
+    /// the body only borrows.
+    pub(crate) fn object_param_borrows(&self, name: &str, pos: usize, nargs: usize, ty: TypeId) -> bool {
+        super::object_borrow::borrows(&self.obj_params, name, pos, nargs, ty)
+    }
+
+    /// Borrowed object parameter positions of `name` (todo 611).
+    pub(crate) fn object_params_of(&self, name: &str) -> Option<&[Option<TypeId>]> {
+        self.obj_params.get(name).map(Vec::as_slice)
     }
 
     fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
@@ -303,6 +320,7 @@ pub(crate) fn compute_borrow_summary(
     type_value_kinds: &HashMap<String, bool>,
     inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
     excluded: &dyn Fn(&str) -> bool,
+    method_static: &dyn Fn(&str, &str, usize) -> bool,
 ) -> BorrowSummary {
     let mut summary = BorrowSummary::default();
     let Some(registry) = registry else {
@@ -414,6 +432,7 @@ pub(crate) fn compute_borrow_summary(
     summary.params.retain(|_, params| params.iter().any(Option::is_some));
     summary.fresh_returns =
         compute_fresh_returns(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
+    summary.obj_params = super::object_borrow::compute_object_borrows(functions, registry, excluded, method_static);
     summary
 }
 
@@ -1733,6 +1752,14 @@ impl ReleaseScan<'_, '_> {
     /// parameter (`BorrowSummary`).
     fn borrowed_call_arg(&mut self, name: &str, pos: usize, nargs: usize, arg: &HirExpr, idx: usize) -> bool {
         let ty = self.a.local_ty(idx);
+        // Todo 611: a struct/class local lent to a parameter every definition
+        // only borrows (`object_borrow`). Lowering re-checks the call
+        // (`MirLowerer::check_object_lend`).
+        if self.is_object_local(idx) {
+            return self.object_mode()
+                && arg.ty == ty
+                && self.a.borrow.is_some_and(|b| b.object_param_borrows(name, pos, nargs, ty));
+        }
         let Some(elem) = self.scalar_array_elem(ty).filter(|_| arg.ty == ty) else {
             return false;
         };
@@ -1741,6 +1768,17 @@ impl ReleaseScan<'_, '_> {
             return true;
         }
         self.a.borrow.is_some_and(|b| b.param_borrows(name, pos, nargs, elem))
+    }
+
+    /// Todo 611: `Local(idx).method(..)` on a struct/class local whose
+    /// statically bound `T.method` only borrows `self` (`object_borrow`).
+    /// Lowering re-checks the dispatch (`MirLowerer::check_object_lend`).
+    fn lent_receiver(&self, receiver: &HirExpr, method: &str, nargs: usize, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        self.object_mode()
+            && self.typed_as_local(receiver, idx)
+            && super::object_borrow::receiver_method_key(self.a.registry, ty, method)
+                .is_some_and(|key| self.a.borrow.is_some_and(|b| b.object_param_borrows(&key, 0, nargs + 1, ty)))
     }
 
     /// S3: `obj.f = Local(idx)` into a scalar-array field of a struct or
@@ -1841,6 +1879,16 @@ impl ReleaseScan<'_, '_> {
                             }
                         }
                         self.expr(index);
+                    }
+                    // A property-setter target (`p.m = v` kept as a `MethodCall`)
+                    // lowers through a by-name store, not a summarized call.
+                    HirExprKind::MethodCall { receiver, .. }
+                        if matches!(receiver.kind, HirExprKind::Local(idx) if self.is_object_local(idx)) =>
+                    {
+                        if let HirExprKind::Local(idx) = &receiver.kind {
+                            self.bad.insert(*idx);
+                        }
+                        self.expr(target);
                     }
                     _ => self.expr(target),
                 }
@@ -1953,8 +2001,11 @@ impl ReleaseScan<'_, '_> {
             } => {
                 if let HirExprKind::Local(idx) = &receiver.kind {
                     let read_only_method = matches!(method.as_str(), "len" | "char_count" | "byte_len");
-                    if self.is_object_local(*idx)
-                        || !(read_only_method
+                    if self.is_object_local(*idx) {
+                        if !self.lent_receiver(receiver, method, args.len(), *idx) {
+                            self.bad.insert(*idx);
+                        }
+                    } else if !(read_only_method
                             && args.is_empty()
                             && is_release_index_ty(e.ty)
                             && self.typed_as_local(receiver, *idx))
