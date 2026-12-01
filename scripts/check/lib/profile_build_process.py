@@ -219,6 +219,14 @@ def main(args):
         spans = parent + worker
         union, unattributed = "unavailable", "unavailable"
         if status == "available":
+            # The parent relay can omit console lines that its tee retained.
+            # Only use this file after checking the root's clock and PID.
+            root_trace = trace_base.with_suffix(f".{pid}")
+            try:
+                retained_parent = coordinator_spans(root_trace, pid)
+            except OSError:
+                retained_parent = []
+            spans = sorted(set(parent + retained_parent)) + worker
             union, unattributed = interval_coverage([(start, end) for _, _, start, end in spans],
                                                     start_ms, stop_ms)
         rows = ["schema: build-process-phase-coverage-v1",
