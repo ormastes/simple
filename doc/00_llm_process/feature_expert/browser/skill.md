@@ -548,3 +548,8 @@ Traps:
 - **`simple test` runs a spec as a `simple run` child**, so specs and `run` benchmarks execute in the same (JIT) mode. A spec file outside the repository tree reports `executed=0`.
 - **`browser_session_security_boundary_spec.spl` does not finish** within the runner's 900 s budget; run single cases from a temporary copy inside `test/`.
 - **`Dict.get` on a field is O(size)** in the seed interpreter; use `has` then `d[k]`, or arrays indexed by id.
+- **Lazy `arguments`:** a call's frame keeps `pending_args`; the object is built on first read (`_materialize_arguments`) and the pending values are GC roots. A new call path must call `env_stack.set_pending_args`, or `arguments` is undefined in it.
+- **Frame release:** a call that registered no function drops its frames (`_release_call_frames`). This is sound only while frame ids live in call frames and `JsFunction.closure_env` alone; anything new that stores a frame id must register a function or block the release.
+- **A released scope is still charged** `JS_SCOPE_STEP_COST`: process RSS grows per call even with frames released (todo 571), so the cap of about 870,000 calls per task stays. Refunding it brought a runaway call loop back to 14 GB.
+- **`git push --force-with-lease` fails the pre-push hook** ("EMPTY ref-rows file"); push a rebased topic branch with `git push origin +<branch>`.
+- **Timing under load above 30 on this 20-core host is unusable** for differences under 30 %; count-based evidence (objects allocated, frames added) is deterministic and belongs in the spec.

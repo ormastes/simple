@@ -2,7 +2,7 @@
 
 Engine: `src/lib/nogc_sync_mut/js/engine/` (`JsInterpreter`, used by the browser session).
 Goal set by the owner: at most 2x slower than Chromium V8.
-Status 2026-12-01: 150x to 1,700x slower than a cold V8 run on the five micro-benchmarks below, and about 5,000x on a long hot run. Two steps landed; the rest is planned here.
+Status 2026-12-01: 150x to 1,700x slower than a cold V8 run on the micro-benchmarks below, and about 5,000x on a long hot run. Steps 1 and 2 are in two PRs, steps 3 and 5 in two more; the rest is planned here.
 
 ## Where the time goes
 
@@ -67,7 +67,7 @@ What a runaway script costs before it is stopped (`simple run`, `execute()` time
 | `while (true) { let x = 1; }` | 15.2 s, 10,000,001 scopes, 6.6 GB | 1.2 s, 909,092 scopes, 1.5 GB |
 | `function f() {} while (true) { f(); }` | 74.2 s, 6,666,667 scopes, 14.2 GB | 8.8 s, 869,567 scopes, 2.3 GB |
 
-The scope cost caps a call-heavy task at about 870,000 calls. Step 5 removes the reason for it.
+The scope cost caps a call-heavy task at about 870,000 calls. Step 5 released the frames but could not lift the cap; see "Steps 3 and 5".
 
 Spec: `test/01_unit/lib/nogc_sync_mut/js/engine/js_step_budget_spec.spl`, 11 cases.
 `browser_session_security_boundary_spec.spl` pinned the silent `Ok`; its two hostile-loop cases now lower the budget and expect the error.
@@ -120,15 +120,43 @@ All 20 spec files under `test/01_unit/lib/nogc_sync_mut/js/engine/` plus the bro
 `browser_session_security_boundary_spec.spl` does not finish on base: the runner stops it at its 900 s budget with no case reported.
 Its two hostile-loop cases, run alone, fail on base and after the change for reasons this work does not touch: do-while is not parsed, and `advance_time(0)` returns 0 for a timer that did run.
 
+## Steps 3 and 5 (in review): lazy `arguments`, released frames
+
+**Step 3.** A call no longer builds its `arguments` object up front. The call's frame keeps the argument values (`Environment.pending_args`, which are GC roots) and `_materialize_arguments` builds the object when the script first reads `arguments`.
+Constructor calls never bound `arguments` at all before; they now do.
+
+**Step 5.** A call during which `functions.len()` did not change drops every frame it created (`EnvironmentStack.release_from`).
+Frame ids are held only by call frames and `JsFunction.closure_env`, and every closure, bound function and class registers a function, so nothing can still name those frames.
+A call that returns or stores a closure keeps its frames, as before.
+
+Same seed and mode as above, three runs per state in the orders PQR, RQP, QRP, host load 27 to 39 (noisier than the earlier tables). `execute()` time in ms, median in bold. P is step 2 (`b5746d7a928`), Q adds step 3, R adds step 5.
+
+| benchmark | P | Q (step 3) | R (step 5) | V8 | R / V8 |
+|---|---|---|---|---|---|
+| `fib20` | 445 395 380 (**395**) | 310 265 275 (**275**) | 274 325 252 (**274**) | 0.85 | 322x |
+| `call50k` | 1083 1305 1139 (**1139**) | 1259 776 834 (**834**) | 767 974 993 (**974**) | 1.4 | 696x |
+| `new20k` | 501 463 495 (**495**) | 533 505 499 (**505**) | 582 778 490 (**582**) | 3.0 | 194x |
+| `fib(25)`, 242,785 calls | 4687 5369 4607 (**4687**) | 3212 3030 3534 (**3212**) | 2780 3370 2945 (**2945**) | — | — |
+| max RSS of the process (MB) | 2026 1951 2072 | 1770 1697 1698 | 1689 1688 1766 | | |
+
+Step 3 takes about 30 % off a call. The R runs were taken before the last change to step 5 (a released scope is charged, not refunded), which does not touch the timed path. Step 5 does not change time beyond the noise of these runs; what it changes is the frame count, which stays flat (300 calls added 300 frames before and 0 after).
+
+What step 5 did not deliver: the cap of about 870,000 calls per task stays.
+With frames released, 600,000 calls still raise process RSS by about 0.36 GB and 1,500,000 calls by about 2.4 GB (37 s; the growth is not linear, and neither frames nor objects account for it).
+The cause is not located; the seed JIT is known to leak a copy on a struct-field round-trip.
+A released scope therefore still costs `JS_SCOPE_STEP_COST` steps, so the runaway call loop is stopped as before, now at 1.7 GB after 5.1 s instead of 2.3 GB after 8.8 s.
+
+Specs: `js_arguments_object_spec.spl` (8 cases) and `js_env_release_spec.spl` (8 cases). Conformance and the 20 engine spec files are unchanged from the earlier steps.
+
 ## Roadmap
 
 Each step lists what it removes. Gains are estimates until measured, except where a row cites a measurement.
 
 | step | change | removes | expected | blocked on |
 |---|---|---|
-| 3 | Create `arguments` on first use; give each `CallFrame` its argument values | one object and `n + 1` text-keyed slots per call | part of the 17 µs call | nothing |
+| 3 | Create `arguments` on first use (in review) | one object and `n + 1` text-keyed slots per call | measured: about 30 % of a call | — |
 | 4 | Register each lazy global once (`String`, `Number`, timers) and index `global_var_names` | a native registration and a list append per read; the linear global scan | reads of builtins | nothing |
-| 5 | Release a call's environment frame when no closure captured it | unbounded `frames` growth (fib(35) is 30,000,000 frames) | memory; then the scope step cost can go | escape flag per function |
+| 5 | Release a call's frames when it registered no function (in review) | unbounded `frames` growth | frame count flat; the call cap stays until per-call process memory growth is found (todo 571) | — |
 | 6 | Resolve at parse time: intern names to ids, operators to an enum, and identifiers to (depth, slot) pairs in a side table keyed by node | text comparison and hashing on the hot path | 3x to 10x | a resolved-AST type next to `JsExpression` |
 | 7 | Compile function bodies to a register bytecode with resolved slots and a dispatch loop; keep the tree-walker for cold code and unsupported nodes | per-node `Result` boxing and recursion | toward V8 `--jitless`, 100x to 400x off V8 today | step 6 |
 | 8 | JS to Simple IR to Cranelift for hot functions, with number and shape guards and a fallback to the bytecode tier | interpretation itself | the only path to the 2x goal | step 7, and a self-hosted compiler that exposes its JIT to library code (TODO 504 prerequisite) |
@@ -141,6 +169,30 @@ How far each tier can get, stated plainly:
 - **Tree-walker tuning (steps 3 to 6)** cannot approach 2x. The floor of 0.4 µs per node is already about 16 times the cost of a whole loop iteration in V8's interpreter.
 - **Bytecode (step 7)** can approach V8 `--jitless` to within a small factor, which on these benchmarks is about as fast as V8 cold.
 - **A compiling tier (step 8)** is required for the goal on hot loops.
+
+## Sharing with Simple page scripts (decision, 2026-12-01)
+
+A concurrent lane is redesigning `<script type="text/simple">` to run on the shared Simple interpreter/JIT instead of `SimpleScriptDomVm` (worktree `simple-web-simple-script`, branch `work/web-simple-script-redesign-20261201`).
+That lane's design is `doc/05_design/ui/web/simple_page_script_shared_execution.md` (PR #13335). It reaches the same split, and names the shared pieces; this lane adopts its names:
+
+- **S1** `ScriptExecutionBudget` in `std.common.script_host.execution_budget`: that lane lands the type, this lane replaces `execution_step_budget`, `execution_steps_remaining` and `JS_SCOPE_STEP_COST` with it, keeping the semantics of step 1 (a full budget per task, exhaustion is an `Err`, nothing stored after the limit). The scope cost becomes `charge_memory(1)`.
+- **S2** one DOM capability module (`...browser_engine.script.dom_capability`); the `NATIVE_DOM_*` handlers call it.
+- **S3** `pump_script_turn(now_micros)` in the session.
+- **S5** the native tier: `rt_jit_compile_source` takes Simple source text only, so the first compiling step for JS is narrower than step 8 as written: when the JS tier proves a function works on numbers alone (no property access, no calls outside the function set), it emits typed Simple source and compiles it through `std.jit.sandboxed_jit`. That design measured fib(35) at 0.090 s on this path. Anything wider needs an IR-level entry and guards, which the seed does not have.
+
+The table below is this lane's view of the same split.
+
+What is shared, and where it lives:
+
+| piece | decision | owner / place |
+|---|---|---|
+| DOM/BOM capability bindings | **Share.** One binding layer keyed by capability (document, window, storage, timers, fetch), with a thin adapter per engine that converts its value type. Today the JS side reaches the host through `host_*_id` objects and native ids in `BrowserSession`; the adapter boundary is there, not in the engine. | host layer (`gc_async_mut/web`), not `nogc_sync_mut/js/engine` |
+| Step, time and memory budget | **Share the policy, not the counter.** Each engine counts its own unit of work (JS counts `eval_expression` steps and charges retained scopes). The host owns one budget record per task (step budget, wall deadline, memory ceiling) and hands each engine its share; both report exhaustion as the same error. JS already takes its budget from outside: `execution_step_budget` and `_begin_task_budget`. | host layer; extract the record when the Simple-script side has a consumer |
+| Event loop and microtasks | **Share one pump**, as `doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md` §6 specifies: script-internal queues stay in each engine, `pump_script_turn(now_micros)` drains them in a fixed order, and anything that leaves the page is a `HostFuture` held by the session. The JS engine gains no async import. | plan step 6 (J2) |
+| Execution tier (steps 6 and 7) | **Not shared.** Slot resolution and the bytecode are JS-specific: hoisting, `this`, prototype lookup, coercion on every operator and `arguments` have no counterpart in Simple's statically typed IR, and encoding them there would turn each JS operation into a runtime call with none of the IR's type information to use. | `nogc_sync_mut/js/engine` |
+| Compiling tier (step 8) | **Share the backend.** Lower hot JS bytecode to Simple MIR as calls into a JS runtime library plus guarded fast paths for numbers and known shapes, and let the existing Cranelift backend compile it. This needs the compiler's MIR builder and JIT to be callable from library code, which only a self-hosted binary provides. | blocked, todo 575 |
+
+Nothing shared is built in this lane yet: a shared module with one consumer is test-only code. The extraction happens when the Simple-script lane has a second consumer for it.
 
 ## Open bugs found on the way
 
