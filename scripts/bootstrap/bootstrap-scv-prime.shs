@@ -15,18 +15,23 @@
 # Sourced by bootstrap-phase-verification.shs. `sh bootstrap-scv-prime.shs
 # --selftest` exercises the skip / prime / fail-closed paths with fixtures.
 
-# Warm refresh requires the v3 membership cursor. Current publication binds
-# it to the inventory digest in source-inventory/CURRENT (ten lines); the
-# legacy separate cursor has nine. v1/v2 need a cold migration, not a warm
-# attempt that inevitably fails untracked-membership-cursor-missing.
+# Warm refresh requires at least the v3 membership cursor (or v4 with
+# untracked_examples_tooling_digest). Current publication binds it to the
+# inventory digest in source-inventory/CURRENT (ten lines for v3, eleven for
+# v4); the legacy separate cursor has nine/ten. v1/v2 need a cold migration,
+# not a warm attempt that inevitably fails untracked-membership-cursor-missing.
 bootstrap_scv_journal_valid() {
     [ -f "$1" ] || return 1
     awk '
         function digest(v) { return length(v) == 64 && v ~ /^[0-9a-f]+$/ }
-        BEGIN { ok = 1; offset = 0 }
+        BEGIN { ok = 1; offset = 0; expected = 0 }
         { sub(/\r$/, "") }
-        NR == 1 && $0 != "simple-compile-event-cursor-v3" { bound = $0; offset = 1; ok = digest(bound); next }
-        NR-offset == 1 { ok = ok && $0 == "simple-compile-event-cursor-v3" }
+        NR == 1 && $0 != "simple-compile-event-cursor-v3" && $0 != "simple-compile-event-cursor-v4" { bound = $0; offset = 1; ok = digest(bound); next }
+        NR-offset == 1 {
+            if ($0 == "simple-compile-event-cursor-v3") { expected = 9 }
+            else if ($0 == "simple-compile-event-cursor-v4") { expected = 10 }
+            else { ok = 0 }
+        }
         NR-offset == 2 { v = $0; ok = ok && sub(/^git_head=/, "", v) && (length(v) == 40 || length(v) == 64) && v ~ /^[0-9a-f]+$/ }
         NR-offset == 3 { v = $0; ok = ok && sub(/^filesystem_rows=/, "", v) && v ~ /^[0-9]+$/ }
         NR-offset == 4 { v = $0; ok = ok && sub(/^filesystem_digest=/, "", v) && digest(v) }
@@ -35,7 +40,8 @@ bootstrap_scv_journal_valid() {
         NR-offset == 7 { v = $0; ok = ok && sub(/^untracked_src_digest=/, "", v) && digest(v) }
         NR-offset == 8 { v = $0; ok = ok && sub(/^untracked_test_digest=/, "", v) && digest(v) }
         NR-offset == 9 { v = $0; ok = ok && sub(/^untracked_membership_digest=/, "", v) && digest(v) }
-        END { exit !(ok && NR-offset == 9) }
+        NR-offset == 10 { v = $0; ok = ok && expected == 10 && sub(/^untracked_examples_tooling_digest=/, "", v) && digest(v) }
+        END { exit !(ok && expected > 0 && NR-offset == expected) }
     ' "$1"
 }
 
@@ -277,6 +283,17 @@ bootstrap_scv_prime_selftest() {
     done
     sed 's/^untracked_membership_digest=./untracked_membership_digest=z/' "$st/r4/build/scv/compile-events/CURRENT" >"$st/nonhex"
     bootstrap_scv_journal_valid "$st/nonhex"; expect "nonhex membership digest rejected" 1 $?
+
+    # 8. Combined and standalone v4 cursors validate; truncated or nonhex v4 fails.
+    printf '%s\nsimple-compile-event-cursor-v4\ngit_head=%s\nfilesystem_rows=0\nfilesystem_digest=%s\ninventory_digest=%s\ninventory_generation=2\nuntracked_src_digest=%s\nuntracked_test_digest=%s\nuntracked_membership_digest=%s\nuntracked_examples_tooling_digest=%s' \
+        "$d64" "$head40" "$d64" "$d64" "$d64" "$d64" "$d64" "$d64" >"$st/v4_combined"
+    bootstrap_scv_journal_valid "$st/v4_combined"; expect "combined v4 cursor is valid" 0 $?
+    tail -n +2 "$st/v4_combined" >"$st/v4_separate"
+    bootstrap_scv_journal_valid "$st/v4_separate"; expect "separate v4 cursor is valid" 0 $?
+    head -n 10 "$st/v4_combined" >"$st/v4_truncated"
+    bootstrap_scv_journal_valid "$st/v4_truncated"; expect "v4 missing examples_tooling digest rejected" 1 $?
+    sed 's/^untracked_examples_tooling_digest=./untracked_examples_tooling_digest=z/' "$st/v4_combined" >"$st/v4_nonhex"
+    bootstrap_scv_journal_valid "$st/v4_nonhex"; expect "v4 nonhex examples_tooling digest rejected" 1 $?
 
     rm -rf "$st"
     if [ "$fails" -eq 0 ]; then

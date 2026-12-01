@@ -169,6 +169,7 @@ pub use collections::{
     rt_array_new_with_cap_f64, rt_typed_f64_at, rt_typed_f64_push, rt_typed_f64_set, rt_typed_f64_store_type_trap,
 };
 pub use collections::note_user_threads_started;
+pub use collections::{sandbox_heap_free, sandbox_heap_new, sandbox_heap_swap, SandboxHeap};
 pub(crate) use collections::{byte_array_bytes, byte_array_write, word_array_le_bytes};
 pub use collections::{
     rt_any_add, rt_tagged_add, rt_array_all, rt_array_any, rt_array_each, rt_array_filter, rt_array_find, rt_array_map,
@@ -429,7 +430,7 @@ pub use cli_sffi::{
 #[cfg(any(unix, windows))]
 pub use wsffi_native::{
     rt_host_dynlib_close, rt_host_dynlib_open, rt_host_dynlib_symbol, spl_dlclose, spl_dlopen,
-    spl_backend_plugin_run_v1, spl_dlopen_checked, spl_dlsym, spl_dlsym_checked, spl_dlsym_process_checked,
+    spl_backend_plugin_describe_v1, spl_backend_plugin_run_v1, spl_dlopen_checked, spl_dlsym, spl_dlsym_checked, spl_dlsym_process_checked,
     spl_dynlib_snapshot_linux, dynlib_snapshot_linux_path,
     spl_fonts_call_init_blob, spl_fonts_call_init_path, spl_fonts_call_layout_text, spl_wffi_call_bool0_checked,
     spl_wffi_call_bool1_checked, spl_wffi_call_f64, spl_wffi_call_f64_checked, spl_wffi_call_i64,

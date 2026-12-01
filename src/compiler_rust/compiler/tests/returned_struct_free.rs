@@ -401,3 +401,74 @@ fn escaping_results_not_freed() {
         assert_eq!(frees_in(name), 0, "{name} must not free the call result");
     }
 }
+
+#[test]
+fn transient_scope_caller_does_not_emit_exit_free() {
+    let src = r#"
+struct Memo:
+    length: i64
+
+fn make(n: i64) -> Memo:
+    Memo(length: n)
+
+fn transient_scope_begin() -> bool:
+    true
+
+fn transient_scope_end() -> bool:
+    true
+
+fn rt_session_heap_end(id: i64) -> bool:
+    id > 0
+
+fn publish_plain() -> i64:
+    val r = make(7)
+    r.length
+
+fn publish_in_transient() -> i64:
+    val ok = transient_scope_begin()
+    val r = make(7)
+    val len = r.length
+    val ended = transient_scope_end()
+    if ok:
+        if ended:
+            return len
+    0
+
+fn publish_in_session() -> i64:
+    val r = make(7)
+    val len = r.length
+    val ended = rt_session_heap_end(1)
+    if ended:
+        return len
+    0
+"#;
+    let hir = parse_and_lower(src);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let count_frees = |name: &str| -> usize {
+        let f = mir
+            .functions
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("function `{name}` missing"));
+        f.blocks
+            .iter()
+            .flat_map(|b| b.instructions.iter())
+            .filter(|i| matches!(i, simple_compiler::mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+            .count()
+    };
+    assert_eq!(
+        count_frees("publish_plain"),
+        1,
+        "baseline without transient scope must still free field-read result"
+    );
+    assert_eq!(
+        count_frees("publish_in_transient"),
+        0,
+        "must not emit rt_free at exit after transient_scope_end() already reclaimed the allocation"
+    );
+    assert_eq!(
+        count_frees("publish_in_session"),
+        0,
+        "must not emit rt_free at exit after rt_session_heap_end() already reclaimed the allocation"
+    );
+}

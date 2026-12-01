@@ -2939,6 +2939,7 @@ impl<'a> MirLowerer<'a> {
                 } else {
                     self.box_method_args_for_any_params(&func_name, args, &mut arg_regs)?;
                     // Fallback: not a registered trait method — use static dispatch
+                    let plain_name = func_name.clone();
                     let dest = self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
@@ -2950,6 +2951,7 @@ impl<'a> MirLowerer<'a> {
                         });
                         dest
                     })?;
+                    self.last_plain_method = Some((plain_name, dest));
 
                     // NOTE: Do NOT store the push result back to the receiver
                     // variable. rt_array_push returns bool (success/failure),
@@ -2963,6 +2965,7 @@ impl<'a> MirLowerer<'a> {
             }
             DispatchMode::Static => {
                 self.box_method_args_for_any_params(&func_name, args, &mut arg_regs)?;
+                let plain_name = func_name.clone();
                 let dest = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
@@ -2974,6 +2977,7 @@ impl<'a> MirLowerer<'a> {
                     });
                     dest
                 })?;
+                self.last_plain_method = Some((plain_name, dest));
 
                 // NOTE: Do NOT store the push result back to the receiver
                 // variable. rt_array_push returns bool (success/failure),

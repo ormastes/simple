@@ -271,6 +271,29 @@ pub(super) struct PendingSpecialization {
 
 pub type MirLowerResult<T> = Result<T, MirLowerError>;
 
+/// One lambda body being lowered (see `MirLowerer::lambda_frames`).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LambdaFrame {
+    /// The return type of the lambda's outlined function.
+    pub(super) return_type: TypeId,
+    /// The HIR type of the lambda body (`return_type` folds nil, void and
+    /// bool bodies into I64).
+    pub(super) body_type: TypeId,
+    /// `defer` stack length when the lambda body began: defers above it are
+    /// the lambda's own and run on every exit from the lambda.
+    pub(super) defer_depth: usize,
+}
+
+/// One inlined BDD example (`it`/`test`/... lowered by the HIR to
+/// `rt_bdd_it_start_rv`, body, `rt_bdd_it_end` in the ENCLOSING function).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ExampleScope {
+    /// The block holding `rt_bdd_it_end`: a `return` in the body jumps here.
+    pub(super) exit: crate::mir::BlockId,
+    /// `lambda_frames.len()` when the example began; the innermost scope wins.
+    pub(super) lambda_depth: usize,
+}
+
 /// Lowers HIR to MIR with explicit state tracking
 pub struct MirLowerer<'a> {
     pub(super) state: LowererState,
@@ -337,6 +360,25 @@ pub struct MirLowerer<'a> {
     /// (`borrow_summary`) must be lowered that way, and a `Let` treats a call
     /// result as a fresh array only when it is exactly this register.
     pub(super) last_plain_call: Option<(String, crate::mir::VReg)>,
+    /// Todo 611: the last `MethodCallStatic` lowered by the final static arms
+    /// of `lower_method_call_expr_with_generics`: (func_name, result). A lent
+    /// object receiver (`check_object_lend`) must come out exactly there.
+    pub(super) last_plain_method: Option<(String, crate::mir::VReg)>,
+    /// Todo 611: parameters of the function being lowered that the object
+    /// borrow summary says it only borrows. Every lend of one is re-checked.
+    pub(super) borrowed_obj_params: std::collections::HashSet<usize>,
+    /// Todo 611: result sources of the class factory being lowered that
+    /// must still be confirmed fresh (`confirm_fresh_object_source`).
+    pub(super) fresh_obj_pending: std::collections::HashSet<usize>,
+    /// Todo 611: result locals of that factory; their lends are re-checked.
+    pub(super) fresh_obj_result_locals: std::collections::HashSet<usize>,
+    /// Todo 611: unbound class temporaries of the function being lowered
+    /// (`object_borrow::compute_temp_object_releases`; empty unless
+    /// `block_array_release`).
+    pub(super) temp_object_releases: super::object_borrow::TempObjectReleases,
+    /// Register each planned temporary lowered to (`None`: unconfirmed or
+    /// lowered twice, never freed), until its consumer takes it.
+    pub(super) temp_object_regs: HashMap<usize, Option<crate::mir::VReg>>,
     /// Functions of the module being lowered whose every result is a fresh
     /// struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_struct_returns: HashMap<String, TypeId>,
@@ -453,6 +495,16 @@ pub struct MirLowerer<'a> {
     /// (`recover_receiver_type`): `val f = \i: xs[i]` read `f`'s own slot type
     /// for `i` and indexed with the tagged word.
     pub(super) lambda_param_types: Vec<(usize, TypeId)>,
+    /// Lambda bodies being lowered, innermost last. A `return` inside a lambda
+    /// body leaves the lambda, so it is typed by the return type the outlined
+    /// function DECLARES (see `expand_with_outlined`), never by the enclosing
+    /// function, and runs none of the enclosing function's contracts, defers
+    /// or drops.
+    pub(super) lambda_frames: Vec<LambdaFrame>,
+    /// Inlined BDD examples being lowered, innermost last. A `return` in an
+    /// example body leaves the EXAMPLE (jumps to its `rt_bdd_it_end`), not the
+    /// enclosing function.
+    pub(super) example_scopes: Vec<ExampleScope>,
     /// HIR functions indexed by name for generic/const-generic specialization.
     pub(super) hir_functions_by_name: HashMap<String, HirFunction>,
     /// Queue of specialized HIR functions discovered while lowering call sites.
@@ -484,6 +536,12 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            last_plain_method: None,
+            borrowed_obj_params: std::collections::HashSet::new(),
+            fresh_obj_pending: std::collections::HashSet::new(),
+            fresh_obj_result_locals: std::collections::HashSet::new(),
+            temp_object_releases: Default::default(),
+            temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
@@ -524,6 +582,8 @@ impl<'a> MirLowerer<'a> {
             array_push_returns_header: false,
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
+            lambda_frames: Vec::new(),
+            example_scopes: Vec::new(),
             hir_functions_by_name: HashMap::new(),
             pending_specializations: Vec::new(),
             specialization_cache: HashMap::new(),
@@ -550,6 +610,12 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            last_plain_method: None,
+            borrowed_obj_params: std::collections::HashSet::new(),
+            fresh_obj_pending: std::collections::HashSet::new(),
+            fresh_obj_result_locals: std::collections::HashSet::new(),
+            temp_object_releases: Default::default(),
+            temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
@@ -583,6 +649,8 @@ impl<'a> MirLowerer<'a> {
             array_push_returns_header: false,
             signed_word_lane: true,
             lambda_param_types: Vec::new(),
+            lambda_frames: Vec::new(),
+            example_scopes: Vec::new(),
             decision_counter: 0,
             condition_counters: HashMap::new(),
             path_counter: 0,
@@ -2388,6 +2456,26 @@ impl<'a> MirLowerer<'a> {
         self.state.try_defer_stack_mut().map(|stack| stack.push(body))
     }
 
+    /// Emit the defers registered at or above `depth` in LIFO order, keeping
+    /// the tail value (see `emit_deferred_blocks`). Used on a lambda's exits:
+    /// the lambda's own defers, never the enclosing function's.
+    pub(super) fn emit_deferred_blocks_from(&mut self, depth: usize) -> MirLowerResult<()> {
+        let deferred: Vec<Vec<HirStmt>> = self
+            .state
+            .try_defer_stack()?
+            .get(depth..)
+            .map(|d| d.to_vec())
+            .unwrap_or_default();
+        let tail_value = self.last_expr_value;
+        for body in deferred.iter().rev() {
+            for stmt in body {
+                self.lower_stmt(stmt, None)?;
+            }
+        }
+        self.last_expr_value = tail_value;
+        Ok(())
+    }
+
     /// Emit all deferred blocks in LIFO order (reverse of defer registration order).
     /// This should be called at scope exit points: return, break, continue, end of function.
     pub(super) fn emit_deferred_blocks(&mut self, contract: Option<&HirContract>) -> MirLowerResult<()> {
@@ -2730,6 +2818,7 @@ impl<'a> MirLowerer<'a> {
         self.borrow_summary = if self.block_array_release && hir.aop_advices.is_empty() {
             let extern_names = &self.extern_fn_name_set;
             let function_values = &self.function_value_globals;
+            let this = &self;
             super::array_move::compute_borrow_summary(
                 &hir.functions,
                 self.type_registry,
@@ -2747,10 +2836,49 @@ impl<'a> MirLowerer<'a> {
                         || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
                         || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
                 },
+                // Todo 611: a receiver of this static type dispatches `method`
+                // statically (no trait vtable), exactly as
+                // `lower_method_call_expr_with_generics` decides it.
+                &|type_name: &str, method: &str, nargs: usize| {
+                    this.find_trait_for_method_on_receiver(method, Some(type_name), nargs).is_none()
+                },
             )
         } else {
             Default::default()
         };
+        // Todo 611: class factories that return a fresh, unaliased instance
+        // (same lane and advice gate as the summary above). Classes only:
+        // a value struct `copies_as_value_struct` belongs to the
+        // returned-struct release below, so the two never claim one slot.
+        // A type with an `@inject` constructor is excluded: its literal may
+        // lower to a call that returns a held instance.
+        if self.block_array_release && hir.aop_advices.is_empty() {
+            if let Some(registry) = self.type_registry {
+                let this = &self;
+                let fresh = super::object_borrow::compute_fresh_objects(
+                    &hir.functions,
+                    registry,
+                    &|name: &str| {
+                        this.extern_fn_name_set.contains(name)
+                            || this.function_value_globals.contains(name)
+                            || this.private_dup_overloads.contains_key(name)
+                            || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
+                            || name.starts_with("rt_")
+                            || name.starts_with("__")
+                            || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
+                            || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
+                    },
+                    &|ty| {
+                        !this.copies_as_value_struct(ty)
+                            && !registry
+                                .get_type_name(ty)
+                                .is_some_and(|name| this.inject_functions.contains_key(&format!("{name}.new")))
+                    },
+                    &|name, pos, nargs, ty| this.borrow_summary.object_param_borrows(name, pos, nargs, ty),
+                );
+                self.borrow_summary.set_fresh_objects(fresh);
+            }
+        }
 
         // Returned-struct release (all lanes): functions whose every result
         // is a fresh struct block. AOP advice can wrap a call and return
@@ -3046,6 +3174,16 @@ impl<'a> MirLowerer<'a> {
         }
         self.block_release_ready.clear();
         self.last_plain_call = None;
+        self.last_plain_method = None;
+        self.borrowed_obj_params = self
+            .borrow_summary
+            .object_params_of(&func.name)
+            .map(|params| params.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect())
+            .unwrap_or_default();
+        self.arm_fresh_object_checks(func)?;
+        // Return scopes are per function body; never inherit a stale one.
+        self.lambda_frames.clear();
+        self.example_scopes.clear();
         // Keyed by function-scoped local indices: a stale entry would make a
         // loop pre-header read another function's slot.
         self.len_local_sources.clear();
@@ -3061,6 +3199,19 @@ impl<'a> MirLowerer<'a> {
         self.struct_release_ready.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(func, &self.fresh_struct_returns);
+        self.temp_object_regs.clear();
+        self.temp_object_releases = match self.type_registry {
+            Some(registry) if self.block_array_release => {
+                let this = &*self;
+                super::object_borrow::compute_temp_object_releases(func, registry, &this.borrow_summary, &|ty| {
+                    !this.copies_as_value_struct(ty)
+                        && !registry
+                            .get_type_name(ty)
+                            .is_some_and(|name| this.inject_functions.contains_key(&format!("{name}.new")))
+                })
+            }
+            _ => Default::default(),
+        };
         self.local_type_name_hints = func
             .params
             .iter()
@@ -3194,6 +3345,8 @@ impl<'a> MirLowerer<'a> {
         self.emit_param_copy_frees(&freed_param_copies)?;
 
         self.drop_unused_collection_write_results()?;
+
+        self.finish_fresh_object_checks(&func.name)?;
 
         // Explicit state transition: Lowering -> Idle
         self.end_function()

@@ -12,11 +12,18 @@ use std.nogc_sync_mut.js.engine.interpreter_exec.*
 
 # Run `source` and return global `r` as text.
 fn run_js(source: text) -> text:
+    run_js_tier(source, true)
+
+# Run `source` with the bytecode tier on or off and return global `r` as text.
+fn run_js_tier(source: text, bytecode: bool) -> text:
     val logger = JsLogger.new("js-call-depth-spec", LogLevel.Error)
     val parser = JsParser.new(source, logger)
     match parser.parse_program():
         Ok(statements):
             val interpreter = JsInterpreter.new(logger)
+            var cache = interpreter.bytecode
+            cache.enabled = bytecode
+            interpreter.bytecode = cache
             match interpreter.execute(statements):
                 Ok(_):
                     match interpreter.lookup_global_value("r"):
@@ -34,7 +41,11 @@ describe "JS call depth limit":
 
     it "throws RangeError, not a host abort, for deeply nested expressions per call":
         val heavy = "function f(n) { return n <= 0 ? 0 : (1 + (1 + (1 + (1 + (1 + (1 + f(n - 1))))))); } "
-        expect(run_js(heavy + "var r; try { r = String(f(60)); } catch (e) { r = String(e); }")).to_equal("RangeError: Maximum call stack size exceeded")
+        # On the tree-walker each JS call is several host frames deep, so 60
+        # calls of this body must end in a RangeError. On the bytecode tier
+        # the same call fits and gives Chromium's answer.
+        expect(run_js_tier(heavy + "var r; try { r = String(f(60)); } catch (e) { r = String(e); }", false)).to_equal("RangeError: Maximum call stack size exceeded")
+        expect(run_js_tier(heavy + "var r; try { r = String(f(60)); } catch (e) { r = String(e); }", true)).to_equal("360")
         expect(run_js(heavy + "var r = String(f(20));")).to_equal("120")
 
     it "keeps 100-deep recursion working":
