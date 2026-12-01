@@ -1707,7 +1707,6 @@ fn evaluate_identifier_user_call(
     // Re-evaluating ran a side-effecting argument such as `reader.read_u8()`
     // twice. Bug: seed_call_arg_double_eval_after_overload_probe_2026-11-28.
     let mut pre_evaluated: Option<PreArgs> = None;
-
     let overloads = FUNCTION_OVERLOADS.with(|cell| cell.borrow().get(name).cloned());
     if let Some(overloads) = overloads {
         if overloads.len() > 1 {
