@@ -483,9 +483,10 @@ impl JsInterpreter:
             return class_proto
         -1
 
-    me _construct_builtin_error(fn_id: i64, proto_id: i64, arg_vals: [JsValue]) -> JsValue:
+    me _construct_builtin_error(fn_id: i64, proto_id: i64, arg_vals: [JsValue], err_name_override: text = "") -> JsValue:
         val obj_id = self.create_object()
         val err_fn = self.functions[fn_id]
+        val resolved_name = if err_name_override != "": err_name_override else: err_fn.name
         var msg = ""
         if arg_vals.len() > 0:
             match arg_vals[0]:
@@ -494,7 +495,7 @@ impl JsInterpreter:
         self.object_store.sync_prop_slots()
         self.object_store.append_hidden_slot(obj_id, "__proto__", JsValue.Object(id: proto_id))
         self.object_store.append_hidden_slot(obj_id, "message", JsValue.String(v: msg))
-        self.object_store.append_hidden_slot(obj_id, "name", JsValue.String(v: err_fn.name))
+        self.object_store.append_hidden_slot(obj_id, "name", JsValue.String(v: resolved_name))
         self.object_store.sync_prop_slots()
         JsValue.Object(id: obj_id)
 
@@ -508,9 +509,10 @@ impl JsInterpreter:
                 if colon <= 0:
                     return thrown
                 val kind = s.substring(0, colon)
-                if kind != "TypeError" and kind != "ReferenceError" and kind != "RangeError" and kind != "SyntaxError" and kind != "Error":
+                if kind != "TypeError" and kind != "ReferenceError" and kind != "RangeError" and kind != "SyntaxError" and kind != "Error" and kind != "InvalidStateError":
                     return thrown
-                match self.lookup_global_value(kind):
+                val ctor_name = if kind == "InvalidStateError": "Error" else: kind
+                match self.lookup_global_value(ctor_name):
                     Some(ctor):
                         match ctor:
                             JsValue.Function(fn_id):
@@ -518,7 +520,8 @@ impl JsInterpreter:
                                 if proto_id < 0:
                                     return thrown
                                 val msg = s.substring(colon + 2, s.byte_len())
-                                return self._construct_builtin_error(fn_id, proto_id, [JsValue.String(v: msg)])
+                                val name_override = if kind != ctor_name: kind else: ""
+                                return self._construct_builtin_error(fn_id, proto_id, [JsValue.String(v: msg)], name_override)
                             _: return thrown
                     None: return thrown
             _: return thrown
