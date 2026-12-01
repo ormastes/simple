@@ -89,7 +89,7 @@ are unchanged) and is now released, on the JIT lane only:
   that edge.
 
 Measured on aarch64 Linux, base seed sha256 `b3286811f4c32916` against the
-fixed seed `eeef8af92b54ff69`, both `--features vulkan,cuda`:
+fixed build `eeef8af92b54ff69`, both `--features vulkan,cuda`:
 
 | probe | base | fixed |
 |---|---|---|

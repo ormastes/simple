@@ -207,7 +207,7 @@ struct Analysis<'a> {
     release_bad: HashSet<usize>,
     poisoned: bool,
     /// S2: which free-function parameters only borrow their array argument.
-    /// `None` keeps the S1 rule (any call argument disqualifies).
+    /// `None` (every lane but the JIT) disqualifies any call argument.
     borrow: Option<&'a BorrowSummary>,
 }
 
@@ -1212,6 +1212,10 @@ impl<'a> Analysis<'a> {
 // The `owned` predicate above is a move-source predicate and stays true for
 // uses that leave a second holder (function result, struct-literal hand-over,
 // move source), so it is deliberately not reused here.
+//
+// Slice S2 (design section 5a) widens the allowlist by one mention -- the
+// local as an argument of a callee that only borrows it (`BorrowSummary`) --
+// and releases on `return` / `break` / `continue` too (`ExitReleaseWalk`).
 
 /// Element types whose arrays hold no heap values: a shallow free is exact.
 /// `F32`/`F64` and `U64` are excluded: a float or u64 entering an array is

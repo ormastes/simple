@@ -3,10 +3,13 @@
 //!
 //! On the JIT lane (`lower_to_mir_jit`) a scalar-element array local whose
 //! every mention is allowlisted gets ONE `rt_array_free` when its declaring
-//! statement list falls through. Every other shape must emit none -- one test
-//! row per disqualifier. The runtime effect (live-array counters, alias
-//! values) is pinned by
-//! test/01_unit/compiler_core/interpreter/jit_block_array_release_spec.spl.
+//! statement list falls through. Slice S2 adds a release on each `return` /
+//! `break` / `continue` after the declaration, and allows the local as an
+//! argument of a callee that only borrows it. Every other shape must emit
+//! none -- one test row per disqualifier. The runtime effect (live-array
+//! counters, alias values) is pinned by
+//! test/01_unit/compiler_core/interpreter/jit_block_array_release_spec.spl
+//! and jit_block_array_release_s2_spec.spl.
 
 use crate::hir;
 use crate::mir::lower::{lower_to_mir, lower_to_mir_jit};
@@ -309,6 +312,28 @@ fn inner_loop_exit_keeps_the_outer_local_until_its_block_ends() {
     releases(
         "",
         "        val a = [i, 1]\n        var j = 0\n        while j < 5:\n            if j == 2:\n                break\n            j = j + 1\n        acc = acc + a[0] + j\n",
+    );
+}
+
+/// `for` bodies are loop bodies like `while` bodies: fall-through plus the
+/// exit edge.
+#[test]
+fn releases_on_early_exit_inside_a_for_body() {
+    for exit in ["break", "continue", "return acc"] {
+        let src = format!(
+            "fn f(n: i64, p: [i64]) -> i64:\n    var acc = 0\n    for k in p:\n        val a = [k, 1]\n        if k == 3:\n            {exit}\n        acc = acc + a[0]\n    acc\n"
+        );
+        assert_eq!(frees_in(&lower(&src, true), "f"), 2, "`{exit}` edge in a for body must release once");
+    }
+}
+
+/// A `return` inside a lambda leaves the lambda, not `f`: it releases
+/// nothing of `f`. Only the fall-through release remains.
+#[test]
+fn return_inside_a_lambda_releases_nothing() {
+    releases(
+        "",
+        "        val a = [i, 1]\n        val g = \\x: x + 1\n        acc = acc + a[0] + g(1)\n",
     );
 }
 

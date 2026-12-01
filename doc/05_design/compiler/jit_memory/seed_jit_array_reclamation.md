@@ -569,6 +569,12 @@ A statement the lowering does not find in the map releases nothing, which is
 a leak on that edge and never a wrong free. A `break` or `continue` in a loop
 header disqualifies the locals in scope. String locals keep the S1 rule.
 
+**Purity is not consulted.** A callee's `is_pure` flag is read only by the
+ghost checker, the HIR purity check and the GPU attribute pass. The seed has
+no memo table keyed by an argument handle and no MIR pass that moves a call
+past a later instruction, so a freed array cannot become a stale cache key and
+a call cannot cross the release. A pass of either kind must revisit S2.
+
 **Not in this slice.** `[text]` and nested arrays (the projection rule of
 section 4), methods as callees, and the field store `self.f = local`, which
 still copies when the local is not a proven hand-over.
@@ -578,7 +584,9 @@ the runtime still has none. The negative examples below assert live-array
 counts and re-read every kept array, which catches a wrong free only when it
 changes a value or a count.
 
-**Evidence.** Seeds: base sha256 `b3286811f4c32916`, fixed `eeef8af92b54ff69`.
+**Evidence.** Seeds: base sha256 `b3286811f4c32916`; the measurements used
+the fixed build `eeef8af92b54ff69`. The specs below were re-run on a later
+build of the final Rust sources (the binary's hash changes per build).
 
 - `jit_block_array_release_s2_spec.spl`: 12 of 22 failed on the base seed, 22
   pass. Seven positives for borrowing callees, six for exit edges, nine
