@@ -6987,3 +6987,9 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - Spec: `combining_mark_zero_advance_chrome159_spec.spl` AC-1..AC-6 (40 px
   band pitch: at 20 px stacked marks leak into the band above). AC-6 is red
   without the quad centring, AC-5 red without the kern back-fill.
+- **Glyphless marks (review fix):** a cluster-extend codepoint without a
+  glyph, and always ZWJ / U+FE00..FE0F, paints nothing (cpu_simd: its quads
+  are emptied in `font_batch_center_marks`; gray lane: skipped). TRAP:
+  `_resolved_font_cjk_fallback_family` counts any codepoint >= U+2E80 the face
+  lacks as "missing CJK" — U+FE0F sent whole Latin runs to Noto Sans SC.
+  Cluster-extend codepoints are excluded there now. Spec AC-7/AC-8.

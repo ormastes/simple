@@ -71,3 +71,17 @@ Limits, stated (no GPOS mark positioning, no canonical composition):
   the `A`/`V` kern (1, 29, as plain `TAVo`).
 - Letter-spacing on a mark and a char-level wrap between base and mark are
   not covered.
+
+## Review follow-up (PR #13219, 2026-12-01)
+
+The first cut centred a glyphless mark's missing-glyph box onto its base in
+cpu_simd (`a&#xFE0F;c`, `1&#xFE0F;&#x20E3;`, `x&#x1DC0;y`), and drew the
+face's visible ZWJ glyph on `a` in `a&#x200D;b`. Now a cluster-extend
+codepoint with no glyph in the face, and always U+200D / U+FE00..FE0F
+(default-ignorable), paints nothing in both lanes. Second cause found on the
+way: `_resolved_font_cjk_fallback_family` treated U+FE0F (>= U+2E80) as a
+missing CJK character and re-resolved the whole run on Noto Sans SC, so
+`a&#xFE0F;c` inked different `a`/`c` glyphs than `ac`; cluster-extend
+codepoints are now excluded there. Spec AC-7 (`a&#xFE0F;c` == `ac`) and AC-8
+(`a&#x200D;b` == `ab`), pixel-equal per Chrome 159 (both ink 1, 10): red
+before, 8/8 after.

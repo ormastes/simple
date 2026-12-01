@@ -4562,7 +4562,18 @@ class FontRenderer:
             self._lcd_apply_pen_phases(content, advance_widths, config.size, pen_origin_milli, size_milli, letter_milli, word_milli)
         if self.staged_valid and font_text_has_cluster_extend(content):
             var mark_quads = self.staged_quads
-            font_batch_center_marks(content, advance_widths, mark_quads)
+            val mark_cps = text_codepoints(content)
+            var glyphless: [bool] = [false; mark_cps.len()]
+            var gk: i64 = 0
+            while gk < mark_cps.len():
+                val gcp = mark_cps[gk]
+                # Default-ignorable ZWJ / variation selectors never draw (Chrome
+                # 159), even when the face maps them to a visible glyph.
+                val ignorable = gcp == 0x200D or (gcp >= 0xFE00 and gcp <= 0xFE0F)
+                if gcp >= 0x0300 and codepoint_is_cluster_extend(gcp) and (ignorable or not self.selected_face_has_glyph(gcp as i32)):
+                    glyphless[gk] = true
+                gk = gk + 1
+            font_batch_center_marks(content, advance_widths, glyphless, mark_quads)
             self.staged_quads = mark_quads
 
     # Single-aggregate return (was `(CachedGlyph, GlyphCache)`); the cache half
@@ -5527,7 +5538,9 @@ fn _resolved_font_cjk_fallback_family(renderer: FontRenderer, family: text, code
     var missing = false
     var hangul = false
     for codepoint in codepoints:
-        if codepoint >= 0x2E80 and codepoint != 0x3000:
+        # A cluster-extend codepoint (U+FE00..FE0F, U+FE20..FE2F) is not a
+        # CJK character: a face without it must not send the run to Noto SC.
+        if codepoint >= 0x2E80 and codepoint != 0x3000 and not codepoint_is_cluster_extend(codepoint):
             if ((codepoint >= 0xAC00 and codepoint <= 0xD7AF) or
                 (codepoint >= 0x1100 and codepoint <= 0x11FF) or
                 (codepoint >= 0x3130 and codepoint <= 0x318F)):

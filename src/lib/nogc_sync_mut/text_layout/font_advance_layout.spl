@@ -132,8 +132,9 @@ fn font_text_has_cluster_extend(content: text) -> bool:
 # x-height base and raises it over a tall one), and a
 # second mark overlaps the first (no mark-to-mark stacking). `advance_widths`
 # are the run's per-codepoint pens from origin 0, as `font_batch_apply_advances`
-# uses them.
-fn font_batch_center_marks(content: text, advance_widths: [i32], mut quads: [FontRenderQuad]):
+# uses them. `glyphless[k]` (one per codepoint) marks a cluster-extend
+# codepoint the face has no glyph for: its quads are emptied, not moved.
+fn font_batch_center_marks(content: text, advance_widths: [i32], glyphless: [bool], mut quads: [FontRenderQuad]):
     val codepoints = text_codepoints(content)
     val n = codepoints.len()
     if n == 0 or quads.len() == 0:
@@ -189,13 +190,18 @@ fn font_batch_center_marks(content: text, advance_widths: [i32], mut quads: [Fon
     while qi < quads.len():
         val k = cps_of[qi]
         if k >= 0:
-            val d2 = centre2[k] - (lo[k] + hi[k])
-            val shift = if d2 >= 0: (d2 + 1) / 2 else: 0 - ((1 - d2) / 2)
             val q = quads[qi]
+            # A glyphless mark (ZWJ, a variation selector, a mark the face
+            # does not cover) draws nothing, as in the gray lane and Chrome
+            # 159 (`a&#xFE0F;c` inks as `ac`): its missing-glyph box would
+            # otherwise be centred onto its base.
+            val drop = glyphless.len() == n and glyphless[k]
+            val d2 = centre2[k] - (lo[k] + hi[k])
+            val shift = if drop: 0 else if d2 >= 0: (d2 + 1) / 2 else: 0 - ((1 - d2) / 2)
             quads[qi] = FontRenderQuad(
                 codepoint: q.codepoint, byte_offset: q.byte_offset,
                 dst_x: (q.dst_x.to_i64() + shift).to_i32(), dst_y: q.dst_y,
-                width: q.width, height: q.height,
+                width: if drop: 0 else: q.width, height: if drop: 0 else: q.height,
                 atlas_x: q.atlas_x, atlas_y: q.atlas_y,
                 color: q.color, cluster: q.cluster
             )
