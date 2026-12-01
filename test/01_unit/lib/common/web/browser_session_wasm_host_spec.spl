@@ -41,6 +41,29 @@ fn _object_child_property_text(interp: JsInterpreter, value: JsValue, child_key:
                 _: ""
         _: ""
 
+# A Uint8Array (a real buffer source) holding `bytes`.
+fn _uint8_array_of(interp: JsInterpreter, bytes: [i64]) -> JsValue:
+    val arr_id = interp.create_object()
+    var i = 0
+    while i < bytes.len():
+        interp.set_object_property(arr_id, i.to_text(), JsValue.Number(v: bytes[i].to_f64()))
+        i = i + 1
+    interp.set_object_property(arr_id, "length", JsValue.Number(v: bytes.len().to_f64()))
+    interp._native_uint8_array([JsValue.Array(id: arr_id)])
+
+# WebAssembly.validate result as text; a throw reads "throws:<message>" and
+# clears the interpreter's thrown state so later calls start clean.
+fn _validate_text(interp: JsInterpreter, arg: JsValue) -> text:
+    val result = interp._native_webassembly_validate([arg])
+    if not interp.control_thrown:
+        return _display_js(result)
+    val message = _object_property_text(interp, interp.thrown_value, "message")
+    interp.control_thrown = false
+    interp.thrown_value = JsValue.Undefined
+    "throws:{message}"
+
+val WASM_BUFFER_SOURCE_ERROR = "throws:WebAssembly.validate(): Argument 0 must be a buffer source"
+
 describe "WebAssembly native host validation":
     it "parses bounded anonymous callback function expressions":
         val program = js_parse_program_subset("var cb = function(r) { return r.status; }; cb")
@@ -127,10 +150,13 @@ describe "WebAssembly native host validation":
     it "requires WASM magic and version bytes before validation succeeds":
         var interp = _new_interpreter()
 
-        expect(_display_js(interp._native_webassembly_validate([JsValue.String(v: "0061736d01000000")]))).to_equal("true")
-        expect(_display_js(interp._native_webassembly_validate([JsValue.String(v: "0061736d")]))).to_equal("false")
-        expect(_display_js(interp._native_webassembly_validate([JsValue.String(v: "0061736d00000000")]))).to_equal("false")
-        expect(_display_js(interp._native_webassembly_validate([JsValue.String(v: "not-wasm")]))).to_equal("false")
+        # node v22.14.0: a buffer source answers a bool; a string throws TypeError.
+        expect(_validate_text(interp, _uint8_array_of(interp, [0, 97, 115, 109, 1, 0, 0, 0]))).to_equal("true")
+        expect(_validate_text(interp, _uint8_array_of(interp, [0, 97, 115, 109]))).to_equal("false")
+        expect(_validate_text(interp, _uint8_array_of(interp, [0, 97, 115, 109, 0, 0, 0, 0]))).to_equal("false")
+        expect(_validate_text(interp, _uint8_array_of(interp, [110, 111, 116, 45, 119, 97, 115, 109]))).to_equal("false")
+        expect(_validate_text(interp, JsValue.String(v: "0061736d01000000"))).to_equal(WASM_BUFFER_SOURCE_ERROR)
+        expect(_validate_text(interp, JsValue.Undefined)).to_equal(WASM_BUFFER_SOURCE_ERROR)
 
     it "instantiates only validated WASM byte payloads":
         var interp = _new_interpreter()
@@ -168,8 +194,12 @@ describe "WebAssembly native host validation":
         interp.set_object_property(invalid_arr_id, "7", JsValue.Number(v: 0.0))
         interp.set_object_property(invalid_arr_id, "length", JsValue.Number(v: 8.0))
 
-        expect(_display_js(interp._native_webassembly_validate([JsValue.Array(id: valid_arr_id)]))).to_equal("true")
-        expect(_display_js(interp._native_webassembly_validate([JsValue.Array(id: invalid_arr_id)]))).to_equal("false")
+        # validate takes only a buffer source (node v22.14.0 throws for a
+        # plain array); the same bytes in a Uint8Array answer a bool.
+        expect(_validate_text(interp, JsValue.Array(id: valid_arr_id))).to_equal(WASM_BUFFER_SOURCE_ERROR)
+        expect(_validate_text(interp, JsValue.Array(id: invalid_arr_id))).to_equal(WASM_BUFFER_SOURCE_ERROR)
+        expect(_validate_text(interp, interp._native_uint8_array([JsValue.Array(id: valid_arr_id)]))).to_equal("true")
+        expect(_validate_text(interp, interp._native_uint8_array([JsValue.Array(id: invalid_arr_id)]))).to_equal("false")
 
         val valid = interp._native_webassembly_instantiate(JsValue.Undefined, [JsValue.Array(id: valid_arr_id)])
         expect(_object_property_text(interp, valid, "status")).to_equal("instantiated")
@@ -236,7 +266,7 @@ describe "WebAssembly native host validation":
         expect(_object_child_property_text(interp, with_type, "module", "hasImportSection")).to_equal("false")
 
         val truncated = interp._native_webassembly_instantiate(JsValue.Undefined, [JsValue.String(v: "0061736d010000000105")])
-        expect(_display_js(interp._native_webassembly_validate([JsValue.String(v: "0061736d010000000105")]))).to_equal("false")
+        expect(_validate_text(interp, _uint8_array_of(interp, [0, 97, 115, 109, 1, 0, 0, 0, 1, 5]))).to_equal("false")
         expect(_object_property_text(interp, truncated, "status")).to_equal("invalid")
         expect(_object_property_text(interp, truncated, "error")).to_equal("invalid-wasm-section")
 

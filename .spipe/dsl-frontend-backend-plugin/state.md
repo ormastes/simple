@@ -49,6 +49,6 @@ feature
 | M3 | open | | |
 | M4 | open | | |
 | M5 | open | | |
-| M6 | in progress | #13449 | C bridge matches targets_wire (canonical <len>:<bytes>); remaining: loader.spl:62-76 still projects the descriptor from the request (Simple-side actual-descriptor transport) |
+| M6 | in progress | #13449 (landed), #13479 | C bridge matches targets_wire; describe_v1 reports the real descriptor and loader admits it (opt-in SIMPLE_BACKEND_PLUGIN_DESCRIBE=1). Remaining: deploy a seed exporting spl_backend_plugin_describe_v1, flip default on, un-tag dynamic_real_descriptor_spec; unix describe untested |
 | M7 | in progress | #13419 (landed) | slice 1 landed: one region-kind table (parser, outline, W-STR-BRACE-001); next: shs extension table, backend alias table + CUDA entry |
 | M8 | open | | needs cross-host closure/perf rows |

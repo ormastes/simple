@@ -214,10 +214,29 @@ impl<'a> MirLowerer<'a> {
                 dispatch,
                 generic_args,
             } => {
-                if let Some(reg) = self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
-                    return Ok(reg);
+                // Todo 611: a receiver the object release proof lent to `T.method`
+                // must reach exactly that static call (`check_object_lend`).
+                let lent = self.lent_object_local(receiver).map(|_| [(0usize, receiver.ty)]);
+                if lent.is_some() {
+                    self.last_plain_method = None;
                 }
-                self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)
+                let reg = match self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
+                    Some(reg) => reg,
+                    None => {
+                        self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)?
+                    }
+                };
+                if let Some(lent) = lent {
+                    let plain = self.last_plain_method.take();
+                    self.check_object_lend(
+                        &format!("method call `.{method}`"),
+                        plain.as_ref(),
+                        reg,
+                        args.len() + 1,
+                        &lent,
+                    )?;
+                }
+                Ok(reg)
             }
             HirExprKind::TypeParamStaticCall {
                 type_param,

@@ -215,3 +215,22 @@ roles, so it was already rejected by the role check (110) and is unchanged.
 Tests: fixture takes `-DSBP_DESCRIPTOR_TARGETS=`; both bridge scripts gained unlisted /
 empty / malformed (-> 110) and listed (-> admitted) cases. Items 2 (real provider DLLs) and
 5 (full MIR transport) and the Simple-side descriptor transport remain open.
+
+## Update 2026-12-02
+
+- `load_dynamic_backend_v1` no longer synthesises a descriptor from the request.
+  New runtime op `spl_backend_plugin_describe_v1` (`runtime_backend_plugin.c`;
+  SBH1 handle or path, envelope result_kind 5) returns the provider's real id,
+  version, build, MIR ABI digest, roles, capabilities and raw `targets_wire`.
+  `transport.spl` decodes it (`backend_plugin_describe_decode_v1`, target rules
+  mirroring C `bridge_targets_admit`) and `loader.spl` runs the common
+  `admit_backend_plugin_descriptor` before any session exists; attestation stays
+  bridge-projected. Wrong-target requests now fail with `BACKEND_PLUGIN_TARGET`.
+- Specs `dynamic_loader_spec` / `dynamic_aot_admitted_parity_spec` no longer use
+  `gcc` or a hardcoded `C:/msys64` shell (`test_kind_c_compiler`,
+  `resolve_shell_argv`); the stale `begin_admitted_call()` count oracle is fixed.
+- The real-descriptor path is opt-in (`SIMPLE_BACKEND_PLUGIN_DESCRIBE=1`) until the deployed seed registers the extern (older seeds raise an uncatchable unknown-extern); default stays the bridge-projected descriptor.
+- Still open: the Rust interpreter twin reports status 102 for describe on
+  non-unix (same as `spl_backend_plugin_run_v1`), so the Windows seed cannot
+  load a dynamic provider through the interpreter; `dynamic_loader_spec` also
+  hits a seed `_dynlib_lifetime_gate_v1` global-lookup failure (4 examples).

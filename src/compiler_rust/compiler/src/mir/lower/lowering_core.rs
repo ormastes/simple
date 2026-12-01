@@ -360,6 +360,13 @@ pub struct MirLowerer<'a> {
     /// (`borrow_summary`) must be lowered that way, and a `Let` treats a call
     /// result as a fresh array only when it is exactly this register.
     pub(super) last_plain_call: Option<(String, crate::mir::VReg)>,
+    /// Todo 611: the last `MethodCallStatic` lowered by the final static arms
+    /// of `lower_method_call_expr_with_generics`: (func_name, result). A lent
+    /// object receiver (`check_object_lend`) must come out exactly there.
+    pub(super) last_plain_method: Option<(String, crate::mir::VReg)>,
+    /// Todo 611: parameters of the function being lowered that the object
+    /// borrow summary says it only borrows. Every lend of one is re-checked.
+    pub(super) borrowed_obj_params: std::collections::HashSet<usize>,
     /// Functions of the module being lowered whose every result is a fresh
     /// struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_struct_returns: HashMap<String, TypeId>,
@@ -517,6 +524,8 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            last_plain_method: None,
+            borrowed_obj_params: std::collections::HashSet::new(),
             fresh_struct_returns: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
@@ -585,6 +594,8 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            last_plain_method: None,
+            borrowed_obj_params: std::collections::HashSet::new(),
             fresh_struct_returns: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
@@ -2787,6 +2798,7 @@ impl<'a> MirLowerer<'a> {
         self.borrow_summary = if self.block_array_release && hir.aop_advices.is_empty() {
             let extern_names = &self.extern_fn_name_set;
             let function_values = &self.function_value_globals;
+            let this = &self;
             super::array_move::compute_borrow_summary(
                 &hir.functions,
                 self.type_registry,
@@ -2803,6 +2815,12 @@ impl<'a> MirLowerer<'a> {
                         || name.starts_with("__")
                         || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
                         || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
+                },
+                // Todo 611: a receiver of this static type dispatches `method`
+                // statically (no trait vtable), exactly as
+                // `lower_method_call_expr_with_generics` decides it.
+                &|type_name: &str, method: &str, nargs: usize| {
+                    this.find_trait_for_method_on_receiver(method, Some(type_name), nargs).is_none()
                 },
             )
         } else {
@@ -3103,6 +3121,12 @@ impl<'a> MirLowerer<'a> {
         }
         self.block_release_ready.clear();
         self.last_plain_call = None;
+        self.last_plain_method = None;
+        self.borrowed_obj_params = self
+            .borrow_summary
+            .object_params_of(&func.name)
+            .map(|params| params.iter().enumerate().filter(|(_, p)| p.is_some()).map(|(i, _)| i).collect())
+            .unwrap_or_default();
         // Return scopes are per function body; never inherit a stale one.
         self.lambda_frames.clear();
         self.example_scopes.clear();
