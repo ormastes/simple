@@ -1,0 +1,59 @@
+# Tier-less `use std.X`: the module resolvers search the tiers in different orders
+
+- **Id:** std_tier_resolver_orders_disagree_2026-12-01
+- **Severity:** P2 (the same tier-less import can bind a different module
+  depending on which resolver runs; no wrong value observed yet)
+- **Status:** open. Owner decision D2 (2026-12-01): new and migrated code uses
+  tier-explicit imports (`std.nogc_async_mut.X`, `std.gc_async_mut.X`); the
+  resolvers are left as they are until this record is resolved.
+- **Observed:** 2026-12-01, by reading source at `origin/release/1.0.0`
+  `151b7911bc9`. No build or spec was run for this record; only the list
+  literals and the loop that consumes each were read.
+- **Found by:** `doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md`
+  section 1 item 4 (step 0 of that plan).
+- **Not a duplicate of:**
+  - `tierless_std_import_readdir_order_2026-08-17.md` — fixed readdir order
+    inside ONE resolver (the pure-Simple loader) by introducing
+    `TIER_PRECEDENCE`; it did not compare that order against the others.
+  - `deps_fast_ignores_bare_tier_rooted_imports_2026-09-05.md` — `deps`
+    ignoring tier-rooted imports, not the order of tier-less ones.
+  - `hir_hand_rolled_module_key_omits_tier_elision_2026-09-01.md` — module
+    *key* spelling in 20.hir, not search order.
+
+## The lists
+
+| Resolver | Order for a tier-less `use std.X` |
+|---|---|
+| `src/compiler/10.frontend/core/interpreter/module_loader_resolve.spl:333-409` (interpreter loader; probes `nam`, `naim`, `nsim`, `nsm`, `cm`, `gam`, ... in this order) | nogc_async_mut, nogc_async_immut, nogc_sync_immut, nogc_sync_mut, common, gc_async_mut, gc_async_immut, gc_sync_mut, gc_sync_immut, nogc_async_mut_noalloc |
+| `src/compiler/00.common/source_root_resolution.spl:9-11` `source_root_std_family_order_v1`; same literal at `src/compiler/20.hir/hir_lowering/module_surface_registry_index.spl:392,611` | nogc_async_mut, nogc_sync_mut, nogc_async_immut, common, gc_async_mut, nogc_async_mut_noalloc |
+| `src/compiler/99.loader/module_resolver/resolution.spl:716` `TIER_PRECEDENCE` (used by `tier_ordered_subdirs`, `:131`, for candidate selection) | common, nogc_async_mut_noalloc, nogc_sync_mut, nogc_async_mut, gc_async_mut |
+| `src/compiler/99.loader/module_resolver/resolution.spl:726` `TIER_DIAGNOSTIC_ORDER_V1` (ambiguity-warning order only; its comment says it "differs from resolution precedence and must not be reused for candidate selection") | common, nogc_sync_mut, nogc_async_mut, gc_async_mut, nogc_async_mut_noalloc |
+| Rust seed `src/compiler_rust/compiler/src/module_resolver/resolution.rs:22-27` | nogc_async_mut, nogc_sync_mut, nogc_async_immut, common, gc_async_mut, nogc_async_mut_noalloc |
+| Rust seed `src/compiler_rust/compiler/src/interpreter_module/path_resolution.rs:481-486` | nogc_sync_mut, nogc_async_mut, nogc_async_immut, gc_async_mut, nogc_async_mut_noalloc, common |
+
+Five candidate-selection orders, four of them distinct, plus one diagnostic
+order. None of them prefers the importer's own tier.
+
+## Consequence
+
+A path present in more than one tier binds differently per resolver. Under
+`TIER_PRECEDENCE`, `common` and `nogc_async_mut_noalloc` come first, so
+`use std.async.poll` binds `src/lib/nogc_async_mut_noalloc/async/poll.spl`
+(both it and `src/lib/nogc_async_mut/async/poll.spl` exist) and
+`use std.concurrent.mutex` binds `src/lib/nogc_sync_mut/concurrent/mutex.spl`
+rather than `src/lib/nogc_async_mut/concurrent/mutex.spl`. Under the other
+candidate lists `nogc_async_mut` wins both. Which list is live depends on
+which binary runs the code (seed interpreter, seed native resolver,
+pure-Simple loader, HIR surface registry).
+
+In every list `nogc_async_mut` precedes `gc_async_mut`, so adding a
+`gc_async_mut` mirror at a path that already exists in `nogc_async_mut` does
+not rebind an existing tier-less importer; in the pure-Simple loader it adds
+the non-fatal ambiguity warning.
+
+## Fix direction (owner decision needed)
+
+Either one shared order (one literal in `00.common`, consumed by every
+resolver including the seed's two lists), or a rule that `std.X` must be
+tier-explicit wherever more than one tier defines X. Until then: name the
+tier (D2).
