@@ -45,7 +45,7 @@ use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt, TypeId};
 
 use super::array_move::{
     borrow_summary_def_ok, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
-    local_escapes_except, return_leaves, stmt_direct_exprs, EscapeExempt,
+    is_bdd_example_start, local_escapes_except, return_leaves, stmt_direct_exprs, EscapeExempt,
 };
 
 /// Per-function release plan (see the module doc).
@@ -213,6 +213,49 @@ fn has_defer(stmts: &[HirStmt]) -> bool {
     found
 }
 
+/// True when `name` names a transient-scope or session-heap lifecycle call
+/// whose reclamation batch-frees allocations made inside the scope/session via
+/// `spl_free_batch_v1`. Emitting a deferred `rt_free(local)` at list/function
+/// exit after such a call double-frees the already-reclaimed struct block.
+pub(super) fn is_transient_scope_call(name: &str) -> bool {
+    name.contains("transient_scope_")
+        || name.contains("transient_array_scope_")
+        || name.contains("transient_raw_scope_")
+        || name.contains("transient_session_")
+        || name.contains("session_heap_")
+        || name.contains("parse_closure_stage_end")
+        || name.contains("parse_closure_session_end")
+}
+
+fn expr_has_transient_scope_call(e: &HirExpr) -> bool {
+    if let HirExprKind::Call { func, .. } = &e.kind {
+        if let HirExprKind::Global(name) = &func.kind {
+            if is_transient_scope_call(name) {
+                return true;
+            }
+        }
+    }
+    let mut children = Vec::new();
+    expr_children(e, &mut children);
+    children.into_iter().any(expr_has_transient_scope_call)
+}
+
+fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
+    let mut found = false;
+    visit_lists(stmts, &mut |list| {
+        if found {
+            return;
+        }
+        for stmt in list {
+            if stmt_direct_exprs(stmt).into_iter().any(expr_has_transient_scope_call) {
+                found = true;
+                return;
+            }
+        }
+    });
+    found
+}
+
 /// (a) call statements whose value nothing reads. Lowering tracks a list's
 /// value in `last_expr_value`, lexically: an expression statement sets it, an
 /// `if` statement passes its arms' value (or the value before it) on, and a
@@ -294,8 +337,13 @@ pub(crate) fn compute_struct_return_releases(
         return plan;
     }
     let nparams = func.params.len();
-    // A deferred body runs at function exit, after a list-end release.
-    let releases_ok = !func.has_suspension && !has_defer(&func.body);
+    // A deferred body runs at function exit, after a list-end release, and a
+    // transient-scope reclamation (`transient_scope_end`) batch-frees structs
+    // allocated in that scope before function exit (making a later `rt_free`
+    // a double-free).
+    let releases_ok = !func.has_suspension
+        && !has_defer(&func.body)
+        && !has_transient_scope_control(&func.body);
     collect_discarded_calls(
         &func.body,
         func.return_type == TypeId::VOID,
@@ -303,6 +351,14 @@ pub(crate) fn compute_struct_return_releases(
         &mut plan.discarded_calls,
     );
     visit_lists(&func.body, &mut |list| {
+        // An inlined sspec example in this list: its `return` jumps forward to
+        // `rt_bdd_it_end` past `Let`s, so a list-end or exit release here
+        // could free a slot whose `Let` never ran (a previous iteration's
+        // freed block in a loop). Its direct `Let`s are not released (they
+        // leak); same rule as `array_move.rs` `ExitReleaseWalk::list`.
+        if list.iter().any(is_bdd_example_start) {
+            return;
+        }
         for (i, stmt) in list.iter().enumerate() {
             match stmt {
                 HirStmt::Let {
