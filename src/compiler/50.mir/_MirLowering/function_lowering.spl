@@ -64,6 +64,182 @@ fn _sffi_hir_type_discriminant<T>(value: T) -> i64:
 
 val MIR_TYPE_TRANSPORT_RECEIPT_LIMIT: i64 = 16
 
+fn struct_param_read_only_leaf_v1(body: HirBlock, param_id: i64, symbols: SymbolTable) -> bool:
+    """Site-J elision gate, twin of the seed's struct_param_is_read_only_leaf
+    (mir/lower/lowering_core.rs). True only when every use of the parameter is
+    the root of a field-read chain yielding a scalar, text or array (never a
+    deep-copied nested struct or trait value), stores go only to a plain local
+    or an index into one, and the body runs no user code, so the caller's
+    original cannot change while the callee reads it. Whitelist walk: any
+    other node kind keeps the copy."""
+    val lets = struct_param_let_inits_v1(body)
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        var descend = true
+        match node:
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.UnitLit | HirExprKind.NilLit:
+                        ()
+                    case HirExprKind.StringLit(_, interpolations):
+                        if val parts = interpolations:
+                            if parts.len() > 0:
+                                return false
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if symbol.id == param_id:
+                            return false
+                    case HirExprKind.Field(base, _, _):
+                        if struct_param_field_chain_root_v1(base) == param_id:
+                            if not struct_param_scalar_field_v1(expr):
+                                return false
+                            descend = false
+                    # Operators on a user type may dispatch to user code
+                    # (operator overloads, indexing, conversions).
+                    case HirExprKind.Binary(_, left, right):
+                        if not struct_param_builtin_operand_v1(left, lets, symbols, 0) or not struct_param_builtin_operand_v1(right, lets, symbols, 0):
+                            return false
+                    case HirExprKind.Unary(_, operand):
+                        if not struct_param_builtin_operand_v1(operand, lets, symbols, 0):
+                            return false
+                    case HirExprKind.Index(index_base, index_value):
+                        if not struct_param_builtin_operand_v1(index_base, lets, symbols, 0) or not struct_param_builtin_operand_v1(index_value, lets, symbols, 0):
+                            return false
+                    case HirExprKind.Cast(cast_value, _):
+                        if not struct_param_builtin_operand_v1(cast_value, lets, symbols, 0):
+                            return false
+                    case HirExprKind.If(_, _, _) | HirExprKind.IfChain(_, _) | HirExprKind.While(_, _, _) | HirExprKind.Loop(_, _) | HirExprKind.Block(_):
+                        ()
+                    case HirExprKind.Return(_) | HirExprKind.Break(_, _) | HirExprKind.Continue(_):
+                        ()
+                    case HirExprKind.MethodCall(receiver, method, _, _):
+                        if not struct_param_pure_read_method_v1(receiver, method):
+                            return false
+                    case _:
+                        return false
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Expr(_) | HirStmtKind.Let(_, _, _) | HirStmtKind.Block(_):
+                        ()
+                    case HirStmtKind.Assign(target, _, value):
+                        match target.kind:
+                            case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                                if symbol.id == param_id:
+                                    return false
+                            case HirExprKind.Index(base, index_expr):
+                                if struct_param_field_chain_root_v1(base) == param_id:
+                                    return false
+                                if not struct_param_builtin_operand_v1(base, lets, symbols, 0) or not struct_param_builtin_operand_v1(index_expr, lets, symbols, 0):
+                                    return false
+                                match base.kind:
+                                    case HirExprKind.Var(_) | HirExprKind.NamedVar(_, _):
+                                        work = work.push(HirNode.Expr(index_expr))
+                                    case _:
+                                        return false
+                            case _:
+                                return false
+                        descend = false
+                        work = work.push(HirNode.Expr(value))
+                    case _:
+                        return false
+            case _:
+                ()
+        if descend:
+            for child in hir_children_of(node):
+                work = work.push(child)
+    true
+
+fn struct_param_field_chain_root_v1(expr: HirExpr) -> i64:
+    """Symbol id at the root of a pure Field chain, or -1."""
+    match expr.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            symbol.id
+        case HirExprKind.Field(base, _, _):
+            struct_param_field_chain_root_v1(base)
+        case _:
+            -1
+
+fn struct_param_scalar_field_v1(expr: HirExpr) -> bool:
+    """A field read the struct copy would share with the caller anyway."""
+    if not expr.has_type_:
+        return false
+    match expr.type_.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Array(_, _):
+            true
+        case _:
+            false
+
+fn struct_param_builtin_type_v1(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Int(_, _) | HirTypeKind.Float(_) | HirTypeKind.Bool | HirTypeKind.Char | HirTypeKind.Str | HirTypeKind.Array(_, _):
+            true
+        case _:
+            false
+
+fn struct_param_let_inits_v1(body: HirBlock) -> Dict<i64, HirStmt>:
+    """Every `val`/`var` binding of the body, keyed by symbol id."""
+    var lets: Dict<i64, HirStmt> = {}
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        match node:
+            case HirNode.Stmt(stmt):
+                match stmt.kind:
+                    case HirStmtKind.Let(symbol, _, _):
+                        lets[symbol.id] = stmt
+                    case _: ()
+            case _: ()
+        for child in hir_children_of(node):
+            work = work.push(child)
+    lets
+
+fn struct_param_builtin_operand_v1(expr: HirExpr, lets: Dict<i64, HirStmt>, symbols: SymbolTable, depth: i64) -> bool:
+    """An operand known to be a scalar, text or array, so no operator on it
+    can dispatch to a user dunder. Body HIR is mostly untyped, so an untyped
+    variable is resolved through its declared symbol type or its own binding;
+    anything unresolved fails closed."""
+    if depth > 16:
+        return false
+    if expr.has_type_:
+        return struct_param_builtin_type_v1(expr.type_)
+    match expr.kind:
+        case HirExprKind.IntLit(_, _) | HirExprKind.FloatLit(_, _) | HirExprKind.BoolLit(_) | HirExprKind.CharLit(_) | HirExprKind.StringLit(_, _):
+            true
+        # Each operator and method node is checked on its own visit; a
+        # builtin operator or whitelisted method yields a builtin value.
+        case HirExprKind.Binary(_, _, _) | HirExprKind.Unary(_, _) | HirExprKind.MethodCall(_, _, _, _):
+            true
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            if val info = symbols.get_symbol_raw(symbol.id):
+                val declared: HirSymbol = info
+                if val declared_type = declared.type_:
+                    return struct_param_builtin_type_v1(declared_type)
+            if lets.has(symbol.id):
+                val binding: HirStmt = lets[symbol.id]
+                match binding.kind:
+                    case HirStmtKind.Let(_, let_type, init):
+                        if struct_param_builtin_type_v1(let_type):
+                            return true
+                        return struct_param_builtin_operand_v1(init, lets, symbols, depth + 1)
+                    case _:
+                        return false
+            false
+        case _:
+            false
+
+fn struct_param_pure_read_method_v1(receiver: HirExpr, method: text) -> bool:
+    """Text/array methods that only read their receiver and run no user code."""
+    if not receiver.has_type_:
+        return false
+    val builtin_receiver = match receiver.type_.kind:
+        case HirTypeKind.Str | HirTypeKind.Array(_, _): true
+        case _: false
+    builtin_receiver and (method == "len" or method == "byte_len" or method == "is_empty" or method == "starts_with" or method == "ends_with" or method == "contains" or method == "index_of")
+
 # Cached two-sided HirType transport probe. Default OFF; the dedicated gate
 # avoids enabling the broad MIR trace that previously generated enough output
 # to make the diagnostic run memory-bound.
@@ -805,6 +981,13 @@ impl MirLowering:
             print "[mir-lower] lower_function:locals-done {fn_.name}"
 
         var pli = 0
+        # Read-only leaf struct params skip the Bug #167 copy (see
+        # struct_param_read_only_leaf_v1). A mut sibling or a `me` receiver
+        # can alias the same storage, so either disables the elision.
+        var fn_has_mut_param = fn_.is_mutable or fn_.is_async
+        for mut_probe in fn_.params:
+            if mut_probe.is_mutable:
+                fn_has_mut_param = true
         # Before body lowering, locals contain only the optional return local
         # plus signature parameters. Derive the argument-ID offset from that
         # structure; bootstrap has offset 0, normal lowering has offset 1.
@@ -1040,7 +1223,12 @@ impl MirLowering:
                     # caller's instance. Only a genuine `struct` param keeps
                     # the defensive per-call copy when it's neither a `me`
                     # receiver nor an explicit `mut` param.
-                    if is_named_struct and (is_me_receiver or is_mut_param or is_class_param or is_short_param):
+                    # doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md:
+                    # the per-call copy below is never freed. When the body
+                    # only reads scalar fields of the param and runs no user
+                    # code, the copy is unobservable, so bind directly.
+                    val is_read_only_leaf = is_named_struct and not is_class_param and not fn_has_mut_param and struct_param_read_only_leaf_v1(fn_.body, param.symbol.id, self.symbols)
+                    if is_named_struct and (is_me_receiver or is_mut_param or is_class_param or is_short_param or is_read_only_leaf):
                         # Bind the receiver/mut-param/class-param/strict short
                         # parameter directly to
                         # the raw incoming arg local (already mapped via
