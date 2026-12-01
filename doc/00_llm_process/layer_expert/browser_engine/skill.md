@@ -10,6 +10,8 @@ gates funnel through on Metal-capable hosts. Public contract: given HTML + width
 bitmap scenes byte-for-byte and (b) approximates real Chromium for themed glass
 CSS.
 
+**Read first for script, DOM-binding, event or web-text work:** [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) (decisions D01-D14, owner decisions, lane map, TODO id ranges).
+
 ## Pipeline Links
 
 - [research](../../skill_command/skills/pipe/research/skill.md)

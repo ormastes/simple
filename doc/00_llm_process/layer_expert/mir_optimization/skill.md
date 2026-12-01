@@ -29,3 +29,9 @@ matrix, idempotence, IR verification, and unoptimized/optimized differential out
 
 Do not accept a performance claim without compile-time/runtime/allocation evidence
 from an admitted pure-Simple binary.
+
+## Web shared execution
+
+Hotspot, tier and JIT-entry work that a web script engine will consume follows
+`doc/05_design/ui/web/simple_web_shared_execution.md` (sections 5, 6 and appendix R.4 a, lane L10).
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first; TODO ids 660 and up.

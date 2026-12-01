@@ -109,3 +109,9 @@ plus atomic rename. A lock needs a documented exception and an owner, must be
 bounded and fail closed, and is never held across await or I/O. Architecture:
 `doc/04_architecture/language/concurrency/concurrency_architecture.md`; MDSOC+:
 `doc/04_architecture/compiler/mdsoc/mdsoc_architecture_tobe.md#concurrency-lockless-by-default`.
+
+## Browser script pump
+
+The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
+(`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.

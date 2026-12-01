@@ -1,6 +1,8 @@
 (numbers pending: re-measured against Chrome 159 — see the baseline file)
 # Web Render CSS Parity Feature Expert
 
+**Script, VM, JIT or web-text work is out of scope here — read first:** [simple_web_shared_execution](../simple_web_shared_execution/skill.md).
+
 ## Role
 
 Own feature-specific process knowledge for pushing the pure-Simple Web software
