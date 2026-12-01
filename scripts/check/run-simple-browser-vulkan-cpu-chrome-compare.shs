@@ -1,0 +1,215 @@
+#!/bin/sh
+# Build and run the native AOT Simple Browser Vulkan vs CPU vs Chrome benchmark.
+# Stages libsimple_gpu_vulkan.dylib if missing, clones/rebases the warm M4 AOT
+# cache if needed, enforces the <=2 native-build concurrency gate, compiles
+# vulkan_cpu_chrome_bench.spl with LLVM AOT, runs against MoltenVK + Chrome,
+# and verifies fail-closed device_readback.
+set -eu
+
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
+cd "$ROOT_DIR"
+
+SCRATCH_ROOT="${SCRATCH_ROOT:-/Users/ormastes/.gemini/antigravity-cli/brain/e393f47f-b4fc-469c-9ddf-40a95660ebc6/scratch/browser_lane_vk_chrome_perf}"
+WARM_CACHE_SRC="${WARM_CACHE_SRC:-/Users/ormastes/.gemini/antigravity-cli/brain/e393f47f-b4fc-469c-9ddf-40a95660ebc6/scratch/ide_office_caret_gui/cache}"
+OLD_PREFIX_1="/private/tmp/simple-rc-build-20261122/p4-llvm-v20-20261127/p4-from-p3b/cli-release/cache"
+OLD_PREFIX_2="/Users/ormastes/.gemini/antigravity-cli/brain/e393f47f-b4fc-469c-9ddf-40a95660ebc6/scratch/ide_office_caret_gui/cache"
+TMP_DIR="$SCRATCH_ROOT/tmp"
+CACHE_DIR="$SCRATCH_ROOT/cache"
+BIN_DIR="$SCRATCH_ROOT/bin"
+BENCH_BIN="$BIN_DIR/vulkan_cpu_chrome_bench_native"
+COMPARE_PNG="${COMPARE_PNG:-/Users/ormastes/.gemini/antigravity-cli/brain/e393f47f-b4fc-469c-9ddf-40a95660ebc6/simple_browser_vulkan_cpu_chrome_compare.png}"
+OUT_SDN="${OUT_SDN:-doc/08_tracking/perf/simple_browser_vulkan_cpu_chrome_compare.sdn}"
+SIMPLE_COMPILER="${SIMPLE_COMPILER:-/Users/ormastes/work/mac_rc/p3-v21/simple}"
+RUNTIME_PATH="${RUNTIME_PATH:-/Users/ormastes/work/mac_rc/runtime-artifacts}"
+DARWIN_ENV="${DARWIN_ENV:-/Users/ormastes/work/mac_rc/scripts/darwin-env.sh}"
+VK_ICD="${VK_ICD_FILENAMES:-/opt/homebrew/etc/vulkan/icd.d/MoltenVK_icd.json}"
+
+mkdir -p "$TMP_DIR" "$BIN_DIR" "$(dirname -- "$COMPARE_PNG")" "$(dirname -- "$OUT_SDN")"
+
+if [ -f "$DARWIN_ENV" ]; then
+    # shellcheck source=/dev/null
+    . "$DARWIN_ENV"
+fi
+
+# 1. Stage Vulkan runtime provider dylib if not already present.
+if [ ! -f "$ROOT_DIR/build/sffi/libsimple_gpu_vulkan.dylib" ]; then
+    mkdir -p "$ROOT_DIR/build/sffi"
+    (
+        cd "$ROOT_DIR/src/compiler_rust"
+        cargo build -p simple-runtime --release --no-default-features --features runtime-symbol-table,vulkan
+    )
+    cp "$ROOT_DIR/src/compiler_rust/target/release/libsimple_runtime.dylib" \
+        "$ROOT_DIR/build/sffi/libsimple_gpu_vulkan.dylib.new"
+    install_name_tool -id "@rpath/libsimple_gpu_vulkan.dylib" \
+        "$ROOT_DIR/build/sffi/libsimple_gpu_vulkan.dylib.new"
+    nm -g "$ROOT_DIR/build/sffi/libsimple_gpu_vulkan.dylib.new" | \
+        grep -q 'rt_simple_gpu_provider_abi_version'
+    mv "$ROOT_DIR/build/sffi/libsimple_gpu_vulkan.dylib.new" \
+        "$ROOT_DIR/build/sffi/libsimple_gpu_vulkan.dylib"
+fi
+
+[ -f "$VK_ICD" ] || { echo "FAIL: missing MoltenVK ICD at $VK_ICD" >&2; exit 2; }
+[ -x "$SIMPLE_COMPILER" ] || { echo "FAIL: missing compiler at $SIMPLE_COMPILER" >&2; exit 2; }
+
+# 2. APFS-clone and rebase warm release/1.0.0 cache if not yet staged.
+if [ ! -f "$CACHE_DIR/.rebased_ok" ] && [ -d "$WARM_CACHE_SRC" ]; then
+    echo "[bench] APFS cloning warm cache -> $CACHE_DIR ..."
+    rm -rf "$CACHE_DIR"
+    cp -cR "$WARM_CACHE_SRC" "$CACHE_DIR" 2>/dev/null || cp -R "$WARM_CACHE_SRC" "$CACHE_DIR"
+    find "$CACHE_DIR" \( -name "*.lock" -o -name "queue-*" -o -name "mir-queue-*" \) -delete
+
+    if [ -f "$CACHE_DIR/build_cache.sdn" ]; then
+        sed -i '' "s#${OLD_PREFIX_2}#${CACHE_DIR}#g; s#${OLD_PREFIX_1}#${CACHE_DIR}#g" "$CACHE_DIR/build_cache.sdn"
+    fi
+
+    receipt_list="$TMP_DIR/capsule-receipts.list"
+    rebased_list="$TMP_DIR/capsule-receipts-rebased.list"
+    find "$CACHE_DIR" -name '*.o.capsule-receipt' | sort > "$receipt_list"
+    awk -v old1="$OLD_PREFIX_1" -v old2="$OLD_PREFIX_2" -v new_p="$CACHE_DIR" '
+      BEGIN { len1 = length(old1); len2 = length(old2) }
+      {
+        f = $0
+        if (f == "") next
+        n = 0
+        split("", lines)
+        while ((getline line < f) > 0) {
+          n++
+          lines[n] = line
+        }
+        close(f)
+        if (n >= 5) {
+          old_p = ""
+          old_plen = 0
+          if (index(lines[3], old2) == 1) {
+            old_p = old2; old_plen = len2
+          } else if (index(lines[3], old1) == 1) {
+            old_p = old1; old_plen = len1
+          }
+          if (old_plen > 0) {
+            old_path = lines[3]
+            new_path = new_p substr(old_path, old_plen + 1)
+            old_tag = "|" length(old_path) ":" old_path
+            new_tag = "|" length(new_path) ":" new_path
+            tag_len = length(old_tag)
+            l2 = lines[2]
+            if (length(l2) >= tag_len && substr(l2, length(l2) - tag_len + 1) == old_tag) {
+              lines[2] = substr(l2, 1, length(l2) - tag_len) new_tag
+              lines[3] = new_path
+              tmp = f ".tmp"
+              for (i = 1; i <= n; i++) print lines[i] > tmp
+              close(tmp)
+              print f
+            }
+          }
+        }
+      }
+    ' "$receipt_list" > "$rebased_list"
+
+    while IFS= read -r rf; do
+        [ -n "$rf" ] || continue
+        mv "${rf}.tmp" "$rf"
+    done < "$rebased_list"
+    : > "$CACHE_DIR/.rebased_ok"
+fi
+
+mkdir -p "$CACHE_DIR/frontend" "$CACHE_DIR/hir"
+find "$CACHE_DIR" \( -name "*.lock" -o -name "queue-*" -o -name "mir-queue-*" \) -delete
+
+unset SIMPLE_UNIT_TLDR_IMPORTS SIMPLE_FILE_WORKER_BATCH SIMPLE_FILE_WORKER_INTERFACE_HIR \
+      SIMPLE_BOOTSTRAP_STAGE3 SIMPLE_LINKER SIMPLE_BOOTSTRAP_WHOLE_PROGRAM \
+      SIMPLE_NATIVE_LIBRARY_UNITS SIMPLE_STAGE3_LIB_DYNLIB 2>/dev/null || true
+
+export TMPDIR="$TMP_DIR"
+export SIMPLE_LIB="$ROOT_DIR/src"
+export SIMPLE_PROJECT_ROOT="$ROOT_DIR"
+export SIMPLE_BOOTSTRAP="1"
+export SIMPLE_BOOTSTRAP_STAGE4="1"
+export SIMPLE_STAGE3_STREAMING_SURFACES="1"
+export SIMPLE_STAGE4_STREAMING_SURFACES="1"
+export SIMPLE_NATIVE_GO_TO_END="0"
+export SIMPLE_CACHE_SCOPE="stage4"
+export SIMPLE_FRONTEND_CACHE="1"
+export SIMPLE_FRONTEND_CACHE_DIR="$CACHE_DIR/frontend"
+export SIMPLE_HIR_CACHE="1"
+export SIMPLE_HIR_CACHE_DIR="$CACHE_DIR/hir"
+export SIMPLE_NATIVE_ARENA_DECLS="1"
+export SIMPLE_NO_STUB_FALLBACK="1"
+export SIMPLE_NO_DEPRECATED_WARNINGS="1"
+export SIMPLE_PACKAGE_INDEX_COLD_INIT="1"
+export SIMPLE_NATIVE_BUILD_TARGET="aarch64-apple-darwin"
+export SIMPLE_NATIVE_BUILD_THREADS="1"
+export SIMPLE_NATIVE_BUILD_CACHE_DIR="$CACHE_DIR"
+export SIMPLE_RUNTIME_PATH="$RUNTIME_PATH"
+export SIMPLE_BINARY="$SIMPLE_COMPILER"
+export SIMPLE_FILE_WORKERS="0"
+export SIMPLE_MIR_SHARDING="1"
+export SIMPLE_MIR_SHARD_COUNT="64"
+export SIMPLE_MIR_SHARD_WORKERS="1"
+export SIMPLE_MIR_SHARD_INTERFACE_HIR="1"
+export SIMPLE_NATIVE_STAGED_CODEGEN_BATCH="1"
+export SIMPLE_SHARD_MEM_CLAMP="1"
+export SIMPLE_PARSE_SHARD_WORKER_KB="2621440"
+export SIMPLE_PARSE_SHARD_MAX="1"
+export SIMPLE_HIR_SHARD_WORKER_KB="2621440"
+export SIMPLE_MIR_SHARD_WORKER_KB="2621440"
+export SIMPLE_NATIVE_CODEGEN_WORKER_KIB="524288"
+export SIMPLE_BUILD_MEMORY_RESERVE_BYTES="1073741824"
+
+# 3. Enforce host concurrency gate: wait until active top-level native-builds < 2.
+wait_secs=0
+while true; do
+    active=$(ps -axo command | grep -E '^[^ ]*/?simple native-build ' | grep -v 'shard=\|file-worker\|grep' | wc -l | tr -d ' ')
+    if [ "${active:-0}" -lt 2 ]; then
+        break
+    fi
+    if [ "$wait_secs" -ge 3600 ]; then
+        echo "FAIL: timed out waiting for simple native-build concurrency slot (active=$active)" >&2
+        exit 2
+    fi
+    sleep 120
+    wait_secs=$((wait_secs + 120))
+done
+
+# 4. Compile benchmark natively via pure-Simple AOT compiler.
+run_native_build() {
+    nice -n 15 "$SIMPLE_COMPILER" native-build \
+        --target aarch64-apple-darwin \
+        --backend llvm \
+        --runtime-bundle core-c-bootstrap \
+        --source src/compositions/cuda_disabled \
+        --source src/app \
+        --source src/lib \
+        --entry-closure \
+        --timeout 7200 \
+        --opt-level=none \
+        --strip \
+        --threads 1 \
+        --cache-dir "$CACHE_DIR" \
+        src/app/browser/vulkan_cpu_chrome_bench.spl \
+        --runtime-path "$RUNTIME_PATH" \
+        -o "$BENCH_BIN"
+}
+
+if [ "${SKIP_BUILD:-0}" = "1" ] && [ -x "$BENCH_BIN" ]; then
+    echo "[bench] SKIP_BUILD=1: using pre-linked binary $BENCH_BIN"
+else
+    run_native_build
+fi
+
+codesign -s - --force "$BENCH_BIN" >/dev/null 2>&1 || true
+chmod 0755 "$BENCH_BIN"
+
+# 5. Execute benchmark with MoltenVK provider environment.
+export VK_ICD_FILENAMES="$VK_ICD"
+export DYLD_LIBRARY_PATH="$ROOT_DIR/build/sffi:/opt/homebrew/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+"$BENCH_BIN" \
+    --compare-png="$COMPARE_PNG" \
+    --out-sdn="$OUT_SDN" \
+    "$@"
+
+[ -s "$COMPARE_PNG" ] || { echo "FAIL: compare PNG missing or empty: $COMPARE_PNG" >&2; exit 1; }
+[ -s "$OUT_SDN" ] || { echo "FAIL: SDN report missing or empty: $OUT_SDN" >&2; exit 1; }
+grep -q 'device_readback' "$OUT_SDN" || { echo "FAIL: SDN report missing device_readback proof" >&2; exit 1; }
+grep -q 'status: "PASS"' "$OUT_SDN" || { echo "FAIL: SDN report status is not PASS" >&2; exit 1; }
+
+echo "PASS: Vulkan vs CPU vs Chrome compare finished ($OUT_SDN, $COMPARE_PNG)"

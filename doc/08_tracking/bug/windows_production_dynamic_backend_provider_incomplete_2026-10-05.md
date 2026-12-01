@@ -192,3 +192,45 @@ bridge.exe provider.dll 0                      # PASS
 # -DSBP_DESCRIPTOR_ROLES=1 | CAPS=2 | DIGEST='"mir-other"' -> bridge.exe <dll> 110   # PASS each
 ```
 Executed 2026-11-03: all four plus the batch host PASS; `clang -fsyntax-only -Wall -Wextra -Werror` clean.
+
+## Update 2026-12-01 (DSL plugin M6 slice): `targets_wire` matching in the C bridge
+
+`bridge_descriptor_admits` now also matches the provider's `targets_wire` against
+`request->target` (status 110 on no match). Canonical encoding, documented next to the
+field in `simple_backend_plugin_v1.h` (struct layout unchanged): concatenated
+`<decimal length>:<bytes>` entries (length 1..4096, no leading zero, no separators), as
+published by the fixture (`4:host`) and `dynamic_aot_admitted_parity_spec.spl` (`6:x86_64`).
+Entries: `*` any, `host` (only a request for `host`, mirroring
+`backend_port.spl`; review of #13449 rejected matching the runtime build arch, which ignores the OS), an arch name (matches any triple of that arch, mirroring
+`backend_target_list_supports_v1`), or a full triple (case-insensitive equality). Empty or
+malformed lists fail closed. Divergence from the Simple predicate, stated not hidden: only
+`amd64/x64 -> x86_64` and `arm64 -> aarch64` arch aliases are folded; other aliases
+(`i386`, `riscv*`, macOS short names, `simpleos`) require an exact entry.
+
+Producer census: `provider_portable_source_entry_v1.c` publishes the bare byte `*`
+(not netstring); the bridge accepts exactly that one-byte form as a wildcard so portable
+providers keep admitting. `provider_entry_v1.c` publishes an empty list but advertises no
+roles, so it was already rejected by the role check (110) and is unchanged.
+
+Tests: fixture takes `-DSBP_DESCRIPTOR_TARGETS=`; both bridge scripts gained unlisted /
+empty / malformed (-> 110) and listed (-> admitted) cases. Items 2 (real provider DLLs) and
+5 (full MIR transport) and the Simple-side descriptor transport remain open.
+
+## Update 2026-12-02
+
+- `load_dynamic_backend_v1` no longer synthesises a descriptor from the request.
+  New runtime op `spl_backend_plugin_describe_v1` (`runtime_backend_plugin.c`;
+  SBH1 handle or path, envelope result_kind 5) returns the provider's real id,
+  version, build, MIR ABI digest, roles, capabilities and raw `targets_wire`.
+  `transport.spl` decodes it (`backend_plugin_describe_decode_v1`, target rules
+  mirroring C `bridge_targets_admit`) and `loader.spl` runs the common
+  `admit_backend_plugin_descriptor` before any session exists; attestation stays
+  bridge-projected. Wrong-target requests now fail with `BACKEND_PLUGIN_TARGET`.
+- Specs `dynamic_loader_spec` / `dynamic_aot_admitted_parity_spec` no longer use
+  `gcc` or a hardcoded `C:/msys64` shell (`test_kind_c_compiler`,
+  `resolve_shell_argv`); the stale `begin_admitted_call()` count oracle is fixed.
+- The real-descriptor path is opt-in (`SIMPLE_BACKEND_PLUGIN_DESCRIBE=1`) until the deployed seed registers the extern (older seeds raise an uncatchable unknown-extern); default stays the bridge-projected descriptor.
+- Still open: the Rust interpreter twin reports status 102 for describe on
+  non-unix (same as `spl_backend_plugin_run_v1`), so the Windows seed cannot
+  load a dynamic provider through the interpreter; `dynamic_loader_spec` also
+  hits a seed `_dynlib_lifetime_gate_v1` global-lookup failure (4 examples).

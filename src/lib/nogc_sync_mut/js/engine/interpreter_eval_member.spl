@@ -7,12 +7,46 @@ use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.{DestructProp, JsExpression}
 use std.js.types.ast_types.JsStatement
-use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, JS_HOST_DOM_MUTATION_MAX_RETAINED_OBJECTS, JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, JS_HOST_DOM_MUTATION_MAX_RETAINED_OBJECTS, JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, js_number_to_string, js_number_to_fixed, js_number_to_exponential, js_number_to_precision, js_number_to_radix, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
+use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD}
 use std.nogc_sync_mut.js.engine.interpreter.{
     JsInterpreter
 }
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
+
+# Function.prototype / Object.prototype members every function inherits.
+fn _is_function_proto_method(name: text) -> bool:
+    name == "call" or name == "apply" or name == "bind" or name == "hasOwnProperty" or name == "toString"
+
+# Builtin statics the eval_call call sites implement by name; readable as
+# a value through a NATIVE_STATIC_METHOD stub.
+fn _is_call_site_static(ctor: text, method: text) -> bool:
+    if ctor == "Array":
+        return method == "isArray" or method == "from"
+    if ctor == "Number":
+        return method == "isNaN" or method == "isFinite" or method == "isInteger" or method == "parseInt" or method == "parseFloat"
+    if ctor == "String":
+        return method == "fromCharCode"
+    if ctor == "Object":
+        return method == "keys" or method == "values" or method == "entries" or method == "assign" or method == "create" or method == "freeze" or method == "isFrozen"
+    false
+
+fn _is_object_static(method: text) -> bool:
+    method == "defineProperty" or method == "defineProperties" or method == "getPrototypeOf" or method == "setPrototypeOf" or method == "getOwnPropertyNames" or method == "getOwnPropertySymbols" or method == "getOwnPropertyDescriptor" or method == "is" or method == "fromEntries" or method == "seal" or method == "preventExtensions" or method == "isSealed" or method == "isExtensible"
+
+# `Number.MAX_SAFE_INTEGER` and the other Number constants.
+fn _js_number_constant(name: text) -> Option<f64>:
+    if name == "MAX_SAFE_INTEGER": return Some(9007199254740991.0)
+    if name == "MIN_SAFE_INTEGER": return Some(-9007199254740991.0)
+    if name == "EPSILON": return Some(2.220446049250313e-16)
+    if name == "MAX_VALUE": return Some(1.7976931348623157e308)
+    if name == "MIN_VALUE": return Some(5e-324)
+    if name == "POSITIVE_INFINITY": return Some(js_infinity())
+    if name == "NEGATIVE_INFINITY": return Some(js_neg_infinity())
+    if name == "NaN": return Some(js_nan())
+    None
 
 fn _next_host_generation(generation: i64) -> i64:
     if generation >= 9223372036854775807:
@@ -263,9 +297,33 @@ impl JsInterpreter:
             return Ok(JsValue.Undefined)
         val grand_fn = self._class_parent_fn(super_fn)
         if grand_fn >= 0 and parent.params.len() == 0 and parent.body.len() == 0:
-            # The parent has no own constructor: it passes args up.
-            return self._js_super_call(grand_fn, args, env, this_val)
+            # The parent has no own constructor: it passes args up, then runs
+            # its own field initialisers once its super() has returned.
+            self._js_super_call(grand_fn, args, env, this_val)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+            return self._js_init_fields(super_fn, this_val, env)
+        if grand_fn < 0:
+            # A base-class parent initialises its fields on entry.
+            self._js_init_fields(super_fn, this_val, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
         self._invoke_function_with_this(super_fn, args, env, this_val)
+
+    # Run class `class_fn`'s own instance field initialisers (the hidden
+    # `__simple_fields` step) with `this_val`; a class without fields is a no-op.
+    me _js_init_fields(class_fn: i64, this_val: JsValue, env: i64) -> JsBrowserResult<JsValue>:
+        val store = self._fn_prop_id(class_fn, false)
+        if store < 0:
+            return Ok(JsValue.Undefined)
+        val slot = self.object_store.find_prop_slot(store, "__simple_fields")
+        if slot < 0:
+            return Ok(JsValue.Undefined)
+        val init_fn = _get_fn_id(self.object_store.prop_values[slot])
+        if init_fn < 0:
+            return Ok(JsValue.Undefined)
+        self._invoke_function_with_this(init_fn, [], env, this_val)?
+        Ok(JsValue.Undefined)
 
     # Member access: obj.prop
     # Look up property on object, with recursive prototype chain fallback
@@ -283,6 +341,569 @@ impl JsInterpreter:
             current_id = proto_id
             depth = depth + 1
         JsValue.Undefined
+
+    # One native per (name, id), cached as a hidden global so repeated reads
+    # (`fn.call` in a loop) do not grow the function table.
+    me _cached_native_value(name: text, native_id: i64) -> JsValue:
+        val cache_key = "__simple_native_" + name
+        if val Some(cached) = self.lookup_global_value(cache_key):
+            return cached
+        val v = JsValue.Function(id: self._register_native(name, native_id))
+        self.define_global_value(cache_key, v)
+        v
+
+    # A builtin prototype method as a value (`Array.prototype.slice`).
+    me _proto_method_value(method: text) -> JsValue:
+        self._cached_native_value("__proto_method_" + method, NATIVE_PROTO_METHOD)
+
+    # `Object.prototype` / `Array.prototype` / `Function.prototype` /
+    # `String.prototype`: one cached object per builtin, holding method values
+    # that dispatch on their receiver when called (UMD bundles capture
+    # `ObjProto.hasOwnProperty`, `ArrayProto.slice` and call them via .call).
+    # Returns -1 for any other native.
+    me _builtin_ctor_proto_id(name: text) -> i64:
+        var methods: [text] = []
+        if name == "Object":
+            methods = ["hasOwnProperty", "toString", "valueOf", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]
+        elif name == "Array":
+            methods = ["push", "pop", "shift", "unshift", "splice", "slice", "concat", "join",
+                "indexOf", "lastIndexOf", "includes", "map", "filter", "reduce", "forEach",
+                "find", "findIndex", "some", "every", "sort", "reverse", "fill", "flat",
+                "flatMap", "entries", "keys", "values", "toString"]
+        elif name == "Function":
+            methods = ["call", "apply", "bind", "toString"]
+        elif name == "String":
+            methods = ["charAt", "charCodeAt", "indexOf", "lastIndexOf", "includes",
+                "startsWith", "endsWith", "slice", "substring", "toUpperCase", "toLowerCase",
+                "trim", "split", "replace", "match", "search", "padStart", "padEnd",
+                "repeat", "concat", "toString", "valueOf"]
+        elif name == "RegExp":
+            methods = ["test", "exec", "toString"]
+        elif name == "Number":
+            methods = ["toFixed", "toString", "toPrecision", "toExponential", "toLocaleString", "valueOf"]
+        elif name == "Boolean":
+            methods = ["toString", "valueOf"]
+        else:
+            return -1
+        val cache_key = "__simple_builtin_proto_" + name
+        if val Some(cached) = self.lookup_global_value(cache_key):
+            return _get_obj_id(cached)
+        val proto_id = self.create_object()
+        for method in methods:
+            val method_key = if name == "Object" and method == "toString": "__object_toString" else: method
+            self.object_store.append_hidden_slot(proto_id, method, self._proto_method_value(method_key))
+        self.object_store.sync_prop_slots()
+        self.define_global_value(cache_key, JsValue.Object(id: proto_id))
+        proto_id
+
+    # `[object Tag]` of Object.prototype.toString.call(value).
+    me _object_to_string_tag(value: JsValue) -> text:
+        match value:
+            JsValue.Undefined: return "[object Undefined]"
+            JsValue.Null: return "[object Null]"
+            JsValue.Boolean(_): return "[object Boolean]"
+            JsValue.Number(_): return "[object Number]"
+            JsValue.String(_): return "[object String]"
+            JsValue.Array(_): return "[object Array]"
+            JsValue.Function(_): return "[object Function]"
+            _: pass_dn
+        val obj_id = _get_obj_id(value)
+        if obj_id >= 0:
+            if obj_id == self.host_window_id:
+                return "[object Window]"
+            match self.get_object_property(obj_id, "__simple_regexp"):
+                JsValue.Boolean(_): return "[object RegExp]"
+                _: pass_dn
+            # Polyfilled builtins carry a marker slot (see JS_BUILTIN_POLYFILL_SOURCE).
+            if self.object_store.find_prop_slot(obj_id, "__simple_t") >= 0:
+                return "[object Date]"
+            if self.object_store.find_prop_slot(obj_id, "__simple_map_k") >= 0:
+                return "[object Map]"
+            if self.object_store.find_prop_slot(obj_id, "__simple_setv") >= 0:
+                return "[object Set]"
+            if self._js_has_property(obj_id, "callee") and self._js_has_property(obj_id, "length"):
+                return "[object Arguments]"
+        "[object Object]"
+
+    # Call a `__proto_method_<name>` value with an explicit receiver: the
+    # receiver's own method of that name runs, exactly as `recv.name(...)`.
+    me _invoke_proto_method(fn_id: i64, this_val: JsValue, arg_vals: [JsValue], env: i64) -> JsBrowserResult<JsValue>:
+        val fn_name = self.functions[fn_id].name
+        val method = fn_name.slice(15, fn_name.len())
+        if method == "__object_toString":
+            return Ok(JsValue.String(v: self._object_to_string_tag(this_val)))
+        if method == "hasOwnProperty":
+            val key = if arg_vals.len() > 0: js_to_string(arg_vals[0]) else: "undefined"
+            val own_id = self._js_prop_id(this_val)
+            if own_id < 0:
+                if typeof_value(this_val) == "string" and key == "length":
+                    return Ok(JsValue.Boolean(v: true))
+                return Ok(JsValue.Boolean(v: false))
+            if key == "__proto__":
+                return Ok(JsValue.Boolean(v: false))
+            return Ok(JsValue.Boolean(v: self.object_store.find_prop_slot(own_id, key) >= 0))
+        # Answered here, never re-dispatched: a member miss falls back to
+        # this stub, so re-entering eval_call would recurse forever.
+        if method == "propertyIsEnumerable":
+            val pkey = if arg_vals.len() > 0: js_to_string(arg_vals[0]) else: "undefined"
+            val pid = self._js_prop_id(this_val)
+            val pslot = if pid >= 0: self.object_store.find_prop_slot(pid, pkey) else: -1
+            return Ok(JsValue.Boolean(v: pslot >= 0 and pkey != "__proto__" and self.object_store.prop_enumerables[pslot]))
+        if method == "isPrototypeOf":
+            val proto_id = _get_obj_id(this_val)
+            var cur = if arg_vals.len() > 0: self._js_prop_id(arg_vals[0]) else: -1
+            var hops = 0
+            while proto_id >= 0 and cur >= 0 and hops < 64:
+                val up = _get_obj_id(self.get_object_property(cur, "__proto__"))
+                if up == proto_id:
+                    return Ok(JsValue.Boolean(v: true))
+                cur = up
+                hops = hops + 1
+            return Ok(JsValue.Boolean(v: false))
+        if method == "toLocaleString" and _get_obj_id(this_val) >= 0:
+            return Ok(JsValue.String(v: self._object_to_string_tag(this_val)))
+        if method == "toString" and _get_fn_id(this_val) >= 0:
+            # Function.prototype.toString: source text is not retained.
+            val shown_fn = _get_fn_id(this_val)
+            val shown_name = if shown_fn < self.functions.len(): self.functions[shown_fn].name else: ""
+            return Ok(JsValue.String(v: "function " + shown_name + "() { [native code] }"))
+        if method == "valueOf" and typeof_value(this_val) != "string":
+            return Ok(this_val)
+        if method == "call" or method == "apply" or method == "bind":
+            # Function.prototype.call.call(f, thisArg, ...) and friends.
+            val target_fn = _get_fn_id(this_val)
+            if target_fn < 0:
+                return Err(js_script_error("TypeError: Function.prototype.{method} called on non-function"))
+            if method == "bind":
+                var bind_args: [JsExpression] = []
+                for a in arg_vals:
+                    bind_args.push(JsExpression.Literal(value: a))
+                return self.eval_call(JsExpression.Member(object: JsExpression.Literal(value: this_val), property: "bind"), bind_args, env)
+            val inner_this = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
+            var inner_args: [JsValue] = []
+            if method == "call":
+                var ci = 1
+                while ci < arg_vals.len():
+                    inner_args.push(arg_vals[ci])
+                    ci = ci + 1
+            elif arg_vals.len() > 1:
+                inner_args = self._indexed_arg_values(arg_vals[1])
+            return self._invoke_function_with_this(target_fn, inner_args, env, inner_this)
+        var lit_args: [JsExpression] = []
+        for a in arg_vals:
+            lit_args.push(JsExpression.Literal(value: a))
+        var receiver = this_val
+        # Array methods applied to an array-like (`arguments`, NodeList)
+        # run on a real array copy, as the generic Array.prototype methods do.
+        # A real array is its own receiver (`[].push.apply(arr, items)`
+        # mutates arr); a mutating method on an array-like writes the copy's
+        # elements and length back (`push.apply(this, elems)` in jQuery).
+        val recv_obj_id = _get_obj_id(this_val)
+        var array_like = false
+        match this_val:
+            JsValue.Array(_): pass_dn
+            _:
+                if recv_obj_id >= 0 and _is_array_method(method) and method != "length":
+                    receiver = self._array_like_to_array(recv_obj_id)
+                    array_like = true
+        val out = self.eval_call(JsExpression.Member(object: JsExpression.Literal(value: receiver), property: method), lit_args, env)?
+        val mutating = method == "push" or method == "pop" or method == "shift" or method == "unshift" or method == "splice" or method == "sort" or method == "reverse" or method == "fill"
+        if array_like and mutating:
+            val copy_id = _get_obj_id(receiver)
+            val new_len = self.object_store.array_length(copy_id)
+            var old_len = 0
+            match self.get_object_property(recv_obj_id, "length"):
+                JsValue.Number(n): old_len = f64_to_i64(n)
+                _: pass_dn
+            var wi = 0
+            while wi < new_len:
+                self.set_object_property(recv_obj_id, wi.to_text(), self.object_store.get_by_index(copy_id, wi))
+                wi = wi + 1
+            while wi < old_len:
+                self.object_store.remove_property(recv_obj_id, wi.to_text())
+                wi = wi + 1
+            self.set_object_property(recv_obj_id, "length", JsValue.Number(v: new_len.to_f64()))
+        Ok(out)
+
+    # Number.prototype methods on a number receiver, or None.
+    me _number_method_call(x: f64, method: text, arg_vals: [JsValue]) -> Option<JsValue>:
+        val has_arg = arg_vals.len() > 0 and not strict_equals(arg_vals[0], JsValue.Undefined)
+        val arg_int = if has_arg: f64_to_i64(to_number(arg_vals[0])) else: 0
+        if method == "toFixed":
+            return Some(JsValue.String(v: js_number_to_fixed(x, arg_int)))
+        if method == "toString" or method == "toLocaleString":
+            val radix = if has_arg and method == "toString": arg_int else: 10
+            return Some(JsValue.String(v: js_number_to_radix(x, radix)))
+        if method == "toPrecision":
+            if not has_arg:
+                return Some(JsValue.String(v: js_number_to_string(x)))
+            return Some(JsValue.String(v: js_number_to_precision(x, arg_int)))
+        if method == "toExponential":
+            if not has_arg:
+                # Shortest digits, as many as needed.
+                val shortest = js_number_to_string(x).split("e")[0]
+                val trimmed = shortest.replace("-", "").replace(".", "")
+                var lead = 0
+                while lead < trimmed.byte_len() and trimmed.slice(lead, lead + 1) == "0":
+                    lead = lead + 1
+                var sig = trimmed.byte_len() - lead
+                while sig > 1 and trimmed.slice(lead + sig - 1, lead + sig) == "0":
+                    sig = sig - 1
+                return Some(JsValue.String(v: js_number_to_exponential(x, sig - 1)))
+            return Some(JsValue.String(v: js_number_to_exponential(x, arg_int)))
+        if method == "valueOf":
+            return Some(JsValue.Number(v: x))
+        None
+
+    # A member call whose receiver has no such method value: builtin
+    # prototype members of primitives and functions (`(1.5).toFixed(1)`,
+    # `F.hasOwnProperty("k")`). None means "not a function" as before.
+    me _member_call_fallback(recv: JsValue, method: text, arg_vals: [JsValue], env: i64) -> Option<JsBrowserResult<JsValue>>:
+        match recv:
+            JsValue.Number(x):
+                if val Some(v) = self._number_method_call(x, method, arg_vals):
+                    return Some(Ok(v))
+                return None
+            JsValue.Boolean(b):
+                if method == "toString":
+                    return Some(Ok(JsValue.String(v: if b: "true" else: "false")))
+                if method == "valueOf":
+                    return Some(Ok(recv))
+                return None
+            JsValue.Function(_):
+                val ctor = self._builtin_ctor_name(recv)
+                if ctor == "Object":
+                    if val Some(r) = self._object_static_call(method, arg_vals):
+                        return Some(r)
+                if ctor == "Array" and method == "of":
+                    return Some(Ok(JsValue.Array(id: self._js_array_from(arg_vals))))
+                if _is_function_proto_method(method):
+                    val stub = self._proto_method_value(method)
+                    return Some(self._invoke_proto_method(_get_fn_id(stub), recv, arg_vals, env))
+                return None
+            _: pass_dn
+        if method == "hasOwnProperty" or method == "isPrototypeOf" or method == "propertyIsEnumerable":
+            val stub = self._proto_method_value(method)
+            return Some(self._invoke_proto_method(_get_fn_id(stub), recv, arg_vals, env))
+        if method == "toString" and _get_obj_id(recv) >= 0:
+            return Some(Ok(JsValue.String(v: self._object_to_string_tag(recv))))
+        None
+
+    # Name of a builtin constructor value (`Object`, `Array`), else "".
+    me _builtin_ctor_name(v: JsValue) -> text:
+        val fid = _get_fn_id(v)
+        if fid < 0 or fid >= self.functions.len():
+            return ""
+        val f = self.functions[fid]
+        if f.closure_env >= 0 or f.body.len() > 0:
+            return ""
+        if f.name == "Object" or f.name == "Array" or f.name == "Number" or f.name == "String":
+            return f.name
+        ""
+
+    # `Object.defineProperty` as a value (`var dp = Object.defineProperty`).
+    me _static_method_value(ctor: text, method: text) -> JsValue:
+        self._cached_native_value("__static__" + ctor + "." + method, NATIVE_STATIC_METHOD)
+
+    # A function's missing member: an inherited Function.prototype method,
+    # or a builtin static (`Object.keys`, `Array.isArray`) read as a value.
+    me _fn_member_miss_value(fn_val: JsValue, property: text) -> JsValue:
+        if _is_function_proto_method(property):
+            return self._proto_method_value(property)
+        if property == "length":
+            # Parameters before the first default or rest parameter; the
+            # parser records the first default as a trailing `__simple_len_<k>`.
+            val fid = _get_fn_id(fn_val)
+            if fid >= 0 and fid < self.functions.len() and self.functions[fid].closure_env >= 0:
+                val fparams = self.functions[fid].params
+                var arity = 0
+                for p in fparams:
+                    if p.starts_with("__simple_rest_") or p.starts_with("__simple_len_"):
+                        break
+                    arity = arity + 1
+                if fparams.len() > 0 and fparams[fparams.len() - 1].starts_with("__simple_len_"):
+                    val last = fparams[fparams.len() - 1]
+                    arity = last.substring(13, last.byte_len()).parse_int() ?? arity
+                return JsValue.Number(v: arity.to_f64())
+        val ctor = self._builtin_ctor_name(fn_val)
+        if ctor == "":
+            return JsValue.Undefined
+        if ctor == "Number":
+            if val Some(c) = _js_number_constant(property):
+                return JsValue.Number(v: c)
+        if _is_call_site_static(ctor, property) or (ctor == "Object" and _is_object_static(property)) or (ctor == "Array" and property == "of"):
+            return self._static_method_value(ctor, property)
+        JsValue.Undefined
+
+    me _invoke_static_method(fn_id: i64, arg_vals: [JsValue], env: i64) -> JsBrowserResult<JsValue>:
+        val full = self.functions[fn_id].name.slice(10, self.functions[fn_id].name.len())
+        val dot = full.index_of(".")
+        val ctor = full.slice(0, dot)
+        val method = full.slice(dot + 1, full.len())
+        if ctor == "Object":
+            if val Some(r) = self._object_static_call(method, arg_vals):
+                return r
+        if ctor == "Array" and method == "of":
+            return Ok(JsValue.Array(id: self._js_array_from(arg_vals)))
+        if _is_call_site_static(ctor, method):
+            var lit_args: [JsExpression] = []
+            for a in arg_vals:
+                lit_args.push(JsExpression.Literal(value: a))
+            return self.eval_call(JsExpression.Member(object: JsExpression.Identifier(name: ctor), property: method), lit_args, env)
+        Ok(JsValue.Undefined)
+
+    # Own property names: enumerable and hidden, minus engine-internal slots.
+    me _own_property_names(obj_id: i64) -> [text]:
+        var names: [text] = []
+        for s in self.object_store.object_slots(obj_id):
+            val k = self.object_store.prop_keys[s]
+            if k == "__proto__" or k.starts_with("__simple_"):
+                continue
+            if not names.contains(k):
+                names.push(k)
+        names
+
+    # Object.<method>(...) statics the call sites do not implement; None
+    # for any other method.
+    me _object_static_call(method: text, arg_vals: [JsValue]) -> Option<JsBrowserResult<JsValue>>:
+        val a0 = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
+        val a1 = if arg_vals.len() > 1: arg_vals[1] else: JsValue.Undefined
+        val a2 = if arg_vals.len() > 2: arg_vals[2] else: JsValue.Undefined
+        if method == "defineProperty":
+            val target_id = self._js_prop_id_w(a0)
+            # A JS-level TypeError (catchable), like the member-read one.
+            if target_id < 0:
+                return Some(self._throw_type_error("Object.defineProperty called on non-object"))
+            if self._js_prop_id(a2) < 0:
+                return Some(self._throw_type_error("Property description must be an object"))
+            self._define_own_property(target_id, js_to_string(a1), a2)
+            return Some(Ok(a0))
+        if method == "defineProperties":
+            val target_id = self._js_prop_id_w(a0)
+            val props_id = self._js_prop_id(a1)
+            if target_id >= 0 and props_id >= 0:
+                val props = self.object_store.get_enumerable_object(props_id)
+                for p in props.properties:
+                    self._define_own_property(target_id, p.key, p.value)
+            return Some(Ok(a0))
+        if method == "getPrototypeOf":
+            val oid = self._js_prop_id(a0)
+            match a0:
+                JsValue.Array(_): return Some(Ok(JsValue.Object(id: self._builtin_ctor_proto_id("Array"))))
+                JsValue.Function(_): return Some(Ok(JsValue.Object(id: self._builtin_ctor_proto_id("Function"))))
+                _: pass_dn
+            if oid < 0:
+                return Some(Ok(JsValue.Null))
+            val object_proto_id = self._builtin_ctor_proto_id("Object")
+            if oid == object_proto_id:
+                return Some(Ok(JsValue.Null))
+            if oid == self._builtin_ctor_proto_id("Array") or oid == self._builtin_ctor_proto_id("Function") or oid == self._builtin_ctor_proto_id("String"):
+                return Some(Ok(JsValue.Object(id: object_proto_id)))
+            val proto = self.get_object_property(oid, "__proto__")
+            if _get_obj_id(proto) >= 0 or strict_equals(proto, JsValue.Null):
+                return Some(Ok(proto))
+            return Some(Ok(JsValue.Object(id: self._builtin_ctor_proto_id("Object"))))
+        if method == "setPrototypeOf":
+            val oid = self._js_prop_id_w(a0)
+            val pid = _get_obj_id(a1)
+            if oid >= 0 and strict_equals(a1, JsValue.Null):
+                self._set_hidden_property(oid, "__proto__", JsValue.Null)
+            elif oid >= 0 and pid >= 0:
+                if self.object_store.find_prop_slot(oid, "__proto__") >= 0:
+                    self.set_object_property(oid, "__proto__", a1)
+                else:
+                    self._link_proto_hidden(oid, pid)
+            return Some(Ok(a0))
+        if method == "getOwnPropertyNames" or method == "getOwnPropertySymbols":
+            var items: [JsValue] = []
+            val oid = self._js_prop_id(a0)
+            if method == "getOwnPropertyNames" and oid >= 0:
+                for k in self._own_property_names(oid):
+                    items.push(JsValue.String(v: k))
+            return Some(Ok(JsValue.Array(id: self._js_array_from(items))))
+        if method == "getOwnPropertyDescriptor":
+            val oid = self._js_prop_id(a0)
+            val key = js_to_string(a1)
+            if oid < 0:
+                return Some(Ok(JsValue.Undefined))
+            val desc_id = self.create_object()
+            val getter = self.get_object_property(oid, "__simple_get_" + key)
+            val setter = self.get_object_property(oid, "__simple_set_" + key)
+            if _get_fn_id(getter) >= 0 or _get_fn_id(setter) >= 0:
+                self.set_object_property(desc_id, "get", getter)
+                self.set_object_property(desc_id, "set", setter)
+            else:
+                val slot = self.object_store.find_prop_slot(oid, key)
+                if slot < 0:
+                    return Some(Ok(JsValue.Undefined))
+                self.set_object_property(desc_id, "value", self.object_store.prop_values[slot])
+                self.set_object_property(desc_id, "writable", JsValue.Boolean(v: true))
+                self.set_object_property(desc_id, "enumerable", JsValue.Boolean(v: self.object_store.prop_enumerables[slot]))
+            self.set_object_property(desc_id, "configurable", JsValue.Boolean(v: true))
+            return Some(Ok(JsValue.Object(id: desc_id)))
+        if method == "is":
+            match a0:
+                JsValue.Number(x):
+                    match a1:
+                        JsValue.Number(y):
+                            if x != x and y != y:
+                                return Some(Ok(JsValue.Boolean(v: true)))
+                            if x == 0.0 and y == 0.0:
+                                return Some(Ok(JsValue.Boolean(v: (1.0 / x) == (1.0 / y))))
+                            return Some(Ok(JsValue.Boolean(v: x == y)))
+                        _: return Some(Ok(JsValue.Boolean(v: false)))
+                _: return Some(Ok(JsValue.Boolean(v: strict_equals(a0, a1))))
+        if method == "fromEntries":
+            val out_id = self.create_object()
+            val src_id = self._js_prop_id(a0)
+            if src_id >= 0:
+                # A Map polyfill iterates its [key, value] entries.
+                var entries = self._indexed_arg_values(a0)
+                match self._js_iteration_values(a0, self.global_env):
+                    Ok(iterated_opt):
+                        if val Some(iterated) = iterated_opt:
+                            entries = iterated
+                    Err(_): pass_dn
+                for entry in entries:
+                    val eid = self._js_prop_id(entry)
+                    if eid >= 0:
+                        self.set_object_property(out_id, js_to_string(self.get_object_property(eid, "0")), self.get_object_property(eid, "1"))
+            return Some(Ok(JsValue.Object(id: out_id)))
+        if method == "seal" or method == "preventExtensions":
+            return Some(Ok(a0))
+        if method == "isSealed":
+            return Some(Ok(JsValue.Boolean(v: false)))
+        if method == "isExtensible":
+            return Some(Ok(JsValue.Boolean(v: _get_obj_id(a0) >= 0 or _get_fn_id(a0) >= 0)))
+        None
+
+    # [[DefineOwnProperty]] from a descriptor object: accessors are kept in
+    # hidden `__simple_get_<key>` / `__simple_set_<key>` slots plus a
+    # placeholder `<key>` slot (enumerable or hidden) so `in`,
+    # hasOwnProperty, Object.keys and for-in see the property; reads and
+    # writes consult the accessor slots first (_accessor_owner). A data
+    # property without `enumerable: true` is non-enumerable.
+    me _define_own_property(target_id: i64, key: text, desc: JsValue):
+        val desc_id = self._js_prop_id(desc)
+        if desc_id < 0:
+            return
+        val getter = self._proto_lookup(desc_id, "get")
+        val setter = self._proto_lookup(desc_id, "set")
+        val enumerable = is_truthy(self._proto_lookup(desc_id, "enumerable"))
+        val has_enumerable = self._js_has_property(desc_id, "enumerable")
+        if _get_fn_id(getter) >= 0 or _get_fn_id(setter) >= 0:
+            self.has_accessors = true
+            if _get_fn_id(getter) >= 0:
+                self._set_hidden_property(target_id, "__simple_get_" + key, getter)
+            if _get_fn_id(setter) >= 0:
+                self._set_hidden_property(target_id, "__simple_set_" + key, setter)
+            # Redefining keeps the current enumerability unless named; the
+            # old data value is dropped so the getter wins.
+            var placeholder_enumerable = enumerable
+            val old_slot = self.object_store.find_prop_slot(target_id, key)
+            if old_slot >= 0:
+                if not has_enumerable:
+                    placeholder_enumerable = self.object_store.prop_enumerables[old_slot]
+                self.object_store.remove_property(target_id, key)
+            if placeholder_enumerable:
+                self.set_object_property(target_id, key, JsValue.Undefined)
+            else:
+                self._set_hidden_property(target_id, key, JsValue.Undefined)
+            return
+        if self.has_accessors and self._accessor_owner(target_id, key) == target_id:
+            # Accessor -> data: drop the accessor slots; the placeholder
+            # becomes the data slot below.
+            self.object_store.remove_property(target_id, "__simple_get_" + key)
+            self.object_store.remove_property(target_id, "__simple_set_" + key)
+        val value = self._proto_lookup(desc_id, "value")
+        # A partial descriptor on an existing property changes only the
+        # attributes it names: an absent `value` keeps the current value.
+        if self.object_store.find_prop_slot(target_id, key) >= 0:
+            if self._js_has_property(desc_id, "value"):
+                self.set_object_property(target_id, key, value)
+            if has_enumerable:
+                self.object_store.set_slot_enumerable(self.object_store.find_prop_slot(target_id, key), enumerable)
+        elif enumerable:
+            self.set_object_property(target_id, key, value)
+        else:
+            self._set_hidden_property(target_id, key, value)
+
+    # Raise `TypeError: <message>` as a JS exception (catchable by try/catch).
+    me _throw_type_error(message: text) -> JsBrowserResult<JsValue>:
+        self.thrown_value = JsValue.String(v: "TypeError: " + message)
+        self.control_thrown = true
+        Ok(JsValue.Undefined)
+
+    me _set_hidden_property(obj_id: i64, key: text, value: JsValue):
+        if self.object_store.find_prop_slot(obj_id, key) >= 0:
+            self.set_object_property(obj_id, key, value)
+            return
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(obj_id, key, value)
+        self.object_store.sync_prop_slots()
+
+    # The object on obj_id's `__proto__` chain whose own `property` is an
+    # accessor, or -1 when a data property is found first (or none at all).
+    # Only meaningful once has_accessors is set; callers gate on it.
+    me _accessor_owner(obj_id: i64, property: text) -> i64:
+        val get_key = "__simple_get_" + property
+        val set_key = "__simple_set_" + property
+        var current_id = obj_id
+        var depth = 0
+        while current_id >= 0 and depth < 64:
+            if self.object_store.find_prop_slot(current_id, get_key) >= 0 or self.object_store.find_prop_slot(current_id, set_key) >= 0:
+                return current_id
+            if self.object_store.find_prop_slot(current_id, property) >= 0:
+                return -1
+            val proto_id = _get_obj_id(self.get_object_property(current_id, "__proto__"))
+            if proto_id == current_id:
+                return -1
+            current_id = proto_id
+            depth = depth + 1
+        -1
+
+    # [[Get]] through the accessor `property` owned by owner_id; undefined
+    # for a setter-only accessor.
+    me _accessor_call_get(owner_id: i64, property: text, this_val: JsValue) -> JsBrowserResult<JsValue>:
+        val gid = _get_fn_id(self.get_object_property(owner_id, "__simple_get_" + property))
+        if gid < 0:
+            return Ok(JsValue.Undefined)
+        self._invoke_function_with_this(gid, [], self.global_env, this_val)
+
+    # An own enumerable slot's value for copy/serialise paths (Object.assign,
+    # JSON.stringify): an accessor slot holds a placeholder, so its getter runs.
+    me _own_slot_value(obj_id: i64, key: text, raw: JsValue) -> JsValue:
+        if self.has_accessors and self.object_store.find_prop_slot(obj_id, "__simple_get_" + key) >= 0:
+            match self._accessor_call_get(obj_id, key, JsValue.Object(id: obj_id)):
+                Ok(v): return v
+                Err(_): return JsValue.Undefined
+        raw
+
+    # `{...source}`: copy source's own enumerable properties (getters run),
+    # like Object.assign; null / undefined / primitives copy nothing.
+    me _copy_own_enumerables(target_id: i64, source: JsValue):
+        val source_id = self._js_prop_id(source)
+        if source_id < 0:
+            return
+        val src_obj = self.object_store.get_enumerable_object(source_id)
+        var pi = 0
+        while pi < src_obj.properties.len():
+            val prop = src_obj.properties[pi]
+            self.set_object_property(target_id, prop.key, self._own_slot_value(source_id, prop.key, prop.value))
+            pi = pi + 1
+
+    # A fresh array holding `obj_id[0 .. length)`.
+    me _array_like_to_array(obj_id: i64) -> JsValue:
+        var len = 0
+        match self.get_object_property(obj_id, "length"):
+            JsValue.Number(n): len = f64_to_i64(n)
+            _: pass_dn
+        var items: [JsValue] = []
+        var i = 0
+        while i < len:
+            items.push(self.get_object_property(obj_id, i.to_text()))
+            i = i + 1
+        JsValue.Array(id: self._js_array_from(items))
 
     me eval_member(object: JsExpression, property: text, env: i64) -> JsBrowserResult<JsValue>:
         var object_name = ""
@@ -351,7 +972,15 @@ impl JsInterpreter:
                 val ctor_proto = self._fn_new_proto_id(proto_fn_id, obj_val)
                 if ctor_proto >= 0:
                     return Ok(JsValue.Object(id: ctor_proto))
+                if proto_fn_id < self.functions.len() and self.functions[proto_fn_id].closure_env < 0:
+                    val builtin_proto = self._builtin_ctor_proto_id(self.functions[proto_fn_id].name)
+                    if builtin_proto >= 0:
+                        return Ok(JsValue.Object(id: builtin_proto))
         if obj_id >= 0:
+            if self.has_accessors:
+                val acc_owner = self._accessor_owner(obj_id, property)
+                if acc_owner >= 0:
+                    return self._accessor_call_get(acc_owner, property, obj_val)
             if obj_id == self.host_document_id:
                 if property == "title" and not strict_equals(self.host_document_title_value, JsValue.Undefined):
                     return Ok(self.host_document_title_value)
@@ -377,6 +1006,12 @@ impl JsInterpreter:
                 val len_val = self.get_object_property(obj_id, "length")
                 if not strict_equals(len_val, JsValue.Undefined):
                     return Ok(len_val)
+                # Host-built arrays (create_array_from: Promise.all results,
+                # AggregateError.errors) carry no `length` slot.
+                match obj_val:
+                    JsValue.Array(_):
+                        return Ok(JsValue.Number(v: self.object_store.array_length(obj_id).to_f64()))
+                    _: pass_dn
             val proto_val = self._proto_lookup(obj_id, property)
             if strict_equals(proto_val, JsValue.Undefined) and _is_array_method(property):
                 # Builtin prototype methods are dispatched by name at call
@@ -384,7 +1019,7 @@ impl JsInterpreter:
                 # feature-detection (`if (arr.forEach)`) took the wrong branch
                 # (bug js_engine_missing_builtins_regex_promise_prototype_2026-07-11).
                 # Surface them as function values for introspection.
-                return Ok(JsValue.Function(id: self._register_native("__proto_method_" + property, -1)))
+                return Ok(self._proto_method_value(property))
             if property == "constructor" and strict_equals(proto_val, JsValue.Undefined):
                 # `[].constructor === Array`, `({}).constructor === Object` —
                 # only when no slot exists (`{constructor: undefined}` keeps it).
@@ -396,8 +1031,15 @@ impl JsInterpreter:
                     _:
                         if not self._js_has_property(obj_id, "constructor"):
                             return Ok(self._js_builtin_ctor("Object"))
+            if strict_equals(proto_val, JsValue.Undefined):
+                if _get_fn_id(obj_val) >= 0:
+                    return Ok(self._fn_member_miss_value(obj_val, property))
             return Ok(proto_val)
         # A function with no own properties yet.
+        if _get_fn_id(obj_val) >= 0:
+            val fn_member = self._fn_member_miss_value(obj_val, property)
+            if not strict_equals(fn_member, JsValue.Undefined):
+                return Ok(fn_member)
         if property == "constructor" and _get_fn_id(obj_val) >= 0:
             return Ok(self._js_builtin_ctor("Function"))
         # String — use typeof_value to avoid match destructuring
@@ -408,13 +1050,14 @@ impl JsInterpreter:
                 return Ok(JsValue.Number(v: str_val.len().to_f64()))
             if _is_string_method(property):
                 # Same introspection gap as array methods above.
-                return Ok(JsValue.Function(id: self._register_native("__proto_method_" + property, -1)))
+                return Ok(self._proto_method_value(property))
         # TypeError: Cannot read properties of undefined/null
         if tv == "undefined" or strict_equals(obj_val, JsValue.Null):
             # The undefined object came from a throw; keep that exception.
             if self.control_thrown:
                 return Ok(JsValue.Undefined)
-            self.thrown_value = JsValue.String(v: "TypeError: Cannot read properties of " + tv)
+            val base_kind = if tv == "undefined": "undefined" else: "null"
+            self.thrown_value = JsValue.String(v: "TypeError: Cannot read properties of " + base_kind + " (reading '" + property + "')")
             self.control_thrown = true
             return Ok(JsValue.Undefined)
         Ok(JsValue.Undefined)
@@ -688,11 +1331,22 @@ impl JsInterpreter:
             self.host_dom_mutation_generation
         )
 
-    me _assign_object_property(obj_id: i64, property: text, rhs: JsValue):
+    me _assign_object_property(obj_id: i64, property: text, rhs: JsValue) -> JsBrowserResult<JsValue>:
+        if self.has_accessors:
+            val acc_owner = self._accessor_owner(obj_id, property)
+            if acc_owner >= 0:
+                # An accessor (own or inherited) takes the write; a getter-only
+                # one ignores it (non-strict) instead of adding a shadowing
+                # data slot.
+                val setter_id = _get_fn_id(self.get_object_property(acc_owner, "__simple_set_" + property))
+                if setter_id >= 0:
+                    # A setter's throw (or engine error) propagates to the assignment.
+                    self._invoke_function_with_this(setter_id, [rhs], self.global_env, JsValue.Object(id: obj_id))?
+                return Ok(JsValue.Undefined)
         if obj_id == self.host_document_id:
             if property == "title":
                 self.host_document_title_value = rhs
-                return
+                return Ok(JsValue.Undefined)
             if property == "cookie":
                 val cookie_text = js_to_string(rhs)
                 if self.pending_host_document_cookie_writes.len() >= 32:
@@ -706,12 +1360,12 @@ impl JsInterpreter:
                     self.host_document_id, "cookie",
                     JsValue.String(v: cookie_text)
                 )
-                return
+                return Ok(JsValue.Undefined)
         if obj_id == self.host_body_id and (
             property == "innerHTML" or property == "textContent"
         ):
             self._publish_host_body_mutation(property, rhs)
-            return
+            return Ok(JsValue.Undefined)
         if obj_id == self.host_location_id and property == "href":
             val href = js_to_string(rhs)
             self.set_object_property_direct(
@@ -739,7 +1393,7 @@ impl JsInterpreter:
             self.set_object_property_direct(
                 obj_id, "hash", JsValue.String(v: _js_location_hash(href))
             )
-            return
+            return Ok(JsValue.Undefined)
         if (
             obj_id == self.host_session_storage_id or
             obj_id == self.host_local_storage_id
@@ -755,7 +1409,7 @@ impl JsInterpreter:
                 self._sync_storage_length(obj_id)
             else:
                 self.logger.warn("Web Storage quota reached")
-            return
+            return Ok(JsValue.Undefined)
         val observed_dom_property = self._host_dom_observes_property(
             obj_id, property
         )
@@ -780,11 +1434,59 @@ impl JsInterpreter:
              not strict_equals(before, stored))
         ):
             self._mark_host_dom_mutation()
+        Ok(JsValue.Undefined)
 
-    me _write_member_value(obj_val: JsValue, property: text, rhs: JsValue):
+    # `o.x++` / `++o[k]` / `--`: the target object and key are evaluated
+    # once, read through [[Get]] (getters) and written back through the
+    # member write path (setters); postfix yields ToNumber(old value).
+    me _eval_member_update(op: text, operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        var obj_val = JsValue.Undefined
+        var key = ""
+        var once = operand
+        match operand:
+            JsExpression.Member(object, property):
+                obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                key = property
+                once = JsExpression.Member(object: JsExpression.Literal(value: obj_val), property: property)
+            JsExpression.ComputedMember(object, property):
+                obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val key_val = self.eval_expression(property, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                key = _js_computed_member_key(key_val)
+                once = JsExpression.ComputedMember(object: JsExpression.Literal(value: obj_val), property: JsExpression.Literal(value: key_val))
+            _: pass_dn
+        val old_val = self.eval_expression(once, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        val n = to_number(old_val)
+        val new_n = if op.starts_with("++"): n + 1.0 else: n - 1.0
+        val new_val = JsValue.Number(v: new_n)
+        self._write_member_value(obj_val, key, new_val)?
+        if op.ends_with("pre"):
+            return Ok(new_val)
+        Ok(JsValue.Number(v: n))
+
+    me _write_member_value(obj_val: JsValue, property: text, rhs: JsValue) -> JsBrowserResult<JsValue>:
         val obj_id = self._js_prop_id_w(obj_val)
         if obj_id >= 0:
-            self._assign_object_property(obj_id, property, rhs)
+            # `a.length = n` drops the elements at n and above.
+            if property == "length":
+                match obj_val:
+                    JsValue.Array(_):
+                        match rhs:
+                            JsValue.Number(n):
+                                val new_len = f64_to_i64(n)
+                                if new_len >= 0 and new_len < self.object_store.array_length(obj_id):
+                                    self.object_store.truncate_array(obj_id, new_len)
+                            _: pass_dn
+                    _: pass_dn
+            return self._assign_object_property(obj_id, property, rhs)
+        Ok(JsValue.Undefined)
 
     # Compound assignment `t op= v` (the parser marks it as value
     # Binary("op=", t, v)). The target's object and key are evaluated ONCE,
@@ -809,7 +1511,7 @@ impl JsInterpreter:
                     val rhs = self.eval_expression(right, env)?
                     if self.control_thrown:
                         return Ok(JsValue.Undefined)
-                    self._write_member_value(obj_val, property, rhs)
+                    self._write_member_value(obj_val, property, rhs)?
                     return Ok(rhs)
                 return self.eval_assignment(once, JsExpression.Binary(op: base_op, left: once, right: right), env)
             JsExpression.ComputedMember(object, property):
@@ -829,7 +1531,7 @@ impl JsInterpreter:
                     val rhs = self.eval_expression(right, env)?
                     if self.control_thrown:
                         return Ok(JsValue.Undefined)
-                    self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)
+                    self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)?
                     return Ok(rhs)
                 return self.eval_assignment(once, JsExpression.Binary(op: base_op, left: once, right: right), env)
             JsExpression.Identifier(name):
@@ -876,7 +1578,7 @@ impl JsInterpreter:
                 val rhs = self.eval_expression(value, env)?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
-                self._write_member_value(obj_val, property, rhs)
+                self._write_member_value(obj_val, property, rhs)?
                 return Ok(rhs)
             JsExpression.ComputedMember(object, property):
                 val obj_val = self.eval_expression(object, env)?
@@ -888,7 +1590,7 @@ impl JsInterpreter:
                 val rhs = self.eval_expression(value, env)?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
-                self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)
+                self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)?
                 return Ok(rhs)
             _:
                 val rhs = self.eval_expression(value, env)?
@@ -918,8 +1620,16 @@ impl JsInterpreter:
                                 idx = idx + 1
                                 si = si + 1
                         _:
-                            self.set_object_property(arr_id, "{idx}", spread_val)
-                            idx = idx + 1
+                            var spread_items = self._js_iteration_values(spread_val, env)?
+                            if spread_items.is_none():
+                                spread_items = self.spread_iterable_values(spread_val)?
+                            if val Some(items) = spread_items:
+                                for item in items:
+                                    self.set_object_property(arr_id, "{idx}", item)
+                                    idx = idx + 1
+                            else:
+                                self.set_object_property(arr_id, "{idx}", spread_val)
+                                idx = idx + 1
                 _:
                     val elem = self.eval_expression(elem_expr, env)?
                     self.set_object_property(arr_id, "{idx}", elem)
@@ -935,8 +1645,24 @@ impl JsInterpreter:
         val len = properties.len()
         while i < len:
             val prop = properties[i]
+            # Reserved keys from _js_parser_object_member.
+            if prop.key == "[]":
+                match prop.value:
+                    JsExpression.Array(pair):
+                        val kv = self.eval_expression(pair[0], env)?
+                        val vv = self.eval_expression(pair[1], env)?
+                        self.set_object_property(obj_id, _js_computed_member_key(kv), vv)
+                    _: pass_dn
+                i = i + 1
+                continue
             val pv = self.eval_expression(prop.value, env)?
-            self.set_object_property(obj_id, prop.key, pv)
+            if prop.key == "...":
+                self._copy_own_enumerables(obj_id, pv)
+            elif prop.key.starts_with("__simple_get_") or prop.key.starts_with("__simple_set_"):
+                self.has_accessors = true
+                self._set_hidden_property(obj_id, prop.key, pv)
+            else:
+                self.set_object_property(obj_id, prop.key, pv)
             i = i + 1
         Ok(JsValue.Object(id: obj_id))
 
@@ -958,35 +1684,53 @@ impl JsInterpreter:
         match expr:
             JsExpression.Member(object, property):
                 val obj_val = self.eval_expression(object, env)?
-                match obj_val:
-                    JsValue.Object(id):
-                        val observed = self._host_dom_observes_property(
-                            id, property
-                        )
-                        if observed and self._host_dom_style_object(id):
-                            # Style declarations are modeled as ordered writes
-                            # over the cssText base; erasing the property
-                            # would let the cssText base resurrect the
-                            # declaration, so record the removal as an
-                            # empty write instead (matching removeProperty).
-                            self._assign_object_property(
-                                id, property, JsValue.String(v: "")
-                            )
-                            return Ok(JsValue.Boolean(v: true))
-                        val before = self.get_object_property(id, property)
-                        self.object_store.remove_property(id, property)
-                        if observed and not strict_equals(
-                            before, self.get_object_property(id, property)
-                        ):
-                            self._mark_host_dom_mutation()
-                        return Ok(JsValue.Boolean(v: true))
-                    JsValue.Function(fn_id):
-                        val fn_prop_id = self._fn_prop_id(fn_id, false)
-                        if fn_prop_id >= 0:
-                            self.object_store.remove_property(fn_prop_id, property)
-                        return Ok(JsValue.Boolean(v: true))
+                return self._delete_property(obj_val, property)
+            JsExpression.ComputedMember(object, property_expr):
+                # `delete o[k]`: the key reads like the computed member read.
+                val obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val key_val = self.eval_expression(property_expr, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                var key_str = js_to_string(key_val)
+                match key_val:
+                    JsValue.Number(n):
+                        key_str = "{f64_to_i64(n)}"
                     _:
-                        return Ok(JsValue.Boolean(v: true))
+                        pass_dn
+                return self._delete_property(obj_val, key_str)
+            _:
+                return Ok(JsValue.Boolean(v: true))
+
+    me _delete_property(obj_val: JsValue, property: text) -> JsBrowserResult<JsValue>:
+        match obj_val:
+            JsValue.Object(id):
+                val observed = self._host_dom_observes_property(
+                    id, property
+                )
+                if observed and self._host_dom_style_object(id):
+                    # Style declarations are modeled as ordered writes
+                    # over the cssText base; erasing the property
+                    # would let the cssText base resurrect the
+                    # declaration, so record the removal as an
+                    # empty write instead (matching removeProperty).
+                    self._assign_object_property(
+                        id, property, JsValue.String(v: "")
+                    )?
+                    return Ok(JsValue.Boolean(v: true))
+                val before = self.get_object_property(id, property)
+                self.object_store.remove_property(id, property)
+                if observed and not strict_equals(
+                    before, self.get_object_property(id, property)
+                ):
+                    self._mark_host_dom_mutation()
+                return Ok(JsValue.Boolean(v: true))
+            JsValue.Function(fn_id):
+                val fn_prop_id = self._fn_prop_id(fn_id, false)
+                if fn_prop_id >= 0:
+                    self.object_store.remove_property(fn_prop_id, property)
+                return Ok(JsValue.Boolean(v: true))
             _:
                 return Ok(JsValue.Boolean(v: true))
 

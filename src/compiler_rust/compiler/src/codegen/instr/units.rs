@@ -70,6 +70,7 @@ pub(crate) fn compile_unit_bound_check<M: Module>(
                 builder.switch_to_block(trap_block);
                 builder.seal_block(trap_block);
                 // Use a generic trap code for unit bound violations
+                crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
                 builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(10));
 
                 builder.switch_to_block(continue_block);
@@ -194,6 +195,7 @@ pub(crate) fn compile_unit_narrow<M: Module>(
 
             builder.switch_to_block(trap_block);
             builder.seal_block(trap_block);
+            crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
             builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(11));
 
             builder.switch_to_block(continue_block);

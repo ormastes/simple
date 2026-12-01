@@ -11,6 +11,7 @@ use std.js.types.ast_types.SwitchCase
 use std.js.engine.interpreter_types.{JS_MAX_NESTING, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 
 fn _stmt_is_lexical_decl(stmt: JsStatement) -> bool:
@@ -46,6 +47,8 @@ impl JsInterpreter:
         self.control_return = false
         self.control_break = false
         self.control_continue = false
+        self.break_label = ""
+        self.pending_loop_label = ""
         self.control_thrown = false
         self.thrown_value = JsValue.Undefined
         # A script that ended in Err may have skipped frame pops and nesting
@@ -139,7 +142,33 @@ impl JsInterpreter:
             JsStatement.DoWhile(cond, body):
                 return self._nest_out(self.exec_do_while(cond, body, env), 2)
             JsStatement.LabeledStmt(label, body):
-                return self._nest_out(self.exec_statement(body, env), 2)
+                return self._nest_out(self.exec_labeled(label, body, env), 2)
+
+    # `L: stmt`. The parser encodes `break L` / `continue L` as a labeled
+    # BreakStmt / ContinueStmt. A loop learns its own label through
+    # pending_loop_label; a `break L` leaves every loop and is consumed here.
+    me exec_labeled(label: text, body: JsStatement, env: i64) -> JsBrowserResult<JsValue>:
+        match body:
+            JsStatement.BreakStmt:
+                self.control_break = true
+                self.break_label = label
+                return Ok(JsValue.Undefined)
+            JsStatement.ContinueStmt:
+                self.control_continue = true
+                self.break_label = label
+                return Ok(JsValue.Undefined)
+            JsStatement.For(_, _, _, _): self.pending_loop_label = label
+            JsStatement.While(_, _): self.pending_loop_label = label
+            JsStatement.DoWhile(_, _): self.pending_loop_label = label
+            JsStatement.ForIn(_, _, _): self.pending_loop_label = label
+            JsStatement.ForOf(_, _, _): self.pending_loop_label = label
+            _: pass_dn
+        val result = self.exec_statement(body, env)?
+        self.pending_loop_label = ""
+        if self.control_break and self.break_label == label:
+            self.control_break = false
+            self.break_label = ""
+        Ok(result)
 
     # Variable declaration
     me exec_var_decl(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
@@ -162,13 +191,22 @@ impl JsInterpreter:
                         while i < props.len():
                             val dp = props[i]
                             val bound_val = self.get_object_property(id, dp.key)
-                            match dp.value:
-                                JsExpression.Identifier(name):
-                                    self.env_stack.define_var(env, name, bound_val)
-                                _: pass_dn
+                            self._bind_target(dp.value, bound_val, env)
                             i = i + 1
                     _: pass_dn
             JsExpression.ArrayPattern(elements):
+                # `var [a, b] = gen()` destructures any iterable, taking only
+                # one value per slot unless a rest element wants them all.
+                var want = elements.len()
+                for el in elements:
+                    match el:
+                        JsExpression.SpreadElement(_): want = -1
+                        _: pass_dn
+                match self.iterable_values_up_to(value, want):
+                    Ok(Some(values)):
+                        self._bind_pattern(pattern, JsValue.Array(id: self.object_store.create_array_from(values)), env)
+                        return
+                    _: pass_dn
                 match value:
                     JsValue.Array(id):
                         var i = 0
@@ -187,16 +225,34 @@ impl JsInterpreter:
                                             val rest_id = self.object_store.create_array_from(rest)
                                             self.env_stack.define_var(env, name, JsValue.Array(id: rest_id))
                                         _: pass_dn
-                                JsExpression.Identifier(name):
-                                    val elem_val = self.object_store.get_by_index(id, i)
-                                    self.env_stack.define_var(env, name, elem_val)
-                                _: pass_dn
+                                _:
+                                    self._bind_target(elem, self.object_store.get_by_index(id, i), env)
                             i = i + 1
                     _: pass_dn
             _: pass_dn
 
+    # One destructuring target: a name, a nested pattern, or `target = default`
+    # (the default is evaluated only when the value is undefined).
+    me _bind_target(target: JsExpression, value: JsValue, env: i64):
+        match target:
+            JsExpression.Identifier(name):
+                self.env_stack.define_var(env, name, value)
+            JsExpression.Assignment(inner, default_expr):
+                var v = value
+                match value:
+                    JsValue.Undefined:
+                        match self.eval_expression(default_expr, env):
+                            Ok(dv): v = dv
+                            Err(_): pass_dn
+                    _: pass_dn
+                self._bind_target(inner, v, env)
+            _:
+                self._bind_pattern(target, value, env)
+
     # Do-while loop
     me exec_do_while(cond: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
         var result = JsValue.Undefined
         var cont = true
         var should_exit = false
@@ -210,11 +266,16 @@ impl JsInterpreter:
                     should_exit = true
                     break
                 if self.control_break:
-                    self.control_break = false
+                    if self.break_label == "":
+                        self.control_break = false
                     should_exit = true
                     break
                 if self.control_continue:
+                    if self.break_label != "" and self.break_label != my_label:
+                        should_exit = true
+                        break
                     self.control_continue = false
+                    self.break_label = ""
                     break
                 bi = bi + 1
             if should_exit:
@@ -250,6 +311,8 @@ impl JsInterpreter:
 
     # While loop
     me exec_while(cond: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
         var result = JsValue.Undefined
         var should_exit = false
         val needs_loop_env = _stmts_have_lexical_decl(body)
@@ -266,11 +329,16 @@ impl JsInterpreter:
                     should_exit = true
                     break
                 if self.control_break:
-                    self.control_break = false
+                    if self.break_label == "":
+                        self.control_break = false
                     should_exit = true
                     break
                 if self.control_continue:
+                    if self.break_label != "" and self.break_label != my_label:
+                        should_exit = true
+                        break
                     self.control_continue = false
+                    self.break_label = ""
                     break
                 i = i + 1
             if should_exit:
@@ -280,6 +348,8 @@ impl JsInterpreter:
     # For loop
     # Note: var declarations in init execute in parent env (JS var is function-scoped)
     me exec_for(init: JsStatement, cond: JsExpression, update: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
         match init:
             JsStatement.Block(stmts):
                 # Several declarators (`let i = 0, j = 1`) share the loop's
@@ -306,11 +376,16 @@ impl JsInterpreter:
                     should_exit = true
                     break
                 if self.control_break:
-                    self.control_break = false
+                    if self.break_label == "":
+                        self.control_break = false
                     should_exit = true
                     break
                 if self.control_continue:
+                    if self.break_label != "" and self.break_label != my_label:
+                        should_exit = true
+                        break
                     self.control_continue = false
+                    self.break_label = ""
                     break
                 i = i + 1
             if should_exit:
@@ -353,7 +428,7 @@ impl JsInterpreter:
         # If exception was thrown, execute catch body
         if self.control_thrown and catch_body.len() > 0:
             self.control_thrown = false
-            val caught_value = self.thrown_value
+            val caught_value = self._caught_error_value(self.thrown_value)
             self.thrown_value = JsValue.Undefined
             val catch_env = self.env_stack.create_env(env)
             if catch_param != "":
@@ -398,51 +473,61 @@ impl JsInterpreter:
 
         Ok(result)
 
-    # Switch statement
+    # Switch statement. Every `case` test runs first (in order); `default`
+    # is the entry point only when none matches, wherever it appears, and
+    # execution falls through from the entry clause onward.
     me exec_switch(discriminant: JsExpression, cases: [SwitchCase], env: i64) -> JsBrowserResult<JsValue>:
         val disc_val = self.eval_expression(discriminant, env)?
         var result = JsValue.Undefined
-        var matched = false
         var should_exit = false
-        var ci = 0
         val case_count = cases.len()
+        var start = -1
+        var default_index = -1
+        var ti = 0
+        while ti < case_count and start < 0:
+            if val Some(test) = cases[ti].test:
+                val test_val = self.eval_expression(test, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                if strict_equals(disc_val, test_val):
+                    start = ti
+            elif default_index < 0:
+                default_index = ti
+            ti = ti + 1
+        if start < 0:
+            start = default_index
+        if start < 0:
+            return Ok(result)
+        var ci = start
         while ci < case_count:
             val sc = cases[ci]
-            if not matched:
-                if val Some(test) = sc.test:
-                    val test_val = self.eval_expression(test, env)?
-                    if strict_equals(disc_val, test_val):
-                        matched = true
-                else:
-                    # default clause
-                    matched = true
-            if matched:
-                val case_env = self.env_stack.create_env(env)
-                var si = 0
-                val slen = sc.consequent.len()
-                while si < slen:
-                    val stmt_result = self.exec_statement(sc.consequent[si], case_env)?
-                    if self.control_break:
+            val case_env = self.env_stack.create_env(env)
+            var si = 0
+            val slen = sc.consequent.len()
+            while si < slen:
+                val stmt_result = self.exec_statement(sc.consequent[si], case_env)?
+                if self.control_break:
+                    if self.break_label == "":
                         self.control_break = false
-                        should_exit = true
-                        break
-                    result = stmt_result
-                    if self.control_return or self.control_thrown:
-                        should_exit = true
-                        break
-                    if self.control_continue:
-                        should_exit = true
-                        break
-                    si = si + 1
-                if should_exit:
+                    should_exit = true
                     break
-            ci = ci + 1
+                result = stmt_result
+                if self.control_return or self.control_thrown:
+                    should_exit = true
+                    break
+                if self.control_continue:
+                    should_exit = true
+                    break
+                si = si + 1
             if should_exit:
                 break
+            ci = ci + 1
         Ok(result)
 
     # For-in loop: iterate object keys
     me exec_for_in(binding: text, object: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
         val obj_val = self.eval_expression(object, env)?
         var result = JsValue.Undefined
         var should_exit = false
@@ -464,11 +549,16 @@ impl JsInterpreter:
                                 should_exit = true
                                 break
                             if self.control_break:
-                                self.control_break = false
+                                if self.break_label == "":
+                                    self.control_break = false
                                 should_exit = true
                                 break
                             if self.control_continue:
+                                if self.break_label != "" and self.break_label != my_label:
+                                    should_exit = true
+                                    break
                                 self.control_continue = false
+                                self.break_label = ""
                                 break
                             bi = bi + 1
                         if should_exit:
@@ -482,7 +572,16 @@ impl JsInterpreter:
 
     # For-of loop: iterate array elements
     me exec_for_of(binding: text, iterable: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
-        val iter_val = self.eval_expression(iterable, env)?
+        val my_label = self.pending_loop_label
+        self.pending_loop_label = ""
+        var iter_val = self.eval_expression(iterable, env)?
+        # Strings, Map and Set iterate through their iteration values.
+        match iter_val:
+            JsValue.Array(_): pass_dn
+            _:
+                val iter_items = self._js_iteration_values(iter_val, env)?
+                if val Some(items) = iter_items:
+                    iter_val = JsValue.Array(id: self._js_array_from(items))
         var result = JsValue.Undefined
         var should_exit = false
         match iter_val:
@@ -501,11 +600,16 @@ impl JsInterpreter:
                             should_exit = true
                             break
                         if self.control_break:
-                            self.control_break = false
+                            if self.break_label == "":
+                                self.control_break = false
                             should_exit = true
                             break
                         if self.control_continue:
+                            if self.break_label != "" and self.break_label != my_label:
+                                should_exit = true
+                                break
                             self.control_continue = false
+                            self.break_label = ""
                             break
                         bi = bi + 1
                     if should_exit:
@@ -545,11 +649,16 @@ impl JsInterpreter:
                                 should_exit = true
                                 break
                             if self.control_break:
-                                self.control_break = false
+                                if self.break_label == "":
+                                    self.control_break = false
                                 should_exit = true
                                 break
                             if self.control_continue:
+                                if self.break_label != "" and self.break_label != my_label:
+                                    should_exit = true
+                                    break
                                 self.control_continue = false
+                                self.break_label = ""
                                 break
                             bi = bi + 1
                         if should_exit:
@@ -557,7 +666,7 @@ impl JsInterpreter:
                     self.set_object_property(id, "__simple_stream_cursor", JsValue.Number(v: (cursor + i).to_f64()))
                     self.set_object_property(id, "readableLength", JsValue.Number(v: (length - i).to_f64()))
                 else:
-                    self.logger.warn("for...of requires an iterable")
+                    return self.exec_for_of_iterator(binding, iter_val, body, env)
             _:
                 self.logger.warn("for...of requires an iterable")
         Ok(result)
@@ -570,6 +679,14 @@ impl JsInterpreter:
         Ok(value)
 
     # Class declaration — register constructor and methods as functions on a prototype object
+    # A class member: an accessor (`__simple_get_x` / `__simple_set_x`) is a
+    # hidden slot that turns accessor lookup on; a method is a hidden
+    # (non-enumerable) slot like any built-in prototype method.
+    me _define_class_member(target_id: i64, key: text, value: JsValue):
+        if key.starts_with("__simple_get_") or key.starts_with("__simple_set_"):
+            self.has_accessors = true
+        self._set_hidden_property(target_id, key, value)
+
     me exec_class_decl(name: text, parent_name: text, constructor: JsStatement, methods: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
         # Create the prototype object
         val proto_id = self.create_object()
@@ -588,6 +705,8 @@ impl JsInterpreter:
                         self.set_object_property(proto_id, "__proto__", JsValue.Object(id: parent_proto))
 
         # Register methods on the prototype
+        var static_keys: [text] = []
+        var static_fns: [i64] = []
         var mi = 0
         val mlen = methods.len()
         while mi < mlen:
@@ -595,9 +714,20 @@ impl JsInterpreter:
             match method:
                 JsStatement.FnDecl(mname, mparams, mbody):
                     val fn_id = self.functions.len()
-                    val js_fn = JsFunction(name: mname, params: mparams, body: mbody, closure_env: env, is_arrow: false)
+                    val js_fn = JsFunction(name: _js_class_member_base_name(mname), params: mparams, body: mbody, closure_env: env, is_arrow: false)
                     self.functions.push(js_fn)
-                    self.set_object_property(proto_id, mname, JsValue.Function(id: fn_id))
+                    if mname.starts_with("__simple_sfield_"):
+                        static_keys.push("=" + mname.substring(16, mname.byte_len()))
+                        static_fns.push(fn_id)
+                    elif mname.starts_with("__simple_static_"):
+                        static_keys.push(mname.substring(16, mname.byte_len()))
+                        static_fns.push(fn_id)
+                    elif mname == "__simple_fields":
+                        # Instance field step, hidden on the class (_js_init_fields).
+                        static_keys.push(mname)
+                        static_fns.push(fn_id)
+                    else:
+                        self._define_class_member(proto_id, mname, JsValue.Function(id: fn_id))
                 _: pass_dn
             mi = mi + 1
 
@@ -611,8 +741,32 @@ impl JsInterpreter:
                 self._register_class_proto(ctor_id, proto_id)
                 val class_val = JsValue.Function(id: ctor_id)
                 self.env_stack.define_var(env, name, class_val)
+                # Static methods, accessors and fields live on the class itself.
+                val class_props_id = self._js_prop_id_w(class_val)
+                var si = 0
+                while si < static_keys.len():
+                    val skey = static_keys[si]
+                    if skey.starts_with("="):
+                        val init_val = self._invoke_function_with_this(static_fns[si], [], env, class_val)?
+                        if self.control_thrown:
+                            return Ok(JsValue.Undefined)
+                        self.set_object_property(class_props_id, skey.substring(1, skey.byte_len()), init_val)
+                    else:
+                        self._define_class_member(class_props_id, skey, JsValue.Function(id: static_fns[si]))
+                    si = si + 1
                 return Ok(class_val)
             _: pass_dn
         Ok(JsValue.Undefined)
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+
+# `__simple_static___simple_get_x` -> `x`: the name a member function reports.
+fn _js_class_member_base_name(key: text) -> text:
+    var k = key
+    if k.starts_with("__simple_sfield_"):
+        k = k.substring(16, k.byte_len())
+    if k.starts_with("__simple_static_"):
+        k = k.substring(16, k.byte_len())
+    if k.starts_with("__simple_get_") or k.starts_with("__simple_set_"):
+        k = k.substring(13, k.byte_len())
+    k

@@ -5,7 +5,7 @@
 # identity case (plan doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md
 # section 4). Anything else in a diff of the two is a review failure.
 use std.spec.*
-use std.gc_async_mut.async_core.{AsyncError, Poll}
+use std.gc_async_mut.async_core.{AsyncError, Poll, CancellationToken, cancellation_registry_capacity, cancellation_registry_live_count}
 use std.gc_async_mut.async_host.future.{HostFuture}
 use std.gc_async_mut.async_host.promise.{HostPromise}
 use std.gc_async_mut.async_host.handle.{HostTaskHandle}
@@ -15,7 +15,7 @@ use std.gc_async_mut.async_host.waker.{Context, Waker}
 use std.gc_async_mut.async_host.unordered.{HostFuturesUnordered}
 use std.gc_async_mut.async_host.joinset.{HostJoinSet}
 use std.gc_async_mut.async_host.{HostFuture as PackageFuture, HostRuntime as PackageRuntime}
-use std.gc_async_mut.async.cancellation.{CancellationToken, cancellation_registry_capacity, cancellation_registry_live_count}
+use std.nogc_async_mut.thread_sffi.{thread_current_id, thread_sleep}
 use std.nogc_async_mut.async_host.future.{HostFuture as NogcHostFuture}
 
 var scenario_visits: i64 = 0
@@ -52,6 +52,22 @@ fn poll_timeout(future: HostFuture<Result<i64, AsyncError>>) -> text:
         case Poll.Ready(Err(AsyncError.Timeout)): "timeout"
         case Poll.Ready(Err(_)): "other-error"
         case Poll.Pending: "pending"
+
+fn worker_thread_id() -> i64:
+    thread_current_id()
+
+fn slow_panicking_worker_task() -> i64:
+    thread_sleep(200)
+    panic("cancelled worker boom")
+    0
+
+fn short_worker_task() -> i64:
+    thread_sleep(30)
+    7
+
+fn slow_worker_task() -> i64:
+    thread_sleep(300)
+    7
 
 describe "async_host shared scenarios":
     it "polls a ready future as Ready and a pending one as Pending":
@@ -255,6 +271,107 @@ describe "async_host shared scenarios":
             set.try_join_next()
             guard = guard + 1
         expect(set.is_empty()).to_be(true)
+
+    it "runs a multi-threaded runtime's tasks on worker threads within its budget":
+        var runtime = HostRuntime.multi_threaded(2)
+        val owner = thread_current_id()
+        val first = runtime.run_task(worker_thread_id)
+        val second = runtime.run_task(scenario_task)
+        val third = runtime.run_task(worker_thread_id)
+        val failed = runtime.run_result_task(failing_task)
+        val first_id = runtime.block_on(first.join())
+        expect(first_id == owner).to_be(false)
+        expect(runtime.block_on(second.join())).to_equal(5)
+        expect(runtime.block_on(third.join()) == owner).to_be(false)
+        runtime.run()
+        match failed.try_join_result():
+            case Some(Err(AsyncError.JoinError(message))): expect(message).to_equal("scenario failure")
+            case _: expect("failed worker result").to_equal("Some(Err(JoinError))")
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+
+    it "releases the worker slot of a task cancelled while its worker runs":
+        var runtime = HostRuntime.multi_threaded(1)
+        var slow = runtime.run_task(slow_worker_task)
+        runtime.scheduler.run_one()
+        expect(runtime.worker_budget.in_flight).to_equal(1)
+        slow.cancel()
+        thread_sleep(700)
+        var step: i64 = 0
+        while step < 8:
+            runtime.scheduler.run_one()
+            step = step + 1
+        expect(slow.is_finished()).to_be(true)
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+        val next = runtime.run_task(scenario_task)
+        var steps: i64 = 0
+        while steps < 3000 and not next.is_finished():
+            runtime.scheduler.run_one()
+            steps = steps + 1
+        expect(next.is_finished()).to_be(true)
+        expect(next.try_join().unwrap_or(-1)).to_equal(5)
+
+    it "keeps a cancelled task's still-running worker inside the thread budget":
+        var runtime = HostRuntime.multi_threaded(1)
+        var slow = runtime.run_task(slow_worker_task)
+        runtime.scheduler.run_one()
+        expect(runtime.worker_budget.in_flight).to_equal(1)
+        slow.cancel()
+        runtime.scheduler.run_one()
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+        val next = runtime.run_task(scenario_task)
+        var early: i64 = 0
+        while early < 4:
+            runtime.scheduler.run_one()
+            early = early + 1
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+        expect(next.is_finished()).to_be(false)
+        expect(runtime.worker_budget.detached.len()).to_equal(1)
+        var steps: i64 = 0
+        while steps < 3000 and not next.is_finished():
+            runtime.scheduler.run_one()
+            steps = steps + 1
+        expect(next.is_finished()).to_be(true)
+        expect(next.try_join().unwrap_or(-1)).to_equal(5)
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+        expect(runtime.worker_budget.detached.len()).to_equal(0)
+
+    it "reaps a cancelled worker whose body panicked without raising into the next task":
+        var runtime = HostRuntime.multi_threaded(1)
+        var doomed = runtime.run_task(slow_panicking_worker_task)
+        runtime.scheduler.run_one()
+        doomed.cancel()
+        runtime.scheduler.run_one()
+        expect(runtime.worker_budget.detached.len()).to_equal(1)
+        thread_sleep(500)
+        val next = runtime.run_task(scenario_task)
+        var steps: i64 = 0
+        while steps < 3000 and not next.is_finished():
+            runtime.scheduler.run_one()
+            steps = steps + 1
+        expect(next.is_finished()).to_be(true)
+        expect(next.try_join().unwrap_or(-1)).to_equal(5)
+        expect(runtime.worker_budget.detached.len()).to_equal(0)
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+
+    it "passes a freed slot on when the woken waiter is cancelled before its poll":
+        var runtime = HostRuntime.multi_threaded(1)
+        val first = runtime.run_task(short_worker_task)
+        var second = runtime.run_task(scenario_task)
+        val third = runtime.run_task(scenario_task)
+        var steps: i64 = 0
+        while steps < 3000 and not first.is_finished():
+            runtime.scheduler.run_one()
+            steps = steps + 1
+        second.cancel()
+        var more: i64 = 0
+        while more < 400 and not third.is_finished():
+            runtime.scheduler.run_one()
+            thread_sleep(1)
+            more = more + 1
+        expect(third.is_finished()).to_be(true)
+        expect(third.try_join().unwrap_or(-1)).to_equal(5)
+        expect(runtime.worker_budget.waiters.len()).to_equal(0)
+        expect(runtime.worker_budget.in_flight).to_equal(0)
 
     it "exposes the package facade names":
         val ready: HostFuture<i64> = PackageFuture<i64>.ready(4)

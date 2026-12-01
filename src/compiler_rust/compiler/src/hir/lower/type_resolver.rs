@@ -186,6 +186,9 @@ impl Lowerer {
         field: &str,
         include_bitfields: bool,
     ) -> Option<(usize, TypeId)> {
+        if self.blind_field_candidate_has_vtable_header(field) {
+            return None;
+        }
         let local = self.resolve_unambiguous_local_field_info(field, include_bitfields);
         let global = self.resolve_global_field_info(field);
         let has_local = self.has_local_field_candidate(field, include_bitfields);
@@ -201,6 +204,27 @@ impl Lowerer {
             (None, Some((idx, ty, _, _))) if !has_local => Some((idx, ty)),
             _ => None,
         }
+    }
+
+    /// True when a local struct declaring `field` implements a trait.
+    ///
+    /// Slot agreement is not layout agreement: a trait implementor's instance
+    /// starts with an 8-byte vtable pointer, so its field `i` sits at byte
+    /// `8 * (i + 1)`. A receiver-blind load has no owner for codegen to key
+    /// that shift on (`effective_field_offset` sees `owner_name: None`) and
+    /// emitted `8 * i` -- the previous field, silently (`b.width` of a
+    /// `CompositorBackend` read its `id`). Such a load must fail closed.
+    /// Bug: doc/08_tracking/bug/seed_jit_blind_field_load_ignores_vtable_header_2026-12-01.md
+    pub(super) fn blind_field_candidate_has_vtable_header(&self, field: &str) -> bool {
+        if self.trait_implementor_names.is_empty() {
+            return false;
+        }
+        self.module.types.iter().any(|(_, hir_ty)| match hir_ty {
+            HirType::Struct { name, fields, .. } => {
+                self.trait_implementor_names.contains(name) && fields.iter().any(|(field_name, _)| field_name == field)
+            }
+            _ => false,
+        })
     }
 
     fn instantiate_builtin_generic_enum(&mut self, family: &str, args: &[Type]) -> Option<LowerResult<TypeId>> {

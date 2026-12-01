@@ -1,6 +1,8 @@
 <!-- codex-design -->
 # Centralized Temp and Cache Roots Agent Plan
 
+> **Consolidated architecture:** See [Simple Workspace, Directory, and Release Architecture](../infra/workspace/workspace_directory_release_architecture.md).
+
 ## Frozen shared surface
 
 All agents target these names: `StorageRoots`, `StorageRootResolver`, `StoragePathPolicy`, `ChildStorageEnvironment`, `AtomicArtifactPublisher`, `SafeStorageCleanup`, `StorageReceiptSink`, `SIMPLE_USER_STORAGE_ROOT`, and `SIMPLE_WORKTREE_STORAGE_ROOT`.

@@ -154,12 +154,75 @@ typedef struct {
  * advertise the requested role, a superset of the required capabilities, and
  * the MIR ABI digest the request carries. ABI/size/vtable checks (105) only
  * prove the descriptor is callable, not that it supports this request.
- * Role n is bit (n-1) of descriptor->roles. Target list matching is not done
- * here (targets_wire is a provider-defined list; see the bug doc). */
+ * Role n is bit (n-1) of descriptor->roles. targets_wire (format documented in
+ * simple_backend_plugin_v1.h) must list the request target; a malformed or
+ * empty list never admits. */
+
+/* Lowercased arch component of a target ("x86_64-pc-..." -> "x86_64") with the
+ * aliases backend_target_list_supports_v1 canonicalises; "" when too long. */
+static size_t bridge_target_arch(const uint8_t *s, size_t n, char out[16]) {
+    size_t len = 0;
+    while (len < n && s[len] != '-') ++len;
+    if (len == 0 || len >= 16) return 0;
+    for (size_t i = 0; i < len; ++i)
+        out[i] = (char)((s[i] >= 'A' && s[i] <= 'Z') ? s[i] + 32 : s[i]);
+    out[len] = 0;
+    if (!strcmp(out, "amd64") || !strcmp(out, "x64")) { strcpy(out, "x86_64"); len = 6; }
+    else if (!strcmp(out, "arm64")) { strcpy(out, "aarch64"); len = 7; }
+    return len;
+}
+
+static int bridge_target_equal(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
+    if (an != bn) return 0;
+    for (size_t i = 0; i < an; ++i) {
+        uint8_t x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static int bridge_targets_admit(simple_backend_slice_v1 wire, simple_backend_slice_v1 target) {
+    if (!wire.data || !wire.size || !target.data || !target.size) return 0;
+    char want[16] = {0};
+    size_t want_n = bridge_target_arch(target.data, (size_t)target.size, want);
+    int is_host = bridge_target_equal(target.data, (size_t)target.size, (const uint8_t *)"host", 4);
+    int matched = 0;
+    if (wire.size == 1 && wire.data[0] == '*') return 1;
+    for (size_t at = 0, n = (size_t)wire.size; at < n;) {
+        size_t len = 0, digits = 0;
+        if (wire.data[at] == '0') return 0;
+        while (at < n && wire.data[at] >= '0' && wire.data[at] <= '9' && digits < 5) {
+            len = len * 10 + (size_t)(wire.data[at++] - '0'); ++digits;
+        }
+        if (!digits || digits > 4 || at >= n || wire.data[at] != ':' || !len || len > 4096) return 0;
+        ++at;
+        if (len > n - at) return 0;
+        const uint8_t *entry = wire.data + at;
+        at += len;
+        if (matched) continue;
+        if (len == 1 && entry[0] == '*') { matched = 1; continue; }
+        if (bridge_target_equal(entry, len, (const uint8_t *)"host", 4)) {
+            /* mirrors backend_port.spl: "host" only names a request for "host" */
+            matched = is_host;
+        } else if (bridge_target_equal(entry, len, target.data, (size_t)target.size)) {
+            matched = 1;
+        } else if (want_n) {
+            char have[16] = {0};
+            size_t have_n = bridge_target_arch(entry, len, have);
+            /* an entry without '-' is an arch selector for any triple of that arch */
+            matched = !memchr(entry, '-', len) && have_n && !strcmp(have, want);
+        }
+    }
+    return matched;
+}
+
 static int bridge_descriptor_admits(const simple_backend_descriptor_v1 *d,
                                     const simple_backend_request_v1 *r) {
     if (r->role < 1 || r->role > 2 || !(d->roles & (UINT64_C(1) << (r->role - 1)))) return 0;
     if ((d->capabilities & r->required_capabilities) != r->required_capabilities) return 0;
+    if (!bridge_targets_admit(d->targets_wire, r->target)) return 0;
     if (d->mir_abi_digest.size != r->mir_abi_digest.size) return 0;
     if (d->mir_abi_digest.size &&
         (!d->mir_abi_digest.data || !r->mir_abi_digest.data ||
@@ -307,6 +370,88 @@ int64_t spl_backend_plugin_run_v1(int64_t provider_value,
     }
     int64_t result=bridge_run_loaded(library,&decoded,mir,mir_len);
     if (close_library) bridge_library_close(library);
+    return result;
+}
+
+/* Reports the provider's REAL descriptor so Simple-side admission judges what
+ * the provider advertises instead of a request-derived projection. Provider
+ * argument forms match spl_backend_plugin_run_v1; the vtable ABI is validated
+ * exactly as for run, but no request is needed and no session is opened. */
+static void bridge_put_u32(uint8_t *dst, size_t *at, uint32_t v) {
+    memcpy(dst + *at, &v, 4); *at += 4;
+}
+static void bridge_put_u64(uint8_t *dst, size_t *at, uint64_t v) {
+    memcpy(dst + *at, &v, 8); *at += 8;
+}
+static void bridge_put_slice(uint8_t *dst, size_t *at, simple_backend_slice_v1 s) {
+    bridge_put_u32(dst, at, (uint32_t)s.size);
+    if (s.size) memcpy(dst + *at, s.data, (size_t)s.size);
+    *at += (size_t)s.size;
+}
+
+int64_t spl_backend_plugin_describe_v1(int64_t provider_value) {
+    int64_t provider_len = 0;
+    const uint8_t *provider = boxed_bytes(provider_value, &provider_len);
+    if (!provider || provider_len <= 0) return bridge_envelope(100, 0, NULL, 0, NULL, 0);
+    void *library = NULL;
+    int owns_library = 0;
+    uint32_t provider_magic = 0;
+    if (provider_len >= 4) memcpy(&provider_magic, provider, 4);
+    if (provider_magic == SIMPLE_BACKEND_BRIDGE_PROVIDER_HANDLE_MAGIC_V1) {
+        uint32_t provider_version = 0; uint64_t handle = 0;
+        if (provider_len != SIMPLE_BACKEND_BRIDGE_PROVIDER_HANDLE_SIZE_V1)
+            return bridge_envelope(107, 0, NULL, 0, NULL, 0);
+        memcpy(&provider_version, provider + 4, 4);
+        memcpy(&handle, provider + 8, 8);
+        if (provider_version != SIMPLE_BACKEND_BRIDGE_VERSION_V1 || !handle)
+            return bridge_envelope(107, 0, NULL, 0, NULL, 0);
+        library = (void *)(uintptr_t)handle;
+    } else {
+        char *path = (char *)malloc((size_t)provider_len + 1);
+        if (!path) return bridge_envelope(101, 0, NULL, 0, NULL, 0);
+        memcpy(path, provider, (size_t)provider_len); path[provider_len] = 0;
+        library = bridge_library_open(path);
+        free(path);
+        if (!library) return bridge_envelope(103, 0, NULL, 0, NULL, 0);
+        owns_library = 1;
+    }
+    int64_t result;
+    simple_backend_plugin_entry_v1_fn entry = bridge_library_entry(library);
+    const simple_backend_descriptor_v1 *d = entry ? entry() : NULL;
+    if (!entry) {
+        result = bridge_envelope(104, 0, NULL, 0, NULL, 0);
+    } else if (!d || d->abi_version != 1 || d->struct_size < sizeof(*d) || !d->vtable ||
+        d->vtable->abi_version != 1 || d->vtable->struct_size < sizeof(*d->vtable) ||
+        !d->vtable->open_session || !d->vtable->compile_module ||
+        !d->vtable->finalize_object || !d->vtable->diagnostics ||
+        !d->vtable->close_session || !d->vtable->release_buffer) {
+        result = bridge_envelope(105, 0, NULL, 0, NULL, 0);
+    } else {
+        const simple_backend_slice_v1 f[5] = {
+            d->provider_identity, d->provider_version, d->build_id,
+            d->mir_abi_digest, d->targets_wire };
+        size_t total = 4 * 5 + 16;
+        int ok = 1;
+        for (int i = 0; i < 5; ++i) {
+            if (f[i].size > UINT32_MAX || (f[i].size && !f[i].data) ||
+                (size_t)f[i].size > SIZE_MAX - total) ok = 0;
+            else total += (size_t)f[i].size;
+        }
+        uint8_t *payload = ok ? (uint8_t *)calloc(1, total) : NULL;
+        if (!payload) {
+            result = bridge_envelope(ok ? 101 : 105, 0, NULL, 0, NULL, 0);
+        } else {
+            size_t at = 0;
+            for (int i = 0; i < 4; ++i) bridge_put_slice(payload, &at, f[i]);
+            bridge_put_u64(payload, &at, d->roles);
+            bridge_put_u64(payload, &at, d->capabilities);
+            bridge_put_slice(payload, &at, f[4]);
+            result = bridge_envelope(0, SIMPLE_BACKEND_RESULT_DESCRIPTOR_V1,
+                                     payload, at, NULL, 0);
+            free(payload);
+        }
+    }
+    if (owns_library) bridge_library_close(library);
     return result;
 }
 

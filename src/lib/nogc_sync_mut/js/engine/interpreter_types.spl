@@ -51,12 +51,16 @@ class Environment:
     bindings: Dict<text, JsValue>
     is_strict: bool
     parent: i64
+    # Argument values of the call that owns this frame, until the script reads
+    # `arguments` and the object is created from them (has_pending_args).
+    pending_args: [JsValue]
+    has_pending_args: bool
 
     fn clone() -> Environment:
-        Environment(bindings: self.bindings, is_strict: self.is_strict, parent: self.parent)
+        Environment(bindings: self.bindings, is_strict: self.is_strict, parent: self.parent, pending_args: self.pending_args, has_pending_args: self.has_pending_args)
 
 fn env_new() -> Environment:
-    Environment(bindings: {}, is_strict: false, parent: -1)
+    Environment(bindings: {}, is_strict: false, parent: -1, pending_args: [], has_pending_args: false)
 
 class EnvironmentStack:
     frames: [Environment]
@@ -114,6 +118,51 @@ impl EnvironmentStack:
         var frame = self.frames[env]
         frame.bindings[name] = value
         self.frames[env] = frame
+
+    # Record the argument values of the call that owns `env`.
+    me set_pending_args(env: i64, values: [JsValue]):
+        if env < 0 or env >= self.frames.len():
+            return
+        var frame = self.frames[env]
+        frame.pending_args = values
+        frame.has_pending_args = true
+        self.frames[env] = frame
+
+    # The nearest frame from `env` outward whose call has not yet had its
+    # `arguments` object created; -1 when a nearer frame binds `arguments`
+    # or no call owns the chain.
+    me pending_args_env(env: i64) -> i64:
+        var current = env
+        var hops = 0
+        val max_hops = self.frames.len()
+        while current >= 0 and current < self.frames.len() and hops <= max_hops:
+            val frame = self.frames[current]
+            if frame.bindings.has("arguments"):
+                return -1
+            if frame.has_pending_args:
+                return current
+            current = frame.parent
+            hops = hops + 1
+        -1
+
+    # Bind the created `arguments` object in `env` and drop the pending values.
+    me bind_arguments(env: i64, value: JsValue):
+        var frame = self.frames[env]
+        frame.bindings["arguments"] = value
+        frame.pending_args = []
+        frame.has_pending_args = false
+        self.frames[env] = frame
+
+    # Drop every frame from `first` on. The caller has shown that nothing can
+    # still name them: frame ids live only in call frames and in
+    # JsFunction.closure_env.
+    me release_from(first: i64):
+        if first < 1 or first >= self.next_id:
+            return
+        while self.frames.len() > first:
+            self.frames.pop()
+            self.env_parent_ids.pop()
+        self.next_id = first
 
     # Walk the parent chain from `env` looking for an existing binding.
     # Returns the env id holding the binding, or -1 if none in the chain.
@@ -204,10 +253,25 @@ fn to_number(v: JsValue) -> f64:
         JsValue.Null: 0.0
         JsValue.Boolean(b): if b: 1.0 else: 0.0
         JsValue.Number(n): n
-        JsValue.String(s): s.parse_f64() ?? js_nan()
+        JsValue.String(s): _js_string_to_number(s)
         JsValue.Object(_): js_nan()
         JsValue.Array(_): 0.0
         JsValue.Function(_): js_nan()
+
+# ECMA-262 StringToNumber: surrounding whitespace is ignored and an empty or
+# blank string is 0 (`+[]` is `+""` is 0, `+" 5 "` is 5).
+fn _js_string_to_number(s: text) -> f64:
+    val fast = s.parse_f64()
+    if val Some(n) = fast:
+        return n
+    val t = s.trim()
+    if t == "":
+        return 0.0
+    if t == "Infinity" or t == "+Infinity":
+        return 1.0 / 0.0
+    if t == "-Infinity":
+        return -1.0 / 0.0
+    t.parse_f64() ?? js_nan()
 
 fn js_remainder(dividend: f64, divisor: f64) -> f64:
     """ECMA-262 Number::remainder: truncated, the result takes the sign of the
@@ -358,8 +422,38 @@ fn strict_equals(a: JsValue, b: JsValue) -> bool:
                 JsValue.Function(bi): ai == bi
                 _: false
 
+# ECMA-262 IsLooselyEqual for primitives (object operands are converted with
+# ToPrimitive by the caller first): null == undefined, and a number, string
+# or boolean pair of different types compares as numbers.
 fn abstract_equals(a: JsValue, b: JsValue) -> bool:
-    strict_equals(a, b)
+    if strict_equals(a, b):
+        return true
+    val a_nullish = _js_is_nullish(a)
+    val b_nullish = _js_is_nullish(b)
+    if a_nullish or b_nullish:
+        return a_nullish and b_nullish
+    if _js_is_number_like(a) and _js_is_number_like(b):
+        match a:
+            JsValue.String(_):
+                match b:
+                    JsValue.String(_): return false
+                    _: pass_dn
+            _: pass_dn
+        return to_number(a) == to_number(b)
+    false
+
+fn _js_is_nullish(v: JsValue) -> bool:
+    match v:
+        JsValue.Undefined: true
+        JsValue.Null: true
+        _: false
+
+fn _js_is_number_like(v: JsValue) -> bool:
+    match v:
+        JsValue.Number(_): true
+        JsValue.String(_): true
+        JsValue.Boolean(_): true
+        _: false
 
 fn _is_array_method(name: text) -> bool:
     name == "push" or name == "pop" or name == "shift" or name == "unshift" or
@@ -541,7 +635,132 @@ export JS_HOST_DOM_MUTATION_MAX_RETAINED_BYTES
 export Environment, EnvironmentStack, CallFrame, JsFunction
 export env_new, env_stack_new, call_frame_new
 export to_number, js_remainder, js_to_string, to_boolean, is_truthy, typeof_value
-export strict_equals, abstract_equals
+export strict_equals, abstract_equals, _js_is_number_like
 export _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val
 export js_parse_int_str, js_parse_float_str, js_math_floor, js_math_ceil, js_math_round
 export js_to_int32, js_to_uint32
+
+# ── Number.prototype formatting (toFixed / toString(radix) / toPrecision /
+# toExponential). Rounding works on the binary value scaled by a power of
+# ten, half away from zero, which matches V8 for every value whose scaled
+# magnitude stays below 2^53.
+
+fn _js_pow10(n: i64) -> f64:
+    var p = 1.0
+    var i = 0
+    while i < n:
+        p = p * 10.0
+        i = i + 1
+    p
+
+fn _js_digits_of_nonneg_int(v: f64) -> text:
+    if v < 1.0:
+        return "0"
+    if v < 9007199254740992.0:
+        return "{f64_to_i64(v)}"
+    val s = js_number_to_string(v)
+    if s.contains("e+"):
+        # 1.2345e+25 -> digits padded with zeros.
+        val parts = s.split("e+")
+        val mant = parts[0].replace(".", "")
+        val exp = parts[1].parse_int() ?? 0
+        val frac_len = if parts[0].contains("."): parts[0].split(".")[1].byte_len() else: 0
+        return mant + "0".repeat(exp - frac_len)
+    s
+
+fn js_number_to_fixed(x: f64, digits: i64) -> text:
+    if x != x:
+        return "NaN"
+    if x >= 1.0e21 or x <= -1.0e21 or x - x != 0.0:
+        return js_number_to_string(x)
+    val neg = x < 0.0
+    val ax = if neg: 0.0 - x else: x
+    val scaled = js_math_floor(ax * _js_pow10(digits) + 0.5)
+    var body = _js_digits_of_nonneg_int(scaled)
+    if digits > 0:
+        if body.byte_len() <= digits:
+            body = "0".repeat(digits - body.byte_len() + 1) + body
+        val cut = body.byte_len() - digits
+        body = body.slice(0, cut) + "." + body.slice(cut, body.byte_len())
+    if neg and scaled > 0.0:
+        return "-" + body
+    body
+
+# Decimal exponent e with 1 <= |x| / 10^e < 10 (x finite, non-zero).
+fn _js_decimal_exponent(ax: f64) -> i64:
+    var e = 0
+    var m = ax
+    while m >= 10.0:
+        m = m / 10.0
+        e = e + 1
+    while m < 1.0:
+        m = m * 10.0
+        e = e - 1
+    e
+
+fn js_number_to_exponential(x: f64, digits: i64) -> text:
+    if x != x or x - x != 0.0:
+        return js_number_to_string(x)
+    val neg = x < 0.0
+    val ax = if neg: 0.0 - x else: x
+    var e = if ax == 0.0: 0 else: _js_decimal_exponent(ax)
+    val scale = if e >= 0: ax / _js_pow10(e) else: ax * _js_pow10(0 - e)
+    var mant = js_number_to_fixed(scale, digits)
+    if mant.starts_with("10"):
+        e = e + 1
+        mant = js_number_to_fixed(scale / 10.0, digits)
+    val sign = if neg: "-" else: ""
+    val esign = if e >= 0: "+" else: "-"
+    val eabs = if e >= 0: e else: 0 - e
+    "{sign}{mant}e{esign}{eabs}"
+
+fn js_number_to_precision(x: f64, precision: i64) -> text:
+    if x != x or x - x != 0.0:
+        return js_number_to_string(x)
+    val ax = if x < 0.0: 0.0 - x else: x
+    if ax == 0.0:
+        return js_number_to_fixed(0.0, precision - 1)
+    var e = _js_decimal_exponent(ax)
+    # Rounding can carry into the next decade (9.99 -> "10.0").
+    val probe = js_number_to_exponential(ax, precision - 1)
+    val ep = probe.split("e")
+    e = ep[1].parse_int() ?? e
+    if e < -6 or e >= precision:
+        return js_number_to_exponential(x, precision - 1)
+    js_number_to_fixed(x, precision - 1 - e)
+
+fn js_number_to_radix(x: f64, radix: i64) -> text:
+    if radix == 10 or radix < 2 or radix > 36:
+        return js_number_to_string(x)
+    if x != x or x - x != 0.0:
+        return js_number_to_string(x)
+    val digit_chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    val neg = x < 0.0
+    val ax = if neg: 0.0 - x else: x
+    var int_part = js_math_floor(ax)
+    var frac = ax - int_part
+    var int_text = ""
+    if int_part == 0.0:
+        int_text = "0"
+    val r = radix.to_f64()
+    while int_part >= 1.0:
+        val q = js_math_floor(int_part / r)
+        val dgt = f64_to_i64(int_part - q * r)
+        int_text = digit_chars.slice(dgt, dgt + 1) + int_text
+        int_part = q
+    var frac_text = ""
+    # Powers of two terminate exactly; others stop at 52 digits like V8's cap.
+    var guard = 0
+    val limit = if radix == 2 or radix == 4 or radix == 8 or radix == 16 or radix == 32: 1100 else: 52
+    while frac > 0.0 and guard < limit:
+        frac = frac * r
+        val dgt = f64_to_i64(js_math_floor(frac))
+        frac_text = frac_text + digit_chars.slice(dgt, dgt + 1)
+        frac = frac - dgt.to_f64()
+        guard = guard + 1
+    val sign = if neg: "-" else: ""
+    if frac_text == "":
+        return sign + int_text
+    sign + int_text + "." + frac_text
+
+export js_number_to_string, js_number_to_fixed, js_number_to_exponential, js_number_to_precision, js_number_to_radix

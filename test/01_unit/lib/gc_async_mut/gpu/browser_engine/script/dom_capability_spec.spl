@@ -1,0 +1,464 @@
+# DomCapabilityContext: typed DOM operations with an authority check and
+# incremental mutation records, shared by page-script engines.
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_attr, be_dom_has_attr, be_dom_get_text_content}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
+    DomCapabilityContext, DomCapabilitySet,
+    DOM_OP_GET_ATTRIBUTE, DOM_OP_SET_ATTRIBUTE, DOM_OP_REMOVE_ATTRIBUTE,
+    DOM_OP_GET_TEXT, DOM_OP_SET_TEXT, DOM_OP_INSERT_CHILD, DOM_OP_REMOVE_CHILD,
+    DOM_AUTHORITY_READ, DOM_AUTHORITY_MUTATE, dom_op_authority
+}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _dc_node() -> BeDomNode:
+    val root = html_tree_builder_build("<html><body><div id='box' title='t' hidden=''>x</div></body></html>")
+    be_dom_find_by_id(root, "box").unwrap()
+
+fn _dc_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='box' title='t'>x</div></body></html>"), true)
+    vm
+
+describe "DomCapabilityContext":
+    it "declares read or mutate authority per operation":
+        expect(dom_op_authority(DOM_OP_GET_ATTRIBUTE)).to_equal(DOM_AUTHORITY_READ)
+        expect(dom_op_authority(DOM_OP_SET_ATTRIBUTE)).to_equal(DOM_AUTHORITY_MUTATE)
+        expect(dom_op_authority(DOM_OP_REMOVE_ATTRIBUTE)).to_equal(DOM_AUTHORITY_MUTATE)
+        expect(dom_op_authority(9999)).to_equal(0)
+
+    it "sets an attribute and records the mutation by node handle and name":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val node = _dc_node()
+        val next = ctx.set_attribute(node, "data-k", "v")
+        expect(be_dom_get_attr(next, "data-k")).to_equal("v")
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_SET_ATTRIBUTE)
+        expect(ctx.mutations[0].node_id).to_equal(node.node_id)
+        expect(ctx.mutations[0].name).to_equal("data-k")
+        expect(ctx.denied).to_equal("")
+
+    it "records nothing when the value does not change":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val next = ctx.set_attribute(_dc_node(), "title", "t")
+        expect(be_dom_get_attr(next, "title")).to_equal("t")
+        expect(ctx.mutations.len()).to_equal(0)
+
+    it "refuses a mutation without mutate authority and leaves the node alone":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val next = ctx.set_attribute(_dc_node(), "data-k", "v")
+        expect(be_dom_has_attr(next, "data-k")).to_equal(false)
+        expect(ctx.mutations.len()).to_equal(0)
+        expect(ctx.denied).to_equal("dom-capability-denied: setAttribute")
+        val kept = ctx.remove_attribute(_dc_node(), "title")
+        expect(be_dom_get_attr(kept, "title")).to_equal("t")
+
+    it "reads an attribute and tells absent from present-but-empty":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val node = _dc_node()
+        val title = ctx.get_attribute(node, "title")
+        expect(title.found).to_equal(true)
+        expect(title.value).to_equal("t")
+        val hidden = ctx.get_attribute(node, "hidden")
+        expect(hidden.found).to_equal(true)
+        expect(hidden.value).to_equal("")
+        val missing = ctx.get_attribute(node, "nope")
+        expect(missing.found).to_equal(false)
+        expect(ctx.denied).to_equal("")
+
+    it "refuses a read without read authority":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.none())
+        val got = ctx.get_attribute(_dc_node(), "title")
+        expect(got.found).to_equal(false)
+        expect(got.value).to_equal("")
+        expect(ctx.denied).to_equal("dom-capability-denied: getAttribute")
+
+    it "records a removal only when the attribute was present":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val node = _dc_node()
+        val next = ctx.remove_attribute(node, "title")
+        expect(be_dom_has_attr(next, "title")).to_equal(false)
+        val again = ctx.remove_attribute(next, "title")
+        expect(be_dom_has_attr(again, "title")).to_equal(false)
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_REMOVE_ATTRIBUTE)
+
+describe "SimpleScript VM through the DOM capability":
+    it "publishes a mutation record for setAttribute and removeAttribute":
+        var vm = _dc_vm()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nbox.setAttribute(\"data-k\", \"v\")\nbox.removeAttribute(\"title\")\nprint(box.getAttribute(\"data-k\"))\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["v"])
+        val box = be_dom_find_by_id(vm.dom, "box").unwrap()
+        expect(be_dom_get_attr(box, "data-k")).to_equal("v")
+        expect(be_dom_has_attr(box, "title")).to_equal(false)
+        expect(vm.dom_ctx.mutations.len()).to_equal(2)
+        expect(vm.dom_ctx.mutations[0].name).to_equal("data-k")
+        expect(vm.dom_ctx.mutations[0].node_id).to_equal(box.node_id)
+        expect(vm.dom_ctx.mutations[1].op_id).to_equal(DOM_OP_REMOVE_ATTRIBUTE)
+
+    it "starts each task with an empty mutation list":
+        var vm = _dc_vm()
+        val _ = vm.execute("document.getElementById(\"box\").setAttribute(\"a\", \"1\")\n")
+        expect(vm.dom_ctx.mutations.len()).to_equal(1)
+        val _ = vm.execute("print(document.getElementById(\"box\").getAttribute(\"a\"))\n")
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(vm.logs).to_equal(["1"])
+
+    it "stops a script that mutates without mutate authority":
+        var vm = _dc_vm()
+        vm.dom_ctx.caps = DomCapabilitySet.read_only()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nprint(box.getAttribute(\"title\"))\nbox.setAttribute(\"data-k\", \"v\")\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: dom-capability-denied: setAttribute")
+        expect(vm.logs).to_equal(["t"])
+        expect(be_dom_has_attr(be_dom_find_by_id(vm.dom, "box").unwrap(), "data-k")).to_equal(false)
+
+fn _dc_form_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='box' title='t'>x</div><input id='inp' value='v'></body></html>"), true)
+    vm
+
+val DC_PRELUDE = "val box = document.getElementById(\"box\")\nval inp = document.getElementById(\"inp\")\n"
+
+describe "DomCapabilityContext gates for paths without a typed operation yet":
+    it "admits an untyped mutation only with mutate authority":
+        var full = DomCapabilityContext.new(DomCapabilitySet.all())
+        expect(full.admit_mutation()).to_equal(true)
+        expect(full.denied).to_equal("")
+        var ro = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        expect(ro.admit_mutation()).to_equal(false)
+        expect(ro.denied).to_equal("dom-capability-denied: DOM mutation")
+
+    it "admits a node read only with read authority":
+        var ro = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        expect(ro.admit_read()).to_equal(true)
+        var none = DomCapabilityContext.new(DomCapabilitySet.none())
+        expect(none.admit_read()).to_equal(false)
+        expect(none.denied).to_equal("dom-capability-denied: DOM read")
+
+    it "performs a same-value set when the node carries a resolved render key for it":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        var img = _dc_node()
+        img.set_attr("src", "a.png")
+        img.set_attr("\u0000simple-render-image-src", "resolved-key")
+        val next = ctx.set_attribute(img, "src", "a.png")
+        expect(be_dom_has_attr(next, "\u0000simple-render-image-src")).to_equal(false)
+        expect(ctx.mutations.len()).to_equal(1)
+
+describe "SimpleScript VM: no mutation path bypasses the DOM capability":
+    it "stops every write path under read-only authority and leaves the DOM alone":
+        for line in ["box.id = \"x\"", "box.className = \"y\"", "box.classList.add(\"z\")", "box.style.color = \"blue\"", "inp.value = \"w\"", "inp.disabled = true", "box.textContent = \"q\"", "box.innerHTML = \"<b>q</b>\"", "box.scrollTop = 5", "box.setAttribute(\"data-k\", \"v\")", "box.removeAttribute(\"title\")", "document.title = \"t2\""]:
+            var vm = _dc_form_vm()
+            vm.dom_ctx.caps = DomCapabilitySet.read_only()
+            val ok = vm.execute(DC_PRELUDE + line + "\nprint(\"after\")\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_start_with("SimpleScript: dom-capability-denied:")
+            expect(vm.logs).to_equal([])
+            expect(vm.dom_dirty).to_equal(false)
+            expect(vm.dom_ctx.mutations.len()).to_equal(0)
+            val box = be_dom_find_by_id(vm.dom, "box").unwrap()
+            expect(be_dom_get_attr(box, "title")).to_equal("t")
+            expect(be_dom_has_attr(box, "class")).to_equal(false)
+            expect(be_dom_has_attr(box, "style")).to_equal(false)
+            expect(be_dom_get_text_content(box)).to_equal("x")
+            val inp = be_dom_find_by_id(vm.dom, "inp").unwrap()
+            expect(be_dom_get_attr(inp, "value")).to_equal("v")
+            expect(be_dom_has_attr(inp, "disabled")).to_equal(false)
+            expect(vm.title_dirty).to_equal(false)
+
+    it "stops every read path without read authority":
+        for line in ["print(box.id)", "print(box.className)", "print(box.getAttribute(\"title\"))", "print(box.textContent)", "print(inp.value)"]:
+            var vm = _dc_form_vm()
+            vm.dom_ctx.caps = DomCapabilitySet.none()
+            val ok = vm.execute("val box = document.createElement(\"div\")\nval inp = document.createElement(\"input\")\n" + line + "\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_start_with("SimpleScript: dom-capability-denied:")
+            expect(vm.logs).to_equal([])
+
+    it "records property writes the same way as setAttribute":
+        var vm = _dc_form_vm()
+        val ok = vm.execute(DC_PRELUDE + "box.id = \"box2\"\nbox.className = \"y\"\nbox.classList.add(\"z\")\nbox.style.color = \"blue\"\ninp.value = \"w\"\ninp.disabled = true\n")
+        expect(ok).to_equal(true)
+        var names: [text] = []
+        for m in vm.dom_ctx.mutations:
+            names.push(m.name)
+        expect(names).to_equal(["id", "class", "class", "style", "value", "disabled"])
+        val inp = be_dom_find_by_id(vm.dom, "inp").unwrap()
+        expect(be_dom_get_attr(inp, "value")).to_equal("w")
+        expect(be_dom_has_attr(inp, "disabled")).to_equal(true)
+
+    it "stops every document-level read without read authority":
+        for line in ["print(document.querySelector(\"[title=t]\") != nil)", "print(document.querySelector(\"[title=nope]\") != nil)", "print(document.querySelectorAll(\"div\").len())", "print(document.getElementById(\"box\") != nil)", "print(document.body != nil)", "print(document.title)"]:
+            var vm = _dc_form_vm()
+            vm.dom_ctx.caps = DomCapabilitySet.none()
+            val ok = vm.execute(line + "\n")
+            expect(ok).to_equal(false)
+            expect(vm.error).to_equal("SimpleScript: dom-capability-denied: DOM read")
+            expect(vm.logs).to_equal([])
+
+fn _dc_select_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><select id='sel'><option value='a' selected>A</option><option value='b'>B</option></select></body></html>"), true)
+    vm
+
+describe "SimpleScript VM: select option state goes through the DOM capability":
+    it "records the option selected changes of selectedIndex and value":
+        for line in ["sel.selectedIndex = 1", "sel.value = \"b\""]:
+            var vm = _dc_select_vm()
+            val ok = vm.execute("val sel = document.getElementById(\"sel\")\n" + line + "\nprint(sel.selectedIndex)\n")
+            expect(ok).to_equal(true)
+            expect(vm.logs).to_equal(["1"])
+            var rows: [text] = []
+            for m in vm.dom_ctx.mutations:
+                rows.push("{m.op_id}:{m.name}")
+            expect(rows).to_equal(["{DOM_OP_REMOVE_ATTRIBUTE}:selected", "{DOM_OP_SET_ATTRIBUTE}:selected", "{DOM_OP_SET_ATTRIBUTE}:value"])
+
+    it "leaves option state alone when selecting the already selected option":
+        var vm = _dc_select_vm()
+        val ok = vm.execute("val sel = document.getElementById(\"sel\")\nsel.selectedIndex = 0\nsel.value = \"a\"\n")
+        expect(ok).to_equal(true)
+        var names: [text] = []
+        for m in vm.dom_ctx.mutations:
+            names.push(m.name)
+        expect(names).to_equal(["value"])
+
+fn _dc_list() -> BeDomNode:
+    val root = html_tree_builder_build("<html><body><ul id='list'><li id='a'>A</li><li id='b'>B</li></ul></body></html>")
+    be_dom_find_by_id(root, "list").unwrap()
+
+describe "DomCapabilityContext text operations":
+    it "declares authority for text and tree operations":
+        expect(dom_op_authority(DOM_OP_GET_TEXT)).to_equal(DOM_AUTHORITY_READ)
+        expect(dom_op_authority(DOM_OP_SET_TEXT)).to_equal(DOM_AUTHORITY_MUTATE)
+        expect(dom_op_authority(DOM_OP_INSERT_CHILD)).to_equal(DOM_AUTHORITY_MUTATE)
+        expect(dom_op_authority(DOM_OP_REMOVE_CHILD)).to_equal(DOM_AUTHORITY_MUTATE)
+
+    it "reads text content with read authority and refuses without":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        expect(ctx.get_text(_dc_node())).to_equal("x")
+        var none = DomCapabilityContext.new(DomCapabilitySet.none())
+        expect(none.get_text(_dc_node())).to_equal("")
+        expect(none.denied).to_equal("dom-capability-denied: textContent")
+
+    it "replaces an element's children with one text node and records it":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val next = ctx.set_text(list, "plain", 9001)
+        expect(be_dom_get_text_content(next)).to_equal("plain")
+        expect(next.children.len()).to_equal(1)
+        expect(next.children[0].node_id).to_equal(9001)
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_SET_TEXT)
+        expect(ctx.mutations[0].node_id).to_equal(list.node_id)
+
+    it "records nothing when the text is already the only child":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val node = _dc_node()
+        val old_child_id = node.children[0].node_id
+        val next = ctx.set_text(node, "x", 9002)
+        expect(next.children[0].node_id).to_equal(old_child_id)
+        expect(ctx.mutations.len()).to_equal(0)
+
+    it "empties an element when the text is empty":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val next = ctx.set_text(_dc_node(), "", 9003)
+        expect(next.children.len()).to_equal(0)
+        expect(ctx.mutations.len()).to_equal(1)
+
+    it "refuses a text write without mutate authority":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val next = ctx.set_text(_dc_node(), "changed", 9004)
+        expect(be_dom_get_text_content(next)).to_equal("x")
+        expect(ctx.mutations.len()).to_equal(0)
+        expect(ctx.denied).to_equal("dom-capability-denied: textContent")
+
+describe "DomCapabilityContext tree operations":
+    it "appends a child, sets its parent and records parent and child handles":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val item = BeDomNode.text_node(9100, "C")
+        val next = ctx.insert_child(list, item, -1)
+        expect(next.children.len()).to_equal(3)
+        expect(next.children[2].node_id).to_equal(9100)
+        expect(next.children[2].parent_id).to_equal(list.node_id)
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_INSERT_CHILD)
+        expect(ctx.mutations[0].node_id).to_equal(list.node_id)
+        expect(ctx.mutations[0].related_id).to_equal(9100)
+
+    it "inserts before a reference child and appends when the reference is not a child":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val b_id = list.children[1].node_id
+        val before_b = ctx.insert_child(list, BeDomNode.text_node(9101, "X"), b_id)
+        expect(before_b.children[1].node_id).to_equal(9101)
+        expect(before_b.children[2].node_id).to_equal(b_id)
+        val appended = ctx.insert_child(list, BeDomNode.text_node(9102, "Y"), 777777)
+        expect(appended.children[2].node_id).to_equal(9102)
+
+    it "removes a child and records it only when it was a child":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val a_id = list.children[0].node_id
+        val next = ctx.remove_child(list, a_id)
+        expect(next.children.len()).to_equal(1)
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_REMOVE_CHILD)
+        expect(ctx.mutations[0].related_id).to_equal(a_id)
+        val again = ctx.remove_child(next, a_id)
+        expect(again.children.len()).to_equal(1)
+        expect(ctx.mutations.len()).to_equal(1)
+
+    it "refuses tree changes without mutate authority":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val list = _dc_list()
+        expect(ctx.insert_child(list, BeDomNode.text_node(9103, "Z"), -1).children.len()).to_equal(2)
+        expect(ctx.denied).to_equal("dom-capability-denied: appendChild")
+        expect(ctx.remove_child(list, list.children[0].node_id).children.len()).to_equal(2)
+        expect(ctx.mutations.len()).to_equal(0)
+
+describe "SimpleScript VM text and tree through the DOM capability":
+    it "publishes records for textContent, appendChild and removeChild":
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(html_tree_builder_build("<html><body><ul id='list'><li id='a'>A</li></ul><p id='out'>old</p></body></html>"), true)
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nval out = document.getElementById(\"out\")\nout.textContent = \"new\"\nval li = document.createElement(\"li\")\nlist.appendChild(li)\nlist.removeChild(document.getElementById(\"a\"))\nprint(out.textContent)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["new"])
+        val list = be_dom_find_by_id(vm.dom, "list").unwrap()
+        expect(list.children.len()).to_equal(1)
+        expect(list.children[0].tag_name).to_equal("li")
+        var ops: [i64] = []
+        for m in vm.dom_ctx.mutations:
+            ops.push(m.op_id)
+        expect(ops).to_equal([DOM_OP_SET_TEXT, DOM_OP_INSERT_CHILD, DOM_OP_REMOVE_CHILD])
+        expect(vm.dom_ctx.mutations[1].node_id).to_equal(list.node_id)
+        expect(vm.dom_ctx.mutations[1].related_id).to_equal(list.children[0].node_id)
+
+    it "stops a script that writes text without mutate authority":
+        var vm = _dc_vm()
+        vm.dom_ctx.caps = DomCapabilitySet.read_only()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nprint(box.textContent)\nbox.textContent = \"changed\"\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: dom-capability-denied: DOM mutation")
+        expect(vm.logs).to_equal(["x"])
+        expect(be_dom_get_text_content(be_dom_find_by_id(vm.dom, "box").unwrap())).to_equal("x")
+
+    it "stops a script that appends a child without mutate authority":
+        var vm = _dc_vm()
+        vm.dom_ctx.caps = DomCapabilitySet.read_only()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nbox.appendChild(document.createElement(\"span\"))\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: dom-capability-denied: appendChild")
+        expect(vm.logs).to_equal([])
+
+    it "keeps a created node detached when appending it is refused":
+        var vm = _dc_vm()
+        vm.dom_ctx.caps = DomCapabilitySet.read_only()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nval s = document.createElement(\"span\")\nbox.appendChild(s)\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: dom-capability-denied: appendChild")
+        expect(vm.staged_nodes.len()).to_equal(1)
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+
+fn _dc_tree_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><ul id='list'><li id='a'>A</li><li id='b'>B</li></ul><p id='out'>old</p></body></html>"), true)
+    vm
+
+fn _dc_tree_unchanged(vm: SimpleScriptDomVm) -> bool:
+    val list_opt = be_dom_find_by_id(vm.dom, "list")
+    if list_opt.is_none():
+        return false
+    val list = list_opt.unwrap()
+    if list.children.len() != 2:
+        return false
+    if be_dom_get_attr(list.children[0], "id") != "a" or be_dom_get_attr(list.children[1], "id") != "b":
+        return false
+    val out_opt = be_dom_find_by_id(vm.dom, "out")
+    if out_opt.is_none():
+        return false
+    be_dom_get_text_content(out_opt.unwrap()) == "old"
+
+describe "SimpleScript VM refuses an insert that would make a cycle":
+    it "throws HierarchyRequestError when appending an ancestor into its descendant":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nval a = document.getElementById(\"a\")\na.appendChild(list)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: appendChild")
+        expect(vm.logs).to_equal([])
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+    it "throws HierarchyRequestError when appending a node into itself":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nlist.appendChild(list)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: appendChild")
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+    it "throws HierarchyRequestError when appending a leaf element into itself":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val out = document.getElementById(\"out\")\nout.appendChild(out)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: appendChild")
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+    it "throws HierarchyRequestError when inserting an ancestor before a node in its subtree":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nval a = document.getElementById(\"a\")\na.insertBefore(list, a)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: insertBefore")
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+    it "still moves a sibling, which is not an ancestor of the parent":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nlist.appendChild(document.getElementById(\"a\"))\n")
+        expect(ok).to_equal(true)
+        val list = be_dom_find_by_id(vm.dom, "list").unwrap()
+        expect(list.children.len()).to_equal(2)
+        expect(be_dom_get_attr(list.children[0], "id")).to_equal("b")
+        expect(be_dom_get_attr(list.children[1], "id")).to_equal("a")
+        var ops: [i64] = []
+        for m in vm.dom_ctx.mutations:
+            ops.push(m.op_id)
+        expect(ops).to_equal([DOM_OP_REMOVE_CHILD, DOM_OP_INSERT_CHILD])
+
+    it "refuses a cycle made after an earlier insert in the same script":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nval a = document.getElementById(\"a\")\nval li = document.createElement(\"li\")\na.appendChild(li)\nli.appendChild(list)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: appendChild")
+        expect(vm.logs).to_equal([])
+        expect(vm.dom_ctx.mutations.len()).to_equal(1)
+        expect(be_dom_find_by_id(vm.dom, "list").unwrap().children.len()).to_equal(2)
+
+    it "refuses a cycle between two created nodes":
+        var vm = _dc_tree_vm()
+        val ok = vm.execute("val d = document.createElement(\"div\")\nval s = document.createElement(\"span\")\nd.appendChild(s)\ns.appendChild(d)\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: HierarchyRequestError: appendChild")
+        expect(vm.logs).to_equal([])
+        expect(_dc_tree_unchanged(vm)).to_equal(true)
+
+describe "DomCapabilityContext refuses an insert that would make a cycle":
+    it "refuses inserting a node into its own descendant with no record":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val a = list.children[0]
+        val next = ctx.insert_child(a, list, -1)
+        expect(next.children.len()).to_equal(a.children.len())
+        expect(ctx.denied).to_equal("HierarchyRequestError: appendChild")
+        expect(ctx.mutations.len()).to_equal(0)
+
+    it "refuses inserting a node into itself with no record":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val next = ctx.insert_child(list, list, -1)
+        expect(next.children.len()).to_equal(2)
+        expect(ctx.denied).to_equal("HierarchyRequestError: appendChild")
+        expect(ctx.mutations.len()).to_equal(0)

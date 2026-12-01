@@ -1,0 +1,273 @@
+"""
+JsString: JavaScript code-unit string semantics over validated UTF-8 text.
+
+Design: doc/05_design/lib/text_i18n/web_utf8_text_and_js_code_unit_string.md
+(section 7). Expected values are node v22.14.0 results.
+"""
+
+use std.spec.*
+use std.common.js.types.js_string.{JsString, JsStringShape, js_string_from_text, js_string_from_units, js_string_length, js_string_unit_at, js_string_concat, js_string_slice, js_string_equals, js_string_compare, js_string_index_of, js_string_to_text_lossy, js_string_is_well_formed, js_string_to_text}
+
+fn _u(values: [i64]) -> [u16]:
+    var out: [u16] = []
+    for v in values:
+        out.push(v as u16)
+    out
+
+describe "JsString code-unit semantics":
+    it "counts ASCII in code units on the ASCII shape":
+        val s = js_string_from_text("abc")
+        expect(s.shape == JsStringShape.Ascii).to_equal(true)
+        expect(js_string_length(s)).to_equal(3)
+        expect(js_string_unit_at(s, 1)).to_equal(98)
+        expect(js_string_unit_at(s, 3)).to_equal(-1)
+
+    it "counts BMP characters as one unit":
+        val s = js_string_from_text("aé€")
+        expect(s.shape == JsStringShape.Bmp).to_equal(true)
+        expect(js_string_length(s)).to_equal(3)
+        expect(js_string_unit_at(s, 1)).to_equal(233)
+        expect(js_string_unit_at(s, 2)).to_equal(8364)
+
+    it "counts an astral character as a surrogate pair":
+        val s = js_string_from_text("a😀b")
+        expect(s.shape == JsStringShape.Astral).to_equal(true)
+        expect(js_string_length(s)).to_equal(4)
+        expect(js_string_unit_at(s, 0)).to_equal(97)
+        expect(js_string_unit_at(s, 1)).to_equal(55357)
+        expect(js_string_unit_at(s, 2)).to_equal(56832)
+        expect(js_string_unit_at(s, 3)).to_equal(98)
+        expect(js_string_index_of(s, js_string_from_text("b"), 0)).to_equal(3)
+
+    it "slices by code units":
+        val s = js_string_from_text("a😀b")
+        val tail = js_string_slice(s, 3, 4)
+        expect(js_string_to_text_lossy(tail)).to_equal("b")
+        expect(tail.shape == JsStringShape.Ascii).to_equal(true)
+        val whole = js_string_slice(s, 1, 3)
+        expect(js_string_equals(whole, js_string_from_text("😀"))).to_equal(true)
+
+    it "keeps a lone surrogate produced by cutting a pair":
+        val s = js_string_from_text("a😀b")
+        val hi = js_string_slice(s, 1, 2)
+        expect(js_string_is_well_formed(hi)).to_equal(false)
+        expect(hi.shape == JsStringShape.IllFormed).to_equal(true)
+        expect(js_string_length(hi)).to_equal(1)
+        expect(js_string_unit_at(hi, 0)).to_equal(55357)
+        expect(js_string_to_text_lossy(hi)).to_equal("\u{FFFD}")
+
+    it "round-trips a lone surrogate built from units":
+        val s = js_string_from_units(_u([0xD800]))
+        expect(js_string_length(s)).to_equal(1)
+        expect(js_string_unit_at(s, 0)).to_equal(55296)
+        val joined = js_string_concat(js_string_from_text("x"), js_string_concat(s, js_string_from_text("y")))
+        expect(js_string_length(joined)).to_equal(3)
+        expect(js_string_unit_at(joined, 1)).to_equal(55296)
+        expect(js_string_equals(js_string_slice(joined, 1, 2), s)).to_equal(true)
+
+    it "rejoins a split pair into well-formed text":
+        val hi = js_string_from_units(_u([0xD83D]))
+        val lo = js_string_from_units(_u([0xDE00]))
+        val both = js_string_concat(hi, lo)
+        expect(js_string_is_well_formed(both)).to_equal(true)
+        expect(both.shape == JsStringShape.Astral).to_equal(true)
+        expect(js_string_equals(both, js_string_from_text("😀"))).to_equal(true)
+        expect(js_string_to_text_lossy(both)).to_equal("😀")
+
+    it "canonicalizes well-formed units to text":
+        val s = js_string_from_units(_u([104, 105]))
+        expect(s.shape == JsStringShape.Ascii).to_equal(true)
+        expect(js_string_to_text_lossy(s)).to_equal("hi")
+
+    it "orders by code unit, not by code point":
+        expect(js_string_compare(js_string_from_text("a"), js_string_from_text("b"))).to_equal(-1)
+        expect(js_string_compare(js_string_from_text("b"), js_string_from_text("a"))).to_equal(1)
+        expect(js_string_compare(js_string_from_text("ab"), js_string_from_text("ab"))).to_equal(0)
+        expect(js_string_compare(js_string_from_text("a"), js_string_from_text("ab"))).to_equal(-1)
+        expect(js_string_compare(js_string_from_text("😀"), js_string_from_text("\u{FFFF}"))).to_equal(-1)
+
+    it "leaves Simple text units unchanged":
+        val t = "a😀é"
+        expect(t.len()).to_equal(3)
+        expect(t.byte_len()).to_equal(7)
+        expect(t.index_of("é") ?? -1).to_equal(5)
+        val s = js_string_from_text(t)
+        expect(js_string_length(s)).to_equal(4)
+        expect(js_string_to_text_lossy(s)).to_equal(t)
+        expect(js_string_to_text_lossy(s).byte_len()).to_equal(7)
+
+fn _repeat(unit: text, n: i64) -> text:
+    var parts: [text] = []
+    var i = 0
+    while i < n:
+        parts.push(unit)
+        i = i + 1
+    parts.join("")
+
+describe "JsString astral index":
+    it "builds checkpoints only for astral strings":
+        expect(js_string_from_text("abc").marks.len()).to_equal(0)
+        expect(js_string_from_text("aé€").marks.len()).to_equal(0)
+        val s = js_string_from_text(_repeat("a😀", 200))
+        expect(js_string_length(s)).to_equal(600)
+        expect(s.marks.len()).to_equal(38)
+
+    it "reads every unit of a long astral string":
+        val s = js_string_from_text(_repeat("a😀", 200))
+        var bad = 0
+        var i = 0
+        while i < 600:
+            val want = if i % 3 == 0: 97 else: (if i % 3 == 1: 55357 else: 56832)
+            if js_string_unit_at(s, i) != want:
+                bad = bad + 1
+            i = i + 1
+        expect(bad).to_equal(0)
+        expect(js_string_unit_at(s, 600)).to_equal(-1)
+
+    it "reads units when a checkpoint lands on a low surrogate":
+        val s = js_string_from_text(_repeat("😀", 40))
+        expect(js_string_length(s)).to_equal(80)
+        expect(js_string_unit_at(s, 16)).to_equal(55357)
+        expect(js_string_unit_at(s, 17)).to_equal(56832)
+        val t = js_string_from_text("a" + _repeat("😀", 40))
+        expect(js_string_unit_at(t, 15)).to_equal(55357)
+        expect(js_string_unit_at(t, 16)).to_equal(56832)
+        expect(js_string_unit_at(t, 17)).to_equal(55357)
+        expect(js_string_unit_at(t, 80)).to_equal(56832)
+
+    it "indexes mixed widths":
+        val s = js_string_from_text(_repeat("é€😀z", 30))
+        expect(js_string_length(s)).to_equal(150)
+        expect(js_string_unit_at(s, 100)).to_equal(233)
+        expect(js_string_unit_at(s, 101)).to_equal(8364)
+        expect(js_string_unit_at(s, 102)).to_equal(55357)
+        expect(js_string_unit_at(s, 103)).to_equal(56832)
+        expect(js_string_unit_at(s, 104)).to_equal(122)
+
+    it "keeps the index across concatenation":
+        val a = js_string_from_text(_repeat("😀", 20))
+        val b = js_string_from_text(_repeat("x", 50))
+        val ab = js_string_concat(a, b)
+        expect(js_string_length(ab)).to_equal(90)
+        expect(js_string_unit_at(ab, 39)).to_equal(56832)
+        expect(js_string_unit_at(ab, 40)).to_equal(120)
+        expect(js_string_unit_at(ab, 89)).to_equal(120)
+        val ba = js_string_concat(b, a)
+        expect(ba.shape == JsStringShape.Astral).to_equal(true)
+        expect(js_string_unit_at(ba, 49)).to_equal(120)
+        expect(js_string_unit_at(ba, 50)).to_equal(55357)
+        expect(js_string_unit_at(ba, 89)).to_equal(56832)
+        val bmp = js_string_concat(a, js_string_from_text(_repeat("é", 40)))
+        expect(js_string_unit_at(bmp, 79)).to_equal(233)
+
+    it "slices a long astral string on and off pair boundaries":
+        val s = js_string_from_text(_repeat("a😀", 200))
+        val mid = js_string_slice(s, 300, 306)
+        expect(js_string_to_text_lossy(mid)).to_equal("a😀a😀")
+        expect(mid.shape == JsStringShape.Astral).to_equal(true)
+        val cut = js_string_slice(s, 302, 305)
+        expect(js_string_is_well_formed(cut)).to_equal(false)
+        expect(js_string_length(cut)).to_equal(3)
+        expect(js_string_unit_at(cut, 0)).to_equal(56832)
+        expect(js_string_unit_at(cut, 1)).to_equal(97)
+        expect(js_string_unit_at(cut, 2)).to_equal(55357)
+        expect(js_string_to_text_lossy(js_string_slice(s, 300, 301))).to_equal("a")
+
+    it "finds needles by code unit position":
+        val s = js_string_from_text(_repeat("a😀", 200) + "bé😀c")
+        expect(js_string_index_of(s, js_string_from_text("b"), 0)).to_equal(600)
+        expect(js_string_index_of(s, js_string_from_text("é😀"), 0)).to_equal(601)
+        expect(js_string_index_of(s, js_string_from_text("c"), 0)).to_equal(604)
+        expect(js_string_index_of(s, js_string_from_text("😀"), 2)).to_equal(4)
+        expect(js_string_index_of(s, js_string_from_text("😀"), 1)).to_equal(1)
+        expect(js_string_index_of(s, js_string_from_text("a"), 598)).to_equal(-1)
+        expect(js_string_index_of(s, js_string_from_text("q"), 0)).to_equal(-1)
+        expect(js_string_index_of(s, js_string_from_text(""), 7)).to_equal(7)
+        expect(js_string_index_of(s, js_string_from_text(""), 9999)).to_equal(605)
+        val bmp = js_string_from_text("aé€é")
+        expect(js_string_index_of(bmp, js_string_from_text("é"), 2)).to_equal(3)
+        val lone = js_string_from_units(_u([0xDE00]))
+        expect(js_string_index_of(s, lone, 0)).to_equal(2)
+
+    it "orders astral and BMP text by code unit":
+        val smile = js_string_from_text("😀")
+        expect(js_string_compare(smile, js_string_from_text("\u{E000}"))).to_equal(-1)
+        expect(js_string_compare(js_string_from_text("\u{E000}"), smile)).to_equal(1)
+        expect(js_string_compare(smile, js_string_from_text("\u{D7FF}"))).to_equal(1)
+        expect(js_string_compare(smile, js_string_from_text("😁"))).to_equal(-1)
+        expect(js_string_compare(js_string_from_text("x😀"), js_string_from_text("x😀y"))).to_equal(-1)
+        expect(js_string_compare(js_string_from_text("x😀y"), js_string_from_text("x😀y"))).to_equal(0)
+        expect(js_string_compare(js_string_from_text("é"), js_string_from_text("z"))).to_equal(1)
+        expect(js_string_compare(js_string_from_text("€"), js_string_from_text("é"))).to_equal(1)
+        expect(js_string_compare(js_string_from_units(_u([0xD800])), smile)).to_equal(-1)
+        expect(js_string_compare(js_string_from_units(_u([0xDE00])), smile)).to_equal(1)
+        expect(js_string_compare(js_string_from_units(_u([0xD83D])), smile)).to_equal(-1)
+
+    it "gives a long BMP string checkpoints":
+        val s = js_string_from_text(_repeat("é€", 40000))
+        expect(s.shape == JsStringShape.Bmp).to_equal(true)
+        expect(js_string_length(s)).to_equal(80000)
+        expect(s.marks.len()).to_equal(5000)
+        expect(js_string_unit_at(s, 0)).to_equal(233)
+        expect(js_string_unit_at(s, 79999)).to_equal(8364)
+        expect(js_string_unit_at(s, 12346)).to_equal(233)
+        expect(js_string_index_of(s, js_string_from_text("€é"), 15000)).to_equal(15001)
+        expect(js_string_to_text_lossy(js_string_slice(s, 79998, 80000))).to_equal("é€")
+        val grown = js_string_concat(js_string_from_text(_repeat("é", 65000)), js_string_from_text(_repeat("z", 600)))
+        expect(grown.marks.len()).to_equal(4100)
+        expect(js_string_unit_at(grown, 64999)).to_equal(233)
+        expect(js_string_unit_at(grown, 65599)).to_equal(122)
+
+    it "holds ill-formed content as 16-bit units":
+        val s = js_string_from_units(_u([0x61, 0xDFFF, 0xFFFF]))
+        expect(s.shape == JsStringShape.IllFormed).to_equal(true)
+        expect(js_string_unit_at(s, 1)).to_equal(57343)
+        expect(js_string_unit_at(s, 2)).to_equal(65535)
+        expect(js_string_compare(s, js_string_from_text("a\u{FFFF}"))).to_equal(-1)
+
+    it "keeps a BMP string below the checkpoint threshold on the runtime index":
+        val s = js_string_from_text(_repeat("é€", 10000))
+        expect(s.marks.len()).to_equal(0)
+        expect(js_string_unit_at(s, 19999)).to_equal(8364)
+        expect(js_string_index_of(s, js_string_from_text("€é"), 15000)).to_equal(15001)
+
+    it "orders long strings that differ after a shared prefix":
+        val prefix = _repeat("a😀é", 800)
+        expect(prefix.byte_len()).to_equal(5600)
+        val astral = js_string_from_text(prefix + "😀")
+        val high_bmp = js_string_from_text(prefix + "\u{E000}")
+        expect(js_string_compare(astral, high_bmp)).to_equal(-1)
+        expect(js_string_compare(high_bmp, astral)).to_equal(1)
+        val low_bmp = js_string_from_text(prefix + "é")
+        expect(js_string_compare(astral, low_bmp)).to_equal(1)
+        expect(js_string_compare(low_bmp, astral)).to_equal(-1)
+        expect(js_string_compare(astral, js_string_from_text(prefix))).to_equal(1)
+        expect(js_string_compare(astral, js_string_from_text(prefix + "😀"))).to_equal(0)
+        val mid = _repeat("a😀é", 30)
+        expect(js_string_compare(js_string_from_text(mid + "😀z"), js_string_from_text(mid + "\u{FFFD}"))).to_equal(-1)
+
+    it "does not change the left operand when concatenating":
+        val a = js_string_from_text("a" + _repeat("😀", 20))
+        expect(a.marks.len()).to_equal(3)
+        val c1 = js_string_concat(a, js_string_from_text(_repeat("😀", 10)))
+        val c2 = js_string_concat(a, js_string_from_text("abcdefghijklmnopqrstuvwxyz0123"))
+        expect(a.marks.len()).to_equal(3)
+        expect(c1.marks.len()).to_equal(4)
+        expect(c2.marks.len()).to_equal(5)
+        expect(js_string_unit_at(c2, 48)).to_equal(104)
+        val fresh = js_string_from_text("a" + _repeat("😀", 20) + "abcdefghijklmnopqrstuvwxyz0123")
+        var bad = 0
+        var i = 0
+        while i < js_string_length(c2):
+            if js_string_unit_at(c2, i) != js_string_unit_at(fresh, i):
+                bad = bad + 1
+            i = i + 1
+        expect(bad).to_equal(0)
+        expect(js_string_unit_at(c1, 60)).to_equal(56832)
+
+    it "converts to text only when well-formed":
+        val ok = js_string_to_text(js_string_from_text("a😀é"))
+        expect(ok.is_ok()).to_equal(true)
+        expect(ok.unwrap()).to_equal("a😀é")
+        expect(js_string_to_text(js_string_from_units(_u([0x61, 0xD800]))).is_err()).to_equal(true)
+        expect(js_string_to_text(js_string_concat(js_string_from_units(_u([0xD83D])), js_string_from_units(_u([0xDE00])))).is_ok()).to_equal(true)

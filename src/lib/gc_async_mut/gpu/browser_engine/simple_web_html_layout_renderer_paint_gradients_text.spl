@@ -73,10 +73,16 @@ fn gradient_angle_sin_cos_q16(deg: i32) -> [i64]:
 # Engine2D's shared evaluator (`radial_gradient_pixels`) and blend with the
 # Engine2D `blend`, so the raster, cpu_simd and the Vulkan device agree.
 # `opacity_pct` < 100 scales each colour's alpha.
+fn _fb_radial_gradient_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, geom: [i64], colors: [u32], positions: [i32], opacity_pct: i32, clip: ClipRect) -> [u32]:
+    if geom.len() < 4:
+        return out
+    _fb_gradient_layer_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, BackgroundGradientLayer(radial: true, geom: geom, colors: colors, positions: positions, tile: [], repeat_x: true, repeat_y: true), opacity_pct, clip)
+
 fn fb_radial_gradient_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, geom: [i64], colors: [u32], positions: [i32], opacity_pct: i32, clip: ClipRect) -> [u32]:
     if geom.len() < 4:
         return fb
-    fb_gradient_layer_clip(fb, fbw, fbh, px0, py0, pw, ph, BackgroundGradientLayer(radial: true, geom: geom, colors: colors, positions: positions, tile: [], repeat_x: true, repeat_y: true), opacity_pct, clip)
+    var out = fb
+    _fb_radial_gradient_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, geom, colors, positions, opacity_pct, clip)
 
 # One resolved CSS gradient image layer: a radial ellipse [cx, cy, rx, ry]
 # or a linear gradient line [sx, sy, ex, ey] (Q10 px), with its stops.
@@ -96,8 +102,7 @@ struct BackgroundGradientLayer:
 # (px0, py0, pw, ph) intersected with the clip, with colours from Engine2D's
 # shared evaluators (`radial_gradient_pixels` / `linear_gradient_pixels`)
 # and the Engine2D `blend`, so the raster, cpu_simd and Vulkan agree.
-fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layer: BackgroundGradientLayer, opacity_pct: i32, clip: ClipRect) -> [u32]:
-    var out = fb
+fn _fb_gradient_layer_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layer: BackgroundGradientLayer, opacity_pct: i32, clip: ClipRect) -> [u32]:
     val geom = layer.geom
     if opacity_pct <= 0 or geom.len() < 4:
         return out
@@ -127,7 +132,11 @@ fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw:
     val pixels = gradient_layer_tiled_pixels(x0, y0, w, y1 - y0, layer)
     if pixels.len() == 0:
         return out
-    _fb_blend_pixels(out, fbw, x0, y0, w, y1 - y0, pixels, opacity_pct)
+    _fb_blend_pixels_in_place(out, fbw, x0, y0, w, y1 - y0, pixels, opacity_pct)
+
+fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layer: BackgroundGradientLayer, opacity_pct: i32, clip: ClipRect) -> [u32]:
+    var out = fb
+    _fb_gradient_layer_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, layer, opacity_pct, clip)
 
 # Gradient list on a rounded box (`shape` = [x, y, w, h, tl, tr, br, bl], the
 # painting area with its clip radii): the box colour `base` and every layer
@@ -136,8 +145,7 @@ fn fb_gradient_layer_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw:
 # corner coverage (`gradient_pixels_round_clip`), then blended over the
 # framebuffer -- Chrome clips the whole background once, so stacked layers do
 # not compound the corner coverage.
-fn fb_gradient_layers_round_clip(fb: [u32], fbw: i32, fbh: i32, layers: [BackgroundGradientLayer], base: u32, opacity_pct: i32, clip: ClipRect, shape: [i32]) -> [u32]:
-    var out = fb
+fn _fb_gradient_layers_round_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, layers: [BackgroundGradientLayer], base: u32, opacity_pct: i32, clip: ClipRect, shape: [i32]) -> [u32]:
     if opacity_pct <= 0 or shape.len() != 8:
         return out
     var x0 = if shape[0] > clip.x0: shape[0] else: clip.x0
@@ -163,12 +171,15 @@ fn fb_gradient_layers_round_clip(fb: [u32], fbw: i32, fbh: i32, layers: [Backgro
         if pixels.len() == w * h:
             acc = gradient_layer_stack_over(acc, pixels)
         li = li - 1
-    _fb_blend_pixels(out, fbw, x0, y0, w, h, gradient_pixels_round_clip(acc, x0, y0, w, h, shape), opacity_pct)
+    _fb_blend_pixels_in_place(out, fbw, x0, y0, w, h, gradient_pixels_round_clip(acc, x0, y0, w, h, shape), opacity_pct)
+
+fn fb_gradient_layers_round_clip(fb: [u32], fbw: i32, fbh: i32, layers: [BackgroundGradientLayer], base: u32, opacity_pct: i32, clip: ClipRect, shape: [i32]) -> [u32]:
+    var out = fb
+    _fb_gradient_layers_round_clip_in_place(out, fbw, fbh, layers, base, opacity_pct, clip, shape)
 
 # Composite straight-ARGB `pixels` (w x h at x0, y0, already clipped) over the
 # framebuffer with the Engine2D image rule, alpha scaled by `opacity_pct`.
-fn _fb_blend_pixels(fb: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixels: [u32], opacity_pct: i32) -> [u32]:
-    var out = fb
+fn _fb_blend_pixels_in_place(mut out: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixels: [u32], opacity_pct: i32) -> [u32]:
     val x1 = x0 + w
     val y1 = y0 + h
     var py = y0
@@ -189,6 +200,10 @@ fn _fb_blend_pixels(fb: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixel
             px = px + 1
         py = py + 1
     out
+
+fn _fb_blend_pixels(fb: [u32], fbw: i32, x0: i32, y0: i32, w: i32, h: i32, pixels: [u32], opacity_pct: i32) -> [u32]:
+    var out = fb
+    _fb_blend_pixels_in_place(out, fbw, x0, y0, w, h, pixels, opacity_pct)
 
 # One gradient layer's colours over the pixel rect (x0, y0, w, h), row-major:
 # every tile of its grid (`gradient_tile_spans`) evaluated with the layer's
@@ -407,13 +422,16 @@ fn _gradient_layers_default_position(v: i32) -> bool:
 
 # Paint gradient layers over the painting area (px0, py0, pw, ph) back to
 # front: CSS Backgrounds 3 paints the FIRST listed layer on top.
-fn fb_gradient_layers_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layers: [BackgroundGradientLayer], opacity_pct: i32, clip: ClipRect) -> [u32]:
-    var out = fb
+fn _fb_gradient_layers_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layers: [BackgroundGradientLayer], opacity_pct: i32, clip: ClipRect) -> [u32]:
     var li = layers.len() - 1
     while li >= 0:
-        out = fb_gradient_layer_clip(out, fbw, fbh, px0, py0, pw, ph, layers[li], opacity_pct, clip)
+        out = _fb_gradient_layer_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, layers[li], opacity_pct, clip)
         li = li - 1
     out
+
+fn fb_gradient_layers_clip(fb: [u32], fbw: i32, fbh: i32, px0: i32, py0: i32, pw: i32, ph: i32, layers: [BackgroundGradientLayer], opacity_pct: i32, clip: ClipRect) -> [u32]:
+    var out = fb
+    _fb_gradient_layers_clip_in_place(out, fbw, fbh, px0, py0, pw, ph, layers, opacity_pct, clip)
 
 # True when the box carries a paintable typed radial layer: at least two
 # stops (Chrome rejects a one-stop gradient) and square corners (a rounded
@@ -531,8 +549,7 @@ fn text_decoration_rects(x: i32, y: i32, w: i32, thickness: i32, style: text, co
 # extra column on the right edge — the same synthesis idiom as the per-row
 # italic shift above. Recorded in
 # test/02_integration/rendering/font_weight_bold_raster_spec.spl.
-fn fb_glyph_thin_scaled_clip(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, gi: i32, color: u32, scale: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
-    var out = fb
+fn _fb_glyph_thin_scaled_clip_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, gi: i32, color: u32, scale: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
     val block_w = if bold: scale + 1 else: scale
     var ry = 0
     while ry < 7:
@@ -560,8 +577,11 @@ fn fb_glyph_thin_scaled_clip(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, gi: 
         ry = ry + 1
     out
 
-fn fb_text_thin_scaled_clip_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
+fn fb_glyph_thin_scaled_clip(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, gi: i32, color: u32, scale: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
     var out = fb
+    _fb_glyph_thin_scaled_clip_in_place(out, fbw, fbh, x, y, gi, color, scale, italic, bold, clip)
+
+fn _fb_text_thin_scaled_clip_range_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
     val glyph_h = 7 * scale
     if y >= fbh or y >= clip.y1 or y + glyph_h <= 0 or y + glyph_h <= clip.y0:
         return out
@@ -589,11 +609,15 @@ fn fb_text_thin_scaled_clip_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32,
             val code = s.char_code_at(ci)
             val gi = glyph_index_for_char_code(code)
             if gi >= 0 and gi != 36:
-                out = fb_glyph_thin_scaled_clip(out, fbw, fbh, cx, y, gi, color, scale, italic, bold, clip)
+                out = _fb_glyph_thin_scaled_clip_in_place(out, fbw, fbh, cx, y, gi, color, scale, italic, bold, clip)
             cx = cx + if code == 32: space_advance else: advance
             ci = ci + 1
         i = i + 1
     out
+
+fn fb_text_thin_scaled_clip_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect) -> [u32]:
+    var out = fb
+    _fb_text_thin_scaled_clip_range_in_place(out, fbw, fbh, x, y, s, start, endv, color, scale, advance, space_advance, italic, bold, clip)
 
 # Same rasterizer as `fb_text_thin_scaled_clip_range`, stepping by the
 # per-BYTE advance table the LAYOUT measured the run with (see
@@ -601,11 +625,10 @@ fn fb_text_thin_scaled_clip_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32,
 # estimate. `by` must carry one entry per byte of `s`; when it does not, this
 # falls back to the flat stepping so the width call and the glyph walk stay in
 # agreement.
-fn fb_text_thin_scaled_clip_range_adv(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect, by: [i32]) -> [u32]:
+fn _fb_text_thin_scaled_clip_range_adv_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect, by: [i32]) -> [u32]:
     val s_blen = s.byte_len()
     if by.len() != s_blen:
-        return fb_text_thin_scaled_clip_range(fb, fbw, fbh, x, y, s, start, endv, color, scale, advance, space_advance, italic, bold, clip)
-    var out = fb
+        return _fb_text_thin_scaled_clip_range_in_place(out, fbw, fbh, x, y, s, start, endv, color, scale, advance, space_advance, italic, bold, clip)
     val glyph_h = 7 * scale
     if y >= fbh or y >= clip.y1 or y + glyph_h <= 0 or y + glyph_h <= clip.y0:
         return out
@@ -631,11 +654,15 @@ fn fb_text_thin_scaled_clip_range_adv(fb: [u32], fbw: i32, fbh: i32, x: i32, y: 
             val code = s.char_code_at(ci)
             val gi = glyph_index_for_char_code(code)
             if gi >= 0 and gi != 36:
-                out = fb_glyph_thin_scaled_clip(out, fbw, fbh, cx, y, gi, color, scale, italic, bold, clip)
+                out = _fb_glyph_thin_scaled_clip_in_place(out, fbw, fbh, cx, y, gi, color, scale, italic, bold, clip)
             ci = ci + 1
         cx = cx + by[i]
         i = i + 1
     out
+
+fn fb_text_thin_scaled_clip_range_adv(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, scale: i32, advance: i32, space_advance: i32, italic: bool, bold: bool, clip: ClipRect, by: [i32]) -> [u32]:
+    var out = fb
+    _fb_text_thin_scaled_clip_range_adv_in_place(out, fbw, fbh, x, y, s, start, endv, color, scale, advance, space_advance, italic, bold, clip, by)
 
 # --- Cached SFNT TrueType 4x4 AA baseline-aligned glyph rasterizer ----------
 
@@ -1357,19 +1384,19 @@ fn _pgt_edge_normal(px: f64, py: f64, qx: f64, qy: f64, mx: f64, my: f64) -> (f6
         ny = 0.0 - ny
     (nx, ny)
 
-fn _pgt_paint_ui_symbol_clip(
-    fb: [u32], fbw: i32, fbh: i32, pen_x: i32, baseline_y: i32,
+fn _pgt_paint_ui_symbol_clip_in_place(
+    mut out: [u32], fbw: i32, fbh: i32, pen_x: i32, baseline_y: i32,
     font_size: i32, adv_px: i32, cp: i64, color: u32, fg_alpha: i32,
     synth_bold: bool, clip: ClipRect
 ) -> [u32]:
     if font_size <= 0 or fg_alpha <= 0 or fbw <= 0 or fbh <= 0:
-        return fb
+        return out
     var cx0 = if clip.x0 > 0: clip.x0 else: 0
     var cy0 = if clip.y0 > 0: clip.y0 else: 0
     var cx1 = if clip.x1 < fbw: clip.x1 else: fbw
     var cy1 = if clip.y1 < fbh: clip.y1 else: fbh
     if cx0 >= cx1 or cy0 >= cy1:
-        return fb
+        return out
     val fs = font_size as f64
     val aw = (if adv_px > 0: adv_px else: 6) as f64
     val cx = (pen_x as f64) + aw * 0.5
@@ -1393,8 +1420,7 @@ fn _pgt_paint_ui_symbol_clip(
     if by1 > cy1:
         by1 = cy1
     if bx0 >= bx1 or by0 >= by1:
-        return fb
-    var out = fb
+        return out
     val is_tri = (cp == 0x25B2 or cp == 0x25B4 or cp == 0x25B6 or cp == 0x25B8 or
                   cp == 0x25BC or cp == 0x25BE or cp == 0x25C0 or cp == 0x25C2)
     if is_tri:
@@ -1582,8 +1608,7 @@ pub fn ttf_measure_text_px_milli(s: text, start: i32, endv: i32, font_size: i32,
 # Composite one glyph coverage bitmap with its top-left at (gx0, gy0),
 # clipped to [cx0, cx1) x [cy0, cy1). Used for combining marks only; the
 # spacing-glyph path keeps its blit inline in the hot loop.
-fn _pgt_blit_glyph_coverage(out: [u32], fbw: i32, bmp: _TtfGlyphBitmap, gx0: i32, gy0: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32, color: u32, fg_alpha: i32) -> [u32]:
-    var res = out
+fn _pgt_blit_glyph_coverage(mut out: [u32], fbw: i32, bmp: _TtfGlyphBitmap, gx0: i32, gy0: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32, color: u32, fg_alpha: i32) -> [u32]:
     val gx1 = gx0 + bmp.w_px
     val gy1 = gy0 + bmp.h_px
     val dx0 = if gx0 > cx0: gx0 else: cx0
@@ -1591,7 +1616,7 @@ fn _pgt_blit_glyph_coverage(out: [u32], fbw: i32, bmp: _TtfGlyphBitmap, gx0: i32
     val dx1 = if gx1 < cx1: gx1 else: cx1
     val dy1 = if gy1 < cy1: gy1 else: cy1
     if dx0 >= dx1 or dy0 >= dy1:
-        return res
+        return out
     var dy = dy0
     while dy < dy1:
         val src_row = (dy - gy0) * bmp.w_px
@@ -1603,29 +1628,28 @@ fn _pgt_blit_glyph_coverage(out: [u32], fbw: i32, bmp: _TtfGlyphBitmap, gx0: i32
                 val eff_alpha = if fg_alpha == 255: cov else: (cov * fg_alpha + 127) / 255
                 if eff_alpha > 0:
                     val dst_idx = dst_row + dx
-                    res[dst_idx] = composite_over_base(color, eff_alpha, res[dst_idx])
+                    out[dst_idx] = composite_over_base(color, eff_alpha, out[dst_idx])
             dx = dx + 1
         dy = dy + 1
-    res
+    out
 
 # Unified subpixel-phase & kerning-aware framebuffer TTF glyph range painter.
-# @allow(primitive_api)
-pub fn ttf_paint_text_aa_clip_range_adv(
-    fb: [u32], fbw: i32, fbh: i32, x: i32, baseline_y: i32,
+fn _ttf_paint_text_aa_clip_range_adv_in_place(
+    mut out: [u32], fbw: i32, fbh: i32, x: i32, baseline_y: i32,
     s: text, start: i32, endv: i32, color: u32, font_size: i32,
     resolved_font_identity: text, font_family: text,
     italic: bool, bold: bool, clip: ClipRect, by: [i32], font_size_milli: i32
 ) -> [u32]:
     if font_size <= 0 or start >= endv:
-        return fb
+        return out
     val fg_alpha = ((color >> 24) & 255u32) as i32
     if fg_alpha <= 0:
-        return fb
+        return out
     val face_slot = _pgt_resolve_face(resolved_font_identity, font_family, bold, italic)
     if face_slot < 0:
         val fallback_scale = _pgt_fallback_scale(font_size)
-        return fb_text_thin_scaled_clip_range_adv(
-            fb, fbw, fbh, x, baseline_y - 7 * fallback_scale, s, start, endv,
+        return _fb_text_thin_scaled_clip_range_adv_in_place(
+            out, fbw, fbh, x, baseline_y - 7 * fallback_scale, s, start, endv,
             color, fallback_scale, 6 * fallback_scale, 3 * fallback_scale, italic, bold, clip, by
         )
     val face = _pgt_faces[face_slot]
@@ -1638,12 +1662,12 @@ pub fn ttf_paint_text_aa_clip_range_adv(
     var cx1 = if clip.x1 < fbw: clip.x1 else: fbw
     var cy1 = if clip.y1 < fbh: clip.y1 else: fbh
     if cx0 >= cx1 or cy0 >= cy1:
-        return fb
+        return out
     val s_blen = s.byte_len()
     val use_by = by.len() == s_blen
     val clamped_end = if endv < s_blen: endv else: s_blen
     if start < 0 or start >= clamped_end:
-        return fb
+        return out
     val aligned_slice = (
         (start > 0 or clamped_end < s_blen) and
         (start == 0 or s.byte_at(start) < 128 or s.byte_at(start) >= 192) and
@@ -1661,7 +1685,6 @@ pub fn ttf_paint_text_aa_clip_range_adv(
         if sb[k] < 128 or sb[k] >= 192:
             ci = ci + 1
         k = k + 1
-    var out = fb
     var pen_milli: i64 = 0
     var by_pen_px: i32 = 0
     var prev_gid: u32 = 0u32
@@ -1694,8 +1717,12 @@ pub fn ttf_paint_text_aa_clip_range_adv(
                 if gid > 0u32 and cp != 0x200D and (cp < 0xFE00 or cp > 0xFE0F):
                     val bmp = _pgt_glyph_phased_cached(face_slot, font_size, font_size_milli, synth_bold, synth_italic, gid, 0)
                     if bmp.w_px > 0 and bmp.h_px > 0 and bmp.coverage.len() > 0:
-                        val centre_milli = base_origin_milli + base_adv_milli / 2
                         val ink_half_milli = ((bmp.x0_px as i64) * 2 + (bmp.w_px as i64)) * 500
+                        # A kana sound mark (U+3099 / U+309A) keeps the face's own
+                        # placement at the pen after its base: Chrome 159 draws
+                        # `x&#x3099;` with the mark's design bearing, not centred.
+                        val kana_mark = cp == 0x3099 or cp == 0x309A
+                        val centre_milli = if kana_mark: base_origin_milli + base_adv_milli + ink_half_milli else: base_origin_milli + base_adv_milli / 2
                         val mark_x = ((centre_milli - ink_half_milli + 500000500) / 1000 - 500000) as i32
                         out = _pgt_blit_glyph_coverage(out, fbw, bmp, mark_x + bmp.x0_px, baseline_y + bmp.y0_px, cx0, cy0, cx1, cy1, color, fg_alpha)
             elif is_ws:
@@ -1710,7 +1737,7 @@ pub fn ttf_paint_text_aa_clip_range_adv(
                     val sym_adv_milli = _pgt_ui_symbol_adv_milli(eff_milli)
                     base_adv_milli = sym_adv_milli
                     val sym_adv_px = ((sym_adv_milli + 500) / 1000) as i32
-                    out = _pgt_paint_ui_symbol_clip(
+                    out = _pgt_paint_ui_symbol_clip_in_place(
                         out, fbw, fbh, cur_pen_px, baseline_y, font_size, sym_adv_px,
                         cp, color, fg_alpha, synth_bold, clip
                     )
@@ -1718,7 +1745,7 @@ pub fn ttf_paint_text_aa_clip_range_adv(
                 else:
                     val gi = glyph_index_for_char_code(cp)
                     if gi >= 0 and gi != 36:
-                        out = fb_glyph_thin_scaled_clip(
+                        out = _fb_glyph_thin_scaled_clip_in_place(
                             out, fbw, fbh, cur_pen_px, baseline_y - 7 * fb_scale,
                             gi, color, fb_scale, italic, bold, clip
                         )
@@ -1774,6 +1801,19 @@ pub fn ttf_paint_text_aa_clip_range_adv(
         i = i + 1
     out
 
+# @allow(primitive_api)
+pub fn ttf_paint_text_aa_clip_range_adv(
+    fb: [u32], fbw: i32, fbh: i32, x: i32, baseline_y: i32,
+    s: text, start: i32, endv: i32, color: u32, font_size: i32,
+    resolved_font_identity: text, font_family: text,
+    italic: bool, bold: bool, clip: ClipRect, by: [i32], font_size_milli: i32
+) -> [u32]:
+    var out = fb
+    _ttf_paint_text_aa_clip_range_adv_in_place(
+        out, fbw, fbh, x, baseline_y, s, start, endv, color, font_size,
+        resolved_font_identity, font_family, italic, bold, clip, by, font_size_milli
+    )
+
 # Legacy widget chrome geometry: one ordered list of solid rects. ONE source
 # for both paint paths -- the CPU raster `paint` writes it with
 # fb_widget_chrome_rects and the Draw IR producer lowers each entry to a rect
@@ -1806,8 +1846,7 @@ fn widget_chrome_rects_concat(a: WidgetChromeRects, b: WidgetChromeRects) -> Wid
 # Raster consumer: each rect clipped to the frame, each pixel written exactly
 # as a text pixel (_fb_text_px: an opaque colour replaces, a translucent one
 # composites over what is there).
-fn fb_widget_chrome_rects(fb: [u32], fbw: i32, fbh: i32, rects: WidgetChromeRects) -> [u32]:
-    var out = fb
+fn _fb_widget_chrome_rects_in_place(mut out: [u32], fbw: i32, fbh: i32, rects: WidgetChromeRects) -> [u32]:
     var k = 0
     # cpu-lane-loop-ok: one fill per entry of a fixed-size widget rect list; bound is its entry count
     while k < rects.xs.len():
@@ -1824,6 +1863,10 @@ fn fb_widget_chrome_rects(fb: [u32], fbw: i32, fbh: i32, rects: WidgetChromeRect
             yy = yy + 1
         k = k + 1
     out
+
+fn fb_widget_chrome_rects(fb: [u32], fbw: i32, fbh: i32, rects: WidgetChromeRects) -> [u32]:
+    var out = fb
+    _fb_widget_chrome_rects_in_place(out, fbw, fbh, rects)
 
 # The legacy widget frame: focus border, image swatch with two chips, and the
 # button frame / face / icon; at fbh <= 66 two bottom-corner patches restore
@@ -1907,11 +1950,14 @@ fn sparse_text_rects(fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, en
 fn fb_text_sparse_range(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, s: text, start: i32, endv: i32, color: u32, advance: i32, space_advance: i32, italic: bool) -> [u32]:
     fb_widget_chrome_rects(fb, fbw, fbh, sparse_text_rects(fbw, fbh, x, y, s, start, endv, color, advance, space_advance, italic))
 
-fn fb_px(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, color: u32) -> [u32]:
-    var out = fb
+fn _fb_px_in_place(mut out: [u32], fbw: i32, fbh: i32, x: i32, y: i32, color: u32) -> [u32]:
     if x >= 0 and x < fbw and y >= 0 and y < fbh:
         out[y * fbw + x] = color
     out
+
+fn fb_px(fb: [u32], fbw: i32, fbh: i32, x: i32, y: i32, color: u32) -> [u32]:
+    var out = fb
+    _fb_px_in_place(out, fbw, fbh, x, y, color)
 
 # Legacy widget chrome text: one fixed pixel table, painted last over the whole
 # frame. ONE source for both paint paths -- the CPU raster `paint` writes it
@@ -1934,17 +1980,22 @@ fn widget_chrome_text_active(nodes: [HNode], widget_mode: bool, fbw: i32, fbh: i
     val need_text = widget_mode and widget_chrome_text_fits(fbw, fbh)
     need_text and compute_widget_paint_flags(nodes, widget_mode, need_text).has_nonempty_widget_text
 
-fn fb_generated_widget_chrome_text(fb: [u32], fbw: i32, fbh: i32) -> [u32]:
+fn _fb_generated_widget_chrome_text_in_place(mut out: [u32], fbw: i32, fbh: i32) -> [u32]:
     if not widget_chrome_text_fits(fbw, fbh):
-        return fb
-    var out = fb
+        return out
     val pixels = generated_widget_chrome_text_pixels()
     var i = 0
     val point_count = pixels.xs.len()
     while i < point_count:
-        out = fb_px(out, fbw, fbh, pixels.xs[i], pixels.ys[i], pixels.colors[i])
+        out = _fb_px_in_place(out, fbw, fbh, pixels.xs[i], pixels.ys[i], pixels.colors[i])
         i = i + 1
     out
+
+fn fb_generated_widget_chrome_text(fb: [u32], fbw: i32, fbh: i32) -> [u32]:
+    if not widget_chrome_text_fits(fbw, fbh):
+        return fb
+    var out = fb
+    _fb_generated_widget_chrome_text_in_place(out, fbw, fbh)
 
 fn generated_widget_chrome_text_pixels() -> WidgetChromeTextPixels:
     val xs = [

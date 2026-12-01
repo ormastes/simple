@@ -1,0 +1,187 @@
+# @req REQ-SSPEC-COMPILER
+# Packed `[f64]` array lane (doc/03_plan/compiler/native_codegen/unboxed_f64_array_storage.md):
+# a literal / index read / index store / push whose STATIC element type is
+# exactly f64 uses the raw-double runtime providers; everything else keeps the
+# generic boxed lowering.
+use std.spec.{describe, it, expect}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+
+struct PackedF64Audit:
+    errors: [text]
+    functions: i64
+    callees: [text]
+    f64_returns: [text]
+    f64_last_params: [text]
+
+fn packed_f64_audit(source: text) -> PackedF64Audit:
+    val filename = "testdata/packed_f64_array_lane.spl"
+    val ast = parse_full_frontend(source, filename, "packed_f64_array_lane", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename(filename)
+    val hir = hir_lowering.lower_module(ast)
+    var lowering = MirLowering.new(hir.symbols)
+    val mir = lowering.lower_module(hir)
+    var errors: [text] = []
+    for error in hir_lowering.errors:
+        errors.push("HIR: " + error.message)
+    for error in lowering.errors:
+        errors.push("MIR: " + error.message)
+    var functions = 0
+    var callees: [text] = []
+    var f64_returns: [text] = []
+    var f64_last_params: [text] = []
+    for function in mir.functions.values():
+        if function.name != "probe" and not function.name.ends_with(".probe"): continue
+        functions = functions + 1
+        for block in function.blocks:
+            for instruction in block.instructions:
+                match instruction.kind:
+                    case MirInstKind.Call(_, callee, args):
+                        match callee.kind:
+                            case MirOperandKind.Const(MirConstValue.Str(name), callee_type):
+                                callees.push(name)
+                                match callee_type.kind:
+                                    case MirTypeKind.FuncPtr(signature):
+                                        match signature.return_type.kind:
+                                            case MirTypeKind.F64: f64_returns.push(name)
+                                            case _: ()
+                                        if signature.params.len() == args.len() and args.len() > 0:
+                                            match signature.params[args.len() - 1].kind:
+                                                case MirTypeKind.F64: f64_last_params.push(name)
+                                                case _: ()
+                                    case _: ()
+                            case _: ()
+                    case _: ()
+    PackedF64Audit(errors: errors, functions: functions, callees: callees, f64_returns: f64_returns, f64_last_params: f64_last_params)
+
+fn packed_f64_count(names: [text], expected: text) -> i64:
+    var count = 0
+    for name in names:
+        if name == expected: count = count + 1
+    count
+
+fn packed_f64_lane_calls(names: [text]) -> i64:
+    packed_f64_count(names, "rt_array_new_with_cap_f64") + packed_f64_count(names, "rt_typed_f64_at") + packed_f64_count(names, "rt_typed_f64_set") + packed_f64_count(names, "rt_typed_f64_push")
+
+describe "packed f64 array lane":
+    it "a declared f64 literal allocates packed storage and pushes raw doubles":
+        val audit = packed_f64_audit("fn probe() -> i64:\n    val xs: [f64] = [1.0, 2.5, 3.0]\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_array_new_with_cap_f64")).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_typed_f64_push")).to_equal(3)
+        expect(packed_f64_count(audit.f64_last_params, "rt_typed_f64_push")).to_equal(3)
+        expect(packed_f64_count(audit.callees, "rt_value_float")).to_equal(0)
+
+    it "a declared f64 literal converts unsuffixed int elements before the raw push":
+        val audit = packed_f64_audit("fn probe() -> i64:\n    val xs: [f64] = [1, 2]\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(packed_f64_count(audit.callees, "rt_array_new_with_cap_f64")).to_equal(1)
+        expect(packed_f64_count(audit.f64_last_params, "rt_typed_f64_push")).to_equal(2)
+        expect(packed_f64_count(audit.callees, "rt_array_push")).to_equal(0)
+
+    it "a declared f64 literal with negated and scaled elements allocates packed storage":
+        val audit = packed_f64_audit("fn probe() -> i64:\n    val k = 365.24\n    var xs: [f64] = [0.0, -1.5, 2.5e-03 * k, -3.0 * k]\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(packed_f64_count(audit.callees, "rt_array_new_with_cap_f64")).to_equal(1)
+        expect(packed_f64_count(audit.f64_last_params, "rt_typed_f64_push")).to_equal(4)
+        expect(packed_f64_count(audit.callees, "rt_array_push")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_value_float")).to_equal(0)
+
+    it "a declared empty f64 literal allocates packed storage":
+        val audit = packed_f64_audit("fn probe() -> i64:\n    var xs: [f64] = []\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_array_new_with_cap_f64")).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_typed_f64_push")).to_equal(0)
+
+    it "an index read of a declared f64 array returns the raw double":
+        val audit = packed_f64_audit("fn probe(xs: [f64], i: i64) -> f64:\n    xs[i]\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_typed_f64_at")).to_equal(1)
+        expect(packed_f64_count(audit.f64_returns, "rt_typed_f64_at")).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_array_get")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_value_as_float")).to_equal(0)
+
+    it "an index store into a declared f64 array passes the raw double":
+        val audit = packed_f64_audit("fn probe(v: f64) -> i64:\n    var xs: [f64] = [1.0]\n    xs[0] = v\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_typed_f64_set")).to_equal(1)
+        expect(packed_f64_count(audit.f64_last_params, "rt_typed_f64_set")).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_array_set")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_value_float")).to_equal(0)
+
+    it "a push onto a declared f64 array passes the raw double":
+        val audit = packed_f64_audit("fn probe(xs: [f64], v: f64) -> i64:\n    xs.push(v)\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_typed_f64_push")).to_equal(1)
+        expect(packed_f64_count(audit.f64_last_params, "rt_typed_f64_push")).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_array_push")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_value_float")).to_equal(0)
+
+    it "an i64 array keeps the generic tagged lowering":
+        val audit = packed_f64_audit("fn probe(i: i64, v: i64) -> i64:\n    var xs: [i64] = [1, 2]\n    xs[0] = v\n    xs.push(v)\n    xs[i]\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_lane_calls(audit.callees)).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_array_get")).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_array_set")).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_array_push")).to_equal(1)
+
+    it "an undeclared float literal keeps boxed storage":
+        # The untyped binding itself reports E-MIR-TYPE-Any (a warning outside
+        # the critical profile), so this case pins the callees only.
+        val audit = packed_f64_audit("fn probe() -> i64:\n    val xs = [1.0, 2.5]\n    0\n")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_count(audit.callees, "rt_array_new_with_cap_f64")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_typed_f64_push")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_value_float")).to_equal(2)
+
+    it "an optional f64 element array stays out of the f64 lane":
+        val audit = packed_f64_audit("fn probe(xs: [f64?], v: f64) -> i64:\n    xs.push(v)\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_lane_calls(audit.callees)).to_equal(0)
+
+    it "an f32 array stays out of the f64 lane":
+        val audit = packed_f64_audit("fn probe(xs: [f32], v: f32) -> i64:\n    val ys: [f32] = [1.0]\n    xs.push(v)\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(audit.functions).to_equal(1)
+        expect(packed_f64_lane_calls(audit.callees)).to_equal(0)
+
+    # Owner decision 2026-11-13: int -> f64 is allowed on every backend, so an
+    # unsuffixed int literal stored into a packed [f64] is the float constant,
+    # as the seed does (float_slot_from_int_literal). Boxed as an int it reaches
+    # the packed store and traps (non-float store into packed [f64]).
+    it "an int literal pushed onto a declared f64 array is the float constant":
+        val audit = packed_f64_audit("fn probe() -> i64:\n    var xs: [f64] = [1.0]\n    xs.push(3)\n    xs.push(-4)\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(packed_f64_count(audit.f64_last_params, "rt_typed_f64_push")).to_equal(3)
+        expect(packed_f64_count(audit.callees, "rt_array_push")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_value_int_wide")).to_equal(0)
+
+    it "an int literal stored by index into a declared f64 array is the float constant":
+        val audit = packed_f64_audit("fn probe() -> i64:\n    var xs: [f64] = [1.0, 2.0]\n    xs[0] = 3\n    xs[1] = -4\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(packed_f64_count(audit.f64_last_params, "rt_typed_f64_set")).to_equal(2)
+        expect(packed_f64_count(audit.callees, "rt_array_set")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_value_int_wide")).to_equal(0)
+
+    it "an int literal inserted into a declared f64 array is boxed as a float":
+        val audit = packed_f64_audit("fn probe() -> i64:\n    var xs: [f64] = [1.0]\n    xs.insert(0, 3)\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(packed_f64_count(audit.callees, "rt_value_int_wide")).to_equal(0)
+        expect(packed_f64_count(audit.callees, "rt_value_float")).to_equal(1)
+
+    it "an int literal compound-assigned into a declared f64 array stays a float store":
+        val audit = packed_f64_audit("fn probe() -> i64:\n    var xs: [f64] = [1.0]\n    xs[0] += 3\n    0\n")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(packed_f64_count(audit.callees, "rt_value_int_wide")).to_equal(0)

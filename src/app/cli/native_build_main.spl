@@ -2741,6 +2741,7 @@ pub fn run_native_build_worker(raw_args: [text]) -> i64:
     code
 
 fn run_native_build_worker_admitted_v1(raw_args: [text]) -> i64:
+    val lease_start_ms = native_build_coordinator_span_start_v1()
     if not native_build_child_bind_parent_v1():
         val _r = native_file_worker_env_failure_receipt_publish_v1(raw_args, 1, "native-build child failed parent death binding")
         return 1
@@ -2751,6 +2752,7 @@ fn run_native_build_worker_admitted_v1(raw_args: [text]) -> i64:
             val _r = native_file_worker_env_failure_receipt_publish_v1(raw_args, 1, reason)
             return 1
     val may_sweep = native_build_coordinator_may_sweep(raw_args)
+    native_build_coordinator_span_end_v1("cache_lease", lease_start_ms)
     val code = run_native_build_worker_inner(raw_args, lease)
     val cache_finish_start_ms = native_build_coordinator_span_start_v1()
     native_build_coordinator_cache_finish(lease, raw_args, code == 0 and may_sweep)
@@ -2760,6 +2762,7 @@ fn run_native_build_worker_admitted_v1(raw_args: [text]) -> i64:
     code
 
 fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i64:
+    val route_config_start_ms = native_build_coordinator_span_start_v1()
     val request = match native_build_authority_request_v1(raw_args,
             (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") == "1"):
         case Ok(value): value
@@ -2781,20 +2784,28 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     # role flag) are not the coordinator either: one build, one writer lock.
     val shard_child = (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
         (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or (env_get("SIMPLE_MIR_SHARD") ?? "") != ""
+    native_build_coordinator_span_end_v1("route_config", route_config_start_ms)
     if native_build_workarounds_refresh_needed_v1(env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "", shard_child):
+        val refresh_start_ms = native_build_coordinator_span_start_v1()
         match refresh_workarounds(WorkaroundScanV1.Incremental, []):
             case Ok(index):
                 if index.complete != WorkaroundCompleteness.Complete:
                     stderr_write("workarounds: incomplete coverage; run simple check-dbs --fullscan bugs\n")
             case Err(reason):
                 stderr_write("workarounds: refresh failed: " + reason + "\n")
+        native_build_coordinator_span_end_v1("workaround_refresh", refresh_start_ms)
     # Memory admission at build start, coordinator only: workers, shard
     # children, grouped and file workers are admitted by their parent's pool.
+    val memory_start_ms = native_build_coordinator_span_start_v1()
     val memory_refusal = native_build_memory_admission_refusal_v1(args)
+    native_build_coordinator_span_end_v1("memory_budget", memory_start_ms)
     if memory_refusal != "":
         eprint memory_refusal
         return 3
+    val retention_start_ms = native_build_coordinator_span_start_v1()
     native_build_cache_scope_retention_at_start_v1(args, lease)
+    native_build_coordinator_span_end_v1("cache_start_retention", retention_start_ms)
+    val discovery_start_ms = native_build_coordinator_span_start_v1()
     val compiled_bootstrap_route =
         (env_get("SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING") ?? "") == "1"
     val simple_bin = if compiled_bootstrap_route:
@@ -2812,6 +2823,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     if compiled_bootstrap_route:
         env_set("SIMPLE_BINARY", simple_bin)
         env_set("SIMPLE_BIN", simple_bin)
+    native_build_coordinator_span_end_v1("worker_discovery", discovery_start_ms)
+    val policy_start_ms = native_build_coordinator_span_start_v1()
     val policy = match environment_variant_policy_handoff_prepare_v1(args):
         case Ok(value): value
         case Err(failure):
@@ -2825,6 +2838,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             val reason = environment_variant_policy_handoff_owner_error_label_v1(failure)
             eprint "error: native-build could not create its internal policy handoff: {reason}"
             return 1
+    native_build_coordinator_span_end_v1("policy_handoff", policy_start_ms)
     # Publish complete immutable authority once, before any shard is spawned.
     # A generation alone leaves the child without a snapshot and makes every
     # child repeat cold inventory admission while the parent retains its work.

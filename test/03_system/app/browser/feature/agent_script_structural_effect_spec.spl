@@ -1,0 +1,85 @@
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl 80%
+# @cover src/lib/gc_async_mut/web/browser_session_loading.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/agent_script.spl 80%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# "Simple Web — Shared Execution" §2.1 "Structural mutation heuristic": the
+# agent-script publication path decided structural vs. in-place publication
+# by searching the SCRIPT TEXT for `drag`, `set_html`, `append_html`. The
+# decision must come from the mutation effects: every effect that changes the
+# node set or an identity attribute (mirroring
+# `_browser_session_dom_action_replaces_document`) must leave the
+# DomIdentityIndex fresh, and an effect that changes neither must not publish
+# structurally whatever words its arguments contain.
+"""
+# Agent Script Structural Publication
+
+## Overview
+
+After an agent script runs, the session's DomIdentityIndex must describe the
+published DOM: removed ids gone, renamed ids resolved, new nodes routable.
+Words in arguments or log lines must not change how a script publishes.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+val BODY = "<ul id='list'><li id='kid'>a</li></ul><textarea id='ta'>old</textarea><div id='a'>x</div>"
+val PAGE = "<html><body>" + BODY + "</body></html>"
+
+fn _run(script: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    val _ = session.open_html("https://example.com/agent.html", PAGE)
+    val _ = session.eval_agent_script(script)
+    session
+
+fn _resolves(session: BrowserSession, id: text) -> bool:
+    session.dom_identity_index.unwrap().route_for_author_id(id).is_some()
+
+fn _generation_delta(script: text) -> i64:
+    var session = BrowserSession.new()
+    val _ = session.open_html("https://example.com/agent.html", PAGE)
+    val before = session.document_generation().value
+    val _ = session.eval_agent_script(script)
+    session.document_generation().value - before
+
+describe "agent script mutations keep the identity index fresh":
+    it "drops an id removed by set_text whose value says drag":
+        expect(_resolves(_run("set_text #list \"drag gone\""), "kid")).to_equal(false)
+
+    it "drops an id removed by a plain set_text":
+        expect(_resolves(_run("set_text #list \"gone\""), "kid")).to_equal(false)
+
+    it "resolves an id renamed by set_attr after a log line naming set_html":
+        val session = _run("log \"before set_html\"\nset_attr #a id b")
+        expect(_resolves(session, "b")).to_equal(true)
+        expect(_resolves(session, "a")).to_equal(false)
+
+    it "routes the text node a textarea fill creates":
+        val session = _run("fill #ta \"new text\"")
+        val ta = be_dom_find_by_id(session.current_dom, "ta").unwrap()
+        val route = DomNodeRoute(generation: session.document_generation(), node_id: ta.children[0].node_id)
+        expect(session.dom_identity_index.unwrap().contains_route(route)).to_equal(true)
+
+    it "resolves an id added by append_html":
+        expect(_resolves(_run("append_html #list \"<li id='n2'>b</li>\""), "n2")).to_equal(true)
+
+    it "does not publish structurally for a non-identity attribute naming every structural verb":
+        expect(_generation_delta("set_attr #a data-note \"drag set_html append_html\"")).to_equal(0)
+
+fn _load(script: text) -> BrowserSession:
+    var session = BrowserSession.new()
+    val page = "<html><body>" + BODY + "<script type='text/agent'>\n" + script + "\n</script></body></html>"
+    val _ = session.open_html("https://example.com/agent-load.html", page)
+    session
+
+describe "agent script mutations at page load keep the identity index fresh":
+    it "drops an id removed by a load-time set_text whose value says drag":
+        expect(_resolves(_load("set_text #list \"drag gone\""), "kid")).to_equal(false)
+
+    it "resolves an id renamed at load after a log line naming set_html":
+        expect(_resolves(_load("log \"before set_html\"\nset_attr #a id b"), "b")).to_equal(true)

@@ -711,8 +711,26 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Global(name) if self.borrow_summary.contains(name) => Some(name),
             _ => None,
         };
+        // Todo 611: struct/class locals the object release proof lent to a
+        // borrowing parameter (`check_object_lend`).
+        let lent: Vec<(usize, TypeId)> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, arg)| self.lent_object_local(arg).map(|_| (pos, arg.ty)))
+            .collect();
         self.last_plain_call = None;
         let result = self.lower_call_expr_dispatch(callee, args, expr_ty)?;
+        if !lent.is_empty() {
+            let plain = match &callee.kind {
+                HirExprKind::Global(name) => self.last_plain_call.clone().filter(|(n, _)| n == name),
+                _ => None,
+            };
+            let what = match &callee.kind {
+                HirExprKind::Global(name) => format!("call to `{name}`"),
+                _ => "indirect call".to_string(),
+            };
+            self.check_object_lend(&what, plain.as_ref(), result, args.len(), &lent)?;
+        }
         if let Some(name) = summarized {
             if !self.last_plain_call.as_ref().is_some_and(|(n, r)| n == name && *r == result) {
                 return Err(MirLowerError::Unsupported(format!(
@@ -1170,9 +1188,13 @@ impl<'a> MirLowerer<'a> {
             // because functions were registered with all params but calls tried to inject again
 
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
-            self.box_args_for_any_params(callee, args, &mut arg_regs)?;
             if self.extern_fn_name_set.contains(name.as_str()) {
+                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
                 self.mark_extern_scalar_out_slots(args, &arg_regs)?;
+            } else {
+                // Before boxing: a struct argument is a heap word either way.
+                self.copy_struct_args_for_erased_params(name, args, &mut arg_regs)?;
+                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
             }
 
             // Colliding private helpers were emitted under mangled names (see
