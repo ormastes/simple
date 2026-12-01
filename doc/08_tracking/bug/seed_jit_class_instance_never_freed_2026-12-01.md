@@ -267,7 +267,7 @@ figure is the median of 3 alternated rounds over 1,000,000 instances.
 `test/01_unit/compiler_core/interpreter/jit_factory_object_release_spec.spl`:
 500,000 instances against a 16,384 KB budget.
 - Baseline: factory +31,968 KB, local-bound factory +32,008 KB, method
-  argument +48,396 KB, so 12 of 15 pass.
+  argument +48,392 KB, so 12 of 15 pass (re-measured on the committed spec file).
 - Fixed: +0 KB on all three, 15 of 15 pass, both plain and with
   `SIMPLE_MEM_HARDEN=1`.
 
@@ -313,8 +313,12 @@ The 14 failures fail with identical counts on the baseline.
 Spec note: in the spec module a factory named `mk` was never summarized,
 because one of the conservative exclusions (most likely a co-compiled
 module-qualified twin) dropped it. The leak therefore stayed, which is the
-fail-safe direction. The spec names its factory `make_pt`. The cause was
-not pinned down.
+fail-safe direction. The spec names its factory `make_pt`. The cause was not pinned
+down. A candidate is the skia free function `_mk`
+(`porter_duff.spl`): under `QualifiedTails`, a module-qualified spelling
+that ends in `___mk` has the `__` tail `mk`. If that is the cause, the
+over-match limits reach in real modules for short factory names. The
+`it`-denial fixture names its factory `make_pt` for the same reason.
 
 GPU frame-memory specs (nvidia ICD, serialized under the GPU flock, runs
 alternated B F F B). All 12 runs pass. Each has exactly one
@@ -331,6 +335,10 @@ the two web specs. No log has a `internal: class factory` refusal.
 Capacity per frame is identical on both seeds. RSS per frame moves inside
 the documented run-to-run noise in both directions. `mismatches=0`
 everywhere.
+With `SIMPLE_MEM_HARDEN=1` on the fixed seed, `web_frame_memory` and
+`gui_retained_vulkan_frame_memory` both pass, with `mismatches=0`, no
+double free, and no `object release proof` or `class factory` refusal. The
+baseline and fixed logs have no `jit-bail` lines.
 
 ## Not covered (still leaks)
 
