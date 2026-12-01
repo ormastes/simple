@@ -114,6 +114,13 @@ Actors: one runtime, `std.nogc_async_mut.actor` (`HandlerTable`, `spawn`/`spawn_
 `std.log`'s context with the actor id per handler call. Library code calls
 `spawn_on(get_scheduler(), ...)`: a bare imported `spawn(...)` can bind to the
 language builtin (`imported_spawn_binds_language_builtin_in_run_2026-12-01`).
+Trap: importing through the `std.nogc_async_mut.actor` facade gave
+`process_set/manager.spl` a second `_next_actor_id`, so its cast actors
+reused live ids (`actor_facade_bare_export_loads_second_module_copy_2026-12-01`).
+Library code imports `actor.actor` / `actor.spawn` / `actor.scheduler`
+directly. Actor-mode `cast` drives the global scheduler on the caller stack
+and fails closed if its message is still queued when the
+scheduler stops making progress.
 
 ## Lockless by default (added 2026-11-04)
 
