@@ -24,3 +24,9 @@ is unresolved by this slice.
 No publication/lifetime/ABI/OS implementation changes here. Strict executor
 routing, recursion, compiler-issued admission and safe code generations remain
 the next program gates.
+
+Focused interpreter execution also exposed the pre-existing first-bucket read
+throwing before `?? []`. Initialize a typed empty bucket, then index only
+after `contains_key(owner)` succeeds. Both interpreter method surfaces support
+that guard. JIT specs compare fact-list lengths and each text position because
+RC71 aggregate equality reports arrays unequal, including identical values.
