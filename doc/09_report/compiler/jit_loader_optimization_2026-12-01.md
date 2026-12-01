@@ -205,3 +205,30 @@ This is an unrelated existing binding failure, not a passing check. A local
 Windows base-only gate reproduction was stopped after prolonged execution;
 it produced no verdict and is not claimed as a reproduced baseline failure.
 The complete source-bound native/performance gates remain unqualified.
+
+### Retained Result-query compatibility gap
+
+The corrected JIT inline run completed successfully: all five named examples,
+wire 5 pass / 0 failures, 63 expectations, process exit 0. Do not rerun that
+unchanged passing criterion. The corrected loader still exited 1 before a
+completed example. Its `-c` wrapper discarded the detailed runtime error.
+
+A bounded scalar probe isolated a further compatibility gap: a function returned
+`Ok(dictionary)` and printed an after-call marker, then `result.is_ok()` failed.
+Matching the same result's `Ok(parts)`/`Err(reason)` variants succeeded. A second
+probe confirmed guarded bucket accumulation across a loop, returning the two
+expected entries and values. No binary-search change was guessed from these
+failures. Result convenience methods remain an open retained-interpreter issue.
+
+The loader specs now inspect actual result variants with small typed match
+helpers. Unexpected variants invoke the real SPipe `fail` function. All nine
+original examples and 23 expected successful-path expectations remain; the
+helpers neither replace the production partitioner nor inject ready results.
+The new `rc71-resultmatch-inline-loader` run is a changed-spec retry. The previous
+two loader failures and the initial JIT matcher failures remain retained.
+
+Inline `-c` stages the payload inside `fn main()`, unlike a module-level `run`.
+These are focused production-interpreter API assertions, not calibration of the
+compiled parent runner or qualification of all module-level execution forms.
+Paired inline controls still discriminate 1/0, 0/1 and absent evidence. The
+negative control's exit 0 must continue to be rejected based on its failure wire.

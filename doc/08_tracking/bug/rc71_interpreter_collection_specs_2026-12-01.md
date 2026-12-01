@@ -34,3 +34,19 @@ Initial logs/receipts: `rc71-candidate48-*`; minimal probes:
 `build/jit-loader-evidence/`. Fresh `rc71-fixed-inline-*` receipts are required
 before crediting the revised scenarios. These are interpreter diagnostics, not
 native execution or performance qualification.
+
+## Further retained Result-query gap
+
+After the bucket guard, the loader run still failed before reporting an example.
+The inline CLI discards the detailed error. A minimal Result-returning function
+printed its after-call marker and then failed at `result.is_ok()`. Matching that
+same actual `Ok(parts)`/`Err(reason)` value succeeded and returned the expected
+dictionary data. A guarded loop probe likewise preserved both buckets. Logs:
+`rc71-bucket-stages-inline-diagnostic.*`, `rc71-result-match-inline-diagnostic.*`
+and `rc71-bucket-loop-match-inline-diagnostic.*`. No global Result-method repair
+is claimed; this is a concrete retained-interpreter compatibility issue.
+
+The focused loader specs use typed pattern matches to inspect the real returned
+variants and call SPipe `fail` for unexpected variants. This retains their
+original nine examples, exact values/errors, and 23 successful-path expectations.
+The pending production-imported run must still supply the actual receipt.
