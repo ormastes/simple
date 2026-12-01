@@ -1310,6 +1310,17 @@ impl<'a> Analysis<'a> {
                 self.scan_expr(value, Ctx::Bare);
                 self.scan_expr(body, Ctx::Bare);
             }
+            HirExprKind::Call { func, args, .. } => {
+                if let HirExprKind::Global(name) = &func.kind {
+                    if super::returned_struct_free::is_transient_scope_call(name) {
+                        self.poisoned = true;
+                    }
+                }
+                self.scan_expr(func, Ctx::Bare);
+                for arg in args {
+                    self.scan_expr(arg, Ctx::Bare);
+                }
+            }
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
@@ -2065,6 +2076,22 @@ struct ExitReleaseWalk<'x> {
 
 impl ExitReleaseWalk<'_> {
     fn list(&mut self, stmts: &[HirStmt], loop_body: bool) {
+        // An inlined sspec example (`rt_bdd_it_start_rv` .. `rt_bdd_it_end`
+        // spliced into this list): a `return` in its body jumps forward to
+        // `rt_bdd_it_end` (MIR `lower_example_return`), past `Let`s this walk
+        // assumes ran, so the list's block-end release would free a slot
+        // that still holds an earlier iteration's (already freed) instance.
+        // Deny the `Let`s declared directly in such a list: they are then
+        // never released (they leak, as before S1). A `Let` in a nested list
+        // is released at that list's own end or exits, which the jump skips,
+        // so it can only leak, never be freed without having run.
+        if stmts.iter().any(is_bdd_example_start) {
+            for stmt in stmts {
+                if let HirStmt::Let { local_index, .. } = stmt {
+                    self.denied.insert(*local_index);
+                }
+            }
+        }
         self.scopes.push((loop_body, Vec::new()));
         for stmt in stmts {
             self.stmt(stmt);
@@ -3066,4 +3093,9 @@ fn field_chain_root(e: &HirExpr) -> Option<usize> {
         HirExprKind::FieldAccess { receiver, .. } => field_chain_root(receiver),
         _ => None,
     }
+}
+
+/// The statement the HIR emits to open an inlined sspec example.
+pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
+    matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if name == "rt_bdd_it_start_rv")
 }

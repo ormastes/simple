@@ -534,6 +534,33 @@ Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its 
 - DOM capability (S2, first slice): `script/dom_capability.spl` holds `DomCapabilityContext` (authority bits, per-task `mutations`, first `denied` reason). The VM's `getAttribute` / `hasAttribute` / `setAttribute` / `removeAttribute` go through `vm.dom_ctx`; a refused operation stops the script. Setting an attribute to its current value records nothing and no longer dirties the DOM. Operation ids are meant to become `HostOperation.op_id` values (`std.common.exec_contract`). `dom_api.spl`'s `node_get_attribute` reports a present-but-empty attribute as absent; the capability does not.
 - Document lookups (`getElementById`, `querySelector`, `querySelectorAll`, `document.body`, `document.title`) pass `_admit_dom_read`, the same gate as `_find_node`; without it an attribute selector is a value oracle. Option `selected` changes from `selectedIndex` and `value` are recorded: `browser_select_update` is shared with BrowserSession, so the VM replays each changed option through `dom_ctx`.
 
+## JS codec answers come from execution, not exact source (2026-12-01, D14)
+
+`JsRuntime.eval` checks `_eval_browser_host_fast_path` (runtime.spl) before
+parsing. Its 15 TextEncoder/TextDecoder/WebAssembly.validate exact-string
+entries were deleted: they ignored runtime state, such as a global replaced by an
+earlier eval. Traps found behind them:
+- Plain `JsRuntime.new` had no `Uint8Array`/`ArrayBuffer` globals; only
+  BrowserSession registered them. They are now in `setup_globals`.
+- `encodeInto` counted `read` in bytes and split multibyte sequences. It is now
+  WHATWG (whole sequences, UTF-16 `read`).
+- The honest cost of `new TextEncoder().encode('hello')` is ~10 ms/eval on the
+  seed (TODO 621). JS strings are code-point based (TODO 622).
+  `String.fromCharCode` is missing (TODO 620).
+- `node_api_conformance_spec` `_eval_str` calls `JsLogger.new(LogLevel.Error)`
+  (arity error), so 215 of its 218 failures never reach `eval`. Use
+  `JsLogger(level: ...)`. Evidence specs: `test/03_system/feature/js/text_codec_general_spec.spl`
+  and `test/03_system/app/browser/feature/wasm_validate_general_spec.spl` (node 22 oracle).
+- About 100 other exact strings (process/os/Buffer/require/fs/http) remain in
+  the same function and in `_eval_node_file_fast_path`. They are the same D14 class.
+- A native throws a real Error object with `_native_throw_error(kind, msg)`
+  (interpreter_native.spl); a thrown string has no `e.name`. The decoder is the
+  WHATWG state machine (`_native_utf8_decode_from`, one U+FFFD per maximal
+  subpart). `WebAssembly.validate` checks section ids/order and
+  function/code counts only (TODO 628).
+- `new Object()` evaluates to undefined (TODO 629): build options objects with
+  literals in specs, or they silently lose their properties.
+
 ## JS engine execution speed and watchdog (2026-12-01)
 
 Engine: `src/lib/nogc_sync_mut/js/engine/` (`JsInterpreter`), a tree-walker the seed JIT-compiles.
