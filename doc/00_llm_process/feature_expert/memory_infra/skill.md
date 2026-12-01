@@ -237,3 +237,12 @@ immediates. Object bytes from the unmodified binary also vary with process
 state: 43/84 changed when one diagnostic env var was added.
 What remains is runtime registry side tables, `mir_verify` scratch and backend
 session byte copies.
+
+## String temporaries in the pure-Simple twin (2026-12-01)
+
+Self-hosted native builds now free consumed concat temporaries (see
+`layer_expert/mir_lowering/skill.md`, 2026-12-01 entry). Measured on
+Stage 2 (aarch64, LLVM): `"k{i}_v"` x200k peak RSS 45.9 MB -> 14.6 MB;
+`terminal_ansi_throughput` 8.0 MB -> 2.2 MB. Outputs did not change.
+The rest of the probe's memory is probably named locals that are never
+released.
