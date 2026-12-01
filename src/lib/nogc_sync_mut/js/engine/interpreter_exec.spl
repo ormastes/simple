@@ -8,7 +8,7 @@ use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
 use std.js.types.ast_types.SwitchCase
-use std.js.engine.interpreter_types.{JS_MAX_NESTING, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, MAX_SCRIPT_EXECUTION_STEPS, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{JS_MAX_NESTING, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
@@ -33,10 +33,16 @@ fn _stmts_have_lexical_decl(stmts: [JsStatement]) -> bool:
     false
 
 impl JsInterpreter:
+    # Start a task with a full step budget; scopes created before it are not
+    # charged to it.
+    me _begin_task_budget():
+        self.execution_steps_remaining = self.execution_step_budget
+        self.execution_env_seen = self.env_stack.next_id
+        self.execution_limit_hit = false
+
     # Execute a full program (list of statements)
     me execute(program: [JsStatement]) -> JsBrowserResult<JsValue>:
-        self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
-        self.execution_limit_hit = false
+        self._begin_task_budget()
         self.control_return = false
         self.control_break = false
         self.control_continue = false
@@ -55,6 +61,14 @@ impl JsInterpreter:
             if self.control_return or self.control_thrown:
                 break
             i = i + 1
+        # eval_expression returns Err at the limit and `?` carries it here; this
+        # catches a native helper that dropped that Err. A stopped script is
+        # an error, never a successful run.
+        if self.execution_limit_hit:
+            self.control_return = false
+            self.control_thrown = false
+            self.thrown_value = JsValue.Undefined
+            return Err(js_script_error("RangeError: Script execution step limit reached"))
         if self.control_thrown:
             val msg = js_to_string(self.thrown_value)
             self.control_thrown = false
@@ -185,11 +199,9 @@ impl JsInterpreter:
     me exec_do_while(cond: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
         var result = JsValue.Undefined
         var cont = true
-        var iteration = 0
-        val max_iterations = 100000
         var should_exit = false
         val needs_loop_env = _stmts_have_lexical_decl(body)
-        while cont and iteration < max_iterations:
+        while cont:
             val loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
             var bi = 0
             while bi < body.len():
@@ -209,9 +221,6 @@ impl JsInterpreter:
                 break
             val cond_val = self.eval_expression(cond, env)?
             cont = is_truthy(cond_val)
-            iteration = iteration + 1
-        if iteration >= max_iterations:
-            self.logger.warn("Do-while loop exceeded maximum iterations")
         Ok(result)
 
     # If / else
@@ -242,11 +251,9 @@ impl JsInterpreter:
     # While loop
     me exec_while(cond: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
         var result = JsValue.Undefined
-        var iteration = 0
-        val max_iterations = 100000
         var should_exit = false
         val needs_loop_env = _stmts_have_lexical_decl(body)
-        while iteration < max_iterations:
+        while true:
             val cond_val = self.eval_expression(cond, env)?
             if not is_truthy(cond_val):
                 break
@@ -268,9 +275,6 @@ impl JsInterpreter:
                 i = i + 1
             if should_exit:
                 break
-            iteration = iteration + 1
-        if iteration >= max_iterations:
-            self.logger.warn("While loop exceeded maximum iterations")
         Ok(result)
 
     # For loop
@@ -288,10 +292,8 @@ impl JsInterpreter:
         val needs_iter_env = _stmts_have_lexical_decl(body)
 
         var result = JsValue.Undefined
-        var iteration = 0
-        val max_iterations = 100000
         var should_exit = false
-        while iteration < max_iterations:
+        while true:
             val cond_val = self.eval_expression(cond, for_env)?
             if not is_truthy(cond_val):
                 break
@@ -314,9 +316,6 @@ impl JsInterpreter:
             if should_exit:
                 break
             self.eval_expression(update, for_env)?
-            iteration = iteration + 1
-        if iteration >= max_iterations:
-            self.logger.warn("For loop exceeded maximum iterations")
         Ok(result)
 
     # Return statement
