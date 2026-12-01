@@ -297,7 +297,11 @@ pub(crate) fn compute_object_borrows(
         }
         let mut name_deps: HashMap<usize, Vec<Lend>> = HashMap::new();
         for def in defs {
+            // A body that runs transient-scope or session-heap reclamation
+            // (`returned_struct_free::is_transient_scope_call`) is never
+            // summarized, matching the release passes that skip such functions.
             if !borrow_summary_def_ok(def)
+                || super::returned_struct_free::has_transient_scope_control(&def.body)
                 || def.params.len() != params.len()
                 || def
                     .params

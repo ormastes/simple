@@ -38,6 +38,9 @@ const PRELUDE: &str = "class Pt:
     fn hand():
         stash(self)
 
+    fn scoped() -> i64:
+        transient_scope_end() + self.x
+
     fn plus(o: Pt) -> i64:
         self.x + o.x
 
@@ -94,6 +97,9 @@ fn stash(p: Pt):
 
 fn via_trait(a: Area) -> i64:
     a.area()
+
+fn transient_scope_end() -> i64:
+    0
 
 fn take2(b: Box2, q: Pt) -> i64:
     g_box = b
@@ -400,6 +406,7 @@ fn summary_marks_only_borrowing_parameters() {
         "stash",
         "via_trait",
         "Pt.len",
+        "Pt.scoped",
     ] {
         assert!(!borrowed(name), "{name} lets its first parameter escape");
     }
