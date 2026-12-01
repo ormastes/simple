@@ -2152,8 +2152,7 @@ fn _web_iframe_child_html(nd: HNode) -> text:
 
 # Copy a child [u32] buffer (cw*ch) into the parent framebuffer at (dx,dy),
 # clipped to the parent bounds. Opaque replace (the iframe box owns its pixels).
-fn _web_blit_child(fb: [u32], fbw: i32, fbh: i32, dx: i32, dy: i32, cw: i32, ch: i32, child: [u32]) -> [u32]:
-    var out = fb
+fn _web_blit_child_in_place(mut out: [u32], fbw: i32, fbh: i32, dx: i32, dy: i32, cw: i32, ch: i32, child: [u32]) -> [u32]:
     if cw <= 0 or ch <= 0:
         return out
     val x0 = if dx < 0: 0 else: dx
@@ -2167,6 +2166,10 @@ fn _web_blit_child(fb: [u32], fbw: i32, fbh: i32, dx: i32, dy: i32, cw: i32, ch:
     if width > 0 and height > 0:
         blit_rect(out, fbw.to_i64(), x0.to_i64(), y0.to_i64(), child, cw.to_i64(), (x0 - dx).to_i64(), (y0 - dy).to_i64(), width.to_i64(), height.to_i64())
     out
+
+fn _web_blit_child(fb: [u32], fbw: i32, fbh: i32, dx: i32, dy: i32, cw: i32, ch: i32, child: [u32]) -> [u32]:
+    var out = fb
+    _web_blit_child_in_place(out, fbw, fbh, dx, dy, cw, ch, child)
 
 # Render one child document to a cw*ch [u32] buffer via the full pipeline.
 # `extra_rules` are prepended to the child's own rules for "shared" space (empty
@@ -2205,8 +2208,23 @@ fn _web_render_child_pixels(child_html: text, cw: i32, ch: i32, extra_rules: Rul
 # the current document's depth; a child at depth+1 beyond the cap is replaced by
 # a flat placeholder and never recursed into.
 fn _web_paint_iframes(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw: [i32], bh: [i32], parent_rules: Rules, fb: [u32], fbw: i32, fbh: i32, depth: i32) -> [u32]:
-    var out = fb
     val node_count = nodes.len() as i32
+    var has_visible_iframe = false
+    var scan = 0
+    while scan < node_count:
+        if nodes[scan].tag == "iframe":
+            val st = styles[scan]
+            val hidden = st.display == "none" or st.visibility_hidden or content_paint_hidden_by_ancestor(nodes, styles, scan)
+            if not hidden:
+                val cw = bw[scan] - st.border_l - st.border_r - st.pad_l - st.pad_r
+                val ch = bh[scan] - st.border_t - st.border_b - st.pad_t - st.pad_b
+                if cw > 0 and ch > 0 and bx[scan] + st.border_l + st.pad_l < fbw and by[scan] + st.border_t + st.pad_t < fbh:
+                    has_visible_iframe = true
+                    break
+        scan = scan + 1
+    if not has_visible_iframe:
+        return fb
+    var out = fb
     var i = 0
     # cpu-lane-loop-ok: one pass over the node list blitting each iframe's separately-rendered child framebuffer; bound is node_count and only iframe-tagged nodes do work
     while i < node_count:
@@ -2235,7 +2253,7 @@ fn _web_paint_iframes(nodes: [HNode], styles: [Style], bx: [i32], by: [i32], bw:
                         val child_px = _web_render_child_pixels(child_html, cw, ch, extra, depth + 1)
                         _web_budget_set_deadline_us(save_deadline)
                         if child_px.len() == cw * ch:
-                            out = _web_blit_child(out, fbw, fbh, cx, cy, cw, ch, child_px)
+                            out = _web_blit_child_in_place(out, fbw, fbh, cx, cy, cw, ch, child_px)
         i = i + 1
     out
 
