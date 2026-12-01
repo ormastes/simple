@@ -346,8 +346,10 @@ to be re-homed onto these contracts, not a parallel service.
 The producer validates for its own language; the seed **re-validates
 structurally and by type** and trusts nothing. A module that fails validation
 compiles nothing and reports a stable error code. This entry is the only way
-JS/WASM/SS-web code reaches the seed backend; `rt_jit_compile_source` remains
-for ordinary Simple source and is not used by web providers.
+JS and WASM code reaches the seed backend (D02). Page Simple (SS-web) may use
+the sandboxed `rt_jit_compile_source` entry first (TODO 581-583; shared design
+Appendix R.4 a; #13335) and moves to this entry once it exists. Otherwise
+`rt_jit_compile_source` serves ordinary Simple source only.
 
 ### 8.2 Why not "serialize `MirModule`"
 
