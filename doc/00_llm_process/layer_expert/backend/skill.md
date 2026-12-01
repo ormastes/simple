@@ -556,11 +556,21 @@ Added in the second round (same PR, 2026-12-02):
   before the call as well as after. Runtime code whose cost is not one pass
   over the memory budget polls `sandbox_exit::poll()` while the thread runs
   sandboxed code (`set_thread_armed`, toggled by `enter_compiled` /
-  `suspend_compiled` / `leave_compiled`): a text comparison of 64 KiB or more
-  in `value_eq` / `value_compare`, each element of `rt_array_unique`, every
+  `suspend_compiled` / `leave_compiled`): `value_eq` / `value_compare` charge
+  the bytes (texts) or elements (arrays) they compare through
+  `sandbox_exit::charge` and poll every `POLL_WORK` (1M) units, so millions
+  of mid-sized comparisons in one `contains` stop too; each element of
+  `rt_array_unique`, every
   4096 comparisons of `rt_array_sort` / `sorted` / `rt_string_sorted` (a
   polled `sort_by` replaces the unpolled kernels only while armed), and
   every 4096 rounds of the `repeat` loop. A poll site must hold no lock.
+  Allow-listed functions the thunk cannot carry (no `RUNTIME_FUNCS` entry or
+  a float ABI) get no boundary check; their list is pinned by
+  `runtime_functions_linked_without_the_deadline_thunk`.
+- **The heap guard does not raise while `track_transient_heap` grows its
+  owner** (`sandbox_exit::hold_raise_if_armed`): leaving from inside that
+  growth would keep the session `RefCell` borrowed. The per-slice check
+  still sees the growth.
 - **Cleanup frees the instance's objects.** Each instance owns a
   `SandboxHeap` (a session heap with `alloc_depth` 1, `collections.rs`),
   installed as the thread's session heap for the whole `invoke` (staged text

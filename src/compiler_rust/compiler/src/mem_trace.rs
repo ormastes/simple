@@ -304,7 +304,7 @@ pub fn sandbox_guard_set(limit: usize, base: usize) -> (usize, usize) {
 #[inline(never)]
 fn sandbox_guard_check(size: usize) {
     let limit = SANDBOX_GUARD_LIMIT.try_with(|c| c.get()).unwrap_or(0);
-    if limit == 0 {
+    if limit == 0 || simple_runtime::sandbox_exit::raise_held() {
         return;
     }
     let base = SANDBOX_GUARD_BASE.try_with(|c| c.get()).unwrap_or(0);

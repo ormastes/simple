@@ -274,10 +274,11 @@ unsafe fn heap_value_eq(
     match (ta, tb) {
         (Some(HeapObjectType::String), Some(HeapObjectType::String)) => {
             let (left, right) = ((*typed::<RuntimeString>(a)).as_bytes(), (*typed::<RuntimeString>(b)).as_bytes());
-            // An element loop of long-text comparisons is the costliest thing one
-            // runtime call can do; the sandbox deadline is read before each one.
-            if left.len() == right.len() && left.len() >= crate::sandbox_exit::POLL_BYTES {
-                crate::sandbox_exit::poll();
+            // An element loop of text comparisons is the costliest thing one
+            // runtime call can do: the sandbox deadline is read every
+            // `POLL_WORK` bytes compared.
+            if left.len() == right.len() {
+                crate::sandbox_exit::charge(left.len());
             }
             left == right
         }
@@ -292,6 +293,7 @@ unsafe fn heap_value_eq(
                 && value_eq_inner((*ea).payload, (*eb).payload, visited)
         }
         (Some(HeapObjectType::Array), Some(HeapObjectType::Array)) => {
+            crate::sandbox_exit::charge((*typed::<RuntimeArray>(a)).len as usize);
             array_eq(typed::<RuntimeArray>(a), typed::<RuntimeArray>(b), visited)
         }
         (Some(HeapObjectType::Object), Some(HeapObjectType::Object)) => {
@@ -518,9 +520,7 @@ fn compare_heap_strings(a: RuntimeValue, b: RuntimeValue) -> Option<i64> {
     let sb = get_typed_ptr::<RuntimeString>(b, HeapObjectType::String)?;
     unsafe {
         let (left, right) = ((*sa).as_bytes(), (*sb).as_bytes());
-        if left.len().min(right.len()) >= crate::sandbox_exit::POLL_BYTES {
-            crate::sandbox_exit::poll();
-        }
+        crate::sandbox_exit::charge(left.len().min(right.len()));
         Some(compare_bytes(left, right))
     }
 }

@@ -857,3 +857,68 @@ fn cleanup_frees_what_the_module_allocated() {
     // `keep` alone is 32 MiB; other tests allocate concurrently.
     assert!(freed >= 24 * 1024 * 1024, "freed {freed} bytes");
 }
+
+#[test]
+fn many_mid_sized_comparisons_stop_at_the_deadline() {
+    // Each comparison is short (60,000 bytes, or a 100,000-element array),
+    // but one `contains` makes millions of them: comparison work is charged
+    // and polled, not only a single long compare.
+    for (name, source, n) in [
+        (
+            "texts",
+            "fn f(n: i64) -> i64:\n    val s = \"a\".repeat(60000)\n    val t = \"a\".repeat(59999) + \"b\"\n    val xs = [s; n]\n    if xs.contains(t):\n        return 1\n    0\n",
+            4_000_000,
+        ),
+        (
+            "arrays",
+            "fn f(n: i64) -> i64:\n    var a: [i64] = []\n    var i = 0\n    while i < 100000:\n        a.push(0)\n        i = i + 1\n    var b: [i64] = []\n    i = 0\n    while i < 99999:\n        b.push(0)\n        i = i + 1\n    b.push(1)\n    val xs = [a; n]\n    if xs.contains(b):\n        return 1\n    0\n",
+            100_000,
+        ),
+    ] {
+        let h = compiled("", source);
+        set_budget(h, 20_000_000, 50_000);
+        let started = std::time::Instant::now();
+        assert_eq!(call1(h, "f", n).0, 2, "{name}: {}", error_text(h));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "{name}: {:?}", started.elapsed());
+        cleanup(h);
+    }
+}
+
+#[test]
+fn runtime_functions_linked_without_the_deadline_thunk() {
+    // Every language-runtime function is linked through `runtime_thunk`
+    // except these, whose ABI it cannot carry (float or more than six
+    // parameters, or no signature on record). Their deadline is read at the
+    // next fuel slice instead; the ones that loop over guest data either
+    // poll (sorted, unique, comparisons inside count/last_index_of) or are
+    // one pass over memory the budget bounds. A new name here needs that
+    // review.
+    const REVIEWED: &[&str] = &[
+        "rt_array_all", "rt_array_all_truthy", "rt_array_any", "rt_array_any_truthy", "rt_array_concat",
+        "rt_array_count", "rt_array_enumerate", "rt_array_fill", "rt_array_flatten", "rt_array_join",
+        "rt_array_last_index_of", "rt_array_max", "rt_array_min", "rt_array_new_with_cap",
+        "rt_array_new_with_cap_bool", "rt_array_new_with_cap_i64", "rt_array_new_with_cap_text",
+        "rt_array_push_grow", "rt_array_range", "rt_array_sort_desc", "rt_array_sorted", "rt_array_sum",
+        "rt_array_take", "rt_array_unique", "rt_array_zip", "rt_dict_entries", "rt_dict_free",
+        "rt_dict_get_i64_raw", "rt_dict_set_i64_raw", "rt_for_iterable", "rt_option_float_pack",
+        "rt_range_inclusive", "rt_string_parse_int", "rt_text_to_bytes", "rt_tuple_free", "rt_value_as_float",
+        "rt_value_float",
+    ];
+    let unreviewed: Vec<&str> = LANGUAGE_RUNTIME
+        .iter()
+        .copied()
+        .filter(|name| !name.starts_with("rt_math_") && !REVIEWED.contains(name))
+        .filter(|name| !crate::codegen::jit_sandbox::runtime_thunk_supported(name))
+        .collect();
+    assert!(unreviewed.is_empty(), "{unreviewed:?}");
+}
+
+#[test]
+fn the_stack_limit_fails_closed_near_the_stack_floor() {
+    let low = thread_stack_low().expect("Linux reports the thread's stack floor");
+    // Too close to the floor for the reserve: no limit, so invoke refuses.
+    assert_eq!(stack_limit_for(low + STACK_RESERVE_BYTES), None);
+    // Far above it: a limit at most SANDBOX_STACK_BYTES below `here`.
+    let here = low + STACK_RESERVE_BYTES + 4 * SANDBOX_STACK_BYTES;
+    assert_eq!(stack_limit_for(here), Some(here - SANDBOX_STACK_BYTES));
+}

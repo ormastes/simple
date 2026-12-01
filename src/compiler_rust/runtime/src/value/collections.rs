@@ -472,6 +472,9 @@ fn allocation_uses_session_v1(alloc_depth: i32, module_running: bool) -> bool {
 }
 
 pub(crate) fn track_transient_heap(value: RuntimeValue) -> RuntimeValue {
+    // Both owners below grow under a `RefCell` borrow; the sandbox heap guard
+    // must not leave from inside that growth (it would stay borrowed).
+    let _hold = crate::sandbox_exit::hold_raise_if_armed();
     // A live session owns what a paused/absent module scope would have left
     // permanent, and everything inside rt_session_alloc_begin/end (I3).
     let to_session = SESSION_HEAP.with(|slot| {

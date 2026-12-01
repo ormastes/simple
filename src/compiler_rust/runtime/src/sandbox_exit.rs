@@ -11,8 +11,8 @@
 //! sandboxed code, the hook returns and the process ends as before.
 //!
 //! Runtime functions whose cost is not bounded by one pass over the memory
-//! budget (element loops that compare long texts, sorts, `unique`, repeat
-//! loops) call `poll()` or `Poller::tick()`. While compiled sandbox code runs
+//! budget call `poll()`, `Poller::tick()` (sorts, `unique`, repeat loops) or
+//! `charge(units)` (comparisons, by bytes or elements compared). While compiled sandbox code runs
 //! on the thread (`set_thread_armed`), that calls the poll hook, which leaves
 //! the sandbox when the task is past its deadline. A poll site must hold no
 //! lock: leaving skips the Rust frames above the compiled code.
@@ -29,14 +29,20 @@ pub const FATAL_MEMORY: i64 = 1;
 
 /// Units of work between two polls in `Poller`.
 pub const POLL_INTERVAL: u32 = 4096;
-/// Text length from which a single comparison polls first.
-pub const POLL_BYTES: usize = 64 * 1024;
 
 static FATAL_HOOK: AtomicUsize = AtomicUsize::new(0);
 static POLL_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// Threads marked by `set_thread_armed`; zero in a process that never runs
+/// sandboxed code, so `charge` is one relaxed load there.
+static ARMED_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Units of `charge` between two polls (about a millisecond of comparing).
+pub const POLL_WORK: usize = 1 << 20;
 
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    static WORK: Cell<usize> = const { Cell::new(0) };
+    static HOLD: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Install the fatal hook. It must either not return (it left the sandbox)
@@ -55,7 +61,68 @@ pub fn set_sandbox_poll_hook(hook: extern "C" fn()) {
 /// Mark this thread as running (`true`) or not running sandboxed code.
 /// Returns the previous mark.
 pub fn set_thread_armed(armed: bool) -> bool {
-    ARMED.try_with(|a| a.replace(armed)).unwrap_or(false)
+    let previous = ARMED.try_with(|a| a.replace(armed)).unwrap_or(armed);
+    if armed && !previous {
+        ARMED_THREADS.fetch_add(1, Ordering::Relaxed);
+    } else if !armed && previous {
+        ARMED_THREADS.fetch_sub(1, Ordering::Relaxed);
+    }
+    previous
+}
+
+/// Count `units` of work (bytes or elements compared) and poll once every
+/// `POLL_WORK` units, so an element loop of many mid-sized comparisons is
+/// stopped as surely as one long comparison.
+#[inline]
+pub fn charge(units: usize) {
+    if ARMED_THREADS.load(Ordering::Relaxed) != 0 {
+        charge_slow(units);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn charge_slow(units: usize) {
+    if !thread_armed() {
+        return;
+    }
+    let work = WORK.try_with(|w| w.get()).unwrap_or(0).saturating_add(units);
+    if work >= POLL_WORK {
+        let _ = WORK.try_with(|w| w.set(0));
+        poll_slow();
+    } else {
+        let _ = WORK.try_with(|w| w.set(work));
+    }
+}
+
+/// While the returned value lives, the sandbox heap guard does not leave the
+/// sandbox from inside an allocation on this thread (the per-slice check
+/// still sees the growth). Held around runtime code that allocates while a
+/// `RefCell` is borrowed, which a non-local exit would leave borrowed.
+/// `hold_raise` on a thread running sandboxed code; `None` (one relaxed load)
+/// in a process that runs none.
+#[inline]
+pub fn hold_raise_if_armed() -> Option<HoldRaise> {
+    (ARMED_THREADS.load(Ordering::Relaxed) != 0 && thread_armed()).then(hold_raise)
+}
+
+pub fn hold_raise() -> HoldRaise {
+    let _ = HOLD.try_with(|h| h.set(h.get() + 1));
+    HoldRaise(())
+}
+
+/// True while a `hold_raise` value lives on this thread.
+#[inline]
+pub fn raise_held() -> bool {
+    HOLD.try_with(|h| h.get() != 0).unwrap_or(false)
+}
+
+pub struct HoldRaise(());
+
+impl Drop for HoldRaise {
+    fn drop(&mut self) {
+        let _ = HOLD.try_with(|h| h.set(h.get().saturating_sub(1)));
+    }
 }
 
 /// True while compiled sandbox code runs on this thread.
