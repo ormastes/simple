@@ -404,20 +404,34 @@ pub(crate) fn function_module_owner(func: &Arc<FunctionDef>) -> Option<Arc<str>>
     let key = Arc::as_ptr(func) as usize;
     FUNCTION_MODULE_OWNER
         .with(|cell| cell.borrow().get(&key).cloned())
-        .or_else(|| {
-            func.attributes.iter().find_map(|attribute| {
-                attribute
-                    .name
-                    .strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX)
-                    .map(|raw| {
-                        Arc::from(
-                            crate::interpreter::normalize_path_key(Path::new(raw))
-                                .to_string_lossy()
-                                .as_ref(),
-                        )
-                    })
+        .or_else(|| attribute_module_owner(func))
+}
+
+/// The owner a candidate's flatten attribute names, for a candidate that
+/// `FUNCTION_MODULE_OWNER` never recorded.
+fn attribute_module_owner(func: &FunctionDef) -> Option<Arc<str>> {
+    func.attributes.iter().find_map(|attribute| {
+        attribute
+            .name
+            .strip_prefix(crate::interpreter::FLATTEN_MODULE_OWNER_ATTR_PREFIX)
+            .map(|raw| {
+                Arc::from(
+                    crate::interpreter::normalize_path_key(Path::new(raw))
+                        .to_string_lossy()
+                        .as_ref(),
+                )
             })
-        })
+    })
+}
+
+/// `function_module_owner(func) == owner`, read through an already-held
+/// borrow of `FUNCTION_MODULE_OWNER` without cloning the owner `Arc`: the
+/// per-call overload scans compare many candidates against one owner.
+fn owned_by(owners: &HashMap<usize, Arc<str>>, func: &Arc<FunctionDef>, owner: &str) -> bool {
+    match owners.get(&(Arc::as_ptr(func) as usize)) {
+        Some(recorded) => **recorded == *owner,
+        None => attribute_module_owner(func).is_some_and(|o| *o == *owner),
+    }
 }
 
 /// Every registered definition of `name`: the overload set plus the flat-map
@@ -615,11 +629,13 @@ fn import_bound_candidate(
     // The caller's own declaration is ONE of the visible definitions, not a
     // veto: when the module also imports `name`, the arguments choose
     // (`own_vs_import_bound`). Bug: seed_same_name_fn_binding_2026-11-27.
-    let own = pool
-        .iter()
-        .chain(functions.get(name))
-        .find(|candidate| function_module_owner(candidate).is_some_and(|o| *o == *current))
-        .cloned();
+    let own = FUNCTION_MODULE_OWNER.with(|cell| {
+        let owners = cell.borrow();
+        pool.iter()
+            .chain(functions.get(name))
+            .find(|candidate| owned_by(&owners, candidate, &current))
+            .cloned()
+    });
     if debug_dupdispatch() {
         let b = crate::interpreter::owner_bindings(&current);
         eprintln!(
@@ -713,19 +729,35 @@ fn best_declared(
     score: &dyn Fn(&FunctionDef) -> Option<usize>,
 ) -> Option<(usize, Arc<FunctionDef>)> {
     let mut best: Option<(usize, &Arc<FunctionDef>)> = score(first).map(|s| (s, first));
-    if let Some(owner) = function_module_owner(first) {
-        for candidate in pool {
-            if Arc::ptr_eq(candidate, first) || !function_module_owner(candidate).is_some_and(|o| *o == *owner) {
-                continue;
-            }
-            if let Some(s) = score(candidate) {
-                let better = match &best {
-                    None => true,
-                    Some((b, current)) => s > *b || (s == *b && fewer_type_params(candidate, current)),
-                };
-                if better {
-                    best = Some((s, candidate));
-                }
+    // Fast path: a pool holding no definition besides `first` has no
+    // sibling to rank, so its owner is never looked up.
+    if pool.iter().all(|candidate| Arc::ptr_eq(candidate, first)) {
+        return best.map(|(s, f)| (s, Arc::clone(f)));
+    }
+    // Same-owner siblings of `first`, found under ONE borrow of the owner
+    // map with no `Arc` clone per candidate; scored after the borrow ends.
+    let siblings: smallvec::SmallVec<[bool; 8]> = FUNCTION_MODULE_OWNER.with(|cell| {
+        let owners = cell.borrow();
+        let owner = match owners.get(&(Arc::as_ptr(first) as usize)) {
+            Some(recorded) => Some(Arc::clone(recorded)),
+            None => attribute_module_owner(first),
+        };
+        pool.iter()
+            .map(|candidate| {
+                owner
+                    .as_deref()
+                    .is_some_and(|owner| !Arc::ptr_eq(candidate, first) && owned_by(&owners, candidate, owner))
+            })
+            .collect()
+    });
+    for (candidate, _) in pool.iter().zip(&siblings).filter(|(_, sibling)| **sibling) {
+        if let Some(s) = score(candidate) {
+            let better = match &best {
+                None => true,
+                Some((b, current)) => s > *b || (s == *b && fewer_type_params(candidate, current)),
+            };
+            if better {
+                best = Some((s, candidate));
             }
         }
     }
