@@ -392,6 +392,106 @@ fn nll_live_aliases_at(aliases: [LoanAlias], local_events: Dict<i64, [i64]>, pos
         return aliases
     kept
 
+fn nll_collect_relevant_loan_locals(
+    initial_loans: [LoanAlias],
+    borrow_dest: Dict<i64, i64>,
+    loan_events: Dict<i64, [LoanEvent]>
+) -> Dict<i64, bool>:
+    """Collect the exact closure of locals that can ever appear in a LoanAlias.
+
+    `nll_live_aliases_at` only ever queries locals stored inside `LoanAlias`
+    places (seeded by initial_loans and borrow_dest, and propagated via Copy /
+    UnionCopy). Non-loan temporaries can never carry loan provenance, so
+    filtering point liveness to this closure preserves exact borrow semantics
+    while keeping `live_in`/`live_out` proportional to active loan variables.
+    """
+    var relevant: Dict<i64, bool> = {}
+    var queue: [i64] = []
+    var nonlocal_relevant = false
+
+    for alias in initial_loans:
+        match loan_alias_place(alias).base:
+            case PlaceBase.Local(local_id):
+                if not relevant.contains_key(local_id):
+                    relevant[local_id] = true
+                    queue = queue.push(local_id)
+            case _:
+                nonlocal_relevant = true
+
+    for loan_id in borrow_dest.keys():
+        val dest_local = borrow_dest[loan_id]
+        if not relevant.contains_key(dest_local):
+            relevant[dest_local] = true
+            queue = queue.push(dest_local)
+
+    var copy_edges: Dict<i64, [i64]> = {}
+    var to_nonlocal: Dict<i64, bool> = {}
+    var nonlocal_to_locals: [i64] = []
+
+    for point in loan_events.keys():
+        val events: [LoanEvent] = loan_events[point]
+        for ev in events:
+            match ev:
+                case LoanEvent.Copy(source, destination):
+                    match source.base:
+                        case PlaceBase.Local(src_id):
+                            match destination.base:
+                                case PlaceBase.Local(dst_id):
+                                    var edges: [i64] = if copy_edges.contains_key(src_id): copy_edges[src_id] else: []
+                                    edges = edges.push(dst_id)
+                                    copy_edges[src_id] = edges
+                                case _:
+                                    to_nonlocal[src_id] = true
+                        case _:
+                            match destination.base:
+                                case PlaceBase.Local(dst_id):
+                                    nonlocal_to_locals = nonlocal_to_locals.push(dst_id)
+                                case _:
+                                    pass
+                case LoanEvent.UnionCopy(sources, destination):
+                    for source in sources:
+                        match source.base:
+                            case PlaceBase.Local(src_id):
+                                match destination.base:
+                                    case PlaceBase.Local(dst_id):
+                                        var edges: [i64] = if copy_edges.contains_key(src_id): copy_edges[src_id] else: []
+                                        edges = edges.push(dst_id)
+                                        copy_edges[src_id] = edges
+                                    case _:
+                                        to_nonlocal[src_id] = true
+                            case _:
+                                match destination.base:
+                                    case PlaceBase.Local(dst_id):
+                                        nonlocal_to_locals = nonlocal_to_locals.push(dst_id)
+                                    case _:
+                                        pass
+                case _:
+                    pass
+
+    if nonlocal_relevant:
+        for dst_id in nonlocal_to_locals:
+            if not relevant.contains_key(dst_id):
+                relevant[dst_id] = true
+                queue = queue.push(dst_id)
+
+    var cursor = 0
+    while cursor < queue.len():
+        val cur = queue[cursor]
+        cursor = cursor + 1
+        if copy_edges.contains_key(cur):
+            val edges: [i64] = copy_edges[cur]
+            for dst_id in edges:
+                if not relevant.contains_key(dst_id):
+                    relevant[dst_id] = true
+                    queue = queue.push(dst_id)
+        if not nonlocal_relevant and (to_nonlocal[cur] ?? false):
+            nonlocal_relevant = true
+            for dst_id in nonlocal_to_locals:
+                if not relevant.contains_key(dst_id):
+                    relevant[dst_id] = true
+                    queue = queue.push(dst_id)
+    relevant
+
 fn nll_local_live_at(events: [i64], position: i64, block_end: i64, live_out: [i64], local: i64) -> bool:
     val key = position * 2
     var lo = 0
@@ -1005,6 +1105,8 @@ class NLLChecker:
             return
         if not points.contains_key(self.cfg.entry):
             return
+        val relevant_locals = nll_collect_relevant_loan_locals(
+            self.initial_loans, self.borrow_graph.borrow_dest, self.loan_events)
         var point_position: Dict<i64, i64> = {}
         var block_end: Dict<i64, i64> = {}
         var local_events: Dict<i64, [i64]> = {}
@@ -1016,6 +1118,7 @@ class NLLChecker:
             # gen = locals whose first mention in the block is a use (a
             # same-point use precedes the def); kill = every defined local.
             var gen_list: [i64] = []
+            var gen_seen: Dict<i64, bool> = {}
             var kill_list: [i64] = []
             var defined: Dict<i64, bool> = {}
             for point in points[block_id]:
@@ -1023,10 +1126,16 @@ class NLLChecker:
                 val uses = if self.point_uses.contains_key(point): nll_sorted_set(self.point_uses[point]) else: []
                 val defs = if self.point_defs.contains_key(point): nll_sorted_set(self.point_defs[point]) else: []
                 for local in uses:
-                    if not (defined[local] ?? false): gen_list = gen_list.push(local)
+                    if not relevant_locals.contains_key(local):
+                        continue
+                    if not (defined[local] ?? false) and not (gen_seen[local] ?? false):
+                        gen_seen[local] = true
+                        gen_list = gen_list.push(local)
                     var events: [i64] = local_events[local] ?? []
                     local_events[local] = events.push(position * 2 + 1)
                 for local in defs:
+                    if not relevant_locals.contains_key(local):
+                        continue
                     if not (defined[local] ?? false):
                         defined[local] = true
                         kill_list = kill_list.push(local)
@@ -1052,9 +1161,13 @@ class NLLChecker:
             val block_id = queue[live_cursor]
             live_cursor = live_cursor + 1
             queued[block_id] = false
+            val succs = self.cfg.blocks[block_id].successors
             var live: [i64] = []
-            for successor in self.cfg.blocks[block_id].successors:
-                live = nll_sorted_union(live, live_in[successor] ?? [])
+            if succs.len() == 1:
+                live = live_in[succs[0]] ?? []
+            elif succs.len() > 1:
+                for successor in succs:
+                    live = nll_sorted_union(live, live_in[successor] ?? [])
             live_out[block_id] = live
             val entry_live = nll_sorted_union(block_gen[block_id], nll_sorted_minus(live, block_kill[block_id]))
             work = work + 1 + entry_live.len()
