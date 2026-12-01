@@ -184,13 +184,6 @@ static int bridge_target_equal(const uint8_t *a, size_t an, const uint8_t *b, si
 }
 
 static int bridge_targets_admit(simple_backend_slice_v1 wire, simple_backend_slice_v1 target) {
-#if defined(__x86_64__) || defined(_M_X64)
-    static const char host_arch[] = "x86_64";
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    static const char host_arch[] = "aarch64";
-#else
-    static const char host_arch[] = "";
-#endif
     if (!wire.data || !wire.size || !target.data || !target.size) return 0;
     char want[16] = {0};
     size_t want_n = bridge_target_arch(target.data, (size_t)target.size, want);
@@ -211,7 +204,8 @@ static int bridge_targets_admit(simple_backend_slice_v1 wire, simple_backend_sli
         if (matched) continue;
         if (len == 1 && entry[0] == '*') { matched = 1; continue; }
         if (bridge_target_equal(entry, len, (const uint8_t *)"host", 4)) {
-            matched = is_host || (want_n && !strcmp(want, host_arch));
+            /* mirrors backend_port.spl: "host" only names a request for "host" */
+            matched = is_host;
         } else if (bridge_target_equal(entry, len, target.data, (size_t)target.size)) {
             matched = 1;
         } else if (want_n) {

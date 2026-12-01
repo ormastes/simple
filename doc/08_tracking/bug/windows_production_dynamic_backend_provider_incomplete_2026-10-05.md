@@ -200,8 +200,8 @@ Executed 2026-11-03: all four plus the batch host PASS; `clang -fsyntax-only -Wa
 field in `simple_backend_plugin_v1.h` (struct layout unchanged): concatenated
 `<decimal length>:<bytes>` entries (length 1..4096, no leading zero, no separators), as
 published by the fixture (`4:host`) and `dynamic_aot_admitted_parity_spec.spl` (`6:x86_64`).
-Entries: `*` any, `host` (request `host`, or request arch == the runtime's compile-time host
-arch), an arch name (matches any triple of that arch, mirroring
+Entries: `*` any, `host` (only a request for `host`, mirroring
+`backend_port.spl`; review of #13449 rejected matching the runtime build arch, which ignores the OS), an arch name (matches any triple of that arch, mirroring
 `backend_target_list_supports_v1`), or a full triple (case-insensitive equality). Empty or
 malformed lists fail closed. Divergence from the Simple predicate, stated not hidden: only
 `amd64/x64 -> x86_64` and `arm64 -> aarch64` arch aliases are folded; other aliases

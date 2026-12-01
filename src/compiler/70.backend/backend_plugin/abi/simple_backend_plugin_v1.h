@@ -71,7 +71,7 @@ typedef struct {
     uint64_t roles, capabilities;
     /* targets_wire: concatenated "<decimal length>:<bytes>" entries (length 1..4096,
      * no separators), e.g. "4:host" or "6:x86_64" "22:x86_64-pc-windows-msvc".
-     * Entries: "*" (any target), "host" (the provider's own host arch), an arch
+     * Entries: "*" (any target), "host" (only a request for "host"), an arch
      * name, or a full triple. The bare single byte "*" is also accepted (legacy
      * portable providers). Empty or malformed lists never admit (status 110). */
     simple_backend_slice_v1 targets_wire;
