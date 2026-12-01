@@ -35,7 +35,7 @@ Traceability: REQ-WEB-TEXT-UNDERLINE-SKIP-INK-001 — an auto underline skips th
 # @tag: unit, browser_engine, paint, text_decoration, device_scale, chrome159
 # @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout.spl 1%
 use std.spec.*
-use std.common.ui.draw_ir.{DRAW_IR_COMMAND_RECT}
+use std.common.ui.draw_ir.{DRAW_IR_COMMAND_RECT, DRAW_IR_COMMAND_TEXT}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
     simple_web_layout_render_html_draw_ir
 }
@@ -108,3 +108,40 @@ describe "Skip-ink with letter-spacing (Chrome 159)":
         expect(runs.len()).to_equal(6)
         expect("{runs[0]} {runs[1]} {runs[2]} {runs[3]} {runs[4]}").to_equal("113-115 139-194 253-298 348-348 384-398")
         expect(runs[5].starts_with("422-")).to_equal(true)
+
+# The first text command's `font-identity` prop (the face layout resolved the run on).
+fn _text_identity(html: text) -> text:
+    val composition = simple_web_layout_render_html_draw_ir(html, 400, 300)
+    for batch in composition.batches:
+        for command in batch.commands:
+            if command.kind == DRAW_IR_COMMAND_TEXT:
+                for prop in command.computed_style:
+                    if prop.key == "font-identity":
+                        return prop.value
+    ""
+
+fn _underlined(body: text) -> text:
+    "<!doctype html><html lang=\"en\"><body style=\"margin:0;font:16px Liberation Sans\"><div style=\"text-decoration:underline\">" + body + "</div></body></html>"
+
+describe "Skip-ink on a run painted in a fallback face":
+    it "AC-5: a run the primary face cannot cover keeps one unbroken rule instead of cuts placed by the primary face's pens":
+        step("Fable probe at 54e2d9e269d: `日本語 gypsy page` cut under 語 and struck y/p/g; this engine falls back per RUN, so cuts walked in Liberation Sans land on glyphs painted in another face")
+        expect(_underline_rect_count(_underlined("gypsy page")) > 1).to_equal(true)
+        val primary = _text_identity(_underlined("gypsy page"))
+        val cjk = _underlined("日本語 gypsy page")
+        expect(_text_identity(cjk) != primary).to_equal(true)
+        expect(_underline_rect_count(cjk)).to_equal(1)
+        expect(_underline_rect_count(_underlined("한국어 jumping"))).to_equal(1)
+        expect(_underline_rect_count(_underlined("✓ gypsy query"))).to_equal(1)
+        expect(_underline_rect_count(_underlined("gypsy 😀 jumping"))).to_equal(1)
+        expect(_underline_rect_count(_underlined("gyp ← jq ⌘ gy"))).to_equal(1)
+
+    it "AC-6: a Latin run carrying a kana sound mark (sent to the CJK face) keeps one unbroken rule":
+        val kana = _underlined("x&#x3099;y gx")
+        expect(_text_identity(kana) != _text_identity(_underlined("xy gx"))).to_equal(true)
+        expect(_underline_rect_count(kana)).to_equal(1)
+
+describe "text-decoration-skip-ink: initial (Chrome 159)":
+    it "AC-7: `initial` under a `none` parent is `auto` and cuts the rule":
+        val initial_child = "<!doctype html><html><body style=\"margin:0;font:16px Liberation Sans\"><div style=\"text-decoration:underline;text-decoration-skip-ink:none\"><div style=\"text-decoration-skip-ink:initial\">gjpqy working</div></div></body></html>"
+        expect(_underline_rect_count(initial_child)).to_equal(2)

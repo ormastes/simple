@@ -5195,33 +5195,64 @@ fn _browser_face_line_units(spec_path: text) -> [i64]:
     units
 
 
-var _browser_skip_ink_blob_path: text = ""
-var _browser_skip_ink_blob: [u8] = []
-var _browser_skip_ink_kern: [i64] = []
+var _browser_skip_ink_blobs: Dict<text, [u8]> = {}
+var _browser_skip_ink_kerns: Dict<text, [i64]> = {}
+var _browser_skip_ink_blob_count: i64 = 0
+val _BROWSER_SKIP_INK_BLOB_LIMIT: i64 = 8
+var _browser_skip_ink_runs: Dict<text, [i64]> = {}
+var _browser_skip_ink_run_count: i64 = 0
+val _BROWSER_SKIP_INK_RUN_LIMIT: i64 = 4096
 
 # Underline skip-ink intercepts of `content` in the primary face of `family`:
 # two milli-px values per codepoint relative to the run origin, from
 # `sfnt_glyph_band_intercepts_milli` (left > right = no ink in the band), or []
-# when no face answers. The band is milli px below the baseline at
-# `size_milli` (the device font size). The last face blob read is kept, with
-# its `kern` info.
+# when no face answers or the face does not cover the run. The band is milli px
+# below the baseline at `size_milli` (the device font size). Results are kept
+# per (face request, size, band, content), since every frame repaints every
+# underlined run; face blobs and their `kern` info per candidate path (a
+# regular/bold mix re-read the font file on every switch). Both memos are
+# bounded and start over when full.
 # reason: family name, style flags, milli-px size and band edges are the web-style domain.
 # @allow(primitive_api)
 pub fn browser_face_skip_ink_intercepts_milli(family: text, bold: bool, italic: bool, content: text, size_milli: i64, band_top_milli: i64, band_bottom_milli: i64) -> [i64]:
     if content == "" or size_milli <= 0 or not browser_host_has_measured_face_set():
         return []
+    val run_key = "{family}|{bold}|{italic}|{size_milli}|{band_top_milli}|{band_bottom_milli}|{content}"
+    if val Some(hit) = _browser_skip_ink_runs.get(run_key):
+        return hit
+    val icepts = _browser_face_skip_ink_intercepts_uncached(family, bold, italic, content, size_milli, band_top_milli, band_bottom_milli)
+    if _browser_skip_ink_run_count >= _BROWSER_SKIP_INK_RUN_LIMIT:
+        _browser_skip_ink_runs = {}
+        _browser_skip_ink_run_count = 0
+    _browser_skip_ink_runs[run_key] = icepts
+    _browser_skip_ink_run_count = _browser_skip_ink_run_count + 1
+    icepts
+
+fn _browser_face_skip_ink_intercepts_uncached(family: text, bold: bool, italic: bool, content: text, size_milli: i64, band_top_milli: i64, band_bottom_milli: i64) -> [i64]:
     for candidate in browser_font_candidates_for_family(browser_font_family_for_style(family, bold, italic)):
         val clean_path = _browser_face_file_path(candidate)
         val face_idx = _browser_face_ttc_index(candidate)
         if clean_path != "" and face_idx >= 0 and file_exists(clean_path):
-            if _browser_skip_ink_blob_path != candidate:
+            var blob: [u8] = []
+            var kern: [i64] = [0]
+            if val Some(hit) = _browser_skip_ink_blobs.get(candidate):
+                blob = hit
+                if val Some(kern_hit) = _browser_skip_ink_kerns.get(candidate):
+                    kern = kern_hit
+            else:
                 val raw_blob = file_read_bytes(clean_path)
-                _browser_skip_ink_blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_blob(raw_blob, face_idx)
-                _browser_skip_ink_kern = if _browser_skip_ink_blob.len() == 0: [0] else: sfnt_blob_kern_face_info(_browser_skip_ink_blob)
-                _browser_skip_ink_blob_path = candidate
-            if _browser_skip_ink_blob.len() == 0:
+                blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_blob(raw_blob, face_idx)
+                kern = if blob.len() == 0: [0] else: sfnt_blob_kern_face_info(blob)
+                if _browser_skip_ink_blob_count >= _BROWSER_SKIP_INK_BLOB_LIMIT:
+                    _browser_skip_ink_blobs = {}
+                    _browser_skip_ink_kerns = {}
+                    _browser_skip_ink_blob_count = 0
+                _browser_skip_ink_blobs[candidate] = blob
+                _browser_skip_ink_kerns[candidate] = kern
+                _browser_skip_ink_blob_count = _browser_skip_ink_blob_count + 1
+            if blob.len() == 0:
                 return []
-            return sfnt_glyph_band_intercepts_milli(_browser_skip_ink_blob, _browser_skip_ink_kern, text_codepoints(content), size_milli, band_top_milli, band_bottom_milli)
+            return sfnt_glyph_band_intercepts_milli(blob, kern, text_codepoints(content), size_milli, band_top_milli, band_bottom_milli)
     []
 
 pub fn browser_normal_line_height_px(family: text, bold: bool, italic: bool, font_size: i32) -> i32:

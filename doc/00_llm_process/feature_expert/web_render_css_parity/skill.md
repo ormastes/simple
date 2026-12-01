@@ -7190,8 +7190,23 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   DejaVu Sans without); no band shift or height fits it together with the
   seven rows above, so the remaining difference is elsewhere (candidate: Skia
   builds the intercept path at its canonical 64 px size with slight hinting,
-  which can move the tail's y). Shaped runs and fallback-face runs get no
-  cuts (the primary face's cmap would answer the wrong glyphs). Simple paints
+  which can move the tail's y). Shaped runs (`used_face_units` set) get no
+  cuts. A run the primary face does not fully cover also gets no cuts:
+  `sfnt_glyph_band_intercepts_milli` answers [] when any non-ignorable
+  codepoint maps to glyph 0 (ignorable = C0/C1 controls incl. tab, soft
+  hyphen, zero-width / bidi format chars, word joiners, BOM, U+FE00..FE0F).
+- **Trap — this engine falls back per RUN, Chrome per cluster.** One `日`,
+  `✓`, `★`, `⌘`, emoji, Hangul or Thai codepoint (or a kana mark U+3099 in a
+  Latin family, sent to the CJK face by `_resolved_font_cjk_fallback_family`)
+  repaints the WHOLE run in another face with other advances, so cuts walked
+  in the primary face's `hmtx` landed under the wrong glyphs (Fable probe on
+  54e2d9e269d: `日本語 gypsy page` cut under 語 and struck y/p/g; drift also
+  before an emoji). Those runs now keep one unbroken rule (pre-PR behaviour);
+  Chrome would cut their Latin descenders. Computing cuts in the painting face
+  needs that face per segment (emoji have no `glyf` outlines at all) — open.
+  Spec AC-5 / AC-6 also assert the CJK/kana run's Draw IR `font-identity`
+  differs from the Latin control's, so they cannot pass vacuously on a host
+  without the fallback face. Simple paints
   the underline AFTER the text; Chrome paints it before, so with
   `skip-ink: none` black descenders show through Chrome's rule and not ours.
   `text-underline-offset: 2px` puts Chrome's rule at baseline + 2 (the offset
@@ -7218,7 +7233,7 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   column runs of an underline row (Chrome `--disable-gpu`, `#0f0` rule);
   intercept fits ran as a scratch `.spl` over `sfnt_glyph_band_intercepts_milli`
   scanning the band shift against every measured row at once.
-- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-4 (AC-4: letter-spaced k = 4),
+- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-7 (AC-4: letter-spaced k = 4; AC-5/6: fallback-face runs; AC-7: `initial`),
   `kana_voicing_mark_compose_chrome159_spec.spl` AC-1..AC-4 (red on base
   151b7911bc9, green on the lane). `list_marker_italic_underline_paint_spec`
   AC-7 now accepts the split rule (`working anchor`: cut around the `g`).
@@ -7241,3 +7256,15 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   table directory twice and the kern table once per underlined run. Measured
   html / overview at k = 4 cpu_simd, 3 alternated rounds, median wall: base
   20.9 / 11.8 s, lane 20.5 / 10.5 s; max RSS 3.1 GB both.
+- **Perf, link-heavy page** (300 underlined `<a>` runs, 800x3000 k = 1
+  cpu_simd, one render per process, order alternated, seed f43f68c218e
+  56124544 B, box load ~50): before the run memo auto 1.69 / 2.73 / 2.04 s vs
+  none 1.31 / 1.58 / 1.93 s; after auto 1.66 / 1.71 / 1.65 s vs none 1.06 /
+  0.83 / 1.00 s. One call is ~1 ms (300 distinct runs: 271-300 ms). Now
+  memoized per (family, style, size, band, content) — 300 repeat calls 301 ->
+  1 ms, so a repainted frame pays nothing — and face blobs + kern index per
+  candidate path (8 slots; the old single slot re-read the font file on every
+  regular/bold switch). The FIRST frame of a page with distinct link texts
+  still pays ~1 ms per run (open: a per-glyph memo inside the pen walk).
+- `text-decoration-skip-ink: initial` is `auto` (spec AC-7: a `none` parent
+  with an `initial` child cuts).
