@@ -176,6 +176,11 @@ pub struct Lowerer {
     /// non-flattened (native/AOT) lane, rewriting `g` back to the bare `f`
     /// there binds the LOCAL `f` and silently loses the import.
     pub(super) own_declared_function_names: std::collections::HashSet<String>,
+    /// Names of the types this module's AST implements a trait for
+    /// (`impl T for X`). Their instances carry an 8-byte vtable header ahead
+    /// of field 0, which a receiver-blind field load cannot see; see
+    /// `blind_field_candidate_has_vtable_header`.
+    pub(super) trait_implementor_names: std::collections::HashSet<String>,
     /// Struct/class names this module declares itself. An imported
     /// constructor-call default `T(...)` is lowered in the caller only when `T`
     /// is not one of these (a local `T` would shadow the callee type).
@@ -247,6 +252,12 @@ pub struct Lowerer {
     /// enum-slot check consumes it only for a receiver declared in the file
     /// being lowered; the float-into-int check consumes every row.
     pub(super) method_param_type_names: HashMap<String, Vec<Option<String>>>,
+    /// Declared parameter NAMES of class/struct/impl/enum/trait methods
+    /// (local and imported), keyed `Owner.method`, `self` excluded. Same
+    /// collision rule as `method_param_type_names`: a disagreeing second row
+    /// empties the entry. Consumed by `bind_named_method_args` so a named
+    /// argument binds to its declared slot, as in the interpreter.
+    pub(super) method_param_names: HashMap<String, Vec<String>>,
     /// Declared word-array shape per array parameter (`[i64]`, `List<u32>`, `[[i64]]`, `[i64]?`),
     /// parallel to `fn_param_type_names` / `method_param_type_names`, keyed the
     /// same way. Lets the `[u8]`-into-word-array check see a slot whose type is
@@ -553,6 +564,7 @@ impl Lowerer {
             type_field_type_names: HashMap::new(),
             function_aliases: HashMap::new(),
             own_declared_function_names: std::collections::HashSet::new(),
+            trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
@@ -587,6 +599,7 @@ impl Lowerer {
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             method_param_type_names: HashMap::new(),
+            method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
@@ -670,6 +683,7 @@ impl Lowerer {
             type_field_type_names: HashMap::new(),
             function_aliases: HashMap::new(),
             own_declared_function_names: std::collections::HashSet::new(),
+            trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
@@ -704,6 +718,7 @@ impl Lowerer {
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             method_param_type_names: HashMap::new(),
+            method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),
@@ -810,6 +825,7 @@ impl Lowerer {
             type_field_type_names: HashMap::new(),
             function_aliases: HashMap::new(),
             own_declared_function_names: std::collections::HashSet::new(),
+            trait_implementor_names: std::collections::HashSet::new(),
             own_declared_type_names: std::collections::HashSet::new(),
             own_imported_names: std::collections::HashSet::new(),
             imported_type_owners: HashMap::new(),
@@ -844,6 +860,7 @@ impl Lowerer {
             fn_param_bool: HashMap::new(),
             fn_param_type_names: HashMap::new(),
             method_param_type_names: HashMap::new(),
+            method_param_names: HashMap::new(),
             fn_param_array_elems: HashMap::new(),
             method_param_array_elems: HashMap::new(),
             static_method_names: HashSet::new(),

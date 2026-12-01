@@ -1,0 +1,106 @@
+"""Declaration binding for a field path rooted at an implicit row."""
+
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirParam, HirStruct}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.semantics.perf_facts.u32_range_field_identity.{range_rebound_expression}
+
+fn direct_row(expr: HirExpr, row: SymbolId) -> bool:
+    match expr.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _): symbol.id == row.id
+        case _: false
+
+fn scalar_column_type(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Bool | HirTypeKind.Str | HirTypeKind.Char | HirTypeKind.Int(_, _) | HirTypeKind.Float(_): true
+        case _: false
+
+# @allow(primitive_api) Tests the HIR marker reserved for an immutable typed-query row.
+pub fn is_query_row(param: HirParam) -> bool:
+    # parse_bracket_operand uses this unspellable name for its implicit row.
+    param.name.starts_with(":collection-row:") and not param.is_mutable
+
+fn column_record_owner(type_: HirType) -> SymbolId?:
+    match type_.kind:
+        case HirTypeKind.Named(owner, args):
+            if owner.id >= 0 and args.len() == 0: return Some(owner)
+        case _: ()
+    None
+
+fn column_result_supported(type_: HirType) -> bool:
+    match type_.kind:
+        case HirTypeKind.Optional(inner): scalar_column_type(inner)
+        case HirTypeKind.Array(element, None):
+            match element.kind:
+                case HirTypeKind.Optional(payload): scalar_column_type(payload)
+                case _: scalar_column_type(element)
+        case HirTypeKind.Named(_, _): column_record_owner(type_).is_some()
+        case _: scalar_column_type(type_)
+
+pub fn bind_column_field_path(body: HirExpr, row: HirParam, records: Dict<SymbolId, HirStruct>) -> HirExpr?:
+    if not is_query_row(row) or row.symbol.id < 0: return None
+    var cursor = body
+    var path: [HirExpr] = []
+    while true:
+        match cursor.kind:
+            case HirExprKind.Field(parent, _, _):
+                path.push(cursor)
+                cursor = parent
+            case _: break
+    if path.len() == 0 or not direct_row(cursor, row.symbol): return None
+    var bound = range_rebound_expression(cursor, cursor.kind)
+    bound.has_type_ = true
+    bound.type_ = row.type_
+    # Repeated by-value owners would require a recursively sized nominal record.
+    var visited: Dict<i64, bool> = {}
+    while path.len() > 0:
+        val step: HirExpr = path.pop().unwrap()
+        val owner = column_record_owner(bound.type_)
+        if not owner.? or not records.has(owner.unwrap()): return None
+        val owner_id = owner.unwrap()
+        if visited.has(owner_id.id): return None
+        visited[owner_id.id] = true
+        val record: HirStruct = records[owner_id]
+        if record.symbol.id != owner_id.id or record.type_params.len() != 0 or record.has_specialization_of:
+            return None
+        match step.kind:
+            case HirExprKind.Field(_, name, existing):
+                var selected: HirExpr? = None
+                for field in record.fields:
+                    if field.name == name:
+                        if selected.? or field.symbol.id < 0 or field.is_volatile or field.has_fixed_address or field.has_bits_attr:
+                            return None
+                        if val prior = existing:
+                            if prior.id != field.symbol.id: return None
+                        if step.has_type_ and not hir_types_equal(step.type_, field.type_): return None
+                        var member = range_rebound_expression(step, HirExprKind.Field(bound, name, Some(field.symbol)))
+                        member.type_ = field.type_
+                        member.has_type_ = true
+                        selected = Some(member)
+                if not selected.?: return None
+                bound = selected.unwrap()
+            case _: return None
+    if not column_result_supported(bound.type_): return None
+    if val owner = column_record_owner(bound.type_):
+        if visited.has(owner.id) or not records.has(owner): return None
+        val result: HirStruct = records[owner]
+        if result.symbol.id != owner.id or result.type_params.len() != 0 or result.has_specialization_of:
+            return None
+    Some(bound)
+
+# @allow(primitive_api) Tests the projected field path against its bound receiver and row.
+pub fn is_bound_column_field_path(receiver_element: HirType, param: HirParam, body: HirExpr) -> bool:
+    if not is_query_row(param) or param.symbol.id < 0 or not column_record_owner(receiver_element).? or
+            not hir_types_equal(receiver_element, param.type_) or not body.has_type_ or not column_result_supported(body.type_):
+        return false
+    var cursor = body
+    while true:
+        match cursor.kind:
+            case HirExprKind.Field(base, _, Some(field)):
+                if field.id < 0: return false
+                if direct_row(base, param.symbol):
+                    return not base.has_type_ or hir_types_equal(base.type_, receiver_element)
+                if not base.has_type_ or not column_record_owner(base.type_).?: return false
+                cursor = base
+            case _: return false
+    false

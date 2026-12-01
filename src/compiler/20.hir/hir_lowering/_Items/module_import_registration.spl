@@ -36,7 +36,7 @@ use compiler.common.attributes.{parse_function_attrs, parse_export_attrs, parse_
 use compiler.types.type_layout.{LayoutAttr, TypeLayoutKind, PlatformParseResult, PlatformDiagnosticLevel, PlatformLayoutDiagnostic}
 use compiler.common.dependency.visibility.{Visibility}
 use compiler.common.dependency.{member_access_scope_for_modules, member_visibility_allows, aggregate_constructor_visibility_allows}
-use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_package_name, module_surface_package_name_from_name}
+use compiler.hir.hir_lowering.module_surface_source_identity.{module_surface_canonical_path, module_surface_fold_std_alias, module_surface_package_name, module_surface_package_name_from_name}
 use compiler.common.module_path_naming.{module_logical_name_from_path, module_relative_name_from_path}
 use compiler.core.{decl_get_body, decl_get_name, decl_get_param_names, decl_get_param_types, decl_get_ret_type}
 use compiler.core.{STMT_EXPR, STMT_VAL_DECL, STMT_VAR_DECL, STMT_RETURN, stmt_get_tag, stmt_get_expr, stmt_get_name, stmt_get_type}
@@ -1177,13 +1177,123 @@ impl HirLowering:
                 self.symbols.rename_symbol(imported_fn_sym, imported_name)
             self.qualify_imported_function_symbol(imported_fn_sym, imported_mod.module_name, imported_name)
             val imported_callable: ModuleSurfaceCallable = imported_mod.callable_values[callable_position]
-            self.record_surface_call_arity_row(imported_fn_sym.id, imported_callable, false)
+            # Candidate literals only become facts after selecting the physical
+            # standard-library declaration, never the importing alias.
+            val defaults = imported_callable.cooperative_tile_literal_defaults_v1
+            var trusted_tile_defaults = false
+            if defaults != "":
+                val owner = module_surface_fold_std_alias(imported_mod.module_name)
+                val path = imported_mod.canonical_path
+                trusted_tile_defaults = (imported_name == "tiles" and
+                    owner == "lib.gc_async_mut.gpu.tile_domain" and imported_mod.canonical_name == owner and
+                    path.ends_with("/src/lib/gc_async_mut/gpu/tile_domain.spl")) or
+                    ((imported_name == "gemm_region" or imported_name == "gemm_region_ready" or
+                    imported_name == "gemm_region_two_slot_ready" or imported_name == "gemm_region_two_slot_ready_cpu") and
+                    owner == "lib.gc_async_mut.gpu.tile" and imported_mod.canonical_name == owner and
+                    path.ends_with("/src/lib/gc_async_mut/gpu/tile.spl"))
+            if trusted_tile_defaults:
+                self.record_surface_tile_call_arity_row(imported_fn_sym.id, imported_callable)
+            else:
+                self.record_surface_call_arity_row(imported_fn_sym.id, imported_callable, false)
             self.symbols.mark_generic_callable(imported_fn_sym, imported_callable.type_params.len())
             self.prescan_imported_generic_function_return(imported_fn_sym, imported_callable, fn_type)
             if not fn_type.?:
                 val declared_params = self.declared_imported_param_types_v1(
                     imported_callable, imported_mod.module_name, None)
                 self.symbols.mark_declared_callable_params_v1(imported_fn_sym, declared_params)
+            # The authored operation owns its prepared implementation. Keep its
+            # caller-local binding separate from any user function of the same name.
+            if (imported_name == "store_region_ready" or imported_name == "store_region_ready_cpu") and
+                    not imported_callable.is_extern and
+                    imported_callable.params.len() == 4 and imported_callable.type_params.len() == 0 and
+                    (imported_mod.module_name == "std.gc_async_mut.gpu.tile" or imported_mod.module_name == "lib.gc_async_mut.gpu.tile"):
+                val canonical = "gemm_store_region_two_slot_ready"
+                val physical = if module_surface_name_position(imported_mod.callable_names, canonical) >= 0: canonical
+                    else: "gemm_store_region_two_slot_ready_cpu"
+                if module_surface_name_position(imported_mod.callable_names, physical) >= 0:
+                    self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                        physical, ":processing:tile:two-slot-store", 0, 9)
+            if (imported_name == "processing_submit_u32_query" or imported_name == "processing_submit_u32_query_ready") and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_scan" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_scan"):
+                val ready = imported_name == "processing_submit_u32_query_ready"
+                val physical = if ready: "processing_submit_u32_record_scan_ready" else: "processing_submit_u32_record_scan"
+                val alias = if ready: ":processing:u32-query:ready-submit" else: ":processing:u32-query:record-submit"
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span, physical, alias, 1, 5)
+                val empty_helper = if ready: "processing_submit_u32_empty_record_scan_ready" else: "processing_submit_u32_empty_record_scan"
+                if module_surface_name_position(imported_mod.callable_names, empty_helper) >= 0:
+                    val empty_alias = if ready: ":processing:u32-query:empty-ready-submit" else: ":processing:u32-query:empty-submit"
+                    self.register_processing_query_submit_target(imported_index, imported_mod, import_span, empty_helper, empty_alias, 1, 5)
+            if imported_name == "processing_submit_u32_reduction_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_reduce" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_reduce"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_reduce_projection_ready", ":processing:u32-query:reduction-submit", 0, 2)
+            if imported_name == "processing_submit_u32_window_sum_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_window_sum" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_window_sum"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_window_projection_ready", ":processing:u32-query:window-submit", 1, 5)
+            if imported_name == "processing_submit_f64_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_join_projection_ready", ":processing:f64-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_u32_sort_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_sort_projection_ready", ":processing:u32-query:sort-submit", 1, 5)
+            if imported_name == "processing_submit_u32_top_k_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_top_k_projection_ready", ":processing:u32-query:top_k-submit", 1, 6)
+            if imported_name == "processing_submit_f64_sort_records_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_f64_rank" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_f64_rank"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_sort_records_projection_ready", ":processing:f64-record-query:sort-submit", 1, 6)
+            if imported_name == "processing_submit_text_sort_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_sort_projection_ready", ":processing:text-query:sort-submit", 1, 5)
+            if imported_name == "processing_submit_f64_top_k_records_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_f64_rank" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_f64_rank"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_top_k_records_projection_ready", ":processing:f64-record-query:top_k-submit", 1, 7)
+            if imported_name == "processing_submit_text_top_k_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_top_k_projection_ready", ":processing:text-query:top_k-submit", 1, 6)
+            if imported_name == "processing_submit_u32_distinct_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_distinct_projection_ready", ":processing:u32-query:distinct-submit", 1, 5)
+            if imported_name == "processing_submit_u32_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_join_projection_ready", ":processing:u32-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_text_join_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_join" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_join"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_text_join_projection_ready", ":processing:text-query:join-submit", 2, 8)
+            if imported_name == "processing_submit_f64_distinct_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_selection" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_selection"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_f64_distinct_projection_ready", ":processing:f64-query:distinct-submit", 1, 5)
+            if imported_name == "processing_submit_u32_group_query_ready" and imported_callable.is_extern and
+                    (imported_mod.module_name == "lib.gc_async_mut.processing.dataframe_u32_group_count" or
+                     imported_mod.module_name == "std.gc_async_mut.processing.dataframe_u32_group_count"):
+                self.register_processing_query_submit_target(imported_index, imported_mod, import_span,
+                    "processing_submit_u32_group_projection_ready", ":processing:u32-query:group-submit", 0, 4)
             if self.reference_origins_v1.enabled:
                 self.reference_origins_v1.record_imported_callable(
                     imported_fn_sym.id, imported_mod.module_name, imported_name,
@@ -1317,6 +1427,36 @@ impl HirLowering:
                         self.warning("[W-HIR-UNDECL-IMPORT-001] " + undecl_msg, import_span)
                 eprint("[hir-reexport-chase-unresolved] facade={imported_mod.module_name} item={imported_name} local={local_name} importer={self.module_filename}: the facade neither declares this name nor routes it through a resolvable re-export; nothing was registered and a later `unresolved type`/`unresolved name: {imported_name}` will be reported against an importing module instead")
         selected_category
+
+    # This alias cannot be spelled as a source identifier. Register it before
+    # completing caller HIR so closure naming and generic signature projection
+    # use the normal import owner and are part of the pre-expansion snapshot.
+    me register_processing_query_submit_target(imported_index: i64, surface: ModuleSurface, span: Span,
+            physical: text, alias: text, generic_count: i64, parameter_count: i64):
+        val origin = hir_export_origin_lookup_v1(self.module_surfaces, surface, physical)
+        if origin.found and (hir_export_origin_surface_index(self.module_surfaces, origin.owner_module) != imported_index or
+                origin.source_name != physical):
+            self.error("prepared record submit must be declared by the query owner", span)
+            return
+        val prior = self.import_binding_or_invalid(alias)
+        if prior.is_valid():
+            val existing = self.symbols.get_symbol(Some(prior))
+            if val symbol = existing:
+                if symbol.kind == SymbolKind.Function and symbol.defining_module == Some(surface.module_name) and
+                        (symbol.name == physical or symbol.name == surface.module_name + "." + physical):
+                    return
+            self.error("conflicting compiler binding for prepared record submit", span)
+            return
+        val position = module_surface_name_position(surface.callable_names, physical)
+        if position < 0:
+            self.error("prepared query declaration lacks its record submit implementation", span)
+            return
+        val target = surface.callable_values[position]
+        if target.is_extern or target.type_params.len() != generic_count or target.params.len() != parameter_count:
+            self.error("prepared record submit declaration has incompatible shape", span)
+            return
+        self.register_imported_symbol_selected_v1(imported_index, surface.preferred_registry_name,
+            physical, alias, span, false)
 
     me report_reexport_chase_stats():
         """Level-gated (SIMPLE_HIR_REEXPORT_STATS=1, default off) readout for the

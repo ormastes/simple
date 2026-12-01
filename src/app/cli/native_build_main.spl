@@ -66,7 +66,7 @@ use compiler.frontend.frontend_parse_cache.{frontend_parse_cache_dir}
 
 use compiler.driver.driver_build.incremental.{native_build_cache_scope_key, native_build_frontend_identity}
 use std.io_runtime.{get_args}
-use std.io_runtime.{file_exists, file_delete, file_read, file_read_bytes}
+use std.io_runtime.{file_exists, file_delete, file_read, file_read_bytes, file_read_bytes_at}
 use std.io_runtime.{file_write}
 use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
 use std.io_runtime.{getpid}
@@ -106,7 +106,8 @@ use std.nogc_sync_mut.io.disk_bound.{disk_bound_cap_bytes, disk_bound_keep_newes
 use compiler.driver.compile_failure_policy.{compile_fail_fast_requested}
 use compiler.driver.driver_hir_worker_surface_v1.{parse_shard_skeleton_env_v1}
 use compiler.driver.driver_log_helpers.{build_trace_enabled, log_build_trace,
-    build_trace_list, build_trace_detail}
+    build_trace_list, build_trace_detail,
+    native_build_coordinator_span_start_v1, native_build_coordinator_span_end_v1}
 use compiler.driver.driver_tldr_import_route_v1.{tldr_imports_enabled_v1, tldr_closure_walk_check_v1}
 use app.cli.native_build_hir_warmup_outcome.{mir_shard_pool_parallel_v1, native_build_mir_fork_root_plan_v1}
 use app.cli.native_build_streaming_request_owner.{native_build_streaming_surfaces}
@@ -499,6 +500,11 @@ fn _native_build_u32_le(data: [u8], offset: i64) -> i64:
 # e_lfanew offset. Any PE subtype qualifies — the host kernel, not the
 # subsystem or machine type, is what makes it non-runnable here.
 fn _native_build_path_is_windows_pe(path: text) -> bool:
+    # The common ELF/Mach-O path needs only the DOS magic bytes. For an
+    # MZ candidate validate the header, offset, and signature from one read.
+    val magic = file_read_bytes_at(path, 0, 2) ?? []
+    if magic.len() != 2 or magic[0] != 0x4d or magic[1] != 0x5a:
+        return false
     val head = file_read_bytes(path)
     if head.len() < 0x40:
         return false
@@ -1832,7 +1838,7 @@ fn native_build_mir_admitted_workers_v1(args: [text]) -> i64:
 
 # reason: MIR shard parallelism preflight queried by build coordinator and specs
 @allow(primitive_api)
-pub fn native_build_mir_shard_parallel(args: [text]) -> i64:
+pub fn native_build_mir_shard_parallel(args: [text], closure_files: i64 = 0) -> i64:
     if (env_get("SIMPLE_MIR_SHARD") ?? "") != "" or (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or
             (env_get("SIMPLE_PARSE_SHARD") ?? "") != "":
         return 0      # already a shard child; never recurse
@@ -1855,9 +1861,10 @@ pub fn native_build_mir_shard_parallel(args: [text]) -> i64:
     # (doc/08_tracking/bug/self_hosted_mir_lowering_pathologically_slow_2026_10_22.md).
     # Managed bootstrap stages set SIMPLE_BOOTSTRAP=1 and drive the shard
     # schedule themselves; they keep the historical in-process behavior.
-    # Explicit opt-out: SIMPLE_MIR_SHARDING=0. Explicit opt-in (=1) unchanged.
+    # A published single-file closure has no MIR fan-out. Keep it in
+    # process for the ordinary default and preserve explicit opt-in (=1).
     val shard_flag = env_get("SIMPLE_MIR_SHARDING") ?? ""
-    val adhoc_default = shard_flag == "" and
+    val adhoc_default = shard_flag == "" and closure_files != 1 and
         (env_get("SIMPLE_BOOTSTRAP") ?? "") != "1"
     if shard_flag != "1" and not adhoc_default:
         return 0
@@ -2708,6 +2715,7 @@ pub fn native_build_cache_scope_retention_at_start_v1(args: [text], lease: Nativ
 # ledger (Windows async spawn carries no child stderr; see
 # BUG-WIN-HIR-WORKER-DIAGNOSTICS-20261010).
 pub fn run_native_build_worker(raw_args: [text]) -> i64:
+    val cache_admission_start_ms = native_build_coordinator_span_start_v1()
     val invocation_cwd = match native_build_cache_invocation_cwd_v1():
         case Ok(value): value
         case Err(reason):
@@ -2721,6 +2729,7 @@ pub fn run_native_build_worker(raw_args: [text]) -> i64:
     if not native_build_cache_admission_apply_v1(plan):
         eprint("native-build cache admission could not bind admitted paths")
         return 1
+    native_build_coordinator_span_end_v1("cache_admission", cache_admission_start_ms)
     val code = run_native_build_worker_admitted_v1(plan.args)
     if not native_build_cache_admission_restore_v1(plan):
         eprint("native-build cache admission could not restore parent environment")
@@ -2728,6 +2737,7 @@ pub fn run_native_build_worker(raw_args: [text]) -> i64:
     code
 
 fn run_native_build_worker_admitted_v1(raw_args: [text]) -> i64:
+    val lease_start_ms = native_build_coordinator_span_start_v1()
     if not native_build_child_bind_parent_v1():
         val _r = native_file_worker_env_failure_receipt_publish_v1(raw_args, 1, "native-build child failed parent death binding")
         return 1
@@ -2738,13 +2748,17 @@ fn run_native_build_worker_admitted_v1(raw_args: [text]) -> i64:
             val _r = native_file_worker_env_failure_receipt_publish_v1(raw_args, 1, reason)
             return 1
     val may_sweep = native_build_coordinator_may_sweep(raw_args)
+    native_build_coordinator_span_end_v1("cache_lease", lease_start_ms)
     val code = run_native_build_worker_inner(raw_args, lease)
+    val cache_finish_start_ms = native_build_coordinator_span_start_v1()
     native_build_coordinator_cache_finish(lease, raw_args, code == 0 and may_sweep)
+    native_build_coordinator_span_end_v1("cache_finish", cache_finish_start_ms)
     if code != 0:
         val _r = native_file_worker_env_failure_receipt_publish_v1(raw_args, code, "")
     code
 
 fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i64:
+    val route_config_start_ms = native_build_coordinator_span_start_v1()
     val request = match native_build_authority_request_v1(raw_args,
             (env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "") == "1"):
         case Ok(value): value
@@ -2766,20 +2780,28 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     # role flag) are not the coordinator either: one build, one writer lock.
     val shard_child = (env_get("SIMPLE_PARSE_SHARD") ?? "") != "" or
         (env_get("SIMPLE_HIR_SHARD") ?? "") != "" or (env_get("SIMPLE_MIR_SHARD") ?? "") != ""
+    native_build_coordinator_span_end_v1("route_config", route_config_start_ms)
     if native_build_workarounds_refresh_needed_v1(env_get("SIMPLE_NATIVE_BUILD_WORKER") ?? "", shard_child):
+        val refresh_start_ms = native_build_coordinator_span_start_v1()
         match refresh_workarounds(WorkaroundScanV1.Incremental, []):
             case Ok(index):
                 if index.complete != WorkaroundCompleteness.Complete:
                     stderr_write("workarounds: incomplete coverage; run simple check-dbs --fullscan bugs\n")
             case Err(reason):
                 stderr_write("workarounds: refresh failed: " + reason + "\n")
+        native_build_coordinator_span_end_v1("workaround_refresh", refresh_start_ms)
     # Memory admission at build start, coordinator only: workers, shard
     # children, grouped and file workers are admitted by their parent's pool.
+    val memory_start_ms = native_build_coordinator_span_start_v1()
     val memory_refusal = native_build_memory_admission_refusal_v1(args)
+    native_build_coordinator_span_end_v1("memory_budget", memory_start_ms)
     if memory_refusal != "":
         eprint memory_refusal
         return 3
+    val retention_start_ms = native_build_coordinator_span_start_v1()
     native_build_cache_scope_retention_at_start_v1(args, lease)
+    native_build_coordinator_span_end_v1("cache_start_retention", retention_start_ms)
+    val discovery_start_ms = native_build_coordinator_span_start_v1()
     val compiled_bootstrap_route =
         (env_get("SIMPLE_BOOTSTRAP_INTERNAL_NATIVE_BUILD_ROUTING") ?? "") == "1"
     val simple_bin = if compiled_bootstrap_route:
@@ -2797,6 +2819,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     if compiled_bootstrap_route:
         env_set("SIMPLE_BINARY", simple_bin)
         env_set("SIMPLE_BIN", simple_bin)
+    native_build_coordinator_span_end_v1("worker_discovery", discovery_start_ms)
+    val policy_start_ms = native_build_coordinator_span_start_v1()
     val policy = match environment_variant_policy_handoff_prepare_v1(args):
         case Ok(value): value
         case Err(failure):
@@ -2810,12 +2834,14 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             val reason = environment_variant_policy_handoff_owner_error_label_v1(failure)
             eprint "error: native-build could not create its internal policy handoff: {reason}"
             return 1
+    native_build_coordinator_span_end_v1("policy_handoff", policy_start_ms)
     # Publish complete immutable authority once, before any shard is spawned.
     # A generation alone leaves the child without a snapshot and makes every
     # child repeat cold inventory admission while the parent retains its work.
     # The explicit request is consumed in this compiler coordinator, never in
     # the test-runner parent or a shard. Ordinary inherited generations remain
     # immutable and are not silently refreshed.
+    val source_admission_start_ms = native_build_coordinator_span_start_v1()
     if request.refresh and not compiler_source_authority_clear_v1():
         eprint "SCV-E-ADMISSION: snapshot-authority-env-clear-failed"
         return 1
@@ -2843,6 +2869,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             eprint "SCV-E-ADMISSION: snapshot-authority-env-publish-failed"
             return 1
         coordinator_authority = Some(authority)
+    native_build_coordinator_span_end_v1("source_admission", source_admission_start_ms)
     var worker_args = ["run", "src/app/cli/native_build_worker.spl"]
     if build_trace_enabled():
         log_build_trace("coordinator:worker:select bin={simple_bin} compiled_route={compiled_bootstrap_route} output={output_path_arg(args)} timeout_ms={native_build_timeout_ms(args)}")
@@ -2896,6 +2923,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     env_set("SIMPLE_NATIVE_BUILD_WORKER", "1")
     # Warm artifact receipts do not bind --input-manifest or the provider
     # bytes it declares. Always run the worker for dependency link builds.
+    val receipt_prepare_start_ms = native_build_coordinator_span_start_v1()
     val warm_receipt = if native_build_manifest_requested(args):
         NativeBuildWarmReceiptState(
             eligible: false, hit: false, key: "", receipt_path: "",
@@ -2904,12 +2932,17 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     else:
         native_build_warm_receipt_prepare(
             args, simple_bin, policy.handoff.cache_identity, coordinator_authority)
+    native_build_coordinator_span_end_v1("warm_receipt_prepare", receipt_prepare_start_ms)
     if warm_receipt.hit:
-        if native_build_warm_artifact_restore(warm_receipt):
+        val restore_start_ms = native_build_coordinator_span_start_v1()
+        val restored = native_build_warm_artifact_restore(warm_receipt)
+        native_build_coordinator_span_end_v1("warm_artifact_restore", restore_start_ms)
+        if restored:
             print "[native-build-warm] exact final artifact restored; worker skipped"
             native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
             return 0
         print "[native-build-warm] final artifact restore refused; running normal worker"
+    val closure_admission_start_ms = native_build_coordinator_span_start_v1()
     val old_warm_candidate = native_build_env_saved_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV)
     # Never leak a caller's stale candidate into warm-up children. The real
     # worker receives only this invocation's pid-private path below.
@@ -2942,6 +2975,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
                 native_build_env_restore_v1("SIMPLE_NATIVE_BUILD_WORKER", old_worker_marker)
                 native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
                 return 1
+    native_build_coordinator_span_end_v1("closure_admission", closure_admission_start_ms)
+    val shard_preparation_start_ms = native_build_coordinator_span_start_v1()
     # Bound every shard phase by the coordinator-published parse closure so
     # each shard process reuses the preloaded closure without re-walking
     # load_sources before claiming a unit; a tiny closure still runs faster
@@ -3024,7 +3059,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     # nothing; any failed module blocks the final worker entirely.
     val old_mir_link = native_build_env_saved_v1("SIMPLE_MIR_SHARD_LINK")
     val old_mir_export_dir = native_build_env_saved_v1("SIMPLE_MIR_SHARD_EXPORT_DIR")
-    val requested_mir_parallel = native_build_mir_shard_parallel(args)
+    val requested_mir_parallel = native_build_mir_shard_parallel(args, closure_files)
     # A refusal (< 0) stays a refusal; only an admitted fan-out is clamped.
     val mir_shard_parallel = if presealed_mir_link: 0 elif requested_mir_parallel < 0: requested_mir_parallel else: native_build_shard_count_for_closure_v1(requested_mir_parallel, closure_files, small_closure_max)
     log_build_trace("coordinator:shards mir_parallel={mir_shard_parallel}")
@@ -3074,6 +3109,8 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
             val mir_blocked_note = if mir_blocked_why == "": "" else: " (first blocked: " + mir_blocked_why + ")"
             eprint "error: MIR shard aggregate failure{mir_blocked_note}; link and artifact publication blocked"
             return 1
+    native_build_coordinator_span_end_v1("shard_preparation", shard_preparation_start_ms)
+    val worker_launch_prepare_start_ms = native_build_coordinator_span_start_v1()
     # Publish the candidate path only for the real worker. Parse-shard_main
     # computes its closure before setting SIMPLE_PARSE_SHARD, so inheriting this
     # env into warm-up children would let a partial child author the candidate.
@@ -3104,6 +3141,7 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
     var ice_relaunched = false
     var code: i64 = 0
     var output_ok = false
+    native_build_coordinator_span_end_v1("worker_launch_prepare", worker_launch_prepare_start_ms)
     while true:
         val (attempt_stdout, attempt_stderr, attempt_code) = process_run_timeout_live(simple_bin, worker_args, worker_timeout_ms)
         val (relaunch_stdout, relaunch_stderr, relaunch_code) = native_build_relaunch_past_ice_crashes(
@@ -3176,8 +3214,10 @@ fn run_native_build_worker_inner(raw_args: [text], lease: NativeCacheLease) -> i
         stderr_write("error: SIMPLE_NO_STUB_FALLBACK=1 rejected native-build output containing unresolved-symbol stub evidence.\n")
         stderr_write("  The worker reported success, but strict mode forbids publishing or caching a fabricated binary.\n")
         return 1
+    val receipt_finish_start_ms = native_build_coordinator_span_start_v1()
     val _warm_promoted = native_build_warm_receipt_finish(
         warm_receipt, stdout, code == 0, output_ok)
+    native_build_coordinator_span_end_v1("warm_receipt_finish", receipt_finish_start_ms)
     native_build_env_restore_v1(NATIVE_BUILD_WARM_CANDIDATE_ENV, old_warm_candidate)
     native_build_record_postbuild_v1(code == 0 and output_ok, output_path)
     if native_build_missing_output_is_failure_v1(code, output_path, output_ok, shard_child_run):

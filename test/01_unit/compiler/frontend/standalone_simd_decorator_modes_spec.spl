@@ -1,0 +1,113 @@
+# @req REQ-SSPEC-COMPILER
+# @tag: unit, compiler, frontend, hir
+"""
+Standalone @simd decorator modes survive source -> flat AST bridge -> HIR lowering.
+"""
+
+use std.spec.*
+use compiler.common.config.{Logger}
+use compiler.common.attributes.{FunctionAttr, parse_function_attrs}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_definitions.{HirFunction}
+
+fn find_hir_fn(hir_fns: [HirFunction], name: text) -> Option<HirFunction>:
+    for function in hir_fns:
+        if function.name == name:
+            return Some(function)
+    None
+
+describe "standalone @simd decorator modes in source and HIR":
+    it "preserves bare, parameterized, stacked, and pub @simd modes without leaking to plain functions":
+        step("Parse source with bare, disable, scalable, trailing-comma, pub, stacked, and plain functions")
+        val filename = "standalone_simd_modes_spec.spl"
+        val source = "@simd\nfn bare_simd() -> i64:\n    1\n@simd(disable)\nfn disabled_simd() -> i64:\n    2\n@simd(enable, prefer_scalable)\nfn scalable_simd() -> i64:\n    3\n@simd(enable,)\nfn trailing_comma_simd() -> i64:\n    4\n@simd(disable)\npub fn pub_disabled_simd() -> i64:\n    5\n@inline\n@simd(disable)\nfn stacked_inline_disabled() -> i64:\n    6\nfn plain_after() -> i64:\n    7\n"
+        val module = parse_full_frontend(source, filename, "standalone_simd_modes_spec", Logger(level: 0))
+
+        expect(module.functions.has("bare_simd")).to_equal(true)
+        expect(module.functions.has("disabled_simd")).to_equal(true)
+        expect(module.functions.has("scalable_simd")).to_equal(true)
+        expect(module.functions.has("trailing_comma_simd")).to_equal(true)
+        expect(module.functions.has("pub_disabled_simd")).to_equal(true)
+        expect(module.functions.has("stacked_inline_disabled")).to_equal(true)
+        expect(module.functions.has("plain_after")).to_equal(true)
+
+        val bare_ast = parse_function_attrs(module.functions["bare_simd"].attributes)
+        expect(bare_ast.is_simd).to_equal(true)
+        expect(bare_ast.simd_enable).to_equal(true)
+        expect(bare_ast.simd_disable).to_equal(false)
+        expect(bare_ast.simd_prefer_scalable).to_equal(false)
+
+        val disabled_ast = parse_function_attrs(module.functions["disabled_simd"].attributes)
+        expect(disabled_ast.is_simd).to_equal(true)
+        expect(disabled_ast.simd_enable).to_equal(false)
+        expect(disabled_ast.simd_disable).to_equal(true)
+        expect(disabled_ast.simd_prefer_scalable).to_equal(false)
+
+        val scalable_ast = parse_function_attrs(module.functions["scalable_simd"].attributes)
+        expect(scalable_ast.is_simd).to_equal(true)
+        expect(scalable_ast.simd_enable).to_equal(true)
+        expect(scalable_ast.simd_disable).to_equal(false)
+        expect(scalable_ast.simd_prefer_scalable).to_equal(true)
+
+        val trailing_ast = parse_function_attrs(module.functions["trailing_comma_simd"].attributes)
+        expect(trailing_ast.is_simd).to_equal(true)
+        expect(trailing_ast.simd_enable).to_equal(true)
+        expect(trailing_ast.simd_disable).to_equal(false)
+
+        val pub_disabled_ast = parse_function_attrs(module.functions["pub_disabled_simd"].attributes)
+        expect(pub_disabled_ast.is_simd).to_equal(true)
+        expect(pub_disabled_ast.simd_enable).to_equal(false)
+        expect(pub_disabled_ast.simd_disable).to_equal(true)
+
+        val stacked_ast = parse_function_attrs(module.functions["stacked_inline_disabled"].attributes)
+        expect(stacked_ast.is_inline).to_equal(true)
+        expect(stacked_ast.is_simd).to_equal(true)
+        expect(stacked_ast.simd_disable).to_equal(true)
+        expect(stacked_ast.simd_enable).to_equal(false)
+
+        val plain_ast = parse_function_attrs(module.functions["plain_after"].attributes)
+        expect(plain_ast.is_simd).to_equal(false)
+        expect(plain_ast.simd_enable).to_equal(false)
+        expect(plain_ast.simd_disable).to_equal(false)
+        expect(plain_ast.simd_prefer_scalable).to_equal(false)
+        expect(plain_ast.is_inline).to_equal(false)
+
+        step("Lower parsed module to HIR and verify FunctionAttr on each HirFunction")
+        var lowering = HirLowering.with_filename(filename)
+        val hir = lowering.lower_module(module)
+        expect(lowering.errors.len()).to_equal(0)
+
+        val hir_fns = hir.functions.values()
+        val bare_hir = find_hir_fn(hir_fns, "bare_simd").unwrap().func_attr
+        expect(bare_hir.is_simd).to_equal(true)
+        expect(bare_hir.simd_enable).to_equal(true)
+        expect(bare_hir.simd_disable).to_equal(false)
+
+        val disabled_hir = find_hir_fn(hir_fns, "disabled_simd").unwrap().func_attr
+        expect(disabled_hir.is_simd).to_equal(true)
+        expect(disabled_hir.simd_enable).to_equal(false)
+        expect(disabled_hir.simd_disable).to_equal(true)
+
+        val scalable_hir = find_hir_fn(hir_fns, "scalable_simd").unwrap().func_attr
+        expect(scalable_hir.is_simd).to_equal(true)
+        expect(scalable_hir.simd_enable).to_equal(true)
+        expect(scalable_hir.simd_prefer_scalable).to_equal(true)
+        expect(scalable_hir.simd_disable).to_equal(false)
+
+        val pub_disabled_hir = find_hir_fn(hir_fns, "pub_disabled_simd").unwrap().func_attr
+        expect(pub_disabled_hir.is_simd).to_equal(true)
+        expect(pub_disabled_hir.simd_disable).to_equal(true)
+        expect(pub_disabled_hir.simd_enable).to_equal(false)
+
+        val stacked_hir = find_hir_fn(hir_fns, "stacked_inline_disabled").unwrap().func_attr
+        expect(stacked_hir.is_inline).to_equal(true)
+        expect(stacked_hir.is_simd).to_equal(true)
+        expect(stacked_hir.simd_disable).to_equal(true)
+
+        val plain_hir = find_hir_fn(hir_fns, "plain_after").unwrap().func_attr
+        expect(plain_hir.is_simd).to_equal(false)
+        expect(plain_hir.simd_enable).to_equal(false)
+        expect(plain_hir.simd_disable).to_equal(false)
+        expect(plain_hir.is_inline).to_equal(false)

@@ -1,0 +1,79 @@
+"""Exercise the configured Vulkan ticket against test-only native link wraps."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.gpu.tile.{
+    ProcessingTileF16View, ProcessingTileOutputRegion, ProcessingTileRowReductionIr,
+    ProcessingTileRowReductionKind, gemm_region_two_slot_ready, reduce_rows_ready
+}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_last_error, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{processing_open_configured_sosix}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn submit_case(ready: ProcessingReadyOperationsV1, operation: text) -> Result<ProcessingTicket, text>:
+    val ones = ProcessingTileF16View(values: [0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16],
+        rows: 2, cols: 2, offset: 0, row_stride: 2)
+    if operation == "row":
+        val loaded = ones.load_tile_cpu(0, 0, 2, 2, pad: 0u16)?
+        return reduce_rows_ready(ready, ProcessingTileRowReductionIr(
+            tile: loaded, min_observations: 1, kind: ProcessingTileRowReductionKind.Sum))
+    val region = ProcessingTileOutputRegion(row: 0, col: 0, rows: 2, cols: 2)
+    gemm_region_two_slot_ready(ready, ones, ones, region, tile_rows: 2, tile_cols: 2, inner_step: 2)
+
+fn check_completed(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> bool:
+    for attempt in 0..200000:
+        match ready.observe(ticket):
+            case Ok(ProcessingObservation.Pending): pass
+            case Ok(ProcessingObservation.Terminal(receipt)):
+                if not processing_tickets_match(ticket, receipt.ticket): return false
+                match ready.take_result(ticket):
+                    case Ok(result): return result.origin == ProcessingBackendOrigin.Vulkan
+                    case Err(_): return false
+            case _: return false
+    false
+
+fn check_unknown(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> bool:
+    match ready.observe(ticket):
+        case Ok(ProcessingObservation.Unknown): pass
+        case _: return false
+    match ready.take_result_with_disposition(ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return false
+    match ready.observe(ticket):
+        case Ok(ProcessingObservation.Unknown): true
+        case _: false
+
+fn main() -> i64:
+    val args = get_args()
+    if args.contains("--row") == args.contains("--two-slot"): return 1
+    val operation = if args.contains("--row"): "row" else: "two-slot"
+    val faulted = args.contains("--expect-unknown")
+    if processing_selected_backend() != ProcessingBackendProfile.VulkanStrict: return 2
+    if not vulkan_init():
+        print("VULKAN_TILE_QUARANTINE init={vulkan_last_error()}")
+        return 3
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 58u32, generation: 1u32), 5u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val ticket = match submit_case(ready, operation):
+        case Ok(value): value
+        case Err(reason):
+            print("VULKAN_TILE_QUARANTINE unexpected_submit_refusal={reason}")
+            return 4
+    if ticket.operation.slot != 5u32 or ticket.operation.generation != 1u32: return 5
+    if faulted:
+        if not check_unknown(ready, ticket): return 6
+        if not submit_case(ready, operation).is_err(): return 7
+        if not check_unknown(ready, ticket): return 8
+    elif not check_completed(ready, ticket):
+        return 9
+    if not control.revoke() or not owner.shutdown() or not vulkan_shutdown(): return 10
+    val outcome = if faulted: "unknown-retained" else: "device-completed"
+    print("VULKAN_TILE_QUARANTINE operation={operation} outcome={outcome} generation=1 recovered=true")
+    0

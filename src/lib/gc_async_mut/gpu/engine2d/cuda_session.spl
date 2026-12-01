@@ -11,11 +11,15 @@
 # Usage:
 #   use std.gpu.engine2d.cuda_session.{CudaSession}
 
+use std.gc_async_mut.processing.cuda_tile_outer_product_kernel.{
+    processing_cuda_tile_outer_product_eligible, processing_cuda_tile_outer_product_entry,
+    processing_cuda_tile_outer_product_specialized_ptx
+}
 use std.gc_async_mut.cuda.{
     cuda_available, cuda_init, cuda_device_count,
     cuda_ctx_create, cuda_ctx_set_current, cuda_ctx_destroy,
     cuda_mem_alloc, cuda_mem_free,
-    cuda_module_load_data, cuda_module_unload,
+    cuda_module_load_data, cuda_module_unload, cuda_module_get_function,
     cuda_launch_kernel, cuda_sync,
     CUDA_SUCCESS
 }
@@ -32,6 +36,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_ENTRY}
 use std.gc_async_mut.gpu.engine2d.host_ops.{sleep_nanos}
 use std.nogc_sync_mut.atomic.{AtomicI64, MemoryOrdering, atomic_i64_new}
+use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 
 pub val CUDA_FONT_PTX_MAX_BYTES: i64 = 16777216
 
@@ -51,6 +56,24 @@ pub val CUDA_FONT_PTX_MAX_BYTES: i64 = 16777216
 pub val CUDA_CTX_CREATE_RETRY_BUDGET_MS: i64 = 10000
 val CUDA_CTX_CREATE_OOM_STATUS: i64 = 2
 var _CUDA_CTX_CREATE_WAITED_MS: AtomicI64 = atomic_i64_new(0)
+
+# Per-call cap on one retrying init, on top of the shared sleep budget: it stops
+# at this many cuCtxCreate attempts, or when elapsed time since its first
+# attempt (attempt time included) plus the next backoff would pass this ceiling,
+# whichever comes first. The check runs before each retry, so a call can end up
+# to one attempt's duration past the ceiling. Same limits as the vkCreateDevice retry, so a named cuda_vulkan
+# call is bounded in both of its phases.
+pub val CUDA_CTX_CREATE_MAX_ATTEMPTS: i64 = 8
+pub val CUDA_CTX_CREATE_RETRY_CEILING_MS: i64 = 10000
+
+# reason: per-call retry limit over attempt counts and millisecond values
+# @allow(primitive_api)
+pub fn cuda_ctx_create_retry_within_limits(attempts: i64, elapsed_ms: i64, delay_ms: i64) -> bool:
+    """True when one more cuCtxCreate retry after `delay_ms` stays within the
+    per-call attempt cap and wall ceiling; false for a stopping delay (< 0)."""
+    if delay_ms < 0 or attempts >= CUDA_CTX_CREATE_MAX_ATTEMPTS:
+        return false
+    elapsed_ms + delay_ms <= CUDA_CTX_CREATE_RETRY_CEILING_MS
 
 # Spec hook: the next N context creates fail with CUDA_ERROR_OUT_OF_MEMORY
 # before reaching the driver, so specs can drive the real Engine2D probe paths
@@ -90,15 +113,21 @@ fn _cuda_ctx_reserve_delay_ms(status: i64, attempt: i64, budget: AtomicI64) -> i
             return delay
     -1
 
-fn cuda_ctx_create_attempts(create: fn() -> i64, sleep_ms: fn(i64), retry: bool, budget: AtomicI64) -> CudaCtxCreateOutcome:
+fn cuda_ctx_create_attempts(create: fn() -> i64, sleep_ms: fn(i64), now_ms: fn() -> i64, retry: bool, budget: AtomicI64) -> CudaCtxCreateOutcome:
     """Run cuCtxCreate through `create`. Without `retry`, exactly one attempt
     and no sleep. With it, a CUDA_ERROR_OUT_OF_MEMORY result is retried with
-    the cuda_ctx_create_retry_delay_ms backoff reserved from `budget`."""
+    the cuda_ctx_create_retry_delay_ms backoff reserved from `budget`, within
+    the per-call cap (cuda_ctx_create_retry_within_limits, wall time read
+    through `now_ms` since the first attempt)."""
+    val first_ms = now_ms()
     var raw = create()
     var status = cuda_session_ctx_failure_status(raw)
     var attempts = 1
     var waited = 0
     while retry and status != 0:
+        val next_delay = cuda_ctx_create_retry_delay_ms(status, attempts, 0)
+        if not cuda_ctx_create_retry_within_limits(attempts, now_ms() - first_ms, next_delay):
+            break
         val delay = _cuda_ctx_reserve_delay_ms(status, attempts, budget)
         if delay < 0:
             break
@@ -196,6 +225,32 @@ class CudaSessionEvidence:
     fn diagnostic_text() -> text:
         "CudaSessionEvidence[op={self.operation} success={self.success.to_text()} status={self.status_code} reason={self.reason} device={self.device} context={self.context} module={self.module} kernel={self.kernel} generation={self.generation} readback={self.readback_available.to_text()} expected={self.expected_checksum} actual={self.actual_checksum}]"
 
+pub enum CudaProcessingCompanion:
+    WindowU32
+    GroupU32Count
+    InnerJoinU32
+    RankU32
+    ReduceU32
+    TileRowReductionF16
+    TileRowMinimumF16
+    TileRowPrefixF16
+    TileRowPrefixMaxF16
+    TileRowPrefixMinF16
+
+    TileTwoSlotF16
+    TileTwoSlotWideF16
+    SelectionPresenceV2
+
+struct CudaTileOuterProductBinding:
+    module: i64
+    context: i64
+    generation: i64
+    rows: i64
+    cols: i64
+    plain_entry: text
+    relu_entry: text
+    ready: bool
+
 class CudaSession:
     """Shared CUDA GPU context: device + context + PTX module cache + default stream.
 
@@ -216,6 +271,32 @@ class CudaSession:
     ext_module_cache: i64
     font_module_cache: i64
     font_module_identity: text
+    window_module_cache: i64
+    window_module_identity: text
+    group_module_cache: i64
+    group_module_identity: text
+    inner_join_module_cache: i64
+    inner_join_module_identity: text
+    rank_module_cache: i64
+    rank_module_identity: text
+    reduce_module_cache: i64
+    reduce_module_identity: text
+    tile_two_slot_module_cache: i64
+    tile_two_slot_module_identity: text
+    tile_two_slot_wide_module_cache: i64
+    tile_two_slot_wide_module_identity: text
+    tile_rows_module_cache: i64
+    tile_rows_module_identity: text
+    tile_rows_min_module_cache: i64
+    tile_rows_min_module_identity: text
+    tile_prefix_module_cache: i64
+    tile_prefix_module_identity: text
+    tile_prefix_max_module_cache: i64
+    tile_prefix_max_module_identity: text
+    tile_prefix_min_module_cache: i64
+    tile_prefix_min_module_identity: text
+    selection_presence_v2_module_cache: i64
+    selection_presence_v2_module_identity: text
     kernel_cache: i64    # last resolved CUDA function handle for injected FFI launches
     stream: i64          # default stream (0 = default CUDA stream)
     ref_count: i64       # reference counting
@@ -226,6 +307,7 @@ class CudaSession:
     ctx_create_attempts: i64  # cuCtxCreate calls made by the last init()
     ctx_create_waited_ms: i64 # backoff slept by the last init()
     ffi: CudaFfi?
+    tile_outer_product: CudaTileOuterProductBinding?
 
     static fn create() -> CudaSession:
         """Return a zero-initialised, uninitialised session. Call init() before use."""
@@ -236,6 +318,32 @@ class CudaSession:
             ext_module_cache: 0,
             font_module_cache: 0,
             font_module_identity: "",
+            window_module_cache: 0,
+            window_module_identity: "",
+            group_module_cache: 0,
+            group_module_identity: "",
+            inner_join_module_cache: 0,
+            inner_join_module_identity: "",
+            rank_module_cache: 0,
+            rank_module_identity: "",
+            reduce_module_cache: 0,
+            reduce_module_identity: "",
+            tile_two_slot_module_cache: 0,
+            tile_two_slot_module_identity: "",
+            tile_two_slot_wide_module_cache: 0,
+            tile_two_slot_wide_module_identity: "",
+            tile_rows_module_cache: 0,
+            tile_rows_module_identity: "",
+            tile_rows_min_module_cache: 0,
+            tile_rows_min_module_identity: "",
+            tile_prefix_module_cache: 0,
+            tile_prefix_module_identity: "",
+            tile_prefix_max_module_cache: 0,
+            tile_prefix_max_module_identity: "",
+            tile_prefix_min_module_cache: 0,
+            tile_prefix_min_module_identity: "",
+            selection_presence_v2_module_cache: 0,
+            selection_presence_v2_module_identity: "",
             kernel_cache: 0,
             stream: 0,
             ref_count: 0,
@@ -245,7 +353,8 @@ class CudaSession:
             init_status: 0,
             ctx_create_attempts: 0,
             ctx_create_waited_ms: 0,
-            ffi: None
+            ffi: None,
+            tile_outer_product: None
         )
 
     static fn create_with_ffi(ffi: CudaFfi) -> CudaSession:
@@ -304,7 +413,8 @@ class CudaSession:
         # Create a CUDA context on device 0 (retry only when requested).
         val ffi = self.ffi
         val device = self.device
-        val outcome = cuda_ctx_create_attempts(\: _cuda_ctx_create_raw(ffi, device), \ms: _cuda_ctx_sleep_ms(ms), retry, _CUDA_CTX_CREATE_WAITED_MS)
+        val clock = default_frame_clock()
+        val outcome = cuda_ctx_create_attempts(\: _cuda_ctx_create_raw(ffi, device), \ms: _cuda_ctx_sleep_ms(ms), \: clock.now_micros() / 1000, retry, _CUDA_CTX_CREATE_WAITED_MS)
         self.ctx_create_attempts = outcome.attempts
         self.ctx_create_waited_ms = outcome.waited_ms
         self.init_status = outcome.status
@@ -316,6 +426,16 @@ class CudaSession:
 
         self.module_cache = 0
         self.ext_module_cache = 0
+        self.window_module_cache = 0
+        self.window_module_identity = ""
+        self.group_module_cache = 0
+        self.group_module_identity = ""
+        self.inner_join_module_cache = 0
+        self.inner_join_module_identity = ""
+        self.rank_module_cache = 0
+        self.rank_module_identity = ""
+        self.reduce_module_cache = 0
+        self.reduce_module_identity = ""
         self.font_module_cache = 0
         self.font_module_identity = ""
         self.kernel_cache = 0
@@ -380,6 +500,183 @@ class CudaSession:
             return module
         0
 
+    me install_processing_module(kind: CudaProcessingCompanion, ptx: text) -> bool:
+        """Keep independent, immutable processing modules for this generation."""
+        if not self.is_valid() or ptx.len() == 0:
+            return false
+        val identity = sha256_text(ptx)
+        match kind:
+            case CudaProcessingCompanion.WindowU32:
+                if self.window_module_cache != 0:
+                    return self.window_module_identity == identity
+            case CudaProcessingCompanion.GroupU32Count:
+                if self.group_module_cache != 0:
+                    return self.group_module_identity == identity
+            case CudaProcessingCompanion.InnerJoinU32:
+                if self.inner_join_module_cache != 0:
+                    return self.inner_join_module_identity == identity
+            case CudaProcessingCompanion.RankU32:
+                if self.rank_module_cache != 0:
+                    return self.rank_module_identity == identity
+            case CudaProcessingCompanion.ReduceU32:
+                if self.reduce_module_cache != 0:
+                    return self.reduce_module_identity == identity
+            case CudaProcessingCompanion.TileRowReductionF16:
+                if self.tile_rows_module_cache != 0:
+                    return self.tile_rows_module_identity == identity
+            case CudaProcessingCompanion.TileRowMinimumF16:
+                if self.tile_rows_min_module_cache != 0:
+                    return self.tile_rows_min_module_identity == identity
+            case CudaProcessingCompanion.TileRowPrefixF16:
+                if self.tile_prefix_module_cache != 0:
+                    return self.tile_prefix_module_identity == identity
+            case CudaProcessingCompanion.TileRowPrefixMaxF16:
+                if self.tile_prefix_max_module_cache != 0:
+                    return self.tile_prefix_max_module_identity == identity
+            case CudaProcessingCompanion.TileRowPrefixMinF16:
+                if self.tile_prefix_min_module_cache != 0:
+                    return self.tile_prefix_min_module_identity == identity
+            case CudaProcessingCompanion.TileTwoSlotF16:
+                if self.tile_two_slot_module_cache != 0:
+                    return self.tile_two_slot_module_identity == identity
+            case CudaProcessingCompanion.TileTwoSlotWideF16:
+                if self.tile_two_slot_wide_module_cache != 0:
+                    return self.tile_two_slot_wide_module_identity == identity
+            case CudaProcessingCompanion.SelectionPresenceV2:
+                if self.selection_presence_v2_module_cache != 0:
+                    return self.selection_presence_v2_module_identity == identity
+        val module = if self.ffi.is_some():
+            self.ffi.module_load_ptx(ptx)
+        else:
+            cuda_module_load_data(ptx)
+        if module <= 0:
+            return false
+        match kind:
+            case CudaProcessingCompanion.WindowU32:
+                self.window_module_cache = module
+                self.window_module_identity = identity
+            case CudaProcessingCompanion.GroupU32Count:
+                self.group_module_cache = module
+                self.group_module_identity = identity
+            case CudaProcessingCompanion.InnerJoinU32:
+                self.inner_join_module_cache = module
+                self.inner_join_module_identity = identity
+            case CudaProcessingCompanion.RankU32:
+                self.rank_module_cache = module
+                self.rank_module_identity = identity
+            case CudaProcessingCompanion.ReduceU32:
+                self.reduce_module_cache = module
+                self.reduce_module_identity = identity
+            case CudaProcessingCompanion.TileRowReductionF16:
+                self.tile_rows_module_cache = module
+                self.tile_rows_module_identity = identity
+            case CudaProcessingCompanion.TileRowMinimumF16:
+                self.tile_rows_min_module_cache = module
+                self.tile_rows_min_module_identity = identity
+            case CudaProcessingCompanion.TileRowPrefixF16:
+                self.tile_prefix_module_cache = module
+                self.tile_prefix_module_identity = identity
+            case CudaProcessingCompanion.TileRowPrefixMaxF16:
+                self.tile_prefix_max_module_cache = module
+                self.tile_prefix_max_module_identity = identity
+            case CudaProcessingCompanion.TileRowPrefixMinF16:
+                self.tile_prefix_min_module_cache = module
+                self.tile_prefix_min_module_identity = identity
+            case CudaProcessingCompanion.TileTwoSlotF16:
+                self.tile_two_slot_module_cache = module
+                self.tile_two_slot_module_identity = identity
+            case CudaProcessingCompanion.TileTwoSlotWideF16:
+                self.tile_two_slot_wide_module_cache = module
+                self.tile_two_slot_wide_module_identity = identity
+            case CudaProcessingCompanion.SelectionPresenceV2:
+                self.selection_presence_v2_module_cache = module
+                self.selection_presence_v2_module_identity = identity
+        true
+
+    me launch_processing_module(kind: CudaProcessingCompanion, entry: text,
+            blocks: i64, lanes: i64, args_ptr: i64) -> i64:
+        val module = match kind:
+            case CudaProcessingCompanion.WindowU32: self.window_module_cache
+            case CudaProcessingCompanion.GroupU32Count: self.group_module_cache
+            case CudaProcessingCompanion.InnerJoinU32: self.inner_join_module_cache
+            case CudaProcessingCompanion.RankU32: self.rank_module_cache
+            case CudaProcessingCompanion.ReduceU32:
+                if entry != "reduce_optional_u32_v1" or lanes != 128 or blocks > 512: return 1
+                self.reduce_module_cache
+            case CudaProcessingCompanion.TileTwoSlotF16:
+                if entry != "tile_gemm_two_slot_f16_v1" or lanes != 4 or blocks > 131072: return 1
+                self.tile_two_slot_module_cache
+            case CudaProcessingCompanion.TileTwoSlotWideF16:
+                if entry != "tile_gemm_two_slot_16x16x8_f16_v1" or lanes != 128 or blocks > 131072: return 1
+                self.tile_two_slot_wide_module_cache
+            case CudaProcessingCompanion.TileRowReductionF16:
+                if entry != "tile_row_reduce_f16_v1" or lanes != 128 or blocks > 512: return 1
+                self.tile_rows_module_cache
+            case CudaProcessingCompanion.TileRowMinimumF16:
+                if entry != "tile_row_min_f16_v1" or lanes != 128 or blocks > 512: return 1
+                self.tile_rows_min_module_cache
+            case CudaProcessingCompanion.TileRowPrefixF16: self.tile_prefix_module_cache
+            case CudaProcessingCompanion.TileRowPrefixMaxF16: self.tile_prefix_max_module_cache
+            case CudaProcessingCompanion.TileRowPrefixMinF16: self.tile_prefix_min_module_cache
+            case CudaProcessingCompanion.SelectionPresenceV2:
+                if entry != "processing_scan_presence_v2" or lanes != 256 or blocks > 256: return 1
+                self.selection_presence_v2_module_cache
+
+        if not self.is_valid() or module == 0 or args_ptr == 0 or blocks <= 0 or lanes <= 0:
+            return 1
+        if self.ffi.is_some():
+            self.kernel_cache = self.ffi.kernel_get(module, entry)
+            if self.kernel_cache <= 0:
+                return 1
+            if self.ffi.launch_kernel(module, entry, blocks, 1, 1, lanes, 1, 1, args_ptr):
+                return CUDA_SUCCESS
+            return 1
+        cuda_launch_kernel(module, entry, blocks, 1, 1, lanes, 1, 1, args_ptr)
+
+    me prepare_tile_outer_product(rows: i64, cols: i64):
+        """Retain at most the first compact shape attempted in this context generation."""
+        if not self.is_valid() or self.tile_outer_product.is_some() or
+                not processing_cuda_tile_outer_product_eligible(rows, cols, 1, rows, cols):
+            return
+        val ptx = processing_cuda_tile_outer_product_specialized_ptx(rows, cols)
+        val module = if self.ffi.is_some(): self.ffi.module_load_ptx(ptx) else: cuda_module_load_data(ptx)
+        val plain_entry = processing_cuda_tile_outer_product_entry(rows, cols, false)
+        val relu_entry = processing_cuda_tile_outer_product_entry(rows, cols, true)
+        var ready = false
+        if module > 0:
+            val (plain, relu) = if self.ffi.is_some():
+                (self.ffi.kernel_get(module, plain_entry), self.ffi.kernel_get(module, relu_entry))
+            else:
+                (cuda_module_get_function(module, plain_entry), cuda_module_get_function(module, relu_entry))
+            ready = plain > 0 and relu > 0 and plain != relu
+        self.tile_outer_product = Some(CudaTileOuterProductBinding(module: module, context: self.ctx,
+            generation: self.generation, rows: rows, cols: cols, plain_entry: plain_entry, relu_entry: relu_entry,
+            ready: ready))
+
+    fn has_prepared_tile_outer_product(rows: i64, cols: i64) -> bool:
+        if not self.is_valid():
+            return false
+        match self.tile_outer_product:
+            case Some(binding):
+                binding.ready and binding.module > 0 and binding.context == self.ctx and
+                    binding.generation == self.generation and binding.rows == rows and binding.cols == cols
+            case None: false
+
+    me launch_tile_outer_product(rows: i64, cols: i64, relu: bool, args_ptr: i64) -> i64:
+        """Issue the retained entry with exactly one block and its frozen shape."""
+        if args_ptr == 0 or not self.has_prepared_tile_outer_product(rows, cols):
+            return 1
+        val binding = match self.tile_outer_product:
+            case Some(value): value
+            case None: return 1
+        val entry = if relu: binding.relu_entry else: binding.plain_entry
+        if self.ffi.is_some():
+            return if self.ffi.launch_kernel(binding.module, entry, 1, 1, 1, binding.cols, binding.rows, 1, args_ptr):
+                CUDA_SUCCESS
+            else:
+                1
+        cuda_launch_kernel(binding.module, entry, 1, 1, 1, binding.cols, binding.rows, 1, args_ptr)
+
     me install_font_module(ptx: text) -> bool:
         """Install one immutable Simple-generated font PTX companion."""
         if (ptx.len() == 0 or ptx.len() > CUDA_FONT_PTX_MAX_BYTES or
@@ -426,6 +723,44 @@ class CudaSession:
         """ComputeSession-compatible explicit cleanup."""
         self.ref_count = 0
         self._cleanup()
+
+    me retire_owned_native_context() -> bool:
+        # Canonical Processing copy owns cuCtxCreate contexts and their
+        # modules and cuMemAlloc storage. A successful context destroy
+        # retires those resources together, even when another context is current.
+        if self.completion_unknown or self.ffi.is_some():
+            return false
+        if self.ctx == 0:
+            return not self.is_initialized and self.ref_count == 0
+        if not self.is_valid() or self.ref_count != 1:
+            return false
+        if cuda_ctx_destroy(self.ctx) != CUDA_SUCCESS:
+            return false
+        self.ref_count = 0
+        self._clear_context_state()
+        true
+
+    @unsafe(reason: "adopts a detached context issued by the exact authenticated native CUDA mapping", capabilities: [ffi])
+    me adopt_owned_detached_context(context: i64) -> bool:
+        if context <= 0 or self.ctx != 0 or self.is_initialized or self.ref_count != 0 or
+                self.ffi.is_some() or self.completion_unknown:
+            return false
+        # The native owner has already validated the device-handle-0 route.
+        self.device = 0
+        self.ctx = context
+        self.ref_count = 1
+        self.is_initialized = true
+        self.generation = self.generation + 1
+        true
+
+    @unsafe(reason: "caller has proved native retirement of the exact exclusive detached context", capabilities: [ffi])
+    me record_retired_native_context(expected_context: i64, expected_generation: i64) -> bool:
+        if expected_context <= 0 or self.ctx != expected_context or self.generation != expected_generation or
+                self.ffi.is_some() or self.ref_count != 1 or not self.is_valid():
+            return false
+        self.ref_count = 0
+        self._clear_context_state()
+        true
 
     me alloc(size: i64) -> i64:
         """Allocate device memory of `size` bytes. Returns device pointer or 0 on failure."""
@@ -614,12 +949,68 @@ class CudaSession:
                 cuda_module_unload(self.font_module_cache)
         self.font_module_cache = 0
         self.font_module_identity = ""
+        if not self.completion_unknown:
+            for module in [self.window_module_cache, self.group_module_cache,
+                    self.rank_module_cache, self.inner_join_module_cache,
+                    self.reduce_module_cache,
+                    self.tile_prefix_module_cache, self.tile_prefix_max_module_cache, self.tile_prefix_min_module_cache,
+                    self.tile_two_slot_module_cache, self.tile_two_slot_wide_module_cache,
+                    self.tile_rows_module_cache, self.tile_rows_min_module_cache,
+                    self.selection_presence_v2_module_cache]:
+                if module > 0:
+                    if self.ffi.is_some():
+                        self.ffi.module_unload(module)
+                    else:
+                        cuda_module_unload(module)
+
+        match self.tile_outer_product:
+            case Some(binding):
+                if binding.module > 0 and not self.completion_unknown:
+                    if self.ffi.is_some():
+                        self.ffi.module_unload(binding.module)
+                    else:
+                        cuda_module_unload(binding.module)
+            case None: pass
         if self.ctx != 0:
             if self.ffi.is_some():
                 self.ffi.ctx_destroy(self.ctx)
             else:
                 cuda_ctx_destroy(self.ctx)
-            self.ctx = 0
+        self._clear_context_state()
+
+    me _clear_context_state():
+        self.ctx = 0
+        self.module_cache = 0
+        self.ext_module_cache = 0
+        self.window_module_cache = 0
+        self.window_module_identity = ""
+        self.group_module_cache = 0
+        self.group_module_identity = ""
+        self.inner_join_module_cache = 0
+        self.inner_join_module_identity = ""
+        self.rank_module_cache = 0
+        self.rank_module_identity = ""
+        self.reduce_module_cache = 0
+        self.reduce_module_identity = ""
+        self.font_module_cache = 0
+        self.font_module_identity = ""
+        self.tile_two_slot_module_cache = 0
+        self.tile_two_slot_module_identity = ""
+        self.tile_two_slot_wide_module_cache = 0
+        self.tile_two_slot_wide_module_identity = ""
+        self.tile_rows_module_cache = 0
+        self.tile_rows_module_identity = ""
+        self.tile_rows_min_module_cache = 0
+        self.tile_rows_min_module_identity = ""
+        self.tile_prefix_module_cache = 0
+        self.tile_prefix_module_identity = ""
+        self.tile_prefix_max_module_cache = 0
+        self.tile_prefix_max_module_identity = ""
+        self.tile_prefix_min_module_cache = 0
+        self.tile_prefix_min_module_identity = ""
+        self.selection_presence_v2_module_cache = 0
+        self.selection_presence_v2_module_identity = ""
+        self.tile_outer_product = None
         self.device = 0
         self.kernel_cache = 0
         self.stream = 0

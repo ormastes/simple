@@ -1,11 +1,14 @@
 """Checked CPU reference for the binary16-to-binary32 GEMM operation."""
 
-use std.common.binary_io.{f32_from_bits}
+use std.common.binary_io.{f32_from_bits, f32_to_bits}
 use std.common.processing.processing_ir.{ProcessingIrValidation}
 
 # The reference implementation allocates an owned output of at most 64 MiB.
 val REFERENCE_MAX_OUTPUT_VALUES: i64 = 16777216
 val PACKED_MAX_INPUT_VALUES: i64 = 16777216
+
+val MATERIALIZED_MAX_INPUT_VALUES: i64 = 16777216
+val TILE_MAX_COORDINATE: i64 = 0x7fffffffffffffff
 
 struct ProcessingTileF16View:
     values: [u16]
@@ -13,6 +16,82 @@ struct ProcessingTileF16View:
     cols: i64
     offset: i64
     row_stride: i64
+    column_stride: i64 = 1
+
+# Valid coordinates form an independent top-left rectangle of the nominal tile.
+struct ProcessingTileValidityMask:
+    rows: i64
+    cols: i64
+    valid_rows: i64
+    valid_cols: i64
+
+impl ProcessingTileValidityMask:
+    fn is_valid(row: i64, col: i64) -> bool:
+        row >= 0 and col >= 0 and row < self.rows and col < self.cols and
+            row < self.valid_rows and col < self.valid_cols
+
+struct ProcessingTileLoadedF16:
+    values: [u16]
+    validity: ProcessingTileValidityMask
+
+struct ProcessingTileF32RowMaximum:
+    maximum: f32?
+    observations: i64
+
+struct ProcessingTileF32RowMinimum:
+    minimum: f32?
+    observations: i64
+
+struct ProcessingTileF32RowSum:
+    sum: f32?
+    observations: i64
+
+enum ProcessingTileRowPrefixKind:
+    Sum
+    Maximum
+    Minimum
+
+struct ProcessingTileRowPrefixIr:
+    tile: ProcessingTileLoadedF16
+    participating: [bool]?
+    kind: ProcessingTileRowPrefixKind = ProcessingTileRowPrefixKind.Sum
+    # One bit per nominal position. An in-range start resets the carry before
+    # testing participation. A start at a padded position has no effect.
+    segment_starts: [bool]? = None
+
+struct ProcessingTileF32RowPrefix:
+    geometry: ProcessingTileValidityMask
+    # Absent lanes give the effective mask, including any interior holes.
+    values: [f32?]
+
+# Owned row-major scalar accumulator for CPU reference evaluation.
+struct ProcessingTileF32Accumulator:
+    rows: i64
+    cols: i64
+    values: [f32]
+
+# A writable logical rectangle in owned CPU backing storage.
+struct ProcessingTileF32OutputView:
+    values: [f32]
+    rows: i64
+    cols: i64
+    offset: i64
+    row_stride: i64
+
+enum ProcessingTileRowReductionKind:
+    Maximum
+    Sum
+    Minimum
+
+struct ProcessingTileRowReductionIr:
+    tile: ProcessingTileLoadedF16
+    min_observations: i64
+    kind: ProcessingTileRowReductionKind
+
+enum ProcessingTileRowReductionResult:
+    Maximum([ProcessingTileF32RowMaximum])
+    Sum([ProcessingTileF32RowSum])
+    Minimum([ProcessingTileF32RowMinimum])
 
 struct ProcessingTileGemmIr:
     left: ProcessingTileF16View
@@ -29,6 +108,37 @@ struct ProcessingTileOutputRegion:
     rows: i64
     cols: i64
 
+struct ProcessingTileStoreIr:
+    destination: ProcessingTileF32OutputView
+    fragment: ProcessingTileF32Accumulator
+    region: ProcessingTileOutputRegion
+
+struct ProcessingTileStoreResult:
+    destination: ProcessingTileF32OutputView
+    region: ProcessingTileOutputRegion
+
+# A logical partition, with no iterator or execution policy.
+struct ProcessingTileDomain:
+    output: ProcessingTileOutputRegion
+    tile_rows: i64
+    tile_cols: i64
+    row_tiles: i64
+    col_tiles: i64
+
+# Logical K iteration metadata. Stage slots do not allocate or start work.
+struct ProcessingTilePipeline:
+    begin: i64
+    end: i64
+    step: i64
+    stages: i64
+    steps: i64
+
+struct ProcessingTilePipelineStep:
+    begin: i64
+    end: i64
+    slot: i64
+    generation: i64
+
 struct ProcessingTileGemmResult:
     valid: bool
     reason: text
@@ -36,17 +146,120 @@ struct ProcessingTileGemmResult:
     cols: i64
     values: [f32]
 
+fn tile_view_bounds_valid(length: i64, rows: i64, cols: i64,
+                          offset: i64, row_stride: i64) -> bool:
+    if rows < 0 or cols < 0 or offset < 0 or offset > length:
+        return false
+    if row_stride < cols:
+        return false
+    if rows == 0 or cols == 0:
+        return true
+    val remaining = length - offset
+    # Check the last valid row without multiplying untrusted extents.
+    remaining >= cols and rows - 1 <= (remaining - cols) / row_stride
+
+fn tile_f16_stride_is_injective(rows: i64, cols: i64, row_stride: i64, column_stride: i64) -> bool:
+    # Either axis may separate disjoint lines. Division avoids a second
+    # multiplication even for the largest admitted positive strides.
+    if cols - 1 <= (row_stride - 1) / column_stride or rows - 1 <= (column_stride - 1) / row_stride:
+        return true
+    var divisor = row_stride
+    var remainder = column_stride
+    while remainder != 0:
+        val next = divisor % remainder
+        divisor = remainder
+        remainder = next
+    # The shortest collision spans column_stride/gcd rows and
+    # row_stride/gcd columns in opposite directions.
+    rows - 1 < column_stride / divisor or cols - 1 < row_stride / divisor
+
 fn tile_view_valid(view: ProcessingTileF16View) -> bool:
     val length = view.values.len().to_i64()
-    if view.rows < 0 or view.cols < 0 or view.offset < 0 or view.offset > length:
-        return false
-    if view.row_stride < view.cols:
+    if view.column_stride == 1 and view.row_stride >= view.cols:
+        return tile_view_bounds_valid(length, view.rows, view.cols, view.offset, view.row_stride)
+    if view.rows < 0 or view.cols < 0 or view.offset < 0 or view.offset > length or
+            view.row_stride < 0 or view.column_stride < 0:
         return false
     if view.rows == 0 or view.cols == 0:
         return true
-    val remaining = length - view.offset
-    # Check the last valid row without multiplying untrusted extents.
-    remaining >= view.cols and view.rows - 1 <= (remaining - view.cols) / view.row_stride
+    if view.offset == length or view.row_stride == 0 or view.column_stride == 0:
+        return false
+    val remaining = length - view.offset - 1
+    if view.rows - 1 > remaining / view.row_stride:
+        return false
+    val after_rows = remaining - (view.rows - 1) * view.row_stride
+    if view.cols - 1 > after_rows / view.column_stride:
+        return false
+    tile_f16_stride_is_injective(view.rows, view.cols, view.row_stride, view.column_stride)
+
+# Call only after validating the descriptor and proving logical coordinates in range.
+fn tile_f16_view_index(view: ProcessingTileF16View, row: i64, col: i64) -> i64:
+    view.offset + row * view.row_stride + col * view.column_stride
+
+# The parent and the half-open window are already validated. A nonempty
+# origin lies inside the parent allocation; an empty view needs no address.
+fn tile_subview_within_parent(view: ProcessingTileF16View, row: i64, col: i64,
+                             rows: i64, cols: i64) -> ProcessingTileF16View:
+    val offset = if rows > 0 and cols > 0:
+        tile_f16_view_index(view, row, col)
+    else:
+        view.offset
+    ProcessingTileF16View(values: view.values, rows: rows, cols: cols,
+        offset: offset, row_stride: view.row_stride, column_stride: view.column_stride)
+
+impl ProcessingTileF16View:
+    fn transpose() -> Result<ProcessingTileF16View, text>:
+        """Exchange logical axes of the checked read-only view over the same backing."""
+        if not tile_view_valid(self):
+            return Err("tile-view-invalid-parent")
+        Ok(ProcessingTileF16View(values: self.values, rows: self.cols, cols: self.rows,
+            offset: self.offset, row_stride: self.column_stride, column_stride: self.row_stride))
+
+    fn tile(row: i64, col: i64, rows: i64, cols: i64) -> Result<ProcessingTileF16View, text>:
+        """Describe an in-bounds operand tile with the parent row stride."""
+        if not tile_view_valid(self):
+            return Err("tile-view-invalid-parent")
+        if row < 0 or col < 0 or rows < 0 or cols < 0:
+            return Err("tile-view-invalid-window")
+        if row > self.rows or col > self.cols:
+            return Err("tile-view-window-out-of-bounds")
+        if rows > self.rows - row or cols > self.cols - col:
+            return Err("tile-view-window-out-of-bounds")
+        Ok(tile_subview_within_parent(self, row, col, rows, cols))
+
+    fn load_tile_cpu(row: i64, col: i64, rows: i64, cols: i64,
+                     pad: u16) -> Result<ProcessingTileLoadedF16, text>:
+        """Materialize a nominal row-major tile on the CPU with independent validity."""
+        if not tile_view_valid(self):
+            return Err("tile-view-invalid-parent")
+        if row < 0 or col < 0 or rows < 0 or cols < 0:
+            return Err("tile-load-invalid-window")
+        if row > self.rows or col > self.cols:
+            return Err("tile-load-origin-out-of-bounds")
+        if row > TILE_MAX_COORDINATE - rows or col > TILE_MAX_COORDINATE - cols:
+            return Err("tile-load-coordinate-overflow")
+        if cols > 0 and rows > MATERIALIZED_MAX_INPUT_VALUES / cols:
+            return Err("tile-load-size-limit")
+        val remaining_rows = self.rows - row
+        val remaining_cols = self.cols - col
+        val valid_rows = if rows < remaining_rows: rows else: remaining_rows
+        val valid_cols = if cols < remaining_cols: cols else: remaining_cols
+        val validity = ProcessingTileValidityMask(rows: rows, cols: cols,
+            valid_rows: valid_rows, valid_cols: valid_cols)
+        if rows == 0 or cols == 0:
+            return Ok(ProcessingTileLoadedF16(values: [], validity: validity))
+
+        val source = tile_subview_within_parent(self, row, col, valid_rows, valid_cols)
+        var values: [u16] = []
+        for tile_row in 0..rows:
+            for tile_col in 0..cols:
+                # Compute addresses only for valid lanes; the pad can match real data.
+                if tile_row < valid_rows and tile_col < valid_cols:
+                    val index = tile_f16_view_index(source, tile_row, tile_col)
+                    values.push(source.values[index])
+                else:
+                    values.push(pad)
+        Ok(ProcessingTileLoadedF16(values: values, validity: validity))
 
 fn tile_gemm_view_validation(ir: ProcessingTileGemmIr) -> ProcessingIrValidation:
     if ir.tile_rows <= 0 or ir.tile_cols <= 0 or ir.inner_step <= 0:
@@ -74,6 +287,73 @@ fn processing_tile_gemm_validate(ir: ProcessingTileGemmIr) -> ProcessingIrValida
 fn processing_tile_gemm_has_output(ir: ProcessingTileGemmIr) -> bool:
     ir.left.rows > 0 and ir.right.cols > 0
 
+fn tile_region_nonnegative(region: ProcessingTileOutputRegion) -> bool:
+    region.row >= 0 and region.col >= 0 and region.rows >= 0 and region.cols >= 0
+
+fn tile_axis_count(extent: i64, tile_extent: i64) -> i64:
+    if extent == 0:
+        return 0
+    (extent - 1) / tile_extent + 1
+
+fn processing_tile_domain(output: ProcessingTileOutputRegion, tile_rows: i64,
+                          tile_cols: i64) -> Result<ProcessingTileDomain, text>:
+    """Validate a non-overlapping logical partition of the output rectangle."""
+    if not tile_region_nonnegative(output):
+        return Err("tile-domain-invalid-output-region")
+    if output.row > TILE_MAX_COORDINATE - output.rows or output.col > TILE_MAX_COORDINATE - output.cols:
+        return Err("tile-domain-coordinate-overflow")
+    if tile_rows <= 0 or tile_cols <= 0:
+        return Err("tile-domain-invalid-tile-shape")
+    val row_tiles = tile_axis_count(output.rows, tile_rows)
+    val col_tiles = tile_axis_count(output.cols, tile_cols)
+    if col_tiles > 0 and row_tiles > TILE_MAX_COORDINATE / col_tiles:
+        return Err("tile-domain-grid-overflow")
+    Ok(ProcessingTileDomain(output: output, tile_rows: tile_rows, tile_cols: tile_cols,
+        row_tiles: row_tiles, col_tiles: col_tiles))
+
+fn processing_tile_pipeline(begin: i64, end: i64, step: i64,
+                             stages: i64) -> Result<ProcessingTilePipeline, text>:
+    """Describe a nonnegative half-open K range and its exact logical slot count."""
+    if begin < 0 or end < begin:
+        return Err("tile-pipeline-invalid-range")
+    if step <= 0:
+        return Err("tile-pipeline-invalid-step")
+    if stages <= 0:
+        return Err("tile-pipeline-invalid-stages")
+    Ok(ProcessingTilePipeline(begin: begin, end: end, step: step, stages: stages,
+        steps: tile_axis_count(end - begin, step)))
+
+fn processing_tile_pipeline_at(pipeline: ProcessingTilePipeline,
+                                ordinal: i64) -> Result<ProcessingTilePipelineStep, text>:
+    """Return a clipped K interval and its zero-based logical slot and generation."""
+    val checked = match processing_tile_pipeline(pipeline.begin, pipeline.end,
+                                                 pipeline.step, pipeline.stages):
+        case Ok(domain): domain
+        case Err(reason): return Err(reason)
+    if ordinal < 0 or ordinal >= checked.steps:
+        return Err("tile-pipeline-ordinal-out-of-bounds")
+    # A valid ordinal implies ordinal * step < end - begin.
+    val begin = checked.begin + ordinal * checked.step
+    Ok(ProcessingTilePipelineStep(begin: begin, end: clipped_end(begin, checked.step, checked.end),
+        slot: ordinal % checked.stages, generation: ordinal / checked.stages))
+
+fn processing_tile_domain_at(domain: ProcessingTileDomain, tile_row: i64,
+                             tile_col: i64) -> Result<ProcessingTileOutputRegion, text>:
+    """Select one owned tile by ordinal, clipping it to the logical output."""
+    val checked = match processing_tile_domain(domain.output, domain.tile_rows, domain.tile_cols):
+        case Ok(geometry): geometry
+        case Err(reason): return Err(reason)
+    if tile_row < 0 or tile_col < 0 or tile_row >= checked.row_tiles or tile_col >= checked.col_tiles:
+        return Err("tile-domain-coordinate-out-of-bounds")
+    val row = tile_row * checked.tile_rows
+    val col = tile_col * checked.tile_cols
+    val remaining_rows = checked.output.rows - row
+    val remaining_cols = checked.output.cols - col
+    val rows = if checked.tile_rows < remaining_rows: checked.tile_rows else: remaining_rows
+    val cols = if checked.tile_cols < remaining_cols: checked.tile_cols else: remaining_cols
+    Ok(ProcessingTileOutputRegion(row: checked.output.row + row, col: checked.output.col + col,
+        rows: rows, cols: cols))
+
 fn processing_tile_gemm_output_region(ir: ProcessingTileGemmIr,
                                       region: ProcessingTileOutputRegion) -> Result<ProcessingTileGemmIr, text>:
     """Restrict an owned GEMM result using only read-only operand subviews."""
@@ -86,20 +366,8 @@ fn processing_tile_gemm_output_region(ir: ProcessingTileGemmIr,
         return Err("tile-gemm-output-region-out-of-bounds")
     if region.rows > ir.left.rows - region.row or region.cols > ir.right.cols - region.col:
         return Err("tile-gemm-output-region-out-of-bounds")
-    # Empty views can begin at the logical edge, beyond the last physically
-    # present stride. Keep an in-range offset when there will be no reads.
-    val left_offset = if region.rows > 0 and ir.left.cols > 0:
-        ir.left.offset + region.row * ir.left.row_stride
-    else:
-        ir.left.offset
-    val right_offset = if region.cols > 0 and ir.right.rows > 0:
-        ir.right.offset + region.col
-    else:
-        ir.right.offset
-    val left = ProcessingTileF16View(values: ir.left.values, rows: region.rows, cols: ir.left.cols,
-        offset: left_offset, row_stride: ir.left.row_stride)
-    val right = ProcessingTileF16View(values: ir.right.values, rows: ir.right.rows, cols: region.cols,
-        offset: right_offset, row_stride: ir.right.row_stride)
+    val left = tile_subview_within_parent(ir.left, region.row, 0, region.rows, ir.left.cols)
+    val right = tile_subview_within_parent(ir.right, 0, region.col, ir.right.rows, region.cols)
     val operation = ProcessingTileGemmIr(left: left, right: right,
         tile_rows: ir.tile_rows, tile_cols: ir.tile_cols, inner_step: ir.inner_step, relu: ir.relu)
     val checked = processing_tile_gemm_validate(operation)
@@ -107,22 +375,441 @@ fn processing_tile_gemm_output_region(ir: ProcessingTileGemmIr,
         return Err(checked.reason)
     Ok(operation)
 
-fn decode_binary16(value: u16) -> f32:
+fn tile_f16_widen_bits(value: u16) -> u32:
     val bits = value.to_u32()
     val sign = (bits & 0x8000u32) << 16
     val exponent = (bits >> 10) & 0x1fu32
     var fraction = bits & 0x3ffu32
     if exponent == 0u32:
         if fraction == 0u32:
-            return f32_from_bits(sign)
+            return sign
         var widened_exponent = 113u32
         while fraction < 0x400u32:
             fraction = fraction << 1
             widened_exponent = widened_exponent - 1u32
-        return f32_from_bits(sign | (widened_exponent << 23) | ((fraction & 0x3ffu32) << 13))
+        return sign | (widened_exponent << 23) | ((fraction & 0x3ffu32) << 13)
     if exponent == 0x1fu32:
-        return f32_from_bits(sign | 0x7f800000u32 | (fraction << 13))
-    f32_from_bits(sign | ((exponent + 112u32) << 23) | (fraction << 13))
+        return sign | 0x7f800000u32 | (fraction << 13)
+    sign | ((exponent + 112u32) << 23) | (fraction << 13)
+
+fn decode_binary16(value: u16) -> f32:
+    f32_from_bits(tile_f16_widen_bits(value))
+
+fn tile_f16_multiply_accumulate(sum: f32, left: u16, right: u16) -> f32:
+    val product = (decode_binary16(left) * decode_binary16(right)) as f32
+    (sum + product) as f32
+
+fn tile_accumulator_shape_valid(rows: i64, cols: i64) -> bool:
+    rows >= 0 and cols >= 0 and (cols == 0 or rows <= REFERENCE_MAX_OUTPUT_VALUES / cols)
+
+fn tile_accumulator_valid(fragment: ProcessingTileF32Accumulator) -> bool:
+    tile_accumulator_shape_valid(fragment.rows, fragment.cols) and
+        fragment.values.len() == fragment.rows * fragment.cols
+
+fn tile_relu_f32(value: f32) -> f32:
+    # Only negative ordered values are clamped. Preserve NaN and signed zero.
+    if value < (0.0 as f32):
+        return 0.0 as f32
+    value
+
+fn processing_tile_accumulator_cpu(rows: i64, cols: i64,
+                                   fill: f32) -> Result<ProcessingTileF32Accumulator, text>:
+    """Create a bounded CPU reference accumulator with an explicit binary32 seed."""
+    if not tile_accumulator_shape_valid(rows, cols):
+        return Err("tile-accumulator-invalid-shape")
+    val count = rows * cols
+    var values: [f32] = []
+    for index in 0..count:
+        values.push(fill)
+    Ok(ProcessingTileF32Accumulator(rows: rows, cols: cols, values: values))
+
+fn tile_loaded_f16_valid(tile: ProcessingTileLoadedF16) -> bool:
+    val validity = tile.validity
+    if validity.valid_rows < 0 or validity.valid_rows > validity.rows:
+        return false
+    if validity.valid_cols < 0 or validity.valid_cols > validity.cols:
+        return false
+    if validity.cols > 0 and validity.rows > MATERIALIZED_MAX_INPUT_VALUES / validity.cols:
+        return false
+    tile.values.len() == validity.rows * validity.cols
+
+val TILE_ROW_CANONICAL_NAN_BITS: u32 = 0x7fc00000u32
+
+fn processing_tile_row_value_word_is_valid(word: u32, selects_f16_lane: bool) -> bool:
+    val magnitude = word & 0x7fffffffu32
+    if magnitude > 0x7f800000u32:
+        return word == TILE_ROW_CANONICAL_NAN_BITS
+    if not selects_f16_lane or magnitude == 0u32 or magnitude == 0x7f800000u32:
+        return true
+    val exponent = (magnitude >> 23) & 0xffu32
+    if exponent < 103u32 or exponent > 142u32:
+        return false
+    # Normal halves have ten stored fraction bits. A subnormal half is an
+    # integer multiple of 2^-24, so smaller exponents require coarser masks.
+    val discarded = if exponent < 113u32: 126u32 - exponent else: 13u32
+    val fraction_mask = (1u32 << discarded) - 1u32
+    (magnitude & fraction_mask) == 0u32
+
+fn tile_f16_is_nan(bits: u16) -> bool:
+    (bits.to_u32() & 0x7fffu32) > 0x7c00u32
+
+fn processing_tile_row_f16_seed_word(value: u16) -> u32:
+    if tile_f16_is_nan(value): TILE_ROW_CANONICAL_NAN_BITS else: tile_f16_widen_bits(value)
+
+fn tile_row_sum_add_f16(sum: f32, lane: u16) -> f32:
+    (sum + decode_binary16(lane)) as f32
+
+fn tile_row_sum_normalize(sum: f32) -> f32:
+    # Opposing infinities yield NaN. Give it the same bits as a valid lane NaN.
+    if (f32_to_bits(sum) & 0x7fffffffu32) > 0x7f800000u32:
+        return f32_from_bits(TILE_ROW_CANONICAL_NAN_BITS)
+    sum
+
+fn tile_row_reduction_error(tile: ProcessingTileLoadedF16, minimum: i64, operation: text) -> text:
+    if not tile_loaded_f16_valid(tile):
+        return operation + "-invalid-input"
+    val mask = tile.validity
+    if minimum < 0 or minimum > mask.cols:
+        return operation + "-invalid-min-observations"
+    # A zero-width input can still have a large nominal row count.
+    if mask.rows > REFERENCE_MAX_OUTPUT_VALUES:
+        return operation + "-size-limit"
+    ""
+
+# Only called for a nonempty, checked row. Half NaNs are recognized by
+# their bits before conversion or comparison, including signaling NaNs.
+fn tile_row_extreme_f16(values: [u16], offset: i64, count: i64, prefer_minimum: bool) -> f32:
+    val first = values[offset]
+    if tile_f16_is_nan(first):
+        return f32_from_bits(TILE_ROW_CANONICAL_NAN_BITS)
+    var extreme = decode_binary16(first)
+    for col in 1..count:
+        val lane = values[offset + col]
+        if tile_f16_is_nan(lane):
+            return f32_from_bits(TILE_ROW_CANONICAL_NAN_BITS)
+        val candidate = decode_binary16(lane)
+        # Equal values keep the earliest lane, including the sign of zero.
+        val better = if prefer_minimum: candidate < extreme else: candidate > extreme
+        if better:
+            extreme = candidate
+    extreme
+
+fn tile_row_sum_add_f16(sum: f32, lane: u16) -> f32:
+    (sum + decode_binary16(lane)) as f32
+
+fn tile_row_sum_normalize(sum: f32) -> f32:
+    # Opposing infinities yield NaN. Give it the same bits as a valid lane NaN.
+    if (f32_to_bits(sum) & 0x7fffffffu32) > 0x7f800000u32:
+        return f32_from_bits(TILE_ROW_CANONICAL_NAN_BITS)
+    sum
+
+fn tile_row_sum_f16(values: [u16], offset: i64, count: i64) -> f32:
+    val first = values[offset]
+    if tile_f16_is_nan(first):
+        return f32_from_bits(TILE_ROW_CANONICAL_NAN_BITS)
+    # Use the first valid lane so a row of negative zeros keeps its sign.
+    var sum = decode_binary16(first)
+    for col in 1..count:
+        val lane = values[offset + col]
+        if tile_f16_is_nan(lane):
+            return f32_from_bits(TILE_ROW_CANONICAL_NAN_BITS)
+        sum = tile_row_sum_add_f16(sum, lane)
+    tile_row_sum_normalize(sum)
+
+fn tile_row_prefix_error(tile: ProcessingTileLoadedF16, participating: [bool]?,
+        segment_starts: [bool]?) -> text:
+    if not tile_loaded_f16_valid(tile):
+        return "tile-row-prefix-invalid-input"
+    if val mask = participating:
+        if mask.len() != tile.values.len():
+            return "tile-row-prefix-invalid-participation"
+    if segment_starts.is_some() and segment_starts.unwrap().len() != tile.values.len():
+        return "tile-row-prefix-invalid-segment-starts"
+    ""
+
+fn processing_tile_row_prefix_validation_reason(ir: ProcessingTileRowPrefixIr) -> text:
+    val error = tile_row_prefix_error(ir.tile, ir.participating, ir.segment_starts)
+    if error == "": "ok" else: error
+
+fn processing_tile_row_prefix_has_output(ir: ProcessingTileRowPrefixIr) -> bool:
+    ir.tile.validity.rows > 0 and ir.tile.validity.cols > 0
+
+impl ProcessingTileLoadedF16:
+    fn row_max_cpu(min_observations: i64) -> Result<[ProcessingTileF32RowMaximum], text>:
+        """Return one maximum and valid-lane count for each nominal row.
+
+        Padding never participates. Empty rows and rows below the minimum
+        have no maximum. Valid NaNs count and yield canonical quiet FP32 NaN.
+        """
+        val error = tile_row_reduction_error(self, min_observations, "tile-row-max")
+        if error != "":
+            return Err(error)
+        val mask = self.validity
+
+        var rows: [ProcessingTileF32RowMaximum] = []
+        for row in 0..mask.rows:
+            val observations = if row < mask.valid_rows: mask.valid_cols else: 0
+            val maximum: f32? = if observations > 0 and observations >= min_observations:
+                Some(tile_row_extreme_f16(self.values, row * mask.cols, observations, false))
+            else:
+                None
+            rows.push(ProcessingTileF32RowMaximum(maximum: maximum, observations: observations))
+        Ok(rows)
+
+    fn row_min_cpu(min_observations: i64) -> Result<[ProcessingTileF32RowMinimum], text>:
+        """Return one minimum and valid-lane count for each nominal row.
+
+        Padding never participates. Empty rows and rows below the observation threshold
+        have no minimum. Valid NaNs count and yield canonical quiet FP32 NaN.
+        """
+        val error = tile_row_reduction_error(self, min_observations, "tile-row-min")
+        if error != "":
+            return Err(error)
+        val mask = self.validity
+
+        var rows: [ProcessingTileF32RowMinimum] = []
+        for row in 0..mask.rows:
+            val observations = if row < mask.valid_rows: mask.valid_cols else: 0
+            val minimum: f32? = if observations > 0 and observations >= min_observations:
+                Some(tile_row_extreme_f16(self.values, row * mask.cols, observations, true))
+            else:
+                None
+            rows.push(ProcessingTileF32RowMinimum(minimum: minimum, observations: observations))
+        Ok(rows)
+
+    fn row_sum_cpu(min_observations: i64) -> Result<[ProcessingTileF32RowSum], text>:
+        """Add valid lanes in ascending column order, rounding each sum to FP32.
+
+        The first valid lane seeds the sum. Empty rows and rows below the
+        minimum have no sum. Valid NaNs count and propagate canonical quiet
+        FP32 NaN, as does adding infinities with opposite signs.
+        """
+        val error = tile_row_reduction_error(self, min_observations, "tile-row-sum")
+        if error != "":
+            return Err(error)
+        val mask = self.validity
+
+        var rows: [ProcessingTileF32RowSum] = []
+        for row in 0..mask.rows:
+            val observations = if row < mask.valid_rows: mask.valid_cols else: 0
+            val sum: f32? = if observations > 0 and observations >= min_observations:
+                Some(tile_row_sum_f16(self.values, row * mask.cols, observations))
+            else:
+                None
+            rows.push(ProcessingTileF32RowSum(sum: sum, observations: observations))
+        Ok(rows)
+
+    fn row_prefix_sum_cpu(participating: [bool]? = None) -> Result<ProcessingTileF32RowPrefix, text>:
+        """Scan inclusively with FP32 rounding after each participating lane."""
+        self.row_prefix_cpu(participating, ProcessingTileRowPrefixKind.Sum)
+
+    fn row_prefix_max_cpu(participating: [bool]? = None) -> Result<ProcessingTileF32RowPrefix, text>:
+        """Scan inclusively with earliest-tie maximum and absorbing canonical NaN."""
+        self.row_prefix_cpu(participating, ProcessingTileRowPrefixKind.Maximum)
+
+    fn row_prefix_min_cpu(participating: [bool]? = None) -> Result<ProcessingTileF32RowPrefix, text>:
+        """Scan inclusively with earliest-tie minimum and absorbing canonical NaN."""
+        self.row_prefix_cpu(participating, ProcessingTileRowPrefixKind.Minimum)
+
+    fn row_prefix_cpu(participating: [bool]?, kind: ProcessingTileRowPrefixKind) -> Result<ProcessingTileF32RowPrefix, text>:
+        self.row_prefix_segmented_cpu(participating, kind, None)
+
+    fn row_prefix_segmented_cpu(participating: [bool]?, kind: ProcessingTileRowPrefixKind,
+            segment_starts: [bool]?) -> Result<ProcessingTileF32RowPrefix, text>:
+        # A reset opens an unseeded segment. The first participating lane
+        # seeds it, including the sign of zero and the canonical NaN.
+        val error = tile_row_prefix_error(self, participating, segment_starts)
+        if error != "":
+            return Err(error)
+        val geometry = self.validity
+        val selected: [bool] = match participating:
+            case Some(mask): mask
+            case None: []
+        val has_selection = participating.is_some()
+        val starts: [bool] = match segment_starts:
+            case Some(flags): flags
+            case None: []
+        val has_segments = segment_starts.is_some()
+        if geometry.rows == 0 or geometry.cols == 0:
+            return Ok(ProcessingTileF32RowPrefix(geometry: geometry, values: []))
+
+        var values: [f32?] = []
+        for row in 0..geometry.rows:
+            var seeded = false
+            var carry: f32 = 0.0
+            for col in 0..geometry.cols:
+                val index = row * geometry.cols + col
+                var prefix: f32? = None
+                val in_range = row < geometry.valid_rows and col < geometry.valid_cols
+                if in_range and has_segments and starts[index]:
+                    seeded = false
+                if in_range and (not has_selection or selected[index]):
+                    val lane = self.values[index]
+                    if tile_f16_is_nan(lane):
+                        carry = f32_from_bits(TILE_ROW_CANONICAL_NAN_BITS)
+                    elif not seeded:
+                        carry = decode_binary16(lane)
+                    elif kind == ProcessingTileRowPrefixKind.Sum:
+                        carry = tile_row_sum_normalize(tile_row_sum_add_f16(carry, lane))
+                    else:
+                        val candidate = decode_binary16(lane)
+                        val replaces = if kind == ProcessingTileRowPrefixKind.Minimum: candidate < carry
+                            else: candidate > carry
+                        if replaces:
+                            carry = candidate
+                    seeded = true
+                    prefix = Some(carry)
+                values.push(prefix)
+        Ok(ProcessingTileF32RowPrefix(geometry: geometry, values: values))
+
+fn processing_tile_row_reduction_validation_reason(ir: ProcessingTileRowReductionIr) -> text:
+    val operation = match ir.kind:
+        case ProcessingTileRowReductionKind.Maximum: "tile-row-max"
+        case ProcessingTileRowReductionKind.Minimum: "tile-row-min"
+        case ProcessingTileRowReductionKind.Sum: "tile-row-sum"
+    val error = tile_row_reduction_error(ir.tile, ir.min_observations, operation)
+    if error == "": "ok" else: error
+
+fn processing_tile_row_reduction_has_output(ir: ProcessingTileRowReductionIr) -> bool:
+    ir.tile.validity.rows > 0
+
+fn processing_tile_row_reduction_cpu_execute(ir: ProcessingTileRowReductionIr) -> Result<ProcessingTileRowReductionResult, text>:
+    match ir.kind:
+        case ProcessingTileRowReductionKind.Maximum:
+            match ir.tile.row_max_cpu(ir.min_observations):
+                case Ok(rows): Ok(ProcessingTileRowReductionResult.Maximum(rows))
+                case Err(reason): Err(reason)
+        case ProcessingTileRowReductionKind.Minimum:
+            match ir.tile.row_min_cpu(ir.min_observations):
+                case Ok(rows): Ok(ProcessingTileRowReductionResult.Minimum(rows))
+                case Err(reason): Err(reason)
+        case ProcessingTileRowReductionKind.Sum:
+            match ir.tile.row_sum_cpu(ir.min_observations):
+                case Ok(rows): Ok(ProcessingTileRowReductionResult.Sum(rows))
+                case Err(reason): Err(reason)
+
+impl ProcessingTileF32Accumulator:
+    fn mma_cpu(left: ProcessingTileLoadedF16,
+               right: ProcessingTileLoadedF16) -> Result<ProcessingTileF32Accumulator, text>:
+        """Accumulate only valid products, in ascending reduction-coordinate order."""
+        if not tile_accumulator_valid(self):
+            return Err("tile-mma-invalid-accumulator")
+        if not tile_loaded_f16_valid(left) or not tile_loaded_f16_valid(right):
+            return Err("tile-mma-invalid-operands")
+        val lhs = left.validity
+        val rhs = right.validity
+        if lhs.rows != self.rows or rhs.cols != self.cols or lhs.cols != rhs.rows:
+            return Err("tile-mma-nominal-extent-mismatch")
+        if lhs.valid_cols != rhs.valid_rows:
+            return Err("tile-mma-valid-k-mismatch")
+        if lhs.valid_rows == 0 or rhs.valid_cols == 0 or lhs.valid_cols == 0:
+            return Ok(self)
+
+        var values: [f32] = []
+        for row in 0..self.rows:
+            for col in 0..self.cols:
+                var sum = self.values[row * self.cols + col]
+                if row < lhs.valid_rows and col < rhs.valid_cols:
+                    for inner in 0..lhs.valid_cols:
+                        val left_index = row * lhs.cols + inner
+                        val right_index = inner * rhs.cols + col
+                        sum = tile_f16_multiply_accumulate(sum, left.values[left_index],
+                            right.values[right_index])
+                values.push(sum)
+        Ok(ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: values))
+
+    fn relu_cpu() -> Result<ProcessingTileF32Accumulator, text>:
+        """Apply the scalar GEMM ReLU to every value in a ready CPU fragment."""
+        if not tile_accumulator_valid(self):
+            return Err("tile-relu-invalid-accumulator")
+        var values: [f32] = []
+        for value in self.values:
+            values.push(tile_relu_f32(value))
+        Ok(ProcessingTileF32Accumulator(rows: self.rows, cols: self.cols, values: values))
+
+fn tile_store_output_validation(output: ProcessingTileF32OutputView) -> text:
+    val length = output.values.len().to_i64()
+    if not tile_view_bounds_valid(length, output.rows, output.cols, output.offset, output.row_stride):
+        return "tile-store-invalid-output"
+    if length > REFERENCE_MAX_OUTPUT_VALUES:
+        return "tile-store-size-limit"
+    ""
+
+fn tile_store_validation(output: ProcessingTileF32OutputView, fragment: ProcessingTileF32Accumulator) -> text:
+    val error = tile_store_output_validation(output)
+    if error != "": return error
+    if not tile_accumulator_valid(fragment):
+        return "tile-store-invalid-accumulator"
+    ""
+
+fn tile_store_region_validation(output: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion,
+        fragment_rows: i64, fragment_cols: i64) -> text:
+    if not tile_region_nonnegative(region) or region.row > output.rows or region.col > output.cols:
+        return "tile-store-region-out-of-bounds"
+    if region.rows > output.rows - region.row or region.cols > output.cols - region.col:
+        return "tile-store-region-out-of-bounds"
+    if region.rows > fragment_rows or region.cols > fragment_cols:
+        return "tile-store-fragment-too-small"
+    "ok"
+
+fn processing_tile_store_target_validation(output: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion,
+        fragment_rows: i64, fragment_cols: i64) -> text:
+    val error = tile_store_output_validation(output)
+    if error != "": return error
+    tile_store_region_validation(output, region, fragment_rows, fragment_cols)
+
+fn processing_tile_store_validation_reason(ir: ProcessingTileStoreIr) -> text:
+    val error = tile_store_validation(ir.destination, ir.fragment)
+    if error != "": return error
+    tile_store_region_validation(ir.destination, ir.region, ir.fragment.rows, ir.fragment.cols)
+
+fn processing_tile_store_has_output(ir: ProcessingTileStoreIr) -> bool:
+    ir.region.rows > 0 and ir.region.cols > 0
+
+fn tile_store_ready_cpu(output: ProcessingTileF32OutputView, fragment: ProcessingTileF32Accumulator,
+                         region: ProcessingTileOutputRegion) -> ProcessingTileF32OutputView:
+    # The prepared result owns its backing even when no coordinates are written.
+    var values: [f32] = []
+    for value in output.values:
+        values.push(value)
+    val write_rows = if region.cols > 0: region.rows else: 0
+    for tile_row in 0..write_rows:
+        val source = tile_row * fragment.cols
+        val destination = output.offset + (region.row + tile_row) * output.row_stride + region.col
+        for tile_col in 0..region.cols:
+            values[destination + tile_col] = fragment.values[source + tile_col]
+    ProcessingTileF32OutputView(values: values, rows: output.rows, cols: output.cols,
+        offset: output.offset, row_stride: output.row_stride)
+
+fn processing_tile_store_cpu_execute(ir: ProcessingTileStoreIr) -> Result<ProcessingTileStoreResult, text>:
+    val reason = processing_tile_store_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    val destination = tile_store_ready_cpu(ir.destination, ir.fragment, ir.region)
+    Ok(ProcessingTileStoreResult(destination: destination, region: ir.region))
+
+impl ProcessingTileF32OutputView:
+    fn store_cpu(fragment: ProcessingTileF32Accumulator, row: i64,
+                 col: i64) -> Result<ProcessingTileF32OutputView, text>:
+        """Return updated CPU backing, clipping the fragment to the logical view."""
+        val error = tile_store_validation(self, fragment)
+        if error != "":
+            return Err(error)
+        if row < 0 or col < 0 or row > self.rows or col > self.cols:
+            return Err("tile-store-origin-out-of-bounds")
+        val rows = clipped_end(row, fragment.rows, self.rows) - row
+        val cols = clipped_end(col, fragment.cols, self.cols) - col
+        if rows == 0 or cols == 0:
+            return Ok(self)
+        val owned = ProcessingTileOutputRegion(row: row, col: col, rows: rows, cols: cols)
+        Ok(tile_store_ready_cpu(self, fragment, owned))
+
+    fn store_region_cpu(fragment: ProcessingTileF32Accumulator,
+                         region: ProcessingTileOutputRegion) -> Result<ProcessingTileF32OutputView, text>:
+        """Write exactly the supplied logical region from the fragment's top-left lanes."""
+        match processing_tile_store_cpu_execute(ProcessingTileStoreIr(destination: self, fragment: fragment, region: region)):
+            case Ok(result): Ok(result.destination)
+            case Err(reason): Err(reason)
 
 fn clipped_end(begin: i64, size: i64, limit: i64) -> i64:
     if size >= limit - begin:
@@ -135,17 +822,12 @@ fn tile_gemm_cell(ir: ProcessingTileGemmIr, row: i64, col: i64) -> f32:
     while inner < ir.left.cols:
         val end = clipped_end(inner, ir.inner_step, ir.left.cols)
         while inner < end:
-            val left_index = ir.left.offset + row * ir.left.row_stride + inner
-            val right_index = ir.right.offset + inner * ir.right.row_stride + col
-            val left = decode_binary16(ir.left.values[left_index])
-            val right = decode_binary16(ir.right.values[right_index])
-            val product = (left * right) as f32
-            sum = (sum + product) as f32
+            val left_index = tile_f16_view_index(ir.left, row, inner)
+            val right_index = tile_f16_view_index(ir.right, inner, col)
+            sum = tile_f16_multiply_accumulate(sum, ir.left.values[left_index],
+                ir.right.values[right_index])
             inner = inner + 1
-    # Only negative ordered values are clamped, so NaN propagates.
-    if ir.relu and sum < (0.0 as f32):
-        return 0.0 as f32
-    sum
+    if ir.relu: tile_relu_f32(sum) else: sum
 
 fn processing_tile_gemm_cpu_execute(ir: ProcessingTileGemmIr) -> ProcessingTileGemmResult:
     val validation = processing_tile_gemm_validate(ir)
@@ -167,15 +849,31 @@ fn processing_tile_gemm_cpu_execute(ir: ProcessingTileGemmIr) -> ProcessingTileG
     ProcessingTileGemmResult(valid: true, reason: "ok", rows: ir.left.rows, cols: ir.right.cols, values: values)
 
 export ProcessingTileF16View, ProcessingTileGemmIr, ProcessingTileGemmResult, ProcessingTileOutputRegion
+export ProcessingTileValidityMask, ProcessingTileLoadedF16
 export processing_tile_gemm_validate, processing_tile_gemm_cpu_execute, processing_tile_gemm_output_region
 export processing_tile_gemm_has_output, processing_tile_gemm_output_size_fits
+fn processing_tile_f16_pack_size_fits(rows: i64, cols: i64) -> bool:
+    if rows < 0 or cols < 0:
+        return false
+    cols == 0 or rows <= PACKED_MAX_INPUT_VALUES / cols
+
+fn processing_tile_gemm_packed_validation(ir: ProcessingTileGemmIr) -> ProcessingIrValidation:
+    """Check the common native FP16 operand envelope without materializing either view."""
+    val valid = processing_tile_gemm_validate(ir)
+    if not valid.valid or not processing_tile_gemm_has_output(ir):
+        return valid
+    if not processing_tile_f16_pack_size_fits(ir.left.rows, ir.left.cols) or
+            not processing_tile_f16_pack_size_fits(ir.right.rows, ir.right.cols):
+        return ProcessingIrValidation(valid: false, reason: "tile-gemm-packed-input-limit")
+    valid
+
 fn processing_tile_pack_f16_view_words(view: ProcessingTileF16View) -> Result<[u32], text>:
     """Materialize valid coordinates in dense row-major order, first half in each low word."""
     if not tile_view_valid(view):
         return Err("tile-gemm-invalid-packed-view")
     if view.rows == 0 or view.cols == 0:
         return Ok([])
-    if view.rows > PACKED_MAX_INPUT_VALUES / view.cols:
+    if not processing_tile_f16_pack_size_fits(view.rows, view.cols):
         return Err("tile-gemm-packed-input-limit")
     var words: [u32] = []
     var has_low = false
@@ -183,7 +881,7 @@ fn processing_tile_pack_f16_view_words(view: ProcessingTileF16View) -> Result<[u
     for row in 0..view.rows:
         val start = view.offset + row * view.row_stride
         for col in 0..view.cols:
-            val half = view.values[start + col].to_u32()
+            val half = view.values[start + col * view.column_stride].to_u32()
             if has_low:
                 words.push(low | (half << 16))
             else:
@@ -193,4 +891,21 @@ fn processing_tile_pack_f16_view_words(view: ProcessingTileF16View) -> Result<[u
         words.push(low)
     Ok(words)
 
-export processing_tile_pack_f16_view_words
+export processing_tile_pack_f16_view_words, processing_tile_f16_pack_size_fits, processing_tile_gemm_packed_validation
+
+export ProcessingTileRowPrefixKind, ProcessingTileRowPrefixIr, ProcessingTileF32RowPrefix
+export processing_tile_row_prefix_validation_reason, processing_tile_row_prefix_has_output
+export TILE_ROW_CANONICAL_NAN_BITS, processing_tile_row_value_word_is_valid, processing_tile_row_f16_seed_word
+
+export ProcessingTileDomain, processing_tile_domain, processing_tile_domain_at
+export ProcessingTilePipeline, ProcessingTilePipelineStep, processing_tile_pipeline, processing_tile_pipeline_at
+export ProcessingTileF32Accumulator, ProcessingTileF32OutputView, processing_tile_accumulator_cpu
+export ProcessingTileStoreIr, ProcessingTileStoreResult
+export processing_tile_store_validation_reason, processing_tile_store_has_output, processing_tile_store_cpu_execute
+export processing_tile_store_target_validation
+
+export ProcessingTileF32RowMaximum, ProcessingTileF32RowSum
+export ProcessingTileF32RowMinimum
+export ProcessingTileRowReductionKind, ProcessingTileRowReductionIr, ProcessingTileRowReductionResult
+export processing_tile_row_reduction_validation_reason, processing_tile_row_reduction_has_output
+export processing_tile_row_reduction_cpu_execute

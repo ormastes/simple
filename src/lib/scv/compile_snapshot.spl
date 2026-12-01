@@ -5,7 +5,7 @@
 # source files, manifests, project configuration, or developer file metadata.
 # Discovery consumes only the returned frozen root; there is no live-worktree
 # fallback.
-use std.scv.compile_cost_v1.{ScvCompileCostV1, scv_cost_now_v1, scv_cost_elapsed_v1}
+use std.scv.compile_cost_v1.{ScvCompileCostV1, scv_cost_now_v1, scv_cost_elapsed_v1, scv_cost_interval_ns_v1}
 use std.scv.compile_snapshot_values_v1.*
 use std.scv.compile_snapshot_retention_v1.*
 
@@ -151,17 +151,22 @@ fn scv_compile_snapshot_inventory_contains_v1(inventory: CompileSourceInventoryV
 
 fn scv_compile_snapshot_inventory_entries_v1(
     root: text, cache_root: text, source_roots: [text], admitted_digest: text,
-    admitted_generation: i64, manifest_candidates: [text], fresh_admitted: bool
+    admitted_generation: i64, manifest_candidates: [text], fresh_admitted: bool,
+    cost: ScvCompileCostV1?
 ) -> [CompileSourceInventoryEntryV1]?:
+    val inventory_read_started = scv_cost_now_v1(cost)
     val admitted = if admitted_digest == "":
         compile_source_inventory_read_current_v1(cache_root)
     else:
         compile_source_inventory_read_admitted_digest_v1(cache_root, admitted_digest, fresh_admitted)
+    if cost.is_some():
+        cost!.snapshot_inventory_read_ns = scv_cost_interval_ns_v1(inventory_read_started)
     if not admitted.valid or not admitted.inventory.?:
         return nil
     val inventory = admitted.inventory!
     if admitted_generation >= 0 and (admitted_digest == "" or inventory.generation != admitted_generation):
         return None
+    val selection_started = scv_cost_now_v1(cost)
     # The authenticated decoder enforces ascending source identities. Add only
     # manifests that exist in the same inventory used for snapshot selection.
     var roots: [text] = []
@@ -201,6 +206,8 @@ fn scv_compile_snapshot_inventory_entries_v1(
         if not scv_compile_snapshot_physical_source_owned_v1(root, absolute):
             return nil
         entries = entries.push(entry)
+    if cost.is_some():
+        cost!.snapshot_selection_ns = scv_cost_interval_ns_v1(selection_started)
     Some(entries)
 
 fn scv_compile_snapshot_source_candidate_for_v1(root: text, source_root: text, platform: text) -> text:
@@ -851,7 +858,7 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
         return scv_compile_snapshot_invalid_v1("snapshot-cache-root-not-owned")
     val entries = scv_compile_snapshot_inventory_entries_v1(
         canonical_root, owned_cache_root, source_roots, admitted_digest, admitted_generation, manifest_candidates,
-        fresh_admitted)
+        fresh_admitted, cost)
     if entries == nil:
         return scv_compile_snapshot_invalid_v1("snapshot-inventory-unavailable")
     if entries!.len() == 0:
@@ -865,6 +872,7 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
     # re-copied all ~17k sources: minutes per spec child on Windows
     # (2026-09-25). Reuse validates provenance, the exact planned inventory
     # and the receipt before trusting the snapshot.
+    val manifest_plan_started = scv_cost_now_v1(cost)
     val planned_entries: [CompileSourceInventoryEntryV1] = entries!
     var planned_rows: [text] = []
     for planned in planned_entries:
@@ -878,6 +886,8 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
     else:
         scv_compile_snapshot_revision_id_v1(planned_tree_id, planned_inventory_digest)
     val planned_destination = "{owned_cache_root}/snapshots/{planned_revision_id}"
+    if cost.is_some():
+        cost!.snapshot_manifest_plan_ns = scv_cost_interval_ns_v1(manifest_plan_started)
     # dir_exists, not file_exists: the runtime's file_exists is false for a
     # directory on Windows, so neither this reuse nor the publish branch below
     # ever saw an existing snapshot and every rename onto it failed
@@ -885,10 +895,13 @@ fn scv_compile_snapshot_acquire_layout_cost_v1(
     if dir_exists(planned_destination):
         val planned_commit_id = "scv-compile-v1-" + sha256_text(
             "simple/scv-compile-commit/v1|{planned_tree_id}|{planned_rows.len()}")
+        val reopen_started = scv_cost_now_v1(cost)
         val reused = scv_compile_snapshot_open_expected_v1(
             canonical_root, planned_destination, planned_revision_id,
             planned_commit_id, planned_tree_id, planned_inventory_digest,
             Some((planned_inventory, planned_rows.len())))
+        if cost.is_some():
+            cost!.snapshot_reopen_ns = scv_cost_interval_ns_v1(reopen_started)
         if reused.valid:
             scv_compile_snapshot_touch_v1(owned_cache_root, planned_revision_id)
             return reused

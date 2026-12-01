@@ -1,9 +1,52 @@
+use compiler.driver.host_environment_snapshot_v1.{
+    CompilerHostEnvironmentSnapshotV1, CompilerHostSelectedVulkanSnapshotV1,
+    compiler_host_environment_snapshot_validate_selected_vulkan_v1
+}
+use compiler.driver.host_environment_cuda_snapshot_v1.{CompilerHostSelectedCudaSnapshotV1}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.activation_owner_v1.{
+    ProcessingActivationOwnerV1, ProcessingReadyDeployerClaimV1, ProcessingVulkanActivationStageV1
+}
+use std.gc_async_mut.processing.live_service_policy_v1.{processing_compiled_signed_live_service_v1}
+use std.gc_async_mut.processing.tile_aot_binding_v1.{ProcessingTileAotDeploymentV1}
+use std.gc_async_mut.processing.configured_sosix.{
+    ProcessingVulkanPhysicalDevice, ProcessingVulkanStandbyAdmissionV1, ProcessingVulkanStandbyBindingV1,
+    processing_open_vulkan_standby_checked_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{BindingRuntimeSessionV1, BindingRuntimeV1}
+use std.nogc_sync_mut.composition.provider_generation.{
+    ProviderGenerationManagerV1, provider_generation_active_artifact_sha256_v1,
+    provider_generation_issue_static_v1, provider_generation_static_service_matches_v1, SIMPLE_GENERATION_OK
+}
+use std.nogc_sync_mut.composition.provider_generation_static_image_v1.{provider_generation_static_image_matches_v1}
+use std.nogc_sync_mut.io.kernel_image_digest_v1.{kernel_image_digest_v1}
+use compiler.common.structural_contracts.processing_static_build_report_v1.{
+    processing_cpu_descriptor_report_v1, processing_vulkan_strict_descriptor_report_v1,
+    processing_static_descriptor_report_v1, PROCESSING_CPU_STATIC_PROVIDER_ID_V1,
+    PROCESSING_CUDA_SIGNED_TILE_STATIC_PROVIDER_ID_V1
+}
+use std.nogc_sync_mut.sffi.admission.{
+    SffiAdmissionTrustRootV1, SffiExpectedNativeImageV1, SignatureVerifiedSffiAdmissionV1,
+    verify_sffi_evidence_v2, validate_signature_verified_native_image_v1
+}
+use std.common.crypto.sha256.{sha256_text}
 # Compiler-owned immutable authority over canonical composite publication.
 use compiler.driver.environment_variant_composite_publication_v1.*
-use compiler.common.structural_contracts.environment_variant_catalog_policy_bridge_v1.EnvironmentVariantCatalogPolicyProjectionV1
+use compiler.common.structural_contracts.environment_variant_policy_v1.{EnvironmentVariantPolicyInputsV1, environment_variant_policy_resolve_v1}
+use compiler.common.structural_contracts.environment_variant_catalog_policy_bridge_v1.{EnvironmentVariantCatalogPolicyProjectionV1,
+    EnvironmentVariantCatalogPolicyAuthorityV1, environment_variant_policy_digest256_v1, environment_digest_key_v1,
+    environment_processing_cpu_catalog_project_v1, environment_processing_vulkan_strict_catalog_project_v1,
+    environment_processing_vulkan_strict_semantic_identity_v1, environment_processing_cuda_signed_tile_semantic_identity_v1,
+    environment_processing_cuda_signed_tile_catalog_project_v1, environment_processing_cuda_tile_image_contract_identity_v1}
 use std.nogc_sync_mut.composition.environment_variants.contracts_v1.*
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_tile_fp32_admitted_v1}
 use std.nogc_sync_mut.composition.environment_variants.dependency_resolver_v1.EnvironmentDependencyResolutionV1
 use std.nogc_sync_mut.composition.environment_variants.publication_admission_v1.PublicationArtifactEvidenceV1
+use std.nogc_sync_mut.composition.environment_variants.signed_native_publication_v1.{
+    environment_signed_native_binding_evidence_v1, environment_validate_signed_native_publication_v1
+}
 
 pub enum EnvironmentCompositePublicationOwnerErrorV1:
     InvalidOwner
@@ -20,6 +63,13 @@ pub struct EnvironmentCompositePublicationOwnerTokenV1:
 struct _EnvironmentCompositePublicationOwnerRecordV1:
     token: EnvironmentCompositePublicationOwnerTokenV1
     publication: EnvironmentCompositePublicationV1
+    processing_cpu_plan: text = ""
+    signed_cpu_plan: text = ""
+    processing_vulkan_strict_plan: text = ""
+    signed_vulkan_strict_plan: text = ""
+    verified_vulkan_strict_build: SignatureVerifiedSffiAdmissionV1? = None
+    signed_cuda_tile_plan: text = ""
+    cuda_tile_catalog_device: EnvironmentGpuDeviceV1? = None
 
 var _next_composite_publication_owner_identity_v1: u64 = 1u64
 pub class EnvironmentCompositePublicationOwnerV1:
@@ -85,7 +135,365 @@ pub fn environment_composite_publication_owner_admit_v1(
     owner.records.push(_EnvironmentCompositePublicationOwnerRecordV1(token: token,
         publication: _copy_publication_ecpo(publication)))
     owner.next_token_id = owner.next_token_id + 1u64
+    # Keep the lookup key under the publication owner when the caller edits
+    # its ordinary returned record, including after transferring that token.
+    Ok(EnvironmentCompositePublicationOwnerTokenV1(token_id: token.token_id, owner_identity: token.owner_identity))
+
+# Only the normalizer + canonical require-selector admission can create this
+# record. Generic parser/publication tokens remain valid for their own uses.
+# @allow(primitive_api) Forwards catalog and publication generation words to the admission owner.
+pub fn environment_processing_cpu_publication_admit_v1(
+    owner: EnvironmentCompositePublicationOwnerV1, inputs: EnvironmentVariantPolicyInputsV1,
+    ceiling: EnvironmentVariantCatalogPolicyAuthorityV1,
+    snapshot: EnvironmentSnapshotV1, arena_bytes: [u8], feature_words: [u64], gpu_devices: [EnvironmentGpuDeviceV1],
+    root: VariantDescriptorV1, descriptors: [VariantDescriptorV1], dependencies: [VariantDependencyV1],
+    resolution: EnvironmentDependencyResolutionV1, evidence: [PublicationArtifactEvidenceV1],
+    catalog_generation: u64, publication_generation: u64, bindings: [VariantFacetBindingV1]
+) -> Result<EnvironmentCompositePublicationOwnerTokenV1, EnvironmentCompositePublicationOwnerErrorV1>:
+    if bindings.len() != 1 or bindings[0].facet_id != ENV_FACET_PROCESSING_V1 or
+       bindings[0].interface_major != 1u16 or bindings[0].interface_minor != 0u16 or root.contract_major != 1u16:
+        return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+    val decision = match environment_variant_policy_resolve_v1(inputs):
+        case Ok(value): value
+        case Err(_): return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+    val projection = match environment_processing_cpu_catalog_project_v1(decision, ceiling, root):
+        case Ok(value): value
+        case Err(_): return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+    val token = environment_composite_publication_owner_admit_v1(owner, snapshot, arena_bytes, feature_words, gpu_devices,
+        root, descriptors, dependencies, resolution, evidence, catalog_generation, publication_generation, bindings, projection)?
+    val index = owner.records.len() - 1
+    var record = owner.records[index]
+    record.processing_cpu_plan = environment_digest_key_v1(record.publication.admission.plan.plan_digest)
+    owner.records[index] = record
     Ok(token)
+
+# Positive catalog authority for the strict Vulkan profile. A generic root
+# admitted through the same composite catalog receives no strict-plan mark.
+# @allow(primitive_api) catalog and publication generations retain the canonical environment ABI widths.
+@unsafe(reason: "admits a strict Vulkan publication against the exact live selected-device certificate", capabilities: [ffi])
+pub fn environment_processing_vulkan_strict_publication_admit_v1(
+        owner: EnvironmentCompositePublicationOwnerV1, inputs: EnvironmentVariantPolicyInputsV1,
+        ceiling: EnvironmentVariantCatalogPolicyAuthorityV1, host: CompilerHostEnvironmentSnapshotV1,
+        retained: CompilerHostSelectedVulkanSnapshotV1, arena_bytes: [u8],
+        root: VariantDescriptorV1, descriptors: [VariantDescriptorV1], dependencies: [VariantDependencyV1],
+        resolution: EnvironmentDependencyResolutionV1, evidence: [PublicationArtifactEvidenceV1],
+        catalog_generation: u64, publication_generation: u64, bindings: [VariantFacetBindingV1]
+) -> Result<EnvironmentCompositePublicationOwnerTokenV1, EnvironmentCompositePublicationOwnerErrorV1>:
+    if bindings.len() != 1 or bindings[0].facet_id != ENV_FACET_PROCESSING_V1 or
+       bindings[0].interface_major != 1u16 or bindings[0].interface_minor != 0u16 or bindings[0].slot_index != 0u32 or
+       root.contract_major != 1u16 or root.contract_minor != 0u16:
+        return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+    val decision = match environment_variant_policy_resolve_v1(inputs):
+        case Ok(value): value
+        case Err(_): return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+    val projection = match environment_processing_vulkan_strict_catalog_project_v1(decision, ceiling, root):
+        case Ok(value): value
+        case Err(_): return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+    if compiler_host_environment_snapshot_validate_selected_vulkan_v1(
+            host, retained.selected_device_token, retained, root).is_err() or
+       not vulkan_sffi_selected_device_tile_fp32_admitted_v1(retained.selected_device_token):
+        return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+    val token = environment_composite_publication_owner_admit_v1(owner, retained.snapshot, arena_bytes,
+        retained.feature_words, retained.gpu_devices, root, descriptors, dependencies, resolution, evidence,
+        catalog_generation, publication_generation, bindings, projection)?
+    val index = owner.records.len() - 1
+    var record = owner.records[index]
+    record.processing_vulkan_strict_plan = environment_digest_key_v1(record.publication.admission.plan.plan_digest)
+    owner.records[index] = record
+    Ok(token)
+
+pub fn environment_processing_vulkan_strict_publication_project_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1) -> Result<EnvironmentCompositePublicationV1, EnvironmentCompositePublicationOwnerErrorV1>:
+    if token.owner_identity != owner.owner_identity:
+        return Err(EnvironmentCompositePublicationOwnerErrorV1.UnknownOrSubstituted)
+    for record in owner.records:
+        if record.token == token:
+            val value = record.publication
+            if record.processing_vulkan_strict_plan == "" or
+               record.processing_vulkan_strict_plan != environment_digest_key_v1(value.admission.plan.plan_digest) or
+               value.root_descriptor.semantic_identity != environment_processing_vulkan_strict_semantic_identity_v1() or
+               not environment_composite_publication_sidecars_valid_v1(value):
+                return Err(EnvironmentCompositePublicationOwnerErrorV1.UnknownOrSubstituted)
+            return Ok(_copy_publication_ecpo(value))
+    Err(EnvironmentCompositePublicationOwnerErrorV1.UnknownOrSubstituted)
+
+pub fn environment_processing_cpu_publication_project_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1) -> Result<EnvironmentCompositePublicationV1, EnvironmentCompositePublicationOwnerErrorV1>:
+    if token.owner_identity != owner.owner_identity: return Err(EnvironmentCompositePublicationOwnerErrorV1.UnknownOrSubstituted)
+    for record in owner.records:
+        if record.token == token:
+            val value = record.publication
+            if record.processing_cpu_plan == "" or record.processing_cpu_plan != environment_digest_key_v1(value.admission.plan.plan_digest) or
+               not environment_composite_publication_sidecars_valid_v1(value):
+                return Err(EnvironmentCompositePublicationOwnerErrorV1.UnknownOrSubstituted)
+            return Ok(_copy_publication_ecpo(value))
+    Err(EnvironmentCompositePublicationOwnerErrorV1.UnknownOrSubstituted)
+
+# Canonical build-verification report for a statically linked CPU service.
+# The descriptor identity covers target ABI, artifact location, and referenced
+# layout/features/dependencies. It excludes the catalog generation and plan,
+# so the same signed build may enter a later deployment.
+pub fn environment_processing_cpu_build_report_v1(descriptor: EnvironmentDigest256V1, target: text,
+        artifact: text, abi: text) -> text:
+    sha256_text(processing_cpu_descriptor_report_v1(descriptor, target, artifact, abi))
+
+pub fn environment_processing_vulkan_strict_build_report_v1(descriptor: EnvironmentDigest256V1, target: text,
+        artifact: text, abi: text) -> text:
+    sha256_text(processing_vulkan_strict_descriptor_report_v1(descriptor, target, artifact, abi))
+
+fn _environment_processing_verify_static_build_v1(publication: EnvironmentCompositePublicationV1,
+        provider_id: text, target: text, manifest: text, signature: [u8],
+        trust_roots: [SffiAdmissionTrustRootV1]) -> Result<SignatureVerifiedSffiAdmissionV1, text>:
+    val verified = verify_sffi_evidence_v2(manifest, signature, trust_roots)?
+    val root = publication.root_descriptor
+    val artifact = environment_variant_policy_digest256_v1(verified.artifact_digest())
+    val abi = environment_variant_policy_digest256_v1(verified.abi_registry_digest())
+    if target == "" or artifact.is_err() or artifact.unwrap() != root.artifact_digest or
+       abi.is_err() or abi.unwrap() != root.abi_digest:
+        return Err("processing-static-build-evidence-mismatch")
+    val report = processing_static_descriptor_report_v1(provider_id, publication.root_descriptor_digest,
+        target, verified.artifact_digest(), verified.abi_registry_digest())
+    val expected = SffiExpectedNativeImageV1(provider_identity: provider_id,
+        target_identity: target, artifact_sha256: verified.artifact_digest(), abi_registry_sha256: verified.abi_registry_digest(),
+        signed_evidence_sha256: sha256_text(manifest), verification_report_sha256: sha256_text(report))
+    val checked = validate_signature_verified_native_image_v1(verified, expected)
+    if checked.is_err():
+        return Err(checked.unwrap_err())
+    Ok(verified)
+
+# A deployer supplies its independently configured target and SFFI trust roots.
+# Catalog admission must already have authenticated the root and its sidecars.
+# @allow(primitive_api) Reports whether signed build evidence verifies for this publication.
+pub fn environment_processing_cpu_publication_verify_build_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1, target: text, manifest: text,
+        signature: [u8], trust_roots: [SffiAdmissionTrustRootV1]) -> Result<bool, text>:
+    val publication = match environment_processing_cpu_publication_project_v1(owner, token):
+        case Ok(value): value
+        case Err(_): return Err("processing-static-build-catalog-unadmitted")
+    val _verified = _environment_processing_verify_static_build_v1(publication, PROCESSING_CPU_STATIC_PROVIDER_ID_V1,
+        target, manifest, signature, trust_roots)?
+    for i in 0..owner.records.len():
+        var row = owner.records[i]
+        if row.token == token:
+            row.signed_cpu_plan = environment_digest_key_v1(publication.admission.plan.plan_digest)
+            owner.records[i] = row
+            return Ok(true)
+    Err("processing-static-build-catalog-unadmitted")
+
+# Deployment entry. Return an application-usable token only after both owners
+# accept the input. Failed signature admission releases the provisional record.
+# @allow(primitive_api) Passes the catalog and publication generation words into signed admission.
+pub fn environment_processing_cpu_signed_publication_admit_v1(
+    owner: EnvironmentCompositePublicationOwnerV1, inputs: EnvironmentVariantPolicyInputsV1,
+    ceiling: EnvironmentVariantCatalogPolicyAuthorityV1,
+    snapshot: EnvironmentSnapshotV1, arena_bytes: [u8], feature_words: [u64], gpu_devices: [EnvironmentGpuDeviceV1],
+    root: VariantDescriptorV1, descriptors: [VariantDescriptorV1], dependencies: [VariantDependencyV1],
+    resolution: EnvironmentDependencyResolutionV1, evidence: [PublicationArtifactEvidenceV1],
+    catalog_generation: u64, publication_generation: u64, bindings: [VariantFacetBindingV1],
+    target: text, manifest: text, signature: [u8], trust_roots: [SffiAdmissionTrustRootV1]
+) -> Result<EnvironmentCompositePublicationOwnerTokenV1, text>:
+    val token = match environment_processing_cpu_publication_admit_v1(owner, inputs, ceiling, snapshot,
+            arena_bytes, feature_words, gpu_devices, root, descriptors, dependencies, resolution, evidence,
+            catalog_generation, publication_generation, bindings):
+        case Ok(value): value
+        case Err(_): return Err("processing-static-build-catalog-unadmitted")
+    match environment_processing_cpu_publication_verify_build_v1(owner, token, target, manifest, signature, trust_roots):
+        case Ok(_): Ok(token)
+        case Err(error):
+            _ = environment_composite_publication_owner_release_v1(owner, token)
+            Err(error)
+
+pub fn environment_processing_cpu_signed_publication_project_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1) -> Result<EnvironmentCompositePublicationV1, EnvironmentCompositePublicationOwnerErrorV1>:
+    val publication = environment_processing_cpu_publication_project_v1(owner, token)?
+    for row in owner.records:
+        if row.token == token and row.signed_cpu_plan == environment_digest_key_v1(publication.admission.plan.plan_digest):
+            return Ok(publication)
+    Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+
+# @allow(primitive_api) Passes the catalog and publication generation words into signed CUDA admission.
+pub fn environment_processing_cuda_signed_tile_publication_admit_v1(
+        owner: EnvironmentCompositePublicationOwnerV1, inputs: EnvironmentVariantPolicyInputsV1,
+        ceiling: EnvironmentVariantCatalogPolicyAuthorityV1, selected: CompilerHostSelectedCudaSnapshotV1,
+        arena_bytes: [u8],
+        root: VariantDescriptorV1, descriptors: [VariantDescriptorV1], dependencies: [VariantDependencyV1],
+        resolution: EnvironmentDependencyResolutionV1, evidence: [PublicationArtifactEvidenceV1],
+        catalog_generation: u64, publication_generation: u64, bindings: [VariantFacetBindingV1],
+        target: text, manifest: text, signature: [u8], trust_roots: [SffiAdmissionTrustRootV1]
+) -> Result<EnvironmentCompositePublicationOwnerTokenV1, text>:
+    if bindings.len() != 1 or bindings[0].facet_id != ENV_FACET_PROCESSING_V1 or
+       bindings[0].slot_index != 0u32 or bindings[0].interface_major != 1u16 or
+       bindings[0].interface_minor != 0u16 or root.contract_major != 1u16 or root.contract_minor != 0u16:
+        return Err("processing-cuda-signed-tile-root-contract")
+    val snapshot = selected.snapshot
+    val gpu_devices = selected.gpu_devices
+    if gpu_devices.len() != 1 or snapshot.gpu_devices.offset != 0u32 or snapshot.gpu_devices.count != 1u32 or
+       gpu_devices[0].api_id != ENV_GPU_API_CUDA_V1 or selected.tested_buffer_bytes == 0u64 or
+       selected.tested_buffer_bytes != root.minimum_device_buffer_bytes or gpu_devices[0].max_buffer_bytes != selected.tested_buffer_bytes:
+        return Err("processing-cuda-signed-tile-device-unadmitted")
+    val decision = match environment_variant_policy_resolve_v1(inputs):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val projection = match environment_processing_cuda_signed_tile_catalog_project_v1(decision, ceiling, root):
+        case Ok(value): value
+        case Err(_): return Err("processing-cuda-signed-tile-policy-unadmitted")
+    val token = match environment_composite_publication_owner_admit_v1(owner, snapshot, arena_bytes, selected.feature_words,
+            gpu_devices, root, descriptors, dependencies, resolution, evidence, catalog_generation, publication_generation,
+            bindings, projection):
+        case Ok(value): value
+        case Err(_): return Err("processing-cuda-signed-tile-catalog-unadmitted")
+    val index = owner.records.len() - 1
+    var row = owner.records[index]
+    val verified = _environment_processing_verify_static_build_v1(row.publication,
+        PROCESSING_CUDA_SIGNED_TILE_STATIC_PROVIDER_ID_V1, target, manifest, signature, trust_roots)
+    if verified.is_err():
+        _ = environment_composite_publication_owner_release_v1(owner, token)
+        return Err(verified.unwrap_err())
+    row.signed_cuda_tile_plan = environment_digest_key_v1(row.publication.admission.plan.plan_digest)
+    row.cuda_tile_catalog_device = Some(gpu_devices[0])
+    owner.records[index] = row
+    Ok(token)
+
+pub fn environment_processing_cuda_signed_tile_publication_project_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1
+) -> Result<EnvironmentCompositePublicationV1, EnvironmentCompositePublicationOwnerErrorV1>:
+    if token.owner_identity != owner.owner_identity:
+        return Err(EnvironmentCompositePublicationOwnerErrorV1.UnknownOrSubstituted)
+    for row in owner.records:
+        if row.token == token:
+            val publication = row.publication
+            if row.signed_cuda_tile_plan != environment_digest_key_v1(publication.admission.plan.plan_digest) or
+               row.cuda_tile_catalog_device.is_none() or
+               publication.root_descriptor.semantic_identity != environment_processing_cuda_signed_tile_semantic_identity_v1() or
+               not environment_composite_publication_sidecars_valid_v1(publication):
+                return Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+            return Ok(_copy_publication_ecpo(publication))
+    Err(EnvironmentCompositePublicationOwnerErrorV1.UnknownOrSubstituted)
+
+pub fn environment_processing_cuda_signed_tile_device_validate_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1, publication: EnvironmentCompositePublicationV1,
+        observed: CompilerHostSelectedCudaSnapshotV1) -> Result<(), text>:
+    val plan = publication.admission.plan
+    if plan.environment_identity != observed.snapshot.snapshot_identity or
+       plan.environment_generation != observed.snapshot.snapshot_generation or observed.gpu_devices.len() != 1:
+        return Err("processing-cuda-signed-tile-device-certificate-changed")
+    if token.owner_identity != owner.owner_identity:
+        return Err("processing-cuda-signed-tile-device-unadmitted")
+    for row in owner.records:
+        if row.token == token and row.signed_cuda_tile_plan == environment_digest_key_v1(plan.plan_digest):
+            val device = row.cuda_tile_catalog_device
+            if device.is_none(): return Err("processing-cuda-signed-tile-device-unadmitted")
+            if device.unwrap() != observed.gpu_devices[0] or observed.tested_buffer_bytes != publication.root_descriptor.minimum_device_buffer_bytes:
+                return Err("processing-cuda-signed-tile-device-certificate-changed")
+            return Ok(())
+    Err("processing-cuda-signed-tile-device-unadmitted")
+
+pub fn environment_processing_cuda_signed_tile_dependency_validate_v1(publication: EnvironmentCompositePublicationV1,
+        deployment: ProcessingTileAotDeploymentV1) -> Result<(), text>:
+    val identity = deployment.identity
+    # The static catalog and callable-image ABI use different digest word orders.
+    val catalog_child_artifact = environment_variant_policy_digest256_v1(deployment.image.expected.artifact_sha256)
+    if publication.root_descriptor.artifact_digest == identity.artifact_digest or
+       (catalog_child_artifact.is_ok() and publication.root_descriptor.artifact_digest == catalog_child_artifact.unwrap()) or
+       publication.admission.root_provider_identity == identity.provider_identity:
+        return Err("processing-cuda-signed-tile-dependency-is-root")
+    _ = environment_validate_signed_native_publication_v1(deployment.receipt, identity, deployment.publication,
+        deployment.image.expected)?
+    val expected_evidence = environment_signed_native_binding_evidence_v1(identity.provider_identity,
+        identity.variant_identity, identity.artifact_digest, deployment.publication.dependency_closure_digest,
+        deployment.image.expected.signed_evidence_sha256)?
+    val contract = environment_processing_cuda_tile_image_contract_identity_v1()
+    var requirements = 0
+    for dependency in publication.root_referenced_dependencies:
+        if dependency.provider_identity == identity.provider_identity and dependency.artifact_digest == identity.artifact_digest:
+            if dependency.contract_identity != contract or dependency.minimum_contract_major != 1u16 or
+               dependency.minimum_contract_minor != 0u16:
+                return Err("processing-cuda-signed-tile-dependency-contract")
+            requirements = requirements + 1
+    var matches = 0
+    for artifact in publication.admission.admitted_artifacts:
+        if artifact.provider_identity == identity.provider_identity and artifact.variant_identity == identity.variant_identity:
+            if artifact.artifact_digest != identity.artifact_digest or
+               artifact.observed_artifact_digest != identity.artifact_digest or
+               artifact.provider_generation != identity.provider_generation or
+               artifact.trust_receipt.verification_evidence_digest != expected_evidence:
+                return Err("processing-cuda-signed-tile-dependency-mismatch")
+            matches = matches + 1
+    if requirements != 1 or matches != 1:
+        return Err("processing-cuda-signed-tile-dependency-mismatch")
+    Ok(())
+
+# @allow(primitive_api) the signature is the existing SFFI signed-envelope byte format.
+pub fn environment_processing_vulkan_strict_publication_verify_build_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1, target: text, manifest: text,
+        signature: [u8], trust_roots: [SffiAdmissionTrustRootV1]) -> Result<bool, text>:
+    val publication = match environment_processing_vulkan_strict_publication_project_v1(owner, token):
+        case Ok(value): value
+        case Err(_): return Err("processing-vulkan-build-catalog-unadmitted")
+    val verified = _environment_processing_verify_static_build_v1(publication, PROCESSING_VULKAN_STRICT_STATIC_PROVIDER_ID_V1,
+        target, manifest, signature, trust_roots)?
+    for i in 0..owner.records.len():
+        var row = owner.records[i]
+        if row.token == token:
+            row.signed_vulkan_strict_plan = environment_digest_key_v1(publication.admission.plan.plan_digest)
+            row.verified_vulkan_strict_build = Some(verified)
+            owner.records[i] = row
+            return Ok(true)
+    Err("processing-vulkan-build-catalog-unadmitted")
+
+# Reject a bad signature without keeping a partially admitted deployment.
+# @allow(primitive_api) catalog and publication generations use canonical environment ABI widths.
+@unsafe(reason: "joins the signed strict Vulkan build to the independently admitted device certificate", capabilities: [ffi])
+pub fn environment_processing_vulkan_strict_signed_publication_admit_v1(
+        owner: EnvironmentCompositePublicationOwnerV1, inputs: EnvironmentVariantPolicyInputsV1,
+        ceiling: EnvironmentVariantCatalogPolicyAuthorityV1, host: CompilerHostEnvironmentSnapshotV1,
+        retained: CompilerHostSelectedVulkanSnapshotV1, arena_bytes: [u8],
+        root: VariantDescriptorV1, descriptors: [VariantDescriptorV1], dependencies: [VariantDependencyV1],
+        resolution: EnvironmentDependencyResolutionV1, evidence: [PublicationArtifactEvidenceV1],
+        catalog_generation: u64, publication_generation: u64, bindings: [VariantFacetBindingV1],
+        target: text, manifest: text, signature: [u8], trust_roots: [SffiAdmissionTrustRootV1]
+) -> Result<EnvironmentCompositePublicationOwnerTokenV1, text>:
+    val token = match environment_processing_vulkan_strict_publication_admit_v1(owner, inputs, ceiling, host, retained,
+            arena_bytes, root, descriptors, dependencies, resolution, evidence, catalog_generation, publication_generation, bindings):
+        case Ok(value): value
+        case Err(_): return Err("processing-vulkan-build-catalog-unadmitted")
+    match environment_processing_vulkan_strict_publication_verify_build_v1(owner, token, target, manifest, signature, trust_roots):
+        case Ok(_): Ok(token)
+        case Err(reason):
+            _ = environment_composite_publication_owner_release_v1(owner, token)
+            Err(reason)
+
+pub fn environment_processing_vulkan_strict_signed_publication_project_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1) -> Result<EnvironmentCompositePublicationV1, EnvironmentCompositePublicationOwnerErrorV1>:
+    val publication = environment_processing_vulkan_strict_publication_project_v1(owner, token)?
+    for row in owner.records:
+        if row.token == token and row.verified_vulkan_strict_build.is_some() and
+           row.signed_vulkan_strict_plan == environment_digest_key_v1(publication.admission.plan.plan_digest):
+            return Ok(publication)
+    Err(EnvironmentCompositePublicationOwnerErrorV1.AdmissionRejected)
+
+# Issues the host executable service identity. Native provider origin and
+# physical execution qualification remain separate from this measurement.
+# @allow(primitive_api) the handle and result are canonical provider generation ABI values.
+pub fn environment_processing_issue_static_vulkan_strict_generation_v1(manager: ProviderGenerationManagerV1,
+        owner: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        handle: u64) -> Result<u64, text>:
+    if not processing_compiled_signed_live_service_v1(ProcessingBackendProfile.VulkanStrict):
+        return Err("processing-vulkan-verification-compiled-route-mismatch")
+    val publication = match environment_processing_vulkan_strict_signed_publication_project_v1(owner, token):
+        case Ok(value): value
+        case Err(_): return Err("processing-vulkan-build-evidence-unadmitted")
+    val root = publication.root_descriptor
+    val image = kernel_image_digest_v1()?
+    val digest = environment_variant_policy_digest256_v1(image.sha256)
+    if digest.is_err() or digest.unwrap() != root.artifact_digest:
+        return Err("processing-vulkan-static-image-mismatch")
+    val issued = provider_generation_issue_static_v1(manager, handle, publication.facet_bindings[0].provider_generation,
+        root.provider_identity.w0, root.variant_identity.w0, root.abi_digest.w0, image.sha256,
+        environment_digest_key_v1(publication.admission.plan.plan_digest))
+    if issued.status != SIMPLE_GENERATION_OK:
+        return Err(issued.reason)
+    Ok(issued.generation)
 
 pub fn environment_composite_publication_owner_project_v1(
     owner: EnvironmentCompositePublicationOwnerV1,
@@ -121,3 +529,132 @@ pub fn environment_composite_publication_owner_release_v1(
     if not found: return Err(EnvironmentCompositePublicationOwnerErrorV1.AlreadyReleased)
     owner.records = kept
     Ok(())
+
+fn _environment_processing_vulkan_static_session_validate_v1(manager: ProviderGenerationManagerV1,
+        publication: EnvironmentCompositePublicationV1, lease: BindingRuntimeSessionV1) -> Result<(), text>:
+    # Invoked only after the exact root/session check has established one row.
+    val root = publication.root_descriptor
+    val binding = lease.facet_bindings[0]
+    val handle = lease.provider_handles[0]
+    val pinned = provider_generation_active_artifact_sha256_v1(manager, handle, binding.provider_generation, root.provider_identity.w0)
+    val digest = environment_variant_policy_digest256_v1(pinned ?? "")
+    if digest.is_err() or digest.unwrap() != root.artifact_digest:
+        return Err("processing-vulkan-provider-artifact-mismatch")
+    val matched = provider_generation_static_image_matches_v1(manager, handle, binding.provider_generation, root.provider_identity.w0)?
+    if not matched or not provider_generation_static_service_matches_v1(manager, handle, binding.provider_generation,
+            SOSIX_ID_PROCESSING_EXECUTE, environment_digest_key_v1(publication.admission.plan.plan_digest)):
+        return Err("processing-vulkan-static-service-mismatch")
+    Ok(())
+
+fn _environment_processing_vulkan_standby_root_v1(owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1, runtime: BindingRuntimeV1,
+        manager: ProviderGenerationManagerV1, lease: BindingRuntimeSessionV1,
+        retained: CompilerHostSelectedVulkanSnapshotV1, registered_strict: bool) -> Result<VariantDescriptorV1, text>:
+    val admitted = if registered_strict:
+        environment_processing_vulkan_strict_signed_publication_project_v1(owner, token)
+    else:
+        environment_composite_publication_owner_project_v1(owner, token)
+    val publication = match admitted:
+        case Ok(value): value
+        case Err(_): return Err("processing-vulkan-publication-unadmitted")
+    val plan = publication.admission.plan
+    if plan.environment_identity != retained.snapshot.snapshot_identity or
+       plan.environment_generation != retained.snapshot.snapshot_generation:
+        return Err("processing-vulkan-snapshot-plan-mismatch")
+    val root = publication.root_descriptor
+    if root.required_device_api != ENV_GPU_API_VULKAN_V1 or root.required_device_features.count != 0u32 or
+       root.required_memory_domain_bits != 0u64:
+        return Err("processing-vulkan-device-requirements-unproved")
+    val staged = match runtime.staged:
+        case Some(value): value
+        case None: return Err("processing-vulkan-environment-not-staged")
+    if staged.session_id != lease.session_id:
+        return Err("processing-vulkan-environment-not-staged")
+    environment_processing_root_session_validate_v1(runtime, manager, publication, lease)?
+    if registered_strict:
+        _environment_processing_vulkan_static_session_validate_v1(manager, publication, lease)?
+    Ok(root)
+
+fn _processing_vulkan_expected_binding_v1(retained: CompilerHostSelectedVulkanSnapshotV1) -> ProcessingVulkanStandbyBindingV1:
+    val device = ProcessingVulkanPhysicalDevice(device_uuid: retained.device_uuid, driver_uuid: retained.driver_uuid)
+    ProcessingVulkanStandbyBindingV1(device_token: retained.selected_device_token, identity: device)
+
+@unsafe(reason: "rereads the selected Vulkan certificate under the retained reservation", capabilities: [ffi])
+fn _environment_processing_check_reserved_vulkan_v1(
+        owner: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1, lease: BindingRuntimeSessionV1,
+        host: CompilerHostEnvironmentSnapshotV1, retained: CompilerHostSelectedVulkanSnapshotV1,
+        registered_strict: bool) -> Result<(), text>:
+    val root = _environment_processing_vulkan_standby_root_v1(owner, token, runtime, manager, lease, retained, registered_strict)?
+    match compiler_host_environment_snapshot_validate_selected_vulkan_v1(host, retained.selected_device_token, retained, root):
+        case Ok(_):
+            if registered_strict and not vulkan_sffi_selected_device_tile_fp32_admitted_v1(retained.selected_device_token):
+                return Err("processing-vulkan-reserved-tile-fp32-unproved")
+            Ok(())
+        case Err(_): Err("processing-vulkan-reserved-snapshot-mismatch")
+
+# Detached qualification only. The staged environment session stays with
+# its current owner. The existing ring outcome returns physical cleanup
+# authority if revalidation fails after acquiring the reservation.
+# @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+@unsafe(reason: "holds the existing Vulkan standby reservation while checking the exact staged environment and live device row", capabilities: [ffi])
+pub fn environment_processing_reserve_selected_vulkan_standby_v1(
+        owner: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1, lease: BindingRuntimeSessionV1,
+        host: CompilerHostEnvironmentSnapshotV1, retained: CompilerHostSelectedVulkanSnapshotV1,
+        session: SosixCapabilityRef, profile: ProcessingBackendProfile, slot_index: u32) -> ProcessingVulkanStandbyAdmissionV1:
+    match _environment_processing_vulkan_standby_root_v1(owner, token, runtime, manager, lease, retained, false):
+        case Err(reason): return ProcessingVulkanStandbyAdmissionV1.Refused(reason)
+        case Ok(_): ()
+    val expected = _processing_vulkan_expected_binding_v1(retained)
+    val validate: fn() -> Result<(), text> = \:
+        unsafe(capabilities: [ffi]):
+            _environment_processing_check_reserved_vulkan_v1(owner, token, runtime, manager, lease, host, retained, false)
+    unsafe(capabilities: [ffi]):
+        processing_open_vulkan_standby_checked_v1(session, profile, slot_index, expected, validate, false)
+
+# The activation owner acquires and retains the physical/environment pair.
+# A verification reservation is ineligible for existing publication methods.
+@unsafe(reason: "stages verification of the exact compiled Vulkan route without committing its publication", capabilities: [ffi])
+pub fn environment_processing_stage_selected_vulkan_verification_v1(
+        activation: ProcessingActivationOwnerV1, owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1, lease: BindingRuntimeSessionV1,
+        host: CompilerHostEnvironmentSnapshotV1, retained: CompilerHostSelectedVulkanSnapshotV1,
+        profile: ProcessingBackendProfile, claim: ProcessingReadyDeployerClaimV1? = None) -> ProcessingVulkanActivationStageV1:
+    if profile != ProcessingBackendProfile.VulkanStrict or not processing_compiled_signed_live_service_v1(profile):
+        return ProcessingVulkanActivationStageV1.Refused("processing-vulkan-verification-compiled-route-mismatch")
+    match _environment_processing_vulkan_standby_root_v1(owner, token, activation.runtime, activation.manager, lease, retained, true):
+        case Err(reason): return ProcessingVulkanActivationStageV1.Refused(reason)
+        case Ok(_): ()
+    val expected = _processing_vulkan_expected_binding_v1(retained)
+    val validate: fn() -> Result<(), text> = \:
+        unsafe(capabilities: [ffi]):
+            _environment_processing_check_reserved_vulkan_v1(owner, token, activation.runtime, activation.manager, lease, host, retained, true)
+    unsafe(capabilities: [ffi]):
+        activation.stage_vulkan_verification(profile, lease, expected, validate, claim)
+
+
+# Internal deployment seam. Existing app routing has no caller for it.
+@unsafe(reason: "promotes only this owner's independently admitted strict Vulkan plan and live native reservation", capabilities: [ffi])
+pub fn environment_processing_promote_verified_vulkan_strict_v1(
+        activation: ProcessingActivationOwnerV1, owner: EnvironmentCompositePublicationOwnerV1,
+        token: EnvironmentCompositePublicationOwnerTokenV1, lease: BindingRuntimeSessionV1,
+        host: CompilerHostEnvironmentSnapshotV1, retained: CompilerHostSelectedVulkanSnapshotV1,
+        claim: ProcessingReadyDeployerClaimV1? = None) -> Result<(), text>:
+    if not processing_compiled_signed_live_service_v1(ProcessingBackendProfile.VulkanStrict):
+        return Err("processing-vulkan-promotion-compiled-route-mismatch")
+    val _root = _environment_processing_vulkan_standby_root_v1(
+        owner, token, activation.runtime, activation.manager, lease, retained, true)?
+    for row in owner.records:
+        if row.token == token:
+            val signed = match row.verified_vulkan_strict_build:
+                case Some(value): value
+                case None: return Err("processing-vulkan-build-evidence-unadmitted")
+            val expected = _processing_vulkan_expected_binding_v1(retained)
+            val check: fn() -> Result<(), text> = \:
+                unsafe(capabilities: [ffi]):
+                    _environment_processing_check_reserved_vulkan_v1(
+                        owner, token, activation.runtime, activation.manager, lease, host, retained, true)
+            return unsafe(capabilities: [ffi]):
+                activation.promote_verified_vulkan_standby_v1(lease, expected, signed, check, claim)
+    Err("processing-vulkan-publication-unadmitted")

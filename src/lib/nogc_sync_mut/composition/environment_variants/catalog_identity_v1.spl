@@ -7,9 +7,12 @@
 # ascending by their complete requirement tuple.  No caller-supplied digest is
 # accepted by this module.
 
+use std.common.binary_inspect.{hex_to_bytes}
 use std.common.crypto.sha256.{sha256_bytes}
+use std.common.text_bytes.{text_to_utf8_bytes}
 use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
     EnvironmentDigest256V1, EnvironmentArenaRangeV1, EnvironmentFeatureSetV1,
+    EnvironmentSnapshotV1, EnvironmentGpuDeviceV1,
     VariantDependencyV1, VariantDescriptorV1, variant_descriptor_validate_v1,
     ENV_VARIANT_MAX_ARENA_BYTES_V1, ENV_VARIANT_MAX_DEPENDENCIES_V1,
     ENV_VARIANT_MAX_FACET_BINDINGS_V1, ENV_VARIANT_MAX_FEATURE_WORDS_V1
@@ -154,6 +157,70 @@ fn _sha256_digest_v1(material: [u8]) -> EnvironmentDigest256V1:
     EnvironmentDigest256V1(
         w0: _read_u64_v1(raw, 0), w1: _read_u64_v1(raw, 8),
         w2: _read_u64_v1(raw, 16), w3: _read_u64_v1(raw, 24))
+
+fn _append_nonzero_vulkan_uuid_v1(material: [u8], uuid: text) -> bool:
+    if uuid.len() != 32:
+        return false
+    val raw = hex_to_bytes(uuid)
+    if raw.len() != 16:
+        return false
+    var nonzero = false
+    for byte in raw:
+        material.push(byte as u8)
+        if byte != 0:
+            nonzero = true
+    nonzero
+
+# SHA-256 over the domain tag and the device UUID followed by the driver UUID,
+# using their decoded 16-byte representations and canonical little-endian words.
+pub fn environment_vulkan_device_identity_v1(device_uuid: text, driver_uuid: text) -> Result<EnvironmentDigest256V1, text>:
+    val material = text_to_utf8_bytes("simple.environment.gpu-device.vulkan.v1|")
+    if not _append_nonzero_vulkan_uuid_v1(material, device_uuid) or
+       not _append_nonzero_vulkan_uuid_v1(material, driver_uuid):
+        return Err("environment-vulkan-uuid-invalid")
+    Ok(_sha256_digest_v1(material))
+
+# Identity of precisely one Vulkan row appended to a validated CPU host view.
+# Device identity already commits to both ordered Vulkan UUIDs.
+# @allow(primitive_api) canonical environment and provider generation widths.
+pub fn environment_selected_vulkan_snapshot_identity_v1(base: EnvironmentSnapshotV1,
+        generation: u64, device_token: i64, compute_queue_family_index: u32,
+        feature_words: [u64], device: EnvironmentGpuDeviceV1) -> EnvironmentDigest256V1:
+    val material = text_to_utf8_bytes("simple.environment.snapshot.selected-vulkan.v1|")
+    _push_digest_v1(material, base.snapshot_identity)
+    _push_u64_v1(material, base.snapshot_generation)
+    _push_u64_v1(material, generation)
+    _push_u64_v1(material, device_token as u64)
+    _push_u32_v1(material, compute_queue_family_index)
+    _push_u32_v1(material, base.descriptor_size)
+    _push_u16_v1(material, base.schema_version)
+    _push_u16_v1(material, base.execution_architecture)
+    _push_u32_v1(material, base.os_id)
+    _push_u32_v1(material, base.abi_id)
+    _push_u32_v1(material, base.object_format_id)
+    _push_u16_v1(material, base.endian_id)
+    _push_u16_v1(material, base.pointer_width_bits)
+    _push_digest_v1(material, base.execution_domain_identity)
+    _push_feature_set_v1(material, base.hardware_features)
+    _push_feature_set_v1(material, base.os_usable_features)
+    _push_feature_set_v1(material, base.policy_allowed_features)
+    _push_u16_v1(material, base.vector_state_mode)
+    _push_u32_v1(material, base.vector_length_bits)
+    _push_u64_v1(material, base.loader_permission_bits)
+    _push_u64_v1(material, base.allowed_effect_bits)
+    _push_u32_v1(material, base.numerical_contract_id)
+    _push_digest_v1(material, base.resource_layout_digest)
+    _push_u32_v1(material, feature_words.len() as u32)
+    for word in feature_words: _push_u64_v1(material, word)
+    _push_digest_v1(material, device.device_identity)
+    _push_u32_v1(material, device.api_id)
+    _push_u32_v1(material, device.api_version)
+    _push_range_v1(material, device.enabled_feature_words)
+    _push_u64_v1(material, device.memory_domain_bits)
+    _push_u64_v1(material, device.max_buffer_bytes)
+    _push_u32_v1(material, device.max_workgroup_invocations)
+    _push_u32_v1(material, device.queue_family_count)
+    _sha256_digest_v1(material)
 
 pub fn environment_variant_descriptor_identity_v1(
     descriptor: VariantDescriptorV1, artifact_location_bytes: [u8],

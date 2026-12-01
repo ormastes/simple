@@ -1,0 +1,184 @@
+"""Borrowed operations for one caller-serialized SOSIX processing owner."""
+
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingBinding, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_take_as_result
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.gc_async_mut.processing.activation_owner_v1.{ActivationProcessingPlanV1, ProcessingActivationOwnerV1}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, PreparedSosixPlan, ProcessingSosixResult, processing_prepared_binding_matches
+}
+use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
+
+enum _ReadyProcessingPlanBodyV1:
+    Direct(PreparedSosixPlan)
+    Activated(ActivationProcessingPlanV1)
+
+struct ProcessingReadyPlanV1:
+    submit_from_scope: fn(i64) -> Result<ProcessingTicket, text>
+
+# Even if Simple member access exposes a callback, the callback has the same
+# scope and operation authority as its method. No field holds an owner object.
+fn _bound_submit_unavailable(operation: ProcessingCpuOperation, binding: ProcessingBinding) -> Result<ProcessingTicket, text>:
+    Err("processing-ready-bound-submit-unavailable")
+
+class ProcessingReadyOperationsV1:
+    prepare_operation: fn(ProcessingCpuOperation) -> Result<ProcessingReadyPlanV1, text>
+    submit_plan: fn(ProcessingReadyPlanV1) -> Result<ProcessingTicket, text>
+    observe_ticket: fn(ProcessingTicket) -> Result<ProcessingObservation, text>
+    consume_ticket: fn(ProcessingTicket) -> ProcessingTakeDisposition<ProcessingSosixResult>
+
+    submit_bound_operation: fn(ProcessingCpuOperation, ProcessingBinding) -> Result<ProcessingTicket, text> = _bound_submit_unavailable
+
+    fn submit_on_binding(operation: ProcessingCpuOperation, expected: ProcessingBinding) -> Result<ProcessingTicket, text>:
+        val invoke = self.submit_bound_operation
+        invoke(operation, expected)
+
+    fn prepare(operation: ProcessingCpuOperation) -> Result<ProcessingReadyPlanV1, text>:
+        val invoke = self.prepare_operation
+        invoke(operation)
+
+    fn submit(plan: ProcessingReadyPlanV1) -> Result<ProcessingTicket, text>:
+        val invoke = self.submit_plan
+        invoke(plan)
+
+    fn observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        val invoke = self.observe_ticket
+        invoke(ticket)
+
+    fn take_result_with_disposition(ticket: ProcessingTicket) -> ProcessingTakeDisposition<ProcessingSosixResult>:
+        val invoke = self.consume_ticket
+        invoke(ticket)
+
+    fn take_result(ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+        processing_take_as_result(self.take_result_with_disposition(ticket))
+
+# The enclosing owner keeps this control. An application receives only
+# operations. Revoking access neither consumes nor retires accepted work.
+struct ProcessingReadyControlV1:
+    operations: ProcessingReadyOperationsV1
+    revoke_access: fn() -> bool
+
+    fn revoke() -> bool:
+        val invoke = self.revoke_access
+        invoke()
+
+pub const PROCESSING_READY_ACCESS_REVOKED_V1: text = "processing-ready-access-revoked"
+
+class _ReadyProcessingScopeV1:
+    identity: i64
+    var revoked: bool
+
+    me revoke() -> bool:
+        self.revoked = true
+        true
+
+fn _prepare_ready(scope: _ReadyProcessingScopeV1, operation: ProcessingCpuOperation,
+        prepare: fn(ProcessingCpuOperation) -> Result<_ReadyProcessingPlanBodyV1, text>,
+        submit: fn(_ReadyProcessingPlanBodyV1) -> Result<ProcessingTicket, text>) -> Result<ProcessingReadyPlanV1, text>:
+    if scope.revoked:
+        return Err(PROCESSING_READY_ACCESS_REVOKED_V1)
+    match prepare(operation):
+        case Ok(plan):
+            Ok(ProcessingReadyPlanV1(submit_from_scope: \requester: _submit_issued(scope, plan, submit, requester)))
+        case Err(error): Err(error)
+
+# Bind the issuing scope and provider plan inside the callback. Copying the
+# public plan value cannot relabel it with another scope's numeric identity.
+fn _submit_issued(scope: _ReadyProcessingScopeV1, prepared: _ReadyProcessingPlanBodyV1,
+        submit: fn(_ReadyProcessingPlanBodyV1) -> Result<ProcessingTicket, text>,
+        requester: i64) -> Result<ProcessingTicket, text>:
+    if requester != scope.identity:
+        return Err("processing-ready-plan-scope-mismatch")
+    if scope.revoked:
+        return Err(PROCESSING_READY_ACCESS_REVOKED_V1)
+    submit(prepared)
+
+fn _submit_ready(scope: _ReadyProcessingScopeV1, plan: ProcessingReadyPlanV1) -> Result<ProcessingTicket, text>:
+    if scope.revoked:
+        return Err(PROCESSING_READY_ACCESS_REVOKED_V1)
+    val invoke = plan.submit_from_scope
+    invoke(scope.identity)
+
+fn _observe_ready(scope: _ReadyProcessingScopeV1, ticket: ProcessingTicket,
+        observe: fn(ProcessingTicket) -> Result<ProcessingObservation, text>) -> Result<ProcessingObservation, text>:
+    if scope.revoked:
+        return Err(PROCESSING_READY_ACCESS_REVOKED_V1)
+    observe(ticket)
+
+fn _consume_ready(scope: _ReadyProcessingScopeV1, ticket: ProcessingTicket,
+        consume: fn(ProcessingTicket) -> ProcessingTakeDisposition<ProcessingSosixResult>) -> ProcessingTakeDisposition<ProcessingSosixResult>:
+    if scope.revoked:
+        return ProcessingTakeDisposition.Retained(PROCESSING_READY_ACCESS_REVOKED_V1)
+    consume(ticket)
+
+fn _submit_bound_ready(scope: _ReadyProcessingScopeV1, operation: ProcessingCpuOperation, expected: ProcessingBinding,
+        matches_binding: fn(ProcessingBinding) -> bool,
+        prepare: fn(ProcessingCpuOperation) -> Result<_ReadyProcessingPlanBodyV1, text>,
+        submit: fn(_ReadyProcessingPlanBodyV1) -> Result<ProcessingTicket, text>) -> Result<ProcessingTicket, text>:
+    if scope.revoked: return Err(PROCESSING_READY_ACCESS_REVOKED_V1)
+    # Preparing can allocate native resources. Admit the expected owner
+    # before invoking any backend preflight.
+    if not matches_binding(expected): return Err("processing-ready-binding-changed")
+    val plan = prepare(operation)?
+    val matched = match plan:
+        case _ReadyProcessingPlanBodyV1.Direct(prepared): processing_prepared_binding_matches(prepared, expected)
+        case _ReadyProcessingPlanBodyV1.Activated(prepared): processing_prepared_binding_matches(prepared.operation, expected)
+    if not matched: return Err("processing-ready-binding-changed")
+    _submit_issued(scope, plan, submit, scope.identity)
+
+fn _bind_ready(
+    matches_binding: fn(ProcessingBinding) -> bool,
+    prepare: fn(ProcessingCpuOperation) -> Result<_ReadyProcessingPlanBodyV1, text>,
+    submit: fn(_ReadyProcessingPlanBodyV1) -> Result<ProcessingTicket, text>,
+    observe: fn(ProcessingTicket) -> Result<ProcessingObservation, text>,
+    consume: fn(ProcessingTicket) -> ProcessingTakeDisposition<ProcessingSosixResult>
+) -> Result<ProcessingReadyControlV1, text>:
+    val identity = processing_allocate_owner_generation()
+    if identity <= 0:
+        return Err("processing-ready-scope-exhausted")
+    val scope = _ReadyProcessingScopeV1(identity: identity, revoked: false)
+    val operations = ProcessingReadyOperationsV1(
+        prepare_operation: \operation: _prepare_ready(scope, operation, prepare, submit),
+        submit_plan: \plan: _submit_ready(scope, plan),
+        observe_ticket: \ticket: _observe_ready(scope, ticket, observe),
+        consume_ticket: \ticket: _consume_ready(scope, ticket, consume),
+        submit_bound_operation: \operation, expected:
+            _submit_bound_ready(scope, operation, expected, matches_binding, prepare, submit))
+    Ok(ProcessingReadyControlV1(operations: operations, revoke_access: \: scope.revoke()))
+
+fn _prepare_direct(owner: ConfiguredSosixProcessingExecutor, operation: ProcessingCpuOperation) -> Result<_ReadyProcessingPlanBodyV1, text>:
+    match owner.prepare(operation):
+        case Ok(plan): Ok(_ReadyProcessingPlanBodyV1.Direct(plan))
+        case Err(error): Err(error)
+
+fn _submit_direct(owner: ConfiguredSosixProcessingExecutor, body: _ReadyProcessingPlanBodyV1) -> Result<ProcessingTicket, text>:
+    match body:
+        case _ReadyProcessingPlanBodyV1.Direct(plan): owner.submit(plan)
+        case _: Err("processing-ready-plan-backing-mismatch")
+
+fn _prepare_activated(owner: ProcessingActivationOwnerV1, operation: ProcessingCpuOperation) -> Result<_ReadyProcessingPlanBodyV1, text>:
+    match owner.prepare(operation):
+        case Ok(plan): Ok(_ReadyProcessingPlanBodyV1.Activated(plan))
+        case Err(error): Err(error)
+
+fn _submit_activated(owner: ProcessingActivationOwnerV1, body: _ReadyProcessingPlanBodyV1) -> Result<ProcessingTicket, text>:
+    match body:
+        case _ReadyProcessingPlanBodyV1.Activated(plan): owner.submit(plan)
+        case _: Err("processing-ready-plan-backing-mismatch")
+
+# The supervisor retains the owner and its retirement obligation. It serializes
+# both the ready callbacks and administrative owner turns.
+fn processing_ready_direct_v1(owner: ConfiguredSosixProcessingExecutor) -> Result<ProcessingReadyControlV1, text>:
+    _bind_ready(\expected: owner.matches_preparation_binding(expected),
+        \operation: _prepare_direct(owner, operation), \body: _submit_direct(owner, body),
+        \ticket: owner.observe(ticket), \ticket: owner.take_result_with_disposition(ticket))
+
+fn processing_ready_activated_v1(owner: ProcessingActivationOwnerV1) -> Result<ProcessingReadyControlV1, text>:
+    _bind_ready(\expected: owner.matches_preparation_binding(expected),
+        \operation: _prepare_activated(owner, operation), \body: _submit_activated(owner, body),
+        \ticket: owner.observe(ticket), \ticket: owner.take_result_with_disposition(ticket))
+
+export ProcessingReadyPlanV1, ProcessingReadyOperationsV1, ProcessingReadyControlV1
+export processing_ready_direct_v1, processing_ready_activated_v1
+export PROCESSING_READY_ACCESS_REVOKED_V1

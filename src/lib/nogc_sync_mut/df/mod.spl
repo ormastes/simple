@@ -1,5 +1,7 @@
 use std.ndarray.*
 use std.nogc_sync_mut.df.numeric_index.{NumericJoinIndex, numeric_f64_key}
+use std.nogc_sync_mut.df.df_transform.{merge, groupby_sum, groupby_mean, melt_numeric, pivot_sum}
+use std.nogc_sync_mut.df.df_io.{dataframe_to_csv_text}
 
 extern fn rt_intern_symbol(value: text) -> i64
 
@@ -272,14 +274,25 @@ struct Series:
         Series(name: self.name, values: array_i64(seen), dtype: DType.I64, missing: out_missing)
 
     fn nunique(self) -> Index:
-        var unique_count = 0
+        val rows = self.values.len().value
+        val index = NumericJoinIndex.with_first_rows(rows)
+        var unique_count: i64 = 0
         if self.dtype == DType.I64:
-            unique_count = self.unique_i64().len().value
-        else:
-            unique_count = self.unique_f64().len().value
-        for missing in self.missing:
-            if missing.value:
-                return Index.new(unique_count - 1)
+            for row in 0..rows:
+                if self.missing[row].value: continue
+                val key = self.values.flat_i64(Index.new(row)).value
+                if index.first(key) >= 0: continue
+                index.insert(key, row)
+                unique_count = unique_count + 1
+            return Index.new(unique_count)
+        for row in 0..rows:
+            if self.missing[row].value: continue
+            val key = numeric_f64_key(self.values.flat_f64(Index.new(row)).value)
+            if val present_key = key:
+                if index.first(present_key) >= 0: continue
+                index.insert(present_key, row)
+            # A present NaN has no comparable key and is counted for every row.
+            unique_count = unique_count + 1
         Index.new(unique_count)
 
 struct CategoricalEncoding:
@@ -617,10 +630,10 @@ struct DataFrame:
         merge(self, other, on, how)
 
     fn groupby_sum(self, by: Symbol, value: Symbol) -> Result<DataFrame, DfError>:
-        groupby_numeric(self, by, value, false)
+        groupby_sum(self, by, value)
 
     fn groupby_mean(self, by: Symbol, value: Symbol) -> Result<DataFrame, DfError>:
-        groupby_numeric(self, by, value, true)
+        groupby_mean(self, by, value)
 
     fn melt_numeric(self, id: Symbol, value_vars: [Symbol], variable_name: Symbol, value_name: Symbol) -> Result<DataFrame, DfError>:
         melt_numeric(self, id, value_vars, variable_name, value_name)

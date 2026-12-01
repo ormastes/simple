@@ -1,0 +1,112 @@
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_selection.{
+    ProcessingU32RecordSelection,
+    processing_submit_u32_sort_query_ready,
+    processing_submit_u32_top_k_query_ready,
+    processing_submit_text_sort_query_ready,
+    processing_submit_text_top_k_query_ready
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+
+struct Reading:
+    id: i64
+    numeric: u32?
+    name: text?
+
+var order: i64 = 0
+
+fn scope_operand(ops: ProcessingReadyOperationsV1) -> ProcessingReadyOperationsV1:
+    order = order * 10 + 1
+    ops
+
+fn source_operand(rows: [Reading]) -> [Reading]:
+    order = order * 10 + 2
+    rows
+
+fn limit_operand() -> i64:
+    order = order * 10 + 3
+    2
+
+fn direction_operand() -> bool:
+    order = order * 10 + 4
+    true
+
+fn missing_operand() -> bool:
+    order = order * 10 + 5
+    true
+
+fn numeric_keys(rows: [Reading]) -> [u32?]:
+    rows[.numeric]
+
+fn text_keys(rows: [Reading]) -> [text?]:
+    rows[.name]
+
+fn apply_u32_sort(ops: ProcessingReadyOperationsV1, rows: [Reading]) -> Result<ProcessingU32RecordSelection<Reading>, text>:
+    processing_submit_u32_sort_query_ready(scope_operand(ops), source_operand(rows), numeric_keys,
+        direction_operand(), missing_operand())
+
+fn apply_u32_top_k(ops: ProcessingReadyOperationsV1, rows: [Reading]) -> Result<ProcessingU32RecordSelection<Reading>, text>:
+    processing_submit_u32_top_k_query_ready(scope_operand(ops), source_operand(rows), numeric_keys,
+        limit_operand(), direction_operand(), missing_operand())
+
+fn apply_text_sort(ops: ProcessingReadyOperationsV1, rows: [Reading]) -> Result<ProcessingU32RecordSelection<Reading>, text>:
+    processing_submit_text_sort_query_ready(scope_operand(ops), source_operand(rows), text_keys,
+        direction_operand(), missing_operand())
+
+fn apply_text_top_k(ops: ProcessingReadyOperationsV1, rows: [Reading]) -> Result<ProcessingU32RecordSelection<Reading>, text>:
+    processing_submit_text_top_k_query_ready(scope_operand(ops), source_operand(rows), text_keys,
+        limit_operand(), direction_operand(), missing_operand())
+
+fn main() -> i64:
+    val owner = ConfiguredSosixProcessingExecutor.open(SosixCapabilityRef(slot: 57u32, generation: 1u32),
+        ProcessingBackendProfile.CpuReference, 5u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    val rows = [Reading(id: 0, numeric: None, name: Some("z")),
+        Reading(id: 1, numeric: Some(0xffffffffu32), name: Some("")),
+        Reading(id: 2, numeric: Some(0u32), name: Some("z")),
+        Reading(id: 3, numeric: Some(0xffffffffu32), name: None)]
+    order = 0
+    var u32_sort = apply_u32_sort(ready, rows).unwrap()
+    assert(order == 1245 and u32_sort.ticket().operation.generation == 1u32)
+    val u32_sort_result = u32_sort.take_records().unwrap()
+    assert(u32_sort_result.rows.len() == 4 and u32_sort_result.origin == ProcessingBackendOrigin.Host)
+    assert(u32_sort_result.rows[0].id == 1)
+    assert(u32_sort_result.rows[1].id == 3)
+    assert(u32_sort_result.rows[2].id == 2)
+    assert(u32_sort_result.rows[3].id == 0)
+    assert(u32_sort.take_records().is_err())
+    order = 0
+    var u32_top_k = apply_u32_top_k(ready, rows).unwrap()
+    assert(order == 12345 and u32_top_k.ticket().operation.generation == 2u32)
+    val u32_top_k_result = u32_top_k.take_records().unwrap()
+    assert(u32_top_k_result.rows.len() == 2 and u32_top_k_result.origin == ProcessingBackendOrigin.Host)
+    assert(u32_top_k_result.rows[0].id == 1)
+    assert(u32_top_k_result.rows[1].id == 3)
+    assert(u32_top_k.take_records().is_err())
+    order = 0
+    var text_sort = apply_text_sort(ready, rows).unwrap()
+    assert(order == 1245 and text_sort.ticket().operation.generation == 3u32)
+    val text_sort_result = text_sort.take_records().unwrap()
+    assert(text_sort_result.rows.len() == 4 and text_sort_result.origin == ProcessingBackendOrigin.Host)
+    assert(text_sort_result.rows[0].id == 0)
+    assert(text_sort_result.rows[1].id == 2)
+    assert(text_sort_result.rows[2].id == 1)
+    assert(text_sort_result.rows[3].id == 3)
+    assert(text_sort.take_records().is_err())
+    order = 0
+    var text_top_k = apply_text_top_k(ready, rows).unwrap()
+    assert(order == 12345 and text_top_k.ticket().operation.generation == 4u32)
+    val text_top_k_result = text_top_k.take_records().unwrap()
+    assert(text_top_k_result.rows.len() == 2 and text_top_k_result.origin == ProcessingBackendOrigin.Host)
+    assert(text_top_k_result.rows[0].id == 0)
+    assert(text_top_k_result.rows[1].id == 2)
+    assert(text_top_k.take_records().is_err())
+    assert(control.revoke() and owner.shutdown())
+    print("PASS authored stable U32 and Text Sort and TopK")
+    0

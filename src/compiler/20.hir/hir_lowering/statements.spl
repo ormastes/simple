@@ -17,6 +17,7 @@ use compiler.hir.hir_lowering._Expressions.expression_support.{hir_expr_kind_dis
 use compiler.hir.exhaustiveness.char_condition.{cc_message, cc_env_name, cc_mode_resolve, cc_is_char_type}
 use compiler.hir.exhaustiveness.char_int_context.{ci_message, ci_env_name, ci_mode_resolve, ci_is_int_conversion_method}
 use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.tile_cooperative_binding.{CooperativeTilePipelineBinding, bind_cooperative_tile_pipeline, tile_resolves_pipeline}
 
 extern fn rt_enum_payload(value: StmtKind) -> Expr?
 extern fn rt_enum_discriminant(value: StmtKind) -> i64
@@ -189,13 +190,14 @@ impl HirLowering:
         val unknown = HirType(kind: HirTypeKind.Error, span: span)
         match tail_kind:
             case HirExprKind.Call(callee, args, _):
-                if args.len() == 1:
+                val hir_args_t: [HirCallArg] = args
+                if hir_args_t.len() == 1:
                     val ctor_symbol = _hir_expr_symbol_or_invalid(callee.kind)
                     if ctor_symbol.is_valid():
                         if val ctor = self.symbols.get_symbol_raw(ctor_symbol.id):
                             val tag = ctor.builtin_method_tag
                             if tag == BUILTIN_METHOD_RESULT_OK or tag == BUILTIN_METHOD_RESULT_ERR:
-                                val arg: HirCallArg = args[0]
+                                val arg: HirCallArg = hir_args_t[0]
                                 var arg_declared: HirType = unknown
                                 if arg.value.has_type_:
                                     arg_declared = arg.value.type_
@@ -713,13 +715,15 @@ impl HirLowering:
                                 val declared_fields = self.struct_field_types_by_name[callee_name]
                                 for declared_name in declared_fields.keys():
                                     known_fields[declared_name] = declared_fields[declared_name]
+                                val call_args_t: [CallArg] = call_args
                                 var arg_i = 0
-                                while arg_i < call_args.len() and arg_i < field_order.len():
+                                while arg_i < call_args_t.len() and arg_i < field_order.len():
                                     val field_name_at_i = field_order[arg_i]
-                                    match call_args[arg_i].value.kind:
+                                    val call_arg_i: CallArg = call_args_t[arg_i]
+                                    match call_arg_i.value.kind:
                                         case ExprKind.ArrayLit(_):
-                                            val elem_i64 = HirType(kind: HirTypeKind.Int(64, true), span: call_args[arg_i].span)
-                                            known_fields[field_name_at_i] = HirType(kind: HirTypeKind.Array(elem_i64, None), span: call_args[arg_i].span)
+                                            val elem_i64 = HirType(kind: HirTypeKind.Int(64, true), span: call_arg_i.span)
+                                            known_fields[field_name_at_i] = HirType(kind: HirTypeKind.Array(elem_i64, None), span: call_arg_i.span)
                                         case _: ()
                                     arg_i = arg_i + 1
                                 self.struct_field_types_by_name[callee_name] = known_fields
@@ -775,6 +779,25 @@ impl HirLowering:
                 val range_args: [CallArg] = args
                 match callee.kind:
                     case ExprKind.Ident(callee_name):
+                        # Retain the authored range until cooperative binding.
+                        # The physical function's ordinary ABI takes two scalar
+                        # bounds, so normal call arity does not apply here.
+                        if range_args.len() == 3:
+                            match range_args[0].value.kind:
+                                case ExprKind.Range(_, _, _, _):
+                                    val declared = self.symbols.lookup_or_invalid(callee_name)
+                                    if tile_resolves_pipeline(self.symbols, declared):
+                                        var lowered_args: [HirCallArg] = []
+                                        for raw_arg in range_args:
+                                            val arg: CallArg = raw_arg
+                                            val value = self.lower_hir_expr(arg.value)
+                                            lowered_args.push(HirCallArg(has_name: arg.has_name,
+                                                name: arg.name, value: value, span: value.span))
+                                        val lowered = self.lower_hir_expr(callee)
+                                        return HirExpr(kind: HirExprKind.Call(lowered, lowered_args, []),
+                                            has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: iter.span),
+                                            span: iter.span)
+                                case _: pass
                         if callee_name == "range" and range_args.len() == 2 and not range_args[0].has_name and not range_args[1].has_name:
                             val range_resolves = self.symbols.lookup_or_invalid("range").is_valid() or
                                 self.try_register_bootstrap_global_symbol("range", iter.span)
@@ -1535,12 +1558,16 @@ impl HirLowering:
                     )
                     HirExprKind.For(for_elem_sym, hir_iter, for_hir_body, None)
                 else:
-                    val iterable_type = self.binding_source_type(hir_iter)
                     var element_type: HirType? = None
-                    match iterable_type.kind:
-                        case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
-                            element_type = element
-                        case _: ()
+                    match bind_cooperative_tile_pipeline(hir_iter, self.symbols):
+                        case CooperativeTilePipelineBinding.Bound(domain):
+                            element_type = domain.offset_type
+                        case _:
+                            val iterable_type = self.binding_source_type(hir_iter)
+                            match iterable_type.kind:
+                                case HirTypeKind.Array(element, _) | HirTypeKind.Slice(element):
+                                    element_type = element
+                                case _: ()
                     val symbol = self.symbols.define(var_, SymbolKind.Variable, element_type, s.span, Visibility.Private, false, nil)
                     val hir_body = self.lower_hir_block(body)
                     HirExprKind.For(symbol, hir_iter, hir_body, None)

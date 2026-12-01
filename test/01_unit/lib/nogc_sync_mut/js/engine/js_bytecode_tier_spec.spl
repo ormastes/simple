@@ -1,0 +1,132 @@
+# JS register bytecode tier: every script here runs once on the tree-walker
+# and once with the bytecode tier on, and both must give the same result.
+# Expected values are Chromium's.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` with the bytecode tier on or off; returns
+# "<functions compiled>|<global r>".
+fn run_tier(source: text, bytecode: bool) -> text:
+    run_tier_budget(source, bytecode, 0)
+
+# The same with a step budget (`budget` > 0), for scripts that never end.
+fn run_tier_budget(source: text, bytecode: bool, budget: i64) -> text:
+    val logger = JsLogger.new("js-bytecode-tier-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    var cache = interpreter.bytecode
+    cache.enabled = bytecode
+    interpreter.bytecode = cache
+    if budget > 0:
+        interpreter.execution_step_budget = budget
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_):
+                    var compiled = 0
+                    for state in interpreter.bytecode.states:
+                        if state >= 2:
+                            compiled = compiled + 1
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): "{compiled}|{js_to_string(v)}"
+                        None: "{compiled}|<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Both tiers on one script: "<compiled>|<r>" when they agree, else both texts.
+fn both(source: text) -> text:
+    val walked = run_tier(source, false)
+    val compiled = run_tier(source, true)
+    val walked_r = walked.slice(walked.index_of("|") ?? 0, walked.byte_len())
+    val compiled_r = compiled.slice(compiled.index_of("|") ?? 0, compiled.byte_len())
+    if walked_r == compiled_r:
+        return compiled
+    "DIFF walker={walked} bytecode={compiled}"
+
+describe "JS bytecode tier":
+    it "compiles nothing when the tier is off":
+        expect(run_tier("function f(a) { return a + 1; } var r = '' + f(1);", false)).to_equal("0|2")
+
+    it "runs arithmetic, comparison and recursion":
+        expect(both("function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } var r = '' + fib(15);")).to_equal("1|610")
+        expect(both("function f(a, b) { return a * b - a / b + a % b; } var r = '' + f(7, 2);")).to_equal("1|11.5")
+        expect(both("function f(a, b) { return '' + (a < b) + (a <= b) + (a > b) + (a >= b) + (a === b) + (a !== b) + (a == b); } var r = f(1, 2);")).to_equal("1|truetruefalsefalsefalsetruefalse")
+
+    it "runs locals, while loops and if/else":
+        expect(both("function sum(n) { var t = 0; var i = 0; while (i < n) { t = t + i; i = i + 1; } return t; } var r = '' + sum(100);")).to_equal("1|4950")
+        expect(both("function f(n) { var k = 0; if (n > 5) { k = 1; } else { k = 2; } if (n > 100) { k = 3; } return k; } var r = '' + f(9) + f(1);")).to_equal("1|12")
+        expect(both("function f() { var a = b; var b = 2; return typeof a + ':' + b; } var r = f();")).to_equal("1|undefined:2")
+
+    it "runs step and compound assignment on locals":
+        expect(both("function f(n) { var i = 0; var s = ''; while (i < n) { s += i++; } var j = 5; return s + ':' + (--j) + ':' + (j--) + ':' + j + ':' + (++j); } var r = f(4);")).to_equal("1|0123:4:4:3:4")
+        expect(both("function f(x) { x++; return typeof x + x; } var r = f('5');")).to_equal("1|number6")
+
+    it "keeps JavaScript coercion for mixed operands":
+        expect(both("function f(a, b) { return a + b; } var r = f('1', 2) + '|' + f(1, '2') + '|' + f(1, 2) + '|' + f(null, 1) + '|' + f(undefined, 1) + '|' + f(true, 1);")).to_equal("1|12|12|3|1|NaN|2")
+        expect(both("function f(a, b) { return '' + (a < b) + (a - b) + (a * b); } var r = f('10', '9') + '|' + f('3', 2) + '|' + f('x', 1);")).to_equal("1|true190|false16|falseNaNNaN")
+
+    it "short-circuits && and || and returns the operand":
+        expect(both("var hits = 0; function bump() { hits = hits + 1; return 1; } function f(a) { var x = a && bump(); var y = a || bump(); return '' + x + y; } var r = f(0) + f(5) + ':' + hits;")).to_equal("2|0115:2")
+
+    it "reads and writes globals and calls other functions":
+        expect(both("var g = 10; function add(a) { return a + g; } function f(n) { g = g + 1; return add(n) + add(1); } var r = '' + f(2) + ':' + g;")).to_equal("2|25:11")
+        expect(both("function f(cb, v) { return cb(v) + 1; } var r = '' + f(function(x) { return x * 2; }, 4);")).to_equal("2|9")
+
+    it "calls builtins and methods with local arguments":
+        expect(both("function f(s, n) { return String(n) + s.length + s.toUpperCase() + s.charAt(1); } var r = f('7x', 2);")).to_equal("1|227Xx")
+        expect(both("function f(a, v) { a.push(v); a.push(v + 1); return a.length + ':' + a[0] + a[a.length - 1] + ':' + a.join('-'); } var r = f([9], 4);")).to_equal("1|3:95:9-4-5")
+
+    it "reads and writes object members":
+        expect(both(r"function f(o, v) { o.x = v; o.n = o.n + 1; return o.x + ':' + o.n + ':' + typeof o.missing; } var r = f({ n: 1 }, 'a');")).to_equal("1|a:2:undefined")
+
+    it "propagates a throw out of compiled code":
+        expect(both("function thrower() { throw 'boom'; } function f(n) { var x = thrower(); return 'not reached'; } var r; try { f(1); r = 'no'; } catch (e) { r = 'caught ' + e; }")).to_equal("1|caught boom")
+        expect(both(r"function f(o) { return o.a.b; } var r; try { f({}); r = 'no'; } catch (e) { r = 'caught'; }")).to_equal("1|caught")
+
+    it "leaves functions it cannot compile on the tree-walker":
+        expect(both("function f() { return arguments.length; } function g() { return this === undefined; } function h(n) { for (var i = 0; i < n; i++) { } return i; } function k() { return function() { return 1; }; } var r = '' + f(1, 2) + g() + h(3) + k()();")).to_equal("0|2true31")
+        expect(both("function f(a) { try { return a.b; } catch (e) { return 'c'; } } var r = f(null);")).to_equal("0|c")
+
+    it "stops runaway compiled code with the watchdog":
+        val spin = "function spin() { var k = 0; while (true) { k = k + 1; } return k; } var r = 'before'; r = spin();"
+        expect(run_tier_budget(spin, false, 20000)).to_equal("ERR: RangeError: Script execution step limit reached")
+        expect(run_tier_budget(spin, true, 20000)).to_equal("ERR: RangeError: Script execution step limit reached")
+
+    it "throws RangeError for unbounded recursion in compiled code":
+        expect(both("function f(n) { return f(n + 1); } var r; try { f(0); r = 'no'; } catch (e) { r = String(e); }")).to_equal("1|RangeError: Maximum call stack size exceeded")
+
+    it "is off by default while the tiers still differ on undeclared assignment":
+        # Known divergence (todo 598): the walker keeps `zz` in the function's
+        # frame, the tier makes a global as Chromium does. The walker cannot
+        # simply define the global, because it does not hoist `var`: an
+        # assignment before a never-executed `var x` would then leak. Until
+        # the walker hoists, the tier ships disabled; these rows flip when
+        # 598 is fixed.
+        val logger = JsLogger.new("js-bytecode-tier-spec", LogLevel.Error)
+        expect(JsInterpreter.new(logger).bytecode.enabled).to_equal(false)
+        expect(run_tier("function f() { zz = 5; } f(); var r = typeof zz;", false)).to_equal("0|undefined")
+        expect(run_tier("function f() { zz = 5; } f(); var r = typeof zz;", true)).to_equal("1|number")
+
+    it "keeps a hoisted var assigned before its declaration local on both tiers":
+        # The declaration sits after the return: a bare `var x;` that runs
+        # resets the value on the walker (todo 637).
+        expect(both("function f() { x = 1; return x; var x; } var r = f() + ':' + typeof x;")).to_equal("1|1:undefined")
+        expect(both("function f() { for (i = 0; i < 3; i = i + 1) { } return i; var i; } var r = f() + ':' + typeof i;")).to_equal("0|3:undefined")
+        expect(both("function f() { var k = 1; function g() { k = 2; } g(); return k; } var r = f() + ':' + typeof k;")).to_equal("0|2:undefined")
+
+    it "leaves async function and generator bodies on the tree-walker":
+        # The async/generator parser (#13336) marks those bodies with this
+        # leading directive; compiling one would return a plain value where
+        # a Promise or a generator is due.
+        # Only "nothing compiled and the tiers agree" is pinned: once #13336
+        # is on the base the walker runs these as a real async function and
+        # generator, so `r` becomes a Promise / generator object.
+        expect(both("function f(a) { '__simple_coroutine:async'; return a + 1; } var r = '' + f(1);").slice(0, 2)).to_equal("0|")
+        expect(both("function g(a) { '__simple_coroutine:generator'; return a; } var r = '' + g(3);").slice(0, 2)).to_equal("0|")
+        # Real async functions and generators (#13336), node 22.14 values.
+        expect(both("async function f(a) { return a + 1; } var r = typeof f(1) + ':' + (f(1) instanceof Promise);")).to_equal("0|object:true")
+        expect(both("function* g(a) { yield a; return a + 1; } var it = g(5); var r = typeof it + ':' + it.next().value + ':' + it.next().value;")).to_equal("0|object:5:6")

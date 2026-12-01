@@ -63,6 +63,7 @@ impl<'a> MirLowerer<'a> {
             arg_regs[0] = self.box_arg_for_any_param(arg_regs[0], &args[0])?;
             return Ok(());
         }
+        self.copy_struct_args_for_erased_params(func_name, args, arg_regs)?;
         let params = self.function_param_types.get(func_name).cloned().unwrap_or_default();
         self.coerce_args_for_param_slots(&params, args, arg_regs, false)
     }
@@ -2121,6 +2122,25 @@ impl<'a> MirLowerer<'a> {
                 receiver_reg
             });
         }
+        if is_array_append_method
+            && args.len() == 1
+            && (args[0].ty == TypeId::F64 || Self::int_literal_value(&args[0]).is_some())
+            && self.is_f64_lane_array(receiver.ty)
+        {
+            // Packed `[f64]` push of a raw double (`xs.push(3)` pushes the float
+            // constant). The lane is off for the FAM push ABI, so the push
+            // returns bool and the array is the value.
+            let value_reg = self.float_slot_from_int_literal(TypeId::F64, &args[0], arg_regs[0])?;
+            return self.with_func(|func, current_block| {
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: crate::mir::effects::CallTarget::from_name("rt_typed_f64_push"),
+                    args: vec![receiver_reg, value_reg],
+                });
+                receiver_reg
+            });
+        }
 
         // Box integer arguments for array .push() — matches IndexGet unbox at line 1236.
         // Without this, wrap_value (no-op) passes raw integers to rt_array_push,
@@ -2276,6 +2296,20 @@ impl<'a> MirLowerer<'a> {
                     });
                 boxed
             })?;
+        }
+
+        // `[T].reduce(init, f)` / `.fold(init, f)`: `rt_array_reduce` seeds the
+        // accumulator with `init` and hands it to the closure as a tagged
+        // RuntimeValue, so a scalar init is boxed by its static type here, as
+        // for an `any` parameter. Raw, `reduce(5.0, ..)` read 5.0's bit
+        // pattern as an int and `[i64].reduce(10, ..)` started from a
+        // different word; the codegen arg table boxes no reduce argument. See
+        // doc/08_tracking/bug/array_reduce_f64_returns_box_bits_native_2026-12-01.md
+        if matches!(method, "reduce" | "fold")
+            && args.len() == 2
+            && self.receiver_is_array(receiver, receiver_local_ty)
+        {
+            arg_regs[0] = self.box_arg_for_any_param(arg_regs[0], &args[0])?;
         }
 
         // Two-arg string `index_of(needle, start)`: byte-offset search from
@@ -2786,7 +2820,7 @@ impl<'a> MirLowerer<'a> {
                         && self.structural_trait_conformers(info, recv_type_name).len() == 1;
                     info.get_method(method).filter(|sig| sig.param_types.len() == args.len()).map(|sig| {
                         let slot = if duck_conformed { crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT } else { sig.vtable_slot };
-                        (slot, sig.param_types.clone(), sig.return_type)
+                        (slot, sig.param_types.clone(), sig.return_type, info.name.clone())
                     })
                 } else {
                     self.find_trait_for_method_on_receiver(method, recv_type_name, args.len())
@@ -2818,7 +2852,7 @@ impl<'a> MirLowerer<'a> {
                 // two bug rows above.
                 if trait_lookup
                     .as_ref()
-                    .is_some_and(|(slot, _, _)| *slot == crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT)
+                    .is_some_and(|(slot, _, _, _)| *slot == crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT)
                 {
                     let mut bare = method.to_string();
                     // When SEVERAL classes in the unit declare a method of
@@ -2879,7 +2913,7 @@ impl<'a> MirLowerer<'a> {
                     })?;
                     return Ok(dest);
                 }
-                if let Some((vtable_slot, param_types, return_type)) = trait_lookup {
+                if let Some((vtable_slot, param_types, return_type, trait_name)) = trait_lookup {
                     if std::env::var("SIMPLE_DEBUG_METHOD_DISPATCH").is_ok() {
                         eprintln!(
                             "[MIR-METHOD-DISPATCH] '{}' lowered as virtual trait call at slot {}",
@@ -2894,6 +2928,7 @@ impl<'a> MirLowerer<'a> {
                             dest: Some(dest),
                             receiver: receiver_reg,
                             vtable_slot,
+                            trait_name: Some(trait_name),
                             param_types,
                             return_type,
                             args: arg_regs,
@@ -2904,6 +2939,7 @@ impl<'a> MirLowerer<'a> {
                 } else {
                     self.box_method_args_for_any_params(&func_name, args, &mut arg_regs)?;
                     // Fallback: not a registered trait method — use static dispatch
+                    let plain_name = func_name.clone();
                     let dest = self.with_func(|func, current_block| {
                         let dest = func.new_vreg();
                         let block = func.block_mut(current_block).unwrap();
@@ -2915,6 +2951,7 @@ impl<'a> MirLowerer<'a> {
                         });
                         dest
                     })?;
+                    self.last_plain_method = Some((plain_name, dest));
 
                     // NOTE: Do NOT store the push result back to the receiver
                     // variable. rt_array_push returns bool (success/failure),
@@ -2928,6 +2965,7 @@ impl<'a> MirLowerer<'a> {
             }
             DispatchMode::Static => {
                 self.box_method_args_for_any_params(&func_name, args, &mut arg_regs)?;
+                let plain_name = func_name.clone();
                 let dest = self.with_func(|func, current_block| {
                     let dest = func.new_vreg();
                     let block = func.block_mut(current_block).unwrap();
@@ -2939,6 +2977,7 @@ impl<'a> MirLowerer<'a> {
                     });
                     dest
                 })?;
+                self.last_plain_method = Some((plain_name, dest));
 
                 // NOTE: Do NOT store the push result back to the receiver
                 // variable. rt_array_push returns bool (success/failure),

@@ -34,6 +34,7 @@ set -eu
 # compiler: `compile_profile` (cold and warm wall/RSS on one cache dir),
 # `phases` (from the `[build] phase=` trace) and `children` (execve census via
 # `strace -ff`; `children_status: unavailable` when strace is absent, never 0).
+# Each compile profile log has a resource receipt with explicitly scoped CPU time.
 
 usage() {
     sed -n '16,36p' "$0"
@@ -1269,8 +1270,11 @@ fi
 # child-process census, per Simple compiler admission class.
 PROFILE_TSV="$SCRATCH/compile_profile.tsv"
 PHASES_TSV="$SCRATCH/phases.tsv"
+COORDINATOR_SPANS_TSV="$SCRATCH/coordinator_spans.tsv"
+PHASE_COVERAGE_TSV="$SCRATCH/phase_coverage.tsv"
 CHILDREN_TSV="$SCRATCH/children.tsv"
 : >"$PROFILE_TSV"; : >"$PHASES_TSV"; : >"$CHILDREN_TSV"
+: >"$COORDINATOR_SPANS_TSV"; : >"$PHASE_COVERAGE_TSV"
 STRACE_BIN=$(tool_path strace)
 if [ "$IS_WINDOWS" = 1 ]; then STRACE_BIN=""; fi
 CHILDREN_STATUS=unavailable
@@ -1288,7 +1292,9 @@ profile_one() {
     _profile_log=$(native_path "$1")
     _profile_exe=$(native_path "$2")
     shift 2
-    "$PYTHON_BIN" "$(native_path "$HELLO_PROFILE_PROCESS")" "$_profile_log" "$_profile_exe" "$@"
+    "$PYTHON_BIN" "$(native_path "$HELLO_PROFILE_PROCESS")" \
+        --usage-receipt "$_profile_log.resources.sdn" \
+        --phase-receipt "$_profile_log.phase-coverage.sdn" "$_profile_log" "$_profile_exe" "$@"
 }
 
 # with_hello_native_args <exe> <source> <output> <cache> <runtime-cache> <command...>
@@ -1335,6 +1341,44 @@ record_phases() {
     ' "$4" >>"$PHASES_TSV"
 }
 
+# Absolute monotonic coordinator spans are available with SIMPLE_BUILD_TRACE=1.
+# Keep them in a separate table because worker phases use a local origin.
+record_coordinator_spans() {
+    awk -v workload="$1" -v lang="$2" -v mode="$3" '
+        /^\[build-trace\] \+[0-9]+ms coordinator:span / {
+            phase = pid = started = ended = ""
+            for (i = 4; i <= NF; i++) {
+                if ($i ~ /^phase=/) phase = substr($i, 7)
+                if ($i ~ /^pid=/) pid = substr($i, 5)
+                if ($i ~ /^start_ms=/) started = substr($i, 10)
+                if ($i ~ /^end_ms=/) ended = substr($i, 8)
+            }
+            if (phase !~ /^[a-z_]+$/ || pid !~ /^[1-9][0-9]*$/ ||
+                started !~ /^[0-9]+$/ || ended !~ /^[0-9]+$/ || ended + 0 < started + 0) next
+            key = phase SUBSEP pid SUBSEP started SUBSEP ended
+            if (key in seen) next
+            seen[key] = 1
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", workload, lang, mode, phase, pid, started, ended
+        }
+    ' "$4" >>"$COORDINATOR_SPANS_TSV"
+}
+
+# Keep the reported phase union separate from the ordinary latency matrix.
+record_phase_coverage() {
+    [ -f "$4.phase-coverage.sdn" ] || return 0
+    awk -v workload="$1" -v lang="$2" -v mode="$3" '
+        $1 == "worker_trace_status:" { status = $2 }
+        $1 == "worker_processes:" { workers = $2 }
+        $1 == "phase_union_ms:" { covered = $2 }
+        $1 == "unattributed_ms:" { outside = $2 }
+        END {
+            if (status !~ /^[a-z_]+$/ || workers !~ /^([0-9]+|unavailable)$/ ||
+                covered !~ /^([0-9]+|unavailable)$/ || outside !~ /^([0-9]+|unavailable)$/) exit 0
+            printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", workload, lang, mode, status, workers, covered, outside
+        }
+    ' "$4.phase-coverage.sdn" >>"$PHASE_COVERAGE_TSV"
+}
+
 . "$ROOT/scripts/check/lib/profile_build_children.shs"
 
 profile_hello_matches() {
@@ -1371,6 +1415,8 @@ EOF
         fi
         printf 'compile_tiny\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$_hl" "$_ha" "$_hm" "$_hst" "$_hw" "$_hr" "$(bytes_of "$_hout")" >>"$PROFILE_TSV"
         record_phases compile_tiny "$_hl" "$_hm" "$_hlog"
+        record_coordinator_spans compile_tiny "$_hl" "$_hm" "$_hlog"
+        record_phase_coverage compile_tiny "$_hl" "$_hm" "$_hlog"
     done
     case "$_hk" in
         native-build)
@@ -1634,6 +1680,21 @@ measure_exec_workload "run_parallel" "parallel" "Parallel" "$ORACLE_PAR" "run"
     while IFS="$tab" read -r _wk _l _m _ph _s _e; do
         echo "    $_wk, $_l, $_m, $_ph, $_s, $_e"
     done <"$PHASES_TSV"
+    echo ""
+    if [ -s "$COORDINATOR_SPANS_TSV" ]; then
+        echo "coordinator_spans_status: available"
+    else
+        echo "coordinator_spans_status: unavailable"
+    fi
+    echo "coordinator_spans |workload, lang, mode, phase, pid, start_monotonic_ms, end_monotonic_ms|"
+    while IFS="$tab" read -r _wk _l _m _ph _pid _s _e; do
+        echo "    $_wk, $_l, $_m, $_ph, $_pid, $_s, $_e"
+    done <"$COORDINATOR_SPANS_TSV"
+    echo ""
+    echo "phase_coverage |workload, lang, mode, worker_trace_status, workers, union_ms, unattributed_ms|"
+    while IFS="$tab" read -r _wk _l _m _st _p _covered _outside; do
+        echo "    $_wk, $_l, $_m, $_st, $_p, $_covered, $_outside"
+    done <"$PHASE_COVERAGE_TSV"
     echo ""
     echo "children |workload, lang, exe, count|"
     while IFS="$tab" read -r _wk _l _x _c; do

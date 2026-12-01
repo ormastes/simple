@@ -1,7 +1,9 @@
 """Native profile argument admission uses the existing ordered source cut."""
 
 use std.spec.*
+use app.cli.native_build_env_restore_v1.{native_build_env_restore_v1, native_build_env_saved_v1}
 use app.io._CliCompile.native_variant_profile.{native_build_variant_profile_plan_v1}
+use app.io.env_ops.{env_set}
 
 describe "Native build variant profiles":
     it "prepends the configured overlay before the original source flags":
@@ -31,6 +33,103 @@ describe "Native build variant profiles":
         expect(expanded).to_contain("--source=src/lib")
         expect(expanded).to_contain("--source=src/os")
         expect(expanded.contains("--var-profile=processing_vulkan_hybrid")).to_equal(false)
+
+    it "selects the required signed producer separately from the CUDA backend":
+        # @req PX-07
+        val entry = "test/fixtures/processing_configured_sosix/main.spl"
+        val direct = native_build_variant_profile_plan_v1(["native-build",
+            "--var-profile=processing_cuda_strict", "--entry", entry, "--source=src/lib"]).unwrap()
+        val required = native_build_variant_profile_plan_v1(["native-build",
+            "--var-profile=processing_cuda_signed_required", "--entry", entry, "--source=src/lib"]).unwrap()
+        val producer_overlay = "variants/processing/tile_provider/required_aot"
+        expect(required.admission_roots).to_contain(producer_overlay)
+        expect(required.args).to_contain("--source=" + producer_overlay)
+        expect(direct.admission_roots.contains(producer_overlay)).to_equal(false)
+        expect(direct.admission_roots).to_contain("variants/processing/backend/cuda_strict")
+        expect(required.admission_roots).to_contain("variants/processing/backend/cuda_strict")
+        expect(required.args[required.args.len() - 3:]).to_equal(direct.args[direct.args.len() - 3:])
+
+    it "rejects environment overrides that weaken or change the required signed route":
+        # @req PX-07
+        val args = ["native-build", "--var-profile=processing_cuda_signed_required",
+            "--entry", "test/fixtures/processing_configured_sosix/main.spl", "--source=src/lib"]
+        val producer_key = "SIMPLE_VAR_PROCESSING_TILE_PROVIDER"
+        val saved_producer = native_build_env_saved_v1(producer_key)
+        env_set(producer_key, "default")
+        val downgraded = native_build_variant_profile_plan_v1(args)
+        native_build_env_restore_v1(producer_key, saved_producer)
+        val backend_key = "SIMPLE_VAR_PROCESSING_BACKEND"
+        val saved_backend = native_build_env_saved_v1(backend_key)
+        env_set(backend_key, "cuda_hybrid")
+        val changed = native_build_variant_profile_plan_v1(args)
+        native_build_env_restore_v1(backend_key, saved_backend)
+        expect(downgraded.unwrap_err()).to_contain("conflicts with the effective processing route")
+        expect(changed.unwrap_err()).to_contain("conflicts with the effective processing route")
+
+    it "preserves each named strict processing target across environment resolution":
+        # @req PX-02
+        val key = "SIMPLE_VAR_PROCESSING_BACKEND"
+        val saved = native_build_env_saved_v1(key)
+        for target in ["cuda_strict", "vulkan_strict"]:
+            val args = ["native-build", "--var-profile=processing_" + target,
+                "--entry", "test/fixtures/processing_configured_sosix/main.spl", "--source=src/lib"]
+            for override_value in ["default", "cuda_hybrid", "vulkan_hybrid", "cuda_strict", "vulkan_strict"]:
+                env_set(key, override_value)
+                val result = native_build_variant_profile_plan_v1(args)
+                native_build_env_restore_v1(key, saved)
+                if override_value == target:
+                    expect(result.unwrap().admission_roots).to_contain("variants/processing/backend/" + target)
+                else:
+                    expect(result.unwrap_err()).to_contain("conflicts with the effective processing route")
+
+    it "keeps the live service grant and ordinary route bound to the named live profile":
+        # @req PX-07
+        val live_key = "SIMPLE_VAR_PROCESSING_LIVE_SERVICES"
+        val backend_key = "SIMPLE_VAR_PROCESSING_BACKEND"
+        val provider_key = "SIMPLE_VAR_PROCESSING_TILE_PROVIDER"
+        val saved_live = native_build_env_saved_v1(live_key)
+        val saved_backend = native_build_env_saved_v1(backend_key)
+        val saved_provider = native_build_env_saved_v1(provider_key)
+        for profile in ["processing_live_cpu_vulkan", "processing_live_signed_tile"]:
+            val grant = if profile == "processing_live_cpu_vulkan": "cpu_vulkan_strict" else: "cpu_vulkan_cuda_signed_tile"
+            val args = ["native-build", "--var-profile=" + profile,
+                "--entry", "test/fixtures/processing_configured_sosix/main.spl", "--source=src/lib"]
+            for effective in ["default", "cpu_vulkan_strict", "cpu_vulkan_cuda_signed_tile"]:
+                env_set(live_key, effective)
+                val result = native_build_variant_profile_plan_v1(args)
+                native_build_env_restore_v1(live_key, saved_live)
+                if effective == grant:
+                    expect(result.unwrap().admission_roots).to_contain("variants/processing/live_services/" + grant)
+                else:
+                    expect(result.unwrap_err()).to_contain("named live processing profile")
+            env_set(backend_key, "vulkan_strict")
+            val wrong_backend = native_build_variant_profile_plan_v1(args)
+            native_build_env_restore_v1(backend_key, saved_backend)
+            expect(wrong_backend.unwrap_err()).to_contain("named live processing profile")
+            env_set(provider_key, "required_aot")
+            val wrong_provider = native_build_variant_profile_plan_v1(args)
+            native_build_env_restore_v1(provider_key, saved_provider)
+            expect(wrong_provider.unwrap_err()).to_contain("named live processing profile")
+
+    it "retains environment selection on ordinary hybrid profiles":
+        # @req PX-02
+        val key = "SIMPLE_VAR_PROCESSING_BACKEND"
+        val saved = native_build_env_saved_v1(key)
+        env_set(key, "cuda_hybrid")
+        val result = native_build_variant_profile_plan_v1(["native-build", "--var-profile=processing_vulkan_hybrid",
+            "--entry", "test/fixtures/processing_configured_sosix/main.spl", "--source=src/lib"])
+        native_build_env_restore_v1(key, saved)
+        expect(result.unwrap().admission_roots).to_contain("variants/processing/backend/cuda_hybrid")
+
+    it "rejects a required producer on a non-CUDA profile":
+        # @req PX-08
+        val key = "SIMPLE_VAR_PROCESSING_TILE_PROVIDER"
+        val saved = native_build_env_saved_v1(key)
+        env_set(key, "required_aot")
+        val result = native_build_variant_profile_plan_v1(["native-build", "--var-profile=processing_vulkan_strict",
+            "--entry", "test/fixtures/processing_configured_sosix/main.spl", "--source=src/lib"])
+        native_build_env_restore_v1(key, saved)
+        expect(result.unwrap_err()).to_equal("required Tile AOT provider needs a CUDA processing backend")
 
     it "preserves no-flag invocations and fails closed for invalid selections":
         # @req PX-02

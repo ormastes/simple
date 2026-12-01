@@ -14,7 +14,9 @@ use std.nogc_sync_mut.composition.environment_variants.catalog_v1.{
     EnvironmentVariantCatalogV1, environment_variant_catalog_create_canonical_v1}
 use std.nogc_sync_mut.composition.environment_variants.catalog_identity_v1.environment_variant_descriptor_identity_v1
 use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{
-    BindingRuntimeV1, BindingRuntimeReceiptV1, binding_runtime_publish_plan_v1
+    BINDING_RUNTIME_OK_V1, BindingRuntimeV1, BindingRuntimeReceiptV1, BindingRuntimeSessionV1,
+    binding_runtime_publish_plan_v1, binding_runtime_stage_plan_v1,
+    binding_runtime_validate_session_v1, environment_facet_binding_equal_v1
 }
 use std.nogc_sync_mut.composition.provider_generation.ProviderGenerationManagerV1
 
@@ -251,3 +253,58 @@ pub fn environment_composite_publication_commit_v1(
     binding_runtime_publish_plan_v1(runtime, manager, prepared.admission.plan,
         prepared.facet_bindings, prepared.selected_variant_identities,
         prepared.rejections, provider_handles)
+
+pub fn environment_composite_publication_stage_session_v1(
+    runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
+    prepared: EnvironmentCompositePublicationV1, provider_handles: [u64]
+) -> Result<BindingRuntimeSessionV1, text>:
+    if not environment_composite_publication_sidecars_valid_v1(prepared):
+        return Err("environment-publication-sidecars-invalid")
+    val session = binding_runtime_stage_plan_v1(runtime, manager, prepared.admission.plan,
+        prepared.facet_bindings, prepared.selected_variant_identities,
+        prepared.rejections, provider_handles)
+    if session.status != BINDING_RUNTIME_OK_V1:
+        return Err(session.reason)
+    Ok(session)
+
+# The caller supplies an admitted publication. This read-only join establishes
+# the V1 root and its live pinned session. It deliberately issues no device
+# binding, profile, execute handle, or authorization to switch policy.
+pub fn environment_processing_root_session_validate_v1(
+    runtime: BindingRuntimeV1, manager: ProviderGenerationManagerV1,
+    publication: EnvironmentCompositePublicationV1, session: BindingRuntimeSessionV1
+) -> Result<(), text>:
+    if publication.admission.schema_version != ENV_PUBLICATION_ADMISSION_SCHEMA_V1 or
+       not environment_composite_publication_sidecars_valid_v1(publication):
+        return Err("processing-root-publication-invalid")
+    val plan = publication.admission.plan
+    if binding_runtime_validate_session_v1(runtime, manager, session) != BINDING_RUNTIME_OK_V1 or
+       session.publication_generation != plan.publication_generation or not _same(session.plan_digest, plan.plan_digest):
+        return Err("processing-root-session-mismatch")
+    if publication.facet_bindings.len() != 1 or publication.selected_variant_identities.len() != 1 or
+       session.facet_bindings.len() != 1 or session.provider_handles.len() != 1:
+        return Err("processing-root-selection-mismatch")
+    val root = publication.root_descriptor
+    val binding = publication.facet_bindings[0]
+    if binding.facet_id != ENV_FACET_PROCESSING_V1 or binding.interface_major != 1u16 or
+       binding.interface_minor != 0u16 or binding.slot_index != 0u32 or
+       root.contract_major != binding.interface_major or
+       not _same(root.contract_identity, environment_processing_root_contract_identity_v1()):
+        return Err("processing-root-contract-mismatch")
+    if not environment_facet_binding_equal_v1(binding, session.facet_bindings[0]) or
+       not _same(root.provider_identity, binding.provider_identity) or
+       not _same(root.variant_identity, binding.variant_identity) or
+       not _same(publication.admission.root_provider_identity, binding.provider_identity) or
+       not _same(publication.admission.root_variant_identity, binding.variant_identity) or
+       not _same(publication.selected_variant_identities[0], binding.variant_identity):
+        return Err("processing-root-selection-mismatch")
+    var matches = 0
+    for artifact in publication.admission.admitted_artifacts:
+        if _same(artifact.provider_identity, binding.provider_identity) and _same(artifact.variant_identity, binding.variant_identity):
+            if artifact.provider_generation != binding.provider_generation or
+               not _same(artifact.artifact_digest, root.artifact_digest) or
+               not _same(artifact.observed_artifact_digest, artifact.artifact_digest):
+                return Err("processing-root-artifact-mismatch")
+            matches = matches + 1
+    if matches != 1: return Err("processing-root-artifact-mismatch")
+    Ok(())

@@ -6,8 +6,8 @@
 use compiler.hir.hir.*
 use compiler.common.diagnostics.span.{Span}
 use compiler.backend.backend_types.*
-use compiler.backend.backend_types.{backend_value_array_v1}
-use compiler.backend.env.{EvalContext}
+use compiler.backend.backend_types.{backend_value_array_v1, backend_value_string_v1}
+use compiler.backend.env.{EvalContext, ResolvedBinding}
 use compiler.backend.interpreter.{
     InterpreterBackendImpl,
     itrace,
@@ -102,6 +102,15 @@ impl InterpreterBackendImpl:
                             Ok(te[ti])
                     case _:
                         Err(BackendError.type_error("tuple index must be an integer", Some(span)))
+            case Value.String(str_val):
+                match idx_key_v:
+                    case Value.Int(si):
+                        if si < 0 or si >= str_val.len():
+                            Err(BackendError.runtime_error("string index out of bounds", Some(span)))
+                        else:
+                            Ok(backend_value_string_v1(str_val[si:si + 1]))
+                    case _:
+                        Err(BackendError.type_error("string index must be an integer", Some(span)))
             case _:
                 Err(BackendError.type_error("indexing requires an array", Some(span)))
 
@@ -109,7 +118,7 @@ impl InterpreterBackendImpl:
     # class (bug doc iteration 21, target (b)). Returns nil when the name is not
     # a type (so the caller falls through to ordinary call dispatch). Named args
     # bind by `arg.name`; positional args bind in declared field order.
-    fn try_construct_struct(type_name: text, args: [HirCallArg], arg_values: [Value], ctx: EvalContext) -> Value?:
+    fn try_construct_struct(type_name: text, args: [HirCallArg], arg_values: [Value], ctx: EvalContext) -> Result<Value, BackendError>?:
         var decl_fields: [HirField] = []
         var found_type = false
         # Task #112: classes get REFERENCE semantics (a store handle), structs
@@ -155,13 +164,23 @@ impl InterpreterBackendImpl:
                 ""
             if fname != "" and i < arg_values.len():
                 fields[fname] = arg_values[i]
+        # A field the call omits takes its declared default, evaluated in the
+        # declaring module (ctx is already that module's for an imported type).
+        # Without this, `LinuxOciRequestV1(...)` without `mounts:` built a value
+        # with no `mounts`, and P4 failed with "no such field: mounts".
+        for df in decl_fields:
+            val dfield: HirField = df
+            if dfield.has_default and not fields.has(dfield.name):
+                match self.eval_expr(dfield.default, ctx):
+                    case Ok(dv): fields[dfield.name] = dv
+                    case Err(e): return Some(Err(e))
         if is_class:
             # Allocate in the shared store; return a handle-carrying Value.Object.
             # Copies of this Value copy the int handle, so all holders share the
             # one record -> reference semantics (Task #112).
             val handle = ctx.env.store.alloc(type_name, fields)
-            return Some(Value.Object(ObjectValue(class_name: type_name, handle: handle)))
-        Some(Value.Struct(type_name, fields))
+            return Some(Ok(Value.Object(ObjectValue(class_name: type_name, handle: handle))))
+        Some(Ok(Value.Struct(type_name, fields)))
 
     fn struct_with_field(stype: text, sf: Dict<text, Value>, field: text, value: Value) -> Value:
         """Copy of a value-type struct with one field replaced (the original is untouched)."""
@@ -345,7 +364,8 @@ impl InterpreterBackendImpl:
             self.assign_compound_place(target, op, new_value, ctx, span)
         else:
             if op.?:
-                val old_value = ctx.env.lookup(tgt_name)
+                val binding: ResolvedBinding = ctx.env.resolve_binding(tgt_name)
+                val old_value: Value? = binding.value
                 if old_value.is_none():
                     return Err(BackendError.runtime_error("undefined variable", Some(span)))
                 # M5 strict-mem (SIMPLE_STRICT_MEM): a compound assign
@@ -355,7 +375,8 @@ impl InterpreterBackendImpl:
                 if ctx.strict_mem and ctx.env.is_uninit(tgt_name):
                     return Err(BackendError.runtime_error("strict-mem: read of uninitialized variable '{tgt_name}'", Some(span)))
                 val combined = self.apply_assign_op(op.unwrap(), old_value.unwrap(), new_value, span)?
-                ctx.env.assign(tgt_name, combined)
+                # Compound operators compute values without changing lexical scopes.
+                ctx.env.store_binding(binding.scope_index, tgt_name, combined)
             else:
                 ctx.env.assign(tgt_name, new_value)
             # First real write clears the strict-mem uninit mark

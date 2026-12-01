@@ -1,0 +1,92 @@
+"""Execute an admitted row-reduction word packet on the retained CUDA Tile session."""
+
+use std.common.processing.tile_ir.{ProcessingTileRowReductionIr, ProcessingTileRowReductionKind, ProcessingTileRowReductionResult}
+use std.common.processing.tile_row_reduction_word_abi.{
+    PROCESSING_TILE_ROW_REDUCTION_LANES, ProcessingTileRowReductionWordPacket,
+    processing_tile_row_reduction_decode_words, processing_tile_row_reduction_kind_word
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_memcpy_dtoh, cuda_memcpy_htod}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaProcessingCompanion, CudaSession}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.cuda_tile_gemm.{ProcessingCudaTileExecutor}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_write_u32s_to_raw}
+
+struct ProcessingCudaTileRowsOutput:
+    output: ProcessingTileRowReductionResult
+    device_identity: i64
+    readback_bytes: u64
+
+enum ProcessingCudaTileRowsOutcome:
+    Rejected(text)
+    Failed(text)
+    Unknown(text)
+    Completed(ProcessingCudaTileRowsOutput)
+
+fn _dispatch_tile_rows(session: CudaSession, storage: i64, host: i64, identity: i64,
+        request: ProcessingTileRowReductionIr, packet: ProcessingTileRowReductionWordPacket) -> ProcessingCudaTileRowsOutcome:
+    val layout = packet.layout
+    if rt_write_u32s_to_raw(host, packet.words) != layout.total_words or
+            cuda_memcpy_htod(storage, host, layout.total_words * 4) != CUDA_SUCCESS:
+        return ProcessingCudaTileRowsOutcome.Rejected("cuda-tile-row-reduction-upload-failed")
+
+    val parameter_bytes = 56
+    val parameters = raw_alloc(parameter_bytes * 2)
+    if parameters <= 0:
+        return ProcessingCudaTileRowsOutcome.Rejected("cuda-tile-row-reduction-parameter-allocation-failed")
+    val args = parameters + parameter_bytes
+    raw_write_i64(parameters, 0, storage)
+    for index in 0..6:
+        raw_write_i64(parameters, (index + 1) * 8, packet.push[index].to_i64())
+    for index in 0..7:
+        val offset = index * 8
+        raw_write_i64(args, offset, parameters + offset)
+    val status = match request.kind:
+        case ProcessingTileRowReductionKind.Maximum | ProcessingTileRowReductionKind.Sum:
+            session.launch_processing_module(CudaProcessingCompanion.TileRowReductionF16,
+                "tile_row_reduce_f16_v1", layout.groups, PROCESSING_TILE_ROW_REDUCTION_LANES, args)
+        case ProcessingTileRowReductionKind.Minimum:
+            session.launch_processing_module(CudaProcessingCompanion.TileRowMinimumF16,
+                "tile_row_min_f16_v1", layout.groups, PROCESSING_TILE_ROW_REDUCTION_LANES, args)
+    raw_free(parameters, parameter_bytes * 2)
+    if status != CUDA_SUCCESS or session.sync() != CUDA_SUCCESS:
+        session.quarantine_completion_unknown()
+        return ProcessingCudaTileRowsOutcome.Unknown("cuda-tile-row-reduction-completion-unknown")
+
+    val readback = layout.output_words * 4
+    if cuda_memcpy_dtoh(host, storage + layout.output_offset * 4, readback) != CUDA_SUCCESS:
+        return ProcessingCudaTileRowsOutcome.Failed("cuda-tile-row-reduction-readback-failed")
+    match processing_tile_row_reduction_decode_words(raw_read_u32s(host, layout.output_words), request):
+        case Err(reason): ProcessingCudaTileRowsOutcome.Failed(reason)
+        case Ok(output):
+            ProcessingCudaTileRowsOutcome.Completed(ProcessingCudaTileRowsOutput(output: output,
+                device_identity: identity, readback_bytes: readback.to_u64()))
+
+fn processing_tile_row_reduction_execute_cuda(executor: ProcessingCudaTileExecutor,
+        request: ProcessingTileRowReductionIr, packet: ProcessingTileRowReductionWordPacket) -> ProcessingCudaTileRowsOutcome:
+    val layout = packet.layout
+    if layout.output_words <= 0 or layout.groups <= 0 or packet.push.len() != 6 or
+            packet.words.len() != layout.total_words:
+        return ProcessingCudaTileRowsOutcome.Rejected("cuda-tile-row-reduction-invalid-dispatch")
+    if request.kind != packet.kind or packet.push[4] != processing_tile_row_reduction_kind_word(request.kind):
+        return ProcessingCudaTileRowsOutcome.Rejected("processing-tile-row-reduction-kind-mismatch")
+    val prepared = executor.prepare_row_reduction(request.kind)
+    if prepared != "ok": return ProcessingCudaTileRowsOutcome.Rejected(prepared)
+    val identity = cuda_device_identity(executor.session.device)
+    if identity <= 0:
+        return ProcessingCudaTileRowsOutcome.Rejected("cuda-tile-device-identity-unavailable")
+    val bytes = layout.total_words * 4
+    val storage = executor.session.alloc(bytes)
+    if storage <= 0:
+        return ProcessingCudaTileRowsOutcome.Rejected("cuda-tile-row-reduction-device-allocation-failed")
+    val host = raw_alloc(bytes)
+    if host <= 0:
+        executor.session.free(storage)
+        return ProcessingCudaTileRowsOutcome.Rejected("cuda-tile-row-reduction-host-allocation-failed")
+    val outcome = _dispatch_tile_rows(executor.session, storage, host, identity, request, packet)
+    raw_free(host, bytes)
+    match outcome:
+        case ProcessingCudaTileRowsOutcome.Unknown(_): pass
+        case _: executor.session.free(storage)
+    outcome
+
+export ProcessingCudaTileRowsOutcome, ProcessingCudaTileRowsOutput, processing_tile_row_reduction_execute_cuda

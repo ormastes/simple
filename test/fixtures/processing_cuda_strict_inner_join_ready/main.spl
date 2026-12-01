@@ -1,0 +1,136 @@
+"""Qualify CUDA optional-U32 Inner join through the configured SOSIX ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_inner_join_u32_word_abi.{
+    processing_db_inner_join_u32_decode_words, processing_db_inner_join_u32_freeze_and_preflight,
+    processing_db_inner_join_u32_readback_count
+}
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinPair, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir,
+    processing_db_join_u32_cpu
+}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{
+    ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence, ProcessingSosixResult
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+fn execute(ready: ProcessingReadyOperationsV1, ir: ProcessingDbJoinU32Ir, generation: u32) -> ProcessingSosixResult:
+    val plan = ready.prepare(ProcessingCpuOperation.JoinU32(ir)).unwrap()
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 7u32)
+    assert(ticket.binding.session.slot == 54u32 and ticket.operation.generation == generation)
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(receipt): assert(processing_tickets_match(receipt.ticket, ticket))
+        case _: panic("inner join did not reach a terminal completion")
+    val result = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(ready.observe(ticket).is_err() and ready.take_result(ticket).is_err())
+    result
+
+fn pairs(result: ProcessingSosixResult) -> [ProcessingDbJoinPair]:
+    match result.output:
+        case ProcessingCpuOutput.JoinU32(rows): rows
+        case _: panic("join returned the wrong output")
+
+fn repeated(count: i64, key: u32) -> ProcessingDbJoinU32Column:
+    var values: [u32] = []
+    var present: [bool] = []
+    for row in 0..count:
+        values.push(key)
+        present.push(true)
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+fn inner(left: ProcessingDbJoinU32Column, right: ProcessingDbJoinU32Column,
+        include: bool, limit: i64) -> ProcessingDbJoinU32Ir:
+    ProcessingDbJoinU32Ir(left: left, right: right, kind: ProcessingDbJoinKind.Inner,
+        match_missing: include, max_pairs: limit)
+
+fn check_host(result: ProcessingSosixResult, origin: ProcessingBackendOrigin, count: u64):
+    assert(result.origin == origin and result.completion.completion.transferred == count * 16u64)
+    assert(result.device_readback_bytes.unwrap() == 0u64)
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: panic("host join reported a physical device")
+
+fn check_cuda(result: ProcessingSosixResult, identity: i64, count: u64):
+    assert(result.origin == ProcessingBackendOrigin.Cuda)
+    assert(result.completion.completion.transferred == count * 16u64)
+    assert(result.device_readback_bytes.unwrap() == 4u64 + count * 8u64)
+    match result.device:
+        case ProcessingDeviceEvidence.Cuda(device): assert(device == identity)
+        case _: panic("strict CUDA join has no CUDA device identity")
+
+fn check_pairs(result: ProcessingSosixResult, ir: ProcessingDbJoinU32Ir):
+    val expected = processing_db_join_u32_cpu(ir).unwrap()
+    val actual = pairs(result)
+    assert(actual.len() == expected.len())
+    for index in 0..expected.len():
+        assert(actual[index].left.unwrap() == expected[index].left.unwrap())
+        assert(actual[index].right.unwrap() == expected[index].right.unwrap())
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 54u32, generation: 1u32)
+    val owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val single = repeated(1, 0xffffffffu32)
+    val too_wide = inner(single, repeated(4097, 0u32), false, 0)
+    assert(ready.prepare(ProcessingCpuOperation.JoinU32(too_wide)).unwrap_err() == "db-inner-join-u32-input-capacity")
+
+    val empty_left = execute(ready, inner(repeated(0, 0u32), single, true, 0), 1u32)
+    check_host(empty_left, ProcessingBackendOrigin.NoWork, 0u64)
+    assert(pairs(empty_left).len() == 0)
+    val empty_right = execute(ready, inner(single, repeated(0, 0u32), false, 0), 2u32)
+    check_host(empty_right, ProcessingBackendOrigin.NoWork, 0u64)
+    assert(pairs(empty_right).len() == 0)
+
+    val left = ProcessingDbJoinU32Column(values: [0xffffffffu32, 44u32, 0xffffffffu32, 0u32],
+        present: [true, false, true, true])
+    val right = ProcessingDbJoinU32Column(values: [65u32, 0xffffffffu32, 0xffffffffu32, 0xffffffffu32, 0u32],
+        present: [false, true, false, true, true])
+    val ir = inner(left, right, true, 7)
+    val frozen = processing_db_inner_join_u32_freeze_and_preflight(ir).unwrap()
+    assert(frozen.pair_count == 7)
+    assert(processing_db_inner_join_u32_readback_count([6u32], frozen).is_err())
+    assert(processing_db_inner_join_u32_decode_words([0u32, 0u32], frozen).is_err())
+
+    val capped = ready.prepare(ProcessingCpuOperation.JoinU32(inner(left, right, true, 6))).unwrap()
+    assert(ready.submit(capped).unwrap_err() == "db-join-output-limit")
+    val overflow = inner(repeated(129, 7u32), repeated(128, 7u32), false, 16512)
+    val overflow_plan = ready.prepare(ProcessingCpuOperation.JoinU32(overflow)).unwrap()
+    assert(ready.submit(overflow_plan).unwrap_err() == "db-inner-join-u32-output-capacity")
+
+    val joined = execute(ready, ir, 3u32)
+    val identity = cuda_device_identity(cuda_device_get(0))
+    assert(identity > 0)
+    check_cuda(joined, identity, 7u64)
+    check_pairs(joined, ir)
+    val excluded_ir = inner(left, right, false, 5)
+    val excluded = execute(ready, excluded_ir, 4u32)
+    check_cuda(excluded, identity, 5u64)
+    check_pairs(excluded, excluded_ir)
+
+    val disjoint = execute(ready, inner(repeated(4096, 1u32), repeated(4096, 2u32), false, 0), 5u32)
+    check_cuda(disjoint, identity, 0u64)
+    assert(pairs(disjoint).len() == 0)
+    val full = inner(repeated(128, 0xffffffffu32), repeated(128, 0xffffffffu32), false, 16384)
+    val boundary = execute(ready, full, 6u32)
+    check_cuda(boundary, identity, 16384u64)
+    check_pairs(boundary, full)
+    assert(control.revoke() and owner.shutdown())
+
+    val hybrid = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaHybrid, 7u32).unwrap()
+    val hybrid_control = processing_ready_direct_v1(hybrid).unwrap()
+    val host = execute(hybrid_control.operations, ir, 1u32)
+    check_host(host, ProcessingBackendOrigin.Host, 7u64)
+    check_pairs(host, ir)
+    assert(hybrid_control.revoke() and hybrid.shutdown())
+    print("PASS strict CUDA inner join with stable frozen pairs, exact tickets, and header-only disjoint readback")
+    0

@@ -1,0 +1,76 @@
+# @req REQ-09
+# Pure registration/source-selection policy. No native provider is entered.
+use std.spec.{describe, it, expect}
+use compiler.interp.execution.tiered_jit.{
+    TieredJitConfig, default_config, jit_var_optimization_facts_none}
+use compiler.interp.execution.tiered_jit_manager.{
+    TieredJitManager, tiered_jit_baseline_compile_source}
+
+describe "tiered JIT observations do not authorize optimizations":
+    it "default registration keeps original source without analysis proof":
+        var manager = TieredJitManager.create(default_config())
+        val source = "fn observed() -> i64: 7"
+        manager.register_function("observed", source)
+        val profile = manager.get_profile("observed")
+        expect(profile.is_some()).to_equal(true)
+        if profile.is_some():
+            expect(profile!.typed_mir).to_equal(false)
+            expect(profile!.safe_deopt).to_equal(false)
+            expect(tiered_jit_baseline_compile_source(profile!)).to_equal(source)
+        expect(manager.jit_created()).to_equal(false)
+
+    it "automatically observed functions carry no source or analysis proof":
+        var manager = TieredJitManager.create(default_config())
+        val tier = manager.record_call("discovered")
+        val profile = manager.get_profile("discovered")
+        expect(profile.is_some()).to_equal(true)
+        if profile.is_some():
+            expect(profile!.call_count).to_equal(1)
+            expect(profile!.typed_mir).to_equal(false)
+            expect(profile!.safe_deopt).to_equal(false)
+            expect(tiered_jit_baseline_compile_source(profile!)).to_equal("")
+        expect(manager.jit_created()).to_equal(false)
+
+    it "caller Boolean claims cannot populate compiler evidence":
+        var manager = TieredJitManager.create(default_config())
+        manager.register_function_with_hotspot_facts("claimed", "fn claimed(): 1", true, true)
+        manager.register_function_with_var_hotspot_facts(
+            "claimed_var", "fn claimed_var(): 2", true, true,
+            jit_var_optimization_facts_none())
+        for name in ["claimed", "claimed_var"]:
+            val profile = manager.get_profile(name)
+            expect(profile.is_some()).to_equal(true)
+            if profile.is_some():
+                expect(profile!.typed_mir).to_equal(false)
+                expect(profile!.safe_deopt).to_equal(false)
+            val plan = manager.get_hotspot_plan(name, true, true)
+            expect(plan.facts.contains("typed_mir")).to_equal(false)
+            expect(plan.facts.contains("safe_deopt")).to_equal(false)
+            expect(manager.get_hotspot_rebuild_choice(name, true, true, "medium").eligible).to_equal(false)
+            expect(manager.get_hotspot_optimization_plan(name, true, true, "medium").eligible).to_equal(false)
+
+    it "unverified specialization never replaces baseline source":
+        var manager = TieredJitManager.create(default_config())
+        val original = "fn selected() -> i64: 7"
+        val rewritten = "fn selected() -> i64: 99"
+        manager.register_function_with_hotspot_specialization(
+            "selected", original, true, true, rewritten, true)
+        val profile = manager.get_profile("selected")
+        expect(profile.is_some()).to_equal(true)
+        if profile.is_some():
+            expect(profile!.hotspot_specialized_source).to_equal(rewritten)
+            expect(profile!.hotspot_semantic_proof).to_equal(false)
+            expect(tiered_jit_baseline_compile_source(profile!)).to_equal(original)
+        expect(manager.get_stats().hotspot_plans).to_equal(0)
+        expect(manager.jit_created()).to_equal(false)
+
+    it "unknown functions stay ineligible even with zero heat thresholds":
+        val config = TieredJitConfig(tier1_threshold: 0, tier2_threshold: 0, debug_mode: false)
+        val manager = TieredJitManager.create(config)
+        val choice = manager.get_hotspot_rebuild_choice("missing", true, true, "high")
+        val plan = manager.get_hotspot_optimization_plan("missing", true, true, "high")
+        expect(choice.eligible).to_equal(false)
+        expect(choice.reason).to_equal("unknown function")
+        expect(plan.eligible).to_equal(false)
+        expect(plan.reason).to_equal("unknown function")
+        expect(plan.passes.len()).to_equal(0)

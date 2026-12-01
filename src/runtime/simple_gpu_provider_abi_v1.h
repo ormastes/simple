@@ -14,6 +14,29 @@ typedef uint64_t SimpleGpuHandleV1;
 typedef int32_t SimpleGpuStatusV1;
 typedef int64_t (*SimpleGpuOperationV1)(void);
 
+/* Optional CUDA provider symbol rt_cuda_processing_device_snapshot_v1:
+ * (signed ordinal, writable address, exact extent) -> CUDA status.
+ * On success: 16 UUID bytes, then le64 device token, driver API version,
+ * packed SM (major*10+minor), maximum threads/block, visible device count,
+ * and total device memory. Total memory is not a single-allocation limit.
+ * A missing symbol or failed query yields no usable packet.
+ */
+#define SIMPLE_CUDA_PROCESSING_DEVICE_SNAPSHOT_V1_BYTES 64u
+typedef int64_t (*SimpleCudaProcessingDeviceSnapshotV1)(int64_t, int64_t, int64_t);
+
+/* Optional provider symbol simple_cuda_processing_buffer_attempt_v1. The
+ * loader begins on a dedicated native thread with no current context. A call
+ * with bytes == 0 retries only cleanup on that thread and provider generation.
+ * Any nonzero handle remains owned by the host after a failed callback.
+ */
+typedef struct SimpleCudaProcessingBufferAttemptV1 {
+    uint8_t uuid[16];
+    uint64_t context;
+    uint64_t allocation;
+} SimpleCudaProcessingBufferAttemptV1;
+typedef int64_t (*SimpleCudaProcessingBufferProbeFnV1)(
+    int64_t ordinal, int64_t bytes, SimpleCudaProcessingBufferAttemptV1 *);
+
 enum {
     SIMPLE_GPU_BACKEND_CUDA = 1u,
     SIMPLE_GPU_BACKEND_VULKAN = 2u,

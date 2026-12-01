@@ -1,0 +1,105 @@
+# Compiler and runtime integration from resolved HIR. Arguments are the fixture's declared record and member.
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirField, HirStruct, HirParam, HirCallArg}
+use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, MethodResolution, CollectionBuiltinOperation}
+use compiler.semantics.perf_facts.u32_range_field_identity.{bind_local_u32_range_predicate}
+use compiler.types.type_layout.{layoutattr_default_}
+use compiler.semantics.perf.collection_plan.{admit_collection_u32_range}
+use compiler.semantics.perf.collection_u32_column.{collection_declared_u32_range}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
+use std.common.processing.declared_u32_column.{processing_declared_u32_schema}
+use std.common.crypto.sha256.{sha256_text}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnScanOwner}
+
+fn bind_source(kind: HirExprKind) -> HirExpr:
+    val span = Span.empty()
+    HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+
+fn declared_u32(name: text, id: i64, volatile: bool, fixed: bool) -> HirField:
+    val span = Span.empty()
+    HirField(symbol: SymbolId(id: id), name: name,
+        type_: HirType(kind: HirTypeKind.Int(32, false), span: span),
+        has_default: false, default: bind_source(HirExprKind.NilLit),
+        visibility: Visibility.Public, is_public: true,
+        is_volatile: volatile, has_bits_attr: false, bits_width: 0,
+        has_fixed_address: fixed, fixed_address: 0, span: span)
+
+fn select_field(row: SymbolId, name: text) -> HirExpr:
+    bind_source(HirExprKind.Field(bind_source(HirExprKind.Var(row)), name, None))
+
+fn range_condition(lower: HirExpr, upper: HirExpr, minimum: HirExpr) -> HirExpr:
+    val maximum = bind_source(HirExprKind.IntLit(4294967295, Some("u32")))
+    val from = bind_source(HirExprKind.Binary(HirBinOp.LtEq, minimum, lower))
+    val to = bind_source(HirExprKind.Binary(HirBinOp.LtEq, upper, maximum))
+    bind_source(HirExprKind.Binary(HirBinOp.And, from, to))
+
+fn range_record(owner: SymbolId, fields: [HirField]) -> HirStruct:
+    HirStruct(symbol: owner, name: "Row", type_params: [], fields: fields,
+        visibility: Visibility.Public, is_public: true, has_doc_comment: false,
+        doc_comment: "", span: Span.empty(), has_layout_attr: false,
+        layout_attr: layoutattr_default_(), has_platform_attr: false,
+        platform_has_error: false, platform_has_warning: false,
+        platform_diagnostic_message: "", platform_diagnostic_line: 0,
+        is_generic_template: false, has_specialization_of: false,
+        specialization_of: "", type_bindings: {})
+
+fn filter_call(row: SymbolId, owner: SymbolId, predicate: HirExpr,
+               captures: [SymbolId]) -> HirExpr:
+    val span = Span.empty()
+    val row_type = HirType(kind: HirTypeKind.Named(owner, []), span: span)
+    val array_type = HirType(kind: HirTypeKind.Array(row_type, None), span: span)
+    val source = HirExpr(kind: HirExprKind.Var(SymbolId(id: 30)),
+        type_: array_type, has_type_: true, span: span)
+    val param = HirParam(symbol: row, name: "row", type_: row_type, has_default: false,
+        default: bind_source(HirExprKind.NilLit), span: span, is_mutable: false)
+    val callback = bind_source(HirExprKind.Lambda([param], predicate, captures))
+    val arg = HirCallArg(has_name: false, name: "", value: callback, span: span)
+    HirExpr(kind: HirExprKind.MethodCall(source, "filter", [arg],
+        MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayFilter)),
+        has_type_: true, type_: array_type, span: span)
+
+fn main() -> i32:
+    val record = SymbolId(id: 19)
+    val row = SymbolId(id: 10)
+    val fields = [declared_u32("points", 21, false, false), declared_u32("rank", 22, false, false)]
+    val structs = {record: range_record(record, fields)}
+    val points = select_field(row, "points")
+    val low = bind_source(HirExprKind.IntLit(12, Some("u32")))
+    val body = bind_local_u32_range_predicate(range_condition(points, points, low), row, fields).unwrap()
+    val plan = admit_collection_u32_range(filter_call(row, record, body, []), SymbolId(id: 40), "test-v1", structs).unwrap()
+
+    val artifact = sha256_text("declared-u32-column HIR fixture v1")
+    val module_path = "test/fixture.spl"
+    val descriptor = collection_declared_u32_range(plan, module_path, artifact, structs).unwrap()
+    if descriptor.member != "points" or descriptor.minimum != 12u32 or descriptor.maximum != 0xffffffffu32: return 1
+    val other_fields = [declared_u32("points", 22, false, false), declared_u32("rank", 21, false, false)]
+    if collection_declared_u32_range(plan, module_path, artifact, {record: range_record(record, other_fields)}).is_ok(): return 2
+    if collection_declared_u32_range(plan, module_path, "", structs).is_ok(): return 3
+
+    var executor = ConfiguredSosixProcessingExecutor.open(
+        SosixCapabilityRef(slot: 10, generation: 1), ProcessingBackendProfile.CpuReference, 2).unwrap()
+    # The column provider independently identifies its member and owning artifact.
+    val projection_schema = processing_declared_u32_schema(module_path, artifact, record.id).unwrap()
+    var wrong = ProcessingU32ColumnScanOwner.attach(executor, projection_schema, "rank").unwrap()
+    val rank_values = wrong.publish(100, [100u32, 3u32]).unwrap()
+    if wrong.prepare_declared(rank_values, descriptor).is_ok(): return 4
+    if not wrong.shutdown(): return 5
+    var current = ProcessingU32ColumnScanOwner.attach(executor, projection_schema, "points").unwrap()
+    val snapshot = current.publish(100, [1u32, 12u32, 9u32, 0xffffffffu32]).unwrap()
+    val revised = collection_declared_u32_range(plan, module_path, sha256_text("other artifact"), structs).unwrap()
+    if current.prepare_declared(snapshot, revised).is_ok(): return 6
+    val prepared = current.prepare_declared(snapshot, descriptor).unwrap()
+    val ticket = current.submit(prepared).unwrap()
+    match current.observe(ticket):
+        case Ok(ProcessingObservation.Terminal(_)): pass
+        case _: return 9
+    val output = current.take_rows(ticket).unwrap()
+    if output.rows.len() != 2 or output.rows[0] != 101 or output.rows[1] != 103: return 7
+    if not current.shutdown() or not executor.shutdown(): return 8
+    print("PASS canonical CollectionPlan declaration and bounds onto a borrowed SOSIX column executor")
+    0

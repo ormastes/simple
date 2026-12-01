@@ -1,0 +1,559 @@
+# JsString — JavaScript code-unit string over validated UTF-8 text.
+#
+# Design: doc/05_design/lib/text_i18n/web_utf8_text_and_js_code_unit_string.md
+#
+# A JS value type, not a text object. A well-formed string keeps its content
+# in `wf` (ordinary validated UTF-8 `text`, shared with the DOM and Simple
+# code). Only a string holding a lone surrogate keeps UTF-16 code units in
+# `units`. Canonical form: `shape` is IllFormed exactly when the content has a
+# lone surrogate, so two equal strings always have the same representation.
+#
+# Indexing by code unit:
+#   Ascii      unit index == byte offset
+#   Bmp        unit index == code-point index; the runtime's own index for
+#              short strings, checkpoints from JS_STRING_BMP_MARK_MIN units
+#   Astral     checkpoints
+#   IllFormed  `units[i]`
+#
+# `marks` holds one checkpoint every JS_STRING_MARK_STEP code units.
+# Checkpoint k describes code unit k * JS_STRING_MARK_STEP and is stored as
+# `byte_offset * 2 + low`: `byte_offset` is the start of the character that
+# holds that unit, and `low` is 1 when the unit is the low surrogate of that
+# (4-byte) character.
+
+use std.common.encoding.utf8.{text_codepoints, char_from_codepoint}
+
+val JS_STRING_MARK_STEP = 16
+val JS_STRING_BMP_MARK_MIN = 65536
+
+enum JsStringShape:
+    Ascii
+    Bmp
+    Astral
+    IllFormed
+
+struct JsString:
+    wf: text
+    units: [u16]
+    unit_len: i64
+    shape: JsStringShape
+    marks: [i64]
+
+struct JsStringScan:
+    marks: [i64]
+    unit_len: i64
+    astral: i64
+
+fn _is_high(u: i64) -> bool:
+    u >= 0xD800 and u <= 0xDBFF
+
+fn _is_low(u: i64) -> bool:
+    u >= 0xDC00 and u <= 0xDFFF
+
+fn _shape_rank(shape: JsStringShape) -> i64:
+    match shape:
+        JsStringShape.Ascii: 0
+        JsStringShape.Bmp: 1
+        JsStringShape.Astral: 2
+        JsStringShape.IllFormed: 3
+
+fn _lead_width(b: i64) -> i64:
+    if b < 0x80:
+        return 1
+    if b < 0xE0:
+        return 2
+    if b < 0xF0:
+        return 3
+    4
+
+fn _decode_at(t: text, off: i64, width: i64) -> i64:
+    val b0 = t.byte_at(off)
+    if width == 1:
+        return b0
+    if width == 2:
+        return ((b0 - 0xC0) * 64) + (t.byte_at(off + 1) - 0x80)
+    if width == 3:
+        return ((b0 - 0xE0) * 4096) + ((t.byte_at(off + 1) - 0x80) * 64) + (t.byte_at(off + 2) - 0x80)
+    ((b0 - 0xF0) * 262144) + ((t.byte_at(off + 1) - 0x80) * 4096) + ((t.byte_at(off + 2) - 0x80) * 64) + (t.byte_at(off + 3) - 0x80)
+
+fn _scan(t: text, byte_base: i64, unit_base: i64, have: i64, want_marks: bool) -> JsStringScan:
+    """Walk `t` once, one step per character. Counts code units and 4-byte
+    characters and returns the checkpoints that fall inside `t`, as if `t`
+    started at byte `byte_base` and code unit `unit_base` of a longer string
+    that already has `have` checkpoints. With `want_marks` false it only counts."""
+    var out: [i64] = []
+    var next_unit = have * JS_STRING_MARK_STEP
+    var u = unit_base
+    var astral = 0
+    var off = 0
+    val n = t.byte_len()
+    while off < n:
+        val width = _lead_width(t.byte_at(off))
+        var span = 1
+        if width == 4:
+            span = 2
+            astral = astral + 1
+        while want_marks and next_unit < u + span:
+            out.push(((byte_base + off) * 2) + (next_unit - u))
+            next_unit = next_unit + JS_STRING_MARK_STEP
+        u = u + span
+        off = off + width
+    JsStringScan(marks: out, unit_len: u - unit_base, astral: astral)
+
+fn _ascii_marks(byte_base: i64, unit_base: i64, unit_len: i64, have: i64) -> [i64]:
+    """Checkpoints for an ASCII run, without reading it."""
+    var out: [i64] = []
+    var next_unit = have * JS_STRING_MARK_STEP
+    while next_unit < unit_base + unit_len:
+        out.push((byte_base + (next_unit - unit_base)) * 2)
+        next_unit = next_unit + JS_STRING_MARK_STEP
+    out
+
+fn _marks_for(s: JsString, byte_base: i64, unit_base: i64, have: i64) -> [i64]:
+    """The checkpoints `s` contributes at that position."""
+    match s.shape:
+        JsStringShape.Ascii:
+            return _ascii_marks(byte_base, unit_base, s.unit_len, have)
+        _:
+            return _scan(s.wf, byte_base, unit_base, have, true).marks
+
+fn _empty() -> JsString:
+    JsString(wf: "", units: [], unit_len: 0, shape: JsStringShape.Ascii, marks: [])
+
+# reason: the JS engine and the DOM hand over and take back ordinary validated UTF-8 text here; this is the text boundary of the type, there is no narrower domain
+# @allow(primitive_api)
+pub fn js_string_from_text(t: text) -> JsString:
+    """Wrap validated UTF-8 text. No scan for ASCII; one counting pass for
+    non-ASCII text, and a second pass when the string keeps checkpoints."""
+    val bytes = t.byte_len()
+    val chars = t.len()
+    if bytes == chars:
+        return JsString(wf: t, units: [], unit_len: bytes, shape: JsStringShape.Ascii, marks: [])
+    # Only 4-byte characters take two code units, and the byte and character
+    # counts alone do not say whether there are any, so count first. The
+    # checkpoints are built in a second pass only for a string that keeps them.
+    val counted = _scan(t, 0, 0, 0, false)
+    if counted.astral == 0 and chars < JS_STRING_BMP_MARK_MIN:
+        return JsString(wf: t, units: [], unit_len: chars, shape: JsStringShape.Bmp, marks: [])
+    val scan = _scan(t, 0, 0, 0, true)
+    if scan.astral > 0:
+        return JsString(wf: t, units: [], unit_len: scan.unit_len, shape: JsStringShape.Astral, marks: scan.marks)
+    JsString(wf: t, units: [], unit_len: chars, shape: JsStringShape.Bmp, marks: scan.marks)
+
+fn _units_of(s: JsString) -> [u16]:
+    """All code units as an array. O(n); used only when joining with an
+    ill-formed string."""
+    match s.shape:
+        JsStringShape.IllFormed:
+            return s.units
+        _:
+            val cps = text_codepoints(s.wf)
+            var out: [u16] = []
+            var i = 0
+            while i < cps.len():
+                val cp = cps[i]
+                if cp >= 0x10000:
+                    val v = cp - 0x10000
+                    out.push((0xD800 + (v / 1024)) as u16)
+                    out.push((0xDC00 + (v % 1024)) as u16)
+                else:
+                    out.push(cp as u16)
+                i = i + 1
+            return out
+
+# reason: UTF-16 code units are the ECMAScript string element type; [u16] is the unit array the design fixes
+# @allow(primitive_api)
+pub fn js_string_from_units(units: [u16]) -> JsString:
+    """Build from UTF-16 code units. Pairs join; a string with no lone
+    surrogate becomes text."""
+    var parts: [text] = []
+    var lone = false
+    var i = 0
+    val n = units.len()
+    while i < n and not lone:
+        val u = units[i] as i64
+        if _is_high(u):
+            if i + 1 < n and _is_low(units[i + 1] as i64):
+                val cp = 0x10000 + ((u - 0xD800) * 1024) + ((units[i + 1] as i64) - 0xDC00)
+                parts.push(char_from_codepoint(cp))
+                i = i + 2
+            else:
+                lone = true
+        else if _is_low(u):
+            lone = true
+        else:
+            parts.push(char_from_codepoint(u))
+            i = i + 1
+    if lone:
+        return JsString(wf: "", units: units, unit_len: n, shape: JsStringShape.IllFormed, marks: [])
+    js_string_from_text(parts.join(""))
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_string_length(s: JsString) -> i64:
+    s.unit_len
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_string_is_well_formed(s: JsString) -> bool:
+    _shape_rank(s.shape) < 3
+
+fn _seek(s: JsString, index: i64) -> i64:
+    """For a string with checkpoints and 0 <= index <= unit_len:
+    `byte_offset * 2 + low` of the character holding code unit `index` (the
+    encoding of a checkpoint). index == unit_len gives the end of the text."""
+    if index >= s.unit_len:
+        return s.wf.byte_len() * 2
+    val k = index / JS_STRING_MARK_STEP
+    val mark = s.marks[k]
+    var off = mark / 2
+    var u = (k * JS_STRING_MARK_STEP) - (mark % 2)
+    var found = -1
+    while found < 0:
+        val width = _lead_width(s.wf.byte_at(off))
+        val span = if width == 4: 2 else: 1
+        if index < u + span:
+            found = (off * 2) + (index - u)
+        u = u + span
+        off = off + width
+    found
+
+fn _units_before(s: JsString, byte_off: i64) -> i64:
+    """For a string with checkpoints: code units before the character boundary
+    at `byte_off`. Binary search over the checkpoints, then a short walk."""
+    var lo = 0
+    var hi = s.marks.len() - 1
+    while lo < hi:
+        val mid = (lo + hi + 1) / 2
+        if s.marks[mid] / 2 <= byte_off:
+            lo = mid
+        else:
+            hi = mid - 1
+    val mark = s.marks[lo]
+    var off = mark / 2
+    var u = (lo * JS_STRING_MARK_STEP) - (mark % 2)
+    while off < byte_off:
+        val width = _lead_width(s.wf.byte_at(off))
+        u = u + (if width == 4: 2 else: 1)
+        off = off + width
+    u
+
+fn _unit_at_marked(s: JsString, index: i64) -> i64:
+    val pos = _seek(s, index)
+    val off = pos / 2
+    val width = _lead_width(s.wf.byte_at(off))
+    val cp = _decode_at(s.wf, off, width)
+    if width < 4:
+        return cp
+    val v = cp - 0x10000
+    if pos % 2 == 1:
+        return 0xDC00 + (v % 1024)
+    0xD800 + (v / 1024)
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_string_unit_at(s: JsString, index: i64) -> i64:
+    """Code unit at `index`, or -1 when out of range."""
+    if index < 0 or index >= s.unit_len:
+        return -1
+    match s.shape:
+        JsStringShape.Ascii:
+            return s.wf.byte_at(index)
+        JsStringShape.Bmp:
+            if s.marks.len() > 0:
+                return _unit_at_marked(s, index)
+            return s.wf.char_code_at(index)
+        JsStringShape.IllFormed:
+            return s.units[index] as i64
+        JsStringShape.Astral:
+            return _unit_at_marked(s, index)
+
+pub fn js_string_concat(a: JsString, b: JsString) -> JsString:
+    val ra = _shape_rank(a.shape)
+    val rb = _shape_rank(b.shape)
+    if ra < 3 and rb < 3:
+        # Two well-formed strings cannot create or destroy a surrogate pair.
+        val unit_len = a.unit_len + b.unit_len
+        val shape = if ra >= rb: a.shape else: b.shape
+        val rank = if ra >= rb: ra else: rb
+        val marked = rank == 2 or (rank == 1 and (a.marks.len() > 0 or unit_len >= JS_STRING_BMP_MARK_MIN))
+        if not marked:
+            return JsString(wf: a.wf + b.wf, units: [], unit_len: unit_len, shape: shape, marks: [])
+        # The result gets its own checkpoint array. A direct initialiser
+        # copies; binding the array through an `if` expression aliases the
+        # source on the seed JIT, and a push then lands in `a.marks` itself:
+        # doc/08_tracking/bug/jit_if_expression_array_aliases_source_2026-12-01.md
+        var marks: [i64] = a.marks
+        if marks.len() == 0:
+            for m in _marks_for(a, 0, 0, 0):
+                marks.push(m)
+        val have = marks.len()
+        for m in _marks_for(b, a.wf.byte_len(), a.unit_len, have):
+            marks.push(m)
+        return JsString(wf: a.wf + b.wf, units: [], unit_len: unit_len, shape: shape, marks: marks)
+    var joined: [u16] = []
+    for u in _units_of(a):
+        joined.push(u)
+    for u in _units_of(b):
+        joined.push(u)
+    js_string_from_units(joined)
+
+fn _unit_range(s: JsString, a: i64, b: i64) -> [u16]:
+    var part: [u16] = []
+    var i = a
+    while i < b:
+        part.push(js_string_unit_at(s, i) as u16)
+        i = i + 1
+    part
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_string_slice(s: JsString, start: i64, end: i64) -> JsString:
+    """Units in [start, end), both clamped to the string."""
+    var a = start
+    var b = end
+    if a < 0:
+        a = 0
+    if b > s.unit_len:
+        b = s.unit_len
+    if a >= b:
+        return _empty()
+    match s.shape:
+        JsStringShape.Ascii:
+            return JsString(wf: s.wf.substring(a, b), units: [], unit_len: b - a, shape: JsStringShape.Ascii, marks: [])
+        JsStringShape.IllFormed:
+            var part: [u16] = []
+            var i = a
+            while i < b:
+                part.push(s.units[i])
+                i = i + 1
+            return js_string_from_units(part)
+        _:
+            if s.marks.len() == 0:
+                return js_string_from_text(s.wf[a:b])
+            val pa = _seek(s, a)
+            val pb = _seek(s, b)
+            if pa % 2 == 0 and pb % 2 == 0:
+                return js_string_from_text(s.wf.substring(pa / 2, pb / 2))
+            # A cut inside a surrogate pair: the result has a lone surrogate.
+            return js_string_from_units(_unit_range(s, a, b))
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_string_equals(a: JsString, b: JsString) -> bool:
+    if a.unit_len != b.unit_len:
+        return false
+    val ra = _shape_rank(a.shape)
+    if ra != _shape_rank(b.shape):
+        return false
+    if ra < 3:
+        return a.wf == b.wf
+    var i = 0
+    while i < a.unit_len:
+        if a.units[i] != b.units[i]:
+            return false
+        i = i + 1
+    true
+
+fn _compare_units(a: JsString, b: JsString) -> i64:
+    var i = 0
+    while i < a.unit_len and i < b.unit_len:
+        val ua = js_string_unit_at(a, i)
+        val ub = js_string_unit_at(b, i)
+        if ua < ub:
+            return -1
+        if ua > ub:
+            return 1
+        i = i + 1
+    if a.unit_len < b.unit_len:
+        return -1
+    if a.unit_len > b.unit_len:
+        return 1
+    0
+
+fn _first_diff(a: text, b: text) -> i64:
+    """Byte offset of the first difference, or the shorter length. Whole
+    blocks are compared by the runtime; at most 128 bytes are read one by one."""
+    val na = a.byte_len()
+    val nb = b.byte_len()
+    val n = if na < nb: na else: nb
+    var i = 0
+    while i + 4096 <= n and a.substring(i, i + 4096) == b.substring(i, i + 4096):
+        i = i + 4096
+    while i + 64 <= n and a.substring(i, i + 64) == b.substring(i, i + 64):
+        i = i + 64
+    while i < n and a.byte_at(i) == b.byte_at(i):
+        i = i + 1
+    i
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_string_compare(a: JsString, b: JsString) -> i64:
+    """-1, 0 or 1 by UTF-16 code unit order."""
+    val ra = _shape_rank(a.shape)
+    val rb = _shape_rank(b.shape)
+    if ra == 3 or rb == 3:
+        return _compare_units(a, b)
+    if a.wf == b.wf:
+        return 0
+    val byte_less = a.wf < b.wf
+    if ra == 2 or rb == 2:
+        # UTF-8 byte order is code-point order. It differs from code-unit
+        # order in one case: at the first difference, a character above U+FFFF
+        # (lead byte F0..F4, first unit D800..DBFF) sorts before one in
+        # U+E000..U+FFFF (lead byte EE..EF). Those two lead bytes differ, so
+        # the first differing byte is the lead byte of both characters.
+        val i = _first_diff(a.wf, b.wf)
+        if i < a.wf.byte_len() and i < b.wf.byte_len():
+            val ba = a.wf.byte_at(i)
+            val bb = b.wf.byte_at(i)
+            if ba >= 0xF0 and bb >= 0xEE and bb < 0xF0:
+                return -1
+            if bb >= 0xF0 and ba >= 0xEE and ba < 0xF0:
+                return 1
+    if byte_less:
+        return -1
+    1
+
+fn _index_of_units(s: JsString, needle: JsString, from: i64) -> i64:
+    var start = from
+    val n = needle.unit_len
+    while start + n <= s.unit_len:
+        var j = 0
+        while j < n and js_string_unit_at(s, start + j) == js_string_unit_at(needle, j):
+            j = j + 1
+        if j == n:
+            return start
+        start = start + 1
+    -1
+
+fn _byte_to_unit_offset(s: JsString, rs: i64, marked: bool, byte_off: i64) -> i64:
+    if marked:
+        return _units_before(s, byte_off)
+    if rs == 1:
+        return s.wf.substring(0, byte_off).len()
+    byte_off
+
+fn _last_index_of_units(s: JsString, needle: JsString, max_start: i64) -> i64:
+    val n = needle.unit_len
+    var start = max_start
+    while start >= 0:
+        var j = 0
+        while j < n and js_string_unit_at(s, start + j) == js_string_unit_at(needle, j):
+            j = j + 1
+        if j == n:
+            return start
+        start = start - 1
+    -1
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_string_index_of(s: JsString, needle: JsString, from: i64) -> i64:
+    """First unit index at or after `from` where `needle` occurs, or -1.
+    An empty needle is found at `from`, clamped to the length."""
+    var start = from
+    if start < 0:
+        start = 0
+    if needle.unit_len == 0:
+        if start > s.unit_len:
+            return s.unit_len
+        return start
+    if start + needle.unit_len > s.unit_len:
+        return -1
+    val rs = _shape_rank(s.shape)
+    val rn = _shape_rank(needle.shape)
+    if rs == 3 or rn == 3:
+        return _index_of_units(s, needle, start)
+    if rn > rs:
+        # A needle with a wider character than anything in `s` cannot occur.
+        return -1
+    # Both well-formed: a code-unit match is a UTF-8 byte match on character
+    # boundaries, so search bytes and convert the offsets.
+    val marked = s.marks.len() > 0
+    var byte_from = start
+    if marked:
+        val pos = _seek(s, start)
+        byte_from = pos / 2
+        if pos % 2 == 1:
+            # `from` points at a low surrogate; a well-formed needle cannot
+            # start there, so begin at the next character.
+            byte_from = byte_from + 4
+    else if rs == 1:
+        byte_from = s.wf[0:start].byte_len()
+    val total = s.wf.byte_len()
+    val found = s.wf.substring(byte_from, total).index_of(needle.wf) ?? -1
+    if found < 0:
+        return -1
+    _byte_to_unit_offset(s, rs, marked, byte_from + found)
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_string_last_index_of(s: JsString, needle: JsString, from: i64) -> i64:
+    """Last unit index at or before `from` where `needle` occurs, or -1.
+    An empty needle is found at `from`, clamped to [0, unit_len]."""
+    var pos = from
+    if pos < 0:
+        pos = 0
+    if needle.unit_len == 0:
+        if pos > s.unit_len:
+            return s.unit_len
+        return pos
+    var max_start = s.unit_len - needle.unit_len
+    if max_start < 0:
+        return -1
+    if pos < max_start:
+        max_start = pos
+    val rs = _shape_rank(s.shape)
+    val rn = _shape_rank(needle.shape)
+    if rs == 3 or rn == 3:
+        return _last_index_of_units(s, needle, max_start)
+    if rn > rs:
+        return -1
+    val total = s.wf.byte_len()
+    val nb = needle.wf.byte_len()
+    if nb > total:
+        return -1
+    val marked = s.marks.len() > 0
+    var byte_start = max_start
+    if marked:
+        byte_start = _seek(s, max_start) / 2
+    else if rs == 1:
+        byte_start = s.wf[0:max_start].byte_len()
+    if byte_start > total - nb:
+        byte_start = total - nb
+    val first_b = needle.wf.byte_at(0)
+    var b = byte_start
+    while b >= 0:
+        if s.wf.byte_at(b) == first_b and s.wf.substring(b, b + nb) == needle.wf:
+            return _byte_to_unit_offset(s, rs, marked, b)
+        b = b - 1
+    -1
+
+# reason: the JS engine and the DOM hand over and take back ordinary validated UTF-8 text here; this is the text boundary of the type, there is no narrower domain
+# @allow(primitive_api)
+pub fn js_string_to_text_lossy(s: JsString) -> text:
+    """The text value; each lone surrogate becomes U+FFFD."""
+    if _shape_rank(s.shape) < 3:
+        return s.wf
+    var parts: [text] = []
+    var i = 0
+    val n = s.units.len()
+    while i < n:
+        val u = s.units[i] as i64
+        if _is_high(u) and i + 1 < n and _is_low(s.units[i + 1] as i64):
+            parts.push(char_from_codepoint(0x10000 + ((u - 0xD800) * 1024) + ((s.units[i + 1] as i64) - 0xDC00)))
+            i = i + 2
+        else if _is_high(u) or _is_low(u):
+            parts.push(char_from_codepoint(0xFFFD))
+            i = i + 1
+        else:
+            parts.push(char_from_codepoint(u))
+            i = i + 1
+    parts.join("")
+
+pub fn js_string_to_text(s: JsString) -> Result<text, text>:
+    """The text value, or an error when the string has a lone surrogate and
+    so has no UTF-8 form."""
+    if _shape_rank(s.shape) < 3:
+        return Ok(s.wf)
+    Err("JsString holds a lone surrogate and has no UTF-8 text form")

@@ -1300,6 +1300,22 @@ fn compile_inline_array_get<M: Module>(
         let slot_offset = builder.ins().ishl_imm(normalized_index, 3);
         let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
         let raw_word = builder.ins().load(types::I64, MemFlags::new(), slot_ptr, 0);
+        // A packed `[f64]` array (flag 0x80, always with 0x10) holds raw
+        // doubles, not integer words: a generic read hands out a boxed float,
+        // exactly as the runtime `rt_array_get` does. Tested FIRST.
+        let f64_block = builder.create_block();
+        let int_block = builder.create_block();
+        let is_f64_packed = f64_packed_condition(builder, ptr_bits);
+        builder.ins().brif(is_f64_packed, f64_block, &[], int_block, &[]);
+        builder.seal_block(words_block);
+        builder.set_cold_block(f64_block);
+        builder.switch_to_block(f64_block);
+        let raw_f64 = builder.ins().bitcast(types::F64, MemFlags::new(), raw_word);
+        let boxed_f64 = call_runtime_1(ctx, builder, "rt_value_float", raw_f64);
+        builder.ins().jump(done_block, &[boxed_f64]);
+        builder.seal_block(f64_block);
+        builder.switch_to_block(int_block);
+        let words_block = int_block;
         let tagged = builder.ins().ishl_imm(raw_word, 3);
         let round_trip = builder.ins().sshr_imm(tagged, 3);
         let fits = builder.ins().icmp(IntCC::Equal, round_trip, raw_word);
@@ -1503,6 +1519,11 @@ fn compile_inline_array_set<M: Module>(
         let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);
         let value_tag = builder.ins().band(value, tag_mask);
         let is_inline_int = builder.ins().icmp_imm(IntCC::Equal, value_tag, 0);
+        // A packed `[f64]` array (flag 0x80, always with 0x10) never takes the
+        // raw integer-word store: every generic write goes to `rt_array_set`,
+        // which unboxes a float and traps on anything else.
+        let is_f64_packed = f64_packed_condition(builder, ptr_bits);
+        let is_inline_int = builder.ins().band_not(is_inline_int, is_f64_packed);
         let inline_block = builder.create_block();
         let wide_block = builder.create_block();
         builder.ins().brif(is_inline_int, inline_block, &[], wide_block, &[]);
@@ -2515,6 +2536,15 @@ fn byte_packed_condition(builder: &mut FunctionBuilder, header_ptr: Value) -> Va
     let flags = builder.ins().load(types::I8, MemFlags::new(), header_ptr, 1);
     let flags64 = builder.ins().uextend(types::I64, flags);
     let packed = builder.ins().band_imm(flags64, 0x08);
+    builder.ins().icmp_imm(IntCC::NotEqual, packed, 0)
+}
+
+/// Packed `[f64]` layout bit (`gc_flags::F64_PACKED`, 0x80): `data` holds raw
+/// doubles. Always set together with the word-packed bit 0x10.
+fn f64_packed_condition(builder: &mut FunctionBuilder, header_ptr: Value) -> Value {
+    let flags = builder.ins().load(types::I8, MemFlags::new(), header_ptr, 1);
+    let flags64 = builder.ins().uextend(types::I64, flags);
+    let packed = builder.ins().band_imm(flags64, 0x80);
     builder.ins().icmp_imm(IntCC::NotEqual, packed, 0)
 }
 
@@ -4622,7 +4652,21 @@ pub fn compile_call<M: Module>(
             };
             arg_vals.push(val);
         }
-        let arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
+        let mut arg_vals = reinterpret_float_bit_args(ctx, builder, args, arg_vals);
+        // The packed `[f64]` store/push take a raw double. MIR only emits them
+        // for a statically-f64 value, so an i64 here is that double's bit
+        // pattern (an untyped cross-block value): bitcast it, as BoxFloat does,
+        // rather than letting signature adaptation value-convert the bits.
+        let raw_f64_arg = match sffi_name {
+            "rt_typed_f64_set" => Some(2),
+            "rt_typed_f64_push" => Some(1),
+            _ => None,
+        };
+        if let Some(val) = raw_f64_arg.and_then(|i| arg_vals.get_mut(i)) {
+            if builder.func.dfg.value_type(*val) == types::I64 {
+                *val = builder.ins().bitcast(types::F64, MemFlags::new(), *val);
+            }
+        }
 
         // Expand text RuntimeValue arguments for C-ABI SFFI calls.
         // Two modes: (ptr, len) for Rust-style APIs, or ptr-only for C-string APIs.

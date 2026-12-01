@@ -262,7 +262,7 @@ grep -Fq '"$bootstrap_stage3_platform"' scripts/check/lib/bootstrap-stage3/manif
   fail "manifest verification does not replay the recorded Rust target"
 grep -Fq 'x86_64-pc-windows-msvc' scripts/check/lib/bootstrap-stage3/self-test.shs ||
   fail "MSVC authority fingerprint self-test missing"
-if grep -Eq 'choco install llvm|LLVM_SYS_180_PREFIX|--backend=llvm' "${windows_workflow}"; then
+if grep -Eq -- "choco install llvm|LLVM_SYS_180_PREFIX|--backend(=|[[:blank:]]+)[\"']?llvm([^[:alnum:]_-]|$)" "${windows_workflow}"; then
   fail "Windows workflow still provisions or selects unsupported LLVM"
 fi
 release_windows_steps="$(
@@ -499,9 +499,34 @@ fi
 [ "$(grep -Fc "'.github/workflows/simple-llvm-cross.yml'" "${multiplatform}")" -eq 2 ] || fail "retired LLVM cross workflow restoration trigger missing"
 [ "$(grep -Fc "'.github/workflows/baremetal-tests.yml'" "${multiplatform}")" -eq 2 ] || fail "Cortex-M33 workflow contract trigger missing"
 [ "$(grep -Fc "'.github/workflows/freebsd-build.yml'" "${multiplatform}")" -eq 2 ] || fail "FreeBSD workflow trigger missing"
-if grep -Fq 'simple-llvm-cross.yml' .github/workflows/release.yml README.md; then
-  fail "release surfaces still reference retired LLVM cross workflow"
+if grep -Eq 'simple-llvm-cross\.yml|llvm-toolchain-diagnostics\.yml' .github/workflows/release.yml README.md; then
+  fail "release surfaces reference LLVM toolchain diagnostics"
 fi
+runtime_smoke=.github/workflows/linux-selfhosted-runtime-smoke.yml
+for path in 'src/compiler_rust/**' 'src/runtime/**' 'bin/release/**' 'test/ci/normalize_path.spl' 'test/ci/shell_exec.spl'; do
+  [ "$(grep -Fxc "      - '${path}'" "${runtime_smoke}")" -eq 2 ] || fail "Linux self-hosted smoke event triggers missing: ${path}"
+done
+for required in \
+  'sh scripts/ci/provision-cache-writer-runtime.shs' \
+  'test -x bin/simple' \
+  'actual=$(bin/simple run test/ci/normalize_path.spl)' \
+  "test \"\$actual\" = '/usr/bin/local'" \
+  'actual=$(bin/simple run test/ci/shell_exec.spl)' \
+  "test \"\$actual\" = 'test'"; do
+  grep -Fq -- "${required}" "${runtime_smoke}" || fail "Linux self-hosted smoke wiring missing: ${required}"
+done
+if grep -Eq 'continue-on-error:|\|\|[[:space:]]*true|bin/release/simple|target/bootstrap/simple' "${runtime_smoke}"; then
+  fail "Linux self-hosted smoke is optional or uses fallback tooling"
+fi
+llvm_diagnostics=.github/workflows/llvm-toolchain-diagnostics.yml
+for workflow in "${runtime_smoke}" "${llvm_diagnostics}"; do
+  [ "$(grep -Fc "'${workflow}'" "${multiplatform}")" -eq 2 ] || fail "portability contract event triggers missing: ${workflow}"
+done
+[ -f "${llvm_diagnostics}" ] || fail "LLVM toolchain diagnostics workflow missing"
+if grep -Eq 'bin/(release/)?simple|target/bootstrap/simple|name: simple-linux-llvm|continue-on-error:' "${llvm_diagnostics}"; then
+  fail "LLVM toolchain diagnostics use Simple release artifacts or suppress failures"
+fi
+sh scripts/check/check-llvm-cross-preflight-order.shs || fail "LLVM diagnostic preflight wiring"
 baremetal_workflow=.github/workflows/baremetal-tests.yml
 grep -Fq 'run: timeout 30s sh scripts/os/run_simpleos_cortex_m33_qemu.shs --smoke' "${baremetal_workflow}" || fail "Cortex-M33 strict smoke wiring missing"
 if grep -Eq 'continue-on-error:|\|\|[[:space:]]*true|^  (verify-qemu|x86-baremetal|x86_64-baremetal|arm64-baremetal|riscv32-baremetal|riscv64-baremetal|gdb-integration|summary):' "${baremetal_workflow}"; then

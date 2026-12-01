@@ -2,6 +2,9 @@
 # Admission is supplied by the platform loader. This owner validates all
 # evidence before mutation and retains retired generations while pinned.
 
+use std.nogc_sync_mut.io.kernel_image_digest_v1.{kernel_image_digest_v1}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+
 val SIMPLE_GENERATION_OK: i32 = 0
 val SIMPLE_GENERATION_CANDIDATE_INVALID: i32 = 1
 val SIMPLE_GENERATION_ADMISSION_REQUIRED: i32 = 2
@@ -38,6 +41,8 @@ class ProviderGenerationV1:
     pin_count: u64
     active: bool
     retired: bool
+    static_service: u32 = 0u32
+    static_plan: text = ""
 
 class ProviderActivationReceiptV1:
     status: i32
@@ -108,6 +113,49 @@ fn provider_generation_activate_v1(manager: ProviderGenerationManagerV1, candida
     val validation = _candidate_error(candidate)
     if validation.status != SIMPLE_GENERATION_OK:
         return validation
+    _install_generation_v1(manager, candidate, 0u32, "")
+
+# The caller has checked a catalog-owned publication and measured this static
+# executable. Reserve its exact generation; static dispatch has no query address.
+# @allow(primitive_api): preserves the generation-manager handle, epoch and identity fields of its activation receipt
+pub fn provider_generation_issue_static_v1(manager: ProviderGenerationManagerV1,
+        handle: u64, expected_generation: u64, provider: u64, implementation: u64,
+        abi: u64, expected_image: text, plan: text) -> ProviderActivationReceiptV1:
+    if handle == 0u64 or provider == 0u64 or abi == 0u64 or implementation == 0u64 or plan == "" or
+       expected_generation != manager.next_generation or _active_index(manager, handle) >= 0:
+        return _activation_receipt(SIMPLE_GENERATION_CANDIDATE_INVALID, handle, 0, 0, "static-generation-identity-mismatch")
+    val image = kernel_image_digest_v1()
+    if image.is_err() or image.unwrap().sha256 != expected_image:
+        return _activation_receipt(SIMPLE_GENERATION_DIGEST_MISMATCH, handle, 0, 0, "static-generation-image-mismatch")
+    val measured_image = image.unwrap().sha256
+    val candidate = ProviderActivationCandidateV1(provider_handle: handle, provider_identity_digest: provider,
+        implementation_digest: implementation, abi_digest: abi, expected_artifact_digest: measured_image,
+        artifact_digest: measured_image, query_symbol_address: 0, admitted: true, process_callable: false)
+    _install_generation_v1(manager, candidate, SOSIX_ID_PROCESSING_EXECUTE, plan)
+
+# @allow(primitive_api): checks existing generation-manager handles and the SOSIX numeric service ID
+pub fn provider_generation_static_service_matches_v1(manager: ProviderGenerationManagerV1,
+        handle: u64, generation: u64, service: u32, plan: text) -> bool:
+    val index = _active_index(manager, handle)
+    index >= 0 and service != 0u32 and manager.generations[index].generation == generation and
+        manager.generations[index].static_service == service and manager.generations[index].static_plan == plan
+
+# Remove fresh admission while allowing an already pinned generation to drain.
+# @allow(primitive_api): retirement addresses an exact generation-manager handle and epoch and reports whether it retired
+pub fn provider_generation_retire_static_processing_v1(manager: ProviderGenerationManagerV1,
+        handle: u64, generation: u64, plan: text) -> bool:
+    val index = _active_index(manager, handle)
+    if index < 0: return false
+    var row = manager.generations[index]
+    if row.generation != generation or row.static_service != SOSIX_ID_PROCESSING_EXECUTE or row.static_plan != plan:
+        return false
+    row.active = false
+    row.retired = true
+    manager.generations[index] = row
+    true
+
+fn _install_generation_v1(manager: ProviderGenerationManagerV1, candidate: ProviderActivationCandidateV1,
+        service: u32, plan: text) -> ProviderActivationReceiptV1:
     if manager.generations.len() as u64 >= SIMPLE_GENERATION_MAX_GENERATIONS_V1:
         return _activation_receipt(SIMPLE_GENERATION_CAPACITY_EXCEEDED,
             candidate.provider_handle, 0, 0, "generation-capacity-exceeded")
@@ -125,6 +173,7 @@ fn provider_generation_activate_v1(manager: ProviderGenerationManagerV1, candida
         abi_digest: candidate.abi_digest,
         artifact_digest: candidate.artifact_digest,
         query_symbol_address: candidate.query_symbol_address,
+        static_service: service, static_plan: plan,
         pin_count: 0,
         active: true,
         retired: false
@@ -180,6 +229,15 @@ pub fn provider_generation_active_matches_v1(
     val index = _generation_index(manager, handle, generation)
     index >= 0 and manager.generations[index].active and
         manager.generations[index].provider_identity_digest == provider_identity_digest
+
+# @allow(primitive_api): looks up the measured image by the manager row's existing handle, epoch and provider identity
+pub fn provider_generation_active_artifact_sha256_v1(manager: ProviderGenerationManagerV1,
+        handle: u64, generation: u64, provider: u64) -> text?:
+    val index = _active_index(manager, handle)
+    if index < 0: return None
+    val row = manager.generations[index]
+    if row.generation != generation or row.provider_identity_digest != provider: return None
+    Some(row.artifact_digest)
 
 pub fn provider_generation_pin_is_live_v1(
     manager: ProviderGenerationManagerV1, pin: ProviderGenerationPinV1

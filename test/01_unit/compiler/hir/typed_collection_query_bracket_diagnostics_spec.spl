@@ -1,0 +1,47 @@
+# @req DF-01
+
+use std.spec.{describe, it, expect}
+use compiler.common.config.Logger
+use compiler.frontend.frontend.parse_full_frontend
+use compiler.hir.hir_lowering.types.HirLowering
+use compiler.hir.hir_lowering.items.*
+
+fn bracket_lowering_errors(source: text) -> text:
+    val file = "typed_collection_query_bracket_fixture.spl"
+    val declarations = "struct Record:\n    age: i64\n    active: bool\n    score: u32?\n    opted: bool?\n\n"
+    val parsed = parse_full_frontend(declarations + source, file, "typed_collection_query_bracket_fixture", Logger(level: 0))
+    var lowering = HirLowering.with_filename(file)
+    val _ = lowering.lower_module(parsed)
+    var diagnostics = ""
+    for error in lowering.errors:
+        diagnostics = diagnostics + error.message + "\n"
+    diagnostics
+
+describe "typed collection query bracket diagnostics":
+    it "binds a record field and a captured predicate in a chained query":
+        val errors = bracket_lowering_errors("fn selected(rows: [Record], minimum: i64) -> [i64]:\n    rows[(.age >= minimum) and .active][.age]\n")
+        expect(errors).to_equal("")
+
+    it "rejects a field absent from the declared record":
+        val errors = bracket_lowering_errors("fn selected(rows: [Record]) -> [i64]:\n    rows[.unknown]\n")
+        expect(errors).to_contain("field 'unknown' is not a declared record field")
+
+    it "rejects a primitive array as the query receiver":
+        val errors = bracket_lowering_errors("fn selected(rows: [i64]) -> [i64]:\n    rows[.age]\n")
+        expect(errors).to_contain("requires an array with a declared record element type")
+
+    it "rejects comparing a Boolean field to an integer":
+        val errors = bracket_lowering_errors("fn selected(rows: [Record]) -> [Record]:\n    rows[.active >= 18]\n")
+        expect(errors).to_contain("comparison requires compatible primitive operands")
+
+    it "accepts a declared optional primitive presence check in either operand order":
+        expect(bracket_lowering_errors("fn selected(rows: [Record]) -> [Record]:\n    rows[(.score != nil) or (nil == .score)]\n")).to_equal("")
+
+    it "rejects nil ordering, nonoptional fields and comparison to an unwrapped value":
+        for condition in [".age.?", ".score < nil", ".age == nil", ".score == 3u32"]:
+            val errors = bracket_lowering_errors("fn selected(rows: [Record]) -> [Record]:\n    rows[" + condition + "]\n")
+            expect(errors).to_contain("comparison requires compatible primitive operands")
+
+    it "accepts a nullable Boolean with a literal default and rejects a mismatched payload":
+        expect(bracket_lowering_errors("fn selected(rows: [Record]) -> [Record]:\n    rows[.opted ?? true]\n")).to_equal("")
+        expect(bracket_lowering_errors("fn selected(rows: [Record]) -> [Record]:\n    rows[.score ?? false]\n")).to_contain("Boolean predicate")

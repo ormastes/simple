@@ -973,6 +973,12 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_typed_words_i64_set", &[I64, I64, I64], &[I8]),
     RuntimeFuncSpec::new("rt_typed_words_byte_write_trap", &[], &[]),
     RuntimeFuncSpec::new("rt_typed_words_i64_push", &[I64, I64], &[I8]),
+    // Packed `[f64]` lane: raw doubles in and out, raw i64 index.
+    RuntimeFuncSpec::new("rt_array_new_with_cap_f64", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_typed_f64_at", &[I64, I64], &[F64]),
+    RuntimeFuncSpec::new("rt_typed_f64_set", &[I64, I64, F64], &[I8]),
+    RuntimeFuncSpec::new("rt_typed_f64_push", &[I64, F64], &[I8]),
+    RuntimeFuncSpec::new("rt_typed_f64_store_type_trap", &[], &[]),
     RuntimeFuncSpec::new("rt_memory_barrier", &[], &[]),
     RuntimeFuncSpec::new("rt_load_barrier", &[], &[]),
     RuntimeFuncSpec::new("rt_store_barrier", &[], &[]),
@@ -2013,6 +2019,9 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_cuda_device_count", &[], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_get", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_identity", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_processing_device_snapshot_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_processing_buffer_probe_begin_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_processing_buffer_probe_drain_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_name", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_device_compute_capability", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_cuda_vulkan_interop_supported", &[I64], &[I64]),
@@ -2055,6 +2064,11 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_vulkan_selected_device_driver_identity", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_driver_identity_hash", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_identity_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_core_api_versions_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_compute_queue_v1", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_compute_limits_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_selected_device_resource_bounds_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_vulkan_async_session_static_origin_v1", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_fp32_controls_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_selected_device_type", &[], &[I64]),
     RuntimeFuncSpec::new("rt_vulkan_fence_submission_supported", &[], &[I64]),
@@ -2471,6 +2485,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     // doc/08_tracking/bug/seed_file_write_bytes_noop_and_timeout_directive_2026-10-24.md).
     RuntimeFuncSpec::new("rt_io_file_read", &[I64, I64], &[I64]),        // fd, size -> RuntimeValue (array)
     RuntimeFuncSpec::new("rt_io_file_read_all", &[I64], &[I64]),         // fd -> RuntimeValue (array)
+    RuntimeFuncSpec::new("rt_io_file_read_all_binary", &[I64], &[I64]),         // fd -> RuntimeValue (array)
     RuntimeFuncSpec::new("rt_io_file_close", &[I64], &[I8]),             // fd -> bool
     RuntimeFuncSpec::new("rt_io_file_seek", &[I64, I64, I64], &[I64]),   // fd, offset, whence -> pos
     RuntimeFuncSpec::new("rt_io_file_flush", &[I64], &[I8]),             // fd -> bool
@@ -2563,6 +2578,13 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_gpu_provider_capability_bits", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_identity", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_generation", &[I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_mapping_retain_v1", &[I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_mapping_release_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_mapping_selected_identity_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_context_scope_enter_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_context_scope_leave_v1", &[I64, I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_context_create_detached_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("rt_cuda_provider_context_destroy_detached_v1", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_artifact_digest_word", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_path", &[I64], &[I64]),
     RuntimeFuncSpec::new("rt_gpu_provider_unload", &[I64], &[I64]),
@@ -2581,6 +2603,7 @@ pub static RUNTIME_FUNCS: &[RuntimeFuncSpec] = &[
     RuntimeFuncSpec::new("rt_gpu_provider_device_image_authority_word", &[I64, I64, I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlopen", &[I64], &[I64]),
     RuntimeFuncSpec::new("spl_backend_plugin_run_v1", &[I64, I64, I64], &[I64]),
+    RuntimeFuncSpec::new("spl_backend_plugin_describe_v1", &[I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlopen_checked", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlsym", &[I64, I64], &[I64]),
     RuntimeFuncSpec::new("spl_dlsym_checked", &[I64, I64, I64], &[I64]),

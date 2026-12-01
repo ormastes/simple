@@ -1,0 +1,182 @@
+"""Shared word transport for stable group counts over optional U32 keys."""
+
+use std.common.processing.db_group_u32_ir.{
+    PROCESSING_DB_GROUP_U32_MAX_ROWS, ProcessingDbGroupU32Count, ProcessingDbGroupU32CountIr,
+    processing_db_group_u32_count_validation_reason
+}
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_window_u32_word_abi.{processing_db_window_u32_pack_presence}
+
+pub const PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP: i64 = 5
+pub const PROCESSING_DB_GROUP_U32_HEADER_WORDS: i64 = 2
+val _STATUS_OK: u32 = 0u32
+val _STATUS_OUTPUT_LIMIT: u32 = 1u32
+val _STATUS_INVALID_STATE: u32 = 2u32
+
+pub struct ProcessingDbGroupU32WordLayout:
+    # @allow(primitive_api) reason: Sizes the packed presence region in U32 words.
+    mask_words: i64
+    # @allow(primitive_api) reason: Records the number of native hash table slots for dispatch.
+    table_slots: i64
+    # @allow(primitive_api) reason: Indexes the row-to-group mapping in U32 words.
+    row_map_offset: i64
+    # @allow(primitive_api) reason: Indexes the output region in U32 words.
+    output_offset: i64
+    # @allow(primitive_api) reason: Caps the decoded group records before native readback.
+    output_capacity: i64
+    # @allow(primitive_api) reason: Bounds the full native workspace in U32 words.
+    total_words: i64
+
+# [keys | packed key bits | packed value bits | table | row map | output]
+# Table slots contain representative row plus one, first row, row count,
+# and value count. The last slot is reserved for missing keys.
+# @allow(primitive_api) reason: The row extent and group cap determine the native grouping buffer capacity.
+pub fn processing_db_group_u32_word_layout(rows: i64, max_groups: i64) -> Result<ProcessingDbGroupU32WordLayout, text>:
+    if rows < 0 or rows > PROCESSING_DB_GROUP_U32_MAX_ROWS:
+        return Err("db-group-input-limit")
+    if max_groups < 0 or max_groups > PROCESSING_DB_GROUP_U32_MAX_ROWS:
+        return Err("db-group-invalid-output-limit")
+    # Even with N distinct present keys the table remains at most half full.
+    var slots: i64 = 1
+    while slots < 2 * rows:
+        slots = 2 * slots
+    val mask_words = (rows + 31) / 32
+    val row_map_offset = rows + 2 * mask_words + 4 * (slots + 1)
+    val output_offset = row_map_offset + rows
+    val output_capacity = if rows < max_groups: rows else: max_groups
+    val total_words = output_offset + PROCESSING_DB_GROUP_U32_HEADER_WORDS +
+        PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP * output_capacity
+    Ok(ProcessingDbGroupU32WordLayout(mask_words: mask_words, table_slots: slots,
+        row_map_offset: row_map_offset, output_offset: output_offset,
+        output_capacity: output_capacity, total_words: total_words))
+
+# Detach all three payload lanes together at submission. If capacity could
+# truncate the result, count distinct eligible keys on those same copies
+# before the runtime ring allocates a token. Stop at the first excess key.
+pub fn processing_db_group_u32_freeze_and_preflight(ir: ProcessingDbGroupU32CountIr) -> Result<ProcessingDbGroupU32CountIr, text>:
+    val reason = processing_db_group_u32_count_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    val rows = ir.keys.values.len()
+    var keys: [u32] = []
+    var key_present: [bool] = []
+    var value_present: [bool] = []
+    for row in 0..rows:
+        keys.push(ir.keys.values[row])
+        key_present.push(ir.keys.present[row])
+        value_present.push(ir.values_present[row])
+    if ir.max_groups < rows:
+        var seen: Dict<i64, bool> = {}
+        var group_count: i64 = 0
+        for row in 0..rows:
+            val present = key_present[row]
+            if not present and not ir.include_missing_keys: continue
+            val identity = if present: keys[row].to_i64() else: -1
+            if not seen.has(identity):
+                if group_count == ir.max_groups:
+                    return Err("db-group-output-limit")
+                seen[identity] = true
+                group_count = group_count + 1
+    Ok(ProcessingDbGroupU32CountIr(
+        keys: ProcessingDbJoinU32Column(values: keys, present: key_present),
+        values_present: value_present, include_missing_keys: ir.include_missing_keys, max_groups: ir.max_groups))
+
+pub fn processing_db_group_u32_pack_masks(frozen: ProcessingDbGroupU32CountIr) -> [u32]:
+    var masks = processing_db_window_u32_pack_presence(frozen.keys.present)
+    val value_mask = processing_db_window_u32_pack_presence(frozen.values_present)
+    for word in value_mask:
+        masks.push(word)
+    masks
+
+# Distinct needs the first row of each group and has no value column.
+pub fn processing_db_distinct_u32_group_request(ir: ProcessingDbDistinctU32Ir) -> ProcessingDbGroupU32CountIr:
+    var absent: [bool] = []
+    for row in 0..ir.keys.values.len():
+        absent.push(false)
+    ProcessingDbGroupU32CountIr(keys: ir.keys, values_present: absent,
+        include_missing_keys: ir.include_missing, max_groups: ir.max_rows)
+
+pub fn processing_db_distinct_u32_group_rows(groups: [ProcessingDbGroupU32Count]) -> [i64]:
+    var rows: [i64] = []
+    for group in groups:
+        rows.push(group.first_row)
+    rows
+
+pub fn processing_db_distinct_u32_group_error(reason: text) -> text:
+    if reason == "db-group-output-limit": "db-distinct-output-limit" else: reason
+
+# Decode just the header before transferring group records. A capacity
+# failure never exposes the prefix of records already written by the device.
+# @allow(primitive_api) reason: Checks the native group-count header against the submitted extent and cap before readback.
+pub fn processing_db_group_u32_readback_count(header: [u32], rows: i64,
+        output_capacity: i64) -> Result<i64, text>:
+    if header.len() != PROCESSING_DB_GROUP_U32_HEADER_WORDS or rows < 0 or
+       rows > PROCESSING_DB_GROUP_U32_MAX_ROWS or output_capacity < 0 or output_capacity > rows:
+        return Err("db-group-invalid-readback")
+    val status = header[0]
+    val group_count = header[1].to_i64()
+    if status == _STATUS_INVALID_STATE:
+        return Err("db-group-device-invalid-state")
+    if group_count <= rows:
+        if status == _STATUS_OK and group_count <= output_capacity:
+            return Ok(group_count)
+        if status == _STATUS_OUTPUT_LIMIT and group_count > output_capacity:
+            return Err("db-group-output-limit")
+    Err("db-group-invalid-readback")
+
+# Group lanes are key, key-present, first row, row count and present value
+# count. Missing keys must carry a zero key lane. Readback order is by the
+# first input row, regardless of hash placement or thread scheduling.
+# @allow(primitive_api) reason: The validated group count bounds decoding of the native U32 group records.
+pub fn processing_db_group_u32_decode_words(words: [u32], group_count: i64,
+        ir: ProcessingDbGroupU32CountIr) -> Result<[ProcessingDbGroupU32Count], text>:
+    val reason = processing_db_group_u32_count_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    val rows = ir.keys.values.len()
+    if group_count < 0 or group_count > rows or group_count > ir.max_groups or
+       words.len() != group_count * PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP:
+        return Err("db-group-invalid-readback")
+    var groups: [ProcessingDbGroupU32Count] = []
+    var seen: Dict<i64, bool> = {}
+    var previous: i64 = -1
+    var total_rows: i64 = 0
+    var total_values: i64 = 0
+    for group in 0..group_count:
+        val base = group * PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP
+        val key: u32 = words[base]
+        val key_present = words[base + 1]
+        val first = words[base + 2].to_i64()
+        val count = words[base + 3].to_i64()
+        val values = words[base + 4].to_i64()
+        if key_present > 1u32 or first <= previous or first >= rows or
+           count == 0 or count > rows - first or values > count:
+            return Err("db-group-invalid-readback")
+        val present = key_present == 1u32
+        if present != ir.keys.present[first]:
+            return Err("db-group-invalid-readback")
+        if present:
+            if key != ir.keys.values[first]: return Err("db-group-invalid-readback")
+        elif not ir.include_missing_keys or key != 0u32:
+            return Err("db-group-invalid-readback")
+        val identity = if present: key.to_i64() else: -1
+        if seen.has(identity):
+            return Err("db-group-invalid-readback")
+        seen[identity] = true
+        val output_key: u32? = if present: Some(key) else: None
+        groups.push(ProcessingDbGroupU32Count(
+            key: output_key, first_row: first, row_count: count, value_count: values))
+        previous = first
+        total_rows = total_rows + count
+        total_values = total_values + values
+
+    var eligible_rows: i64 = 0
+    var eligible_values: i64 = 0
+    for row in 0..rows:
+        if ir.include_missing_keys or ir.keys.present[row]:
+            eligible_rows = eligible_rows + 1
+            if ir.values_present[row]: eligible_values = eligible_values + 1
+    if total_rows != eligible_rows or total_values != eligible_values:
+        return Err("db-group-invalid-readback")
+    Ok(groups)

@@ -8,12 +8,13 @@ The caller serializes access to the owned slot.
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, sosix_capability_ref_is_valid}
 use std.common.contracts.sosix.operation_v1.{SosixOperationSlot, sosix_operation_slot_new}
 use std.common.contracts.sosix.processing_execution_v1.{
-    ProcessingBinding, ProcessingCompletion, ProcessingObservation, ProcessingTicket,
+    ProcessingTakeDisposition, processing_take_as_result, ProcessingBinding, ProcessingCompletion, ProcessingObservation, ProcessingTicket,
     processing_tickets_match, processing_ticket_snapshot,
     processing_completion_snapshot, processing_slot_snapshot
 }
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
 use std.common.processing.backend_profile.{ProcessingBackendProfile, processing_backend_uses_vulkan_ring}
+use std.gc_async_mut.processing.tile_aot_call_v1.{ProcessingTileAotInvocationV1}
 use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
 use std.gc_async_mut.processing.prepared_backend.{
     PreparedProcessingExecutor, PreparedProcessingPlan, ProcessingBackendCompleted,
@@ -29,16 +30,21 @@ class ProcessingSosixExecutor:
 
     # @allow(primitive_api) slot_index is the index allocated by the SOSIX owner.
     static fn open(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
-            slot_index: u32) -> Result<ProcessingSosixExecutor, text>:
+            slot_index: u32, required_aot: ProcessingTileAotInvocationV1? = None,
+            expected_cuda_identity: i64 = 0) -> Result<ProcessingSosixExecutor, text>:
         if processing_backend_uses_vulkan_ring(profile):
             return Err("processing-profile-requires-vulkan-owner")
+        if required_aot.is_some() and profile != ProcessingBackendProfile.CudaStrict and profile != ProcessingBackendProfile.CudaHybrid:
+            return Err("tile-aot-required-cuda-profile")
+        if expected_cuda_identity < 0:
+            return Err("tile-aot-cuda-device-identity-required")
         if not sosix_capability_ref_is_valid(session):
             return Err("invalid-processing-binding")
         val generation = processing_allocate_owner_generation()
         if generation <= 0:
             return Err("processing-owner-generation-exhausted")
         val binding = ProcessingBinding(session: session, provider_generation: generation.to_u64())
-        val backend = PreparedProcessingExecutor.create(binding, profile)
+        val backend = PreparedProcessingExecutor.create(binding, profile, required_aot, expected_cuda_identity)
         Ok(ProcessingSosixExecutor(backend: backend, slot_index: slot_index,
             slot: sosix_operation_slot_new(), retained: None, closed: false))
 
@@ -87,23 +93,33 @@ class ProcessingSosixExecutor:
         Err("processing-sosix-stale-ticket")
 
     me take_result(ticket: ProcessingTicket) -> Result<ProcessingBackendCompleted, text>:
+        processing_take_as_result(self.take_result_with_disposition(ticket))
+
+    me take_result_with_disposition(ticket: ProcessingTicket) -> ProcessingTakeDisposition<ProcessingBackendCompleted>:
         match self.observe(ticket):
             case Ok(ProcessingObservation.Terminal(_)): pass
-            case Ok(_): return Err("processing-sosix-result-unavailable")
-            case Err(reason): return Err(reason)
+            case Ok(_): return ProcessingTakeDisposition.Retained("processing-sosix-result-unavailable")
+            case Err(reason): return ProcessingTakeDisposition.Retained(reason)
         val outcome = self.retained.unwrap()
+        # Execute has already attempted to recycle the slot. Consumption
+        # transfers the retained receipt even when an exhausted slot stays terminal.
         match outcome:
             case ProcessingBackendOutcome.Completed(result):
                 self.retained = None
-                Ok(result)
+                ProcessingTakeDisposition.Consumed(Ok(result))
             case ProcessingBackendOutcome.Failed(result):
                 self.retained = None
-                Err(result.reason)
-            case _: Err("processing-sosix-result-unavailable")
+                ProcessingTakeDisposition.Consumed(Err(result.reason))
+            case _: ProcessingTakeDisposition.Retained("processing-sosix-result-unavailable")
 
     # @allow(primitive_api) false reports that provider retirement is unconfirmed.
     me shutdown() -> bool:
         self.closed = true
+        if val invocation = self.backend.tile.required_aot:
+            if invocation.capability.prepared_executor and self.retained.is_some():
+                # Allow observation and consumption after closing admission.
+                # The prepared child must outlive every accepted ticket.
+                return false
         self.backend.shutdown()
 
 fn _terminal(ticket: ProcessingTicket, completion: ProcessingCompletion) -> Result<ProcessingObservation, text>:

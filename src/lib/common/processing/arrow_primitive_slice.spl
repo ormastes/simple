@@ -1,21 +1,24 @@
 """Canonical owned materialization for checked little-endian Arrow fixed-width slices."""
 
+use std.nogc_sync_mut.ptr.raw.{spl_bits_to_f64}
 use std.common.binary_io.{bytes_read_le_at}
 use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
 
-# @allow(primitive_api) Bit offset and null count preserve the Arrow wire representation, including unknown count.
 pub struct ProcessingArrowValidity:
     # Physical bitmap element for the first row in this logical slice.
+    # @allow(primitive_api) reason: Bit offset preserves the producer's Arrow validity slice.
     offset: i64
     # -1 means unknown. A known count refers to this logical slice.
+    # @allow(primitive_api) reason: Signed Arrow null count retains the unknown-count value of -1.
     null_count: i64
     bitmap: [u8]?
 
-# @allow(primitive_api) Element offset and extent are checked against capacities supplied by the producer.
 pub struct ProcessingArrowPrimitiveSlice:
     data: [u8]
     # A normalized values slice and its first bitmap bit may have different origins.
+    # @allow(primitive_api) reason: Element offset preserves the producer's Arrow value slice.
     offset: i64
+    # @allow(primitive_api) reason: Signed extent is checked against the Arrow producer's buffer capacity.
     length: i64
     # Leaf and ancestor validity have independent physical offsets.
     validity: ProcessingArrowValidity
@@ -82,6 +85,19 @@ pub fn processing_arrow_materialize_u32(source: ProcessingArrowPrimitiveSlice,
         values.push(value)
     Ok(ProcessingDbJoinU32Column(values: values, present: present))
 
+# @allow(primitive_api) reason: Required-presence flags mirror the independent Arrow leaf and ancestor validity obligations.
+pub fn processing_arrow_materialize_f64(source: ProcessingArrowPrimitiveSlice,
+        require_leaf: bool, require_ancestors: bool) -> Result<[f64?], text>:
+    val present = _materialized_validity(source, 8, require_leaf, require_ancestors)?
+    var values: [f64?] = []
+    for row in 0..source.length:
+        if present[row]:
+            val bits = bytes_read_le_at(source.data, (source.offset + row) * 8, 8)
+            values.push(Some(spl_bits_to_f64(bits as i64)))
+        else:
+            values.push(None)
+    Ok(values)
+
 pub fn processing_arrow_materialize_present_f16(source: ProcessingArrowPrimitiveSlice) -> Result<[u16], text>:
     """Produce the existing Tile binary16 words only when every logical value is present."""
     val present = _materialized_validity(source, 2)?
@@ -91,3 +107,22 @@ pub fn processing_arrow_materialize_present_f16(source: ProcessingArrowPrimitive
     for row in 0..source.length:
         values.push(bytes_read_le_at(source.data, (source.offset + row) * 2, 2) as u16)
     Ok(values)
+
+pub struct ProcessingArrowSelectionF16:
+    values: [u16]
+    present: [bool]
+
+# @allow(primitive_api) Use the existing parent and leaf schema obligations.
+pub fn processing_arrow_materialize_selection_f16(source: ProcessingArrowPrimitiveSlice, key_present: [bool],
+        require_leaf: bool, require_ancestors: bool) -> Result<ProcessingArrowSelectionF16, text>:
+    """Copy the binary16 operands of present keys and retain effective operand validity."""
+    if source.length != key_present.len().to_i64():
+        return Err("arrow-primitive-selection-length")
+    val present = _materialized_validity(source, 2, require_leaf, require_ancestors)?
+    var values: [u16] = []
+    for row in 0..source.length:
+        val value = if key_present[row] and present[row]:
+            bytes_read_le_at(source.data, (source.offset + row) * 2, 2) as u16
+        else: 0u16
+        values.push(value)
+    Ok(ProcessingArrowSelectionF16(values: values, present: present))

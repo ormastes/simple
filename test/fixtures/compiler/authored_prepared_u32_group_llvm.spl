@@ -1,0 +1,39 @@
+use compiler.driver.driver_source_llvm_ir.{compile_source_to_llvm_ir}
+
+fn exact_calls(ir: text) -> bool:
+    val calls = [".scope_operand", ".source_operand", ".missing_operand", ".limit_operand",
+        "processing_submit_u32_group_projection_ready"]
+    var active = false
+    var definitions = 0
+    var cursor = 0
+    for line in ir.split("\n"):
+        if line.starts_with("define "):
+            val callee = line.split("(")[0]
+            active = callee.ends_with(".submit") or callee.ends_with(".submit\"")
+            if active: definitions = definitions + 1
+        elif line == "}":
+            active = false
+        elif active and (line.contains("call ") or line.contains("invoke ")):
+            if line.contains("processing_submit_u32_group_query_ready") or line.contains(".key_projection") or line.contains(".value_projection"): return false
+            for i in 0..calls.len():
+                if line.contains(calls[i]):
+                    if cursor != i: return false
+                    cursor = cursor + 1
+    definitions == 1 and cursor == calls.len()
+
+fn main() -> i64:
+    val target = "aarch64-unknown-linux-gnu"
+    val valid = compile_source_to_llvm_ir("test/fixtures/compiler/authored_prepared_u32_group_native.spl", target, false)
+    if not valid.is_success():
+        print(valid.error)
+        return 1
+    var checked = false
+    for i in 0..valid.module_count():
+        if valid.module_names[i] == valid.entry_module_name:
+            checked = exact_calls(valid.module_irs[i])
+    if not checked: return 2
+    val filtered = compile_source_to_llvm_ir("test/fixtures/compiler/authored_prepared_u32_group_filtered.spl", target, false)
+    if filtered.is_success() or not filtered.error.contains("prepared-group-requires-positional-projections"):
+        return 3
+    print("PASS authored U32 Group proves both fields and calls each written operand once")
+    0

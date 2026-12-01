@@ -146,3 +146,50 @@ fn text_argument_to_an_untyped_beside_i64_set_selects_the_untyped_body() {
         .expect("the i64 rival rejects text");
     assert_eq!(run_main(&mir_module), 2);
 }
+
+const BOX_MAKE: &str = "class Other:\n    k: i64\n\nclass Thing:\n    n: i64\n\nclass Box<T>:\n    v: T\n\n    static fn make(v: T) -> i64:\n        1\n\n    static fn make(t: Thing) -> i64:\n        2\n\n";
+
+fn run_box_make(call: &str) -> Result<i64, String> {
+    let src = format!("{BOX_MAKE}fn main() -> i64:\n    {call}\n");
+    lower(&[("pad.spl", "pub fn pad() -> i64:\n    0\n")], &src).map(|m| run_main(&m))
+}
+
+#[test]
+fn static_method_overload_selects_the_concrete_class_parameter() {
+    // Interpreter: `Box.make(Thing(..))` runs `make(t: Thing)` (2). Both
+    // definitions used to be emitted under the one name `Box.make`, so the
+    // JIT ran the first (1).
+    assert_eq!(run_box_make("Box.make(Thing(n: 1))").expect("compiles"), 2);
+}
+
+#[test]
+fn static_method_overload_falls_back_to_the_generic_parameter() {
+    // The interpreter runs `make(v: T)` (1) for a class the concrete overload
+    // rejects, and for scalars and text.
+    assert_eq!(run_box_make("Box.make(Other(k: 1))").expect("compiles"), 1);
+    assert_eq!(run_box_make("Box.make(5)").expect("compiles"), 1);
+    assert_eq!(run_box_make("Box.make(\"s\")").expect("compiles"), 1);
+}
+
+#[test]
+fn bare_static_method_name_resolves_to_the_exact_overload() {
+    // `Box__make` is the interpreter-registered bare name of `Box.make`; it
+    // used to be an unresolved external symbol that demoted the module.
+    assert_eq!(run_box_make("Box__make(Thing(n: 1))").expect("compiles"), 2);
+}
+
+#[test]
+fn bare_static_method_name_falls_back_to_the_generic_parameter() {
+    // The interpreter selects like `Box.make` for the bare name: the generic
+    // `make(v: T)` (1) for a class the concrete overload rejects, and scalars.
+    assert_eq!(run_box_make("Box__make(Other(k: 1))").expect("compiles"), 1);
+    assert_eq!(run_box_make("Box__make(5)").expect("compiles"), 1);
+}
+
+#[test]
+fn bare_static_method_call_keeps_the_declared_return_type() {
+    // The bare name carries `Box.make`'s `i64` return type, so interpolating it
+    // renders "2" (length 1) rather than treating the raw value as untyped.
+    let len = run_box_make("\"{Box__make(Thing(n: 1))}\".len()").expect("compiles");
+    assert_eq!(len, 1);
+}

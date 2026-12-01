@@ -1,0 +1,114 @@
+"""Qualify the typed optional-U32 summary through the strict CUDA Ready owner."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_reduce_u32_ir.{ProcessingDbReduceU32Ir}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.processing.dataframe_u32_reduce.{
+    ProcessingU32Reduction, ProcessingU32ReductionResult, processing_submit_u32_reduce_by_ready, processing_submit_u32_reduce_ready
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+struct Record:
+    ordinal: i64
+    value: u32?
+
+var visited: [i64] = []
+
+fn projected(record: Record) -> u32?:
+    visited.push(record.ordinal)
+    record.value
+
+fn check(request: ProcessingU32Reduction, generation: u32, identity: i64) -> ProcessingU32ReductionResult:
+    var operation = request
+    val ticket = operation.ticket()
+    assert(ticket.binding.session.slot == 29u32 and ticket.binding.session.generation == 1u32)
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE and ticket.operation.slot == 7u32)
+    assert(ticket.operation.generation == generation)
+    match operation.observe().unwrap():
+        case ProcessingObservation.Terminal(receipt): assert(processing_tickets_match(receipt.ticket, ticket))
+        case _: panic("expected a terminal CUDA summary")
+    val result = operation.take().unwrap()
+    assert(processing_tickets_match(result.completion.ticket, ticket))
+    assert(result.completion.completion.status == 0i32 and result.completion.completion.transferred == 32u64)
+    assert(operation.take().unwrap_err() == "processing-reduction-stale-ticket" and operation.observe().is_err())
+    if identity == 0:
+        assert(result.origin == ProcessingBackendOrigin.NoWork and result.device_readback_bytes.unwrap() == 0u64)
+        match result.device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: panic("zero rows reported a device submission")
+    else:
+        assert(result.origin == ProcessingBackendOrigin.Cuda and result.device_readback_bytes.unwrap() == 20u64)
+        match result.device:
+            case ProcessingDeviceEvidence.Cuda(actual): assert(actual == identity)
+            case _: panic("strict device summary did not report CUDA identity")
+    result
+
+fn maximum_column(count: i64) -> ProcessingDbJoinU32Column:
+    var values: [u32] = []
+    var present: [bool] = []
+    for row in 0..count:
+        values.push(0xffffffffu32)
+        present.push(true)
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+fn main() -> i64:
+    if processing_selected_backend() != ProcessingBackendProfile.CudaStrict: return 1
+    val args = get_args()
+    var selectors = 0
+    for arg in args:
+        if arg.starts_with("--expect-"): selectors = selectors + 1
+    if selectors != 1 or not args.contains("--expect-cuda_strict"): return 1
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 29u32, generation: 1u32), 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+    val maximum = 0xffffffffu32
+    val malformed = ProcessingDbJoinU32Column(values: [maximum], present: [])
+    assert(ready.prepare(ProcessingCpuOperation.ReduceU32(ProcessingDbReduceU32Ir(column: malformed))).unwrap_err()
+        == "db-reduce-validity-length-mismatch")
+    val oversized = maximum_column(65537)
+    assert(ready.prepare(ProcessingCpuOperation.ReduceU32(ProcessingDbReduceU32Ir(column: oversized))).unwrap_err()
+        == "db-reduce-u32-device-capacity")
+
+    val empty = ProcessingDbJoinU32Column(values: [], present: [])
+    val no_work = check(processing_submit_u32_reduce_ready(ready, empty).unwrap(), 1u32, 0).summary
+    assert(no_work.row_count == 0 and no_work.present_count == 0 and no_work.sum.is_none())
+    assert(no_work.minimum.is_none() and no_work.maximum.is_none())
+
+    val absent = ProcessingDbJoinU32Column(values: [maximum, 13u32], present: [false, false])
+    val absent_ticket = processing_submit_u32_reduce_ready(ready, absent).unwrap()
+    val identity = cuda_device_identity(cuda_device_get(0))
+    assert(identity > 0)
+    val no_values = check(absent_ticket, 2u32, identity).summary
+    assert(no_values.row_count == 2 and no_values.present_count == 0 and no_values.sum.is_none())
+    assert(no_values.minimum.is_none() and no_values.maximum.is_none())
+
+    var source: [Record] = []
+    var ordinals: [i64] = []
+    for row in 0..129:
+        val value: u32? = if row == 0 or row == 127 or row == 128: Some(maximum) elif row == 32: Some(0u32) else: None
+        source.push(Record(ordinal: row, value: value))
+        ordinals.push(row)
+    val typed = processing_submit_u32_reduce_by_ready(ready, source, projected).unwrap()
+    assert(visited == ordinals)
+    source[0] = Record(ordinal: 0, value: None)
+    val mixed = check(typed, 3u32, identity).summary
+    assert(mixed.row_count == 129 and mixed.present_count == 4 and mixed.sum.unwrap() == 12884901885u64)
+    assert(mixed.minimum.unwrap() == 0u32 and mixed.maximum.unwrap() == maximum)
+
+    val cap = maximum_column(65536)
+    val full = check(processing_submit_u32_reduce_ready(ready, cap).unwrap(), 4u32, identity).summary
+    assert(full.row_count == 65536 and full.present_count == 65536 and full.sum.unwrap() == 281474976645120u64)
+    assert(full.minimum.unwrap() == maximum and full.maximum.unwrap() == maximum)
+    assert(control.revoke() and owner.shutdown())
+    print("PASS strict CUDA optional U32 summary on one Ready ticket with exact device readback")
+    0

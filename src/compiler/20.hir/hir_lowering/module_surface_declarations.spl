@@ -649,6 +649,31 @@ pub fn module_surface_owner_value(owner: ModuleSurfaceParserOwner) -> ParserModu
         )
     )
 
+# Only the Tile binder's supported declaration literals cross the parser arena.
+# This is also applied to the interface stub, whose header preserves defaults.
+fn cooperative_tile_literal_rows_v1(module_name: text, function_: ParserFunction) -> text:
+    val owner = module_surface_fold_std_alias(module_name)
+    val domain = owner == "lib.gc_async_mut.gpu.tile_domain" and function_.name == "tiles"
+    val region = owner == "lib.gc_async_mut.gpu.tile" and
+        (function_.name == "gemm_region" or function_.name == "gemm_region_ready" or
+            function_.name == "gemm_region_two_slot_ready" or function_.name == "gemm_region_two_slot_ready_cpu")
+    if not (domain or region): return ""
+    var rows: [text] = []
+    for raw_param in function_.params:
+        val param: Param = raw_param
+        if not param.has_default or not param.has_type_: continue
+        val type_name = parser_type_kind_named_name(param.type_.kind)
+        match param.default.kind:
+            case ExprKind.IntLit(value):
+                if type_name == "i64" and (param.name == "tile_rows" or param.name == "tile_cols" or
+                    (region and param.name == "inner_step")):
+                    rows.push("{param.name}={value}")
+            case ExprKind.BoolLit(value):
+                if region and type_name == "bool" and param.name == "relu":
+                    rows.push(if value: "relu=true" else: "relu=false")
+            case _: pass
+    rows.join(",")
+
 pub fn module_surface_from_owner(
     owner: ModuleSurfaceParserOwner, source: SourceFile, source_index: i64
 ) -> Result<ModuleSurface, text>:
@@ -660,14 +685,18 @@ pub fn module_surface_from_owner(
     var callables: Dict<text, ModuleSurfaceCallable> = {}
     var callable_names: [text] = []
     for name in module_local.functions.keys():
-        val callable = if module_local.function_headers.contains_key(name):
+        val function_: ParserFunction = module_local.functions[name]
+        var callable = if module_local.function_headers.contains_key(name):
             val fn_header: ParserFunctionHeader = module_local.function_headers[name]
             val fn_unmangled = module_surface_attributes_have_unmangled_abi(module_local.functions[name].attributes)
             module_surface_callable_from_header(fn_header, fn_unmangled)
         else:
             # Compatibility for parser producers without the compact header
             # index.
-            module_surface_callable_from_function(module_local.functions[name])
+            module_surface_callable_from_function(function_)
+        if name == "tiles" or name == "gemm_region" or name == "gemm_region_ready" or
+                name == "gemm_region_two_slot_ready" or name == "gemm_region_two_slot_ready_cpu":
+            callable.cooperative_tile_literal_defaults_v1 = cooperative_tile_literal_rows_v1(source.module_name, function_)
         callables[name] = callable
         callable_names = callable_names.push(name)
 

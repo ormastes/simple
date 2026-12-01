@@ -1,0 +1,267 @@
+"""Activate an admitted environment publication and its configured SOSIX owner."""
+
+use common.kernel_plugin.ids.{KpfId128, KpfDigest256}
+use std.common.crypto.sha256.{sha256_text}
+use compiler.driver.host_environment_snapshot_v1.{CompilerHostEnvironmentSnapshotV1}
+use compiler.driver.host_environment_cuda_snapshot_v1.{CompilerHostSelectedCudaSnapshotV1, CompilerHostSelectedCudaErrorV1,
+    compiler_host_environment_snapshot_validate_selected_cuda_v1}
+use compiler.driver.environment_variant_composite_publication_v1.{
+    EnvironmentCompositePublicationV1, environment_composite_publication_stage_session_v1,
+    environment_composite_publication_sidecars_valid_v1, environment_processing_root_session_validate_v1
+}
+use compiler.common.structural_contracts.environment_variant_catalog_policy_bridge_v1.{
+    EnvironmentVariantCatalogPolicyProjectionV1, environment_digest_key_v1, environment_variant_policy_digest256_v1
+}
+use std.gc_async_mut.processing.activation_owner_v1.{
+    ProcessingActivationOwnerV1, ProcessingReadyDeployerClaimV1, ProcessingSignedTileActivationV1
+}
+use std.gc_async_mut.processing.ready_sosix_v1.{
+    ProcessingReadyControlV1, processing_ready_activated_v1
+}
+use std.gc_async_mut.processing.tile_aot_binding_v1.{ProcessingTileAotDeploymentV1}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1}
+use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.{
+    BINDING_RUNTIME_OK_V1, BindingRuntimeSessionV1, binding_runtime_rollback_staged_plan_v1
+}
+
+use compiler.driver.environment_composite_publication_owner_v1.{EnvironmentCompositePublicationOwnerV1,
+    EnvironmentCompositePublicationOwnerTokenV1, environment_processing_cpu_signed_publication_project_v1,
+    environment_processing_cuda_signed_tile_publication_project_v1, environment_processing_cuda_signed_tile_dependency_validate_v1,
+    environment_processing_cuda_signed_tile_device_validate_v1}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.live_service_policy_v1.{processing_compiled_signed_live_service_v1}
+use std.nogc_sync_mut.composition.provider_generation.{ProviderGenerationManagerV1, provider_generation_active_artifact_sha256_v1,
+    provider_generation_issue_static_v1, provider_generation_static_service_matches_v1, SIMPLE_GENERATION_OK}
+use std.nogc_sync_mut.io.kernel_image_digest_v1.{kernel_image_digest_v1}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.nogc_sync_mut.composition.provider_generation_static_image_v1.{provider_generation_static_image_matches_v1}
+
+pub struct AppSignedCudaTileActivationV1:
+    deployment: ProcessingTileAotDeploymentV1
+    trust_roots: [SffiAdmissionTrustRootV1]
+    host: CompilerHostEnvironmentSnapshotV1
+    device: CompilerHostSelectedCudaSnapshotV1
+
+# Each standby owns a fresh registry containing only the versioned Tile exports
+# checked by signed SFFI. Its registry schema is independent of provider epochs.
+val _SIGNED_CUDA_TILE_EXPORT_REGISTRY_REVISION_V1: u64 = 1u64
+
+# The enclosing deployment owner serializes this transition and supplies its
+# already-admitted provider handles and actual device binding.
+@unsafe(reason: "transfers the admitted deployment and its exclusive session to the SOSIX processing owner", capabilities: [ffi, raw_ptr])
+# @allow(primitive_api) Reports whether the admitted publication was activated.
+pub fn app_activate_processing_environment_v1(owner: ProcessingActivationOwnerV1,
+        publication: EnvironmentCompositePublicationV1, provider_handles: [u64],
+        signed: ProcessingSignedTileActivationV1?) -> Result<bool, text>:
+    if owner.ready_deployer_is_claimed_v1(): return Err("processing-activation-deployer-already-owned")
+    if owner.active.is_some() or owner.runtime.has_active_plan:
+        return Err("processing-live-switch-requires-policy")
+    val lease = environment_composite_publication_stage_session_v1(
+        owner.runtime, owner.manager, publication, provider_handles)?
+    val opened = unsafe(capabilities: [ffi, raw_ptr]):
+        owner.stage_selected(lease, signed, Some(publication.admission))
+    _finish_processing_activation_v1(owner, lease, opened)
+
+fn _finish_processing_activation_v1(owner: ProcessingActivationOwnerV1, lease: BindingRuntimeSessionV1,
+        opened: Result<bool, text>) -> Result<bool, text>:
+    match opened:
+        case Err(error):
+            val retired = if owner.signed_tile_cleanup_pending_v1(lease):
+                owner.discard_standby()
+            else:
+                binding_runtime_rollback_staged_plan_v1(owner.runtime, owner.manager, lease).status == BINDING_RUNTIME_OK_V1
+            if not retired:
+                return Err("processing-activation-rollback-pending: {error}")
+            return Err(error)
+        case Ok(_): pass
+    match owner.activate_staged_environment():
+        case Ok(value): Ok(value)
+        case Err(error):
+            if not owner.discard_standby():
+                return Err("processing-activation-rollback-pending: {error}")
+            Err(error)
+
+# Existing catalog projections authorize frontend selection only. Even when
+# the provider, selected variant and policy digest line up, the deployer has
+# supplied no processing profile/device decision. Keep this check before
+# staging: rejection cannot consume a generation or disturb outstanding work.
+# @allow(primitive_api) Reports whether the requested activation switch completed.
+pub fn app_switch_processing_environment_v1(owner: ProcessingActivationOwnerV1,
+        publication: EnvironmentCompositePublicationV1, provider_handles: [u64],
+        policy: EnvironmentVariantCatalogPolicyProjectionV1?) -> Result<bool, text>:
+    if not policy.?: return Err("processing-live-policy-missing")
+    if not environment_composite_publication_sidecars_valid_v1(publication):
+        return Err("processing-live-publication-invalid")
+    val projection = policy.unwrap()
+    val digest = match environment_variant_policy_digest256_v1(projection.explain_policy_digest):
+        case Ok(value): value
+        case Err(_): return Err("processing-live-policy-digest-mismatch")
+    if digest != projection.binding_policy_digest or digest != publication.admission.plan.policy_digest:
+        return Err("processing-live-policy-digest-mismatch")
+    if projection.cap_request.requested_provider != publication.admission.root_provider_identity or
+       projection.selection_request.requested_provider != publication.admission.root_provider_identity:
+        return Err("processing-live-policy-provider-mismatch")
+    # Parser projections lack processing admission. The CPU catalog entry below
+    # authenticates a publication token issued for the processing requirement.
+    return Err("processing-live-policy-lacks-processing-route")
+
+# Use a token from the processing-specific catalog admission, not an app
+# profile or a caller-supplied publication copy. CPU needs no device handle.
+# @allow(primitive_api) Forwards the opaque static-provider handle and generation to deployment.
+pub fn app_issue_static_processing_cpu_generation_v1(manager: ProviderGenerationManagerV1,
+        publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        handle: u64) -> Result<u64, text>:
+    if not processing_compiled_signed_live_service_v1(ProcessingBackendProfile.CpuReference):
+        return Err("processing-live-required-build-route-mismatch")
+    val publication = match environment_processing_cpu_signed_publication_project_v1(publications, token):
+        case Ok(value): value
+        case Err(_): return Err("processing-live-policy-unadmitted")
+    _issue_measured_processing_host_v1(manager, publication, handle)
+
+# @allow(primitive_api) Forwards the signed Tile native image handle and admitted generation.
+pub fn app_issue_static_processing_cuda_signed_tile_generation_v1(manager: ProviderGenerationManagerV1,
+        publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        handle: u64) -> Result<u64, text>:
+    if not processing_compiled_signed_live_service_v1(ProcessingBackendProfile.CudaStrict):
+        return Err("processing-live-required-build-route-mismatch")
+    val publication = match environment_processing_cuda_signed_tile_publication_project_v1(publications, token):
+        case Ok(value): value
+        case Err(_): return Err("processing-live-policy-unadmitted")
+    _issue_measured_processing_host_v1(manager, publication, handle)
+
+fn _issue_measured_processing_host_v1(manager: ProviderGenerationManagerV1,
+        publication: EnvironmentCompositePublicationV1, handle: u64) -> Result<u64, text>:
+    val root = publication.root_descriptor
+    val image = kernel_image_digest_v1()?
+    val digest = environment_variant_policy_digest256_v1(image.sha256)
+    if digest.is_err() or digest.unwrap() != root.artifact_digest:
+        return Err("processing-live-static-image-mismatch")
+    val issued = provider_generation_issue_static_v1(manager, handle, publication.facet_bindings[0].provider_generation,
+        root.provider_identity.w0, root.variant_identity.w0, root.abi_digest.w0, image.sha256,
+        environment_digest_key_v1(publication.admission.plan.plan_digest))
+    if issued.status != SIMPLE_GENERATION_OK: return Err(issued.reason)
+    Ok(issued.generation)
+
+@unsafe(reason: "transfers the verified CPU processing publication and its live session", capabilities: [ffi])
+# @allow(primitive_api) Reports whether the admitted publication token switched the active binding.
+pub fn app_switch_admitted_processing_environment_v1(owner: ProcessingActivationOwnerV1,
+        publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        provider_handles: [u64]) -> Result<bool, text>:
+    if owner.ready_deployer_is_claimed_v1(): return Err("processing-activation-deployer-already-owned")
+    if not processing_compiled_signed_live_service_v1(ProcessingBackendProfile.CpuReference):
+        return Err("processing-live-required-build-route-mismatch")
+    val publication = match environment_processing_cpu_signed_publication_project_v1(publications, token):
+        case Ok(value): value
+        case Err(_): return Err("processing-live-policy-unadmitted")
+    val lease = environment_composite_publication_stage_session_v1(owner.runtime, owner.manager, publication, provider_handles)?
+    val opened = unsafe(capabilities: [ffi]):
+        app_stage_signed_processing_cpu_lease_v1(owner, publications, token, lease)
+    _finish_processing_activation_v1(owner, lease, opened)
+
+@unsafe(reason: "opens the statically bound CPU executor for an exact signed and staged session", capabilities: [ffi])
+# @allow(primitive_api) Reports whether the supplied CPU lease was accepted for standby activation.
+pub fn app_stage_signed_processing_cpu_lease_v1(owner: ProcessingActivationOwnerV1,
+        publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        lease: BindingRuntimeSessionV1, claim: ProcessingReadyDeployerClaimV1? = None) -> Result<bool, text>:
+    if not owner.ready_deployer_claim_matches_v1(claim): return Err("processing-activation-deployer-already-owned")
+    if not processing_compiled_signed_live_service_v1(ProcessingBackendProfile.CpuReference):
+        return Err("processing-live-required-build-route-mismatch")
+    val publication = match environment_processing_cpu_signed_publication_project_v1(publications, token):
+        case Ok(value): value
+        case Err(_): return Err("processing-live-policy-unadmitted")
+    _validate_measured_processing_host_lease_v1(owner, publication, lease)?
+    unsafe(capabilities: [ffi]):
+        owner.stage_direct(ProcessingBackendProfile.CpuReference, lease, claim)
+
+@unsafe(reason: "opens the authenticated CUDA Tile dependency for an exact measured host and staged session", capabilities: [ffi, raw_ptr])
+# @allow(primitive_api) Reports whether the supplied signed CUDA lease was staged.
+pub fn app_stage_signed_processing_cuda_tile_lease_v1(owner: ProcessingActivationOwnerV1,
+        publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        lease: BindingRuntimeSessionV1, signed: AppSignedCudaTileActivationV1,
+        claim: ProcessingReadyDeployerClaimV1) -> Result<bool, CompilerHostSelectedCudaErrorV1>:
+    val admitted = _signed_cuda_processing_host_v1(owner, publications, token, lease, signed, claim)
+    val publication = match admitted:
+        case Ok(value): value
+        case Err(reason): return Err(CompilerHostSelectedCudaErrorV1.Rejected(reason))
+    val validation = unsafe(capabilities: [ffi, raw_ptr]):
+        compiler_host_environment_snapshot_validate_selected_cuda_v1(signed.host, signed.device.certificate.selected.identity,
+            signed.device, publication.root_descriptor)
+    val device = match validation:
+        case Ok(value): value
+        case Err(error): return Err(error)
+    match environment_processing_cuda_signed_tile_device_validate_v1(publications, token, publication, device):
+        case Err(reason): return Err(CompilerHostSelectedCudaErrorV1.Rejected(reason))
+        case Ok(_): pass
+    val identity = signed.deployment.identity
+    val provider_key = environment_digest_key_v1(identity.provider_identity)
+    val provider_hash = environment_variant_policy_digest256_v1(
+        sha256_text("simple/processing-cuda-tile-kpf-provider/v1|" + provider_key)).unwrap()
+    val provider = KpfId128(hi: provider_hash.w0, lo: provider_hash.w1)
+    val composition_hash = environment_variant_policy_digest256_v1(sha256_text(
+        "simple/processing-cuda-tile-kpf-composition/v1|" + provider_key + "|" +
+        environment_digest_key_v1(identity.variant_identity) + "|" +
+        environment_digest_key_v1(publication.admission.plan.plan_digest) + "|" +
+        signed.deployment.image.expected.signed_evidence_sha256)).unwrap()
+    val composition = KpfDigest256(w0: composition_hash.w0, w1: composition_hash.w1,
+        w2: composition_hash.w2, w3: composition_hash.w3)
+    val opened = unsafe(capabilities: [ffi, raw_ptr]):
+        owner.stage_required_tile_aot(ProcessingBackendProfile.CudaStrict, lease, signed.deployment, signed.trust_roots,
+            provider, composition, _SIGNED_CUDA_TILE_EXPORT_REGISTRY_REVISION_V1, device.certificate.selected.identity,
+            Some(claim), Some(publication.admission))
+    match opened:
+        case Ok(value): Ok(value)
+        case Err(reason): Err(CompilerHostSelectedCudaErrorV1.Rejected(reason))
+
+fn _signed_cuda_processing_host_v1(owner: ProcessingActivationOwnerV1,
+        publications: EnvironmentCompositePublicationOwnerV1, token: EnvironmentCompositePublicationOwnerTokenV1,
+        lease: BindingRuntimeSessionV1, signed: AppSignedCudaTileActivationV1,
+        claim: ProcessingReadyDeployerClaimV1) -> Result<EnvironmentCompositePublicationV1, text>:
+    if not owner.ready_deployer_claim_matches_v1(Some(claim)): return Err("processing-activation-deployer-already-owned")
+    if not processing_compiled_signed_live_service_v1(ProcessingBackendProfile.CudaStrict):
+        return Err("processing-live-required-build-route-mismatch")
+    val publication = match environment_processing_cuda_signed_tile_publication_project_v1(publications, token):
+        case Ok(value): value
+        case Err(_): return Err("processing-live-policy-unadmitted")
+    _validate_measured_processing_host_lease_v1(owner, publication, lease)?
+    environment_processing_cuda_signed_tile_dependency_validate_v1(publication, signed.deployment)?
+    # Refuse a detached or mutated snapshot before entering the resource probe.
+    environment_processing_cuda_signed_tile_device_validate_v1(publications, token, publication, signed.device)?
+    Ok(publication)
+
+fn _validate_measured_processing_host_lease_v1(owner: ProcessingActivationOwnerV1,
+        publication: EnvironmentCompositePublicationV1, lease: BindingRuntimeSessionV1) -> Result<(), text>:
+    val staged = match owner.runtime.staged:
+        case Some(value): value
+        case None: return Err("processing-live-session-not-staged")
+    if staged.session_id != lease.session_id: return Err("processing-live-session-not-staged")
+    environment_processing_root_session_validate_v1(owner.runtime, owner.manager, publication, lease)?
+    val row = lease.facet_bindings[0]
+    val handle = lease.provider_handles[0]
+    val pinned = provider_generation_active_artifact_sha256_v1(owner.manager, handle, row.provider_generation, row.provider_identity.w0)
+    val actual = environment_variant_policy_digest256_v1(pinned ?? "")
+    if actual.is_err() or actual.unwrap() != publication.root_descriptor.artifact_digest:
+        return Err("processing-live-provider-artifact-mismatch")
+    val image_matches = provider_generation_static_image_matches_v1(owner.manager, handle, row.provider_generation, row.provider_identity.w0)?
+    if not image_matches:
+        return Err("processing-live-static-image-mismatch")
+    if not provider_generation_static_service_matches_v1(owner.manager, handle, row.provider_generation,
+            SOSIX_ID_PROCESSING_EXECUTE, environment_digest_key_v1(publication.admission.plan.plan_digest)):
+        return Err("processing-live-static-service-mismatch")
+    Ok(())
+
+
+# The deployer retains this control and gives the application only
+# operations. Later cutovers reuse the same owner and ready scope.
+@unsafe(reason: "binds an admitted deployment before handing off scoped processing operations", capabilities: [ffi, raw_ptr])
+pub fn app_open_processing_environment_v1(owner: ProcessingActivationOwnerV1,
+        publication: EnvironmentCompositePublicationV1, provider_handles: [u64],
+        signed: ProcessingSignedTileActivationV1?) -> Result<ProcessingReadyControlV1, text>:
+    if owner.ready_deployer_is_claimed_v1(): return Err("processing-activation-deployer-already-owned")
+    val access = processing_ready_activated_v1(owner)?
+    val activated = unsafe(capabilities: [ffi, raw_ptr]):
+        app_activate_processing_environment_v1(owner, publication, provider_handles, signed)
+    match activated:
+        case Ok(_): Ok(access)
+        case Err(error):
+            _ = access.revoke()
+            Err(error)

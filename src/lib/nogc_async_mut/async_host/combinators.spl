@@ -1,17 +1,27 @@
 # Host Combinators
 #
 # Higher-level combinators for working with HostFutures.
+#
+# Each input is polled only once it reports `is_ready()`, with a throwaway
+# context, so a combinator never leaves its waker registered on a child.
 
 use std.async_core.{AsyncError, Poll}
 use std.async_host.future.{HostFuture}
+use std.nogc_async_mut.async_host.waker.{Context, Waker}
 
-fn join_all<T>(futures: [HostFuture<T>]) -> HostFuture<[T]>:
+fn _combinator_cx() -> Context:
+    Context.from_waker(Waker.new(0, 0))
+
+pub fn join_all<T>(futures: [HostFuture<T>]) -> HostFuture<[T]>:
     """Wait for all futures (preserves order)."""
     var results: [T] = []
     var all_ready = true
 
     for f in futures:
-        match f.poll():
+        if not f.is_ready():
+            all_ready = false
+            continue
+        match f.poll(_combinator_cx()):
             case Poll.Ready(v):
                 results = results.push(v)
             case Poll.Pending:
@@ -24,23 +34,28 @@ fn join_all<T>(futures: [HostFuture<T>]) -> HostFuture<[T]>:
         val pending: HostFuture<[T]> = HostFuture.pending()
         pending
 
-fn select<T>(futures: [HostFuture<T>]) -> HostFuture<(usize, T)>:
+# reason: returns winning host future result alongside its raw zero-based index
+# @allow(primitive_api)
+pub fn select<T>(futures: [HostFuture<T>]) -> HostFuture<(usize, T)>:
     """Return first completed future with index."""
     for idx in 0..futures.len():
-        match futures[idx].poll():
+        if not futures[idx].is_ready():
+            continue
+        match futures[idx].poll(_combinator_cx()):
             case Poll.Ready(v):
                 val ready: HostFuture<(usize, T)> = HostFuture.ready((idx, v))
                 return ready
             case Poll.Pending:
-                pass
+                pass_do_nothing
     val pending: HostFuture<(usize, T)> = HostFuture.pending()
     pending
-
-fn race<T>(futures: [HostFuture<T>]) -> HostFuture<T>:
+pub fn race<T>(futures: [HostFuture<T>]) -> HostFuture<T>:
     """Return first completed future (discards index)."""
     select(futures).map(_.1)
 
-fn timeout<T>(future: HostFuture<T>, millis: usize) -> HostFuture<Result<T, AsyncError>>:
+# reason: host future timeout duration in milliseconds
+# @allow(primitive_api)
+pub fn timeout<T>(future: HostFuture<T>, millis: usize) -> HostFuture<Result<T, AsyncError>>:
     """Add timeout to future.
 
     Races the future against a timer. Returns Err(AsyncError.Timeout) if

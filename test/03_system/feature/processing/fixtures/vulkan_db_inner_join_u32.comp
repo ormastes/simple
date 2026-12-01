@@ -1,0 +1,294 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) buffer JoinWords { uint words[]; };
+layout(push_constant) uniform JoinBounds {
+    uint phase;
+    uint probe_rows;
+    uint build_rows;
+    uint flags;
+    uint build_rank;
+    uint probe_values;
+    uint probe_mask;
+    uint first;
+    uint local_base;
+    uint group_base;
+    uint header;
+    uint pairs;
+    uint expected_pairs;
+} bounds;
+
+const uint LANES = 128u;
+const uint MATCH_AND_SCAN = 0u;
+const uint SCAN_GROUPS = 1u;
+const uint SCATTER = 2u;
+const uint SEMI_MATCH_AND_SCAN = 3u;
+const uint ANTI_MATCH_AND_SCAN = 4u;
+const uint EXISTENCE_SCAN_GROUPS = 5u;
+const uint EXISTENCE_SCATTER = 6u;
+const uint FULL_MATCH_AND_CLEAR = 7u;
+const uint FULL_PREFIX_COUNT = 8u;
+const uint FULL_PREFIX_SCATTER = 9u;
+const uint FULL_SCAN_UNMATCHED = 10u;
+const uint FULL_TOTAL_COUNT = 11u;
+const uint FULL_SUFFIX_SCATTER = 12u;
+const uint MAX_ROWS = 4096u;
+const uint MAX_PAIRS = 16384u;
+const uint MATCH_MISSING = 1u;
+const uint MIRROR_PAIRS = 2u;
+const uint OUTER = 4u;
+const uint MISSING_ORDINAL = 0xffffffffu;
+
+shared uint prefix[128];
+
+uint group_count(uint rows) {
+    return (rows + LANES - 1u) / LANES;
+}
+
+uint marks_base() {
+    return bounds.local_base + bounds.probe_rows;
+}
+
+bool present(uint mask, uint row) {
+    return ((words[mask + row / 32u] >> (row % 32u)) & 1u) != 0u;
+}
+
+// The build ordinal run is sorted by missing-first, unsigned key, then
+// original row. A comparison never reads the raw key of an absent row.
+int compare_build(uint index, bool probe_present, uint probe_key) {
+    uint ordinal = words[bounds.build_rank + index];
+    bool build_present = present(bounds.build_rows, ordinal);
+    if (build_present != probe_present) {
+        return build_present ? 1 : -1;
+    }
+    if (!build_present) {
+        return 0;
+    }
+    uint key = words[ordinal];
+    return key < probe_key ? -1 : (key > probe_key ? 1 : 0);
+}
+
+uint build_bound(uint low, bool probe_present, uint probe_key, bool upper) {
+    uint high = bounds.build_rows;
+    while (low < high) {
+        uint mid = low + (high - low) / 2u;
+        int comparison = compare_build(mid, probe_present, probe_key);
+        if (comparison < 0 || (upper && comparison == 0)) {
+            low = mid + 1u;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+}
+
+void scan_local(uint lane, uint value) {
+    prefix[lane] = value;
+    barrier();
+    for (uint stride = 1u; stride < LANES; stride <<= 1u) {
+        uint prior = lane >= stride ? prefix[lane - stride] : 0u;
+        barrier();
+        prefix[lane] += prior;
+        barrier();
+    }
+}
+
+void match_and_scan(uint group, uint lane, uint row, bool existence, bool full) {
+    uint count = 0u;
+    uint first = 0u;
+    if (row < bounds.probe_rows) {
+        if (bounds.build_rows != 0u) {
+            bool probe_present = present(bounds.probe_mask, row);
+            if (probe_present || (bounds.flags & MATCH_MISSING) != 0u) {
+                uint key = probe_present ? words[bounds.probe_values + row] : 0u;
+                first = build_bound(0u, probe_present, key, false);
+                if (existence) {
+                    // A lower bound plus one equality check is enough for existence.
+                    if (first < bounds.build_rows && compare_build(first, probe_present, key) == 0) {
+                        count = 1u;
+                    }
+                } else {
+                    count = build_bound(first, probe_present, key, true) - first;
+                }
+            }
+        }
+        if (existence) {
+            if (bounds.phase == ANTI_MATCH_AND_SCAN) {
+                count = 1u - count;
+            }
+        } else {
+            if (count == 0u && (full || (bounds.flags & OUTER) != 0u)) {
+                first = MISSING_ORDINAL;
+                count = 1u;
+            }
+            words[bounds.first + row] = first;
+        }
+    }
+    scan_local(lane, count);
+    if (row < bounds.probe_rows) {
+        words[bounds.local_base + row] = prefix[lane] - count;
+    }
+    if (lane == LANES - 1u) {
+        words[bounds.group_base + group] = prefix[lane];
+    }
+}
+
+uint scan_group_bases(uint lane, uint groups) {
+    uint count = lane < groups ? words[bounds.group_base + lane] : 0u;
+    scan_local(lane, count);
+    if (lane < groups) {
+        words[bounds.group_base + lane] = prefix[lane] - count;
+    }
+    return prefix[lane];
+}
+
+void scan_groups(uint lane) {
+    uint total = scan_group_bases(lane, group_count(bounds.probe_rows));
+    if (lane == LANES - 1u) {
+        words[bounds.header] = total;
+    }
+}
+
+uint rightmost_base(uint offset, uint length, uint ordinal) {
+    uint low = 0u;
+    uint high = length;
+    while (low < high) {
+        uint mid = low + (high - low) / 2u;
+        if (words[offset + mid] <= ordinal) {
+            low = mid + 1u;
+        } else {
+            high = mid;
+        }
+    }
+    return low - 1u;
+}
+
+void scatter(uint ordinal, bool existence, bool full) {
+    uint header = full ? bounds.header - 1u : bounds.header;
+    if (ordinal >= bounds.expected_pairs || words[header] != bounds.expected_pairs) {
+        return;
+    }
+    // Rightmost equal bases skip empty groups and empty rows. Trailing empty
+    // groups or rows start at the exclusive end, beyond any accepted ordinal.
+    uint group = rightmost_base(bounds.group_base, group_count(bounds.probe_rows), ordinal);
+    uint local = ordinal - words[bounds.group_base + group];
+    uint group_start = group * LANES;
+    uint rows = min(LANES, bounds.probe_rows - group_start);
+    uint probe = group_start + rightmost_base(bounds.local_base + group_start, rows, local);
+    uint pair = bounds.pairs + 2u * ordinal;
+    if (existence) {
+        words[pair] = probe;
+        words[pair + 1u] = MISSING_ORDINAL;
+        return;
+    }
+    uint first = words[bounds.first + probe];
+    uint build = MISSING_ORDINAL;
+    if (first != MISSING_ORDINAL) {
+        uint within_row = local - words[bounds.local_base + probe];
+        build = words[bounds.build_rank + first + within_row];
+        if (full && build < bounds.build_rows) {
+            // Duplicate probes can emit the same build ordinal concurrently.
+            atomicOr(words[marks_base() + build], 1u);
+        }
+    }
+    bool mirror = (bounds.flags & MIRROR_PAIRS) != 0u;
+    words[pair] = mirror ? build : probe;
+    words[pair + 1u] = mirror ? probe : build;
+}
+
+void scan_unmatched(uint group, uint lane, uint row) {
+    uint unmatched = 0u;
+    if (row < bounds.build_rows && words[marks_base() + row] == 0u) {
+        unmatched = 1u;
+    }
+    scan_local(lane, unmatched);
+    if (row < bounds.build_rows) {
+        // Matches are dead after this load. Reuse marks as exclusive bases.
+        words[marks_base() + row] = prefix[lane] - unmatched;
+    }
+    if (lane == LANES - 1u) {
+        words[bounds.group_base + group] = prefix[lane];
+    }
+}
+
+void scatter_suffix(uint index) {
+    uint leftCount = words[bounds.header - 1u];
+    if (words[bounds.header] != bounds.expected_pairs || leftCount > bounds.expected_pairs ||
+        index >= bounds.expected_pairs - leftCount) {
+        return;
+    }
+    uint group = rightmost_base(bounds.group_base, group_count(bounds.build_rows), index);
+    uint local = index - words[bounds.group_base + group];
+    uint groupStart = group * LANES;
+    uint rows = min(LANES, bounds.build_rows - groupStart);
+    uint build = groupStart + rightmost_base(marks_base() + groupStart, rows, local);
+    uint pair = bounds.pairs + 2u * (leftCount + index);
+    words[pair] = MISSING_ORDINAL;
+    words[pair + 1u] = build;
+}
+
+void run_full(uint group, uint lane, uint index) {
+    if (bounds.phase == FULL_MATCH_AND_CLEAR) {
+        if (index < bounds.build_rows) {
+            words[marks_base() + index] = 0u;
+        }
+        if (group < group_count(bounds.probe_rows)) {
+            match_and_scan(group, lane, index, false, true);
+        }
+    } else if (bounds.phase == FULL_PREFIX_COUNT && group == 0u) {
+        uint total = scan_group_bases(lane, group_count(bounds.probe_rows));
+        if (lane == LANES - 1u) {
+            // Poison a bad prefix so a later suffix cannot hide a mismatch.
+            words[bounds.header - 1u] = total == bounds.expected_pairs ? total : MISSING_ORDINAL;
+        }
+    } else if (bounds.phase == FULL_PREFIX_SCATTER) {
+        scatter(index, false, true);
+    } else if (bounds.phase == FULL_SCAN_UNMATCHED && group < group_count(bounds.build_rows)) {
+        scan_unmatched(group, lane, index);
+    } else if (bounds.phase == FULL_TOTAL_COUNT && group == 0u) {
+        uint tail = scan_group_bases(lane, group_count(bounds.build_rows));
+        if (lane == LANES - 1u) {
+            uint leftCount = words[bounds.header - 1u];
+            words[bounds.header] = leftCount <= bounds.expected_pairs ? leftCount + tail : MISSING_ORDINAL;
+        }
+    } else if (bounds.phase == FULL_SUFFIX_SCATTER) {
+        scatter_suffix(index);
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    bool full = bounds.phase >= FULL_MATCH_AND_CLEAR;
+    bool existence = !full && bounds.phase >= SEMI_MATCH_AND_SCAN;
+    bool count_phase = bounds.phase == SCAN_GROUPS || bounds.phase == EXISTENCE_SCAN_GROUPS;
+    // Uniform guards prevent bad flags or capacities from reaching a barrier
+    // or emitting pairs. Push offsets still come from the validated host layout.
+    bool invalid_flags = (existence || full) ? bounds.flags > MATCH_MISSING :
+        bounds.flags > 7u || (bounds.flags & (OUTER | MIRROR_PAIRS)) == MIRROR_PAIRS;
+    if (invalid_flags || bounds.probe_rows > MAX_ROWS || bounds.build_rows > MAX_ROWS ||
+        bounds.expected_pairs > MAX_PAIRS || (existence && bounds.expected_pairs > bounds.probe_rows)) {
+        if (group == 0u && lane == 0u) {
+            if (bounds.phase == FULL_PREFIX_COUNT) {
+                words[bounds.header - 1u] = MISSING_ORDINAL;
+            } else if (count_phase || bounds.phase == FULL_TOTAL_COUNT) {
+                words[bounds.header] = MISSING_ORDINAL;
+            }
+        }
+        return;
+    }
+    uint index = group * LANES + lane;
+    if (full) {
+        run_full(group, lane, index);
+    } else if (bounds.phase == MATCH_AND_SCAN || bounds.phase == SEMI_MATCH_AND_SCAN || bounds.phase == ANTI_MATCH_AND_SCAN) {
+        if (group < group_count(bounds.probe_rows)) {
+            match_and_scan(group, lane, index, existence, false);
+        }
+    } else if (count_phase) {
+        if (group == 0u) {
+            scan_groups(lane);
+        }
+    } else if (bounds.phase == SCATTER || bounds.phase == EXISTENCE_SCATTER) {
+        scatter(index, existence, false);
+    }
+}

@@ -1,0 +1,133 @@
+"""Qualify exact Text grouping and first-record selection on one Ready binding."""
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_text_equality_keys.{processing_db_text_equality_keys}
+use std.gc_async_mut.cuda.{cuda_device_get}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_text_group_count.{processing_submit_text_group_count_by_ready}
+use std.gc_async_mut.processing.dataframe_u32_selection.{processing_submit_text_distinct_by_ready}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+struct TextRow:
+    ordinal: i64
+    key: text?
+    payload: i64?
+
+var visits: [i64] = []
+
+fn key_of(row: TextRow) -> text?:
+    visits.push(row.ordinal * 2)
+    row.key
+
+fn value_of(row: TextRow) -> i64?:
+    visits.push(row.ordinal * 2 + 1)
+    row.payload
+
+fn complete(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32):
+    assert(ticket.operation.slot == 7u32 and ticket.operation.generation == generation)
+    for attempt in 0..200000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, ticket) and receipt.completion.status == 0i32)
+                return
+            case _: panic("Text equality had no known terminal state")
+    panic("Text equality timed out")
+
+fn check_origin(profile: ProcessingBackendProfile, origin: ProcessingBackendOrigin,
+        device: ProcessingDeviceEvidence, readback: u64, expected: u64):
+    match profile:
+        case ProcessingBackendProfile.CudaStrict:
+            assert(origin == ProcessingBackendOrigin.Cuda and readback == expected)
+            match device:
+                case ProcessingDeviceEvidence.Cuda(physical):
+                    val selected = cuda_device_identity(cuda_device_get(0))
+                    assert(selected > 0 and physical == selected)
+                case _: panic("strict CUDA Text equality lacked device evidence")
+        case ProcessingBackendProfile.VulkanStrict:
+            assert(origin == ProcessingBackendOrigin.Vulkan and readback == expected)
+            val selected = unsafe(capabilities: [ffi]):
+                vulkan_sffi_selected_device_identity_v1(vulkan_get_device()).unwrap()
+            match device:
+                case ProcessingDeviceEvidence.Vulkan(physical):
+                    assert(physical.device_uuid == selected.device_uuid and physical.driver_uuid == selected.driver_uuid)
+                case _: panic("strict Vulkan Text equality lacked device evidence")
+        case _:
+            assert(origin == ProcessingBackendOrigin.Host and readback == 0u64)
+            match device:
+                case ProcessingDeviceEvidence.NoDevice: pass
+                case _: panic("CPU Text equality had device evidence")
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val profile = if args.contains("--cuda-strict"): ProcessingBackendProfile.CudaStrict
+        elif args.contains("--vulkan-strict"): ProcessingBackendProfile.VulkanStrict
+        else: ProcessingBackendProfile.CpuReference
+    if profile == ProcessingBackendProfile.VulkanStrict: assert(vulkan_init())
+    val owner = ConfiguredSosixProcessingExecutor.open(
+        SosixCapabilityRef(slot: 97u32, generation: 1u32), profile, 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    # U+00E9 and U+0065 U+0301 have different raw UTF-8 encodings.
+    val keys: [text?] = [Some(""), None, Some("é"), Some("é"), Some("É"),
+        Some("é"), Some(""), None, Some("A"), Some("a"), Some("A")]
+    val encoded = processing_db_text_equality_keys(keys, []).unwrap()
+    assert(encoded.vocabulary == ["", "é", "é", "É", "A", "a"])
+    assert(encoded.first.present[0] and not encoded.first.present[1])
+    assert(encoded.first.values[0] == encoded.first.values[1])
+
+    var rows: [TextRow] = []
+    for ordinal in 0..keys.len():
+        val value: i64? = if ordinal == 5 or ordinal == 7 or ordinal == 10: None else: Some(0)
+        rows.push(TextRow(ordinal: ordinal, key: keys[ordinal], payload: value))
+    val group_cap = processing_submit_text_group_count_by_ready(ready, rows, key_of, value_of, true, 6)
+    assert(group_cap.unwrap_err() == "db-group-output-limit")
+    val distinct_cap = processing_submit_text_distinct_by_ready(ready, rows, key_of, true, 6)
+    assert(distinct_cap.unwrap_err() == "db-distinct-output-limit")
+
+    visits = []
+    var grouping = processing_submit_text_group_count_by_ready(ready, rows, key_of, value_of, true, 7).unwrap()
+    assert(visits == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
+    rows[0] = TextRow(ordinal: 99, key: Some("changed"), payload: None)
+    complete(ready, grouping.ticket(), 1u32)
+    val grouped = grouping.take().unwrap()
+    assert(grouped.groups.map(\group: group.first_row) == [0, 1, 2, 3, 4, 8, 9])
+    assert(grouped.groups.map(\group: group.key) == [Some(""), None, Some("é"), Some("é"), Some("É"), Some("A"), Some("a")])
+    assert(grouped.groups.map(\group: group.row_count) == [2, 2, 2, 1, 1, 2, 1])
+    assert(grouped.groups.map(\group: group.value_count) == [2, 1, 1, 1, 1, 1, 1])
+    assert(grouped.completion.completion.transferred == 196u64)
+    check_origin(profile, grouped.origin, grouped.device, grouped.device_readback_bytes.unwrap(), 148u64)
+    assert(grouping.take().is_err() and grouping.observe().is_err())
+
+    rows[0] = TextRow(ordinal: 0, key: Some(""), payload: Some(0))
+    visits = []
+    var distinct = processing_submit_text_distinct_by_ready(ready, rows, key_of, false, 6).unwrap()
+    assert(visits == [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20])
+    rows[0] = TextRow(ordinal: 99, key: Some("changed again"), payload: None)
+    complete(ready, distinct.ticket(), 2u32)
+    val chosen = distinct.take_records().unwrap()
+    assert(chosen.rows.map(\row: row.ordinal) == [0, 2, 3, 4, 8, 9])
+    assert(chosen.rows[0].key.unwrap() == "" and chosen.rows[0].payload.unwrap() == 0)
+    assert(chosen.completion.completion.transferred == 48u64)
+    check_origin(profile, chosen.origin, chosen.device, chosen.device_readback_bytes.unwrap(), 128u64)
+    assert(distinct.take_records().is_err())
+
+    rows[0] = TextRow(ordinal: 0, key: Some(""), payload: Some(0))
+    var with_missing = processing_submit_text_distinct_by_ready(ready, rows, key_of, true, 7).unwrap()
+    complete(ready, with_missing.ticket(), 3u32)
+    val all_keys = with_missing.take_records().unwrap()
+    assert(all_keys.rows.map(\row: row.ordinal) == [0, 1, 2, 3, 4, 8, 9])
+    assert(all_keys.rows[0].key.is_some() and all_keys.rows[1].key.is_none())
+    assert(all_keys.completion.completion.transferred == 56u64)
+    check_origin(profile, all_keys.origin, all_keys.device, all_keys.device_readback_bytes.unwrap(), 148u64)
+    assert(control.revoke() and owner.shutdown())
+    if profile == ProcessingBackendProfile.VulkanStrict: assert(vulkan_shutdown())
+    print("PASS typed Text Group and Distinct preserve raw equality, stable rows and provider evidence")
+    0

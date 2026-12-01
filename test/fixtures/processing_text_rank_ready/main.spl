@@ -1,0 +1,105 @@
+"""Run the same typed Text ranking workload under each configured Ready profile."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_bindings_match, processing_tickets_match}
+use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.processing.dataframe_u32_selection.{ProcessingU32RecordSelection, processing_submit_text_sort_by_ready, processing_submit_text_top_k_by_ready}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+struct Entry:
+    ordinal: i64
+    key: text?
+
+var visits: [i64] = []
+
+fn key_of(row: Entry) -> text?:
+    visits.push(row.ordinal)
+    row.key
+
+fn input_records() -> [Entry]:
+    val keys: [text?] = [Some("서울"), None, Some("é"), Some(""), Some("A"), Some("a"), Some("A"), Some("é"), None]
+    var rows: [Entry] = []
+    for ordinal in 0..keys.len():
+        rows.push(Entry(ordinal: ordinal, key: keys[ordinal]))
+    rows
+
+fn check_location(profile: ProcessingBackendProfile, origin: ProcessingBackendOrigin,
+        device: ProcessingDeviceEvidence, bytes: u64?, expected: u64) -> text:
+    match device:
+        case ProcessingDeviceEvidence.NoDevice:
+            assert(profile == ProcessingBackendProfile.CpuReference and origin == ProcessingBackendOrigin.Host)
+            assert(bytes.unwrap() == 0u64)
+            "host"
+        case ProcessingDeviceEvidence.Cuda(identity):
+            assert(profile == ProcessingBackendProfile.CudaStrict and origin == ProcessingBackendOrigin.Cuda)
+            assert(identity > 0 and bytes.unwrap() == expected)
+            identity.to_text()
+        case ProcessingDeviceEvidence.Vulkan(physical):
+            assert(profile == ProcessingBackendProfile.VulkanStrict and origin == ProcessingBackendOrigin.Vulkan)
+            assert(physical.device_uuid != "" and physical.driver_uuid != "" and bytes.unwrap() == expected)
+            physical.device_uuid + "/" + physical.driver_uuid
+
+fn check(request: ProcessingU32RecordSelection<Entry>, ticket: ProcessingTicket, expected: [i64],
+        profile: ProcessingBackendProfile, generation: u32) -> text:
+    var operation = request
+    assert(ticket.api_id == SOSIX_ID_PROCESSING_EXECUTE)
+    assert(ticket.binding.session.slot == 29u32 and ticket.binding.session.generation == 1u32)
+    assert(ticket.operation.slot == 7u32 and ticket.operation.generation == generation)
+    for poll in 0..200000:
+        match operation.observe().unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(receipt):
+                assert(processing_tickets_match(receipt.ticket, ticket))
+                val result = operation.take_records().unwrap()
+                assert(processing_tickets_match(result.completion.ticket, ticket))
+                val reference = input_records()
+                assert(result.rows.len() == expected.len())
+                for i in 0..expected.len():
+                    assert(result.rows[i].ordinal == expected[i] and result.rows[i].key == reference[expected[i]].key)
+                val count = expected.len().to_u64()
+                assert(result.completion.completion.status == 0i32 and result.completion.completion.transferred == count * 8u64)
+                val identity = check_location(profile, result.origin, result.device, result.device_readback_bytes, count * 4u64)
+                assert(operation.take_records().unwrap_err() == "processing-selection-stale-ticket")
+                assert(operation.observe().unwrap_err() == "processing-selection-stale-ticket")
+                return identity
+            case ProcessingObservation.Unknown: panic("text ranking completion unknown")
+    panic("text ranking completion timeout")
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val expected = match profile:
+        case ProcessingBackendProfile.CpuReference: "--expect-cpu_reference"
+        case ProcessingBackendProfile.CudaStrict: "--expect-cuda_strict"
+        case ProcessingBackendProfile.VulkanStrict: "--expect-vulkan_strict"
+        case _: return 1
+    val args = get_args()
+    var selectors = 0
+    for arg in args:
+        if arg.starts_with("--expect-"): selectors = selectors + 1
+    if selectors != 1 or not args.contains(expected): return 1
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    if vulkan: assert(vulkan_init())
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 29u32, generation: 1u32), 7u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    var source = input_records()
+    val sorted = processing_submit_text_sort_by_ready(control.operations, source, key_of, false, true).unwrap()
+    assert(visits == [0, 1, 2, 3, 4, 5, 6, 7, 8])
+    source[4] = Entry(ordinal: 99, key: Some("caller edit"))
+    val first = sorted.ticket()
+    val identity = check(sorted, first, [3, 4, 6, 5, 2, 7, 0, 1, 8], profile, 1u32)
+    visits = []
+    val top = processing_submit_text_top_k_by_ready(control.operations, input_records(), key_of, 7, true, false).unwrap()
+    assert(visits == [0, 1, 2, 3, 4, 5, 6, 7, 8])
+    val second = top.ticket()
+    assert(processing_bindings_match(first.binding, second.binding))
+    assert(check(top, second, [1, 8, 0, 7, 2, 5, 4], profile, 2u32) == identity)
+    assert(control.revoke() and owner.shutdown())
+    if vulkan: assert(vulkan_shutdown())
+    print("PASS typed Text Sort and TopK preserve byte order and exact Ready placement")
+    0

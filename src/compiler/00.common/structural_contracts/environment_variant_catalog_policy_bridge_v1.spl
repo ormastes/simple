@@ -8,9 +8,11 @@ use compiler.common.structural_contracts.environment_variant_policy_v1.{
     ENVIRONMENT_VARIANT_POLICY_SCHEMA_V1
 }
 use compiler.common.structural_contracts.offload_profile.{OffloadMode, OffloadFallbackPolicy}
+use std.common.crypto.sha256.{sha256_text}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
-    EnvironmentDigest256V1, EnvironmentFeatureSetV1
+    VariantDescriptorV1, ENV_PLACEMENT_STATIC_V1, ENV_GPU_API_VULKAN_V1, ENV_GPU_API_CUDA_V1,
+    environment_processing_root_contract_identity_v1, EnvironmentDigest256V1, EnvironmentFeatureSetV1
 }
 use std.nogc_sync_mut.composition.environment_variants.policy.{
     ENV_POLICY_PREFER_V1, ENV_POLICY_REQUIRE_V1, ENV_POLICY_MAX_V1
@@ -138,3 +140,97 @@ pub fn environment_variant_catalog_policy_project_v1(
         frontend_fallback: decision.frontend_fallback,
         explain_policy_digest: decision.policy_digest,
         binding_policy_digest: binding_digest))
+
+# Static builtin reference semantics are positively declared by the admitted
+# root, separately from its target architecture and absence of GPU inputs.
+pub fn environment_processing_cpu_semantic_identity_v1() -> EnvironmentDigest256V1:
+    environment_variant_policy_digest256_v1(sha256_text("simple.environment.processing.cpu-reference.v1")).unwrap()
+
+pub fn environment_processing_vulkan_strict_semantic_identity_v1() -> EnvironmentDigest256V1:
+    environment_variant_policy_digest256_v1(sha256_text("simple.environment.processing.vulkan-strict.v1")).unwrap()
+
+pub fn environment_processing_cuda_signed_tile_semantic_identity_v1() -> EnvironmentDigest256V1:
+    environment_variant_policy_digest256_v1(sha256_text("simple.environment.processing.cuda-signed-tile.v1")).unwrap()
+
+pub fn environment_processing_cuda_tile_image_contract_identity_v1() -> EnvironmentDigest256V1:
+    environment_variant_policy_digest256_v1(sha256_text("simple.environment.processing.cuda-tile-sffi.v1")).unwrap()
+
+pub fn environment_digest_key_v1(d: EnvironmentDigest256V1) -> text:
+    "{d.w0}/{d.w1}/{d.w2}/{d.w3}"
+
+pub fn environment_processing_cpu_catalog_project_v1(decision: EnvironmentVariantPolicyDecisionInputV1,
+        ceiling_owner: EnvironmentVariantCatalogPolicyAuthorityV1, root: VariantDescriptorV1
+) -> Result<EnvironmentVariantCatalogPolicyProjectionV1, EnvironmentVariantCatalogPolicyBridgeErrorV1>:
+    if not decision.processing_require_cpu_reference or decision.processing_require_cuda_signed_tile or
+       decision.schema_version != ENVIRONMENT_VARIANT_POLICY_SCHEMA_V1 or
+       decision.policy_digest != sha256_text("simple/environment-variant-policy/v1|" + decision.explanation):
+        return Err(EnvironmentVariantCatalogPolicyBridgeErrorV1.InvalidDecision)
+    if root.contract_identity != environment_processing_root_contract_identity_v1() or
+       root.semantic_identity != environment_processing_cpu_semantic_identity_v1() or
+       root.placement != ENV_PLACEMENT_STATIC_V1 or root.required_device_api != 0u32 or
+       root.minimum_device_api_version != 0u32 or root.required_device_features.count != 0u32 or
+       root.required_memory_domain_bits != 0u64 or root.minimum_device_buffer_bytes != 0u64 or
+       root.minimum_workgroup_invocations != 0u32 or root.minimum_queue_family_count != 0u32:
+        return Err(EnvironmentVariantCatalogPolicyBridgeErrorV1.InvalidDecision)
+    _environment_processing_required_catalog_project_v1(decision, ceiling_owner, root,
+        "simple/environment-processing-cpu-require/v1|")
+
+pub fn environment_processing_vulkan_strict_catalog_project_v1(decision: EnvironmentVariantPolicyDecisionInputV1,
+        ceiling_owner: EnvironmentVariantCatalogPolicyAuthorityV1, root: VariantDescriptorV1
+) -> Result<EnvironmentVariantCatalogPolicyProjectionV1, EnvironmentVariantCatalogPolicyBridgeErrorV1>:
+    if not decision.processing_require_vulkan_strict or decision.processing_require_cpu_reference or
+       decision.processing_require_cuda_signed_tile or
+       decision.schema_version != ENVIRONMENT_VARIANT_POLICY_SCHEMA_V1 or
+       not decision.explanation.contains(";processing_require=vulkan-strict;processing_source=") or
+       decision.policy_digest != sha256_text("simple/environment-variant-policy/v1|" + decision.explanation):
+        return Err(EnvironmentVariantCatalogPolicyBridgeErrorV1.InvalidDecision)
+    # The registered combined scan and Tile route needs Vulkan 1.2, the
+    # 128 MiB ring buffer envelope and a 128-lane workgroup. Launch-axis and
+    # FP32 checks still belong to the reserved live device.
+    if root.contract_identity != environment_processing_root_contract_identity_v1() or
+       root.semantic_identity != environment_processing_vulkan_strict_semantic_identity_v1() or
+       root.placement != ENV_PLACEMENT_STATIC_V1 or root.required_device_api != ENV_GPU_API_VULKAN_V1 or
+       root.minimum_device_api_version < 0x00402000u32 or root.required_device_features.count != 0u32 or
+       root.required_memory_domain_bits != 0u64 or root.minimum_device_buffer_bytes < 134217728u64 or
+       root.minimum_workgroup_invocations < 128u32 or root.minimum_queue_family_count < 1u32:
+        return Err(EnvironmentVariantCatalogPolicyBridgeErrorV1.InvalidDecision)
+    _environment_processing_required_catalog_project_v1(decision, ceiling_owner, root,
+        "simple/environment-processing-vulkan-strict-require/v1|")
+
+pub fn environment_processing_cuda_signed_tile_catalog_project_v1(decision: EnvironmentVariantPolicyDecisionInputV1,
+        ceiling_owner: EnvironmentVariantCatalogPolicyAuthorityV1, root: VariantDescriptorV1
+) -> Result<EnvironmentVariantCatalogPolicyProjectionV1, EnvironmentVariantCatalogPolicyBridgeErrorV1>:
+    if not decision.processing_require_cuda_signed_tile or decision.processing_require_cpu_reference or
+       decision.processing_require_vulkan_strict or decision.schema_version != ENVIRONMENT_VARIANT_POLICY_SCHEMA_V1 or
+       not decision.explanation.contains(";processing_require=cuda-signed-tile;processing_source=") or
+       decision.policy_digest != sha256_text("simple/environment-variant-policy/v1|" + decision.explanation):
+        return Err(EnvironmentVariantCatalogPolicyBridgeErrorV1.InvalidDecision)
+    # This describes the measured host processing service. The signed CUDA
+    # image is an admitted dependency with its own target and ABI contract.
+    if root.contract_identity != environment_processing_root_contract_identity_v1() or
+       root.semantic_identity != environment_processing_cuda_signed_tile_semantic_identity_v1() or
+       root.placement != ENV_PLACEMENT_STATIC_V1 or root.required_device_api != ENV_GPU_API_CUDA_V1 or
+       root.dependencies.count == 0u32:
+        return Err(EnvironmentVariantCatalogPolicyBridgeErrorV1.InvalidDecision)
+    _environment_processing_required_catalog_project_v1(decision, ceiling_owner, root,
+        "simple/environment-processing-cuda-signed-tile-require/v1|")
+
+fn _environment_processing_required_catalog_project_v1(decision: EnvironmentVariantPolicyDecisionInputV1,
+        ceiling_owner: EnvironmentVariantCatalogPolicyAuthorityV1, root: VariantDescriptorV1, domain: text
+) -> Result<EnvironmentVariantCatalogPolicyProjectionV1, EnvironmentVariantCatalogPolicyBridgeErrorV1>:
+    val ceiling = _ceiling_for(decision, ceiling_owner)
+    if ceiling.architecture != ceiling_owner.execution_architecture:
+        return Err(EnvironmentVariantCatalogPolicyBridgeErrorV1.InvalidFeatureCeiling)
+    val cap = EnvironmentVariantCatalogPolicyRequestV1(mode: ENV_POLICY_MAX_V1,
+        requested_provider: root.provider_identity, preferred_variant: _zero(), max_architecture: ceiling.architecture,
+        max_startup_budget_us: ceiling_owner.max_startup_budget_us, max_placement: ceiling_owner.max_placement, max_feature_ceiling: ceiling)
+    val select = EnvironmentVariantCatalogPolicyRequestV1(mode: ENV_POLICY_REQUIRE_V1,
+        requested_provider: root.provider_identity, preferred_variant: root.variant_identity, max_architecture: ceiling.architecture,
+        max_startup_budget_us: 0u64, max_placement: 0u16, max_feature_ceiling: ceiling)
+    val digest = sha256_text(domain + decision.policy_digest +
+        "|" + environment_digest_key_v1(root.provider_identity) + "|" + environment_digest_key_v1(root.variant_identity) +
+        "|" + environment_digest_key_v1(root.artifact_digest))
+    Ok(EnvironmentVariantCatalogPolicyProjectionV1(cap_request: cap, selection_request: select,
+        frontend_offload: decision.frontend_offload, frontend_offload_auto: decision.frontend_offload_auto,
+        frontend_fallback: decision.frontend_fallback, explain_policy_digest: digest,
+        binding_policy_digest: environment_variant_policy_digest256_v1(digest)?))

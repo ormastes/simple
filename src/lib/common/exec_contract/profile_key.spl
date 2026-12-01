@@ -1,0 +1,119 @@
+#![allow(primitive_api)] # ProfileKey contract: every axis is a numeric identity with the design width (section 5.3)
+# MDSOC: feature dimension
+# Shared execution contract: ProfileKey and its counters.
+#
+# Design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md §5.3.
+#
+# Counts attach to a key with every axis below. Two keys that differ in any
+# axis never share counters. A profile is a hint: never proof of an assumption
+# and never a grant of authority. These keys cover guest hotness only; the
+# engine's own helpers report through the trace/sprof records.
+use std.common.exec_contract.function_unit.{ExecLanguage, FunctionUnit, exec_language_code}
+
+# `site_index` of a key that counts a whole function.
+pub val PROFILE_SITE_WHOLE_FUNCTION: u32 = 0xFFFFFFFFu32
+
+# Different overhead, so counts of different kinds are not comparable.
+pub enum ProfileInstrumentation:
+    Counter
+    Sampled
+    Traced
+
+fn _profile_instrumentation_code(kind: ProfileInstrumentation) -> i64:
+    match kind:
+        case Counter: 1
+        case Sampled: 2
+        case Traced: 3
+
+pub struct ProfileKey:
+    module_id: u64
+    function_index: u32
+    site_index: u32
+    language: ExecLanguage
+    semantic_version: u32
+    target_id: u64
+    runtime_version: u32
+    host_abi_id: u64
+    instrumentation: ProfileInstrumentation
+    policy_id: u32
+    context_epoch: u64
+
+pub fn profile_key_equal(a: ProfileKey, b: ProfileKey) -> bool:
+    if a.module_id != b.module_id: return false
+    if a.function_index != b.function_index: return false
+    if a.site_index != b.site_index: return false
+    if exec_language_code(a.language) != exec_language_code(b.language): return false
+    if a.semantic_version != b.semantic_version: return false
+    if a.target_id != b.target_id: return false
+    if a.runtime_version != b.runtime_version: return false
+    if a.host_abi_id != b.host_abi_id: return false
+    if _profile_instrumentation_code(a.instrumentation) != _profile_instrumentation_code(b.instrumentation): return false
+    if a.policy_id != b.policy_id: return false
+    a.context_epoch == b.context_epoch
+
+# Whole-function key of a unit. The module, function, language and semantic
+# version come from the unit; the remaining axes come from the context.
+pub fn profile_key_for_unit(unit: FunctionUnit, target_id: u64, runtime_version: u32, host_abi_id: u64, instrumentation: ProfileInstrumentation, policy_id: u32, context_epoch: u64) -> ProfileKey:
+    ProfileKey(module_id: unit.module_id, function_index: unit.function_index,
+        site_index: PROFILE_SITE_WHOLE_FUNCTION, language: unit.language,
+        semantic_version: unit.semantic_version, target_id: target_id,
+        runtime_version: runtime_version, host_abi_id: host_abi_id,
+        instrumentation: instrumentation, policy_id: policy_id, context_epoch: context_epoch)
+
+pub enum ProfileCounterKind:
+    Calls
+    Backedges
+    NativeEntries
+    GuardExits
+    Traps
+
+pub struct ProfileCounters:
+    calls: i64
+    backedges: i64
+    native_entries: i64
+    guard_exits: i64
+    traps: i64
+
+fn _profile_counters_add(c: ProfileCounters, kind: ProfileCounterKind, n: i64) -> ProfileCounters:
+    match kind:
+        case Calls: ProfileCounters(calls: c.calls + n, backedges: c.backedges, native_entries: c.native_entries, guard_exits: c.guard_exits, traps: c.traps)
+        case Backedges: ProfileCounters(calls: c.calls, backedges: c.backedges + n, native_entries: c.native_entries, guard_exits: c.guard_exits, traps: c.traps)
+        case NativeEntries: ProfileCounters(calls: c.calls, backedges: c.backedges, native_entries: c.native_entries + n, guard_exits: c.guard_exits, traps: c.traps)
+        case GuardExits: ProfileCounters(calls: c.calls, backedges: c.backedges, native_entries: c.native_entries, guard_exits: c.guard_exits + n, traps: c.traps)
+        case Traps: ProfileCounters(calls: c.calls, backedges: c.backedges, native_entries: c.native_entries, guard_exits: c.guard_exits, traps: c.traps + n)
+
+fn _profile_counters_get(c: ProfileCounters, kind: ProfileCounterKind) -> i64:
+    match kind:
+        case Calls: c.calls
+        case Backedges: c.backedges
+        case NativeEntries: c.native_entries
+        case GuardExits: c.guard_exits
+        case Traps: c.traps
+
+# Reference counter store: one counter set per distinct key. Single writer.
+# A key that was never recorded reads zero and takes no slot.
+pub class ProfileTable:
+    keys: [ProfileKey]
+    counters: [ProfileCounters]
+
+    fn _index_of(key: ProfileKey) -> i64:
+        for index in 0..self.keys.len():
+            if profile_key_equal(self.keys[index], key): return index
+        -1
+
+    fn key_count() -> i64:
+        self.keys.len()
+
+    fn read(key: ProfileKey, kind: ProfileCounterKind) -> i64:
+        val index = self._index_of(key)
+        if index < 0: return 0
+        _profile_counters_get(self.counters[index], kind)
+
+    me record(key: ProfileKey, kind: ProfileCounterKind, n: i64):
+        if n <= 0: return
+        val index = self._index_of(key)
+        if index < 0:
+            self.keys.push(key)
+            self.counters.push(_profile_counters_add(ProfileCounters(calls: 0, backedges: 0, native_entries: 0, guard_exits: 0, traps: 0), kind, n))
+            return
+        self.counters[index] = _profile_counters_add(self.counters[index], kind, n)

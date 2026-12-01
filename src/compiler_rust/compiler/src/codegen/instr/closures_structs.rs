@@ -670,6 +670,7 @@ pub(crate) fn compile_indirect_call<M: Module>(
     builder.switch_to_block(refuse_block);
     builder.seal_block(refuse_block);
     call_runtime_1(ctx, builder, "rt_value_not_callable", closure_ptr);
+    crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(14));
 
     // Call path: the existing boxed-entry indirect call.
@@ -3622,6 +3623,7 @@ pub(crate) fn compile_method_call_virtual<M: Module>(
     dest: &Option<VReg>,
     receiver: VReg,
     vtable_slot: usize,
+    trait_name: Option<&str>,
     param_types: &[TypeId],
     return_type: TypeId,
     args: &[VReg],
@@ -3639,6 +3641,7 @@ pub(crate) fn compile_method_call_virtual<M: Module>(
         ) {
             call_runtime_2_void(ctx, builder, "rt_eprintln_str", msg_ptr, msg_len);
         }
+        crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
         builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(13));
         // Unreachable continuation: satisfy the SSA builder with a fresh block.
         let cont = builder.create_block();
@@ -3664,6 +3667,7 @@ pub(crate) fn compile_method_call_virtual<M: Module>(
         emit_jit_vtable_receiver_guard(ctx, builder, recv_obj, vtable_slot);
     }
     let vtable_ptr = builder.ins().load(types::I64, MemFlags::new(), recv_obj, 0);
+    let vtable_ptr = redirect_to_trait_vtable(ctx, builder, vtable_ptr, trait_name);
     let slot_offset = (vtable_slot as i32) * 8;
     let method_ptr = builder.ins().load(types::I64, MemFlags::new(), vtable_ptr, slot_offset);
 
@@ -3748,6 +3752,7 @@ fn emit_jit_vtable_receiver_guard<M: Module>(
     }
     // rt_method_not_found exits; without it, a trap is still a clean stop
     // compared with jumping through field data.
+    crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(13));
 
     builder.switch_to_block(ok);
@@ -3929,4 +3934,41 @@ fn try_emit_vtable_type_switch<M: Module>(
         );
     }
     Ok(true)
+}
+
+/// An object's header word holds its FIRST trait impl's vtable. When the call
+/// goes through another trait, the struct's table for THAT trait is a
+/// different data object; swap the loaded header for it so `vtable_slot`
+/// indexes the right table. Traits that are every implementor's header table
+/// emit nothing here. Bug seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.
+fn redirect_to_trait_vtable<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    header: cranelift_codegen::ir::Value,
+    trait_name: Option<&str>,
+) -> cranelift_codegen::ir::Value {
+    let Some(pairs) = trait_name.and_then(|t| ctx.vtable_trait_redirects.get(t)) else {
+        return header;
+    };
+    if pairs.is_empty() {
+        return header;
+    }
+    let pairs = pairs.clone();
+    let merge = builder.create_block();
+    builder.append_block_param(merge, types::I64);
+    for (header_table, trait_table) in pairs {
+        let header_global = ctx.module.declare_data_in_func(header_table, builder.func);
+        let expected = builder.ins().global_value(types::I64, header_global);
+        let table_global = ctx.module.declare_data_in_func(trait_table, builder.func);
+        let table = builder.ins().global_value(types::I64, table_global);
+        let hit = builder.ins().icmp(IntCC::Equal, header, expected);
+        let next = builder.create_block();
+        builder.ins().brif(hit, merge, &[table], next, &[]);
+        builder.switch_to_block(next);
+        builder.seal_block(next);
+    }
+    builder.ins().jump(merge, &[header]);
+    builder.switch_to_block(merge);
+    builder.seal_block(merge);
+    builder.block_params(merge)[0]
 }

@@ -1,0 +1,177 @@
+"""Run unchanged under cpu_reference, cuda_strict and vulkan_strict."""
+use std.common.binary_io.{f64_from_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding, processing_binding_snapshot, processing_bindings_match, processing_tickets_match, processing_take_as_result, ProcessingTicket}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_rank_f64_ir.{ProcessingDbRankF64Ir, processing_db_rank_f64_plan}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, processing_open_configured_sosix}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.dataframe_f64_rank.{ProcessingF64RankProgress, processing_submit_f64_rank_ready,
+    processing_submit_f64_top_k_records_projection_ready, processing_submit_f64_sort_records_projection_ready}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn check(ready: ProcessingReadyOperationsV1, ir: ProcessingDbRankF64Ir, expected: [i64],
+        origin: ProcessingBackendOrigin, first_generation: u32) -> ProcessingBinding:
+    var stages = processing_submit_f64_rank_ready(ready, ir).unwrap()
+    val first = stages.active_ticket().unwrap()
+    assert(first.operation.generation == first_generation and stages.completed_low_receipt().is_none())
+    assert(processing_take_as_result(stages.take_with_disposition()).is_err())
+    for poll in 0..200000:
+        match stages.observe().unwrap():
+            case ProcessingF64RankProgress.Pending: pass
+            case ProcessingF64RankProgress.Unknown: panic("rank device completion unknown")
+            case ProcessingF64RankProgress.Complete:
+                val edited_low = stages.completed_low_receipt().unwrap()
+                match edited_low.device:
+                    case ProcessingDeviceEvidence.Vulkan(identity):
+                        var published = identity
+                        published.device_uuid = "caller edit"
+                    case _: pass
+                val observed_low = stages.completed_low_receipt().unwrap()
+                match observed_low.device:
+                    case ProcessingDeviceEvidence.Vulkan(identity): assert(identity.device_uuid != "caller edit")
+                    case _: pass
+                val second = stages.active_ticket().unwrap()
+                val result = processing_take_as_result(stages.take_with_disposition()).unwrap()
+                assert(result.ordinals == expected)
+                val low = result.low.unwrap()
+                assert(processing_tickets_match(observed_low.completion.ticket, low.completion.ticket))
+                val high = result.high.unwrap()
+                assert(processing_tickets_match(first, low.completion.ticket) and processing_tickets_match(second, high.completion.ticket))
+                assert(second.operation.generation == first_generation + 1u32 and processing_bindings_match(first.binding, second.binding))
+                val n = ir.keys.len().to_u64()
+                val k = expected.len().to_u64()
+                assert(low.origin == origin and high.origin == origin)
+                assert(low.completion.completion.transferred == n * 8u64 and high.completion.completion.transferred == k * 8u64)
+                val stride = if origin == ProcessingBackendOrigin.Host: 0u64 else: 4u64
+                assert(low.device_readback_bytes.unwrap() == n * stride and high.device_readback_bytes.unwrap() == k * stride)
+                match (low.device, high.device):
+                    case (ProcessingDeviceEvidence.Cuda(a), ProcessingDeviceEvidence.Cuda(b)):
+                        assert(origin == ProcessingBackendOrigin.Cuda and a == b and a > 0)
+                    case (ProcessingDeviceEvidence.Vulkan(a), ProcessingDeviceEvidence.Vulkan(b)):
+                        assert(origin == ProcessingBackendOrigin.Vulkan and a.device_uuid == b.device_uuid and a.driver_uuid == b.driver_uuid)
+                    case (ProcessingDeviceEvidence.NoDevice, ProcessingDeviceEvidence.NoDevice):
+                        assert(origin == ProcessingBackendOrigin.Host)
+                    case _: panic("rank stages used different device evidence")
+                assert(stages.active_ticket().is_none() and stages.completed_low_receipt().is_none() and stages.observe().is_err())
+                assert(processing_take_as_result(stages.take_with_disposition()).is_err())
+                return processing_binding_snapshot(second.binding)
+    panic("rank device completion timeout")
+
+
+fn submit_for_stale_binding(ready: ProcessingReadyOperationsV1, operation: ProcessingCpuOperation,
+        expected: ProcessingBinding) -> Result<ProcessingTicket, text>:
+    var stale = processing_binding_snapshot(expected)
+    stale.provider_generation = stale.provider_generation + 1u64
+    ready.submit_on_binding(operation, stale)
+
+fn check_second_stage_refusal(ready: ProcessingReadyOperationsV1, ir: ProcessingDbRankF64Ir,
+        origin: ProcessingBackendOrigin):
+    val boundary = ProcessingReadyOperationsV1(prepare_operation: ready.prepare_operation,
+        submit_plan: ready.submit_plan, observe_ticket: ready.observe_ticket,
+        consume_ticket: ready.consume_ticket, submit_bound_operation: \operation, expected:
+            submit_for_stale_binding(ready, operation, expected))
+    var stages = processing_submit_f64_rank_ready(boundary, ir).unwrap()
+    val low_ticket = stages.active_ticket().unwrap()
+    assert(low_ticket.operation.generation == 5u32)
+    for poll in 0..200000:
+        match stages.observe().unwrap():
+            case ProcessingF64RankProgress.Pending: pass
+            case ProcessingF64RankProgress.Unknown: panic("rank low completion unknown")
+            case ProcessingF64RankProgress.Complete:
+                assert(stages.active_ticket().is_none())
+                var edited = stages.completed_low_receipt().unwrap()
+                edited.completion.ticket.operation.generation = 0u32
+                edited.device_readback_bytes = None
+                val receipt = stages.completed_low_receipt().unwrap()
+                assert(receipt.device_readback_bytes.is_some())
+                assert(processing_tickets_match(low_ticket, receipt.completion.ticket) and receipt.origin == origin)
+                assert(processing_take_as_result(stages.take_with_disposition()).unwrap_err()
+                    == "processing-ready-binding-changed")
+                assert(stages.completed_low_receipt().is_none())
+                return
+    panic("rank low completion timeout")
+
+fn check_records(ready: ProcessingReadyOperationsV1, keys: [f64?], origin: ProcessingBackendOrigin):
+    var original = ["one", "missing", "negative-zero", "first-nan", "positive-zero", "negative-one", "next-up", "second-nan"]
+    var ranked = processing_submit_f64_sort_records_projection_ready(ready, original, keys, false, false, true).unwrap()
+    val low = ranked.active_ticket().unwrap()
+    assert(low.operation.generation == 8u32)
+    original[1] = "caller edit"
+    for poll in 0..200000:
+        match ranked.observe().unwrap():
+            case ProcessingF64RankProgress.Pending: pass
+            case ProcessingF64RankProgress.Unknown: panic("record rank completion unknown")
+            case ProcessingF64RankProgress.Complete:
+                val high = ranked.active_ticket().unwrap()
+                assert(high.operation.generation == 9u32 and processing_bindings_match(low.binding, high.binding))
+                val completed = processing_take_as_result(ranked.take_records_with_disposition()).unwrap()
+                assert(completed.rows == ["missing", "negative-one", "negative-zero", "positive-zero",
+                    "one", "next-up", "first-nan", "second-nan"])
+                assert(processing_tickets_match(low, completed.low.unwrap().completion.ticket))
+                assert(processing_tickets_match(high, completed.high.unwrap().completion.ticket))
+                assert(completed.low.unwrap().origin == origin and completed.high.unwrap().origin == origin)
+                assert(processing_take_as_result(ranked.take_records_with_disposition()).is_err())
+                return
+    panic("record rank completion timeout")
+
+fn main() -> i64:
+    val profile = processing_selected_backend()
+    val expected = match profile:
+        case ProcessingBackendProfile.CpuReference: "--expect-cpu_reference"
+        case ProcessingBackendProfile.CudaStrict: "--expect-cuda_strict"
+        case ProcessingBackendProfile.VulkanStrict: "--expect-vulkan_strict"
+        case _: return 1
+    val args = get_args()
+    var selectors = 0
+    for arg in args:
+        if arg.starts_with("--expect-"): selectors = selectors + 1
+    if selectors != 1 or not args.contains(expected): return 1
+    val origin = match profile:
+        case ProcessingBackendProfile.CpuReference: ProcessingBackendOrigin.Host
+        case ProcessingBackendProfile.CudaStrict: ProcessingBackendOrigin.Cuda
+        case ProcessingBackendProfile.VulkanStrict: ProcessingBackendOrigin.Vulkan
+        case _: return 1
+    val vulkan = profile == ProcessingBackendProfile.VulkanStrict
+    if vulkan: assert(vulkan_init())
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 91u32, generation: 1u32), 4u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val nan = f64_from_bits(0x7ff8000000000042u64)
+    val keys: [f64?] = [Some(1.0), None, Some(f64_from_bits(0x8000000000000000u64)), Some(nan),
+        Some(0.0), Some(-1.0), Some(f64_from_bits(0x3ff0000000000001u64)), Some(nan)]
+    val ir = ProcessingDbRankF64Ir(keys: keys, limit: 6, descending: false, missing_last: false, nan_last: true)
+    var foreign = check(control.operations, ir, [1, 5, 2, 4, 0, 6], origin, 1u32)
+    foreign.provider_generation = foreign.provider_generation + 1u64
+    val frozen = processing_db_rank_f64_plan(ir).unwrap()
+    assert(control.operations.submit_on_binding(ProcessingCpuOperation.SortU32(frozen.low), foreign).unwrap_err()
+        == "processing-ready-binding-changed")
+    val reverse = ProcessingDbRankF64Ir(keys: keys, limit: 100, descending: true, missing_last: true, nan_last: false)
+    _ = check(control.operations, reverse, [3, 7, 6, 0, 2, 4, 5, 1], origin, 3u32)
+    val input_rows = ["first", "second"]
+    val input_keys: [f64?] = [Some(1.0), None]
+    assert(processing_submit_f64_top_k_records_projection_ready(control.operations, input_rows,
+        [Some(1.0)], 0, false, true, true).unwrap_err() == "f64-rank-record-length-mismatch")
+    assert(processing_submit_f64_top_k_records_projection_ready(control.operations, input_rows,
+        input_keys, -1, false, true, true).unwrap_err() == "db-f64-rank-negative-limit")
+    var empty_records = processing_submit_f64_top_k_records_projection_ready(control.operations, input_rows,
+        input_keys, 0, false, true, true).unwrap()
+    assert(empty_records.active_ticket().is_none() and empty_records.observe().unwrap() == ProcessingF64RankProgress.Complete)
+    val empty_batch = processing_take_as_result(empty_records.take_records_with_disposition()).unwrap()
+    assert(empty_batch.rows.len() == 0 and empty_batch.low.is_none() and empty_batch.high.is_none())
+    assert(processing_take_as_result(empty_records.take_records_with_disposition()).is_err())
+    val zero = ProcessingDbRankF64Ir(keys: keys, limit: 0, descending: false, missing_last: true, nan_last: true)
+    var idle = processing_submit_f64_rank_ready(control.operations, zero).unwrap()
+    assert(idle.active_ticket().is_none() and idle.observe().unwrap() == ProcessingF64RankProgress.Complete)
+    val empty = processing_take_as_result(idle.take_with_disposition()).unwrap()
+    assert(empty.ordinals.len() == 0 and empty.low.is_none() and empty.high.is_none())
+    check_second_stage_refusal(control.operations, ir, origin)
+    _ = check(control.operations, ir, [1, 5, 2, 4, 0, 6], origin, 6u32)
+    check_records(control.operations, keys, origin)
+    assert(control.revoke() and owner.shutdown())
+    if vulkan: assert(vulkan_shutdown())
+    print("PASS F64 Sort and TopK under one binding with exact phase receipts")
+    0

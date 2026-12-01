@@ -1,0 +1,99 @@
+"""Execute an admitted row-prefix word packet on the retained CUDA Tile session."""
+
+use std.common.processing.tile_ir.{ProcessingTileRowPrefixIr, ProcessingTileF32RowPrefix, ProcessingTileRowPrefixKind}
+use std.common.processing.tile_row_prefix_word_abi.{
+    PROCESSING_TILE_ROW_PREFIX_HAS_SEGMENTS,
+    PROCESSING_TILE_ROW_PREFIX_LANES, ProcessingTileRowPrefixWordPacket,
+    processing_tile_row_prefix_decode_words
+}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_memcpy_dtoh, cuda_memcpy_htod}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{CudaProcessingCompanion, CudaSession}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.cuda_tile_gemm.{ProcessingCudaTileExecutor}
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_u32s, raw_write_i64, rt_write_u32s_to_raw}
+
+struct ProcessingCudaTilePrefixOutput:
+    output: ProcessingTileF32RowPrefix
+    device_identity: i64
+    readback_bytes: u64
+
+enum ProcessingCudaTilePrefixOutcome:
+    Rejected(text)
+    Failed(text)
+    Unknown(text)
+    Completed(ProcessingCudaTilePrefixOutput)
+
+fn _dispatch_tile_prefix(session: CudaSession, storage: i64, host: i64, identity: i64,
+        request: ProcessingTileRowPrefixIr, packet: ProcessingTileRowPrefixWordPacket) -> ProcessingCudaTilePrefixOutcome:
+    val layout = packet.layout
+    if rt_write_u32s_to_raw(host, packet.words) != layout.total_words or
+            cuda_memcpy_htod(storage, host, layout.total_words * 4) != CUDA_SUCCESS:
+        return ProcessingCudaTilePrefixOutcome.Rejected("cuda-tile-row-prefix-upload-failed")
+
+    val parameter_bytes = 64
+    val parameters = raw_alloc(parameter_bytes * 2)
+    if parameters <= 0:
+        return ProcessingCudaTilePrefixOutcome.Rejected("cuda-tile-row-prefix-parameter-allocation-failed")
+    val args = parameters + parameter_bytes
+    raw_write_i64(parameters, 0, storage)
+    for index in 0..7:
+        raw_write_i64(parameters, (index + 1) * 8, packet.push[index].to_i64())
+    for index in 0..8:
+        val offset = index * 8
+        raw_write_i64(args, offset, parameters + offset)
+    val status = match packet.kind:
+        case ProcessingTileRowPrefixKind.Sum:
+            session.launch_processing_module(CudaProcessingCompanion.TileRowPrefixF16,
+                "tile_row_prefix_f16_v1", layout.groups, PROCESSING_TILE_ROW_PREFIX_LANES, args)
+        case ProcessingTileRowPrefixKind.Maximum:
+            session.launch_processing_module(CudaProcessingCompanion.TileRowPrefixMaxF16,
+                "tile_row_prefix_max_f16_v1", layout.groups, PROCESSING_TILE_ROW_PREFIX_LANES, args)
+        case ProcessingTileRowPrefixKind.Minimum:
+            session.launch_processing_module(CudaProcessingCompanion.TileRowPrefixMinF16,
+                "tile_row_prefix_min_f16_v1", layout.groups, PROCESSING_TILE_ROW_PREFIX_LANES, args)
+    raw_free(parameters, parameter_bytes * 2)
+    if status != CUDA_SUCCESS or session.sync() != CUDA_SUCCESS:
+        session.quarantine_completion_unknown()
+        return ProcessingCudaTilePrefixOutcome.Unknown("cuda-tile-row-prefix-completion-unknown")
+
+    val readback = layout.output_bytes.to_i64()
+    if cuda_memcpy_dtoh(host, storage + layout.output_offset * 4, readback) != CUDA_SUCCESS:
+        return ProcessingCudaTilePrefixOutcome.Failed("cuda-tile-row-prefix-readback-failed")
+    match processing_tile_row_prefix_decode_words(raw_read_u32s(host, layout.output_words), request):
+        case Err(reason): ProcessingCudaTilePrefixOutcome.Failed(reason)
+        case Ok(output):
+            ProcessingCudaTilePrefixOutcome.Completed(ProcessingCudaTilePrefixOutput(output: output,
+                device_identity: identity, readback_bytes: readback.to_u64()))
+
+fn processing_tile_row_prefix_execute_cuda(executor: ProcessingCudaTileExecutor,
+        request: ProcessingTileRowPrefixIr, packet: ProcessingTileRowPrefixWordPacket) -> ProcessingCudaTilePrefixOutcome:
+    val layout = packet.layout
+    if packet.kind != request.kind:
+        return ProcessingCudaTilePrefixOutcome.Rejected("processing-tile-row-prefix-kind-mismatch")
+    if layout.output_words <= 0 or layout.groups <= 0 or packet.push.len() != 7 or
+            packet.words.len() != layout.total_words:
+        return ProcessingCudaTilePrefixOutcome.Rejected("cuda-tile-row-prefix-invalid-dispatch")
+    val segmented = (packet.push[4] & PROCESSING_TILE_ROW_PREFIX_HAS_SEGMENTS) != 0u32
+    if segmented != request.segment_starts.is_some():
+        return ProcessingCudaTilePrefixOutcome.Rejected("cuda-tile-row-prefix-segment-flags-mismatch")
+    val prepared = executor.prepare_row_prefix(request.kind)
+    if prepared != "ok": return ProcessingCudaTilePrefixOutcome.Rejected(prepared)
+    val identity = cuda_device_identity(executor.session.device)
+    if identity <= 0:
+        return ProcessingCudaTilePrefixOutcome.Rejected("cuda-tile-device-identity-unavailable")
+    val bytes = layout.total_words * 4
+    val storage = executor.session.alloc(bytes)
+    if storage <= 0:
+        return ProcessingCudaTilePrefixOutcome.Rejected("cuda-tile-row-prefix-device-allocation-failed")
+    val host = raw_alloc(bytes)
+    if host <= 0:
+        executor.session.free(storage)
+        return ProcessingCudaTilePrefixOutcome.Rejected("cuda-tile-row-prefix-host-allocation-failed")
+    val outcome = _dispatch_tile_prefix(executor.session, storage, host, identity, request, packet)
+    raw_free(host, bytes)
+    match outcome:
+        case ProcessingCudaTilePrefixOutcome.Unknown(_): pass
+        case _: executor.session.free(storage)
+    outcome
+
+export ProcessingCudaTilePrefixOutcome, ProcessingCudaTilePrefixOutput, processing_tile_row_prefix_execute_cuda

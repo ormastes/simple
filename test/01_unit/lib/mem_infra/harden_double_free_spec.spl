@@ -1,0 +1,58 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# todo: 704 -- SIMPLE_MEM_HARDEN=1 must make a double free loud.
+#
+# The harden quarantine keeps freed blocks in a ring and used to refuse a
+# second free of a block it still held as a silent no-op, so hardened runs
+# could not detect double frees (PR #13451's fixtures aborted with glibc's
+# "double free detected in tcache 2" without HARDEN and passed with it).
+# The JIT lane frees through the C quarantine (src/runtime/runtime_memory.c);
+# the interpreter frees through the hosted Rust one
+# (interpreter_extern/memory.rs). Both must print the diagnostic and exit 86.
+#
+# Fixtures: test/fixtures/harden_double_free/{double_free.spl,foreign_free.spl}.
+#
+# @cover src/runtime/runtime_memory.c
+# @cover src/compiler_rust/compiler/src/interpreter_extern/memory.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _hdf_seed_bin() -> text:
+    # SIMPLE_BIN lets a lane point this at a freshly built candidate.
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _hdf_run(file: text, mode_env: text) -> ProcessResult:
+    val seed = _hdf_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/harden_double_free") ?? ""
+    shell("cd {dir} && out=$(SIMPLE_RUST_SEED_WARNING=0 {mode_env} {seed} run {file} 2>&1); rc=$?; printf '%s\\n' \"$out\" | grep -v -E '^(\\[[a-z-]+-warning\\]|warning:)'; echo \"exit=$rc\"")
+
+describe "SIMPLE_MEM_HARDEN double free":
+    it "aborts loudly on the JIT lane (C quarantine)":
+        step("Free one block twice on the JIT with SIMPLE_MEM_HARDEN=1")
+        val result = _hdf_run("double_free.spl", "SIMPLE_EXECUTION_MODE=jit SIMPLE_MEM_HARDEN=1")
+        expect(result.stdout).to_contain("first free done")
+        expect(result.stdout).to_contain("SIMPLE_MEM_HARDEN: double free of block 0x")
+        expect(result.stdout).to_not_contain("second free returned")
+        expect(result.stdout).to_contain("exit=86")
+
+    it "aborts loudly on the interpreter (hosted quarantine)":
+        step("Free one block twice interpreted with SIMPLE_MEM_HARDEN=1")
+        val result = _hdf_run("double_free.spl", "SIMPLE_EXECUTION_MODE=interpret SIMPLE_MEM_HARDEN=1")
+        expect(result.stdout).to_contain("first free done")
+        expect(result.stdout).to_contain("SIMPLE_MEM_HARDEN: double free of block 0x")
+        expect(result.stdout).to_not_contain("second free returned")
+        expect(result.stdout).to_contain("exit=86")
+
+    it "aborts loudly on a free of an untracked pointer on the JIT lane":
+        step("Free an interior pointer on the JIT with SIMPLE_MEM_HARDEN=1")
+        val result = _hdf_run("foreign_free.spl", "SIMPLE_EXECUTION_MODE=jit SIMPLE_MEM_HARDEN=1")
+        expect(result.stdout).to_contain("allocated")
+        expect(result.stdout).to_contain("SIMPLE_MEM_HARDEN: rt_free of untracked pointer 0x")
+        expect(result.stdout).to_not_contain("foreign free returned")
+        expect(result.stdout).to_contain("exit=86")

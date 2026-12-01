@@ -68,3 +68,37 @@ describe "HIR interpreter strings and imported functions":
         val no_ownership_providers: Dict<text, HirModule> = {}
         var backend = InterpreterBackendImpl.new()
         expect(xm_result_text(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))).to_equal("int:2")
+
+fn xm_run_importing(entry_src: text, dep_src: text, dep_name: text) -> text:
+    val dep_path = dep_name + ".spl"
+    val provider = xm_lower(dep_src, dep_path, dep_name)
+    val entry = xm_lower_importing(entry_src, "xm_main.spl", "xm_main", dep_src, dep_path, dep_name)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    xm_result_text(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+describe "HIR interpreter imported types":
+    it "fills a defaulted field of an imported struct the call omits":
+        # LinuxOciRequestV1 (providers/linux/request_v1.spl) built without its
+        # defaulted `mounts`; P4 failed with "no such field: mounts".
+        val dep_src = "pub struct Req:\n    name: text\n    mounts: [i64] = []\n    limit: i64 = 7\n"
+        val got = xm_run_importing("use xm_req.\{Req\}\n\nfn main() -> i64:\n    val r = Req(name: \"a\")\n    r.mounts.len() + r.limit\n", dep_src, "xm_req")
+        expect(got).to_equal("int:7")
+
+    it "calls a static method of an imported enum":
+        # policy.spl's AssuranceStrictness.from_name(..) on an enum imported
+        # from policy_schema; P4 failed with "field access on non-struct value".
+        val dep_src = "pub enum Rung:\n    Low\n    High\n\nimpl Rung:\n    static fn from_name(n: text) -> Rung:\n        if n == \"high\": return Rung.High\n        Rung.Low\n\n    fn rank() -> i64:\n        match self:\n            Rung.Low: 1\n            Rung.High: 2\n"
+        val got = xm_run_importing("use xm_rung.\{Rung\}\n\nfn main() -> i64:\n    Rung.from_name(\"high\").rank()\n", dep_src, "xm_rung")
+        expect(got).to_equal("int:2")
+
+    it "reads unit variants of an imported enum in its static method and at the call site":
+        # skip_governance._is_critical: strictness_for_profile_name(p)
+        # .at_least(AssuranceStrictness.Critical); from_name falls through to
+        # `AssuranceStrictness.Moderate`. P4 stopped there with "field access
+        # on non-struct value".
+        val dep_src = "pub enum Rung:\n    Low\n    High\n\nimpl Rung:\n    static fn from_name(n: text) -> Rung:\n        if n == \"high\": return Rung.High\n        Rung.Low\n\n    fn rank() -> i64:\n        match self:\n            Rung.Low: 1\n            Rung.High: 2\n\n    fn at_least(other: Rung) -> bool:\n        self.rank() >= other.rank()\n"
+        val got = xm_run_importing("use xm_rung.Rung\n\nfn main() -> i64:\n    var r = Rung.from_name(\"other\").rank() * 10\n    if Rung.from_name(\"\").at_least(Rung.High): r = r + 100\n    if Rung.from_name(\"high\").at_least(Rung.High): r = r + 1000\n    r\n", dep_src, "xm_rung")
+        expect(got).to_equal("int:1010")

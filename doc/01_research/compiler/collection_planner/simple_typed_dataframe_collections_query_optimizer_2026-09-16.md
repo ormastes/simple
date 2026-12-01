@@ -2136,3 +2136,26 @@ Deliver in work packages under the shared plan:
 3. **DF-C Prepared execution and optimized CPU.** Bind reference/optimized CPU profiles via Processing Execution V1. Extend the existing O0–O3/planner/interpreter ownership, run bounded complexity, invalidation and warm dispatch tests, and qualify full CPU execution before removing compatibility paths. Test layout- and capability-dependent plans through the same operation inventory.
 4. **DF-D Device and connector routes.** In parallel against the stable execution and interchange contract, validate native numeric kernels and real device readback, qualify connector source/sink paths and optional native offload, and admit per-operation extensions only with evidence. Finish with mixed host/device/connector graphs, strict native negative cases, and live provider-generation switches. Device profile scope expands as operators meet the same qualification gate.
 5. **DF-E Full acceptance.** Confirm the complete supported inventory across both CPUs, at least one actually executable device profile with planned composition and native-evidence coverage, and file/database connector paths. Publish exact capability boundaries, generated spec manuals and performance evidence. No compile-only or report-only route earns execution status.
+
+---
+
+## 31. Candidate update on 2026-12-01
+
+The shared Ready path now accepts a named optional-U32 summary whose
+declaration selects a nested field, for example `rows[.measurement.value]`.
+CollectionPlan checks each declared owner and member along the path. The
+terminal field witnesses the optional element type. Prepare evaluates the
+original inputs and calls the original named projector once. The
+[regression](../../../../test/fixtures/compiler/authored_prepared_u32_reduction_native.spl)
+uses the same name for the outer and inner members, with different values
+and missingness. Native and LLVM execution of this regression remain open.
+
+CUDA and Vulkan Window owners verify returned observation counts against
+the exact uploaded presence mask. The existing Ready result preserves
+available transfer subdivisions when SelectionTile crosses from a record
+scan into Tile execution. That evidence distinguishes buffered and resident
+execution even when their aggregate readback byte counts match.
+
+The [shared delivery plan](../../../03_plan/dataframe_tile_processing_delivery.md)
+tracks backend parity, signed replay, and the remaining operator and
+optimizer gates. The full inventory above remains the delivery scope.

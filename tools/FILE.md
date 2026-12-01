@@ -23,4 +23,5 @@ compiler or stdlib). Enforced by `scripts/check-workspace-root-guard.shs`.
 | `tauri-live-bitmap` | Tauri live-bitmap capture harness (WKWebView snapshot backend) |
 | `tauri-shell` | Tauri 2 mobile/desktop shell (iOS + Android + desktop) — see `doc/07_guide/platform/mobile/tauri_mobile_guide.md` |
 | `web-render-backend` | Web rendering backend harness |
+| `workspace_confinement` | Native OS worker write-confinement helper (Linux Landlock ABI >= 3) |
 | `FILE.md` | This manifest |

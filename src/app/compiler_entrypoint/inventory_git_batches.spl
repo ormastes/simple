@@ -1,0 +1,77 @@
+# Pure planning and response validation for read-only inventory membership queries.
+use app.compiler_entrypoint.inventory_families.{compiler_inventory_scope_valid_v1,
+    compiler_inventory_path_selected_v1}
+# 6000 is a soft command-size budget, below the cmd.exe 8191-unit boundary.
+# The runtime argv encoder reserves 2 * UTF-8 bytes + 4 per argument; UTF-8
+# bytes also conservatively cover UTF-16 units. Reserve 1024 units for the
+# resolved executable and process-owner framing, whose path this owner cannot see.
+# An indivisible oversized path is still queried alone: only the process/OS
+# owner may reject it. This is batching policy, not a new path-length rule.
+fn compiler_inventory_git_argument_cost_v1(argument: text) -> i64:
+    argument.byte_len() * 2 + 4
+
+# The caller captures budget + 1 bytes, so even a legacy prefix-only owner
+# cannot hide truncation exactly at a complete-line boundary. Count both
+# streams: this also handles owners sharing one capture limit between them.
+fn compiler_inventory_git_capture_fits_v1(stdout: text, stderr: text, budget: i64) -> bool:
+    budget >= 0 and stdout.byte_len() + stderr.byte_len() <= budget
+
+fn compiler_inventory_git_pathspec_batches_v1(root: text, paths: [text]) -> [[text]]:
+    var fixed = 1024
+    for argument in ["-C", root, "--no-optional-locks", "-c",
+            "core.quotePath=false", "ls-files", "--cached", "--"]:
+        fixed = fixed + compiler_inventory_git_argument_cost_v1(argument)
+    var batches: [[text]] = []
+    var batch: [text] = []
+    var size = fixed
+    for path in paths:
+        val literal = ":(literal){path}"
+        val cost = compiler_inventory_git_argument_cost_v1(literal)
+        if batch.len() > 0 and size + cost > 6000:
+            batches.push(batch)
+            batch = []
+            size = fixed
+        batch.push(literal)
+        size = size + cost
+    if batch.len() > 0:
+        batches.push(batch)
+    batches
+
+# Validate against this query's names, not the union of every batch: a stray
+# response from another batch must fail before any deletion is admitted.
+fn compiler_inventory_git_membership_rows_v1(
+    stdout: text, literal_pathspecs: [text]
+) -> [text]?:
+    var requested: Dict<text, bool> = {}
+    for literal in literal_pathspecs:
+        if not literal.starts_with(":(literal)"):
+            return None
+        requested[literal.substring(10)] = true
+    var rows: [text] = []
+    for path in stdout.split("\n"):
+        if path == "": continue
+        if path.starts_with("\"") or path.contains("\r"):
+            return None
+        if not requested.has(path): return None
+        rows.push(path)
+    Some(rows)
+
+# One Git process reads one index view. Large name sets use only the closed,
+# selected inventory families, then project exact removed-name membership.
+# Reject every row outside those families rather than admitting arbitrary output.
+fn compiler_inventory_git_family_membership_rows_v1(
+    stdout: text, removed: [text], source_roots: [text]
+) -> [text]?:
+    if source_roots.len() == 0: return None
+    for family in source_roots:
+        if not compiler_inventory_scope_valid_v1(family): return None
+    var requested: Dict<text, bool> = {}
+    for path in removed:
+        requested[path] = true
+    var rows: [text] = []
+    for path in stdout.split("\n"):
+        if path == "": continue
+        if path.starts_with("\"") or path.contains("\r"): return None
+        if not compiler_inventory_path_selected_v1(path, source_roots): return None
+        if requested.has(path): rows.push(path)
+    Some(rows)

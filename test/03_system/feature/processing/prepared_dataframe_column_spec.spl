@@ -1,12 +1,18 @@
-"""Exercise a prepared U32 column through the configured SOSIX contract."""
+"""Exercise prepared DataFrame columns through the configured SOSIX contract."""
 
 use std.spec.*
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
 use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
-use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnScanOwner}
+use std.common.processing.declared_u32_column.{ProcessingDeclaredU32Range}
+use std.gc_async_mut.processing.dataframe_u32_scan.{ProcessingU32ColumnScanOwner, processing_submit_u32_record_scan}
 use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
 use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{PROCESSING_READY_ACCESS_REVOKED_V1, processing_ready_direct_v1}
+
+struct PreparedDataFrameSpecRow:
+    score: u32
+    label: text
 
 describe "Prepared DataFrame column ownership":
     it "pins the selected column and source row ordinals through consumption":
@@ -31,6 +37,7 @@ describe "Prepared DataFrame column ownership":
         expect(owner.take_rows(ticket).unwrap_err()).to_equal("processing-column-result-unavailable")
         expect(owner.publish(0, [7u32]).unwrap_err()).to_equal("processing-column-result-outstanding")
 
+        expect(owner.shutdown()).to_equal(false)
         step("Observe completion and consume exact absolute row ordinals once")
         match owner.observe(ticket).unwrap():
             case ProcessingObservation.Terminal(receipt):
@@ -89,4 +96,65 @@ describe "Prepared DataFrame column ownership":
             case _: fail("the shared owner must complete the second operation")
         expect(second.take_rows(second_ticket).unwrap().rows).to_equal([700])
         expect(second.shutdown()).to_equal(true)
+        expect(executor.shutdown()).to_equal(true)
+
+    it "borrows one scoped handle across columns and keeps accepted work on revocation":
+        # @req DF-03 PX-02 PX-04 PX-06
+        val session = SosixCapabilityRef(slot: 7u32, generation: 1u32)
+        var executor = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 4u32).unwrap()
+        val access = processing_ready_direct_v1(executor).unwrap()
+        var first = ProcessingU32ColumnScanOwner.attach_ready(access.operations, "Record", "first").unwrap()
+        val left = first.publish(300, [1u32, 8u32]).unwrap()
+        val first_ticket = first.submit(first.prepare(left, 8u32, 8u32).unwrap()).unwrap()
+        match first.observe(first_ticket).unwrap():
+            case ProcessingObservation.Terminal(_): pass
+            case _: fail("the CPU reference must complete the first column")
+        expect(first.take_rows(first_ticket).unwrap().rows).to_equal([301])
+        expect(first.shutdown()).to_equal(true)
+
+        var second = ProcessingU32ColumnScanOwner.attach_ready(access.operations, "Record", "second").unwrap()
+        val right = second.publish(900, [10u32, 3u32, 10u32]).unwrap()
+        val second_ticket = second.submit(second.prepare(right, 10u32, 10u32).unwrap()).unwrap()
+        match second.observe(second_ticket).unwrap():
+            case ProcessingObservation.Terminal(_): pass
+            case _: fail("detaching the first column must leave the shared handle live")
+        expect(access.revoke()).to_equal(true)
+        expect(second.take_rows(second_ticket).unwrap_err()).to_equal(PROCESSING_READY_ACCESS_REVOKED_V1)
+        expect(second.shutdown()).to_equal(false)
+        val consumed = executor.take_result(second_ticket).unwrap()
+        expect(consumed.completion.completion.transferred).to_equal(16u64)
+        expect(executor.shutdown()).to_equal(true)
+
+    it "gathers original typed records from the accepted batch":
+        # @req PX-02 PX-04 DF-03 DF-07
+        val session = SosixCapabilityRef(slot: 7u32, generation: 1u32)
+        var executor = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 4u32).unwrap()
+        val descriptor = ProcessingDeclaredU32Range(schema: "fixture.records.v1",
+            member: "score", minimum: 7u32, maximum: 7u32)
+        var rows: [PreparedDataFrameSpecRow] = [
+            PreparedDataFrameSpecRow(score: 7u32, label: "first"),
+            PreparedDataFrameSpecRow(score: 1u32, label: "excluded"),
+            PreparedDataFrameSpecRow(score: 7u32, label: "third")
+        ]
+
+        step("Reject a column of the wrong length before accepting the captured batch")
+        expect(processing_submit_u32_record_scan(executor, 100, rows, [7u32], descriptor).unwrap_err()).to_equal(
+            "processing-record-column-length-mismatch")
+        var stage = processing_submit_u32_record_scan(executor, 100, rows, [7u32, 1u32, 7u32], descriptor).unwrap()
+        expect(stage.take_records().unwrap_err()).to_equal("processing-column-result-unavailable")
+        expect(stage.shutdown()).to_equal(false)
+
+        step("Replace a caller row, then observe and gather the original row sequence")
+        rows[0] = PreparedDataFrameSpecRow(score: 0u32, label: "replacement")
+        match stage.observe().unwrap():
+            case ProcessingObservation.Terminal(receipt):
+                expect(receipt.completion.transferred).to_equal(16u64)
+            case _: fail("the prepared record stage must reach terminal completion")
+        val result = stage.take_records().unwrap()
+        expect(result.selection.rows).to_equal([100, 102])
+        expect(result.records.len()).to_equal(2)
+        expect(result.records[0].label).to_equal("first")
+        expect(result.records[1].label).to_equal("third")
+        expect(stage.take_records().unwrap_err()).to_equal("processing-column-stale-ticket")
+        expect(stage.shutdown()).to_equal(true)
         expect(executor.shutdown()).to_equal(true)

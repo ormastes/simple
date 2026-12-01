@@ -693,3 +693,20 @@ with backoff under a process-wide 10 s budget, and the probe reason names the
 CUresult, attempt count and backoff. Before calling a lane red, read the reason
 and `buddyinfo`. Do not switch to `cuDevicePrimaryCtxRetain`: it fails as
 often. Record: `doc/08_tracking/bug/cuda_context_create_transient_oom_2026-12-01.md`.
+
+## Trap: 4K software GUI cost is the window glass, not engine creation (2026-12-01)
+
+`GuiContentEngineCache.render_selected` keeps one CPU engine per window
+(`engines_created == 1` over N 4K frames); every production caller goes
+through it, so "a fresh 4K engine per frame" is not the cause. Profile the
+Draw IR commands one at a time before guessing: at 3840x2160 the single
+full-surface glass rect took ~1,060 of ~1,090 ms, almost all in
+`engine2d_draw_ir_glass_material_pixels` (box-blur average/pack ~670 ms).
+A plain 8.3 M-pixel read loop is 14 ms in the seed JIT, so per-pixel helper
+calls were the cost. Fixed by exact reuse (equal inputs reuse the result); the
+oracle is the old filter, kept verbatim in
+`test/05_perf/gui/gui_cpu_glass_material_4k_perf_spec.spl`. 4K software GUI
+1.1-1.7 s -> 0.31-0.62 s. `auto` 2D band now ends at 3840x2160; web stays at
+1920x1080 (4K pages split); compositor GUI `auto` stays CPU by contract (owner
+decision to change). Record:
+`doc/10_metrics/ui/gpu_offload/gui_4k_software_glass_2026-12-01.md`.

@@ -13,6 +13,10 @@
 #define SIMPLE_BACKEND_CAP_GPU_EMIT_V1 (UINT64_C(1) << 7)
 #define SIMPLE_BACKEND_RESULT_SOURCE_V1 UINT32_C(3)
 #define SIMPLE_BACKEND_RESULT_GPU_SOURCE_V1 UINT32_C(4)
+/* Descriptor-describe envelope result_kind. Payload, little-endian: id, version,
+ * build, mir_abi_digest each as u32 length + bytes, then roles:u64,
+ * capabilities:u64, targets_wire_len:u32 + raw targets_wire bytes. */
+#define SIMPLE_BACKEND_RESULT_DESCRIPTOR_V1 UINT32_C(5)
 #define SIMPLE_BACKEND_SOURCE_RESULT_MAX_BYTES_V1 UINT64_C(16777216)
 /* Boxed Simple [u8] bridge envelope, little-endian:
  * magic:u32, version:u32, status:i32, result_kind:u32, payload_len:u64,
@@ -69,6 +73,11 @@ typedef struct {
     uint32_t abi_version, struct_size;
     simple_backend_slice_v1 provider_identity, provider_version, build_id, mir_abi_digest;
     uint64_t roles, capabilities;
+    /* targets_wire: concatenated "<decimal length>:<bytes>" entries (length 1..4096,
+     * no separators), e.g. "4:host" or "6:x86_64" "22:x86_64-pc-windows-msvc".
+     * Entries: "*" (any target), "host" (only a request for "host"), an arch
+     * name, or a full triple. The bare single byte "*" is also accepted (legacy
+     * portable providers). Empty or malformed lists never admit (status 110). */
     simple_backend_slice_v1 targets_wire;
     const simple_backend_vtable_v1 *vtable;
 } simple_backend_descriptor_v1;
@@ -79,6 +88,9 @@ SIMPLE_BACKEND_PLUGIN_EXPORT const simple_backend_descriptor_v1 *simple_backend_
  * or a legacy path. Provider buffers are copied before release. */
 int64_t spl_backend_plugin_run_v1(int64_t provider_bytes, int64_t request_bytes,
                                   int64_t mir_bytes);
+/* Reports the provider's real descriptor (same provider argument forms as run;
+ * no request, no session). Status 105 when the descriptor/vtable is unusable. */
+int64_t spl_backend_plugin_describe_v1(int64_t provider_bytes);
 /* Retained batch bridge. Open owns one provider session until close. Compile
  * and finalize return runtime-owned copies, so provider buffers are released
  * before each call returns. Negative open results are negated status codes. */

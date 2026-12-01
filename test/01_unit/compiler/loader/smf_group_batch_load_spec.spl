@@ -11,6 +11,7 @@ use compiler.loader.module_loader.{lazymoduleloader_with_defaults,
     moduleloader_any_heavy_service_created}
 use compiler.loader.smf_group_batch_load.{
     moduleloader_load_native_batch_v1}
+use compiler.loader.loader.module_loader.{moduleloader_try_unload_v1}
 use compiler.loader.loader.smf_mmap_native.{native_mmap_read_bytes,
     native_exec_memory_count}
 use std.platform.{get_host_os, get_host_arch}
@@ -182,6 +183,13 @@ describe "native group batch loader":
         expect(moduleloader_load_native_batch_v1(loader, [a, b], 2).is_err()).to_equal(true)
         expect(loader.modules.len()).to_equal(0)
         expect(loader.global_symbols.len()).to_equal(0)
+        step("Reject an address-only import without a retainable owner")
+        loader.global_symbol_addresses["native_batch_missing"] = 1234
+        val unowned = moduleloader_load_native_batch_v1(loader, [a], 1)
+        expect(unowned.is_err()).to_equal(true)
+        if unowned.is_err():
+            expect(unowned.unwrap_err()).to_contain("lifetime owner is unavailable")
+        expect(moduleloader_any_heavy_service_created(loader)).to_equal(false)
 
     it "rolls back both mapped modules when a later relocation fails":
         step("Force an out-of-range Abs32 patch after both symbols are mapped")
@@ -225,10 +233,25 @@ describe "native group batch loader":
         expect(native_mmap_read_bytes(fn_b, 0, 8)).to_equal(batch_test_le(data_a))
         expect(native_mmap_read_bytes(data_a, 0, 8)).to_equal(batch_test_le(fn_b))
         expect(native_mmap_read_bytes(data_b, 0, 8)).to_equal(batch_test_le(fn_a))
-        moduleloader_unload(loader, b)
-        moduleloader_unload(loader, a)
-        expect(loader.native_group_data_sections.len()).to_equal(0)
-        expect(native_exec_memory_count()).to_equal(before)
+        step("Retain both executable and data owners across cyclic native edges")
+        val resident = native_exec_memory_count()
+        expect(resident > before).to_equal(true)
+        expect(loader.jit_cell[0].exec_mapper.owner_is_retained(a)).to_equal(true)
+        expect(loader.jit_cell[0].exec_mapper.owner_is_retained(b)).to_equal(true)
+        val refusal_b = moduleloader_try_unload_v1(loader, b)
+        val refusal_a = moduleloader_try_unload_v1(loader, a)
+        expect(refusal_b.is_err()).to_equal(true)
+        expect(refusal_a.is_err()).to_equal(true)
+        if refusal_b.is_err():
+            expect(refusal_b.unwrap_err()).to_contain("SMF-E-LIFETIME-UNQUALIFIED")
+        if refusal_a.is_err():
+            expect(refusal_a.unwrap_err()).to_contain("SMF-E-LIFETIME-UNQUALIFIED")
+        expect(loader.modules.has(a)).to_equal(true)
+        expect(loader.modules.has(b)).to_equal(true)
+        expect(loader.native_group_data_sections.len()).to_equal(2)
+        expect(native_exec_memory_count()).to_equal(resident)
+        expect(native_mmap_read_bytes(data_a, 0, 8)).to_equal(batch_test_le(fn_b))
+        expect(native_mmap_read_bytes(data_b, 0, 8)).to_equal(batch_test_le(fn_a))
 
     it "patches a local RoData section anchor and rejects ordinary v1.2 loading":
         step("Keep local section base private, then seal its mapping read-only")
