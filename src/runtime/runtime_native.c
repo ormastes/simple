@@ -12606,15 +12606,19 @@ int64_t rt_bytes_u8_at(SplArray* a, int64_t idx) {
 /* Little-endian load of `width` bytes at `idx` (negative idx counts from the
  * end); 0 when out of range. */
 static int64_t rt_bytes_le_at(SplArray* a, int64_t idx, int width) {
-    RtCoreArray* array = rt_core_array_ptr(a);
+    RtCoreArray* array = rt_core_array_ptr_hot(a);
     if (!array) return 0;
     if (idx < 0) idx = array->len + idx;
-    if (idx < 0 || idx + width > array->len) return 0;
+    if (idx < 0 || idx > array->len - width) return 0;
+    if (array->flags & RT_CORE_ARRAY_FLAG_BYTES) {
+        const uint8_t* bytes = (const uint8_t*)array->data + idx;
+        uint64_t value = rt__shared_read_u32_le(bytes);
+        if (width == 8) value |= (uint64_t)rt__shared_read_u32_le(bytes + 4) << 32;
+        return (int64_t)value;
+    }
     uint64_t v = 0;
     for (int shift = 0; shift < width; shift++) {
-        uint64_t byte = (array->flags & RT_CORE_ARRAY_FLAG_BYTES)
-            ? ((uint8_t*)array->data)[idx + shift]
-            : (uint64_t)(rt_core_as_int(((int64_t*)array->data)[idx + shift]) & 0xff);
+        uint64_t byte = (uint64_t)(rt_core_as_int(((int64_t*)array->data)[idx + shift]) & 0xff);
         v |= byte << (shift * 8);
     }
     return (int64_t)v;
