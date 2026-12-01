@@ -23,6 +23,10 @@ fn get_array(val: RuntimeValue) -> Option<*const RuntimeArray> {
 fn array_get_element(arr: *const RuntimeArray, index: usize) -> RuntimeValue {
     unsafe {
         if index < (*arr).len as usize && !(*arr).data.is_null() {
+            if (*arr).is_f64_packed() {
+                // Raw doubles: hand out a boxed float, like `rt_array_get`.
+                return (*arr).element_at(index);
+            }
             *(*arr).data.add(index)
         } else {
             RuntimeValue::NIL
