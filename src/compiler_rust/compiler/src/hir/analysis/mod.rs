@@ -4,6 +4,7 @@
 //! - Ghost code purity checking (VER-001)
 
 pub mod ghost_checker;
+pub mod sandbox_type_guard;
 pub mod unsafe_ffi_checker;
 
 pub use ghost_checker::{GhostAnalysisResult, GhostChecker, GhostError, GhostErrorKind, GhostWarning};

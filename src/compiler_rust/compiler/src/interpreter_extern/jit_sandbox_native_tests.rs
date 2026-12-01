@@ -678,3 +678,96 @@ fn a_failed_compile_leaves_no_half_built_module() {
     assert_eq!(call1(h, "fib", 10), (0, 55));
     cleanup(h);
 }
+
+/// Sources that try to put a value of one representation into a slot of
+/// another. Every one must be refused by `rt_jit_sandbox_compile`.
+const FORGES: &[(&str, &str)] = &[
+    ("let", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val p: P = n\n    p.x\n"),
+    ("assign", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    var p: P = P(x: 1)\n    p = n\n    p.x\n"),
+    ("parameter", "struct P:\n    x: i64\n\nfn g(p: P) -> i64:\n    p.x\n\nfn f(n: i64) -> i64:\n    g(n)\n"),
+    ("any", "struct P:\n    x: i64\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val p: P = id(n)\n    p.x\n"),
+    ("return", "struct P:\n    x: i64\n\nfn mk(n: i64) -> P:\n    return n\n\nfn f(n: i64) -> i64:\n    mk(n).x\n"),
+    ("tail return", "struct P:\n    x: i64\n\nfn mk(n: i64) -> P:\n    n\n\nfn f(n: i64) -> i64:\n    mk(n).x\n"),
+    ("struct field", "struct P:\n    x: i64\n\nstruct Q:\n    p: P\n\nfn f(n: i64) -> i64:\n    val q = Q(p: n)\n    q.p.x\n"),
+    ("field assign", "struct P:\n    x: i64\n\nstruct Q:\n    p: P\n\nfn f(n: i64) -> i64:\n    var q = Q(p: P(x: 1))\n    q.p = n\n    q.p.x\n"),
+    ("array literal", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val xs: [P] = [n]\n    xs[0].x\n"),
+    ("array push", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    var xs: [P] = []\n    xs.push(n)\n    xs[0].x\n"),
+    ("dict store", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    var d: Dict<text, P> = {}\n    d[\"a\"] = n\n    d[\"a\"].x\n"),
+    ("option payload", "struct P:\n    x: i64\n\nfn g(n: i64) -> P?:\n    Some(n)\n\nfn f(n: i64) -> i64:\n    g(n).unwrap().x\n"),
+    ("closure capture", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val p: P = n\n    val g = \\k: p.x + k\n    g(1)\n"),
+    ("function slot", "fn f(n: i64) -> i64:\n    val g: fn(i64) -> i64 = n\n    g(1)\n"),
+    ("cast", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val p = n as P\n    p.x\n"),
+    ("global", "struct P:\n    x: i64\n\nvar keep: P = 4096\n\nfn f(n: i64) -> i64:\n    keep.x\n"),
+    ("text slot", "fn f(n: i64) -> i64:\n    val s: text = n\n    s.len()\n"),
+    ("array slot", "fn f(n: i64) -> i64:\n    val xs: [i64] = n\n    xs[0]\n"),
+    ("struct to struct", "struct P:\n    x: i64\n\nstruct Big:\n    a: i64\n    b: i64\n    c: i64\n\nfn f(n: i64) -> i64:\n    val p: P = P(x: n)\n    val b: Big = p\n    b.c\n"),
+    ("field on any", "fn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    id(n).x\n"),
+    ("enum payload", "struct P:\n    x: i64\n\nenum E:\n    A(p: P)\n    B(k: i64)\n\nfn f(n: i64) -> i64:\n    val e = E.A(n)\n    match e:\n        case E.A(p): p.x\n        case E.B(k): k\n"),
+    ("dict insert", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    var d: Dict<text, P> = {}\n    d.insert(\"a\", n)\n    d[\"a\"].x\n"),
+    ("array insert", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    var xs: [P] = []\n    xs.insert(0, n)\n    xs[0].x\n"),
+    ("text array push", "fn f(n: i64) -> i64:\n    var xs: [text] = []\n    xs.push(n)\n    xs[0].len()\n"),
+    ("function laundering", "struct P:\n    x: i64\n\nfn takes(p: P) -> i64:\n    p.x\n\nfn id(x: any) -> any:\n    x\n\nfn f(n: i64) -> i64:\n    val g = id(takes)\n    g(n)\n"),
+    ("function to any slot", "struct P:\n    x: i64\n\nfn takes(p: P) -> i64:\n    p.x\n\nfn f(n: i64) -> i64:\n    val g: any = takes\n    g(n)\n"),
+    ("method argument", "struct P:\n    x: i64\n\nclass Box:\n    p: P\n\n    me put(q: P):\n        self.p = q\n\nfn f(n: i64) -> i64:\n    var b = Box(p: P(x: 1))\n    b.put(n)\n    b.p.x\n"),
+    ("nested array", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val xs: [[P]] = [[n]]\n    xs[0][0].x\n"),
+    ("tuple element", "struct P:\n    x: i64\n\nfn f(n: i64) -> i64:\n    val t: (P, i64) = (n, 1)\n    t.0.x\n"),
+];
+
+/// Prints what lowering holds at every flow of the forges and the corpus.
+/// `cargo test -p simple-compiler --lib sandbox_flow_dump -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn sandbox_flow_dump() {
+    use crate::hir::analysis::sandbox_type_guard::dump_sandbox_flows;
+    let benign = CORPUS.iter().map(|(name, source, _, _)| (*name, *source));
+    for (name, source) in FORGES.iter().copied().chain(benign) {
+        let ast = match Parser::new(source).parse() {
+            Ok(ast) => ast,
+            Err(error) => {
+                eprintln!("FLOW [{name}] parse error {error:?}");
+                continue;
+            }
+        };
+        if let Err(error) = simple_type::check(&ast.items) {
+            eprintln!("FLOW [{name}] type error {error:?}");
+            continue;
+        }
+        match hir::lower(&ast) {
+            Ok(module) => {
+                let violations = crate::hir::analysis::sandbox_type_guard::check_sandbox_types(&module);
+                eprintln!("VERDICT [{name}] {} {:?}", violations.len(), violations.first());
+                for line in dump_sandbox_flows(&module) {
+                    eprintln!("FLOW [{name}] {line}");
+                }
+            }
+            Err(error) => eprintln!("FLOW [{name}] hir error {error:?}"),
+        }
+    }
+}
+
+#[test]
+fn every_forge_is_refused_at_compile_time() {
+    // Never invoked: a forge that compiled would dereference its value.
+    let mut admitted = Vec::new();
+    for (name, source) in FORGES {
+        let h = create("");
+        let error = compile(h, source);
+        if error.is_empty() {
+            admitted.push(*name);
+        } else if !(error.starts_with("sandbox: type: ") || error.starts_with("hir: ") || error.starts_with("type: ")) {
+            panic!("forge '{name}' was refused for an unrelated reason: {error}");
+        }
+        cleanup(h);
+    }
+    assert!(admitted.is_empty(), "forges that still compile: {admitted:?}");
+}
+
+#[test]
+fn the_let_forge_names_the_slot_and_the_value() {
+    let h = create("");
+    assert_eq!(
+        compile(h, FORGES[0].1),
+        "sandbox: type: let: a value of type int64 cannot be bound to struct P (function 'f')"
+    );
+    cleanup(h);
+}

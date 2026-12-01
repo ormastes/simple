@@ -648,6 +648,13 @@ fn compile_pipeline(
     simple_type::check(&ast.items).map_err(|e| keep(format!("type: {e:?}")))?;
     let declared_externs = extern_signatures(&ast);
     let hir_module = hir::lower(&ast).map_err(|e| keep(format!("hir: {e:?}")))?;
+    if !allow_all_native {
+        // No value may enter a slot of another representation: compiled code
+        // reads a slot by its declared type (hir/analysis/sandbox_type_guard.rs).
+        if let Some(violation) = crate::hir::analysis::sandbox_type_guard::check_sandbox_types(&hir_module).first() {
+            return Err(keep(format!("sandbox: type: {violation}")));
+        }
+    }
     let mut mir = lower_to_mir(&hir_module).map_err(|e| keep(format!("mir: {e:?}")))?;
     strip_pool_safepoints(&mut mir);
     if !allow_all_native {
