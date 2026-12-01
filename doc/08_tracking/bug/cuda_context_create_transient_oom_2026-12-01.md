@@ -18,7 +18,9 @@ NVRM: ... Out of memory [NV_ERR_NO_MEMORY] returned from kgrctxAllocMainCtxBuffe
 NVRM: ... Out of memory [NV_ERR_NO_MEMORY] returned from _memdescAllocInternal(pMemDesc) @ mem_desc.c:1359
 ```
 
-339 such events in 30 minutes on this host, i.e. every GPU user on the box hits it.
+339 such events in 30 minutes on this host. That window includes this
+investigation's own tight-loop probes, so the count does not measure how often
+other sessions hit it.
 
 ## Root cause: outside the repo
 
@@ -33,21 +35,28 @@ The NVIDIA kernel driver cannot allocate a graphics-context buffer from host mem
 - `/proc/vmstat` showed `compact_fail 17389872` against `compact_success 793335`,
   so direct compaction fails about 95% of the time on this host. The failure
   clears when kcompactd or another process frees contiguous memory.
-- It is transient. With 50/100/200/400/800 ms backoff, a C retry loop always
-  recovered: 2 to 5 attempts, at most 3.0 s, over 120 fresh processes. A single
+- It is transient in most cases. With 50/100/200/400/800 ms backoff, 8 of 120
+  fresh C processes needed a retry, and all 8 recovered in 2 to 5 attempts within
+  3.0 s. That is only 8 samples, and the patched Simple probe ran out of a 6 s
+  budget 3 times in a worse window (order-9 at 0). A single
   failed `cuCtxCreate` costs 0.1 to 1.6 s.
 - The in-process singleton is not at fault. `cuda_shared_session()` returns the
   same context on repeated calls in both the interpreter and
   `SIMPLE_JIT_SPEC_ENTRY=1`, so one process makes one create.
-- Each process also has its own cap: one process holds about 58 to 92 CUDA
-  contexts, or 63 `VkDevice`s, before failing with `-2` or
-  `VK_ERROR_INITIALIZATION_FAILED`. A second process still succeeds while the
-  first holds its maximum. That rules out a global client limit.
+- Holding contexts causes the same failure. One process holding contexts runs
+  out at 58 to 93 CUDA contexts: more when order-9 blocks are free, fewer when
+  they are not. While it holds 93, order-9 is 0 and a fresh `cuCtxCreate` in
+  another process fails 2 of 3 times. With 50 held in one process, a second
+  process got only 26. This is the shared fragmentation cause, not a
+  per-process cap. Note that each live context, including GPU work held by other
+  sessions, consumes the same pool.
 
 `vkCreateDevice` returning `VK_ERROR_INITIALIZATION_FAILED` under the same load
-(see `vulkan_runtime_init_nvidia_create_device_contention_2026-11-13.md`) fails
-in the same driver allocation family. That document's "driver-side limit on
-concurrent clients" hypothesis is not supported by the per-process-cap test above.
+(see `vulkan_runtime_init_nvidia_create_device_contention_2026-11-13.md`) was
+not tied to these NVRM events by timestamp. Whether it shares this cause, or that
+document's "driver-side limit on concurrent clients", has not been tested. (One
+process stops at 63 `VkDevice`s with `-3`, but a process in that state does not
+make `vkCreateDevice` fail in other processes.)
 
 ## Fix (src/lib only, no seed change)
 
