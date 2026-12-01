@@ -172,7 +172,33 @@ Basis: this doc and the 2D size sweep; no code read, nothing re-measured.
    window -> compositor hop is not wired in 1.0.0.)
 6. **CUDA 2D: cut tuning** — DONE #13233 (`doc/10_metrics/ui/gpu_offload/cuda_2d_frame_split_2026-12-01.md`): launch + sync + copies are 1-2% of the frame, the host checksum and array build are 98%; no product change. `cuda` is a correctness lane (0 px, existing budget rows kept as ratchets); `cuda_vulkan` is the perf lane.
 7. **Software GUI leak remainder: move out** — it is seed JIT S2, a compiler bug.
-8. **Add last: default lane never slower than software** — size-based pick after 1–5.
+8. **Add last: default lane never slower than software** — DONE 2026-12-01
+   (`doc/10_metrics/ui/gpu_offload/auto_lane_before_after_2026-12-01.md`).
+   An unpinned request (unset or `auto`) now follows one rule,
+   `engine2d_auto_lane` in `src/lib/gc_async_mut/gpu/engine2d/auto_lane.spl`:
+   `vulkan` for a 2D target from 512x512 to 1920x1080 and for a web page from
+   1280x720 to 1920x1080; `software` for everything else, GUI windows and the
+   IDE frame included. The CPU pick probes no GPU. A Vulkan refusal returns
+   the software engine with the reason in the receipt and is not retried in
+   that process. An explicit backend (`SIMPLE_GUI_BACKEND`, `--backend`,
+   `SIMPLE_2D_BACKEND`, any named create) is never changed.
+   Before this, `Engine2D.create()` and the web `auto` resolver walked the
+   probe order and picked `cuda` on this host at every size: 1.3x software on
+   a 320x200 2D frame, 3x on a 320x200 page, after a 300 ms create.
+   Not picked, on purpose: `cuda` (loses or ties everywhere); `cuda_vulkan`
+   (context creation fails intermittently on the GB10, 3840x2160 is bimodal);
+   any GPU lane above 1920x1080 (kept-frame 4K loses two runs of three, no
+   steady 4K web run); any GPU lane for GUI (the one measured form ties).
+   Follow-ups, not done:
+   - **One-shot entries should pin `software` at the call site.** Device
+     start costs 300-340 ms once per process, so a process that draws one
+     frame is slower than software end to end (one 1280x720 page: 370-392 ms
+     against 31-33 ms; repaid after about 9 2D frames at 1920x1080, 17 at
+     1280x720). The rule cannot know the frame count; the CLI entries that
+     render once and exit (`web_render_pixel_backend.spl` callers,
+     `simple ide --gui-frame-once` already is software) can.
+   - **Platforms other than hosted Linux keep the old probe order**, which
+     still lists `cuda` before `vulkan`. Nothing was measured there.
 
 **Next now:** fill retained `host_buf` in place, drop the fresh `pixels` + PLACE
 bind in `VulkanBackend.read_pixels_with_source`. Acceptance (red perf spec

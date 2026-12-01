@@ -1,5 +1,6 @@
 use std.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan.{VulkanFrameReceipt}
+use std.gc_async_mut.gpu.engine2d.auto_lane.{ENGINE2D_AUTO_WORKLOAD_GUI, engine2d_backend_request_lane}
 use std.common.gpu.simpleos_host_gpu_draw_ir.{SimpleOsHostGpuImageResource}
 use common.ui.draw_ir.{
     DRAW_IR_COMMAND_IMAGE, DrawIrComposition,
@@ -194,14 +195,19 @@ fn engine2d_window_revision_exact_match(
     false
 
 # WM raster backend key. SIMPLE_GUI_BACKEND selects the Engine2D backend for
-# the compositor raster lane (e.g. "metal"); default "software" keeps the
-# historical CPU behavior. CPU stays the default until GPU parity + perf are
-# proven — see test/02_integration/rendering/engine2d_gpu_offload_evidence.spl.
-fn host_wm_render_backend_key() -> text:
+# the compositor raster lane (e.g. "metal") and is never overridden. Unset and
+# "auto" are one unpinned request, resolved here once by the measured lane
+# rule (std engine2d/auto_lane.spl): for the GUI workload that is software at
+# every size, because no GUI window has been measured faster on a GPU lane
+# (test/05_perf/gui/gpu_offload_perf_budgets.sdn, gui_*_jit_permille). The CPU
+# pick probes no GPU.
+fn host_wm_render_backend_key_for(width: i32, height: i32) -> text:
     val raw = (rt_env_get("SIMPLE_GUI_BACKEND") ?? "").trim()
-    if raw == "":
-        return "software"
-    raw
+    engine2d_backend_request_lane(raw, ENGINE2D_AUTO_WORKLOAD_GUI, width, height)
+
+# The key before a target size is known (an empty target is software by rule).
+fn host_wm_render_backend_key() -> text:
+    host_wm_render_backend_key_for(0, 0)
 
 class Engine2dCompositorBackend:
     id: i32
@@ -317,7 +323,7 @@ class Engine2dCompositorBackend:
         Engine2dCompositorBackend.create(engine)
 
     static fn create_from_env(width: i32, height: i32) -> Engine2dCompositorBackend:
-        Engine2dCompositorBackend.create_named(width, height, host_wm_render_backend_key())
+        Engine2dCompositorBackend.create_named(width, height, host_wm_render_backend_key_for(width, height))
 
     static fn create_vulkan_window_present(width: i32, height: i32, vsync: bool = true) -> Result<Engine2dCompositorBackend, text>:
         """Create the persistent same-device DrawIR + visible-window owner."""
