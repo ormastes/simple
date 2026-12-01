@@ -112,8 +112,7 @@ Basis: this doc and the 2D size sweep; no code read, nothing re-measured.
    swapchain present and the device layer composite exist and are proven at
    0 px, 1080p 16 ms -> 0.5 ms, 4K 230-590 ms -> 1.2 ms; the GUI content
    window -> compositor hop is not wired in 1.0.0.)
-6. **CUDA 2D: cut tuning** — 2.6–17x slower at every size; one launch/sync
-   split, then keep as a correctness lane; `cuda_vulkan` is the perf lane.
+6. **CUDA 2D: cut tuning** — DONE 2026-12-01 (`doc/10_metrics/ui/gpu_offload/cuda_2d_frame_split_2026-12-01.md`): launch + sync + copies are 1-2% of the frame, the host checksum and array build are 98%; no product change. `cuda` is a correctness lane (0 px, existing budget rows kept as ratchets); `cuda_vulkan` is the perf lane.
 7. **Software GUI leak remainder: move out** — it is seed JIT S2, a compiler bug.
 8. **Add last: default lane never slower than software** — size-based pick after 1–5.
 

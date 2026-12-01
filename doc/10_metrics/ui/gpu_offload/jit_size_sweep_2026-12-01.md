@@ -74,4 +74,4 @@ Filed: `doc/08_tracking/bug/vulkan_readback_host_mirror_copy_dominates_4k_2026-1
   the GPU. Removing that copy (or not reading back at all when the frame is
   presented on the device) is the next perf item, ahead of any GPU kernel work.
 - CUDA's 2D lane is 3-17x slower than software at every size; its per-op
-  launch/sync cost was not split here.
+  launch/sync cost was not split here (split: `cuda_2d_frame_split_2026-12-01.md`).
