@@ -1,6 +1,6 @@
 # Web font face switch copies the face blob on every switch (2026-12-01)
 
-**Status:** open. **Severity:** P2 (memory; every lane; unbounded per frame).
+**Status:** fixed (PR #13361, library-side, no seed change). **Severity:** P2 (memory; every lane; unbounded per frame).
 **Found by:** `doc/10_metrics/ui/gpu_offload/4k_sweep_2026-12-01.md`.
 
 ## Symptom
@@ -76,3 +76,15 @@ the fixed `vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`).
 within 2 MB of the web_sparse page (2,019 / 1,766 KB at 4K), 0 px against
 software, `device_readback` on GPU lanes; and a red-first spec that alternates
 two faces over 20 frames and bounds capacity growth per frame.
+
+## Fix (PR #13361)
+
+`FontRenderer.selected_outline_blob: [u8]` became `selected_outline:
+FontFaceBytes` (a holder class), and the unmanaged-face memo stores and hands
+out those holders, so a switch stores a reference: no `[[u8]]` element read
+into a constructor, no `val` binding of the rasterizer blob, no `[u8]` field
+store. Red/green: `test/05_perf/browser/web_font_face_switch_memory_spec.spl`
+(seed `db800f2d82523104`): 807 -> 1 KB per switch; 12-pair page at 1280x720
+software 17,645 -> 3,136 KB per frame. 4K web_text on seed
+`2452139b6d7fa17e`, on top of #13356: vulkan 45,839 -> 2,313 KB per frame,
+software 46,934 -> 3,408, 0 px on every frame.

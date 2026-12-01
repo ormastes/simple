@@ -128,6 +128,13 @@ pub enum LowerError {
     #[error("{0}")]
     AmbiguousCallable(String),
 
+    /// `impl Trait for Type:` leaves an abstract trait method undefined in the
+    /// impl block (a same-named class-body method does not count). Same
+    /// message and rule as the interpreter; see
+    /// `module_lowering/trait_impl_conformance.rs`.
+    #[error("{0}")]
+    TraitConformance(String),
+
     /// E1034: a `use` names a module that does not exist anywhere on the
     /// resolution path.
     ///
