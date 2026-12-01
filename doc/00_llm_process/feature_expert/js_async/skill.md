@@ -53,9 +53,9 @@ generators and Simple-language async page scripts.
   take 101 s, still super-linear, see the TODO row).
 - Page loop: `BrowserSession` flush loop (`browser_session.spl` ~3915) and
   `advance_time` (`browser_session_runtime.spl`) both pump this queue; spec
-  `async/js_page_job_ordering_spec.spl`. A body `innerHTML` write from a
-  deferred job rolls the script back (bug
-  `doc/08_tracking/bug/browser_dom_replace_from_deferred_job_rolls_back_script_2026-12-01.md`,
+  `async/js_page_job_ordering_spec.spl`. A body `innerHTML` write (sync or
+  from a job) rolls the script back (bug
+  `doc/08_tracking/bug/browser_body_innerhtml_replace_rolls_back_script_2026-12-01.md`,
   in-development spec `async/js_page_dom_after_job_spec.spl`).
 - Harness trap: a bare `JsInterpreter.new` has NO globals (`queueMicrotask`,
   `setInterval`, `Error` are missing and fail silently into empty logs).
