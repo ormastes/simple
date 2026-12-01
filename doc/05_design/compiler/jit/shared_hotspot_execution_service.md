@@ -112,22 +112,31 @@ is a shared-IR producer.
 
 ### 2.7 "TODO 584"
 
-The lane brief names TODO 584 as "IR-level JIT entry with guard exits". No such
-row exists at the snapshot: `doc/08_tracking/todo/todo_db.sdn` tops out at id
-526, and no source comment carries the id. §8 below is therefore the first
-written specification of that item. It should be registered in the todo DB by
-the implementation PR (ids ≥ 660 are reserved for this lane; see §11).
+TODO 584 is not in the todo DB at the snapshot (highest id there is 526). It is
+added by the open sibling PR #13335 (`doc/08_tracking/todo/todo_db.sdn` on
+branch `work/web-simple-script-design-20261201`), which registers ids 581–589:
+
+> 584, TODO, browser, P2, "BLOCKED: no JIT entry accepts HIR/MIR and MIR has no
+> guard/deopt exit, so the JS engine cannot reach the shared native tier at all:
+> it must not go through generated Simple source (consolidated design D02). Add
+> an IR-based compile service with typed call descriptors and guard exits for
+> the JS and WASM native tiers (design step 9, JS roadmap step 8)"
+
+§8 below is the specification of that row. The same PR registers the seed
+sandbox items this design consumes rather than respecifies: 581 (text/handle/
+callback marshalling), 582 (import allow-list), 583 (fuel checks), 588
+(recoverable traps and stack limit), 589 (type-check before admission).
 
 ## 3. What must change, in one table
 
 | Today | Problem (parent ref) | Replacement |
 |---|---|---|
-| Profile keyed by name | Counts leak across modules, documents, versions (§6.2) | `ProfileKey` (§5.3) |
-| `safe_deopt: bool` supplied by caller | A flag reconstructs nothing (§2.2) | Removed from eligibility. Speculative tiers require a `RecoveryCapability` that names an executable mechanism (§7) |
-| Facts from a source byte scan | Source scan may suggest, never authorize (§6.1) | Scan output becomes `candidate hints`; authorizing facts come from checked IR |
+| Profile keyed by name | Counts leak across modules, documents, versions (parent §6.2) | `ProfileKey` (§5.3) |
+| `safe_deopt: bool` supplied by caller | A flag reconstructs nothing (parent §2.2) | Removed from eligibility. Speculative tiers require a `RecoveryCapability` that names an executable mechanism (§7) |
+| Facts from a source byte scan | Source scan may suggest, never authorize (parent §6.1) | Scan output becomes `candidate hints`; authorizing facts come from checked IR |
 | Provider returns specialized **source** | Source regeneration boundary (D02) | Provider returns an IR handle + typed descriptors (§8) |
 | Call by name string, `i64` only, global mutex | No typed ABI, no stable entry | `EntryCell` + typed call descriptor (§6, §8.4) |
-| Cost class ordinal | Not a time/bytes budget (§6.3) | `CompileBudget` with independent time, code-bytes, transient-bytes limits (§5.4) |
+| Cost class ordinal | Not a time/bytes budget (parent §6.3) | `CompileBudget` with independent time, code-bytes, transient-bytes limits (§5.4) |
 | "compiled" = `rt_jit_has_function` | Not proof of entry (D14) | Entered-code evidence (§9) |
 
 ## 4. Placement and dependency direction (MDSOC+)
@@ -184,7 +193,7 @@ Immutable once registered. Identity is numeric; names are diagnostics only.
 `Bool`, `TextRef`, `HandleRef`, `CallbackRef`, `Unit`. The last three are
 defined by the seed lane's marshalling contract and are only named here. A
 language adapter keeps its own `JsValue`/SS value/WASM primitive at the edge;
-the common ABI does not widen every integer into a tagged union (§4.3).
+the common ABI does not widen every integer into a tagged union (parent §4.3).
 
 ### 5.2 `HostOperation`
 
@@ -221,7 +230,7 @@ assumption and never a grant of authority.
 | `policy_id` | Execution-policy identity (e.g. no-JIT, fuel class) |
 | `context_epoch` | Document/realm generation. A new document starts at zero |
 
-Two domains are kept separate (§6.2): **guest hotness** (keys above) and
+Two domains are kept separate (parent §6.2): **guest hotness** (keys above) and
 **engine hotness** (the engine's own helpers, reported through the existing
 `TraceFunctionProfileV1`/sprof/XRay records). An engine helper becoming hot
 never promotes a guest function.
@@ -230,7 +239,7 @@ Counter kinds per key: `calls`, `backedges`, `native_entries`, `guard_exits`,
 `traps`. When no observer is attached the record path allocates nothing and
 builds no text.
 
-### 5.4 Benefit estimate and budgets (§6.3)
+### 5.4 Benefit estimate and budgets (parent §6.3)
 
 Promotion from tier *a* to tier *b* is admitted only when
 
@@ -311,7 +320,7 @@ and is labelled as such in evidence (§9).
 `TierEligibility` replaces `safe_deopt`. It is computed, not declared: a unit is
 capped at the highest tier whose prerequisites the service can name in code.
 
-JS order of work (§6.4), strictly:
+JS order of work (parent §6.4), strictly:
 
 1. **Baseline without assumptions.** JS semantic operations stay runtime calls.
 2. **Guarded helper fast paths with a local slow path.** A guard failure
@@ -408,7 +417,8 @@ text/handle/callback marshalling and are out of this spec.
 At the time of writing, branch `work/seed-jit-sandbox-20261201` had no commits
 beyond its base and no PR, so its API is **not yet readable**. This design
 therefore names its features (import allow-list, fuel checks, trap safety,
-type-check, typed marshalling) as required inputs and does not respecify them:
+type-check, typed marshalling — TODO 582, 583, 588, 589, 581 in PR #13335) as
+required inputs and does not respecify them:
 
 - `rt_jit_compile_ir` takes the allow-list and fuel configuration from the
   handle as that lane defines them; JIR imports are checked against it.
@@ -487,7 +497,8 @@ RSS before/after N registrations.
 ## 11. Work items
 
 Ids are reserved for this lane (≥ 660) and are **not yet rows in the todo DB**;
-the implementation PRs register them.
+the implementation PRs register them. Item 663 implements existing TODO 584
+(§2.7) and closes that row instead of duplicating it.
 
 | Id | Item | Blocked on |
 |---|---|---|
@@ -513,11 +524,18 @@ the implementation PRs register them.
    WASM provider lane.
 6. **Interim entry cell** through the seed's handle+index call (§6.2) is
    acceptable for baseline, or publication must wait for real entry addresses.
-7. **TODO 584** has no DB row; register it as 663 or under its original number.
+7. **TODO 584 guard exits:** the row asks for guard exits in the same service.
+   This design delivers the IR entry and typed descriptors first (WASM,
+   nonspeculative) and gates guard/deopt exits behind §7 step 4. Confirm that
+   split, or require guard exits in the first IR-entry PR.
+8. **Entry cell on `joinpoint_slots`:** that table was built for aspect
+   joinpoints. Reuse it for JIT entry cells (proposed) or give JIT cells their
+   own table with the same retirement rules.
 
 ## 13. Evidence boundaries
 
-Every `path:line` was read at `5cdbf19f94d`. Statements of absence ("no
+Every `path:line` was printed and checked against the file at `5cdbf19f94d`
+(part by a search subagent, then re-checked line by line). Statements of absence ("no
 `CodeVersion`", "no OSR", "no serialized MIR", "no typed WASM IR") are grep
 results over owned code at that snapshot, not proofs. Nothing was compiled or
 run. The seed-lane API and the parent design's later parts (§6.5 onward) were
