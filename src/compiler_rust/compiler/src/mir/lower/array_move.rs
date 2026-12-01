@@ -246,6 +246,15 @@ pub(crate) struct BorrowSummary {
     /// that no other name can reach, or the result of another such function.
     /// The caller is the buffer's only holder. Same eligibility as `params`.
     fresh_returns: HashMap<String, TypeId>,
+    /// Todo 611: functions and `T.m` methods whose struct/class parameter
+    /// at a position is only borrowed (`object_borrow::compute_object_borrows`).
+    /// Kept apart from `params`: no array verdict and no `contains` answer
+    /// depends on it.
+    obj_params: HashMap<String, Vec<Option<TypeId>>>,
+    /// Todo 611: class factories whose every result is a fresh block of the
+    /// recorded type (`object_borrow::compute_fresh_objects`). Not part of
+    /// `contains`: a call that does not lower plain is simply not released.
+    fresh_objects: HashMap<String, TypeId>,
 }
 
 impl BorrowSummary {
@@ -258,6 +267,32 @@ impl BorrowSummary {
     /// Element type of the fresh scalar array every call to `name` returns.
     pub(crate) fn returns_fresh(&self, name: &str) -> Option<TypeId> {
         self.fresh_returns.get(name).copied()
+    }
+
+    /// Todo 611: parameter `pos` of every definition of `name` (a function, or
+    /// a `T.m` method with `self` at 0) is a struct/class of exactly `ty` that
+    /// the body only borrows.
+    pub(crate) fn object_param_borrows(&self, name: &str, pos: usize, nargs: usize, ty: TypeId) -> bool {
+        super::object_borrow::borrows(&self.obj_params, name, pos, nargs, ty)
+    }
+
+    /// Class type of the fresh block every call to `name` returns (todo 611).
+    pub(crate) fn returns_fresh_object(&self, name: &str) -> Option<TypeId> {
+        self.fresh_objects.get(name).copied()
+    }
+
+    pub(crate) fn set_fresh_objects(&mut self, fresh: HashMap<String, TypeId>) {
+        self.fresh_objects = fresh;
+    }
+
+    /// Every class factory with its fresh result type (todo 611).
+    pub(crate) fn fresh_objects(&self) -> &HashMap<String, TypeId> {
+        &self.fresh_objects
+    }
+
+    /// Borrowed object parameter positions of `name` (todo 611).
+    pub(crate) fn object_params_of(&self, name: &str) -> Option<&[Option<TypeId>]> {
+        self.obj_params.get(name).map(Vec::as_slice)
     }
 
     fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
@@ -303,6 +338,7 @@ pub(crate) fn compute_borrow_summary(
     type_value_kinds: &HashMap<String, bool>,
     inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
     excluded: &dyn Fn(&str) -> bool,
+    method_static: &dyn Fn(&str, &str, usize) -> bool,
 ) -> BorrowSummary {
     let mut summary = BorrowSummary::default();
     let Some(registry) = registry else {
@@ -414,6 +450,7 @@ pub(crate) fn compute_borrow_summary(
     summary.params.retain(|_, params| params.iter().any(Option::is_some));
     summary.fresh_returns =
         compute_fresh_returns(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
+    summary.obj_params = super::object_borrow::compute_object_borrows(functions, registry, excluded, method_static);
     summary
 }
 
@@ -1310,6 +1347,17 @@ impl<'a> Analysis<'a> {
                 self.scan_expr(value, Ctx::Bare);
                 self.scan_expr(body, Ctx::Bare);
             }
+            HirExprKind::Call { func, args, .. } => {
+                if let HirExprKind::Global(name) = &func.kind {
+                    if super::returned_struct_free::is_transient_scope_call(name) {
+                        self.poisoned = true;
+                    }
+                }
+                self.scan_expr(func, Ctx::Bare);
+                for arg in args {
+                    self.scan_expr(arg, Ctx::Bare);
+                }
+            }
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
@@ -1722,6 +1770,14 @@ impl ReleaseScan<'_, '_> {
     /// parameter (`BorrowSummary`).
     fn borrowed_call_arg(&mut self, name: &str, pos: usize, nargs: usize, arg: &HirExpr, idx: usize) -> bool {
         let ty = self.a.local_ty(idx);
+        // Todo 611: a struct/class local lent to a parameter every definition
+        // only borrows (`object_borrow`). Lowering re-checks the call
+        // (`MirLowerer::check_object_lend`).
+        if self.is_object_local(idx) {
+            return self.object_mode()
+                && arg.ty == ty
+                && self.a.borrow.is_some_and(|b| b.object_param_borrows(name, pos, nargs, ty));
+        }
         let Some(elem) = self.scalar_array_elem(ty).filter(|_| arg.ty == ty) else {
             return false;
         };
@@ -1730,6 +1786,30 @@ impl ReleaseScan<'_, '_> {
             return true;
         }
         self.a.borrow.is_some_and(|b| b.param_borrows(name, pos, nargs, elem))
+    }
+
+    /// Todo 611: `Local(idx).method(..)` on a struct/class local whose
+    /// statically bound `T.method` only borrows `self` (`object_borrow`).
+    /// Lowering re-checks the dispatch (`MirLowerer::check_object_lend`).
+    fn lent_receiver(&self, receiver: &HirExpr, method: &str, nargs: usize, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        self.object_mode()
+            && self.typed_as_local(receiver, idx)
+            && super::object_borrow::receiver_method_key(self.a.registry, ty, method)
+                .is_some_and(|key| self.a.borrow.is_some_and(|b| b.object_param_borrows(&key, 0, nargs + 1, ty)))
+    }
+
+    /// Todo 611: `q.method(.., Local(idx), ..)` with a struct/class local as
+    /// argument `pos`, where the receiver's static type binds `Q.method`
+    /// statically and that parameter (`pos + 1`, after `self`) is only
+    /// borrowed. Lowering re-checks the dispatch (`check_object_lend`).
+    fn lent_method_arg(&self, receiver: &HirExpr, method: &str, pos: usize, nargs: usize, arg: &HirExpr, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        self.object_mode()
+            && self.is_object_local(idx)
+            && arg.ty == ty
+            && super::object_borrow::receiver_method_key(self.a.registry, receiver.ty, method)
+                .is_some_and(|key| self.a.borrow.is_some_and(|b| b.object_param_borrows(&key, pos + 1, nargs + 1, ty)))
     }
 
     /// S3: `obj.f = Local(idx)` into a scalar-array field of a struct or
@@ -1806,6 +1886,19 @@ impl ReleaseScan<'_, '_> {
                 {
                     self.obj_init_ok.insert(*local_index);
                 }
+                // Todo 611: the result of a class factory every definition of
+                // which returns a fresh block of exactly the slot's type
+                // (`object_borrow::compute_fresh_objects`). Lowering confirms
+                // the stored register is that plain call's result.
+                if self.object_mode()
+                    && value.ty == slot_ty
+                    && self.release_object_fields(slot_ty).is_some()
+                    && matches!(&value.kind, HirExprKind::Call { func, .. }
+                        if matches!(&func.kind, HirExprKind::Global(name)
+                            if self.a.borrow.and_then(|b| b.returns_fresh_object(name)) == Some(slot_ty)))
+                {
+                    self.obj_init_ok.insert(*local_index);
+                }
                 if let Some(fresh_scan) = self.fresh.as_mut() {
                     if literal && !is_place(&value.kind) {
                         fresh_scan.init.insert(*local_index, None);
@@ -1830,6 +1923,16 @@ impl ReleaseScan<'_, '_> {
                             }
                         }
                         self.expr(index);
+                    }
+                    // A property-setter target (`p.m = v` kept as a `MethodCall`)
+                    // lowers through a by-name store, not a summarized call.
+                    HirExprKind::MethodCall { receiver, .. }
+                        if matches!(receiver.kind, HirExprKind::Local(idx) if self.is_object_local(idx)) =>
+                    {
+                        if let HirExprKind::Local(idx) = &receiver.kind {
+                            self.bad.insert(*idx);
+                        }
+                        self.expr(target);
                     }
                     _ => self.expr(target),
                 }
@@ -1942,8 +2045,11 @@ impl ReleaseScan<'_, '_> {
             } => {
                 if let HirExprKind::Local(idx) = &receiver.kind {
                     let read_only_method = matches!(method.as_str(), "len" | "char_count" | "byte_len");
-                    if self.is_object_local(*idx)
-                        || !(read_only_method
+                    if self.is_object_local(*idx) {
+                        if !self.lent_receiver(receiver, method, args.len(), *idx) {
+                            self.bad.insert(*idx);
+                        }
+                    } else if !(read_only_method
                             && args.is_empty()
                             && is_release_index_ty(e.ty)
                             && self.typed_as_local(receiver, *idx))
@@ -1953,7 +2059,12 @@ impl ReleaseScan<'_, '_> {
                 } else {
                     self.expr(receiver);
                 }
-                for arg in args {
+                for (pos, arg) in args.iter().enumerate() {
+                    if let HirExprKind::Local(idx) = &arg.kind {
+                        if self.lent_method_arg(receiver, method, pos, args.len(), arg, *idx) {
+                            continue;
+                        }
+                    }
                     self.expr(arg);
                 }
             }
@@ -2065,6 +2176,22 @@ struct ExitReleaseWalk<'x> {
 
 impl ExitReleaseWalk<'_> {
     fn list(&mut self, stmts: &[HirStmt], loop_body: bool) {
+        // An inlined sspec example (`rt_bdd_it_start_rv` .. `rt_bdd_it_end`
+        // spliced into this list): a `return` in its body jumps forward to
+        // `rt_bdd_it_end` (MIR `lower_example_return`), past `Let`s this walk
+        // assumes ran, so the list's block-end release would free a slot
+        // that still holds an earlier iteration's (already freed) instance.
+        // Deny the `Let`s declared directly in such a list: they are then
+        // never released (they leak, as before S1). A `Let` in a nested list
+        // is released at that list's own end or exits, which the jump skips,
+        // so it can only leak, never be freed without having run.
+        if stmts.iter().any(is_bdd_example_start) {
+            for stmt in stmts {
+                if let HirStmt::Let { local_index, .. } = stmt {
+                    self.denied.insert(*local_index);
+                }
+            }
+        }
         self.scopes.push((loop_body, Vec::new()));
         for stmt in stmts {
             self.stmt(stmt);
@@ -2223,9 +2350,14 @@ impl Analysis<'_> {
         handed_over_stores: &HashSet<usize>,
     ) -> (HashSet<usize>, HashMap<usize, Vec<usize>>, HashMap<usize, usize>) {
         let mut out = HashSet::new();
-        if is_module_init_function(&func.name) {
-            return (out, HashMap::new(), HashMap::new());
-        }
+        // A module-init function only ASSIGNS globals (`module_pass.rs`
+        // `lower_dynamic_init`: every module-level binding is an
+        // `Assign { Global }`, never a `Let`), so its `Let`s come from
+        // expressions inside a global's initializer (an `if`/block with a
+        // loop). Object locals there get the ordinary proof, where storing
+        // into a global is an escape (todo 611); array and string locals
+        // keep the old gate.
+        let module_init = is_module_init_function(&func.name);
         let mut scan = ReleaseScan {
             a: self,
             bad: HashSet::new(),
@@ -2253,6 +2385,7 @@ impl Analysis<'_> {
             .copied()
             .filter(|idx| {
                 *idx >= self.nparams
+                    && (!module_init || (scan.obj_init_ok.contains(idx) && !scan.init_ok.contains(idx)))
                     && !scan.bad.contains(idx)
                     && !moved.contains(idx)
                     // A local the move pass hands to a field (no copy) is
@@ -3066,4 +3199,9 @@ fn field_chain_root(e: &HirExpr) -> Option<usize> {
         HirExprKind::FieldAccess { receiver, .. } => field_chain_root(receiver),
         _ => None,
     }
+}
+
+/// The statement the HIR emits to open an inlined sspec example.
+pub(super) fn is_bdd_example_start(stmt: &HirStmt) -> bool {
+    matches!(stmt, HirStmt::Expr(HirExpr { kind: HirExprKind::BuiltinCall { name, .. }, .. }) if name == "rt_bdd_it_start_rv")
 }

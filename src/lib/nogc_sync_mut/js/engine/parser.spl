@@ -5,6 +5,7 @@ use std.js.types.ast_types.{DestructProp, JsStatement, JsExpression}
 use std.js.engine.js_error.{JsError, JsLogger, js_script_error}
 use std.js.engine.lexer.{JsLexer}
 use std.js.types.js_types.{JsValue}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR, js_coroutine_mark_body}
 
 class JsBinaryOpMatch:
     first: i64
@@ -177,21 +178,23 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
         if decl_kind == "const":
             return JsStatement.ConstDecl(name, init)
         return JsStatement.VarDecl(name, init)
-    if stmt.starts_with("function ") or stmt.starts_with("function("):
-        # Function DECLARATION: `function name(a) { ... }`. Desugar to
+    val fn_kind = _js_parser_function_kind_at(stmt, 0)
+    if fn_kind >= 0:
+        # Function DECLARATION: `[async] function[*] name(a) { ... }`. Desugar to
         # `var name = function(a) { ... }` — _js_parser_function_expression
         # already skips the optional name before the parameter list. Without
         # this arm the declaration fell through to expression parsing, the
         # binding never existed, and every page relying on a named callback
         # (setTimeout/rAF loops) silently did nothing.
-        val name_start = _js_parser_skip_spaces(stmt, 8)
+        val fpos = _js_parser_function_keyword_at(stmt, 0)
+        var name_start = _js_parser_skip_spaces(stmt, fpos + 8)
+        if name_start < stmt.byte_len() and stmt.byte_at(name_start) == 42:
+            name_start = _js_parser_skip_spaces(stmt, name_start + 1)
         val name_end = _js_parser_identifier_end(stmt, name_start)
+        val fn_expr = _js_parser_mark_coroutine(_js_parser_function_expression(ps, d + 1, stmt, fpos), fn_kind)
         if name_end > name_start:
-            return JsStatement.VarDecl(
-                stmt.slice(name_start, name_end),
-                _js_parser_function_expression(ps, d + 1, stmt, 0)
-            )
-        return JsStatement.ExprStmt(_js_parser_function_expression(ps, d + 1, stmt, 0))
+            return JsStatement.VarDecl(stmt.slice(name_start, name_end), fn_expr)
+        return JsStatement.ExprStmt(fn_expr)
     if stmt.starts_with("return") and stmt.byte_len() > 6 and _js_is_ws_byte(stmt.byte_at(6)):
         # Restricted production: a line terminator right after `return`
         # ends the statement (`return\n 5` returns undefined; the rest of
@@ -244,7 +247,7 @@ fn _js_parser_starts_with_keyword(stmt: text, kw: text) -> bool:
 # (function decl, for/while/if with optional else chain, or bare block), or
 # -1 if `stmt` does not begin with one.
 fn _js_parser_leading_construct_end_d(stmt: text, d: i64) -> i64:
-    if stmt.starts_with("function ") or stmt.starts_with("function("):
+    if _js_parser_function_keyword_at(stmt, 0) >= 0:
         val bs = _js_parser_find_function_body_start_d(stmt, 0, d)
         if bs < 0:
             return -1
@@ -396,9 +399,13 @@ fn _js_parser_for_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
     val parts = _js_parser_split_top_level_d(header, ";", d)
     val of_idx = if parts.len() >= 2: -1 else: _js_parser_find_top_level_d(header, " of ", d)
     if of_idx >= 0:
+        val iterable = _js_parser_expression(ps, d + 1, header.slice(of_idx + 4, header.byte_len()))
+        # `for await (x of it)` is encoded as a ForOf over Unary("for-await", it);
+        # the coroutine walker consumes it, plain evaluation rejects it.
+        val is_await = stmt.slice(3, open).trim() == "await"
         return JsStatement.ForOf(
             binding: _js_parser_for_binding(header.slice(0, of_idx)),
-            iterable: _js_parser_expression(ps, d + 1, header.slice(of_idx + 4, header.byte_len())),
+            iterable: if is_await: JsExpression.Unary(op: "for-await", operand: iterable) else: iterable,
             body: body
         )
     val in_idx = if parts.len() >= 2: -1 else: _js_parser_find_top_level_d(header, " in ", d)
@@ -452,6 +459,16 @@ fn _js_parser_class_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
     val body_end = if be >= 0: be else: stmt.len()
     var i = _js_parser_skip_member_separator(stmt, pos + 1, body_end)
     while i < body_end:
+        # `async m()`, `*m()`, `async *m()` mark the method body as a coroutine.
+        var mkind = JS_CO_NONE
+        if _js_match_word_at(stmt, i, "async"):
+            val after_async = _js_parser_skip_spaces(stmt, i + 5)
+            if after_async < body_end and stmt.byte_at(after_async) != 40:
+                mkind = JS_CO_ASYNC
+                i = after_async
+        if i < body_end and stmt.byte_at(i) == 42:
+            mkind = if mkind == JS_CO_ASYNC: JS_CO_ASYNC_GENERATOR else: JS_CO_GENERATOR
+            i = _js_parser_skip_spaces(stmt, i + 1)
         val mstart = i
         val mend = _js_parser_identifier_end(stmt, i)
         if mend <= mstart:
@@ -478,7 +495,8 @@ fn _js_parser_class_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
         val mbe = _js_parser_matching_brace_d(stmt, body_start, d)
         if mbe < 0 or mbe > body_end:
             break
-        val mbody = _js_parse_program_at(ps, d + 1, stmt.slice(body_start + 1, mbe))
+        val mbody_plain = _js_parse_program_at(ps, d + 1, stmt.slice(body_start + 1, mbe))
+        val mbody = if mkind != JS_CO_NONE: js_coroutine_mark_body(mbody_plain, mkind) else: mbody_plain
         if mname == "constructor":
             constructor = JsStatement.FnDecl(mname, params, mbody)
         else:
@@ -599,6 +617,46 @@ fn _js_match_at(expr: text, pos: i64, needle: text) -> bool:
         k = k + 1
     true
 
+# `word` as a whole word at `pos` (the next byte is not an identifier byte).
+fn _js_match_word_at(s: text, pos: i64, word: text) -> bool:
+    _js_match_at(s, pos, word) and _js_parser_identifier_end(s, pos) == pos + word.byte_len()
+
+# Position of the `function` keyword at `pos`, after an optional `async `;
+# -1 when `pos` does not start a function.
+fn _js_parser_function_keyword_at(s: text, pos: i64) -> i64:
+    var p = pos
+    if _js_match_word_at(s, p, "async"):
+        p = _js_parser_skip_spaces(s, p + 5)
+    if _js_match_word_at(s, p, "function"):
+        return p
+    -1
+
+# Coroutine kind of the function starting at `pos` (JS_CO_NONE for a plain
+# function), or -1 when `pos` does not start a function.
+fn _js_parser_function_kind_at(s: text, pos: i64) -> i64:
+    val fpos = _js_parser_function_keyword_at(s, pos)
+    if fpos < 0:
+        return -1
+    val is_async = fpos != pos
+    val after = _js_parser_skip_spaces(s, fpos + 8)
+    val is_gen = after < s.byte_len() and s.byte_at(after) == 42
+    if is_async and is_gen:
+        return JS_CO_ASYNC_GENERATOR
+    if is_gen:
+        return JS_CO_GENERATOR
+    if is_async:
+        return JS_CO_ASYNC
+    JS_CO_NONE
+
+fn _js_parser_mark_coroutine(expr: JsExpression, kind: i64) -> JsExpression:
+    if kind <= JS_CO_NONE:
+        return expr
+    match expr:
+        JsExpression.ArrowFunction(params, body, is_arrow):
+            return JsExpression.ArrowFunction(params: params, body: js_coroutine_mark_body(body, kind), is_arrow: is_arrow)
+        _:
+            return expr
+
 fn _js_parser_top_level_mask_d(expr: text, d: i64) -> i64:
     val n = expr.byte_len()
     var mask: i64 = 0
@@ -683,6 +741,15 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
                 left = JsExpression.Binary(op: ",", left: left, right: _js_parser_expression(ps, d + 1, seq[si]))
                 si = si + 1
             return left
+    # `yield` binds looser than every operator but the comma: its operand is
+    # a whole AssignmentExpression, so it is peeled before binary splitting.
+    if expr.byte_at(0) == 121 and _js_match_word_at(expr, 0, "yield"):
+        val after = _js_parser_skip_spaces(expr, 5)
+        if after < elen and expr.byte_at(after) == 42:
+            return JsExpression.Unary(op: "yield*", operand: _js_parser_expression(ps, d + 1, expr.slice(after + 1, elen)))
+        if after >= elen:
+            return JsExpression.Unary(op: "yield", operand: JsExpression.Literal(value: JsValue.Undefined))
+        return JsExpression.Unary(op: "yield", operand: _js_parser_expression(ps, d + 1, expr.slice(after, elen)))
     val rel_word = expr.contains("in")
     if (mask & (4095 | 65536)) != 0 or rel_word:
         val arrow = if (mask & 72) == 72: _js_parser_find_top_level_d(expr, "=>", d) else: -1
@@ -709,6 +776,8 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
             best_kind = 3
             best_pos = ternary
         if best_kind == 1:
+            if _js_match_word_at(expr, 0, "async") and expr.slice(5, arrow).trim() != "":
+                return _js_parser_mark_coroutine(_js_parser_arrow_expression(ps, d + 1, expr.slice(5, elen), arrow - 5), JS_CO_ASYNC)
             return _js_parser_arrow_expression(ps, d + 1, expr, arrow)
         if best_kind == 2:
             return JsExpression.Assignment(
@@ -784,6 +853,8 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
             return JsExpression.Unary(op: "--pre", operand: _js_parser_expression(ps, d + 1, expr.slice(2, elen)))
         if (mask & 256) != 0 and expr.starts_with("-") and elen > 1:
             return JsExpression.Unary(op: "-", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
+        if (mask & 128) != 0 and expr.starts_with("+") and elen > 1:
+            return JsExpression.Unary(op: "+", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
         if (mask & 16) != 0 and expr.starts_with("!") and elen > 1:
             return JsExpression.Unary(op: "!", operand: _js_parser_expression(ps, d + 1, expr.slice(1, elen)))
     val first_b = expr.byte_at(0)
@@ -800,6 +871,8 @@ fn _js_parser_expression(ps: JsParseState, d: i64, raw: text) -> JsExpression:
                 return JsExpression.NewExpr(callee: callee, args: args)
             _:
                 return JsExpression.NewExpr(callee: new_expr, args: [])
+    if first_b == 97 and _js_match_word_at(expr, 0, "await") and elen > 5:
+        return JsExpression.Unary(op: "await", operand: _js_parser_expression(ps, d + 1, expr.slice(5, elen)))
     if first_b == 116 and expr.starts_with("typeof "):
         return JsExpression.Unary(op: "typeof", operand: _js_parser_expression(ps, d + 1, expr.slice(7, elen)))
     if first_b == 100 and expr.starts_with("delete "):
@@ -1045,8 +1118,8 @@ fn _js_parser_primary_at(ps: JsParseState, d: i64, expr: text, pos_in: i64) -> J
                         props.push(shorthand)
             pi = pi + 1
         return JsExpression.ObjectExpr(properties: props)
-    if b == 102 and _js_match_at(expr, pos, "function"):
-        return _js_parser_function_expression(ps, d, expr, pos)
+    if (b == 102 or b == 97) and _js_parser_function_keyword_at(expr, pos) >= 0:
+        return _js_parser_mark_coroutine(_js_parser_function_expression(ps, d, expr, _js_parser_function_keyword_at(expr, pos)), _js_parser_function_kind_at(expr, pos))
     if _js_parser_is_class_keyword_at(expr, pos):
         return _js_parser_class_expression(ps, d, expr, pos)
     val num_end = _js_parser_number_end(expr, pos)
@@ -1095,7 +1168,7 @@ fn _js_parser_primary_end_d(expr: text, pos_in: i64, d: i64) -> i64:
     if b == 123:
         val end = _js_parser_matching_brace_d(expr, pos, d)
         return if end >= 0: end + 1 else: n
-    if b == 102 and _js_match_at(expr, pos, "function"):
+    if (b == 102 or b == 97) and _js_parser_function_keyword_at(expr, pos) >= 0:
         val body_start = _js_parser_find_function_body_start_d(expr, pos, d)
         if body_start >= 0:
             val end = _js_parser_matching_brace_d(expr, body_start, d)
@@ -1174,22 +1247,33 @@ fn _js_parser_find_char_from(expr: text, needle: text, start: i64) -> i64:
 # text is kept as written, e.g. `Symbol.asyncIterator`). None when `prop` is
 # neither.
 fn _js_parser_object_shorthand(ps: JsParseState, d: i64, prop: text) -> DestructProp?:
-    var name_end = _js_parser_identifier_end(prop, 0)
-    var key = prop.slice(0, name_end)
-    if name_end == 0 and prop.starts_with("["):
-        val close = _js_parser_matching_bracket_d(prop, 0, d)
+    # `async m()`, `*m()`, `async *m()` method shorthands are coroutines.
+    var kind = JS_CO_NONE
+    var start = 0
+    if _js_match_word_at(prop, 0, "async"):
+        val after_async = _js_parser_skip_spaces(prop, 5)
+        if after_async < prop.byte_len() and prop.byte_at(after_async) != 40:
+            kind = JS_CO_ASYNC
+            start = after_async
+    if start < prop.byte_len() and prop.byte_at(start) == 42:
+        kind = if kind == JS_CO_ASYNC: JS_CO_ASYNC_GENERATOR else: JS_CO_GENERATOR
+        start = _js_parser_skip_spaces(prop, start + 1)
+    var name_end = _js_parser_identifier_end(prop, start)
+    var key = prop.slice(start, name_end)
+    if name_end == start and start < prop.byte_len() and prop.byte_at(start) == 91:
+        val close = _js_parser_matching_bracket_d(prop, start, d)
         if close < 0:
             return None
-        key = prop.slice(1, close).trim()
+        key = prop.slice(start + 1, close).trim()
         name_end = close + 1
-    if name_end == 0:
+    if name_end == start:
         return None
     val rest = prop.slice(name_end, prop.byte_len()).trim()
-    if rest == "":
+    if rest == "" and kind == JS_CO_NONE:
         return Some(DestructProp(key: key, value: JsExpression.Identifier(name: key)))
     if not rest.starts_with("("):
         return None
-    Some(DestructProp(key: key, value: _js_parser_function_expression(ps, d + 1, "function" + rest, 0)))
+    Some(DestructProp(key: key, value: _js_parser_mark_coroutine(_js_parser_function_expression(ps, d + 1, "function" + rest, 0), kind)))
 
 fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64) -> JsExpression:
     val open = _js_parser_find_char_from(expr, "(", pos)
@@ -1574,7 +1658,13 @@ fn _js_parser_binary_operator_is_unary(expr: text, pos: i64, op: text) -> bool:
     val n = expr.byte_len()
     if op == "*" and ((pos > 0 and expr.byte_at(pos - 1) == 42) or (pos + 1 < n and expr.byte_at(pos + 1) == 42)):
         return true
-    if op != "-":
+    if op == "*":
+        # `function*` / `function *`: the generator star, not a multiplication.
+        var j = pos - 1
+        while j >= 0 and _js_is_ws_byte(expr.byte_at(j)):
+            j = j - 1
+        return j >= 7 and _js_match_word_at(expr, j - 7, "function") and (j == 7 or not _js_bal_is_ident_byte(expr.byte_at(j - 8)))
+    if op != "-" and op != "+":
         return false
     if pos <= 0:
         return true
@@ -1584,6 +1674,16 @@ fn _js_parser_binary_operator_is_unary(expr: text, pos: i64, op: text) -> bool:
         if _js_is_ws_byte(b):
             i = i - 1
             continue
+        # After an operator keyword (`await -1`, `typeof +x`) the sign is unary.
+        if _js_bal_is_ident_byte(b):
+            var w = i
+            while w > 0 and _js_bal_is_ident_byte(expr.byte_at(w - 1)):
+                w = w - 1
+            val word = expr.slice(w, i + 1)
+            return (word == "await" or word == "typeof" or word == "void" or word == "delete"
+                or word == "return" or word == "yield" or word == "case" or word == "throw")
+        if op == "+":
+            return false
         return (b == 40 or b == 91 or b == 123 or b == 44 or b == 58 or b == 61 or
                 b == 43 or b == 45 or b == 42 or b == 47 or b == 37 or b == 60 or
                 b == 62 or b == 33 or b == 38 or b == 124 or b == 63 or b == 94 or b == 126)
@@ -2092,7 +2192,7 @@ fn _js_regex_context_byte(src: text, prev_b: i64, w_start: i64, w_end: i64) -> b
         if (prev_word == "return" or prev_word == "typeof" or prev_word == "instanceof"
             or prev_word == "in" or prev_word == "of" or prev_word == "new"
             or prev_word == "delete" or prev_word == "void" or prev_word == "do"
-            or prev_word == "else" or prev_word == "yield" or prev_word == "case"
+            or prev_word == "else" or prev_word == "yield" or prev_word == "await" or prev_word == "case"
             or prev_word == "throw"):
             return true
     false
@@ -2109,7 +2209,7 @@ fn _js_regex_context(prev: text, prev_word: text) -> bool:
     if (prev_word == "return" or prev_word == "typeof" or prev_word == "instanceof"
         or prev_word == "in" or prev_word == "of" or prev_word == "new"
         or prev_word == "delete" or prev_word == "void" or prev_word == "do"
-        or prev_word == "else" or prev_word == "yield" or prev_word == "case"
+        or prev_word == "else" or prev_word == "yield" or prev_word == "await" or prev_word == "case"
         or prev_word == "throw"):
         return true
     false

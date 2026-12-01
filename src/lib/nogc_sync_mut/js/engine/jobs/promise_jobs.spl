@@ -11,12 +11,14 @@
 
 use std.js.engine.js_error.{JsError, JsBrowserResult}
 use std.js.types.js_types.JsValue
-use std.js.engine.interpreter_types.{MAX_SCRIPT_EXECUTION_STEPS, js_to_string, strict_equals, _get_obj_id, _get_fn_id, f64_to_i64}
+use std.js.engine.interpreter_types.{js_to_string, strict_equals, _get_obj_id, _get_fn_id, f64_to_i64}
 use std.js.engine.runtime.{NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_PROMISE_AGG_FULFILL, NATIVE_PROMISE_AGG_REJECT}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingPromiseTask, _simple_fetch_state, _simple_fetch_value}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.async_job_types.{JsAsyncJob, JS_ASYNC_JOB_MARKER, JS_ASYNC_JOB_CALL, JS_ASYNC_JOB_THENABLE}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter, NATIVE_GEN_NEXT, NATIVE_ITER_SELF}
 
 # Native ids owned by this module (-900..-999 is reserved for async machinery).
 pub val NATIVE_QUEUE_MICROTASK: i64 = -901
@@ -127,8 +129,14 @@ impl JsInterpreter:
         self._resolve_promise_value(promise_id, value)
         JsValue.Object(id: promise_id)
 
-    # A plain error object carrying `name` and `message`.
+    # An instance of the global error type `name` (so `instanceof` holds);
+    # a plain `name`/`message` object when the globals are not set up.
     me _js_error_value(name: text, message: text) -> JsValue:
+        if val Some(ctor) = self.lookup_global_value(name):
+            val fn_id = _get_fn_id(ctor)
+            val err_proto = self._builtin_error_ctor_proto(fn_id)
+            if err_proto >= 0:
+                return self._construct_builtin_error(fn_id, err_proto, [JsValue.String(v: message)])
         val err_id = self.create_object()
         self.set_object_property(err_id, "name", JsValue.String(v: name))
         self.set_object_property(err_id, "message", JsValue.String(v: message))
@@ -234,6 +242,8 @@ impl JsInterpreter:
     # ---- natives ------------------------------------------------------------
 
     me _dispatch_async_native(native_id: i64, this_val: JsValue, arg_vals: [JsValue], env: i64) -> JsValue:
+        if native_id <= NATIVE_GEN_NEXT and native_id >= NATIVE_ITER_SELF:
+            return self._co_generator_native(native_id, this_val, arg_vals)
         if native_id == NATIVE_QUEUE_MICROTASK:
             val fn_id = if arg_vals.len() > 0: _get_fn_id(arg_vals[0]) else: -1
             if fn_id < 0:
@@ -337,8 +347,7 @@ impl JsInterpreter:
         var ran = 0
         while true:
             while self.pending_promise_task_head < self.pending_promise_tasks.len():
-                self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
-                self.execution_limit_hit = false
+                self._begin_task_budget()
                 ran = ran + self._drain_pending_microtasks_up_to(JS_IDLE_DRAIN_BUDGET)
                 if ran > JS_IDLE_MAX_JOBS:
                     return Err("microtask queue still busy after {ran} jobs")

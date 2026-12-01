@@ -1601,6 +1601,28 @@ impl Lowerer {
 
     /// Record `Owner.method` declared parameter type names (`self` already
     /// excluded by the caller); variadic methods get an empty row.
+    /// Record `Owner.method`'s declared parameter names (`self` already
+    /// excluded). Empty for a variadic method, and emptied when a second
+    /// declaration under the same key disagrees: an empty row is "unknown".
+    pub(crate) fn record_method_param_names(
+        &mut self,
+        owner: &str,
+        method: &str,
+        user_params: &[simple_parser::ast::Parameter],
+    ) {
+        let row: Vec<String> = if user_params.iter().any(|p| p.variadic) {
+            Vec::new()
+        } else {
+            user_params.iter().map(|p| p.name.clone()).collect()
+        };
+        let key = format!("{owner}.{method}");
+        let row = match self.method_param_names.get(&key) {
+            Some(existing) if *existing != row => Vec::new(),
+            _ => row,
+        };
+        self.method_param_names.insert(key, row);
+    }
+
     pub(crate) fn record_method_param_type_names(
         &mut self,
         owner: &str,
@@ -1608,6 +1630,7 @@ impl Lowerer {
         user_params: &[simple_parser::ast::Parameter],
         is_static: bool,
     ) {
+        self.record_method_param_names(owner, method, user_params);
         let row = if user_params.iter().any(|p| p.variadic) {
             Vec::new()
         } else {
@@ -1727,6 +1750,32 @@ impl Lowerer {
                             self.call_site_defaults(module_owner.as_deref(), user_params),
                         );
                     }
+                }
+            }
+            // Enum and trait methods: parameter names (and enum defaults) so
+            // a named-argument method call binds by name. Trait rows let a
+            // receiver typed only by its bound resolve the declared slots.
+            if let Node::Enum(enum_) = item {
+                let module_owner = Self::flatten_owner_of(enum_.attributes.iter().map(|a| a.name.as_str()));
+                for method in &enum_.methods {
+                    let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
+                        &method.params[1..]
+                    } else { &method.params[..] };
+                    self.record_method_param_names(&enum_.name, &method.name, user_params);
+                    if user_params.iter().any(|p| p.default.is_some()) {
+                        self.fn_param_defaults.insert(
+                            format!("{}.{}", enum_.name, method.name),
+                            self.call_site_defaults(module_owner.as_deref(), user_params),
+                        );
+                    }
+                }
+            }
+            if let Node::Trait(trait_) = item {
+                for method in &trait_.methods {
+                    let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
+                        &method.params[1..]
+                    } else { &method.params[..] };
+                    self.record_method_param_names(&trait_.name, &method.name, user_params);
                 }
             }
         }

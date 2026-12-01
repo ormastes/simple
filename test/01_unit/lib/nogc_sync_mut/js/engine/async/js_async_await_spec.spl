@@ -1,0 +1,297 @@
+# @cover src/lib/nogc_sync_mut/js/engine/jobs/coroutine.spl 60%
+"""
+## Purpose and audience
+Pins async functions, await, generators, async generators and for-await in
+the browser JS engine. Every expected string is the exact `log` order node
+22.14 prints for the same source, so async page scripts run as in Chrome.
+Readers: engine maintainers. Category: Runtime.
+## Operator workflow
+bin/simple test test/01_unit/lib/nogc_sync_mut/js/engine/async/js_async_await_spec.spl
+## Compatibility and limitations
+Timers run on a virtual clock (`run_until_idle`). for-in, labelled continue
+across an await, `switch` (#13317) and `yield*` in async generators are not
+resumable yet (todo 614); `for (let ...)` has no per-iteration binding
+(todo 615). A coroutine that exhausts the step budget (#13312) rejects with
+an uncatchable RangeError, like any runaway script.
+## Verification guidance and troubleshooting
+A RED shows the engine's log next to node's. Awaiting a native promise costs
+one tick; returning a promise from an async function costs two more.
+"""
+# Lifecycle: doc/00_llm_process/feature_expert/js_async/skill.md
+# @manual_section: primary
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.nogc_sync_mut.js.engine.interpreter_async.*
+
+# Run `body` with a `log(x)` helper, drive the event loop to idle on the
+# virtual clock, and return the space-joined log (plus any loop error).
+fn js_log_after_event_loop(body: text) -> text:
+    val src = r"var __r = ''; function log(x) { __r = __r + ' ' + x; } " + body
+    val logger = JsLogger.new("js-async-await", LogLevel.Error)
+    val parser = JsParser.new(src, logger)
+    match parser.parse_program():
+        Ok(statements):
+            var interp = JsInterpreter.new(logger)
+            interp.node_compat_enabled = false
+            interp.setup_globals()
+            var tail = ""
+            match interp.execute(statements):
+                Ok(_):
+                    match interp.run_until_idle(10000):
+                        Ok(_): tail = ""
+                        Err(e): tail = " LOOP-ERR:" + e
+                Err(e): tail = " EXEC-ERR:" + e.message
+            match interp.lookup_global_value("__r"):
+                Some(v): js_to_string(v).trim() + tail
+                None: "<no log>" + tail
+        Err(e): "PARSE-ERR:" + e.message
+
+# Run `src` on `interp` and drive its event loop to idle; returns any error.
+fn js_run_on(interp: JsInterpreter, src: text) -> text:
+    val logger = JsLogger.new("js-async-await", LogLevel.Error)
+    match JsParser.new(src, logger).parse_program():
+        Ok(statements):
+            var tail = ""
+            match interp.execute(statements):
+                Ok(_): tail = ""
+                Err(e): tail = " EXEC-ERR:" + e.message
+            match interp.run_until_idle(10000):
+                Ok(_): pass_dn
+                Err(e): tail = tail + " LOOP-ERR:" + e
+            tail
+        Err(e): " PARSE-ERR:" + e.message
+
+fn js_async_interp(step_budget: i64) -> JsInterpreter:
+    var interp = JsInterpreter.new(JsLogger.new("js-async-await", LogLevel.Error))
+    interp.node_compat_enabled = false
+    interp.setup_globals()
+    interp.execution_step_budget = step_budget
+    interp
+
+fn js_log_of(interp: JsInterpreter) -> text:
+    match interp.lookup_global_value("__r"):
+        Some(v): js_to_string(v).trim()
+        None: "<no log>"
+
+val JS_LOG_PRELUDE: text = r"var __r = ''; function log(x) { __r = __r + ' ' + x; } "
+
+# Run `first`, collect garbage, run `again`, collect again; report the
+# coroutine table size and free slots after each round.
+fn js_coroutine_slots(first: text, again: text) -> text:
+    var interp = js_async_interp(20000000)
+    var tail = js_run_on(interp, JS_LOG_PRELUDE + first)
+    val _a = interp.collect_garbage()
+    val round1 = "{interp.coroutines.len()}/{interp.co_free_ids.len()}"
+    tail = tail + js_run_on(interp, again)
+    val _b = interp.collect_garbage()
+    "{round1} {interp.coroutines.len()}/{interp.co_free_ids.len()}{tail}"
+
+# Run `first`, collect garbage, then run `again` on the same interpreter;
+# return the combined log.
+fn js_log_across_gc(first: text, again: text) -> text:
+    var interp = js_async_interp(20000000)
+    var tail = js_run_on(interp, JS_LOG_PRELUDE + first)
+    val _a = interp.collect_garbage()
+    tail = tail + js_run_on(interp, again)
+    js_log_of(interp) + tail
+
+# Run `body` under a small step budget and return its log.
+fn js_log_under_budget(body: text) -> text:
+    var interp = js_async_interp(200000)
+    val tail = js_run_on(interp, JS_LOG_PRELUDE + body)
+    js_log_of(interp) + tail
+
+describe "JS async functions, generators and for-await, checked against node 22":
+    it "runs an async function synchronously up to its first await":
+        # @req JSASYNC-AWAIT-001
+        # @capture(stdout)
+        step("The body before await runs inline; the rest runs as a microtask")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"async function f() { log('f1'); await null; log('f2'); } f(); log('s');")).to_equal("f1 s f2")
+        step("An await of a plain value takes one tick, like one then reaction")
+        expect(js_log_after_event_loop(r"async function f() { await undefined; log('f'); } f(); Promise.resolve().then(() => log('p'));")).to_equal("f p")
+        step("Returning a promise from an async function costs two extra ticks")
+        expect(js_log_after_event_loop(r"async function f() { return Promise.resolve(); } f().then(() => log('f')); Promise.resolve().then(() => log('a')).then(() => log('b')).then(() => log('c'));")).to_equal("a b f c")
+        step("Awaiting another async function interleaves with a then chain")
+        expect(js_log_after_event_loop(r"async function g() { await null; log('g'); return 1; } async function f() { const v = await g(); log('f' + v); } f(); Promise.resolve().then(() => log('p1')).then(() => log('p2')).then(() => log('p3'));")).to_equal("g p1 f1 p2 p3")
+        step("Awaiting a timer promise resumes in that timer's task")
+        expect(js_log_after_event_loop(r"(async () => { log('a'); await new Promise(r => setTimeout(r, 0)); log('b'); })(); setTimeout(() => log('t'), 0);")).to_equal("a b t")
+
+    it "supports every async function form":
+        # @req JSASYNC-AWAIT-002
+        step("Declarations, expressions, arrows, class and object methods")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"async function f() { return 5; } f().then(v => log(v));")).to_equal("5")
+        expect(js_log_after_event_loop(r"const f = async (x) => { await null; return x * 2; }; f(4).then(v => log(v));")).to_equal("8")
+        expect(js_log_after_event_loop(r"const f = async x => x + 1; f(1).then(v => log(v));")).to_equal("2")
+        expect(js_log_after_event_loop(r"const f = async function () { return 9; }; f().then(v => log(v));")).to_equal("9")
+        expect(js_log_after_event_loop(r"class A { async m() { await null; return 1; } } new A().m().then(v => log(v));")).to_equal("1")
+        expect(js_log_after_event_loop(r"var o = { k: 3, async m(a) { await null; return this.k + a; } }; o.m(4).then(v => log(v));")).to_equal("7")
+        step("await adopts a thenable")
+        expect(js_log_after_event_loop(r"(async () => { const v = await { then(r) { r(7); } }; log(v); })();")).to_equal("7")
+
+    it "resumes await inside expressions and control flow":
+        # @req JSASYNC-AWAIT-003
+        step("await inside arithmetic and a conditional")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"(async () => { const v = 1 + await Promise.resolve(2) * 3; log(v); })();")).to_equal("7")
+        expect(js_log_after_event_loop(r"(async () => { log(await Promise.resolve(true) ? 'y' : 'n'); })();")).to_equal("y")
+        step("await before a unary operand or a regex literal")
+        expect(js_log_after_event_loop(r"(async () => { log(await -1); })();")).to_equal("-1")
+        expect(js_log_after_event_loop(r"(async () => { var x = '2'; log(await +x); })();")).to_equal("2")
+        expect(js_log_after_event_loop(r"(async () => { log(await /a/.test('a')); })();")).to_equal("true")
+        step("await inside for (with one and two declarators) and while loops")
+        expect(js_log_after_event_loop(r"async function f() { for (let i = 0; i < 3; i++) { await null; log(i); } } f(); log('s');")).to_equal("s 0 1 2")
+        expect(js_log_after_event_loop(r"(async () => { for (let i = 0, j = 10; i < 2; i++, j--) { await null; log(i + ':' + j); } })();")).to_equal("0:10 1:9")
+        expect(js_log_after_event_loop(r"async function f() { var i = 0; while (i < 3) { await null; log('w' + i); i++; } return i; } f().then(v => log('ret' + v));")).to_equal("w0 w1 w2 ret3")
+
+    it "turns throws and rejected awaits into rejections":
+        # @req JSASYNC-AWAIT-004
+        step("A throw in an async function rejects its promise after the sync code")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"async function f() { throw 'e'; } f().catch(e => log('c' + e)); log('s');")).to_equal("s ce")
+        expect(js_log_after_event_loop(r"async function f() { throw new Error('e'); } f().catch(e => log(e.message)); log('s');")).to_equal("s e")
+        step("An awaited rejection throws at the await")
+        expect(js_log_after_event_loop(r"async function f() { await Promise.reject('r'); log('never'); } f().catch(e => log('c' + e));")).to_equal("cr")
+        expect(js_log_after_event_loop(r"async function f() { try { await Promise.reject('e'); } catch (e) { log('c' + e); } finally { log('fin'); } } f();")).to_equal("ce fin")
+        step("finally runs before a return after await completes")
+        expect(js_log_after_event_loop(r"async function f() { try { await null; return 'r'; } finally { log('fin'); } } f().then(v => log(v));")).to_equal("fin r")
+
+    it "runs generators lazily through next, return, throw and for-of":
+        # @req JSASYNC-AWAIT-005
+        step("next() steps one yield at a time and passes its argument in")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } var it = g(); log(it.next().value); log(it.next().value); log(it.next().done);")).to_equal("1 2 true")
+        expect(js_log_after_event_loop(r"function* g() { const x = yield 1; log('got' + x); } var it = g(); it.next(); it.next(42);")).to_equal("got42")
+        step("return() runs finally blocks; throw() resumes into catch")
+        expect(js_log_after_event_loop(r"function* g() { try { yield 1; } finally { log('cleanup'); } } var it = g(); it.next(); log(it.return(5).value);")).to_equal("cleanup 5")
+        expect(js_log_after_event_loop(r"function* g() { try { yield 1; } catch (e) { log('caught' + e); yield 2; } } var it = g(); it.next(); log(it.throw('x').value);")).to_equal("caughtx 2")
+        step("for-of, yield* and spread consume generators; break closes them")
+        expect(js_log_after_event_loop(r"function* g() { yield 'a'; yield 'b'; } for (const x of g()) log(x);")).to_equal("a b")
+        expect(js_log_after_event_loop(r"function* a() { yield 1; } function* b() { yield* a(); yield 2; } for (const x of b()) log(x);")).to_equal("1 2")
+        expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } log([...g()].join(','));")).to_equal("1,2")
+        expect(js_log_after_event_loop(r"function* g() { try { yield 1; yield 2; } finally { log('closed'); } } for (const x of g()) { log(x); break; }")).to_equal("1 closed")
+        expect(js_log_after_event_loop(r"function* nat() { let n = 0; while (true) yield n++; } var out = []; for (const x of nat()) { if (x > 3) break; out.push(x); } log(out.join(','));")).to_equal("0,1,2,3")
+        step("Array.from, destructuring and call spread accept any iterable")
+        expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } log(Array.from(g()).join(','));")).to_equal("1,2")
+        expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } var [a, b] = g(); log(a + ':' + b);")).to_equal("1:2")
+        expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } function f(a, b) { return a + b; } log(f(...g()));")).to_equal("3")
+
+    it "starts coroutines from every call path":
+        # @req JSASYNC-AWAIT-007
+        step("timers, array callbacks, call/apply/bind and Promise.all over async callbacks")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"setTimeout(async () => { await null; log('x'); }, 0); log('s');")).to_equal("s x")
+        expect(js_log_after_event_loop(r"[1,2].forEach(async x => { await null; log(x); }); log('s');")).to_equal("s 1 2")
+        expect(js_log_after_event_loop(r"Promise.all([1,2].map(async x => x * 2)).then(v => log(v.join(',')));")).to_equal("2,4")
+        expect(js_log_after_event_loop(r"var o = { k: 5 }; async function f() { await null; return this.k; } f.call(o).then(v => log(v));")).to_equal("5")
+        expect(js_log_after_event_loop(r"function* g(a) { yield a; } log(g.apply(null, [3]).next().value);")).to_equal("3")
+        expect(js_log_after_event_loop(r"async function f(a) { return a + 1; } f.bind(null, 1)().then(v => log(v));")).to_equal("2")
+        step("a var declared in a for init stays function-scoped across awaits")
+        expect(js_log_after_event_loop(r"async function f(){ for (var i=0;i<3;i++){ await null; } log(i); } f();")).to_equal("3")
+
+    it "runs async generators and for-await":
+        # @req JSASYNC-AWAIT-006
+        step("for-await drives an async generator, an array of promises and a custom async iterator")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"async function* g() { yield 1; await null; yield 2; } (async () => { for await (const x of g()) log(x); log('end'); })();")).to_equal("1 2 end")
+        expect(js_log_after_event_loop(r"(async () => { for await (const x of [Promise.resolve(1), 2]) log(x); })();")).to_equal("1 2")
+        expect(js_log_after_event_loop(r"var o = { [Symbol.asyncIterator]() { var i = 0; return { next() { i++; return Promise.resolve({ value: i, done: i > 2 }); } }; } }; (async () => { for await (const x of o) log(x); })();")).to_equal("1 2")
+        step("An async generator's next() returns a promise of an iterator result")
+        expect(js_log_after_event_loop(r"async function* g() { yield 1; } var it = g(); it.next().then(r => log(r.value + ':' + r.done)); it.next().then(r => log(r.done));")).to_equal("1:false true")
+
+    it "evaluates each subexpression once across a suspension":
+        # @req JSASYNC-AWAIT-008
+        step("calls and updates before an await in the same statement run once")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"function f(a, b) { return b; } (async () => { log(f(log('a'), await Promise.resolve('b'))); })();")).to_equal("a b")
+        expect(js_log_after_event_loop(r"function f(a, b, c, d) { return b + d; } (async () => { log(f(log('a'), await Promise.resolve('b'), log('c'), await Promise.resolve('d'))); })();")).to_equal("a c bd")
+        expect(js_log_after_event_loop(r"(async () => { var a = []; var i = 0; a[i++] = await Promise.resolve(7); log(i + ':' + a[0]); })();")).to_equal("1:7")
+        expect(js_log_after_event_loop(r"async function inner() { log('in'); return 1; } (async () => { log((await inner()) + (await inner())); })();")).to_equal("in in 2")
+        step("a value read before the await is not re-read after it")
+        expect(js_log_after_event_loop(r"var x = 1; (async () => { log(x + await new Promise(r => setTimeout(() => { x = 10; r(5); }, 0))); })();")).to_equal("6")
+        step("the same holds across yield")
+        expect(js_log_after_event_loop(r"function f(a, b) { return b; } function* g() { log(f(log('a'), yield 1)); } var it = g(); it.next(); it.next('b');")).to_equal("a b")
+        expect(js_log_after_event_loop(r"function* g() { var n = 0; log((n++, yield 1) + (n++, yield 2) + ':' + n); } var it = g(); it.next(); it.next('x'); it.next('y');")).to_equal("xy:2")
+
+    it "parses generator function expressions":
+        # @req JSASYNC-AWAIT-009
+        step("function* in an initialiser, parentheses, a property value and an argument is a generator, not a multiplication")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"var g = function*(){ yield 1; }; log(typeof g); log(g().next().value);")).to_equal("function 1")
+        expect(js_log_after_event_loop(r"log((function*(){ yield 2; })().next().value);")).to_equal("2")
+        expect(js_log_after_event_loop(r"var o = { g: function*(){ yield 3; } }; log(o.g().next().value);")).to_equal("3")
+        expect(js_log_after_event_loop(r"function wrap(f) { return f().next().value; } log(wrap(function*(){ yield 4; }));")).to_equal("4")
+        expect(js_log_after_event_loop(r"var h = function* named(){ yield 5; }; log(h().next().value);")).to_equal("5")
+        expect(js_log_after_event_loop(r"var ag = async function*(){ yield 6; }; ag().next().then(r => log(r.value));")).to_equal("6")
+
+    it "keeps node's tick order for for-await and async generator returns":
+        # @req JSASYNC-AWAIT-010
+        step("for-await over a sync source resolves each step and then awaits it: two ticks per element")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"(async () => { for await (const x of [Promise.resolve('p1'), 'v', Promise.resolve('p2')]) log(x); })(); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4')).then(() => log('t5')).then(() => log('t6'));")).to_equal("t1 p1 t2 t3 v t4 t5 p2 t6")
+        expect(js_log_after_event_loop(r"function* sg(){ yield Promise.resolve('a'); yield 'b'; } (async () => { for await (const x of sg()) log(x); log('end'); })(); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4')).then(() => log('t5')).then(() => log('t6')).then(() => log('t7'));")).to_equal("t1 a t2 t3 b t4 t5 end t6 t7")
+        expect(js_log_after_event_loop(r"(async () => { try { for await (const x of ['a', Promise.reject('boom'), 'c']) log(x); } catch (e) { log('c:' + e); } log('end'); })(); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4')).then(() => log('t5')).then(() => log('t6'));")).to_equal("t1 a t2 t3 c:boom end t4 t5 t6")
+        step("break out of for-await awaits the iterator's return()")
+        expect(js_log_after_event_loop(r"async function* g(){ try { yield 1; yield 2; } finally { log('fin'); } } (async () => { for await (const x of g()) { log(x); break; } log('after'); })(); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4')).then(() => log('t5'));")).to_equal("t1 1 t2 fin t3 after t4 t5")
+        expect(js_log_after_event_loop(r"(async () => { for await (const x of ['a', 'b']) { log(x); break; } log('end'); })(); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4'));")).to_equal("t1 a t2 end t3 t4")
+        expect(js_log_after_event_loop(r"function* sg(){ try { yield 'a'; yield 'b'; } finally { log('fin'); } } (async () => { for await (const x of sg()) { log(x); break; } log('end'); })(); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4')).then(() => log('t5'));")).to_equal("t1 a fin t2 t3 end t4 t5")
+        step("an async generator awaits `return x` and the value of return(x)")
+        expect(js_log_after_event_loop(r"async function* g(){ return Promise.resolve('r'); } g().next().then(r => log('n:' + r.value)); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4'));")).to_equal("t1 n:r t2 t3 t4")
+        expect(js_log_after_event_loop(r"async function* g(){ yield 1; } g().return(Promise.resolve('x')).then(r => log('ret:' + r.value)); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4'));")).to_equal("t1 ret:x t2 t3 t4")
+        expect(js_log_after_event_loop(r"async function* g(){ try { yield 1; } finally { log('fin'); } } var it = g(); it.next().then(r => log('n:' + r.value)); it.return('z').then(r => log('ret:' + r.value + ':' + r.done)); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4')).then(() => log('t5'));")).to_equal("t1 n:1 fin t2 ret:z:true t3 t4 t5")
+        expect(js_log_after_event_loop(r"async function* g(){ yield 1; return 'v'; } (async () => { for await (const x of g()) log(x); log('end'); })(); Promise.resolve().then(() => log('t1')).then(() => log('t2')).then(() => log('t3')).then(() => log('t4')).then(() => log('t5')).then(() => log('t6'));")).to_equal("t1 1 t2 t3 end t4 t5 t6")
+
+    it "follows the iterator protocol for destructuring, strings and errors":
+        # @req JSASYNC-AWAIT-011
+        step("array destructuring takes one value per slot, then closes the iterator")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"function* nat() { var n = 0; while (true) yield n++; } var [p, q] = nat(); log(p + q);")).to_equal("1")
+        expect(js_log_after_event_loop(r"function* g(){ try { yield 1; yield 2; yield 3; } finally { log('closed'); } } var [a] = g(); log(a);")).to_equal("closed 1")
+        step("yield* and for-of in a coroutine iterate a string's characters")
+        expect(js_log_after_event_loop(r"function* g(){ yield* 'ab'; } log([...g()].join(','));")).to_equal("a,b")
+        expect(js_log_after_event_loop(r"(async () => { for (const c of 'ab') { await null; log(c); } })();")).to_equal("a b")
+        step("errors the engine raises are instances of their type")
+        expect(js_log_after_event_loop(r"var it; function* g(){ it.next(); } it = g(); try { it.next(); } catch (e) { log(e instanceof TypeError); }")).to_equal("true")
+        expect(js_log_after_event_loop(r"(async () => { try { for await (const x of 5) {} } catch (e) { log(e instanceof TypeError); } })();")).to_equal("true")
+
+    it "releases finished coroutines":
+        # @req JSASYNC-AWAIT-012
+        step("300 finished async calls leave 300 free slots, and the next 300 reuse them")
+        expect(js_coroutine_slots(r"var n = 0; async function f(i) { await null; return i; } function batch() { for (var i = 0; i < 300; i++) f(i).then(() => { n++; }); } batch();", r"batch();")).to_equal("300/300 300/300")
+        step("generators abandoned unfinished are released once their objects are collected")
+        expect(js_coroutine_slots(r"function* g() { yield 1; yield 2; } function gb() { for (var i = 0; i < 300; i++) g().next(); } gb();", r"gb();")).to_equal("300/300 300/300")
+        step("an unreachable async generator with a pending await keeps its slot until it finishes")
+        expect(js_coroutine_slots(r"var hold = []; async function* ag() { await new Promise(r => hold.push(r)); yield 1; } ag().next();", r"hold[0]();")).to_equal("1/0 1/1")
+
+    it "stops a runaway coroutine with an uncatchable RangeError":
+        # @req JSASYNC-AWAIT-013
+        step("the async function's own try/catch does not see the limit; its promise rejects with a RangeError")
+        expect(js_log_under_budget(r"async function f() { try { while (true) {} } catch (e) { log('caught'); } } var p; setTimeout(() => { p = f(); }, 0); setTimeout(() => { p.then(v => log('ful:' + v), e => log('rej:' + e.name + ':' + (e instanceof RangeError))); }, 5);")).to_equal("rej:RangeError:true")
+        step("a caller in the same task stops with it; one awaiting from a later task sees the rejection")
+        expect(js_log_under_budget(r"async function inner() { while (true) {} } async function outer() { try { await inner(); } catch (e) { log('same:' + e.name); } } setTimeout(() => { outer(); }, 0);")).to_equal("")
+        expect(js_log_under_budget(r"async function inner() { while (true) {} } var p; setTimeout(() => { p = inner(); }, 0); setTimeout(async () => { try { await p; } catch (e) { log('later:' + e.name); } }, 5);")).to_equal("later:RangeError")
+        step("a long loop that awaits each pass completes")
+        expect(js_log_after_event_loop(r"async function f(){ var s = 0; for (var i = 0; i < 3000; i++) { s = s + i * 2 + (i % 7) + Math.floor(i / 3); await null; } log(s); return 'ok'; } f().then(v => log(v));")).to_equal("10504494 ok")
+        step("a generator stopped by the limit and caught by its caller still leaves the caller's promise rejected")
+        expect(js_log_under_budget(r"function* g() { for (;;) {} } var p = Promise.resolve().then(() => { try { g().next(); } catch (e) {} }); setTimeout(() => p.then(v => log('ful:' + v), e => log('rej:' + e)), 5);")).to_equal("rej:RangeError: Script execution step limit reached")
+        expect(js_log_under_budget(r"function* g() { for (;;) {} } async function f() { try { g().next(); } catch (e) {} } var p; setTimeout(() => { p = f(); }, 0); setTimeout(() => p.then(v => log('ful:' + v), e => log('rej:' + e)), 5);")).to_equal("rej:RangeError: Script execution step limit reached")
+
+    it "refuses a generator handle that is not the generator object itself":
+        # @req JSASYNC-AWAIT-014
+        step("the slot id and generator methods are not enumerable own properties")
+        expect(js_log_after_event_loop(r"function* g(){ yield 'g1'; } log(Object.keys(g()).length); var n = 0; for (var k in g()) n++; log(n); log(Object.keys(Object.assign({}, g())).length);")).to_equal("0 0 0")
+        step("an Object.assign copy of a collected generator cannot drive the generator that reuses its slot")
+        # The copy has no `next` (node: typeof is undefined). Calling it is a
+        # TypeError in node; this engine still returns undefined for any call
+        # of a non-function (todo 617), so the spec pins that h is untouched.
+        expect(js_log_across_gc(r"function* g(){ yield 'g1'; } function* h(){ yield 'h1'; yield 'h2'; } var c = Object.assign({}, g());", r"var hh = h(); log(typeof c.next); try { c.next(); } catch (e) { } log(hh.next().value);")).to_equal("undefined h1")
+        step("a forged object carrying a live generator's slot id throws TypeError and leaves the generator untouched")
+        expect(js_log_after_event_loop(r"function* g(){ yield 'g1'; } var gg = g(); var f = { __simple_co_id: gg.__simple_co_id, next: gg.next }; try { f.next(); log('ran'); } catch (e) { log(e.name); } log(gg.next().value);")).to_equal("TypeError g1")
+        step("an exhausted generator that is still referenced answers done after a collection")
+        expect(js_log_across_gc(r"function* g(){ yield 1; } var gg = g(); gg.next(); gg.next();", r"function* h(){ yield 'h1'; } var hh = h(); var x = gg.next(); log(x.done + ':' + x.value); log(hh.next().value);")).to_equal("true:undefined h1")

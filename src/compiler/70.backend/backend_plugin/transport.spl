@@ -19,6 +19,7 @@ val BACKEND_PLUGIN_REQUEST_MAGIC_V1: i64 = 0x31514253
 val BACKEND_PLUGIN_REQUEST_MAX_V1: i64 = 65536
 val BACKEND_PLUGIN_PROVIDER_HANDLE_MAGIC_V1: i64 = 0x31484253
 val BACKEND_PLUGIN_PROVIDER_HANDLE_SIZE_V1: i64 = 16
+val BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1: i64 = 5
 
 @unsafe(
     reason: "runtime-owned boxed [u8] backend plugin bridge; result envelope is validated before use",
@@ -27,6 +28,12 @@ val BACKEND_PLUGIN_PROVIDER_HANDLE_SIZE_V1: i64 = 16
 extern fn spl_backend_plugin_run_v1(
     path_bytes: [u8], request_bytes: [u8], mir_bytes: [u8]
 ) -> [u8]
+
+@unsafe(
+    reason: "runtime-owned boxed [u8] backend plugin descriptor report; envelope is validated before use",
+    capabilities: [ffi],
+)
+extern fn spl_backend_plugin_describe_v1(provider_bytes: [u8]) -> [u8]
 
 @unsafe(reason: "runtime-owned retained backend batch session", capabilities: [ffi])
 extern fn spl_backend_plugin_batch_open_v1(
@@ -369,6 +376,113 @@ fn backend_plugin_open_admitted_batch_v1(
         return Err("provider batch open status " + (-handle).to_string())
     Ok(BackendPluginBatchBridgeV1(handle, false, request.mir_abi_digest))
 
+# The provider's real descriptor as reported by spl_backend_plugin_describe_v1.
+# `target_entries` are the decoded targets_wire entries, never request-derived.
+struct BackendPluginDescriptorWireV1:
+    provider_identity: text
+    provider_version: text
+    build_id: text
+    mir_abi_digest: text
+    roles: [BackendRole]
+    capabilities: [BackendCapability]
+    target_entries: [text]
+
+# targets_wire: the bare byte "*", or concatenated "<decimal length>:<bytes>"
+# entries (length 1..4096, no leading zero, at most 4 digits). Same grammar as
+# the C bridge; anything malformed or empty is an error and never admits.
+fn backend_plugin_targets_wire_decode_v1(wire: [u8]) -> Result<[text], text>:
+    if wire.len() == 0: return Err("describe-targets-empty")
+    if wire.len() == 1 and wire[0] == 42: return Ok(["*"])
+    var entries: [text] = []
+    var at = 0
+    while at < wire.len():
+        if wire[at] == 48: return Err("describe-targets-malformed")
+        var length = 0
+        var digits = 0
+        while at < wire.len() and wire[at] >= 48 and wire[at] <= 57 and digits < 5:
+            length = length * 10 + (wire[at] as i64) - 48
+            digits = digits + 1
+            at = at + 1
+        if digits == 0 or digits > 4 or at >= wire.len() or wire[at] != 58:
+            return Err("describe-targets-malformed")
+        at = at + 1
+        if length == 0 or length > 4096 or length > wire.len() - at:
+            return Err("describe-targets-malformed")
+        entries.push(backend_plugin_request_text_v1(wire, at, length)?)
+        at = at + length
+    Ok(entries)
+
+fn backend_plugin_target_arch_v1(target: text) -> text:
+    val lowered = target.lower()
+    val dash = lowered.index_of("-")
+    val arch = if dash >= 0: lowered.substring(0, dash) else: lowered
+    if arch == "amd64" or arch == "x64": return "x86_64"
+    if arch == "arm64": return "aarch64"
+    arch
+
+# Mirrors C bridge_targets_admit: "*" admits all, "host" only a request for
+# "host", an entry without '-' is an arch selector, otherwise a full triple.
+@allow(primitive_api)  # decoded targets_wire entries and one request target selector
+fn backend_plugin_targets_admit_v1(entries: [text], target: text) -> bool:
+    if target == "": return false
+    val want = target.lower()
+    val want_arch = backend_plugin_target_arch_v1(target)
+    for entry in entries:
+        val have = entry.lower()
+        if have == "*": return true
+        if have == "host":
+            if want == "host": return true
+        elif have == want: return true
+        elif not have.contains("-") and want_arch != "" and want_arch.len() < 16 and
+                backend_plugin_target_arch_v1(have) == want_arch:
+            return true
+    false
+
+fn backend_plugin_describe_decode_v1(response: [u8]) -> Result<BackendPluginDescriptorWireV1, text>:
+    val envelope = backend_plugin_envelope_decode_v1(response)
+    if not envelope.valid: return Err(envelope.reason)
+    if envelope.status != 0: return Err("provider status " + envelope.status.to_string())
+    if envelope.result_kind != BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1 or envelope.diagnostic != "":
+        return Err("describe-result-kind")
+    val data = envelope.payload
+    var texts: [text] = []
+    var at = 0
+    var field = 0
+    while field < 4:
+        if data.len() - at < 4: return Err("describe-truncated")
+        val length = backend_plugin_read_u32_le_v1(data, at)
+        at = at + 4
+        if length > 4096 or length > data.len() - at: return Err("describe-field-length")
+        texts.push(backend_plugin_request_text_v1(data, at, length)?)
+        at = at + length
+        field = field + 1
+    if data.len() - at < 20: return Err("describe-truncated")
+    val role_bits = backend_plugin_read_u64_le_v1(data, at)
+    val capability_bits = backend_plugin_read_u64_le_v1(data, at + 8)
+    val wire_len = backend_plugin_read_u32_le_v1(data, at + 16)
+    at = at + 20
+    if wire_len != data.len() - at: return Err("describe-targets-length")
+    val entries = backend_plugin_targets_wire_decode_v1(backend_plugin_copy_range_v1(data, at, wire_len))?
+    var roles: [BackendRole] = []
+    if (role_bits & 1) != 0: roles.push(BackendRole.InterpreterJit)
+    if (role_bits & 2) != 0: roles.push(BackendRole.CompilerAot)
+    var capabilities: [BackendCapability] = []
+    for capability in [BackendCapability.JitExecute, BackendCapability.ObjectEmit,
+            BackendCapability.DebugInfo, BackendCapability.Optimization,
+            BackendCapability.CrossTarget, BackendCapability.IncrementalCompilation,
+            BackendCapability.SourceEmit, BackendCapability.GpuEmit]:
+        if (capability_bits & backend_plugin_capability_bit_v1(capability)) != 0: capabilities.push(capability)
+    Ok(BackendPluginDescriptorWireV1(
+        texts[0], texts[1], texts[2], texts[3], roles, capabilities, entries))
+
+@allow(primitive_api)  # provider handle is a fixed-width token owned by the admitted runtime bridge
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in backend_plugin_describe_admitted_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
+fn backend_plugin_describe_admitted_v1(provider_handle: i64) -> Result<BackendPluginDescriptorWireV1, text>:
+    if provider_handle <= 0: return Err("missing-provider-handle")
+    val response = unsafe(capabilities: [ffi]):
+        spl_backend_plugin_describe_v1(backend_plugin_provider_handle_encode_v1(provider_handle))
+    backend_plugin_describe_decode_v1(response)
+
 fn backend_plugin_copy_payload_v1(
     envelope: BackendPluginBridgeEnvelopeV1, output: [u8]
 ) -> Result<i64, text>:
@@ -395,4 +509,7 @@ export backend_plugin_envelope_encode_v1, backend_plugin_envelope_decode_v1
 export backend_plugin_run_module_v1, backend_plugin_run_admitted_module_v1
 export backend_plugin_run_admitted_vhdl_catalog_v1
 export backend_plugin_open_admitted_batch_v1
+export BackendPluginDescriptorWireV1, BACKEND_PLUGIN_RESULT_DESCRIPTOR_V1
+export backend_plugin_describe_decode_v1, backend_plugin_describe_admitted_v1
+export backend_plugin_targets_wire_decode_v1, backend_plugin_targets_admit_v1
 export backend_plugin_copy_payload_v1

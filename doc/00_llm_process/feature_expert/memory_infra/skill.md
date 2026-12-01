@@ -54,7 +54,7 @@ foundation: CowEnv dirty-tracking, byte-level heap counters — see
 | Env | Layer | Default | Status |
 |---|---|---|---|
 | `SIMPLE_MEM_ATTR=1` | M1 attribution | off | Landed (b44b07cd2869); +36.6% measured overhead on alloc-heavy probe, target <15%, OPEN for sharding |
-| `SIMPLE_MEM_HARDEN=1` | M2 quarantine+poison (hosted); also gates GC-sweep poison | off | Landed hosted path (0917eee9b93d); GC-sweep poison not applicable — GC tier is vestigial (see Known limits) |
+| `SIMPLE_MEM_HARDEN=1` | M2 quarantine+poison (hosted); also gates GC-sweep poison | off | Landed hosted path (0917eee9b93d); GC-sweep poison not applicable — GC tier is vestigial (see Known limits). A second free of a still-quarantined block prints `SIMPLE_MEM_HARDEN: double free of block <addr>` and exits **86** (C `runtime_memory.c` = JIT lane, Rust `memory.rs` = interpreter; todo 704). C `rt_free`/`rt_realloc` also exit 86 on an untracked or foreign pointer instead of reading a bogus header at `ptr-8`. Not caught: a double free after ring eviction (todo 698) |
 | `SIMPLE_MEM_GUARD_RATE=N` | M2 sampled guard pages (hosted) | disabled (unset) | Landed hosted path (0917eee9b93d); native C `rt_alloc` (`runtime_memory.c`) mirror not yet ported |
 | `SIMPLE_AST_GEN_CHECK=1` | L6 arena generation diagnostic | off | Landed (stage-4 L6), diagnosis-only |
 | `SIMPLE_GEN_ARENA_CHECK=1` | M6 stdlib `GenArena<T>` diagnostic | off | Landed (0917eee9b93d) |
