@@ -369,7 +369,7 @@ impl Lowerer {
             }
         } else if !args.iter().any(|arg| matches!(arg.value, ast::Expr::Spread(_))) {
             let owner = class_name.rsplit('.').next().unwrap_or(class_name).to_string();
-            args_hir = self.bind_named_method_args(Some(&owner), method, args, args_hir, ctx)?;
+            args_hir = self.bind_named_method_args(Some(&owner), method, args, args_hir, ctx)?.0;
         }
 
         // Look up the return type from the module's functions
