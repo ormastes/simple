@@ -153,6 +153,10 @@ class _WebDrawIrTimedRoute:
 
 # ponytail: process-local cache matches the current single-render-thread
 # contract; move it into BrowserRenderer before concurrent renderers are admitted.
+# True while an entry that returns only pixels or a readback is rendering. Its
+# caller cannot see the font evidence of the frame, so the Vulkan lane is told
+# not to fold the whole-frame part of it (Engine2D.set_vulkan_font_frame_evidence).
+var _web_font_frame_evidence_dropped: bool = false
 var _web_draw_ir_route_states: [_WebDrawIrRouteState] = []
 var _web_draw_ir_route_consults: i32 = 0
 var _web_draw_ir_route_canonical_submissions: i32 = 0
@@ -630,6 +634,8 @@ fn _simple_web_layout_render_draw_ir_composition_with_backend(
     backend_name: text, image_resources: [SimpleOsHostGpuImageResource]
 ) -> (Engine2dDrawIrAdvResult, text):
     var slot = _web_fast_engine_acquire(width, height, backend_name)
+    # Set on every frame: the engine is retained across entries.
+    slot.engine.set_vulkan_font_frame_evidence(not _web_font_frame_evidence_dropped)
     val engine_backend = slot.engine.backend_name()
     slot.engine.clear(0u32)
     var images: [Engine2dResolvedDrawIrImage] = []
@@ -1417,9 +1423,12 @@ fn _simple_web_layout_execute_pixels_from_result(
     ):
         return _web_draw_ir_choose_route(
             layout_result.composition, width, height, backend_name)
+    val prior = _web_font_frame_evidence_dropped
+    _web_font_frame_evidence_dropped = true
     val execution = _simple_web_layout_execute_draw_ir_composition(
         layout_result.composition, layout_result.material_witness,
         width, height, backend_name, [])
+    _web_font_frame_evidence_dropped = prior
     if execution.render.skipped_command_count != 0:
         return []
     execution.render.pixels
@@ -1799,7 +1808,11 @@ pub fn simple_web_layout_render_html_readback_engine2d_result_at_device_scale(
     _readback_result_from_execution(execution)
 
 pub fn simple_web_layout_render_html_readback_engine2d(html: text, width: i32, height: i32, backend_name: text) -> Engine2DReadback:
-    simple_web_layout_render_html_readback_engine2d_result(html, width, height, backend_name).readback
+    val prior = _web_font_frame_evidence_dropped
+    _web_font_frame_evidence_dropped = true
+    val result = simple_web_layout_render_html_readback_engine2d_result(html, width, height, backend_name)
+    _web_font_frame_evidence_dropped = prior
+    result.readback
 
 # True when the Metal native fast path is genuinely available, so callers (e.g.
 # the WM compositor at desktop resolution) can gate on it before routing a large
