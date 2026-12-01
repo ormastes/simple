@@ -399,3 +399,20 @@ describe "MIR advice injection: placement order and attribute-site edge cases":
         expect(no_block.len()).to_equal(0)  # oracle: there is no instruction to anchor on
         expect(untouched.1.len()).to_equal(0)  # oracle: nothing to weave, nothing to refuse
         expect(names(untouched.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
+
+    it "places an after-advice behind a before-advice of the same anchor whichever was requested first":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave an after-advice requested before a before-advice at one anchor, and two after-advices at another")
+        val f = mir_fn("target", 1, [block(4, [nop(), nop()], MirTerminator.Ret(None))], 4)
+        val mixed = WeavingResult(join_points_woven: 2, advices_inserted: 2, advice_calls: [
+            call(JoinPointKind.FunctionCall, "after_one", AdviceForm.AfterSuccess, 4, 0),
+            call(JoinPointKind.FunctionCall, "before_one", AdviceForm.Before, 4, 0)], diagnostics: [])
+        val both_after = WeavingResult(join_points_woven: 2, advices_inserted: 2, advice_calls: [
+            call(JoinPointKind.FunctionCall, "after_one", AdviceForm.AfterSuccess, 4, 1),
+            call(JoinPointKind.FunctionCall, "after_two", AdviceForm.AfterSuccess, 4, 1)], diagnostics: [])
+        val woven_mixed = apply_weaving_result_checked_v1(f, mixed).unwrap()
+        val woven_after = apply_weaving_result_checked_v1(f, both_after).unwrap()
+        # @capture(exec): call order per weave
+        step("Observe the before-advice precedes its instruction, the after-advices follow it in request order")
+        expect(names(woven_mixed.blocks[0])).to_equal(["before_one", "original", "after_one", "original"])
+        expect(names(woven_after.blocks[0])).to_equal(["original", "original", "after_one", "after_two"])

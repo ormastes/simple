@@ -66,7 +66,7 @@ incomplete answer makes every member file affected.
 | | recorded digest absent, equal and complete, equal and incomplete, different | "an unchanged ...", "a selector edit ...", "an unreadable section ..." |
 | digest sort | keys already ordered, keys out of order | "the baseline reflects every module" |
 
-Exclusions: none.
+Exclusions: the `row.selector != ""` condition of the first-selector rule is not driven false: no compiled `@advice` fixture yields a declaration row with an empty selector, and the codec itself does not forbid one. It is the only undriven condition of this module and stays inside the 5 percent allowance.
 
 ## Compatibility and limitations
 
@@ -111,6 +111,8 @@ use compiler.driver.cache.incremental_rebuild_plan_v1.{pointcut_affected_files_v
 
 val LOGICAL_ADVICE = "@advice(forward, submit)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
 val LOGICAL_SELECTOR_EDIT = "@advice(forward, pay)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
+val LOGICAL_UNSUPPORTED = "@advice(forward, submit and)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
+val LOGICAL_WITH_CONST = LOGICAL_ADVICE + "\nval LIMIT: i64 = 3\n"
 val PLAIN_SOURCE = "fn ordinary() -> i64:\n    7\n"
 val PROFILE = "linux/x86_64"
 
@@ -235,17 +237,18 @@ describe "aspect_tldr_read_sections_v1":
         # @req REQ-ASPECT-TLDR-POINTCUT-001
         step("Publish a module, then read it with its source, with no source and with another source")
         val dirs = make_dirs("read")
-        val path = publish_module(dirs, "aspects", LOGICAL_ADVICE)
-        val (checked_aspect, checked_join) = aspect_tldr_read_sections_v1(dirs.tldr, path, LOGICAL_ADVICE)
+        val path = publish_module(dirs, "aspects", LOGICAL_WITH_CONST)
+        val (checked_aspect, checked_join) = aspect_tldr_read_sections_v1(dirs.tldr, path, LOGICAL_WITH_CONST)
         val (raw_aspect, raw_join) = aspect_tldr_read_sections_v1(dirs.tldr, path, "")
         val (stale_aspect, stale_join) = aspect_tldr_read_sections_v1(dirs.tldr, path, PLAIN_SOURCE)
         # @capture(exec): section counts of each read
-        step("Both reads give the two aspect sections and skip the base sections; a foreign source gives none")
+        step("The companion also holds a base const section; both reads give only the two aspect sections; a foreign source gives none")
         expect([checked_aspect.len(), checked_join.len()]).to_equal([1, 1])
         expect(checked_aspect[0].starts_with("aspect-decl|")).to_equal(true)
         expect(checked_join[0].starts_with("join-point|")).to_equal(true)
         expect([raw_aspect.len(), raw_join.len()]).to_equal([1, 1])
         expect(raw_aspect[0]).to_equal(checked_aspect[0])
+        expect(file_read(module_tldr_companion_path_v1(dirs.tldr, path)).contains("section: const ")).to_equal(true)  # oracle: the base const section was written and is skipped by the read
         expect([stale_aspect.len(), stale_join.len()]).to_equal([0, 0])  # oracle: the source digest does not match
 
     it "finds nothing where nothing was written":
@@ -395,3 +398,17 @@ describe "aspect_tldr_persist_pointcuts_v1 and aspect_tldr_pointcut_changes_from
         expect(stale.len()).to_equal(1)
         val affected = pointcut_affected_files_v1(stale)
         expect([affected.contains(bad_decl), affected.contains(bad_join), affected.contains(good)]).to_equal([true, true, true])
+
+    it "an unsupported selector makes the baseline incomplete":
+        # @req REQ-ASPECT-TLDR-POINTCUT-002
+        step("Publish a module whose selector is not a pointcut expression, persist its baseline and ask for changes")
+        val dirs = make_dirs("unsupported")
+        val path = publish_module(dirs, "aspects", LOGICAL_UNSUPPORTED)
+        val persisted = aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, [path])
+        val lines = baseline_lines(dirs)
+        val asked = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [path], [path])
+        # @capture(exec): baseline completeness and the change list
+        step("The baseline says complete=0 even though every section decoded, and the change is still reported")
+        expect(persisted).to_equal(true)
+        expect(count_prefixed(lines, "complete=0")).to_equal(1)  # oracle: an unsupported selector computes no complete shard
+        expect(asked.len()).to_equal(1)
