@@ -18,6 +18,7 @@ use compiler.backend.backend_types.*
 use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.common.config.{Logger}
 use std.nogc_sync_mut.sffi.platform.{platform_name_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
 
 fn gap_run(src: text) -> text:
     val module = parse_full_frontend(src, "gap_main.spl", "gap_main", Logger(level: 0))
@@ -56,6 +57,17 @@ describe "native interpreter: integer methods":
 describe "native interpreter: module constants":
     it "binds a constant that refers to a constant declared later in the file":
         expect(gap_run("val A = B + 1\nval B = 41\n\nfn main() -> i64:\n    A\n")).to_equal("int:42")
+
+describe "native interpreter: defaulted fields":
+    it "fills struct and class fields the constructor call omits":
+        # oci_runtime_v1_spec builds LinuxOciRequestV1 without its defaulted
+        # `mounts: [..] = []`; P4 failed with "no such field: mounts".
+        val src = "struct Req:\n    name: text\n    mounts: [i64] = []\n    limit: i64 = 7\n\nclass Box:\n    tag: i64 = 30\n    size: i64\n\nfn main() -> i64:\n    val r = Req(name: \"a\")\n    val b = Box(size: 2)\n    r.mounts.len() + r.limit + b.tag + b.size\n"
+        expect(gap_run(src)).to_equal("int:39")
+
+    it "keeps an explicit argument over the field default":
+        val src = "struct Req:\n    limit: i64 = 7\n\nfn main() -> i64:\n    Req(limit: 100).limit\n"
+        expect(gap_run(src)).to_equal("int:100")
 
 describe "native interpreter: field and index assignment":
     it "assigns a class field":
@@ -99,6 +111,16 @@ describe "native interpreter: text methods":
     it "binds rt_platform_name instead of returning nil from the extern body":
         val src = "extern fn rt_platform_name() -> text\nfn main() -> text:\n    unsafe(capabilities: [ffi]):\n        rt_platform_name()\n"
         expect(gap_run(src)).to_equal("string:" + platform_name_raw())
+
+    it "binds the rt_secure_temp_dir slot pair and make":
+        # pipeline_runner_spec's secure_temp_dir returned Err under P4: the
+        # three externs had no arm here, so set_parent read as nil, not 1.
+        val decls = "extern fn rt_secure_temp_dir_set_parent(parent: text) -> i64\nextern fn rt_secure_temp_dir_set_prefix(prefix: text) -> i64\nextern fn rt_secure_temp_dir_make() -> text\n"
+        val body = "fn main() -> text:\n    unsafe(capabilities: [ffi]):\n        if rt_secure_temp_dir_set_parent(\"/tmp\") != 1: return \"parent-unset\"\n        if rt_secure_temp_dir_set_prefix(\"gap-std-\") != 1: return \"prefix-unset\"\n        rt_secure_temp_dir_make()\n"
+        val got = gap_run(decls + body)
+        val made = got.starts_with("string:/tmp/gap-std-")
+        if made: dir_remove(got.substring(7), false)
+        expect(got.substring(0, 20)).to_equal("string:/tmp/gap-std-")
 
     it "takes a substring between two indexes":
         expect(gap_run("fn main() -> text:\n    \"hello\".substring(1, 3)\n")).to_equal("string:el")
