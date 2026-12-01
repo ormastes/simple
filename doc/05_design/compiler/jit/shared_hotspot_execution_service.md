@@ -437,7 +437,20 @@ Caps bound what reaches `compile_module`, not only the JIR. `blocks` charges
 the MIR blocks that lowering produces (a checked division lowers to several)
 and, like `instructions` (instructions, switch cases and local registers), is a
 total over the module. Hard caps: 1024 functions, 4096 lowered blocks, 65536
-instruction units, 1024 registers per function.
+instruction units, 1024 registers per function. Measured on aarch64 release:
+a module at the block cap (1364 `div_s`) compiles in about 0.1 s, 65535 `add`
+in about 0.26 s. Past the caps compile time is still superlinear in the
+Cranelift verifier's dominance walk (bug
+`jit_verifier_dominance_walk_quadratic_long_chain_2026-12-02.md`); the cap is
+what bounds it.
+
+Lowering answers (the "lower them to explicit compare-and-branch" choice
+above): `div_s`, `div_u`, `rem_s`, `rem_u` branch to trap 1 on a zero divisor;
+`div_s` branches to trap 2 on `INT64_MIN / -1`; `rem_s` by -1 takes a branch
+that stores 0, so `INT64_MIN % -1` never reaches an x86_64 `idiv`; shift counts
+are masked with `& 63`; a `switch` with a negative case lowers to a compare
+chain. A malformed or hostile container is refused by validation
+(`E-JIR-0xx`) and never reaches codegen; `E-JIR-050` means a seed defect.
 
 **Unfuelled gate.** Compiled JIR has no fuel, so a module that never returns
 holds the process-wide JIT lock. Until JIR compiles on a fuelled sandbox handle

@@ -78,5 +78,15 @@ shifts, signed and unsigned comparisons; `ret`, `jump`, `branch`, `switch`,
   `jir_lowered_block_count` in the producer; a Rust test pins the prediction
   to the real lowering) and both it and `max_instructions` are module totals.
   A new lowering that creates blocks must update both counters.
-- `rem_s` has no overflow branch of its own: the backend's signed `Mod` selects
-  0 for a divisor of -1 before `srem`. Not run on x86_64.
+- `rem_s` by -1 is answered with 0 in the lowering (zero, remainder and join
+  blocks), so `INT64_MIN % -1` never reaches an x86_64 `idiv` whatever the
+  backend does. The test checks the lowered shape, because an aarch64 host
+  gives 0 either way. Not executed on x86_64.
+- A dense integer `match` with a negative arm reaches the shared codegen
+  `Switch` too; its keys are now masked to the discriminant's width
+  (`codegen/instr/body.rs`), so the JIR compare chain is defence in depth.
+- Compile time: `cold_outline` checked its O(1) filters after a reachability
+  walk (16,000 `div_s`: 54 s, now 8.3 s). The rest is Cranelift's verifier
+  dominance walk, still superlinear on long chains; the lowered-block cap
+  keeps an admitted module near 0.1 s. Bug:
+  `doc/08_tracking/bug/jit_verifier_dominance_walk_quadratic_long_chain_2026-12-02.md`.
