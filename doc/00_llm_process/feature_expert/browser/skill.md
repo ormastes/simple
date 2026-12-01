@@ -531,6 +531,7 @@ Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its 
 - In a spec, write `\{` and `\}` inside a text literal that holds page source with interpolation, or the host interpolates it first.
 - The seed JIT entry is not the full frontend: it skips the type checker (`val` reassignment and `1 == "1"` compile), and a trap kills the process (`10 / 0` is SIGILL, unbounded recursion aborts). TODO 588 and 589. Probe such cases one per process.
 - DOM capability (S2, first slice): `script/dom_capability.spl` holds `DomCapabilityContext` (authority bits, per-task `mutations`, first `denied` reason). The VM's `getAttribute` / `hasAttribute` / `setAttribute` / `removeAttribute` go through `vm.dom_ctx`; a refused operation stops the script. Setting an attribute to its current value records nothing and no longer dirties the DOM. Operation ids are meant to become `HostOperation.op_id` values (`std.common.exec_contract`). `dom_api.spl`'s `node_get_attribute` reports a present-but-empty attribute as absent; the capability does not.
+- Document lookups (`getElementById`, `querySelector`, `querySelectorAll`, `document.body`, `document.title`) pass `_admit_dom_read`, the same gate as `_find_node`; without it an attribute selector is a value oracle. Option `selected` changes from `selectedIndex` and `value` are recorded: `browser_select_update` is shared with BrowserSession, so the VM replays each changed option through `dom_ctx`.
 
 ## JS engine execution speed and watchdog (2026-12-01)
 
