@@ -545,8 +545,8 @@ earlier eval. Traps found behind them:
 - `encodeInto` counted `read` in bytes and split multibyte sequences. It is now
   WHATWG (whole sequences, UTF-16 `read`).
 - The honest cost of `new TextEncoder().encode('hello')` is ~10 ms/eval on the
-  seed (TODO 621). JS strings are code-point based (TODO 622).
-  `String.fromCharCode` is missing (TODO 620).
+  seed (TODO 693). JS strings are code-point based (TODO 694).
+  `String.fromCharCode` is missing (TODO 692).
 - `node_api_conformance_spec` `_eval_str` calls `JsLogger.new(LogLevel.Error)`
   (arity error), so 215 of its 218 failures never reach `eval`. Use
   `JsLogger(level: ...)`. Evidence specs: `test/03_system/feature/js/text_codec_general_spec.spl`
