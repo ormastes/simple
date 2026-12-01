@@ -315,9 +315,26 @@ Each step is one PR with a failing spec first.
 2. **Well-formed semantics in the engine.** Route `length`, `charAt`,
    `charCodeAt`, `codePointAt`, `indexOf`, `lastIndexOf`, `slice`,
    `substring`, `split("")`, `at`, and string iteration through `JsString`
-   functions over the existing `text` payload. Fix relational operators to
-   compare strings by code unit. Applies to `nogc_sync_mut` first; the two
-   async copies take the same helpers.
+   functions over the existing `text` payload. Applies to `nogc_sync_mut`
+   first; the two async copies take the same helpers.
+   - Done (step 2a + 2b, landed together in PR #13423): `length`, `s[i]`,
+     `charAt`, `charCodeAt`, `at`, `slice`, `substring`, `indexOf`, and
+     `lastIndexOf` in `nogc_sync_mut`, through `js_text_unit_len` /
+     `js_text_unit_at` / `js_text_unit_char` / `js_text_unit_slice` /
+     `js_text_index_of` / `js_text_last_index_of` on `JsInterpreter` (O(1)
+     ASCII fast path `t.byte_len() == t.len()` first; 8-slot content-keyed ring
+     for non-ASCII). Relational operators were fixed separately (PR #13393).
+   - Explicitly deferred to step 3 (ill-formed `JsValue` carrier): reading
+     half of a surrogate pair as a string (`"😀"[0]`, `charAt`, `at`, `slice`
+     cutting a pair) returns `U+FFFD` (`"\u{FFFD}"`), because `JsValue.String`
+     holds validated UTF-8 `text` and cannot carry a lone surrogate. In
+     particular, `charAt(surrogate_half) += ...` round-tripping
+     (`var s="a😀b",o="";for(var i=0;i<s.length;i++)o+=s.charAt(i);o===s`,
+     Probe 1) yields `false` (`"a\uFFFD\uFFFDb" !== "a😀b"`) and is
+     explicitly deferred to step 3 (`JsValue` ill-formed `[u16]` carrier).
+     `charCodeAt` is exact.
+   - Remaining in step 2: `split("")`, `codePointAt`, padding and iteration
+     still count code points.
 3. **Ill-formed carrier.** Add the second `JsValue` variant; implement
    `String.fromCharCode`, `String.fromCodePoint`, lexer `\uXXXX` and
    `\u{...}` through unit construction; `isWellFormed`, `toWellFormed`;
