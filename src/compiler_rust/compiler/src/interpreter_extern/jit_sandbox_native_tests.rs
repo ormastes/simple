@@ -490,6 +490,9 @@ fn type_checker_runs_and_its_known_gaps_are_pinned() {
 /// program must compile and run with an EMPTY allow-list.
 const CORPUS: &[(&str, &str, i64, i64)] = &[
     ("fib", FIB, 15, 610),
+    ("cpush", "fn cpush(n: i64) -> i64:\n    val g = \\x: x + 1\n    var xs: [i64] = []\n    xs.push(g(n))\n    xs[0]\n", 4, 5),
+    ("cjoin", "fn cjoin(n: i64) -> i64:\n    val s = [1, 2, n].join(\",\")\n    s.len()\n", 3, 5),
+    ("cmap", "fn cmap(n: i64) -> i64:\n    val g = \\x: x * 2\n    val ys = [1, 2, n].map(g)\n    ys[2]\n", 4, 8),
     (
         "ep",
         "struct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn ep(n: i64) -> i64:\n    E.A.peek(P(x: n))\n",
@@ -733,6 +736,8 @@ const FORGES: &[(&str, &str)] = &[
     ("heap into a scalar array", "struct Q:\n    y: i64\n\nfn f(n: i64) -> i64:\n    var xs: [i64] = []\n    xs.push(Q(y: n))\n    xs[0]\n"),
     ("heap cast to scalar", "struct Q:\n    y: i64\n\nfn f(n: i64) -> i64:\n    Q(y: n) as i64\n"),
     ("method through any", "struct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    val e: any = E.A\n    e.peek(n)\n"),
+    ("method on i64", "struct P:\n    x: i64\n\nimpl i64:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    n.peek(n)\n"),
+    ("method on text", "struct P:\n    x: i64\n\nimpl text:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    \"a\".peek(n)\n"),
     // The reviewer's chain: leak an address, then read through it.
     ("leak and peek", "struct Q:\n    y: i64\n\nstruct P:\n    x: i64\n\nenum E:\n    A\n\nimpl E:\n    fn peek(self, p: P) -> i64:\n        p.x\n\nfn f(n: i64) -> i64:\n    val a: i64 = Q(y: 1234567)\n    E.A.peek(a)\n"),
 ];
@@ -831,7 +836,19 @@ fn a_long_runtime_call_stops_at_the_deadline() {
 fn a_long_sort_stops_at_the_deadline() {
     // Sorting four million texts is seconds inside one runtime call.
     let source = "fn build(n: i64) -> [text]:\n    var xs: [text] = []\n    var i = 0\n    while i < n:\n        xs.push(\"k{(i * 7919) % n}\")\n        i = i + 1\n    xs\n\nfn unsorted(n: i64) -> i64:\n    build(n).len()\n\nfn sorted(n: i64) -> i64:\n    build(n).sorted().len()\n";
-    let n = 4_000_000;
+    assert_sort_stops_at_the_deadline(source, 4_000_000);
+}
+
+#[test]
+fn a_long_packed_f64_sort_stops_at_the_deadline() {
+    // Packed [f64] arrays sort on their own branch of rt_array_sort.
+    let source = "fn build(n: i64) -> [f64]:\n    var xs: [f64] = []\n    var i = 0\n    while i < n:\n        xs.push(((i * 7919) % n) * 1.5)\n        i = i + 1\n    xs\n\nfn unsorted(n: i64) -> i64:\n    build(n).len()\n\nfn sorted(n: i64) -> i64:\n    build(n).sorted().len()\n";
+    assert_sort_stops_at_the_deadline(source, 16_000_000);
+}
+
+/// `sorted(n)` in `source` must stop at a deadline set a tenth of the way
+/// into its sort; `unsorted(n)` measures the build alone.
+fn assert_sort_stops_at_the_deadline(source: &str, n: i64) {
     let timed = |name: &str, micros: i64| -> (i64, std::time::Duration) {
         let h = compiled("", source);
         set_budget(h, 200_000_000, micros);

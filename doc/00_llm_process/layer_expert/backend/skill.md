@@ -619,6 +619,20 @@ Added in the third round (re-review FIX-FIRST, 2026-12-02):
   their arguments too. New forges: `heap to scalar`, `enum method read`,
   `enum method write`, `leak and peek`, `heap into a scalar array`,
   `heap cast to scalar`, `method through any`.
+  A method of a type the module does not declare (`impl i64:`,
+  `impl text:`) is refused (`method on i64`, `method on text`). Scalar
+  element containers check only the storing methods (`push`, `insert`,
+  `set`, ...): `[1, 2].join(",")` and a closure result pushed to `[i64]`
+  stay admitted (corpus `cjoin`, `cpush`, `cmap`).
+- **Packed `[f64]` (release/1.0.0) in the sandbox.** New codegen runtime
+  symbols must be added to `LANGUAGE_RUNTIME` in `jit_sandbox_native.rs`
+  (and a float-ABI one to `REVIEWED` in
+  `runtime_functions_linked_without_the_deadline_thunk`), or every module
+  using them fails to compile in the sandbox: the release merge did exactly
+  that to every `[f64]` program. New runtime exit sites must call
+  `sandbox_exit::before_fatal()` (`typed_f64_store_type_trap` did not). The
+  packed-`[f64]` branch of `rt_array_sort` polls while armed
+  (`a_long_packed_f64_sort_stops_at_the_deadline`).
 
 Open, measured on the seed built from this change:
 

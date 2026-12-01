@@ -642,6 +642,9 @@ const INDEXED_METHODS: &[&str] = &[
     "chunks",
     "windows",
 ];
+/// Container methods that store an argument as an element.
+const STORING_METHODS: &[&str] = &["push", "append", "insert", "set", "fill", "prepend", "unshift", "push_front"];
+
 /// Container methods whose arguments are all positions.
 const RANGE_METHODS: &[&str] = &["slice", "swap"];
 
@@ -652,18 +655,25 @@ fn container_call_violation(module: &HirModule, call: &ContainerCall) -> Option<
         Some(HirType::Dict { key, value }) => (vec![*key, *value], call.receiver),
         _ => return None,
     };
-    // Elements of `any` take every value; scalar elements refuse a heap value
-    // (its address would be read as a number).
-    if !elements
-        .iter()
-        .any(|element| matches!(class_of(module, *element), Class::Heap | Class::Scalar))
-    {
+    // Elements of `any` take every value. Scalar elements refuse a heap value
+    // (its address would be read as a number), checked on the methods that
+    // store an argument (`join` takes a text it never stores).
+    let has_heap = elements.iter().any(|element| class_of(module, *element) == Class::Heap);
+    let has_scalar = elements.iter().any(|element| class_of(module, *element) == Class::Scalar);
+    if !has_heap && !(has_scalar && STORING_METHODS.contains(&call.method.as_str())) {
         return None;
     }
     for (index, arg) in call.args.iter().enumerate() {
         let fits = elements
             .iter()
-            .any(|element| may_enter(module, *element, *arg, &ValueShape::Other) && same_class(module, *element, *arg))
+            .any(|element| {
+                may_enter(module, *element, *arg, &ValueShape::Other)
+                    && (same_class(module, *element, *arg)
+                        // An untyped value (a closure result) in a scalar
+                        // slot: the pinned TODO 589 gap, as in `may_enter`.
+                        || (class_of(module, *element) == Class::Scalar
+                            && class_of(module, *arg) == Class::Opaque))
+            })
             || same_shape(module, whole, *arg)
             || call.arg_is_lambda[index];
         let is_position = class_of(module, *arg) == Class::Scalar
@@ -693,6 +703,22 @@ fn same_class(module: &HirModule, a: TypeId, b: TypeId) -> bool {
 pub fn check_sandbox_types(module: &HirModule) -> Vec<String> {
     let walk = walk_module(module);
     let mut violations = Vec::new();
+    // A method of a built-in type (`impl i64:`) is reached through a receiver
+    // whose calls this pass does not resolve, so its arguments go unchecked.
+    // Only methods of the module's own structs and enums are admitted.
+    for function in &module.functions {
+        if let Some((owner, _)) = function.name.rsplit_once('.') {
+            let own = module.types.iter().any(|(_, ty)| {
+                matches!(ty, HirType::Struct { name, .. } | HirType::Enum { name, .. } if name == owner)
+            });
+            if !own {
+                violations.push(format!(
+                    "method '{}' of a type this module does not declare is not allowed in sandboxed source",
+                    function.name
+                ));
+            }
+        }
+    }
     for unsupported in &walk.unsupported {
         violations.push(format!("{unsupported} is not allowed in sandboxed source"));
     }

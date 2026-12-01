@@ -4958,3 +4958,17 @@ mod packed_f64_tests {
         assert_eq!(render(rt_vec_sum(packed(&values))), render(rt_vec_sum(boxed(&values))));
     }
 }
+
+/// A byte-sliced delimiter can be one byte of a UTF-8 character ("é" is
+/// C3 A9); splitting on it slices inside that character, which panicked in
+/// `rt_string_split` and `rt_string_split_limit`. The parts are byte ranges.
+#[test]
+fn split_on_a_byte_inside_a_utf8_character_does_not_panic() {
+    let text = "h\u{e9}llo";
+    let lone = [0xA9u8];
+    let delimiter = super::rt_string_new(lone.as_ptr(), 1);
+    let split = collections::rt_string_split(text_value(text), delimiter);
+    assert_eq!(rt_array_len(split), 2);
+    let limited = collections::rt_string_split_limit(text_value(text), delimiter, 5);
+    assert_eq!(rt_array_len(limited), 2);
+}

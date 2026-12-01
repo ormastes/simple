@@ -176,9 +176,12 @@ static void spl_sandbox_abort(int sig, siginfo_t *info, void *context) {
         previous->sa_handler(sig);
         return;
     }
-    /* abort() restores the default action and raises again. */
+    /* Default action: put it back and raise again (a SIGABRT from kill or
+     * raise, not only from abort(), must still end the process). */
     signal(sig, SIG_DFL);
+    raise(sig);
 }
+
 /* Install the handler once per process. Returns 1 when it is in place. */
 int64_t spl_jit_sandbox_install_fault_guard(void) {
     int expected = 0;

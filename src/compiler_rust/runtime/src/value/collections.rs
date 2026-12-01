@@ -7951,6 +7951,14 @@ pub extern "C" fn rt_array_sort(array: RuntimeValue) -> bool {
             return true;
         }
         if (*arr).is_f64_packed() {
+            if polled {
+                // `total_cmp`, the order `primitive_sort::sort_f64` gives the
+                // boxed mirrors below, with deadline polls.
+                let len = (*arr).len as usize;
+                let doubles = std::slice::from_raw_parts_mut((*arr).data as *mut f64, len);
+                sandbox_polled_sort(doubles, f64::total_cmp);
+                return true;
+            }
             // Order boxed mirrors with the boxed array's own sorter, then store
             // the doubles back: the same order a boxed `[f64]` gets.
             let mut boxed: Vec<RuntimeValue> = (*arr).elements().collect();
