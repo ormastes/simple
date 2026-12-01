@@ -23,6 +23,11 @@ An unpinned request (backend unset or `auto`) now follows
   is not retried in that process.
 - An explicit backend is never changed: `SIMPLE_GUI_BACKEND=<name>`,
   `--backend <name>`, `SIMPLE_2D_BACKEND=<name>`, any named create.
+  `SIMPLE_2D_BACKEND=auto` names no backend and is unpinned like unset.
+- The web resolver trusts Vulkan only after the deep viability probe
+  (`Engine2D.probe_backend_viable`: fill, clipped fill and blit read back from
+  the device), once per process. An engine that merely initialized does not
+  count.
 - The rule applies on hosted Linux, where it was measured. Other platforms
   keep the Engine2D probe order.
 
@@ -159,8 +164,10 @@ The tables above create a Vulkan engine in the 2D section first, so their web
   ties on Vulkan. `ide_vulkan_jit_permille` (472 at 1120x720) is a retained
   engine; `simple ide --gui-frame-once` draws one 960x600 frame, which the
   device start would dominate.
-- `test/03_system/gui/web_showcase_full_gpu_offload_spec.spl` renders 96x72
-  with `auto`, so on Linux its receipts are now `CPU LANE`.
+- `test/03_system/gui/web_showcase_full_gpu_offload_spec.spl` renders 96x72,
+  below the web band. Its evidence examples now pin `vulkan` when Vulkan is
+  viable (13 `GPU-PROVEN` receipts on this host) and one example stays on
+  `auto` and asserts the CPU pick.
 
 ## Specs
 
@@ -170,5 +177,7 @@ The tables above create a Vulkan engine in the 2D section first, so their web
   resolve to software with no auto GPU create attempt and no Vulkan device in
   the process; 1280x720 2D is `vulkan`, `device_readback`, 0 px against
   software (`not exercised` without Vulkan; `SIMPLE_GPU_REQUIRED=1` makes that
-  a failure); a forced Vulkan create fault returns software with the reason
-  and is not retried.
+  a failure); a 1280x720 page with `auto` is `device_readback` and 0 px;
+  `SIMPLE_2D_BACKEND=auto` resolves by the rule; a forced Vulkan create fault
+  returns software with the reason and is not retried, while an explicit
+  `vulkan` request is still honored; the refusal state is reset at the end.

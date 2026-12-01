@@ -189,11 +189,16 @@ Basis: this doc and the 2D size sweep; no code read, nothing re-measured.
    (context creation fails intermittently on the GB10, 3840x2160 is bimodal);
    any GPU lane above 1920x1080 (kept-frame 4K loses two runs of three, no
    steady 4K web run); any GPU lane for GUI (the one measured form ties).
-   Left open: platforms other than hosted Linux keep the old probe order,
-   which still lists `cuda` before `vulkan`, because nothing was measured
-   there; device start costs 300-340 ms once per process, so a
-   process that draws fewer than about 9 2D frames at 1920x1080 (17 at
-   1280x720) is slower than software end to end.
+   Follow-ups, not done:
+   - **One-shot entries should pin `software` at the call site.** Device
+     start costs 300-340 ms once per process, so a process that draws one
+     frame is slower than software end to end (one 1280x720 page: 370-392 ms
+     against 31-33 ms; repaid after about 9 2D frames at 1920x1080, 17 at
+     1280x720). The rule cannot know the frame count; the CLI entries that
+     render once and exit (`web_render_pixel_backend.spl` callers,
+     `simple ide --gui-frame-once` already is software) can.
+   - **Platforms other than hosted Linux keep the old probe order**, which
+     still lists `cuda` before `vulkan`. Nothing was measured there.
 
 **Next now:** fill retained `host_buf` in place, drop the fresh `pixels` + PLACE
 bind in `VulkanBackend.read_pixels_with_source`. Acceptance (red perf spec
