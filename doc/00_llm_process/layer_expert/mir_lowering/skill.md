@@ -1078,6 +1078,9 @@ The fix: `lambda_frames` (whose declared type comes from
 plus `lower_example_return`, which jumps to the block holding
 `rt_bdd_it_end`. The innermost scope wins. A lambda's `defer` is scoped to the lambda
 (depth recorded on entry, run on every lambda exit, stack truncated after), and
-generator/future bodies hide both scope stacks (`lower_outlined_body_expr`). Spec:
+generator/future bodies hide both scope stacks (`lower_outlined_body_expr`).
+Because an example `return` skips forward over spliced `Let`s, `ExitReleaseWalk`
+denies S1 release for `Let`s declared directly in a list holding
+`rt_bdd_it_start_rv` (they leak; releasing them double-freed in a loop). Spec:
 `test/01_unit/compiler/driver/jit_lambda_early_return_spec.spl`. Bug:
 `doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md`.

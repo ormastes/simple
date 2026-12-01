@@ -113,6 +113,26 @@ passes 1 of 3; on the fixed staged seed it passes 3 of 3.
   - The awaited value is a handle-like integer on both the baseline and the
     fix (todo 624).
 
+## Interaction with block-end object release (#13452)
+
+An `it` body is spliced into the enclosing statement list. An example-scoped
+`return` jumps forward to `rt_bdd_it_end`, past `Let`s that the S1 release
+walk (`array_move.rs` `ExitReleaseWalk`) assumes have run. With an `it`
+inside a loop, the loop body's block-end release then freed `b`'s slot, which
+still held the previous iteration's instance, a second time. glibc aborts with
+`free(): double free detected in tcache 2` (exit 134) on the seed built
+without the deny.
+
+`ExitReleaseWalk::list` now denies the `Let`s declared directly in a statement
+list that holds `rt_bdd_it_start_rv`. Those class/array locals are never
+released: they leak, as they did before #13452. `Let`s in nested lists are
+released only at their own list's end or exits, which the jump skips, so at
+worst they leak too.
+
+`SIMPLE_MEM_HARDEN=1` does not reveal the double free: its quarantine refuses
+a second free of a quarantined block without reporting it. The spec therefore
+runs the fixture `it_loop_release.spl` both plain (the proof) and hardened.
+
 ## Still open (tracked)
 
 - todo 620: a `return` at `describe` level on the JIT spec entry.
