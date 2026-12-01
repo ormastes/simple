@@ -1,5 +1,7 @@
 # Manifest loader repeatedly copies struct array fields
 
+- **Status:** OPEN (P2) — fixing
+
 `manifest_load` appended each parsed root, spec entry and source-documentation entry directly through a `TestManifest` array field. The scanner already documents this interpreter value-semantics hazard and uses local accumulators assigned once. The loader now follows that same pattern. Parsing, schema, ordering, duplicate handling, defaults, optional duration fields and complete-root coverage remain unchanged.
 
 This is a narrow warm-loader allocation repair. The frozen f58 campaign started without its eventual index, so this hazard is not established as the cause of that cold campaign's memory growth. A five-minute freshness TTL also means loading an old index does not itself admit a warm discovery run. No timestamp renewal, TTL relaxation or frozen cache mutation is part of this fix.

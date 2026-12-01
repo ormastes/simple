@@ -1,5 +1,7 @@
 # Windows Markdown discovery bypasses configured exclusions
 
+- **Status:** OPEN (P2) — fixing
+
 The real whole-Markdown baseline selected 19,409 files and started executing `doc/01_research/...`, although `config/sdoctest.sdn` already excludes that family. The owner stopped this invalid configured selection and retained its interruption receipt under `build/verify/windows-whole-tests-20261130/markdown-baseline/`. Failures in those excluded research files are not release assertion regressions and were not tagged as development cases.
 
 The canonical `sdoctest.runner` imports `nogc_sync_mut.test_runner.sdoctest.discovery`. That discovery owner used raw `std.io_runtime.dir_walk` paths; Windows supplies backslashes, while the glob entrypoint split path and pattern only on `/`. This also breaks custom basename patterns. The app runner is a canonical facade; its compatibility discovery already uses the canonical directory facade.

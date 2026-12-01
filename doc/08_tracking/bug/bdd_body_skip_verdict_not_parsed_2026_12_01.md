@@ -1,5 +1,7 @@
 # Explicit BDD body skips rejected by the parent result mapper
 
+- **Status:** OPEN (P2) — fixing
+
 The immutable8c campaign child for llvm_env_get_local_owner_native_spec exited0 with four skip-in-body events, an anchored zero-example/zero-failure BDD summary, and a terminal same-file verdict declaring at least4, executed4, skipped4, passed0, failed0, blocked0, dropped0. The parent recorded ERROR/failed1/no parseable summary. The original raw ERROR record is preserved, including in test fixture original-result.sdn; it is not rewritten or promoted to PASS.
 
 ## Cause and narrow repair

@@ -1,5 +1,7 @@
 # FFI audit finding reports call a missing MarkdownBuilder h4 method
 
+- **Status:** OPEN (P2) — fixing
+
 The replaced audit spec now exercises18 real FFI collector/report criteria, rather than18 constant placeholders claiming unrelated security/dependency features. A bounded requirements check found no APP-AUDIT-001 declaration promising those invented checks; this change adds no development tags or new API exports.
 
 ## Actual cause and repair

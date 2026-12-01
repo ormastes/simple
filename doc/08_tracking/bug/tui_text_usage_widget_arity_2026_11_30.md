@@ -1,5 +1,7 @@
 # Text widget Usage uses an obsolete renderer call
 
+- **Status:** OPEN (P3) — fixing
+
 The frozen Windows whole source-doctest campaign reports zero passes and one failure for `src/lib/nogc_sync_mut/tui/widgets/text.spl`: `text_render` expects two arguments, while its Usage passes three.
 
 The actual renderer accepts `(TextWidget, Rect)`. Its existing `make_text_widget(content, style)` factory supplies the widget state. The smallest correction is to construct the widget using the already imported green foreground style and then render it into the existing 40-by-5 area. No renderer signature or implementation change is needed, and the functioning widget API must not be tagged in-development.
