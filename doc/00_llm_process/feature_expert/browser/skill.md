@@ -516,3 +516,13 @@ Spec: `test/01_unit/browser_engine/form_control_chrome159_geometry_spec.spl`
   overflowed sub-expression yields none (index 0), not an abort.
 - Each plan cache is dropped once it holds 4096 plans. Text `.length` / `.len()`
   count bytes, matching byte indexing `s[i]`.
+
+## Simple page scripts (`<script type="text/simple">`) — 2026-12-01
+
+Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its shared-component table before touching script execution in either the JS engine or the Simple page path.
+
+- `SimpleScriptDomVm` is not the Simple language: it splits source text line by line, binds `val x: i64 = 1` to a variable named `x: i64`, and evaluates unknown names to none. It is frozen as a transitional engine; do not extend it.
+- The seed can compile and run Simple source in-process from any library: `rt_jit_create` / `rt_jit_compile_source` / `rt_jit_call_i64`. Measured on seed `f43f68c218e`: fib compiles in 11.7 ms and fib(35) runs in 0.090 s. Text, lists, capturing lambdas, structs, `match`, module-level `var` and `print` work.
+- That JIT is not a sandbox. Page source declaring `extern fn rt_env_get` read the host environment; `use` and undeclared `rt_*` calls fail to compile. There is no step or time budget and calls pass only i64. TODO 581-583, 588 (traps kill the process) and 589 (the JIT entry skips the type checker) are the seed changes that close this; no page path calls the JIT until all five are in the deployed seed.
+- `app.io.jit_sffi.jit_eval` (self-hosted frontend + interpreter) costs 33 s and 1.7 GB to import under the seed and fails on a recursive function. Do not route pages through it.
+- Shared with the JS lane, one of each: the execution budget type in `src/lib/common/`, the DOM/BOM capability module, `pump_script_turn`, the JIT wrapper. JS keeps its own bytecode tier; only the native tier is shared.
