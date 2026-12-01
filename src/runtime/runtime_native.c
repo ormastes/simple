@@ -1642,6 +1642,10 @@ typedef struct RtCoreTransientRawAlloc {
     uintptr_t ptr;
     size_t bytes;
 } RtCoreTransientRawAlloc;
+#define RT_CORE_TRANSIENT_RAW_INITIAL_CAP ((size_t)256)
+/* Keep an empty initial table available for reuse after a high-water scope.
+ * Inline thread storage has the same lifetime as the table counters. */
+static _Thread_local RtCoreTransientRawAlloc rt_core_transient_raw_initial[RT_CORE_TRANSIENT_RAW_INITIAL_CAP];
 static _Thread_local RtCoreTransientRawAlloc* rt_core_transient_raw_allocs = NULL;
 static _Thread_local size_t rt_core_transient_raw_alloc_cap = 0;
 static _Thread_local size_t rt_core_transient_raw_alloc_len = 0;
@@ -2379,7 +2383,7 @@ static int rt_core_transient_raw_insert_raw(uintptr_t ptr, size_t bytes) {
 
 static int rt_core_transient_raw_grow(void) {
     size_t next_cap = rt_core_transient_raw_alloc_cap == 0
-        ? 256
+        ? RT_CORE_TRANSIENT_RAW_INITIAL_CAP
         : rt_core_transient_raw_alloc_cap * 2;
     /* Reclaim retired slots without retaining a larger table for every HIR
      * module. Grow only when live allocations need the additional capacity. */
@@ -2388,8 +2392,9 @@ static int rt_core_transient_raw_grow(void) {
         next_cap = rt_core_transient_raw_alloc_cap;
     }
     if (next_cap > SIZE_MAX / sizeof(RtCoreTransientRawAlloc)) return 0;
-    RtCoreTransientRawAlloc* fresh = (RtCoreTransientRawAlloc*)rt_observed_calloc_v1(
-        next_cap, sizeof(RtCoreTransientRawAlloc));
+    RtCoreTransientRawAlloc* fresh = rt_core_transient_raw_alloc_cap == 0
+        ? rt_core_transient_raw_initial
+        : (RtCoreTransientRawAlloc*)rt_observed_calloc_v1(next_cap, sizeof(RtCoreTransientRawAlloc));
     if (!fresh) return 0;
     RtCoreTransientRawAlloc* old = rt_core_transient_raw_allocs;
     size_t old_cap = rt_core_transient_raw_alloc_cap;
@@ -2403,7 +2408,11 @@ static int rt_core_transient_raw_grow(void) {
             rt_core_transient_raw_insert_raw(old_ptr, old[i].bytes);
         }
     }
-    free(old);
+    if (old == rt_core_transient_raw_initial) {
+        memset(old, 0, sizeof(rt_core_transient_raw_initial));
+    } else {
+        free(old);
+    }
     return 1;
 }
 
@@ -2481,12 +2490,12 @@ static void rt_core_transient_raw_clear(void) {
      * millions of raw blocks) used to make every later scope end pay a full
      * scan plus a memset of that high-water capacity: measured 16,777,216
      * entries (268 MB) per MIR module, ~100 ms of each module's scope end.
-     * Release an oversized table once it is empty; the next scope regrows it
-     * in proportion to its own allocations. */
+     * Release an oversized table once it is empty. Reuse the initial table
+     * so the next scope can start without a metadata allocation. */
     if (rt_core_transient_raw_alloc_cap > RT_CORE_TRANSIENT_RAW_RETAIN_CAP) {
         free(rt_core_transient_raw_allocs);
-        rt_core_transient_raw_allocs = NULL;
-        rt_core_transient_raw_alloc_cap = 0;
+        rt_core_transient_raw_allocs = rt_core_transient_raw_initial;
+        rt_core_transient_raw_alloc_cap = RT_CORE_TRANSIENT_RAW_INITIAL_CAP;
     } else if (rt_core_transient_raw_alloc_cap != 0) {
         memset(rt_core_transient_raw_allocs, 0,
             rt_core_transient_raw_alloc_cap * sizeof(RtCoreTransientRawAlloc));
