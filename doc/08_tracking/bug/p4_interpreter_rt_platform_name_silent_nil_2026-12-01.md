@@ -57,6 +57,24 @@ Option::Some(Result::Ok(Value::String(linux)))`) and green after.
 The other example in that file fails on the seed both before and after. The
 cause is unrelated seed visibility: `_read_no_follow_failure_code` is private.
 
+## Second defect behind it: `text.lower()` unresolved
+
+Re-run on P4 `final5` with release-tip source and the same env (6.41 GB peak, 4:00).
+The run got past `host_path`, then stopped at:
+
+```
+unresolved method call: lower (receiver kind text) at src/lib/nogc_sync_mut/spec.spl:50:15
+```
+
+The interpreter's text-method table (`interpreter_control.spl`) handled only
+`to_lower`/`to_upper`. std calls `.lower()` in 319 files. So even a non-nil
+platform name would have failed in the older `host_path`. The fix adds `lower` and
+`upper` as aliases.
+
+Spec: `native_interpreter_gaps_spec.spl`, "accepts the lower and upper spellings
+that std uses". On the seed it was red before, with the exact P4 message, and green
+after (33/33).
+
 ## Not verified
 
 The binding takes effect only in a P4 rebuilt from a tree that carries it
