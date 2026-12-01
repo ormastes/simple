@@ -69,6 +69,11 @@ typedef struct {
     uint32_t abi_version, struct_size;
     simple_backend_slice_v1 provider_identity, provider_version, build_id, mir_abi_digest;
     uint64_t roles, capabilities;
+    /* targets_wire: concatenated "<decimal length>:<bytes>" entries (length 1..4096,
+     * no separators), e.g. "4:host" or "6:x86_64" "22:x86_64-pc-windows-msvc".
+     * Entries: "*" (any target), "host" (the provider's own host arch), an arch
+     * name, or a full triple. The bare single byte "*" is also accepted (legacy
+     * portable providers). Empty or malformed lists never admit (status 110). */
     simple_backend_slice_v1 targets_wire;
     const simple_backend_vtable_v1 *vtable;
 } simple_backend_descriptor_v1;

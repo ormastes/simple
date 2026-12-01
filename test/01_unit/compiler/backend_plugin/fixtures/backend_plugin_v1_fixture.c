@@ -39,13 +39,16 @@ static const simple_backend_vtable_v1 vt={1,sizeof(vt),open_,compile_,finalize_,
 #ifndef SBP_DESCRIPTOR_DIGEST
 #define SBP_DESCRIPTOR_DIGEST "mir-config-v1"
 #endif
+#ifndef SBP_DESCRIPTOR_TARGETS
+#define SBP_DESCRIPTOR_TARGETS "4:host"
+#endif
 #ifndef SBP_DESCRIPTOR_ROLES
 #define SBP_DESCRIPTOR_ROLES 2
 #endif
 #ifndef SBP_DESCRIPTOR_CAPS
 #define SBP_DESCRIPTOR_CAPS 10
 #endif
-static const uint8_t id[]="fixture",ver[]="1.0.0",build[]="fixture-build",digest[]=SBP_DESCRIPTOR_DIGEST,targets[]="4:host";
+static const uint8_t id[]="fixture",ver[]="1.0.0",build[]="fixture-build",digest[]=SBP_DESCRIPTOR_DIGEST,targets[]=SBP_DESCRIPTOR_TARGETS;
 #ifndef SBP_DESCRIPTOR_ABI
 #define SBP_DESCRIPTOR_ABI 1
 #endif

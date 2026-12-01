@@ -154,12 +154,81 @@ typedef struct {
  * advertise the requested role, a superset of the required capabilities, and
  * the MIR ABI digest the request carries. ABI/size/vtable checks (105) only
  * prove the descriptor is callable, not that it supports this request.
- * Role n is bit (n-1) of descriptor->roles. Target list matching is not done
- * here (targets_wire is a provider-defined list; see the bug doc). */
+ * Role n is bit (n-1) of descriptor->roles. targets_wire (format documented in
+ * simple_backend_plugin_v1.h) must list the request target; a malformed or
+ * empty list never admits. */
+
+/* Lowercased arch component of a target ("x86_64-pc-..." -> "x86_64") with the
+ * aliases backend_target_list_supports_v1 canonicalises; "" when too long. */
+static size_t bridge_target_arch(const uint8_t *s, size_t n, char out[16]) {
+    size_t len = 0;
+    while (len < n && s[len] != '-') ++len;
+    if (len == 0 || len >= 16) return 0;
+    for (size_t i = 0; i < len; ++i)
+        out[i] = (char)((s[i] >= 'A' && s[i] <= 'Z') ? s[i] + 32 : s[i]);
+    out[len] = 0;
+    if (!strcmp(out, "amd64") || !strcmp(out, "x64")) { strcpy(out, "x86_64"); len = 6; }
+    else if (!strcmp(out, "arm64")) { strcpy(out, "aarch64"); len = 7; }
+    return len;
+}
+
+static int bridge_target_equal(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
+    if (an != bn) return 0;
+    for (size_t i = 0; i < an; ++i) {
+        uint8_t x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return 0;
+    }
+    return 1;
+}
+
+static int bridge_targets_admit(simple_backend_slice_v1 wire, simple_backend_slice_v1 target) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const char host_arch[] = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    static const char host_arch[] = "aarch64";
+#else
+    static const char host_arch[] = "";
+#endif
+    if (!wire.data || !wire.size || !target.data || !target.size) return 0;
+    char want[16] = {0};
+    size_t want_n = bridge_target_arch(target.data, (size_t)target.size, want);
+    int is_host = bridge_target_equal(target.data, (size_t)target.size, (const uint8_t *)"host", 4);
+    int matched = 0;
+    if (wire.size == 1 && wire.data[0] == '*') return 1;
+    for (size_t at = 0, n = (size_t)wire.size; at < n;) {
+        size_t len = 0, digits = 0;
+        if (wire.data[at] == '0') return 0;
+        while (at < n && wire.data[at] >= '0' && wire.data[at] <= '9' && digits < 5) {
+            len = len * 10 + (size_t)(wire.data[at++] - '0'); ++digits;
+        }
+        if (!digits || digits > 4 || at >= n || wire.data[at] != ':' || !len || len > 4096) return 0;
+        ++at;
+        if (len > n - at) return 0;
+        const uint8_t *entry = wire.data + at;
+        at += len;
+        if (matched) continue;
+        if (len == 1 && entry[0] == '*') { matched = 1; continue; }
+        if (bridge_target_equal(entry, len, (const uint8_t *)"host", 4)) {
+            matched = is_host || (want_n && !strcmp(want, host_arch));
+        } else if (bridge_target_equal(entry, len, target.data, (size_t)target.size)) {
+            matched = 1;
+        } else if (want_n) {
+            char have[16] = {0};
+            size_t have_n = bridge_target_arch(entry, len, have);
+            /* an entry without '-' is an arch selector for any triple of that arch */
+            matched = !memchr(entry, '-', len) && have_n && !strcmp(have, want);
+        }
+    }
+    return matched;
+}
+
 static int bridge_descriptor_admits(const simple_backend_descriptor_v1 *d,
                                     const simple_backend_request_v1 *r) {
     if (r->role < 1 || r->role > 2 || !(d->roles & (UINT64_C(1) << (r->role - 1)))) return 0;
     if ((d->capabilities & r->required_capabilities) != r->required_capabilities) return 0;
+    if (!bridge_targets_admit(d->targets_wire, r->target)) return 0;
     if (d->mir_abi_digest.size != r->mir_abi_digest.size) return 0;
     if (d->mir_abi_digest.size &&
         (!d->mir_abi_digest.data || !r->mir_abi_digest.data ||
