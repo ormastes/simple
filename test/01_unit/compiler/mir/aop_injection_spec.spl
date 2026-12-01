@@ -368,3 +368,34 @@ describe "MIR advice injection: field-access attribute sites":
         expect(names(refused.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
         expect(off.1.len()).to_equal(0)  # oracle: disabled weaving reports nothing
         expect(names(off.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
+
+describe "MIR advice injection: placement order and attribute-site edge cases":
+    it "orders instruction advice by block and coordinate whatever order the requests arrive in":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave advice listed against source order, within one block and across two blocks")
+        val f = mir_fn("target", 1, [block(9, [nop()], MirTerminator.Abort("failed")),
+            block(4, [nop(), nop()], MirTerminator.Ret(None))], 4)
+        val result = WeavingResult(join_points_woven: 4, advices_inserted: 4, advice_calls: [
+            call(JoinPointKind.FunctionCall, "late_in_entry", AdviceForm.Before, 4, 1),
+            call(JoinPointKind.FunctionCall, "early_in_entry", AdviceForm.Before, 4, 0),
+            call(JoinPointKind.FunctionCall, "in_abort", AdviceForm.Before, 9, 0),
+            call(JoinPointKind.FunctionCall, "in_entry_after", AdviceForm.Before, 4, 0)], diagnostics: [])
+        val woven = apply_weaving_result_checked_v1(f, result).unwrap()
+        # @capture(exec): call order per block
+        step("Observe each advice sits at its own anchor, and same-anchor advice keeps request order")
+        expect(names(woven.blocks[0])).to_equal(["in_abort", "original"])
+        expect(names(woven.blocks[1])).to_equal(["early_in_entry", "in_entry_after", "original", "late_in_entry", "original"])
+
+    it "collects nothing for a function without blocks and leaves a module without sites unchanged":
+        # @req REQ-AOP-MIRINJ-004
+        step("Collect for a read site of a function with no block, then weave a module that has no attribute sites")
+        val empty = mir_fn("run_eval", 1, [], 0)
+        val hot = mir_fn("run_eval", 1, [block(0, [get_field()], MirTerminator.Ret(None))], 0)
+        val no_block = mir_collect_attr_site_calls_v1(empty, "compiler.ast",
+            [site(HirAttrAccessKindV1.Read, "run_eval")], field_rules())
+        val untouched = weave_mir_attr_sites_v1(module_of([hot], []), field_rules())
+        # @capture(exec): collected calls and the untouched module
+        step("Observe no advice is collected, no diagnostic is raised and the function keeps its only instruction")
+        expect(no_block.len()).to_equal(0)  # oracle: there is no instruction to anchor on
+        expect(untouched.1.len()).to_equal(0)  # oracle: nothing to weave, nothing to refuse
+        expect(names(untouched.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
