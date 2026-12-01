@@ -1,9 +1,73 @@
-# Actual parser and HIR owner scenarios. Authored, not executed or admitted as
-# evidence for the full source inventory/provider/object publication route.
+"""
+# Local aspect typed semantic observations
+
+## Purpose and audience
+
+Purpose: document and pin `src/compiler/80.driver/cache/directory_aspect_semantic_v2.spl`
+and its draft producer `directory_aspect_capture_v2.spl`. While the real
+parser and HIR owners are alive, the driver captures a draft of every local
+aspect declaration, then binds each handler to its actual local function to
+record its ABI signature and effects digests. The resulting interface digest
+is what directory caches key on; a whole-object observation binds it to an
+emitted object without changing the interface.
+
+Scope: draft capture and its refusals, semantic capture (draft currency,
+module ownership, supported declaration forms, family ordering, handler
+resolution and ABI), the driver entry point, and the object observation.
+These are actual parser and HIR owner scenarios; they are not evidence for
+the full source inventory, provider or object publication route.
+
+Audience: compiler engineers working on directory TLDR caches and aspect
+weaving, and reviewers checking that a cache key never trusts a guess.
+
+## Assumptions and preconditions
+
+The fixture parses real source at `pkg/aspects.spl`, seals the parser
+inventory, and lowers the same parser module to HIR. Object receipts in this
+spec are structural join fixtures; their hashes are not evidence of emitted
+files.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/cache/directory_aspect_semantic_v2_spec.spl`.
+2. Measure decision/condition coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/dir_tldr_aspect.md
+Plan: doc/03_plan/compiler/cache/generic_aop_macro_semantic_cache_plan_2026-10-24.md
+Architecture: doc/04_architecture/compiler/aspect_dynload/typed_facet_pipeline_2026-08-22.md
+Design: doc/05_design/compiler/cache/aspect_tldr_async_trace.md
+
+## Compatibility and limitations
+
+Unsupported: non-static modes, unknown families, unmeasurable or prohibited
+logical kinds, logical advice without all three obligations, imported or
+ambiguous handlers, handlers with parameters, type parameters or a non-unit
+result. Each is an error, never a silently smaller inventory. Byte and item
+budgets (1 MiB interface, 1024 declarations) are not exercised here.
+
+## Verification guidance and troubleshooting
+
+Every refusal returns a distinct error text; the scenarios assert it. If a
+capture unexpectedly fails, read the error first: `draft-not-current` means
+the epoch or source projection moved, `handler-unresolved` means the handler
+name is not a unique local function. Recovery is a fresh parse in the current
+epoch, never reusing a stale draft.
+
+Requirement ids: REQ-DIR-ASPECT-SEM-001 (draft capture), REQ-DIR-ASPECT-SEM-002
+(semantic capture and refusals), REQ-DIR-ASPECT-SEM-003 (object observation).
+"""
+
+# @manual_section: local aspect typed semantic observations
+
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
 use compiler.core.parser.{parser_initialization_generation_v1}
+use compiler.frontend.parser_types.{ParserModule}
 use compiler.frontend.aspect_registry.{aspect_registry_seal_parser_inventory_v2}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
@@ -12,33 +76,59 @@ use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOw
 use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_trait_root_v2, module_surface_extension_root_v2}
 use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
 use compiler.common.cache_contract.directory_category_projection_v2.{DirectoryCategoryProjectionV2}
-use compiler.common.cache_contract.directory_aspect_draft_v2.{DirectoryAspectDraftV2}
+use compiler.common.cache_contract.directory_aspect_draft_v2.{DirectoryAspectDraftV2, DirectoryAspectDeclarationV2}
 use compiler.driver.cache.directory_aspect_capture_v2.{directory_aspect_capture_v2}
-use compiler.driver.cache.directory_aspect_semantic_v2.{directory_aspect_semantic_capture_v2, directory_aspect_object_observe_v2}
+use compiler.driver.cache.directory_aspect_semantic_v2.{directory_aspect_semantic_capture_v2,
+    directory_aspect_object_observe_v2, driver_directory_aspect_semantic_v2}
 use compiler.common.cache_contract.directory_aspect_projection_v2.{DirectoryAspectSemanticV2}
 use compiler.common.cache_contract.mir_initializer_plan_v1.{MirInitializerObjectReceiptV1, MirInitializerBodyReceiptV1, MirInitializerPlanV1}
+use compiler.common.driver_core_types.{CompileOptions}
+use compiler.driver.driver_types.{CompileContext}
 
-fn aspect_semantic_fixture(source: text) -> (DirectoryAspectDraftV2, HirModule):
-    val before = parser_initialization_generation_v1()
-    val parsed = parse_and_build_module_checked_reference_v1(source, "pkg/aspects.spl").unwrap()
-    val after = parser_initialization_generation_v1()
-    expect(aspect_registry_seal_parser_inventory_v2("pkg/aspects.spl", true)).to_equal(true)
-    val category = DirectoryCategoryProjectionV2(canonical_path: "pkg/aspects.spl",
-        source_identity: "pkg/aspects.spl", source_digest: sha256_text(source),
+val PATH = "pkg/aspects.spl"
+
+fn category_of(source: text, parsed: ParserModule) -> DirectoryCategoryProjectionV2:
+    DirectoryCategoryProjectionV2(canonical_path: PATH,
+        source_identity: PATH, source_digest: sha256_text(source),
         target_triple: "aarch64-unknown-linux-gnu", preprocessed_digest: sha256_text(source),
         cfg_decision_digest: sha256_text("fixture-without-cfg"),
         environment_policy_digest: sha256_text("fixture-policy"),
         trait_root: module_surface_trait_root_v2(parsed.traits),
         extension_root: module_surface_extension_root_v2(parsed.impls, parsed.extend_enums))
+
+fn aspect_semantic_fixture(source: text) -> (DirectoryAspectDraftV2, HirModule):
+    val before = parser_initialization_generation_v1()
+    val parsed = parse_and_build_module_checked_reference_v1(source, PATH).unwrap()
+    val after = parser_initialization_generation_v1()
+    expect(aspect_registry_seal_parser_inventory_v2(PATH, true)).to_equal(true)
     val epoch = DirectorySourceEpochV2(driver_identity: 1, generation: 1)
     val draft = directory_aspect_capture_v2(ModuleSurfaceParserOwner.new(parsed),
-        "pkg/aspects.spl", category, epoch, before, after).unwrap()
-    var lowering = HirLowering.with_filename("pkg/aspects.spl")
+        PATH, category_of(source, parsed), epoch, before, after).unwrap()
+    var lowering = HirLowering.with_filename(PATH)
     val module = lowering.lower_parser_module_unstub(parsed, false)
-    expect(lowering.lowering_error_count()).to_equal(0)
+    expect(lowering.lowering_error_count()).to_equal(0)  # oracle: the fixture source lowers cleanly
     (draft, module)
 
 val ASPECT_SEMANTIC_SOURCE = "@advice(forward, submit)\n@readonly\n@noalloc\n@bounded_time\nfn observe():\n    return\n"
+
+fn capture(draft: DirectoryAspectDraftV2, module: HirModule) -> Result<DirectoryAspectSemanticV2, text>:
+    directory_aspect_semantic_capture_v2(draft, draft.source, draft.epoch, module, PATH)
+
+fn with_rows(draft: DirectoryAspectDraftV2, rows: [DirectoryAspectDeclarationV2]) -> DirectoryAspectDraftV2:
+    var out = draft
+    out.declarations = rows
+    out
+
+fn row_like(base: DirectoryAspectDeclarationV2, family: text, index: i64, handler: text, form: text,
+        selector: text, mode: text, obligations: bool) -> DirectoryAspectDeclarationV2:
+    DirectoryAspectDeclarationV2(family: family, family_inventory_index: index, handler: handler, form: form,
+        selector: selector, mode: mode, priority: base.priority, readonly: obligations, noalloc: obligations,
+        bounded_time: obligations)
+
+fn capture_error(draft: DirectoryAspectDraftV2, module: HirModule, rows: [DirectoryAspectDeclarationV2]) -> text:
+    val r = capture(with_rows(draft, rows), module)
+    if r.is_ok(): return "ok"
+    r.unwrap_err()
 
 # Structural join fixture only; its hashes are not evidence of emitted files.
 fn aspect_object_fixture(value: DirectoryAspectSemanticV2) -> MirInitializerObjectReceiptV1:
@@ -51,38 +141,138 @@ fn aspect_object_fixture(value: DirectoryAspectSemanticV2) -> MirInitializerObje
             plan: MirInitializerPlanV1(module_identity: value.module_identity, bootstrap_module_index: 0,
                 ordered_steps: [], emitted_init_symbol: ""), initializer_body_digest: "", wrapper_body_digest: ""))
 
-describe "local aspect typed semantic observations":
+describe "local aspect semantics: draft capture":
+    it "refuses a draft from an invalid epoch, an empty parser path, or no fresh parser run":
+        # @req REQ-DIR-ASPECT-SEM-001
+        step("Parse the fixture, then capture drafts with each precondition broken")
+        val before = parser_initialization_generation_v1()
+        val parsed = parse_and_build_module_checked_reference_v1(ASPECT_SEMANTIC_SOURCE, PATH).unwrap()
+        val after = parser_initialization_generation_v1()
+        val category = category_of(ASPECT_SEMANTIC_SOURCE, parsed)
+        val good = DirectorySourceEpochV2(driver_identity: 1, generation: 1)
+        val owner = ModuleSurfaceParserOwner.new(parsed)
+        val bad_epoch = directory_aspect_capture_v2(owner, PATH, category, DirectorySourceEpochV2(driver_identity: 0, generation: 1), before, after)
+        val no_path = directory_aspect_capture_v2(owner, "", category, good, before, after)
+        val negative = directory_aspect_capture_v2(owner, PATH, category, good, -1, after)
+        val no_run = directory_aspect_capture_v2(owner, PATH, category, good, after, after)
+        val fine = directory_aspect_capture_v2(owner, PATH, category, good, before, after)
+        # @capture(exec): draft presence per precondition
+        step("Observe every broken precondition yields no draft and the intact one yields a draft")
+        expect(bad_epoch.is_none()).to_equal(true)
+        expect(no_path.is_none()).to_equal(true)
+        expect(negative.is_none()).to_equal(true)
+        expect(no_run.is_none()).to_equal(true)
+        expect(fine.is_some()).to_equal(true)
+
+describe "local aspect semantics: semantic capture":
     it "captures the actual local handler ABI and effects":
+        # @req REQ-DIR-ASPECT-SEM-002
+        step("Capture the semantic observation of one forward advice")
         val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
-        val result = directory_aspect_semantic_capture_v2(pair.0, pair.0.source,
-            pair.0.epoch, pair.1, "pkg/aspects.spl").unwrap()
-        expect(result.handlers.len()).to_equal(1)
+        val result = capture(pair.0, pair.1).unwrap()
+        # @capture(exec): handlers and digest widths
+        step("Observe one handler named observe with sha256 signature, effects and interface digests")
+        expect(result.handlers.len()).to_equal(1)  # oracle: one @advice declaration
         expect(result.handlers[0].declaration.handler).to_equal("observe")
-        expect(result.handlers[0].signature_digest.byte_len()).to_equal(64)
-        expect(result.handlers[0].effects_digest.byte_len()).to_equal(64)
-        expect(result.interface_digest.byte_len()).to_equal(64)
+        expect(result.handlers[0].signature_digest.byte_len()).to_equal(64)  # oracle: sha256 hex width
+        expect(result.handlers[0].effects_digest.byte_len()).to_equal(64)  # oracle: sha256 hex width
+        expect(result.interface_digest.byte_len()).to_equal(64)  # oracle: sha256 hex width
 
     it "distinguishes a complete empty inventory from an incomplete draft":
+        # @req REQ-DIR-ASPECT-SEM-002
+        step("Capture a module with no advice, then the same draft marked incomplete")
         val pair = aspect_semantic_fixture("fn ordinary() -> i64:\n    7\n")
-        val result = directory_aspect_semantic_capture_v2(pair.0, pair.0.source,
-            pair.0.epoch, pair.1, "pkg/aspects.spl").unwrap()
-        expect(result.handlers.len()).to_equal(0)
+        val result = capture(pair.0, pair.1).unwrap()
         var incomplete = pair.0
         incomplete.inventory_complete = false
-        expect(directory_aspect_semantic_capture_v2(incomplete, pair.0.source,
-            pair.0.epoch, pair.1, "pkg/aspects.spl").is_err()).to_equal(true)
+        # @capture(exec): handler count and refusal
+        step("Observe a known-empty result and a refusal for the incomplete draft")
+        expect(result.handlers.len()).to_equal(0)  # oracle: no advice declared
+        expect(capture(incomplete, pair.1).is_err()).to_equal(true)
 
     it "refuses a stale source epoch or source projection":
+        # @req REQ-DIR-ASPECT-SEM-002
+        step("Capture with a later epoch and with a changed preprocessed digest")
         val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
         val stale = DirectorySourceEpochV2(driver_identity: 1, generation: 2)
-        expect(directory_aspect_semantic_capture_v2(pair.0, pair.0.source,
-            stale, pair.1, "pkg/aspects.spl").is_err()).to_equal(true)
         var changed = pair.0.source
         changed.preprocessed_digest = sha256_text("different parser input")
-        expect(directory_aspect_semantic_capture_v2(pair.0, changed,
-            pair.0.epoch, pair.1, "pkg/aspects.spl").is_err()).to_equal(true)
+        # @capture(exec): refusals
+        step("Observe both are refused")
+        expect(directory_aspect_semantic_capture_v2(pair.0, pair.0.source, stale, pair.1, PATH).is_err()).to_equal(true)
+        expect(directory_aspect_semantic_capture_v2(pair.0, changed, pair.0.epoch, pair.1, PATH).is_err()).to_equal(true)
+
+    it "refuses a module that is not the owner of the source path":
+        # @req REQ-DIR-ASPECT-SEM-002
+        step("Capture with an empty source path and with another file's path")
+        val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
+        val empty = directory_aspect_semantic_capture_v2(pair.0, pair.0.source, pair.0.epoch, pair.1, "")
+        val other = directory_aspect_semantic_capture_v2(pair.0, pair.0.source, pair.0.epoch, pair.1, "pkg/other.spl")
+        # @capture(exec): refusal texts
+        step("Observe both are refused as an owner mismatch")
+        expect(empty.unwrap_err()).to_equal("directory-aspect-module-owner-mismatch")
+        expect(other.unwrap_err()).to_equal("directory-aspect-module-owner-mismatch")
+
+    it "refuses every declaration form it cannot weave":
+        # @req REQ-DIR-ASPECT-SEM-002
+        val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
+        val b = pair.0.declarations[0]
+        step("Replace the declaration with one broken in each supported-form condition")
+        val broken = [
+            row_like(b, "logical", 0, "", "forward", "submit", "static", true),
+            row_like(b, "logical", 0, "observe", "forward", "", "static", true),
+            row_like(b, "logical", 0, "observe", "forward", "submit", "dynamic", true),
+            row_like(b, "physical", 0, "observe", "forward", "submit", "static", true),
+            row_like(b, "logical", 0, "observe", "no_such_kind", "submit", "static", true),
+            row_like(b, "logical", 0, "observe", "scene_commit", "submit", "static", true),
+            row_like(b, "logical", 0, "observe", "forward", "submit", "static", false),
+            row_like(b, "mir", 0, "observe", "sideways", "submit", "static", false)]
+        var errors: [text] = []
+        for row in broken:
+            errors.push(capture_error(pair.0, pair.1, [row]))
+        # @capture(exec): refusal per broken declaration
+        step("Observe each is refused as an unavailable form")
+        for e in errors:
+            expect(e).to_equal("directory-aspect-form-unavailable")
+        expect(errors.len()).to_equal(8)  # oracle: one refusal per broken declaration
+
+    it "accepts a MIR advice row and reuses one handler's digests across rows":
+        # @req REQ-DIR-ASPECT-SEM-002
+        val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
+        val b = pair.0.declarations[0]
+        step("Capture a MIR before-advice and a logical row that share the observe handler")
+        val rows = [row_like(b, "mir", 0, "observe", "before", "submit", "static", false), b]
+        val result = capture(with_rows(pair.0, rows), pair.1).unwrap()
+        # @capture(exec): handlers and digests
+        step("Observe two handlers with the same signature digest")
+        expect(result.handlers.len()).to_equal(2)  # oracle: one per declaration row
+        expect(result.handlers[0].signature_digest).to_equal(result.handlers[1].signature_digest)
+
+    it "refuses out-of-order family indexes and unresolved handlers":
+        # @req REQ-DIR-ASPECT-SEM-002
+        val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
+        val b = pair.0.declarations[0]
+        step("Capture a row with family index 3 and a row naming a missing handler")
+        val order = capture_error(pair.0, pair.1, [row_like(b, "logical", 3, "observe", "forward", "submit", "static", true)])
+        val missing = capture_error(pair.0, pair.1, [row_like(b, "logical", 0, "nowhere", "forward", "submit", "static", true)])
+        # @capture(exec): refusal texts
+        step("Observe the distinct refusals")
+        expect(order).to_equal("directory-aspect-family-order-invalid")
+        expect(missing).to_equal("directory-aspect-handler-unresolved")
+
+    it "refuses a handler whose ABI is not a unit function without parameters":
+        # @req REQ-DIR-ASPECT-SEM-002
+        step("Capture advice whose handler takes a parameter, and advice whose handler returns i64")
+        val with_param = aspect_semantic_fixture("@advice(forward, submit)\n@readonly\n@noalloc\n@bounded_time\nfn observe(n: i64):\n    return\n")
+        val with_result = aspect_semantic_fixture("@advice(forward, submit)\n@readonly\n@noalloc\n@bounded_time\nfn observe() -> i64:\n    7\n")
+        # @capture(exec): refusal texts
+        step("Observe the ABI and the result refusals")
+        expect(capture(with_param.0, with_param.1).unwrap_err()).to_equal("directory-aspect-handler-owner-or-abi-unavailable")
+        expect(capture(with_result.0, with_result.1).unwrap_err()).to_equal("directory-aspect-handler-result-unavailable")
 
     it "refuses an imported handler even with an identical short name":
+        # @req REQ-DIR-ASPECT-SEM-002
+        step("Rewrite the observe symbol's defining module to another file and capture")
         val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
         var module = pair.1
         for function in module.functions.values():
@@ -90,26 +280,93 @@ describe "local aspect typed semantic observations":
                 var symbol = module.symbols.symbols[function.symbol.id]
                 symbol.defining_module = Some("other/module.spl")
                 module.symbols.symbols[function.symbol.id] = symbol
-        expect(directory_aspect_semantic_capture_v2(pair.0, pair.0.source,
-            pair.0.epoch, module, "pkg/aspects.spl").is_err()).to_equal(true)
+        # @capture(exec): refusal
+        step("Observe the imported handler is refused")
+        expect(capture(pair.0, module).is_err()).to_equal(true)
 
-    it "binds the whole object observation without changing the interface":
+    it "captures through the driver entry point only for a clean, current lowering":
+        # @req REQ-DIR-ASPECT-SEM-002
+        step("Register the draft and projection in a compile context, then call the driver entry point")
         val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
-        val semantic = directory_aspect_semantic_capture_v2(pair.0, pair.0.source,
-            pair.0.epoch, pair.1, "pkg/aspects.spl").unwrap()
+        var ctx = CompileContext.create(CompileOptions.default())
+        val empty = driver_directory_aspect_semantic_v2(ctx, pair.1, PATH, ASPECT_SEMANTIC_SOURCE, 0)
+        ctx.directory_source_epoch_v2 = Some(pair.0.epoch)
+        ctx.directory_aspect_drafts_v2[PATH] = pair.0
+        ctx.directory_category_projections_v2[PATH] = pair.0.source
+        val ok = driver_directory_aspect_semantic_v2(ctx, pair.1, PATH, ASPECT_SEMANTIC_SOURCE, 0)
+        val errors = driver_directory_aspect_semantic_v2(ctx, pair.1, PATH, ASPECT_SEMANTIC_SOURCE, 1)
+        val edited = driver_directory_aspect_semantic_v2(ctx, pair.1, PATH, ASPECT_SEMANTIC_SOURCE + "\n", 0)
+        ctx.directory_source_epoch_v2 = Some(DirectorySourceEpochV2(driver_identity: 1, generation: 2))
+        val stale = driver_directory_aspect_semantic_v2(ctx, pair.1, PATH, ASPECT_SEMANTIC_SOURCE, 0)
+        # @capture(exec): observation presence per context state
+        step("Observe only the registered, error-free, unedited, current lowering yields an observation")
+        expect(empty.is_none()).to_equal(true)
+        expect(ok.is_some()).to_equal(true)
+        expect(errors.is_none()).to_equal(true)
+        expect(edited.is_none()).to_equal(true)
+        expect(stale.is_none()).to_equal(true)
+
+describe "local aspect semantics: object observation":
+    it "binds the whole object observation without changing the interface":
+        # @req REQ-DIR-ASPECT-SEM-003
+        step("Observe one object, then the same object with a different object digest")
+        val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
+        val semantic = capture(pair.0, pair.1).unwrap()
         var object = aspect_object_fixture(semantic)
         val before = directory_aspect_object_observe_v2(semantic, object, pair.0.epoch).unwrap()
         object.object_digest = sha256_text("changed-whole-object")
         val after = directory_aspect_object_observe_v2(semantic, object, pair.0.epoch).unwrap()
+        # @capture(exec): interface and implementation digests
+        step("Observe the interface digest is stable and the implementation digest changes")
         expect(before.semantic.interface_digest).to_equal(after.semantic.interface_digest)
         expect(before.implementation_digest == after.implementation_digest).to_equal(false)
 
-    it "rejects object metadata from another source or generation":
+    it "rejects object metadata from another source, generation, or with a malformed receipt":
+        # @req REQ-DIR-ASPECT-SEM-003
         val pair = aspect_semantic_fixture(ASPECT_SEMANTIC_SOURCE)
-        val semantic = directory_aspect_semantic_capture_v2(pair.0, pair.0.source,
-            pair.0.epoch, pair.1, "pkg/aspects.spl").unwrap()
-        var object = aspect_object_fixture(semantic)
+        val semantic = capture(pair.0, pair.1).unwrap()
+        val good = aspect_object_fixture(semantic)
+        step("Observe the receipt with a later epoch and with each identity field broken")
         val stale = DirectorySourceEpochV2(driver_identity: 1, generation: 2)
-        expect(directory_aspect_object_observe_v2(semantic, object, stale)).to_be_nil()
-        object.source_digest = sha256_text("other-source")
-        expect(directory_aspect_object_observe_v2(semantic, object, pair.0.epoch)).to_be_nil()
+        var variants: [MirInitializerObjectReceiptV1] = []
+        var o = good
+        o.source_digest = sha256_text("other-source")
+        variants.push(o)
+        o = good
+        o.module_identity = "other_module"
+        variants.push(o)
+        o = good
+        o.source_path = "pkg/other.spl"
+        variants.push(o)
+        o = good
+        o.target_triple = "x86_64-unknown-linux-gnu"
+        variants.push(o)
+        o = good
+        o.environment_policy_digest = sha256_text("other-policy")
+        variants.push(o)
+        o = good
+        o.object_size = 0
+        variants.push(o)
+        o = good
+        o.object_digest = "not-a-digest"
+        variants.push(o)
+        o = good
+        o.capsule_identity_digest = "not-a-digest"
+        variants.push(o)
+        o = good
+        o.executing_image_digest = "not-a-digest"
+        variants.push(o)
+        o = good
+        var other_category = good.category
+        other_category.cfg_decision_digest = sha256_text("other-cfg")
+        o.category = other_category
+        variants.push(o)
+        var accepted = 0
+        for v in variants:
+            if directory_aspect_object_observe_v2(semantic, v, pair.0.epoch).is_some():
+                accepted = accepted + 1
+        # @capture(exec): observation presence per broken receipt
+        step("Observe the stale epoch and every broken receipt are rejected")
+        expect(directory_aspect_object_observe_v2(semantic, good, stale).is_none()).to_equal(true)
+        expect(variants.len()).to_equal(10)  # oracle: one variant per identity field
+        expect(accepted).to_equal(0)  # oracle: every variant breaks one bound field
