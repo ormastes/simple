@@ -40,7 +40,7 @@ static const simple_backend_vtable_v1 vt={1,sizeof(vt),open_,compile_,finalize_,
 #define SBP_DESCRIPTOR_DIGEST "mir-config-v1"
 #endif
 #ifndef SBP_DESCRIPTOR_TARGETS
-#define SBP_DESCRIPTOR_TARGETS "4:host"
+#define SBP_DESCRIPTOR_TARGETS "22:x86_64-pc-windows-msvc" /* = request target; host-independent */
 #endif
 #ifndef SBP_DESCRIPTOR_ROLES
 #define SBP_DESCRIPTOR_ROLES 2
