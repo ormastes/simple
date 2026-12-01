@@ -1,0 +1,81 @@
+# RSS growth of class temporaries lent to a borrowing method through named
+# arguments out of declared order (500,000 calls each). `pure`: nothing to
+# keep in source order, the call is unchanged. `impure`: both constructor
+# literals bind their impure FIELDS and stay direct arguments, so the todo 611
+# release still frees them. `factory`: the overtaken fresh-factory result is
+# bound to a LetIn temporary, which no release proof admits, so it leaks
+# (documented in
+# doc/08_tracking/bug/jit_named_method_args_bound_by_position_2026-12-02.md).
+use std.io_runtime.{file_read}
+
+class Gen:
+    n: i64
+
+    me next() -> i64:
+        self.n = self.n + 1
+        self.n
+
+class Pt:
+    x: i64
+    y: i64
+
+class W:
+    k: i64
+
+    fn plus(a: Pt, b: Pt) -> i64:
+        a.x + a.y + b.x + b.y
+
+fn rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+            if kb > 0:
+                return kb
+    -1
+
+fn run_pure(w: W, q: Pt, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    while i < n:
+        acc = acc + w.plus(b: Pt(x: 3, y: 4), a: q)
+        i = i + 1
+    acc
+
+fn run_impure(w: W, q: Pt, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    var g = Gen(n: 0)
+    while i < n:
+        acc = acc + w.plus(b: Pt(x: g.next(), y: 4), a: Pt(x: g.next(), y: 2))
+        i = i + 1
+    acc
+
+fn mk(x: i64) -> Pt:
+    Pt(x: x, y: 1)
+
+fn run_factory(w: W, n: i64) -> i64:
+    var acc = 0
+    var i = 0
+    var g = Gen(n: 0)
+    while i < n:
+        acc = acc + w.plus(b: mk(g.next()), a: mk(g.next()))
+        i = i + 1
+    acc
+
+fn main():
+    val w = W(k: 0)
+    val q = Pt(x: 1, y: 2)
+    var acc = run_pure(w, q, 1000) + run_impure(w, q, 1000) + run_factory(w, 1000)
+    val b0 = rss_kb()
+    acc = acc + run_pure(w, q, 500000)
+    val b1 = rss_kb()
+    acc = acc + run_impure(w, q, 500000)
+    val b2 = rss_kb()
+    acc = acc + run_factory(w, 500000)
+    val b3 = rss_kb()
+    print "acc {acc}"
+    print "rss_pure_kb {b1 - b0}"
+    print "rss_impure_kb {b2 - b1}"
+    print "rss_factory_kb {b3 - b2}"
+
+main()

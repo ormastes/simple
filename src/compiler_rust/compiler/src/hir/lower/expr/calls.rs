@@ -806,9 +806,11 @@ impl Lowerer {
         // more than once or beyond its arity") and demoted the whole module
         // (seed_jit_hir_positional_after_named_arg_2026-11-04,
         // jit_named_method_args_bound_by_position_2026-12-02).
-        let mut slots: Vec<Option<HirExpr>> = (0..names.len()).map(|_| None).collect();
-        let mut positional: Vec<HirExpr> = Vec::new();
-        for (arg, hir) in args.iter().zip(args_hir) {
+        // Each slot keeps the SOURCE index of the argument that fills it.
+        let mut slots: Vec<Option<(usize, HirExpr)>> = (0..names.len()).map(|_| None).collect();
+        let mut positional: Vec<(usize, HirExpr)> = Vec::new();
+        for (src, (arg, hir)) in args.iter().zip(args_hir).enumerate() {
+            let hir = (src, hir);
             let Some(n) = arg.name.as_deref() else {
                 positional.push(hir);
                 continue;
@@ -842,9 +844,11 @@ impl Lowerer {
             next_positional += 1;
         }
         let mut out = Vec::with_capacity(slots.len());
+        let mut sources: Vec<Option<usize>> = Vec::with_capacity(slots.len());
         for (index, slot) in slots.into_iter().enumerate() {
+            sources.push(slot.as_ref().map(|(src, _)| *src));
             match slot {
-                Some(hir) => out.push(hir),
+                Some((_, hir)) => out.push(hir),
                 None => match defaults.get(index).and_then(|d| d.as_ref()) {
                     Some(expr) if self.is_fillable_default(callee, expr) => {
                         out.push(self.lower_default_expr_in_callee_scope(callee, expr, ctx)?)
@@ -865,7 +869,150 @@ impl Lowerer {
                 },
             }
         }
-        Ok(out)
+        Ok(self.keep_source_evaluation_order(out, &sources, ctx))
+    }
+
+    /// The slot-ordered arguments of `bind_named_call_args` are EVALUATED in
+    /// slot order, but the interpreter evaluates them in SOURCE order before
+    /// binding by name (`w.m(b: next(), a: next())` is a=2, b=1). Where the
+    /// two orders could observe each other, bind the source-earlier
+    /// arguments to `LetIn` temporaries in source order first.
+    ///
+    /// Each argument is inert (literal, immutable local: nothing can change
+    /// it), pure (also a `var` local, global, field chain or literal
+    /// constructor of pure parts: reads, no effect) or impure. Two arguments
+    /// whose order flips conflict unless one is inert or both are pure.
+    /// With no conflict the call is returned unchanged (the common case, so
+    /// codegen is identical). Otherwise every non-inert argument up to the
+    /// last overtaken one is bound, in source order; the rest stay inline in
+    /// their slots, after the bound ones, already in source order.
+    ///
+    /// The bindings wrap slot 0, the first argument the call evaluates, so
+    /// they still run after the receiver of a method call. A constructor
+    /// literal (`Pt(x: next())`) binds its fields, not itself, so it stays
+    /// the direct argument the unbound-temporary release frees (todo 611).
+    /// Any other bound class value (an overtaken fresh-factory call) is a
+    /// `LetIn` local, which no object release proof admits: it leaks, it is
+    /// never freed twice
+    /// (jit_named_method_args_bound_by_position_2026-12-02).
+    fn keep_source_evaluation_order(
+        &self,
+        mut out: Vec<HirExpr>,
+        sources: &[Option<usize>],
+        ctx: &mut FunctionContext,
+    ) -> Vec<HirExpr> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Effect {
+            Inert,
+            Pure,
+            Impure,
+        }
+        fn effect(e: &HirExpr, ctx: &FunctionContext) -> Effect {
+            match &e.kind {
+                HirExprKind::Integer(_)
+                | HirExprKind::Float(_)
+                | HirExprKind::String(_)
+                | HirExprKind::Bool(_)
+                | HirExprKind::Nil => Effect::Inert,
+                HirExprKind::Local(i) => match ctx.locals.get(*i) {
+                    Some(l) if !l.is_mutable() => Effect::Inert,
+                    _ => Effect::Pure,
+                },
+                // A closure value is built, never run, here.
+                HirExprKind::Global(_) | HirExprKind::Lambda { .. } => Effect::Pure,
+                HirExprKind::FieldAccess { receiver, .. } => match effect(receiver, ctx) {
+                    Effect::Impure => Effect::Impure,
+                    _ => Effect::Pure,
+                },
+                HirExprKind::StructInit { fields, .. } => {
+                    if fields.iter().all(|f| effect(f, ctx) != Effect::Impure) {
+                        Effect::Pure
+                    } else {
+                        Effect::Impure
+                    }
+                }
+                _ => Effect::Impure,
+            }
+        }
+        // (source index, slot) of every explicit argument.
+        let placed: Vec<(usize, usize)> =
+            sources.iter().enumerate().filter_map(|(slot, src)| src.map(|s| (s, slot))).collect();
+        let effects: Vec<Effect> = out.iter().map(|e| effect(e, ctx)).collect();
+        let conflict = |a: usize, b: usize| {
+            let (ea, eb) = (effects[a], effects[b]);
+            ea != Effect::Inert && eb != Effect::Inert && !(ea == Effect::Pure && eb == Effect::Pure)
+        };
+        // Highest source index overtaken by a conflicting later argument.
+        let mut last_overtaken: Option<usize> = None;
+        for &(si, slot_i) in &placed {
+            for &(sj, slot_j) in &placed {
+                if si < sj && slot_i > slot_j && conflict(slot_i, slot_j) {
+                    last_overtaken = Some(last_overtaken.map_or(si, |m: usize| m.max(si)));
+                }
+            }
+        }
+        let Some(last) = last_overtaken else {
+            return out;
+        };
+        let mut hoist: Vec<(usize, usize)> = placed
+            .into_iter()
+            .filter(|&(src, slot)| src <= last && effects[slot] != Effect::Inert)
+            .collect();
+        hoist.sort();
+        // Bind `e` (a constructor literal: its non-inert fields, so the
+        // literal itself stays a direct argument the todo 611 release
+        // still frees) and return what takes its place.
+        fn bind(e: HirExpr, ctx: &mut FunctionContext, bindings: &mut Vec<(usize, HirExpr)>) -> HirExpr {
+            if effect(&e, ctx) == Effect::Inert {
+                return e;
+            }
+            if let HirExprKind::StructInit { ty, fields } = e.kind {
+                let fields = fields.into_iter().map(|f| bind(f, ctx, bindings)).collect();
+                return HirExpr { kind: HirExprKind::StructInit { ty, fields }, ty: e.ty };
+            }
+            let ty = e.ty;
+            let local_idx = ctx.add_local(
+                format!("$named_arg_{}", ctx.locals.len()),
+                ty,
+                simple_parser::ast::Mutability::Immutable,
+            );
+            bindings.push((local_idx, e));
+            HirExpr { kind: HirExprKind::Local(local_idx), ty }
+        }
+        // Run the bindings before everything else `e` evaluates: inside
+        // the first field of a constructor literal (fields are evaluated
+        // before the allocation, which stays the literal's last
+        // instruction), else around `e`.
+        fn wrap_first(e: HirExpr, bindings: Vec<(usize, HirExpr)>) -> HirExpr {
+            match e.kind {
+                HirExprKind::StructInit { ty, mut fields } if !fields.is_empty() => {
+                    let head = fields.remove(0);
+                    fields.insert(0, wrap_first(head, bindings));
+                    HirExpr { kind: HirExprKind::StructInit { ty, fields }, ty: e.ty }
+                }
+                kind => {
+                    let ty = e.ty;
+                    bindings.into_iter().rev().fold(HirExpr { kind, ty }, |body, (local_idx, value)| HirExpr {
+                        kind: HirExprKind::LetIn {
+                            local_idx,
+                            value: Box::new(value),
+                            body: Box::new(body),
+                        },
+                        ty,
+                    })
+                }
+            }
+        }
+        let mut bindings: Vec<(usize, HirExpr)> = Vec::with_capacity(hoist.len());
+        for (_, slot) in hoist {
+            let arg = std::mem::replace(&mut out[slot], HirExpr { kind: HirExprKind::Nil, ty: TypeId::NIL });
+            out[slot] = bind(arg, ctx, &mut bindings);
+        }
+        if !bindings.is_empty() {
+            let first = std::mem::replace(&mut out[0], HirExpr { kind: HirExprKind::Nil, ty: TypeId::NIL });
+            out[0] = wrap_first(first, bindings);
+        }
+        out
     }
 
     /// Append the callee's default for every omitted trailing positional

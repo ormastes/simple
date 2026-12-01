@@ -1,0 +1,90 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/jit_named_method_args_bound_by_position_2026-12-02.md
+#
+# Named arguments are EVALUATED in source order and then BOUND by name, as the
+# interpreter does. The seed JIT re-ordered the argument expressions into the
+# declared slot order and so evaluated them in that order: with a counting
+# `g.next()`, `pair(b: g.next(), a: g.next())` was 21 interpreted and 12 on
+# the JIT, for free functions, methods and static methods alike. The fix binds
+# the re-ordered expressions to temporaries in source order first; calls whose
+# arguments are all side-effect free keep the plain re-ordered call.
+#
+# The `plus_*` rows lend a class temporary (`Pt(..)`) to a borrowing method,
+# the shape the unbound-temporary release (todo 611) frees; the hardened run
+# (`SIMPLE_MEM_HARDEN=1`, exit 86 on a double free) pins that the temporary
+# bindings never produce a wrong free.
+#
+# Fixtures: test/fixtures/jit_named_arg_eval_order/{main.spl,rss.spl}.
+#
+# @cover src/compiler_rust/compiler/src/hir/lower/expr/calls.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _nao_seed_bin() -> text:
+    # SIMPLE_BIN lets a lane point this at a freshly built candidate.
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _nao_run(mode_env: text) -> ProcessResult:
+    _nao_run_file("main.spl", mode_env)
+
+fn _nao_run_file(file: text, mode_env: text) -> ProcessResult:
+    val seed = _nao_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/jit_named_arg_eval_order") ?? ""
+    shell("cd {dir} && out=$(SIMPLE_RUST_SEED_WARNING=0 SIMPLE_ENGINE_RECEIPT=1 {mode_env} {seed} run {file} 2>&1); rc=$?; printf '%s\\n' \"$out\" | grep -v -E '^(\\[[a-z-]+-warning\\]|warning:)'; echo \"exit=$rc\"")
+
+fn _nao_kb(out: text, key: text) -> i64:
+    for line in out.split("\n"):
+        if line.starts_with(key + " "):
+            return line.replace(key + " ", "").trim().to_int() ?? -1
+    -1
+
+fn _nao_expect_source_order(out: text):
+    expect(out).to_contain("free 21\nfree3 231\nfree_pos 132\nfree_default 217\nfree_local 15\nfree_read 10\nfree_inorder 23\n")
+    expect(out).to_contain("method 21\nstatic 21\nrecv 1 32\nrecv_expr 32 3\n")
+    expect(out).to_contain("plus_pure 1234\nplus_impure 2214\nloop 489600\ntemp_recv 921\nme_recv 21 21\ndone")
+
+describe "named argument evaluation order":
+    it "evaluates in source order on cranelift-jit with no engine demotion":
+        step("Run the fixture on the JIT lane")
+        val result = _nao_run("SIMPLE_EXECUTION_MODE=jit")
+        expect(result.stdout).to_contain("exit=0")
+        expect(result.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+        expect(result.stdout).to_not_contain("engine-demotion")
+        expect(result.stdout).to_not_contain("jit-fallback")
+        _nao_expect_source_order(result.stdout)
+
+    it "agrees with the interpreter":
+        step("Run the same fixture interpreted")
+        val result = _nao_run("SIMPLE_EXECUTION_MODE=interpret")
+        expect(result.stdout).to_contain("exit=0")
+        _nao_expect_source_order(result.stdout)
+
+    it "never double-frees a lent class temporary under hardening":
+        step("Run the JIT lane with SIMPLE_MEM_HARDEN=1 (exit 86 on a double free)")
+        val result = _nao_run("SIMPLE_MEM_HARDEN=1 SIMPLE_EXECUTION_MODE=jit")
+        expect(result.stdout).to_contain("exit=0")
+        expect(result.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+        expect(result.stdout).to_not_contain("engine-demotion")
+        _nao_expect_source_order(result.stdout)
+
+    it "keeps lent constructor literals freed (500,000 calls stay under 16 MB)":
+        step("Run the RSS probe on the JIT lane")
+        val result = _nao_run_file("rss.spl", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.stdout).to_contain("exit=0")
+        expect(result.stdout).to_contain("[engine-receipt] engine=cranelift-jit requested=jit demoted=no")
+        expect(result.stdout).to_contain("acc 1000014020000")
+        expect(result.stdout).to_contain("rss_pure_kb ")
+        expect(result.stdout).to_contain("rss_impure_kb ")
+        val pure = _nao_kb(result.stdout, "rss_pure_kb")
+        val impure = _nao_kb(result.stdout, "rss_impure_kb")
+        # The overtaken fresh-factory result is a documented leak; printed only.
+        print "[rss] named-arg temporaries x500000: pure_kb={pure} impure_kb={impure} factory_kb={_nao_kb(result.stdout, "rss_factory_kb")}"
+        expect(pure < 16384).to_equal(true)
+        expect(impure < 16384).to_equal(true)
