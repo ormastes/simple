@@ -666,3 +666,368 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
         }
     }
 }
+
+/// Todo 611: per-function plan for UNBOUND class temporaries. A temporary is
+/// a class literal (`Pt(x: 1, y: 2)`) or a fresh-factory call (`make_pt(i)`,
+/// `returns_fresh_object`) that no name binds. When its direct consumer is
+///
+/// * a field read `T(..).f`,
+/// * a borrowing receiver `T(..).m(..)` (statically bound `T.m` borrows
+///   `self`),
+/// * a borrowing argument `f(.., T(..), ..)` / `q.m(.., T(..), ..)`,
+///
+/// nothing can hold the block after that consumer returns, so lowering frees
+/// it right there. A discarded factory call statement is freed at once.
+/// The release is from the REGISTER the temporary lowered to, never from a
+/// slot, so no stale slot can be freed on a path that skipped it.
+///
+/// Lowering confirms everything again (`record_temp_object`,
+/// `release_temp_objects`): the temporary's register must be the
+/// `StructInit` just emitted or the plain call of the fresh factory, and it
+/// must reach the consumer's emitted instruction (`FieldGet` object, or a
+/// `Call`/`MethodCallStatic` operand at a borrowed position of the summarized
+/// body). The position is read from the emitted instruction, not the HIR
+/// argument order. Anything unconfirmed is simply not freed (a leak, never a
+/// wrong free).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct TempObjectReleases {
+    /// Temporary expressions (by address) whose register lowering records.
+    pub sources: HashSet<usize>,
+    /// Consumer expression (by address) -> its temporaries (address, type).
+    pub consumers: HashMap<usize, Vec<(usize, TypeId)>>,
+    /// Discarded fresh-factory call statements (by address).
+    pub discarded_calls: HashSet<usize>,
+}
+
+/// Build the temporaries plan for the exact tree that is lowered (addresses
+/// are the keys). `eligible(ty)` is the class gate of `compute_fresh_objects`.
+/// A function that suspends or runs transient-scope reclamation gets none.
+/// Lambda, generator, future and actor bodies and `defer` bodies are not
+/// walked. Statements spliced directly into a list that opens an inlined
+/// sspec example (#13451) are not walked either; their nested lists are.
+pub(crate) fn compute_temp_object_releases(
+    func: &HirFunction,
+    registry: &TypeRegistry,
+    summary: &super::array_move::BorrowSummary,
+    eligible: &dyn Fn(TypeId) -> bool,
+) -> TempObjectReleases {
+    let mut plan = TempObjectReleases::default();
+    if func.has_suspension || super::returned_struct_free::has_transient_scope_control(&func.body) {
+        return plan;
+    }
+    let fresh: HashMap<String, TypeId> = summary
+        .fresh_objects()
+        .iter()
+        .filter(|(_, ty)| object_type_name(registry, **ty).is_some() && eligible(**ty))
+        .map(|(n, ty)| (n.clone(), *ty))
+        .collect();
+    if !fresh.is_empty() {
+        super::returned_struct_free::collect_discarded_calls(
+            &func.body,
+            func.return_type == TypeId::VOID,
+            &fresh,
+            &mut plan.discarded_calls,
+        );
+    }
+    let mut walk = TempWalk {
+        registry,
+        summary,
+        eligible,
+        plan,
+    };
+    walk.list(&func.body);
+    walk.plan
+}
+
+struct TempWalk<'x> {
+    registry: &'x TypeRegistry,
+    summary: &'x super::array_move::BorrowSummary,
+    eligible: &'x dyn Fn(TypeId) -> bool,
+    plan: TempObjectReleases,
+}
+
+impl TempWalk<'_> {
+    fn list(&mut self, stmts: &[HirStmt]) {
+        let denied = stmts.iter().any(super::array_move::is_bdd_example_start);
+        for stmt in stmts {
+            if denied {
+                self.plan.discarded_calls.remove(&(stmt as *const HirStmt as usize));
+            }
+            let collect = !denied;
+            match stmt {
+                HirStmt::Let { value: Some(v), .. } => self.expr(v, collect, true),
+                // The target is a place, never a consumer.
+                HirStmt::Assign { value, .. } => self.expr(value, collect, true),
+                HirStmt::Expr(e) | HirStmt::Return(Some(e)) => self.expr(e, collect, true),
+                HirStmt::If {
+                    condition,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.expr(condition, collect, true);
+                    self.list(then_block);
+                    if let Some(b) = else_block {
+                        self.list(b);
+                    }
+                }
+                HirStmt::While { condition, body, .. } => {
+                    self.expr(condition, collect, true);
+                    self.list(body);
+                }
+                HirStmt::For { iterable, body, .. } => {
+                    self.expr(iterable, collect, true);
+                    self.list(body);
+                }
+                HirStmt::Loop { body, .. } => self.list(body),
+                _ => {}
+            }
+        }
+    }
+
+    /// `register` is false for the direct operand of `&`/pointer creation:
+    /// an address into a temporary's block must not outlive it.
+    fn expr(&mut self, e: &HirExpr, collect: bool, register: bool) {
+        match &e.kind {
+            HirExprKind::Lambda { .. }
+            | HirExprKind::GeneratorCreate { .. }
+            | HirExprKind::FutureCreate { .. }
+            | HirExprKind::ActorSpawn { .. } => return,
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+                self.list(stmts);
+                return;
+            }
+            HirExprKind::Ref(inner) | HirExprKind::PointerNew { value: inner, .. } => {
+                self.expr(inner, collect, false);
+                return;
+            }
+            _ => {}
+        }
+        if collect && register {
+            self.register(e);
+        }
+        let mut children = Vec::new();
+        expr_children(e, &mut children);
+        for child in children {
+            self.expr(child, collect, true);
+        }
+    }
+
+    fn is_temp(&self, e: &HirExpr) -> bool {
+        object_type_name(self.registry, e.ty).is_some()
+            && (self.eligible)(e.ty)
+            && match &e.kind {
+                HirExprKind::StructInit { ty, .. } => *ty == e.ty,
+                HirExprKind::Call { func, .. } => matches!(
+                    &func.kind,
+                    HirExprKind::Global(name) if self.summary.returns_fresh_object(name) == Some(e.ty)
+                ),
+                _ => false,
+            }
+    }
+
+    fn register(&mut self, e: &HirExpr) {
+        let mut temps: Vec<(usize, TypeId)> = Vec::new();
+        let addr = |t: &HirExpr| t as *const HirExpr as usize;
+        match &e.kind {
+            HirExprKind::FieldAccess { receiver, .. } => {
+                if self.is_temp(receiver) {
+                    temps.push((addr(receiver), receiver.ty));
+                }
+            }
+            HirExprKind::MethodCall {
+                receiver, method, args, ..
+            } => {
+                let nargs = args.len() + 1;
+                if let Some(key) = receiver_method_key(self.registry, receiver.ty, method) {
+                    if self.is_temp(receiver) && self.summary.object_param_borrows(&key, 0, nargs, receiver.ty) {
+                        temps.push((addr(receiver), receiver.ty));
+                    }
+                    for (pos, a) in args.iter().enumerate() {
+                        if self.is_temp(a) && self.summary.object_param_borrows(&key, pos + 1, nargs, a.ty) {
+                            temps.push((addr(a), a.ty));
+                        }
+                    }
+                }
+            }
+            HirExprKind::Call { func, args } => {
+                if let HirExprKind::Global(name) = &func.kind {
+                    for (pos, a) in args.iter().enumerate() {
+                        if self.is_temp(a) && self.summary.object_param_borrows(name, pos, args.len(), a.ty) {
+                            temps.push((addr(a), a.ty));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !temps.is_empty() {
+            self.plan.sources.extend(temps.iter().map(|(t, _)| *t));
+            self.plan.consumers.insert(addr(e), temps);
+        }
+    }
+}
+
+impl<'a> super::lowering_core::MirLowerer<'a> {
+    /// A temporary of the plan just lowered to `reg`: record it only when
+    /// `reg` is the `StructInit` just emitted or the plain call of the fresh
+    /// factory. A second lowering of the same node before its consumer
+    /// confirmed it poisons the entry (never freed).
+    pub(super) fn record_temp_object(
+        &mut self,
+        expr: &HirExpr,
+        reg: crate::mir::VReg,
+    ) -> super::lowering_core::MirLowerResult<()> {
+        let fresh = match &expr.kind {
+            HirExprKind::StructInit { .. } => self.with_func(|func, current_block| {
+                func.block_mut(current_block).is_some_and(|block| {
+                    matches!(block.instructions.last(), Some(crate::mir::MirInst::StructInit { dest, .. }) if *dest == reg)
+                })
+            })?,
+            HirExprKind::Call { func, .. } => match &func.kind {
+                HirExprKind::Global(name) => {
+                    self.borrow_summary.returns_fresh_object(name) == Some(expr.ty)
+                        && self.last_plain_call.as_ref().is_some_and(|(n, r)| n == name && *r == reg)
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        let key = expr as *const HirExpr as usize;
+        let slot = (fresh && !self.temp_object_regs.contains_key(&key)).then_some(reg);
+        self.temp_object_regs.insert(key, slot);
+        Ok(())
+    }
+
+    /// The consumer `expr` lowered to `result`. Free each of its recorded
+    /// temporaries whose register reaches the emitted consuming instruction
+    /// at a borrowed position. `plain` is the (target, result) recorded by
+    /// the plain call/method arm for a call consumer.
+    pub(super) fn release_temp_objects(
+        &mut self,
+        expr: &HirExpr,
+        result: crate::mir::VReg,
+        plain: Option<&(String, crate::mir::VReg)>,
+    ) -> super::lowering_core::MirLowerResult<()> {
+        let Some(temps) = self.temp_object_releases.consumers.get(&(expr as *const HirExpr as usize)).cloned() else {
+            return Ok(());
+        };
+        let regs: Vec<(crate::mir::VReg, TypeId)> = temps
+            .iter()
+            .filter_map(|(t, ty)| self.temp_object_regs.remove(t).flatten().map(|reg| (reg, *ty)))
+            .collect();
+        if regs.is_empty() || !self.block_array_release {
+            return Ok(());
+        }
+        // The plain arm must have produced exactly this result.
+        let callee = match &expr.kind {
+            HirExprKind::FieldAccess { .. } => None,
+            HirExprKind::Call { .. } | HirExprKind::MethodCall { .. } => match plain {
+                Some((name, r)) if *r == result => Some(name.clone()),
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        // Operands of the instruction that defined `result`, with the
+        // position each holds in the summarized signature (`self` at 0).
+        let operands = self.with_func(|func, _| {
+            func.blocks.iter().flat_map(|b| &b.instructions).find_map(|inst| match inst {
+                crate::mir::MirInst::FieldGet { dest, object, .. } if *dest == result => Some(vec![(*object, 0usize)]),
+                crate::mir::MirInst::Call {
+                    dest: Some(dest),
+                    target,
+                    args,
+                } if *dest == result && callee.as_deref() == Some(target.name()) => {
+                    Some(args.iter().enumerate().map(|(i, a)| (*a, i)).collect())
+                }
+                crate::mir::MirInst::MethodCallStatic {
+                    dest: Some(dest),
+                    receiver,
+                    func_name,
+                    args,
+                } if *dest == result && callee.as_deref() == Some(func_name.as_str()) => Some(
+                    std::iter::once((*receiver, 0usize))
+                        .chain(args.iter().enumerate().map(|(i, a)| (*a, i + 1)))
+                        .collect(),
+                ),
+                _ => None,
+            })
+        })?;
+        let Some(operands) = operands else {
+            return Ok(());
+        };
+        let nargs = operands.len();
+        let field_read = callee.is_none();
+        for (reg, ty) in regs {
+            let positions: Vec<usize> = operands.iter().filter(|(r, _)| *r == reg).map(|(_, p)| *p).collect();
+            let borrowed = !positions.is_empty()
+                && (field_read
+                    || positions.iter().all(|p| {
+                        callee
+                            .as_deref()
+                            .is_some_and(|name| self.borrow_summary.object_param_borrows(name, *p, nargs, ty))
+                    }));
+            if borrowed {
+                self.emit_object_release_reg(reg)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A discarded fresh-factory call statement (`make_pt(i)` alone): its
+    /// result is the only reference to the block.
+    pub(super) fn release_discarded_temp_object(
+        &mut self,
+        stmt: &HirStmt,
+        expr: &HirExpr,
+        reg: crate::mir::VReg,
+    ) -> super::lowering_core::MirLowerResult<bool> {
+        if !self.block_array_release
+            || !self
+                .temp_object_releases
+                .discarded_calls
+                .contains(&(stmt as *const HirStmt as usize))
+        {
+            return Ok(false);
+        }
+        let HirExprKind::Call { func, .. } = &expr.kind else {
+            return Ok(false);
+        };
+        let HirExprKind::Global(name) = &func.kind else {
+            return Ok(false);
+        };
+        if self.borrow_summary.returns_fresh_object(name) != Some(expr.ty)
+            || !self.last_plain_call.as_ref().is_some_and(|(n, r)| n == name && *r == reg)
+        {
+            return Ok(false);
+        }
+        self.emit_object_release_reg(reg)?;
+        Ok(true)
+    }
+
+    /// Free the `rt_alloc` block of a class handle held in `reg` (tagged
+    /// with bit 0, `compile_struct_init`): untag and `rt_free`, the same
+    /// sequence as the block-end release of a local.
+    fn emit_object_release_reg(&mut self, reg: crate::mir::VReg) -> super::lowering_core::MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            let mask = func.new_vreg();
+            let base = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(crate::mir::MirInst::ConstInt {
+                dest: mask,
+                value: !0x7i64,
+            });
+            block.instructions.push(crate::mir::MirInst::BinOp {
+                dest: base,
+                op: crate::hir::BinOp::BitAnd,
+                left: reg,
+                right: mask,
+            });
+            block.instructions.push(crate::mir::MirInst::Call {
+                dest: None,
+                target: crate::mir::CallTarget::from_name("rt_free"),
+                args: vec![base],
+            });
+        })
+    }
+}

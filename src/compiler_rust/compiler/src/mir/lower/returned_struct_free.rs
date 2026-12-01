@@ -267,7 +267,7 @@ pub(super) fn has_transient_scope_control(stmts: &[HirStmt]) -> bool {
 /// overwrite, or a void function's end). The seed accepts
 /// `fn f() -> Memo: make(5); x = 3` and returns `make(5)`, so a trailing
 /// non-`Expr` statement does not end the value.
-fn collect_discarded_calls(
+pub(super) fn collect_discarded_calls(
     stmts: &[HirStmt],
     value_dead_after: bool,
     fresh: &HashMap<String, TypeId>,

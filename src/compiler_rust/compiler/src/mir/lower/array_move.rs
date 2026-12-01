@@ -285,6 +285,11 @@ impl BorrowSummary {
         self.fresh_objects = fresh;
     }
 
+    /// Every class factory with its fresh result type (todo 611).
+    pub(crate) fn fresh_objects(&self) -> &HashMap<String, TypeId> {
+        &self.fresh_objects
+    }
+
     /// Borrowed object parameter positions of `name` (todo 611).
     pub(crate) fn object_params_of(&self, name: &str) -> Option<&[Option<TypeId>]> {
         self.obj_params.get(name).map(Vec::as_slice)
@@ -2345,9 +2350,14 @@ impl Analysis<'_> {
         handed_over_stores: &HashSet<usize>,
     ) -> (HashSet<usize>, HashMap<usize, Vec<usize>>, HashMap<usize, usize>) {
         let mut out = HashSet::new();
-        if is_module_init_function(&func.name) {
-            return (out, HashMap::new(), HashMap::new());
-        }
+        // A module-init function only ASSIGNS globals (`module_pass.rs`
+        // `lower_dynamic_init`: every module-level binding is an
+        // `Assign { Global }`, never a `Let`), so its `Let`s come from
+        // expressions inside a global's initializer (an `if`/block with a
+        // loop). Object locals there get the ordinary proof, where storing
+        // into a global is an escape (todo 611); array and string locals
+        // keep the old gate.
+        let module_init = is_module_init_function(&func.name);
         let mut scan = ReleaseScan {
             a: self,
             bad: HashSet::new(),
@@ -2375,6 +2385,7 @@ impl Analysis<'_> {
             .copied()
             .filter(|idx| {
                 *idx >= self.nparams
+                    && (!module_init || (scan.obj_init_ok.contains(idx) && !scan.init_ok.contains(idx)))
                     && !scan.bad.contains(idx)
                     && !moved.contains(idx)
                     // A local the move pass hands to a field (no copy) is

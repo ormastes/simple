@@ -1092,11 +1092,24 @@ was removed: it discarded value-returning `merge` results. Bug:
   from the lowered tree and confirms every result source in `lower_expr`
   (`fresh_obj_pending`), failing closed. Trap: `return_leaves` does not
   enumerate an if-STATEMENT tail; write `return` or an if-expression.
-- Not covered: temporaries, static/method factories, module-init loops,
-  site-J entry copies, field values of a freed block.
+- Not covered: static/method factories, site-J entry copies, field values of
+  a freed block, value-struct temporaries, array/string module-init locals.
 - Specs: `jit_receiver_object_release_spec.spl` (red on `dfb9e76b`, run plain
   AND with HARDEN), `it_loop_receiver_release.spl` (it-denial),
   `object_release_tests.rs`. Fix 3: `jit_factory_object_release_spec.spl`.
+- Fix 4 (temporaries): `object_borrow::compute_temp_object_releases` plans
+  address-keyed (consumer -> temporaries); `lower_expr` records the temp's
+  register (`record_temp_object`), the consumer arm frees it after checking
+  the EMITTED instruction (`release_temp_objects`: `FieldGet` object or a
+  `Call`/`MethodCallStatic` operand at a borrowed position). Unconfirmed =
+  not freed, never `internal:`. Module-init functions admit object locals
+  only (their `Let`s come from global-initializer expressions). Spec:
+  `jit_temporary_object_release_spec.spl`.
+- Traps: a module-level `val r = _rss_kb()` is a global initialised BEFORE
+  the spec-entry `main` runs the top-level loop, so two such reads are equal;
+  `/usr/bin/time %M` of `bin/simple test` is the daemon client unless the log
+  says "running directly"; a spec factory named `mk` is never summarized
+  (use `make_pt`).
 
 ## 2026-12-01 — `return` inside a lambda or an inlined `it` is scoped to it
 

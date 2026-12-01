@@ -188,12 +188,31 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn lower_expr(&mut self, expr: &HirExpr) -> MirLowerResult<VReg> {
-        if self.fresh_obj_pending.is_empty() || !self.fresh_obj_pending.contains(&(expr as *const HirExpr as usize)) {
+        let key = expr as *const HirExpr as usize;
+        let pending = !self.fresh_obj_pending.is_empty() && self.fresh_obj_pending.contains(&key);
+        // Todo 611: an unbound class temporary whose consumer may free it.
+        let temp = !self.temp_object_releases.sources.is_empty() && self.temp_object_releases.sources.contains(&key);
+        if !pending && !temp {
             return self.lower_expr_kind(expr);
         }
         let reg = self.lower_expr_kind(expr)?;
-        self.confirm_fresh_object_source(expr, reg)?;
+        if pending {
+            self.confirm_fresh_object_source(expr, reg)?;
+        }
+        if temp {
+            self.record_temp_object(expr, reg)?;
+        }
         Ok(reg)
+    }
+
+    /// Todo 611: `expr` consumes planned class temporaries
+    /// (`TempObjectReleases::consumers`).
+    fn consumes_temp_objects(&self, expr: &HirExpr) -> bool {
+        !self.temp_object_releases.consumers.is_empty()
+            && self
+                .temp_object_releases
+                .consumers
+                .contains_key(&(expr as *const HirExpr as usize))
     }
 
     fn lower_expr_kind(&mut self, expr: &HirExpr) -> MirLowerResult<VReg> {
@@ -214,7 +233,14 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Unary { op, operand } => self.lower_unary_expr(*op, operand),
             HirExprKind::Cast { expr: inner, target } => self.lower_cast_expr(inner, *target),
 
-            HirExprKind::Call { func: callee, args } => self.lower_call_expr(callee, args, expr_ty),
+            HirExprKind::Call { func: callee, args } => {
+                let reg = self.lower_call_expr(callee, args, expr_ty)?;
+                if self.consumes_temp_objects(expr) {
+                    let plain = self.last_plain_call.clone();
+                    self.release_temp_objects(expr, reg, plain.as_ref())?;
+                }
+                Ok(reg)
+            }
             HirExprKind::BuiltinCall { name, args } => self.lower_builtin_call_expr(name, args, expr_ty),
             HirExprKind::MethodCall {
                 receiver,
@@ -232,7 +258,8 @@ impl<'a> MirLowerer<'a> {
                     .filter_map(|(pos, e)| self.lent_object_local(e).map(|_| (pos, e.ty)))
                     .collect();
                 let lent = (!lent.is_empty()).then_some(lent);
-                if lent.is_some() {
+                let temps = self.consumes_temp_objects(expr);
+                if lent.is_some() || temps {
                     self.last_plain_method = None;
                 }
                 let reg = match self.try_lower_dict_stored_fn_call(receiver, method, args, expr_ty)? {
@@ -241,8 +268,12 @@ impl<'a> MirLowerer<'a> {
                         self.lower_method_call_expr_with_generics(receiver, method, args, dispatch, generic_args)?
                     }
                 };
+                let plain = if lent.is_some() || temps {
+                    self.last_plain_method.take()
+                } else {
+                    None
+                };
                 if let Some(lent) = lent {
-                    let plain = self.last_plain_method.take();
                     self.check_object_lend(
                         &format!("method call `.{method}`"),
                         plain.as_ref(),
@@ -250,6 +281,9 @@ impl<'a> MirLowerer<'a> {
                         args.len() + 1,
                         &lent,
                     )?;
+                }
+                if temps {
+                    self.release_temp_objects(expr, reg, plain.as_ref())?;
                 }
                 Ok(reg)
             }
@@ -281,7 +315,11 @@ impl<'a> MirLowerer<'a> {
 
             HirExprKind::StructInit { ty, fields } => self.lower_struct_init_expr(*ty, fields),
             HirExprKind::FieldAccess { receiver, field_index } => {
-                self.lower_field_access_expr(receiver, *field_index, expr_ty)
+                let reg = self.lower_field_access_expr(receiver, *field_index, expr_ty)?;
+                if self.consumes_temp_objects(expr) {
+                    self.release_temp_objects(expr, reg, None)?;
+                }
+                Ok(reg)
             }
             HirExprKind::Index { receiver, index } => self.lower_index_expr(receiver, index, expr_ty),
 
