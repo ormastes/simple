@@ -1,0 +1,101 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+# A non-escaping struct parameter copy is freed on every return
+
+The Bug #167 entry copy of a plain struct parameter is kept whenever the
+callee runs user code or writes the parameter (the read-only-leaf elision
+declines), and that copy was never freed (~105 B/call in a native build).
+When every mention of the parameter is the root of a field chain, no pointer
+to the copy's outer block can leave the frame, so the outer block is released
+with `rt_free` before each `Ret`. The free is guarded at runtime by
+`copy != incoming` (a nil/null argument is not copied). Twin of the seed's
+`struct_param_copy_escapes` + `emit_param_copy_frees` (PR #13383,
+class_identity_kind_propagation.rs). Opt-in per lowering: only a backend whose
+struct aggregate is an `rt_alloc` block enables it.
+See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nstruct Wrap:\n    m: Memo\n\nfn helper(x: i64) -> i64:\n    return x + 1\n\nfn keep(m: Memo) -> Memo:\n    return m\n\nfn non_escaping(m: Memo, i: i64) -> i64:\n    if i < 0:\n        return helper(m.inner.v)\n    helper(m.length) + i\n\nfn mutates(m: Memo) -> i64:\n    m.length = m.length + 1\n    helper(m.length)\n\nfn escapes_by_return(m: Memo) -> Memo:\n    helper(m.length)\n    m\n\nfn escapes_by_arg(m: Memo) -> i64:\n    keep(m).length\n\nfn escapes_by_named_arg(m: Memo) -> i64:\n    keep(m: m).length\n\nfn escapes_by_capture(m: Memo) -> i64:\n    val f = \\x: x + m.length\n    f(helper(1))\n\nfn escapes_by_array(m: Memo) -> i64:\n    val xs = [m]\n    helper(xs.len())\n\nfn escapes_by_for(m: Memo) -> i64:\n    var acc = 0\n    for x in [m]:\n        acc = acc + helper(x.length)\n    acc\n\nfn escapes_by_binding(m: Memo) -> i64:\n    val c = m\n    helper(c.length)\n\nfn escapes_by_struct_lit(m: Memo) -> i64:\n    val w = Wrap(m: m)\n    helper(w.m.length)\n\nfn escapes_by_interpolation(m: Memo) -> text:\n    helper(m.length)\n    \"" + r"{m}" + "\"\n\nimpl Inner:\n    fn twice() -> i64:\n        self.v * 2\n\nfn method_on_field(m: Memo) -> i64:\n    helper(m.inner.twice())\n\nimpl Memo:\n    fn total() -> i64:\n        self.length + self.inner.v\n\nfn escapes_by_receiver(m: Memo) -> i64:\n    helper(m.total())\n\nfn cast_of_field(m: Memo) -> i64:\n    helper(m.length as i64)\n"
+
+fn free_hir() -> HirModule:
+    val ast = parse_full_frontend(FREE_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: FREE_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    lowering.lower_module(ast)
+
+fn free_mir(enabled: bool) -> MirModule:
+    val hir = free_hir()
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_param_struct_copies = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+fn rt_free_calls(mir: MirModule, mir_function_name: text) -> i64:
+    """Calls to rt_free in the named function; -1 when it is missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "struct parameter copy free on exit":
+    it "frees the copy on every return path of a non-escaping callee":
+        step("Early return plus the implicit tail: one guarded free each")
+        expect(rt_free_calls(free_mir(true), "non_escaping")).to_equal(2)
+
+    it "frees the copy of a callee that writes a field of the parameter":
+        expect(rt_free_calls(free_mir(true), "mutates")).to_equal(1)
+
+    it "frees the copy when a method runs on a field of the parameter":
+        step("The receiver is a nested block, never the outer block")
+        expect(rt_free_calls(free_mir(true), "method_on_field")).to_equal(1)
+
+    it "emits no free when the lowering is not opted in":
+        expect(rt_free_calls(free_mir(false), "non_escaping")).to_equal(0)
+        expect(rt_free_calls(free_mir(false), "mutates")).to_equal(0)
+
+    it "keeps the copy alive for every escaping shape":
+        val mir = free_mir(true)
+        expect(rt_free_calls(mir, "escapes_by_return")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_arg")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_named_arg")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_capture")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_array")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_for")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_binding")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_struct_lit")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_interpolation")).to_equal(0)
+        expect(rt_free_calls(mir, "escapes_by_receiver")).to_equal(0)
+        expect(rt_free_calls(mir, "cast_of_field")).to_equal(0)
