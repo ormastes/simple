@@ -669,3 +669,35 @@ exposed a Simple runtime cache keyed to the absolute checkout path. The next
 two exposed overly strict Go cache-record and build-ID validation. The final
 run seeded each Simple view in place and verified actual Go cache payload
 types and action IDs.
+
+## Worker executable probe finalist
+
+The candidate replaces the full initial read used to detect a PE worker
+executable with a two-byte check before the existing PE validation. The
+Linux syscall diagnostic measured 62,993,728 bytes through source admission
+for the control and two bytes for the candidate. Receipt preparation still
+read and hashed each complete compiler. Both traced invocations restored
+their exact executable. [Probe I/O evidence](https://github.com/ormastes/simple/pull/13408#pullrequestreview-6131183111)
+
+The 30 paired timing samples used three independent cohorts of ten and
+alternated role order. Both roles used matched runtime-object hashes, isolated
+project caches, Cranelift, the production profile, and two requested threads.
+Per-file workers were disabled for this Linux x86-64 diagnostic. Both
+compilers were provisional seed-native rung 1 with admission none. Each cold
+target compiled and linked. Every repeat restored the exact executable, and
+the paired output digests matched. The input identities and all 120 timed
+observations are in the [sample receipt](release_pe_probe_finalist_samples.sdn).
+
+| Scenario | Control median ms | Probe median ms | Median paired reduction | 95% paired interval |
+|---|---:|---:|---:|---:|
+| Tracked target cold, dependencies warm | 4764.873 | 4552.011 | 3.872% | 1.8505.986% |
+| Exact warm restore | 1064.808 | 921.407 | 13.091% | 10.98515.742% |
+
+The interval resamples pairs within each cohort. Cold control times ranged
+from 4426.786 to 5049.298 ms, and candidate times ranged from 4223.041 to
+4828.553 ms. Warm control times ranged from 911.913 to 1181.106 ms, and
+candidate times ranged from 807.459 to 1013.314 ms.
+
+The candidate meets the agreed 5% warm-build selection threshold. The
+measured cold improvement is below that threshold. This comparison leaves
+ordinary routing and integrated release qualification open.
