@@ -75,6 +75,7 @@ FILE.md files) are allowed.
 | `doc/FILE.md` | `doc/` directory |
 | `doc/06_spec/FILE.md` | `doc/06_spec/` specs (generated vs manual) |
 | `config/FILE.md` | `config/` directory |
+| `config/workspace/FILE.md` | `config/workspace/` workspace policy |
 | `scripts/FILE.md` | `scripts/` directory |
 | `test/FILE.md` | `test/` directory |
 | `bin/FILE.md` | `bin/` directory |

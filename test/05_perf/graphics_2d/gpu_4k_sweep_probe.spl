@@ -7,14 +7,21 @@ Env: SWEEP_SCENE = scene2d | web_sparse | web_text | web_list | gui
 Prints one `[4k-sweep]` line: software oracle (cold) ms, first lane frame ms,
 steady median / p95 ms, capacity and RSS KB per steady frame, mismatches vs
 the software oracle, readback sources. Every frame is released by the caller.
+`rendered=` is the backend the frames were actually drawn on: the engine's
+selected backend (scene2d), the frame's resolved backend (gui), and for web
+the timed frames' readback sources (all `device_readback` = the lane, none =
+software, otherwise `mixed`), with `device_frames=<d>/<n>` and a `src=` note
+for each timed frame whose source differs from the first frame's. It used
+to be a separate `simple_web_resolved_engine2d_backend_name` probe for web,
+which creates its own device and could answer `software` under GPU
+contention while every frame ran on the device (and the reverse).
 Run: `SIMPLE_JIT_SPEC_ENTRY=1 simple run test/05_perf/graphics_2d/gpu_4k_sweep_probe.spl`
 """
 
 use std.io_runtime.{file_read, env_get}
 use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
 use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
-    simple_web_render_html_to_readback_with_engine2d_backend,
-    simple_web_resolved_engine2d_backend_name
+    simple_web_render_html_to_readback_with_engine2d_backend
 }
 use common.ui.builder.{build_tree, column, row, label, button, checkbox}
 use common.ui.widget.{UIEvent}
@@ -43,6 +50,12 @@ fn _hwm_kb() -> i64:
 fn _release(px: [u32], keep: bool):
     if not keep:
         unsafe(capabilities: [ffi]): heap_release_sole_u32_array(px)
+
+# The backend a web frame was drawn on, from its own readback source.
+fn _rendered_on(lane: text, source: text) -> text:
+    if source == "device_readback":
+        return if lane == "auto": "gpu" else: lane
+    "software"
 
 fn _env_int(name: text, dflt: i64) -> i64:
     val v = env_get(name)
@@ -268,7 +281,6 @@ fn main():
         val o0 = simple_web_render_html_to_readback_with_engine2d_backend(html0, w, h, "software")
         cold_us = gpu_perf_now_us() - t0
         oracle0 = o0.pixels
-        resolved = simple_web_resolved_engine2d_backend_name(w, h, lane)
         t0 = gpu_perf_now_us()
         val f0 = simple_web_render_html_to_readback_with_engine2d_backend(html0, w, h, lane)
         first_us = gpu_perf_now_us() - t0
@@ -282,19 +294,24 @@ fn main():
             k = k + 1
         val cap0 = heap_array_capacity_bytes()
         val rss0 = _rss_kb()
+        var device_frames: i64 = 0
         var n: i64 = 0
         while n < frames:
             val t1 = gpu_perf_now_us()
             val rb = simple_web_render_html_to_readback_with_engine2d_backend(html0, w, h, lane)
             samples.push(gpu_perf_now_us() - t1)
             mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle0)
+            if rb.source == "device_readback":
+                device_frames = device_frames + 1
             if rb.source != sources:
                 note = note + " src=" + rb.source
             _release(rb.pixels, keep)
             n = n + 1
         cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
         rss_kb = (_rss_kb() - rss0) / frames
+        note = note + " device_frames=" + device_frames.to_string() + "/" + frames.to_string()
+        resolved = if device_frames == frames: _rendered_on(lane, "device_readback") else: (if device_frames == 0: "software" else: "mixed")
     val frame_kb = (w.to_i64() * h.to_i64() * 8) / 1024
-    print "[4k-sweep] scene={scene} lane={lane} resolved={resolved} size={w}x{h} jit={is_jit} frames={frames} cold_ms={_ms(cold_us)} first_ms={_ms(first_us)} median_ms={_ms(_pct(samples, 500))} p95_ms={_ms(_pct(samples, 950))} min_ms={_ms(_pct(samples, 0))} max_ms={_ms(_pct(samples, 999))} cap_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} rss_total_mb={(_rss_kb() - rss_start) / 1024} hwm_mb={_hwm_kb() / 1024} keep={keep} mismatches={mismatches} source={sources}{note}"
+    print "[4k-sweep] scene={scene} lane={lane} rendered={resolved} size={w}x{h} jit={is_jit} frames={frames} cold_ms={_ms(cold_us)} first_ms={_ms(first_us)} median_ms={_ms(_pct(samples, 500))} p95_ms={_ms(_pct(samples, 950))} min_ms={_ms(_pct(samples, 0))} max_ms={_ms(_pct(samples, 999))} cap_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} rss_total_mb={(_rss_kb() - rss_start) / 1024} hwm_mb={_hwm_kb() / 1024} keep={keep} mismatches={mismatches} source={sources}{note}"
 
 main()
