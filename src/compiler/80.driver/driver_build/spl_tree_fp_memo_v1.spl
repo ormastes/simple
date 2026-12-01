@@ -82,12 +82,33 @@ fn spl_fp_stat_file_v1(path: text) -> SplFpStatV1?:
 fn _spl_fp_is_digest_v1(value: text) -> bool:
     value.byte_len() == 64
 
-# Non-negative canonical decimal, else -1.
+# Non-negative canonical decimal (no sign, no leading zero, at most i64 max),
+# else -1.
+# ponytail: a byte loop on purpose, not `digits.parse_i64()`. Inside the
+# Stage 2 compiler that call bound to the co-compiled free function
+# lib.common.text.parse_i64 (text -> i64, -1 on failure) instead of the
+# Option-returning builtin, so every memo read as malformed. Bug record:
+# doc/08_tracking/bug/text_parse_i64_method_binds_free_fn_in_stage2_2026-12-01.md
 fn _spl_fp_decimal_v1(digits: text) -> i64:
-    val parsed = digits.parse_i64()
-    if parsed.is_none() or parsed! < 0 or "{parsed!}" != digits:
+    val n = digits.byte_len()
+    if n == 0 or n > 19:
         return -1
-    parsed!
+    if n > 1 and (digits.byte_at(0) as i64) == 48:
+        return -1
+    var value: i64 = 0
+    var i = 0
+    while i < n:
+        val b = digits.byte_at(i) as i64
+        if b < 48 or b > 57:
+            return -1
+        val d = b - 48
+        # i64 max is 9223372036854775807; bounding the 18-digit prefix keeps
+        # every literal here below 2^60.
+        if value > 922337203685477580 or (value == 922337203685477580 and d > 7):
+            return -1
+        value = value * 10 + d
+        i = i + 1
+    value
 
 fn spl_fp_memo_racy_margin_ns_v1() -> i64:
     2000000000
@@ -110,42 +131,61 @@ fn _spl_fp_header_value_v1(line: text, key: text) -> text?:
         return None
     Some(line.substring(prefix.byte_len()))
 
-# Parse a memo. None when ANY part is malformed or belongs to another root;
-# the caller then hashes every file.
-fn spl_fp_memo_parse_v1(content: text, root: text) -> SplFpMemoV1?:
-    val lines = content.split("\n")
-    if lines.len() < 4 or lines[0] != SPL_FP_MEMO_SCHEMA_V1:
-        return None
+# Parse a memo. Err names the first check that failed and its 1-based file
+# line whenever ANY part is malformed or belongs to another root; the caller
+# then hashes every file.
+# ponytail: rows are walked by index, not `lines.slice(4)`. The Stage 2
+# compiler lowered that array slice to rt_slice_text_bytes (a text slice), so
+# the body never matched `count` (same bug record as _spl_fp_decimal_v1).
+fn spl_fp_memo_parse_v1(content: text, root: text) -> Result<SplFpMemoV1, text>:
+    val lines: [text] = content.split("\n")
+    val n = lines.len()
+    if n < 4:
+        return Err("short-lines n={n}")
+    if lines[0] != SPL_FP_MEMO_SCHEMA_V1:
+        return Err("schema line=1")
     val root_value = _spl_fp_header_value_v1(lines[1], "root")
+    if root_value.is_none() or root_value.unwrap() != root:
+        return Err("root line=2")
     val ref_value = _spl_fp_header_value_v1(lines[2], "ref_ns")
-    val count_value = _spl_fp_header_value_v1(lines[3], "count")
-    if root_value.is_none() or ref_value.is_none() or count_value.is_none():
-        return None
-    if root_value.unwrap() != root:
-        return None
+    if ref_value.is_none():
+        return Err("ref_ns line=3")
     val ref_ns = _spl_fp_decimal_v1(ref_value.unwrap())
+    if ref_ns <= 0:
+        return Err("ref_ns line=3 value={ref_value.unwrap()}")
+    val count_value = _spl_fp_header_value_v1(lines[3], "count")
+    if count_value.is_none():
+        return Err("count line=4")
     val count = _spl_fp_decimal_v1(count_value.unwrap())
-    if ref_ns <= 0 or count < 0:
-        return None
-    val body_lines = lines.slice(4)
+    if count < 0:
+        return Err("count line=4 value={count_value.unwrap()}")
     if count == 0:
-        if body_lines.len() != 1 or body_lines[0] != "":
-            return None
-        return Some(SplFpMemoV1(root: root, ref_ns: ref_ns, entries: []))
-    if body_lines.len() != count:
-        return None
+        if n != 5 or lines[4] != "":
+            return Err("body-lines count=0 rows={n - 4}")
+        return Ok(SplFpMemoV1(root: root, ref_ns: ref_ns, entries: []))
+    if n - 4 != count:
+        return Err("body-lines count={count} rows={n - 4}")
     var entries: [SplFpMemoEntryV1] = []
-    for row in body_lines:
-        val fields = row.split("\t")
-        if fields.len() != 5 or fields[0] == "" or fields[1] == "":
-            return None
+    var r = 4
+    while r < n:
+        val fields: [text] = lines[r].split("\t")
+        val line_no = r + 1
+        if fields.len() != 5:
+            return Err("row-fields line={line_no} n={fields.len()}")
+        if fields[0] == "" or fields[1] == "":
+            return Err("row-path line={line_no}")
         val mtime_ns = _spl_fp_decimal_v1(fields[2])
+        if mtime_ns < 0:
+            return Err("row-mtime line={line_no}")
         val ctime_ns = _spl_fp_decimal_v1(fields[3])
-        if mtime_ns < 0 or ctime_ns < 0 or not _spl_fp_is_digest_v1(fields[4]):
-            return None
+        if ctime_ns < 0:
+            return Err("row-ctime line={line_no}")
+        if not _spl_fp_is_digest_v1(fields[4]):
+            return Err("row-digest line={line_no}")
         entries = entries.push(SplFpMemoEntryV1(path: fields[0], key: fields[1],
             mtime_ns: mtime_ns, ctime_ns: ctime_ns, digest: fields[4]))
-    Some(SplFpMemoV1(root: root, ref_ns: ref_ns, entries: entries))
+        r = r + 1
+    Ok(SplFpMemoV1(root: root, ref_ns: ref_ns, entries: entries))
 
 fn spl_fp_memo_seal_path_v1(root: text) -> text:
     spl_fp_memo_path_v1(root) + ".sha256"
@@ -167,8 +207,8 @@ fn spl_fp_memo_load_v1(root: text) -> Result<SplFpMemoV1, text>:
     if content.is_none():
         return Err("unreadable")
     val parsed = spl_fp_memo_parse_v1(content.unwrap(), root)
-    if parsed.is_none():
-        return Err("malformed")
+    if parsed.is_err():
+        return Err("malformed:" + parsed.unwrap_err())
     Ok(parsed.unwrap())
 
 # Why this memo entry cannot be trusted for `stat`, or "" when it can.

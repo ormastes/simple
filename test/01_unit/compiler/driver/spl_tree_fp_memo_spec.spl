@@ -9,7 +9,7 @@ use compiler.driver.driver_build.spl_tree_fp_memo_v1.{
     SplFpMemoEntryV1, spl_fp_memo_racy_margin_ns_v1, spl_fp_memo_distrust_v1,
     spl_fp_stat_new_v1, spl_fp_memo_render_v1, spl_fp_memo_parse_v1,
     spl_fp_memo_entry_trusted_v1, spl_fp_memo_find_v1, spl_fp_memo_store_v1, spl_fp_memo_row_v1,
-    spl_fp_memo_load_v1, spl_fp_memo_path_v1, spl_fp_memo_seal_path_v1}
+    spl_fp_memo_load_v1, spl_fp_memo_path_v1, spl_fp_memo_seal_path_v1, _spl_fp_decimal_v1}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write, file_delete, getpid}
 
 val REF_NS: i64 = 1796000000000000000
@@ -40,7 +40,7 @@ describe "spl tree fingerprint stat memo":
     it "round-trips a rendered memo":
         # @req REQ-SSPEC-LIB
         val parsed = spl_fp_memo_parse_v1(sample_memo_text(), "src/lib")
-        expect(parsed.is_some()).to_equal(true)
+        expect(parsed.is_ok()).to_equal(true)
         val memo = parsed.unwrap()
         expect(memo.ref_ns).to_equal(REF_NS)
         expect(memo.entries.len()).to_equal(3)
@@ -51,7 +51,7 @@ describe "spl tree fingerprint stat memo":
     it "round-trips an empty memo":
         # @req REQ-SSPEC-LIB
         val parsed = spl_fp_memo_parse_v1(spl_fp_memo_render_v1("src/lib", REF_NS, []), "src/lib")
-        expect(parsed.is_some()).to_equal(true)
+        expect(parsed.is_ok()).to_equal(true)
         expect(parsed.unwrap().entries.len()).to_equal(0)
 
     it "discards a corrupt, truncated, foreign or unknown memo whole":
@@ -59,14 +59,38 @@ describe "spl tree fingerprint stat memo":
         val good = sample_memo_text()
         step("a dropped last line fails the count")
         val lines = good.split("\n")
-        expect(spl_fp_memo_parse_v1(lines.slice(0, lines.len() - 1).join("\n"), "src/lib").is_none()).to_equal(true)
+        expect(spl_fp_memo_parse_v1(lines.slice(0, lines.len() - 1).join("\n"), "src/lib").is_err()).to_equal(true)
         step("another root, another schema, garbage")
-        expect(spl_fp_memo_parse_v1(good, "src/compiler").is_none()).to_equal(true)
-        expect(spl_fp_memo_parse_v1(good.replace("simple-spl-tree-fp-memo-v1", "simple-spl-tree-fp-memo-v0"), "src/lib").is_none()).to_equal(true)
-        expect(spl_fp_memo_parse_v1("", "src/lib").is_none()).to_equal(true)
-        expect(spl_fp_memo_parse_v1("not a memo\nat all", "src/lib").is_none()).to_equal(true)
+        expect(spl_fp_memo_parse_v1(good, "src/compiler").is_err()).to_equal(true)
+        expect(spl_fp_memo_parse_v1(good.replace("simple-spl-tree-fp-memo-v1", "simple-spl-tree-fp-memo-v0"), "src/lib").is_err()).to_equal(true)
+        expect(spl_fp_memo_parse_v1("", "src/lib").is_err()).to_equal(true)
+        expect(spl_fp_memo_parse_v1("not a memo\nat all", "src/lib").is_err()).to_equal(true)
         step("a non-canonical count is rejected")
-        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=03"), "src/lib").is_none()).to_equal(true)
+        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=03"), "src/lib").is_err()).to_equal(true)
+
+    it "names the check and line that rejected a memo":
+        # @req REQ-SSPEC-LIB
+        val good = sample_memo_text()
+        expect(spl_fp_memo_parse_v1("", "src/lib").unwrap_err()).to_equal("short-lines n=1")
+        expect(spl_fp_memo_parse_v1(good.replace("simple-spl-tree-fp-memo-v1", "v0"), "src/lib").unwrap_err()).to_equal("schema line=1")
+        expect(spl_fp_memo_parse_v1(good, "src/compiler").unwrap_err()).to_equal("root line=2")
+        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=03"), "src/lib").unwrap_err()).to_equal("count line=4 value=03")
+        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=4"), "src/lib").unwrap_err()).to_equal("body-lines count=4 rows=3")
+        step("a malformed row names its 1-based file line and field")
+        val bad_row = good.replace("\t{DIGEST_B}", "\tshort")
+        expect(spl_fp_memo_parse_v1(bad_row, "src/lib").unwrap_err()).to_equal("row-digest line=6")
+        val bad_time = good.replace("\t{OLD_NS}\t{OLD_NS}\t{DIGEST_B}", "\t0{OLD_NS}\t{OLD_NS}\t{DIGEST_B}")
+        expect(spl_fp_memo_parse_v1(bad_time, "src/lib").unwrap_err()).to_equal("row-mtime line=6")
+
+    it "parses canonical non-negative decimals up to i64 max and nothing else":
+        # @req REQ-SSPEC-LIB
+        expect(_spl_fp_decimal_v1("0")).to_equal(0)
+        expect(_spl_fp_decimal_v1("4229")).to_equal(4229)
+        expect(_spl_fp_decimal_v1("1796082837895895368")).to_equal(1796082837895895368)
+        expect(_spl_fp_decimal_v1("9223372036854775807")).to_equal(9223372036854775807)
+        step("overflow, empty, leading zero, sign, whitespace, non-digit")
+        for bad in ["9223372036854775808", "10000000000000000000", "", "00", "07", "-1", "+1", " 1", "1 ", "12a", "1.0"]:
+            expect(_spl_fp_decimal_v1(bad)).to_equal(-1)
 
     it "loads a stored memo only while its sha256 seal matches":
         # @req REQ-SSPEC-LIB
