@@ -4,14 +4,16 @@ Latest runtime attempt: the documented fresh-inventory unit-directory route
 timed out at 180 seconds before any spec verdict, after five inventory decode
 pass starts. Sources remained frozen. See
 [the diagnostic record](../../bug_report/package_manager_candidate_execution_2026_11_30.md).
-The manual was not rerun against the same unchanged startup path. No execution,
-capture, docgen, maintenance, or coverage PASS follows from discovery/routing.
+The manual was not rerun against the same unchanged startup path.
+Discovery and routing supplied no execution, capture, maintenance, or coverage
+verdict.
 
-Status: AUTHORED_UNRUN, 2026-11-30. No admitted general-purpose Simple runtime
-was available in this lane. Native SSpec execution and `sspec-maintain scan`
-have not run. A candidate-only docgen startup diagnostic was attempted below;
-it did not reach help or generation. The companion manual is authored, not
-generated execution evidence. No capability or readiness PASS is claimed.
+Status, 2026-12-01. The standalone native docgen rendered seven regular and one
+signed offline scenario with zero stubs. The mirrored manuals combine the
+operator procedures and the generated steps and expected results. Passing
+SSpec receipts, runtime captures, and `sspec-maintain scan` remain outstanding.
+The standalone native generator and the older full-CLI docgen attempt have
+separate evidence.
 
 ## Candidate diagnostic and concrete startup defect
 
@@ -91,7 +93,7 @@ Inspect the generated manual for readable steps, folded implementation, correct
 captures, zero stubs, and all seven maintenance scores. Retain executed case
 counts and failures; loading or listing the source is not SSpec execution.
 
-Missing work: qualified runner, dynamic evidence/captures, generated mirror,
+Missing work: qualified runner, dynamic evidence/captures,
 authenticated registration/admission test provider, remote repository creation
 authorization tests, and broader happy/edge/error case coverage. The authored
 local registration and cold/warm Git fixtures are not execution receipts.
@@ -210,8 +212,8 @@ network, allocation, or filesystem work counters.
 
 Both command outputs remain in the unique fixture directory as
 `install-output.sdn` and `repeat-output.sdn`. Their existence is not an
-execution verdict. Native SSpec execution, generated manual evidence, and
-maintenance review for this new scenario remain pending.
+execution verdict. A passing native SSpec receipt and maintenance review for
+this scenario remain pending.
 
 ### Windows native source-authority diagnostic
 
