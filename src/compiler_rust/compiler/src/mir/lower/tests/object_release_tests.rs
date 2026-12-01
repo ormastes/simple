@@ -57,6 +57,9 @@ const PRELUDE: &str = "class Pt:
         self.keep()
         1
 
+    fn adopt(o: Pt):
+        g_last = o
+
 struct V:
     a: i64
     b: i64
@@ -104,6 +107,99 @@ fn transient_scope_end() -> i64:
 fn take2(b: Box2, q: Pt) -> i64:
     g_box = b
     q.x
+
+fn mk(i: i64) -> Pt:
+    Pt(x: i, y: 1)
+
+fn mk_local(i: i64) -> Pt:
+    var p = Pt(x: i, y: 0)
+    p.y = p.sum() + take(p)
+    p
+
+fn mk_via(i: i64) -> Pt:
+    mk(i)
+
+fn mk_rec(n: i64) -> Pt:
+    if n <= 0:
+        return Pt(x: 0, y: 0)
+    mk_rec(n - 1)
+
+fn mk_branch(i: i64) -> Pt:
+    if i > 3:
+        return Pt(x: i, y: 2)
+    Pt(x: 0, y: i)
+
+fn mk_global(i: i64) -> Pt:
+    val p = Pt(x: i, y: 0)
+    g_last = p
+    p
+
+fn mk_array(i: i64) -> Pt:
+    val p = Pt(x: i, y: 0)
+    g_kept.push(p)
+    p
+
+fn mk_field(i: i64) -> Pt:
+    val p = Pt(x: i, y: 0)
+    g_box.cell = p
+    p
+
+fn mk_cached(i: i64) -> Pt:
+    g_last
+
+fn mk_registry(i: i64) -> Pt:
+    if g_kept.len() > 0:
+        return g_kept[0]
+    val p = Pt(x: i, y: 0)
+    g_kept.push(p)
+    p
+
+fn mk_alias(i: i64) -> Pt:
+    val p = Pt(x: i, y: 0)
+    val q = p
+    q
+
+fn mk_param(p: Pt) -> Pt:
+    p
+
+fn mk_stash(i: i64) -> Pt:
+    val p = Pt(x: i, y: 0)
+    stash(p)
+    p
+
+fn mk_keep_method(i: i64) -> Pt:
+    val p = Pt(x: i, y: 0)
+    p.keep()
+    p
+
+fn mk_adopted(i: i64) -> Pt:
+    val p = Pt(x: i, y: 0)
+    g_last.adopt(p)
+    p
+
+fn mk_closure(i: i64) -> Pt:
+    val p = Pt(x: i, y: 0)
+    val f = \\: p.x
+    p
+
+fn mk_rec_cached(n: i64) -> Pt:
+    if n <= 0:
+        return g_last
+    mk_rec_cached(n - 1)
+
+fn mk_from_keeper(i: i64) -> Pt:
+    mk_global(i)
+
+fn mk_area(i: i64) -> Area:
+    Sq(s: i)
+
+fn mk_v(i: i64) -> V:
+    V(a: i, b: 1)
+
+extern fn ext_pt(i: i64) -> Pt
+
+fn mk_ext(i: i64) -> Pt:
+    ext_pt(i)
 
 ";
 
@@ -354,14 +450,29 @@ fn keeps_argument_of_trait_typed_parameter() {
 }
 
 #[test]
-fn keeps_local_lent_as_method_argument() {
-    // Only receivers and direct-call arguments are lends: `o` of `Pt.plus`
-    // only borrows, but a method argument is not summarized. `p` (the
-    // receiver) is released, `q` is not.
+fn releases_local_lent_as_method_argument() {
+    // `o` of `Pt.plus` only borrows: both the receiver `p` and the method
+    // argument `q` are released.
     assert_eq!(
         jit_frees("        val p = Pt(x: i, y: 1)\n        val q = Pt(x: 0, y: 0)\n        acc = acc + p.plus(q)\n"),
-        1
+        2
     );
+}
+
+#[test]
+fn releases_local_lent_as_its_own_method_argument() {
+    releases("        val p = Pt(x: i, y: 1)\n        acc = acc + p.plus(p)\n");
+}
+
+#[test]
+fn keeps_method_argument_the_method_stores() {
+    // `Pt.adopt` stores its argument in a global.
+    keeps("        val q = Pt(x: i, y: 0)\n        g_last.adopt(q)\n");
+}
+
+#[test]
+fn keeps_method_argument_of_array_receiver() {
+    keeps("        val q = Pt(x: i, y: 0)\n        keep.push(q)\n");
 }
 
 #[test]
@@ -409,5 +520,140 @@ fn summary_marks_only_borrowing_parameters() {
         "Pt.scoped",
     ] {
         assert!(!borrowed(name), "{name} lets its first parameter escape");
+    }
+}
+
+// ---- class factories (todo 611): `val p = mk(i)` ---------------------------
+
+#[test]
+fn releases_factory_literal_result() {
+    releases("        val p = mk(i)\n        acc = acc + p.x + p.y\n");
+}
+
+#[test]
+fn releases_factory_result_lent_on() {
+    releases("        val p = mk(i)\n        acc = acc + p.sum() + take(p)\n");
+}
+
+#[test]
+fn releases_factory_result_as_method_argument() {
+    assert_eq!(
+        jit_frees("        val p = Pt(x: i, y: 1)\n        val q = mk(i)\n        acc = acc + p.plus(q)\n"),
+        2
+    );
+}
+
+#[test]
+fn releases_result_of_local_bound_factory() {
+    releases("        val p = mk_local(i)\n        acc = acc + p.y\n");
+}
+
+#[test]
+fn releases_result_of_forwarding_factory() {
+    releases("        val p = mk_via(i)\n        acc = acc + p.x\n");
+}
+
+#[test]
+fn releases_result_of_recursive_factory() {
+    releases("        val p = mk_rec(i)\n        acc = acc + p.x\n");
+}
+
+#[test]
+fn releases_result_of_branching_factory() {
+    releases("        val p = mk_branch(i)\n        acc = acc + p.y\n");
+}
+
+#[test]
+fn keeps_factory_result_that_escapes_in_the_caller() {
+    keeps("        val p = mk(i)\n        keep.push(p)\n");
+    keeps("        val p = mk(i)\n        stash(p)\n");
+    keeps("        val p = mk(i)\n        g_last = p\n");
+}
+
+#[test]
+fn keeps_result_of_escaping_factories() {
+    for f in [
+        "mk_global",
+        "mk_array",
+        "mk_field",
+        "mk_cached",
+        "mk_registry",
+        "mk_alias",
+        "mk_stash",
+        "mk_keep_method",
+        "mk_adopted",
+        "mk_closure",
+        "mk_rec_cached",
+        "mk_from_keeper",
+        "mk_ext",
+    ] {
+        assert_eq!(
+            jit_frees(&format!("        val p = {f}(i)\n        acc = acc + p.x\n")),
+            0,
+            "{f} result must not be released"
+        );
+    }
+    keeps("        val q = Pt(x: i, y: 0)\n        val p = mk_param(q)\n        acc = acc + p.x\n");
+}
+
+#[test]
+fn keeps_trait_typed_factory_result() {
+    keeps("        val a = mk_area(i)\n        acc = acc + a.area()\n");
+}
+
+#[test]
+fn value_struct_factory_released_once() {
+    // A value-struct result belongs to the returned-struct release only.
+    assert_eq!(jit_frees("        val v = mk_v(i)\n        acc = acc + v.a\n"), 1);
+}
+
+#[test]
+fn interpreter_lane_never_releases_factory_result() {
+    let src = loop_fn("        val p = mk(i)\n        acc = acc + p.x\n");
+    assert_eq!(frees_in(&lower(&src, false), "f"), 0);
+}
+
+#[test]
+fn fresh_object_summary_admits_only_fresh_factories() {
+    let src = format!("{PRELUDE}fn f(n: i64) -> i64:\n    n\n");
+    let mut parser = Parser::new(&src);
+    let ast = parser.parse().expect("parse failed");
+    let hir_module = hir::lower(&ast).expect("hir lower failed");
+    let registry = &hir_module.types;
+    let borrows = crate::mir::lower::object_borrow::compute_object_borrows(
+        &hir_module.functions,
+        registry,
+        &|_| false,
+        &|_, _, _| true,
+    );
+    let fresh = crate::mir::lower::object_borrow::compute_fresh_objects(
+        &hir_module.functions,
+        registry,
+        &|name| name == "ext_pt",
+        &|_| true,
+        &|name, pos, nargs, ty| crate::mir::lower::object_borrow::borrows(&borrows, name, pos, nargs, ty),
+    );
+    for name in ["mk", "mk_local", "mk_via", "mk_rec", "mk_branch"] {
+        assert!(fresh.contains_key(name), "{name} returns a fresh instance");
+    }
+    for name in [
+        "mk_global",
+        "mk_array",
+        "mk_field",
+        "mk_cached",
+        "mk_registry",
+        "mk_alias",
+        "mk_param",
+        "mk_stash",
+        "mk_keep_method",
+        "mk_adopted",
+        "mk_closure",
+        "mk_rec_cached",
+        "mk_from_keeper",
+        "mk_area",
+        "mk_ext",
+        "ext_pt",
+    ] {
+        assert!(!fresh.contains_key(name), "{name} must not be summarized fresh");
     }
 }
