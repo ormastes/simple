@@ -112,6 +112,23 @@ fn _js_compound_base_op(op: text) -> text:
         return ""
     op.slice(0, n - 1)
 
+fn _js_computed_member_key(key_val: JsValue) -> text:
+    match key_val:
+        JsValue.Number(n): "{f64_to_i64(n)}"
+        _: js_to_string(key_val)
+
+fn _js_logical_assign_short_circuits(base_op: text, cur_val: JsValue) -> bool:
+    if base_op == "&&":
+        return not is_truthy(cur_val)
+    if base_op == "||":
+        return is_truthy(cur_val)
+    if base_op == "??":
+        match cur_val:
+            JsValue.Null: return false
+            JsValue.Undefined: return false
+            _: return true
+    false
+
 impl JsInterpreter:
     # Property-store id of a value. Objects and arrays are their own store; a
     # function owns a separate object, allocated on its first property write
@@ -764,17 +781,36 @@ impl JsInterpreter:
         ):
             self._mark_host_dom_mutation()
 
+    me _write_member_value(obj_val: JsValue, property: text, rhs: JsValue):
+        val obj_id = self._js_prop_id_w(obj_val)
+        if obj_id >= 0:
+            self._assign_object_property(obj_id, property, rhs)
+
     # Compound assignment `t op= v` (the parser marks it as value
     # Binary("op=", t, v)). The target's object and key are evaluated ONCE,
     # then re-read and written through Literal nodes, so `a[i++] += 1` runs
     # `i++` once (js_engine_compound_target_double_eval_and_error_identity_2026-12-01).
+    # Short-circuit logical assignments (`&&=`, `||=`, `??=`) return the old
+    # value before evaluating `right` and before calling PutValue.
     me _eval_compound_assignment(target: JsExpression, base_op: text, right: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        val is_logical = base_op == "&&" or base_op == "||" or base_op == "??"
         match target:
             JsExpression.Member(object, property):
                 val obj_val = self.eval_expression(object, env)?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
                 val once = JsExpression.Member(object: JsExpression.Literal(value: obj_val), property: property)
+                if is_logical:
+                    val cur_val = self.eval_expression(once, env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    if _js_logical_assign_short_circuits(base_op, cur_val):
+                        return Ok(cur_val)
+                    val rhs = self.eval_expression(right, env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    self._write_member_value(obj_val, property, rhs)
+                    return Ok(rhs)
                 return self.eval_assignment(once, JsExpression.Binary(op: base_op, left: once, right: right), env)
             JsExpression.ComputedMember(object, property):
                 val obj_val = self.eval_expression(object, env)?
@@ -784,8 +820,30 @@ impl JsInterpreter:
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
                 val once = JsExpression.ComputedMember(object: JsExpression.Literal(value: obj_val), property: JsExpression.Literal(value: key_val))
+                if is_logical:
+                    val cur_val = self.eval_expression(once, env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    if _js_logical_assign_short_circuits(base_op, cur_val):
+                        return Ok(cur_val)
+                    val rhs = self.eval_expression(right, env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)
+                    return Ok(rhs)
                 return self.eval_assignment(once, JsExpression.Binary(op: base_op, left: once, right: right), env)
             JsExpression.Identifier(name):
+                if is_logical:
+                    val cur_val = self.eval_expression(target, env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    if _js_logical_assign_short_circuits(base_op, cur_val):
+                        return Ok(cur_val)
+                    val rhs = self.eval_expression(right, env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    self.env_stack.set_var(env, name, rhs)
+                    return Ok(rhs)
                 # No side effects to repeat; skip building a node per evaluation.
                 val rhs = self.eval_binary(base_op, target, right, env)?
                 if self.control_thrown:
@@ -795,7 +853,7 @@ impl JsInterpreter:
             _:
                 return self.eval_assignment(target, JsExpression.Binary(op: base_op, left: target, right: right), env)
 
-    # Assignment: target = value
+    # Assignment: target = value (evaluate LHS reference before RHS per ES spec).
     me eval_assignment(target: JsExpression, value: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         match value:
             JsExpression.Binary(op, left, right):
@@ -803,34 +861,39 @@ impl JsInterpreter:
                 if base_op != "":
                     return self._eval_compound_assignment(target, base_op, right, env)
             _: pass_dn
-        val rhs = self.eval_expression(value, env)?
-        # A throw in the right-hand side aborts the assignment.
-        if self.control_thrown:
-            return Ok(JsValue.Undefined)
 
         match target:
             JsExpression.Identifier(name):
+                val rhs = self.eval_expression(value, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
                 self.env_stack.set_var(env, name, rhs)
                 return Ok(rhs)
             JsExpression.Member(object, property):
-                val obj_id = self._js_prop_id_w(self.eval_expression(object, env)?)
-                if obj_id >= 0:
-                    self._assign_object_property(obj_id, property, rhs)
+                val obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val rhs = self.eval_expression(value, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                self._write_member_value(obj_val, property, rhs)
                 return Ok(rhs)
             JsExpression.ComputedMember(object, property):
                 val obj_val = self.eval_expression(object, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
                 val key_val = self.eval_expression(property, env)?
-                val obj_id = self._js_prop_id_w(obj_val)
-                if obj_id >= 0:
-                    var key_str = js_to_string(key_val)
-                    match key_val:
-                        JsValue.Number(n):
-                            key_str = "{f64_to_i64(n)}"
-                        _:
-                            pass_dn
-                    self._assign_object_property(obj_id, key_str, rhs)
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                val rhs = self.eval_expression(value, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
+                self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)
                 return Ok(rhs)
             _:
+                val rhs = self.eval_expression(value, env)?
+                if self.control_thrown:
+                    return Ok(JsValue.Undefined)
                 self.logger.warn("Invalid assignment target")
                 return Ok(rhs)
 
