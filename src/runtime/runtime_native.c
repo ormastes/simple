@@ -15793,7 +15793,7 @@ int64_t rt_io_file_read_all(int64_t fd) {
                     off_t offset = lseek((int)fd, 0, SEEK_CUR);
                     if (offset >= 0 && offset < st.st_size) {
                         uint64_t remaining = (uint64_t)(st.st_size - offset);
-                        if (remaining >= cap && remaining < 16 * 1024 * 1024 - len) {
+                        if (remaining >= cap && remaining < 64 * 1024 * 1024 - len) {
                             planned_length = len + (size_t)remaining;
                             next_cap = planned_length + 1;
                         }
