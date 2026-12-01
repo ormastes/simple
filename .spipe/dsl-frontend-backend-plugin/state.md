@@ -33,7 +33,7 @@ feature
 
 ## Phase Checklist
 - [x] 1-dev — 2026-12-01 (plan doc saved verbatim)
-- [ ] 2-research — re-verify plan section 2 rows at current tip (M0)
+- [x] 2-research — 2026-12-01 M0 source inventory: `doc/01_research/compiler/dsl_plugin/m0_inventory_2026-12-01.md` (binary baselines still open)
 - [ ] 3/4-arch+design — plan doc covers; per-milestone deltas recorded below
 - [ ] 5-implement — one PR per milestone slice, each wiring a real consumer
 - [ ] 6-refactor
@@ -43,12 +43,12 @@ feature
 ## Milestones
 | M | Status | PRs | Notes |
 |---|---|---|---|
-| M0 | open | | inventory + baseline |
-| M1 | open | | |
+| M0 | partial | #13397 (plan) | source inventory done; link maps, startup/RSS/compile baselines and CUDA produced-export check need a built full CLI (resume: after Phase 4 CLI deploy) |
+| M1 | in progress | #13463 | slice 1: generic BlockRegistry contract no longer imports concrete providers (default_composition.spl owns them + the global registry); next: SessionBlockCatalog production consumer |
 | M2 | open | | |
 | M3 | open | | |
 | M4 | open | | |
 | M5 | open | | |
-| M6 | open | | |
-| M7 | open | | |
+| M6 | in progress | #13449 | C bridge matches targets_wire (canonical <len>:<bytes>); remaining: loader.spl:62-76 still projects the descriptor from the request (Simple-side actual-descriptor transport) |
+| M7 | in progress | #13419 (landed) | slice 1 landed: one region-kind table (parser, outline, W-STR-BRACE-001); next: shs extension table, backend alias table + CUDA entry |
 | M8 | open | | needs cross-host closure/perf rows |

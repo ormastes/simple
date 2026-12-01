@@ -16,6 +16,8 @@ use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR,
 use std.js.engine.runtime.{NATIVE_UINT8_ARRAY_SUBARRAY, NATIVE_SET_IMMEDIATE, NATIVE_CLEAR_IMMEDIATE, NATIVE_SET_TIMEOUT, NATIVE_CLEAR_TIMEOUT, NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_WEBASSEMBLY_COMPILE_CATCH, NATIVE_WEBASSEMBLY_COMPILE_THEN, NATIVE_WEBASSEMBLY_EXPORT_FUNCTION, NATIVE_WEBASSEMBLY_INSTANTIATE_THEN}
 use std.js.node.buffer_module.{buffer_byteLength}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE}
+use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use std.js.builtins.array.{array_isArray, array_from_values}
 
@@ -30,6 +32,12 @@ impl JsInterpreter:
     # ── JsExpression evaluation ────────────────────────────────────────────
 
     me eval_expression(expr: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        # Inside a coroutine leaf, at the leaf's own call depth: memoize so a
+        # resumed statement does not evaluate its finished parts again.
+        if self.co_memo_stack == self.call_stack.len():
+            if not self.co_memo_reentry:
+                return self._co_memo_eval(expr, env)
+            self.co_memo_reentry = false
         val env_count = self.env_stack.next_id
         if env_count != self.execution_env_seen:
             self._charge_new_scopes()
@@ -758,6 +766,15 @@ impl JsInterpreter:
 
     # Unary operators
     me eval_unary(op: text, operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        # Coroutine suspension points (jobs/coroutine.spl).
+        if op == "await":
+            return self.eval_await(operand, env)
+        if op == "yield":
+            return self.eval_yield(operand, env)
+        if op == "yield*":
+            return self.eval_yield_star(operand, env)
+        if op == "for-await":
+            return Err(js_script_error("SyntaxError: for await is only valid in async functions"))
         if op == "typeof":
             match operand:
                 JsExpression.Identifier(name):
@@ -886,13 +903,6 @@ impl JsInterpreter:
         # branches below inspect it: `q[i++].toString()` bumps i once.
         var recv_ready = false
         var recv_val = JsValue.Undefined
-
-        if is_member and member_method == "cwd":
-            match member_obj_expr:
-                JsExpression.Identifier(obj_name):
-                    if obj_name == "process" and self.node_compat_enabled:
-                        return Ok(JsValue.String(v: "/"))
-                _: pass_dn
 
         if is_member and member_method == "byteLength":
             var byte_length_global = false
@@ -1658,6 +1668,9 @@ impl JsInterpreter:
             if callee_obj_name_f == "Array":
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
+                    match self.spread_iterable_values(arg)?:
+                        Some(values): return Ok(JsValue.Array(id: self.object_store.create_array_from(values)))
+                        None: pass_dn
                     val arg_id = self._js_prop_id(arg)
                     if arg_id >= 0:
                         val arr_len = self.object_store.array_length(arg_id)
@@ -1838,6 +1851,9 @@ impl JsInterpreter:
                     if err_proto >= 0:
                         return Ok(self._construct_builtin_error(fn_id, err_proto, arg_vals))
                     val js_fn = self.functions[fn_id]
+                    # A compiled function runs on the bytecode tier (bytecode_tier.spl).
+                    if self._bytecode_index(fn_id) >= 0:
+                        return self._invoke_function_with_this(fn_id, arg_vals, env, this_val_for_call)
                     # Create function scope from closure env
                     val fn_env = self.env_stack.create_env(js_fn.closure_env)
                     val functions_before = self.functions.len()
@@ -1861,6 +1877,12 @@ impl JsInterpreter:
                     if is_member:
                         this_val = this_val_for_call
                     self.env_stack.define_var(fn_env, "this", this_val)
+
+                    # async function / generator: the call returns a promise
+                    # or generator object; the body runs as a coroutine.
+                    val co_kind = js_coroutine_kind(js_fn.body)
+                    if co_kind != JS_CO_NONE:
+                        return Ok(self._co_start(co_kind, fn_id, fn_env, this_val))
 
                     # Push call frame
                     if self.js_nesting >= JS_MAX_CALL_NESTING:

@@ -109,6 +109,19 @@ and must not import the hosted capsule. Enforced by
 `scripts/check/check-sosix-capsule-boundaries.shs`. Feature wiki:
 `doc/00_llm_process/feature_expert/sosix_runtime_unification/skill.md`.
 
+Actors: one runtime, `std.nogc_async_mut.actor` (`HandlerTable`, `spawn`/`spawn_on`,
+`get_scheduler`); `actors/` was retired (async unify R4). Dispatch stamps
+`std.log`'s context with the actor id per handler call. Library code calls
+`spawn_on(get_scheduler(), ...)`: a bare imported `spawn(...)` can bind to the
+language builtin (`imported_spawn_binds_language_builtin_in_run_2026-12-01`).
+Trap: importing through the `std.nogc_async_mut.actor` facade gave
+`process_set/manager.spl` a second `_next_actor_id`, so its cast actors
+reused live ids (`actor_facade_bare_export_loads_second_module_copy_2026-12-01`).
+Library code imports `actor.actor` / `actor.spawn` / `actor.scheduler`
+directly. Actor-mode `cast` drives the global scheduler on the caller stack
+and fails closed if its message is still queued when the
+scheduler stops making progress.
+
 ## Lockless by default (added 2026-11-04)
 
 Concurrency is lockless by default. Use immutable or content-addressed values,
@@ -159,6 +172,13 @@ that cell; `state` is only the construction-time admission snapshot.
 `HostJoinSet` owns a single-threaded `HostRuntime` and drives it from
 `try_join_next`.
 
+JS engine tiers (async unify R6): the only engine is
+`std.nogc_sync_mut.js.engine`. Every `interpreter*.spl` under
+`gc_async_mut/js/engine/` and `nogc_async_mut/js/engine/` is a one-line
+`export use` mirror; never add bodies there (an `impl JsInterpreter` in a
+mirror attaches methods to the canonical class). `engine_tier_mirror_spec`
+pins this.
+
 `HostRuntime.multi_threaded(n)` (2026-12-01): each task body runs on its own
 OS thread via `thread_spawn`, at most `n` in flight (`HostWorkerBudget`); the
 scheduled poll stays on the owner thread and self-wakes until the worker is
@@ -169,11 +189,29 @@ NOT visible to the caller — return the value through the handle
 (`lambda_private_fn_visibility_at_callee_2026-11-12`; `_host_run_publish` is
 `pub` for that reason). The scheduler's work-stealing queues are still unused.
 Cancelling a task whose worker runs: the spawn registers a task cleanup that
-detaches the worker and frees its slot (`_host_worker_release`); a waiting poll
-yields, then sleeps 1 ms per poll after 64 empty polls.
+detaches the worker into `HostWorkerBudget.detached`, where it still counts
+against `n` until a later poll joins it (live OS threads never exceed `n`).
+The slot is freed before `join()`, so a raising body does not leak it. Tasks
+that find every slot taken park on `waiters` and a freed slot wakes one (a
+parked task cancelled before its poll hands the wake on; detached workers are
+reaped with `free()`, never `join()`, which would re-raise a panicked body)
+(200 x 5 ms tasks on 2 workers: 6.6 s -> 1.3 s); one backoff counter on the
+budget yields, then sleeps 1 ms once per `n` empty polls after 64. Trap: a
+worker `panic` reaches the joiner as a non-panic error, so `expect_panic`
+cannot pin it (`worker_thread_panic_escapes_spec_catch_panic_2026-12-01`).
 
 ## Browser script pump
 
 The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
 (`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
 Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.
+
+`async_core` is the import point for `Poll` / `CancellationToken` and their
+helpers (async unify R5a): `use std.<tier>_async_mut.async_core.{Poll,
+poll_unwrap, poll_is_ready, CancellationToken, cancellation_token_new,
+cancellation_registry_capacity, cancellation_registry_live_count}`. It
+re-exports the legacy `async/` module, so there is one cancellation registry
+(`async_core_reexport_spec`). Trap: a spec importing a name a module does NOT
+export still passes (test private exemption; only a `[use-warning]` line in
+the log), while `bin/simple run` fails with "private fn ... is not visible" —
+prove a new re-export with a `run` probe, not only a spec.

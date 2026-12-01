@@ -1,8 +1,9 @@
 """
 ## Purpose and audience
-Exercises the actor dispatch machinery in `std.nogc_async_mut.actors.actor` —
+Exercises the actor dispatch machinery in `std.nogc_async_mut.actor` (`actor`, `mailbox`, `spawn`, `scheduler`) —
 HandlerTable registration and dispatch, ActorRef identity and reply
-addressing, and Mailbox queueing with drop-oldest back-pressure. Audience:
+addressing, and ActorMailbox queueing with reject-newest bounded admission, and the
+per-actor log context set around each dispatch. Audience:
 maintainers of the actor runtime, the process manager lanes, and the sosix
 service code that dispatches through these tables.
 ## Operator workflow
@@ -10,15 +11,14 @@ Run this file alone with the seed runner:
 `./src/compiler_rust/target/bootstrap/simple run test/01_unit/lib/nogc_async_mut/actor_dispatch_spec.spl`
 ## Compatibility and limitations
 Dispatch is exercised through the synchronous HandlerTable.dispatch path, which
-is the same path call() and the scheduler tick use; full mailbox-drain
-scheduling under ActorRuntime.run is not exercised here. Mailbox scenarios
-construct Mailbox values directly so back-pressure is observable without a
+is the same path call() and the scheduler tick use; the log-context scenario drains the global
+ActorScheduler. Mailbox scenarios construct ActorMailbox values directly so back-pressure is observable without a
 running scheduler loop.
 ## Verification guidance and troubleshooting
 A dispatch failure means handler lookup or result wrapping drifted in
 actor.spl; a mailbox failure means the queue or back-pressure contract moved.
 Rerun the file alone and compare the failing expect against
-`src/lib/nogc_async_mut/actors/actor.spl`. A "rejects" scenario failing means
+`src/lib/nogc_async_mut/actor/`. A "rejects" scenario failing means
 unknown methods crash or mis-route instead of returning the typed
 MethodNotFound error — treat that as blocking.
 """
@@ -29,16 +29,11 @@ MethodNotFound error — treat that as blocking.
 # @manual_section: actor_dispatch_machinery
 
 use std.spec.step
-use std.nogc_async_mut.actors.actor.{
-    ActorId,
-    DispatchResult,
-    DispatchStatus,
-    HandlerTable,
-    Mailbox,
-    Message,
-    make_handlers,
-    spawn_actor
-}
+use std.nogc_async_mut.actor.actor.{HandlerTable}
+use std.nogc_async_mut.actor.mailbox.{ActorMailbox, ActorMessage}
+use std.nogc_async_mut.actor.spawn.{spawn}
+use std.nogc_async_mut.actor.scheduler.{get_scheduler}
+use std.log.{log_context_snapshot}
 
 fn handler_greet(args: [text]) -> text:
     if args.is_empty():
@@ -53,12 +48,15 @@ fn handler_upper(args: [text]) -> text:
 fn handler_lower(args: [text]) -> text:
     "lower_result"
 
+fn handler_log_actor(args: [text]) -> text:
+    log_context_snapshot().actor_id.to_text()
+
 describe "HandlerTable dispatch":
     it "creates an empty handler table that resolves no methods":
         # @req REQ-ACTOR-DISPATCH-001
         # @capture(statistics): empty-table dispatch verdict retained as evidence
         step("Dispatch against a handler table with no registrations")
-        var ht = make_handlers()
+        var ht = HandlerTable.new()
         val result = ht.dispatch("anything", [])
         expect(result.is_ok()).to_equal(false)  # oracle: an empty table has no handler to resolve
 
@@ -66,7 +64,7 @@ describe "HandlerTable dispatch":
         # @req REQ-ACTOR-DISPATCH-001
         # @capture(statistics): dispatched handler result retained as evidence
         step("Register a greeting handler and dispatch to it by name")
-        var ht = make_handlers()
+        var ht = HandlerTable.new()
         ht.register("greet", handler_greet)
         val result = ht.dispatch("greet", ["Bob"])
         expect(result.is_ok()).to_equal(true)  # oracle: the registered method must resolve
@@ -76,7 +74,7 @@ describe "HandlerTable dispatch":
         # @req REQ-ACTOR-DISPATCH-001
         # @capture(statistics): per-method routing results retained as evidence
         step("Register two handlers and dispatch each method once")
-        var ht = make_handlers()
+        var ht = HandlerTable.new()
         ht.register("upper", handler_upper)
         ht.register("lower", handler_lower)
         val upper = ht.dispatch("upper", ["loud"])
@@ -88,7 +86,7 @@ describe "HandlerTable dispatch":
         # @req REQ-ACTOR-DISPATCH-001
         # @capture(statistics): not-found error text retained as evidence
         step("Dispatch a method name that was never registered")
-        var ht = make_handlers()
+        var ht = HandlerTable.new()
         ht.register("greet", handler_greet)
         val result = ht.dispatch("no_such_method", [])
         expect(result.is_ok()).to_equal(false)  # oracle: an unregistered method must not resolve
@@ -98,7 +96,7 @@ describe "HandlerTable dispatch":
         # @req REQ-ACTOR-DISPATCH-001
         # @capture(statistics): replacement dispatch result retained as evidence
         step("Register two handlers under one name and dispatch it")
-        var ht = make_handlers()
+        var ht = HandlerTable.new()
         ht.register("greet", handler_upper)
         ht.register("greet", handler_greet)
         val result = ht.dispatch("greet", ["World"])
@@ -109,69 +107,94 @@ describe "ActorRef and mailbox":
         # @req REQ-ACTOR-DISPATCH-002
         # @capture(statistics): spawned actor ids retained as evidence
         step("Spawn two actors from the same handler table")
-        var ht = make_handlers()
+        var ht = HandlerTable.new()
         ht.register("greet", handler_greet)
-        val first = spawn_actor(ht)
-        val second = spawn_actor(ht)
-        expect(first.get_id()).to_not_equal(second.get_id())  # oracle: the runtime must never hand out a duplicate actor id
+        val first = spawn(ht)
+        val second = spawn(ht)
+        expect(first.get_id()).to_not_equal(second.get_id())  # oracle: the scheduler must never hand out a duplicate actor id
 
-    it "returns a distinct reply address for each ask":
+    it "returns a distinct reply id for each ask":
         # @req REQ-ACTOR-DISPATCH-002
-        # @capture(statistics): ask reply addresses retained as evidence
-        step("Ask the same actor twice and compare the reply addresses")
-        var ht = make_handlers()
+        # @capture(statistics): ask reply ids retained as evidence
+        step("Ask the same actor twice and compare the reply ids")
+        var ht = HandlerTable.new()
         ht.register("greet", handler_greet)
-        val ref = spawn_actor(ht)
+        val ref = spawn(ht)
         val reply_a = ref.ask("greet", ["a"])
         val reply_b = ref.ask("greet", ["b"])
-        expect(reply_a.value).to_not_equal(reply_b.value)  # oracle: every request gets its own fresh reply address
+        expect(reply_a).to_not_equal(reply_b)  # oracle: every request gets its own fresh reply id
+        expect(ref.cancel_ask(reply_a)).to_be(true)
+        expect(ref.cancel_ask(reply_b)).to_be(true)
 
     it "delivers fire-and-forget messages to the actor mailbox":
         # @req REQ-ACTOR-DISPATCH-002
         # @capture(statistics): delivered message method names retained as evidence
         step("Send a fire-and-forget message to a spawned actor")
-        var ht = make_handlers()
+        var ht = HandlerTable.new()
         ht.register("greet", handler_greet)
-        val ref = spawn_actor(ht)
-        ref.send("greet", ["queue"])
-        expect(ref.mailbox.queue.len()).to_equal(1)  # oracle: send enqueues exactly one message
-        expect(ref.mailbox.queue[0].method).to_equal("greet")  # oracle: the queued message carries the dispatched method name
+        val ref = spawn(ht)
+        expect(ref.send("greet", ["queue"])).to_be(true)  # oracle: bounded admission accepts the message
+        expect(ref.has_messages()).to_be(true)  # oracle: send enqueues the message on the actor
+        match get_scheduler().get_actor(ref.get_id()):
+            case Some(act):
+                expect(act.mailbox.len()).to_equal(1)  # oracle: send enqueues exactly one message
+                match act.mailbox.dequeue():
+                    case Some(msg): expect(msg.method).to_equal("greet")  # oracle: the queued message carries the method name
+                    case None: expect("queued message").to_equal("present")
+            case None: expect("spawned actor").to_equal("registered")
 
-    it "applies drop-oldest back-pressure when the mailbox fills":
+    it "rejects the newest message when the mailbox is full":
         # @req REQ-ACTOR-DISPATCH-003
         # @capture(statistics): post-back-pressure queue contents retained as evidence
-        step("Push three messages into a capacity-two mailbox")
-        var mb = Mailbox.new(2)
-        mb.push(Message(method: "first", args: [], reply_to: nil))
-        mb.push(Message(method: "second", args: [], reply_to: nil))
-        mb.push(Message(method: "third", args: [], reply_to: nil))
-        expect(mb.queue.len()).to_equal(2)  # oracle: capacity is never exceeded
-        expect(mb.queue[0].method).to_equal("second")  # oracle: the oldest message was dropped to admit the newest
+        step("Enqueue three messages into a capacity-two mailbox")
+        var mb = ActorMailbox.new(2)
+        expect(mb.enqueue(ActorMessage.fire_and_forget("first", []))).to_be(true)
+        expect(mb.enqueue(ActorMessage.fire_and_forget("second", []))).to_be(true)
+        expect(mb.enqueue(ActorMessage.fire_and_forget("third", []))).to_be(false)  # oracle: bounded admission rejects the overflow
+        expect(mb.len()).to_equal(2)  # oracle: capacity is never exceeded
+        match mb.dequeue():
+            case Some(msg): expect(msg.method).to_equal("first")  # oracle: admitted messages are kept, the rejected one is not
+            case None: expect("first message").to_equal("present")
 
-    it "pops messages in arrival order and drains to nil":
+    it "dequeues messages in arrival order and drains to None":
         # @req REQ-ACTOR-DISPATCH-003
-        # @capture(statistics): pop sequence results retained as evidence
-        step("Push two messages, pop them, and drain past the end")
-        var mb = Mailbox.new(4)
-        mb.push(Message(method: "alpha", args: [], reply_to: nil))
-        mb.push(Message(method: "beta", args: [], reply_to: nil))
-        val first = mb.pop()
-        val second = mb.pop()
-        expect(first.?.method).to_equal("alpha")  # oracle: the earliest message pops first
-        expect(second.?.method).to_equal("beta")  # oracle: FIFO order is preserved across pops
-        expect(mb.pop()).to_be_nil()  # oracle: an exhausted mailbox reports absence instead of crashing
+        # @capture(statistics): dequeue sequence results retained as evidence
+        step("Enqueue two messages, dequeue them, and drain past the end")
+        var mb = ActorMailbox.new(4)
+        mb.enqueue(ActorMessage.fire_and_forget("alpha", []))
+        mb.enqueue(ActorMessage.fire_and_forget("beta", []))
+        val first = mb.dequeue()
+        val second = mb.dequeue()
+        match first:
+            case Some(msg): expect(msg.method).to_equal("alpha")  # oracle: the earliest message dequeues first
+            case None: expect("alpha").to_equal("present")
+        match second:
+            case Some(msg): expect(msg.method).to_equal("beta")  # oracle: FIFO order is preserved
+            case None: expect("beta").to_equal("present")
+        expect(mb.dequeue().is_none()).to_be(true)  # oracle: an exhausted mailbox reports absence instead of crashing
+
+    it "stamps the actor id into the log context only while its handler runs":
+        # @req REQ-ACTOR-DISPATCH-002
+        # @capture(statistics): log-context actor id seen by the handler retained as evidence
+        step("Ask a handler that reports the log-context actor id")
+        var ht = HandlerTable.new()
+        ht.register("whoami", handler_log_actor)
+        val ref = spawn(ht)
+        val outer = log_context_snapshot().actor_id
+        match ref.ask_sync("whoami", []):
+            case Some(seen): expect(seen).to_equal(ref.get_id().to_text())  # oracle: dispatch stamps the dispatching actor's id
+            case None: expect("whoami reply").to_equal("present")
+        expect(log_context_snapshot().actor_id).to_equal(outer)  # oracle: the outer context is restored after dispatch
 
 describe "Message reply addressing":
     it "keeps plain fire-and-forget messages reply-free":
         # @req REQ-ACTOR-DISPATCH-002
         # @capture(statistics): reply-free message verdict retained as evidence
-        step("Construct a message without a reply address")
-        val msg = Message(method: "work", args: [], reply_to: nil)
-        expect(msg.reply_to.?).to_equal(false)  # oracle: fire-and-forget messages carry no reply address
+        step("Construct a message without a reply id")
+        expect(ActorMessage.fire_and_forget("work", []).expects_reply()).to_equal(false)  # oracle: fire-and-forget messages carry no reply id
 
-    it "binds a reply address when the caller asks for one":
+    it "binds a reply id when the caller asks for one":
         # @req REQ-ACTOR-DISPATCH-002
         # @capture(statistics): reply-bound message verdict retained as evidence
-        step("Construct a message carrying a fresh reply address")
-        val msg = Message(method: "work", args: [], reply_to: Some(ActorId.new()))
-        expect(msg.reply_to.?).to_equal(true)  # oracle: a request message must carry its reply address
+        step("Construct a message carrying a reply id")
+        expect(ActorMessage.with_reply("work", [], 7).expects_reply()).to_equal(true)  # oracle: a request message must carry its reply id

@@ -1490,6 +1490,12 @@ pub(crate) fn evaluate_method_call(
                     }
                 }
 
+                // A static of the enum is registered as `Enum__m`: dispatch it like
+                // `Enum__m(..)` so every overload is scored, not the first by name.
+                if let Some(mangled) = super::interpreter_call::mangled_static_name(enum_name, method, functions) {
+                    return super::interpreter_call::evaluate_identifier_user_call(&mangled, args, env, functions, classes, enums, impl_methods);
+                }
+
                 // Check if it's a static method on the enum (declared inline in
                 // the enum body, e.g. `enum E: ... static fn make() -> E: ...`).
                 for m in &enum_def.methods {

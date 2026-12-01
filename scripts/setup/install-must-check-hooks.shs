@@ -1,32 +1,53 @@
 #!/bin/sh
-# Install/check the local mandatory pre-push dispatcher on Unix-like hosts.
+# Install/check the local mandatory pre-push dispatcher (and optional workspace
+# pre-commit / post-checkout hooks) on Unix-like hosts.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd -P)
 SOURCE="$ROOT/scripts/hooks/pre-push-worktree-launcher"
 DISPATCHER="$ROOT/scripts/hooks/pre-push"
 MODE=check
+WORKSPACE_HOOKS=0
 
-case "${1:---check}" in
-    --check) MODE=check ;;
-    --install|--apply) MODE=install ;;
-    -h|--help)
-        echo "usage: sh scripts/setup/install-must-check-hooks.shs [--check|--install]"
-        exit 0 ;;
-    *) echo "install-must-check-hooks: unknown argument $1" >&2; exit 2 ;;
-esac
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --check) MODE=check ;;
+        --install|--apply) MODE=install ;;
+        --workspace-hooks|--all-hooks) WORKSPACE_HOOKS=1 ;;
+        -h|--help)
+            echo "usage: sh scripts/setup/install-must-check-hooks.shs [--check|--install] [--workspace-hooks]"
+            exit 0 ;;
+        *) echo "install-must-check-hooks: unknown argument $1" >&2; exit 2 ;;
+    esac
+    shift
+done
 
 HOOKS_DIR=$(git -C "$ROOT" rev-parse --git-path hooks 2>/dev/null) || {
     echo "install-must-check-hooks: not a Git worktree" >&2; exit 2;
 }
 case "$HOOKS_DIR" in /*|[A-Za-z]:/*|[A-Za-z]:\\*) : ;; *) HOOKS_DIR="$ROOT/$HOOKS_DIR" ;; esac
+
+# Respect custom core.hooksPath: never overwrite a foreign hook manager silently.
+CUSTOM_HOOKS_PATH=$(git -C "$ROOT" config --get core.hooksPath 2>/dev/null || true)
+if [ -n "$CUSTOM_HOOKS_PATH" ]; then
+    case "$CUSTOM_HOOKS_PATH" in
+        /*|[A-Za-z]:/*|[A-Za-z]:\\*) HOOKS_DIR="$CUSTOM_HOOKS_PATH" ;;
+        *) HOOKS_DIR="$ROOT/$CUSTOM_HOOKS_PATH" ;;
+    esac
+fi
+
 DEST="$HOOKS_DIR/pre-push"
 
+is_current_file() {
+    _src="$1"; _dst="$2"
+    [ -e "$_dst" ] || return 1
+    _dest_real=$(readlink -f "$_dst" 2>/dev/null || printf '%s' "$_dst")
+    _src_real=$(readlink -f "$_src" 2>/dev/null || printf '%s' "$_src")
+    [ "$_dest_real" = "$_src_real" ] || cmp -s "$_src" "$_dst"
+}
+
 is_current() {
-    [ -e "$DEST" ] || return 1
-    _dest_real=$(readlink -f "$DEST" 2>/dev/null || printf '%s' "$DEST")
-    _src_real=$(readlink -f "$SOURCE" 2>/dev/null || printf '%s' "$SOURCE")
-    [ "$_dest_real" = "$_src_real" ] || cmp -s "$SOURCE" "$DEST"
+    is_current_file "$SOURCE" "$DEST"
 }
 
 is_legacy_canonical() {
@@ -34,13 +55,6 @@ is_legacy_canonical() {
     _dest_real=$(readlink -f "$DEST" 2>/dev/null || printf '%s' "$DEST")
     _legacy_real=$(readlink -f "$ROOT/scripts/check/pre-push-conflict-tree-guard.shs" 2>/dev/null || printf '%s' "$ROOT/scripts/check/pre-push-conflict-tree-guard.shs")
     _dispatcher_real=$(readlink -f "$DISPATCHER" 2>/dev/null || printf '%s' "$DISPATCHER")
-    # An OLDER copy of THIS repo's own launcher must count as canonical too.
-    # It did not before, so editing the launcher made this installer preserve the
-    # previously-installed launcher as $DEST.local — and scripts/hooks/pre-push
-    # CHAINS $DEST.local, while the launcher execs that same dispatcher. That is
-    # an infinite hook recursion, bounded only by the OLDGUARD_DEPTH sentinel.
-    # Matching the identity marker (rather than cmp against the current bytes)
-    # is what makes this survive future edits to the launcher.
     [ "$_dest_real" = "$_legacy_real" ] ||
         [ "$_dest_real" = "$_dispatcher_real" ] ||
         cmp -s "$ROOT/scripts/check/pre-push-conflict-tree-guard.shs" "$DEST" ||
@@ -48,9 +62,45 @@ is_legacy_canonical() {
         grep -q '^# simple-repo-managed-hook: pre-push-worktree-launcher$' "$DEST" 2>/dev/null
 }
 
+install_managed_hook() {
+    _h_name="$1"
+    _h_src="$2"
+    _h_marker="$3"
+    _h_dst="$HOOKS_DIR/$_h_name"
+
+    [ -f "$_h_src" ] || return 0
+    if is_current_file "$_h_src" "$_h_dst" && [ -x "$_h_dst" ]; then
+        return 0
+    fi
+    if [ -e "$_h_dst" ]; then
+        if grep -q "^# simple-repo-managed-hook: $_h_marker$" "$_h_dst" 2>/dev/null; then
+            rm -f "$_h_dst"
+        elif [ -e "$_h_dst.local" ]; then
+            echo "install-must-check-hooks: refusing to overwrite existing $_h_dst.local" >&2
+            return 1
+        else
+            mv "$_h_dst" "$_h_dst.local"
+            echo "install-must-check-hooks: preserved existing $_h_name hook as $_h_dst.local"
+        fi
+    fi
+    chmod +x "$_h_src"
+    rm -f "$_h_dst.new"
+    cp "$_h_src" "$_h_dst.new"
+    chmod +x "$_h_dst.new"
+    mv -f "$_h_dst.new" "$_h_dst"
+}
+
 if [ "$MODE" = check ]; then
     if is_current && [ -x "$DEST" ]; then
         echo "must-check pre-push hook: INSTALLED"
+        if [ "$WORKSPACE_HOOKS" -eq 1 ]; then
+            if is_current_file "$ROOT/scripts/hooks/post-checkout" "$HOOKS_DIR/post-checkout" && [ -x "$HOOKS_DIR/post-checkout" ]; then
+                echo "workspace post-checkout hook: INSTALLED"
+            else
+                echo "workspace post-checkout hook: NOT INSTALLED OR OUTDATED"
+                exit 1
+            fi
+        fi
         exit 0
     fi
     echo "must-check pre-push hook: NOT INSTALLED OR OUTDATED"
@@ -79,3 +129,8 @@ is_current && [ -x "$DEST" ] || {
     exit 1
 }
 echo "must-check pre-push hook: INSTALLED"
+
+if [ "$WORKSPACE_HOOKS" -eq 1 ]; then
+    install_managed_hook "post-checkout" "$ROOT/scripts/hooks/post-checkout" "post-checkout-worktree-reconciler"
+    echo "workspace post-checkout hook: INSTALLED"
+fi

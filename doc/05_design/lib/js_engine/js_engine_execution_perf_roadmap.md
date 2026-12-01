@@ -4,13 +4,13 @@ Engine: `src/lib/nogc_sync_mut/js/engine/` (`JsInterpreter`, used by the browser
 
 Read first: `doc/05_design/ui/web/simple_web_shared_execution.md` (owner decisions D01 to D14; D02 binds this roadmap) and `doc/05_design/compiler/jit/shared_hotspot_execution_service.md` (the shared hot-spot service and the seed IR entry, section 8).
 Goal set by the owner: at most 2x slower than Chromium V8.
-Status 2026-12-01: 150x to 1,700x slower than a cold V8 run on the micro-benchmarks below, and about 5,000x on a long hot run. Steps 1 and 2 are in two PRs, steps 3 and 5 in two more; the rest is planned here.
+Status 2026-12-01: steps 1 to 5 are merged. The first bytecode increment (steps 6 and 7) is in review: inside compiled functions a loop is about 73x slower than a cold V8 run and a call about 140x to 220x; code the compiler does not accept yet stays on the tree-walker at 150x to 1,700x.
 
 ## Where the time goes
 
 The engine is a tree-walking interpreter over `JsStatement` / `JsExpression` enums.
 It is written in Simple and the seed JIT-compiles it: a `simple run` of the bench harness prints no `[jit-fallback]` line, and the interpreter sampler (`SIMPLE_INTERP_SAMPLE=1`) records no interpreted frame.
-`simple test` runs each spec file as a `simple run <spec>` child, so specs execute in the same mode.
+`simple test` runs each spec file as a `simple run <spec>` child. A spec that reads `error.message` from an untyped `Err` fails JIT lowering and drops to the seed interpreter (`[jit-fallback] ... struct ANY field message`), which is about 45 times slower; most engine specs do, so a spec is not a benchmark and must not burn the default step budget.
 Under `SIMPLE_EXECUTION_MODE=interpret` the same engine is about 45 times slower: 152 µs per empty loop iteration against 3.3 µs, and about 0.4 ms per call. That mode matches the 60 µs per iteration and 0.5 ms per call reported before this work.
 Simple code itself is V8-class (fib(35) 0.13 s against 0.1 s in node), so the gap is the engine's execution model.
 
@@ -172,7 +172,43 @@ How far each tier can get, stated plainly:
 - **Bytecode (step 7)** can approach V8 `--jitless` to within a small factor, which on these benchmarks is about as fast as V8 cold.
 - **A compiling tier (step 8)** is required for the goal on hot loops.
 
-## Steps 6 and 7: design (not started)
+## Steps 6 and 7: first increment (in review)
+
+`bytecode_tier.spl` compiles a function to a register bytecode on its first call; `JsInterpreter._bytecode_run` executes it.
+A function is compiled when it is a plain function that closes over the global scope and its body uses only: `var`, expression statements, `return`, `if`/`else`, `while`, blocks; and in expressions literals, locals, binary and unary operators, `&&` / `||`, the ternary, assignment to a local, a global or a member, `++` / `--` on a local, member and index reads, and calls.
+Everything else (`for`, `break`, `try`, `this`, `arguments`, closures, `let`/`const`) leaves the whole function on the tree-walker (todo 597).
+
+How it stays the same language:
+
+- Locals live in registers. Any sub-expression that names no local is handed to the tree-walker unchanged and evaluated in the global scope, so name lookup, builtins dispatched by name and host objects behave as before.
+- Two numbers take an inline path for `+ - * < <= > >=`. Every other operand pair calls `eval_binary` with the values wrapped as literals, so coercion has one implementation.
+- A call to another compiled function runs inside the machine. Any other call goes through `eval_call`.
+- Every instruction costs one watchdog step and a call costs `JS_SCOPE_STEP_COST`, as on the tree-walker.
+- A compiled call creates no `Environment` and no call frame.
+
+Measured in one process per run, both tiers on the same scripts, seed `f43f68c218e` (sha256 `f5e6d28e…822a`), `simple run` (JIT), host load 31 to 37. `execute()` time in ms, three runs, median in bold.
+
+| script (inside a function) | tree-walker | bytecode | change | V8 | bytecode / V8 |
+|---|---|---|---|---|---|
+| 200,000 × `s = s + i` in a `while` | 3149 1619 1590 (**1619**) | 274 227 223 (**227**) | 7.1x faster | 3.1 | 73x |
+| 50,000 × `s = s + g(i)` | 1443 731 714 (**731**) | 256 200 200 (**200**) | 3.7x faster | 1.4 | 143x |
+| `fib(20)` | 170 227 145 (**170**) | 185 202 142 (**185**) | no change | 0.85 | 218x |
+| `fib(25)` | 2974 2862 2713 (**2862**) | 5128 2061 2077 (**2077**) | 1.4x faster at the median; one run was 1.8x slower | — | — |
+
+The instruction loop costs about 0.2 µs per instruction, which is the next thing to cut: it is a chain of comparisons over six array reads per instruction.
+Recursive calls gain little because each call still allocates its register array and argument list.
+
+Two differences from the tree-walker, both toward Chromium:
+
+- An assignment to an undeclared name inside a compiled function creates a global. The tree-walker defines it in the function's frame (todo 598).
+- Sixty nested calls of a body with a deep expression return their value; the tree-walker runs out of nesting depth and throws a RangeError. `js_call_depth_spec` now pins each tier.
+
+The tier is **off by default** (`js_bytecode_cache_new` sets `enabled: false`; a caller turns it on through `interpreter.bytecode.enabled`) until todo 598 is fixed: the first difference makes a program's answer depend on whether a function happened to compile. Fixing it in the walker is not a one-line `set_var` change, because the walker does not hoist `var`; making an unresolved assignment global would leak `function f(){ x = 1; return x; var x; }` to the global object. Bodies the async/generator parser marks with a `__simple_coroutine:` directive are never compiled (`js_bc_coroutine_body`), so they keep returning a Promise or a generator.
+
+Spec: `test/01_unit/lib/nogc_sync_mut/js/engine/js_bytecode_tier_spec.spl`, 16 cases. Each script runs on both tiers; the case fails if the results differ, and it also checks how many functions were compiled, so a silently rejected function is caught.
+Still missing from the safety net: running every conformance script on both tiers (todo 597).
+
+## Steps 6 and 7: design
 
 The AST enums are shared and carry no slot for annotations, so "resolved slots" cannot be written back into `JsExpression`. Steps 6 and 7 are therefore one piece of work: compile a function body once into a resolved register bytecode, and run that.
 

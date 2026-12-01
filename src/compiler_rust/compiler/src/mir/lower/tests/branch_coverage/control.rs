@@ -42,8 +42,9 @@ fn index_set_generates_instruction() {
     assert!(has_inst(&mir, |i| {
         matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_typed_words_i64_set"))
     }));
-    // A non-i64 element type keeps the generic store.
-    let mir = compile_to_mir("fn test():\n    var arr: [f64] = [0.0, 0.0]\n    arr[0] = 4.5\n").unwrap();
+    // `[f64]` has its own packed lane; any other element type keeps the
+    // generic store.
+    let mir = compile_to_mir("fn test():\n    var arr: [f32] = [0.0f32, 0.0f32]\n    arr[0] = 4.5f32\n").unwrap();
     assert!(has_inst(&mir, |i| {
         matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_index_set"))
     }));
@@ -238,7 +239,8 @@ fn custom_class_push_remains_static_dispatch() {
 
 #[test]
 fn index_set_float_boxing() {
-    let mir = compile_to_mir("fn test():\n    var arr = [0.0, 0.0]\n    arr[0] = 3.14\n").unwrap();
+    // `[f32]`: a `[f64]` store is a raw double on the packed lane.
+    let mir = compile_to_mir("fn test():\n    var arr = [0.0f32, 0.0f32]\n    arr[0] = 3.14f32\n").unwrap();
     assert!(has_inst(&mir, |i| matches!(i, MirInst::BoxFloat { .. })));
 }
 
@@ -433,8 +435,9 @@ fn index_set_bool_value_boxing() {
 
 #[test]
 fn index_set_float_value_boxing() {
-    // Setting a float value should box via BoxFloat
-    let mir = compile_to_mir("fn test():\n    var arr = [1.0, 2.0]\n    arr[0] = 3.14\n").unwrap();
+    // Setting a float value should box via BoxFloat (`[f32]`; `[f64]` is the
+    // packed lane and stores a raw double).
+    let mir = compile_to_mir("fn test():\n    var arr = [1.0f32, 2.0f32]\n    arr[0] = 3.14f32\n").unwrap();
     assert!(has_inst(&mir, |i| matches!(i, MirInst::BoxFloat { .. })));
 }
 

@@ -47,3 +47,33 @@ Still not done: the scheduler's per-worker `WorkStealingQueue`s /
 stolen between workers. Red before the fix: the hop case reported task thread == caller thread
 (Observed, above); the new twin scenario failed on the unfixed runtime; green after: no-GC 19/19,
 GC 20/20 (seed `f43f68c218e`, interpreter).
+
+## Follow-up (review of #13366, branch `work/async-unify-mt2-20261201`)
+
+- **Detached workers bounded by the budget.** A cancelled task's worker now
+  moves to `HostWorkerBudget.detached` and counts against `limit` until a poll
+  sees it done and joins it, so live OS threads never exceed `num_threads`.
+  Red: the twin scenario "keeps a cancelled task's still-running worker inside
+  the thread budget" (cancel while the 300 ms worker still runs) failed on the
+  unfixed runtime (no detached accounting); green no-GC 21/21, GC 22/22.
+- **Slot freed before the join.** `_host_worker_release` sets `released` and
+  decrements `in_flight` before `join()`, so a body that raises (re-raised by
+  the join) does not leak the slot. Not pinned by a spec: the raise reaches the
+  owner as a non-panic error that `expect_panic` cannot catch; see
+  `worker_thread_panic_escapes_spec_catch_panic_2026-12-01.md`.
+- **Deep-queue cost.** Every scheduler pass used to re-poll every queued task,
+  and the per-job backoff slept once per waiting task after 64 polls. Tasks
+  that find every slot taken now park on `HostWorkerBudget.waiters` and a freed
+  slot wakes one; the backoff is one counter on the budget, reset on spawn or
+  join, sleeping 1 ms once per `limit` empty polls. Measured with 5 ms tasks on
+  `multi_threaded(2)`, seed `f43f68c218e`, loaded shared box (load ~40):
+
+  | queued tasks | ideal | before | after |
+  |---|---|---|---|
+  | 40 | 100 ms | 489 ms | 265 ms |
+  | 200 | 500 ms | 6582 ms | 1311 ms |
+
+  Single short task on `multi_threaded(1)`: 4.9 ms before, 5.6 ms after (the
+  thread spawn, not the backoff; single-threaded 1.0-1.1 ms). The remaining
+  ~2.6x on the deep queue is per-task thread spawn and polling at interpreter
+  speed.

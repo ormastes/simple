@@ -1,0 +1,36 @@
+# An imported `spawn` function is called as the language `spawn` builtin under `run`
+
+- **Id:** imported_spawn_binds_language_builtin_in_run_2026-12-01
+- **Severity:** P2. A library function named `spawn`, imported by name, is
+  silently replaced by the language-level spawn builtin. The caller gets an
+  `i64` handle instead of the function's declared return type.
+- **Status:** open. Worked around in
+  `src/lib/nogc_async_mut/process_set/manager.spl`, which calls
+  `spawn_on(get_scheduler(), handlers)` instead of `spawn(handlers)`.
+- **Observed:** 2026-12-01, Rust seed `f43f68c218e`, `simple run`, on
+  `release/1.0.0` + async unify R4.
+
+## Repro
+
+```simple
+use std.nogc_async_mut.actor.{HandlerTable, spawn, get_scheduler}
+
+fn main():
+    var handlers = HandlerTable.new()
+    val r = spawn(handlers)          # declared -> ActorRef
+    print r.send("m", [])            # Runtime error: Function 'i64.send' not found
+main()
+```
+
+Under `simple test`, the same call in a spec resolves to the imported
+`std.nogc_async_mut.actor.spawn.spawn` and returns an `ActorRef`. A library
+module (`process_set/manager.spl`) making that call under `test` also did not
+dispatch the message; the handler never ran.
+
+## Expected
+
+An imported name shadows the builtin, as for any other imported function. The
+compiler's MIR and safety passes already key on the callee *name* `spawn` /
+`spawn_actor` (`switch_operators_calls.spl` `call_has_thread_transfer_boundary`,
+`safety_checker_transfer.spl`), so resolution must use the bound declaration,
+not the spelling.

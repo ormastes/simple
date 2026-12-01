@@ -87,8 +87,14 @@ Same policy as `CudaSession.init_with_retry`:
 - Spec hook `vulkan_init_inject_create_device_failure_for_spec(n)` makes the next n inits
   fail with a synthetic -3 before reaching the driver.
 
-The plain `vulkan` lane keeps one attempt (plus the seed's 750 ms); extending the retry
-to it is a separate decision.
+**Plain `vulkan` lane (owner decision, follow-up PR):** the same policy, cap and ceiling.
+A caller that names "vulkan" retries -3: `create_requested_backend("vulkan")` and
+`create_vulkan_backend_shared` (`VulkanBackend.init_shared_with_retry`),
+`probe_backend("vulkan")` and `probe_backend_viable("vulkan")`. ONE attempt: `init_shared`,
+the candidate probes, and `create_auto_lane`, which picks "vulkan" as a candidate and
+now gates on one `vulkan_shared_session()` attempt before the named create (a valid
+session is cached, so that create never retries). Spec:
+`test/01_unit/lib/gpu/engine2d/vulkan_named_retry_spec.spl`.
 
 ## Evidence
 

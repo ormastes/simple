@@ -2808,6 +2808,19 @@ impl LlvmBackend {
                 } else if sffi_name == "rt_string_new" {
                     self.declare_rt_string_new(module)
                 } else if let Some(spec) = crate::codegen::runtime_sffi::spec_for_target(&self.target, sffi_name) {
+                    // An `F64` slot is a C `double`: declared as a word, the argument
+                    // travels in an integer register while the callee reads a float
+                    // register (`rt_cranelift_fconst` got every constant as garbage).
+                    // Scope: `I64`/`F64` params, `I64` return. See
+                    // doc/08_tracking/bug/seed_llvm_extern_f64_param_passed_in_integer_register_2026-12-01.md
+                    let f64_params_as_double = {
+                        use cranelift_codegen::ir::types::{F64, I64};
+                        self.runtime_int_type().get_bit_width() == 64
+                            && spec.returns.len() == 1
+                            && spec.returns[0] == I64
+                            && spec.params.iter().any(|ty| *ty == F64)
+                            && spec.params.iter().all(|ty| *ty == I64 || *ty == F64)
+                    };
                     let param_types: Vec<inkwell::types::BasicMetadataTypeEnum> = spec
                         .params
                         .iter()
@@ -2818,6 +2831,8 @@ impl LlvmBackend {
                                 context.i16_type().into()
                             } else if *ty == cranelift_codegen::ir::types::I32 {
                                 i32_type.into()
+                            } else if f64_params_as_double && *ty == cranelift_codegen::ir::types::F64 {
+                                context.f64_type().into()
                             } else {
                                 i64_type.into()
                             }
