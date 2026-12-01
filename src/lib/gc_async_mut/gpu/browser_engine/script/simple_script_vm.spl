@@ -340,21 +340,16 @@ fn _ss_select_index(node: BeDomNode) -> i64:
             idx = idx + 1
     fallback
 
-fn _ss_select_by_index(node: BeDomNode, target_idx: i64) -> BeDomNode:
-    var next = node
-    var opt_idx: i64 = 0
-    var new_children: [BeDomNode] = []
-    for child in next.children:
-        var c = child
-        if c.tag_name == "option":
-            if opt_idx == target_idx and not be_dom_has_attr(c, "disabled"):
-                c.set_attr("selected", "selected")
-            else:
-                c.remove_attr("selected")
-            opt_idx = opt_idx + 1
-        new_children.push(c)
-    next.children = new_children
-    next
+# Option descendants of a select in document order (through optgroups).
+fn _ss_select_options(node: BeDomNode) -> [BeDomNode]:
+    var out: [BeDomNode] = []
+    for child in node.children:
+        if child.tag_name == "option":
+            out.push(child)
+        else:
+            for o in _ss_select_options(child):
+                out.push(o)
+    out
 
 fn _ss_is_ident_byte(b: i64) -> bool:
     (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
@@ -922,6 +917,11 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
     val unsupported = _ss_unsupported_keyword(expr)
     if unsupported != "":
         return _ss_xplan(SS_X_UNSUPPORTED, unsupported, "", "", [])
+    # The VM has no if/while/for expression form: evaluating `if c: a else: b`
+    # as a name would yield an empty value and keep running.
+    val block_word = _ss_inline_block_word(expr)
+    if block_word != "":
+        return _ss_xplan(SS_X_UNSUPPORTED, "{block_word} expression", "", "", [])
 
     # Inline lambda expression: fn(p1, p2): body_expr
     if expr.starts_with("fn("):
@@ -1318,6 +1318,10 @@ pub class SimpleScriptDomVm:
     budget: ScriptExecutionBudget
     # DOM authority of this realm and the mutations of the current task.
     dom_ctx: DomCapabilityContext
+    # Evidence counters (design §2.1 SS event setup, Appendix R L3): whole-tree
+    # walks and lookup-cache resets performed by install_document.
+    document_scan_count: i64
+    cache_reset_count: i64
 
 impl SimpleScriptDomVm:
     static fn new(console: ConsoleBuffer) -> SimpleScriptDomVm:
@@ -1373,7 +1377,9 @@ impl SimpleScriptDomVm:
             stmt_plans: [],
             depth_exceeded: false,
             budget: ScriptExecutionBudget.with_steps(SIMPLE_SCRIPT_VM_DEFAULT_STEPS),
-            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all())
+            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all()),
+            document_scan_count: 0,
+            cache_reset_count: 0
         )
 
     # reason: matches SimpleScriptExecutor.install_document_state document replacement flag
@@ -1381,6 +1387,7 @@ impl SimpleScriptDomVm:
     me install_document(dom_root: BeDomNode, replaces_document: bool):
         self.dom = dom_root
         val m = _ss_max_node_id(dom_root) + 1
+        self.document_scan_count = self.document_scan_count + 1
         if m > self.next_alloc_id:
             self.next_alloc_id = m
         self.dom_dirty = false
@@ -1388,6 +1395,7 @@ impl SimpleScriptDomVm:
         self.id_to_node_id = {}
         self.nid_to_node = {}
         self.node_cache_valid = false
+        self.cache_reset_count = self.cache_reset_count + 1
         if replaces_document:
             self.title = ""
             self.title_dirty = false
@@ -1446,6 +1454,43 @@ impl SimpleScriptDomVm:
         if on:
             return self.dom_ctx.set_attribute(node, name, name)
         self.dom_ctx.remove_attribute(node, name)
+
+    # Selects option `target_idx` among the select's option children. Each
+    # option change goes through the capability, so it is recorded.
+    me _select_by_index(node: BeDomNode, target_idx: i64) -> BeDomNode:
+        var next = node
+        var opt_idx: i64 = 0
+        var new_children: [BeDomNode] = []
+        for child in next.children:
+            var c = child
+            if c.tag_name == "option":
+                if opt_idx == target_idx and not be_dom_has_attr(c, "disabled"):
+                    if not be_dom_has_attr(c, "selected"):
+                        c = self.dom_ctx.set_attribute(c, "selected", "selected")
+                else:
+                    c = self.dom_ctx.remove_attribute(c, "selected")
+                opt_idx = opt_idx + 1
+            new_children.push(c)
+        next.children = new_children
+        next
+
+    # browser_select_update (shared with BrowserSession) writes option state
+    # directly. Replay each option it changed through the capability: undo the
+    # raw write, then redo it as a recorded set or remove. `options` alias the
+    # live nodes, so `before` is their state ahead of the update.
+    me _record_option_changes(options: [BeDomNode], before: [bool]):
+        var i: i64 = 0
+        while i < options.len():
+            var o = options[i]
+            val now = be_dom_has_attr(o, "selected")
+            if now != before[i]:
+                if now:
+                    o.remove_attr("selected")
+                    o = self.dom_ctx.set_attribute(o, "selected", "selected")
+                else:
+                    o.set_attr("selected", "selected")
+                    o = self.dom_ctx.remove_attribute(o, "selected")
+            i = i + 1
 
     me _depth_limit_hit() -> SimpleScriptVal:
         self._halt("SimpleScript: maximum recursion depth exceeded")
@@ -1650,10 +1695,16 @@ impl SimpleScriptDomVm:
         self.nid_to_node = nid_map
         self.node_cache_valid = true
 
-    # Every node read starts here, so this is the one read gate.
+    # The read gate: a refused read stops the script.
+    me _admit_dom_read() -> bool:
+        if self.dom_ctx.admit_read():
+            return true
+        val _ = self._dom_denied()
+        false
+
+    # Every node read starts here; document lookups call _admit_dom_read.
     me _find_node(node_id: i64) -> BeDomNode?:
-        if not self.dom_ctx.admit_read():
-            val _ = self._dom_denied()
+        if not self._admit_dom_read():
             return None
         if node_id < 0:
             return None
@@ -2018,6 +2069,11 @@ impl SimpleScriptDomVm:
             return SimpleScriptVal.none()
 
         if recv.kind == "global_document":
+            # Document lookups read the tree (and attribute values through
+            # selectors), so they pass the same read gate as a node read.
+            if method == "getElementById" or method == "querySelector" or method == "querySelectorAll":
+                if not self._admit_dom_read():
+                    return SimpleScriptVal.none()
             if method == "getElementById" and args.len() >= 1:
                 val target_id = args[0].as_text()
                 if target_id == "":
@@ -2494,6 +2550,9 @@ impl SimpleScriptDomVm:
             return SimpleScriptVal.none()
 
         if recv.kind == "global_document":
+            if prop == "title" or prop == "body":
+                if not self._admit_dom_read():
+                    return SimpleScriptVal.none()
             if prop == "title":
                 return SimpleScriptVal.from_text(self.title)
             if prop == "body":
@@ -2613,7 +2672,7 @@ impl SimpleScriptDomVm:
                     self._set_element_inner_html(n.node_id, value.as_text())
                     return
                 if prop == "selectedIndex" and n.tag_name == "select":
-                    var next = _ss_select_by_index(n, value.as_int())
+                    var next = self._select_by_index(n, value.as_int())
                     val next_val = browser_select_value(next)
                     if next_val != "":
                         next = self.dom_ctx.set_attribute(next, "value", next_val)
@@ -2638,7 +2697,12 @@ impl SimpleScriptDomVm:
                     self._commit_node(next)
                     return
                 if prop == "value" and n.tag_name == "select":
+                    val options = _ss_select_options(n)
+                    var before: [bool] = []
+                    for o in options:
+                        before.push(be_dom_has_attr(o, "selected"))
                     val upd = browser_select_update(n, value.as_text())
+                    self._record_option_changes(options, before)
                     if upd.found:
                         var next_sel = upd.node
                         next_sel = self.dom_ctx.set_attribute(next_sel, "value", browser_select_value(next_sel))

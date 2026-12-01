@@ -40,7 +40,7 @@ use std.gpu.engine2d.backend_baremetal.{BaremetalBackend}
 use std.gpu.engine2d.backend_virtio_gpu.{VirtioGpuBackend}
 use std.gpu.engine2d.backend_cpu.{CpuBackend}
 use std.gpu.engine2d.backend_cuda.{CudaBackend, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error}
-use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d}
+use std.gc_async_mut.gpu.engine2d.backend_cuda_vulkan.{CudaVulkanBackend, probe_cuda_vulkan_2d, probe_cuda_vulkan_2d_with_retry}
 use std.gc_async_mut.gpu.engine2d.backend_cuda_ext
 use std.gpu.engine2d.backend_cuda_font_ptx.{FONT_ATLAS_COMPOSITE_CUDA_PTX_SHA256, FONT_ATLAS_COMPOSITE_CUDA_PROGRAM_VERSION, FONT_ATLAS_COMPOSITE_CUDA_SEMANTICS_VERSION, cuda_font_atlas_composite_ptx, cuda_font_atlas_composite_ptx_trusted}
 use std.gc_async_mut.gpu.engine2d.cuda_session.{CUDA_FONT_PTX_MAX_BYTES}
@@ -52,7 +52,7 @@ use std.gpu.engine2d.backend_vulkan_font
 use std.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{vulkan_font_promote_flushed_batch_for}
 use std.gpu.engine2d.helpers_text.{text_aa_blit_buffer}
-use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession}
+use std.gc_async_mut.gpu.engine2d.vulkan_session.{VulkanSession, vulkan_shared_session, vulkan_shared_session_with_retry}
 use std.gpu.engine2d.backend_directx.{DirectXBackend}
 use std.gpu.engine2d.backend_opencl.{OpenClBackend}
 use std.gpu.engine2d.backend_opengl.{OpenGLBackend}
@@ -1728,7 +1728,7 @@ class Engine2D with DrawIrRenderTarget:
         """Create the engine for an unpinned 2D request.
 
         On hosted Linux the measured rule decides (auto_lane.spl): vulkan from
-        512x512 to 1920x1080, software otherwise and whenever the device
+        512x512 to 3840x2160, software otherwise and whenever the device
         refuses; cuda is never picked. Other platforms, and a SIMPLE_2D_BACKEND
         override, use the probe order: metal, cuda, rocm/hip, qualcomm, vulkan,
         directx, opencl, opengl, intel, webgpu, cpu_simd, software, cpu.
@@ -1769,16 +1769,29 @@ class Engine2D with DrawIrRenderTarget:
                 reason = _engine2d_auto_gpu_refusal
             else:
                 _engine2d_auto_gpu_create_attempts = _engine2d_auto_gpu_create_attempts + 1
-                match Engine2D.create_requested_backend(width, height, lane):
-                    Ok(gpu):
-                        # An init-only create does not prove the lane for the
-                        # web resolver; only its deep viability probe does.
-                        return Engine2DAutoLane(engine: gpu, workload: workload, picked_lane: lane,
-                            resolved_backend: gpu.selected_backend_name, fallback_reason: "")
-                    Err(create_error):
-                        reason = lane + ": " + create_error
-                        _engine2d_auto_gpu_refusal = reason
-                        print "[engine2d] auto lane {lane} unavailable, using software: {create_error}"
+                # The lane is a candidate, not a name the caller gave: ONE
+                # vkCreateDevice attempt here. A valid session is cached, so the
+                # named create below reuses it and never enters the retry.
+                var vk_gate = ""
+                if lane == "vulkan":
+                    val vk_sess = vulkan_shared_session()
+                    if not vk_sess.is_valid():
+                        vk_gate = if vk_sess.init_error == "": "shared-session-invalid" else: vk_sess.init_error
+                if vk_gate != "":
+                    reason = lane + ": " + vk_gate
+                    _engine2d_auto_gpu_refusal = reason
+                    print "[engine2d] auto lane {lane} unavailable, using software: {vk_gate}"
+                else:
+                    match Engine2D.create_requested_backend(width, height, lane):
+                        Ok(gpu):
+                            # An init-only create does not prove the lane for the
+                            # web resolver; only its deep viability probe does.
+                            return Engine2DAutoLane(engine: gpu, workload: workload, picked_lane: lane,
+                                resolved_backend: gpu.selected_backend_name, fallback_reason: "")
+                        Err(create_error):
+                            reason = lane + ": " + create_error
+                            _engine2d_auto_gpu_refusal = reason
+                            print "[engine2d] auto lane {lane} unavailable, using software: {create_error}"
         val cpu = Engine2D.create_with_backend(width, height, "software")
         Engine2DAutoLane(engine: cpu, workload: workload, picked_lane: lane,
             resolved_backend: cpu.selected_backend_name, fallback_reason: reason)
@@ -2114,7 +2127,7 @@ class Engine2D with DrawIrRenderTarget:
 
         if requested_backend == "vulkan":
             var vulkan = VulkanBackend.create()
-            if vulkan.init_shared(width, height):
+            if vulkan.init_shared_with_retry(width, height):
                 vulkan.enable_frame_batching()
                 return Ok(Engine2D(
                     backend: vulkan, capability: backend_capability_default(),
@@ -2262,7 +2275,7 @@ class Engine2D with DrawIrRenderTarget:
     static fn create_vulkan_backend_shared(width: i32, height: i32) -> Result<Engine2D, text>:
         """Create canonical Vulkan sharing the process-global VulkanSession cache."""
         var vulkan = VulkanBackend.create()
-        if vulkan.init_shared(width, height):
+        if vulkan.init_shared_with_retry(width, height):
             vulkan.enable_frame_batching()
             return Ok(Engine2D(
                 backend: vulkan, capability: backend_capability_default(),
@@ -2436,11 +2449,12 @@ class Engine2D with DrawIrRenderTarget:
             return b.last_probe
 
         if requested_backend == "cuda_vulkan":
-            return probe_cuda_vulkan_2d()
+            return if ctx_retry: probe_cuda_vulkan_2d_with_retry() else: probe_cuda_vulkan_2d()
 
         if requested_backend == "vulkan":
             var b = VulkanBackend.create()
-            if b.init_shared(width, height):
+            val vk_ok = if ctx_retry: b.init_shared_with_retry(width, height) else: b.init_shared(width, height)
+            if vk_ok:
                 b.shutdown()
                 return BackendProbeResult.success("vulkan", "Vulkan initialized")
             if b.last_error != "":
@@ -2636,6 +2650,14 @@ class Engine2D with DrawIrRenderTarget:
             val cuda_sess = if ctx_retry: cuda_shared_session_with_retry() else: cuda_shared_session()
             if not cuda_sess.is_valid():
                 return BackendProbeResult.failed(canon, cuda_shared_session_error())
+        if canon == "cuda_vulkan" or canon == "vulkan":
+            # Same for the shared Vulkan device (both Vulkan lanes): vkCreateDevice is retried on a
+            # transient VK_ERROR_INITIALIZATION_FAILED only for a named caller;
+            # a candidate makes ONE attempt and reports the VkResult.
+            # Valid = cached, so the create below reuses it and never retries.
+            val vk_sess = if ctx_retry: vulkan_shared_session_with_retry() else: vulkan_shared_session()
+            if not vk_sess.is_valid():
+                return BackendProbeResult.failed(canon, vk_sess.init_error)
         var engine = Engine2D.create_with_backend(8, 8, canon)
         val created_name = engine.backend_name()
         if created_name != canon:
@@ -2815,6 +2837,10 @@ class Engine2D with DrawIrRenderTarget:
         """
         for backend_name in priority:
             val requested_backend = backend_canonical_name(backend_name)
+            # Each entry is a candidate, not a name the caller insists on: ONE
+            # device attempt (create_with_priority_candidate_spec).
+            if not Engine2D._candidate_device_ready(requested_backend):
+                continue
             val engine = Engine2D.create_requested_backend(width, height, requested_backend)
             match engine:
                 Ok(value):
@@ -2823,6 +2849,18 @@ class Engine2D with DrawIrRenderTarget:
                     pass_do_nothing
         # Fallback
         Engine2D.create_with_backend(width, height, "cpu")
+
+    static fn _candidate_device_ready(canon: text) -> bool:
+        """One attempt at the shared device sessions a candidate needs. The
+        named create retries a transient context failure; a valid session is
+        cached, so that create reuses it and never enters the retry."""
+        if canon == "cuda" or canon == "cuda_vulkan":
+            if not cuda_shared_session().is_valid():
+                return false
+        if canon == "vulkan" or canon == "cuda_vulkan":
+            if not vulkan_shared_session().is_valid():
+                return false
+        true
 
     # ========================================================================
     # Backend Info
@@ -4534,7 +4572,7 @@ class Engine2D with DrawIrRenderTarget:
                         # which is Chrome 159's inline background height at
                         # every size (Liberation Sans 16/40/64/160/600 px:
                         # 17/44/72/179/670; huge_font_caps_unified spec).
-                        val ad = sfnt_line_metric_units_ascent_descent_px(sfnt_blob_line_metric_units(fonts.selected_outline_blob), font_size as i64)
+                        val ad = sfnt_line_metric_units_ascent_descent_px(sfnt_blob_line_metric_units(fonts.selected_outline.bytes), font_size as i64)
                         if ad.len() == 2:
                             line_height = (ad[0] + ad[1]) as i32
                     self._install_active_fonts(fonts)
