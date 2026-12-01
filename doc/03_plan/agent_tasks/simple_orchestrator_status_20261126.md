@@ -8,6 +8,53 @@ For the Windows & macOS cross-platform Caret + Orchestrator verification and
 fix matrix (`src/app/orchestrator/**`, `src/app/llm_caret/**`), see
 [orchestrator_caret_windows_macos.md](orchestrator_caret_windows_macos.md).
 
+## P4 diagnostic (hand-packaged) re-run of the server/client and container rows — 2026-12-01 (Claude session)
+
+First self-hosted attempt at the rows below. Binary: the P4 full CLI
+`/home/yoon/dev/p4-lane-20261130/handlink/final5/rel/simple`, exe sha256
+`ca27041c…7f84`, libs in `rel/lib`. It was built by P3a from the frozen
+`be698e8279c` with #13146/#13194/#13235/#13266 backported as `@workaround`,
+and **hand-packaged by the Rust seed interpreter**, so every result here is
+"P4 diagnostic (hand-packaged)", not qualification. cwd: a fresh worktree of
+`release/1.0.0` at `0e501519059`. Each run went under `systemd-run --user
+--scope -p MemoryMax=24G -p MemorySwapMax=0`, one at a time, with host
+MemAvailable 65–96G at start. That outer scope bounds the runner only: the
+test child runs in its own sibling scope (see
+`doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md`),
+bounded by `--max-mem=22`; the child's swap bound is unverified. Logs:
+`/home/yoon/dev/orch-p4-evidence-20261201/` (not committed).
+
+**Environment workaround (needed once per fresh worktree).** P4's first
+`test` failed at SCV admission with `snapshot-chunk-publish-failed:src/app/__init__.spl`
+(the frozen-tree SCV self-reap already recorded for P3a). Stage 2 published the
+snapshot first: `p3p3-lane-20261128/s2/simple native-build
+src/compiler/bootstrap_admission/hello_world.spl -o <scratch>/hello --threads 2`
+(rc=0). After that P4 passed admission. No source was edited.
+
+**Control:** the two-example `tiny_spec` from the P4 lane, run the same way
+from this worktree: `outcome=OK executed=2 passed=2`, rc=0, 2:55 wall, runner
+max RSS 11.3 GB. So the route works; the rows below fail on size, not route.
+
+| Row | P4 command | P4 diagnostic result |
+|---|---|---|
+| CI runner `native-container` Job (`pipeline_runner_spec`) | `P4 test test/02_integration/app/ci/pipeline_runner_spec.spl --max-mem=22` | **BLOCKED (memory).** `TERMINATED: Memory limit exceeded (22GB)`, verdict `outcome=NOT_RUN executed=0`, rc=5, 3:02. The interpreter child was still in HIR (288-file closure) when killed. With the default `--max-mem` (16) it died the same way at 16 GB. No example ran. |
+| OCI provider unit (`oci_runtime_v1_spec`) | same, `test/01_unit/lib/nogc_async_mut/container/providers/linux/oci_runtime_v1_spec.spl` | **BLOCKED (memory).** Same: `Memory limit exceeded (22GB)`, `executed=0`, rc=5, 3:00. |
+| Provider restart/recover live, TODO 194 (`oci_restart_recover_live_spec`) | same, `test/02_integration/lib/container/oci_restart_recover_live_spec.spl` | **BLOCKED (memory).** Same: `Memory limit exceeded (22GB)`, `executed=0`, rc=5, 2:59. No container was launched, so "0 containers left" (`podman ps -a` empty) is vacuous here. |
+| `caret-serve` + `caret-client` loopback (`caret_native_loopback_spec`), env unset | same, `test/03_system/app/orchestrator/feature/caret_native_loopback_spec.spl` | **BLOCKED (memory).** `Memory limit exceeded (22GB)`, `executed=0`, rc=5, 5:22. It did not reach its own `pending("BLOCKED: …")` gate. |
+| Caret → controller metadata CLI (`caret_controller_cli_acceptance_spec`) | same | **BLOCKED (memory).** With the default cover gate the P4 runner refused it before running: `COVER ADMISSION FAILED … (missing header # @cover; test not executed)`, rc=2. That gate belongs to the frozen P4 runner, so this is "spec newer than P4 tree" (runner policy), not a product failure. Re-run with `--no-cover-check`: `Memory limit exceeded (22GB)`, `executed=0`, rc=5, 3:45. |
+| Wrappers for the two caret specs (`P4 run src/app/{orchestrator,llm_caret}/main.spl --help`) | `orch-p4.sh` / `caret-p4.sh`, as the seed wrappers but with P4 | **BLOCKED.** Orchestrator: rc=1 after 489 s and 20.1 GB, `Interpret error in app.orchestrator.main: invalid operands for <=` (cause not triaged; the line before it is `[hir-reexport-chase-unresolved] facade=lib.nogc_sync_mut.sffi.io item=file_read_text`, a name both trees define). Caret: killed after 614 s by the host RSS guard (`kill_simple_monitor: rss=24110MB >= limit=24000MB`). The seed runs the same `--help` in seconds. Either the start time or the `[build]` lines P4 prints on stdout alone defeats the specs' 10 s client bound and reply parsing, so the env-set runs were not attempted. |
+| Peer build for the qualification SSH row | `SIMPLE_CACHE_SCOPE=orch-p4-evidence P4 native-build src/app/orchestrator/main.spl -o <scratch>/simple-orchestrator --threads 4` | **BLOCKED (memory).** rc=137 at the 24G cap after 34:55: parse and HIR finished, staged codegen reached 192/991 modules (`batch-12`) with `failed=0` on every progress line, then the serial codegen lane hit the cap (runner RSS 24.0 GB). No peer was produced. |
+| `run-orchestrator-native-qualification.shs --only cited --no-guest <P4>` | not run | **NOT RUN.** The script accepts a self-hosted binary, but `run_spec` passes no `--max-mem`, so each child gets the 16 GB default, below what the sample needed. Sample: the cited `host_identity_v1_spec` under `--max-mem=22` was `Memory limit exceeded (22GB)`, `executed=0`, 4:47. The 9-spec group would give 9 memory kills. |
+
+What these rows need: a host run above 22 GiB per test child (the ceiling is
+unknown; this host had about 65G available), or a P4 whose interpreter child
+fits. The P4 memory defect is tracked in
+`doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md`
+(measurements added there). Every `test` run also printed `test_db_lane_main:
+for loop over a non-iterable value`; it appears on the green `tiny_spec` run
+too, so it is side-lane noise, not a row failure. No row result here comes from
+a spec newer than the P4 tree except the cover-gate refusal noted in its row: none of these specs reached an example.
+
 ## Server + client rows — 2026-12-01 (Claude session)
 
 Against `release/1.0.0` at `ab8d0c19209`, on this aarch64 Linux host. Every
@@ -43,6 +90,9 @@ Still open for these rows:
   trip. They wait on a linked `simple-orchestrator` peer or the P4 full CLI.
   Resume with the same two specs and the same env names, pointed at absolute
   native binary paths and their sha256 values.
+  *(Superseded in part, 2026-12-01: a hand-packaged diagnostic P4 CLI now
+  exists; its re-run of these rows is BLOCKED on memory, see the P4 section
+  at the top.)*
 - **`controller-service-*` was not exercised.** Every verb except install
   first opens an installed V3 controller local root
   (`controller_local_root_open_v3`, which is pinned by config digest), and
@@ -455,6 +505,9 @@ by P3a (`480241e1fa8d…`) from the frozen tree `be698e8279c` plus the lane patc
 Lane `/home/yoon/dev/p4-lane-20261130`, source worktree
 `/home/yoon/dev/simple-p4-src-20261130`. **No CLI is linked yet.** Everything
 below is native P3a build evidence; none of it is spec evidence.
+*(Superseded 2026-12-01: a diagnostic P4 CLI was hand-linked as
+`handlink/final5/rel/simple`, sha256 `ca27041c…7f84`; its orchestrator row
+re-run is the P4 section at the top of this file.)*
 
 | Run | Start | Configuration | Outcome |
 |---|---|---|---|
@@ -509,6 +562,10 @@ There is no run 4: the 03:32 run is numbered 5 after its archived log,
 4. `sh scripts/check/run-orchestrator-native-qualification.shs <cli>` from a
    fresh `release/1.0.0` worktree. The CLI is built from the frozen tree, so
    rows that fail because the CLI is older than the specs will be labelled so.
+
+*(2026-12-01: steps 1–3 were done by hand for the diagnostic P4, `final5`.
+Step 4 was not run: a sampled cited spec exceeded 22 GiB per test child; see
+the P4 section at the top.)*
 
 ## Status — 2026-11-30 (P3 → P3 lane, interim, on hold behind P4)
 
