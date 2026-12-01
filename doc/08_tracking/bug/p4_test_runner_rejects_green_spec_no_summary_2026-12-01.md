@@ -1,7 +1,7 @@
 # P4 `simple test` fails a green two-example spec: no parseable summary, or a false memory-limit kill
 
 - **Date:** 2026-12-01
-- **Status:** path 1 fixed and verified on P4 (2026-12-01, see "P4 re-test" below); path 2 re-diagnosed as a real OOM kill, label fixed. The path 2 memory cause (TODO 510) was found and fixed in source on 2026-12-01: a quadratic MC/DC manifest build. **The manifest fix is verified on P4 `final6` (2026-12-01): the interpreter child of `test tiny_spec` peaks at 3.29 GB, down from 11.02 GB; the whole `test` tree is 6.37 GB, down from 11.05 GB.** TODO 510 stays open for the 6.3 GB test-db side lane and the 18 GB large-closure children; see "P4 re-test of TODO 510 (final6)".
+- **Status:** path 1 fixed and verified on P4 (2026-12-01, see "P4 re-test" below); path 2 re-diagnosed as a real OOM kill, label fixed. The path 2 memory cause (TODO 510) was found and fixed in source on 2026-12-01: a quadratic MC/DC manifest build. **The manifest fix is verified on P4 `final6` (2026-12-01): the interpreter child of `test tiny_spec` peaks at 3.29 GB, down from 11.02 GB; the whole `test` tree is 6.37 GB, down from 11.05 GB.** TODO 510 stays open for the 6.3 GB test-db side lane and the 18 GB large-closure children; see "P4 re-test of TODO 510 (final6)". The side lane's 6.4 GB is measured as closure cost (287 modules), not MC/DC (on 6.43 GB / off 6.40 GB); see "TODO 510: the 6.3 GB test-db side lane".
 - **Area:** pure-Simple test runner (`src/lib/nogc_sync_mut/test_runner/`, `src/app/test_runner_new/`)
 - **Seen in:** the hand-linked diagnostic P4 `p4-lane-20261130/handlink/final4/rel/simple`.
   - It is P3a-built from frozen `be698e8279c`, with #13146, #13194 and #13235 backported as `@workaround`.
@@ -268,6 +268,50 @@ per-closure interpreter footprint ("the 2.7 GB `run` baseline" below), not the
 MC/DC manifest. Row detail:
 `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`, P4 final6
 section.
+
+## TODO 510: the 6.3 GB test-db side lane (measured 2026-12-01)
+
+**Binary:** a byte copy of P4 `final6` (exe sha256 `ca27041c…7f84`), run from a
+fresh `release/1.0.0` worktree at `a415802821c` whose SCV cache was seeded
+first. Command: `simple run src/app/test_runner_new/test_db_lane_main.spl`,
+with no `--record`, under a 16 GB scope. Peak from `/usr/bin/time`.
+
+| `SIMPLE_MCDC_MODE` | Peak RSS | Wall | End |
+|---|---|---|---|
+| unset | 6.40 GB | 1:43 | `for loop over a non-iterable value` |
+| `on` | 6.43 GB | 1:38 | same |
+
+- **MC/DC is not the cause.** On and off are within 0.5%. The manifest fix
+  (#13323) already removed that share. Not exporting `SIMPLE_MCDC_MODE` to
+  this lane would therefore save nothing.
+- **The cost is the lane's closure.** It loads 604 source files, of which 287
+  are in the compile closure (`[build] phase=source_closure … total=287`). The
+  `tiny_spec` closure is 101 modules at 2.7 GB, so this is the same
+  per-closure interpreter footprint as "the 2.7 GB `run` baseline" below, at
+  about three times the module count.
+- **What the closure holds** (measured from the 287 parsed paths in the run
+  log): `nogc_sync_mut/test_runner` 33, `nogc_sync_mut/io` 29,
+  `compiler/10.frontend/core` 21, `nogc_async_mut/test_runner` 19,
+  `nogc_sync_mut/sffi` 16, `common/traceability` 15, `database` 24 (sync
+  plus async), `common/crypto` 12, and others. 94 of the 287 are test-runner,
+  database, doc-generator or traceability modules, which is what the lane was
+  split out to hold.
+- **21 compiler-frontend modules are also in the closure.** Which import
+  pulls them in was not traced. If they are not needed, cutting that edge is
+  the cheapest trim candidate.
+- **No safe, small memory fix exists in the lane.** Trimming it means moving
+  report generation or the DB writer out of process, which is a design change.
+  The real lever is the per-module interpreter footprint, shared with every
+  large-closure child (`caret_native_loopback` 18.5 GB and others).
+- **The lane also never worked on P4, and that part is fixed.** It always
+  ended in `for loop over a non-iterable value`, even after paying the
+  6.4 GB. Cause: `cli_get_args` → `sys_get_args` had no interpreter arm and
+  read as nil. Fixed on `work/p4-interp-orch-rows-20261201`: `sys_get_args`
+  is bound to the same vector as `rt_get_args`. Seed red → green in
+  `native_interpreter_gaps_spec`. It is not yet verified on P4, because that
+  needs a rebuild.
+
+TODO 510 stays open, owned by the per-closure footprint item below.
 
 ## Path 2 memory: the 2.7 GB `run` baseline (TODO 510, 2026-12-01)
 
