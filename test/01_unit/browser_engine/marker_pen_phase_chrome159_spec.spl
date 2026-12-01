@@ -1,0 +1,114 @@
+"""
+## Purpose and audience
+Purpose: Pin the fractional pen where a `<summary>`'s text and an `<ol>`'s
+decimal marker start, against Chrome 159 at device scale 1. Both were off by
+less than a pixel, which moved single glyphs a quarter pixel (one LCD
+subpixel phase) and showed up as whole-glyph mismatches on the catalog:
+forms-media `Disclosure widget` (254 px at 3840x2160) and overview `1.` /
+`2.` (117 px).
+
+- `<summary>`: Chrome starts the text at trunc64(0.66em) + trunc64(0.4em):
+  16 px 16.9375, 20 px 21.1875, 24 px 25.421875, 13 px 13.765625. Simple
+  reserved the whole-px round of it (17 / 21 / 25 / 14) and dropped the rest.
+- `<ol>` (outside marker): Chrome ends the marker on the content edge and
+  sizes it by the LayoutUnit-ceiled width of `"N. "` (16 px Liberation Sans:
+  17.7890625 -> 17.796875; 20 px 22.236 -> 22.25). Simple started it at
+  content - whole-px width (18 / 22).
+
+Audience: web renderer layout (`summary_marker_inline_*`, layout_engine
+line-start pen error) and Draw IR list marker (`paint_layout`) maintainers.
+
+Chrome oracle (Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --force-device-scale-factor=1
+--window-size=400,500`, viewport 400x300, PAGE below): the LCD ink centroid
+of each window, in milli CSS px, with the red / green / blue subpixels at
+x + 1/6, x + 1/2 and x + 5/6 and weight 255 - channel. Windows are the
+glyph-ink runs of Chrome's frame in each row band. A quarter-phase flip moves
+a centroid by 200-250 milli; glyphs both engines place alike agree within 35.
+Tolerance 60 milli.
+"""
+
+"""
+Traceability: REQ-WEB-SUMMARY-MARKER-003 — a summary's text pen keeps Chrome's fractional marker advance at device scale 1.
+Traceability: REQ-WEB-LIST-MARKER-002 — an ol decimal marker starts at the content edge minus its LayoutUnit-ceiled width.
+"""
+# @tag: unit, browser_engine, layout, paint, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_layout_engine.spl 1%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout.spl 1%
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 300
+val TOL: i64 = 60
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>body{{margin:0;background:#fff;color:#000;font:16px/1.5 'Liberation Sans'}}details{{position:absolute;left:4px;width:380px}}ol{{position:absolute;left:0;margin:0}}</style></head><body><details style=\"top:0\"><summary>Disclosure widget</summary></details><details style=\"top:30px;font-size:20px\"><summary>Disclosure widget</summary></details><details open style=\"top:65px;font-size:24px\"><summary>Disclosure widget</summary></details><details style=\"top:105px;font-size:13px\"><summary>Disclosure widget</summary></details><ol style=\"top:130px\"><li>Ordered item</li><li>Second item</li></ol><ol style=\"top:185px;font-size:20px\"><li>Ordered item</li><li>Second item</li></ol></body></html>"
+
+fn _ch(px: u32, shift: u32) -> i64:
+    (255 - ((px >> shift) & 0xFFu32) as i32) as i64
+
+# LCD ink centroid of window [x0,x1]x[y0,y1] in milli px, -1 when empty.
+fn _centroid(px: [u32], x0: i32, y0: i32, x1: i32, y1: i32) -> i64:
+    if px.len() != (CSS_W * CSS_H) as i64:
+        return -2
+    var m: i64 = 0
+    var w: i64 = 0
+    var y = y0
+    while y <= y1:
+        var x = x0
+        while x <= x1:
+            val p = px[y * CSS_W + x]
+            val r = _ch(p, 16u32)
+            val g = _ch(p, 8u32)
+            val b = _ch(p, 0u32)
+            val base = (x as i64) * 1000
+            m = m + r * (base + 167) + g * (base + 500) + b * (base + 833)
+            w = w + r + g + b
+            x = x + 1
+        y = y + 1
+    if w == 0:
+        return -1
+    (m + w / 2) / w
+
+# windows: x0, y0, x1, y1, chrome_milli per entry. One token per window:
+# "ok" within TOL, else "x0:<got>".
+fn _check(px: [u32], windows: [i64]) -> text:
+    var got = ""
+    var i = 0
+    while i + 4 < windows.len():
+        val c = _centroid(px, windows[i] as i32, windows[i + 1] as i32, windows[i + 2] as i32, windows[i + 3] as i32)
+        val d = c - windows[i + 4]
+        got = got + (if d >= 0 - TOL and d <= TOL: "ok" else: "{windows[i]}:{c}") + " "
+        i = i + 5
+    got
+
+fn _oks(n: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < n:
+        s = s + "ok "
+        i = i + 1
+    s
+
+describe "Summary text and ol marker pens keep Chrome's fractional start (Chrome 159, 1x)":
+    it "AC-1: summary labels at 16/20/24/13 px match Chrome's glyph centroids":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val windows: [i64] = [
+            4, 0, 12, 23, 7038, 21, 0, 95, 23, 56916, 99, 0, 146, 23, 123732,
+            4, 30, 15, 59, 7792, 26, 30, 118, 59, 70101, 123, 30, 181, 59, 153448,
+            4, 65, 19, 100, 11906, 30, 65, 80, 100, 54547, 82, 65, 119, 100, 100730,
+            121, 65, 140, 100, 130554, 147, 65, 169, 100, 159650, 171, 65, 196, 100, 185044,
+            198, 65, 217, 100, 207707,
+            4, 105, 11, 124, 6477, 18, 105, 78, 124, 47155, 81, 105, 119, 124, 101261
+        ]
+        expect(_check(px, windows)).to_equal(_oks(16))
+    it "AC-2: ol decimal markers at 16/20 px match Chrome; the li text does not move":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 1, "cpu_simd")
+        val windows: [i64] = [
+            23, 130, 30, 153, 26703, 32, 130, 34, 153, 33236, 40, 130, 98, 153, 69887,
+            22, 154, 30, 177, 26826, 32, 154, 34, 177, 33236, 40, 154, 93, 177, 67249,
+            18, 185, 28, 214, 23316, 30, 185, 32, 214, 31532, 40, 185, 83, 214, 62373,
+            18, 215, 28, 244, 23457, 30, 215, 32, 244, 31532, 40, 215, 95, 244, 67440
+        ]
+        expect(_check(px, windows)).to_equal(_oks(12))

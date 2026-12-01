@@ -7154,3 +7154,39 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   (the qualcomm `auto` fallback has no LCD path).
 - **Not measured:** bare text in column and wrapping flex containers against
   Chrome (only the row and grid cases are pinned).
+
+## 2026-12-01 — 1x `<summary>` text pen and `<ol>` marker pen keep Chrome's fraction (`work/web-summary-ol-20261201`)
+
+- **Symptom (3840x2160, DPR 1, vs `--disable-gpu` Chrome).** forms-media: 254 px
+  in the `Disclosure widget` row; overview: 117 px on the `1.` / `2.` markers.
+  Neither is an offset of the whole run. Only `o`, `w` and `g` of the label
+  moved (+0.24 px), and only the digit of `1.` moved (-0.24 px) while the `.`
+  matched to 0.01 px. A whole-glyph move of ~0.25 px with its neighbours
+  untouched is a quarter-phase (LCD subpixel) flip: the run's fractional pen
+  is a little off, and only glyphs whose exact pen sits near a phase boundary
+  change cell.
+- **Method.** Per-glyph LCD ink centroid (R/G/B at x + 1/6, 1/2, 5/6, weight
+  255 - channel) per Chrome ink run in a row band. A flip shows as 200-250
+  milli; glyphs placed alike agree within 35 milli. The pixel count alone
+  ("254 px off") does not say which.
+- **`<summary>` (layout_engine, k = 1).** Chrome starts the text at
+  trunc64(0.66em) + trunc64(0.4em) = 16.9375 px (20: 21.1875, 24: 25.421875,
+  13: 13.765625). k = 1 kept the whole-px round (17 / 21 / 25 / 14) and
+  carried no rest, so the label pen was +0.0625 / -0.19 / -0.42 / +0.23 px
+  off. Now `summary_err` = `summary_marker_inline_milli_k1` (rounded UP, so a
+  LayoutUnit tie does not land under itself) - 17000 rides the first line's
+  pen; the box stays at 17 (`details_summary_rendering_spec` pins it).
+- **`<ol>` (paint_layout `_html_draw_ir_list_marker_commands`).** Chrome
+  sizes the outside marker by the LayoutUnit-CEILED width of `"N. "` and ends
+  it on the content edge: 16 px 17.7890625 -> 17.796875, so the pen is
+  content - 17.797. Simple started at content - 18 (the command's whole-px
+  width). The marker command now carries `pen-origin-milli` = whole width -
+  ceiled exact width (grid 1/(64k) px). Limit: the content edge is taken as a
+  whole px; an `<ol>` whose li content edge is fractional (a flex item after
+  fractional content) still misses that fraction.
+- **Trap:** an absolutely positioned `<details>` with no width wraps
+  `Disclosure widget` onto two lines in Simple (Chrome: one line). The spec
+  sets `width:380px`; TODO 546.
+- **Pin:** `test/01_unit/browser_engine/marker_pen_phase_chrome159_spec.spl`
+  (AC-1 summaries at 16/20/24/13 px, AC-2 ol markers at 16/20 px plus li
+  text guards). Base 0/2 (AC-1: 12 of 16 windows off, AC-2: 7 of 12), head 2/2.
