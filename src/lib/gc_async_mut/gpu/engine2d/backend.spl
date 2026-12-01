@@ -1,5 +1,7 @@
 # 2D Engine backend traits.
 
+use std.nogc_sync_mut.sffi.host_heap.{heap_arrays_owned_by_value}
+
 class Engine2DReadback:
     pixels: [u32]
     source: text
@@ -35,10 +37,22 @@ pub fn engine2d_pixel_checksum(pixels: [u32], row_len: i64) -> i64:
     and surfaces repeat themselves: a row equal to the row above reuses that
     row's sum, a block equal to the block above reuses that block's sum,
     and a flat block is value * count. 3600x3040 catalog frame: 3.5 s ->
-    ~0.7 s with the width, ~1.3 s without. Pinned by
-    readback_checksum_frame_rows_spec.spl.
+    ~0.7 s with the width, ~1.3 s without.
+
+    Compiled lanes sum the pixels in one pass instead: the row and block
+    route copies every row into a fresh array and slices every block, and
+    the seed JIT frees none of them -- 2.2 frames of array capacity per
+    readback (17.7 MB at 1280x800, every frame of a retained GUI window).
+    doc/08_tracking/bug/gui_content_software_window_rss_growth_26mb_per_frame_2026-11-30.md
     """
     val total = pixels.len()
+    if not heap_arrays_owned_by_value():
+        var flat: i64 = 0
+        var i: i64 = 0
+        while i < total:  # cpu-lane-loop-ok: compiled one-pass sum, no allocation
+            flat = flat + (pixels[i] as i64)
+            i = i + 1
+        return flat % 2147483647
     val w = if row_len > 0: row_len else: 256
     val blk: i64 = 256
     var bs: [i64] = [0; (w + blk - 1) / blk]

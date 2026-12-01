@@ -163,3 +163,31 @@ The reproduce above after the fix (one run per lane, isolated, 12 GB cap):
    3840x2160 on `vulkan` holds 83,784 KB of array capacity per frame on the
    base seed and 82,975 KB on the S3 seed (`rt_heap_array_capacity_bytes`;
    RSS per frame varied 31-66 MB between runs of one binary).
+
+## 2026-12-01: frame memory (branch `work/gpu-frame-memory-20261201`)
+
+Seed `db800f2d82523104`, JIT, array capacity per frame, 8 frames at
+3840x2160 (one frame 64,800 KB). "keeps" = the caller never frees its frame;
+"releases" = it frees each one; "+ atlas" = lane plus
+`work/font-atlas-switch-20261201` (`d7a57a87c75`).
+
+| scenario | base, keeps | lane, keeps | lane, releases | + atlas, releases |
+|---|---|---|---|---|
+| sparse (5 rows), vulkan | 82,992 | 82,992 | 18,192 | 1,808 |
+| sparse (5 rows), cuda_vulkan | 82,978 | 82,978 | 18,178 | 1,794 |
+| 120 rows, software | 477,757 | 99,486 | 34,686 | 18,302 |
+
+Software lost 5.9 frames per frame: the readback checksum's row copies and
+block slices (`engine2d_pixel_checksum`), the fill scratch of every clear and
+rect (`sw_fill_raw_span`), and the legacy writeback snapshot
+(`_engine2d_draw_ir_adv_composition_owner_with_images`); each is now released
+at the site where it is the call's only holder. The GPU lanes had no
+frame-sized leak inside the library: their growth is the caller's frame plus
+two 1024x1024 font-atlas copies on a face switch (~17 MB, owned by the
+font-atlas lane). What stays (2.2 MB static, 4.4 MB alternating on vulkan,
+6.2 MB software at 1080p) does not scale with the frame: layout and Draw IR.
+Spec: `test/05_perf/browser/web_frame_memory_spec.spl` (1920x1080,
+software / vulkan / cuda_vulkan, 30 frames, bound half a frame): red on base
+(101,566 / 21,445 / 21,413 KB), lane 23,399 / 21,445 / 21,413, lane + atlas
+6,469 / 4,515 / 4,483 (green). Software frame median at 1080p: 39-48 ms lane,
+64-118 ms base (alternated, 3 rounds).
