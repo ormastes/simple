@@ -1,6 +1,6 @@
 # nogc JS engine: compound-assignment target evaluated twice; Error identity by name (2026-12-01)
 
-Status: OPEN. Engine: `src/lib/nogc_sync_mut/js/engine/` (JsInterpreter / JsRuntime).
+Status: FIXED (2026-12-01, branch `work/js-engine-bug-followups-20261201`). Engine: `src/lib/nogc_sync_mut/js/engine/` (JsInterpreter / JsRuntime).
 Found in review of PR #13171. Oracle: node v22. Both were already wrong on base `bfec7a07140`.
 
 ## 1. Compound assignment re-evaluates its target
@@ -38,3 +38,25 @@ Fix direction: give each Error type its own function id and a prototype
 object carrying `name`, `message: ''` and `toString`, linked through `__proto__`.
 
 Not covered here: `new Date()` / `new Map()` still evaluate to non-objects.
+
+## Resolution (2026-12-01)
+
+1. The parser now marks a compound assignment as `Assignment(t, Binary("op=", t, v))`.
+   `eval_assignment` recognises the marked op (`_js_compound_base_op`) and
+   `_eval_compound_assignment` evaluates the target's object and key once,
+   then reads and writes through `Literal` nodes. `a[i++] += 10` gives
+   `11,2;1` and `a[i++] |= 8` gives `9,2;1`, matching node.
+2. `Error`, `TypeError`, `RangeError`, `ReferenceError` and `SyntaxError` are
+   distinct functions, each with a prototype registered in `class_proto_*`
+   (hidden `name`; subtypes link `__proto__` to `Error.prototype`, which has
+   hidden `message: ''` and a native `toString`, `NATIVE_ERROR_TO_STRING`).
+   Instances get a hidden `__proto__`, so `Object.keys`/`JSON.stringify` are
+   unchanged. `instanceof` walks the chain; thrown runtime errors (strings)
+   still answer by name. `String(new Error('x'))` is `Error: x`,
+   `new Error('x') instanceof TypeError` is `false`, and
+   `var E = TypeError; new E('q').name` is `TypeError`.
+
+Spec: `js_parser_depth_spec.spl`, "evaluates a compound assignment target
+once" and "gives each Error type its own constructor and a toString".
+Still open: `new Date()` / `new Map()` are non-objects; `||=`/`&&=`/`??=`
+still always store; `stack` is absent.
