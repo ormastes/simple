@@ -24,6 +24,7 @@ mod mir_inline;
 #[cfg(not(doctest))]
 pub mod jit;
 pub(crate) mod jit_dlsym;
+pub mod jit_sandbox;
 pub(crate) mod jit_sffi_bridges;
 pub mod lean;
 pub mod llvm;
