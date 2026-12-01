@@ -596,7 +596,7 @@ fn _js_parser_class_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
     val be = _js_parser_matching_brace_d(stmt, pos, d)
     val body_end = if be >= 0: be else: stmt.len()
     var i = _js_parser_skip_member_separator(stmt, pos + 1, body_end)
-    # Instance field initializers (`x = 1;`) run at the top of the constructor.
+    # Instance field initializers (`x = 1;`) become the `__simple_fields` step.
     var field_inits = ""
     while i < body_end:
         var mstart = i
@@ -686,14 +686,10 @@ fn _js_parser_class_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
         else:
             methods.push(JsStatement.FnDecl(member_key, params, mbody))
         i = _js_parser_skip_member_separator(stmt, mbe + 1, body_end)
+    # Instance fields are their own step (`__simple_fields`), which the
+    # interpreter runs at base-constructor entry or right after super() returns.
     if field_inits != "":
-        match constructor:
-            JsStatement.FnDecl(cname, cparams, cbody):
-                var with_fields = _js_parse_program_at(ps, d + 1, field_inits)
-                for s in cbody:
-                    with_fields.push(s)
-                constructor = JsStatement.FnDecl(cname, cparams, with_fields)
-            _: pass_dn
+        methods.push(JsStatement.FnDecl("__simple_fields", [], _js_parse_program_at(ps, d + 1, field_inits)))
     JsStatement.ClassDecl(name: name, parent_name: parent_name, constructor: constructor, methods: methods)
 
 # Skip spaces and member separators (`;` `,`) between class body members.
@@ -2011,6 +2007,7 @@ class JsLoweredParams:
 fn _js_parser_lower_params(params_text: text, d: i64) -> JsLoweredParams:
     var names: [text] = []
     var prologue = ""
+    var first_default = -1
     for raw in _js_parser_split_top_level_d(params_text, ",", d):
         val p = raw.trim()
         if p == "":
@@ -2027,9 +2024,15 @@ fn _js_parser_lower_params(params_text: text, d: i64) -> JsLoweredParams:
         val name = if is_pattern: "__simple_param_" + "{index}" else: target
         names.push(name)
         if eq > 0:
+            if first_default < 0:
+                first_default = index
             prologue = prologue + "if (" + name + " === undefined) {{ " + name + " = " + p.slice(eq + 1, p.byte_len()).trim() + "; }} "
         if is_pattern:
             prologue = prologue + "var " + target + " = " + name + "; "
+    # `.length` counts parameters before the first default: a hidden trailing
+    # name records that index (it binds a surplus argument, never read).
+    if first_default >= 0:
+        names.push("__simple_len_" + "{first_default}")
     JsLoweredParams(names: names, prologue: prologue)
 fn _js_parser_find_top_level_assignment_d(expr: text, d: i64) -> i64:
     val n = expr.byte_len()

@@ -657,9 +657,19 @@ impl JsInterpreter:
                     val super_fn = if class_proto >= 0: self._class_parent_fn(fn_id) else: -1
                     if super_fn >= 0:
                         self.env_stack.define_var(fn_env, "__simple_super", JsValue.Function(id: super_fn))
+                        self.env_stack.define_var(fn_env, "__simple_class", JsValue.Function(id: fn_id))
                         if params.len() == 0 and js_fn.body.len() == 0:
-                            # No own constructor: the implicit one calls super(...args).
+                            # No own constructor: the implicit one calls
+                            # super(...args), then initialises its fields.
                             self._js_super_call(super_fn, arg_vals, env, this_val)?
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
+                            self._js_init_fields(fn_id, this_val, env)?
+                    elif class_proto >= 0:
+                        # A base class initialises its fields on entry.
+                        self._js_init_fields(fn_id, this_val, env)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
                     if self.js_nesting >= JS_MAX_CALL_NESTING:
                         return self._js_nesting_range_error()
                     val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
@@ -1026,7 +1036,13 @@ impl JsInterpreter:
                     var super_this = JsValue.Undefined
                     if val Some(tv) = self.env_stack.get_var(env, "this"):
                         super_this = tv
-                    return self._js_super_call(super_fn, super_args, env, super_this)
+                    val super_out = self._js_super_call(super_fn, super_args, env, super_this)?
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    # The derived class's own fields are initialised once super() returns.
+                    if val Some(cv) = self.env_stack.get_var(env, "__simple_class"):
+                        self._js_init_fields(_get_fn_id(cv), super_this, env)?
+                    return Ok(super_out)
                 if callee_name == "Array":
                     return self._js_array_ctor_call(args, env)
             _: pass_dn
@@ -1666,7 +1682,7 @@ impl JsInterpreter:
                                     val prop = src_obj.properties[pi]
                                     self._assign_object_property(
                                         target_id, prop.key, self._own_slot_value(source_id, prop.key, prop.value)
-                                    )
+                                    )?
                                     pi = pi + 1
                             ai = ai + 1
                         return Ok(target)

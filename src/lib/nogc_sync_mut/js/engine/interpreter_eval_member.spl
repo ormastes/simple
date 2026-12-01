@@ -297,9 +297,33 @@ impl JsInterpreter:
             return Ok(JsValue.Undefined)
         val grand_fn = self._class_parent_fn(super_fn)
         if grand_fn >= 0 and parent.params.len() == 0 and parent.body.len() == 0:
-            # The parent has no own constructor: it passes args up.
-            return self._js_super_call(grand_fn, args, env, this_val)
+            # The parent has no own constructor: it passes args up, then runs
+            # its own field initialisers once its super() has returned.
+            self._js_super_call(grand_fn, args, env, this_val)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+            return self._js_init_fields(super_fn, this_val, env)
+        if grand_fn < 0:
+            # A base-class parent initialises its fields on entry.
+            self._js_init_fields(super_fn, this_val, env)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
         self._invoke_function_with_this(super_fn, args, env, this_val)
+
+    # Run class `class_fn`'s own instance field initialisers (the hidden
+    # `__simple_fields` step) with `this_val`; a class without fields is a no-op.
+    me _js_init_fields(class_fn: i64, this_val: JsValue, env: i64) -> JsBrowserResult<JsValue>:
+        val store = self._fn_prop_id(class_fn, false)
+        if store < 0:
+            return Ok(JsValue.Undefined)
+        val slot = self.object_store.find_prop_slot(store, "__simple_fields")
+        if slot < 0:
+            return Ok(JsValue.Undefined)
+        val init_fn = _get_fn_id(self.object_store.prop_values[slot])
+        if init_fn < 0:
+            return Ok(JsValue.Undefined)
+        self._invoke_function_with_this(init_fn, [], env, this_val)?
+        Ok(JsValue.Undefined)
 
     # Member access: obj.prop
     # Look up property on object, with recursive prototype chain fallback
@@ -587,15 +611,19 @@ impl JsInterpreter:
         if _is_function_proto_method(property):
             return self._proto_method_value(property)
         if property == "length":
-            # ponytail: params with defaults still count (spec stops at the
-            # first default); the parser does not mark them yet.
+            # Parameters before the first default or rest parameter; the
+            # parser records the first default as a trailing `__simple_len_<k>`.
             val fid = _get_fn_id(fn_val)
             if fid >= 0 and fid < self.functions.len() and self.functions[fid].closure_env >= 0:
+                val fparams = self.functions[fid].params
                 var arity = 0
-                for p in self.functions[fid].params:
-                    if p.starts_with("__simple_rest_"):
+                for p in fparams:
+                    if p.starts_with("__simple_rest_") or p.starts_with("__simple_len_"):
                         break
                     arity = arity + 1
+                if fparams.len() > 0 and fparams[fparams.len() - 1].starts_with("__simple_len_"):
+                    val last = fparams[fparams.len() - 1]
+                    arity = last.substring(13, last.byte_len()).parse_int() ?? arity
                 return JsValue.Number(v: arity.to_f64())
         val ctor = self._builtin_ctor_name(fn_val)
         if ctor == "":
@@ -1303,7 +1331,7 @@ impl JsInterpreter:
             self.host_dom_mutation_generation
         )
 
-    me _assign_object_property(obj_id: i64, property: text, rhs: JsValue):
+    me _assign_object_property(obj_id: i64, property: text, rhs: JsValue) -> JsBrowserResult<JsValue>:
         if self.has_accessors:
             val acc_owner = self._accessor_owner(obj_id, property)
             if acc_owner >= 0:
@@ -1312,14 +1340,13 @@ impl JsInterpreter:
                 # data slot.
                 val setter_id = _get_fn_id(self.get_object_property(acc_owner, "__simple_set_" + property))
                 if setter_id >= 0:
-                    # ponytail: a throwing setter is dropped here (unit return); route
-                    # it through thrown_value when a library needs setter errors.
-                    val _set_result = self._invoke_function_with_this(setter_id, [rhs], self.global_env, JsValue.Object(id: obj_id))
-                return
+                    # A setter's throw (or engine error) propagates to the assignment.
+                    self._invoke_function_with_this(setter_id, [rhs], self.global_env, JsValue.Object(id: obj_id))?
+                return Ok(JsValue.Undefined)
         if obj_id == self.host_document_id:
             if property == "title":
                 self.host_document_title_value = rhs
-                return
+                return Ok(JsValue.Undefined)
             if property == "cookie":
                 val cookie_text = js_to_string(rhs)
                 if self.pending_host_document_cookie_writes.len() >= 32:
@@ -1333,12 +1360,12 @@ impl JsInterpreter:
                     self.host_document_id, "cookie",
                     JsValue.String(v: cookie_text)
                 )
-                return
+                return Ok(JsValue.Undefined)
         if obj_id == self.host_body_id and (
             property == "innerHTML" or property == "textContent"
         ):
             self._publish_host_body_mutation(property, rhs)
-            return
+            return Ok(JsValue.Undefined)
         if obj_id == self.host_location_id and property == "href":
             val href = js_to_string(rhs)
             self.set_object_property_direct(
@@ -1366,7 +1393,7 @@ impl JsInterpreter:
             self.set_object_property_direct(
                 obj_id, "hash", JsValue.String(v: _js_location_hash(href))
             )
-            return
+            return Ok(JsValue.Undefined)
         if (
             obj_id == self.host_session_storage_id or
             obj_id == self.host_local_storage_id
@@ -1382,7 +1409,7 @@ impl JsInterpreter:
                 self._sync_storage_length(obj_id)
             else:
                 self.logger.warn("Web Storage quota reached")
-            return
+            return Ok(JsValue.Undefined)
         val observed_dom_property = self._host_dom_observes_property(
             obj_id, property
         )
@@ -1407,6 +1434,7 @@ impl JsInterpreter:
              not strict_equals(before, stored))
         ):
             self._mark_host_dom_mutation()
+        Ok(JsValue.Undefined)
 
     # `o.x++` / `++o[k]` / `--`: the target object and key are evaluated
     # once, read through [[Get]] (getters) and written back through the
@@ -1438,12 +1466,12 @@ impl JsInterpreter:
         val n = to_number(old_val)
         val new_n = if op.starts_with("++"): n + 1.0 else: n - 1.0
         val new_val = JsValue.Number(v: new_n)
-        self._write_member_value(obj_val, key, new_val)
+        self._write_member_value(obj_val, key, new_val)?
         if op.ends_with("pre"):
             return Ok(new_val)
         Ok(JsValue.Number(v: n))
 
-    me _write_member_value(obj_val: JsValue, property: text, rhs: JsValue):
+    me _write_member_value(obj_val: JsValue, property: text, rhs: JsValue) -> JsBrowserResult<JsValue>:
         val obj_id = self._js_prop_id_w(obj_val)
         if obj_id >= 0:
             # `a.length = n` drops the elements at n and above.
@@ -1457,7 +1485,8 @@ impl JsInterpreter:
                                     self.object_store.truncate_array(obj_id, new_len)
                             _: pass_dn
                     _: pass_dn
-            self._assign_object_property(obj_id, property, rhs)
+            return self._assign_object_property(obj_id, property, rhs)
+        Ok(JsValue.Undefined)
 
     # Compound assignment `t op= v` (the parser marks it as value
     # Binary("op=", t, v)). The target's object and key are evaluated ONCE,
@@ -1482,7 +1511,7 @@ impl JsInterpreter:
                     val rhs = self.eval_expression(right, env)?
                     if self.control_thrown:
                         return Ok(JsValue.Undefined)
-                    self._write_member_value(obj_val, property, rhs)
+                    self._write_member_value(obj_val, property, rhs)?
                     return Ok(rhs)
                 return self.eval_assignment(once, JsExpression.Binary(op: base_op, left: once, right: right), env)
             JsExpression.ComputedMember(object, property):
@@ -1502,7 +1531,7 @@ impl JsInterpreter:
                     val rhs = self.eval_expression(right, env)?
                     if self.control_thrown:
                         return Ok(JsValue.Undefined)
-                    self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)
+                    self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)?
                     return Ok(rhs)
                 return self.eval_assignment(once, JsExpression.Binary(op: base_op, left: once, right: right), env)
             JsExpression.Identifier(name):
@@ -1549,7 +1578,7 @@ impl JsInterpreter:
                 val rhs = self.eval_expression(value, env)?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
-                self._write_member_value(obj_val, property, rhs)
+                self._write_member_value(obj_val, property, rhs)?
                 return Ok(rhs)
             JsExpression.ComputedMember(object, property):
                 val obj_val = self.eval_expression(object, env)?
@@ -1561,7 +1590,7 @@ impl JsInterpreter:
                 val rhs = self.eval_expression(value, env)?
                 if self.control_thrown:
                     return Ok(JsValue.Undefined)
-                self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)
+                self._write_member_value(obj_val, _js_computed_member_key(key_val), rhs)?
                 return Ok(rhs)
             _:
                 val rhs = self.eval_expression(value, env)?
@@ -1688,7 +1717,7 @@ impl JsInterpreter:
                     # empty write instead (matching removeProperty).
                     self._assign_object_property(
                         id, property, JsValue.String(v: "")
-                    )
+                    )?
                     return Ok(JsValue.Boolean(v: true))
                 val before = self.get_object_property(id, property)
                 self.object_store.remove_property(id, property)
