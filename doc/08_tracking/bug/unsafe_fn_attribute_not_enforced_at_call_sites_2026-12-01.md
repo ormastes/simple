@@ -120,3 +120,8 @@ resolution, plain and aliased).
   an `@unsafe` body function (top callees: `llvm_loader._lc1.._lc4`, `_u8_at`,
   `cranelift_iconst`, Vulkan SFFI helpers, `sffi/io.path_absolute`). Shrinking it
   is a follow-up; the lint level can move to `deny` once the baseline is empty.
+- **Where the ratchet runs.** `code-idiom-gates.yml` triggers on pushes to
+  `main` and on PRs labelled `ci:full` (also `release/**` PRs), plus
+  `workflow_dispatch`; a plain push to `release/1.0.0` does not run it. The
+  baseline is keyed by path, so moving or renaming a baselined file fails the
+  ratchet until the baseline is regenerated.
