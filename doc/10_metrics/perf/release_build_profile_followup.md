@@ -166,3 +166,62 @@ executable oracles and action counts. The retained commands replayed with
 new output paths. The diagnostic also refused an existing output directory
 and an untracked target before building. Native Windows execution of this
 Go diagnostic remains a separate platform check.
+
+## Matched Linux x64 routing finalist
+
+On 2026-12-01, the routing experiment in [PR #13282](https://github.com/ormastes/simple/pull/13282) completed 30 paired target-cold builds and 30 paired exact repeats. Both producers are provisional rung 1, seed-native, with release admission `none`.
+
+| Producer | Source revision | Binary SHA-256 |
+|---|---|---|
+| [Baseline](https://github.com/ormastes/simple/actions/runs/46587091606) | `f47ed73a8d1822e14f85230033fcccee512763e2` | `abc3d48287bf3d095c1909fda9e9fa7103110e3a2b882900b835b9d9ce356174` |
+| [Candidate](https://github.com/ormastes/simple/actions/runs/46587091670) | `ed09a1b0e6baab34d6084198e8db7b8cd4830349` | `dad03e8bdb34b4fe0893a385fd9acca250115c11c17e11336d093f0402fbcce8` |
+
+| Whole invocation | Baseline median and range (s) | Candidate median and range (s) | Median paired reduction (95% interval) | Max RSS baseline / candidate (MiB) |
+|---|---:|---:|---:|---:|
+| Target cold, dependencies warm | 17.837 (16.723 to 18.619) | 8.439 (7.649 to 9.902) | 52.78% (52.28% to 53.51%) | 188.0 / 184.5 |
+| Exact repeat | 17.830 (16.833 to 18.788) | 4.837 (4.513 to 6.246) | 72.94% (72.40% to 73.32%) | 188.0 / 184.0 |
+
+Both intervals support the 5% local whole-build improvement gate. Each percentage uses `1 - candidate / baseline` within the pair. The percentile bootstrap resampled 10,000 times within the three observed sessions. The intervals describe this host and workload. Peak RSS is the Linux child-process resource high-water mark. Aggregate process-tree peak memory and tail latency remain unqualified.
+
+The fixture adds 30 tracked single-file Hello targets at revision `23f65efd2ce92155959470c87d0b7ef6b4cfd52f` before either producer warms inventory or dependencies. Three test sessions each used a new user, project, runtime and temporary cache per producer. Each session warmed a distinct target with the same dependency configuration, then used alternating baseline/candidate order for both cold and repeat measurements. The host was WSL2 x86-64 with kernel 6.18.58.1, tmpfs for inputs and caches, two requested threads, Cranelift, the core-c-bootstrap runtime bundle, and the default target profile. The production memory reserve stayed enabled. The runner recorded `/proc/loadavg` before and after each pair. The table includes every sample.
+
+All 60 target-cold invocations compiled and linked the project. Each emitted executable printed the expected message and exited successfully. The baseline used the file worker pool on all cold builds. The candidate skipped the pool and restored the output with its worker skipped in all 30 repeats. Runtime object and archive snapshots matched their respective warm seed state on each cold run. The earlier executable pilot also covered the multi-module and explicitly requested pool controls and a same-size edit with the mtime preserved.
+
+State **BENCHMARKED** for the candidate named in the table. The revised candidate head, additional platforms, and standalone SPipe checks require separate evidence. The compile/link stage comparison with Go and the equivalent-source-consistency comparison remain open.
+
+### Raw matched samples
+
+Times are seconds. RSS columns are KiB. `B` denotes baseline and `C` candidate.
+
+| Session | Target | First | B cold | C cold | B repeat | C repeat | B cold RSS | C cold RSS | B repeat RSS | C repeat RSS |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | finalist01 | baseline | 18.490175 | 9.901720 | 18.164430 | 4.915781 | 191100 | 187676 | 191348 | 188252 |
+| 1 | finalist02 | candidate | 17.805038 | 8.421515 | 17.959181 | 4.734698 | 191960 | 187580 | 192536 | 187140 |
+| 1 | finalist03 | baseline | 17.510088 | 8.215885 | 17.776234 | 4.901899 | 191540 | 188288 | 191468 | 187992 |
+| 1 | finalist04 | candidate | 17.509433 | 8.317014 | 17.388857 | 4.780649 | 191236 | 187684 | 192128 | 188292 |
+| 1 | finalist05 | baseline | 17.714869 | 8.014679 | 17.641362 | 4.866973 | 191956 | 187100 | 192036 | 188176 |
+| 1 | finalist06 | candidate | 17.822139 | 8.315671 | 17.625417 | 4.945976 | 190700 | 187608 | 191504 | 187496 |
+| 1 | finalist07 | baseline | 18.283598 | 8.711671 | 17.704915 | 4.902137 | 191848 | 187248 | 191496 | 187112 |
+| 1 | finalist08 | candidate | 18.156376 | 9.770705 | 18.721018 | 6.246455 | 191544 | 188068 | 192188 | 188284 |
+| 1 | finalist09 | baseline | 18.271337 | 8.511889 | 18.620870 | 4.839248 | 192112 | 188712 | 190412 | 188036 |
+| 1 | finalist10 | candidate | 18.618577 | 8.637294 | 18.187940 | 4.908217 | 191816 | 187552 | 192184 | 187564 |
+| 2 | finalist11 | baseline | 18.614751 | 9.003931 | 17.835141 | 5.037100 | 192092 | 187564 | 191668 | 187456 |
+| 2 | finalist12 | candidate | 18.418728 | 8.283970 | 18.482997 | 5.105132 | 191676 | 187180 | 192136 | 187572 |
+| 2 | finalist13 | baseline | 17.467635 | 8.692615 | 18.306606 | 4.635193 | 192256 | 186872 | 192116 | 188364 |
+| 2 | finalist14 | candidate | 18.169438 | 8.564831 | 17.669342 | 5.031323 | 192196 | 188232 | 192252 | 187628 |
+| 2 | finalist15 | baseline | 18.028462 | 8.696482 | 18.788407 | 4.932495 | 191952 | 187468 | 192116 | 186788 |
+| 2 | finalist16 | candidate | 18.270665 | 8.398987 | 18.276364 | 4.825920 | 192152 | 186756 | 192048 | 187632 |
+| 2 | finalist17 | baseline | 17.785746 | 8.662185 | 18.525713 | 4.757229 | 190216 | 187140 | 191360 | 187520 |
+| 2 | finalist18 | candidate | 18.084400 | 8.596108 | 18.381099 | 5.094026 | 192528 | 186432 | 190224 | 187500 |
+| 2 | finalist19 | baseline | 18.239288 | 8.086326 | 17.669750 | 4.562578 | 190624 | 188072 | 192036 | 186960 |
+| 2 | finalist20 | candidate | 18.117608 | 7.961966 | 17.825107 | 4.827927 | 192108 | 187568 | 191520 | 186880 |
+| 3 | finalist21 | baseline | 17.957276 | 8.417946 | 18.329827 | 4.880981 | 190320 | 188300 | 192168 | 188380 |
+| 3 | finalist22 | candidate | 17.836282 | 8.524369 | 17.259477 | 4.835412 | 192264 | 188892 | 190744 | 187032 |
+| 3 | finalist23 | baseline | 17.472407 | 7.868550 | 16.833443 | 4.799746 | 191864 | 187804 | 190920 | 186648 |
+| 3 | finalist24 | candidate | 17.482643 | 8.457246 | 17.295675 | 4.513005 | 191536 | 187536 | 192196 | 186912 |
+| 3 | finalist25 | baseline | 17.534100 | 7.883534 | 17.054045 | 4.975625 | 191936 | 188352 | 192016 | 187248 |
+| 3 | finalist26 | candidate | 17.087856 | 8.576319 | 17.507426 | 4.679691 | 191284 | 186936 | 192068 | 187540 |
+| 3 | finalist27 | baseline | 17.444888 | 8.255290 | 17.455357 | 4.694314 | 191628 | 188336 | 191592 | 188464 |
+| 3 | finalist28 | candidate | 17.502316 | 7.923677 | 17.974303 | 4.822023 | 192048 | 187076 | 191776 | 187532 |
+| 3 | finalist29 | baseline | 17.836764 | 8.585454 | 18.175827 | 4.794493 | 191312 | 188340 | 191500 | 187280 |
+| 3 | finalist30 | candidate | 16.723075 | 7.649242 | 17.142662 | 4.637774 | 191244 | 187580 | 192012 | 187404 |
