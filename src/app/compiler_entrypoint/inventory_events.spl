@@ -9,6 +9,7 @@ use app.compiler_entrypoint.inventory_git_batches.{
     compiler_inventory_git_family_membership_rows_v1,
     compiler_inventory_git_capture_fits_v1}
 use app.io.env_ops.{env_get}
+use std.nogc_sync_mut.io_runtime.{host_os}
 use std.nogc_sync_mut.io.stderr_ops.{stderr_write}
 use app.compiler_entrypoint.inventory_trace.{CompilerInventoryTraceV1, inventory_trace_create_v1}
 use std.common.crypto.sha256.{sha256_text}
@@ -24,7 +25,7 @@ use std.scv.compile_source_inventory_core.{compile_source_inventory_identity_cmp
 use std.nogc_sync_mut.io.dir_ops.{dir_walk, dir_list}
 use std.nogc_sync_mut.io.file_ops.{
     file_delete, file_is_regular_no_follow, file_size, file_atomic_write,
-    file_read_regular_no_follow_bounded, file_modified_time
+    file_read_regular_no_follow_bounded, file_modified_time, file_hash_sha256
 }
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros, time_now_micros}
 use std.nogc_async_mut.file_system.event_watch.{FsWatchEvent}
@@ -844,6 +845,32 @@ fn compiler_inventory_membership_merge_v1(
                 if compiler_inventory_family_v1(path) == family: merged.push(path)
     merged
 
+# Git for Windows can omit a tracked edit that preserves its size and mtime.
+# Recheck admitted bytes and feed missed changes through the normal event path.
+fn compiler_inventory_content_changes_v1(
+    root: text, source_roots: [text], entries: [CompileSourceInventoryEntryV1],
+    observed: [CompileSourceEventV1], cost: ScvCompileCostV1? = None
+) -> Result<[CompileSourceEventV1], text>:
+    var seen: Dict<text, bool> = {}
+    for event in observed: seen[event.source_identity] = true
+    var changes: [CompileSourceEventV1] = []
+    for entry in entries:
+        val path = entry.source_identity
+        if seen.has(path) or not compiler_inventory_path_selected_v1(path, source_roots):
+            continue
+        val absolute = root + "/" + path
+        val digest = file_hash_sha256(absolute)
+        if digest.is_some() and digest! == entry.content_digest: continue
+        if digest.is_none() and file_exists(absolute):
+            return Err("content-read-failed:" + path)
+        val operation = if digest.is_none(): "delete" else: "modify"
+        match _compiler_inventory_event_for_path_cost_v1(root, operation, path, cost):
+            case Ok(event):
+                if event.is_none(): return Err("content-event-missing:" + path)
+                changes.push(event!)
+            case Err(reason): return Err(reason)
+    Ok(changes)
+
 fn compiler_inventory_untracked_deletions_v1(
     root: text, previous: [text], current: [text], source_roots: [text]
 ) -> [CompileSourceEventV1]?:
@@ -1026,8 +1053,22 @@ fn _compiler_inventory_refresh_observed_cost_v1(
         logical_members.join("\n"), source_roots)
     if not logical_digests.valid:
         return compiler_inventory_invalid_v1("directory-alias-membership-invalid")
+    val reported = direct.events + aliases.events
+    val rechecked: [CompileSourceEventV1] = if not cold_init and host_os() == "windows":
+        val admitted = compile_source_inventory_read_admitted_digest_v1(
+            cache_root, cursor.inventory_digest, true)
+        if not admitted.valid or admitted.inventory.is_none() or
+                admitted.inventory!.generation != cursor.inventory_generation:
+            return compiler_inventory_invalid_v1("windows-content-inventory-invalid")
+        match compiler_inventory_content_changes_v1(
+                root, source_roots, admitted.inventory!.entries, reported, cost):
+            case Ok(events): events
+            case Err(reason):
+                return compiler_inventory_invalid_v1("windows-content-refresh-failed:" + reason)
+    else:
+        []
     val observed = CompilerInventoryGitEventsV1(
-        direct.events + aliases.events, logical_digests.src_digest,
+        reported + rechecked, logical_digests.src_digest,
         logical_digests.test_digest, logical_digests.paths, logical_digests.examples_tooling_digest)
     if trace.is_some():
         trace!.observed(observed.events.len(), observed.untracked_paths.len(),
@@ -1078,7 +1119,9 @@ fn _compiler_inventory_refresh_observed_cost_v1(
             git_events.push(event)
         next_membership_paths = compiler_inventory_membership_merge_v1(
             previous!, observed.untracked_paths, source_roots)
-    var next_dirty = direct.dirty_paths
+    var current_dirty = direct.dirty_paths
+    for event in rechecked: current_dirty.push(event.source_identity)
+    var next_dirty = current_dirty
     if previous_dirty.is_some():
         var still_listed: Dict<text, bool> = {}
         for path in direct.dirty_paths: still_listed[path] = true
@@ -1093,7 +1136,7 @@ fn _compiler_inventory_refresh_observed_cost_v1(
                     return compiler_inventory_invalid_v1("dirty-tracked-reconcile-failed")
                 git_events = next!
         next_dirty = compiler_inventory_membership_merge_v1(
-            previous_dirty!, direct.dirty_paths, source_roots)
+            previous_dirty!, current_dirty, source_roots)
     val untracked_src_digest = if observed.untracked_src_digest != "":
         observed.untracked_src_digest
     elif cursor.valid and cursor.untracked_src_digest != "":
@@ -1499,6 +1542,7 @@ export compiler_inventory_refresh_traced_v1
 export compiler_inventory_refresh_traced_cost_v1
 export CompilerInventoryRefreshV1
 export compiler_inventory_refresh_v1
+export compiler_inventory_content_changes_v1
 export compiler_inventory_parse_name_status_v1
 export compiler_inventory_listed_row_refusal_v1
 export compiler_inventory_parse_porcelain_v1
