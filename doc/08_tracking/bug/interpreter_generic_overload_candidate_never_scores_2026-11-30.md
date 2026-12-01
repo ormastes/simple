@@ -300,7 +300,7 @@ class (`use blib.{Box, Thing}`) are also covered. Both are observed results
 impl-block case was not traced.
 
 Not covered (gaps, unchanged):
-- Enum static methods (`Enum__m`). Enums are not in `classes`.
+- FIXED 2026-12-01: enum static methods (`Enum__m`). Entry-module enum statics were not registered as mangled fns at all, and `mangled_static_owner` (was `_class`) now also resolves through the call site's `enums` table via `StaticOwner` (name + span match, multi-candidate path only, no per-call allocation). Evidence: cargo tests `mangled_static_method_of_a_generic_enum_sees_the_enum_type_parameter` (121) and `..._concrete_enum_still_rejects_a_wrong_class` fail before ("function `Opt__make` not found"), pass after; interpreter_generic_fn_class_arg 31/31. Still open: imported-module (lazy path) enum statics are not in FUNCTION_OVERLOADS.
 - The JIT lane. A bare `Box__make` call does not resolve there ("unresolved
   external symbol 'Box__make'"), so the module demotes to the interpreter,
   which is the lane fixed here.
@@ -350,3 +350,28 @@ Evidence (static method follow-up). The seed is
   - parity; RSS 1295 MB on both
   - genscore run 1 overlapped the spec run (wall 60.7 s against 35.9 s
     CPU). Runs 2 and 3 alone still show parity.
+
+## Two modules declaring `class Box`: `Box__make` not found (2026-12-01)
+
+Fixed on the interpreter lane. Seed `simple-local-20261201-genscore.exe`
+reproduced `error[E1002]: function `Box__make` not found` when `pa` and `pb`
+both declare `class Box` with `static fn make`, for a call from the importer of
+either (the dot form `Box.make(..)` worked).
+
+Root cause: registration (`evaluation_helpers.rs`) names a static method
+`<identity>__make`, where `identity` is the bare class name only for a class no
+other module owns, and the owner-mangled `__spl_flat_<stem>_<hash>__Box`
+otherwise. With a collision no bare `Box__make` is registered at all, and the
+call path had no step that mapped `Box__make` back through the caller's import.
+
+Fix (`interpreter_call/mod.rs`): before the E1002 error, `scoped_static_function`
+splits the name at each `__`; `imported_class_static` follows the calling
+module's import binding for `Box` (re-export facades, bounded to 16 hops) to the
+declaring owner and calls that owner's `<identity>__make`. Selection is by the
+caller's own import, not by span. With no binding in scope and two or more
+owner-mangled `..__Box__make` candidates the call is rejected as
+"reference to `Box__make` is ambiguous: N modules declare class `Box`".
+The failure-path only; no hot path is touched, so no perf measurement was taken.
+
+Tests: `compiler/tests/interpreter_dup_class_static_mangled_call.rs` (3).
+Not covered: the JIT lane (still demotes), enum statics.

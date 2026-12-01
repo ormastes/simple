@@ -446,3 +446,31 @@ reads a boxed float as an int
    - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
    - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
    - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
+## Shared hotspot / JIT execution service (2026-12-01, design only)
+
+Design: `doc/05_design/compiler/jit/shared_hotspot_execution_service.md`.
+Nothing in it is implemented yet. Pointers that save a search:
+
+- Stateful owner of tiering is `src/compiler/95.interp/execution`
+  (`tiered_jit.spl` planner structs, `tiered_jit_manager.spl:65`
+  `TieredJitManager`). Two other managers exist
+  (`src/lib/nogc_sync_mut/jit/tiered_jit.spl:86`,
+  `src/lib/common/js/engine/jit.spl:21`); do not add a fourth.
+- `JitTier.Fast` is the top tier that really runs: no Tier-2 compiler exists
+  (`tiered_jit_manager.spl:194`). `safe_deopt` is a caller-supplied boolean, not
+  a deoptimizer; no OSR, frame-state or stack-map code exists.
+- Seed JIT externs are `rt_jit_*` in
+  `src/compiler_rust/compiler/src/interpreter_extern/jit_native.rs`. The only
+  compile entry is `rt_jit_compile_source` (`:128`): parse -> HIR -> MIR ->
+  `compile_module`. Calls are by name string and `i64` only. `MirModule` has no
+  serialized form, so the IR entry is a new validated container (JIR v1, design
+  §8), not a `MirModule` dump.
+- `src/app/io/jit_sffi.spl` has no externs; it is a soft interpreter fallback
+  and `rt_exec_manager_compile_mir` (`:357`) refuses serialized MIR.
+- Publish code through the loader's existing mechanisms, not a new one:
+  `src/compiler/99.loader/joinpoint_slots.spl` (`patch_cell` `:289`,
+  `drain_retired` `:321`), `hot_swap_pin.spl` (`hot_swap_try` `:126`),
+  `smf_mmap_native.spl` (RW -> RX, icache flush). `rt_mmap_raw` refuses W+X.
+- "Compiled" is not "entered" (owner decision D14): report evidence level E0-E3
+  (design §9) with any native-tier claim.

@@ -213,3 +213,32 @@ cd <git checkout> && systemd-run --user --scope -p MemoryMax=24G -p MemorySwapMa
 The expected child peak is near 3 GB, not 11 GB. Then re-run the six orchestrator/container rows.
 
 **Interim, diagnostic only:** narrowing `SIMPLE_MCDC_INCLUDE` bounds the manifest. It is not MC/DC-compliant evidence.
+
+## Path 2 memory: the 2.7 GB `run` baseline (TODO 510, 2026-12-01)
+
+This is the memory that remains with MC/DC off, after #13323. Measured on P4 `final5` (exe sha256 `ca27041c…7f84`), each run capped, peak RSS from `/usr/bin/time`. Warm repeats agree within 1%; the first run after the checkout or inventory changes reads about 200 MB higher.
+
+| `run` of | Peak RSS | Wall |
+|---|---|---|
+| empty file / `print 1` | 1.48 GB | 21–30 s |
+| `use std.io_runtime` (73 modules) | 2.37 GB | 71 s |
+| `use std.spec` / `tiny_spec` (100–101 modules) | 2.68 GB | 56–63 s |
+
+Two contributors, neither fixed yet:
+
+1. **SCV source inventory decoded six times, about 1.3 GB.**
+   - Every run decodes the same 18.6 MB, 48k-row inventory six times before compiling anything. The callers, named by gdb, are the binding check, apply-and-publish, the publish readback, source authority, snapshot entries and the admitted-digest reader.
+   - Each pass costs about 300 MB in P4; gdb shows 88 → 387 MB inside the decode function alone.
+   - The same decode built natively by Stage 2 (`s2/simple`, sha256 `c7c151462a20…`) peaks at 81 MB on release source and 87 MB on P4's own `be698e8`. So the per-pass cost comes from how P4 was built, not from the source.
+   - Release has since removed the readback decode and memoizes most readers; the pass count on release has not been measured.
+2. **Stdlib closure, about 1.2 GB.**
+   - Parse is about 0.55 GB, surface building 0.3 GB and HIR 0.2 GB, for 1.19 MB of source.
+   - `io_runtime` and `process_ops` (212 KB) are in one import cycle, so any `use std.io_runtime` costs about 0.87 GB.
+   - Stubbing the `io_runtime → process_ops` edge left the closure unchanged (73/101 modules), because `sosix/host_facade` and other paths also reach `process_ops`.
+   - Cutting the cycle is a multi-file stdlib change in the SOSIX area and needs an owner.
+
+**Next steps:**
+- Measure the decode pass count and per-pass cost on a P4 built from current release (TODO 508).
+- Assign the `io_runtime`/`process_ops` cycle cut.
+
+The repro programs (`d.spl`, `d2.spl`, `h.spl`) and the logs are kept outside git in `/home/yoon/dev/orch-p4-evidence-20261201/baseline-repro/`.

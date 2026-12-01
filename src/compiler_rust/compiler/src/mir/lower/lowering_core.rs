@@ -1236,6 +1236,159 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Site-J elision gate. `true` only when the site-J entry copy of
+    /// parameter `param` is unobservable, so skipping it is exact:
+    ///
+    /// * every mention of the parameter is the root of a field-read chain
+    ///   whose result is not a declared value type (no bare use: returned,
+    ///   bound, passed, stored, captured, put in a literal);
+    /// * no field store, reassignment, or store through anything but a plain
+    ///   local (or an index into a plain local array);
+    /// * the body runs no user code (no call, closure, user method, generator
+    ///   or actor form), so the caller's original cannot be written while the
+    ///   callee still reads it.
+    ///
+    /// The walk is a whitelist: any statement or expression form not listed
+    /// returns `false` and the copy is kept.
+    pub(super) fn struct_param_is_read_only_leaf(&self, body: &[HirStmt], param: usize) -> bool {
+        body.iter().all(|s| self.leaf_stmt_ok(s, param))
+    }
+
+    fn leaf_stmt_ok(&self, stmt: &HirStmt, param: usize) -> bool {
+        match stmt {
+            HirStmt::Let { local_index, value, .. } => {
+                *local_index != param && value.as_ref().is_none_or(|v| self.leaf_expr_ok(v, param))
+            }
+            HirStmt::Assign { target, value } => {
+                let target_ok = match &target.kind {
+                    HirExprKind::Local(idx) => *idx != param,
+                    HirExprKind::Index { receiver, index } => {
+                        matches!(receiver.kind, HirExprKind::Local(idx) if idx != param)
+                            && self.is_builtin_operand(receiver.ty)
+                            && self.is_builtin_operand(index.ty)
+                            && self.leaf_expr_ok(index, param)
+                    }
+                    _ => false,
+                };
+                target_ok && self.leaf_expr_ok(value, param)
+            }
+            HirStmt::Return(value) => value.as_ref().is_none_or(|v| self.leaf_expr_ok(v, param)),
+            HirStmt::Expr(e) => self.leaf_expr_ok(e, param),
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.leaf_expr_ok(condition, param)
+                    && then_block.iter().all(|s| self.leaf_stmt_ok(s, param))
+                    && else_block
+                        .as_ref()
+                        .is_none_or(|b| b.iter().all(|s| self.leaf_stmt_ok(s, param)))
+            }
+            HirStmt::While { condition, body, .. } => {
+                self.leaf_expr_ok(condition, param) && body.iter().all(|s| self.leaf_stmt_ok(s, param))
+            }
+            HirStmt::Loop { body, .. } => body.iter().all(|s| self.leaf_stmt_ok(s, param)),
+            HirStmt::Break | HirStmt::Continue => true,
+            _ => false,
+        }
+    }
+
+    fn leaf_expr_ok(&self, expr: &HirExpr, param: usize) -> bool {
+        match &expr.kind {
+            HirExprKind::Integer(_)
+            | HirExprKind::Float(_)
+            | HirExprKind::String(_)
+            | HirExprKind::Bool(_)
+            | HirExprKind::Nil
+            | HirExprKind::Global(_) => true,
+            HirExprKind::Local(idx) => *idx != param,
+            HirExprKind::FieldAccess { receiver, .. } => {
+                if Self::field_chain_root(receiver) == Some(param) {
+                    !self.is_declared_value_type(expr.ty)
+                } else {
+                    self.leaf_expr_ok(receiver, param)
+                }
+            }
+            // Operators on a user type may dispatch to user code (operator
+            // overloads, `__getitem__`, conversions): builtin operands only.
+            HirExprKind::Binary { left, right, .. } => {
+                self.is_builtin_operand(left.ty)
+                    && self.is_builtin_operand(right.ty)
+                    && self.leaf_expr_ok(left, param)
+                    && self.leaf_expr_ok(right, param)
+            }
+            HirExprKind::Unary { operand, .. } => {
+                self.is_builtin_operand(operand.ty) && self.leaf_expr_ok(operand, param)
+            }
+            HirExprKind::Cast { expr: inner, target } => {
+                self.is_builtin_operand(inner.ty) && self.is_builtin_operand(*target) && self.leaf_expr_ok(inner, param)
+            }
+            HirExprKind::Index { receiver, index } => {
+                self.is_builtin_operand(receiver.ty)
+                    && self.is_builtin_operand(index.ty)
+                    && self.leaf_expr_ok(receiver, param)
+                    && self.leaf_expr_ok(index, param)
+            }
+            HirExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.leaf_expr_ok(condition, param)
+                    && self.leaf_expr_ok(then_branch, param)
+                    && else_branch.as_ref().is_none_or(|e| self.leaf_expr_ok(e, param))
+            }
+            HirExprKind::Block(stmts) => stmts.iter().all(|s| self.leaf_stmt_ok(s, param)),
+            HirExprKind::MethodCall { receiver, method, args, .. } => {
+                let builtin_receiver = receiver.ty == TypeId::STRING
+                    || matches!(
+                        self.type_registry.and_then(|r| r.get(receiver.ty)),
+                        Some(crate::hir::HirType::Array { .. })
+                    );
+                builtin_receiver
+                    && Self::is_pure_builtin_read_method(method)
+                    && self.leaf_expr_ok(receiver, param)
+                    && args.iter().all(|a| self.leaf_expr_ok(a, param))
+            }
+            _ => false,
+        }
+    }
+
+    /// The local at the root of a pure `FieldAccess` chain, if any.
+    fn field_chain_root(expr: &HirExpr) -> Option<usize> {
+        match &expr.kind {
+            HirExprKind::Local(idx) => Some(*idx),
+            HirExprKind::FieldAccess { receiver, .. } => Self::field_chain_root(receiver),
+            _ => None,
+        }
+    }
+
+    fn is_declared_value_type(&self, ty: TypeId) -> bool {
+        self.type_registry
+            .and_then(|r| r.get_type_name(ty))
+            .is_some_and(|name| self.type_value_kinds.get(name) == Some(&true))
+    }
+
+    /// Primitive scalar (not `any`), text, or array: no operator on it can
+    /// run user code.
+    fn is_builtin_operand(&self, ty: TypeId) -> bool {
+        (ty.0 <= TypeId::CHAR.0 && ty != TypeId::ANY && ty != TypeId::VOID)
+            || matches!(
+                self.type_registry.and_then(|r| r.get(ty)),
+                Some(crate::hir::HirType::Array { .. })
+            )
+    }
+
+    /// Text/array methods that only read their receiver and run no user code.
+    fn is_pure_builtin_read_method(method: &str) -> bool {
+        matches!(
+            method,
+            "len" | "byte_len" | "is_empty" | "starts_with" | "ends_with" | "contains" | "index_of"
+        )
+    }
+
     /// Set type registry reference for looking up unit type constraints
     pub fn with_type_registry(mut self, registry: &'a crate::hir::TypeRegistry) -> Self {
         self.type_registry = Some(registry);
@@ -2736,8 +2889,18 @@ impl<'a> MirLowerer<'a> {
         // Must run after begin_function (needs an active block) and before the
         // body is lowered (every read of an ordinary by-value parameter inside
         // the body must see the copy, not the caller's original).
+        //
+        // Elision: a read-only leaf use of the parameter cannot observe the
+        // difference between the copy and the caller's storage, so the copy
+        // (an rt_alloc that nothing frees) is skipped. See
+        // `struct_param_is_read_only_leaf` and
+        // doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md.
+        let any_mut_param = func.params.iter().any(|p| p.is_mutable());
         for (i, param) in func.params.iter().enumerate() {
             if !param.is_mutable() {
+                if !any_mut_param && self.struct_param_is_read_only_leaf(&func.body, i) {
+                    continue;
+                }
                 self.copy_param_if_value_type(i, param.ty)?;
             }
         }
