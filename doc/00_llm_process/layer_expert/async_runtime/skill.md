@@ -159,6 +159,13 @@ that cell; `state` is only the construction-time admission snapshot.
 `HostJoinSet` owns a single-threaded `HostRuntime` and drives it from
 `try_join_next`.
 
+JS engine tiers (async unify R6): the only engine is
+`std.nogc_sync_mut.js.engine`. Every `interpreter*.spl` under
+`gc_async_mut/js/engine/` and `nogc_async_mut/js/engine/` is a one-line
+`export use` mirror; never add bodies there (an `impl JsInterpreter` in a
+mirror attaches methods to the canonical class). `engine_tier_mirror_spec`
+pins this.
+
 `HostRuntime.multi_threaded(n)` (2026-12-01): each task body runs on its own
 OS thread via `thread_spawn`, at most `n` in flight (`HostWorkerBudget`); the
 scheduled poll stays on the owner thread and self-wakes until the worker is

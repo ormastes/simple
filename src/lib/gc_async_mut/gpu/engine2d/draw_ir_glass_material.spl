@@ -203,26 +203,37 @@ fn _glass_horizontal_blur(framebuffer: [u32], config: Engine2dGlassMaterialConfi
                     alpha = alpha + (((pixel >> 24) & 0xFFu32) as i64)
                     samples = samples + 1
                 offset = offset + 1
-            horizontal[out_base] = _glass_pack_average(red, green, blue, alpha, samples)
+            var packed = _glass_pack_average(red, green, blue, alpha, samples)
+            horizontal[out_base] = packed
             var px: i64 = 1
             while px < width64:
                 val add_x = x64 + px + blur64
-                if add_x >= 0 and add_x < fb_w64:
-                    val pixel = framebuffer[row_base + add_x]
-                    red = red + (((pixel >> 16) & 0xFFu32) as i64)
-                    green = green + (((pixel >> 8) & 0xFFu32) as i64)
-                    blue = blue + ((pixel & 0xFFu32) as i64)
-                    alpha = alpha + (((pixel >> 24) & 0xFFu32) as i64)
-                    samples = samples + 1
                 val sub_x = x64 + px - 1 - blur64
-                if sub_x >= 0 and sub_x < fb_w64:
-                    val pixel = framebuffer[row_base + sub_x]
-                    red = red - (((pixel >> 16) & 0xFFu32) as i64)
-                    green = green - (((pixel >> 8) & 0xFFu32) as i64)
-                    blue = blue - ((pixel & 0xFFu32) as i64)
-                    alpha = alpha - (((pixel >> 24) & 0xFFu32) as i64)
-                    samples = samples - 1
-                horizontal[out_base + px] = _glass_pack_average(red, green, blue, alpha, samples)
+                val add_in = add_x >= 0 and add_x < fb_w64
+                val sub_in = sub_x >= 0 and sub_x < fb_w64
+                # The pixel entering the window equals the one leaving it: the
+                # sums and the sample count are unchanged, so is the average.
+                # Exact, and it is most of a flat window backdrop at 4K.
+                var unchanged = false
+                if add_in and sub_in:
+                    unchanged = framebuffer[row_base + add_x] == framebuffer[row_base + sub_x]
+                if not unchanged:
+                    if add_in:
+                        val pixel = framebuffer[row_base + add_x]
+                        red = red + (((pixel >> 16) & 0xFFu32) as i64)
+                        green = green + (((pixel >> 8) & 0xFFu32) as i64)
+                        blue = blue + ((pixel & 0xFFu32) as i64)
+                        alpha = alpha + (((pixel >> 24) & 0xFFu32) as i64)
+                        samples = samples + 1
+                    if sub_in:
+                        val pixel = framebuffer[row_base + sub_x]
+                        red = red - (((pixel >> 16) & 0xFFu32) as i64)
+                        green = green - (((pixel >> 8) & 0xFFu32) as i64)
+                        blue = blue - ((pixel & 0xFFu32) as i64)
+                        alpha = alpha - (((pixel >> 24) & 0xFFu32) as i64)
+                        samples = samples - 1
+                    packed = _glass_pack_average(red, green, blue, alpha, samples)
+                horizontal[out_base + px] = packed
                 px = px + 1
         row = row + 1
     horizontal
@@ -353,12 +364,42 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
             offset = offset + 1
     var output: [u32] = [0u32; output_count]
     val x64: i64 = config.x as i64
+    # Reuse state for the per-pixel tail (see the row loop).
+    var sums_valid = false
+    var sums_rows: i64 = -1
+    var sums_red: i64 = 0
+    var sums_green: i64 = 0
+    var sums_blue: i64 = 0
+    var sums_alpha: i64 = 0
+    var sums_blurred = 0u32
+    var memo_valid = false
+    var memo_grad = 0u32
+    var memo_blurred = 0u32
+    var memo_result = 0u32
     var py = 0
     while py < config.height:
         val py64 = py as i64
         if blur_radius > 0 and py > 0:
             val sub_fy = y64 + py64 - 1 - blur64
-            if sub_fy >= 0 and sub_fy < framebuffer_height64:
+            val add_fy = y64 + py64 + blur64
+            val sub_ok = sub_fy >= 0 and sub_fy < framebuffer_height64
+            val add_ok = add_fy >= 0 and add_fy < framebuffer_height64
+            if sub_ok and add_ok:
+                # One row leaves the vertical window and one enters: a column
+                # whose two pixels are equal keeps its sums (exact).
+                val sub_base = (py64 - 1) * width64
+                val add_base = (py64 + 2 * blur64) * width64
+                var px: i64 = 0
+                while px < width64:
+                    val hs = horizontal[sub_base + px]
+                    val ha = horizontal[add_base + px]
+                    if hs != ha:
+                        col_red[px] = col_red[px] + (((ha >> 16) & 0xFFu32) as i64) - (((hs >> 16) & 0xFFu32) as i64)
+                        col_green[px] = col_green[px] + (((ha >> 8) & 0xFFu32) as i64) - (((hs >> 8) & 0xFFu32) as i64)
+                        col_blue[px] = col_blue[px] + ((ha & 0xFFu32) as i64) - ((hs & 0xFFu32) as i64)
+                        col_alpha[px] = col_alpha[px] + (((ha >> 24) & 0xFFu32) as i64) - (((hs >> 24) & 0xFFu32) as i64)
+                    px = px + 1
+            elif sub_ok:
                 val sub_base = (py64 - 1) * width64
                 var px: i64 = 0
                 while px < width64:
@@ -369,8 +410,7 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
                     col_alpha[px] = col_alpha[px] - (((hp >> 24) & 0xFFu32) as i64)
                     px = px + 1
                 valid_rows = valid_rows - 1
-            val add_fy = y64 + py64 + blur64
-            if add_fy >= 0 and add_fy < framebuffer_height64:
+            elif add_ok:
                 val add_base = (py64 + 2 * blur64) * width64
                 var px: i64 = 0
                 while px < width64:
@@ -385,31 +425,58 @@ pub fn engine2d_draw_ir_glass_material_pixels(framebuffer: [u32], config: Engine
         val out_row_base = py64 * width64
         val row_grad = if config.gradient_enabled: _glass_gradient_tint(config, py) else: 0u32
         val in_corner_band_y = radius > 0 and (py < radius or py >= config.height - radius)
+        # The per-pixel tail (saturate, surface blend, gradient blend) is a
+        # pure function of the blurred pixel and this row's gradient tint, and
+        # the blurred pixel is a pure function of the column sums and
+        # `valid_rows`. Equal inputs reuse the last result: exact, and a flat
+        # 4K window backdrop then runs the tail a handful of times instead of
+        # 8.3 million.
+        if row_grad != memo_grad:
+            memo_valid = false
+        memo_grad = row_grad
+        if valid_rows != sums_rows:
+            sums_valid = false
+        sums_rows = valid_rows
         var px = 0
         while px < config.width:
             val px64 = px as i64
-            val original = framebuffer[fb_row_base + px64]
-            var result = original
             var inside = true
             if in_corner_band_y and (px < radius or px >= config.width - radius):
                 inside = _glass_inside_rounded_rect(
                     px, py, config.width, config.height, radius)
             if inside:
-                val blurred = if blur_radius == 0:
-                    horizontal[out_row_base + px64]
+                var blurred = 0u32
+                if blur_radius == 0:
+                    blurred = horizontal[out_row_base + px64]
                 else:
-                    _glass_pack_average(col_red[px64], col_green[px64], col_blue[px64], col_alpha[px64], valid_rows)
-                val saturated = _glass_saturate(blurred, saturation_milli)
-                val surface = _glass_blend_over(surface_tint, saturated)
-                if config.gradient_enabled:
-                    val gradient_destination = if config.gradient_layered_over_surface:
-                        surface
+                    val cr = col_red[px64]
+                    val cg = col_green[px64]
+                    val cb = col_blue[px64]
+                    val ca = col_alpha[px64]
+                    if not sums_valid or cr != sums_red or cg != sums_green or cb != sums_blue or ca != sums_alpha:
+                        sums_blurred = _glass_pack_average(cr, cg, cb, ca, valid_rows)
+                        sums_red = cr
+                        sums_green = cg
+                        sums_blue = cb
+                        sums_alpha = ca
+                        sums_valid = true
+                    blurred = sums_blurred
+                if not memo_valid or blurred != memo_blurred:
+                    val saturated = _glass_saturate(blurred, saturation_milli)
+                    val surface = _glass_blend_over(surface_tint, saturated)
+                    if config.gradient_enabled:
+                        val gradient_destination = if config.gradient_layered_over_surface:
+                            surface
+                        else:
+                            saturated
+                        memo_result = _glass_blend_over(row_grad, gradient_destination)
                     else:
-                        saturated
-                    result = _glass_blend_over(row_grad, gradient_destination)
-                else:
-                    result = surface
-            output[out_row_base + px64] = result
+                        memo_result = surface
+                    memo_blurred = blurred
+                    memo_valid = true
+                output[out_row_base + px64] = memo_result
+            else:
+                output[out_row_base + px64] = framebuffer[fb_row_base + px64]
             px = px + 1
         py = py + 1
     # `horizontal` is this call's own scratch (`_glass_horizontal_blur` always

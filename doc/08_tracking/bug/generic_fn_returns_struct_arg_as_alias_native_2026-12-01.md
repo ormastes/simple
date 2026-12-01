@@ -1,6 +1,8 @@
 # Generic fn returning its struct argument returns an alias (seed native)
 
-- **Status:** open
+- **Status:** fixed in the Rust seed (JIT + native) 2026-12-01, branch
+  `work/fix-generic-struct-arg-alias-20261201`; pure-Simple twin and one
+  callee-internal case open (see "Remaining")
 - **Found:** 2026-12-01, while working on
   `native_struct_arg_per_call_leak_2026-12-01.md` (Part 2)
 - **Lane:** Rust seed, `compile --native` (cranelift), default and
@@ -43,6 +45,107 @@ The site-J entry copy, `copy_param_if_value_type`
 typed `T` does not resolve to `Memo` there, so no copy is made and `return x`
 hands back the caller's pointer. Not yet confirmed whether the seed lowers one
 erased body for `gen` or a per-instantiation body that still carries `T`.
+
+## Diagnosis (2026-12-01)
+
+- The tree interpreter was already right: it copies every value-type argument
+  at bind (`interpreter_call/core/arg_binding.rs`, `copy_value_type_params`),
+  whatever the declared parameter type.
+- JIT (`SIMPLE_EXECUTION_MODE=jit`/`cranelift`) and native share MIR lowering
+  and both aliased. The seed lowers ONE erased body: `T` is `TypeId::ANY` in
+  HIR, and `specialize_named_call` does not specialize a plain `gen(a)` (no
+  generic args, no bounds), so the copy decision runs with the type unknown,
+  and a specialized body keeps `param.ty == ANY` too.
+- Generic METHODS (`Holder<T>.put(x: T)`, `Plain.pick<U>(x: U)`) aliased the
+  same way.
+
+## Fix
+
+Copy at the call site, where the argument type is known:
+`copy_struct_args_for_erased_params` (`mir/lower/lowering_core.rs`), called
+from the direct-call arm (`lowering_expr_call.rs`, non-extern callees only) and
+from `box_method_args_for_any_params` (`lowering_expr_method.rs`). It applies
+the callee's site-J rules: only a parameter declared with one of the callee's
+type parameters (`type_name_hint` in `generic_params`, which includes an
+impl/class `T`), never a `mut` parameter, not when the callee body leaves the
+copy unobservable (`struct_param_is_read_only_leaf`, #13342), and
+`copy_if_value_type` declines class/scalar/text. Externs are untouched (no copy
+into `rt_*` `any` slots); a name with co-compiled duplicate definitions
+(`private_dup_overloads`) is declined, because `hir_functions_by_name` holds
+only one of them.
+
+Probe (`gen`, `gen(gen(a))`, generic `stash` into `[T]`, mutate the result,
+class, int, text; generic class method, generic method, static generic method,
+generic fn imported from another file), base `ddc4fb5e8ba3` -> fixed
+`7863309d5b74` (seed sha256 prefixes):
+
+| lane | base | fixed |
+|---|---|---|
+| interpret | `gen=1 nested=1 arr0=1`, `g2=22 a=11`, `put=1 ident=1 generic-method=1` | same |
+| jit | `gen=11 nested=11 arr0=11`, `g2=22 a=22`, `put=11 ident=11 generic-method=11` | matches interpret |
+| native | as jit | matches interpret |
+
+Class stays reference (`gb=5 b=5`), int/text unchanged on every lane. The
+imported generic (`use lib_gen.{xgen}`) went `gen=11` -> `gen=1` on JIT and
+native.
+
+Cost: the copy is the same one a concrete parameter gets. 1M calls of
+`fn relay<T>(x: T) -> T: x` (`--native`): base 0.00 s / 1.9 MB (it aliased),
+fixed 0.23-0.36 s / 73.5 MB; the concrete `fn relay(x: Memo) -> Memo: x`
+measures 0.27-0.36 s / 73.4 MB on BOTH seeds. The 72 MB is the pre-existing
+unfreed escaping site-J copy (returned, so #13383 does not free it), now
+reached by the generic path too; it is not a new leak class.
+Seed test: `compiler/tests/generic_struct_arg_value_semantics_jit.rs` (the
+same program run through the base seed in JIT mode stops at case 1; the
+interpreter returns 0 on both).
+
+Cross-language suite (17 workloads, `bench.spl` compiled `--native` by each
+seed): the disassembly of all 17 workload binaries is byte-identical between
+the base and the final fixed seed (no workload passes a struct to a generic
+parameter), so the change cannot move their time or RSS; 5 alternating timed
+runs (earlier fix build, loaded host) showed only noise. Checksums identical
+for the 16 that complete. `tcp_echo_loopback` does not complete on either
+seed: through the real runner (`run_suite.shs --only tcp_echo_loopback`) the
+Simple native binary hung on BOTH (base > 380 s, fixed > 180 s, then killed,
+`exit_143`), with identical disassembly -- pre-existing, not this change.
+
+`check-seed-builds-push.shs origin/release/1.0.0..HEAD`: PASS (bin + test +
+vulkan-feature targets compile, bin links).
+
+Seed tests (`cargo test --release -p simple-compiler`): the new file 2/2,
+`class_identity_kind_propagation` 32/32, `--lib mir::lower` 707 passed and 1
+failed, `deref_assignment_after_multiline_call_lowers_to_mir`, which fails in
+the PARSER (`UnexpectedToken expected expression found Assign`, before MIR
+lowering runs), so this change cannot reach it; not re-run on the base seed.
+
+## Remaining
+
+- **Callee-internal duplication of a `T` value.** `fn pair<T>(x: T) -> [T]:
+  [x, x]` then `pr[0].length = 33` gives `pair1=1` in the interpreter but
+  `pair1=33` on JIT/native: the two elements alias each other. The caller-side
+  copy cannot reach this; the array-literal / bind copy sites inside the erased
+  body see only `ANY`. Needs a runtime-kind copy or real instantiation.
+- **`any` and unannotated parameters** also erase to ANY and still alias on
+  JIT/native while the interpreter copies: `fn ident_u(x): x` gives `u=5`
+  after `set_len(x): x.length = 5` on JIT/native vs `u=1 a=1` in the
+  interpreter. Deliberately left out of this fix (existing native code may
+  depend on it; no Stage 2 run here).
+- **Indirect / closure calls** (`val f = \x: x; f(b)`) still alias
+  (`lambda=7` vs interpreter `1`).
+- **Callee HIR not visible.** A generic callee not in `hir_functions_by_name`,
+  or a name with co-compiled duplicates, gets no copy. An imported generic fn
+  IS visible (probed above).
+- **Leak parity.** The call-site copy is never freed; the #13383 free-on-exit
+  has no call-site counterpart (a `T` parameter has no field chains, so
+  `struct_param_copy_escapes` would rarely allow it anyway). Same cost as the
+  concrete path (see Cost).
+- **Stage 2 not run** for this change (box busy).
+- **Pure-Simple twin (not probed; needs a Stage 2 build).** Same shape:
+  `src/compiler/50.mir/_MirLowering/function_lowering.spl:1188` copies only a
+  parameter whose HIR type is `Named(struct)`; a `T` parameter is
+  `HirTypeKind.TypeParam` and falls to `case _` (`:1284`), and the call
+  lowering (`src/compiler/50.mir/_MirLoweringExpr/switch_operators_calls.spl:10699`,
+  `lower_call`) makes no caller-side copy.
 
 ## Not the fix
 
