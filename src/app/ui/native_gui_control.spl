@@ -9,10 +9,10 @@ use common.image.png_encode.{encode_argb_to_png}
 use common.json.value.{json_parse_value, json_value_get, json_value_as_text, json_value_as_i64}
 use common.text_advanced.{escape_json}
 use std.nogc_sync_mut.io.tcp.{
-    tcp_fd_read_line_or_empty,
-    tcp_fd_read_text_or_empty
+    tcp_fd_read_line_bounded_or_empty,
+    tcp_fd_read_text_or_empty,
+    tcp_fd_write_text
 }
-use std.nogc_sync_mut.sffi.net.{io_tcp_write_text}
 use std.nogc_sync_mut.sffi.io.{file_write_bytes}
 
 # reason: typed HTTP request tuple returned by native_http_read_request
@@ -43,25 +43,31 @@ pub fn save_argb_png(path: text, pixels: [u32], width: i32, height: i32) -> bool
 # reason: raw POSIX TCP socket fd HTTP request reader
 @allow(primitive_api)
 pub fn native_http_read_request(fd: i64) -> NativeHttpRequest:
-    val req_line = tcp_fd_read_line_or_empty(fd)
+    val req_line = tcp_fd_read_line_bounded_or_empty(fd, 8192)
     if req_line == "":
         return NativeHttpRequest(method: "", path: "", body: "")
-    val parts = req_line.trim().split(" ")
-    if parts.len() < 2:
+    var tokens: [text] = []
+    for raw_part in req_line.trim().split(" "):
+        val p = raw_part.trim()
+        if p != "":
+            tokens.push(p)
+    if tokens.len() < 2:
         return NativeHttpRequest(method: "", path: "", body: "")
-    val method = parts[0].trim()
-    val path = parts[1].trim()
+    val method = tokens[0]
+    val path = tokens[1]
     var content_length: i64 = 0
-    loop:
-        val hdr = tcp_fd_read_line_or_empty(fd)
+    var hdr_count: i64 = 0
+    while hdr_count < 128:
+        val hdr = tcp_fd_read_line_bounded_or_empty(fd, 8192)
         if hdr == "" or hdr.trim() == "":
             break
         val lower = hdr.to_lower()
         if lower.starts_with("content-length:"):
             val len_str = hdr.slice(15, hdr.byte_len()).trim()
             content_length = len_str.to_i64()
+        hdr_count = hdr_count + 1
     var body = ""
-    if content_length > 0:
+    if content_length > 0 and content_length <= 16777216:
         body = tcp_fd_read_text_or_empty(fd, content_length.to_i32())
     NativeHttpRequest(method: method, path: path, body: body)
 
@@ -76,7 +82,32 @@ pub fn native_http_write_json(fd: i64, status: i32, body: text):
     resp = resp + "Access-Control-Allow-Origin: *\r\n"
     resp = resp + "Connection: close\r\n\r\n"
     resp = resp + body
-    _ = io_tcp_write_text(fd, resp)
+    _ = tcp_fd_write_text(fd, resp)
+
+# reason: HTTP route path exact/query-prefix matcher
+# @allow(primitive_api)
+pub fn http_path_matches(path: text, route: text) -> bool:
+    path == route or path.starts_with(route + "?")
+
+# reason: strict TCP port string parser returning -1 on non-numeric or out-of-range port
+@allow(primitive_api)
+pub fn parse_valid_tcp_port(raw: text) -> i32:
+    val s = raw.trim()
+    val b = s.bytes()
+    val n = s.byte_len()
+    if n == 0 or n > 5:
+        return -1
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n:
+        val ch = b[i] as i64
+        if ch < 48 or ch > 57:
+            return -1
+        acc = acc * 10 + (ch - 48)
+        i = i + 1
+    if acc < 1 or acc > 65535:
+        return -1
+    acc.to_i32()
 
 pub fn json_field_text(json: text, key: text) -> text:
     if json.trim() == "":

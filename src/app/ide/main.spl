@@ -11,6 +11,7 @@ use std.editor.core.launch.*
 use std.editor.core.session.{EditSession}
 use app.ide.feature_report.{ide_feature_check_report}
 use app.ide.gui_native_host.{run_ide_native_gui}
+use app.ui.native_gui_control.{parse_valid_tcp_port}
 use app.editor.gui_shell.{gui_shell_run_profile, gui_shell_run_sdl_profile}
 use app.editor.gui_shell_render.{IdeGuiFrame, ide_render_gui_frame}
 use app.editor.tui_shell.{editor_tui_run_profile}
@@ -21,6 +22,7 @@ struct IdeFrameCliFlags:
     gui_native: bool
     gui_html: bool
     access_port: i32
+    invalid_access_port: bool
     capture_png: text
     backend: text
     remaining: [text]
@@ -30,6 +32,7 @@ fn _ide_strip_frame_args(args: [text]) -> IdeFrameCliFlags:
     var gui_native = false
     var gui_html = false
     var access_port: i32 = 0
+    var invalid_access_port = false
     var capture_png = ""
     # SIMPLE_GUI_BACKEND (as the hosted compositor reads it) picks the default;
     # --backend overrides. Unset and "auto" are resolved by the frame owner.
@@ -48,10 +51,18 @@ fn _ide_strip_frame_args(args: [text]) -> IdeFrameCliFlags:
         elif a == "--gui-html":
             gui_html = true
         elif a == "--ui-access-port" and i + 1 < args.len():
-            access_port = args[i + 1].to_i64().to_i32()
+            val parsed_port = parse_valid_tcp_port(args[i + 1])
+            if parsed_port < 0:
+                invalid_access_port = true
+            else:
+                access_port = parsed_port
             i = i + 1
         elif a.starts_with("--ui-access-port="):
-            access_port = a[17:a.len()].to_i64().to_i32()
+            val parsed_port = parse_valid_tcp_port(a[17:a.len()])
+            if parsed_port < 0:
+                invalid_access_port = true
+            else:
+                access_port = parsed_port
         elif a == "--capture-png" and i + 1 < args.len():
             capture_png = args[i + 1]
             i = i + 1
@@ -70,6 +81,7 @@ fn _ide_strip_frame_args(args: [text]) -> IdeFrameCliFlags:
         gui_native: gui_native,
         gui_html: gui_html,
         access_port: access_port,
+        invalid_access_port: invalid_access_port,
         capture_png: capture_png,
         backend: backend,
         remaining: rest
@@ -97,9 +109,15 @@ fn run_ide_cli(raw_args: [text]) -> i64:
     if args.len() > 0 and (args[0] == "--version" or args[0] == "-v"):
         print "Simple IDE v0.1.0"
         return 0
+    if frame_flags.invalid_access_port:
+        print "Error: --ui-access-port requires a valid TCP port (1..65535)"
+        return 1
     if args.len() > 0 and args[0] == "--feature-check":
-        val launch = editor_launch_parse(args.slice(1, args.len()))
-        for line in ide_feature_check_report(launch.mode):
+        val fc_mode = if frame_flags.gui_native or frame_flags.gui_html:
+            "gui"
+        else:
+            editor_launch_parse(args.slice(1, args.len())).mode
+        for line in ide_feature_check_report(fc_mode):
             print line
         return 0
     val launch = editor_launch_parse(args)
@@ -170,7 +188,7 @@ fn ide_print_help():
     print "  --gui-frame-once   Render one headless desktop Engine2D GUI frame"
     print "  --ui-access-port N Enable HTTP/JSON control server on 127.0.0.1:N"
     print "  --capture-png PATH Save initial rendered frame as lossless PNG"
-    print "  --backend <name>   Engine2D backend for --gui-frame-once (software|vulkan|cuda|cuda_vulkan|metal|auto; default $SIMPLE_GUI_BACKEND, else auto = software)"
+    print "  --backend <name>   Engine2D backend for GUI/--gui-frame-once (software|vulkan|cuda|cuda_vulkan|metal|auto; default $SIMPLE_GUI_BACKEND, else auto = software)"
     print "  --feature-check    Print IDE plugin/app capability checks"
     print "  --profile <name>   Narrow which apps/extensions activate (editor, caret)"
 

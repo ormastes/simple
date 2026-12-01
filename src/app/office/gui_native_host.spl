@@ -40,7 +40,9 @@ use app.ui.native_gui_control.{
     json_kv_str,
     json_kv_int,
     json_kv_bool,
-    gui_coord_to_i64
+    gui_coord_to_i64,
+    http_path_matches,
+    parse_valid_tcp_port
 }
 use std.nogc_sync_mut.io.tcp.{
     tcp_listener_bind_fd,
@@ -48,7 +50,7 @@ use std.nogc_sync_mut.io.tcp.{
     tcp_fd_set_read_timeout,
     tcp_fd_close
 }
-use std.io_runtime.{thread_sleep}
+use std.io_runtime.{env_get, thread_sleep}
 
 val OFFICE_WIN_W: i32 = 960
 val OFFICE_WIN_H: i32 = 600
@@ -494,8 +496,10 @@ pub fn office_native_click(state: OfficeNativeState, x: i64, y: i64) -> (OfficeN
                 break
             si = si + 1
     elif s.active_app == "mail":
+        val mail_count = MailApp.new().filtered_emails().len()
+        val max_mail = if mail_count < 4: mail_count else: 4
         var mi: i64 = 0
-        while mi < 4:
+        while mi < max_mail:
             val ry = 134 + mi * 74
             if _office_rect_hit(x, y, 216, ry, 270, 64):
                 s.mail_selected = mi
@@ -600,16 +604,16 @@ fn _office_handle_http(fd: i64, state: OfficeNativeState, renderer: GuiRenderer)
     if req.method == "" or req.path == "":
         return s
 
-    if req.method == "GET" and req.path.starts_with("/api/test/ready"):
+    if req.method == "GET" and http_path_matches(req.path, "/api/test/ready"):
         val ready = "{" + json_kv_bool("ready", true) + "," + json_kv_int("protocol_version", 1) + "," + json_kv_str("app", "office") + "}"
         native_http_write_json(fd, 200, ready)
         return s
 
-    if req.method == "GET" and req.path.starts_with("/api/test/ui/snapshot"):
+    if req.method == "GET" and http_path_matches(req.path, "/api/test/ui/snapshot"):
         native_http_write_json(fd, 200, office_native_snapshot_json(s))
         return s
 
-    if req.method == "POST" and req.path.starts_with("/api/test/ui/click"):
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/click"):
         val x = json_field_int(req.body, "x", -1)
         val y = json_field_int(req.body, "y", -1)
         val res = office_native_click(s, x, y)
@@ -618,14 +622,14 @@ fn _office_handle_http(fd: i64, state: OfficeNativeState, renderer: GuiRenderer)
         native_http_write_json(fd, 200, office_native_snapshot_json(s))
         return s
 
-    if req.method == "POST" and req.path.starts_with("/api/test/ui/type"):
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/type"):
         val typed = json_field_text(req.body, "text")
         s = office_native_type(s, typed)
         _ = _office_present(renderer, s.last_frame)
         native_http_write_json(fd, 200, office_native_snapshot_json(s))
         return s
 
-    if req.method == "POST" and req.path.starts_with("/api/test/ui/capture"):
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/capture"):
         val out_path = json_field_text(req.body, "path")
         val ok = save_argb_png(out_path, s.last_frame.pixels, s.last_frame.width, s.last_frame.height)
         val status: i32 = if ok: 200 else: 400
@@ -639,7 +643,7 @@ fn _office_handle_http(fd: i64, state: OfficeNativeState, renderer: GuiRenderer)
         native_http_write_json(fd, status, body)
         return s
 
-    if req.method == "POST" and req.path.starts_with("/api/test/ui/quit"):
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/quit"):
         s.running = false
         native_http_write_json(fd, 200, "{" + json_kv_bool("ok", true) + "," + json_kv_bool("quit", true) + "}")
         return s
@@ -652,9 +656,9 @@ fn _office_parse_port(args: [text]) -> i32:
     while i < args.len():
         val a = args[i]
         if a == "--ui-access-port" and i + 1 < args.len():
-            return args[i + 1].to_i64().to_i32()
+            return parse_valid_tcp_port(args[i + 1])
         if a.starts_with("--ui-access-port="):
-            return a[17:a.len()].to_i64().to_i32()
+            return parse_valid_tcp_port(a[17:a.len()])
         i = i + 1
     0
 
@@ -678,6 +682,9 @@ fn _office_parse_backend(args: [text]) -> text:
         if a.starts_with("--backend="):
             return a[10:a.len()]
         i = i + 1
+    val env_b = env_get("SIMPLE_GUI_BACKEND").trim().lower()
+    if env_b != "" and env_b != "auto":
+        return env_b
     "software"
 
 # reason: CLI/GUI entrypoint returns POSIX i32 exit code
@@ -685,6 +692,9 @@ fn _office_parse_backend(args: [text]) -> text:
 pub fn run_office_native_gui(initial_app: text, args: [text]) -> i32:
     val backend = _office_parse_backend(args)
     val access_port = _office_parse_port(args)
+    if access_port < 0:
+        print "Error: --ui-access-port requires a valid TCP port (1..65535)"
+        return 1
     val capture_png = _office_parse_capture_png(args)
 
     val created = GuiRenderer.create("auto", OFFICE_WIN_W, OFFICE_WIN_H, "Simple Office")
@@ -729,10 +739,10 @@ pub fn run_office_native_gui(initial_app: text, args: [text]) -> i32:
                 dirty = true
             elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
                 val canon = winit_keycode_to_canon(ev.keycode)
-                if canon == CANON_ENTER or ev.keycode == 13 or ev.keycode == 36:
+                if canon == CANON_ENTER or ev.keycode == 13:
                     state = office_native_type(state, "enter")
                     dirty = true
-                elif canon == CANON_BACKSPACE or ev.keycode == 8 or ev.keycode == 51:
+                elif canon == CANON_BACKSPACE or ev.keycode == 8:
                     state = office_native_type(state, "backspace")
                     dirty = true
             ev = renderer.poll_event()

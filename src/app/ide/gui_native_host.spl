@@ -35,7 +35,8 @@ use app.ui.native_gui_control.{
     json_kv_str,
     json_kv_int,
     json_kv_bool,
-    gui_coord_to_i64
+    gui_coord_to_i64,
+    http_path_matches
 }
 use std.nogc_sync_mut.io.tcp.{
     tcp_listener_bind_fd,
@@ -132,8 +133,8 @@ pub fn ide_native_click(state: IdeNativeState, x: i64, y: i64) -> (IdeNativeStat
         val max_tabs = if s.session.documents.len() < 4: s.session.documents.len() else: 4
         var ti: i64 = 0
         while ti < max_tabs:
-            val tx = IDE_MAIN_X + ti * 164
-            if _ide_rect_hit(x, y, tx, 0, 164, IDE_TAB_H):
+            val tx = IDE_MAIN_X + ti * 188
+            if _ide_rect_hit(x, y, tx, 0, 188, IDE_TAB_H):
                 s.session.switch_to_index(ti)
                 hit = "tab_" + ti.to_text()
                 break
@@ -212,16 +213,16 @@ fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> Id
     if req.method == "" or req.path == "":
         return s
 
-    if req.method == "GET" and req.path.starts_with("/api/test/ready"):
+    if req.method == "GET" and http_path_matches(req.path, "/api/test/ready"):
         val ready = "{" + json_kv_bool("ready", true) + "," + json_kv_int("protocol_version", 1) + "," + json_kv_str("app", "ide") + "}"
         native_http_write_json(fd, 200, ready)
         return s
 
-    if req.method == "GET" and req.path.starts_with("/api/test/ui/snapshot"):
+    if req.method == "GET" and http_path_matches(req.path, "/api/test/ui/snapshot"):
         native_http_write_json(fd, 200, ide_native_snapshot_json(s))
         return s
 
-    if req.method == "POST" and req.path.starts_with("/api/test/ui/click"):
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/click"):
         val x = json_field_int(req.body, "x", -1)
         val y = json_field_int(req.body, "y", -1)
         val res = ide_native_click(s, x, y)
@@ -239,7 +240,7 @@ fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> Id
         native_http_write_json(fd, 200, body)
         return s
 
-    if req.method == "POST" and req.path.starts_with("/api/test/ui/type"):
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/type"):
         val typed = json_field_text(req.body, "text")
         s = ide_native_type(s, typed)
         _ = _ide_present(renderer, s.last_frame)
@@ -254,7 +255,7 @@ fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> Id
         native_http_write_json(fd, 200, body)
         return s
 
-    if req.method == "POST" and req.path.starts_with("/api/test/ui/capture"):
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/capture"):
         val out_path = json_field_text(req.body, "path")
         val ok = save_argb_png(out_path, s.last_frame.pixels, s.last_frame.width, s.last_frame.height)
         val status: i32 = if ok: 200 else: 400
@@ -268,7 +269,7 @@ fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> Id
         native_http_write_json(fd, status, body)
         return s
 
-    if req.method == "POST" and req.path.starts_with("/api/test/ui/quit"):
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/quit"):
         s.running = false
         native_http_write_json(fd, 200, "{" + json_kv_bool("ok", true) + "," + json_kv_bool("quit", true) + "}")
         return s
@@ -276,19 +277,21 @@ fn _ide_handle_http(fd: i64, state: IdeNativeState, renderer: GuiRenderer) -> Id
     native_http_write_json(fd, 404, "{" + json_kv_str("error", "not_found") + "}")
     s
 
-fn _ide_handle_local_key(state: IdeNativeState, keycode: i64) -> (IdeNativeState, bool):
+# reason: local keyboard handler converts canonical VK codes to IDE edit/navigation actions
+@allow(primitive_api)
+pub fn ide_native_handle_key(state: IdeNativeState, keycode: i64) -> (IdeNativeState, bool):
     val canon = winit_keycode_to_canon(keycode)
-    if canon == CANON_ENTER or keycode == 13 or keycode == 36:
+    if canon == CANON_ENTER or keycode == 13:
         return (ide_native_type(state, "enter"), true)
-    if canon == CANON_BACKSPACE or keycode == 8 or keycode == 51:
+    if canon == CANON_BACKSPACE or keycode == 8:
         return (ide_native_type(state, "backspace"), true)
-    if canon == CANON_LEFT or keycode == 37 or keycode == 123:
+    if canon == CANON_LEFT or keycode == 37:
         return (ide_native_type(state, "left"), true)
-    if canon == CANON_RIGHT or keycode == 39 or keycode == 124:
+    if canon == CANON_RIGHT or keycode == 39:
         return (ide_native_type(state, "right"), true)
-    if canon == CANON_UP or keycode == 38 or keycode == 126:
+    if canon == CANON_UP or keycode == 38:
         return (ide_native_type(state, "up"), true)
-    if canon == CANON_DOWN or keycode == 40 or keycode == 125:
+    if canon == CANON_DOWN or keycode == 40:
         return (ide_native_type(state, "down"), true)
     (state, false)
 
@@ -336,7 +339,7 @@ pub fn run_ide_native_gui(session: EditSession, profile: text, backend: text, ac
                 state = ide_native_type(state, ev.text_ch)
                 dirty = true
             elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
-                val key_res = _ide_handle_local_key(state, ev.keycode)
+                val key_res = ide_native_handle_key(state, ev.keycode)
                 if key_res.1:
                     state = key_res.0
                     dirty = true
