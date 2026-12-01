@@ -984,3 +984,36 @@ was removed: it discarded value-returning `merge` results. Bug:
 - Specs: `jit_block_array_release_s2_spec.spl`, `array_release_tests.rs`.
   Design: `doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md`
   section 5a.
+
+## 2026-12-01 — JIT array release S3: fresh call results and field-store sources
+
+- `BorrowSummary.fresh_returns`: free functions whose every result (trailing
+  expression and each `return`, `if` expressions split) is a scalar array
+  literal or repeat, a call to another such function, or a local holding one
+  that nothing else can reach. A `Let` from a direct call to one is a fresh
+  initializer; the local is then released by the S1/S2 rules.
+- `lower_call_expr` records the plain `MirInst::Call` it emits
+  (`last_plain_call`). The `Let` trusts a call result only when the stored
+  register is that one, and a call to ANY summarized name that leaves by
+  another arm is a lowering error.
+- `obj.f = x` is an allowed mention of a released local: lowering copies and
+  the local is still released, or, when the store is a direct member of the
+  declaring list and the last mention, hands the buffer over
+  (`ArrayMoveSites.field_store_move_stmts`, keyed by statement address).
+  `block_release_locals` and the move pass's `field_store_locals` are
+  disjoint; a store of a released local that neither copies nor hands over is
+  a lowering error.
+- Not covered: the REPLACED field value through a parameter receiver
+  (`self.f = x` leaks what the field held), arrays inside a struct a call
+  returns, method results.
+- Trap: RSS per frame on the GPU paths varies by 10 MB between runs of one
+  binary (mimalloc, untouched pages). Compare `rt_heap_array_capacity_bytes`
+  and `rt_heap_free_count` instead.
+- Trap: with `SIMPLE_JIT_SPEC_ENTRY=1`, `simple test <spec>` printed
+  `executed on cranelift-jit` for 8 of 131 swept specs; `simple run <spec>`
+  compiled 85 of them without `[engine-demotion] reason=jit-compile-error`.
+  Check for one of the two lines before calling a run JIT evidence.
+- Trap: `hir::lower` (strict) rejects `h.xs = a` on a struct PARAMETER
+  (W1006); pin field stores through a `me` method of a class.
+- Specs: `jit_block_array_release_s3_spec.spl`, `array_release_tests.rs`
+  (`s3_*`). Design section 5b.

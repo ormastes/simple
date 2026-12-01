@@ -485,7 +485,21 @@ impl<'a> MirLowerer<'a> {
                     // no other binding can reach (a fresh literal, or the
                     // private copy just emitted). The slot is released only
                     // if this exact register is what gets stored below.
+                    // S3: or the result of a direct call to a function that
+                    // returns a fresh array (`BorrowSummary::returns_fresh`),
+                    // confirmed to be the register that call produced.
+                    let fresh_call_result = match &val.kind {
+                        HirExprKind::Call { func, .. } => match &func.kind {
+                            HirExprKind::Global(name) => {
+                                self.borrow_summary.returns_fresh(name).is_some()
+                                    && self.last_plain_call.as_ref().is_some_and(|(n, r)| n == name && *r == vreg)
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
                     let fresh_array_vreg = (is_array_place_alias
+                        || fresh_call_result
                         || matches!(val.kind, HirExprKind::Array(_) | HirExprKind::ArrayRepeat { .. }))
                     .then_some(vreg);
                     let fresh_string_vreg = (effective_declared_ty == TypeId::STRING
@@ -610,6 +624,20 @@ impl<'a> MirLowerer<'a> {
                         let receiver_ty = self.recover_receiver_type(receiver).unwrap_or(receiver.ty);
                         let receiver_reg = self.lower_expr(receiver)?;
                         let field_index = *field_index;
+                        // S3: the source is a local the release proof frees
+                        // (`block_release_locals`). The proof counted this
+                        // store as one that leaves the local its buffer, so
+                        // it must either copy or be the recorded hand-over.
+                        let released_source = match &value.kind {
+                            HirExprKind::Local(o)
+                                if self.block_array_release
+                                    && self.array_move_sites.block_release_locals.contains(o) =>
+                            {
+                                Some(*o)
+                            }
+                            _ => None,
+                        };
+                        let mut released_source_settled = released_source.is_none();
 
                         if let Some(HirType::Bitfield { fields, .. }) =
                             self.type_registry.and_then(|tr| tr.get(receiver_ty))
@@ -687,6 +715,11 @@ impl<'a> MirLowerer<'a> {
                                 } else {
                                     self.tagged_locals.remove(local_idx);
                                 }
+                                if !released_source_settled {
+                                    return Err(super::lowering_core::MirLowerError::Unsupported(
+                                        "internal: a bitfield store took a released array local".to_string(),
+                                    ));
+                                }
                                 return Ok(());
                             }
                         }
@@ -752,12 +785,30 @@ impl<'a> MirLowerer<'a> {
                             // iteration (bug seed_jit_field_store_array_copy_never_freed_2026-11-04).
                             let handed_over = matches!(&value.kind,
                                 HirExprKind::Local(o) if self.array_move_sites.field_store_locals.contains(o));
+                            // S3 hand-over: this statement is the last
+                            // mention of a released local in its declaring
+                            // list and its slot holds a confirmed fresh
+                            // buffer. The field takes it; the local is no
+                            // longer released on any later edge of the list.
+                            let moved_source = released_source.filter(|o| {
+                                self.array_move_sites
+                                    .field_store_move_stmts
+                                    .get(&(stmt as *const HirStmt as usize))
+                                    == Some(o)
+                                    && self.block_release_ready.contains_key(o)
+                            });
+                            if let Some(o) = moved_source {
+                                self.block_release_ready.remove(&o);
+                                released_source_settled = true;
+                            }
+                            let handed_over = handed_over || moved_source.is_some();
                             let is_array_place = !handed_over
                                 && Self::hir_expr_is_place(&value.kind)
                                 && self
                                     .type_registry
                                     .and_then(|tr| tr.get_array_element(target.ty).or_else(|| tr.get_array_element(ty)))
                                     .is_some();
+                            released_source_settled |= is_array_place;
                             let val_reg = if is_array_place {
                                 self.with_func(|func, current_block| {
                                     let dest = func.new_vreg();
@@ -832,6 +883,13 @@ impl<'a> MirLowerer<'a> {
                                     });
                                 })?;
                             }
+                        }
+                        if !released_source_settled {
+                            return Err(super::lowering_core::MirLowerError::Unsupported(
+                                "internal: a field store of a released array local neither copied nor handed over \
+                                 its buffer"
+                                    .to_string(),
+                            ));
                         }
                     }
 

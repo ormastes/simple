@@ -132,6 +132,19 @@ The reproduce above after the fix (one run per lane, isolated, 12 GB cap):
          rd(full.pixels, 5) + full.source.len()
      ```
 
+     **Bare rows fixed in the seed (2026-12-01, slice S3,
+     `work/seed-jit-s3-20261201`,
+     `doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md` section
+     5b): the caller releases a local bound to the result of a free function
+     that returns a fresh scalar array on every path. Same probe, base seed
+     `00dcf451f1d4cf9e` against `8ef66ef9979587d6`: `use_bare_idx` +5,454 to
+     +409 KB per call, `use_bare` +8,192 to -144 KB (both allocator noise;
+     the spec row `jit_block_array_release_s3_spec.spl` measures 0 KB over 20
+     calls). The two STRUCT rows are unchanged (+5,396 / +7,795 KB per call):
+     an array held by a struct that a call returns is not covered, and neither
+     is any result of a method. The readback frames of this bug come from
+     methods inside structs, so S3 does not change the host composite cost.**
+
      One array per call stays allocated whether the result is a bare array
      or a struct field, and whether it is indexed or passed on. Not separated:
      whether the callee's `[v; n]` or the caller's binding holds it. S2
@@ -146,4 +159,7 @@ The reproduce above after the fix (one run per lane, isolated, 12 GB cap):
    `vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`.
 3. The GPU lanes grow +101-109 MB per frame at 4K: 1.5 JIT arrays of 66 MB
    (3 frames in the 4-byte unit of the sweep table). One of them is the frame
-   the caller keeps.
+   the caller keeps. Unchanged by seed slice S3: the sparse page at
+   3840x2160 on `vulkan` holds 83,784 KB of array capacity per frame on the
+   base seed and 82,975 KB on the S3 seed (`rt_heap_array_capacity_bytes`;
+   RSS per frame varied 31-66 MB between runs of one binary).
