@@ -18,7 +18,7 @@ Lane L10, TODO 663-665. Design:
   seed), `test/01_unit/jit/jir_seed_entry_spec.spl` (needs a seed that carries
   the externs; tagged in-development until that seed is deployed).
 
-## Externs (shapes differ from the design's vocabulary; see the PR)
+## Externs (design section 8.4 carries the same shapes and the status table)
 
 | Extern | Returns |
 |---|---|
@@ -64,3 +64,19 @@ shifts, signed and unsigned comparisons; `ret`, `jump`, `branch`, `switch`,
 - Evidence: a native-tier claim needs E3. `rt_jit_entry_count` is incremented
   by the function's own prologue; the host only reads it through a generated
   reader.
+- `rt_jit_compile_ir` refuses with `E-JIR-060` unless the process sets
+  `SIMPLE_JIT_IR_UNFUELLED=1`. The Rust tests go through
+  `compile_ir_extern(true, ..)`; the end-to-end spec needs the variable. Delete
+  the gate only in the change that compiles JIR on a fuelled sandbox handle.
+- The backend's switch builder panics on a negative case value (and a panic
+  aborts the host in `panic = "abort"` profiles). A JIR switch with a negative
+  case is lowered to a compare chain; do not hand such cases to MIR `Switch`.
+- `MirFunction::block_mut` is a linear search. Lowering indexes
+  `func.blocks[id]` directly; calling `block_mut` per instruction made compile
+  time quadratic in the block count.
+- `max_blocks` charges lowered MIR blocks (`lowered_block_count` in the seed,
+  `jir_lowered_block_count` in the producer; a Rust test pins the prediction
+  to the real lowering) and both it and `max_instructions` are module totals.
+  A new lowering that creates blocks must update both counters.
+- `rem_s` has no overflow branch of its own: the backend's signed `Mod` selects
+  0 for a divisor of -1 before `srem`. Not run on x86_64.

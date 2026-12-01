@@ -25,10 +25,21 @@
 //!   `INT64_MIN / -1`. Both are lowered to compare-and-branch-to-trap before
 //!   the divide instruction is reached.
 //! - Shift counts are masked with an explicit `& 63`.
+//! - The backend's switch builder panics on a negative case value, so a JIR
+//!   switch with one is lowered to a compare chain instead of a MIR `Switch`.
+//! - `rem_s` needs no overflow branch: the backend's signed `Mod` already
+//!   selects 0 for a divisor of -1 before its `srem` (`codegen/instr/core.rs`,
+//!   `BinOp::Mod`), on every target. The oracle test pins `MIN % -1 = 0`.
+//!
+//! Caps bound what reaches `compile_module`, not only the JIR: `max_blocks`
+//! charges the MIR blocks lowering will produce and, like
+//! `max_instructions`, is a total over the module.
 //!
 //! Not provided here, owned by the seed JIT sandbox lane (TODO 582, 583, 588):
 //! an import allow-list (so every import is refused), fuel (a JIR loop that
 //! never exits never returns) and the final trap code table.
+//! Until that fuel exists the `rt_jit_compile_ir` extern refuses with
+//! `E-JIR-060` unless the process sets `SIMPLE_JIT_IR_UNFUELLED=1`.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
@@ -145,6 +156,8 @@ pub const E_TRAP_CODE: u16 = 32;
 pub const E_MODULE_ID_IN_USE: u16 = 40;
 pub const E_LIMITS_BLOB: u16 = 41;
 pub const E_CODEGEN: u16 = 50;
+/// The extern is disabled while the entry has no fuel.
+pub const E_UNFUELLED: u16 = 60;
 /// Valid JIR v1 that this seed slice does not lower.
 pub const E_NOT_LOWERED: u16 = 900;
 
@@ -176,6 +189,12 @@ impl JirError {
 type JirResult<T> = Result<T, JirError>;
 
 /// Caps a module must stay within. A caller may only lower them.
+/// - `max_functions`: functions in the module.
+/// - `max_blocks`: MIR blocks lowering produces, summed over the module
+///   (see `lowered_block_count`); a single function's JIR blocks too.
+/// - `max_instructions`: instructions, switch cases and local registers,
+///   summed over the module.
+/// - `max_registers`: registers of one function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JirLimits {
     pub max_functions: u32,
@@ -532,6 +551,7 @@ fn decode_functions(payload: &[u8], signatures: &[JirSignature], limits: &JirLim
         return Err(JirError::new(E_LIMIT, "function count exceeds the cap"));
     }
     let mut functions = Vec::new();
+    let mut instruction_total: u64 = 0;
     for _ in 0..count {
         let signature = r.u32()?;
         let Some(sig) = signatures.get(signature as usize) else {
@@ -544,6 +564,10 @@ fn decode_functions(payload: &[u8], signatures: &[JirSignature], limits: &JirLim
         if local_count > limits.max_registers || sig.params.len() + local_count as usize > limits.max_registers as usize
         {
             return Err(JirError::new(E_LIMIT, "register count exceeds the cap"));
+        }
+        instruction_total += u64::from(local_count);
+        if instruction_total > u64::from(limits.max_instructions) {
+            return Err(JirError::new(E_LIMIT, "instruction count exceeds the cap"));
         }
         let locals = r.take(local_count as usize)?;
         for &code in locals {
@@ -562,7 +586,6 @@ fn decode_functions(payload: &[u8], signatures: &[JirSignature], limits: &JirLim
             return Err(JirError::new(E_LIMIT, "block count exceeds the cap"));
         }
         let mut blocks = Vec::new();
-        let mut instruction_total: u64 = 0;
         for _ in 0..block_count {
             let inst_count = r.u32()?;
             instruction_total += u64::from(inst_count);
@@ -856,6 +879,46 @@ fn validate_definite_assignment(function: &JirFunction) -> JirResult<()> {
     Ok(())
 }
 
+/// The backend's switch builder indexes its table with the case value as an
+/// unsigned number and panics on a negative one.
+fn switch_needs_chain(cases: &[(i64, u32)]) -> bool {
+    cases.iter().any(|(value, _)| *value < 0)
+}
+
+/// MIR blocks `lower_function` produces for `function`: the prologue, one per
+/// JIR block, the split blocks of each checked division, the extra blocks of
+/// a compare-chain switch, and one trap block per distinct trap code.
+pub fn lowered_block_count(function: &JirFunction) -> u64 {
+    let mut count = 1 + function.blocks.len() as u64;
+    let mut trap_codes = std::collections::HashSet::new();
+    for block in &function.blocks {
+        for inst in &block.insts {
+            if let JirInst::Binary { op, .. } = inst {
+                match *op {
+                    OP_DIV_S => {
+                        count += 3;
+                        trap_codes.insert(TRAP_DIV_BY_ZERO);
+                        trap_codes.insert(TRAP_INT_OVERFLOW);
+                    }
+                    OP_DIV_U | OP_REM_S | OP_REM_U => {
+                        count += 1;
+                        trap_codes.insert(TRAP_DIV_BY_ZERO);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match &block.term {
+            JirTerminator::Switch { cases, .. } if switch_needs_chain(cases) => count += cases.len() as u64 - 1,
+            JirTerminator::Trap(code) => {
+                trap_codes.insert(i64::from(*code));
+            }
+            _ => {}
+        }
+    }
+    count + trap_codes.len() as u64
+}
+
 /// Types and signatures of a structurally valid module that this slice lowers.
 fn validate_lowerable(module: &JirModule) -> JirResult<()> {
     for function in &module.functions {
@@ -949,6 +1012,13 @@ pub fn decode_and_validate(bytes: &[u8], limits: &JirLimits) -> JirResult<JirMod
         validate_shape(function, result)?;
         validate_definite_assignment(function)?;
     }
+    let lowered_blocks: u64 = functions.iter().map(lowered_block_count).sum();
+    if lowered_blocks > u64::from(limits.max_blocks) {
+        return Err(JirError::new(
+            E_LIMIT,
+            format!("{lowered_blocks} lowered block(s) exceed the cap"),
+        ));
+    }
     // The handle carries no allow-list yet, so the allowed set is empty.
     if import_count != 0 {
         return Err(JirError::new(
@@ -992,18 +1062,41 @@ struct FunctionLowering<'a> {
 }
 
 impl FunctionLowering<'_> {
+    /// The block being filled. `MirFunction::new_block` hands out ids in push
+    /// order starting after the entry block, so an id is its index;
+    /// `block_mut` would search the whole block list on every instruction.
+    fn current_block(&mut self) -> &mut crate::mir::MirBlock {
+        let index = self.current.0 as usize;
+        debug_assert_eq!(self.func.blocks[index].id, self.current);
+        &mut self.func.blocks[index]
+    }
+
     fn emit(&mut self, inst: MirInst) {
-        let current = self.current;
-        self.func
-            .block_mut(current)
-            .expect("lowering block exists")
-            .instructions
-            .push(inst);
+        self.current_block().instructions.push(inst);
     }
 
     fn terminate(&mut self, terminator: Terminator) {
-        let current = self.current;
-        self.func.block_mut(current).expect("lowering block exists").terminator = terminator;
+        self.current_block().terminator = terminator;
+    }
+
+    /// Compare chain for a switch the backend's jump-table path cannot take.
+    fn lower_switch_chain(&mut self, reg: u32, cases: &[(i64, BlockId)], default: BlockId) {
+        for (index, (value, target)) in cases.iter().enumerate() {
+            let discriminant = self.load(reg);
+            let constant = self.const_int(*value);
+            let cond = self.binop(BinOp::Eq, discriminant, constant);
+            let next = if index + 1 == cases.len() {
+                default
+            } else {
+                self.func.new_block()
+            };
+            self.terminate(Terminator::Branch {
+                cond,
+                then_block: *target,
+                else_block: next,
+            });
+            self.current = next;
+        }
     }
 
     fn const_int(&mut self, value: i64) -> VReg {
@@ -1256,15 +1349,21 @@ fn lower_function(function: &JirFunction, name: String, trap_global: &str, entry
                 });
             }
             JirTerminator::Switch { reg, cases, default } => {
-                let discriminant = lowering.load(*reg);
-                lowering.terminate(Terminator::Switch {
-                    discriminant,
-                    cases: cases
-                        .iter()
-                        .map(|(value, target)| (*value, block_ids[*target as usize]))
-                        .collect(),
-                    default: block_ids[*default as usize],
-                });
+                let mir_cases: Vec<(i64, BlockId)> = cases
+                    .iter()
+                    .map(|(value, target)| (*value, block_ids[*target as usize]))
+                    .collect();
+                let default = block_ids[*default as usize];
+                if switch_needs_chain(cases) {
+                    lowering.lower_switch_chain(*reg, &mir_cases, default);
+                } else {
+                    let discriminant = lowering.load(*reg);
+                    lowering.terminate(Terminator::Switch {
+                        discriminant,
+                        cases: mir_cases,
+                        default,
+                    });
+                }
             }
             JirTerminator::Trap(code) => {
                 let trap = lowering.trap_block(i64::from(*code));
@@ -1535,11 +1634,28 @@ fn int_array_arg(args: &[Value], index: usize, symbol: &str) -> Result<Vec<i64>,
 
 /// rt_jit_compile_ir(handle: i64, module_id: i64, module: [u8], limits: [u8]) -> text
 /// "" on success; otherwise "E-JIR-<code>: <detail>" and nothing is compiled.
+///
+/// Compiled JIR has no fuel yet, so a module that never returns would hold the
+/// process-wide JIT lock for good. Until JIR compiles on a fuelled sandbox
+/// handle (design §8.5) the extern refuses with `E-JIR-060` unless the process
+/// sets `SIMPLE_JIT_IR_UNFUELLED=1`. Delete this gate with that change.
 pub fn rt_jit_compile_ir(args: &[Value]) -> Result<Value, CompileError> {
+    let enabled = std::env::var_os("SIMPLE_JIT_IR_UNFUELLED").is_some_and(|value| value == "1");
+    compile_ir_extern(enabled, args)
+}
+
+pub(crate) fn compile_ir_extern(unfuelled_enabled: bool, args: &[Value]) -> Result<Value, CompileError> {
     let handle = int_arg(args, 0, "rt_jit_compile_ir")?;
     let module_id = int_arg(args, 1, "rt_jit_compile_ir")?;
     let bytes = bytes_arg(args, 2, "rt_jit_compile_ir")?;
     let limits = bytes_arg(args, 3, "rt_jit_compile_ir")?;
+    if !unfuelled_enabled {
+        let refusal = JirError::new(
+            E_UNFUELLED,
+            "the IR entry has no fuel; set SIMPLE_JIT_IR_UNFUELLED=1 to enable it",
+        );
+        return Ok(Value::text(refusal.text()));
+    }
     match compile_ir(handle, module_id, &bytes, &limits).map_err(CompileError::runtime)? {
         Ok(()) => Ok(Value::text(String::new())),
         Err(error) => Ok(Value::text(error.text())),

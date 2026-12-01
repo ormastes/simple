@@ -219,12 +219,13 @@ describe "JIR v1 producer-side validator":
     it "enforces each declared limit independently":
         # @req REQ-SSPEC-LIB
         val module = sum_to_module(false)
-        # oracle: sum_to has 1 function, 4 blocks, 6 instructions, 5 registers
-        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 4, max_instructions: 6, max_registers: 5))).to_equal(0)
-        expect(jir_validate(module, JirLimits(max_functions: 0, max_blocks: 4, max_instructions: 6, max_registers: 5))).to_equal(JIR_E_LIMIT)
-        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 3, max_instructions: 6, max_registers: 5))).to_equal(JIR_E_LIMIT)
-        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 4, max_instructions: 5, max_registers: 5))).to_equal(JIR_E_LIMIT)
-        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 4, max_instructions: 6, max_registers: 4))).to_equal(JIR_E_LIMIT)
+        # oracle: sum_to charges 1 function, 5 lowered blocks (4 + the prologue),
+        # 10 instruction units (6 instructions + 4 locals), 5 registers
+        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 5, max_instructions: 10, max_registers: 5))).to_equal(0)
+        expect(jir_validate(module, JirLimits(max_functions: 0, max_blocks: 5, max_instructions: 10, max_registers: 5))).to_equal(JIR_E_LIMIT)
+        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 4, max_instructions: 10, max_registers: 5))).to_equal(JIR_E_LIMIT)
+        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 5, max_instructions: 9, max_registers: 5))).to_equal(JIR_E_LIMIT)
+        expect(jir_validate(module, JirLimits(max_functions: 1, max_blocks: 5, max_instructions: 10, max_registers: 4))).to_equal(JIR_E_LIMIT)
 
     it "prints a refusal code the way the seed does":
         # @req REQ-SSPEC-LIB
@@ -238,3 +239,37 @@ describe "JIR v1 producer-side validator":
         expect(check(single([JIR_TYPE_BOOL], [JirBlock(insts: [bad_bool], term: jir_ret(0))]))).to_equal(JIR_E_IMMEDIATE)
         val bad_ret = JirTerminator(tag: JIR_TERM_RET, reg: 0, target: 0, other: 0, case_values: [], case_blocks: [], code: 2)
         expect(check(single([], [JirBlock(insts: [], term: bad_ret)]))).to_equal(JIR_E_IMMEDIATE)
+
+    it "charges the block cap with what the seed's lowering produces":
+        # @req REQ-SSPEC-LIB
+        step("one JIR block of repeated signed divisions")
+        var insts: [JirInst] = []
+        for index in 0..1364:
+            insts.push(jir_op(JIR_OP_DIV_S, 1, 0, 0))
+        val at_cap = single([JIR_TYPE_I64], [JirBlock(insts: insts, term: jir_ret(1))])
+        # oracle: 1 prologue + 1 block + 3 * 1364 + 2 trap blocks = 4096, the hard cap
+        expect(jir_lowered_block_count(at_cap.functions[0])).to_equal(4096)
+        expect(check(at_cap)).to_equal(0)
+        insts.push(jir_op(JIR_OP_DIV_S, 1, 0, 0))
+        val over = single([JIR_TYPE_I64], [JirBlock(insts: insts, term: jir_ret(1))])
+        expect(check(over)).to_equal(JIR_E_LIMIT)
+
+    it "counts the compare chain of a switch with a negative case and each distinct trap code":
+        # @req REQ-SSPEC-LIB
+        val function = JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
+            JirBlock(insts: [], term: jir_switch(0, [-1, -2, 7], [1, 1, 1], 1)),
+            JirBlock(insts: [jir_op(JIR_OP_REM_U, 1, 0, 0), jir_op(JIR_OP_DIV_S, 1, 0, 0)], term: jir_ret(1)),
+            JirBlock(insts: [], term: jir_trap(77)),
+            JirBlock(insts: [], term: jir_trap(77)),
+            JirBlock(insts: [], term: jir_trap(1))], entry_counter: false)
+        # oracle: 1 + 5 blocks + 1 (rem_u) + 3 (div_s) + 2 (three cases) + 3 trap
+        # codes {1, 2, 77}; the seed test asserts the same 15 against real lowering
+        expect(jir_lowered_block_count(function)).to_equal(15)
+        expect(jir_instruction_units(function)).to_equal(6)
+
+    it "treats the block and instruction caps as totals over the module":
+        # @req REQ-SSPEC-LIB
+        val two = module_of([i64_to_i64()], [sum_to_function(false), sum_to_function(false)])
+        expect(jir_validate(two, JirLimits(max_functions: 2, max_blocks: 10, max_instructions: 20, max_registers: 5))).to_equal(0)
+        expect(jir_validate(two, JirLimits(max_functions: 2, max_blocks: 9, max_instructions: 20, max_registers: 5))).to_equal(JIR_E_LIMIT)
+        expect(jir_validate(two, JirLimits(max_functions: 2, max_blocks: 10, max_instructions: 19, max_registers: 5))).to_equal(JIR_E_LIMIT)

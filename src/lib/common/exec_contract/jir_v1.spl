@@ -153,7 +153,10 @@ pub struct JirLimits:
     max_instructions: i64
     max_registers: i64
 
-# The seed's hard caps. A caller may only lower them.
+# The seed's hard caps. A caller may only lower them. `max_blocks` and
+# `max_instructions` are totals over the module, charged as
+# `jir_lowered_block_count` and `jir_instruction_units`; a single function's
+# JIR block count and its registers are capped too.
 pub fn jir_limits_hard() -> JirLimits:
     JirLimits(max_functions: 1024, max_blocks: 4096, max_instructions: 65536, max_registers: 1024)
 
@@ -499,10 +502,6 @@ fn _jir_check_function(module: JirModule, function: JirFunction, limits: JirLimi
     val block_count = function.blocks.len()
     if block_count == 0: return JIR_E_NO_BLOCKS
     if block_count > limits.max_blocks: return JIR_E_LIMIT
-    var instruction_total = 0
-    for block in function.blocks:
-        instruction_total = instruction_total + block.insts.len() + block.term.case_values.len()
-    if instruction_total > limits.max_instructions: return JIR_E_LIMIT
     for block in function.blocks:
         for inst in block.insts:
             val inst_code = _jir_check_inst(types, inst)
@@ -510,6 +509,50 @@ fn _jir_check_function(module: JirModule, function: JirFunction, limits: JirLimi
         val term_code = _jir_check_term(types, block_count, signature.result, block.term)
         if term_code != 0: return term_code
     _jir_check_definite_assignment(function, signature.params.len(), types.len())
+
+# What one function charges against `max_instructions`, a module total: its
+# instructions, its switch cases and its local registers.
+pub fn jir_instruction_units(function: JirFunction) -> i64:
+    var units = function.locals.len()
+    for block in function.blocks:
+        units = units + block.insts.len() + block.term.case_values.len()
+    units
+
+fn _jir_switch_has_negative_case(term: JirTerminator) -> bool:
+    if term.tag != JIR_TERM_SWITCH: return false
+    for value in term.case_values:
+        if value < 0: return true
+    false
+
+fn _jir_push_unique(codes: [i64], code: i64) -> [i64]:
+    for existing in codes:
+        if existing == code: return codes
+    var output = codes
+    output.push(code)
+    output
+
+# What one function charges against `max_blocks`, a module total: the blocks
+# the seed's lowering produces, not the JIR blocks. That is the prologue, one
+# per JIR block, three per `div_s`, one per `div_u`/`rem_s`/`rem_u`, the extra
+# compare blocks of a switch with a negative case, and one per distinct trap
+# code (1 divide by zero, 2 overflow, and each `trap` terminator's code).
+pub fn jir_lowered_block_count(function: JirFunction) -> i64:
+    var count = 1 + function.blocks.len()
+    var trap_codes: [i64] = []
+    for block in function.blocks:
+        for inst in block.insts:
+            if inst.op == JIR_OP_DIV_S:
+                count = count + 3
+                trap_codes = _jir_push_unique(trap_codes, 1)
+                trap_codes = _jir_push_unique(trap_codes, 2)
+            if inst.op == JIR_OP_DIV_U or inst.op == JIR_OP_REM_S or inst.op == JIR_OP_REM_U:
+                count = count + 1
+                trap_codes = _jir_push_unique(trap_codes, 1)
+        if _jir_switch_has_negative_case(block.term):
+            count = count + block.term.case_values.len() - 1
+        if block.term.tag == JIR_TERM_TRAP:
+            trap_codes = _jir_push_unique(trap_codes, block.term.code)
+    count + trap_codes.len()
 
 # The types the seed lowers today: i64 parameters, an i64 or unit result, and
 # i64 or bool registers.
@@ -534,9 +577,17 @@ pub fn jir_validate(module: JirModule, limits: JirLimits) -> i64:
             if not _jir_is_value_type(code): return JIR_E_TYPE_CODE
         if not _jir_is_value_type(signature.result) and signature.result != JIR_TYPE_UNIT: return JIR_E_TYPE_CODE
     if module.functions.len() > limits.max_functions: return JIR_E_LIMIT
+    var instruction_units = 0
+    for function in module.functions:
+        instruction_units = instruction_units + jir_instruction_units(function)
+    if instruction_units > limits.max_instructions: return JIR_E_LIMIT
     for function in module.functions:
         val code = _jir_check_function(module, function, limits)
         if code != 0: return code
+    var lowered_blocks = 0
+    for function in module.functions:
+        lowered_blocks = lowered_blocks + jir_lowered_block_count(function)
+    if lowered_blocks > limits.max_blocks: return JIR_E_LIMIT
     _jir_check_lowerable(module)
 
 # Text form of a refusal code, as the seed prints it before the detail.

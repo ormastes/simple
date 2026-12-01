@@ -1043,12 +1043,13 @@ fn declared_limits_are_enforced_and_can_only_be_lowered() {
         let limits = JirLimits::decode(&blob).expect("well-formed limits");
         decode_and_validate(&bytes, &limits).expect_err("over the cap").code
     };
-    // sum_to: 1 function, 4 blocks, 6 instructions, 5 registers.
-    assert!(decode_and_validate(&bytes, &JirLimits::decode(&limits(1, 4, 6, 5)).unwrap()).is_ok());
-    assert_eq!(refused(limits(0, 4, 6, 5)), E_LIMIT);
-    assert_eq!(refused(limits(1, 3, 6, 5)), E_LIMIT);
-    assert_eq!(refused(limits(1, 4, 5, 5)), E_LIMIT);
-    assert_eq!(refused(limits(1, 4, 6, 4)), E_LIMIT);
+    // sum_to charges: 1 function, 5 lowered blocks (4 + the prologue), 10
+    // instruction units (6 instructions + 4 locals), 5 registers.
+    assert!(decode_and_validate(&bytes, &JirLimits::decode(&limits(1, 5, 10, 5)).unwrap()).is_ok());
+    assert_eq!(refused(limits(0, 5, 10, 5)), E_LIMIT);
+    assert_eq!(refused(limits(1, 4, 10, 5)), E_LIMIT);
+    assert_eq!(refused(limits(1, 5, 9, 5)), E_LIMIT);
+    assert_eq!(refused(limits(1, 5, 10, 4)), E_LIMIT);
 
     assert_eq!(JirLimits::decode(&[]), Ok(JirLimits::HARD));
     assert_eq!(JirLimits::decode(&[0; 15]).expect_err("length").code, E_LIMITS_BLOB);
@@ -1060,7 +1061,7 @@ fn declared_limits_are_enforced_and_can_only_be_lowered() {
     );
 
     let handle = new_handle();
-    let through_entry = compile_ir(handle, 1, &bytes, &limits(1, 3, 6, 5)).expect("valid handle");
+    let through_entry = compile_ir(handle, 1, &bytes, &limits(1, 4, 10, 5)).expect("valid handle");
     assert_eq!(through_entry.expect_err("over the cap").code, E_LIMIT);
     assert_eq!(ir_function_count(handle, 1), -1);
     jit_native::cleanup_handle(handle);
@@ -1113,12 +1114,15 @@ fn as_ints(value: Value) -> Vec<i64> {
 fn the_externs_compile_call_and_report_evidence() {
     let handle = new_handle();
     let module_bytes = byte_values(&sum_to_module(Some(&[EVIDENCE_ENTRY_COUNTER])));
-    let compiled = rt_jit_compile_ir(&[
-        Value::Int(handle),
-        Value::Int(7),
-        module_bytes.clone(),
-        byte_values(&[]),
-    ])
+    let compiled = compile_ir_extern(
+        true,
+        &[
+            Value::Int(handle),
+            Value::Int(7),
+            module_bytes.clone(),
+            byte_values(&[]),
+        ],
+    )
     .expect("compile extern");
     assert_eq!(as_text(compiled), "");
     assert_eq!(
@@ -1142,8 +1146,11 @@ fn the_externs_compile_call_and_report_evidence() {
         4
     );
 
-    let again = rt_jit_compile_ir(&[Value::Int(handle), Value::Int(7), module_bytes, byte_values(&[])])
-        .expect("compile extern");
+    let again = compile_ir_extern(
+        true,
+        &[Value::Int(handle), Value::Int(7), module_bytes, byte_values(&[])],
+    )
+    .expect("compile extern");
     assert_eq!(
         as_text(again),
         "E-JIR-040: module id 7 is already compiled on this handle"
@@ -1155,12 +1162,15 @@ fn the_externs_compile_call_and_report_evidence() {
 fn the_externs_reject_malformed_arguments_and_unknown_handles() {
     assert!(rt_jit_compile_ir(&[]).is_err());
     assert!(rt_jit_compile_ir(&[Value::Int(1), Value::Int(1), Value::Int(0), byte_values(&[])]).is_err());
-    assert!(rt_jit_compile_ir(&[
-        Value::Int(i64::MAX),
-        Value::Int(1),
-        byte_values(&sum_to_module(None)),
-        byte_values(&[])
-    ])
+    assert!(compile_ir_extern(
+        true,
+        &[
+            Value::Int(i64::MAX),
+            Value::Int(1),
+            byte_values(&sum_to_module(None)),
+            byte_values(&[])
+        ]
+    )
     .is_err());
     assert!(rt_jit_call_desc(&[
         Value::Int(1),
@@ -1172,4 +1182,220 @@ fn the_externs_reject_malformed_arguments_and_unknown_handles() {
     .is_err());
     assert!(rt_jit_entry_count(&[Value::Int(i64::MAX), Value::Int(1), Value::Int(0)]).is_err());
     assert!(rt_jit_ir_function_count(&[Value::Int(1)]).is_err());
+}
+
+// --- review round: switch values, lowered-size caps, unfuelled gate ---------
+
+#[test]
+fn a_switch_dispatches_on_negative_and_extreme_case_values() {
+    let handle = new_handle();
+    let arm = |value: i64| block(vec![const_i64(1, value)], ret(1));
+    // Negative cases cannot use the backend's jump-table path.
+    let mixed = Func {
+        signature: 0,
+        locals: vec![TYPE_I64],
+        blocks: vec![
+            block(vec![], switch(0, &[(-1, 1), (i64::MIN, 2), (i64::MAX, 3), (0, 4)], 5)),
+            arm(11),
+            arm(22),
+            arm(33),
+            arm(44),
+            arm(99),
+        ],
+    };
+    let non_negative = Func {
+        signature: 0,
+        locals: vec![TYPE_I64],
+        blocks: vec![
+            block(vec![], switch(0, &[(i64::MAX, 1), (0, 2), (1, 3)], 4)),
+            arm(33),
+            arm(44),
+            arm(55),
+            arm(99),
+        ],
+    };
+    assert_eq!(
+        compile(handle, 1, &module(&[I64_TO_I64], &[mixed, non_negative], None)),
+        Ok(())
+    );
+    let desc = [TYPE_I64, TYPE_I64];
+    for (input, want) in [
+        (-1, 11),
+        (i64::MIN, 22),
+        (i64::MAX, 33),
+        (0, 44),
+        (1, 99),
+        (-2, 99),
+        (i64::MIN + 1, 99),
+    ] {
+        assert_eq!(
+            call(handle, 1, 0, &desc, &[input]),
+            (0, want),
+            "mixed switch on {input}"
+        );
+    }
+    for (input, want) in [(i64::MAX, 33), (0, 44), (1, 55), (-1, 99), (i64::MIN, 99), (2, 99)] {
+        assert_eq!(
+            call(handle, 1, 1, &desc, &[input]),
+            (0, want),
+            "non-negative switch on {input}"
+        );
+    }
+    jit_native::cleanup_handle(handle);
+}
+
+fn repeated(op: u8, count: usize) -> Func {
+    Func {
+        signature: 0,
+        locals: vec![TYPE_I64],
+        blocks: vec![block((0..count).map(|_| op3(op, 1, 0, 0)).collect(), ret(1))],
+    }
+}
+
+#[test]
+fn the_block_cap_charges_what_lowering_produces() {
+    // One JIR block, but every div_s lowers to three more MIR blocks.
+    let bytes = module(&[I64_TO_I64], &[repeated(OP_DIV_S, 4000)], None);
+    assert_eq!(code_of(&bytes), E_LIMIT);
+    // 1 prologue + 1 block + 3 * 1364 + 2 trap blocks = 4096: exactly at the cap.
+    let at_cap = module(&[I64_TO_I64], &[repeated(OP_DIV_S, 1364)], None);
+    assert!(decode_and_validate(&at_cap, &JirLimits::HARD).is_ok());
+    let over = module(&[I64_TO_I64], &[repeated(OP_DIV_S, 1365)], None);
+    assert_eq!(code_of(&over), E_LIMIT);
+}
+
+#[test]
+fn the_predicted_lowered_block_count_is_what_lowering_produces() {
+    let negative_switch = Func {
+        signature: 0,
+        locals: vec![TYPE_I64],
+        blocks: vec![
+            block(vec![], switch(0, &[(-1, 1), (-2, 1), (7, 1)], 1)),
+            block(vec![op3(OP_REM_U, 1, 0, 0), op3(OP_DIV_S, 1, 0, 0)], ret(1)),
+            block(vec![], trap(77)),
+            block(vec![], trap(77)),
+            block(vec![], trap(1)),
+        ],
+    };
+    let functions = vec![
+        sum_to_function(),
+        repeated(OP_DIV_S, 3),
+        repeated(OP_DIV_U, 2),
+        negative_switch,
+    ];
+    let decoded =
+        decode_and_validate(&module(&[I64_TO_I64], &functions, None), &JirLimits::HARD).expect("valid module");
+    let (mir, _) = lower_module(&decoded, 0);
+    for (index, function) in decoded.functions.iter().enumerate() {
+        assert_eq!(
+            lowered_block_count(function) as usize,
+            mir.functions[index].blocks.len(),
+            "function {index}"
+        );
+    }
+}
+
+#[test]
+fn block_and_instruction_caps_are_module_totals() {
+    let limits = |functions: u32, blocks: u32, instructions: u32, registers: u32| {
+        let mut blob = Vec::new();
+        for value in [functions, blocks, instructions, registers] {
+            put_u32(&mut blob, value);
+        }
+        JirLimits::decode(&blob).expect("well-formed limits")
+    };
+    // Two sum_to functions charge 10 lowered blocks and 20 instruction units.
+    let two = module(&[I64_TO_I64], &[sum_to_function(), sum_to_function()], None);
+    assert!(decode_and_validate(&two, &limits(2, 10, 20, 5)).is_ok());
+    assert_eq!(
+        decode_and_validate(&two, &limits(2, 9, 20, 5))
+            .expect_err("blocks")
+            .code,
+        E_LIMIT
+    );
+    assert_eq!(
+        decode_and_validate(&two, &limits(2, 10, 19, 5))
+            .expect_err("instructions")
+            .code,
+        E_LIMIT
+    );
+}
+
+/// Worst cases the hard caps admit. The bound is loose because this also runs
+/// in unoptimised test builds; the measured release figures are in the PR.
+#[test]
+fn modules_at_the_hard_caps_compile_in_bounded_time() {
+    let cases: Vec<(&str, Vec<Func>)> = vec![
+        ("1364 div_s (4096 lowered blocks)", vec![repeated(OP_DIV_S, 1364)]),
+        ("65535 add", vec![repeated(OP_ADD, 65535)]),
+        (
+            "1024 functions sharing the caps",
+            (0..1024).map(|_| repeated(OP_ADD, 62)).collect(),
+        ),
+    ];
+    for (name, functions) in cases {
+        let bytes = module(&[I64_TO_I64], &functions, None);
+        let handle = new_handle();
+        let started = std::time::Instant::now();
+        assert_eq!(compile(handle, 1, &bytes), Ok(()), "{name}");
+        let elapsed = started.elapsed();
+        eprintln!("jir-cap-timing: {name}: {} bytes, {:?}", bytes.len(), elapsed);
+        assert!(elapsed.as_secs() < 20, "{name} took {elapsed:?}");
+        assert_eq!(call(handle, 1, 0, &[TYPE_I64, TYPE_I64], &[3]).0, 0, "{name}");
+        jit_native::cleanup_handle(handle);
+    }
+}
+
+#[test]
+fn the_extern_refuses_to_compile_while_the_entry_has_no_fuel() {
+    let handle = new_handle();
+    let args = [
+        Value::Int(handle),
+        Value::Int(1),
+        byte_values(&sum_to_module(None)),
+        byte_values(&[]),
+    ];
+    let refused = compile_ir_extern(false, &args).expect("extern");
+    assert_eq!(
+        as_text(refused),
+        "E-JIR-060: the IR entry has no fuel; set SIMPLE_JIT_IR_UNFUELLED=1 to enable it"
+    );
+    assert_eq!(ir_function_count(handle, 1), -1, "nothing was compiled");
+    assert_eq!(as_text(compile_ir_extern(true, &args).expect("extern")), "");
+    assert_eq!(ir_function_count(handle, 1), 1);
+    jit_native::cleanup_handle(handle);
+}
+
+/// Scaling beyond the caps, to show where compile time goes. Not a pass/fail
+/// test: `cargo test --release ... measure_ -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement only"]
+fn measure_compile_time_beyond_the_caps() {
+    use crate::codegen::local_execution::{JitBackend, LocalExecutionManager};
+    let unlimited = JirLimits {
+        max_functions: 1024,
+        max_blocks: u32::MAX,
+        max_instructions: u32::MAX,
+        max_registers: 1024,
+    };
+    for (op, name) in [(OP_ADD, "add"), (OP_DIV_S, "div_s")] {
+        for count in [1_000usize, 4_000, 16_000, 65_535] {
+            let bytes = module(&[I64_TO_I64], &[repeated(op, count)], None);
+            let started = std::time::Instant::now();
+            let decoded = decode_and_validate(&bytes, &unlimited).expect("valid module");
+            let validated = started.elapsed();
+            let (mir, _) = lower_module(&decoded, 0);
+            let lowered = started.elapsed();
+            let mut em = LocalExecutionManager::new(JitBackend::Cranelift).expect("JIT");
+            em.compile_module(&mir).expect("compile");
+            let compiled = started.elapsed();
+            eprintln!(
+                "jir-scaling: {count} x {name}: {} MIR blocks, validate {:?}, lower {:?}, codegen {:?}",
+                mir.functions[0].blocks.len(),
+                validated,
+                lowered - validated,
+                compiled - lowered
+            );
+        }
+    }
 }

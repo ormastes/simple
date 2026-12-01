@@ -109,6 +109,7 @@ pub mod coverage;
 pub mod cranelift;
 #[cfg(not(doctest))]
 pub mod jit_jir;
+#[cfg(not(doctest))]
 pub mod jit_native;
 pub mod sandbox;
 pub mod mock_policy;

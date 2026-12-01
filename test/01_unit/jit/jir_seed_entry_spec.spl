@@ -22,7 +22,11 @@ instruction sequence in the compiled function's own prologue and read back
 through `rt_jit_entry_count`. A returned value alone would not be evidence,
 because an interpreter computes the same value.
 
-Run (seed with the IR entry): `simple test test/01_unit/jit/jir_seed_entry_spec.spl`.
+The entry has no fuel yet, so the extern is disabled unless the process sets
+`SIMPLE_JIT_IR_UNFUELLED=1`; without it every compile here answers `E-JIR-060`.
+
+Run (seed with the IR entry):
+`SIMPLE_JIT_IR_UNFUELLED=1 simple test test/01_unit/jit/jir_seed_entry_spec.spl`.
 """
 
 use std.spec.step
@@ -126,7 +130,7 @@ describe "seed IR entry":
     it "refuses a module over the caller's limits":
         # @req REQ-SSPEC-LIB
         val handle = rt_jit_create()
-        val tight = jir_encode_limits(JirLimits(max_functions: 1, max_blocks: 3, max_instructions: 6, max_registers: 5))
+        val tight = jir_encode_limits(JirLimits(max_functions: 1, max_blocks: 4, max_instructions: 10, max_registers: 5))
         expect(rt_jit_compile_ir(handle, 1, jir_encode(sum_to_module(false)), tight)).to_start_with("E-JIR-012")
         expect(rt_jit_ir_function_count(handle, 1)).to_equal(-1)
         rt_jit_cleanup(handle)
@@ -154,4 +158,27 @@ describe "seed IR entry":
         val wrong = jir_call_descriptor(JirSignature(params: [JIR_TYPE_I64], result: JIR_TYPE_BOOL))
         expect(rt_jit_call_desc(handle, 1, 0, wrong, [3])).to_equal([-2, 0])
         expect(rt_jit_entry_count(handle, 1, 0)).to_equal(0)
+        rt_jit_cleanup(handle)
+
+    it "dispatches a switch on negative and extreme case values":
+        # @req REQ-SSPEC-LIB
+        val handle = rt_jit_create()
+        val min = 0 - 9223372036854775807 - 1
+        val function = JirFunction(signature: 0, locals: [JIR_TYPE_I64], blocks: [
+            JirBlock(insts: [], term: jir_switch(0, [-1, min, 9223372036854775807, 0], [1, 2, 3, 4], 5)),
+            JirBlock(insts: [jir_const_i64(1, 11)], term: jir_ret(1)),
+            JirBlock(insts: [jir_const_i64(1, 22)], term: jir_ret(1)),
+            JirBlock(insts: [jir_const_i64(1, 33)], term: jir_ret(1)),
+            JirBlock(insts: [jir_const_i64(1, 44)], term: jir_ret(1)),
+            JirBlock(insts: [jir_const_i64(1, 99)], term: jir_ret(1))], entry_counter: false)
+        val module = JirModule(language: 4, semantic_version: 1, target_id: 5, host_abi_id: 6,
+            signatures: [i64_to_i64()], functions: [function])
+        expect(jir_validate(module, jir_limits_hard())).to_equal(0)
+        expect(rt_jit_compile_ir(handle, 1, jir_encode(module), [])).to_equal("")
+        val desc = jir_call_descriptor(i64_to_i64())
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [-1])).to_equal([0, 11])
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [min])).to_equal([0, 22])
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [9223372036854775807])).to_equal([0, 33])
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [0])).to_equal([0, 44])
+        expect(rt_jit_call_desc(handle, 1, 0, desc, [-2])).to_equal([0, 99])
         rt_jit_cleanup(handle)
