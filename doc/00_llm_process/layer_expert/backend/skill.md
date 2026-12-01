@@ -670,7 +670,7 @@ Open, measured on the seed built from this change:
 - 28 runtime text functions view text bytes as `str` without validation;
   a byte-sliced text is not UTF-8, so that is undefined behaviour, bounded
   only by the panic and fault exits. `"héllo".slice(2,3).chars()` loops
-  allocating to the memory budget (TODO 692).
+  allocating to the memory budget (TODO 705).
 - Objects allocated outside `track_transient_heap` (and code pages) are not
   freed at cleanup; the refund is measured, so they stay charged.
 - The compile-time stack overflow (a 60,000-term chain) is stopped by the
