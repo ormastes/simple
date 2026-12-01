@@ -80,7 +80,11 @@ Two global-frame cases still take the old path: a binding whose value is `undefi
 
 This also fixes shadowing: `function f(String) { return String; }` returned the native constructor, and now returns the argument, as in Chromium.
 
+Shadowing exposed a gap the chain had hidden: `this` was `undefined` at the top level and in a plain call, so `var self = this` in a wrapper function read `undefined` once the local `self` won.
+`this` now resolves an undefined receiver to the host window when a host is attached (`_sloppy_this`); the engine has no strict mode, so this is Chromium's sloppy-mode rule. On a bare interpreter `this` stays `undefined`.
+
 Spec: `test/01_unit/lib/nogc_sync_mut/js/engine/js_identifier_resolution_spec.spl`, 7 cases, 4 red on base.
+Host-attached spec: `test/01_unit/lib/common/web/browser_session_js_this_spec.spl`, 7 cases, 5 red before the `this` fix.
 
 Measured results are in "Results" below.
 
@@ -143,6 +147,7 @@ How far each tier can get, stated plainly:
 - `do { ... } while (cond);` is never parsed as a loop: `doc/08_tracking/bug/js_engine_do_while_not_parsed_2026-12-01.md`.
 - `browser_session_security_boundary_spec.spl` never finishes, and two of its cases fail alone: `doc/08_tracking/bug/browser_session_security_boundary_spec_timeout_2026-12-01.md`.
 - Loop bodies with `let` / `const` create one environment per iteration and never release it (same growth as step 5).
+- Watchdog gaps noted in the review of step 1, not fixed: timer drains have no aggregate budget (20 runaway timers get 20 budgets); a microtask that re-queues itself is quadratic and the step watchdog does not see the queue work; reactions queued behind an exhausted budget are dropped.
 
 ## How to measure
 

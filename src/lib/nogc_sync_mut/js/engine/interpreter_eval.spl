@@ -52,12 +52,15 @@ impl JsInterpreter:
             JsExpression.Literal(value):
                 return self._nest_out(Ok(value), 2)
             JsExpression.Identifier(name):
-                # Check for 'this' binding
+                # `this`: the receiver of the running call. The engine has no
+                # strict mode, so an undefined receiver (top level, plain call)
+                # is the global object when a host window is attached, as in
+                # sloppy-mode Chromium.
                 if name == "this":
                     if self.call_stack.len() > 0:
                         val frame = self.call_stack[self.call_stack.len() - 1]
-                        return self._nest_out(Ok(frame.this_value), 2)
-                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                        return self._nest_out(Ok(self._sloppy_this(frame.this_value)), 2)
+                    return self._nest_out(Ok(self._sloppy_this(JsValue.Undefined)), 2)
                 # A binding the script declared shadows the host and lazily
                 # created globals below, and skips their name comparisons.
                 val script_binding = self._script_binding(name, env)
@@ -271,6 +274,13 @@ impl JsInterpreter:
     # (builtins live in global_var_names). Two global-frame cases stay with
     # the chain: an undefined value (`var Number;` must not hide the builtin),
     # and the host object names, which Chromium does not let a script replace.
+    me _sloppy_this(receiver: JsValue) -> JsValue:
+        if self.host_window_id < 0:
+            return receiver
+        match receiver:
+            JsValue.Undefined: JsValue.Object(id: self.host_window_id)
+            _: receiver
+
     me _script_binding(name: text, env: i64) -> Option<JsValue>:
         val holder = self.env_stack._resolve_env(env, name)
         if holder < 0:
