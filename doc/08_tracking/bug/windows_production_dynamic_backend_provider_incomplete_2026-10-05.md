@@ -229,6 +229,7 @@ empty / malformed (-> 110) and listed (-> admitted) cases. Items 2 (real provide
 - Specs `dynamic_loader_spec` / `dynamic_aot_admitted_parity_spec` no longer use
   `gcc` or a hardcoded `C:/msys64` shell (`test_kind_c_compiler`,
   `resolve_shell_argv`); the stale `begin_admitted_call()` count oracle is fixed.
+- The real-descriptor path is opt-in (`SIMPLE_BACKEND_PLUGIN_DESCRIBE=1`) until the deployed seed registers the extern (older seeds raise an uncatchable unknown-extern); default stays the bridge-projected descriptor.
 - Still open: the Rust interpreter twin reports status 102 for describe on
   non-unix (same as `spl_backend_plugin_run_v1`), so the Windows seed cannot
   load a dynamic provider through the interpreter; `dynamic_loader_spec` also

@@ -27,8 +27,9 @@ use compiler.backend.backend_plugin.target_context_v2.{
     upgrade_builtin_target_context_with_attestation_v2
 }
 use compiler.backend.backend_plugin.dynamic_loader.{
-    DynamicBackendPluginLoadError, load_dynamic_backend_plugin_lease
+    DynamicBackendPluginLease, DynamicBackendPluginLoadError, load_dynamic_backend_plugin_lease
 }
+use std.nogc_sync_mut.io.env_ops.{env_get}
 use compiler.backend.backend_plugin.dynamic_adapter.{DynamicBackendAdapter}
 use compiler.backend.backend_plugin.builtin_adapter.{
     BuiltinBackendCompileAdapter, create_builtin_backend_compile_adapter
@@ -47,29 +48,31 @@ fn dynamic_backend_plugin_error_v1(
         case DynamicBackendPluginLoadError.Unsupported(detail):
             BackendPluginError.ProviderRejected(detail)
 
-@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in load_dynamic_backend_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
-pub fn load_dynamic_backend_v1(
-    request: BackendPluginRequestV1
-) -> Result<BackendSession, BackendPluginError>:
-    val validated = validate_backend_plugin_request(request)
-    match validated:
-        case Err(error): return Err(error)
-        case Ok(_): pass
-    if request.features.len() > 0:
-        return Err(BackendPluginError.ProviderRejected(
-            "dynamic V1 backend provider has no capability attestation for requested CPU features"))
-    val loaded = unsafe(capabilities: [ffi, raw_ptr]):
-        load_dynamic_backend_plugin_lease(request.plugin_path)
-    var lease = match loaded:
-        case Ok(value): value
-        case Err(error): return Err(dynamic_backend_plugin_error_v1(error))
+# The real-descriptor report needs the runtime to export
+# spl_backend_plugin_describe_v1. A seed that predates it raises an
+# uncatchable "unknown extern" on the call, so the report is opt-in via
+# SIMPLE_BACKEND_PLUGIN_DESCRIBE=1 until the deployed seed carries the extern;
+# otherwise the previous request-derived, bridge-projected descriptor is used.
+fn dynamic_backend_descriptor_v1(
+    request: BackendPluginRequestV1, lease: DynamicBackendPluginLease
+) -> Result<BackendPluginDescriptorV1, BackendPluginError>:
+    if env_get("SIMPLE_BACKEND_PLUGIN_DESCRIBE") != "1":
+        return Ok(BackendPluginDescriptorV1(
+            BACKEND_PLUGIN_ABI_VERSION_V1,
+            BACKEND_PLUGIN_DESCRIPTOR_MIN_SIZE_V1,
+            request.backend_name,
+            "dynamic-bridge-v1",
+            lease.build_id,
+            request.mir_abi_digest,
+            [request.role], [request.target], request.required_capabilities,
+            backend_plugin_vtable_v1_all_operations(),
+            backend_capability_attestation_bridge_projected_v2()))
     # Ask the runtime bridge for the provider's REAL descriptor under the same
-    # retained mapping production calls use; nothing is projected from the
-    # request. The loader's own staged-bytes identity stays on the lease.
+    # retained mapping production calls use. The loader's own staged-bytes
+    # identity stays on the lease.
     val provider_handle = unsafe(capabilities: [ffi, raw_ptr]):
         lease.begin_admitted_call()
     if provider_handle <= 0:
-        _ = lease.close()
         return Err(BackendPluginError.LoadFailed("dynamic backend session is closed"))
     val described = backend_plugin_describe_admitted_v1(provider_handle)
     unsafe(capabilities: [ffi, raw_ptr]):
@@ -77,7 +80,6 @@ pub fn load_dynamic_backend_v1(
     val actual = match described:
         case Ok(value): value
         case Err(reason):
-            _ = lease.close()
             return Err(BackendPluginError.ProviderRejected(
                 "dynamic provider descriptor unavailable: " + reason))
     # Attestation stays bridge-projected: the bridge validates the vtable ABI
@@ -97,10 +99,31 @@ pub fn load_dynamic_backend_v1(
         backend_plugin_vtable_v1_all_operations(),
         backend_capability_attestation_bridge_projected_v2())
     match admit_backend_plugin_descriptor(request, descriptor):
+        case Err(error): return Err(error)
+        case Ok(_): pass
+    Ok(descriptor)
+
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in load_dynamic_backend_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["raw_ptr", "ffi"])
+pub fn load_dynamic_backend_v1(
+    request: BackendPluginRequestV1
+) -> Result<BackendSession, BackendPluginError>:
+    val validated = validate_backend_plugin_request(request)
+    match validated:
+        case Err(error): return Err(error)
+        case Ok(_): pass
+    if request.features.len() > 0:
+        return Err(BackendPluginError.ProviderRejected(
+            "dynamic V1 backend provider has no capability attestation for requested CPU features"))
+    val loaded = unsafe(capabilities: [ffi, raw_ptr]):
+        load_dynamic_backend_plugin_lease(request.plugin_path)
+    var lease = match loaded:
+        case Ok(value): value
+        case Err(error): return Err(dynamic_backend_plugin_error_v1(error))
+    val descriptor = match dynamic_backend_descriptor_v1(request, lease):
+        case Ok(value): value
         case Err(error):
             _ = lease.close()
             return Err(error)
-        case Ok(_): pass
     val receipt = backend_plugin_receipt(descriptor, request)
     val adapter = DynamicBackendAdapter(
         provider_path: lease.provider_path, request: request,
