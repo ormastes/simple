@@ -1189,9 +1189,9 @@ impl<'a> MirLowerer<'a> {
                 Some(candidates) => {
                     let arg_tys: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
                     // No exact match: the ONE candidate whose every other slot
-                    // is an Any parameter (a generic `T` lowers to a
-                    // registered `HirType::Any`, not the `TypeId::ANY`
-                    // constant) accepts the arguments, so `kind<T>(v: T)`
+                    // is an Any parameter (a generic `T` and an untyped
+                    // parameter both lower to `TypeId::ANY` (TypeId(14)), or a
+                    // registered `HirType::Any`) accepts the arguments, so `kind<T>(v: T)`
                     // beside `kind(o: Other)` takes `kind(Box(..))`. Taken
                     // only when every OTHER same-arity candidate provably
                     // rejects the call -- some position pairs a concrete

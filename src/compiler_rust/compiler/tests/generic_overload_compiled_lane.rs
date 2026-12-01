@@ -135,3 +135,14 @@ fn any_argument_with_a_scalar_rival_that_cannot_accept_still_compiles_directly()
     .expect("the text rival provably rejects the i64 argument");
     assert_eq!(run_main(&mir_module), 1);
 }
+
+#[test]
+fn text_argument_to_an_untyped_beside_i64_set_selects_the_untyped_body() {
+    // Probe c: `f(a: i64)` beside `f(x)`. The interpreter runs `f(x)` (2) for
+    // `f("s")`; the `i64` rival provably rejects text, so the compiled lane
+    // selects `f(x)` directly instead of demoting.
+    let la = "pub fn f(a: i64) -> i64:\n    1\n\npub fn f(x) -> i64:\n    2\n";
+    let mir_module = lower(&[("la.spl", la)], "use la.{f}\n\nfn main() -> i64:\n    f(\"s\")\n")
+        .expect("the i64 rival rejects text");
+    assert_eq!(run_main(&mir_module), 2);
+}

@@ -162,7 +162,7 @@ Still open:
 
 Root cause: rule 1, the exact match, caught it, not `generic_fit`. Under
 the run/JIT lane's lenient lowering, an untyped parameter `v` is
-`TypeId::ANY`. The generic `T` slot is the same `TypeId(14)`. So
+`TypeId::ANY`. The generic `T` slot is the same `TypeId(14)`, which is the `TypeId::ANY` constant (`type_system.rs:112`). This corrects the earlier note that `T` lowers to a separately registered `HirType::Any` id. So
 `param_tys == arg_tys` matched `kind$dup0`, the generic, before
 `generic_fit` ran. The MIR trace showed
 `args=[TypeId(14)] cands=[([TypeId(14)], "kind$dup0"), ([TypeId(16)], "kind")] exact=Some("kind$dup0")`.
@@ -184,8 +184,13 @@ error and demote.
   enums never reject. This keeps `f(v, 3)` with `f(x, n: i64)` beside
   `f(x, s: text)` compiling directly instead of demoting.
 - An extern of the same name still takes the bare-name arm when nothing
-  is selected. That arm existed before; a co-compiled overload set that
-  shares its name with an extern is not known to occur.
+  is selected. That arm existed before. None of the overload-set names seen
+  in the corpus below (`expect`, `skip*`, `resolve`, `env_get`,
+  `symbol_name`, `hir_owned_artifact_{store,load}_blob_v1`) has an
+  `extern fn` under `src/` (checked with `git grep`).
+- Widening `provably_rejects` also changes `generic_fit`: probe c
+  (`f("s")` with `f(a: i64)` beside `f(x)`) now compiles to `f(x)` (2)
+  instead of demoting. This is pinned by a cargo test.
 
 Evidence: see "Any-relay verification" under Evidence.
 
@@ -422,7 +427,7 @@ Not covered: the JIT lane (still demotes), enum statics.
   selects `f(x)` via `generic_fit`, because the `i64` rival provably rejects
   `text`.
 - cargo, `--test-threads=1`:
-  - `generic_overload_compiled_lane`: 7/7. New tests: Any-relay matches the
+  - `generic_overload_compiled_lane`: 8/8. New tests: probe c `f("s")` = 2 compiled directly; Any-relay matches the
     interpreter or demotes; a statically typed `Other` compiles directly
     (2); `f(v, 3)` with an `i64`/`text` rival compiles directly (1). The
     test helper now lowers with `lower_with_context_lenient`, as the
@@ -443,5 +448,7 @@ Not covered: the JIT lane (still demotes), enum statics.
   files, run with `SIMPLE_EXECUTION_MODE=jit`.
   - genscore and anyrelay both show 0 "select none" and 0 `jit-fallback`
     lines, with 96 passed on each.
-  - No added demotion was observed there. Across the probes, a now demotes
-    and c no longer demotes.
+  - Those runs print 106 co-compiled-definition warnings for 10 overload
+    sets, so the overload sets are present. This does not prove that MIR
+    lowering reached the changed call sites. Demotion beyond the probes is
+    therefore not measured: probe a now demotes, and probe c no longer does.
