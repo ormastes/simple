@@ -24,11 +24,32 @@ fixture, including the moderation decision and refusal of an incomplete shard
 set. Its executable SHA-256 was
 `c503a2c2334481e1b061972c7830c8b4ea84891b08b89a5d761689099a567b1f`.
 The first plain native generator linked, then the package manual reached a
-checked array access with index `-1` in the renderer. Docgen now calculates
-explicit nonnegative indexes and slice bounds. Generation requires a new run
-with those changes.
-Release artifact admission, signed public catalog deployment, platform
-qualification, and performance acceptance remain pending.
+checked array access with index `-1` in the renderer. With explicit array
+bounds, the Windows generator produced both manuals with eight scenarios, 23
+steps, and zero stubs. They landed through
+[release-line PR #13221](https://github.com/ormastes/simple/pull/13221).
+Executable SSpec results remain pending.
+
+The [Windows benchmark](../benchmark/package_offline_install.md) recorded
+seven fresh-store and seven already-active native runs for one signed
+17.8 MB package. It includes the checks for correct payload bytes, unchanged
+activation with an unavailable archive, and corrupt-object refusal. The
+stage counters, Linux and macOS measurements, and wider workload matrix remain
+pending. [Release-line PR #13218](https://github.com/ormastes/simple/pull/13218)
+
+The Windows native resolver replay verified that the fixed client activates
+one generation and installs all 81 selected payloads byte-for-byte from the
+same signed 481-release catalog that the prior client refused at its work
+limit. The source SSpec is present. The independent native CLI replay supplies
+the execution evidence. [Release-line PR #13224](https://github.com/ormastes/simple/pull/13224)
+
+The Linux seed guard fix cleared a stale source check in the hosted compiler
+workflow. The opt-in Linux LLVM lane now runs the focused POSIX Git update
+and registry publication SSpecs on its own verified full CLI. The first
+hosted scenario results remain pending. [Guard PR #13220](https://github.com/ormastes/simple/pull/13220) · [Qualification PR #13225](https://github.com/ormastes/simple/pull/13225)
+
+Release artifact admission and signed public catalog deployment still require
+hosted qualification.
 
 The manual SSpec defines seven examples, including cold and warm exact Git
 replay. The execution attempt produced zero passing scenarios. Native Windows
