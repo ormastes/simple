@@ -219,12 +219,51 @@ of a comparison use the same font at the same size.
 - Trap: the interim seed `f43f68c218e` has no `vulkan` cargo feature, so a
   Vulkan run quietly falls back. Use a `--features vulkan` seed and set
   `SIMPLE_2D_BACKEND_STRICT=1`.
-- Remaining warm cpu_simd cost (~1.26 s), ranked:
-  1. Styled rects ~605 ms: box background 282, shadow 139, borders 116,
-     typed parse 79.
-  2. Text ~485 ms: `draw_text_with_advances` 317, `select_font` 89.
-     - 17 face switches per frame each re-parse the font (~4.8 ms each).
-     - A per-face parsed-font cache is the next win.
-  3. Style-property linear scans ~100 ms.
-     - A typed-binding variant is ~2x faster.
-     - The binding is deliberate native hardening (4d3f37e3e9e), so it was left alone.
+- Style-property linear scans (~100 ms) are left alone: a typed-binding
+  variant is ~2x faster, but the binding is deliberate native hardening
+  (4d3f37e3e9e).
+
+## Warm-frame memos: unmanaged faces + large gradients (2026-12-01, second pass)
+
+- Same harness as above. Warm frame, 3 runs x 3 frames, alternating order:
+  - Vulkan 900x760: ~0.96-1.03 s -> ~0.70-0.88 s (median ~0.74).
+  - cpu_simd 900x760: ~1.20-1.49 s -> ~0.94-1.02 s.
+  - 4K (n=1): Vulkan ~2.6 s -> ~2.2-2.3 s; cpu_simd ~3.89 s -> ~3.59 s.
+  - Frames are byte-identical (`cmp`, last of 4 frames, i.e. the memo HIT
+    path) at 900x760 and 3840x2160, Vulkan and cpu_simd, and in hybrid mode.
+    Peak RSS is unchanged.
+- **Fix 1: unmanaged face memo** (`_unmanaged_face_load`, `font_renderer.spl`).
+  - `select_font_identity` on html.html switches face 17 times per warm
+    frame between platform faces (Liberation Sans Regular/Bold/Italic,
+    DejaVu Sans Mono). These are UNMANAGED identities, so every switch ran
+    `FontRasterizer.load_unmanaged`: read the whole file, cut the face out,
+    re-validate the tables. That was 59 of the 78 ms in `select_font`.
+  - Only the validated BYTES are memoized, per `path#face`, keyed on the file
+    size. `_try_install_ttf` still drops the glyph cache and re-keys the atlas,
+    so LCD, size and render-config keys are untouched.
+    `unmanaged_admissible` runs on every load, hit or miss.
+  - Trap: an mtime stamp would catch a same-size rewrite, but
+    `rt_file_modified_time` has no export in `runtime_native.c`, which also
+    links this module; `rt_file_size` does. The same-size gap is documented.
+  - Spec: `unmanaged_face_memo_spec` (A,B,A reads twice; rewrite re-reads;
+    deleted file fails).
+- **Fix 2: large linear-gradient memo** (`emu_draw_linear_gradient_stops`).
+  - The 810x97 120deg header was ~170 ms of every warm frame: 54 ms LUT and run
+    thresholds, 116 ms row runs. Forcing the per-pixel path instead cost
+    +90 ms, so this is not a path-selection problem.
+  - Boxes of the runs size class (>= 65536 px) store their finished row
+    blocks, keyed by size, visible row window, angle and stops (not x/y).
+    A repaint replays the blits. Entries are immutable and the list is swapped
+    in one assignment. Bounds: 4 entries, 4M px.
+  - This is a warm-frame cache. The cold frame, and a scroll that moves the
+    visible window, are unchanged.
+  - Spec: `emu_linear_gradient_stops_runs_spec`, last example.
+- Warm frames do ZERO glyph rasterizations (counted at
+  `GlyphCache.record_rasterization`). The remaining text cost (~310 ms
+  Vulkan) is staging and compositing, not re-rasterization after face
+  switches.
+- Remaining warm Vulkan cost (~0.74 s), ranked:
+  1. Text ~332 ms: `select_font` 22.
+  2. Styled rects ~316 ms: borders 92, background 87, shadow 48. The
+     background remainder is bulk fills, e.g. ~12 ms for one 900x760 visible
+     fill.

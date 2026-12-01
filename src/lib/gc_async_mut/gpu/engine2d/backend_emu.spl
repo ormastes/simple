@@ -1257,6 +1257,76 @@ fn emu_linear_gradient_visible_rows(y: i32, h: i32, fb_h: i32) -> [i32]:
         return [0, 0]
     [first, end]
 
+# Warm-frame memo of the runs size class (2026-12-01). A page repaints the
+# same gradient box every frame: html.html's 810 x 97 120deg header cost
+# ~170 ms of each warm interpreter frame (54 ms LUT + thresholds, 116 ms row
+# runs) for pixels that never change. The finished row blocks depend only on
+# the box size, its visible row window, the angle and the stops -- not on
+# x / y -- so a box with the same key replays its stored blocks. Entries are
+# immutable once stored (a block is never written after it is handed to the
+# backend) and the list is replaced in one assignment, so no lock is needed:
+# a racing writer can only drop an entry. Bounded by entry count and pixels.
+class EmuLinearGradientMemoEntry:
+    w: i32
+    h: i32
+    row0: i32
+    row1: i32
+    angle_deg: i32
+    colors: [u32]
+    positions: [i32]
+    blend: bool
+    block_ys: [i32]
+    block_rows: [i32]
+    blocks: [[u32]]
+
+val EMU_LGS_MEMO_MAX_ENTRIES: i64 = 4
+val EMU_LGS_MEMO_MAX_PX: i64 = 4194304
+var _emu_lgs_memo: [EmuLinearGradientMemoEntry] = []
+var _emu_lgs_memo_miss_count: i64 = 0
+
+fn _emu_linear_gradient_memo_misses() -> i64:
+    _emu_lgs_memo_miss_count
+
+fn _emu_lgs_memo_entry_px(entry: EmuLinearGradientMemoEntry) -> i64:
+    (entry.w as i64) * ((entry.row1 - entry.row0) as i64)
+
+# Replays a stored box at (x, y); false when no entry has this key.
+fn _emu_lgs_memo_replay(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32, row0: i32, row1: i32, angle_deg: i32, colors: [u32], positions: [i32]) -> bool:
+    val memo = _emu_lgs_memo
+    for entry in memo:
+        if (entry.w == w and entry.h == h and entry.row0 == row0 and entry.row1 == row1 and
+            entry.angle_deg == angle_deg and entry.colors == colors and entry.positions == positions):
+            var i: i64 = 0
+            # cpu-lane-loop-ok: one blit per stored row block
+            while i < entry.blocks.len():
+                if entry.blend:
+                    core.draw_image_blend(x, y + entry.block_ys[i], w, entry.block_rows[i], entry.blocks[i])
+                else:
+                    core.draw_image(x, y + entry.block_ys[i], w, entry.block_rows[i], entry.blocks[i])
+                i = i + 1
+            return true
+    false
+
+fn _emu_lgs_memo_store(entry: EmuLinearGradientMemoEntry):
+    var total = _emu_lgs_memo_entry_px(entry)
+    if total > EMU_LGS_MEMO_MAX_PX:
+        return
+    val memo = _emu_lgs_memo
+    # Keep the newest entries that fit beside this one.
+    var keep_from: i64 = memo.len()
+    # cpu-lane-loop-ok: walks the bounded memo list, newest first
+    while keep_from > 0 and memo.len() - keep_from + 1 < EMU_LGS_MEMO_MAX_ENTRIES and total + _emu_lgs_memo_entry_px(memo[keep_from - 1]) <= EMU_LGS_MEMO_MAX_PX:
+        total = total + _emu_lgs_memo_entry_px(memo[keep_from - 1])
+        keep_from = keep_from - 1
+    var kept: [EmuLinearGradientMemoEntry] = []
+    var at = keep_from
+    # cpu-lane-loop-ok: copies the kept tail of the bounded memo list
+    while at < memo.len():
+        kept.push(memo[at])
+        at = at + 1
+    kept.push(entry)
+    _emu_lgs_memo = kept
+
 fn emu_draw_linear_gradient_stops(mut core: RenderBackend, x: i32, y: i32, w: i32, h: i32, colors: [u32], positions_permille: [i32], angle_deg: i32):
     if w <= 0 or h <= 0 or colors.len() == 0:
         return
@@ -1266,6 +1336,15 @@ fn emu_draw_linear_gradient_stops(mut core: RenderBackend, x: i32, y: i32, w: i3
     val visible = emu_linear_gradient_visible_rows(y, h, core.height())
     if visible[1] <= visible[0]:
         return
+    # The runs size class (`use_runs` below) replays a memoized box.
+    val memo_class = (w as i64) * (h as i64) >= 65536
+    if memo_class:
+        if _emu_lgs_memo_replay(core, x, y, w, h, visible[0], visible[1], angle_deg, colors, positions_permille):
+            return
+        _emu_lgs_memo_miss_count = _emu_lgs_memo_miss_count + 1
+    var memo_ys: [i32] = []
+    var memo_rows: [i32] = []
+    var memo_blocks: [[u32]] = []
     val sc = if angle_deg >= 1000: gradient_corner_dir_q16(angle_deg, w, h) else: _emu_gradient_sin_cos_q16(angle_deg)
     val s = sc[0]
     val c = sc[1]
@@ -1401,11 +1480,20 @@ fn emu_draw_linear_gradient_stops(mut core: RenderBackend, x: i32, y: i32, w: i3
         block.write_span(row, ((py - block_y) as i64) * (w as i64), 0, w as i64)
         py = py + 1
         if py - block_y == block_rows:
+            if memo_class:
+                memo_ys.push(block_y)
+                memo_rows.push(block_rows)
+                memo_blocks.push(block)
             if any_alpha:
                 core.draw_image_blend(x, y + block_y, w, block_rows, block)
             else:
                 core.draw_image(x, y + block_y, w, block_rows, block)
             block_rows = 0
+    if memo_class:
+        _emu_lgs_memo_store(EmuLinearGradientMemoEntry(
+            w: w, h: h, row0: visible[0], row1: visible[1], angle_deg: angle_deg,
+            colors: colors, positions: positions_permille, blend: any_alpha,
+            block_ys: memo_ys, block_rows: memo_rows, blocks: memo_blocks))
 
 fn emu_draw_radial_gradient_stops(mut core: RenderBackend, cx: i32, cy: i32, r: i32, colors: [u32], positions_permille: [i32]):
     if colors.len() == 0:
