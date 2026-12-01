@@ -85,9 +85,9 @@ instead of LCD subpixel coverage.
   to `_lcd_text_active()`, `engine.spl:3405`), or exclude it from
   auto-resolution on a device whose Vulkan vendorID is not Adreno (0x5143).
   Adding it to `_lcd_text_active()` alone may not be enough: the DrawIR font
-  boundary (`engine.spl:3862`) and the Vulkan backend arm at `engine.spl:5649`
-  test for exactly `"vulkan"`, so a `qualcomm` engine still misses the Vulkan
-  font path. The fix needs a capability check, not one more name.
+  boundary (`engine.spl:3862`) and the shutdown routing arm at `engine.spl:5649`
+  test for exactly `"vulkan"`, so a `qualcomm` engine still misses those Vulkan
+  arms. The fix needs a capability check, not one more name.
 - Return a non-empty reason from the `"auto"` branch when a higher-priority
   candidate was rejected, so a spec can report "cuda rejected: ..." next to a
   pixel mismatch.
