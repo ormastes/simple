@@ -1,0 +1,355 @@
+# JsInterpreter — spec-shaped Promise resolution and the non-reaction
+# microtask jobs (queueMicrotask, NewPromiseResolveThenableJob), the
+# allSettled/any combinators, unhandled-rejection reporting, and a headless
+# run-to-idle event-loop driver.
+#
+# ECMA-262 27.2.1.3.2 Promise Resolve Functions: resolving a promise with an
+# object whose `then` is callable never adopts synchronously; it queues
+# NewPromiseResolveThenableJob, which calls `then` with a fresh pair of
+# resolving functions. That job plus the reaction it registers are the "two
+# extra ticks" every engine shows for `return promise` / `resolve(promise)`.
+
+use std.js.engine.js_error.{JsError, JsBrowserResult}
+use std.js.types.js_types.JsValue
+use std.js.engine.interpreter_types.{MAX_SCRIPT_EXECUTION_STEPS, js_to_string, strict_equals, _get_obj_id, _get_fn_id, f64_to_i64}
+use std.js.engine.runtime.{NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_PROMISE_AGG_FULFILL, NATIVE_PROMISE_AGG_REJECT}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, PendingPromiseTask, _simple_fetch_state, _simple_fetch_value}
+use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.async_job_types.{JsAsyncJob, JS_ASYNC_JOB_MARKER, JS_ASYNC_JOB_CALL, JS_ASYNC_JOB_THENABLE}
+
+# Native ids owned by this module (-900..-999 is reserved for async machinery).
+pub val NATIVE_QUEUE_MICROTASK: i64 = -901
+pub val NATIVE_PROMISE_ALL_SETTLED: i64 = -902
+pub val NATIVE_PROMISE_ANY: i64 = -903
+
+# Microtask budget per drain call inside run_until_idle; matches the
+# interpreter's per-drain yield point.
+val JS_IDLE_DRAIN_BUDGET: i64 = 1000
+# A microtask queue that never empties is an error, reported, not a hang.
+val JS_IDLE_MAX_JOBS: i64 = 1000000
+
+val SETTLER_PREFIX: text = "__simple_promise_settle:"
+
+# Parse `__simple_promise_settle:<id>[:<gen>]`; field 0 = id, 1 = gen.
+# Returns -1 for a malformed name or a missing field (gen defaults to 0).
+fn _settler_name_field(name: text, field: i64) -> i64:
+    if not name.starts_with(SETTLER_PREFIX):
+        return -1
+    val parts = name.slice(SETTLER_PREFIX.byte_len(), name.byte_len()).split(":")
+    if field >= parts.len():
+        return if field == 1: 0 else: -1
+    val digits = parts[field]
+    if digits.byte_len() == 0:
+        return -1
+    var n = 0
+    var i = 0
+    while i < digits.byte_len():
+        val b = digits.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        n = n * 10 + (b - 48)
+        i = i + 1
+    n
+
+fn js_promise_settler_id(name: text) -> i64:
+    _settler_name_field(name, 0)
+
+fn js_promise_settler_gen(name: text) -> i64:
+    _settler_name_field(name, 1)
+
+impl JsInterpreter:
+    # ---- resolving functions ---------------------------------------------
+
+    # Generation of the resolving-function pair that may still settle
+    # `promise_id` (ECMA-262 [[AlreadyResolved]], one record per pair).
+    me _promise_resolve_gen(promise_id: i64) -> i64:
+        match self.get_object_property(promise_id, "__simple_resolve_gen"):
+            JsValue.Number(v): f64_to_i64(v)
+            _: 0
+
+    # CreateResolvingFunctions: a fresh [resolve, reject] pair; any older pair
+    # for the same promise becomes inert.
+    me _promise_settler_pair(promise_id: i64) -> [JsValue]:
+        val gen = self._promise_resolve_gen(promise_id) + 1
+        self.set_object_property(promise_id, "__simple_resolve_gen", JsValue.Number(v: gen.to_f64()))
+        [
+            JsValue.Function(id: self._register_native("{SETTLER_PREFIX}{promise_id}:{gen}", NATIVE_PROMISE_EXECUTOR_RESOLVE)),
+            JsValue.Function(id: self._register_native("{SETTLER_PREFIX}{promise_id}:{gen}", NATIVE_PROMISE_EXECUTOR_REJECT))
+        ]
+
+    # Body of a resolve/reject function created by _promise_settler_pair.
+    me _native_promise_executor_settle(fn_id: i64, native_id: i64, arg_vals: [JsValue]) -> JsValue:
+        if fn_id < 0 or fn_id >= self.functions.len():
+            return JsValue.Undefined
+        val name = self.functions[fn_id].name
+        val promise_id = js_promise_settler_id(name)
+        if promise_id < 0 or _simple_fetch_state(promise_id, self.object_store) != "pending":
+            return JsValue.Undefined
+        val gen = js_promise_settler_gen(name)
+        if gen != self._promise_resolve_gen(promise_id):
+            return JsValue.Undefined
+        # This pair is used up: a later call from it is a no-op.
+        self.set_object_property(promise_id, "__simple_resolve_gen", JsValue.Number(v: (gen + 1).to_f64()))
+        val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
+        if native_id == NATIVE_PROMISE_EXECUTOR_REJECT:
+            self._settle_promise(promise_id, value, true)
+        else:
+            self._resolve_promise_value(promise_id, value)
+        JsValue.Undefined
+
+    # Promise Resolve Function steps 7-16 for an already-unlocked promise.
+    me _resolve_promise_value(promise_id: i64, value: JsValue):
+        if _simple_fetch_state(promise_id, self.object_store) != "pending":
+            return
+        val obj_id = _get_obj_id(value)
+        if obj_id == promise_id:
+            self._settle_promise(promise_id, self._js_error_value("TypeError", "Chaining cycle detected for promise #<Promise>"), true)
+            return
+        if obj_id >= 0:
+            val then_id = _get_fn_id(self._proto_lookup(obj_id, "then"))
+            if then_id >= 0:
+                self._queue_async_job(JS_ASYNC_JOB_THENABLE, then_id, promise_id, value)
+                return
+        self._settle_promise(promise_id, value, false)
+
+    # PromiseResolve(%Promise%, value) for Promise.resolve and await.
+    me _promise_from_value(value: JsValue) -> JsValue:
+        val obj_id = _get_obj_id(value)
+        if obj_id >= 0:
+            match self.get_object_property(obj_id, "__simple_promise_host"):
+                JsValue.Boolean(is_host):
+                    if is_host:
+                        return value
+                _:
+                    pass_dn
+        val promise_id = self._create_pending_promise_object()
+        self._resolve_promise_value(promise_id, value)
+        JsValue.Object(id: promise_id)
+
+    # A plain error object carrying `name` and `message`.
+    me _js_error_value(name: text, message: text) -> JsValue:
+        val err_id = self.create_object()
+        self.set_object_property(err_id, "name", JsValue.String(v: name))
+        self.set_object_property(err_id, "message", JsValue.String(v: message))
+        JsValue.Object(id: err_id)
+
+    # ---- the job queue ------------------------------------------------------
+
+    me _queue_async_job(kind: i64, fn_id: i64, target_id: i64, value: JsValue):
+        self.async_jobs.push(JsAsyncJob.create(kind, fn_id, target_id, value))
+        self.pending_promise_tasks.push(PendingPromiseTask.create(JS_ASYNC_JOB_MARKER, self.async_jobs.len() - 1))
+
+    # Call fn_id as a new job: no throw or frame from earlier work leaks in,
+    # and a throw from this call is returned instead of leaking out.
+    # Returns [value, threw-flag as Boolean].
+    me _call_isolated(fn_id: i64, this_val: JsValue, args: [JsValue]) -> [JsValue]:
+        val saved_stack_len = self.call_stack.len()
+        val saved_nesting = self.js_nesting
+        self.control_return = false
+        self.control_break = false
+        self.control_continue = false
+        self.control_thrown = false
+        self.thrown_value = JsValue.Undefined
+        var result = JsValue.Undefined
+        var threw = false
+        val native_id = self._lookup_native_id(fn_id)
+        if native_id == NATIVE_PROMISE_EXECUTOR_RESOLVE or native_id == NATIVE_PROMISE_EXECUTOR_REJECT:
+            result = self._native_promise_executor_settle(fn_id, native_id, args)
+        elif native_id == NATIVE_PROMISE_AGG_FULFILL or native_id == NATIVE_PROMISE_AGG_REJECT:
+            result = self._native_promise_agg_step(fn_id, native_id, args)
+        elif native_id != 0:
+            result = self._dispatch_native_with_receiver(native_id, this_val, args, self.global_env)
+        else:
+            match self._invoke_function_with_this(fn_id, args, self.global_env, this_val):
+                Ok(v): result = v
+                Err(e):
+                    val err: JsError = e
+                    threw = true
+                    result = JsValue.String(v: err.message)
+        if self.control_thrown:
+            threw = true
+            result = self.thrown_value
+        while self.call_stack.len() > saved_stack_len:
+            self.call_stack.pop()
+        self.js_nesting = saved_nesting
+        self.control_return = false
+        self.control_break = false
+        self.control_continue = false
+        self.control_thrown = false
+        self.thrown_value = JsValue.Undefined
+        [result, JsValue.Boolean(v: threw)]
+
+    me _run_async_job(index: i64):
+        if index < 0 or index >= self.async_jobs.len():
+            return
+        val job = self.async_jobs[index]
+        if job.kind == JS_ASYNC_JOB_CALL:
+            val outcome = self._call_isolated(job.fn_id, JsValue.Undefined, [])
+            if val JsValue.Boolean(true) = outcome[1]:
+                self.logger.error("Uncaught " + self._async_reason_text(outcome[0]))
+            return
+        if job.kind == JS_ASYNC_JOB_THENABLE:
+            val settlers = self._promise_settler_pair(job.target_id)
+            val gen = self._promise_resolve_gen(job.target_id)
+            val outcome = self._call_isolated(job.fn_id, job.value, settlers)
+            if val JsValue.Boolean(true) = outcome[1]:
+                # A throw after the pair already resolved is ignored.
+                if gen == self._promise_resolve_gen(job.target_id):
+                    self._settle_promise(job.target_id, outcome[0], true)
+
+    # ---- unhandled rejections ----------------------------------------------
+
+    me _track_unhandled_rejection(promise_id: i64):
+        self.unhandled_rejection_ids.push(promise_id)
+
+    me _mark_rejection_handled(promise_id: i64):
+        if self.unhandled_rejection_ids.len() == 0:
+            return
+        var kept: [i64] = []
+        for id in self.unhandled_rejection_ids:
+            if id != promise_id:
+                kept.push(id)
+        self.unhandled_rejection_ids = kept
+
+    # HTML "notify about rejected promises", run after a microtask checkpoint.
+    me _report_unhandled_rejections():
+        if self.unhandled_rejection_ids.len() == 0:
+            return
+        val ids = self.unhandled_rejection_ids
+        self.unhandled_rejection_ids = []
+        for id in ids:
+            val report = "Uncaught (in promise) " + self._async_reason_text(_simple_fetch_value(id, self.object_store))
+            self.unhandled_rejection_reports.push(report)
+            self.logger.error(report)
+
+    me _async_reason_text(value: JsValue) -> text:
+        val obj_id = _get_obj_id(value)
+        if obj_id >= 0:
+            val message = self._proto_lookup(obj_id, "message")
+            if not strict_equals(message, JsValue.Undefined):
+                return self._native_error_to_string(value)
+        self._js_to_string(value)
+
+    # ---- natives ------------------------------------------------------------
+
+    me _dispatch_async_native(native_id: i64, this_val: JsValue, arg_vals: [JsValue], env: i64) -> JsValue:
+        if native_id == NATIVE_QUEUE_MICROTASK:
+            val fn_id = if arg_vals.len() > 0: _get_fn_id(arg_vals[0]) else: -1
+            if fn_id < 0:
+                self.control_thrown = true
+                self.thrown_value = self._js_error_value("TypeError", "queueMicrotask: Argument 1 is not a function")
+                return JsValue.Undefined
+            self._queue_async_job(JS_ASYNC_JOB_CALL, fn_id, -1, JsValue.Undefined)
+            return JsValue.Undefined
+        if native_id == NATIVE_PROMISE_ALL_SETTLED:
+            return self._native_promise_combinator("allSettled", arg_vals)
+        if native_id == NATIVE_PROMISE_ANY:
+            return self._native_promise_combinator("any", arg_vals)
+        JsValue.Undefined
+
+    # Promise.allSettled / Promise.any over an array, using the same
+    # name-carried step natives as Promise.all.
+    me _native_promise_combinator(kind: text, arg_vals: [JsValue]) -> JsValue:
+        var arr_id = -1
+        if arg_vals.len() > 0:
+            match arg_vals[0]:
+                JsValue.Array(id): arr_id = id
+                _: pass_dn
+        if arr_id < 0:
+            return JsValue.Object(id: self._create_settled_promise_object(
+                self._js_error_value("TypeError", "Promise.{kind} argument must be an array"), true))
+        val agg_id = self._create_pending_promise_object()
+        val n = self.object_store.array_length(arr_id)
+        var slots: [JsValue] = []
+        var si = 0
+        while si < n:
+            slots.push(JsValue.Undefined)
+            si = si + 1
+        val results_id = self.object_store.create_array_from(slots)
+        self.set_object_property(agg_id, "__simple_agg_results", JsValue.Array(id: results_id))
+        self.set_object_property(agg_id, "__simple_agg_remaining", JsValue.Number(v: n.to_f64()))
+        if n == 0:
+            if kind == "any":
+                self._settle_promise(agg_id, self._aggregate_error(results_id), true)
+            else:
+                self._settle_promise(agg_id, JsValue.Array(id: results_id), false)
+            return JsValue.Object(id: agg_id)
+        var i = 0
+        while i < n:
+            val adopted = self._promise_from_value(self.object_store.get_by_index(arr_id, i))
+            val adopt_id = _get_obj_id(adopted)
+            if adopt_id >= 0:
+                val fulfill_id = self._promise_agg_step_fn(agg_id, i, NATIVE_PROMISE_AGG_FULFILL, kind, "fulfill")
+                val reject_id = self._promise_agg_step_fn(agg_id, i, NATIVE_PROMISE_AGG_REJECT, kind, "reject")
+                val handler_id = self._create_promise_handler(fulfill_id, reject_id, -1, "then")
+                self._append_handler(adopt_id, handler_id)
+                if _simple_fetch_state(adopt_id, self.object_store) != "pending":
+                    self._enqueue_promise_task(adopt_id, handler_id)
+            i = i + 1
+        JsValue.Object(id: agg_id)
+
+    me _aggregate_error(errors_id: i64) -> JsValue:
+        val err = self._js_error_value("AggregateError", "All promises were rejected")
+        self.set_object_property(_get_obj_id(err), "errors", JsValue.Array(id: errors_id))
+        err
+
+    # One element step for allSettled/any (kind_name is the step's name
+    # prefix). Returns true when it handled the step.
+    me _promise_combinator_step(kind_name: text, agg_id: i64, index: i64, rejected: bool, value: JsValue) -> bool:
+        val is_settled_kind = kind_name.starts_with("__simple_promise_allSettled")
+        if not is_settled_kind and not kind_name.starts_with("__simple_promise_any"):
+            return false
+        if not is_settled_kind and not rejected:
+            self._settle_promise(agg_id, value, false)
+            return true
+        var results_id = -1
+        match self.get_object_property(agg_id, "__simple_agg_results"):
+            JsValue.Array(id): results_id = id
+            _: return true
+        if is_settled_kind:
+            val entry_id = self.create_object()
+            self.set_object_property(entry_id, "status", JsValue.String(v: if rejected: "rejected" else: "fulfilled"))
+            self.set_object_property(entry_id, if rejected: "reason" else: "value", value)
+            self.object_store.set_by_index(results_id, index, JsValue.Object(id: entry_id))
+        else:
+            self.object_store.set_by_index(results_id, index, value)
+        var remaining = 0
+        match self.get_object_property(agg_id, "__simple_agg_remaining"):
+            JsValue.Number(v): remaining = f64_to_i64(v)
+            _: pass_dn
+        remaining = remaining - 1
+        self.set_object_property(agg_id, "__simple_agg_remaining", JsValue.Number(v: remaining.to_f64()))
+        if remaining <= 0:
+            if is_settled_kind:
+                self._settle_promise(agg_id, JsValue.Array(id: results_id), false)
+            else:
+                self._settle_promise(agg_id, self._aggregate_error(results_id), true)
+        true
+
+    # ---- headless event loop -----------------------------------------------
+
+    # Run microtasks and timers on the virtual clock until both queues are
+    # empty. Err (never a silent stop) when timers remain past
+    # `max_virtual_ms` or the microtask queue never empties. Returns the
+    # number of microtasks plus timer callbacks that ran.
+    me run_until_idle(max_virtual_ms: i64) -> Result<i64, text>:
+        var ran = 0
+        while true:
+            while self.pending_promise_task_head < self.pending_promise_tasks.len():
+                self.execution_steps_remaining = MAX_SCRIPT_EXECUTION_STEPS
+                self.execution_limit_hit = false
+                ran = ran + self._drain_pending_microtasks_up_to(JS_IDLE_DRAIN_BUDGET)
+                if ran > JS_IDLE_MAX_JOBS:
+                    return Err("microtask queue still busy after {ran} jobs")
+            self._report_unhandled_rejections()
+            if self.pending_timer_tasks.len() == 0:
+                return Ok(ran)
+            val due = self.pending_timer_tasks[0].due_at_ms()
+            if due > max_virtual_ms:
+                return Err("timers still pending past {max_virtual_ms} ms of virtual time")
+            val now = if due > self.timer_current_time_ms: due else: self.timer_current_time_ms
+            ran = ran + self.drain_due_timers(now)
+        Ok(ran)
+
+export JsInterpreter, NATIVE_QUEUE_MICROTASK, NATIVE_PROMISE_ALL_SETTLED, NATIVE_PROMISE_ANY
