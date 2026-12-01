@@ -14,7 +14,8 @@ values, so compiled modules can consume JSON without a written `any`.
 """
 
 use std.spec.*
-use std.common.json.value.{JsonValue, json_parse_value, json_value_type, json_value_get, json_value_as_text, json_value_as_number, json_value_as_array}
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.value.{JsonValue, json_parse_value, json_parse_value_strict_bounded, json_value_type, json_value_get, json_value_as_text, json_value_as_number, json_value_as_array, json_value_as_bool}
 
 describe "typed JSON values (std.common.json.value)":
     """As a compiled caller, I parse JSON into a typed tree with the same
@@ -65,3 +66,19 @@ describe "typed JSON values (std.common.json.value)":
         expect(json_parse_value("[1, 2").err().unwrap()).to_equal("Unclosed array")
         expect(json_parse_value("{\"a\": 1,}").err().unwrap()).to_equal("Trailing comma in object")
         expect(json_parse_value("1 2").err().unwrap()).to_equal("Unexpected trailing tokens")
+
+    it "preserves strict JSON types and rejects over-budget or ambiguous receipts":
+        step("Parse a document obeying the byte, token and depth budgets")
+        val source = "{\"passes\": true, \"other\": \"true\"}"
+        val valid = JsonParseLimits(max_source_bytes: source.byte_len(), max_tokens: 9, max_depth: 1)
+        val root = json_parse_value_strict_bounded(source, valid).unwrap()
+        expect(json_value_as_bool(json_value_get(root, "passes").unwrap()).unwrap()).to_equal(true)
+        expect(json_value_as_bool(json_value_get(root, "other").unwrap()).is_none()).to_equal(true)
+
+        step("Reject each exceeded budget and a duplicate decoded member")
+        val bytes_limit = JsonParseLimits(max_source_bytes: source.byte_len() - 1, max_tokens: 9, max_depth: 1)
+        val tokens_limit = JsonParseLimits(max_source_bytes: source.byte_len(), max_tokens: 8, max_depth: 1)
+        expect(json_parse_value_strict_bounded(source, bytes_limit).err().unwrap()).to_contain("max_source_bytes")
+        expect(json_parse_value_strict_bounded(source, tokens_limit).err().unwrap()).to_contain("max_tokens")
+        expect(json_parse_value_strict_bounded("{\"a\": []}", valid).err().unwrap()).to_contain("max_depth")
+        expect(json_parse_value_strict_bounded("{\"a\": true, \"\\u0061\": false}", valid).err().unwrap()).to_contain("Duplicate object key")
