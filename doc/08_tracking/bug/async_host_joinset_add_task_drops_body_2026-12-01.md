@@ -13,12 +13,11 @@
 
 `add_task(f)` allocates an id and pushes a `Pending` handle; `f` is never
 stored or scheduled. `try_join_next()` reads `completed_queue`, which nothing
-fills, and returns `nil` (not `None`), so `set.try_join_next().is_none()`
-fails with "method 'is_none' not found on value of type nil".
+fills, so it never yields a task (the scenario sees 0 of 2). Before step 4 of
+the plan it also returned `nil` instead of `None`; that half is fixed.
 
 ## Fix direction
 
 `HostJoinSet` needs a runtime to run its tasks (take a `HostRuntime` or build
 on `run_task` once `async_host_task_result_never_reaches_handle_2026-12-01`
-is fixed). The `nil` return is part of step 4 of the plan (nil -> None in
-`async_host`).
+is fixed).
