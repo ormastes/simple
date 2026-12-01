@@ -152,3 +152,75 @@ describe "JavaScript builtins used by UMD libraries":
         val got = run_script_in_page("var u; u.missing")
         step("Verify the error names both the base and the property, as Chrome does")
         expect(got).to_contain("Cannot read properties of undefined (reading 'missing')")
+
+    it "enters a non-last switch default only when no case matches":
+        # @req REQ-JS-BUILTIN-012
+        step("Run a switch whose default sits between cases, for matching and non-matching values")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var out = ''; [1, 2, 3, 4].forEach(function(x){{ var r = ''; switch (x) {{ case 1: r += 'a'; break; default: r += 'd'; case 2: r += 'b'; break; case 3: r += 'c' }} out += r + ','; }}); out")
+        step("Verify later cases are tested before default, and default falls through")
+        # oracle: node 22
+        expect(got).to_equal("a,b,c,db,")
+
+    it "keeps the value when defineProperty gets a partial descriptor":
+        # @req REQ-JS-BUILTIN-013
+        step("Redefine existing properties with enumerable, writable and configurable only")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{x: 1, y: 2, z: 3}}; Object.defineProperty(o, 'x', {{enumerable: false}}); Object.defineProperty(o, 'y', {{writable: false}}); Object.defineProperty(o, 'z', {{configurable: false}}); '' + o.x + o.y + o.z + Object.keys(o).join('')")
+        step("Verify the values survive and x became non-enumerable")
+        # oracle: node 22
+        expect(got).to_equal("123yz")
+
+    it "throws a catchable TypeError from defineProperty on a non-object":
+        # @req REQ-JS-BUILTIN-014
+        step("Call defineProperty on a number inside try/catch, as Handlebars does")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var r = 'none'; try {{ Object.defineProperty(1, 'x', {{value: 1}}); }} catch (e) {{ r = 'caught:' + (String(e).indexOf('TypeError') >= 0); }} r")
+        step("Verify the script continued in the catch block")
+        # oracle: node 22
+        expect(got).to_equal("caught:true")
+
+    it "reads accessors through computed keys and method calls":
+        # @req REQ-JS-BUILTIN-015
+        step("Read a getter with o['x'] and o[k], and call a getter that returns a function")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{}}; Object.defineProperty(o, 'x', {{get: function(){{ return 5; }}}}); Object.defineProperty(o, 'f', {{get: function(){{ return function(){{ return 'hi'; }}; }}}}); var k = 'x'; '' + o['x'] + o[k] + o.f()")
+        step("Verify every read went through the getter")
+        # oracle: node 22
+        expect(got).to_equal("55hi")
+
+    it "runs the setter for member increment and decrement":
+        # @req REQ-JS-BUILTIN-016
+        step("Apply o.x++, ++o.x, o.x-- and --o.x to an accessor property")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var n = 1; var o = {{}}; Object.defineProperty(o, 'x', {{get: function(){{ return n; }}, set: function(v){{ n = v; }}}}); o.x++; var a = n; ++o.x; var b = n; o.x--; --o.x; '' + a + b + n")
+        step("Verify each update called the setter")
+        # oracle: node 22
+        expect(got).to_equal("231")
+
+    it "updates data members with ++ and -- evaluating the target once":
+        # @req REQ-JS-BUILTIN-017
+        step("Increment and decrement dot and computed data members")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{x: 1}}; o.x++; ++o.x; var a = o.x; var b = o.x++; var q = [1]; q[0]++; var i = 0; var r = [5, 5]; r[i++]--; '' + a + b + o.x + q[0] + i + r[0]")
+        step("Verify the writes landed and i++ ran once")
+        # oracle: node 22
+        expect(got).to_equal("334214")
+
+    it "lets an accessor defined over a data property win, and ignores writes to a getter-only one":
+        # @req REQ-JS-BUILTIN-018
+        step("Define an accessor over an existing value, then write to it and to a getter-only accessor")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var s = ''; var o = {{x: 1}}; Object.defineProperty(o, 'x', {{get: function(){{ return 2; }}, set: function(v){{ s = 'set' + v; }}}}); o.x = 7; var g = {{}}; Object.defineProperty(g, 'y', {{get: function(){{ return 1; }}}}); g.y = 9; '' + o.x + s + g.y + Object.keys(g).length")
+        step("Verify the getter and setter were used and no shadowing data property appeared")
+        # oracle: node 22
+        expect(got).to_equal("2set710")
+
+    it "shows an enumerable accessor to keys, for-in, in, hasOwnProperty, assign and JSON":
+        # @req REQ-JS-BUILTIN-019
+        step("Define an enumerable getter, the webpack/TypeScript re-export shape")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page("var o = {{a: 0}}; Object.defineProperty(o, 'x', {{enumerable: true, get: function(){{ return 3; }}}}); var f = ''; for (var k in o) f += k; var t = Object.assign({{}}, o); Object.keys(o).join('') + '|' + f + '|' + ('x' in o) + '|' + o.hasOwnProperty('x') + '|' + t.x + '|' + JSON.stringify(o)")
+        step("Verify every enumeration path sees x and copies the getter value")
+        # oracle: node 22
+        expect(got).to_equal("ax|ax|true|true|3|{{\"a\":0,\"x\":3}}")
