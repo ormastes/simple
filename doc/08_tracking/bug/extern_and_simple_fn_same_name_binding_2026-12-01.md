@@ -1,7 +1,7 @@
 # Bug: an `extern fn` imported through a glob loses to a same-named Simple function, in both lanes (2026-12-01)
 
-Status: OPEN. Owner decision needed (changes which definition keeps a bare
-symbol unit-wide). Worked around for the one product site.
+Status: OPEN. Owner decided on a lint (see Decision below); the product site
+uses an alias import.
 
 ## Repro
 
@@ -31,7 +31,7 @@ symbol that names the extern.
 `src/lib/nogc_sync_mut/io/linux_machine_process_origin_v1.spl` gets `getpid`
 from `use std.nogc_sync_mut.io.linux_machine_policy_abi_v1.*`; three Simple
 `getpid` wrappers co-compile in the hosted compositor unit. It now imports
-`std.nogc_sync_mut.io.sysinfo_ops.{getpid}` explicitly (the same `rt_getpid`,
+`std.nogc_sync_mut.io.sysinfo_ops.{getpid as sys_getpid}` (the same `rt_getpid`,
 and what the interpreter already ran).
 
 ## Needed
@@ -40,3 +40,9 @@ Owner decision: either an extern keeps the bare symbol whenever any module
 declares it (every colliding Simple definition is owner-mangled), or extern
 and Simple function names must not collide (a lint). Then the walk treats an
 `extern fn` declarer as a definer, typed from `flatten_extern_owner_returns`.
+
+## Decision (2026-12-01)
+
+The owner chose the lint: extern and Simple function names must not collide
+(rule `extern_simple_name_collision`, PR #13368). The product site uses an
+alias import, which that lint accepts.
