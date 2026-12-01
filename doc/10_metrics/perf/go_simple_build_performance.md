@@ -34,6 +34,27 @@ Three new targets per language ran in alternating order. Simple cold-target samp
 
 The Go seed had 58 dependency compiler actions. On the warm repeats, Go invoked neither compiler nor linker, and Simple restored the exact previously built executable on all three runs. Each Simple warm repeat logged three SCV inventory decodes. The old **3.919 s** result was a different, tracked no-op fixture. These two sets do not isolate the cost of tracking status.
 
+## Recheck with tracked Simple fixtures
+
+The recheck used the same pinned compiler and build flags in a fresh scratch checkout. A private local commit tracked only the four Simple fixtures before warming the dependencies. Every timed cold target had a new source path and output. All outputs matched.
+
+The default 24 GiB memory guard refused the first attempt. A 16 GiB reserve allowed dependency warm-up, then available memory dropped below that threshold before the first timed target. Once memory recovered, the measured pass reused the verified warm caches with the default reserve.
+
+| Tracked-fixture case | Simple median | Go median | Simple / Go |
+|---|---:|---:|---:|
+| Dependencies warm, Hello World cold | **14.430 s** | **0.517 s** | 27.9× |
+| Same Hello World target and executable warm | **4.384 s** | **0.366 s** | 12.0× |
+
+| Round | Simple, cold target | Go, cold target | Simple, repeat | Go, repeat |
+|---|---:|---:|---:|---:|
+| 1 | 14.9319028 | 0.5164817 | 4.2325372 | 0.3662616 |
+| 2 | 14.4296317 | 0.5168889 | 4.9363592 | 0.3661031 |
+| 3 | 14.4272894 | 0.5674273 | 4.3840606 | 0.3663361 |
+
+Cold Simple builds each rebuilt one module and retained the same 54 runtime objects. Each resulting Simple executable was byte-identical to its untracked counterpart. The median logged worker interval was 2.733 s, including a median 0.282 s link. The median outside the worker interval was 11.697 s. Go logged one project compile and one link per run, with zero dependency compiles.
+
+Per-run SCV inventory decodes on Simple’s warm repeats were 1, 1, 1. Tracking status was tested in a fresh checkout, so the two run sets also include between-run variation.
+
 ## Startup baseline
 
 On the original no-op binaries, median Linux process spawn-and-exit time was **1.216 ms** for Simple and **4.044 ms** for Go. The C and Rust controls measured **1.151 ms** and **1.510 ms** respectively. This measured startup of emitted executables.
