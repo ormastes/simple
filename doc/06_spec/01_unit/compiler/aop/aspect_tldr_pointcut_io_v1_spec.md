@@ -465,11 +465,11 @@ expect(pointcut_affected_files_v1(again).len()).to_equal(0)
 #### a directory with one kind of section is incomplete
 
 - Rewrite one module's companion to keep only its join-point section, and another's to keep only its aspect-decl section
-- A join-point-only directory has no declaration line and, falling back to `execution(*)`, an incomplete shard; a declaration-only directory lacks its join-point section and is incomplete
+- A join-point-only directory has no declaration line and an incomplete shard (the current, unintended behaviour of the fallback selector); a declaration-only directory lacks its join-point section and is incomplete
    - Exec capture: after_step
    - Evidence: execution result verified by 6 expected checks
    - Expected: [persisted_join, persisted_decl] equals `[true, true]`
-   - Expected: count_prefixed(join_lines, "complete=0") equals `1)  # oracle: with no declaration the match-everything fallback selector `exe... (full value in folded executable source)`
+   - Expected: count_prefixed(join_lines, "complete=0") equals `1)  # oracle: observed, not intended. The writer falls back to `execution(*)`... (full value in folded executable source)`
    - Expected: asked_join.len() equals `1`
    - Expected: count_prefixed(join_lines, "apply=decl:") equals `0)  # oracle: no declaration section was written`
    - Expected: count_prefixed(decl_lines, "complete=0") equals `1)  # oracle: the member has no join-point section`
@@ -497,9 +497,9 @@ val join_lines = baseline_lines(dirs)
 val asked_join = aspect_tldr_pointcut_changes_from_dir_v1(dirs.tldr, dirs.cache, [only_join], [only_join])
 val persisted_decl = aspect_tldr_persist_pointcuts_v1(dirs.cache, dirs.tldr, [only_decl])
 val decl_lines = baseline_lines(dirs)
-step("A join-point-only directory has no declaration line and, falling back to `execution(*)`, an incomplete shard; a declaration-only directory lacks its join-point section and is incomplete")
+step("A join-point-only directory has no declaration line and an incomplete shard (the current, unintended behaviour of the fallback selector); a declaration-only directory lacks its join-point section and is incomplete")
 expect([persisted_join, persisted_decl]).to_equal([true, true])
-expect(count_prefixed(join_lines, "complete=0")).to_equal(1)  # oracle: with no declaration the match-everything fallback selector `execution(*)` is not a supported selector, so the shard is incomplete
+expect(count_prefixed(join_lines, "complete=0")).to_equal(1)  # oracle: observed, not intended. The writer falls back to `execution(*)` when no declaration exists and the selector parser rejects it, so the shard is incomplete (doc/08_tracking/bug/aspect_tldr_writer_fallback_selector_never_parses_2026-12-01.md); flip this to complete=1 when that bug is fixed
 expect(asked_join.len()).to_equal(1)
 expect(count_prefixed(join_lines, "apply=decl:")).to_equal(0)  # oracle: no declaration section was written
 expect(count_prefixed(decl_lines, "complete=0")).to_equal(1)  # oracle: the member has no join-point section
@@ -583,15 +583,15 @@ Requirements covered by the scenarios in this manual:
 <!-- sspec-maintain:provenance:start -->
 ## Generation history
 
-- Canonical SPipe generation for source `2eadf5a9c448ad787ef7f4bde4916ce4bbc217b954a9233d9d36d057fb529be5`; maintenance tool `1`, rules `ssdoc-rules/1`.
+- Canonical SPipe generation for source `bac3b9f788247946e7bbc44f00c13361828364a54ee3170b746d789d32d48116`; maintenance tool `1`, rules `ssdoc-rules/1`.
 
-Source SHA-256: `2eadf5a9c448ad787ef7f4bde4916ce4bbc217b954a9233d9d36d057fb529be5`.
+Source SHA-256: `bac3b9f788247946e7bbc44f00c13361828364a54ee3170b746d789d32d48116`.
 <!-- sspec-maintain:provenance:end -->
 
 <!-- sspec-maintain:scorecard:start -->
 ## SSpec documentization scorecard
 
-Source SHA-256: `2eadf5a9c448ad787ef7f4bde4916ce4bbc217b954a9233d9d36d057fb529be5`  
+Source SHA-256: `bac3b9f788247946e7bbc44f00c13361828364a54ee3170b746d789d32d48116`  
 Analyzer: `1`; rules: `ssdoc-rules/1`  
 Raw score: **91/100**; effective score: **91/100**; blockers: **0**.
 
