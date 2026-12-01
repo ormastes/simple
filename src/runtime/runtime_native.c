@@ -14301,7 +14301,18 @@ static int64_t splc_utf8_valid_up_to(const uint8_t* b, int64_t len) {
     int64_t i = 0;
     while (i < len) {
         uint8_t first = b[i];
-        if (first < 0x80) { i++; continue; }
+        if (first < 0x80) {
+            if (len - i >= 8) {
+                uint64_t word;
+                memcpy(&word, b + i, sizeof(word));
+                if (!(word & UINT64_C(0x8080808080808080))) {
+                    i += 8;
+                    continue;
+                }
+            }
+            i++;
+            continue;
+        }
         int width;
         if (first < 0xC2) return i;       /* continuation byte, or overlong C0/C1 lead */
         else if (first < 0xE0) width = 2;
