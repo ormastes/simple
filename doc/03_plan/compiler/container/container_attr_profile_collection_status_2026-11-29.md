@@ -33,3 +33,19 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - Linux (review-only from this host): container N1 Podman.
 - macOS (review-only): Seatbelt variant.
 - QEMU + board (board-runnable rule): container N4 SimpleOS, Phase 3 SimpleOS pages.
+
+## L2 evidence: stage2 `native-build` smoke (2026-12-02, Windows)
+Producer: `stage2_smoke.exe` (seed-built from jit-static, 1712 modules). Source: release `e3a26dadd3d`. All with `--runtime-bundle core-c-bootstrap --entry-closure --threads 3`.
+
+| probe | backend | result |
+|---|---|---|
+| 5-line plain probe | cranelift | rc 1, no exe: worker hit NAMED TRAP `spl_cranelift_new_aot_module_config_v2` (core-c Cranelift bridge trap stubs) |
+| 5-line plain probe | llvm | rc 0, 266 s; exe prints `native-scope probe sum=18 len=4`, rc 0 |
+| spec probe (`get_exit_code()`), `--source src/lib` | llvm | rc 1: `PRECLOSED_ALIAS_IMPORT_MISSING ... compiler.common.assurance.policy.strictness_for_profile_name` |
+| spec probe, `--source src/lib --source src/compiler` | llvm | rc 0, 2083 s (106 modules); exe prints `it adds ... ok`, rc 0 |
+
+So stage2 CAN `native-build` on the llvm backend (spec needs `--source src/compiler`); cranelift fails. Negative (failing-spec rc 1) was not re-run on stage2.
+
+Root cause of the cranelift trap and of the log line `error: could not compile simple-compiler (lib)` (before "0 failed"): a real hidden failure. The seed's last-resort `cargo build -p simple-native-all` for the bootstrap_main entry fails linking the simple-compiler cdylib in the long nested temp path, the failure is swallowed, and stage2 links the trap stubs. The same cargo build in a short target dir succeeded (5m37s, `libsimple_native_all.a`). Bug: `doc/08_tracking/bug/seed_hosted_native_all_fallback_build_fails_silently_cranelift_trap_stub_2026-12-02.md`.
+
+Stage2 rebuild from release tip `4753ac2a05c` with `SIMPLE_RUNTIME_PATH` pointing at the prebuilt archive: started, result pending (see run log `C:/dev/lanes/s2t/nb.log`).
