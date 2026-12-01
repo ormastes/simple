@@ -460,8 +460,13 @@ END {
 '
 
 # ---------------------------------------------------------------------------
-# Selftest: four fixtures covering this repo'"'"'s three documented fail-open modes.
+# Selftest: lexical fixtures and a partial-discovery control.
 # ---------------------------------------------------------------------------
+discover_specs() {
+    ds_paths=$(find "$@" \( -path '*/build/*' -o -path '*/.git/*' \) -prune -o -name '*_spec.spl' -type f -print) || return 1
+    printf '%s\n' "$ds_paths" | sort
+}
+
 run_selftest() {
     st_dir=$(mktemp -d 2>/dev/null) || { echo "ERROR — nothing was checked"; exit 2; }
     trap 'rm -rf "$st_dir"' EXIT
@@ -724,7 +729,13 @@ describe "slow escaped single token":
 EOF
 
     st_fail=0
-    st_raw=$(find "$st_dir" -name '*_spec.spl' | sort | xargs awk "$AWK_PROG" 2>/dev/null)
+    st_list=$(discover_specs "$st_dir") || { echo "selftest: fixture discovery failed"; return 1; }
+    if discover_specs "$st_dir" "$st_dir/nonexistent" > "$st_dir/partial.list" 2>/dev/null ||
+            [ -s "$st_dir/partial.list" ]; then
+        echo "selftest: partial spec discovery succeeded or leaked its results"
+        st_fail=1
+    fi
+    st_raw=$(printf '%s\n' "$st_list" | xargs awk "$AWK_PROG" 2>/dev/null)
     st_scanned=$(echo "$st_raw" | sed -n 's/^#SCANNED\t//p' | awk '{t+=$1} END{print t+0}')
     # Strip the bookkeeping lines (#SCANNED count, #FILE-per-file markers) before
     # matching fixture names below — a #FILE marker line for e.g. f8's path
@@ -839,7 +850,11 @@ fi
 # staleness problem than the one being fixed. Pruning the one directory that
 # is actually the ephemeral-scratch offender is more targeted and doesn't
 # trade one race for another.)
-list=$(find "$ROOT" \( -path '*/build/*' -o -path '*/.git/*' \) -prune -o -name '*_spec.spl' -type f -print | sort)
+list=$(discover_specs "$ROOT") || {
+    echo "could not discover all *_spec.spl files under $ROOT"
+    echo "ERROR — nothing was checked"
+    exit 2
+}
 nfiles=$(printf '%s\n' "$list" | /usr/bin/grep -ac . || true)
 if [ "${nfiles:-0}" -eq 0 ]; then
     echo "no *_spec.spl files found under $ROOT (build/ and .git/ excluded) — a zero-candidate sweep is not a pass"
