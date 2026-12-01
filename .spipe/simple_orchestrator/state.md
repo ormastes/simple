@@ -443,6 +443,12 @@ Raw churn samples (ms): 1614 1043 1169 1076 1172 1148 989 1026 1007 1017 1069 11
 **Still open:**
 
 - A self-hosted re-run. No self-hosted binary exists on this host.
+  *(2026-12-01: attempted with the hand-packaged diagnostic P4,
+  `p4-lane-20261130/handlink/final5/rel/simple`, sha256 `ca27041c…7f84`.
+  **BLOCKED (memory):** this spec, `oci_runtime_v1_spec` and
+  `pipeline_runner_spec` each died in HIR at the 22 GB test-child limit with
+  `executed=0`. See the P4 section of
+  `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`.)*
 - Runner-level resume. `pipeline_runner.spl` retains `/tmp/simpleorch-*` for recovery but never calls `recover` itself.
 - The 10,000-attempt scripted churn collector (p95 <= 5 ms provider, <= 16 MiB). The live numbers above are engine-CLI latency and do not satisfy it.
 - No `doc/06_spec` mirror for the new spec: `spipe-docgen` fails on the seed with a private-fn visibility error in `src/app/spipe_docgen/semantic_links.spl`.

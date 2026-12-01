@@ -91,6 +91,22 @@ Residual: a self-hosted run that exits 0 after printing only some of its rows, w
 
 - ~~Re-test on a P4 built from a tree that carries the fix.~~ Done; see "P4 re-test".
 - P4 interpreter child exceeds 8 GiB on a two-example spec (path 2 above).
+  - **Measured 2026-12-01 on `final5`** (exe sha256 `ca27041c…7f84`), cwd a
+    fresh `release/1.0.0` worktree at `0e501519059`, child bounded by
+    `--max-mem=22` and the runner by a 24G scope with `MemorySwapMax=0`.
+  - `tiny_spec`: green, `executed=2 passed=2`, runner max RSS 11.3 GB, 2:55.
+  - Six orchestrator/container specs died in HIR before any example ran:
+    `pipeline_runner_spec`, `oci_runtime_v1_spec`,
+    `oci_restart_recover_live_spec`, `caret_native_loopback_spec`,
+    `caret_controller_cli_acceptance_spec` (with `--no-cover-check`) and the
+    cited `host_identity_v1_spec`. Each gave
+    `TERMINATED: Memory limit exceeded (22GB)`, `outcome=NOT_RUN executed=0`,
+    rc=5, in 3–5 min. `pipeline_runner_spec` also died at the default 16 GB.
+  - The ceiling is unknown. Row detail:
+    `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`, P4 section.
+  - Every run, the green one included, also printed `test_db_lane_main: for
+    loop over a non-iterable value`. That is side-lane noise and does not
+    change the verdict.
 - The interpreter child should print a terminal summary or verdict line. That would remove the residual above.
 - `app/test_daemon/daemon.spl` (native session worker) calls `parse_test_output` directly with no marker fallback. That is not the interpreter path, and it is unchanged.
 
