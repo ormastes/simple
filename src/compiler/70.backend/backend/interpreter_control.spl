@@ -18,6 +18,34 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsign
 
 var _interp_range_array_alloc_count: i64 = 0
 
+fn _interp_value_lt(a: Value, b: Value) -> bool:
+    match a:
+        case Value.Int(x):
+            match b:
+                case Value.Int(y): return x < y
+                case _: return false
+        case Value.Float(x):
+            match b:
+                case Value.Float(y): return x < y
+                case _: return false
+        case Value.String(x):
+            match b:
+                case Value.String(y): return x < y
+                case _: return false
+        case _:
+            false
+
+fn _interp_sorted_values(elements: [Value]) -> [Value]:
+    var out: [Value] = []
+    for el in elements:
+        var j = out.len()
+        out.push(el)
+        while j > 0 and _interp_value_lt(el, out[j - 1]):
+            out[j] = out[j - 1]
+            j = j - 1
+        out[j] = el
+    out
+
 fn interp_type_is_optional(t: HirType) -> bool:
     match t.kind:
         case HirTypeKind.Optional(_): true
@@ -302,6 +330,14 @@ impl InterpreterBackendImpl:
                                 case _: ()
                     case "to_int": return Ok(backend_value_int_v1(s.to_int()))
                     case "to_float": return Ok(backend_value_float_v1(s.to_float()))
+                    case "parse_f64" | "parse_float" | "parse_f64_safe":
+                        if val fv = s.parse_f64():
+                            return Ok(backend_value_option_v1(Some(backend_value_float_v1(fv))))
+                        return Ok(backend_value_option_v1(None))
+                    case "parse_int" | "parse_i64":
+                        if val iv = s.parse_int():
+                            return Ok(backend_value_option_v1(Some(backend_value_int_v1(iv))))
+                        return Ok(backend_value_option_v1(None))
                     case "bytes":
                         var bs: [Value] = []
                         for byte in s.bytes():
@@ -391,6 +427,36 @@ impl InterpreterBackendImpl:
                             rev = rev.push(elements[ri])
                             ri = ri - 1
                         return Ok(backend_value_array_v1(rev))
+                    case "sorted":
+                        return Ok(backend_value_array_v1(_interp_sorted_values(elements)))
+                    case "slice":
+                        if a.len() == 1 or a.len() == 2:
+                            match a[0]:
+                                case Value.Int(start_i):
+                                    val arr_len = elements.len()
+                                    var lo = start_i
+                                    if lo < 0: lo = arr_len + lo
+                                    if lo < 0: lo = 0
+                                    if lo > arr_len: lo = arr_len
+                                    var hi = arr_len
+                                    var ok_hi = true
+                                    if a.len() == 2:
+                                        match a[1]:
+                                            case Value.Int(end_i):
+                                                hi = end_i
+                                                if hi < 0: hi = arr_len + hi
+                                            case _:
+                                                ok_hi = false
+                                    if ok_hi:
+                                        if hi < lo: hi = lo
+                                        if hi > arr_len: hi = arr_len
+                                        var sliced: [Value] = []
+                                        var si = lo
+                                        while si < hi:
+                                            sliced = sliced.push(elements[si])
+                                            si = si + 1
+                                        return Ok(backend_value_array_v1(sliced))
+                                case _: ()
                     case "join":
                         if a.len() == 1:
                             match a[0]:
@@ -479,6 +545,28 @@ impl InterpreterBackendImpl:
                                 return Ok(x)
                             return Err(BackendError.runtime_error("unwrap of None", Some(span)))
                         case _: ()
+                if a.len() == 1 and method_name == "unwrap_or":
+                    if val x = inner:
+                        return Ok(x)
+                    return Ok(a[0])
+            case Value.Result(ok, err):
+                if a.len() == 0:
+                    match method_name:
+                        case "is_ok": return Ok(backend_value_bool_v1(ok.?))
+                        case "is_err": return Ok(backend_value_bool_v1(err.?))
+                        case "unwrap":
+                            if val o = ok:
+                                return Ok(o)
+                            return Err(BackendError.runtime_error("unwrap of Err", Some(span)))
+                        case "unwrap_err":
+                            if val e = err:
+                                return Ok(e)
+                            return Err(BackendError.runtime_error("unwrap_err of Ok", Some(span)))
+                        case _: ()
+                if a.len() == 1 and method_name == "unwrap_or":
+                    if val o = ok:
+                        return Ok(o)
+                    return Ok(a[0])
             case _: ()
         # A flat optional: a bare value or nil in a slot statically typed `T?`
         # (e.g. an extern `-> i64?` result bound to `val v: T?`). Gated on the
