@@ -446,3 +446,67 @@ reads a boxed float as an int
    - Master plan: `doc/03_plan/compiler/phase3_first_dynlib_architecture_bootstrap_2026-11-18.md` (§§20–21)
    - System test plan: `doc/03_plan/sys_test/backend_host_static_and_dynlib_per_platform.md`
    - System specs: `test/03_system/app/compiler/feature/backend_host_static_dynlib_{common,linux,windows,macos,bsd,simpleos}_spec.spl`
+
+## 2026-12-01 — seed JIT sandbox (`rt_jit_sandbox_*`)
+
+Seed-only externs for compiling page-script source in process:
+`src/compiler_rust/compiler/src/interpreter_extern/jit_sandbox_native.rs`
+(policy, marshalling, externs), `codegen/jit_sandbox.rs` (lowering helpers and
+the budget cell), `compiler/csrc/jit_sandbox_trampoline.c` (entry and non-local
+exit). Consumer design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`.
+Spec: `test/01_unit/lib/nogc_sync_mut/jit/jit_sandbox_seed_spec.spl` (fails on
+any seed older than this change, so the merge and a seed swap go together).
+
+How it is wired, and the traps:
+
+- **Opt-in per function.** `CodegenBackend.sandbox_state_addr` marks every
+  function AFTER inlining and cold outlining with the attribute
+  `__jit_sandbox_state=<addr>`; `compile_function_body`, `compile_binop` and
+  the trap sites read it. Nothing else sets it, so `simple run`, AOT and
+  `rt_jit_*` lowering are unchanged. Mark after the MIR transforms, or an
+  outlined helper escapes the fuel checks.
+- **Imports fail closed at link level.** `JitCompiler::new_sandboxed` registers
+  only allowed runtime symbols and host thunks, then a lookup function that
+  answers every other name with a stub that leaves the sandbox. The codegen
+  "root" imports (`runtime_symbol_is_codegen_root`) are declared whether or not
+  the MIR names them, so a compile-time name check alone cannot see them:
+  `print` links and then traps with status 7.
+- **A declared `extern fn` must be named by the host.** The language runtime
+  subset (`LANGUAGE_RUNTIME`, 273 reviewed names) is for codegen's own calls.
+  Letting source declare one would hand it `rt_alloc` or `rt_cstring_to_text`
+  with its own arguments.
+- **`rt_panic`, `rt_function_not_found`, `rt_method_not_found` and
+  `rt_value_not_callable` end the process.** A sandboxed module links a
+  replacement that returns status 6.
+- **Non-local exit is `_setjmp`/`_longjmp` in C**, not a signal handler and
+  not Rust `setjmp`. clang has no `__builtin_setjmp` on aarch64. The frames
+  skipped are Cranelift frames; a Rust runtime frame between two compiled
+  frames (a closure called by `rt_array_map`) is skipped too and leaks what it
+  owned.
+- **Fuel is a memory cell at a baked address.** A load-decrement-store per
+  loop iteration is a loop-carried dependency through memory, so a function
+  with no call-capable instruction keeps the fuel in a register and only
+  stores it (`fuel_in_register`). Function entries always use the cell.
+- **`rt_pool_safepoint` is stripped** from sandboxed loops; the fuel tick is
+  the per-back-edge check.
+- **Heap guard lives in the tracking allocator** (`mem_trace.rs`,
+  `sandbox_guard_set`). It unwinds from inside `alloc` before the inner
+  allocator runs, only for requests of 64 KiB or more, only while compiled
+  code runs (disarmed around host functions). Cargo tests cannot reach it:
+  `TrackingAlloc` is the global allocator of the driver binary only.
+- **Host functions resolve by name in the calling interpreter's function
+  table.** Under the spec runner that is the spec's own functions. Host code
+  compiled by the hybrid JIT (`simple run`) reaches the extern through the
+  interpreter splice with an empty table, and the call returns status 8.
+
+Open, measured on the seed built from this change:
+
+- Not memory-safe for hostile source. `val p: P = n` (an integer bound to a
+  struct-typed name), an integer passed for a struct parameter and
+  `any -> struct` all type-check, and the field read dereferences the value.
+  Values below 64 KiB trap; any other forged address is read or written.
+  `val` reassignment, `i64 == text` and a non-bool condition also compile.
+- Function-entry fuel misses the 5 percent overhead target on call-heavy
+  recursion (see the PR for the table).
+- No f64 or function values across the boundary; at most 6 arguments and 64
+  host functions per module.
