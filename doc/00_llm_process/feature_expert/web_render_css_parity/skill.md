@@ -7038,7 +7038,8 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
     GPU-vs-raster floor.
   - Warm frame time is unchanged (only table values changed).
   - Catalog vs Chrome `--disable-gpu` (px over tol 8, base -> head): at
-    900x760 and at 3840x2160 on Vulkan and cpu_simd, html 2 -> 0 and
+    3840x2160 on Vulkan and cpu_simd and at 900x760 (default backend, one
+    run), html 2 -> 0 and
     tab-bar 5 -> 0. The other six pages are identical. 900x760 html row
     0.02 -> 0.00; the 4K rows were already 0.00.
 - **Twin not changed:** `src/lib/skia/feature/text/text_render_parity.spl`
