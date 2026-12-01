@@ -1,7 +1,7 @@
 # The spl-tree fingerprint memo parses in a small native binary but is "malformed" inside the Stage 2 compiler
 
 - **Id:** spl_fp_memo_parse_fails_only_in_stage2_compiler_2026-11-30
-- **Severity:** P2 (blocks a ~1.5 s warm native-build win) — **Status:** open
+- **Severity:** P2 (blocks a ~1.5 s warm native-build win) — **Status:** root-caused, worked around; RSS within +3 MB (2026-12-01, round 3)
 - **Observed:** 2026-11-30, Linux aarch64, perf wave Lane D
 - **Code:** local branch `work/perf-native-build-warm-path-20261130` (not
   landed), commits `62faa87e9cb`, `2d47059fb93`, `45458dd2dc1`. Files:
@@ -122,3 +122,94 @@ mode 8). That is untested inside a live build session heap.
    before. Prove a touched file still invalidates: editing
    `src/lib/common/base_encoding.spl` gave `rebuilt 1` and a new digest
    matching `sha256sum`.
+
+## Resolution (2026-12-01, Lane G)
+
+Root cause: in the Stage 2 compiler, `digits.parse_i64()` in
+`_spl_fp_decimal_v1` calls the free function `lib.common.text.parse_i64`
+(text -> i64), and `lines.slice(4)` lowers to `rt_slice_text_bytes`. See
+`text_parse_i64_method_binds_free_fn_in_stage2_2026-12-01.md`. The memo now
+parses decimals with a `byte_at` loop and walks rows by index. Each
+rejection reports `load=malformed:<check> line=<n>`.
+
+Warm hello `native-build`, 5 alternating runs on aarch64. The before binary
+is Lane C `7f05eeac` (no F1/F2); the after binary is `5283b3d7`:
+
+| | wall s | max RSS MB | memo |
+|---|---|---|---|
+| before | 1.82-1.87 | 73 | none |
+| after | 1.51-1.56 | 127-128 | 12,894/12,894 hits, 0 rehashed |
+
+The after binary also carries F1 (#13112), so the 0.31 s gain is F1 and F2
+together. Against `0bfcd401` (F1 plus the memo that never loaded), the after
+binary is 2.32-2.35 s -> 1.48-1.61 s.
+
+RSS is still open. Peak memory is +54 MB over before; the memo load and the
+stat walk split it about evenly:
+
+| root | memo load | stat walk |
+|---|---|---|
+| `src/lib` | +22.7 MB | +33.7 MB |
+| `src/compiler` | +6.4 MB | +10.7 MB |
+
+- **Memo load:** inside the memo fence. About half of it is read, hash and
+  split before any row is parsed: a resealed memo that is rejected at the
+  count check already costs +14 MB.
+- **Stat walk:** the descriptor-stat path; Lane E is working on it.
+
+### Round 2 (2026-12-01): zero-copy load, one stat buffer
+
+The memo (schema v2, eight fields per row) is now validated and read in
+place by byte offset: no `split`, no per-row strings or structs; a hit
+allocates only its 64-byte digest. The walk uses one buffer for every stat
+(`descriptor_stat_snapshot_into_v1`, #13209/#13292). Stage 2 `da29f6b2` was
+built from release/1.0.0 at `e31b8472cb2`; the tip now builds. Warm hello,
+5 alternating runs:
+
+| binary | wall s | max RSS MB |
+|---|---|---|
+| before `7f05eeac` | 1.97-2.24 | 72.3-73.3 |
+| after `da29f6b2` | 0.51-0.54 | 88.5-88.9 |
+
+The wall time is now 4x lower, but RSS is still +15.6 MB against the +10 MB
+target. Per-phase RSS split (warm, KiB, from the trace):
+
+| root | memo load | walk (stat + lookup + manifest) |
+|---|---|---|
+| `src/compiler` (2,887) | +2,736 | +4,696 |
+| `src/lib` (10,015) | +9,604 | +15,196 |
+| `src/compiler/10.frontend` (226) | +56 | +1,252 |
+
+The before binary has no trace, so its own walk cost cannot be subtracted
+here. Its whole run peaks at 73 MB, starting from the same ~41 MB.
+
+Remaining suspects, unmeasured:
+- **`src/lib` load:** about four copies of the 2.3 MB memo: the
+  read-to-text conversion and the sidecar seal's file hash.
+- **Walk:** about 1.5 KB per file. Each file's `file_open` path conversion
+  and its manifest line (`path|size|digest`) are never freed. The manifest
+  line is kept in both binaries.
+- **Cold walk (no memo):** +72 MB for `src/lib`. That is the rehash plus
+  the second stat pass for the rewrite.
+
+### Round 3 (2026-12-01): no struct arguments, one direct read
+
+A native RSS probe found two more retained costs:
+- the lookups' `SplFpMemoV1` argument cost ~105 B per call
+  (`native_struct_arg_per_call_leak_2026-12-01.md`);
+- `file_read_nullable` retained ~4x the memo size.
+
+Lookups now take the memo text and its length, and the memo is read once
+through the bounded no-follow read. Stage 2 `67d65eaf` was built from
+`a3e583d09f6`. Warm hello, 5 alternating runs:
+
+| binary | wall s | max RSS MB |
+|---|---|---|
+| before `7f05eeac` | 1.87-2.70 | 72.8-73.2 |
+| after `67d65eaf` | 0.45-0.69 (median 0.50) | 75.9-76.3 |
+
+All 12,894 files hit the memo. Per phase (KiB): `src/compiler` load +596 and
+walk +4,092; `src/lib` load +2,224 and walk +13,240. The walk's remainder is
+mostly the manifest lines and digest strings, which the before binary also
+builds. The slowest after run (0.69 s) coincided with a slow before run
+(2.70 s) under host load.

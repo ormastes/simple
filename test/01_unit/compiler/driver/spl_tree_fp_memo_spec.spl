@@ -1,0 +1,177 @@
+# Stat memo behind native_build_spl_tree_fingerprint (perf wave 2026-11-30):
+# a warm native-build re-hashed ~12,900 .spl files every run. A memo digest
+# may only be reused for an unchanged, non-racy file, and any defect in the
+# memo must discard it whole so every file is hashed again (fail closed).
+# Rows are validated and read in place by byte offset (no per-row strings).
+
+use std.spec.step
+
+use compiler.driver.driver_build.spl_tree_fp_memo_v1.{
+    SplFpMemoV1, spl_fp_memo_racy_margin_ns_v1, spl_fp_memo_render_v1, spl_fp_memo_parse_v1,
+    spl_fp_memo_row_v1, spl_fp_memo_find_v1, spl_fp_memo_next_row_v1, spl_fp_memo_distrust_v1,
+    spl_fp_memo_distrust_name_v1, spl_fp_memo_digest_v1, spl_fp_memo_store_v1, spl_fp_memo_load_v1,
+    spl_fp_memo_path_v1, spl_fp_memo_seal_path_v1, _spl_fp_decimal_v1}
+use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write, file_delete, getpid}
+
+val REF_NS: i64 = 1796000000000000000
+val OLD_NS: i64 = 1795000000000000000
+val DIGEST_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val DIGEST_B = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn row_for(path: text, size: i64, digest: text) -> text:
+    spl_fp_memo_row_v1(path, 7, 1000 + size, 0, size, OLD_NS, OLD_NS, digest)
+
+fn sample_rows() -> [text]:
+    [row_for("src/lib/a.spl", 10, DIGEST_A), row_for("src/lib/b.spl", 20, DIGEST_B),
+        row_for("src/lib/c.spl", 30, DIGEST_A)]
+
+fn sample_memo_text() -> text:
+    spl_fp_memo_render_v1("src/lib", REF_NS, sample_rows())
+
+fn sample_memo() -> SplFpMemoV1:
+    spl_fp_memo_parse_v1(sample_memo_text(), "src/lib").unwrap()
+
+# distrust code for the row of `path` against a stat (device 7, inode 1000+size)
+fn distrust_for(memo: SplFpMemoV1, path: text, device: i64, size: i64, mtime_ns: i64, ctime_ns: i64) -> i64:
+    val row = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, path)
+    spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, device, 1000 + size, 0, size, mtime_ns, ctime_ns)
+
+
+describe "spl tree fingerprint stat memo":
+    it "round-trips a rendered memo":
+        # @req REQ-SSPEC-LIB
+        val parsed = spl_fp_memo_parse_v1(sample_memo_text(), "src/lib")
+        expect(parsed.is_ok()).to_equal(true)
+        val memo = parsed.unwrap()
+        expect(memo.ref_ns).to_equal(REF_NS)
+        expect(memo.count).to_equal(3)
+        val row = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/b.spl")
+        expect(row > 0).to_equal(true)
+        expect(spl_fp_memo_digest_v1(memo.content, memo.length, row)).to_equal(DIGEST_B)
+        expect(distrust_for(memo, "src/lib/b.spl", 7, 20, OLD_NS, OLD_NS)).to_equal(0)
+
+    it "round-trips an empty memo":
+        # @req REQ-SSPEC-LIB
+        val parsed = spl_fp_memo_parse_v1(spl_fp_memo_render_v1("src/lib", REF_NS, []), "src/lib")
+        expect(parsed.is_ok()).to_equal(true)
+        expect(parsed.unwrap().count).to_equal(0)
+
+    it "discards a corrupt, truncated, foreign or unknown memo whole":
+        # @req REQ-SSPEC-LIB
+        val good = sample_memo_text()
+        step("a dropped last line fails the count")
+        val lines = good.split("\n")
+        expect(spl_fp_memo_parse_v1(lines.slice(0, lines.len() - 1).join("\n"), "src/lib").is_err()).to_equal(true)
+        step("a trailing newline or an extra row fails the count")
+        expect(spl_fp_memo_parse_v1(good + "\n", "src/lib").is_err()).to_equal(true)
+        expect(spl_fp_memo_parse_v1(good + "\n" + row_for("src/lib/d.spl", 40, DIGEST_B), "src/lib").is_err()).to_equal(true)
+        step("another root, another schema, garbage")
+        expect(spl_fp_memo_parse_v1(good, "src/compiler").is_err()).to_equal(true)
+        expect(spl_fp_memo_parse_v1(good.replace("simple-spl-tree-fp-memo-v2", "simple-spl-tree-fp-memo-v1"), "src/lib").is_err()).to_equal(true)
+        expect(spl_fp_memo_parse_v1("", "src/lib").is_err()).to_equal(true)
+        expect(spl_fp_memo_parse_v1("not a memo\nat all", "src/lib").is_err()).to_equal(true)
+        step("a non-canonical count is rejected")
+        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=03"), "src/lib").is_err()).to_equal(true)
+
+    it "names the check and line that rejected a memo":
+        # @req REQ-SSPEC-LIB
+        val good = sample_memo_text()
+        expect(spl_fp_memo_parse_v1("", "src/lib").unwrap_err()).to_equal("short-lines n=1")
+        expect(spl_fp_memo_parse_v1(good.replace("simple-spl-tree-fp-memo-v2", "v0"), "src/lib").unwrap_err()).to_equal("schema line=1")
+        expect(spl_fp_memo_parse_v1(good, "src/compiler").unwrap_err()).to_equal("root line=2")
+        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=03"), "src/lib").unwrap_err()).to_equal("count line=4 value=03")
+        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=4"), "src/lib").unwrap_err()).to_equal("body-lines count=4 rows=3")
+        expect(spl_fp_memo_parse_v1(good.replace("count=3", "count=2"), "src/lib").unwrap_err()).to_equal("body-lines count=2 rows=2+")
+        step("a malformed row names its 1-based file line and field")
+        val bad_row = good.replace("\t{DIGEST_B}", "\tshort")
+        expect(spl_fp_memo_parse_v1(bad_row, "src/lib").unwrap_err()).to_equal("row-digest line=6")
+        val bad_time = good.replace("\t{OLD_NS}\t{OLD_NS}\t{DIGEST_B}", "\t0{OLD_NS}\t{OLD_NS}\t{DIGEST_B}")
+        expect(spl_fp_memo_parse_v1(bad_time, "src/lib").unwrap_err()).to_equal("row-mtime line=6")
+        val bad_device = good.replace("src/lib/c.spl\t7\t", "src/lib/c.spl\t-7\t")
+        expect(spl_fp_memo_parse_v1(bad_device, "src/lib").unwrap_err()).to_equal("row-device line=7")
+        val extra_field = good.replace("\t{DIGEST_A}", "\tx\t{DIGEST_A}")
+        expect(spl_fp_memo_parse_v1(extra_field, "src/lib").unwrap_err()).to_equal("row-fields line=5")
+
+    it "parses canonical non-negative decimals up to i64 max and nothing else":
+        # @req REQ-SSPEC-LIB
+        expect(_spl_fp_decimal_v1("0")).to_equal(0)
+        expect(_spl_fp_decimal_v1("4229")).to_equal(4229)
+        expect(_spl_fp_decimal_v1("1796082837895895368")).to_equal(1796082837895895368)
+        expect(_spl_fp_decimal_v1("9223372036854775807")).to_equal(9223372036854775807)
+        step("overflow, empty, leading zero, sign, whitespace, non-digit")
+        for bad in ["9223372036854775808", "10000000000000000000", "", "00", "07", "-1", "+1", " 1", "1 ", "12a", "1.0"]:
+            expect(_spl_fp_decimal_v1(bad)).to_equal(-1)
+
+    it "loads a stored memo only while its sha256 seal matches":
+        # @req REQ-SSPEC-LIB
+        val root = "build/.spl_fp_memo_spec_{getpid()}"
+        spl_fp_memo_store_v1(root, REF_NS, sample_rows())
+        val loaded = spl_fp_memo_load_v1(root)
+        expect(loaded.is_ok()).to_equal(true)
+        expect(loaded.unwrap().count).to_equal(3)
+        step("one flipped digest byte breaks the seal")
+        val path = spl_fp_memo_path_v1(root)
+        val content = file_read_nullable(path) ?? ""
+        expect(file_write(path, content.replace(DIGEST_B, DIGEST_A))).to_equal(true)
+        expect(spl_fp_memo_load_v1(root).unwrap_err()).to_equal("seal-mismatch")
+        step("a missing seal means no memo")
+        spl_fp_memo_store_v1(root, REF_NS, sample_rows())
+        expect(spl_fp_memo_load_v1(root).is_ok()).to_equal(true)
+        file_delete(spl_fp_memo_seal_path_v1(root))
+        expect(spl_fp_memo_load_v1(root).unwrap_err()).to_equal("no-seal")
+        file_delete(path)
+
+    it "trusts an unchanged, old row":
+        # @req REQ-SSPEC-LIB
+        expect(distrust_for(sample_memo(), "src/lib/a.spl", 7, 10, OLD_NS, OLD_NS)).to_equal(0)
+
+    it "rehashes when size, inode, device, mtime or ctime changed":
+        # @req REQ-SSPEC-LIB
+        val memo = sample_memo()
+        val row = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/a.spl")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1010, 0, 11, OLD_NS, OLD_NS)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1011, 0, 10, OLD_NS, OLD_NS)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1010, 1, 10, OLD_NS, OLD_NS)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 8, 1010, 0, 10, OLD_NS, OLD_NS)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1010, 0, 10, OLD_NS + 1, OLD_NS)).to_equal(1)
+        step("an mtime-preserving rewrite still moves ctime")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1010, 0, 10, OLD_NS, OLD_NS + 1)).to_equal(1)
+
+    it "never trusts a row whose mtime or ctime is racy against the memo reference":
+        # @req REQ-SSPEC-LIB
+        val racy = REF_NS - spl_fp_memo_racy_margin_ns_v1()
+        val rows = [spl_fp_memo_row_v1("src/lib/m.spl", 7, 1010, 0, 10, racy, OLD_NS, DIGEST_A),
+            spl_fp_memo_row_v1("src/lib/n.spl", 7, 1011, 0, 10, OLD_NS, REF_NS + 5, DIGEST_A),
+            spl_fp_memo_row_v1("src/lib/o.spl", 7, 1012, 0, 10, racy - 1, racy - 1, DIGEST_A)]
+        val memo = spl_fp_memo_parse_v1(spl_fp_memo_render_v1("src/lib", REF_NS, rows), "src/lib").unwrap()
+        val m = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/m.spl")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, m, 7, 1010, 0, 10, racy, OLD_NS)).to_equal(2)
+        val n = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/n.spl")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, n, 7, 1011, 0, 10, OLD_NS, REF_NS + 5)).to_equal(3)
+        step("one nanosecond older than the horizon is trusted")
+        val o = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/o.spl")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, o, 7, 1012, 0, 10, racy - 1, racy - 1)).to_equal(0)
+
+    it "re-aligns the walk cursor after a deletion and misses an inserted path":
+        # @req REQ-SSPEC-LIB
+        val memo = sample_memo()
+        val a = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/a.spl")
+        expect(a).to_equal(memo.body_start)
+        val after_a = spl_fp_memo_next_row_v1(memo.content, memo.length, a)
+        step("b.spl deleted: c.spl is found ahead of the cursor")
+        val c = spl_fp_memo_find_v1(memo.content, memo.length, after_a, "src/lib/c.spl")
+        expect(c > after_a).to_equal(true)
+        expect(spl_fp_memo_next_row_v1(memo.content, memo.length, c)).to_equal(memo.length + 1)
+        step("a new path or a prefix of a path is a miss")
+        expect(spl_fp_memo_find_v1(memo.content, memo.length, after_a, "src/lib/ab.spl")).to_equal(-1)
+        expect(spl_fp_memo_find_v1(memo.content, memo.length, after_a, "src/lib/b.sp")).to_equal(-1)
+        expect(spl_fp_memo_find_v1(memo.content, memo.length, after_a, "src/lib/b.spl")).to_equal(after_a)
+        step("an earlier path is never matched behind the cursor")
+        expect(spl_fp_memo_find_v1(memo.content, memo.length, c, "src/lib/a.spl")).to_equal(-1)
+
+    it "names why a row is distrusted":
+        # @req REQ-SSPEC-LIB
+        expect(spl_fp_memo_distrust_name_v1(0)).to_equal("")
+        expect(spl_fp_memo_distrust_name_v1(1)).to_equal("stat-changed")
+        expect(spl_fp_memo_distrust_name_v1(2)).to_equal("racy-mtime")
+        expect(spl_fp_memo_distrust_name_v1(3)).to_equal("racy-ctime")
