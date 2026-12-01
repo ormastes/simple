@@ -499,17 +499,63 @@ How it is wired, and the traps:
   compiled by the hybrid JIT (`simple run`) reaches the extern through the
   interpreter splice with an empty table, and the call returns status 8.
 
+Added after review (same PR):
+
+- **Trust input.** `rt_jit_sandbox_compile(handle, source, trust)` refuses
+  `"hostile_page"` and any unknown value. Only `"trusted_bundle"` compiles
+  until TODO 588 and 589 close, so no consumer can admit hostile source
+  through the extern by accident.
+- **Process-ending runtime sites.** `"ab".repeat(1 << 62)` reached
+  `std::process::exit(70)`. Every `exit`/`abort` in the runtime value code
+  (21 sites) now calls `sandbox_exit::before_fatal()` first; the compiler's
+  hook leaves the sandbox with status 6 when compiled code is running on the
+  thread. A Rust `panic!` inside a runtime function still aborts.
+- **Fault guard** (`jit_sandbox_trampoline.c`): SIGSEGV/SIGBUS on an armed
+  thread `_longjmp` to the innermost entry, status 5 when the fault address
+  is at the thread's stack guard and 6 otherwise. This is what stops runtime
+  recursion on guest data (formatting a 400,000-deep nested array) and a
+  faulting dereference. `SA_NODEFER` is required because `_longjmp` restores
+  no signal mask. The thread is armed only while compiled code (or the
+  sandbox compile) runs; host functions run disarmed. An unarmed thread gets
+  the previous handler, so `mem_guard.rs` and Rust's own overflow report
+  still work.
+- **Compile** runs below the same guard and without the instance lock (a
+  trap would never release it), and refuses source over 256 KiB.
+- **Deadline at runtime-call boundaries.** Allow-listed runtime functions
+  with an integer-only ABI of at most six parameters are linked through
+  `runtime_thunk`, which reads `CNTVCT_EL0` (aarch64; `Instant` elsewhere)
+  when the call returns. Fuel alone never saw 400 calls of `contains` on
+  64 MB.
+- **Memory is charged for the lifetime of the instance and of the process.**
+  The seed runtime never frees what a task allocated, not even at
+  `cleanup`, so a per-task budget let 30 tasks of 64 MB reach 4 GB.
+  `rt_jit_sandbox_set_process_memory` sets the process cap (default 1 GiB).
+- The stack limit fails closed where the thread's stack floor is unknown
+  (only Linux and macOS report it).
+
 Open, measured on the seed built from this change:
 
-- Not memory-safe for hostile source. `val p: P = n` (an integer bound to a
-  struct-typed name), an integer passed for a struct parameter and
-  `any -> struct` all type-check, and the field read dereferences the value.
-  Values below 64 KiB trap; any other forged address is read or written.
+- Not memory-safe for hostile source, which is why hostile trust is refused.
+  `val p: P = n` (an integer bound to a struct-typed name), an integer passed
+  for a struct parameter and `any -> struct` all type-check, and the field
+  read dereferences the value. An unmapped address now returns status 6
+  through the fault guard; a mapped one is read or written.
   `val` reassignment, `i64 == text` and a non-bool condition also compile.
+- A trap that skips a Rust frame (the heap guard inside `alloc`, a fault or
+  fatal hook inside a runtime function, a trap in a closure called by
+  `rt_array_map`, a compiler cut off by the stack guard) leaks what that
+  frame owned, and a `Mutex` guard or `RefCell` borrow it held stays taken
+  for the process. Not observed; not audited.
+- One runtime call still runs to completion past the deadline, and a Rust
+  panic in a runtime function still aborts the host.
+- Sandbox memory is never returned to the system; a long-lived host reaches
+  the process cap and every later task returns status 3.
 - Function-entry fuel misses the 5 percent overhead target on call-heavy
   recursion (see the PR for the table).
 - No f64 or function values across the boundary; at most 6 arguments and 64
   host functions per module.
+- Windows and non-aarch64 hosts are unbuilt and untested. There is no fault
+  guard on Windows, and the stack limit refuses every call there.
 
 ## Shared hotspot / JIT execution service (2026-12-01, design only)
 
