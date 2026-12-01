@@ -1,0 +1,114 @@
+# reason: WebAssembly values are raw IEEE/two's-complement bit slots, opcodes and
+# binary-format indices by specification; a domain newtype per slot would
+# box every value in the interpreter hot loop.
+#![allow(primitive_api)]
+# Per-interpreter cache of decoded + instantiated wasm modules, keyed by the
+# JS module object id, plus the JS <-> slot value conversions the JS host
+# bridge needs. Keeps the host-side hook in interpreter_native.spl small.
+
+use std.nogc_sync_mut.js.wasm.wasm_module.*
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
+use std.nogc_sync_mut.js.wasm.wasm_exec.*
+use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32, wasm_f64, wasm_f64_bits, wasm_f32_to_f64, wasm_f64_to_f32_bits, wasm_trunc_f64}
+
+class WasmEngineStore:
+    module_ids: [i64]
+    instances: [WasmInstance]
+    rejected_ids: [i64]
+    rejected_reasons: [text]
+    last_slot: i64
+
+    static fn create() -> WasmEngineStore:
+        WasmEngineStore(module_ids: [], instances: [], rejected_ids: [], rejected_reasons: [], last_slot: -1)
+
+    me find(module_id: i64) -> i64:
+        val last = self.last_slot
+        if last >= 0 and last < self.module_ids.len() and self.module_ids[last] == module_id:
+            return last
+        var i = 0
+        while i < self.module_ids.len():
+            if self.module_ids[i] == module_id:
+                self.last_slot = i
+                return i
+            i = i + 1
+        -1
+
+    fn rejection(module_id: i64) -> text:
+        var i = 0
+        while i < self.rejected_ids.len():
+            if self.rejected_ids[i] == module_id:
+                return self.rejected_reasons[i]
+            i = i + 1
+        ""
+
+    me reject(module_id: i64, reason: text):
+        self.rejected_ids.push(module_id)
+        self.rejected_reasons.push(reason)
+
+    me add(module_id: i64, inst: WasmInstance) -> i64:
+        self.module_ids.push(module_id)
+        self.instances.push(inst)
+        self.last_slot = self.module_ids.len() - 1
+        self.last_slot
+
+# Outcome of one engine call made on behalf of a JS export.
+class WasmJsCall:
+    handled: bool
+    status: i64
+    trap: text
+    results: [i64]
+    result_types: [i64]
+
+    static fn unhandled() -> WasmJsCall:
+        WasmJsCall(handled: false, status: 0, trap: "", results: [], result_types: [])
+
+# Decode + instantiate for the JS bridge. Returns the instance; a non-empty
+# `inst.trap` (or module.error) means the engine declines this module.
+pub fn wasm_engine_prepare(payload_hex: text) -> WasmInstance:
+    val m = wasm_decode_module(wasm_hex_to_bytes(payload_hex))
+    var inst = wasm_instance_new(m)
+    if m.error != "":
+        inst.trap = "decode: " + m.error
+        return inst
+    if m.func_import_count > 1 or m.global_import_count > 0 or m.table_import_count > 0 or m.memory_import_count > 0:
+        inst.trap = "imports beyond a single function are bridged by the JS API lane"
+        return inst
+    val init = wasm_instance_initialize(inst)
+    if init != "":
+        inst.trap = "init: " + init
+    inst
+
+# JS number -> slot value for a wasm value type (ToInt32 / ToNumber semantics
+# for i32/f32/f64; i64 takes the integral double until the BigInt boundary lands).
+pub fn wasm_js_number_to_slot(value_type: i64, x: f64) -> i64:
+    if value_type == WASM_T_F64:
+        return wasm_f64_bits(x)
+    if value_type == WASM_T_F32:
+        return wasm_f64_to_f32_bits(x)
+    if x != x or x == 1.0 / 0.0 or x == -1.0 / 0.0:
+        return 0
+    val t = wasm_trunc_f64(x)
+    if value_type == WASM_T_I64:
+        if t >= 9223372036854775807.0 or t <= -9223372036854775808.0:
+            return 0
+        return t.to_i64()
+    # ToInt32: modulo 2^32
+    var m = t
+    if m >= 4294967296.0 or m <= -4294967296.0:
+        val q = wasm_trunc_f64(m / 4294967296.0)
+        m = m - q * 4294967296.0
+    wasm_wrap32(m.to_i64())
+
+# slot value -> JS number for a wasm value type.
+pub fn wasm_slot_to_js_number(value_type: i64, v: i64) -> f64:
+    if value_type == WASM_T_F64:
+        return wasm_f64(v)
+    if value_type == WASM_T_F32:
+        return wasm_f32_to_f64(v)
+    v.to_f64()
+
+# "out of bounds memory access" -> "out-of-bounds-memory-access"
+pub fn wasm_trap_slug(trap: text) -> text:
+    trap.replace(" ", "-")
+
+export WasmEngineStore, WasmJsCall, wasm_engine_prepare, wasm_js_number_to_slot, wasm_slot_to_js_number, wasm_trap_slug

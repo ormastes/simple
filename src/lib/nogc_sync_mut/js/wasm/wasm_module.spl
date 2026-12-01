@@ -1,0 +1,167 @@
+# reason: WebAssembly values are raw IEEE/two's-complement bit slots, opcodes and
+# binary-format indices by specification; a domain newtype per slot would
+# box every value in the interpreter hot loop.
+#![allow(primitive_api)]
+# WebAssembly module model produced by wasm_decode and consumed by wasm_exec.
+#
+# Function bodies are compiled once into flat [i64] code arrays: an opcode
+# slot followed by its immediates, with every branch already resolved to an
+# absolute code index plus the result arity and the frame-relative stack
+# height to unwind to. No byte is re-decoded at run time.
+
+# value types (binary encoding)
+pub val WASM_T_I32: i64 = 0x7F
+pub val WASM_T_I64: i64 = 0x7E
+pub val WASM_T_F32: i64 = 0x7D
+pub val WASM_T_F64: i64 = 0x7C
+pub val WASM_T_V128: i64 = 0x7B
+pub val WASM_T_FUNCREF: i64 = 0x70
+pub val WASM_T_EXTERNREF: i64 = 0x6F
+
+# external kinds
+pub val WASM_EXT_FUNC: i64 = 0
+pub val WASM_EXT_TABLE: i64 = 1
+pub val WASM_EXT_MEMORY: i64 = 2
+pub val WASM_EXT_GLOBAL: i64 = 3
+pub val WASM_EXT_TAG: i64 = 4
+
+# 0xFC-prefixed ops are compiled to 0x100 + sub-opcode
+pub val WASM_OP_PREFIX_FC: i64 = 0x100
+
+class WasmFuncType:
+    params: [i64]
+    results: [i64]
+
+class WasmImport:
+    module_name: text
+    field_name: text
+    kind: i64
+    # func: type index; global: value type; table: element type; memory: 0
+    type_index: i64
+    global_mutable: bool
+    limit_min: i64
+    limit_max: i64
+
+class WasmExport:
+    name: text
+    kind: i64
+    index: i64
+
+class WasmFunc:
+    type_index: i64
+    param_count: i64
+    result_count: i64
+    # params + declared locals
+    local_count: i64
+    # declared local types (after params), used for zero init
+    max_height: i64
+    code: [i64]
+
+class WasmGlobalDef:
+    value_type: i64
+    mutable: bool
+    # const expr compiled as [op, imm]
+    init_op: i64
+    init_imm: i64
+
+class WasmTableDef:
+    elem_type: i64
+    limit_min: i64
+    limit_max: i64
+
+class WasmElemSegment:
+    # 0 active, 1 passive, 2 declarative
+    mode: i64
+    table_index: i64
+    offset_op: i64
+    offset_imm: i64
+    elem_type: i64
+    # function indices, -1 for ref.null
+    items: [i64]
+
+class WasmDataSegment:
+    # 0 active, 1 passive
+    mode: i64
+    memory_index: i64
+    offset_op: i64
+    offset_imm: i64
+    bytes: [i64]
+
+class WasmCustomSection:
+    name: text
+    bytes: [i64]
+
+class WasmModule:
+    error: text
+    types: [WasmFuncType]
+    imports: [WasmImport]
+    func_import_count: i64
+    global_import_count: i64
+    table_import_count: i64
+    memory_import_count: i64
+    # all function type indices (imports first)
+    func_type_indices: [i64]
+    funcs: [WasmFunc]
+    tables: [WasmTableDef]
+    has_memory: bool
+    memory_min: i64
+    memory_max: i64
+    globals: [WasmGlobalDef]
+    exports: [WasmExport]
+    start_func: i64
+    elems: [WasmElemSegment]
+    datas: [WasmDataSegment]
+    customs: [WasmCustomSection]
+
+    static fn empty() -> WasmModule:
+        WasmModule(error: "", types: [], imports: [], func_import_count: 0, global_import_count: 0,
+            table_import_count: 0, memory_import_count: 0, func_type_indices: [], funcs: [], tables: [],
+            has_memory: false, memory_min: 0, memory_max: -1, globals: [], exports: [], start_func: -1,
+            elems: [], datas: [], customs: [])
+
+    fn func_type(func_index: i64) -> WasmFuncType:
+        self.types[self.func_type_indices[func_index]]
+
+    fn export_index(name: text, kind: i64) -> i64:
+        var i = 0
+        while i < self.exports.len():
+            val e = self.exports[i]
+            if e.kind == kind and e.name == name:
+                return e.index
+            i = i + 1
+        -1
+
+pub fn wasm_valtype_name(t: i64) -> text:
+    if t == WASM_T_I32:
+        return "i32"
+    if t == WASM_T_I64:
+        return "i64"
+    if t == WASM_T_F32:
+        return "f32"
+    if t == WASM_T_F64:
+        return "f64"
+    if t == WASM_T_V128:
+        return "v128"
+    if t == WASM_T_FUNCREF:
+        return "funcref"
+    if t == WASM_T_EXTERNREF:
+        return "externref"
+    "unknown"
+
+pub fn wasm_kind_name(kind: i64) -> text:
+    if kind == WASM_EXT_FUNC:
+        return "function"
+    if kind == WASM_EXT_TABLE:
+        return "table"
+    if kind == WASM_EXT_MEMORY:
+        return "memory"
+    if kind == WASM_EXT_GLOBAL:
+        return "global"
+    if kind == WASM_EXT_TAG:
+        return "tag"
+    "unknown"
+
+export WasmFuncType, WasmImport, WasmExport, WasmFunc, WasmGlobalDef, WasmTableDef, WasmElemSegment
+export WasmDataSegment, WasmCustomSection, WasmModule, wasm_valtype_name, wasm_kind_name
+export WASM_T_I32, WASM_T_I64, WASM_T_F32, WASM_T_F64, WASM_T_V128, WASM_T_FUNCREF, WASM_T_EXTERNREF
+export WASM_EXT_FUNC, WASM_EXT_TABLE, WASM_EXT_MEMORY, WASM_EXT_GLOBAL, WASM_EXT_TAG, WASM_OP_PREFIX_FC
