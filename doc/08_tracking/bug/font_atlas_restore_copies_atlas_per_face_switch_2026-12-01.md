@@ -1,6 +1,6 @@
 # Restoring a parked glyph atlas costs 0.6-1.7 ms on every face switch (2026-12-01)
 
-**Status:** open. **Severity:** P2 (perf; no wrong pixels). Found while
+**Status:** fixed 2026-12-01 (option 2, see "Fix"). **Severity:** P2 (perf; no wrong pixels). Found while
 splitting the small-page text cost for item 4 of
 `doc/03_plan/ui/gpu_offload/gpu_offload_replan_for_fable_2026-12-01.md`.
 
@@ -74,4 +74,35 @@ No source-level form tried was cheaper.
    switch stores no pixel array. This changes the park / restore ownership
    rules in `_switch_font_atlas` and the consumers of `atlas_pixels`.
 
-Neither was done in the lane that found this.
+Neither was done in the lane that found this. Option 2 was done afterwards.
+
+## Fix
+
+Option 2, with a class holder instead of an index. `FontAtlasPixels` (a class,
+so a reference type) holds one owner's pixels; `FontRenderer.atlas_live` and
+`FontAtlasPark.live` hold holders, and `_switch_font_atlas` stores a holder
+reference. Park order, eviction, owner sequences and `SIMPLE_FONT_ATLAS_PARK=0`
+are unchanged. Glyph rows are written by `FontAtlasPixels.write_glyph_rows`:
+the same take-off through the renderer's nested place
+(`self.atlas_live.pixels`) copied the atlas per glyph on the JIT, the take-off
+on `self.pixels` inside the holder does not (probe, seed `db800f2d82523104`).
+
+Red to green, `test/01_unit/lib/nogc_sync_mut/text_layout/font_atlas_switch_no_copy_jit_spec.spl`
+(JIT child, seed `db800f2d82523104`): 40 bare switches left 335,567,360 B of
+array capacity and took 19-929 ms, now 23,040 B and 0.17-0.38 ms; 10 warm
+two-face rounds left 171,114,640 B, now 3,342,480 B (the font blob reloads).
+JIT coverage checksum equals the interpreter's on both trees.
+
+Web page of `gpu_offload_web_perf_spec.spl`, JIT, median of 7 steady frames,
+3 runs per cell in alternating order under the GPU perf lock (host load from
+other lanes; the ms columns are noisy, the capacity column is exact):
+
+| lane, size | base ms | fixed ms | array capacity per frame, base -> fixed |
+|---|---|---|---|
+| software 320x200 | 10.3 / 16.0 / 17.9 | 6.5 / 7.3 / 13.2 | 21,771,280 -> 4,994,064 B |
+| software 1280x720 | 27.5 / 38.5 / 32.7 | 24.8 / 24.5 / 34.3 | 57,720,008 -> 40,942,792 B |
+| vulkan 320x200 | 12.2 / 17.6 / 16.1 | 11.5 / 7.5 / 4.9 | 19,087,000 -> 2,309,784 B |
+| vulkan 1280x720 | 15.5 / 37.2 / 23.9 | 18.8 / 13.5 / 8.8 | 25,959,304 -> 9,182,088 B |
+
+16,777,216 B (four 4 MB copies) less per frame in every cell. Every frame's
+pixel hash is identical on both trees and 0 px differ from the software frame.
