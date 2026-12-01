@@ -220,3 +220,28 @@ read receipts, never run a benchmark themselves, and are red with
     a small excess as a regression.
   - Never edit a harness `.shs` while a run of it is in flight: sh reads the
     script lazily, and a mid-run edit corrupted the tail of one run.
+
+## Native allocation cost in stdlib hot paths (2026-12-01)
+
+On the C runtime every tuple, string, array and dict is two `calloc`s plus an
+immortal-registry insert, and every later runtime call on it pays a registry
+membership probe. gdb samples of json_parse_serialize: 42% allocating and
+registering, 25% membership probes. Until objects can be reclaimed or stored
+unboxed, the stdlib lever is fewer objects:
+
+- a module-level `val` tuple is built once per process, natively and in the
+  interpreter; push it instead of a fresh tuple per loop iteration (tuples
+  are immutable). The JSON tokenizer went from 3004 to 1393 objects per
+  payload;
+- return one `i64` code from a private helper instead of a small tuple;
+- build a string with one `join` over pieces, not a chain of `+`.
+
+`extern fn rt_heap_alloc_count() -> i64` read before and after a call gives a
+deterministic object count in a native binary. Pin that, not a ms-scale wall
+time: `test/05_perf/cross_language_suite/workloads/json_parse_serialize/alloc_probe.spl`
+is the pattern (limits in its header, exit 1 on a miss).
+
+The suite's unpinned p50 cannot resolve a 30% change on a ms-scale workload on
+this host: the patched JSON binary measured 16.9 / 27.2 / 27.5 / 28.1 / 28.4 ms
+across five receipts and the unpatched one 23.6 / 42.4 ms. Report the pinned
+A/B (`taskset -c 19`, alternating order) next to the suite number.
