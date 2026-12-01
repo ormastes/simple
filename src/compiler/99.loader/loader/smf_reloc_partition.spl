@@ -4,9 +4,29 @@
 use compiler.backend.linker.obj_taker.{SmfSymbol, SymbolType}
 use compiler.backend.linker.smf_reader_memory.{SmfRelocEntry}
 
+# Admit binary lookup only for an already ordered, disjoint function table.
+# Subtraction avoids overflowing a symbol's serialized offset + size.
+# Other inventories retain the scan's per-relocation ownership semantics.
+fn smf_code_symbols_ordered_disjoint_v1(symbols: [SmfSymbol]) -> bool:
+    var previous_offset: i64 = 0
+    var previous_size: i64 = 0
+    for symbol in symbols:
+        if symbol.section_index != 0 or symbol.ty != SymbolType.Function or
+                symbol.offset < 0 or symbol.size <= 0 or symbol.name == "":
+            return false
+        if symbol.offset < previous_offset or
+                symbol.offset - previous_offset < previous_size:
+            return false
+        previous_offset = symbol.offset
+        previous_size = symbol.size
+    true
+
 fn smf_partition_code_relocations_v1(relocs: [SmfRelocEntry],
         code_symbols: [SmfSymbol]) -> Result<Dict<text, [SmfRelocEntry]>, text>:
     var by_symbol: Dict<text, [SmfRelocEntry]> = {}
+    if relocs.len() == 0:
+        return Ok(by_symbol)
+    val ordered = smf_code_symbols_ordered_disjoint_v1(code_symbols)
     for reloc in relocs:
         var width: i64 = 4
         if reloc.reloc_type == 1:
@@ -18,22 +38,41 @@ fn smf_partition_code_relocations_v1(relocs: [SmfRelocEntry],
             return Err("SMF relocation offset is invalid")
         var owner = ""
         var owner_base: i64 = 0
-        for symbol in code_symbols:
-            if symbol.section_index != 0 or symbol.ty != SymbolType.Function or
-                    symbol.size < width or symbol.offset < 0:
-                continue
-            if reloc.offset >= symbol.offset and
-                    reloc.offset - symbol.offset <= symbol.size - width:
-                if owner != "":
-                    return Err("SMF relocation belongs to overlapping code symbols")
-                owner = symbol.name
-                owner_base = symbol.offset
+        if ordered:
+            # Upper bound on starts; relocation input order need not be sorted.
+            var low = 0
+            var high = code_symbols.len()
+            while low < high:
+                val mid = low + (high - low) / 2
+                if code_symbols[mid].offset <= reloc.offset:
+                    low = mid + 1
+                else:
+                    high = mid
+            if low > 0:
+                val symbol = code_symbols[low - 1]
+                if symbol.size >= width and
+                        reloc.offset - symbol.offset <= symbol.size - width:
+                    owner = symbol.name
+                    owner_base = symbol.offset
+        else:
+            for symbol in code_symbols:
+                if symbol.section_index != 0 or symbol.ty != SymbolType.Function or
+                        symbol.size < width or symbol.offset < 0:
+                    continue
+                if reloc.offset >= symbol.offset and
+                        reloc.offset - symbol.offset <= symbol.size - width:
+                    if owner != "":
+                        return Err("SMF relocation belongs to overlapping code symbols")
+                    owner = symbol.name
+                    owner_base = symbol.offset
         if owner == "":
             return Err("SMF relocation has no mapped code symbol at offset {reloc.offset}")
         val local = SmfRelocEntry(offset: reloc.offset - owner_base,
             symbol_index: reloc.symbol_index, reloc_type: reloc.reloc_type,
             addend: reloc.addend)
-        var bucket = by_symbol[owner] ?? []
+        var bucket: [SmfRelocEntry] = []
+        if by_symbol.contains_key(owner):
+            bucket = by_symbol[owner]
         bucket = bucket.push(local)
         by_symbol[owner] = bucket
     Ok(by_symbol)
