@@ -40,6 +40,7 @@ use common.gpu.engine2d.scalar_oracle.{
     oracle_fill_const, oracle_copy_span, oracle_src_over_const, oracle_src_over_image, oracle_mask_src_over,
 }
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 use std.gpu.engine2d.backend_emu.{
     emu_draw_ellipse, emu_draw_ellipse_filled,
     emu_draw_arc, emu_draw_bezier,
@@ -1731,6 +1732,13 @@ impl SoftwareBackend:
             self.simd_batch_hits = self.simd_batch_hits + batch.non_scalar_lookups
             if executed == batch.length:
                 self.sw_buf_write_span(work_buf, offset as i64, 0, count as i64)
+                # `work_buf` is this call's own scratch: a fresh literal that
+                # the batch kernels fill in place and `sw_buf_write_span` copies
+                # from; neither keeps it. The seed JIT never frees it, so every
+                # filled pixel used to stay allocated (two frames per web frame
+                # at 1080p: the clear and the page background).
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(work_buf)
                 return
             # Batch dispatcher refused (shouldn't happen for a single valid op) —
             # fall back to the direct native call rather than leave the span unfilled.
@@ -1756,6 +1764,10 @@ impl SoftwareBackend:
         if count >= 32:
             val fill_row: [u32] = [color; count]
             self.sw_buf_write_span(fill_row, offset as i64, 0, count as i64)
+            # Same ownership as `work_buf` above: a fresh literal that only
+            # `sw_buf_write_span` reads, so this call is its only holder.
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(fill_row)
             return
         var i = 0
         # cpu-lane-loop-ok: scalar fallback inside sw_fill_raw_span itself, taken only when SIMD spans are unavailable; this IS the bulk span primitive

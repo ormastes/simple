@@ -162,3 +162,34 @@ been checked whether the interpreter (`simple test`) shows the same growth.
 ## Acceptance
 
 RSS stays flat (within a few MB) over 50 CPU content frames of the probe above.
+
+## 2026-12-01: frame-sized arrays (branch `work/gpu-frame-memory-20261201`)
+
+Retained Vulkan window at 1280x800 (`GuiContentEngineCache.render_selected`),
+seed `db800f2d82523104`, JIT, array capacity per frame
+(`heap_array_capacity_bytes`; one frame is 8,000 KB):
+
+| | base `f47ed73a8d1` | lane |
+|---|---|---|
+| caller keeps every frame | 25,980 KB (3.25 frames) | 8,300 KB (the caller's frame) |
+| caller releases each frame | 18,575 KB | 307 KB |
+
+The 2.2 extra frames came from `engine2d_pixel_checksum`
+(`backend.spl`): the receipt built by `engine2d_readback_with_identity`
+copied every row into a fresh array and sliced every 256-pixel block, and
+the JIT frees none of them. Compiled lanes now sum in one pass (the
+interpreter keeps the row/block route); pinned on both lanes by
+`engine2d_pixel_checksum_lanes_spec.spl`. A caller that owns a frame
+releases it with `heap_release_sole_u32_array` (`sffi/host_heap.spl`);
+`frame.pixels` and `readback.pixels` of a `GuiContentBackendFrame` name one
+array (header pointers measured equal), so it is released once.
+Spec: `test/05_perf/gui/gui_retained_vulkan_frame_memory_spec.spl` (30
+frames, checkbox toggled, previous frame re-checked after the next render,
+0 px, `device_readback`); also clean under `SIMPLE_ARRAY_FREE_QUARANTINE=1`.
+Frame median 21-24 ms (lane) against 42-65 ms (base), alternated, 3 rounds.
+
+Still open: no product caller releases its frame (hosted compositor,
+SimpleOS compositor, desktop shell), so product windows are reduced to one
+frame per frame, not bounded. The hosted compositor passes frames on to
+images, nested frames and the composition, so a sole holder is not proven
+there. The 307 KB per frame left is per-frame session and Draw IR work.
