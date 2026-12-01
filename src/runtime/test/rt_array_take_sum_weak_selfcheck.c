@@ -22,6 +22,7 @@ typedef struct SplArray SplArray;
 
 extern SplArray* rt_array_new(int64_t cap);
 extern SplArray* rt_byte_array_new_len(uint64_t len);
+extern void rt_array_free(SplArray* array);
 extern int8_t rt_array_push(SplArray* array, int64_t value);
 extern int8_t rt_array_set(SplArray* array, int64_t idx, int64_t value);
 extern int64_t rt_array_get(SplArray* array, int64_t idx);
@@ -74,6 +75,22 @@ int main(void) {
     int64_t byte_sum = 0;
     for (int64_t i = 0; i < 6; i++) byte_sum += rt_array_get(bytes, i);
     CHECK(rt_array_sum((int64_t)(intptr_t)bytes) == rt_value_int(byte_sum), "sum(bytes) sums raw bytes");
+    const int64_t boundaries[] = {31, 32, 33, 63, 64, 65};
+    for (size_t n = 0; n < sizeof(boundaries) / sizeof(boundaries[0]); n++) {
+        int64_t len = boundaries[n];
+        SplArray* sample = rt_byte_array_new_len((uint64_t)len);
+        CHECK(sample != NULL, "packed boundary array allocated");
+        if (!sample) continue;
+        int64_t expected = 0;
+        for (int64_t i = 0; i < len; i++) {
+            int64_t value = 255 - i;
+            expected += value;
+            CHECK(rt_array_set(sample, i, rt_value_int(value)), "packed boundary byte stored");
+        }
+        CHECK(rt_array_sum((int64_t)(intptr_t)sample) == rt_value_int(expected),
+              "sum(bytes) handles vector blocks and the final tail");
+        rt_array_free(sample);
+    }
     SplArray* mixed = rt_array_new(4);
     rt_array_push(mixed, rt_value_int(1));
     rt_array_push(mixed, rt_value_float(2.5));

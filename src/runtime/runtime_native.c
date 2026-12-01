@@ -40,6 +40,9 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #include "runtime.h"
 #include "runtime_crt_file.h"
 #include "runtime_simd_dispatch.h"
+#if SIMD_HAS_SSE2 && (defined(__SSE2__) || defined(_M_X64)) && !defined(__simpleos__)
+#include <emmintrin.h>
+#endif
 #include "rt_sve_vl.h"
 #include "runtime_memory_guard.h"
 #include "runtime_env_owned.h"
@@ -24365,7 +24368,27 @@ int64_t rt_array_sum(int64_t array) {
     if (ca->flags & RT_CORE_ARRAY_FLAG_BYTES) {
         const uint8_t* bytes = (const uint8_t*)ca->data;
         uint64_t sum = 0;
-        for (int64_t i = 0; i < ca->len; i++) sum += bytes[i];
+        int64_t i = 0;
+#if SIMD_HAS_SSE2 && (defined(__SSE2__) || defined(_M_X64)) && !defined(__simpleos__)
+        if (ca->len >= 32) {
+            const __m128i zero = _mm_setzero_si128();
+            __m128i first = zero;
+            __m128i second = zero;
+            for (; ca->len - i >= 32; i += 32) {
+                __m128i a;
+                __m128i b;
+                memcpy(&a, bytes + i, sizeof(a));
+                memcpy(&b, bytes + i + sizeof(a), sizeof(b));
+                first = _mm_add_epi64(first, _mm_sad_epu8(a, zero));
+                second = _mm_add_epi64(second, _mm_sad_epu8(b, zero));
+            }
+            __m128i totals = _mm_add_epi64(first, second);
+            uint64_t lanes[2];
+            memcpy(lanes, &totals, sizeof(lanes));
+            sum = lanes[0] + lanes[1];
+        }
+#endif
+        for (; i < ca->len; i++) sum += bytes[i];
         return rt_value_int((int64_t)sum);
     }
     SplArray* a = (SplArray*)(uintptr_t)array;
