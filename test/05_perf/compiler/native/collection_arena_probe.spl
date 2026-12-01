@@ -1,0 +1,282 @@
+# Native arena proof probe for the P2/P7 selected collection sites (#13122).
+# Driver: scripts/check/check-native-collection-arena-proof.shs
+# It native-builds this file once, runs the exe once per collection policy
+# (PROBE_POLICY = off | linear | hash | ordered) and compares the PARITY and
+# MIR blocks across policies.
+#
+# Output contract (stdout):
+#   MIRBEGIN scoped=<bool> ... MIREND   MIR text of the extern-table fixture
+#   PARITY ...                          must be identical across policies
+#   COST ...                            timing, never compared
+#   VERDICT policy=<p> fails=<n>        exit code is the failure count
+#
+# Acceptance (doc/05_design/compiler/data/node_tree_storage.md:489-490,
+# test/01_unit/compiler/mir/mir_extern_fn_symbols_site_spec.spl:92,
+# test/01_unit/compiler/data/collection_site_alt_v1_spec.spl:374):
+#   1. MIR text from a selected table == MIR text from the builtin Dict, on
+#      lower_module and on the arena-reclaiming lower_module_transient_scoped.
+#   2. A selected map answers has/len/overwrite like a Dict.
+#   3. site_alt_pools_promote_v1 fails closed outside a scope and keeps every
+#      pool readable after the scope ends.
+
+use std.nogc_sync_mut.io_runtime.{env_get_or}
+use std.nogc_sync_mut.io.time_ops.{time_now_nanos}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_pause, transient_scope_end}
+use compiler.common.config.{Logger}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.mir.mir.*
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.data.collection_site_select_v1.{collection_site_select_install_v1, collection_site_select_clear_v1, COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS}
+use compiler.common.data.collection_site_alt_v1.{site_alt_i64_bool_open_v1, site_alt_i64_bool_has_v1, site_alt_i64_bool_set_v1, site_alt_i64_bool_len_v1, site_alt_i64_bool_algorithm_v1, site_alt_text_text_open_v1, site_alt_text_text_has_v1, site_alt_text_text_set_v1, site_alt_text_text_len_v1, site_alt_pools_promote_v1}
+
+val FIXTURE = "extern fn rt_site_a(x: i64) -> i64\nextern fn rt_site_b(x: i64) -> i64\nfn caller(v: i64) -> i64:\n    val a = rt_site_a(v)\n    val b = rt_site_b(a)\n    a + plain(b)\nfn plain(v: i64) -> i64:\n    v + 1\n"
+val SITE = "ast://probe/native_arena_site"
+# Reads per entry in the cost loops: each round probes one present and one absent key.
+val ROUNDS: i64 = 40
+
+var fails: i64 = 0
+
+fn check(label: text, ok: bool):
+    if not ok:
+        fails = fails + 1
+        print("FAIL {label}")
+
+fn select(policy: text):
+    collection_site_select_clear_v1()
+    if policy != "off":
+        val installed = collection_site_select_install_v1([COLLECTION_SITE_MIR_EXTERN_FN_SYMBOLS, SITE], [policy, policy])
+        check("install {policy}", installed.is_ok())
+
+fn mir_text(mir: MirModule) -> text:
+    var out = ""
+    for function in mir.functions.values():
+        out = out + serialize_mir_function(function)
+    out
+
+# Lowers the fixture; answers [MIR text, where the extern table lives, error count].
+fn lowered(policy: text, scoped: bool) -> [text]:
+    select(policy)
+    val module = parse_full_frontend(FIXTURE, "site_fixture.spl", "site_fixture.spl", Logger(level: 0))
+    var hir_lowering = HirLowering.with_filename("site_fixture.spl")
+    val hir = hir_lowering.lower_module(module)
+    var lowering = MirLowering.new(hir.symbols)
+    var body = ""
+    if scoped:
+        match lowering.lower_module_transient_scoped(hir):
+            case Ok(mir): body = mir_text(mir)
+            case Err(e): body = "ERR:" + e
+    else:
+        body = mir_text(lowering.lower_module(hir))
+    var store = "dict"
+    if lowering.extern_fn_symbols_alt >= 0:
+        store = site_alt_i64_bool_algorithm_v1(lowering.extern_fn_symbols_alt)
+    val result = [body, store, "{hir_lowering.errors.len() + lowering.errors.len()}"]
+    collection_site_select_clear_v1()
+    result
+
+fn mir_arm(policy: text, scoped: bool):
+    val r = lowered(policy, scoped)
+    check("mir {policy} scoped={scoped} no ERR", not r[0].starts_with("ERR:"))
+    check("mir {policy} scoped={scoped} 0 errors", r[2] == "0")
+    var want = policy
+    if policy == "off":
+        want = "dict"
+    check("mir {policy} scoped={scoped} store", r[1] == want)
+    print("MIRBEGIN scoped={scoped} errors={r[2]} len={r[0].len()}")
+    print(r[0])
+    print("MIREND")
+
+# i64 -> bool point operations on a builtin Dict, as a transcript.
+fn dict_i64_transcript() -> text:
+    var d: Dict<i64, bool> = {}
+    var out = "empty len={d.len()}"
+    d[1] = true
+    d[2] = false
+    d[-5] = true
+    out = out + " | three len={d.len()} h1={d.contains_key(1)} h2={d.contains_key(2)} hn={d.contains_key(-5)} h9={d.contains_key(9)}"
+    d[1] = false
+    out = out + " | overwrite len={d.len()}"
+    var i = 0
+    while i < 300:
+        d[i * 7 - 100] = (i % 3 == 0)
+        i = i + 1
+    var present = 0
+    i = -200
+    while i < 2100:
+        if d.contains_key(i):
+            present = present + 1
+        i = i + 1
+    out + " | bulk len={d.len()} present={present}"
+
+fn alt_i64_transcript(h: i64) -> text:
+    var out = "empty len={site_alt_i64_bool_len_v1(h)}"
+    site_alt_i64_bool_set_v1(h, 1, true)
+    site_alt_i64_bool_set_v1(h, 2, false)
+    site_alt_i64_bool_set_v1(h, -5, true)
+    out = out + " | three len={site_alt_i64_bool_len_v1(h)} h1={site_alt_i64_bool_has_v1(h, 1)} h2={site_alt_i64_bool_has_v1(h, 2)} hn={site_alt_i64_bool_has_v1(h, -5)} h9={site_alt_i64_bool_has_v1(h, 9)}"
+    site_alt_i64_bool_set_v1(h, 1, false)
+    out = out + " | overwrite len={site_alt_i64_bool_len_v1(h)}"
+    var i = 0
+    while i < 300:
+        site_alt_i64_bool_set_v1(h, i * 7 - 100, (i % 3 == 0))
+        i = i + 1
+    var present = 0
+    i = -200
+    while i < 2100:
+        if site_alt_i64_bool_has_v1(h, i):
+            present = present + 1
+        i = i + 1
+    out + " | bulk len={site_alt_i64_bool_len_v1(h)} present={present}"
+
+fn parity_arm(policy: text):
+    select(policy)
+    val want = dict_i64_transcript()
+    print("PARITY dict_i64_bool {want}")
+    if policy != "off":
+        val h = site_alt_i64_bool_open_v1(SITE)
+        check("open {policy}", h >= 0)
+        val got = alt_i64_transcript(h)
+        check("i64_bool transcript {policy}", got == want)
+        print("PARITY alt_i64_bool {got}")
+        check("algorithm {policy}", site_alt_i64_bool_algorithm_v1(h) == policy)
+    collection_site_select_clear_v1()
+
+# REQ-COLLALT-05: promote refuses outside a scope and keeps the pools readable after one.
+fn arena_arm(policy: text):
+    if policy == "off":
+        return
+    select(policy)
+    val ib = site_alt_i64_bool_open_v1(SITE)
+    val tt = site_alt_text_text_open_v1(SITE)
+    val outside = site_alt_pools_promote_v1()
+    check("promote outside a scope fails closed", not outside)
+    check("scope begin", transient_scope_begin())
+    site_alt_i64_bool_set_v1(ib, 7, true)
+    site_alt_text_text_set_v1(tt, "k", "v")
+    check("scope pause", transient_scope_pause())
+    val promoted = site_alt_pools_promote_v1()
+    check("scope end", transient_scope_end())
+    check("promote inside a paused scope", promoted)
+    val i64_has = site_alt_i64_bool_has_v1(ib, 7)
+    val text_has = site_alt_text_text_has_v1(tt, "k")
+    check("after scope: i64 key", i64_has)
+    check("after scope: text key", text_has)
+    print("PARITY arena outside={outside} promoted={promoted} i64_has={i64_has} text_has={text_has} lens={site_alt_i64_bool_len_v1(ib)}/{site_alt_text_text_len_v1(tt)}")
+    collection_site_select_clear_v1()
+
+# Cost: ns per point operation. n entries are set once, then read ROUNDS times
+# (one present and one absent key per entry). Ops = n + ROUNDS * 2n.
+fn cost_i64(policy: text, n: i64):
+    select(policy)
+    var hits = 0
+    var start = 0
+    var stop = 0
+    if policy == "off":
+        var d: Dict<i64, bool> = {}
+        start = time_now_nanos()
+        var i = 0
+        while i < n:
+            d[i * 3] = true
+            i = i + 1
+        var r = 0
+        while r < ROUNDS:
+            i = 0
+            while i < n:
+                if d.contains_key(i * 3):
+                    hits = hits + 1
+                if d.contains_key(i * 3 + 1):
+                    hits = hits + 1
+                i = i + 1
+            r = r + 1
+        stop = time_now_nanos()
+    else:
+        val h = site_alt_i64_bool_open_v1(SITE)
+        start = time_now_nanos()
+        var i = 0
+        while i < n:
+            site_alt_i64_bool_set_v1(h, i * 3, true)
+            i = i + 1
+        var r = 0
+        while r < ROUNDS:
+            i = 0
+            while i < n:
+                if site_alt_i64_bool_has_v1(h, i * 3):
+                    hits = hits + 1
+                if site_alt_i64_bool_has_v1(h, i * 3 + 1):
+                    hits = hits + 1
+                i = i + 1
+            r = r + 1
+        stop = time_now_nanos()
+    val ops = n + ROUNDS * 2 * n
+    check("cost i64 {policy} n={n} hits", hits == ROUNDS * n)
+    print("COST policy={policy} key=i64 n={n} ops={ops} total_ns={stop - start} ns_per_op={(stop - start) / ops}")
+    collection_site_select_clear_v1()
+
+fn cost_text(policy: text, n: i64):
+    select(policy)
+    var keys: [text] = []
+    var misses: [text] = []
+    var i = 0
+    while i < n:
+        keys.push("key_{i}")
+        misses.push("miss_{i}")
+        i = i + 1
+    var hits = 0
+    var start = 0
+    var stop = 0
+    if policy == "off":
+        var d: Dict<text, text> = {}
+        start = time_now_nanos()
+        i = 0
+        while i < n:
+            d[keys[i]] = "v"
+            i = i + 1
+        var r = 0
+        while r < ROUNDS:
+            i = 0
+            while i < n:
+                if d.contains_key(keys[i]):
+                    hits = hits + 1
+                if d.contains_key(misses[i]):
+                    hits = hits + 1
+                i = i + 1
+            r = r + 1
+        stop = time_now_nanos()
+    else:
+        val h = site_alt_text_text_open_v1(SITE)
+        start = time_now_nanos()
+        i = 0
+        while i < n:
+            site_alt_text_text_set_v1(h, keys[i], "v")
+            i = i + 1
+        var r = 0
+        while r < ROUNDS:
+            i = 0
+            while i < n:
+                if site_alt_text_text_has_v1(h, keys[i]):
+                    hits = hits + 1
+                if site_alt_text_text_has_v1(h, misses[i]):
+                    hits = hits + 1
+                i = i + 1
+            r = r + 1
+        stop = time_now_nanos()
+    val ops = n + ROUNDS * 2 * n
+    check("cost text {policy} n={n} hits", hits == ROUNDS * n)
+    print("COST policy={policy} key=text n={n} ops={ops} total_ns={stop - start} ns_per_op={(stop - start) / ops}")
+    collection_site_select_clear_v1()
+
+fn main() -> i64:
+    val policy = env_get_or("PROBE_POLICY", "off")
+    print("PROBE policy={policy}")
+    mir_arm(policy, false)
+    mir_arm(policy, true)
+    parity_arm(policy)
+    arena_arm(policy)
+    cost_i64(policy, 8)
+    cost_i64(policy, 300)
+    cost_text(policy, 8)
+    cost_text(policy, 300)
+    print("VERDICT policy={policy} fails={fails}")
+    fails
