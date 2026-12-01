@@ -121,3 +121,17 @@ fn statically_typed_class_argument_still_compiles_directly() {
     .expect("a statically typed Other selects the concrete candidate");
     assert_eq!(run_main(&mir_module), 2);
 }
+
+#[test]
+fn any_argument_with_a_scalar_rival_that_cannot_accept_still_compiles_directly() {
+    // `f(x, n: i64)` beside `f(x, s: text)`, called `f(v, 3)` with `v`
+    // untyped: the `text` overload can never accept the `3`, so the exact
+    // match on the Any slot is unambiguous and must not demote.
+    let flib = "pub fn f(x, n: i64) -> i64:\n    1\n\npub fn f(x, s: text) -> i64:\n    2\n";
+    let mir_module = lower(
+        &[("flib.spl", flib)],
+        "use flib.{f}\n\nfn relay(v) -> i64:\n    f(v, 3)\n\nfn main() -> i64:\n    relay(5)\n",
+    )
+    .expect("the text rival provably rejects the i64 argument");
+    assert_eq!(run_main(&mir_module), 1);
+}

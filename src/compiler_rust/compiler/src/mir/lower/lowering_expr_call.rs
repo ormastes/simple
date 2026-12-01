@@ -1194,8 +1194,8 @@ impl<'a> MirLowerer<'a> {
                     // constant) accepts the arguments, so `kind<T>(v: T)`
                     // beside `kind(o: Other)` takes `kind(Box(..))`. Taken
                     // only when every OTHER same-arity candidate provably
-                    // rejects the call -- some position pairs a concrete class
-                    // argument with a different concrete class parameter -- so
+                    // rejects the call -- some position pairs a concrete
+                    // argument with a parameter of a different kind -- so
                     // the JIT can never pick a body the interpreter's scoring
                     // would not (`f<T>(xs: [T])` beside `f<T>(v: T)` on
                     // `f([1, 2])` falls through to the error and the module
@@ -1209,13 +1209,34 @@ impl<'a> MirLowerer<'a> {
                         ty == TypeId::ANY
                             || matches!(registry.and_then(|r| r.get(ty)), Some(crate::hir::HirType::Any))
                     };
-                    let is_class =
-                        |ty: TypeId| matches!(registry.and_then(|r| r.get(ty)), Some(crate::hir::HirType::Struct { .. }));
+                    // The runtime kind a value of a concrete type always has,
+                    // for the kinds the interpreter's scoring
+                    // (`value_type_matches_name`) never crosses: a class (by
+                    // identity), a number (int and float grouped, so no
+                    // numeric widening is assumed away), text, bool. `None`
+                    // (Any, arrays, generics, traits, ...) never rejects.
+                    #[derive(PartialEq)]
+                    enum Kind {
+                        Class(TypeId),
+                        Num,
+                        Text,
+                        Bool,
+                    }
+                    let kind = |ty: TypeId| match registry.and_then(|r| r.get(ty)) {
+                        Some(crate::hir::HirType::Struct { .. }) => Some(Kind::Class(ty)),
+                        Some(crate::hir::HirType::Int { .. } | crate::hir::HirType::Float { .. }) => Some(Kind::Num),
+                        Some(crate::hir::HirType::String) => Some(Kind::Text),
+                        Some(crate::hir::HirType::Bool) => Some(Kind::Bool),
+                        _ => None,
+                    };
+                    // Some position pairs a concrete argument with a
+                    // parameter of a different concrete kind, so the
+                    // interpreter can never pick this candidate either.
                     let provably_rejects = |param_tys: &[TypeId]| {
-                        param_tys
-                            .iter()
-                            .zip(&arg_tys)
-                            .any(|(p, a)| p != a && is_class(*p) && is_class(*a))
+                        param_tys.iter().zip(&arg_tys).any(|(p, a)| match (kind(*p), kind(*a)) {
+                            (Some(pk), Some(ak)) => pk != ak,
+                            _ => false,
+                        })
                     };
                     // Every OTHER same-arity candidate provably rejects the
                     // call (see `provably_rejects`).
