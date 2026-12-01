@@ -7190,3 +7190,14 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Pin:** `test/01_unit/browser_engine/marker_pen_phase_chrome159_spec.spl`
   (AC-1 summaries at 16/20/24/13 px, AC-2 ol markers at 16/20 px plus li
   text guards). Base 0/2 (AC-1: 12 of 16 windows off, AC-2: 7 of 12), head 2/2.
+- **Result** (base 151b7911bc9, interim seed f43f68c218e, interpreter, tol 8
+  vs `--disable-gpu` Chrome): 3840x2160 cpu_simd and vulkan alike, overview
+  137 -> 20 px, forms-media 264 -> 10 px; 900x760 1x the same counts (rows
+  lowered to 0.00); dpr4 overview 1582 -> 1122, dpr4 forms-media unchanged
+  (6535). The other six pages are byte-identical to base in all four lanes.
+  4K warm fast3 (6 frames x 3 rounds, order alternated, host load ~40):
+  overview 1136 -> 1154 ms, forms-media 3943 -> 4012 ms, within noise.
+- **Trap: a 4K catalog page here renders in 6-15 s under the interpreter**;
+  the slow part of the official gate is the pure-Simple differ, not the
+  render. A Node differ over `--screenshot` PNGs (zlib inflate + unfilter)
+  is enough for side-by-side work.
