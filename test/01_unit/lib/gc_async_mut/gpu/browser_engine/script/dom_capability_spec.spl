@@ -7,6 +7,7 @@ use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
 use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
     DomCapabilityContext, DomCapabilitySet,
     DOM_OP_GET_ATTRIBUTE, DOM_OP_SET_ATTRIBUTE, DOM_OP_REMOVE_ATTRIBUTE,
+    DOM_OP_GET_TEXT, DOM_OP_SET_TEXT, DOM_OP_INSERT_CHILD, DOM_OP_REMOVE_CHILD,
     DOM_AUTHORITY_READ, DOM_AUTHORITY_MUTATE, dom_op_authority
 }
 use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
@@ -187,3 +188,132 @@ describe "SimpleScript VM: no mutation path bypasses the DOM capability":
         val inp = be_dom_find_by_id(vm.dom, "inp").unwrap()
         expect(be_dom_get_attr(inp, "value")).to_equal("w")
         expect(be_dom_has_attr(inp, "disabled")).to_equal(true)
+
+fn _dc_list() -> BeDomNode:
+    val root = html_tree_builder_build("<html><body><ul id='list'><li id='a'>A</li><li id='b'>B</li></ul></body></html>")
+    be_dom_find_by_id(root, "list").unwrap()
+
+describe "DomCapabilityContext text operations":
+    it "declares authority for text and tree operations":
+        expect(dom_op_authority(DOM_OP_GET_TEXT)).to_equal(DOM_AUTHORITY_READ)
+        expect(dom_op_authority(DOM_OP_SET_TEXT)).to_equal(DOM_AUTHORITY_MUTATE)
+        expect(dom_op_authority(DOM_OP_INSERT_CHILD)).to_equal(DOM_AUTHORITY_MUTATE)
+        expect(dom_op_authority(DOM_OP_REMOVE_CHILD)).to_equal(DOM_AUTHORITY_MUTATE)
+
+    it "reads text content with read authority and refuses without":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        expect(ctx.get_text(_dc_node())).to_equal("x")
+        var none = DomCapabilityContext.new(DomCapabilitySet.none())
+        expect(none.get_text(_dc_node())).to_equal("")
+        expect(none.denied).to_equal("dom-capability-denied: textContent")
+
+    it "replaces an element's children with one text node and records it":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val next = ctx.set_text(list, "plain", 9001)
+        expect(be_dom_get_text_content(next)).to_equal("plain")
+        expect(next.children.len()).to_equal(1)
+        expect(next.children[0].node_id).to_equal(9001)
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_SET_TEXT)
+        expect(ctx.mutations[0].node_id).to_equal(list.node_id)
+
+    it "records nothing when the text is already the only child":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val node = _dc_node()
+        val old_child_id = node.children[0].node_id
+        val next = ctx.set_text(node, "x", 9002)
+        expect(next.children[0].node_id).to_equal(old_child_id)
+        expect(ctx.mutations.len()).to_equal(0)
+
+    it "empties an element when the text is empty":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val next = ctx.set_text(_dc_node(), "", 9003)
+        expect(next.children.len()).to_equal(0)
+        expect(ctx.mutations.len()).to_equal(1)
+
+    it "refuses a text write without mutate authority":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val next = ctx.set_text(_dc_node(), "changed", 9004)
+        expect(be_dom_get_text_content(next)).to_equal("x")
+        expect(ctx.mutations.len()).to_equal(0)
+        expect(ctx.denied).to_equal("dom-capability-denied: textContent")
+
+describe "DomCapabilityContext tree operations":
+    it "appends a child, sets its parent and records parent and child handles":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val item = BeDomNode.text_node(9100, "C")
+        val next = ctx.insert_child(list, item, -1)
+        expect(next.children.len()).to_equal(3)
+        expect(next.children[2].node_id).to_equal(9100)
+        expect(next.children[2].parent_id).to_equal(list.node_id)
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_INSERT_CHILD)
+        expect(ctx.mutations[0].node_id).to_equal(list.node_id)
+        expect(ctx.mutations[0].related_id).to_equal(9100)
+
+    it "inserts before a reference child and appends when the reference is not a child":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val b_id = list.children[1].node_id
+        val before_b = ctx.insert_child(list, BeDomNode.text_node(9101, "X"), b_id)
+        expect(before_b.children[1].node_id).to_equal(9101)
+        expect(before_b.children[2].node_id).to_equal(b_id)
+        val appended = ctx.insert_child(list, BeDomNode.text_node(9102, "Y"), 777777)
+        expect(appended.children[2].node_id).to_equal(9102)
+
+    it "removes a child and records it only when it was a child":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val list = _dc_list()
+        val a_id = list.children[0].node_id
+        val next = ctx.remove_child(list, a_id)
+        expect(next.children.len()).to_equal(1)
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_REMOVE_CHILD)
+        expect(ctx.mutations[0].related_id).to_equal(a_id)
+        val again = ctx.remove_child(next, a_id)
+        expect(again.children.len()).to_equal(1)
+        expect(ctx.mutations.len()).to_equal(1)
+
+    it "refuses tree changes without mutate authority":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val list = _dc_list()
+        expect(ctx.insert_child(list, BeDomNode.text_node(9103, "Z"), -1).children.len()).to_equal(2)
+        expect(ctx.denied).to_equal("dom-capability-denied: appendChild")
+        expect(ctx.remove_child(list, list.children[0].node_id).children.len()).to_equal(2)
+        expect(ctx.mutations.len()).to_equal(0)
+
+describe "SimpleScript VM text and tree through the DOM capability":
+    it "publishes records for textContent, appendChild and removeChild":
+        var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm.install_document(html_tree_builder_build("<html><body><ul id='list'><li id='a'>A</li></ul><p id='out'>old</p></body></html>"), true)
+        val ok = vm.execute("val list = document.getElementById(\"list\")\nval out = document.getElementById(\"out\")\nout.textContent = \"new\"\nval li = document.createElement(\"li\")\nlist.appendChild(li)\nlist.removeChild(document.getElementById(\"a\"))\nprint(out.textContent)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["new"])
+        val list = be_dom_find_by_id(vm.dom, "list").unwrap()
+        expect(list.children.len()).to_equal(1)
+        expect(list.children[0].tag_name).to_equal("li")
+        var ops: [i64] = []
+        for m in vm.dom_ctx.mutations:
+            ops.push(m.op_id)
+        expect(ops).to_equal([DOM_OP_SET_TEXT, DOM_OP_INSERT_CHILD, DOM_OP_REMOVE_CHILD])
+        expect(vm.dom_ctx.mutations[1].node_id).to_equal(list.node_id)
+        expect(vm.dom_ctx.mutations[1].related_id).to_equal(list.children[0].node_id)
+
+    it "stops a script that writes text without mutate authority":
+        var vm = _dc_vm()
+        vm.dom_ctx.caps = DomCapabilitySet.read_only()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nprint(box.textContent)\nbox.textContent = \"changed\"\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: dom-capability-denied: DOM mutation")
+        expect(vm.logs).to_equal(["x"])
+        expect(be_dom_get_text_content(be_dom_find_by_id(vm.dom, "box").unwrap())).to_equal("x")
+
+    it "stops a script that appends a child without mutate authority":
+        var vm = _dc_vm()
+        vm.dom_ctx.caps = DomCapabilitySet.read_only()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nbox.appendChild(document.createElement(\"span\"))\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: dom-capability-denied: appendChild")
+        expect(vm.logs).to_equal([])
