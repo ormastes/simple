@@ -53,6 +53,11 @@ fn poll_timeout(future: HostFuture<Result<i64, AsyncError>>) -> text:
 fn worker_thread_id() -> i64:
     thread_current_id()
 
+fn slow_panicking_worker_task() -> i64:
+    thread_sleep(200)
+    panic("cancelled worker boom")
+    0
+
 fn slow_worker_task() -> i64:
     thread_sleep(300)
     7
@@ -322,6 +327,24 @@ describe "async_host shared scenarios":
         expect(next.try_join().unwrap_or(-1)).to_equal(5)
         expect(runtime.worker_budget.in_flight).to_equal(0)
         expect(runtime.worker_budget.detached.len()).to_equal(0)
+
+    it "reaps a cancelled worker whose body panicked without raising into the next task":
+        var runtime = HostRuntime.multi_threaded(1)
+        var doomed = runtime.run_task(slow_panicking_worker_task)
+        runtime.scheduler.run_one()
+        doomed.cancel()
+        runtime.scheduler.run_one()
+        expect(runtime.worker_budget.detached.len()).to_equal(1)
+        thread_sleep(500)
+        val next = runtime.run_task(scenario_task)
+        var steps: i64 = 0
+        while steps < 3000 and not next.is_finished():
+            runtime.scheduler.run_one()
+            steps = steps + 1
+        expect(next.is_finished()).to_be(true)
+        expect(next.try_join().unwrap_or(-1)).to_equal(5)
+        expect(runtime.worker_budget.detached.len()).to_equal(0)
+        expect(runtime.worker_budget.in_flight).to_equal(0)
 
     it "exposes the package facade names":
         val ready: HostFuture<i64> = PackageFuture<i64>.ready(4)
