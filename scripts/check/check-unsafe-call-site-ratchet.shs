@@ -1,0 +1,403 @@
+#!/bin/sh
+# check-unsafe-call-site-ratchet.shs — ratchet: no file under src/ may gain a
+# call to an `@unsafe` function outside an `unsafe` scope granting its
+# declared capabilities (lint unsafe_call_site, UNSAFE-CALL-001).
+#
+# POSIX sh/awk twin of src/compiler/90.tools/lint/rules/unsafe_call_site_rule.spl
+# (no binary needed; the lint costs ~12 s per file, the twin scans all of src/
+# in one pass). Semantics mirrored from the rule:
+#   - callees: top-level `@unsafe(...)` fn / extern fn (and `unsafe extern fn`)
+#     declared in the same file, or imported by `use m.{f, g as h}`,
+#     `use m (f)`, `use m.*` where m resolves (std -> src/lib, numbered
+#     `NN.<seg>` directories, `compiler.core` -> 10.frontend/core) to a file
+#     declaring f `@unsafe`;
+#   - covered: inside `unsafe:` / `danger:` / a header with no `capabilities:`
+#     (grants all), `unsafe(capabilities: [..]):` (grants that list), or the
+#     body of an `@unsafe` fn (grants its list); scopes union; the one-line
+#     `unsafe: expr` form covers the rest of its line;
+#   - not counted: `.name(` method calls, comments, string bodies (string
+#     `{...}` interpolation IS scanned), docstrings, the declaration's own name.
+# Baseline: scripts/check/unsafe_call_site_baseline.txt, "<count> <path>" per
+# file with count > 0. A file whose count exceeds its baseline (absent = 0)
+# FAILs; a lower count is reported as a NOTE (regenerate to tighten).
+#
+# Usage: sh scripts/check/check-unsafe-call-site-ratchet.shs [--root DIR]            (check)
+#        sh scripts/check/check-unsafe-call-site-ratchet.shs --census [--root DIR]   ("<count> <path>")
+#        sh scripts/check/check-unsafe-call-site-ratchet.shs --generate-baseline     (reviewed updates only)
+#        sh scripts/check/check-unsafe-call-site-ratchet.shs --selftest
+# Verdict (last stdout line): PASS — <n> file(s) checked, ... 0 new
+#                             FAIL — ... / ERROR — nothing was checked (<reason>)
+set -u
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
+BASELINE_REL=scripts/check/unsafe_call_site_baseline.txt
+MODE=check
+
+COMMON_AWK='
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
+function interp(s,   out) {
+  out = ""
+  while (match(s, /\{[^{}]*\}/)) { out = out " " substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH) }
+  return out
+}
+function strip(line,   out, rest, ch, rl, lit, rs) {
+  if (line !~ /["'"'"'#]/) return line
+  out = ""; rest = line; ch = ""; rl = 0
+  while (match(rest, /"([^"\\]|\\.)*"|'"'"'([^'"'"'\\]|\\.)*'"'"'|[#"'"'"']/)) {
+    rl = RLENGTH; rs = RSTART
+    if (RSTART > 1) out = out substr(rest, 1, RSTART - 1)
+    ch = substr(rest, RSTART, 1)
+    if (ch == "#") break
+    if (rl == 1) { out = out ch; break }
+    lit = substr(rest, rs, rl)
+    out = out ch (ch == "\"" ? interp(lit) : "") ch
+    rest = substr(rest, rs + rl)
+  }
+  if (ch != "#" && rl != 1) out = out rest
+  return out
+}
+function balance(s,   a, b) { a = gsub(/[(\[]/, "&", s); b = gsub(/[)\]]/, "&", s); return a - b }
+function caps_of(s,   k, o, c, n, parts, i, cap, out) {
+  k = index(s, "capabilities"); if (k == 0) return ""
+  s = substr(s, k); o = index(s, "["); c = index(s, "]")
+  if (o == 0 || c <= o) return ""
+  n = split(substr(s, o + 1, c - o - 1), parts, ",")
+  out = ""
+  for (i = 1; i <= n; i++) { cap = trim(parts[i]); gsub(/"/, "", cap); if (cap != "") out = out (out == "" ? "" : ",") cap }
+  return out
+}
+function fn_name(t,   moved) {
+  moved = 1
+  while (moved) {
+    moved = 0
+    if (t ~ /^(pub\(package\)|pub|export|static|async|unsafe) /) { sub(/^[^ ]+ /, "", t); t = trim(t); moved = 1 }
+  }
+  if (t ~ /^extern /) { t = trim(substr(t, 8)) }
+  if (t ~ /^(fn|me) /) { t = substr(t, 4) } else return ""
+  match(t, /^[A-Za-z0-9_]*/)
+  return substr(t, 1, RLENGTH)
+}
+function tq_count(s) { return gsub(/"""/, "&", s) }
+# Top-level @unsafe declarations of buffered lines L[1..nl] -> D[name]=caps.
+function collect_decls(   i, line, tq, indoc, code, t, pend, pcaps, attr, adepth, name) {
+  indoc = 0; pend = 0; pcaps = ""; attr = ""; adepth = 0
+  for (i = 1; i <= nl; i++) {
+    line = L[i]; tq = (index(line, "\"\"\"") ? tq_count(line) : 0)
+    if (indoc) { if (tq % 2 == 1) indoc = 0; continue }
+    if (tq % 2 == 1) { indoc = 1; continue }
+    if (tq > 0) gsub(/"""[^"]*"""/, "   ", line)
+    code = strip(line); t = trim(code)
+    if (adepth > 0) {
+      attr = attr " " t; adepth += balance(t)
+      if (adepth <= 0 && attr ~ /^@unsafe/) { pend = 1; pcaps = caps_of(attr) }
+      continue
+    }
+    if (t == "") continue
+    if (indent(code) > 0) { pend = 0; continue }
+    if (t ~ /^@/) {
+      attr = t; adepth = balance(t)
+      if (adepth <= 0 && t ~ /^@unsafe/) { pend = 1; pcaps = caps_of(t) }
+      continue
+    }
+    name = fn_name(t)
+    if (name != "" && (pend || t ~ /^(pub )?unsafe extern /)) { D[name] = (pend ? pcaps : ""); DHAS[name] = 1 }
+    pend = 0
+  }
+}
+'
+
+INDEX_AWK='
+BEGIN { print "#unsafe-call-site-index" }
+function module_key(p,   n, seg, i, key, s) {
+  sub(/^\.\//, "", p); sub(/^src\//, "", p); sub(/\.spl$/, "", p)
+  n = split(p, seg, "/")
+  key = ""
+  for (i = 1; i <= n; i++) {
+    s = seg[i]; sub(/^[0-9][0-9]?[0-9]?\./, "", s)
+    if (i == 1 && s == "lib") s = "std"
+    if (i == n && s == "__init__") break
+    key = key (key == "" ? "" : ".") s
+  }
+  return key
+}
+function flush(   name, key, prio) {
+  if (cur == "") return
+  collect_decls()
+  key = module_key(cur); prio = (cur ~ /__init__\.spl$/) ? 1 : 0
+  for (name in D) {
+    print key "\t" prio "\t" name "\t" D[name]
+    if (key ~ /^compiler\.frontend\.core\./) { k2 = key; sub(/^compiler\.frontend\./, "compiler.", k2); print k2 "\t" prio "\t" name "\t" D[name] }
+  }
+  delete D; delete DHAS; nl = 0
+}
+FNR == 1 { flush(); cur = FILENAME }
+{ L[++nl] = $0 }
+END { flush() }
+'
+
+SCAN_AWK='
+function push(ind, caps, all) { sp++; SI[sp] = ind; SC[sp] = caps; SA[sp] = all }
+function scope_caps(h) { return (index(h, "capabilities") ? caps_of(h) : "*") }
+# Missing caps of need ("" = covered); "<scope>" when no scope at all.
+function missing(need, use_inline, icaps,   g, k, any, n, parts, i, out) {
+  any = use_inline; g = ","
+  if (use_inline) { if (icaps == "*") return ""; g = g icaps "," }
+  for (k = 1; k <= sp; k++) { any = 1; if (SC[k] == "*") return ""; g = g SC[k] "," }
+  if (!any) return "<scope>"
+  out = ""; n = split(need, parts, ",")
+  for (i = 1; i <= n; i++) if (index(g, "," parts[i] ",") == 0) out = out parts[i] ","
+  return out
+}
+function use_items(   i, t, body, br, module, buf, open, n, parts, j, item, a, src, loc) {
+  open = 0
+  for (i = 1; i <= nl; i++) {
+    t = trim(strip(L[i]))
+    if (!open) {
+      if (t !~ /^((pub|export) )?use /) continue
+      body = trim(substr(t, index(t, "use ") + 4))
+      if (body ~ /\.\*$/) { import_glob(substr(body, 1, length(body) - 2)); continue }
+      br = index(body, "{"); if (br == 0) br = index(body, "(")
+      if (br == 0) continue
+      module = trim(substr(body, 1, br - 1)); sub(/\.$/, "", module)
+      buf = substr(body, br + 1); open = 1
+    } else buf = buf "," t
+    if (index(buf, "}") || index(buf, ")")) {
+      open = 0; gsub(/[})]/, "", buf)
+      n = split(buf, parts, ",")
+      for (j = 1; j <= n; j++) {
+        item = trim(parts[j]); if (item == "") continue
+        a = index(item, " as ")
+        if (a > 0) { src = trim(substr(item, 1, a - 1)); loc = trim(substr(item, a + 4)) } else { src = item; loc = item }
+        if ((module SUBSEP src) in IDX) { D[loc] = IDX[module, src]; DHAS[loc] = 1 }
+      }
+    }
+  }
+}
+function import_glob(module,   n, parts, j) {
+  if (!(module in NAMES)) return
+  n = split(NAMES[module], parts, " ")
+  for (j = 1; j <= n; j++) if (parts[j] != "") { D[parts[j]] = IDX[module, parts[j]]; DHAS[parts[j]] = 1 }
+}
+function scan(   count, i, line, tq, indoc, code, t, ind, pend, pcaps, htext, hdepth, hind, hattr, name, skip, kw, s, head, b, icaps, icol, rest, off, cn, cs, prev, m, sdepth) {
+  count = 0; sp = 0; indoc = 0; pend = 0; hdepth = 0; sdepth = 0
+  for (i = 1; i <= nl; i++) {
+    line = L[i]; tq = (index(line, "\"\"\"") ? tq_count(line) : 0)
+    if (indoc) { if (tq % 2 == 1) indoc = 0; continue }
+    if (tq % 2 == 1) { indoc = 1; continue }
+    if (tq > 0) gsub(/"""[^"]*"""/, "   ", line)
+    code = strip(line); t = trim(code)
+    if (sdepth > 0) { sdepth += balance(t); continue }
+    if (hdepth > 0) {
+      htext = htext " " t; hdepth += balance(t)
+      if (hdepth <= 0) {
+        if (hattr) { if (htext ~ /^@unsafe/) { pend = 1; pcaps = caps_of(htext) } }
+        else if (t ~ /:$/) push(hind, scope_caps(htext))
+      }
+      continue
+    }
+    if (t == "") continue
+    ind = indent(code)
+    while (sp > 0 && SI[sp] >= ind) sp--
+    if (t ~ /^@/) {
+      hattr = 1; htext = t; hdepth = balance(t)
+      if (hdepth <= 0 && t ~ /^@unsafe/) { pend = 1; pcaps = caps_of(t) }
+      continue
+    }
+    name = fn_name(t); skip = ""
+    if (name != "") {
+      if (pend) push(ind, pcaps)
+      pend = 0
+      b = balance(code); if (b > 0) { sdepth = b; continue }
+      if (t ~ /:$/) continue
+      skip = name
+    }
+    pend = 0
+    icol = 0; icaps = ""
+    if (match(code, /(^|[^A-Za-z0-9_])(unsafe|danger)[:(]/)) {
+      s = RSTART; if (substr(code, s, 6) != "unsafe" && substr(code, s, 6) != "danger") s++
+      head = substr(code, s); b = balance(head)
+      if (b > 0) { hattr = 0; htext = head; hdepth = b; hind = ind; continue }
+      if (t ~ /:$/) { push(ind, scope_caps(head)); continue }
+      icaps = scope_caps(head); icol = s
+    }
+    rest = code; off = 0
+    while (match(rest, /[A-Za-z_][A-Za-z0-9_]*\(/)) {
+      cs = off + RSTART; cn = substr(rest, RSTART, RLENGTH - 1)
+      prev = (cs > 1) ? substr(code, cs - 1, 1) : ""
+      rest = substr(rest, RSTART + RLENGTH); off = cs + RLENGTH - 1
+      if (skip != "" && cn == skip) { skip = ""; continue }
+      if (prev == "." || !(cn in DHAS)) continue
+      m = missing(D[cn], icol > 0 && cs > icol, icaps)
+      if (m != "") count++
+    }
+  }
+  return count
+}
+NR == FNR {
+  if ($0 ~ /^#/) next
+  split($0, f, "\t")
+  if ((f[1] in PRIO) && PRIO[f[1]] < f[2] + 0) next
+  if (!(f[1] in PRIO) || PRIO[f[1]] > f[2] + 0) { PRIO[f[1]] = f[2] + 0; NAMES[f[1]] = "" }
+  IDX[f[1], f[3]] = f[4]; NAMES[f[1]] = NAMES[f[1]] " " f[3]
+  next
+}
+function flush(   c) {
+  if (cur == "") return
+  delete D; delete DHAS
+  collect_decls()
+  use_items()
+  c = 0
+  for (k in DHAS) { c = scan(); break }
+  print c, cur
+  nl = 0
+}
+FNR == 1 { flush(); cur = FILENAME }
+{ L[++nl] = $0 }
+END { flush() }
+'
+
+# census <root> -> "<count> <path>" for every scanned file on stdout
+census() {
+    _root=$1
+    _work=$(mktemp -d "${TMPDIR:-/tmp}/unsafe-call-site.XXXXXX") || return 2
+    (
+        cd "$_root" || exit 2
+        find src -name '*.spl' -not -path '*/vendor/*' 2>/dev/null | LC_ALL=C sort > "$_work/files"
+        [ -s "$_work/files" ] || exit 3
+        # Index only files that declare anything unsafe; scan only files that
+        # mention a declared name (a call or an aliasing import needs the
+        # text). grep exits 1 on no match, which is not an error here.
+        xargs sh -c 'grep -l -E "@unsafe|unsafe extern" "$@"; [ $? -le 1 ]' sh < "$_work/files" > "$_work/decl_files" || exit 2
+        : > "$_work/index"
+        if [ -s "$_work/decl_files" ]; then
+            xargs awk "$COMMON_AWK$INDEX_AWK" < "$_work/decl_files" > "$_work/index" || exit 2
+        fi
+        awk -F'\t' 'NF >= 3 && $3 != "" { print $3 }' "$_work/index" | LC_ALL=C sort -u > "$_work/names"
+        : > "$_work/scan_files"
+        if [ -s "$_work/names" ]; then
+            xargs sh -c 'grep -l -w -F -f "$0" "$@"; [ $? -le 1 ]' "$_work/names" < "$_work/files" > "$_work/scan_files" || exit 2
+        fi
+        : > "$_work/counts"
+        if [ -s "$_work/scan_files" ]; then
+            xargs awk "$COMMON_AWK$SCAN_AWK" "$_work/index" < "$_work/scan_files" > "$_work/counts" || exit 2
+        fi
+        # Unscanned files have 0 sites; list them so the census is complete.
+        awk 'NR == FNR { seen[$2] = 1; print; next } !($0 in seen) { print 0, $0 }' "$_work/counts" "$_work/files"
+    )
+    _rc=$?
+    rm -rf "$_work"
+    return $_rc
+}
+
+run_check() {
+    _root=$1
+    _out=$(mktemp "${TMPDIR:-/tmp}/unsafe-call-site-out.XXXXXX") || { echo "ERROR — nothing was checked (mktemp failed)"; return 2; }
+    census "$_root" > "$_out"
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then rm -f "$_out"; echo "ERROR — nothing was checked (census exit $_rc)"; return 2; fi
+    _files=$(wc -l < "$_out" | tr -d ' ')
+    if [ "${_files:-0}" -eq 0 ]; then rm -f "$_out"; echo "ERROR — nothing was checked (0 files)"; return 2; fi
+    _base="$_root/$BASELINE_REL"
+    if [ ! -f "$_base" ]; then rm -f "$_out"; echo "ERROR — nothing was checked (missing $BASELINE_REL)"; return 2; fi
+    awk -v files="$_files" '
+        NR == FNR { if ($0 !~ /^#/ && NF == 2) B[$2] = $1 + 0; next }
+        { c = $1 + 0; total += c; b = ($2 in B) ? B[$2] : 0
+          if (c > b) { bad = bad " " $2 "(" b "->" c ")"; nbad++ }
+          else if (c < b) { low++ } }
+        END {
+          if (low > 0) printf "NOTE — %d file(s) below baseline; regenerate to tighten\n", low > "/dev/stderr"
+          if (nbad > 0) { printf "FAIL — %d file(s) checked, %d violation(s) total, %d file(s) gained UNSAFE-CALL-001 site(s):%s\n", files, total, nbad, bad; exit 1 }
+          printf "PASS — %d file(s) checked, %d grandfathered UNSAFE-CALL-001 site(s), 0 new\n", files, total }
+    ' "$_base" "$_out"
+    _rc=$?
+    rm -f "$_out"
+    return $_rc
+}
+
+selftest() {
+    _st=$(mktemp -d "${TMPDIR:-/tmp}/unsafe-call-site-st.XXXXXX") || return 2
+    mkdir -p "$_st/src/lib/raw" "$_st/src/app" "$_st/scripts/check"
+    cat > "$_st/src/lib/raw/peek.spl" <<'EOF'
+@unsafe(reason: "raw read", capabilities: [ffi, raw_ptr])
+@representation_boundary(kind: "ffi", capabilities: ["mmio"])
+pub fn raw_word(buf: i64) -> i64:
+    0
+pub fn safe_word(buf: i64) -> i64:
+    0
+EOF
+    # expected 6: safe call, interpolated call, missing-cap scope, alias call
+    # after its block, extern call, call in a multi-line-signature safe fn
+    cat > "$_st/src/app/user.spl" <<'EOF'
+use std.raw.peek.{raw_word, safe_word, raw_word as rw}
+@unsafe(reason: "abi", capabilities: [ffi])
+extern fn rt_peek(p: i64) -> i64
+fn main(o: Obj):
+    print raw_word(0)
+    print "{raw_word(1)}"
+    print safe_word(0)
+    print o.raw_word(0)
+    # raw_word(0)
+    print "raw_word(0)"
+    unsafe(capabilities: [ffi]):
+        print raw_word(2)
+    unsafe(reason: "x", capabilities: [raw_ptr, ffi]):
+        print raw_word(3)
+        val f = \x: rw(x)
+    unsafe:
+        print rw(4)
+    print rw(5)
+    val w = unsafe: raw_word(6)
+    print rt_peek(0)
+@unsafe(reason: "wrap", capabilities: [ffi, raw_ptr])
+fn wrap() -> i64:
+    raw_word(7)
+@unsafe(reason: "wrap2", capabilities: [ffi, raw_ptr])
+fn wrap2(
+    a: i64
+) -> i64:
+    raw_word(a)
+fn safe2(
+    a: i64
+) -> i64:
+    raw_word(a)
+EOF
+    printf '6 src/app/user.spl\n' > "$_st/scripts/check/unsafe_call_site_baseline.txt"
+    _got=$(census "$_st" | awk '$2 == "src/app/user.spl" { print $1 }')
+    _fail=""
+    [ "$_got" = "6" ] || _fail="$_fail census=$_got(expected 6)"
+    _v=$(run_check "$_st" 2>/dev/null | tail -1)
+    case "$_v" in PASS*) ;; *) _fail="$_fail at-baseline:$_v" ;; esac
+    printf 'fn more():\n    print raw_word(9)\n' >> "$_st/src/lib/raw/peek.spl"
+    _v=$(run_check "$_st" 2>/dev/null | tail -1)
+    case "$_v" in FAIL*peek.spl*) ;; *) _fail="$_fail new-site:$_v" ;; esac
+    rm -rf "$_st"
+    if [ -n "$_fail" ]; then echo "selftest FAILED:$_fail" >&2; return 1; fi
+    return 0
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --root) ROOT=${2:-}; shift 2 ;;
+        --census) MODE=census; shift ;;
+        --generate-baseline) MODE=generate; shift ;;
+        --selftest) MODE=selftest; shift ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+        *) echo "ERROR — nothing was checked (unknown argument: $1)"; exit 2 ;;
+    esac
+done
+
+if ! selftest; then echo "ERROR — nothing was checked (selftest failed)"; exit 2; fi
+case "$MODE" in
+    selftest) echo "PASS — selftest (census, at-baseline, new-site fixtures)"; exit 0 ;;
+    census) census "$ROOT" | awk '$1 > 0' | LC_ALL=C sort -k2; exit 0 ;;
+    generate)
+        _tmp=$(mktemp "${TMPDIR:-/tmp}/unsafe-call-site-gen.XXXXXX") || exit 2
+        census "$ROOT" > "$_tmp" || { rm -f "$_tmp"; echo "ERROR — nothing was checked (census failed)"; exit 2; }
+        { echo "# UNSAFE-CALL-001 ratchet baseline: <count> <path>; regenerate only for reviewed decreases."
+          awk '$1 > 0' "$_tmp" | LC_ALL=C sort -k2; } > "$ROOT/$BASELINE_REL"
+        rm -f "$_tmp"
+        echo "PASS — baseline written: $(grep -vc '^#' "$ROOT/$BASELINE_REL") file(s)"; exit 0 ;;
+    *) run_check "$ROOT"; exit $? ;;
+esac

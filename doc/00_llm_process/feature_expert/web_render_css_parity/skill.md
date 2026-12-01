@@ -1,6 +1,8 @@
 (numbers pending: re-measured against Chrome 159 — see the baseline file)
 # Web Render CSS Parity Feature Expert
 
+**Script, VM, JIT or web-text work is out of scope here — read first:** [simple_web_shared_execution](../simple_web_shared_execution/skill.md).
+
 ## Role
 
 Own feature-specific process knowledge for pushing the pure-Simple Web software
@@ -7297,3 +7299,50 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   memo inside the pen walk was NOT built — open.
 - `text-decoration-skip-ink: initial` is `auto` (spec AC-7: a `none` parent
   with an `initial` child cuts).
+
+## 2026-12-01 — 1x `<summary>` text pen and `<ol>` marker pen keep Chrome's fraction (`work/web-summary-ol-20261201`)
+
+- **Symptom (3840x2160, DPR 1, vs `--disable-gpu` Chrome).** forms-media: 254 px
+  in the `Disclosure widget` row; overview: 117 px on the `1.` / `2.` markers.
+  Neither is an offset of the whole run. Only `o`, `w` and `g` of the label
+  moved (+0.24 px), and only the digit of `1.` moved (-0.24 px) while the `.`
+  matched to 0.01 px. A whole-glyph move of ~0.25 px with its neighbours
+  untouched is a quarter-phase (LCD subpixel) flip: the run's fractional pen
+  is a little off, and only glyphs whose exact pen sits near a phase boundary
+  change cell.
+- **Method.** Per-glyph LCD ink centroid (R/G/B at x + 1/6, 1/2, 5/6, weight
+  255 - channel) per Chrome ink run in a row band. A flip shows as 200-250
+  milli; glyphs placed alike agree within 35 milli. The pixel count alone
+  ("254 px off") does not say which.
+- **`<summary>` (layout_engine, k = 1).** Chrome starts the text at
+  trunc64(0.66em) + trunc64(0.4em) = 16.9375 px (20: 21.1875, 24: 25.421875,
+  13: 13.765625). k = 1 kept the whole-px round (17 / 21 / 25 / 14) and
+  carried no rest, so the label pen was +0.0625 / -0.19 / -0.42 / +0.23 px
+  off. Now `summary_err` = `summary_marker_inline_milli_k1` (rounded UP, so a
+  LayoutUnit tie does not land under itself) - 17000 rides the first line's
+  pen; the box stays at 17 (`details_summary_rendering_spec` pins it).
+- **`<ol>` (paint_layout `_html_draw_ir_list_marker_commands`).** Chrome
+  sizes the outside marker by the LayoutUnit-CEILED width of `"N. "` and ends
+  it on the content edge: 16 px 17.7890625 -> 17.796875, so the pen is
+  content - 17.797. Simple started at content - 18 (the command's whole-px
+  width). The marker command now carries `pen-origin-milli` = whole width -
+  ceiled exact width (grid 1/(64k) px). Limit: the content edge is taken as a
+  whole px; an `<ol>` whose li content edge is fractional (a flex item after
+  fractional content) still misses that fraction.
+- **Trap:** an absolutely positioned `<details>` with no width wraps
+  `Disclosure widget` onto two lines in Simple (Chrome: one line). The spec
+  sets `width:380px`; TODO 546.
+- **Pin:** `test/01_unit/browser_engine/marker_pen_phase_chrome159_spec.spl`
+  (AC-1 summaries at 16/20/24/13 px, AC-2 ol markers at 16/20 px plus li
+  text guards). Base 0/2 (AC-1: 11 of 16 windows off, AC-2: 6 of 12), head 2/2.
+- **Result** (base 151b7911bc9, interim seed f43f68c218e, interpreter, tol 8
+  vs `--disable-gpu` Chrome): 3840x2160 cpu_simd and vulkan alike, overview
+  137 -> 20 px, forms-media 264 -> 10 px; 900x760 1x the same counts (rows
+  lowered to 0.00); dpr4 overview 1582 -> 1122, dpr4 forms-media unchanged
+  (6535). The other six pages are byte-identical to base in all four lanes.
+  4K warm fast3 (6 frames x 3 rounds, order alternated, host load ~40):
+  overview 1136 -> 1154 ms, forms-media 3943 -> 4012 ms, within noise.
+- **Trap: a 4K catalog page here renders in 6-15 s under the interpreter**;
+  the slow part of the official gate is the pure-Simple differ, not the
+  render. A Node differ over `--screenshot` PNGs (zlib inflate + unfilter)
+  is enough for side-by-side work.
