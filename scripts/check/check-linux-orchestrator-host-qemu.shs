@@ -33,6 +33,9 @@ set -eu
 #   ORCH_UBUNTU_RELEASE=24.04  ORCH_IMAGE_URL / ORCH_SHA256SUMS_URL override
 #   ORCH_SRC_REV=HEAD          git rev whose source subset --run-specs ships to the guest
 #   ORCH_SPEC_TIMEOUT=3600     per-spec wall timeout in the guest (124 => ERROR)
+#   ORCH_SCV_PRESEED=0         1 = seed one SCV chunk before the first guest run (P4 workaround)
+#   ORCH_NO_COVER_CHECK=0      1 = run specs with --no-cover-check (diagnostic; never a row result)
+#   BIN's sibling lib/ (RUNPATH $ORIGIN/lib) is shipped to the guest next to BIN when present.
 #
 # Known limit, stated rather than hidden: the provision-startup preflight
 # requires the installed Host unit's MainPID to be the spec process itself.
@@ -462,22 +465,47 @@ do_run_specs() {
     qemu-img create -q -f qcow2 -F qcow2 -b "$PROVISIONED" "$RUN_OVERLAY" || run_error "run overlay create failed"
     do_start "$RUN_OVERLAY"
     ssh_vm "sudo test -f $MARKER" || run_error "run overlay is not provisioned"
-    # Repo layout in the guest: /opt/simple/src/bin/simple next to src/ and test/.
-    ssh_vm 'sudo rm -rf /opt/simple/src && sudo install -d -o "$(id -un)" -m 0755 /opt/simple/src /opt/simple/src/bin' \
+    # Repo layout in the guest: /opt/simple/checkout/bin/simple next to src/ and test/.
+    # The root must not be named `src`: module path derivation keys on the first `/src/`
+    # segment (doc/08_tracking/bug/module_path_derivation_src_named_checkout_root_2026-12-01.md).
+    ssh_vm 'sudo rm -rf /opt/simple/checkout && sudo install -d -o "$(id -un)" -m 0755 /opt/simple/checkout /opt/simple/checkout/bin' \
         || run_error "guest source dir setup failed"
-    ssh_vm 'cat > /opt/simple/src/bin/simple && chmod 0755 /opt/simple/src/bin/simple' < "$bin" || run_error "binary transfer failed"
+    ssh_vm 'cat > /opt/simple/checkout/bin/simple && chmod 0755 /opt/simple/checkout/bin/simple' < "$bin" || run_error "binary transfer failed"
+    # A binary linked with RUNPATH $ORIGIN/lib carries its shared libraries in a sibling lib/.
+    bin_dir=$(dirname "$bin")
+    if [ -d "${bin_dir}/lib" ]; then
+        tar -C "$bin_dir" -cf - lib | ssh_vm 'tar -xf - -C /opt/simple/checkout/bin' || run_error "lib dir transfer failed"
+        (cd "$bin_dir" && sha256sum lib/*) | sed 's/^/# lib sha256=/' >> "$RUN_OUT"
+    fi
     paths=""
     for p in src/lib src/app src/compiler src/compositions test/fixtures test/03_system/app/orchestrator \
-             test/03_system/app/container test/03_system/tools config VERSION; do
+             test/03_system/app/container test/03_system/tools config VERSION \
+             examples/10_tooling/trace32_tools; do
+        # examples/10_tooling/trace32_tools: target of the src/app/{cmm_lsp,mcp_t32,t32_cli,t32_lsp_mcp}
+        # symlinks; a dangling one fails SCV admission (directory-alias-inventory-invalid).
         git -C "$ROOT_DIR" cat-file -e "${src_sha}:$p" 2>/dev/null && paths="$paths $p"
     done
     # shellcheck disable=SC2086
     git -C "$ROOT_DIR" archive --format=tar "$src_sha" -- $paths \
-        | ssh_vm 'tar -xf - -C /opt/simple/src' || run_error "source subset transfer failed"
-    ssh_vm 'sudo chown -R root:root /opt/simple/src'
-    ldd_missing=$(ssh_vm 'ldd /opt/simple/src/bin/simple 2>&1 | grep "not found" || true')
+        | ssh_vm 'tar -xf - -C /opt/simple/checkout' || run_error "source subset transfer failed"
+    ssh_vm 'sudo chown -R root:root /opt/simple/checkout'
+    # SCV admission refuses a source root that is not a git repository
+    # (`source-inventory-root-not-git`), so the shipped subset is committed in the guest.
+    ssh_vm 'command -v git >/dev/null' || run_error "git missing in guest"
+    ssh_vm "sudo sh -c 'cd /opt/simple/checkout && git init -q && git add -A -- . \":!bin\" && \
+        git -c user.name=orch-guest -c user.email=orch-guest@localhost commit -q -m \"source subset $src_sha\"'" \
+        || run_error "guest source git commit failed"
+    # ORCH_SCV_PRESEED=1 (default off): seed one chunk into the empty SCV chunk store
+    # before the first run. Workaround for doc/08_tracking/bug/scv_first_chunk_staging_removed_p4_2026-12-01.md.
+    if [ "${ORCH_SCV_PRESEED:-0}" = 1 ]; then
+        printf '# ORCH_SCV_PRESEED=1: src/app/__init__.spl chunk pre-seeded (workaround)\n' >> "$RUN_OUT"
+        ssh_vm "sudo sh -c 'cd /opt/simple/checkout && d=build/scv/objects/chunks && mkdir -p \$d && \
+            h=\$(sha256sum src/app/__init__.spl | cut -c1-64) && cp src/app/__init__.spl \$d/sha256_\$h.blob && \
+            chmod 0444 \$d/sha256_\$h.blob'" || run_error "SCV chunk pre-seed failed"
+    fi
+    ldd_missing=$(ssh_vm 'ldd /opt/simple/checkout/bin/simple 2>&1 | grep "not found" || true')
     [ -z "$ldd_missing" ] || run_error "binary has missing shared libraries in guest: $ldd_missing"
-    ssh_vm 'cd /opt/simple/src && sudo timeout 120 bin/simple --version' >> "$RUN_OUT" 2>&1 \
+    ssh_vm 'cd /opt/simple/checkout && sudo timeout 120 bin/simple --version' >> "$RUN_OUT" 2>&1 \
         || run_error "binary --version failed in guest"
     # Signed fixtures and installed profiles from the canonical encoders (todos 481-487): the three
     # /etc/simple/container profiles and engine-policy.sdn from this guest's machine-id, service UID/GID,
@@ -494,7 +522,7 @@ do_run_specs() {
     if git -C "$ROOT_DIR" cat-file -e "${src_sha}:$sgen" 2>/dev/null; then
         sgen_out=$(ssh_vm "sudo sh -c 'F=/srv/simple-fixture; SVC=simple-host; rm -f \$F/key-store/*.pem; \
             install -d -o root -g root -m 0700 \$F/host-root; \
-            cd /opt/simple/src && SIMPLE_ORCH_FIXTURE_KEY_STORE=\$F/key-store \
+            cd /opt/simple/checkout && SIMPLE_ORCH_FIXTURE_KEY_STORE=\$F/key-store \
             SIMPLE_ORCH_FIXTURE_DISPATCH_ROOT=\$F/machine-parent/dispatch SIMPLE_ORCH_FIXTURE_HOST_ROOT=\$F/host-root \
             SIMPLE_ORCH_FIXTURE_MACHINE_PARENT=\$F/machine-parent SIMPLE_ORCH_FIXTURE_INPUT_DIR=\$F/input \
             SIMPLE_ORCH_FIXTURE_PROVIDER_DIGEST=\$(sha256sum \$(command -v podman) | cut -d\" \" -f1) \
@@ -503,8 +531,8 @@ do_run_specs() {
             SIMPLE_ORCH_FIXTURE_SERVICE_NAME=\$SVC SIMPLE_ORCH_FIXTURE_SERVICE_UID=\$(id -u \$SVC) \
             SIMPLE_ORCH_FIXTURE_SERVICE_GID=\$(id -g \$SVC) SIMPLE_ORCH_FIXTURE_PODMAN_PATH=\$(command -v podman) \
             SIMPLE_ORCH_FIXTURE_PODMAN_SHA256=\$(sha256sum \$(command -v podman) | cut -d\" \" -f1) \
-            SIMPLE_ORCH_FIXTURE_BROKER_PATH=/opt/simple/src/bin/simple \
-            SIMPLE_ORCH_FIXTURE_BROKER_SHA256=\$(sha256sum /opt/simple/src/bin/simple | cut -d\" \" -f1) \
+            SIMPLE_ORCH_FIXTURE_BROKER_PATH=/opt/simple/checkout/bin/simple \
+            SIMPLE_ORCH_FIXTURE_BROKER_SHA256=\$(sha256sum /opt/simple/checkout/bin/simple | cut -d\" \" -f1) \
             SIMPLE_ORCH_FIXTURE_PODMAN_VERSION=\$(podman --version | awk '\''{print \$3}'\'') \
             SIMPLE_ORCH_FIXTURE_PARTITION_CGROUP=/sys/fs/cgroup/system.slice \
             SIMPLE_ORCH_FIXTURE_RUN_ROOT=$GUEST_RUN_ROOT \
@@ -518,6 +546,7 @@ do_run_specs() {
         # The generator always ends with `FIXTURE DONE`; without it (crash, timeout) the run is a FAIL.
         printf '%s\n' "$sgen_out" | grep -q '^FIXTURE DONE$' || {
             printf 'FAIL signed-fixture generator did not finish (no FIXTURE DONE line)\n' | tee -a "$RUN_OUT"
+            printf '%s\n' "$sgen_out" | grep -v -E 'progress|^\[build\]' | tail -n 8 | sed 's/^/# signed-fixture-gen tail: /' >> "$RUN_OUT"
             gen_fail=$((gen_fail + 1)); }
     fi
     printf '# profiles: %s\n' "$(ssh_vm 'ls -l /etc/simple/container 2>&1 | tr "\n" " "')" >> "$RUN_OUT"
@@ -528,7 +557,7 @@ do_run_specs() {
     guest_podman_live_script | ssh_vm 'sudo sh -s' >> "$RUN_OUT" 2>&1 || run_error "podman-live pull failed"
     gen=test/fixtures/container/podman_live_launch_template_gen.spl
     if git -C "$ROOT_DIR" cat-file -e "${src_sha}:$gen" 2>/dev/null; then
-        tpl_out=$(ssh_vm "sudo sh -c 'cd /opt/simple/src && SIMPLE_PODMAN_LIVE_RUN_ROOT=$GUEST_RUN_ROOT timeout 600 bin/simple run $gen 2>&1'" || true)
+        tpl_out=$(ssh_vm "sudo sh -c 'cd /opt/simple/checkout && SIMPLE_PODMAN_LIVE_RUN_ROOT=$GUEST_RUN_ROOT timeout 600 bin/simple run $gen 2>&1'" || true)
         printf '%s\n' "$tpl_out" | sed 's/^/# template-gen: /' >> "$RUN_OUT"
         printf '%s\n' "$tpl_out" | grep -q '^TEMPLATE OK ' || printf '# template-gen: no TEMPLATE OK line; podman live spec will report BLOCKED\n' >> "$RUN_OUT"
     fi
@@ -541,13 +570,20 @@ do_run_specs() {
     ssh_vm "sudo cat $GUEST_CFG" | sed 's/^/# config: /' >> "$RUN_OUT"
     logs="${VM_DIR}/last-run-logs"; rm -rf "$logs"; mkdir -p "$logs"
     nfail=$gen_fail; nerr=0; nblock=0; npass=0
+    # ORCH_NO_COVER_CHECK=1 (default off, diagnostic only): pass --no-cover-check so a spec without a
+    # `# @cover` header executes instead of stopping at the runner's cover admission.
+    cover_flag=""
+    if [ "${ORCH_NO_COVER_CHECK:-0}" = 1 ]; then
+        cover_flag="--no-cover-check"
+        printf '# ORCH_NO_COVER_CHECK=1: specs run with --no-cover-check (diagnostic, cover gate disabled)\n' >> "$RUN_OUT"
+    fi
     for spec in $SPECS; do
         name=$(basename "$spec" .spl); glog="/var/log/simple-spec-${name}.log"
         if ! git -C "$ROOT_DIR" cat-file -e "${src_sha}:$spec" 2>/dev/null; then
             printf 'ERROR %s NOT IN SOURCE %s\n' "$spec" "$src_sha" | tee -a "$RUN_OUT"; nerr=$((nerr+1)); continue
         fi
-        ssh_vm "sudo sh -c 'cd /opt/simple/src && \
-            timeout ${ORCH_SPEC_TIMEOUT:-3600} bin/simple test $spec --verbose > $glog 2>&1; echo rc=\$? >> $glog'" || true
+        ssh_vm "sudo sh -c 'cd /opt/simple/checkout && \
+            timeout ${ORCH_SPEC_TIMEOUT:-3600} bin/simple test $spec --verbose $cover_flag > $glog 2>&1; echo rc=\$? >> $glog'" || true
         ssh_vm "sudo cat $glog" > "${logs}/${name}.log" 2>/dev/null || true
         status=$(classify_spec_log < "${logs}/${name}.log")
         verdict=$(grep -h 'SPEC FILE VERDICT' "${logs}/${name}.log" | tail -1 || true)

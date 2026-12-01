@@ -268,9 +268,9 @@ All evidence below comes from the Rust seed interpreter. It is diagnostic only a
 | Row | Owner | Prerequisite | Resume |
 | --- | --- | --- | --- |
 | Native runner qualification | Bootstrap owner | Source-matched self-hosted CLI deployed. Stage-2 verification of `06ba866385d5`: `compiler_cli_build` TIMEOUT (21603 s), `test_runner_build` FAIL at library-unit packaging, still failing on `3dd00937c329`, which contains the `9acdac6f849` workaround; the CLI build there failed with `FILE-WORKER-E-CLOSURE-INCOMPLETE` (`doc/08_tracking/bug/stage2_test_runner_libunit_project_name_missing_2026-11-27.md`) | `sh scripts/bootstrap/bootstrap-from-scratch.sh`, then `sh scripts/check/run-orchestrator-native-qualification.shs bin/simple` (runs every listed spec, the SSH round trip and the guest wrapper; verdicts in `build/orch-native-qual/last-run.txt`) |
-| Enrolled Linux Host (provision, startup, V6 attach, installer) | Linux host operator (root) + bootstrap owner | `/etc/simple/container` profiles, a systemd unit with `Delegate=yes`, protected key and credential stores, the six `SIMPLE_LINUX_PROVISION_ACCEPTANCE_*` variables, `SIMPLE_LINUX_ATTACH_V6_READY`, `SIMPLE_LINUX_SERVICE_INSTALL_FIXTURE_PARENT`, per `continuation_20261116/verify_queue/linux_fixture_preflight.md` | `sh scripts/check/run-orchestrator-native-qualification.shs --only cited --no-guest <self-hosted simple>` runs these three with the other cited specs and reports their unset-fixture state as `BLOCKED`. With the fixture exported, the same command gives the real verdicts. The dedicated guest run is `sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>`, which the runner calls last when that script exists |
+| Enrolled Linux Host (provision, startup, V6 attach, installer) | Linux host operator (root) + bootstrap owner | `/etc/simple/container` profiles, a systemd unit with `Delegate=yes`, protected key and credential stores, the six `SIMPLE_LINUX_PROVISION_ACCEPTANCE_*` variables, `SIMPLE_LINUX_ATTACH_V6_READY`, `SIMPLE_LINUX_SERVICE_INSTALL_FIXTURE_PARENT`, per `continuation_20261116/verify_queue/linux_fixture_preflight.md` | `sh scripts/check/run-orchestrator-native-qualification.shs --only cited --no-guest <self-hosted simple>` runs these three with the other cited specs and reports their unset-fixture state as `BLOCKED`. With the fixture exported, the same command gives the real verdicts. The dedicated guest run is `sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>`, which the runner calls last when that script exists **2026-12-01, P4 guest: BLOCKED (memory).** See § "Enrolled-Linux-Host guest run, P4 diagnostic (2026-12-01)". |
 | Caret SSH gateway / real remote host | Orchestrator verification | A compiled `simple-orchestrator` peer and the `SIMPLE_CARET_SSH_ACCEPTANCE_*` fixture | `sh scripts/check/run-orchestrator-native-qualification.shs --only ssh --no-guest <self-hosted simple>` (builds the peer, starts and stops the user sshd on 127.0.0.1:2299, generates the `SIMPLE_CARET_SSH_ACCEPTANCE_*` fixture). Add `--peer <compiled simple-orchestrator>` to reuse a peer. A real remote host still needs an operator-supplied fixture and `bin/simple test` on the spec |
-| Shared-API Linux Podman route (workspace, limits, exec/TTY, cleanup) | Container owner (root) | Installed machine policy under `/etc/simple/container` and `/var/lib/simple/container`, an operator-supplied fresh-owner launch template (no in-repo producer), and a registry-pulled `busybox:1.36` (its RepoDigest is the default image; the route pulls it). Live spec authored, not yet run live: `test/03_system/app/container/feature/podman_shared_api_live_spec.spl` (6 cases: workspace bind + read-only, cgroup CPU/memory, workload stdout/exit, primary TTY, label-exact cleanup, pre-effect refusal). Seed 2026-11-27 on this host: rc=6, `outcome=BLOCKED ... executed=6 ... blocked=6`, reason `installed Simple Container machine policy missing: /etc/simple/container`. API gaps: the fresh route's first profile refuses build roots and terminal modes, so the workspace and TTY cases are expected to fail until a workspace or primary TTY is reachable without an admin-signed manifest; secondary exec refuses TTY and needs an issued exec admission; the seed's policy open fails on `gettid` | In the guest VM as root, with the self-hosted binary: `SIMPLE_PODMAN_SMOKE=1 bin/simple test test/03_system/app/container/feature/podman_shared_api_live_spec.spl`. Other inputs default, or come from `/etc/simple/podman-live-spec.env` (`SIMPLE_PODMAN_LIVE_ENV_FILE`): `SIMPLE_PODMAN_LIVE_IMAGE`, `SIMPLE_PODMAN_LIVE_TEMPLATE` (default `/etc/simple/podman-live-launch-template.sdn`), `SIMPLE_PODMAN_LIVE_WORK_ROOT` (default `/var/tmp`) |
+| Shared-API Linux Podman route (workspace, limits, exec/TTY, cleanup) | Container owner (root) | Installed machine policy under `/etc/simple/container` and `/var/lib/simple/container`, an operator-supplied fresh-owner launch template (no in-repo producer), and a registry-pulled `busybox:1.36` (its RepoDigest is the default image; the route pulls it). Live spec authored, not yet run live: `test/03_system/app/container/feature/podman_shared_api_live_spec.spl` (6 cases: workspace bind + read-only, cgroup CPU/memory, workload stdout/exit, primary TTY, label-exact cleanup, pre-effect refusal). Seed 2026-11-27 on this host: rc=6, `outcome=BLOCKED ... executed=6 ... blocked=6`, reason `installed Simple Container machine policy missing: /etc/simple/container`. API gaps: the fresh route's first profile refuses build roots and terminal modes, so the workspace and TTY cases are expected to fail until a workspace or primary TTY is reachable without an admin-signed manifest; secondary exec refuses TTY and needs an issued exec admission; the seed's policy open fails on `gettid` | In the guest VM as root, with the self-hosted binary: `SIMPLE_PODMAN_SMOKE=1 bin/simple test test/03_system/app/container/feature/podman_shared_api_live_spec.spl`. Other inputs default, or come from `/etc/simple/podman-live-spec.env` (`SIMPLE_PODMAN_LIVE_ENV_FILE`): `SIMPLE_PODMAN_LIVE_IMAGE`, `SIMPLE_PODMAN_LIVE_TEMPLATE` (default `/etc/simple/podman-live-launch-template.sdn`), `SIMPLE_PODMAN_LIVE_WORK_ROOT` (default `/var/tmp`) **2026-12-01, P4 guest: BLOCKED (memory).** See § "Enrolled-Linux-Host guest run, P4 diagnostic (2026-12-01)". |
 
 ### Enrolled Linux Host guest VM (how-to, 2026-11-27)
 
@@ -346,6 +346,81 @@ sh scripts/check/check-linux-orchestrator-host-qemu.shs --provision && \
   so a spec whose fixture is still BLOCKED reports BLOCKED rather than FAIL.
 - The installed-Host MainPID case needs the supervised AOT route. Set
   `SIMPLE_HOST_EXEC` to the staged spec executable in a unit drop-in.
+
+### Enrolled-Linux-Host guest run, P4 diagnostic (2026-12-01)
+
+**Binary.** P4 diagnostic, hand-packaged by the Rust seed interpreter. It
+backports #13146, #13194, #13235 and #13266 as `@workaround`.
+
+- Path: `p4-lane-20261130/handlink/final5/rel/simple`
+- sha256: `ca27041ca6a3…`
+- Its `rel/lib/*.so` were shipped beside it (RUNPATH `$ORIGIN/lib`); `libsimple-std.so` sha256 starts `cfb557b6bc8c`.
+
+**Run setup.** Source `release/1.0.0` at `f47ed73a8d1`. The guest is Ubuntu
+24.04 arm64 under KVM, booted through EDK2 pflash, with 8 vCPU and 8G (the
+script's hard cap; it was not raised). Host free memory was 32–85G. Nothing ran
+as root on the host.
+
+| Step | Result |
+| --- | --- |
+| `--smoke` | `PASS — linux-orch-guest up: arch=aarch64 nproc=8 kernel=6.8.0-147-generic efi=yes sudo=nopasswd` |
+| `--provision` | `PASS — linux-orch-guest provisioned` (v4: podman 4.9.3, `simple-host` 950:950, masked podman units, `Delegate=yes` unit, `/etc/simple/container`, `/var/lib/simple/container`, `/etc/simple-host/host.sdn` root:root 0644) |
+| `--prove` | rc=0 (prints proof lines, no PASS line). Unit has no `SIMPLE_*` environment; `podman run --rm busybox:1.36 true: rc=0`; the launch template is absent before `--run-specs` |
+| `--run-specs` (run 3, final) | wrapper `FAIL — pass=0 fail=7 blocked=0 error=0`, rc=1 |
+
+**Row status of record: BLOCKED (memory; P4 interpreter footprint, todo 510).**
+
+- The guest kernel logged three `Out of memory: Killed process … (simple) anon-rss:~7.2 GB` kills during run 3.
+- The host run of the same binary needs about 11.3 GB for a 2-example spec (PR #13305), more than this 8G guest.
+- Every spec below reached `executed=1` and then failed with `Process exited with code 1`. The runner captured no child output.
+- None of these is a product verdict. Do not promote a row on them.
+
+| Spec | Run 3 (`ORCH_SCV_PRESEED=1 ORCH_NO_COVER_CHECK=1`, diagnostic) |
+| --- | --- |
+| signed-fixture generator | `FAIL … no FIXTURE DONE`: `unresolved import 'os.apps.smux.runtime_connection_recovery_v5…' (used in src/app/orchestrator/validation.spl)`. `src/os` is not in the shipped source subset, which is a harness gap |
+| template generator | no `TEMPLATE OK` line (podman live template absent) |
+| `enrolled_host_signed_fixture_spec` | `outcome=ERROR executed=1 failed=1` (child exit 1, 27.9 s) |
+| `host_linux_provision_startup_v3_spec` | `outcome=ERROR executed=1 failed=1` (child exit 1, 33.2 s). The MainPID case also needs the supervised AOT route, which `--run-specs` does not take |
+| `podman_shared_api_live_spec` (row 491) | `outcome=ERROR executed=1 failed=1` |
+| `linux_agent_attachment_v6_spec` | `outcome=ERROR executed=1 failed=1` |
+| `caret_configured_ssh_gateway_spec` | `outcome=ERROR executed=1 failed=1` (child exit 1, 33.1 s) |
+| `linux_service_native_identity_v3_spec` | `outcome=ERROR executed=1 failed=1` |
+
+**Earlier runs.** Each one peeled one layer; the harness fixes for them are in
+the same change.
+
+1. **Run 1.** Every step failed with
+   `SCV-E-ADMISSION: directory-alias-inventory-invalid … 'src/app/cmm_lsp': PATH_IDENTITY_OPEN`.
+   The `src/app/{cmm_lsp,mcp_t32,t32_cli,t32_lsp_mcp}` symlinks point into
+   `examples/10_tooling/trace32_tools`, which was not shipped.
+2. **Run 2.** The guest root was `/opt/simple/src`, so module names derived as
+   `build.scv.snapshots.<rev>.src.*`
+   (`doc/08_tracking/bug/module_path_derivation_src_named_checkout_root_2026-12-01.md`).
+   Five of the six specs stopped at the runner's cover gate:
+   `COVER FILE VERDICT … executed=0 admission_failed=1`, `ABORTED BEFORE EXECUTION`.
+   Only `caret_configured_ssh_gateway_spec` has `# @cover` headers. The other
+   five need them from their owners before any guest verdict counts. Run 3's
+   `ORCH_NO_COVER_CHECK=1` is diagnostic only.
+
+**Harness changes** (`scripts/check/check-linux-orchestrator-host-qemu.shs`):
+
+- ships BIN's sibling `lib/`;
+- `git init`s and commits the guest source, because SCV refuses a non-git root
+  with `source-inventory-root-not-git`;
+- moves the guest root to `/opt/simple/checkout`;
+- ships `examples/10_tooling/trace32_tools`;
+- records the fixture generator's tail on a missing `FIXTURE DONE`;
+- adds two default-off knobs:
+  - `ORCH_SCV_PRESEED=1` works around the P4 empty-chunk-store staging bug,
+    `doc/08_tracking/bug/scv_first_chunk_staging_removed_p4_2026-12-01.md`;
+  - `ORCH_NO_COVER_CHECK=1` is diagnostic.
+
+**Next.**
+
+- A guest with at least 16G needs an owner decision to lift the 8G cap.
+  Alternatively, a smaller-footprint qualified binary would fit.
+- Add `src/os` to the shipped subset.
+- Add `# @cover` headers to the five specs.
 
 ## On the release branch
 
@@ -491,10 +566,10 @@ re-run with a self-hosted CLI deployed by `sh scripts/bootstrap/bootstrap-from-s
 
 | Todo | Capability | Owner | Seed result being re-checked | Resume |
 | --- | --- | --- | --- | --- |
-| 488 | The orchestrator spec list (`scripts/check/orchestrator_native_qualification_specs.txt`) | Bootstrap owner, then orchestrator verification | `cited` group: 3 PASS (`oci_execution_options_effects` 11/11, `host_identity_v1` 27/27, `server_ssh_v1` 14/14), 2 BLOCKED, 2 FAIL (`gettid`; missing `simple-container-api` case files) | `sh scripts/check/run-orchestrator-native-qualification.shs <bin>` |
+| 488 | The orchestrator spec list (`scripts/check/orchestrator_native_qualification_specs.txt`) | Bootstrap owner, then orchestrator verification | `cited` group: 3 PASS (`oci_execution_options_effects` 11/11, `host_identity_v1` 27/27, `server_ssh_v1` 14/14), 2 BLOCKED, 2 FAIL (`gettid`; missing `simple-container-api` case files) | `sh scripts/check/run-orchestrator-native-qualification.shs <bin>` **2026-12-01:** the qualification's guest leg (`--run-specs`) ran on P4 and is BLOCKED (memory); see § "Enrolled-Linux-Host guest run, P4 diagnostic (2026-12-01)". |
 | 489 | SSH loopback round trip | Orchestrator verification | Key auth and host-key pinning hold. The round trip gives `outcome=ERROR executed=1 failed=1` because the seed lacks `rt_stdin_read`/`rt_stdout_write` | `sh scripts/check/run-orchestrator-native-qualification.shs --only ssh --no-guest <bin>` |
 | 490 | Podman session smoke | Container owner | 5/5 with the entrypoint fixture image | `SIMPLE_PODMAN_SMOKE=1 SIMPLE_PODMAN_ENTRYPOINT_IMAGE=<image> <bin> test test/03_system/app/container/feature/podman_session_live_spec.spl` (per its smoke manual; neither runner calls it) |
-| 491 | Podman shared-API live spec | Container owner (root) | rc=6, `outcome=BLOCKED executed=6 blocked=6` (`/etc/simple/container` missing) | `sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>` |
+| 491 | Podman shared-API live spec | Container owner (root) | rc=6, `outcome=BLOCKED executed=6 blocked=6` (`/etc/simple/container` missing) | `sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>` **2026-12-01, P4 guest: BLOCKED (memory).** See § "Enrolled-Linux-Host guest run, P4 diagnostic (2026-12-01)". |
 | 492 | V6 pane-target release fix (#12055) | Orchestrator verification | `runtime_host_pane_target_release_v6_spec` `outcome=OK executed=2 passed=2` | `sh scripts/check/run-orchestrator-native-qualification.shs --only cited --no-guest <bin>` (the spec is now listed) |
 | 493 | Enrolled-host system specs | Linux host operator (root) and bootstrap owner | `pending("BLOCKED: ...")` exit 6 for provision/startup, V6 attach and installer; `enrolled_host_signed_fixture_spec` `outcome=BLOCKED executed=10 passed=7 blocked=3` | `sh scripts/check/check-linux-orchestrator-host-qemu.shs --provision && sh scripts/check/check-linux-orchestrator-host-qemu.shs --run-specs <bin>` |
 
