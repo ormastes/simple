@@ -1609,6 +1609,17 @@ impl<'a> MirLowerer<'a> {
         self
     }
 
+    /// `ty` is exactly `[f64]` and the target runtime defines the packed
+    /// `rt_typed_f64_*` lane. Hosted runtimes define it together with the
+    /// `[i64]` word lane, so one flag gates both.
+    pub(super) fn is_f64_lane_array(&self, ty: TypeId) -> bool {
+        self.signed_word_lane
+            && self
+                .type_registry
+                .and_then(|tr| tr.get(ty))
+                .is_some_and(|ty| matches!(ty, crate::hir::HirType::Array { element, .. } if *element == TypeId::F64))
+    }
+
     pub fn with_array_push_returns_header(mut self, returns_header: bool) -> Self {
         self.array_push_returns_header = returns_header;
         // FAM freestanding runtimes do not define the `[i64]` word lane.
@@ -2163,7 +2174,7 @@ impl<'a> MirLowerer<'a> {
 
     /// The numeric value of an integer literal (or its negation) — the only
     /// integer forms `float_slot_from_int_literal` rewrites.
-    fn int_literal_value(expr: &HirExpr) -> Option<i64> {
+    pub(super) fn int_literal_value(expr: &HirExpr) -> Option<i64> {
         match &expr.kind {
             HirExprKind::Integer(n) => Some(*n),
             HirExprKind::Unary {
@@ -3232,6 +3243,8 @@ impl<'a> MirLowerer<'a> {
                 | "rt_typed_words_u64_set"
                 | "rt_typed_words_i64_push"
                 | "rt_typed_words_i64_set"
+                | "rt_typed_f64_push"
+                | "rt_typed_f64_set"
         )
     }
 }

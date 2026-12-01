@@ -24,3 +24,4 @@ mod bdd_matcher_boxing;
 mod bdd_fail_twin;
 mod bdd_skip_count;
 mod string_interp_drop_tests;
+mod f64_array_lane;
