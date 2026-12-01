@@ -7346,3 +7346,60 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   the slow part of the official gate is the pure-Simple differ, not the
   render. A Node differ over `--screenshot` PNGs (zlib inflate + unfilter)
   is enough for side-by-side work.
+
+## 2026-12-02 — k > 1 `<summary>` triangle ends on the DEVICE strut baseline (`work/render-parity-20261202`)
+
+- **Ranked dpr4 gaps on base 32ff8f3d066** (catalog gate `--device-scale 4`,
+  Chrome 159.0.8154.6 `--disable-gpu`, interim seed f43f68c218e, cpu_simd; a
+  scratch Node differ, tol 8, 32 px cells, 8-neighbour clusters, first 3040
+  rows). Page totals: overview 957, html 1313, css-layout 2204, css-paint
+  1153, forms-media 6535, animation 2779, evidence 377, tab-bar 2066.
+  Ranked by cause (px, pages):
+  1. `section` rounded-border corner AA (12px radius, `#c7d2fe`): ~2100 px,
+     7 pages, max 46. Arc coverage ramp differs; position is right.
+  2. animation media-control time `0:00 / 0:00` text phase: 1674 px, 1 page, max 214.
+  3. forms-media `<summary>` row (triangle + label + button): 1483 px, max 232.
+     The triangle alone: 228 px, max 232 — the only max > 100 outside text.
+  4. css-layout cluster at (3072,896): 1288 px, max 79 (text AA).
+  5. forms-media `input value="Simple"` text phase: 1273 px, max 147.
+  6. `ul` disc bullets: ~980 px, 5 pages, max 94. Same size as Chrome
+     (19 device px); Chrome's oval is ~0.05 px smaller on the axes and much
+     lighter on the diagonals (Skia conic AA), not a position error.
+  7. tab-bar labels: 822 px, max 63 (text phase).
+  Fixed here: #3's triangle (cheapest exact cause with the largest max).
+  Open: 1, 2, 4, 5, 6, 7.
+- **Cause.** `_html_draw_ir_summary_marker_command` put the triangle's bottom
+  on `line_top + inline_line_strut_baseline_offset(st)` in CSS px and let
+  `draw_ir_composition_at_device_scale` multiply by k. Chrome (zoom-for-dsf)
+  ends it on the DEVICE strut baseline: 16px/1.5 at k=4 is 12 + 58 = 70
+  device px, not 4 x 17 = 68, so the triangle sat 2 device rows high
+  (20px/normal 1 high, 13px/23px 1 low, 24px/1.5 equal).
+- **Fix.** At k > 1 the producer computes `line_top * k +
+  inline_line_strut_baseline_offset_device(st, k)` (now `pub`), sizes the
+  square from the device font (`fs * k * 66 * 64 / 100`, 1/64 device px)
+  and emits the points in 1/64 DEVICE px with `path-units` = 64k: the
+  scaler's k x on the points and the larger unit cancel, so no new device
+  prop is needed. k = 1 is untouched (probe frames `cmp`-identical).
+- **Size variant checked.** k x the CSS square (`k * summary_marker_symbol_64`)
+  vs the device square: summed probe mismatch 190 vs 185 px, same rows.
+  Chrome's ink areas sit between them (24px: Chrome 1721.6, k x CSS 1723.1,
+  device 1725.9 device px^2). Kept the device square to match
+  `summary_marker_inline_milli`'s advance model. Residual per triangle is AA
+  only: 0-59 px, max <= 33, centroid within 0.04 device px of Chrome.
+- **Result** (forms-media, dpr4): triangle box 228 px / max 232 -> 32 / 31;
+  `<summary>` cluster 1483 / 232 -> 1287 / 57; page 6535 -> 6339 px, page
+  max 232 -> 147. The other seven pages give identical cluster lists base vs
+  head. No ratchet row moves at two decimals (forms-media stays 0.05 on its
+  0.04 row, inside the band).
+- **Vulkan:** the probe page at k=4 on `--backend vulkan`
+  (`VK_ICD_FILENAMES=.../nvidia_icd.json`, STRICT) is byte-identical to
+  cpu_simd. **Skia GPU:** not compared — `chrome_web_bench.mjs gpu` drives
+  dpr 1 only, and the k = 1 path is unchanged by this fix.
+- Spec: `test/01_unit/browser_engine/summary_marker_device_baseline_chrome159_spec.spl`
+  (AC-1 closed 16/20/24/13 px, AC-2 open, AC-3 k = 1 guard): base 1/3, head
+  3/3. `summary_disclosure_marker`, `summary_marker_advance_dpr4`,
+  `marker_pen_phase`, `list_disc_marker_device_scale` and the paint_layout
+  coverage closure stay green; `details_summary_rendering_spec` fails 2/2
+  with identical messages on base and head (pre-existing).
+- **Trap:** the 20px/normal top row stays one row off (116 vs 117): its
+  coverage is just over the < 128 threshold. Pin bottom rows for that case.
