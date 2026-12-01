@@ -916,6 +916,7 @@ class BrowserRuntimeState:
     dom_selected_snapshots: [bool]
     dom_selected_index_snapshots: [i64]
     dom_hidden_snapshots: [bool]
+    dom_open_snapshots: [bool]
     dom_tab_index_snapshots: [i64]
     dom_attr_snapshots: [text]
     dom_callable_listeners: [BrowserDomCallableListener]
@@ -1262,6 +1263,7 @@ class BrowserRuntimeState:
             dom_selected_snapshots: [],
             dom_selected_index_snapshots: [],
             dom_hidden_snapshots: [],
+            dom_open_snapshots: [],
             dom_tab_index_snapshots: [],
             dom_attr_snapshots: [],
             dom_callable_listeners: [],
@@ -1678,7 +1680,7 @@ impl BrowserRuntimeState:
             _browser_dom_listener_bucket_key(route, object_id, event_type)
         ) ?? []
 
-    me rebuild_listener_buckets():
+    me _rebuild_listener_index_map():
         var buckets: Dict<text, [i32]> = {}
         var index = 0
         while index < self.dom_callable_listeners.len():
@@ -1693,6 +1695,9 @@ impl BrowserRuntimeState:
                 buckets[key] = indices
             index = index + 1
         self.dom_listener_indices_by_target_event = buckets
+
+    me rebuild_listener_buckets():
+        self._rebuild_listener_index_map()
         self.runtime = _browser_dom_listener_view(
             self.runtime, self.dom_callable_listeners
         )
@@ -1824,6 +1829,7 @@ impl BrowserRuntimeState:
             if operation == "remove" and matching >= 0:
                 self.dom_callable_listeners[matching].event_type = ""
                 self.dom_callable_listeners[matching].callback = JsValue.Undefined
+                self._rebuild_listener_index_map()
             elif operation == "add" and matching < 0:
                 val added = BrowserDomCallableListener(
                     target_object_id: target_id,
@@ -1835,11 +1841,13 @@ impl BrowserRuntimeState:
                 )
                 if tombstone >= 0:
                     self.dom_callable_listeners[tombstone] = added
+                    self._rebuild_listener_index_map()
                 elif (
                     self.dom_callable_listeners.len() <
                     BROWSER_DOM_CALLABLE_LISTENER_MAX
                 ):
                     self.dom_callable_listeners.push(added)
+                    self._rebuild_listener_index_map()
             op_index = op_index + 1
         interpreter.pending_host_event_ops = []
         interpreter.pending_host_event_target_ids = []
@@ -1889,6 +1897,7 @@ impl BrowserRuntimeState:
         val is_disabled = be_dom_has_attr(node, "disabled")
         val is_selected = be_dom_has_attr(node, "selected")
         val is_hidden = be_dom_has_attr(node, "hidden")
+        val is_open = be_dom_has_attr(node, "open")
         val tab_idx = _browser_dom_default_tab_index(node)
         val sel_idx = if node.tag_name == "select": _browser_dom_select_index(node) else: -1
 
@@ -1923,6 +1932,8 @@ impl BrowserRuntimeState:
         runtime.set_host_property(element_id, "disabled", JsValue.Boolean(v: is_disabled))
         runtime.set_host_property(element_id, "selected", JsValue.Boolean(v: is_selected))
         runtime.set_host_property(element_id, "hidden", JsValue.Boolean(v: is_hidden))
+        if node.tag_name == "details" or node.tag_name == "dialog":
+            runtime.set_host_property(element_id, "open", JsValue.Boolean(v: is_open))
         runtime.set_host_property(element_id, "tabIndex", JsValue.Number(v: tab_idx.to_f64()))
         runtime.set_host_property(element_id, "selectedIndex", JsValue.Number(v: sel_idx.to_f64()))
         runtime.set_host_property(element_id, "textContent", JsValue.String(v: text_content))
@@ -1953,6 +1964,7 @@ impl BrowserRuntimeState:
         self.dom_selected_snapshots.push(is_selected)
         self.dom_selected_index_snapshots.push(sel_idx)
         self.dom_hidden_snapshots.push(is_hidden)
+        self.dom_open_snapshots.push(is_open)
         self.dom_tab_index_snapshots.push(tab_idx)
         self.dom_attr_snapshots.push(_browser_dom_attr_snapshot(runtime, attr_id))
         val route_index = self.dom_routes.len() - 1
@@ -1975,8 +1987,8 @@ impl BrowserRuntimeState:
         old_inner_html_snapshots: [text], old_checked_snapshots: [bool],
         old_disabled_snapshots: [bool], old_selected_snapshots: [bool],
         old_selected_index_snapshots: [i64], old_hidden_snapshots: [bool],
-        old_tab_index_snapshots: [i64], old_attr_snapshots: [text],
-        parent_elem_id: i64 = -1
+        old_open_snapshots: [bool], old_tab_index_snapshots: [i64],
+        old_attr_snapshots: [text], parent_elem_id: i64 = -1
     ) -> bool:
         if node.tag_name == "#document":
             for child in node.children:
@@ -1988,7 +2000,7 @@ impl BrowserRuntimeState:
                     old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
                     old_disabled_snapshots, old_selected_snapshots,
                     old_selected_index_snapshots, old_hidden_snapshots,
-                    old_tab_index_snapshots, old_attr_snapshots, -1
+                    old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots, -1
                 ):
                     return false
             return true
@@ -2060,6 +2072,7 @@ impl BrowserRuntimeState:
         val is_disabled = be_dom_has_attr(node, "disabled")
         val is_selected = be_dom_has_attr(node, "selected")
         val is_hidden = be_dom_has_attr(node, "hidden")
+        val is_open = be_dom_has_attr(node, "open")
         val tab_idx = _browser_dom_default_tab_index(node)
         val sel_idx = if node.tag_name == "select": _browser_dom_select_index(node) else: -1
         var any_attr_written = false
@@ -2077,6 +2090,13 @@ impl BrowserRuntimeState:
             match runtime.get_host_property(attr_id, "data-focused"):
                 JsValue.String(_):
                     runtime.set_host_property(attr_id, "data-focused", JsValue.Undefined)
+                    any_attr_written = true
+                _:
+                    pass_dn
+        if not is_open:
+            match runtime.get_host_property(attr_id, "open"):
+                JsValue.String(_):
+                    runtime.set_host_property(attr_id, "open", JsValue.Undefined)
                     any_attr_written = true
                 _:
                     pass_dn
@@ -2105,6 +2125,8 @@ impl BrowserRuntimeState:
             runtime.set_host_property(element_id, "selected", JsValue.Boolean(v: is_selected))
         if old_index >= old_hidden_snapshots.len() or is_hidden != old_hidden_snapshots[old_index]:
             runtime.set_host_property(element_id, "hidden", JsValue.Boolean(v: is_hidden))
+        if (node.tag_name == "details" or node.tag_name == "dialog") and (old_index >= old_open_snapshots.len() or is_open != old_open_snapshots[old_index]):
+            runtime.set_host_property(element_id, "open", JsValue.Boolean(v: is_open))
         if old_index >= old_tab_index_snapshots.len() or tab_idx != old_tab_index_snapshots[old_index]:
             runtime.set_host_property(element_id, "tabIndex", JsValue.Number(v: tab_idx.to_f64()))
         if node.tag_name == "select" and (old_index >= old_selected_index_snapshots.len() or sel_idx != old_selected_index_snapshots[old_index]):
@@ -2147,6 +2169,7 @@ impl BrowserRuntimeState:
         self.dom_selected_snapshots.push(is_selected)
         self.dom_selected_index_snapshots.push(sel_idx)
         self.dom_hidden_snapshots.push(is_hidden)
+        self.dom_open_snapshots.push(is_open)
         self.dom_tab_index_snapshots.push(tab_idx)
         val attr_snap = if not any_attr_written and old_index < old_attr_snapshots.len() and style_snap == old_style_snap and author_id == (if old_index < old_id_snapshots.len(): old_id_snapshots[old_index] else: "") and class_name == (if old_index < old_class_snapshots.len(): old_class_snapshots[old_index] else: "") and value == (if old_index < old_value_snapshots.len(): old_value_snapshots[old_index] else: ""):
             old_attr_snapshots[old_index]
@@ -2166,7 +2189,7 @@ impl BrowserRuntimeState:
                 old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
                 old_disabled_snapshots, old_selected_snapshots,
                 old_selected_index_snapshots, old_hidden_snapshots,
-                old_tab_index_snapshots, old_attr_snapshots, element_id
+                old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots, element_id
             ):
                 return false
         true
@@ -2201,6 +2224,7 @@ impl BrowserRuntimeState:
         val old_selected_snapshots = self.dom_selected_snapshots
         val old_selected_index_snapshots = self.dom_selected_index_snapshots
         val old_hidden_snapshots = self.dom_hidden_snapshots
+        val old_open_snapshots = self.dom_open_snapshots
         val old_tab_index_snapshots = self.dom_tab_index_snapshots
         val old_attr_snapshots = self.dom_attr_snapshots
         val old_element_list_id = self.dom_element_list_id
@@ -2226,6 +2250,7 @@ impl BrowserRuntimeState:
         self.dom_selected_snapshots = []
         self.dom_selected_index_snapshots = []
         self.dom_hidden_snapshots = []
+        self.dom_open_snapshots = []
         self.dom_tab_index_snapshots = []
         self.dom_attr_snapshots = []
         if replaces_document:
@@ -2252,7 +2277,7 @@ impl BrowserRuntimeState:
             old_text_snapshots, old_inner_html_snapshots, old_checked_snapshots,
             old_disabled_snapshots, old_selected_snapshots,
             old_selected_index_snapshots, old_hidden_snapshots,
-            old_tab_index_snapshots, old_attr_snapshots, -1
+            old_open_snapshots, old_tab_index_snapshots, old_attr_snapshots, -1
         ):
             return false
         runtime = self.runtime
@@ -2420,6 +2445,7 @@ impl BrowserRuntimeState:
         self.dom_selected_snapshots = []
         self.dom_selected_index_snapshots = []
         self.dom_hidden_snapshots = []
+        self.dom_open_snapshots = []
         self.dom_tab_index_snapshots = []
         self.dom_attr_snapshots = []
         self.dom_route_index_by_object_id = {}
@@ -2528,6 +2554,7 @@ impl BrowserRuntimeState:
             val dis_node = be_dom_has_attr(node, "disabled")
             val sel_node = be_dom_has_attr(node, "selected")
             val hid_node = be_dom_has_attr(node, "hidden")
+            val open_node = be_dom_has_attr(node, "open")
             val ti_node = _browser_dom_default_tab_index(node)
             val sel_idx_node = if node.tag_name == "select": _browser_dom_select_index(node) else: -1
             runtime.set_host_property(element_id, "__simple_id", JsValue.Number(v: element_id.to_f64()))
@@ -2536,6 +2563,8 @@ impl BrowserRuntimeState:
             runtime.set_host_property(element_id, "disabled", JsValue.Boolean(v: dis_node))
             runtime.set_host_property(element_id, "selected", JsValue.Boolean(v: sel_node))
             runtime.set_host_property(element_id, "hidden", JsValue.Boolean(v: hid_node))
+            if node.tag_name == "details" or node.tag_name == "dialog":
+                runtime.set_host_property(element_id, "open", JsValue.Boolean(v: open_node))
             runtime.set_host_property(element_id, "tabIndex", JsValue.Number(v: ti_node.to_f64()))
             runtime.set_host_property(element_id, "selectedIndex", JsValue.Number(v: sel_idx_node.to_f64()))
             if be_dom_has_attr(node, "data-scroll-top"):
@@ -2570,6 +2599,7 @@ impl BrowserRuntimeState:
             self.dom_selected_snapshots.push(sel_node)
             self.dom_selected_index_snapshots.push(sel_idx_node)
             self.dom_hidden_snapshots.push(hid_node)
+            self.dom_open_snapshots.push(open_node)
             self.dom_tab_index_snapshots.push(ti_node)
             self.dom_attr_snapshots.push(_browser_dom_attr_snapshot(runtime, attr_id))
             self.dom_route_index_by_object_id[element_id.to_text()] = route_index
@@ -2644,6 +2674,7 @@ impl BrowserRuntimeState:
             dom_selected_snapshots: self.dom_selected_snapshots,
             dom_selected_index_snapshots: self.dom_selected_index_snapshots,
             dom_hidden_snapshots: self.dom_hidden_snapshots,
+            dom_open_snapshots: self.dom_open_snapshots,
             dom_tab_index_snapshots: self.dom_tab_index_snapshots,
             dom_attr_snapshots: self.dom_attr_snapshots,
             dom_callable_listeners: cloned_listeners,
@@ -2685,6 +2716,11 @@ impl BrowserRuntimeState:
         val next_hidden = _browser_dom_js_bool_val(
             self.runtime.get_host_property(element_id, "hidden")
         )
+        val is_open_element = next.tag_name == "details" or next.tag_name == "dialog"
+        val next_open = if is_open_element:
+            _browser_dom_js_bool_val(self.runtime.get_host_property(element_id, "open"))
+        else:
+            be_dom_has_attr(next, "open")
         val old_tab_idx = if index < self.dom_tab_index_snapshots.len(): self.dom_tab_index_snapshots[index] else: -1
         val next_tab_idx = _browser_dom_js_i64_val(
             self.runtime.get_host_property(element_id, "tabIndex"), old_tab_idx
@@ -2770,6 +2806,17 @@ impl BrowserRuntimeState:
                 if attr_id >= 0:
                     self.runtime.set_host_property(attr_id, "hidden", JsValue.Undefined)
                     attr_host_updated = true
+        if is_open_element and index < self.dom_open_snapshots.len() and next_open != self.dom_open_snapshots[index]:
+            if next_open:
+                next.set_attr("open", "open")
+                if attr_id >= 0:
+                    self.runtime.set_host_property(attr_id, "open", JsValue.String(v: "open"))
+                    attr_host_updated = true
+            else:
+                next.remove_attr("open")
+                if attr_id >= 0:
+                    self.runtime.set_host_property(attr_id, "open", JsValue.Undefined)
+                    attr_host_updated = true
         if tab_removed:
             self.runtime.set_host_property(element_id, "__simple_tabindex_removed", JsValue.Boolean(v: false))
         elif index < self.dom_tab_index_snapshots.len() and next_tab_idx != self.dom_tab_index_snapshots[index]:
@@ -2837,6 +2884,7 @@ impl BrowserRuntimeState:
             self.dom_selected_snapshots[index] = next_selected
             self.dom_selected_index_snapshots[index] = next_sel_idx
             self.dom_hidden_snapshots[index] = next_hidden
+            self.dom_open_snapshots[index] = next_open
             self.dom_tab_index_snapshots[index] = next_tab_idx
             self.dom_attr_snapshots[index] = if attr_host_updated:
                 _browser_dom_attr_snapshot(self.runtime, attr_id)
@@ -2886,6 +2934,13 @@ impl BrowserRuntimeState:
             val next_hidden = _browser_dom_js_bool_val(
                 self.runtime.get_host_property(element_id, "hidden")
             )
+            val sync_tag = _browser_dom_js_text(
+                self.runtime.get_host_property(element_id, "tagName")
+            ).upper()
+            val next_open = if sync_tag == "DETAILS" or sync_tag == "DIALOG":
+                _browser_dom_js_bool_val(self.runtime.get_host_property(element_id, "open"))
+            else:
+                (if index < self.dom_open_snapshots.len(): self.dom_open_snapshots[index] else: false)
             val old_tab_idx = if index < self.dom_tab_index_snapshots.len(): self.dom_tab_index_snapshots[index] else: -1
             val next_tab_idx = _browser_dom_js_i64_val(
                 self.runtime.get_host_property(element_id, "tabIndex"), old_tab_idx
@@ -2917,6 +2972,7 @@ impl BrowserRuntimeState:
                 (index < self.dom_selected_snapshots.len() and next_selected != self.dom_selected_snapshots[index]) or
                 (index < self.dom_selected_index_snapshots.len() and next_sel_idx != self.dom_selected_index_snapshots[index]) or
                 (index < self.dom_hidden_snapshots.len() and next_hidden != self.dom_hidden_snapshots[index]) or
+                (index < self.dom_open_snapshots.len() and next_open != self.dom_open_snapshots[index]) or
                 (index < self.dom_tab_index_snapshots.len() and next_tab_idx != self.dom_tab_index_snapshots[index]) or
                 (index < self.dom_attr_snapshots.len() and next_attr_snap != self.dom_attr_snapshots[index]) or
                 children_dirty or
