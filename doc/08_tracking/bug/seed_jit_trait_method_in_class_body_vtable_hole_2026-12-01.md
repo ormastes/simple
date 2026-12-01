@@ -1,0 +1,66 @@
+# Seed JIT core-dumps when an abstract trait method lives only in the class body
+
+- Status: fixed in the Rust seed (HIR lowering), branch `work/seed-jit-trait-class-body-20261201`
+- Found by: seed JIT blockers lane (PR #13332), desktop-shell bug doc
+  `desktop_shell_jit_lowering_blockers_2026-12-01.md`
+- Spec: `test/01_unit/compiler/driver/jit_trait_class_body_method_spec.spl`
+- Fixtures: `test/fixtures/jit_trait_class_body_method/{class_body,in_impl,split}`
+
+## Symptom
+
+```
+trait Back:
+    fn get_px() -> i64
+    fn tag() -> i64
+class A:
+    v: i64
+    fn get_px() -> i64: self.v + 1      # class body, NOT the impl
+impl Back for A:
+    fn tag() -> i64: 7
+fn use_back(b: Back) -> i64: b.get_px()
+```
+
+Deployed seed (sha256 `db800f2d82523104`): `SIMPLE_EXECUTION_MODE=jit` exits
+139 (SIGSEGV) on `use_back(a)`, single-file and three-file (trait / class+impl /
+caller) alike. `SIMPLE_EXECUTION_MODE=interpret` exits 1 with
+`semantic: type `A` does not implement required method `get_px` from trait `Back``.
+
+## Language rule
+
+A class-body (or inherent `impl Type:`) method is not a trait implementation.
+Both the interpreter (`interpreter_eval.rs`, impl registration) and the
+self-hosted checker (`src/compiler/25.traits/trait_impl.spl`) require every
+abstract trait method inside the `impl Trait for Type:` block.
+
+## Root cause
+
+`lower_impl_block` (`hir/lower/module_lowering/module_pass.rs`) published a
+`HirImpl` whose `methods` map held only the impl-block methods plus inherited
+defaults. MIR (`lowering_core.rs`, vtable_impls) indexes vtables by canonical
+slot and leaves a `None` where the impl has no entry; the JIT dispatched
+through that hole.
+
+## Fix
+
+`hir/lower/module_lowering/trait_impl_conformance.rs`: after the trait is
+resolved for an impl, reject any abstract method missing from the impl block
+with the interpreter's exact message (`LowerError::TraitConformance`). Same
+rule as the interpreter: defaults are not required, and the impl conforms if
+ANY same-named trait declaration is satisfied. Arity is out of scope.
+
+## Existing violators (deploy gate)
+
+Confirmed with the interpreter on the deployed seed (each already fails to
+load there); with the new seed they also fail JIT / native lowering:
+
+- `src/os/services/fat32/fat32_filesystem_ops.spl` `Fat32Driver` — `stat_no_follow`, `readlink` (`Filesystem`)
+- `src/os/apps/coreutils/checksum_vfs_adapter.spl` `ChecksumProcessFilesystem` — `stat_no_follow`, `readlink`
+- `src/os/apps/coreutils/grep_vfs_adapter.spl` `GrepProcessFilesystem` — `stat_no_follow`, `readlink`
+- `src/os/services/nvfs/driver/fs_driver_impl.spl` `NvfsDriver` — `opendir` (`FsDriver`)
+- `src/os/services/nvfs/posix/fs_driver_impl.spl` `NvfsPosixDriver` — `opendir`
+- `src/lib/gc_async_mut/gpu/engine3d/backend_metal_ext.spl` `MetalBackend3D` — bind-group methods (`Engine3DExtended`)
+
+These need real implementations (owner call), not a seed workaround. Census
+method: an awk scan for top-level impls missing abstract methods, each lead
+confirmed by importing the module under `SIMPLE_EXECUTION_MODE=interpret`;
+the scan skips nested/multi-line declarations, so it is a lower bound.
