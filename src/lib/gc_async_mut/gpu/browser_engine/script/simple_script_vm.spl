@@ -172,6 +172,7 @@ val SS_X_CALL: i64 = 15
 val SS_X_INDEX: i64 = 16
 val SS_X_PROP: i64 = 17
 val SS_X_NAME: i64 = 18
+val SS_X_UNSUPPORTED: i64 = 19
 
 # Fields by kind: binary ops use a/b (op holds the operator); LAMBDA keeps
 # params in parts and the body in a; LIST items and CALL args live in parts;
@@ -362,15 +363,27 @@ fn _ss_is_ident_byte(b: i64) -> bool:
 # run every `match` arm in order, run a `pub` or `try` body unconditionally,
 # and make `break` a no-op. The word must end at a non-identifier byte, so
 # `match(x):` and `match x == 1:` are caught and `matcher` is not.
-fn _ss_unsupported_keyword(line: text) -> text:
+fn _ss_first_word(line: text) -> text:
     val n = line.byte_len()
     var end: i64 = 0
     while end < n and _ss_is_ident_byte(line.byte_at(end)):
         end = end + 1
-    if end == 0:
+    line.substring(0, end)
+
+fn _ss_unsupported_keyword(line: text) -> text:
+    val first = _ss_first_word(line)
+    if first == "":
         return ""
-    val first = line.substring(0, end)
     for word in ["match", "class", "struct", "enum", "impl", "trait", "use", "import", "break", "continue", "pub", "loop", "try", "catch"]:
+        if first == word:
+            return word
+    ""
+
+# A block header that reaches statement planning was not taken as a block: it
+# has an inline body (`if c: stmt`), which this VM would drop without running.
+fn _ss_inline_block_word(line: text) -> text:
+    val first = _ss_first_word(line)
+    for word in ["if", "elif", "else", "while", "for"]:
         if first == word:
             return word
     ""
@@ -903,6 +916,11 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
         expr = expr.substring(1, expr.byte_len() - 1).trim()
     if expr == "":
         return _ss_xplan(SS_X_NONE, "", "", "", [])
+    # A keyword this VM cannot run stops the script wherever it starts an
+    # expression: a right-hand side, a return operand, a call argument.
+    val unsupported = _ss_unsupported_keyword(expr)
+    if unsupported != "":
+        return _ss_xplan(SS_X_UNSUPPORTED, unsupported, "", "", [])
 
     # Inline lambda expression: fn(p1, p2): body_expr
     if expr.starts_with("fn("):
@@ -1101,6 +1119,11 @@ fn _ss_plan_stmt(line: text) -> SimpleScriptStmtPlan:
     if unsupported != "":
         plan.kind = SS_S_UNSUPPORTED
         plan.op = unsupported
+        return plan
+    val inline_word = _ss_inline_block_word(line)
+    if inline_word != "":
+        plan.kind = SS_S_UNSUPPORTED
+        plan.op = "inline {inline_word} body"
         return plan
     val stmt_has_decl = line.starts_with("val ") or line.starts_with("var ")
     val stmt_mask = if stmt_has_decl: SS_OP_EQ else: _ss_top_level_op_mask(line)
@@ -2637,6 +2660,9 @@ impl SimpleScriptDomVm:
             return self._depth_limit_hit()
         val p = self._expr_plan(raw_expr)
         val kind = p.kind
+        if kind == SS_X_UNSUPPORTED:
+            self._halt("SimpleScript: unsupported construct: {p.op}")
+            return SimpleScriptVal.none()
         if kind == SS_X_NAME:
             if val Some(v) = self._get_var(frame, p.a):
                 return v
