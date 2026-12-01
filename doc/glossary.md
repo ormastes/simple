@@ -307,7 +307,7 @@ Terms (2026-11-30):
   *nominal* extent is the configured tile shape; its *valid* extent is clipped to
   the view (tails).
 - **Tile domain** — the compiler-recognized cooperative iteration space formed
-  by `for t in gpu.tiles(view, shape: ...)`. Not a scalar loop: one iteration is
+  by `for t in gpu.tiles(rows, cols, tile_rows, tile_cols)`. Not a scalar loop: one iteration is
   executed by a worker group with uniform control flow, and the compiler owns
   the mapping of tiles to groups.
 - **Fragment** — `Fragment<T>` in `std.gc_async_mut.gpu.tile`: a logical local
