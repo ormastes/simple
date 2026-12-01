@@ -1,17 +1,21 @@
 """Measure one benchmark process and retain its merged output."""
 
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 
 
-def child_peak_rss_kib(pid):
+def child_usage(pid):
     if os.name != "nt":
         import resource
 
-        peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-        return (peak + 1023) // 1024 if sys.platform == "darwin" else peak
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+        peak = usage.ru_maxrss
+        if sys.platform == "darwin":
+            peak = (peak + 1023) // 1024
+        return peak, round(usage.ru_utime * 1_000_000), round(usage.ru_stime * 1_000_000), "waited_children"
 
     import ctypes
     from ctypes import wintypes
@@ -34,34 +38,67 @@ def child_peak_rss_kib(pid):
     get_memory.argtypes = (
         wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD
     )
+    get_times = ctypes.windll.kernel32.GetProcessTimes
+    filetime_pointer = ctypes.POINTER(wintypes.FILETIME)
+    get_times.argtypes = (wintypes.HANDLE, *(filetime_pointer,) * 4)
+    get_times.restype = wintypes.BOOL
     query_process_memory = 0x0400 | 0x0010  # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
     handle = open_process(query_process_memory, False, pid)
     if not handle:
-        return None
+        return None, None, None, "unavailable"
 
     counters = ProcessMemoryCounters()
     counters.size = ctypes.sizeof(counters)
     try:
+        peak = user_us = system_us = None
         if get_memory(handle, ctypes.byref(counters), counters.size):
-            return (counters.peak_working_set + 1023) // 1024
-        return None
+            peak = (counters.peak_working_set + 1023) // 1024
+        created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if get_times(handle, ctypes.byref(created), ctypes.byref(exited),
+                     ctypes.byref(kernel), ctypes.byref(user)):
+            user_us = ((user.dwHighDateTime << 32) | user.dwLowDateTime) // 10
+            system_us = ((kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) // 10
+        return peak, user_us, system_us, "process_only" if user_us is not None else "unavailable"
     finally:
         close_handle(handle)
 
 
-peak_rss = None
-with open(sys.argv[1], "wb") as log:
+args = sys.argv[1:]
+receipt = None
+if args[:1] == ["--usage-receipt"]:
+    if len(args) < 4:
+        sys.exit("usage: profile_build_process.py [--usage-receipt PATH] LOG EXE [ARG ...]")
+    receipt = Path(args[1])
+    args = args[2:]
+if len(args) < 2:
+    sys.exit("usage: profile_build_process.py [--usage-receipt PATH] LOG EXE [ARG ...]")
+peak_rss = user_us = system_us = pid = None
+cpu_scope = "unavailable"
+with open(args[0], "wb") as log:
     start = time.perf_counter_ns()
     try:
-        child = subprocess.Popen(sys.argv[2:], stdout=log, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(args[1:], stdout=log, stderr=subprocess.STDOUT)
     except OSError as error:
         stop = time.perf_counter_ns()
-        log.write(f"Could not launch {sys.argv[2]}: {error}\n".encode())
+        log.write(f"Could not launch {args[1]}: {error}\n".encode())
         rc = 127
     else:
         with child:
             rc = child.wait()
             stop = time.perf_counter_ns()
-            peak_rss = child_peak_rss_kib(child.pid)
+            pid = child.pid
+            peak_rss, user_us, system_us, cpu_scope = child_usage(pid)
 
-print((stop - start) // 1000, peak_rss if peak_rss else "unavailable", rc)
+wall_us = (stop - start) // 1000
+rss_value = peak_rss if peak_rss else "unavailable"
+if receipt is not None:
+    receipt.write_text(
+        "schema: build-process-usage-v1\n"
+        f"pid: {pid if pid is not None else 'unavailable'}\n"
+        f"wall_us: {wall_us}\npeak_rss_kib: {rss_value}\nexit_status: {rc}\n"
+        f"cpu_scope: {cpu_scope}\n"
+        f"user_cpu_us: {user_us if user_us is not None else 'unavailable'}\n"
+        f"system_cpu_us: {system_us if system_us is not None else 'unavailable'}\n",
+        encoding="utf-8",
+    )
+print(wall_us, rss_value, rc)
