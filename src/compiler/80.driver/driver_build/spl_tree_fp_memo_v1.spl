@@ -45,7 +45,10 @@ use std.common.contracts.sosix.descriptor_stat_v1.{DESCRIPTOR_STAT_BYTES_V1}
 use std.nogc_sync_mut.ptr.raw.{rt_alloc, rt_free}
 use std.nogc_sync_mut.sffi.fs.{file_open, file_close}
 use std.nogc_sync_mut.io_runtime.{file_read_nullable, file_write, file_rename, file_delete,
-    dir_create_all, getpid, file_hash_sha256_or_empty}
+    dir_create_all, getpid, file_hash_sha256_or_empty, file_size}
+
+# Regular file only (no symlink), at most max_bytes; nil otherwise.
+extern fn rt_file_read_regular_no_follow_bounded(path: text, max_bytes: i64) -> text?
 
 val SPL_FP_MEMO_SCHEMA_V1 = "simple-spl-tree-fp-memo-v2"
 
@@ -271,7 +274,12 @@ fn spl_fp_memo_load_v1(root: text) -> Result<SplFpMemoV1, text>:
         return Err("no-memo")
     if digest != seal.unwrap():
         return Err("seal-mismatch")
-    val content = file_read_nullable(path)
+    # One direct read: file_read_nullable (codec session) retained ~4x the
+    # memo size in a native build, this read ~2x (Lane G RSS probe).
+    val size = file_size(path)
+    if size <= 0 or size > 268435456:
+        return Err("size")
+    val content = rt_file_read_regular_no_follow_bounded(path, size)
     if content.is_none():
         return Err("unreadable")
     val parsed = spl_fp_memo_parse_v1(content.unwrap(), root)
@@ -292,19 +300,23 @@ fn _spl_fp_path_at_v1(s: text, pos: i64, n: i64, path: text) -> bool:
         k = k + 1
     true
 
-# Byte offset of the row after the row at `row`.
-fn spl_fp_memo_next_row_v1(memo: SplFpMemoV1, row: i64) -> i64:
-    _spl_fp_line_end_v1(memo.content, row, memo.length) + 1
+# Lookups take the memo text and its byte length, not SplFpMemoV1: a struct
+# argument cost ~175-240 retained bytes per call in a native build (Lane G
+# RSS probe, 2026-12-01), i.e. several MB over a 10k-file walk.
+
+# Byte offset of the row after the row at `row` in `content` (length `n`).
+fn spl_fp_memo_next_row_v1(content: text, n: i64, row: i64) -> i64:
+    _spl_fp_line_end_v1(content, row, n) + 1
 
 # Byte offset of the row for `path` at or after the row offset `cursor`
 # (rows are in walk order), or -1 when it is not within the resync window.
-fn spl_fp_memo_find_v1(memo: SplFpMemoV1, cursor: i64, path: text) -> i64:
+fn spl_fp_memo_find_v1(content: text, n: i64, cursor: i64, path: text) -> i64:
     var p = cursor
     var seen = 0
-    while p < memo.length and seen < _spl_fp_resync_window_v1():
-        if _spl_fp_path_at_v1(memo.content, p, memo.length, path):
+    while p < n and seen < _spl_fp_resync_window_v1():
+        if _spl_fp_path_at_v1(content, p, n, path):
             return p
-        p = spl_fp_memo_next_row_v1(memo, p)
+        p = spl_fp_memo_next_row_v1(content, n, p)
         seen = seen + 1
     -1
 
@@ -324,11 +336,9 @@ fn _spl_fp_pick_v1(f: i64, a: i64, b: i64, c: i64, d: i64, e: i64, g: i64) -> i6
 # Why the row at `row` cannot be trusted for this stat, or 0 when it can:
 # 1 stat-changed, 2 racy-mtime, 3 racy-ctime. Identity and timestamps must
 # match exactly, and the row must not be racy against the reference time of
-# the walk that recorded it.
-fn spl_fp_memo_distrust_v1(memo: SplFpMemoV1, row: i64, device: i64, inode_low: i64,
+# the walk that recorded it (`ref_ns`).
+fn spl_fp_memo_distrust_v1(s: text, n: i64, ref_ns: i64, row: i64, device: i64, inode_low: i64,
         inode_high: i64, size: i64, mtime_ns: i64, ctime_ns: i64) -> i64:
-    val s = memo.content
-    val n = memo.length
     var p = _spl_fp_field_end_v1(s, row, n) + 1
     var f = 0
     while f < 6:
@@ -338,7 +348,7 @@ fn spl_fp_memo_distrust_v1(memo: SplFpMemoV1, row: i64, device: i64, inode_low: 
             return 1
         p = e + 1
         f = f + 1
-    val horizon = memo.ref_ns - spl_fp_memo_racy_margin_ns_v1()
+    val horizon = ref_ns - spl_fp_memo_racy_margin_ns_v1()
     if mtime_ns >= horizon:
         return 2
     if ctime_ns >= horizon:
@@ -355,9 +365,9 @@ fn spl_fp_memo_distrust_name_v1(code: i64) -> text:
     "racy-ctime"
 
 # The sha256 of the row at `row` (the last 64 bytes of its line).
-fn spl_fp_memo_digest_v1(memo: SplFpMemoV1, row: i64) -> text:
-    val end = _spl_fp_line_end_v1(memo.content, row, memo.length)
-    memo.content.substring(end - 64, end)
+fn spl_fp_memo_digest_v1(content: text, n: i64, row: i64) -> text:
+    val end = _spl_fp_line_end_v1(content, row, n)
+    content.substring(end - 64, end)
 
 # Persist memo `rows` for the next walk: memo first, then its seal, each via a
 # pid-unique temp file + rename. A reader between the two renames sees a

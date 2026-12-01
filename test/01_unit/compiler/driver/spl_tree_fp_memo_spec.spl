@@ -33,8 +33,8 @@ fn sample_memo() -> SplFpMemoV1:
 
 # distrust code for the row of `path` against a stat (device 7, inode 1000+size)
 fn distrust_for(memo: SplFpMemoV1, path: text, device: i64, size: i64, mtime_ns: i64, ctime_ns: i64) -> i64:
-    val row = spl_fp_memo_find_v1(memo, memo.body_start, path)
-    spl_fp_memo_distrust_v1(memo, row, device, 1000 + size, 0, size, mtime_ns, ctime_ns)
+    val row = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, path)
+    spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, device, 1000 + size, 0, size, mtime_ns, ctime_ns)
 
 
 describe "spl tree fingerprint stat memo":
@@ -45,9 +45,9 @@ describe "spl tree fingerprint stat memo":
         val memo = parsed.unwrap()
         expect(memo.ref_ns).to_equal(REF_NS)
         expect(memo.count).to_equal(3)
-        val row = spl_fp_memo_find_v1(memo, memo.body_start, "src/lib/b.spl")
+        val row = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/b.spl")
         expect(row > 0).to_equal(true)
-        expect(spl_fp_memo_digest_v1(memo, row)).to_equal(DIGEST_B)
+        expect(spl_fp_memo_digest_v1(memo.content, memo.length, row)).to_equal(DIGEST_B)
         expect(distrust_for(memo, "src/lib/b.spl", 7, 20, OLD_NS, OLD_NS)).to_equal(0)
 
     it "round-trips an empty memo":
@@ -128,14 +128,14 @@ describe "spl tree fingerprint stat memo":
     it "rehashes when size, inode, device, mtime or ctime changed":
         # @req REQ-SSPEC-LIB
         val memo = sample_memo()
-        val row = spl_fp_memo_find_v1(memo, memo.body_start, "src/lib/a.spl")
-        expect(spl_fp_memo_distrust_v1(memo, row, 7, 1010, 0, 11, OLD_NS, OLD_NS)).to_equal(1)
-        expect(spl_fp_memo_distrust_v1(memo, row, 7, 1011, 0, 10, OLD_NS, OLD_NS)).to_equal(1)
-        expect(spl_fp_memo_distrust_v1(memo, row, 7, 1010, 1, 10, OLD_NS, OLD_NS)).to_equal(1)
-        expect(spl_fp_memo_distrust_v1(memo, row, 8, 1010, 0, 10, OLD_NS, OLD_NS)).to_equal(1)
-        expect(spl_fp_memo_distrust_v1(memo, row, 7, 1010, 0, 10, OLD_NS + 1, OLD_NS)).to_equal(1)
+        val row = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/a.spl")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1010, 0, 11, OLD_NS, OLD_NS)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1011, 0, 10, OLD_NS, OLD_NS)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1010, 1, 10, OLD_NS, OLD_NS)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 8, 1010, 0, 10, OLD_NS, OLD_NS)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1010, 0, 10, OLD_NS + 1, OLD_NS)).to_equal(1)
         step("an mtime-preserving rewrite still moves ctime")
-        expect(spl_fp_memo_distrust_v1(memo, row, 7, 1010, 0, 10, OLD_NS, OLD_NS + 1)).to_equal(1)
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, row, 7, 1010, 0, 10, OLD_NS, OLD_NS + 1)).to_equal(1)
 
     it "never trusts a row whose mtime or ctime is racy against the memo reference":
         # @req REQ-SSPEC-LIB
@@ -144,30 +144,30 @@ describe "spl tree fingerprint stat memo":
             spl_fp_memo_row_v1("src/lib/n.spl", 7, 1011, 0, 10, OLD_NS, REF_NS + 5, DIGEST_A),
             spl_fp_memo_row_v1("src/lib/o.spl", 7, 1012, 0, 10, racy - 1, racy - 1, DIGEST_A)]
         val memo = spl_fp_memo_parse_v1(spl_fp_memo_render_v1("src/lib", REF_NS, rows), "src/lib").unwrap()
-        val m = spl_fp_memo_find_v1(memo, memo.body_start, "src/lib/m.spl")
-        expect(spl_fp_memo_distrust_v1(memo, m, 7, 1010, 0, 10, racy, OLD_NS)).to_equal(2)
-        val n = spl_fp_memo_find_v1(memo, memo.body_start, "src/lib/n.spl")
-        expect(spl_fp_memo_distrust_v1(memo, n, 7, 1011, 0, 10, OLD_NS, REF_NS + 5)).to_equal(3)
+        val m = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/m.spl")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, m, 7, 1010, 0, 10, racy, OLD_NS)).to_equal(2)
+        val n = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/n.spl")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, n, 7, 1011, 0, 10, OLD_NS, REF_NS + 5)).to_equal(3)
         step("one nanosecond older than the horizon is trusted")
-        val o = spl_fp_memo_find_v1(memo, memo.body_start, "src/lib/o.spl")
-        expect(spl_fp_memo_distrust_v1(memo, o, 7, 1012, 0, 10, racy - 1, racy - 1)).to_equal(0)
+        val o = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/o.spl")
+        expect(spl_fp_memo_distrust_v1(memo.content, memo.length, memo.ref_ns, o, 7, 1012, 0, 10, racy - 1, racy - 1)).to_equal(0)
 
     it "re-aligns the walk cursor after a deletion and misses an inserted path":
         # @req REQ-SSPEC-LIB
         val memo = sample_memo()
-        val a = spl_fp_memo_find_v1(memo, memo.body_start, "src/lib/a.spl")
+        val a = spl_fp_memo_find_v1(memo.content, memo.length, memo.body_start, "src/lib/a.spl")
         expect(a).to_equal(memo.body_start)
-        val after_a = spl_fp_memo_next_row_v1(memo, a)
+        val after_a = spl_fp_memo_next_row_v1(memo.content, memo.length, a)
         step("b.spl deleted: c.spl is found ahead of the cursor")
-        val c = spl_fp_memo_find_v1(memo, after_a, "src/lib/c.spl")
+        val c = spl_fp_memo_find_v1(memo.content, memo.length, after_a, "src/lib/c.spl")
         expect(c > after_a).to_equal(true)
-        expect(spl_fp_memo_next_row_v1(memo, c)).to_equal(memo.length + 1)
+        expect(spl_fp_memo_next_row_v1(memo.content, memo.length, c)).to_equal(memo.length + 1)
         step("a new path or a prefix of a path is a miss")
-        expect(spl_fp_memo_find_v1(memo, after_a, "src/lib/ab.spl")).to_equal(-1)
-        expect(spl_fp_memo_find_v1(memo, after_a, "src/lib/b.sp")).to_equal(-1)
-        expect(spl_fp_memo_find_v1(memo, after_a, "src/lib/b.spl")).to_equal(after_a)
+        expect(spl_fp_memo_find_v1(memo.content, memo.length, after_a, "src/lib/ab.spl")).to_equal(-1)
+        expect(spl_fp_memo_find_v1(memo.content, memo.length, after_a, "src/lib/b.sp")).to_equal(-1)
+        expect(spl_fp_memo_find_v1(memo.content, memo.length, after_a, "src/lib/b.spl")).to_equal(after_a)
         step("an earlier path is never matched behind the cursor")
-        expect(spl_fp_memo_find_v1(memo, c, "src/lib/a.spl")).to_equal(-1)
+        expect(spl_fp_memo_find_v1(memo.content, memo.length, c, "src/lib/a.spl")).to_equal(-1)
 
     it "names why a row is distrusted":
         # @req REQ-SSPEC-LIB
