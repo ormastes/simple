@@ -1,0 +1,43 @@
+"""
+`Engine2D.create_with_priority` walks a list of candidates, so each one makes
+ONE device attempt: a transient CUDA context OOM moves on to the next name
+instead of waiting in the named-caller retry
+(doc/08_tracking/bug/cuda_context_create_transient_oom_2026-12-01.md).
+
+The examples run in order: the one-attempt example must run before any
+example that leaves a valid shared CUDA session in the process.
+Audience: engineers maintaining the Engine2D GPU lanes.
+"""
+
+use std.spec.step
+use std.gc_async_mut.cuda.{cuda_available}
+use std.gc_async_mut.gpu.engine2d.cuda_session.{cuda_ctx_inject_oom_for_spec}
+use std.gc_async_mut.gpu.engine2d.backend_cuda.{cuda_shared_session_with_retry}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+
+describe "create_with_priority candidate attempts":
+
+    it "a cuda candidate makes ONE context attempt and the next candidate wins":
+        step("Verify: two injected OOMs are not retried; the cpu candidate is created")
+        if not cuda_available():
+            print "[priority-candidate] one attempt: not exercised (no CUDA runtime)"
+            return
+        cuda_ctx_inject_oom_for_spec(2)
+        var eng = Engine2D.create_with_priority(64, 64, ["cuda", "cpu"])
+        cuda_ctx_inject_oom_for_spec(0)
+        print "[priority-candidate] one attempt: backend={eng.backend_name()}"
+        expect(eng.backend_name() == "cuda").to_equal(false)
+        eng.shutdown()
+
+    it "a cuda candidate whose shared context exists is created":
+        step("Verify: the one-attempt gate passes a cached session and the lane comes up")
+        if not cuda_available():
+            print "[priority-candidate] cached: not exercised (no CUDA runtime)"
+            return
+        val cached = cuda_shared_session_with_retry()
+        if not cached.is_valid():
+            print "[priority-candidate] cached: not exercised (CUDA context unavailable)"
+        else:
+            var eng = Engine2D.create_with_priority(64, 64, ["cuda", "cpu"])
+            expect(eng.backend_name()).to_equal("cuda")
+            eng.shutdown()

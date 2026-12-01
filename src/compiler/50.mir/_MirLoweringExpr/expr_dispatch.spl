@@ -2369,6 +2369,7 @@ impl MirLowering:
             self.builder = b_char
             if val char_local = char_res:
                 self.mark_tagged_text_local(char_local.id)
+                self.fresh_text_temps[char_local.id] = true
                 return mir_operand_copy(char_local)
             return mir_operand_copy(local)
         if not (is_bool or is_float or is_u64 or is_numeric):
@@ -2399,8 +2400,73 @@ impl MirLowering:
         self.builder = b_num
         if val num_local = num_res:
             self.mark_tagged_text_local(num_local.id)
+            self.fresh_text_temps[num_local.id] = true
             return mir_operand_copy(num_local)
         mir_operand_copy(local)
+
+    # String temporaries (bug pure_simple_twin_string_temporaries_never_dropped_2026-12-01;
+    # seed twin: is_fresh_string_expr in compiler_rust/.../mir/lower/array_move.rs).
+    # A concat operand is freed right after the concat only when it is a
+    # compiler-created fresh string: a concat result, a scalar render made by
+    # coerce_concat_operand, or an interpolation segment. rt_value_to_string /
+    # rt_to_string are never marked: the C runtime returns a string argument
+    # unchanged, so their "result" may be the caller's own string.
+
+    fn hir_expr_is_fresh_text(expr: HirExpr) -> bool:
+        """The operand expression itself evaluates to a new string: a `+` or
+        an interpolated literal. A name, field, call or capture never is."""
+        val disc = _sffi_enum_discriminant<HirExprKind>(expr.kind)
+        if disc == _sffi_enum_discriminant<HirExprKind>(HirExprKind.Binary(HirBinOp.Add, expr, expr)):
+            match expr.kind:
+                case HirExprKind.Binary(op, _, _):
+                    return _sffi_enum_discriminant<HirBinOp>(op) == _sffi_enum_discriminant<HirBinOp>(HirBinOp.Add)
+                case _: return false
+        if disc == _sffi_enum_discriminant<HirExprKind>(HirExprKind.StringLit("", None)):
+            match expr.kind:
+                case HirExprKind.StringLit(_, interps_opt):
+                    val interps: [HirInterpolation]? = interps_opt
+                    if val present = interps:
+                        return present.len() > 0
+                    return false
+                case _: return false
+        false
+
+    me free_concat_operand(operand: MirOperand, source: LocalId, source_expr: HirExpr?):
+        """Free `operand` after the concat that consumed it, when it is fresh.
+        `source` is the local before coerce_concat_operand: a different local
+        is a render this concat made; the same local is freed only when its
+        expression (`source_expr`) is itself a fresh string."""
+        var id = -1
+        match operand.kind:
+            case MirOperandKind.Copy(l): id = l.id
+            case MirOperandKind.Move(l): id = l.id
+            case _: return
+        if not self.is_fresh_text_temp(id):
+            return
+        if id == source.id:
+            if val e = source_expr:
+                if not self.hir_expr_is_fresh_text(e):
+                    return
+            else:
+                return
+        self.emit_text_temp_free(id)
+
+    fn is_fresh_text_temp(id: i64) -> bool:
+        self.fresh_text_temps.contains(id) and self.fresh_text_temps[id]
+
+    me emit_text_temp_free(id: i64):
+        """rt_string_free a fresh temp exactly once (a no-op on shared cache
+        strings). MirInstKind.Drop would be a no-op in LLVM codegen."""
+        if not self.is_fresh_text_temp(id):
+            return
+        self.fresh_text_temps[id] = false
+        val free_fn = MirOperand(kind: MirOperandKind.Const(
+            MirConstValue.Str("rt_string_free"),
+            MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [MirType.i64()], return_type: MirType.i64(), is_variadic: false)))
+        ), call_origin: MirCallOrigin.Runtime)
+        var b = self.builder
+        b.emit_call(free_fn, [mir_operand_copy(LocalId(id: id))], MirType.i64())
+        self.builder = b
 
     me lower_tuple_field_raw(base_local: LocalId, elem_type: MirType, index: i64) -> LocalId:
         """Read tuple field `index` via a direct GEP+load off the tuple's
@@ -4018,6 +4084,7 @@ impl MirLowering:
         self.builder = b
         if val tagged = result:
             self.mark_tagged_text_local(tagged.id)
+            self.fresh_text_temps[tagged.id] = true
             return tagged
         self.error_fatal("unable to emit counted interpolation segment", None)
         bytes
@@ -4033,6 +4100,7 @@ impl MirLowering:
         self.builder = b
         if val tagged = result:
             self.mark_tagged_text_local(tagged.id)
+            self.fresh_text_temps[tagged.id] = true
             return tagged
         self.error_fatal("unable to emit tagged interpolation concat", None)
         left
@@ -4060,9 +4128,19 @@ impl MirLowering:
             var rendered = mir_operand_copy(interp_local)
             if not self.is_tagged_text_local(interp_local.id):
                 rendered = self.coerce_concat_operand(interp_local)
-            result_local = self.emit_interpolation_concat(result_local, rendered)
+            # The chain's own pieces (previous intermediate, segments, scalar
+            # renders) are freed once consumed; the final result is not.
+            val before_slot = result_local
+            result_local = self.emit_interpolation_concat(before_slot, rendered)
+            if result_local.id != before_slot.id:
+                self.emit_text_temp_free(before_slot.id)
+                self.free_concat_operand(rendered, interp_local, Some(interp_expr))
             val next_segment = self.emit_interpolation_segment(segments[k + 1])
-            result_local = self.emit_interpolation_concat(result_local, mir_operand_copy(next_segment))
+            val before_segment = result_local
+            result_local = self.emit_interpolation_concat(before_segment, mir_operand_copy(next_segment))
+            if result_local.id != before_segment.id:
+                self.emit_text_temp_free(before_segment.id)
+                self.emit_text_temp_free(next_segment.id)
             k = k + 1
         result_local
 
@@ -7735,6 +7813,11 @@ impl MirLowering:
                         # Reassignment into an i64 renderer-result slot must
                         # preserve that provenance instead of re-rendering it.
                         self.mark_tagged_text_local(cat_local.id)
+                        # rt_strcat_tagged copies both operands: free the
+                        # fresh ones (seed: lowering_expr_ops.rs left_fresh).
+                        self.free_concat_operand(cat_left, left_local, Some(left))
+                        self.free_concat_operand(cat_right, right_local, Some(right))
+                        self.fresh_text_temps[cat_local.id] = true
                         return cat_local
 
                 # #148: untyped/native-path text `==`/`!=` must compare

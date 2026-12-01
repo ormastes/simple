@@ -3206,7 +3206,11 @@ static int rt_core_is_registered_immortal_ptr(void* ptr) {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
+#if defined(__APPLE__)
+extern void rt_heap_set_external_ptr_checker(uintptr_t checker) __attribute__((weak_import));
+#else
 extern void rt_heap_set_external_ptr_checker(uintptr_t checker) __attribute__((weak));
+#endif
 
 static int rt_core_is_registered_heap_ptr_bridge(void* ptr) {
     return rt_core_is_registered_immortal_ptr(ptr);

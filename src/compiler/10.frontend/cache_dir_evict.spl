@@ -231,6 +231,11 @@ fn _cache_evict_is_coordination_dir(name: text) -> bool:
         name.starts_with("mir-queue-") or
         name.starts_with("closure-request-"))
 
+fn _cache_evict_is_known_file_suffix(name: text) -> bool:
+    (name.ends_with(".spab") or name.ends_with(".seal") or
+        name.ends_with(".fpc") or name.ends_with(".u006") or
+        name.ends_with(".hirc") or name.ends_with(".mir"))
+
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in _evict_dir_exists", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn _evict_dir_exists(path: text) -> bool:
     val native = host_path_native(path)
@@ -296,7 +301,7 @@ pub fn cache_dir_reap_stale_tmp_v1(dir: text, now_secs: i64 = 0) -> i64:
                 if tmp_mtime > 0 and now - tmp_mtime >= CACHE_EVICT_TMP_GRACE_SECS:
                     if _evict_file_delete(path):
                         removed = removed + 1
-            elif not _cache_evict_is_coordination_dir(name):
+            elif not _cache_evict_is_known_file_suffix(name) and not _cache_evict_is_coordination_dir(name):
                 if _evict_dir_exists(path):
                     pending_dirs.push(path)
     removed
@@ -451,7 +456,7 @@ fn _cache_evict_collect_tree_keys(root_dir: text, suffix: text, live_key_counts:
             if name.ends_with(suffix):
                 if _evict_file_size(path) > 0:
                     _cache_evict_record_live_key(live_key_counts, name)
-            elif not _cache_evict_is_coordination_dir(name):
+            elif not _cache_evict_is_known_file_suffix(name) and not _cache_evict_is_coordination_dir(name):
                 if _evict_dir_exists(path):
                     pending_dirs.push(path)
 
@@ -476,7 +481,7 @@ fn _cache_evict_walk_tree_into_plan(root_dir: text, suffix: text, now_secs: i64,
             if name.ends_with(suffix):
                 if _cache_evict_account_file(plan, path, name, now_secs, protect_since_secs) and track_keys:
                     _cache_evict_record_live_key(live_key_counts, name)
-            elif not _cache_evict_is_coordination_dir(name):
+            elif not _cache_evict_is_known_file_suffix(name) and not _cache_evict_is_coordination_dir(name):
                 if _evict_dir_exists(path):
                     pending_dirs.push(path)
 
@@ -552,19 +557,42 @@ pub fn _cache_dir_evict_frontend_to_cap_at(dir: text, max_bytes: i64, now_secs: 
     plan.removed_count()
 
 var _cache_dir_frontend_store_ticks: i64 = 0
+var _cache_dir_frontend_last_tmp_reap_secs: i64 = 0
+var _cache_dir_frontend_last_tmp_reap_dir: text = ""
+
+# Windowed frontend tick helper: reaps orphan `.tmp` files only on directory
+# changes or once per CACHE_EVICT_TMP_GRACE_SECS (1 hour), avoiding per-sweep
+# full-tree `.tmp` scans while preserving daemon/multi-dir reaping.
+# reason: cache directory path, byte cap, epoch seconds, and removed count match _cache_dir_evict_frontend_to_cap_at
+@allow(primitive_api)
+pub fn _cache_dir_evict_frontend_tick_at_v1(dir: text, max_bytes: i64, now_secs: i64) -> i64:
+    if max_bytes <= 0 or dir == "":
+        return 0
+    if dir != _cache_dir_frontend_last_tmp_reap_dir or now_secs - _cache_dir_frontend_last_tmp_reap_secs >= CACHE_EVICT_TMP_GRACE_SECS:
+        val _reaped_tmp = cache_dir_reap_stale_tmp_v1(dir, now_secs)
+        _cache_dir_frontend_last_tmp_reap_dir = dir
+        _cache_dir_frontend_last_tmp_reap_secs = now_secs
+    _cache_dir_evict_frontend_to_cap_at(dir, max_bytes, now_secs)
 
 # Shared cadence counter across `.fpc` and `.spab` stores so mixed stores
 # enforce the combined frontend cap every CACHE_EVICT_SWEEP_INTERVAL stores.
 # reason: cache directory path and removed entry count match cache_dir_evict_frontend_to_cap_v1
+@representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in cache_dir_evict_frontend_tick_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 @allow(primitive_api)
 pub fn cache_dir_evict_frontend_tick_v1(dir: text) -> i64:
     _cache_dir_frontend_store_ticks = _cache_dir_frontend_store_ticks + 1
     if not cache_dir_evict_due(_cache_dir_frontend_store_ticks):
         return 0
-    cache_dir_evict_frontend_to_cap_v1(dir, cache_dir_max_bytes())
+    val max_bytes = cache_dir_max_bytes()
+    if max_bytes <= 0 or dir == "":
+        return 0
+    var now_micros: i64 = 0
+    unsafe(capabilities: [ffi]):
+        now_micros = rt_time_now_unix_micros()
+    _cache_dir_evict_frontend_tick_at_v1(dir, max_bytes, now_micros / 1000000)
 
 export CACHE_DEFAULT_MAX_BYTES, CACHE_EVICT_GRACE_SECS, CACHE_EVICT_SWEEP_INTERVAL, CACHE_EVICT_TMP_GRACE_SECS
 export CacheTreeEvictRequestV1, CacheTreeEvictSummaryV1
 export cache_dir_max_bytes, cache_dir_evict_due, cache_dir_evict_to_cap, cache_dir_evict_tree_to_cap_v1
 export cache_dir_reap_stale_tmp_v1, cache_dir_evict_frontend_to_cap_v1, cache_dir_evict_frontend_tick_v1
-export _cache_dir_evict_to_cap_at, _cache_dir_evict_frontend_to_cap_at
+export _cache_dir_evict_to_cap_at, _cache_dir_evict_frontend_to_cap_at, _cache_dir_evict_frontend_tick_at_v1

@@ -44,7 +44,7 @@ use std.gc_async_mut.gpu.browser_engine.script.simple_script.{
 use std.gc_async_mut.gpu.browser_engine.script.agent_script.{
     agent_script_is_type, execute_agent_script
 }
-use std.gc_async_mut.gpu.browser_engine.script.event_loop.{EventLoop}
+use std.gc_async_mut.gpu.browser_engine.script.event_loop.{ScriptEventLoop}
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_attr, be_dom_has_attr, be_dom_get_text_content,
@@ -2974,6 +2974,10 @@ class BrowserSession:
     current_style_html: text
     source_html: text
     current_dom: BeDomNode
+    # Bumped on every write of current_dom; the SimpleScript VM is re-installed
+    # for an event turn only when ss_vm_dom_revision is behind it (design §2.1).
+    dom_revision: i64
+    ss_vm_dom_revision: i64
     dom_generation: DomDocumentGeneration
     dom_identity_index: DomIdentityIndex?
     runtime_enabled: bool
@@ -3069,7 +3073,7 @@ class BrowserSession:
             initial_dom, initial_generation
         ).unwrap()
         var initial_script = SimpleScriptExecutor.new(
-            EventLoop.new(), ConsoleBuffer.new()
+            ScriptEventLoop.new(), ConsoleBuffer.new()
         )
         if not initial_script.install_document_state(
             initial_dom, initial_index, initial_generation
@@ -3093,6 +3097,8 @@ class BrowserSession:
             current_style_html: "",
             source_html: blank_page_html(),
             current_dom: initial_dom,
+            dom_revision: 0,
+            ss_vm_dom_revision: -1,
             dom_generation: initial_generation,
             dom_identity_index: Some(initial_index),
             runtime_enabled: runtime_enabled,
@@ -3270,6 +3276,11 @@ impl BrowserSession:
                 return Err("invalid_document")
             next_runtime_state = Some(next_state)
         self.current_dom = next_dom
+        self.dom_revision = self.dom_revision + 1
+        # install_document_state installs the SimpleScript VM only on a
+        # generation change; otherwise the next SimpleScript turn does it.
+        if replace_document:
+            self.ss_vm_dom_revision = self.dom_revision
         self.dom_generation = next_generation
         self.dom_identity_index = Some(next_index)
         self.simple_script_executor = next_script
