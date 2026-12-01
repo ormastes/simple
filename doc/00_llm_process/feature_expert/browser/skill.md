@@ -555,7 +555,7 @@ Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
   (utility, date, template, ui, chart), fixtures + licenses in
   `test/fixtures/js/libs/`. Each `it` loads fixtures into a BrowserSession page
   (`run_after_libraries`), 30-220 s per file. Flip an in-development scenario
-  by moving it to the sanity file; open rows are todo 698-705.
+  by moving it to the sanity file; open rows are todo 706-713.
 - **ES2015 params** are lowered in the PARSER (`_js_parser_lower_params`):
   defaults/rest/destructuring become a JS prologue on the body source. The
   interpreter still binds params by plain name — keep it that way (perf lane).
@@ -563,7 +563,7 @@ Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
   `interpreter_object.spl`) installed on the first identifier miss of one of
   those names. Date is UTC with a deterministic clock (`NATIVE_CLOCK_NOW` =
   2026-01-01Z + `timer_current_time_ms`, so `advance_time` moves it).
-  keys/values/entries return arrays — no iterator protocol yet (todo 704).
+  keys/values/entries return arrays — no iterator protocol yet (todo 712).
 - **Truncation is real now.** `pop`/`shift`/`splice`/`length = n` call
   `ObjectStore.truncate_array`, which marks detached index slots
   `DEAD_SLOT_OWNER` (-7); `sync_prop_slots` must skip them. Polyfills may splice.
@@ -591,10 +591,18 @@ slots, array ToPrimitive, Map/Set for-of/spread, shorthand methods).
   ToPrimitive when one side is an object (dayjs). `{} == '[object Object]'` is
   still false.
 - **`Array(n)` / `new Array(n)`** make n holes (`_js_array_ctor_call`).
-  `String.prototype.search` added (Mustache); `fn.length` = params before rest (underscore sizes `Array(fn.length)`).
+  `String.prototype.search` added (Mustache); `fn.length` = params before the first default or rest (the parser appends a hidden `__simple_len_<k>`; underscore sizes `Array(fn.length)`).
+- **Trap: class fields are a step, not constructor text.** The parser emits
+  them as a hidden `__simple_fields` member; `_js_init_fields` runs it at
+  base-constructor entry and right after each `super()` returns (also the
+  implicit one, and one nested in a block). Splicing them into the constructor
+  ran them before `super()` and dropped the implicit `super(...args)`.
+- **Setter errors propagate:** `_assign_object_property` / `_write_member_value`
+  return a result; never discard a setter call's result.
 - **Trap: do not make an identifier miss throw ReferenceError.** Without `var`
   hoisting, react-dom/Vue/rxjs read vars before their assignment and die.
-  Catchable ReferenceError waits on scope resolution (JS perf lane); todo 703.
+  Catchable ReferenceError waits on scope resolution (JS perf lane); todo 711.
+
 ## Simple page scripts (`<script type="text/simple">`) — 2026-12-01
 
 Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its shared-component table before touching script execution in either the JS engine or the Simple page path.
