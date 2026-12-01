@@ -4333,9 +4333,9 @@ pub fn sfnt_glyf_measure_codepoint_advances_kerned(blob: [u8], codepoints: [i64]
 # Returns two milli-px values per codepoint, relative to the RUN origin (the
 # glyph's pen is the sum of the earlier `hmtx` advances plus the `kern` pairs
 # of `kern_info`, from `sfnt_blob_kern_face_info(blob)`, which the caller keeps
-# with its blob); a codepoint whose outline misses the band, or an ignorable
-# one with no glyph, gives left > right. [] when any other codepoint has no
-# glyph in this face. The directory and outlines come from the parse memo.
+# with its blob); a codepoint whose outline misses the band gives left > right.
+# [] when any codepoint has no glyph in this face or is a bidi control.
+# The directory and outlines come from the parse memo.
 # reason: an SFNT blob, codepoints and milli-px band edges are the font-table domain.
 # @allow(primitive_api)
 pub fn sfnt_glyph_band_intercepts_milli(blob: [u8], kern_info: [i64], codepoints: [i64], size_milli: i64, band_top_milli: i64, band_bottom_milli: i64) -> [i64]:
@@ -4361,11 +4361,12 @@ pub fn sfnt_glyph_band_intercepts_milli(blob: [u8], kern_info: [i64], codepoints
     val n = codepoints.len()
     var gids: [i64] = [0; n]
     sfnt_cmap_glyph_ids_into(font, codepoints, gids)
-    # A run this face cannot fully cover is painted in a fallback face (the
-    # browser engine falls back per RUN: CJK, Hangul, emoji, symbols, a kana
-    # sound mark), so pens walked in THIS face would cut the rule under glyphs
-    # that were never painted here: answer no intercepts at all.
-    if not _band_gids_cover(codepoints, gids):
+    # A run with any codepoint this face has no glyph for is either painted in
+    # a fallback face (CJK, Hangul, emoji, symbols, a kana sound mark, U+FEFF)
+    # or advanced by the painter differently from this walk's `.notdef`
+    # (U+FE0F ~12 px, a `pre` tab or U+2060 ~4 px at 16 px), and a bidi control
+    # moves the painted ink though its own pen does not: answer no intercepts.
+    if not _band_gids_cover(codepoints, gids, false):
         return out
     val scale = size_px / units_per_em as f64
     # The band in font units, y up: below the baseline is negative.
@@ -4397,10 +4398,11 @@ pub fn sfnt_glyph_band_intercepts_milli(blob: [u8], kern_info: [i64], codepoints
         ci = ci + 1
     out
 
-# Whether the face in `blob` has a glyph for every codepoint of `codepoints`
-# that is not ignorable (`_band_codepoint_ignorable`); false for an unreadable
-# blob. Skip-ink asks it of a whole text node: one uncovered codepoint sends
-# the node to a fallback face.
+# Whether the face in `blob` has a glyph for every codepoint of a `#text`
+# node's whole text, with no bidi control (`_band_codepoint_bidi_control`);
+# only source whitespace that layout collapses before it reaches a run (tab,
+# newline, form feed, carriage return) may lack a glyph. False for an
+# unreadable blob. Skip-ink asks it once per node before cutting any line.
 # reason: an SFNT blob and Unicode codepoints are the font-table domain.
 # @allow(primitive_api)
 pub fn sfnt_blob_covers_codepoints(blob: [u8], codepoints: [i64]) -> bool:
@@ -4411,24 +4413,29 @@ pub fn sfnt_blob_covers_codepoints(blob: [u8], codepoints: [i64]) -> bool:
         None: return false
     var gids: [i64] = [0; codepoints.len()]
     sfnt_cmap_glyph_ids_into(font, codepoints, gids)
-    _band_gids_cover(codepoints, gids)
+    _band_gids_cover(codepoints, gids, true)
 
-fn _band_gids_cover(codepoints: [i64], gids: [i64]) -> bool:
+# `node_text`: the codepoints are a whole source text node, whose collapsible
+# whitespace never reaches a run; for a run (`false`) every codepoint needs a
+# glyph, since a `pre` tab that does reach it is advanced by the painter, not
+# by `hmtx`.
+fn _band_gids_cover(codepoints: [i64], gids: [i64], node_text: bool) -> bool:
     var i: i64 = 0
     while i < codepoints.len():
-        if gids[i] <= 0 and not _band_codepoint_ignorable(codepoints[i]):
+        val cp = codepoints[i]
+        if _band_codepoint_bidi_control(cp):
+            return false
+        if gids[i] <= 0 and not (node_text and (cp == 9 or cp == 10 or cp == 12 or cp == 13)):
             return false
         i = i + 1
     true
 
-# A codepoint that never inks and never sends a run to a fallback face, so a
-# face without a glyph for it still paints the run: C0/C1 controls (tab,
-# newline), soft hyphen, zero-width and bidi format characters, word joiners,
-# BOM and the variation selectors U+FE00..FE0F.
-fn _band_codepoint_ignorable(cp: i64) -> bool:
-    cp < 0x20 or (cp >= 0x7F and cp <= 0x9F) or cp == 0xAD or
-        (cp >= 0x200B and cp <= 0x200F) or (cp >= 0x2028 and cp <= 0x202E) or
-        (cp >= 0x2060 and cp <= 0x2064) or cp == 0xFEFF or (cp >= 0xFE00 and cp <= 0xFE0F)
+# ALM, LRM / RLM, the embeddings and overrides U+202A..202E and the isolates
+# U+2066..2069: the painter moves later ink for them (U+200E ~4 px left at
+# 16 px) while the pen walk does not, whether or not the face maps them.
+fn _band_codepoint_bidi_control(cp: i64) -> bool:
+    cp == 0x061C or cp == 0x200E or cp == 0x200F or (cp >= 0x202A and cp <= 0x202E) or
+        (cp >= 0x2066 and cp <= 0x2069)
 
 # [min x, max x] of the outline inside lo < y < hi (font units), [] if none.
 fn _band_intercept(commands: [SfntGlyfCommand], lo: f64, hi: f64) -> [f64]:

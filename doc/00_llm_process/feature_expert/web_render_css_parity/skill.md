@@ -7195,14 +7195,26 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   ANY of its lines: `browser_face_covers_text` (font_renderer.spl, over
   `sfnt_blob_covers_codepoints`) is asked of `node.text_data` before the line
   loop, and `sfnt_glyph_band_intercepts_milli` also answers [] for an
-  uncovered run. Uncovered = a non-ignorable codepoint maps to glyph 0
-  (ignorable = C0/C1 controls incl. tab, soft hyphen, zero-width / bidi
-  format chars, word joiners, BOM, U+FE00..FE0F).
-- **Trap — the face is per NODE, not per line.** `st.resolved_font_identity`
-  is resolved once from the node's whole text (`core.spl` metrics), so in a
-  wrapped `gypsy page gypsy 日本語 gypsy jumping` the lines with no CJK are
-  painted in the fallback face too; a per-line coverage check left them cut
-  (spec AC-5b red: 14 rects for 5 lines).
+  uncovered run. A RUN is uncovered when ANY codepoint maps to glyph 0 or is a
+  bidi control (U+061C, 200E/200F, 202A..202E, 2066..2069); a NODE may also
+  hold glyph-less tab / LF / FF / CR, which are trimmed before any run.
+- **Trap — no "ignorable" codepoint is safe for the pen walk.** b8153b71a65
+  exempted controls, ZW / bidi format chars, BOM and variation selectors;
+  Fable's pixel probe (16 px, `pre`) found U+FE0F / FE00 cuts ~12 px right,
+  `pre` tab / U+2060 / U+2028 / U+2062 ~4 px right, U+200E / 202A ~4 px left,
+  and U+FEFF sends the run to another face. Spec AC-8 pins seven of them.
+- **Trap — a source newline INSIDE a normal-flow text node is not collapsed.**
+  `gypsy\npage` (or `\t`, `\r\n`) keeps the raw codepoint in the run's
+  `text_value` and paints a box at 53-57 where Chrome paints a space (ink
+  probe, 16 px Liberation Sans) — pre-existing, not skip-ink; such runs now
+  get no cuts. Leading / trailing source whitespace is trimmed and keeps its
+  cuts (AC-8b).
+- **Coverage is decided per NODE (over-suppression, safe).** In a wrapped
+  `gypsy page gypsy 日本語 gypsy jumping` only line 3 reports the fallback
+  `font-identity`; lines 1, 2, 4, 5 are painted in Liberation Sans yet lose
+  their cuts because the node check fails (spec AC-5b pins one rule per line).
+  A per-line check would cut them (14 rects for 5 lines) and is likely right;
+  not switched without a pixel proof.
 - **Trap — this engine falls back per RUN, Chrome per cluster.** One `日`,
   `✓`, `★`, `⌘`, emoji, Hangul or Thai codepoint (or a kana mark U+3099 in a
   Latin family, sent to the CJK face by `_resolved_font_cjk_fallback_family`)
@@ -7241,7 +7253,7 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   column runs of an underline row (Chrome `--disable-gpu`, `#0f0` rule);
   intercept fits ran as a scratch `.spl` over `sfnt_glyph_band_intercepts_milli`
   scanning the band shift against every measured row at once.
-- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-7 (AC-4: letter-spaced k = 4; AC-5/6: fallback-face runs; AC-7: `initial`),
+- Specs: `text_underline_skip_ink_chrome159_spec.spl` AC-1..AC-8b (AC-4: letter-spaced k = 4; AC-5/5b/6: fallback-face runs; AC-7: `initial`; AC-8/8b: glyph-less format chars, trimmed source whitespace),
   `kana_voicing_mark_compose_chrome159_spec.spl` AC-1..AC-4 (red on base
   151b7911bc9, green on the lane). `list_marker_italic_underline_paint_spec`
   AC-7 now accepts the split rule (`working anchor`: cut around the `g`).
@@ -7270,10 +7282,16 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   none was 1.3-1.7x before the memo and is unchanged by it (final: auto
   2.36 / 4.09 / 2.30 s, none 1.37 / 1.46 / 1.09 s) — the review's 2-3x
   reproduced here only as 1.3-2.8x. The real evidence is the call probe:
-  intercepts are memoized per (face file, size, band, content), so 300
+  intercepts are memoized per (family, style, size, band, content), so 300
   repeat calls go 301 -> 1-5 ms and a repainted frame pays nothing; face
-  blobs + kern index are kept per candidate path (8 slots; one slot re-read
-  the font on every regular/bold switch — not separately timed). The FIRST
+  blobs + kern index are kept per candidate path, 8 slots, oldest ONE
+  evicted. **Trap (Fable, b8153b71a65):** resolving the face before the memo
+  lookup and clearing the whole blob cache when full re-read font files on
+  every frame past 8 faces. The memo is now looked up first. 12-face page
+  (Liberation Sans / Serif / Mono x 4 styles, 72 underlined lines, Draw IR,
+  warm frames 1-3, two alternated runs, load ~55): before auto 355/152/173
+  and 78/87/80 ms, after auto 86/94/92 and 64/69/67 ms; `none` 44-173 ms
+  either side. The FIRST
   frame of a page with distinct link texts still pays ~1-3 ms per run (300
   distinct calls 271-1052 ms under load). A per-(face, glyph, size, band)
   memo inside the pen walk was NOT built — open.

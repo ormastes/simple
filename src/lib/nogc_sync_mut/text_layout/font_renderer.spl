@@ -5197,7 +5197,7 @@ fn _browser_face_line_units(spec_path: text) -> [i64]:
 
 var _browser_skip_ink_blobs: Dict<text, [u8]> = {}
 var _browser_skip_ink_kerns: Dict<text, [i64]> = {}
-var _browser_skip_ink_blob_count: i64 = 0
+var _browser_skip_ink_blob_order: [text] = []
 val _BROWSER_SKIP_INK_BLOB_LIMIT: i64 = 8
 var _browser_skip_ink_runs: Dict<text, [i64]> = {}
 var _browser_skip_ink_covers: Dict<text, bool> = {}
@@ -5205,9 +5205,10 @@ var _browser_skip_ink_run_count: i64 = 0
 val _BROWSER_SKIP_INK_RUN_LIMIT: i64 = 4096
 
 # The candidate path of the primary face of `family` whose blob (and `kern`
-# info) the skip-ink memo holds, loading it on a miss; "" when no face file
+# info) the skip-ink cache holds, loading it on a miss; "" when no face file
 # answers. Blobs are kept per candidate path (a regular/bold mix re-read the
-# font file on every switch with one slot), bounded, starting over when full.
+# font file on every switch with one slot); when full, the oldest one face is
+# evicted, never the whole cache. Only reached on a run/cover memo miss.
 fn _browser_skip_ink_face(family: text, bold: bool, italic: bool) -> text:
     for candidate in browser_font_candidates_for_family(browser_font_family_for_style(family, bold, italic)):
         val clean_path = _browser_face_file_path(candidate)
@@ -5219,13 +5220,14 @@ fn _browser_skip_ink_face(family: text, bold: bool, italic: bool) -> text:
             val blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_blob(raw_blob, face_idx)
             if blob.len() == 0:
                 return ""
-            if _browser_skip_ink_blob_count >= _BROWSER_SKIP_INK_BLOB_LIMIT:
-                _browser_skip_ink_blobs = {}
-                _browser_skip_ink_kerns = {}
-                _browser_skip_ink_blob_count = 0
+            if _browser_skip_ink_blob_order.len() as i64 >= _BROWSER_SKIP_INK_BLOB_LIMIT:
+                val evicted = _browser_skip_ink_blob_order[0]
+                _browser_skip_ink_blob_order.remove(0)
+                _browser_skip_ink_blobs.remove(evicted)
+                _browser_skip_ink_kerns.remove(evicted)
             _browser_skip_ink_blobs[candidate] = blob
             _browser_skip_ink_kerns[candidate] = sfnt_blob_kern_face_info(blob)
-            _browser_skip_ink_blob_count = _browser_skip_ink_blob_count + 1
+            _browser_skip_ink_blob_order.push(candidate)
             return candidate
     ""
 
@@ -5241,50 +5243,51 @@ fn _browser_skip_ink_memo_room():
 # `sfnt_glyph_band_intercepts_milli` (left > right = no ink in the band), or []
 # when no face answers or the face does not cover the run. The band is milli px
 # below the baseline at `size_milli` (the device font size). Results are kept
-# per (face file, size, band, content), since every frame repaints every
-# underlined run; the memo is bounded and starts over when full.
+# per (family, style, size, band, content) and looked up BEFORE the face is
+# resolved, so a repainted frame touches no font file (the family value
+# selects the face deterministically; an `@font-face` source is part of it).
+# The memo is bounded and starts over when full.
 # reason: family name, style flags, milli-px size and band edges are the web-style domain.
 # @allow(primitive_api)
 pub fn browser_face_skip_ink_intercepts_milli(family: text, bold: bool, italic: bool, content: text, size_milli: i64, band_top_milli: i64, band_bottom_milli: i64) -> [i64]:
     if content == "" or size_milli <= 0 or not browser_host_has_measured_face_set():
         return []
-    val candidate = _browser_skip_ink_face(family, bold, italic)
-    if candidate == "":
-        return []
-    val run_key = "{candidate}|{size_milli}|{band_top_milli}|{band_bottom_milli}|{content}"
+    val run_key = "{family}|{bold}|{italic}|{size_milli}|{band_top_milli}|{band_bottom_milli}|{content}"
     if val Some(hit) = _browser_skip_ink_runs.get(run_key):
         return hit
-    var blob: [u8] = []
-    var kern: [i64] = [0]
-    if val Some(b) = _browser_skip_ink_blobs.get(candidate):
-        blob = b
-    if val Some(k) = _browser_skip_ink_kerns.get(candidate):
-        kern = k
-    val icepts = sfnt_glyph_band_intercepts_milli(blob, kern, text_codepoints(content), size_milli, band_top_milli, band_bottom_milli)
+    var icepts: [i64] = []
+    val candidate = _browser_skip_ink_face(family, bold, italic)
+    if candidate != "":
+        var blob: [u8] = []
+        var kern: [i64] = [0]
+        if val Some(b) = _browser_skip_ink_blobs.get(candidate):
+            blob = b
+        if val Some(k) = _browser_skip_ink_kerns.get(candidate):
+            kern = k
+        icepts = sfnt_glyph_band_intercepts_milli(blob, kern, text_codepoints(content), size_milli, band_top_milli, band_bottom_milli)
     _browser_skip_ink_memo_room()
     _browser_skip_ink_runs[run_key] = icepts
     icepts
 
-# Whether the primary face of `family` has a glyph for every non-ignorable
-# codepoint of `content` (`sfnt_blob_covers_codepoints`). The engine resolves
-# one face per `#text` node from its WHOLE text, so one uncovered codepoint
-# moves every wrapped line of the node to a fallback face; skip-ink asks this
-# of the node text before cutting any of its lines. Memoized with the runs.
+# Whether the primary face of `family` covers a `#text` node's whole text
+# (`sfnt_blob_covers_codepoints`: every codepoint has a glyph except collapsible
+# source whitespace, and no bidi control). Skip-ink asks it once per node
+# before cutting any of its lines. Memoized with the runs, looked up first.
 # reason: family name, style flags and text content are the web-style domain.
 # @allow(primitive_api)
 pub fn browser_face_covers_text(family: text, bold: bool, italic: bool, content: text) -> bool:
     if not browser_host_has_measured_face_set():
         return false
-    val candidate = _browser_skip_ink_face(family, bold, italic)
-    if candidate == "":
-        return false
-    val key = "{candidate}|{content}"
+    val key = "{family}|{bold}|{italic}|{content}"
     if val Some(hit) = _browser_skip_ink_covers.get(key):
         return hit
-    var blob: [u8] = []
-    if val Some(b) = _browser_skip_ink_blobs.get(candidate):
-        blob = b
-    val covered = sfnt_blob_covers_codepoints(blob, text_codepoints(content))
+    var covered = false
+    val candidate = _browser_skip_ink_face(family, bold, italic)
+    if candidate != "":
+        var blob: [u8] = []
+        if val Some(b) = _browser_skip_ink_blobs.get(candidate):
+            blob = b
+        covered = sfnt_blob_covers_codepoints(blob, text_codepoints(content))
     _browser_skip_ink_memo_room()
     _browser_skip_ink_covers[key] = covered
     covered
