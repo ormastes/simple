@@ -14,7 +14,7 @@ use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const NET_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -151,16 +151,27 @@ impl From<std::io::Error> for NetError {
 // Socket handle registry
 // ============================================================================
 
-/// Type of socket stored in the registry
+/// Type of socket stored in the registry.
+///
+/// Connected/listening sockets are shared `Arc`s: an operation clones the
+/// `Arc` under `SOCKET_REGISTRY`, drops the lock, and only then does I/O.
+/// The registry lock is therefore never held across a blocking syscall
+/// (`accept`, `read`, `peek`, `recv`, `send`, ...), so a thread blocked on
+/// one socket cannot stall any other socket operation. `Read`/`Write` are
+/// implemented for `&TcpStream`, so no per-socket lock is needed; concurrent
+/// I/O on one handle has plain fd semantics, as in the core-C runtime.
+/// The pre-listen `TcpSocket` stays owned: `listen` consumes it, and its
+/// operations (bind, setsockopt) do not block.
 enum SocketEntry {
     TcpSocket(Socket),
-    TcpListener(TcpListener),
-    TcpStream(TcpStream),
-    UdpSocket(UdpSocket),
+    TcpListener(Arc<TcpListener>),
+    TcpStream(Arc<TcpStream>),
+    UdpSocket(Arc<UdpSocket>),
 }
 
 lazy_static! {
-    /// Global socket registry mapping handles to socket objects
+    /// Global socket registry mapping handles to socket objects.
+    /// Lookup/insert/remove only — never held across socket I/O (see `SocketEntry`).
     static ref SOCKET_REGISTRY: Mutex<HashMap<i64, SocketEntry>> = Mutex::new(HashMap::new());
     /// Counter for generating unique handles
     static ref NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
@@ -183,7 +194,7 @@ fn register_tcp_listener(listener: TcpListener) -> i64 {
     SOCKET_REGISTRY
         .lock()
         .unwrap()
-        .insert(handle, SocketEntry::TcpListener(listener));
+        .insert(handle, SocketEntry::TcpListener(Arc::new(listener)));
     handle
 }
 
@@ -193,7 +204,7 @@ fn register_tcp_stream(stream: TcpStream) -> i64 {
     SOCKET_REGISTRY
         .lock()
         .unwrap()
-        .insert(handle, SocketEntry::TcpStream(stream));
+        .insert(handle, SocketEntry::TcpStream(Arc::new(stream)));
     handle
 }
 
@@ -203,13 +214,30 @@ fn register_udp_socket(socket: UdpSocket) -> i64 {
     SOCKET_REGISTRY
         .lock()
         .unwrap()
-        .insert(handle, SocketEntry::UdpSocket(socket));
+        .insert(handle, SocketEntry::UdpSocket(Arc::new(socket)));
     handle
 }
 
 /// Remove a socket from the registry
 fn unregister_socket(handle: i64) -> Option<SocketEntry> {
     SOCKET_REGISTRY.lock().unwrap().remove(&handle)
+}
+
+/// Clone the shared socket of `handle` out of the registry. The registry lock
+/// is released before this returns, so the caller may block on the socket.
+macro_rules! socket_arc {
+    ($handle:expr, $variant:ident) => {{
+        // Named guard, dropped explicitly: a guard temporary in a block's tail
+        // expression would live on through the caller's whole statement
+        // (e.g. a `match socket_arc!(..) { .. }` body doing the I/O).
+        let registry = SOCKET_REGISTRY.lock().unwrap();
+        let found: Option<Arc<_>> = match registry.get(&$handle) {
+            Some(SocketEntry::$variant(s)) => Some(Arc::clone(s)),
+            _ => None,
+        };
+        drop(registry);
+        found
+    }};
 }
 
 // ============================================================================
@@ -255,36 +283,31 @@ pub extern "C" fn rt_net_free_addr_string(ptr: i64, len: i64) {
 // Helper macros for reducing SFFI boilerplate
 // ============================================================================
 
-/// Macro to get registry and socket entry with error handling
+/// Run `$body` with `$socket: &T` for the socket of `handle`, or return
+/// `$error_ret(InvalidHandle)`. The registry lock is NOT held while `$body`
+/// or `$error_ret` runs (see `socket_arc!`), so `$body` may block.
 /// Usage: with_socket!(handle, UdpSocket, error_fn, socket => { use socket here })
 macro_rules! with_socket {
     ($handle:expr, $variant:ident, $error_ret:expr, $socket:ident => $body:expr) => {{
-        let registry = SOCKET_REGISTRY.lock().unwrap();
-        let entry = match registry.get(&$handle) {
-            Some(e) => e,
+        let shared = match socket_arc!($handle, $variant) {
+            Some(s) => s,
             None => return $error_ret(NetError::InvalidHandle),
         };
-        let $socket = match entry {
-            SocketEntry::$variant(s) => s,
-            _ => return $error_ret(NetError::InvalidHandle),
-        };
+        let $socket = &*shared;
         $body
     }};
 }
 
-/// Macro to get mutable registry and socket entry with error handling
+/// Like `with_socket!`, but binds `$socket` as a `mut` `&T` so `Read`/`Write`
+/// (implemented for `&TcpStream`) can be called on it.
 /// Usage: with_socket_mut!(handle, TcpStream, error_fn, socket => { use socket here })
 macro_rules! with_socket_mut {
     ($handle:expr, $variant:ident, $error_ret:expr, $socket:ident => $body:expr) => {{
-        let mut registry = SOCKET_REGISTRY.lock().unwrap();
-        let entry = match registry.get_mut(&$handle) {
-            Some(e) => e,
+        let shared = match socket_arc!($handle, $variant) {
+            Some(s) => s,
             None => return $error_ret(NetError::InvalidHandle),
         };
-        let $socket = match entry {
-            SocketEntry::$variant(s) => s,
-            _ => return $error_ret(NetError::InvalidHandle),
-        };
+        let mut $socket = &*shared;
         $body
     }};
 }
@@ -352,12 +375,28 @@ impl TimeoutSocket for TcpStream {
     }
 }
 
-/// Unified close function for all socket types
+/// Unified close function for all socket types.
+///
+/// Removing the entry drops the registry's `Arc`. If another thread is still
+/// inside an operation on this socket (it holds a clone, possibly blocked in
+/// `read`/`accept`/`recv`), the fd stays open until that clone drops, so it is
+/// never freed or reused under the reader; `shutdown` first wakes such a
+/// blocked call. After removal no new clone can be taken, so the strong count
+/// can only fall and the check below cannot miss a late arrival.
 fn close_socket(handle: i64) -> i64 {
+    let shutdown_if_shared = |sock: socket2::SockRef<'_>, shared: bool| {
+        if shared {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    };
     match unregister_socket(handle) {
-        Some(_) => NetError::Success as i64,
-        None => NetError::InvalidHandle as i64,
+        Some(SocketEntry::TcpStream(s)) => shutdown_if_shared((&*s).into(), Arc::strong_count(&s) > 1),
+        Some(SocketEntry::TcpListener(s)) => shutdown_if_shared((&*s).into(), Arc::strong_count(&s) > 1),
+        Some(SocketEntry::UdpSocket(s)) => shutdown_if_shared((&*s).into(), Arc::strong_count(&s) > 1),
+        Some(SocketEntry::TcpSocket(_)) => {}
+        None => return NetError::InvalidHandle as i64,
     }
+    NetError::Success as i64
 }
 
 /// Macro to create timeout setter functions (read/write)
