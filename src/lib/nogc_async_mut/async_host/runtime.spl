@@ -38,13 +38,22 @@ pub fn _host_run_result_publish<T>(f: fn() -> Result<T, text>, cell: HostFuture<
     1
 
 class HostWorkerBudget:
-    """Worker threads in flight for one multi-threaded runtime.
+    """Worker threads of one multi-threaded runtime.
 
     Read and written only on the runtime's owner thread (inside scheduled
-    polls), so it needs no lock.
+    polls and task cleanups), so it needs no lock. `in_flight` counts workers
+    whose task still waits on them. `detached` holds the workers of cancelled
+    tasks: each runs its body to the end, so it keeps counting against
+    `limit` until a later poll sees it done and joins it. `waiters` parks the
+    tasks that found every slot taken; a freed slot wakes one, so a deep
+    queue is not re-polled task by task while the workers run. `idle_polls`
+    counts consecutive polls that found no worker progress.
     """
     in_flight: usize
     limit: usize
+    detached: [ThreadHandle]
+    waiters: [HostTaskContext]
+    idle_polls: usize
 
 class HostWorkerJob<T>:
     """One task body handed to an OS worker thread.
@@ -60,21 +69,56 @@ class HostWorkerJob<T>:
     result: HostFuture<T>
     body: fn() -> i64
     released: bool
-    pending_polls: i64
+
+fn _host_worker_wake_waiter(budget: HostWorkerBudget):
+    """Wake the first parked task that is still live."""
+    while budget.waiters.len() > 0:
+        var waiter = budget.waiters[0]
+        budget.waiters = budget.waiters[1:]
+        if waiter.wake():
+            return
+        if waiter.is_live():
+            # Ready queue full: keep it parked and stop; the next release retries.
+            budget.waiters = [waiter] + budget.waiters
+            return
+
+fn _host_worker_reap(budget: HostWorkerBudget):
+    """Join every detached worker that has finished, freeing its slot."""
+    var kept: [ThreadHandle] = []
+    var reaped = false
+    for handle in budget.detached:
+        var owned = handle
+        if owned.is_done():
+            owned.join()
+            reaped = true
+        else:
+            kept.push(owned)
+    budget.detached = kept
+    if reaped:
+        _host_worker_wake_waiter(budget)
 
 fn _host_worker_release<T>(job: HostWorkerJob<T>, budget: HostWorkerBudget, detach: bool) -> i64:
-    """Join (or, for a cancelled task, detach) the worker once and free its slot."""
+    """Join (or, for a cancelled task, detach) the worker once and free its slot.
+
+    The slot is freed before the join, so a body that raises (re-raised by the
+    join) does not leak it. A detached worker keeps counting against the
+    budget in `detached` until it finishes.
+    """
     if job.released:
         return 1
     match job.thread:
         case Some(handle):
-            var owned = handle
-            if detach:
-                owned.free()
-            else:
-                owned.join()
             job.released = true
             budget.in_flight = budget.in_flight - 1
+            budget.idle_polls = 0
+            var owned = handle
+            if detach:
+                budget.detached.push(owned)
+                # A task parked behind this slot must re-poll to reap it later.
+                _host_worker_wake_waiter(budget)
+            else:
+                _host_worker_wake_waiter(budget)
+                owned.join()
         case None: pass_do_nothing
     1
 
@@ -94,11 +138,14 @@ fn _host_current_context(scheduler: HostScheduler) -> Option<HostTaskContext>:
                 case Err(_): None
         case None: None
 
-fn _host_worker_backoff<T>(job: HostWorkerJob<T>):
-    """Yield while a worker runs; after 64 empty polls, sleep 1 ms per poll so a
-    waiting runtime does not spin a core."""
-    job.pending_polls = job.pending_polls + 1
-    if job.pending_polls > 64:
+fn _host_worker_backoff(budget: HostWorkerBudget):
+    """One poll that found no worker progress. Yields; after 64 such polls in
+    a row, sleeps 1 ms once per `limit` polls (about once per scheduler pass,
+    since only running workers' tasks stay queued), so a waiting runtime does
+    not spin a core. Spawning or joining a worker resets the count."""
+    budget.idle_polls = budget.idle_polls + 1
+    val pass_len: usize = if budget.limit > 0: budget.limit else: 1
+    if budget.idle_polls > 64 and budget.idle_polls % pass_len == 0:
         thread_sleep(1)
     else:
         thread_yield()
@@ -108,25 +155,33 @@ fn _host_worker_poll<T>(job: HostWorkerJob<T>, cell: HostFuture<T>, budget: Host
 
     The first poll spawns the worker when the budget allows and registers a
     cleanup on the task context, so cancelling the task detaches the worker
-    and frees its slot. Later polls re-queue until the worker is done, then
-    join it and publish into the handle's cell. When the task cannot be
-    re-queued (no live context, or a failed wake), the poll completes
-    synchronously instead of leaving the task unpolled.
+    and frees its slot. A task that finds every slot taken parks until a slot
+    frees, unless only detached workers hold the slots (then it re-polls to
+    reap them). Later polls re-queue until the worker is done, then join it
+    and publish into the handle's cell. When the task cannot be re-queued (no
+    live context, or a failed wake), the poll completes synchronously instead
+    of leaving the task unpolled.
     """
     match _host_current_context(scheduler):
         case Some(context):
             var live = context
             match job.thread:
                 case None:
-                    if budget.in_flight < budget.limit:
+                    _host_worker_reap(budget)
+                    if budget.in_flight + budget.detached.len() < budget.limit:
                         val spawned = thread_spawn(job.body)
                         job.thread = Some(spawned)
                         budget.in_flight = budget.in_flight + 1
+                        budget.idle_polls = 0
                         if not live.register_cleanup(spawned.id(), \: _host_worker_release(job, budget, true)):
                             _host_worker_release(job, budget, false)
                             return _host_publish_worker_result(job, cell)
+                    elif budget.in_flight > 0:
+                        # A running worker's join will wake this task.
+                        budget.waiters.push(live)
+                        return 0
                     else:
-                        _host_worker_backoff(job)
+                        _host_worker_backoff(budget)
                     if live.wake():
                         return 0
                     match job.thread:
@@ -137,7 +192,7 @@ fn _host_worker_poll<T>(job: HostWorkerJob<T>, cell: HostFuture<T>, budget: Host
                     _host_publish_worker_result(job, cell)
                 case Some(handle):
                     if not handle.is_done():
-                        _host_worker_backoff(job)
+                        _host_worker_backoff(budget)
                         if live.wake():
                             return 0
                     live.unregister_cleanup(handle.id())
@@ -174,8 +229,13 @@ class HostRuntime:
     internally locked, which is the only lane this has been run on. Return
     values through the handle; do not complete a promise the owner is
     awaiting from inside a body if the code must hold on a compiled lane.
-    Cancelling a task whose worker runs detaches the worker and frees its
-    slot; the body still runs to the end and its result is dropped.
+    Cancelling a task whose worker runs detaches the worker: the body still
+    runs to the end and its result is dropped, and the worker keeps counting
+    against the thread budget until a later poll joins it, so live OS
+    threads never exceed `num_threads`. A worker that is never polled again
+    (the runtime is dropped) is not joined. When a task cannot be re-queued,
+    its poll joins the worker on the owner thread, blocking it for the rest
+    of the body; that is a last resort.
     """
     scheduler: HostScheduler
     next_id: usize
@@ -194,7 +254,7 @@ class HostRuntime:
             next_id: 0,
             mode: RuntimeMode.SingleThreaded,
             num_threads: 1,
-            worker_budget: HostWorkerBudget(in_flight: 0, limit: 0)
+            worker_budget: HostWorkerBudget(in_flight: 0, limit: 0, detached: [], waiters: [], idle_polls: 0)
         )
 
     static fn with_workers(count: usize) -> HostRuntime:
@@ -214,7 +274,7 @@ class HostRuntime:
             next_id: 0,
             mode: RuntimeMode.SingleThreaded,
             num_threads: 1,
-            worker_budget: HostWorkerBudget(in_flight: 0, limit: 0)
+            worker_budget: HostWorkerBudget(in_flight: 0, limit: 0, detached: [], waiters: [], idle_polls: 0)
         )
 
     static fn multi_threaded(num_threads: usize) -> HostRuntime:
@@ -243,7 +303,7 @@ class HostRuntime:
             next_id: 0,
             mode: RuntimeMode.MultiThreaded,
             num_threads: threads,
-            worker_budget: HostWorkerBudget(in_flight: 0, limit: threads)
+            worker_budget: HostWorkerBudget(in_flight: 0, limit: threads, detached: [], waiters: [], idle_polls: 0)
         )
 
     fn is_multi_threaded() -> bool:
@@ -293,7 +353,7 @@ class HostRuntime:
         """
         if not self.is_multi_threaded():
             return self._schedule_handle<T>(priority, body, cell)
-        val job = HostWorkerJob(thread: None, result: target, body: body, released: false, pending_polls: 0)
+        val job = HostWorkerJob(thread: None, result: target, body: body, released: false)
         val budget = self.worker_budget
         val scheduler = self.scheduler
         self._schedule_handle<T>(priority, \: _host_worker_poll(job, cell, budget, scheduler), cell)

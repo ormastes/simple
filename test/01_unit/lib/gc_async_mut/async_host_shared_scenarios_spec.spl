@@ -302,6 +302,31 @@ describe "async_host shared scenarios":
         expect(next.is_finished()).to_be(true)
         expect(next.try_join().unwrap_or(-1)).to_equal(5)
 
+    it "keeps a cancelled task's still-running worker inside the thread budget":
+        var runtime = HostRuntime.multi_threaded(1)
+        var slow = runtime.run_task(slow_worker_task)
+        runtime.scheduler.run_one()
+        expect(runtime.worker_budget.in_flight).to_equal(1)
+        slow.cancel()
+        runtime.scheduler.run_one()
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+        val next = runtime.run_task(scenario_task)
+        var early: i64 = 0
+        while early < 4:
+            runtime.scheduler.run_one()
+            early = early + 1
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+        expect(next.is_finished()).to_be(false)
+        expect(runtime.worker_budget.detached.len()).to_equal(1)
+        var steps: i64 = 0
+        while steps < 3000 and not next.is_finished():
+            runtime.scheduler.run_one()
+            steps = steps + 1
+        expect(next.is_finished()).to_be(true)
+        expect(next.try_join().unwrap_or(-1)).to_equal(5)
+        expect(runtime.worker_budget.in_flight).to_equal(0)
+        expect(runtime.worker_budget.detached.len()).to_equal(0)
+
     it "exposes the package facade names":
         val ready: HostFuture<i64> = PackageFuture<i64>.ready(4)
         expect(poll_i64(ready)).to_equal(4)

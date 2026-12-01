@@ -166,8 +166,14 @@ NOT visible to the caller — return the value through the handle
 (`lambda_private_fn_visibility_at_callee_2026-11-12`; `_host_run_publish` is
 `pub` for that reason). The scheduler's work-stealing queues are still unused.
 Cancelling a task whose worker runs: the spawn registers a task cleanup that
-detaches the worker and frees its slot (`_host_worker_release`); a waiting poll
-yields, then sleeps 1 ms per poll after 64 empty polls.
+detaches the worker into `HostWorkerBudget.detached`, where it still counts
+against `n` until a later poll joins it (live OS threads never exceed `n`).
+The slot is freed before `join()`, so a raising body does not leak it. Tasks
+that find every slot taken park on `waiters` and a freed slot wakes one
+(200 x 5 ms tasks on 2 workers: 6.6 s -> 1.3 s); one backoff counter on the
+budget yields, then sleeps 1 ms once per `n` empty polls after 64. Trap: a
+worker `panic` reaches the joiner as a non-panic error, so `expect_panic`
+cannot pin it (`worker_thread_panic_escapes_spec_catch_panic_2026-12-01`).
 
 ## Browser script pump
 
