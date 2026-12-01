@@ -84,10 +84,17 @@ generators and Simple-language async page scripts.
 - An `await` is `PromiseResolve` + `then(resume_fn, throw_fn)` with no
   derived promise: one tick for a native promise.
 - Sync for-of over a non-array uses the iterator protocol
-  (`exec_for_of_iterator`), and `[...it]` spreads iterables
-  (`spread_iterable_values`); `break` calls `return()`.
-- Parser gap: `switch` is never parsed (todo 531), so `_co_switch` is
-  unreachable until it is.
+  (`exec_for_of_iterator`); `[...it]`, `var [a, b] = it` and `Array.from(it)`
+  go through `spread_iterable_values`; `break` calls `return()`.
+- Loop caps (`CO_MAX_ITERATIONS`) count passes since the last suspension and
+  throw a RangeError (`_co_loop_cap`), never a silent exit. The engine-wide
+  100000-step script budget still ends a script silently (todo 532) and is hit
+  first by a tight loop.
+- `var` in a for init binds in the function env; only a lexical init gets the
+  loop env. Neither executor gives `let` a per-iteration binding (todo 533).
+- Parser: `await`/`typeof`/`void`/`return`/... before `-`/`+` make the sign
+  unary (`_js_parser_binary_operator_is_unary`); a leading `+` is unary plus.
+  `switch` is never parsed (todo 531), so `_co_switch` is unreachable.
 
 ## Verification
 
@@ -97,9 +104,10 @@ systemd-run --user --scope -q -p MemoryMax=12G $SEED test \
   test/01_unit/lib/nogc_sync_mut/js/engine/async/js_promise_job_ordering_spec.spl
 ```
 
-Non-regression set: es5 conformance 47/54, es2015 38/38,
+Non-regression set: es5 conformance 48/54, es2015 38/38,
 `browser_session_wasm_host` 107/107, `js_parser_depth_spec`,
-`js_promise_microtask_limit_spec`, `async/js_async_await_spec` 6/6.
+`js_promise_microtask_limit_spec`, `async/js_async_await_spec` 7/7,
+`async/js_page_job_ordering_spec` 3/3.
 
 ## Status / Handoff
 

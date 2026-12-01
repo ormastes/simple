@@ -11,7 +11,9 @@ bin/simple test test/01_unit/lib/nogc_sync_mut/js/engine/async/js_async_await_sp
 Timers run on a virtual clock (`run_until_idle`). for-in, labelled continue
 across an await and `yield*` in async generators are not resumable yet
 (todo 529); a call evaluated before an await in the same statement re-runs
-on resume (todo 530); switch is not parsed at all (todo 531). No case here
+on resume (todo 530); switch is not parsed at all (todo 531); the 100000-step
+script budget ends a script silently (todo 532); `for (let ...)` has no
+per-iteration binding (todo 533). No case here
 depends on any of these.
 ## Verification guidance and troubleshooting
 A RED shows the engine's log next to node's. Awaiting a native promise costs
@@ -86,6 +88,10 @@ describe "JS async functions, generators and for-await, checked against node 22"
         # oracle: node 22.14 output
         expect(js_log_after_event_loop(r"(async () => { const v = 1 + await Promise.resolve(2) * 3; log(v); })();")).to_equal("7")
         expect(js_log_after_event_loop(r"(async () => { log(await Promise.resolve(true) ? 'y' : 'n'); })();")).to_equal("y")
+        step("await before a unary operand or a regex literal")
+        expect(js_log_after_event_loop(r"(async () => { log(await -1); })();")).to_equal("-1")
+        expect(js_log_after_event_loop(r"(async () => { var x = '2'; log(await +x); })();")).to_equal("2")
+        expect(js_log_after_event_loop(r"(async () => { log(await /a/.test('a')); })();")).to_equal("true")
         step("await inside for (with one and two declarators) and while loops")
         expect(js_log_after_event_loop(r"async function f() { for (let i = 0; i < 3; i++) { await null; log(i); } } f(); log('s');")).to_equal("s 0 1 2")
         expect(js_log_after_event_loop(r"(async () => { for (let i = 0, j = 10; i < 2; i++, j--) { await null; log(i + ':' + j); } })();")).to_equal("0:10 1:9")
@@ -118,6 +124,23 @@ describe "JS async functions, generators and for-await, checked against node 22"
         expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } log([...g()].join(','));")).to_equal("1,2")
         expect(js_log_after_event_loop(r"function* g() { try { yield 1; yield 2; } finally { log('closed'); } } for (const x of g()) { log(x); break; }")).to_equal("1 closed")
         expect(js_log_after_event_loop(r"function* nat() { let n = 0; while (true) yield n++; } var out = []; for (const x of nat()) { if (x > 3) break; out.push(x); } log(out.join(','));")).to_equal("0,1,2,3")
+        step("Array.from, destructuring and call spread accept any iterable")
+        expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } log(Array.from(g()).join(','));")).to_equal("1,2")
+        expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } var [a, b] = g(); log(a + ':' + b);")).to_equal("1:2")
+        expect(js_log_after_event_loop(r"function* g() { yield 1; yield 2; } function f(a, b) { return a + b; } log(f(...g()));")).to_equal("3")
+
+    it "starts coroutines from every call path":
+        # @req JSASYNC-AWAIT-007
+        step("timers, array callbacks, call/apply/bind and Promise.all over async callbacks")
+        # oracle: node 22.14 output
+        expect(js_log_after_event_loop(r"setTimeout(async () => { await null; log('x'); }, 0); log('s');")).to_equal("s x")
+        expect(js_log_after_event_loop(r"[1,2].forEach(async x => { await null; log(x); }); log('s');")).to_equal("s 1 2")
+        expect(js_log_after_event_loop(r"Promise.all([1,2].map(async x => x * 2)).then(v => log(v.join(',')));")).to_equal("2,4")
+        expect(js_log_after_event_loop(r"var o = { k: 5 }; async function f() { await null; return this.k; } f.call(o).then(v => log(v));")).to_equal("5")
+        expect(js_log_after_event_loop(r"function* g(a) { yield a; } log(g.apply(null, [3]).next().value);")).to_equal("3")
+        expect(js_log_after_event_loop(r"async function f(a) { return a + 1; } f.bind(null, 1)().then(v => log(v));")).to_equal("2")
+        step("a var declared in a for init stays function-scoped across awaits")
+        expect(js_log_after_event_loop(r"async function f(){ for (var i=0;i<3;i++){ await null; } log(i); } f();")).to_equal("3")
 
     it "runs async generators and for-await":
         # @req JSASYNC-AWAIT-006
