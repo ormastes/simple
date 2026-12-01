@@ -28,6 +28,9 @@ use std.gpu.engine2d.helpers_text.{text_transparent_blit_buffer}
 use std.gpu.engine2d.backend_emu.{emu_draw_gradient_rect}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_render_batch_atlas_owner_identity}
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
+use std.nogc_sync_mut.gpu.engine2d.sffi_dispatch.{gpu_sffi_uses_interpreter_array_abi}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_copy_u32_into}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 
 extern fn rt_alloc(size: i64) -> i64
 extern fn rt_free(ptr: i64)
@@ -865,16 +868,41 @@ class CudaBackend:
         if cuda_memcpy_dtoh(self.readback_ptr, self.d_framebuffer, self.framebuffer_bytes) != CUDA_SUCCESS:
             return false
         val pixels = _read_u32_pixels_from_host(self.readback_ptr, self.w * self.h)
-        if pixels.len() != self.w * self.h:
+        val stored = self._store_mirror(pixels)
+        # `pixels` is this function's own download; the mirror holds a copy.
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(pixels)
+        if not stored:
             return false
-        self.mirror.w = self.w
-        self.mirror.h = self.h
-        self.mirror.initialized = true
-        self.mirror.buf = pixels
         self.mirror_initialized = true
         self.mirror_current = true
         self.mirror_downloads = self.mirror_downloads + 1
         true
+
+    # Host-mirror ownership, as on Vulkan (`VulkanBackend._store_host_mirror`):
+    # `self.mirror.buf` is PRIVATE to the backend and the pixels of an
+    # `Engine2DReadback` belong to the caller, so the two are never one array.
+    # The interpreter binds an array by value, so there a plain bind is already
+    # a private copy. Compiled lanes lower `self.mirror.buf = pixels` to a full
+    # `rt_array_copy` into a fresh array and never free the previous mirror:
+    # one leaked frame per readback (64,800 KB at 3840x2160,
+    # doc/10_metrics/ui/gpu_offload/4k_sweep_2026-12-01.md), so they refresh
+    # the existing mirror with one native slot copy instead.
+    me _store_mirror(pixels: [u32]) -> bool:
+        """Make the mirror hold `pixels` (a full surface) without sharing the
+        array with its owner. False leaves the mirror unusable."""
+        val total = self.w * self.h
+        if pixels.len() != total:
+            return false
+        self.mirror.w = self.w
+        self.mirror.h = self.h
+        self.mirror.initialized = true
+        if gpu_sffi_uses_interpreter_array_abi():
+            self.mirror.buf = pixels
+            return true
+        if self.mirror.buf.len() != total:
+            self.mirror.buf = [0u32; total]
+        vulkan_sffi_copy_u32_into(self.mirror.buf, pixels, total)
 
     me _ensure_device_current() -> bool:
         if self.device_current:
@@ -1609,12 +1637,13 @@ impl RenderBackend for CudaBackend:
             val rc = cuda_memcpy_dtoh(self.readback_ptr, self.d_framebuffer, self.framebuffer_bytes)
             if rc == CUDA_SUCCESS:
                 val pixels = _read_u32_pixels_from_host(self.readback_ptr, self.w * self.h)
-                self.mirror.w = self.w
-                self.mirror.h = self.h
-                self.mirror.initialized = true
-                self.mirror.buf = pixels
-                self.mirror_initialized = true
-                self.mirror_current = true
+                # The fresh download goes to the caller; the mirror gets a copy.
+                # A failed refresh only means the next host op downloads again.
+                if self._store_mirror(pixels):
+                    self.mirror_initialized = true
+                    self.mirror_current = true
+                else:
+                    self.mirror_current = false
                 if self.cpu_fallback_used:
                     return _cuda_readback(pixels, "cpu_fallback", 0, 0, with_checksum)
                 val device_identity = cuda_device_identity(self.session.device)
