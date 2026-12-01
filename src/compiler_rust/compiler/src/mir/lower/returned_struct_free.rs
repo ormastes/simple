@@ -1,0 +1,349 @@
+//! Free the OUTER block of a struct a call returned, when the caller provably
+//! drops it.
+//!
+//! Native and JIT code never reclaimed a struct a function returned:
+//! `fn relay(x: Memo) -> Memo: x` called 1M times retained ~73 MB. This pass
+//! frees the returned block in two caller shapes:
+//!
+//! * (a) the call is an expression statement whose value nothing reads
+//!   (see `collect_discarded_calls`: a later `Expr`/`return` in its list, or
+//!   a list whose value is itself dead);
+//! * (b) `val r = f(..)` where every other mention of `r` is the root of a
+//!   pure `FieldAccess` chain (not returned, bound, passed, stored, captured,
+//!   a method receiver, or under `Ref`/`Cast`), and every mention follows
+//!   the `Let` in the same list. `r` is freed when its
+//!   declaring statement list falls through, and before every `return`
+//!   lexically after the `Let` in that list. `break`/`continue` edges leak
+//!   (never a wrong free).
+//!
+//! Only the outer block is released. A field read may have handed out an
+//! inner word (text, array, nested struct block), so nested blocks stay.
+//!
+//! Soundness rests on the callee: `Return` lowering makes no copy, so a
+//! function that returns a global, a field, an array element, a `mut`
+//! parameter or a stored parameter hands back storage someone else holds.
+//! [`compute_fresh_struct_returns`] admits a function only when EVERY result
+//! leaf is one of
+//!
+//! * a struct literal of the return type;
+//! * a local bound by exactly one `Let` to such a literal, whose other
+//!   mentions are only field chains;
+//! * a non-`mut` parameter that receives the site-J entry copy
+//!   (`MirLowerer::site_j_keeps_entry_copy` -- the SAME predicate the entry
+//!   copy uses), whose other mentions are only field chains and which is
+//!   never assigned. The copy is an `rt_alloc` block nobody else holds.
+//!
+//! Calls are NOT admitted as leaves (no transitive freshness yet), and
+//! neither are generic, method, `Result`/`Option` or class results.
+//!
+//! Bug: doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+//! ("Fix (2026-12-01, Lane T)" section).
+
+use std::collections::{HashMap, HashSet};
+
+use crate::hir::{HirExpr, HirExprKind, HirFunction, HirStmt, TypeId};
+
+use super::array_move::{
+    borrow_summary_def_ok, borrow_summary_name_ok, child_stmt_lists, count_mentions_stmt, expr_children,
+    local_escapes_except, return_leaves, stmt_direct_exprs, EscapeExempt,
+};
+
+/// Per-function release plan (see the module doc).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct StructReturnReleases {
+    /// (a) `HirStmt::Expr` statements (by address) that are a direct call to a
+    /// fresh-struct function and are not the tail of their list.
+    pub discarded_calls: HashSet<usize>,
+    /// (b) locals whose single `Let` binds a fresh-struct call result and
+    /// whose other mentions are only field chains.
+    pub release_locals: HashSet<usize>,
+    /// (b) exit edges: a `return` statement (by address) lexically after the
+    /// `Let` of each listed local, in that local's declaring list.
+    pub exit_releases: HashMap<usize, Vec<usize>>,
+}
+
+/// Functions whose every result is a fresh struct block of the recorded
+/// type. `excluded` names functions some other path may dispatch;
+/// `value_struct(ty)` is the site-J copy gate; `param_copied(def, i)` is the
+/// site-J keep-the-entry-copy predicate.
+pub(crate) fn compute_fresh_struct_returns(
+    functions: &[HirFunction],
+    excluded: &dyn Fn(&str) -> bool,
+    value_struct: &dyn Fn(TypeId) -> bool,
+    param_copied: &dyn Fn(&HirFunction, usize) -> bool,
+) -> HashMap<String, TypeId> {
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        by_name.entry(func.name.as_str()).or_default().push(func);
+    }
+    let mut fresh = HashMap::new();
+    'names: for (name, defs) in &by_name {
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let ret = defs[0].return_type;
+        if !value_struct(ret) {
+            continue;
+        }
+        for def in defs {
+            if def.return_type != ret
+                || !borrow_summary_def_ok(def)
+                || def.params.iter().any(|p| p.name == "self")
+                || !def_returns_fresh(def, ret, param_copied)
+            {
+                continue 'names;
+            }
+        }
+        fresh.insert((*name).to_string(), ret);
+    }
+    fresh
+}
+
+fn def_returns_fresh(def: &HirFunction, ret: TypeId, param_copied: &dyn Fn(&HirFunction, usize) -> bool) -> bool {
+    let Some(leaves) = return_leaves(&def.body) else {
+        return false;
+    };
+    let nparams = def.params.len();
+    let local_ty = |idx: usize| {
+        if idx < nparams {
+            def.params.get(idx).map(|p| p.ty)
+        } else {
+            def.locals.get(idx - nparams).map(|l| l.ty)
+        }
+    };
+    let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
+    for leaf in &leaves {
+        match &leaf.kind {
+            HirExprKind::StructInit { ty, .. } if *ty == ret => {}
+            HirExprKind::Local(idx) if local_ty(*idx) == Some(ret) => {
+                let idx = *idx;
+                let let_stmt = if idx < nparams {
+                    if !param_copied(def, idx) {
+                        return false;
+                    }
+                    None
+                } else {
+                    let Some(stmt) = find_let(&def.body, idx) else {
+                        return false;
+                    };
+                    match stmt {
+                        HirStmt::Let { value: Some(v), .. } if matches!(v.kind, HirExprKind::StructInit { ty, .. } if ty == ret) =>
+                            {}
+                        _ => return false,
+                    }
+                    Some(stmt as *const HirStmt)
+                };
+                let ex = EscapeExempt {
+                    exprs: leaf_ptrs.clone(),
+                    let_stmt,
+                };
+                if local_escapes_except(&def.body, idx, &ex) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The first `Let` of `idx`, searching nested lists and block expressions
+/// (not deferred bodies such as lambdas).
+fn find_let(stmts: &[HirStmt], idx: usize) -> Option<&HirStmt> {
+    let mut found = None;
+    visit_lists(stmts, &mut |list| {
+        if found.is_none() {
+            found = list
+                .iter()
+                .find(|s| matches!(s, HirStmt::Let { local_index, .. } if *local_index == idx));
+        }
+    });
+    found
+}
+
+/// Call `f` on `stmts` and on every statement list nested in it, through
+/// statement children and block expressions. Lambda, generator, future and
+/// actor bodies are not entered.
+fn visit_lists<'a>(stmts: &'a [HirStmt], f: &mut dyn FnMut(&'a [HirStmt])) {
+    f(stmts);
+    for stmt in stmts {
+        for list in child_stmt_lists(stmt) {
+            visit_lists(list, f);
+        }
+        for e in stmt_direct_exprs(stmt) {
+            visit_expr_lists(e, f);
+        }
+    }
+}
+
+fn visit_expr_lists<'a>(e: &'a HirExpr, f: &mut dyn FnMut(&'a [HirStmt])) {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => visit_lists(stmts, f),
+        HirExprKind::Lambda { .. }
+        | HirExprKind::GeneratorCreate { .. }
+        | HirExprKind::FutureCreate { .. }
+        | HirExprKind::ActorSpawn { .. } => {}
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            for c in children {
+                visit_expr_lists(c, f);
+            }
+        }
+    }
+}
+
+/// `return` statements in `stmts` and below (same traversal as
+/// [`visit_lists`]).
+fn collect_returns(stmts: &[HirStmt], out: &mut Vec<usize>) {
+    visit_lists(stmts, &mut |list| {
+        for s in list {
+            if matches!(s, HirStmt::Return(_)) {
+                out.push(s as *const HirStmt as usize);
+            }
+        }
+    });
+}
+
+fn has_defer(stmts: &[HirStmt]) -> bool {
+    let mut found = false;
+    visit_lists(stmts, &mut |list| {
+        found |= list.iter().any(|s| matches!(s, HirStmt::Defer { .. }));
+    });
+    found
+}
+
+/// (a) call statements whose value nothing reads. Lowering tracks a list's
+/// value in `last_expr_value`, lexically: an expression statement sets it, an
+/// `if` statement passes its arms' value (or the value before it) on, and a
+/// loop passes its body's value on. The value is read as the implicit
+/// return of a non-void function, a block expression's value, and an `if`
+/// merge. A call statement is admitted when a LATER `Expr` or `Return` in its
+/// list overwrites or ends that value, or when the list's value is itself
+/// never read (`value_dead_after`: the enclosing chain reaches such an
+/// overwrite, or a void function's end). The seed accepts
+/// `fn f() -> Memo: make(5); x = 3` and returns `make(5)`, so a trailing
+/// non-`Expr` statement does not end the value.
+fn collect_discarded_calls(
+    stmts: &[HirStmt],
+    value_dead_after: bool,
+    fresh: &HashMap<String, TypeId>,
+    out: &mut HashSet<usize>,
+) {
+    for (i, stmt) in stmts.iter().enumerate() {
+        let dead_after = value_dead_after
+            || stmts[i + 1..]
+                .iter()
+                .any(|s| matches!(s, HirStmt::Expr(_) | HirStmt::Return(_)));
+        if let HirStmt::Expr(e) = stmt {
+            if dead_after && fresh_call_name(e, fresh).is_some() {
+                out.insert(stmt as *const HirStmt as usize);
+            }
+        }
+        match stmt {
+            HirStmt::If {
+                then_block, else_block, ..
+            } => {
+                collect_discarded_calls(then_block, dead_after, fresh, out);
+                if let Some(b) = else_block {
+                    collect_discarded_calls(b, dead_after, fresh, out);
+                }
+            }
+            HirStmt::While { body, .. } | HirStmt::Loop { body, .. } | HirStmt::For { body, .. } => {
+                collect_discarded_calls(body, dead_after, fresh, out);
+            }
+            _ => {}
+        }
+        // Block expressions are values: their lists start over with nothing
+        // known to be dead after them.
+        for e in stmt_direct_exprs(stmt) {
+            visit_expr_lists(e, &mut |list| {
+                for (j, s) in list.iter().enumerate() {
+                    if matches!(s, HirStmt::Expr(_))
+                        && list[j + 1..]
+                            .iter()
+                            .any(|t| matches!(t, HirStmt::Expr(_) | HirStmt::Return(_)))
+                        && matches!(s, HirStmt::Expr(e) if fresh_call_name(e, fresh).is_some())
+                    {
+                        out.insert(s as *const HirStmt as usize);
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn fresh_call_name<'e>(e: &'e HirExpr, fresh: &HashMap<String, TypeId>) -> Option<&'e str> {
+    let HirExprKind::Call { func, .. } = &e.kind else {
+        return None;
+    };
+    let HirExprKind::Global(name) = &func.kind else {
+        return None;
+    };
+    (fresh.get(name.as_str()) == Some(&e.ty)).then_some(name.as_str())
+}
+
+/// Build the per-function plan. `func` must be the exact tree that is
+/// lowered (statement addresses are the keys).
+pub(crate) fn compute_struct_return_releases(
+    func: &HirFunction,
+    fresh: &HashMap<String, TypeId>,
+) -> StructReturnReleases {
+    let mut plan = StructReturnReleases::default();
+    if fresh.is_empty() {
+        return plan;
+    }
+    let nparams = func.params.len();
+    // A deferred body runs at function exit, after a list-end release.
+    let releases_ok = !func.has_suspension && !has_defer(&func.body);
+    collect_discarded_calls(
+        &func.body,
+        func.return_type == TypeId::VOID,
+        fresh,
+        &mut plan.discarded_calls,
+    );
+    visit_lists(&func.body, &mut |list| {
+        for (i, stmt) in list.iter().enumerate() {
+            match stmt {
+                HirStmt::Let {
+                    local_index,
+                    value: Some(v),
+                    ..
+                } if releases_ok && *local_index >= nparams => {
+                    let l = *local_index;
+                    let Some(local) = func.locals.get(l - nparams) else {
+                        continue;
+                    };
+                    if fresh_call_name(v, fresh).is_none() || local.ty != v.ty {
+                        continue;
+                    }
+                    let ex = EscapeExempt {
+                        exprs: HashSet::new(),
+                        let_stmt: Some(stmt as *const HirStmt),
+                    };
+                    if local_escapes_except(&func.body, l, &ex) {
+                        continue;
+                    }
+                    // Every mention must follow the `Let` in its own list
+                    // (the `Let` itself is one mention): the release runs
+                    // when this list falls through, so a mention before the
+                    // `Let` in a loop body, after the list, or in the
+                    // initializer would read a freed block.
+                    let total: usize = func.body.iter().map(|s| count_mentions_stmt(s, l)).sum();
+                    let later: usize = list[i + 1..].iter().map(|s| count_mentions_stmt(s, l)).sum();
+                    if total != later + 1 {
+                        continue;
+                    }
+                    plan.release_locals.insert(l);
+                    let mut rets = Vec::new();
+                    collect_returns(&list[i + 1..], &mut rets);
+                    for r in rets {
+                        plan.exit_releases.entry(r).or_default().push(l);
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+    plan
+}
