@@ -68,7 +68,8 @@ use std.gpu.engine2d.backend_probe.{BackendProbeResult, BackendStatus, backend_p
 use std.gpu.engine2d.compute_dispatch.{ComputeDispatchResult, compute_dispatch_auto, compute_dispatch_for_backend}
 use std.gpu.engine2d.helpers_availability.{backend_canonical_name, backend_default_priority_order}
 use std.gc_async_mut.gpu.engine2d.auto_lane.{
-    ENGINE2D_AUTO_WORKLOAD_DRAW2D, engine2d_auto_lane, engine2d_auto_lane_platform_measured
+    ENGINE2D_AUTO_WORKLOAD_DRAW2D, engine2d_auto_lane, engine2d_auto_lane_platform_measured,
+    engine2d_backend_request_is_unpinned
 }
 use std.gpu.engine2d.wm_frame_pacing.{FramePacingCounters, make_frame_pacing_counters, tick_once}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_SEMANTICS_VERSION, font_atlas_composite_program_version_valid, font_atlas_subrect_pixels}
@@ -662,8 +663,8 @@ var _viable_auto_backend_cache: text = ""
 # resolve path only (auto_lane.spl holds the rule).
 # - attempts: GPU creates or probes the auto path started. A CPU pick never
 #   moves it, which is how a spec proves a small target touched no GPU.
-# - proven: the GPU lane the auto path already created or probed successfully,
-#   so later resolves cost one text compare.
+# - proven: the GPU lane that passed the deep viability probe in
+#   auto_lane_backend_name, so later resolves cost one text compare.
 # - refusal: "<lane>: <why>" after the first failed GPU create or probe. Every
 #   later unpinned request then goes to software without retrying the device,
 #   and carries this reason.
@@ -675,11 +676,18 @@ var _engine2d_auto_gpu_refusal: text = ""
 fn engine2d_auto_gpu_create_attempts() -> i64:
     _engine2d_auto_gpu_create_attempts
 
+# Forget the proven lane and the refusal (the attempt counter keeps counting).
+# For a spec that forces a refusal and must not leave it to later examples.
+fn engine2d_auto_lane_state_reset():
+    _engine2d_auto_gpu_proven = ""
+    _engine2d_auto_gpu_refusal = ""
+
 fn engine2d_auto_lane_rule_active() -> bool:
     """The measured rule decides unless the platform was not measured or
     SIMPLE_2D_BACKEND names a backend (an explicit choice; the probe-order
-    path honors it)."""
-    engine2d_auto_lane_platform_measured(platform_name()) and engine2d_env_backend_override() == ""
+    path honors it). SIMPLE_2D_BACKEND=auto names none: it is unpinned."""
+    (engine2d_auto_lane_platform_measured(platform_name())
+        and engine2d_backend_request_is_unpinned(engine2d_env_backend_override()))
 
 pub class Engine2DAutoLane:
     """Receipt of one unpinned create: the engine, the lane the rule picked,
@@ -1747,8 +1755,12 @@ class Engine2D with DrawIrRenderTarget:
         if not engine2d_auto_lane_rule_active():
             val best = Engine2D.detect_best_backend()
             val probed = Engine2D.create_with_backend(width, height, best)
+            val probed_name = probed.selected_backend_name
+            # create_with_backend prints the device's own refusal; the receipt
+            # names the lane that was refused.
+            val probed_reason = if probed_name == backend_canonical_name(best): "" else: best + ": unavailable, using " + probed_name
             return Engine2DAutoLane(engine: probed, workload: workload, picked_lane: best,
-                resolved_backend: probed.selected_backend_name, fallback_reason: "")
+                resolved_backend: probed_name, fallback_reason: probed_reason)
         val lane = engine2d_auto_lane(workload, width, height)
         var reason = ""
         if lane != "software":
@@ -1758,7 +1770,8 @@ class Engine2D with DrawIrRenderTarget:
                 _engine2d_auto_gpu_create_attempts = _engine2d_auto_gpu_create_attempts + 1
                 match Engine2D.create_requested_backend(width, height, lane):
                     Ok(gpu):
-                        _engine2d_auto_gpu_proven = lane
+                        # An init-only create does not prove the lane for the
+                        # web resolver; only its deep viability probe does.
                         return Engine2DAutoLane(engine: gpu, workload: workload, picked_lane: lane,
                             resolved_backend: gpu.selected_backend_name, fallback_reason: "")
                     Err(create_error):
