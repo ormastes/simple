@@ -1685,10 +1685,19 @@ pub fn compile_function_body<M: Module>(
                 });
                 let default_bl = *blocks.get(default).unwrap();
                 let mut switch = cranelift_frontend::Switch::new();
+                // Cranelift Switch entries are unsigned and must fit the
+                // discriminant's width: take a key's two's-complement bits at
+                // that width. `*k as u128` sign-extended a negative key past
+                // it, and the builder panicked (`match x: case -1: ...`).
+                let disc_bits = builder.func.dfg.value_type(disc_val).bits();
+                let key_mask = if disc_bits >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << disc_bits) - 1
+                };
                 for (k, target) in cases {
                     let target_bl = *blocks.get(target).unwrap();
-                    // Cranelift Switch entries are unsigned u128; cast i64 keys.
-                    switch.set_entry(*k as u128, target_bl);
+                    switch.set_entry((*k as u128) & key_mask, target_bl);
                 }
                 switch.emit(&mut builder, disc_val, default_bl);
             }
