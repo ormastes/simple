@@ -298,3 +298,303 @@ Mold led each replay pair on latency and used less memory, while LLD emitted the
 | 3 | finalist28 | 0.530800 | 0.340350 | 59740 | 17888 |
 | 3 | finalist29 | 0.535241 | 0.378965 | 61864 | 17828 |
 | 3 | finalist30 | 0.551049 | 0.373297 | 62236 | 18528 |
+
+## Frozen committed input pilot
+
+Go 1.27.4 built from an archive of tracked fixture revision `8214d676e0c0168f27862fa44f732bcd229f7434`. The runner compared the extracted tree with the source manifest and mounted it read-only in a private build namespace. A separate write test failed with `Read-only file system`. The archive contains the clean committed fixture. Dirty working-tree capture and filesystem-watcher semantics remain outside this pilot.
+
+Two isolated Go caches warmed the same dependencies with the distinct seed target. The prepared-input arm charged its capture separately and included read-only namespace startup in the timed build. The capture-included arm started timing before archive creation, extraction and digest checks. Each cold target had a distinct compile and link action ID in its cache, and every executable printed the expected output and exited successfully. The WSL2 x64 host and tmpfs storage were the same as the ordinary Go series.
+
+| Frozen Go arm | Seed preparation (ms) | Cold median (ms) | Cold samples |
+|---|---:|---:|---:|
+| Prepared input | 29.388 | 404.274 | 3 |
+| Capture included | 29.007 | 424.869 | 3 |
+
+
+| Target | Prepared (ms) | Capture included (ms) | Prepared RSS (KiB) | Capture included RSS (KiB) |
+|---|---:|---:|---:|---:|
+| finalist01 | 412.308 | 424.869 | 11112 | 11148 |
+| finalist02 | 404.274 | 437.086 | 11152 | 11188 |
+| finalist03 | 401.346 | 412.496 | 11172 | 11236 |
+
+
+The Simple inventory timing attempt stopped before the seed build with 23,880 MiB available against the 24,576 MiB memory reserve. Equal-guarantee Go and Simple comparison remains open. The three Go pairs qualify the measurement boundary for this clean fixture.
+
+## Revised routing and platform qualification
+
+The revised routing binary from source revision `15d1cf0ad294341f2608e71cf3ca20605f0481d1` differed from the 30-pair Linux producer. Its own matched pilot passed the single-file route, multi-module pool, explicit pool, exact artifact restore and same-size source-edit checks. Across three pairs, cold median was 18.784 s baseline and 8.509 s candidate. Exact repeat was 18.120 s baseline and 4.866 s candidate. The revised Linux result uses a separate 30-pair cohort. The memory refusal remains in its original logs.
+
+The [Linux and Windows build](https://github.com/ormastes/simple/actions/runs/46596553114) produced verified x64 images and completed their CI smoke. The Windows executable also started locally on NTFS. The scoped Windows native-build acceptance check remains pending.
+
+The [other platform run](https://github.com/ormastes/simple/actions/runs/46596870112) exposed these blockers on the same revision.
+
+| Lane | First relevant failure |
+|---|---|
+| Linux RISC-V | GCC saw `uint8_t` without the fixed-width integer header in the Linux credential runtime. |
+| FreeBSD x64 | The POSIX header view left `_SC_NPROCESSORS_CONF` unavailable to the topology code. |
+| macOS ARM64 | The native archive needed CoreVideo display-link and Carbon keyboard symbols at final link. |
+
+[PR #13331](https://github.com/ormastes/simple/pull/13331) addresses those three failures. The old credential source reproduced under cross GCC 13, and the fixed source passed syntax checking against the RISC-V headers. Both touched C runtime files passed native Linux syntax checking. End-to-end platform qualification remains in the [repair build](https://github.com/ormastes/simple/actions/runs/46604297222). The separately scheduled macOS Intel lane also remains open.
+
+The [one-read SCV compiler](https://github.com/ormastes/simple/actions/runs/46600202329) at `3fdfa473de2ee72c7b3427a789f5b37c5dc780fd` passed the Linux rung-1 smoke. It keeps the verified inventory under the cold HIR receipt owner's scope. The paired timing and direct per-worker decode proof remain pending.
+
+## Revised Linux routing finalist
+
+The revised candidate was built from 15d1cf0ad294341f2608e71cf3ca20605f0481d1
+with SHA-256 415e0049182093d0c3e032d4928a4f424e123ded74cf4a66ac540ab51b03009f.
+The baseline was built from f47ed73a8d1822e14f85230033fcccee512763e2 with
+SHA-256 abc3d48287bf3d095c1909fda9e9fa7103110e3a2b882900b835b9d9ce356174.
+Both were provisional rung-1 producers measured on the WSL2 x64 host.
+
+The benchmark retained four complete pairs from its first session. Pair
+finalist05 was excluded after the baseline repeat failed memory admission
+with 24,357 MiB available against the 24,576 MiB reserve. The resumed run
+used fresh role caches for the second session, which covered pairs 5
+through 10. The final two sessions covered ten pairs each. All completed
+cold targets compiled, linked, and ran. The candidate restored all exact
+repeats with the worker skipped. The fixture revision was
+23f65efd2ce92155959470c87d0b7ef6b4cfd52f.
+
+~~~
+cold with 30 pairs
+  baseline median 17.533 s, range 16.746 to 19.524 s, peak RSS max 188.3 MiB
+  candidate median 8.100 s, range 7.810 to 9.059 s, peak RSS max 183.9 MiB
+  median paired reduction 53.81%
+  stratified paired 95% bootstrap interval 53.16% to 54.28%
+  local material-improvement gate PASS
+repeat with 30 pairs
+  baseline median 17.483 s, range 16.882 to 18.698 s, peak RSS max 187.9 MiB
+  candidate median 4.612 s, range 4.428 to 5.172 s, peak RSS max 184.4 MiB
+  median paired reduction 73.51%
+  stratified paired 95% bootstrap interval 73.24% to 73.73%
+  local material-improvement gate PASS
+~~~
+
+The phase table is a partition of logged worker intervals. Parse and
+surface work, plus checks and transformations, are grouped where their
+internal timings overlap. The outside-worker interval remains unassigned.
+
+~~~
+source loading: median 150.500 ms, range 134.000 to 221.000 ms
+parse and surface work: median 24.000 ms, range 21.000 to 28.000 ms
+HIR through last lowered module: median 24.000 ms, range 21.000 to 27.000 ms
+HIR tail: median 819.000 ms, range 766.000 to 954.000 ms
+MIR: median 18.000 ms, range 16.000 to 21.000 ms
+checks and transformation: median 1.500 ms, range 1.000 to 2.000 ms
+native object cache: median 1.000 ms, range 1.000 to 2.000 ms
+code generation: median 22.000 ms, range 14.000 to 41.000 ms
+link: median 298.000 ms, range 285.000 to 326.000 ms
+unattributed inside worker: median 16.500 ms, range 11.000 to 22.000 ms
+outside logged worker: median 6713.193 ms, range 6467.487 to 7618.204 ms
+outside worker share: median 82.97%, range 81.91% to 84.09%
+~~~
+
+| Session | Target | First | Baseline cold (s) | Revised cold (s) | Baseline repeat (s) | Revised repeat (s) | Baseline cold RSS (KiB) | Revised cold RSS (KiB) | Baseline repeat RSS (KiB) | Revised repeat RSS (KiB) |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | finalist01 | baseline | 18.483644 | 8.425543 | 17.526966 | 4.708549 | 192308 | 187324 | 190300 | 188320 |
+| 1 | finalist02 | candidate | 18.335154 | 8.218146 | 18.014263 | 5.172269 | 192136 | 186920 | 191408 | 186428 |
+| 1 | finalist03 | baseline | 18.219258 | 7.918207 | 17.375454 | 4.780004 | 191520 | 187968 | 192412 | 188272 |
+| 1 | finalist04 | candidate | 18.534497 | 8.542945 | 17.941770 | 4.750663 | 192048 | 187564 | 192100 | 187976 |
+| 2 | finalist05 | baseline | 17.854741 | 8.360207 | 16.882111 | 4.573973 | 191584 | 187776 | 191916 | 187552 |
+| 2 | finalist06 | candidate | 17.496463 | 8.604711 | 17.107450 | 4.595257 | 192772 | 188208 | 192024 | 187480 |
+| 2 | finalist07 | baseline | 17.756488 | 8.003498 | 17.512522 | 4.578064 | 191420 | 187624 | 191664 | 188300 |
+| 2 | finalist08 | candidate | 17.618431 | 7.816487 | 17.305746 | 4.432515 | 191608 | 188284 | 192036 | 186992 |
+| 2 | finalist09 | baseline | 16.983603 | 7.935961 | 17.328682 | 4.539240 | 191948 | 188284 | 191592 | 186736 |
+| 2 | finalist10 | candidate | 18.611916 | 8.509402 | 18.697503 | 4.818746 | 192192 | 187828 | 191672 | 188644 |
+| 3 | finalist11 | baseline | 16.970195 | 7.847940 | 17.377945 | 5.039613 | 192036 | 187128 | 192040 | 188116 |
+| 3 | finalist12 | candidate | 19.524284 | 8.450569 | 17.135207 | 4.928262 | 190844 | 187856 | 192068 | 186760 |
+| 3 | finalist13 | baseline | 17.032430 | 8.047875 | 17.913454 | 4.607243 | 190760 | 187560 | 191636 | 188344 |
+| 3 | finalist14 | candidate | 17.814218 | 8.579404 | 17.660970 | 4.821661 | 191732 | 187464 | 192040 | 187484 |
+| 3 | finalist15 | baseline | 17.622897 | 9.059204 | 17.675661 | 4.670921 | 191176 | 186848 | 191372 | 187100 |
+| 3 | finalist16 | candidate | 17.569807 | 7.899782 | 17.555287 | 4.816496 | 192012 | 187100 | 192036 | 187416 |
+| 3 | finalist17 | baseline | 17.481884 | 8.238490 | 17.542225 | 4.437910 | 191380 | 187664 | 191428 | 187536 |
+| 3 | finalist18 | candidate | 17.321827 | 7.990574 | 17.507384 | 4.617071 | 192144 | 186416 | 192172 | 187940 |
+| 3 | finalist19 | baseline | 17.743910 | 8.034243 | 17.767317 | 4.734896 | 191428 | 187708 | 192144 | 187804 |
+| 3 | finalist20 | candidate | 19.080039 | 8.539919 | 17.455670 | 4.585604 | 192052 | 187684 | 191540 | 187480 |
+| 4 | finalist21 | baseline | 17.415654 | 8.198242 | 17.194137 | 4.568489 | 191904 | 188312 | 192176 | 187556 |
+| 4 | finalist22 | candidate | 17.111516 | 8.024116 | 17.270377 | 4.604165 | 192068 | 187512 | 192168 | 188796 |
+| 4 | finalist23 | baseline | 17.404092 | 7.962323 | 17.609997 | 4.666269 | 192080 | 188156 | 191108 | 188372 |
+| 4 | finalist24 | candidate | 17.086041 | 7.810045 | 16.903202 | 4.469255 | 192136 | 185968 | 192116 | 187652 |
+| 4 | finalist25 | baseline | 17.015719 | 7.945500 | 17.203025 | 4.720527 | 191528 | 188296 | 191864 | 188328 |
+| 4 | finalist26 | candidate | 16.746193 | 8.011487 | 17.172318 | 4.481332 | 192068 | 187932 | 192048 | 187512 |
+| 4 | finalist27 | baseline | 16.910849 | 8.151889 | 17.090729 | 4.428204 | 192196 | 187552 | 191528 | 187640 |
+| 4 | finalist28 | candidate | 17.153306 | 8.398139 | 17.729856 | 4.454652 | 192536 | 188220 | 191276 | 187588 |
+| 4 | finalist29 | baseline | 17.656834 | 8.260655 | 17.457621 | 4.543925 | 192096 | 188304 | 190672 | 186872 |
+| 4 | finalist30 | candidate | 17.337216 | 7.956050 | 17.990462 | 4.796220 | 190884 | 188268 | 191436 | 188340 |
+
+## Cold HIR single-read pilot and follow-up checks
+
+The single-read candidate from `3fdfa473de2ee72c7b3427a789f5b37c5dc780fd` used SHA-256 `e28f125caa8776fb778cd18aa65781c3a5d41aa50e48d02404e814d1bdda99d8`. Its immediate parent was the revised routing producer above. Both built and ran every cold target and restored the exact repeats.
+
+| Target | Parent cold (s) | One-read cold (s) | Parent repeat (s) | One-read repeat (s) | Parent HIR tail (ms) | One-read HIR tail (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| hello1 | 7.917468 | 7.522739 | 4.345285 | 4.593187 | 755 | 379 |
+| hello2 | 7.933243 | 7.943604 | 4.639932 | 4.734262 | 766 | 417 |
+| hello3 | 7.975220 | 7.498119 | 4.516916 | 4.642277 | 761 | 391 |
+
+
+The median paired HIR tail reduction was 48.62%. The cold whole-build median paired reduction was 4.99%, and exact repeats were 2.78% slower in this three-pair screen. The original same-size edit acceptance step stopped at automatic MIR admission. Merged output can reorder decode markers relative to progress. A separate process-local diagnostic with explicit in-process MIR stopped at the unchanged top-level memory reserve with 24,539 MiB available against 24,576 MiB. The direct decode proof and end-to-end qualification remain open.
+
+The Windows native acceptance run reached the revised single-file route before the automatic MIR worker admission failed. The coordinator had 1,990,648 KiB available for the worker against a 9,000,000 KiB estimate. The [single-file MIR follow-up](https://github.com/ormastes/simple/actions/runs/46609115796) skips that automatic admission for a known one-file closure and retains explicit sharding and memory admission behavior. Linux and Windows verification are pending on that commit.
+
+The [RISC-V repair job](https://github.com/ormastes/simple/actions/runs/46604297222) passed its cross-build emulator sanity check and emitted a verified RV64 image with SHA-256 `e73666bd90a6b3b2ceef03b191c1a5a60cc3cfdea675061c834e37e97d512c58`. The same image started under local QEMU with the RISC-V C++ runtime supplied in a scratch library directory. Full target test execution remains separate.
+
+## Edited source and native platform checks
+
+The Linux x64 compiler from 37faaaf3d51be124eb229693a4ce08d07df2935e
+(provisional rung 1, SHA-256 8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d)
+warmed its dependencies, built a tracked Hello, and rebuilt it after a same-size
+edit with its mtime preserved. Default MIR settings selected zero shard workers for
+the known single-file closure. The edited target compiled one module and linked.
+The executable printed the edited text. Both x64 ladder jobs passed from this
+revision. The local Windows acceptance and standalone SPipe evidence remain open.
+[Phase ladder](https://github.com/ormastes/simple/actions/runs/46609115796)
+
+The single-read SCV candidate 3fdfa473de2ee72c7b3427a789f5b37c5dc780fd
+passed a separate Linux x64 same-size, preserved-mtime edit diagnostic using
+the compiler digest from the pilot and fixture 6b43e3ed2b27e8411db83ba459aadaf0bd28468d.
+With MIR sharding explicitly disabled for this diagnostic, the edited target
+compiled, linked, and printed the changed text. Worker PID 1023 emitted one
+ordered pair of direct stderr decode markers at rows 5,000 and 10,000 of 10,055
+between final HIR module completion and the stage-completion marker. It emitted
+one earlier decode before the module completed. Process-local syscall order gives
+the count. The trace had an absolute clock discontinuity and supplies no timing
+comparison. The previously reported three paired observations remain a pilot.
+[Candidate build](https://github.com/ormastes/simple/actions/runs/46600202329)
+
+The FreeBSD x64 VM built and ran Hello from repair revision
+1f09ae35baa183a400e7f4a2af625aae5861a0a1. Its provisional rung-1
+image was verified against the retained attempt and published asset. SHA-256
+0cea7f15b1e5ed253659d29ebf5627bc9f23979b2e5be20b24756d9b3fa6f59a identifies
+the image. [FreeBSD ladder job](https://github.com/ormastes/simple/actions/runs/46604297222/job/142493049136)
+
+## Paired pilot on read-only tracked input
+
+Three WSL2 Linux x64 pairs shared the verified checkout
+6b43e3ed2b27e8411db83ba459aadaf0bd28468d. The harness compared all 10,975 tracked
+files and modes with their Git blobs. The source and Git metadata mount was
+read-only. A separate writable mount held Simple state under the untracked
+build directory. Both output directories and dependency caches were outside
+that source mount. The shared checkout preparation took 3.263242 s, including
+copying, verification and mount setup. The table reports build-only time.
+Separate capture-inclusive runs are pending.
+
+Simple was provisional rung 1 from 37faaaf3d51be124eb229693a4ce08d07df2935e,
+SHA-256 8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d,
+with Cranelift, the default prod profile, core-c-bootstrap and two requested
+threads. Go was 1.27.4, SHA-256
+de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050, with
+GOMAXPROCS=2, module mode and cgo disabled, and VCS stamping disabled for the
+timed builds. The two producers warmed their dependencies with a different
+seed. Simple preserved the digests of all 54 cached runtime objects, and its
+three targets compiled and linked. Each Go target produced a new executable
+and main-package cache action. A separate tool-execution diagnostic on the
+same frozen fixture captured one Go compile and one link for the cold target,
+and zero of each for the exact repeat. All timed executables ran successfully.
+
+| Pair | Order | Simple wall s | Simple peak RSS KiB | Go wall s | Go peak RSS KiB |
+|---|---|---:|---:|---:|---:|
+| hello1 | Simple, Go | 5.328326 | 160448 | 0.310629 | 59796 |
+| hello2 | Go, Simple | 5.358002 | 160328 | 0.335168 | 59088 |
+| hello3 | Simple, Go | 5.295669 | 160412 | 0.301640 | 59760 |
+| Median | | 5.328326 | | 0.310629 | |
+
+The last two pairs resumed with the same fixture and role caches after the
+receipt collector was corrected. Separate timing and action diagnostics were
+retained. This is a pilot on the shared prepared checkout.
+
+## Additional platform blockers
+
+On Windows x64 the exact routing candidate built and ran the tracked target,
+and the exact repeat restored its executable with the worker skipped. A
+same-size edit with preserved mtime then restored the previous executable.
+The ordinary Git index returned an empty status for the edit. A private index
+reconstructed from staged paths detected it without modifying the original
+index. That whole-scope diagnostic took about 3.3 s for 10,970 paths.
+The routing PR requires an ordinary Windows preserved-mtime regression pass.
+[Routing review](https://github.com/ormastes/simple/pull/13282#pullrequestreview-6128977076)
+
+On the verified RV64 compiler from aac8b4ecb536de0df50002670cf95e55df247de1,
+an ordinary SMF compile produced architecture tag 4 and x86-64 code beginning
+with bytes 50 48 8d 3d. In a separate diagnostic an explicit RV64 target
+produced tag 4 and RV64 code beginning with bytes 41 11 06 e4. The default
+Cranelift target mapping follow-up requires a new artifact and an ordinary
+SMF test without a target override.
+[RV64 follow-up](https://github.com/ormastes/simple/actions/runs/46625071404)
+
+## Release platform verification checklist
+
+Keep each platform's results separate. These checks concern the exact integrated
+compiler, using an immutable admitted generation for each invocation. Carry
+prior qualification forward as evidence about its recorded producer.
+
+| Platform | Recorded evidence | Outstanding check |
+|---|---|---|
+| Linux x86-64 | Tracked cold compile and link, verified output, and same-size edit; paired SCV results above. A diagnostic native classifier exercised six files, including ELF, valid PE, truncated PE, MZ without a PE header, wrong signature, and a missing file. | On the combined compiler, confirm cold compile and link, exact artifact restore, and changed output after a preserved-timestamp edit. Run native_build_worker_host_runnable_spec.spl and compile_snapshot_revision_reuse_acquire_spec.spl. |
+| Windows x86-64 | Exact PR #13387 compiler built and ran Hello. A retained-cache edit changed the executable and its output with equal source size, preserved modification time, and empty Git status. The preceding unchanged repeat built successfully without restoring the final artifact. | With #13282 and #13387 integrated, establish an exact artifact restore before editing and repeat the preserved-timestamp check on NTFS. Run inventory_content_refresh_spec.spl and native_build_worker_host_runnable_spec.spl. |
+| Linux RISC-V 64 | QEMU exercised the compiler. An explicit Cranelift target produced RISC-V instructions under the RISC-V SMF tag. The preceding default emitted x86-64 bytes despite carrying that tag. | On #13413, unset the target override, check the tag and actual emitted instruction bytes, reject invalid source, then link and execute the native result. |
+| macOS ARM64 and Intel | Both hosted native Hello jobs produced the expected output and matching architectures in [run 46612752941](https://github.com/ormastes/simple/actions/runs/46612752941). | Repeat the native Hello checks and item4_macos_native_spec.spl on the combined compiler for both architectures. |
+| FreeBSD x86-64 | Native VM Hello passed in [run 46604297222](https://github.com/ormastes/simple/actions/runs/46604297222). | Run the canonical check-freebsd-bootstrap-qemu.shs smoke and full modes and item4_freebsd_native_spec.spl on the combined compiler. |
+| FreeBSD RISC-V 64 | Local canonical preflight reached the pinned toolchain checks after validating the host tools. The pinned nightly lacks rust-src, and the expected admitted 14.4 VM image is absent. | Provide the pinned rust-src component and admitted image, then run check-freebsd-riscv64-bootstrap-qemu.shs with --preflight, --smoke, --phase0, and --phase1. |
+
+### Linux receipt I/O diagnostic
+
+The traced Linux x86-64 invocation of the #13360 profiling compiler read the
+same 62,993,728-byte executable twice. The worker format probe ran before
+source admission, and receipt preparation hashed the compiler again. Receipt
+preparation opened 839 runtime-source paths and read 13,001,050 bytes across
+757 paths. These are diagnostic counts for the traced run. The format-probe
+candidate in #13408 needs a matched latency comparison; runtime content and
+membership validation still require their existing correctness checks.
+
+## Capture-inclusive tracked Hello pilot
+
+The paired pilot charged each invocation for a separate capture of the same
+tracked fixture at 6b43e3ed2b27e8411db83ba459aadaf0bd28468d. Each capture cloned
+and verified all 10,975 tracked blobs, file membership, and executable bits.
+A private mount namespace made the checkout read-only and mounted a separate
+writable build directory. Both tools used the same capture procedure. The host
+was WSL Linux x86-64 with checkouts and caches in /dev/shm. Simple used two
+requested threads, Cranelift, the default production profile, and
+core-c-bootstrap. Go used GOMAXPROCS=2, with cgo, modules, and VCS stamping
+disabled.
+
+The Simple compiler was the provisional seed-native rung 1 from
+[run 46609115796](https://github.com/ormastes/simple/actions/runs/46609115796),
+source 37faaaf3d51be124eb229693a4ce08d07df2935e, admission none, SHA-256
+8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d.
+Go 1.27.4 had SHA-256
+de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050.
+
+Preparation and build were timed separately. Dependency warm-up ran outside
+both intervals. Each Simple view warmed its own runtime-object cache using a
+different tracked seed, then proved every runtime-object digest remained
+stable during the sample. The three timed Simple targets compiled and linked.
+For Go, the cache census and the executable build ID established misses for
+the project compile and link actions. Exactly one new Go object archive
+belonged to the project compile. The other new records contained metadata.
+All six executables printed the expected Hello output and exited successfully.
+
+| Pair | Tool | Capture ms | Build ms | Sum ms | Build peak RSS KiB |
+|---|---|---:|---:|---:|---:|
+| hello1 | Simple | 3031.060 | 4646.598 | 7677.658 | 160080 |
+| hello1 | Go | 3089.290 | 288.658 | 3377.948 | 62792 |
+| hello2 | Go | 3150.658 | 293.919 | 3444.577 | 59636 |
+| hello2 | Simple | 3082.033 | 5709.600 | 8791.633 | 160452 |
+| hello3 | Simple | 3053.812 | 5010.667 | 8064.479 | 159068 |
+| hello3 | Go | 3088.727 | 309.159 | 3397.886 | 60888 |
+
+The median capture-plus-build sum was **8064.479 ms for Simple** and
+**3397.886 ms for Go**. Median capture was 3053.812 ms and 3089.290 ms
+respectively. Median build from these prepared views was 5010.667 ms and
+293.919 ms. These are three matched pilot pairs, with timed builds ordered
+Simple-first, Go-first, and Simple-first. The sum combines two measured
+intervals around dependency-warm preparation. Comparison with ordinary
+working-tree builds and the independent compile/link diagnostic retains its
+own cache and source guarantees.
+
+Three development runs were excluded before the final cohort. The first
+exposed a Simple runtime cache keyed to the absolute checkout path. The next
+two exposed overly strict Go cache-record and build-ID validation. The final
+run seeded each Simple view in place and verified actual Go cache payload
+types and action IDs.

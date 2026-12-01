@@ -1,0 +1,317 @@
+# @jit_spec_entry
+"""4K sweep probe: one scene on one lane per process (not a spec).
+
+Env: SWEEP_SCENE = scene2d | web_sparse | web_text | web_list | gui
+     SWEEP_LANE  = software | vulkan | cuda | cuda_vulkan | auto
+     SWEEP_FRAMES (default 20), SWEEP_W / SWEEP_H (default 3840x2160)
+Prints one `[4k-sweep]` line: software oracle (cold) ms, first lane frame ms,
+steady median / p95 ms, capacity and RSS KB per steady frame, mismatches vs
+the software oracle, readback sources. Every frame is released by the caller.
+`rendered=` is the backend the frames were actually drawn on: the engine's
+selected backend (scene2d), the frame's resolved backend (gui), and for web
+the timed frames' readback sources (all `device_readback` = the lane, none =
+software, otherwise `mixed`), with `device_frames=<d>/<n>` and a `src=` note
+for each timed frame whose source differs from the first frame's. It used
+to be a separate `simple_web_resolved_engine2d_backend_name` probe for web,
+which creates its own device and could answer `software` under GPU
+contention while every frame ran on the device (and the reverse).
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 simple run test/05_perf/graphics_2d/gpu_4k_sweep_probe.spl`
+"""
+
+use std.io_runtime.{file_read, env_get}
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use common.ui.builder.{build_tree, column, row, label, button, checkbox}
+use common.ui.widget.{UIEvent}
+use nogc_sync_mut.ui.session.{UISession}
+use os.compositor.host_wm_theme_bootstrap.{install_default_host_wm_theme}
+use std.gc_async_mut.ui.gui_content_renderer.{
+    GuiContentEngineCache, gui_session_content_frame_on_backend
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches, gpu_perf_now_us}
+
+extern fn rt_is_jit_runtime() -> bool
+
+fn _rss_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmRSS:"):
+            return line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn _hwm_kb() -> i64:
+    for line in file_read("/proc/self/status").split("\n"):
+        if line.starts_with("VmHWM:"):
+            return line.replace("VmHWM:", "").replace("kB", "").trim().to_int() ?? -1
+    -1
+
+fn _release(px: [u32], keep: bool):
+    if not keep:
+        unsafe(capabilities: [ffi]): heap_release_sole_u32_array(px)
+
+# The backend a web frame was drawn on, from its own readback source.
+fn _rendered_on(lane: text, source: text) -> text:
+    if source == "device_readback":
+        return if lane == "auto": "gpu" else: lane
+    "software"
+
+fn _env_int(name: text, dflt: i64) -> i64:
+    val v = env_get(name)
+    if v == "":
+        return dflt
+    v.to_int() ?? dflt
+
+fn _sorted(samples: [i64]) -> [i64]:
+    var s: [i64] = []
+    for v in samples:
+        s.push(v)
+    var i: i64 = 1
+    while i < s.len():
+        val key = s[i]
+        var j = i - 1
+        while j >= 0 and s[j] > key:
+            s[j + 1] = s[j]
+            j = j - 1
+        s[j + 1] = key
+        i = i + 1
+    s
+
+fn _pct(samples: [i64], permille: i64) -> i64:
+    if samples.len() == 0:
+        return -1
+    val s = _sorted(samples)
+    var idx = (s.len() * permille + 999) / 1000 - 1
+    if idx < 0:
+        idx = 0
+    if idx >= s.len():
+        idx = s.len() - 1
+    s[idx]
+
+fn _ms(us: i64) -> text:
+    val whole = us / 1000
+    val frac = (us % 1000) / 100
+    "{whole}.{frac}"
+
+# ---- scenes -----------------------------------------------------------------
+
+fn make_patch(w: i32, h: i32) -> [u32]:
+    var px: [u32] = []
+    var y: i32 = 0
+    while y < h:
+        var x: i32 = 0
+        while x < w:
+            val r = ((x * 255) / (if w > 1: w - 1 else: 1)) as u32
+            val g = ((y * 255) / (if h > 1: h - 1 else: 1)) as u32
+            val a = if ((x + y) % 5) == 0: 0xAAu32 else: 0xFFu32
+            px.push((a << 24) | (r << 16) | (g << 8) | 0x88u32)
+            x = x + 1
+        y = y + 1
+    px
+
+fn draw_scene(eng: Engine2D, patch: [u32], w: i32, h: i32, clear: u32):
+    var e = eng
+    e.clear(clear)
+    e.draw_rect_filled(12 * w / 256, 12 * h / 256, 100 * w / 256, 64 * h / 256, 0xFF3B82F6u32)
+    e.draw_rect_filled(60 * w / 256, 40 * h / 256, 120 * w / 256, 72 * h / 256, 0x80EF4444u32)
+    e.draw_rounded_rect(20 * w / 256, 130 * h / 256, 110 * w / 256, 56 * h / 256, 12, 0xFF10B981u32)
+    e.draw_rounded_rect(80 * w / 256, 148 * h / 256, 120 * w / 256, 60 * h / 256, 14, 0xCC8B5CF6u32)
+    e.set_clip(40 * w / 256, 30 * h / 256, 170 * w / 256, 180 * h / 256)
+    e.draw_rect_filled(0, 0, w, 48 * h / 256, 0x60F59E0Bu32)
+    e.draw_rounded_rect(30 * w / 256, 20 * h / 256, 90 * w / 256, 60 * h / 256, 10, 0xB0EC4899u32)
+    e.draw_circle_filled(190 * w / 256, 90 * h / 256, 28 * h / 256, 0xFF22D3EEu32)
+    e.draw_circle(190 * w / 256, 90 * h / 256, 32 * h / 256, 0xFFFACC15u32)
+    e.draw_triangle_filled(120 * w / 256, 110 * h / 256, 168 * w / 256, 172 * h / 256,
+                           92 * w / 256, 178 * h / 256, 0xCC34D399u32)
+    e.clear_clip()
+    e.draw_gradient_rect(180 * w / 256, 170 * h / 256, 64 * w / 256, 64 * h / 256,
+                         0xFF1D4ED8u32, 0xFF9333EAu32)
+    e.draw_image(140 * w / 256, 16 * h / 256, 32, 32, patch)
+    e.draw_image_blend(156 * w / 256, 32 * h / 256, 32, 32, patch)
+    e.submit_batch()
+
+fn web_html(scene: text, variant: i64) -> text:
+    val head_color = if variant == 0: "#1d4ed8" else: "#b91c1c"
+    if scene == "web_sparse":
+        return "<html><body style=\"margin:8px;background:#f4f6fb;font-family:sans-serif\">" +
+            "<h1 style=\"color:" + head_color + "\">GPU offload</h1>" +
+            "<p>Software and device lanes render the same page.</p>" +
+            "<div style=\"background:#10b981;width:120px;height:24px;border-radius:6px\"></div>" +
+            "<ul><li>alpha</li><li>beta</li></ul>" +
+            "<button>Apply</button></body></html>"
+    if scene == "web_text":
+        var out = "<html><body style=\"margin:16px;background:#ffffff;font-family:sans-serif\">" +
+            "<h1 style=\"color:" + head_color + "\">Release notes</h1>"
+        var p: i64 = 0
+        while p < 30:
+            out = out + "<h3>Section " + p.to_string() + "</h3><p>The quick brown fox jumps over the lazy dog " +
+                "while the compiler lowers every array store into a typed slot; paragraph " +
+                (p * 13).to_string() + " keeps wrapping across the viewport so text dominates.</p>"
+            p = p + 1
+        return out + "</body></html>"
+    # web_list: 120 rows with alternating backgrounds plus a small table
+    var out = "<html><body style=\"margin:8px;background:#f4f6fb;font-family:sans-serif\">" +
+        "<h1 style=\"color:" + head_color + "\">Inbox</h1>" +
+        "<table><tr><th>Name</th><th>Size</th><th>Owner</th></tr>" +
+        "<tr><td>alpha.spl</td><td>12 KB</td><td>core</td></tr>" +
+        "<tr><td>beta.spl</td><td>48 KB</td><td>ui</td></tr></table><ul>"
+    var i: i64 = 0
+    while i < 120:
+        val bg = if ((i + variant) % 2) == 0: "#e0e7ff" else: "#ffffff"
+        out = out + "<li style=\"background:" + bg + "\">Row " + i.to_string() +
+            " alpha beta gamma delta epsilon zeta eta theta " + (i * 37).to_string() + "</li>"
+        i = i + 1
+    out + "</ul></body></html>"
+
+fn gui_session(checked: bool, w: i32, h: i32) -> UISession:
+    var session = UISession.new(build_tree(column("root", [
+        label("title", "Settings"),
+        row("actions", [button("ok", "OK", "accept"), button("cancel", "Cancel", "reject")]),
+        checkbox("remember", "Remember me", checked),
+        label("body", "Retained GUI window at 4K; every frame reads back from the device."),
+    ])))
+    session.dispatch(UIEvent.Resize(w, h))
+    session
+
+# ---- driver -----------------------------------------------------------------
+
+fn main():
+    val scene = env_get("SWEEP_SCENE")
+    val lane = env_get("SWEEP_LANE")
+    val frames = _env_int("SWEEP_FRAMES", 20)
+    val w = _env_int("SWEEP_W", 3840) as i32
+    val h = _env_int("SWEEP_H", 2160) as i32
+    val keep = env_get("SWEEP_KEEP") == "1"
+    val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+    val rss_start = _rss_kb()
+    var oracle0: [u32] = []
+    var oracle1: [u32] = []
+    var cold_us: i64 = 0
+    var first_us: i64 = 0
+    var samples: [i64] = []
+    var mismatches: i64 = 0
+    var sources: text = ""
+    var resolved: text = lane
+    var cap_kb: i64 = 0
+    var rss_kb: i64 = 0
+    var note: text = ""
+    if scene == "scene2d":
+        val patch = make_patch(32, 32)
+        var t0 = gpu_perf_now_us()
+        var sw = Engine2D.create_with_backend(w, h, "software")
+        draw_scene(sw, patch, w, h, 0xFF101824u32)
+        oracle0 = sw.read_pixels()
+        cold_us = gpu_perf_now_us() - t0
+        sw.shutdown()
+        t0 = gpu_perf_now_us()
+        var eng = if lane == "auto": Engine2D.create_auto_lane(w, h, "2d").engine else: Engine2D.create_with_backend(w, h, lane)
+        resolved = eng.selected_backend_name
+        draw_scene(eng, patch, w, h, 0xFF101824u32)
+        val rb0 = eng.read_pixels_with_source()
+        first_us = gpu_perf_now_us() - t0
+        mismatches = mismatches + gpu_perf_count_mismatches(rb0.pixels, oracle0)
+        sources = rb0.source
+        unsafe(capabilities: [ffi]): heap_release_sole_u32_array(rb0.pixels)
+        var k: i64 = 0
+        while k < 2:
+            draw_scene(eng, patch, w, h, 0xFF101824u32)
+            val wr = eng.read_pixels_with_source()
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(wr.pixels)
+            k = k + 1
+        val cap0 = heap_array_capacity_bytes()
+        val rss0 = _rss_kb()
+        var n: i64 = 0
+        while n < frames:
+            val t1 = gpu_perf_now_us()
+            draw_scene(eng, patch, w, h, 0xFF101824u32)
+            val rb = eng.read_pixels_with_source()
+            samples.push(gpu_perf_now_us() - t1)
+            mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle0)
+            if rb.source != sources:
+                note = note + " src=" + rb.source
+            _release(rb.pixels, keep)
+            n = n + 1
+        cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
+        rss_kb = (_rss_kb() - rss0) / frames
+        eng.shutdown()
+    elif scene == "gui":
+        val _theme = install_default_host_wm_theme()
+        var t0 = gpu_perf_now_us()
+        val o_on = gui_session_content_frame_on_backend(gui_session(true, w, h), "1", "", 0, 0, w, h, 1, 1, [], "software")
+        cold_us = gpu_perf_now_us() - t0
+        val o_off = gui_session_content_frame_on_backend(gui_session(false, w, h), "1", "", 0, 0, w, h, 1, 1, [], "software")
+        oracle0 = o_on.frame.pixels
+        oracle1 = o_off.frame.pixels
+        var cache = GuiContentEngineCache.empty()
+        t0 = gpu_perf_now_us()
+        val f0 = cache.render_selected(gui_session(true, w, h), "1", "", 0, 0, w, h, 2, 2, [], lane)
+        first_us = gpu_perf_now_us() - t0
+        sources = f0.readback.source
+        resolved = f0.resolved_backend
+        if f0.gpu_fallback_reason != "":
+            note = note + " fallback=" + f0.gpu_fallback_reason
+        mismatches = mismatches + gpu_perf_count_mismatches(f0.frame.pixels, oracle0)
+        unsafe(capabilities: [ffi]): heap_release_sole_u32_array(f0.frame.pixels)
+        var k: i64 = 0
+        while k < 2:
+            val wf = cache.render_selected(gui_session((k % 2) == 1, w, h), "1", "", 0, 0, w, h, 3 + k, 3 + k, [], lane)
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(wf.frame.pixels)
+            k = k + 1
+        val cap0 = heap_array_capacity_bytes()
+        val rss0 = _rss_kb()
+        var n: i64 = 0
+        while n < frames:
+            val on = (n % 2) == 0
+            val sess = gui_session(on, w, h)
+            val t1 = gpu_perf_now_us()
+            val got = cache.render_selected(sess, "1", "", 0, 0, w, h, 10 + n, 10 + n, [], lane)
+            samples.push(gpu_perf_now_us() - t1)
+            mismatches = mismatches + gpu_perf_count_mismatches(got.frame.pixels, if on: oracle0 else: oracle1)
+            if got.readback.source != sources:
+                note = note + " src=" + got.readback.source
+            _release(got.frame.pixels, keep)
+            n = n + 1
+        cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
+        rss_kb = (_rss_kb() - rss0) / frames
+        cache.release_all()
+    else:
+        val html0 = web_html(scene, 0)
+        var t0 = gpu_perf_now_us()
+        val o0 = simple_web_render_html_to_readback_with_engine2d_backend(html0, w, h, "software")
+        cold_us = gpu_perf_now_us() - t0
+        oracle0 = o0.pixels
+        t0 = gpu_perf_now_us()
+        val f0 = simple_web_render_html_to_readback_with_engine2d_backend(html0, w, h, lane)
+        first_us = gpu_perf_now_us() - t0
+        sources = f0.source
+        mismatches = mismatches + gpu_perf_count_mismatches(f0.pixels, oracle0)
+        unsafe(capabilities: [ffi]): heap_release_sole_u32_array(f0.pixels)
+        var k: i64 = 0
+        while k < 2:
+            val wf = simple_web_render_html_to_readback_with_engine2d_backend(html0, w, h, lane)
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(wf.pixels)
+            k = k + 1
+        val cap0 = heap_array_capacity_bytes()
+        val rss0 = _rss_kb()
+        var device_frames: i64 = 0
+        var n: i64 = 0
+        while n < frames:
+            val t1 = gpu_perf_now_us()
+            val rb = simple_web_render_html_to_readback_with_engine2d_backend(html0, w, h, lane)
+            samples.push(gpu_perf_now_us() - t1)
+            mismatches = mismatches + gpu_perf_count_mismatches(rb.pixels, oracle0)
+            if rb.source == "device_readback":
+                device_frames = device_frames + 1
+            if rb.source != sources:
+                note = note + " src=" + rb.source
+            _release(rb.pixels, keep)
+            n = n + 1
+        cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / frames
+        rss_kb = (_rss_kb() - rss0) / frames
+        note = note + " device_frames=" + device_frames.to_string() + "/" + frames.to_string()
+        resolved = if device_frames == frames: _rendered_on(lane, "device_readback") else: (if device_frames == 0: "software" else: "mixed")
+    val frame_kb = (w.to_i64() * h.to_i64() * 8) / 1024
+    print "[4k-sweep] scene={scene} lane={lane} rendered={resolved} size={w}x{h} jit={is_jit} frames={frames} cold_ms={_ms(cold_us)} first_ms={_ms(first_us)} median_ms={_ms(_pct(samples, 500))} p95_ms={_ms(_pct(samples, 950))} min_ms={_ms(_pct(samples, 0))} max_ms={_ms(_pct(samples, 999))} cap_kb_per_frame={cap_kb} rss_kb_per_frame={rss_kb} frame_kb={frame_kb} rss_total_mb={(_rss_kb() - rss_start) / 1024} hwm_mb={_hwm_kb() / 1024} keep={keep} mismatches={mismatches} source={sources}{note}"
+
+main()

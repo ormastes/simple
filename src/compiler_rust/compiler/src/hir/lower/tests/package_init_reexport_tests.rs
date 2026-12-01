@@ -154,3 +154,136 @@ fn aliased_bare_init_export_is_skipped_not_bound_to_another_module() {
         .expect_err("pq_fn must not resolve to other.spl's dup_fn");
     assert!(err.contains("Unknown variable: pq_fn while lowering user_a"), "{err}");
 }
+
+/// A package sibling spliced in under its `__init__.spl` keeps its OWN
+/// imports. Its `use` statements used to be turned into binding markers by the
+/// `__init__`'s strip pass, i.e. recorded as imports of the `__init__`: the
+/// sibling's functions had no bindings at all and every colliding name they
+/// called was "neither defined nor imported" (`fs/path.spl`'s `file_exists`).
+/// Bug: doc/08_tracking/bug/seed_jit_package_sibling_imports_attributed_to_init_2026-12-01.md
+#[test]
+fn package_sibling_imports_are_recorded_under_the_sibling() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("lib_a.spl"), "pub fn dup_fn() -> i64:\n    11\n").unwrap();
+    fs::write(root.join("lib_b.spl"), "pub fn dup_fn() -> i64:\n    22\n").unwrap();
+    let pkg = root.join("pk");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("__init__.spl"), "export pk_user\n").unwrap();
+    fs::write(
+        pkg.join("user_mod.spl"),
+        "use lib_a.{dup_fn}\n\npub fn pk_user() -> i64:\n    dup_fn()\n",
+    )
+    .unwrap();
+
+    let hir = lower_entry(
+        root,
+        "use pk.{pk_user}\nuse lib_b.{dup_fn as b_dup}\n\nfn main() -> i64:\n    pk_user() + b_dup()\n",
+    )
+    .unwrap_or_else(|e| panic!("the sibling's own import must select lib_a's dup_fn: {e}"));
+    let pk_user = function_text(&hir, "pk_user");
+    let lib_b = owner_symbol(&root.join("lib_b.spl"), "dup_fn");
+    assert!(!pk_user.contains(&lib_b), "pk_user must not call lib_b's body: {pk_user}");
+}
+
+/// A `pub use m.*` sibling is a candidate definer of a bare `export f` only
+/// when `m` might define `f`. It used to match every name, so `std.io`'s
+/// `export file_exists` (sole definer `file_ops.spl`) recorded no edge once
+/// any sibling re-exported an ABI module wholesale.
+#[test]
+fn glob_reexporting_sibling_does_not_shadow_the_real_definer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("lib_c.spl"), "pub fn dup_fn() -> i64:\n    44\n").unwrap();
+    let pkg = root.join("pq");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("__init__.spl"), "export dup_fn\n").unwrap();
+    fs::write(pkg.join("defs.spl"), "pub fn dup_fn() -> i64:\n    33\n").unwrap();
+    fs::write(pkg.join("abi_src.spl"), "pub fn abi_only() -> i64:\n    1\n").unwrap();
+    fs::write(pkg.join("abi.spl"), "pub use pq.abi_src.*\n").unwrap();
+
+    let hir = lower_entry(
+        root,
+        "use pq.{dup_fn}\nuse lib_c.{dup_fn as c_dup}\n\nfn main() -> i64:\n    dup_fn() + c_dup()\n",
+    )
+    .unwrap_or_else(|e| panic!("`export dup_fn` must resolve to pq/defs.spl: {e}"));
+    let main = function_text(&hir, "main");
+    let defs = owner_symbol(&pkg.join("defs.spl"), "dup_fn");
+    let lib_c = owner_symbol(&root.join("lib_c.spl"), "dup_fn");
+    let bare = "Global(\"dup_fn\")";
+    assert!(main.contains(&defs) || main.contains(bare), "main must call pq/defs.spl's dup_fn: {main}");
+    assert!(main.contains(&lib_c) || main.contains(bare), "c_dup must call lib_c's dup_fn: {main}");
+    assert!(main.contains(&defs) || main.contains(&lib_c), "both calls bound one bare body: {main}");
+}
+
+/// The same `pub use m.*` sibling stays a candidate when `m` might define the
+/// name: two possible definers are still ambiguous (fail-closed).
+#[test]
+fn glob_reexporting_sibling_that_may_define_the_name_stays_ambiguous() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("lib_c.spl"), "pub fn dup_fn() -> i64:\n    44\n").unwrap();
+    let pkg = root.join("pr");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("__init__.spl"), "export dup_fn\n").unwrap();
+    fs::write(pkg.join("defs.spl"), "pub fn dup_fn() -> i64:\n    33\n").unwrap();
+    fs::write(pkg.join("abi_src.spl"), "pub fn dup_fn() -> i64:\n    55\n").unwrap();
+    fs::write(pkg.join("abi.spl"), "pub use pr.abi_src.*\n").unwrap();
+
+    let err = lower_entry(
+        root,
+        "use pr.{dup_fn}\nuse lib_c.{dup_fn as c_dup}\n\nfn main() -> i64:\n    dup_fn() + c_dup()\n",
+    )
+    .expect_err("two siblings may define dup_fn: no definition can be selected");
+    assert!(err.contains("ambiguous call to `dup_fn`"), "got {err}");
+}
+
+/// A glob-re-exporting sibling that ALSO defines the name itself is a definer:
+/// with a second definer the name stays ambiguous. The glob filter used to
+/// drop it (its own definitions were never scanned), so the JIT silently
+/// bound the other sibling while the interpreter ran this one.
+#[test]
+fn glob_reexporting_sibling_that_defines_the_name_itself_stays_ambiguous() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("lib_c.spl"), "pub fn dup_fn() -> i64:\n    44\n").unwrap();
+    let pkg = root.join("ps");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("__init__.spl"), "export dup_fn\n").unwrap();
+    fs::write(pkg.join("abi_src.spl"), "pub fn abi_only() -> i64:\n    1\n").unwrap();
+    fs::write(pkg.join("g.spl"), "pub use ps.abi_src.*\npub fn dup_fn() -> i64:\n    33\n").unwrap();
+    fs::write(pkg.join("x.spl"), "pub fn dup_fn() -> i64:\n    77\n").unwrap();
+
+    let err = lower_entry(
+        root,
+        "use ps.{dup_fn}\nuse lib_c.{dup_fn as c_dup}\n\nfn main() -> i64:\n    dup_fn() + c_dup()\n",
+    )
+    .expect_err("g.spl and x.spl both define dup_fn: no definition can be selected");
+    assert!(err.contains("ambiguous call to `dup_fn`"), "got {err}");
+}
+
+/// The same sibling as the only definer resolves to its own definition.
+#[test]
+fn glob_reexporting_sibling_that_defines_the_name_itself_is_the_definer() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::write(root.join("lib_c.spl"), "pub fn dup_fn() -> i64:\n    44\n").unwrap();
+    let pkg = root.join("pt");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("__init__.spl"), "export dup_fn\n").unwrap();
+    fs::write(pkg.join("abi_src.spl"), "pub fn abi_only() -> i64:\n    1\n").unwrap();
+    fs::write(pkg.join("g.spl"), "pub use pt.abi_src.*\npub fn dup_fn() -> i64:\n    33\n").unwrap();
+
+    let hir = lower_entry(
+        root,
+        "use pt.{dup_fn}\nuse lib_c.{dup_fn as c_dup}\n\nfn main() -> i64:\n    dup_fn() + c_dup()\n",
+    )
+    .unwrap_or_else(|e| panic!("`export dup_fn` must resolve to pt/g.spl: {e}"));
+    let main = function_text(&hir, "main");
+    let g = owner_symbol(&pkg.join("g.spl"), "dup_fn");
+    let lib_c = owner_symbol(&root.join("lib_c.spl"), "dup_fn");
+    let bare = "Global(\"dup_fn\")";
+    assert!(main.contains(&g) || main.contains(bare), "main must call pt/g.spl's dup_fn: {main}");
+    assert!(main.contains(&lib_c) || main.contains(bare), "c_dup must call lib_c's dup_fn: {main}");
+    assert!(main.contains(&g) || main.contains(&lib_c), "both calls bound one bare body: {main}");
+}

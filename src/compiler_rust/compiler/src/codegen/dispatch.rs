@@ -235,6 +235,7 @@ pub fn dispatch_instruction<E: CodegenEmitter>(emitter: &mut E, inst: &MirInst) 
             param_types,
             return_type,
             args,
+            ..
         } => emitter.emit_method_call_virtual(dest, *receiver, *vtable_slot as usize, param_types, *return_type, args),
         MirInst::BuiltinMethod {
             dest,

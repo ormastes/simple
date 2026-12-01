@@ -2251,6 +2251,33 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
+        // `[T].contains(x)` with a float needle: box it like `index_of` above.
+        // Codegen (instr/closures_structs.rs, `box_dict_key`) tags only INT
+        // needles for `rt_contains`, so a raw f64 reached the runtime as an
+        // untagged word and never matched -- `[1.0, 11.0].contains(11.0)` was
+        // false while `index_of(11.0)` was 1. Ints stay on the codegen path
+        // (boxing here would tag them twice); dict float keys are deliberately
+        // raw (see the dict `contains` arm), hence the array-receiver gate. See
+        // doc/08_tracking/bug/native_array_contains_f64_needle_unboxed_2026-12-01.md
+        if method == "contains"
+            && args.len() == 1
+            && matches!(args[0].ty, TypeId::F32 | TypeId::F64)
+            && self.receiver_is_array(receiver, receiver_local_ty)
+        {
+            let raw_arg = arg_regs[0];
+            arg_regs[0] = self.with_func(|func, current_block| {
+                let boxed = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::BoxFloat {
+                        dest: boxed,
+                        value: raw_arg,
+                    });
+                boxed
+            })?;
+        }
+
         // Two-arg string `index_of(needle, start)`: byte-offset search from
         // `start` via the existing `rt_text_find(value, needle, start)`
         // runtime primitive (present in all three runtimes, previously
@@ -2759,7 +2786,7 @@ impl<'a> MirLowerer<'a> {
                         && self.structural_trait_conformers(info, recv_type_name).len() == 1;
                     info.get_method(method).filter(|sig| sig.param_types.len() == args.len()).map(|sig| {
                         let slot = if duck_conformed { crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT } else { sig.vtable_slot };
-                        (slot, sig.param_types.clone(), sig.return_type)
+                        (slot, sig.param_types.clone(), sig.return_type, info.name.clone())
                     })
                 } else {
                     self.find_trait_for_method_on_receiver(method, recv_type_name, args.len())
@@ -2791,7 +2818,7 @@ impl<'a> MirLowerer<'a> {
                 // two bug rows above.
                 if trait_lookup
                     .as_ref()
-                    .is_some_and(|(slot, _, _)| *slot == crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT)
+                    .is_some_and(|(slot, _, _, _)| *slot == crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT)
                 {
                     let mut bare = method.to_string();
                     // When SEVERAL classes in the unit declare a method of
@@ -2852,7 +2879,7 @@ impl<'a> MirLowerer<'a> {
                     })?;
                     return Ok(dest);
                 }
-                if let Some((vtable_slot, param_types, return_type)) = trait_lookup {
+                if let Some((vtable_slot, param_types, return_type, trait_name)) = trait_lookup {
                     if std::env::var("SIMPLE_DEBUG_METHOD_DISPATCH").is_ok() {
                         eprintln!(
                             "[MIR-METHOD-DISPATCH] '{}' lowered as virtual trait call at slot {}",
@@ -2867,6 +2894,7 @@ impl<'a> MirLowerer<'a> {
                             dest: Some(dest),
                             receiver: receiver_reg,
                             vtable_slot,
+                            trait_name: Some(trait_name),
                             param_types,
                             return_type,
                             args: arg_regs,
