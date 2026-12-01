@@ -7,10 +7,8 @@ use app.pkg.archive_integrity.{package_bytes_sha256}
 use std.common.base_encoding.utilities.{text_to_bytes_linear, validated_utf8_bytes_to_text_linear}
 use std.common.crypto.sha256.{sha256_stream_v1_new}
 use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
-use std.common.json.parser.{JsonParseLimits, json_parse_strict_bounded_with_error}
-use std.common.json.array_ops.{json_array_get, json_array_length}
-use std.common.json.object_ops.{json_object_get}
-use std.common.json.types.{json_get_type, json_to_boolean, json_to_string}
+use std.common.json.parser.{JsonParseLimits}
+use std.common.json.value.{JsonValue, json_parse_value_strict_bounded, json_value_as_array, json_value_as_bool, json_value_as_text, json_value_field}
 use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
 use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_open_under_root_v1, retained_file_read_at, retained_file_identity_unchanged}
 
@@ -93,8 +91,8 @@ pub fn check_archived_candidate_identity(candidate: CandidateManifest, approved:
         return Err("Acquisition evidence does not bind extraction and qualification to this archive")
     Ok(())
 
-fn _receipt_text(record: any, key: text) -> text:
-    json_to_string(json_object_get(record, key)) ?? ""
+fn _receipt_text(record: JsonValue, key: text) -> text:
+    json_value_as_text(json_value_field(record, key)) ?? ""
 
 pub fn check_archived_candidate_qualification(candidate: CandidateManifest, admission: ReleaseAdmission,
         acquisition: ArchivedCandidateAcquisition, support: [u8], qualification: [u8]) -> Result<(), text>:
@@ -113,12 +111,13 @@ pub fn check_archived_candidate_qualification(candidate: CandidateManifest, admi
     val coverage = check_single_job_coverage(policy, "rc", acquisition.target)
     if coverage != "":
         return Err(coverage)
-    val (record, error) = json_parse_strict_bounded_with_error(validated_utf8_bytes_to_text_linear(qualification)?,
-        JsonParseLimits(max_source_bytes: QUALIFICATION_MAX_BYTES, max_tokens: 4096, max_depth: 12))
-    if error != "" or _receipt_text(record, "schema") != "simple-release-qualification/1":
+    val record = match json_parse_value_strict_bounded(validated_utf8_bytes_to_text_linear(qualification)?,
+        JsonParseLimits(max_source_bytes: QUALIFICATION_MAX_BYTES, max_tokens: 4096, max_depth: 12)):
+        case Ok(value): value
+        case Err(_): return Err("Invalid archived qualification receipt")
+    if _receipt_text(record, "schema") != "simple-release-qualification/1":
         return Err("Invalid archived qualification receipt")
-    val passed = json_object_get(record, "required_support_passed")
-    if json_get_type(passed) != "boolean" or not (json_to_boolean(passed) ?? false):
+    if not (json_value_as_bool(json_value_field(record, "required_support_passed")) ?? false):
         return Err("Archived qualification does not report required support passed")
     val receipt = QualificationReceipt(candidate_identity: _receipt_text(record, "candidate_identity"),
         candidate_commit_sha: _receipt_text(record, "candidate_commit_sha"),
@@ -135,10 +134,10 @@ pub fn check_archived_candidate_qualification(candidate: CandidateManifest, admi
             receipt.evidence_manifest_sha256 != admission.evidence_manifest_sha256 or
             receipt.required_support_sha256 != required_support_digest:
         return Err("Archived qualification names different admitted evidence")
-    val rows = json_object_get(record, "required_support")
-    if json_get_type(rows) != "array" or json_array_length(rows) != 1:
+    val rows = json_value_as_array(json_value_field(record, "required_support")) ?? []
+    if rows.len() != 1:
         return Err("Archived qualification requires precisely one policy-selected Windows row")
-    val row = json_array_get(rows, 0)
+    val row = rows[0]
     val required_rows = required_support(policy, "rc")
     val expected = required_rows[0]
     if _receipt_text(row, "target") != expected.target or _receipt_text(row, "tier") != expected.tier or
