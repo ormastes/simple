@@ -4,6 +4,7 @@
 # form control properties, DataTransfer, console logging, and capture/bubble
 # DOM event listener dispatch without spawning host compilers or processes.
 
+use std.common.script_host.execution_budget.{ScriptExecutionBudget}
 use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, BeDomEvent}
 use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
     be_dom_get_attr, be_dom_has_attr, be_dom_get_text_content,
@@ -19,7 +20,9 @@ use std.gc_async_mut.web.browser_session_form.{
     browser_select_value, browser_select_update
 }
 
-val SIMPLE_SCRIPT_VM_MAX_LOOP: i64 = 4096
+# Default per-task step budget: one step per loop iteration and per script
+# function call. Exhausting it stops the script with an error.
+val SIMPLE_SCRIPT_VM_DEFAULT_STEPS: i64 = 262144
 # Host-recursion guard in evaluator nesting units (one script call costs ~4,
 # ~1.25 host frames per unit). Kept well under the interpreter's 1000-frame
 # host limit so the VM reports the overflow itself.
@@ -169,6 +172,7 @@ val SS_X_CALL: i64 = 15
 val SS_X_INDEX: i64 = 16
 val SS_X_PROP: i64 = 17
 val SS_X_NAME: i64 = 18
+val SS_X_UNSUPPORTED: i64 = 19
 
 # Fields by kind: binary ops use a/b (op holds the operator); LAMBDA keeps
 # params in parts and the body in a; LIST items and CALL args live in parts;
@@ -187,6 +191,7 @@ class SimpleScriptExprPlan:
 val SS_S_EXPR: i64 = 0
 val SS_S_ASSIGN: i64 = 1
 val SS_S_SKIP: i64 = 2
+val SS_S_UNSUPPORTED: i64 = 3
 
 # Assignment target kinds
 val SS_T_VAR: i64 = 0
@@ -352,6 +357,36 @@ fn _ss_select_by_index(node: BeDomNode, target_idx: i64) -> BeDomNode:
 
 fn _ss_is_ident_byte(b: i64) -> bool:
     (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+# Real-Simple constructs this VM cannot run. A statement line whose first
+# word is one of them stops the script: evaluating it as an unknown name would
+# run every `match` arm in order, run a `pub` or `try` body unconditionally,
+# and make `break` a no-op. The word must end at a non-identifier byte, so
+# `match(x):` and `match x == 1:` are caught and `matcher` is not.
+fn _ss_first_word(line: text) -> text:
+    val n = line.byte_len()
+    var end: i64 = 0
+    while end < n and _ss_is_ident_byte(line.byte_at(end)):
+        end = end + 1
+    line.substring(0, end)
+
+fn _ss_unsupported_keyword(line: text) -> text:
+    val first = _ss_first_word(line)
+    if first == "":
+        return ""
+    for word in ["match", "class", "struct", "enum", "impl", "trait", "use", "import", "break", "continue", "pub", "loop", "try", "catch", "unsafe", "with", "defer"]:
+        if first == word:
+            return word
+    ""
+
+# A block header that reaches statement planning was not taken as a block: it
+# has an inline body (`if c: stmt`), which this VM would drop without running.
+fn _ss_inline_block_word(line: text) -> text:
+    val first = _ss_first_word(line)
+    for word in ["if", "elif", "else", "while", "for"]:
+        if first == word:
+            return word
+    ""
 
 fn _ss_is_digit_byte(b: i64) -> bool:
     b >= 48 and b <= 57
@@ -881,6 +916,16 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
         expr = expr.substring(1, expr.byte_len() - 1).trim()
     if expr == "":
         return _ss_xplan(SS_X_NONE, "", "", "", [])
+    # A keyword this VM cannot run stops the script wherever it starts an
+    # expression: a right-hand side, a return operand, a call argument.
+    val unsupported = _ss_unsupported_keyword(expr)
+    if unsupported != "":
+        return _ss_xplan(SS_X_UNSUPPORTED, unsupported, "", "", [])
+    # The VM has no if/while/for expression form: evaluating `if c: a else: b`
+    # as a name would yield an empty value and keep running.
+    val block_word = _ss_inline_block_word(expr)
+    if block_word != "":
+        return _ss_xplan(SS_X_UNSUPPORTED, "{block_word} expression", "", "", [])
 
     # Inline lambda expression: fn(p1, p2): body_expr
     if expr.starts_with("fn("):
@@ -1075,6 +1120,16 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
 # `_exec_block` and `_exec_assignment`.
 fn _ss_plan_stmt(line: text) -> SimpleScriptStmtPlan:
     var plan = SimpleScriptStmtPlan(kind: SS_S_EXPR, declare_local: false, op: "", lhs: "", rhs: "", target: SS_T_VAR, recv: "", prop: "")
+    val unsupported = _ss_unsupported_keyword(line)
+    if unsupported != "":
+        plan.kind = SS_S_UNSUPPORTED
+        plan.op = unsupported
+        return plan
+    val inline_word = _ss_inline_block_word(line)
+    if inline_word != "":
+        plan.kind = SS_S_UNSUPPORTED
+        plan.op = "inline {inline_word} body"
+        return plan
     val stmt_has_decl = line.starts_with("val ") or line.starts_with("var ")
     val stmt_mask = if stmt_has_decl: SS_OP_EQ else: _ss_top_level_op_mask(line)
     if not (stmt_has_decl or (stmt_mask & SS_OP_EQ) != 0):
@@ -1262,6 +1317,9 @@ pub class SimpleScriptDomVm:
     stmt_plan_ids: Dict<text, i64>
     stmt_plans: [SimpleScriptStmtPlan]
     depth_exceeded: bool
+    # Loop iterations and script function calls allowed per task (one execute
+    # or one dispatch_event). A host may lower or raise `budget.step_limit`.
+    budget: ScriptExecutionBudget
     # Evidence counters (design §2.1 SS event setup, Appendix R L3): whole-tree
     # walks and lookup-cache resets performed by install_document.
     document_scan_count: i64
@@ -1320,6 +1378,7 @@ impl SimpleScriptDomVm:
             stmt_plan_ids: {},
             stmt_plans: [],
             depth_exceeded: false,
+            budget: ScriptExecutionBudget.with_steps(SIMPLE_SCRIPT_VM_DEFAULT_STEPS),
             document_scan_count: 0,
             cache_reset_count: 0
         )
@@ -1369,13 +1428,17 @@ impl SimpleScriptDomVm:
         self.logs.push(msg)
         self.console.append("log", msg, 0)
 
-    # Records the first depth-limit hit; afterwards every evaluation yields
-    # none and blocks/loops stop, so no partial result is written anywhere.
-    me _depth_limit_hit() -> SimpleScriptVal:
+    # Stops the script at the first limit or unsupported construct; afterwards
+    # every evaluation yields none and blocks/loops stop, so no partial result
+    # is written anywhere.
+    me _halt(message: text):
         if not self.depth_exceeded:
             self.depth_exceeded = true
-            self.error = "SimpleScript: maximum recursion depth exceeded"
+            self.error = message
             self.console.append("error", self.error, 0)
+
+    me _depth_limit_hit() -> SimpleScriptVal:
+        self._halt("SimpleScript: maximum recursion depth exceeded")
         SimpleScriptVal.none()
 
     me _get_scroll_top(node_id: i64) -> i32:
@@ -1781,6 +1844,9 @@ impl SimpleScriptDomVm:
     me _call_fn_struct(f: SimpleScriptFn, args: [SimpleScriptVal], depth: i64) -> SimpleScriptVal:
         if depth > SIMPLE_SCRIPT_VM_MAX_DEPTH:
             return self._depth_limit_hit()
+        if not self.budget.charge_steps(1):
+            self._halt("SimpleScript: {self.budget.stop_reason}")
+            return SimpleScriptVal.none()
         var sub = SimpleScriptExecFrame(
             is_module: false,
             closure_env_id: f.closure_env_id,
@@ -2607,6 +2673,9 @@ impl SimpleScriptDomVm:
             return self._depth_limit_hit()
         val p = self._expr_plan(raw_expr)
         val kind = p.kind
+        if kind == SS_X_UNSUPPORTED:
+            self._halt("SimpleScript: unsupported construct: {p.op}")
+            return SimpleScriptVal.none()
         if kind == SS_X_NAME:
             if val Some(v) = self._get_var(frame, p.a):
                 return v
@@ -3041,13 +3110,14 @@ impl SimpleScriptDomVm:
                 var body_end = idx + 1
                 while body_end < end_idx and (lines[body_end] == "" or indents[body_end] > indent):
                     body_end = body_end + 1
-                var iter: i64 = 0
-                while iter < SIMPLE_SCRIPT_VM_MAX_LOOP and not frame.returned:
+                while not frame.returned and not self.depth_exceeded:
                     val cv = self._eval_expr(cond_expr, frame, depth + 1)
                     if not cv.is_truthy():
                         break
+                    if not self.budget.charge_steps(1):
+                        self._halt("SimpleScript: {self.budget.stop_reason}")
+                        break
                     self._exec_block(lines, indents, idx + 1, body_end, frame, depth + 1)
-                    iter = iter + 1
                 idx = body_end
                 continue
 
@@ -3063,7 +3133,10 @@ impl SimpleScriptDomVm:
                     val list_expr = header.substring(in_pos + 4, header.byte_len()).trim()
                     val list_val = self._eval_expr(list_expr, frame, depth + 1)
                     var ii: i64 = 0
-                    while ii < list_val.items.len() and ii < SIMPLE_SCRIPT_VM_MAX_LOOP and not frame.returned and not self.depth_exceeded:
+                    while ii < list_val.items.len() and not frame.returned and not self.depth_exceeded:
+                        if not self.budget.charge_steps(1):
+                            self._halt("SimpleScript: {self.budget.stop_reason}")
+                            break
                         self._set_var(frame, var_name, list_val.items[ii], not frame.is_module)
                         self._exec_block(lines, indents, idx + 1, body_end, frame, depth + 1)
                         ii = ii + 1
@@ -3087,6 +3160,9 @@ impl SimpleScriptDomVm:
                 self._exec_assignment(sp, frame, depth + 1)
                 idx = idx + 1
                 continue
+            if sp.kind == SS_S_UNSUPPORTED:
+                self._halt("SimpleScript: unsupported construct: {sp.op}")
+                return
             if sp.kind == SS_S_SKIP:
                 idx = idx + 1
                 continue
@@ -3099,6 +3175,7 @@ impl SimpleScriptDomVm:
     me execute(source: text) -> bool:
         self.error = ""
         self.depth_exceeded = false
+        self.budget.begin_task(0)
         val sec = simple_script_security_check(source)
         if sec != "":
             self.error = sec
@@ -3126,6 +3203,7 @@ impl SimpleScriptDomVm:
     ) -> (bool, bool):
         val norm = event_type.trim().lower()
         self.depth_exceeded = false
+        self.budget.begin_task(0)
         self.error = ""
         self.current_event_type = norm
         self.current_target_id = target_node_id
