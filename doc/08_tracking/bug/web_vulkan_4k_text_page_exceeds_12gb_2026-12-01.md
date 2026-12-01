@@ -1,7 +1,8 @@
 # Web text-heavy page at 3840x2160 on vulkan / cuda_vulkan exceeds 12 GB (2026-12-01)
 
-**Status:** open. **Severity:** P2 (4K only; no wrong pixels observed, the
-process is killed).
+**Status:** the kill is fixed (root cause and fix below). Two residuals stay
+open: the host composite still costs one frame per glyph on Vulkan when it is
+reached, and the software lane's per-frame growth. **Severity:** P2.
 
 ## Symptom
 
@@ -29,11 +30,120 @@ in one process: seed sha256 `966cc231b23a79b8` (`--features vulkan,cuda`),
 `systemd-run --user --scope -p MemoryMax=12G`. Setup and the full table:
 `doc/10_metrics/ui/gpu_offload/web_jit_size_sweep_2026-12-01.md`.
 
-## Not known
+## Root cause (2026-12-01)
 
-Which frame (first or steady) and which allocation. The run printed nothing
-between the oracle frame and the kill. The lane-independent growth on this
-path is frame-sized arrays the JIT does not release (seed S2 class,
-`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`); why the two
-Vulkan-backed lanes need more than 10 GB where `cuda` needs about 2 GB was not
-traced.
+Not the size: the glyph count. `VulkanBackend._composite_font_batch_impl`
+(`backend_vulkan_font.spl`) records at most `VULKAN_FONT_FRAME_GLYPH_CAP` =
+4096 glyphs into one pending frame command and REJECTED every later batch of
+the frame with `font-frame-glyph-cap-exceeded`. The list page has 58 glyphs
+per row, so the cap is crossed at about 70 visible rows: 1920x1080 shows about
+60 rows (under the cap), 1920x1440 about 80, 3840x2160 all 120.
+
+A rejected batch goes to the engine's `cpu` target,
+`Engine2D._draw_font_batch_cpu_suffix` (`engine.spl`), which reads the
+destination back once per glyph (`read_pixels_region`). `VulkanBackend` has no
+region read, so the `RenderBackend` default runs (`backend.spl`): flush, one
+whole-framebuffer download, host crop. Under the seed JIT that frame is never
+freed (clearing `full.pixels = []` before the return frees nothing either,
+measured). The seed gap, isolated below, is that an array a function receives
+from a call is not released when the function returns.
+
+Measured on the unpatched tree, `vulkan`, seed `966cc231b23a79b8`, RSS around
+each draw command and each glyph:
+
+| size (120 rows) | result |
+|---|---|
+| 1920x1080, 2560x1080 | +20-35 MB per frame |
+| 2560x1440 with 40 rows | +15-45 MB per frame |
+| 1920x1440 | +1,270-1,330 MB per frame: ONE text command (the first past the cap), 58 glyphs x 22.5 MB (1920 x 1440 x 8 B) |
+| 2560x1440 | +1,700 MB per frame |
+
+Only the first run past the cap pays at these sizes because its readback flush
+empties the pending command, so the following runs fit again. At 3840x2160 a
+frame is 66 MB as a JIT array, so one rejected run is 3.8 GB and the page has
+several: the 12 GB cap is reached inside the first lane frame, as observed.
+
+## Fix
+
+When a batch fits the cap on its own but not behind the glyphs already
+recorded, the lane now submits the pending frame command
+(`_flush_pending_compute_at("font-frame-glyph-cap")`) and records the batch on
+the device. A single batch above 4096 glyphs is still rejected with the same
+reason; the cap and the packed layout are unchanged. A failed cap flush is
+reported as `font-frame-glyph-cap-flush-submit-failed` /
+`-completion-unknown`; the latter poisons the lane like the atlas-transition
+flush (`engine2d_vulkan_font_evidence_destructive`).
+
+Spec: `test/05_perf/browser/web_vulkan_glyph_cap_rss_spec.spl` (JIT only, 120
+rows at 640x1440, `vulkan` and `cuda_vulkan`): before 127 frames of RSS growth
+per frame on `vulkan` (458 MB; `cuda_vulkan` did not come up in that process),
+after 6-8 (`vulkan`) and 9-10 (`cuda_vulkan`); 0 px against software and
+`device_readback` on every frame, before and after.
+
+Same page at 1920x1440, isolated lanes, median of 5 steady frames, unpatched
+`86fa3f298a0` against the fix, under the shared GPU perf lock:
+
+| lane | before | after |
+|---|---|---|
+| vulkan | 3,557 ms, +1,313 MB per frame | 130 ms, +42 MB per frame |
+| cuda_vulkan | 4,788 ms, +1,312 MB per frame | 112 ms, +35 MB per frame |
+
+0 px against software and `device_readback` in all four runs.
+
+The reproduce above after the fix (one run per lane, isolated, 12 GB cap):
+
+| lane | first | median of 7 | RSS per frame | px vs software |
+|---|---|---|---|---|
+| vulkan | 352 ms | 253 ms | +101 MB | 0 |
+| cuda_vulkan | 305 ms | 181 ms | +109 MB | 0 |
+| software | 414 ms | 628 ms (407-1745) | +508 MB | oracle |
+
+## Open
+
+1. **The host composite on Vulkan still costs one frame per glyph** whenever
+   it is reached (a single batch above the cap, or any other `rejected` /
+   `unavailable` font batch). Two independent remedies:
+   - library: a `VulkanBackend.read_pixels_region` that downloads only the
+     region rows (`vulkan_sffi_readback_u32_alloc(handle, width, byte_offset)`
+     per row, as `_refresh_host_frame_damage` does) for a clean device
+     surface, falling back to the default otherwise;
+   - seed JIT: release a call-returned array when its last holder goes out of
+     scope. Isolated on seed `966cc231b23a79b8`, `SIMPLE_JIT_SPEC_ENTRY=1`,
+     1,000,000-element `[u32]` (8 MB as a JIT array), 20 calls each, two runs:
+
+     ```simple
+     class Frame:
+         pixels: [u32]
+         source: text
+     fn make_bare(n: i64) -> [u32]: [7u32; n]
+     fn make_struct(n: i64) -> Frame: Frame(pixels: [7u32; n], source: "x")
+     fn rd(b: [u32], i: i64) -> i64: b[i] as i64
+     fn use_bare_idx(n: i64) -> i64:      # +8,192 KB per call
+         val px = make_bare(n)
+         px[5] as i64
+     fn use_struct_idx(n: i64) -> i64:    # +8,192 KB per call
+         val full = make_struct(n)
+         (full.pixels[5] as i64) + full.source.len()
+     fn use_bare(n: i64) -> i64:          # +5,063-5,373 KB per call
+         val px = make_bare(n)
+         rd(px, 5)
+     fn use_struct(n: i64) -> i64:        # +7,372-7,878 KB per call
+         val full = make_struct(n)
+         rd(full.pixels, 5) + full.source.len()
+     ```
+
+     One array per call stays allocated whether the result is a bare array
+     or a struct field, and whether it is indexed or passed on. Not separated:
+     whether the callee's `[v; n]` or the caller's binding holds it. S2
+     (#13241) did not remove it. Same family as
+     `seed_jit_array_copy_never_freed_2026-10-19.md`.
+2. **Software grows 16 frames per frame at 4K (+508 MB), 9-11 at 1080p.** One
+   instrumented 1080p run (57 text and 1069 other commands, +40-85 MB per
+   frame): about one JIT frame (17 MB) before the command plan starts, 13-64 MB
+   inside it spread over rect and text commands with no single command above
+   4 MB, and 2-40 MB in the readback. No single allocation site; it is the
+   frame-sized-array class of
+   `vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`.
+3. The GPU lanes grow +101-109 MB per frame at 4K: 1.5 JIT arrays of 66 MB
+   (3 frames in the 4-byte unit of the sweep table). One of them is the frame
+   the caller keeps.
