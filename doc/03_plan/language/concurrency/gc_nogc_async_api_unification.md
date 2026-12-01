@@ -221,6 +221,12 @@ every step is reverting that PR; none changes a public name.
 
 ## 6. Where the browser scripts and the JS engine sit
 
+> Cross-reference (2026-12-01): the browser-side ownership in this section is
+> also governed by `doc/05_design/ui/web/simple_web_shared_execution.md`
+> (section 2.2 "async plan", appendix R.4 e and lane L7). That appendix records
+> an open question on whether step 6 may start while the step 2 gate is not
+> passed; this plan is not changed by it.
+
 Current shape: `BrowserSession` owns a `JsRuntime` (from
 `std.nogc_sync_mut.js.engine`, via `gpu/browser_js_host.spl`) and a
 `SimpleScriptExecutor`; the two never share a queue and are pumped by two

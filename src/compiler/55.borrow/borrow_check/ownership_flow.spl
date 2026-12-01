@@ -5,7 +5,7 @@ walk is not an execution path, and loop bodies must observe their backedges.
 Place identities and overlap rules belong to borrow_graph, not this solver.
 """
 
-use compiler.borrow.borrow_check.borrow_graph.{Place, PlaceElem, place_equals, place_base_equals, place_elem_equals, place_conflicts_with, place_to_text}
+use compiler.borrow.borrow_check.borrow_graph.{Place, PlaceBase, PlaceElem, place_equals, place_base_equals, place_elem_equals, place_conflicts_with, place_to_text}
 
 pub enum OwnershipEvent:
     Read(place: Place)
@@ -78,6 +78,158 @@ pub fn ownership_append(state: [Place], place: Place) -> [Place]:
     for item in state:
         copied = copied.push(item)
     copied.push(place)
+
+fn _ownership_copy_places(state: [Place]) -> [Place]:
+    var copied: [Place] = []
+    for item in state:
+        copied = copied.push(item)
+    copied
+
+# Per-block working view over `[Place]` with copy-on-first-write and O(1)
+# base-local indexing so large aggregate moves stay O(N) instead of O(N^2).
+class OwnershipBlockState:
+    places: [Place]
+    owned: bool
+    exact_locals: Dict<i64, bool>
+    local_projected: Dict<i64, [Place]>
+    other_places: [Place]
+    indexed: bool
+
+    static fn wrap(places: [Place], owned: bool) -> OwnershipBlockState:
+        OwnershipBlockState(
+            places: places,
+            owned: owned,
+            exact_locals: {},
+            local_projected: {},
+            other_places: [],
+            indexed: places.len() == 0
+        )
+
+    me _index_place(place: Place):
+        match place.base:
+            case PlaceBase.Local(local_id):
+                if place.projections.len() == 0:
+                    self.exact_locals[local_id] = true
+                else:
+                    var list: [Place] = if self.local_projected.contains_key(local_id): self.local_projected[local_id] else: []
+                    list = list.push(place)
+                    self.local_projected[local_id] = list
+            case _:
+                self.other_places = self.other_places.push(place)
+
+    me ensure_indexed():
+        if self.indexed:
+            return
+        self.exact_locals = {}
+        self.local_projected = {}
+        self.other_places = []
+        for place in self.places:
+            self._index_place(place)
+        self.indexed = true
+
+    me ensure_owned():
+        if not self.owned:
+            self.places = _ownership_copy_places(self.places)
+            self.owned = true
+
+    me contains_exact(place: Place) -> bool:
+        if self.places.len() == 0:
+            return false
+        self.ensure_indexed()
+        match place.base:
+            case PlaceBase.Local(local_id):
+                if place.projections.len() == 0:
+                    return self.exact_locals.contains_key(local_id)
+                if not self.local_projected.contains_key(local_id):
+                    return false
+                val proj_list: [Place] = self.local_projected[local_id]
+                ownership_contains(proj_list, place)
+            case _:
+                ownership_contains(self.other_places, place)
+
+    me add_unique(place: Place) -> bool:
+        if self.contains_exact(place):
+            return false
+        self.ensure_owned()
+        self.places = self.places.push(place)
+        if self.indexed:
+            self._index_place(place)
+        true
+
+    me find_conflict(place: Place) -> bool:
+        if self.places.len() == 0:
+            return false
+        self.ensure_indexed()
+        match place.base:
+            case PlaceBase.Local(local_id):
+                if self.exact_locals.contains_key(local_id):
+                    return true
+                if not self.local_projected.contains_key(local_id):
+                    return false
+                val proj_list: [Place] = self.local_projected[local_id]
+                if place.projections.len() == 0:
+                    return proj_list.len() > 0
+                for moved in proj_list:
+                    if place_conflicts_with(place, moved):
+                        return true
+                false
+            case _:
+                for moved in self.other_places:
+                    if place_conflicts_with(place, moved):
+                        return true
+                false
+
+    me find_write_conflict(place: Place) -> bool:
+        if self.places.len() == 0 or place.projections.len() == 0:
+            return false
+        self.ensure_indexed()
+        match place.base:
+            case PlaceBase.Local(local_id):
+                if self.exact_locals.contains_key(local_id):
+                    return true
+                if not self.local_projected.contains_key(local_id):
+                    return false
+                val proj_list: [Place] = self.local_projected[local_id]
+                for moved in proj_list:
+                    if moved.projections.len() < place.projections.len() and place_conflicts_with(place, moved):
+                        return true
+                false
+            case _:
+                for moved in self.other_places:
+                    if moved.projections.len() < place.projections.len() and place_conflicts_with(place, moved):
+                        return true
+                false
+
+    me apply_event(event: OwnershipEvent):
+        match event:
+            case OwnershipEvent.Move(operand):
+                val place: Place = operand
+                val _added = self.add_unique(place)
+            case OwnershipEvent.Revive(operand):
+                if self.places.len() == 0:
+                    return
+                val place: Place = operand
+                if self.indexed:
+                    match place.base:
+                        case PlaceBase.Local(local_id):
+                            if not self.exact_locals.contains_key(local_id) and not self.local_projected.contains_key(local_id):
+                                return
+                        case _:
+                            if self.other_places.len() == 0:
+                                return
+                var kept: [Place] = []
+                for moved in self.places:
+                    if not ownership_write_covers(place, moved):
+                        kept = kept.push(moved)
+                self.places = kept
+                self.owned = true
+                self.indexed = kept.len() == 0
+                if self.indexed:
+                    self.exact_locals = {}
+                    self.local_projected = {}
+                    self.other_places = []
+            case OwnershipEvent.Read(_) | OwnershipEvent.Write(_):
+                pass
 
 pub class OwnershipFlow:
     events: Dict<i64, [OwnershipEvent]>
@@ -231,19 +383,20 @@ pub class OwnershipFlow:
                             return [OwnershipFlowError(point: block_id, message: "ownership CFG work budget exhausted")]
             dirty[block_id] = false
             dirty_count = dirty_count - 1
-            var state: [Place] = incoming[block_id]
+            var block_state = OwnershipBlockState.wrap(incoming[block_id], false)
             val block_points = points[block_id]
-            work = work + 1 + state.len() + block_points.len()
+            work = work + 1 + block_state.places.len() + block_points.len()
             if work > work_limit:
                 return [OwnershipFlowError(point: block_id, message: "ownership CFG work budget exhausted")]
             for point in block_points:
                 if self.events.contains_key(point):
                     val events = self.events[point]
                     for event in events:
-                        work = work + 1 + state.len()
+                        work = work + 1 + block_state.places.len()
                         if work > work_limit:
                             return [OwnershipFlowError(point: point, message: "ownership CFG work budget exhausted")]
-                        state = ownership_event_transfer(state, event)
+                        block_state.apply_event(event)
+            val state: [Place] = block_state.places
             if successors.contains_key(block_id):
                 val targets = successors[block_id]
                 for target in targets:
@@ -254,8 +407,8 @@ pub class OwnershipFlow:
                     val first_edge = not incoming.contains_key(target)
                     if first_edge:
                         # No state array is pushed to after it is
-                        # stored (see ownership_append), so the first
-                        # edge into a block shares its source state.
+                        # stored (see OwnershipBlockState.ensure_owned), so
+                        # the first edge into a block shares its source state.
                         incoming[target] = state
                         changed = true
                     else:
@@ -274,26 +427,22 @@ pub class OwnershipFlow:
                         work = work + 1 + prefix
                         if work > work_limit:
                             return [OwnershipFlowError(point: block_id, message: "ownership CFG work budget exhausted")]
-                        var merged: [Place] = previous
+                        var merged_state = OwnershipBlockState.wrap(previous, false)
                         var position = 0
                         for moved in state:
                             if position >= prefix:
-                                work = work + 1 + merged.len()
+                                work = work + 1 + merged_state.places.len()
                                 if work > work_limit:
                                     return [OwnershipFlowError(point: block_id, message: "ownership CFG work budget exhausted")]
-                                if not ownership_contains(merged, moved):
-                                    if changed:
-                                        merged = merged.push(moved)
-                                    else:
-                                        # Copies `previous` before the
-                                        # first insertion; it may be
-                                        # shared with another block.
-                                        work = work + merged.len()
-                                        merged = ownership_append(merged, moved)
-                                        changed = true
+                                val was_owned = merged_state.owned
+                                if merged_state.add_unique(moved):
+                                    if not was_owned:
+                                        # Account for the copy-on-first-write of `previous`.
+                                        work = work + merged_state.places.len() - 1
+                                    changed = true
                             position = position + 1
                         if changed:
-                            incoming[target] = merged
+                            incoming[target] = merged_state.places
                     if changed:
                         if first_edge:
                             visited = visited.push(target)
@@ -310,7 +459,7 @@ pub class OwnershipFlow:
             work = work + 1
             if work > work_limit:
                 return [OwnershipFlowError(point: block_id, message: "ownership CFG work budget exhausted during replay")]
-            var state: [Place] = incoming[block_id]
+            var replay_state = OwnershipBlockState.wrap(incoming[block_id], false)
             val block_points = points[block_id]
             for point in block_points:
                 work = work + 1
@@ -320,28 +469,22 @@ pub class OwnershipFlow:
                     val events = self.events[point]
                     for event in events:
                         # Reserve transfer scanning and diagnostic comparisons.
-                        work = work + 1 + 2 * state.len()
+                        work = work + 1 + 2 * replay_state.places.len()
                         if work > work_limit:
                             return [OwnershipFlowError(point: point, message: "ownership CFG work budget exhausted during replay")]
                         match event:
                             case OwnershipEvent.Read(place):
-                                for moved in state:
-                                    if place_conflicts_with(place, moved):
-                                        errors = errors.push(OwnershipFlowError(point: point, message: "Use of moved value: {place_to_text(place)}"))
-                                        break
+                                if replay_state.find_conflict(place):
+                                    errors = errors.push(OwnershipFlowError(point: point, message: "Use of moved value: {place_to_text(place)}"))
                             case OwnershipEvent.Move(place):
-                                for moved in state:
-                                    if place_conflicts_with(place, moved):
-                                        errors = errors.push(OwnershipFlowError(point: point, message: "Use of moved value: {place_to_text(place)}"))
-                                        break
+                                if replay_state.find_conflict(place):
+                                    errors = errors.push(OwnershipFlowError(point: point, message: "Use of moved value: {place_to_text(place)}"))
                             case OwnershipEvent.Revive(_):
                                 pass
                             case OwnershipEvent.Write(place):
-                                for moved in state:
-                                    if moved.projections.len() < place.projections.len() and place_conflicts_with(place, moved):
-                                        errors = errors.push(OwnershipFlowError(point: point, message: "Write through moved owner: {place_to_text(place)}"))
-                                        break
-                        state = ownership_event_transfer(state, event)
+                                if replay_state.find_write_conflict(place):
+                                    errors = errors.push(OwnershipFlowError(point: point, message: "Write through moved owner: {place_to_text(place)}"))
+                        replay_state.apply_event(event)
             if errors.len() > 0:
                 block_errors[block_id] = errors
                 error_count = error_count + errors.len()

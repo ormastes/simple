@@ -127,3 +127,9 @@ pair `test/01_unit/lib/{nogc_async_mut,gc_async_mut}/async_host_shared_scenarios
 `HostFuture.poll` needs a `Context`; a task value never reaches its
 `HostTaskHandle` (`async_host_task_result_never_reaches_handle_2026-12-01.md`),
 so pass values out through a captured `HostPromise`.
+
+## Browser script pump
+
+The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
+(`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.
