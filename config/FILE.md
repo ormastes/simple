@@ -35,4 +35,5 @@ Configuration files for build, test, packaging, and tooling.
 | `themes` | Theme definitions |
 | `traceability.sdn` | Traceability configuration |
 | `tools` | Product/source/version/evidence inventory; see [tools/FILE.md](tools/FILE.md) |
+| `workspace` | Workspace lifecycle, protection profiles, and bounded exceptions; see [workspace/FILE.md](workspace/FILE.md) |
 | `FILE.md` | This manifest |

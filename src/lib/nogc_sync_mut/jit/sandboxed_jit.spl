@@ -1,0 +1,79 @@
+#![allow(primitive_api)] # Raw JIT handle and the i64-only call boundary of the seed JIT externs
+# The one wrapper over the seed's in-process source JIT for page scripts.
+#
+# `rt_jit_compile_source` runs the same Parser -> HIR -> MIR -> Cranelift
+# pipeline as `simple run`. It is NOT a sandbox yet: imports resolve against
+# every symbol in the process and compiled code has no step budget. So this
+# wrapper compiles only `ScriptTrust.TrustedBundle` source that passes
+# `script_source_admission_error`, and refuses hostile page source outright.
+#
+# Design: doc/05_design/ui/web/simple_page_script_shared_execution.md (S5).
+# Open seed work: TODO 581 (marshalling), 582 (import allow-list), 583 (fuel).
+
+use std.common.script_host.script_trust.{ScriptTrust, script_source_admission_error}
+
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_create() -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_compile_source(handle: i64, source: text) -> text
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_call_i64(handle: i64, name: text, arg: i64) -> i64
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_has_function(handle: i64, name: text) -> bool
+@unsafe(reason: "raw native JIT provider boundary", capabilities: [ffi])
+extern fn rt_jit_cleanup(handle: i64) -> i64
+
+pub val SANDBOXED_JIT_HOSTILE_DENIED = "script-jit-denied: hostile page source needs an import allow-list and a step budget in compiled code"
+
+pub class SandboxedJitModule:
+    handle: i64
+    error: text
+
+    static fn compile(trust: ScriptTrust, source: text) -> SandboxedJitModule:
+        """Compile `source` in-process. On refusal or a compile error the
+        module has no functions and `error` says why."""
+        match trust:
+            case ScriptTrust.HostilePage:
+                return SandboxedJitModule(handle: 0, error: SANDBOXED_JIT_HOSTILE_DENIED)
+            case ScriptTrust.TrustedBundle:
+                pass
+        val denied = script_source_admission_error(source)
+        if denied != "":
+            return SandboxedJitModule(handle: 0, error: denied)
+        var handle: i64 = 0
+        var compile_error = ""
+        unsafe(capabilities: [ffi]):
+            handle = rt_jit_create()
+            compile_error = rt_jit_compile_source(handle, source)
+        if compile_error != "":
+            unsafe(capabilities: [ffi]):
+                rt_jit_cleanup(handle)
+            return SandboxedJitModule(handle: 0, error: "script-jit-compile-error: {compile_error}")
+        SandboxedJitModule(handle: handle, error: "")
+
+    fn is_ready() -> bool:
+        self.handle != 0 and self.error == ""
+
+    fn has_function(name: text) -> bool:
+        if not self.is_ready():
+            return false
+        var found = false
+        unsafe(capabilities: [ffi]):
+            found = rt_jit_has_function(self.handle, name)
+        found
+
+    fn call_i64(name: text, arg: i64) -> i64:
+        """Call a compiled `fn name(x: i64) -> i64`. Check `has_function`
+        first: an absent function returns 0."""
+        if not self.has_function(name):
+            return 0
+        var result: i64 = 0
+        unsafe(capabilities: [ffi]):
+            result = rt_jit_call_i64(self.handle, name, arg)
+        result
+
+    me close():
+        if self.handle != 0:
+            unsafe(capabilities: [ffi]):
+                rt_jit_cleanup(self.handle)
+            self.handle = 0

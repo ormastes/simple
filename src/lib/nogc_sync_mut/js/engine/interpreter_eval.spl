@@ -3,12 +3,13 @@
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
 use std.js.types.pair.{Pair}
 use std.common.binary_io.{f64_to_bits}
+use std.common.js.types.js_string.{js_string_compare, js_string_from_text}
 use std.js.types.js_types.JsValue
 use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
 use std.js.types.ast_types.JsExpression
 use std.js.types.ast_types.JsStatement
-use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
+use std.js.engine.interpreter_types.{Environment, EnvironmentStack, CallFrame, JsFunction, NativeIdMapping, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_parse_int_str, js_parse_float_str, js_remainder, js_to_int32, js_to_uint32, JS_MAX_NESTING, JS_MAX_CALL_NESTING}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_FETCH}
 use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR, NATIVE_BOOLEAN_CONSTRUCTOR}
@@ -19,6 +20,13 @@ use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_N
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
 use std.js.builtins.array.{array_isArray, array_from_values}
+
+# Names eval_expression answers from the host object ids when a host is
+# attached.
+fn _js_is_host_object_name(name: text) -> bool:
+    (name == "window" or name == "self" or name == "document" or name == "location"
+        or name == "navigator" or name == "chrome" or name == "sessionStorage"
+        or name == "localStorage")
 
 impl JsInterpreter:
     # ── JsExpression evaluation ────────────────────────────────────────────
@@ -32,8 +40,7 @@ impl JsInterpreter:
             self.co_memo_reentry = false
         val env_count = self.env_stack.next_id
         if env_count != self.execution_env_seen:
-            self.execution_steps_remaining = self.execution_steps_remaining - (env_count - self.execution_env_seen) * JS_SCOPE_STEP_COST
-            self.execution_env_seen = env_count
+            self._charge_new_scopes()
         if self.execution_steps_remaining <= 0:
             if not self.execution_limit_hit:
                 self.logger.warn("Script execution step limit reached")
@@ -53,12 +60,20 @@ impl JsInterpreter:
             JsExpression.Literal(value):
                 return self._nest_out(Ok(value), 2)
             JsExpression.Identifier(name):
-                # Check for 'this' binding
+                # `this`: the receiver of the running call. The engine has no
+                # strict mode, so an undefined receiver (top level, plain call)
+                # is the global object when a host window is attached, as in
+                # sloppy-mode Chromium.
                 if name == "this":
                     if self.call_stack.len() > 0:
                         val frame = self.call_stack[self.call_stack.len() - 1]
-                        return self._nest_out(Ok(frame.this_value), 2)
-                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                        return self._nest_out(Ok(self._sloppy_this(frame.this_value)), 2)
+                    return self._nest_out(Ok(self._sloppy_this(JsValue.Undefined)), 2)
+                # A binding the script declared shadows the host and lazily
+                # created globals below, and skips their name comparisons.
+                val script_binding = self._script_binding(name, env)
+                if val Some(bound) = script_binding:
+                    return self._nest_out(Ok(bound), 2)
                 if name == "window" and self.host_window_id >= 0:
                     return self._nest_out(Ok(JsValue.Object(id: self.host_window_id)), 2)
                 if name == "self" and self.host_window_id >= 0:
@@ -81,9 +96,7 @@ impl JsInterpreter:
                 # which installed fetch unconditionally in JsRuntime.initialize().
                 # Without a host window the native handler fails closed.
                 if name == "fetch":
-                    val fetch_fn = JsValue.Function(id: self._register_native("fetch", NATIVE_FETCH))
-                    self.define_global_value("fetch", fetch_fn)
-                    return self._nest_out(Ok(fetch_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("fetch", NATIVE_FETCH)), 2)
                 if name == "require" and self.node_compat_enabled:
                     return self._nest_out(Ok(self._native_node_require_function()), 2)
                 if name == "Buffer" and self.node_compat_enabled:
@@ -91,45 +104,25 @@ impl JsInterpreter:
                 if name == "process" and self.node_compat_enabled:
                     return self._nest_out(Ok(self._native_node_process_object()), 2)
                 if name == "String":
-                    val string_fn = JsValue.Function(id: self._register_native("String", NATIVE_STRING_CONSTRUCTOR))
-                    self.define_global_value("String", string_fn)
-                    return self._nest_out(Ok(string_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("String", NATIVE_STRING_CONSTRUCTOR)), 2)
                 if name == "Number":
-                    val number_fn = JsValue.Function(id: self._register_native("Number", NATIVE_NUMBER_CONSTRUCTOR))
-                    self.define_global_value("Number", number_fn)
-                    return self._nest_out(Ok(number_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("Number", NATIVE_NUMBER_CONSTRUCTOR)), 2)
                 if name == "Boolean":
-                    val boolean_fn = JsValue.Function(id: self._register_native("Boolean", NATIVE_BOOLEAN_CONSTRUCTOR))
-                    self.define_global_value("Boolean", boolean_fn)
-                    return self._nest_out(Ok(boolean_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("Boolean", NATIVE_BOOLEAN_CONSTRUCTOR)), 2)
                 if name == "RegExp":
-                    val regexp_fn = JsValue.Function(id: self._register_native("RegExp", NATIVE_REGEXP_CONSTRUCTOR))
-                    self.define_global_value("RegExp", regexp_fn)
-                    return self._nest_out(Ok(regexp_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("RegExp", NATIVE_REGEXP_CONSTRUCTOR)), 2)
                 if name == "setImmediate":
-                    val immediate_fn = JsValue.Function(id: self._register_native("setImmediate", NATIVE_SET_IMMEDIATE))
-                    self.define_global_value("setImmediate", immediate_fn)
-                    return self._nest_out(Ok(immediate_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("setImmediate", NATIVE_SET_IMMEDIATE)), 2)
                 if name == "clearImmediate":
-                    val clear_immediate_fn = JsValue.Function(id: self._register_native("clearImmediate", NATIVE_CLEAR_IMMEDIATE))
-                    self.define_global_value("clearImmediate", clear_immediate_fn)
-                    return self._nest_out(Ok(clear_immediate_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("clearImmediate", NATIVE_CLEAR_IMMEDIATE)), 2)
                 if name == "setTimeout":
-                    val set_timeout_fn = JsValue.Function(id: self._register_native("setTimeout", NATIVE_SET_TIMEOUT))
-                    self.define_global_value("setTimeout", set_timeout_fn)
-                    return self._nest_out(Ok(set_timeout_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("setTimeout", NATIVE_SET_TIMEOUT)), 2)
                 if name == "clearTimeout":
-                    val clear_timeout_fn = JsValue.Function(id: self._register_native("clearTimeout", NATIVE_CLEAR_TIMEOUT))
-                    self.define_global_value("clearTimeout", clear_timeout_fn)
-                    return self._nest_out(Ok(clear_timeout_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("clearTimeout", NATIVE_CLEAR_TIMEOUT)), 2)
                 if name == "requestAnimationFrame":
-                    val animation_fn = JsValue.Function(id: self._register_native("requestAnimationFrame", NATIVE_REQUEST_ANIMATION_FRAME))
-                    self.define_global_value("requestAnimationFrame", animation_fn)
-                    return self._nest_out(Ok(animation_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("requestAnimationFrame", NATIVE_REQUEST_ANIMATION_FRAME)), 2)
                 if name == "cancelAnimationFrame":
-                    val cancel_animation_fn = JsValue.Function(id: self._register_native("cancelAnimationFrame", NATIVE_CANCEL_ANIMATION_FRAME))
-                    self.define_global_value("cancelAnimationFrame", cancel_animation_fn)
-                    return self._nest_out(Ok(cancel_animation_fn), 2)
+                    return self._nest_out(Ok(self._lazy_native_global("cancelAnimationFrame", NATIVE_CANCEL_ANIMATION_FRAME)), 2)
                 if env == self.global_env:
                     val cached = self.lookup_global_value(name)
                     if val Some(v) = cached:
@@ -261,6 +254,66 @@ impl JsInterpreter:
 
     # `key in obj`: an own slot (even one holding undefined), a computed
     # property (array `length`), or a slot on the `__proto__` chain.
+    # The value of `name` when a scope the script created binds it, walking
+    # from `env` to the global frame; None sends the caller to the host and
+    # lazy-global chain. The global frame holds only script declarations
+    # (builtins live in global_var_names). Two global-frame cases stay with
+    # the chain: an undefined value (`var Number;` must not hide the builtin),
+    # and the host object names, which Chromium does not let a script replace.
+    # The function for a global the engine creates on first read (String,
+    # setTimeout, ...). It is registered and defined once; later reads
+    # return the same function, so identity and assigned properties hold.
+    me _lazy_native_global(name: text, native_id: i64) -> JsValue:
+        var i = 0
+        while i < self.lazy_native_ids.len():
+            if self.lazy_native_ids[i] == native_id:
+                return JsValue.Function(id: self.lazy_native_fn_ids[i])
+            i = i + 1
+        val fn_id = self._register_native(name, native_id)
+        self.lazy_native_ids.push(native_id)
+        self.lazy_native_fn_ids.push(fn_id)
+        val created = JsValue.Function(id: fn_id)
+        self.define_global_value(name, created)
+        created
+
+    me _sloppy_this(receiver: JsValue) -> JsValue:
+        if self.host_window_id < 0:
+            return receiver
+        match receiver:
+            JsValue.Undefined: JsValue.Object(id: self.host_window_id)
+            _: receiver
+
+    me _script_binding(name: text, env: i64) -> Option<JsValue>:
+        if name == "arguments":
+            self._materialize_arguments(env)
+        val holder = self.env_stack._resolve_env(env, name)
+        if holder < 0:
+            return None
+        val frame = self.env_stack.frames[holder]
+        val value = frame.bindings[name]
+        if holder == self.global_env:
+            match value:
+                JsValue.Undefined: return None
+                _: pass_dn
+            if _js_is_host_object_name(name):
+                return None
+        Some(value)
+
+    # Create the `arguments` object of the call that owns `env`, if that
+    # call has not had one yet, and bind it in the call's frame.
+    me _materialize_arguments(env: i64):
+        val holder = self.env_stack.pending_args_env(env)
+        if holder < 0:
+            return
+        val values = self.env_stack.frames[holder].pending_args
+        val args_obj_id = self.create_object()
+        var ai = 0
+        while ai < values.len():
+            self.set_object_property(args_obj_id, ai.to_text(), values[ai])
+            ai = ai + 1
+        self.set_object_property(args_obj_id, "length", JsValue.Number(v: values.len().to_f64()))
+        self.env_stack.bind_arguments(holder, JsValue.Object(id: args_obj_id))
+
     me _js_has_property(obj_id: i64, key: text) -> bool:
         var current_id = obj_id
         var depth = 0
@@ -483,6 +536,7 @@ impl JsInterpreter:
                             pv = arg_vals[pi]
                         self.env_stack.define_var(fn_env, params[pi], pv)
                         pi = pi + 1
+                    self.env_stack.set_pending_args(fn_env, arg_vals)
                     self.env_stack.define_var(fn_env, "this", this_val)
                     val super_fn = if class_proto >= 0: self._class_parent_fn(fn_id) else: -1
                     if super_fn >= 0:
@@ -640,7 +694,23 @@ impl JsInterpreter:
             val exp = to_number(rv)
             return Ok(JsValue.Number(v: base ** exp))
 
-        # Comparison
+        # Comparison. Two strings compare by UTF-16 code units; any other
+        # pair compares as numbers.
+        if op == "<" or op == ">" or op == "<=" or op == ">=":
+            match lv:
+                JsValue.String(left_text):
+                    match rv:
+                        JsValue.String(right_text):
+                            val order = js_string_compare(js_string_from_text(left_text), js_string_from_text(right_text))
+                            if op == "<":
+                                return Ok(JsValue.Boolean(v: order < 0))
+                            if op == ">":
+                                return Ok(JsValue.Boolean(v: order > 0))
+                            if op == "<=":
+                                return Ok(JsValue.Boolean(v: order <= 0))
+                            return Ok(JsValue.Boolean(v: order >= 0))
+                        _: pass_dn
+                _: pass_dn
         if op == "<":
             return Ok(JsValue.Boolean(v: to_number(lv) < to_number(rv)))
         if op == ">":
@@ -1790,6 +1860,7 @@ impl JsInterpreter:
                     val js_fn = self.functions[fn_id]
                     # Create function scope from closure env
                     val fn_env = self.env_stack.create_env(js_fn.closure_env)
+                    val functions_before = self.functions.len()
 
                     # Bind parameters
                     var pi = 0
@@ -1802,14 +1873,8 @@ impl JsInterpreter:
                         self.env_stack.define_var(fn_env, param_name, param_val)
                         pi = pi + 1
 
-                    # Bind 'arguments' object
-                    val args_obj_id = self.create_object()
-                    var ai = 0
-                    while ai < arg_vals.len():
-                        self.set_object_property(args_obj_id, "{ai}", arg_vals[ai])
-                        ai = ai + 1
-                    self.set_object_property(args_obj_id, "length", JsValue.Number(v: arg_vals.len().to_f64()))
-                    self.env_stack.define_var(fn_env, "arguments", JsValue.Object(id: args_obj_id))
+                    # The `arguments` object is created on first read.
+                    self.env_stack.set_pending_args(fn_env, arg_vals)
 
                     # Bind 'this' — for method calls, the receiver is tracked via callee
                     var this_val = JsValue.Undefined
@@ -1851,6 +1916,7 @@ impl JsInterpreter:
                     self.call_stack.pop()
                     self.control_return = saved_control_return
 
+                    self._release_call_frames(fn_env, functions_before)
                     return Ok(result)
                 self.logger.warn("Invalid function id: {fn_id}")
                 return Ok(JsValue.Undefined)

@@ -467,3 +467,205 @@ The FreeBSD x64 VM built and ran Hello from repair revision
 image was verified against the retained attempt and published asset. SHA-256
 0cea7f15b1e5ed253659d29ebf5627bc9f23979b2e5be20b24756d9b3fa6f59a identifies
 the image. [FreeBSD ladder job](https://github.com/ormastes/simple/actions/runs/46604297222/job/142493049136)
+
+## Paired pilot on read-only tracked input
+
+Three WSL2 Linux x64 pairs shared the verified checkout
+6b43e3ed2b27e8411db83ba459aadaf0bd28468d. The harness compared all 10,975 tracked
+files and modes with their Git blobs. The source and Git metadata mount was
+read-only. A separate writable mount held Simple state under the untracked
+build directory. Both output directories and dependency caches were outside
+that source mount. The shared checkout preparation took 3.263242 s, including
+copying, verification and mount setup. The table reports build-only time.
+Separate capture-inclusive runs are pending.
+
+Simple was provisional rung 1 from 37faaaf3d51be124eb229693a4ce08d07df2935e,
+SHA-256 8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d,
+with Cranelift, the default prod profile, core-c-bootstrap and two requested
+threads. Go was 1.27.4, SHA-256
+de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050, with
+GOMAXPROCS=2, module mode and cgo disabled, and VCS stamping disabled for the
+timed builds. The two producers warmed their dependencies with a different
+seed. Simple preserved the digests of all 54 cached runtime objects, and its
+three targets compiled and linked. Each Go target produced a new executable
+and main-package cache action. A separate tool-execution diagnostic on the
+same frozen fixture captured one Go compile and one link for the cold target,
+and zero of each for the exact repeat. All timed executables ran successfully.
+
+| Pair | Order | Simple wall s | Simple peak RSS KiB | Go wall s | Go peak RSS KiB |
+|---|---|---:|---:|---:|---:|
+| hello1 | Simple, Go | 5.328326 | 160448 | 0.310629 | 59796 |
+| hello2 | Go, Simple | 5.358002 | 160328 | 0.335168 | 59088 |
+| hello3 | Simple, Go | 5.295669 | 160412 | 0.301640 | 59760 |
+| Median | | 5.328326 | | 0.310629 | |
+
+The last two pairs resumed with the same fixture and role caches after the
+receipt collector was corrected. Separate timing and action diagnostics were
+retained. This is a pilot on the shared prepared checkout.
+
+## Additional platform blockers
+
+On Windows x64 the exact routing candidate built and ran the tracked target,
+and the exact repeat restored its executable with the worker skipped. A
+same-size edit with preserved mtime then restored the previous executable.
+The ordinary Git index returned an empty status for the edit. A private index
+reconstructed from staged paths detected it without modifying the original
+index. That whole-scope diagnostic took about 3.3 s for 10,970 paths.
+The routing PR requires an ordinary Windows preserved-mtime regression pass.
+[Routing review](https://github.com/ormastes/simple/pull/13282#pullrequestreview-6128977076)
+
+On the verified RV64 compiler from aac8b4ecb536de0df50002670cf95e55df247de1,
+an ordinary SMF compile produced architecture tag 4 and x86-64 code beginning
+with bytes 50 48 8d 3d. In a separate diagnostic an explicit RV64 target
+produced tag 4 and RV64 code beginning with bytes 41 11 06 e4. The default
+Cranelift target mapping follow-up requires a new artifact and an ordinary
+SMF test without a target override.
+[RV64 follow-up](https://github.com/ormastes/simple/actions/runs/46625071404)
+
+### Three-engine Linux common-option replay
+
+LLD retained the inputs from a tracked Hello build using the provisional
+seed-native compiler at 37faaaf3d51be124eb229693a4ce08d07df2935e from
+[run 46609115796](https://github.com/ormastes/simple/actions/runs/46609115796).
+The build first warmed the runtime objects using a different tracked seed.
+All runtime-object digests remained unchanged during the measured target build.
+Replaying LLD's original arguments reproduced the executable byte for byte.
+
+The common replay used the same archive and flags for mold 2.30.0, LLD
+18.1.3, and GNU ld.bfd 2.42, with a SHA-1 build ID and no identical code
+folding. All search paths resolved under the archived sysroot. A separate
+syscall run verified all three engines opened the same 18 files. Direct
+calls to each linker measured process wall time and peak RSS. Three
+rounds rotated engine order. All nine outputs ran Hello successfully
+and each engine produced stable bytes across its three runs.
+
+| Linker | Median wall ms | Wall range ms | Median peak RSS KiB | Executable bytes |
+|---|---:|---:|---:|---:|
+| mold | 24.649 | 21.901–25.613 | 11,152 | 41,584 |
+| LLD | 40.241 | 36.501–45.070 | 60,972 | 19,432 |
+| GNU ld.bfd | 41.017 | 40.176–41.829 | 13,884 | 36,768 |
+
+Mold had the lowest median elapsed time and peak RSS. LLD emitted the
+smallest executable. This screening result supports the existing mold
+preference for Linux Hello. Larger workloads, other targets and ordinary
+end-to-end linker selection retain their own qualification.
+
+The first replay profile was excluded when the input census showed LLD
+opening a host library through a relative search path. The final profile
+used absolute archive-rooted search paths for all engines.
+
+| Pair | Linker | Order | Wall µs | Peak RSS KiB | Executable bytes |
+|---|---|---:|---:|---:|---:|
+| 1 | mold | 1 | 21901 | 11152 | 41584 |
+| 1 | lld | 2 | 45070 | 60972 | 19432 |
+| 1 | bfd | 3 | 40176 | 13956 | 36768 |
+| 2 | lld | 1 | 40241 | 61472 | 19432 |
+| 2 | bfd | 2 | 41017 | 13884 | 36768 |
+| 2 | mold | 3 | 24649 | 11120 | 41584 |
+| 3 | bfd | 1 | 41829 | 13864 | 36768 |
+| 3 | mold | 2 | 25613 | 11236 | 41584 |
+| 3 | lld | 3 | 36501 | 60948 | 19432 |
+
+## Release platform verification checklist
+
+Keep each platform's results separate. These checks concern the exact integrated
+compiler, using an immutable admitted generation for each invocation. Carry
+prior qualification forward as evidence about its recorded producer.
+
+| Platform | Recorded evidence | Outstanding check |
+|---|---|---|
+| Linux x86-64 | Tracked cold compile and link, verified output, and same-size edit; paired SCV results above. A diagnostic native classifier exercised six files, including ELF, valid PE, truncated PE, MZ without a PE header, wrong signature, and a missing file. | On the combined compiler, confirm cold compile and link, exact artifact restore, and changed output after a preserved-timestamp edit. Run native_build_worker_host_runnable_spec.spl and compile_snapshot_revision_reuse_acquire_spec.spl. |
+| Windows x86-64 | With #13282 and #13387 integrated at 7bc9d444, the ordinary NTFS invocation compiled and linked Hello, restored the byte-identical executable on repeat, and rebuilt the changed output after an equal-length edit with its timestamp restored and Git status empty. The index remained unchanged. [Exact artifact and regression](https://github.com/ormastes/simple/pull/13387#pullrequestreview-6131919463) | Repeat the ordinary sequence on the combined performance finalists. Run inventory_content_refresh_spec.spl and native_build_worker_host_runnable_spec.spl through a working standalone CLI. |
+| Linux RISC-V 64 | QEMU exercised the compiler. An explicit Cranelift target produced RISC-V instructions under the RISC-V SMF tag. The preceding default emitted x86-64 bytes despite carrying that tag. | On #13413, unset the target override, check the tag and actual emitted instruction bytes, reject invalid source, then link and execute the native result. |
+| macOS ARM64 and Intel | Both hosted native Hello jobs produced the expected output and matching architectures in [run 46612752941](https://github.com/ormastes/simple/actions/runs/46612752941). | Repeat the native Hello checks and item4_macos_native_spec.spl on the combined compiler for both architectures. |
+| FreeBSD x86-64 | Native VM Hello passed in [run 46604297222](https://github.com/ormastes/simple/actions/runs/46604297222). | Run the canonical check-freebsd-bootstrap-qemu.shs smoke and full modes and item4_freebsd_native_spec.spl on the combined compiler. |
+| FreeBSD RISC-V 64 | Local canonical preflight reached the pinned toolchain checks after validating the host tools. The pinned nightly lacks rust-src, and the expected admitted 14.4 VM image is absent. | Provide the pinned rust-src component and admitted image, then run check-freebsd-riscv64-bootstrap-qemu.shs with --preflight, --smoke, --phase0, and --phase1. |
+
+### Windows standalone test execution
+
+The published MinGW Phase 4 CLI from rc-1.0.0-rc.73 launched and entered the
+test runner on Windows x64. The tracked SPipe smoke fixture reported one
+executed case, zero passes, and one error. Its compiler child exited with
+access violation 0xC0000005. The Application event reported fault offset
+0x1A981AF in the release executable. Its COFF symbol table resolves that
+offset to HirLowering.lower_hir_expr. This verifies the failing owner and
+leaves the source-level cause open. The native freshness sequence above
+uses a different compiler and verifies native artifact invalidation.
+[Phase 4 release and provenance](https://github.com/ormastes/simple/releases/tag/rc-1.0.0-rc.73)
+
+### Linux warm snapshot cost
+
+One native traced repeat on #13402 restored the exact executable with zero
+snapshot materializations. Inventory read and validation took 350.712 ms,
+selection 20.162 ms, manifest planning 0.095 ms, and verified reopen
+0.386 ms. The encompassing snapshot interval was 371.996 ms. The
+diagnostic ran with per-file workers disabled.
+[Exact native observation](https://github.com/ormastes/simple/pull/13402#pullrequestreview-6131774009)
+
+The earlier #13360 syscall trace opened the same 3,797,549-byte generation
+twice and read 7,595,098 bytes over 38 calls. The recorded opens and reads
+totaled 12.003 ms in syscalls. This trace and the subspan observation used
+different producers. The syscall count identifies the repeated read and
+leaves user-space hashing and decode cost to a separate measurement.
+
+### Linux receipt I/O diagnostic
+
+The traced Linux x86-64 invocation of the #13360 profiling compiler read the
+same 62,993,728-byte executable twice. The worker format probe ran before
+source admission, and receipt preparation hashed the compiler again. Receipt
+preparation opened 839 runtime-source paths and read 13,001,050 bytes across
+757 paths. These are diagnostic counts for the traced run. The format-probe
+candidate in #13408 needs a matched latency comparison; runtime content and
+membership validation still require their existing correctness checks.
+
+## Capture-inclusive tracked Hello pilot
+
+The paired pilot charged each invocation for a separate capture of the same
+tracked fixture at 6b43e3ed2b27e8411db83ba459aadaf0bd28468d. Each capture cloned
+and verified all 10,975 tracked blobs, file membership, and executable bits.
+A private mount namespace made the checkout read-only and mounted a separate
+writable build directory. Both tools used the same capture procedure. The host
+was WSL Linux x86-64 with checkouts and caches in /dev/shm. Simple used two
+requested threads, Cranelift, the default production profile, and
+core-c-bootstrap. Go used GOMAXPROCS=2, with cgo, modules, and VCS stamping
+disabled.
+
+The Simple compiler was the provisional seed-native rung 1 from
+[run 46609115796](https://github.com/ormastes/simple/actions/runs/46609115796),
+source 37faaaf3d51be124eb229693a4ce08d07df2935e, admission none, SHA-256
+8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d.
+Go 1.27.4 had SHA-256
+de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050.
+
+Preparation and build were timed separately. Dependency warm-up ran outside
+both intervals. Each Simple view warmed its own runtime-object cache using a
+different tracked seed, then proved every runtime-object digest remained
+stable during the sample. The three timed Simple targets compiled and linked.
+For Go, the cache census and the executable build ID established misses for
+the project compile and link actions. Exactly one new Go object archive
+belonged to the project compile. The other new records contained metadata.
+All six executables printed the expected Hello output and exited successfully.
+
+| Pair | Tool | Capture ms | Build ms | Sum ms | Build peak RSS KiB |
+|---|---|---:|---:|---:|---:|
+| hello1 | Simple | 3031.060 | 4646.598 | 7677.658 | 160080 |
+| hello1 | Go | 3089.290 | 288.658 | 3377.948 | 62792 |
+| hello2 | Go | 3150.658 | 293.919 | 3444.577 | 59636 |
+| hello2 | Simple | 3082.033 | 5709.600 | 8791.633 | 160452 |
+| hello3 | Simple | 3053.812 | 5010.667 | 8064.479 | 159068 |
+| hello3 | Go | 3088.727 | 309.159 | 3397.886 | 60888 |
+
+The median capture-plus-build sum was **8064.479 ms for Simple** and
+**3397.886 ms for Go**. Median capture was 3053.812 ms and 3089.290 ms
+respectively. Median build from these prepared views was 5010.667 ms and
+293.919 ms. These are three matched pilot pairs, with timed builds ordered
+Simple-first, Go-first, and Simple-first. The sum combines two measured
+intervals around dependency-warm preparation. Comparison with ordinary
+working-tree builds and the independent compile/link diagnostic retains its
+own cache and source guarantees.
+
+Three development runs were excluded before the final cohort. The first
+exposed a Simple runtime cache keyed to the absolute checkout path. The next
+two exposed overly strict Go cache-record and build-ID validation. The final
+run seeded each Simple view in place and verified actual Go cache payload
+types and action IDs.

@@ -390,6 +390,7 @@ shared_test!(shared_method_call_virtual_void, |f: &mut MirFunction| {
         dest: None,
         receiver: recv,
         vtable_slot: 0,
+        trait_name: None,
         param_types: vec![],
         return_type: TypeId::VOID,
         args: vec![],

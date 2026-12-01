@@ -921,3 +921,46 @@ describe "BrowserSession async fetch":
                         fail("Expected pump-delivered stylesheet body to commit: {e}")
             nil:
                 fail("Expected a pending stylesheet request after linking an unregistered stylesheet")
+
+describe "BrowserSession script turn pump":
+    it "runs one turn in order: JS timer, its microtasks, then Simple timers":
+        # @req WEB-PUMP-001
+        step("a JS timer and a Simple timer due at the same time: JS first, its promise job before the Simple callback")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>setTimeout(function(){ document.title = 'J'; window.trace = 'J'; Promise.resolve().then(function(){ window.trace = window.trace + 'm'; document.title = 'Jm'; }); }, 10);</script><script type='text/simple'>callback 1|title \"S\"\ntimeout 1 10</script></body></html>"
+        expect(session.open_html("https://example.com/pump-order.html", html).is_ok()).to_equal(true)
+        expect(session.advance_time(10)).to_be_greater_than(1)
+        expect(session.current_title).to_equal("S")  # oracle: the Simple callback ran last
+        match session.eval_script("window.trace"):
+            Ok(v):
+                match v:
+                    JsValue.String(t): expect(t).to_equal("Jm")
+                    _: fail("trace is not a string")
+            Err(e): fail("eval failed: {e}")
+
+    it "fires a JS interval once per period across one advance_time jump":
+        # @req WEB-PUMP-002
+        step("setInterval(100) over advance_time(1000) runs ten times, as ten 100 ms steps would")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>var n = 0; setInterval(function(){ n = n + 1; document.title = 'n' + n; }, 100);</script></body></html>"
+        expect(session.open_html("https://example.com/pump-interval.html", html).is_ok()).to_equal(true)
+        val _ = session.advance_time(1000)
+        expect(session.current_title).to_equal("n10")
+        val _b = session.advance_time(1250)
+        expect(session.current_title).to_equal("n12")
+
+    it "fires a Simple-script interval once per period across one jump":
+        # @req WEB-PUMP-003
+        var session = BrowserSession.new()
+        val html = "<html><body><script type='text/simple'>callback 1|title \"tick\"\ninterval 1 100</script></body></html>"
+        expect(session.open_html("https://example.com/pump-simple-interval.html", html).is_ok()).to_equal(true)
+        expect(session.advance_time(1000)).to_equal(10)
+
+    it "runs a self-rescheduling animation frame at most once per timer step":
+        # @req WEB-PUMP-004
+        step("a jump steps through timer deadlines only; frames do not add steps")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>var f = 0; function frame(){ f = f + 1; document.title = 'f' + f; requestAnimationFrame(frame); } requestAnimationFrame(frame);</script></body></html>"
+        expect(session.open_html("https://example.com/pump-raf.html", html).is_ok()).to_equal(true)
+        val _ = session.advance_time(1000)
+        expect(session.current_title).to_equal("f1")

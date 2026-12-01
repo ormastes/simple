@@ -1,0 +1,52 @@
+# JS engine identifier resolution, checked against Chromium as the oracle:
+# a binding the script declares shadows a host or lazily created global of the
+# same name, and an undeclared name still reaches the global.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-identifier-resolution-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+describe "JS identifier resolution":
+    it "lets a parameter shadow a lazily created global":
+        expect(run_js("function f(String) { return String; } var r = '' + f(7);")).to_equal("7")
+        expect(run_js("function f(Number, Boolean) { return Number + Boolean; } var r = '' + f(1, 2);")).to_equal("3")
+
+    it "lets a local variable shadow a timer global":
+        expect(run_js("function f() { var setTimeout = 5; return setTimeout; } var r = '' + f();")).to_equal("5")
+
+    it "lets a closure variable shadow a global in an inner function":
+        expect(run_js("function mk() { var RegExp = 'outer'; return function() { return RegExp; }; } var r = mk()();")).to_equal("outer")
+
+    it "lets a script-declared global shadow a lazily created global":
+        expect(run_js("var Promise = 3; var r = '' + Promise;")).to_equal("3")
+        expect(run_js("var Number = 'n'; function f() { return Number; } var r = f();")).to_equal("n")
+
+    it "keeps the global when the script only declares the name":
+        expect(run_js("var Number; var r = typeof Number;")).to_equal("function")
+
+    it "still resolves undeclared names to the globals":
+        expect(run_js("var r = typeof setTimeout + ',' + typeof String;")).to_equal("function,function")
+        expect(run_js("function f() { return typeof Number; } var r = f();")).to_equal("function")
+
+    it "resolves script globals, parameters and closure variables":
+        expect(run_js("var g = 4; function f(a) { var b = a + g; return b; } var r = '' + f(1);")).to_equal("5")
+        expect(run_js("function mk() { var c = 0; return function() { c = c + 1; return c; }; } var h = mk(); h(); var r = '' + h();")).to_equal("2")
+        expect(run_js("var x = 1; function f() { x = x + 1; } f(); f(); var r = '' + x;")).to_equal("3")

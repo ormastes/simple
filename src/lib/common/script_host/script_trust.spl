@@ -1,0 +1,50 @@
+# Origin trust and source admission for page scripts compiled to native code.
+#
+# Admission is a whole-identifier scan of the raw source, including text
+# literals and comments, because `"{expr}"` interpolation holds code. A denied
+# word inside a text literal is therefore refused too: the gate fails closed.
+#
+# Pure value logic.
+# Design: doc/05_design/ui/web/simple_page_script_shared_execution.md (S4).
+
+pub enum ScriptTrust:
+    HostilePage
+    TrustedBundle
+
+fn _trust_is_ident_byte(b: i64) -> bool:
+    (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or (b >= 48 and b <= 57) or b == 95
+
+fn _trust_denied_word(word: text) -> text:
+    if word == "extern":
+        return "extern declarations reach host functions"
+    if word == "unsafe":
+        return "unsafe blocks are not allowed in page scripts"
+    if word == "use" or word == "import" or word == "export" or word == "mod":
+        return "module imports are not allowed in page scripts"
+    if word == "asm":
+        return "inline assembly is not allowed in page scripts"
+    if word.starts_with("rt_") or word.starts_with("spl_") or word.starts_with("__"):
+        return "runtime-reserved identifier"
+    ""
+
+pub fn script_source_admission_error(source: text) -> text:
+    """Return "" when `source` names nothing outside the page-script surface,
+    otherwise `script-admission-denied: <word>: <reason>`."""
+    val n = source.byte_len()
+    var i: i64 = 0
+    while i < n:
+        val b = source.byte_at(i)
+        if b == 64:
+            return "script-admission-denied: @: attributes are not allowed in page scripts"
+        if _trust_is_ident_byte(b):
+            var j = i + 1
+            while j < n and _trust_is_ident_byte(source.byte_at(j)):
+                j = j + 1
+            val word = source.substring(i, j)
+            val reason = _trust_denied_word(word)
+            if reason != "":
+                return "script-admission-denied: {word}: {reason}"
+            i = j
+        else:
+            i = i + 1
+    ""

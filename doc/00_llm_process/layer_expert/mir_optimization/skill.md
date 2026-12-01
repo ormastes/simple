@@ -30,6 +30,16 @@ matrix, idempotence, IR verification, and unoptimized/optimized differential out
 Do not accept a performance claim without compile-time/runtime/allocation evidence
 from an admitted pure-Simple binary.
 
+## Hotspot planner consumers (2026-12-01)
+
+The hotspot planner (`src/compiler/95.interp/execution/tiered_jit.spl:827`
+`jit_hotspot_optimization_plan`) reports selected and skipped MIR passes per
+backend. A selected pass is a plan, not evidence that it ran. Its facts come
+from a source byte scan (`:408`) and may only suggest candidates. The shared
+service design that replaces source-fed specialization with validated IR, typed
+descriptors, a benefit estimate and entered-code evidence is
+`doc/05_design/compiler/jit/shared_hotspot_execution_service.md`.
+
 ## Web shared execution
 
 Hotspot, tier and JIT-entry work that a web script engine will consume follows

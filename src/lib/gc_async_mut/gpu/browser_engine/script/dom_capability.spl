@@ -1,0 +1,148 @@
+#![allow(primitive_api)] # DOM operation ids, authority bits and node handles are the scalar host-call contract
+# DOM capability: the one binding layer page-script engines call.
+#
+# Each operation has a numeric id, an authority requirement checked against
+# the calling context's `DomCapabilitySet`, and (for mutations) an incremental
+# record of what changed: operation, node handle, name. An engine marshals its
+# own value type to these operations and keeps node handles (`node_id`), never
+# its own mutable DOM copy. The session publishes `mutations` instead of
+# inferring change from script source.
+#
+# `BeDomNode` is a class, so the node an operation returns is the node it was
+# given: a write changes the live tree node in place. An operation therefore
+# checks authority before it touches the node, and a refused call has changed
+# nothing.
+#
+# Operation ids are the `op_id` values of the shared `HostOperation` contract
+# (std.common.exec_contract.host_operation); the descriptor table binds here
+# once that contract lands.
+#
+# Design: doc/05_design/ui/web/simple_page_script_shared_execution.md (S2),
+# doc/05_design/ui/web/simple_web_shared_execution.md (D08).
+
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_get_attr, be_dom_has_attr}
+
+pub val DOM_OP_GET_ATTRIBUTE: i64 = 1
+pub val DOM_OP_SET_ATTRIBUTE: i64 = 2
+pub val DOM_OP_REMOVE_ATTRIBUTE: i64 = 3
+
+pub val DOM_AUTHORITY_READ: i64 = 1
+pub val DOM_AUTHORITY_MUTATE: i64 = 2
+
+pub fn dom_op_authority(op_id: i64) -> i64:
+    """Authority bit an execution context must hold; 0 for an unknown id,
+    which no capability set allows."""
+    if op_id == DOM_OP_GET_ATTRIBUTE:
+        return DOM_AUTHORITY_READ
+    if op_id == DOM_OP_SET_ATTRIBUTE or op_id == DOM_OP_REMOVE_ATTRIBUTE:
+        return DOM_AUTHORITY_MUTATE
+    0
+
+pub fn dom_op_name(op_id: i64) -> text:
+    if op_id == DOM_OP_GET_ATTRIBUTE:
+        return "getAttribute"
+    if op_id == DOM_OP_SET_ATTRIBUTE:
+        return "setAttribute"
+    if op_id == DOM_OP_REMOVE_ATTRIBUTE:
+        return "removeAttribute"
+    "unknown"
+# The session stores the resource it resolved for an authored `src`, `poster`
+# or `style` under a hidden key that `set_attr` drops. Writing the same value
+# again must still drop it, so such a write is never treated as a no-op.
+fn _dom_has_render_key(node: BeDomNode, name: text) -> bool:
+    if name == "src" or name == "poster" or name == "style":
+        return node.has_attr("\u0000simple-render-image-" + name)
+    false
+
+pub struct DomCapabilitySet:
+    bits: i64
+
+    static fn all() -> DomCapabilitySet:
+        DomCapabilitySet(bits: DOM_AUTHORITY_READ | DOM_AUTHORITY_MUTATE)
+
+    static fn read_only() -> DomCapabilitySet:
+        DomCapabilitySet(bits: DOM_AUTHORITY_READ)
+
+    static fn none() -> DomCapabilitySet:
+        DomCapabilitySet(bits: 0)
+
+    fn allows(op_id: i64) -> bool:
+        val need = dom_op_authority(op_id)
+        need != 0 and (self.bits & need) == need
+
+pub struct DomMutationRecord:
+    op_id: i64
+    node_id: i64
+    name: text
+
+pub struct DomAttributeRead:
+    found: bool
+    value: text
+
+pub class DomCapabilityContext:
+    caps: DomCapabilitySet
+    # Mutations of the current task, in order.
+    mutations: [DomMutationRecord]
+    # First refused operation of the current task, "" when none.
+    denied: text
+
+    static fn new(caps: DomCapabilitySet) -> DomCapabilityContext:
+        DomCapabilityContext(caps: caps, mutations: [], denied: "")
+
+    me begin_task():
+        self.mutations = []
+        self.denied = ""
+
+    me _admit(op_id: i64) -> bool:
+        if self.caps.allows(op_id):
+            return true
+        if self.denied == "":
+            self.denied = "dom-capability-denied: {dom_op_name(op_id)}"
+        false
+
+    me get_attribute(node: BeDomNode, name: text) -> DomAttributeRead:
+        if not self._admit(DOM_OP_GET_ATTRIBUTE):
+            return DomAttributeRead(found: false, value: "")
+        if not be_dom_has_attr(node, name):
+            return DomAttributeRead(found: false, value: "")
+        DomAttributeRead(found: true, value: be_dom_get_attr(node, name))
+
+    me set_attribute(node: BeDomNode, name: text, value: text) -> BeDomNode:
+        """Return the node with the attribute set. A refused or no-change call
+        returns the node as given and records nothing."""
+        if not self._admit(DOM_OP_SET_ATTRIBUTE):
+            return node
+        if be_dom_has_attr(node, name) and be_dom_get_attr(node, name) == value and not _dom_has_render_key(node, name):
+            return node
+        var next = node
+        next.set_attr(name, value)
+        self.mutations.push(DomMutationRecord(op_id: DOM_OP_SET_ATTRIBUTE, node_id: node.node_id, name: name))
+        next
+
+    me remove_attribute(node: BeDomNode, name: text) -> BeDomNode:
+        if not self._admit(DOM_OP_REMOVE_ATTRIBUTE):
+            return node
+        if not be_dom_has_attr(node, name):
+            return node
+        var next = node
+        next.remove_attr(name)
+        self.mutations.push(DomMutationRecord(op_id: DOM_OP_REMOVE_ATTRIBUTE, node_id: node.node_id, name: name))
+        next
+
+    me admit_mutation() -> bool:
+        """Gate for a write whose typed operation is not wired yet. It checks
+        mutate authority and records nothing."""
+        if (self.caps.bits & DOM_AUTHORITY_MUTATE) != 0:
+            return true
+        if self.denied == "":
+            self.denied = "dom-capability-denied: DOM mutation"
+        false
+
+    me admit_read() -> bool:
+        """Gate for a node read whose typed operation is not wired yet."""
+        if (self.caps.bits & DOM_AUTHORITY_READ) != 0:
+            return true
+        if self.denied == "":
+            self.denied = "dom-capability-denied: DOM read"
+        false

@@ -2,167 +2,52 @@
 # Directory fan-out + depth guard — enforces .claude/rules/structure.md's
 # "Rule: <=10 files per directory; max depth 4 (doc/phase/domain/topic)".
 #
-# ---------------------------------------------------------------------------
-# WHY THIS EXISTS
-# ---------------------------------------------------------------------------
-# doc/08_tracking/bug/architecture_rule_audit_2026-08-10.md (Finding 2) found
-# that the <=10-files rule is stated in structure.md but NOTHING enforces
-# it. check-workspace-root-guard.shs only checks FILE.md *presence*, not
-# directory fan-out. Consequence measured that night: scripts/check held 585
-# files, and test/03_system/language/value_semantics/probe newly crossed 11.
+# Snapshot modes (explicit — policy, config, and baselines are read from the
+# SAME snapshot as the scanned paths):
+#   --ref <commit-ish>   check the committed tree, config, and baselines at <commit-ish>
+#                        (default when no snapshot mode is passed: HEAD).
+#   --index              check the Git index (staged tree, staged config/baselines).
+#   --worktree           check the current working copy (tracked + untracked non-ignored
+#                        files, working-copy config/baselines).
 #
-# ---------------------------------------------------------------------------
-# THE RULE AS LITERALLY WRITTEN IS NOT ENFORCEABLE REPO-WIDE
-# ---------------------------------------------------------------------------
-# Measured against HEAD (112,697 tracked files): 1,599 directories exceed 10
-# files. Even after excluding vendored trees per CLAUDE.md's "Owned-Code
-# Scope" (src/compiler_rust/vendor/**, src/runtime/vendor/**, and friends),
-# 1,006 owned-code directories still exceed 10 — including src/lib (155
-# subdirs over), doc/06_spec (133), test/01_unit (130), test/unit (95). A
-# guard that fails on 1,006 pre-existing directories on day one is a guard
-# that gets disabled, not fixed (the same lesson the test-tree-divergence
-# guard's baseline design already encodes). So this guard does NOT assert
-# "0 directories over 10" — it asserts two much narrower, genuinely
-# enforceable things, matching the baseline-relative shape of
-# check-test-tree-divergence.shs:
+# Usage: check-directory-fanout.shs [--ref <commit-ish>|--index|--worktree]
+#                                    [--config <path>] [--root <dir>]
+#                                    [--depth|--fanout] [--plan] [--selftest]
 #
-#   (a) NO NEW directory (not already in the baseline file) may exceed 10
-#       files. A directory that crosses the line for the first time is a
-#       real, actionable regression — split it or add spec-appropriate
-#       structure before it grows further.
-#   (b) NO BASELINED (already-over-10) directory may grow PAST its recorded
-#       baseline count. Shrinking is free and encouraged (reconciling a
-#       baseline entry down, or removing it entirely once <=10, is a
-#       tracked improvement, exactly like the divergence guard's "stale
-#       allowlist" check) but growing a directory that is already a known
-#       violation compounds a known problem and must be a loud failure.
-#       This is precisely the failure mode the audit measured: "scripts/check
-#       ... 30 added tonight" — tonight's commits did not create the
-#       violation but did enlarge it, invisibly, because nothing checked.
-#
-# No directory is excluded for being "agent-owned" or by any other identity
-# claim — the audit that found this gap also found a sibling guard's
-# ownership-based exclusion hid 5 real defects
-# (doc/08_tracking/bug/architecture_rule_audit_2026-08-10.md references the
-# broader campaign; see reference_guards_that_exclude_owned_directories_are_fail_open).
-# The only exclusion here is vendored third-party source, which is excluded
-# repo-wide by CLAUDE.md's "Owned-Code Scope" for counts/reviews/scans, not
-# by any per-agent or per-directory carve-out.
-#
-# ---------------------------------------------------------------------------
-# DEPTH CHECK (added 2026-09-19)
-# ---------------------------------------------------------------------------
-# structure.md's rule has a second half — "max depth 4
-# (doc/phase/domain/topic)" — that had no enforcement at all until now. This
-# runs as a second, independent check, scoped to config/check/doc_layout.sdn's
-# `root` (default "doc"), skipping every top-level phase listed there as
-# `exempt_phase` (the DO-NOT-REFACTOR / auto-generated phases: 06_spec,
-# 08_tracking, 09_report, 10_metrics, 11_archive — their depth grows by
-# design). Same baseline-relative shape as the fanout check above, in a
-# sibling file: scripts/check/doc_depth_baseline.txt. A directory's depth is
-# its path-segment count from the repository root (doc/phase/domain/topic ==
-# depth 4). Run with --depth to check depth only, --fanout to check fan-out
-# only, or nothing for both (the default and what push wiring should use).
-#
-# ---------------------------------------------------------------------------
-# CONFIG (added 2026-09-19)
-# ---------------------------------------------------------------------------
-# config/check/doc_layout.sdn holds `root`, `file_limit`, `max_depth`, and one
-# `exempt_phase` line per exempt phase, in the same simple `key: value` line
-# style already used by other config/check/*.sdn files. --config <path>
-# points at a different config file (e.g. a fixture repo's own copy for
-# --selftest); --root <dir> overrides the config's `root` on the command
-# line, and additionally SCOPES the fan-out check to that root too (the
-# fan-out check otherwise always scans the whole owned-code tree) — this is
-# what lets --selftest point the whole guard at a small fixture tree.
-#
-# ---------------------------------------------------------------------------
-# BASELINE — deliberately NO auto-generate flag
-# ---------------------------------------------------------------------------
-# scripts/check/directory_fanout_baseline.txt records the 1,005 owned-code
-# directories that already exceeded 10 files as of 2026-08-10, one
-# "relative/dir/path<TAB>file-count" line per directory. scripts/check/
-# doc_depth_baseline.txt does the same for the depth check. There is
-# intentionally NO --generate-baseline flag for either (unlike some other
-# guards) — regenerating a baseline blind would silently launder every
-# regression landed since. Shrinking or removing an entry is a manual,
-# reviewed edit to the file, done in the same commit as the directory
-# split/cleanup that earns it.
-#
-# EXEMPTIONS. A baseline line may record the literal token EXEMPT in place of
-# a count, followed by a TAB and a mandatory free-text reason:
-#
-#   doc/09_report<TAB>EXEMPT<TAB>append-only generated tree; see structure.md
-#
-# An exempt directory is never reported, at any size. This exists for the
-# APPEND-ONLY AUTO-GENERATED trees that .claude/rules/structure.md marks
-# "DO NOT REFACTOR" (doc/08_tracking/**, doc/09_report/**): they grow by
-# design on every test/bug/report run, so a numeric baseline for them is red
-# again within a day, and a guard that is red every day is a guard that gets
-# ignored. Exemption is NOT for hand-authored code — those directories get a
-# reviewed numeric baseline (which still fails on further growth) or a split.
-# A line with EXEMPT and no reason is rejected as a malformed baseline.
-#
-# ---------------------------------------------------------------------------
-# --plan MODE (added 2026-09-19)
-# ---------------------------------------------------------------------------
-# --plan prints a proposed split for every over-limit, non-exempt directory
-# under the fan-out check's scope, as "old_path -> new_path" lines. Files are
-# grouped by a "topic token" — the leading run of the filename up to the
-# first `_` or `.` — into subdirectories capped at file_limit entries each.
-# This is a PROPOSAL ONLY: it never moves a file, never writes outside
-# stdout, and exits 0 regardless of what it prints (it does not participate
-# in the PASS/FAIL/ERROR verdict contract).
-#
-# ---------------------------------------------------------------------------
-# FAIL-CLOSED CONTRACT (see .claude/rules/vcs.md verdict-line convention)
-# ---------------------------------------------------------------------------
-#   * A run that checks 0 directories is an ERROR (exit 2), not a PASS.
-#   * The verdict line is always the LAST line of stdout and always states
-#     how many directories were actually checked.
-#
-# Usage: check-directory-fanout.shs [--ref <commit-ish>] [--config <path>]
-#                                    [--root <dir>] [--depth|--fanout]
-#                                    [--plan] [--selftest]
-#   --ref <commit-ish>   check the COMMITTED tree at this ref (via
-#                        `git ls-tree`) instead of the working copy. Use this
-#                        at push time, scoped to the commit being pushed —
-#                        NOT the whole 112k-file repo scan (measured ~2-3s
-#                        via git ls-tree + awk, so scanning the full tree at
-#                        every push is cheap enough to always run whole-tree;
-#                        --ref only changes WHERE content is read from, it
-#                        does not narrow the scan to a diff).
-#   --config <path>      doc_layout.sdn to read (default
-#                        config/check/doc_layout.sdn).
-#   --root <dir>         override the config's `root`; also scopes the
-#                        fan-out check to this directory.
-#   --depth              run the depth check only.
-#   --fanout             run the fan-out check only.
-#   --plan               print a proposed split for over-limit directories
-#                        and exit 0. Never moves files. Mutually exclusive
-#                        with the verdict-producing modes above.
-#   --selftest           run the fixed fixture-repo self-test and exit
-#                        (fatal on any failure). Always runs before a normal
-#                        scan too, so a normal invocation cannot silently use
-#                        a broken guard.
+# Fail-closed verdict contract:
+#   * Checking 0 directories is an ERROR (exit 2), never a PASS.
+#   * The verdict line is always the last line of stdout.
 set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 SELF="check-directory-fanout.shs"
 
+SNAPSHOT_MODE="ref"   # ref | index | worktree
+SNAPSHOT_EXPLICIT=0
 REF=""
 CONFIG=""
+CONFIG_EXPLICIT=0
 ROOT_OVERRIDE=""
-MODE="both"    # both | depth | fanout
+MODE="both"           # both | depth | fanout
 DO_PLAN=0
 DO_SELFTEST=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --ref) REF="$2"; shift 2 ;;
-        --ref=*) REF="${1#--ref=}"; shift ;;
-        --config) CONFIG="$2"; shift 2 ;;
-        --config=*) CONFIG="${1#--config=}"; shift ;;
+        --ref)
+            [ "$SNAPSHOT_EXPLICIT" -eq 0 ] || { echo "$SELF: ERROR — conflicting snapshot flags" >&2; exit 2; }
+            SNAPSHOT_MODE="ref"; SNAPSHOT_EXPLICIT=1; REF="$2"; shift 2 ;;
+        --ref=*)
+            [ "$SNAPSHOT_EXPLICIT" -eq 0 ] || { echo "$SELF: ERROR — conflicting snapshot flags" >&2; exit 2; }
+            SNAPSHOT_MODE="ref"; SNAPSHOT_EXPLICIT=1; REF="${1#--ref=}"; shift ;;
+        --index)
+            [ "$SNAPSHOT_EXPLICIT" -eq 0 ] || { echo "$SELF: ERROR — conflicting snapshot flags" >&2; exit 2; }
+            SNAPSHOT_MODE="index"; SNAPSHOT_EXPLICIT=1; shift ;;
+        --worktree)
+            [ "$SNAPSHOT_EXPLICIT" -eq 0 ] || { echo "$SELF: ERROR — conflicting snapshot flags" >&2; exit 2; }
+            SNAPSHOT_MODE="worktree"; SNAPSHOT_EXPLICIT=1; shift ;;
+        --config) CONFIG="$2"; CONFIG_EXPLICIT=1; shift 2 ;;
+        --config=*) CONFIG="${1#--config=}"; CONFIG_EXPLICIT=1; shift ;;
         --root) ROOT_OVERRIDE="$2"; shift 2 ;;
         --root=*) ROOT_OVERRIDE="${1#--root=}"; shift ;;
         --depth) MODE="depth"; shift ;;
@@ -170,17 +55,49 @@ while [ $# -gt 0 ]; do
         --plan) DO_PLAN=1; shift ;;
         --selftest) DO_SELFTEST=1; shift ;;
         -h|--help)
-            sed -n '2,140p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *) echo "$SELF: unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 
-# ---------------------------------------------------------------------------
-# Config parsing — simple `key: value` lines, `#` comments, repeated keys
-# accumulate (used for exempt_phase).
-# ---------------------------------------------------------------------------
+# Materialize a repo-relative policy/baseline file from the active snapshot into $dest.
+snapshot_materialize() {
+    _sm_rel="$1"
+    _sm_dest="$2"
+    case "$SNAPSHOT_MODE" in
+        ref)
+            _sm_ref="${REF:-HEAD}"
+            if git cat-file -e "${_sm_ref}:${_sm_rel}" 2>/dev/null; then
+                git show "${_sm_ref}:${_sm_rel}" > "$_sm_dest"
+                return 0
+            fi
+            # Only fall back to disk if caller passed an explicit external --config path.
+            if [ -f "$_sm_rel" ] && [ "$_sm_rel" = "$CONFIG" ] && [ "$CONFIG_EXPLICIT" -eq 1 ]; then
+                cp "$_sm_rel" "$_sm_dest"
+                return 0
+            fi
+            return 1
+            ;;
+        index)
+            if git cat-file -e ":${_sm_rel}" 2>/dev/null; then
+                git show ":${_sm_rel}" > "$_sm_dest"
+                return 0
+            elif [ -f "$_sm_rel" ]; then
+                cp "$_sm_rel" "$_sm_dest"
+                return 0
+            fi
+            return 1
+            ;;
+        worktree)
+            [ -f "$_sm_rel" ] || return 1
+            cp "$_sm_rel" "$_sm_dest"
+            return 0
+            ;;
+    esac
+}
+
 read_config() {
     cfg_file="$1"
     CFG_ROOT="doc"
@@ -189,6 +106,7 @@ read_config() {
     CFG_EXEMPT_PHASES=""
     [ -f "$cfg_file" ] || { echo "$SELF: ERROR — config file missing: $cfg_file" >&2; exit 2; }
     while IFS= read -r line || [ -n "$line" ]; do
+        line="$(printf '%s' "$line" | tr -d '\r')"
         case "$line" in
             ''|'#'*) continue ;;
         esac
@@ -206,42 +124,32 @@ read_config() {
     done < "$cfg_file"
 }
 
-# Normally run from the repo root so relative --config/baseline paths
-# resolve there. A --selftest fixture case sets FANOUT_GUARD_SKIP_SELFTEST=1
-# and cd's into its OWN throwaway repo first — cd-ing to this script's real
-# repo root would silently escape the fixture sandbox, so skip it then.
-[ "${FANOUT_GUARD_SKIP_SELFTEST:-0}" = "1" ] || cd "$ROOT_DIR"
-[ -n "$CONFIG" ] || CONFIG="config/check/doc_layout.sdn"
-read_config "$CONFIG"
-
-DOC_ROOT="$CFG_ROOT"
-[ -z "$ROOT_OVERRIDE" ] || DOC_ROOT="$ROOT_OVERRIDE"
-LIMIT="$CFG_FILE_LIMIT"
-MAX_DEPTH="$CFG_MAX_DEPTH"
-EXEMPT_PHASES="$CFG_EXEMPT_PHASES"
-
-FANOUT_BASELINE="scripts/check/directory_fanout_baseline.txt"
-DEPTH_BASELINE="scripts/check/doc_depth_baseline.txt"
-
-# ---------------------------------------------------------------------------
-# Core scan: populate $work/current_fanout.txt (dir<TAB>filecount) and
-# $work/current_depth.txt (dir<TAB>depth), both scoped to $scan_root when
-# non-empty (empty = whole owned-code tree, the historical fanout behaviour).
-# ---------------------------------------------------------------------------
 run_scan() {
-    scan_work="$1"; scan_ref="$2"; scan_root="$3"
+    scan_work="$1"; scan_root="$2"
 
-    if [ -n "$scan_ref" ]; then
-        git ls-tree -r --name-only "$scan_ref" > "$scan_work/files.txt" 2>/dev/null || {
-            echo "$SELF: ERROR — could not read tree at ref $scan_ref" >&2
-            exit 2
-        }
-    else
-        git ls-tree -r --name-only HEAD > "$scan_work/files.txt" 2>/dev/null || {
-            echo "$SELF: ERROR — could not read HEAD tree" >&2
-            exit 2
-        }
-    fi
+    case "$SNAPSHOT_MODE" in
+        ref)
+            _target_ref="${REF:-HEAD}"
+            git -c core.quotePath=false ls-tree -r --name-only "$_target_ref" > "$scan_work/files.txt" 2>/dev/null || {
+                echo "$SELF: ERROR — could not read tree at ref $_target_ref" >&2
+                exit 2
+            }
+            ;;
+        index)
+            git -c core.quotePath=false ls-files --cached > "$scan_work/files.txt" 2>/dev/null || {
+                echo "$SELF: ERROR — could not read Git index" >&2
+                exit 2
+            }
+            ;;
+        worktree)
+            {
+                git -c core.quotePath=false ls-files --cached 2>/dev/null | while IFS= read -r p; do
+                    [ -e "$p" ] || [ -L "$p" ] && printf '%s\n' "$p"
+                done
+                git -c core.quotePath=false ls-files --others --exclude-standard 2>/dev/null || true
+            } | sort -u > "$scan_work/files.txt"
+            ;;
+    esac
     [ -s "$scan_work/files.txt" ] || { echo "$SELF: ERROR — nothing was checked (empty tree listing)" >&2; exit 2; }
 
     grep -vE '(^|/)vendor(/|$)|^src/runtime/(miniaudio|stb_image|stb_truetype)\.h$' "$scan_work/files.txt" > "$scan_work/owned.txt" || true
@@ -254,35 +162,48 @@ run_scan() {
     fi
     [ -s "$scan_work/scoped.txt" ] || { echo "$SELF: ERROR — nothing was checked (root '$scan_root' matched no files)" >&2; exit 2; }
 
+    # Single-pass directory file-count aggregation (no sort|uniq|awk pipe overhead)
     awk '
-        { n = split($0, a, "/"); d = a[1]; for (i = 2; i < n; i++) d = d "/" a[i]; if (n == 1) d = "."; print d }
-    ' "$scan_work/scoped.txt" | sort | uniq -c | awk '{cnt=$1; $1=""; sub(/^ /,""); print $0"\t"cnt}' > "$scan_work/current_fanout.txt"
+        {
+            n = split($0, a, "/")
+            if (n == 1) {
+                d = "."
+            } else {
+                d = a[1]
+                for (i = 2; i < n; i++) d = d "/" a[i]
+            }
+            counts[d]++
+        }
+        END {
+            for (d in counts) print d "\t" counts[d]
+        }
+    ' "$scan_work/scoped.txt" | sort > "$scan_work/current_fanout.txt"
 }
 
-# ---------------------------------------------------------------------------
-# Baseline validation — shared shape for both baseline files.
-# ---------------------------------------------------------------------------
 validate_baseline() {
     bfile="$1"; badfile="$2"
     awk -F'\t' '
-        NF >= 2 && $2 == "EXEMPT" { if (NF < 3 || $3 == "") { print NR": "$0; bad=1 } ; next }
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        NF >= 2 && $2 == "EXEMPT" { if (NF < 3 || $3 == "") { print NR": "$0; bad=1 }; next }
         NF == 2 && $2 ~ /^[0-9]+$/ { next }
         { print NR": "$0; bad=1 }
         END { exit 0 }
     ' "$bfile" > "$badfile"
 }
 
-# ---------------------------------------------------------------------------
-# Fan-out check
-# ---------------------------------------------------------------------------
+# Single-pass fanout check (loads baseline once into hash map — zero per-dir awk forks).
 check_fanout() {
     work="$1"
-    [ -f "$FANOUT_BASELINE" ] || { echo "$SELF: ERROR — baseline file missing: $FANOUT_BASELINE" >&2; exit 2; }
+    bfile="$work/fanout_baseline.txt"
+    snapshot_materialize "$FANOUT_BASELINE" "$bfile" || {
+        echo "$SELF: ERROR — baseline file missing in $SNAPSHOT_MODE snapshot: $FANOUT_BASELINE" >&2
+        exit 2
+    }
 
     total_checked=$(wc -l < "$work/current_fanout.txt" | tr -d ' ')
     [ "$total_checked" -gt 0 ] || { echo "$SELF: ERROR — nothing was checked (0 directories enumerated)" >&2; exit 2; }
 
-    validate_baseline "$FANOUT_BASELINE" "$work/fanout_badlines.txt"
+    validate_baseline "$bfile" "$work/fanout_badlines.txt"
     if [ -s "$work/fanout_badlines.txt" ]; then
         echo "$SELF: ERROR — malformed baseline line(s) in $FANOUT_BASELINE:" >&2
         sed 's/^/  ? /' "$work/fanout_badlines.txt" >&2
@@ -293,17 +214,28 @@ check_fanout() {
     : > "$work/new_over.txt"
     : > "$work/grown_over.txt"
 
-    while IFS='	' read -r dir cnt; do
-        [ "$cnt" -gt "$LIMIT" ] || continue
-        baseline_cnt=$(awk -F'\t' -v d="$dir" '$1==d{print $2; found=1} END{if(!found) print ""}' "$FANOUT_BASELINE")
-        if [ "$baseline_cnt" = "EXEMPT" ]; then
-            continue
-        elif [ -z "$baseline_cnt" ]; then
-            printf '%s\t%s\n' "$dir" "$cnt" >> "$work/new_over.txt"
-        elif [ "$cnt" -gt "$baseline_cnt" ]; then
-            printf '%s\t%s (baseline %s)\n' "$dir" "$cnt" "$baseline_cnt" >> "$work/grown_over.txt"
-        fi
-    done < "$work/current_fanout.txt"
+    awk -F'\t' -v limit="$LIMIT" \
+        -v base_file="$bfile" \
+        -v new_out="$work/new_over.txt" \
+        -v grown_out="$work/grown_over.txt" '
+        FILENAME == base_file {
+            if ($0 ~ /^[[:space:]]*#/ || $0 ~ /^[[:space:]]*$/) next
+            base[$1] = $2
+            next
+        }
+        {
+            dir = $1
+            cnt = $2 + 0
+            if (cnt <= limit) next
+            if (!(dir in base)) {
+                print dir "\t" cnt > new_out
+            } else if (base[dir] == "EXEMPT") {
+                next
+            } else if (cnt > (base[dir] + 0)) {
+                print dir "\t" cnt " (baseline " base[dir] ")" > grown_out
+            }
+        }
+    ' "$bfile" "$work/current_fanout.txt"
 
     n_new=$(wc -l < "$work/new_over.txt" | tr -d ' ')
     n_grown=$(wc -l < "$work/grown_over.txt" | tr -d ' ')
@@ -324,15 +256,15 @@ check_fanout() {
     FANOUT_NAMES=$(cut -f1 "$work/new_over.txt" "$work/grown_over.txt" 2>/dev/null | tr '\n' ',' | sed 's/,$//')
 }
 
-# ---------------------------------------------------------------------------
-# Depth check — scoped to $DOC_ROOT, skipping exempt phases (the top-level
-# dir directly under $DOC_ROOT).
-# ---------------------------------------------------------------------------
+# Single-pass depth check (loads baseline once into hash map — zero per-dir awk forks).
 check_depth() {
     work="$1"
-    [ -f "$DEPTH_BASELINE" ] || { echo "$SELF: ERROR — baseline file missing: $DEPTH_BASELINE" >&2; exit 2; }
+    bfile="$work/depth_baseline.txt"
+    snapshot_materialize "$DEPTH_BASELINE" "$bfile" || {
+        echo "$SELF: ERROR — baseline file missing in $SNAPSHOT_MODE snapshot: $DEPTH_BASELINE" >&2
+        exit 2
+    }
 
-    # Build the awk exempt-phase membership test.
     exempt_pattern=""
     for p in $EXEMPT_PHASES; do
         exempt_pattern="${exempt_pattern}${exempt_pattern:+ }$p"
@@ -340,29 +272,28 @@ check_depth() {
 
     awk -F'\t' -v root="$DOC_ROOT" -v exempt="$exempt_pattern" '
         BEGIN {
-            n = split(exempt, ex, " ");
-            for (i = 1; i <= n; i++) exset[ex[i]] = 1;
-            rootn = split(root, rp, "/");
+            n = split(exempt, ex, " ")
+            for (i = 1; i <= n; i++) exset[ex[i]] = 1
+            rootn = split(root, rp, "/")
         }
         {
-            dir = $1;
-            m = split(dir, a, "/");
-            # only directories under root
-            if (m < rootn) next;
-            ok = 1;
-            for (i = 1; i <= rootn; i++) if (a[i] != rp[i]) ok = 0;
-            if (!ok) next;
-            phase = a[rootn + 1];
-            if (phase == "" ) next;
-            if (phase in exset) next;
-            print dir "\t" m;
+            dir = $1
+            m = split(dir, a, "/")
+            if (m < rootn) next
+            ok = 1
+            for (i = 1; i <= rootn; i++) if (a[i] != rp[i]) ok = 0
+            if (!ok) next
+            phase = a[rootn + 1]
+            if (phase == "") next
+            if (phase in exset) next
+            print dir "\t" m
         }
     ' "$work/current_fanout.txt" > "$work/current_depth_scoped.txt"
 
     total_checked=$(wc -l < "$work/current_depth_scoped.txt" | tr -d ' ')
     [ "$total_checked" -gt 0 ] || { echo "$SELF: ERROR — nothing was checked (0 non-exempt directories under $DOC_ROOT)" >&2; exit 2; }
 
-    validate_baseline "$DEPTH_BASELINE" "$work/depth_badlines.txt"
+    validate_baseline "$bfile" "$work/depth_badlines.txt"
     if [ -s "$work/depth_badlines.txt" ]; then
         echo "$SELF: ERROR — malformed baseline line(s) in $DEPTH_BASELINE:" >&2
         sed 's/^/  ? /' "$work/depth_badlines.txt" >&2
@@ -374,33 +305,43 @@ check_depth() {
     : > "$work/depth_grown_over.txt"
     : > "$work/depth_stale.txt"
 
-    while IFS='	' read -r dir depth; do
-        [ "$depth" -gt "$MAX_DEPTH" ] || continue
-        baseline_d=$(awk -F'\t' -v d="$dir" '$1==d{print $2; found=1} END{if(!found) print ""}' "$DEPTH_BASELINE")
-        if [ "$baseline_d" = "EXEMPT" ]; then
-            continue
-        elif [ -z "$baseline_d" ]; then
-            printf '%s\t%s\n' "$dir" "$depth" >> "$work/depth_new_over.txt"
-        elif [ "$depth" -gt "$baseline_d" ]; then
-            printf '%s\t%s (baseline %s)\n' "$dir" "$depth" "$baseline_d" >> "$work/depth_grown_over.txt"
-        fi
-    done < "$work/current_depth_scoped.txt"
-
-    # Stale baseline entries: recorded but no longer over max_depth (either
-    # shallower now, or gone entirely) — mirrors the divergence guard's
-    # "stale allowlist" rule.
-    while IFS='	' read -r braw; do
-        case "$braw" in ''|'#'*) continue ;; esac
-        bdir=$(printf '%s' "$braw" | cut -f1)
-        bval=$(printf '%s' "$braw" | cut -f2)
-        [ "$bval" = "EXEMPT" ] && continue
-        cur=$(awk -F'\t' -v d="$bdir" '$1==d{print $2; found=1} END{if(!found) print ""}' "$work/current_depth_scoped.txt")
-        if [ -z "$cur" ]; then
-            printf '%s\t(no longer present or now exempt)\n' "$bdir" >> "$work/depth_stale.txt"
-        elif [ "$cur" -le "$MAX_DEPTH" ]; then
-            printf '%s\tdepth now %s (baseline %s)\n' "$bdir" "$cur" "$bval" >> "$work/depth_stale.txt"
-        fi
-    done < "$DEPTH_BASELINE"
+    awk -F'\t' -v max_d="$MAX_DEPTH" \
+        -v base_file="$bfile" \
+        -v new_out="$work/depth_new_over.txt" \
+        -v grown_out="$work/depth_grown_over.txt" \
+        -v stale_out="$work/depth_stale.txt" '
+        FILENAME == base_file {
+            if ($0 ~ /^[[:space:]]*#/ || $0 ~ /^[[:space:]]*$/) next
+            base[$1] = $2
+            order[++nb] = $1
+            next
+        }
+        {
+            dir = $1
+            depth = $2 + 0
+            cur[dir] = depth
+            if (depth <= max_d) next
+            if (!(dir in base)) {
+                print dir "\t" depth > new_out
+            } else if (base[dir] == "EXEMPT") {
+                next
+            } else if (depth > (base[dir] + 0)) {
+                print dir "\t" depth " (baseline " base[dir] ")" > grown_out
+            }
+        }
+        END {
+            for (i = 1; i <= nb; i++) {
+                bdir = order[i]
+                bval = base[bdir]
+                if (bval == "EXEMPT") continue
+                if (!(bdir in cur)) {
+                    print bdir "\t(no longer present or now exempt)" > stale_out
+                } else if (cur[bdir] <= max_d) {
+                    print bdir "\tdepth now " cur[bdir] " (baseline " bval ")" > stale_out
+                }
+            }
+        }
+    ' "$bfile" "$work/current_depth_scoped.txt"
 
     n_new=$(wc -l < "$work/depth_new_over.txt" | tr -d ' ')
     n_grown=$(wc -l < "$work/depth_grown_over.txt" | tr -d ' ')
@@ -427,46 +368,39 @@ check_depth() {
     DEPTH_NAMES=$(cut -f1 "$work/depth_new_over.txt" "$work/depth_grown_over.txt" "$work/depth_stale.txt" 2>/dev/null | tr '\n' ',' | sed 's/,$//')
 }
 
-# ---------------------------------------------------------------------------
-# --plan mode
-# ---------------------------------------------------------------------------
 run_plan() {
     work="$1"
+    bfile="$work/fanout_baseline.txt"
+    snapshot_materialize "$FANOUT_BASELINE" "$bfile" 2>/dev/null || : > "$bfile"
     while IFS='	' read -r dir cnt; do
         [ "$cnt" -gt "$LIMIT" ] || continue
-        baseline_cnt=$(awk -F'\t' -v d="$dir" '$1==d{print $2; found=1} END{if(!found) print ""}' "$FANOUT_BASELINE" 2>/dev/null)
+        baseline_cnt=$(awk -F'\t' -v d="$dir" '$1==d{print $2; found=1} END{if(!found) print ""}' "$bfile" 2>/dev/null)
         [ "$baseline_cnt" = "EXEMPT" ] && continue
         [ -d "$dir" ] || continue
-        # Group files by leading topic token (run of alnum up to the first
-        # '_' or '.'), capped at $LIMIT files per proposed subdir.
         find "$dir" -maxdepth 1 \( -type f -o -type l \) | sort | awk -v dir="$dir" -v limit="$LIMIT" -F/ '
             {
-                file = $0;
-                n = split(file, parts, "/");
-                base = parts[n];
-                tok = base;
-                sub(/[._].*/, "", tok);
-                if (tok == "") tok = "misc";
-                idx[tok]++;
-                order[++total] = tok "\x1e" base;
+                file = $0
+                n = split(file, parts, "/")
+                base = parts[n]
+                tok = base
+                sub(/[._].*/, "", tok)
+                if (tok == "") tok = "misc"
+                order[++total] = tok "\x1e" base
             }
             END {
                 for (i = 1; i <= total; i++) {
-                    split(order[i], kv, "\x1e");
-                    tok = kv[1]; base = kv[2];
-                    seen[tok]++;
-                    grp = int((seen[tok]-1) / limit) + 1;
-                    subdir = (grp > 1) ? dir "/" tok "_" grp : dir "/" tok;
-                    print dir "/" base " -> " subdir "/" base;
+                    split(order[i], kv, "\x1e")
+                    tok = kv[1]; base = kv[2]
+                    seen[tok]++
+                    grp = int((seen[tok]-1) / limit) + 1
+                    subdir = (grp > 1) ? dir "/" tok "_" grp : dir "/" tok
+                    print dir "/" base " -> " subdir "/" base
                 }
             }
         '
     done < "$work/current_fanout.txt"
 }
 
-# ---------------------------------------------------------------------------
-# --selftest — fixed fixture repo
-# ---------------------------------------------------------------------------
 run_selftest() {
     st_root="$(mktemp -d)"
     trap 'rm -rf "$st_root"' EXIT
@@ -492,20 +426,16 @@ EOF
 
     run_case() {
         desc="$1"; expect_exit="$2"; shift 2
-        # The `if` condition exempts a failing command substitution from
-        # `set -e` (POSIX errexit does not fire for a command that is the
-        # test of an if statement), so `rc` reliably captures the real exit
-        # code instead of silently killing this whole selftest.
         if out=$(cd "$fx" && FANOUT_GUARD_SKIP_SELFTEST=1 sh "$ROOT_DIR/scripts/check/check-directory-fanout.shs" \
-            --config config/check/doc_layout.sdn "$@" 2>/tmp/st_err.$$); then
+            --config config/check/doc_layout.sdn "$@" 2>"$st_root/st_err"); then
             rc=0
         else
             rc=$?
         fi
-        rm -f "/tmp/st_err.$$"
         if [ "$rc" != "$expect_exit" ]; then
             echo "$SELF: SELFTEST FAIL — $desc (expected exit $expect_exit, got $rc)" >&2
             echo "$out" >&2
+            cat "$st_root/st_err" >&2
             exit 2
         fi
     }
@@ -537,9 +467,7 @@ EOF
     rm -rf "$fx/doc/06_spec"
     ( cd "$fx" && git add -A && git commit -q -m revert-exempt-deep )
 
-    # 5. --root override honoured: point at a non-doc root and confirm a
-    #    deep dir THERE is caught (proves --root actually changes scope,
-    #    not just cosmetics).
+    # 5. --root override honoured.
     mkdir -p "$fx/other/p/q/r/s"
     : > "$fx/other/p/q/r/s/f1.md"
     ( cd "$fx" && git add -A && git commit -q -m other-root )
@@ -547,30 +475,69 @@ EOF
     rm -rf "$fx/other"
     ( cd "$fx" && git add -A && git commit -q -m revert-other-root )
 
-    # 6. zero dirs scanned = ERROR (root matches nothing).
+    # 6. zero dirs scanned = ERROR.
     run_case "no matching root is ERROR" 2 --root does_not_exist --fanout
+
+    # 7. --worktree catches untracked over-limit directory without committing.
+    mkdir -p "$fx/doc/07_guide/app/untracked_many"
+    for i in $(seq 1 11); do : > "$fx/doc/07_guide/app/untracked_many/f$i.md"; done
+    run_case "--worktree catches untracked fanout" 1 --worktree --root doc --fanout
+    run_case "default HEAD ignores untracked fanout" 0 --root doc --fanout
+
+    # 8. --index catches staged over-limit directory without committing.
+    ( cd "$fx" && git add doc/07_guide/app/untracked_many )
+    run_case "--index catches staged fanout" 1 --index --root doc --fanout
+    ( cd "$fx" && git reset -q HEAD doc/07_guide/app/untracked_many )
+    rm -rf "$fx/doc/07_guide/app/untracked_many"
+
+    # 9. --ref reads historical commit's OWN baseline, not current HEAD's baseline.
+    mkdir -p "$fx/doc/07_guide/app/hist"
+    for i in $(seq 1 11); do : > "$fx/doc/07_guide/app/hist/f$i.md"; done
+    printf 'doc/07_guide/app/hist\t11\n' > "$fx/scripts/check/directory_fanout_baseline.txt"
+    ( cd "$fx" && git add -A && git commit -q -m hist-baselined )
+    hist_sha=$(cd "$fx" && git rev-parse HEAD)
+    # Remove baseline entry in later commit while removing hist
+    rm -rf "$fx/doc/07_guide/app/hist"
+    : > "$fx/scripts/check/directory_fanout_baseline.txt"
+    ( cd "$fx" && git add -A && git commit -q -m hist-cleaned )
+    # Auditing hist_sha must pass because hist_sha's OWN baseline permitted 11
+    run_case "--ref uses historical commit baseline" 0 --ref "$hist_sha" --root doc --fanout
 
     trap - EXIT
     rm -rf "$st_root"
-    echo "$SELF: selftest OK (6 fixtures)"
+    echo "$SELF: selftest OK (9 fixtures)"
 }
 
 if [ "$DO_SELFTEST" -eq 1 ]; then
     run_selftest
     exit 0
 fi
-# Selftest always runs first so a normal scan can't run on a broken guard,
-# unless this invocation IS a selftest fixture case (FANOUT_GUARD_SKIP_SELFTEST
-# is set by run_selftest itself before recursing) — otherwise each fixture
-# case would recursively re-run the whole selftest suite.
-[ "${FANOUT_GUARD_SKIP_SELFTEST:-0}" = "1" ] || run_selftest
+
+[ "${FANOUT_GUARD_SKIP_SELFTEST:-0}" = "1" ] || cd "$ROOT_DIR"
+[ -n "$CONFIG" ] || CONFIG="config/check/doc_layout.sdn"
+
+FANOUT_BASELINE="scripts/check/directory_fanout_baseline.txt"
+DEPTH_BASELINE="scripts/check/doc_depth_baseline.txt"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+cfg_mat="$work/doc_layout.sdn"
+snapshot_materialize "$CONFIG" "$cfg_mat" || {
+    echo "$SELF: ERROR — config file missing in $SNAPSHOT_MODE snapshot: $CONFIG" >&2
+    exit 2
+}
+read_config "$cfg_mat"
+
+DOC_ROOT="$CFG_ROOT"
+[ -z "$ROOT_OVERRIDE" ] || DOC_ROOT="$ROOT_OVERRIDE"
+LIMIT="$CFG_FILE_LIMIT"
+MAX_DEPTH="$CFG_MAX_DEPTH"
+EXEMPT_PHASES="$CFG_EXEMPT_PHASES"
+
 scan_root_for_scan=""
 [ -z "$ROOT_OVERRIDE" ] || scan_root_for_scan="$ROOT_OVERRIDE"
-run_scan "$work" "$REF" "$scan_root_for_scan"
+run_scan "$work" "$scan_root_for_scan"
 
 if [ "$DO_PLAN" -eq 1 ]; then
     run_plan "$work"

@@ -517,3 +517,64 @@ Spec: `test/01_unit/browser_engine/form_control_chrome159_geometry_spec.spl`
   overflowed sub-expression yields none (index 0), not an abort.
 - Each plan cache is dropped once it holds 4096 plans. Text `.length` / `.len()`
   count bytes, matching byte indexing `s[i]`.
+
+## Simple page scripts (`<script type="text/simple">`) — 2026-12-01
+
+Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its shared-component table before touching script execution in either the JS engine or the Simple page path.
+
+- `SimpleScriptDomVm` is not the Simple language: it splits source text line by line, binds `val x: i64 = 1` to a variable named `x: i64`, and evaluates unknown names to none. It is frozen as a transitional engine; do not extend it.
+- The seed can compile and run Simple source in-process from any library: `rt_jit_create` / `rt_jit_compile_source` / `rt_jit_call_i64`. Measured on seed `f43f68c218e`: fib compiles in 11.7 ms and fib(35) runs in 0.090 s. Text, lists, capturing lambdas, structs, `match`, module-level `var` and `print` work.
+- That JIT is not a sandbox. Page source declaring `extern fn rt_env_get` read the host environment; `use` and undeclared `rt_*` calls fail to compile. There is no step or time budget and calls pass only i64. TODO 581-583, 588 (traps kill the process) and 589 (the JIT entry skips the type checker) are the seed changes that close this; no page path calls the JIT until all five are in the deployed seed.
+- `app.io.jit_sffi.jit_eval` (self-hosted frontend + interpreter) costs 33 s and 1.7 GB to import under the seed and fails on a recursive function. Do not route pages through it.
+- Shared with the JS lane, one of each: the execution budget type in `src/lib/common/`, the DOM/BOM capability module, `pump_script_turn`, the JIT wrapper. JS keeps its own bytecode tier; only the native tier is shared.
+- Step 1 landed with the design: `ScriptExecutionBudget` (`std.common.script_host.execution_budget`), `script_source_admission_error` (`std.common.script_host.script_trust`) and `SandboxedJitModule` (`std.jit.sandboxed_jit`, trusted bundles only, no page caller yet). The VM now charges one step per loop iteration and per script call (262,144 per task; `vm.budget.step_limit` is settable) and stops with `vm.error` at `match`, `class`, `struct`, `enum`, `impl`, `trait`, `use`, `import`, `break`, `continue`, `pub`, `loop`, `try`, `catch`, `unsafe`, `with` and `defer` wherever one starts a statement or an expression, and at an inline `if` / `while` / `for` body (`if c: stmt`) or an `if` / `elif` / `else` / `while` / `for` used as an expression (`val y = if c: 1 else: 2`). Malformed expressions (`foo bar baz`, `1 +`) still run silently (TODO 691). The old silent 4,096 loop cap is gone.
+- Measured: compiled fib(20) 40 µs against 193 to 271 ms in the VM and 61 µs in node 22; tight `%` loops are 4x to 5x slower than V8.
+- In a spec, write `\{` and `\}` inside a text literal that holds page source with interpolation, or the host interpolates it first.
+- The seed JIT entry is not the full frontend: it skips the type checker (`val` reassignment and `1 == "1"` compile), and a trap kills the process (`10 / 0` is SIGILL, unbounded recursion aborts). TODO 588 and 589. Probe such cases one per process.
+- DOM capability (S2, first slice): `script/dom_capability.spl` holds `DomCapabilityContext` (authority bits, per-task `mutations`, first `denied` reason). The VM's `getAttribute` / `hasAttribute` / `setAttribute` / `removeAttribute` go through `vm.dom_ctx`; a refused operation stops the script. Setting an attribute to its current value records nothing and no longer dirties the DOM. Operation ids are meant to become `HostOperation.op_id` values (`std.common.exec_contract`). `dom_api.spl`'s `node_get_attribute` reports a present-but-empty attribute as absent; the capability does not.
+- Document lookups (`getElementById`, `querySelector`, `querySelectorAll`, `document.body`, `document.title`) pass `_admit_dom_read`, the same gate as `_find_node`; without it an attribute selector is a value oracle. Option `selected` changes from `selectedIndex` and `value` are recorded: `browser_select_update` is shared with BrowserSession, so the VM replays each changed option through `dom_ctx`.
+
+## JS engine execution speed and watchdog (2026-12-01)
+
+Engine: `src/lib/nogc_sync_mut/js/engine/` (`JsInterpreter`), a tree-walker the seed JIT-compiles.
+Roadmap and all numbers: `doc/05_design/lib/js_engine/js_engine_execution_perf_roadmap.md`.
+
+- **Speed today:** 150x to 1,700x slower than a cold V8 run on five micro-benchmarks, about 5,000x on a long hot run. About 7 µs per `s = s + i` loop iteration, 18 µs per call, 0.4 µs floor per node. Tree-walker tuning cannot reach the 2x goal; that needs the bytecode and compiling tiers (todos 574, 575).
+- **Step watchdog:** `JsInterpreter.execution_step_budget` (default 20,000,000; creating a scope costs 20 steps because environment frames are never released). Every task starts through `_begin_task_budget`. At the limit `eval_expression` returns `Err("RangeError: Script execution step limit reached")`. Lower the budget in a spec; never test exhaustion with the default. Loops have no cap of their own.
+- **`this`:** the receiver of the running call; an undefined receiver (top level, plain call) is the host window when a host is attached (`_sloppy_this`), `undefined` on a bare interpreter. The engine has no strict mode.
+- **Identifier lookup order:** `this`, then `_script_binding` (scope chain, including the global frame), then the host and lazy-global name chain, then `global_var_names`. A global-frame binding that is `undefined`, or is named like a host object (`window`, `document`, ...), still goes through the chain.
+
+Traps:
+
+- **A spec on a bare `JsInterpreter` does not cover host names.** `window`, `self`, `document` and `this` behave differently with a host attached; test those through `BrowserSession.eval_script` (`browser_session_js_this_spec.spl`). In a spec string, `{ v: 4 }` is read as interpolation: use a raw string `r"..."` for scripts with object literals.
+
+- **Never return a placeholder value at a limit.** The first watchdog fix returned `undefined` and unwound through `control_return`; the script kept evaluating and stored `NaN`. Return `Err` so `?` unwinds.
+- **The global frame holds only script declarations.** Builtins are in `global_var_names` (`define_global_value` appends, never replaces, and `lookup_global_value` scans it linearly).
+- **`do { } while ()` is not parsed** (todo 576): the body never runs and `while (true)` after it does not loop.
+- **Benchmarks under 100 ms are noise** on the shared host (2x between runs). Use 100,000+ iterations, a base worktree pinned to a sha, alternating order, and time `execute()` in-process: start-up is 8 to 14 s wall and 1.2 GB.
+- **`simple test` runs a spec as a `simple run` child**, so specs and `run` benchmarks execute in the same (JIT) mode. A spec file outside the repository tree reports `executed=0`.
+- **`browser_session_security_boundary_spec.spl` does not finish** within the runner's 900 s budget; run single cases from a temporary copy inside `test/`.
+- **`Dict.get` on a field is O(size)** in the seed interpreter; use `has` then `d[k]`, or arrays indexed by id.
+- **Lazy `arguments`:** a call's frame keeps `pending_args`; the object is built on first read (`_materialize_arguments`) and the pending values are GC roots. A new call path must call `env_stack.set_pending_args`, or `arguments` is undefined in it.
+- **Frame release:** a call that registered no function drops its frames (`_release_call_frames`). This is sound only while frame ids live in call frames and `JsFunction.closure_env` alone; anything new that stores a frame id must register a function or block the release.
+- **A released scope is still charged** `JS_SCOPE_STEP_COST`: process RSS grows per call even with frames released (todo 571), so the cap of about 870,000 calls per task stays. Refunding it brought a runaway call loop back to 14 GB.
+- **`git push --force-with-lease` fails the pre-push hook** ("EMPTY ref-rows file"); push a rebased topic branch with `git push origin +<branch>`.
+- **Timing under load above 30 on this 20-core host is unusable** for differences under 30 %; count-based evidence (objects allocated, frames added) is deterministic and belongs in the spec.
+
+## Script turn pump (2026-12-01)
+
+`BrowserSession.pump_script_turn(now_ms)` (`web/browser_session_runtime.spl`) runs one
+turn in the #13335 S3 order: JS due timers (each followed by its JS microtasks), then
+Simple-script timers (`SimpleScriptExecutor.tick`). rAF stays in the frame path.
+`advance_time(ms)` no longer jumps straight to the target. It steps through every timer
+deadline (`_next_timer_step_ms`: JS tasks that are not `is_animation_frame`, plus
+`SimpleScriptExecutor.next_timer_due_ms`), so an interval fires once per period across a single
+jump. It runs at most `BROWSER_PUMP_MAX_STEPS` = 256 steps per call, then one final turn at
+the target. rAF deadlines are excluded from stepping, so a self-rescheduling rAF fires at
+most once per call. `EventLoop.next_timer_due_micros` is the timer-only deadline;
+`next_due_micros` still includes the rAF deadline. Deliberately NOT routed through the pump:
+`_flush_runtime_side_effects` in `browser_session.spl`. It runs inside `eval_script`, and
+running Simple callbacks or a real clock there would fire timers in the middle of an eval.
+Trap: a Simple `body_text` callback resets the document and kills a running interval, so
+specs observe Simple timers through `title`. Spec: `browser_session_async_spec.spl`
+WEB-PUMP-001..004.
