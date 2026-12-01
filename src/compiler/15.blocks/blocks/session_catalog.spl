@@ -29,6 +29,8 @@ enum CaptureEnvelopeErrorKind:
     MalformedNesting
     CaptureAmbiguity
     UnregisteredNestedExtension
+    InvalidAlias
+    InvalidMetadata
 
 impl CaptureEnvelopeErrorKind:
     fn name() -> text:
@@ -38,6 +40,8 @@ impl CaptureEnvelopeErrorKind:
             case CaptureEnvelopeErrorKind.MalformedNesting: "malformed-nesting"
             case CaptureEnvelopeErrorKind.CaptureAmbiguity: "capture-ambiguity"
             case CaptureEnvelopeErrorKind.UnregisteredNestedExtension: "unregistered-nested-extension"
+            case CaptureEnvelopeErrorKind.InvalidAlias: "invalid-alias"
+            case CaptureEnvelopeErrorKind.InvalidMetadata: "invalid-metadata"
 
 struct CaptureEnvelopeError:
     kind: CaptureEnvelopeErrorKind
@@ -161,6 +165,16 @@ impl SessionCatalogBuilder:
             errors: []
         )
 
+    static fn from_catalog(base: SessionBlockCatalog, session_epoch: i64) -> SessionCatalogBuilder:
+        """Start an independent session builder seeded from an immutable base catalog."""
+        SessionCatalogBuilder(
+            session_epoch: session_epoch,
+            builtin_keywords: base.builtin_keywords,
+            imported_regions: base.imported_regions,
+            extension_dialects: base.extension_dialects,
+            errors: []
+        )
+
     me register_builtin_keyword(keyword: text):
         for existing in self.builtin_keywords:
             if existing == keyword:
@@ -168,6 +182,24 @@ impl SessionCatalogBuilder:
         self.builtin_keywords.push(keyword)
 
     me bind_imported_region(local_alias: text, spec: DomainRegionSpec, source_module: text) -> bool:
+        if not alias_spelling_is_valid(local_alias):
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidAlias,
+                alias_name: local_alias,
+                line: 0,
+                column: 0,
+                message: "region alias '" + local_alias + "' is not a valid identifier"
+            ))
+            return false
+        if spec.domain_id == "" or spec.version == "" or spec.abi_major < 1:
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: local_alias,
+                line: 0,
+                column: 0,
+                message: "domain metadata for '" + local_alias + "' needs a domain id, a version and abi_major >= 1"
+            ))
+            return false
         for kw in self.builtin_keywords:
             if kw == local_alias:
                 self.errors.push(CaptureEnvelopeError(
@@ -228,6 +260,22 @@ impl SessionCatalogBuilder:
             extension_dialects: self.extension_dialects,
             frozen: true
         ))
+
+fn alias_spelling_is_valid(alias_name: text) -> bool:
+    """An alias is a non-empty identifier: [A-Za-z_][A-Za-z0-9_]*."""
+    val letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    val digits = "0123456789"
+    val n = alias_name.len()
+    if n == 0:
+        return false
+    var i: i64 = 0
+    while i < n:
+        val ch = alias_name.slice(i, i + 1)
+        val ok = letters.contains(ch) or (i > 0 and digits.contains(ch))
+        if not ok:
+            return false
+        i = i + 1
+    true
 
 fn validate_capture_envelope(alias_name: text, payload: text, allow_raw_escape: bool) -> Result<CapturedRegionEnvelope, CaptureEnvelopeError>:
     """Validate bounded lexical brace/quote/escape/comment balance for DomainRegion { payload }."""
