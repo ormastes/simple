@@ -71,7 +71,6 @@ val CO_ITER_VAR: text = "__simple_co_it"
 val CO_SYNC_VAR: text = "__simple_co_sync"
 val CO_STEP_VAR: text = "__simple_co_step"
 val CO_DONE_VAR: text = "__simple_co_done"
-val CO_MAX_ITERATIONS: i64 = 100000
 
 fn _co_is_lexical(stmt: JsStatement) -> bool:
     match stmt:
@@ -235,11 +234,6 @@ impl JsInterpreter:
         f
 
     me _co_push(f: JsCoFrame):
-        self.co_suspend_frames.push(f)
-
-    me _co_push_at(index: i64, env: i64, aux: i64):
-        var f = JsCoFrame.at(index, env)
-        f.aux = aux
         self.co_suspend_frames.push(f)
 
     # ---- leaf memo --------------------------------------------------------
@@ -483,12 +477,16 @@ impl JsInterpreter:
             self._co_push(JsCoFrame.at(phase, branch_env))
         sig
 
-    # A loop ran CO_MAX_ITERATIONS passes without suspending: throw a
-    # RangeError rather than silently leaving the loop.
-    me _co_loop_cap(what: text) -> i64:
-        self.control_thrown = true
-        self.thrown_value = self._js_error_value("RangeError", "{what} loop exceeded {CO_MAX_ITERATIONS} iterations without yielding")
-        SIG_OK
+    # One loop pass: charge the step budget, so a loop that never suspends
+    # stops at the same limit as any runaway script (an uncatchable
+    # RangeError, co_error), never at an arbitrary iteration count.
+    me _co_loop_pass() -> bool:
+        self.execution_steps_remaining = self.execution_steps_remaining - 1
+        if self.execution_steps_remaining > 0:
+            return true
+        self.execution_limit_hit = true
+        self.co_error = js_script_error("RangeError: Script execution step limit reached")
+        false
 
     # Ends one loop-body pass: 1 = leave the loop, 0 = run the next pass.
     me _co_loop_body_done() -> i64:
@@ -507,17 +505,15 @@ impl JsInterpreter:
         val needs_loop_env = _co_has_lexical(body)
         var phase = 0
         var loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
-        var iteration = 0
         if self._co_resuming():
             val f = self._co_take_frame()
             phase = f.index
             loop_env = f.env
-            iteration = 0  # the cap bounds synchronous passes between suspensions
-        while iteration < CO_MAX_ITERATIONS:
+        while self._co_loop_pass():
             if phase == 0:
                 val sig = self._co_leaf(cond, env)
                 if sig == SIG_SUSPEND:
-                    self._co_push_at(0, loop_env, iteration)
+                    self._co_push(JsCoFrame.at(0, loop_env))
                     return sig
                 if self._co_stop(sig):
                     return sig
@@ -527,29 +523,26 @@ impl JsInterpreter:
                 loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
             val sig = self._co_list(body, loop_env)
             if sig == SIG_SUSPEND:
-                self._co_push_at(1, loop_env, iteration)
+                self._co_push(JsCoFrame.at(1, loop_env))
                 return sig
             if sig == SIG_ERROR:
                 return sig
             if self._co_loop_body_done() == 1:
                 return SIG_OK
             phase = 0
-            iteration = iteration + 1
-        return self._co_loop_cap("while")
+        return SIG_ERROR
 
     # Phase 0: init, 1: condition, 2: body, 3: update.
     me _co_for(init: JsStatement?, cond: JsExpression?, update: JsExpression?, body: [JsStatement], env: i64) -> i64:
         var phase = 0
         var for_env = env
         var iter_env = env
-        var iteration = 0
         val needs_iter_env = _co_has_lexical(body)
         if self._co_resuming():
             val f = self._co_take_frame()
             phase = f.index
             for_env = f.env
             iter_env = f.env2
-            iteration = 0  # the cap bounds synchronous passes between suspensions
         else:
             if val Some(init_stmt) = init:
                 # A lexical init (`let i`, or a Block `let i = 0, j = 1`) gets
@@ -570,12 +563,12 @@ impl JsInterpreter:
                 if self._co_stop(sig):
                     return sig
             phase = 1
-        while iteration < CO_MAX_ITERATIONS:
+        while self._co_loop_pass():
             if phase == 1:
                 if val Some(c) = cond:
                     val sig = self._co_leaf(c, for_env)
                     if sig == SIG_SUSPEND:
-                        self._co_push_at(1, for_env, iteration)
+                        self._co_push(JsCoFrame.at(1, for_env))
                         return sig
                     if self._co_stop(sig):
                         return sig
@@ -588,7 +581,6 @@ impl JsInterpreter:
                 if sig == SIG_SUSPEND:
                     var f = JsCoFrame.at(2, for_env)
                     f.env2 = iter_env
-                    f.aux = iteration
                     self._co_push(f)
                     return sig
                 if sig == SIG_ERROR:
@@ -600,13 +592,12 @@ impl JsInterpreter:
                 if val Some(u) = update:
                     val sig = self._co_leaf(u, for_env)
                     if sig == SIG_SUSPEND:
-                        self._co_push_at(3, for_env, iteration)
+                        self._co_push(JsCoFrame.at(3, for_env))
                         return sig
                     if self._co_stop(sig):
                         return sig
                 phase = 1
-                iteration = iteration + 1
-        return self._co_loop_cap("for")
+        return SIG_ERROR
 
     # for-of and for-await-of. A sync for-of over an array iterates by index;
     # anything else goes through the iterator protocol, with the iterator held
@@ -671,8 +662,7 @@ impl JsInterpreter:
         if phase == 4:
             return self._co_for_await_close(holder_env, resumed)
         val from_sync = to_boolean(self.env_stack.get_var(holder_env, CO_SYNC_VAR) ?? JsValue.Boolean(v: false))
-        var iteration = 0
-        while iteration < CO_MAX_ITERATIONS:
+        while self._co_loop_pass():
             if phase == 1 and array_id >= 0:
                 if index >= self.object_store.array_length(array_id):
                     return SIG_OK
@@ -738,8 +728,7 @@ impl JsInterpreter:
                     return SIG_OK
                 return self._co_for_await_close(holder_env, JsCoFrame.at(-1, holder_env))
             phase = 1
-            iteration = iteration + 1
-        return self._co_loop_cap("for...of")
+        return SIG_ERROR
 
     # AsyncIteratorClose on an early exit from for-await: call `return()` and
     # await its result before the pending break/return/throw goes on. `resumed`
@@ -1017,8 +1006,7 @@ impl JsInterpreter:
         if self.control_thrown:
             return Ok(JsValue.Undefined)
         var result = JsValue.Undefined
-        var iteration = 0
-        while iteration < CO_MAX_ITERATIONS:
+        while self._co_loop_pass():
             val step = self._co_call_method(iter, "next", [JsValue.Undefined])?
             if self.control_thrown:
                 return Ok(JsValue.Undefined)
@@ -1037,9 +1025,7 @@ impl JsInterpreter:
             if self._co_loop_body_done() == 1:
                 self._co_iterator_close(iter)
                 return Ok(result)
-            iteration = iteration + 1
-        val _ = self._co_loop_cap("for...of")
-        Ok(result)
+        Err(self.co_error)
 
     # Spread `[...it]` of a non-array object with a Symbol.iterator method:
     # Some(values), or None when `value` is not such an iterable.
@@ -1058,8 +1044,7 @@ impl JsInterpreter:
             return Ok(None)
         val iter = self._co_get_iterator(value, false)?
         var out: [JsValue] = []
-        var iteration = 0
-        while iteration < CO_MAX_ITERATIONS and not self.control_thrown:
+        while not self.control_thrown and self._co_loop_pass():
             if limit >= 0 and out.len() >= limit:
                 self._co_iterator_close(iter)
                 return Ok(Some(out))
@@ -1068,9 +1053,8 @@ impl JsInterpreter:
             if self.control_thrown or step_id < 0 or to_boolean(self.get_object_property(step_id, "done")):
                 return Ok(Some(out))
             out.push(self.get_object_property(step_id, "value"))
-            iteration = iteration + 1
         if not self.control_thrown:
-            val _ = self._co_loop_cap("spread")
+            return Err(self.co_error)
         Ok(Some(out))
 
     # ---- running a coroutine ------------------------------------------------

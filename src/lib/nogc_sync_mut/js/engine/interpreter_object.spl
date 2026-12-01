@@ -296,9 +296,10 @@ impl JsInterpreter:
         for fn_prop_id in self.fn_prop_ids:
             roots.push(fn_prop_id)
         val reclaimed = self.object_store.collect_unreachable(roots)
-        # A generator whose object was just collected can never run again:
-        # release its slot. One with queued async requests or a pending await
-        # still has work and keeps it.
+        # A generator whose object was just collected can never be called
+        # again: release its slot. One with queued async requests or a pending
+        # await still has work; it is marked orphaned (gen_obj_id -2, since the
+        # object id may be reused) and released by a later collection once idle.
         var freed: [bool] = []
         while freed.len() <= self.object_store.obj_proto_ids.len():
             freed.push(false)
@@ -307,10 +308,14 @@ impl JsInterpreter:
                 freed[free_id] = true
         var ci = 0
         while ci < self.coroutines.len():
-            val co = self.coroutines[ci]
-            if (co.gen_obj_id >= 0 and co.gen_obj_id < freed.len() and freed[co.gen_obj_id]
-                and co.state != JS_CO_STATE_RUNNING and not co.awaiting and co.req_kinds.len() == 0):
-                self._co_release(ci)
+            var co = self.coroutines[ci]
+            val dead = co.gen_obj_id == -2 or (co.gen_obj_id >= 0 and co.gen_obj_id < freed.len() and freed[co.gen_obj_id])
+            if dead:
+                if co.state != JS_CO_STATE_RUNNING and not co.awaiting and co.req_kinds.len() == 0:
+                    self._co_release(ci)
+                elif co.gen_obj_id != -2:
+                    co.gen_obj_id = -2
+                    self.coroutines[ci] = co
             ci = ci + 1
         reclaimed
 

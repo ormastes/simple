@@ -88,23 +88,40 @@ generators and Simple-language async page scripts.
   Hook: the first lines of `eval_expression` (`co_memo_stack` is -1 outside
   a leaf; `_co_run` saves/restores all `co_memo_*`/`co_rec_*` fields so a
   nested coroutine never disturbs its caller's leaf).
-- Add a statement kind to the walker only with its own frame tag; anything
+- Add a statement kind to the walker only with its own phases; anything
   unhandled falls back to `exec_statement` and cannot suspend (for-in,
-  labelled continue: todo 610).
+  `switch` once #13317 parses it, labelled continue: todo 610).
 - An `await` is `PromiseResolve` + `then(resume_fn, throw_fn)` with no
   derived promise: one tick for a native promise.
 - Sync for-of over a non-array uses the iterator protocol
-  (`exec_for_of_iterator`); `[...it]`, `var [a, b] = it` and `Array.from(it)`
-  go through `spread_iterable_values`; `break` calls `return()`.
-- Loop caps (`CO_MAX_ITERATIONS`) count passes since the last suspension and
-  throw a RangeError (`_co_loop_cap`), never a silent exit. The engine-wide
-  100000-step script budget is hit first by a tight loop; on this base it ends
-  the script silently, and #13312 turns it into a visible RangeError.
+  (`exec_for_of_iterator`); `[...it]` and `Array.from(it)` go through
+  `spread_iterable_values`; `var [a, b] = it` takes one value per slot
+  (`iterable_values_up_to`) and closes the iterator; `break` calls `return()`.
+  Strings iterate by character in the walker (`_co_get_iterator`).
+- for-await over a sync source (array, string, sync iterator) is
+  AsyncFromSyncIterator: sync `next()`, then `_co_pass_through` (PromiseResolve
+  + one pass-through reaction), then await = two ticks per step. Leaving the
+  loop early awaits `return()` (phase 4, pending completion saved like
+  `_co_try`'s finally). No array fast path under for-await.
+- Async generators: `return x` is `return await x`; `return(v)` awaits `v`
+  first (`ret_await`), finished or suspended at a `yield`.
+- Loops charge one budget step per pass (`_co_loop_pass`); a coroutine that
+  exhausts the #13312 step budget returns `SIG_ERROR`, which `_co_try` never
+  catches, and `_co_run` rejects its promise with a RangeError. A caller in
+  the same task stops too (the budget stays spent); one awaiting from a later
+  task sees the rejection. A promise job queued behind a runaway job in the
+  same drain gets no budget (#13312's per-drain policy), so it rejects.
+- Slots: a finished async coroutine is released at once (`_co_release`,
+  `co_free_ids`); a generator is released after `collect_garbage` frees its
+  object (`gen_obj_id`; -2 = orphaned but still awaiting, released when idle).
+  Resume/throw natives encode the slot id and stay with the slot.
+- Engine errors (`_js_error_value`) are real instances of the global error
+  type when `setup_globals` ran.
 - `var` in a for init binds in the function env; only a lexical init gets the
   loop env. Neither executor gives `let` a per-iteration binding (todo 611).
 - Parser: `await`/`typeof`/`void`/`return`/... before `-`/`+` make the sign
-  unary (`_js_parser_binary_operator_is_unary`); a leading `+` is unary plus.
-  `switch` is not parsed here yet (#13317), so `_co_switch` is unreachable.
+  unary (`_js_parser_binary_operator_is_unary`); a leading `+` is unary plus;
+  a `*` after the word `function` is the generator star, not a multiply.
 
 ## Verification
 
@@ -116,7 +133,7 @@ systemd-run --user --scope -q -p MemoryMax=12G $SEED test \
 
 Non-regression set: es5 conformance 48/54, es2015 38/38,
 `browser_session_wasm_host` 107/107, `js_parser_depth_spec`,
-`js_promise_microtask_limit_spec`, `async/js_async_await_spec` 7/7,
+`js_promise_microtask_limit_spec`, `js_step_budget_spec` 11/11, `async/js_async_await_spec` 13/13,
 `async/js_page_job_ordering_spec` 3/3.
 
 ## Status / Handoff
