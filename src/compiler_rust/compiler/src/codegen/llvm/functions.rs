@@ -192,6 +192,9 @@ fn build_vreg_types(
                 } => {
                     if let Some(ty) = function_return_types.get(target.name()) {
                         types_map.insert(*dest, *ty);
+                    } else if target.name() == "rt_typed_f64_at" {
+                        // Raw double from the packed `[f64]` accessor.
+                        types_map.insert(*dest, TypeId::F64);
                     }
                 }
                 MirInst::Call { dest: None, .. } => {}
@@ -524,6 +527,79 @@ impl LlvmBackend {
             .build_select(is_bool, raw_bool, int_or_value, "unbox_scalar")
             .map_err(|e| crate::error::factory::llvm_build_failed("unbox scalar", &e))?;
         Ok(unboxed)
+    }
+
+    /// Packed `[f64]` accessors (`rt_typed_f64_at/_set/_push`) pass and return
+    /// a raw `double`. The generic runtime-call path declares every non-narrow
+    /// parameter and result as a word, which would put the double in an
+    /// integer register, so these three are declared and called here with
+    /// their exact C signatures. Returns `false` for any other callee.
+    #[cfg(feature = "llvm")]
+    fn compile_typed_f64_array_call(
+        &self,
+        dest: Option<crate::mir::VReg>,
+        name: &str,
+        args: &[crate::mir::VReg],
+        vreg_map: &mut VRegMap,
+        builder: &Builder<'static>,
+        module: &Module<'static>,
+    ) -> Result<bool, CompileError> {
+        let double_arg = match (name, args.len()) {
+            ("rt_typed_f64_at", 2) => None,
+            ("rt_typed_f64_set", 3) => Some(2),
+            ("rt_typed_f64_push", 2) => Some(1),
+            _ => return Ok(false),
+        };
+        let word_type = self.runtime_int_type();
+        let f64_type = self.context_ref().f64_type();
+        let mut param_types: Vec<inkwell::types::BasicMetadataTypeEnum> = Vec::with_capacity(args.len());
+        let mut arg_vals: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let val = self.get_vreg(arg, vreg_map)?;
+            if Some(i) == double_arg {
+                let double = match val {
+                    inkwell::values::BasicValueEnum::FloatValue(fv) if fv.get_type() == f64_type => fv,
+                    inkwell::values::BasicValueEnum::FloatValue(fv) => builder
+                        .build_float_ext(fv, f64_type, "f64_lane_fext")
+                        .map_err(|e| crate::error::factory::llvm_build_failed("float_ext", &e))?,
+                    other => self
+                        .coerce_value_to_type(other, Some(f64_type.into()), builder)?
+                        .into_float_value(),
+                };
+                param_types.push(f64_type.into());
+                arg_vals.push(double.into());
+            } else {
+                let word = self.coerce_value_to_type(val, Some(word_type.into()), builder)?;
+                param_types.push(word_type.into());
+                arg_vals.push(word.into());
+            }
+        }
+        let fn_type = if double_arg.is_none() {
+            f64_type.fn_type(&param_types, false)
+        } else {
+            self.context_ref().i8_type().fn_type(&param_types, false)
+        };
+        let func = module
+            .get_function(name)
+            .unwrap_or_else(|| module.add_function(name, fn_type, None));
+        let result = builder
+            .build_call(func, &arg_vals, name)
+            .map_err(|e| crate::error::factory::llvm_build_failed(name, &e))?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| CompileError::semantic(format!("{name} returned no value")))?;
+        if let Some(dest) = dest {
+            let value = if double_arg.is_none() {
+                result
+            } else {
+                builder
+                    .build_int_z_extend(result.into_int_value(), word_type, "f64_lane_ok")
+                    .map_err(|e| crate::error::factory::llvm_build_failed("zext", &e))?
+                    .into()
+            };
+            vreg_map.insert(dest, value);
+        }
+        Ok(true)
     }
 
     #[cfg(feature = "llvm")]
@@ -1266,7 +1342,9 @@ impl LlvmBackend {
 
             // Calls
             MirInst::Call { dest, target, args } => {
-                self.compile_call(*dest, target, args, vreg_map, vreg_types, builder, module)?;
+                if !self.compile_typed_f64_array_call(*dest, target.name(), args, vreg_map, builder, module)? {
+                    self.compile_call(*dest, target, args, vreg_map, vreg_types, builder, module)?;
+                }
             }
             MirInst::InlineAsm {
                 dialect,
@@ -4262,6 +4340,46 @@ mod tests {
             let ir = backend.get_ir().unwrap();
             assert!(ir.contains(&format!("call i64 @{name}(")), "{ir}");
         }
+    }
+
+    #[test]
+    fn packed_f64_array_accessors_pass_and_return_raw_doubles() {
+        let mut backend = LlvmBackend::new(Target::host()).unwrap();
+        backend.create_module("packed_f64_accessors").unwrap();
+        let mut function = MirFunction::new(
+            "probe".to_string(), crate::hir::TypeId::F64,
+            simple_parser::ast::Visibility::Public,
+        );
+        function.params.push(MirLocal {
+            name: "array".to_string(), ty: crate::hir::TypeId::ANY,
+            kind: LocalKind::Parameter, is_ghost: false,
+        });
+        function.params.push(MirLocal {
+            name: "value".to_string(), ty: crate::hir::TypeId::F64,
+            kind: LocalKind::Parameter, is_ghost: false,
+        });
+        let block = &mut function.blocks[0].instructions;
+        block.push(MirInst::ConstInt { dest: VReg(2), value: 0 });
+        block.push(MirInst::Call {
+            dest: None, target: CallTarget::from_name("rt_typed_f64_set"),
+            args: vec![VReg(0), VReg(2), VReg(1)],
+        });
+        block.push(MirInst::Call {
+            dest: None, target: CallTarget::from_name("rt_typed_f64_push"),
+            args: vec![VReg(0), VReg(1)],
+        });
+        block.push(MirInst::Call {
+            dest: Some(VReg(3)), target: CallTarget::from_name("rt_typed_f64_at"),
+            args: vec![VReg(0), VReg(2)],
+        });
+        function.blocks[0].terminator = Terminator::Return(Some(VReg(3)));
+        backend.compile_function(&function).unwrap();
+        backend.verify().unwrap();
+        let ir = backend.get_ir().unwrap();
+        assert!(ir.contains("declare i8 @rt_typed_f64_set(i64, i64, double)"), "{ir}");
+        assert!(ir.contains("declare i8 @rt_typed_f64_push(i64, double)"), "{ir}");
+        assert!(ir.contains("declare double @rt_typed_f64_at(i64, i64)"), "{ir}");
+        assert!(ir.contains("call double @rt_typed_f64_at("), "{ir}");
     }
 
     fn byte_len_dispatch_ir(inst: MirInst, receiver_type: crate::hir::TypeId) -> Result<String, CompileError> {
