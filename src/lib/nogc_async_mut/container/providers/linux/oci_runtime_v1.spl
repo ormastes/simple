@@ -2224,6 +2224,21 @@ fn _effective_cgroup_dir(content: text) -> text:
             return "/sys/fs/cgroup/" + relative
     ""
 
+# The cgroup whose `cgroup.subtree_control` is read as delegation evidence: the
+# PARENT of the caller's own leaf. cgroup v2's no-internal-process rule keeps a
+# process-holding non-root cgroup from enabling subtree controllers, so the
+# leaf's own file is always empty and reading it refused every rootless launch
+# (measured 2026-12-01, Podman 4.9.3, limits enforced). The parent's file is
+# what the leaf's `cgroup.controllers` already reflects, so this check now only
+# restates the controllers check; it does not prove the engine's own placement
+# enforces limits. "" when the membership line is absent or unsafe.
+pub fn rootless_delegation_cgroup_dir(proc_self_cgroup: text) -> text:
+    val leaf = _effective_cgroup_dir(proc_self_cgroup)
+    if leaf == "" or leaf == "/sys/fs/cgroup": return leaf
+    val cut = leaf.last_index_of("/")
+    if cut <= "/sys/fs/cgroup".byte_len(): return "/sys/fs/cgroup"
+    leaf.substring(0, cut)
+
 fn _rootless_capability_evidence(observed_uid: text = "") -> RootlessCapabilityEvidenceV1:
     var uid = observed_uid
     var username = ""
@@ -2236,7 +2251,9 @@ fn _rootless_capability_evidence(observed_uid: text = "") -> RootlessCapabilityE
         for line in _read_probe_file("/etc/passwd").split("\n"):
             val fields = line.split(":")
             if fields.len() == 7 and fields[2] == uid: username = fields[0]
-    val cgroup_dir = _effective_cgroup_dir(_read_probe_file("/proc/self/cgroup"))
+    val membership = _read_probe_file("/proc/self/cgroup")
+    val cgroup_dir = _effective_cgroup_dir(membership)
+    val delegation_dir = rootless_delegation_cgroup_dir(membership)
     RootlessCapabilityEvidenceV1(uid: uid, username: username,
         uid_map: _read_probe_file("/proc/self/uid_map"),
         gid_map: _read_probe_file("/proc/self/gid_map"),
@@ -2244,8 +2261,8 @@ fn _rootless_capability_evidence(observed_uid: text = "") -> RootlessCapabilityE
         subgid: _read_probe_file("/etc/subgid"),
         cgroup_controllers: if cgroup_dir == "" then "" else
             _read_probe_file(cgroup_dir + "/cgroup.controllers"),
-        cgroup_subtree_control: if cgroup_dir == "" then "" else
-            _read_probe_file(cgroup_dir + "/cgroup.subtree_control"))
+        cgroup_subtree_control: if delegation_dir == "" then "" else
+            _read_probe_file(delegation_dir + "/cgroup.subtree_control"))
 
 fn _has_subid_range(content: text, uid: text, username: text) -> bool:
     if uid == "": return false
