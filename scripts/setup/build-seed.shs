@@ -19,6 +19,7 @@
 # Usage:
 #   sh scripts/setup/build-seed.shs [--msvc] [--in-place]
 #   sh scripts/setup/build-seed.shs --check [--in-place]  # FRESH 0 / STALE|DIRTY 1 / UNKNOWN 2
+#      (--check also compares <dest>.seed-features with SEED_FEATURES)
 #   sh scripts/setup/build-seed.shs --selftest
 # Env: SEED_JOBS (default 4), CARGO_TARGET_DIR, SEED_DEST, LLVM_MINGW_DIR,
 #      SEED_FEATURES (comma-separated simple-driver cargo features, e.g.
@@ -37,7 +38,12 @@ esac
 seed_src_rev() { git -C "$1" log -1 --format=%H -- $seed_paths 2>/dev/null; }
 seed_src_dirty() { git -C "$1" status --porcelain -- $seed_paths 2>/dev/null | head -n 1; }
 
-# check_verdict <dest> <want-rev> <dirty-line>: 0 FRESH / 1 STALE|DIRTY / 2 UNKNOWN
+# feature_set <comma-list>: sorted, de-duplicated, comma-joined (order-insensitive compare)
+feature_set() { printf '%s\n' "$1" | tr ',' '\n' | sed '/^$/d' | sort -u | paste -sd, -; }
+
+# check_verdict <dest> <want-rev> <dirty-line> [<want-features>]: 0 FRESH / 1 STALE|DIRTY / 2 UNKNOWN
+# The recorded <dest>.seed-features must equal <want-features> (SEED_FEATURES);
+# a seed with no feature record is UNKNOWN unless no features are wanted.
 check_verdict() {
   if [ -n "$3" ]; then echo "DIRTY — uncommitted seed source changes (e.g. $3); seed cannot match"; return 1; fi
   if [ ! -f "$1" ]; then echo "UNKNOWN — no seed at $1"; return 2; fi
@@ -46,8 +52,15 @@ check_verdict() {
   fi
   have=$(cat "$1.seed-rev")
   if [ -z "$2" ]; then echo "UNKNOWN — cannot resolve seed source revision"; return 2; fi
-  if [ "$have" = "$2" ]; then echo "FRESH — seed built from $2"; return 0; fi
-  echo "STALE — seed built from $have, seed sources now at $2"; return 1
+  if [ "$have" != "$2" ]; then echo "STALE — seed built from $have, seed sources now at $2"; return 1; fi
+  want_f=$(feature_set "${4:-}")
+  if [ ! -f "$1.seed-features" ]; then
+    if [ -n "$want_f" ]; then echo "UNKNOWN — $1 has no .seed-features record; wanted features '$want_f'"; return 2; fi
+  else
+    have_f=$(feature_set "$(cat "$1.seed-features")")
+    if [ "$have_f" != "$want_f" ]; then echo "STALE — seed built with features '$have_f', wanted '$want_f' (SEED_FEATURES)"; return 1; fi
+  fi
+  echo "FRESH — seed built from $2, features '$want_f'"; return 0
 }
 
 # atomic_install <src> <dest>: 0 ok, 1 locked/failed (temp removed)
@@ -72,6 +85,15 @@ selftest() {
   expect 0 check_verdict "$t/s" abc "" || r=1; n=$((n+1))
   expect 1 check_verdict "$t/s" def "" || r=1; n=$((n+1))
   expect 1 check_verdict "$t/s" abc " M src/runtime/x.c" || r=1; n=$((n+1))
+  # feature set: the recorded set must equal the wanted SEED_FEATURES (order-insensitive)
+  echo "vulkan,cuda" > "$t/s.seed-features"
+  expect 0 check_verdict "$t/s" abc "" "cuda,vulkan" || r=1; n=$((n+1))
+  expect 1 check_verdict "$t/s" abc "" "" || r=1; n=$((n+1))
+  echo "" > "$t/s.seed-features"
+  expect 1 check_verdict "$t/s" abc "" "vulkan,cuda" || r=1; n=$((n+1))
+  rm -f "$t/s.seed-features"
+  expect 2 check_verdict "$t/s" abc "" "vulkan" || r=1; n=$((n+1))
+  expect 0 check_verdict "$t/s" abc "" "" || r=1; n=$((n+1))
   # real dirty detection in a fixture repo
   g="$t/repo"; mkdir -p "$g/src/runtime"; echo a > "$g/src/runtime/x.c"
   git -C "$g" init -q && git -C "$g" -c core.autocrlf=false add -A && git -C "$g" -c user.name=t -c user.email=t@t commit -qm i
@@ -108,7 +130,7 @@ if [ $inplace -eq 1 ]; then dest="$repo_root/bin/simple$exe"
 else dest=${SEED_DEST:-$repo_root/bin/local/simple$exe}; fi
 
 if [ $mode = check ]; then
-  check_verdict "$dest" "$(seed_src_rev "$repo_root")" "$(seed_src_dirty "$repo_root")"; exit $?
+  check_verdict "$dest" "$(seed_src_rev "$repo_root")" "$(seed_src_dirty "$repo_root")" "${SEED_FEATURES:-}"; exit $?
 fi
 
 selftest >/dev/null
