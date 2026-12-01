@@ -13,6 +13,7 @@ carries a trap note:
 
 A Chrome-pinned LCD subpixel text spec rendered on backend `"auto"` goes red
 when another process holds the GPU, and passes on a serial rerun. Observed on
+an aarch64 Linux host with an NVIDIA GPU (no Adreno), on
 `simple_web_renderer_spec` "uses explicit line-height for wrapped text layout"
 (darkest ink pixel 0x4B3E5A):
 
@@ -44,22 +45,29 @@ instead of LCD subpixel coverage.
    `renderer_priority_order()`
    (`src/lib/gc_async_mut/gpu/engine2d/renderer_select.spl:18`):
    `metal, cuda, rocm, qualcomm, vulkan, ..., cpu_simd, software, cpu`.
-   When `cuda` is rejected, `qualcomm` is the next candidate that inits, and
+   After `cuda` (and `rocm`) are rejected, `qualcomm` is the next candidate that inits, and
    the loop selects it at `engine.spl:2626-2630`. The result is memoized per
    process (`_viable_auto_backend_cache`), so the whole run stays on it.
 2. **Viability probe does not check the feature set.**
    `probe_backend_viable()` (just above, ending `engine.spl:2578`) proves only
    device provenance plus a fill/clip/blit pixel round-trip. It does not ask
    whether the backend can draw LCD text. It also admitted `qualcomm` on an
-   NVIDIA host: `backend_qualcomm.spl` is a Vulkan delegate with Adreno
-   tuning, so it inits on any Vulkan device.
+   aarch64 NVIDIA host. `QualcommBackend.init()`
+   (`backend_qualcomm.spl:84-89`) gates only on the build target through
+   `qualcomm_supports_target()` (`:279-286`: `arm64`/64, `arm32`/32,
+   `arm-mixed`/3264), then delegates to `VulkanBackend.init()`. There is no
+   Adreno or Vulkan vendorID check, so on any ARM build it inits on any
+   Vulkan device. On x86_64 builds it never inits, which is why this
+   fallback is not seen there.
 3. **LCD gating is keyed on the backend name.** `Engine2D._lcd_text_active()`
    (`engine.spl:3401-3405`) returns true only for `cpu`, `cpu_simd`,
    `software`, `vulkan`, `cuda_vulkan` and `cuda`. `"qualcomm"` is not in the
    list, even though it renders through the same Vulkan backend, so LCD text
-   is turned off and the font batch takes the grayscale path. The per-backend
-   LCD arms (`engine.spl:3560` cuda, `:3692` cpu_simd, `:3862` vulkan DrawIR
-   boundary) are name-keyed the same way. `backend_qualcomm.spl` has no LCD
+   is turned off and the font batch takes the grayscale path. Other font paths
+   also check the backend name: `engine.spl:3560` (`== "cuda"` under
+   `_lcd_text_active()`), `:3692` (`== "cpu_simd"` on x86_64, for the SIMD
+   font dispatch), and `:3862` (the strict DrawIR font boundary returns
+   false unless the name is exactly `"vulkan"`). `backend_qualcomm.spl` has no LCD
    reference at all.
 4. **The caller is told nothing.** The `"auto"` branch of
    `simple_web_engine2d_resolved_backend_name_with_reason`
@@ -74,8 +82,12 @@ instead of LCD subpixel coverage.
   then `cpu_simd`), or fail loudly with the rejection reason. Never silently
   select a backend that cannot produce the requested feature set.
 - Either give `qualcomm` the Vulkan LCD path it already renders through (add it
-  to `_lcd_text_active()`, `engine.spl:3405`), or exclude it from auto-resolution on a
-  device whose Vulkan vendorID is not Adreno (0x5143).
+  to `_lcd_text_active()`, `engine.spl:3405`), or exclude it from
+  auto-resolution on a device whose Vulkan vendorID is not Adreno (0x5143).
+  Adding it to `_lcd_text_active()` alone may not be enough: the DrawIR font
+  boundary (`engine.spl:3862`) and the Vulkan backend arm at `engine.spl:5649`
+  test for exactly `"vulkan"`, so a `qualcomm` engine still misses the Vulkan
+  font path. The fix needs a capability check, not one more name.
 - Return a non-empty reason from the `"auto"` branch when a higher-priority
   candidate was rejected, so a spec can report "cuda rejected: ..." next to a
   pixel mismatch.
