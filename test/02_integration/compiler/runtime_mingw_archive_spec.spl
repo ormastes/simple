@@ -1,0 +1,59 @@
+use std.spec.*
+use std.nogc_sync_mut.spec.{skip}
+use compiler.backend.runtime_compiler.{find_c_compiler_for_target}
+use compiler.backend.runtime_mingw_archive.{runtime_mingw_archive_inputs_v1}
+use std.io_runtime.{dir_create_all, file_delete, file_exists, file_hash_sha256_or_empty, file_write, process_run}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+
+fn _mingw_spec_object(cc: text, root: text, owner: text, contents: text) -> text:
+    val source = root + "/" + owner + ".c"
+    val object = root + "/" + owner + ".o"
+    expect(file_write(source, contents)).to_be(true)
+    val (_, _, code) = process_run(cc, ["--target=x86_64-w64-windows-gnu", "-c", source, "-o", object])
+    expect(code).to_equal(0)
+    object
+
+describe "MinGW standalone runtime archive ownership":
+    slow_it "retains the strong provider over a loose weak fallback and detects new conflicts":
+        val target = "x86_64-pc-windows-gnu"
+        val cc = find_c_compiler_for_target(target).replace("\\", "/")
+        val slash = cc.rfind("/")
+        if slash < 0 or not file_exists(cc[0:slash] + "/llvm-ar.exe"):
+            skip("retains the strong provider over a loose weak fallback and detects new conflicts",
+                "requires the managed Windows LLVM compiler and sibling llvm-ar.exe")
+            return
+        val archiver = cc[0:slash] + "/llvm-ar.exe"
+        val root = secure_temp_dir(".", "mingw-runtime-archive-spec-").unwrap()
+        val cache = root + "/cache"
+        dir_create_all(cache)
+        val destination = root + "/runtime.a"
+        val weak = _mingw_spec_object(cc, root, "weak", "__attribute__((weak)) int owner(void) {{ return 11; }}")
+        val strong = _mingw_spec_object(cc, root, "strong", "int owner(void) {{ return 22; }}")
+        val profiler = _mingw_spec_object(cc, root, "prof", "int profile(void) {{ return 1; }}")
+        val unused = _mingw_spec_object(cc, root, "unused", "int lazy_api(void) {{ return 7; }}")
+        val digest = file_hash_sha256_or_empty(cc)
+        val objects = [weak, profiler, strong, unused]
+        val sources = ["runtime_native", "runtime_prof_sample", "runtime_sdl2", "unused"]
+        val packed = runtime_mingw_archive_inputs_v1(cache, cc, digest, digest, target,
+            sources, objects, destination)
+        expect(packed.is_some()).to_be(true)
+        val expected = [weak, profiler, strong, destination]
+        expect(packed.unwrap()).to_equal(expected)
+        val (members, _, status) = process_run(archiver, ["t", destination])
+        expect(status).to_equal(0)
+        expect(members.trim()).to_equal("unused.o")
+        val archive_digest = file_hash_sha256_or_empty(destination)
+        expect(file_delete(destination)).to_be(true)
+        expect(runtime_mingw_archive_inputs_v1(cache, cc, digest, digest, target,
+            sources, objects, destination).is_some()).to_be(true)
+        expect(file_hash_sha256_or_empty(destination)).to_equal(archive_digest)
+        expect(file_delete(destination)).to_be(true)
+        val shadowed = ["runtime_native", "runtime_prof_sample", "future_strong", "unused"]
+        expect(runtime_mingw_archive_inputs_v1(cache, cc, digest, digest, target,
+            shadowed, objects, destination).is_none()).to_be(true)
+        val application = _mingw_spec_object(cc, root, "application", "__attribute__((weak)) int lazy_api(void) {{ return 2; }}")
+        expect(runtime_mingw_archive_inputs_v1(cache, cc, digest, digest, target,
+            sources, objects, destination, [application]).is_none()).to_be(true)
+        expect(file_exists(destination)).to_be(false)
+        expect(dir_remove(root, true)).to_be(true)
