@@ -6,6 +6,8 @@ use nogc_sync_mut.io_runtime.{file_exists, file_read}
 use nogc_sync_mut.path.{normalize_path, basename}
 use nogc_sync_mut.glob.{glob_match}
 use std.src.core.regex.{compile}
+use std.common.workspace_policy.contracts.{PolicyDecision, WorkspaceOperation}
+use std.nogc_sync_mut.workspace_policy.evaluator.{load_workspace_policy_from_root, evaluate_workspace_path}
 
 val NL = "\n"
 
@@ -237,29 +239,11 @@ fn workspace_root_policy_violation(path: text) -> bool:
         return false
     if norm.starts_with(".git/") or norm.starts_with(".jj/"):
         return false
-    val parts = norm.split("/")
-    if parts.len() == 0:
-        return false
-    val root = parts[0]
-    if workspace_root_mutable_dir(root):
-        return false
-    if parts.len() == 1:
-        return (not workspace_root_allowed_entry(root)) and (not file_exists(norm))
-    if parts.len() == 2:
-        return workspace_root_allowed_entry(root) and (not file_exists(norm))
-    false
-
-fn workspace_root_mutable_dir(name: text) -> bool:
-    name == "build" or name == "tmp" or name == "target" or name == "bootstrap"
-
-fn workspace_root_allowed_entry(name: text) -> bool:
-    val allowed = [
-        "CLAUDE.md", "FILE.md", "README.md", "AGENTS.md", "GEMINI.md",
-        "MCP.md", "CHANGELOG.md", "VERSION", "LICENSE",
-        "THIRD_PARTY_NOTICES.md", ".gitignore", ".jjignore", ".gitmodules",
-        ".gitattributes", ".envrc", ".mcp.json", ".jscpd.json",
-        ".dockerignore", ".sstack", "bin", "src", "test", "examples",
-        "doc", "config", "scripts", "tools", "build", "tmp", "target",
-        "bootstrap"
-    ]
-    allowed.contains(name)
+    match load_workspace_policy_from_root("."):
+        case Ok(policy):
+            match evaluate_workspace_path(policy, WorkspaceOperation.Write, norm):
+                case PolicyDecision.Deny(_, _): true
+                case _: false
+        case Err(_):
+            # Fail closed on missing/malformed policy instead of falling back to a hardcoded list (G04).
+            true

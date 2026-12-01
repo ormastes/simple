@@ -1254,7 +1254,7 @@ jobs:
               --description "Simple Language Compiler and Runtime" \
               --maintainer "Simple Language Team <team@simple-lang.org>" \
               --url "https://simple-lang.org" \
-              --license MIT \
+              --license Apache-2.0 \
               --architecture amd64 \
               --depends "libc6 >= 2.31" \
               --category devel \
@@ -1278,7 +1278,7 @@ jobs:
               --description "Simple Language Compiler and Runtime" \
               --maintainer "Simple Language Team <team@simple-lang.org>" \
               --url "https://simple-lang.org" \
-              --license MIT \
+              --license Apache-2.0 \
               --architecture x86_64 \
               --depends "glibc >= 2.31" \
               --category "Development/Languages" \
@@ -1301,7 +1301,7 @@ jobs:
               --description "Simple Language Compiler and Runtime" \
               --maintainer "Simple Language Team <team@simple-lang.org>" \
               --url "https://simple-lang.org" \
-              --license MIT \
+              --license Apache-2.0 \
               --architecture amd64 \
               --package build/installers/ \
               -C staging-deb . || echo "⚠ macOS .pkg build failed (expected on Linux)"
@@ -1318,7 +1318,7 @@ jobs:
               --description "Simple Language Compiler and Runtime" \
               --maintainer "Simple Language Team <team@simple-lang.org>" \
               --url "https://simple-lang.org" \
-              --license MIT \
+              --license Apache-2.0 \
               --architecture amd64 \
               --package build/installers/ \
               -C staging-deb . || echo "⚠ FreeBSD .txz build failed"
@@ -1659,7 +1659,7 @@ jobs:
 
           ## 📄 Licensing
 
-          Simple is distributed under the MIT license. Release artifacts that
+          Simple is distributed under the Apache-2.0 license (see `LICENSE`). Release artifacts that
           bundle vendored runtime components also include
           \`THIRD_PARTY_NOTICES.md\` describing bundled third-party notices.
 
@@ -1698,14 +1698,22 @@ jobs:
 
           ---
 
-          **License**: MIT
+          **License**: Apache-2.0
           **Language**: 100% Simple (self-hosted)
           EOF
 
       - name: Create Release
         run: |
           VERSION="${{ steps.version.outputs.version }}"
+          RELEASE_FLAGS="--verify-tag"
+          case "$VERSION" in
+            *-alpha.*|*-beta.*|*-rc.*)
+              RELEASE_FLAGS="$RELEASE_FLAGS --prerelease --latest=false"
+              ;;
+          esac
+          # shellcheck disable=SC2086
           gh release create "v${VERSION}" \
+            $RELEASE_FLAGS \
             --repo="${{ github.repository }}" \
             --title="Simple Language v${VERSION}" \
             --notes-file=release-notes.md \
@@ -1839,13 +1847,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check-version.outputs.version }}
         run: |
-          mkdir -p release
+          . scripts/lib/storage-roots.shs
+          storage_roots_init
+          STAGE_DIR=$(storage_roots_mktemp release-rc-drop)
+          trap 'rm -rf "$STAGE_DIR"' EXIT HUP INT TERM
+          mkdir -p "$STAGE_DIR/assets"
           while IFS= read -r -d '' asset; do
             name=${asset##*/}
-            test ! -e "release/$name" || { echo "duplicate RC output name: $name" >&2; exit 1; }
-            cp -- "$asset" "release/$name"
+            test ! -e "$STAGE_DIR/assets/$name" || { echo "duplicate RC output name: $name" >&2; exit 1; }
+            cp -- "$asset" "$STAGE_DIR/assets/$name"
           done < <(find artifacts \( -name '*.spk' -o -name '*.spk.sha256' \) -print0)
-          if ! ls release/*.spk >/dev/null 2>&1; then
+          if ! ls "$STAGE_DIR/assets"/*.spk >/dev/null 2>&1; then
             echo "✗ No platform produced a package; nothing to publish" >&2
             exit 1
           fi
@@ -1856,17 +1868,18 @@ jobs:
             echo
             echo "Built from \`${GITHUB_REF_NAME}\` @ ${GITHUB_SHA} (run ${GITHUB_RUN_ID})."
             echo
-            echo "Platforms in this RC:"
-            for f in release/*.spk; do
-              phase=$(tar -xzf "$f" -O --wildcards '*/PHASE' 2>/dev/null | head -1)
-              echo "- $(basename "$f") — bootstrap phase ${phase:-1}"
+            echo "Platforms in this RC (diagnostic draft; legacy PHASE translated under simple-bootstrap-phase/1):"
+            for f in "$STAGE_DIR/assets"/*.spk; do
+              phase=$(tar -xzf "$f" -O --wildcards '*/PHASE' 2>/dev/null | head -1 || true)
+              translated=$(sh scripts/release/phase-schema.shs translate-legacy "${phase:-1}" 2>/dev/null || echo "legacy-unverified")
+              echo "- $(basename "$f") — legacy PHASE=${phase:-1} (${translated})"
             done
             echo
             echo "This draft does not establish support, qualification, admission or public availability."
-          } > notes.md
+          } > "$STAGE_DIR/notes.md"
           sh scripts/release/stage-immutable-draft-assets.shs \
-            "$GITHUB_REPOSITORY" "$TAG" "$GITHUB_SHA" release \
-            "Simple $VERSION build outputs (unadmitted draft)" notes.md
+            "$GITHUB_REPOSITORY" "$TAG" "$GITHUB_SHA" "$STAGE_DIR/assets" \
+            "Simple $VERSION build outputs (unadmitted draft)" "$STAGE_DIR/notes.md"
 
   publish-ghcr:
     name: Publish to GHCR
