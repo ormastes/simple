@@ -211,6 +211,7 @@ struct JsString:
     units: [u16]        # the content when ill-formed; [] otherwise
     unit_len: i64       # length in UTF-16 code units
     shape: JsStringShape
+    marks: text         # index checkpoints, see Indexing; "" when none
 
 enum JsStringShape:
     Ascii               # unit index == byte offset == code-point index
@@ -233,15 +234,19 @@ Invariants:
   ASCII case free of a scan.
 
 Indexing:
-
 - `Ascii`: `byte_at(i)`.
-- `Bmp`: the runtime's code-point index. This inherits its cursor cache and its
-  O(n) cold lookup (section 2.6) until `IndexedText` checkpoints exist; then it
-  is the same checkpoint lookup as `Astral`.
-- `Astral`: `IndexedText`-style checkpoints built on first non-sequential
-  index: one `(unit offset, byte offset)` pair every 64 code units, plus a
-  last-position cursor. Sequential access is amortized O(1); random access is a
-  checkpoint lookup plus at most 63 steps.
+- `Bmp`: the runtime's code-point index below 65,536 units; checkpoints from
+  there up, where the runtime's O(n) lookup (section 2.6) costs more than a
+  checkpoint lookup.
+- `Astral`: checkpoints, one every 16 code units, built when the string is
+  constructed and extended on concatenation. Each records the byte offset of
+  the character holding that unit and whether the unit is its low surrogate.
+  A lookup reads one checkpoint and walks at most 15 characters. The
+  checkpoints are fixed-width records in a `text` field (`marks`), not an
+  array: an `[i64]` array is copied element by element on every append
+  (60 to 80 ns per element measured), which made appending to a 262k-unit
+  string cost about 5 ms against about 0.05 ms with text records.
+- `IllFormed`: `units[i]`.
 - `IllFormed`: `units[i]`.
 
 Other operations:
@@ -383,9 +388,9 @@ No JS benchmark target is set for step 2: interpreter overhead hides it.
 
 ## 10. Open points and owner decisions
 
-1. **Unit array element type.** `[u16]` is the design; `utf16.spl` uses
-   `[i64]`. Step 1 uses `[u16]` if the self-hosted backends handle it in a
-   struct field, otherwise `[i64]` with a filed follow-up.
+1. **Unit array element type.** Decided 2026-12-01: `[u16]`. On the seed,
+   `[u16]` and `[i64]` index and concatenate at the same speed within noise
+   (index 295 to 1,385 ns against 286 to 1,286 ns through a struct argument).
 2. **Where the lazy index lives.** `JsString` is a value; a lazily built index
    needs either a side table keyed by string identity (the pattern recommended
    in `char_code_at_quadratic_scan_fix_design.md`) or runtime support in the
