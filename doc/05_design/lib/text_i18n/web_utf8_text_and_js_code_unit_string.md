@@ -398,10 +398,14 @@ No JS benchmark target is set for step 2: interpreter overhead hides it.
 1. **Unit array element type.** Decided 2026-12-01: `[u16]`. On the seed,
    `[u16]` and `[i64]` index and concatenate at the same speed within noise
    (index 295 to 1,385 ns against 286 to 1,286 ns through a struct argument).
-2. **Where the lazy index lives.** `JsString` is a value; a lazily built index
-   needs either a side table keyed by string identity (the pattern recommended
-   in `char_code_at_quadratic_scan_fix_design.md`) or runtime support in the
-   string header. Decide with `IndexedText`.
+2. **Where the index lives.** For step 2 (review of PR #13385): a side table
+   on `JsInterpreter`, keyed by content, as a ring of 4 to 8 slots, each a
+   `text` and its `JsString`. A hit is equal byte length and equal text.
+   ASCII strings bypass it (`byte_len() == len()` answers length and index
+   directly), which also keeps them off the struct-argument call cost
+   (`doc/08_tracking/bug/jit_struct_argument_call_cost_2026-12-01.md`).
+   `JsValue.String` keeps its `text` payload. Runtime support in the string
+   header stays open with `IndexedText`.
 3. **DOM storage of ill-formed DOMStrings.** The DOM standard lets
    `CharacterData.data` and attribute values hold lone surrogates. This design
    stores `text` and keeps a `JsString` side value only for nodes that received

@@ -120,6 +120,8 @@ fn _marks_for(s: JsString, byte_base: i64, unit_base: i64, have: i64) -> [i64]:
 fn _empty() -> JsString:
     JsString(wf: "", units: [], unit_len: 0, shape: JsStringShape.Ascii, marks: [])
 
+# reason: a fixed diagnostic label for specs and logs, not user text
+# @allow(primitive_api)
 pub fn js_string_shape_name(s: JsString) -> text:
     match s.shape:
         JsStringShape.Ascii: "ascii"
@@ -127,13 +129,8 @@ pub fn js_string_shape_name(s: JsString) -> text:
         JsStringShape.Astral: "astral"
         JsStringShape.IllFormed: "ill_formed"
 
-# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# reason: the JS engine and the DOM hand over and take back ordinary validated UTF-8 text here; this is the text boundary of the type, there is no narrower domain
 # @allow(primitive_api)
-pub fn js_string_checkpoint_count(s: JsString) -> i64:
-    """Number of index checkpoints held. Astral strings and BMP strings of at
-    least JS_STRING_BMP_MARK_MIN units have them."""
-    s.marks.len()
-
 pub fn js_string_from_text(t: text) -> JsString:
     """Wrap validated UTF-8 text. No scan for ASCII; one counting pass for
     non-ASCII text, and a second pass when the string keeps checkpoints."""
@@ -173,6 +170,8 @@ fn _units_of(s: JsString) -> [u16]:
                 i = i + 1
             return out
 
+# reason: UTF-16 code units are the ECMAScript string element type; [u16] is the unit array the design fixes
+# @allow(primitive_api)
 pub fn js_string_from_units(units: [u16]) -> JsString:
     """Build from UTF-16 code units. Pairs join; a string with no lone
     surrogate becomes text."""
@@ -289,7 +288,17 @@ pub fn js_string_concat(a: JsString, b: JsString) -> JsString:
         val marked = rank == 2 or (rank == 1 and (a.marks.len() > 0 or unit_len >= JS_STRING_BMP_MARK_MIN))
         if not marked:
             return JsString(wf: a.wf + b.wf, units: [], unit_len: unit_len, shape: shape, marks: [])
-        var marks: [i64] = if a.marks.len() > 0: a.marks else: _marks_for(a, 0, 0, 0)
+        # The result gets its own checkpoint array, filled element by element.
+        # On the seed JIT an array bound through an `if` expression aliases
+        # its source, and a push then lands in `a.marks` itself:
+        # doc/08_tracking/bug/jit_if_expression_array_aliases_source_2026-12-01.md
+        var marks: [i64] = []
+        if a.marks.len() > 0:
+            for m in a.marks:
+                marks.push(m)
+        else:
+            for m in _marks_for(a, 0, 0, 0):
+                marks.push(m)
         val have = marks.len()
         for m in _marks_for(b, a.wf.byte_len(), a.unit_len, have):
             marks.push(m)
@@ -475,6 +484,8 @@ pub fn js_string_index_of(s: JsString, needle: JsString, from: i64) -> i64:
         return s.wf.substring(0, byte_hit).len()
     byte_hit
 
+# reason: the JS engine and the DOM hand over and take back ordinary validated UTF-8 text here; this is the text boundary of the type, there is no narrower domain
+# @allow(primitive_api)
 pub fn js_string_to_text_lossy(s: JsString) -> text:
     """The text value; each lone surrogate becomes U+FFFD."""
     if _shape_rank(s.shape) < 3:
@@ -494,3 +505,12 @@ pub fn js_string_to_text_lossy(s: JsString) -> text:
             parts.push(char_from_codepoint(u))
             i = i + 1
     parts.join("")
+
+# reason: the JS engine and the DOM hand over and take back ordinary validated UTF-8 text here; this is the text boundary of the type, there is no narrower domain
+# @allow(primitive_api)
+pub fn js_string_to_text(s: JsString) -> Result<text, text>:
+    """The text value, or an error when the string has a lone surrogate and
+    so has no UTF-8 form."""
+    if _shape_rank(s.shape) < 3:
+        return Ok(s.wf)
+    Err("JsString holds a lone surrogate and has no UTF-8 text form")

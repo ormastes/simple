@@ -6,7 +6,7 @@ Design: doc/05_design/lib/text_i18n/web_utf8_text_and_js_code_unit_string.md
 """
 
 use std.spec.*
-use std.common.js.types.js_string.{JsString, js_string_from_text, js_string_from_units, js_string_length, js_string_unit_at, js_string_concat, js_string_slice, js_string_equals, js_string_compare, js_string_index_of, js_string_to_text_lossy, js_string_is_well_formed, js_string_shape_name, js_string_checkpoint_count}
+use std.common.js.types.js_string.{JsString, js_string_from_text, js_string_from_units, js_string_length, js_string_unit_at, js_string_concat, js_string_slice, js_string_equals, js_string_compare, js_string_index_of, js_string_to_text_lossy, js_string_is_well_formed, js_string_shape_name, js_string_to_text}
 
 fn _u(values: [i64]) -> [u16]:
     var out: [u16] = []
@@ -106,11 +106,11 @@ fn _repeat(unit: text, n: i64) -> text:
 
 describe "JsString astral index":
     it "builds checkpoints only for astral strings":
-        expect(js_string_checkpoint_count(js_string_from_text("abc"))).to_equal(0)
-        expect(js_string_checkpoint_count(js_string_from_text("aé€"))).to_equal(0)
+        expect(js_string_from_text("abc").marks.len()).to_equal(0)
+        expect(js_string_from_text("aé€").marks.len()).to_equal(0)
         val s = js_string_from_text(_repeat("a😀", 200))
         expect(js_string_length(s)).to_equal(600)
-        expect(js_string_checkpoint_count(s)).to_equal(38)
+        expect(s.marks.len()).to_equal(38)
 
     it "reads every unit of a long astral string":
         val s = js_string_from_text(_repeat("a😀", 200))
@@ -207,14 +207,14 @@ describe "JsString astral index":
         val s = js_string_from_text(_repeat("é€", 40000))
         expect(js_string_shape_name(s)).to_equal("bmp")
         expect(js_string_length(s)).to_equal(80000)
-        expect(js_string_checkpoint_count(s)).to_equal(5000)
+        expect(s.marks.len()).to_equal(5000)
         expect(js_string_unit_at(s, 0)).to_equal(233)
         expect(js_string_unit_at(s, 79999)).to_equal(8364)
         expect(js_string_unit_at(s, 12346)).to_equal(233)
         expect(js_string_index_of(s, js_string_from_text("€é"), 15000)).to_equal(15001)
         expect(js_string_to_text_lossy(js_string_slice(s, 79998, 80000))).to_equal("é€")
         val grown = js_string_concat(js_string_from_text(_repeat("é", 65000)), js_string_from_text(_repeat("z", 600)))
-        expect(js_string_checkpoint_count(grown)).to_equal(4100)
+        expect(grown.marks.len()).to_equal(4100)
         expect(js_string_unit_at(grown, 64999)).to_equal(233)
         expect(js_string_unit_at(grown, 65599)).to_equal(122)
 
@@ -227,7 +227,7 @@ describe "JsString astral index":
 
     it "keeps a BMP string below the checkpoint threshold on the runtime index":
         val s = js_string_from_text(_repeat("é€", 10000))
-        expect(js_string_checkpoint_count(s)).to_equal(0)
+        expect(s.marks.len()).to_equal(0)
         expect(js_string_unit_at(s, 19999)).to_equal(8364)
         expect(js_string_index_of(s, js_string_from_text("€é"), 15000)).to_equal(15001)
 
@@ -245,3 +245,29 @@ describe "JsString astral index":
         expect(js_string_compare(astral, js_string_from_text(prefix + "😀"))).to_equal(0)
         val mid = _repeat("a😀é", 30)
         expect(js_string_compare(js_string_from_text(mid + "😀z"), js_string_from_text(mid + "\u{FFFD}"))).to_equal(-1)
+
+    it "does not change the left operand when concatenating":
+        val a = js_string_from_text("a" + _repeat("😀", 20))
+        expect(a.marks.len()).to_equal(3)
+        val c1 = js_string_concat(a, js_string_from_text(_repeat("😀", 10)))
+        val c2 = js_string_concat(a, js_string_from_text("abcdefghijklmnopqrstuvwxyz0123"))
+        expect(a.marks.len()).to_equal(3)
+        expect(c1.marks.len()).to_equal(4)
+        expect(c2.marks.len()).to_equal(5)
+        expect(js_string_unit_at(c2, 48)).to_equal(104)
+        val fresh = js_string_from_text("a" + _repeat("😀", 20) + "abcdefghijklmnopqrstuvwxyz0123")
+        var bad = 0
+        var i = 0
+        while i < js_string_length(c2):
+            if js_string_unit_at(c2, i) != js_string_unit_at(fresh, i):
+                bad = bad + 1
+            i = i + 1
+        expect(bad).to_equal(0)
+        expect(js_string_unit_at(c1, 60)).to_equal(56832)
+
+    it "converts to text only when well-formed":
+        val ok = js_string_to_text(js_string_from_text("a😀é"))
+        expect(ok.is_ok()).to_equal(true)
+        expect(ok.unwrap()).to_equal("a😀é")
+        expect(js_string_to_text(js_string_from_units(_u([0x61, 0xD800]))).is_err()).to_equal(true)
+        expect(js_string_to_text(js_string_concat(js_string_from_units(_u([0xD83D])), js_string_from_units(_u([0xDE00])))).is_ok()).to_equal(true)
