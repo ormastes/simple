@@ -298,3 +298,42 @@ Mold led each replay pair on latency and used less memory, while LLD emitted the
 | 3 | finalist28 | 0.530800 | 0.340350 | 59740 | 17888 |
 | 3 | finalist29 | 0.535241 | 0.378965 | 61864 | 17828 |
 | 3 | finalist30 | 0.551049 | 0.373297 | 62236 | 18528 |
+
+## Frozen committed input pilot
+
+Go 1.27.4 built from an archive of tracked fixture revision `8214d676e0c0168f27862fa44f732bcd229f7434`. The runner compared the extracted tree with the source manifest and mounted it read-only in a private build namespace. A separate write test failed with `Read-only file system`. The archive contains the clean committed fixture. Dirty working-tree capture and filesystem-watcher semantics remain outside this pilot.
+
+Two isolated Go caches warmed the same dependencies with the distinct seed target. The prepared-input arm charged its capture separately and included read-only namespace startup in the timed build. The capture-included arm started timing before archive creation, extraction and digest checks. Each cold target had a distinct compile and link action ID in its cache, and every executable printed the expected output and exited successfully. The WSL2 x64 host and tmpfs storage were the same as the ordinary Go series.
+
+| Frozen Go arm | Seed preparation (ms) | Cold median (ms) | Cold samples |
+|---|---:|---:|---:|
+| Prepared input | 29.388 | 404.274 | 3 |
+| Capture included | 29.007 | 424.869 | 3 |
+
+
+| Target | Prepared (ms) | Capture included (ms) | Prepared RSS (KiB) | Capture included RSS (KiB) |
+|---|---:|---:|---:|---:|
+| finalist01 | 412.308 | 424.869 | 11112 | 11148 |
+| finalist02 | 404.274 | 437.086 | 11152 | 11188 |
+| finalist03 | 401.346 | 412.496 | 11172 | 11236 |
+
+
+The Simple inventory timing attempt stopped before the seed build with 23,880 MiB available against the 24,576 MiB memory reserve. Equal-guarantee Go and Simple comparison remains open. The three Go pairs qualify the measurement boundary for this clean fixture.
+
+## Revised routing and platform qualification
+
+The revised routing binary from source revision `15d1cf0ad294341f2608e71cf3ca20605f0481d1` differed from the 30-pair Linux producer. Its own matched pilot passed the single-file route, multi-module pool, explicit pool, exact artifact restore and same-size source-edit checks. Across three pairs, cold median was 18.784 s baseline and 8.509 s candidate. Exact repeat was 18.120 s baseline and 4.866 s candidate. The revised Linux 30-pair run remains separate. A refused sample from the first attempt remains in its original logs.
+
+The [Linux and Windows build](https://github.com/ormastes/simple/actions/runs/46596553114) produced verified x64 images and completed their CI smoke. The Windows executable also started locally on NTFS. The scoped Windows native-build acceptance check remains pending.
+
+The [other platform run](https://github.com/ormastes/simple/actions/runs/46596870112) exposed these blockers on the same revision.
+
+| Lane | First relevant failure |
+|---|---|
+| Linux RISC-V | GCC saw `uint8_t` without the fixed-width integer header in the Linux credential runtime. |
+| FreeBSD x64 | The POSIX header view left `_SC_NPROCESSORS_CONF` unavailable to the topology code. |
+| macOS ARM64 | The native archive needed CoreVideo display-link and Carbon keyboard symbols at final link. |
+
+[PR #13331](https://github.com/ormastes/simple/pull/13331) addresses those three failures. The old credential source reproduced under cross GCC 13, and the fixed source passed syntax checking against the RISC-V headers. Both touched C runtime files passed native Linux syntax checking. End-to-end platform qualification remains in the [repair build](https://github.com/ormastes/simple/actions/runs/46604297222). The separately scheduled macOS Intel lane also remains open.
+
+The [one-read SCV compiler](https://github.com/ormastes/simple/actions/runs/46600202329) at `3fdfa473de2ee72c7b3427a789f5b37c5dc780fd` passed the Linux rung-1 smoke. It keeps the verified inventory under the cold HIR receipt owner's scope. The paired timing and direct per-worker decode proof remain pending.
