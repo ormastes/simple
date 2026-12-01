@@ -3,7 +3,7 @@
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
 use std.js.types.js_types.JsValue
 use std.js.types.ast_types.JsExpression
-use std.js.engine.interpreter_types.{JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.js.engine.interpreter_types.{JS_SCOPE_STEP_COST, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
@@ -587,6 +587,7 @@ impl JsInterpreter:
         val js_fn = self.functions[fn_id]
         val params = js_fn.params
         val fn_env = self.env_stack.create_env(js_fn.closure_env)
+        val functions_before = self.functions.len()
         var pi = 0
         while pi < params.len():
             var pv = JsValue.Undefined
@@ -620,6 +621,28 @@ impl JsInterpreter:
             bi = bi + 1
         self.call_stack.pop()
         self.control_return = saved
+        self._release_call_frames(fn_env, functions_before)
         self._nest_out(Ok(result), JS_REENTRY_WEIGHT)
+
+    # Give back the frames a finished call created, from `fn_env` on, when
+    # the call registered no function. A closure is the only thing that
+    # keeps a frame id after the call (JsFunction.closure_env), and every
+    # closure, bound function and class registers a function.
+    me _release_call_frames(fn_env: i64, functions_before: i64):
+        if self.functions.len() == functions_before:
+            # Settle the step charge first: a released scope still costs
+            # JS_SCOPE_STEP_COST, because process memory grows per call even
+            # with its frames given back (seed f43f68c218e).
+            self._charge_new_scopes()
+            self.env_stack.release_from(fn_env)
+            self.execution_env_seen = self.env_stack.next_id
+
+    # Charge JS_SCOPE_STEP_COST steps for each frame created since the last
+    # charge.
+    me _charge_new_scopes():
+        val env_count = self.env_stack.next_id
+        if env_count > self.execution_env_seen:
+            self.execution_steps_remaining = self.execution_steps_remaining - (env_count - self.execution_env_seen) * JS_SCOPE_STEP_COST
+        self.execution_env_seen = env_count
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
