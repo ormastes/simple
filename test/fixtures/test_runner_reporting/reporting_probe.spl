@@ -1,0 +1,32 @@
+use std.test_runner.test_runner_async.{run_tests_parallel_with_monitoring}
+use std.test_runner.test_runner_args.{parse_test_args}
+use std.nogc_sync_mut.io.env_ops.{env_get, env_set}
+use std.io_runtime.{getpid, time_now_unix_micros}
+
+fn main() -> i64:
+    val mode = env_get("SIMPLE_REPORTING_PROBE") ?? "receipt"
+    val timeout = mode == "timeout"
+    val cleanup = mode == "cleanup"
+    val marker = "reporting-closeout-{getpid()}-{time_now_unix_micros()}"
+    env_set("SIMPLE_TEST_RECEIPT_REQUEST", marker)
+    env_set("SIMPLE_REPORTING_TIMEOUT_FIXTURE", if timeout: "1" else: "0")
+    val first = if cleanup: "test/fixtures/test_runner_reporting/cleanup_failure_spec.spl" else: "test/fixtures/test_runner_reporting/receipt_failure_spec.spl"
+    val sibling = "test/fixtures/test_runner_shared_async/fast_green_spec.spl"
+    val seconds = "30"
+    val options = parse_test_args(["--mode=interpreter", "--parallel", "--max-workers=1",
+        "--no-cache", "--no-db", "--no-session-daemon", "--timeout", seconds])
+    val results = run_tests_parallel_with_monitoring([first, sibling], options, 1)
+    if results.len() != 2: return 10
+    val prefix = if cleanup: "NATIVE-CACHE-CLEANUP-FAILED:" else: "RECEIPT-PERSISTENCE-FAILED:"
+    print "COLLECTED mode={mode} error={results[0].error}"
+    print "PENDING mode={mode} error={results[1].error}"
+    if not results[0].error.starts_with(prefix): return 11
+    if not results[1].error.contains(prefix): return 12
+    if not results[1].error.contains(results[0].error): return 13
+    if results[1].passed != 0: return 14
+    if not cleanup and results[1].error.contains("NATIVE-CACHE-CLEANUP-FAILED:"): return 15
+    if cleanup and not results[1].error.contains("reporting fixture cleanup refusal"): return 16
+    if timeout and not results[0].timed_out: return 17
+    if not timeout and results[0].timed_out: return 18
+    print "REPORTING-CLOSEOUT-PASS {mode}"
+    0

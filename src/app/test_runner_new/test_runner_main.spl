@@ -16,7 +16,7 @@ use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.nogc_sync_mut.io.dir_ops.{dir_create_all}
 use std.nogc_sync_mut.io.file_ops.{file_write, file_read, file_exists, file_atomic_write}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
-use std.io_runtime.{get_args}
+use std.io_runtime.{get_args, getpid}
 
 use std.test_runner.test_runner_types.{TestExecutionMode, TestFileResult, TestOptions, TestRunResult, TEST_OUTPUT_CAPTURE_BYTES, classify_test_run_result, test_run_outcome_exit_code, test_empty_selection_is_success, test_file_result_is_unverified, test_file_result_outcome_class}
 use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error}
@@ -73,7 +73,7 @@ use std.test_runner.test_runner_modes.{run_spl_doctest_mode}
 # Change-detection cache for incremental test runs
 use app.test_incremental_state_shared.{IncrementalTestState, incremental_test_state_new, incremental_test_state_load}
 # GROUP 6: Self-protection imports
-use std.test_runner.checkpoint.{checkpoint_load, checkpoint_exists, checkpoint_skip_completed, checkpoint_save, checkpoint_delete, checkpoint_resume_banner, make_empty_checkpoint}
+use std.test_runner.checkpoint.{checkpoint_load, checkpoint_exists, checkpoint_skip_completed, checkpoint_save, checkpoint_delete, checkpoint_resume_banner, make_empty_checkpoint, checkpoint_owned_claim, checkpoint_owned_retire}
 use std.test_runner.system_monitor.{system_exceeds_threshold, ensure_kill_monitor_running, is_linux}
 use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 use std.test_runner.shutdown.{shutdown_graceful}
@@ -344,6 +344,16 @@ fn run_tests(options: TestOptions) -> TestRunResult:
             passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
             error: library_resume_error, timed_out: false, cached: false)])
 
+    # Parallel progress is invocation-owned evidence, not a bound resume cache.
+    # Refuse before discovery or any checkpoint credit; never replay path-only
+    # progress under a different request, runtime, source tree, or spec body.
+    if updated_options.resume and updated_options.parallel and not updated_options.sequential:
+        val refusal = "PARALLEL_RESUME_UNSUPPORTED: parallel checkpoints are not bound to request/runtime/source/spec identity. Start fresh: simple test {updated_options.path} --parallel (omit --resume)"
+        print "Error: {refusal}"
+        return summarize_test_results([TestFileResult(path: updated_options.path,
+            passed: 0, failed: 0, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
+            error: "NOT_RUN: {refusal}", timed_out: false, cached: false)])
+
     # Progress carried over from a --resume checkpoint (loaded below).
     var ckpt_passed = 0
     var ckpt_failed = 0
@@ -440,6 +450,15 @@ fn run_tests(options: TestOptions) -> TestRunResult:
     if updated_options.resume:
         val ckpt_found = checkpoint_exists()
         val ckpt = if ckpt_found: checkpoint_load() else: make_empty_checkpoint()
+        # The shipped parallel writer used this global path without identity.
+        # Preserve authentic sequential checkpoints, but never carry its stale
+        # figures or delete another invocation's legacy parallel evidence.
+        if ckpt_found and ckpt.shutdown_reason == "parallel-normal-complete":
+            val refusal = "UNBOUND_PARALLEL_CHECKPOINT: legacy parallel progress cannot certify this request. Start fresh: simple test {updated_options.path} (omit --resume)"
+            print "Error: {refusal}"
+            return summarize_test_results([TestFileResult(path: updated_options.path,
+                passed: 0, failed: 0, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
+                error: "NOT_RUN: {refusal}", timed_out: false, cached: false)])
         print checkpoint_resume_banner(ckpt_found, ckpt)
         print ""
         if ckpt_found:
@@ -517,14 +536,26 @@ fn run_tests(options: TestOptions) -> TestRunResult:
     if execution_options.parallel:
         if not is_linux():
             print "WARNING: --parallel is experimental on non-Linux platforms. Attempting with graceful fallback."
+        val progress_owner = "{getpid()}-{time_now_unix_micros()}"
+        if not checkpoint_owned_claim(progress_owner):
+            val refusal = "PARALLEL_CHECKPOINT_OWNERSHIP: cannot exclusively claim invocation progress; no tests launched"
+            print "Error: {refusal}"
+            return cover_append_failures(summarize_test_results([TestFileResult(path: updated_options.path,
+                passed: 0, failed: 0, skipped: 0, pending: 0, duration_ms: 0, setup_ms: 0,
+                error: "NOT_RUN: {refusal}", timed_out: false, cached: false)]), missing_covers)
         val parallel_result = run_tests_parallel_mode(
             execution_paths,
             execution_options,
+            progress_owner: progress_owner,
             ckpt_passed: ckpt_passed,
             ckpt_failed: ckpt_failed,
             ckpt_skipped: ckpt_skipped,
             ckpt_completed: ckpt_completed
         )
+        # Only a terminal invocation retires its own pre-QEMU progress. A
+        # killed/interrupted parent leaves its scoped diagnostic files intact.
+        if not checkpoint_owned_retire(progress_owner):
+            print "WARNING: could not retire owned parallel checkpoint {progress_owner}"
         return cover_append_failures(reconcile_discovered_vs_executed(execution_paths, parallel_result, false), missing_covers)
 
     report_free_mem("BEFORE_TEST_LOOP")
@@ -689,6 +720,7 @@ fn run_tests(options: TestOptions) -> TestRunResult:
 fn run_tests_parallel_mode(
     files: [text],
     options: TestOptions,
+    progress_owner: text,
     ckpt_passed: i64,
     ckpt_failed: i64,
     ckpt_skipped: i64,
@@ -852,7 +884,7 @@ fn run_tests_parallel_mode(
 
     # Human receipts and durable raw outcomes precede QEMU admission. The
     # authoritative SPEC FILE VERDICT emitter remains at final aggregation.
-    if not persist_parallel_normal_progress(normal_results, ckpt_completed, ckpt_passed, ckpt_failed, ckpt_skipped):
+    if not persist_parallel_normal_progress(progress_owner, normal_results, ckpt_completed, ckpt_passed, ckpt_failed, ckpt_skipped):
         print "WARNING: could not persist parallel normal terminal receipts"
 
     val qemu_results = run_qemu_tests_all(qemu_files, options)
