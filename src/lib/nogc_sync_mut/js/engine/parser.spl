@@ -66,7 +66,7 @@ fn _js_parse_program_at(ps: JsParseState, d: i64, source: text) -> [JsStatement]
     while i < parts.len():
         var stmt = parts[i].trim()
         # `do x++; while (c)` — a brace-less do body ends at its own `;`.
-        if _js_parser_starts_with_keyword(stmt, "do") and not stmt.slice(2, stmt.byte_len()).trim().starts_with("{") and i + 1 < parts.len() and _js_parser_starts_with_keyword(parts[i + 1].trim(), "while"):
+        if _js_parser_starts_with_keyword(stmt, "do") and not _js_parser_do_body_is_block(stmt) and i + 1 < parts.len() and _js_parser_starts_with_keyword(parts[i + 1].trim(), "while"):
             stmt = stmt + "; " + parts[i + 1].trim()
             i = i + 1
         while i + 1 < parts.len() and _js_parser_starts_with_keyword(parts[i + 1].trim(), "else"):
@@ -562,9 +562,13 @@ fn _js_parser_do_while_statement(ps: JsParseState, d: i64, stmt: text) -> JsStat
         body: _js_parser_extract_body(ps, d + 1, stmt, 2)
     )
 
+# `do x; while (c)` without braces: the body is not a block.
+fn _js_parser_do_body_is_block(stmt: text) -> bool:
+    stmt.slice(2, stmt.byte_len()).trim().starts_with("{")
+
 # Start offsets of the top-level `case` / `default` labels in a switch body.
 fn _js_parser_switch_label_starts(body: text, d: i64) -> [i64]:
-    var starts: [i64] = []
+    var label_at: [i64] = []
     for kw in ["case", "default"]:
         var from = 0
         while from < body.byte_len():
@@ -577,19 +581,19 @@ fn _js_parser_switch_label_starts(body: text, d: i64) -> [i64]:
             val after_ok = after >= body.byte_len() or not _js_bal_is_ident_byte(body.byte_at(after))
             val not_member = at == 0 or body.byte_at(at - 1) != 46
             if before_ok and after_ok and not_member:
-                starts.push(at)
+                label_at.push(at)
             from = at + 1
     # Sort ascending (two keyword passes interleave).
     var i = 1
-    while i < starts.len():
-        val v = starts[i]
+    while i < label_at.len():
+        val v = label_at[i]
         var j = i - 1
-        while j >= 0 and starts[j] > v:
-            starts[j + 1] = starts[j]
+        while j >= 0 and label_at[j] > v:
+            label_at[j + 1] = label_at[j]
             j = j - 1
-        starts[j + 1] = v
+        label_at[j + 1] = v
         i = i + 1
-    starts
+    label_at
 
 # `switch (d) { case t: ... default: ... }` with fall-through between clauses.
 fn _js_parser_switch_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
@@ -602,29 +606,31 @@ fn _js_parser_switch_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatem
     val disc = _js_parser_expression(ps, d + 1, stmt.slice(open + 1, close))
     val bs = _js_parser_skip_spaces(stmt, close + 1)
     var cases: [SwitchCase] = []
-    if bs >= stmt.len() or stmt.slice(bs, bs + 1) != "{":
+    if bs >= stmt.byte_len() or stmt.slice(bs, bs + 1) != "{":
         return JsStatement.Switch(discriminant: disc, cases: cases)
     val be = _js_need_close(ps, _js_parser_matching_brace_d(stmt, bs, d))
     if be < 0:
         return JsStatement.Switch(discriminant: disc, cases: cases)
     val body = stmt.slice(bs + 1, be)
-    val starts = _js_parser_switch_label_starts(body, d)
-    var k = 0
-    while k < starts.len():
-        val seg_end = if k + 1 < starts.len(): starts[k + 1] else: body.byte_len()
-        val seg = body.slice(starts[k], seg_end)
-        if seg.starts_with("default"):
-            val colon = _js_parser_find_top_level_d(seg, ":", d)
-            val rest = if colon >= 0: seg.slice(colon + 1, seg.byte_len()) else: ""
-            cases.push(SwitchCase(test: None, consequent: _js_parse_program_at(ps, d + 1, rest)))
-        else:
-            val after_kw = seg.slice(4, seg.byte_len())
-            val colon = _js_parser_find_top_level_d(after_kw, ":", d)
-            if colon >= 0:
-                val test = _js_parser_expression(ps, d + 1, after_kw.slice(0, colon).trim())
-                val rest = after_kw.slice(colon + 1, after_kw.byte_len())
-                cases.push(SwitchCase(test: Some(test), consequent: _js_parse_program_at(ps, d + 1, rest)))
-        k = k + 1
+    # Each label's segment runs to the next label (or the body's end).
+    var bounds = _js_parser_switch_label_starts(body, d)
+    bounds.push(body.byte_len())
+    var seg_start = -1
+    for seg_end in bounds:
+        if seg_start >= 0:
+            val seg = body.slice(seg_start, seg_end)
+            if seg.starts_with("default"):
+                val colon = _js_parser_find_top_level_d(seg, ":", d)
+                val rest = if colon >= 0: seg.slice(colon + 1, seg.byte_len()) else: ""
+                cases.push(SwitchCase(test: None, consequent: _js_parse_program_at(ps, d + 1, rest)))
+            else:
+                val after_kw = seg.slice(4, seg.byte_len())
+                val colon = _js_parser_find_top_level_d(after_kw, ":", d)
+                if colon >= 0:
+                    val test = _js_parser_expression(ps, d + 1, after_kw.slice(0, colon).trim())
+                    val rest = after_kw.slice(colon + 1, after_kw.byte_len())
+                    cases.push(SwitchCase(test: Some(test), consequent: _js_parse_program_at(ps, d + 1, rest)))
+        seg_start = seg_end
     JsStatement.Switch(discriminant: disc, cases: cases)
 
 fn _js_parser_if_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
