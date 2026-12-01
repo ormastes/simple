@@ -13,11 +13,12 @@
 #   --mode=web|gui|combined                 (default: combined)
 #   --backend=metal|pure_simple|software|directx|auto  (default: metal on macOS, else auto)
 #   --headless-capture=<dir-or-prefix>      Write deterministic _web.png / _gui.png and exit
+#   --control-file=<path>                   Optional screen-lock-safe command file hook
 #   --theme=fluid_dark|glass_obsidian_dark|fluid_light (default: fluid_dark)
 #   --width=<px>                            Viewport width (default: 960 headless, 1280 combined window)
 #   --height=<px>                           Viewport height (default: 640 headless, 740 combined window)
 
-use std.io_runtime.{get_args, file_read, file_exists, file_write_bytes, dir_create, time_now_unix_micros}
+use std.io_runtime.{get_args, file_read, file_exists, file_write, file_delete, file_write_bytes, dir_create, time_now_unix_micros}
 use std.nogc_sync_mut.env.platform.{is_macos}
 use std.nogc_sync_mut.concurrent.thread.{thread_sleep}
 use std.common.image.png_encode.{encode_argb_to_png_rgb}
@@ -48,6 +49,7 @@ class ShowcaseConfig:
     mode: text
     requested_backend: text
     headless_capture: text
+    control_file: text
     theme: text
     width: i32
     height: i32
@@ -134,6 +136,7 @@ fn _print_usage():
     print "  --mode=web|gui|combined                  Showcase mode (default: combined)"
     print "  --backend=metal|pure_simple|software|directx|auto  Backend (default: metal on macOS)"
     print "  --headless-capture=<dir-or-prefix>       Write deterministic _web.png/_gui.png and exit"
+    print "  --control-file=<path>                    Screen-lock-safe command/state control hook"
     print "  --theme=fluid_dark|glass_obsidian_dark|fluid_light  Initial Liquid Glass theme"
     print "  --width=<px> --height=<px>               Custom viewport dimensions"
 
@@ -150,6 +153,7 @@ fn _parse_config(args: [text]) -> Result<ShowcaseConfig, text>:
     var mode = "combined"
     var backend = _default_backend()
     var headless = ""
+    var control_file = ""
     var theme = "fluid_dark"
     var width: i32 = 960
     var height: i32 = 640
@@ -180,6 +184,12 @@ fn _parse_config(args: [text]) -> Result<ShowcaseConfig, text>:
         if hc.0:
             headless = hc.1.trim()
             i = hc.2 + 1
+            continue
+
+        val cf = _parse_flag_value(args, i, "control-file")
+        if cf.0:
+            control_file = cf.1.trim()
+            i = cf.2 + 1
             continue
 
         val th = _parse_flag_value(args, i, "theme")
@@ -221,6 +231,7 @@ fn _parse_config(args: [text]) -> Result<ShowcaseConfig, text>:
         mode: mode,
         requested_backend: backend,
         headless_capture: headless,
+        control_file: control_file,
         theme: theme,
         width: width,
         height: height,
@@ -822,6 +833,65 @@ fn _run_headless_capture(cfg: ShowcaseConfig) -> i64:
         return 0
     1
 
+impl ShowcaseState:
+    me apply_text(txt: text) -> bool:
+        if txt == "":
+            return false
+        val next_txt = self.typed_input + txt
+        self.typed_input = if next_txt.len() > 28: next_txt[next_txt.len() - 28:] else: next_txt
+        self.clicks = self.clicks + 1
+        true
+
+    me apply_click(mode: text, mx: i64, my: i64) -> bool:
+        self.cur_mx = mx
+        self.cur_my = my
+        if mode == "combined" and my < 38:
+            if mx >= 210 and mx < 320:
+                self.active_view = "combined"
+                return true
+            elif mx >= 326 and mx < 436:
+                self.active_view = "web"
+                return true
+            elif mx >= 442 and mx < 552:
+                self.active_view = "gui"
+                return true
+        if mx >= self.float_x and mx <= self.float_x + 236 and my >= self.float_y and my <= self.float_y + 32:
+            self.dragging = true
+            self.drag_dx = mx - self.float_x
+            self.drag_dy = my - self.float_y
+            return false
+        if my >= 52 and my <= 116:
+            if mx < 220:
+                self.clicks = self.clicks + 1
+                return true
+            elif mx < 420:
+                self.theme_idx = self.theme_idx + 1
+                return true
+            self.gui_tab_idx = (self.gui_tab_idx + 1) % 3
+            self.option_a = not self.option_a
+            self.progress_pct = (self.progress_pct + 12) % 100
+            if self.progress_pct < 15:
+                self.progress_pct = 20
+            return true
+        self.clicks = self.clicks + 1
+        self.doc_idx = self.doc_idx + 1
+        true
+
+fn _write_control_state(cfg: ShowcaseConfig, state: ShowcaseState, gen: i64):
+    if cfg.control_file == "":
+        return
+    val txt = "gen=" + gen.to_text() +
+        " view=" + state.active_view +
+        " clicks=" + state.clicks.to_text() +
+        " theme=" + _theme_name(state.theme_idx) +
+        " tab=" + state.gui_tab_idx.to_text() +
+        " typed=" + state.typed_input +
+        " web_backend=" + state.last_web_prov.resolved_backend +
+        " web_source=" + state.last_web_prov.readback_source +
+        " gui_backend=" + state.last_gui_prov.resolved_backend +
+        " gui_source=" + state.last_gui_prov.readback_source + "\n"
+    _ = file_write(cfg.control_file + ".state", txt)
+
 fn _f64_to_i64(v: f64) -> i64:
     v.to_i64()
 
@@ -870,6 +940,8 @@ fn _run_interactive_window(cfg: ShowcaseConfig) -> i64:
     var dirty = true
     var first_frame = true
     var running = true
+    var frame_gen: i64 = 0
+    var last_frame_px: [u32] = []
     while running:
         if dirty:
             var frame_px: [u32] = []
@@ -895,7 +967,45 @@ fn _run_interactive_window(cfg: ShowcaseConfig) -> i64:
                 first_frame = false
             if frame_px.len() == (w * h).to_i64():
                 _ = gui.present_argb_u32(w.to_i64(), h.to_i64(), frame_px)
+                last_frame_px = frame_px
+            frame_gen = frame_gen + 1
+            _write_control_state(cfg, state, frame_gen)
             dirty = false
+
+        if cfg.control_file != "" and file_exists(cfg.control_file):
+            val cmd_txt = file_read(cfg.control_file)
+            _ = file_delete(cfg.control_file)
+            val lines = cmd_txt.split("\n")
+            for raw_line in lines:
+                val line = raw_line.trim()
+                if line == "":
+                    continue
+                if line == "quit":
+                    running = false
+                elif line.starts_with("view "):
+                    val next_view = line[5:].trim().lower()
+                    if next_view == "web" or next_view == "gui" or next_view == "combined":
+                        state.active_view = next_view
+                        dirty = true
+                elif line.starts_with("theme "):
+                    state.theme_idx = _theme_index_for_name(line[6:].trim())
+                    dirty = true
+                elif line.starts_with("type "):
+                    if state.apply_text(line[5:]):
+                        dirty = true
+                elif line.starts_with("click "):
+                    val parts = line[6:].trim().split(" ")
+                    if parts.len() >= 2:
+                        val cx = parts[0].trim().to_i64() ?? 0
+                        val cy = parts[1].trim().to_i64() ?? 0
+                        if state.apply_click(cfg.mode, cx, cy):
+                            dirty = true
+                elif line.starts_with("capture "):
+                    val cap_path = line[8:].trim()
+                    if cap_path != "" and last_frame_px.len() == (w * h).to_i64():
+                        _ = _write_png(cap_path, last_frame_px, w, h)
+                elif line == "ping":
+                    _write_control_state(cfg, state, frame_gen)
 
         val ev = gui.poll_event()
         if ev.kind == GUI_EVT_CLOSE:
@@ -921,45 +1031,12 @@ fn _run_interactive_window(cfg: ShowcaseConfig) -> i64:
                 state.cur_mx = evx
                 state.cur_my = evy
             if ev.pressed:
-                if cfg.mode == "combined" and state.cur_my < 38:
-                    if state.cur_mx >= 210 and state.cur_mx < 320:
-                        state.active_view = "combined"
-                        dirty = true
-                    elif state.cur_mx >= 326 and state.cur_mx < 436:
-                        state.active_view = "web"
-                        dirty = true
-                    elif state.cur_mx >= 442 and state.cur_mx < 552:
-                        state.active_view = "gui"
-                        dirty = true
-                elif state.cur_mx >= state.float_x and state.cur_mx <= state.float_x + 236 and state.cur_my >= state.float_y and state.cur_my <= state.float_y + 32:
-                    state.dragging = true
-                    state.drag_dx = state.cur_mx - state.float_x
-                    state.drag_dy = state.cur_my - state.float_y
-                elif state.cur_my >= 52 and state.cur_my <= 116:
-                    if state.cur_mx < 220:
-                        state.clicks = state.clicks + 1
-                        dirty = true
-                    elif state.cur_mx < 420:
-                        state.theme_idx = state.theme_idx + 1
-                        dirty = true
-                    else:
-                        state.gui_tab_idx = (state.gui_tab_idx + 1) % 3
-                        state.option_a = not state.option_a
-                        state.progress_pct = (state.progress_pct + 12) % 100
-                        if state.progress_pct < 15:
-                            state.progress_pct = 20
-                        dirty = true
-                else:
-                    state.clicks = state.clicks + 1
-                    state.doc_idx = state.doc_idx + 1
+                if state.apply_click(cfg.mode, state.cur_mx, state.cur_my):
                     dirty = true
             else:
                 state.dragging = false
         elif ev.kind == GUI_EVT_TEXT_INPUT:
-            if ev.text_ch != "":
-                val next_txt = state.typed_input + ev.text_ch
-                state.typed_input = if next_txt.len() > 28: next_txt[next_txt.len() - 28:] else: next_txt
-                state.clicks = state.clicks + 1
+            if state.apply_text(ev.text_ch):
                 dirty = true
         elif ev.kind == GUI_EVT_KEYBOARD:
             if ev.pressed:
