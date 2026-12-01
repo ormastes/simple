@@ -64,12 +64,19 @@ slots with the positional ones.
   (`record_imported_method_defaults`), enums and traits
   (`record_imported_method_names`). The collision rule matches
   `method_param_type_names`: a disagreeing second row empties the entry.
-  Enum methods now also record their defaults.
+  Enum methods now also record their defaults, so a POSITIONAL enum-method call that omits
+  a defaulted argument is now filled (`E.One.dm(1)` gives 17). Before, that slot was left
+  unfilled. A non-constant enum default omitted at a call site is now a lowering error
+  (the same rule free functions follow).
 - **Method binder.** `bind_named_method_args` (`calls.rs`) is used by both method
   paths whenever any argument is named. It looks up names by the receiver's owner.
   If the owner has no row (for example a receiver typed only by a trait bound),
-  it uses the `*.method` rows when they all agree. It then delegates to
-  `bind_named_call_args`, which also fills omitted constant defaults.
+  it tries the bare owner (module path and generic arguments stripped). It then delegates to
+  `bind_named_call_args`, which also fills omitted constant defaults. Another owner's row is adopted
+  only when nothing at all is recorded for the receiver's owner (a trait-bound type parameter or an
+  erased receiver), every `*.method` row agrees, and the call fills every slot, so no candidate's
+  defaults are read. A known owner with no row for the method (for example a trait default method
+  that is not overridden) never adopts a namesake's order; it gets the source-order-or-error rule below.
 - **Unresolvable names.**
   - No declaration of `.method` is visible at all: source order is kept, as before.
   - Candidate declarations disagree, but source order equals declared order for
@@ -77,7 +84,8 @@ slots with the positional ones.
     method runs.
   - Otherwise: a lowering error. On the JIT that runs the module interpreted,
     which binds by name and prints its own error text. Under `native-build` it
-    is a build error that asks for positional arguments.
+    is a build error that asks for positional arguments. (measured: `native-build unknown_name.spl` gives rc=1 with
+    `names unknown parameter `c``).
 
   This was chosen over a silent wrong bind.
 - **Two-pass binder.** `bind_named_call_args` now binds all named arguments
@@ -109,21 +117,23 @@ here.
 
 - Red: `test/01_unit/compiler/driver/jit_named_method_args_spec.spl` on the
   baseline seed gave `passed=1 failed=3`.
-- Green: staged seed `/home/yoon/.cache/seed-stage-namedargs/simple`, sha256 `c370f72ac3d2a6e3`
-  (`.seed-rev` 08e2bbd2f6e, `vulkan,cuda`) gave `passed=4 failed=0`. The fixture runs on
+- Green: staged seed `/home/yoon/.cache/seed-stage-namedargs/simple`, sha256 `9e7b499c4bd9573d`
+  (`.seed-rev` 95b9744ed76, `vulkan,cuda`) gave `passed=4 failed=0`. The fixture runs on
   `engine=cranelift-jit demoted=no`, and every line matches the interpreter.
 - Sweep: 205 specs (74 `jit_*_spec.spl` plus 131 specs that use named method args),
   run before (`eca223acbab18f43`) and after.
   - `bin/simple test` lane (mostly interpreted): 160 to 161 OK, with identical demotion counts.
     The one change is `jit_factory_object_release_spec` (12/3 to 15/0). That comes from the
-    todo 611 seed commits between the baseline rev and this base, not from this fix.
+    todo 611 seed commits between the baseline rev and this base, not from this fix (`b142bc15e76`, the only change to that spec in range).
+- Native: `native-build main.spl --target aarch64-unknown-linux-gnu` with the staged seed prints
+  every fixture line correctly. The baseline fails the same build on the HIR error.
   - `SIMPLE_JIT_SPEC_ENTRY=1` cranelift-jit lane: same as above, and also
     `test/01_unit/compiler/mir/loop_resource_account_v1_spec.spl`. It aborted on the baseline
     (`called unwrap on Err`, rc=134) because `account.reserve(5, blocks: 1, edges: 2, output_bytes: 2)`
     skipped defaulted slots and was bound by position. It now gets 3/7. The remaining 4
     failures are `expect(account.snapshot()).to_equal(observed)` comparing struct POINTERS
-    on the JIT; the interpreter passes 7/7. That is a separate JIT struct-equality gap,
-    not filed here. No other spec changed verdict or demotion count.
+    on the JIT; the interpreter passes 7/7. That is a separate JIT gap, filed as
+    `jit_spec_struct_to_equal_fails_while_eq_true_2026-12-02.md`. No other spec changed verdict or demotion count.
 - Rust: `hir/lower/tests/control_flow_tests.rs`
   (`named_method_args_*`, `positional_before_named_fills_slot_the_name_left_free`).
   `imported_default_metadata_tests::named_call_errors_instead_of_nil_padding` now

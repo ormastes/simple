@@ -262,10 +262,12 @@ and never filled omitted defaults for a named call.
 
 They now go through `bind_named_method_args`, using names from
 `Lowerer::method_param_names` (`Owner.method`, covering local and imported
-impl/class/struct/enum/trait methods). When the receiver's owner is unknown, all
-`*.method` rows must agree, or source order must equal declared order for every
-row; otherwise the call is a lowering error (the JIT demotes; `native-build`
-fails).
+impl/class/struct/enum/trait methods). The owner is looked up as given, then bare
+(module path and generic arguments stripped). Another owner's row is adopted
+only when nothing is recorded for the receiver's owner, every `*.method` row
+agrees, and every slot is filled. Otherwise source order is kept only if it
+equals declared order for every candidate, and anything else is a lowering error
+(the JIT demotes; `native-build` fails).
 
 The binder is now two-pass (named first, then positional), so `f(2, a: 1)` is
 a=1, b=2, as in the interpreter.
