@@ -1,0 +1,70 @@
+Stat-memo spl-tree fingerprint live-key source review (2026-12-01)
+
+Reviewed change: PR #13234 (merge 578504a07f5; commits dbcb009fcba,
+0354573659b, ce571550d7f, 4b7adc043ec, e59d09aab49 — "stat memo for the
+warm-build spl tree fingerprint"), diff of
+src/compiler/80.driver/driver_build/incremental.spl plus the new module
+src/compiler/80.driver/driver_build/spl_tree_fp_memo_v1.spl. That PR was
+merged over a FAILED required check without re-pinning source_bindings.txt,
+which broke the local-cache-formal-source-binding gate for every PR based on
+release/1.0.0 after 578504a07f5; this note is the missing review.
+
+Re-reviewed bindings (Generated/LiveKey.lean, T-K1):
+  native_build_compiler_source_fingerprint   (producer_compiler_src)
+  native_build_spl_tree_fingerprint          (producer_stdlib_src)
+
+What changed:
+- native_build_compiler_source_fingerprint (and the unbound
+  native_build_frontend_source_fingerprint) no longer carry their own copy of
+  the tree walk; both call native_build_spl_tree_fingerprint(root). Checked
+  against the deleted inline bodies: same sorted walk, same
+  "{full}|{size}|{sha256}" manifest rows joined by "\n", same primary value
+  "sha256:{d}n{N}" and fallback "sha256-text:{sha256_text(joined)}n{N}", ""
+  when the root is absent (memoized as before), and pid/time-unique
+  "unfingerprintable-..." for an unlistable dir or unhashable file (not
+  memoized, as before). Only the temp file name differs
+  (build/.spl_tree_fp.<pid>.tmp), which is not part of the value.
+- native_build_spl_tree_fingerprint: in an AOT-native process only, the
+  per-file sha256 of a manifest row may be taken from a stat memo
+  (build/.spl_tree_fp_memo/, spl_tree_fp_memo_v1.spl) instead of hashing the
+  file. The manifest text, and so the fingerprint value, is what a full hash
+  would produce whenever the assumption below holds. The interpreter path
+  always hashes.
+
+NEW ASSUMPTION (not previously part of the live key's trust base):
+  A1 (stat-snapshot content stability). If a regular file's descriptor
+     snapshot (device, inode, size, mtime_ns, ctime_ns) is byte-identical to
+     the one recorded with a digest, and both mtime and ctime are older than
+     the recording walk's reference time minus spl_fp_memo_racy_margin_ns_v1()
+     (the git index "racy" rule; the reference is taken before the walk that
+     read the file), then the file's content equals the content that was
+     hashed. ctime cannot be set from userspace, so mtime-preserving rewrites
+     (touch -r, cp -p, rsync -t) still miss. A1 can fail on file systems with
+     coarse or unreliable ctime, or if the clock moves backwards past the
+     margin.
+  A2 (memo trust). The memo under the build tree's build/ directory is
+     trusted input. Its sidecar sha256 seal protects against corruption and
+     torn writes (any defect discards the whole memo, fail closed); it does
+     not protect against a writer who forges memo + seal together.
+  Scope: A1/A2 apply only to AOT-native processes (process_runtime_is_aot_native_v1).
+
+Soundness: T-K1 (live_key_sound) treats producer_compiler_src /
+producer_stdlib_src as opaque scalars and needs only that equal encodings
+imply equal inputs. Under A1 and A2 the memoized value equals the full-hash
+value, so the encoding is unchanged and T-K1 is preserved. Without A1 a stale
+digest could make two different source trees share a key (stale reuse); that
+is exactly the risk A1 accepts for the ~1.5 s warm-build win
+(doc/08_tracking/bug/spl_fp_memo_parse_fails_only_in_stage2_compiler_2026-11-30.md).
+
+Model impact: no Lean change; LiveKey field list, enc, enc_inj and the
+per-field visibility theorems are unaffected. The trust base gains A1 and A2,
+stated here because Generated/LiveKey.lean is generated and its stated
+assumption (injective framing, collision-resistant digests) does not cover
+them. No cache encoding version, validation policy, or runtime ABI changed.
+
+Residual gap (owner decision, not closed here): the trust rule now carries
+key soundness but is NOT bound — spl_tree_fp_memo_v1.spl
+(spl_fp_memo_distrust_v1, spl_fp_memo_load_v1 and its seal check,
+spl_fp_memo_racy_margin_ns_v1) can change without tripping this gate. It was
+left unbound because the module is still moving (five commits in one day)
+and pinning it now would re-break every PR on the next edit.
