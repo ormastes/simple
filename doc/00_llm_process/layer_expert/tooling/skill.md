@@ -49,10 +49,10 @@ Deny-level static rule `src/compiler/90.tools/lint/rules/extern_simple_name_coll
 (owner decision 2026-12-01: forbid, no precedence rule). Measured on seed
 2452139b6d7fa17e: a bare call to an `extern fn X` binds a top-level Simple
 `fn X` defined ANYWHERE in the program unit (public or private, imported,
-aliased, or never imported; its module only has to be loaded), in both the
-interpreter and the JIT. So the rule checks (1) one module seeing both names and
+aliased, or never imported; its module only has to be loaded): the
+interpreter runs the Simple body, the JIT rejects the call as ambiguous. So the rule checks (1) one module seeing both names and
 (2) a bare extern call anywhere in the linted file's transitive import closure
-while that closure defines a Simple `fn X`. An alias is NOT a fix; rename one
+while that closure defines a Simple `fn X`. Rename one
 side. Imports are read at any indentation; top-level fns under `@when:` count,
 methods never do.
 Traps: static rule files MUST be named `<rule_id>_rule.spl`
@@ -61,9 +61,11 @@ values, so shared mutable state (the reported set) lives on the memo class.
 A library file is checked against its own closure only; a collision assembled
 by an entry point is reported when that entry is linted.
 Baseline: file-level `@allow(extern_simple_name_collision) # reason: ...` (reason on
-the SAME line) in each reporting root, todo_db ids 590-596. Before deleting a
+the SAME line) in each reporting root, todo_db ids 600-606. Before deleting a
 colliding private fn, grep for explicit `use m.{name}` importers (diag.print_raw
 has five) and run `check-private-import-baseline.shs`.
+Limits: host-OS `@when` only; findings land at the importer, not the
+definition; cyclic re-exports are incomplete; `#` inside strings reads as a comment.
 
 ## `@unsafe` call-site lint (2026-12-01)
 

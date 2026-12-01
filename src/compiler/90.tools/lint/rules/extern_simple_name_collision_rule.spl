@@ -8,8 +8,8 @@
 # 2452139b6d7fa17e, a bare call to an extern `X` binds a Simple top-level
 # `fn X` defined ANYWHERE in the same program unit -- public or private,
 # imported, aliased, or never imported at all (its module only has to be
-# loaded) -- in the interpreter (wrong body runs) and the JIT (ambiguous call,
-# or the wrong body). So two scopes are checked, under one code:
+# loaded): the interpreter runs the Simple body, and the JIT rejects the call
+# as ambiguous and falls back to the interpreter. So two scopes are checked, under one code:
 #
 #   1. module scope: one bare name visible in the linted module resolves to both
 #      an extern and a Simple fn (local defs, every `use` form, globs, and hub
@@ -19,7 +19,7 @@
 #      whole program unit when the linted file is an entry point), while some
 #      module of that closure defines a top-level Simple `fn X`.
 #
-# An alias does not fix scope 2; only a rename does. Each module is read the way
+# Rename one side to fix a finding. Each module is read the way
 # the driver's closure scan reads it: inactive `@when`/`@cfg` branches are
 # dropped (`_pp_preprocess_conditionals`), `use` is read at any indentation,
 # `export m.*` / `export m.{..}` re-export module m, and `mod x` loads x. A
@@ -30,6 +30,12 @@
 #
 # Cost: textual line scan, one parse per module per lint unit (memoized),
 # cycle-guarded, depth-bounded. No HIR, no whole-tree walk.
+#
+# Limits: `@when` is evaluated for the host OS only, so a collision that exists
+# only on another target is not seen; a finding lands on the importing module
+# (the call site or the joining import), not on either definition; a binding
+# reached only through a cyclic re-export is cut by the visiting guard and can
+# be missed; `#` inside a string literal is read as the start of a comment.
 
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
 use compiler.tools.lint.lint_rule_api.{LintParamsV1, LintUnit, StaticLintCategory, StaticLintFinding, StaticLintLevel, StaticLintRule, lint_rule_provider_iface, static_lint_rule}
@@ -407,7 +413,7 @@ fn _enc_describe(b: EncBinding) -> text:
     "{kind} at {loc} via {b.via}"
 
 fn _enc_finding(msg: text, name: text, line: i64) -> StaticLintFinding:
-    val hint = "rename the extern or the Simple fn `" + name + "`; an alias does not change which body a bare call binds"
+    val hint = "rename the extern or the Simple fn `" + name + "`"
     StaticLintFinding("extern_simple_name_collision", StaticLintLevel.Deny, StaticLintCategory.Correctness, msg, hint, line, 0)
 
 # Scope 1: one bare name visible in the module is both an extern and a Simple fn.
@@ -590,7 +596,7 @@ fn _enc_unit_scope(root: text, memo: EncMemo) -> [StaticLintFinding]:
                         memo.reported.push(e.name)
                         val s = simple_defs[j]
                         val line = if k == 0: call else: unit.hop_line[k]
-                        out.push(_enc_finding("call to extern `{e.name}` at {_enc_short(path)}:{call} (extern fn at {_enc_short(e.path)}:{e.line}) binds the Simple fn at {_enc_short(s.path)}:{s.line}, which is co-compiled in this unit; the interpreter and the JIT pick the Simple body whether or not it is imported or aliased", e.name, line))
+                        out.push(_enc_finding("call to extern `{e.name}` at {_enc_short(path)}:{call} (extern fn at {_enc_short(e.path)}:{e.line}) binds the Simple fn at {_enc_short(s.path)}:{s.line}, which is co-compiled in this unit; the interpreter runs the Simple body and the JIT rejects the call as ambiguous and falls back to the interpreter", e.name, line))
                     j = j + 1
             k = k + 1
     out
