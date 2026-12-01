@@ -1,0 +1,57 @@
+# Regression spec for JS evaluation semantics (#13171 v2 follow-ups)
+# and JSON tokenizer public exports (#13203).
+
+use std.spec.*
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.runtime.{js_runtime_with_default_logger}
+use std.common.json.{json_tokenize_bounded as pkg_json_tokenize_bounded, json_token_depth_error as pkg_json_token_depth_error}
+use std.common.json.tokenizer.{json_tokenize, json_tokenize_bounded, json_token_depth_error, json_skip_whitespace, json_string_escapes_are_valid, json_number_is_valid, json_unescape_string}
+
+fn eval_js(source: text) -> text:
+    var rt = js_runtime_with_default_logger("js-eval-semantics-regression-spec")
+    match rt.eval(source):
+        Ok(v): js_to_string(v)
+        Err(error): "ERR: {error.message}"
+
+describe "JS evaluation semantics regression":
+    it "short-circuits logical assignment before evaluating RHS or PutValue":
+        expect(eval_js(r"var f = function(){}; var k = 0; f.x &&= (k = 9); ['x' in f, k].join(',')")).to_equal("false,0")
+        expect(eval_js(r"var f = function(){}; f.x = 1; var k = 0; f.x ||= (k = 9); [f.x, k].join(',')")).to_equal("1,0")
+        expect(eval_js(r"var o = {a: 0}; var k = 0; o.a ??= (k = 9); [o.a, k].join(',')")).to_equal("0,0")
+        expect(eval_js(r"var a = [1, 2], i = 0; a[i++] ||= 99; var b = [0, 2], j = 0; b[j++] &&= 99; [a.join(','), i, b.join(','), j].join('|')")).to_equal("1,2|1|0,2|1")
+
+    it "evaluates LHS and throws before RHS in simple, compound, and logical expressions":
+        expect(eval_js(r"var s = 0; function boom(){ throw 'boom'; } try { boom().p = (s = 1); } catch(e) {} s")).to_equal("0")
+        expect(eval_js(r"var s = 0; var o = {}; function boom(){ throw 'boom'; } try { o[boom()] = (s = 1); } catch(e) {} s")).to_equal("0")
+        expect(eval_js(r"var s = 0; function side(){ s = 1; return 2; } try { null.p += side(); } catch(e) {} s")).to_equal("0")
+        expect(eval_js(r"var s = 0; function boom(){ throw 'boom'; } function side(){ s = 1; return 2; } try { boom() || side(); } catch(e) {} try { boom() ?? side(); } catch(e) {} s")).to_equal("0")
+        expect(eval_js(r"var s = 0; function boom(){ throw 'boom'; } function side(){ s = 1; return 2; } try { boom().map(side()); } catch(e) {} try { boom().toString(side()); } catch(e) {} s")).to_equal("0")
+
+    it "supports Error calls without new and multi-level Error subclass instanceof chains":
+        expect(eval_js(r"[typeof Error('x'), Error('x') instanceof Error, Error('x').message, TypeError('t').name, String(RangeError('r'))].join('|')")).to_equal("object|true|x|TypeError|RangeError: r")
+        expect(eval_js(r"var E = TypeError; [E('m').name, E('m').message, Error.call(null, 'c').message, RangeError.apply(null, ['a']).name, SyntaxError.bind(null)('s').name].join('|')")).to_equal("TypeError|m|c|RangeError|SyntaxError")
+        expect(eval_js(r"class Sub extends TypeError {} class Sub2 extends Sub {} var e = new Sub2('m'); [e instanceof Sub2, e instanceof Sub, e instanceof TypeError, e instanceof Error, e.name, e.message, String(e)].join('|')")).to_equal("true|true|true|true|TypeError|m|TypeError: m")
+
+    it "throws TypeError on new arrow/non-constructor and keeps arrow prototype undefined":
+        expect(eval_js(r"var msg = 'no'; try { new (() => 1)(); } catch(e) { msg = String(e); } msg")).to_equal("TypeError: function() {} is not a constructor")
+        expect(eval_js(r"var msg = 'no'; try { new ((() => 1).bind(null))(); } catch(e) { msg = String(e); } msg")).to_equal("TypeError: function() {} is not a constructor")
+        expect(eval_js(r"var msg = 'no'; try { new (123)(); } catch(e) { msg = String(e); } msg")).to_equal("TypeError: 123 is not a constructor")
+        expect(eval_js(r"new (function(x){ this.x = x; })(42).x")).to_equal("42")
+        expect(eval_js(r"var a = () => 1; a.x = 1; [typeof a.prototype, typeof a['prototype'], 'prototype' in a].join(',')")).to_equal("undefined,undefined,false")
+        expect(eval_js(r"function F(){} [typeof F['prototype'], F['prototype'] === F.prototype].join(',')")).to_equal("object,true")
+
+describe "std.common.json.tokenizer pub fn exports":
+    it "exports tokenizer API cleanly without export-outside-init":
+        val toks = json_tokenize("{{\"k\":1}}")
+        expect(toks.len()).to_equal(5)
+        expect(toks[0].1).to_equal("{{")
+        expect(json_token_depth_error(toks, 4)).to_equal("")
+        val bres = json_tokenize_bounded("{{\"k\":true}}", 64, 16)
+        expect(bres.0).to_equal(true)
+        val pkg_bres = pkg_json_tokenize_bounded("{{\"k\":true}}", 64, 16)
+        expect(pkg_bres.0).to_equal(true)
+        expect(pkg_json_token_depth_error(toks, 4)).to_equal("")
+        expect(json_skip_whitespace(" \tx", 0)).to_equal(2)
+        expect(json_string_escapes_are_valid("a\\nb")).to_equal(true)
+        expect(json_number_is_valid("42")).to_equal(true)
+        expect(json_unescape_string("hi\\n")).to_equal("hi\n")
