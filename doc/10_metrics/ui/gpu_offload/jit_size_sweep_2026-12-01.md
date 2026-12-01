@@ -75,3 +75,26 @@ Filed: `doc/08_tracking/bug/vulkan_readback_host_mirror_copy_dominates_4k_2026-1
   presented on the device) is the next perf item, ahead of any GPU kernel work.
 - CUDA's 2D lane is 3-17x slower than software at every size; its per-op
   launch/sync cost was not split here.
+
+## Update 2026-12-01: readback fixed in the backend
+
+`doc/08_tracking/bug/vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`
+(fix, ownership rule and full before/after). The attribution above was
+incomplete: the time was not the copy loop but the two FRESH frame-sized
+arrays per readback (66 MB each at 4K; a fresh one costs 2-340 ms to map on a
+busy host, a reused one ~2 ms). The backend now makes one, hands it to the
+caller, and seeds its mirror in place.
+
+`test/05_perf/graphics_2d/vulkan_readback_large_frame_perf_spec.spl`, same seed
+(`fde4833268c47bdf`), JIT, 4 runs with lane order alternated, frames released
+by the caller, 0 px and `device_readback` on every frame:
+
+| size | software (fastest frame) | vulkan median | cuda_vulkan median |
+|---|---|---|---|
+| 1920x1080 | 8.2-9.8 ms | 3.7-4.4 ms (0.38-0.53x) | 2.7 ms |
+| 3840x2160 | 31.3-51.0 ms | 9.2-10.8 ms (0.19-0.32x) | 7.4-10.1 ms |
+
+So the crossover is gone for a caller that releases its frames: Vulkan and
+cuda_vulkan beat software at every size from 512x512 to 4K. A caller that
+keeps every frame still pays one fresh mapping per readback (4K: 29-344 ms,
+software 66-760 ms in the same runs) -- open item in the bug record.
