@@ -2366,7 +2366,7 @@ impl Lowerer {
                         args: vec![
                             slot.clone(),
                             HirExpr {
-                                kind: HirExprKind::Integer(self.enum_runtime_id_for_pattern(name, variant)),
+                                kind: HirExprKind::Integer(self.enum_runtime_id_for_slot_pattern(slot_ty, name, variant)),
                                 ty: TypeId::I64,
                             },
                             HirExpr {
@@ -2918,6 +2918,27 @@ impl Lowerer {
         match self.module.types.get(subject_ty) {
             Some(HirType::Enum { name, .. }) => i64::from(crate::codegen::shared::enum_runtime_type_id(name)),
             _ => 0,
+        }
+    }
+
+    /// Enum id for a pattern nested in a payload slot. The slot's static
+    /// type wins when it is an enum declaring the variant: a co-compiled
+    /// enum is registered under its flattened owner name
+    /// (`__spl_flat_<module>__JsValue`) and values carry that id, while the
+    /// pattern spells the bare name, whose hash matches no such value
+    /// (bug seed_jit_nested_enum_pattern_miss_2026-12-01).
+    fn enum_runtime_id_for_slot_pattern(&self, slot_ty: TypeId, enum_name: &str, variant_name: &str) -> i64 {
+        match self.module.types.get(slot_ty) {
+            Some(HirType::Enum { name, variants, .. })
+                if variants.iter().any(|(v, _)| v == variant_name)
+                    && (enum_name.is_empty()
+                        || enum_name == "_"
+                        || name == enum_name
+                        || (name.starts_with("__spl_flat_") && name.ends_with(&format!("__{enum_name}")))) =>
+            {
+                self.enum_runtime_id_for_type(slot_ty)
+            }
+            _ => self.enum_runtime_id_for_pattern(enum_name, variant_name),
         }
     }
 
