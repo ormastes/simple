@@ -870,11 +870,13 @@ fn package_bare_export_definers(module_path: &Path, items: &[Node]) -> Option<Rc
             sources.push(None);
             continue;
         };
-        // A glob re-export line makes the heuristic accept any name.
+        // A glob re-export line makes the heuristic accept any name; such a
+        // sibling is still scanned below, so its OWN definitions count.
         if source.contains(".*") && source_might_define_requested_symbol(&source, &["\u{1}".to_string()]) {
             matches_any.push(index);
             glob_reexport_sources.insert(index, glob_reexport_target_sources(path, &source));
-        } else {
+        }
+        {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut in_triple_quote = false;
             for line in source.lines() {
@@ -915,9 +917,11 @@ fn package_bare_export_definers(module_path: &Path, items: &[Node]) -> Option<Rc
         // modules it globs might define `name`. It used to be a candidate for
         // EVERY name, so one `pub use abi.*` sibling made the package's bare
         // `export file_exists` resolve to nothing (fail-closed: ambiguous).
-        // Unknown targets stay candidates for every name.
+        // Unknown targets stay candidates for every name. A sibling that
+        // defines `name` itself is already in `all` from the line scan.
         let wanted_one = [name.clone()];
-        all.extend(matches_any.iter().copied().filter(|index| {
+        let own = all.clone();
+        all.extend(matches_any.iter().copied().filter(|index| !own.contains(index)).filter(|index| {
             match glob_reexport_sources.get(index) {
                 Some(Some(targets)) => targets
                     .iter()

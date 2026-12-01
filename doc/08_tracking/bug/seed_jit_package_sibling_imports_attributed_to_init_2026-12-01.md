@@ -40,8 +40,11 @@ the next one.
    (`linux_installed_supervisor_abi_v1`, `retained_file`,
    `windows_stdin_command_abi_v1`), so its bare `export file_exists` (sole
    definer `file_ops.spl`) recorded no edge. Fix: such a sibling is a candidate
-   only when one of its glob targets might define the name; an unresolvable
-   target keeps it a candidate for every name (fail-closed).
+   when it defines the name itself (the same column-0 scan as any sibling)
+   or one of its glob targets might define it; an unresolvable target keeps
+   it a candidate for every name (fail-closed). (The first version checked
+   only the glob targets, so a glob sibling's own definition was dropped and
+   the JIT bound a second definer the interpreter did not run.)
 3. `fs/path.spl` (both twins) called `shell`, `env_get`, `dir_create`,
    `file_write`, `file_read_text` and `file_copy` without importing them.
    Fixed in `src/lib` by importing them (`file_copy` from its owner
@@ -59,8 +62,10 @@ under their own module).
 - Rust: `hir::lower::tests::package_init_reexport_tests`
   (`package_sibling_imports_are_recorded_under_the_sibling`,
   `glob_reexporting_sibling_does_not_shadow_the_real_definer`,
-  `glob_reexporting_sibling_that_may_define_the_name_stays_ambiguous`), red
-  with the two loader changes disabled.
+  `glob_reexporting_sibling_that_may_define_the_name_stays_ambiguous`,
+  `glob_reexporting_sibling_that_defines_the_name_itself_stays_ambiguous`,
+  `glob_reexporting_sibling_that_defines_the_name_itself_is_the_definer`), red
+  with the loader changes disabled.
 - Spec: `test/01_unit/os/compositor/host_compositor_jit_entry_spec.spl`
   (JIT only): red on seed `db800f2d82523104` (interpreter fallback), green on the
   staged seed, pixels equal to the interpreter's.

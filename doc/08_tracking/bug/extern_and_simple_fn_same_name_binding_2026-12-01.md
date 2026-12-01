@@ -5,7 +5,7 @@ symbol unit-wide). Worked around for the one product site.
 
 ## Repro
 
-`test/fixtures/jit_glob_extern_reexport/`: `abi.spl` declares
+Repro (fixture not kept; recreate from this description): `abi.spl` declares
 `extern fn getpid() -> i32` and `export getpid`; `user.spl` does `use abi.*`
 and calls `getpid()`; `wrap_a.spl` / `wrap_b.spl` define Simple
 `pub fn getpid() -> i64` returning 777 / 778; `main.spl` imports all three.

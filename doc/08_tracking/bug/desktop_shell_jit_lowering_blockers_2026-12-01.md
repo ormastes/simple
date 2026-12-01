@@ -27,11 +27,9 @@ which are NOT trait methods (3 of the 16 implementors define them, in the class
 body). Under the JIT that fails at run time:
 `Function 'CompositorBackend.get_pixel_buffer' not found`. A design is needed:
 a pixel-buffer capability trait (`as_pixel_buffer() -> T?`, like
-`as_glass_capable()`), implemented in `impl` blocks. Note: a trait method
-implemented only in a CLASS BODY (not the `impl` block) core-dumps the JIT
-when dispatched through the trait (probe: trait `Back` with `get_px` defined in
-`class A:` and called as `b.get_px()` on `b: Back`); moving it into the `impl`
-block works.
+`as_glass_capable()`), implemented in `impl` blocks: a trait method defined
+only in a class body core-dumps the JIT
+(`seed_jit_trait_method_in_class_body_segv_2026-12-01.md`).
 
 ## Everything else that fails (diagnostic build, each error logged, unit continued)
 
