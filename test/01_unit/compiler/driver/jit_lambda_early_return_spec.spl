@@ -12,11 +12,12 @@
 # `rt_bdd_it_end`, so a `return` there left `main` (same trap) instead of the
 # example.
 #
-# Fixtures: test/fixtures/jit_lambda_early_return/{main.spl,it_early_return.spl}.
+# Fixtures: test/fixtures/jit_lambda_early_return/{main.spl,it_early_return.spl,it_loop_release.spl}.
 #
 # @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
 # @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_async.rs
 # @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/array_move.rs
 
 use std.spec
 use std.spec.step
@@ -71,3 +72,20 @@ describe "early return inside a lambda body":
         expect(result.stdout).to_contain("lambda-in-it=4")
         expect(result.stdout).to_contain("next example ran")
         expect(result.stdout).to_contain("executed on cranelift-jit: 4 passed, 0 failed")
+
+    it "does not double-free a class local an it-return skipped, in a loop":
+        # The inlined example's `return` jumps past `val b = Pt(...)`, so the
+        # loop body's block-end release must not free `b`'s slot (it still
+        # holds the previous iteration's, already freed, instance). Without
+        # SIMPLE_MEM_HARDEN glibc aborts ("double free detected in tcache 2");
+        # HARDEN's quarantine refuses a double free silently, so the plain run
+        # is the one that proves it, and the HARDEN run must stay green.
+        step("Run the loop fixture on the JIT spec entry, plain and with SIMPLE_MEM_HARDEN=1")
+        val plain = _ler_run("it_loop_release.spl", "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_MEM_HARDEN=0")
+        expect(plain.stdout).to_contain("exit=0")
+        expect(plain.stdout).to_not_contain("double free")
+        expect(plain.stdout).to_contain("loop-release done")
+        expect(plain.stdout).to_contain("executed on cranelift-jit: 401 passed, 0 failed")
+        val hardened = _ler_run("it_loop_release.spl", "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_SPEC_ENTRY=1 SIMPLE_MEM_HARDEN=1")
+        expect(hardened.stdout).to_contain("exit=0")
+        expect(hardened.stdout).to_contain("executed on cranelift-jit: 401 passed, 0 failed")
