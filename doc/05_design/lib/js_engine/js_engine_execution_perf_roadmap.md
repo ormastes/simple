@@ -198,11 +198,12 @@ Measured in one process per run, both tiers on the same scripts, seed `f43f68c21
 The instruction loop costs about 0.2 µs per instruction, which is the next thing to cut: it is a chain of comparisons over six array reads per instruction.
 Recursive calls gain little because each call still allocates its register array and argument list.
 
-One difference from the tree-walker, toward Chromium:
+Two differences from the tree-walker, both toward Chromium:
 
+- An assignment to an undeclared name inside a compiled function creates a global. The tree-walker defines it in the function's frame (todo 598).
 - Sixty nested calls of a body with a deep expression return their value; the tree-walker runs out of nesting depth and throws a RangeError. `js_call_depth_spec` now pins each tier.
 
-An assignment to an undeclared name inside a function now creates a global on both tiers (todo 598, closed): the tree-walker's `EnvironmentStack.set_var` used to define it in the function's frame. Bodies the async/generator parser marks with a `__simple_coroutine:` directive are never compiled, so they still return a Promise or a generator.
+The tier is **off by default** (`js_bytecode_cache_new` sets `enabled: false`; a caller turns it on through `interpreter.bytecode.enabled`) until todo 598 is fixed: the first difference makes a program's answer depend on whether a function happened to compile. Fixing it in the walker is not a one-line `set_var` change, because the walker does not hoist `var`; making an unresolved assignment global would leak `function f(){ x = 1; return x; var x; }` to the global object. Bodies the async/generator parser marks with a `__simple_coroutine:` directive are never compiled (`js_bc_coroutine_body`), so they keep returning a Promise or a generator.
 
 Spec: `test/01_unit/lib/nogc_sync_mut/js/engine/js_bytecode_tier_spec.spl`, 16 cases. Each script runs on both tiers; the case fails if the results differ, and it also checks how many functions were compiled, so a silently rejected function is caught.
 Still missing from the safety net: running every conformance script on both tiers (todo 597).
