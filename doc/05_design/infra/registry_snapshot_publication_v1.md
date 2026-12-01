@@ -50,16 +50,23 @@ hosting check between these steps. The caller supplies a preselected client
 binding with the same registry and role keys as the independent approval.
 The verifier rebuilds the signed plan, then reads its immutable set from that
 exact HTTPS endpoint using the client transport. Each response must match its
-required media type, byte length and SHA-256. A detached signature's filename
-uses the digest of its signed document. Its verification uses the digest of
-the signature bytes. A single monotonic budget covers planning and reads, and
-each request is capped at the bounded client deadline.
+required media type, byte length and SHA-256. The reader requires status 200,
+explicit `Content-Length`, `Connection: close`, and identity bytes with no
+`Content-Encoding`, `Transfer-Encoding`, or redirect. Qualify the selected
+provider's actual serving responses before enabling public installs. A
+detached signature's filename uses the digest of its signed document. Its
+verification uses the digest of the signature bytes. A single monotonic
+budget covers planning and reads, and each request is capped at the bounded
+client deadline.
 
 Run this check after immutable writes. The check returns the verified plan
 for the hosted publisher, which still owns the fresh authorization, expiry
 and compare-and-exchange checks immediately before advancing the pointer.
-This check neither writes objects nor advances the pointer. Hosted deployment
-must demonstrate that the serving endpoint exposes these exact bytes.
+The plan is ordinary data. The publisher must obtain it from this check in
+the same operation and rely on immutable serving storage to preserve the
+checked dependencies through activation. This check neither writes objects
+nor advances the pointer. Hosted deployment must demonstrate that the serving
+endpoint exposes these exact bytes.
 
 The CAS expectation includes registry, generation, snapshot digest, policy
 revision, denial-content digest and the canonical immutable-object-set digest.
