@@ -386,15 +386,18 @@ impl JsInterpreter:
             JsStatement.ExprStmt(expr):
                 return self._co_leaf(expr, env)
             JsStatement.VarDecl(name, init):
-                return self._co_decl(name, init, env)
+                return self._co_decl(name, init, self.env_stack.var_scope(env), env)
+            JsStatement.VarHoist(names):
+                self.exec_var_hoist(names, env)
+                return SIG_OK
             JsStatement.LetDecl(name, init):
-                return self._co_decl(name, init, env)
+                return self._co_decl(name, init, env, env)
             JsStatement.ConstDecl(name, init):
-                return self._co_decl(name, init, env)
+                return self._co_decl(name, init, env, env)
             JsStatement.DestructVarDecl(pattern, init, kind):
                 val sig = self._co_leaf(init, env)
                 if not self._co_stop(sig):
-                    self._bind_pattern(pattern, self.co_leaf_value, env)
+                    self._bind_pattern(pattern, self.co_leaf_value, if kind == "var": self.env_stack.var_scope(env) else: env)
                 return sig
             JsStatement.Return(value):
                 # `return x` in an async generator is `return await x`.
@@ -426,7 +429,7 @@ impl JsInterpreter:
                 if self._co_resuming():
                     block_env = self._co_take_frame().env
                 elif _co_has_lexical(stmts):
-                    block_env = self.env_stack.create_env(env)
+                    block_env = self.env_stack.create_block_env(env)
                 val sig = self._co_list(stmts, block_env)
                 if sig == SIG_SUSPEND:
                     self._co_push(JsCoFrame.at(0, block_env))
@@ -448,10 +451,12 @@ impl JsInterpreter:
                         self.co_error = e
                         return SIG_ERROR
 
-    me _co_decl(name: text, init: JsExpression, env: i64) -> i64:
+    # Evaluate `init` in `env` and bind `name` in `target` (the var scope for
+    # `var`, `env` itself for let/const).
+    me _co_decl(name: text, init: JsExpression, target: i64, env: i64) -> i64:
         val sig = self._co_leaf(init, env)
         if not self._co_stop(sig):
-            self.env_stack.define_var(env, name, self.co_leaf_value)
+            self.env_stack.define_var(target, name, self.co_leaf_value)
         sig
 
     me _co_if(cond: JsExpression, then_body: [JsStatement], else_body: [JsStatement], env: i64) -> i64:
@@ -470,7 +475,7 @@ impl JsInterpreter:
                 return sig
             phase = if is_truthy(self.co_leaf_value): 1 else: 2
             val chosen = if phase == 1: then_body else: else_body
-            branch_env = if _co_has_lexical(chosen): self.env_stack.create_env(env) else: env
+            branch_env = if _co_has_lexical(chosen): self.env_stack.create_block_env(env) else: env
         val body = if phase == 1: then_body else: else_body
         val sig = self._co_list(body, branch_env)
         if sig == SIG_SUSPEND:
@@ -504,7 +509,7 @@ impl JsInterpreter:
     me _co_while(cond: JsExpression, body: [JsStatement], env: i64) -> i64:
         val needs_loop_env = _co_has_lexical(body)
         var phase = 0
-        var loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
+        var loop_env = if needs_loop_env: self.env_stack.create_block_env(env) else: env
         if self._co_resuming():
             val f = self._co_take_frame()
             phase = f.index
@@ -520,7 +525,7 @@ impl JsInterpreter:
                 if not is_truthy(self.co_leaf_value):
                     return SIG_OK
                 phase = 1
-                loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
+                loop_env = if needs_loop_env: self.env_stack.create_block_env(env) else: env
             val sig = self._co_list(body, loop_env)
             if sig == SIG_SUSPEND:
                 self._co_push(JsCoFrame.at(1, loop_env))
@@ -551,7 +556,7 @@ impl JsInterpreter:
                     JsStatement.Block(stmts): _co_has_lexical(stmts)
                     _: _co_is_lexical(init_stmt)
                 if lexical:
-                    for_env = self.env_stack.create_env(env)
+                    for_env = self.env_stack.create_block_env(env)
         if phase == 0:
             if val Some(init_stmt) = init:
                 val sig = match init_stmt:
@@ -574,7 +579,7 @@ impl JsInterpreter:
                         return sig
                     if not is_truthy(self.co_leaf_value):
                         return SIG_OK
-                iter_env = if needs_iter_env: self.env_stack.create_env(for_env) else: for_env
+                iter_env = if needs_iter_env: self.env_stack.create_block_env(for_env) else: for_env
                 phase = 2
             if phase == 2:
                 val sig = self._co_list(body, iter_env)
@@ -636,7 +641,7 @@ impl JsInterpreter:
                 return sig
             if self._co_stop(sig):
                 return sig
-            holder_env = self.env_stack.create_env(env)
+            holder_env = self.env_stack.create_block_env(env)
             val iterable_value = self.co_leaf_value
             var from_sync = false
             if is_await:
@@ -668,7 +673,7 @@ impl JsInterpreter:
                     return SIG_OK
                 val item = self.object_store.get_by_index(array_id, index)
                 index = index + 1
-                body_env = self.env_stack.create_env(holder_env)
+                body_env = self.env_stack.create_block_env(holder_env)
                 self.env_stack.define_var(body_env, binding, item)
                 phase = 2
             elif phase == 1 and is_await and from_sync:
@@ -711,7 +716,7 @@ impl JsInterpreter:
                     if to_boolean(self.get_object_property(result_id, "done")):
                         return SIG_OK
                     item = self.get_object_property(result_id, "value")
-                body_env = self.env_stack.create_env(holder_env)
+                body_env = self.env_stack.create_block_env(holder_env)
                 self.env_stack.define_var(body_env, binding, item)
                 phase = 2
             val sig = self._co_list(body, body_env)
@@ -838,7 +843,7 @@ impl JsInterpreter:
             phase = resumed.index
             phase_env = resumed.env
         if phase == 0:
-            val try_env = if phase_env >= 0: phase_env else: self.env_stack.create_env(env)
+            val try_env = if phase_env >= 0: phase_env else: self.env_stack.create_block_env(env)
             val sig = self._co_list(try_body, try_env)
             if sig == SIG_SUSPEND:
                 self._co_push(JsCoFrame.at(0, try_env))
@@ -854,7 +859,7 @@ impl JsInterpreter:
                     self.control_thrown = false
                     val caught = self.thrown_value
                     self.thrown_value = JsValue.Undefined
-                    catch_env = self.env_stack.create_env(env)
+                    catch_env = self.env_stack.create_block_env(env)
                     if catch_param != "":
                         self.env_stack.define_var(catch_env, catch_param, caught)
                 val sig = self._co_list(catch_body, catch_env)
@@ -892,7 +897,7 @@ impl JsInterpreter:
             self.control_return = false
             self.control_break = false
             self.control_continue = false
-            finally_env = self.env_stack.create_env(env)
+            finally_env = self.env_stack.create_block_env(env)
         val sig = self._co_list(finally_body, finally_env)
         if sig == SIG_SUSPEND:
             var f = JsCoFrame.at(2, finally_env)
@@ -1013,7 +1018,7 @@ impl JsInterpreter:
             val step_id = _get_obj_id(step)
             if step_id < 0 or to_boolean(self.get_object_property(step_id, "done")):
                 return Ok(result)
-            val iter_env = self.env_stack.create_env(env)
+            val iter_env = self.env_stack.create_block_env(env)
             self.env_stack.define_var(iter_env, binding, self.get_object_property(step_id, "value"))
             var bi = 0
             while bi < body.len():

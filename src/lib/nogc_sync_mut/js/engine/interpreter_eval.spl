@@ -28,6 +28,35 @@ fn _js_is_host_object_name(name: text) -> bool:
         or name == "navigator" or name == "chrome" or name == "sessionStorage"
         or name == "localStorage")
 
+# Standard ECMAScript and web-platform global names. An unresolved read of
+# one of these is an engine gap (a builtin this interpreter, or this host
+# setup, does not provide): it stays a warning and reads undefined. Any
+# other unresolved name is undeclared script code and throws ReferenceError.
+val JS_KNOWN_GLOBAL_NAMES: [text] = [
+    "Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "EvalError", "URIError", "AggregateError",
+    "Array", "Object", "Function", "String", "Number", "Boolean", "Symbol", "BigInt", "Math", "JSON", "Date",
+    "RegExp", "Map", "Set", "WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry", "Promise", "Proxy",
+    "Reflect", "Intl", "Atomics", "SharedArrayBuffer", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array",
+    "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array",
+    "Float64Array", "BigInt64Array", "BigUint64Array", "globalThis", "eval", "parseInt", "parseFloat",
+    "isNaN", "isFinite", "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "escape",
+    "unescape", "console", "window", "self", "document", "navigator", "location", "history", "screen",
+    "localStorage", "sessionStorage", "fetch", "XMLHttpRequest", "queueMicrotask", "structuredClone",
+    "setInterval", "clearInterval", "atob", "btoa", "performance", "crypto", "TextEncoder", "TextDecoder",
+    "URL", "URLSearchParams", "Blob", "File", "FileReader", "FormData", "Headers", "Request", "Response",
+    "AbortController", "AbortSignal", "Event", "CustomEvent", "EventTarget", "Node", "Element",
+    "HTMLElement", "Text", "DocumentFragment", "MutationObserver", "ResizeObserver", "IntersectionObserver",
+    "getComputedStyle", "matchMedia", "WebAssembly", "Worker", "MessageChannel", "BroadcastChannel",
+    "WebSocket", "Image", "Audio", "CSS", "alert", "confirm", "prompt", "postMessage", "addEventListener",
+    "removeEventListener", "dispatchEvent", "global", "module", "exports", "require", "process", "Buffer"
+]
+
+fn _js_is_known_global_name(name: text) -> bool:
+    for known in JS_KNOWN_GLOBAL_NAMES:
+        if known == name:
+            return true
+    false
+
 impl JsInterpreter:
     # ── JsExpression evaluation ────────────────────────────────────────────
 
@@ -141,7 +170,13 @@ impl JsInterpreter:
                     return self._nest_out(Ok(self._js_builtin_ctor(name)), 2)
                 if not self.node_compat_enabled and (name == "require" or name == "process" or name == "Buffer"):
                     return self._nest_out(Err(js_script_error("ReferenceError: {name} is not defined")), 2)
-                self.logger.warn("ReferenceError: {name} is not defined")
+                if _js_is_known_global_name(name):
+                    self.logger.warn("ReferenceError: {name} is not defined")
+                    return self._nest_out(Ok(JsValue.Undefined), 2)
+                # Every `var` is hoisted, so an unresolvable name is undeclared:
+                # a catchable ReferenceError, as in Chromium (typeof excepted).
+                self.thrown_value = JsValue.String(v: "ReferenceError: {name} is not defined")
+                self.control_thrown = true
                 return self._nest_out(Ok(JsValue.Undefined), 2)
             JsExpression.Binary(op, left, right):
                 return self._nest_out(self.eval_binary(op, left, right, env), 2)
@@ -793,6 +828,11 @@ impl JsInterpreter:
                     # runtime init (`typeof require + ...`) fails.
                     match self.eval_expression(operand, env):
                         Ok(v):
+                            if self.control_thrown:
+                                # An undeclared name: typeof gives "undefined".
+                                self.control_thrown = false
+                                self.thrown_value = JsValue.Undefined
+                                return Ok(JsValue.String(v: "undefined"))
                             # Constructors modeled as namespace objects still
                             # report "function" per spec.
                             if name == "Promise" and typeof_value(v) == "object":

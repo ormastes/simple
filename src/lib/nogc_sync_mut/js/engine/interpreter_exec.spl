@@ -24,6 +24,14 @@ fn _stmt_is_lexical_decl(stmt: JsStatement) -> bool:
         JsStatement.LabeledStmt(_, body): _stmt_is_lexical_decl(body)
         _: false
 
+# A `for (var k in/of ...)` body: the parser starts it with VarHoist([k]).
+fn _js_for_var_head(binding: text, body: [JsStatement]) -> bool:
+    if body.len() == 0:
+        return false
+    match body[0]:
+        JsStatement.VarHoist(names): names.len() == 1 and names[0] == binding
+        _: false
+
 fn _stmts_have_lexical_decl(stmts: [JsStatement]) -> bool:
     var i = 0
     val n = stmts.len()
@@ -89,7 +97,10 @@ impl JsInterpreter:
         self.js_nesting = self.js_nesting + 2
         match stmt:
             JsStatement.VarDecl(name, init):
-                return self._nest_out(self.exec_var_decl(name, init, env), 2)
+                return self._nest_out(self.exec_var_stmt(name, init, env), 2)
+            JsStatement.VarHoist(names):
+                self.exec_var_hoist(names, env)
+                return self._nest_out(Ok(JsValue.Undefined), 2)
             JsStatement.ExprStmt(expr):
                 return self._nest_out(self.eval_expression(expr, env), 2)
             JsStatement.Return(value):
@@ -101,7 +112,7 @@ impl JsInterpreter:
             JsStatement.For(init, cond, update, body):
                 return self._nest_out(self.exec_for(init, cond, update, body, env), 2)
             JsStatement.Block(stmts):
-                val block_env = if _stmts_have_lexical_decl(stmts): self.env_stack.create_env(env) else: env
+                val block_env = if _stmts_have_lexical_decl(stmts): self.env_stack.create_block_env(env) else: env
                 var result = JsValue.Undefined
                 var idx = 0
                 val slen = stmts.len()
@@ -136,22 +147,50 @@ impl JsInterpreter:
             JsStatement.ConstDecl(name, init):
                 return self._nest_out(self.exec_var_decl(name, init, env), 2)
             JsStatement.DestructVarDecl(pattern, init, kind):
-                return self._nest_out(self.exec_destruct_decl(pattern, init, env), 2)
+                return self._nest_out(self.exec_destruct_decl(pattern, init, kind, env), 2)
             JsStatement.DoWhile(cond, body):
                 return self._nest_out(self.exec_do_while(cond, body, env), 2)
             JsStatement.LabeledStmt(label, body):
                 return self._nest_out(self.exec_statement(body, env), 2)
 
-    # Variable declaration
+    # `var name = init`: the binding lives in the var scope (the function,
+    # module or global frame), already declared there by the VarHoist the
+    # parser put at the start of the body.
+    me exec_var_stmt(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        val value = self.eval_expression(init, env)?
+        self.env_stack.define_var(self.env_stack.var_scope(env), name, value)
+        Ok(value)
+
+    # Declare each hoisted `var` name as undefined in the var scope unless it
+    # is already bound there: a parameter, an earlier value, or (in the
+    # global frame) a builtin global.
+    me exec_var_hoist(names: [text], env: i64):
+        val scope = self.env_stack.var_scope(env)
+        if scope != self.global_env:
+            self.env_stack.declare_absent(scope, names)
+            return
+        for name in names:
+            if self.lookup_global_value(name).is_none():
+                self.env_stack.define_var(scope, name, JsValue.Undefined)
+
+    # Bind a for-in/of loop variable for one iteration. A `var` head
+    # (var_head) also writes the function-scoped binding, which outlives the
+    # loop.
+    me _bind_loop_var(iter_env: i64, env: i64, binding: text, var_head: bool, value: JsValue):
+        self.env_stack.define_var(iter_env, binding, value)
+        if var_head:
+            self.env_stack.define_var(self.env_stack.var_scope(env), binding, value)
+
+    # let/const declaration (block-scoped: the current env)
     me exec_var_decl(name: text, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
         self.env_stack.define_var(env, name, value)
         Ok(value)
 
     # Destructuring declaration: const {a, b} = obj; const [x, y] = arr
-    me exec_destruct_decl(pattern: JsExpression, init: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+    me exec_destruct_decl(pattern: JsExpression, init: JsExpression, kind: text, env: i64) -> JsBrowserResult<JsValue>:
         val value = self.eval_expression(init, env)?
-        self._bind_pattern(pattern, value, env)
+        self._bind_pattern(pattern, value, if kind == "var": self.env_stack.var_scope(env) else: env)
         Ok(value)
 
     me _bind_pattern(pattern: JsExpression, value: JsValue, env: i64):
@@ -215,7 +254,7 @@ impl JsInterpreter:
         var should_exit = false
         val needs_loop_env = _stmts_have_lexical_decl(body)
         while cont:
-            val loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
+            val loop_env = if needs_loop_env: self.env_stack.create_block_env(env) else: env
             var bi = 0
             while bi < body.len():
                 result = self.exec_statement(body[bi], loop_env)?
@@ -241,7 +280,7 @@ impl JsInterpreter:
         val cond_val = self.eval_expression(cond, env)?
         var result = JsValue.Undefined
         if is_truthy(cond_val):
-            val then_env = if _stmts_have_lexical_decl(then_body): self.env_stack.create_env(env) else: env
+            val then_env = if _stmts_have_lexical_decl(then_body): self.env_stack.create_block_env(env) else: env
             var i = 0
             val len = then_body.len()
             while i < len:
@@ -251,7 +290,7 @@ impl JsInterpreter:
                 i = i + 1
         else:
             if else_body.len() > 0:
-                val else_env = if _stmts_have_lexical_decl(else_body): self.env_stack.create_env(env) else: env
+                val else_env = if _stmts_have_lexical_decl(else_body): self.env_stack.create_block_env(env) else: env
                 var i = 0
                 val len = else_body.len()
                 while i < len:
@@ -270,7 +309,7 @@ impl JsInterpreter:
             val cond_val = self.eval_expression(cond, env)?
             if not is_truthy(cond_val):
                 break
-            val loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
+            val loop_env = if needs_loop_env: self.env_stack.create_block_env(env) else: env
             var i = 0
             val len = body.len()
             while i < len:
@@ -301,7 +340,7 @@ impl JsInterpreter:
                     self.exec_statement(s, env)?
             _:
                 self.exec_statement(init, env)?
-        val for_env = if _stmt_is_lexical_decl(init): self.env_stack.create_env(env) else: env
+        val for_env = if _stmt_is_lexical_decl(init): self.env_stack.create_block_env(env) else: env
         val needs_iter_env = _stmts_have_lexical_decl(body)
 
         var result = JsValue.Undefined
@@ -310,7 +349,7 @@ impl JsInterpreter:
             val cond_val = self.eval_expression(cond, for_env)?
             if not is_truthy(cond_val):
                 break
-            val iter_env = if needs_iter_env: self.env_stack.create_env(for_env) else: for_env
+            val iter_env = if needs_iter_env: self.env_stack.create_block_env(for_env) else: for_env
             var i = 0
             val len = body.len()
             while i < len:
@@ -349,7 +388,7 @@ impl JsInterpreter:
 
     # Try/catch/finally
     me exec_try_catch(try_body: [JsStatement], catch_param: text, catch_body: [JsStatement], finally_body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
-        val try_env = self.env_stack.create_env(env)
+        val try_env = self.env_stack.create_block_env(env)
         var result = JsValue.Undefined
 
         # Execute try body
@@ -368,7 +407,7 @@ impl JsInterpreter:
             self.control_thrown = false
             val caught_value = self.thrown_value
             self.thrown_value = JsValue.Undefined
-            val catch_env = self.env_stack.create_env(env)
+            val catch_env = self.env_stack.create_block_env(env)
             if catch_param != "":
                 self.env_stack.define_var(catch_env, catch_param, caught_value)
             var ci = 0
@@ -393,7 +432,7 @@ impl JsInterpreter:
             self.control_return = false
             self.control_break = false
             self.control_continue = false
-            val finally_env = self.env_stack.create_env(env)
+            val finally_env = self.env_stack.create_block_env(env)
             var fi = 0
             val flen = finally_body.len()
             while fi < flen:
@@ -430,7 +469,7 @@ impl JsInterpreter:
                     # default clause
                     matched = true
             if matched:
-                val case_env = self.env_stack.create_env(env)
+                val case_env = self.env_stack.create_block_env(env)
                 var si = 0
                 val slen = sc.consequent.len()
                 while si < slen:
@@ -456,6 +495,7 @@ impl JsInterpreter:
 
     # For-in loop: iterate object keys
     me exec_for_in(binding: text, object: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val var_head = _js_for_var_head(binding, body)
         val obj_val = self.eval_expression(object, env)?
         var result = JsValue.Undefined
         var should_exit = false
@@ -467,8 +507,8 @@ impl JsInterpreter:
                 while i < len:
                     val prop = obj.properties[i]
                     if prop.enumerable:
-                        val iter_env = self.env_stack.create_env(env)
-                        self.env_stack.define_var(iter_env, binding, JsValue.String(v: prop.key))
+                        val iter_env = self.env_stack.create_block_env(env)
+                        self._bind_loop_var(iter_env, env, binding, var_head, JsValue.String(v: prop.key))
                         var bi = 0
                         val blen = body.len()
                         while bi < blen:
@@ -495,6 +535,7 @@ impl JsInterpreter:
 
     # For-of loop: iterate array elements
     me exec_for_of(binding: text, iterable: JsExpression, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val var_head = _js_for_var_head(binding, body)
         val iter_val = self.eval_expression(iterable, env)?
         var result = JsValue.Undefined
         var should_exit = false
@@ -504,8 +545,8 @@ impl JsInterpreter:
                 var i = 0
                 while i < arr_len:
                     val elem_val = self.object_store.get_by_index(id, i)
-                    val iter_env = self.env_stack.create_env(env)
-                    self.env_stack.define_var(iter_env, binding, elem_val)
+                    val iter_env = self.env_stack.create_block_env(env)
+                    self._bind_loop_var(iter_env, env, binding, var_head, elem_val)
                     var bi = 0
                     val blen = body.len()
                     while bi < blen:
@@ -547,8 +588,8 @@ impl JsInterpreter:
                     while i < length:
                         val chunk_key = "__simple_stream_chunk_" + (cursor + i).to_text()
                         val elem_val = self.get_object_property(id, chunk_key)
-                        val iter_env = self.env_stack.create_env(env)
-                        self.env_stack.define_var(iter_env, binding, elem_val)
+                        val iter_env = self.env_stack.create_block_env(env)
+                        self._bind_loop_var(iter_env, env, binding, var_head, elem_val)
                         i = i + 1
                         var bi = 0
                         val blen = body.len()
