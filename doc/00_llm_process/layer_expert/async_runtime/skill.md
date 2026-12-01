@@ -148,3 +148,9 @@ functions on purpose — see the JIT-closure comment there). `join()` returns
 that cell; `state` is only the construction-time admission snapshot.
 `HostJoinSet` owns a single-threaded `HostRuntime` and drives it from
 `try_join_next`.
+
+## Browser script pump
+
+The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
+(`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.

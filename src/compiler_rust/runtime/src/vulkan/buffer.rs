@@ -166,11 +166,55 @@ fn download_barrier_masks(
     )
 }
 
+/// The dependency that makes a download copy's writes into the staging buffer
+/// visible to the HOST. A fence wait alone does not: a fence's memory dependency
+/// covers device accesses only, so the CPU may read the staging memory's
+/// previous contents. Measured on NVIDIA GB10 (aarch64, unified memory): the
+/// first readback of a fresh 1920x1080 engine returned the previous engine's
+/// pixels for 32..16384 px while the framebuffer itself was correct
+/// (doc/08_tracking/bug/vulkan_readback_1080p_intermittent_28px_mismatch_2026-12-01.md).
+fn download_host_barrier_masks() -> (
+    vk::PipelineStageFlags,
+    vk::AccessFlags,
+    vk::PipelineStageFlags,
+    vk::AccessFlags,
+) {
+    (
+        vk::PipelineStageFlags::TRANSFER,
+        vk::AccessFlags::TRANSFER_WRITE,
+        vk::PipelineStageFlags::HOST,
+        vk::AccessFlags::HOST_READ,
+    )
+}
+
+/// Record `download_host_barrier_masks` on the whole staging buffer, after the
+/// copy into it and before the submit whose fence the reader waits on.
+pub(crate) unsafe fn record_staging_host_read_barrier(device: &VulkanDevice, cmd: vk::CommandBuffer, staging: &StagingBuffer) {
+    let (src_stage, src_access, dst_stage, dst_access) = download_host_barrier_masks();
+    let barrier = vk::BufferMemoryBarrier::default()
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(staging.handle())
+        .offset(0)
+        .size(vk::WHOLE_SIZE);
+    device.handle().cmd_pipeline_barrier(
+        cmd,
+        src_stage,
+        dst_stage,
+        vk::DependencyFlags::empty(),
+        &[],
+        &[barrier],
+        &[],
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         checked_download_end, checked_region_download, checked_strided_download, checked_upload_end,
-        download_barrier_masks, BufferUsage,
+        download_barrier_masks, download_host_barrier_masks, BufferUsage,
     };
     use ash::vk;
 
@@ -237,6 +281,16 @@ mod tests {
         assert!(src_access.contains(vk::AccessFlags::TRANSFER_WRITE));
         assert_eq!(dst_stage, vk::PipelineStageFlags::TRANSFER);
         assert_eq!(dst_access, vk::AccessFlags::TRANSFER_READ);
+    }
+
+    #[test]
+    fn download_copy_is_made_visible_to_the_host() {
+        let (src_stage, src_access, dst_stage, dst_access) = download_host_barrier_masks();
+
+        assert_eq!(src_stage, vk::PipelineStageFlags::TRANSFER);
+        assert_eq!(src_access, vk::AccessFlags::TRANSFER_WRITE);
+        assert_eq!(dst_stage, vk::PipelineStageFlags::HOST);
+        assert_eq!(dst_access, vk::AccessFlags::HOST_READ);
     }
 }
 
@@ -699,6 +753,7 @@ impl VulkanBuffer {
             device
                 .handle()
                 .cmd_copy_buffer(cmd, self.buffer, staging.handle(), &[region]);
+            record_staging_host_read_barrier(device, cmd, staging);
         }
 
         device.submit_transfer_command(cmd)?;
@@ -746,6 +801,7 @@ impl VulkanBuffer {
             device
                 .handle()
                 .cmd_copy_buffer(cmd, self.buffer, staging.handle(), &regions);
+            record_staging_host_read_barrier(device, cmd, staging);
         }
         device.submit_transfer_command(cmd)?;
         Ok(())
@@ -793,6 +849,7 @@ impl VulkanBuffer {
             device
                 .handle()
                 .cmd_copy_buffer(cmd, self.buffer, staging.handle(), &regions);
+            record_staging_host_read_barrier(device, cmd, staging);
         }
         device.submit_transfer_command(cmd)?;
         Ok(())
