@@ -8,3 +8,8 @@
   and the spec executes 0 examples.
 - Expected: a lambda's free identifiers resolve and are visibility-checked in its DEFINING module.
 - Workaround (tagged `WORKAROUND(bug: lambda_private_fn_visibility_at_callee_2026-11-12)`): helper made `pub`.
+
+- 2026-12-01: also worked around in `src/lib/nogc_async_mut/async_host/runtime.spl`:
+  `_host_run_publish` / `_host_run_result_publish` are `pub` (the multi-threaded
+  path invokes their closures from `concurrent/thread.spl`). Narrow them back
+  to private when this is fixed.
