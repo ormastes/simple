@@ -1052,7 +1052,7 @@ was removed: it discarded value-returning `merge` results. Bug:
   candidates. Its only allowed mention is `p.f` (read or write target) at
   the declared field type (`object_field_access`); method receivers
   (including a user `len()`), index, arguments, aliases, stores and returns
-  all mark it bad. Summary modes (`deps`, `fresh`) skip it.
+  all mark it bad. Summary modes (`deps`, `fresh`) skip it. `&p.f` and `new &T(p.f)` disqualify; any `defer` already poisons the function.
 - Lowering trusts the slot only when the stored register is the `dest` of the
   `StructInit` just emitted (not an `@inject` constructor call). Release =
   `Load(I64)`, `& !0x7`, `rt_free` (no new `rt_*` symbol).

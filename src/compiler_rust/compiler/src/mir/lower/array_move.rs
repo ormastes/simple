@@ -1892,6 +1892,19 @@ impl ReleaseScan<'_, '_> {
         if scan_pure_string_consumer(self, e) {
             return;
         }
+        // A place taken by reference (`&p.f`, `new &T(p.f)`) may point into
+        // the block and outlive its release.
+        if let HirExprKind::Ref(inner) | HirExprKind::PointerNew { value: inner, .. } = &e.kind {
+            if self.object_mode() {
+                let mut locals = HashSet::new();
+                collect_locals_expr(inner, &mut locals);
+                for idx in locals {
+                    if self.is_object_local(idx) {
+                        self.bad.insert(idx);
+                    }
+                }
+            }
+        }
         if self.object_field_access(e) {
             return;
         }

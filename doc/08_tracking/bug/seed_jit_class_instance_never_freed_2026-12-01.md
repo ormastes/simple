@@ -73,7 +73,7 @@ moves.
 
 Baseline: `bin/local/simple`, sha256 prefix `b71aa5634bc1117e`. Control:
 `simple.pre` (`da621d681a0a7d52`), the same source without the fix. Fixed:
-staged seed `9ceffd1570500ee4` (`SEED_FEATURES=vulkan,cuda`). Every run uses
+staged seed `8d0baffe571c0588` (`SEED_FEATURES=vulkan,cuda`, built from this branch). Every run uses
 JIT, `MemoryMax=12G`, and `/usr/bin/time` max RSS. Wall time and RSS are the
 median of 3 alternated rounds.
 
@@ -81,22 +81,23 @@ median of 3 alternated rounds.
 |---|---|---|---|
 | 1 | 36,428 KB | - | 36,684 KB |
 | 1,000,000 | 107,748 KB / 0.27 s | 107,640 KB / 0.29 s | 36,556 KB / 0.16 s |
-| 4,000,000 | 324,068 KB / 1.01 s | 323,960 KB / 1.00 s | 36,492 KB / 0.43 s |
+| 4,000,000 | 324,068 KB / 1.01 s | 323,960 KB / 1.00 s | 36,480 KB / 0.41 s |
+| 1M, `p.sum()` method receiver (not covered) | 107,824 KB | - | 107,980 KB |
 
 The interpreter on the baseline, at 1M instances, reached 33,132 KB in 4.68 s.
 
 Red to green: `test/01_unit/compiler_core/interpreter/jit_block_object_release_spec.spl`
 measures RSS growth over 500,000 instances against a 16,384 KB budget.
 - Baseline: +31,968 KB, fail (the other 9 cases pass).
-- Fixed: +0 KB, 10/10 on cranelift-jit. It also passes 10/10 with
+- Fixed: +0 KB, 11/11 on cranelift-jit (a trait-implementing class case is included; the baseline fails both RSS cases). It also passes 10/10 with
   `SIMPLE_MEM_HARDEN=1`, which poisons and quarantines freed blocks, so a kept
   instance that had been wrongly freed would read poison.
 
-`mir/lower/tests/object_release_tests.rs` has 20 MIR-shape pins:
+`mir/lower/tests/object_release_tests.rs` has 22 MIR-shape pins:
 - one `rt_free` for each positive shape, including a trait-implementing class;
 - two on a `continue` edge;
 - zero for each escape: array, field, global, return, alias, call argument,
-  method receiver, user `len()`, self-registering method, closure, re-assigned
+  method receiver, user `len()`, self-registering method, closure, `defer` (poisons the function), `&p.f` (Ref/PointerNew), re-assigned
   `var`, a call result, and the interpreter lane.
 
 Regression runs:
@@ -110,7 +111,8 @@ Regression runs:
   **unchanged** numbers: array capacity per frame is identical (2,935 / 2,903 KB),
   RSS per frame within the documented ±10 MB run noise. Their per-frame growth
   is frame-sized arrays, not literal-bound class locals, so this fix does not
-  move them.
+  move them. Both also pass under `SIMPLE_MEM_HARDEN=1` on the final seed
+  (mismatches=0), which exercises releases inside real library code.
 
 ## Not covered (still leaks)
 

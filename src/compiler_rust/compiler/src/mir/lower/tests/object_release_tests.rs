@@ -214,3 +214,16 @@ fn releases_only_the_container_when_the_inner_is_stored() {
     // (now unreachable, never freed): exactly one release, never two.
     releases("        val p = Pt(x: i, y: 1)\n        var b = Box2(cell: Pt(x: 0, y: 0), tag: i)\n        b.cell = p\n        acc = acc + b.tag\n");
 }
+
+#[test]
+fn keeps_when_a_defer_reads_the_local() {
+    // Any `defer` poisons the function's release analysis: the deferred body
+    // runs after the block-end release point.
+    let src = "fn f(n: i64) -> i64:\n    val p = Pt(x: n, y: 1)\n    defer:\n        g_last = Pt(x: p.x, y: 0)\n    p.y\n";
+    assert_eq!(frees_in(&lower(src, true), "f"), 0);
+}
+
+#[test]
+fn keeps_field_taken_by_reference() {
+    keeps("        val p = Pt(x: i, y: 1)\n        val r = &p.x\n        acc = acc + p.y\n");
+}
