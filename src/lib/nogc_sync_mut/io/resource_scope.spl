@@ -280,6 +280,13 @@ fn _ancestor_memory_max() -> i64:
         path = path[0:slash]
     tightest
 
+pub fn resource_scope_effective_memory_cap(requested: i64) -> i64:
+    """The memory cap a child actually gets: `requested`, clamped to the
+    tightest memory.max on the runner's own cgroup chain. Verdict text must
+    name this, not the requested --max-mem."""
+    val ancestor_cap = _ancestor_memory_max()
+    if ancestor_cap > 0 and ancestor_cap < requested: ancestor_cap else: requested
+
 fn _cgroup_v2_memory_delegated() -> bool:
     val parent = _cgroup_v2_parent()
     if parent == "" or not file_exists(parent + "/cgroup.subtree_control"):
@@ -317,8 +324,7 @@ val _MEMSCOPE_SUPERVISOR = r"""trap ':' TERM INT HUP; f=$1; shift; "$@"; rc=$?; 
 fn _run_with_unix_limits(scope: ExecutionResourceScope, cmd: text, args: [text]) -> ObservedProcessResult:
     val requested_memory = if scope.budget.max_tree_charge_bytes > 0: scope.budget.max_tree_charge_bytes else: scope.budget.max_direct_child_rss_bytes
     val memory_scoped = requested_memory > 0 and _systemd_scope_available()
-    val ancestor_cap = if memory_scoped: _ancestor_memory_max() else: 0
-    val memory_bytes = if ancestor_cap > 0 and ancestor_cap < requested_memory: ancestor_cap else: requested_memory
+    val memory_bytes = if memory_scoped: resource_scope_effective_memory_cap(requested_memory) else: requested_memory
     # Inside a scope the pid cap is TasksMax, so no `ulimit -u` and no bash needed.
     val shell = if memory_scoped: "/bin/sh" else: _limit_shell(scope)
     if shell == "":
@@ -888,7 +894,7 @@ export CgroupV2Events, CgroupV2Observation, ObservedProcessResult
 export ExecutionResourceClass, ExecutionResourceScope, ExecutionScopeResult
 export CurrentExecutionResourceScope, begin_current_execution_resource_scope, end_current_execution_resource_scope
 export standard_resource_budget, execution_resource_scope, execution_resource_scope_with_budget, run_in_execution_resource_scope
-export run_in_systemd_resource_scope, resource_scope_memory_enforcement
+export run_in_systemd_resource_scope, resource_scope_memory_enforcement, resource_scope_effective_memory_cap
 export parse_cgroup_v2_events, cgroup_memory_high_event, cgroup_memory_max_event, cgroup_process_limit_event
 export read_cgroup_v2_observation
 export process_run_observed_bounded

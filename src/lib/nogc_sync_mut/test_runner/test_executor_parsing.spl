@@ -606,6 +606,80 @@ fn parse_test_output(output: text) -> (i64, i64, i64, i64):
         return (summary_passed, summary_failed, skipped, pending)
     (total_passed, total_failed, total_skipped, total_pending)
 
+fn count_lines_containing(output: text, marker: text) -> i64:
+    var count = 0
+    for line in output.split("\n"):
+        if line.contains(marker):
+            count = count + 1
+    count
+
+fn count_spec_suffix_examples(output: text, anchored: bool) -> (i64, i64):
+    """Count executed `it` blocks from std.spec's textual per-example rows.
+
+    std.spec._execute_it (src/lib/nogc_sync_mut/spec.spl) and std.mcdc print
+    `it <name> ... ok` for a pass and `it <name> ... FAILED[...]` for a
+    failure. With `anchored`, a pass row must be a whole line (trimmed, starts
+    with `it `, ends with ` ... ok`) so prose such as `connecting ... ok` is
+    never an example; that is the only form allowed to make a file green when
+    NO summary line exists. Without it, any line containing `... ok` counts
+    (the single-file runner's historical cross-check, where a row printed
+    mid-line after unterminated body output must still count).
+    FAILED is always a substring match: it carries suffixes (`FAILED: <err>`,
+    `FAILED (skip rejected ...)`) and over-counting a failure only reddens.
+    `... pending` / `... skipped` rows are never counted as executed."""
+    var passed = 0
+    if anchored:
+        for raw_line in output.split("\n"):
+            val trimmed = strip_ansi(raw_line).trim()
+            if trimmed.starts_with("it ") and trimmed.ends_with(" ... ok"):
+                passed = passed + 1
+    else:
+        passed = count_lines_containing(output, "... ok")
+    (passed, count_lines_containing(output, "... FAILED"))
+
+fn count_real_examples(output: text) -> (i64, i64):
+    """Count REAL executed `it` blocks from the runner's own per-example
+    markers instead of the aggregate "N examples, M failures" summary line.
+    Interpreter-mode intrinsic BDD reporting marks each real execution with a
+    glyph (✓ pass / ✗ fail); pending()/skip() use a different marker (○ ...
+    (skipped) / ... skipped / ... pending) and are never counted here.
+    Compiled-mode and self-hosted reporting (std.spec._execute_it) use the
+    textual "it ... ok" / "it ... FAILED" suffixes instead
+    (count_spec_suffix_examples, unanchored here), so both are recognized.
+    This is fail-closed against the summary line, which miscounts a
+    pending()-only spec as "1 example, 0 failures" (zero-executed greenwash:
+    doc/08_tracking/bug/test_runner_zero_executed_single_file_greenwash_2026-07-17.md)."""
+    val (suffix_passed, suffix_failed) = count_spec_suffix_examples(output, false)
+    (count_lines_containing(output, "✓") + suffix_passed, count_lines_containing(output, "✗") + suffix_failed)
+
+fn output_has_summary_line(output: text) -> bool:
+    """True when the output carries ANY line shaped like a pass/fail summary
+    that parse_test_output reads (Results:/test result:/Passed:/Failed:/
+    "N examples, M failures") or the seed's SPEC FILE VERDICT record.
+    Deliberately broader than the parser's acceptance: a malformed or zero
+    summary must keep its own verdict and never be overridden by markers."""
+    for raw_line in output.split("\n"):
+        val clean = strip_ansi(raw_line)
+        val trimmed = clean.trim()
+        if trimmed.starts_with("Results:") or trimmed.starts_with("test result:") or trimmed.starts_with("Passed:") or trimmed.starts_with("Failed:") or trimmed.starts_with("SPEC FILE VERDICT:"):
+            return true
+        if clean.contains("example") and clean.contains("failure"):
+            return true
+    false
+
+fn summary_or_spec_marker_counts(output: text, summary_passed: i64, summary_failed: i64) -> (i64, i64, bool):
+    """parse_test_output's pass/fail pair, or -- ONLY when the output has no
+    summary-shaped line at all -- std.spec's anchored per-example
+    `it ... ok/FAILED` rows. The third value is true when the rows were used.
+    The pure-Simple interpreter prints no summary line, so without this
+    every self-hosted green spec was refused as "no parseable summary".
+    Zero counted rows still leave (0, 0), which the caller refuses.
+    Bug: doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md"""
+    if summary_passed != 0 or summary_failed != 0 or output_has_summary_line(output):
+        return (summary_passed, summary_failed, false)
+    val (marker_passed, marker_failed) = count_spec_suffix_examples(output, true)
+    (marker_passed, marker_failed, true)
+
 # The whole value must be digits equal to 0 ("0", "00"); "0x" or "0 of 3" is
 # not an explicit zero result.
 fn _summary_value_is_zero(value: text) -> bool:
@@ -998,7 +1072,8 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
     if combined.contains("[output truncated:"):
         return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: 0, pending: 0, duration_ms: duration_ms, setup_ms: 0, error: "child output was truncated by the bounded capture; example counts are unverifiable (see runtime_fork.c FORK_CAPTURE_LIMIT)", timed_out: false, cached: false)
 
-    val (passed, failed, parsed_skipped, pending) = parse_test_output(combined)
+    val (summary_passed, summary_failed, parsed_skipped, pending) = parse_test_output(combined)
+    val (passed, failed, counted_from_markers) = summary_or_spec_marker_counts(combined, summary_passed, summary_failed)
     val bdd_skipped = if exit_code == 0: _bdd_all_skipped_count(file_path, combined) else: 0
     val skipped = if bdd_skipped > 0: bdd_skipped else: parsed_skipped
     val (omissions, omission_problem) = parse_test_omission_evidence(combined)
@@ -1078,6 +1153,15 @@ fn _make_result_from_output_core(file_path: text, stdout: text, stderr: text, ex
             else:
                 "Process exited with code {exit_code}"
             return TestFileResult(path: file_path, passed: 0, failed: 1, skipped: skipped, pending: pending, duration_ms: duration_ms, setup_ms: 0, error: error_msg, timed_out: false, cached: false)
+
+    # Per-example rows are weaker evidence than a summary: they cannot prove
+    # the run reached its end. Like the skipped-only branch above, refuse a
+    # marker-derived green when the stream carries an error or crash line.
+    if counted_from_markers and failed == 0:
+        for raw_line in combined.split("\n"):
+            val clean = strip_ansi(raw_line).trim()
+            if _is_test_error_line(clean) or _is_crash_evidence_line(clean) or clean.starts_with("Runtime error"):
+                return TestFileResult(path: file_path, passed: passed, failed: 1, skipped: skipped, pending: pending, duration_ms: duration_ms, setup_ms: 0, error: "ERROR: {clean}", timed_out: false, cached: false)
 
     # A child process failure always makes the file fail, even when it printed
     # a green summary before crashing or hitting an internal error.
@@ -1540,6 +1624,7 @@ export extract_compiler_mcdc_obligation_manifest, mcdc_obligation_manifest_absen
 export find_simple_new_binary, find_runtime_lib_dir, find_simple_binary
 export explicit_simple_binary_from_env, argv0_simple_binary, explicit_binary_before_argv0
 export extract_error_message, parse_test_output, parse_test_omission_evidence, parse_blocked_examples
+export count_lines_containing, count_real_examples, count_spec_suffix_examples, output_has_summary_line
 export extract_number_before, extract_number_after_colon
 export build_child_args, make_result_from_output, read_structured_test_evidence, make_result_from_structured_evidence
 export read_structured_test_expectations, vacuous_result_error, vacuous_spec_baselined, spec_source_has_raw_assert

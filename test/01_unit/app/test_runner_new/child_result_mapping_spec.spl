@@ -49,6 +49,65 @@ describe "make_result_from_output exit code":
         expect(r.failed).to_equal(1)
         expect(r.error).to_contain("refusing synthetic pass")
 
+# The pure-Simple interpreter's std.spec prints only per-example
+# `it <name> ... ok` / `it <name> ... FAILED` rows and no summary line.
+# Bug: doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md
+val SELF_HOSTED_GREEN: text = "p4 tiny\n    it adds ... ok\n    it compares ... ok\n"
+val SELF_HOSTED_RED: text = "p4 tiny\n    it adds ... ok\n    it compares ... FAILED\n"
+
+describe "make_result_from_output self-hosted per-example markers":
+    it "counts ok markers as passed when no summary line is present":
+        val r = map_out(SELF_HOSTED_GREEN, "", 0)
+        expect(r.passed).to_equal(2)
+        expect(r.failed).to_equal(0)
+        expect(r.error).to_equal("")
+    it "counts a FAILED marker as failed":
+        val r = map_out(SELF_HOSTED_RED, "", 1)
+        expect(r.passed).to_equal(1)
+        expect(r.failed).to_equal(1)
+    it "still counts a FAILED marker when the child exited 0":
+        val r = map_out(SELF_HOSTED_RED, "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.is_ok()).to_equal(false)
+    it "fails ok markers when the child exited non-zero":
+        val r = map_out(SELF_HOSTED_GREEN, "", 1)
+        expect(r.failed).to_equal(1)
+        expect(r.is_ok()).to_equal(false)
+    it "refuses a synthetic pass when only pending and skipped markers are present":
+        val r = map_out("p4 tiny\n    it later ... pending\n    it gated ... skipped\n", "", 0)
+        expect(r.passed).to_equal(0)
+        expect(r.failed).to_equal(1)
+    it "does not count prose ending in ... ok without an it row":
+        val r = map_out("connecting ... ok\nloading ... ok\n", "", 0)
+        expect(r.passed).to_equal(0)
+        expect(r.failed).to_equal(1)
+    it "does not count bare pass glyphs as executed examples":
+        val r = map_out("p4 tiny\n  ✓ looks green\n", "", 0)
+        expect(r.passed).to_equal(0)
+        expect(r.failed).to_equal(1)
+    it "fails ok markers followed by a crash line even when the child exited 0":
+        val r = map_out(SELF_HOSTED_GREEN + "thread 'main' panicked at src/x.rs:1:1\n", "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.is_ok()).to_equal(false)
+    it "fails ok markers followed by an interpreter runtime error even when the child exited 0":
+        val r = map_out(SELF_HOSTED_GREEN + "Runtime error in x_spec.spl: Interpret error\n", "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.is_ok()).to_equal(false)
+    it "fails closed on ok markers in truncated output":
+        val r = map_out(SELF_HOSTED_GREEN + "[output truncated: 99 bytes omitted]\n", "", 0)
+        expect(r.failed).to_equal(1)
+        expect(r.error).to_contain("truncated")
+    it "does not let ok markers override a malformed Results line":
+        val r = map_out("Results: 9 total, 1 passed, 1 failed\n" + SELF_HOSTED_GREEN, "", 0)
+        expect(r.passed).to_equal(0)
+        expect(r.failed).to_equal(1)
+    it "does not let ok markers override a zero-total Results line":
+        val r = map_out(SELF_HOSTED_GREEN + "Results: 0 total, 0 passed, 0 failed\n", "", 0)
+        expect(r.passed).to_equal(0)
+    it "does not let ok markers override an explicit zero Passed and Failed summary":
+        val r = map_out(SELF_HOSTED_GREEN + "Passed: 0\nFailed: 0\n", "", 0)
+        expect(r.passed).to_equal(0)
+
 describe "make_result_from_output unverified and truncated":
     it "marks a trailing TIMEOUT marker as timed out":
         val r = map_out("", "\nTIMEOUT\n", -1)
