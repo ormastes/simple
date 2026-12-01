@@ -1,0 +1,430 @@
+# Caret Suite Native OS Window Host (Engine2D + GuiRenderer, zero Electron).
+#
+# Opens a real OS window via nogc_sync_mut.ui.gui_renderer.GuiRenderer,
+# renders Caret Suite frames via app.llm_caret.cs_gui.cs_render_gui_frame,
+# handles local mouse/key input, and exposes an optional --ui-access-port HTTP API.
+
+use app.llm_caret.cs_dashboard_model.{CsAgent, CsDashboard, cs_dashboard_new}
+use app.llm_caret.cs_dashboard.{cs_handle_command}
+use app.llm_caret.cs_gui.{CsGuiFrame, cs_render_gui_frame}
+use app.llm_caret.a2ui.cs_live_host.{cs_gui_roster_indices}
+use app.llm_caret.workbench.capability_checklist.{capability_probes_live, capability_rows, capability_lines}
+use nogc_sync_mut.ui.gui_renderer.{
+    GuiRenderer,
+    GUI_EVT_NONE,
+    GUI_EVT_CLOSE,
+    GUI_EVT_KEYBOARD,
+    GUI_EVT_TEXT_INPUT,
+    GUI_EVT_MOUSE_BUTTON
+}
+use common.ui.key_code.{
+    winit_keycode_to_canon,
+    CANON_BACKSPACE,
+    CANON_ENTER
+}
+use app.ui.native_gui_control.{
+    argb_u32_to_xrgb_i64,
+    save_argb_png,
+    native_http_read_request,
+    native_http_write_json,
+    json_field_text,
+    json_field_int,
+    json_kv_str,
+    json_kv_int,
+    json_kv_bool,
+    gui_coord_to_i64,
+    http_path_matches
+}
+use std.nogc_sync_mut.io.tcp.{
+    tcp_listener_bind_fd,
+    tcp_listener_accept_fd_timeout,
+    tcp_fd_set_read_timeout,
+    tcp_fd_close
+}
+use std.io_runtime.{thread_sleep}
+
+val CS_WIN_W: i32 = 960
+val CS_WIN_H: i32 = 600
+
+# reason: Caret Suite native host state shared with system spec
+@allow(primitive_api)
+pub struct CsNativeState:
+    dash: CsDashboard
+    backend: text
+    demo_roster: bool
+    last_frame: CsGuiFrame
+    running: bool
+    last_hit: text
+    render_count: i64
+
+fn _cs_rect_hit(x: i64, y: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool:
+    x >= rx and x < rx + rw and y >= ry and y < ry + rh
+
+fn _cs_demo_dashboard(session: text, demo_roster: bool) -> CsDashboard:
+    var d = cs_dashboard_new(session)
+    if demo_roster:
+        d = CsDashboard(
+            session: session,
+            manager_status: "ready (2 agents)",
+            agents: [
+                CsAgent(
+                    agent_id: "claude-1",
+                    spec: "claude/sonnet",
+                    status: "ready",
+                    pid: 1001,
+                    pane_id: "%1",
+                    cpu_pct: 1.2,
+                    rss_mb: 128,
+                    detail: "Primary coding lane ready"
+                ),
+                CsAgent(
+                    agent_id: "codex-2",
+                    spec: "codex/gpt-5",
+                    status: "idle",
+                    pid: 1002,
+                    pane_id: "%2",
+                    cpu_pct: 0.4,
+                    rss_mb: 96,
+                    detail: "Verification & specs lane"
+                )
+            ],
+            selected: 0,
+            input: "",
+            log: [
+                "Caret Suite native host started for session '" + session + "'",
+                "Loaded demo roster: claude-1, codex-2"
+            ],
+            screen: [
+                "Active agent: claude-1 [claude/sonnet] (ready)",
+                "Session '" + session + "' connected via native Engine2D GUI.",
+                "Click a roster card, type /capabilities, or click Send."
+            ],
+            pins: ["claude-1"],
+            mru: ["claude-1", "codex-2"]
+        )
+    d
+
+# reason: initializes Caret Suite native state with demo roster toggle
+@allow(primitive_api)
+pub fn cs_native_state_new(session: text, backend: text, demo_roster: bool) -> CsNativeState:
+    val bkd = if backend != "": backend else: "software"
+    val d = _cs_demo_dashboard(session, demo_roster)
+    val frame = cs_render_gui_frame(d, CS_WIN_W, CS_WIN_H, bkd)
+    CsNativeState(
+        dash: d,
+        backend: bkd,
+        demo_roster: demo_roster,
+        last_frame: frame,
+        running: true,
+        last_hit: "",
+        render_count: 1
+    )
+
+fn _cs_rerender(state: CsNativeState) -> CsNativeState:
+    var s = state
+    s.last_frame = cs_render_gui_frame(s.dash, CS_WIN_W, CS_WIN_H, s.backend)
+    s.render_count = s.render_count + 1
+    s
+
+fn _cs_submit_input(state: CsNativeState) -> CsNativeState:
+    var s = state
+    val trimmed = s.dash.input.trim()
+    if trimmed == "":
+        return s
+    if trimmed == "/quit" or trimmed == "/exit":
+        s.running = false
+        return s
+    var next_dash = s.dash
+    if trimmed == "/capabilities":
+        val lines = capability_lines(capability_rows(capability_probes_live()))
+        next_dash = CsDashboard(
+            session: s.dash.session,
+            manager_status: s.dash.manager_status,
+            agents: s.dash.agents,
+            selected: s.dash.selected,
+            input: "",
+            log: s.dash.log + ["cmd: /capabilities (" + lines.len().to_text() + " rows)"],
+            screen: lines,
+            pins: s.dash.pins,
+            mru: s.dash.mru
+        )
+    else:
+        val (cmd_dash, action) = cs_handle_command(s.dash, trimmed)
+        if action == "quit":
+            s.running = false
+            return s
+        next_dash = CsDashboard(
+            session: cmd_dash.session,
+            manager_status: cmd_dash.manager_status,
+            agents: cmd_dash.agents,
+            selected: cmd_dash.selected,
+            input: "",
+            log: cmd_dash.log + ["sent: " + trimmed],
+            screen: ["Sent to " + s.last_frame.selected_agent + ": " + trimmed] + cmd_dash.screen,
+            pins: cmd_dash.pins,
+            mru: cmd_dash.mru
+        )
+    s.dash = next_dash
+    _cs_rerender(s)
+
+# reason: coordinate hit-test entrypoint used by host loop and system spec
+@allow(primitive_api)
+pub fn cs_native_click(state: CsNativeState, x: i64, y: i64) -> (CsNativeState, text):
+    var s = state
+    var hit = ""
+
+    # Roster cards (sidebar_w=276 for 960x600: x=12, y=82 + i*66, w=252, h=58)
+    val ordered = cs_gui_roster_indices(s.dash)
+    var i: i64 = 0
+    while i < ordered.len() and i < 6:
+        val card_y = 82 + i * 66
+        if _cs_rect_hit(x, y, 12, card_y, 252, 58):
+            val idx = ordered[i]
+            val sel_a = s.dash.agents[idx]
+            s.dash = CsDashboard(
+                session: s.dash.session,
+                manager_status: s.dash.manager_status,
+                agents: s.dash.agents,
+                selected: idx,
+                input: s.dash.input,
+                log: s.dash.log + ["selected: " + sel_a.agent_id],
+                screen: [
+                    "Active agent: " + sel_a.agent_id + " [" + sel_a.spec + "] (" + sel_a.status + ")",
+                    sel_a.detail,
+                    "Type /capabilities or a prompt and click Send."
+                ],
+                pins: s.dash.pins,
+                mru: s.dash.mru
+            )
+            hit = "roster_card_" + i.to_text()
+            break
+        i = i + 1
+
+    # Composer input (290, 528, 564, 34)
+    if hit == "" and _cs_rect_hit(x, y, 290, 528, 564, 34):
+        hit = "composer_input"
+
+    # Send button (864, 528, 82, 34)
+    if hit == "" and _cs_rect_hit(x, y, 864, 528, 82, 34):
+        hit = "send_button"
+        s = _cs_submit_input(s)
+        s.last_hit = hit
+        return (s, hit)
+
+    if hit == "":
+        hit = "background"
+    s.last_hit = hit
+    s = _cs_rerender(s)
+    (s, hit)
+
+fn _cs_drop_last(s: text) -> text:
+    if s.len() <= 0:
+        return ""
+    s[0:s.len() - 1]
+
+pub fn cs_native_type(state: CsNativeState, input_text: text) -> CsNativeState:
+    var s = state
+    if input_text == "enter":
+        return _cs_submit_input(s)
+    if input_text == "backspace":
+        s.dash = CsDashboard(
+            session: s.dash.session,
+            manager_status: s.dash.manager_status,
+            agents: s.dash.agents,
+            selected: s.dash.selected,
+            input: _cs_drop_last(s.dash.input),
+            log: s.dash.log,
+            screen: s.dash.screen,
+            pins: s.dash.pins,
+            mru: s.dash.mru
+        )
+        return _cs_rerender(s)
+    if input_text.ends_with("\n"):
+        val trimmed = input_text[0:input_text.len() - 1]
+        s.dash = CsDashboard(
+            session: s.dash.session,
+            manager_status: s.dash.manager_status,
+            agents: s.dash.agents,
+            selected: s.dash.selected,
+            input: s.dash.input + trimmed,
+            log: s.dash.log,
+            screen: s.dash.screen,
+            pins: s.dash.pins,
+            mru: s.dash.mru
+        )
+        return _cs_submit_input(s)
+    if input_text != "":
+        s.dash = CsDashboard(
+            session: s.dash.session,
+            manager_status: s.dash.manager_status,
+            agents: s.dash.agents,
+            selected: s.dash.selected,
+            input: s.dash.input + input_text,
+            log: s.dash.log,
+            screen: s.dash.screen,
+            pins: s.dash.pins,
+            mru: s.dash.mru
+        )
+        return _cs_rerender(s)
+    s
+
+pub fn cs_native_snapshot_json(state: CsNativeState) -> text:
+    val first_line = if state.dash.screen.len() > 0: state.dash.screen[0] else: ""
+    val last_line = if state.dash.screen.len() > 0: state.dash.screen[state.dash.screen.len() - 1] else: ""
+    val fields = [
+        json_kv_bool("ok", true),
+        json_kv_str("app", "caret"),
+        json_kv_str("session", state.dash.session),
+        json_kv_int("selected_index", state.dash.selected),
+        json_kv_str("selected_agent", state.last_frame.selected_agent),
+        json_kv_int("agent_count", state.dash.agents.len()),
+        json_kv_str("input", state.dash.input),
+        json_kv_int("screen_lines", state.dash.screen.len()),
+        json_kv_str("first_screen_line", first_line),
+        json_kv_str("last_screen_line", last_line),
+        json_kv_int("log_count", state.dash.log.len()),
+        json_kv_int("checksum", state.last_frame.checksum),
+        json_kv_int("width", state.last_frame.width.to_i64()),
+        json_kv_int("height", state.last_frame.height.to_i64()),
+        json_kv_str("resolved_backend", state.last_frame.resolved_backend),
+        json_kv_str("last_hit", state.last_hit),
+        json_kv_int("render_count", state.render_count)
+    ]
+    "{" + fields.join(",") + "}"
+
+fn _cs_present(renderer: GuiRenderer, frame: CsGuiFrame) -> bool:
+    val xrgb = argb_u32_to_xrgb_i64(frame.pixels)
+    renderer.present_rgba(frame.width.to_i64(), frame.height.to_i64(), xrgb)
+
+fn _cs_handle_http(fd: i64, state: CsNativeState, renderer: GuiRenderer) -> CsNativeState:
+    var s = state
+    val req = native_http_read_request(fd)
+    if req.method == "" or req.path == "":
+        return s
+
+    if req.method == "GET" and http_path_matches(req.path, "/api/test/ready"):
+        val ready = "{" + json_kv_bool("ready", true) + "," + json_kv_int("protocol_version", 1) + "," + json_kv_str("app", "caret") + "}"
+        native_http_write_json(fd, 200, ready)
+        return s
+
+    if req.method == "GET" and http_path_matches(req.path, "/api/test/ui/snapshot"):
+        native_http_write_json(fd, 200, cs_native_snapshot_json(s))
+        return s
+
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/click"):
+        val x = json_field_int(req.body, "x", -1)
+        val y = json_field_int(req.body, "y", -1)
+        val res = cs_native_click(s, x, y)
+        s = res.0
+        _ = _cs_present(renderer, s.last_frame)
+        native_http_write_json(fd, 200, cs_native_snapshot_json(s))
+        return s
+
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/type"):
+        val typed = json_field_text(req.body, "text")
+        s = cs_native_type(s, typed)
+        _ = _cs_present(renderer, s.last_frame)
+        native_http_write_json(fd, 200, cs_native_snapshot_json(s))
+        return s
+
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/capture"):
+        val out_path = json_field_text(req.body, "path")
+        val ok = save_argb_png(out_path, s.last_frame.pixels, s.last_frame.width, s.last_frame.height)
+        val status: i32 = if ok: 200 else: 400
+        val body = "{" + [
+            json_kv_bool("ok", ok),
+            json_kv_str("path", out_path),
+            json_kv_int("width", s.last_frame.width.to_i64()),
+            json_kv_int("height", s.last_frame.height.to_i64()),
+            json_kv_int("checksum", s.last_frame.checksum)
+        ].join(",") + "}"
+        native_http_write_json(fd, status, body)
+        return s
+
+    if req.method == "POST" and http_path_matches(req.path, "/api/test/ui/quit"):
+        s.running = false
+        native_http_write_json(fd, 200, "{" + json_kv_bool("ok", true) + "," + json_kv_bool("quit", true) + "}")
+        return s
+
+    native_http_write_json(fd, 404, "{" + json_kv_str("error", "not_found") + "}")
+    s
+
+# reason: local keyboard handler converts canonical VK codes to Caret input actions
+@allow(primitive_api)
+pub fn cs_native_handle_key(state: CsNativeState, keycode: i64) -> (CsNativeState, bool):
+    val canon = winit_keycode_to_canon(keycode)
+    if canon == CANON_ENTER or keycode == 13:
+        return (cs_native_type(state, "enter"), true)
+    if canon == CANON_BACKSPACE or keycode == 8:
+        return (cs_native_type(state, "backspace"), true)
+    (state, false)
+
+# reason: CLI/GUI entrypoint returns POSIX i64 exit code with port/demo flags
+@allow(primitive_api)
+pub fn run_cs_native_gui(session: text, backend: text, demo_roster: bool, access_port: i32, capture_png: text) -> i64:
+    val created = GuiRenderer.create("auto", CS_WIN_W, CS_WIN_H, "Simple Caret Suite")
+    if created.is_none():
+        print "Error: failed to open native Caret Suite window (requires SIMPLE_GUI=1 and build/sffi/libspl_winit.dylib)"
+        return 1
+    var renderer = created.unwrap()
+    var state = cs_native_state_new(session, backend, demo_roster)
+    if not _cs_present(renderer, state.last_frame):
+        print "Error: failed to present initial Caret Suite frame"
+        _ = renderer.close()
+        return 1
+
+    if capture_png != "":
+        _ = save_argb_png(capture_png, state.last_frame.pixels, state.last_frame.width, state.last_frame.height)
+
+    var listener_fd: i64 = -1
+    if access_port > 0:
+        val addr = "127.0.0.1:" + access_port.to_text()
+        listener_fd = tcp_listener_bind_fd(addr)
+        if listener_fd < 0:
+            print "Error: Caret UI access bind failed: {addr}"
+            _ = renderer.close()
+            return 1
+        print "[caret] UI access ready on http://{addr}/api/test/ready"
+
+    while state.running and renderer.is_open():
+        var dirty = false
+        var ev = renderer.poll_event()
+        while ev.kind != GUI_EVT_NONE:
+            if ev.kind == GUI_EVT_CLOSE:
+                state.running = false
+                break
+            elif ev.kind == GUI_EVT_MOUSE_BUTTON and ev.pressed and ev.btn == 0:
+                val lx = gui_coord_to_i64(ev.x)
+                val ly = gui_coord_to_i64(ev.y)
+                val click_res = cs_native_click(state, lx, ly)
+                state = click_res.0
+                dirty = true
+            elif ev.kind == GUI_EVT_TEXT_INPUT and ev.text_ch != "":
+                state = cs_native_type(state, ev.text_ch)
+                dirty = true
+            elif ev.kind == GUI_EVT_KEYBOARD and ev.pressed:
+                val key_res = cs_native_handle_key(state, ev.keycode)
+                if key_res.1:
+                    state = key_res.0
+                    dirty = true
+            ev = renderer.poll_event()
+
+        if dirty and state.running:
+            _ = _cs_present(renderer, state.last_frame)
+
+        if not state.running:
+            break
+
+        if listener_fd >= 0:
+            val client_fd = tcp_listener_accept_fd_timeout(listener_fd, 16)
+            if client_fd >= 0:
+                tcp_fd_set_read_timeout(client_fd, 1000)
+                state = _cs_handle_http(client_fd, state, renderer)
+                _ = tcp_fd_close(client_fd)
+        else:
+            thread_sleep(16)
+
+    if listener_fd >= 0:
+        _ = tcp_fd_close(listener_fd)
+    _ = renderer.close()
+    0

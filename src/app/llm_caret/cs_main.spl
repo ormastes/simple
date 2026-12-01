@@ -9,7 +9,6 @@
 # Host access goes through the sosix facade, never through a native library
 # directly — see doc/02_requirements/nfr/cs_caret_suite.md NFR-1.
 
-@allow(extern_simple_name_collision) # reason: pre-existing extern/Simple print_raw collision in this unit, tracked as todo_db ids 600-606; drop when renamed
 use app.llm_caret.tui_io.{CaretIo, CaretLoopResult, CaretTerminalResult, caret_terminal_ok}
 use std.nogc_sync_mut.io.pipe.{Stdin}
 use std.nogc_sync_mut.tui.terminal.{TerminalSize, terminal_stdin_is_tty,
@@ -24,6 +23,8 @@ use app.llm_caret.cs_dashboard.{CsAgent, CsDashboard, cs_dashboard_new, cs_refre
     cs_set_agent_smux_session, cs_frame_rows,
     cs_poll_screens, cs_resize_agents, cs_agent_area, cs_reap_containers,
     cs_roster_indices, cs_selected_position}
+use app.llm_caret.cs_gui_native_host.{run_cs_native_gui}
+use app.ui.native_gui_control.{parse_valid_tcp_port}
 use app.llm_caret.pane_backend.{pane_send_raw, pane_cleanup_session, pane_spawn_at_env}
 use std.common.contracts.provider_cli.adapter_types_v1.{ProviderCliProviderV1}
 use std.common.contracts.provider_cli.adapter_v1.{decode_provider_cli_provider_v1}
@@ -118,6 +119,10 @@ fn cs_cli_help_text() -> text:
     "Usage: cs [session] [options]\n\n" +
     "Options:\n" +
     "  --gui               render GUI frame\n" +
+    "  --gui-native        open native Engine2D OS window\n" +
+    "  --demo-roster       populate demo agent roster\n" +
+    "  --ui-access-port N  enable HTTP/JSON control server on 127.0.0.1:N\n" +
+    "  --capture-png PATH  save initial rendered frame as PNG\n" +
     "  --backend <name>    software | gpu (for GUI frame)\n" +
     "  --a2ui              render A2UI summary\n" +
     "  -h, --help          show this help\n\n" +
@@ -133,7 +138,7 @@ fn cs_session_from_args(args: [text]) -> text:
         if skip_next:
             skip_next = false
             continue
-        if arg == "--backend":
+        if arg == "--backend" or arg == "--ui-access-port" or arg == "--capture-png":
             skip_next = true
             continue
         if not arg.starts_with("-") and arg != "":
@@ -1615,6 +1620,36 @@ fn _cs_backend_from_args(args: [text]) -> text:
         i = i + 1
     "software"
 
+fn _cs_port_from_args(args: [text]) -> i32:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--ui-access-port":
+            if i + 1 >= args.len():
+                return -1
+            return parse_valid_tcp_port(args[i + 1])
+        if a.starts_with("--ui-access-port="):
+            return parse_valid_tcp_port(a[17:a.len()])
+        i = i + 1
+    0
+
+fn _cs_capture_png_from_args(args: [text]) -> text:
+    var i: i64 = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--capture-png" and i + 1 < args.len():
+            return args[i + 1]
+        if a.starts_with("--capture-png="):
+            return a[14:a.len()]
+        i = i + 1
+    ""
+
+fn _cs_has_flag(args: [text], flag: text) -> bool:
+    for a in args:
+        if a == flag:
+            return true
+    false
+
 # A real terminal gets the live dashboard; a pipe, or a terminal that refuses
 # raw mode, gets the line loop, unless GUI mode is explicitly requested.
 fn main() -> i64:
@@ -1624,7 +1659,17 @@ fn main() -> i64:
         return 0
     val session = cs_session_from_args(args)
     val ui_mode = cs_resolve_ui_mode(args)
-    if ui_mode == "gui_frame_once" or ui_mode == "gui":
+    val access_port = _cs_port_from_args(args)
+    if access_port < 0:
+        print "Error: --ui-access-port requires a valid TCP port (1..65535)"
+        return 1
+    val capture_png = _cs_capture_png_from_args(args)
+    val demo_roster = _cs_has_flag(args, "--demo-roster")
+    val frame_once = ui_mode == "gui_frame_once" or _cs_has_flag(args, "--frame-once")
+    if not frame_once and (_cs_has_flag(args, "--gui-native") or (ui_mode == "gui" and (access_port > 0 or capture_png != "" or demo_roster))):
+        val backend = _cs_backend_from_args(args)
+        return run_cs_native_gui(session, backend, demo_roster, access_port, capture_png)
+    if frame_once or ui_mode == "gui":
         val backend = _cs_backend_from_args(args)
         val dash = cs_refresh(cs_dashboard_new(session))
         val frame = cs_render_gui_frame(dash, 960, 600, backend)
