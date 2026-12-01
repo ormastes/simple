@@ -73,7 +73,9 @@ make `vkCreateDevice` fail in other processes.)
    - **Who makes ONE attempt.** Only auto/unrequested selection, which iterates
      candidates through `Engine2D.probe_backend_candidate` and
      `probe_backend_viable_candidate`: `detect_best_backend`,
-     `detect_best_backend_viable`, `list_backends` and the auto lane. They report
+     `detect_best_backend_viable`, `list_backends`, the auto lane and
+     `create_with_priority` (which gates each entry on one `cuda_shared_session()`
+     / `vulkan_shared_session()` attempt before the named create). They report
      the CUresult, so startup never waits on an OOM-stuck host.
    - `CudaSession.init` and `cuda_shared_session` are the one-attempt primitives.
    - `BackendProber.probe_cuda`, used by `ComputeDispatch` and
@@ -83,12 +85,18 @@ make `vkCreateDevice` fail in other processes.)
      whole process. Every retrying init reserves its next delay from one
      `AtomicI64` with a lockless compare-exchange, so concurrent inits cannot
      each wait the full budget, and a host that never recovers pays it once.
+   - **Per-call cap (2026-12-01):** one retrying init also stops at
+     `CUDA_CTX_CREATE_MAX_ATTEMPTS` = 8 attempts, or when the next retry would end
+     past `CUDA_CTX_CREATE_RETRY_CEILING_MS` = 10 s since its first attempt
+     (attempt time included), whichever comes first; the same limits as the
+     `vkCreateDevice` retry, so a named `cuda_vulkan` call is bounded in both
+     phases. `cuda_ctx_create_attempts` reads wall time through a `now_ms` closure.
    - The success path makes one call and never sleeps.
 2. **CUresult surfaced.** `CudaSession.init_failure_text()` gives the CUresult
    name, attempt count and backoff. `cuda_shared_session_error()` passes it
    through to `probe_cuda`, `CudaBackend.init` and `CudaVulkanBackend.init`.
-   Example: `CUDA context creation failed: CUDA_ERROR_OUT_OF_MEMORY (2) after 16
-   cuCtxCreate attempt(s), 9550 ms backoff`.
+   Example: `CUDA context creation failed: CUDA_ERROR_OUT_OF_MEMORY (2) after 8
+   cuCtxCreate attempt(s), 3150 ms backoff`.
 3. **`CudaFfi.ctx_create` now returns the negative CUresult** instead of 0, so
    the injected-FFI path can be classified and retried too.
 4. **Context leak fixed.** When the 2D PTX module failed to load,
@@ -105,6 +113,11 @@ Spec: `test/01_unit/lib/gpu/engine2d/cuda_session_contract_spec.spl`.
   recovers `-2,-2,handle` after sleeping 50 and 100 ms; one shared atomic budget
   caps a persistent `-2` across inits (16 attempts and 9550 ms, then 350, then
   50, never above 10 s); non-OOM statuses are never retried; CUresult names.
+- Per-call cap: each call in the shared-budget case now stops at 8 attempts
+  (3150 ms), and a scripted 3 s create stops at the 10 s wall ceiling after 4
+  attempts. The real-device explicit example asserts bounds (3..8 attempts or a
+  named CUresult), not an exact count: a real OOM window on this host added
+  attempts (5 to 9) and made the old `attempts=3` assertion flaky on every tree.
 
 ## Evidence (A/B, fresh processes)
 
@@ -136,8 +149,5 @@ needed 2 to 11 attempts. Three processes exhausted that run's then-6 s budget
 - If no contiguous memory comes free within 10 s of process-wide backoff, the
   probe still fails, now with the full CUresult text. Nothing in user space can
   compact host memory without root (`/proc/sys/vm/compact_memory`).
-- `vkCreateDevice` still has only the seed's 750 ms retry. A lib-level Vulkan
-  re-init retry was not added: an in-process Vulkan failure could not be induced
-  on demand to prove re-init works, because a VkDevice holder in another process
-  does not make this process fail. Follow-up: retry `vulkan_shared_session` on
-  `VK_ERROR_INITIALIZATION_FAILED` once that can be proven.
+- `vkCreateDevice` -3 has the same cause and the same policy since #13370:
+  `cuda_vulkan_vk_create_device_driver_ctx_oom_2026-12-01.md`.
