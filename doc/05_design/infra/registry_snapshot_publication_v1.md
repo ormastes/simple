@@ -1,7 +1,7 @@
 # Signed snapshot publication write planner
 
-Status: pure planner with native Windows diagnostic evidence. No signing,
-private-seed access, provisioning, deployment or end-to-end install is claimed.
+Status: publication planner and hosted readback with native Windows diagnostic
+evidence. Public hosting and end-to-end installation still need qualification.
 
 The Windows diagnostic from `8f31d2a6f31` passed exact replay with no
 activation, same-generation conflict and rollback refusal, and rejection of
@@ -44,6 +44,37 @@ The plan has three ordered responsibilities for the authenticated writer:
    VerifiedDependenciesAndCompareExchange semantics. Recheck authenticated
    approval, current state and trusted time before commit; do not activate after
    its signed expiry. The plan is not an ordinary unconditional PUT permission.
+
+`verify_hosted_package_snapshot_dependencies_v1` provides the read-only
+hosting check between these steps. The caller supplies a preselected client
+binding with the same registry and role keys as the independent approval.
+The verifier rebuilds the signed plan, then reads its immutable set from that
+exact HTTPS endpoint using the client transport. Each response must match its
+required media type, byte length and SHA-256. The reader requires status 200,
+explicit `Content-Length`, `Connection: close`, and identity bytes with no
+`Content-Encoding`, `Transfer-Encoding`, or redirect. Qualify the selected
+provider's actual serving responses before enabling public installs. A
+detached signature's filename uses the digest of its signed document. Its
+verification uses the digest of the signature bytes. A single monotonic
+budget covers planning and reads, and each request is capped at the bounded
+client deadline.
+
+Run this check after immutable writes. The check returns the verified plan
+for the hosted publisher, which still owns the fresh authorization, expiry
+and compare-and-exchange checks immediately before advancing the pointer.
+The plan is ordinary data. The publisher must obtain it from this check in
+the same operation and rely on immutable serving storage to preserve the
+checked dependencies through activation. The publisher controls object
+writes and pointer activation. Hosted deployment must demonstrate that the
+serving endpoint exposes these exact bytes.
+
+A native Windows diagnostic built from `59e1c9d931a` passed the six
+SSpec-derived cases for endpoint and signature path selection, malformed
+references, exact body verification, HTTP framing, and refusal of a mismatched
+role key. Its executable SHA-256 is
+`eddc92566ac4c24b3d6083bf8301faa8b0c4be19e5c3a1a311193b7ad7dc4e3a`.
+The diagnostic used local response fixtures. The configured provider still
+needs a real HTTPS readback.
 
 The CAS expectation includes registry, generation, snapshot digest, policy
 revision, denial-content digest and the canonical immutable-object-set digest.

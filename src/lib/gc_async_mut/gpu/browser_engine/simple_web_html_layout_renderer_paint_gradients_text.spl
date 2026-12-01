@@ -16,7 +16,7 @@ use std.common.encoding.sfnt_cmap.{CmapFormat4, CmapFormat12, parse_cmap_format4
 use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, SFNT_GLYF_MOVE, SFNT_GLYF_LINE, SFNT_GLYF_QUAD, SFNT_GLYF_CLOSE, SfntGlyfCommand, parse_sfnt_glyf_outline, sfnt_lcd_glyph_outline, SFNT_GLYPH_SELECTOR_INDEX}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_size_milli_px}
 use std.common.encoding.font_registry.{selected_font_asset_local_path_for_identity}
-use std.common.encoding.utf8.{text_codepoints}
+use std.common.encoding.utf8.{text_codepoints, codepoint_is_cluster_extend}
 use std.gc_async_mut.gpu.browser_engine.browser_file_ops.{browser_file_read_bytes}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{gradient_layer_list, parse_gradient_angle_deg, gradient_layer_entries, gradient_layer_split}
 use std.gc_async_mut.gpu.engine2d.gradient_tiles.{gradient_tile_spans, gradient_pixels_round_clip, gradient_layer_stack_over}
@@ -1556,7 +1556,11 @@ pub fn ttf_measure_text_px_milli(s: text, start: i32, endv: i32, font_size: i32,
             ci = ci + 1
             val is_ws = cp == 32 or cp == 9 or cp == 10 or cp == 13
             val gid = _ttf_cmap_glyph(face, cp)
-            if is_ws:
+            if cp >= 0x0300 and codepoint_is_cluster_extend(cp):
+                # A combining mark takes no advance and no kern; the base
+                # stays the kerning neighbour of the next glyph.
+                pass
+            elif is_ws:
                 if prev_gid > 0u32 and gid > 0u32:
                     pen_milli = pen_milli + sfnt_kern_face_pair_size_milli_px(face.font.blob, kern_info, prev_gid as i64, gid as i64, eff_milli)
                 pen_milli = pen_milli + _ttf_hmtx_advance_milli(face, gid, eff_milli, false)
@@ -1574,6 +1578,35 @@ pub fn ttf_measure_text_px_milli(s: text, start: i32, endv: i32, font_size: i32,
                 prev_gid = gid
         i = i + 1
     ((pen_milli + 500) / 1000) as i32
+
+# Composite one glyph coverage bitmap with its top-left at (gx0, gy0),
+# clipped to [cx0, cx1) x [cy0, cy1). Used for combining marks only; the
+# spacing-glyph path keeps its blit inline in the hot loop.
+fn _pgt_blit_glyph_coverage(out: [u32], fbw: i32, bmp: _TtfGlyphBitmap, gx0: i32, gy0: i32, cx0: i32, cy0: i32, cx1: i32, cy1: i32, color: u32, fg_alpha: i32) -> [u32]:
+    var res = out
+    val gx1 = gx0 + bmp.w_px
+    val gy1 = gy0 + bmp.h_px
+    val dx0 = if gx0 > cx0: gx0 else: cx0
+    val dy0 = if gy0 > cy0: gy0 else: cy0
+    val dx1 = if gx1 < cx1: gx1 else: cx1
+    val dy1 = if gy1 < cy1: gy1 else: cy1
+    if dx0 >= dx1 or dy0 >= dy1:
+        return res
+    var dy = dy0
+    while dy < dy1:
+        val src_row = (dy - gy0) * bmp.w_px
+        val dst_row = dy * fbw
+        var dx = dx0
+        while dx < dx1:
+            val cov = bmp.coverage[src_row + (dx - gx0)] as i32
+            if cov > 0:
+                val eff_alpha = if fg_alpha == 255: cov else: (cov * fg_alpha + 127) / 255
+                if eff_alpha > 0:
+                    val dst_idx = dst_row + dx
+                    res[dst_idx] = composite_over_base(color, eff_alpha, res[dst_idx])
+            dx = dx + 1
+        dy = dy + 1
+    res
 
 # Unified subpixel-phase & kerning-aware framebuffer TTF glyph range painter.
 # @allow(primitive_api)
@@ -1632,6 +1665,10 @@ pub fn ttf_paint_text_aa_clip_range_adv(
     var pen_milli: i64 = 0
     var by_pen_px: i32 = 0
     var prev_gid: u32 = 0u32
+    # Origin (milli-px, absolute) and advance of the last spacing glyph: the
+    # box a following combining mark is centred on.
+    var base_origin_milli: i64 = (x as i64) * 1000
+    var base_adv_milli: i64 = 0
     val fb_scale = _pgt_fallback_scale(font_size)
     val fb_step_milli: i64 = (6 * fb_scale * 1000) as i64
     var i = work_start
@@ -1645,14 +1682,33 @@ pub fn ttf_paint_text_aa_clip_range_adv(
             ci = ci + 1
             val is_ws = cp == 32 or cp == 9 or cp == 10 or cp == 13
             val gid = _ttf_cmap_glyph(face, cp)
-            if prev_gid > 0u32 and gid > 0u32:
+            val is_mark = cp >= 0x0300 and codepoint_is_cluster_extend(cp)
+            if prev_gid > 0u32 and gid > 0u32 and not is_mark:
                 pen_milli = pen_milli + sfnt_kern_face_pair_size_milli_px(face.font.blob, kern_info, prev_gid as i64, gid as i64, eff_milli)
-            if is_ws:
-                pen_milli = pen_milli + _ttf_hmtx_advance_milli(face, gid, eff_milli, false)
+            if is_mark:
+                # A combining mark takes no advance: its ink is centred on the
+                # base's advance box, as `font_batch_center_marks` does for the
+                # staged cpu_simd quads (see its limits: no GPOS anchor, so no
+                # vertical move and no mark stacking). No glyph, ZWJ or a
+                # variation selector: nothing drawn.
+                if gid > 0u32 and cp != 0x200D and (cp < 0xFE00 or cp > 0xFE0F):
+                    val bmp = _pgt_glyph_phased_cached(face_slot, font_size, font_size_milli, synth_bold, synth_italic, gid, 0)
+                    if bmp.w_px > 0 and bmp.h_px > 0 and bmp.coverage.len() > 0:
+                        val centre_milli = base_origin_milli + base_adv_milli / 2
+                        val ink_half_milli = ((bmp.x0_px as i64) * 2 + (bmp.w_px as i64)) * 500
+                        val mark_x = ((centre_milli - ink_half_milli + 500000500) / 1000 - 500000) as i32
+                        out = _pgt_blit_glyph_coverage(out, fbw, bmp, mark_x + bmp.x0_px, baseline_y + bmp.y0_px, cx0, cy0, cx1, cy1, color, fg_alpha)
+            elif is_ws:
+                val ws_adv_milli = _ttf_hmtx_advance_milli(face, gid, eff_milli, false)
+                base_origin_milli = (cur_pen_px as i64) * 1000
+                base_adv_milli = ws_adv_milli
+                pen_milli = pen_milli + ws_adv_milli
                 prev_gid = gid
             elif gid == 0u32:
+                base_origin_milli = (cur_pen_px as i64) * 1000
                 if _pgt_is_ui_symbol(cp):
                     val sym_adv_milli = _pgt_ui_symbol_adv_milli(eff_milli)
+                    base_adv_milli = sym_adv_milli
                     val sym_adv_px = ((sym_adv_milli + 500) / 1000) as i32
                     out = _pgt_paint_ui_symbol_clip(
                         out, fbw, fbh, cur_pen_px, baseline_y, font_size, sym_adv_px,
@@ -1666,6 +1722,7 @@ pub fn ttf_paint_text_aa_clip_range_adv(
                             out, fbw, fbh, cur_pen_px, baseline_y - 7 * fb_scale,
                             gi, color, fb_scale, italic, bold, clip
                         )
+                    base_adv_milli = fb_step_milli
                     pen_milli = pen_milli + fb_step_milli
                 prev_gid = 0u32
             else:
@@ -1707,7 +1764,10 @@ pub fn ttf_paint_text_aa_clip_range_adv(
                                         out[dst_idx] = composite_over_base(color, eff_alpha, out[dst_idx])
                                 dx = dx + 1
                             dy = dy + 1
-                pen_milli = pen_milli + _ttf_hmtx_advance_milli(face, gid, eff_milli, synth_bold and not use_by)
+                val glyph_adv_milli = _ttf_hmtx_advance_milli(face, gid, eff_milli, synth_bold and not use_by)
+                base_origin_milli = (place_x as i64) * 1000 + (phase_q as i64) * 250
+                base_adv_milli = glyph_adv_milli
+                pen_milli = pen_milli + glyph_adv_milli
                 prev_gid = gid
         if use_by:
             by_pen_px = by_pen_px + by[by_base + i]
