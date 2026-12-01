@@ -1,0 +1,85 @@
+#![allow(primitive_api)] # Script budgets are scalar step, microsecond and memory-unit counters shared across engines
+# Execution budget shared by every page-script engine.
+#
+# One task (a script block, a host callback, a microtask drain, a timer
+# callback) starts with a full budget through `begin_task`. An engine charges
+# steps and memory units as it runs and stops at the first `false`. The stop is
+# sticky until the next `begin_task`, so nothing runs "a little further" after
+# the limit.
+#
+# Pure value logic: the caller supplies the clock.
+# Design: doc/05_design/ui/web/simple_page_script_shared_execution.md (S1).
+
+pub val SCRIPT_BUDGET_STOP_STEPS = "script execution step limit reached"
+pub val SCRIPT_BUDGET_STOP_DEADLINE = "script execution deadline reached"
+pub val SCRIPT_BUDGET_STOP_MEMORY = "script execution memory limit reached"
+
+# The JS engine's default: about 2,500,000 iterations of `s = s + i`.
+pub val SCRIPT_BUDGET_DEFAULT_STEPS: i64 = 20000000
+
+pub class ScriptExecutionBudget:
+    step_limit: i64
+    steps_remaining: i64
+    task_micros: i64
+    deadline_micros: i64
+    memory_unit_limit: i64
+    memory_units_used: i64
+    stop_reason: text
+
+    static fn with_steps(step_limit: i64) -> ScriptExecutionBudget:
+        ScriptExecutionBudget.with_limits(step_limit, 0, 0)
+
+    static fn with_limits(step_limit: i64, task_micros: i64, memory_unit_limit: i64) -> ScriptExecutionBudget:
+        """A limit of 0 means that axis is not bounded, except steps:
+        a step limit of 0 stops the first charged step."""
+        ScriptExecutionBudget(
+            step_limit: step_limit,
+            steps_remaining: step_limit,
+            task_micros: task_micros,
+            deadline_micros: 0,
+            memory_unit_limit: memory_unit_limit,
+            memory_units_used: 0,
+            stop_reason: ""
+        )
+
+    me begin_task(now_micros: i64):
+        self.steps_remaining = self.step_limit
+        self.memory_units_used = 0
+        self.stop_reason = ""
+        if self.task_micros > 0:
+            self.deadline_micros = now_micros + self.task_micros
+        else:
+            self.deadline_micros = 0
+
+    fn is_stopped() -> bool:
+        self.stop_reason != ""
+
+    fn steps_used() -> i64:
+        self.step_limit - self.steps_remaining
+
+    me charge_steps(count: i64) -> bool:
+        if self.stop_reason != "":
+            return false
+        if count > self.steps_remaining:
+            self.steps_remaining = 0
+            self.stop_reason = SCRIPT_BUDGET_STOP_STEPS
+            return false
+        self.steps_remaining = self.steps_remaining - count
+        true
+
+    me charge_memory(units: i64) -> bool:
+        if self.stop_reason != "":
+            return false
+        self.memory_units_used = self.memory_units_used + units
+        if self.memory_unit_limit > 0 and self.memory_units_used > self.memory_unit_limit:
+            self.stop_reason = SCRIPT_BUDGET_STOP_MEMORY
+            return false
+        true
+
+    me check_deadline(now_micros: i64) -> bool:
+        if self.stop_reason != "":
+            return false
+        if self.deadline_micros > 0 and now_micros >= self.deadline_micros:
+            self.stop_reason = SCRIPT_BUDGET_STOP_DEADLINE
+            return false
+        true

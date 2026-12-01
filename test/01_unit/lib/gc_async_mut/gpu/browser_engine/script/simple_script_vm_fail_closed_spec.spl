@@ -1,0 +1,68 @@
+# SimpleScript VM: constructs it cannot run stop the script with an error
+# instead of running wrongly, and a runaway loop reports the shared budget stop.
+use std.common.script_host.execution_budget.{SCRIPT_BUDGET_STOP_STEPS}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _fc_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='out'>0</div></body></html>"), true)
+    vm
+
+describe "SimpleScript VM fail-closed":
+    it "stops at match instead of running every arm":
+        var vm = _fc_vm()
+        val ok = vm.execute("val x = 1\nmatch x:\n    1:\n        print(\"one\")\n    2:\n        print(\"two\")\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: unsupported construct: match")
+        expect(vm.logs).to_equal([])
+
+    it "stops at break instead of ignoring it":
+        var vm = _fc_vm()
+        val ok = vm.execute("var i = 0\nwhile i < 10:\n    i = i + 1\n    if i == 3:\n        break\nprint(i)\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: unsupported construct: break")
+        expect(vm.logs).to_equal([])
+
+    it "stops at class, struct, use and continue":
+        for word in ["class", "struct", "use", "continue"]:
+            var vm = _fc_vm()
+            var src = "{word} Foo:\n    print(\"body\")\n"
+            if word == "continue":
+                src = "continue\nprint(\"body\")\n"
+            if word == "use":
+                src = "use std.text\nprint(\"body\")\n"
+            expect(vm.execute(src)).to_equal(false)
+            expect(vm.error).to_equal("SimpleScript: unsupported construct: {word}")
+            expect(vm.logs).to_equal([])
+
+    it "still treats a name that only starts with a keyword as a name":
+        var vm = _fc_vm()
+        val ok = vm.execute("val matches = 2\nval user = 3\nprint(matches + user)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["5"])
+
+    it "runs a loop past the old 4096 cap to completion":
+        var vm = _fc_vm()
+        val ok = vm.execute("var i = 0\nwhile i < 5000:\n    i = i + 1\nprint(i)\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["5000"])
+
+    it "stops a runaway while loop with the shared budget reason":
+        var vm = _fc_vm()
+        vm.budget.step_limit = 300
+        val ok = vm.execute("var i = 0\nwhile true:\n    i = i + 1\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: {SCRIPT_BUDGET_STOP_STEPS}")
+        expect(vm.logs).to_equal([])
+
+    it "stops a for loop that exceeds the budget and gives each task a full budget":
+        var vm = _fc_vm()
+        vm.budget.step_limit = 4
+        val bad = vm.execute("var s = 0\nfor x in [1, 2, 3, 4, 5, 6]:\n    s = s + x\nprint(s)\n")
+        expect(bad).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: {SCRIPT_BUDGET_STOP_STEPS}")
+        val good = vm.execute("var t = 0\nfor x in [1, 2, 3]:\n    t = t + x\nprint(t)\n")
+        expect(good).to_equal(true)
+        expect(vm.logs).to_equal(["6"])
