@@ -372,6 +372,13 @@ pub struct MirLowerer<'a> {
     pub(super) fresh_obj_pending: std::collections::HashSet<usize>,
     /// Todo 611: result locals of that factory; their lends are re-checked.
     pub(super) fresh_obj_result_locals: std::collections::HashSet<usize>,
+    /// Todo 611: unbound class temporaries of the function being lowered
+    /// (`object_borrow::compute_temp_object_releases`; empty unless
+    /// `block_array_release`).
+    pub(super) temp_object_releases: super::object_borrow::TempObjectReleases,
+    /// Register each planned temporary lowered to (`None`: unconfirmed or
+    /// lowered twice, never freed), until its consumer takes it.
+    pub(super) temp_object_regs: HashMap<usize, Option<crate::mir::VReg>>,
     /// Functions of the module being lowered whose every result is a fresh
     /// struct block (all lanes); see `returned_struct_free`.
     pub(super) fresh_struct_returns: HashMap<String, TypeId>,
@@ -533,6 +540,8 @@ impl<'a> MirLowerer<'a> {
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
+            temp_object_releases: Default::default(),
+            temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
@@ -605,6 +614,8 @@ impl<'a> MirLowerer<'a> {
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
+            temp_object_releases: Default::default(),
+            temp_object_regs: HashMap::new(),
             fresh_struct_returns: HashMap::new(),
             struct_return_releases: Default::default(),
             struct_release_ready: std::collections::HashSet::new(),
@@ -3188,6 +3199,19 @@ impl<'a> MirLowerer<'a> {
         self.struct_release_ready.clear();
         self.struct_return_releases =
             super::returned_struct_free::compute_struct_return_releases(func, &self.fresh_struct_returns);
+        self.temp_object_regs.clear();
+        self.temp_object_releases = match self.type_registry {
+            Some(registry) if self.block_array_release => {
+                let this = &*self;
+                super::object_borrow::compute_temp_object_releases(func, registry, &this.borrow_summary, &|ty| {
+                    !this.copies_as_value_struct(ty)
+                        && !registry
+                            .get_type_name(ty)
+                            .is_some_and(|name| this.inject_functions.contains_key(&format!("{name}.new")))
+                })
+            }
+            _ => Default::default(),
+        };
         self.local_type_name_hints = func
             .params
             .iter()

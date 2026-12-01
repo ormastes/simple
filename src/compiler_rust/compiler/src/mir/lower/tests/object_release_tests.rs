@@ -657,3 +657,143 @@ fn fresh_object_summary_admits_only_fresh_factories() {
         assert!(!fresh.contains_key(name), "{name} must not be summarized fresh");
     }
 }
+
+// ---- unbound temporaries (todo 611): `Pt(..).x`, `take(mk(i))` -------------
+//
+// A class literal or fresh-factory result consumed by a field read or a
+// borrowing call, and bound nowhere, is freed right after that consumer
+// (`object_borrow::compute_temp_object_releases`, confirmed at lowering).
+
+#[test]
+fn releases_temporary_field_read() {
+    releases("        acc = acc + Pt(x: i, y: 1).x\n");
+    releases("        acc = acc + mk(i).y\n");
+}
+
+#[test]
+fn releases_temporary_borrowing_receiver() {
+    releases("        acc = acc + Pt(x: i, y: 1).sum()\n");
+    releases("        acc = acc + mk(i).twice()\n");
+}
+
+#[test]
+fn releases_temporary_borrowed_argument() {
+    releases("        acc = acc + take(Pt(x: i, y: 1))\n");
+    releases("        acc = acc + take(mk(i))\n");
+    releases("        acc = acc + g_last.plus(Pt(x: i, y: 1))\n");
+}
+
+#[test]
+fn releases_temporary_receiver_and_argument() {
+    assert_eq!(jit_frees("        acc = acc + Pt(x: i, y: 1).plus(mk(i))\n"), 2);
+}
+
+#[test]
+fn releases_discarded_factory_call() {
+    releases("        mk(i)\n        acc = acc + 1\n");
+}
+
+#[test]
+fn releases_only_the_outer_temporary_of_a_field_chain() {
+    // `mk(i)` is stored into the Box2 literal's field: only the Box2 block dies.
+    releases("        acc = acc + Box2(cell: mk(i), tag: 0).cell.x\n");
+}
+
+#[test]
+fn releases_temporary_read_in_interpolation() {
+    releases("        val s = \"{Pt(x: i, y: 1).x}\"\n        acc = acc + s.len()\n");
+}
+
+#[test]
+fn keeps_temporary_that_escapes() {
+    for body in [
+        "        acc = acc + 1\n        stash(Pt(x: i, y: 1))\n",
+        "        keep.push(Pt(x: i, y: 1))\n",
+        "        keep.push(mk(i))\n",
+        "        g_last = Pt(x: i, y: 1)\n",
+        "        g_last = mk(i)\n",
+        "        g_box.cell = Pt(x: i, y: 1)\n",
+        "        Pt(x: i, y: 1).keep()\n",
+        "        Pt(x: i, y: 1).park()\n",
+        "        g_last.adopt(Pt(x: i, y: 1))\n",
+        "        acc = acc + Pt(x: i, y: 1).ident().sum()\n",
+        "        acc = acc + mk(i).ident().x\n",
+        "        acc = acc + mk_param(Pt(x: i, y: 1)).x\n",
+        "        acc = acc + mk_global(i).x\n",
+        "        acc = acc + mk_cached(i).x\n",
+        "        acc = acc + via_trait(Sq(s: i))\n",
+        "        acc = acc + Pt(x: i, y: 1).scoped()\n",
+        "        val f = Pt(x: i, y: 1).later()\n        acc = acc + f()\n",
+        "        val s = \"{Pt(x: i, y: 1)}\"\n        acc = acc + s.len()\n",
+        "        acc = acc + take2(Box2(cell: Pt(x: i, y: 0), tag: 0), Pt(x: i, y: 1))\n",
+    ] {
+        let frees = jit_frees(body);
+        // `take2` keeps its Box2 argument but borrows `q`: that one temporary dies.
+        let want = usize::from(body.contains("take2"));
+        assert_eq!(frees, want, "temporary must not be released:\n{body}");
+    }
+}
+
+#[test]
+fn keeps_returned_temporary() {
+    let src = "fn g(i: i64) -> Pt:\n    Pt(x: i, y: 1)\n\nfn h(i: i64) -> Pt:\n    mk(i)\n";
+    let mir = lower(src, true);
+    assert_eq!(frees_in(&mir, "g"), 0);
+    assert_eq!(frees_in(&mir, "h"), 0);
+}
+
+#[test]
+fn keeps_tail_factory_call_value() {
+    // The tail expression statement is the function's value, not discarded.
+    let src = "fn g(i: i64) -> Pt:\n    val n = i + 1\n    mk(n)\n";
+    assert_eq!(frees_in(&lower(src, true), "g"), 0);
+}
+
+#[test]
+fn interpreter_lane_never_releases_temporaries() {
+    let src = loop_fn("        acc = acc + Pt(x: i, y: 1).x + take(mk(i)) + mk(i).sum()\n");
+    assert_eq!(frees_in(&lower(&src, false), "f"), 0);
+}
+
+// ---- module-init: a loop inside a global initializer ----------------------
+
+#[test]
+fn releases_object_local_in_module_init_loop() {
+    let src = "val H = if true:\n    var s = 0\n    var k = 0\n    while k < 10:\n        val p = Pt(x: k, y: 1)\n        s = s + p.x\n        k = k + 1\n    s\nelse:\n    0\n\nfn main():\n    print H\n";
+    let mir = lower(src, true);
+    let init: usize = mir
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("__module_init") || f.name.starts_with("__dyninit_part_"))
+        .map(|f| frees_in(&mir, &f.name))
+        .sum();
+    assert_eq!(init, 1, "the loop-local instance is released once per iteration");
+}
+
+#[test]
+fn keeps_module_init_local_that_reaches_a_global() {
+    let src = "val H = if true:\n    var k = 0\n    while k < 10:\n        val p = Pt(x: k, y: 1)\n        g_last = p\n        k = k + 1\n    k\nelse:\n    0\n\nfn main():\n    print H\n";
+    let mir = lower(src, true);
+    let init: usize = mir
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("__module_init") || f.name.starts_with("__dyninit_part_"))
+        .map(|f| frees_in(&mir, &f.name))
+        .sum();
+    assert_eq!(init, 0, "an instance stored into a global is never released");
+}
+
+#[test]
+fn keeps_module_init_array_local() {
+    // Only object locals are admitted in module init; arrays keep the gate.
+    let src = "val H = if true:\n    var s = 0\n    var k = 0\n    while k < 10:\n        val a = [k, 1]\n        s = s + a[0]\n        k = k + 1\n    s\nelse:\n    0\n\nfn main():\n    print H\n";
+    let mir = lower(src, true);
+    let frees: usize = mir
+        .functions
+        .iter()
+        .filter(|f| f.name.starts_with("__module_init") || f.name.starts_with("__dyninit_part_"))
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.instructions))
+        .filter(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_free")))
+        .count();
+    assert_eq!(frees, 0);
+}

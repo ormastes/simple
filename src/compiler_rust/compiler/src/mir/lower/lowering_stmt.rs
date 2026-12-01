@@ -1770,6 +1770,12 @@ impl<'a> MirLowerer<'a> {
                     self.last_expr_value = None;
                     return Ok(());
                 }
+                // Todo 611: the same for a discarded class-factory call
+                // (`object_borrow::TempObjectReleases::discarded_calls`).
+                if self.release_discarded_temp_object(stmt, expr, vreg)? {
+                    self.last_expr_value = None;
+                    return Ok(());
+                }
                 // Track the last expression value for implicit returns.
                 //
                 // An expression statement in tail position IS the return value
