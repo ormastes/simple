@@ -526,3 +526,23 @@ Design: `doc/05_design/ui/web/simple_page_script_shared_execution.md`. Read its 
 - That JIT is not a sandbox. Page source declaring `extern fn rt_env_get` read the host environment; `use` and undeclared `rt_*` calls fail to compile. There is no step or time budget and calls pass only i64. TODO 581-583, 588 (traps kill the process) and 589 (the JIT entry skips the type checker) are the seed changes that close this; no page path calls the JIT until all five are in the deployed seed.
 - `app.io.jit_sffi.jit_eval` (self-hosted frontend + interpreter) costs 33 s and 1.7 GB to import under the seed and fails on a recursive function. Do not route pages through it.
 - Shared with the JS lane, one of each: the execution budget type in `src/lib/common/`, the DOM/BOM capability module, `pump_script_turn`, the JIT wrapper. JS keeps its own bytecode tier; only the native tier is shared.
+
+## JS codec answers come from execution, not exact source (2026-12-01, D14)
+
+`JsRuntime.eval` checks `_eval_browser_host_fast_path` (runtime.spl) before
+parsing. Its 15 TextEncoder/TextDecoder/WebAssembly.validate exact-string
+entries were deleted: they ignored runtime state, such as a global replaced by an
+earlier eval. Traps found behind them:
+- Plain `JsRuntime.new` had no `Uint8Array`/`ArrayBuffer` globals; only
+  BrowserSession registered them. They are now in `setup_globals`.
+- `encodeInto` counted `read` in bytes and split multibyte sequences. It is now
+  WHATWG (whole sequences, UTF-16 `read`).
+- The honest cost of `new TextEncoder().encode('hello')` is ~10 ms/eval on the
+  seed (TODO 621). JS strings are code-point based (TODO 622).
+  `String.fromCharCode` is missing (TODO 620).
+- `node_api_conformance_spec` `_eval_str` calls `JsLogger.new(LogLevel.Error)`
+  (arity error), so 215 of its 218 failures never reach `eval`. Use
+  `JsLogger(level: ...)`. Evidence specs: `test/03_system/feature/js/text_codec_general_spec.spl`
+  and `test/03_system/app/browser/feature/wasm_validate_general_spec.spl` (node 22 oracle).
+- About 100 other exact strings (process/os/Buffer/require/fs/http) remain in
+  the same function and in `_eval_node_file_fast_path`. They are the same D14 class.
