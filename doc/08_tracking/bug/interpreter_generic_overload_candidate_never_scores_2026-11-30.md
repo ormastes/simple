@@ -1,7 +1,7 @@
 # Interpreter overload probe: a generic candidate never scores, so a mixed set runs the wrong body
 ## Registered 2026-11-30 (found while fixing the generic-fn "selects none" regression of interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27)
 
-**Status:** FIXED 2026-12-01 (branch work/seed-generic-score-20261201; see "Fix" below)
+**Status:** FIXED 2026-12-01 (branch work/seed-generic-score-20261201; Any-relay probe `a` fixed on work/seed-any-relay-overload-20261201; see "Fix" below)
 **Severity:** P3
 **Lane observed:** Windows x86_64, seeds 20261128f, 20261128g, 20261130-genfix (pre-existing; not introduced by 5a2bdb4f376)
 **Related:** interpreter_wrong_owner_arg_overload_fallthrough_2026_11_27,
@@ -153,11 +153,46 @@ Still open:
 - The static-method note above (class-level type parameters on a
   `Class__m` bare-name probe): FIXED on the interpreter lane, see "Static
   method follow-up" below.
-- Pre-existing, also on the pre-fix seeds: an Any-typed argument relayed
-  through an untyped parameter (`fn relay(v): kind(v)` called with an
-  `Other`) gives JIT=1 against interpreter=2. The MIR exact match pairs the
-  Any argument with the generic's Any slot, while the interpreter scores the
-  runtime `Other`. Probe: scratchpad `probes/a`. Not changed here.
+- FIXED 2026-12-01, see "Any-relay fix" below: an Any-typed argument
+  relayed through an untyped parameter (`fn relay(v): kind(v)` called with
+  an `Other`) gave JIT=1 against interpreter=2. This was pre-existing and
+  also showed on the pre-fix seeds. Probe: scratchpad `probes/a`.
+
+### Any-relay fix (2026-12-01, branch work/seed-any-relay-overload-20261201)
+
+Root cause: rule 1, the exact match, caught it, not `generic_fit`. Under
+the run/JIT lane's lenient lowering, an untyped parameter `v` is
+`TypeId::ANY`. The generic `T` slot is the same `TypeId(14)`, which is the `TypeId::ANY` constant (`type_system.rs:112`). This corrects the earlier note that `T` lowers to a separately registered `HirType::Any` id. So
+`param_tys == arg_tys` matched `kind$dup0`, the generic, before
+`generic_fit` ran. The MIR trace showed
+`args=[TypeId(14)] cands=[([TypeId(14)], "kind$dup0"), ([TypeId(16)], "kind")] exact=Some("kind$dup0")`.
+No runtime overload dispatch exists for free functions, so the fix is to
+error and demote.
+
+- An exact match whose argument list contains an Any-typed argument is
+  taken only when every other same-arity candidate provably rejects the
+  call. Otherwise the call falls through to "select none of them" and the
+  module demotes to the interpreter, which dispatches on the runtime value.
+- `provably_rejects` (also used by `generic_fit`) now compares runtime
+  kinds that the interpreter's `value_type_matches_name` never crosses:
+  - a class, by identity
+  - a number, with int and float grouped so no widening is assumed away
+  - text
+  - bool
+
+  Before, only class-vs-class counted. Arrays, generics, Any, traits and
+  enums never reject. This keeps `f(v, 3)` with `f(x, n: i64)` beside
+  `f(x, s: text)` compiling directly instead of demoting.
+- An extern of the same name still takes the bare-name arm when nothing
+  is selected. That arm existed before. None of the overload-set names seen
+  in the corpus below (`expect`, `skip*`, `resolve`, `env_get`,
+  `symbol_name`, `hir_owned_artifact_{store,load}_blob_v1`) has an
+  `extern fn` under `src/` (checked with `git grep`).
+- Widening `provably_rejects` also changes `generic_fit`: probe c
+  (`f("s")` with `f(a: i64)` beside `f(x)`) now compiles to `f(x)` (2)
+  instead of demoting. This is pinned by a cargo test.
+
+Evidence: see "Any-relay verification" under Evidence.
 
 ## Evidence
 
@@ -300,7 +335,7 @@ class (`use blib.{Box, Thing}`) are also covered. Both are observed results
 impl-block case was not traced.
 
 Not covered (gaps, unchanged):
-- Enum static methods (`Enum__m`). Enums are not in `classes`.
+- FIXED 2026-12-01: enum static methods (`Enum__m`). Entry-module enum statics were not registered as mangled fns at all, and `mangled_static_owner` (was `_class`) now also resolves through the call site's `enums` table via `StaticOwner` (name + span match, multi-candidate path only, no per-call allocation). Evidence: cargo tests `mangled_static_method_of_a_generic_enum_sees_the_enum_type_parameter` (121) and `..._concrete_enum_still_rejects_a_wrong_class` fail before ("function `Opt__make` not found"), pass after; interpreter_generic_fn_class_arg 31/31. Still open: imported-module (lazy path) enum statics are not in FUNCTION_OVERLOADS.
 - The JIT lane. A bare `Box__make` call does not resolve there ("unresolved
   external symbol 'Box__make'"), so the module demotes to the interpreter,
   which is the lane fixed here.
@@ -350,3 +385,86 @@ Evidence (static method follow-up). The seed is
   - parity; RSS 1295 MB on both
   - genscore run 1 overlapped the spec run (wall 60.7 s against 35.9 s
     CPU). Runs 2 and 3 alone still show parity.
+
+## Two modules declaring `class Box`: `Box__make` not found (2026-12-01)
+
+Fixed on the interpreter lane. Seed `simple-local-20261201-genscore.exe`
+reproduced `error[E1002]: function `Box__make` not found` when `pa` and `pb`
+both declare `class Box` with `static fn make`, for a call from the importer of
+either (the dot form `Box.make(..)` worked).
+
+Root cause: registration (`evaluation_helpers.rs`) names a static method
+`<identity>__make`, where `identity` is the bare class name only for a class no
+other module owns, and the owner-mangled `__spl_flat_<stem>_<hash>__Box`
+otherwise. With a collision no bare `Box__make` is registered at all, and the
+call path had no step that mapped `Box__make` back through the caller's import.
+
+Fix (`interpreter_call/mod.rs`): before the E1002 error, `scoped_static_function`
+splits the name at each `__`; `imported_class_static` follows the calling
+module's import binding for `Box` (re-export facades, bounded to 16 hops) to the
+declaring owner and calls that owner's `<identity>__make`. Selection is by the
+caller's own import, not by span. With no binding in scope and two or more
+owner-mangled `..__Box__make` candidates the call is rejected as
+"reference to `Box__make` is ambiguous: N modules declare class `Box`".
+The failure-path only; no hot path is touched, so no perf measurement was taken.
+
+Tests: `compiler/tests/interpreter_dup_class_static_mangled_call.rs` (3).
+Not covered: the JIT lane (still demotes), enum statics.
+### Any-relay verification (branch work/seed-any-relay-overload-20261201)
+
+- Seed `C:/dev/keep/seeds/simple-local-20261201-anyrelay.exe`, bootstrap
+  profile, built at `819a0b40303`, sha256 prefix ba192d5ed9efabd5.
+
+  | probe | interpret | jit (genscore) | jit (anyrelay) |
+  |---|---|---|---|
+  | a | `anyarg_other=2` | `1` (wrong) | `2`, demoted (select none) |
+  | b1 | `f_int=200 f_arr=100 g_int=300` | same, demoted | same, demoted |
+  | b2 | `f_int=200 f_arr=100 g_int=300` | same, demoted | same, demoted |
+  | c | `f_text=2 f_int=1 o=0` | same, demoted | same, now compiled (no select none) |
+  | neg (`main_overload_neg.spl`) | rc=1 "selects none of the overloads" | — | rc=1, same error |
+
+  Probe c no longer demotes: `f("s")` with `f(a: i64)` beside `f(x)` now
+  selects `f(x)` via `generic_fit`, because the `i64` rival provably rejects
+  `text`.
+- cargo, `--test-threads=1`:
+  - `generic_overload_compiled_lane`: 8/8. New tests: probe c `f("s")` = 2 compiled directly; Any-relay matches the
+    interpreter or demotes; a statically typed `Other` compiles directly
+    (2); `f(v, 3)` with an `i64`/`text` rival compiles directly (1). The
+    test helper now lowers with `lower_with_context_lenient`, as the
+    run/JIT lane does, so an untyped parameter is `TypeId::ANY`.
+  - `interpreter_generic_fn_class_arg`: 21/21.
+  - `call_arg_single_evaluation`: 13/13.
+  - `same_name_fn_binding`: 3/3.
+- Specs, with `SIMPLE_BIN` set to the seed:
+  - `wrong_owner_arg_overload_spec`: 4/4.
+  - `mir_extern_fn_symbols_site_spec`: 3/3.
+- p7 MIR probe, interpreter lane, 3 interleaved runs:
+  - genscore: CPU 33.3, 31.5, 29.8 s (mean 31.5 s)
+  - anyrelay: CPU 31.6, 29.7, 30.3 s (mean 30.5 s)
+  - parity; `mir_hash=483848787` is identical, and RSS is 1294 MB on both.
+  - p7 cannot run in jit mode on either seed: whole-program HIR fails on the
+    `compiler.*` import first. So it carries no demotion signal.
+- JIT demotion check: the first 12 `test/01_unit/compiler/mir/*_spec.spl`
+  files, run with `SIMPLE_EXECUTION_MODE=jit`.
+  - genscore and anyrelay both show 0 "select none" and 0 `jit-fallback`
+    lines, with 96 passed on each.
+  - Those runs print 106 co-compiled-definition warnings for 10 overload
+    sets, so the overload sets are present. This does not prove that MIR
+    lowering reached the changed call sites. Demotion beyond the probes is
+    therefore not measured: probe a now demotes, and probe c no longer does.
+
+### Follow-up (2026-12-01, `work/seed-dup-class-static-followup-20261201`)
+
+- `scoped_static_function` / `ambiguous_static_reference` are split: the
+  ambiguity check no longer sits inside the `__` split loop (it used the whole
+  name on every pass), and only the failure path reports it.
+- The facade walk is the existing `owner_module_def` (now `pub(crate)`), so a
+  `export use m.*` edge resolves and the caller's OWN declaration is found by
+  the first lookup (`flatten_owner_mangled_name(current, class)`).
+- Tests that failed before this change: `caller_declaring_its_own_box_resolves_to_it`,
+  `class_name_containing_double_underscore_resolves`.
+- Item 4 (first-loaded class keeps its bare name; a `Box__make` from the importer of the second `Box` runs the first's static): not reproduced; pinned by test. The case
+  `import_of_second_loaded_class_beats_first_loaded_bare_name` passes on the pre-change code, so no speculative pre-Priority-4 guard was added (it would put a check on every identifier call). The `*`
+  glob facade case (`glob_facade_import_resolves_to_declaring_class`) passed
+  on the pre-change code in this lane, so those two tests guard the behaviour
+  but do not discriminate; the bare-name hazard stays unproven by a probe.

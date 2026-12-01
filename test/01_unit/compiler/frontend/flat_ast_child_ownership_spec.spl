@@ -111,6 +111,44 @@ describe "flat AST canonical child ownership":
         expect(marked.index_of("__SIMPLE_COMPILER_COVERAGE_MANIFEST_BEGIN__")).to_equal(marked.last_index_of("__SIMPLE_COMPILER_COVERAGE_MANIFEST_BEGIN__"))
         expect(marked.index_of("__SIMPLE_COMPILER_COVERAGE_MANIFEST_END__")).to_equal(marked.last_index_of("__SIMPLE_COMPILER_COVERAGE_MANIFEST_END__"))
 
+    # The manifests are built in one pass (runtime join), not by repeated
+    # `out = out + row`, which retained every prefix in native code (todo row 510:
+    # +8.2 GB for 7,986 rows on P4). Pin the exact bytes so the builder shape
+    # can never change the format: one LF after every line, the last included.
+    it "renders the coverage and MC/DC manifests byte-exactly, empty and populated":
+        step("Verify: renders the coverage and MC/DC manifests byte-exactly, empty and populated")
+        val coverage_header = "version: 1.0\ndecisions |id, file, line, column, true_count, false_count|\n"
+        val conditions_header = "conditions |decision_id, condition_id, file, line, column, true_count, false_count|\n"
+        val obligations_header = "schema: simple-mcdc-obligations-v1\n" +
+            "evidence_state: obligations-only\n" +
+            "identity_scheme: escaped-path+source-byte-offset-v1\n" +
+            "exclusion_identity_version: source-offset-v1\n"
+        ast_reset()
+        compiler_coverage_inventory_reset(true)
+        expect(compiler_coverage_inventory_sdn()).to_equal(coverage_header + conditions_header)
+        expect(compiler_mcdc_obligation_manifest_sdn()).to_equal(obligations_header)
+
+        val decision_span = flat_span_new(10, 30, 2, 5)
+        val condition_span = flat_span_new(20, 25, 2, 8)
+        val condition = expr_bool_lit(1, condition_span)
+        val then_stmt = stmt_return_stmt(expr_int_lit(1, condition_span), condition_span)
+        val reachable_if = stmt_if_stmt(condition, [then_stmt], elif_new(condition, [then_stmt], []), decision_span)
+        module_add_decl(decl_fn("covered", [], [], -1, [reachable_if], 0, [], decision_span))
+        compiler_coverage_inventory_record_module("exact.spl")
+        expect(compiler_coverage_inventory_valid()).to_equal(true)
+        expect(compiler_coverage_inventory_sdn()).to_equal(
+            coverage_header + "21, exact.spl, 2, 8, 0, 0\n" +
+            conditions_header + "21, 21, exact.spl, 2, 8, 0, 0\n")
+        val obligations = compiler_mcdc_obligation_manifest_sdn()
+        expect(obligations.starts_with(obligations_header)).to_equal(true)
+        val rows = obligations.substring(obligations_header.len()).split("\n")
+        # oracle: one condition row and one formal context row, each LF-terminated
+        # (split leaves exactly one trailing empty element).
+        expect(rows.len()).to_equal(3)
+        expect(rows[0].starts_with("condition|")).to_equal(true)
+        expect(rows[1].starts_with("context|")).to_equal(true)
+        expect(rows[2]).to_equal("")
+
     it "derives distinct decision and atomic-condition keys from parsed source":
         step("Verify: derives distinct decision and atomic-condition keys from parsed source")
         compiler_coverage_inventory_reset(true)

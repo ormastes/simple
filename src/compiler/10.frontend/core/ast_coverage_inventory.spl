@@ -235,12 +235,18 @@ fn compiler_coverage_inventory_record_module(path: text):
 
 fn compiler_coverage_inventory_valid() -> bool: inventory_error == ""
 fn compiler_coverage_inventory_error() -> text: inventory_error
+# Manifests are built as a line list and joined once (runtime two-pass,
+# single allocation). `out = out + row + "\n"` per row was quadratic, and in
+# native code every intermediate prefix stayed resident: 7,986 MC/DC rows
+# (~1 MB) held ~8.2 GB on P4 for a `use std.spec` closure (todo row 510). The
+# trailing "" makes join end every line, the last included, with LF.
 fn compiler_coverage_inventory_sdn() -> text:
-    var out = "version: 1.0\ndecisions |id, file, line, column, true_count, false_count|\n"
-    for row in inventory_decisions: out = out + row + "\n"
-    out = out + "conditions |decision_id, condition_id, file, line, column, true_count, false_count|\n"
-    for row in inventory_conditions: out = out + row + "\n"
-    out
+    var lines: [text] = ["version: 1.0", "decisions |id, file, line, column, true_count, false_count|"]
+    for row in inventory_decisions: lines.push(row)
+    lines.push("conditions |decision_id, condition_id, file, line, column, true_count, false_count|")
+    for row in inventory_conditions: lines.push(row)
+    lines.push("")
+    lines.join("\n")
 fn compiler_coverage_inventory_marked() -> text:
     "__SIMPLE_COMPILER_COVERAGE_MANIFEST_BEGIN__\n" +
         compiler_coverage_inventory_sdn() +
@@ -251,17 +257,19 @@ fn compiler_coverage_inventory_emit():
 fn compiler_mcdc_obligation_manifest_sdn() -> text:
     # Obligations are not runtime independence evidence. The explicit state
     # prevents a zero-count compiler inventory from being mistaken for PASS.
-    var out = "schema: simple-mcdc-obligations-v1\n" +
-        "evidence_state: obligations-only\n" +
-        "identity_scheme: escaped-path+source-byte-offset-v1\n" +
-        "exclusion_identity_version: source-offset-v1\n"
+    var lines: [text] = [
+        "schema: simple-mcdc-obligations-v1",
+        "evidence_state: obligations-only",
+        "identity_scheme: escaped-path+source-byte-offset-v1",
+        "exclusion_identity_version: source-offset-v1"]
     for obligation in inventory_mcdc_obligations:
-        out = out + obligation + "\n"
+        lines.push(obligation)
     # Context rows are additive in v1: legacy consumers ignore unknown row
     # kinds, while masking-aware consumers require and validate them.
     for context in inventory_mcdc_contexts:
-        out = out + context + "\n"
-    out
+        lines.push(context)
+    lines.push("")
+    lines.join("\n")
 
 fn compiler_mcdc_obligation_manifest_marked() -> text:
     "__SIMPLE_MCDC_OBLIGATION_MANIFEST_BEGIN__\n" +
