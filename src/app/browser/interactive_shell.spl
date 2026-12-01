@@ -48,6 +48,18 @@ use app.browser.render_adapter.{
 use app.browser.window_state.{
     browser_hit_test_link_or_button, browser_resolve_relative_url
 }
+use common.image.png_encode.{encode_argb_to_png}
+use common.json.value.{
+    json_parse_value, json_value_get, json_value_as_text, json_value_as_i64
+}
+use common.text_advanced.{escape_json}
+use std.io_runtime.{file_write_bytes}
+use std.nogc_sync_mut.io.tcp.{
+    tcp_listener_bind_fd, tcp_listener_accept_fd_timeout,
+    tcp_fd_set_read_timeout, tcp_fd_read_line_or_empty,
+    tcp_fd_read_text_or_empty, tcp_fd_close
+}
+use std.nogc_sync_mut.sffi.net.{io_tcp_write_text}
 use app.browser.gui_window.{
     browser_window_open_extent, browser_window_drawable_extent,
     browser_window_present_frame, browser_window_sleep, browser_window_poll_event
@@ -668,13 +680,15 @@ impl BrowserShellSession:
                 BrowserFlag.Off
 
     me _handle_key_down(ev: BrowserWindowEvent) -> BrowserFlag:
-        val canon = winit_keycode_to_canon(ev.keycode.value)
+        self._handle_canon_key_down(winit_keycode_to_canon(ev.keycode.value), ev.modifiers)
+
+    me _handle_canon_key_down(canon: i64, ev_modifiers: BrowserModifiers) -> BrowserFlag:
         if canon == CANON_SHIFT or canon == CANON_CTRL or canon == CANON_ALT or canon == CANON_META:
             self.active_modifiers = _update_modifier(self.active_modifiers, canon, BrowserModifierFlag.Active)
             return BrowserFlag.Off
         val has_accel = (
             self.active_modifiers.has_primary_accel() == BrowserFlag.On or
-            ev.modifiers.has_primary_accel() == BrowserFlag.On
+            ev_modifiers.has_primary_accel() == BrowserFlag.On
         )
         if has_accel:
             if canon == CANON_L:
@@ -889,6 +903,313 @@ impl BrowserShellSession:
                 self.compositor.mark_chrome_dirty()
         res
 
+fn _probe_json_str(key: text, value: text) -> text:
+    "\"" + escape_json(key) + "\":\"" + escape_json(value) + "\""
+
+fn _probe_json_int(key: text, value: i64) -> text:
+    "\"" + escape_json(key) + "\":" + value.to_text()
+
+fn _probe_json_bool(key: text, value: bool) -> text:
+    val b = if value: "true" else: "false"
+    "\"" + escape_json(key) + "\":" + b
+
+fn _probe_json_field_text(json: text, key: text) -> text:
+    if json.trim() == "":
+        return ""
+    match json_parse_value(json):
+        Ok(root):
+            if val v = json_value_get(root, key):
+                return json_value_as_text(v) ?? ""
+            ""
+        Err(_):
+            ""
+
+fn _probe_json_field_int(json: text, key: text, fallback: i64) -> i64:
+    if json.trim() == "":
+        return fallback
+    match json_parse_value(json):
+        Ok(root):
+            if val v = json_value_get(root, key):
+                return json_value_as_i64(v) ?? fallback
+            fallback
+        Err(_):
+            fallback
+
+fn _probe_rect_json(name: text, r: BrowserRect) -> text:
+    val cx = r.x.value.to_i64() + r.width.value.to_i64() / 2
+    val cy = r.y.value.to_i64() + r.height.value.to_i64() / 2
+    "\"" + escape_json(name) + "\":{" + [
+        _probe_json_int("x", r.x.value.to_i64()),
+        _probe_json_int("y", r.y.value.to_i64()),
+        _probe_json_int("w", r.width.value.to_i64()),
+        _probe_json_int("h", r.height.value.to_i64()),
+        _probe_json_int("cx", cx),
+        _probe_json_int("cy", cy)
+    ].join(",") + "}"
+
+fn _probe_checksum(pixels: [u32]) -> i64:
+    var h: i64 = 1469598103934665603
+    val n = pixels.len()
+    var i: i64 = 0
+    val step: i64 = if n > 4096: n / 2048 else: 1
+    while i < n:
+        h = (h ^ (pixels[i].to_i64() & 0xFFFFFFFF)) * 1099511628211
+        h = h & 0x7FFFFFFFFFFFFFFF
+        i = i + step
+    h
+
+fn _probe_snapshot_json(shell: BrowserShellSession, frame: BrowserRenderFrameBuffer) -> text:
+    val s = shell.controller.state_summary()
+    val layout = shell.current_chrome_layout()
+    val rects_json = "{" + [
+        _probe_rect_json("back", layout.back_rect),
+        _probe_rect_json("forward", layout.forward_rect),
+        _probe_rect_json("refresh", layout.refresh_rect),
+        _probe_rect_json("security_badge", layout.security_badge_rect),
+        _probe_rect_json("address", layout.address_rect),
+        _probe_rect_json("go", layout.go_rect),
+        _probe_rect_json("bookmark_toggle", layout.bookmark_toggle_rect),
+        _probe_rect_json("content", layout.content_rect)
+    ].join(",") + "}"
+    var bm_items: [text] = []
+    for bm in shell.controller.bookmarks():
+        bm_items.push("\"" + escape_json(bm.url) + "\"")
+    val bm_json = "[" + bm_items.join(",") + "]"
+    "{" + [
+        _probe_json_bool("ok", true),
+        _probe_json_str("app", "browser"),
+        _probe_json_str("current_url", s.current_url),
+        _probe_json_str("address_draft", s.address_draft),
+        _probe_json_bool("address_focused", s.address_focused == BrowserFlag.On),
+        _probe_json_str("security_badge_label", s.security_badge_label),
+        _probe_json_str("security_details", shell.controller.security_details_line()),
+        _probe_json_str("backend", frame.backend),
+        _probe_json_str("backend_reason", frame.reason),
+        _probe_json_bool("can_go_back", s.can_go_back == BrowserFlag.On),
+        _probe_json_bool("can_go_forward", s.can_go_forward == BrowserFlag.On),
+        _probe_json_bool("is_loading", s.is_loading == BrowserFlag.On),
+        _probe_json_bool("is_bookmarked", s.is_bookmarked == BrowserFlag.On),
+        _probe_json_int("bookmark_count", s.bookmark_count.value.to_i64()),
+        _probe_json_int("history_index", s.history_index.value.to_i64()),
+        _probe_json_int("history_length", s.history_length.value.to_i64()),
+        _probe_json_str("page_title", s.page_title),
+        _probe_json_str("status_message", s.status_message),
+        _probe_json_int("scroll_y", shell.scroll_y.value.to_i64()),
+        _probe_json_int("width", frame.width.value.to_i64()),
+        _probe_json_int("height", frame.height.value.to_i64()),
+        _probe_json_int("checksum", _probe_checksum(frame.pixels)),
+        "\"chrome_rects\":" + rects_json,
+        "\"bookmarks\":" + bm_json
+    ].join(",") + "}"
+
+fn _probe_read_http(fd: i64) -> (text, text, text):
+    val req_line = tcp_fd_read_line_or_empty(fd)
+    if req_line == "":
+        return ("", "", "")
+    val parts = req_line.trim().split(" ")
+    if parts.len() < 2:
+        return ("", "", "")
+    val method = parts[0].trim()
+    val path = parts[1].trim()
+    var content_length: i64 = 0
+    loop:
+        val hdr = tcp_fd_read_line_or_empty(fd)
+        if hdr == "" or hdr.trim() == "":
+            break
+        val lower = hdr.to_lower()
+        if lower.starts_with("content-length:"):
+            val len_str = hdr.slice(15, hdr.byte_len()).trim()
+            content_length = len_str.to_i64()
+    var body = ""
+    if content_length > 0:
+        body = tcp_fd_read_text_or_empty(fd, content_length.to_i32())
+    (method, path, body)
+
+fn _probe_write_json(fd: i64, status: i32, body: text):
+    val status_text = if status == 200: "OK" elif status == 400: "Bad Request" elif status == 404: "Not Found" else: "OK"
+    var resp = "HTTP/1.1 " + status.to_text() + " " + status_text + "\r\n"
+    resp = resp + "Content-Type: application/json\r\n"
+    resp = resp + "X-UI-Protocol-Version: 1\r\n"
+    resp = resp + "Content-Length: " + body.byte_len().to_text() + "\r\n"
+    resp = resp + "Access-Control-Allow-Origin: *\r\n"
+    resp = resp + "Connection: close\r\n\r\n"
+    resp = resp + body
+    _ = io_tcp_write_text(fd, resp)
+
+fn _probe_apply_click(shell: BrowserShellSession, x: i64, y: i64) -> (BrowserShellSession, BrowserFlag):
+    var s = shell
+    val ev = BrowserWindowEvent(
+        kind: BrowserWindowEventKind.MouseDown,
+        x: BrowserCoord(value: x.to_i32()),
+        y: BrowserCoord(value: y.to_i32()),
+        wheel_dy: BrowserWheelDelta(value: 0),
+        width: BrowserPixelSize(value: 0),
+        height: BrowserPixelSize(value: 0),
+        wheel_x: BrowserWheelDelta(value: 0),
+        button: BrowserMouseButton(value: 0),
+        keycode: BrowserKeyCode(value: 0),
+        scancode: BrowserScanCode(value: 0),
+        text_ch: "",
+        modifiers: BrowserModifiers.none()
+    )
+    val dirty = s.apply_window_event(ev)
+    (s, dirty)
+
+fn _probe_apply_type(shell: BrowserShellSession, typed: text) -> (BrowserShellSession, BrowserFlag):
+    var s = shell
+    if typed == "enter":
+        val dirty = s._handle_canon_key_down(CANON_ENTER, BrowserModifiers.none())
+        return (s, dirty)
+    if typed == "backspace":
+        val dirty = s._handle_canon_key_down(CANON_BACKSPACE, BrowserModifiers.none())
+        return (s, dirty)
+    if typed == "delete":
+        val dirty = s._handle_canon_key_down(CANON_DELETE, BrowserModifiers.none())
+        return (s, dirty)
+    if typed == "escape":
+        val dirty = s._handle_canon_key_down(CANON_ESCAPE, BrowserModifiers.none())
+        return (s, dirty)
+    if typed == "left":
+        val dirty = s._handle_canon_key_down(CANON_LEFT, BrowserModifiers.none())
+        return (s, dirty)
+    if typed == "right":
+        val dirty = s._handle_canon_key_down(CANON_RIGHT, BrowserModifiers.none())
+        return (s, dirty)
+    if typed == "home":
+        val dirty = s._handle_canon_key_down(CANON_HOME, BrowserModifiers.none())
+        return (s, dirty)
+    if typed == "end":
+        val dirty = s._handle_canon_key_down(CANON_END, BrowserModifiers.none())
+        return (s, dirty)
+    if typed == "f5":
+        val dirty = s._handle_canon_key_down(CANON_F5, BrowserModifiers.none())
+        return (s, dirty)
+    val accel_mods = BrowserModifiers(
+        shift: BrowserModifierFlag.Unset,
+        ctrl: BrowserModifierFlag.Active,
+        alt: BrowserModifierFlag.Unset,
+        meta: BrowserModifierFlag.Active
+    )
+    if typed == "cmd+l" or typed == "ctrl+l":
+        val dirty = s._handle_canon_key_down(CANON_L, accel_mods)
+        return (s, dirty)
+    if typed == "cmd+r" or typed == "ctrl+r":
+        val dirty = s._handle_canon_key_down(CANON_R, accel_mods)
+        return (s, dirty)
+    if typed == "cmd+d" or typed == "ctrl+d":
+        val dirty = s._handle_canon_key_down(CANON_D, accel_mods)
+        return (s, dirty)
+    if typed == "cmd+left" or typed == "ctrl+left":
+        val dirty = s._handle_canon_key_down(CANON_LEFT, accel_mods)
+        return (s, dirty)
+    if typed == "cmd+right" or typed == "ctrl+right":
+        val dirty = s._handle_canon_key_down(CANON_RIGHT, accel_mods)
+        return (s, dirty)
+    var changed = BrowserFlag.Off
+    var i: i64 = 0
+    val n = typed.byte_len()
+    while i < n:
+        val ch = typed.slice(i, i + 1)
+        if ch == "\n" or ch == "\r":
+            if s._handle_canon_key_down(CANON_ENTER, BrowserModifiers.none()) == BrowserFlag.On:
+                changed = BrowserFlag.On
+        else:
+            val ev = BrowserWindowEvent(
+                kind: BrowserWindowEventKind.TextInput,
+                x: BrowserCoord(value: 0),
+                y: BrowserCoord(value: 0),
+                width: BrowserPixelSize(value: 0),
+                height: BrowserPixelSize(value: 0),
+                wheel_x: BrowserWheelDelta(value: 0),
+                wheel_y: BrowserWheelDelta(value: 0),
+                button: BrowserMouseButton(value: 0),
+                keycode: BrowserKeyCode(value: 0),
+                scancode: BrowserScanCode(value: 0),
+                text_ch: ch,
+                modifiers: BrowserModifiers.none()
+            )
+            if s.apply_window_event(ev) == BrowserFlag.On:
+                changed = BrowserFlag.On
+        i = i + 1
+    (s, changed)
+
+fn _probe_present_updated(
+    shell: BrowserShellSession, gui: GuiRenderer, prev: BrowserRenderFrameBuffer
+) -> BrowserRenderFrameBuffer:
+    val frame = shell.render_current_frame()
+    val _ = browser_window_present_frame(gui, frame)
+    frame
+
+fn _probe_handle_http(
+    fd: i64,
+    shell: BrowserShellSession,
+    gui: GuiRenderer,
+    last_frame: BrowserRenderFrameBuffer
+) -> (BrowserShellSession, BrowserRenderFrameBuffer, BrowserFlag):
+    var s = shell
+    var frame = last_frame
+    val req = _probe_read_http(fd)
+    val method = req.0
+    val path = req.1
+    val body = req.2
+    if method == "" or path == "":
+        return (s, frame, BrowserFlag.Off)
+
+    if method == "GET" and path.starts_with("/api/test/ready"):
+        val ready = "{" + _probe_json_bool("ready", true) + "," + _probe_json_int("protocol_version", 1) + "," + _probe_json_str("app", "browser") + "}"
+        _probe_write_json(fd, 200, ready)
+        return (s, frame, BrowserFlag.Off)
+
+    if method == "GET" and path.starts_with("/api/test/ui/snapshot"):
+        _probe_write_json(fd, 200, _probe_snapshot_json(s, frame))
+        return (s, frame, BrowserFlag.Off)
+
+    if method == "POST" and path.starts_with("/api/test/ui/click"):
+        val x = _probe_json_field_int(body, "x", -1)
+        val y = _probe_json_field_int(body, "y", -1)
+        val click_res = _probe_apply_click(s, x, y)
+        s = click_res.0
+        if click_res.1 == BrowserFlag.On:
+            frame = _probe_present_updated(s, gui, frame)
+        _probe_write_json(fd, 200, _probe_snapshot_json(s, frame))
+        return (s, frame, BrowserFlag.Off)
+
+    if method == "POST" and path.starts_with("/api/test/ui/type"):
+        val typed = _probe_json_field_text(body, "text")
+        val type_res = _probe_apply_type(s, typed)
+        s = type_res.0
+        if type_res.1 == BrowserFlag.On:
+            frame = _probe_present_updated(s, gui, frame)
+        _probe_write_json(fd, 200, _probe_snapshot_json(s, frame))
+        return (s, frame, BrowserFlag.Off)
+
+    if method == "POST" and path.starts_with("/api/test/ui/capture"):
+        val out_path = _probe_json_field_text(body, "path")
+        val ok = if out_path != "" and frame.width.value > 0 and frame.height.value > 0 and frame.pixels.len() == (frame.width.value * frame.height.value).to_i64():
+            val png_bytes = encode_argb_to_png(frame.pixels, frame.width.value, frame.height.value)
+            file_write_bytes(out_path, png_bytes)
+        else:
+            false
+        val status: i32 = if ok: 200 else: 400
+        val resp = "{" + [
+            _probe_json_bool("ok", ok),
+            _probe_json_str("path", out_path),
+            _probe_json_int("width", frame.width.value.to_i64()),
+            _probe_json_int("height", frame.height.value.to_i64()),
+            _probe_json_str("backend", frame.backend),
+            _probe_json_int("checksum", _probe_checksum(frame.pixels))
+        ].join(",") + "}"
+        _probe_write_json(fd, status, resp)
+        return (s, frame, BrowserFlag.Off)
+
+    if method == "POST" and path.starts_with("/api/test/ui/quit"):
+        s.should_close = BrowserFlag.On
+        _probe_write_json(fd, 200, "{" + _probe_json_bool("ok", true) + "," + _probe_json_bool("quit", true) + "}")
+        return (s, frame, BrowserFlag.On)
+
+    _probe_write_json(fd, 404, "{" + _probe_json_str("error", "not_found") + "}")
+    (s, frame, BrowserFlag.Off)
+
 pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
     """Launch the interactive GUI browser window and run the live event loop."""
     val vp = browser_viewport()
@@ -909,61 +1230,100 @@ pub fn browser_run_interactive_shell(config: BrowserShellConfig) -> BrowserFlag:
                     print "Error: failed to initialize browser shell: {reason}"
                     gui.close()
                     return BrowserFlag.Off
+            var last_frame = shell.render_current_frame()
+            val initial_summary = shell.controller.state_summary()
+            val initial_why = if last_frame.reason != "": " ({last_frame.reason})" else: ""
+            print "browser window: url={initial_summary.current_url} security={initial_summary.security_badge_label} scroll_y={shell.scroll_y.value}/{shell.max_scroll_y.value} drawable={last_frame.width.value}x{last_frame.height.value}px backend={last_frame.backend}{initial_why}"
+            val initial_dump = browser_dump_png_if_requested(last_frame.pixels, last_frame.width.value, last_frame.height.value)
+            if initial_dump != "":
+                print initial_dump
+            if browser_window_present_frame(gui, last_frame) == BrowserFlag.Off:
+                gui.close()
+                return BrowserFlag.Off
+            var listener_fd: i64 = -1
             if config.ui_access_port.value > 0:
+                val addr = "127.0.0.1:" + config.ui_access_port.value.to_text()
+                listener_fd = tcp_listener_bind_fd(addr)
+                if listener_fd < 0:
+                    print "Error: browser ui-access bind failed: {addr}"
+                    gui.close()
+                    return BrowserFlag.Off
                 print "browser ui-access: port={config.ui_access_port.value} protocol=ui_access_snapshot_v1"
-            var needs_render = BrowserFlag.On
+                print "[browser] UI access ready on http://{addr}/api/test/ready"
+            var needs_render = BrowserFlag.Off
             var pending_resize = BrowserFlag.Off
             var pending_extent = drawable
             var quiet_ms: i64 = 0
             while shell.should_close == BrowserFlag.Off:
-                if needs_render == BrowserFlag.On:
-                    val frame = shell.render_current_frame()
+                var polled: i64 = 0
+                while polled < 64:
+                    val ev = browser_window_poll_event(gui)
+                    match ev.kind:
+                        case BrowserWindowEventKind.None:
+                            break
+                        case BrowserWindowEventKind.Resized:
+                            if ev.width.value > 0 and ev.height.value > 0:
+                                pending_extent = BrowserViewportExtent(width: ev.width, height: ev.height)
+                                pending_resize = BrowserFlag.On
+                                quiet_ms = 0
+                        case _:
+                            if shell.apply_window_event(ev) == BrowserFlag.On:
+                                needs_render = BrowserFlag.On
+                    polled = polled + 1
+                    if shell.should_close == BrowserFlag.On:
+                        break
+
+                if needs_render == BrowserFlag.On and shell.should_close == BrowserFlag.Off:
+                    last_frame = shell.render_current_frame()
                     val summary = shell.controller.state_summary()
-                    val why = if frame.reason != "": " ({frame.reason})" else: ""
-                    print "browser window: url={summary.current_url} security={summary.security_badge_label} scroll_y={shell.scroll_y.value}/{shell.max_scroll_y.value} drawable={frame.width.value}x{frame.height.value}px backend={frame.backend}{why}"
-                    val dump = browser_dump_png_if_requested(frame.pixels, frame.width.value, frame.height.value)
+                    val why = if last_frame.reason != "": " ({last_frame.reason})" else: ""
+                    print "browser window: url={summary.current_url} security={summary.security_badge_label} scroll_y={shell.scroll_y.value}/{shell.max_scroll_y.value} drawable={last_frame.width.value}x{last_frame.height.value}px backend={last_frame.backend}{why}"
+                    val dump = browser_dump_png_if_requested(last_frame.pixels, last_frame.width.value, last_frame.height.value)
                     if dump != "":
                         print dump
-                    if browser_window_present_frame(gui, frame) == BrowserFlag.Off:
+                    if browser_window_present_frame(gui, last_frame) == BrowserFlag.Off:
+                        if listener_fd >= 0:
+                            _ = tcp_fd_close(listener_fd)
                         gui.close()
                         return BrowserFlag.Off
                     needs_render = BrowserFlag.Off
 
-                val ev = browser_window_poll_event(gui)
-                match ev.kind:
-                    case BrowserWindowEventKind.None:
-                        browser_window_sleep(BrowserTimeMillis(value: 16))
-                        if pending_resize == BrowserFlag.On:
-                            quiet_ms = quiet_ms + 16
-                            if quiet_ms >= 150:
-                                val resize_ev = BrowserWindowEvent(
-                                    kind: BrowserWindowEventKind.Resized,
-                                    x: BrowserCoord(value: 0),
-                                    y: BrowserCoord(value: 0),
-                                    width: pending_extent.width,
-                                    height: pending_extent.height,
-                                    wheel_x: BrowserWheelDelta(value: 0),
-                                    wheel_y: BrowserWheelDelta(value: 0),
-                                    button: BrowserMouseButton(value: 0),
-                                    keycode: BrowserKeyCode(value: 0),
-                                    scancode: BrowserScanCode(value: 0),
-                                    text_ch: "",
-                                    modifiers: BrowserModifiers.none()
-                                )
-                                if shell.apply_window_event(resize_ev) == BrowserFlag.On:
-                                    needs_render = BrowserFlag.On
-                                pending_resize = BrowserFlag.Off
-                                quiet_ms = 0
-                    case BrowserWindowEventKind.Resized:
-                        if ev.width.value > 0 and ev.height.value > 0:
-                            pending_extent = BrowserViewportExtent(width: ev.width, height: ev.height)
-                            pending_resize = BrowserFlag.On
-                            quiet_ms = 0
-                    case _:
-                        if shell.apply_window_event(ev) == BrowserFlag.On:
+                if shell.should_close == BrowserFlag.On:
+                    break
+
+                if listener_fd >= 0:
+                    val client_fd = tcp_listener_accept_fd_timeout(listener_fd, 16)
+                    if client_fd >= 0:
+                        tcp_fd_set_read_timeout(client_fd, 1000)
+                        val res = _probe_handle_http(client_fd, shell, gui, last_frame)
+                        shell = res.0
+                        last_frame = res.1
+                        _ = tcp_fd_close(client_fd)
+                else:
+                    browser_window_sleep(BrowserTimeMillis(value: 16))
+
+                if pending_resize == BrowserFlag.On and shell.should_close == BrowserFlag.Off:
+                    quiet_ms = quiet_ms + 16
+                    if quiet_ms >= 150:
+                        val resize_ev = BrowserWindowEvent(
+                            kind: BrowserWindowEventKind.Resized,
+                            x: BrowserCoord(value: 0),
+                            y: BrowserCoord(value: 0),
+                            width: pending_extent.width,
+                            height: pending_extent.height,
+                            wheel_x: BrowserWheelDelta(value: 0),
+                            wheel_y: BrowserWheelDelta(value: 0),
+                            button: BrowserMouseButton(value: 0),
+                            keycode: BrowserKeyCode(value: 0),
+                            scancode: BrowserScanCode(value: 0),
+                            text_ch: "",
+                            modifiers: BrowserModifiers.none()
+                        )
+                        if shell.apply_window_event(resize_ev) == BrowserFlag.On:
                             needs_render = BrowserFlag.On
+                        pending_resize = BrowserFlag.Off
+                        quiet_ms = 0
+            if listener_fd >= 0:
+                _ = tcp_fd_close(listener_fd)
             gui.close()
             BrowserFlag.On
-
-export browser_compute_chrome_layout, browser_chrome_hit_test
-export BrowserShellCompositor, BrowserShellSession, browser_run_interactive_shell
