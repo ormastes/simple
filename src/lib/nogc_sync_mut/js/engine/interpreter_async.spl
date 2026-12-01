@@ -716,8 +716,26 @@ impl JsInterpreter:
                     kept.push(trimmed)
         kept.join("\n")
 
-    # Recursive JSON serialization (needs object_store access)
+    # JSON.stringify(value): SerializeJSONProperty with the holder key "".
     me _json_stringify(value: JsValue) -> text:
+        self._json_serialize(self._json_apply_to_json(value, ""))
+
+    # A callable `toJSON` replaces the value, called with the property key
+    # (the member name, or the array index as a string). Applied once per
+    # property: its result is serialized as is, never re-run through toJSON.
+    me _json_apply_to_json(value: JsValue, key: text) -> JsValue:
+        match value:
+            JsValue.Object(id):
+                val to_json = _get_fn_id(self._proto_lookup(id, "toJSON"))
+                if to_json >= 0 and to_json < self.functions.len() and self.functions[to_json].closure_env >= 0:
+                    match self._invoke_function_with_this(to_json, [JsValue.String(v: key)], self.global_env, value):
+                        Ok(replaced): return replaced
+                        Err(_): pass_dn
+            _: pass_dn
+        value
+
+    # Recursive JSON serialization of a value whose toJSON is already applied.
+    me _json_serialize(value: JsValue) -> text:
         match value:
             JsValue.Undefined: return "undefined"
             JsValue.Null: return "null"
@@ -747,12 +765,6 @@ impl JsInterpreter:
                     ei = ei + 1
                 return "\"" + escaped + "\""
             JsValue.Object(id):
-                # SerializeJSONProperty: a callable toJSON (Date) replaces the value.
-                val to_json = _get_fn_id(self._proto_lookup(id, "toJSON"))
-                if to_json >= 0 and to_json < self.functions.len() and self.functions[to_json].closure_env >= 0:
-                    match self._invoke_function_with_this(to_json, [], self.global_env, value):
-                        Ok(replaced): return self._json_stringify(replaced)
-                        Err(_): pass_dn
                 val obj = self.object_store.get_enumerable_object(id)
                 var result = "{"
                 var oi = 0
@@ -761,13 +773,15 @@ impl JsInterpreter:
                 while oi < plen:
                     val prop = obj.properties[oi]
                     # Skip __proto__, engine-internal __simple_* slots and the values
-                    # JSON omits (undefined, functions).
-                    val omitted = typeof_value(prop.value) == "undefined" or typeof_value(prop.value) == "function"
-                    if prop.key != "__proto__" and not omitted and not prop.key.starts_with("__simple_"):
-                        if not first:
-                            result = result + ","
-                        result = result + "\"" + prop.key + "\":" + self._json_stringify(self._own_slot_value(id, prop.key, prop.value))
-                        first = false
+                    # JSON omits (undefined, functions) — tested after toJSON.
+                    if prop.key != "__proto__" and not prop.key.starts_with("__simple_"):
+                        val member = self._json_apply_to_json(self._own_slot_value(id, prop.key, prop.value), prop.key)
+                        val member_kind = typeof_value(member)
+                        if member_kind != "undefined" and member_kind != "function":
+                            if not first:
+                                result = result + ","
+                            result = result + "\"" + prop.key + "\":" + self._json_serialize(member)
+                            first = false
                     oi = oi + 1
                 return result + "}"
             JsValue.Array(id):
@@ -777,10 +791,10 @@ impl JsInterpreter:
                 while ai < arr_len:
                     if ai > 0:
                         result = result + ","
-                    val elem = self.object_store.get_by_index(id, ai)
+                    val elem = self._json_apply_to_json(self.object_store.get_by_index(id, ai), "{ai}")
                     val elem_kind = typeof_value(elem)
                     # In arrays undefined and functions serialize as null.
-                    result = result + (if elem_kind == "undefined" or elem_kind == "function": "null" else: self._json_stringify(elem))
+                    result = result + (if elem_kind == "undefined" or elem_kind == "function": "null" else: self._json_serialize(elem))
                     ai = ai + 1
                 return result + "]"
             JsValue.Function(id): return "null"
