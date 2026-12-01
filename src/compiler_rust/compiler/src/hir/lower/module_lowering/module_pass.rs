@@ -3363,6 +3363,8 @@ impl Lowerer {
                 if let Some((trait_def, imported_source)) =
                     self.select_impl_trait_or_imported(items, trait_name, &impl_method_names, &impl_block.methods)
                 {
+                    super::trait_impl_conformance::check_trait_impl_conformance(
+                        items, &trait_def, trait_name, type_name, &impl_method_names)?;
                     for default_method in &trait_def.methods {
                         if default_method.is_abstract || impl_method_names.contains(default_method.name.as_str()) {
                             continue;

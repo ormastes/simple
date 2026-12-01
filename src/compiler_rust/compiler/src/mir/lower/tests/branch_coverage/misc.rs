@@ -332,7 +332,7 @@ fn bootstrap_parity_trait_lookup_filters_same_named_methods_by_explicit_arity() 
     let infos = HashMap::from([(zero_arg.name.clone(), zero_arg), (one_arg.name.clone(), one_arg)]);
     let lowerer = MirLowerer::new().with_trait_infos(&infos);
 
-    let (_, params, _) = lowerer
+    let (_, params, _, _) = lowerer
         .find_trait_for_method_on_receiver("run", None, 1)
         .expect("one-argument trait method should match");
     assert_eq!(params, vec![hir::TypeId::I64]);

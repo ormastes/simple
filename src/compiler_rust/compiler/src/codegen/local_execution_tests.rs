@@ -225,8 +225,14 @@ fn test_cranelift_jit_vtable_dispatch_partial_impl_compaction() {
     // (unaffected by the impl's omission), `size_x` (real slot 2) reads past
     // the end of a 2-entry (16-byte) vtable blob -> out-of-bounds garbage
     // function pointer -> wild jump when called.
+    //
+    // Source can no longer omit an ABSTRACT method (a lowering error since
+    // 2026-12-01, hir/lower/module_lowering/trait_impl_conformance.rs), and an
+    // omitted DEFAULT method is lowered into the impl, so no source produces
+    // the hole. Lower a full impl, then punch slot 1 out of its vtable row so
+    // `emit_vtable_data_objects` still sees a None middle slot.
     let mut em = LocalExecutionManager::cranelift().expect("cranelift init");
-    let mir = source_to_mir(
+    let mut mir = source_to_mir(
         "trait Dev:\n\
          \x20   fn read_x() -> i64\n\
          \x20   fn write_x(v: i64) -> bool\n\
@@ -238,6 +244,8 @@ fn test_cranelift_jit_vtable_dispatch_partial_impl_compaction() {
          impl Dev for DevB:\n\
          \x20   fn read_x() -> i64:\n\
          \x20       return 1\n\
+         \x20   fn write_x(v: i64) -> bool:\n\
+         \x20       return true\n\
          \x20   fn size_x() -> i64:\n\
          \x20       return 88\n\
          \n\
@@ -254,6 +262,13 @@ fn test_cranelift_jit_vtable_dispatch_partial_impl_compaction() {
          \x20   val c = Core2(device: d)\n\
          \x20   return c.get_size()\n",
     );
+    let row = mir
+        .vtable_impls
+        .iter_mut()
+        .find(|(_, name, _, _, _)| name == "DevB")
+        .expect("DevB vtable row");
+    assert_eq!(row.3.len(), 3, "full impl fills all three slots");
+    row.3[1] = None;
 
     em.compile_module(&mir).expect("compile");
     let result = em.execute("run2", &[]).expect("execute");
@@ -689,4 +704,87 @@ fn test() -> i64:
         let result = em.execute("test", &[]).expect("execute");
         assert_eq!(result, 1);
     }
+}
+
+// A class implementing TWO dispatched traits carries ONE vtable header (the
+// first impl's), but a call through the SECOND trait indexes that trait's own
+// table. The JIT used to index the FIRST table with the second trait's slots:
+// silent wrong values (`via_p` returned `width()*1000+height()`) or a jump past
+// the table's end. Both impl orders and a call site that sees the trait as
+// first for one class and second for another.
+// doc/08_tracking/bug/seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.md
+#[test]
+fn test_cranelift_jit_second_trait_dispatches_through_its_own_vtable() {
+    let mut em = LocalExecutionManager::cranelift().expect("cranelift init");
+    let mir = source_to_mir(
+        "trait Back:\n\
+         \x20   fn width() -> i64\n\
+         \x20   fn height() -> i64\n\
+         \n\
+         trait PxBuf:\n\
+         \x20   fn pmarker() -> i64\n\
+         \x20   fn pcount() -> i64\n\
+         \x20   fn pextra() -> i64\n\
+         \n\
+         struct A:\n\
+         \x20   w: i64\n\
+         \n\
+         impl Back for A:\n\
+         \x20   fn width() -> i64:\n\
+         \x20       return self.w\n\
+         \x20   fn height() -> i64:\n\
+         \x20       return 77\n\
+         \n\
+         impl PxBuf for A:\n\
+         \x20   fn pmarker() -> i64:\n\
+         \x20       return 555\n\
+         \x20   fn pcount() -> i64:\n\
+         \x20       return 4\n\
+         \x20   fn pextra() -> i64:\n\
+         \x20       return 9\n\
+         \n\
+         struct B:\n\
+         \x20   w: i64\n\
+         \n\
+         impl PxBuf for B:\n\
+         \x20   fn pmarker() -> i64:\n\
+         \x20       return 111\n\
+         \x20   fn pcount() -> i64:\n\
+         \x20       return 2\n\
+         \x20   fn pextra() -> i64:\n\
+         \x20       return 3\n\
+         \n\
+         impl Back for B:\n\
+         \x20   fn width() -> i64:\n\
+         \x20       return self.w\n\
+         \x20   fn height() -> i64:\n\
+         \x20       return 66\n\
+         \n\
+         fn via_b(b: Back) -> i64:\n\
+         \x20   return b.width() * 1000 + b.height()\n\
+         \n\
+         fn via_p(p: PxBuf) -> i64:\n\
+         \x20   return p.pmarker() * 1000 + p.pcount() * 10 + p.pextra()\n\
+         \n\
+         fn run_ab() -> i64:\n\
+         \x20   val a = A(w: 2)\n\
+         \x20   return via_b(a)\n\
+         \n\
+         fn run_ap() -> i64:\n\
+         \x20   val a = A(w: 2)\n\
+         \x20   return via_p(a)\n\
+         \n\
+         fn run_bb() -> i64:\n\
+         \x20   val b = B(w: 5)\n\
+         \x20   return via_b(b)\n\
+         \n\
+         fn run_bp() -> i64:\n\
+         \x20   val b = B(w: 5)\n\
+         \x20   return via_p(b)\n",
+    );
+    em.compile_module(&mir).expect("compile");
+    assert_eq!(em.execute("run_ab", &[]).expect("run_ab"), 2077, "A through its first trait");
+    assert_eq!(em.execute("run_ap", &[]).expect("run_ap"), 555049, "A through its second trait");
+    assert_eq!(em.execute("run_bb", &[]).expect("run_bb"), 5066, "B through its second trait");
+    assert_eq!(em.execute("run_bp", &[]).expect("run_bp"), 111023, "B through its first trait");
 }

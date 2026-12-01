@@ -2786,7 +2786,7 @@ impl<'a> MirLowerer<'a> {
                         && self.structural_trait_conformers(info, recv_type_name).len() == 1;
                     info.get_method(method).filter(|sig| sig.param_types.len() == args.len()).map(|sig| {
                         let slot = if duck_conformed { crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT } else { sig.vtable_slot };
-                        (slot, sig.param_types.clone(), sig.return_type)
+                        (slot, sig.param_types.clone(), sig.return_type, info.name.clone())
                     })
                 } else {
                     self.find_trait_for_method_on_receiver(method, recv_type_name, args.len())
@@ -2818,7 +2818,7 @@ impl<'a> MirLowerer<'a> {
                 // two bug rows above.
                 if trait_lookup
                     .as_ref()
-                    .is_some_and(|(slot, _, _)| *slot == crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT)
+                    .is_some_and(|(slot, _, _, _)| *slot == crate::mir::DUCK_DISPATCH_UNSUPPORTED_SLOT)
                 {
                     let mut bare = method.to_string();
                     // When SEVERAL classes in the unit declare a method of
@@ -2879,7 +2879,7 @@ impl<'a> MirLowerer<'a> {
                     })?;
                     return Ok(dest);
                 }
-                if let Some((vtable_slot, param_types, return_type)) = trait_lookup {
+                if let Some((vtable_slot, param_types, return_type, trait_name)) = trait_lookup {
                     if std::env::var("SIMPLE_DEBUG_METHOD_DISPATCH").is_ok() {
                         eprintln!(
                             "[MIR-METHOD-DISPATCH] '{}' lowered as virtual trait call at slot {}",
@@ -2894,6 +2894,7 @@ impl<'a> MirLowerer<'a> {
                             dest: Some(dest),
                             receiver: receiver_reg,
                             vtable_slot,
+                            trait_name: Some(trait_name),
                             param_types,
                             return_type,
                             args: arg_regs,
