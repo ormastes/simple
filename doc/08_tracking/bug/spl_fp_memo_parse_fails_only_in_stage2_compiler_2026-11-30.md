@@ -1,7 +1,7 @@
 # The spl-tree fingerprint memo parses in a small native binary but is "malformed" inside the Stage 2 compiler
 
 - **Id:** spl_fp_memo_parse_fails_only_in_stage2_compiler_2026-11-30
-- **Severity:** P2 (blocks a ~1.5 s warm native-build win) — **Status:** open
+- **Severity:** P2 (blocks a ~1.5 s warm native-build win) — **Status:** root-caused, worked around (2026-12-01); RSS open
 - **Observed:** 2026-11-30, Linux aarch64, perf wave Lane D
 - **Code:** local branch `work/perf-native-build-warm-path-20261130` (not
   landed), commits `62faa87e9cb`, `2d47059fb93`, `45458dd2dc1`. Files:
@@ -122,3 +122,37 @@ mode 8). That is untested inside a live build session heap.
    before. Prove a touched file still invalidates: editing
    `src/lib/common/base_encoding.spl` gave `rebuilt 1` and a new digest
    matching `sha256sum`.
+
+## Resolution (2026-12-01, Lane G)
+
+Root cause: in the Stage 2 compiler, `digits.parse_i64()` in
+`_spl_fp_decimal_v1` calls the free function `lib.common.text.parse_i64`
+(text -> i64), and `lines.slice(4)` lowers to `rt_slice_text_bytes`. See
+`text_parse_i64_method_binds_free_fn_in_stage2_2026-12-01.md`. The memo now
+parses decimals with a `byte_at` loop and walks rows by index. Each
+rejection reports `load=malformed:<check> line=<n>`.
+
+Warm hello `native-build`, 5 alternating runs on aarch64. The before binary
+is Lane C `7f05eeac` (no F1/F2); the after binary is `5283b3d7`:
+
+| | wall s | max RSS MB | memo |
+|---|---|---|---|
+| before | 1.82-1.87 | 73 | none |
+| after | 1.51-1.56 | 127-128 | 12,894/12,894 hits, 0 rehashed |
+
+The after binary also carries F1 (#13112), so the 0.31 s gain is F1 and F2
+together. Against `0bfcd401` (F1 plus the memo that never loaded), the after
+binary is 2.32-2.35 s -> 1.48-1.61 s.
+
+RSS is still open. Peak memory is +54 MB over before; the memo load and the
+stat walk split it about evenly:
+
+| root | memo load | stat walk |
+|---|---|---|
+| `src/lib` | +22.7 MB | +33.7 MB |
+| `src/compiler` | +6.4 MB | +10.7 MB |
+
+- **Memo load:** inside the memo fence. About half of it is read, hash and
+  split before any row is parsed: a resealed memo that is rejected at the
+  count check already costs +14 MB.
+- **Stat walk:** the descriptor-stat path; Lane E is working on it.
