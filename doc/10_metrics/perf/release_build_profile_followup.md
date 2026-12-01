@@ -521,3 +521,80 @@ produced tag 4 and RV64 code beginning with bytes 41 11 06 e4. The default
 Cranelift target mapping follow-up requires a new artifact and an ordinary
 SMF test without a target override.
 [RV64 follow-up](https://github.com/ormastes/simple/actions/runs/46625071404)
+
+## Release platform verification checklist
+
+Keep each platform's results separate. These checks concern the exact integrated
+compiler, using an immutable admitted generation for each invocation. Carry
+prior qualification forward as evidence about its recorded producer.
+
+| Platform | Recorded evidence | Outstanding check |
+|---|---|---|
+| Linux x86-64 | Tracked cold compile and link, verified output, and same-size edit; paired SCV results above. A diagnostic native classifier exercised six files, including ELF, valid PE, truncated PE, MZ without a PE header, wrong signature, and a missing file. | On the combined compiler, confirm cold compile and link, exact artifact restore, and changed output after a preserved-timestamp edit. Run native_build_worker_host_runnable_spec.spl and compile_snapshot_revision_reuse_acquire_spec.spl. |
+| Windows x86-64 | Exact PR #13387 compiler built and ran Hello. A retained-cache edit changed the executable and its output with equal source size, preserved modification time, and empty Git status. The preceding unchanged repeat built successfully without restoring the final artifact. | With #13282 and #13387 integrated, establish an exact artifact restore before editing and repeat the preserved-timestamp check on NTFS. Run inventory_content_refresh_spec.spl and native_build_worker_host_runnable_spec.spl. |
+| Linux RISC-V 64 | QEMU exercised the compiler. An explicit Cranelift target produced RISC-V instructions under the RISC-V SMF tag. The preceding default emitted x86-64 bytes despite carrying that tag. | On #13413, unset the target override, check the tag and actual emitted instruction bytes, reject invalid source, then link and execute the native result. |
+| macOS ARM64 and Intel | Both hosted native Hello jobs produced the expected output and matching architectures in [run 46612752941](https://github.com/ormastes/simple/actions/runs/46612752941). | Repeat the native Hello checks and item4_macos_native_spec.spl on the combined compiler for both architectures. |
+| FreeBSD x86-64 | Native VM Hello passed in [run 46604297222](https://github.com/ormastes/simple/actions/runs/46604297222). | Run the canonical check-freebsd-bootstrap-qemu.shs smoke and full modes and item4_freebsd_native_spec.spl on the combined compiler. |
+| FreeBSD RISC-V 64 | Local canonical preflight reached the pinned toolchain checks after validating the host tools. The pinned nightly lacks rust-src, and the expected admitted 14.4 VM image is absent. | Provide the pinned rust-src component and admitted image, then run check-freebsd-riscv64-bootstrap-qemu.shs with --preflight, --smoke, --phase0, and --phase1. |
+
+### Linux receipt I/O diagnostic
+
+The traced Linux x86-64 invocation of the #13360 profiling compiler read the
+same 62,993,728-byte executable twice. The worker format probe ran before
+source admission, and receipt preparation hashed the compiler again. Receipt
+preparation opened 839 runtime-source paths and read 13,001,050 bytes across
+757 paths. These are diagnostic counts for the traced run. The format-probe
+candidate in #13408 needs a matched latency comparison; runtime content and
+membership validation still require their existing correctness checks.
+
+## Capture-inclusive tracked Hello pilot
+
+The paired pilot charged each invocation for a separate capture of the same
+tracked fixture at 6b43e3ed2b27e8411db83ba459aadaf0bd28468d. Each capture cloned
+and verified all 10,975 tracked blobs, file membership, and executable bits.
+A private mount namespace made the checkout read-only and mounted a separate
+writable build directory. Both tools used the same capture procedure. The host
+was WSL Linux x86-64 with checkouts and caches in /dev/shm. Simple used two
+requested threads, Cranelift, the default production profile, and
+core-c-bootstrap. Go used GOMAXPROCS=2, with cgo, modules, and VCS stamping
+disabled.
+
+The Simple compiler was the provisional seed-native rung 1 from
+[run 46609115796](https://github.com/ormastes/simple/actions/runs/46609115796),
+source 37faaaf3d51be124eb229693a4ce08d07df2935e, admission none, SHA-256
+8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d.
+Go 1.27.4 had SHA-256
+de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050.
+
+Preparation and build were timed separately. Dependency warm-up ran outside
+both intervals. Each Simple view warmed its own runtime-object cache using a
+different tracked seed, then proved every runtime-object digest remained
+stable during the sample. The three timed Simple targets compiled and linked.
+For Go, the cache census and the executable build ID established misses for
+the project compile and link actions. Exactly one new Go object archive
+belonged to the project compile. The other new records contained metadata.
+All six executables printed the expected Hello output and exited successfully.
+
+| Pair | Tool | Capture ms | Build ms | Sum ms | Build peak RSS KiB |
+|---|---|---:|---:|---:|---:|
+| hello1 | Simple | 3031.060 | 4646.598 | 7677.658 | 160080 |
+| hello1 | Go | 3089.290 | 288.658 | 3377.948 | 62792 |
+| hello2 | Go | 3150.658 | 293.919 | 3444.577 | 59636 |
+| hello2 | Simple | 3082.033 | 5709.600 | 8791.633 | 160452 |
+| hello3 | Simple | 3053.812 | 5010.667 | 8064.479 | 159068 |
+| hello3 | Go | 3088.727 | 309.159 | 3397.886 | 60888 |
+
+The median capture-plus-build sum was **8064.479 ms for Simple** and
+**3397.886 ms for Go**. Median capture was 3053.812 ms and 3089.290 ms
+respectively. Median build from these prepared views was 5010.667 ms and
+293.919 ms. These are three matched pilot pairs, with timed builds ordered
+Simple-first, Go-first, and Simple-first. The sum combines two measured
+intervals around dependency-warm preparation. Comparison with ordinary
+working-tree builds and the independent compile/link diagnostic retains its
+own cache and source guarantees.
+
+Three development runs were excluded before the final cohort. The first
+exposed a Simple runtime cache keyed to the absolute checkout path. The next
+two exposed overly strict Go cache-record and build-ID validation. The final
+run seeded each Simple view in place and verified actual Go cache payload
+types and action IDs.

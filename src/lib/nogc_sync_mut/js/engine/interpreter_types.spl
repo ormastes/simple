@@ -51,12 +51,16 @@ class Environment:
     bindings: Dict<text, JsValue>
     is_strict: bool
     parent: i64
+    # Argument values of the call that owns this frame, until the script reads
+    # `arguments` and the object is created from them (has_pending_args).
+    pending_args: [JsValue]
+    has_pending_args: bool
 
     fn clone() -> Environment:
-        Environment(bindings: self.bindings, is_strict: self.is_strict, parent: self.parent)
+        Environment(bindings: self.bindings, is_strict: self.is_strict, parent: self.parent, pending_args: self.pending_args, has_pending_args: self.has_pending_args)
 
 fn env_new() -> Environment:
-    Environment(bindings: {}, is_strict: false, parent: -1)
+    Environment(bindings: {}, is_strict: false, parent: -1, pending_args: [], has_pending_args: false)
 
 class EnvironmentStack:
     frames: [Environment]
@@ -114,6 +118,51 @@ impl EnvironmentStack:
         var frame = self.frames[env]
         frame.bindings[name] = value
         self.frames[env] = frame
+
+    # Record the argument values of the call that owns `env`.
+    me set_pending_args(env: i64, values: [JsValue]):
+        if env < 0 or env >= self.frames.len():
+            return
+        var frame = self.frames[env]
+        frame.pending_args = values
+        frame.has_pending_args = true
+        self.frames[env] = frame
+
+    # The nearest frame from `env` outward whose call has not yet had its
+    # `arguments` object created; -1 when a nearer frame binds `arguments`
+    # or no call owns the chain.
+    me pending_args_env(env: i64) -> i64:
+        var current = env
+        var hops = 0
+        val max_hops = self.frames.len()
+        while current >= 0 and current < self.frames.len() and hops <= max_hops:
+            val frame = self.frames[current]
+            if frame.bindings.has("arguments"):
+                return -1
+            if frame.has_pending_args:
+                return current
+            current = frame.parent
+            hops = hops + 1
+        -1
+
+    # Bind the created `arguments` object in `env` and drop the pending values.
+    me bind_arguments(env: i64, value: JsValue):
+        var frame = self.frames[env]
+        frame.bindings["arguments"] = value
+        frame.pending_args = []
+        frame.has_pending_args = false
+        self.frames[env] = frame
+
+    # Drop every frame from `first` on. The caller has shown that nothing can
+    # still name them: frame ids live only in call frames and in
+    # JsFunction.closure_env.
+    me release_from(first: i64):
+        if first < 1 or first >= self.next_id:
+            return
+        while self.frames.len() > first:
+            self.frames.pop()
+            self.env_parent_ids.pop()
+        self.next_id = first
 
     # Walk the parent chain from `env` looking for an existing binding.
     # Returns the env id holding the binding, or -1 if none in the chain.

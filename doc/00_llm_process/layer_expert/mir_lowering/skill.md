@@ -1017,3 +1017,26 @@ was removed: it discarded value-returning `merge` results. Bug:
   (W1006); pin field stores through a `me` method of a class.
 - Specs: `jit_block_array_release_s3_spec.spl`, `array_release_tests.rs`
   (`s3_*`). Design section 5b.
+
+## 2026-12-01 — pure-Simple twin frees consumed string temporaries (Lane P)
+
+- Bug: `doc/08_tracking/bug/pure_simple_twin_string_temporaries_never_dropped_2026-12-01.md`;
+  port of the seed's #13318. After each `rt_strcat_tagged` (`+` arm and
+  `lower_string_interpolation` in `_MirLoweringExpr/expr_dispatch.spl`, `+=`
+  in `mir_lowering_stmts.spl` `lower_compound_combine`) the lowering calls
+  `rt_string_free` on consumed operands marked in `fresh_text_temps`: concat
+  results, scalar renders made by `coerce_concat_operand`, interpolation
+  segments. A pass-through operand is freed only when its HIR expression is a
+  `+` or an interpolated literal (`hir_expr_is_fresh_text`), so a let-bound
+  value that reuses the temp's LocalId is never freed.
+- Trap: `MirInstKind.Drop` is a no-op in LLVM codegen; emit the runtime call.
+- Trap: never mark `rt_value_to_string` / `rt_to_string` results fresh: the C
+  runtime returns a string argument unchanged.
+- Trap: every new runtime symbol the lowering emits for all lanes must also be
+  in `baremetal_runtime_symbol_names_v1` and `bm_rt.spl` / `bm_rt32.spl`
+  (here a no-op `rt_string_free`; the arena has no per-object free).
+- Gap: `s += "x{i}"` keeps the right-hand interpolation (no HIR expression at
+  `lower_compound_combine`). The twin lowers `"{x:.2}"` with no renderer and
+  no concat (seen 2026-12-01).
+- Spec: `test/01_unit/compiler/mir/string_temp_drop_spec.spl` (asserts no MIR
+  lowering errors, so a fixture that fails to lower cannot pass vacuously).

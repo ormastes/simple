@@ -19,6 +19,7 @@ mod import;
 mod mock;
 mod module_pass;
 mod nested_def_hoist;
+mod trait_impl_conformance;
 mod validation;
 
 // Re-export the main entry point
