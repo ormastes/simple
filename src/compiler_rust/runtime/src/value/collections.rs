@@ -6195,19 +6195,17 @@ pub extern "C" fn rt_string_char_code_at(string: RuntimeValue, index: i64) -> i6
 /// O(1): straight buffer read, no codepoint walk needed.
 #[no_mangle]
 pub extern "C" fn rt_string_byte_at(string: RuntimeValue, index: i64) -> i64 {
-    let len = rt_string_len(string);
-    if len < 0 || index < 0 || index >= len {
+    if index < 0 {
         return 0;
     }
-
-    let data = rt_string_data(string);
-    if data.is_null() {
-        return 0;
-    }
-
+    // The validated string owns both the byte length and the inline buffer.
+    let str_ptr = as_typed_ptr!(string, HeapObjectType::String, RuntimeString, 0);
     unsafe {
-        let bytes = std::slice::from_raw_parts(data, len as usize);
-        bytes[index as usize] as i64
+        let string = &*str_ptr;
+        if index >= string.len as i64 {
+            return 0;
+        }
+        i64::from(string.as_bytes()[index as usize])
     }
 }
 
