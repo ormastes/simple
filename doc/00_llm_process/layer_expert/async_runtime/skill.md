@@ -136,3 +136,9 @@ cyclic payloads leak with no callable collector
 are held. To run a GC-profile spec compiled: `--library-mode=gc-async-mut`
 (not `gc`), `--native-backend=...`, `--kind=unit`, on a directory; the shared
 test daemon may refuse it ("does not support pinned native execution").
+
+## Browser script pump
+
+The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
+(`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.

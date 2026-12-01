@@ -88,6 +88,14 @@ SIMPLE_COVERAGE=1 bin/simple test <path> --no-cache --no-cover-check --timeout 1
 - A file with zero recordable functions has no per-file evidence anchor —
   its method-only coverage cannot attribute; that is the current residual,
   not a bug in the caller's spec.
+- **Trap (2026-12-01, todo row 510): never build a manifest with
+  `out = out + row` in compiler code.** `simple test` exports
+  `SIMPLE_MCDC_MODE=on`, so every test child builds the MC/DC obligation
+  manifest (`ast_coverage_inventory.spl`) over the whole entry closure. Native
+  code keeps every concat temporary, so a per-row concat was quadratic and
+  resident: 7,986 rows cost +8.2 GB on P4, and orchestrator closures went over
+  22 GB. Push the lines and `join` once. Bug doc:
+  `doc/08_tracking/bug/p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md`.
 
 ## U1.3 Prerequisite 5: rollup (2026-08-07)
 
