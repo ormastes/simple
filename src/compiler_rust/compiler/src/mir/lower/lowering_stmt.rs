@@ -225,6 +225,20 @@ impl<'a> MirLowerer<'a> {
     }
 
     pub(super) fn lower_stmt(&mut self, stmt: &HirStmt, contract: Option<&HirContract>) -> MirLowerResult<()> {
+        match Self::bdd_example_marker(stmt) {
+            Some(true) => {
+                self.lower_stmt_kind(stmt, contract)?;
+                self.open_example_scope()
+            }
+            Some(false) => {
+                self.close_example_scope()?;
+                self.lower_stmt_kind(stmt, contract)
+            }
+            None => self.lower_stmt_kind(stmt, contract),
+        }
+    }
+
+    fn lower_stmt_kind(&mut self, stmt: &HirStmt, contract: Option<&HirContract>) -> MirLowerResult<()> {
         match stmt {
             HirStmt::Let {
                 local_index,
@@ -1486,6 +1500,16 @@ impl<'a> MirLowerer<'a> {
             }
 
             HirStmt::Return(value) => {
+                // The innermost of an enclosing lambda / inlined example wins.
+                let lambda_depth = self.lambda_frames.len();
+                if let Some(scope) = self.example_scopes.last().copied() {
+                    if scope.lambda_depth == lambda_depth {
+                        return self.lower_example_return(value.as_ref(), scope);
+                    }
+                }
+                if let Some(frame) = self.lambda_frames.last().copied() {
+                    return self.lower_lambda_return(value.as_ref(), frame);
+                }
                 let ret_reg = if let Some(v) = value {
                     let reg = self.lower_expr(v)?;
                     // `fn give() -> i64?: return 7` returns into a tagged-value
@@ -3029,6 +3053,119 @@ impl<'a> MirLowerer<'a> {
                 });
             }
         })
+    }
+
+    /// A `return` inside a lambda body (`\:` lambda, trailing block) leaves
+    /// the LAMBDA's outlined function, typed by the return type that function
+    /// declares, and runs the lambda's own defers. It used to take the enclosing
+    /// function's path: `return 7` was boxed or bit-cast for the PARENT's slot
+    /// (`-> i64?` parent: 56), the parent's contracts and defers ran inside
+    /// the lambda, and a bare `return` became `Return(None)` in an outlined
+    /// function declared I64, which codegen lowers to the fail-fast `ud2` trap
+    /// (SIGILL, exit 132).
+    /// doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md
+    fn lower_lambda_return(
+        &mut self,
+        value: Option<&HirExpr>,
+        frame: super::lowering_core::LambdaFrame,
+    ) -> MirLowerResult<()> {
+        let ret_ty = frame.return_type;
+        let ret_reg = match value {
+            Some(v) => {
+                let reg = self.lower_expr(v)?;
+                let reg = self.float_slot_from_int_literal(ret_ty, v, reg)?;
+                let reg = self.box_scalar_for_tagged_slot(ret_ty, v.ty, reg)?;
+                Some(self.unbox_scalar_for_raw_slot(ret_ty, v.ty, reg)?)
+            }
+            // A bare `return` leaves with nil (Simple's missing value) where
+            // the body has a nil-like value: tagged nil for a nil/void/`any`
+            // body, false (0) for a bool body (raw in the I64 slot; tagged nil
+            // there would read as true). A bare `return` from a raw value body
+            // (`i64`, `f64`, a handle) has no value to give, so it keeps the
+            // codegen fail-fast trap instead of returning a made-up one.
+            None if matches!(frame.body_type, TypeId::VOID | TypeId::NIL | TypeId::ANY) => Some(self.lower_nil_expr()?),
+            None if frame.body_type == TypeId::BOOL => Some(self.with_func(|func, current_block| {
+                let dest = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::ConstInt { dest, value: 0 });
+                dest
+            })?),
+            None => None,
+        };
+        // The lambda's own defers; its locals are outside the S2 array-release
+        // analysis (`array_move.rs` disqualifies lambda bodies) and its
+        // return-edge drops would only be scalar no-ops, so neither is emitted.
+        self.emit_deferred_blocks_from(frame.defer_depth)?;
+        self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block).unwrap();
+            block.terminator = Terminator::Return(ret_reg);
+        })?;
+        self.start_unreachable_block()
+    }
+
+    /// A `return` inside an inlined BDD example body leaves the EXAMPLE: the
+    /// HIR lowers `it "x": body` to `rt_bdd_it_start_rv`, body,
+    /// `rt_bdd_it_end` inline in the enclosing function (the JIT spec entry's
+    /// `main`), so a `return` there used to leave `main` itself, skipping
+    /// `rt_bdd_it_end` and every later example, and as `Return(None)` in a
+    /// non-void `main` it hit the codegen `ud2` trap (SIGILL, exit 132). The
+    /// value, if any, is evaluated for its effects and dropped. No defers or
+    /// array releases run here: the example's locals are the enclosing
+    /// function's locals and are released on its own exit.
+    fn lower_example_return(
+        &mut self,
+        value: Option<&HirExpr>,
+        scope: super::lowering_core::ExampleScope,
+    ) -> MirLowerResult<()> {
+        if let Some(v) = value {
+            self.lower_expr(v)?;
+        }
+        self.with_func(|func, current_block| {
+            let block = func.block_mut(current_block).unwrap();
+            block.terminator = Terminator::Jump(scope.exit);
+        })?;
+        self.start_unreachable_block()
+    }
+
+    /// `Some(true)` for the `rt_bdd_it_start_rv` statement that opens an
+    /// inlined BDD example, `Some(false)` for the `rt_bdd_it_end` that closes
+    /// it (see `lower_example_return`).
+    fn bdd_example_marker(stmt: &HirStmt) -> Option<bool> {
+        match stmt {
+            HirStmt::Expr(HirExpr {
+                kind: HirExprKind::BuiltinCall { name, .. },
+                ..
+            }) => match name.as_str() {
+                "rt_bdd_it_start_rv" => Some(true),
+                "rt_bdd_it_end" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// After `rt_bdd_it_start_rv`: reserve the example's exit block.
+    fn open_example_scope(&mut self) -> MirLowerResult<()> {
+        let exit = self.with_func(|func, _| func.new_block())?;
+        self.example_scopes.push(super::lowering_core::ExampleScope {
+            exit,
+            lambda_depth: self.lambda_frames.len(),
+        });
+        Ok(())
+    }
+
+    /// Before `rt_bdd_it_end`: fall into the exit block and continue there. An
+    /// end with no open scope at this lambda depth is left alone.
+    fn close_example_scope(&mut self) -> MirLowerResult<()> {
+        let Some(scope) = self.example_scopes.last().copied() else {
+            return Ok(());
+        };
+        if scope.lambda_depth != self.lambda_frames.len() {
+            return Ok(());
+        }
+        self.example_scopes.pop();
+        self.finalize_block_jump(scope.exit)?;
+        self.set_current_block(scope.exit)
     }
 
     /// S2 exit-edge release: `stmt` is a `return` / `break` / `continue`
