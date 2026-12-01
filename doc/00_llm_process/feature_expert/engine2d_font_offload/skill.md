@@ -138,6 +138,32 @@ Controls: `SIMPLE_FONT_ATLAS_PARK=0` (producer park off),
 `SIMPLE_VK_FONT_PER_OWNER_MIRROR=0` (consumer mirrors off). Record:
 `doc/08_tracking/bug/vulkan_font_atlas_shared_mirror_repacks_2026-09-12.md`.
 
+## Atlas pixels live in a holder; a face switch moves a reference (2026-12-01)
+
+`FontRenderer.atlas_live: FontAtlasPixels` (a class) holds the active owner's
+1024x1024 `u32` atlas, and each `FontAtlasPark.live` holds a parked one. A
+switch stores a holder reference. Before, `self.atlas_pixels = park.pixels`
+was a field-to-field array store: the seed JIT lowers that to a whole-array
+`rt_array_copy` (4 MB, 0.6-1.7 ms per switch, the replaced value never freed;
+~16.8 MB of array capacity per two-face web frame).
+
+JIT array-copy rules measured for this (seed `db800f2d82523104`):
+
+- class-reference field store (`self.live = park.live`): no copy;
+- struct literal from a nested field (`Batch(pixels: self.atlas_live.pixels)`):
+  no copy;
+- take-off through a NESTED place (`var a = self.atlas_live.pixels;
+  self.atlas_live.pixels = []; ...; self.atlas_live.pixels = a`): copies the
+  whole array per call. The same take-off on `self.pixels` inside the
+  holder's own method does not. So glyph rows are written by
+  `FontAtlasPixels.write_glyph_rows`.
+
+Invariant: a holder belongs to one owner. Parking hands it to the park; the
+active owner then takes a new holder (`_reset_font_atlas`) or the restored one,
+whose park leaves the list. Pinned by
+`test/01_unit/lib/nogc_sync_mut/text_layout/font_atlas_switch_no_copy_jit_spec.spl`.
+Record: `doc/08_tracking/bug/font_atlas_restore_copies_atlas_per_face_switch_2026-12-01.md`.
+
 ## Packed params: the LCD trailer tables are cached bytes (2026-11-30, lane A3)
 
 `font_packed_params` was ~8 ms per batch interpreted. Split with temporary

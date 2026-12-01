@@ -1,0 +1,83 @@
+# Fixture for test/01_unit/lib/nogc_sync_mut/text_layout/font_atlas_switch_no_copy_jit_spec.spl.
+# `self.atlas_pixels = park.pixels` in `_switch_font_atlas` lowered to a 4 MB
+# rt_array_copy per restore under the seed JIT. Two measurements:
+#   switch_*: two owners with full 1024x1024 atlases, N bare face switches;
+#   real_*:   two real faces alternating warm `prepare_text_with_advances`
+#             runs (every glyph already in its owner's atlas), so a copy
+#             moved from the switch into staging or the batch is seen too.
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer}
+use std.nogc_sync_mut.text_layout.font_types.{FontRenderBatch}
+use std.nogc_sync_mut.sffi.host_heap.{heap_alloc_count, heap_array_capacity_bytes}
+extern fn rt_time_now_unix_micros() -> i64
+
+val REGULAR = "assets/fonts/google-fonts/ofl/bungee/Bungee-Regular.ttf"
+val BOLD = "assets/fonts/google-fonts/ofl/unifrakturcook/UnifrakturCook-Bold.ttf"
+
+# Sum of the atlas cells the batch's quads name, so JIT and interpreter
+# coverage can be compared exactly.
+fn quad_checksum(b: FontRenderBatch) -> i64:
+    var sum: i64 = 0
+    for q in b.quads:
+        var row = 0
+        while row < q.height:
+            var col = 0
+            while col < q.width:
+                val px = b.atlas_pixels[(q.atlas_y + row) * b.atlas_width + q.atlas_x + col]
+                sum = (sum * 31 + px as i64) % 1000000007
+                col = col + 1
+            row = row + 1
+    sum
+
+fn main():
+    var r = FontRenderer.new()
+    r._reset_font_atlas(1, "face-A")
+    val seq_a = r.atlas_owner_sequence
+    r._switch_font_atlas(1, "face-B")
+    val seq_b = r.atlas_owner_sequence
+    # Warm both directions once so each owner already holds a park slot.
+    r._switch_font_atlas(1, "face-A")
+    r._switch_font_atlas(1, "face-B")
+    val n = 20
+    var restored = 0
+    val cap0 = heap_array_capacity_bytes()
+    val alloc0 = heap_alloc_count()
+    val t0 = rt_time_now_unix_micros()
+    var i = 0
+    while i < n:
+        r._switch_font_atlas(1, "face-A")
+        if r.atlas_owner_sequence == seq_a:
+            restored = restored + 1
+        r._switch_font_atlas(1, "face-B")
+        if r.atlas_owner_sequence == seq_b:
+            restored = restored + 1
+        i = i + 1
+    val t1 = rt_time_now_unix_micros()
+    val cap1 = heap_array_capacity_bytes()
+    val alloc1 = heap_alloc_count()
+    print "switches={n * 2} restored={restored} switch_us={t1 - t0} capacity_growth={cap1 - cap0} alloc_delta={alloc1 - alloc0} parks={r.atlas_parks.len()}"
+
+    var f = FontRenderer.new()
+    if not f.try_load_runtime_ttf(REGULAR) or not f.try_load_runtime_ttf(BOLD):
+        print "real=skipped bundled faces did not load"
+        return
+    # Round 0 inserts the glyphs of both owners; later rounds are warm.
+    f.try_load_runtime_ttf(REGULAR)
+    f.prepare_text_with_advances("Ab", f.measure_text_advances("Ab", 16), 0xff000000u32, 16)
+    f.try_load_runtime_ttf(BOLD)
+    f.prepare_text_with_advances("Ab", f.measure_text_advances("Ab", 16), 0xff000000u32, 16)
+    val rounds = 10
+    var warm = 0
+    var sum: i64 = 0
+    val rc0 = heap_array_capacity_bytes()
+    var k = 0
+    while k < rounds:
+        f.try_load_runtime_ttf(REGULAR)
+        val a = f.prepare_text_with_advances("Ab", f.measure_text_advances("Ab", 16), 0xff000000u32, 16)
+        f.try_load_runtime_ttf(BOLD)
+        val b = f.prepare_text_with_advances("Ab", f.measure_text_advances("Ab", 16), 0xff000000u32, 16)
+        if a.valid and b.valid and a.dirty_rects.len() == 0 and b.dirty_rects.len() == 0:
+            warm = warm + 1
+        sum = (sum + quad_checksum(a) * 7 + quad_checksum(b)) % 1000000007
+        k = k + 1
+    val rc1 = heap_array_capacity_bytes()
+    print "real_rounds={rounds} real_warm={warm} real_capacity_growth={rc1 - rc0} real_checksum={sum}"
