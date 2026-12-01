@@ -86,6 +86,22 @@ static int tcp_listener(int* port) {
 
 /* ---------------- common network cases ---------------- */
 
+#ifndef CHAR_URING
+static void t_epoll_reject_unpollable_fd(void) {
+    /* A valid /dev/null descriptor cannot be registered with epoll. */
+    int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+
+    CHECK(V->submit_recv(D, fd, 8) == -EPERM);
+    CHECK(V->submit_send(D, fd, "x", 1) == -EPERM);
+    CHECK(V->submit_sendfile(D, fd, fd, 0, 1) == -EPERM);
+    spl_completion out = {0};
+    CHECK(V->poll(D, &out, 1, 0) == 0);
+    close(fd);
+}
+#endif
+
 static void t_recv_data(void) {
     int sv[2]; pair(sv);
     (void)!write(sv[1], "hello", 5);
@@ -558,6 +574,9 @@ int main(void) {
     t_recv_short();
     t_recv_eof();
     t_recv_rearm_same_fd();
+#ifndef CHAR_URING
+    t_epoll_reject_unpollable_fd();
+#endif
     t_send();
     t_send_epipe();
     t_send_short_write();
