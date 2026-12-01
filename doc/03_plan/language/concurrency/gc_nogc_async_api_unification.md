@@ -315,6 +315,6 @@ The lane should not wait on the library steps for engine work:
 
 | Item | Status | PR |
 |---|---|---|
-| Task value never reaches `HostTaskHandle` | fixed: `outcome: HostFuture<T>` result cell completed by the scheduled thunk; `join()` returns it, so `block_on(handle.join())` returns the value; `run_result_task` fails the cell with `JoinError(msg)` | hostfix PR |
-| `HostJoinSet.add_task` drops `f` | fixed: the set owns a single-threaded `HostRuntime`; `try_join_next` runs one scheduler step when nothing has finished | hostfix PR |
+| Task value never reaches `HostTaskHandle` | fixed: `outcome: HostFuture<T>` result cell completed by the scheduled thunk; `join()` returns it, so `block_on(handle.join())` returns the value; `run_result_task` fails the cell with `JoinError(msg)` | #13358 |
+| `HostJoinSet.add_task` drops `f` | fixed: the set owns a single-threaded `HostRuntime`; `try_join_next` runs one scheduler step when nothing has finished | #13358 |
 | `multi_threaded` spawns no workers | open | — |
