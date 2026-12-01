@@ -979,8 +979,21 @@ impl<'a> MirLowerer<'a> {
 
         // Lower all arguments
         let mut arg_regs = Vec::new();
-        for arg in args {
-            arg_regs.push(self.lower_expr(arg)?);
+        for (i, arg) in args.iter().enumerate() {
+            let reg = self.lower_expr(arg)?;
+            // `{expr:spec}` (rt_value_format_string): the runtime reads a
+            // tagged RuntimeValue, so a native int/float/bool must be boxed by
+            // its static type exactly like `{expr}` (rt_value_to_string).
+            // Unboxed, an f64 printed as `<value:0x..>` and an int as a
+            // denormal. The spec text (arg 1) is split into ptr/len by the
+            // codegen text-arg table. See
+            // doc/08_tracking/bug/native_fstring_format_spec_f64_prints_value_handle_2026-12-01.md
+            let reg = if name == "rt_value_format_string" && i == 0 {
+                self.box_arg_for_any_param(reg, arg)?
+            } else {
+                reg
+            };
+            arg_regs.push(reg);
         }
 
         // Drop fresh pieces of an interpolation chain after the call that

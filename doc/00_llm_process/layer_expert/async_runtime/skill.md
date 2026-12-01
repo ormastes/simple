@@ -140,3 +140,9 @@ test daemon may refuse it ("does not support pinned native execution").
 Step 4: `async_host/` has no `nil` left (it returned `nil` where the type is
 `Option`, so `.is_none()` on an empty `try_next()` / unfinished `try_join()`
 raised "method is_none not found on nil"). Keep it `None`.
+
+## Browser script pump
+
+The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge
+(`doc/05_design/ui/web/simple_web_shared_execution.md` 2.2, appendix R.4 e and lane L7).
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first.

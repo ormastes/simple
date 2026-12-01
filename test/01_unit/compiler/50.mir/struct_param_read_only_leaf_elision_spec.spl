@@ -1,0 +1,89 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/function_lowering.spl
+"""
+# A read-only leaf struct parameter takes no entry copy
+
+The Bug #167 defensive copy of a plain struct parameter is allocated on every
+call and never freed (~105 B/call in a native build). When the callee only
+reads scalar, text or array fields of the parameter and runs no user code,
+the copy cannot be observed, so the parameter binds directly. Every other
+shape keeps the copy. Twin of the seed's
+`struct_param_is_read_only_leaf` (class_identity_kind_propagation.rs).
+See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use std.spec.step
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir._MirLowering.function_lowering.{struct_param_read_only_leaf_v1}
+
+val LEAF_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n    tags: [text]\n\nvar G: i64 = 0\n\nfn helper(x: i64) -> i64:\n    x + 1\n\nfn read_leaf(m: Memo, i: i64) -> i64:\n    var acc = 0\n    var k = 0\n    while k < i:\n        acc = acc + m.length + m.inner.v\n        k = k + 1\n    if m.content.len() > 0:\n        return acc + m.content.len() + m.tags.len()\n    acc\n\nfn returns_param(m: Memo) -> Memo:\n    m\n\nfn binds_param(m: Memo) -> i64:\n    val c = m\n    c.length\n\nfn passes_param(m: Memo) -> i64:\n    binds_param(m)\n\nfn calls_user_fn(m: Memo) -> i64:\n    helper(m.length)\n\nfn captures_param(m: Memo) -> i64:\n    val f = \\x: x + m.length\n    f(1)\n\nfn stores_global(m: Memo) -> i64:\n    G = m.length\n    m.length\n\nfn reads_nested_struct(m: Memo) -> Inner:\n    m.inner\n\nfn builds_array(m: Memo) -> i64:\n    val xs = [m]\n    xs.len()\n\nfn formats(m: Memo) -> text:\n    m.length.to_text()\n\nfn compares_user(m: Memo, a: Inner, b: Inner) -> bool:\n    a == b and m.length > 0\n"
+
+fn leaf_hir() -> HirModule:
+    val ast = parse_full_frontend(LEAF_SOURCE, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: LEAF_SOURCE, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    lowering.lower_module(ast)
+
+fn leaf_verdict(hir: HirModule, name: text) -> i64:
+    """1 = elided, 0 = copy kept, -1 = function missing."""
+    for function in hir.functions.values():
+        if function.name == name:
+            val first: HirParam = function.params[0]
+            return if struct_param_read_only_leaf_v1(function.body, first.symbol.id, hir.symbols): 1 else: 0
+    -1
+
+fn struct_copy_blocks(mir_function_name: text) -> i64:
+    val hir = leaf_hir()
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    val mir = mir_lowering.lower_module(hir)
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                if val label = block.label:
+                    if label.starts_with("structcopy_present"):
+                        count = count + 1
+    count
+
+describe "struct parameter read-only leaf elision":
+    it "elides the copy for a scalar-field-reading leaf":
+        step("Lower a leaf that only reads scalar, text and array fields")
+        expect(leaf_verdict(leaf_hir(), "read_leaf")).to_equal(1)
+
+    it "emits no struct copy block for the leaf in MIR":
+        expect(struct_copy_blocks("read_leaf")).to_equal(0)
+
+    it "keeps the copy block when the parameter is returned":
+        expect(struct_copy_blocks("returns_param")).to_be_greater_than(0)
+
+    it "keeps the copy for every escaping or user-code shape":
+        val hir = leaf_hir()
+        expect(leaf_verdict(hir, "returns_param")).to_equal(0)
+        expect(leaf_verdict(hir, "binds_param")).to_equal(0)
+        expect(leaf_verdict(hir, "passes_param")).to_equal(0)
+        expect(leaf_verdict(hir, "calls_user_fn")).to_equal(0)
+        expect(leaf_verdict(hir, "captures_param")).to_equal(0)
+        expect(leaf_verdict(hir, "stores_global")).to_equal(0)
+        expect(leaf_verdict(hir, "reads_nested_struct")).to_equal(0)
+        expect(leaf_verdict(hir, "builds_array")).to_equal(0)
+        expect(leaf_verdict(hir, "formats")).to_equal(0)
+        expect(leaf_verdict(hir, "compares_user")).to_equal(0)
