@@ -837,14 +837,24 @@ class CudaBackend:
             return false
         if not self._ensure_mirror_current():
             return false
+        # `pixels` is a fresh `_sw_snapshot_buffer` copy of the mirror that
+        # only this function holds; `_write_u32_pixels_to_host` copies it to
+        # the staging buffer and keeps nothing. Release it on every exit, or
+        # the JIT keeps one frame per upload (cuda_mirror_scratch_memory_spec).
         val pixels = self.mirror.read_pixels()
         val expected_pixels = self.w * self.h
         if pixels.len() != expected_pixels:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(pixels)
             return false
         val host_pixels = cuda_backend_alloc(self.framebuffer_bytes)
         if host_pixels == 0:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(pixels)
             return false
         _write_u32_pixels_to_host(host_pixels, pixels, expected_pixels)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(pixels)
         val upload_rc = cuda_memcpy_htod(self.d_framebuffer, host_pixels, self.framebuffer_bytes)
         cuda_backend_free(host_pixels, self.framebuffer_bytes)
         if upload_rc == CUDA_SUCCESS:
@@ -1691,6 +1701,13 @@ impl RenderBackend for CudaBackend:
                         cropped.write_span(full.pixels, _i64(row) * _i64(width) + _i64(c0),
                             _i64(sy) * _i64(self.w) + _i64(x + c0), _i64(c1 - c0))
                     row = row + 1
+            # `full` is this crop's own scratch: a fresh device download (the
+            # mirror refresh copies slots, never takes the array), a mirror
+            # `_sw_snapshot_buffer`, or a fresh blank; the crop copies spans
+            # out of it. Release it, or the JIT keeps one frame per off-surface
+            # region read (cuda_mirror_scratch_memory_spec).
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(full.pixels)
             return engine2d_readback_with_identity(cropped, full.source, full.backend_handle, full.device_identity)
         if self.session.sync() != CUDA_SUCCESS:
             self._quarantine_completion_unknown()

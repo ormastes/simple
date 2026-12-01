@@ -1,0 +1,138 @@
+# @cover src/lib/gc_async_mut/web/browser_session_runtime.spl 80%
+# @cover src/lib/gc_async_mut/web/browser_session.spl 80%
+# @cover src/lib/gc_async_mut/gpu/browser_engine/script/simple_script_vm.spl 80%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# doc/05_design/ui/web/simple_web_shared_execution.md §2.1 "SS event setup",
+# Appendix R lane L3 acceptance (D14): on an unchanged document the
+# tree-walk count and the cache-reset count per SimpleScript event turn are 0.
+# Guards: a DOM changed by a host path between turns is still seen, and node
+# ids allocated by SimpleScript stay unique.
+"""
+# SimpleScript Event Turn Setup
+
+## Overview
+
+A page with many nodes registers SimpleScript listeners. Event turns on an
+unchanged document must not re-walk the tree or reset the VM lookup caches.
+"""
+
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode, DomNodeRoute}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_text_content}
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+
+fn _page(rows: i64, handler: text) -> text:
+    var body = "<button id='ss-btn'>go</button><div id='ss-out'>0</div><div id='host'></div>" +
+        "<select id='sel'><option value='a'>a</option><option value='b'>b</option></select>"
+    var i = 0
+    while i < rows:
+        body = body + "<div class='row'><span>row {i}</span></div>"
+        i = i + 1
+    val ss = "<script type='text/simple'>\n" +
+        "document.getElementById(\"ss-btn\").addEventListener(\"click\", fn(ev):\n" +
+        handler +
+        ")\n" +
+        "document.getElementById(\"ss-btn\").addEventListener(\"mouseover\", fn(ev):\n" +
+        handler +
+        ")\n" +
+        "</script>"
+    "<html><body>{body}{ss}</body></html>"
+
+val LOG_ONLY = "    console.log(\"ss:turn\")\n"
+
+fn _route_for(session: BrowserSession, id_val: text) -> DomNodeRoute:
+    val node = be_dom_find_by_id(session.current_dom, id_val).unwrap()
+    DomNodeRoute(generation: session.document_generation(), node_id: node.node_id)
+
+fn _click(session: BrowserSession) -> BrowserSession:
+    var s = session
+    val _ = s.dispatch_dom_event_route(_route_for(s, "ss-btn"), "click", true, true)
+    s
+
+# mouseover has no default action, so the turn publishes no DOM change.
+fn _hover(session: BrowserSession) -> BrowserSession:
+    var s = session
+    val _ = s.dispatch_dom_event_route(_route_for(s, "ss-btn"), "mouseover", true, true)
+    s
+
+fn _collect_ids(node: BeDomNode, out: [i64]) -> [i64]:
+    var acc = out
+    acc.push(node.node_id)
+    for child in node.children:
+        acc = _collect_ids(child, acc)
+    acc
+
+describe "SimpleScript event turn on an unchanged document":
+    it "walks the tree and resets caches zero times per turn that publishes nothing":
+        var session = BrowserSession.new()
+        val _ = session.open_html("https://example.com/ss-many.html", _page(400, LOG_ONLY))
+        session = _hover(session)
+        val scans = session.simple_script_executor.dom_vm.document_scan_count
+        val resets = session.simple_script_executor.dom_vm.cache_reset_count
+        val logs = session.simple_script_executor.dom_vm.logs.len()
+        session = _hover(session)
+        session = _hover(session)
+        expect(session.simple_script_executor.dom_vm.document_scan_count - scans).to_equal(0)
+        expect(session.simple_script_executor.dom_vm.cache_reset_count - resets).to_equal(0)
+        expect(session.simple_script_executor.dom_vm.logs.len() - logs).to_equal(2)
+
+    it "walks the tree at most once per click whose default action republished the focus path":
+        var session = BrowserSession.new()
+        val _ = session.open_html("https://example.com/ss-many.html", _page(400, LOG_ONLY))
+        session = _click(session)
+        val scans = session.simple_script_executor.dom_vm.document_scan_count
+        session = _click(session)
+        session = _click(session)
+        expect(session.simple_script_executor.dom_vm.document_scan_count - scans <= 2).to_equal(true)
+
+    it "keeps the load-time id lookup index after a turn that publishes nothing":
+        var session = BrowserSession.new()
+        val _ = session.open_html("https://example.com/ss-many.html", _page(400, LOG_ONLY))
+        expect(session.simple_script_executor.dom_vm.id_to_node_id.contains_key("ss-btn")).to_equal(true)
+        session = _hover(session)
+        expect(session.simple_script_executor.dom_vm.id_to_node_id.contains_key("ss-btn")).to_equal(true)
+
+describe "SimpleScript event turn after the document changed":
+    it "sees a select value changed by the host between turns":
+        var session = BrowserSession.new()
+        val handler = "    document.getElementById(\"ss-out\").textContent = document.getElementById(\"sel\").value\n"
+        val _ = session.open_html("https://example.com/ss-sel.html", _page(4, handler))
+        session = _click(session)
+        expect(be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "ss-out").unwrap())).to_equal("a")
+        val _ = session.dispatch_dom_select_index(_route_for(session, "sel"), 1)
+        session = _click(session)
+        expect(be_dom_get_text_content(be_dom_find_by_id(session.current_dom, "ss-out").unwrap())).to_equal("b")
+
+    it "allocates a unique node id after log-only turns on an unchanged document":
+        var session = BrowserSession.new()
+        # Two log-only turns (setup skipped on an unchanged document), then one
+        # turn that allocates a node: its id must not collide with any node.
+        val page = "<html><body><button id='ss-btn'>go</button><button id='mk'>mk</button><div id='host'></div>" +
+            "<script type='text/simple'>\n" +
+            "document.getElementById(\"ss-btn\").addEventListener(\"click\", fn(ev):\n" +
+            "    console.log(\"ss:click\")\n" +
+            ")\n" +
+            "document.getElementById(\"mk\").addEventListener(\"click\", fn(ev):\n" +
+            "    val p = document.createElement(\"p\")\n" +
+            "    document.getElementById(\"host\").appendChild(p)\n" +
+            ")\n" +
+            "</script></body></html>"
+        val _ = session.open_html("https://example.com/ss-ids.html", page)
+        session = _click(session)
+        session = _click(session)
+        val _ = session.dispatch_dom_event_route(_route_for(session, "mk"), "click", true, true)
+        val ids = _collect_ids(session.current_dom, [])
+        var dupes = 0
+        var i = 0
+        while i < ids.len():
+            var j = i + 1
+            while j < ids.len():
+                if ids[i] == ids[j]:
+                    dupes = dupes + 1
+                j = j + 1
+            i = i + 1
+        expect(be_dom_find_by_id(session.current_dom, "host").unwrap().children.len()).to_equal(1)
+        expect(dupes).to_equal(0)

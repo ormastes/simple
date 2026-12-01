@@ -922,6 +922,11 @@ fn _ss_plan_expr(raw_expr: text) -> SimpleScriptExprPlan:
     val unsupported = _ss_unsupported_keyword(expr)
     if unsupported != "":
         return _ss_xplan(SS_X_UNSUPPORTED, unsupported, "", "", [])
+    # The VM has no if/while/for expression form: evaluating `if c: a else: b`
+    # as a name would yield an empty value and keep running.
+    val block_word = _ss_inline_block_word(expr)
+    if block_word != "":
+        return _ss_xplan(SS_X_UNSUPPORTED, "{block_word} expression", "", "", [])
 
     # Inline lambda expression: fn(p1, p2): body_expr
     if expr.starts_with("fn("):
@@ -1318,6 +1323,10 @@ pub class SimpleScriptDomVm:
     budget: ScriptExecutionBudget
     # DOM authority of this realm and the mutations of the current task.
     dom_ctx: DomCapabilityContext
+    # Evidence counters (design §2.1 SS event setup, Appendix R L3): whole-tree
+    # walks and lookup-cache resets performed by install_document.
+    document_scan_count: i64
+    cache_reset_count: i64
 
 impl SimpleScriptDomVm:
     static fn new(console: ConsoleBuffer) -> SimpleScriptDomVm:
@@ -1373,7 +1382,9 @@ impl SimpleScriptDomVm:
             stmt_plans: [],
             depth_exceeded: false,
             budget: ScriptExecutionBudget.with_steps(SIMPLE_SCRIPT_VM_DEFAULT_STEPS),
-            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all())
+            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all()),
+            document_scan_count: 0,
+            cache_reset_count: 0
         )
 
     # reason: matches SimpleScriptExecutor.install_document_state document replacement flag
@@ -1381,6 +1392,7 @@ impl SimpleScriptDomVm:
     me install_document(dom_root: BeDomNode, replaces_document: bool):
         self.dom = dom_root
         val m = _ss_max_node_id(dom_root) + 1
+        self.document_scan_count = self.document_scan_count + 1
         if m > self.next_alloc_id:
             self.next_alloc_id = m
         self.dom_dirty = false
@@ -1388,6 +1400,7 @@ impl SimpleScriptDomVm:
         self.id_to_node_id = {}
         self.nid_to_node = {}
         self.node_cache_valid = false
+        self.cache_reset_count = self.cache_reset_count + 1
         if replaces_document:
             self.title = ""
             self.title_dirty = false

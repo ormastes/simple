@@ -303,6 +303,7 @@ shared_test!(shared_method_call_virtual, |f: &mut MirFunction| {
         dest: Some(dest),
         receiver: recv,
         vtable_slot: 0,
+        trait_name: None,
         param_types: vec![],
         return_type: TypeId::I64,
         args: vec![],

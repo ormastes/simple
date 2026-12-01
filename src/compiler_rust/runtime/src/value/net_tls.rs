@@ -695,7 +695,14 @@ pub extern "C" fn rt_tls_server_upgrade_tcp(server: i64, tcp_handle: i64) -> i64
     let stream = {
         let mut registry = SOCKET_REGISTRY.lock().unwrap();
         match registry.remove(&tcp_handle) {
-            Some(SocketEntry::TcpStream(stream)) => stream,
+            // Unshared means no other thread is mid-operation on this stream.
+            Some(SocketEntry::TcpStream(shared)) => match Arc::try_unwrap(shared) {
+                Ok(stream) => stream,
+                Err(shared) => {
+                    registry.insert(tcp_handle, SocketEntry::TcpStream(shared));
+                    return -1;
+                }
+            },
             Some(other) => {
                 registry.insert(tcp_handle, other);
                 return -1;

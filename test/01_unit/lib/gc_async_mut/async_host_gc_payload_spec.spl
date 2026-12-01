@@ -1,0 +1,100 @@
+# @req REQ-MC-006
+# Step 2 of doc/03_plan/language/concurrency/gc_nogc_async_api_unification.md:
+# a GC payload carried through the GC mirror of async_host
+# (HostPromise -> HostFuture -> block_on) on a multi_threaded(2) runtime.
+# Since the multi_threaded worker fix the task bodies run on a worker OS
+# thread. Not established here (cyclic reclaim, a forced collection): pinned in
+# async_host_gc_payload_in_development_spec.spl.
+use std.spec.*
+use std.gc_async_mut.async_host.promise.{HostPromise}
+use std.gc_async_mut.async_host.runtime.{HostRuntime}
+use std.nogc_async_mut.thread_sffi.{thread_current_id}
+
+extern fn rt_process_rss_kib() -> i64
+
+class PayloadNode:
+    label: text
+    weight: i64
+    next: PayloadNode?
+
+class PayloadBox:
+    value: i64
+
+fn cyclic_pair() -> PayloadNode:
+    var first = PayloadNode(label: "first", weight: 3, next: None)
+    val second = PayloadNode(label: "second", weight: 4, next: Some(first))
+    first.next = Some(second)
+    first
+
+fn worker_cyclic_pair() -> PayloadNode:
+    var first = cyclic_pair()
+    first.label = "thread-" + thread_current_id().to_text()
+    first
+
+fn ring_weight(start: PayloadNode, hops: i64) -> i64:
+    var total: i64 = 0
+    var cursor = start
+    var step: i64 = 0
+    while step < hops:
+        total = total + cursor.weight
+        match cursor.next:
+            case Some(node): cursor = node
+            case None: return -1
+        step = step + 1
+    total
+
+describe "GC payload through the async_host mirror":
+    it "carries an i64 through a task-completed promise":
+        var runtime = HostRuntime.multi_threaded(2)
+        var pair = HostPromise<i64>.new()
+        var future = pair[0]
+        var promise = pair[1]
+        val handle = runtime.run_task(\:
+            promise.complete(41)
+            0)
+        expect(runtime.block_on(future)).to_equal(41)
+
+    it "carries a cyclic object graph and keeps the cycle intact":
+        var runtime = HostRuntime.multi_threaded(2)
+        var pair = HostPromise<PayloadNode>.new()
+        var future = pair[0]
+        var promise = pair[1]
+        val handle = runtime.run_task(\:
+            promise.complete(cyclic_pair())
+            0)
+        val received = runtime.block_on(future)
+        expect(received.label).to_equal("first")
+        expect(ring_weight(received, 4)).to_equal(14)
+
+    it "carries a cyclic graph built on a worker thread through the task handle":
+        var runtime = HostRuntime.multi_threaded(2)
+        val handle = runtime.run_task(worker_cyclic_pair)
+        val received = runtime.block_on(handle.join())
+        expect(received.label == "thread-" + thread_current_id().to_text()).to_be(false)
+        expect(received.label.starts_with("thread-")).to_be(true)
+        expect(ring_weight(received, 4)).to_equal(14)
+
+    it "carries a closure that captures a GC object":
+        var runtime = HostRuntime.multi_threaded(2)
+        var pair = HostPromise<fn() -> i64>.new()
+        var future = pair[0]
+        var promise = pair[1]
+        val handle = runtime.run_task(\:
+            val captured = PayloadBox(value: 7)
+            promise.complete(\: captured.value * 6)
+            0)
+        val received = runtime.block_on(future)
+        expect(received()).to_equal(42)
+
+    it "reclaims dropped futures holding acyclic payloads (RSS plateaus)":
+        var round: i64 = 0
+        var warm_rss: i64 = 0
+        while round < 9000:
+            if round == 1000:
+                warm_rss = rt_process_rss_kib()
+            var pair = HostPromise<PayloadNode>.new()
+            var promise = pair[1]
+            promise.complete(PayloadNode(label: "p-" + round.to_text() + "x".repeat(1024), weight: round, next: None))
+            round = round + 1
+        expect(warm_rss > 0).to_be(true)
+        expect(rt_process_rss_kib() - warm_rss < 4096).to_be(true)
