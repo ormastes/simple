@@ -65,16 +65,40 @@ method: an awk scan for top-level impls missing abstract methods, each lead
 confirmed by importing the module under `SIMPLE_EXECUTION_MODE=interpret`;
 the scan skips nested/multi-line declarations, so it is a lower bound.
 
+## Companion fix in the same seed: second trait through the first vtable
+
+Bug doc: `seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.md`
+(PR #13390, branch `work/pixel-buffer-capability-trait-20261201`). An object's
+header holds only its FIRST impl's vtable, and `MethodCallVirtual` carried only
+a slot, so a call through any other trait indexed the wrong table (silent wrong
+values, e.g. `viap=2077` instead of 555004).
+
+Fix: `MethodCallVirtual.trait_name` (the `trait_infos` key from
+`find_trait_for_method_on_receiver` / the declared dispatch);
+`emit_vtable_data_objects` records, per trait, `(header table, this trait's
+table)` for every struct whose header table differs;
+`redirect_to_trait_vtable` (`codegen/instr/closures_structs.rs`) swaps the
+loaded header before indexing. Header layout and first-wins header unchanged;
+traits that are every implementor's header table emit no extra code.
+
+Not fixed: the LLVM backend (`codegen/llvm/functions.rs`, ignores
+`trait_name`), and per-unit native builds where a struct's impls are split
+across units (the redirect only sees tables in the same module).
+
 ## Evidence (2026-12-01)
 
-| spec | deployed seed `2452139b6d7fa17e` | staged seed `e2f4c7e9ca70082a` |
+| spec | deployed seed `2452139b6d7fa17e` | staged seed `6ee839d92d37b2cb` |
 |---|---|---|
 | jit_trait_class_body_method_spec | 2/4 (JIT rc 139 x2) | 4/4 |
+| jit_two_trait_vtable_spec | 1/3 (`viap=2077`) | 3/3 |
 | jit_block_array_release_spec | 35/35 | 35/35 |
 | jit_block_array_release_s2_spec | 22/22 | 22/22 |
 | jit_block_array_release_s3_spec | 31/31 | 31/31 |
 | jit_nested_enum_pattern_co_compiled_spec | 2/2 | 2/2 |
 
 Staged seed: `/home/yoon/.cache/seed-stage-jittrait/simple`, features
-`vulkan,cuda`, seed sources `bf9e33089111`. Rust unit tests:
-`trait_impl_conformance::tests` 4/4.
+`vulkan,cuda`. Rust: `trait_impl_conformance::tests` 4/4,
+`test_cranelift_jit_second_trait_dispatches_through_its_own_vtable` red
+(`run_ap` 3325 vs 555049) then green; 25 vtable/trait tests pass.
+`test_cranelift_jit_vtable_dispatch_partial_impl_compaction` now uses a default
+middle method (its old source is invalid under the conformance rule).
