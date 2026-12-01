@@ -6140,4 +6140,61 @@ mod tests {
         assert!(probe_body(&ir).contains("lib__x__Reader.peek_word"), "{ir}");
     }
 
+    /// Builds `wrap(ctx, ty, value: f64) -> i64 { <callee>(ctx, ty, value) }`
+    /// where `<callee>` is declared on demand by `compile_call`, and
+    /// returns the module IR.
+    fn f64_param_extern_forward_ir(target: Target, callee: &str) -> String {
+        use crate::hir::TypeId;
+        let mut backend = LlvmBackend::new(target).unwrap();
+        let param = |name: &str, ty: TypeId| MirLocal {
+            name: name.to_string(),
+            ty,
+            kind: LocalKind::Parameter,
+            is_ghost: false,
+        };
+        let mut wrap = MirFunction::new("wrap".to_string(), TypeId::I64, simple_parser::ast::Visibility::Public);
+        wrap.params = vec![param("ctx", TypeId::I64), param("type_", TypeId::I64), param("value", TypeId::F64)];
+        wrap.blocks[0].instructions.push(MirInst::Call {
+            dest: Some(VReg(3)),
+            target: CallTarget::from_name(callee),
+            args: vec![VReg(0), VReg(1), VReg(2)],
+        });
+        wrap.blocks[0].terminator = Terminator::Return(Some(VReg(3)));
+        let mut mir = crate::mir::MirModule::new();
+        mir.name = Some("f64_param_extern".to_string());
+        mir.functions = vec![wrap];
+        backend.compile(&mir).unwrap();
+        backend.verify().unwrap();
+        backend.get_ir().unwrap()
+    }
+
+    /// doc/08_tracking/bug/seed_llvm_extern_f64_param_passed_in_integer_register_2026-12-01.md
+    ///
+    /// Runtime externs were declared with word parameters, so
+    /// `rt_cranelift_fconst(ctx: i64, type_: i64, value: f64) -> i64`
+    /// was declared `i64 (i64, i64, i64)` and its `value` reached the runtime's
+    /// `double` parameter in an integer register (x2 / %rdx) while the callee
+    /// read d0 / %xmm0. The Stage 2 Cranelift backend therefore emitted every
+    /// f64 constant from leftover register content.
+    #[test]
+    fn extern_runtime_f64_param_is_declared_and_passed_as_double() {
+        for arch in [TargetArch::Aarch64, TargetArch::X86_64] {
+            let ir = f64_param_extern_forward_ir(Target::new(arch, TargetOS::Linux), "rt_cranelift_fconst");
+            assert!(ir.contains("declare i64 @rt_cranelift_fconst(i64, i64, double)"), "{ir}");
+            assert!(ir.contains("bitcast i64 %") && ir.contains(" to double"), "{ir}");
+            assert!(ir.contains("@rt_cranelift_fconst(i64 %") && ir.contains(", double %"), "{ir}");
+        }
+    }
+
+    /// A callee with no runtime spec keeps the word signature: the
+    /// callee is Simple code compiled with the same all-word convention.
+    #[test]
+    fn extern_without_runtime_spec_keeps_word_signature() {
+        let ir = f64_param_extern_forward_ir(
+            Target::new(TargetArch::Aarch64, TargetOS::Linux),
+            "lanen_user_extern_takes_f64",
+        );
+        assert!(ir.contains("declare i64 @lanen_user_extern_takes_f64(i64, i64, i64)"), "{ir}");
+        assert!(!ir.contains("double"), "{ir}");
+    }
 }
