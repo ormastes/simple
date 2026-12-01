@@ -300,7 +300,7 @@ class (`use blib.{Box, Thing}`) are also covered. Both are observed results
 impl-block case was not traced.
 
 Not covered (gaps, unchanged):
-- Enum static methods (`Enum__m`). Enums are not in `classes`.
+- FIXED 2026-12-01: enum static methods (`Enum__m`). Entry-module enum statics were not registered as mangled fns at all, and `mangled_static_owner` (was `_class`) now also resolves through the call site's `enums` table via `StaticOwner` (name + span match, multi-candidate path only, no per-call allocation). Evidence: cargo tests `mangled_static_method_of_a_generic_enum_sees_the_enum_type_parameter` (121) and `..._concrete_enum_still_rejects_a_wrong_class` fail before ("function `Opt__make` not found"), pass after; interpreter_generic_fn_class_arg 31/31. Still open: imported-module (lazy path) enum statics are not in FUNCTION_OVERLOADS.
 - The JIT lane. A bare `Box__make` call does not resolve there ("unresolved
   external symbol 'Box__make'"), so the module demotes to the interpreter,
   which is the lane fixed here.
