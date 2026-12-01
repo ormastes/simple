@@ -163,13 +163,12 @@ fn debug_info_split_path(path: text) -> (text, text):
         return (path, ".")
     val parts = path.split("/")
     val filename = parts[parts.len() - 1]
-    var directory = ""
+    var dir_parts: [text] = []
     var i = 0
     while i < parts.len() - 1:
-        if i > 0:
-            directory = directory + "/"
-        directory = directory + parts[i]
+        dir_parts.push(parts[i])
         i = i + 1
+    var directory = dir_parts.join("/")
     if directory == "":
         directory = "/"
     (filename, directory)
@@ -583,6 +582,8 @@ impl MirTextCodegen for MirToLlvm:
             print "[llvm-translate] runtime"
         self.emit_runtime_declarations()
 
+        val sorted_funcs = mir_module_functions_sorted(module)
+
         # DS3: line-table debug info. Emit the DWARF compile-unit header once,
         # up front, keyed off the first function whose MIR span carries a
         # real source file (begin_function's caller passes fn_.span for
@@ -593,7 +594,7 @@ impl MirTextCodegen for MirToLlvm:
         # translate_function.
         if self.debug_info:
             var dbg_source_file = ""
-            for fn_dbg in mir_module_functions_sorted(module):
+            for fn_dbg in sorted_funcs:
                 if fn_dbg.span.file != "":
                     dbg_source_file = fn_dbg.span.file
                     break
@@ -620,7 +621,7 @@ impl MirTextCodegen for MirToLlvm:
         # See doc/08_tracking/bug/stage2_cross_module_call_mangling_asymmetry_undefined_symbol_2026-09-13.md
         self.module_qualified_symbol_names = {}
         if not is_entry_module and module.name != "":
-            for fn_qualify in mir_module_functions_sorted(module):
+            for fn_qualify in sorted_funcs:
                 # A COMDAT instance keeps its bare mangled name: every object
                 # that instantiated it must spell the same symbol to dedupe.
                 if not fn_qualify.name.contains(".") and not fn_qualify.is_comdat:
@@ -633,7 +634,7 @@ impl MirTextCodegen for MirToLlvm:
         self.xray_flag_guard = false
         self.xray_site = {}
         self.xray_guard_seq = 0
-        for fn_owner in mir_module_functions_sorted(module):
+        for fn_owner in sorted_funcs:
             # Source-facing runtime aliases can also have ordinary local bodies.
             # Remember their identity before emission: callers may sort before
             # definitions. These aliases are not reserved runtime symbols, so
@@ -705,11 +706,11 @@ impl MirTextCodegen for MirToLlvm:
             # writable sections (COFF `.xray$m`, Mach-O `__DATA,__xray_fn_slots`).
             if bootstrap_debug:
                 self.codegen_error("XRAY-E-UNSUPPORTED-TARGET: LLVM XRay is not supported on the bootstrap translation path")
-            for fn_mode in mir_module_functions_sorted(module):
+            for fn_mode in sorted_funcs:
                 if fn_mode.xray_mode == 1:
                     self.codegen_error("XRAY-E-UNSUPPORTED-MODE: LLVM cannot emit exit sleds without tail-exit sleds (xray_mode 1 in '{fn_mode.name}')")
             if self.xray_flag_guard:
-                self.emit_xray_flag_guard_globals(module)
+                self.emit_xray_flag_guard_globals_for_funcs(module, sorted_funcs)
 
         # mutglobal lane (module-level `var` mutation storage, see
         # scratchpad/mutglobal_plan.md): emit real LLVM `@name = global ...`
@@ -810,7 +811,7 @@ impl MirTextCodegen for MirToLlvm:
                 print "[llvm-translate] function-done"
                 bootstrap_fni = bootstrap_fni + 1
         else:
-            for fn_ in mir_module_functions_sorted(module):
+            for fn_ in sorted_funcs:
                 # Signature discovery needs no rewritten blocks. Both SSA
                 # transforms return MirFunction.with_blocks, which preserves
                 # the signature; lower the body once in the emission loop.
@@ -845,7 +846,7 @@ impl MirTextCodegen for MirToLlvm:
                 self.remember_function_return_unsigned(fn_name, ret_unsigned)
                 self.remember_function_param_types_from_signature(fn_.name, fn_.signature)
                 self.remember_function_param_types_from_signature(fn_name, fn_.signature)
-            for fn_ in mir_module_functions_sorted(module):
+            for fn_ in sorted_funcs:
                 val body = MirBody.from_function(llvm_bootstrap_ssa_function(
                     fn_, self.bootstrap_mode_enabled()))
                 val fn_name = self.llvm_function_symbol_name(fn_.name)
@@ -1304,7 +1305,7 @@ impl MirTextCodegen for MirToLlvm:
         if bootstrap_debug:
             print "[mir-to-llvm] function:done {name}"
 
-    me emit_xray_section_slots(module: MirModule, edge_fn: text, name_prefix: text,
+    me emit_xray_section_slots_for_funcs(sorted_funcs: [MirFunction], edge_fn: text, name_prefix: text,
             slot_prefix: text, section_name: text, banner: text):
         """Emit 32-byte per-function activation slots (`{ magic, func_addr,
         func_name, func_id, enabled }`) in `section_name` so multi-module links
@@ -1314,7 +1315,7 @@ impl MirTextCodegen for MirToLlvm:
         self.builder.emit(banner)
         self.builder.emit("declare void @{edge_fn}(ptr, i32)")
         var slot_idx = 0
-        for fn_slot in mir_module_functions_sorted(module):
+        for fn_slot in sorted_funcs:
             if fn_slot.xray_mode > 0 and not fn_slot.is_naked and fn_slot.blocks.len() > 0:
                 val symbol = self.llvm_function_symbol_name(fn_slot.name)
                 self.xray_site[fn_slot.name] = slot_idx
@@ -1325,23 +1326,31 @@ impl MirTextCodegen for MirToLlvm:
                 self.builder.emit("@{slot_prefix}{slot_idx} = internal global {{ i64, ptr, ptr, i32, i32 }} {{ i64 6005640646450433073, ptr @{symbol}, ptr @{name_prefix}{slot_idx}, i32 0, i32 0 }}, section \"{section_name}\", align 8")
                 slot_idx = slot_idx + 1
 
-    me emit_darwin_xray_flag_guard_globals(module: MirModule):
+    me emit_xray_section_slots(module: MirModule, edge_fn: text, name_prefix: text,
+            slot_prefix: text, section_name: text, banner: text):
+        self.emit_xray_section_slots_for_funcs(mir_module_functions_sorted(module),
+            edge_fn, name_prefix, slot_prefix, section_name, banner)
+
+    me emit_darwin_xray_flag_guard_globals_for_funcs(sorted_funcs: [MirFunction]):
         """Darwin Mach-O flag-guard route: one 32-byte per-function slot in
         `__DATA,__xray_fn_slots` (`{ magic, func_addr, func_name, func_id, enabled }`).
         Avoids `__TEXT` self-modification on Apple Silicon (`maxprot=r-x`,
         `LC_CODE_SIGNATURE`, `__TEXT,__stubs` page sharing, `-Wl,-dead_strip`)
         and carries zero cross-object global symbol collisions across multi-module links."""
-        self.emit_xray_section_slots(module, "__simple_darwin_xray_edge_v1",
+        self.emit_xray_section_slots_for_funcs(sorted_funcs, "__simple_darwin_xray_edge_v1",
             "__simple_xray_dname_", "__simple_xray_dslot_", "__DATA,__xray_fn_slots",
             "; XRay flag-guard slots (Darwin Mach-O __DATA,__xray_fn_slots)")
 
-    me emit_windows_xray_flag_guard_globals(module: MirModule):
+    me emit_darwin_xray_flag_guard_globals(module: MirModule):
+        self.emit_darwin_xray_flag_guard_globals_for_funcs(mir_module_functions_sorted(module))
+
+    me emit_windows_xray_flag_guard_globals_for_funcs(module: MirModule, sorted_funcs: [MirFunction]):
         """Windows COFF multi-module flag-guard route: one 32-byte per-function
         slot in `.xray$m` (`{ magic, func_addr, func_name, func_id, enabled }`).
         COFF alphabetical `$` section merging packs all `.o` slots between
         `.xray$a` and `.xray$z` in `xray_llvm_runtime_windows.c` with zero
         cross-object global symbol collisions across multi-module links."""
-        self.emit_xray_section_slots(module, "__simple_xray_win_edge_v1",
+        self.emit_xray_section_slots_for_funcs(sorted_funcs, "__simple_xray_win_edge_v1",
             "__simple_xray_wname_", "__simple_xray_wslot_", ".xray$m",
             "; XRay flag-guard slots (Windows COFF .xray$m)")
         if module.xray_ring_wrap:
@@ -1354,15 +1363,21 @@ impl MirTextCodegen for MirToLlvm:
                 self.builder.emit("module asm \".ascii \\22 {directive}\\22\"")
             self.builder.emit("module asm \".text\"")
 
-    me emit_xray_flag_guard_globals(module: MirModule):
+    me emit_windows_xray_flag_guard_globals(module: MirModule):
+        self.emit_windows_xray_flag_guard_globals_for_funcs(module, mir_module_functions_sorted(module))
+
+    me emit_xray_flag_guard_globals_for_funcs(module: MirModule, sorted_funcs: [MirFunction]):
         """Windows / Darwin flag-guard route: per-function activation slots in
         dedicated writable sections so multi-module links have zero collisions."""
         if self.target_os.starts_with("darwin") or self.target_os.starts_with("macos"):
-            self.emit_darwin_xray_flag_guard_globals(module)
+            self.emit_darwin_xray_flag_guard_globals_for_funcs(sorted_funcs)
             return
         if self.target_os.starts_with("windows"):
-            self.emit_windows_xray_flag_guard_globals(module)
+            self.emit_windows_xray_flag_guard_globals_for_funcs(module, sorted_funcs)
             return
+
+    me emit_xray_flag_guard_globals(module: MirModule):
+        self.emit_xray_flag_guard_globals_for_funcs(module, mir_module_functions_sorted(module))
 
     me emit_xray_flag_guard(name: text, kind: i64, continue_label: text):
         """Load the slot; when set call the edge hook. Falls through to

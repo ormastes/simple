@@ -1,0 +1,1442 @@
+# JsInterpreter — resumable execution for async functions and generators.
+#
+# A coroutine body runs on this module's statement walker instead of
+# `exec_statement`. When an `await`/`yield` suspends, evaluation unwinds with a
+# sentinel Err (`co_signal` says why). On the way out, every construct records
+# one JsCoFrame: which statement it was at, the loop phase, the block env, and
+# any pending finally completion. Resuming walks the same constructs again;
+# each consumes its frame until the walk reaches the suspended statement (the
+# "leaf"). The leaf is re-evaluated with a replay list, so every await/yield
+# already passed returns its recorded resumption value instead of suspending.
+#
+# Known limit: re-evaluating the leaf repeats side effects that run BEFORE the
+# suspended await inside the SAME statement. For example, `f(g(), await h())`
+# calls g twice. Two shapes are exact:
+#   - an await or yield that is its own statement or declaration;
+#   - an await or yield that is the first operand evaluated.
+# `for-in`, labels on `continue`, and `yield*` inside async generators are not
+# resumable (todo 614).
+
+use std.js.engine.js_error.{JsError, js_script_error, JsBrowserResult}
+use std.js.types.js_types.JsValue
+use std.js.types.ast_types.{JsStatement, JsExpression}
+use std.js.engine.interpreter_types.{CallFrame, js_to_string, to_boolean, is_truthy, strict_equals, _get_obj_id, _get_fn_id, f64_to_i64}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, _simple_fetch_state}
+use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_async.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoFrame, JsCoroutine, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR, JS_CO_STATE_START, JS_CO_STATE_RUNNING, JS_CO_STATE_SUSPENDED, JS_CO_STATE_DONE}
+
+# Native ids (private -900..-999 range, dispatched by promise_jobs.spl).
+pub val NATIVE_CO_RESUME: i64 = -904
+pub val NATIVE_CO_THROW: i64 = -905
+pub val NATIVE_GEN_NEXT: i64 = -906
+pub val NATIVE_GEN_RETURN: i64 = -907
+pub val NATIVE_GEN_THROW: i64 = -908
+pub val NATIVE_ITER_SELF: i64 = -909
+
+# Walker signals.
+val SIG_OK: i64 = 0
+val SIG_SUSPEND: i64 = 1
+val SIG_ERROR: i64 = 2
+
+# Evaluator signals carried beside the sentinel Err.
+val CO_SIGNAL_NONE: i64 = 0
+val CO_SIGNAL_SUSPEND: i64 = 1
+val CO_SIGNAL_THROW: i64 = 2
+val CO_SIGNAL_RETURN: i64 = 3
+
+# Suspension kinds.
+val CO_SUSPEND_AWAIT: i64 = 1
+val CO_SUSPEND_YIELD: i64 = 2
+
+# Replay entry kinds (also resumption kinds).
+val CO_RESUME_NORMAL: i64 = 0
+val CO_RESUME_THROW: i64 = 1
+val CO_RESUME_RETURN: i64 = 2
+val CO_REPLAY_DELEGATE: i64 = 3
+
+# Run outcomes.
+val CO_OUT_AWAIT: i64 = 1
+val CO_OUT_YIELD: i64 = 2
+val CO_OUT_RETURN: i64 = 3
+val CO_OUT_THROW: i64 = 4
+
+
+val CO_SENTINEL: text = "__simple_coroutine_signal"
+val CO_RESUME_PREFIX: text = "__simple_co_resume:"
+val CO_ITER_VAR: text = "__simple_co_it"
+val CO_SYNC_VAR: text = "__simple_co_sync"
+val CO_STEP_VAR: text = "__simple_co_step"
+val CO_DONE_VAR: text = "__simple_co_done"
+
+fn _co_is_lexical(stmt: JsStatement) -> bool:
+    match stmt:
+        JsStatement.LetDecl(_, _): true
+        JsStatement.ConstDecl(_, _): true
+        JsStatement.FnDecl(_, _, _): true
+        JsStatement.ClassDecl(_, _, _, _): true
+        JsStatement.DestructVarDecl(_, _, kind): kind != "var"
+        _: false
+
+fn _co_has_lexical(stmts: [JsStatement]) -> bool:
+    for s in stmts:
+        if _co_is_lexical(s):
+            return true
+    false
+
+# `for await (x of y)` is parsed as ForOf over Unary("for-await", y).
+fn _co_for_await_source(iterable: JsExpression) -> JsExpression?:
+    match iterable:
+        JsExpression.Unary(op, operand):
+            if op == "for-await":
+                return Some(operand)
+        _: pass_dn
+    None
+
+fn _co_iter_next_call() -> JsExpression:
+    JsExpression.Call(callee: JsExpression.Member(object: JsExpression.Identifier(name: CO_ITER_VAR), property: "next"), args: [])
+
+fn _co_id_from_fn_name(name: text) -> i64:
+    if not name.starts_with(CO_RESUME_PREFIX):
+        return -1
+    val digits = name.slice(CO_RESUME_PREFIX.byte_len(), name.byte_len())
+    if digits.byte_len() == 0:
+        return -1
+    var n = 0
+    var i = 0
+    while i < digits.byte_len():
+        val b = digits.byte_at(i)
+        if b < 48 or b > 57:
+            return -1
+        n = n * 10 + (b - 48)
+        i = i + 1
+    n
+
+impl JsInterpreter:
+    # ---- the evaluator side: await / yield --------------------------------
+
+    me _co_signal_err(signal: i64, value: JsValue) -> JsBrowserResult<JsValue>:
+        self.co_signal = signal
+        self.co_signal_value = value
+        Err(js_script_error(CO_SENTINEL))
+
+    # Index of the next replay entry for an await/yield site, or -1 when this
+    # site is the new suspension point.
+    me _co_take_replay() -> i64:
+        if self.co_replay_cursor < self.co_replay.len():
+            val k = self.co_replay_cursor
+            self.co_replay_cursor = k + 1
+            return k
+        -1
+
+    me _co_replayed(k: i64) -> JsBrowserResult<JsValue>:
+        val kind = self.co_replay_kinds[k]
+        val v = self.co_replay[k]
+        if kind == CO_RESUME_THROW:
+            return self._co_signal_err(CO_SIGNAL_THROW, v)
+        if kind == CO_RESUME_RETURN:
+            return self._co_signal_err(CO_SIGNAL_RETURN, v)
+        Ok(v)
+
+    me _co_suspend(kind: i64, value: JsValue) -> JsBrowserResult<JsValue>:
+        self.co_suspend_kind = kind
+        self._co_signal_err(CO_SIGNAL_SUSPEND, value)
+
+    # `await operand` (Unary "await"). The operand is evaluated first even on
+    # a resume: the leaf memo returns its finished value without running it
+    # again, and keeps entry indices and replay order aligned with the first
+    # pass. Then the next replay entry, if any, is this await's result.
+    me eval_await(operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        if self.co_active < 0 or self.coroutines[self.co_active].kind == JS_CO_GENERATOR:
+            return Err(js_script_error("SyntaxError: await is only valid in async functions and the top level bodies of modules"))
+        val v = self.eval_expression(operand, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        val k = self._co_take_replay()
+        if k >= 0:
+            return self._co_replayed(k)
+        self._co_suspend(CO_SUSPEND_AWAIT, v)
+
+    # `yield operand` (Unary "yield"). In an async generator the operand is
+    # awaited first, which is a separate suspension (AsyncGeneratorYield).
+    me eval_yield(operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        if self.co_active < 0 or self.coroutines[self.co_active].kind == JS_CO_ASYNC:
+            return Err(js_script_error("SyntaxError: yield is only valid in generator functions"))
+        val is_async_gen = self.coroutines[self.co_active].kind == JS_CO_ASYNC_GENERATOR
+        val v = self.eval_expression(operand, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        val k = self._co_take_replay()
+        if k >= 0 and not is_async_gen:
+            return self._co_replayed(k)
+        if k >= 0:
+            val awaited = self._co_replayed(k)?
+            val k2 = self._co_take_replay()
+            if k2 >= 0:
+                return self._co_replayed(k2)
+            return self._co_suspend(CO_SUSPEND_YIELD, awaited)
+        if is_async_gen:
+            return self._co_suspend(CO_SUSPEND_AWAIT, v)
+        self._co_suspend(CO_SUSPEND_YIELD, v)
+
+    # `yield* operand`: forward next/throw/return to an inner iterator until
+    # it reports done; its final value is the expression's value.
+    me eval_yield_star(operand: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        if self.co_active < 0 or self.coroutines[self.co_active].kind != JS_CO_GENERATOR:
+            return Err(js_script_error("SyntaxError: yield* is only supported in generator functions"))
+        val source = self.eval_expression(operand, env)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        var iter = JsValue.Undefined
+        var send_kind = CO_RESUME_NORMAL
+        var send = JsValue.Undefined
+        val k = self._co_take_replay()
+        val delegate_pos = if k >= 0: k else: self.co_replay.len()
+        if k >= 0:
+            iter = self.co_replay[k]
+            val k2 = self._co_take_replay()
+            if k2 >= 0:
+                send_kind = self.co_replay_kinds[k2]
+                send = self.co_replay[k2]
+        else:
+            iter = self._co_get_iterator(source, false)?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+            self.co_replay.push(iter)
+            self.co_replay_kinds.push(CO_REPLAY_DELEGATE)
+            self.co_replay_cursor = self.co_replay.len()
+        val method = if send_kind == CO_RESUME_THROW: "throw" elif send_kind == CO_RESUME_RETURN: "return" else: "next"
+        val result = self._co_call_method(iter, method, [send])?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        val result_id = _get_obj_id(result)
+        val done = result_id >= 0 and to_boolean(self.get_object_property(result_id, "done"))
+        val value = if result_id >= 0: self.get_object_property(result_id, "value") else: JsValue.Undefined
+        if done:
+            if send_kind == CO_RESUME_RETURN:
+                return self._co_signal_err(CO_SIGNAL_RETURN, value)
+            return Ok(value)
+        # Keep [.., DELEGATE(iter)] so the next resumption goes to the delegate.
+        self.co_replay_keep = delegate_pos + 1
+        self._co_suspend(CO_SUSPEND_YIELD, value)
+
+    # ---- frames -----------------------------------------------------------
+
+    me _co_resuming() -> bool:
+        self.co_frame_cursor < self.co_frames.len()
+
+    me _co_take_frame() -> JsCoFrame:
+        val f = self.co_frames[self.co_frame_cursor]
+        self.co_frame_cursor = self.co_frame_cursor + 1
+        f
+
+    me _co_push(f: JsCoFrame):
+        self.co_suspend_frames.push(f)
+
+    # ---- leaf memo --------------------------------------------------------
+    #
+    # Every expression evaluated at the leaf's call depth gets an entry index
+    # (pre-order). A finished one is recorded with its value, the number of
+    # entries its subtree used and the replay entries it consumed; a finished
+    # node's descendants are dropped, so the record is the frontier of
+    # finished subtrees in entry order. On resume the same walk reaches the
+    # same indices, and a recorded node returns its value without being
+    # evaluated: calls, updates and reads before the suspension run once.
+
+    me _co_memo_eval(expr: JsExpression, env: i64) -> JsBrowserResult<JsValue>:
+        val k = self.co_memo_counter
+        self.co_memo_counter = k + 1
+        while self.co_memo_cursor < self.co_memo_index.len() and self.co_memo_index[self.co_memo_cursor] < k:
+            self.co_memo_cursor = self.co_memo_cursor + 1
+        if self.co_memo_cursor < self.co_memo_index.len() and self.co_memo_index[self.co_memo_cursor] == k:
+            val c = self.co_memo_cursor
+            self.co_memo_cursor = c + 1
+            val span = self.co_memo_span[c]
+            val consumed = self.co_memo_skip[c]
+            val v = self.co_memo_values[c]
+            self.co_memo_counter = k + span
+            self.co_replay_cursor = self.co_replay_cursor + consumed
+            self._co_memo_record(k, span, consumed, v)
+            return Ok(v)
+        val replay_before = self.co_replay_cursor
+        self.co_memo_reentry = true
+        val r = self.eval_expression(expr, env)
+        if self.co_memo_stack >= 0:
+            match r:
+                Ok(v): self._co_memo_record(k, self.co_memo_counter - k, self.co_replay_cursor - replay_before, v)
+                Err(_): pass_dn
+        r
+
+    me _co_memo_record(k: i64, span: i64, consumed: i64, v: JsValue):
+        while self.co_rec_index.len() > 0 and self.co_rec_index[self.co_rec_index.len() - 1] >= k:
+            self.co_rec_index.pop()
+            self.co_rec_span.pop()
+            self.co_rec_skip.pop()
+            self.co_rec_values.pop()
+        self.co_rec_index.push(k)
+        self.co_rec_span.push(span)
+        self.co_rec_skip.push(consumed)
+        self.co_rec_values.push(v)
+
+    # ---- leaves -----------------------------------------------------------
+
+    # Evaluate one expression that may suspend. On SIG_OK the value is in
+    # co_leaf_value; a replayed throw/return becomes the matching completion.
+    me _co_leaf(expr: JsExpression, env: i64) -> i64:
+        if self._co_resuming():
+            val f = self._co_take_frame()
+            self.co_replay = f.replay
+            self.co_replay_kinds = f.replay_kinds
+            self.co_memo_index = f.memo_index
+            self.co_memo_span = f.memo_span
+            self.co_memo_skip = f.memo_skip
+            self.co_memo_values = f.memo_values
+        else:
+            self.co_replay = []
+            self.co_replay_kinds = []
+            self.co_memo_index = []
+            self.co_memo_span = []
+            self.co_memo_skip = []
+            self.co_memo_values = []
+        self.co_replay_cursor = 0
+        self.co_replay_keep = -1
+        self.co_signal = CO_SIGNAL_NONE
+        self.co_memo_counter = 0
+        self.co_memo_cursor = 0
+        self.co_memo_reentry = false
+        self.co_rec_index = []
+        self.co_rec_span = []
+        self.co_rec_skip = []
+        self.co_rec_values = []
+        self.co_memo_stack = self.call_stack.len()
+        val result = self.eval_expression(expr, env)
+        self.co_memo_stack = -1
+        self.co_memo_index = []
+        self.co_memo_span = []
+        self.co_memo_skip = []
+        self.co_memo_values = []
+        match result:
+            Ok(v):
+                self.co_leaf_value = v
+                return SIG_OK
+            Err(e):
+                self.co_error = e
+        val signal = self.co_signal
+        self.co_signal = CO_SIGNAL_NONE
+        self.co_leaf_value = JsValue.Undefined
+        if signal == CO_SIGNAL_SUSPEND:
+            var replay = self.co_replay
+            var kinds = self.co_replay_kinds
+            if self.co_replay_keep >= 0:
+                var kept: [JsValue] = []
+                var kept_kinds: [i64] = []
+                var i = 0
+                while i < self.co_replay_keep:
+                    kept.push(replay[i])
+                    kept_kinds.push(kinds[i])
+                    i = i + 1
+                replay = kept
+                kinds = kept_kinds
+            var f = JsCoFrame.at(0, env)
+            f.replay = replay
+            f.replay_kinds = kinds
+            f.memo_index = self.co_rec_index
+            f.memo_span = self.co_rec_span
+            f.memo_skip = self.co_rec_skip
+            f.memo_values = self.co_rec_values
+            self._co_push(f)
+            return SIG_SUSPEND
+        if signal == CO_SIGNAL_THROW:
+            self.control_thrown = true
+            self.thrown_value = self.co_signal_value
+            return SIG_OK
+        if signal == CO_SIGNAL_RETURN:
+            self.control_return = true
+            self.return_value = self.co_signal_value
+            return SIG_OK
+        SIG_ERROR
+
+    # True when the leaf completed abruptly (or failed) and the caller must stop.
+    me _co_stop(sig: i64) -> bool:
+        sig != SIG_OK or self.control_thrown or self.control_return
+
+    # ---- statements -------------------------------------------------------
+
+    me _co_list(stmts: [JsStatement], env: i64) -> i64:
+        var i = 0
+        if self._co_resuming():
+            i = self._co_take_frame().index
+        while i < stmts.len():
+            val sig = self._co_stmt(stmts[i], env)
+            if sig == SIG_SUSPEND:
+                self._co_push(JsCoFrame.at(i, env))
+                return SIG_SUSPEND
+            if sig == SIG_ERROR:
+                return SIG_ERROR
+            if self.control_return or self.control_thrown or self.control_break or self.control_continue:
+                return SIG_OK
+            i = i + 1
+        SIG_OK
+
+    me _co_stmt(stmt: JsStatement, env: i64) -> i64:
+        match stmt:
+            JsStatement.ExprStmt(expr):
+                return self._co_leaf(expr, env)
+            JsStatement.VarDecl(name, init):
+                return self._co_decl(name, init, env)
+            JsStatement.LetDecl(name, init):
+                return self._co_decl(name, init, env)
+            JsStatement.ConstDecl(name, init):
+                return self._co_decl(name, init, env)
+            JsStatement.DestructVarDecl(pattern, init, kind):
+                val sig = self._co_leaf(init, env)
+                if not self._co_stop(sig):
+                    self._bind_pattern(pattern, self.co_leaf_value, env)
+                return sig
+            JsStatement.Return(value):
+                # `return x` in an async generator is `return await x`.
+                var ret_expr = value
+                if self.coroutines[self.co_active].kind == JS_CO_ASYNC_GENERATOR:
+                    # A bare `return;` (parsed as undefined) does not await.
+                    var bare = false
+                    match value:
+                        JsExpression.Literal(v):
+                            match v:
+                                JsValue.Undefined: bare = true
+                                _: pass_dn
+                        _: pass_dn
+                    if not bare:
+                        ret_expr = JsExpression.Unary(op: "await", operand: value)
+                val sig = self._co_leaf(ret_expr, env)
+                if not self._co_stop(sig):
+                    self.return_value = self.co_leaf_value
+                    self.control_return = true
+                return sig
+            JsStatement.ThrowStmt(expr):
+                val sig = self._co_leaf(expr, env)
+                if not self._co_stop(sig):
+                    self.thrown_value = self.co_leaf_value
+                    self.control_thrown = true
+                return sig
+            JsStatement.Block(stmts):
+                var block_env = env
+                if self._co_resuming():
+                    block_env = self._co_take_frame().env
+                elif _co_has_lexical(stmts):
+                    block_env = self.env_stack.create_env(env)
+                val sig = self._co_list(stmts, block_env)
+                if sig == SIG_SUSPEND:
+                    self._co_push(JsCoFrame.at(0, block_env))
+                return sig
+            JsStatement.If(cond, then_body, else_body):
+                return self._co_if(cond, then_body, else_body, env)
+            JsStatement.While(cond, body):
+                return self._co_while(cond, body, env)
+            JsStatement.For(init, cond, update, body):
+                return self._co_for(init, cond, update, body, env)
+            JsStatement.ForOf(binding, iterable, body):
+                return self._co_for_of(binding, iterable, body, env)
+            JsStatement.TryCatch(try_body, catch_param, catch_body, finally_body):
+                return self._co_try(try_body, catch_param, catch_body, finally_body, env)
+            _:
+                match self.exec_statement(stmt, env):
+                    Ok(_): return SIG_OK
+                    Err(e):
+                        self.co_error = e
+                        return SIG_ERROR
+
+    me _co_decl(name: text, init: JsExpression, env: i64) -> i64:
+        val sig = self._co_leaf(init, env)
+        if not self._co_stop(sig):
+            self.env_stack.define_var(env, name, self.co_leaf_value)
+        sig
+
+    me _co_if(cond: JsExpression, then_body: [JsStatement], else_body: [JsStatement], env: i64) -> i64:
+        var phase = 0
+        var branch_env = env
+        if self._co_resuming():
+            val f = self._co_take_frame()
+            phase = f.index
+            branch_env = f.env
+        if phase == 0:
+            val sig = self._co_leaf(cond, env)
+            if sig == SIG_SUSPEND:
+                self._co_push(JsCoFrame.at(0, env))
+                return sig
+            if self._co_stop(sig):
+                return sig
+            phase = if is_truthy(self.co_leaf_value): 1 else: 2
+            val chosen = if phase == 1: then_body else: else_body
+            branch_env = if _co_has_lexical(chosen): self.env_stack.create_env(env) else: env
+        val body = if phase == 1: then_body else: else_body
+        val sig = self._co_list(body, branch_env)
+        if sig == SIG_SUSPEND:
+            self._co_push(JsCoFrame.at(phase, branch_env))
+        sig
+
+    # One loop pass: charge the step budget, so a loop that never suspends
+    # stops at the same limit as any runaway script (an uncatchable
+    # RangeError, co_error), never at an arbitrary iteration count.
+    me _co_loop_pass() -> bool:
+        self.execution_steps_remaining = self.execution_steps_remaining - 1
+        if self.execution_steps_remaining > 0:
+            return true
+        self.execution_limit_hit = true
+        self.co_error = js_script_error("RangeError: Script execution step limit reached")
+        false
+
+    # Ends one loop-body pass: 1 = leave the loop, 0 = run the next pass.
+    me _co_loop_body_done() -> i64:
+        if self.control_return or self.control_thrown:
+            return 1
+        if self.control_break:
+            self.control_break = false
+            return 1
+        if self.control_continue:
+            self.control_continue = false
+        0
+
+    # while.
+    # Phase 0 evaluates the condition, phase 1 runs the body.
+    me _co_while(cond: JsExpression, body: [JsStatement], env: i64) -> i64:
+        val needs_loop_env = _co_has_lexical(body)
+        var phase = 0
+        var loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
+        if self._co_resuming():
+            val f = self._co_take_frame()
+            phase = f.index
+            loop_env = f.env
+        while self._co_loop_pass():
+            if phase == 0:
+                val sig = self._co_leaf(cond, env)
+                if sig == SIG_SUSPEND:
+                    self._co_push(JsCoFrame.at(0, loop_env))
+                    return sig
+                if self._co_stop(sig):
+                    return sig
+                if not is_truthy(self.co_leaf_value):
+                    return SIG_OK
+                phase = 1
+                loop_env = if needs_loop_env: self.env_stack.create_env(env) else: env
+            val sig = self._co_list(body, loop_env)
+            if sig == SIG_SUSPEND:
+                self._co_push(JsCoFrame.at(1, loop_env))
+                return sig
+            if sig == SIG_ERROR:
+                return sig
+            if self._co_loop_body_done() == 1:
+                return SIG_OK
+            phase = 0
+        return SIG_ERROR
+
+    # Phase 0: init, 1: condition, 2: body, 3: update.
+    me _co_for(init: JsStatement?, cond: JsExpression?, update: JsExpression?, body: [JsStatement], env: i64) -> i64:
+        var phase = 0
+        var for_env = env
+        var iter_env = env
+        val needs_iter_env = _co_has_lexical(body)
+        if self._co_resuming():
+            val f = self._co_take_frame()
+            phase = f.index
+            for_env = f.env
+            iter_env = f.env2
+        else:
+            if val Some(init_stmt) = init:
+                # A lexical init (`let i`, or a Block `let i = 0, j = 1`) gets
+                # the loop's own scope; a `var` init binds in the function.
+                val lexical = match init_stmt:
+                    JsStatement.Block(stmts): _co_has_lexical(stmts)
+                    _: _co_is_lexical(init_stmt)
+                if lexical:
+                    for_env = self.env_stack.create_env(env)
+        if phase == 0:
+            if val Some(init_stmt) = init:
+                val sig = match init_stmt:
+                    JsStatement.Block(stmts): self._co_list(stmts, for_env)
+                    _: self._co_stmt(init_stmt, for_env)
+                if sig == SIG_SUSPEND:
+                    self._co_push(JsCoFrame.at(0, for_env))
+                    return sig
+                if self._co_stop(sig):
+                    return sig
+            phase = 1
+        while self._co_loop_pass():
+            if phase == 1:
+                if val Some(c) = cond:
+                    val sig = self._co_leaf(c, for_env)
+                    if sig == SIG_SUSPEND:
+                        self._co_push(JsCoFrame.at(1, for_env))
+                        return sig
+                    if self._co_stop(sig):
+                        return sig
+                    if not is_truthy(self.co_leaf_value):
+                        return SIG_OK
+                iter_env = if needs_iter_env: self.env_stack.create_env(for_env) else: for_env
+                phase = 2
+            if phase == 2:
+                val sig = self._co_list(body, iter_env)
+                if sig == SIG_SUSPEND:
+                    var f = JsCoFrame.at(2, for_env)
+                    f.env2 = iter_env
+                    self._co_push(f)
+                    return sig
+                if sig == SIG_ERROR:
+                    return sig
+                if self._co_loop_body_done() == 1:
+                    return SIG_OK
+                phase = 3
+            if phase == 3:
+                if val Some(u) = update:
+                    val sig = self._co_leaf(u, for_env)
+                    if sig == SIG_SUSPEND:
+                        self._co_push(JsCoFrame.at(3, for_env))
+                        return sig
+                    if self._co_stop(sig):
+                        return sig
+                phase = 1
+        return SIG_ERROR
+
+    # for-of and for-await-of. A sync for-of over an array iterates by index;
+    # anything else goes through the iterator protocol, with the iterator held
+    # in a hidden binding so `it.next()` is an ordinary leaf. for-await over a
+    # sync source (array, string, sync iterator) is CreateAsyncFromSyncIterator:
+    # each sync step's value goes through PromiseResolve plus one reaction,
+    # then is awaited (two ticks per step, like node).
+    # Phase 0: the iterable, 1: the next step, 2: the body, 3: awaiting a sync
+    # step, 4: awaiting AsyncIteratorClose (aux holds the pending completion).
+    me _co_for_of(binding: text, iterable: JsExpression, body: [JsStatement], env: i64) -> i64:
+        var source = iterable
+        var is_await = false
+        if val Some(inner) = _co_for_await_source(iterable):
+            source = inner
+            is_await = true
+        var phase = 0
+        var holder_env = env
+        var body_env = env
+        var index = 0
+        var array_id = -1
+        var resumed = JsCoFrame.at(0, env)
+        if self._co_resuming():
+            resumed = self._co_take_frame()
+            phase = resumed.index
+            holder_env = resumed.env
+            body_env = resumed.env2
+            index = resumed.aux
+            if phase < 4:
+                match resumed.value:
+                    JsValue.Array(id): array_id = id
+                    _: pass_dn
+        if phase == 0:
+            val sig = self._co_leaf(source, env)
+            if sig == SIG_SUSPEND:
+                self._co_push(JsCoFrame.at(0, env))
+                return sig
+            if self._co_stop(sig):
+                return sig
+            holder_env = self.env_stack.create_env(env)
+            val iterable_value = self.co_leaf_value
+            var from_sync = false
+            if is_await:
+                val obj_id = _get_obj_id(iterable_value)
+                from_sync = obj_id < 0 or _get_fn_id(self._proto_lookup(obj_id, "Symbol.asyncIterator")) < 0
+            self.env_stack.define_var(holder_env, CO_SYNC_VAR, JsValue.Boolean(v: from_sync))
+            match iterable_value:
+                JsValue.Array(id):
+                    if not is_await:
+                        array_id = id
+                        self.env_stack.define_var(holder_env, CO_ITER_VAR, iterable_value)
+                _: pass_dn
+            if array_id < 0:
+                match self._co_get_iterator(iterable_value, is_await and not from_sync):
+                    Ok(it):
+                        if self.control_thrown:
+                            return SIG_OK
+                        self.env_stack.define_var(holder_env, CO_ITER_VAR, it)
+                    Err(e):
+                        self.co_error = e
+                        return SIG_ERROR
+            phase = 1
+        if phase == 4:
+            return self._co_for_await_close(holder_env, resumed)
+        val from_sync = to_boolean(self.env_stack.get_var(holder_env, CO_SYNC_VAR) ?? JsValue.Boolean(v: false))
+        while self._co_loop_pass():
+            if phase == 1 and array_id >= 0:
+                if index >= self.object_store.array_length(array_id):
+                    return SIG_OK
+                val item = self.object_store.get_by_index(array_id, index)
+                index = index + 1
+                body_env = self.env_stack.create_env(holder_env)
+                self.env_stack.define_var(body_env, binding, item)
+                phase = 2
+            elif phase == 1 and is_await and from_sync:
+                # AsyncFromSyncIterator.next: a sync step, its value resolved.
+                val it = self.env_stack.get_var(holder_env, CO_ITER_VAR) ?? JsValue.Undefined
+                var step = JsValue.Undefined
+                match self._co_call_method(it, "next", [JsValue.Undefined]):
+                    Ok(v): step = v
+                    Err(e):
+                        self.co_error = e
+                        return SIG_ERROR
+                if self.control_thrown:
+                    return SIG_OK
+                val step_id = _get_obj_id(step)
+                if step_id < 0:
+                    self.control_thrown = true
+                    self.thrown_value = self._js_error_value("TypeError", "Iterator result is not an object")
+                    return SIG_OK
+                self.env_stack.define_var(holder_env, CO_DONE_VAR, JsValue.Boolean(v: to_boolean(self.get_object_property(step_id, "done"))))
+                self.env_stack.define_var(holder_env, CO_STEP_VAR, self._co_pass_through(self.get_object_property(step_id, "value")))
+                phase = 3
+            if phase == 1 or phase == 3:
+                val next_expr = if phase == 3: JsExpression.Unary(op: "await", operand: JsExpression.Identifier(name: CO_STEP_VAR)) elif is_await: JsExpression.Unary(op: "await", operand: _co_iter_next_call()) else: _co_iter_next_call()
+                val sig = self._co_leaf(next_expr, holder_env)
+                if sig == SIG_SUSPEND:
+                    self._co_push(self._co_for_of_frame(phase, holder_env, body_env, index, array_id))
+                    return sig
+                if self._co_stop(sig):
+                    return sig
+                var item = self.co_leaf_value
+                if phase == 3:
+                    if to_boolean(self.env_stack.get_var(holder_env, CO_DONE_VAR) ?? JsValue.Boolean(v: true)):
+                        return SIG_OK
+                else:
+                    val result_id = _get_obj_id(self.co_leaf_value)
+                    if result_id < 0:
+                        self.control_thrown = true
+                        self.thrown_value = self._js_error_value("TypeError", "Iterator result is not an object")
+                        return SIG_OK
+                    if to_boolean(self.get_object_property(result_id, "done")):
+                        return SIG_OK
+                    item = self.get_object_property(result_id, "value")
+                body_env = self.env_stack.create_env(holder_env)
+                self.env_stack.define_var(body_env, binding, item)
+                phase = 2
+            val sig = self._co_list(body, body_env)
+            if sig == SIG_SUSPEND:
+                self._co_push(self._co_for_of_frame(2, holder_env, body_env, index, array_id))
+                return sig
+            if sig == SIG_ERROR:
+                return sig
+            if self._co_loop_body_done() == 1:
+                if array_id >= 0:
+                    return SIG_OK
+                if not is_await:
+                    self._co_iterator_close(self.env_stack.get_var(holder_env, CO_ITER_VAR) ?? JsValue.Undefined)
+                    return SIG_OK
+                return self._co_for_await_close(holder_env, JsCoFrame.at(-1, holder_env))
+            phase = 1
+        return SIG_ERROR
+
+    # AsyncIteratorClose on an early exit from for-await: call `return()` and
+    # await its result before the pending break/return/throw goes on. `resumed`
+    # is the phase-4 frame on resume (aux bits: 1 throw, 2 return, 4 break,
+    # 8 continue; value = thrown value, value2 = return value).
+    me _co_for_await_close(holder_env: i64, resumed: JsCoFrame) -> i64:
+        var p_flags = resumed.aux
+        var p_value = resumed.value
+        var p_return_value = resumed.value2
+        val from_sync = to_boolean(self.env_stack.get_var(holder_env, CO_SYNC_VAR) ?? JsValue.Boolean(v: false))
+        if resumed.index != 4:
+            p_flags = 0
+            if self.control_thrown:
+                p_flags = p_flags + 1
+            if self.control_return:
+                p_flags = p_flags + 2
+            p_value = self.thrown_value
+            p_return_value = self.return_value
+            self.control_thrown = false
+            self.control_return = false
+            self.thrown_value = JsValue.Undefined
+            val it = self.env_stack.get_var(holder_env, CO_ITER_VAR) ?? JsValue.Undefined
+            val it_id = _get_obj_id(it)
+            val has_return = it_id >= 0 and _get_fn_id(self._proto_lookup(it_id, "return")) >= 0
+            var awaited = JsValue.Undefined
+            if has_return:
+                var r = JsValue.Undefined
+                match self._co_call_method(it, "return", [JsValue.Undefined]):
+                    Ok(v): r = v
+                    Err(e):
+                        self.co_error = e
+                        return SIG_ERROR
+                if not self.control_thrown:
+                    if from_sync:
+                        val r_id = _get_obj_id(r)
+                        if r_id < 0:
+                            self.control_thrown = true
+                            self.thrown_value = self._js_error_value("TypeError", "Iterator result is not an object")
+                        else:
+                            awaited = self._co_pass_through(self.get_object_property(r_id, "value"))
+                    else:
+                        awaited = r
+            elif not from_sync:
+                # An async iterator without return(): nothing to await.
+                return self._co_restore_completion(p_flags, p_value, p_return_value)
+            if self.control_thrown:
+                return self._co_close_thrown(p_flags, p_value, p_return_value)
+            self.env_stack.define_var(holder_env, CO_STEP_VAR, awaited)
+        val sig = self._co_leaf(JsExpression.Unary(op: "await", operand: JsExpression.Identifier(name: CO_STEP_VAR)), holder_env)
+        if sig == SIG_SUSPEND:
+            var f = JsCoFrame.at(4, holder_env)
+            f.aux = p_flags
+            f.value = p_value
+            f.value2 = p_return_value
+            self._co_push(f)
+            return sig
+        if sig == SIG_ERROR:
+            return sig
+        if self.control_thrown:
+            return self._co_close_thrown(p_flags, p_value, p_return_value)
+        if not from_sync and (p_flags & 1) == 0 and _get_obj_id(self.co_leaf_value) < 0:
+            self.control_thrown = true
+            self.thrown_value = self._js_error_value("TypeError", "Iterator result is not an object")
+            return SIG_OK
+        self._co_restore_completion(p_flags, p_value, p_return_value)
+
+    # A throw while closing replaces the pending completion, except a pending
+    # throw, which wins.
+    me _co_close_thrown(p_flags: i64, p_value: JsValue, p_return_value: JsValue) -> i64:
+        if (p_flags & 1) != 0:
+            return self._co_restore_completion(p_flags, p_value, p_return_value)
+        SIG_OK
+
+    me _co_restore_completion(p_flags: i64, p_value: JsValue, p_return_value: JsValue) -> i64:
+        self.control_thrown = (p_flags & 1) != 0
+        self.thrown_value = p_value
+        self.control_return = (p_flags & 2) != 0
+        self.return_value = p_return_value
+        SIG_OK
+
+    # PromiseResolve(value) plus one pass-through reaction: the promise an
+    # AsyncFromSyncIterator step settles (one tick after `value` settles).
+    me _co_pass_through(value: JsValue) -> JsValue:
+        val base_id = _get_obj_id(self._promise_from_value(value))
+        val next_id = self._create_pending_promise_object()
+        val handler_id = self._create_promise_handler(-1, -1, next_id, "then")
+        self._append_handler(base_id, handler_id)
+        if _simple_fetch_state(base_id, self.object_store) != "pending":
+            self._enqueue_promise_task(base_id, handler_id)
+        JsValue.Object(id: next_id)
+
+    me _co_for_of_frame(phase: i64, holder_env: i64, body_env: i64, index: i64, array_id: i64) -> JsCoFrame:
+        var f = JsCoFrame.at(phase, holder_env)
+        f.env2 = body_env
+        f.aux = index
+        f.value = if array_id >= 0: JsValue.Array(id: array_id) else: JsValue.Undefined
+        f
+
+    # Phase 0: try body, 1: catch body, 2: finally body.
+    me _co_try(try_body: [JsStatement], catch_param: text, catch_body: [JsStatement], finally_body: [JsStatement], env: i64) -> i64:
+        val has_catch = catch_param != "" or catch_body.len() > 0
+        var phase = 0
+        var phase_env = -1
+        var resumed = JsCoFrame.at(0, -1)
+        if self._co_resuming():
+            resumed = self._co_take_frame()
+            phase = resumed.index
+            phase_env = resumed.env
+        if phase == 0:
+            val try_env = if phase_env >= 0: phase_env else: self.env_stack.create_env(env)
+            val sig = self._co_list(try_body, try_env)
+            if sig == SIG_SUSPEND:
+                self._co_push(JsCoFrame.at(0, try_env))
+                return sig
+            if sig == SIG_ERROR:
+                return sig
+            phase = 1
+            phase_env = -1
+        if phase == 1:
+            if phase_env >= 0 or (self.control_thrown and has_catch):
+                var catch_env = phase_env
+                if catch_env < 0:
+                    self.control_thrown = false
+                    val caught = self.thrown_value
+                    self.thrown_value = JsValue.Undefined
+                    catch_env = self.env_stack.create_env(env)
+                    if catch_param != "":
+                        self.env_stack.define_var(catch_env, catch_param, caught)
+                val sig = self._co_list(catch_body, catch_env)
+                if sig == SIG_SUSPEND:
+                    self._co_push(JsCoFrame.at(1, catch_env))
+                    return sig
+                if sig == SIG_ERROR:
+                    return sig
+            phase_env = -1
+        if finally_body.len() == 0:
+            return SIG_OK
+        # The pending completion waits while finally runs, and resumes unless
+        # finally itself completes abruptly. aux bits: 1 throw, 2 return,
+        # 4 break, 8 continue.
+        var p_flags = 0
+        var p_value = JsValue.Undefined
+        var p_return_value = JsValue.Undefined
+        var finally_env = phase_env
+        if finally_env >= 0:
+            p_flags = resumed.aux
+            p_value = resumed.value
+            p_return_value = resumed.value2
+        else:
+            if self.control_thrown:
+                p_flags = p_flags + 1
+            if self.control_return:
+                p_flags = p_flags + 2
+            if self.control_break:
+                p_flags = p_flags + 4
+            if self.control_continue:
+                p_flags = p_flags + 8
+            p_value = self.thrown_value
+            p_return_value = self.return_value
+            self.control_thrown = false
+            self.control_return = false
+            self.control_break = false
+            self.control_continue = false
+            finally_env = self.env_stack.create_env(env)
+        val sig = self._co_list(finally_body, finally_env)
+        if sig == SIG_SUSPEND:
+            var f = JsCoFrame.at(2, finally_env)
+            f.aux = p_flags
+            f.value = p_value
+            f.value2 = p_return_value
+            self._co_push(f)
+            return sig
+        if sig == SIG_ERROR:
+            return sig
+        if not (self.control_return or self.control_break or self.control_continue or self.control_thrown):
+            self.control_thrown = (p_flags & 1) != 0
+            self.thrown_value = p_value
+            self.control_return = (p_flags & 2) != 0
+            self.return_value = p_return_value
+            self.control_break = (p_flags & 4) != 0
+            self.control_continue = (p_flags & 8) != 0
+        SIG_OK
+
+    # ---- iterators ---------------------------------------------------------
+
+    # GetIterator(value, sync|async). Arrays get an index iterator object.
+    me _co_get_iterator(value: JsValue, is_async: bool) -> JsBrowserResult<JsValue>:
+        match value:
+            JsValue.Array(id):
+                return Ok(self._co_array_iterator(id))
+            JsValue.String(s):
+                # String.prototype[Symbol.iterator]: one character per step.
+                var chars: [JsValue] = []
+                var i = 0
+                while i < s.len():
+                    chars.push(JsValue.String(v: s[i]))
+                    i = i + 1
+                return Ok(self._co_array_iterator(self.object_store.create_array_from(chars)))
+            _: pass_dn
+        val obj_id = _get_obj_id(value)
+        if obj_id >= 0:
+            if is_async:
+                val am = _get_fn_id(self._proto_lookup(obj_id, "Symbol.asyncIterator"))
+                if am >= 0:
+                    return self._co_call_fn(am, value, [])
+            val sm = _get_fn_id(self._proto_lookup(obj_id, "Symbol.iterator"))
+            if sm >= 0:
+                return self._co_call_fn(sm, value, [])
+            if _get_fn_id(self._proto_lookup(obj_id, "next")) >= 0:
+                return Ok(value)
+        self.control_thrown = true
+        self.thrown_value = self._js_error_value("TypeError", "{js_to_string(value)} is not iterable")
+        Ok(JsValue.Undefined)
+
+    me _co_array_iterator(array_id: i64) -> JsValue:
+        val it_id = self.create_object()
+        self.set_object_property(it_id, "__simple_iter_array", JsValue.Array(id: array_id))
+        self.set_object_property(it_id, "__simple_iter_index", JsValue.Number(v: 0.0))
+        self._define_method_on(it_id, "next", NATIVE_GEN_NEXT)
+        JsValue.Object(id: it_id)
+
+    me _co_call_fn(fn_id: i64, this_val: JsValue, args: [JsValue]) -> JsBrowserResult<JsValue>:
+        val native_id = self._lookup_native_id(fn_id)
+        if native_id != 0:
+            return Ok(self._dispatch_native_with_receiver(native_id, this_val, args, self.global_env))
+        self._invoke_function_with_this(fn_id, args, self.global_env, this_val)
+
+    me _co_call_method(target: JsValue, method: text, args: [JsValue]) -> JsBrowserResult<JsValue>:
+        val obj_id = _get_obj_id(target)
+        val fn_id = if obj_id >= 0: _get_fn_id(self._proto_lookup(obj_id, method)) else: -1
+        if fn_id >= 0:
+            return self._co_call_fn(fn_id, target, args)
+        if method == "throw":
+            self.control_thrown = true
+            self.thrown_value = args[0]
+            return Ok(JsValue.Undefined)
+        if method == "return":
+            return Ok(self._iter_result(args[0], true))
+        self.control_thrown = true
+        self.thrown_value = self._js_error_value("TypeError", "iterator.next is not a function")
+        Ok(JsValue.Undefined)
+
+    # IteratorClose on an early exit from for-of: call `return()` if present,
+    # keeping the loop's own completion.
+    me _co_iterator_close(iter: JsValue):
+        val obj_id = _get_obj_id(iter)
+        if obj_id < 0:
+            return
+        val fn_id = _get_fn_id(self._proto_lookup(obj_id, "return"))
+        if fn_id < 0:
+            return
+        val saved_thrown = self.control_thrown
+        val saved_thrown_value = self.thrown_value
+        val saved_return = self.control_return
+        val saved_return_value = self.return_value
+        self.control_thrown = false
+        self.control_return = false
+        val _ = self._co_call_fn(fn_id, iter, [JsValue.Undefined])
+        if not saved_thrown and self.control_thrown:
+            return
+        self.control_thrown = saved_thrown
+        self.thrown_value = saved_thrown_value
+        self.control_return = saved_return
+        self.return_value = saved_return_value
+
+    me _iter_result(value: JsValue, done: bool) -> JsValue:
+        val r = self.create_object()
+        self.set_object_property(r, "value", value)
+        self.set_object_property(r, "done", JsValue.Boolean(v: done))
+        JsValue.Object(id: r)
+
+    # Synchronous for-of over a non-array iterable (exec_for_of).
+    me exec_for_of_iterator(binding: text, iterable: JsValue, body: [JsStatement], env: i64) -> JsBrowserResult<JsValue>:
+        val iter = self._co_get_iterator(iterable, false)?
+        if self.control_thrown:
+            return Ok(JsValue.Undefined)
+        var result = JsValue.Undefined
+        while self._co_loop_pass():
+            val step = self._co_call_method(iter, "next", [JsValue.Undefined])?
+            if self.control_thrown:
+                return Ok(JsValue.Undefined)
+            val step_id = _get_obj_id(step)
+            if step_id < 0 or to_boolean(self.get_object_property(step_id, "done")):
+                return Ok(result)
+            val iter_env = self.env_stack.create_env(env)
+            self.env_stack.define_var(iter_env, binding, self.get_object_property(step_id, "value"))
+            var bi = 0
+            while bi < body.len():
+                result = self.exec_statement(body[bi], iter_env)?
+                if self.control_return or self.control_thrown or self.control_break or self.control_continue:
+                    bi = body.len()
+                else:
+                    bi = bi + 1
+            if self._co_loop_body_done() == 1:
+                self._co_iterator_close(iter)
+                return Ok(result)
+        Err(self.co_error)
+
+    # Spread `[...it]` of a non-array object with a Symbol.iterator method:
+    # Some(values), or None when `value` is not such an iterable.
+    me spread_iterable_values(value: JsValue) -> JsBrowserResult<[JsValue]?>:
+        self.iterable_values_up_to(value, -1)
+
+    # The first `limit` values (all when limit < 0) of such an iterable. An
+    # iterator stopped before it is done is closed (`return()`), as array
+    # destructuring does.
+    me iterable_values_up_to(value: JsValue, limit: i64) -> JsBrowserResult<[JsValue]?>:
+        match value:
+            JsValue.Object(_): pass_dn
+            _: return Ok(None)
+        val obj_id = _get_obj_id(value)
+        if obj_id < 0 or _get_fn_id(self._proto_lookup(obj_id, "Symbol.iterator")) < 0:
+            return Ok(None)
+        val iter = self._co_get_iterator(value, false)?
+        var out: [JsValue] = []
+        while not self.control_thrown and self._co_loop_pass():
+            if limit >= 0 and out.len() >= limit:
+                self._co_iterator_close(iter)
+                return Ok(Some(out))
+            val step = self._co_call_method(iter, "next", [JsValue.Undefined])?
+            val step_id = _get_obj_id(step)
+            if self.control_thrown or step_id < 0 or to_boolean(self.get_object_property(step_id, "done")):
+                return Ok(Some(out))
+            out.push(self.get_object_property(step_id, "value"))
+        if not self.control_thrown:
+            return Err(self.co_error)
+        Ok(Some(out))
+
+    # ---- running a coroutine ------------------------------------------------
+
+    # Run coroutine `co_id` until it suspends or completes, delivering the
+    # resumption (kind, value) to the suspended await/yield. Returns a
+    # CO_OUT_* code; the yielded/awaited/returned/thrown value is co_out_value.
+    me _co_run(co_id: i64, resume_kind: i64, resume_value: JsValue) -> i64:
+        var co = self.coroutines[co_id]
+        var frames = co.frames
+        if co.state == JS_CO_STATE_SUSPENDED and frames.len() > 0:
+            var leaf = frames[frames.len() - 1]
+            var replay = leaf.replay
+            var kinds = leaf.replay_kinds
+            replay.push(resume_value)
+            kinds.push(resume_kind)
+            leaf.replay = replay
+            leaf.replay_kinds = kinds
+            frames[frames.len() - 1] = leaf
+        co.state = JS_CO_STATE_RUNNING
+        self.coroutines[co_id] = co
+        # A coroutine can start or resume from inside another coroutine's
+        # leaf, so the caller's evaluation context is saved and restored.
+        val saved_active = self.co_active
+        val saved_frames = self.co_frames
+        val saved_cursor = self.co_frame_cursor
+        val saved_suspend = self.co_suspend_frames
+        val saved_replay = self.co_replay
+        val saved_kinds = self.co_replay_kinds
+        val saved_replay_cursor = self.co_replay_cursor
+        val saved_keep = self.co_replay_keep
+        val saved_return = self.control_return
+        val saved_return_value = self.return_value
+        val saved_break = self.control_break
+        val saved_continue = self.control_continue
+        val saved_thrown = self.control_thrown
+        val saved_thrown_value = self.thrown_value
+        val saved_stack_len = self.call_stack.len()
+        val saved_nesting = self.js_nesting
+        # A coroutine started inside another's leaf must not disturb its memo.
+        val saved_co_memo_stack = self.co_memo_stack
+        val saved_co_memo_reentry = self.co_memo_reentry
+        val saved_co_memo_counter = self.co_memo_counter
+        val saved_co_memo_cursor = self.co_memo_cursor
+        val saved_co_memo_index = self.co_memo_index
+        val saved_co_memo_span = self.co_memo_span
+        val saved_co_memo_skip = self.co_memo_skip
+        val saved_co_memo_values = self.co_memo_values
+        val saved_co_rec_index = self.co_rec_index
+        val saved_co_rec_span = self.co_rec_span
+        val saved_co_rec_skip = self.co_rec_skip
+        val saved_co_rec_values = self.co_rec_values
+        self.co_memo_stack = -1
+        self.co_active = co_id
+        self.co_frames = frames
+        self.co_frame_cursor = 0
+        self.co_suspend_frames = []
+        self.co_signal = CO_SIGNAL_NONE
+        self.control_return = false
+        self.control_break = false
+        self.control_continue = false
+        self.control_thrown = false
+        self.thrown_value = JsValue.Undefined
+        self.call_stack.push(CallFrame(function_name: co.name, env_id: co.env, line: 0, this_value: co.this_val))
+        val sig = self._co_list(co.body, co.env)
+        var out = CO_OUT_RETURN
+        var value = JsValue.Undefined
+        var new_frames: [JsCoFrame] = []
+        var state = JS_CO_STATE_DONE
+        if sig == SIG_SUSPEND:
+            out = if self.co_suspend_kind == CO_SUSPEND_AWAIT: CO_OUT_AWAIT else: CO_OUT_YIELD
+            value = self.co_signal_value
+            var i = self.co_suspend_frames.len() - 1
+            while i >= 0:
+                new_frames.push(self.co_suspend_frames[i])
+                i = i - 1
+            state = JS_CO_STATE_SUSPENDED
+        elif sig == SIG_ERROR:
+            out = CO_OUT_THROW
+            # No try/catch inside the coroutine saw this host Err (_co_try
+            # passes SIG_ERROR through); the step limit stays a RangeError.
+            value = if self.execution_limit_hit: self._js_error_value("RangeError", "Script execution step limit reached") else: self._js_error_value("Error", self.co_error.message)
+        elif self.control_thrown:
+            out = CO_OUT_THROW
+            value = self.thrown_value
+        elif self.control_return:
+            value = self.return_value
+        while self.call_stack.len() > saved_stack_len:
+            self.call_stack.pop()
+        self.js_nesting = saved_nesting
+        self.co_memo_stack = saved_co_memo_stack
+        self.co_memo_reentry = saved_co_memo_reentry
+        self.co_memo_counter = saved_co_memo_counter
+        self.co_memo_cursor = saved_co_memo_cursor
+        self.co_memo_index = saved_co_memo_index
+        self.co_memo_span = saved_co_memo_span
+        self.co_memo_skip = saved_co_memo_skip
+        self.co_memo_values = saved_co_memo_values
+        self.co_rec_index = saved_co_rec_index
+        self.co_rec_span = saved_co_rec_span
+        self.co_rec_skip = saved_co_rec_skip
+        self.co_rec_values = saved_co_rec_values
+        var done_co = self.coroutines[co_id]
+        done_co.frames = new_frames
+        done_co.state = state
+        if state == JS_CO_STATE_DONE:
+            # Finished: keep no references alive for a generator object
+            # that outlives its run.
+            done_co.body = []
+            done_co.this_val = JsValue.Undefined
+        self.coroutines[co_id] = done_co
+        self.co_active = saved_active
+        self.co_frames = saved_frames
+        self.co_frame_cursor = saved_cursor
+        self.co_suspend_frames = saved_suspend
+        self.co_replay = saved_replay
+        self.co_replay_kinds = saved_kinds
+        self.co_replay_cursor = saved_replay_cursor
+        self.co_replay_keep = saved_keep
+        self.co_signal = CO_SIGNAL_NONE
+        self.control_return = saved_return
+        self.return_value = saved_return_value
+        self.control_break = saved_break
+        self.control_continue = saved_continue
+        self.control_thrown = saved_thrown
+        self.thrown_value = saved_thrown_value
+        self.co_out_value = value
+        out
+
+    # Called where a function body would run: start a coroutine instead and
+    # return what the call evaluates to (a promise or a generator object).
+    me _co_start(kind: i64, fn_id: i64, env: i64, this_val: JsValue) -> JsValue:
+        val js_fn = self.functions[fn_id]
+        var co = JsCoroutine.create(kind, js_fn.name, js_fn.body, env, this_val)
+        var co_id = self.coroutines.len()
+        if self.co_free_ids.len() > 0:
+            co_id = self.co_free_ids[self.co_free_ids.len() - 1]
+            self.co_free_ids.pop()
+            co.resume_fn = self.coroutines[co_id].resume_fn
+            co.throw_fn = self.coroutines[co_id].throw_fn
+        else:
+            co.resume_fn = self._register_native("{CO_RESUME_PREFIX}{co_id}", NATIVE_CO_RESUME)
+            co.throw_fn = self._register_native("{CO_RESUME_PREFIX}{co_id}", NATIVE_CO_THROW)
+            self.coroutines.push(co)
+        if kind == JS_CO_ASYNC:
+            co.promise_id = self._create_pending_promise_object()
+        self.coroutines[co_id] = co
+        if kind == JS_CO_ASYNC:
+            self._co_async_step(co_id, CO_RESUME_NORMAL, JsValue.Undefined)
+            return JsValue.Object(id: co.promise_id)
+        self._co_generator_object(co_id, kind == JS_CO_ASYNC_GENERATOR)
+
+    # ---- async functions ----------------------------------------------------
+
+    me _co_async_step(co_id: i64, resume_kind: i64, resume_value: JsValue):
+        val out = self._co_run(co_id, resume_kind, resume_value)
+        val value = self.co_out_value
+        val promise_id = self.coroutines[co_id].promise_id
+        if out == CO_OUT_AWAIT:
+            self._co_await(co_id, value)
+            return
+        if out == CO_OUT_THROW:
+            self._settle_promise(promise_id, value, true)
+        else:
+            self._resolve_promise_value(promise_id, value)
+        # Finished: nothing can resume it, so the slot is free again.
+        self._co_release(co_id)
+
+    # Await(v): PromiseResolve(v), then PerformPromiseThen with the
+    # coroutine's resume/throw functions (no derived promise).
+    me _co_await(co_id: i64, value: JsValue):
+        val co = self.coroutines[co_id]
+        val promise_id = _get_obj_id(self._promise_from_value(value))
+        val handler_id = self._create_promise_handler(co.resume_fn, co.throw_fn, -1, "then")
+        self._append_handler(promise_id, handler_id)
+        if _simple_fetch_state(promise_id, self.object_store) != "pending":
+            self._enqueue_promise_task(promise_id, handler_id)
+
+    # Reaction body of a resume/throw native (`__simple_co_resume:<id>`).
+    me _co_resume_native(fn_id: i64, native_id: i64, arg_vals: [JsValue]) -> JsValue:
+        val co_id = _co_id_from_fn_name(self.functions[fn_id].name)
+        if co_id < 0 or co_id >= self.coroutines.len():
+            return JsValue.Undefined
+        val value = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
+        val kind = if native_id == NATIVE_CO_THROW: CO_RESUME_THROW else: CO_RESUME_NORMAL
+        if self.coroutines[co_id].kind == JS_CO_ASYNC_GENERATOR:
+            var co = self.coroutines[co_id]
+            co.awaiting = false
+            val ret_await = co.ret_await
+            co.ret_await = false
+            self.coroutines[co_id] = co
+            if not ret_await:
+                self._co_async_gen_step(co_id, kind, value)
+            elif co.state == JS_CO_STATE_DONE:
+                self._co_async_gen_complete(co_id, value, true, kind == CO_RESUME_THROW)
+                self._co_async_gen_drain(co_id)
+            else:
+                # The awaited return value, delivered at the `yield`.
+                self._co_async_gen_step(co_id, if kind == CO_RESUME_THROW: CO_RESUME_THROW else: CO_RESUME_RETURN, value)
+        else:
+            self._co_async_step(co_id, kind, value)
+        JsValue.Undefined
+
+    # ---- generators -----------------------------------------------------------
+
+    me _co_generator_object(co_id: i64, is_async: bool) -> JsValue:
+        val gen_id = self.create_object()
+        var co = self.coroutines[co_id]
+        co.gen_obj_id = gen_id
+        self.coroutines[co_id] = co
+        # Non-enumerable, like the prototype methods of a real generator:
+        # Object.keys / for-in / Object.assign must not see or copy them.
+        val next_fn = self._register_native("next", NATIVE_GEN_NEXT)
+        val return_fn = self._register_native("return", NATIVE_GEN_RETURN)
+        val throw_fn = self._register_native("throw", NATIVE_GEN_THROW)
+        val iter_key = if is_async: "Symbol.asyncIterator" else: "Symbol.iterator"
+        val iter_fn = self._register_native(iter_key, NATIVE_ITER_SELF)
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(gen_id, "__simple_co_id", JsValue.Number(v: co_id.to_f64()))
+        self.object_store.append_hidden_slot(gen_id, "next", JsValue.Function(id: next_fn))
+        self.object_store.append_hidden_slot(gen_id, "return", JsValue.Function(id: return_fn))
+        self.object_store.append_hidden_slot(gen_id, "throw", JsValue.Function(id: throw_fn))
+        self.object_store.append_hidden_slot(gen_id, iter_key, JsValue.Function(id: iter_fn))
+        self.object_store.sync_prop_slots()
+        JsValue.Object(id: gen_id)
+
+    # The coroutine slot driven by `this_val`: -1 when it carries no slot id
+    # (an array iterator), -2 when the slot id is not owned by this very
+    # object (a copy, a forged object, or a collected generator whose slot
+    # was reused).
+    me _co_id_of(this_val: JsValue) -> i64:
+        val obj_id = _get_obj_id(this_val)
+        if obj_id < 0:
+            return -1
+        match self.get_object_property(obj_id, "__simple_co_id"):
+            JsValue.Number(v):
+                val co_id = f64_to_i64(v)
+                if co_id >= 0 and co_id < self.coroutines.len() and self.coroutines[co_id].gen_obj_id == obj_id:
+                    return co_id
+                -2
+            _: -1
+
+    # next / return / throw on a generator, or next on an array iterator.
+    me _co_generator_native(native_id: i64, this_val: JsValue, arg_vals: [JsValue]) -> JsValue:
+        if native_id == NATIVE_ITER_SELF:
+            return this_val
+        val arg = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
+        val kind = if native_id == NATIVE_GEN_THROW: CO_RESUME_THROW elif native_id == NATIVE_GEN_RETURN: CO_RESUME_RETURN else: CO_RESUME_NORMAL
+        val co_id = self._co_id_of(this_val)
+        if co_id == -2:
+            self.control_thrown = true
+            self.thrown_value = self._js_error_value("TypeError", "next method called on incompatible receiver")
+            return JsValue.Undefined
+        if co_id < 0:
+            return self._co_array_iterator_next(this_val)
+        if self.coroutines[co_id].kind == JS_CO_ASYNC_GENERATOR:
+            return self._co_async_gen_request(co_id, kind, arg)
+        val state = self.coroutines[co_id].state
+        if state == JS_CO_STATE_RUNNING:
+            self.control_thrown = true
+            self.thrown_value = self._js_error_value("TypeError", "Generator is already running")
+            return JsValue.Undefined
+        if state == JS_CO_STATE_DONE or (state == JS_CO_STATE_START and kind != CO_RESUME_NORMAL):
+            var co = self.coroutines[co_id]
+            co.state = JS_CO_STATE_DONE
+            self.coroutines[co_id] = co
+            if kind == CO_RESUME_THROW:
+                self.control_thrown = true
+                self.thrown_value = arg
+                return JsValue.Undefined
+            return self._iter_result(if kind == CO_RESUME_RETURN: arg else: JsValue.Undefined, true)
+        val out = self._co_run(co_id, kind, arg)
+        val value = self.co_out_value
+        if out == CO_OUT_YIELD:
+            return self._iter_result(value, false)
+        if out == CO_OUT_THROW:
+            self.control_thrown = true
+            self.thrown_value = value
+            return JsValue.Undefined
+        self._iter_result(value, true)
+
+    me _co_array_iterator_next(this_val: JsValue) -> JsValue:
+        val it_id = _get_obj_id(this_val)
+        if it_id < 0:
+            return self._iter_result(JsValue.Undefined, true)
+        var array_id = -1
+        match self.get_object_property(it_id, "__simple_iter_array"):
+            JsValue.Array(id): array_id = id
+            _: pass_dn
+        var index = 0
+        match self.get_object_property(it_id, "__simple_iter_index"):
+            JsValue.Number(v): index = f64_to_i64(v)
+            _: pass_dn
+        if array_id < 0 or index >= self.object_store.array_length(array_id):
+            return self._iter_result(JsValue.Undefined, true)
+        self.set_object_property(it_id, "__simple_iter_index", JsValue.Number(v: (index + 1).to_f64()))
+        self._iter_result(self.object_store.get_by_index(array_id, index), false)
+
+    # ---- async generators -------------------------------------------------------
+
+    # AsyncGenerator.prototype.next/return/throw: queue a request and drive the
+    # generator when it is idle (AsyncGeneratorEnqueue / AsyncGeneratorResumeNext).
+    me _co_async_gen_request(co_id: i64, kind: i64, value: JsValue) -> JsValue:
+        val promise_id = self._create_pending_promise_object()
+        var co = self.coroutines[co_id]
+        co.req_kinds.push(kind)
+        co.req_values.push(value)
+        co.req_promises.push(promise_id)
+        self.coroutines[co_id] = co
+        if co.state != JS_CO_STATE_RUNNING and not co.awaiting and co.req_kinds.len() == 1:
+            self._co_async_gen_drain(co_id)
+        JsValue.Object(id: promise_id)
+
+    me _co_async_gen_drain(co_id: i64):
+        while self.coroutines[co_id].req_kinds.len() > 0:
+            val co = self.coroutines[co_id]
+            if co.state == JS_CO_STATE_RUNNING or co.awaiting:
+                return
+            val kind = co.req_kinds[0]
+            val value = co.req_values[0]
+            if kind == CO_RESUME_RETURN:
+                # return(v) awaits v first, whether the generator is finished
+                # (AsyncGeneratorAwaitReturn) or suspended at a `yield`.
+                var ret_co = co
+                if co.state == JS_CO_STATE_START:
+                    ret_co.state = JS_CO_STATE_DONE
+                ret_co.awaiting = true
+                ret_co.ret_await = true
+                self.coroutines[co_id] = ret_co
+                self._co_await(co_id, value)
+                return
+            if co.state == JS_CO_STATE_DONE or (co.state == JS_CO_STATE_START and kind == CO_RESUME_THROW):
+                var done_co = co
+                done_co.state = JS_CO_STATE_DONE
+                self.coroutines[co_id] = done_co
+                if kind == CO_RESUME_THROW:
+                    self._co_async_gen_complete(co_id, value, true, true)
+                else:
+                    self._co_async_gen_complete(co_id, JsValue.Undefined, true, false)
+            else:
+                self._co_async_gen_step(co_id, kind, value)
+                return
+
+    me _co_async_gen_step(co_id: i64, kind: i64, value: JsValue):
+        val out = self._co_run(co_id, kind, value)
+        val result = self.co_out_value
+        var co = self.coroutines[co_id]
+        co.awaiting = out == CO_OUT_AWAIT
+        self.coroutines[co_id] = co
+        if out == CO_OUT_AWAIT:
+            self._co_await(co_id, result)
+            return
+        if out == CO_OUT_YIELD:
+            self._co_async_gen_complete(co_id, result, false, false)
+        elif out == CO_OUT_THROW:
+            self._co_async_gen_complete(co_id, result, true, true)
+        else:
+            self._co_async_gen_complete(co_id, result, true, false)
+        self._co_async_gen_drain(co_id)
+
+    # Settle the oldest request's promise with an iterator result, or reject it.
+    me _co_async_gen_complete(co_id: i64, value: JsValue, done: bool, rejected: bool):
+        var co = self.coroutines[co_id]
+        if co.req_kinds.len() == 0:
+            return
+        val promise_id = co.req_promises[0]
+        var kinds: [i64] = []
+        var values: [JsValue] = []
+        var promises: [i64] = []
+        var i = 1
+        while i < co.req_kinds.len():
+            kinds.push(co.req_kinds[i])
+            values.push(co.req_values[i])
+            promises.push(co.req_promises[i])
+            i = i + 1
+        co.req_kinds = kinds
+        co.req_values = values
+        co.req_promises = promises
+        self.coroutines[co_id] = co
+        if rejected:
+            self._settle_promise(promise_id, value, true)
+        else:
+            self._settle_promise(promise_id, self._iter_result(value, done), false)
+
+export JsInterpreter, NATIVE_CO_RESUME, NATIVE_CO_THROW, NATIVE_GEN_NEXT, NATIVE_GEN_RETURN, NATIVE_GEN_THROW, NATIVE_ITER_SELF

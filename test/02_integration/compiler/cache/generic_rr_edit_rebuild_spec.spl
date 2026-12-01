@@ -20,7 +20,51 @@ concurrent rebuild / replay law and RR cache corruption.
 Evidence: Rust-seed interpreter runs only (attributed to the seed; the positive RRS1
 decode control is seed-RED because the seed misreads the envelope). No disk is
 touched; persistence is covered by the coordinator's own specs.
+
+## Purpose and audience
+
+Purpose: prove the in-memory generic RR edit -> rebuild loop invalidates
+exactly what each kind of edit must, rebuilds identical shards under
+concurrency, and fails closed on cache corruption.
+
+Audience: compiler engineers on the generic RR / HIR-variant object lane and
+reviewers of its invalidation exactness.
+
+Scope: facet diffing through forward manifests, reverse shard rebuild and
+the generic invalidation plan. On-disk persistence is out of scope.
+
+## Assumptions and preconditions
+
+All inputs are built in memory; four forward manifests (template, two
+callers, one unrelated consumer) describe one partition.
+
+## Operator workflow
+
+1. Run `bin/simple test test/02_integration/compiler/cache/generic_rr_edit_rebuild_spec.spl`.
+2. Measure decision/condition coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/generic_rr_hir_variant_obj.md
+Plan: doc/03_plan/sys_test/generic_rr_hir_variant_obj.md
+Architecture: doc/04_architecture/generic_rr_hir_variant_obj.md
+Design: doc/05_design/generic_rr_hir_variant_obj.md
+
+## Compatibility and limitations
+
+Unsupported: on-disk persistence and native objects (see Evidence above).
+
+## Verification guidance and troubleshooting
+
+An over-wide affected set means a facet leaked into an unrelated read; an
+under-wide one means a caller read was not recorded in its manifest. A
+corrupted shard must reject the whole plan (`rr_shard_incomplete`); recovery
+is to rebuild shards from the forward manifests.
 """
+
+# @manual_section: generic RR edit-rebuild loop
 
 # @tag:integration
 # @tag:compiler
@@ -196,8 +240,9 @@ describe "generic RR edit-rebuild loop: template edits":
     it "rebuilds shards from the forward manifests":
         step("Rebuild reverse shards from the four forward manifests")
         val staged = rebuild_reverse_shards_from_forward_v1(manifests())
+        # @capture(exec): values observed by the scenario's expectations
         expect(staged.accepted).to_equal(true)
-        expect(staged.shards.len()).to_equal(1)
+        expect(staged.shards.len()).to_equal(1)  # oracle: all four manifests share one partition
         expect(staged.shards[0].partition_id).to_equal("p@x86_64-linux-gnu-llvm/debug/baseline")
 
     it "body edit invalidates only the template object (REQ-GRR-001)":
@@ -205,7 +250,8 @@ describe "generic RR edit-rebuild loop: template edits":
         val changes = generic_template_changed_facets_v1(Some(old_entry()),
             Some(entry("Second", "trait:pkg_a.Eq", "body-v2")))
         val rows = generic_changed_semantic_facets_v1(template_t(), changes)
-        expect(rows.len()).to_equal(1)
+        # @capture(exec): values observed by the scenario's expectations
+        expect(rows.len()).to_equal(1)  # oracle: a body edit changes only the body facet
         expect(rows[0].facet).to_equal(GENERIC_FACET_BODY_V1)
         val plan = plan_edit(entry("Second", "trait:pkg_a.Eq", "body-v2"))
         expect(plan.accepted).to_equal(true)
@@ -214,17 +260,19 @@ describe "generic RR edit-rebuild loop: template edits":
     it "signature edit invalidates the template object and both callers (REQ-GRR-002)":
         step("Retype a field and plan the invalidation (REQ-GRR-002)")
         val plan = plan_edit(entry("i64", "trait:pkg_a.Eq", "body-v1"))
+        # @capture(exec): values observed by the scenario's expectations
         expect(plan.accepted).to_equal(true)
         expect(plan.changed_facets).to_equal([GENERIC_FACET_SIGNATURE_V1])
-        expect(plan.affected.len()).to_equal(3)
+        expect(plan.affected.len()).to_equal(3)  # oracle: the template object plus callers C1 and C2
         expect(ids(plan.affected).contains("pkg_c.D")).to_equal(false)
 
     it "bound edit invalidates the template object and both callers (REQ-GRR-003)":
         step("Change the bound key and plan the invalidation (REQ-GRR-003)")
         val plan = plan_edit(entry("Second", "trait:pkg_a.Ord", "body-v1"))
+        # @capture(exec): values observed by the scenario's expectations
         expect(plan.accepted).to_equal(true)
         expect(plan.changed_facets).to_equal([GENERIC_FACET_BOUND_V1])
-        expect(plan.affected.len()).to_equal(3)
+        expect(plan.affected.len()).to_equal(3)  # oracle: the template object plus callers C1 and C2
         expect(ids(plan.affected).contains("pkg_b.C1")).to_equal(true)
         expect(ids(plan.affected).contains("pkg_b.C2")).to_equal(true)
         expect(ids(plan.affected).contains("pkg_a.Pair#object")).to_equal(true)
@@ -233,20 +281,22 @@ describe "generic RR edit-rebuild loop: template edits":
     it "unrelated edit yields an accepted empty plan (REQ-GRR-006)":
         step("Re-plan after a comment-only edit that changes only the source digest (REQ-GRR-006)")
         val plan = plan_edit(unrelated_entry())
+        # @capture(exec): values observed by the scenario's expectations
         expect(plan.accepted).to_equal(true)
-        expect(plan.changed_facets.len()).to_equal(0)
-        expect(plan.affected.len()).to_equal(0)
+        expect(plan.changed_facets.len()).to_equal(0)  # oracle: a comment edit moves no facet
+        expect(plan.affected.len()).to_equal(0)  # oracle: no facet moved, so nothing is invalidated
 
 describe "generic RR edit-rebuild loop: caller and cfg-variant edits":
     it "caller edit stages a delta only for C1 and invalidates only its dependent (REQ-GRR-004)":
         step("Stage C1's old to new manifest delta and plan a C1 signature change (REQ-GRR-004)")
         val delta = stage_reverse_delta_v1(Some(c1_old()), c1_new())
+        # @capture(exec): values observed by the scenario's expectations
         expect(delta.consumer).to_equal(caller("pkg_b.C1"))
         # Edges are bound to their forward-manifest digest (plan 8.4), so C1's
         # new manifest re-keys all three of its edges and retires the two old
         # ones; no edge of any other consumer moves.
-        expect(delta.inserted.len()).to_equal(3)
-        expect(delta.removed.len()).to_equal(2)
+        expect(delta.inserted.len()).to_equal(3)  # oracle: all three C1 edges re-key to the new manifest digest
+        expect(delta.removed.len()).to_equal(2)  # oracle: C1 old manifest had two edges
         var inserted_producers: [text] = []
         for e in delta.inserted:
             expect(e.consumer).to_equal(caller("pkg_b.C1"))
@@ -269,6 +319,7 @@ describe "generic RR edit-rebuild loop: caller and cfg-variant edits":
         val pw_old = hir_variant_projection_v1(cfg_decls("w-v1"), windows(), [])
         val pw_new = hir_variant_projection_v1(cfg_decls("w-v2"), windows(), [])
         val pl_new = hir_variant_projection_v1(cfg_decls("w-v2"), linux(), [])
+        # @capture(exec): values observed by the scenario's expectations
         expect(pl_new.variant_digest).to_equal(pl.variant_digest)
         expect(pw_new.variant_digest == pw_old.variant_digest).to_equal(false)
         val part_l = hir_variant_object_partition_v1(BASE_PART, pl)
@@ -293,6 +344,7 @@ describe "generic RR edit-rebuild loop: concurrency and corruption":
         val prior = shards()
         val first = stage_reverse_shards_v1(prior, Some(c1_old()), c1_new(), true)
         val second = stage_reverse_shards_v1(prior, Some(c1_old()), c1_new(), true)
+        # @capture(exec): values observed by the scenario's expectations
         expect(first.accepted).to_equal(true)
         expect(second.accepted).to_equal(true)
         expect(encode_all(first.shards)).to_equal(encode_all(second.shards))
@@ -303,6 +355,7 @@ describe "generic RR edit-rebuild loop: concurrency and corruption":
     it "a flipped shard byte fails decode closed (REQ-GRR-008)":
         step("Flip the first byte of an encoded shard and decode it (REQ-GRR-008)")
         val bytes = reverse_reference_shard_encode_v1(shards()[0])
+        # @capture(exec): values observed by the scenario's expectations
         expect(reverse_reference_shard_decode_v1(bytes).ok).to_equal(true)
         var bad = bytes
         if bytes[0] == 0:
@@ -322,6 +375,7 @@ describe "generic RR edit-rebuild loop: concurrency and corruption":
         val changes = generic_template_changed_facets_v1(Some(old_entry()),
             Some(entry("Second", "trait:pkg_a.Eq", "body-v2")))
         val plan = plan_generic_invalidation_v1(template_t(), changes, verified_all(manifests()), [corrupt])
+        # @capture(exec): values observed by the scenario's expectations
         expect(plan.accepted).to_equal(false)
         expect(plan.rejection_reason).to_equal("rr_shard_incomplete")
-        expect(plan.affected.len()).to_equal(0)
+        expect(plan.affected.len()).to_equal(0)  # oracle: a rejected plan invalidates nothing

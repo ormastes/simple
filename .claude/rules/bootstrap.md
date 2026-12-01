@@ -393,6 +393,33 @@ on a live run means nothing has flushed yet, not that nothing happened. Confirm
 with `lsof -p <worker>` that it is the process's fd 1/2, and judge liveness from
 CPU/RSS rather than from log size.
 
+## `exit=143 signal=TERM` in stage2-compiler-tests = scope OOM, not a watchdog (2026-12-01)
+
+A Stage 2 run wrapped in `systemd-run --user --scope -p MemoryMax=18G|20G`
+that ends with `VERDICT — ABORTED: stage=stage2-compiler-tests exit=143
+signal=TERM` was killed by the **memory cgroup**, not by a phase timeout or
+another session. The kernel memcg OOM killer SIGKILLs `compiler.snapshot`
+(measured anon-rss 18.5 GiB, 7-20 min into the phase), then systemd's
+`DefaultOOMPolicy=stop` stops the scope with SIGTERM — so the bootstrap sees
+TERM. Proof: `journalctl -k | grep 'Memory cgroup out of memory'` 2-4 s
+before the abort, and `journalctl --user` shows `Failed with result
+'oom-kill'` for the scope. Four runs in 18-20 GiB scopes on 2026-12-01 died
+this way (lanes N x2, P, H2); the other 143s that day were lanes stopping their
+own scope (`systemctl --user stop`, `kill -TERM`) — check the lane's own
+commands before suspecting another session.
+
+**Size the scope for the phase, not for the build.** One full-CLI build worker
+is base 4 GiB + floor 18 GiB x 150% = 31 GiB (`BOOTSTRAP_TREE_RSS_PHASE_*` in
+`scripts/bootstrap/lib/tree-rss-policy.shs`). The whole-build plan now reads
+the enclosing cgroup's `memory.max` (minus its non-page-cache usage) as an
+upper bound on available memory. Measured plans on the 121 GiB host
+(56-62 GiB available at the time): unscoped and `MemoryMax=64G` = 2 threads,
+cap 32505856 KiB; `48G` = 2 threads, cap 25162996 KiB; `32G` = 1 thread,
+small-host cap 29356064 KiB; `18G`/`20G` = **refused** (below base + floor,
+22 GiB) with exit 125 naming the scope. The refusal fires when the phase
+starts — about 35 min into the run, after the Stage 2 build — not at launch,
+so pick `MemoryMax=64G` (or no scope) for a Stage 2 lane up front.
+
 ## Unified Phase 3 / Phase 4 Architecture & Protected Bootstrap Policy (2026-11-22)
 
 See [phase3_phase4_shared_build.md](../../doc/07_guide/tooling/phase3_phase4_shared_build.md)

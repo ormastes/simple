@@ -1,0 +1,98 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/engine.spl 2%
+# @tag: perf, web, rendering, engine2d, software, rss
+"""Software text frames do not keep per-glyph scratch arrays.
+
+On the CPU lanes every glyph quad of a text run goes through
+`Engine2D._draw_glyph_quad_memo`, which builds four quad-sized arrays per
+glyph: the destination read, a uniform background row, the atlas cells and
+the patched quad. Under the seed JIT an array a function receives from a call
+is not freed when the function returns, so all four stayed allocated on every
+frame (the S2 gap of
+`doc/05_design/compiler/jit_memory/seed_jit_array_reclamation.md`): about
+485 KB per paragraph at 1920x1080, the software-minus-vulkan difference of
+`doc/10_metrics/ui/gpu_offload/4k_sweep_2026-12-01.md` (19 MB per frame on
+the list page at 3840x2160). The function now releases each one once its
+last reader is done; the memo keeps the cells and pixels it stores.
+
+The page uses ONE face (no headings), so the face-switch copies of
+`doc/08_tracking/bug/web_font_face_switch_copies_blob_per_switch_2026-12-01.md`
+are not in the number. Over 12 steady frames of the same document it requires
+every frame equal to the first, the previous frame unchanged after the next
+render, and array capacity growth per frame below `MAX_CAPACITY_KB_PER_FRAME`.
+
+The interpreter owns arrays by value and never retained these, so the spec
+requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/browser/web_software_glyph_scratch_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{
+    simple_web_render_html_to_readback_with_engine2d_backend
+}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val PAGE_W: i32 = 1920
+val PAGE_H: i32 = 1080
+val ROWS: i64 = 60
+val WARM_FRAMES: i64 = 2
+val STEADY_FRAMES: i64 = 12
+# One JIT frame here is 16,200 KB. Before: 12,084 KB per frame (four
+# quad-sized arrays per glyph); after: 3,625 (about 1 KB per glyph is left in
+# the font batch build, outside the memo).
+val MAX_CAPACITY_KB_PER_FRAME: i64 = 6000
+
+fn page_html() -> text:
+    var out = "<html><body style=\"margin:8px;background:#f4f6fb;font-family:sans-serif\"><ul>"
+    var i: i64 = 0
+    while i < ROWS:
+        val bg = if (i % 2) == 0: "#e0e7ff" else: "#ffffff"
+        out = out + "<li style=\"background:" + bg + "\">Row " + i.to_string() +
+            " alpha beta gamma delta epsilon zeta eta theta " + (i * 37).to_string() + "</li>"
+        i = i + 1
+    out + "</ul></body></html>"
+
+describe "Software web text frames":
+    it "keep no per-glyph scratch arrays across frames at 1920x1080":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        val html = page_html()
+        step("Reference frame, then warm frames")
+        val reference = simple_web_render_html_to_readback_with_engine2d_backend(
+            html, PAGE_W, PAGE_H, "software")
+        expect(reference.pixels.len()).to_equal(PAGE_W.to_i64() * PAGE_H.to_i64())
+        var k: i64 = 0
+        while k < WARM_FRAMES:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(simple_web_render_html_to_readback_with_engine2d_backend(
+                    html, PAGE_W, PAGE_H, "software").pixels)
+            k = k + 1
+        step("12 steady frames, each released by its caller after the next render")
+        val cap0 = heap_array_capacity_bytes()
+        var changed: i64 = 0
+        var kept_changed: i64 = 0
+        var prev = simple_web_render_html_to_readback_with_engine2d_backend(
+            html, PAGE_W, PAGE_H, "software")
+        var n: i64 = 1
+        while n <= STEADY_FRAMES:
+            val rb = simple_web_render_html_to_readback_with_engine2d_backend(
+                html, PAGE_W, PAGE_H, "software")
+            changed = changed + gpu_perf_count_mismatches(rb.pixels, reference.pixels)
+            kept_changed = kept_changed + gpu_perf_count_mismatches(prev.pixels, reference.pixels)
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(prev.pixels)
+            prev = rb
+            n = n + 1
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(prev.pixels)
+        val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+        print "[web-glyph-scratch] software {PAGE_W}x{PAGE_H}: rows={ROWS} frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} changed={changed} kept_changed={kept_changed}"
+        expect(changed).to_equal(0)
+        expect(kept_changed).to_equal(0)
+        expect(cap_kb < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)

@@ -1601,6 +1601,28 @@ impl Lowerer {
 
     /// Record `Owner.method` declared parameter type names (`self` already
     /// excluded by the caller); variadic methods get an empty row.
+    /// Record `Owner.method`'s declared parameter names (`self` already
+    /// excluded). Empty for a variadic method, and emptied when a second
+    /// declaration under the same key disagrees: an empty row is "unknown".
+    pub(crate) fn record_method_param_names(
+        &mut self,
+        owner: &str,
+        method: &str,
+        user_params: &[simple_parser::ast::Parameter],
+    ) {
+        let row: Vec<String> = if user_params.iter().any(|p| p.variadic) {
+            Vec::new()
+        } else {
+            user_params.iter().map(|p| p.name.clone()).collect()
+        };
+        let key = format!("{owner}.{method}");
+        let row = match self.method_param_names.get(&key) {
+            Some(existing) if *existing != row => Vec::new(),
+            _ => row,
+        };
+        self.method_param_names.insert(key, row);
+    }
+
     pub(crate) fn record_method_param_type_names(
         &mut self,
         owner: &str,
@@ -1608,6 +1630,7 @@ impl Lowerer {
         user_params: &[simple_parser::ast::Parameter],
         is_static: bool,
     ) {
+        self.record_method_param_names(owner, method, user_params);
         let row = if user_params.iter().any(|p| p.variadic) {
             Vec::new()
         } else {
@@ -1729,6 +1752,32 @@ impl Lowerer {
                     }
                 }
             }
+            // Enum and trait methods: parameter names (and enum defaults) so
+            // a named-argument method call binds by name. Trait rows let a
+            // receiver typed only by its bound resolve the declared slots.
+            if let Node::Enum(enum_) = item {
+                let module_owner = Self::flatten_owner_of(enum_.attributes.iter().map(|a| a.name.as_str()));
+                for method in &enum_.methods {
+                    let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
+                        &method.params[1..]
+                    } else { &method.params[..] };
+                    self.record_method_param_names(&enum_.name, &method.name, user_params);
+                    if user_params.iter().any(|p| p.default.is_some()) {
+                        self.fn_param_defaults.insert(
+                            format!("{}.{}", enum_.name, method.name),
+                            self.call_site_defaults(module_owner.as_deref(), user_params),
+                        );
+                    }
+                }
+            }
+            if let Node::Trait(trait_) = item {
+                for method in &trait_.methods {
+                    let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
+                        &method.params[1..]
+                    } else { &method.params[..] };
+                    self.record_method_param_names(&trait_.name, &method.name, user_params);
+                }
+            }
         }
     }
 
@@ -1748,6 +1797,27 @@ impl Lowerer {
     /// discriminator (measured: present on the flattened/interpreter lane,
     /// absent on the native-project lane, which is exactly why that lane's
     /// `import_alias_bindings` is empty and the bug lived there).
+    /// Record every type the module implements a trait for. Collected from
+    /// the AST up front: `module.impls` is filled while bodies are lowered,
+    /// so a function lowered before the `impl` would not see it.
+    fn collect_trait_implementor_names(&mut self, ast_module: &Module) {
+        for item in &ast_module.items {
+            if let Node::Impl(impl_block) = item {
+                if impl_block.trait_name.is_none() {
+                    continue;
+                }
+                let name = match &impl_block.target_type {
+                    ast::Type::Simple(name) => Some(name.clone()),
+                    ast::Type::Generic { name, .. } => Some(name.clone()),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    self.trait_implementor_names.insert(name);
+                }
+            }
+        }
+    }
+
     fn collect_own_declared_function_names(&mut self, ast_module: &Module) {
         let flattened = ast_module.items.iter().any(|item| match item {
             Node::Const(c) => crate::interpreter::decode_import_binding_marker(&c.name).is_some(),
@@ -2190,6 +2260,7 @@ impl Lowerer {
         let ast_module: &Module = qualified_structs.as_ref().unwrap_or(ast_module);
         self.collect_fn_param_defaults(ast_module);
         self.collect_own_declared_function_names(ast_module);
+        self.collect_trait_implementor_names(ast_module);
 
         // Pass 0: Pre-register all struct/class/enum names to allow self-referential types
         // This registers placeholders so types can reference each other
@@ -2779,6 +2850,7 @@ impl Lowerer {
         let ast_module: &Module = qualified_structs.as_ref().unwrap_or(ast_module);
         self.collect_fn_param_defaults(ast_module);
         self.collect_own_declared_function_names(ast_module);
+        self.collect_trait_implementor_names(ast_module);
 
         // Pass 0: Pre-register all struct/class/enum names to allow self-referential types
         for item in &ast_module.items {
@@ -3340,6 +3412,8 @@ impl Lowerer {
                 if let Some((trait_def, imported_source)) =
                     self.select_impl_trait_or_imported(items, trait_name, &impl_method_names, &impl_block.methods)
                 {
+                    super::trait_impl_conformance::check_trait_impl_conformance(
+                        items, &trait_def, trait_name, type_name, &impl_method_names)?;
                     for default_method in &trait_def.methods {
                         if default_method.is_abstract || impl_method_names.contains(default_method.name.as_str()) {
                             continue;

@@ -1,0 +1,163 @@
+"""
+## Purpose and audience
+Purpose: Prove the extern_simple_name_collision lint (deny) reports a module
+where one bare name resolves to both an `extern fn` and a Simple `fn`, whether
+the extern arrives directly, through a glob, or through a hub re-export, and
+names both definitions and the import that brings each in.
+Audience: compiler and tooling engineers maintaining import/linkage lints.
+## Operator workflow
+Run with the test runner and read the per-scenario verdict lines.
+## Compatibility and limitations
+Owner decision 2026-12-01: forbid the collision with a lint instead of a
+precedence rule. Two scopes. (1) One module sees both names. (2) A bare call to
+an extern `X` whose module closure (the linted file and everything it imports,
+transitively; the program unit when the linted file is an entry) also defines a
+top-level Simple `fn X`, public or private, imported or not: measured on seed
+2452139b6d7fa17e, the interpreter runs the Simple body and the JIT rejects the
+call as ambiguous; rename one side. A library file is checked
+against its own closure, so a collision assembled only by a later entry point is
+reported when that entry point is linted.
+"""
+# @req: REQ-DIAG-POLICY-001
+
+use std.spec.*
+use std.spec.step
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use compiler.tools.lint.static_rules.{LintParamsV1, LintUnit, StaticLintFinding, StaticLintLevel, static_lint_rule_table}
+use compiler.tools.lint.rules.extern_simple_name_collision_rule.{extern_name_collision_findings}
+
+val FIX_DIR = "test/01_unit/compiler/lint/fixtures/extern_name_collision"
+
+fn _lint(name: text) -> [StaticLintFinding]:
+    val path = FIX_DIR + "/" + name
+    extern_name_collision_findings(LintUnit(path, file_read(path)))
+
+describe "extern_simple_name_collision lint":
+    """A bare name must not resolve to both an extern fn and a Simple fn."""
+
+    it "is present once in the static rule table":
+        step("Count rows named extern_simple_name_collision")
+        var n = 0
+        for rule in static_lint_rule_table():
+            if rule.id() == "extern_simple_name_collision":
+                n = n + 1
+        expect(n).to_equal(1)
+
+    it "reports a local Simple fn that collides with a glob-imported extern":
+        step("Lint glob_vs_local.spl")
+        val fs = _lint("glob_vs_local.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].code).to_equal("extern_simple_name_collision")
+        expect(fs[0].level).to_equal(StaticLintLevel.Deny)
+        expect(fs[0].message.contains("getpid")).to_equal(true)
+        expect(fs[0].message.contains("abi.spl:2")).to_equal(true)
+        expect(fs[0].message.contains("glob_vs_local.spl:3")).to_equal(true)
+        expect(fs[0].message.contains("use abi.*")).to_equal(true)
+
+    it "reports an explicit Simple import next to a glob-imported extern":
+        step("Lint glob_vs_explicit.spl")
+        val fs = _lint("glob_vs_explicit.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].message.contains("abi.spl:2")).to_equal(true)
+        expect(fs[0].message.contains("simple_pid.spl:2")).to_equal(true)
+        expect(fs[0].message.contains("use simple_pid.{{getpid")).to_equal(true)
+
+    it "follows a hub re-export to the extern":
+        step("Lint hub_vs_explicit.spl")
+        val fs = _lint("hub_vs_explicit.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].message.contains("abi.spl:2")).to_equal(true)
+        expect(fs[0].message.contains("use hub.*")).to_equal(true)
+        expect(fs[0].message.contains("simple_pid.spl:2")).to_equal(true)
+        expect(fs[0].line_num).to_equal(1)
+
+    it "reports a local extern that collides with a glob-imported Simple fn":
+        step("Lint local_extern_vs_glob.spl")
+        val fs = _lint("local_extern_vs_glob.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].message.contains("local_extern_vs_glob.spl:3")).to_equal(true)
+        expect(fs[0].message.contains("simple_pid.spl:2")).to_equal(true)
+
+    it "reads multi-line brace and paren import lists":
+        step("Lint multiline_vs_glob.spl and paren_vs_glob.spl")
+        expect(_lint("multiline_vs_glob.spl").len()).to_equal(1)
+        expect(_lint("paren_vs_glob.spl").len()).to_equal(1)
+
+    it "stays clean for an extern alone or a Simple fn alone":
+        step("Lint extern_only and simple_only")
+        expect(_lint("extern_only.spl").len()).to_equal(0)
+        expect(_lint("simple_only.spl").len()).to_equal(0)
+
+    it "ignores an extern its module does not export":
+        step("Lint private_extern.spl")
+        expect(_lint("private_extern.spl").len()).to_equal(0)
+
+
+    it "terminates and stays clean on an unresolvable import":
+        step("Lint a source whose glob import does not resolve")
+        val src = "use no_such_mod_xyz.*\nfn getpid() -> i64:\n    1\n"
+        expect(extern_name_collision_findings(LintUnit(FIX_DIR + "/x.spl", src)).len()).to_equal(0)
+
+describe "extern_simple_name_collision: program-unit binding":
+    """A call to an extern binds a same-named Simple fn co-compiled anywhere in the unit."""
+
+    it "flags the PR #13332 fixture at its entry point, naming the call site":
+        step("Lint pr13332/main.spl (verbatim copy of test/fixtures/jit_glob_extern_reexport)")
+        val fs = _lint("pr13332/main.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].code).to_equal("extern_simple_name_collision")
+        expect(fs[0].level).to_equal(StaticLintLevel.Deny)
+        expect(fs[0].message.contains("pr13332/user.spl:5")).to_equal(true)
+        expect(fs[0].message.contains("pr13332/abi.spl:3")).to_equal(true)
+        expect(fs[0].message.contains("pr13332/wrap_a.spl:2")).to_equal(true)
+        expect(fs[0].line_num).to_equal(1)
+
+    it "flags an aliased Simple import":
+        step("Lint unit_main.spl and aliased.spl")
+        expect(_lint("unit_main.spl").len()).to_equal(1)
+        expect(_lint("aliased.spl").len()).to_equal(1)
+
+    it "flags a Simple fn that is loaded but never imported":
+        step("Lint unit_loaded_main.spl (other_mod has a private getpid)")
+        val fs = _lint("unit_loaded_main.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].message.contains("other_mod.spl:2")).to_equal(true)
+
+    it "flags a caller that declares the extern itself":
+        step("Lint unit_local_extern_main.spl")
+        val fs = _lint("unit_local_extern_main.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].message.contains("unit_local_extern_user.spl:4")).to_equal(true)
+
+    it "reads an import indented under @when":
+        step("Lint when_indented.spl")
+        expect(_lint("when_indented.spl").len()).to_equal(1)
+
+    it "stays clean when the extern is never called, or the Simple fn is out of the unit":
+        step("Lint unit_uncalled, unit_user, simple_pid and method_only")
+        expect(_lint("unit_uncalled.spl").len()).to_equal(0)
+        expect(_lint("unit_user.spl").len()).to_equal(0)
+        expect(_lint("pr13332/user.spl").len()).to_equal(0)
+        expect(_lint("simple_pid.spl").len()).to_equal(0)
+        expect(_lint("method_only.spl").len()).to_equal(0)
+
+describe "extern_simple_name_collision: what the unit loads":
+    """Modules are read the way the driver's closure scan reads them."""
+
+    it "reports at the minimal joining module, not at its importers":
+        step("Lint unit_join.spl and outer.spl")
+        expect(_lint("unit_join.spl").len()).to_equal(1)
+        expect(_lint("outer.spl").len()).to_equal(0)
+
+    it "drops an import in an inactive @when branch and keeps an active one":
+        step("Lint when_windows_gated.spl and when_unix_active.spl on a unix host")
+        expect(_lint("when_windows_gated.spl").len()).to_equal(0)
+        expect(_lint("when_unix_active.spl").len()).to_equal(1)
+
+    it "follows an `export m.*` re-export written without `use`":
+        step("Lint hub_star_vs_local.spl")
+        expect(_lint("hub_star_vs_local.spl").len()).to_equal(1)
+
+    it "treats `mod x` as loading module x":
+        step("Lint mod_loader.spl")
+        expect(_lint("mod_loader.spl").len()).to_equal(1)

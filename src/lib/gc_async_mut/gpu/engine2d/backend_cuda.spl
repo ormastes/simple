@@ -28,6 +28,9 @@ use std.gpu.engine2d.helpers_text.{text_transparent_blit_buffer}
 use std.gpu.engine2d.backend_emu.{emu_draw_gradient_rect}
 use std.gc_async_mut.text_layout.font_renderer.{FontRenderBatch, font_render_batch_atlas_owner_identity}
 use std.gc_async_mut.gpu.engine2d_host_clock.{time_now_unix_micros}
+use std.nogc_sync_mut.gpu.engine2d.sffi_dispatch.{gpu_sffi_uses_interpreter_array_abi}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_copy_u32_into}
+use std.nogc_sync_mut.sffi.host_heap.{heap_release_sole_u32_array}
 
 extern fn rt_alloc(size: i64) -> i64
 extern fn rt_free(ptr: i64)
@@ -390,26 +393,55 @@ fn _cuda_2d_run_self_test(session: CudaSession, module: i64, device_name: text) 
 var _SHARED_CUDA_SESSION: CudaSession? = None
 var _CUDA_SELF_TEST_PASSED: bool = false
 var _CUDA_SELF_TEST_DEVICE_NAME: text = ""
+var _CUDA_SHARED_SESSION_ERROR: text = ""
+var _CUDA_SHARED_SESSION_MODULE_FAILED: bool = false
 
 fn cuda_shared_session() -> CudaSession:
-    """Process-global CUDA context + compiled PTX modules (singleton)."""
+    """Process-global CUDA context + compiled PTX modules (singleton). Makes ONE
+    cuCtxCreate attempt: used by probes, auto-selection and dispatch."""
+    _cuda_shared_session(false)
+
+fn cuda_shared_session_with_retry() -> CudaSession:
+    """cuda_shared_session() for an explicitly requested CUDA lane: a transient
+    CUDA_ERROR_OUT_OF_MEMORY is retried under the process-wide budget."""
+    _cuda_shared_session(true)
+
+fn _cuda_shared_session(retry: bool) -> CudaSession:
     if _SHARED_CUDA_SESSION.?:
         var existing = _SHARED_CUDA_SESSION.unwrap()
         if existing.is_valid() and existing.module_cache != 0:
             existing.activate()
             return existing
     var s = CudaSession.create()
-    val status = s.init()
-    if status == CUDA_SUCCESS and s.is_valid():
-        val m = s.load_module(cuda_2d_ptx_source())
-        if m > 0:
-            s.module_cache = m
-            s.ensure_ext_module(cuda_2d_ext_ptx_source())
-            s.retain()
-            _SHARED_CUDA_SESSION = Some(s)
+    val status = if retry: s.init_with_retry() else: s.init()
+    if status != CUDA_SUCCESS or not s.is_valid():
+        _CUDA_SHARED_SESSION_ERROR = "CUDA context creation failed: " + s.init_failure_text()
+        _CUDA_SHARED_SESSION_MODULE_FAILED = false
+        return s
+    val m = s.load_module(cuda_2d_ptx_source())
+    if m <= 0:
+        _CUDA_SHARED_SESSION_ERROR = "CUDA 2D PTX module load failed (rc {m})"
+        _CUDA_SHARED_SESSION_MODULE_FAILED = true
+        # Destroy the context rather than leak one per failed call.
+        s.release()
+        return s
+    s.module_cache = m
+    s.ensure_ext_module(cuda_2d_ext_ptx_source())
+    s.retain()
+    _SHARED_CUDA_SESSION = Some(s)
+    _CUDA_SHARED_SESSION_ERROR = ""
+    _CUDA_SHARED_SESSION_MODULE_FAILED = false
     s
 
+fn cuda_shared_session_error() -> text:
+    """Why the last cuda_shared_session() call returned an invalid session."""
+    _CUDA_SHARED_SESSION_ERROR
+
 fn probe_cuda_2d() -> BackendProbeResult:
+    """The caller named CUDA: a transient context OOM is retried."""
+    _probe_cuda_2d(true)
+
+fn _probe_cuda_2d(ctx_retry: bool) -> BackendProbeResult:
     if _CUDA_SELF_TEST_PASSED and _SHARED_CUDA_SESSION.?:
         val s = _SHARED_CUDA_SESSION.unwrap()
         if s.is_valid() and s.module_cache != 0:
@@ -433,12 +465,12 @@ fn probe_cuda_2d() -> BackendProbeResult:
         no_device.feature_gate = "cuda-device-unavailable"
         no_device.shader_format = "ptx"
         return no_device
-    var session = cuda_shared_session()
+    var session = if ctx_retry: cuda_shared_session_with_retry() else: cuda_shared_session()
     if not session.is_valid():
-        return _cuda_context_failure("CUDA context creation failed before 2D render kernel load")
+        if _CUDA_SHARED_SESSION_MODULE_FAILED:
+            return _cuda_2d_kernel_gap(cuda_device_name(0))
+        return _cuda_context_failure(_CUDA_SHARED_SESSION_ERROR + " (before 2D render kernel load)")
     val device_name = cuda_device_name(0)
-    if session.module_cache == 0:
-        return _cuda_2d_kernel_gap(device_name)
     val self_test = _cuda_2d_run_self_test(session, session.module_cache, device_name)
     if backend_probe_initialized(self_test):
         _CUDA_SELF_TEST_PASSED = true
@@ -500,6 +532,7 @@ class CudaBackend:
     device_current: bool
     mirror_current: bool
     last_probe: BackendProbeResult
+    ctx_retry: bool   # caller named CUDA: retry a transient cuCtxCreate OOM; candidate-iterating auto probes set false
 
     static fn create() -> CudaBackend:
         CudaBackend(
@@ -543,7 +576,8 @@ class CudaBackend:
             completion_unknown: false,
             device_current: false,
             mirror_current: true,
-            last_probe: BackendProbeResult.unavailable("cuda", "not probed")
+            last_probe: BackendProbeResult.unavailable("cuda", "not probed"),
+            ctx_retry: true
         )
 
     me init_with_session(width: i32, height: i32, session: CudaSession) -> bool:
@@ -803,14 +837,24 @@ class CudaBackend:
             return false
         if not self._ensure_mirror_current():
             return false
+        # `pixels` is a fresh `_sw_snapshot_buffer` copy of the mirror that
+        # only this function holds; `_write_u32_pixels_to_host` copies it to
+        # the staging buffer and keeps nothing. Release it on every exit, or
+        # the JIT keeps one frame per upload (cuda_mirror_scratch_memory_spec).
         val pixels = self.mirror.read_pixels()
         val expected_pixels = self.w * self.h
         if pixels.len() != expected_pixels:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(pixels)
             return false
         val host_pixels = cuda_backend_alloc(self.framebuffer_bytes)
         if host_pixels == 0:
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(pixels)
             return false
         _write_u32_pixels_to_host(host_pixels, pixels, expected_pixels)
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(pixels)
         val upload_rc = cuda_memcpy_htod(self.d_framebuffer, host_pixels, self.framebuffer_bytes)
         cuda_backend_free(host_pixels, self.framebuffer_bytes)
         if upload_rc == CUDA_SUCCESS:
@@ -834,16 +878,41 @@ class CudaBackend:
         if cuda_memcpy_dtoh(self.readback_ptr, self.d_framebuffer, self.framebuffer_bytes) != CUDA_SUCCESS:
             return false
         val pixels = _read_u32_pixels_from_host(self.readback_ptr, self.w * self.h)
-        if pixels.len() != self.w * self.h:
+        val stored = self._store_mirror(pixels)
+        # `pixels` is this function's own download; the mirror holds a copy.
+        unsafe(capabilities: [ffi]):
+            heap_release_sole_u32_array(pixels)
+        if not stored:
             return false
-        self.mirror.w = self.w
-        self.mirror.h = self.h
-        self.mirror.initialized = true
-        self.mirror.buf = pixels
         self.mirror_initialized = true
         self.mirror_current = true
         self.mirror_downloads = self.mirror_downloads + 1
         true
+
+    # Host-mirror ownership, as on Vulkan (`VulkanBackend._store_host_mirror`):
+    # `self.mirror.buf` is PRIVATE to the backend and the pixels of an
+    # `Engine2DReadback` belong to the caller, so the two are never one array.
+    # The interpreter binds an array by value, so there a plain bind is already
+    # a private copy. Compiled lanes lower `self.mirror.buf = pixels` to a full
+    # `rt_array_copy` into a fresh array and never free the previous mirror:
+    # one leaked frame per readback (64,800 KB at 3840x2160,
+    # doc/10_metrics/ui/gpu_offload/4k_sweep_2026-12-01.md), so they refresh
+    # the existing mirror with one native slot copy instead.
+    me _store_mirror(pixels: [u32]) -> bool:
+        """Make the mirror hold `pixels` (a full surface) without sharing the
+        array with its owner. False leaves the mirror unusable."""
+        val total = self.w * self.h
+        if pixels.len() != total:
+            return false
+        self.mirror.w = self.w
+        self.mirror.h = self.h
+        self.mirror.initialized = true
+        if gpu_sffi_uses_interpreter_array_abi():
+            self.mirror.buf = pixels
+            return true
+        if self.mirror.buf.len() != total:
+            self.mirror.buf = [0u32; total]
+        vulkan_sffi_copy_u32_into(self.mirror.buf, pixels, total)
 
     me _ensure_device_current() -> bool:
         if self.device_current:
@@ -1209,13 +1278,14 @@ impl RenderBackend for CudaBackend:
         "cuda"
 
     me init(width: i32, height: i32) -> bool:
-        self.last_probe = probe_cuda_2d()
+        # ctx_retry: false only for candidate-iterating auto probes.
+        self.last_probe = _probe_cuda_2d(self.ctx_retry)
         if not backend_probe_initialized(self.last_probe):
             self.initialized = false
             return false
         var session = cuda_shared_session()
         if not session.is_valid():
-            self.last_probe = _cuda_context_failure("CUDA shared session initialization failed")
+            self.last_probe = _cuda_context_failure("CUDA shared session initialization failed: " + cuda_shared_session_error())
             self.initialized = false
             return false
         if not self.init_with_session(width, height, session):
@@ -1577,12 +1647,13 @@ impl RenderBackend for CudaBackend:
             val rc = cuda_memcpy_dtoh(self.readback_ptr, self.d_framebuffer, self.framebuffer_bytes)
             if rc == CUDA_SUCCESS:
                 val pixels = _read_u32_pixels_from_host(self.readback_ptr, self.w * self.h)
-                self.mirror.w = self.w
-                self.mirror.h = self.h
-                self.mirror.initialized = true
-                self.mirror.buf = pixels
-                self.mirror_initialized = true
-                self.mirror_current = true
+                # The fresh download goes to the caller; the mirror gets a copy.
+                # A failed refresh only means the next host op downloads again.
+                if self._store_mirror(pixels):
+                    self.mirror_initialized = true
+                    self.mirror_current = true
+                else:
+                    self.mirror_current = false
                 if self.cpu_fallback_used:
                     return _cuda_readback(pixels, "cpu_fallback", 0, 0, with_checksum)
                 val device_identity = cuda_device_identity(self.session.device)
@@ -1630,6 +1701,13 @@ impl RenderBackend for CudaBackend:
                         cropped.write_span(full.pixels, _i64(row) * _i64(width) + _i64(c0),
                             _i64(sy) * _i64(self.w) + _i64(x + c0), _i64(c1 - c0))
                     row = row + 1
+            # `full` is this crop's own scratch: a fresh device download (the
+            # mirror refresh copies slots, never takes the array), a mirror
+            # `_sw_snapshot_buffer`, or a fresh blank; the crop copies spans
+            # out of it. Release it, or the JIT keeps one frame per off-surface
+            # region read (cuda_mirror_scratch_memory_spec).
+            unsafe(capabilities: [ffi]):
+                heap_release_sole_u32_array(full.pixels)
             return engine2d_readback_with_identity(cropped, full.source, full.backend_handle, full.device_identity)
         if self.session.sync() != CUDA_SUCCESS:
             self._quarantine_completion_unknown()
@@ -1659,5 +1737,5 @@ impl RenderBackend for CudaBackend:
     fn height() -> i32:
         self.h
 
-export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_region_readback_count, cuda_readback_checksum_count
+export cuda_2d_ptx_source, cuda_2d_ext_ptx_source, cuda_shared_session, cuda_shared_session_with_retry, cuda_shared_session_error, cuda_region_readback_count, cuda_readback_checksum_count
 export cuda_timing_enable, cuda_timing_reset, cuda_timing_table

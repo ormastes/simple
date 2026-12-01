@@ -1,0 +1,96 @@
+"""
+# Workspace Policy Evaluator Unit Specification
+
+Verifies the shared pure-Simple `FILE.md` + `config/workspace/policy.sdn` parser
+and O(K * D) ancestor-edge evaluator (G01, G03, G04, G05, SPipe bounded scope).
+"""
+
+use std.spec.{describe, it, expect}
+use std.common.workspace_policy.contracts.*
+use std.nogc_sync_mut.workspace_policy.evaluator.*
+
+val SAMPLE_ROOT_MANIFEST = """
+# Sample Root
+
+## Root Files
+
+| File/Directory | Description |
+|---|---|
+| `FILE.md` | This manifest — mentions `prose_fake.txt` and **bold_prose** |
+| `src` | Source directory |
+| `.spipe` | SPipe bounded exception |
+| `plugins` | Plugins directory |
+
+**No other files at root.**
+
+## Child Manifests
+
+| Path | Enforces |
+|---|---|
+| `src/FILE.md` | `src/` |
+| `plugins/FILE.md` | `plugins/` |
+"""
+
+val SAMPLE_SRC_MANIFEST = """
+# src/
+
+## Allowed Entries
+
+| Entry | Description |
+|---|---|
+| `app` | Apps — mentions `prose_child` |
+| `FILE.md` | Manifest |
+"""
+
+describe "workspace policy parser (G03/G04)":
+    it "parses only column 1 and ignores prose backticks and bold text":
+        val res = parse_root_manifest_entries(SAMPLE_ROOT_MANIFEST)
+        expect(res.is_ok()).to_equal(true)
+        val entries = res.unwrap()
+        expect(entries.contains("FILE.md")).to_equal(true)
+        expect(entries.contains("src")).to_equal(true)
+        expect(entries.contains("prose_fake.txt")).to_equal(false)
+        expect(entries.contains("bold_prose")).to_equal(false)
+
+    it "rejects duplicate declarations in a manifest":
+        val dup = "## Root Files\n| File/Directory | Desc |\n|---|---|\n| `src` | a |\n| `src` | b |\n"
+        val res = parse_root_manifest_entries(dup)
+        expect(res.is_err()).to_equal(true)
+
+    it "rejects path-escaping child manifest links":
+        val esc = "## Child Manifests\n| Path | Enforces |\n|---|---|\n| `../outside/FILE.md` | bad |\n"
+        val res = parse_child_manifest_links(esc, "")
+        expect(res.is_err()).to_equal(true)
+
+describe "workspace policy path evaluator (G01/G05)":
+    it "rejects deep leaf under undeclared ancestor without scanning descendants":
+        val policy = WorkspacePolicy(
+            schema: WORKSPACE_POLICY_SCHEMA_V1,
+            policy_digest: "test",
+            allowed_roots: ["FILE.md", "src", ".spipe", "plugins"],
+            allowed_root_children: [],
+            manifest_dirs: ["src", "plugins"],
+            manifest_entries: ["src/app", "src/FILE.md", "plugins/spipe", "plugins/FILE.md"],
+            mutable_subtrees: [".simple/storage", "build"],
+            lock_exempt_roots: ["build"],
+            spipe_scopes: [".spipe", "plugins/spipe"],
+        )
+        val rogue = evaluate_workspace_path(policy, WorkspaceOperation.Create, "src/rogue/deep/file.spl")
+        match rogue:
+            case PolicyDecision.Deny(code, _): expect(code).to_equal("WRG003")
+            case _: expect(false).to_equal(true)
+
+        val undeclared_root = evaluate_workspace_path(policy, WorkspaceOperation.Create, "bootstrap/foo")
+        match undeclared_root:
+            case PolicyDecision.Deny(code, _): expect(code).to_equal("WRG001")
+            case _: expect(false).to_equal(true)
+
+        val spipe_ok = evaluate_workspace_path(policy, WorkspaceOperation.Write, ".spipe/run1/state.md")
+        match spipe_ok:
+            case PolicyDecision.Allow: expect(true).to_equal(true)
+            case _: expect(false).to_equal(true)
+
+        val plugins_bad = evaluate_workspace_path(policy, WorkspaceOperation.Create, "plugins/other/x.spl")
+        match plugins_bad:
+            case PolicyDecision.Deny(code, _): expect(code).to_equal("WRG003")
+            case _: expect(false).to_equal(true)

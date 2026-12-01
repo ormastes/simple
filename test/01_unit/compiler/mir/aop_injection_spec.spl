@@ -1,57 +1,418 @@
-# @cover src/compiler/50.mir/mir_aop_injection.spl 80%
-use std.spec
-use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo, JoinPointKind, WeavingDiagnostic}
-use compiler.mir.mir_aop_injection.{extract_mir_block_info, classify_mir_inst_kind, make_advice_call_inst}
-use compiler.mir.mir_instructions.{MirBlock, MirInst, MirInstKind, MirTerminator, MirOperand, MirOperandKind, MirFunction, MirSignature, BlockId, LocalId}
+"""
+# MIR AOP injection: where an advice call lands in a MIR function
+
+## Purpose and audience
+
+Purpose: document and pin `src/compiler/50.mir/mir_aop_injection.spl`, the
+pass that turns woven advice requests into real MIR `Call` instructions.
+An `AdviceCallInfo` (join-point kind, advice name, form, block and
+instruction coordinate) becomes a `StaticAspectPlacementV1`; the checked
+weave validates every placement against the ORIGINAL function before any
+rewrite, then inserts instruction advice in descending coordinate order,
+exit advice in source order, and entry advice last, so earlier coordinates
+never shift. Around/proceed is reserved and always refused. Field-access
+attribute sites (`get(...)`/`set(...)` selectors over `MirModule.attr_sites`)
+are collected into the same placements.
+
+Scope: static placement and insertion only. Selector matching belongs to
+`compiler.frontend.core.aop`, and lowering source to MIR is out of scope here.
+
+Audience: compiler engineers working on static AOP weaving and the AW-0
+aspect coverage gate, and reviewers who need to know which advice request
+is refused and where an accepted one is inserted.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/mir/aop_injection_spec.spl`.
+2. Measure decision/condition coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/dir_tldr_aspect.md
+Plan: doc/03_plan/compiler/aspect_cache/aspect_tldr_async_trace_plan.md (AW-0)
+Architecture: doc/04_architecture/compiler/aspect_dynload/typed_facet_pipeline_2026-08-22.md
+Design: doc/05_design/compiler/cache/aspect_tldr_async_trace.md
+
+## Assumptions and preconditions
+
+The advice requests come from the AOP weaver with coordinates that name the
+ORIGINAL, un-woven function; the function has a declared entry block. The
+pass is pure: it returns a new function and never mutates its input.
+
+## Compatibility and limitations
+
+Unsupported: around/proceed advice, and an error outcome at an instruction
+or error-edge join point; both fail with an `AOP-E-PLACEMENT` message and
+leave the function unchanged. Fixtures are hand-built MIR functions, not
+lowered source.
+
+## Verification guidance and troubleshooting
+
+A placement failure names its cause in the `Err` text. If an advice name
+appears in the wrong order, compare it with the descending-coordinate rule
+above: same-anchor advice keeps source order, and an after-insert at an
+anchor is applied before a before-insert at the same anchor.
+
+Requirement ids: REQ-AOP-MIRINJ-001 (classification and accounting),
+REQ-AOP-MIRINJ-002 (advice call to static placement), REQ-AOP-MIRINJ-003
+(checked insertion), REQ-AOP-MIRINJ-004 (field-access attribute sites).
+"""
+
+# @manual_section: MIR advice injection
+
+use std.spec.*
+use compiler.frontend.core.aop.{MirBlockInfo, InstructionInfo, WeavingResult, AdviceCallInfo,
+    JoinPointKind, AdviceForm, WeavingConfig, WeavingRule, WeavingDiagnostic}
+use compiler.mir.mir_aop_injection.{extract_mir_block_info, classify_mir_inst_kind, make_advice_call_inst,
+    aop_weave_accounting_reset, aop_weave_accounting_add, aop_advices_requested, aop_weave_count,
+    aspect_static_placement_v1, apply_weaving_result_checked_v1, apply_weaving_result,
+    AspectPlacementKindV1, StaticAspectPlacementV1, inject_before_advice, inject_around_advice,
+    mir_collect_attr_site_calls_v1, weave_mir_attr_sites_v1}
+use compiler.mir.mir_instructions.{MirModule, MirBlock, MirInst, MirInstKind, MirTerminator, MirOperand,
+    MirOperandKind, MirFunction, MirSignature, BlockId, LocalId}
 use compiler.mir.mir_types.{MirType, MirTypeKind, MirConstValue}
+use compiler.hir.hir_types.{SymbolId, HirAttrAccessV1, HirAttrAccessKindV1}
+use compiler.common.diagnostics.span.{Span}
 
-describe "MIR AOP Injection":
-    describe "classify_mir_inst_kind":
-        it "classifies Call as call":
-            val func_op = MirOperand(kind: MirOperandKind.Const(
-                MirConstValue.Str("test_fn"),
-                MirType(kind: MirTypeKind.FuncPtr(MirSignature(params: [], return_type: MirType.unit(), is_variadic: false)))
-            ))
-            val kind = MirInstKind.Call(nil, func_op, [])
-            expect(classify_mir_inst_kind(kind)).to_equal("call")
+fn nop() -> MirInst:
+    MirInst(kind: MirInstKind.Nop, span: None)
 
-        it "classifies Store as assignment":
-            val ptr = MirOperand(kind: MirOperandKind.Copy(LocalId(0)))
-            val value = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64()))
-            val kind = MirInstKind.Store(ptr, value)
-            expect(classify_mir_inst_kind(kind)).to_equal("assignment")
+fn local(n: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Copy(LocalId(n)))
 
-        it "classifies comparison BinOp as comparison":
-            val left = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(1), MirType.i64()))
-            val right = MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(2), MirType.i64()))
-            val kind = MirInstKind.BinOp(LocalId(0), MirBinOp.Eq, left, right)
-            expect(classify_mir_inst_kind(kind)).to_equal("comparison")
+fn int_const(n: i64) -> MirOperand:
+    MirOperand(kind: MirOperandKind.Const(MirConstValue.Int(n), MirType.i64()))
 
-    describe "make_advice_call_inst":
-        it "creates a valid MIR Call instruction":
-            val inst = make_advice_call_inst("my_advice")
-            match inst.kind:
-                case Call(dest, func, args):
-                    expect(dest).to_equal(nil)
-                    expect(args.len()).to_equal(0)
-                case _:
-                    fail("expected injected MIR call")
+fn get_field() -> MirInst:
+    MirInst(kind: MirInstKind.GetField(LocalId(0), local(1), 0), span: None)
 
-    describe "extract_mir_block_info":
-        it "converts empty block list":
-            val blocks: [MirBlock] = []
-            val infos = extract_mir_block_info(blocks)
-            expect(infos.len()).to_equal(0)
+fn set_field() -> MirInst:
+    MirInst(kind: MirInstKind.SetField(local(1), 0, int_const(7)), span: None)
 
-        it "converts block with instructions":
-            val inst = make_advice_call_inst("test_fn")
-            val block = MirBlock(
-                id: BlockId(0),
-                label: nil,
-                instructions: [inst],
-                terminator: MirTerminator.Ret(nil)
-            )
-            val infos = extract_mir_block_info([block])
-            expect(infos.len()).to_equal(1)
-            expect(infos[0].instruction_kinds.len()).to_equal(1)
-            expect(infos[0].instruction_kinds[0].kind_tag).to_equal("call")
+fn block(id: i64, insts: [MirInst], term: MirTerminator) -> MirBlock:
+    MirBlock(id: BlockId(id: id), label: None, instructions: insts, terminator: term)
+
+fn mir_fn(name: text, sym: i64, blocks: [MirBlock], entry: i64) -> MirFunction:
+    MirFunction(symbol: SymbolId(id: sym), name: name,
+        signature: MirSignature(params: [], return_type: MirType.unit(), is_variadic: false),
+        locals: [], blocks: blocks, entry_block: BlockId(id: entry), span: Span.empty(),
+        generic_params: [], is_generic_template: false, specialization_of: None, type_bindings: {})
+
+# Block 9 aborts, block 4 is the entry and returns; two original instructions.
+fn two_exit_fn() -> MirFunction:
+    mir_fn("target", 1, [block(9, [], MirTerminator.Abort("failed")),
+        block(4, [nop(), nop()], MirTerminator.Ret(None))], 4)
+
+fn names(b: MirBlock) -> [text]:
+    var out: [text] = []
+    for inst in b.instructions:
+        match inst.kind:
+            case MirInstKind.Call(_, callee, _):
+                match callee.kind:
+                    case MirOperandKind.Const(MirConstValue.Str(name), _): out.push(name)
+                    case _: out.push("unexpected-callee")
+            case _: out.push("original")
+    out
+
+fn call(kind: JoinPointKind, advice: text, form: AdviceForm, block_id: i64, index: i64) -> AdviceCallInfo:
+    AdviceCallInfo(join_point_kind: kind, advice_function: advice, form: form, block_id: block_id, instruction_index: index)
+
+fn placement(kind: AspectPlacementKindV1, advice: text, block_id: i64, index: i64, before: bool) -> StaticAspectPlacementV1:
+    StaticAspectPlacementV1(kind: kind, advice_function: advice, block_id: block_id, instruction_index: index, before: before)
+
+fn one(c: AdviceCallInfo) -> WeavingResult:
+    WeavingResult(join_points_woven: 1, advices_inserted: 1, advice_calls: [c], diagnostics: [])
+
+fn site(kind: HirAttrAccessKindV1, function: text) -> HirAttrAccessV1:
+    HirAttrAccessV1(site_id: "m:{function}@1", kind: kind, tree: "compiler.ast", class_name: "BinaryExprView",
+        attr: "op", function: function, span: Span.empty())
+
+fn field_rules() -> WeavingConfig:
+    WeavingConfig.from_rules([
+        WeavingRule(predicate_text: "get(BinaryExprView.op)", advice_function: "on_get", form: AdviceForm.Before, priority: 10),
+        WeavingRule(predicate_text: "set(BinaryExprView.op)", advice_function: "on_set", form: AdviceForm.AfterSuccess, priority: 5),
+        WeavingRule(predicate_text: "execution(* run_eval(..))", advice_function: "on_exec", form: AdviceForm.Before, priority: 1)])
+
+fn module_of(functions: [MirFunction], sites: [HirAttrAccessV1]) -> MirModule:
+    var fns: Dict<SymbolId, MirFunction> = {}
+    for f in functions: fns[f.symbol] = f
+    MirModule(name: "compiler.ast", functions: fns, statics: {}, constants: {}, types: {},
+        external_layout_traces: [], collection_plan_explanations: [], enum_semantic_declarations: [],
+        attr_sites: sites, initializer_plan_v1: None, xray_ring_wrap: false)
+
+describe "MIR advice injection: classification and accounting":
+    it "classifies calls, stores, field writes, comparisons and arithmetic for join-point matching":
+        # @req REQ-AOP-MIRINJ-001
+        step("Classify one instruction kind of each family")
+        val callee = make_advice_call_inst("f")
+        # @capture(exec): the tag of each instruction kind
+        step("Observe each family maps to its join-point tag")
+        expect(classify_mir_inst_kind(callee.kind)).to_equal("call")
+        expect(classify_mir_inst_kind(MirInstKind.Store(local(0), int_const(1)))).to_equal("assignment")
+        expect(classify_mir_inst_kind(set_field().kind)).to_equal("assignment")
+        expect(classify_mir_inst_kind(MirInstKind.BinOp(LocalId(0), MirBinOp.Eq, int_const(1), int_const(2)))).to_equal("comparison")
+        expect(classify_mir_inst_kind(MirInstKind.BinOp(LocalId(0), MirBinOp.Add, int_const(1), int_const(2)))).to_equal("arithmetic")
+        expect(classify_mir_inst_kind(MirInstKind.Nop)).to_equal("other")
+
+    it "builds a void advice call and describes blocks for the weaver":
+        # @req REQ-AOP-MIRINJ-001
+        step("Make an advice call and describe an empty and a one-instruction block list")
+        val inst = make_advice_call_inst("my_advice")
+        val infos = extract_mir_block_info([block(3, [inst, nop()], MirTerminator.Ret(None))])
+        # @capture(exec): call shape and block description
+        step("Observe the call has no destination and no arguments, and each instruction is described in order")
+        match inst.kind:
+            case MirInstKind.Call(dest, _, args):
+                expect(dest.is_none()).to_equal(true)
+                expect(args.len()).to_equal(0)  # oracle: advice functions are void -> void
+            case _:
+                fail("expected an injected MIR call")
+        expect(extract_mir_block_info([]).len()).to_equal(0)  # oracle: no blocks in, no descriptions out
+        expect(infos[0].id).to_equal(3)  # oracle: the block id given above
+        expect(infos[0].instruction_kinds[0].kind_tag).to_equal("call")
+        expect(infos[0].instruction_kinds[1].kind_tag).to_equal("other")
+
+    it "counts requested and woven advices for generation manifests":
+        # @req REQ-AOP-MIRINJ-001
+        step("Reset the accounting for three requested advices and record two weaves")
+        aop_weave_accounting_reset(3)
+        val fresh = aop_weave_count()
+        aop_weave_accounting_add(2)
+        aop_weave_accounting_add(1)
+        # @capture(exec): requested and woven counters
+        step("Observe the requested count and the accumulated woven count")
+        expect(fresh).to_equal(0)  # oracle: reset clears the woven count
+        expect(aop_advices_requested()).to_equal(3)  # oracle: the reset argument
+        expect(aop_weave_count()).to_equal(3)  # oracle: 2 + 1 recorded weaves
+
+describe "MIR advice injection: advice call to static placement":
+    it "maps execution advice to entry, success-exit and error-exit placements":
+        # @req REQ-AOP-MIRINJ-002
+        step("Convert before, after-success and after-error execution advice")
+        val b = aspect_static_placement_v1(call(JoinPointKind.Execution, "a", AdviceForm.Before, 0, 0)).unwrap()
+        val s = aspect_static_placement_v1(call(JoinPointKind.Execution, "a", AdviceForm.AfterSuccess, 0, 0)).unwrap()
+        val e = aspect_static_placement_v1(call(JoinPointKind.Execution, "a", AdviceForm.AfterError, 0, 0)).unwrap()
+        # @capture(exec): placement kinds
+        step("Observe one placement kind per form")
+        expect(b.kind == AspectPlacementKindV1.Before).to_equal(true)
+        expect(s.kind == AspectPlacementKindV1.AfterSuccess).to_equal(true)
+        expect(e.kind == AspectPlacementKindV1.AfterError).to_equal(true)
+
+    it "places call, assignment and field advice at the instruction, before or after it":
+        # @req REQ-AOP-MIRINJ-002
+        step("Convert before and after-success advice for every instruction join point")
+        var seen = 0
+        for kind in [JoinPointKind.FunctionCall, JoinPointKind.VariableAssignment, JoinPointKind.FieldGet, JoinPointKind.FieldSet]:
+            val before = aspect_static_placement_v1(call(kind, "a", AdviceForm.Before, 2, 1)).unwrap()
+            val after = aspect_static_placement_v1(call(kind, "a", AdviceForm.AfterSuccess, 2, 1)).unwrap()
+            # @capture(exec): instruction placement and its side
+            step("Observe both are instruction placements that keep the coordinate, differing only in side")
+            expect(before.kind == AspectPlacementKindV1.AtInstruction).to_equal(true)
+            expect(before.before).to_equal(true)
+            expect(after.before).to_equal(false)
+            expect(after.block_id).to_equal(2)  # oracle: the block coordinate given above
+            expect(after.instruction_index).to_equal(1)  # oracle: the instruction coordinate given above
+            seen = seen + 1
+        expect(seen).to_equal(4)  # oracle: four instruction join-point kinds were checked
+
+    it "rejects around advice, error outcomes at instructions, and unsupported join points":
+        # @req REQ-AOP-MIRINJ-002
+        step("Convert advice that has no static placement")
+        val around = aspect_static_placement_v1(call(JoinPointKind.Execution, "a", AdviceForm.Around, 0, 0))
+        val edge = aspect_static_placement_v1(call(JoinPointKind.Error, "a", AdviceForm.AfterError, 0, 0))
+        val decision = aspect_static_placement_v1(call(JoinPointKind.Decision, "a", AdviceForm.Before, 0, 0))
+        # @capture(exec): refusal messages
+        step("Observe each is refused with its own reason")
+        expect(around.unwrap_err()).to_contain("around/proceed is not implemented")
+        expect(edge.unwrap_err()).to_contain("instruction error edge is unavailable")
+        expect(decision.unwrap_err()).to_contain("unsupported join point")
+        for kind in [JoinPointKind.FunctionCall, JoinPointKind.VariableAssignment, JoinPointKind.FieldGet, JoinPointKind.FieldSet]:
+            expect(aspect_static_placement_v1(call(kind, "a", AdviceForm.AfterError, 0, 0)).unwrap_err()).to_contain("instruction error outcome is unavailable")
+
+describe "MIR advice injection: checked insertion":
+    it "inserts entry advice first, success advice before return and error advice before abort":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave before, after-success and after-error execution advice into a function with a return and an abort exit")
+        val result = WeavingResult(join_points_woven: 3, advices_inserted: 3, advice_calls: [
+            call(JoinPointKind.Execution, "before", AdviceForm.Before, 0, 0),
+            call(JoinPointKind.Execution, "success", AdviceForm.AfterSuccess, 0, 0),
+            call(JoinPointKind.Execution, "error", AdviceForm.AfterError, 0, 0)], diagnostics: [])
+        val woven = apply_weaving_result_checked_v1(two_exit_fn(), result).unwrap()
+        # @capture(exec): call order per block
+        step("Observe the abort block gets only the error advice and the entry block gets entry and success advice")
+        expect(names(woven.blocks[0])).to_equal(["error"])
+        expect(names(woven.blocks[1])).to_equal(["before", "original", "original", "success"])
+
+    it "keeps original instruction anchors and same-slot order across blocks":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave instruction advice at both instructions of the entry block and at the abort block")
+        val f = mir_fn("target", 1, [block(9, [nop()], MirTerminator.Abort("failed")),
+            block(4, [nop(), nop()], MirTerminator.Ret(None))], 4)
+        val result = WeavingResult(join_points_woven: 5, advices_inserted: 5, advice_calls: [
+            call(JoinPointKind.FunctionCall, "first", AdviceForm.Before, 4, 0),
+            call(JoinPointKind.FunctionCall, "second", AdviceForm.Before, 4, 0),
+            call(JoinPointKind.FunctionCall, "after", AdviceForm.AfterSuccess, 4, 0),
+            call(JoinPointKind.FunctionCall, "later", AdviceForm.Before, 4, 1),
+            call(JoinPointKind.VariableAssignment, "other_block", AdviceForm.AfterSuccess, 9, 0)], diagnostics: [])
+        val woven = apply_weaving_result(f, result)
+        # @capture(exec): call order per block
+        step("Observe every advice sits at its original anchor in source order")
+        expect(names(woven.blocks[0])).to_equal(["original", "other_block"])
+        expect(names(woven.blocks[1])).to_equal(["first", "second", "original", "after", "later", "original"])
+
+    it "refuses invalid coordinates, empty advice and a missing entry block before rewriting":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave advice at a missing instruction, a negative index, an unknown block, with an empty name, and before an absent entry")
+        val f = two_exit_fn()
+        val past = apply_weaving_result_checked_v1(f, one(call(JoinPointKind.FunctionCall, "a", AdviceForm.Before, 4, 2)))
+        val negative = apply_weaving_result_checked_v1(f, one(call(JoinPointKind.FunctionCall, "a", AdviceForm.Before, 4, -1)))
+        val unknown = apply_weaving_result_checked_v1(f, one(call(JoinPointKind.FunctionCall, "a", AdviceForm.Before, 7, 0)))
+        val empty = apply_weaving_result_checked_v1(f, one(call(JoinPointKind.Execution, "", AdviceForm.Before, 0, 0)))
+        val no_entry = mir_fn("target", 1, [block(9, [], MirTerminator.Ret(None))], 4)
+        val missing = apply_weaving_result_checked_v1(no_entry, one(call(JoinPointKind.Execution, "a", AdviceForm.Before, 0, 0)))
+        # @capture(exec): refusal messages and the untouched function
+        step("Observe every request is refused and the original function is unchanged")
+        expect(past.unwrap_err()).to_contain("invalid original instruction coordinate")
+        expect(negative.unwrap_err()).to_contain("invalid original instruction coordinate")
+        expect(unknown.unwrap_err()).to_contain("invalid original instruction coordinate")
+        expect(empty.unwrap_err()).to_contain("empty advice")
+        expect(missing.unwrap_err()).to_contain("missing entry block")
+        expect(names(f.blocks[1])).to_equal(["original", "original"])
+
+    it "applies each placement kind directly and refuses a hand-built around placement":
+        # @req REQ-AOP-MIRINJ-003
+        step("Apply instruction, success and error placements one at a time, then an around placement")
+        val f = two_exit_fn()
+        val at = placement(AspectPlacementKindV1.AtInstruction, "at", 4, 1, false).apply(f).unwrap()
+        val ok = placement(AspectPlacementKindV1.AfterSuccess, "ok", 0, 0, true).apply(f).unwrap()
+        val bad = placement(AspectPlacementKindV1.AfterError, "bad", 0, 0, true).apply(f).unwrap()
+        val around = placement(AspectPlacementKindV1.Around, "around", 0, 0, true).apply(f)
+        # @capture(exec): call order per placement
+        step("Observe each placement edits only its own blocks and around is refused")
+        expect(names(at.blocks[0])).to_equal([])
+        expect(names(at.blocks[1])).to_equal(["original", "original", "at"])
+        expect(names(ok.blocks[0])).to_equal([])
+        expect(names(bad.blocks[0])).to_equal(["bad"])
+        expect(names(bad.blocks[1])).to_equal(["original", "original"])
+        expect(around.unwrap_err()).to_contain("around/proceed is not implemented")
+
+    it "keeps the legacy entry helpers total on a function without blocks":
+        # @req REQ-AOP-MIRINJ-003
+        step("Run the legacy before and around helpers on an empty and on a two-block function")
+        val empty = mir_fn("empty", 2, [], 0)
+        val f = two_exit_fn()
+        val around = inject_around_advice(f, "pre")
+        # @capture(exec): blocks after each helper
+        step("Observe the empty function is returned unchanged and around pre-hooks the first block only")
+        expect(inject_before_advice(empty, "x").blocks.len()).to_equal(0)  # oracle: nothing to insert into
+        expect(inject_around_advice(empty, "x").blocks.len()).to_equal(0)  # oracle: nothing to insert into
+        expect(names(around.blocks[0])).to_equal(["pre"])
+        expect(names(around.blocks[1])).to_equal(["original", "original"])
+
+describe "MIR advice injection: field-access attribute sites":
+    it "turns read, write and read-modify-write sites into field advice at the matching instruction":
+        # @req REQ-AOP-MIRINJ-004
+        step("Collect advice for a read and a write site of run_eval, whose block reads then writes a field")
+        val f = mir_fn("run_eval", 1, [block(0, [nop(), get_field(), set_field()], MirTerminator.Ret(None))], 0)
+        val calls = mir_collect_attr_site_calls_v1(f, "compiler.ast",
+            [site(HirAttrAccessKindV1.Read, "run_eval"), site(HirAttrAccessKindV1.Write, "run_eval")], field_rules())
+        val rmw = mir_collect_attr_site_calls_v1(f, "compiler.ast", [site(HirAttrAccessKindV1.ReadModifyWrite, "run_eval")], field_rules())
+        # @capture(exec): advice calls and their coordinates
+        step("Observe get advice at the field read, set advice at the field write, and both for read-modify-write")
+        expect(calls.len()).to_equal(2)  # oracle: one get rule matches the read, one set rule the write
+        expect(calls[0].advice_function).to_equal("on_get")
+        expect(calls[0].join_point_kind).to_equal(JoinPointKind.FieldGet)
+        expect(calls[0].instruction_index).to_equal(1)  # oracle: the GetField is the second instruction
+        expect(calls[1].advice_function).to_equal("on_set")
+        expect(calls[1].join_point_kind).to_equal(JoinPointKind.FieldSet)
+        expect(calls[1].instruction_index).to_equal(2)  # oracle: the SetField is the third instruction
+        expect(rmw.len()).to_equal(2)  # oracle: a read-modify-write matches both field rules
+        expect(rmw[1].instruction_index).to_equal(2)  # oracle: the set side anchors on the SetField
+
+    it "skips disabled weaving, other functions, init sites and functions with no instruction":
+        # @req REQ-AOP-MIRINJ-004
+        step("Collect with weaving disabled, with no sites, for another function, for an init site, and for an empty block")
+        val f = mir_fn("run_eval", 1, [block(0, [nop()], MirTerminator.Ret(None))], 0)
+        val bare = mir_fn("run_eval", 1, [block(0, [], MirTerminator.Ret(None))], 0)
+        val read = [site(HirAttrAccessKindV1.Read, "run_eval")]
+        val fallback = mir_collect_attr_site_calls_v1(f, "compiler.ast", read, field_rules())
+        # @capture(exec): collected call counts
+        step("Observe nothing is collected except the first-instruction fallback")
+        expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", read, WeavingConfig.disabled()).len()).to_equal(0)  # oracle: weaving is off
+        expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", [], field_rules()).len()).to_equal(0)  # oracle: no sites
+        expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", [site(HirAttrAccessKindV1.Read, "other")], field_rules()).len()).to_equal(0)  # oracle: the site belongs to another function
+        expect(mir_collect_attr_site_calls_v1(f, "compiler.ast", [site(HirAttrAccessKindV1.Init, "run_eval")], field_rules()).len()).to_equal(0)  # oracle: init is not a field join point
+        expect(mir_collect_attr_site_calls_v1(bare, "compiler.ast", read, field_rules()).len()).to_equal(0)  # oracle: no instruction to anchor on
+        expect(fallback.len()).to_equal(1)  # oracle: only the get rule matches the read
+        expect(fallback[0].instruction_index).to_equal(0)  # oracle: no field read, so the first instruction anchors it
+
+    it "weaves a module's attribute sites, reports refused advice and leaves other functions alone":
+        # @req REQ-AOP-MIRINJ-004
+        step("Weave a module with one matching function and one function without sites, then one whose rule asks for an error outcome")
+        val hot = mir_fn("run_eval", 1, [block(0, [get_field()], MirTerminator.Ret(None))], 0)
+        val cold = mir_fn("idle", 2, [block(0, [nop()], MirTerminator.Ret(None))], 0)
+        val m = module_of([hot, cold], [site(HirAttrAccessKindV1.Read, "run_eval")])
+        val woven = weave_mir_attr_sites_v1(m, field_rules())
+        val bad_rules = WeavingConfig.from_rules([
+            WeavingRule(predicate_text: "get(BinaryExprView.op)", advice_function: "on_fail", form: AdviceForm.AfterError, priority: 1)])
+        val refused = weave_mir_attr_sites_v1(m, bad_rules)
+        val off = weave_mir_attr_sites_v1(m, WeavingConfig.disabled())
+        # @capture(exec): woven functions and diagnostics
+        step("Observe the matching function gains its advice, the refused one is reported and left unchanged")
+        expect(woven.1.len()).to_equal(0)  # oracle: every placement was valid
+        expect(names(woven.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["on_get", "original"])
+        expect(names(woven.0.functions[SymbolId(id: 2)].blocks[0])).to_equal(["original"])
+        expect(refused.1.len()).to_equal(1)  # oracle: one refused field placement
+        expect(names(refused.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
+        expect(off.1.len()).to_equal(0)  # oracle: disabled weaving reports nothing
+        expect(names(off.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
+
+describe "MIR advice injection: placement order and attribute-site edge cases":
+    it "orders instruction advice by block and coordinate whatever order the requests arrive in":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave advice listed against source order, within one block and across two blocks")
+        val f = mir_fn("target", 1, [block(9, [nop()], MirTerminator.Abort("failed")),
+            block(4, [nop(), nop()], MirTerminator.Ret(None))], 4)
+        val result = WeavingResult(join_points_woven: 4, advices_inserted: 4, advice_calls: [
+            call(JoinPointKind.FunctionCall, "late_in_entry", AdviceForm.Before, 4, 1),
+            call(JoinPointKind.FunctionCall, "early_in_entry", AdviceForm.Before, 4, 0),
+            call(JoinPointKind.FunctionCall, "in_abort", AdviceForm.Before, 9, 0),
+            call(JoinPointKind.FunctionCall, "in_entry_after", AdviceForm.Before, 4, 0)], diagnostics: [])
+        val woven = apply_weaving_result_checked_v1(f, result).unwrap()
+        # @capture(exec): call order per block
+        step("Observe each advice sits at its own anchor, and same-anchor advice keeps request order")
+        expect(names(woven.blocks[0])).to_equal(["in_abort", "original"])
+        expect(names(woven.blocks[1])).to_equal(["early_in_entry", "in_entry_after", "original", "late_in_entry", "original"])
+
+    it "collects nothing for a function without blocks and leaves a module without sites unchanged":
+        # @req REQ-AOP-MIRINJ-004
+        step("Collect for a read site of a function with no block, then weave a module that has no attribute sites")
+        val empty = mir_fn("run_eval", 1, [], 0)
+        val hot = mir_fn("run_eval", 1, [block(0, [get_field()], MirTerminator.Ret(None))], 0)
+        val no_block = mir_collect_attr_site_calls_v1(empty, "compiler.ast",
+            [site(HirAttrAccessKindV1.Read, "run_eval")], field_rules())
+        val untouched = weave_mir_attr_sites_v1(module_of([hot], []), field_rules())
+        # @capture(exec): collected calls and the untouched module
+        step("Observe no advice is collected, no diagnostic is raised and the function keeps its only instruction")
+        expect(no_block.len()).to_equal(0)  # oracle: there is no instruction to anchor on
+        expect(untouched.1.len()).to_equal(0)  # oracle: nothing to weave, nothing to refuse
+        expect(names(untouched.0.functions[SymbolId(id: 1)].blocks[0])).to_equal(["original"])
+
+    it "places an after-advice behind a before-advice of the same anchor whichever was requested first":
+        # @req REQ-AOP-MIRINJ-003
+        step("Weave an after-advice requested before a before-advice at one anchor, and two after-advices at another")
+        val f = mir_fn("target", 1, [block(4, [nop(), nop()], MirTerminator.Ret(None))], 4)
+        val mixed = WeavingResult(join_points_woven: 2, advices_inserted: 2, advice_calls: [
+            call(JoinPointKind.FunctionCall, "after_one", AdviceForm.AfterSuccess, 4, 0),
+            call(JoinPointKind.FunctionCall, "before_one", AdviceForm.Before, 4, 0)], diagnostics: [])
+        val both_after = WeavingResult(join_points_woven: 2, advices_inserted: 2, advice_calls: [
+            call(JoinPointKind.FunctionCall, "after_one", AdviceForm.AfterSuccess, 4, 1),
+            call(JoinPointKind.FunctionCall, "after_two", AdviceForm.AfterSuccess, 4, 1)], diagnostics: [])
+        val woven_mixed = apply_weaving_result_checked_v1(f, mixed).unwrap()
+        val woven_after = apply_weaving_result_checked_v1(f, both_after).unwrap()
+        # @capture(exec): call order per weave
+        step("Observe the before-advice precedes its instruction, the after-advices follow it in request order")
+        expect(names(woven_mixed.blocks[0])).to_equal(["before_one", "original", "after_one", "original"])
+        expect(names(woven_after.blocks[0])).to_equal(["original", "original", "after_one", "after_two"])

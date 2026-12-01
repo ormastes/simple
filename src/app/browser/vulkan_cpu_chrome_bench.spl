@@ -1,0 +1,1244 @@
+# Pure-Simple Browser Rendering Benchmark & Quality Comparator
+#
+# Measures identical HTML/CSS/JS fixtures across:
+#   1. Pure-Simple CPU-backed (simple_web_layout_render_html_software_result &
+#      Engine2D SoftwareBackend via simple_web_layout_render_html_engine2d_result)
+#   2. Pure-Simple Vulkan-backed (Engine2D VulkanBackend via
+#      simple_web_layout_render_html_engine2d_result(..., "vulkan"), verified
+#      readback_source == "device_readback" — fail-closed, never relabels CPU
+#      fallback pixels as "vulkan")
+#   3. Real Google Chrome headless (--headless=new --screenshot=...)
+#
+# Computes speed (cold / warm p50 / warm p95 ms, ratios) and rendering quality
+# (exact match %, mean channel delta, RMSE, PSNR dB, non-blank ink coverage),
+# writes a side-by-side comparison PNG, and outputs SDN by default (or --json).
+
+use std.io_runtime.{
+    env_get, cwd, dir_create_all, file_exists, file_read, file_read_bytes,
+    file_size, file_write, file_write_bytes, file_hash_sha256_or_empty,
+    process_run_bounded, remove_file_if_exists, time_now_unix_micros
+}
+use std.sffi.cli.{cli_get_args, cli_exit}
+use std.common.types.{Count, Length, Millis}
+use std.common.image.png_decode.{decode_png_to_argb, PngImage}
+use std.common.image.png_encode.{encode_argb_to_png}
+use std.common.ui.pixel_diff_core.{argb_channel_max_delta}
+use std.nogc_sync_mut.ui.compare_view_host.{compare_view_inspect}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_software_result,
+    simple_web_layout_software_pixels_presentable,
+    SimpleWebLayoutPixelResult
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_engine2d_result,
+    web_document_cache_drain,
+    web_draw_ir_engine_cache_drain
+}
+use std.gc_async_mut.gpu.engine2d.draw_ir_adv.{Engine2dDrawIrAdvResult}
+use app.ui.render.html.{html_page, html_escape, css_reset, css_dark_theme}
+use app.ui.render.css.{css_for_components}
+use std.common.encoding.utf8.{text_codepoints}
+use common.ui.glyph_bitmap_5x7.{glyph_index_for_char_code, glyph_row_bits}
+
+val DEFAULT_CHROME_BIN: text = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+val DEFAULT_COMPARE_PNG: text = "/Users/ormastes/.gemini/antigravity-cli/brain/e393f47f-b4fc-469c-9ddf-40a95660ebc6/simple_browser_vulkan_cpu_chrome_compare.png"
+val DEFAULT_SDN_OUT: text = "doc/08_tracking/perf/simple_browser_vulkan_cpu_chrome_compare.sdn"
+val DEFAULT_WORK_DIR: text = "build/browser_vk_chrome_compare"
+val CHROME_TIMEOUT_MS: i64 = 45000
+val CHROME_OUTPUT_LIMIT: i64 = 65536
+val TOLERANCE_DELTA: i32 = 8
+
+pub enum BenchOutputFormat:
+    Sdn
+    Json
+
+pub struct BenchViewport:
+    width: Length
+    height: Length
+
+pub struct BenchFixtureSpec:
+    name: text
+    html_path: text
+    html_inline: text
+
+pub struct BenchConfig:
+    viewport: BenchViewport
+    warmup_iters: Count
+    warm_iters: Count
+    chrome_iters: Count
+    chrome_bin: text
+    work_dir: text
+    compare_png_path: text
+    out_sdn_path: text
+    out_json_path: text
+    format: BenchOutputFormat
+
+pub struct PixelBufferInput:
+    label: text
+    width: Length
+    height: Length
+    pixels: [u32]
+
+pub struct QualityCompareMetrics:
+    vulkan_vs_cpu_e2d_exact_pct: text
+    vulkan_vs_cpu_sw_exact_pct: text
+    vulkan_vs_chrome_mean_delta: text
+    vulkan_vs_chrome_rmse: text
+    vulkan_vs_chrome_psnr_db: text
+    vulkan_vs_chrome_tol8_pct: text
+    cpu_e2d_vs_chrome_mean_delta: text
+    cpu_e2d_vs_chrome_rmse: text
+    cpu_e2d_vs_chrome_psnr_db: text
+    cpu_e2d_vs_chrome_tol8_pct: text
+    cpu_sw_vs_chrome_mean_delta: text
+    cpu_sw_vs_chrome_rmse: text
+    cpu_sw_vs_chrome_psnr_db: text
+    cpu_sw_vs_chrome_tol8_pct: text
+    cpu_sw_ink_pct: text
+    cpu_e2d_ink_pct: text
+    vulkan_ink_pct: text
+    chrome_ink_pct: text
+
+pub struct ComparePanelInput:
+    fixture_name: text
+    width: Length
+    height: Length
+    cpu_pixels: [u32]
+    vulkan_pixels: [u32]
+    chrome_pixels: [u32]
+
+pub struct EncodedCompareImage:
+    width: Length
+    height: Length
+    png_bytes: [u8]
+    sha256: text
+
+pub struct FixtureBenchReport:
+    fixture: text
+    status: text
+    source: text
+    error_msg: text
+    width: Length
+    height: Length
+    cpu_sw_cold_ms: text
+    cpu_sw_warm_p50_ms: text
+    cpu_sw_warm_p95_ms: text
+    cpu_e2d_cold_ms: text
+    cpu_e2d_warm_p50_ms: text
+    cpu_e2d_warm_p95_ms: text
+    vulkan_cold_ms: text
+    vulkan_warm_p50_ms: text
+    vulkan_warm_p95_ms: text
+    chrome_cold_ms: text
+    chrome_warm_p50_ms: text
+    chrome_warm_p95_ms: text
+    vulkan_vs_chrome_ratio: text
+    cpu_e2d_vs_vulkan_ratio: text
+    cpu_sw_vs_vulkan_ratio: text
+    vulkan_backend: text
+    vulkan_readback_source: text
+    vulkan_device_identity: text
+    vulkan_backend_handle: text
+    cpu_png_sha256: text
+    vulkan_png_sha256: text
+    chrome_png_sha256: text
+    quality: QualityCompareMetrics
+
+pub struct BenchReport:
+    status: text
+    source: text
+    error_msg: text
+    host_os: text
+    host_arch: text
+    viewport_w: Length
+    viewport_h: Length
+    warmup_iters: Count
+    warm_iters: Count
+    chrome_iters: Count
+    compare_png_path: text
+    compare_png_sha256: text
+    fixtures: [FixtureBenchReport]
+
+struct _ChromeRunResult:
+    ok: bool
+    error_msg: text
+    cold_ms: f64
+    warm_p50_ms: f64
+    warm_p95_ms: f64
+    png_path: text
+    png_sha256: text
+    pixels: [u32]
+
+struct _BackendTimingRun:
+    ok: bool
+    error_msg: text
+    cold_ms: f64
+    warm_p50_ms: f64
+    warm_p95_ms: f64
+    pixels: [u32]
+    selected_backend: text
+    readback_source: text
+    device_identity: i64
+    backend_handle: i64
+
+fn _abs_f64(x: f64) -> f64:
+    if x < 0.0: 0.0 - x else: x
+
+fn _abs_i64(x: i64) -> i64:
+    if x < 0: 0 - x else: x
+
+fn _sqrt_f64(x: f64) -> f64:
+    if x <= 0.0:
+        return 0.0
+    var g = if x > 1.0: x * 0.5 else: 1.0
+    var i = 0
+    while i < 40:
+        val next = 0.5 * (g + x / g)
+        if _abs_f64(next - g) <= 1e-12 * (if next > 1.0: next else: 1.0):
+            return next
+        g = next
+        i = i + 1
+    g
+
+fn _ln_f64(x: f64) -> f64:
+    if x <= 0.0:
+        return -999.0
+    var v = x
+    var k: i64 = 0
+    while v > 1.5:
+        v = v / 2.718281828459045
+        k = k + 1
+    while v < 0.5:
+        v = v * 2.718281828459045
+        k = k - 1
+    # ln(v) via atanh series: 2 * sum_{n=0..} (t^(2n+1) / (2n+1)), t = (v-1)/(v+1)
+    val t = (v - 1.0) / (v + 1.0)
+    val t2 = t * t
+    var term = t
+    var sum = 0.0
+    var n = 1
+    while n <= 35:
+        sum = sum + term / n.to_f64()
+        term = term * t2
+        n = n + 2
+    k.to_f64() + 2.0 * sum
+
+fn _log10_f64(x: f64) -> f64:
+    _ln_f64(x) / 2.302585092994046
+
+fn _fmt_f64_2(v: f64) -> text:
+    if v < 0.0:
+        return "-" + _fmt_f64_2(0.0 - v)
+    val scaled = (v * 100.0 + 0.5).to_i64()
+    val whole = scaled / 100
+    val frac = scaled % 100
+    val frac_s = if frac < 10: "0" + frac.to_text() else: frac.to_text()
+    whole.to_text() + "." + frac_s
+
+fn _fmt_f64_3(v: f64) -> text:
+    if v < 0.0:
+        return "-" + _fmt_f64_3(0.0 - v)
+    val scaled = (v * 1000.0 + 0.5).to_i64()
+    val whole = scaled / 1000
+    val frac = scaled % 1000
+    val frac_s = if frac < 10: "00" + frac.to_text() elif frac < 100: "0" + frac.to_text() else: frac.to_text()
+    whole.to_text() + "." + frac_s
+
+fn _percentile_f64(values: [f64], pct: f64) -> f64:
+    val n = values.len()
+    if n == 0:
+        return 0.0
+    var sorted: [f64] = []
+    var i = 0
+    while i < n:
+        sorted.push(values[i])
+        i = i + 1
+    var j = 1
+    while j < sorted.len():
+        val key = sorted[j]
+        var k = j - 1
+        while k >= 0 and sorted[k] > key:
+            sorted[k + 1] = sorted[k]
+            k = k - 1
+        sorted[k + 1] = key
+        j = j + 1
+    val idx_f = pct / 100.0 * (n - 1).to_f64()
+    val lo = idx_f.floor().to_i64()
+    val hi = lo + 1
+    if hi >= n:
+        return sorted[lo]
+    val frac = idx_f - lo.to_f64()
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+
+fn _now_ms() -> f64:
+    time_now_unix_micros().to_f64() / 1000.0
+
+fn _abs_path(path: text) -> text:
+    if path.starts_with("/"):
+        return path
+    cwd() + "/" + path
+
+fn _browser_home_chrome_css() -> text:
+    var s = css_reset() + css_dark_theme() + css_for_components(["card"])
+    s = s + ".browser-container { max-width: 960px; margin: 16px auto; padding: 8px; }\n"
+    s = s + ".browser-tabstrip { display: flex; gap: 6px; padding: 6px 6px 0 6px; }\n"
+    s = s + ".browser-tab { padding: 8px 16px; background: #161b22; border: 1px solid #30363d; border-bottom: none; border-radius: 6px 6px 0 0; font-size: 13px; color: #8b949e; }\n"
+    s = s + ".browser-tab.active { color: #58a6ff; background: #1f2937; }\n"
+    s = s + ".browser-chrome { display: flex; align-items: center; gap: 10px; background: #161b22; border: 1px solid #30363d; border-radius: 0 8px 8px 8px; padding: 10px 14px; margin-bottom: 14px; }\n"
+    s = s + ".browser-nav-btn { color: #8b949e; font-family: monospace; font-size: 14px; padding: 2px 6px; background: #0d1117; border: 1px solid #30363d; border-radius: 4px; }\n"
+    s = s + ".browser-address { flex: 1; background: #0d1117; border: 1px solid #30363d; border-radius: 14px; padding: 6px 14px; font-family: monospace; font-size: 13px; color: #c9d1d9; }\n"
+    s = s + ".browser-viewport { background: #ffffff; border: 2px solid #30363d; border-radius: 8px; padding: 28px; min-height: 220px; }\n"
+    s = s + ".browser-page-title { font-size: 24px; color: #0b1f33; margin: 0 0 10px 0; }\n"
+    s = s + ".browser-page-lede { font-size: 14px; color: #33475b; margin: 0 0 18px 0; }\n"
+    s = s + ".browser-cards { display: flex; gap: 12px; }\n"
+    s = s + ".browser-mini-card { flex: 1; background: #f3f6fa; border: 1px solid #d0d7de; border-radius: 6px; padding: 14px; }\n"
+    s = s + ".browser-mini-card h3 { font-size: 15px; color: #0969da; margin: 0 0 6px 0; }\n"
+    s = s + ".browser-mini-card p { font-size: 12px; color: #424a53; margin: 0; }\n"
+    s = s + ".browser-render-proof { font-size: 11px; color: #8b949e; padding: 8px 12px; }\n"
+    s
+
+pub fn build_browser_home_chrome_html() -> text:
+    """Build deterministic Simple Browser home + chrome HTML shared across CPU, Vulkan, and Chrome."""
+    var body = ""
+    body = body + "<div class=\"browser-container\">\n"
+    body = body + "  <div class=\"browser-tabstrip\">\n"
+    body = body + "    <div class=\"browser-tab active\">Simple Browser</div>\n"
+    body = body + "    <div class=\"browser-tab\">Vulkan Bench</div>\n"
+    body = body + "  </div>\n"
+    body = body + "  <div class=\"browser-chrome\">\n"
+    body = body + "    <span class=\"browser-nav-btn\">&lt;</span>\n"
+    body = body + "    <span class=\"browser-nav-btn\">&gt;</span>\n"
+    body = body + "    <span class=\"browser-nav-btn\">R</span>\n"
+    body = body + "    <div class=\"browser-address\">simple://home</div>\n"
+    body = body + "  </div>\n"
+    body = body + "  <div class=\"browser-viewport\">\n"
+    body = body + "    <div class=\"browser-page\">\n"
+    body = body + "      <h1 class=\"browser-page-title\">Hello, World!</h1>\n"
+    body = body + "      <p class=\"browser-page-lede\">Welcome to Simple Browser — GPU-composited HTML/CSS surface.</p>\n"
+    body = body + "      <div class=\"browser-cards\">\n"
+    body = body + "        <div class=\"browser-mini-card\"><h3>Layout</h3><p>Flexbox and block formatting context.</p></div>\n"
+    body = body + "        <div class=\"browser-mini-card\"><h3>Vulkan</h3><p>MoltenVK compute shader rasterization.</p></div>\n"
+    body = body + "        <div class=\"browser-mini-card\"><h3>Parity</h3><p>Cross-backend pixel verification.</p></div>\n"
+    body = body + "      </div>\n"
+    body = body + "    </div>\n"
+    body = body + "  </div>\n"
+    body = body + "  <div class=\"browser-render-proof\">Simple Browser Chrome Fixture (simple://home)</div>\n"
+    body = body + "</div>\n"
+    html_page("Simple Browser", _browser_home_chrome_css(), body)
+
+pub fn default_bench_fixtures() -> [BenchFixtureSpec]:
+    """Return the four canonical comparison fixtures."""
+    [
+        BenchFixtureSpec(
+            name: "static_page",
+            html_path: "test/05_perf/web_render_chrome/fixtures/static_page.html",
+            html_inline: ""
+        ),
+        BenchFixtureSpec(
+            name: "layout_stress",
+            html_path: "test/05_perf/web_render_chrome/fixtures/layout_stress.html",
+            html_inline: ""
+        ),
+        BenchFixtureSpec(
+            name: "paint_heavy",
+            html_path: "test/05_perf/web_render_chrome/fixtures/paint_heavy.html",
+            html_inline: ""
+        ),
+        BenchFixtureSpec(
+            name: "browser_home_chrome",
+            html_path: "",
+            html_inline: build_browser_home_chrome_html()
+        )
+    ]
+
+pub fn default_bench_config() -> BenchConfig:
+    val env_chrome = env_get("CHROME_BIN")
+    val chrome_bin = if env_chrome != "": env_chrome else: DEFAULT_CHROME_BIN
+    BenchConfig(
+        viewport: BenchViewport(width: Length(value: 1280), height: Length(value: 720)),
+        warmup_iters: Count(value: 1),
+        warm_iters: Count(value: 5),
+        chrome_iters: Count(value: 3),
+        chrome_bin: chrome_bin,
+        work_dir: DEFAULT_WORK_DIR,
+        compare_png_path: DEFAULT_COMPARE_PNG,
+        out_sdn_path: DEFAULT_SDN_OUT,
+        out_json_path: "",
+        format: BenchOutputFormat.Sdn
+    )
+
+struct _ResolvedFixture:
+    html: text
+    html_path: text
+
+fn _resolve_fixture_html(spec: BenchFixtureSpec, materialized_dir: text) -> Result<_ResolvedFixture, text>:
+    if spec.html_inline != "":
+        val out_html = materialized_dir + "/" + spec.name + ".html"
+        if not file_write(out_html, spec.html_inline):
+            return Err("failed to write materialized HTML: " + out_html)
+        return Ok(_ResolvedFixture(html: spec.html_inline, html_path: out_html))
+    if not file_exists(spec.html_path):
+        return Err("missing fixture HTML: " + spec.html_path)
+    val html = file_read(spec.html_path)
+    if html.len() == 0:
+        return Err("empty fixture HTML: " + spec.html_path)
+    Ok(_ResolvedFixture(html: html, html_path: spec.html_path))
+
+fn _check_vulkan_result_honest(res: Engine2dDrawIrAdvResult, expected_pixels: i64) -> text:
+    if res.selected_backend != "vulkan":
+        return "vulkan-not-selected: selected_backend=" + res.selected_backend + " fallback_reason=" + res.fallback_reason
+    if res.fallback_required:
+        return "vulkan-fallback-required: " + res.fallback_reason
+    if res.readback_source != "device_readback":
+        return "vulkan-not-device-readback: readback_source=" + res.readback_source + " selected_backend=" + res.selected_backend + " fallback_reason=" + res.fallback_reason
+    if res.device_identity == 0 or res.backend_handle <= 0:
+        return "vulkan-missing-device-identity: identity=" + res.device_identity.to_text() + " handle=" + res.backend_handle.to_text()
+    if res.pixels.len() != expected_pixels:
+        return "vulkan-pixel-count-mismatch: got=" + res.pixels.len().to_text() + " expected=" + expected_pixels.to_text()
+    if res.skipped_command_count > 0:
+        return "vulkan-skipped-commands: skipped=" + res.skipped_command_count.to_text()
+    ""
+
+fn _run_cpu_software_fixture(html: text, w: i32, h: i32, warmup_iters: i64, warm_iters: i64) -> _BackendTimingRun:
+    val expected = (w as i64) * (h as i64)
+    val t_c0 = _now_ms()
+    val cold_res = simple_web_layout_render_html_software_result(html, w, h)
+    val t_c1 = _now_ms()
+    if cold_res.render_degraded or not simple_web_layout_software_pixels_presentable(cold_res):
+        return _BackendTimingRun(
+            ok: false, error_msg: "cpu_software cold render degraded: " + cold_res.degrade_reason,
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+            selected_backend: "software", readback_source: "software", device_identity: 0, backend_handle: 0
+        )
+    if cold_res.pixels.len() != expected:
+        return _BackendTimingRun(
+            ok: false, error_msg: "cpu_software cold pixel count mismatch",
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+            selected_backend: "software", readback_source: "software", device_identity: 0, backend_handle: 0
+        )
+    var wi: i64 = 0
+    while wi < warmup_iters:
+        val _w = simple_web_layout_render_html_software_result(html, w, h)
+        wi = wi + 1
+    var samples: [f64] = []
+    var last_pixels = cold_res.pixels
+    var mi: i64 = 0
+    while mi < warm_iters:
+        val t0 = _now_ms()
+        val r = simple_web_layout_render_html_software_result(html, w, h)
+        val t1 = _now_ms()
+        if r.render_degraded or not simple_web_layout_software_pixels_presentable(r) or r.pixels.len() != expected:
+            return _BackendTimingRun(
+                ok: false, error_msg: "cpu_software warm render degraded: " + r.degrade_reason,
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+                selected_backend: "software", readback_source: "software", device_identity: 0, backend_handle: 0
+            )
+        samples.push(t1 - t0)
+        last_pixels = r.pixels
+        mi = mi + 1
+    _BackendTimingRun(
+        ok: true, error_msg: "",
+        cold_ms: t_c1 - t_c0,
+        warm_p50_ms: _percentile_f64(samples, 50.0),
+        warm_p95_ms: _percentile_f64(samples, 95.0),
+        pixels: last_pixels,
+        selected_backend: "software",
+        readback_source: "software",
+        device_identity: 0,
+        backend_handle: 0
+    )
+
+fn _run_engine2d_fixture(html: text, w: i32, h: i32, backend_name: text, warmup_iters: i64, warm_iters: i64) -> _BackendTimingRun:
+    val expected = (w as i64) * (h as i64)
+    val is_vulkan = backend_name == "vulkan"
+    web_document_cache_drain()
+    web_draw_ir_engine_cache_drain()
+    val t_c0 = _now_ms()
+    val cold_res = simple_web_layout_render_html_engine2d_result(html, w, h, backend_name)
+    val t_c1 = _now_ms()
+    if is_vulkan:
+        val vk_err = _check_vulkan_result_honest(cold_res, expected)
+        if vk_err != "":
+            return _BackendTimingRun(
+                ok: false, error_msg: vk_err,
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+                selected_backend: cold_res.selected_backend,
+                readback_source: cold_res.readback_source,
+                device_identity: cold_res.device_identity,
+                backend_handle: cold_res.backend_handle
+            )
+    else:
+        if cold_res.pixels.len() != expected:
+            return _BackendTimingRun(
+                ok: false, error_msg: "engine2d software cold pixel count mismatch: " + cold_res.pixels.len().to_text(),
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+                selected_backend: cold_res.selected_backend,
+                readback_source: cold_res.readback_source,
+                device_identity: cold_res.device_identity,
+                backend_handle: cold_res.backend_handle
+            )
+    var wi: i64 = 0
+    while wi < warmup_iters:
+        val _w = simple_web_layout_render_html_engine2d_result(html, w, h, backend_name)
+        wi = wi + 1
+    var samples: [f64] = []
+    var last_res = cold_res
+    var mi: i64 = 0
+    while mi < warm_iters:
+        val t0 = _now_ms()
+        val r = simple_web_layout_render_html_engine2d_result(html, w, h, backend_name)
+        val t1 = _now_ms()
+        if is_vulkan:
+            val vk_err = _check_vulkan_result_honest(r, expected)
+            if vk_err != "":
+                return _BackendTimingRun(
+                    ok: false, error_msg: vk_err,
+                    cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+                    selected_backend: r.selected_backend,
+                    readback_source: r.readback_source,
+                    device_identity: r.device_identity,
+                    backend_handle: r.backend_handle
+                )
+        else:
+            if r.pixels.len() != expected:
+                return _BackendTimingRun(
+                    ok: false, error_msg: "engine2d software warm pixel count mismatch",
+                    cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [],
+                    selected_backend: r.selected_backend,
+                    readback_source: r.readback_source,
+                    device_identity: r.device_identity,
+                    backend_handle: r.backend_handle
+                )
+        samples.push(t1 - t0)
+        last_res = r
+        mi = mi + 1
+    _BackendTimingRun(
+        ok: true, error_msg: "",
+        cold_ms: t_c1 - t_c0,
+        warm_p50_ms: _percentile_f64(samples, 50.0),
+        warm_p95_ms: _percentile_f64(samples, 95.0),
+        pixels: last_res.pixels,
+        selected_backend: last_res.selected_backend,
+        readback_source: last_res.readback_source,
+        device_identity: last_res.device_identity,
+        backend_handle: last_res.backend_handle
+    )
+
+fn _run_chrome_fixture(chrome_bin: text, fixture_name: text, html_path: text, png_path: text, w: i32, h: i32, total_iters: i64) -> _ChromeRunResult:
+    if chrome_bin == "" or not file_exists(chrome_bin):
+        return _ChromeRunResult(
+            ok: false, error_msg: "Chrome executable missing: " + chrome_bin,
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+            png_path: png_path, png_sha256: "", pixels: []
+        )
+    val abs_html = _abs_path(html_path)
+    val abs_png = _abs_path(png_path)
+    val win_arg = "--window-size=" + w.to_text() + "," + h.to_text()
+    val runs = if total_iters > 0: total_iters else: 1
+    var cold_ms = 0.0
+    var warm_samples: [f64] = []
+    var i: i64 = 0
+    while i < runs:
+        val _rm = remove_file_if_exists(abs_png)
+        val t0 = _now_ms()
+        val (_stdout, _stderr, exit_code) = process_run_bounded(chrome_bin, [
+            "--headless=new", "--disable-dev-shm-usage", "--no-first-run",
+            "--no-default-browser-check", "--hide-scrollbars",
+            win_arg, "--force-device-scale-factor=1",
+            "--run-all-compositor-stages-before-draw", "--virtual-time-budget=1000",
+            "--screenshot=" + abs_png, "file://" + abs_html
+        ], CHROME_TIMEOUT_MS, CHROME_OUTPUT_LIMIT)
+        val dt = _now_ms() - t0
+        if exit_code != 0:
+            return _ChromeRunResult(
+                ok: false, error_msg: "Chrome exited with code " + exit_code.to_text() + " on " + fixture_name,
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+                png_path: abs_png, png_sha256: "", pixels: []
+            )
+        if i == 0:
+            cold_ms = dt
+        else:
+            warm_samples.push(dt)
+        i = i + 1
+    if warm_samples.len() == 0:
+        warm_samples.push(cold_ms)
+    val digest = file_hash_sha256_or_empty(abs_png)
+    if digest.len() != 64:
+        return _ChromeRunResult(
+            ok: false, error_msg: "Chrome PNG SHA-256 missing for " + abs_png,
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+            png_path: abs_png, png_sha256: "", pixels: []
+        )
+    val bytes = file_read_bytes(abs_png)
+    val decoded = decode_png_to_argb(bytes)
+    var img = PngImage(pixels: [], width: 0, height: 0)
+    match decoded:
+        Ok(parsed): img = parsed
+        Err(msg):
+            return _ChromeRunResult(
+                ok: false, error_msg: "Chrome PNG decode failed (" + fixture_name + "): " + msg,
+                cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+                png_path: abs_png, png_sha256: digest, pixels: []
+            )
+    if img.width != w or img.height != h or img.pixels.len() != (w as i64) * (h as i64):
+        return _ChromeRunResult(
+            ok: false,
+            error_msg: "Chrome PNG size mismatch (" + img.width.to_text() + "x" + img.height.to_text() + " != " + w.to_text() + "x" + h.to_text() + ")",
+            cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0,
+            png_path: abs_png, png_sha256: digest, pixels: []
+        )
+    _ChromeRunResult(
+        ok: true, error_msg: "",
+        cold_ms: cold_ms,
+        warm_p50_ms: _percentile_f64(warm_samples, 50.0),
+        warm_p95_ms: _percentile_f64(warm_samples, 95.0),
+        png_path: abs_png,
+        png_sha256: digest,
+        pixels: img.pixels
+    )
+
+fn _psnr_from_mse(mse: f64) -> f64:
+    if mse <= 0.0:
+        return 99.99
+    val rmse = _sqrt_f64(mse)
+    if rmse <= 0.0:
+        return 99.99
+    20.0 * _log10_f64(255.0 / rmse)
+
+pub fn compute_quality_metrics(
+    cpu_sw: PixelBufferInput,
+    cpu_e2d: PixelBufferInput,
+    vulkan: PixelBufferInput,
+    chrome: PixelBufferInput
+) -> QualityCompareMetrics:
+    """Compute exact match, mean channel delta, RMSE, PSNR (dB), and ink coverage."""
+    val total = vulkan.pixels.len()
+    if (total <= 0 or cpu_sw.pixels.len() != total or
+        cpu_e2d.pixels.len() != total or chrome.pixels.len() != total):
+        return QualityCompareMetrics(
+            vulkan_vs_cpu_e2d_exact_pct: "0.00",
+            vulkan_vs_cpu_sw_exact_pct: "0.00",
+            vulkan_vs_chrome_mean_delta: "255.00",
+            vulkan_vs_chrome_rmse: "255.00",
+            vulkan_vs_chrome_psnr_db: "0.00",
+            vulkan_vs_chrome_tol8_pct: "0.00",
+            cpu_e2d_vs_chrome_mean_delta: "255.00",
+            cpu_e2d_vs_chrome_rmse: "255.00",
+            cpu_e2d_vs_chrome_psnr_db: "0.00",
+            cpu_e2d_vs_chrome_tol8_pct: "0.00",
+            cpu_sw_vs_chrome_mean_delta: "255.00",
+            cpu_sw_vs_chrome_rmse: "255.00",
+            cpu_sw_vs_chrome_psnr_db: "0.00",
+            cpu_sw_vs_chrome_tol8_pct: "0.00",
+            cpu_sw_ink_pct: "0.00",
+            cpu_e2d_ink_pct: "0.00",
+            vulkan_ink_pct: "0.00",
+            chrome_ink_pct: "0.00"
+        )
+    val bg_sw = cpu_sw.pixels[0] & 0xFFFFFFu32
+    val bg_e2d = cpu_e2d.pixels[0] & 0xFFFFFFu32
+    val bg_vk = vulkan.pixels[0] & 0xFFFFFFu32
+    val bg_ch = chrome.pixels[0] & 0xFFFFFFu32
+    var exact_e2d: i64 = 0
+    var exact_sw: i64 = 0
+    var vk_sum_d: i64 = 0
+    var vk_sq_d: i64 = 0
+    var vk_tol8: i64 = 0
+    var e2d_sum_d: i64 = 0
+    var e2d_sq_d: i64 = 0
+    var e2d_tol8: i64 = 0
+    var sw_sum_d: i64 = 0
+    var sw_sq_d: i64 = 0
+    var sw_tol8: i64 = 0
+    var ink_sw: i64 = 0
+    var ink_e2d: i64 = 0
+    var ink_vk: i64 = 0
+    var ink_ch: i64 = 0
+    var i: i64 = 0
+    while i < total:
+        val p_sw = cpu_sw.pixels[i]
+        val p_e2d = cpu_e2d.pixels[i]
+        val p_vk = vulkan.pixels[i]
+        val p_ch = chrome.pixels[i]
+        val rgb_sw = p_sw & 0xFFFFFFu32
+        val rgb_e2d = p_e2d & 0xFFFFFFu32
+        val rgb_vk = p_vk & 0xFFFFFFu32
+        val rgb_ch = p_ch & 0xFFFFFFu32
+        if rgb_vk == rgb_e2d:
+            exact_e2d = exact_e2d + 1
+        if rgb_vk == rgb_sw:
+            exact_sw = exact_sw + 1
+        if rgb_sw != bg_sw:
+            ink_sw = ink_sw + 1
+        if rgb_e2d != bg_e2d:
+            ink_e2d = ink_e2d + 1
+        if rgb_vk != bg_vk:
+            ink_vk = ink_vk + 1
+        if rgb_ch != bg_ch:
+            ink_ch = ink_ch + 1
+        val ch_r = ((p_ch >> 16) & 0xFFu32) as i64
+        val ch_g = ((p_ch >> 8) & 0xFFu32) as i64
+        val ch_b = (p_ch & 0xFFu32) as i64
+
+        val vk_r = ((p_vk >> 16) & 0xFFu32) as i64
+        val vk_g = ((p_vk >> 8) & 0xFFu32) as i64
+        val vk_b = (p_vk & 0xFFu32) as i64
+        val vdr = _abs_i64(vk_r - ch_r)
+        val vdg = _abs_i64(vk_g - ch_g)
+        val vdb = _abs_i64(vk_b - ch_b)
+        vk_sum_d = vk_sum_d + vdr + vdg + vdb
+        vk_sq_d = vk_sq_d + vdr * vdr + vdg * vdg + vdb * vdb
+        if argb_channel_max_delta(p_vk, p_ch) <= TOLERANCE_DELTA:
+            vk_tol8 = vk_tol8 + 1
+
+        val e2d_r = ((p_e2d >> 16) & 0xFFu32) as i64
+        val e2d_g = ((p_e2d >> 8) & 0xFFu32) as i64
+        val e2d_b = (p_e2d & 0xFFu32) as i64
+        val edr = _abs_i64(e2d_r - ch_r)
+        val edg = _abs_i64(e2d_g - ch_g)
+        val edb = _abs_i64(e2d_b - ch_b)
+        e2d_sum_d = e2d_sum_d + edr + edg + edb
+        e2d_sq_d = e2d_sq_d + edr * edr + edg * edg + edb * edb
+        if argb_channel_max_delta(p_e2d, p_ch) <= TOLERANCE_DELTA:
+            e2d_tol8 = e2d_tol8 + 1
+
+        val sw_r = ((p_sw >> 16) & 0xFFu32) as i64
+        val sw_g = ((p_sw >> 8) & 0xFFu32) as i64
+        val sw_b = (p_sw & 0xFFu32) as i64
+        val sdr = _abs_i64(sw_r - ch_r)
+        val sdg = _abs_i64(sw_g - ch_g)
+        val sdb = _abs_i64(sw_b - ch_b)
+        sw_sum_d = sw_sum_d + sdr + sdg + sdb
+        sw_sq_d = sw_sq_d + sdr * sdr + sdg * sdg + sdb * sdb
+        if argb_channel_max_delta(p_sw, p_ch) <= TOLERANCE_DELTA:
+            sw_tol8 = sw_tol8 + 1
+        i = i + 1
+
+    val total_f = total.to_f64()
+    val ch_total_f = (total * 3).to_f64()
+    val vk_mse = vk_sq_d.to_f64() / ch_total_f
+    val e2d_mse = e2d_sq_d.to_f64() / ch_total_f
+    val sw_mse = sw_sq_d.to_f64() / ch_total_f
+    QualityCompareMetrics(
+        vulkan_vs_cpu_e2d_exact_pct: _fmt_f64_2(exact_e2d.to_f64() * 100.0 / total_f),
+        vulkan_vs_cpu_sw_exact_pct: _fmt_f64_2(exact_sw.to_f64() * 100.0 / total_f),
+        vulkan_vs_chrome_mean_delta: _fmt_f64_2(vk_sum_d.to_f64() / ch_total_f),
+        vulkan_vs_chrome_rmse: _fmt_f64_2(_sqrt_f64(vk_mse)),
+        vulkan_vs_chrome_psnr_db: _fmt_f64_2(_psnr_from_mse(vk_mse)),
+        vulkan_vs_chrome_tol8_pct: _fmt_f64_2(vk_tol8.to_f64() * 100.0 / total_f),
+        cpu_e2d_vs_chrome_mean_delta: _fmt_f64_2(e2d_sum_d.to_f64() / ch_total_f),
+        cpu_e2d_vs_chrome_rmse: _fmt_f64_2(_sqrt_f64(e2d_mse)),
+        cpu_e2d_vs_chrome_psnr_db: _fmt_f64_2(_psnr_from_mse(e2d_mse)),
+        cpu_e2d_vs_chrome_tol8_pct: _fmt_f64_2(e2d_tol8.to_f64() * 100.0 / total_f),
+        cpu_sw_vs_chrome_mean_delta: _fmt_f64_2(sw_sum_d.to_f64() / ch_total_f),
+        cpu_sw_vs_chrome_rmse: _fmt_f64_2(_sqrt_f64(sw_mse)),
+        cpu_sw_vs_chrome_psnr_db: _fmt_f64_2(_psnr_from_mse(sw_mse)),
+        cpu_sw_vs_chrome_tol8_pct: _fmt_f64_2(sw_tol8.to_f64() * 100.0 / total_f),
+        cpu_sw_ink_pct: _fmt_f64_2(ink_sw.to_f64() * 100.0 / total_f),
+        cpu_e2d_ink_pct: _fmt_f64_2(ink_e2d.to_f64() * 100.0 / total_f),
+        vulkan_ink_pct: _fmt_f64_2(ink_vk.to_f64() * 100.0 / total_f),
+        chrome_ink_pct: _fmt_f64_2(ink_ch.to_f64() * 100.0 / total_f)
+    )
+
+fn _draw_rect_into(buf: [u32], bw: i32, bh: i32, x: i32, y: i32, w: i32, h: i32, color: u32) -> [u32]:
+    var out = buf
+    var py = y
+    val y1 = y + h
+    val x1 = x + w
+    while py < y1:
+        if py >= 0 and py < bh:
+            var px = x
+            while px < x1:
+                if px >= 0 and px < bw:
+                    out[py * bw + px] = color
+                px = px + 1
+        py = py + 1
+    out
+
+fn _draw_text_5x7_into(buf: [u32], bw: i32, bh: i32, x: i32, y: i32, label: text, color: u32, scale: i32) -> [u32]:
+    var out = buf
+    var cx = x
+    val cps = text_codepoints(label)
+    var i = 0
+    while i < cps.len():
+        val code = cps[i] as i32
+        val gi = glyph_index_for_char_code(code)
+        var gy = 0
+        while gy < 7:
+            val bits = glyph_row_bits(gi, gy)
+            var gx = 0
+            while gx < 5:
+                if ((bits >> (4 - gx)) & 1) != 0:
+                    var sy = 0
+                    while sy < scale:
+                        val py = y + gy * scale + sy
+                        if py >= 0 and py < bh:
+                            var sx = 0
+                            while sx < scale:
+                                val px = cx + gx * scale + sx
+                                if px >= 0 and px < bw:
+                                    out[py * bw + px] = color
+                                sx = sx + 1
+                        sy = sy + 1
+                gx = gx + 1
+            gy = gy + 1
+        cx = cx + 6 * scale
+        i = i + 1
+    out
+
+fn _downsample_panel_argb(src: [u32], sw: i32, sh: i32, tw: i32, th: i32) -> [u32]:
+    var dst: [u32] = [0xFF000000u32; tw * th]
+    if sw <= 0 or sh <= 0 or src.len() != (sw as i64) * (sh as i64):
+        return dst
+    var ty = 0
+    while ty < th:
+        val sy = ((ty as i64) * (sh as i64) / (th as i64)) as i32
+        val src_row = sy * sw
+        val dst_row = ty * tw
+        var tx = 0
+        while tx < tw:
+            val sx = ((tx as i64) * (sw as i64) / (tw as i64)) as i32
+            val px = src[src_row + sx]
+            dst[dst_row + tx] = 0xFF000000u32 | (px & 0xFFFFFFu32)
+            tx = tx + 1
+        ty = ty + 1
+    dst
+
+fn _diff_panel_argb(a: [u32], b: [u32], w: i32, h: i32) -> [u32]:
+    val n = (w as i64) * (h as i64)
+    var out: [u32] = [0xFF141820u32; n]
+    if a.len() != n or b.len() != n:
+        return out
+    var i: i64 = 0
+    while i < n:
+        val d = argb_channel_max_delta(a[i], b[i])
+        if d <= 2:
+            val luma = ((((a[i] >> 16) & 0xFFu32) + ((a[i] >> 8) & 0xFFu32) + (a[i] & 0xFFu32)) / 12u32)
+            out[i] = 0xFF000000u32 | (luma << 16) | (luma << 8) | luma
+        else:
+            val amp = if d * 4 > 255: 255u32 else: (d * 4) as u32
+            out[i] = 0xFF000000u32 | (amp << 16) | (32u32 << 8) | (255u32 - amp / 2u32)
+        i = i + 1
+    out
+
+pub fn build_side_by_side_compare_image(panels: [ComparePanelInput]) -> EncodedCompareImage:
+    """Render a 4-column visual comparison grid (CPU | Vulkan | Chrome | Diff) into PNG bytes."""
+    val count = panels.len() as i32
+    val thumb_w: i32 = 440
+    val thumb_h: i32 = 248
+    val pad: i32 = 12
+    val header_h: i32 = 26
+    val row_h: i32 = header_h + thumb_h + pad
+    val cols: i32 = 4
+    val total_w: i32 = pad + cols * (thumb_w + pad)
+    val top_banner_h: i32 = 34
+    val total_h: i32 = if count > 0: top_banner_h + pad + count * row_h else: 64
+    var canvas: [u32] = [0xFF0D1117u32; (total_w as i64) * (total_h as i64)]
+    canvas = _draw_rect_into(canvas, total_w, total_h, 0, 0, total_w, top_banner_h, 0xFF161B22u32)
+    canvas = _draw_text_5x7_into(canvas, total_w, total_h, pad, 10, "SIMPLE BROWSER: CPU SOFTWARE vs VULKAN GPU vs GOOGLE CHROME vs DIFF", 0xFFF0F6FCu32, 2)
+
+    var r = 0
+    while r < count:
+        val p = panels[r]
+        val pw = p.width.value as i32
+        val ph = p.height.value as i32
+        val y0 = top_banner_h + pad + r * row_h
+        val cpu_thumb = _downsample_panel_argb(p.cpu_pixels, pw, ph, thumb_w, thumb_h)
+        val vk_thumb = _downsample_panel_argb(p.vulkan_pixels, pw, ph, thumb_w, thumb_h)
+        val ch_thumb = _downsample_panel_argb(p.chrome_pixels, pw, ph, thumb_w, thumb_h)
+        val diff_thumb = _diff_panel_argb(vk_thumb, ch_thumb, thumb_w, thumb_h)
+
+        val col_labels = [p.fixture_name + " CPU", p.fixture_name + " VULKAN", p.fixture_name + " CHROME", p.fixture_name + " DIFF(VK-CHR)"]
+        val col_colors = [0xFFF97316u32, 0xFF22C55Eu32, 0xFF06B6D4u32, 0xFFD946EFu32]
+        val col_bufs = [cpu_thumb, vk_thumb, ch_thumb, diff_thumb]
+        var c = 0
+        while c < 4:
+            val x0 = pad + c * (thumb_w + pad)
+            canvas = _draw_rect_into(canvas, total_w, total_h, x0, y0, thumb_w, header_h - 4, col_colors[c])
+            canvas = _draw_text_5x7_into(canvas, total_w, total_h, x0 + 6, y0 + 4, col_labels[c], 0xFF000000u32, 2)
+            val src = col_bufs[c]
+            var py = 0
+            while py < thumb_h:
+                val dst_off = (y0 + header_h + py) * total_w + x0
+                val src_off = py * thumb_w
+                var px = 0
+                while px < thumb_w:
+                    canvas[dst_off + px] = src[src_off + px]
+                    px = px + 1
+                py = py + 1
+            c = c + 1
+        r = r + 1
+
+    val png = encode_argb_to_png(canvas, total_w, total_h)
+    EncodedCompareImage(
+        width: Length(value: total_w as i64),
+        height: Length(value: total_h as i64),
+        png_bytes: png,
+        sha256: ""
+    )
+
+fn _save_argb_png_and_hash(pixels: [u32], w: i32, h: i32, path: text) -> text:
+    if pixels.len() != (w as i64) * (h as i64):
+        return ""
+    val png = encode_argb_to_png(pixels, w, h)
+    if not file_write_bytes(path, png):
+        return ""
+    file_hash_sha256_or_empty(path)
+
+fn _sdn_quote(s: text) -> text:
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+
+pub fn bench_report_to_sdn(report: BenchReport) -> text:
+    var out = ""
+    out = out + "# Simple Browser Vulkan vs CPU vs Google Chrome Benchmark & Quality Receipt\n"
+    out = out + "bench_report:\n"
+    out = out + "  status: " + _sdn_quote(report.status) + "\n"
+    out = out + "  source: " + _sdn_quote(report.source) + "\n"
+    out = out + "  error_msg: " + _sdn_quote(report.error_msg) + "\n"
+    out = out + "  host_os: " + _sdn_quote(report.host_os) + "\n"
+    out = out + "  host_arch: " + _sdn_quote(report.host_arch) + "\n"
+    out = out + "  viewport_w: " + report.viewport_w.value.to_text() + "\n"
+    out = out + "  viewport_h: " + report.viewport_h.value.to_text() + "\n"
+    out = out + "  warmup_iters: " + report.warmup_iters.value.to_text() + "\n"
+    out = out + "  warm_iters: " + report.warm_iters.value.to_text() + "\n"
+    out = out + "  chrome_iters: " + report.chrome_iters.value.to_text() + "\n"
+    out = out + "  compare_png_path: " + _sdn_quote(report.compare_png_path) + "\n"
+    out = out + "  compare_png_sha256: " + _sdn_quote(report.compare_png_sha256) + "\n"
+    out = out + "  fixtures |fixture, status, source, cpu_sw_cold_ms, cpu_sw_warm_p50_ms, cpu_sw_warm_p95_ms, cpu_e2d_cold_ms, cpu_e2d_warm_p50_ms, cpu_e2d_warm_p95_ms, vulkan_cold_ms, vulkan_warm_p50_ms, vulkan_warm_p95_ms, chrome_cold_ms, chrome_warm_p50_ms, chrome_warm_p95_ms, vulkan_vs_chrome_ratio, cpu_e2d_vs_vulkan_ratio, cpu_sw_vs_vulkan_ratio, vulkan_backend, vulkan_readback_source, vulkan_device_identity, vulkan_backend_handle, vulkan_vs_cpu_e2d_exact_pct, vulkan_vs_cpu_sw_exact_pct, vulkan_vs_chrome_mean_delta, vulkan_vs_chrome_rmse, vulkan_vs_chrome_psnr_db, vulkan_vs_chrome_tol8_pct, cpu_e2d_vs_chrome_mean_delta, cpu_e2d_vs_chrome_rmse, cpu_e2d_vs_chrome_psnr_db, cpu_sw_ink_pct, cpu_e2d_ink_pct, vulkan_ink_pct, chrome_ink_pct, cpu_png_sha256, vulkan_png_sha256, chrome_png_sha256, error_msg|\n"
+    var i = 0
+    while i < report.fixtures.len():
+        val f = report.fixtures[i]
+        val q = f.quality
+        out = out + "    " + f.fixture + ", " + f.status + ", " + f.source + ", "
+        out = out + f.cpu_sw_cold_ms + ", " + f.cpu_sw_warm_p50_ms + ", " + f.cpu_sw_warm_p95_ms + ", "
+        out = out + f.cpu_e2d_cold_ms + ", " + f.cpu_e2d_warm_p50_ms + ", " + f.cpu_e2d_warm_p95_ms + ", "
+        out = out + f.vulkan_cold_ms + ", " + f.vulkan_warm_p50_ms + ", " + f.vulkan_warm_p95_ms + ", "
+        out = out + f.chrome_cold_ms + ", " + f.chrome_warm_p50_ms + ", " + f.chrome_warm_p95_ms + ", "
+        out = out + f.vulkan_vs_chrome_ratio + ", " + f.cpu_e2d_vs_vulkan_ratio + ", " + f.cpu_sw_vs_vulkan_ratio + ", "
+        out = out + f.vulkan_backend + ", " + f.vulkan_readback_source + ", "
+        out = out + f.vulkan_device_identity + ", " + f.vulkan_backend_handle + ", "
+        out = out + q.vulkan_vs_cpu_e2d_exact_pct + ", " + q.vulkan_vs_cpu_sw_exact_pct + ", "
+        out = out + q.vulkan_vs_chrome_mean_delta + ", " + q.vulkan_vs_chrome_rmse + ", " + q.vulkan_vs_chrome_psnr_db + ", " + q.vulkan_vs_chrome_tol8_pct + ", "
+        out = out + q.cpu_e2d_vs_chrome_mean_delta + ", " + q.cpu_e2d_vs_chrome_rmse + ", " + q.cpu_e2d_vs_chrome_psnr_db + ", "
+        out = out + q.cpu_sw_ink_pct + ", " + q.cpu_e2d_ink_pct + ", " + q.vulkan_ink_pct + ", " + q.chrome_ink_pct + ", "
+        out = out + _sdn_quote(f.cpu_png_sha256) + ", " + _sdn_quote(f.vulkan_png_sha256) + ", " + _sdn_quote(f.chrome_png_sha256) + ", " + _sdn_quote(f.error_msg) + "\n"
+        i = i + 1
+    out
+
+pub fn bench_report_to_json(report: BenchReport) -> text:
+    var out = "{"
+    out = out + "\"status\":" + _sdn_quote(report.status) + ","
+    out = out + "\"source\":" + _sdn_quote(report.source) + ","
+    out = out + "\"error_msg\":" + _sdn_quote(report.error_msg) + ","
+    out = out + "\"viewport_w\":" + report.viewport_w.value.to_text() + ","
+    out = out + "\"viewport_h\":" + report.viewport_h.value.to_text() + ","
+    out = out + "\"compare_png_path\":" + _sdn_quote(report.compare_png_path) + ","
+    out = out + "\"compare_png_sha256\":" + _sdn_quote(report.compare_png_sha256) + ","
+    out = out + "\"fixtures\":["
+    var i = 0
+    while i < report.fixtures.len():
+        if i > 0:
+            out = out + ","
+        val f = report.fixtures[i]
+        val q = f.quality
+        out = out + "{"
+        out = out + "\"fixture\":" + _sdn_quote(f.fixture) + ","
+        out = out + "\"status\":" + _sdn_quote(f.status) + ","
+        out = out + "\"source\":" + _sdn_quote(f.source) + ","
+        out = out + "\"cpu_sw_cold_ms\":" + f.cpu_sw_cold_ms + ","
+        out = out + "\"cpu_sw_warm_p50_ms\":" + f.cpu_sw_warm_p50_ms + ","
+        out = out + "\"cpu_sw_warm_p95_ms\":" + f.cpu_sw_warm_p95_ms + ","
+        out = out + "\"cpu_e2d_cold_ms\":" + f.cpu_e2d_cold_ms + ","
+        out = out + "\"cpu_e2d_warm_p50_ms\":" + f.cpu_e2d_warm_p50_ms + ","
+        out = out + "\"cpu_e2d_warm_p95_ms\":" + f.cpu_e2d_warm_p95_ms + ","
+        out = out + "\"vulkan_cold_ms\":" + f.vulkan_cold_ms + ","
+        out = out + "\"vulkan_warm_p50_ms\":" + f.vulkan_warm_p50_ms + ","
+        out = out + "\"vulkan_warm_p95_ms\":" + f.vulkan_warm_p95_ms + ","
+        out = out + "\"chrome_cold_ms\":" + f.chrome_cold_ms + ","
+        out = out + "\"chrome_warm_p50_ms\":" + f.chrome_warm_p50_ms + ","
+        out = out + "\"chrome_warm_p95_ms\":" + f.chrome_warm_p95_ms + ","
+        out = out + "\"vulkan_vs_chrome_ratio\":" + f.vulkan_vs_chrome_ratio + ","
+        out = out + "\"cpu_e2d_vs_vulkan_ratio\":" + f.cpu_e2d_vs_vulkan_ratio + ","
+        out = out + "\"cpu_sw_vs_vulkan_ratio\":" + f.cpu_sw_vs_vulkan_ratio + ","
+        out = out + "\"vulkan_backend\":" + _sdn_quote(f.vulkan_backend) + ","
+        out = out + "\"vulkan_readback_source\":" + _sdn_quote(f.vulkan_readback_source) + ","
+        out = out + "\"vulkan_device_identity\":" + _sdn_quote(f.vulkan_device_identity) + ","
+        out = out + "\"vulkan_backend_handle\":" + _sdn_quote(f.vulkan_backend_handle) + ","
+        out = out + "\"vulkan_vs_cpu_e2d_exact_pct\":" + q.vulkan_vs_cpu_e2d_exact_pct + ","
+        out = out + "\"vulkan_vs_cpu_sw_exact_pct\":" + q.vulkan_vs_cpu_sw_exact_pct + ","
+        out = out + "\"vulkan_vs_chrome_mean_delta\":" + q.vulkan_vs_chrome_mean_delta + ","
+        out = out + "\"vulkan_vs_chrome_rmse\":" + q.vulkan_vs_chrome_rmse + ","
+        out = out + "\"vulkan_vs_chrome_psnr_db\":" + q.vulkan_vs_chrome_psnr_db + ","
+        out = out + "\"vulkan_vs_chrome_tol8_pct\":" + q.vulkan_vs_chrome_tol8_pct + ","
+        out = out + "\"cpu_e2d_vs_chrome_mean_delta\":" + q.cpu_e2d_vs_chrome_mean_delta + ","
+        out = out + "\"cpu_e2d_vs_chrome_rmse\":" + q.cpu_e2d_vs_chrome_rmse + ","
+        out = out + "\"cpu_e2d_vs_chrome_psnr_db\":" + q.cpu_e2d_vs_chrome_psnr_db + ","
+        out = out + "\"cpu_sw_ink_pct\":" + q.cpu_sw_ink_pct + ","
+        out = out + "\"cpu_e2d_ink_pct\":" + q.cpu_e2d_ink_pct + ","
+        out = out + "\"vulkan_ink_pct\":" + q.vulkan_ink_pct + ","
+        out = out + "\"chrome_ink_pct\":" + q.chrome_ink_pct + ","
+        out = out + "\"cpu_png_sha256\":" + _sdn_quote(f.cpu_png_sha256) + ","
+        out = out + "\"vulkan_png_sha256\":" + _sdn_quote(f.vulkan_png_sha256) + ","
+        out = out + "\"chrome_png_sha256\":" + _sdn_quote(f.chrome_png_sha256) + ","
+        out = out + "\"error_msg\":" + _sdn_quote(f.error_msg) + "}"
+        i = i + 1
+    out + "]}"
+
+fn _empty_quality() -> QualityCompareMetrics:
+    QualityCompareMetrics(
+        vulkan_vs_cpu_e2d_exact_pct: "0.00",
+        vulkan_vs_cpu_sw_exact_pct: "0.00",
+        vulkan_vs_chrome_mean_delta: "255.00",
+        vulkan_vs_chrome_rmse: "255.00",
+        vulkan_vs_chrome_psnr_db: "0.00",
+        vulkan_vs_chrome_tol8_pct: "0.00",
+        cpu_e2d_vs_chrome_mean_delta: "255.00",
+        cpu_e2d_vs_chrome_rmse: "255.00",
+        cpu_e2d_vs_chrome_psnr_db: "0.00",
+        cpu_e2d_vs_chrome_tol8_pct: "0.00",
+        cpu_sw_vs_chrome_mean_delta: "255.00",
+        cpu_sw_vs_chrome_rmse: "255.00",
+        cpu_sw_vs_chrome_psnr_db: "0.00",
+        cpu_sw_vs_chrome_tol8_pct: "0.00",
+        cpu_sw_ink_pct: "0.00",
+        cpu_e2d_ink_pct: "0.00",
+        vulkan_ink_pct: "0.00",
+        chrome_ink_pct: "0.00"
+    )
+
+fn _failed_fixture_report(name: text, w: i32, h: i32, err: text, vk_run: _BackendTimingRun) -> FixtureBenchReport:
+    FixtureBenchReport(
+        fixture: name,
+        status: "FAIL",
+        source: "synthetic",
+        error_msg: err,
+        width: Length(value: w as i64),
+        height: Length(value: h as i64),
+        cpu_sw_cold_ms: "0.00", cpu_sw_warm_p50_ms: "0.00", cpu_sw_warm_p95_ms: "0.00",
+        cpu_e2d_cold_ms: "0.00", cpu_e2d_warm_p50_ms: "0.00", cpu_e2d_warm_p95_ms: "0.00",
+        vulkan_cold_ms: "0.00", vulkan_warm_p50_ms: "0.00", vulkan_warm_p95_ms: "0.00",
+        chrome_cold_ms: "0.00", chrome_warm_p50_ms: "0.00", chrome_warm_p95_ms: "0.00",
+        vulkan_vs_chrome_ratio: "0.000", cpu_e2d_vs_vulkan_ratio: "0.000", cpu_sw_vs_vulkan_ratio: "0.000",
+        vulkan_backend: vk_run.selected_backend,
+        vulkan_readback_source: vk_run.readback_source,
+        vulkan_device_identity: vk_run.device_identity.to_text(),
+        vulkan_backend_handle: vk_run.backend_handle.to_text(),
+        cpu_png_sha256: "", vulkan_png_sha256: "", chrome_png_sha256: "",
+        quality: _empty_quality()
+    )
+
+pub fn run_vulkan_cpu_chrome_benchmark(config: BenchConfig) -> BenchReport:
+    val w = config.viewport.width.value as i32
+    val h = config.viewport.height.value as i32
+    val warmups = config.warmup_iters.value
+    val warm_n = config.warm_iters.value
+    val chrome_n = config.chrome_iters.value
+    val work_dir = config.work_dir
+    val _d1 = dir_create_all(work_dir)
+    val _d2 = dir_create_all(work_dir + "/fixtures")
+    val _d3 = dir_create_all(work_dir + "/png")
+
+    val fixtures = default_bench_fixtures()
+    var results: [FixtureBenchReport] = []
+    var panels: [ComparePanelInput] = []
+    var overall_ok = true
+    var overall_err = ""
+
+    var i = 0
+    while i < fixtures.len():
+        val spec = fixtures[i]
+        val resolved = _resolve_fixture_html(spec, work_dir + "/fixtures")
+        var html = ""
+        var html_path = ""
+        match resolved:
+            Ok(rf):
+                html = rf.html
+                html_path = rf.html_path
+            Err(err):
+                overall_ok = false
+                if overall_err == "":
+                    overall_err = err
+                val empty_vk = _BackendTimingRun(ok: false, error_msg: err, cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [], selected_backend: "", readback_source: "", device_identity: 0, backend_handle: 0)
+                results.push(_failed_fixture_report(spec.name, w, h, err, empty_vk))
+                i = i + 1
+                continue
+
+        val cpu_sw_run = _run_cpu_software_fixture(html, w, h, warmups, warm_n)
+        if not cpu_sw_run.ok:
+            overall_ok = false
+            if overall_err == "":
+                overall_err = cpu_sw_run.error_msg
+            val empty_vk = _BackendTimingRun(ok: false, error_msg: "", cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [], selected_backend: "", readback_source: "", device_identity: 0, backend_handle: 0)
+            results.push(_failed_fixture_report(spec.name, w, h, cpu_sw_run.error_msg, empty_vk))
+            i = i + 1
+            continue
+
+        val cpu_e2d_run = _run_engine2d_fixture(html, w, h, "software", warmups, warm_n)
+        if not cpu_e2d_run.ok:
+            overall_ok = false
+            if overall_err == "":
+                overall_err = cpu_e2d_run.error_msg
+            val empty_vk = _BackendTimingRun(ok: false, error_msg: "", cold_ms: 0.0, warm_p50_ms: 0.0, warm_p95_ms: 0.0, pixels: [], selected_backend: "", readback_source: "", device_identity: 0, backend_handle: 0)
+            results.push(_failed_fixture_report(spec.name, w, h, cpu_e2d_run.error_msg, empty_vk))
+            i = i + 1
+            continue
+
+        val vk_run = _run_engine2d_fixture(html, w, h, "vulkan", warmups, warm_n)
+        if not vk_run.ok:
+            overall_ok = false
+            if overall_err == "":
+                overall_err = vk_run.error_msg
+            results.push(_failed_fixture_report(spec.name, w, h, vk_run.error_msg, vk_run))
+            i = i + 1
+            continue
+
+        val chrome_png = work_dir + "/png/" + spec.name + ".chrome.png"
+        val chrome_run = _run_chrome_fixture(config.chrome_bin, spec.name, html_path, chrome_png, w, h, chrome_n)
+        if not chrome_run.ok:
+            overall_ok = false
+            if overall_err == "":
+                overall_err = chrome_run.error_msg
+            results.push(_failed_fixture_report(spec.name, w, h, chrome_run.error_msg, vk_run))
+            i = i + 1
+            continue
+
+        val cpu_png_path = work_dir + "/png/" + spec.name + ".cpu_e2d.png"
+        val vk_png_path = work_dir + "/png/" + spec.name + ".vulkan.png"
+        val cpu_sha = _save_argb_png_and_hash(cpu_e2d_run.pixels, w, h, cpu_png_path)
+        val vk_sha = _save_argb_png_and_hash(vk_run.pixels, w, h, vk_png_path)
+        val _cv = compare_view_inspect(
+            "vk_chrome_" + spec.name,
+            "vulkan", vk_run.pixels, w, h,
+            "chrome", chrome_run.pixels, w, h
+        )
+        val q = compute_quality_metrics(
+            PixelBufferInput(label: "cpu_sw", width: Length(value: w as i64), height: Length(value: h as i64), pixels: cpu_sw_run.pixels),
+            PixelBufferInput(label: "cpu_e2d", width: Length(value: w as i64), height: Length(value: h as i64), pixels: cpu_e2d_run.pixels),
+            PixelBufferInput(label: "vulkan", width: Length(value: w as i64), height: Length(value: h as i64), pixels: vk_run.pixels),
+            PixelBufferInput(label: "chrome", width: Length(value: w as i64), height: Length(value: h as i64), pixels: chrome_run.pixels)
+        )
+        val vk_vs_chr = if chrome_run.warm_p50_ms > 0.0: vk_run.warm_p50_ms / chrome_run.warm_p50_ms else: 0.0
+        val e2d_vs_vk = if vk_run.warm_p50_ms > 0.0: cpu_e2d_run.warm_p50_ms / vk_run.warm_p50_ms else: 0.0
+        val sw_vs_vk = if vk_run.warm_p50_ms > 0.0: cpu_sw_run.warm_p50_ms / vk_run.warm_p50_ms else: 0.0
+
+        results.push(FixtureBenchReport(
+            fixture: spec.name,
+            status: "PASS",
+            source: "measured",
+            error_msg: "",
+            width: Length(value: w as i64),
+            height: Length(value: h as i64),
+            cpu_sw_cold_ms: _fmt_f64_2(cpu_sw_run.cold_ms),
+            cpu_sw_warm_p50_ms: _fmt_f64_2(cpu_sw_run.warm_p50_ms),
+            cpu_sw_warm_p95_ms: _fmt_f64_2(cpu_sw_run.warm_p95_ms),
+            cpu_e2d_cold_ms: _fmt_f64_2(cpu_e2d_run.cold_ms),
+            cpu_e2d_warm_p50_ms: _fmt_f64_2(cpu_e2d_run.warm_p50_ms),
+            cpu_e2d_warm_p95_ms: _fmt_f64_2(cpu_e2d_run.warm_p95_ms),
+            vulkan_cold_ms: _fmt_f64_2(vk_run.cold_ms),
+            vulkan_warm_p50_ms: _fmt_f64_2(vk_run.warm_p50_ms),
+            vulkan_warm_p95_ms: _fmt_f64_2(vk_run.warm_p95_ms),
+            chrome_cold_ms: _fmt_f64_2(chrome_run.cold_ms),
+            chrome_warm_p50_ms: _fmt_f64_2(chrome_run.warm_p50_ms),
+            chrome_warm_p95_ms: _fmt_f64_2(chrome_run.warm_p95_ms),
+            vulkan_vs_chrome_ratio: _fmt_f64_3(vk_vs_chr),
+            cpu_e2d_vs_vulkan_ratio: _fmt_f64_3(e2d_vs_vk),
+            cpu_sw_vs_vulkan_ratio: _fmt_f64_3(sw_vs_vk),
+            vulkan_backend: vk_run.selected_backend,
+            vulkan_readback_source: vk_run.readback_source,
+            vulkan_device_identity: vk_run.device_identity.to_text(),
+            vulkan_backend_handle: vk_run.backend_handle.to_text(),
+            cpu_png_sha256: cpu_sha,
+            vulkan_png_sha256: vk_sha,
+            chrome_png_sha256: chrome_run.png_sha256,
+            quality: q
+        ))
+        panels.push(ComparePanelInput(
+            fixture_name: spec.name,
+            width: Length(value: w as i64),
+            height: Length(value: h as i64),
+            cpu_pixels: cpu_e2d_run.pixels,
+            vulkan_pixels: vk_run.pixels,
+            chrome_pixels: chrome_run.pixels
+        ))
+        i = i + 1
+
+    var compare_sha = ""
+    if panels.len() > 0 and config.compare_png_path != "":
+        val comp = build_side_by_side_compare_image(panels)
+        if file_write_bytes(config.compare_png_path, comp.png_bytes):
+            compare_sha = file_hash_sha256_or_empty(config.compare_png_path)
+        else:
+            overall_ok = false
+            if overall_err == "":
+                overall_err = "failed to write compare PNG: " + config.compare_png_path
+
+    val report = BenchReport(
+        status: if overall_ok: "PASS" else: "FAIL",
+        source: if overall_ok: "measured" else: "synthetic",
+        error_msg: overall_err,
+        host_os: "macos",
+        host_arch: "aarch64",
+        viewport_w: config.viewport.width,
+        viewport_h: config.viewport.height,
+        warmup_iters: config.warmup_iters,
+        warm_iters: config.warm_iters,
+        chrome_iters: config.chrome_iters,
+        compare_png_path: config.compare_png_path,
+        compare_png_sha256: compare_sha,
+        fixtures: results
+    )
+    if config.out_sdn_path != "":
+        val _w1 = file_write(config.out_sdn_path, bench_report_to_sdn(report))
+    if config.out_json_path != "":
+        val _w2 = file_write(config.out_json_path, bench_report_to_json(report))
+    report
+
+fn _parse_args(args: [text]) -> BenchConfig:
+    var cfg = default_bench_config()
+    var i = 0
+    while i < args.len():
+        val a = args[i]
+        if a == "--json":
+            cfg.format = BenchOutputFormat.Json
+        elif a == "--sdn":
+            cfg.format = BenchOutputFormat.Sdn
+        elif a.starts_with("--width="):
+            val w = a.substring(8).to_i64() ?? 1280
+            if w > 0:
+                cfg.viewport = BenchViewport(width: Length(value: w), height: cfg.viewport.height)
+        elif a.starts_with("--height="):
+            val h = a.substring(9).to_i64() ?? 720
+            if h > 0:
+                cfg.viewport = BenchViewport(width: cfg.viewport.width, height: Length(value: h))
+        elif a.starts_with("--warm-iters="):
+            val n = a.substring(13).to_i64() ?? 5
+            if n > 0:
+                cfg.warm_iters = Count(value: n)
+        elif a.starts_with("--chrome-iters="):
+            val n = a.substring(15).to_i64() ?? 3
+            if n > 0:
+                cfg.chrome_iters = Count(value: n)
+        elif a.starts_with("--compare-png="):
+            cfg.compare_png_path = a.substring(14)
+        elif a.starts_with("--out-sdn="):
+            cfg.out_sdn_path = a.substring(10)
+        elif a.starts_with("--out-json="):
+            cfg.out_json_path = a.substring(11)
+        elif a.starts_with("--work-dir="):
+            cfg.work_dir = a.substring(11)
+        elif a.starts_with("--chrome-bin="):
+            cfg.chrome_bin = a.substring(13)
+        i = i + 1
+    cfg
+
+fn main():
+    val cfg = _parse_args(cli_get_args())
+    val report = run_vulkan_cpu_chrome_benchmark(cfg)
+    match cfg.format:
+        case BenchOutputFormat.Json:
+            print(bench_report_to_json(report))
+        case BenchOutputFormat.Sdn:
+            print(bench_report_to_sdn(report))
+    if report.status != "PASS":
+        print("BENCH_FAIL: " + report.error_msg)
+        cli_exit(1)

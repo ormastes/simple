@@ -949,6 +949,30 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         enum_name: e.name.clone(),
                     },
                 );
+                // Register static methods as mangled free functions (EnumName__method),
+                // overload-tracked like a class's, so `Opt__make(..)` is scored.
+                for method in &e.methods {
+                    let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
+                    if is_static {
+                        let mangled = format!("{}__{}", e.name, method.name);
+                        let arc_method = Arc::new(method.clone());
+                        functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        FUNCTION_OVERLOADS.with(|cell| {
+                            cell.borrow_mut()
+                                .entry(mangled.clone())
+                                .or_default()
+                                .push(Arc::clone(&arc_method));
+                        });
+                        env.insert(
+                            mangled.clone(),
+                            Value::Function {
+                                name: mangled,
+                                def: arc_method,
+                                captured_env: Arc::new(Env::new()),
+                            },
+                        );
+                    }
+                }
             }
             Node::Class(c) => {
                 // Enter class scope for field introduction tracking
@@ -1763,12 +1787,26 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                 // Group import: use module.{Item1, Item2}
                                 // Only add the specified items to env
                                 if let Value::Dict(exports) = &value {
+                                    // The entry's own import: bind each named item to its declaring
+                                    // module under `<entry>`, the owner a call from the entry resolves
+                                    // through (`use m.{Name}` of an enum several modules declare).
+                                    let source_owner = crate::interpreter::module_cache::module_exports_owner(&value);
+                                    let bind_entry = |local: &str, source_name: &str, imported: &Value| {
+                                        if let (Some(owner), Value::EnumType { .. }) = (&source_owner, imported) {
+                                            crate::interpreter::record_owner_binding(
+                                                Arc::from("<entry>"),
+                                                local.to_owned(),
+                                                (Arc::clone(owner), source_name.to_owned()),
+                                            );
+                                        }
+                                    };
                                     for item_target in items {
                                         let item_name = match item_target {
                                             ImportTarget::Single(name) => name.clone(),
                                             ImportTarget::Aliased { name, alias } => {
                                                 // Import with alias: {Item as alias}
                                                 if let Some(export_value) = crate::interpreter::module_dict_get(exports, name) {
+                                                    bind_entry(alias, name, &export_value);
                                                     if let Value::Function { def, .. } = &export_value {
                                                         functions.insert(alias.clone(), Arc::clone(def));
                                                     }
@@ -1783,6 +1821,7 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                                             _ => continue, // Nested groups not supported
                                         };
                                         if let Some(export_value) = crate::interpreter::module_dict_get(exports, &item_name) {
+                                            bind_entry(&item_name, &item_name, &export_value);
                                             if let Value::Function { def, .. } = &export_value {
                                                 functions.insert(item_name.clone(), Arc::clone(def));
                                             }

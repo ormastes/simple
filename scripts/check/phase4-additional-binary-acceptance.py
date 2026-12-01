@@ -241,9 +241,26 @@ def serial_mcp(binary, evidence):
             # This app's real handler returns an ordinary text result for invalid
             # parameters; do not invent an isError requirement absent from its API.
             require(protocol.tool_text(reply).strip() == "Missing required argument: device",
-                    "serial connection handler did not reject the missing device")
+                    "serial connection handler did not reject the missing device argument")
             require(process.poll() is None, "serial server exited while stdin remained open")
             evidence.checks += 1
+            # Missing argument above never opens a device. Exercise the actual
+            # serial_open failure branch with an absent ordinary pathname, not
+            # a guessed COM number or a physical serial device.
+            with tempfile.TemporaryDirectory(prefix="serial-mcp-negative-") as fixture:
+                device = str(Path(fixture) / "absent-parent" / "serial-device")
+                require(not Path(device).parent.exists() and not Path(device).exists(),
+                        "serial negative fixture must have an absent parent")
+                reply = request("tools/call", {"name": "serial_open", "arguments":
+                    {"device": device, "baud": 115200}}, 30)
+                require("error" not in reply and protocol.tool_text(reply).strip() ==
+                        "Failed to open serial port: " + device + " at 115200 baud",
+                        "serial_open did not reject a nonexistent device pathname")
+                require(not Path(device).parent.exists() and not Path(device).exists(),
+                        "serial_open created the absent device fixture")
+                require(process.poll() is None,
+                        "serial server exited after failed device open with stdin open")
+                evidence.checks += 1
             reply = request("phase4/unknown-method", {}, 4)
             require(reply.get("error", {}).get("code") == -32601 and "result" not in reply,
                     "serial unknown method must return -32601")

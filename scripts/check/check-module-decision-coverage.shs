@@ -23,6 +23,12 @@
 #          says why.
 #   3. the whole module set: >= set_pct (70) % of decisions AND of conditions,
 #      merged over unit + integration + system specs;
+#   A module absent from every report is not-loaded (FAIL), except a
+#   DECLARATION-ONLY module: no fn/method definition and no decision keyword
+#   outside comments and docstrings. The collector writes a file's rows (and
+#   its `sources` row) only for executed lines/decisions/conditions, so such a
+#   module can never be listed and has nothing to cover; it is reported as
+#   "declarations only" and adds nothing to the set denominator.
 #   4. spec-as-document step (REQUIRED per set): `sspec-maintain scan` per spec
 #      with the set's `sspec |set, min_score, deny_severity|` policy. A set with
 #      no sspec row is ERROR; --no-sspec downgrades an otherwise green verdict
@@ -57,8 +63,8 @@
 #   ERROR — nothing was checked (<why>)                  exit 2
 # A failing/crashing spec, a missing report or spec, 0 modules, an empty
 # denominator, a bad range or a scanner operational failure is ERROR, never a
-# pass. The selftest runs first on every invocation and is fatal. Not wired into
-# any push tier (see scripts/check/guard_wiring_optout.txt).
+# pass. The selftest runs first on every invocation and is fatal. Wired as the
+# ADVISORY push row push-module-decision-coverage (MUST_CHECK_ADVISORY=1).
 # Runtime: the selftest replays hand-written reports (no interpreter), but it
 # spawns many awk/git/sed processes; on the Windows dev host that is minutes
 # (6-12 observed), not seconds. Kept as is.
@@ -263,7 +269,7 @@ function defname(line,   s) {
 }
 # scan_fns: every fn/method of module m -> fs/fe (line range), fnm, fgate (gated
 # as exported), fmeth, ftail (body is one tail expression); modcount[name].
-function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, indoc, first, he, hl2, w, w2, n2, exl) {
+function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, bi, l, indoc, first, he, hl2, w, w2, n2, exl) {
     delete fs; delete fe; delete fnm; delete fgate; delete fmeth; delete ftail; delete find; delete fext
     delete fdone; delete srcl; delete ctx; delete modcount; delete expn
     nf = 0; ln = 0; path = root "/" m
@@ -272,6 +278,7 @@ function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, ind
         sl = strip(line)
         if (sl == "") continue
         ind = indent(line)
+        if (sl ~ /^[])}]/) continue    # a closing bracket at the margin continues a multi-line signature; it never ends a definition
         for (j = 1; j <= nf; j++) if (!fdone[j] && find[j] >= ind) { fdone[j] = 1; fe[j] = ln - 1 }
         for (d = ind; d < 40; d++) delete ctx[d]
         nm2 = defname(line)
@@ -304,13 +311,14 @@ function scan_fns(m,   path, ln, line, j, k, ind, sl, nm2, d, parent, nb, l, ind
             if (strip(srcl[fs[j]]) ~ /\)[ \t]*(->[^:]*)?:[ \t]*[^ \t]/) ftail[j] = 1
             continue
         }
-        nb = 0; indoc = 0; first = ""
+        nb = 0; indoc = 0; first = ""; bi = -1
         for (l = he + 1; l <= fe[j]; l++) {
             sl = strip(srcl[l])
             if (sl == "") continue
             if (indoc) { if (index(srcl[l], "\"\"\"") > 0) indoc = 0; continue }
             if (index(sl, "\"\"\"") == 1) { w = srcl[l]; if (gsub("\"\"\"", "", w) == 1) indoc = 1; continue }
-            nb++; if (nb == 1) { first = sl; sub(/[ \t(:].*$/, "", first) }
+            if (nb >= 1 && indent(srcl[l]) > bi) continue    # continuation line of the first statement
+            nb++; if (nb == 1) { bi = indent(srcl[l]); first = sl; sub(/[ \t(:].*$/, "", first) }
         }
         if (nb == 1 && first !~ /^(return|val|var|if|elif|else|for|while|match|case|break|continue|pass|print|assert|use|throw|raise|defer|loop|unsafe|with|fn|me|static|pub|export)$/) ftail[j] = 1
     }
@@ -342,6 +350,26 @@ function fallback_state(m, j,   n, other) {
     if (other > 0) return "name-defined-in-another-source"
     return ""
 }
+# decl_only: 1 when module m declares no fn/method and no line outside comments
+# and docstrings carries a decision keyword. The collector writes rows (and so a
+# `sources` row) only for files with executed lines/decisions/conditions, so such
+# a module can never appear in a report; it has nothing to cover. Anything else
+# absent from the report is not-loaded.
+function decl_only(m,   path, line, sl, indoc, w, n2, toks, k, bad) {
+    path = root "/" m; indoc = 0; bad = 0
+    while ((getline line < path) > 0) {
+        sl = strip(line)
+        if (sl == "") continue
+        if (indoc) { if (index(line, "\"\"\"") > 0) indoc = 0; continue }
+        if (index(sl, "\"\"\"") == 1) { w = line; if (gsub("\"\"\"", "", w) == 1) indoc = 1; continue }
+        if (defname(line) != "") { bad = 1; break }
+        n2 = split(sl, toks, /[^A-Za-z0-9_]+/)
+        for (k = 1; k <= n2; k++) if (toks[k] ~ /^(if|elif|else|while|match|case|for|and|or|not|loop)$/) { bad = 1; break }
+        if (bad) break
+    }
+    close(path)
+    return bad ? 0 : 1
+}
 function entered_fn(m, j,   l) {
     for (l = fs[j]; l <= fe[j]; l++) if ((m SUBSEP l) in hl) return 1
     return (fallback_state(m, j) == "") ? 1 : 0
@@ -372,7 +400,10 @@ END {
     printf "T %-58s %-19s %-19s\n", "[" setn "] module (unit specs)", "decisions", "conditions"
     for (i = 1; i <= nm; i++) {
         m = mod[i]
-        if (!(m in a)) { print "F " m "(not-loaded)"; printf "T %-58s not loaded\n", m; continue }
+        if (!(m in a)) {
+            if (decl_only(m)) { printf "T %-58s declarations only (no fn, no decision): nothing to record\n", m; continue }
+            print "F " m "(not-loaded)"; printf "T %-58s not loaded\n", m; continue
+        }
         split(a[m], x, " "); sdt += x[1]; sdc += x[2]; sct += x[3]; scc += x[4]
         if (m in u) split(u[m], y, " "); else { y[1] = y[2] = y[3] = y[4] = 0 }
         printf "T %-58s %6s%% %5d/%-5d %6s%% %5d/%-5d\n", m, pct(y[2], y[1]), y[2], y[1], pct(y[4], y[3]), y[4], y[3]
@@ -605,7 +636,7 @@ mkreport() {
         print "# Coverage Report"; print "version: 1.0"; print ""
         print "functions |name, call_count|"; print "    a, 3"; print "    b, " b
         for (i = 1; i <= tr; i++) print "    tail, " tc
-        print "    tail_m, 5"; print "    zfn, 4"; print ""
+        print "    tail_m, 5"; print "    tail2, 5"; print "    zfn, 4"; print ""
         print "lines |file, line, hit_count|"; print "    " f ", 2, 3"; if (b + 0 > 0) print "    " f ", 4, " b; print ""
         print "decisions |id, file, line, column, true_count, false_count|"
         for (i = 1; i <= 100; i++) { cov = (i >= first && i <= c); printf "    %d, %s, %d, 1, %d, %d\n", i, f, i, (cov ? 1 : 0), (cov ? (one == 1 ? 0 : 1) : 0) }
@@ -765,12 +796,36 @@ sspec |set, min_score, deny_severity|
     mkall "$W" 100 3 "$WC" 100
     expect "CRLF sources parse like LF sources" 0 PASS "$st/crlf.sdn" || return 1
 
+    # A closing bracket at the margin continues a multi-line signature; a tail
+    # expression may continue on deeper lines. Both used to hide a real body.
+    cp "$ROOT/src/m.spl" "$st/m.keep"
+    printf 'pub fn b(\n) -> i64:\n    val v = 2\n    return v\n' >"$ROOT/src/m.spl"
+    mkall "$W" 100 3
+    expect "a multi-line signature does not end the fn at its closing bracket" 0 PASS "$st/ok.sdn" || return 1
+    cp "$st/m.keep" "$ROOT/src/m.spl"
+    printf 'pub fn tail2() -> i64:\n    wrap(7,\n        0)\n' >"$ROOT/src/tl.spl"
+    WT=$(printf '%s' "$W" | sed 's/m\.spl$/tl.spl/')
+    cfg "$st/tl.sdn" "src/m.spl, true" "src/tl.spl, true"
+    mkall "$W" 100 3 "$WT" 100
+    expect "a tail expression continued on deeper lines is still one tail expression" 0 PASS "$st/tl.sdn" || return 1
+
     # Zero-decision modules.
     printf 'pub fn zfn() -> i64:\n    5\n' >"$ROOT/src/z0.spl"
     mkall "$W" 100 3 "$WZ" -1
     expect "zero-decision module passes vacuously" 0 PASS "$st/zero.sdn" || return 1
     for r in u i s; do printf '# Coverage Report\nfunctions |name, call_count|\n    zfn, 4\n\nsources |file, crc32|\n    %s, 0\n' "$WZ" >"$st/rep/${r}_spec.sdn"; done
     expect "set with no denominator is ERROR" 2 ERROR "$st/zeroset.sdn" || return 1
+    # Declaration-only modules: the collector never lists them (no executable rows).
+    printf '# types only\nuse x.{A}\n\npub struct D:\n    """doc: if this or that"""\n    a: i64\n    b: [text] = []\n' >"$ROOT/src/d0.spl"
+    printf 'pub struct D:\n    a: i64\n\nval K = if true: 1 else: 2\n' >"$ROOT/src/dv.spl"
+    printf 'pub struct D:\n    a: i64\n\nimpl D:\n    me get() -> i64:\n        self.a\n' >"$ROOT/src/dm.spl"
+    cfg "$st/decl.sdn" "src/m.spl, true" "src/d0.spl, true"
+    cfg "$st/declv.sdn" "src/m.spl, true" "src/dv.spl, true"
+    cfg "$st/declm.sdn" "src/m.spl, true" "src/dm.spl, true"
+    mkall "$W" 100 3
+    expect "an unlisted declaration-only module has nothing to record" 0 PASS "$st/decl.sdn" || return 1
+    expect "an unlisted module with a top-level decision is not loaded" 1 FAIL "$st/declv.sdn" "dv.spl(not-loaded" || return 1
+    expect "an unlisted module with a method is not loaded" 1 FAIL "$st/declm.sdn" "dm.spl(not-loaded" || return 1
 
     # --changed against a real scratch repository.
     gitr init -q 2>/dev/null || return 1

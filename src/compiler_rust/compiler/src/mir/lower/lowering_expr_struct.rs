@@ -599,6 +599,40 @@ impl<'a> MirLowerer<'a> {
                 });
                 raw_word
             });
+        } else if element_expr_ty == TypeId::F64
+            && self.is_f64_lane_array(receiver_ty)
+            && matches!(
+                index_ty,
+                TypeId::I8
+                    | TypeId::I16
+                    | TypeId::I32
+                    | TypeId::I64
+                    | TypeId::U8
+                    | TypeId::U16
+                    | TypeId::U32
+                    | TypeId::U64
+            )
+        {
+            // Packed `[f64]` read: one call returning the raw double, exactly
+            // where the generic path ended in `rt_array_get` + `UnboxFloat`.
+            // The accessor checks the layout, so a boxed array behind a
+            // `[f64]` type still reads correctly. It needs the array itself,
+            // not a hoisted data pointer.
+            let array_reg = if hoisted_data_ptr.is_some() {
+                self.lower_expr(receiver)?
+            } else {
+                receiver_reg
+            };
+            return self.with_func(|func, current_block| {
+                let raw_f64 = func.new_vreg();
+                let block = func.block_mut(current_block).unwrap();
+                block.instructions.push(MirInst::Call {
+                    dest: Some(raw_f64),
+                    target: CallTarget::from_name("rt_typed_f64_at"),
+                    args: vec![array_reg, index_reg],
+                });
+                raw_f64
+            });
         } else if receiver_is_u64_array
             && matches!(
                 index_ty,

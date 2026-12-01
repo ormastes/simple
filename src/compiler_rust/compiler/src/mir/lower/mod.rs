@@ -24,7 +24,9 @@ mod lowering_expr_struct;
 mod lowering_gpu;
 mod lowering_stmt;
 mod lowering_types;
+mod object_borrow;
 mod receiver_field_rewrite;
+mod returned_struct_free;
 
 #[cfg(test)]
 mod tests;

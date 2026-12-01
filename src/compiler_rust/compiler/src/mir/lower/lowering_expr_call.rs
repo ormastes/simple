@@ -711,8 +711,26 @@ impl<'a> MirLowerer<'a> {
             HirExprKind::Global(name) if self.borrow_summary.contains(name) => Some(name),
             _ => None,
         };
+        // Todo 611: struct/class locals the object release proof lent to a
+        // borrowing parameter (`check_object_lend`).
+        let lent: Vec<(usize, TypeId)> = args
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, arg)| self.lent_object_local(arg).map(|_| (pos, arg.ty)))
+            .collect();
         self.last_plain_call = None;
         let result = self.lower_call_expr_dispatch(callee, args, expr_ty)?;
+        if !lent.is_empty() {
+            let plain = match &callee.kind {
+                HirExprKind::Global(name) => self.last_plain_call.clone().filter(|(n, _)| n == name),
+                _ => None,
+            };
+            let what = match &callee.kind {
+                HirExprKind::Global(name) => format!("call to `{name}`"),
+                _ => "indirect call".to_string(),
+            };
+            self.check_object_lend(&what, plain.as_ref(), result, args.len(), &lent)?;
+        }
         if let Some(name) = summarized {
             if !self.last_plain_call.as_ref().is_some_and(|(n, r)| n == name && *r == result) {
                 return Err(MirLowerError::Unsupported(format!(
@@ -1170,9 +1188,13 @@ impl<'a> MirLowerer<'a> {
             // because functions were registered with all params but calls tried to inject again
 
             self.coerce_args_for_bool_params(callee, args, &mut arg_regs)?;
-            self.box_args_for_any_params(callee, args, &mut arg_regs)?;
             if self.extern_fn_name_set.contains(name.as_str()) {
+                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
                 self.mark_extern_scalar_out_slots(args, &arg_regs)?;
+            } else {
+                // Before boxing: a struct argument is a heap word either way.
+                self.copy_struct_args_for_erased_params(name, args, &mut arg_regs)?;
+                self.box_args_for_any_params(callee, args, &mut arg_regs)?;
             }
 
             // Colliding private helpers were emitted under mangled names (see
@@ -1188,15 +1210,14 @@ impl<'a> MirLowerer<'a> {
                 None => None,
                 Some(candidates) => {
                     let arg_tys: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
-                    let exact = candidates.iter().find(|(param_tys, _)| *param_tys == arg_tys);
                     // No exact match: the ONE candidate whose every other slot
-                    // is an Any parameter (a generic `T` lowers to a
-                    // registered `HirType::Any`, not the `TypeId::ANY`
-                    // constant) accepts the arguments, so `kind<T>(v: T)`
+                    // is an Any parameter (a generic `T` and an untyped
+                    // parameter both lower to `TypeId::ANY` (TypeId(14)), or a
+                    // registered `HirType::Any`) accepts the arguments, so `kind<T>(v: T)`
                     // beside `kind(o: Other)` takes `kind(Box(..))`. Taken
                     // only when every OTHER same-arity candidate provably
-                    // rejects the call -- some position pairs a concrete class
-                    // argument with a different concrete class parameter -- so
+                    // rejects the call -- some position pairs a concrete
+                    // argument with a parameter of a different kind -- so
                     // the JIT can never pick a body the interpreter's scoring
                     // would not (`f<T>(xs: [T])` beside `f<T>(v: T)` on
                     // `f([1, 2])` falls through to the error and the module
@@ -1210,14 +1231,59 @@ impl<'a> MirLowerer<'a> {
                         ty == TypeId::ANY
                             || matches!(registry.and_then(|r| r.get(ty)), Some(crate::hir::HirType::Any))
                     };
-                    let is_class =
-                        |ty: TypeId| matches!(registry.and_then(|r| r.get(ty)), Some(crate::hir::HirType::Struct { .. }));
-                    let provably_rejects = |param_tys: &[TypeId]| {
-                        param_tys
-                            .iter()
-                            .zip(&arg_tys)
-                            .any(|(p, a)| p != a && is_class(*p) && is_class(*a))
+                    // The runtime kind a value of a concrete type always has,
+                    // for the kinds the interpreter's scoring
+                    // (`value_type_matches_name`) never crosses: a class (by
+                    // identity), a number (int and float grouped, so no
+                    // numeric widening is assumed away), text, bool. `None`
+                    // (Any, arrays, generics, traits, ...) never rejects.
+                    #[derive(PartialEq)]
+                    enum Kind {
+                        Class(TypeId),
+                        Num,
+                        Text,
+                        Bool,
+                    }
+                    let kind = |ty: TypeId| match registry.and_then(|r| r.get(ty)) {
+                        Some(crate::hir::HirType::Struct { .. }) => Some(Kind::Class(ty)),
+                        Some(crate::hir::HirType::Int { .. } | crate::hir::HirType::Float { .. }) => Some(Kind::Num),
+                        Some(crate::hir::HirType::String) => Some(Kind::Text),
+                        Some(crate::hir::HirType::Bool) => Some(Kind::Bool),
+                        _ => None,
                     };
+                    // Some position pairs a concrete argument with a
+                    // parameter of a different concrete kind, so the
+                    // interpreter can never pick this candidate either.
+                    let provably_rejects = |param_tys: &[TypeId]| {
+                        param_tys.iter().zip(&arg_tys).any(|(p, a)| match (kind(*p), kind(*a)) {
+                            (Some(pk), Some(ak)) => pk != ak,
+                            _ => false,
+                        })
+                    };
+                    // Every OTHER same-arity candidate provably rejects the
+                    // call (see `provably_rejects`).
+                    let others_reject = |selected: &String| {
+                        candidates
+                            .iter()
+                            .filter(|(param_tys, mangled)| mangled != selected && param_tys.len() == arg_tys.len())
+                            .all(|(param_tys, _)| provably_rejects(param_tys))
+                    };
+                    // An Any-typed argument (an untyped parameter relayed as
+                    // `relay(v) -> kind(v)`) "exactly" matches an Any slot --
+                    // a generic `T` or an untyped parameter -- but the
+                    // interpreter dispatches on the RUNTIME value, so
+                    // `kind(o: Other)` would run for an `Other`. With an Any
+                    // argument the exact match is therefore taken only when
+                    // every other same-arity candidate provably rejects the
+                    // call; otherwise the call falls through to the error and
+                    // the module demotes, matching the interpreter.
+                    // Bug: interpreter_generic_overload_candidate_never_scores_2026-11-30
+                    // (probe `a`).
+                    let any_arg = arg_tys.iter().any(|a| is_any_slot(*a));
+                    let exact = candidates
+                        .iter()
+                        .find(|(param_tys, _)| *param_tys == arg_tys)
+                        .filter(|(_, mangled)| !any_arg || others_reject(mangled));
                     let generic_fit = || {
                         let fits = |param_tys: &[TypeId]| {
                             param_tys.len() == arg_tys.len()
@@ -1228,11 +1294,7 @@ impl<'a> MirLowerer<'a> {
                             (Some(only), None) => only,
                             _ => return None,
                         };
-                        candidates
-                            .iter()
-                            .filter(|(param_tys, mangled)| mangled != &only.1 && param_tys.len() == arg_tys.len())
-                            .all(|(param_tys, _)| provably_rejects(param_tys))
-                            .then_some(only)
+                        others_reject(&only.1).then_some(only)
                     };
                     // No exact type match (args may have inferred as Any): if the
                     // arity singles out one candidate, that is still unambiguous.

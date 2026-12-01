@@ -1,0 +1,92 @@
+# @cover src/lib/nogc_sync_mut/js/engine/runtime.spl 80%
+# @cover src/lib/gc_async_mut/web/browser_session.spl 80%
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# @req REQ-SSPEC-SYSTEM
+# WebAssembly.validate must be answered from the bytes by the general
+# interpreter path, never by an exact-source shortcut (design D14,
+# "Simple Web — Shared Execution" §2.1 "JS example shortcuts").
+# Every expected value below is the output of node v22.14.0 for the same
+# source text.
+"""
+# WebAssembly Validate General Behaviour
+
+## Overview
+
+Runtime-written headers, a corrupted magic, and a validate() replaced by an
+earlier evaluation prove the answer comes from executing the program.
+"""
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession}
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.js.types.js_types.{JsValue}
+
+fn _show(v: JsValue) -> text:
+    match v:
+        JsValue.String(s): s
+        JsValue.Boolean(b): if b: "true" else: "false"
+        JsValue.Number(n):
+            var s = "{n}"
+            if s.ends_with(".0"):
+                return s.substring(0, s.len() - 2)
+            s
+        _: "<other>"
+
+fn _session_eval(sources: [text]) -> text:
+    var session = BrowserSession.new()
+    session.open_html("https://example.com/codec.html", "<html><body>codec</body></html>")
+    var last = "none"
+    for source in sources:
+        match session.eval_script(source):
+            Ok(value): last = _show(value)
+            Err(err): last = "error"
+    last
+
+describe "WebAssembly.validate answers from the bytes":
+    it "accepts a runtime-written module header":
+        expect(_session_eval(["var hdr = new Uint8Array(8); hdr[1] = 97; hdr[2] = 115; hdr[3] = 109; hdr[4] = 1; WebAssembly.validate(hdr)"])).to_equal("true")
+
+    it "rejects a runtime-written corrupt magic":
+        expect(_session_eval(["var hdr2 = new Uint8Array(8); hdr2[1] = 97; hdr2[2] = 115; hdr2[3] = 110; hdr2[4] = 1; WebAssembly.validate(hdr2)"])).to_equal("false")
+
+    it "rejects encodeInto bytes with a corrupt magic":
+        expect(_session_eval(["var d8 = new Uint8Array(8); var rr = new TextEncoder().encodeInto('\\u0000asn\\u0001\\u0000\\u0000\\u0000', d8); rr.read + ':' + rr.written + ':' + WebAssembly.validate(d8)"])).to_equal("8:8:false")
+
+    it "uses a WebAssembly.validate replaced by an earlier evaluation":
+        expect(_session_eval(["WebAssembly.validate = function (b) { return false; };", "var dst = new Uint8Array(8); var r = new TextEncoder().encodeInto('\\u0000asm\\u0001\\u0000\\u0000\\u0000', dst); r.read + ':' + r.written + ':' + WebAssembly.validate(dst)"])).to_equal("8:8:false")
+
+    it "answers the former exact-source string verbatim":
+        expect(_session_eval(["var dst = new Uint8Array(8); var r = new TextEncoder().encodeInto('\\u0000asm\\u0001\\u0000\\u0000\\u0000', dst); r.read + ':' + r.written + ':' + WebAssembly.validate(dst)"])).to_equal("8:8:true")
+
+describe "WebAssembly.validate checks module structure (node v22.14.0 oracle)":
+    it "rejects an unknown section id":
+        expect(_session_eval(["WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,99,0]))"])).to_equal("false")
+
+    it "rejects a function section without a type section":
+        expect(_session_eval(["WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,3,2,1,0]))"])).to_equal("false")
+
+    it "rejects a function section without a code section":
+        expect(_session_eval(["WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0]))"])).to_equal("false")
+
+    it "rejects sections out of order":
+        expect(_session_eval(["WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,3,2,1,0,1,4,1,96,0,0]))"])).to_equal("false")
+
+    it "accepts a well-formed function module and a custom section":
+        expect(_session_eval(["WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,10,4,1,2,0,11]))"])).to_equal("true")
+        expect(_session_eval(["WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,0,3,1,120,0]))"])).to_equal("true")
+
+    it "throws TypeError for a non-buffer argument":
+        expect(_session_eval(["var r = 'no-throw'; try { WebAssembly.validate(123); } catch (e) { r = e.name; } r"])).to_equal("TypeError")
+
+    it "throws TypeError for a plain array, a plain object and a string":
+        expect(_session_eval(["var r = 'no-throw'; try { WebAssembly.validate([0,97,115,109,1,0,0,0]); } catch (e) { r = e.name; } r"])).to_equal("TypeError")
+        expect(_session_eval(["var r = 'no-throw'; try { WebAssembly.validate({}); } catch (e) { r = e.name; } r"])).to_equal("TypeError")
+        expect(_session_eval(["var r = 'no-throw'; try { WebAssembly.validate('0061736d01000000'); } catch (e) { r = e.name; } r"])).to_equal("TypeError")
+
+    it "throws TypeError for a DataView, as node v22.14.0 does":
+        expect(_session_eval(["var r = 'no-throw'; try { WebAssembly.validate(new DataView(new Uint8Array([0,97,115,109,1,0,0,0]).buffer)); } catch (e) { r = e.name; } r"])).to_equal("TypeError")
+
+    it "accepts an ArrayBuffer and an offset typed-array view":
+        expect(_session_eval(["WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]).buffer)"])).to_equal("true")
+        expect(_session_eval(["WebAssembly.validate(new Uint8Array([9,9,0,97,115,109,1,0,0,0]).subarray(2))"])).to_equal("true")
