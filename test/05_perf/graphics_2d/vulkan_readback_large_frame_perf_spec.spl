@@ -11,7 +11,8 @@ Ownership contract pinned here: `read_pixels_with_source().pixels` belongs to
 the caller. The backend keeps no reference to it, so
 
 - a kept frame never changes when later frames render (damage-scoped frame,
-  full-surface frame, present()) -- checked on every engine, 200x120;
+  staged present-damage frame, full-surface frame, present()) -- checked on
+  every engine, 200x120;
 - the caller may release it (`rt_array_free`) and the backend's next readback
   and present are unaffected -- checked under the JIT.
 
@@ -156,6 +157,38 @@ fn held_frame_changes() -> [i64]:
     b.shutdown()
     [changed, damage_writes]
 
+fn staged_damage_frame_changes() -> [i64]:
+    """Same, for the explicitly staged present-damage route (damaged Draw IR
+    composition reads before it presents): two frames repaint the SAME rect,
+    so a kept frame that shared the mirror would show the later colour."""
+    val b = VulkanBackend.create()
+    if not b.init(OW, OH):
+        return [-1, 0]
+    var changed: i64 = 0
+    var patched: i64 = 0
+    b.clear(BG_A)
+    val seed = b.read_pixels_with_source()
+    b.present()
+    if not b.stage_present_damage([20, 30, 10, 10]):
+        return [-1, 0]
+    b.draw_rect_filled(20, 30, 10, 10, FG_1)
+    val kept_1 = b.read_pixels_with_source()
+    patched = patched + b.mirror_copy_iterations
+    b.present()
+    if count_not(kept_1.pixels, BG_A) != 100 or kept_1.pixels[30 * OW + 20] != FG_1:
+        changed = changed + 1
+    if not b.stage_present_damage([20, 30, 10, 10]):
+        return [-1, 0]
+    b.draw_rect_filled(20, 30, 10, 10, FG_2)
+    val kept_2 = b.read_pixels_with_source()
+    patched = patched + b.mirror_copy_iterations
+    b.present()
+    changed = changed + count_not(seed.pixels, BG_A) + count_not(kept_1.pixels, FG_1) - (OW * OH - 100)
+    if count_not(kept_2.pixels, BG_A) != 100 or kept_2.pixels[30 * OW + 20] != FG_2:
+        changed = changed + 1
+    b.shutdown()
+    [changed, patched]
+
 fn released_frame_errors() -> i64:
     """Wrong pixels after the caller releases each frame it was handed; -1
     when the host has no usable Vulkan backend. JIT only."""
@@ -244,6 +277,11 @@ describe "Vulkan 2D frame with full readback at large sizes":
             if gpu_perf_engine() == "interp" and env_get("SIMPLE_VK_READBACK") != "loop":
                 # Both partial frames took the damage-scoped route.
                 expect(r[1]).to_equal(200)
+            val st = staged_damage_frame_changes()
+            print "[perf] vulkan readback ownership (staged damage): engine={gpu_perf_engine()} changed_px={st[0]} staged_route_writes={st[1]}"
+            expect(st[0]).to_equal(0)
+            # Both staged frames patched exactly their rect on every engine.
+            expect(st[1]).to_equal(200)
 
     it "keeps reading and presenting after the caller releases its frames":
         if gpu_perf_engine() != "jit":
