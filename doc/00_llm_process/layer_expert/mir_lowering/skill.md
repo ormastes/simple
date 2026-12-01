@@ -1060,3 +1060,22 @@ was removed: it discarded value-returning `merge` results. Bug:
   temporaries, module-init loops, and the field values of a freed block.
 - Specs: `jit_block_object_release_spec.spl` (RSS budget + escape cases; run
   it with `SIMPLE_MEM_HARDEN=1` too), `object_release_tests.rs`.
+
+## 2026-12-01 — `return` inside a lambda or an inlined `it` is scoped to it
+
+Two lowering contexts look like a function body but are not one. (1) A lambda
+body is lowered into the PARENT's blocks and outlined later, so
+`HirStmt::Return` there used to read the parent's `return_type`, contracts,
+defers and drops. A bare `return` in a nil-bodied lambda became `Return(None)`
+in an outlined function declared I64, which codegen lowers to `ud2` (SIGILL,
+exit 132). `return 7` was boxed for a `-> i64?` parent and came back as 56.
+(2) On the JIT spec entry an sspec `it` is INLINED into `main`, between
+`rt_bdd_it_start_rv` and `rt_bdd_it_end`, so its `return` left `main`.
+
+The fix: `lambda_frames` (whose declared type comes from
+`codegen::lambda_outlined_return_type`, the same rule as
+`create_outlined_function`) plus `lower_lambda_return`, and `example_scopes`
+plus `lower_example_return`, which jumps to the block holding
+`rt_bdd_it_end`. The innermost scope wins. Spec:
+`test/01_unit/compiler/driver/jit_lambda_early_return_spec.spl`. Bug:
+`doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md`.

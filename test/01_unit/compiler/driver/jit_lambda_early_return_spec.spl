@@ -1,0 +1,72 @@
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/jit_spec_it_early_return_after_class_binding_sigill_2026-12-01.md
+#
+# Two paths, one trap. (1) A `return` inside a lambda body (a `\:` lambda, a
+# trailing block) must leave the LAMBDA. The seed MIR typed it by the ENCLOSING
+# function: a bare `return` in a nil-bodied lambda became `Return(None)` in an
+# outlined function declared I64, which Cranelift lowers to the fail-fast `ud2`
+# trap (SIGILL, exit 132), and `return 7` inside a parent declared `-> i64?` /
+# `-> f64` was boxed or bit-cast for the parent's slot (56,
+# 4619567317775286272). (2) An sspec `it` is NOT a lambda on the JIT spec entry:
+# the HIR inlines its body into `main` between `rt_bdd_it_start_rv` and
+# `rt_bdd_it_end`, so a `return` there left `main` (same trap) instead of the
+# example.
+#
+# Fixtures: test/fixtures/jit_lambda_early_return/{main.spl,it_early_return.spl}.
+#
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_stmt.rs
+# @cover src/compiler_rust/compiler/src/mir/lower/lowering_expr_async.rs
+# @cover src/compiler_rust/compiler/src/hir/lower/stmt_lowering.rs
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{shell, env_get}
+
+extern fn rt_path_absolute(path: text) -> text?
+
+fn _ler_seed_bin() -> text:
+    # SIMPLE_BIN lets a lane point this at a freshly built candidate.
+    val override_bin = env_get("SIMPLE_BIN") ?? ""
+    if override_bin != "":
+        return override_bin
+    rt_path_absolute("bin/simple") ?? ""
+
+fn _ler_run(file: text, mode_env: text) -> ProcessResult:
+    val seed = _ler_seed_bin()
+    val dir = rt_path_absolute("test/fixtures/jit_lambda_early_return") ?? ""
+    # Module-graph warnings are dropped so the captured text stays small.
+    shell("cd {dir} && out=$(SIMPLE_RUST_SEED_WARNING=0 {mode_env} {seed} run {file} 2>&1); rc=$?; printf '%s\\n' \"$out\" | grep -v -E '^(\\[[a-z-]+-warning\\]|warning:)'; echo \"exit=$rc\"")
+
+describe "early return inside a lambda body":
+    it "leaves the lambda under the JIT, typed by the lambda":
+        step("Run the lambda fixture on the JIT lane")
+        val result = _ler_run("main.spl", "SIMPLE_EXECUTION_MODE=jit")
+        expect(result.stdout).to_contain("exit=0")
+        expect(result.stdout).to_not_contain("engine-demotion")
+        expect(result.stdout).to_contain("bare-return lambda\nafter body lambda")
+        expect(result.stdout).to_contain("bare-return block\nafter body block")
+        expect(result.stdout).to_not_contain("not reached")
+        expect(result.stdout).to_contain("opt-lambda=7")
+        expect(result.stdout).to_contain("opt=8")
+        expect(result.stdout).to_contain("f64-lambda=7")
+        expect(result.stdout).to_contain("done")
+
+    it "agrees with the interpreter":
+        step("Run the same fixture interpreted")
+        val result = _ler_run("main.spl", "SIMPLE_EXECUTION_MODE=interpret")
+        expect(result.stdout).to_contain("exit=0")
+        expect(result.stdout).to_contain("bare-return lambda\nafter body lambda")
+        expect(result.stdout).to_contain("bare-return block\nafter body block")
+        expect(result.stdout).to_not_contain("not reached")
+        expect(result.stdout).to_contain("opt-lambda=7")
+        expect(result.stdout).to_contain("f64-lambda=7")
+
+    it "leaves an sspec it block on the JIT spec entry":
+        step("Run the it fixture with SIMPLE_JIT_SPEC_ENTRY=1")
+        val result = _ler_run("it_early_return.spl", "SIMPLE_EXECUTION_MODE=jit SIMPLE_JIT_SPEC_ENTRY=1")
+        expect(result.stdout).to_contain("exit=0")
+        expect(result.stdout).to_contain("early-return taken")
+        expect(result.stdout).to_contain("loop-return at 2")
+        expect(result.stdout).to_contain("lambda-in-it=4")
+        expect(result.stdout).to_contain("next example ran")
+        expect(result.stdout).to_contain("executed on cranelift-jit: 4 passed, 0 failed")

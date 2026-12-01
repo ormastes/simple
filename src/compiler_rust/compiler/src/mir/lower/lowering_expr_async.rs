@@ -23,7 +23,13 @@ impl<'a> MirLowerer<'a> {
         let outer_lambda_params = self.lambda_param_types.len();
         self.lambda_param_types
             .extend(param_local_indices.iter().copied().zip(params.iter().map(|(_, ty)| *ty)));
+        // A `return` in the body leaves the lambda, not the enclosing function.
+        self.lambda_frames.push(super::lowering_core::LambdaFrame {
+            return_type: crate::codegen::lambda_outlined_return_type(body.ty),
+            body_type: body.ty,
+        });
         let body_reg = self.lower_expr(body);
+        self.lambda_frames.pop();
         self.lambda_param_types.truncate(outer_lambda_params);
         let body_reg = body_reg?;
 
