@@ -4,7 +4,7 @@ Date: 2026-09-07
 Lane: SIMPLEORCH (`.spipe/simple_orchestrator/state.md`)
 Owner: whoever holds the SIMPLEORCH lane
 Requirement: ORCH-006 (native Linux containers), research §4.2 / §13.5
-Status: PARTIAL — host privilege resolved 2026-12-01 (rootless Podman launches); live restart/recover and churn evidence still open
+Status: PARTIAL — host privilege resolved 2026-12-01 (rootless Podman launches); live restart/recover and churn proven 2026-12-01 on the Rust seed (diagnostic); self-hosted re-run and runner-level resume still open
 
 ## The row
 
@@ -131,6 +131,57 @@ prove restart recovery or the churn latency/RSS budget. The `container-oci` row
 above stays open for those. Receipts: `.spipe/simple_orchestrator/state.md`
 § "Slice 2c". That evidence comes from the Rust seed interpreter and is
 diagnostic.
+
+## 2026-12-01 (later) — live restart/recover and churn on rootless Podman
+
+`test/02_integration/lib/container/oci_restart_recover_live_spec.spl` drives
+`LinuxOciRuntimeProviderV1` against real rootless Podman 4.9.3 and the local
+`busybox:1.36` digest. It records `pending("BLOCKED: ...")` on a host that
+cannot run that image. Evidence below is from the Rust seed interpreter and is
+diagnostic: binary `~/.cache/simple-interim-seed/f43f68c218e/simple`, sha256
+`f5e6d28ee6bb6585...`, aarch64, each run capped with
+`systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0`.
+
+- **Runner process restart.** A child runner
+  (`oci_restart_runner_child.spl`) launches a container that echoes a nonce and
+  sleeps, then SIGKILLs itself (exit -137). A new provider over the same state
+  directory then recovers the container. The container is `running`, and its
+  native id equals the one `podman ps --filter label=io.simpleorch.pod_uid=...`
+  reports. `logs` carries the nonce. The new provider stops and destroys the
+  container, and a third lifetime honours the destroyed tombstone: it issues no
+  engine command, and `create` is refused with `attempt-already-destroyed`. A
+  provider of another generation is refused with `intent-binding-required`,
+  because the journal is keyed by generation, and the container is left
+  running.
+- **Out-of-band kill.** After `podman kill` with no provider alive, the
+  restarted provider recovers phase `exited`. `wait(observe_native)` returns
+  exit status 137, and `logs` still carries the nonce. Destroy leaves nothing.
+- **Live defect found and fixed.** For a journaled create that never reached
+  the engine, `recover` reported `native-recover-inspect-failed` instead of
+  `native-recover-not-found`. Podman 4.9.3's untyped `podman inspect <name>`
+  (the recover argv) says `Error: no such object: "<name>"` with exit 125, and
+  `native_inspect_definitively_not_found` matched only `no such container`.
+  The unit assertion and this live example were red on that defect first. The
+  classifier now also accepts `no such object` at exit 125 for Podman. After
+  that proof of absence, the same attempt is created, run and destroyed.
+- **Churn** (`SIMPLEORCH_CHURN_N=60`, one provider, prepare, create, start,
+  wait, destroy, then an existence check per cycle): **p50 1148 ms, p95 1395
+  ms, max 1614 ms**. Runner VmRSS was 249420 KiB before and 247388 KiB after,
+  so no growth. 60 states were retained (cap 256), and 0 containers were left
+  behind. The spec took 1:40 wall and 281540 KiB max RSS. Per-cycle latency is
+  dominated by sequential `podman` CLI calls under host load (load average
+  ~18 on 20 cores); the call count was not measured. Raw samples are in `.spipe/simple_orchestrator/state.md`
+  § Slice 2d.
+- **Spec temp leak fixed.** `oci_runtime_v1_spec` left
+  `/tmp/simpleorch-spec-*` and `/tmp/simpleorch-tombstone-spec-*` behind on
+  every run (2 dirs measured). Both examples now remove their journal
+  directories, and a re-run leaves 0.
+
+Still open: a self-hosted re-run of all of the above (no self-hosted binary on
+this host); `pipeline_runner.spl` never calls `recover`, so a restarted CI
+runner does not yet resume from a retained `/tmp/simpleorch-*` journal on its
+own; and the 10,000-attempt scripted churn collector below. The live numbers
+above measure engine CLI latency and do not meet its 5 ms provider budget.
 
 ## 2026-09-23 publication blockers
 

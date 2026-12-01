@@ -42,6 +42,18 @@ still recorded BLOCKED with the probe's reason and never downgraded to a host
 process — both branches are asserted in the spec, plus a probe-versus-direct
 `podman run` oracle.
 
+Provider restart/recover is proven live in
+`test/02_integration/lib/container/oci_restart_recover_live_spec.spl` (§ Slice 2d,
+Rust seed, diagnostic). It SIGKILLs a child runner and recovers the container
+from the journal plus the engine. It also covers an out-of-band kill (exit 137)
+and churn (`SIMPLEORCH_CHURN_N`). Traps:
+- Podman 4.9.3's untyped `podman inspect <name>` reports absence as `no such
+  object`, not `no such container`.
+- The intent journal is keyed by provider generation, so a foreign-generation
+  provider sees `intent-binding-required`, not a generation mismatch.
+- `process_run_timeout` reports death by signal N as `-(128+N)` (SIGKILL = -137).
+- `pipeline_runner.spl` never calls `recover`.
+
 **Corrected 2026-09-07:** an earlier revision of this file said M2+ was blocked
 because `src/lib/nogc_async_mut/kernel_plugin/` is absent. The directory is
 still absent, but it blocks only ORCH-015 (bounded no-GC async hot paths). A
