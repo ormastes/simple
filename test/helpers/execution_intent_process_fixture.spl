@@ -1,0 +1,80 @@
+use app.io.cli_ops.{cli_current_exe_path}
+use app.io.env_ops.{env_vars}
+use app.io.file_ops.{secure_temp_dir, path_absolute, file_exists}
+use app.io.process_ops.{process_run_bounded, process_run_bounded_environment_v1}
+use std.nogc_sync_mut.env.platform.{is_windows, get_temp_dir}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.path.{dirname}
+use std.io_runtime.{env_get, file_copy, file_delete, dir_remove}
+use std.spec.{fail}
+
+fn strict_fixture_blocked(reason: text) -> (text, text, i64):
+    val message = "fixture blocked: " + reason
+    fail(message)
+    ("", message, -1)
+
+fn windows_fixture_child(command: text, args: [text], pins: [(text, text)], standalone: bool) -> (text, text, i64):
+    val inherited = env_vars()
+    if inherited == nil: return strict_fixture_blocked("Windows environment snapshot unavailable")
+    var bindings: [(text, text)] = []
+    var overridden: Dict<text, bool> = {}
+    for pin in pins: overridden[pin.0.upper()] = true
+    for (key, value) in inherited!:
+        val name = key.upper()
+        if overridden.has(name): continue
+        if standalone and name.starts_with("SIMPLE_"): continue
+        bindings.push((key, value))
+    for pin in pins: bindings.push(pin)
+    match process_run_bounded_environment_v1(command, args, bindings, 90000, 131072):
+        case Err(reason): strict_fixture_blocked(reason)
+        case Ok(run):
+            if run.limit_exceeded: return strict_fixture_blocked("capture limit: " + run.limit_type)
+            (run.stdout, run.stderr, run.exit_code)
+
+pub fn strict_execution_fixture_v1(args: [text], mode: text, strict_all: text, delegate: text = "", backend_strict: text = "0") -> (text, text, i64):
+    val no_delegate = if delegate == "": "1" else: "0"
+    val pins = [("SIMPLE_EXECUTION_MODE", mode), ("SIMPLE_JIT_STRICT_ALL", strict_all),
+        ("SIMPLE_EXECUTION_MODE_RECEIPT", "1"), ("SIMPLE_JIT_STRICT", backend_strict),
+        ("SIMPLE_NO_JIT", "0"), ("SIMPLE_BOOTSTRAP_DRIVER", delegate),
+        ("SIMPLE_NO_BOOTSTRAP_DELEGATE", no_delegate)]
+    val executable = cli_current_exe_path()
+    if is_windows(): return windows_fixture_child(executable, args, pins, false)
+    var argv = ["--"]
+    for pin in pins: argv.push(pin.0 + "=" + pin.1)
+    argv.push(executable)
+    for arg in args: argv.push(arg)
+    process_run_bounded("/usr/bin/env", argv, 90000, 131072)
+
+pub fn strict_windows_standalone_fixture_v1(marker: text, mode: text, strict_all: text) -> (text, text, i64):
+    # The native captured-child owner has an explicit environment but no cwd
+    # parameter. Windows PowerShell changes only its own cwd, then invokes the
+    # exact executable. Paths are environment values, never script fragments.
+    val system_root = env_get("SystemRoot")
+    if system_root == "": return strict_fixture_blocked("Windows system root unavailable")
+    val stage = match secure_temp_dir(get_temp_dir(), "simple-strict"):
+        case Ok(path): path
+        case Err(reason): return strict_fixture_blocked(reason)
+    var ancestor = path_absolute(stage).replace("\\", "/")
+    var reached_drive_root = false
+    for depth in 0..256:
+        if not dir_is_real_no_follow(ancestor) or file_exists(ancestor + "/.git"): break
+        if ancestor.byte_len() == 3 and ancestor.ends_with(":/"):
+            reached_drive_root = true
+            break
+        ancestor = dirname(ancestor)
+    if not reached_drive_root:
+        dir_remove(stage, false)
+        return strict_fixture_blocked("cannot establish a non-Git working directory")
+    val source_file = stage + "/marker.spl"
+    if not file_copy(marker, source_file):
+        dir_remove(stage, false)
+        return strict_fixture_blocked("marker copy failed")
+    val pins = [("SIMPLE_EXECUTION_MODE", mode), ("SIMPLE_JIT_STRICT_ALL", strict_all),
+        ("SIMPLE_EXECUTION_MODE_RECEIPT", "1"), ("STRICT_FIXTURE_CWD", stage),
+        ("STRICT_FIXTURE_EXE", cli_current_exe_path())]
+    val shell = system_root + "/System32/WindowsPowerShell/v1.0/powershell.exe"
+    val script = "Set-Location -LiteralPath $env:STRICT_FIXTURE_CWD -ErrorAction Stop; & $env:STRICT_FIXTURE_EXE run marker.spl; exit $LASTEXITCODE"
+    val observed = windows_fixture_child(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], pins, true)
+    file_delete(source_file)
+    dir_remove(stage, false)
+    observed

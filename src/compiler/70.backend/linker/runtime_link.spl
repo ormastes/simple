@@ -1,0 +1,137 @@
+# Public pure relocation transaction over an already resolved/placed image.
+# Publication/mapping, symbol closure and provider qualification remain with
+# their existing owners. Success here means privately relocated bytes only.
+
+use std.common.linker.runtime_image_v1.{
+    RuntimeLinkTargetV1, RuntimeRelocationV1, RuntimeRelocationImageV1,
+    runtime_link_target_equal_v1, runtime_link_target_validate_v1}
+use compiler.common.mir_target_context.{MirTargetContext}
+use compiler.backend.linker.reloc_engine.{
+    RelocArch, reloc_apply, reloc_patch_bytes, reloc_patch_width,
+    reloc_patch_range_valid, read_u32_le}
+use compiler.backend.linker.gpu_smf.smf_reloc_formulas.{smf_reloc_checked_u32}
+
+pub fn runtime_link_target_from_mir_v1(context: MirTargetContext,
+        object_format: text, endian: text, address_width: i64) -> Result<RuntimeLinkTargetV1, text>:
+    """Project the exact context plus explicit data layout; never qualify it."""
+    val target = RuntimeLinkTargetV1(arch: context.arch, os: context.os,
+        abi: context.abi, subarch: context.subarch, cpu_tier: context.cpu_tier,
+        object_format: object_format, endian: endian, address_width: address_width)
+    val reason = runtime_link_target_validate_v1(target)
+    if reason != "": return Err(reason)
+    val _encoder = runtime_link_encoder_v1(target)?
+    Ok(target)
+
+fn runtime_link_encoder_v1(target: RuntimeLinkTargetV1) -> Result<RelocArch, text>:
+    if target.object_format != "elf" or target.endian != "little":
+        return Err("runtime relocation facade requires ELF little-endian encoding")
+    if target.arch == "x86_64" and target.address_width == 64: return Ok(RelocArch.X86_64)
+    if target.arch == "aarch64" and target.address_width == 64: return Ok(RelocArch.AArch64)
+    if target.arch == "arm" and target.address_width == 32: return Ok(RelocArch.Arm32)
+    if target.arch == "riscv32" and target.address_width == 32: return Ok(RelocArch.Riscv32)
+    if target.arch == "riscv64" and target.address_width == 64: return Ok(RelocArch.Riscv64)
+    Err("unsupported runtime relocation architecture/address-width pair")
+
+# Only context-free encodings enter this slice. GOT/TLS, relaxations, paired
+# RISC-V relocations, weak/PLT resolution and veneers need the graph owner.
+fn runtime_link_kind_admitted_v1(arch: text, kind: i64) -> bool:
+    if kind == 0: return true
+    match arch:
+        case "x86_64": [1, 2, 10, 11, 24].contains(kind)
+        case "aarch64": [257, 258, 259, 260, 261, 262, 282, 283].contains(kind)
+        case "arm": [2, 3, 5, 8].contains(kind)
+        case "riscv32": kind == 1
+        case "riscv64": kind == 1 or kind == 2
+        case _: false
+
+fn runtime_link_relative_kind_v1(arch: text, kind: i64) -> bool:
+    (arch == "x86_64" and (kind == 2 or kind == 24)) or
+        (arch == "aarch64" and [260, 261, 262, 282, 283].contains(kind)) or
+        (arch == "arm" and kind == 3)
+
+pub fn runtime_link_relocate_v1(image: RuntimeRelocationImageV1,
+        requested_target: RuntimeLinkTargetV1) -> Result<RuntimeRelocationImageV1, text>:
+    """Validate every edge, then patch a fresh private copy with shared encoders."""
+    val reason = runtime_link_target_validate_v1(image.target)
+    if reason != "": return Err(reason)
+    if not runtime_link_target_equal_v1(image.target, requested_target):
+        return Err("runtime image target differs from requested target")
+    val encoder = runtime_link_encoder_v1(image.target)?
+    val maximum = if image.target.address_width == 32: 4294967295 else: 9223372036854775807
+    # The shared evaluator uses signed i64 target addresses. The unsigned
+    # upper half of a 64-bit address space is explicitly unsupported here.
+    if image.base_address < 0 or image.base_address > maximum:
+        return Err("runtime image base is outside admitted address range")
+    if image.bytes.len() > 0 and image.bytes.len() - 1 > maximum - image.base_address:
+        return Err("runtime image extent exceeds target address range")
+    for byte in image.bytes:
+        if byte < 0 or byte > 255: return Err("runtime image contains a non-byte value")
+    var previous_end = 0
+    for relocation in image.relocations:
+        if relocation.provenance == "": return Err("runtime relocation requires provenance")
+        if not runtime_link_kind_admitted_v1(image.target.arch, relocation.kind):
+            return Err("unsupported context-free runtime relocation {relocation.kind}")
+        val width = reloc_patch_width(encoder, relocation.kind)
+        if not reloc_patch_range_valid(image.bytes.len(), relocation.offset, width):
+            return Err("runtime relocation patch is outside image")
+        if relocation.offset < previous_end:
+            return Err("runtime relocation patches overlap or are not ordered")
+        previous_end = relocation.offset + width
+        if relocation.offset > maximum - image.base_address:
+            return Err("runtime relocation place exceeds target address range")
+        if relocation.symbol_address < 0 or relocation.symbol_address > maximum:
+            return Err("runtime relocation symbol exceeds target address range")
+        # Guard evaluator arithmetic before delegating its formula. These
+        # bounds do not replace the encoder's displacement/alignment checks.
+        if relocation.addend > 0 and relocation.symbol_address > 9223372036854775807 - relocation.addend:
+            return Err("runtime relocation symbol/addend overflow")
+        val effective = relocation.symbol_address + relocation.addend
+        val place = image.base_address + relocation.offset
+        if runtime_link_relative_kind_v1(image.target.arch, relocation.kind):
+            if effective < -9223372036854775807 - 1 + place:
+                return Err("runtime relocation displacement overflow")
+        elif relocation.kind != 0 and (effective < 0 or effective > maximum):
+            return Err("runtime relocation absolute value exceeds target address range")
+        # ELF R_RISCV_32 has a 32-bit field even in an RV64 image. The shared
+        # static arithmetic encoder permits truncation; this runtime facade
+        # requires the existing value oracle's explicit unsigned-width check.
+        if (image.target.arch == "riscv32" or image.target.arch == "riscv64") and relocation.kind == 1:
+            if not smf_reloc_checked_u32(effective).ok:
+                return Err("runtime R_RISCV_32 value exceeds unsigned 32-bit field")
+        if image.target.arch == "aarch64" and (relocation.kind == 282 or relocation.kind == 283):
+            if (place & 3) != 0:
+                return Err("runtime AArch64 branch instruction is not aligned")
+            val opcode = read_u32_le(image.bytes, relocation.offset) & 0xfc000000
+            val expected = if relocation.kind == 283: 0x94000000 else: 0x14000000
+            if opcode != expected:
+                return Err("runtime AArch64 branch relocation does not match instruction")
+        val result = reloc_apply(encoder, image.bytes, relocation.offset,
+            relocation.kind, relocation.symbol_address, relocation.addend, place)
+        if not result.success:
+            return Err("{relocation.provenance}: {result.error}")
+    var patched: [i64] = []
+    var cursor = 0
+    for relocation in image.relocations:
+        while cursor < relocation.offset:
+            patched.push(image.bytes[cursor])
+            cursor = cursor + 1
+        # The shared patch helpers rebuild their input array. Give them only
+        # this bounded field, while preserving its original absolute place.
+        # Gaps/tail are streamed once, avoiding a whole-image copy per edge.
+        val width = reloc_patch_width(encoder, relocation.kind)
+        var field: [i64] = []
+        for index in 0..width:
+            field.push(image.bytes[relocation.offset + index])
+        val encoded = reloc_patch_bytes(encoder, field, 0,
+            relocation.kind, relocation.symbol_address, relocation.addend,
+            image.base_address + relocation.offset)
+        for byte in encoded:
+            patched.push(byte)
+        cursor = relocation.offset + width
+    while cursor < image.bytes.len():
+        patched.push(image.bytes[cursor])
+        cursor = cursor + 1
+    Ok(RuntimeRelocationImageV1(target: image.target,
+        base_address: image.base_address, bytes: patched, relocations: image.relocations))
+
+export runtime_link_target_from_mir_v1, runtime_link_relocate_v1

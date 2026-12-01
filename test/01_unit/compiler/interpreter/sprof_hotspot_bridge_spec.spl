@@ -8,7 +8,8 @@
 # passed as primitives to avoid a circular app.* import) into FunctionProfile
 # facts that drive tiered JIT compile decisions.
 #
-# All tests run in interpreter mode; no native compile or hardware needed.
+# REQ-09: observations remain advisory, including when accompanied by source.
+# These scenarios exercise pure policy; they are not native execution evidence.
 
 use compiler.interp.execution.sprof_hotspot_bridge.{
     SprofHotspot,
@@ -70,15 +71,15 @@ describe "sprof_hotspot_to_profile":
             expect(p.name).to_equal("layout_fn")
 
     context "with source":
-        it "typed_mir is true when source is non-empty":
+        it "nonempty source cannot establish typed MIR":
             val h = sprof_hotspot_with_source("jit_fn", 200, "fn jit_fn(): 0")
             val p = sprof_hotspot_to_profile(h)
-            expect(p.typed_mir).to_equal(true)
+            expect(p.typed_mir).to_equal(false)
 
-        it "safe_deopt is true when source is non-empty":
+        it "nonempty source cannot establish safe deoptimization":
             val h = sprof_hotspot_with_source("jit_fn", 200, "fn jit_fn(): 0")
             val p = sprof_hotspot_to_profile(h)
-            expect(p.safe_deopt).to_equal(true)
+            expect(p.safe_deopt).to_equal(false)
 
 describe "sprof_hotspot_is_eligible":
     context "below threshold, no source":
@@ -95,11 +96,11 @@ describe "sprof_hotspot_is_eligible":
             expect(sprof_hotspot_is_eligible(h, cfg)).to_equal(false)
 
     context "above threshold with source":
-        it "is eligible when call_count meets tier1_threshold and source provided":
+        it "remains ineligible when hot source has no compiler evidence":
             val cfg = make_config()
             # Use a count well above the default tier1_threshold
             val h = sprof_hotspot_with_source("hot_fn", cfg.tier1_threshold + 1, "fn hot_fn(): 1")
-            expect(sprof_hotspot_is_eligible(h, cfg)).to_equal(true)
+            expect(sprof_hotspot_is_eligible(h, cfg)).to_equal(false)
 
 describe "sprof_hotspot_plan reason":
     it "returns missing profile.hot_count when below threshold with source":
@@ -116,11 +117,11 @@ describe "sprof_hotspot_plan reason":
         val reason = sprof_hotspot_plan(h, cfg)
         expect(reason).to_equal("missing source")
 
-    it "returns ready when hot and source present":
+    it "requires typed MIR even when hot and source present":
         val cfg = make_config()
         val h = sprof_hotspot_with_source("hot_src_fn", cfg.tier1_threshold + 1, "fn hot_src_fn(): 2")
         val reason = sprof_hotspot_plan(h, cfg)
-        expect(reason).to_equal("ready")
+        expect(reason).to_equal("missing typed_mir")
 
 describe "sprof_hotspot_call_count_meets_threshold":
     it "returns false for zero":
@@ -140,20 +141,27 @@ describe "sprof_hotspot_call_count_meets_threshold":
         expect(sprof_hotspot_call_count_meets_threshold(cfg.tier1_threshold + 100, cfg)).to_equal(true)
 
 describe "sprof_hotspot_facts":
-    it "facts list contains only typed_mir and safe_deopt for cold function with source":
-        # When source is present: typed_mir=true, safe_deopt=true → 2 facts even when cold.
-        # profile.hot_count is NOT added because call_count < tier1_threshold.
+    it "cold source does not manufacture analysis facts":
         val cfg = make_config()
         val h = sprof_hotspot_with_source("cold_src", 0, "fn cold_src(): 0")
         val facts = sprof_hotspot_facts(h, cfg)
-        expect(facts.len()).to_equal(2)
+        expect(facts.len()).to_equal(0)
 
     it "facts list contains profile.hot_count for hot function with source":
         val cfg = make_config()
         val h = sprof_hotspot_with_source("hot_src", cfg.tier1_threshold + 1, "fn hot_src(): 0")
         val facts = sprof_hotspot_facts(h, cfg)
-        # At minimum profile.hot_count + typed_mir + safe_deopt = 3 facts
-        expect(facts.len() >= 1).to_equal(true)
+        expect(facts.len()).to_equal(1)
+        expect(facts[0]).to_equal("profile.hot_count")
+
+    it "retains malformed source only as advisory input":
+        val cfg = make_config()
+        val h = sprof_hotspot_with_source("unvalidated", cfg.tier1_threshold + 1, "fn (not valid source")
+        val profile = sprof_hotspot_to_profile(h)
+        expect(profile.source).to_equal(h.source)
+        expect(profile.call_count).to_equal(h.call_count)
+        expect(profile.hotspot_semantic_proof).to_equal(false)
+        expect(sprof_hotspot_is_eligible(h, cfg)).to_equal(false)
 
 describe "sprof_hotspots_above_threshold":
     it "returns empty list when all are cold":
