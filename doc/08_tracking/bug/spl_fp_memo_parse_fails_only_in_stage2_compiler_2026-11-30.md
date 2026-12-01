@@ -93,15 +93,20 @@ The base walker (no memo, before binary `lane_c/stage2_simple`) retains
 ~1.4 KB/file, about 14 MB for `src/lib`. So ~100 MB of the 113 MB is
 string temporaries built by the memo code (stat key, rows, render), which
 the native runtimes never reclaim. Per-call retention in the C runtime
-(native probe `test/05_perf/io/stat_walk_rss_probe.spl`, 9,992 calls,
-linear at 10x): `file_open`+`file_close` 0 B, `rt_alloc`/`rt_free` 2 B,
-`descriptor_stat_snapshot_v1` 255-261 B (struct in `Result`), digest
-string 136 B, two-part interpolation 376 B, base walker line 1,113 B.
-The boxing-free `descriptor_stat_snapshot_into_v1` (one reused buffer)
-retains 0-4 B/call; it saves ~5 MB of the 113 MB. The larger lever is a
+(9,992 calls, linear at 10x). The committed native probe
+`test/05_perf/io/stat_walk_rss_probe.spl` measures `file_open`+`file_close`
+at 0 B, `descriptor_stat_snapshot_v1` at 255-262 B (struct in `Result`),
+and the base walker line at 1,113 B. A scratch probe, not committed,
+measured `rt_alloc`/`rt_free` at 2 B, the digest string at 136 B and a
+two-part interpolation at 376 B. The boxing-free
+`descriptor_stat_snapshot_into_v1` (one reused buffer) retains 0-4 B/call.
+For the memo walker's two stat passes that is an estimated ~5 MB of the
+113 MB. The estimate applies the C-runtime rate and is not measured in
+Stage 2 (Rust runtime). The larger lever is a
 transient scope per file: the base walker line drops 1,113 → 402 B/file
 with `transient_scope_begin`/`transient_promote`/`transient_scope_end`
-(probe mode 10). That is untested inside a live build session heap.
+(probe mode 10; the kept lines read back with the same total bytes as
+mode 8). That is untested inside a live build session heap.
 
 ## Next steps
 
