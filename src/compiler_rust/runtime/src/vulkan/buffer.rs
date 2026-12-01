@@ -189,7 +189,7 @@ fn download_host_barrier_masks() -> (
 
 /// Record `download_host_barrier_masks` on the whole staging buffer, after the
 /// copy into it and before the submit whose fence the reader waits on.
-unsafe fn record_staging_host_read_barrier(device: &VulkanDevice, cmd: vk::CommandBuffer, staging: &StagingBuffer) {
+pub(crate) unsafe fn record_staging_host_read_barrier(device: &VulkanDevice, cmd: vk::CommandBuffer, staging: &StagingBuffer) {
     let (src_stage, src_access, dst_stage, dst_access) = download_host_barrier_masks();
     let barrier = vk::BufferMemoryBarrier::default()
         .src_access_mask(src_access)

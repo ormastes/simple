@@ -284,20 +284,21 @@ fn count_not_where(pixels: [u32], color: u32, w: i32, lane: text, what: text) ->
         print "[perf] {lane} stale readback {what}: wrong={n} first=({first % w.to_i64()},{first / w.to_i64()}) got={pixels[first]} want={color}"
     n
 
-fn fresh_engine_first_frame_errors(lane: text, w: i32, h: i32, cycles: i64) -> i64:
-    """Wrong pixels over `cycles` FIRST frames of freshly created engines, each
-    created right after a small backend downloaded a different colour; -1 when
-    the lane cannot be created. Every colour names its cycle, so a stale pixel
+fn fresh_engine_first_frame_errors(lane: text, w: i32, h: i32, cycles: i64) -> [i64]:
+    """[wrong pixels, frames read] over `cycles` FIRST frames of freshly created
+    engines, each created right after a small backend downloaded a different
+    colour; wrong is -1 when a backend cannot be created. Every colour names its cycle, so a stale pixel
     says where it came from. This is the readback the bug doc caught serving
     the previous backend's download (vulkan_readback_1080p_..._2026-12-01.md)."""
     var wrong: i64 = 0
+    var read: i64 = 0
     var c: i64 = 1
     while c <= cycles:
         val small_color = 0xFF100000u32 | (c as u32)
         val frame_color = 0xFF200000u32 | (c as u32)
         val small = VulkanBackend.create()
         if not small.init(OW, OH):
-            return -1
+            return [-1, read]
         small.clear(small_color)
         val seed_frame = small.read_pixels_with_source()
         wrong = wrong + count_not_where(seed_frame.pixels, small_color, OW, lane, "small cycle={c}")
@@ -309,6 +310,7 @@ fn fresh_engine_first_frame_errors(lane: text, w: i32, h: i32, cycles: i64) -> i
             eng.clear(frame_color)
             eng.submit_batch()
             val rb = eng.read_pixels_with_source()
+            read = read + 1
             if rb.source != "device_readback" or rb.pixels.len() != w * h:
                 wrong = wrong + w.to_i64() * h.to_i64()
             else:
@@ -316,16 +318,17 @@ fn fresh_engine_first_frame_errors(lane: text, w: i32, h: i32, cycles: i64) -> i
             unsafe(capabilities: [ffi]): rt_array_free(rb.pixels)
             eng.shutdown()
         else:
-            return -1
+            return [-1, read]
         c = c + 1
-    wrong
+    [wrong, read]
 
-fn alternating_frame_errors(lane: text, w: i32, h: i32, frames: i64) -> i64:
-    """Wrong pixels over `frames` readbacks of ONE retained engine whose colour
+fn alternating_frame_errors(lane: text, w: i32, h: i32, frames: i64) -> [i64]:
+    """[wrong pixels, frames read] over `frames` readbacks of ONE retained engine whose colour
     changes every frame, so a readback that served the previous frame cannot
-    pass as identical content; -1 when the lane cannot be created."""
+    pass as identical content; wrong is -1 when the lane cannot be created."""
     val created = Engine2D.create_requested_backend(w, h, lane)
     var wrong: i64 = 0
+    var read: i64 = 0
     if val Ok(live) = created:
         var eng = live
         var n: i64 = 0
@@ -334,6 +337,7 @@ fn alternating_frame_errors(lane: text, w: i32, h: i32, frames: i64) -> i64:
             eng.clear(color)
             eng.submit_batch()
             val rb = eng.read_pixels_with_source()
+            read = read + 1
             if rb.source != "device_readback" or rb.pixels.len() != w * h:
                 wrong = wrong + w.to_i64() * h.to_i64()
             else:
@@ -341,8 +345,8 @@ fn alternating_frame_errors(lane: text, w: i32, h: i32, frames: i64) -> i64:
             unsafe(capabilities: [ffi]): rt_array_free(rb.pixels)
             n = n + 1
         eng.shutdown()
-        return wrong
-    -1
+        return [wrong, read]
+    [-1, read]
 
 fn software_frames(w: i32, h: i32, patch: [u32], keep: bool) -> [i64]:
     """Steady-state per-frame samples (us) of the software lane."""
@@ -436,10 +440,10 @@ describe "Vulkan 2D frame with full readback at large sizes":
             expect(wrong).to_equal(0)
 
     it "reads back the frame just drawn: fresh engines and changing content, under the JIT":
+        # A GPU host sets SIMPLE_GPU_REQUIRED=1 so a "not exercised" lane fails.
+        val required = env_get("SIMPLE_GPU_REQUIRED") == "1"
         if gpu_perf_engine() != "jit":
             print "[perf] vulkan readback freshness: not exercised (engine={gpu_perf_engine()}, JIT only)"
-        elif not backend_probe_initialized(Engine2D.probe_backend_viable("vulkan")):
-            print "[perf] vulkan readback freshness: not exercised (probe not initialized)"
         else:
             for lane in ["vulkan", "cuda_vulkan"]:
                 if backend_probe_initialized(Engine2D.probe_backend_viable(lane)):
@@ -448,12 +452,15 @@ describe "Vulkan 2D frame with full readback at large sizes":
                         val h: i32 = dims[1]
                         val fresh = fresh_engine_first_frame_errors(lane, w, h, FRESH_CYCLES)
                         val alternating = alternating_frame_errors(lane, w, h, ALTERNATING_FRAMES)
-                        print "[perf] {lane} readback freshness {w}x{h}: engine=jit fresh_first_frames={FRESH_CYCLES} fresh_wrong_px={fresh} alternating_frames={ALTERNATING_FRAMES} alternating_wrong_px={alternating}"
-                        expect(fresh).to_equal(0)
-                        expect(alternating).to_equal(0)
-                elif lane == "vulkan":
-                    print "[perf] vulkan readback freshness: lane not exercised"
-                    expect(lane != "vulkan").to_equal(true)
+                        print "[perf] {lane} readback freshness {w}x{h}: engine=jit fresh_first_frames_read={fresh[1]} fresh_wrong_px={fresh[0]} alternating_frames_read={alternating[1]} alternating_wrong_px={alternating[0]}"
+                        expect(fresh[0]).to_equal(0)
+                        expect(alternating[0]).to_equal(0)
+                        expect(fresh[1]).to_equal(FRESH_CYCLES)
+                        expect(alternating[1]).to_equal(ALTERNATING_FRAMES)
+                else:
+                    print "[perf] {lane} readback freshness: not exercised (probe not initialized)"
+                    if required:
+                        expect("{lane} exercised").to_equal("{lane} not exercised under SIMPLE_GPU_REQUIRED=1")
 
     it "beats software and retains nothing per frame at 1080p and 4K under the JIT":
         val patch = make_patch(32, 32)
