@@ -47,3 +47,11 @@ element is read, never written through the local), but the inference gap is
 still a compiler bug; only functions reachable from the shell were fixed, so
 unreachable siblings (`find_owner_port`, `window_ids_for_port`, ...) keep the
 untyped form.
+
+## Related: `Option<trait>` returns grow RSS under the JIT
+
+A JIT loop of 1M calls to a function returning a CACHED `CompositorPixelBuffer?`
+(no new object) still grows max RSS by ~59 B/call (140 -> 199 MB); returning an
+`i32` from a trait method grows ~4 B/call (132 -> 137 MB). Seed `2452139b`. The
+pixel-buffer adapter is cached per backend for that reason; the residual growth is
+a JIT runtime issue for the frame-memory lane.
