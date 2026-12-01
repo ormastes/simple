@@ -521,7 +521,7 @@ use std.nogc_sync_mut.text_layout.font_rasterizer.{
 use std.nogc_sync_mut.text_layout.font_vector_data.{vf_glyph_commands, vf_glyph_width}
 use std.nogc_sync_mut.text_layout.font_advance_layout.{font_batch_apply_advances, font_batch_center_marks, font_text_has_cluster_extend}
 use std.nogc_sync_mut.io.font_sffi.{font_face_ascent, free_font, font_face_identity, font_face_is_live, load_font}
-use std.nogc_sync_mut.sffi.io.{file_read_bytes, file_exists}
+use std.nogc_sync_mut.sffi.io.{file_read_bytes, file_exists, file_size}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.time_ops.{rt_time_now_micros}
 # Glyph iteration is by CODEPOINT. `text.len()` is a UTF-8 BYTE count while
@@ -912,6 +912,68 @@ fn _browser_default_font_cache_key(family: text) -> text:
         return ""
     candidates[0]
 
+# Per-face memo of validated UNMANAGED face bytes, keyed by the `path#face`
+# spec and stamped with the file's size. A page that interleaves
+# platform faces (html.html: Liberation Sans Regular/Bold/Italic and DejaVu
+# Sans Mono) switches face 17 times per warm frame, and each switch used to
+# re-read the file, cut the face out and re-validate its tables in
+# `FontRasterizer.load_unmanaged` (~3.5 ms each in the interpreter). Only file
+# bytes are memoized: the install path (`_try_install_ttf`) still drops the
+# glyph cache and re-keys the atlas exactly as before, so LCD, size and render
+# config keys are untouched. Admission (`unmanaged_admissible`) runs on every
+# load, hit or miss. Gap: a rewrite that keeps the byte size is not seen. An
+# mtime stamp would close it, but `rt_file_modified_time` has no export in the
+# freestanding runtime (`runtime_native.c`) that also links this module, while
+# `rt_file_size` does.
+var _unmanaged_face_memo_specs: [text] = []
+var _unmanaged_face_memo_sizes: [i64] = []
+var _unmanaged_face_memo_blobs: [[u8]] = []
+var _unmanaged_face_memo_miss_count: i64 = 0
+val UNMANAGED_FACE_MEMO_MAX: i64 = 8
+
+fn _unmanaged_face_memo_misses() -> i64:
+    _unmanaged_face_memo_miss_count
+
+fn _unmanaged_face_load(ttf_path: text) -> FontRasterizer:
+    if not FontRasterizer.unmanaged_admissible(ttf_path):
+        return FontRasterizer.invalid()
+    val size = file_size(font_face_spec_path(ttf_path))
+    val active_lock = _browser_default_font_lock_acquire()
+    var index: i64 = 0
+    while size > 0 and index < _unmanaged_face_memo_specs.len():
+        if _unmanaged_face_memo_specs[index] == ttf_path and _unmanaged_face_memo_sizes[index] == size:
+            val blob = _unmanaged_face_memo_blobs[index]
+            _browser_default_font_lock_release(active_lock)
+            return FontRasterizer.unmanaged_face(ttf_path, blob)
+        index = index + 1
+    _unmanaged_face_memo_miss_count = _unmanaged_face_memo_miss_count + 1
+    _browser_default_font_lock_release(active_lock)
+    val loaded = FontRasterizer.load_unmanaged(ttf_path)
+    if size <= 0 or loaded.loaded_generation <= 0:
+        return loaded
+    val store_lock = _browser_default_font_lock_acquire()
+    var specs: [text] = []
+    var sizes: [i64] = []
+    var blobs: [[u8]] = []
+    var at: i64 = 0
+    while at < _unmanaged_face_memo_specs.len():
+        if _unmanaged_face_memo_specs[at] != ttf_path:
+            specs = specs.push(_unmanaged_face_memo_specs[at])
+            sizes = sizes.push(_unmanaged_face_memo_sizes[at])
+            blobs = blobs.push(_unmanaged_face_memo_blobs[at])
+        at = at + 1
+    # Keep the newest MAX - 1 other faces, then append this one.
+    val drop = specs.len() - UNMANAGED_FACE_MEMO_MAX + 1
+    if drop > 0:
+        specs = specs.slice(drop, specs.len())
+        sizes = sizes.slice(drop, sizes.len())
+        blobs = blobs.slice(drop, blobs.len())
+    _unmanaged_face_memo_specs = specs.push(ttf_path)
+    _unmanaged_face_memo_sizes = sizes.push(size)
+    _unmanaged_face_memo_blobs = blobs.push(loaded.selected_blob)
+    _browser_default_font_lock_release(store_lock)
+    loaded
+
 fn _registered_selected_font_bytes(path: text) -> ([u8], bool):
     val active_lock = _browser_default_font_lock_acquire()
     var index: i64 = 0
@@ -950,6 +1012,11 @@ pub fn font_renderer_use_registered_selected_bytes_only():
     # The category memo is derived from the selected-asset candidate list, which
     # this reset invalidates, so it must go with it.
     _resolved_font_classifier_memo_reset()
+    # Registered-bytes-only consumers never read a host file, so the
+    # unmanaged-face memo goes too.
+    _unmanaged_face_memo_specs = []
+    _unmanaged_face_memo_sizes = []
+    _unmanaged_face_memo_blobs = []
     _browser_default_font_lock_release(browser_lock)
     val metric_lock = _resolved_font_metric_lock_acquire()
     _resolved_font_metric_keys = []
@@ -1794,7 +1861,7 @@ class FontRenderer:
         # bundled asset. Fall through to the explicitly unmanaged lane, which
         # keeps the same structural validation and handles `path#N` collection
         # faces (Menlo.ttc, Helvetica.ttc).
-        val unmanaged = FontRasterizer.load_unmanaged(ttf_path)
+        val unmanaged = _unmanaged_face_load(ttf_path)
         val unmanaged_blob = unmanaged.selected_blob
         val unmanaged_installed = self._try_install_ttf(unmanaged)
         if unmanaged_installed:

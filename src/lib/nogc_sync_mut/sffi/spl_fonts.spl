@@ -251,10 +251,28 @@ impl FontRasterizer:
     # identities, which is what stops Helvetica Regular and Bold sharing a
     # metrics cache.
     static fn load_unmanaged(ttf_path: text) -> FontRasterizer:
+        if not FontRasterizer.unmanaged_admissible(ttf_path):
+            return FontRasterizer.invalid()
+        val base_path = font_face_spec_path(ttf_path)
+        val raw = file_read_bytes(base_path)
+        if raw == nil or raw.len() == 0:
+            return FontRasterizer.invalid()
+        val blob = sfnt_face_blob(raw, font_face_spec_index(ttf_path))
+        if blob.len() == 0:
+            return FontRasterizer.invalid()
+        if not font_runtime_ttf_default_supported(blob):
+            return FontRasterizer.invalid()
+        FontRasterizer.unmanaged_face(ttf_path, blob)
+
+    # The unmanaged lane's admission, without reading the file. Every load
+    # runs it, including one served from the renderer's per-face memo of
+    # validated bytes (`_unmanaged_face_load`), so a memo hit can never admit
+    # a path this gate refuses.
+    static fn unmanaged_admissible(ttf_path: text) -> bool:
         val base_path = font_face_spec_path(ttf_path)
         val face_index = font_face_spec_index(ttf_path)
         if base_path == "" or face_index < 0:
-            return FontRasterizer.invalid()
+            return false
         # A path the registry OWNS is not unmanaged, and the managed lane's
         # verdict on it is final. Without this, a registry asset that
         # `load_selected` refused — because `SIMPLE_ASSET_ROOT` did not resolve
@@ -264,17 +282,14 @@ impl FontRasterizer:
         # and load anyway. This lane exists for paths the registry does not
         # know at all, never as a second chance for one it rejected.
         if selected_font_asset_candidate_for_path(base_path).is_some():
-            return FontRasterizer.invalid()
-        if not file_exists(base_path):
-            return FontRasterizer.invalid()
-        val raw = file_read_bytes(base_path)
-        if raw == nil or raw.len() == 0:
-            return FontRasterizer.invalid()
-        val blob = sfnt_face_blob(raw, face_index)
-        if blob.len() == 0:
-            return FontRasterizer.invalid()
-        if not font_runtime_ttf_default_supported(blob):
-            return FontRasterizer.invalid()
+            return false
+        file_exists(base_path)
+
+    # An unmanaged face over `blob`, the face's bytes ALREADY cut out of the
+    # file and validated by `load_unmanaged`.
+    static fn unmanaged_face(ttf_path: text, blob: [u8]) -> FontRasterizer:
+        val base_path = font_face_spec_path(ttf_path)
+        val face_index = font_face_spec_index(ttf_path)
         FontRasterizer(
             lib_handle: 0, init_fp: 0, raster_fp: 0, subpixel_raster_fp: 0,
             metric_fp: 0, pixel_fp: 0, subpixel_pixel_fp: 0, kern_fp: 0,
