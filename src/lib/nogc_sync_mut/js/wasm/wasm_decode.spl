@@ -29,23 +29,27 @@ class WasmReader:
         self.pos = self.pos + 1
         b
 
-    me uleb() -> i64:
+    me uleb32() -> i64:
         var result = 0
         var shift = 0
         while true:
             val b = self.byte()
             if self.failed:
                 return 0
+            if shift == 28:
+                if (b & 0x80) != 0:
+                    self.fail("integer representation too long")
+                    return 0
+                if (b & 0xF0) != 0:
+                    self.fail("integer too large")
+                    return 0
             result = result | ((b & 0x7F) << shift)
-            shift = shift + 7
             if (b & 0x80) == 0:
                 return result
-            if shift >= 70:
-                self.fail("integer representation too long")
-                return 0
+            shift = shift + 7
         result
 
-    me sleb() -> i64:
+    me sleb32() -> i64:
         var result = 0
         var shift = 0
         var b = 0x80
@@ -53,17 +57,69 @@ class WasmReader:
             b = self.byte()
             if self.failed:
                 return 0
+            if shift == 28:
+                if (b & 0x80) != 0:
+                    self.fail("integer representation too long")
+                    return 0
+                val top = b & 0x78
+                if top != 0 and top != 0x78:
+                    self.fail("integer too large")
+                    return 0
+            result = result | ((b & 0x7F) << shift)
+            shift = shift + 7
+        if shift < 32 and (b & 0x40) != 0:
+            result = result | (-1 << shift)
+        wasm_wrap32(result)
+
+    me sleb33() -> i64:
+        var result = 0
+        var shift = 0
+        var b = 0x80
+        while (b & 0x80) != 0:
+            b = self.byte()
+            if self.failed:
+                return 0
+            if shift == 28:
+                if (b & 0x80) != 0:
+                    self.fail("integer representation too long")
+                    return 0
+                val top = b & 0x70
+                if top != 0 and top != 0x70:
+                    self.fail("integer too large")
+                    return 0
+            result = result | ((b & 0x7F) << shift)
+            shift = shift + 7
+        if shift < 64 and (b & 0x40) != 0:
+            result = result | (-1 << shift)
+        result
+
+    me sleb64() -> i64:
+        var result = 0
+        var shift = 0
+        var b = 0x80
+        while (b & 0x80) != 0:
+            b = self.byte()
+            if self.failed:
+                return 0
+            if shift == 63:
+                if (b & 0x80) != 0:
+                    self.fail("integer representation too long")
+                    return 0
+                val top = b & 0x7F
+                if top != 0 and top != 0x7F:
+                    self.fail("integer too large")
+                    return 0
             if shift < 64:
                 result = result | ((b & 0x7F) << shift)
             shift = shift + 7
-            if shift >= 77:
-                self.fail("integer representation too long")
-                return 0
         if shift < 64 and (b & 0x40) != 0:
             result = result | (-1 << shift)
         result
 
     me fixed(count: i64) -> i64:
+        if self.pos + count > self.end:
+            self.fail("unexpected end")
+            return 0
         var result = 0
         var i = 0
         while i < count:
@@ -72,8 +128,8 @@ class WasmReader:
         result
 
     me name() -> text:
-        val len = self.uleb()
-        if self.failed or self.pos + len > self.end:
+        val len = self.uleb32()
+        if self.failed or len < 0 or self.pos + len > self.end:
             self.fail("name out of bounds")
             return ""
         var out = ""
@@ -91,37 +147,75 @@ class WasmReader:
         out
 
     me limits(out: [i64]):
-        val flag = self.uleb()
-        out[0] = self.uleb()
-        if (flag & 1) != 0:
-            out[1] = self.uleb()
+        val flag = self.byte()
+        if self.failed:
+            return
+        if flag != 0 and flag != 1:
+            self.fail("invalid limits flag")
+            return
+        out[0] = self.uleb32()
+        if flag == 1:
+            out[1] = self.uleb32()
+            if not self.failed and out[0] > out[1]:
+                self.fail("size minimum must not be greater than maximum")
         else:
             out[1] = -1
 
     # const expr -> out[0] = op, out[1] = imm
-    me const_expr(out: [i64]):
+    me const_expr(m: WasmModule, out: [i64]):
         val op = self.byte()
+        if self.failed:
+            return
         out[0] = op
         if op == 0x41:
-            out[1] = wasm_wrap32(self.sleb())
+            out[1] = self.sleb32()
         elif op == 0x42:
-            out[1] = self.sleb()
+            out[1] = self.sleb64()
         elif op == 0x43:
             out[1] = self.fixed(4)
         elif op == 0x44:
             out[1] = self.fixed(8)
         elif op == 0x23:
-            out[1] = self.uleb()
+            val gi = self.uleb32()
+            if gi >= m.globals.len():
+                self.fail("unknown global")
+                return
+            if m.globals[gi].mutable:
+                self.fail("constant expression required")
+                return
+            out[1] = gi
         elif op == 0xD0:
-            val _t = self.byte()
+            val rt = self.byte()
+            if not _is_valid_reftype(rt):
+                self.fail("invalid reference type")
+                return
             out[1] = -1
         elif op == 0xD2:
-            out[1] = self.uleb()
+            val fi = self.uleb32()
+            if fi >= m.func_type_indices.len():
+                self.fail("unknown function")
+                return
+            out[1] = fi
         else:
             self.fail("unsupported constant expression opcode {op}")
             return
         if self.byte() != 0x0B:
             self.fail("constant expression must end with end")
+
+fn _is_valid_reftype(t: i64) -> bool:
+    t == WASM_T_FUNCREF or t == WASM_T_EXTERNREF
+
+fn _is_valid_valtype(t: i64) -> bool:
+    t == WASM_T_I32 or t == WASM_T_I64 or t == WASM_T_F32 or t == WASM_T_F64 or t == WASM_T_FUNCREF or t == WASM_T_EXTERNREF
+
+fn _mem_max_align(op: i64) -> i64:
+    if op == 0x2C or op == 0x2D or op == 0x30 or op == 0x31 or op == 0x3A or op == 0x3C:
+        return 0
+    if op == 0x2E or op == 0x2F or op == 0x32 or op == 0x33 or op == 0x3B or op == 0x3D:
+        return 1
+    if op == 0x28 or op == 0x2A or op == 0x34 or op == 0x35 or op == 0x36 or op == 0x38 or op == 0x3E:
+        return 2
+    3
 
 fn _is_binary_numeric(op: i64) -> bool:
     (op >= 0x46 and op <= 0x4F) or (op >= 0x51 and op <= 0x66) or (op >= 0x6A and op <= 0x78) or (op >= 0x7C and op <= 0x8A) or (op >= 0x92 and op <= 0x98) or (op >= 0xA0 and op <= 0xA6)
@@ -165,19 +259,22 @@ class WasmCompileCtl:
 
 fn _block_type(r: WasmReader, m: WasmModule, out: [i64]):
     # out[0] = params, out[1] = results
+    if r.pos >= r.end:
+        r.fail("unexpected end")
+        return
     val first = r.bytes[r.pos]
     if first == 0x40:
         r.pos = r.pos + 1
         out[0] = 0
         out[1] = 0
         return
-    if first == 0x7F or first == 0x7E or first == 0x7D or first == 0x7C or first == 0x7B or first == 0x70 or first == 0x6F:
+    if _is_valid_valtype(first):
         r.pos = r.pos + 1
         out[0] = 0
         out[1] = 1
         return
-    val idx = r.sleb()
-    if idx < 0 or idx >= m.types.len():
+    val idx = r.sleb33()
+    if r.failed or idx < 0 or idx >= m.types.len():
         r.fail("invalid block type")
         return
     out[0] = m.types[idx].params.len()
@@ -195,18 +292,40 @@ class WasmBodyCompiler:
         if self.h > self.max_h:
             self.max_h = self.h
 
-    me pop_vals(n: i64):
-        self.h = self.h - n
+    me check_peek(r: WasmReader, n: i64) -> bool:
         val top = self.ctl.depth() - 1
-        if top >= 0 and self.h < self.ctl.heights[top]:
+        if top < 0:
+            r.fail("control stack underflow")
+            return false
+        if not self.ctl.unreachable[top] and self.h - n < self.ctl.heights[top]:
+            r.fail("type mismatch: stack underflow")
+            return false
+        true
+
+    me pop_vals(r: WasmReader, n: i64) -> bool:
+        val top = self.ctl.depth() - 1
+        if top < 0:
+            r.fail("control stack underflow")
+            return false
+        if not self.ctl.unreachable[top] and self.h - n < self.ctl.heights[top]:
+            r.fail("type mismatch: stack underflow")
+            return false
+        self.h = self.h - n
+        if self.h < self.ctl.heights[top]:
             self.h = self.ctl.heights[top]
+        true
 
     me set_unreachable():
         val top = self.ctl.depth() - 1
         self.h = self.ctl.heights[top]
         self.ctl.unreachable[top] = true
 
-    # emit [op, target, arity, height] for label depth d
+    fn label_arity(idx: i64) -> i64:
+        if self.ctl.kinds[idx] == 1:
+            return self.ctl.params[idx]
+        self.ctl.results[idx]
+
+    # emit [op, target, arity, height] for label depth d (caller validated d)
     me emit_branch(op: i64, d: i64):
         val idx = self.ctl.depth() - 1 - d
         self.code.push(op)
@@ -236,6 +355,12 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
         val op = r.byte()
         if op == 0x0B:
             val top = c.ctl.depth() - 1
+            if not c.ctl.unreachable[top] and c.h != c.ctl.heights[top] + c.ctl.results[top]:
+                r.fail("type mismatch: stack height at end")
+                return
+            if c.ctl.kinds[top] == 2 and c.ctl.else_fix[top] >= 0 and c.ctl.params[top] != c.ctl.results[top]:
+                r.fail("type mismatch: if without else")
+                return
             val end_pc = c.code.len()
             val ef = c.ctl.else_fix[top]
             if ef >= 0:
@@ -259,17 +384,32 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
                 return
         elif op == 0x02 or op == 0x03:
             _block_type(r, m, bt)
+            if r.failed:
+                return
+            if not c.check_peek(r, bt[0]):
+                return
             val start = if op == 0x03: c.code.len() else: -1
             c.ctl.push(op - 2, c.h - bt[0], bt[0], bt[1], start, -1)
         elif op == 0x04:
             _block_type(r, m, bt)
-            c.pop_vals(1)
+            if r.failed:
+                return
+            if not c.pop_vals(r, 1):
+                return
+            if not c.check_peek(r, bt[0]):
+                return
             c.code.push(0x04)
             val ef = c.code.len()
             c.code.push(-1)
             c.ctl.push(2, c.h - bt[0], bt[0], bt[1], -1, ef)
         elif op == 0x05:
             val top = c.ctl.depth() - 1
+            if top < 0 or c.ctl.kinds[top] != 2 or c.ctl.else_fix[top] < 0:
+                r.fail("unexpected else")
+                return
+            if not c.ctl.unreachable[top] and c.h != c.ctl.heights[top] + c.ctl.results[top]:
+                r.fail("type mismatch: stack height at else")
+                return
             c.code.push(0x05)
             var fl = c.ctl.fixups[top]
             fl.push(c.code.len())
@@ -287,113 +427,219 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
         elif op == 0x01:
             pass_dn
         elif op == 0x0C:
-            c.emit_branch(0x0C, r.uleb())
+            val d = r.uleb32()
+            if r.failed or d >= c.ctl.depth():
+                r.fail("unknown label")
+                return
+            val la = c.label_arity(c.ctl.depth() - 1 - d)
+            if not c.check_peek(r, la):
+                return
+            c.emit_branch(0x0C, d)
             c.set_unreachable()
         elif op == 0x0D:
-            c.pop_vals(1)
-            c.emit_branch(0x0D, r.uleb())
+            val d = r.uleb32()
+            if r.failed or d >= c.ctl.depth():
+                r.fail("unknown label")
+                return
+            if not c.pop_vals(r, 1):
+                return
+            val la = c.label_arity(c.ctl.depth() - 1 - d)
+            if not c.check_peek(r, la):
+                return
+            c.emit_branch(0x0D, d)
         elif op == 0x0E:
-            val n = r.uleb()
-            c.pop_vals(1)
+            val n = r.uleb32()
+            if r.failed or n > r.end - r.pos:
+                r.fail("unexpected end")
+                return
+            if not c.pop_vals(r, 1):
+                return
             c.code.push(0x0E)
             c.code.push(n)
+            var expected_arity = -1
             var li = 0
             while li <= n and not r.failed:
-                val d = r.uleb()
-                if d >= c.ctl.depth():
+                val d = r.uleb32()
+                if r.failed or d >= c.ctl.depth():
                     r.fail("unknown label")
                     return
-                c.emit_target(c.ctl.depth() - 1 - d)
+                val idx = c.ctl.depth() - 1 - d
+                val la = c.label_arity(idx)
+                if expected_arity < 0:
+                    expected_arity = la
+                elif la != expected_arity:
+                    r.fail("type mismatch: br_table arity")
+                    return
+                c.emit_target(idx)
                 li = li + 1
+            if expected_arity > 0 and not c.check_peek(r, expected_arity):
+                return
             c.set_unreachable()
         elif op == 0x0F:
+            if not c.check_peek(r, c.ctl.results[0]):
+                return
             c.code.push(0x0F)
             c.set_unreachable()
         elif op == 0x10:
-            val f = r.uleb()
-            if f >= m.func_type_indices.len():
+            val f = r.uleb32()
+            if r.failed or f >= m.func_type_indices.len():
                 r.fail("unknown function {f}")
                 return
             val ft = m.func_type(f)
-            c.pop_vals(ft.params.len())
+            if not c.pop_vals(r, ft.params.len()):
+                return
             c.push_vals(ft.results.len())
             c.code.push(0x10)
             c.code.push(f)
         elif op == 0x11:
-            val ti = r.uleb()
-            val tab = r.uleb()
-            if ti >= m.types.len():
+            val ti = r.uleb32()
+            val tab = r.uleb32()
+            if r.failed or ti >= m.types.len():
                 r.fail("unknown type")
                 return
+            if tab >= m.tables.len():
+                r.fail("unknown table")
+                return
+            if m.tables[tab].elem_type != WASM_T_FUNCREF:
+                r.fail("type mismatch: call_indirect table")
+                return
             val ft = m.types[ti]
-            c.pop_vals(1 + ft.params.len())
+            if not c.pop_vals(r, 1 + ft.params.len()):
+                return
             c.push_vals(ft.results.len())
             c.code.push(0x11)
             c.code.push(ti)
             c.code.push(tab)
         elif op == 0x1A:
-            c.pop_vals(1)
+            if not c.pop_vals(r, 1):
+                return
             c.code.push(0x1A)
         elif op == 0x1B or op == 0x1C:
             if op == 0x1C:
-                val nt = r.uleb()
-                var ti = 0
-                while ti < nt:
-                    val _t = r.byte()
-                    ti = ti + 1
-            c.pop_vals(2)
+                val nt = r.uleb32()
+                if r.failed or nt != 1:
+                    r.fail("invalid select result arity")
+                    return
+                val vt = r.byte()
+                if r.failed or not _is_valid_valtype(vt):
+                    r.fail("invalid value type")
+                    return
+            if not c.check_peek(r, 3):
+                return
+            if not c.pop_vals(r, 2):
+                return
             c.code.push(0x1B)
         elif op == 0x20:
+            val li = r.uleb32()
+            if r.failed or li >= nlocals:
+                r.fail("unknown local")
+                return
             c.code.push(0x20)
-            c.code.push(r.uleb())
+            c.code.push(li)
             c.push_vals(1)
         elif op == 0x21:
+            val li = r.uleb32()
+            if r.failed or li >= nlocals:
+                r.fail("unknown local")
+                return
+            if not c.pop_vals(r, 1):
+                return
             c.code.push(0x21)
-            c.code.push(r.uleb())
-            c.pop_vals(1)
+            c.code.push(li)
         elif op == 0x22:
+            val li = r.uleb32()
+            if r.failed or li >= nlocals:
+                r.fail("unknown local")
+                return
+            if not c.check_peek(r, 1):
+                return
             c.code.push(0x22)
-            c.code.push(r.uleb())
+            c.code.push(li)
         elif op == 0x23:
+            val gi = r.uleb32()
+            if r.failed or gi >= m.globals.len():
+                r.fail("unknown global")
+                return
             c.code.push(0x23)
-            c.code.push(r.uleb())
+            c.code.push(gi)
             c.push_vals(1)
         elif op == 0x24:
+            val gi = r.uleb32()
+            if r.failed or gi >= m.globals.len():
+                r.fail("unknown global")
+                return
+            if not m.globals[gi].mutable:
+                r.fail("global is immutable")
+                return
+            if not c.pop_vals(r, 1):
+                return
             c.code.push(0x24)
-            c.code.push(r.uleb())
-            c.pop_vals(1)
+            c.code.push(gi)
         elif op == 0x25:
+            val ti = r.uleb32()
+            if r.failed or ti >= m.tables.len():
+                r.fail("unknown table")
+                return
+            if not c.check_peek(r, 1):
+                return
             c.code.push(0x25)
-            c.code.push(r.uleb())
+            c.code.push(ti)
         elif op == 0x26:
+            val ti = r.uleb32()
+            if r.failed or ti >= m.tables.len():
+                r.fail("unknown table")
+                return
+            if not c.pop_vals(r, 2):
+                return
             c.code.push(0x26)
-            c.code.push(r.uleb())
-            c.pop_vals(2)
+            c.code.push(ti)
         elif op >= 0x28 and op <= 0x3E:
-            val align = r.uleb()
+            if not m.has_memory:
+                r.fail("unknown memory")
+                return
+            val align = r.uleb32()
+            var eff_align = align
             if (align & 0x40) != 0:
-                if r.uleb() != 0:
+                if r.uleb32() != 0:
                     r.fail("multi-memory is not supported")
                     return
-            val offset = r.uleb()
+                eff_align = align & 0x3F
+            if eff_align > _mem_max_align(op):
+                r.fail("alignment must not be larger than natural")
+                return
+            val offset = r.uleb32()
+            if r.failed:
+                return
+            if op >= 0x36:
+                if not c.pop_vals(r, 2):
+                    return
+            else:
+                if not c.check_peek(r, 1):
+                    return
             c.code.push(op)
             c.code.push(offset)
-            if op >= 0x36:
-                c.pop_vals(2)
         elif op == 0x3F:
-            val _mem = r.uleb()
+            val mem = r.byte()
+            if r.failed or mem != 0 or not m.has_memory:
+                r.fail("unknown memory")
+                return
             c.code.push(0x3F)
             c.push_vals(1)
         elif op == 0x40:
-            val _mem = r.uleb()
+            val mem = r.byte()
+            if r.failed or mem != 0 or not m.has_memory:
+                r.fail("unknown memory")
+                return
+            if not c.check_peek(r, 1):
+                return
             c.code.push(0x40)
         elif op == 0x41:
             c.code.push(0x41)
-            c.code.push(wasm_wrap32(r.sleb()))
+            c.code.push(r.sleb32())
             c.push_vals(1)
         elif op == 0x42:
             c.code.push(0x42)
-            c.code.push(r.sleb())
+            c.code.push(r.sleb64())
             c.push_vals(1)
         elif op == 0x43:
             c.code.push(0x41)
@@ -404,51 +650,136 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(r.fixed(8))
             c.push_vals(1)
         elif op >= 0x45 and op <= 0xC4:
-            c.code.push(op)
             if _is_binary_numeric(op):
-                c.pop_vals(1)
+                if not c.check_peek(r, 2):
+                    return
+                if not c.pop_vals(r, 1):
+                    return
+            else:
+                if not c.check_peek(r, 1):
+                    return
+            c.code.push(op)
         elif op == 0xD0:
-            val _t = r.byte()
+            val rt = r.byte()
+            if r.failed or not _is_valid_reftype(rt):
+                r.fail("invalid reference type")
+                return
             c.code.push(0x42)
             c.code.push(-1)
             c.push_vals(1)
         elif op == 0xD1:
+            if not c.check_peek(r, 1):
+                return
             c.code.push(0xD1)
         elif op == 0xD2:
+            val fi = r.uleb32()
+            if r.failed or fi >= m.func_type_indices.len():
+                r.fail("unknown function")
+                return
             c.code.push(0x42)
-            c.code.push(r.uleb())
+            c.code.push(fi)
             c.push_vals(1)
         elif op == 0xFC:
-            val sub = r.uleb()
+            val sub = r.uleb32()
+            if r.failed:
+                return
             c.code.push(WASM_OP_PREFIX_FC + sub)
             if sub <= 7:
-                pass_dn
+                if not c.check_peek(r, 1):
+                    return
             elif sub == 8:
-                c.code.push(r.uleb())
-                val _mem = r.byte()
-                c.pop_vals(3)
-            elif sub == 9 or sub == 13:
-                c.code.push(r.uleb())
+                val seg = r.uleb32()
+                val mem = r.byte()
+                if r.failed or mem != 0 or not m.has_memory:
+                    r.fail("unknown memory")
+                    return
+                if m.has_data_count and seg >= m.data_count:
+                    r.fail("unknown data segment")
+                    return
+                if seg > m.max_data_seg_ref:
+                    m.max_data_seg_ref = seg
+                if not c.pop_vals(r, 3):
+                    return
+                c.code.push(seg)
+            elif sub == 9:
+                val seg = r.uleb32()
+                if r.failed:
+                    return
+                if m.has_data_count and seg >= m.data_count:
+                    r.fail("unknown data segment")
+                    return
+                if seg > m.max_data_seg_ref:
+                    m.max_data_seg_ref = seg
+                c.code.push(seg)
             elif sub == 10:
-                val _m1 = r.byte()
-                val _m2 = r.byte()
-                c.pop_vals(3)
+                val m1 = r.byte()
+                val m2 = r.byte()
+                if r.failed or m1 != 0 or m2 != 0 or not m.has_memory:
+                    r.fail("unknown memory")
+                    return
+                if not c.pop_vals(r, 3):
+                    return
             elif sub == 11:
-                val _m = r.byte()
-                c.pop_vals(3)
-            elif sub == 12 or sub == 14:
-                c.code.push(r.uleb())
-                c.code.push(r.uleb())
-                c.pop_vals(3)
+                val mem = r.byte()
+                if r.failed or mem != 0 or not m.has_memory:
+                    r.fail("unknown memory")
+                    return
+                if not c.pop_vals(r, 3):
+                    return
+            elif sub == 12:
+                val elem = r.uleb32()
+                val tab = r.uleb32()
+                if r.failed or elem >= m.elems.len():
+                    r.fail("unknown elem segment")
+                    return
+                if tab >= m.tables.len():
+                    r.fail("unknown table")
+                    return
+                if not c.pop_vals(r, 3):
+                    return
+                c.code.push(elem)
+                c.code.push(tab)
+            elif sub == 13:
+                val elem = r.uleb32()
+                if r.failed or elem >= m.elems.len():
+                    r.fail("unknown elem segment")
+                    return
+                c.code.push(elem)
+            elif sub == 14:
+                val dt = r.uleb32()
+                val st = r.uleb32()
+                if r.failed or dt >= m.tables.len() or st >= m.tables.len():
+                    r.fail("unknown table")
+                    return
+                if not c.pop_vals(r, 3):
+                    return
+                c.code.push(dt)
+                c.code.push(st)
             elif sub == 15:
-                c.code.push(r.uleb())
-                c.pop_vals(1)
+                val tab = r.uleb32()
+                if r.failed or tab >= m.tables.len():
+                    r.fail("unknown table")
+                    return
+                if not c.check_peek(r, 2):
+                    return
+                if not c.pop_vals(r, 1):
+                    return
+                c.code.push(tab)
             elif sub == 16:
-                c.code.push(r.uleb())
+                val tab = r.uleb32()
+                if r.failed or tab >= m.tables.len():
+                    r.fail("unknown table")
+                    return
+                c.code.push(tab)
                 c.push_vals(1)
             elif sub == 17:
-                c.code.push(r.uleb())
-                c.pop_vals(3)
+                val tab = r.uleb32()
+                if r.failed or tab >= m.tables.len():
+                    r.fail("unknown table")
+                    return
+                if not c.pop_vals(r, 3):
+                    return
+                c.code.push(tab)
             else:
                 r.fail("unsupported 0xfc opcode {sub}")
                 return
@@ -457,16 +788,26 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             return
 
 fn _read_value_types(r: WasmReader) -> [i64]:
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return []
     var out: [i64] = []
     var i = 0
     while i < n and not r.failed:
-        out.push(r.byte())
+        val vt = r.byte()
+        if not _is_valid_valtype(vt):
+            r.fail("invalid value type")
+            return []
+        out.push(vt)
         i = i + 1
     out
 
 fn _section_types(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return
     var i = 0
     while i < n and not r.failed:
         if r.byte() != 0x60:
@@ -478,7 +819,10 @@ fn _section_types(r: WasmReader, m: WasmModule):
         i = i + 1
 
 fn _section_imports(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return
     var lim: [i64] = [0, -1]
     var i = 0
     while i < n and not r.failed:
@@ -490,66 +834,104 @@ fn _section_imports(r: WasmReader, m: WasmModule):
         lim[0] = 0
         lim[1] = -1
         if kind == WASM_EXT_FUNC:
-            type_index = r.uleb()
-            if type_index >= m.types.len():
+            type_index = r.uleb32()
+            if r.failed or type_index >= m.types.len():
                 r.fail("unknown type")
                 return
             m.func_type_indices.push(type_index)
             m.func_import_count = m.func_import_count + 1
         elif kind == WASM_EXT_TABLE:
             type_index = r.byte()
+            if r.failed or not _is_valid_reftype(type_index):
+                r.fail("invalid reference type")
+                return
             r.limits(lim)
+            if r.failed:
+                return
             m.tables.push(WasmTableDef(elem_type: type_index, limit_min: lim[0], limit_max: lim[1]))
             m.table_import_count = m.table_import_count + 1
         elif kind == WASM_EXT_MEMORY:
+            if m.has_memory:
+                r.fail("multiple memories")
+                return
             r.limits(lim)
+            if r.failed:
+                return
+            if lim[0] > 65536 or lim[1] > 65536:
+                r.fail("memory size must be at most 65536 pages (4GiB)")
+                return
             m.has_memory = true
             m.memory_min = lim[0]
             m.memory_max = lim[1]
             m.memory_import_count = m.memory_import_count + 1
         elif kind == WASM_EXT_GLOBAL:
             type_index = r.byte()
-            mutable = r.byte() == 1
+            val mb = r.byte()
+            if r.failed or not _is_valid_valtype(type_index):
+                r.fail("invalid value type")
+                return
+            if mb != 0 and mb != 1:
+                r.fail("invalid mutability")
+                return
+            mutable = mb == 1
             m.globals.push(WasmGlobalDef(value_type: type_index, mutable: mutable, init_op: -1, init_imm: 0))
             m.global_import_count = m.global_import_count + 1
         elif kind == WASM_EXT_TAG:
             val _attr = r.byte()
-            type_index = r.uleb()
+            type_index = r.uleb32()
+            if r.failed or type_index >= m.types.len():
+                r.fail("unknown type")
+                return
         else:
             r.fail("unknown import kind")
             return
-        m.imports.push(WasmImport(module_name: mod_name, field_name: field, kind: kind, type_index: type_index, global_mutable: mutable, limit_min: lim[0], limit_max: lim[1]))
+        m.imports.push(WasmImport(module_name: mod_name, field_name: field, kind: kind, type_index: type_index, global_mutable: mutable))
         i = i + 1
 
 fn _section_functions(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return
     var i = 0
     while i < n and not r.failed:
-        val ti = r.uleb()
-        if ti >= m.types.len():
+        val ti = r.uleb32()
+        if r.failed or ti >= m.types.len():
             r.fail("unknown type")
             return
         m.func_type_indices.push(ti)
         i = i + 1
 
 fn _section_tables(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return
     var lim: [i64] = [0, -1]
     var i = 0
     while i < n and not r.failed:
         val et = r.byte()
+        if r.failed or not _is_valid_reftype(et):
+            r.fail("invalid reference type")
+            return
         r.limits(lim)
+        if r.failed:
+            return
         m.tables.push(WasmTableDef(elem_type: et, limit_min: lim[0], limit_max: lim[1]))
         i = i + 1
 
 fn _section_memory(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed:
+        return
     if n > 1 or (n == 1 and m.has_memory):
         r.fail("multiple memories")
         return
     if n == 1:
         var lim: [i64] = [0, -1]
         r.limits(lim)
+        if r.failed:
+            return
         m.has_memory = true
         m.memory_min = lim[0]
         m.memory_max = lim[1]
@@ -557,55 +939,107 @@ fn _section_memory(r: WasmReader, m: WasmModule):
             r.fail("memory size must be at most 65536 pages (4GiB)")
 
 fn _section_globals(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return
     var ce: [i64] = [0, 0]
     var i = 0
     while i < n and not r.failed:
         val vt = r.byte()
-        val mutable = r.byte() == 1
-        r.const_expr(ce)
+        val mb = r.byte()
+        if r.failed or not _is_valid_valtype(vt):
+            r.fail("invalid value type")
+            return
+        if mb != 0 and mb != 1:
+            r.fail("invalid mutability")
+            return
+        val mutable = mb == 1
+        r.const_expr(m, ce)
+        if r.failed:
+            return
         m.globals.push(WasmGlobalDef(value_type: vt, mutable: mutable, init_op: ce[0], init_imm: ce[1]))
         i = i + 1
 
 fn _section_exports(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return
     var i = 0
     while i < n and not r.failed:
         val name = r.name()
         val kind = r.byte()
-        val index = r.uleb()
+        val index = r.uleb32()
+        if r.failed:
+            return
+        if kind == WASM_EXT_FUNC:
+            if index >= m.func_type_indices.len():
+                r.fail("unknown function")
+                return
+        elif kind == WASM_EXT_TABLE:
+            if index >= m.tables.len():
+                r.fail("unknown table")
+                return
+        elif kind == WASM_EXT_MEMORY:
+            if index != 0 or not m.has_memory:
+                r.fail("unknown memory")
+                return
+        elif kind == WASM_EXT_GLOBAL:
+            if index >= m.globals.len():
+                r.fail("unknown global")
+                return
+        else:
+            r.fail("invalid export kind")
+            return
         m.exports.push(WasmExport(name: name, kind: kind, index: index))
         i = i + 1
 
-fn _elem_items_funcidx(r: WasmReader) -> [i64]:
-    val n = r.uleb()
+fn _elem_items_funcidx(r: WasmReader, m: WasmModule) -> [i64]:
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return []
     var out: [i64] = []
     var i = 0
     while i < n and not r.failed:
-        out.push(r.uleb())
+        val fi = r.uleb32()
+        if r.failed or fi >= m.func_type_indices.len():
+            r.fail("unknown function")
+            return []
+        out.push(fi)
         i = i + 1
     out
 
-fn _elem_items_expr(r: WasmReader) -> [i64]:
-    val n = r.uleb()
+fn _elem_items_expr(r: WasmReader, m: WasmModule) -> [i64]:
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return []
     var out: [i64] = []
     var ce: [i64] = [0, 0]
     var i = 0
     while i < n and not r.failed:
-        r.const_expr(ce)
+        r.const_expr(m, ce)
+        if r.failed:
+            return []
         if ce[0] == 0xD2 or ce[0] == 0xD0:
             out.push(ce[1])
         else:
             r.fail("unsupported element expression")
+            return []
         i = i + 1
     out
 
 fn _section_elems(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return
     var ce: [i64] = [0x41, 0]
     var i = 0
     while i < n and not r.failed:
-        val flags = r.uleb()
+        val flags = r.uleb32()
         var mode = 0
         var table = 0
         var et = WASM_T_FUNCREF
@@ -613,46 +1047,60 @@ fn _section_elems(r: WasmReader, m: WasmModule):
         ce[1] = 0
         var items: [i64] = []
         if flags == 0:
-            r.const_expr(ce)
-            items = _elem_items_funcidx(r)
+            r.const_expr(m, ce)
+            items = _elem_items_funcidx(r, m)
         elif flags == 1:
             mode = 1
             val _k = r.byte()
-            items = _elem_items_funcidx(r)
+            items = _elem_items_funcidx(r, m)
         elif flags == 2:
-            table = r.uleb()
-            r.const_expr(ce)
+            table = r.uleb32()
+            r.const_expr(m, ce)
             val _k = r.byte()
-            items = _elem_items_funcidx(r)
+            items = _elem_items_funcidx(r, m)
         elif flags == 3:
             mode = 2
             val _k = r.byte()
-            items = _elem_items_funcidx(r)
+            items = _elem_items_funcidx(r, m)
         elif flags == 4:
-            r.const_expr(ce)
-            items = _elem_items_expr(r)
+            r.const_expr(m, ce)
+            items = _elem_items_expr(r, m)
         elif flags == 5:
             mode = 1
             et = r.byte()
-            items = _elem_items_expr(r)
+            if not _is_valid_reftype(et):
+                r.fail("invalid reference type")
+                return
+            items = _elem_items_expr(r, m)
         elif flags == 6:
-            table = r.uleb()
-            r.const_expr(ce)
+            table = r.uleb32()
+            r.const_expr(m, ce)
             et = r.byte()
-            items = _elem_items_expr(r)
+            if not _is_valid_reftype(et):
+                r.fail("invalid reference type")
+                return
+            items = _elem_items_expr(r, m)
         elif flags == 7:
             mode = 2
             et = r.byte()
-            items = _elem_items_expr(r)
+            if not _is_valid_reftype(et):
+                r.fail("invalid reference type")
+                return
+            items = _elem_items_expr(r, m)
         else:
             r.fail("invalid element segment flags")
+            return
+        if r.failed:
+            return
+        if mode == 0 and table >= m.tables.len():
+            r.fail("unknown table")
             return
         m.elems.push(WasmElemSegment(mode: mode, table_index: table, offset_op: ce[0], offset_imm: ce[1], elem_type: et, items: items))
         i = i + 1
 
 fn _read_bytes(r: WasmReader) -> [i64]:
-    val n = r.uleb()
-    if r.failed or r.pos + n > r.end:
+    val n = r.uleb32()
+    if r.failed or n < 0 or r.pos + n > r.end:
         r.fail("unexpected end of section or function")
         return []
     var out: [i64] = []
@@ -664,39 +1112,47 @@ fn _read_bytes(r: WasmReader) -> [i64]:
     out
 
 fn _section_datas(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
+    val n = r.uleb32()
+    if r.failed or n > r.end - r.pos:
+        r.fail("unexpected end")
+        return
     var ce: [i64] = [0x41, 0]
     var i = 0
     while i < n and not r.failed:
-        val flags = r.uleb()
+        val flags = r.uleb32()
         var mode = 0
         var mem = 0
         ce[0] = 0x41
         ce[1] = 0
         if flags == 0:
-            r.const_expr(ce)
+            r.const_expr(m, ce)
         elif flags == 1:
             mode = 1
         elif flags == 2:
-            mem = r.uleb()
-            r.const_expr(ce)
+            mem = r.uleb32()
+            r.const_expr(m, ce)
         else:
             r.fail("invalid data segment flags")
+            return
+        if r.failed:
+            return
+        if mode == 0 and (mem != 0 or not m.has_memory):
+            r.fail("unknown memory")
             return
         val bytes = _read_bytes(r)
         m.datas.push(WasmDataSegment(mode: mode, memory_index: mem, offset_op: ce[0], offset_imm: ce[1], bytes: bytes))
         i = i + 1
 
 fn _section_code(r: WasmReader, m: WasmModule):
-    val n = r.uleb()
-    if n != m.func_type_indices.len() - m.func_import_count:
+    val n = r.uleb32()
+    if r.failed or n != m.func_type_indices.len() - m.func_import_count:
         r.fail("function and code section have inconsistent lengths")
         return
     var i = 0
     while i < n and not r.failed:
-        val size = r.uleb()
+        val size = r.uleb32()
         val body_end = r.pos + size
-        if body_end > r.end:
+        if r.failed or size < 0 or body_end > r.end:
             r.fail("unexpected end")
             return
         val func_index = m.func_import_count + i
@@ -704,15 +1160,22 @@ fn _section_code(r: WasmReader, m: WasmModule):
         val ft = m.types[ti]
         val saved_end = r.end
         r.end = body_end
-        val ngroups = r.uleb()
+        val ngroups = r.uleb32()
+        if r.failed or ngroups > r.end - r.pos:
+            r.fail("unexpected end")
+            return
         var nlocals = ft.params.len()
         var g = 0
         while g < ngroups and not r.failed:
-            val cnt = r.uleb()
-            val _t = r.byte()
+            val cnt = r.uleb32()
+            val lt = r.byte()
+            if r.failed or not _is_valid_valtype(lt):
+                r.fail("invalid value type")
+                return
             nlocals = nlocals + cnt
             if nlocals > 50000:
                 r.fail("too many locals")
+                return
             g = g + 1
         var func = WasmFunc(type_index: ti, param_count: ft.params.len(), result_count: ft.results.len(), local_count: nlocals, max_height: 0, code: [])
         _compile_body(r, m, nlocals, ft.results.len(), func)
@@ -733,9 +1196,9 @@ pub fn wasm_decode_module(bytes: [i64]) -> WasmModule:
     var last_id = 0
     while r.pos < bytes.len() and not r.failed:
         val id = r.byte()
-        val size = r.uleb()
+        val size = r.uleb32()
         val sec_end = r.pos + size
-        if sec_end > bytes.len():
+        if r.failed or size < 0 or sec_end > bytes.len():
             r.fail("section out of bounds")
             break
         if id != 0:
@@ -746,12 +1209,8 @@ pub fn wasm_decode_module(bytes: [i64]) -> WasmModule:
             last_id = rank
         r.end = sec_end
         if id == 0:
-            val name = r.name()
-            var payload: [i64] = []
-            while r.pos < sec_end:
-                payload.push(bytes[r.pos])
-                r.pos = r.pos + 1
-            m.customs.push(WasmCustomSection(name: name, bytes: payload))
+            val _name = r.name()
+            r.pos = sec_end
         elif id == 1:
             _section_types(r, m)
         elif id == 2:
@@ -767,7 +1226,15 @@ pub fn wasm_decode_module(bytes: [i64]) -> WasmModule:
         elif id == 7:
             _section_exports(r, m)
         elif id == 8:
-            m.start_func = r.uleb()
+            val sf = r.uleb32()
+            if r.failed or sf >= m.func_type_indices.len():
+                r.fail("unknown start function")
+            else:
+                val sft = m.func_type(sf)
+                if sft.params.len() != 0 or sft.results.len() != 0:
+                    r.fail("start function must have type () -> ()")
+                else:
+                    m.start_func = sf
         elif id == 9:
             _section_elems(r, m)
         elif id == 10:
@@ -775,7 +1242,8 @@ pub fn wasm_decode_module(bytes: [i64]) -> WasmModule:
         elif id == 11:
             _section_datas(r, m)
         elif id == 12:
-            val _count = r.uleb()
+            m.data_count = r.uleb32()
+            m.has_data_count = true
         else:
             r.fail("malformed section id {id}")
             break
@@ -788,6 +1256,12 @@ pub fn wasm_decode_module(bytes: [i64]) -> WasmModule:
         return m
     if m.funcs.len() != m.func_type_indices.len() - m.func_import_count:
         m.error = "function and code section have inconsistent lengths"
+        return m
+    if m.has_data_count and m.datas.len() != m.data_count:
+        m.error = "data count and data section have inconsistent lengths"
+        return m
+    if m.max_data_seg_ref >= m.datas.len():
+        m.error = "unknown data segment"
     m
 
 # Section ordering rank: datacount (12) sits between element (9) and code (10).
@@ -821,6 +1295,6 @@ fn _hex_nibble(c: i64) -> i64:
         return c - 87
     if c >= 65 and c <= 70:
         return c - 55
-    -1
+    return -1
 
 export wasm_decode_module, wasm_hex_to_bytes
