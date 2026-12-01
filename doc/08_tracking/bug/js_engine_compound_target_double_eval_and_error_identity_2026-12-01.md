@@ -60,3 +60,24 @@ Spec: `js_parser_depth_spec.spl`, "evaluates a compound assignment target
 once" and "gives each Error type its own constructor and a toString".
 Still open: `new Date()` / `new Map()` are non-objects; `||=`/`&&=`/`??=`
 still always store; `stack` is absent.
+
+## Review follow-up (Fable FIX-FIRST on PR #13213)
+
+Per-type Error prototypes made `instanceof` walk the chain, so subclasses
+had to be linked to them:
+- `exec_class_decl` resolves `extends X` in the global value table as well
+  (builtins live there), so `class MyError extends Error {}` and
+  `var M = class extends Error {}` link to `Error.prototype`.
+- `super(args)` is now evaluated: a builtin Error parent sets the hidden
+  `message`; a script parent runs with the same `this`. A class without its
+  own constructor calls `super(...args)` implicitly. Not covered: a script
+  parent's own `super(...)` call (the parent runs without a super binding).
+- `F.prototype` reads a class/Error prototype, else a default prototype object
+  (hidden `constructor`) created on first read for script functions. `new F`
+  and `instanceof F` use it. `Object.create(proto)` is implemented (no
+  descriptor argument).
+- `delete F.x` removes a function's own property.
+
+Function and class prototype objects are rooted for the interpreter's
+lifetime, like `self.functions` itself, so a property graph hung on a function
+that becomes unreachable is retained.

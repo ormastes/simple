@@ -143,6 +143,48 @@ impl JsInterpreter:
         self.fn_prop_ids.push(prop_id)
         prop_id
 
+    # Prototype object instances of `fn_id` link to: a class (or builtin
+    # Error) prototype, else the function's own `prototype` property object.
+    me _ctor_proto_id(fn_id: i64) -> i64:
+        val class_proto = self._find_class_proto(fn_id)
+        if class_proto >= 0:
+            return class_proto
+        val prop_id = self._fn_prop_id(fn_id, false)
+        if prop_id < 0:
+            return -1
+        _get_obj_id(self.get_object_property(prop_id, "prototype"))
+
+    # Constructor whose prototype the class `fn_id`'s prototype extends, or -1.
+    me _class_parent_fn(fn_id: i64) -> i64:
+        val class_proto = self._find_class_proto(fn_id)
+        if class_proto < 0:
+            return -1
+        val parent_proto = _get_obj_id(self.get_object_property(class_proto, "__proto__"))
+        if parent_proto < 0:
+            return -1
+        var i = 0
+        while i < self.class_proto_ids.len():
+            if self.class_proto_ids[i] == parent_proto:
+                return self.class_proto_fns[i]
+            i = i + 1
+        -1
+
+    # `super(args)` in a derived class constructor. A builtin Error parent sets
+    # the own hidden `message`; a script parent runs with the same `this`.
+    me _js_super_call(super_fn: i64, args: [JsValue], env: i64, this_val: JsValue) -> JsBrowserResult<JsValue>:
+        if super_fn < 0 or super_fn >= self.functions.len():
+            return Ok(JsValue.Undefined)
+        val parent = self.functions[super_fn]
+        if parent.closure_env == -1 and parent.body.len() == 0:
+            val this_id = _get_obj_id(this_val)
+            if (parent.name.ends_with("Error") and this_id >= 0 and args.len() > 0
+                and not strict_equals(args[0], JsValue.Undefined)):
+                self.object_store.sync_prop_slots()
+                self.object_store.append_hidden_slot(this_id, "message", JsValue.String(v: js_to_string(args[0])))
+                self.object_store.sync_prop_slots()
+            return Ok(JsValue.Undefined)
+        self._invoke_function_with_this(super_fn, args, env, this_val)
+
     # Member access: obj.prop
     # Look up property on object, with recursive prototype chain fallback
     me _proto_lookup(obj_id: i64, property: text) -> JsValue:
@@ -219,6 +261,23 @@ impl JsInterpreter:
 
         val obj_val = self.eval_expression(object, env)?
         val obj_id = self._js_prop_id(obj_val)
+        if property == "prototype":
+            # A class's (and builtin Error's) prototype, when not overridden.
+            val proto_fn_id = _get_fn_id(obj_val)
+            if proto_fn_id >= 0:
+                val ctor_proto = self._ctor_proto_id(proto_fn_id)
+                if ctor_proto >= 0:
+                    return Ok(JsValue.Object(id: ctor_proto))
+                # A script function (not an arrow) gets its default
+                # `prototype` object, with a hidden `constructor`, on first read.
+                if proto_fn_id < self.functions.len() and self.functions[proto_fn_id].closure_env >= 0 and not self.functions[proto_fn_id].is_arrow:
+                    val default_proto = self.create_object()
+                    val fn_store = self._fn_prop_id(proto_fn_id, true)
+                    self.object_store.sync_prop_slots()
+                    self.object_store.append_hidden_slot(default_proto, "constructor", obj_val)
+                    self.object_store.append_hidden_slot(fn_store, "prototype", JsValue.Object(id: default_proto))
+                    self.object_store.sync_prop_slots()
+                    return Ok(JsValue.Object(id: default_proto))
         if obj_id >= 0:
             if obj_id == self.host_document_id:
                 if property == "title" and not strict_equals(self.host_document_title_value, JsValue.Undefined):
@@ -801,6 +860,11 @@ impl JsInterpreter:
                             before, self.get_object_property(id, property)
                         ):
                             self._mark_host_dom_mutation()
+                        return Ok(JsValue.Boolean(v: true))
+                    JsValue.Function(fn_id):
+                        val fn_prop_id = self._fn_prop_id(fn_id, false)
+                        if fn_prop_id >= 0:
+                            self.object_store.remove_property(fn_prop_id, property)
                         return Ok(JsValue.Boolean(v: true))
                     _:
                         return Ok(JsValue.Boolean(v: true))

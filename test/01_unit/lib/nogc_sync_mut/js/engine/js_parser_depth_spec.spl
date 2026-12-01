@@ -271,3 +271,20 @@ describe "JS parser review fixes (PR 13141)":
 
     it "keeps Error prototypes and function properties across garbage collection":
         expect(run_js_across_gc(r"var f = function() {}; f.x = 41; var junk = [{a: 1}, {b: 2}];", r"junk = null; var objs = []; for (var i = 0; i < 20; i++) objs.push({q: i}); var r = [String(new TypeError('t')), new TypeError('t') instanceof Error, new RangeError('g') instanceof TypeError, f.x + 1].join(',');")).to_equal("TypeError: t,true,false,42")
+
+    it "links Error subclasses to the builtin Error prototypes":
+        expect(eval_js(r"class MyError extends Error {} var e = new MyError('m'); [e instanceof Error, e instanceof MyError, e instanceof TypeError, e.message, e.name, String(e)].join()")).to_equal("true,true,false,m,Error,Error: m")
+        expect(eval_js(r"class A extends RangeError {} String(new A() instanceof RangeError)")).to_equal("true")
+        expect(eval_js(r"var M = class extends Error {}; String(new M('m') instanceof Error)")).to_equal("true")
+        expect(eval_js(r"function MyErr(m) { this.message = m; } MyErr.prototype = Object.create(Error.prototype); var z = new MyErr('z'); [z instanceof Error, z instanceof MyErr, String(z)].join()")).to_equal("true,true,Error: z")
+        expect(eval_js(r"class HttpError extends Error { constructor(s) { super('http ' + s); this.name = 'HttpError'; } } String(new HttpError(404))")).to_equal("HttpError: http 404")
+        expect(eval_js(r"class VE extends Error { constructor(m) { super(m); this.name = 'VE'; } } var r; try { throw new VE('bad'); } catch (e) { r = [e instanceof Error, e instanceof VE, e.message, String(e)].join(); } r")).to_equal("true,true,bad,VE: bad")
+        expect(eval_js(r"[typeof Error.prototype, Error.prototype.name, TypeError.prototype.name].join()")).to_equal("object,Error,TypeError")
+
+    it "uses a plain function's prototype property and super calls":
+        expect(run_js(r"function F() {} F.prototype.m = function() { return 7; }; var f = new F(); var r = [f.m(), f instanceof F].join();")).to_equal("7,true")
+        expect(run_js(r"class B { constructor(v) { this.v = v; } } class C extends B { constructor(v) { super(v * 2); } } var r = new C(3).v;")).to_equal("6")
+        expect(run_js(r"function F() {} var p = F.prototype; var r = [Object.keys(F).length, p.constructor === F, typeof (() => 1).prototype].join();")).to_equal("0,true,undefined")
+
+    it "deletes a function's own property":
+        expect(run_js(r"function F() {} F.x = 1; delete F.x; var r = [typeof F.x, 'x' in F].join();")).to_equal("undefined,false")
