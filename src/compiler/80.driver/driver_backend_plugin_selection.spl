@@ -15,8 +15,9 @@ use compiler.common.backend_plugin.pairing.{
     analyze_lightweight_target_pair_v1
 }
 use compiler.backend.backend_plugin.registry.{BUILTIN_MIR_ABI_DIGEST_V1}
+use compiler.backend.backend_plugin.loader.{admit_builtin_gpu_backend_v1}
 use compiler.mir.portable_mir_module_codec_v1.{PORTABLE_MIR_ABI_DIGEST_V1}
-use compiler.common.cuda_backend_policy.{installed_cuda_backend_mode_v1,
+use compiler.backend.cuda_backend_policy.{installed_cuda_backend_mode_v1,
     cuda_backend_request_error_v1}
 
 fn driver_default_backend_name(role: BackendRole) -> text:
@@ -91,8 +92,19 @@ pub fn driver_aot_uses_versioned_backend_with_plugin_v1(
         return true
     driver_aot_uses_versioned_backend(configured_backend)
 
+# CUDA/PTX no longer bypasses admission: the request below goes through the same
+# registry descriptor + admit_backend_plugin contract as the object providers.
+pub fn driver_cuda_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "cuda", "cuda-ptx", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
 pub fn driver_cuda_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
-    cuda_backend_request_error_v1(installed_cuda_backend_mode_v1(), configured_backend, plugin_path)
+    val policy_error = cuda_backend_request_error_v1(installed_cuda_backend_mode_v1(), configured_backend, plugin_path)
+    if policy_error != "" or (configured_backend != "cuda" and configured_backend != "ptx"):
+        return policy_error
+    match admit_builtin_gpu_backend_v1(driver_cuda_admission_request_v1()):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
 
 fn driver_backend_plugin_target(configured_target: text) -> text:
     if configured_target == "":
@@ -237,7 +249,7 @@ export driver_default_backend_name, driver_backend_plugin_request_v1
 export driver_aot_uses_versioned_backend, driver_backend_plugin_target
 export driver_backend_plugin_optimization, driver_aot_backend_plugin_request_v1
 export driver_backend_plugin_error_text
-export driver_cuda_plugin_request_error_v1
+export driver_cuda_plugin_request_error_v1, driver_cuda_admission_request_v1
 export driver_normal_mir_frontend_contract_v1
 export driver_retained_domain_ir_frontend_contract_v1
 export driver_lightweight_target_pair_check_v1

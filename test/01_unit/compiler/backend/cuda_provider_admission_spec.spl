@@ -1,0 +1,71 @@
+# CUDA/PTX pluggable-backend refactor (backend_pluggable_arch_audit_2026-12-01):
+# admission routing, structured unavailability, and backend-owned policy/naming.
+
+use std.spec
+use std.spec.step
+use compiler.common.attributes.{OptimizationBackend, optimization_backend_wire_name}
+use compiler.common.backend_plugin.model.*
+use compiler.backend.backend_plugin.loader.{admit_builtin_gpu_backend_v1}
+use compiler.backend.backend.codegen_factory.{CodegenFactory}
+use compiler.backend.backend.backend_types.{BackendKind, compileoptions_default_options}
+use compiler.backend.cuda_backend_policy.{
+    install_cuda_backend_mode_v1, cuda_optimization_backend_name_v1,
+    cuda_backend_request_error_v1
+}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_cuda_admission_request_v1, driver_cuda_plugin_request_error_v1
+}
+
+fn admitted_provider(request: BackendPluginRequestV1) -> text:
+    match admit_builtin_gpu_backend_v1(request):
+        case Ok(receipt): receipt.provider_identity
+        case Err(error): error.code()
+
+describe "cuda provider admission":
+    it "admits cuda/ptx through the registry descriptor contract":
+        step("project the driver request and admit it")
+        val request = driver_cuda_admission_request_v1()
+        expect(request.backend_name).to_equal("cuda")
+        expect(request.target).to_equal("cuda-ptx")
+        expect(admitted_provider(request)).to_equal("cuda")
+
+    it "rejects an unsupported target through admission, not a driver bypass":
+        step("same request with a host target")
+        val base = driver_cuda_admission_request_v1()
+        val host = BackendPluginRequestV1(base.role, base.backend_name, "x86_64", base.cpu,
+            base.features, base.optimization, base.mir_abi_digest,
+            base.required_capabilities, base.plugin_path, base.has_plugin_path)
+        expect(admitted_provider(host)).to_equal("BACKEND_PLUGIN_TARGET")
+
+    it "rejects an unknown gpu provider name through admission":
+        step("request a non-registered gpu provider")
+        val base = driver_cuda_admission_request_v1()
+        val unknown = BackendPluginRequestV1(base.role, "unknown-gpu", base.target, base.cpu,
+            base.features, base.optimization, base.mir_abi_digest,
+            base.required_capabilities, base.plugin_path, base.has_plugin_path)
+        expect(admitted_provider(unknown)).to_equal("BACKEND_PLUGIN_NOT_FOUND")
+
+    it "driver cuda check consults admission and keeps policy errors first":
+        step("static mode admits; dynamic path stays a structured error")
+        expect(install_cuda_backend_mode_v1("static")).to_equal(true)
+        expect(driver_cuda_plugin_request_error_v1("ptx", "")).to_equal("")
+        expect(driver_cuda_plugin_request_error_v1("cuda", "/x.so")).to_start_with(
+            "BACKEND_PLUGIN_GPU_ARTIFACT_UNSUPPORTED:")
+        expect(cuda_backend_request_error_v1("disabled", "cuda", "")).to_start_with("PLUG-E-DISABLED:")
+
+describe "cuda provider unavailable":
+    it "returns a structured early error instead of panicking":
+        step("empty static table")
+        val result = CodegenFactory.try_create_with_table(
+            BackendKind.Cuda, compileoptions_default_options(), [])
+        match result:
+            case Ok(_): fail("expected structured error")
+            case Err(message): expect(message).to_start_with("PLUG-E-NOTFOUND: backend=cuda")
+
+describe "backend-supplied cuda naming":
+    it "frontend wire name matches backend cuda kind name without backend import":
+        step("lookup")
+        expect(optimization_backend_wire_name(OptimizationBackend.Cuda)).to_equal(
+            cuda_optimization_backend_name_v1())
+        expect(cuda_optimization_backend_name_v1()).to_equal("cuda")
+        expect(optimization_backend_wire_name(OptimizationBackend.Unknown)).to_equal("")
