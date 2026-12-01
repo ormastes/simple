@@ -29,6 +29,30 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def mcpgdb_gdb_mi_receipts_valid_v1(output: str) -> bool:
+    """Require exact ordered raw result headers; stream/OOB text is not a receipt."""
+    if not isinstance(output, str):
+        return False
+    results = []
+    for original in output.split("\n"):
+        line = original[:-1] if original.endswith("\r") else original
+        if line in ("", "(gdb)", "(gdb) "):
+            continue
+        if line[0] in "~@&":
+            if len(line) < 3 or line[1] != '"' or line[-1] != '"':
+                return False
+            continue
+        record = re.fullmatch(r"([0-9]*)([\^*+=])([A-Za-z][A-Za-z0-9_-]*)(?:,.*)?", line)
+        if record is None:
+            return False
+        token, kind, cls = record.groups()
+        if kind == "^":
+            results.append((token, cls))
+            if results != [("1", "done"), ("2", "done"), ("3", "exit")][:len(results)]:
+                return False
+    return results == [("1", "done"), ("2", "done"), ("3", "exit")]
+
+
 def root_peak_working_set(process):
     if os.name != "nt":
         return None, "Windows GetProcessMemoryInfo unavailable on this host"
@@ -346,7 +370,7 @@ def protocol(binary, kind, timeout, profile="baseline", child_environment=None, 
                         probe.get("stdout_eof") is True and probe.get("process_exit_code") == 0 and
                         probe.get("cleanup") == "owned-process-closed", "real GDB MI lifecycle proof missing")
                 output = probe.get("output", "")
-                require(all(marker in output for marker in ("1^done", "2^done", "3^exit")) and
+                require(mcpgdb_gdb_mi_receipts_valid_v1(output) and
                         ("GNU gdb" in output or "GNU GDB" in output), "real GDB MI output missing")
                 checks += 1
                 # This profile intentionally does not admit persistent debugger,
