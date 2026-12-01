@@ -532,7 +532,7 @@ use std.nogc_sync_mut.io.time_ops.{rt_time_now_micros}
 use std.common.encoding.utf8.{text_codepoints, utf8_codepoint_byte_len, codepoint_is_cluster_extend}
 use std.common.gpu.font_atlas_composite.{FONT_ATLAS_COMPOSITE_PROGRAM_VERSION}
 use std.common.encoding.sfnt_glyf.{sfnt_glyph_gray_row_has_ink, SFNT_GLYPH_SELECTOR_CODEPOINT, SFNT_GLYPH_SELECTOR_INDEX, sfnt_blob_glyph_advances_into, sfnt_blob_glyph_ids_into, sfnt_glyph_advance_into, sfnt_measure_glyph_into, sfnt_render_glyph_into, sfnt_lcd_glyph_outline, sfnt_lcd_outline_frame, sfnt_lcd_outline_raster, sfnt_gray_glyph_outline, sfnt_gray_outline_frame, sfnt_gray_outline_raster, SfntLcdGlyph, SfntLcdOutline}
-use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned}
+use std.common.encoding.sfnt_glyf.{sfnt_font_cache_key_size_26_6, sfnt_font_cache_key_milli_px, sfnt_subpixel_pen_split_milli, sfnt_glyf_parse_offset_table, sfnt_glyf_find_table, sfnt_glyf_read_u16_be, sfnt_glyf_cmap_ids_into, sfnt_glyf_measure_codepoint_advances_kerned, sfnt_glyph_band_intercepts_milli, sfnt_blob_covers_codepoints}
 use std.common.encoding.font_registry.{FontAssetCandidate, FontAssetRuntimeValidation, clear_registered_selected_font_fixtures, register_selected_font_fixture, selected_font_asset_candidates, selected_font_asset_candidate_for_path, selected_font_asset_candidate_for_identity, selected_font_asset_for_language_category, selected_font_asset_identity, selected_font_asset_identity_for_path, selected_font_asset_local_path_for_identity, selected_font_asset_physical_path, selected_font_language_ranks, selected_font_simple_tuple_accepted, validate_selected_font_asset}
 use std.common.encoding.sfnt_kern.{sfnt_blob_kern_face_info, sfnt_kern_face_pair_milli_px, sfnt_kern_face_pair_size_milli_px, sfnt_blob_line_metric_units, sfnt_line_metric_units_normal_line_height_px, sfnt_line_metric_units_ascent_descent_px, sfnt_line_metric_units_normal_line_height_milli_px, sfnt_line_metric_units_ascent_descent_milli_px, sfnt_line_metric_units_ascent_descent_device_px}
 use std.common.encoding.utf8.{text_codepoints}
@@ -5194,6 +5194,104 @@ fn _browser_face_line_units(spec_path: text) -> [i64]:
     _browser_face_line_units_memo_count = _browser_face_line_units_memo_count + 1
     units
 
+
+var _browser_skip_ink_blobs: Dict<text, [u8]> = {}
+var _browser_skip_ink_kerns: Dict<text, [i64]> = {}
+var _browser_skip_ink_blob_order: [text] = []
+val _BROWSER_SKIP_INK_BLOB_LIMIT: i64 = 8
+var _browser_skip_ink_runs: Dict<text, [i64]> = {}
+var _browser_skip_ink_covers: Dict<text, bool> = {}
+var _browser_skip_ink_run_count: i64 = 0
+val _BROWSER_SKIP_INK_RUN_LIMIT: i64 = 4096
+
+# The candidate path of the primary face of `family` whose blob (and `kern`
+# info) the skip-ink cache holds, loading it on a miss; "" when no face file
+# answers. Blobs are kept per candidate path (a regular/bold mix re-read the
+# font file on every switch with one slot); when full, the oldest one face is
+# evicted, never the whole cache. Only reached on a run/cover memo miss.
+fn _browser_skip_ink_face(family: text, bold: bool, italic: bool) -> text:
+    for candidate in browser_font_candidates_for_family(browser_font_family_for_style(family, bold, italic)):
+        val clean_path = _browser_face_file_path(candidate)
+        val face_idx = _browser_face_ttc_index(candidate)
+        if clean_path != "" and face_idx >= 0 and file_exists(clean_path):
+            if _browser_skip_ink_blobs.has(candidate):
+                return candidate
+            val raw_blob = file_read_bytes(clean_path)
+            val blob = if raw_blob.len() == 0: raw_blob else: sfnt_face_blob(raw_blob, face_idx)
+            if blob.len() == 0:
+                return ""
+            if _browser_skip_ink_blob_order.len() as i64 >= _BROWSER_SKIP_INK_BLOB_LIMIT:
+                val evicted = _browser_skip_ink_blob_order[0]
+                _browser_skip_ink_blob_order.remove(0)
+                _browser_skip_ink_blobs.remove(evicted)
+                _browser_skip_ink_kerns.remove(evicted)
+            _browser_skip_ink_blobs[candidate] = blob
+            _browser_skip_ink_kerns[candidate] = sfnt_blob_kern_face_info(blob)
+            _browser_skip_ink_blob_order.push(candidate)
+            return candidate
+    ""
+
+fn _browser_skip_ink_memo_room():
+    if _browser_skip_ink_run_count >= _BROWSER_SKIP_INK_RUN_LIMIT:
+        _browser_skip_ink_runs = {}
+        _browser_skip_ink_covers = {}
+        _browser_skip_ink_run_count = 0
+    _browser_skip_ink_run_count = _browser_skip_ink_run_count + 1
+
+# Underline skip-ink intercepts of `content` in the primary face of `family`:
+# two milli-px values per codepoint relative to the run origin, from
+# `sfnt_glyph_band_intercepts_milli` (left > right = no ink in the band), or []
+# when no face answers or the face does not cover the run. The band is milli px
+# below the baseline at `size_milli` (the device font size). Results are kept
+# per (family, style, size, band, content) and looked up BEFORE the face is
+# resolved, so a repainted frame touches no font file (the family value
+# selects the face deterministically; an `@font-face` source is part of it).
+# The memo is bounded and starts over when full.
+# reason: family name, style flags, milli-px size and band edges are the web-style domain.
+# @allow(primitive_api)
+pub fn browser_face_skip_ink_intercepts_milli(family: text, bold: bool, italic: bool, content: text, size_milli: i64, band_top_milli: i64, band_bottom_milli: i64) -> [i64]:
+    if content == "" or size_milli <= 0 or not browser_host_has_measured_face_set():
+        return []
+    val run_key = "{family}|{bold}|{italic}|{size_milli}|{band_top_milli}|{band_bottom_milli}|{content}"
+    if val Some(hit) = _browser_skip_ink_runs.get(run_key):
+        return hit
+    var icepts: [i64] = []
+    val candidate = _browser_skip_ink_face(family, bold, italic)
+    if candidate != "":
+        var blob: [u8] = []
+        var kern: [i64] = [0]
+        if val Some(b) = _browser_skip_ink_blobs.get(candidate):
+            blob = b
+        if val Some(k) = _browser_skip_ink_kerns.get(candidate):
+            kern = k
+        icepts = sfnt_glyph_band_intercepts_milli(blob, kern, text_codepoints(content), size_milli, band_top_milli, band_bottom_milli)
+    _browser_skip_ink_memo_room()
+    _browser_skip_ink_runs[run_key] = icepts
+    icepts
+
+# Whether the primary face of `family` covers a `#text` node's whole text
+# (`sfnt_blob_covers_codepoints`: every codepoint has a glyph except collapsible
+# source whitespace, and no bidi control). Skip-ink asks it once per node
+# before cutting any of its lines. Memoized with the runs, looked up first.
+# reason: family name, style flags and text content are the web-style domain.
+# @allow(primitive_api)
+pub fn browser_face_covers_text(family: text, bold: bool, italic: bool, content: text) -> bool:
+    if not browser_host_has_measured_face_set():
+        return false
+    val key = "{family}|{bold}|{italic}|{content}"
+    if val Some(hit) = _browser_skip_ink_covers.get(key):
+        return hit
+    var covered = false
+    val candidate = _browser_skip_ink_face(family, bold, italic)
+    if candidate != "":
+        var blob: [u8] = []
+        if val Some(b) = _browser_skip_ink_blobs.get(candidate):
+            blob = b
+        covered = sfnt_blob_covers_codepoints(blob, text_codepoints(content))
+    _browser_skip_ink_memo_room()
+    _browser_skip_ink_covers[key] = covered
+    covered
+
 pub fn browser_normal_line_height_px(family: text, bold: bool, italic: bool, font_size: i32) -> i32:
     if font_size <= 0 or font_size > FONT_RENDER_MAX_SIZE_PX:
         return 0
@@ -5666,7 +5764,8 @@ fn _resolved_font_cjk_fallback_family(renderer: FontRenderer, family: text, code
     for codepoint in codepoints:
         # A cluster-extend codepoint (U+FE00..FE0F, U+FE20..FE2F) is not a
         # CJK character: a face without it must not send the run to Noto SC.
-        if codepoint >= 0x2E80 and codepoint != 0x3000 and not codepoint_is_cluster_extend(codepoint):
+        # The kana sound marks U+3099 / U+309A are: they ink, from a CJK face.
+        if codepoint >= 0x2E80 and codepoint != 0x3000 and (codepoint == 0x3099 or codepoint == 0x309A or not codepoint_is_cluster_extend(codepoint)):
             if ((codepoint >= 0xAC00 and codepoint <= 0xD7AF) or
                 (codepoint >= 0x1100 and codepoint <= 0x11FF) or
                 (codepoint >= 0x3130 and codepoint <= 0x318F)):

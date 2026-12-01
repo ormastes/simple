@@ -219,6 +219,8 @@ every step is reverting that PR; none changes a public name.
 | R5 | Drop the `Host` prefix behind `std.async` (`Future` = `HostFuture`), i.e. retire the legacy `async/` stack | 138 tier-less `std.async.` lines |
 | R6 | Collapse the stale `gc_async_mut` and `nogc_async_mut` JS `interpreter_async.spl` copies into mirrors of the `nogc_sync_mut` one | 34 + 22 src import lines |
 
+R3 follow-up (coordinator, 2026-12-01): a third `struct EventLoop` (the SDL init handle in `nogc_sync_mut/io/window_sffi.spl`) is renamed `SdlEventLoop` (`WindowEventLoop` is already taken by `common/io/window_event.spl`), so after R3 `EventLoop` names only the I/O readiness loop.
+
 ## 6. Where the browser scripts and the JS engine sit
 
 > Cross-reference (2026-12-01): the browser-side ownership in this section is
@@ -323,4 +325,6 @@ The lane should not wait on the library steps for engine work:
 |---|---|---|
 | Task value never reaches `HostTaskHandle` | fixed: `outcome: HostFuture<T>` result cell completed by the scheduled thunk; `join()` returns it, so `block_on(handle.join())` returns the value; `run_result_task` fails the cell with `JoinError(msg)` | #13358 |
 | `HostJoinSet.add_task` drops `f` | fixed: the set owns a single-threaded `HostRuntime`; `try_join_next` runs one scheduler step when nothing has finished | #13358 |
-| `multi_threaded` spawns no workers | open | — |
+| `multi_threaded` spawns no workers | fixed: each task body runs on an OS worker thread, at most `n` in flight; the owner-thread poll self-wakes until the worker is done, joins it, then publishes into the handle cell (single writer, join as the happens-before edge, no lock). Scheduler work-stealing queues remain unused | (this PR) |
+| `multi_threaded` cancel leaks the worker slot (review of #13366) | fixed: spawning registers a task cleanup that detaches the worker and frees the slot on cancel; a failed wake or missing context completes the poll synchronously; waiting polls back off to 1 ms sleeps | #13366 |
+| Step-2 gate re-attempt (worker hop) | hop established: a cyclic graph built on a worker thread reaches `block_on(handle.join())` intact (`async_host_gc_payload_spec.spl`). Gate items (2) cyclic reclaim and (3) compiled lane still not established, (4) GC-profile resolution untested, so steps 3, 5, 6, 7 stay held | (this PR) |

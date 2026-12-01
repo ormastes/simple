@@ -88,6 +88,9 @@ compatibility adapters; add one native provider at a time; then gate compiler
 lowering and retire legacy executors only after parity, boundedness, stale-token,
 exact-wake, and cancellation evidence.
 
+Name note: the SDL window init handle in `nogc_sync_mut/io/window_sffi.spl` is
+`SdlEventLoop`; `EventLoop` is the I/O readiness loop (`io/event_loop.spl`).
+
 ## Update rule
 
 Update this page whenever a layer owner, public facade, invariant, focused test,
@@ -155,6 +158,19 @@ functions on purpose — see the JIT-closure comment there). `join()` returns
 that cell; `state` is only the construction-time admission snapshot.
 `HostJoinSet` owns a single-threaded `HostRuntime` and drives it from
 `try_join_next`.
+
+`HostRuntime.multi_threaded(n)` (2026-12-01): each task body runs on its own
+OS thread via `thread_spawn`, at most `n` in flight (`HostWorkerBudget`); the
+scheduled poll stays on the owner thread and self-wakes until the worker is
+done. Worker threads are isolated: a module `var` written in the task body is
+NOT visible to the caller — return the value through the handle
+(`block_on(handle.join())`) or a captured class cell. Closures handed to
+`thread_spawn` must not call private fns of the defining module
+(`lambda_private_fn_visibility_at_callee_2026-11-12`; `_host_run_publish` is
+`pub` for that reason). The scheduler's work-stealing queues are still unused.
+Cancelling a task whose worker runs: the spawn registers a task cleanup that
+detaches the worker and frees its slot (`_host_worker_release`); a waiting poll
+yields, then sleeps 1 ms per poll after 64 empty polls.
 
 ## Browser script pump
 
