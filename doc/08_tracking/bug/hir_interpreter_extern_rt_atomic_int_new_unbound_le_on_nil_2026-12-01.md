@@ -1,7 +1,7 @@
 # P4 `test` dies with `invalid operands for <=`: the HIR interpreter has no binding for `rt_atomic_int_new`
 
 - **Date:** 2026-12-01
-- **Status:** open. The site is located by reducer (measured). The mechanism
+- **Status:** OPEN (P1). The site is located by reducer (measured). The mechanism
   is located by source reading (inferred from code, consistent with every
   measurement).
 - **Area:** HIR interpreter extern dispatch (`unregistered_extern_silent_nil` class)

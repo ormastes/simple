@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 ## At a Glance
 
@@ -29,10 +29,12 @@
 ### Chrome vs Simple Web: event handling and animation across GPU lanes
 
 1. **Ratchets Chrome near12 per frame and lane, and names every regression:**
-   - Validates `compare_chrome_near12_key` and `compare_chrome_near12_ratchet_failures`: passing within 0.05 pt tolerance (`8995` vs `90.00`), failing at `8994` (`regressed`), failing missing baseline keys (`no baseline row`), and failing malformed rows (`unreadable`).
-2. **Animation — captures Chrome at fixed animation times and scores every lane per frame:**
+   - Validates `compare_chrome_near12_key` and `compare_chrome_near12_ratchet_failures`: passing within 0.05 pt tolerance (`8995` vs `90.00`), failing at `8994` (`regressed`), failing missing baseline keys (`no baseline row`), and failing malformed rows (`unreadable`), and rejecting duplicate baseline keys (`duplicate`).
+2. **Drops a GPU lane only when the device refused it, and fails on any other probe failure:**
+   - Validates `compare_probe_lane_verdict`: returns `viable` when all 4 frames are exercised with `rc == 0`, returns `drop: ...` only when the probe exits `1` after an initial total Engine2D device refusal with zero exercised rows and no timeout, and fails closed (`fail: ...`) on GPU-vs-CPU mismatches, silent CPU fallbacks, mixed refusal + mismatch/exercised rows, crashes (`rc == 134`), timeouts (`rc == 124`), `rc == 0` with `VERDICT: FAIL`, or `frames == 0`.
+3. **Animation — captures Chrome at fixed animation times and scores every lane per frame:**
    - Captures Chrome goldens (`anim01` at `t = 0/150/300/500 ms` via Electron Web Animations pause/seek) when Electron + `DISPLAY` are available.
    - Runs `html_layout_compare --suite animation --device-scale 4` across viable backends, asserting `gpu_vs_cpu_mismatches=0` across all `4 * backends.len()` rows, `exercised=true` on all non-refused lanes (`frames - 4 * refused.len()`), and Chrome near-12 ratchet adherence when Chrome is exercised and host baseline exists.
-3. **Event handling — captures Chrome after a real click and scrolled, and scores every lane per frame:**
+4. **Event handling — captures Chrome after a real click and scrolled, and scores every lane per frame:**
    - Captures Chrome goldens (`ev01_before`, `ev01_after`, `ev01_scroll120`) via real Electron `sendInputEvent` click and `window.scrollTo(0, 120)` when available.
    - Runs `html_layout_compare --suite events --device-scale 4` across viable backends, asserting `gpu_vs_cpu_mismatches=0`, `exercised=true` on all non-refused lanes, `ev01_after_click` never has `changed=0 `, and Chrome near-12 ratchet adherence across the 3 Chrome-captured cases per lane.

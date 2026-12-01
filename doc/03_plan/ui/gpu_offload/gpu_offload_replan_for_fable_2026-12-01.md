@@ -38,11 +38,7 @@ Interpreter (`simple test`): GPU lanes beat software by 20-70x in 2D
 (cuda_vulkan 14 permille). That is not a product claim — software is
 interpreted there.
 
-JIT (the product path): on the small web compare pages (~320-800 px)
-software wins every lane (software 38-49 ms vs vulkan 64-374, cuda 69-618,
-cuda_vulkan 51-658). GUI windows beat software on every GPU lane after #13176
-(vulkan ~5x, cuda_vulkan 3.7x, cuda 2.6x). **2D JIT crossover measured
-2026-12-01** (`doc/10_metrics/ui/gpu_offload/jit_size_sweep_2026-12-01.md`):
+JIT (the product path): on the small 320x200 web JIT lane (`test/05_perf/gui/gpu_offload_perf_budgets.sdn:59-61`), `web_vulkan` (median `978` permille) and `web_cuda_vulkan` (median `899` permille) marginally beat software (`1000`), while `web_cuda` (median `1860` permille) and the 2D 256x256 JIT lanes (`engine2d_vulkan` `1470`, `engine2d_cuda` `3084`, `engine2d_cuda_vulkan` `1223`) lose; on the web compare pages (`~320-800 px`), software wins every lane (`38-49 ms` vs vulkan `64-374`, cuda `69-618`, cuda_vulkan `51-658`). GUI windows beat software on every GPU lane after `#13176` (`gui_vulkan` `278` = `3.60x`, `gui_cuda_vulkan` `266` = `3.76x`, `gui_cuda` `379` = `2.64x`). **2D JIT crossover measured 2026-12-01** (`doc/10_metrics/ui/gpu_offload/jit_size_sweep_2026-12-01.md`):
 Vulkan wins 2.7-4x from 512x512 to 720p, ties at 1080p, loses 5.5x at 4K;
 above 1080p every lane is bound by the host-mirror copy of the readback
 (`vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`), not the GPU.
@@ -61,7 +57,7 @@ above 1080p every lane is bound by the host-mirror copy of the readback
 3. **Seed redeploy** — owner approved 2026-12-01 but NOT done: `.claude/rules/bootstrap.md` forbids pointing `bin/simple` at a hand-built cargo seed; needs a sanctioned bootstrap with GPU features. Original item: with `--features vulkan,cuda` (owner decision: replaces
    the shared `bin/simple`). Until then plain `bin/simple test` cannot run any
    of the GPU specs.
-4. **CUDA GUI parity bug** — DONE #13176. Original item: (7764 of 12768 px wrong with a clean device label,
+4. **CUDA GUI parity bug** — DONE #13176 (`0` px diff on GUI cuda/cuda_vulkan lanes in `test/05_perf/gui/gpu_offload_perf_budgets.sdn:53-55`). Original item: (7764 of 12768 px wrong with a clean device label,
    `doc/08_tracking/bug/cuda_gui_content_parity_7764px_2026-11-30.md`). A
    wrong-pixel frame labelled device_readback is a correctness hole; above perf.
 5. **Software GUI window leak** — reduced to ~1.1 MB/frame (#13180, #13191, owner chose CPU engine reuse); rest is the seed JIT S2 reclamation gap, bug open P2. Original item: (~26 MB/frame,

@@ -1,6 +1,6 @@
 # Web renderer gives a combining mark its own advance
 
-- Status: open (P3, text shaping), found 2026-12-01 on Linux aarch64.
+- **Status:** OPEN (P3) — text shaping, found 2026-12-01 on Linux aarch64.
 - Binary: interim seed `/home/yoon/.cache/simple-interim-seed/f43f68c218e/simple`.
 - Ran from: `work/web-bdo-nested-caption-20261201` on release/1.0.0 `ab8d0c19209`.
 
