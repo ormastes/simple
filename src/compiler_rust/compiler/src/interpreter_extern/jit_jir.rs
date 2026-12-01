@@ -27,9 +27,9 @@
 //! - Shift counts are masked with an explicit `& 63`.
 //! - The backend's switch builder panics on a negative case value, so a JIR
 //!   switch with one is lowered to a compare chain instead of a MIR `Switch`.
-//! - `rem_s` needs no overflow branch: the backend's signed `Mod` already
-//!   selects 0 for a divisor of -1 before its `srem` (`codegen/instr/core.rs`,
-//!   `BinOp::Mod`), on every target. The oracle test pins `MIN % -1 = 0`.
+//! - `rem_s` by -1 is answered with 0 by the lowering itself, so
+//!   `INT64_MIN % -1` never reaches an x86_64 `idiv` whatever the backend
+//!   does (the backend's signed `Mod` also guards it, `codegen/instr/core.rs`).
 //!
 //! Caps bound what reaches `compile_module`, not only the JIR: `max_blocks`
 //! charges the MIR blocks lowering will produce and, like
@@ -900,7 +900,12 @@ pub fn lowered_block_count(function: &JirFunction) -> u64 {
                         trap_codes.insert(TRAP_DIV_BY_ZERO);
                         trap_codes.insert(TRAP_INT_OVERFLOW);
                     }
-                    OP_DIV_U | OP_REM_S | OP_REM_U => {
+                    OP_REM_S => {
+                        // Zero check, then the -1 split: zero, remainder, join.
+                        count += 4;
+                        trap_codes.insert(TRAP_DIV_BY_ZERO);
+                    }
+                    OP_DIV_U | OP_REM_U => {
                         count += 1;
                         trap_codes.insert(TRAP_DIV_BY_ZERO);
                     }
@@ -1204,6 +1209,33 @@ impl FunctionLowering<'_> {
                 else_block: divide,
             });
             self.current = divide;
+        }
+        if op == OP_REM_S {
+            // x % -1 is 0 for every x, and INT64_MIN % -1 faults a raw x86_64
+            // `idiv`: answer it here rather than rely on the backend's select.
+            let divisor = self.load(b);
+            let minus_one = self.const_int(-1);
+            let is_minus_one = self.binop(BinOp::Eq, divisor, minus_one);
+            let zero_block = self.func.new_block();
+            let remainder = self.func.new_block();
+            let join = self.func.new_block();
+            self.terminate(Terminator::Branch {
+                cond: is_minus_one,
+                then_block: zero_block,
+                else_block: remainder,
+            });
+            self.current = zero_block;
+            let zero = self.const_int(0);
+            self.store(dst, zero);
+            self.terminate(Terminator::Jump(join));
+            self.current = remainder;
+            let left = self.load_as(a, operand_type);
+            let right = self.load_as(b, operand_type);
+            let result = self.binop(BinOp::Mod, left, right);
+            self.store(dst, result);
+            self.terminate(Terminator::Jump(join));
+            self.current = join;
+            return;
         }
         let left = self.load_as(a, operand_type);
         let mut right = self.load_as(b, operand_type);
