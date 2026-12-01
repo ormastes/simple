@@ -51,7 +51,7 @@ impl StringBuilderOpt:
 
     me optimize_function(func: MirFunction) -> MirFunction:
         self.detector.detect_loops(func)
-        var current = func
+        var current = sb_sink_concat_frees(func)
         for loop_info in self.detector.loops:
             current = self.try_transform_loop(current, loop_info)
         current
@@ -246,6 +246,53 @@ fn sb_operand_local(op: MirOperand) -> i64:
         case Copy(local): local.id
         case Move(local): local.id
         case _: -1
+
+fn sb_is_free_call(inst: MirInst) -> bool:
+    match inst.kind:
+        case Call(_, func, args): sb_callee_name(func) == "rt_string_free" and args.len() == 1
+        case _: false
+
+# MIR lowering frees a concat's fresh operands right after the call (bug
+# pure_simple_twin_string_temporaries_never_dropped_2026-12-01), so
+# `tmp = concat(s, x); rt_string_free(x); s = tmp` must still read as the
+# concat pair. Sink those frees below the copy-back; apply() then leaves them
+# after the builder push, which copies x's bytes.
+fn sb_sink_concat_frees(func: MirFunction) -> MirFunction:
+    var changed = false
+    var blocks: [MirBlock] = []
+    for block in func.blocks:
+        val src = block.instructions
+        var insts: [MirInst] = []
+        var i = 0
+        while i < src.len():
+            var j = i + 1
+            while j < src.len() and sb_is_free_call(src[j]):
+                j = j + 1
+            if j > i + 1 and j < src.len():
+                val pair = sb_match_concat_pair(src[i], src[j])
+                if val p = pair:
+                    var frees_clean = true
+                    var k = i + 1
+                    while k < j:
+                        if sb_inst_mentions(src[k], p.tmp_id) or sb_inst_mentions(src[k], p.s_id):
+                            frees_clean = false
+                        k = k + 1
+                    if frees_clean:
+                        insts.push(src[i])
+                        insts.push(src[j])
+                        k = i + 1
+                        while k < j:
+                            insts.push(src[k])
+                            k = k + 1
+                        changed = true
+                        i = j + 1
+                        continue
+            insts.push(src[i])
+            i = i + 1
+        blocks.push(MirBlock(id: block.id, label: block.label, instructions: insts, terminator: block.terminator))
+    if not changed:
+        return func
+    MirFunction(..func, blocks: blocks)
 
 fn sb_match_concat_pair(first: MirInst, second: MirInst) -> SbCandidate?:
     match first.kind:
