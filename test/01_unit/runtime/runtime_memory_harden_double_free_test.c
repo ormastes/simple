@@ -1,5 +1,5 @@
 /* SIMPLE_MEM_HARDEN=1 must make a double free, and a free or realloc of a
- * pointer rt_alloc never produced, LOUD (todo 697).
+ * pointer rt_alloc never produced, LOUD (todo 704).
  *
  * The harden quarantine keeps freed blocks in a ring. It used to refuse a
  * second free of a block it still held as a silent no-op, so hardened runs

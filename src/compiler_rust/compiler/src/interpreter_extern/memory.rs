@@ -135,7 +135,7 @@ fn quarantine_contains(ptr: usize) -> bool {
 const HARDEN_DOUBLE_FREE_EXIT: i32 = 86;
 
 /// `Some(diagnostic)` when `ptr` is a block still in the quarantine ring,
-/// i.e. freeing it again is a double free (todo 697: a silent refusal here
+/// i.e. freeing it again is a double free (todo 704: a silent refusal here
 /// hid real double frees under HARDEN). Alloc/free sites are not tracked.
 fn harden_double_free_diagnostic(ptr: usize) -> Option<String> {
     let q = quarantine().lock().unwrap_or_else(|e| e.into_inner());
@@ -2665,7 +2665,7 @@ mod tests {
 
         // Double free: pointer no longer in the map -> must be refused, not
         // crash. HARDEN is process-global (another test enables it); a block
-        // that landed in its quarantine must instead be reported (todo 697).
+        // that landed in its quarantine must instead be reported (todo 704).
         let quarantined = quarantine_contains(ptr as usize);
         let result = rt_free(&[Value::Int(ptr)]);
         assert_eq!(result.is_ok(), !quarantined, "double free outcome");
@@ -2840,7 +2840,7 @@ mod tests {
         );
 
         // Double free of a quarantined (not really-freed) block must fail
-        // loudly (todo 697) -- the production build prints this diagnostic
+        // loudly (todo 704) -- the production build prints this diagnostic
         // and exits HARDEN_DOUBLE_FREE_EXIT; the test build returns it.
         let err = rt_free(&[Value::Int(ptr)]).expect_err("double free must be reported");
         assert!(

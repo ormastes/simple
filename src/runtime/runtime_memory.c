@@ -318,7 +318,7 @@ int32_t rt_transient_raw_scope_end(void) {
  * into a small fixed-size FIFO quarantine ring instead of releasing the
  * block immediately. A second free of a pointer still sitting in the ring
  * is a double free: it prints a diagnostic and exits the process with
- * RT_MEM_HARDEN_DOUBLE_FREE_EXIT (todo 697 -- a silent refusal here hid
+ * RT_MEM_HARDEN_DOUBLE_FREE_EXIT (todo 704 -- a silent refusal here hid
  * real double frees that glibc caught without HARDEN).
  */
 
