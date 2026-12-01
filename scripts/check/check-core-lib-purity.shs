@@ -4,7 +4,7 @@
 # Tier rule R1: src/lib/common/** is the CORE tier — pure transforms only.
 #   - Impure rt_* externs (file/dir/process/env/io/net/time/cli/exit/stdin)
 #     are forbidden. Pure value intrinsics (rt_sin, rt_sha256, ...) are allowed.
-#   - Imports from host/full tiers (nogc_sync_mut, nogc_async_mut, gc_*) are
+#   - Imports (and `export use` re-export shims) from host/full tiers (nogc_sync_mut, nogc_async_mut, gc_*) are
 #     forbidden.
 # Existing debt is baselined in core_purity_baseline.txt (one path per line).
 # The gate RATCHETS: any violating file NOT in the baseline fails the check.
@@ -52,7 +52,7 @@ while [ $# -gt 0 ]; do
 done
 
 IMPURE_EXTERN='\brt_(file|dir|process|env|io|net|tcp|udp|stdin|stdout|cli|exit|time|socket|http)[a-z0-9_]*'
-IMPURE_IMPORT='^use (std\.)?(nogc_sync_mut|nogc_async_mut|gc_async_mut|gc_sync_mut)'
+IMPURE_IMPORT='^(export )?use (std\.)?(nogc_sync_mut|nogc_async_mut|gc_async_mut|gc_sync_mut)'
 
 # Non-vacuity floor. The core tier held 933 .spl files at 74f2b254081; a scan
 # that sees fewer than this many is not a clean tree, it is a broken scan.
@@ -198,16 +198,24 @@ run_selftest() {
     [ $? -eq 2 ] \
         || { echo "selftest FAIL(7): missing baseline did not ERROR: $(tail -1 "$_st/o7")"; _f=1; }
 
+    # 8. MUST-FAIL: an unbaselined `export use` re-export shim of a host tier
+    mkcore "$_st/f8" 60
+    printf 'export use std.nogc_sync_mut.io.*\n' >"$_st/f8/src/lib/common/shim.spl"
+    mkdir -p "$_st/w8"
+    scan "$_st/f8" "$_st/f8/base.txt" "$_st/w8" >"$_st/o8" 2>&1
+    [ $? -eq 1 ] && grep -q 'shim.spl' "$_st/o8" \
+        || { echo "selftest FAIL(8): export-use shim did not FAIL naming it: $(tail -1 "$_st/o8")"; _f=1; }
+
     rm -rf "$_st"
     [ "$_f" -eq 0 ] || return 1
-    echo "selftest: 7 fixture(s) OK (3 must-fail, 3 must-error, 1 must-pass)"
+    echo "selftest: 8 fixture(s) OK (4 must-fail, 3 must-error, 1 must-pass)"
     return 0
 }
 
 run_selftest || { echo "ERROR — nothing was checked (selftest failed)"; exit 2; }
 
 if [ "$MODE" = selftest ]; then
-    echo "PASS — selftest only, 7 fixture(s) checked, no tree scanned"
+    echo "PASS — selftest only, 8 fixture(s) checked, no tree scanned"
     exit 0
 fi
 
