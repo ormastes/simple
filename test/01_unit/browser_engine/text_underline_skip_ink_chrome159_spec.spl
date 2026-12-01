@@ -1,0 +1,96 @@
+"""
+## Purpose and audience
+Purpose: Pin Chrome 159's underline skip-ink (`text-decoration-skip-ink:
+auto`, the initial value): the underline is clipped out around every glyph
+whose outline crosses the underline band. Blink asks Skia for each glyph's
+x intercept with the band (`SkTextBlob::getIntercepts`, the UNHINTED outline),
+widens it by the dilation min(thickness, 13) device px on both sides and clips
+it out NON-antialiased, so each gap edge is round(x) of a device column. This
+engine drew the rule straight through descenders (`g j p q y`).
+Audience: web renderer text-decoration paint maintainers.
+
+Chrome oracle: Chrome for Testing 159.0.8154.6 aarch64, `--headless=new
+--disable-gpu --hide-scrollbars --force-device-scale-factor=K`, window
+400x300, Liberation Sans. A green (#0f0) underline under black text; the
+value is the green column runs of one underline row.
+
+| K | size | row | Chrome | base 151b7911bc9 |
+|---|------|-----|--------|------------------|
+| 1 | 16 | 25 | 27-35 46-97 | 10-107 |
+| 1 | 24 | 84 | 35-48 64-142 | 10-156 |
+| 1 | 40 | 148 | 51-74 100-125 | 10-149 |
+| 4 | 16 | 103 | 106-144 184-392 | 40-431 |
+| 4 | 24 | 332 | 139-196 257-569 | 40-627 |
+| 4 | 40 | 595 | 202-304 399-508 | 40-599 |
+
+Band, as fitted to all six rows: device [gap + k/4, gap + k/4 + t] below
+the baseline, t the UNFLOORED thickness (font-size / 10 for `auto`).
+"""
+
+"""
+Traceability: REQ-WEB-TEXT-UNDERLINE-SKIP-INK-001 — an auto underline skips the ink of glyphs crossing it, as Chrome 159 clips it.
+"""
+# @tag: unit, browser_engine, paint, text_decoration, device_scale, chrome159
+# @cover src/lib/gc_async_mut/gpu/browser_engine/simple_web_html_layout_renderer_paint_layout.spl 1%
+use std.spec.*
+use std.common.ui.draw_ir.{DRAW_IR_COMMAND_RECT}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{
+    simple_web_layout_render_html_draw_ir
+}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val SKIP_INK_PAGE: text = "<!doctype html><html lang=\"en\"><body style=\"margin:0;background:#fff;font:16px Liberation Sans;color:#000\"><div style=\"position:absolute;left:10px;top:10px;text-decoration:underline;text-decoration-color:#0f0\"><div style=\"height:50px\">gjpqy working</div><div style=\"height:50px;font-size:24px\">gjpqy working</div><div style=\"height:80px;font-size:40px\">gjpqy fg</div></div></body></html>"
+
+# Green column runs "a-b c-d" of device row y.
+fn _green_runs(px: [u32], w: i32, y: i32) -> text:
+    var out = ""
+    var start = -1
+    var x = 0
+    while x <= w:
+        var g = false
+        if x < w:
+            val q = px[y * w + x]
+            g = ((q >> 8u32) & 0xFFu32) > 150u32 and ((q >> 16u32) & 0xFFu32) < 120u32 and (q & 0xFFu32) < 120u32
+        if g and start < 0:
+            start = x
+        if not g and start >= 0:
+            out = if out == "": "{start}-{x - 1}" else: out + " {start}-{x - 1}"
+            start = -1
+        x = x + 1
+    out
+
+fn _rows(k: i32, ys: [i32]) -> text:
+    val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(SKIP_INK_PAGE, 400, 300, k, "cpu_simd")
+    if px.len() != (400 * k * 300 * k) as i64:
+        return "empty frame"
+    var out = ""
+    for y in ys:
+        out = if out == "": _green_runs(px, 400 * k, y) else: out + " | " + _green_runs(px, 400 * k, y)
+    out
+
+describe "Underline skip-ink (Chrome 159)":
+    it "AC-1: at device scale 1 the underline gaps around g j p q y land on Chrome's columns":
+        expect(_rows(1, [25, 84, 148])).to_equal("27-35 46-97 | 35-48 64-142 | 51-74 100-125")
+
+    it "AC-2: at device scale 4 the gaps are cut on the device font":
+        expect(_rows(4, [103, 335, 600])).to_equal("106-144 184-392 | 139-196 257-569 | 202-304 399-508")
+
+# The underline rects of one Draw IR frame, as their count per line top y.
+fn _underline_rect_count(html: text) -> i32:
+    val composition = simple_web_layout_render_html_draw_ir(html, 400, 300)
+    var n = 0
+    for batch in composition.batches:
+        for command in batch.commands:
+            if command.kind == DRAW_IR_COMMAND_RECT and command.component_id.contains("::underline"):
+                n = n + 1
+    n
+
+describe "text-decoration-skip-ink: none (Chrome 159)":
+    it "AC-3: `none` draws one unbroken rule; it inherits, and `auto` on a child turns skipping back on":
+        step("Chrome: a transparent `gjpqy working` under skip-ink:none has row 25 green 10-107 unbroken; its auto child cuts it as AC-1")
+        val none_page = "<!doctype html><html><body style=\"margin:0;font:16px Liberation Sans\"><div style=\"text-decoration:underline;text-decoration-skip-ink:none\">gjpqy working</div></body></html>"
+        val auto_child = "<!doctype html><html><body style=\"margin:0;font:16px Liberation Sans\"><div style=\"text-decoration:underline;text-decoration-skip-ink:none\"><div style=\"text-decoration-skip-ink:auto\">gjpqy working</div></div></body></html>"
+        expect(_underline_rect_count(none_page)).to_equal(1)
+        expect(_underline_rect_count(auto_child)).to_equal(2)
