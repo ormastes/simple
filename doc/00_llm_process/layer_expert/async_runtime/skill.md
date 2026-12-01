@@ -119,6 +119,15 @@ declaration-free same-path mirror shims (D1). New and migrated imports name
 their tier (D2): the resolvers disagree on tier order for a tier-less
 `use std.X` — see `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md`.
 
+Step 1 state: `src/lib/gc_async_mut/{async_core.spl,async_host/*,async/cancellation.spl}`
+are pure `export use std.nogc_async_mut....{names}` mirrors. Pinned by the twin
+pair `test/01_unit/lib/{nogc_async_mut,gc_async_mut}/async_host_shared_scenarios_spec.spl`
+(must differ only in imports + the GC identity case). Traps found there:
+`arr.remove(idx)` returns the removed element (never reassign it); a
+`HostFuture.poll` needs a `Context`; a task value never reaches its
+`HostTaskHandle` (`async_host_task_result_never_reaches_handle_2026-12-01.md`),
+so pass values out through a captured `HostPromise`.
+
 ## Browser script pump
 
 The browser uses the existing scheduler and async facades; no second scheduler for scripts or the GUI bridge

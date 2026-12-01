@@ -311,5 +311,6 @@ The lane should not wait on the library steps for engine work:
 
 | # | Status | PR / evidence |
 |---|---|---|
-| 0 | done — `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md` (re-read at `151b7911bc9`; adds the loader's `TIER_DIAGNOSTIC_ORDER_V1` list, which section 1 omitted) | step 0 PR |
-| 1-7 | not started | — |
+| 0 | done — `doc/08_tracking/bug/std_tier_resolver_orders_disagree_2026-12-01.md` (re-read at `151b7911bc9`; adds the loader's `TIER_DIAGNOSTIC_ORDER_V1` list, which section 1 omitted) | #13330 |
+| 1 | done — 11 GC mirror shims (`gc_async_mut/async_core.spl`, `async_host/{__init__,future,promise,handle,runtime,combinators,joinset,unordered,waker}.spl`, `async/cancellation.spl`); twin specs `async_host_shared_scenarios_spec.spl` (13 no-GC / 14 GC incl. identity case, green on seed `f43f68c218e`, interpreter) and `async_host_shared_in_development_spec.spl` (2 scenarios red: missing implementations, bugs `async_host_task_result_never_reaches_handle_2026-12-01`, `async_host_joinset_add_task_drops_body_2026-12-01`). The scenarios found and this step fixed: combinators/unordered `poll()` without a `Context`, `Waker.wake` hitting a private `async_sffi` fn, `arr.remove(idx)` reassigned. Tier-less `std.async_core`, `std.async_host.future`, `std.async.cancellation` still bind to `nogc_async_mut` (`tier_ambiguity_warning_spec.spl`); no ambiguity warning on the seed | step 1 PR |
+| 2-7 | not started. Note for step 2: `HostRuntime.run_task(..).join()` never resolves (bug above), so the payload must travel through a `HostPromise` captured by the task | — |
