@@ -949,6 +949,30 @@ fn evaluate_module_items(module_items: ModuleItems<'_>) -> Result<i32, CompileEr
                         enum_name: e.name.clone(),
                     },
                 );
+                // Register static methods as mangled free functions (EnumName__method),
+                // overload-tracked like a class's, so `Opt__make(..)` is scored.
+                for method in &e.methods {
+                    let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
+                    if is_static {
+                        let mangled = format!("{}__{}", e.name, method.name);
+                        let arc_method = Arc::new(method.clone());
+                        functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        FUNCTION_OVERLOADS.with(|cell| {
+                            cell.borrow_mut()
+                                .entry(mangled.clone())
+                                .or_default()
+                                .push(Arc::clone(&arc_method));
+                        });
+                        env.insert(
+                            mangled.clone(),
+                            Value::Function {
+                                name: mangled,
+                                def: arc_method,
+                                captured_env: Arc::new(Env::new()),
+                            },
+                        );
+                    }
+                }
             }
             Node::Class(c) => {
                 // Enter class scope for field introduction tracking
