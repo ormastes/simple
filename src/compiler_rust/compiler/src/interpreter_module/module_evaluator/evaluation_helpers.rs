@@ -35,6 +35,18 @@ fn record_function_owner(function: &Arc<FunctionDef>, owner: Option<&Arc<str>>) 
     }
 }
 
+/// Track a type's mangled static (`Type__m`) in `FUNCTION_OVERLOADS` so every
+/// overload stays a scoring candidate (the export table keeps only the last).
+fn track_static_overload(mangled: &str, method: &Arc<FunctionDef>) {
+    FUNCTION_OVERLOADS.with(|cell| {
+        let mut overloads = cell.borrow_mut();
+        let entry = overloads.entry(mangled.to_string()).or_default();
+        if !entry.iter().any(|existing| Arc::ptr_eq(existing, method)) {
+            entry.push(Arc::clone(method));
+        }
+    });
+}
+
 fn tag_methods_owner(methods: &mut [FunctionDef], owner: Option<&Arc<str>>) {
     if let Some(owner) = owner {
         for method in methods {
@@ -249,6 +261,7 @@ pub(super) fn register_definitions(
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
                         global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
                             Value::Function {
@@ -285,6 +298,7 @@ pub(super) fn register_definitions(
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
                         global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
                             Value::Function {
@@ -366,6 +380,7 @@ pub(super) fn register_definitions(
                             record_function_owner(&arc_method, module_ident.as_ref());
                             local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
                             global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                            track_static_overload(&mangled, &arc_method);
                             exports.insert(
                                 mangled.clone(),
                                 Value::Function {
@@ -416,6 +431,7 @@ pub(super) fn register_definitions(
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
                         global_functions.insert(mangled.clone(), Arc::clone(&arc_method));
+                        track_static_overload(&mangled, &arc_method);
                         exports.insert(
                             mangled.clone(),
                             Value::Function {

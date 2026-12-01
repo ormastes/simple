@@ -337,6 +337,14 @@ pub struct MirLowerer<'a> {
     /// (`borrow_summary`) must be lowered that way, and a `Let` treats a call
     /// result as a fresh array only when it is exactly this register.
     pub(super) last_plain_call: Option<(String, crate::mir::VReg)>,
+    /// Functions of the module being lowered whose every result is a fresh
+    /// struct block (all lanes); see `returned_struct_free`.
+    pub(super) fresh_struct_returns: HashMap<String, TypeId>,
+    /// Per-function plan for freeing returned struct blocks the caller drops.
+    pub(super) struct_return_releases: super::returned_struct_free::StructReturnReleases,
+    /// `struct_return_releases.release_locals` whose `Let` stored the call's
+    /// own result register into the slot.
+    pub(super) struct_release_ready: std::collections::HashSet<usize>,
     /// Reference to trait infos for vtable slot resolution (static polymorphism)
     pub(super) trait_infos: Option<&'a std::collections::HashMap<String, crate::hir::HirTraitInfo>>,
     /// Project-wide trait implementations for cross-module vtable dispatch.
@@ -476,6 +484,9 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            fresh_struct_returns: HashMap::new(),
+            struct_return_releases: Default::default(),
+            struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -539,6 +550,9 @@ impl<'a> MirLowerer<'a> {
             block_release_ready: HashMap::new(),
             borrow_summary: Default::default(),
             last_plain_call: None,
+            fresh_struct_returns: HashMap::new(),
+            struct_return_releases: Default::default(),
+            struct_release_ready: std::collections::HashSet::new(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -1104,7 +1118,13 @@ impl<'a> MirLowerer<'a> {
     /// Any of those failing leaves the existing aliasing behaviour in place.
     /// That keeps the change monotone: it can only move `struct` toward value
     /// semantics, and can never start copying an identity type.
+    ///
+    /// The gate itself is [`Self::copies_as_value_struct`], which the
+    /// returned-struct release (`returned_struct_free`) also reads.
     pub(super) fn copy_if_value_type(&mut self, src: VReg, ty: TypeId) -> MirLowerResult<VReg> {
+        if !self.copies_as_value_struct(ty) {
+            return Ok(src);
+        }
         let Some(registry) = self.type_registry else {
             return Ok(src);
         };
@@ -1141,6 +1161,19 @@ impl<'a> MirLowerer<'a> {
             });
             dest
         })
+    }
+
+    /// `true` when `copy_if_value_type` copies a value of type `ty`: a
+    /// declared `struct` with a concrete, non-empty field list.
+    pub(super) fn copies_as_value_struct(&self, ty: TypeId) -> bool {
+        let Some(registry) = self.type_registry else {
+            return false;
+        };
+        let Some(name) = registry.get_type_name(ty) else {
+            return false;
+        };
+        self.type_value_kinds.get(name) == Some(&true)
+            && matches!(registry.get(ty), Some(crate::hir::HirType::Struct { fields, .. }) if !fields.is_empty())
     }
 
     /// Build the recursive deep-copy descriptor for a struct's fields. A field
@@ -1239,6 +1272,71 @@ impl<'a> MirLowerer<'a> {
         Ok(Some((vreg, copied)))
     }
 
+    /// Site J at the CALL site, for a generic parameter.
+    ///
+    /// A type parameter `T` erases to `ANY`, so the callee's entry copy
+    /// (`copy_param_if_value_type`) cannot tell that `x: T` holds a struct and
+    /// `fn gen<T>(x: T) -> T: x` handed back the caller's own storage. The
+    /// caller still knows the argument's type, so the copy is made here, with
+    /// the callee's site-J rules: only a non-`mut` parameter, not when the
+    /// callee's body leaves the copy unobservable (read-only leaf, #13342),
+    /// and `copy_if_value_type` declines class, scalar and text arguments.
+    /// The tree interpreter copies every value-type argument at bind
+    /// (`copy_value_type_params`), whatever the declared parameter type.
+    ///
+    /// Only callees whose HIR is in this module are handled: mutability and
+    /// the body are needed. `callee_name` may be a `$__spec_N` specialization.
+    /// Indirect calls (closures) are not handled.
+    /// Bug: doc/08_tracking/bug/generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md
+    pub(super) fn copy_struct_args_for_erased_params(
+        &mut self,
+        callee_name: &str,
+        args: &[HirExpr],
+        arg_regs: &mut [VReg],
+    ) -> MirLowerResult<()> {
+        let base_name = callee_name.split("$__spec_").next().unwrap_or(callee_name);
+        // Co-compiled same-name definitions share one `hir_functions_by_name`
+        // slot (last wins), so the body and mutability read here may not be
+        // the callee's: decline.
+        if self.private_dup_overloads.contains_key(base_name) {
+            return Ok(());
+        }
+        let Some(callee) = self.hir_functions_by_name.get(base_name) else {
+            return Ok(());
+        };
+        let any_mut_param = callee.params.iter().any(|p| p.is_mutable());
+        // Argument index of every erased, non-`mut` parameter whose body can
+        // observe a copy (`self` is not an argument but is local 0).
+        let candidates: Vec<usize> = callee
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.name != "self")
+            .enumerate()
+            .filter(|(_, (local_idx, p))| {
+                // A declared type parameter (`x: T`, incl. an impl/class `T`).
+                // `any` and unannotated parameters also erase to ANY but are
+                // left as they were.
+                p.ty == TypeId::ANY
+                    && p
+                        .type_name_hint
+                        .as_deref()
+                        .is_some_and(|hint| callee.generic_params.iter().any(|g| g == hint))
+                    && !p.is_mutable()
+                    && !(!any_mut_param && self.struct_param_is_read_only_leaf(&callee.body, *local_idx))
+            })
+            .map(|(arg_idx, _)| arg_idx)
+            .collect();
+        for arg_idx in candidates {
+            let (Some(arg), Some(reg)) = (args.get(arg_idx), arg_regs.get(arg_idx).copied()) else {
+                continue;
+            };
+            let arg_ty = self.recover_receiver_type(arg).unwrap_or(arg.ty);
+            arg_regs[arg_idx] = self.copy_if_value_type(reg, arg_ty)?;
+        }
+        Ok(())
+    }
+
     /// Site-J free-on-exit: before every `return` of the current function,
     /// release each listed entry copy's OUTER block with `rt_free`.
     ///
@@ -1318,6 +1416,23 @@ impl<'a> MirLowerer<'a> {
     ///
     /// The walk is a whitelist: any statement or expression form not listed
     /// returns `false` and the copy is kept.
+    /// Site J: whether `lower_function` keeps the entry copy of parameter
+    /// `i` of `func` (the copy itself is then made by
+    /// `copy_param_if_value_type` when the type is a value struct). A `mut`
+    /// parameter aliases by contract; a read-only leaf use elides the copy
+    /// unless a `mut` sibling could alias it.
+    ///
+    /// The returned-struct release (`returned_struct_free`) reads this same
+    /// predicate to decide that a returned parameter is the callee's private
+    /// copy. Changing the elision here changes that proof with it.
+    pub(super) fn site_j_keeps_entry_copy(&self, func: &HirFunction, i: usize) -> bool {
+        let Some(param) = func.params.get(i) else {
+            return false;
+        };
+        let any_mut_param = func.params.iter().any(|p| p.is_mutable());
+        !param.is_mutable() && !(!any_mut_param && self.struct_param_is_read_only_leaf(&func.body, i))
+    }
+
     pub(super) fn struct_param_is_read_only_leaf(&self, body: &[HirStmt], param: usize) -> bool {
         body.iter().all(|s| self.leaf_stmt_ok(s, param))
     }
@@ -1654,7 +1769,7 @@ impl<'a> MirLowerer<'a> {
         method_name: &str,
         receiver_type_name: Option<&str>,
         explicit_arg_count: usize,
-    ) -> Option<(u32, Vec<crate::hir::TypeId>, crate::hir::TypeId)> {
+    ) -> Option<(u32, Vec<crate::hir::TypeId>, crate::hir::TypeId, String)> {
         let infos = self.trait_infos?;
         let duck_dbg = std::env::var("SIMPLE_DEBUG_DUCK").is_ok();
         if duck_dbg {
@@ -1737,7 +1852,7 @@ impl<'a> MirLowerer<'a> {
                         !trait_is_implemented(trait_name)
                     );
                 }
-                return Some((slot_for(trait_name, sig), sig.param_types.clone(), sig.return_type));
+                return Some((slot_for(trait_name, sig), sig.param_types.clone(), sig.return_type, trait_name.clone()));
             }
             return None;
         };
@@ -1760,7 +1875,7 @@ impl<'a> MirLowerer<'a> {
                 // entry-closure pruning excludes every concrete impl from the
                 // current native build. The impl-less sentinel is only for
                 // UNKNOWN/duck-typed receivers, where no object ABI is known.
-                return Some((sig.vtable_slot, sig.param_types.clone(), sig.return_type));
+                return Some((sig.vtable_slot, sig.param_types.clone(), sig.return_type, recv.to_string()));
             }
         }
         // Concrete receiver with its own `Type.method` definition: devirtualize.
@@ -1793,7 +1908,7 @@ impl<'a> MirLowerer<'a> {
                     .get(trait_name)
                     .is_some_and(|impls| impls.contains(recv));
                 if implements {
-                    return Some((sig.vtable_slot, sig.param_types.clone(), sig.return_type));
+                    return Some((sig.vtable_slot, sig.param_types.clone(), sig.return_type, trait_name.clone()));
                 }
             }
         }
@@ -2469,8 +2584,8 @@ impl<'a> MirLowerer<'a> {
             }
             let mut order: Vec<&str> = Vec::new();
             for func in &hir.functions {
-                // Free functions only — methods are `Type.method`-qualified and
-                // cannot collide this way. Both `_`-prefixed private helpers AND
+                // Free functions and static methods; instance methods are
+                // skipped below. Both `_`-prefixed private helpers AND
                 // public functions are considered: the previous `_`-only gate
                 // left every colliding PUBLIC name with no `$dupN` variants at
                 // all, so its call sites fell through to plain last-write-wins.
@@ -2478,7 +2593,12 @@ impl<'a> MirLowerer<'a> {
                 // test/01_unit/compiler/driver/public_dup_signature_dispatch_spec.spl,
                 // where a caller that selectively imports `m1.pick(i64)` and
                 // passes an i64 executes `m2.pick(bool)`'s body instead.
-                if func.name.contains('.') {
+                // Only INSTANCE methods (`Type.method` with a `self` parameter)
+                // are skipped: they dispatch on the receiver. A static method
+                // `Type.m` is called directly by name, so overloads of it
+                // (`make(v: T)` beside `make(t: Thing)`) collide like free
+                // functions and need the same per-call-site selection.
+                if func.name.contains('.') && func.params.iter().any(|p| p.name == "self") {
                     continue;
                 }
                 let sig: Vec<TypeId> = func.params.iter().filter(|p| p.name != "self").map(|p| p.ty).collect();
@@ -2619,6 +2739,32 @@ impl<'a> MirLowerer<'a> {
             )
         } else {
             Default::default()
+        };
+
+        // Returned-struct release (all lanes): functions whose every result
+        // is a fresh struct block. AOP advice can wrap a call and return
+        // something else, so a module with advice frees nothing.
+        self.fresh_struct_returns = if hir.aop_advices.is_empty() {
+            let this = &self;
+            super::returned_struct_free::compute_fresh_struct_returns(
+                &hir.functions,
+                // Same exclusions as the S2 summary, plus co-compiled
+                // same-name private definitions (`$dupN` dispatch).
+                &|name: &str| {
+                    this.extern_fn_name_set.contains(name)
+                        || this.function_value_globals.contains(name)
+                        || this.private_dup_overloads.contains_key(name)
+                        || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
+                        || name.starts_with("rt_")
+                        || name.starts_with("__")
+                        || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
+                        || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
+                },
+                &|ty| this.copies_as_value_struct(ty),
+                &|def, i| this.site_j_keeps_entry_copy(def, i),
+            )
+        } else {
+            HashMap::new()
         };
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
@@ -2901,6 +3047,9 @@ impl<'a> MirLowerer<'a> {
                 &self.inject_functions,
                 self.block_array_release.then_some(&self.borrow_summary),
             );
+        self.struct_release_ready.clear();
+        self.struct_return_releases =
+            super::returned_struct_free::compute_struct_return_releases(func, &self.fresh_struct_returns);
         self.local_type_name_hints = func
             .params
             .iter()
@@ -2967,13 +3116,9 @@ impl<'a> MirLowerer<'a> {
         // Free on exit: a copy that is still made is released before every
         // return when only field chains mention the parameter
         // (`array_move::struct_param_copy_escapes`, `emit_param_copy_frees`).
-        let any_mut_param = func.params.iter().any(|p| p.is_mutable());
         let mut freed_param_copies: Vec<(VReg, VReg)> = Vec::new();
         for (i, param) in func.params.iter().enumerate() {
-            if !param.is_mutable() {
-                if !any_mut_param && self.struct_param_is_read_only_leaf(&func.body, i) {
-                    continue;
-                }
+            if self.site_j_keeps_entry_copy(func, i) {
                 if let Some(pair) = self.copy_param_if_value_type(i, param.ty)? {
                     if !super::array_move::struct_param_copy_escapes(&func.body, i) {
                         freed_param_copies.push(pair);
