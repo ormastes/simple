@@ -157,7 +157,7 @@ Each step lists what it removes. Gains are estimates until measured, except wher
 | step | change | removes | expected | blocked on |
 |---|---|---|
 | 3 | Create `arguments` on first use (in review) | one object and `n + 1` text-keyed slots per call | measured: about 30 % of a call | — |
-| 4 | Register each lazy global once (`String`, `Number`, timers) and index `global_var_names` | a native registration and a list append per read; the linear global scan | reads of builtins | nothing |
+| 4 | Register each lazy global once (in review); indexing `global_var_names` is still open | a native registration and a list append per read (300 of each for 300 reads, now 0) | identity and assigned properties now hold (`String === String`) | — |
 | 5 | Release a call's frames when it registered no function (in review) | unbounded `frames` growth | frame count flat; the call cap stays until per-call process memory growth is found (todo 571) | — |
 | 6 | Resolve at parse time: intern names to ids, operators to an enum, and identifiers to (depth, slot) pairs in a side table keyed by node | text comparison and hashing on the hot path | 3x to 10x | a resolved-AST type next to `JsExpression` |
 | 7 | Compile function bodies to a register bytecode with resolved slots and a dispatch loop; keep the tree-walker for cold code and unsupported nodes | per-node `Result` boxing and recursion | toward V8 `--jitless`, 100x to 400x off V8 today | step 6 |
@@ -171,6 +171,22 @@ How far each tier can get, stated plainly:
 - **Tree-walker tuning (steps 3 to 6)** cannot approach 2x. The floor of 0.4 µs per node is already about 16 times the cost of a whole loop iteration in V8's interpreter.
 - **Bytecode (step 7)** can approach V8 `--jitless` to within a small factor, which on these benchmarks is about as fast as V8 cold.
 - **A compiling tier (step 8)** is required for the goal on hot loops.
+
+## Steps 6 and 7: design (not started)
+
+The AST enums are shared and carry no slot for annotations, so "resolved slots" cannot be written back into `JsExpression`. Steps 6 and 7 are therefore one piece of work: compile a function body once into a resolved register bytecode, and run that.
+
+- **Unit:** one `JsCode` per function, built on its first call and cached by function id: `ops: [i64]` (opcode and three operands per instruction), `consts: [JsValue]`, `names: [text]` (property and global names, interned per code object), `nregs`.
+- **Slots:** parameters, `var` and function declarations get a register at compile time. A variable captured by an inner function lives in a heap cell instead; the compiler knows which, because it sees the whole function. This also gives step 5 an exact answer in place of the `functions.len()` test.
+- **Names left dynamic:** globals and host names go through one `GET_GLOBAL name` instruction that keeps today's lookup order (`_script_binding` for the global frame, then the host and lazy-global chain).
+- **Operators:** the opcode is the operator; number-number fast paths are inline, every other operand pair calls the existing `eval_binary` helpers so coercion stays in one place.
+- **Calls:** `CALL` pushes a register window instead of an `Environment`; natives keep their `NATIVE_*` dispatch.
+- **Opt-in per function:** a `can_compile` walk rejects any function that uses a node kind the compiler does not handle yet (`try`/`finally`, generators, classes at first). Those stay on the tree-walker, and the two tiers call each other through `_invoke_function_with_this`.
+- **Budget:** one charge per backward jump and per call, against `ScriptExecutionBudget` (S1) once that type lands; until then against `execution_steps_remaining`.
+- **Safety net:** a differential spec runs every conformance script through both tiers and compares the result text.
+
+Order: `can_compile` plus the compiler for expressions, `var`, `if`, loops and calls; then closures (heap cells); then `try`. Each lands behind the opt-in, with the conformance numbers and the micro-benchmarks above.
+Target for this tier, stated as a target and not a measurement: within 10x of V8 `--jitless` on the micro-benchmarks, which is about 30x to 100x faster than today (today the engine is 290x to 1,000x slower than `--jitless` on loop, `fib(20)` and call).
 
 ## Sharing with Simple page scripts (decision, 2026-12-01)
 
