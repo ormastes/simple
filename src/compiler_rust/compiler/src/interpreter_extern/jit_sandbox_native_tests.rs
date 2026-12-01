@@ -925,7 +925,9 @@ fn runtime_functions_linked_without_the_deadline_thunk() {
         "rt_array_push_grow", "rt_array_range", "rt_array_sort_desc", "rt_array_sorted", "rt_array_sum",
         "rt_array_take", "rt_array_unique", "rt_array_zip", "rt_dict_entries", "rt_dict_free",
         "rt_dict_get_i64_raw", "rt_dict_set_i64_raw", "rt_for_iterable", "rt_option_float_pack",
-        "rt_range_inclusive", "rt_string_parse_int", "rt_text_to_bytes", "rt_tuple_free", "rt_value_as_float",
+        "rt_range_inclusive", "rt_string_parse_int", "rt_text_to_bytes", "rt_tuple_free",
+        // Packed [f64] element access: float ABI, constant time.
+        "rt_typed_f64_at", "rt_typed_f64_push", "rt_typed_f64_set", "rt_value_as_float",
         "rt_value_float",
     ];
     let unreviewed: Vec<&str> = LANGUAGE_RUNTIME

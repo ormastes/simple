@@ -2660,6 +2660,7 @@ fn typed_f64_store_type_trap() -> ! {
     eprintln!(
         "Runtime error: f64 array store: only a float can be stored into a packed [f64] array (an integer is not converted). Refusing to store another type."
     );
+    crate::sandbox_exit::before_fatal();
     std::process::exit(70);
 }
 
