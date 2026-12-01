@@ -694,3 +694,53 @@ running Simple callbacks or a real clock there would fire timers in the middle o
 Trap: a Simple `body_text` callback resets the document and kills a running interval, so
 specs observe Simple timers through `title`. Spec: `browser_session_async_spec.spl`
 WEB-PUMP-001..004.
+
+## GUI effects suite and script-originated dispatch (2026-12-01, lane work/js-gui-effects-20261201)
+
+- **Suite:** `test/03_system/feature/web_platform/effects/` —
+  `widget_effects_sanity_spec.spl`, `interaction_effects_sanity_spec.spl`
+  (green regression guards) and `gui_effects_in_development_spec.spl`
+  (`@tag:in-development`, todo rows 713-715). Each scenario goes through the
+  spec-local `run_effect(html, steps)`: a step is a script, `adv:N` (16 ms
+  frames), or a host gesture `click:<id>` / `down|move|up:<id>:x,y`.
+- **Oracle method:** expected values come from Chromium 1255 headless driven
+  over CDP with real frames (`Runtime.evaluate` + `Input.dispatchMouseEvent`).
+  `chrome --headless --dump-dom` does NOT run frames (no rAF, timers or
+  transitions advance), so it is not an oracle for effects. Keep the same
+  HTML/script on both sides. Trap (2026-12-01): `Input.dispatchMouseEvent`
+  timed out (10 s) on the first gesture in every run, including a
+  gesture-only fresh session, so gesture cases could not be re-verified that
+  day; script-only cases were fine.
+- **Script dispatch design (one registry):** the session table
+  `BrowserRuntimeState.dom_callable_listeners` stays the only listener
+  registry. Every rebuild publishes a read-only view of it into the
+  interpreter (`host_listener_view_*`, `_browser_dom_listener_view`).
+  `dispatchEvent` from script (`_native_dom_event_dispatch`,
+  `interpreter_native.spl`) walks the JS `parentNode` chain (+ document and
+  window when connected) and, per node, snapshots the view with the pending
+  `pending_host_event_*` registrations replayed over it, so listeners added
+  earlier in the same script are found and listeners added during dispatch do
+  not run for that node. `once` and removals during dispatch go through
+  pending `remove` ops; the host executor also queues one when it retires a
+  `once` listener, so a nested script dispatch never refires it. A listener
+  exception is logged and dispatch continues (Chrome); re-dispatching an event
+  mid-dispatch throws InvalidStateError (`host_event_dispatching_ids`).
+  Deviations: a plain object is accepted as an event and a non-object
+  argument returns false without dispatching (Chrome throws TypeError for
+  both) — the hardening fixture dispatches a plain object and the
+  ScriptRunner host (script_dom_bridge_spec) a bare type string.
+- **click():** prelude `__simple_el_click` dispatches `new MouseEvent('click')`
+  (isTrusted false, detail 0); checkbox toggles before dispatch, reverts on
+  preventDefault, else fires input + change (Chrome marks those two trusted;
+  ours are not); summary toggles its details. Event/UIEvent/MouseEvent/
+  KeyboardEvent/FocusEvent/CustomEvent are prelude JS constructors writing the
+  host flag names (`propagationStopped`, `immediatePropagationStopped`,
+  `defaultPrevented`).
+- **Open gaps:** todo 714 — appending a new element directly under `<body>`
+  from script fails the DOM publish with `invalid_document`
+  (`adopt_host_body_bridge` needs an unchanged element count;
+  `_refresh_dom_node` cannot bind new nodes); appending inside a div works.
+  Breaks tooltips/toasts. Todo 715 — no layout readback for scripts (no
+  `getComputedStyle`, fixed `getBoundingClientRect`, no `offsetWidth`/
+  `offsetTop`), blocking transition/keyframe/transform/CSS-variable/sticky/
+  flex-grid reflow effects.
