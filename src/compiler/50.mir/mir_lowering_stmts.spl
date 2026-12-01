@@ -626,7 +626,12 @@ pub fn hir_unsuffixed_int_literal_value(value: HirExpr) -> i64?:
     or its negation. None for suffixed literals and every other expr, so
     the call-site provenance pin and the coercion share one predicate and
     can never disagree about which arguments crossed int->float."""
-    match value.kind:
+    hir_unsuffixed_int_literal_kind_value(value.kind)
+
+fn hir_unsuffixed_int_literal_kind_value(kind: HirExprKind) -> i64?:
+    """hir_unsuffixed_int_literal_value over an expression KIND, for sites
+    (lower_assign) that receive the kind rather than the expression."""
+    match kind:
         case HirExprKind.IntLit(lit_value, lit_suffix):
             if lit_suffix == None:
                 return Some(lit_value)
@@ -3204,6 +3209,9 @@ impl MirLowering:
                     b_amove.emit_move(amove_local, elem_value)
                     self.builder = b_amove
                     elem_value = amove_local
+                if op.is_none():
+                    if val float_literal = self.packed_f64_int_literal_v1(receiver, value_kind):
+                        elem_value = float_literal
                 self.note_container_elem_type(receiver, elem_value)
                 if self.array_receiver_is_f64_v1(receiver) and self.local_is_raw_f64_v1(elem_value):
                     # Packed f64 lane: the provider stores the raw double in a
@@ -3276,6 +3284,21 @@ impl MirLowering:
             Some(result)
         else:
             None
+
+    me packed_f64_int_literal_v1(receiver_local: LocalId, value_kind: HirExprKind) -> LocalId?:
+        """An unsuffixed int literal (or its negation) stored into a static
+        [f64] array (push, insert, index store) is the float constant, as the
+        seed does (float_slot_from_int_literal). Boxed as an int it reaches
+        the packed f64 store, which traps on a non-float. None otherwise."""
+        if not self.array_receiver_is_f64_v1(receiver_local):
+            return None
+        if val int_value = hir_unsuffixed_int_literal_kind_value(value_kind):
+            var b = self.builder
+            val result = b.new_temp(MirType.f64())
+            b.emit_const(result, MirConstValue.Float(int_value.to_f64()), MirType.f64())
+            self.builder = b
+            return Some(result)
+        None
 
     me hir_expr_is_static_f64_v1(expr: HirExpr) -> bool:
         """True when `expr` is f64 from its own shape: a float literal, an
