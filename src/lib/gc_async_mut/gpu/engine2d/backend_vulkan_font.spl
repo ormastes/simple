@@ -933,11 +933,30 @@ fn _vulkan_font_completion(evidence: VulkanFontCompositeEvidence, fence_handle: 
         result.reason = "precompiled-spirv-required"
     result
 
+# Pixels the flushed-batch promotion has visited for its whole-frame evidence
+# (checksum and non-zero count), so a spec can pin "no frame walk" by count
+# instead of by wall time.
+var _vulkan_font_evidence_pixels_walked: i64 = 0
+
+fn vulkan_font_evidence_pixels_walked() -> i64:
+    _vulkan_font_evidence_pixels_walked
+
 fn vulkan_font_promote_flushed_batch(queued: VulkanFontCompositeEvidence, flush_rc: i64,
                                     flushed_glyphs: i64, fence_handle: i64, waited: bool,
                                     fence_destroyed: bool, queue_ns: i64, sync_ns: i64,
                                     readback_source: text, readback_handle: i64,
                                     readback_pixels: [u32]) -> VulkanFontCompositeEvidence:
+    """`vulkan_font_promote_flushed_batch_for` with the whole-frame evidence
+    (checksum and non-zero count of the readback) computed."""
+    vulkan_font_promote_flushed_batch_for(queued, flush_rc, flushed_glyphs, fence_handle, waited,
+        fence_destroyed, queue_ns, sync_ns, readback_source, readback_handle, readback_pixels, true)
+
+fn vulkan_font_promote_flushed_batch_for(queued: VulkanFontCompositeEvidence, flush_rc: i64,
+                                    flushed_glyphs: i64, fence_handle: i64, waited: bool,
+                                    fence_destroyed: bool, queue_ns: i64, sync_ns: i64,
+                                    readback_source: text, readback_handle: i64,
+                                    readback_pixels: [u32],
+                                        frame_evidence: bool) -> VulkanFontCompositeEvidence:
     """Publish the completion of a frame-batched font dispatch.
 
     The batched path (`queued-packed-font-batch`) returns `recorded` evidence
@@ -948,6 +967,14 @@ fn vulkan_font_promote_flushed_batch(queued: VulkanFontCompositeEvidence, flush_
     (`set_font_oracle_mode`) the result stays `executed`, not `promoted`.
     Anything that is not a queued batch with glyphs is returned unchanged, so
     the empty-batch and rejected paths stay fail-closed.
+
+    `device_checksum` and `readback_nonblank_pixels` are properties of the
+    whole readback, so they cost one host pass over every pixel of the frame
+    (8 ms at 1280x720 when they were two passes). `frame_evidence` false is
+    for an owner that drops the font evidence of this frame (a pixels-only
+    entry): both stay 0, which no consumer accepts as device evidence, and
+    every other field is published as usual. The values for a caller that
+    asks are unchanged.
     """
     if queued.reason != "queued-packed-font-batch" or queued.quad_count <= 0 or flushed_glyphs <= 0:
         return queued
@@ -973,12 +1000,22 @@ fn vulkan_font_promote_flushed_batch(queued: VulkanFontCompositeEvidence, flush_
     result.readback_source = if has_readback: "device_readback" else: "unavailable"
     result.readback_buffer_handle = if has_readback: readback_handle else: 0
     result.readback_byte_count = if has_readback: bytes else: 0
-    if has_readback:
-        result.device_checksum = vulkan_font_pixels_checksum(readback_pixels)
+    if has_readback and frame_evidence:
+        # One pass: the fold of `vulkan_font_pixels_checksum` and the non-zero
+        # count together (`has_readback` implies a non-empty readback).
+        val pixel_count: i64 = readback_pixels.len().to_i64()
+        var checksum: i64 = -3750763034362895579
         var nonblank: i64 = 0
-        for px in readback_pixels:
+        var i: i64 = 0
+        while i < pixel_count:
+            val px = readback_pixels[i]
+            checksum = checksum xor (px as i64)
+            checksum = ((checksum as u64) * (1099511628211 as u64)) as i64
             if px != 0u32: nonblank = nonblank + 1
+            i = i + 1
+        result.device_checksum = checksum
         result.readback_nonblank_pixels = nonblank
+        _vulkan_font_evidence_pixels_walked = _vulkan_font_evidence_pixels_walked + pixel_count
     _vulkan_font_completion(result, fence_handle, true, fence_destroyed)
 
 fn _vulkan_font_with_fallback(evidence: VulkanFontCompositeEvidence,
@@ -1527,6 +1564,10 @@ impl VulkanBackend:
         # Production rendering never reads the full surface or runs the CPU
         # renderer. Tests and evidence collectors opt in explicitly.
         self.font_oracle_mode = enabled
+
+    me set_font_frame_evidence(enabled: bool):
+        # See `font_frame_evidence` (backend_vulkan.spl).
+        self.font_frame_evidence = enabled
 
     me _font_batch_guard_evidence(batch: FontRenderBatch) -> VulkanFontCompositeEvidence:
         val pipeline = self.font_atlas_pipeline_evidence()
@@ -2564,6 +2605,8 @@ export vulkan_font_atlas_composite_params
 export vulkan_font_dispatch_groups, vulkan_font_atlas_replacement_status
 export vulkan_font_pixels_checksum, vulkan_font_pixels_equal, vulkan_font_runtime_classification
 export vulkan_font_promotion_ready, vulkan_font_promote_flushed_batch
+export vulkan_font_promote_flushed_batch_for
+export vulkan_font_evidence_pixels_walked
 export vulkan_font_changed_pixel_count, vulkan_font_stage_evidence_ready
 export vulkan_font_timed_ns
 export vulkan_font_frame_batch_contract

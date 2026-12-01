@@ -133,7 +133,15 @@ Basis: this doc and the 2D size sweep; no code read, nothing re-measured.
    claim above was the one-shot software engine; against the retained CPU
    engine the compositor uses since #13191 no GPU lane clearly wins on that
    152x84 form.** Interpreter rows did not move.
-4. **Cut small-page per-frame overhead** — scoped by 3, not started. Measured
+4. **Cut small-page per-frame overhead** — part done
+   (`doc/10_metrics/ui/gpu_offload/web_small_page_font_evidence_cut_2026-12-01.md`):
+   sub-item 2 is cut for the web entries that return only pixels or a
+   readback (`vulkan` sparse page 18-31 -> 11-13 ms at 720p, 30-33 -> 13-16 ms
+   at 1080p; evidence-returning entries keep the same values in one pass);
+   sub-item 1 is located but not cut (a parked glyph atlas restore of
+   0.6-1.7 ms on every face switch,
+   `doc/08_tracking/bug/font_atlas_restore_copies_atlas_per_face_switch_2026-12-01.md`).
+   Sub-items 3 and 4 are not started. Measured
    on the 320x200 page (phase split in the sweep doc), in this order:
    1. Text command execution, host work on every lane
       (`_engine2d_draw_ir_render_text_into_state` -> `select_font_identity` +

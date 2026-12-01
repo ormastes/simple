@@ -19,6 +19,9 @@ No GPU needed: the function is pure.
   result is `executed`, not `promoted`.
 - Non-queued evidence (empty/rejected batches) passes through unchanged so
   those paths stay fail-closed.
+- The checksum and non-zero count are of the whole readback and cost one
+  pass over it; an owner that drops the frame's font evidence
+  (`vulkan_font_promote_flushed_batch_for(..., false)`) gets 0 for both.
 
 ## Verification guidance and troubleshooting
 
@@ -30,7 +33,10 @@ that began promoting without parity.
 
 use std.spec.{describe, it, expect}
 use std.gc_async_mut.gpu.engine2d.backend_vulkan_font_types.{VulkanFontCompositeEvidence}
-use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{vulkan_font_promote_flushed_batch}
+use std.gc_async_mut.gpu.engine2d.backend_vulkan_font.{
+    vulkan_font_promote_flushed_batch, vulkan_font_promote_flushed_batch_for,
+    vulkan_font_pixels_checksum, vulkan_font_evidence_pixels_walked
+}
 
 fn _queued(reason: text, quads: i64) -> VulkanFontCompositeEvidence:
     VulkanFontCompositeEvidence(status: "recorded", reason: reason,
@@ -61,6 +67,36 @@ describe "Vulkan font batched-flush evidence promotion":
         expect(r.readback_byte_count).to_equal(16)  # oracle: 4 pixels * 4 bytes
         expect(r.readback_nonblank_pixels).to_equal(2)
         expect(r.promotion_ready).to_be(false)  # oracle: no CPU-oracle parity, no promotion
+
+    it "folds the whole-frame checksum and non-zero count in one pass":
+        # @req REQ-GPU-VKFONT-FLUSH-004
+        step("Fold a 4-pixel device readback and count the pixels visited")
+        val pixels = [0u32, 0xffffffffu32, 0u32, 0x11u32]
+        val before = vulkan_font_evidence_pixels_walked()
+        val r = vulkan_font_promote_flushed_batch(_queued("queued-packed-font-batch", 2),
+            1, 2, 77, true, true, 1000, 2000, "device_readback", 55, pixels)
+        expect(r.device_checksum).to_equal(vulkan_font_pixels_checksum(pixels))
+        expect(r.device_checksum != 0).to_be(true)
+        expect(r.readback_nonblank_pixels).to_equal(2)
+        expect(vulkan_font_evidence_pixels_walked() - before).to_equal(4)  # oracle: each pixel once
+
+    it "walks no pixels when the owner drops the frame's font evidence":
+        # @req REQ-GPU-VKFONT-FLUSH-005
+        step("Fold the same flush with frame evidence off")
+        val before = vulkan_font_evidence_pixels_walked()
+        val r = vulkan_font_promote_flushed_batch_for(_queued("queued-packed-font-batch", 2),
+            1, 2, 77, true, true, 1000, 2000, "device_readback", 55,
+            [0u32, 0xffffffffu32, 0u32, 0x11u32], false)
+        expect(vulkan_font_evidence_pixels_walked() - before).to_equal(0)
+        expect(r.status).to_equal("executed")
+        expect(r.reason).to_equal("flushed-packed-font-batch")
+        expect(r.fence_handle).to_equal(77)
+        expect(r.readback_source).to_equal("device_readback")
+        expect(r.readback_buffer_handle).to_equal(55)
+        expect(r.readback_byte_count).to_equal(16)
+        expect(r.device_checksum).to_equal(0)  # oracle: not computed, and 0 is never accepted as device evidence
+        expect(r.readback_nonblank_pixels).to_equal(0)
+        expect(r.promotion_ready).to_be(false)
 
     it "fails closed when the flush did not complete":
         # @req REQ-GPU-VKFONT-FLUSH-002
