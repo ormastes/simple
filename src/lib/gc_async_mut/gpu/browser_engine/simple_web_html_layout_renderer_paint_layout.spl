@@ -23,7 +23,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_pr
     background_gradient_layers, background_gradient_box_rects,
     canvas_gradient_source, canvas_gradient_layers, background_gradient_clip_shape
 }
-use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, browser_face_ascent_descent_milli_px, browser_face_line_units, browser_face_skip_ink_intercepts_milli}
+use std.nogc_sync_mut.text_layout.font_renderer.{resolve_font_metrics_with_language, browser_face_ascent_descent_milli_px, browser_face_line_units, browser_face_skip_ink_intercepts_milli, browser_face_covers_text}
 use std.common.encoding.sfnt_kern.{sfnt_line_metric_units_ascent_descent_px}
 use std.common.encoding.utf8.{
     text_codepoint_len, text_is_valid_utf8, utf8_seq_len, text_codepoints
@@ -517,11 +517,16 @@ fn _html_draw_ir_underline_commands(
     val dilation: i64 = if dev_t_milli < 13000: dev_t_milli else: 13000
     val primary_units = browser_face_line_units(st.font_family, st.bold, st.font_style_italic)
     val own_face = st.used_face_units.len() != 4 or st.used_face_units == primary_units
+    # The face is resolved once per `#text` node from its whole text: one
+    # codepoint the primary face lacks (CJK, emoji, a symbol) paints EVERY
+    # wrapped line in a fallback face, whose pens the primary face's
+    # intercepts do not describe, so no line of the node is cut.
+    val skip_ink = own_face and not st.text_decoration_skip_ink_none and browser_face_covers_text(st.font_family, st.bold, st.font_style_italic, node.text_data)
     # cpu-lane-loop-ok: one rule per emitted text line of this node; bound is the node's wrapped line count
     for run in runs:
         if run.kind == "text" and run.width > 0:
             var cuts: [i64] = []
-            if own_face and not st.text_decoration_skip_ink_none and run.glyph_run.glyph_ids.len() == 0:
+            if skip_ink and run.glyph_run.glyph_ids.len() == 0:
                 val origin = ((run.x * k) as i64) * 1000 + _html_draw_ir_prop_i64(run.computed_style, "pen-origin-milli") * (k as i64) + _html_draw_ir_prop_i64(run.computed_style, "device-x-offset") * 1000
                 val icepts = browser_face_skip_ink_intercepts_milli(st.font_family, st.bold, st.font_style_italic, run.text_value, (font_milli * k) as i64, band_top, band_top + dev_t_milli)
                 cuts = _html_draw_ir_skip_ink_cuts(icepts, text_codepoints(run.text_value), origin, dilation, (st.letter_spacing_milli * k) as i64, (st.word_spacing_milli * k) as i64)

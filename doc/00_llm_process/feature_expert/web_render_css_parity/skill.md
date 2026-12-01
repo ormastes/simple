@@ -7191,10 +7191,18 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   seven rows above, so the remaining difference is elsewhere (candidate: Skia
   builds the intercept path at its canonical 64 px size with slight hinting,
   which can move the tail's y). Shaped runs (`used_face_units` set) get no
-  cuts. A run the primary face does not fully cover also gets no cuts:
-  `sfnt_glyph_band_intercepts_milli` answers [] when any non-ignorable
-  codepoint maps to glyph 0 (ignorable = C0/C1 controls incl. tab, soft
-  hyphen, zero-width / bidi format chars, word joiners, BOM, U+FE00..FE0F).
+  cuts. A `#text` node the primary face does not fully cover gets no cuts on
+  ANY of its lines: `browser_face_covers_text` (font_renderer.spl, over
+  `sfnt_blob_covers_codepoints`) is asked of `node.text_data` before the line
+  loop, and `sfnt_glyph_band_intercepts_milli` also answers [] for an
+  uncovered run. Uncovered = a non-ignorable codepoint maps to glyph 0
+  (ignorable = C0/C1 controls incl. tab, soft hyphen, zero-width / bidi
+  format chars, word joiners, BOM, U+FE00..FE0F).
+- **Trap — the face is per NODE, not per line.** `st.resolved_font_identity`
+  is resolved once from the node's whole text (`core.spl` metrics), so in a
+  wrapped `gypsy page gypsy 日本語 gypsy jumping` the lines with no CJK are
+  painted in the fallback face too; a per-line coverage check left them cut
+  (spec AC-5b red: 14 rects for 5 lines).
 - **Trap — this engine falls back per RUN, Chrome per cluster.** One `日`,
   `✓`, `★`, `⌘`, emoji, Hangul or Thai codepoint (or a kana mark U+3099 in a
   Latin family, sent to the CJK face by `_resolved_font_cjk_fallback_family`)
@@ -7258,13 +7266,16 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   20.9 / 11.8 s, lane 20.5 / 10.5 s; max RSS 3.1 GB both.
 - **Perf, link-heavy page** (300 underlined `<a>` runs, 800x3000 k = 1
   cpu_simd, one render per process, order alternated, seed f43f68c218e
-  56124544 B, box load ~50): before the run memo auto 1.69 / 2.73 / 2.04 s vs
-  none 1.31 / 1.58 / 1.93 s; after auto 1.66 / 1.71 / 1.65 s vs none 1.06 /
-  0.83 / 1.00 s. One call is ~1 ms (300 distinct runs: 271-300 ms). Now
-  memoized per (family, style, size, band, content) — 300 repeat calls 301 ->
-  1 ms, so a repainted frame pays nothing — and face blobs + kern index per
-  candidate path (8 slots; the old single slot re-read the font file on every
-  regular/bold switch). The FIRST frame of a page with distinct link texts
-  still pays ~1 ms per run (open: a per-glyph memo inside the pen walk).
+  56124544 B, box load 50-60, so wall times are noisy): first-frame auto vs
+  none was 1.3-1.7x before the memo and is unchanged by it (final: auto
+  2.36 / 4.09 / 2.30 s, none 1.37 / 1.46 / 1.09 s) — the review's 2-3x
+  reproduced here only as 1.3-2.8x. The real evidence is the call probe:
+  intercepts are memoized per (face file, size, band, content), so 300
+  repeat calls go 301 -> 1-5 ms and a repainted frame pays nothing; face
+  blobs + kern index are kept per candidate path (8 slots; one slot re-read
+  the font on every regular/bold switch — not separately timed). The FIRST
+  frame of a page with distinct link texts still pays ~1-3 ms per run (300
+  distinct calls 271-1052 ms under load). A per-(face, glyph, size, band)
+  memo inside the pen walk was NOT built — open.
 - `text-decoration-skip-ink: initial` is `auto` (spec AC-7: a `none` parent
   with an `initial` child cuts).
