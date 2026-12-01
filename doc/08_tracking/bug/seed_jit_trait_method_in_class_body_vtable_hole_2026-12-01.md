@@ -87,7 +87,7 @@ across units (the redirect only sees tables in the same module).
 
 ## Evidence (2026-12-01)
 
-| spec | deployed seed `2452139b6d7fa17e` | staged seed `6ee839d92d37b2cb` |
+| spec | deployed seed `34aaa3af2bf15f7a` | staged seed `b71aa5634bc1117e` |
 |---|---|---|
 | jit_trait_class_body_method_spec | 2/4 (JIT rc 139 x2) | 4/4 |
 | jit_two_trait_vtable_spec | 1/3 (`viap=2077`) | 3/3 |
@@ -95,9 +95,10 @@ across units (the redirect only sees tables in the same module).
 | jit_block_array_release_s2_spec | 22/22 | 22/22 |
 | jit_block_array_release_s3_spec | 31/31 | 31/31 |
 | jit_nested_enum_pattern_co_compiled_spec | 2/2 | 2/2 |
+| jit_blind_field_vtable_header_spec | 2/2 | 2/2 |
 
 Staged seed: `/home/yoon/.cache/seed-stage-jittrait/simple`, features
-`vulkan,cuda`. Rust: `trait_impl_conformance::tests` 4/4,
+`vulkan,cuda`, built on release `2ad46e28c32` (includes #13332). Full `simple-compiler --lib`: 5403 passed, 16 failed. Fifteen of those also fail with the conformance check disabled; the sixteenth, `seed_builtin_discriminants_are_the_declared_ordinal`, fails only in the full parallel run and passes alone. Rust: `trait_impl_conformance::tests` 4/4,
 `test_cranelift_jit_second_trait_dispatches_through_its_own_vtable` red
 (`run_ap` 3325 vs 555049) then green; 25 vtable/trait tests pass.
 `test_cranelift_jit_vtable_dispatch_partial_impl_compaction` now uses a default
