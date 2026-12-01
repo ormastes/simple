@@ -538,8 +538,8 @@ Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
   isPrototypeOf, toString, call/apply/bind).
 - **Accessors.** `Object.defineProperty` get/set live in hidden
   `__simple_get_<k>` / `__simple_set_<k>` slots; reads/writes consult them only
-  when `has_accessors` is set (cold path). Getters in object literals are NOT
-  implemented.
+  when `has_accessors` is set (cold path). Object-literal and class `get`/`set`
+  members use the same slots (parser emits `__simple_get_<k>` keys).
 - **Unary `+`** did not parse (`+"5"` was `undefined + "5"`); fixed in
   `_js_parser_binary_operator_is_unary` with a `a++ + b` guard. ToPrimitive now
   runs for unary +/-/~ and numeric binary ops, gated on an object operand first.
@@ -561,6 +561,34 @@ Sanity guard: `test/03_system/feature/js/js_builtins_sanity_spec.spl` (11 its,
   those names. Date is UTC with a deterministic clock (`NATIVE_CLOCK_NOW` =
   2026-01-01Z + `timer_current_time_ms`, so `advance_time` moves it).
   keys/values/entries return arrays — no iterator protocol yet (todo 606).
-- **Trap: `splice`/`pop` leave stale index slots** (length drops, storage does
-  not), so `slice()`/`JSON.stringify` still see removed elements. Polyfills must
-  rebuild arrays instead of splicing until todo 605 lands.
+- **Truncation is real now.** `pop`/`shift`/`splice`/`length = n` call
+  `ObjectStore.truncate_array`, which marks detached index slots
+  `DEAD_SLOT_OWNER` (-7); `sync_prop_slots` must skip them. Polyfills may splice.
+
+## Real-library language gaps closed (2026-12-02, lane work/js-libs-fixes-20261202)
+
+Green and moved to sanity: React.createElement, Chart.register, dayjs, Mustache, underscore,
+plus 7 builtins scenarios (labels, destructuring defaults, getters, stale
+slots, array ToPrimitive, Map/Set for-of/spread, shorthand methods).
+
+- **Parser:** labels (`L: for`, `break L`/`continue L` ->
+  `LabeledStmt`; loops read `pending_loop_label`), function-declaration hoisting
+  (`_js_parser_hoist_fn_decls`), `return!0`, `void`, `typeof(`, nested/default
+  destructuring (`_js_parser_binding_target`), object members
+  (`_js_parser_object_member`: spread, computed, get/set, methods), class fields
+  and statics (`__simple_sfield_`/`__simple_static_` keys). A sign after a
+  keyword is unary, unless the keyword follows `.` (`rxjs.of + ','`).
+- **Trap: arrow `this`.** Arrows must take `this` from their closure env
+  (`_arrow_lexical_this`), not the call site; class fields exposed this (marked).
+- **Trap: spread calls** lower to `.apply(recv, ...)` — pass the member's
+  receiver (`_js_parser_spread_receiver`), never null.
+- **Trap: `push.apply(arr, xs)`** used to mutate a COPY; `_invoke_proto_method`
+  now works on the real array and writes array-likes back.
+- **`abstract_equals` was strict.** Loose `==` now coerces primitives and runs
+  ToPrimitive when one side is an object (dayjs). `{} == '[object Object]'` is
+  still false.
+- **`Array(n)` / `new Array(n)`** make n holes (`_js_array_ctor_call`).
+  `String.prototype.search` added (Mustache); `fn.length` = params before rest (underscore sizes `Array(fn.length)`).
+- **Trap: do not make an identifier miss throw ReferenceError.** Without `var`
+  hoisting, react-dom/Vue/rxjs read vars before their assignment and die.
+  Catchable ReferenceError waits on scope resolution (JS perf lane); todo 605.
