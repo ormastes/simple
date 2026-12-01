@@ -60,6 +60,10 @@ Traps: static rule files MUST be named `<rule_id>_rule.spl`
 values, so shared mutable state (the reported set) lives on the memo class.
 A library file is checked against its own closure only; a collision assembled
 by an entry point is reported when that entry is linted.
+Baseline: file-level `@allow(extern_simple_name_collision) # reason: ...` (reason on
+the SAME line) in each reporting root, todo_db ids 590-596. Before deleting a
+colliding private fn, grep for explicit `use m.{name}` importers (diag.print_raw
+has five) and run `check-private-import-baseline.shs`.
 
 ## `@unsafe` call-site lint (2026-12-01)
 
