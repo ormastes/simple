@@ -215,3 +215,15 @@ re-exports the legacy `async/` module, so there is one cancellation registry
 export still passes (test private exemption; only a `[use-warning]` line in
 the log), while `bin/simple run` fails with "private fn ... is not visible" —
 prove a new re-export with a `run` probe, not only a spec.
+
+R5 next steps (design: plan `gc_nogc_async_api_unification.md` R5.6): R5b
+makes `async_core` stop loading legacy `Future` (`TaskState` into
+`async_core`, `guard_future` out of `CancellationToken`), then R5c binds
+`async fn` through the hooks in `async_host/lang_async.spl` (S1 seed -> L1 ->
+C1). Trap measured on seed `f43f68c218e`: importing only
+`async_host.future.{HostFuture}` makes an interpreted `async fn` return the
+legacy-shaped `Future` and `await` return the object, because `async_core`
+re-exports `async/task.spl`, which imports legacy `Future`, and the seed keys
+its wrapping on the class name. Owner decisions D7 (keep the async
+state-machine generator) and D8 (keep `std.async.sync` and
+`std.async.resource_pool`) are final.
