@@ -25,7 +25,7 @@ This document replaces the earlier conversational proposals and the domain/backe
 11. [Early validation and diagnostics](#11-early-validation-and-diagnostics)
 12. [Incremental compilation and evidence reuse](#12-incremental-compilation-and-evidence-reuse)
 13. [Cost profiles and performance](#13-cost-profiles-and-performance)
-14. [Simple Tile and backend DSL extensions](#14-simple-tile-and-backend-dsl-extensions)
+14. [STile (Simple Tile) and backend DSL extensions](#14-stile-simple-tile-and-backend-dsl-extensions)
 15. [Executable architecture and MDSOC+](#15-executable-architecture-and-mdsoc)
 16. [AI development and defect prevention](#16-ai-development-and-defect-prevention)
 17. [Simulation and test adequacy](#17-simulation-and-test-adequacy)
@@ -812,11 +812,11 @@ Preserve the current fast gate's role: expensive required evidence may be produc
 
 Measure startup, binary size, parse/type/domain/lower stages, allocation counts, RSS/PSS and combined worker peaks for cold/warm and clean/incremental cases. Reuse symbols, indexes, immutable facts and existing caches. Sparse metadata is an implementation choice, not a universal memory benchmark.
 
-## 14. Simple Tile and backend DSL extensions
+## 14. STile (Simple Tile) and backend DSL extensions
 
 ### 14.1 Preserve the domain and all qualified routes
 
-Use **Simple Tile (STile)** and the region alias `stile`. Retain `compute.tile` and `@tile.kernel` as the typed-library surface. A kernel can be authored with ordinary SPL or the domain syntax when their semantics agree.
+Use **STile (Simple Tile)** and the region alias `stile`. Retain `compute.tile` and `@tile.kernel` as the typed-library surface. A kernel can be authored with ordinary SPL or the domain syntax when their semantics agree.
 
 | Layer | Control |
 |---|---|
@@ -1350,7 +1350,7 @@ The implementation priority is to close trust/coverage gaps and deliver one real
 | Backend extension dialect | Explicitly imported scoped vocabulary and semantics; not the selected provider |
 | Provider/backend | Implementation of lowering, codegen, analysis, proof/checking or execution |
 | Region | Bounded payload captured by the core and parsed by its owner |
-| STile | Simple Tile; stile is the proposed region alias |
+| STile | Simple Tile (formerly "Simple Tile DSL"); stile is the proposed region alias |
 | Transition IR | State/action/temporal subset of the verification domain representation |
 | Invariant | Predicate intended to hold at specified valid states or boundaries |
 | Incremental monitor | Qualified preservation check using changes and maintained summaries |

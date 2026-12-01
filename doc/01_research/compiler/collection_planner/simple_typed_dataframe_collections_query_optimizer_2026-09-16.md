@@ -2044,7 +2044,7 @@ The most important implementation constraint is equally clear:
 
 ## 29. Implementation design revision · 2026-11-29
 
-The September report above preserves its original inspection and proposals. This revision defines the DataFrame lane of the [shared DataFrame and Tile DSL processing architecture](../../../04_architecture/compiler/dataframe_tile_processing_contract.md). It applies the shared PX-01–PX-10 requirements and adds DF-01–DF-12 below. All newly described API and backend behavior requires the implementation and evidence gates in this section.
+The September report above preserves its original inspection and proposals. This revision defines the DataFrame lane of the [shared DataFrame and STile (Simple Tile) processing architecture](../../../04_architecture/compiler/dataframe_tile_processing_contract.md). It applies the shared PX-01–PX-10 requirements and adds DF-01–DF-12 below. All newly described API and backend behavior requires the implementation and evidence gates in this section.
 
 ### 29.1 Release baseline and code owners
 

@@ -1,4 +1,6 @@
-# Simple Tile DSL
+# STile (Simple Tile)
+
+> Formerly "Simple Tile DSL".
 
 ## Backend-independent language design, architecture, and implementation plan
 
@@ -131,7 +133,7 @@ Evidence: [R02]–[R11]. These are source/design observations, not successful co
 | CUTLASS C++ device GEMM / compiled-kernel library interface | Configure and launch an existing GEMM/operator family. | Standard supported operations can have a short call site. | Operation types, layout, shapes, schedules, epilogues, and other supported template/builder options. |
 | CuTe C++ / CuTe Python DSL | Compose and author lower-level CUDA kernels. | Python removes much template spelling, but expert kernels still expose machinery. | Layout algebra, operand partitions, copy/MMA atoms, work decomposition, and pipelines. |
 | TileLang | Author algorithms over tiles using Python-based syntax. | Regular tiled loops and common pipelines can be compact. | Memory placement, layouts, loop/pipeline annotations, and lower-level operations where supported. |
-| Proposed Simple tile DSL | Start with semantic operations and refine the same typed operations. | Ordinary GEMM and fusion need little compulsory scheduling code. | Tile sizes, memory scope, layouts, ownership maps, scheduling, numerics, and explicit device operations. |
+| Proposed STile | Start with semantic operations and refine the same typed operations. | Ordinary GEMM and fusion need little compulsory scheduling code. | Tile sizes, memory scope, layouts, ownership maps, scheduling, numerics, and explicit device operations. |
 
 CUTLASS's configured operator use can indeed look simpler than writing an explicit TileLang kernel. That is a valid observation, not a contradiction. The fair comparison for **custom kernel authoring** is TileLang against CuTe or lower-level CUTLASS components. [E01][E02][E03]
 
@@ -1825,7 +1827,7 @@ This document contains:
 
 It does **not** contain:
 
-- Implemented Simple tile DSL changes.
+- Implemented STile changes.
 - Executed parser/compiler/device tests for the proposed examples.
 - Measured speedups or code-size ratios.
 - Proof that every upstream operation is portable.

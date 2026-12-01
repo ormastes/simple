@@ -1,10 +1,10 @@
-# Shared execution for typed DataFrame and Tile DSL
+# Shared execution for typed DataFrame and STile (Simple Tile)
 
 **Date:** 2026-11-29  
 **Evidence baseline:** release/1.0.0 at `f9adb8aa36d`  
 **Status:** Proposed contracts and qualification plan
 
-The [typed DataFrame design](../../01_research/compiler/collection_planner/simple_typed_dataframe_collections_query_optimizer_2026-09-16.md) and [Tile DSL design](../../05_design/compiler/simple_tile_dsl_2026-11-29.md) share the proposed **Processing Execution V1** contract. Both retain their semantics and planners. The [implementation and acceptance plan](../../03_plan/dataframe_tile_processing_delivery.md) traces the shared and domain requirements.
+The [typed DataFrame design](../../01_research/compiler/collection_planner/simple_typed_dataframe_collections_query_optimizer_2026-09-16.md) and [STile (Simple Tile) design](../../05_design/compiler/simple_tile_dsl_2026-11-29.md) share the proposed **Processing Execution V1** contract. Both retain their semantics and planners. The [implementation and acceptance plan](../../03_plan/dataframe_tile_processing_delivery.md) traces the shared and domain requirements.
 
 ## Existing ownership
 
@@ -98,7 +98,7 @@ Pandas matches absent join keys and excludes them by default when grouping. Pola
 |---|---|---|
 | Shared provider | Batch submit, persistent prepared queue, command or graph capture, pinned transfer pools, compatible external memory/event import, sampled device counters | Individual submission, ordinary synchronization and transfer, normal ticket and retirement evidence. A failed optional probe can return an ordinary plan before acceptance. |
 | DataFrame | Scan projection and conservative statistics pruning, hash/index reuse, dictionary encoding, fused column kernels, join/group acceleration | Canonical scan with residual predicates and typed operators, including stable ordering, exact duplicate semantics and null behavior. |
-| Tile DSL | Matmul library/atom selection, inferred copy/compute overlap, fused epilogues, register/occupancy tuning | An admitted portable implementation of the declared operation and required schedule constraints. Source-exposed asynchronous operations, specified logical slot count, memory scope and numeric permissions are semantic requirements. |
+| STile | Matmul library/atom selection, inferred copy/compute overlap, fused epilogues, register/occupancy tuning | An admitted portable implementation of the declared operation and required schedule constraints. Source-exposed asynchronous operations, specified logical slot count, memory scope and numeric permissions are semantic requirements. |
 
 Version extensions separately, advertise individual capabilities, and bind them at prepare time. Partitioning, tuning, and profile evidence affect only legal plan selection. Exact native placement, exact source layout, lifetime and numerical contracts require proof or rejection even when every optional performance extension is disabled.
 
