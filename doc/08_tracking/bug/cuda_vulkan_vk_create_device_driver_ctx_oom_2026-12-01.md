@@ -64,9 +64,12 @@ Same policy as `CudaSession.init_with_retry`:
   it fails at `vkCreateDevice` with -3 (`vulkan_init_error_create_device_result`
   parses the seed's error text), after 50, 100, 200, 400, then 800 ms.
 - **Process-wide budget** `VK_CREATE_DEVICE_RETRY_BUDGET_MS` = 10 s, reserved with a
-  lockless CAS on one `AtomicI64`. Unlike the CUDA budget it is charged with the failed
-  attempts' own wall time as well as the sleeps, because one failed init already
-  costs up to the seed's 750 ms retry plus several driver attempts.
+  lockless CAS on one `AtomicI64`. As on CUDA it counts sleeps only. A first draft also
+  charged the failed attempts' wall time; under a CUDA-context contender one seed-level
+  init (5 driver attempts) alone took over 10 s, so that draft never retried in exactly
+  the window it exists for (fresh-process A/B round 1: the one fix-side failure carried
+  no retry). Worst-case wall time for a named caller is therefore the 10 s of sleep plus
+  the attempts themselves.
 - **Who retries:** callers that name cuda_vulkan: `CudaVulkanBackend.init`
   (`create_with_backend` / `create_requested_backend`), `Engine2D.probe_backend("cuda_vulkan")`
   and `probe_backend_viable("cuda_vulkan")` (through `probe_cuda_vulkan_2d_with_retry` /
@@ -85,9 +88,12 @@ to it is a separate decision.
 ## Evidence
 
 Spec `test/01_unit/lib/gpu/engine2d/vulkan_create_device_retry_spec.spl` (seed
-`2452139b6d7fa17e`): red on `release/1.0.0` `d447e0775b8` (0 of 4, the API does not
-exist), green with the fix (4 of 4): parse, policy, candidate = one attempt with the
-VkResult in the reason, explicit name = recovers two injected -3 and the lane comes up.
+`2452139b6d7fa17e`): red on `release/1.0.0` `d447e0775b8` (0 of 5, the API does not
+exist), green with the fix (5 of 5): parse, policy, candidate = one attempt with the
+VkResult in the reason, explicit name = recovers two injected -3 and the lane comes up,
+persistent -3 = stops at the process budget and names the attempts. One green run hit
+a real bad window: the explicit probe retried 15 times (2 injected + 13 real -3) and
+the lane came up.
 
 Fresh-process A/B of a named cuda_vulkan create under a CUDA-context contender: see the
 PR body (measured inside the GPU perf lock).
