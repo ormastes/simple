@@ -1,0 +1,148 @@
+"""Prefix packet layout, fresh output poison and exact CPU word parity."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.processing.tile_ir.{ProcessingTileLoadedF16, ProcessingTileValidityMask, ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind}
+use std.common.processing.tile_row_prefix_word_abi.*
+
+fn request(rows: i64, cols: i64, vr: i64, vc: i64, values: [u16], participation: [bool]?) -> ProcessingTileRowPrefixIr:
+    ProcessingTileRowPrefixIr(tile: ProcessingTileLoadedF16(values: values,
+        validity: ProcessingTileValidityMask(rows: rows, cols: cols, valid_rows: vr, valid_cols: vc)),
+        participating: participation)
+
+fn agrees(ir: ProcessingTileRowPrefixIr, words: [u32]) -> bool:
+    val scalar = ir.tile.row_prefix_sum_cpu(ir.participating).unwrap()
+    val decoded = processing_tile_row_prefix_decode_words(words, ir).unwrap()
+    if decoded.geometry.rows != scalar.geometry.rows or decoded.geometry.cols != scalar.geometry.cols or
+            decoded.geometry.valid_rows != scalar.geometry.valid_rows or
+            decoded.geometry.valid_cols != scalar.geometry.valid_cols or decoded.values.len() != scalar.values.len():
+        return false
+    for index in 0..scalar.values.len():
+        val actual = decoded.values[index]
+        val wanted = scalar.values[index]
+        val present = wanted.is_some()
+        if actual.is_some() != present: return false
+        if present:
+            if f32_to_bits(actual.unwrap()) != f32_to_bits(wanted.unwrap()): return false
+    true
+
+fn main() -> i64:
+    val absent = PROCESSING_TILE_ROW_PREFIX_ABSENT_WORD
+    val poison = PROCESSING_TILE_ROW_PREFIX_POISON_WORD
+    val pad = 0x7e55u16
+    val values = [0x8000u16, 0xfc01u16, 0u16, pad, pad, pad, pad, pad]
+    val ir = request(2, 4, 1, 3, values, Some([true, false, true, true, true, true, true, true]))
+    val packet = processing_tile_row_prefix_pack_words(ir).unwrap()
+    val layout = packet.layout
+    if packet.push != [2u32, 4u32, 1u32, 3u32, 1u32, 2u32, 3u32]: return 1
+    if layout.input_words != 2 or layout.mask_words != 1 or layout.output_offset != 3 or
+            layout.output_words != 8 or layout.total_words != 11 or layout.groups != 1: return 2
+    if layout.logical_bytes != 40u64 or layout.output_bytes != 32u64: return 3
+    if packet.words != [0xfc018000u32, 0u32, 5u32, poison, poison, poison, poison, poison, poison, poison, poison]:
+        return 4
+    if not agrees(ir, [0x80000000u32, absent, 0u32, absent, absent, absent, absent, absent]): return 5
+
+    val dense = request(2, 4, 1, 3, values, None)
+    val dense_packet = processing_tile_row_prefix_pack_words(dense).unwrap()
+    if dense_packet.push != [2u32, 4u32, 1u32, 3u32, 0u32, 2u32, 2u32] or dense_packet.layout.mask_words != 0:
+        return 6
+    if not agrees(dense, [0x80000000u32, 0x7fc00000u32, 0x7fc00000u32, absent, absent, absent, absent, absent]):
+        return 7
+    val masked = request(2, 4, 1, 3, values, Some([false, false, false, false, false, false, false, false]))
+    val masked_packet = processing_tile_row_prefix_pack_words(masked).unwrap()
+    if masked_packet.words[2] != 0u32 or masked_packet.layout.logical_bytes != 40u64 or
+            masked_packet.layout.output_bytes != 32u64: return 8
+    if not agrees(masked, [absent, absent, absent, absent, absent, absent, absent, absent]): return 9
+
+    for rejected in [
+        [poison, absent, 0u32, absent, absent, absent, absent, absent],
+        [0x80000000u32, poison, 0u32, absent, absent, absent, absent, absent],
+        [absent, absent, 0u32, absent, absent, absent, absent, absent],
+        [0x80000000u32, absent, 0xffc00000u32, absent, absent, absent, absent, absent],
+        [0x80000000u32, 0u32, 0u32, absent, absent, absent, absent, absent]
+    ]:
+        if processing_tile_row_prefix_decode_words(rejected, ir).unwrap_err() != "tile-row-prefix-invalid-readback-value":
+            return 10
+    if processing_tile_row_prefix_decode_words([0u32], ir).unwrap_err() != "tile-row-prefix-invalid-readback-length": return 11
+
+    var wide_values: [u16] = []
+    var wide_mask: [bool] = []
+    for row in 0..3:
+        for col in 0..18:
+            wide_values.push(if col == 17: pad else: 0x3c00u16)
+            wide_mask.push((row == 0 and (col == 0 or col == 16)) or
+                (row == 1 and (col == 14 or col == 16)) or row == 2 or col == 17)
+    val wide = processing_tile_row_prefix_pack_words(request(3, 18, 2, 17, wide_values, Some(wide_mask))).unwrap()
+    if wide.push != [3u32, 18u32, 2u32, 17u32, 1u32, 17u32, 19u32] or wide.layout.output_words != 54:
+        return 12
+    if wide.words[17] != 0x80010001u32 or wide.words[18] != 2u32 or wide.words[19] != poison: return 13
+
+    for no_area in [
+        request(0, 0x7fffffffffffffff, 0, 0, [], None),
+        request(0x7fffffffffffffff, 0, 0, 0, [], Some([]))
+    ]:
+        val empty = processing_tile_row_prefix_pack_words(no_area).unwrap()
+        if empty.push.len() != 0 or empty.words.len() != 0 or empty.layout.groups != 0 or
+                empty.layout.logical_bytes != 0u64 or empty.layout.output_bytes != 0u64 or not agrees(no_area, []):
+            return 14
+    val invalid_empty = request(0, 0, 0, 0, [], Some([false]))
+    if processing_tile_row_prefix_word_layout(invalid_empty).unwrap_err() != "tile-row-prefix-invalid-participation": return 15
+
+    var long: [u16] = []
+    for i in 0..65537:
+        long.push(0u16)
+    if processing_tile_row_prefix_word_layout(request(65537, 1, 0, 0, long, None)).unwrap_err() !=
+            "tile-row-prefix-device-row-limit": return 16
+    var long_row: [u16] = []
+    for i in 0..4097:
+        long_row.push(0u16)
+    if processing_tile_row_prefix_word_layout(request(1, 4097, 0, 0, long_row, None)).unwrap_err() !=
+            "tile-row-prefix-device-column-limit": return 17
+    var group_tail: [u16] = []
+    for row in 0..129:
+        group_tail.push(0u16)
+    val tail = processing_tile_row_prefix_word_layout(request(129, 1, 0, 0, group_tail, None)).unwrap()
+    if tail.groups != 2 or tail.input_words != 0 or tail.logical_bytes != 645u64 or tail.output_bytes != 516u64:
+        return 18
+
+    val seeds = request(1, 8, 1, 8,
+        [0x8000u16, 0u16, 0xfc01u16, 0xc000u16, 0x3c00u16, 0x7c00u16, 0xfe55u16, 0xfc00u16],
+        Some([true, true, false, true, true, true, true, true]))
+    val minimum = ProcessingTileRowPrefixIr(tile: seeds.tile, participating: seeds.participating,
+        kind: ProcessingTileRowPrefixKind.Minimum)
+    if processing_tile_row_prefix_pack_words(minimum).unwrap().push !=
+            [1u32, 8u32, 1u32, 8u32, 1u32, 4u32, 5u32]:
+        return 19
+    val exact = [0x80000000u32, 0x80000000u32, absent, 0xc0000000u32, 0xc0000000u32,
+        0xc0000000u32, 0x7fc00000u32, 0x7fc00000u32]
+    if processing_tile_row_prefix_decode_words(exact, minimum).is_err(): return 20
+    for corrupt in [
+        [0u32, 0u32, absent, 0xc0000000u32, 0xc0000000u32, 0xc0000000u32, 0x7fc00000u32, 0x7fc00000u32],
+        [0x80000000u32, 0x80000000u32, absent, 0xc0000000u32, 0xc4000000u32, 0xc4000000u32,
+            0x7fc00000u32, 0x7fc00000u32]
+    ]:
+        if processing_tile_row_prefix_decode_words(corrupt, minimum).unwrap_err() != "tile-row-prefix-invalid-readback-order":
+            return 21
+
+    val segmented_input = request(1, 5, 1, 4,
+        [0x3c00u16, 0x7e55u16, 0x8000u16, 0x4000u16, pad],
+        Some([true, true, false, true, true]))
+    val segmented = ProcessingTileRowPrefixIr(tile: segmented_input.tile, participating: segmented_input.participating,
+        kind: ProcessingTileRowPrefixKind.Minimum, segment_starts: Some([false, false, true, false, true]))
+    val sealed = processing_tile_row_prefix_pack_words(segmented).unwrap()
+    if sealed.kind != ProcessingTileRowPrefixKind.Minimum or sealed.push != [1u32, 5u32, 1u32, 4u32, 5u32, 2u32, 4u32]:
+        return 22
+    if sealed.layout.segment_words != 1 or sealed.layout.mask_words != 1 or
+            sealed.words != [0x7e553c00u32, 0x40008000u32, 11u32, 4u32, poison, poison, poison, poison, poison]:
+        return 23
+    val segmented_exact = [0x3f800000u32, 0x7fc00000u32, absent, 0x40000000u32, absent]
+    if processing_tile_row_prefix_decode_words(segmented_exact, segmented).is_err(): return 24
+    val carry_through_hole = [0x3f800000u32, 0x7fc00000u32, absent, 0x7fc00000u32, absent]
+    if processing_tile_row_prefix_decode_words(carry_through_hole, segmented).unwrap_err() !=
+            "tile-row-prefix-invalid-readback-order": return 25
+    val starts_only = ProcessingTileRowPrefixIr(tile: segmented.tile, kind: segmented.kind, segment_starts: segmented.segment_starts)
+    val starts_packet = processing_tile_row_prefix_pack_words(starts_only).unwrap()
+    if starts_packet.push != [1u32, 5u32, 1u32, 4u32, 4u32, 2u32, 3u32] or
+            starts_packet.layout.mask_words != 0 or starts_packet.words[2] != 4u32: return 26
+
+    print("PASS strict Tile prefix packet geometry, poison, bytes and scalar parity")
+    0

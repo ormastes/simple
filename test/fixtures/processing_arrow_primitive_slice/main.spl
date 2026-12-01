@@ -1,0 +1,156 @@
+use std.common.binary_io.{bytes_push_le}
+use std.common.processing.arrow_primitive_slice.{
+    ProcessingArrowPrimitiveSlice, ProcessingArrowValidity,
+    processing_arrow_materialize_u32, processing_arrow_materialize_present_f16
+}
+use std.common.processing.arrow_record_batch.{
+    ProcessingArrowFieldSchema, ProcessingArrowRecordBatch,
+    processing_arrow_read_u32_field, processing_arrow_selection_tile_ir
+}
+use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir, processing_db_join_u32_cpu
+}
+use std.common.processing.selection_tile_ir.{processing_selection_tile_cpu_copy}
+
+fn words(values: [u64], width: i64) -> [u8]:
+    var bytes: [u8] = []
+    for value in values:
+        bytes = bytes_push_le(bytes, value, width)
+    bytes
+
+fn all_present(offset: i64) -> ProcessingArrowValidity:
+    ProcessingArrowValidity(offset: offset, null_count: 0, bitmap: None)
+
+fn check_optional_join():
+    val data = words([90u64, 91u64, 92u64, 93u64, 94u64, 7u64, 200u64, 300u64, 4294967295u64, 7u64], 4)
+    val leaf = ProcessingArrowValidity(offset: 5, null_count: -1, bitmap: Some([160u8, 3u8]))
+    val parent = ProcessingArrowValidity(offset: 2, null_count: 1, bitmap: Some([108u8]))
+    val source = ProcessingArrowPrimitiveSlice(data: data, offset: 5, length: 5,
+        validity: leaf, ancestors: [parent])
+    val materialized = processing_arrow_materialize_u32(source).unwrap()
+    assert(materialized.values == [7u32, 0u32, 0u32, 4294967295u32, 7u32])
+    assert(materialized.present == [true, false, false, true, true])
+    val right = ProcessingDbJoinU32Column(values: [7u32, 200u32, 300u32], present: [true, true, true])
+    val pairs = processing_db_join_u32_cpu(ProcessingDbJoinU32Ir(left: materialized, right: right,
+        kind: ProcessingDbJoinKind.Inner, match_missing: false, max_pairs: 5)).unwrap()
+    assert(pairs.len() == 2)
+    assert(pairs[0].left.unwrap() == 0 and pairs[1].left.unwrap() == 4)
+    assert(pairs[0].right.unwrap() == 0 and pairs[1].right.unwrap() == 0)
+    # The host bridge rebases values to zero and validity to the first byte.
+    val rebased = ProcessingArrowPrimitiveSlice(data: words([7u64, 200u64, 300u64, 4294967295u64, 7u64], 4),
+        offset: 0, length: 5, validity: leaf, ancestors: [parent])
+    val normalized = processing_arrow_materialize_u32(rebased).unwrap()
+    assert(normalized.values == materialized.values and normalized.present == materialized.present)
+
+fn check_tile_and_refusals():
+    val scan_column = processing_arrow_materialize_u32(ProcessingArrowPrimitiveSlice(
+        data: words([99u64, 1u64, 4u64, 1u64], 4), offset: 1, length: 3,
+        validity: all_present(1), ancestors: [])).unwrap()
+    val binary16 = words([65535u64, 16384u64, 17408u64, 16896u64], 2)
+    val tile_column = processing_arrow_materialize_present_f16(ProcessingArrowPrimitiveSlice(
+        data: binary16, offset: 1, length: 3, validity: all_present(1), ancestors: [])).unwrap()
+    val scan = ProcessingDbFilterU32Ir(values: scan_column.values, minimum: 1u32, maximum: 1u32)
+    val output = processing_selection_tile_cpu_copy(scan, tile_column, [16384u16], false).unwrap()
+    assert(output.row_ids == [0, 2] and output.cols == 1)
+    assert(output.values == [4.0f32, 6.0f32])
+    val masked = ProcessingArrowValidity(offset: 3, null_count: 1, bitmap: Some([40u8]))
+    assert(processing_arrow_materialize_present_f16(ProcessingArrowPrimitiveSlice(
+        data: binary16, offset: 1, length: 3, validity: all_present(1), ancestors: [masked]
+    )).unwrap_err() == "arrow-primitive-tile-requires-present")
+    val missing = ProcessingArrowValidity(offset: 1, null_count: -1, bitmap: None)
+    assert(processing_arrow_materialize_present_f16(ProcessingArrowPrimitiveSlice(
+        data: binary16, offset: 1, length: 3, validity: missing, ancestors: []
+    )).unwrap_err() == "arrow-primitive-validity-missing")
+    val liar = ProcessingArrowValidity(offset: 1, null_count: 0, bitmap: Some([2u8]))
+    assert(processing_arrow_materialize_present_f16(ProcessingArrowPrimitiveSlice(
+        data: binary16, offset: 1, length: 3, validity: liar, ancestors: []
+    )).unwrap_err() == "arrow-primitive-null-count-mismatch")
+    val overflow = ProcessingArrowValidity(offset: 9223372036854775807, null_count: -1, bitmap: Some([0u8]))
+    assert(processing_arrow_materialize_present_f16(ProcessingArrowPrimitiveSlice(
+        data: binary16, offset: 1, length: 3, validity: all_present(1), ancestors: [overflow]
+    )).unwrap_err() == "arrow-primitive-validity-bounds")
+    assert(processing_arrow_materialize_present_f16(ProcessingArrowPrimitiveSlice(
+        data: binary16, offset: 1, length: 4, validity: all_present(1), ancestors: []
+    )).unwrap_err() == "arrow-primitive-value-bounds")
+    val empty = processing_arrow_materialize_u32(ProcessingArrowPrimitiveSlice(
+        data: [], offset: 5, length: 0, validity: all_present(5), ancestors: [])).unwrap()
+    assert(empty.values.len() == 0 and empty.present.len() == 0)
+
+fn schema(name: text, format: text, flags: i64, child_count: i64) -> ProcessingArrowFieldSchema:
+    ProcessingArrowFieldSchema(name: name, format: format, flags: flags,
+        child_count: child_count, has_dictionary: false, has_extension: false)
+
+fn check_named_batch():
+    val key = schema("key", "I", 0, 0)
+    val half = schema("weight", "e", 0, 0)
+    val root = schema("", "+s", 0, 2)
+    val key_data = ProcessingArrowPrimitiveSlice(
+        data: words([999u64, 1u64, 4u64, 1u64], 4), offset: 1, length: 3,
+        validity: all_present(1), ancestors: [])
+    val half_data = ProcessingArrowPrimitiveSlice(
+        data: words([0u64, 0u64, 16384u64, 17408u64, 16896u64], 2), offset: 2, length: 3,
+        validity: all_present(2), ancestors: [])
+    # The physical slots and schema order differ from the requested operation.
+    val batch = ProcessingArrowRecordBatch(schema: root, fields: [half, key],
+        columns: [half_data, key_data], length: 3, validity: all_present(3))
+    val ir = processing_arrow_selection_tile_ir(batch, "key", "weight", 1u32, 1u32, [16384u16], false).unwrap()
+    val out = processing_selection_tile_cpu_copy(ir.scan, ir.left, ir.right, ir.relu).unwrap()
+    assert(out.row_ids == [0, 2] and out.values == [4.0f32, 6.0f32])
+    assert(processing_arrow_read_u32_field(batch, "weight").unwrap_err() == "arrow-record-field-type:weight")
+    assert(processing_arrow_read_u32_field(batch, "absent").unwrap_err() == "arrow-record-field-missing:absent")
+    val duplicate = ProcessingArrowRecordBatch(schema: root, fields: [key, key],
+        columns: [key_data, key_data], length: 3, validity: all_present(3))
+    assert(processing_arrow_read_u32_field(duplicate, "key").unwrap_err() == "arrow-record-ambiguous-field")
+    val nullable_root = schema("", "+s", 2, 2)
+    val bitmap = ProcessingArrowValidity(offset: 3, null_count: 1, bitmap: Some([40u8]))
+    val nullable = ProcessingArrowRecordBatch(schema: nullable_root, fields: [key, half],
+        columns: [key_data, half_data], length: 3, validity: bitmap)
+    val optional_keys = processing_arrow_read_u32_field(nullable, "key").unwrap()
+    assert(optional_keys.values == [1u32, 0u32, 1u32] and optional_keys.present == [true, false, true])
+    val hidden_key = ProcessingArrowPrimitiveSlice(data: key_data.data, offset: 1, length: 3,
+        validity: ProcessingArrowValidity(offset: 1, null_count: 1, bitmap: Some([10u8])), ancestors: [])
+    val hidden = ProcessingArrowRecordBatch(schema: nullable_root, fields: [key, half],
+        columns: [hidden_key, half_data], length: 3, validity: bitmap)
+    assert(processing_arrow_read_u32_field(hidden, "key").unwrap().present == [true, false, true])
+    val missing_key = ProcessingArrowPrimitiveSlice(data: key_data.data, offset: 1, length: 3,
+        validity: ProcessingArrowValidity(offset: 1, null_count: 1, bitmap: Some([12u8])), ancestors: [])
+    val invalid = ProcessingArrowRecordBatch(schema: nullable_root, fields: [key, half],
+        columns: [missing_key, half_data], length: 3, validity: bitmap)
+    assert(processing_arrow_read_u32_field(invalid, "key").unwrap_err() == "arrow-record-unexpected-null:key")
+    val unknown_nulls = ProcessingArrowPrimitiveSlice(data: key_data.data, offset: 1, length: 3,
+        validity: ProcessingArrowValidity(offset: 1, null_count: -1, bitmap: Some([12u8])), ancestors: [])
+    val unknown = ProcessingArrowRecordBatch(schema: nullable_root, fields: [key, half],
+        columns: [unknown_nulls, half_data], length: 3, validity: bitmap)
+    assert(processing_arrow_read_u32_field(unknown, "key").unwrap_err() == "arrow-record-unexpected-null:key")
+    val incorrect_count = ProcessingArrowPrimitiveSlice(data: key_data.data, offset: 1, length: 3,
+        validity: ProcessingArrowValidity(offset: 1, null_count: 0, bitmap: Some([12u8])), ancestors: [])
+    val invalid_count = ProcessingArrowRecordBatch(schema: nullable_root, fields: [key, half],
+        columns: [incorrect_count, half_data], length: 3, validity: bitmap)
+    assert(processing_arrow_read_u32_field(invalid_count, "key").unwrap_err() == "arrow-primitive-null-count-mismatch")
+    val nullable_key = schema("key", "I", 2, 0)
+    val allowed = ProcessingArrowRecordBatch(schema: nullable_root, fields: [nullable_key, half],
+        columns: [missing_key, half_data], length: 3, validity: bitmap)
+    assert(processing_arrow_read_u32_field(allowed, "key").unwrap().present == [false, false, true])
+    assert(processing_arrow_selection_tile_ir(nullable, "key", "weight", 1u32, 1u32, [], false).unwrap_err()
+        == "arrow-record-nullable-field:key")
+    val disguised_null = ProcessingArrowRecordBatch(schema: root, fields: [key, half],
+        columns: [key_data, half_data], length: 3, validity: bitmap)
+    assert(processing_arrow_read_u32_field(disguised_null, "key").unwrap_err() == "arrow-record-unexpected-null:key")
+    assert(processing_arrow_selection_tile_ir(disguised_null, "key", "weight", 1u32, 1u32, [], false).unwrap_err()
+        == "arrow-record-unexpected-null:key")
+    val dictionary = ProcessingArrowFieldSchema(name: "key", format: "I", flags: 0, child_count: 0,
+        has_dictionary: true, has_extension: false)
+    val encoded = ProcessingArrowRecordBatch(schema: root, fields: [dictionary, half],
+        columns: [key_data, half_data], length: 3, validity: all_present(3))
+    assert(processing_arrow_read_u32_field(encoded, "key").unwrap_err() == "arrow-record-field-type:key")
+    val unsupported = ProcessingArrowRecordBatch(schema: root, fields: [schema("key", "I", 1, 0), half],
+        columns: [key_data, half_data], length: 3, validity: all_present(3))
+    assert(processing_arrow_read_u32_field(unsupported, "key").unwrap_err() == "arrow-record-field-type:key")
+
+fn main() -> i64:
+    check_optional_join()
+    check_tile_and_refusals()
+    check_named_batch()
+    print "PASS Arrow named schema, sliced validity, optional join and binary16 SelectionTile"
+    return 0

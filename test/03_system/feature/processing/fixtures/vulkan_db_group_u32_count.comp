@@ -1,0 +1,174 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) buffer GroupWords { uint words[]; };
+layout(push_constant) uniform GroupBounds {
+    uint rows;
+    uint include_missing;
+    uint capacity;
+    uint table_slots;
+    uint phase;
+} bounds;
+
+const uint LANES = 128u;
+const uint INIT = 0u;
+const uint AGGREGATE = 1u;
+const uint PUBLISH_FIRST_ROWS = 2u;
+const uint EMIT = 3u;
+const uint GROUP_OUTPUT_LIMIT = 1u;
+const uint GROUP_INVALID_STATE = 2u;
+
+uint mask_words() { return (bounds.rows + 31u) / 32u; }
+uint table_base() { return bounds.rows + 2u * mask_words(); }
+uint row_map_base() { return table_base() + 4u * (bounds.table_slots + 1u); }
+uint output_base() { return row_map_base() + bounds.rows; }
+uint slot_base(uint slot) { return table_base() + 4u * slot; }
+
+bool present(uint mask, uint row) {
+    return ((words[mask + row / 32u] >> (row % 32u)) & 1u) != 0u;
+}
+
+uint hash_key(uint key) {
+    key = (key ^ (key >> 16u)) * 0x7feb352du;
+    key = (key ^ (key >> 15u)) * 0x846ca68bu;
+    return key ^ (key >> 16u);
+}
+
+void init_state(uint index) {
+    if (index <= bounds.table_slots) {
+        uint address = slot_base(index);
+        words[address] = 0u; // representative row + 1
+        words[address + 1u] = 0xffffffffu; // minimum first row
+        words[address + 2u] = 0u;
+        words[address + 3u] = 0u;
+    }
+    if (index < bounds.rows) {
+        words[row_map_base() + index] = 0u;
+    }
+    if (index == 0u) {
+        words[output_base()] = 0u;
+        words[output_base() + 1u] = 0u;
+    }
+}
+
+void count_row(uint slot, uint row) {
+    uint address = slot_base(slot);
+    atomicMin(words[address + 1u], row);
+    atomicAdd(words[address + 2u], 1u);
+    if (present(bounds.rows + mask_words(), row)) {
+        atomicAdd(words[address + 3u], 1u);
+    }
+}
+
+void aggregate(uint row) {
+    if (row >= bounds.rows) {
+        return;
+    }
+    if (!present(bounds.rows, row)) {
+        if (bounds.include_missing != 0u) {
+            count_row(bounds.table_slots, row);
+        }
+        return;
+    }
+    uint key = words[row];
+    uint slot = hash_key(key) & (bounds.table_slots - 1u);
+    for (uint visited = 0u; visited < bounds.table_slots; ++visited) {
+        uint representative = atomicCompSwap(words[slot_base(slot)], 0u, row + 1u);
+        // The compare uses immutable input, even if the winner has not yet
+        // updated its atomics for the first occurrence and counts.
+        if (representative == 0u || words[representative - 1u] == key) {
+            count_row(slot, row);
+            return;
+        }
+        slot = (slot + 1u) & (bounds.table_slots - 1u);
+    }
+    atomicExchange(words[output_base()], GROUP_INVALID_STATE);
+}
+
+void publish_first_row(uint slot) {
+    if (slot > bounds.table_slots) {
+        return;
+    }
+    uint address = slot_base(slot);
+    uint count = words[address + 2u];
+    if (count == 0u) {
+        return;
+    }
+    uint first = words[address + 1u];
+    if (first >= bounds.rows || count > bounds.rows || words[address + 3u] > count) {
+        atomicExchange(words[output_base()], GROUP_INVALID_STATE);
+        return;
+    }
+    if (atomicCompSwap(words[row_map_base() + first], 0u, slot + 1u) != 0u) {
+        atomicExchange(words[output_base()], GROUP_INVALID_STATE);
+    }
+}
+
+shared uint flags[128];
+shared uint written;
+
+void scan_flags(uint lane, uint value) {
+    flags[lane] = value;
+    barrier();
+    for (uint step = 1u; step < LANES; step <<= 1u) {
+        uint preceding = lane >= step ? flags[lane - step] : 0u;
+        barrier();
+        flags[lane] += preceding;
+        barrier();
+    }
+}
+
+void emit_groups(uint lane) {
+    if (lane == 0u) {
+        written = 0u;
+    }
+    barrier();
+    for (uint start = 0u; start < bounds.rows; start += LANES) {
+        uint row = start + lane;
+        uint mapping = row < bounds.rows ? words[row_map_base() + row] : 0u;
+        uint exists = uint(mapping != 0u);
+        scan_flags(lane, exists);
+        if (exists != 0u) {
+            uint group = written + flags[lane] - 1u;
+            if (group < bounds.capacity) {
+                uint slot = mapping - 1u;
+                uint address = slot_base(slot);
+                uint output_offset = output_base() + 2u + 5u * group;
+                bool key_present = slot != bounds.table_slots;
+                words[output_offset] = key_present ? words[row] : 0u;
+                words[output_offset + 1u] = uint(key_present);
+                words[output_offset + 2u] = row;
+                words[output_offset + 3u] = words[address + 2u];
+                words[output_offset + 4u] = words[address + 3u];
+            }
+        }
+        barrier();
+        if (lane == 0u) {
+            written += flags[LANES - 1u];
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        if (words[output_base()] == 0u && written > bounds.capacity) {
+            words[output_base()] = GROUP_OUTPUT_LIMIT;
+        }
+        words[output_base() + 1u] = written;
+    }
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (bounds.phase == EMIT) {
+        emit_groups(lane);
+        return;
+    }
+    uint group_index = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint index = group_index * LANES + lane;
+    if (bounds.phase == INIT) {
+        init_state(index);
+    } else if (bounds.phase == AGGREGATE) {
+        aggregate(index);
+    } else if (bounds.phase == PUBLISH_FIRST_ROWS) {
+        publish_first_row(index);
+    }
+}

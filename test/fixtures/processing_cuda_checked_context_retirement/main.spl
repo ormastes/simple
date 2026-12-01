@@ -1,0 +1,53 @@
+"""Exercise the real prepared owner with a caller-controlled native destroy reply."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingBinding}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.prepared_backend.{PreparedProcessingExecutor}
+
+extern fn rt_fixture_cuda_destroy_calls(context: i64) -> i64
+
+fn main() -> i32:
+    val binding = ProcessingBinding(session: SosixCapabilityRef(slot: 1u32, generation: 1u32), provider_generation: 1u64)
+    var owner = PreparedProcessingExecutor.create(binding, ProcessingBackendProfile.CudaStrict)
+    if not owner.shutdown():
+        return 1
+    if rt_fixture_cuda_destroy_calls(0x1002) != 0 or rt_fixture_cuda_destroy_calls(0x2002) != 0:
+        return 2
+
+    var live = PreparedProcessingExecutor.create(binding, ProcessingBackendProfile.CudaStrict)
+    live.scan.session.ctx = 0x1002
+    live.scan.session.ref_count = 1
+    live.scan.session.is_initialized = true
+    live.tile.session.ctx = 0x2002
+    live.tile.session.ref_count = 1
+    live.tile.session.is_initialized = true
+    live.tile.session.prepare_tile_outer_product(4, 4)
+    if not live.tile.session.has_prepared_tile_outer_product(4, 4):
+        return 10
+    if live.shutdown():
+        return 3
+    if not live.closed or live.scan.session.ctx != 0 or live.tile.session.ctx != 0x2002:
+        return 4
+    if not live.tile.session.has_prepared_tile_outer_product(4, 4):
+        return 11
+    if rt_fixture_cuda_destroy_calls(0x1002) != 1 or rt_fixture_cuda_destroy_calls(0x2002) != 1:
+        return 5
+    if not live.shutdown() or live.tile.session.ctx != 0:
+        return 6
+    if rt_fixture_cuda_destroy_calls(0x1002) != 1 or rt_fixture_cuda_destroy_calls(0x2002) != 2:
+        return 7
+    if not live.shutdown():
+        return 8
+    if rt_fixture_cuda_destroy_calls(0x1002) != 1 or rt_fixture_cuda_destroy_calls(0x2002) != 2:
+        return 9
+    # Simulate later initialization of this holder on a different context.
+    # Preparing a different shape must not see the old context's module.
+    live.tile.session.ctx = 0x3002
+    live.tile.session.ref_count = 1
+    live.tile.session.is_initialized = true
+    live.tile.session.prepare_tile_outer_product(2, 8)
+    if not live.tile.session.has_prepared_tile_outer_product(2, 8):
+        return 12
+    print("PASS checked Processing CUDA retirement, partial retry and module cache reset")
+    0

@@ -1,0 +1,112 @@
+// Strict nullable selection and binary16 K=1 GEMM in one workgroup dispatch.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) coherent buffer SelectionWords { uint words[]; } tile;
+layout(push_constant, std430) uniform SelectionParameters {
+    uint version;
+    uint rows;
+    uint cols;
+    uint minimum;
+    uint maximum;
+    uint relu;
+} params;
+
+const uint MAX_ROWS = 65536u;
+const uint MAX_COLS = 256u;
+const uint MAX_WORDS = 16777216u;
+shared uint offsets[129];
+
+// Match the strict Tile GEMM's integer widening, including subnormal values
+// and a quieted binary32 NaN payload. The operands form one packed sequence.
+float readHalf(uint packedOperandsWord, uint halfIndex) {
+    uint packed = tile.words[packedOperandsWord + (halfIndex >> 1u)];
+    uint bits = (packed >> (16u * (halfIndex & 1u))) & 0xffffu;
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint fraction = bits & 1023u;
+    if (exponent == 0u) {
+        if (fraction == 0u) {
+            return uintBitsToFloat(sign);
+        }
+        int topBit = findMSB(fraction);
+        uint normalized = fraction << uint(10 - topBit);
+        return uintBitsToFloat(sign | (uint(topBit + 103) << 23u) |
+            ((normalized & 1023u) << 13u));
+    }
+    if (exponent == 31u) {
+        uint payload = fraction == 0u ? 0u : (fraction << 13u) | 0x400000u;
+        return uintBitsToFloat(sign | 0x7f800000u | payload);
+    }
+    return uintBitsToFloat(sign | ((exponent + 112u) << 23u) | (fraction << 13u));
+}
+
+void main() {
+    if (gl_NumWorkGroups != uvec3(1u) || params.version != 2u ||
+        params.rows == 0u || params.rows > MAX_ROWS || params.cols == 0u ||
+        params.cols > MAX_COLS || params.minimum > params.maximum || params.relu > 1u) {
+        return;
+    }
+    uint presenceWords = (params.rows + 31u) >> 5u;
+    uint operandsWord = params.rows + presenceWords;
+    uint countWord = operandsWord + ((params.rows + params.cols + 1u) >> 1u);
+    uint ordinalsWord = countWord + 1u;
+    uint outputWord = ordinalsWord + params.rows;
+    uint capacity = params.rows * params.cols;
+    uint total = outputWord + capacity;
+    if (total > MAX_WORDS || total != uint(tile.words.length())) {
+        return;
+    }
+
+    uint lane = gl_LocalInvocationID.x;
+    uint start = lane * params.rows / 128u;
+    uint end = (lane + 1u) * params.rows / 128u;
+    uint count = 0u;
+    for (uint row = start; row < end; ++row) {
+        uint present = tile.words[params.rows + (row >> 5u)];
+        uint matchWord = 0u;
+        if ((present & (1u << (row & 31u))) != 0u) {
+            uint key = tile.words[row];
+            matchWord = key >= params.minimum && key <= params.maximum ? 1u : 0u;
+        }
+        // Each invocation owns a disjoint contiguous key span and consumes its
+        // original keys exactly once. Reuse that private span for match flags.
+        tile.words[row] = matchWord;
+        count += matchWord;
+    }
+    offsets[lane] = count;
+    barrier();
+    if (lane == 0u) {
+        uint sum = 0u;
+        for (uint owner = 0u; owner < 128u; ++owner) {
+            uint matches = offsets[owner];
+            offsets[owner] = sum;
+            sum += matches;
+        }
+        offsets[128] = sum;
+        tile.words[countWord] = sum;
+    }
+    barrier();
+
+    uint ordinal = offsets[lane];
+    for (uint row = start; row < end; ++row) {
+        if (tile.words[row] != 0u) {
+            tile.words[ordinalsWord + ordinal] = row;
+            ++ordinal;
+        }
+    }
+    memoryBarrierBuffer();
+    barrier();
+    uint cells = offsets[128] * params.cols;
+    for (uint cell = lane; cell < cells; cell += 128u) {
+        uint sourceRow = tile.words[ordinalsWord + cell / params.cols];
+        uint col = cell % params.cols;
+        precise float product = readHalf(operandsWord, sourceRow) * readHalf(operandsWord, params.rows + col);
+        precise float sum = 0.0 + product;
+        if (params.relu != 0u && sum < 0.0) {
+            sum = 0.0;
+        }
+        uint result = floatBitsToUint(sum);
+        tile.words[outputWord + cell] = (result & 0x7fffffffu) == 0u ? 0u : result;
+    }
+}

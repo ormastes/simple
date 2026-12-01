@@ -1,7 +1,7 @@
 use std.common.binary_io.{f32_to_bits}
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
 use std.common.contracts.sosix.processing_execution_v1.{
-    ProcessingObservation, ProcessingTicket, processing_ticket_snapshot, processing_tickets_match
+    ProcessingTakeDisposition, ProcessingObservation, ProcessingTicket, processing_ticket_snapshot, processing_tickets_match
 }
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
 use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
@@ -76,7 +76,24 @@ fn main() -> i32:
         return 20
     if not cpu.observe(changed_ticket).is_err():
         return 21
-    val host = cpu.take_result(saved_cpu_ticket).unwrap()
+    match cpu.take_result_with_disposition(changed_ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return 30
+    if not processing_prepared_binding_matches(cpu_plan, saved_cpu_ticket.binding): return 34
+    if processing_prepared_binding_matches(cpu_plan, changed_ticket.binding): return 35
+    var peer = processing_open_configured_sosix(saved_cpu_ticket.binding.session, 3).unwrap()
+    val peer_plan = peer.prepare(operation).unwrap()
+    if processing_prepared_binding_matches(peer_plan, saved_cpu_ticket.binding): return 36
+    if not peer.submit(cpu_plan).is_err(): return 37
+    val peer_ticket = peer.submit(peer_plan).unwrap()
+    if not processing_prepared_binding_matches(peer_plan, peer_ticket.binding): return 38
+    if not peer.take_result(peer_ticket).is_ok() or not peer.shutdown(): return 39
+    val host = match cpu.take_result_with_disposition(saved_cpu_ticket):
+        case ProcessingTakeDisposition.Consumed(result): result.unwrap()
+        case _: return 31
+    match cpu.take_result_with_disposition(saved_cpu_ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return 32
     if host.origin != ProcessingBackendOrigin.Host or not assert_rows(host):
         return 3
     if host.completion.completion.transferred != 24u64 or not cpu.shutdown():
@@ -94,8 +111,11 @@ fn main() -> i32:
         return 7
     val device_plan = device.prepare(operation).unwrap()
     val device_ticket = device.submit(device_plan).unwrap()
-    if not device.take_result(device_ticket).is_err():
-        return 17
+    match device.take_result_with_disposition(device_ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: return 17
+    if not processing_prepared_binding_matches(device_plan, device_ticket.binding): return 40
+    if processing_prepared_binding_matches(device_plan, saved_cpu_ticket.binding): return 41
     if device_ticket.binding.provider_generation == saved_cpu_ticket.binding.provider_generation:
         return 8
     if not device.observe(saved_cpu_ticket).is_err() or not observe_terminal(device, device_ticket):

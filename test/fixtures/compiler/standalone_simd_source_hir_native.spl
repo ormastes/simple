@@ -1,0 +1,32 @@
+use compiler.common.config.{Logger}
+use compiler.common.attributes.{parse_function_attrs}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+
+fn main() -> i64:
+    val filename = "standalone_simd_fixture.spl"
+    val source = "@simd\nfn enabled() -> i64:\n    1\n@simd(disable)\nfn disabled() -> i64:\n    2\nfn plain() -> i64:\n    3\n"
+    val module = parse_full_frontend(source, filename, "standalone_simd_fixture", Logger(level: 0))
+    if not module.functions.has("enabled") or not module.functions.has("disabled") or not module.functions.has("plain"): return 1
+    val enabled = parse_function_attrs(module.functions["enabled"].attributes)
+    val disabled = parse_function_attrs(module.functions["disabled"].attributes)
+    if not enabled.is_simd or not enabled.simd_enable or enabled.simd_disable: return 2
+    if not disabled.is_simd or not disabled.simd_disable or disabled.simd_enable: return 3
+    if parse_function_attrs(module.functions["plain"].attributes).is_simd: return 4
+    var lowering = HirLowering.with_filename(filename)
+    val hir = lowering.lower_module(module)
+    if lowering.errors.len() != 0: return 5
+    var checked = 0
+    for function in hir.functions.values():
+        if function.name == "enabled":
+            if not function.func_attr.is_simd or not function.func_attr.simd_enable or function.func_attr.simd_disable: return 6
+            checked = checked + 1
+        elif function.name == "disabled":
+            if not function.func_attr.is_simd or not function.func_attr.simd_disable or function.func_attr.simd_enable: return 7
+            checked = checked + 1
+        elif function.name == "plain":
+            if function.func_attr.is_simd: return 8
+            checked = checked + 1
+    if checked != 3: return 9
+    0

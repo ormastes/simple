@@ -1,0 +1,311 @@
+"""CPU-only assertions for optional Tile AOT route admission."""
+
+use std.common.processing.tile_aot_admission_v1.*
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr, processing_tile_gemm_cpu_execute}
+
+fn offered(version: u32 = 1u32, producer: text = "test.producer",
+           target: text = "test.target",
+           operation: ProcessingTileAotOperationV1 = ProcessingTileAotOperationV1.F16F16F32Gemm,
+           layout: ProcessingTileAotLayoutV1 = ProcessingTileAotLayoutV1.CompactRowMajor,
+           numerics: ProcessingTileAotNumericsV1 = ProcessingTileAotNumericsV1.IntegralF32AnyOrder,
+           zero: ProcessingTileAotZeroV1 = ProcessingTileAotZeroV1.CanonicalPositive,
+           max_depth: i64 = 32768, inner_step: i64 = 64,
+           tile_rows: i64 = 128, tile_cols: i64 = 128,
+           max_rows: i64 = 32768, max_cols: i64 = 32768, exact_extents: bool = false,
+           prepared_executor: bool = false) -> ProcessingTileAotCapabilityV1:
+    ProcessingTileAotCapabilityV1(schema_version: version, producer_identity: producer,
+        target_identity: target, operation: operation, layout: layout, numerics: numerics, zero: zero,
+        tile_rows: tile_rows, tile_cols: tile_cols, inner_step: inner_step,
+        max_rows: max_rows, max_cols: max_cols, max_depth: max_depth,
+        exact_extents: exact_extents, prepared_executor: prepared_executor)
+
+fn view(values: [u16], rows: i64, cols: i64) -> ProcessingTileF16View:
+    ProcessingTileF16View(values: values, rows: rows, cols: cols, offset: 0, row_stride: cols)
+
+fn gemm(left: ProcessingTileF16View, right: ProcessingTileF16View,
+        relu: bool = false, inner: i64 = 64) -> ProcessingTileGemmIr:
+    ProcessingTileGemmIr(left: left, right: right,
+        tile_rows: 128, tile_cols: 128, inner_step: inner, relu: relu)
+
+fn accept(ir: ProcessingTileGemmIr, capability: ProcessingTileAotCapabilityV1) -> Result<ProcessingTileAotAdmissionV1, text>:
+    processing_tile_gemm_admit_required_aot_v1(ir, "test.producer", "test.target", Some(capability))
+
+fn refused(result: Result<ProcessingTileAotAdmissionV1, text>, expected: text) -> bool:
+    match result:
+        case Err(reason): reason == expected
+        case Ok(_): false
+
+fn check_routes(ir: ProcessingTileGemmIr) -> bool:
+    if not refused(processing_tile_gemm_admit_required_aot_v1(ir, "test.producer", "test.target", None),
+                   "tile-aot-required-route-unavailable"):
+        return false
+    if not refused(accept(ir, offered(producer: "other.producer")), "tile-aot-required-route-mismatch"):
+        return false
+    if not refused(accept(ir, offered(target: "other.target")), "tile-aot-required-route-mismatch"):
+        return false
+    if not refused(accept(ir, offered(version: 2u32)), "tile-aot-capability-version-unsupported"):
+        return false
+    if not refused(accept(ir, offered(max_depth: 7)), "tile-aot-extent-unsupported"):
+        return false
+    if not refused(accept(ir, offered(operation: ProcessingTileAotOperationV1.Unspecified)),
+                   "tile-aot-operation-unsupported"):
+        return false
+    if not refused(accept(ir, offered(layout: ProcessingTileAotLayoutV1.Unspecified)),
+                   "tile-aot-layout-unsupported"):
+        return false
+    if not refused(accept(ir, offered(numerics: ProcessingTileAotNumericsV1.Unspecified)),
+                   "tile-aot-numerical-contract-unsupported"):
+        return false
+    val wrong_epilogue = gemm(ir.left, ir.right, relu: true)
+    val wrong_schedule = gemm(ir.left, ir.right, inner: 32)
+    if not refused(accept(wrong_epilogue, offered()), "tile-aot-operation-unsupported"):
+        return false
+    if not refused(accept(wrong_schedule, offered()), "tile-aot-schedule-unsupported"):
+        return false
+    val padded = ProcessingTileF16View(values: [0u16, 0x3c00u16], rows: 1, cols: 1,
+        offset: 1, row_stride: 1)
+    refused(accept(gemm(padded, view([0x3c00u16], 1, 1)), offered()), "tile-aot-layout-unsupported")
+
+fn check_numerics() -> bool:
+    val max_i64 = 9223372036854775807i64
+    if processing_tile_aot_f32_bound_v1(max_i64, max_i64, max_i64).is_ok():
+        return false
+    if processing_tile_aot_f32_bound_v1(1, 1, max_i64).is_ok():
+        return false
+    if processing_tile_aot_f32_bound_v1(4096, 4096, 1).unwrap() != 16777216:
+        return false
+    if processing_tile_aot_f32_bound_v1(4096, 4096, 2).is_ok():
+        return false
+    if processing_tile_aot_f32_bound_v1(0, max_i64, max_i64).unwrap() != 0:
+        return false
+
+    val one = view([0x3c00u16], 1, 1)
+    val integral = gemm(view([0x7bffu16], 1, 1), one)
+    if accept(integral, offered()).unwrap().max_abs_partial_sum != 65504:
+        return false
+    for bad in [0x3e00u16, 0x0001u16, 0x7c00u16, 0x7e00u16]:
+        if not refused(accept(gemm(view([bad], 1, 1), one), offered()),
+                       "tile-aot-input-is-not-finite-integral-f16"):
+            return false
+    if not refused(accept(gemm(view([0x8000u16], 1, 1), one), offered()),
+                   "tile-aot-negative-zero-input-unsupported"):
+        return false
+    val zero_product = gemm(view([0u16], 1, 1), view([0xbc00u16], 1, 1))
+    if accept(zero_product, offered()).unwrap().max_abs_partial_sum != 0:
+        return false
+    if not refused(accept(zero_product, offered(zero: ProcessingTileAotZeroV1.Unspecified)),
+                   "tile-aot-positive-zero-contract-required"):
+        return false
+
+    val exact = gemm(view([0x6800u16, 0x3c00u16, 0x6800u16], 1, 3),
+                     view([0x6800u16, 0x3c00u16, 0xe800u16], 3, 1))
+    val reordered = gemm(view([0x6800u16, 0x6800u16, 0x3c00u16], 1, 3),
+                         view([0x6800u16, 0xe800u16, 0x3c00u16], 3, 1))
+    if accept(exact, offered()).unwrap().max_abs_partial_sum != 12582912:
+        return false
+    if processing_tile_gemm_cpu_execute(exact).values[0] != 1.0 or
+        processing_tile_gemm_cpu_execute(reordered).values[0] != 1.0:
+        return false
+
+    # F32 sequential accumulation rounds away the middle 1. Reordering the
+    # cancellation produces 1, so integral operands alone are insufficient.
+    val cancellation = gemm(view([0x6c00u16, 0x3c00u16, 0x6c00u16], 1, 3),
+                            view([0x6c00u16, 0x3c00u16, 0xec00u16], 3, 1))
+    if processing_tile_gemm_cpu_execute(cancellation).values[0] != 0.0:
+        return false
+    refused(accept(cancellation, offered()), "tile-aot-f32-proof-bound-exceeded")
+
+fn cold_error(capability: ProcessingTileAotCapabilityV1?) -> text:
+    match processing_tile_aot_admit_capability_v1("test.producer", "test.target", capability):
+        case Ok(_): ""
+        case Err(error): error
+
+fn check_cold_contracts() -> bool:
+    # No concrete operation is required to admit a well-formed announcement.
+    cold_error(Some(offered())) == "" and
+        cold_error(None) == "tile-aot-required-route-unavailable" and
+        cold_error(Some(offered(target: "other.target"))) == "tile-aot-required-route-mismatch" and
+        cold_error(Some(offered(inner_step: 0))) == "tile-aot-schedule-unsupported" and
+        cold_error(Some(offered(max_depth: 0))) == "tile-aot-extent-unsupported"
+
+fn check_signed_relu_contract() -> bool:
+    val left = view([0x3c00u16, 0x4200u16, 0xc000u16], 3, 1)
+    val right = view([0x4000u16], 1, 1)
+    val request = ProcessingTileGemmIr(left: left, right: right,
+        tile_rows: 64, tile_cols: 64, inner_step: 32, relu: true)
+    val legacy = offered(inner_step: 32, tile_rows: 64, tile_cols: 64)
+    if not refused(accept(request, legacy), "tile-aot-operation-unsupported"):
+        return false
+    val capability = offered(operation: ProcessingTileAotOperationV1.F16F16F32GemmWithRelu,
+        inner_step: 32, tile_rows: 64, tile_cols: 64)
+    if accept(request, capability).unwrap().max_abs_partial_sum != 6:
+        return false
+    val plain = ProcessingTileGemmIr(left: left, right: right,
+        tile_rows: 64, tile_cols: 64, inner_step: 32, relu: false)
+    if not accept(plain, capability).is_ok():
+        return false
+    val relu_values: [f32] = [2.0, 6.0, 0.0]
+    val plain_values: [f32] = [2.0, 6.0, -4.0]
+    processing_tile_gemm_cpu_execute(request).values == relu_values and
+        processing_tile_gemm_cpu_execute(plain).values == plain_values
+
+fn tilelang_offer(producer: text, target: text, max_depth: i64 = 32768,
+        operation: ProcessingTileAotOperationV1 = ProcessingTileAotOperationV1.F16F16F32GemmWithRelu,
+        numerics: ProcessingTileAotNumericsV1 = ProcessingTileAotNumericsV1.OrderedF32Rne) -> ProcessingTileAotCapabilityV1:
+    offered(producer: producer, target: target, operation: operation, numerics: numerics,
+        inner_step: 1, tile_rows: 1, tile_cols: 32, max_depth: max_depth)
+
+fn check_ordered_signed_report() -> bool:
+    val producer = "test.tile-aot.tilelang"
+    val target = "linux-aarch64-cuda-sm121"
+    val artifact = "37b19981ad57b76dfe8df692b40644a6e5e5c75eb39cc5849d5a9393e20bba6a"
+    val abi = "89e7a9acba0978872eaaf6e3d832b580abe7ab0066e32a1b900bf28f35349a42"
+    val evidence = "183f20471ac246d219c592c073bc79f3f1a3575bf173a17a16a4ada706e4e8f6"
+    # Independent SHA-256 from the canonical SDN signed for the qualification addon.
+    val report = "aac1ee371298a0af33ae28ec91b828e6730b2700104a15bbaae1f347a3f87900"
+    val ordered = tilelang_offer(producer, target)
+    if processing_tile_aot_ordered_report_digest_v1(ordered, artifact, abi, evidence).unwrap() != report:
+        return false
+    if not processing_tile_aot_validate_signed_capability_v1(ordered, producer, target,
+            artifact, abi, evidence, report).is_ok():
+        return false
+    if not processing_tile_aot_validate_signed_capability_v1(ordered, producer, target,
+            artifact, abi, evidence, evidence).is_err():
+        return false
+    if not processing_tile_aot_validate_signed_capability_v1(ordered, producer, target,
+            abi, artifact, evidence, report).is_err():
+        return false
+    if not processing_tile_aot_validate_signed_capability_v1(ordered, producer, target,
+            artifact, abi, "", report).is_err():
+        return false
+    if not processing_tile_aot_admit_capability_v1(producer, target, Some(ordered)).is_err():
+        return false
+    val enlarged = tilelang_offer(producer, target, max_depth: 32769)
+    if not processing_tile_aot_validate_signed_capability_v1(enlarged, producer, target,
+            artifact, abi, evidence, report).is_err():
+        return false
+    val plain = tilelang_offer(producer, target, operation: ProcessingTileAotOperationV1.F16F16F32Gemm)
+    if not processing_tile_aot_validate_signed_capability_v1(plain, producer, target,
+            artifact, abi, evidence, report).is_err():
+        return false
+    val other_producer = tilelang_offer("test.tile-aot.cutlass", target)
+    if not processing_tile_aot_validate_signed_capability_v1(other_producer, "test.tile-aot.cutlass", target,
+            artifact, abi, evidence, report).is_err():
+        return false
+    val integral = tilelang_offer(producer, target, numerics: ProcessingTileAotNumericsV1.IntegralF32AnyOrder)
+    if not processing_tile_aot_validate_signed_capability_v1(integral, producer, target,
+            artifact, abi, "", evidence).is_ok():
+        return false
+
+    val request = ProcessingTileGemmIr(
+        left: view([0x3800u16, 0x0001u16, 0x7c00u16, 0x7e00u16, 0x8000u16], 5, 1),
+        right: view([0x4000u16], 1, 1), tile_rows: 1, tile_cols: 32, inner_step: 1, relu: true)
+    if not processing_tile_aot_validate_gemm_request_v1(request, producer, target, ordered).is_ok():
+        return false
+    processing_tile_aot_validate_gemm_request_v1(request, producer, target, integral).is_err()
+
+fn cute_offer(producer: text, target: text, max_rows: i64 = 5, exact_extents: bool = true,
+        numerics: ProcessingTileAotNumericsV1 = ProcessingTileAotNumericsV1.OrderedF32Rne) -> ProcessingTileAotCapabilityV1:
+    offered(producer: producer, target: target,
+        operation: ProcessingTileAotOperationV1.F16F16F32GemmWithRelu,
+        numerics: numerics, inner_step: 1, tile_rows: 1, tile_cols: 128,
+        max_rows: max_rows, max_cols: 3, max_depth: 1, exact_extents: exact_extents)
+
+fn check_exact_extents_report() -> bool:
+    val producer = "test.tile-aot.cute"
+    val target = "linux-aarch64-cuda-sm121a"
+    val artifact = "6b1be07321eafe793298491d5a2944c9c22661015c52f1dd13b41bf3aab40774"
+    val abi = "69e0662562ba2db9081f9ecf9d357fc833bd1394f3fa53bad02787d9a784da2f"
+    val evidence = "0e0d7a4f3261170ba1786f7effbbcb7848d34f80107ca2b073166f0d550b0bc1"
+    val report = "48d50b30d78468c2382b69fcb3c7a86060cd8f74a2743121c355a8ba03bfd3ef"
+    val legacy_abi = "89e7a9acba0978872eaaf6e3d832b580abe7ab0066e32a1b900bf28f35349a42"
+    val exact = cute_offer(producer, target)
+    if processing_tile_aot_ordered_report_digest_v1(exact, artifact, abi, evidence).unwrap() != report:
+        return false
+    if not processing_tile_aot_validate_signed_capability_v1(exact, producer, target,
+            artifact, abi, evidence, report).is_ok():
+        return false
+    if processing_tile_aot_validate_signed_capability_v1(exact, producer, target,
+            artifact, legacy_abi, evidence, report).unwrap_err() != "tile-aot-exact-extent-registry-mismatch":
+        return false
+    val changed_extent = cute_offer(producer, target, max_rows: 4)
+    if processing_tile_aot_validate_signed_capability_v1(changed_extent, producer, target,
+            artifact, abi, evidence, report).unwrap_err() != "tile-aot-capability-report-mismatch":
+        return false
+    val unsigned_variable = cute_offer(producer, target, exact_extents: false,
+        numerics: ProcessingTileAotNumericsV1.IntegralF32AnyOrder)
+    if processing_tile_aot_validate_signed_capability_v1(unsigned_variable, producer, target,
+            artifact, abi, "", report).unwrap_err() != "tile-aot-exact-extent-registry-mismatch":
+        return false
+
+    val left = view([0x3800u16, 0x3c00u16, 0xbc00u16, 0x4000u16, 0u16], 5, 1)
+    val right = view([0x3c00u16, 0x4000u16, 0xc000u16], 1, 3)
+    val request = ProcessingTileGemmIr(left: left, right: right,
+        tile_rows: 1, tile_cols: 128, inner_step: 1, relu: true)
+    if not processing_tile_aot_validate_gemm_request_v1(request, producer, target, exact).is_ok():
+        return false
+    # The prepared CUDA executor invokes this check before accepting a
+    # request. Four rows fit the old maximum and must still be refused.
+    val short_left = view([0x3800u16, 0x3c00u16, 0xbc00u16, 0x4000u16], 4, 1)
+    val wrong_shape = ProcessingTileGemmIr(left: short_left, right: right,
+        tile_rows: 1, tile_cols: 128, inner_step: 1, relu: true)
+    if processing_tile_aot_validate_gemm_request_v1(wrong_shape, producer, target,
+            exact).unwrap_err() != "tile-aot-exact-extent-required":
+        return false
+    val variable = cute_offer(producer, target, exact_extents: false)
+    processing_tile_aot_validate_gemm_request_v1(wrong_shape, producer, target, variable).is_ok()
+
+fn check_prepared_registry(ir: ProcessingTileGemmIr) -> bool:
+    val registry = "ee7640bb0fe12c138b43f0fcb8acaa113b0ce47ebbd1ec10c7e924cece8fef6a"
+    val retired_registry = "164604779c4890b52afbbf755218e8e7b39346ed1152bf235cf482c0eca74008"
+    val legacy_registry = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    val selected = offered(prepared_executor: true)
+    val legacy = offered()
+    val ordered = offered(numerics: ProcessingTileAotNumericsV1.OrderedF32Rne, prepared_executor: true)
+    refused(accept(ir, selected), "tile-aot-prepared-executor-requires-signed-binding") and
+        processing_tile_aot_validate_gemm_request_v1(ir, "test.producer", "test.target", selected).is_ok() and
+        processing_tile_aot_validate_signed_capability_v1(selected, "test.producer", "test.target",
+            "", registry, "", "").is_ok() and
+        processing_tile_aot_validate_signed_capability_v1(legacy, "test.producer", "test.target",
+            "", legacy_registry, "", "").is_ok() and
+        processing_tile_aot_validate_signed_capability_v1(selected, "test.producer", "test.target",
+            "", legacy_registry, "", "").unwrap_err() == "tile-aot-prepared-executor-registry-mismatch" and
+        processing_tile_aot_validate_signed_capability_v1(legacy, "test.producer", "test.target",
+            "", registry, "", "").unwrap_err() == "tile-aot-prepared-executor-registry-mismatch" and
+        processing_tile_aot_validate_signed_capability_v1(selected, "test.producer", "test.target",
+            "", retired_registry, "", "").unwrap_err() == "tile-aot-prepared-executor-registry-retired" and
+        processing_tile_aot_validate_signed_capability_v1(legacy, "test.producer", "test.target",
+            "", retired_registry, "", "").unwrap_err() == "tile-aot-prepared-executor-registry-retired" and
+        processing_tile_aot_validate_signed_capability_v1(ordered, "test.producer", "test.target",
+            "", registry, "", "").unwrap_err() == "tile-aot-prepared-executor-requires-integral-proof"
+
+fn main() -> i32:
+    val bits = [0xc200u16, 0xc000u16, 0xbc00u16, 0u16, 0x3c00u16, 0x4000u16, 0x4200u16]
+    var a: [u16] = []
+    var b: [u16] = []
+    for i in 0..24:
+        a.push(bits[i % 7])
+    for i in 0..64:
+        b.push(bits[(i % 5) + 1])
+    val request = gemm(view(a, 3, 8), view(b, 8, 8))
+    val admitted = accept(request, offered()).unwrap()
+    if admitted.producer_identity != "test.producer" or admitted.target_identity != "test.target" or
+        admitted.max_abs_partial_sum != 48:
+        return 1
+    if not check_routes(request):
+        return 2
+    if not check_numerics():
+        return 3
+    if not check_cold_contracts():
+        return 4
+    if not check_signed_relu_contract():
+        return 5
+    if not check_ordered_signed_report():
+        return 6
+    if not check_exact_extents_report():
+        return 7
+    val prepared_registry_request = gemm(view([0x3c00u16], 1, 1), view([0xbc00u16], 1, 1))
+    if not check_prepared_registry(prepared_registry_request):
+        return 8
+    print("PASS cold Tile AOT capability and per-operation exact numerical admission")
+    0

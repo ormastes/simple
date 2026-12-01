@@ -1,0 +1,112 @@
+// Compact binary16 words, optional compact participation bits, and dense FP32 output.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) buffer TilePrefixWords { uint words[]; } tile;
+layout(push_constant, std430) uniform TilePrefixParameters {
+    uint rows;
+    uint columns;
+    uint validRows;
+    uint validColumns;
+    uint flags;
+    uint packedWords;
+    uint outputWord;
+} params;
+
+const uint HAS_MASK = 1u;
+const uint HAS_SEGMENTS = 4u;
+const uint SELECT_MINIMUM = 2u;
+const uint ABSENT = 0xffffffffu;
+const uint CANONICAL_NAN = 0x7fc00000u;
+const uint STORAGE_WORD_LIMIT = 16777216u;
+
+uint bitmapWords(uint elements, uint flag) {
+    return (params.flags & flag) != 0u ? (elements + 31u) / 32u : 0u;
+}
+
+bool bitmapBit(uint base, uint index) {
+    uint word = tile.words[base + index / 32u];
+    return ((word >> (index % 32u)) & 1u) != 0u;
+}
+
+uint readHalfBits(uint index) {
+    uint word = tile.words[index / 2u];
+    return (word >> (16u * (index % 2u))) & 0xffffu;
+}
+
+// Exact conversion using integer fields, including half subnormals and zeros.
+uint widenHalf(uint bits) {
+    uint sign = (bits & 0x8000u) << 16u;
+    uint exponent = (bits >> 10u) & 31u;
+    uint fraction = bits & 1023u;
+    if (exponent == 0u) {
+        if (fraction == 0u) {
+            return sign;
+        }
+        int topBit = findMSB(fraction);
+        uint normalized = fraction << uint(10 - topBit);
+        return sign | (uint(topBit + 103) << 23u) | ((normalized & 1023u) << 13u);
+    }
+    if (exponent == 31u) {
+        return fraction == 0u ? sign | 0x7f800000u : CANONICAL_NAN;
+    }
+    return sign | ((exponent + 112u) << 23u) | (fraction << 13u);
+}
+
+// Strict numeric order, including the equal -0/+0 case.
+bool preferred(uint candidate, uint carry, bool selectMinimum) {
+    const uint sign = 0x80000000u;
+    if (((candidate | carry) & ~sign) == 0u) return false;
+    uint left = (candidate & sign) != 0u ? ~candidate : candidate ^ sign;
+    uint right = (carry & sign) != 0u ? ~carry : carry ^ sign;
+    return selectMinimum ? left < right : left > right;
+}
+
+bool validPacket() {
+    if (params.rows == 0u || params.columns == 0u || params.rows > 65536u || params.columns > 4096u ||
+        params.validRows > params.rows || params.validColumns > params.columns ||
+        (params.flags & ~(HAS_MASK | SELECT_MINIMUM | HAS_SEGMENTS)) != 0u) {
+        return false;
+    }
+    uint valid = params.validRows * params.validColumns;
+    uint halfWords = (valid + 1u) / 2u;
+    uint bitmapTotal = bitmapWords(valid, HAS_MASK) + bitmapWords(valid, HAS_SEGMENTS);
+    return params.packedWords == halfWords && params.outputWord == halfWords + bitmapTotal &&
+        params.outputWord <= STORAGE_WORD_LIMIT &&
+        params.rows * params.columns <= STORAGE_WORD_LIMIT - params.outputWord &&
+        params.outputWord + params.rows * params.columns <= uint(tile.words.length());
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= params.rows || !validPacket()) {
+        return;
+    }
+    uint outputRow = params.outputWord + row * params.columns;
+    uint validRow = row * params.validColumns;
+    uint segmentWord = params.packedWords + bitmapWords(params.validRows * params.validColumns, HAS_MASK);
+    bool selectMinimum = (params.flags & SELECT_MINIMUM) != 0u;
+    uint carry = ABSENT;
+    for (uint col = 0u; col < params.columns; ++col) {
+        uint outputIndex = outputRow + col;
+        if (row >= params.validRows || col >= params.validColumns) {
+            tile.words[outputIndex] = ABSENT;
+            continue;
+        }
+        uint index = validRow + col;
+        if ((params.flags & HAS_SEGMENTS) != 0u && bitmapBit(segmentWord, index)) {
+            carry = ABSENT;
+        }
+        if ((params.flags & HAS_MASK) != 0u && !bitmapBit(params.packedWords, index)) {
+            tile.words[outputIndex] = ABSENT;
+            continue;
+        }
+        if (carry != CANONICAL_NAN) {
+            uint next = widenHalf(readHalfBits(index));
+            if (carry == ABSENT || next == CANONICAL_NAN || preferred(next, carry, selectMinimum)) {
+                carry = next;
+            }
+        }
+        tile.words[outputIndex] = carry;
+    }
+}

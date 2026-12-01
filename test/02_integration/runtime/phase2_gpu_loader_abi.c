@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <assert.h>
+#include "simple_gpu_provider_abi_v1.h"
 
 #if defined(TEST_CUDA_PROVIDER) || defined(TEST_VULKAN_PROVIDER)
 #ifndef TEST_PROVIDER_ABI
@@ -18,6 +19,43 @@ int64_t rt_cuda_provider_device_count(void) { return 1; }
 int64_t rt_cuda_init(void) { return 0; }
 int64_t rt_cuda_device_get(int64_t ordinal) { return ordinal == 2 ? 41 : -99; }
 int64_t rt_cuda_device_identity(int64_t device) { return device == 41 ? 901 : 0; }
+static _Thread_local int64_t fixture_current_context;
+#ifdef TEST_CUDA_SNAPSHOT
+int64_t rt_cuda_processing_device_snapshot_v1(int64_t ordinal, int64_t output, int64_t size) {
+    if (ordinal != 2 || output <= 0 || size != 64) return -1;
+    uint8_t *packet = (uint8_t *)(intptr_t)output;
+    static const uint64_t words[] = {901, 13000, 121, 1024, 3, UINT64_C(1) << 34};
+    memset(packet, 0, 64);
+    packet[0] = 0xa5;
+    packet[15] = 0x5a;
+    for (unsigned word = 0; word < 6; word++)
+        for (unsigned byte = 0; byte < 8; byte++)
+            packet[16 + word * 8 + byte] = (uint8_t)(words[word] >> (8 * byte));
+    return 0;
+}
+
+int64_t simple_cuda_processing_buffer_attempt_v1(int64_t ordinal, int64_t bytes,
+        SimpleCudaProcessingBufferAttemptV1 *attempt) {
+    if (attempt->uuid[0] != 0xa5 || attempt->uuid[15] != 0x5a) return -91;
+    if (bytes != 0) {
+        if (ordinal != 2 || attempt->context || attempt->allocation || fixture_current_context) return -92;
+        if (bytes == 4096) return 0;
+        if (bytes != 8192) return -93;
+        attempt->context = 143;
+        attempt->allocation = 43;
+        fixture_current_context = 143;
+        return -94;
+    }
+    if (attempt->context != 143 || fixture_current_context != 143) return -95;
+    if (attempt->allocation == 43) {
+        attempt->allocation = 0;
+        return -96;
+    }
+    attempt->context = 0;
+    fixture_current_context = 0;
+    return 0;
+}
+#endif
 int64_t rt_cuda_ctx_create(int64_t device) { return device == 41 ? 42 : -99; }
 int64_t rt_cuda_ctx_destroy(int64_t ctx) { return ctx == 42 ? 0 : -99; }
 int64_t rt_cuda_mem_alloc(int64_t count) { return count == 3 ? 43 : -99; }
@@ -47,8 +85,12 @@ int64_t rt_cuda_launch_kernel_name(int64_t module, int64_t name, int64_t length,
         gx == 1 && gy == 2 && gz == 3 && bx == 4 && by == 5 && bz == 6 && args == 47 ? 0 : -99;
 }
 int64_t rt_cuda_device_compute_capability(int64_t device) { return device == 41 ? 80 : -99; }
-int64_t rt_cuda_ctx_set_current(int64_t ctx) { return ctx == 42 ? 0 : -99; }
-int64_t rt_cuda_ctx_synchronize(void) { return 0; }
+int64_t rt_cuda_ctx_set_current(int64_t ctx) {
+    if (ctx != 42) return -99;
+    fixture_current_context = ctx;
+    return 0;
+}
+int64_t rt_cuda_ctx_synchronize(void) { return fixture_current_context == 42 ? 0 : -99; }
 int64_t rt_cuda_memcpy_dtod(int64_t dst, int64_t src, int64_t len) { return dst == 43 && src == 44 && len == 3 ? 0 : -99; }
 int64_t rt_cuda_memset(int64_t dst, int64_t byte, int64_t len) { return dst == 43 && byte == 7 && len == 3 ? 0 : -99; }
 int64_t rt_cuda_module_load(const uint8_t *path, uint64_t len) { return len == 3 && memcmp(path, "abc", 3) == 0 ? 46 : -99; }
@@ -111,9 +153,21 @@ REQUIRED(rt_vulkan_destroy_swapchain)
 #endif
 #else
 #include "runtime.h"
+#ifdef TEST_CUDA_PROBE_THREAD_FAILURE
+#include <errno.h>
+#include <pthread.h>
+static int reject_probe_thread;
+int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attributes,
+        void *(*start)(void *), void *argument) {
+    if (reject_probe_thread) return EAGAIN;
+    return __real_pthread_create(id, attributes, start, argument);
+}
+#endif
 int64_t rt_cuda_init(void);
 int64_t rt_cuda_device_get(int64_t);
 int64_t rt_cuda_device_identity(int64_t);
+int64_t rt_cuda_processing_device_snapshot_v1(int64_t,int64_t,int64_t);
 const char *rt_cuda_device_name(int64_t);
 int64_t rt_cuda_ctx_create(int64_t);
 int64_t rt_cuda_ctx_destroy(int64_t);
@@ -144,17 +198,96 @@ int64_t rt_vulkan_compile_spirv_array(int64_t);
 int64_t rt_vulkan_copy_to_buffer(int64_t,int64_t,int64_t);
 int64_t rt_vulkan_copy_to_buffer_array(int64_t,int64_t,int64_t,int64_t);
 
+static void check_cuda_snapshot(int snapshot) {
+    uint8_t packet[64];
+    memset(packet, 0xbb, sizeof(packet));
+    assert(rt_cuda_processing_device_snapshot_v1(2, (int64_t)(intptr_t)packet, sizeof(packet) - 1)
+           == (snapshot ? -1 : -3));
+    for (unsigned i = 0; i < sizeof(packet); i++) assert(packet[i] == 0xbb);
+    assert(rt_cuda_processing_device_snapshot_v1(2, (int64_t)(intptr_t)packet, sizeof(packet))
+           == (snapshot ? 0 : -3));
+    if (snapshot) {
+        assert(packet[0] == 0xa5 && packet[15] == 0x5a);
+        assert(packet[16] == 0x85 && packet[17] == 0x03);
+        assert(packet[24] == 0xc8 && packet[25] == 0x32);
+        assert(packet[32] == 121 && packet[40] == 0 && packet[41] == 4);
+        assert(packet[48] == 3 && packet[60] == 4);
+    } else {
+        for (unsigned i = 0; i < sizeof(packet); i++) assert(packet[i] == 0xbb);
+    }
+}
+
+static void check_cuda_buffer_probe(int snapshot) {
+    uint8_t probe[24] = {0};
+    uint64_t token = 0;
+    int64_t probe_address = (int64_t)(intptr_t)probe;
+    probe[0] = 0xa5;
+    probe[15] = 0x5a;
+    if (snapshot) assert(rt_cuda_ctx_set_current(42) == 0);
+#ifdef TEST_CUDA_PROBE_THREAD_FAILURE
+    if (snapshot) {
+        reject_probe_thread = 1;
+        assert(rt_cuda_processing_buffer_probe_begin_v1(2, 4096, probe_address, sizeof(probe)) == -1);
+        reject_probe_thread = 0;
+        memcpy(&token, probe + 16, sizeof(token));
+        assert(token == 0 && rt_cuda_ctx_synchronize() == 0);
+        assert(rt_gpu_provider_unload(1) == 1);
+        assert(rt_cuda_ctx_set_current(42) == 0);
+    }
+#endif
+    assert(rt_cuda_processing_buffer_probe_begin_v1(2, 0, probe_address, sizeof(probe)) == -1);
+    assert(rt_cuda_processing_buffer_probe_begin_v1(2, 4096, probe_address, sizeof(probe))
+           == (snapshot ? 0 : -3));
+    memcpy(&token, probe + 16, sizeof(token));
+    assert(token == 0);
+    if (snapshot) {
+        assert(rt_cuda_ctx_synchronize() == 0);
+        assert(rt_cuda_processing_buffer_probe_begin_v1(2, 8192, probe_address, sizeof(probe)) == -94);
+        assert(rt_cuda_ctx_synchronize() == 0);
+        memcpy(&token, probe + 16, sizeof(token));
+        assert(token != 0 && rt_gpu_provider_unload(1) == 0);
+        assert(rt_cuda_processing_buffer_probe_begin_v1(2, 4096, probe_address, sizeof(probe)) == -1);
+        assert(rt_cuda_processing_buffer_probe_drain_v1(probe_address, sizeof(probe)) == -96);
+        assert(rt_cuda_ctx_synchronize() == 0);
+        assert(rt_gpu_provider_unload(1) == 0);
+        assert(rt_cuda_processing_buffer_probe_drain_v1(probe_address, sizeof(probe)) == 0);
+        assert(rt_cuda_ctx_synchronize() == 0);
+        memcpy(&token, probe + 16, sizeof(token));
+        assert(token == 0);
+        assert(rt_cuda_processing_buffer_probe_drain_v1(probe_address, sizeof(probe)) == -1);
+    }
+}
+
+#ifdef TEST_CUDA_SNAPSHOT_LOADER
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    assert(setenv("SIMPLE_CUDA_PROVIDER_PATH", argv[1], 1) == 0);
+    int snapshot = strcmp(argv[2], "snapshot") == 0;
+    int good = snapshot || strcmp(argv[2], "legacy") == 0;
+    assert(good || strcmp(argv[2], "absent") == 0 || strcmp(argv[2], "rejected") == 0);
+    assert(rt_cuda_init() == (good ? 0 : 3));
+    check_cuda_snapshot(snapshot);
+    check_cuda_buffer_probe(snapshot);
+    assert(rt_gpu_provider_unload(1) == 1);
+    puts(snapshot ? "phase2-gpu-loader: CUDA snapshot forwarded PASS" :
+                    "phase2-gpu-loader: legacy CUDA snapshot unavailable PASS");
+    return 0;
+}
+#else
 int main(int argc, char **argv) {
     assert(argc == 4);
     assert(setenv("SIMPLE_CUDA_PROVIDER_PATH", argv[1], 1) == 0);
     assert(setenv("SIMPLE_VULKAN_PROVIDER_PATH", argv[2], 1) == 0);
-    int good = strcmp(argv[3], "good") == 0;
+    int snapshot = strcmp(argv[3], "snapshot") == 0;
+    int good = strcmp(argv[3], "good") == 0 || snapshot;
     SplArray *array = rt_array_new(3);
     for (int i = 0; i < 3; i++) rt_array_push(array, rt_value_int('a' + i));
     int64_t a = (int64_t)(intptr_t)array;
     assert(rt_cuda_init() == (good ? 0 : 3));
     assert(rt_cuda_device_get(2) == (good ? 41 : -3));
     assert(rt_cuda_device_identity(41) == (good ? 901 : 0));
+    check_cuda_snapshot(snapshot);
+    check_cuda_buffer_probe(snapshot);
     const char *name = rt_cuda_device_name(41);
     assert(strcmp(name, good ? "fixture-cuda" : "No CUDA") == 0);
     assert(rt_cuda_ctx_create(41) == (good ? 42 : -3));
@@ -227,4 +360,5 @@ int main(int argc, char **argv) {
     puts(good ? "phase2-gpu-loader: provider forwarding PASS" : "phase2-gpu-loader: unavailable PASS");
     return 0;
 }
+#endif
 #endif

@@ -1,0 +1,71 @@
+"""Inclusive ordered FP32 Tile prefixes with independent geometry and holes."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileF32RowPrefix, ProcessingTileLoadedF16, ProcessingTileValidityMask
+}
+
+fn bits_match(result: ProcessingTileF32RowPrefix, expected: [u32?]) -> bool:
+    if result.values.len() != expected.len(): return false
+    for i in 0..expected.len():
+        val actual = result.values[i]
+        val wanted = expected[i]
+        val present = wanted.is_some()
+        if actual.is_some() != present: return false
+        if present:
+            if f32_to_bits(actual.unwrap()) != wanted.unwrap(): return false
+    true
+
+fn main() -> i64:
+    val poison = 0x7c00u16
+    val source = ProcessingTileF16View(values: [
+        poison,
+        0x8000u16, 0xfc09u16, 0x8000u16, 0u16, 0x4000u16, poison,
+        0x7bffu16, 1u16, 0xfbffu16, 0x3c00u16, 0x4000u16
+    ], rows: 2, cols: 5, offset: 1, row_stride: 6)
+    val tile = source.load_tile_cpu(0, 0, 3, 6, pad: 0xfc09u16).unwrap()
+    val participating = [
+        true, false, true, true, true, true,
+        true, true, true, false, true, true,
+        true, true, true, true, true, true
+    ]
+    val result = tile.row_prefix_sum_cpu(Some(participating)).unwrap()
+    val geometry = result.geometry
+    if geometry.rows != 3 or geometry.cols != 6 or geometry.valid_rows != 2 or geometry.valid_cols != 5: return 1
+    if not bits_match(result, [
+        Some(0x80000000u32), None, Some(0x80000000u32), Some(0u32), Some(0x40000000u32), None,
+        Some(0x477fe000u32), Some(0x477fe000u32), Some(0u32), None, Some(0x40000000u32), None,
+        None, None, None, None, None, None
+    ]): return 2
+
+    val dense = tile.row_prefix_sum_cpu().unwrap()
+    if not bits_match(dense, [
+        Some(0x80000000u32), Some(0x7fc00000u32), Some(0x7fc00000u32), Some(0x7fc00000u32), Some(0x7fc00000u32), None,
+        Some(0x477fe000u32), Some(0x477fe000u32), Some(0u32), Some(0x3f800000u32), Some(0x40400000u32), None,
+        None, None, None, None, None, None
+    ]): return 3
+
+    val nonfinite = ProcessingTileF16View(values: [
+        0x7c00u16, 0x7e01u16, 0xfc00u16, 0x3c00u16,
+        0xfc00u16, 0x8000u16, 0xfc03u16, 0u16
+    ], rows: 2, cols: 4, offset: 0, row_stride: 4).load_tile_cpu(0, 0, 2, 4, pad: 0u16).unwrap()
+    val sparse = nonfinite.row_prefix_sum_cpu(Some([true, false, true, true, false, true, true, true])).unwrap()
+    if not bits_match(sparse, [
+        Some(0x7f800000u32), None, Some(0x7fc00000u32), Some(0x7fc00000u32),
+        None, Some(0x80000000u32), Some(0x7fc00000u32), Some(0x7fc00000u32)
+    ]): return 4
+    val absent = nonfinite.row_prefix_sum_cpu(Some([false, false, false, false, false, false, false, false])).unwrap()
+    if not bits_match(absent, [None, None, None, None, None, None, None, None]): return 5
+
+    if tile.row_prefix_sum_cpu(Some([true])).unwrap_err() != "tile-row-prefix-invalid-participation": return 6
+    val malformed = ProcessingTileLoadedF16(values: [], validity: ProcessingTileValidityMask(
+        rows: 1, cols: 1, valid_rows: 1, valid_cols: 1))
+    if malformed.row_prefix_sum_cpu().unwrap_err() != "tile-row-prefix-invalid-input": return 7
+    val empty = source.load_tile_cpu(0, 0, 0, 6, pad: poison).unwrap().row_prefix_sum_cpu(Some([])).unwrap()
+    if empty.geometry.rows != 0 or empty.geometry.cols != 6 or empty.values.len() != 0: return 8
+    val no_columns = ProcessingTileLoadedF16(values: [], validity: ProcessingTileValidityMask(
+        rows: 0x7fffffffffffffff, cols: 0, valid_rows: 0, valid_cols: 0))
+    val zero = no_columns.row_prefix_sum_cpu().unwrap()
+    if zero.geometry.rows != 0x7fffffffffffffff or zero.values.len() != 0: return 9
+    print("PASS ordered CPU Tile row prefixes, interior masks and exact FP32 bits")
+    0

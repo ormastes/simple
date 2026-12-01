@@ -1,0 +1,156 @@
+"""Execute one unchanged Selection-to-Tile source under both Vulkan placements."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.selection_tile_ir.{
+    ProcessingSelectionTileIr, ProcessingSelectionTileOutput,
+    processing_selection_tile_cpu_copy, processing_selection_tile_logical_bytes
+}
+use std.common.processing.tile_ir.{
+    ProcessingTileLoadedF16, ProcessingTileValidityMask, ProcessingTileRowPrefixIr,
+    ProcessingTileRowPrefixKind
+}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    PreparedSosixPlan, ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.processing.selection_tile_placement.{processing_selection_tile_resident_preferred}
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket) -> Result<ProcessingSosixResult, text>:
+    for attempt in 0..200000:
+        match ready.observe(ticket):
+            case Ok(ProcessingObservation.Pending): pass
+            case Ok(ProcessingObservation.Terminal(receipt)):
+                if not processing_tickets_match(receipt.ticket, ticket):
+                    return Err("selection-tile-ticket-mismatch")
+                return ready.take_result(ticket)
+            case Ok(ProcessingObservation.Unknown): return Err("selection-tile-completion-unknown")
+            case Err(reason): return Err(reason)
+    Err("selection-tile-completion-timeout")
+
+fn check_output(result: ProcessingSosixResult, oracle: ProcessingSelectionTileOutput):
+    assert(result.completion.completion.transferred == processing_selection_tile_logical_bytes(oracle))
+    match result.output:
+        case ProcessingCpuOutput.SelectionTile(actual):
+            assert(actual.row_ids == oracle.row_ids and actual.cols == oracle.cols)
+            assert(actual.values.len() == oracle.values.len())
+            for lane in 0..actual.values.len():
+                assert(f32_to_bits(actual.values[lane]) == f32_to_bits(oracle.values[lane]))
+        case _: assert(false)
+
+fn main() -> i64:
+    if not vulkan_init():
+        print("Configured Vulkan Selection-to-Tile initialization failed")
+        return 1
+    val device = vulkan_get_device()
+    val selected_identity = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(device)
+    val identity = match selected_identity:
+        case Ok(value): value
+        case Err(reason):
+            print("Configured Vulkan Selection-to-Tile selected-device identity failed: {reason}")
+            assert(vulkan_shutdown())
+            return 1
+    val session = SosixCapabilityRef(slot: 54u32, generation: 1u32)
+    val owner = processing_open_configured_sosix(session, 6u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    var keys: [u32] = [5u32, 11u32, 6u32, 7u32, 9u32]
+    var left: [u16] = [0x3c00u16, 0x7e01u16, 0xc000u16, 0x8000u16, 0x4200u16]
+    var right: [u16] = [0x4200u16, 0xc000u16, 0u16]
+    val scan = processing_ir_db_filter_u32(keys, 5u32, 7u32)
+    val oracle = processing_selection_tile_cpu_copy(scan, left, right, true).unwrap()
+    val operation = ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+        scan: scan, left: left, right: right, relu: true))
+    val placed = owner.prepare(operation).unwrap()
+    match placed:
+        case PreparedSosixPlan.VulkanSelectionTile(plan):
+            assert(plan.resident == processing_selection_tile_resident_preferred())
+        case _: assert(false)
+    val plan = ready.prepare(operation).unwrap()
+    keys[0] = 11u32
+    left[2] = 0u16
+    right[0] = 0u16
+    val ticket = ready.submit(plan).unwrap()
+    assert(ticket.operation.slot == 6u32 and ticket.operation.generation == 1u32)
+    assert(ready.take_result(ticket).is_err())
+    val result = finish(ready, ticket).unwrap()
+    assert(result.origin == ProcessingBackendOrigin.Vulkan)
+    assert(result.device_readback_bytes.unwrap() == 52u64)
+    val transfers = result.selection_tile_transfers.unwrap()
+    assert(transfers.final_tile_readback_bytes == 36u64)
+    if processing_selection_tile_resident_preferred():
+        assert(transfers.intermediate_readback_bytes == 0u64 and transfers.intermediate_upload_bytes == 0u64)
+        assert(transfers.final_scan_readback_bytes == 16u64)
+    else:
+        assert(transfers.intermediate_readback_bytes == 16u64 and transfers.intermediate_upload_bytes == 8u64)
+        assert(transfers.final_scan_readback_bytes == 0u64)
+    match result.device:
+        case ProcessingDeviceEvidence.Vulkan(evidence):
+            assert(evidence.device_uuid == identity.device_uuid and evidence.driver_uuid == identity.driver_uuid)
+        case _: assert(false)
+    check_output(result, oracle)
+    assert(ready.take_result(ticket).is_err())
+
+    # The same ring must still admit a segmented prefix after retiring SelectionTile.
+    val tile = ProcessingTileLoadedF16(values: [0x3c00u16, 0x4000u16, 0x4200u16],
+        validity: ProcessingTileValidityMask(rows: 1, cols: 3, valid_rows: 1, valid_cols: 3))
+    val prefix = ProcessingCpuOperation.TileRowPrefix(ProcessingTileRowPrefixIr(tile: tile,
+        participating: None, kind: ProcessingTileRowPrefixKind.Sum, segment_starts: Some([false, true, false])))
+    val prefix_ticket = ready.submit(ready.prepare(prefix).unwrap()).unwrap()
+    val prefix_result = finish(ready, prefix_ticket).unwrap()
+    assert(prefix_result.origin == ProcessingBackendOrigin.Vulkan)
+    match prefix_result.output:
+        case ProcessingCpuOutput.TileRowPrefix(result):
+            assert(result.values == [Some(1.0f32), Some(2.0f32), Some(5.0f32)])
+        case _: assert(false)
+    assert(ready.take_result(ticket).is_err())
+
+    val no_width_scan = processing_ir_db_filter_u32([1u32, 2u32], 2u32, 2u32)
+    val no_width_left = [0x3c00u16, 0x4000u16]
+    val no_width = ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+        scan: no_width_scan, left: no_width_left, right: [], relu: false))
+    val no_width_ticket = ready.submit(ready.prepare(no_width).unwrap()).unwrap()
+    val no_width_result = finish(ready, no_width_ticket).unwrap()
+    assert(no_width_result.origin == ProcessingBackendOrigin.Vulkan)
+    assert(no_width_result.device_readback_bytes.unwrap() == 8u64)
+    check_output(no_width_result, processing_selection_tile_cpu_copy(no_width_scan, no_width_left, [], false).unwrap())
+
+    val empty_scan = processing_ir_db_filter_u32([], 1u32, 1u32)
+    val empty = ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+        scan: empty_scan, left: [], right: [0x3c00u16], relu: false))
+    val empty_ticket = ready.submit(ready.prepare(empty).unwrap()).unwrap()
+    val empty_result = finish(ready, empty_ticket).unwrap()
+    assert(empty_result.origin == ProcessingBackendOrigin.NoWork and empty_result.device_readback_bytes.unwrap() == 0u64)
+    assert(empty_result.selection_tile_transfers.is_none())
+    check_output(empty_result, processing_selection_tile_cpu_copy(empty_scan, [], [0x3c00u16], false).unwrap())
+    # The preference must keep the broader canonical input envelope usable.
+    var wide_right: [u16] = []
+    for column in 0..257:
+        wide_right.push(0x3c00u16)
+    val wide_scan = processing_ir_db_filter_u32([1u32], 1u32, 1u32)
+    val wide_left = [0x4000u16]
+    val wide = ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+        scan: wide_scan, left: wide_left, right: wide_right, relu: false))
+    match owner.prepare(wide).unwrap():
+        case PreparedSosixPlan.VulkanSelectionTile(wide_plan): assert(not wide_plan.resident)
+        case _: assert(false)
+    val wide_ticket = ready.submit(ready.prepare(wide).unwrap()).unwrap()
+    val wide_result = finish(ready, wide_ticket).unwrap()
+    assert(wide_result.origin == ProcessingBackendOrigin.Vulkan)
+    assert(wide_result.device_readback_bytes.unwrap() == 1036u64)
+    val fallback_transfers = wide_result.selection_tile_transfers.unwrap()
+    assert(fallback_transfers.intermediate_readback_bytes == 8u64 and fallback_transfers.intermediate_upload_bytes == 4u64)
+    assert(fallback_transfers.final_scan_readback_bytes == 0u64 and fallback_transfers.final_tile_readback_bytes == 1028u64)
+    check_output(wide_result, processing_selection_tile_cpu_copy(wide_scan, wide_left, wide_right, false).unwrap())
+
+    assert(control.revoke() and owner.shutdown() and vulkan_shutdown())
+    print("PASS configured Vulkan Selection-to-Tile placement")
+    0

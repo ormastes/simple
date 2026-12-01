@@ -1,0 +1,112 @@
+"""Authored optional U32 projection submitted through a ready CPU SOSIX scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_reduce.{
+    ProcessingU32Reduction, processing_submit_u32_reduction_query_ready as reduce
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+struct Measurement:
+    value: u32?
+
+struct Reading:
+    measurement: Measurement
+    value: u32?
+    category: u32
+
+var order: i64 = 0
+
+fn observe_scope(operations: ProcessingReadyOperationsV1) -> ProcessingReadyOperationsV1:
+    order = order * 10 + 1
+    operations
+
+fn make_batch() -> [Reading]:
+    order = order * 10 + 2
+    [Reading(measurement: Measurement(value: Some(99u32)), value: Some(0xffffffffu32), category: 9u32), Reading(measurement: Measurement(value: Some(7u32)), value: None, category: 2u32),
+        Reading(measurement: Measurement(value: None), value: Some(0xffffffffu32), category: 4u32), Reading(measurement: Measurement(value: Some(88u32)), value: Some(0u32), category: 1u32)]
+
+fn projected(rows: [Reading]) -> [u32?]:
+    rows[.value]
+
+fn submit_batch(operations: ProcessingReadyOperationsV1) -> Result<ProcessingU32Reduction, text>:
+    reduce(observe_scope(operations), make_batch(), projected)
+
+fn projected_in_range(rows: [Reading]) -> [u32?]:
+    rows[(.category >= 2u32) and (.category <= 4u32)][.measurement.value]
+
+fn submit_filtered(operations: ProcessingReadyOperationsV1) -> Result<ProcessingU32Reduction, text>:
+    reduce(observe_scope(operations), make_batch(), projected_in_range)
+
+fn submit_inline(operations: ProcessingReadyOperationsV1) -> Result<ProcessingU32Reduction, text>:
+    reduce(observe_scope(operations), make_batch(), fn(rows: [Reading]): rows[.value])
+
+fn submit_empty(operations: ProcessingReadyOperationsV1) -> Result<ProcessingU32Reduction, text>:
+    val rows: [Reading] = []
+    val submitted = reduce(operations, rows, projected)
+    submitted
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 35u32, generation: 1u32)
+    var owner = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CpuReference, 3u32).unwrap()
+    val ready = processing_ready_direct_v1(owner).unwrap()
+    var stage = submit_batch(ready.operations).unwrap()
+    if order != 12: return 1
+    val ticket = stage.ticket()
+    if ticket.operation.generation != 1u32: return 2
+    match stage.observe():
+        case Ok(ProcessingObservation.Terminal(receipt)):
+            if not processing_tickets_match(receipt.ticket, ticket): return 3
+        case _: return 3
+    val result = stage.take().unwrap()
+    if not processing_tickets_match(result.completion.ticket, ticket) or result.origin != ProcessingBackendOrigin.Host:
+        return 4
+    if result.completion.completion.transferred != 32u64 or result.device_readback_bytes.unwrap() != 0u64:
+        return 5
+    match result.device:
+        case ProcessingDeviceEvidence.NoDevice: pass
+        case _: return 6
+    val summary = result.summary
+    if summary.row_count != 4 or summary.present_count != 3 or summary.sum.unwrap() != 8589934590u64:
+        return 7
+    if summary.minimum.unwrap() != 0u32 or summary.maximum.unwrap() != 0xffffffffu32: return 8
+    if order != 12 or stage.take().is_ok(): return 9
+
+    var filtered_stage = submit_filtered(ready.operations).unwrap()
+    if filtered_stage.ticket().operation.generation != 2u32 or order != 1212: return 14
+    filtered_stage.observe().unwrap()
+    val filtered = filtered_stage.take().unwrap()
+    if filtered.summary.row_count != 2 or filtered.summary.present_count != 1: return 15
+    if filtered.summary.sum.unwrap() != 7u64 or filtered.summary.minimum.unwrap() != 7u32 or
+            filtered.summary.maximum.unwrap() != 7u32: return 16
+    if filtered.origin != ProcessingBackendOrigin.Host or filtered.completion.completion.transferred != 32u64 or
+            filtered.device_readback_bytes.unwrap() != 0u64: return 17
+
+    var inline_stage = submit_inline(ready.operations).unwrap()
+    if inline_stage.ticket().operation.generation != 3u32 or order != 121212: return 19
+    inline_stage.observe().unwrap()
+    val inline_result = inline_stage.take().unwrap()
+    if inline_result.summary.row_count != 4 or inline_result.summary.present_count != 3 or
+            inline_result.summary.sum.unwrap() != 8589934590u64: return 20
+    if inline_result.summary.minimum.unwrap() != 0u32 or
+            inline_result.summary.maximum.unwrap() != 0xffffffffu32: return 21
+    if order != 121212 or inline_result.completion.completion.transferred != 32u64: return 22
+
+    var empty_stage = submit_empty(ready.operations).unwrap()
+    if empty_stage.ticket().operation.generation != 4u32: return 10
+    empty_stage.observe().unwrap()
+    val empty = empty_stage.take().unwrap()
+    if empty.summary.row_count != 0 or empty.summary.present_count != 0 or empty.summary.sum.?: return 11
+    if empty.completion.completion.transferred != 32u64 or empty.device_readback_bytes.unwrap() != 0u64:
+        return 12
+    if not ready.revoke() or not owner.shutdown(): return 13
+    val ordered = projected_in_range([Reading(measurement: Measurement(value: Some(5u32)), value: None, category: 4u32),
+        Reading(measurement: Measurement(value: None), value: Some(7u32), category: 2u32), Reading(measurement: Measurement(value: Some(88u32)), value: Some(3u32), category: 1u32),
+        Reading(measurement: Measurement(value: Some(2u32)), value: None, category: 4u32)])
+    if ordered.len() != 3 or ordered[0].unwrap() != 5u32 or ordered[1].? or ordered[2].unwrap() != 2u32:
+        return 18
+    print("PASS authored optional U32 projection and ready CPU SOSIX reduction")
+    0

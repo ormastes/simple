@@ -1,0 +1,85 @@
+"""Qualify the composed SelectionTile operation through the CPU SOSIX owner."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.operation_v1.{SOSIX_OPERATION_COMPLETED}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket, processing_tickets_match}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.selection_tile_ir.{ProcessingSelectionTileIr, ProcessingSelectionTileOutput, processing_selection_tile_copy_gemm}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.sosix_backend.{ProcessingSosixExecutor}
+
+fn take(executor: ProcessingSosixExecutor, ticket: ProcessingTicket, generation: u32,
+        origin: ProcessingBackendOrigin, logical_bytes: u64) -> ProcessingSelectionTileOutput:
+    assert(ticket.operation.generation == generation and ticket.operation.slot == 4u32)
+    match executor.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(done):
+            assert(processing_tickets_match(ticket, done.ticket))
+            assert(done.completion.terminal_state == SOSIX_OPERATION_COMPLETED)
+        case _: panic("missing SelectionTile terminal receipt")
+    val result = executor.take_result(ticket).unwrap()
+    assert(result.origin == origin and result.device_identity == 0)
+    assert(result.completion.completion.transferred == logical_bytes)
+    assert(result.device_readback_bytes.unwrap() == 0u64)
+    assert(executor.observe(ticket).is_err() and executor.take_result(ticket).is_err())
+    match result.output:
+        case ProcessingCpuOutput.SelectionTile(output): output
+        case _: panic("SelectionTile returned the wrong typed result")
+
+fn operation(keys: [u32], left: [u16], right: [u16], low: u32, high: u32) -> ProcessingCpuOperation:
+    ProcessingCpuOperation.SelectionTile(ProcessingSelectionTileIr(
+        scan: processing_ir_db_filter_u32(keys, low, high), left: left, right: right, relu: true))
+
+fn main() -> i64:
+    val session = SosixCapabilityRef(slot: 86u32, generation: 1u32)
+    val executor = ProcessingSosixExecutor.open(session, ProcessingBackendProfile.CpuReference, 4u32).unwrap()
+    var keys = [0x80000000u32, 3u32, 0xffffffffu32, 0x7fffffffu32]
+    var left = [0xc200u16, 0u16, 0x4400u16, 0u16]
+    var right = [0x4000u16, 0xbc00u16]
+    val request = operation(keys, left, right, 0x80000000u32, 0xffffffffu32)
+    val plan = executor.prepare(request).unwrap()
+    keys[0] = 0u32
+    left[0] = 0x3c00u16
+    right[0] = 0x3c00u16
+    val ticket = executor.submit(plan).unwrap()
+    assert(executor.submit(plan).unwrap_err() == "processing-sosix-result-outstanding")
+    val output = take(executor, ticket, 1u32, ProcessingBackendOrigin.Host, 32u64)
+    assert(output.row_ids == [0, 2] and output.cols == 2)
+    assert(output.values == [0.0f32, 3.0f32, 8.0f32, 0.0f32])
+
+    val invalid = operation([1u32], [], [], 0u32, 1u32)
+    assert(executor.prepare(invalid).unwrap_err() == "selection-tile-input-length-mismatch")
+    val empty_invalid = operation([], [], [], 1u32, 0u32)
+    assert(executor.prepare(empty_invalid).unwrap_err() == "db-filter-range-invalid")
+    val no_source = operation([], [], [0x3c00u16, 0x4000u16], 0u32, 1u32)
+    val no_source_plan = executor.prepare(no_source).unwrap()
+    val empty_ticket = executor.submit(no_source_plan).unwrap()
+    val empty = take(executor, empty_ticket, 2u32, ProcessingBackendOrigin.NoWork, 0u64)
+    assert(empty.cols == 2 and empty.row_ids.len() == 0 and empty.values.len() == 0)
+    val no_match = operation([2u32], [0x3c00u16], [0x3c00u16, 0x4000u16], 0u32, 1u32)
+    val no_match_plan = executor.prepare(no_match).unwrap()
+    val no_match_ticket = executor.submit(no_match_plan).unwrap()
+    val filtered = take(executor, no_match_ticket, 3u32, ProcessingBackendOrigin.Host, 0u64)
+    assert(filtered.cols == 2 and filtered.row_ids.len() == 0 and filtered.values.len() == 0)
+    val no_width = operation([2u32, 0u32, 2u32], [0x3c00u16, 0u16, 0x4000u16], [], 2u32, 2u32)
+    val no_width_plan = executor.prepare(no_width).unwrap()
+    val no_width_ticket = executor.submit(no_width_plan).unwrap()
+    val only_rows = take(executor, no_width_ticket, 4u32, ProcessingBackendOrigin.Host, 16u64)
+    assert(only_rows.row_ids == [0, 2] and only_rows.cols == 0 and only_rows.values.len() == 0)
+
+    val half = [0x3c00u16, 0x4000u16]
+    for rejected in [[1, 0], [0, 0], [-1], [2]]:
+        assert(processing_selection_tile_copy_gemm(half, half, false, rejected).unwrap_err() == "selection-tile-invalid-row-ids")
+    val zero_cols = processing_selection_tile_copy_gemm(half, [], false, [1]).unwrap()
+    assert(zero_cols.left.rows == 1 and zero_cols.right.cols == 0 and zero_cols.tile_cols == 1)
+    var axis: [u16] = []
+    var ids: [i64] = []
+    for index in 0..4097:
+        axis.push(0x3c00u16)
+        if index < 4096:
+            ids.push(index)
+    assert(processing_selection_tile_copy_gemm(axis, axis, false, ids).unwrap_err() == "tile-gemm-output-limit")
+    assert(executor.shutdown())
+    print("PASS SelectionTile prepared CPU freezing, stable logical bytes and retirement")
+    0
