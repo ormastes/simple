@@ -1,0 +1,150 @@
+# The pure-Simple HIR interpreter must answer `.is_none()` / `.is_some()` /
+# `.unwrap()` on Option values (it raised `unresolved method call: is_none
+# (receiver kind option)`), so `Mutex.lock()` and `mutex_with_lock` from
+# std.nogc_sync_mut.concurrent.mutex run when interpreted. It must also back
+# the thread-local and atomic-bool handle externs, which fell through to their
+# empty bodies (unregistered_extern_silent_nil class).
+#
+# @cover src/compiler/70.backend/backend/interpreter_control.spl
+# @cover src/compiler/70.backend/backend/interpreter_run_abi.spl
+#
+# doc/08_tracking/bug/hir_interpreter_extern_rt_atomic_int_new_unbound_le_on_nil_2026-12-01.md
+
+use std.spec.{describe, it, expect}
+use std.io_runtime.{file_read}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.hir.hir_lowering.types.{HirLowering, hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.hir.hir_definitions.*
+use compiler.backend.backend_types.*
+use compiler.backend.interpreter.{InterpreterBackendImpl}
+use compiler.backend.interpreter_run_abi.{interpreter_run_abi}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+
+fn om_lower(src: text, path: text, module_name: text) -> HirModule:
+    val module = parse_full_frontend(src, path, module_name, Logger(level: 0))
+    var lowering = HirLowering.with_filename(path)
+    lowering.lower_module(module)
+
+fn om_lower_importing(src: text, path: text, module_name: text, dep_src: text, dep_path: text, dep_name: text) -> HirModule:
+    val log = Logger(level: 0)
+    val dep_module = parse_full_frontend(dep_src, dep_path, dep_name, log)
+    val module = parse_full_frontend(src, path, module_name, log)
+    var modules: Dict<text, Module> = {}
+    modules[dep_name] = dep_module
+    modules[module_name] = module
+    val sources = [SourceFile(path: dep_path, content: dep_src, module_name: dep_name), SourceFile(path: path, content: src, module_name: module_name)]
+    var lowering = hirlowering_for_module(path, module_surfaces_from_modules(modules, sources).unwrap())
+    lowering.lower_module(module)
+
+fn om_result_text(result: Result<BackendResult, BackendError>) -> text:
+    match result:
+        case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Ok(_): "other"
+        case Err(e): "error:" + e.message
+
+fn om_run(entry_src: text, dep_src: text, dep_path: text, dep_name: text) -> text:
+    val provider = om_lower(dep_src, dep_path, dep_name)
+    val entry = om_lower_importing(entry_src, "om_main.spl", "om_main", dep_src, dep_path, dep_name)
+    var providers: Dict<text, HirModule> = {}
+    providers[dep_name] = provider
+    val no_ownership_providers: Dict<text, HirModule> = {}
+    var backend = InterpreterBackendImpl.new()
+    om_result_text(backend.interpret_hir_module_with_live_providers(entry, no_ownership_providers, providers))
+
+fn om_single(src: text) -> text:
+    val entry = om_lower(src, "om_main.spl", "om_main")
+    var backend = InterpreterBackendImpl.new()
+    om_result_text(backend.interpret_hir_module(entry))
+
+fn om_run_alone(entry_src: text) -> text:
+    om_run(entry_src, "pub fn om_unused() -> i64:\n    0\n", "om_dep.spl", "om_dep")
+
+fn om_abi(name: text, owner: text, args: [Value]) -> text:
+    if val r = interpreter_run_abi(name, owner, true, args, []):
+        match r:
+            case Ok(Value.Int(n)): return "int:" + n.to_text()
+            case Ok(Value.Bool(b)): return "bool:" + b.to_text()
+            case Ok(Value.String(s)): return "text:" + s
+            case Ok(Value.Nil): return "nil"
+            case Ok(Value.Unit): return "unit"
+            case Ok(_): return "other"
+            case Err(e): return "error:" + e.message
+    "unbound"
+
+fn om_handle(text_value: text) -> i64:
+    text_value.substring(4).to_int() ?? -1
+
+val OM_TLS = "std.nogc_sync_mut.runtime.thread_local"
+val OM_ATOMIC = "std.nogc_sync_mut.atomic"
+val OM_MUTEX_PATH = "src/lib/nogc_sync_mut/concurrent/mutex.spl"
+
+val OM_OPTION_MAIN = "fn pick(flag: bool) -> i64?:\n    if flag:\n        return Some(5)\n    None\n\nfn main() -> i64:\n    val a = pick(true)\n    val b = pick(false)\n    var score = 0\n    if a.is_some():\n        score = score + 1\n    if not a.is_none():\n        score = score + 10\n    if b.is_none():\n        score = score + 100\n    if not b.is_some():\n        score = score + 1000\n    score + a.unwrap() * 10000\n"
+
+val OM_UNWRAP_NONE_MAIN = "fn pick(flag: bool) -> i64?:\n    if flag:\n        return Some(5)\n    None\n\nfn main() -> i64:\n    val b = pick(false)\n    b.unwrap()\n"
+
+# Appended to the real mutex module and run as one module: an imported class
+# instance does not survive the provider-call boundary yet (separate defect,
+# recorded in the bug doc), which is not what this spec is about.
+val OM_MUTEX_MAIN = "\n\nfn add_two(v: i64) -> i64:\n    v + 2\n\nfn main() -> i64:\n    val m: Mutex = mutex_new(40)\n    val after = mutex_with_lock(m, add_two)\n    val held: i64? = m.lock()\n    var got = -1\n    if held.is_some():\n        got = held.unwrap()\n    val busy: i64? = m.try_lock()\n    var busy_flag = 0\n    if busy.is_none():\n        busy_flag = 1\n    m.unlock(got + 100)\n    val again = mutex_with_lock(m, add_two)\n    after * 10000000 + got * 10000 + again * 10 + busy_flag\n"
+
+val OM_NOT_OPTIONAL_MAIN = "fn main() -> i64:\n    val n: i64 = 5\n    if n.is_none():\n        return 1\n    0\n"
+
+val OM_TLS_DEP = "extern fn rt_thread_local_new() -> i64\nextern fn rt_thread_local_get_i64(tls: i64) -> i64\nextern fn rt_thread_local_set_i64(tls: i64, value: i64)\n\npub fn slot_new() -> i64:\n    val tls = rt_thread_local_new()\n    if tls <= 0:\n        panic(\"thread-local allocation failed\")\n    tls\n\npub fn slot_bump(tls: i64) -> i64:\n    rt_thread_local_set_i64(tls, rt_thread_local_get_i64(tls) + 3)\n    rt_thread_local_get_i64(tls)\n"
+
+describe "HIR interpreter: Option receiver methods":
+    it "answers is_some, is_none and unwrap on Some and None":
+        expect(om_run_alone(OM_OPTION_MAIN)).to_equal("int:51111")
+
+    it "fails unwrap of None with an error, never nil":
+        val got = om_run_alone(OM_UNWRAP_NONE_MAIN)
+        expect(got.starts_with("error:")).to_equal(true)
+        expect(got.contains("unwrap of None")).to_equal(true)
+
+    it "does not answer is_none on a receiver that is not statically optional":
+        expect(om_run_alone(OM_NOT_OPTIONAL_MAIN).contains("unresolved method call: is_none")).to_equal(true)
+
+    it "runs Mutex.lock, try_lock and mutex_with_lock from the real mutex module":
+        expect(om_single(file_read(OM_MUTEX_PATH) + OM_MUTEX_MAIN)).to_equal("int:420421441")
+
+describe "HIR interpreter extern: rt_thread_local family":
+    it "runs a module-level thread-local slot through an imported extern":
+        val entry = "use om_tls.\{slot_new, slot_bump\}\n\nvar slot: i64 = slot_new()\n\nfn main() -> i64:\n    slot_bump(slot)\n    slot_bump(slot)\n"
+        expect(om_run(entry, OM_TLS_DEP, "om_tls.spl", "om_tls")).to_equal("int:6")
+
+    it "backs the i64 and tagged slot ABIs and fails closed on a freed handle":
+        val h = om_handle(om_abi("rt_thread_local_new", OM_TLS, []))
+        expect(h > 0).to_equal(true)
+        expect(om_abi("rt_thread_local_get_i64", OM_TLS, [Value.Int(h)])).to_equal("int:0")
+        expect(om_abi("rt_thread_local_get", OM_TLS, [Value.Int(h)])).to_equal("nil")
+        expect(om_abi("rt_thread_local_set_i64", OM_TLS, [Value.Int(h), Value.Int(9)])).to_equal("unit")
+        expect(om_abi("rt_thread_local_get_i64", OM_TLS, [Value.Int(h)])).to_equal("int:9")
+        expect(om_abi("rt_thread_local_set", OM_TLS, [Value.Int(h), Value.String("v")])).to_equal("unit")
+        expect(om_abi("rt_thread_local_get", OM_TLS, [Value.Int(h)])).to_equal("text:v")
+        expect(om_abi("rt_thread_local_get_i64", OM_TLS, [Value.Int(h)]).starts_with("error:rt_thread_local_get_i64")).to_equal(true)
+        expect(om_abi("rt_thread_local_free", OM_TLS, [Value.Int(h)])).to_equal("unit")
+        expect(om_abi("rt_thread_local_get_i64", OM_TLS, [Value.Int(h)]).starts_with("error:rt_thread_local_get_i64")).to_equal(true)
+        expect(om_abi("rt_thread_local_set_i64", OM_TLS, [Value.Int(7), Value.Int(1)]).starts_with("error:rt_thread_local_set_i64")).to_equal(true)
+
+describe "HIR interpreter extern: rt_atomic_bool family":
+    it "backs load, store, swap, compare-exchange and the fetch ops":
+        val created = om_abi("rt_atomic_bool_new", OM_ATOMIC, [Value.Bool(false)])
+        expect(created.starts_with("int:")).to_equal(true)
+        val h = om_handle(created)
+        expect(h > 0).to_equal(true)
+        expect(om_abi("rt_atomic_bool_load", OM_ATOMIC, [Value.Int(h)])).to_equal("bool:false")
+        expect(om_abi("rt_atomic_bool_store", OM_ATOMIC, [Value.Int(h), Value.Bool(true)])).to_equal("unit")
+        expect(om_abi("rt_atomic_bool_swap", OM_ATOMIC, [Value.Int(h), Value.Bool(false)])).to_equal("bool:true")
+        expect(om_abi("rt_atomic_bool_compare_exchange", OM_ATOMIC, [Value.Int(h), Value.Bool(true), Value.Bool(true)])).to_equal("bool:false")
+        expect(om_abi("rt_atomic_bool_compare_exchange", OM_ATOMIC, [Value.Int(h), Value.Bool(false), Value.Bool(true)])).to_equal("bool:true")
+        expect(om_abi("rt_atomic_bool_fetch_and", OM_ATOMIC, [Value.Int(h), Value.Bool(false)])).to_equal("bool:true")
+        expect(om_abi("rt_atomic_bool_fetch_or", OM_ATOMIC, [Value.Int(h), Value.Bool(true)])).to_equal("bool:false")
+        expect(om_abi("rt_atomic_bool_fetch_not", OM_ATOMIC, [Value.Int(h)])).to_equal("bool:true")
+        expect(om_abi("rt_atomic_bool_load", OM_ATOMIC, [Value.Int(h)])).to_equal("bool:false")
+        expect(om_abi("rt_atomic_bool_store", OM_ATOMIC, [Value.Int(h), Value.Int(1)]).starts_with("error:rt_atomic_bool_store")).to_equal(true)
+        expect(om_abi("rt_atomic_bool_free", OM_ATOMIC, [Value.Int(h)])).to_equal("unit")
+        expect(om_abi("rt_atomic_bool_load", OM_ATOMIC, [Value.Int(h)]).starts_with("error:rt_atomic_bool_load")).to_equal(true)

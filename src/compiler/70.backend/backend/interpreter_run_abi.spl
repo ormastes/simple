@@ -160,6 +160,105 @@ fn interpreter_mutex_abi(name: text, args: [Value]) -> Result<Value, BackendErro
     interp_mutex_locked[index] = true
     Some(Ok(interp_mutex_values[index]))
 
+# Thread-local slots and atomic bools, same handle-table shape as the atomic
+# integers above. With one interpreter thread a thread-local slot is a plain
+# cell. A fresh slot is empty: `rt_thread_local_get_i64` yields 0 ("no value",
+# as runtime_thread.c does) and the tagged `rt_thread_local_get` yields nil
+# (its `T?` absent). A stale or foreign handle fails closed, as the atomic
+# family does (the C runtime returns 0 there instead).
+var interp_tls_values: [Value] = []
+var interp_tls_live: [bool] = []
+val INTERP_TLS_HANDLE_BASE: i64 = 4194304
+var interp_atomic_bool_values: [bool] = []
+var interp_atomic_bool_live: [bool] = []
+val INTERP_ATOMIC_BOOL_HANDLE_BASE: i64 = 5242880
+
+fn interpreter_thread_local_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_thread_local_new":
+        if args.len() != 0: return Some(Err(BackendError.runtime_error("rt_thread_local_new takes no arguments", None)))
+        interp_tls_values.push(Value.Nil)
+        interp_tls_live.push(true)
+        return Some(Ok(Value.Int(INTERP_TLS_HANDLE_BASE + interp_tls_values.len() - 1)))
+    var arity = 1
+    if name == "rt_thread_local_set_i64" or name == "rt_thread_local_set": arity = 2
+    elif name != "rt_thread_local_get_i64" and name != "rt_thread_local_get" and name != "rt_thread_local_free": return None
+    if args.len() != arity:
+        return Some(Err(BackendError.runtime_error("{name} takes {arity} argument(s)", None)))
+    var handle: i64 = 0
+    match args[0]:
+        case Value.Int(v): handle = v
+        case _: return Some(Err(BackendError.type_error("{name} handle must be integer", None)))
+    val index = handle - INTERP_TLS_HANDLE_BASE
+    if index < 0 or index >= interp_tls_values.len() or not interp_tls_live[index]:
+        return Some(Err(BackendError.runtime_error("{name}: stale or foreign thread-local handle {handle}", None)))
+    if name == "rt_thread_local_free":
+        interp_tls_live[index] = false
+        interp_tls_values[index] = Value.Nil
+        return Some(Ok(Value.Unit))
+    if name == "rt_thread_local_set_i64":
+        match args[1]:
+            case Value.Int(_): ()
+            case _: return Some(Err(BackendError.type_error("rt_thread_local_set_i64 value must be integer", None)))
+    if arity == 2:
+        interp_tls_values[index] = args[1]
+        return Some(Ok(Value.Unit))
+    val held = interp_tls_values[index]
+    if name == "rt_thread_local_get": return Some(Ok(held))
+    match held:
+        case Value.Int(_): Some(Ok(held))
+        case Value.Nil: Some(Ok(Value.Int(0)))
+        case _: Some(Err(BackendError.type_error("rt_thread_local_get_i64: slot {handle} holds a {held.type_name()}, not an integer", None)))
+
+fn interpreter_atomic_bool_abi(name: text, args: [Value]) -> Result<Value, BackendError>?:
+    if name == "rt_atomic_bool_new":
+        if args.len() != 1: return Some(Err(BackendError.runtime_error("rt_atomic_bool_new takes one argument", None)))
+        match args[0]:
+            case Value.Bool(b):
+                interp_atomic_bool_values.push(b)
+                interp_atomic_bool_live.push(true)
+                return Some(Ok(Value.Int(INTERP_ATOMIC_BOOL_HANDLE_BASE + interp_atomic_bool_values.len() - 1)))
+            case _: return Some(Err(BackendError.type_error("rt_atomic_bool_new initial value must be bool", None)))
+    var arity = 2
+    if name == "rt_atomic_bool_load" or name == "rt_atomic_bool_free" or name == "rt_atomic_bool_fetch_not": arity = 1
+    elif name == "rt_atomic_bool_compare_exchange": arity = 3
+    elif name != "rt_atomic_bool_store" and name != "rt_atomic_bool_swap" and name != "rt_atomic_bool_fetch_and" and name != "rt_atomic_bool_fetch_or":
+        return None
+    if args.len() != arity:
+        return Some(Err(BackendError.runtime_error("{name} takes {arity} argument(s)", None)))
+    var handle: i64 = 0
+    match args[0]:
+        case Value.Int(v): handle = v
+        case _: return Some(Err(BackendError.type_error("{name} handle must be integer", None)))
+    var op1 = false
+    var op2 = false
+    if arity >= 2:
+        match args[1]:
+            case Value.Bool(b): op1 = b
+            case _: return Some(Err(BackendError.type_error("{name} operands must be bool", None)))
+    if arity == 3:
+        match args[2]:
+            case Value.Bool(b): op2 = b
+            case _: return Some(Err(BackendError.type_error("{name} operands must be bool", None)))
+    val index = handle - INTERP_ATOMIC_BOOL_HANDLE_BASE
+    if index < 0 or index >= interp_atomic_bool_values.len() or not interp_atomic_bool_live[index]:
+        return Some(Err(BackendError.runtime_error("{name}: stale or foreign atomic handle {handle}", None)))
+    val old = interp_atomic_bool_values[index]
+    if name == "rt_atomic_bool_free":
+        interp_atomic_bool_live[index] = false
+        return Some(Ok(Value.Unit))
+    if name == "rt_atomic_bool_load": return Some(Ok(Value.Bool(old)))
+    if name == "rt_atomic_bool_compare_exchange":
+        if old != op1: return Some(Ok(Value.Bool(false)))
+        interp_atomic_bool_values[index] = op2
+        return Some(Ok(Value.Bool(true)))
+    var next = op1
+    if name == "rt_atomic_bool_fetch_and": next = old and op1
+    elif name == "rt_atomic_bool_fetch_or": next = old or op1
+    elif name == "rt_atomic_bool_fetch_not": next = not old
+    interp_atomic_bool_values[index] = next
+    if name == "rt_atomic_bool_store": return Some(Ok(Value.Unit))
+    Some(Ok(Value.Bool(old)))
+
 fn interpreter_bytes_value(s: text) -> Value:
     var out: [Value] = []
     for b in s.bytes(): out.push(Value.Int(b))
@@ -337,6 +436,8 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
         return interpreter_process_governor_abi(name, args)
     if name.starts_with("rt_atomic_int_"): return interpreter_atomic_int_abi(name, args)
     if name.starts_with("rt_mutex_"): return interpreter_mutex_abi(name, args)
+    if name.starts_with("rt_thread_local_"): return interpreter_thread_local_abi(name, args)
+    if name.starts_with("rt_atomic_bool_"): return interpreter_atomic_bool_abi(name, args)
     if name == "rt_package_host_evidence" and module_name == "lib.nogc_sync_mut.sffi.platform" and args.len() == 0:
         return Some(Ok(Value.String(package_host_evidence_raw())))
     if name == "rt_bytes_to_text" and (module_name == "lib.common.base_encoding.utilities" or module_name == "lib.common.text_bytes"):

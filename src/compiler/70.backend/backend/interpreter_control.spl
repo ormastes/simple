@@ -18,6 +18,27 @@ use compiler.backend.interpreter.{InterpreterBackendImpl, interp_hir_expr_unsign
 
 var _interp_range_array_alloc_count: i64 = 0
 
+fn interp_type_is_optional(t: HirType) -> bool:
+    match t.kind:
+        case HirTypeKind.Optional(_): true
+        case _: false
+
+# Lowering leaves `has_type_` false on local receivers (measured 2026-08-24,
+# expression_core.spl `keys`/`values` arm), so fall back to the declared type
+# on the receiver's symbol, the same route that arm uses.
+fn interp_receiver_statically_optional(e: HirExpr, ctx: EvalContext) -> bool:
+    if e.has_type_: return interp_type_is_optional(e.type_)
+    var sym_id: i64 = -1
+    match e.kind:
+        case HirExprKind.Var(s): sym_id = s.id
+        case HirExprKind.NamedVar(s, _): sym_id = s.id
+        case _: return false
+    if sym_id < 0: return false
+    if val sym = ctx.module.symbols.get_symbol_raw(sym_id):
+        if val t = sym.type_:
+            return interp_type_is_optional(t)
+    false
+
 # reason: diagnostic counter exposing materialized range array allocations to hotpath unit specs
 @allow(primitive_api)
 pub fn interp_range_array_alloc_count() -> i64:
@@ -447,7 +468,31 @@ impl InterpreterBackendImpl:
             case Value.Bool(b):
                 if method_name == "to_text":
                     return Ok(backend_value_string_v1(b.to_text()))
+            # Option queries on a boxed Some/None; unwrap of None is an error.
+            case Value.Option(inner):
+                if a.len() == 0:
+                    match method_name:
+                        case "is_some": return Ok(backend_value_bool_v1(inner.?))
+                        case "is_none": return Ok(backend_value_bool_v1(not inner.?))
+                        case "unwrap":
+                            if val x = inner:
+                                return Ok(x)
+                            return Err(BackendError.runtime_error("unwrap of None", Some(span)))
+                        case _: ()
             case _: ()
+        # A flat optional: a bare value or nil in a slot statically typed `T?`
+        # (e.g. an extern `-> i64?` result bound to `val v: T?`). Gated on the
+        # receiver's static type, so `5.is_none()` or an untyped nil never
+        # answers; they still reach the unresolved-method error below.
+        if a.len() == 0 and (method_name == "is_some" or method_name == "is_none" or method_name == "unwrap") and interp_receiver_statically_optional(receiver, ctx):
+            var absent = false
+            match recv:
+                case Value.Nil: absent = true
+                case _: ()
+            if method_name == "is_some": return Ok(backend_value_bool_v1(not absent))
+            if method_name == "is_none": return Ok(backend_value_bool_v1(absent))
+            if absent: return Err(BackendError.runtime_error("unwrap of None", Some(span)))
+            return Ok(recv)
         # A user type's method the frontend left Unresolved (e.g. an imported
         # type's instance method): call `Type::method` with the receiver first.
         var with_self: [Value] = [recv]
