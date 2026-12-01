@@ -10,8 +10,8 @@ bin/simple test test/01_unit/lib/nogc_sync_mut/js/engine/async/js_async_await_sp
 ## Compatibility and limitations
 Timers run on a virtual clock (`run_until_idle`). for-in, labelled continue
 across an await, `switch` (#13317) and `yield*` in async generators are not
-resumable yet (todo 610); `for (let ...)` has no per-iteration binding
-(todo 611). A coroutine that exhausts the step budget (#13312) rejects with
+resumable yet (todo 614); `for (let ...)` has no per-iteration binding
+(todo 615). A coroutine that exhausts the step budget (#13312) rejects with
 an uncatchable RangeError, like any runaway script.
 ## Verification guidance and troubleshooting
 A RED shows the engine's log next to node's. Awaiting a native promise costs
@@ -90,6 +90,15 @@ fn js_coroutine_slots(first: text, again: text) -> text:
     tail = tail + js_run_on(interp, again)
     val _b = interp.collect_garbage()
     "{round1} {interp.coroutines.len()}/{interp.co_free_ids.len()}{tail}"
+
+# Run `first`, collect garbage, then run `again` on the same interpreter;
+# return the combined log.
+fn js_log_across_gc(first: text, again: text) -> text:
+    var interp = js_async_interp(20000000)
+    var tail = js_run_on(interp, JS_LOG_PRELUDE + first)
+    val _a = interp.collect_garbage()
+    tail = tail + js_run_on(interp, again)
+    js_log_of(interp) + tail
 
 # Run `body` under a small step budget and return its log.
 fn js_log_under_budget(body: text) -> text:
@@ -272,3 +281,14 @@ describe "JS async functions, generators and for-await, checked against node 22"
         step("a generator stopped by the limit and caught by its caller still leaves the caller's promise rejected")
         expect(js_log_under_budget(r"function* g() { for (;;) {} } var p = Promise.resolve().then(() => { try { g().next(); } catch (e) {} }); setTimeout(() => p.then(v => log('ful:' + v), e => log('rej:' + e)), 5);")).to_equal("rej:RangeError: Script execution step limit reached")
         expect(js_log_under_budget(r"function* g() { for (;;) {} } async function f() { try { g().next(); } catch (e) {} } var p; setTimeout(() => { p = f(); }, 0); setTimeout(() => p.then(v => log('ful:' + v), e => log('rej:' + e)), 5);")).to_equal("rej:RangeError: Script execution step limit reached")
+
+    it "refuses a generator handle that is not the generator object itself":
+        # @req JSASYNC-AWAIT-014
+        step("the slot id and generator methods are not enumerable own properties")
+        expect(js_log_after_event_loop(r"function* g(){ yield 'g1'; } log(Object.keys(g()).length); var n = 0; for (var k in g()) n++; log(n); log(Object.keys(Object.assign({}, g())).length);")).to_equal("0 0 0")
+        step("an Object.assign copy of a collected generator cannot drive the generator that reuses its slot")
+        expect(js_log_across_gc(r"function* g(){ yield 'g1'; } function* h(){ yield 'h1'; yield 'h2'; } var c = Object.assign({}, g());", r"var hh = h(); try { log(c.next().value); } catch (e) { log(e.name); } log(hh.next().value);")).to_equal("TypeError h1")
+        step("a forged object carrying a live generator's slot id throws TypeError and leaves the generator untouched")
+        expect(js_log_after_event_loop(r"function* g(){ yield 'g1'; } var gg = g(); var f = { __simple_co_id: gg.__simple_co_id, next: gg.next }; try { f.next(); log('ran'); } catch (e) { log(e.name); } log(gg.next().value);")).to_equal("TypeError g1")
+        step("an exhausted generator that is still referenced answers done after a collection")
+        expect(js_log_across_gc(r"function* g(){ yield 1; } var gg = g(); gg.next(); gg.next();", r"function* h(){ yield 'h1'; } var hh = h(); var x = gg.next(); log(x.done + ':' + x.value); log(hh.next().value);")).to_equal("true:undefined h1")

@@ -15,7 +15,7 @@
 #   - an await or yield that is its own statement or declaration;
 #   - an await or yield that is the first operand evaluated.
 # `for-in`, labels on `continue`, and `yield*` inside async generators are not
-# resumable (todo 610).
+# resumable (todo 614).
 
 use std.js.engine.js_error.{JsError, js_script_error, JsBrowserResult}
 use std.js.types.js_types.JsValue
@@ -1262,22 +1262,39 @@ impl JsInterpreter:
 
     me _co_generator_object(co_id: i64, is_async: bool) -> JsValue:
         val gen_id = self.create_object()
-        self.set_object_property(gen_id, "__simple_co_id", JsValue.Number(v: co_id.to_f64()))
         var co = self.coroutines[co_id]
         co.gen_obj_id = gen_id
         self.coroutines[co_id] = co
-        self._define_method_on(gen_id, "next", NATIVE_GEN_NEXT)
-        self._define_method_on(gen_id, "return", NATIVE_GEN_RETURN)
-        self._define_method_on(gen_id, "throw", NATIVE_GEN_THROW)
-        self._define_method_on(gen_id, if is_async: "Symbol.asyncIterator" else: "Symbol.iterator", NATIVE_ITER_SELF)
+        # Non-enumerable, like the prototype methods of a real generator:
+        # Object.keys / for-in / Object.assign must not see or copy them.
+        val next_fn = self._register_native("next", NATIVE_GEN_NEXT)
+        val return_fn = self._register_native("return", NATIVE_GEN_RETURN)
+        val throw_fn = self._register_native("throw", NATIVE_GEN_THROW)
+        val iter_key = if is_async: "Symbol.asyncIterator" else: "Symbol.iterator"
+        val iter_fn = self._register_native(iter_key, NATIVE_ITER_SELF)
+        self.object_store.sync_prop_slots()
+        self.object_store.append_hidden_slot(gen_id, "__simple_co_id", JsValue.Number(v: co_id.to_f64()))
+        self.object_store.append_hidden_slot(gen_id, "next", JsValue.Function(id: next_fn))
+        self.object_store.append_hidden_slot(gen_id, "return", JsValue.Function(id: return_fn))
+        self.object_store.append_hidden_slot(gen_id, "throw", JsValue.Function(id: throw_fn))
+        self.object_store.append_hidden_slot(gen_id, iter_key, JsValue.Function(id: iter_fn))
+        self.object_store.sync_prop_slots()
         JsValue.Object(id: gen_id)
 
+    # The coroutine slot driven by `this_val`: -1 when it carries no slot id
+    # (an array iterator), -2 when the slot id is not owned by this very
+    # object (a copy, a forged object, or a collected generator whose slot
+    # was reused).
     me _co_id_of(this_val: JsValue) -> i64:
         val obj_id = _get_obj_id(this_val)
         if obj_id < 0:
             return -1
         match self.get_object_property(obj_id, "__simple_co_id"):
-            JsValue.Number(v): f64_to_i64(v)
+            JsValue.Number(v):
+                val co_id = f64_to_i64(v)
+                if co_id >= 0 and co_id < self.coroutines.len() and self.coroutines[co_id].gen_obj_id == obj_id:
+                    return co_id
+                -2
             _: -1
 
     # next / return / throw on a generator, or next on an array iterator.
@@ -1287,6 +1304,10 @@ impl JsInterpreter:
         val arg = if arg_vals.len() > 0: arg_vals[0] else: JsValue.Undefined
         val kind = if native_id == NATIVE_GEN_THROW: CO_RESUME_THROW elif native_id == NATIVE_GEN_RETURN: CO_RESUME_RETURN else: CO_RESUME_NORMAL
         val co_id = self._co_id_of(this_val)
+        if co_id == -2:
+            self.control_thrown = true
+            self.thrown_value = self._js_error_value("TypeError", "next method called on incompatible receiver")
+            return JsValue.Undefined
         if co_id < 0:
             return self._co_array_iterator_next(this_val)
         if self.coroutines[co_id].kind == JS_CO_ASYNC_GENERATOR:

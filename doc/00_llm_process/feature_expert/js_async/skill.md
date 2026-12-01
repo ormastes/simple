@@ -90,7 +90,7 @@ generators and Simple-language async page scripts.
   nested coroutine never disturbs its caller's leaf).
 - Add a statement kind to the walker only with its own phases; anything
   unhandled falls back to `exec_statement` and cannot suspend (for-in,
-  `switch` once #13317 parses it, labelled continue: todo 610).
+  `switch` once #13317 parses it, labelled continue: todo 614).
 - An `await` is `PromiseResolve` + `then(resume_fn, throw_fn)` with no
   derived promise: one tick for a native promise.
 - Sync for-of over a non-array uses the iterator protocol
@@ -118,7 +118,7 @@ generators and Simple-language async page scripts.
 - Engine errors (`_js_error_value`) are real instances of the global error
   type when `setup_globals` ran.
 - `var` in a for init binds in the function env; only a lexical init gets the
-  loop env. Neither executor gives `let` a per-iteration binding (todo 611).
+  loop env. Neither executor gives `let` a per-iteration binding (todo 615).
 - Parser: `await`/`typeof`/`void`/`return`/... before `-`/`+` make the sign
   unary (`_js_parser_binary_operator_is_unary`); a leading `+` is unary plus;
   a `*` after the word `function` is the generator star, not a multiply.
