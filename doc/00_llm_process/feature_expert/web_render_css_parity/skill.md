@@ -7189,7 +7189,7 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   sets `width:380px`; TODO 546.
 - **Pin:** `test/01_unit/browser_engine/marker_pen_phase_chrome159_spec.spl`
   (AC-1 summaries at 16/20/24/13 px, AC-2 ol markers at 16/20 px plus li
-  text guards). Base 0/2 (AC-1: 12 of 16 windows off, AC-2: 7 of 12), head 2/2.
+  text guards). Base 0/2 (AC-1: 11 of 16 windows off, AC-2: 6 of 12), head 2/2.
 - **Result** (base 151b7911bc9, interim seed f43f68c218e, interpreter, tol 8
   vs `--disable-gpu` Chrome): 3840x2160 cpu_simd and vulkan alike, overview
   137 -> 20 px, forms-media 264 -> 10 px; 900x760 1x the same counts (rows
