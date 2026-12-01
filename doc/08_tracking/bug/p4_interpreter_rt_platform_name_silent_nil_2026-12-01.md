@@ -1,6 +1,6 @@
 # P4 interpreter: `rt_platform_name` returns nil (host_path `.lower()` on nil)
 
-- Status: fixed on `release/1.0.0` (this change); not yet verified in a rebuilt P4
+- Status: fixed on `release/1.0.0`; **verified on P4 `final6` (2026-12-01)**: a `run` probe from a `release/1.0.0` worktree printed `platform=linux lower=linux upper=AB` (2.4 GB). `final6` carries #13333 as a hand-tree `@workaround` backport (diagnostic, hand-packaged by the Rust seed interpreter)
 - Class: `unregistered_extern_silent_nil` (see `unregistered_extern_silent_nil_2026-08-01.md`)
 - Found by: TODO 510 follow-up (PR #13323, `pipeline_runner_spec` on P4 `final5`)
 
