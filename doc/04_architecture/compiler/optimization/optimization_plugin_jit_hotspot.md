@@ -45,3 +45,19 @@ materialization, backend pseudo-phi lowering policy, and the concrete
 MIR-analysis-backed hotspot specialization provider factory. Keeping these
 separate preserves a small analysis boundary while allowing the hotspot layer to
 consume only proof-bearing specialization providers.
+
+## Relation to Simple Web shared execution (2026-12-01)
+
+`doc/05_design/ui/web/simple_web_shared_execution.md` (sections 2.1, 2.2, 6.1,
+appendix R.4 a) narrows two statements above for web script engines:
+
+- "Specialized source replacement" and the source-text compile boundary
+  (`rt_jit_compile_source`) remain valid for ordinary Simple. They are not the
+  web boundary: JS and WASM reach native code only through an IR-based service
+  with typed entry descriptors (TODO 584, lane L10). Facts derived from source
+  scanning may suggest candidates and must not authorize a speculative
+  transformation.
+- `safe_deopt` is a required fact, not a deoptimizer. No frame-state
+  reconstruction exists, and `TieredJitManager` runs no Tier-2 compiler; a
+  second tier is not to be described as working until optimizing code is
+  compiled, published and entered.

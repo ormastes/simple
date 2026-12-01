@@ -1,0 +1,142 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/lib/gc_async_mut/gpu/engine2d/backend_cuda.spl 5%
+# @tag: perf, rendering, engine2d, cuda, gpu_offload, rss
+"""CUDA 2D readbacks keep host memory bounded when the caller releases them.
+
+`CudaBackend.read_pixels_with_source` downloads the device framebuffer into a
+fresh array, hands it to the caller, and refreshes its private host mirror.
+The mirror refresh was a field store (`self.mirror.buf = pixels`), which the
+seed JIT lowers to a full `rt_array_copy` into a fresh array and never frees
+the previous mirror: one leaked frame per readback (64,800 KB of capacity per
+frame at 3840x2160, measured in
+`doc/10_metrics/ui/gpu_offload/4k_sweep_2026-12-01.md`), even for a caller
+that releases every frame. The mirror is now refreshed in place by one native
+slot copy, as on Vulkan
+(`doc/08_tracking/bug/vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md`).
+
+Over 12 steady frames it requires 0 px against the software frame,
+`device_readback` on every frame, a kept frame unchanged by the next readback
+(the mirror and the caller's frame are never one array), and array capacity
+growth per frame below half a frame. A last step draws translucent text, which
+CUDA composites on the host mirror the previous readback refreshed, and
+requires 0 px against software: a mirror left stale by the refresh fails it.
+
+The interpreter binds arrays by value and never leaked here, so the spec
+requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/graphics_2d/cuda_readback_frame_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.gc_async_mut.gpu.engine2d.engine.{Engine2D}
+use std.gc_async_mut.gpu.engine2d.backend_probe.{backend_probe_initialized}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val W: i32 = 1920
+val H: i32 = 1080
+val WARM_FRAMES: i64 = 3
+val STEADY_FRAMES: i64 = 12
+# One JIT frame here is 16,200 KB (8 bytes per slot). Under half a frame: any
+# frame-sized array that survives a frame fails.
+val MAX_CAPACITY_KB_PER_FRAME: i64 = 8100
+
+fn draw_scene(eng: Engine2D, w: i32, h: i32, clear: u32):
+    var e = eng
+    e.clear(clear)
+    e.draw_rect_filled(12 * w / 256, 12 * h / 256, 100 * w / 256, 64 * h / 256, 0xFF3B82F6u32)
+    e.draw_rect_filled(60 * w / 256, 40 * h / 256, 120 * w / 256, 72 * h / 256, 0x80EF4444u32)
+    e.draw_rounded_rect(20 * w / 256, 130 * h / 256, 110 * w / 256, 56 * h / 256, 12, 0xFF10B981u32)
+    e.draw_circle_filled(190 * w / 256, 90 * h / 256, 28 * h / 256, 0xFF22D3EEu32)
+    e.draw_triangle_filled(120 * w / 256, 110 * h / 256, 168 * w / 256, 172 * h / 256,
+                           92 * w / 256, 178 * h / 256, 0xCC34D399u32)
+    e.submit_batch()
+
+fn draw_mirror_text(eng: Engine2D):
+    var e = eng
+    e.draw_text(40, 40, "Mirror path", 0x80FFFFFFu32, 32)
+    e.submit_batch()
+
+describe "CUDA 2D readback frames released by their caller":
+    it "keep array capacity bounded and kept frames unchanged at 1920x1080":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        if not backend_probe_initialized(Engine2D.probe_backend_viable("cuda")):
+            print "[cuda-frame-memory] cuda: not exercised (probe not initialized)"
+        else:
+            step("Software oracles for both clear colors")
+            var sw = Engine2D.create_with_backend(W, H, "software")
+            draw_scene(sw, W, H, 0xFF101824u32)
+            val oracle_a = sw.read_pixels()
+            draw_scene(sw, W, H, 0xFF802010u32)
+            val oracle_b = sw.read_pixels()
+            sw.shutdown()
+            expect(gpu_perf_count_mismatches(oracle_a, oracle_b) > 0).to_equal(true)
+            step("cuda: warm frames, then 12 steady frames, each released by its caller")
+            val created = Engine2D.create_requested_backend(W, H, "cuda")
+            expect(created.is_ok()).to_equal(true)
+            if val Ok(live) = created:
+                var eng = live
+                var k: i64 = 0
+                while k < WARM_FRAMES:
+                    draw_scene(eng, W, H, 0xFF101824u32)
+                    val wf = eng.read_pixels_with_source()
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_u32_array(wf.pixels)
+                    k = k + 1
+                val cap0 = heap_array_capacity_bytes()
+                var mismatches: i64 = 0
+                var kept_changed: i64 = 0
+                var not_device: i64 = 0
+                draw_scene(eng, W, H, 0xFF101824u32)
+                var prev = eng.read_pixels_with_source()
+                var prev_a = true
+                var n: i64 = 1
+                while n <= STEADY_FRAMES:
+                    val use_a = (n % 2) == 0
+                    draw_scene(eng, W, H, if use_a: 0xFF101824u32 else: 0xFF802010u32)
+                    val rb = eng.read_pixels_with_source()
+                    if rb.source != "device_readback":
+                        not_device = not_device + 1
+                    mismatches = mismatches + gpu_perf_count_mismatches(
+                        rb.pixels, if use_a: oracle_a else: oracle_b)
+                    kept_changed = kept_changed + gpu_perf_count_mismatches(
+                        prev.pixels, if prev_a: oracle_a else: oracle_b)
+                    unsafe(capabilities: [ffi]):
+                        heap_release_sole_u32_array(prev.pixels)
+                    prev = rb
+                    prev_a = use_a
+                    n = n + 1
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(prev.pixels)
+                val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+                step("cuda: a mirror-path draw after a device readback matches software")
+                # Translucent text is drawn on the host mirror (the device
+                # kernel only copies opaque glyphs), starting from the mirror
+                # the last readback refreshed; a stale mirror changes pixels.
+                draw_scene(eng, W, H, 0xFF802010u32)
+                val before = eng.read_pixels_with_source()
+                unsafe(capabilities: [ffi]):
+                    heap_release_sole_u32_array(before.pixels)
+                draw_mirror_text(eng)
+                val after = eng.read_pixels_with_source()
+                var sw2 = Engine2D.create_with_backend(W, H, "software")
+                draw_scene(sw2, W, H, 0xFF802010u32)
+                draw_mirror_text(sw2)
+                val oracle_text = sw2.read_pixels()
+                sw2.shutdown()
+                val mirror_mismatches = gpu_perf_count_mismatches(after.pixels, oracle_text)
+                val text_changed = gpu_perf_count_mismatches(oracle_text, oracle_b)
+                eng.shutdown()
+                val frame_kb = (W.to_i64() * H.to_i64() * 8) / 1024
+                print "[cuda-frame-memory] cuda {W}x{H}: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} frame_kb={frame_kb} mismatches={mismatches} kept_changed={kept_changed} not_device={not_device} mirror_text_mismatches={mirror_mismatches} text_px={text_changed} mirror_source={after.source}"
+                expect(text_changed > 0).to_equal(true)
+                expect(mirror_mismatches).to_equal(0)
+                expect(not_device).to_equal(0)
+                expect(mismatches).to_equal(0)
+                expect(kept_changed).to_equal(0)
+                expect(cap_kb < MAX_CAPACITY_KB_PER_FRAME).to_equal(true)

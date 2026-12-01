@@ -189,7 +189,12 @@ fn jit_var_optimization_facts_none() -> JitVarOptimizationFacts:
     jit_var_optimization_facts(false, 0, false, false, true, true)
 
 fn jit_var_optimization_fact_list(var_facts: JitVarOptimizationFacts) -> [text]:
-    var facts: [text] = []
+    _jit_append_var_optimization_facts([], var_facts)
+
+# Append once into the consumer's fact list rather than materializing a
+# temporary list and copying its entries in each hotspot planning path.
+fn _jit_append_var_optimization_facts(prefix: [text], var_facts: JitVarOptimizationFacts) -> [text]:
+    var facts = prefix
     if var_facts.has_var_reassignment and var_facts.reassignment_count > 0:
         facts = facts.push("var.reassignment")
     if var_facts.ssa_transform:
@@ -227,9 +232,7 @@ fn jit_hotspot_plan_with_var_facts(
 ) -> JitHotspotPlan:
     val base = jit_hotspot_plan_from_profile(profile, config, typed_mir, safe_deopt)
     val var_reason = jit_var_optimization_reason(var_facts)
-    var merged_facts = base.facts
-    for fact in jit_var_optimization_fact_list(var_facts):
-        merged_facts = merged_facts.push(fact)
+    val merged_facts = _jit_append_var_optimization_facts(base.facts, var_facts)
     if not base.eligible:
         return JitHotspotPlan(
             function_name: base.function_name,
@@ -669,9 +672,8 @@ fn _jit_hotspot_source_scan(source: text) -> JitHotspotSourceScan:
     )
 
 fn _jit_hotspot_backend_plugin_fact_build(profile: FunctionProfile, config: TieredJitConfig, backend_name: text) -> JitHotspotFactBuild:
-    var facts = jit_hotspot_profile_facts(profile, config, profile.typed_mir, profile.safe_deopt)
-    for fact in jit_var_optimization_fact_list(profile.var_facts):
-        facts = facts.push(fact)
+    var facts = _jit_append_var_optimization_facts(
+        jit_hotspot_profile_facts(profile, config, profile.typed_mir, profile.safe_deopt), profile.var_facts)
     if profile.typed_mir and profile.safe_deopt and jit_var_optimization_implies_scalar_cleanup(profile.var_facts):
         facts = facts.push("ssa.canonical")
         facts = facts.push("alias_stable")

@@ -1,0 +1,99 @@
+"""REQ-05: indexed relocation lookup preserves scan ownership and ordering."""
+# @req: REQ-05
+# @req: REQ-14
+use std.spec.{describe, it, expect, fail}
+use compiler.loader.smf_reloc_partition.{smf_partition_code_relocations_v1}
+use compiler.backend.linker.obj_taker.{SmfSymbol, SymbolType, SymbolBinding}
+use compiler.backend.linker.smf_reader_memory.{SmfRelocEntry}
+
+fn lookup_symbol(name: text, offset: i64, size: i64) -> SmfSymbol:
+    SmfSymbol(name: name, section_index: 0, offset: offset, size: size,
+        ty: SymbolType.Function, binding: SymbolBinding.Global,
+        is_generic_template: false, template_param_count: 0, template_offset: 0)
+
+fn lookup_reloc(offset: i64, kind: i32) -> SmfRelocEntry:
+    SmfRelocEntry(offset: offset, symbol_index: 7, reloc_type: kind, addend: 3)
+
+# Inspect the real result variants; RC71 does not resolve Result query methods.
+fn smf_lookup_result_ok(result: Result<Dict<text, [SmfRelocEntry]>, text>) -> bool:
+    match result:
+        case Ok(_): true
+        case Err(_): false
+
+fn smf_lookup_result_parts(result: Result<Dict<text, [SmfRelocEntry]>, text>) -> Dict<text, [SmfRelocEntry]>:
+    match result:
+        case Ok(parts): parts
+        case Err(reason):
+            fail("expected relocation partition success: {reason}")
+            {}
+
+fn smf_lookup_result_error(result: Result<Dict<text, [SmfRelocEntry]>, text>) -> text:
+    match result:
+        case Err(reason): reason
+        case Ok(_):
+            fail("expected relocation partition error")
+            ""
+
+describe "SMF ordered relocation lookup parity":
+    it "keeps input order in buckets for unordered relocations":
+        val result = smf_partition_code_relocations_v1(
+            [lookup_reloc(24, 2), lookup_reloc(4, 1), lookup_reloc(16, 3)],
+            [lookup_symbol("first", 0, 12), lookup_symbol("second", 16, 16)])
+        expect(smf_lookup_result_ok(result)).to_equal(true)
+        val parts = smf_lookup_result_parts(result)
+        expect(parts["second"][0].offset).to_equal(8)
+        expect(parts["second"][1].offset).to_equal(0)
+        expect(parts["second"][1].reloc_type).to_equal(3)
+        expect(parts["first"][0].symbol_index).to_equal(7)
+        expect(parts["first"][0].addend).to_equal(3)
+
+    it "accepts unordered symbol tables through the scan":
+        val result = smf_partition_code_relocations_v1([lookup_reloc(4, 2)],
+            [lookup_symbol("later", 32, 8), lookup_symbol("first", 0, 8)])
+        expect(smf_lookup_result_ok(result)).to_equal(true)
+        expect(smf_lookup_result_parts(result)["first"][0].offset).to_equal(4)
+
+    it "does not reject overlap when only one symbol contains the full patch":
+        val result = smf_partition_code_relocations_v1([lookup_reloc(4, 1)],
+            [lookup_symbol("outer", 0, 16), lookup_symbol("inner", 4, 4)])
+        expect(smf_lookup_result_ok(result)).to_equal(true)
+        expect(smf_lookup_result_parts(result)["outer"][0].offset).to_equal(4)
+
+    it "retains overlap error for two full owners":
+        val result = smf_partition_code_relocations_v1([lookup_reloc(8, 2)],
+            [lookup_symbol("outer", 0, 16), lookup_symbol("inner", 8, 8)])
+        expect(smf_lookup_result_error(result)).to_equal("SMF relocation belongs to overlapping code symbols")
+
+    it "checks gaps and width across adjacent symbol boundaries":
+        val symbols = [lookup_symbol("first", 8, 8), lookup_symbol("second", 16, 8)]
+        expect(smf_lookup_result_ok(smf_partition_code_relocations_v1([lookup_reloc(0, 2)], symbols))).to_equal(false)
+        expect(smf_lookup_result_ok(smf_partition_code_relocations_v1([lookup_reloc(12, 1)], symbols))).to_equal(false)
+        expect(smf_lookup_result_ok(smf_partition_code_relocations_v1([lookup_reloc(16, 1)], symbols))).to_equal(true)
+
+    it "avoids endpoint overflow near the signed address limit":
+        val symbols = [lookup_symbol("high", 0x7FFFFFFFFFFFFFF0, 32)]
+        val result = smf_partition_code_relocations_v1(
+            [lookup_reloc(0x7FFFFFFFFFFFFFF7, 1)], symbols)
+        expect(smf_lookup_result_ok(result)).to_equal(true)
+        expect(smf_lookup_result_parts(result)["high"][0].offset).to_equal(7)
+        expect(smf_lookup_result_error(smf_partition_code_relocations_v1(
+            [lookup_reloc(0x7FFFFFFFFFFFFFF8, 1)], symbols))).to_equal("SMF relocation offset is invalid")
+
+    it "preserves relocation error precedence and empty input":
+        val overlaps = [lookup_symbol("a", 0, 16), lookup_symbol("b", 0, 16)]
+        expect(smf_lookup_result_parts(smf_partition_code_relocations_v1([], overlaps)).len()).to_equal(0)
+        expect(smf_lookup_result_error(smf_partition_code_relocations_v1([lookup_reloc(-1, 99)], overlaps))).to_equal("unsupported SMF relocation wire type 99")
+        expect(smf_lookup_result_ok(smf_partition_code_relocations_v1([lookup_reloc(0, 2)], []))).to_equal(false)
+
+    it "falls back for overlapping intervals beyond the signed endpoint limit":
+        val result = smf_partition_code_relocations_v1(
+            [lookup_reloc(0x7FFFFFFFFFFFFFF8, 2)],
+            [lookup_symbol("high", 0x7FFFFFFFFFFFFFF0, 32),
+             lookup_symbol("overlap", 0x7FFFFFFFFFFFFFF8, 8)])
+        expect(smf_lookup_result_error(result)).to_equal("SMF relocation belongs to overlapping code symbols")
+
+    it "preserves mixed inventories and the empty-name scan behavior":
+        val mixed = [lookup_symbol("ignored", -1, 16), lookup_symbol("real", 0, 16)]
+        expect(smf_lookup_result_parts(smf_partition_code_relocations_v1([lookup_reloc(4, 2)], mixed))["real"][0].offset).to_equal(4)
+        val unnamed = [lookup_symbol("", 0, 16), lookup_symbol("real", 0, 16)]
+        expect(smf_lookup_result_parts(smf_partition_code_relocations_v1([lookup_reloc(4, 2)], unnamed))["real"][0].offset).to_equal(4)

@@ -39,3 +39,9 @@ from a source byte scan (`:408`) and may only suggest candidates. The shared
 service design that replaces source-fed specialization with validated IR, typed
 descriptors, a benefit estimate and entered-code evidence is
 `doc/05_design/compiler/jit/shared_hotspot_execution_service.md`.
+
+## Web shared execution
+
+Hotspot, tier and JIT-entry work that a web script engine will consume follows
+`doc/05_design/ui/web/simple_web_shared_execution.md` (sections 5, 6 and appendix R.4 a, lane L10).
+Read [simple_web_shared_execution](../../feature_expert/simple_web_shared_execution/skill.md) first; TODO ids 660 and up.

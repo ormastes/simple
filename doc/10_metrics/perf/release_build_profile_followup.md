@@ -438,3 +438,32 @@ The median paired HIR tail reduction was 48.62%. The cold whole-build median pai
 The Windows native acceptance run reached the revised single-file route before the automatic MIR worker admission failed. The coordinator had 1,990,648 KiB available for the worker against a 9,000,000 KiB estimate. The [single-file MIR follow-up](https://github.com/ormastes/simple/actions/runs/46609115796) skips that automatic admission for a known one-file closure and retains explicit sharding and memory admission behavior. Linux and Windows verification are pending on that commit.
 
 The [RISC-V repair job](https://github.com/ormastes/simple/actions/runs/46604297222) passed its cross-build emulator sanity check and emitted a verified RV64 image with SHA-256 `e73666bd90a6b3b2ceef03b191c1a5a60cc3cfdea675061c834e37e97d512c58`. The same image started under local QEMU with the RISC-V C++ runtime supplied in a scratch library directory. Full target test execution remains separate.
+
+## Edited source and native platform checks
+
+The Linux x64 compiler from 37faaaf3d51be124eb229693a4ce08d07df2935e
+(provisional rung 1, SHA-256 8cdc378df0e8fd4108ade835a5e7082292c78734b3b4a819811f4939e99ada7d)
+warmed its dependencies, built a tracked Hello, and rebuilt it after a same-size
+edit with its mtime preserved. Default MIR settings selected zero shard workers for
+the known single-file closure. The edited target compiled one module and linked.
+The executable printed the edited text. Both x64 ladder jobs passed from this
+revision. The local Windows acceptance and standalone SPipe evidence remain open.
+[Phase ladder](https://github.com/ormastes/simple/actions/runs/46609115796)
+
+The single-read SCV candidate 3fdfa473de2ee72c7b3427a789f5b37c5dc780fd
+passed a separate Linux x64 same-size, preserved-mtime edit diagnostic using
+the compiler digest from the pilot and fixture 6b43e3ed2b27e8411db83ba459aadaf0bd28468d.
+With MIR sharding explicitly disabled for this diagnostic, the edited target
+compiled, linked, and printed the changed text. Worker PID 1023 emitted one
+ordered pair of direct stderr decode markers at rows 5,000 and 10,000 of 10,055
+between final HIR module completion and the stage-completion marker. It emitted
+one earlier decode before the module completed. Process-local syscall order gives
+the count. The trace had an absolute clock discontinuity and supplies no timing
+comparison. The previously reported three paired observations remain a pilot.
+[Candidate build](https://github.com/ormastes/simple/actions/runs/46600202329)
+
+The FreeBSD x64 VM built and ran Hello from repair revision
+1f09ae35baa183a400e7f4a2af625aae5861a0a1. Its provisional rung-1
+image was verified against the retained attempt and published asset. SHA-256
+0cea7f15b1e5ed253659d29ebf5627bc9f23979b2e5be20b24756d9b3fa6f59a identifies
+the image. [FreeBSD ladder job](https://github.com/ormastes/simple/actions/runs/46604297222/job/142493049136)
