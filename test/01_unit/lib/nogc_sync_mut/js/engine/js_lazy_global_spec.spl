@@ -1,0 +1,61 @@
+# JS engine lazily created globals (String, Number, Boolean, RegExp, fetch and
+# the timer functions), checked against Chromium as the oracle: each is one
+# function object for the life of the interpreter, and reading it again
+# registers nothing.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+# Run `source` on `interpreter`: "ok" or the error text.
+fn exec_js(interpreter: JsInterpreter, logger: JsLogger, source: text) -> text:
+    match JsParser.new(source, logger).parse_program():
+        Ok(statements):
+            match interpreter.execute(statements):
+                Ok(_): "ok"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
+# Run `source` and return global `r` as text.
+fn run_js(source: text) -> text:
+    val logger = JsLogger.new("js-lazy-global-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    val outcome = exec_js(interpreter, logger, source)
+    if outcome != "ok":
+        return outcome
+    match interpreter.lookup_global_value("r"):
+        Some(v): js_to_string(v)
+        None: "<no r>"
+
+# "<functions registered> <globals defined>" by `body` after `setup` ran.
+fn registered_by(setup: text, body: text) -> text:
+    val logger = JsLogger.new("js-lazy-global-spec", LogLevel.Error)
+    val interpreter = JsInterpreter.new(logger)
+    val prepared = exec_js(interpreter, logger, setup)
+    val functions_before = interpreter.functions.len()
+    val globals_before = interpreter.global_var_names.len()
+    val ran = exec_js(interpreter, logger, body)
+    if prepared != "ok" or ran != "ok":
+        return "{prepared} / {ran}"
+    "{interpreter.functions.len() - functions_before} {interpreter.global_var_names.len() - globals_before}"
+
+describe "JS lazily created globals":
+    it "gives the same function object on every read":
+        expect(run_js("var r = '' + (String === String) + (Number === Number) + (Boolean === Boolean) + (RegExp === RegExp);")).to_equal("truetruetruetrue")
+        expect(run_js("var r = '' + (setTimeout === setTimeout) + (clearTimeout === clearTimeout) + (fetch === fetch);")).to_equal("truetruetrue")
+        expect(run_js("var a = String; function f() { return String; } var r = '' + (f() === a);")).to_equal("true")
+
+    it "keeps a property assigned to one":
+        expect(run_js("Number.tag = 5; var r = '' + Number.tag;")).to_equal("5")
+
+    it "still calls and constructs through them":
+        expect(run_js("var r = String(12) + ':' + Number('3') + ':' + Boolean(0) + ':' + typeof setTimeout;")).to_equal("12:3:false:function")
+
+    it "registers nothing when a global is read again":
+        expect(registered_by("var a = String; var b = Number; var c = setTimeout;", "var n = 0; for (var i = 0; i < 100; i++) { var s = String; var t = Number; var u = setTimeout; n = n + 1; }")).to_equal("0 0")
+
+    it "registers each global once on first read":
+        expect(registered_by("var a = 1;", "var x = Boolean; var y = Boolean; var z = RegExp;")).to_equal("2 2")

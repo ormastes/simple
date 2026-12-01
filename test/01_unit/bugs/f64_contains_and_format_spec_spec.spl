@@ -1,0 +1,109 @@
+"""
+# f64 array membership and f-string format-spec Specification
+
+**Feature IDs:** N/A
+**Category:** Runtime
+**Difficulty:** 3/5
+**Status:** Fixed
+**Research:** doc/08_tracking/bug/native_array_contains_f64_needle_unboxed_2026-12-01.md,
+doc/08_tracking/bug/native_fstring_format_spec_f64_prints_value_handle_2026-12-01.md
+
+## Overview
+
+Two compiled-lane (JIT and `compile --native`) value bugs:
+
+1. `[1.0, 11.0, 3.0].contains(11.0)` returned false. The array `contains`
+   lowering tagged int needles but handed a raw f64 needle to `rt_contains`,
+   which reads it as a tagged word and never matches. `index_of` already
+   boxed float needles. Membership now uses the same value equality as `==`:
+   1.0 == 1.0, -0.0 == 0.0, NaN is never a member.
+2. `"{x:.2}"` printed `<value:0x...>`. The `{expr:spec}` builtin passed the
+   raw f64 word and the spec text handle to a `(value, ptr, len)` ABI. The
+   value is now boxed by its static type and the spec crosses as ptr/len.
+   A float with a precision and no type code formats as fixed point (`.2` ==
+   `.2f`) on every lane; the interpreter used to truncate the display text.
+
+The same program, printed line by line, is the native probe:
+test/01_unit/bugs/f64_contains_and_format_probe.spl.
+"""
+
+use std.spec
+
+describe "f64 array membership":
+    it "finds an equal float in an untyped float array":
+        val b = [1.0, 11.0, 3.0]
+        val x = 11.0
+        expect(b.contains(x)).to_equal(true)
+        expect(b.contains(11.0)).to_equal(true)
+        expect(b.contains(2.0)).to_equal(false)
+        expect(b.index_of(x)).to_equal(1)
+
+    it "finds an equal float in a typed f64 array":
+        val a: [f64] = [1.0, 11.0, 3.0]
+        expect(a.contains(11.0)).to_equal(true)
+        expect(a.contains(2.5)).to_equal(false)
+
+    it "supports in / not in with a float needle":
+        val b = [1.0, 11.0, 3.0]
+        val x = 3.0
+        expect(x in b).to_equal(true)
+        expect(2.0 not in b).to_equal(true)
+
+    it "treats -0.0 and 0.0 as equal, like ==":
+        val z = 0.0
+        val nz = -0.0
+        expect(nz == z).to_equal(true)
+        val b = [1.0, z]
+        expect(b.contains(nz)).to_equal(true)
+
+    it "never finds NaN, like ==":
+        val nan = 0.0 / 0.0
+        expect(nan == nan).to_equal(false)
+        val b = [1.0, nan]
+        expect(b.contains(nan)).to_equal(false)
+        expect(b.contains(0.0 / 0.0)).to_equal(false)
+
+describe "f-string format spec on floats":
+    it "formats precision without a type code as fixed point":
+        val fl = 3.14159
+        expect("{fl:.2}").to_equal("3.14")
+        expect("{fl:.0}").to_equal("3")
+        expect("{fl:.2f}").to_equal("3.14")
+        expect("{fl}").to_equal("3.14159")
+
+    it "formats negative values and negative zero":
+        val ng = -2.25
+        val nz = -0.0
+        expect("{ng:.1}").to_equal("-2.2")
+        expect("{ng:.3f}").to_equal("-2.250")
+        expect("{nz:.1}").to_equal("-0.0")
+
+    it "applies width and alignment":
+        val big = 1234.5
+        expect("[{big:10.2}]").to_equal("[1234.50   ]")
+        expect("[{big:>10.2}]").to_equal("[   1234.50]")
+        expect("[{big:010.1f}]").to_equal("[00001234.5]")
+
+    it "renders NaN and infinities":
+        val nan = 0.0 / 0.0
+        val inf = 1.0 / 0.0
+        val ninf = -1.0 / 0.0
+        expect("{nan:.2}").to_equal("NaN")
+        expect("{inf:.2}").to_equal("inf")
+        expect("{ninf:.2}").to_equal("-inf")
+
+    it "formats f32 values":
+        val f: f32 = 1.25
+        expect("{f:.3}").to_equal("1.250")
+
+describe "f-string format spec on ints and text":
+    it "keeps int specs working":
+        val i = 42
+        expect("[{i:5}]").to_equal("[42   ]")
+        expect("[{i:>5}]").to_equal("[   42]")
+        expect("{i:05d}").to_equal("00042")
+        expect("{i:x}").to_equal("2a")
+
+    it "truncates text with a precision":
+        val s = "abcdef"
+        expect("{s:.3}").to_equal("abc")
