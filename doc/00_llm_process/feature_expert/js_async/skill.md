@@ -50,7 +50,7 @@ generators and Simple-language async page scripts.
   per-handler props on the promise object: `object_store.remove_property`
   rebuilds the whole slot index, which made every reaction O(all props)
   (a 200-step `.then` chain took 67 s under `simple run`; 1200 steps now
-  take 101 s, still super-linear, see the TODO row).
+  take 101 s, still super-linear, todo 612).
 - Page loop: `BrowserSession` flush loop (`browser_session.spl` ~3915) and
   `advance_time` (`browser_session_runtime.spl`) both pump this queue; spec
   `async/js_page_job_ordering_spec.spl`. A body `innerHTML` write (sync or
