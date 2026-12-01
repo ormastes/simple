@@ -908,18 +908,21 @@ impl Lowerer {
 
     /// Named arguments on a METHOD call (`q.m(b: p, a: o)`, `Q.s(b:, a:)`):
     /// map them onto the declared slots exactly like a free function
-    /// (`bind_named_call_args`). The declared names come from
-    /// `method_param_names[Owner.method]`; when the receiver's owner is not a
-    /// recorded type (a receiver typed only by a trait bound, or erased),
-    /// every recorded (non-variadic) `*.method` row must agree. Without this
-    /// the arguments were passed in SOURCE order: `p` bound to `a`
-    /// (jit_named_method_args_bound_by_position_2026-12-02). When the rows
-    /// disagree, the source-order call is kept only if source order equals
-    /// declared order for EVERY candidate; otherwise it is a lowering error
-    /// (the JIT runs the module interpreted, which binds by name) - never a
-    /// silent wrong bind. No visible declaration at all keeps source order.
-    /// The flag is true when the arguments were re-bound into declared slot
-    /// order.
+    /// (`bind_named_call_args`). Without this the arguments were passed in
+    /// SOURCE order: `p` bound to `a`
+    /// (jit_named_method_args_bound_by_position_2026-12-02).
+    ///
+    /// Names come from `method_param_names[Owner.method]`, trying the owner as
+    /// given and then bare (module path and generic arguments stripped). With
+    /// no row for the owner, another declaration's row is adopted ONLY when
+    /// nothing at all is recorded for the owner (a receiver typed by a trait
+    /// bound, a type parameter, or erased), every `*.method` row agrees, and
+    /// the call fills every slot (so no candidate's defaults are consulted).
+    /// Otherwise the source-order call is kept only if source order equals
+    /// declared order for EVERY candidate, else it is a lowering error (the
+    /// JIT runs the module interpreted, which binds by name) - never another
+    /// type's row re-binding a call. No visible declaration keeps source order.
+    /// The flag is true when the arguments were re-bound into slot order.
     pub(super) fn bind_named_method_args(
         &mut self,
         owner: Option<&str>,
@@ -928,56 +931,60 @@ impl Lowerer {
         args_hir: Vec<HirExpr>,
         ctx: &mut FunctionContext,
     ) -> LowerResult<(Vec<HirExpr>, bool)> {
-        let owned_key = owner
+        let bare_owner = owner.map(|o| {
+            let o = o.split('<').next().unwrap_or(o);
+            o.rsplit('.').next().unwrap_or(o).to_string()
+        });
+        let owned_key = [owner.map(str::to_string), bare_owner.clone()]
+            .into_iter()
+            .flatten()
             .map(|o| format!("{o}.{method}"))
-            .filter(|k| self.method_param_names.get(k).is_some_and(|row| !row.is_empty()));
-        let (key, names) = match owned_key {
-            Some(key) => {
-                let names = self.method_param_names[&key].clone();
-                (key, names)
-            }
-            None => {
-                let rows: Vec<(String, Vec<String>)> = self
-                    .method_param_names
-                    .iter()
-                    .filter(|(k, _)| k.rsplit_once('.').is_some_and(|(_, m)| m == method))
-                    .filter(|(_, row)| !row.is_empty())
-                    .map(|(k, row)| (k.clone(), row.clone()))
-                    .collect();
-                // No declaration of `.method` is visible at all (builtin,
-                // extern, unresolved import): keep the source-order call, as
-                // before - there is nothing to bind against.
-                let Some((first_key, first_row)) = rows.first().cloned() else {
-                    return Ok((args_hir, false));
-                };
-                if rows.iter().all(|(_, row)| *row == first_row) {
-                    (first_key, first_row)
-                } else if rows.iter().all(|(_, row)| {
-                    args.len() <= row.len()
-                        && args.iter().enumerate().all(|(i, a)| a.name.as_ref().map_or(true, |n| row[i] == *n))
-                }) {
-                    // Candidates disagree, but source order IS declared order
-                    // for every one of them: the source-order call is the
-                    // by-name binding whichever method runs.
-                    return Ok((args_hir, false));
-                } else {
-                    return Err(LowerError::Unsupported(format!(
-                        "method call `.{method}(...)` uses named arguments out of declared order, but the \
-                         declared parameter names of `{}.{method}` are unknown here ({} candidate \
-                         declarations disagree); pass the arguments positionally",
-                        owner.unwrap_or("?"),
-                        rows.len()
-                    )));
-                }
-            }
+            .find(|k| self.method_param_names.get(k).is_some_and(|row| !row.is_empty()));
+        if let Some(key) = owned_key {
+            let names = self.method_param_names[&key].clone();
+            let defaults = self
+                .fn_param_defaults
+                .get(&key)
+                .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&key)))
+                .cloned()
+                .unwrap_or_else(|| vec![None; names.len()]);
+            return Ok((self.bind_named_call_args(&key, &names, &defaults, args, args_hir, ctx)?, true));
+        }
+        let mut rows: Vec<(String, Vec<String>)> = self
+            .method_param_names
+            .iter()
+            .filter(|(k, row)| !row.is_empty() && k.rsplit_once('.').is_some_and(|(_, m)| m == method))
+            .map(|(k, row)| (k.clone(), row.clone()))
+            .collect();
+        rows.sort();
+        // No declaration of `.method` is visible at all (builtin, extern,
+        // unresolved import): keep the source-order call, as before.
+        let Some((first_key, first_row)) = rows.first().cloned() else {
+            return Ok((args_hir, false));
         };
-        let defaults = self
-            .fn_param_defaults
-            .get(&key)
-            .or_else(|| self.global_method_param_defaults.as_ref().and_then(|defs| defs.get(&key)))
-            .cloned()
-            .unwrap_or_else(|| vec![None; names.len()]);
-        Ok((self.bind_named_call_args(&key, &names, &defaults, args, args_hir, ctx)?, true))
+        let owner_unknown = bare_owner.as_deref().map_or(true, |o| {
+            let prefix = format!("{o}.");
+            !self.method_param_names.keys().any(|k| k.starts_with(&prefix))
+        });
+        if owner_unknown && args.len() == first_row.len() && rows.iter().all(|(_, row)| *row == first_row) {
+            let no_defaults = vec![None; first_row.len()];
+            return Ok((self.bind_named_call_args(&first_key, &first_row, &no_defaults, args, args_hir, ctx)?, true));
+        }
+        if rows.iter().all(|(_, row)| {
+            args.len() <= row.len()
+                && args.iter().enumerate().all(|(i, a)| a.name.as_ref().map_or(true, |n| row[i] == *n))
+        }) {
+            // Source order IS declared order for every candidate: the
+            // source-order call is the by-name binding whichever method runs.
+            return Ok((args_hir, false));
+        }
+        Err(LowerError::Unsupported(format!(
+            "method call `.{method}(...)` uses named arguments out of declared order, but the declared \
+             parameter names of `{}.{method}` are not known here ({} candidate declaration(s)); \
+             pass the arguments positionally",
+            owner.unwrap_or("?"),
+            rows.len()
+        )))
     }
 
     fn lower_default_expr_in_callee_scope(

@@ -1725,6 +1725,42 @@ fn named_static_method_args_bind_by_name() {
 }
 
 #[test]
+fn named_method_args_on_generic_owner_ignore_unrelated_namesake() {
+    // `Box<i64>.m` must use Box's own row, never `A.m`'s opposite order.
+    let slots = main_return_call_slots(
+        "struct A:\n    k: i64\n\nimpl A:\n    fn m(b: i64, a: i64) -> i64:\n        a\n\nstruct Box<T>:\n    v: T\n\nimpl<T> Box<T>:\n    fn m(a: i64, b: i64) -> i64:\n        a\n\nfn main() -> i64:\n    val bx: Box<i64> = Box(v: 0)\n    return bx.m(b: 2, a: 1)\n",
+    );
+    assert_eq!(slots, vec![1, 2]);
+}
+
+const TRAIT_NAMESAKES: &str = "trait T:\n    fn tm(a: i64, b: i64) -> i64\n\nstruct Q:\n    k: i64\n\nimpl T for Q:\n    fn tm(a: i64, b: i64) -> i64:\n        a\n\nstruct Z:\n    k: i64\n\nimpl Z:\n    fn tm(b: i64, a: i64) -> i64:\n        a\n\n";
+
+#[test]
+fn named_method_args_disagreeing_candidates_out_of_order_is_a_lowering_error() {
+    // A trait-bound receiver has no owner row and the visible `*.tm` rows
+    // disagree: adopting either one could re-bind wrongly, so it must fail
+    // (the JIT then runs the module interpreted, which binds by name).
+    let err = parse_and_lower(&format!(
+        "{TRAIT_NAMESAKES}fn g<X: T>(x: X) -> i64:\n    return x.tm(b: 2, a: 1)\n"
+    ))
+    .expect_err("disagreeing candidates must not pick a row");
+    assert!(format!("{err:?}").contains("out of declared order"), "{err:?}");
+}
+
+#[test]
+fn named_method_args_disagreeing_candidates_in_declared_order_keep_source_order() {
+    // Source order equals declared order for the trait's row but NOT for
+    // `Z.tm`'s: still an error, since `Z.tm` is a candidate.
+    parse_and_lower(&format!("{TRAIT_NAMESAKES}fn g<X: T>(x: X) -> i64:\n    return x.tm(a: 1, b: 2)\n"))
+        .expect_err("source order is not declared order for every candidate");
+    // With only agreeing-in-order candidates the call lowers in source order.
+    parse_and_lower(
+        "trait T:\n    fn tm(a: i64, b: i64) -> i64\n\nstruct Z:\n    k: i64\n\nimpl Z:\n    fn tm(a: i64, b: i64, c: i64 = 0) -> i64:\n        a\n\nfn g<X: T>(x: X) -> i64:\n    return x.tm(a: 1, b: 2)\n",
+    )
+    .expect("source order equals declared order for every candidate");
+}
+
+#[test]
 fn named_method_arg_unknown_name_is_a_lowering_error() {
     let err = parse_and_lower(
         "struct Q:\n    k: i64\n\nimpl Q:\n    fn m(a: i64, b: i64) -> i64:\n        a\n\nfn main() -> i64:\n    val q = Q(k: 0)\n    return q.m(a: 1, c: 2)\n",
