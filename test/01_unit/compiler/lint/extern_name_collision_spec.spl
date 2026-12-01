@@ -9,9 +9,14 @@ Audience: compiler and tooling engineers maintaining import/linkage lints.
 Run with the test runner and read the per-scenario verdict lines.
 ## Compatibility and limitations
 Owner decision 2026-12-01: forbid the collision with a lint instead of a
-precedence rule. Only names visible in ONE module are checked; an extern and a
-Simple fn that merely co-compile in one unit without meeting in any module
-(the PR #13332 fixture shape) are not reported.
+precedence rule. Two scopes. (1) One module sees both names. (2) A bare call to
+an extern `X` whose module closure (the linted file and everything it imports,
+transitively; the program unit when the linted file is an entry) also defines a
+top-level Simple `fn X`, public or private, imported or not: measured on seed
+2452139b6d7fa17e, the interpreter and the JIT both bind that call to the Simple
+fn, so an alias does not help; only a rename does. A library file is checked
+against its own closure, so a collision assembled only by a later entry point is
+reported when that entry point is linted.
 """
 # @req: REQ-DIAG-POLICY-001
 
@@ -78,23 +83,60 @@ describe "extern_simple_name_collision lint":
         expect(_lint("multiline_vs_glob.spl").len()).to_equal(1)
         expect(_lint("paren_vs_glob.spl").len()).to_equal(1)
 
-    it "stays clean for an extern alone, a Simple fn alone, or an alias":
-        step("Lint extern_only, simple_only and aliased")
+    it "stays clean for an extern alone or a Simple fn alone":
+        step("Lint extern_only and simple_only")
         expect(_lint("extern_only.spl").len()).to_equal(0)
         expect(_lint("simple_only.spl").len()).to_equal(0)
-        expect(_lint("aliased.spl").len()).to_equal(0)
 
     it "ignores an extern its module does not export":
         step("Lint private_extern.spl")
         expect(_lint("private_extern.spl").len()).to_equal(0)
 
-    it "does not report a unit-wide co-compilation that meets in no module":
-        step("Lint the PR #13332 shape (unit_main.spl, unit_user.spl, simple_pid.spl)")
-        expect(_lint("unit_main.spl").len()).to_equal(0)
-        expect(_lint("unit_user.spl").len()).to_equal(0)
-        expect(_lint("simple_pid.spl").len()).to_equal(0)
 
     it "terminates and stays clean on an unresolvable import":
         step("Lint a source whose glob import does not resolve")
         val src = "use no_such_mod_xyz.*\nfn getpid() -> i64:\n    1\n"
         expect(extern_name_collision_findings(LintUnit(FIX_DIR + "/x.spl", src)).len()).to_equal(0)
+
+describe "extern_simple_name_collision: program-unit binding":
+    """A call to an extern binds a same-named Simple fn co-compiled anywhere in the unit."""
+
+    it "flags the PR #13332 fixture at its entry point, naming the call site":
+        step("Lint pr13332/main.spl (verbatim copy of test/fixtures/jit_glob_extern_reexport)")
+        val fs = _lint("pr13332/main.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].code).to_equal("extern_simple_name_collision")
+        expect(fs[0].level).to_equal(StaticLintLevel.Deny)
+        expect(fs[0].message.contains("pr13332/user.spl:5")).to_equal(true)
+        expect(fs[0].message.contains("pr13332/abi.spl:3")).to_equal(true)
+        expect(fs[0].message.contains("pr13332/wrap_a.spl:2")).to_equal(true)
+        expect(fs[0].line_num).to_equal(1)
+
+    it "flags an aliased Simple import: the alias does not change the binding":
+        step("Lint unit_main.spl and aliased.spl")
+        expect(_lint("unit_main.spl").len()).to_equal(1)
+        expect(_lint("aliased.spl").len()).to_equal(1)
+
+    it "flags a Simple fn that is loaded but never imported":
+        step("Lint unit_loaded_main.spl (other_mod has a private getpid)")
+        val fs = _lint("unit_loaded_main.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].message.contains("other_mod.spl:2")).to_equal(true)
+
+    it "flags a caller that declares the extern itself":
+        step("Lint unit_local_extern_main.spl")
+        val fs = _lint("unit_local_extern_main.spl")
+        expect(fs.len()).to_equal(1)
+        expect(fs[0].message.contains("unit_local_extern_user.spl:4")).to_equal(true)
+
+    it "reads an import indented under @when":
+        step("Lint when_indented.spl")
+        expect(_lint("when_indented.spl").len()).to_equal(1)
+
+    it "stays clean when the extern is never called, or the Simple fn is out of the unit":
+        step("Lint unit_uncalled, unit_user, simple_pid and method_only")
+        expect(_lint("unit_uncalled.spl").len()).to_equal(0)
+        expect(_lint("unit_user.spl").len()).to_equal(0)
+        expect(_lint("pr13332/user.spl").len()).to_equal(0)
+        expect(_lint("simple_pid.spl").len()).to_equal(0)
+        expect(_lint("method_only.spl").len()).to_equal(0)

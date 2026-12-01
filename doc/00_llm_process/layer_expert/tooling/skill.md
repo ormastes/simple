@@ -46,13 +46,17 @@ Sealed `*.sdn` files carry an empty `X.<algo>_<hex>.csm` sidecar (xxh3 default; 
 ## Lint: extern_simple_name_collision (2026-12-01)
 
 Deny-level static rule `src/compiler/90.tools/lint/rules/extern_simple_name_collision_rule.spl`
-(owner decision 2026-12-01: forbid, no precedence rule). Flags a module where one
-bare name resolves to both an `extern fn` and a Simple `fn` (local def, explicit
-`{}`/`()` list, single-item `use a.b.name`, glob, or hub `export use` / `export name`),
-naming both definitions and the import chain. Aliasing one side is the fix.
+(owner decision 2026-12-01: forbid, no precedence rule). Measured on seed
+2452139b6d7fa17e: a bare call to an `extern fn X` binds a top-level Simple
+`fn X` defined ANYWHERE in the program unit (public or private, imported,
+aliased, or never imported; its module only has to be loaded), in both the
+interpreter and the JIT. So the rule checks (1) one module seeing both names and
+(2) a bare extern call anywhere in the linted file's transitive import closure
+while that closure defines a Simple `fn X`. An alias is NOT a fix; rename one
+side. Imports are read at any indentation; top-level fns under `@when:` count,
+methods never do.
 Traps: static rule files MUST be named `<rule_id>_rule.spl`
-(`static_rule_dispatch_identity_spec`); the table is sorted by id. Only
-column-0 imports are read (an indented `use` under `@when:` is skipped). It does
-NOT catch the unit-wide shape (extern and Simple fn co-compiled but never meeting
-in one module). Census runner: `scripts/census/extern_name_collision_census.spl <list>`
-(~0.13 s/file; 13,969 src/lib+src/app files, 0 findings, seed db800f2d82523104).
+(`static_rule_dispatch_identity_spec`); the table is sorted by id; arrays are
+values, so shared mutable state (the reported set) lives on the memo class.
+A library file is checked against its own closure only; a collision assembled
+by an entry point is reported when that entry is linted.

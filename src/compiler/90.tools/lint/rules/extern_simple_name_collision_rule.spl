@@ -1,34 +1,44 @@
-# extern_simple_name_collision (deny): a bare name visible in one module must
-# not resolve to both an `extern fn` and a Simple `fn`.
+# extern_simple_name_collision (deny): an `extern fn` and a Simple `fn` must
+# not share a bare name where a call can reach both.
 #
-# Owner decision 2026-12-01 ("use the lint"): when an extern reached through a
-# glob (`use m.*`) or a hub re-export (`export use m.*`, `export name`) shares a
-# name with a Simple fn visible at the same call site, the interpreter and the
-# JIT both silently bind the Simple fn
-# (doc/08_tracking/bug/ on PR #13332, `jit_glob_extern_reexport` fixture). The
-# collision is forbidden here instead of being resolved by a precedence rule.
+# Owner decision 2026-12-01 ("use the lint"): forbid the collision instead of
+# resolving it with a precedence rule. PR #13332 found the failure
+# (`test/fixtures/jit_glob_extern_reexport`, bug
+# `extern_and_simple_fn_same_name_binding_2026-12-01.md`). Measured on seed
+# 2452139b6d7fa17e, a bare call to an extern `X` binds a Simple top-level
+# `fn X` defined ANYWHERE in the same program unit -- public or private,
+# imported, aliased, or never imported at all (its module only has to be
+# loaded) -- in the interpreter (wrong body runs) and the JIT (ambiguous call,
+# or the wrong body). So two scopes are checked, under one code:
 #
-# Scope: names visible in the linted module only -- its own top-level `fn` /
-# `extern fn`, plus every `use` (explicit list, paren list, single item, glob),
-# following only RE-EXPORT edges (`pub use`, `export use`, `export name`) into
-# imported modules, so a dependency's private imports are never visible. An
-# alias (`use m.{getpid as m_getpid}`) is the disambiguation. An extern and a
-# Simple fn that co-compile in one unit without meeting in any module are NOT
-# reported (unit-wide gap; see the spec header).
+#   1. module scope: one bare name visible in the linted module resolves to both
+#      an extern and a Simple fn (local defs, every `use` form, globs, and hub
+#      re-exports: `pub use`, `export use`, `export name`);
+#   2. unit scope: a bare call `X(` to an extern visible at the call site, in any
+#      module of the linted file's import closure (every `use`, transitively; the
+#      whole program unit when the linted file is an entry point), while some
+#      module of that closure defines a top-level Simple `fn X`.
 #
-# Cost: textual line scan, one parse per imported module per lint unit
-# (memoized), cycle-guarded, depth-bounded. No HIR, no whole-tree walk.
+# An alias does not fix scope 2; only a rename does. Imports are read at any
+# indentation (e.g. under `@when(...):`); a top-level fn under an `@when`/`@cfg`
+# block counts, a method never does.
+#
+# Cost: textual line scan, one parse per module per lint unit (memoized),
+# cycle-guarded, depth-bounded. No HIR, no whole-tree walk.
 
 use std.nogc_sync_mut.io.file_ops.{file_read, file_exists}
 use compiler.tools.lint.lint_rule_api.{LintParamsV1, LintUnit, StaticLintCategory, StaticLintFinding, StaticLintLevel, StaticLintRule, lint_rule_provider_iface, static_lint_rule}
 use compiler.tools.lint.rules.bound_import_graph.{bound_resolve_module}
 
 val ENC_MAX_DEPTH: i64 = 16
+val ENC_CLOSURE_MAX_DEPTH: i64 = 64
 
 struct EncDef:
     name: text
     is_extern: bool
     is_pub: bool
+    # Declared inside a fn body (local `extern fn`): not module-visible.
+    is_local: bool
     path: text
     line: i64
 
@@ -51,11 +61,16 @@ struct EncModule:
     defs: [EncDef]
     export_names: [text]
     imports: [EncImport]
+    lines: [text]
 
 class EncMemo:
-    paths: [text]
+    mod_index: Dict<text, i64>
+    mods: [EncModule]
+    surface_index: Dict<text, i64>
     surfaces: [[EncBinding]]
     visiting: [text]
+    # Names already reported (one finding per name).
+    reported: [text]
 
 fn _enc_strip_comment(s: text) -> text:
     val at = s.find("#")
@@ -120,19 +135,32 @@ fn _enc_parse_use(rest_in: text, reexport: bool, line: i64, form: text) -> [EncI
             aliases.push(pair[1])
     [EncImport(module: module, glob: glob, items: items, aliases: aliases, reexport: reexport, line: line, form: form)]
 
+# One indentation step (4 spaces or a tab), not deeper.
+fn _enc_first_level(raw: text) -> bool:
+    if raw.starts_with("\t"):
+        return not raw.starts_with("\t\t")
+    raw.starts_with("    ") and not raw.starts_with("     ")
+
 fn _enc_parse_module(source: text, path: text) -> EncModule:
     var defs: [EncDef] = []
     var export_names: [text] = []
     var imports: [EncImport] = []
     val lines = source.split("\n")
+    # True while inside a column-0 `@when(...):` / `@cfg(...):` block, whose
+    # first-level lines are module-level items.
+    var in_attr = false
     var i = 0
     while i < lines.len():
         val raw = _enc_strip_comment(lines[i])
         val line_no = i + 1
         i = i + 1
-        if raw.trim() == "" or raw.starts_with(" ") or raw.starts_with("\t"):
-            continue
         var t = raw.trim()
+        if t == "":
+            continue
+        val indented = raw.starts_with(" ") or raw.starts_with("\t")
+        if not indented:
+            in_attr = t.starts_with("@") and t.ends_with(":")
+        val module_level = not indented or (in_attr and _enc_first_level(raw))
         var is_pub = false
         if t.starts_with("pub "):
             is_pub = true
@@ -143,10 +171,11 @@ fn _enc_parse_module(source: text, path: text) -> EncModule:
                 is_pub = true
                 t = after
             else:
-                for n in after.split(","):
-                    val nm = _enc_ident(n.trim())
-                    if nm != "" and not export_names.contains(nm):
-                        export_names.push(nm)
+                if module_level:
+                    for n in after.split(","):
+                        val nm = _enc_ident(n.trim())
+                        if nm != "" and not export_names.contains(nm):
+                            export_names.push(nm)
                 continue
         elif t.starts_with("export "):
             is_pub = true
@@ -154,12 +183,13 @@ fn _enc_parse_module(source: text, path: text) -> EncModule:
         if t.starts_with("extern fn "):
             val nm = _enc_ident(t.substring(10, t.byte_len()))
             if nm != "":
-                defs.push(EncDef(name: nm, is_extern: true, is_pub: is_pub, path: path, line: line_no))
+                defs.push(EncDef(name: nm, is_extern: true, is_pub: is_pub, is_local: not module_level, path: path, line: line_no))
             continue
         if t.starts_with("fn "):
-            val nm = _enc_ident(t.substring(3, t.byte_len()))
-            if nm != "":
-                defs.push(EncDef(name: nm, is_extern: false, is_pub: is_pub, path: path, line: line_no))
+            if module_level:
+                val nm = _enc_ident(t.substring(3, t.byte_len()))
+                if nm != "":
+                    defs.push(EncDef(name: nm, is_extern: false, is_pub: is_pub, is_local: false, path: path, line: line_no))
             continue
         if t.starts_with("use "):
             var full = t
@@ -179,7 +209,15 @@ fn _enc_parse_module(source: text, path: text) -> EncModule:
             val form = shown.replace("{{ ", "{{").replace(" }", "}").replace(",}", "}")
             for imp in _enc_parse_use(full.substring(4, full.byte_len()), is_pub, line_no, form):
                 imports.push(imp)
-    EncModule(defs: defs, export_names: export_names, imports: imports)
+    EncModule(defs: defs, export_names: export_names, imports: imports, lines: lines)
+
+fn _enc_module(path: text, memo: EncMemo) -> EncModule:
+    if memo.mod_index.contains_key(path):
+        return memo.mods[memo.mod_index[path]]
+    val m = _enc_parse_module(file_read(path), path)
+    memo.mod_index[path] = memo.mods.len()
+    memo.mods.push(m)
+    m
 
 fn _enc_dir(path: text) -> text:
     val p = path.replace("\\", "/")
@@ -235,6 +273,17 @@ fn _enc_resolve(module: text, importer: text) -> text:
         steps = steps + 1
     ""
 
+# The module file an import loads: the module itself, or for `use a.b.name`
+# the module `a.b` when `a.b.name` is not a module.
+fn _enc_import_target(imp: EncImport, importer: text) -> text:
+    val whole = _enc_resolve(imp.module, importer)
+    if whole != "" or imp.glob or imp.items.len() > 0:
+        return whole
+    val at = imp.module.rfind(".")
+    if at <= 0:
+        return ""
+    _enc_resolve(imp.module.substring(0, at), importer)
+
 fn _enc_short(path: text) -> text:
     path.replace("\\", "/")
 
@@ -258,13 +307,10 @@ fn _enc_import_bindings(module_path: text, imp: EncImport, depth: i64, memo: Enc
         # `use a.b.name`: a module itself (namespace, no bare names) or one item.
         if _enc_resolve(imp.module, module_path) != "":
             return out
-        val at = imp.module.rfind(".")
-        if at <= 0:
-            return out
-        val target = _enc_resolve(imp.module.substring(0, at), module_path)
+        val target = _enc_import_target(imp, module_path)
         if target == "":
             return out
-        val item = imp.module.substring(at + 1, imp.module.byte_len())
+        val item = imp.module.substring(imp.module.rfind(".") + 1, imp.module.byte_len())
         for b in _enc_surface(target, depth + 1, memo):
             if b.name == item:
                 out.push(EncBinding(name: item, def: b.def, via: _enc_via(module_path, imp, b.via), line: imp.line))
@@ -281,21 +327,20 @@ fn _enc_import_bindings(module_path: text, imp: EncImport, depth: i64, memo: Enc
         k = k + 1
     out
 
-# Public surface of a module: pub/exported local fns and externs, plus its
-# re-exports (`pub use`, `export use`, and `export name` of an imported name).
+# Public surface of a module: pub/exported module-level fns and externs, plus
+# its re-exports (`pub use`, `export use`, and `export name` of an imported name).
 fn _enc_surface(path: text, depth: i64, memo: EncMemo) -> [EncBinding]:
-    var i = 0
-    while i < memo.paths.len():
-        if memo.paths[i] == path:
-            return memo.surfaces[i]
-        i = i + 1
+    if memo.surface_index.contains_key(path):
+        return memo.surfaces[memo.surface_index[path]]
     if depth >= ENC_MAX_DEPTH or memo.visiting.contains(path):
         return []
     memo.visiting.push(path)
-    val m = _enc_parse_module(file_read(path), path)
+    val m = _enc_module(path, memo)
     var out: [EncBinding] = []
     var local_names: [text] = []
     for d in m.defs:
+        if d.is_local:
+            continue
         local_names.push(d.name)
         if d.is_pub or m.export_names.contains(d.name):
             out.push(EncBinding(name: d.name, def: d, via: "", line: d.line))
@@ -313,7 +358,7 @@ fn _enc_surface(path: text, depth: i64, memo: EncMemo) -> [EncBinding]:
         for b in _enc_import_bindings(path, imp, depth, memo):
             if m.export_names.contains(b.name) and not local_names.contains(b.name):
                 out.push(b)
-    memo.paths.push(path)
+    memo.surface_index[path] = memo.surfaces.len()
     memo.surfaces.push(out)
     out
 
@@ -324,33 +369,141 @@ fn _enc_describe(b: EncBinding) -> text:
         return "{kind} at {loc} (local definition)"
     "{kind} at {loc} via {b.via}"
 
+fn _enc_finding(msg: text, name: text, line: i64) -> StaticLintFinding:
+    val hint = "rename the extern or the Simple fn `" + name + "`; an alias does not change which body a bare call binds"
+    StaticLintFinding("extern_simple_name_collision", StaticLintLevel.Deny, StaticLintCategory.Correctness, msg, hint, line, 0)
+
+# Scope 1: one bare name visible in the module is both an extern and a Simple fn.
+fn _enc_module_scope(path: text, m: EncModule, memo: EncMemo) -> [StaticLintFinding]:
+    var visible: [EncBinding] = []
+    for d in m.defs:
+        if not d.is_local:
+            visible.push(EncBinding(name: d.name, def: d, via: "", line: d.line))
+    for imp in m.imports:
+        for b in _enc_import_bindings(path, imp, 0, memo):
+            visible.push(b)
+    var out: [StaticLintFinding] = []
+    for e in visible:
+        if not e.def.is_extern or memo.reported.contains(e.name):
+            continue
+        for s in visible:
+            if s.def.is_extern or s.name != e.name:
+                continue
+            memo.reported.push(e.name)
+            val line = if e.line < s.line: e.line else: s.line
+            out.push(_enc_finding("`{e.name}` resolves to both an {_enc_describe(e)} and a {_enc_describe(s)}; the bare call binds the Simple fn in every lane", e.name, line))
+            break
+    out
+
+fn _enc_is_ident_char(c: text) -> bool:
+    c != "" and "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.".contains(c)
+
+# Line number of the first bare call `name(` in the module, or 0.
+fn _enc_bare_call_line(m: EncModule, name: text) -> i64:
+    val needle = name + "("
+    var i = 0
+    while i < m.lines.len():
+        val line = _enc_strip_comment(m.lines[i])
+        var from = 0
+        while true:
+            val rest = line.substring(from, line.byte_len())
+            val at_rel = rest.find(needle)
+            if at_rel < 0:
+                break
+            val at = from + at_rel
+            val before = if at > 0: line.substring(at - 1, at) else: ""
+            val head = line.substring(0, at).trim()
+            val is_def = head.ends_with("fn") or head.ends_with("fn ")
+            if not _enc_is_ident_char(before) and not is_def:
+                return i + 1
+            from = at + needle.byte_len()
+        i = i + 1
+    0
+
+# True when `name` is an extern visible inside module `path` (own declaration,
+# including a fn-local one, or imported).
+fn _enc_sees_extern(path: text, m: EncModule, name: text, memo: EncMemo) -> bool:
+    for d in m.defs:
+        if d.name == name:
+            if not d.is_extern:
+                return false
+    for d in m.defs:
+        if d.name == name and d.is_extern:
+            return true
+    for imp in m.imports:
+        if imp.glob or imp.aliases.contains(name) or imp.module.ends_with("." + name):
+            for b in _enc_import_bindings(path, imp, 0, memo):
+                if b.name == name and b.def.is_extern:
+                    return true
+    false
+
+# Scope 2: a bare call to an extern binds a Simple fn of the same name defined
+# anywhere in the linted file's import closure (the program unit).
+fn _enc_unit_scope(root: text, memo: EncMemo) -> [StaticLintFinding]:
+    var order: [text] = [root]
+    var hop_line: [i64] = [0]
+    var seen: Dict<text, i64> = {}
+    seen[root] = 0
+    var depth_of: [i64] = [0]
+    var q = 0
+    while q < order.len():
+        val path = order[q]
+        val depth = depth_of[q]
+        val hop = hop_line[q]
+        q = q + 1
+        if depth >= ENC_CLOSURE_MAX_DEPTH:
+            continue
+        for imp in _enc_module(path, memo).imports:
+            val target = _enc_import_target(imp, path)
+            if target == "" or seen.contains_key(target):
+                continue
+            seen[target] = order.len()
+            order.push(target)
+            val next_hop = if path == root: imp.line else: hop
+            hop_line.push(next_hop)
+            depth_of.push(depth + 1)
+    var externs: [EncDef] = []
+    var extern_names: [text] = []
+    for path in order:
+        for d in _enc_module(path, memo).defs:
+            if d.is_extern and not extern_names.contains(d.name) and not memo.reported.contains(d.name):
+                extern_names.push(d.name)
+                externs.push(d)
+    var out: [StaticLintFinding] = []
+    for e in externs:
+        var simple_def: [EncDef] = []
+        for path in order:
+            for d in _enc_module(path, memo).defs:
+                if not d.is_extern and d.name == e.name and simple_def.len() == 0:
+                    simple_def.push(d)
+        if simple_def.len() == 0:
+            continue
+        val s = simple_def[0]
+        var k = 0
+        while k < order.len():
+            val path = order[k]
+            val m = _enc_module(path, memo)
+            val call = _enc_bare_call_line(m, e.name)
+            if call > 0 and _enc_sees_extern(path, m, e.name, memo):
+                memo.reported.push(e.name)
+                val line = if path == root: call else: hop_line[k]
+                out.push(_enc_finding("call to extern `{e.name}` at {_enc_short(path)}:{call} (extern fn at {_enc_short(e.path)}:{e.line}) binds the Simple fn at {_enc_short(s.path)}:{s.line}, which is co-compiled in this unit; the interpreter and the JIT pick the Simple body whether or not it is imported or aliased", e.name, line))
+                break
+            k = k + 1
+    out
+
 # reason: rule entry takes the canonical LintUnit (path/content text) at the lint API boundary
 @allow(primitive_api)
 pub fn extern_name_collision_findings(unit: LintUnit) -> [StaticLintFinding]:
     if not unit.content.contains("fn ") and not unit.content.contains("use "):
         return []
-    val memo = EncMemo(paths: [], surfaces: [], visiting: [unit.path])
+    val memo = EncMemo(mod_index: {}, mods: [], surface_index: {}, surfaces: [], visiting: [unit.path], reported: [])
     val m = _enc_parse_module(unit.content, unit.path)
-    var visible: [EncBinding] = []
-    for d in m.defs:
-        visible.push(EncBinding(name: d.name, def: d, via: "", line: d.line))
-    for imp in m.imports:
-        for b in _enc_import_bindings(unit.path, imp, 0, memo):
-            visible.push(b)
-    var out: [StaticLintFinding] = []
-    var reported: [text] = []
-    for e in visible:
-        if not e.def.is_extern or reported.contains(e.name):
-            continue
-        for s in visible:
-            if s.def.is_extern or s.name != e.name:
-                continue
-            reported.push(e.name)
-            val line = if e.line < s.line: e.line else: s.line
-            val msg = "`{e.name}` resolves to both an {_enc_describe(e)} and a {_enc_describe(s)}; the bare call binds the Simple fn in every lane"
-            val hint = "rename one definition or import one side under an alias (`use m.{{" + e.name + " as other_name}`)"
-            out.push(StaticLintFinding("extern_simple_name_collision", StaticLintLevel.Deny, StaticLintCategory.Correctness, msg, hint, line, 0))
-            break
+    memo.mod_index[unit.path] = 0
+    memo.mods.push(m)
+    var out = _enc_module_scope(unit.path, m, memo)
+    for f in _enc_unit_scope(unit.path, memo):
+        out.push(f)
     out
 
 fn extern_name_collision_check_rule(params: LintParamsV1, unit: LintUnit) -> [StaticLintFinding]:
