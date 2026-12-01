@@ -14,6 +14,7 @@ use compiler.common.driver_compile_options.{TargetBuildProfileV1, TargetDebugReq
 
 use std.common.crypto.sha256.{sha256_bytes}
 use std.common.crypto.types.{crypto_text_to_bytes as text_to_bytes}
+use compiler.common.cache.canonical_identity.{canonical_identity_sort_texts}
 
 # HOISTED (2026-08-21): these were FUNCTION-LOCAL `use` lines. The parser
 # DISCARDS function-local `use` outright (10.frontend/core/parser_stmts.spl ->
@@ -84,19 +85,7 @@ fn _coh_text_lt(a: text, b: text) -> bool:
     ab.len() < bb.len()
 
 fn _coh_sorted_text(values: [text]) -> [text]:
-    # Explicit selection sort — [text].sort() is a no-op under the seed interpreter
-    var result = values
-    var i = 0
-    while i < result.len():
-        var j = i + 1
-        while j < result.len():
-            if _coh_text_lt(result[j], result[i]):
-                val tmp = result[i]
-                result[i] = result[j]
-                result[j] = tmp
-            j = j + 1
-        i = i + 1
-    result
+    canonical_identity_sort_texts(values)
 
 fn _coh_sha256_prefix_i64(canonical: text) -> i64:
     # First 8 digest bytes as little-endian i64 (matches to_bytes/from_bytes layout)
@@ -120,9 +109,10 @@ fn compile_options_hash_compute(backend: text, opt_level: i64, release: bool, de
     val dbg_str = if debug_info: "1" else: "0"
     val gc_str = if gc_off: "1" else: "0"
     val sorted_families = _coh_sorted_text(allowed_families)
-    var families_str = ""
+    var family_parts: [text] = []
     for family in sorted_families:
-        families_str = families_str + "{family.len()}:{family}"
+        family_parts.push("{family.len()}:{family}")
+    val families_str = family_parts.join("")
 
     # Version the changed profile semantics; legacy optimization-implies-release
     # keys cannot be reused under the independent target-profile contract.
@@ -148,18 +138,18 @@ fn compile_options_hash_compute(backend: text, opt_level: i64, release: bool, de
     # Link search and argument order are semantic; never sort these lists.
     # Empty defaults retain existing cache identities for legacy callers.
     if native_libraries.len() > 0 or native_library_paths.len() > 0 or native_linker_flags.len() > 0:
-        var libraries = ""
+        var library_parts: [text] = []
         for value in native_libraries:
-            libraries = libraries + _coh_component("item", value)
-        var paths = ""
+            library_parts.push(_coh_component("item", value))
+        var path_parts: [text] = []
         for value in native_library_paths:
-            paths = paths + _coh_component("item", value)
-        var flags = ""
+            path_parts.push(_coh_component("item", value))
+        var flag_parts: [text] = []
         for value in native_linker_flags:
-            flags = flags + _coh_component("item", value)
-        canonical = canonical + _coh_component("native-libraries", libraries)
-        canonical = canonical + _coh_component("native-library-paths", paths)
-        canonical = canonical + _coh_component("native-linker-flags", flags)
+            flag_parts.push(_coh_component("item", value))
+        canonical = canonical + _coh_component("native-libraries", library_parts.join(""))
+        canonical = canonical + _coh_component("native-library-paths", path_parts.join(""))
+        canonical = canonical + _coh_component("native-linker-flags", flag_parts.join(""))
     if library_mode != "":
         canonical = canonical + _coh_component("library-mode-v1", library_mode)
     # XRay static switch: appended last and only when on. Off adds no XRay
