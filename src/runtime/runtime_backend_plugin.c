@@ -373,6 +373,88 @@ int64_t spl_backend_plugin_run_v1(int64_t provider_value,
     return result;
 }
 
+/* Reports the provider's REAL descriptor so Simple-side admission judges what
+ * the provider advertises instead of a request-derived projection. Provider
+ * argument forms match spl_backend_plugin_run_v1; the vtable ABI is validated
+ * exactly as for run, but no request is needed and no session is opened. */
+static void bridge_put_u32(uint8_t *dst, size_t *at, uint32_t v) {
+    memcpy(dst + *at, &v, 4); *at += 4;
+}
+static void bridge_put_u64(uint8_t *dst, size_t *at, uint64_t v) {
+    memcpy(dst + *at, &v, 8); *at += 8;
+}
+static void bridge_put_slice(uint8_t *dst, size_t *at, simple_backend_slice_v1 s) {
+    bridge_put_u32(dst, at, (uint32_t)s.size);
+    if (s.size) memcpy(dst + *at, s.data, (size_t)s.size);
+    *at += (size_t)s.size;
+}
+
+int64_t spl_backend_plugin_describe_v1(int64_t provider_value) {
+    int64_t provider_len = 0;
+    const uint8_t *provider = boxed_bytes(provider_value, &provider_len);
+    if (!provider || provider_len <= 0) return bridge_envelope(100, 0, NULL, 0, NULL, 0);
+    void *library = NULL;
+    int owns_library = 0;
+    uint32_t provider_magic = 0;
+    if (provider_len >= 4) memcpy(&provider_magic, provider, 4);
+    if (provider_magic == SIMPLE_BACKEND_BRIDGE_PROVIDER_HANDLE_MAGIC_V1) {
+        uint32_t provider_version = 0; uint64_t handle = 0;
+        if (provider_len != SIMPLE_BACKEND_BRIDGE_PROVIDER_HANDLE_SIZE_V1)
+            return bridge_envelope(107, 0, NULL, 0, NULL, 0);
+        memcpy(&provider_version, provider + 4, 4);
+        memcpy(&handle, provider + 8, 8);
+        if (provider_version != SIMPLE_BACKEND_BRIDGE_VERSION_V1 || !handle)
+            return bridge_envelope(107, 0, NULL, 0, NULL, 0);
+        library = (void *)(uintptr_t)handle;
+    } else {
+        char *path = (char *)malloc((size_t)provider_len + 1);
+        if (!path) return bridge_envelope(101, 0, NULL, 0, NULL, 0);
+        memcpy(path, provider, (size_t)provider_len); path[provider_len] = 0;
+        library = bridge_library_open(path);
+        free(path);
+        if (!library) return bridge_envelope(103, 0, NULL, 0, NULL, 0);
+        owns_library = 1;
+    }
+    int64_t result;
+    simple_backend_plugin_entry_v1_fn entry = bridge_library_entry(library);
+    const simple_backend_descriptor_v1 *d = entry ? entry() : NULL;
+    if (!entry) {
+        result = bridge_envelope(104, 0, NULL, 0, NULL, 0);
+    } else if (!d || d->abi_version != 1 || d->struct_size < sizeof(*d) || !d->vtable ||
+        d->vtable->abi_version != 1 || d->vtable->struct_size < sizeof(*d->vtable) ||
+        !d->vtable->open_session || !d->vtable->compile_module ||
+        !d->vtable->finalize_object || !d->vtable->diagnostics ||
+        !d->vtable->close_session || !d->vtable->release_buffer) {
+        result = bridge_envelope(105, 0, NULL, 0, NULL, 0);
+    } else {
+        const simple_backend_slice_v1 f[5] = {
+            d->provider_identity, d->provider_version, d->build_id,
+            d->mir_abi_digest, d->targets_wire };
+        size_t total = 4 * 5 + 16;
+        int ok = 1;
+        for (int i = 0; i < 5; ++i) {
+            if (f[i].size > UINT32_MAX || (f[i].size && !f[i].data) ||
+                (size_t)f[i].size > SIZE_MAX - total) ok = 0;
+            else total += (size_t)f[i].size;
+        }
+        uint8_t *payload = ok ? (uint8_t *)calloc(1, total) : NULL;
+        if (!payload) {
+            result = bridge_envelope(ok ? 101 : 105, 0, NULL, 0, NULL, 0);
+        } else {
+            size_t at = 0;
+            for (int i = 0; i < 4; ++i) bridge_put_slice(payload, &at, f[i]);
+            bridge_put_u64(payload, &at, d->roles);
+            bridge_put_u64(payload, &at, d->capabilities);
+            bridge_put_slice(payload, &at, f[4]);
+            result = bridge_envelope(0, SIMPLE_BACKEND_RESULT_DESCRIPTOR_V1,
+                                     payload, at, NULL, 0);
+            free(payload);
+        }
+    }
+    if (owns_library) bridge_library_close(library);
+    return result;
+}
+
 int64_t spl_backend_plugin_batch_open_v1(int64_t provider_value,
                                          int64_t request_value) {
     int64_t provider_len = 0, request_len = 0;
