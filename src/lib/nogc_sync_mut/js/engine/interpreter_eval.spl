@@ -312,7 +312,9 @@ impl JsInterpreter:
     # step budget are restored afterwards.
     me _install_builtin_polyfills():
         self.builtin_polyfills_installed = true
-        self.define_global_value("__simple_now", JsValue.Function(id: self._register_native("__simple_now", NATIVE_CLOCK_NOW)))
+        # A private scope under the global one: helpers stay out of the page.
+        val poly_env = self.env_stack.create_env(self.global_env)
+        self.env_stack.define_var(poly_env, "__simple_now", JsValue.Function(id: self._register_native("__simple_now", NATIVE_CLOCK_NOW)))
         val saved_steps = self.execution_steps_remaining
         val saved_return = self.control_return
         val saved_break = self.control_break
@@ -323,8 +325,11 @@ impl JsInterpreter:
         for stmt in js_parse_program_subset(JS_BUILTIN_POLYFILL_SOURCE):
             # is_err(), not `Err(e)` + e.message: the untyped payload field
             # fails HIR lowering and demotes the whole program off the JIT.
-            if self.exec_statement(stmt, self.global_env).is_err():
+            if self.exec_statement(stmt, poly_env).is_err():
                 self.logger.warn("builtin polyfill: a statement failed to install")
+        for ctor_name in ["Date", "Map", "Set", "WeakMap", "WeakSet"]:
+            if val Some(ctor) = self.env_stack.get_var(poly_env, ctor_name):
+                self.define_global_value(ctor_name, ctor)
         self.execution_steps_remaining = saved_steps
         self.control_return = saved_return
         self.control_break = saved_break
@@ -1683,20 +1688,35 @@ impl JsInterpreter:
                         return Ok(self._native_uint8_array_from_bytes(bytes))
                 return Ok(self._native_uint8_array_from_bytes([]))
             if callee_obj_name_f == "Array":
+                var items: [JsValue] = []
                 if args.len() > 0:
                     val arg = self.eval_expression(args[0], env)?
-                    val arg_id = self._js_prop_id(arg)
-                    if arg_id >= 0:
-                        val arr_len = self.object_store.array_length(arg_id)
-                        val new_id = self.create_object()
-                        var ai = 0
-                        while ai < arr_len:
-                            val elem = self.object_store.get_by_index(arg_id, ai)
-                            self.set_object_property(new_id, "{ai}", elem)
-                            ai = ai + 1
-                        self.set_object_property(new_id, "length", JsValue.Number(v: arr_len.to_f64()))
-                        return Ok(JsValue.Array(id: new_id))
-                return Ok(JsValue.Array(id: self.create_object()))
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                    val iterated_opt = self._js_iteration_values(arg, env)?
+                    if val Some(iterated) = iterated_opt:
+                        items = iterated
+                    else:
+                        val arg_id = self._js_prop_id(arg)
+                        if arg_id >= 0:
+                            val arr_len = self.object_store.array_length(arg_id)
+                            var ai = 0
+                            while ai < arr_len:
+                                items.push(self.object_store.get_by_index(arg_id, ai))
+                                ai = ai + 1
+                    if self.control_thrown:
+                        return Ok(JsValue.Undefined)
+                # Array.from(src, mapFn): mapFn(value, index).
+                if args.len() > 1:
+                    val map_fn_id = _get_fn_id(self.eval_expression(args[1], env)?)
+                    if map_fn_id >= 0:
+                        var mi = 0
+                        while mi < items.len():
+                            items[mi] = self._invoke_function(map_fn_id, [items[mi], JsValue.Number(v: mi.to_f64())], env)?
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
+                            mi = mi + 1
+                return Ok(JsValue.Array(id: self._js_array_from(items)))
 
         if is_member and member_method == "of":
             val callee_obj_name_o = self.ident_name(member_obj_expr)
@@ -1992,6 +2012,28 @@ impl JsInterpreter:
             _:
                 pass_dn
         resolved_method
+
+    # The iterated values for Array.from / Object.fromEntries when the
+    # source is not array-like: a string's characters, or what a Map / Set
+    # polyfill's hidden `__simple_iter` method returns (entries / values).
+    # None means "read it as an array-like".
+    me _js_iteration_values(v: JsValue, env: i64) -> JsBrowserResult<Option<[JsValue]>>:
+        match v:
+            JsValue.String(s):
+                var chars: [JsValue] = []
+                var si = 0
+                val slen = s.len()
+                while si < slen:
+                    chars.push(JsValue.String(v: s[si]))
+                    si = si + 1
+                return Ok(Some(chars))
+            JsValue.Object(id):
+                val iter_fn = _get_fn_id(self._proto_lookup(id, "__simple_iter"))
+                if iter_fn >= 0 and iter_fn < self.functions.len() and self.functions[iter_fn].closure_env >= 0:
+                    val items = self._invoke_function_with_this(iter_fn, [], env, v)?
+                    return Ok(Some(self._indexed_arg_values(items)))
+            _: pass_dn
+        Ok(None)
 
     me _indexed_arg_values(args_val: JsValue) -> [JsValue]:
         val args_id = _get_obj_id(args_val)

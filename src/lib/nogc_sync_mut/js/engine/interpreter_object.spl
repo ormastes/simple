@@ -673,12 +673,19 @@ fn _js_is_builtin_global_name(name: text) -> bool:
 
 # Date, Map, Set, WeakMap and WeakSet as JS source, installed into the global
 # scope on the first lookup of one of those names (`_install_builtin_polyfills`).
-# ponytail: Date is UTC-only with a deterministic clock (`__simple_now` =
+# The source runs in a private scope: only the five constructors become
+# globals, the `__sd_*` / `__simple_map_*` helpers stay invisible to the page.
+# Instance state lives in hidden (non-enumerable) `__simple_*` slots, so
+# Object.keys / for-in / JSON.stringify do not see it; `size` is a getter.
+# ponytail: Date is UTC-only (no local zone: local getters equal the UTC ones,
+# and Date.parse reads a string without an offset as UTC) with a deterministic clock (`__simple_now` =
 # JS_CLOCK_EPOCH_MS + the session's virtual timer time, so advance_time moves
 # it); keys()/values()/entries() return arrays, not iterators. Upgrade: native
 # Date with a host time zone, and the iterator protocol once the JS async lane
 # lands generators/iterators.
 pub val JS_BUILTIN_POLYFILL_SOURCE = r"""
+function __sp_hide(o, k, v) { Object.defineProperty(o, k, {value: v, writable: true, enumerable: false, configurable: true}); }
+function __sp_is_obj(v) { var t = typeof v; return (t === "object" && v !== null) || t === "function"; }
 function __sd_div(a, b) { return Math.floor(a / b); }
 function __sd_opt(v, d) { return v === undefined ? d : Number(v); }
 function __sd_clip(t) { return (t !== t || t > 8640000000000000 || t < -8640000000000000) ? NaN : Math.trunc(t) + 0; }
@@ -690,13 +697,18 @@ function __sd_field(dt, i) { var t = dt.__simple_t; if (t !== t) { return NaN; }
 function __sd_set(dt, idx, vals) { var t = dt.__simple_t; if (t !== t) { if (idx !== 0) { return NaN; } t = 0; } var f = __sd_fields(t); for (var i = 0; i < vals.length; i = i + 1) { if (vals[i] !== undefined) { f[idx + i] = Number(vals[i]); } } dt.__simple_t = __sd_clip(__sd_make(f[0], f[1], f[2], f[3], f[4], f[5], f[6])); return dt.__simple_t; }
 function __sd_pad(n, w) { var s = String(Math.abs(n)); while (s.length < w) { s = "0" + s; } return n < 0 ? "-" + s : s; }
 function __sd_digits(s, a, b) { var t = s.slice(a, b); if (t.length !== b - a || t.length === 0) { return NaN; } for (var i = 0; i < t.length; i = i + 1) { var c = t.charCodeAt(i); if (c < 48 || c > 57) { return NaN; } } return Number(t); }
-function __sd_parse(text) {
-  var s = String(text).trim();
-  var y = __sd_digits(s, 0, 4);
+// ISO 8601 (Date Time String Format), with +/-YYYYYY extended years. This
+// engine is UTC-only: a date-time with no offset is read as UTC, not local.
+function __sd_parse_iso(s) {
+  var y; var p;
+  var c0 = s.charAt(0);
+  if (c0 === "+" || c0 === "-") { y = __sd_digits(s, 1, 7); if (c0 === "-") { if (y === 0) { return NaN; } y = -y; } p = 7; }
+  else { y = __sd_digits(s, 0, 4); p = 4; }
   if (y !== y) { return NaN; }
-  var mo = 1; var d = 1; var h = 0; var mi = 0; var sec = 0; var ms = 0; var p = 4;
-  if (s.charAt(p) === "-") { mo = __sd_digits(s, 5, 7); p = 7; if (s.charAt(p) === "-") { d = __sd_digits(s, 8, 10); p = 10; } }
+  var mo = 1; var d = 1; var h = 0; var mi = 0; var sec = 0; var ms = 0;
+  if (s.charAt(p) === "-") { mo = __sd_digits(s, p + 1, p + 3); p = p + 3; if (s.charAt(p) === "-") { d = __sd_digits(s, p + 1, p + 3); p = p + 3; } }
   if (s.charAt(p) === "T" || s.charAt(p) === " ") {
+    if (s.charAt(p + 3) !== ":") { return NaN; }
     h = __sd_digits(s, p + 1, p + 3); mi = __sd_digits(s, p + 4, p + 6); p = p + 6;
     if (s.charAt(p) === ":") {
       sec = __sd_digits(s, p + 1, p + 3); p = p + 3;
@@ -705,24 +717,84 @@ function __sd_parse(text) {
   }
   var off = 0;
   if (s.charAt(p) === "Z") { p = p + 1; }
-  else if (s.charAt(p) === "+" || s.charAt(p) === "-") { var sign = s.charAt(p) === "-" ? -1 : 1; var oh = __sd_digits(s, p + 1, p + 3); var om = s.charAt(p + 3) === ":" ? __sd_digits(s, p + 4, p + 6) : __sd_digits(s, p + 3, p + 5); off = sign * (oh * 60 + om); p = s.length; }
-  if (p !== s.length || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 59) { return NaN; }
+  else if (p > 7 && (s.charAt(p) === "+" || s.charAt(p) === "-")) { var sign = s.charAt(p) === "-" ? -1 : 1; var oh = __sd_digits(s, p + 1, p + 3); var om = s.charAt(p + 3) === ":" ? __sd_digits(s, p + 4, p + 6) : __sd_digits(s, p + 3, p + 5); off = sign * (oh * 60 + om); p = s.length; }
+  if (p !== s.length || mo !== mo || d !== d || h !== h || mi !== mi || sec !== sec || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 59) { return NaN; }
   return __sd_clip(__sd_make(y, mo - 1, d, h, mi, sec, ms) - off * 60000);
 }
+var __sd_month_names = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+var __sd_day_names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+// "+hhmm" / "-hh:mm" -> minutes east of UTC, NaN when malformed.
+function __sd_offset(t) { var sign = t.charAt(0) === "-" ? -1 : 1; var oh; var om; if (t.charAt(3) === ":") { oh = __sd_digits(t, 1, 3); om = __sd_digits(t, 4, 6); if (t.length !== 6) { return NaN; } } else { oh = __sd_digits(t, 1, 3); om = __sd_digits(t, 3, 5); if (t.length !== 5) { return NaN; } } return sign * (oh * 60 + om); }
+// The implementation-defined forms browsers accept, enough to round-trip
+// toString() and toUTCString(): "Wed Jan 15 2020 10:20:30 GMT+0000 (...)",
+// "Wed, 15 Jan 2020 10:20:30 GMT", "Jan 1, 2020", "2 Jan 2020",
+// "2020/01/02 10:00". No local zone: a missing offset means UTC.
+function __sd_parse_loose(s) {
+  var paren = s.indexOf("(");
+  if (paren >= 0) { s = s.slice(0, paren); }
+  var toks = []; var cur = "";
+  for (var i = 0; i <= s.length; i = i + 1) {
+    var ch = i < s.length ? s.charAt(i) : " ";
+    if (ch === " " || ch === ",") { if (cur.length > 0) { toks.push(cur); } cur = ""; } else { cur = cur + ch; }
+  }
+  var y = NaN; var mo = NaN; var d = NaN; var h = 0; var mi = 0; var sec = 0; var ms = 0; var off = 0; var pm = -1; var nums = [];
+  for (var j = 0; j < toks.length; j = j + 1) {
+    var t = toks[j]; var lo = t.toLowerCase();
+    if (t.indexOf(":") > 0) {
+      var parts = t.split(":");
+      if (parts.length > 3) { return NaN; }
+      h = __sd_digits(parts[0], 0, parts[0].length); mi = __sd_digits(parts[1], 0, parts[1].length);
+      if (parts.length === 3) { var sp = parts[2].split("."); sec = __sd_digits(sp[0], 0, sp[0].length); if (sp.length === 2) { ms = Math.floor(Number("0." + sp[1]) * 1000); } }
+      if (h !== h || mi !== mi || sec !== sec || ms !== ms) { return NaN; }
+    } else if (t.indexOf("/") > 0) {
+      var sl = t.split("/");
+      if (sl.length !== 3) { return NaN; }
+      if (sl[0].length >= 3) { y = __sd_digits(sl[0], 0, sl[0].length); mo = __sd_digits(sl[1], 0, sl[1].length); d = __sd_digits(sl[2], 0, sl[2].length); }
+      else { mo = __sd_digits(sl[0], 0, sl[0].length); d = __sd_digits(sl[1], 0, sl[1].length); y = __sd_digits(sl[2], 0, sl[2].length); }
+      if (y !== y || mo !== mo || d !== d) { return NaN; }
+    } else if (lo === "gmt" || lo === "utc" || lo === "ut" || lo === "z") {
+    } else if (lo.slice(0, 3) === "gmt" || lo.slice(0, 3) === "utc") {
+      off = __sd_offset(t.slice(3)); if (off !== off) { return NaN; }
+    } else if (t.charAt(0) === "+" || (t.charAt(0) === "-" && j > 0)) {
+      off = __sd_offset(t); if (off !== off) { return NaN; }
+    } else if (lo === "am" || lo === "pm") {
+      pm = lo === "pm" ? 1 : 0;
+    } else if (__sd_digits(t, 0, t.length) === __sd_digits(t, 0, t.length)) {
+      nums.push(t);
+    } else {
+      var mi3 = __sd_month_names.indexOf(lo.slice(0, 3));
+      if (mi3 >= 0 && mo !== mo) { mo = mi3 + 1; }
+      else if (__sd_day_names.indexOf(lo.slice(0, 3)) < 0) { return NaN; }
+    }
+  }
+  for (var k = 0; k < nums.length; k = k + 1) {
+    var n = Number(nums[k]);
+    if ((nums[k].length >= 3 || n > 31) && y !== y) { y = n; }
+    else if (d !== d) { d = n; }
+    else if (y !== y) { y = nums[k].length <= 2 ? (n < 50 ? 2000 + n : 1900 + n) : n; }
+    else { return NaN; }
+  }
+  if (pm === 1 && h < 12) { h = h + 12; } else if (pm === 0 && h === 12) { h = 0; }
+  if (y !== y || mo !== mo || d !== d || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 59) { return NaN; }
+  return __sd_clip(__sd_make(y, mo - 1, d, h, mi, sec, ms) - off * 60000);
+}
+function __sd_parse(text) { var s = String(text).trim(); var t = __sd_parse_iso(s); return t === t ? t : __sd_parse_loose(s); }
 var __sd_days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 var __sd_months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 class Date {
   constructor(a, b, c, d, e, f, g) {
-    if (a === undefined) { this.__simple_t = __simple_now(); }
-    else if (b === undefined) {
-      if (typeof a === "object" && a !== null && a.__simple_t !== undefined) { this.__simple_t = a.__simple_t; }
-      else if (typeof a === "string") { this.__simple_t = __sd_parse(a); }
-      else { this.__simple_t = __sd_clip(Number(a)); }
+    var t;
+    if (arguments.length === 0) { t = __simple_now(); }
+    else if (arguments.length === 1) {
+      if (typeof a === "object" && a !== null && a.__simple_t !== undefined) { t = a.__simple_t; }
+      else if (typeof a === "string") { t = __sd_parse(a); }
+      else { t = __sd_clip(Number(a)); }
     } else {
       var y = Number(a);
       if (y >= 0 && y <= 99 && Math.trunc(y) === y) { y = 1900 + y; }
-      this.__simple_t = __sd_clip(__sd_make(y, Number(b), __sd_opt(c, 1), __sd_opt(d, 0), __sd_opt(e, 0), __sd_opt(f, 0), __sd_opt(g, 0)));
+      t = __sd_clip(__sd_make(y, Number(b), __sd_opt(c, 1), __sd_opt(d, 0), __sd_opt(e, 0), __sd_opt(f, 0), __sd_opt(g, 0)));
     }
+    __sp_hide(this, "__simple_t", t);
   }
   getTime() { return this.__simple_t; }
   valueOf() { return this.__simple_t; }
@@ -778,6 +850,7 @@ Date.now = function() { return __simple_now(); };
 Date.parse = function(s) { return __sd_parse(s); };
 Date.UTC = function(y, m, d, h, mi, s, ms) { var yy = Number(y); if (yy >= 0 && yy <= 99 && Math.trunc(yy) === yy) { yy = 1900 + yy; } return __sd_clip(__sd_make(yy, __sd_opt(m, 0), __sd_opt(d, 1), __sd_opt(h, 0), __sd_opt(mi, 0), __sd_opt(s, 0), __sd_opt(ms, 0))); };
 var __simple_map_seq = 0;
+// The SameValueZero key of a Map entry; objects get a hidden id.
 function __simple_map_key(k) {
   if (k === null) { return "null"; }
   var t = typeof k;
@@ -788,62 +861,94 @@ function __simple_map_key(k) {
   if (t === "number") { if (k !== k) { return "NaN"; } if (k === 0) { return "n0"; } }
   return t.charAt(0) + String(k);
 }
-function __simple_entries_of(init) { if (init instanceof Map) { return init.entries(); } if (init instanceof Set) { return init.values(); } return Array.from(init); }
+// A deleted Map slot. Entries live in insertion-ordered parallel arrays plus a
+// key -> slot index; delete leaves a hole and an undefined index entry (O(1):
+// removing a property rewrites the whole object store); the arrays and index
+// are rebuilt once holes outnumber live entries, never during a forEach.
+var __simple_map_hole = {};
 class Map {
   constructor(init) {
-    this.__simple_map_k = []; this.__simple_map_v = []; this.__simple_map_i = {}; this.size = 0;
-    if (init !== undefined && init !== null) { var a = __simple_entries_of(init); for (var i = 0; i < a.length; i = i + 1) { this.set(a[i][0], a[i][1]); } }
+    __sp_hide(this, "__simple_map_k", []); __sp_hide(this, "__simple_map_v", []); __sp_hide(this, "__simple_map_i", {});
+    __sp_hide(this, "__simple_map_n", 0); __sp_hide(this, "__simple_map_holes", 0); __sp_hide(this, "__simple_map_iter", 0);
+    if (init !== undefined && init !== null) { var a = Array.from(init); for (var i = 0; i < a.length; i = i + 1) { this.set(a[i][0], a[i][1]); } }
   }
   get(k) { var i = this.__simple_map_i[__simple_map_key(k)]; return i === undefined ? undefined : this.__simple_map_v[i]; }
   has(k) { return this.__simple_map_i[__simple_map_key(k)] !== undefined; }
   set(k, v) {
     var key = __simple_map_key(k); var i = this.__simple_map_i[key];
-    if (i === undefined) { this.__simple_map_i[key] = this.__simple_map_k.length; this.__simple_map_k.push(k); this.__simple_map_v.push(v); this.size = this.__simple_map_k.length; }
+    if (i === undefined) { this.__simple_map_i[key] = this.__simple_map_k.length; this.__simple_map_k.push(k); this.__simple_map_v.push(v); this.__simple_map_n = this.__simple_map_n + 1; }
     else { this.__simple_map_v[i] = v; }
     return this;
   }
   delete(k) {
-    var i = this.__simple_map_i[__simple_map_key(k)];
+    var key = __simple_map_key(k); var i = this.__simple_map_i[key];
     if (i === undefined) { return false; }
-    var nk = []; var nv = []; this.__simple_map_i = {};
-    for (var j = 0; j < this.__simple_map_k.length; j = j + 1) { if (j !== i) { this.__simple_map_i[__simple_map_key(this.__simple_map_k[j])] = nk.length; nk.push(this.__simple_map_k[j]); nv.push(this.__simple_map_v[j]); } }
-    this.__simple_map_k = nk; this.__simple_map_v = nv;
-    this.size = this.__simple_map_k.length;
+    this.__simple_map_i[key] = undefined;
+    this.__simple_map_k[i] = __simple_map_hole; this.__simple_map_v[i] = undefined;
+    this.__simple_map_n = this.__simple_map_n - 1; this.__simple_map_holes = this.__simple_map_holes + 1;
+    if (this.__simple_map_iter === 0 && this.__simple_map_holes > 8 && this.__simple_map_holes > this.__simple_map_n) { this.__simple_compact(); }
     return true;
   }
-  clear() { this.__simple_map_k = []; this.__simple_map_v = []; this.__simple_map_i = {}; this.size = 0; }
-  forEach(cb, self) { var ks = this.__simple_map_k.slice(); var vs = this.__simple_map_v.slice(); for (var i = 0; i < ks.length; i = i + 1) { cb.call(self, vs[i], ks[i], this); } }
-  keys() { return this.__simple_map_k.slice(); }
-  values() { return this.__simple_map_v.slice(); }
-  entries() { var out = []; for (var i = 0; i < this.__simple_map_k.length; i = i + 1) { out.push([this.__simple_map_k[i], this.__simple_map_v[i]]); } return out; }
+  __simple_compact() {
+    var ok = this.__simple_map_k; var ov = this.__simple_map_v; var nk = []; var nv = []; this.__simple_map_i = {};
+    for (var j = 0; j < ok.length; j = j + 1) { if (ok[j] !== __simple_map_hole) { this.__simple_map_i[__simple_map_key(ok[j])] = nk.length; nk.push(ok[j]); nv.push(ov[j]); } }
+    this.__simple_map_k = nk; this.__simple_map_v = nv; this.__simple_map_holes = 0;
+  }
+  clear() { this.__simple_map_k = []; this.__simple_map_v = []; this.__simple_map_i = {}; this.__simple_map_n = 0; this.__simple_map_holes = 0; }
+  // Live iteration: entries added during the walk are visited, deleted ones skipped.
+  forEach(cb, self) {
+    this.__simple_map_iter = this.__simple_map_iter + 1;
+    try { for (var i = 0; i < this.__simple_map_k.length; i = i + 1) { var k = this.__simple_map_k[i]; if (k !== __simple_map_hole) { cb.call(self, this.__simple_map_v[i], k, this); } } }
+    finally { this.__simple_map_iter = this.__simple_map_iter - 1; }
+  }
+  keys() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push(ks[i]); } } return out; }
+  values() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push(this.__simple_map_v[i]); } } return out; }
+  entries() { var out = []; var ks = this.__simple_map_k; for (var i = 0; i < ks.length; i = i + 1) { if (ks[i] !== __simple_map_hole) { out.push([ks[i], this.__simple_map_v[i]]); } } return out; }
+  // What Array.from / Object.fromEntries / new Map(map) iterate.
+  __simple_iter() { return this.entries(); }
 }
 class Set {
   constructor(init) {
-    this.__simple_setv = new Map(); this.size = 0;
-    if (init !== undefined && init !== null) { var a = __simple_entries_of(init); for (var i = 0; i < a.length; i = i + 1) { this.add(a[i]); } }
+    __sp_hide(this, "__simple_setv", new Map());
+    if (init !== undefined && init !== null) { var a = Array.from(init); for (var i = 0; i < a.length; i = i + 1) { this.add(a[i]); } }
   }
-  add(v) { this.__simple_setv.set(v, v); this.size = this.__simple_setv.size; return this; }
+  add(v) { this.__simple_setv.set(v, v); return this; }
   has(v) { return this.__simple_setv.has(v); }
-  delete(v) { var r = this.__simple_setv.delete(v); this.size = this.__simple_setv.size; return r; }
-  clear() { this.__simple_setv.clear(); this.size = 0; }
-  forEach(cb, self) { var vs = this.__simple_setv.keys(); for (var i = 0; i < vs.length; i = i + 1) { cb.call(self, vs[i], vs[i], this); } }
+  delete(v) { return this.__simple_setv.delete(v); }
+  clear() { this.__simple_setv.clear(); }
+  forEach(cb, self) { var s = this; this.__simple_setv.forEach(function(v) { cb.call(self, v, v, s); }); }
   values() { return this.__simple_setv.keys(); }
   keys() { return this.__simple_setv.keys(); }
   entries() { var vs = this.__simple_setv.keys(); var out = []; for (var i = 0; i < vs.length; i = i + 1) { out.push([vs[i], vs[i]]); } return out; }
+  __simple_iter() { return this.__simple_setv.keys(); }
 }
+function __sp_weak_key(k, what) { if (!__sp_is_obj(k)) { throw new TypeError("Invalid value used " + what); } return k; }
 class WeakMap {
-  constructor() { this.__simple_wm = new Map(); }
-  get(k) { return this.__simple_wm.get(k); }
-  set(k, v) { this.__simple_wm.set(k, v); return this; }
-  has(k) { return this.__simple_wm.has(k); }
-  delete(k) { return this.__simple_wm.delete(k); }
+  constructor(init) {
+    __sp_hide(this, "__simple_wm", new Map());
+    if (init !== undefined && init !== null) { var a = Array.from(init); for (var i = 0; i < a.length; i = i + 1) { this.set(a[i][0], a[i][1]); } }
+  }
+  get(k) { return __sp_is_obj(k) ? this.__simple_wm.get(k) : undefined; }
+  set(k, v) { this.__simple_wm.set(__sp_weak_key(k, "as weak map key"), v); return this; }
+  has(k) { return __sp_is_obj(k) && this.__simple_wm.has(k); }
+  delete(k) { return __sp_is_obj(k) && this.__simple_wm.delete(k); }
 }
 class WeakSet {
-  constructor() { this.__simple_ws = new Map(); }
-  add(v) { this.__simple_ws.set(v, true); return this; }
-  has(v) { return this.__simple_ws.has(v); }
-  delete(v) { return this.__simple_ws.delete(v); }
+  constructor(init) {
+    __sp_hide(this, "__simple_ws", new Map());
+    if (init !== undefined && init !== null) { var a = Array.from(init); for (var i = 0; i < a.length; i = i + 1) { this.add(a[i]); } }
+  }
+  add(v) { this.__simple_ws.set(__sp_weak_key(v, "in weak set"), true); return this; }
+  has(v) { return __sp_is_obj(v) && this.__simple_ws.has(v); }
+  delete(v) { return __sp_is_obj(v) && this.__simple_ws.delete(v); }
 }
+Object.defineProperty(Map.prototype, "size", {get: function() { return this.__simple_map_n; }, configurable: true});
+Object.defineProperty(Set.prototype, "size", {get: function() { return this.__simple_setv.size; }, configurable: true});
+__sp_hide(Date.prototype, "constructor", Date);
+__sp_hide(Map.prototype, "constructor", Map);
+__sp_hide(Set.prototype, "constructor", Set);
+__sp_hide(WeakMap.prototype, "constructor", WeakMap);
+__sp_hide(WeakSet.prototype, "constructor", WeakSet);
 """
 
 # 2026-01-01T00:00:00Z: the fixed epoch of the deterministic page clock.

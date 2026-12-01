@@ -13,7 +13,7 @@ Category: Runtime.
 ## Operator workflow
 bin/simple test test/03_system/feature/js/js_builtins_sanity_spec.spl
 ## Compatibility and limitations
-Builtins that are still missing (Date, Map/Set, labels, default parameters,
+Builtins that are still missing (for-of/spread over Map/Set, labels, default parameters,
 computed keys, array length semantics) are pinned separately by
 `js_builtins_in_development_spec.spl` so this file stays green.
 ## Verification guidance and troubleshooting
@@ -260,6 +260,60 @@ describe "JavaScript builtins used by UMD libraries":
         step("Verify + gives the date text while - and unary + stay numeric")
         # oracle: node 22, TZ=UTC
         expect(got).to_equal("true|t:Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)|Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)1|string|0|0|0|true")
+
+    it "builds arrays and objects from Map, Set and string iterables":
+        # @req REQ-JS-BUILTIN-024
+        step("Run Array.from over a Set, a Map and a mapper, new Set over a string, and Object.fromEntries over a Map")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"[Array.from(new Set([1,2,2,3])).join(','), JSON.stringify(Array.from(new Map([[1,'a'],[2,'b']]))), Array.from(new Set([1,2]), function(x){return x*2}).join(','), new Set('abc').size, Array.from(new Set('aab')).join(''), JSON.stringify(Object.fromEntries(new Map([['a',1],['b',2]])))].join('|')")
+        step("Verify the dedupe idiom and entry pairs come back")
+        # oracle: node 22
+        expect(got).to_equal(r"""1,2,3|[[1,"a"],[2,"b"]]|2,4|3|ab|{"a":1,"b":2}""")
+
+    it "keeps Date, Map and Set internals out of keys, JSON and the page globals":
+        # @req REQ-JS-BUILTIN-025
+        step("Enumerate polyfill instances, stringify a Map, assign size and probe the helper names")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var m = new Map([[1,2]]); m.size = 10; var n = 0; for (var p in m) n++; [Object.keys(new Date(0)).length, Object.keys(m).length, Object.keys(new Set([1])).length, n, JSON.stringify(m), m.size, typeof __sd_div, typeof __sd_days, typeof __simple_map_key, typeof __simple_map_seq].join('|')")
+        step("Verify nothing internal is visible and size is a getter")
+        # oracle: node 22
+        expect(got).to_equal("0|0|0|0|{}|1|undefined|undefined|undefined|undefined")
+
+    it "fills WeakMap and WeakSet from iterables and rejects primitive keys":
+        # @req REQ-JS-BUILTIN-026
+        step("Construct weak collections from iterables and add primitive keys inside try/catch")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var k = {}; var r = [new WeakMap([[k,1]]).get(k), new WeakSet([k]).has(k), new WeakSet([k]).has({})]; try { new WeakMap().set(1,2); r.push('no'); } catch (e) { r.push(e instanceof TypeError); } try { new WeakSet().add('x'); r.push('no'); } catch (e) { r.push(e instanceof TypeError); } r.join('|')")
+        step("Verify the entries are present and both primitive keys throw TypeError")
+        # oracle: node 22
+        expect(got).to_equal("1|true|false|true|true")
+
+    it "visits entries added during Map and Set forEach and links constructors":
+        # @req REQ-JS-BUILTIN-027
+        step("Grow a Map and a Set inside forEach, delete inside forEach, and compare .constructor")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var m = new Map([[1,1]]); var a = []; m.forEach(function(v,k){ a.push(k); if (k < 3) m.set(k+1,1); }); var s = new Set([1]); var b = []; s.forEach(function(v){ b.push(v); if (v < 3) s.add(v+1); }); var d = new Map([[1,1],[2,2],[3,3]]); var c = []; d.forEach(function(v,k){ c.push(k); if (k == 1) d.delete(2); }); [a.join(','), b.join(','), c.join(','), new Map().constructor === Map, new Set().constructor === Set, new Date(0).constructor === Date, new WeakMap().constructor === WeakMap, new WeakSet().constructor === WeakSet].join('|')")
+        step("Verify live iteration and constructor identity")
+        # oracle: node 22
+        expect(got).to_equal("1,2,3|1,2,3|1,3|true|true|true|true|true")
+
+    it "deletes Map entries without rebuilding the index":
+        # @req REQ-JS-BUILTIN-028
+        step("Insert 300 keys, delete 150, then re-insert after deletes and read the order")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var m = new Map(); for (var i = 0; i < 300; i++) { m.set(i, i); } for (var i = 0; i < 150; i++) { m.delete(i * 2); } var s = 0; m.forEach(function(v){ s = s + v; }); var o = new Map([[1,1],[2,2],[3,3]]); o.delete(2); o.set(2,2); o.delete(1); o.set(1,9); [m.size, m.get(1), m.has(2), s, JSON.stringify(Array.from(o))].join('|')")
+        step("Verify the result is complete, not cut off by the step budget")
+        # oracle: node 22
+        expect(got).to_equal("150|1|false|22500|[[3,3],[2,2],[1,9]]")
+
+    it "parses the toString, toUTCString, RFC 1123 and common date forms":
+        # @req REQ-JS-BUILTIN-029
+        step("Round-trip Date strings through Date.parse and parse browser-accepted forms")
+        # @capture(exec): completion value of the page script
+        val got = run_script_in_page(r"var d = new Date(Date.UTC(2020,0,15,10,20,30)); [Date.parse(d.toString()) === d.getTime(), Date.parse(d.toUTCString()) === d.getTime(), Date.parse('Wed, 01 Jan 2020 00:00:00 GMT'), Date.parse('Jan 1, 2020'), Date.parse('2020/01/02'), Date.parse('+002020-01-01T00:00:00Z'), String(new Date(undefined)), Date.parse('garbage')].join('|')")
+        step("Verify the round trips hold and each form gives its UTC time value")
+        # oracle: node 22, TZ=UTC (this engine is UTC-only)
+        expect(got).to_equal("true|true|1577836800000|1577836800000|1577923200000|1577836800000|Invalid Date|NaN")
 
     it "binds arguments inside constructors called with new":
         # @req REQ-JS-BUILTIN-030
