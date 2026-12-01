@@ -1654,7 +1654,7 @@ impl<'a> MirLowerer<'a> {
         method_name: &str,
         receiver_type_name: Option<&str>,
         explicit_arg_count: usize,
-    ) -> Option<(u32, Vec<crate::hir::TypeId>, crate::hir::TypeId)> {
+    ) -> Option<(u32, Vec<crate::hir::TypeId>, crate::hir::TypeId, String)> {
         let infos = self.trait_infos?;
         let duck_dbg = std::env::var("SIMPLE_DEBUG_DUCK").is_ok();
         if duck_dbg {
@@ -1737,7 +1737,7 @@ impl<'a> MirLowerer<'a> {
                         !trait_is_implemented(trait_name)
                     );
                 }
-                return Some((slot_for(trait_name, sig), sig.param_types.clone(), sig.return_type));
+                return Some((slot_for(trait_name, sig), sig.param_types.clone(), sig.return_type, trait_name.clone()));
             }
             return None;
         };
@@ -1760,7 +1760,7 @@ impl<'a> MirLowerer<'a> {
                 // entry-closure pruning excludes every concrete impl from the
                 // current native build. The impl-less sentinel is only for
                 // UNKNOWN/duck-typed receivers, where no object ABI is known.
-                return Some((sig.vtable_slot, sig.param_types.clone(), sig.return_type));
+                return Some((sig.vtable_slot, sig.param_types.clone(), sig.return_type, recv.to_string()));
             }
         }
         // Concrete receiver with its own `Type.method` definition: devirtualize.
@@ -1793,7 +1793,7 @@ impl<'a> MirLowerer<'a> {
                     .get(trait_name)
                     .is_some_and(|impls| impls.contains(recv));
                 if implements {
-                    return Some((sig.vtable_slot, sig.param_types.clone(), sig.return_type));
+                    return Some((sig.vtable_slot, sig.param_types.clone(), sig.return_type, trait_name.clone()));
                 }
             }
         }

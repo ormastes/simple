@@ -696,3 +696,86 @@ fn test() -> i64:
         assert_eq!(result, 1);
     }
 }
+
+// A class implementing TWO dispatched traits carries ONE vtable header (the
+// first impl's), but a call through the SECOND trait indexes that trait's own
+// table. The JIT used to index the FIRST table with the second trait's slots:
+// silent wrong values (`via_p` returned `width()*1000+height()`) or a jump past
+// the table's end. Both impl orders and a call site that sees the trait as
+// first for one class and second for another.
+// doc/08_tracking/bug/seed_jit_second_trait_dispatches_through_first_vtable_2026-12-01.md
+#[test]
+fn test_cranelift_jit_second_trait_dispatches_through_its_own_vtable() {
+    let mut em = LocalExecutionManager::cranelift().expect("cranelift init");
+    let mir = source_to_mir(
+        "trait Back:\n\
+         \x20   fn width() -> i64\n\
+         \x20   fn height() -> i64\n\
+         \n\
+         trait PxBuf:\n\
+         \x20   fn pmarker() -> i64\n\
+         \x20   fn pcount() -> i64\n\
+         \x20   fn pextra() -> i64\n\
+         \n\
+         struct A:\n\
+         \x20   w: i64\n\
+         \n\
+         impl Back for A:\n\
+         \x20   fn width() -> i64:\n\
+         \x20       return self.w\n\
+         \x20   fn height() -> i64:\n\
+         \x20       return 77\n\
+         \n\
+         impl PxBuf for A:\n\
+         \x20   fn pmarker() -> i64:\n\
+         \x20       return 555\n\
+         \x20   fn pcount() -> i64:\n\
+         \x20       return 4\n\
+         \x20   fn pextra() -> i64:\n\
+         \x20       return 9\n\
+         \n\
+         struct B:\n\
+         \x20   w: i64\n\
+         \n\
+         impl PxBuf for B:\n\
+         \x20   fn pmarker() -> i64:\n\
+         \x20       return 111\n\
+         \x20   fn pcount() -> i64:\n\
+         \x20       return 2\n\
+         \x20   fn pextra() -> i64:\n\
+         \x20       return 3\n\
+         \n\
+         impl Back for B:\n\
+         \x20   fn width() -> i64:\n\
+         \x20       return self.w\n\
+         \x20   fn height() -> i64:\n\
+         \x20       return 66\n\
+         \n\
+         fn via_b(b: Back) -> i64:\n\
+         \x20   return b.width() * 1000 + b.height()\n\
+         \n\
+         fn via_p(p: PxBuf) -> i64:\n\
+         \x20   return p.pmarker() * 1000 + p.pcount() * 10 + p.pextra()\n\
+         \n\
+         fn run_ab() -> i64:\n\
+         \x20   val a = A(w: 2)\n\
+         \x20   return via_b(a)\n\
+         \n\
+         fn run_ap() -> i64:\n\
+         \x20   val a = A(w: 2)\n\
+         \x20   return via_p(a)\n\
+         \n\
+         fn run_bb() -> i64:\n\
+         \x20   val b = B(w: 5)\n\
+         \x20   return via_b(b)\n\
+         \n\
+         fn run_bp() -> i64:\n\
+         \x20   val b = B(w: 5)\n\
+         \x20   return via_p(b)\n",
+    );
+    em.compile_module(&mir).expect("compile");
+    assert_eq!(em.execute("run_ab", &[]).expect("run_ab"), 2077, "A through its first trait");
+    assert_eq!(em.execute("run_ap", &[]).expect("run_ap"), 555049, "A through its second trait");
+    assert_eq!(em.execute("run_bb", &[]).expect("run_bb"), 5066, "B through its second trait");
+    assert_eq!(em.execute("run_bp", &[]).expect("run_bp"), 111023, "B through its first trait");
+}

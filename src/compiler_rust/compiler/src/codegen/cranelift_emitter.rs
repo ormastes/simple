@@ -424,6 +424,7 @@ impl<M: Module> CodegenEmitter for CraneliftEmitter<'_, '_, M> {
             dest,
             receiver,
             vtable_slot,
+            None,
             param_types,
             return_type,
             args,
