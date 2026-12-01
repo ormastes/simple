@@ -553,3 +553,21 @@ Traps:
 - **A released scope is still charged** `JS_SCOPE_STEP_COST`: process RSS grows per call even with frames released (todo 571), so the cap of about 870,000 calls per task stays. Refunding it brought a runaway call loop back to 14 GB.
 - **`git push --force-with-lease` fails the pre-push hook** ("EMPTY ref-rows file"); push a rebased topic branch with `git push origin +<branch>`.
 - **Timing under load above 30 on this 20-core host is unusable** for differences under 30 %; count-based evidence (objects allocated, frames added) is deterministic and belongs in the spec.
+
+## Script turn pump (2026-12-01)
+
+`BrowserSession.pump_script_turn(now_ms)` (`web/browser_session_runtime.spl`) runs one
+turn in the #13335 S3 order: JS due timers (each followed by its JS microtasks), then
+Simple-script timers (`SimpleScriptExecutor.tick`). rAF stays in the frame path.
+`advance_time(ms)` no longer jumps straight to the target. It steps through every timer
+deadline (`_next_timer_step_ms`: JS tasks that are not `is_animation_frame`, plus
+`SimpleScriptExecutor.next_timer_due_ms`), so an interval fires once per period across a single
+jump. It runs at most `BROWSER_PUMP_MAX_STEPS` = 256 steps per call, then one final turn at
+the target. rAF deadlines are excluded from stepping, so a self-rescheduling rAF fires at
+most once per call. `EventLoop.next_timer_due_micros` is the timer-only deadline;
+`next_due_micros` still includes the rAF deadline. Deliberately NOT routed through the pump:
+`_flush_runtime_side_effects` in `browser_session.spl`. It runs inside `eval_script`, and
+running Simple callbacks or a real clock there would fire timers in the middle of an eval.
+Trap: a Simple `body_text` callback resets the document and kills a running interval, so
+specs observe Simple timers through `title`. Spec: `browser_session_async_spec.spl`
+WEB-PUMP-001..004.
