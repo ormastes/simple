@@ -42,3 +42,17 @@ Sealed `*.sdn` files carry an empty `X.<algo>_<hex>.csm` sidecar (xxh3 default; 
 `config/check/sdn_seal_policy.sdn`; states OK/CORRUPT/MERGED_UNSEALED/MISSING/LEGACY). Reseal with
 `scripts/check/reseal-sdn-crc32.shs`, verify with `check-sdn-crc32-sealed.shs`. Details:
 `doc/00_llm_process/feature_expert/sdn_csm_seals/skill.md`.
+
+## Lint: extern_simple_name_collision (2026-12-01)
+
+Deny-level static rule `src/compiler/90.tools/lint/rules/extern_simple_name_collision_rule.spl`
+(owner decision 2026-12-01: forbid, no precedence rule). Flags a module where one
+bare name resolves to both an `extern fn` and a Simple `fn` (local def, explicit
+`{}`/`()` list, single-item `use a.b.name`, glob, or hub `export use` / `export name`),
+naming both definitions and the import chain. Aliasing one side is the fix.
+Traps: static rule files MUST be named `<rule_id>_rule.spl`
+(`static_rule_dispatch_identity_spec`); the table is sorted by id. Only
+column-0 imports are read (an indented `use` under `@when:` is skipped). It does
+NOT catch the unit-wide shape (extern and Simple fn co-compiled but never meeting
+in one module). Census runner: `scripts/census/extern_name_collision_census.spl <list>`
+(~0.13 s/file; 13,969 src/lib+src/app files, 0 findings, seed db800f2d82523104).
