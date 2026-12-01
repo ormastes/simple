@@ -99,6 +99,12 @@ and must not import the hosted capsule. Enforced by
 `scripts/check/check-sosix-capsule-boundaries.shs`. Feature wiki:
 `doc/00_llm_process/feature_expert/sosix_runtime_unification/skill.md`.
 
+Actors: one runtime, `std.nogc_async_mut.actor` (`HandlerTable`, `spawn`/`spawn_on`,
+`get_scheduler`); `actors/` was retired (async unify R4). Dispatch stamps
+`std.log`'s context with the actor id per handler call. Library code calls
+`spawn_on(get_scheduler(), ...)`: a bare imported `spawn(...)` can bind to the
+language builtin (`imported_spawn_binds_language_builtin_in_run_2026-12-01`).
+
 ## Lockless by default (added 2026-11-04)
 
 Concurrency is lockless by default. Use immutable or content-addressed values,

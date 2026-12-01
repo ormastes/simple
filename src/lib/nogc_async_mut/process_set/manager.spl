@@ -1,7 +1,7 @@
 use nogc_async_mut.process_set.types.*
 use nogc_async_mut.process_set.ipc.{FileQueueTransport, IpcMessage, IpcReply, ipc_new_message, ipc_new_request}
 use nogc_async_mut.supervisor.{Supervisor, ChildSpec, child_spec_with_restart}
-use nogc_async_mut.actors.actor.{HandlerTable, make_handlers, get_actor_runtime, spawn_actor, ActorRef, Message}
+use std.nogc_async_mut.actor.{HandlerTable, spawn_on, get_scheduler}
 use std.nogc_async_mut.io.process_ops.{process_spawn_async, process_kill, process_wait}
 use std.nogc_sync_mut.io.time_ops.{current_time_ms}
 
@@ -167,7 +167,7 @@ class ProcessManager:
 
         Args:
             service: Service name matching a registered service group
-            handlers: Handler table created with `make_handlers()`
+            handlers: Handler table created with `HandlerTable.new()`
         """
         self.local_handlers.insert(service, handlers)
 
@@ -224,19 +224,27 @@ class ProcessManager:
             return Ok(())
 
         if self.config.mode == ProcessMode.Actor:
-            # Actor mode: enqueue message into the actor runtime mailbox and
-            # advance the scheduler by one step so the message is processed
-            # before returning.  The return value is discarded (fire-and-forget).
+            # Actor mode: enqueue the message on a fresh actor, step the global
+            # scheduler until that actor's mailbox is empty, then stop the actor
+            # so per-call actors do not accumulate. The return value is
+            # discarded (fire-and-forget).
             # NOTE: contains_key + index read, not .get() — Dict<K, struct>
             # .get() returns a corrupt payload under native codegen.
             if not self.local_handlers.contains_key(service):
                 return Err(ProcessSetError.IpcError(message: "no handler registered for service: {service}"))
             val handler_table = self.local_handlers[service]
             val arg_list = [args]
-            val rt = get_actor_runtime()
-            val actor_ref = rt.spawn_actor(handler_table)
-            actor_ref.send(method, arg_list)
-            rt.run_once()
+            # spawn_on, not `spawn`: a bare `spawn(...)` call can bind to the
+            # language-level spawn builtin instead of the actor facade.
+            var scheduler = get_scheduler()
+            val actor_ref = spawn_on(scheduler, handler_table)
+            if not actor_ref.send(method, arg_list):
+                actor_ref.stop()
+                return Err(ProcessSetError.IpcError(message: "actor mailbox rejected {service}.{method}"))
+            var progressed = true
+            while progressed and actor_ref.has_messages():
+                progressed = scheduler.run_once()
+            actor_ref.stop()
             return Ok(())
 
         # Separated mode: route via IPC transport.

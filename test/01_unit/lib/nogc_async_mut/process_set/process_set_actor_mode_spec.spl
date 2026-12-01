@@ -1,0 +1,41 @@
+# @req REQ-SSPEC-UNIT
+# ProcessManager Actor mode on the std.nogc_async_mut.actor scheduler (async
+# unify R4): a cast reaches the registered handler, the handler runs under its
+# actor's log context, and per-call actors do not accumulate.
+use std.spec.*
+use std.spec.step
+use std.nogc_async_mut.process_set.types.{ProcessMode, default_process_config}
+use std.nogc_async_mut.process_set.manager.{ProcessManager}
+use std.nogc_async_mut.actor.actor.{HandlerTable}
+use std.nogc_async_mut.actor.scheduler.{get_scheduler}
+use std.log.{log_context_snapshot}
+
+class CastRecorder:
+    arg: text
+    actor_id: i64
+
+    me record(args: [text]) -> text:
+        self.arg = args[0]
+        self.actor_id = log_context_snapshot().actor_id
+        "ok"
+
+describe "ProcessManager Actor mode":
+    it "casts through a scheduler actor under its log context and stops it":
+        step("Build an Actor-mode manager with one in-process handler")
+        var config = default_process_config()
+        config.mode = ProcessMode.Actor
+        match ProcessManager.from_config(config):
+            case Ok(created):
+                var manager = created
+                var handlers = HandlerTable.new()
+                var recorder = CastRecorder(arg: "", actor_id: 0)
+                handlers.register("record", \args: recorder.record(args))
+                manager.register_handler("svc", handlers)
+                val before = get_scheduler().actor_count()
+                expect(manager.cast("svc", "record", "payload").is_ok()).to_be(true)
+                expect(recorder.arg).to_equal("payload")
+                expect(recorder.actor_id == 0).to_be(false)
+                expect(log_context_snapshot().actor_id).to_equal(0)
+                expect(get_scheduler().actor_count()).to_equal(before)
+            case Err(_):
+                expect("ProcessManager").to_equal("created")
