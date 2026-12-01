@@ -700,7 +700,7 @@ WEB-PUMP-001..004.
 - **Suite:** `test/03_system/feature/web_platform/effects/` —
   `widget_effects_sanity_spec.spl`, `interaction_effects_sanity_spec.spl`
   (green regression guards) and `gui_effects_in_development_spec.spl`
-  (`@tag:in-development`, todo rows 713-715). Each scenario goes through the
+  (`@tag:in-development`, todo rows 713, 719, 720). Each scenario goes through the
   spec-local `run_effect(html, steps)`: a step is a script, `adv:N` (16 ms
   frames), or a host gesture `click:<id>` / `down|move|up:<id>:x,y`.
 - **Oracle method:** expected values come from Chromium 1255 headless driven
@@ -736,11 +736,11 @@ WEB-PUMP-001..004.
   KeyboardEvent/FocusEvent/CustomEvent are prelude JS constructors writing the
   host flag names (`propagationStopped`, `immediatePropagationStopped`,
   `defaultPrevented`).
-- **Open gaps:** todo 714 — appending a new element directly under `<body>`
+- **Open gaps:** todo 719 — appending a new element directly under `<body>`
   from script fails the DOM publish with `invalid_document`
   (`adopt_host_body_bridge` needs an unchanged element count;
   `_refresh_dom_node` cannot bind new nodes); appending inside a div works.
-  Breaks tooltips/toasts. Todo 715 — no layout readback for scripts (no
+  Breaks tooltips/toasts. Todo 720 — no layout readback for scripts (no
   `getComputedStyle`, fixed `getBoundingClientRect`, no `offsetWidth`/
   `offsetTop`), blocking transition/keyframe/transform/CSS-variable/sticky/
   flex-grid reflow effects.
