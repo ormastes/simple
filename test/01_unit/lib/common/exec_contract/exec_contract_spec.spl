@@ -1,0 +1,389 @@
+# Purpose and audience: executable specification of the shared execution
+# contracts (FunctionUnit, HostOperation, ProfileKey) for engineers wiring a
+# language provider or the tiered manager onto the shared hotspot/JIT service.
+# @cover src/lib/common/exec_contract/abi.spl
+# @cover src/lib/common/exec_contract/function_unit.spl
+# @cover src/lib/common/exec_contract/host_operation.spl
+# @cover src/lib/common/exec_contract/profile_key.spl
+# @req REQ-SSPEC-LIB
+# design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md (sections 5.1-5.3, 7) ; tracking: TODO 660
+
+"""
+Shared Execution Contracts Specification
+
+One service answers, for Simple, SimpleScript, JS and WASM alike: which
+function is this, how hot is it, and which tier may it reach. These contracts
+are the pure values that question is asked with. They import no compiler and no
+browser module.
+
+| contract | what it fixes |
+|---|---|
+| `FunctionUnit` | numeric identity, validated IR handle, typed ABI, tier cap |
+| `HostOperation` | a host call resolved to an id before any hot call |
+| `ProfileKey` | every axis that separates one counter set from another |
+
+A profile is a hint. It is never proof of an assumption and never a grant of
+authority, so nothing here turns a count into a permission.
+
+Run: `bin/simple test test/01_unit/lib/common/exec_contract/exec_contract_spec.spl`.
+"""
+
+use std.spec.step
+use std.spec.*
+use std.common.exec_contract.abi.*
+use std.common.exec_contract.function_unit.*
+use std.common.exec_contract.host_operation.*
+use std.common.exec_contract.profile_key.*
+
+fn numeric_abi() -> AbiDescriptor:
+    AbiDescriptor(params: [AbiValueKind.I64, AbiValueKind.I64], result: AbiValueKind.I64,
+        environment: AbiEnvironmentKind.NoEnvironment, traps: AbiTrapBehavior.TrapCode)
+
+fn wasm_unit(validated: bool, imports: [u32], dependencies: [u64]) -> FunctionUnit:
+    FunctionUnit(module_id: 77u64, language: ExecLanguage.Wasm, semantic_version: 1u32,
+        function_index: 3u32, site_count: 2u32,
+        ir: IrHandle(id: 9u64, validated: validated),
+        abi: numeric_abi(), gc: GcContract.NoManagedRefs, required_features: 0u64,
+        host_imports: imports, dependencies: dependencies,
+        budget_hint: CompileBudget(compile_ns: 1000, code_bytes: 4096, transient_bytes: 8192),
+        debug_name: "sum_to", source_map: 0u64)
+
+fn clock_op(op_id: u32) -> HostOperation:
+    HostOperation(op_id: op_id, params: [AbiValueKind.I64], result: AbiValueKind.I64,
+        effects: HOST_EFFECT_MAY_TRAP, authority: 4u32,
+        thread_affinity: HostThreadAffinity.AnyThread, ref_ownership: [],
+        sync_kind: HostSyncKind.SyncCall, cancel_token_kind: 0u32,
+        max_arg_bytes: 16u64, max_duration_class: 1u32)
+
+fn base_key() -> ProfileKey:
+    ProfileKey(module_id: 77u64, function_index: 3u32, site_index: PROFILE_SITE_WHOLE_FUNCTION,
+        language: ExecLanguage.Wasm, semantic_version: 1u32, target_id: 5u64,
+        runtime_version: 1u32, host_abi_id: 6u64,
+        instrumentation: ProfileInstrumentation.Counter, policy_id: 2u32, context_epoch: 10u64)
+
+describe "ABI descriptor":
+    # @manual scenario evidence
+    """
+    Value kinds are a closed set with stable codes.
+    """
+    it "gives every value kind a distinct stable code that round-trips":
+        # @req REQ-SSPEC-LIB
+        step("map each kind to its code and back")
+        val kinds = [AbiValueKind.I32, AbiValueKind.I64, AbiValueKind.F32, AbiValueKind.F64,
+            AbiValueKind.Bool, AbiValueKind.TextRef, AbiValueKind.HandleRef,
+            AbiValueKind.CallbackRef, AbiValueKind.Unit]
+        var codes: [i64] = []
+        for kind in kinds:
+            codes.push(abi_value_kind_code(kind))
+        # oracle: the codes are the design's order, 1..9; JIR v1 reuses 1..5
+        expect(codes).to_equal([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        for code in codes:
+            expect(abi_value_kind_code(abi_value_kind_from_code(code).unwrap())).to_equal(code)
+        expect(abi_value_kind_from_code(0).is_none()).to_equal(true)
+        expect(abi_value_kind_from_code(10).is_none()).to_equal(true)
+
+    it "separates the reference kinds from the numeric kinds":
+        # @req REQ-SSPEC-LIB
+        expect(abi_value_kind_is_reference(AbiValueKind.TextRef)).to_equal(true)
+        expect(abi_value_kind_is_reference(AbiValueKind.HandleRef)).to_equal(true)
+        expect(abi_value_kind_is_reference(AbiValueKind.CallbackRef)).to_equal(true)
+        expect(abi_value_kind_is_reference(AbiValueKind.I64)).to_equal(false)
+        expect(abi_value_kind_is_reference(AbiValueKind.Unit)).to_equal(false)
+
+    it "compares descriptors by every kind, not by arity":
+        # @req REQ-SSPEC-LIB
+        val same = numeric_abi()
+        val other_result = AbiDescriptor(params: [AbiValueKind.I64, AbiValueKind.I64],
+            result: AbiValueKind.Bool, environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.TrapCode)
+        val other_param = AbiDescriptor(params: [AbiValueKind.I64, AbiValueKind.I32],
+            result: AbiValueKind.I64, environment: AbiEnvironmentKind.NoEnvironment,
+            traps: AbiTrapBehavior.TrapCode)
+        expect(abi_descriptor_equal(numeric_abi(), same)).to_equal(true)
+        expect(abi_descriptor_equal(numeric_abi(), other_result)).to_equal(false)
+        expect(abi_descriptor_equal(numeric_abi(), other_param)).to_equal(false)
+
+    it "refuses Unit as a parameter kind":
+        # @req REQ-SSPEC-LIB
+        val bad = AbiDescriptor(params: [AbiValueKind.Unit], result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment, traps: AbiTrapBehavior.TrapCode)
+        expect(abi_descriptor_check(numeric_abi())).to_equal("")
+        expect(abi_descriptor_check(bad)).to_equal("abi-unit-param")
+
+describe "FunctionUnit":
+    # @manual scenario evidence
+    """
+    Registration admits validated IR with bound imports only.
+    """
+    it "admits a validated unit whose imports are all bound":
+        # @req REQ-SSPEC-LIB
+        step("check a unit that imports operation 11 against a table that binds it")
+        val unit = wasm_unit(true, [11u32], [])
+        expect(function_unit_admission(unit, [clock_op(11u32)])).to_equal("")
+
+    it "refuses a unit whose IR handle is not marked validated":
+        # @req REQ-SSPEC-LIB
+        val unit = wasm_unit(false, [], [])
+        expect(function_unit_admission(unit, [])).to_equal("unit-ir-not-validated")
+
+    it "refuses a unit with an unbound host import":
+        # @req REQ-SSPEC-LIB
+        val unit = wasm_unit(true, [11u32, 12u32], [])
+        expect(function_unit_admission(unit, [clock_op(11u32)])).to_equal("unit-import-unbound")
+
+    it "refuses a unit whose ABI is malformed":
+        # @req REQ-SSPEC-LIB
+        val good = wasm_unit(true, [], [])
+        val bad_abi = AbiDescriptor(params: [AbiValueKind.Unit], result: AbiValueKind.I64,
+            environment: AbiEnvironmentKind.NoEnvironment, traps: AbiTrapBehavior.TrapCode)
+        val unit = FunctionUnit(module_id: good.module_id, language: good.language,
+            semantic_version: good.semantic_version, function_index: good.function_index,
+            site_count: good.site_count, ir: good.ir, abi: bad_abi, gc: good.gc,
+            required_features: good.required_features, host_imports: good.host_imports,
+            dependencies: good.dependencies, budget_hint: good.budget_hint,
+            debug_name: good.debug_name, source_map: good.source_map)
+        expect(function_unit_admission(unit, [])).to_equal("abi-unit-param")
+
+    it "keeps identity numeric: two units that differ only by name are the same unit":
+        # @req REQ-SSPEC-LIB
+        val a = wasm_unit(true, [], [])
+        val b = FunctionUnit(module_id: a.module_id, language: a.language,
+            semantic_version: a.semantic_version, function_index: a.function_index,
+            site_count: a.site_count, ir: a.ir, abi: a.abi, gc: a.gc,
+            required_features: a.required_features, host_imports: a.host_imports,
+            dependencies: a.dependencies, budget_hint: a.budget_hint,
+            debug_name: "renamed", source_map: a.source_map)
+        expect(function_unit_same_identity(a, b)).to_equal(true)
+
+    it "treats a different module, language, version or index as a different unit":
+        # @req REQ-SSPEC-LIB
+        val a = wasm_unit(true, [], [])
+        val other_module = FunctionUnit(module_id: 78u64, language: a.language,
+            semantic_version: a.semantic_version, function_index: a.function_index,
+            site_count: a.site_count, ir: a.ir, abi: a.abi, gc: a.gc,
+            required_features: a.required_features, host_imports: a.host_imports,
+            dependencies: a.dependencies, budget_hint: a.budget_hint,
+            debug_name: a.debug_name, source_map: a.source_map)
+        val other_language = FunctionUnit(module_id: a.module_id, language: ExecLanguage.Js,
+            semantic_version: a.semantic_version, function_index: a.function_index,
+            site_count: a.site_count, ir: a.ir, abi: a.abi, gc: a.gc,
+            required_features: a.required_features, host_imports: a.host_imports,
+            dependencies: a.dependencies, budget_hint: a.budget_hint,
+            debug_name: a.debug_name, source_map: a.source_map)
+        val other_index = FunctionUnit(module_id: a.module_id, language: a.language,
+            semantic_version: a.semantic_version, function_index: 4u32,
+            site_count: a.site_count, ir: a.ir, abi: a.abi, gc: a.gc,
+            required_features: a.required_features, host_imports: a.host_imports,
+            dependencies: a.dependencies, budget_hint: a.budget_hint,
+            debug_name: a.debug_name, source_map: a.source_map)
+        expect(function_unit_same_identity(a, other_module)).to_equal(false)
+        expect(function_unit_same_identity(a, other_language)).to_equal(false)
+        expect(function_unit_same_identity(a, other_index)).to_equal(false)
+
+describe "tier eligibility":
+    # @manual scenario evidence
+    """
+    Eligibility is computed from what the unit carries. No caller flag raises it.
+    """
+    it "caps a validated numeric unit at baseline and says why not higher":
+        # @req REQ-SSPEC-LIB
+        val result = function_unit_eligibility(wasm_unit(true, [], []), RecoveryCapability.NoRecovery)
+        expect(exec_tier_code(result.max_tier)).to_equal(1)
+        expect(result.reason).to_equal("no-optimizing-compiler")
+
+    it "keeps an unvalidated unit on the interpreter":
+        # @req REQ-SSPEC-LIB
+        val result = function_unit_eligibility(wasm_unit(false, [], []), RecoveryCapability.NoRecovery)
+        expect(exec_tier_code(result.max_tier)).to_equal(0)
+        expect(result.reason).to_equal("unit-ir-not-validated")
+
+    it "keeps a unit with invalidatable dependencies on the interpreter while no recovery exists":
+        # @req REQ-SSPEC-LIB
+        val result = function_unit_eligibility(wasm_unit(true, [], [42u64]), RecoveryCapability.NoRecovery)
+        expect(exec_tier_code(result.max_tier)).to_equal(0)
+        expect(result.reason).to_equal("dependency-needs-recovery")
+
+    it "does not let a declared frame-state capability lift the cap above baseline":
+        # @req REQ-SSPEC-LIB
+        # oracle: design section 7 - no optimizing compiler runs today, so the
+        # highest tier the service can name in code is baseline
+        val result = function_unit_eligibility(wasm_unit(true, [], [42u64]), RecoveryCapability.FrameState)
+        expect(exec_tier_code(result.max_tier)).to_equal(1)
+        expect(result.reason).to_equal("no-optimizing-compiler")
+
+    it "keeps a unit that needs managed references on the interpreter":
+        # @req REQ-SSPEC-LIB
+        val a = wasm_unit(true, [], [])
+        val managed = FunctionUnit(module_id: a.module_id, language: a.language,
+            semantic_version: a.semantic_version, function_index: a.function_index,
+            site_count: a.site_count, ir: a.ir, abi: a.abi, gc: GcContract.RootedSafepoints,
+            required_features: a.required_features, host_imports: a.host_imports,
+            dependencies: a.dependencies, budget_hint: a.budget_hint,
+            debug_name: a.debug_name, source_map: a.source_map)
+        val result = function_unit_eligibility(managed, RecoveryCapability.NoRecovery)
+        expect(exec_tier_code(result.max_tier)).to_equal(0)
+        expect(result.reason).to_equal("gc-safepoint-metadata-missing")
+
+describe "compile budget":
+    # @manual scenario evidence
+    """
+    The service may only tighten a provider's budget hint.
+    """
+    it "takes the smaller limit on each axis independently":
+        # @req REQ-SSPEC-LIB
+        val hint = CompileBudget(compile_ns: 1000, code_bytes: 4096, transient_bytes: 8192)
+        val service = CompileBudget(compile_ns: 2000, code_bytes: 1024, transient_bytes: 8192)
+        val tightened = compile_budget_tighten(hint, service)
+        expect(tightened.compile_ns).to_equal(1000)
+        expect(tightened.code_bytes).to_equal(1024)
+        expect(tightened.transient_bytes).to_equal(8192)
+
+describe "HostOperation":
+    # @manual scenario evidence
+    """
+    A host call is an id plus exact kinds, effects and authority.
+    """
+    it "accepts a well-formed synchronous operation":
+        # @req REQ-SSPEC-LIB
+        expect(host_operation_check(clock_op(11u32))).to_equal("")
+
+    it "refuses a synchronous operation that names a cancellation token":
+        # @req REQ-SSPEC-LIB
+        val bad = HostOperation(op_id: 11u32, params: [AbiValueKind.I64], result: AbiValueKind.I64,
+            effects: 0u32, authority: 0u32, thread_affinity: HostThreadAffinity.AnyThread,
+            ref_ownership: [], sync_kind: HostSyncKind.SyncCall, cancel_token_kind: 3u32,
+            max_arg_bytes: 16u64, max_duration_class: 1u32)
+        expect(host_operation_check(bad)).to_equal("host-sync-cancel-token")
+
+    it "requires one ownership entry per reference argument and result":
+        # @req REQ-SSPEC-LIB
+        val missing = HostOperation(op_id: 12u32, params: [AbiValueKind.TextRef, AbiValueKind.I64],
+            result: AbiValueKind.HandleRef, effects: HOST_EFFECT_ALLOCATES, authority: 0u32,
+            thread_affinity: HostThreadAffinity.Owner, ref_ownership: [HostRefOwnership.BorrowedForCall],
+            sync_kind: HostSyncKind.SyncCall, cancel_token_kind: 0u32,
+            max_arg_bytes: 64u64, max_duration_class: 1u32)
+        val complete = HostOperation(op_id: 12u32, params: [AbiValueKind.TextRef, AbiValueKind.I64],
+            result: AbiValueKind.HandleRef, effects: HOST_EFFECT_ALLOCATES, authority: 0u32,
+            thread_affinity: HostThreadAffinity.Owner,
+            ref_ownership: [HostRefOwnership.BorrowedForCall, HostRefOwnership.TransferredToGuest],
+            sync_kind: HostSyncKind.SyncCall, cancel_token_kind: 0u32,
+            max_arg_bytes: 64u64, max_duration_class: 1u32)
+        expect(host_operation_check(missing)).to_equal("host-ref-ownership-count")
+        expect(host_operation_check(complete)).to_equal("")
+
+    it "refuses effect bits outside the defined set":
+        # @req REQ-SSPEC-LIB
+        val bad = HostOperation(op_id: 11u32, params: [], result: AbiValueKind.Unit,
+            effects: 0x40u32, authority: 0u32, thread_affinity: HostThreadAffinity.AnyThread,
+            ref_ownership: [], sync_kind: HostSyncKind.SyncCall, cancel_token_kind: 0u32,
+            max_arg_bytes: 0u64, max_duration_class: 0u32)
+        expect(host_operation_check(bad)).to_equal("host-effects-unknown-bit")
+
+    it "lets the optimizer remove a call only when it has no effect":
+        # @req REQ-SSPEC-LIB
+        val pure_op = HostOperation(op_id: 13u32, params: [AbiValueKind.I64], result: AbiValueKind.I64,
+            effects: 0u32, authority: 0u32, thread_affinity: HostThreadAffinity.AnyThread,
+            ref_ownership: [], sync_kind: HostSyncKind.SyncCall, cancel_token_kind: 0u32,
+            max_arg_bytes: 8u64, max_duration_class: 0u32)
+        expect(host_operation_removable(pure_op)).to_equal(true)
+        expect(host_operation_removable(clock_op(11u32))).to_equal(false)
+        expect(host_operation_has_effect(clock_op(11u32), HOST_EFFECT_MAY_TRAP)).to_equal(true)
+        expect(host_operation_has_effect(clock_op(11u32), HOST_EFFECT_MUTATES_DOM)).to_equal(false)
+
+    it "binds against the context's authority, not against the unit":
+        # @req REQ-SSPEC-LIB
+        step("the operation needs capability 4")
+        expect(host_operation_bind(clock_op(11u32), [4u32, 9u32])).to_equal("")
+        expect(host_operation_bind(clock_op(11u32), [9u32])).to_equal("host-authority-missing")
+        expect(host_operation_bind(clock_op(11u32), [])).to_equal("host-authority-missing")
+
+    it "refuses a table that binds one id twice":
+        # @req REQ-SSPEC-LIB
+        expect(host_operation_table_check([clock_op(11u32), clock_op(12u32)])).to_equal("")
+        expect(host_operation_table_check([clock_op(11u32), clock_op(11u32)])).to_equal("host-op-id-duplicate")
+
+describe "ProfileKey":
+    # @manual scenario evidence
+    """
+    Two keys that differ in any axis never share counters.
+    """
+    it "equals itself":
+        # @req REQ-SSPEC-LIB
+        expect(profile_key_equal(base_key(), base_key())).to_equal(true)
+
+    it "is separated by each axis alone":
+        # @req REQ-SSPEC-LIB
+        step("change one axis at a time and compare with the base key")
+        val k = base_key()
+        val variants = [
+            ProfileKey(module_id: 78u64, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: 4u32, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: 0u32, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: ExecLanguage.Js, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: 2u32, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: 6u64, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: 2u32, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: 7u64, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: ProfileInstrumentation.Sampled, policy_id: k.policy_id, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: 3u32, context_epoch: k.context_epoch),
+            ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: 11u64)]
+        # oracle: eleven axes in the design table, eleven single-axis variants
+        expect(variants.len()).to_equal(11)
+        var separated = 0
+        for variant in variants:
+            if not profile_key_equal(k, variant):
+                separated = separated + 1
+        expect(separated).to_equal(11)
+
+    it "keeps the counters of two keys apart on every axis":
+        # @req REQ-SSPEC-LIB
+        val k = base_key()
+        val other_module = ProfileKey(module_id: 78u64, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: k.context_epoch)
+        var table = ProfileTable(keys: [], counters: [])
+        table.record(k, ProfileCounterKind.Calls, 5)
+        table.record(other_module, ProfileCounterKind.Calls, 2)
+        table.record(k, ProfileCounterKind.Calls, 1)
+        # oracle: 5 + 1 on the base key, 2 on the other module with the same function index
+        expect(table.read(k, ProfileCounterKind.Calls)).to_equal(6)
+        expect(table.read(other_module, ProfileCounterKind.Calls)).to_equal(2)
+        expect(table.key_count()).to_equal(2)
+
+    it "starts a new document epoch at zero":
+        # @req REQ-SSPEC-LIB
+        val k = base_key()
+        val next_epoch = ProfileKey(module_id: k.module_id, function_index: k.function_index, site_index: k.site_index, language: k.language, semantic_version: k.semantic_version, target_id: k.target_id, runtime_version: k.runtime_version, host_abi_id: k.host_abi_id, instrumentation: k.instrumentation, policy_id: k.policy_id, context_epoch: 11u64)
+        var table = ProfileTable(keys: [], counters: [])
+        table.record(k, ProfileCounterKind.Calls, 900)
+        expect(table.read(next_epoch, ProfileCounterKind.Calls)).to_equal(0)
+        expect(table.read(next_epoch, ProfileCounterKind.NativeEntries)).to_equal(0)
+
+    it "keeps the five counter kinds of one key apart":
+        # @req REQ-SSPEC-LIB
+        val k = base_key()
+        var table = ProfileTable(keys: [], counters: [])
+        table.record(k, ProfileCounterKind.Calls, 1)
+        table.record(k, ProfileCounterKind.Backedges, 20)
+        table.record(k, ProfileCounterKind.NativeEntries, 300)
+        table.record(k, ProfileCounterKind.GuardExits, 4000)
+        table.record(k, ProfileCounterKind.Traps, 50000)
+        expect(table.read(k, ProfileCounterKind.Calls)).to_equal(1)
+        expect(table.read(k, ProfileCounterKind.Backedges)).to_equal(20)
+        expect(table.read(k, ProfileCounterKind.NativeEntries)).to_equal(300)
+        expect(table.read(k, ProfileCounterKind.GuardExits)).to_equal(4000)
+        expect(table.read(k, ProfileCounterKind.Traps)).to_equal(50000)
+        expect(table.key_count()).to_equal(1)
+
+    it "ignores a non-positive increment":
+        # @req REQ-SSPEC-LIB
+        val k = base_key()
+        var table = ProfileTable(keys: [], counters: [])
+        table.record(k, ProfileCounterKind.Calls, 0)
+        table.record(k, ProfileCounterKind.Calls, -3)
+        expect(table.read(k, ProfileCounterKind.Calls)).to_equal(0)
+        expect(table.key_count()).to_equal(0)
+
+    it "derives the whole-function key of a unit from the unit's own identity":
+        # @req REQ-SSPEC-LIB
+        val unit = wasm_unit(true, [], [])
+        val key = profile_key_for_unit(unit, 5u64, 1u32, 6u64, ProfileInstrumentation.Counter, 2u32, 10u64)
+        expect(profile_key_equal(key, base_key())).to_equal(true)

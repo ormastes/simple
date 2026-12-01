@@ -1,0 +1,100 @@
+#![allow(primitive_api)] # HostOperation contract: op ids, effect bit sets and limits carry the design widths (section 5.2)
+# MDSOC: feature dimension
+# Shared execution contract: HostOperation.
+#
+# Design: doc/05_design/compiler/jit/shared_hotspot_execution_service.md §5.2.
+#
+# An IR host-call instruction carries an `op_id` and a context slot. It never
+# carries a name to resolve at run time. Authority comes from the calling
+# context at bind time, never from the unit that imports the operation.
+use std.common.exec_contract.abi.{AbiValueKind, abi_value_kind_is_reference}
+
+pub val HOST_EFFECT_ALLOCATES: u32 = 0x01u32
+pub val HOST_EFFECT_MAY_TRAP: u32 = 0x02u32
+pub val HOST_EFFECT_MAY_REENTER_SCRIPT: u32 = 0x04u32
+pub val HOST_EFFECT_MAY_SUSPEND: u32 = 0x08u32
+pub val HOST_EFFECT_MUTATES_DOM: u32 = 0x10u32
+pub val HOST_EFFECT_INVALIDATES_ASSUMPTIONS: u32 = 0x20u32
+pub val HOST_EFFECT_ALL: u32 = 0x3Fu32
+
+pub enum HostThreadAffinity:
+    AnyThread
+    Owner
+    Ui
+
+# Who owns one reference argument or result, and for how long.
+pub enum HostRefOwnership:
+    BorrowedForCall
+    TransferredToHost
+    TransferredToGuest
+
+pub enum HostSyncKind:
+    SyncCall
+    AsyncCompletion
+
+pub struct HostOperation:
+    op_id: u32
+    params: [AbiValueKind]
+    result: AbiValueKind
+    effects: u32
+    # Capability kind the execution context must hold; 0 = none required.
+    authority: u32
+    thread_affinity: HostThreadAffinity
+    # One entry per reference-kind parameter in order, then one for a
+    # reference-kind result.
+    ref_ownership: [HostRefOwnership]
+    sync_kind: HostSyncKind
+    # Cancellation token kind of an asynchronous operation; 0 = none.
+    cancel_token_kind: u32
+    max_arg_bytes: u64
+    max_duration_class: u32
+
+fn _host_sync_is_async(kind: HostSyncKind) -> bool:
+    match kind:
+        case SyncCall: false
+        case AsyncCompletion: true
+
+fn _host_reference_slot_count(op: HostOperation) -> i64:
+    var count = 0
+    for kind in op.params:
+        if abi_value_kind_is_reference(kind):
+            count = count + 1
+    if abi_value_kind_is_reference(op.result):
+        count = count + 1
+    count
+
+pub fn host_operation_has_effect(op: HostOperation, effect: u32) -> bool:
+    (op.effects & effect) != 0u32
+
+# "" when the operation is well formed, otherwise a stable reason.
+pub fn host_operation_check(op: HostOperation) -> text:
+    if (op.effects & HOST_EFFECT_ALL) != op.effects: return "host-effects-unknown-bit"
+    if op.ref_ownership.len() != _host_reference_slot_count(op): return "host-ref-ownership-count"
+    if not _host_sync_is_async(op.sync_kind) and op.cancel_token_kind != 0u32: return "host-sync-cancel-token"
+    ""
+
+# The optimizer may move or remove a call only when it has no effect at all.
+pub fn host_operation_removable(op: HostOperation) -> bool:
+    op.effects == 0u32
+
+# Bind-time authority check against the capabilities the context holds.
+pub fn host_operation_bind(op: HostOperation, granted: [u32]) -> text:
+    val shape = host_operation_check(op)
+    if shape != "": return shape
+    if op.authority == 0u32: return ""
+    for capability in granted:
+        if capability == op.authority: return ""
+    "host-authority-missing"
+
+pub fn host_operation_table_find(table: [HostOperation], op_id: u32) -> i64:
+    for index in 0..table.len():
+        if table[index].op_id == op_id: return index
+    -1
+
+pub fn host_operation_table_check(table: [HostOperation]) -> text:
+    for index in 0..table.len():
+        val shape = host_operation_check(table[index])
+        if shape != "": return shape
+        for earlier in 0..index:
+            if table[earlier].op_id == table[index].op_id: return "host-op-id-duplicate"
+    ""
