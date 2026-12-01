@@ -221,6 +221,10 @@ on:
         description: Diagnostic Linux LLVM collection; failed portability remains an unadmitted final failure
         type: boolean
         default: false
+      qualify_package_fs:
+        description: Run the focused POSIX package filesystem specs on the Linux LLVM full CLI
+        type: boolean
+        default: false
 
 # main must reach a verdict: before 2026-09-28 every main run was cancelled by
 # the next main push (874/1000 runs cancelled, 0 completed on main). With
@@ -646,6 +650,7 @@ jobs:
             "$full_cli" test test/02_integration/app/simple/smf_cache_reuse_spec.spl --mode=interpreter
 
       - name: Upload hosted full CLI
+        id: hosted_full_cli
         if: runner.os == 'Linux' && matrix.backend == 'llvm'
         uses: actions/upload-artifact@v4
         with:
@@ -655,6 +660,56 @@ jobs:
             build/bootstrap/lib/libspl_fonts.so
             src/compiler_rust/target/bootstrap/deps/libsimple_runtime.so
             src/runtime/spl_winit/target/release/libspl_winit.so
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Qualify Linux package filesystem behavior
+        id: package_fs
+        if: runner.os == 'Linux' && matrix.backend == 'llvm' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release/1.0.0' && inputs.native_lane == 'linux-llvm' && inputs.qualify_package_fs && !inputs.defer_portability_verdict
+        shell: bash
+        timeout-minutes: 20
+        env:
+          FULL_CLI_ARTIFACT_ID: ${{ steps.hosted_full_cli.outputs.artifact-id }}
+          FULL_CLI_ARTIFACT_DIGEST: ${{ steps.hosted_full_cli.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          evidence="$(mktemp -d "$RUNNER_TEMP/linux-package-fs.XXXXXX")"
+          echo "evidence=$evidence" >> "$GITHUB_OUTPUT"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          [[ "$FULL_CLI_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          artifact_digest="${FULL_CLI_ARTIFACT_DIGEST#sha256:}"
+          [[ "$artifact_digest" =~ ^[0-9a-f]{64}$ ]]
+          full_cli="$(find build/bootstrap/full -type f -name simple -print -quit)"
+          test -n "$full_cli" && test -x "$full_cli"
+          cmp "$full_cli" bin/simple
+          digest="$(sha256sum "$full_cli" | cut -d ' ' -f 1)"
+          {
+            printf 'schema: linux-package-fs-qualification/1\n'
+            printf 'source: %s\nworkflow_revision: %s\n' "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA"
+            printf 'run: %s\nattempt: %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'artifact_id: %s\nartifact_sha256: %s\n' "$FULL_CLI_ARTIFACT_ID" "$artifact_digest"
+            printf 'full_cli_sha256: %s\n' "$digest"
+          } > "$evidence/qualification.sdn"
+          failed=0
+          for spec in git_update_transaction registry_local_publication; do
+            status=0
+            SIMPLE_LIB=src SIMPLE_BINARY="$PWD/$full_cli" \
+              timeout --kill-after=20s 480s "$full_cli" test "test/01_unit/app/pkg/${spec}_spec.spl" \
+                --mode=interpreter --assert-ran 2>&1 | tee "$evidence/$spec.log" || status=$?
+            printf '%s_exit_code: %s\n' "$spec" "$status" >> "$evidence/qualification.sdn"
+            if [ "$status" -ne 0 ]; then failed=1; fi
+          done
+          test "$digest" = "$(sha256sum "$full_cli" | cut -d ' ' -f 1)"
+          cmp "$full_cli" bin/simple
+          exit "$failed"
+
+      - name: Retain Linux package filesystem evidence
+        if: always() && steps.package_fs.outputs.evidence != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-package-fs-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: ${{ steps.package_fs.outputs.evidence }}
           if-no-files-found: error
           retention-days: 7
 
