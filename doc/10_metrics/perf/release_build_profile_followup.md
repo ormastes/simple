@@ -47,3 +47,42 @@ The Simple repeat missed the final-artifact reuse observed in the published base
 | FreeBSD | Run the existing FreeBSD QEMU bootstrap smoke check, then run the matrix and the SPipe peer spec with a qualified guest compiler and a supported process census. |
 
 The release-head Phase Ladder run checked during this investigation was cancelled. The full SPipe peer gate still requires a current qualified producer and a matching receipt. This follow-up changes measurement only.
+
+## Per-file worker routing experiment
+
+Status is BENCHMARKED for the pinned provisional producer. Release selection remains open.
+
+The tracked fixture checkout was 6cc714e13b8630958501048f7ca643f0c61ea158. The compiler, backend, runtime bundle,
+target profile, host and requested threads matched the earlier WSL pilot. The pool opt-out
+set SIMPLE_FILE_WORKERS=0. The default variant left it unset. Each variant used separate
+project, final-artifact and user caches, and started with a copy of the same warmed runtime
+cache. Each ran a different-message seed before the three measured fixtures. The first
+and third pairs ran the default first. The second ran the opt-out first. A monotonic
+subprocess timer measured the build, and the emitted binary was executed outside the timer.
+
+| Fixture | Route | Scenario | Wall seconds | Peak RSS KiB | Worker link ms |
+|---|---|---|---:|---:|---:|
+| hello1 | Default pool | cold-target | 40.178389 | 241476 | 295 |
+| hello1 | Default pool | exact-repeat | 41.337125 | 239616 | 313 |
+| hello1 | Pool opt-out | cold-target | 14.311089 | 247712 | 290 |
+| hello1 | Pool opt-out | exact-repeat | 4.149341 | 222428 | Skipped |
+| hello2 | Default pool | cold-target | 39.310209 | 241436 | 309 |
+| hello2 | Default pool | exact-repeat | 39.217513 | 239084 | 302 |
+| hello2 | Pool opt-out | cold-target | 15.153638 | 248428 | 341 |
+| hello2 | Pool opt-out | exact-repeat | 4.347949 | 221800 | Skipped |
+| hello3 | Default pool | cold-target | 38.698272 | 241624 | 304 |
+| hello3 | Default pool | exact-repeat | 40.779263 | 239500 | 300 |
+| hello3 | Pool opt-out | cold-target | 16.112416 | 248824 | 306 |
+| hello3 | Pool opt-out | exact-repeat | 4.044757 | 221624 | Skipped |
+
+The cold-target medians were 39.31 s with the pool and 15.15 s with the opt-out.
+The exact-repeat medians were 40.78 s and 4.15 s, respectively.
+Every cold build emitted a project object and linked. The default rebuilt and relinked
+every repeat. The opt-out restored the exact executable and skipped the worker every time.
+Peak process RSS rose on cold targets with the opt-out and fell on exact repeats.
+These samples screen the routing hypothesis. They do not establish p95 behavior,
+independently confirm runtime dependency reuse, or isolate compiler work from setup.
+
+A separate correctness check reused the first opt-out target's cache and output path. Editing the tracked message without changing the file's length or modification timestamp forced a rebuild and link. The new executable printed the edited message and exited zero.
+
+Before changing routing defaults, qualify the policy using an admitted release producer, a tracked one-module closure, and a multi-module closure. Preserve explicit worker settings and leave incomplete closure evidence on the existing route. Run the bootstrap pure native build routing, capsule shard wiring, source authority roots, and native warm receipt SPipe specs on the selected compiler. Repeat the phase/action comparison separately on each supported host.
