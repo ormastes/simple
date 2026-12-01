@@ -232,3 +232,36 @@ These are focused production-interpreter API assertions, not calibration of the
 compiled parent runner or qualification of all module-level execution forms.
 Paired inline controls still discriminate 1/0, 0/1 and absent evidence. The
 negative control's exit 0 must continue to be rejected based on its failure wire.
+
+### Accepted focused evidence and landing scope
+
+The changed loader spec completed with all **9 named scenarios passing,
+0 failures and 23 expectations**, process exit 0. The unchanged passing JIT
+receipt records **5 scenarios, 0 failures and 63 expectations**, process exit 0.
+A strict receipt validation matched every declared name in order, exact counts,
+zero failures, completed process outcomes, and byte-identical production owners
+and spec sources in the fixture. No example was dropped. Both source owners
+match the files used by those runs. The compact
+[evidence SDN](jit_loader_optimization_2026-12-01_evidence.sdn) records runtime,
+source and log identities and every successful example. Large raw logs remain
+in `build/jit-loader-evidence/`; they are not bundled as repository source.
+
+Astra independently reviewed the exact implementation changes, result-match
+helpers and element-wise assertions with no P0/P1 finding. Both required
+working/staged direct-env guards passed. Earlier successful layout/whitespace
+checks are retained; no passing test was repeatedly executed. The latest release
+fetch advanced to `2b4cc792de4`; the two source owners and four directly consumed
+linker/optimizer owners were unchanged from `f538ac35` at that observation.
+
+**Focused result: PASS (14 scenarios / 86 expectations). Full readiness:
+WARN / unqualified.** The compiled parent runner, module-level current-product
+qualification, core/MCP/LSP checks, native MCP smoke, measured time/RSS tradeoffs,
+strict native JIT routing and complete CPU/OS matrix remain open or blocked as
+described above. The performance objectives have not been accepted by these
+functional receipts. A fresh native build was not attempted beyond the existing
+six-attempt cap. Manual companions are hand-maintained, not docgen-certified.
+
+This is a reviewed correctness/refactoring slice for the user's requested
+`release/1.0.0` code landing. It does not complete the full optimization program
+or promote a release artifact. Subsequent qualification must use the same honest
+separation between interpreter, native, parent-runner and performance evidence.

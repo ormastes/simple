@@ -21,3 +21,10 @@ use binary search; other tables preserve the scan's behavior.
 | Mixed and unnamed inventory | Preserve original scan and empty-name behavior |
 
 This manual supplies no native execution or performance qualification.
+
+Focused inline interpreter evidence: all nine named scenarios passed with
+23 expectations. Typed helpers inspect actual Ok/Err variants and fail on an
+unexpected variant. First-bucket insertion uses a key-presence guard. This
+manual is maintained by hand; docgen and canonical parent/native execution
+remain unqualified. Runtime/source identities are retained in the report and
+evidence SDN.
