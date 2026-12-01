@@ -11,7 +11,10 @@
 #include <stdint.h>
 #include <stdio.h>
 #if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
 #include <process.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -74,6 +77,35 @@ static void check_file_read_scope(void) {
     check(remove(path) == 0, "removed read fixture");
 }
 
+#if defined(_WIN32)
+static void check_text_read_offset(void) {
+    const uint8_t data[20000] = {[8200] = 26};
+    char path[80];
+    snprintf(path, sizeof(path), "rt-aux-text-%ld.tmp", (long)_getpid());
+    FILE* file = fopen(path, "w+bx");
+    check(file != NULL, "opened text-mode fixture");
+    if (!file) return;
+    int ready = fwrite(data, 1, sizeof(data), file) == sizeof(data);
+    int closed = fclose(file) == 0;
+    check(ready && closed, "wrote text-mode fixture");
+    if (ready && closed) {
+        int fd = _open(path, _O_RDONLY | _O_TEXT);
+        check(fd >= 0, "opened text descriptor");
+        if (fd >= 0) {
+            int64_t result = rt_io_file_read_all(fd);
+            check(rt_array_len_safe(result) == 8200, "text read stopped at Ctrl-Z");
+            LARGE_INTEGER zero = {0};
+            LARGE_INTEGER position;
+            check(SetFilePointerEx((HANDLE)_get_osfhandle(fd), zero, &position, FILE_CURRENT) &&
+                  position.QuadPart == 16384, "text read retained the CRT file offset");
+            rt_array_free((SplArray*)(uintptr_t)result);
+            check(_close(fd) == 0, "closed text descriptor");
+        }
+    }
+    check(remove(path) == 0, "removed text-mode fixture");
+}
+#endif
+
 int main(void) {
     printf("rt_heap_aux_live_bytes selfcheck\n");
     int64_t base_aux = rt_heap_aux_live_bytes();
@@ -112,6 +144,9 @@ int main(void) {
     check(rt_heap_aux_live_bytes() == base_aux, "dict free restores aux baseline");
 
     check_file_read_scope();
+#if defined(_WIN32)
+    check_text_read_offset();
+#endif
 
     printf("%s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;

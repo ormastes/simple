@@ -15779,6 +15779,11 @@ int64_t rt_io_file_read_all(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) return rt_core_nil();
     size_t len = 0;
     size_t cap = 4096;
+#if defined(_WIN32)
+    /* Reserve storage separately from the CRT read window. Text descriptors
+     * can place their cursor differently when the request size changes. */
+    size_t reserved_cap = cap;
+#endif
     size_t planned_length = 0;
     uint8_t* bytes = (uint8_t*)rt_observed_malloc_v1(cap);
     if (!bytes) return rt_core_nil();
@@ -15786,7 +15791,36 @@ int64_t rt_io_file_read_all(int64_t fd) {
         if (len == cap) {
             if (cap > SIZE_MAX / 2) { free(bytes); return rt_core_nil(); }
             size_t next_cap = cap * 2;
-#if !defined(_WIN32) && !defined(__simpleos__)
+#if defined(_WIN32)
+            if (cap == 4096) {
+                intptr_t raw_handle = _get_osfhandle((int)fd);
+                LARGE_INTEGER extent;
+                LARGE_INTEGER position;
+                LARGE_INTEGER zero_distance = {0};
+                if (raw_handle != -1 &&
+                        GetFileType((HANDLE)raw_handle) == FILE_TYPE_DISK &&
+                        GetFileSizeEx((HANDLE)raw_handle, &extent) &&
+                        SetFilePointerEx((HANDLE)raw_handle, zero_distance, &position, FILE_CURRENT) &&
+                        position.QuadPart >= 0 && position.QuadPart < extent.QuadPart) {
+                    uint64_t remaining = (uint64_t)(extent.QuadPart - position.QuadPart);
+                    if (remaining >= cap && remaining < 64 * 1024 * 1024 - len) {
+                        size_t hint = len + (size_t)remaining;
+                        size_t requested = next_cap;
+                        while (requested <= hint) requested *= 2;
+                        uint8_t* preallocated = (uint8_t*)rt_observed_realloc_v1(bytes, requested);
+                        if (preallocated) {
+                            bytes = preallocated;
+                            reserved_cap = requested;
+                            planned_length = hint;
+                        }
+                    }
+                }
+            }
+            if (next_cap <= reserved_cap) {
+                cap = next_cap;
+                continue;
+            }
+#elif !defined(__simpleos__)
             if (cap == 4096) {
                 struct stat st;
                 if (fstat((int)fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
