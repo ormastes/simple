@@ -302,3 +302,22 @@ program, not an actionable single bug.
   helper (advisory; 2 SPIPE006 hits from this change were fixed with `assert_true`).
 - Repo-wide residual (other `pass` skeletons, e.g. `quickcheck_spec.spl` 61,
   `ast_convert_expr_spec.spl` 61, `macro_check_spec.spl` 41) remains open.
+
+## Update 2026-12-01 — app/interpreter literal conversion batch
+
+`test/01_unit/app/interpreter/ast_convert_expr_spec.spl`, describe
+"convert_expression Entry Point": 6 `pass` examples now assert real behavior
+(integer, float, string, boolean true+false, nil, identifier). Each builds a leaf
+`Node` via `Node.create` and checks `convert_expression` returns the matching
+`Expr.Literal(...)` / `Expr.Identifier(...)` with the right value (else `fail`).
+
+- Spec result (seed `simple-local-20261127l.exe`): 61 total, 61 passed, 0 failed
+  before and after (remaining 55 examples are still `pass` skeletons).
+- Flip probe: expected int 42 -> 43 gave `expected 42 to equal 43`, 60/61; reverted.
+
+Reviewed and NOT fixable now (subject code absent from the tree, so no assertion
+can be meaningful): `test/01_unit/app/test_runner/quickcheck_spec.spl` (Rng/IntGen/
+...: no implementation in src/lib) and `test/01_unit/app/test_runner/integration_spec.spl`
+(ExpectedResult etc.: no implementation in src). Decision stays implement-or-delete.
+Remaining ast_convert_expr examples (operators, calls, collections, lambda, match)
+can follow the same `Node.create` + `TreeSitterParser` tree approach.
