@@ -1,53 +1,74 @@
 """
+# C3 static-weave codegen: forward advice on real `forward` join points
+
 ## Purpose and audience
-Purpose: Prove that C3 static-weave codegen: weave_forward_advice on real `forward` join points.
-Audience: compiler and tooling engineers who maintain this spec.
+
+Purpose: prove that `weave_forward_advice` (`src/compiler/35.semantics/aspect_weave.spl`)
+actually rewrites a matched `forward` join point's forwarder body, and that
+the advice call it inserts really EXECUTES, not just that the HIR shape
+changed. It is the end-to-end proof for the codegen half of C3, on the same
+real source path as validation (parser -> flat-AST bridge -> HIR lowering ->
+`validate_aspect_contracts`).
+
+Scope: weave claims from the aspect registry, the per-module claim rewrite,
+replay of captured claims after a registry reset, join-point id
+continuation, and idempotence. The incremental base-body weave is covered by
+`aspect_weave_base_v1_spec.spl`.
+
+Audience: compiler and tooling engineers who maintain aspect validation and
+weaving, and reviewers who need evidence that a woven advice is reachable.
+
+## Assumptions and preconditions
+
+Every fixture has exactly one real logical `forward` join point:
+`submit_view`'s whole body is one delegating call to `submit_impl`. That body
+is a single tail EXPRESSION, which HIR keeps in `HirBlock.value` (behind the
+`has` flag), not in `.stmts`; so an unwoven forwarder has 0 statements and
+each woven advice prepends exactly 1.
+
+The tripwire: the advice function's own body divides by zero. The
+tree-walking interpreter turns that into a runtime error. If the weave fires,
+running `main` raises (the advice really ran); if it does not fire, `main`
+returns normally.
+
+## Operator workflow
+
+1. Run `bin/simple test test/01_unit/compiler/semantics/aspect_weave_spec.spl`.
+2. Measure decision/condition coverage with
+   `SIMPLE_EXECUTION_MODE=interpreter SIMPLE_COVERAGE=1 SIMPLE_COVERAGE_OUTPUT=<f> <seed> run <this spec>`
+   (doc/07_guide/infra/testing/coverage.md).
+
+## Lifecycle
+
+Research: doc/01_research/local/dir_tldr_aspect.md
+Plan: doc/03_plan/ui/perf/render_perf_redesign_plan_2026-08-06.md (section 3, C3)
+Plan: doc/03_plan/compiler/forwarding/zero_cost_layers_c0_c5_staged_implementation_plan_2026-08-07.md (M5 = C3)
+Architecture: doc/04_architecture/compiler/aspect_dynload/typed_facet_pipeline_2026-08-22.md
+Design: doc/05_design/compiler/cache/aspect_tldr_async_trace.md
+
+## Compatibility and limitations
+
+Unsupported: weaving any kind other than `forward` (for example
+`scene_commit`, which is a real C3 kind but unmeasurable on this tree), and
+weaving a selector that names no forwarder. Both are refused independently of
+validation.
+
+## Verification guidance and troubleshooting
+
+Each example fails, not passes, under a wrong weaver:
+- a no-op weaver: the woven count and the tripwire assertions fail;
+- a loosened matcher: the wrong-kind and unmatched-selector examples trap or
+  report a nonzero count;
+- a non-idempotent weaver: the second-pass count and statement count fail.
+If the tripwire does not fire after a reported weave, the inserted call is
+mis-wired (wrong block, ordering or callee); inspect the woven body first.
+
+Requirement id: REQ-COMPILER-SEMANTICS-001 (C3 static-weave codegen).
 """
-# @req: REQ-COMPILER-SEMANTICS-001 — stable requirement identity for this spec.
 
-# C3 static-weave codegen: prove `weave_forward_advice` (35.semantics/
-# aspect_weave.spl) actually rewrites a matched `forward` join point's
-# forwarder body, and that the advice call it inserts really EXECUTES --
-# not just that the HIR shape changed.
-#
-# doc/03_plan/ui/perf/render_perf_redesign_plan_2026-08-06.md §3 (C3)
-# doc/03_plan/compiler/forwarding/
-#   zero_cost_layers_c0_c5_staged_implementation_plan_2026-08-07.md (M5 = C3)
-#
-# WHAT THIS CLOSES: the C3 commit landed at ecd8cddab7e4 proved validation and
-# enumeration end-to-end (parser -> flat-AST bridge -> HIR lowering ->
-# validate_aspect_contracts) but its own report says "this pass validates and
-# enumerates; it does not rewrite anything. Static-weave codegen ... [is] the
-# remainder of M5 and [is] not claimed." This spec is the corresponding
-# end-to-end proof for the codegen half, on the SAME real source path.
-#
-# THE TRIPWIRE TRICK: proving "the advice call was inserted into the HIR body"
-# is necessary but not sufficient -- a Call node sitting in the AST could
-# still be mis-wired (wrong callee resolution, wrong block, never reached).
-# So the advice function's OWN body is an integer divide-by-zero. The
-# tree-walking interpreter (`70.backend/backend/interpreter.spl`,
-# `HirBinOp.Div`) turns that into `Err(BackendError.runtime_error("division by
-# zero", ...))`. That means:
-#   * if the weave fires, calling the forwarder raises -- the advice's own
-#     code really ran, not merely "compiled".
-#   * if the weave does NOT fire (wrong kind, unmatched selector), calling the
-#     forwarder returns its ordinary value and nothing traps.
-# This is the same fail-closed shape `aspect_validation.spl` already uses
-# (a distinct, checkable outcome per branch) applied to execution instead of
-# to a diagnostics list.
-#
-# Each example fails (not passes) under these wrong behaviors:
-#   * "weave_forward_advice is a no-op stub returning 0"
-#       -> ex.1's `woven` assertion fails, ex.2's Err assertion fails (the
-#          tripwire never fires because nothing was inserted).
-#   * "weave_forward_advice matches on kind/selector too loosely" (e.g. weaves
-#     any advice regardless of kind or match)
-#       -> ex.3 and ex.4 both expect Ok (no trap) and `woven == 0`; a
-#          loosened matcher would trap them or report a nonzero weave count.
-#   * "weaving is not idempotent" (a second pass re-inserts the advice call)
-#       -> ex.5's second `woven` and final stmt-count assertions fail.
+# @manual_section: C3 static-weave codegen
 
-use std.spec.{describe, it, expect}
+use std.spec.*
 use compiler.frontend.frontend.{parse_full_frontend}
 use compiler.hir.hir_lowering.types.{HirLowering}
 use compiler.hir.hir_lowering.items.*
@@ -87,34 +108,27 @@ fn wv_submit_view_stmt_count(modules: Dict<text, HirModule>) -> i64:
 
 val OBLIGATIONS = "@readonly\n@noalloc\n@bounded_time\n"
 
-# The only real logical `forward` join point in every fixture below:
-# `submit_view`'s entire body is one delegating call to `submit_impl`.
 val FORWARDER = "fn submit_impl(n: i64) -> i64:\n    n + 1\n\nfn submit_view(n: i64) -> i64:\n    submit_impl(n)\n\n"
 
-# TRIPWIRE advice body: see file header. Never touches `n`, so it has no
-# effect on `submit_view`'s return value EXCEPT that it raises before the
-# delegating call ever runs, when (and only when) it is actually woven in.
+# Tripwire advice body (see "Assumptions and preconditions").
 val TRIPWIRE = "fn trace_submit():\n    val z: i64 = 0\n    val _boom = 1 / z\n"
 
 val MAIN = "fn main() -> i64:\n    submit_view(41)\n"
 
-# CLEAN MATCH: kind=forward, selector names the real forwarder. Weave MUST fire.
+# Clean match: kind=forward, selector names the real forwarder. Weave MUST fire.
 val SRC_MATCH = FORWARDER + "\n@advice(forward, submit_view)\n" + OBLIGATIONS + TRIPWIRE + "\n" + MAIN
 
-# SABOTAGE 1: right selector, WRONG KIND. `scene_commit` is a real C3 kind but
-# unmeasurable on this tree, so validation would report it UNMEASURED -- and
-# the weaver must independently refuse it too (it does not trust "the
-# selector happens to name a real forwarder" as license to weave a non-
-# `forward` kind).
+# Right selector, wrong (unmeasurable) kind. Weave MUST NOT fire.
 val SRC_WRONG_KIND = FORWARDER + "\n@advice(scene_commit, submit_view)\n" + OBLIGATIONS + TRIPWIRE + "\n" + MAIN
 
-# SABOTAGE 2: right kind, selector names nothing that exists. Weave MUST NOT
-# fire (there is no join point to attach to).
+# Right kind, selector names nothing that exists. Weave MUST NOT fire.
 val SRC_UNMATCHED_SELECTOR = FORWARDER + "\n@advice(forward, no_such_forwarder)\n" + OBLIGATIONS + TRIPWIRE + "\n" + MAIN
 
-describe "C3 static-weave codegen: weave_forward_advice on real `forward` join points":
+describe "C3 static weave: captured claims and join-point identity":
 
     it "replays a real missing obligation without reinstalling another parse's registry":
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Lower the matched fixture without @noalloc and capture its claims and validation")
         aspect_registry_reset()
         val hir = wv_lower(SRC_MATCH.replace("@noalloc\n", ""), "wv_replay_missing.spl")
         val modules = {"wv_probe": hir}
@@ -122,142 +136,150 @@ describe "C3 static-weave codegen: weave_forward_advice on real `forward` join p
         val points = forward_join_points(modules)
         val claims = aspect_contract_claims_v1()
         val original = validate_aspect_join_points_v1(ids, points)
-        expect(original.len()).to_equal(1)
-        expect(original[0]).to_contain("missing: @noalloc")
+        step("Reset the registry, lower a different fixture, and replay the captured claims")
         aspect_registry_reset()
         val next = wv_lower(SRC_WRONG_KIND, "wv_replay_next.spl")
+        # @capture(exec): original and replayed diagnostics
+        step("Observe the replay reports the same missing obligation and the live registry belongs to the new parse")
+        expect(original.len()).to_equal(1)  # oracle: one advice, one missing obligation
+        expect(original[0]).to_contain("missing: @noalloc")
         expect(validate_aspect_claim_join_points_v1(ids, points, claims)).to_equal(original)
-        expect(validate_aspect_join_points_v1(ids, points).len()).to_equal(0)
+        expect(validate_aspect_join_points_v1(ids, points).len()).to_equal(0)  # oracle: the new registry has no forward advice for these points
         expect(validate_aspect_contracts({"next": next})[0]).to_contain("UNMEASURED")
 
     it "executes the same real weave from captured claims after the registry is reset":
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Lower the matched fixture and capture its contracts and weave claims")
         aspect_registry_reset()
         val hir = wv_lower(SRC_MATCH, "wv_replay_weave.spl")
         val ids = aspect_module_identity_index({"wv_probe": hir})
         val points = forward_join_points({"wv_probe": hir})
         val contracts = aspect_contract_claims_v1()
         val original = aspect_forward_weave_claims_v1(ids, points)
-        expect(original.len()).to_equal(1)
+        step("Reset the registry, rebuild the claims from the captured contracts, and weave")
         aspect_registry_reset()
-        expect(validate_aspect_claim_join_points_v1(ids, points, contracts).len()).to_equal(0)
         val claims = aspect_forward_weave_contract_claims_v1(ids, points, contracts)
-        expect(claims.len()).to_equal(1)
-        expect(claims[0].selector).to_equal(original[0].selector)
         val (woven, count) = weave_forward_advice_claim_in_module_v1("wv_probe", hir, ids, claims[0])
-        expect(count).to_equal(1)
         val result = InterpreterBackendImpl.new().process_module(woven)
+        # @capture(exec): rebuilt claim, weave count and interpreter outcome
+        step("Observe the rebuilt claim equals the original and the woven tripwire fires")
+        expect(original.len()).to_equal(1)  # oracle: one forward advice matches one forwarder
+        expect(validate_aspect_claim_join_points_v1(ids, points, contracts).len()).to_equal(0)  # oracle: all three obligations are declared
+        expect(claims.len()).to_equal(1)  # oracle: the replay yields the same single claim
+        expect(claims[0].selector).to_equal(original[0].selector)
+        expect(count).to_equal(1)  # oracle: exactly one function is named submit_view
         expect(result.is_err()).to_equal(true)
         if result.is_err(): expect(result.unwrap_err().message).to_contain("division by zero")
 
     it "continues the actual join-point ids across a one-module borrowed scan":
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Scan one module for forward join points starting at id 9")
         val hir = wv_lower(SRC_MATCH, "wv_join_ids.spl")
         val points = forward_join_points_for_module_v1(hir, 9)
-        expect(points.len()).to_equal(2)
-        expect(points[0].logical_join_point_id).to_equal(9)
-        expect(points[1].logical_join_point_id).to_equal(10)
+        # @capture(exec): join point ids and symbols
+        step("Observe two forwarders numbered consecutively from the given start")
+        expect(points.len()).to_equal(2)  # oracle: submit_view and main both only delegate
+        expect(points[0].logical_join_point_id).to_equal(9)  # oracle: the start id passed in
+        expect(points[1].logical_join_point_id).to_equal(10)  # oracle: start id + 1
         expect(points[0].source_symbol).to_equal("submit_view")
         expect(points[1].source_symbol).to_equal("main")
 
+describe "C3 static weave: weaving and the execution tripwire":
+
     it "executes the actual advice after the shared one-module rewrite and preserves idempotence":
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Validate and claim the matched fixture, then weave its one claim twice")
         val hir = wv_lower(SRC_MATCH, "wv_borrowed_exec.spl")
         val modules = {"wv_probe": hir}
         val ids = aspect_module_identity_index(modules)
         val points = forward_join_points(modules)
-        expect(validate_aspect_join_points_v1(ids, points).len()).to_equal(0)
         val claims = aspect_forward_weave_claims_v1(ids, points)
-        expect(claims.len()).to_equal(1)
+        val (woven, count) = weave_forward_advice_claim_in_module_v1("wv_probe", hir, ids, claims[0])
+        val (repeated, repeated_count) = weave_forward_advice_claim_in_module_v1("wv_probe", woven, ids, claims[0])
+        # @capture(exec): claim, counts and interpreter outcome
+        step("Observe one weave, a firing tripwire, and no second insertion")
+        expect(validate_aspect_join_points_v1(ids, points).len()).to_equal(0)  # oracle: all obligations are declared
+        expect(claims.len()).to_equal(1)  # oracle: one forward advice matches one forwarder
         expect(claims[0].selector).to_equal("submit_view")
         expect(claims[0].advice_fn).to_equal("trace_submit")
-        val (woven, count) = weave_forward_advice_claim_in_module_v1("wv_probe", hir, ids, claims[0])
-        expect(count).to_equal(1)
-        expect(wv_submit_view_stmt_count({"wv_probe": woven})).to_equal(1)
-        val backend = InterpreterBackendImpl.new()
-        expect(backend.process_module(woven).is_err()).to_equal(true)
-        val (repeated, repeated_count) = weave_forward_advice_claim_in_module_v1("wv_probe", woven, ids, claims[0])
-        expect(repeated_count).to_equal(0)
-        expect(wv_submit_view_stmt_count({"wv_probe": repeated})).to_equal(1)
+        expect(count).to_equal(1)  # oracle: one forwarder named submit_view
+        expect(wv_submit_view_stmt_count({"wv_probe": woven})).to_equal(1)  # oracle: 0 unwoven statements + 1 advice call
+        expect(InterpreterBackendImpl.new().process_module(woven).is_err()).to_equal(true)
+        expect(repeated_count).to_equal(0)  # oracle: the body already starts with this advice
+        expect(wv_submit_view_stmt_count({"wv_probe": repeated})).to_equal(1)  # oracle: unchanged by the second pass
 
     it "creates no forward weave recipe for an actual unmeasured kind":
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Validate and claim the wrong-kind fixture")
         val hir = wv_lower(SRC_WRONG_KIND, "wv_borrowed_wrong_kind.spl")
         val modules = {"wv_probe": hir}
         val ids = aspect_module_identity_index(modules)
         val points = forward_join_points(modules)
-        expect(validate_aspect_join_points_v1(ids, points).len()).to_equal(1)
-        expect(aspect_forward_weave_claims_v1(ids, points).len()).to_equal(0)
+        # @capture(exec): diagnostics and claims
+        step("Observe one diagnostic and no claim")
+        expect(validate_aspect_join_points_v1(ids, points).len()).to_equal(1)  # oracle: the scene_commit advice is reported unmeasured
+        expect(aspect_forward_weave_claims_v1(ids, points).len()).to_equal(0)  # oracle: only forward kinds are claimed
 
     it "validates clean and weaves exactly one forwarder for a real matched selector":
-        step("Verify: validates clean and weaves exactly one forwarder for a real matched selector")
-        # @req: REQ-COMPILER-SEMANTICS-001
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Validate the matched fixture through the driver's gate and weave it")
         val hir = wv_lower(SRC_MATCH, "wv_match.spl")
         val modules: Dict<text, HirModule> = {"wv_probe": hir}
-        # Confirms this fixture is the "everything proven" case the weaver is
-        # allowed to run on (mirrors the driver's own gate in
-        # 80.driver/driver_hir_pipeline_lowering.spl).
-        expect(validate_aspect_contracts(modules).len()).to_equal(0)  # oracle: 0 — named expected value from the requirement
+        val diagnostics = validate_aspect_contracts(modules)
         val woven = weave_forward_advice(modules)
-        expect(woven).to_equal(1)  # oracle: 1 — named expected value from the requirement
-        # Structural: the forwarder body grew by exactly one statement (the
-        # prepended advice call). `submit_view`'s original body is a single
-        # tail EXPRESSION (`submit_impl(n)`), which HIR keeps in
-        # `HirBlock.value` (see the `# DESUGARED: value: HirExpr` / `has: bool`
-        # split at compiler/20.hir/hir_definitions.spl:722), not in `.stmts` --
-        # so the baseline `.stmts.len()` is 0, not 1, and after weaving in the
-        # one prepended advice-call statement it is 1, not 2.
-        expect(wv_submit_view_stmt_count(modules)).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        # @capture(exec): diagnostics, weave count and forwarder statements
+        step("Observe a clean validation, one weave, and one prepended statement")
+        expect(diagnostics.len()).to_equal(0)  # oracle: the fixture declares every obligation
+        expect(woven).to_equal(1)  # oracle: one forwarder named submit_view
+        expect(wv_submit_view_stmt_count(modules)).to_equal(1)  # oracle: 0 unwoven statements + 1 advice call
 
     it "the woven advice call actually EXECUTES: the tripwire fires":
-        step("Verify: the woven advice call actually EXECUTES: the tripwire fires")
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Weave the matched fixture and run main in the interpreter")
         val hir = wv_lower(SRC_MATCH, "wv_exec.spl")
         val modules: Dict<text, HirModule> = {"wv_probe": hir}
         val woven = weave_forward_advice(modules)
-        expect(woven).to_equal(1)  # oracle: 1 — named expected value from the requirement
-        val backend = InterpreterBackendImpl.new()
-        val result = backend.process_module(modules["wv_probe"])
-        # Running `main` (which calls the now-woven `submit_view`) must raise,
-        # because the advice's division-by-zero body actually ran. A weave
-        # that inserted a Call node the interpreter never reaches (wrong
-        # block, wrong ordering, wrong callee name) would leave this Ok.
+        val result = InterpreterBackendImpl.new().process_module(modules["wv_probe"])
+        # @capture(exec): weave count and interpreter outcome
+        step("Observe the run raises because the advice's division by zero really ran")
+        expect(woven).to_equal(1)  # oracle: one forwarder named submit_view
         expect(result.is_err()).to_equal(true)
 
     it "does NOT weave, and the tripwire does NOT fire, on a wrong join-point kind":
-        step("Verify: does NOT weave, and the tripwire does NOT fire, on a wrong join-point kind")
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Weave the wrong-kind fixture and run main in the interpreter")
         val hir = wv_lower(SRC_WRONG_KIND, "wv_wrongkind.spl")
         val modules: Dict<text, HirModule> = {"wv_probe": hir}
         val woven = weave_forward_advice(modules)
-        expect(woven).to_equal(0)  # oracle: 0 — named expected value from the requirement
-        # UNWOVEN baseline is 0, not 1. `submit_view`'s body is a single tail
-        # EXPRESSION (`submit_impl(n)`), which HIR stores in `HirBlock.value`
-        # behind the `has: bool` flag, NOT in `.stmts` (struct HirBlock,
-        # compiler/20.hir/hir_definitions.spl:722-727: `stmts / has / value /
-        # span`). So an un-woven forwarder has ZERO statements; only the
-        # weave's prepended advice-call statement makes it 1. Example 1
-        # already documents exactly this and asserts 1 *after* weaving. The
-        # `1` previously asserted here was copied from that woven case and was
-        # wrong for a case that must NOT weave -- it made this example pass
-        # only if the weaver had (incorrectly) fired.
-        expect(wv_submit_view_stmt_count(modules)).to_equal(0)  # oracle: 0 — named expected value from the requirement
-        val backend = InterpreterBackendImpl.new()
-        val result = backend.process_module(modules["wv_probe"])
+        val result = InterpreterBackendImpl.new().process_module(modules["wv_probe"])
+        # @capture(exec): weave count, forwarder statements and interpreter outcome
+        step("Observe nothing is woven and main returns normally")
+        expect(woven).to_equal(0)  # oracle: a scene_commit advice is never woven
+        expect(wv_submit_view_stmt_count(modules)).to_equal(0)  # oracle: the unwoven forwarder keeps its tail expression only
         expect(result.is_err()).to_equal(false)
 
     it "does NOT weave, and the tripwire does NOT fire, on an unmatched selector":
-        step("Verify: does NOT weave, and the tripwire does NOT fire, on an unmatched selector")
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Weave the unmatched-selector fixture and run main in the interpreter")
         val hir = wv_lower(SRC_UNMATCHED_SELECTOR, "wv_nomatch.spl")
         val modules: Dict<text, HirModule> = {"wv_probe": hir}
         val woven = weave_forward_advice(modules)
-        expect(woven).to_equal(0)  # oracle: 0 — named expected value from the requirement
-        # 0, not 1 -- same un-woven baseline as the wrong-kind example above.
-        expect(wv_submit_view_stmt_count(modules)).to_equal(0)  # oracle: 0 — named expected value from the requirement
-        val backend = InterpreterBackendImpl.new()
-        val result = backend.process_module(modules["wv_probe"])
+        val result = InterpreterBackendImpl.new().process_module(modules["wv_probe"])
+        # @capture(exec): weave count, forwarder statements and interpreter outcome
+        step("Observe nothing is woven and main returns normally")
+        expect(woven).to_equal(0)  # oracle: no forwarder is named no_such_forwarder
+        expect(wv_submit_view_stmt_count(modules)).to_equal(0)  # oracle: the unwoven forwarder keeps its tail expression only
         expect(result.is_err()).to_equal(false)
 
     it "is idempotent: a second weave pass does not double-insert the advice call":
-        step("Verify: is idempotent: a second weave pass does not double-insert the advice call")
+        # @req REQ-COMPILER-SEMANTICS-001
+        step("Run the registry-driven weave twice over the same modules")
         val hir = wv_lower(SRC_MATCH, "wv_idempotent.spl")
         val modules: Dict<text, HirModule> = {"wv_probe": hir}
         val first = weave_forward_advice(modules)
         val second = weave_forward_advice(modules)
-        expect(first).to_equal(1)  # oracle: 1 — named expected value from the requirement
-        expect(second).to_equal(0)  # oracle: 0 — named expected value from the requirement
-        expect(wv_submit_view_stmt_count(modules)).to_equal(1)  # oracle: 1 — named expected value from the requirement
+        # @capture(exec): both weave counts and forwarder statements
+        step("Observe the second pass inserts nothing")
+        expect(first).to_equal(1)  # oracle: one forwarder named submit_view
+        expect(second).to_equal(0)  # oracle: the body already starts with this advice
+        expect(wv_submit_view_stmt_count(modules)).to_equal(1)  # oracle: 0 unwoven statements + 1 advice call
