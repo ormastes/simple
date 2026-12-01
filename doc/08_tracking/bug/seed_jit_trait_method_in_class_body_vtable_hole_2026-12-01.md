@@ -64,3 +64,17 @@ These need real implementations (owner call), not a seed workaround. Census
 method: an awk scan for top-level impls missing abstract methods, each lead
 confirmed by importing the module under `SIMPLE_EXECUTION_MODE=interpret`;
 the scan skips nested/multi-line declarations, so it is a lower bound.
+
+## Evidence (2026-12-01)
+
+| spec | deployed seed `2452139b6d7fa17e` | staged seed `e2f4c7e9ca70082a` |
+|---|---|---|
+| jit_trait_class_body_method_spec | 2/4 (JIT rc 139 x2) | 4/4 |
+| jit_block_array_release_spec | 35/35 | 35/35 |
+| jit_block_array_release_s2_spec | 22/22 | 22/22 |
+| jit_block_array_release_s3_spec | 31/31 | 31/31 |
+| jit_nested_enum_pattern_co_compiled_spec | 2/2 | 2/2 |
+
+Staged seed: `/home/yoon/.cache/seed-stage-jittrait/simple`, features
+`vulkan,cuda`, seed sources `bf9e33089111`. Rust unit tests:
+`trait_impl_conformance::tests` 4/4.
