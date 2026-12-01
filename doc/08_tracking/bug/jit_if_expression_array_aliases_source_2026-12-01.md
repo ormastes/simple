@@ -78,5 +78,5 @@ The same two `if`-expression cases as spec examples under `simple test` pass
 ## Workaround in tree
 
 `src/lib/common/js/types/js_string.spl`, `js_string_concat`: the result's
-array is created empty and filled element by element, never bound through an
+array is initialised directly from `a.marks` (a direct initialiser copies), never bound through an
 `if` expression. Remove the comment there when this is fixed.
