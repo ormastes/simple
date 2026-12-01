@@ -225,3 +225,76 @@ Times are seconds. RSS columns are KiB. `B` denotes baseline and `C` candidate.
 | 3 | finalist28 | candidate | 17.502316 | 7.923677 | 17.974303 | 4.822023 | 192048 | 187076 | 191776 | 187532 |
 | 3 | finalist29 | baseline | 17.836764 | 8.585454 | 18.175827 | 4.794493 | 191312 | 188340 | 191500 | 187280 |
 | 3 | finalist30 | candidate | 16.723075 | 7.649242 | 17.142662 | 4.637774 | 191244 | 187580 | 192012 | 187404 |
+
+## Go ordinary builds and Linux linker replay
+
+The same WSL2 x64 host ran three later Go sessions with 10 tracked Hello targets per session. The pinned producer was Go 1.27.4 (SHA-256 `de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050`) and the fixture was `8214d676e0c0168f27862fa44f732bcd229f7434`. Each new tmpfs cache warmed dependencies by building a distinct seed. Both workload series requested two threads. Go ran with `GOMAXPROCS=2`, `CGO_ENABLED=0`, module mode off and `-buildvcs=false`.
+
+| Whole invocation | Go median and range (s) | Go max RSS (MiB) | Earlier Simple routing candidate median (s) |
+|---|---:|---:|---:|
+| Target cold, dependencies warm | 0.489 (0.453 to 0.582) | 61.5 | 8.439 |
+| Exact repeat | 0.310 (0.289 to 0.385) | 19.3 | 4.837 |
+
+All ordinary Go invocations ran the resulting executable. Each cold target produced previously unseen compile and link action IDs in its session, and each repeat kept the same build ID. In a separate action diagnostic of the same fixture, the cold target compiled once and linked once. The repeat performed zero compile and link actions.
+
+| Go diagnostic child | Elapsed (ms) | Output bytes |
+|---|---:|---:|
+| `compile` | 19.125 | 18,098 |
+| `link` | 142.120 | 2,363,380 |
+
+The ordinary measurements came from sequential series on a shared host, so this table describes the observed gap without paired cross-language uncertainty. Go used the tracked working tree and Simple used SCV admission. The equivalent-source-consistency comparison remains open.
+
+The separate linker replay reused the tracked Simple `hello2` pilot's retained project object, cached startup object, runtime archive and exact LLD options. LLD reproduced the retained executable byte for byte before timing began. Both engines produced runnable Hello executables with their recorded inputs intact. Mold and LLD accepted the same options including `--icf=all`. GNU ld lacks that option and remains outside this matched replay.
+
+| Replay engine | Median of three (ms) | Max RSS (KiB) | Executable size (bytes) |
+|---|---:|---:|---:|
+| Ubuntu LLD 18.1.3 | 41.343 | 62,088 | 19,432 |
+| mold 2.30.0 | 25.895 | 11,200 | 41,584 |
+
+Mold led each replay pair on latency and used less memory, while LLD emitted the smaller executable. State **BENCHMARKED** for this replay pilot. Production route, other workloads, and target qualification are still open.
+
+### Raw replay observations
+
+| Pair | Engine | Elapsed (us) | RSS (KiB) | Executable bytes |
+|---:|---|---:|---:|---:|
+| 1 | lld | 41251 | 62088 | 19432 |
+| 1 | mold | 25895 | 11112 | 41584 |
+| 2 | mold | 25910 | 11200 | 41584 |
+| 2 | lld | 41883 | 60892 | 19432 |
+| 3 | lld | 41343 | 60784 | 19432 |
+| 3 | mold | 23447 | 11112 | 41584 |
+
+### Raw ordinary Go observations
+
+| Session | Target | Cold (s) | Repeat (s) | Cold RSS (KiB) | Repeat RSS (KiB) |
+|---:|---|---:|---:|---:|---:|
+| 1 | finalist01 | 0.470130 | 0.293277 | 61668 | 17888 |
+| 1 | finalist02 | 0.465114 | 0.289107 | 61708 | 19168 |
+| 1 | finalist03 | 0.460808 | 0.315553 | 62948 | 17888 |
+| 1 | finalist04 | 0.495499 | 0.306570 | 60952 | 18528 |
+| 1 | finalist05 | 0.460249 | 0.304080 | 62340 | 17888 |
+| 1 | finalist06 | 0.494149 | 0.313076 | 62360 | 17888 |
+| 1 | finalist07 | 0.477607 | 0.316545 | 62336 | 18528 |
+| 1 | finalist08 | 0.498189 | 0.320196 | 60464 | 17128 |
+| 1 | finalist09 | 0.501606 | 0.294792 | 61568 | 18468 |
+| 1 | finalist10 | 0.487277 | 0.295220 | 60464 | 17888 |
+| 2 | finalist11 | 0.487709 | 0.325432 | 59664 | 19168 |
+| 2 | finalist12 | 0.458628 | 0.305837 | 61076 | 17828 |
+| 2 | finalist13 | 0.467347 | 0.300866 | 61672 | 18528 |
+| 2 | finalist14 | 0.483318 | 0.310032 | 61144 | 17768 |
+| 2 | finalist15 | 0.477991 | 0.300777 | 60360 | 17888 |
+| 2 | finalist16 | 0.453338 | 0.297832 | 60488 | 19808 |
+| 2 | finalist17 | 0.469590 | 0.290993 | 61680 | 19168 |
+| 2 | finalist18 | 0.469906 | 0.298527 | 61144 | 18528 |
+| 2 | finalist19 | 0.499362 | 0.309742 | 61740 | 17248 |
+| 2 | finalist20 | 0.511893 | 0.337699 | 60468 | 17828 |
+| 3 | finalist21 | 0.476015 | 0.303321 | 61148 | 18528 |
+| 3 | finalist22 | 0.490801 | 0.307212 | 59232 | 18528 |
+| 3 | finalist23 | 0.496360 | 0.315754 | 62396 | 17888 |
+| 3 | finalist24 | 0.522761 | 0.385277 | 62312 | 18528 |
+| 3 | finalist25 | 0.518542 | 0.379549 | 59660 | 19168 |
+| 3 | finalist26 | 0.528555 | 0.366566 | 62412 | 17248 |
+| 3 | finalist27 | 0.582440 | 0.370192 | 59348 | 18468 |
+| 3 | finalist28 | 0.530800 | 0.340350 | 59740 | 17888 |
+| 3 | finalist29 | 0.535241 | 0.378965 | 61864 | 17828 |
+| 3 | finalist30 | 0.551049 | 0.373297 | 62236 | 18528 |
