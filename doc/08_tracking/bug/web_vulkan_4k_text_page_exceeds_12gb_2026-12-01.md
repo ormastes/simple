@@ -76,8 +76,19 @@ flush (`engine2d_vulkan_font_evidence_destructive`).
 
 Spec: `test/05_perf/browser/web_vulkan_glyph_cap_rss_spec.spl` (JIT only, 120
 rows at 640x1440, `vulkan` and `cuda_vulkan`): before 127 frames of RSS growth
-per frame on `vulkan` (458 MB), after 6 (`vulkan`) and 10 (`cuda_vulkan`);
-0 px against software and `device_readback` on every frame, before and after.
+per frame on `vulkan` (458 MB; `cuda_vulkan` did not come up in that process),
+after 6-8 (`vulkan`) and 9-10 (`cuda_vulkan`); 0 px against software and
+`device_readback` on every frame, before and after.
+
+Same page at 1920x1440, isolated lanes, median of 5 steady frames, unpatched
+`86fa3f298a0` against the fix, under the shared GPU perf lock:
+
+| lane | before | after |
+|---|---|---|
+| vulkan | 3,557 ms, +1,313 MB per frame | 130 ms, +42 MB per frame |
+| cuda_vulkan | 4,788 ms, +1,312 MB per frame | 112 ms, +35 MB per frame |
+
+0 px against software and `device_readback` in all four runs.
 
 The reproduce above after the fix (one run per lane, isolated, 12 GB cap):
 
