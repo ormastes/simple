@@ -14,6 +14,7 @@ use std.gc_async_mut.gpu.browser_engine.dom_accessors.{
 }
 use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
 use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{DomCapabilityContext, DomCapabilitySet}
 use std.gc_async_mut.gpu.browser_engine.style_block.{CssDecl}
 use std.gc_async_mut.gpu.browser_engine.style_block_parse.{parse_declarations}
 use std.gc_async_mut.web.browser_session_form.{
@@ -1315,6 +1316,8 @@ pub class SimpleScriptDomVm:
     # Loop iterations and script function calls allowed per task (one execute
     # or one dispatch_event). A host may lower or raise `budget.step_limit`.
     budget: ScriptExecutionBudget
+    # DOM authority of this realm and the mutations of the current task.
+    dom_ctx: DomCapabilityContext
 
 impl SimpleScriptDomVm:
     static fn new(console: ConsoleBuffer) -> SimpleScriptDomVm:
@@ -1369,7 +1372,8 @@ impl SimpleScriptDomVm:
             stmt_plan_ids: {},
             stmt_plans: [],
             depth_exceeded: false,
-            budget: ScriptExecutionBudget.with_steps(SIMPLE_SCRIPT_VM_DEFAULT_STEPS)
+            budget: ScriptExecutionBudget.with_steps(SIMPLE_SCRIPT_VM_DEFAULT_STEPS),
+            dom_ctx: DomCapabilityContext.new(DomCapabilitySet.all())
         )
 
     # reason: matches SimpleScriptExecutor.install_document_state document replacement flag
@@ -1423,6 +1427,13 @@ impl SimpleScriptDomVm:
             self.depth_exceeded = true
             self.error = message
             self.console.append("error", self.error, 0)
+
+    # Stops the script when the DOM capability refused an operation.
+    me _dom_denied() -> bool:
+        if self.dom_ctx.denied == "":
+            return false
+        self._halt("SimpleScript: {self.dom_ctx.denied}")
+        true
 
     me _depth_limit_hit() -> SimpleScriptVal:
         self._halt("SimpleScript: maximum recursion depth exceeded")
@@ -2144,31 +2155,42 @@ impl SimpleScriptDomVm:
             val nid = recv.node_id
             if method == "getAttribute" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
-                    val key = args[0].as_text()
-                    if be_dom_has_attr(n, key):
-                        return SimpleScriptVal.from_text(be_dom_get_attr(n, key))
+                    val got = self.dom_ctx.get_attribute(n, args[0].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if got.found:
+                        return SimpleScriptVal.from_text(got.value)
                 return SimpleScriptVal.none()
             if method == "hasAttribute" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
-                    return SimpleScriptVal.from_bool(be_dom_has_attr(n, args[0].as_text()))
+                    val got = self.dom_ctx.get_attribute(n, args[0].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.from_bool(false)
+                    return SimpleScriptVal.from_bool(got.found)
                 return SimpleScriptVal.from_bool(false)
             if method == "setAttribute" and args.len() >= 2:
                 if val Some(n) = self._find_node(nid):
                     val attr_k = args[0].as_text()
-                    var next = n
-                    next.set_attr(attr_k, args[1].as_text())
-                    self._commit_node(next)
-                    if attr_k == "id":
-                        self.node_cache_valid = false
+                    val before = self.dom_ctx.mutations.len()
+                    val next = self.dom_ctx.set_attribute(n, attr_k, args[1].as_text())
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if self.dom_ctx.mutations.len() > before:
+                        self._commit_node(next)
+                        if attr_k == "id":
+                            self.node_cache_valid = false
                 return SimpleScriptVal.none()
             if method == "removeAttribute" and args.len() >= 1:
                 if val Some(n) = self._find_node(nid):
                     val attr_k = args[0].as_text()
-                    var next = n
-                    next.remove_attr(attr_k)
-                    self._commit_node(next)
-                    if attr_k == "id":
-                        self.node_cache_valid = false
+                    val before = self.dom_ctx.mutations.len()
+                    val next = self.dom_ctx.remove_attribute(n, attr_k)
+                    if self._dom_denied():
+                        return SimpleScriptVal.none()
+                    if self.dom_ctx.mutations.len() > before:
+                        self._commit_node(next)
+                        if attr_k == "id":
+                            self.node_cache_valid = false
                 return SimpleScriptVal.none()
             if method == "appendChild" and args.len() >= 1:
                 return self._append_child(nid, args[0].node_id)
@@ -3163,6 +3185,7 @@ impl SimpleScriptDomVm:
         self.error = ""
         self.depth_exceeded = false
         self.budget.begin_task(0)
+        self.dom_ctx.begin_task()
         val sec = simple_script_security_check(source)
         if sec != "":
             self.error = sec
@@ -3191,6 +3214,7 @@ impl SimpleScriptDomVm:
         val norm = event_type.trim().lower()
         self.depth_exceeded = false
         self.budget.begin_task(0)
+        self.dom_ctx.begin_task()
         self.error = ""
         self.current_event_type = norm
         self.current_target_id = target_node_id

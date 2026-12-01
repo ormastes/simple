@@ -1,0 +1,115 @@
+# DomCapabilityContext: typed DOM operations with an authority check and
+# incremental mutation records, shared by page-script engines.
+use std.gc_async_mut.gpu.browser_engine.dom.{BeDomNode}
+use std.gc_async_mut.gpu.browser_engine.dom_accessors.{be_dom_find_by_id, be_dom_get_attr, be_dom_has_attr}
+use std.gc_async_mut.gpu.browser_engine.html_tree_builder.{html_tree_builder_build}
+use std.gc_async_mut.gpu.browser_engine.script.console_buffer.{ConsoleBuffer}
+use std.gc_async_mut.gpu.browser_engine.script.dom_capability.{
+    DomCapabilityContext, DomCapabilitySet,
+    DOM_OP_GET_ATTRIBUTE, DOM_OP_SET_ATTRIBUTE, DOM_OP_REMOVE_ATTRIBUTE,
+    DOM_AUTHORITY_READ, DOM_AUTHORITY_MUTATE, dom_op_authority
+}
+use std.gc_async_mut.gpu.browser_engine.script.simple_script_vm.{SimpleScriptDomVm}
+
+fn _dc_node() -> BeDomNode:
+    val root = html_tree_builder_build("<html><body><div id='box' title='t' hidden=''>x</div></body></html>")
+    be_dom_find_by_id(root, "box").unwrap()
+
+fn _dc_vm() -> SimpleScriptDomVm:
+    var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
+    vm.install_document(html_tree_builder_build("<html><body><div id='box' title='t'>x</div></body></html>"), true)
+    vm
+
+describe "DomCapabilityContext":
+    it "declares read or mutate authority per operation":
+        expect(dom_op_authority(DOM_OP_GET_ATTRIBUTE)).to_equal(DOM_AUTHORITY_READ)
+        expect(dom_op_authority(DOM_OP_SET_ATTRIBUTE)).to_equal(DOM_AUTHORITY_MUTATE)
+        expect(dom_op_authority(DOM_OP_REMOVE_ATTRIBUTE)).to_equal(DOM_AUTHORITY_MUTATE)
+        expect(dom_op_authority(9999)).to_equal(0)
+
+    it "sets an attribute and records the mutation by node handle and name":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val node = _dc_node()
+        val next = ctx.set_attribute(node, "data-k", "v")
+        expect(be_dom_get_attr(next, "data-k")).to_equal("v")
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_SET_ATTRIBUTE)
+        expect(ctx.mutations[0].node_id).to_equal(node.node_id)
+        expect(ctx.mutations[0].name).to_equal("data-k")
+        expect(ctx.denied).to_equal("")
+
+    it "records nothing when the value does not change":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val next = ctx.set_attribute(_dc_node(), "title", "t")
+        expect(be_dom_get_attr(next, "title")).to_equal("t")
+        expect(ctx.mutations.len()).to_equal(0)
+
+    it "refuses a mutation without mutate authority and leaves the node alone":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val next = ctx.set_attribute(_dc_node(), "data-k", "v")
+        expect(be_dom_has_attr(next, "data-k")).to_equal(false)
+        expect(ctx.mutations.len()).to_equal(0)
+        expect(ctx.denied).to_equal("dom-capability-denied: setAttribute")
+        val kept = ctx.remove_attribute(_dc_node(), "title")
+        expect(be_dom_get_attr(kept, "title")).to_equal("t")
+
+    it "reads an attribute and tells absent from present-but-empty":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.read_only())
+        val node = _dc_node()
+        val title = ctx.get_attribute(node, "title")
+        expect(title.found).to_equal(true)
+        expect(title.value).to_equal("t")
+        val hidden = ctx.get_attribute(node, "hidden")
+        expect(hidden.found).to_equal(true)
+        expect(hidden.value).to_equal("")
+        val missing = ctx.get_attribute(node, "nope")
+        expect(missing.found).to_equal(false)
+        expect(ctx.denied).to_equal("")
+
+    it "refuses a read without read authority":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.none())
+        val got = ctx.get_attribute(_dc_node(), "title")
+        expect(got.found).to_equal(false)
+        expect(got.value).to_equal("")
+        expect(ctx.denied).to_equal("dom-capability-denied: getAttribute")
+
+    it "records a removal only when the attribute was present":
+        var ctx = DomCapabilityContext.new(DomCapabilitySet.all())
+        val node = _dc_node()
+        val next = ctx.remove_attribute(node, "title")
+        expect(be_dom_has_attr(next, "title")).to_equal(false)
+        val again = ctx.remove_attribute(next, "title")
+        expect(be_dom_has_attr(again, "title")).to_equal(false)
+        expect(ctx.mutations.len()).to_equal(1)
+        expect(ctx.mutations[0].op_id).to_equal(DOM_OP_REMOVE_ATTRIBUTE)
+
+describe "SimpleScript VM through the DOM capability":
+    it "publishes a mutation record for setAttribute and removeAttribute":
+        var vm = _dc_vm()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nbox.setAttribute(\"data-k\", \"v\")\nbox.removeAttribute(\"title\")\nprint(box.getAttribute(\"data-k\"))\n")
+        expect(ok).to_equal(true)
+        expect(vm.logs).to_equal(["v"])
+        val box = be_dom_find_by_id(vm.dom, "box").unwrap()
+        expect(be_dom_get_attr(box, "data-k")).to_equal("v")
+        expect(be_dom_has_attr(box, "title")).to_equal(false)
+        expect(vm.dom_ctx.mutations.len()).to_equal(2)
+        expect(vm.dom_ctx.mutations[0].name).to_equal("data-k")
+        expect(vm.dom_ctx.mutations[0].node_id).to_equal(box.node_id)
+        expect(vm.dom_ctx.mutations[1].op_id).to_equal(DOM_OP_REMOVE_ATTRIBUTE)
+
+    it "starts each task with an empty mutation list":
+        var vm = _dc_vm()
+        val _ = vm.execute("document.getElementById(\"box\").setAttribute(\"a\", \"1\")\n")
+        expect(vm.dom_ctx.mutations.len()).to_equal(1)
+        val _ = vm.execute("print(document.getElementById(\"box\").getAttribute(\"a\"))\n")
+        expect(vm.dom_ctx.mutations.len()).to_equal(0)
+        expect(vm.logs).to_equal(["1"])
+
+    it "stops a script that mutates without mutate authority":
+        var vm = _dc_vm()
+        vm.dom_ctx.caps = DomCapabilitySet.read_only()
+        val ok = vm.execute("val box = document.getElementById(\"box\")\nprint(box.getAttribute(\"title\"))\nbox.setAttribute(\"data-k\", \"v\")\nprint(\"after\")\n")
+        expect(ok).to_equal(false)
+        expect(vm.error).to_equal("SimpleScript: dom-capability-denied: setAttribute")
+        expect(vm.logs).to_equal(["t"])
+        expect(be_dom_has_attr(be_dom_find_by_id(vm.dom, "box").unwrap(), "data-k")).to_equal(false)
