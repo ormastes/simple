@@ -2223,13 +2223,13 @@ static _Thread_local struct {
  * Invariant: every entry is 0 or a pointer currently in the registry.
  * - Entries are filled and read only while __libc_single_threaded holds, so
  *   no other thread can remove a pointer between a fill and a read.
- * - rt_core_immortal_registry_erase clears a removed pointer from every entry
- *   in any threading mode, under the shard lock, before the caller frees it.
+ * - rt_core_immortal_registry_erase clears a pointer from every entry in any
+ *   threading mode, under the shard lock, before it changes the table.
  * - Every registry removal (live table or fork-child inherited set) goes
  *   through rt_core_immortal_registry_erase; a resize or fork freeze keeps
  *   every live pointer, so neither needs to clear the cache. */
 #define RT_CORE_IMMORTAL_ST_RECENT 4 /* core_immortal_st_recent_has is unrolled for 4 */
-static _Atomic uintptr_t core_immortal_st_recent[RT_CORE_IMMORTAL_ST_RECENT];
+static _Alignas(64) _Atomic uintptr_t core_immortal_st_recent[RT_CORE_IMMORTAL_ST_RECENT];
 static unsigned core_immortal_st_recent_next; /* written single-threaded only */
 #if defined(RT_IMMORTAL_TABLE_PROBE_COUNTER)
 /* Selfcheck only: table probes that the recent-member cache did not answer. */
@@ -2257,11 +2257,15 @@ static inline void core_immortal_st_recent_note(uintptr_t p) {
     atomic_store_explicit(&core_immortal_st_recent[i], p, memory_order_relaxed);
 }
 
+/* Load first and write only on a match, so an erase from a multi-threaded
+ * program (where the cache is never filled) does not take this line
+ * exclusive. A plain store is enough: fills are single-threaded only, and
+ * the erases of one pointer are serialized by its shard lock. */
 static inline void core_immortal_st_recent_forget(uintptr_t p) {
     for (int i = 0; i < RT_CORE_IMMORTAL_ST_RECENT; i++) {
-        uintptr_t expect = p;
-        atomic_compare_exchange_strong_explicit(&core_immortal_st_recent[i], &expect, 0,
-            memory_order_relaxed, memory_order_relaxed);
+        if (atomic_load_explicit(&core_immortal_st_recent[i], memory_order_relaxed) == p) {
+            atomic_store_explicit(&core_immortal_st_recent[i], 0, memory_order_relaxed);
+        }
     }
 }
 /* Set once any shard publishes a table or is frozen: cheap "registry empty" reject. */
@@ -3022,6 +3026,9 @@ static int rt_core_immortal_registry_erase(uintptr_t p) {
     if (core_float_slab_live((void*)p)) return core_float_slab_release((void*)p);
     RtCoreImmortalShard* s = core_immortal_shard(p);
     core_immortal_shard_acquire(s);
+    /* Before the table changes, so no instant (a fork included) pairs a
+     * removed pointer with a cache entry naming it. */
+    core_immortal_st_recent_forget(p);
     int erased = core_immortal_live_erase_raw(s, p);
     /* Out of memory for the erased set: refuse the erase (the object stays
      * allocated) rather than report a pointer both live and freed. */
@@ -3031,7 +3038,6 @@ static int rt_core_immortal_registry_erase(uintptr_t p) {
     if (erased) {
         /* The writer lock serializes updates. Publish invalidation before the
          * caller can free the object, on both live and inherited removals. */
-        core_immortal_st_recent_forget(p);
         uint64_t epoch = atomic_load_explicit(&s->erase_epoch, memory_order_relaxed);
         atomic_store_explicit(&s->erase_epoch, epoch + 1, memory_order_release);
     }
