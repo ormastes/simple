@@ -1,0 +1,110 @@
+//! Statics of an imported enum.
+//!
+//! 1. The dotted form `Opt.make(..)` must score every overload like the
+//!    mangled `Opt__make(..)` does (it used to run the last-registered one).
+//! 2. Two modules declaring an enum named `Opt` must not pool their statics
+//!    under one `Opt__make`: each enum's statics are keyed by owner identity,
+//!    as a class's are, and a call resolves through the caller's import.
+//!
+//! Bug: doc/08_tracking/bug/interpreter_generic_overload_candidate_never_scores_2026-11-30.md
+
+use simple_compiler::interpreter;
+use std::fs;
+use tempfile::TempDir;
+
+/// Generic `Opt<T>`: `make(v: T)` -> 1, `make(v: i64)` -> 2.
+const GENERIC_OPT: &str = "enum Opt<T>:
+    Some(T)
+    Nope
+
+    static fn make(v: T) -> i64:
+        1
+    static fn make(v: i64) -> i64:
+        2
+
+fn aval() -> i64:
+    3
+";
+
+/// A foreign `Opt` with concrete overloads: `make(v: text)` -> 10, `make(v: i64)` -> 20.
+const CONCRETE_OPT: &str = "enum Opt:
+    Yes
+    No
+
+    static fn make(v: text) -> i64:
+        10
+    static fn make(v: i64) -> i64:
+        20
+
+fn bval() -> i64:
+    7
+";
+
+fn run(main: &str) -> Result<i32, String> {
+    let dir: TempDir = tempfile::tempdir().unwrap();
+    let pkg = dir.path().join("src").join("pkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("a.spl"), GENERIC_OPT).unwrap();
+    fs::write(pkg.join("b.spl"), CONCRETE_OPT).unwrap();
+    let main_path = pkg.join("main.spl");
+    fs::write(&main_path, main).unwrap();
+    interpreter::clear_module_cache();
+    interpreter::clear_interpreter_state();
+    interpreter::set_current_file(Some(main_path.clone()));
+    // Parse the entry alone: its `use` statements load `pkg.*` at run time.
+    let ast = simple_parser::Parser::new(main).parse().unwrap();
+    let result = interpreter::evaluate_module(&ast.items).map_err(|error| error.to_string());
+    interpreter::set_current_file(None);
+    result
+}
+
+/// The checks every caller of the generic `Opt` runs: both spellings, both overloads.
+const GENERIC_CHECKS: &str = r#"    if Opt.make(5) != 2:
+        return 1
+    if Opt.make("s") != 1:
+        return 2
+    if Opt__make(5) != 2:
+        return 3
+    if Opt__make("s") != 1:
+        return 4
+    0
+"#;
+
+#[test]
+fn dotted_call_on_imported_enum_scores_overloads() {
+    let main = format!("use pkg.a.{{Opt}}\n\nfn main() -> i64:\n{GENERIC_CHECKS}");
+    assert_eq!(run(&main), Ok(0));
+}
+
+#[test]
+fn same_named_enums_do_not_pool_statics_first_loaded_is_imported() {
+    let main = format!("use pkg.a.{{Opt}}\nuse pkg.b.{{bval}}\n\nfn main() -> i64:\n    if bval() != 7:\n        return 9\n{GENERIC_CHECKS}");
+    assert_eq!(run(&main), Ok(0));
+}
+
+#[test]
+fn same_named_enums_do_not_pool_statics_second_loaded_is_imported() {
+    let main = format!("use pkg.b.{{bval}}\nuse pkg.a.{{Opt}}\n\nfn main() -> i64:\n    if bval() != 7:\n        return 9\n{GENERIC_CHECKS}");
+    assert_eq!(run(&main), Ok(0));
+}
+
+#[test]
+fn concrete_enum_resolves_to_its_own_statics_when_loaded_second() {
+    let main = r#"use pkg.a.{aval}
+use pkg.b.{Opt}
+
+fn main() -> i64:
+    if aval() != 3:
+        return 9
+    if Opt.make("s") != 10:
+        return 1
+    if Opt.make(5) != 20:
+        return 2
+    if Opt__make("s") != 10:
+        return 3
+    if Opt__make(5) != 20:
+        return 4
+    0
+"#;
+    assert_eq!(run(main), Ok(0));
+}

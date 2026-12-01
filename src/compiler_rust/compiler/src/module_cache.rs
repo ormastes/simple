@@ -1831,6 +1831,32 @@ fn note_class_owner(name: &str, owner: &str) {
     });
 }
 
+thread_local! {
+    /// Bare `Enum__m` names whose enum another module also declares: the first
+    /// owner registered them bare, so a call from a module that sees the other
+    /// `Enum` must resolve through its scope instead of taking the bare entry.
+    /// Empty unless two modules declare an enum of one name, so the per-call
+    /// probe is a single emptiness check in every other program.
+    static SHARED_ENUM_STATICS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+pub(crate) fn note_shared_enum_static(bare_name: String) {
+    SHARED_ENUM_STATICS.with(|names| names.borrow_mut().insert(bare_name));
+}
+
+pub(crate) fn is_shared_enum_static(name: &str) -> bool {
+    SHARED_ENUM_STATICS.with(|names| {
+        let names = names.borrow();
+        !names.is_empty() && names.contains(name)
+    })
+}
+
+/// Record `owner` as a declarer of enum `name`. Enum statics are keyed by the
+/// same owner identity as class statics, so enums join the class census.
+pub(crate) fn note_enum_owner(name: &str, owner: &str) {
+    note_class_owner(name, owner);
+}
+
 pub(crate) fn class_name_is_shared(name: &str) -> bool {
     CLASS_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.len() > 1))
 }
