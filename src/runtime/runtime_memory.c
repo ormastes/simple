@@ -318,7 +318,7 @@ int32_t rt_transient_raw_scope_end(void) {
  * into a small fixed-size FIFO quarantine ring instead of releasing the
  * block immediately. A second free of a pointer still sitting in the ring
  * is a double free: it prints a diagnostic and exits the process with
- * RT_MEM_HARDEN_DOUBLE_FREE_EXIT (todo 625 -- a silent refusal here hid
+ * RT_MEM_HARDEN_DOUBLE_FREE_EXIT (todo 697 -- a silent refusal here hid
  * real double frees that glibc caught without HARDEN).
  */
 
@@ -365,6 +365,35 @@ static void rt_mem_harden_double_free(const RtMemQuarantineSlot* slot) {
             "(alloc/free sites not tracked)\n",
             (void*)slot->user_ptr, slot->size,
             rt_mem_quarantine_write - slot->seq);
+    fflush(stderr);
+    _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
+}
+
+/* True when `ptr` is a live block rt_alloc registered (every rt_alloc
+ * registers in the persistent or the transient raw registry). */
+static int rt_mem_raw_tracked(void* ptr) {
+    size_t bytes = 0;
+    if (rt_persistent_raw_lookup_size(ptr, &bytes)) return 1;
+#if defined(SIMPLE_RUNTIME_MEMORY_OWNER)
+    return rt_transient_raw_owner_query(ptr, NULL, NULL) != 0;
+#else
+    return rt_transient_raw_lookup((uintptr_t)ptr) != NULL;
+#endif
+}
+
+/* HARDEN only: before reading the hidden size header at ptr - 8, prove the
+ * pointer is a live rt_alloc block. A quarantined pointer is a double free;
+ * any other miss is a foreign or already-released pointer, whose "header"
+ * would poison a garbage length and later free() an address malloc never
+ * returned. Both exit RT_MEM_HARDEN_DOUBLE_FREE_EXIT. */
+static void rt_mem_harden_require_tracked(uint8_t* ptr, const char* op) {
+    RtMemQuarantineSlot* quarantined = rt_mem_quarantine_find(ptr);
+    if (quarantined != NULL) rt_mem_harden_double_free(quarantined);
+    if (rt_mem_raw_tracked(ptr)) return;
+    fprintf(stderr,
+            "SIMPLE_MEM_HARDEN: %s of untracked pointer %p (not a live rt_alloc "
+            "block, not in the quarantine ring; alloc/free sites not tracked)\n",
+            op, (void*)ptr);
     fflush(stderr);
     _Exit(RT_MEM_HARDEN_DOUBLE_FREE_EXIT);
 }
@@ -591,6 +620,7 @@ void* rt_realloc(void* ptr, int64_t size) {
     }
 
     if (rt_mem_harden_enabled()) {
+        rt_mem_harden_require_tracked((uint8_t*)ptr, "rt_realloc");
         uint8_t* base = (uint8_t*)ptr - RT_MEM_HARDEN_HEADER_BYTES;
         old_size = *(size_t*)base;
         void* next = rt_alloc(size);
@@ -639,10 +669,7 @@ static void rt_free_struct_unregistered(uint8_t* ptr) {
         return;
     }
     if (rt_mem_harden_enabled()) {
-        RtMemQuarantineSlot* quarantined = rt_mem_quarantine_find(ptr);
-        if (quarantined != NULL) {
-            rt_mem_harden_double_free(quarantined);
-        }
+        rt_mem_harden_require_tracked(ptr, "rt_free");
         rt_persistent_raw_unregister(ptr);
         rt_transient_raw_erase(ptr);
         uint8_t* base = ptr - RT_MEM_HARDEN_HEADER_BYTES;

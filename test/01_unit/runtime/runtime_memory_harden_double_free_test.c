@@ -1,4 +1,5 @@
-/* SIMPLE_MEM_HARDEN=1 must make a double free LOUD (todo 625).
+/* SIMPLE_MEM_HARDEN=1 must make a double free, and a free or realloc of a
+ * pointer rt_alloc never produced, LOUD (todo 697).
  *
  * The harden quarantine keeps freed blocks in a ring. It used to refuse a
  * second free of a block it still held as a silent no-op, so hardened runs
@@ -27,7 +28,26 @@ int main(void) { puts("SKIP: harden double-free test forks; POSIX only"); return
 
 uint8_t* rt_alloc(int64_t size);
 void rt_free(void* ptr);
+void* rt_realloc(void* ptr, int64_t size);
 int64_t rt_mem_harden_check_native(void);
+
+/* A pointer rt_alloc never produced. Its "header" word (ptr - 8) holds a
+ * plausible size, so an unchecked harden free would poison 8 bytes, push
+ * ptr - 8 into the quarantine and later free() an address malloc never
+ * returned -- silent heap corruption instead of a report. */
+static uint8_t* foreign_pointer(void) {
+    static size_t storage[8];
+    storage[1] = 8;
+    return (uint8_t*)&storage[2];
+}
+
+static void foreign_free_body(void) {
+    rt_free(foreign_pointer()); /* must not return */
+}
+
+static void foreign_realloc_body(void) {
+    (void)rt_realloc(foreign_pointer(), 32); /* must not return */
+}
 
 #define EXPECTED_EXIT 86 /* RT_MEM_HARDEN_DOUBLE_FREE_EXIT */
 
@@ -93,6 +113,20 @@ int main(void) {
     if (failures) {
         printf("  child status=0x%x stderr=<<%s>>\n", st, err);
     }
+
+    st = run_child(foreign_free_body, err, sizeof(err));
+    check(WIFEXITED(st) && WEXITSTATUS(st) == EXPECTED_EXIT,
+          "free of a pointer rt_alloc never produced exits with the harden code");
+    check(strstr(err, "SIMPLE_MEM_HARDEN: rt_free of untracked pointer 0x") != NULL,
+          "untracked free diagnostic names the pointer");
+    if (failures) printf("  child status=0x%x stderr=<<%s>>\n", st, err);
+
+    st = run_child(foreign_realloc_body, err, sizeof(err));
+    check(WIFEXITED(st) && WEXITSTATUS(st) == EXPECTED_EXIT,
+          "realloc of a pointer rt_alloc never produced exits with the harden code");
+    check(strstr(err, "SIMPLE_MEM_HARDEN: rt_realloc of untracked pointer 0x") != NULL,
+          "untracked realloc diagnostic names the pointer");
+    if (failures) printf("  child status=0x%x stderr=<<%s>>\n", st, err);
 
     st = run_child(single_free_body, err, sizeof(err));
     check(WIFEXITED(st) && WEXITSTATUS(st) == 0,
