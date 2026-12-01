@@ -6885,3 +6885,68 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   Chrome GPU vs no-GPU differ by 157 px, so this is about 3.8x the noise floor.
 - Specs: `test/01_unit/browser_engine/bdo_bidi_override_chrome159_spec.spl`,
   `test/01_unit/browser_engine/table_caption_collapse_center_chrome159_spec.spl`.
+
+## 2026-12-01 — bdo nested inline, combining marks, collapsed shrink-to-fit caption (follow-up to #13189)
+
+- **The override reaches descendants through plain inlines.** `unicode-bidi`
+  stays non-inherited; a `#text` run walks up its inline ancestors
+  (`unicode-bidi: normal`, `display: inline`) to the nearest
+  `bidi-override` / `isolate-override` and paints with it AND with that
+  box's direction (`core.spl`, the `#text` fast path). A CSS `direction`
+  change alone does not stop it: Chrome reverses `mi` in
+  `<bdo dir=rtl>ab<span style="direction:ltr">mi</span>ef</bdo>` (AC-12).
+  Any other `unicode-bidi` value, an HTML-UA isolate (`<bdi>`, any element
+  with a `dir` attribute -- the engine does not compute `isolate` for them,
+  so both walks test the tag and attribute directly), or a non-inline box
+  ends the walk, so `<span dir=rtl>ab<b>cd</b>ef</span>` stays `abcdef`
+  (negative case AC-9).
+- **Pieces are reordered, not just runs.** `bidi_override_inline_reorder`
+  (`layout_engine.spl`) runs right after an rtl override inline box's own
+  layout, inside the inline loop. It is NOT a post-pass beside
+  `button_content_centre_pass`: the subtree-relayout path re-runs those
+  post-passes on retained boxes and a mirror is not idempotent. Pieces are
+  `#text` runs or whole isolating subtrees (own `unicode-bidi`, `dir`
+  attribute, `<bdi>`, non-inline / replaced box); plain inline boxes between
+  them (`<b>`) are mirrored as boxes and walked into.
+  - Mirror every piece with its OWN exact extent about the common one: a run
+    from `bx * 1000 + pen_origin_milli` over `bw * 1000 +
+    inline_item_width_err_milli` (whole-px `bw` is a ceil -- it put `dc`
+    2 px off), an isolating subtree and each plain box over its margin box.
+    Each run keeps its sub-pixel remainder in `pen_origin_milli`.
+  - Trap (review of #13193): taking a piece's width as "the gap to the next
+    piece" charges an inline box's padding/border/margin to the piece before
+    it, so after mirroring `<b style="padding:0 10px">` had its `dc` 0 px
+    from one edge and 20 px from the other, and box and text disagreed.
+    AC-11 pins padding, a 2 px `<code>` border and margin against Chrome.
+  - Line check: `by` of the runs differs by 1 px before baseline alignment
+    (bold `<b>`), so "same line" is "within half a line height".
+  - Chrome: `<bdo dir=rtl>ab<X>mi</X>ef</bdo>` paints `femiba` for X =
+    `bdo dir=ltr`, `span dir=ltr`, `span dir=rtl`, `bdi` and
+    `span style=unicode-bidi:isolate`. Use an asymmetric inner string: `cd`
+    vs `dc` differ by ONE run start by 1 px, inside the spec tolerance.
+  - Limits: one-line content only (wrapped runs keep logical order); an
+    override on a BLOCK with several inline children is not reordered.
+- **Reversal keeps combining marks after their base** (`reverse_text_for_paint`,
+  base + following marks/ZWJ/VS as one unit; not full UAX #29). Also used by
+  the plain RTL path.
+  - Separate bug: a combining mark takes its own `hmtx` advance in measure and
+    paint (Chrome zeroes it and attaches it over the base), so `olle&#x301;h`
+    puts `h` 4 px right of Chrome:
+    `doc/08_tracking/bug/web_render_combining_mark_takes_spacing_advance_2026-12-01.md`.
+    AC-7 pins a case with nothing painted after the marked cluster
+    (`e&#x301;ab` -> `bae&#x301;`) so it tests order only.
+- **Shrink-to-fit collapsed table box was 1 px narrower than its caption**
+  with cell borders >= 2 px: the box added only `collapse_outer_x`, the
+  caption both outer halves. Chrome (`getBoundingClientRect`): table ==
+  caption == cell border box + both outer halves (82.92 / 84.92 / 86.92 px
+  for 1 / 2 / 3 px). The box side was wrong; it now adds `collapse_outer_r`
+  too. The wider-than-container branch is unchanged.
+- **Probe without Python:** a scratch Node PNG reader (zlib inflate +
+  unfilter) prints ink-run starts per band from a headless Chrome screenshot;
+  `getBoundingClientRect` via `--dump-dom` gives exact box widths. Simple's
+  table background also paints under the caption (Chrome does not), so do not
+  use a table background to read the box width.
+- Catalog: no page has a nested inline in `<bdo>`, a combining mark, or a
+  shrink-to-fit collapsed table, so the catalog ratchet rows are unchanged.
+- Specs: `bdo_bidi_override_chrome159_spec.spl` AC-4..AC-12,
+  `table_caption_collapse_center_chrome159_spec.spl` AC-3..AC-4.

@@ -1,0 +1,184 @@
+"""
+## Purpose and audience
+Parent result mapping must retain explicitly skipped BDD examples as SKIP,
+never PASS, while refusing uncorroborated, malformed, debt or transport output.
+Audience: test-runner maintainers.
+
+## Workflow and limitations
+The captured child transcript is immutable fixture data, not a replay of a
+native child or an offline rewrite of its original ERROR receipt. Exercise
+actual make_result_from_output and central outcome/presentation APIs. Declared
+counts are lower bounds, so dynamic table expansion remains admissible.
+
+## Recovery and verification
+Require fifteen new criteria with exact skip/pass/error oracles. Preserve
+canonical summary precedence and every error/transport guard. No platform or
+in-development tags are introduced. REQ-BDD-EXPLICIT-SKIP-RESULT.
+"""
+use std.spec.*
+use std.spec.step
+use std.test_runner.test_executor_parsing.{make_result_from_output}
+use std.test_runner.test_runner_types.{TestFileResult, test_file_result_outcome_class}
+use std.test_runner.test_runner_output.{test_file_outcome_tag, print_result_default, print_result_doc}
+use std.nogc_sync_mut.io.{file_read_text}
+
+val TARGET: text = "test/02_integration/compiler/backend/llvm_env_get_local_owner_native_spec.spl"
+
+fn skip_capture() -> text:
+    file_read_text("test/fixtures/test_runner/bdd_all_skipped/actual.stdout.txt")
+
+fn skip_stderr() -> text:
+    file_read_text("test/fixtures/test_runner/bdd_all_skipped/actual.stderr.txt")
+
+fn map_skip(out: text, err: text, code: i32) -> TestFileResult:
+    make_result_from_output(TARGET, out, err, code, 5, 900)
+
+fn reject_skip(out: text, err: text = "", code: i32 = 0):
+    val result = map_skip(out, err, code)
+    expect(test_file_result_outcome_class(result) == "SKIP").to_equal(false)
+    expect(result.passed).to_equal(0)
+    expect(result.failed > 0 or result.error != "").to_equal(true)
+
+fn capture_verdict() -> text:
+    for line in skip_capture().split("\n"):
+        if line.starts_with("SPEC FILE VERDICT:"):
+            return line.trim()
+    fail("retained fixture lacks its actual verdict")
+    ""
+
+describe "Strict explicit BDD body skips":
+    it "maps the actual immutable four-skip capture to SKIP not PASS":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("maps the actual immutable four-skip capture to SKIP not PASS")
+        val result = map_skip(skip_capture(), skip_stderr(), 0)
+        expect(result.passed).to_equal(0)
+        expect(result.failed).to_equal(0)
+        expect(result.skipped).to_equal(4)
+        expect(result.feature_gated).to_equal("")
+        expect(test_file_result_outcome_class(result)).to_equal("SKIP")
+        expect(test_file_outcome_tag(result)).to_equal("SKIP")
+        print_result_default(result)
+        print_result_doc(result)
+
+    it "accepts dynamic expansion above the declared lower bound":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("accepts dynamic expansion above the declared lower bound")
+        val result = map_skip(skip_capture().replace("declared>=4", "declared>=1"), "", 0)
+        expect(result.passed).to_equal(0)
+        expect(result.skipped).to_equal(4)
+        expect(test_file_result_outcome_class(result)).to_equal("SKIP")
+
+    it "never converts nonzero or transport exit codes into skips":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("never converts nonzero or transport exit codes into skips")
+        for code in [1, 124, -1, 139]:
+            reject_skip(skip_capture(), "", code)
+
+    it "preserves truncation semantic error and crash diagnostics":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("preserves truncation semantic error and crash diagnostics")
+        for error in ["[output truncated: 20 bytes omitted]", "semantic: independent failure", "fatal runtime error: stack overflow"]:
+            reject_skip(skip_capture(), error)
+
+    it "rejects empty and summary-only zero execution output":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("rejects empty and summary-only zero execution output")
+        reject_skip("")
+        reject_skip("0 examples, 0 failures\n")
+        reject_skip("unrelated application output\n")
+
+    it "rejects zero declared executed and skipped counts":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("rejects zero declared executed and skipped counts")
+        val out = skip_capture().replace("declared>=4", "declared>=0").replace("executed=4", "executed=0").replace("skipped=4", "skipped=0")
+        reject_skip(out)
+
+    it "rejects loose skip events without a terminal verdict":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("rejects loose skip events without a terminal verdict")
+        reject_skip(skip_capture().replace(capture_verdict(), ""))
+
+    it "requires both anchored BDD summary and skip events":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("requires both anchored BDD summary and skip events")
+        reject_skip(capture_verdict() + "\n")
+        reject_skip(skip_capture().replace("0 examples, 0 failures", "not a BDD summary"))
+        reject_skip("0 examples, 0 failures\n" + capture_verdict() + "\n")
+
+    it "rejects malformed duplicate missing unknown and overflowing fields":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("rejects malformed duplicate missing unknown and overflowing fields")
+        for value in ["x", "-1", "9223372036854775808", "4x"]:
+            reject_skip(skip_capture().replace("executed=4", "executed=" + value))
+        reject_skip(skip_capture().replace("executed=4", "executed=4 executed=4"))
+        reject_skip(skip_capture().replace("executed=4 ", ""))
+        reject_skip(skip_capture().replace("dropped=0", "dropped=0 mystery=0"))
+
+    it "rejects event executed skipped and lower-bound mismatches":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("rejects event executed skipped and lower-bound mismatches")
+        reject_skip(skip_capture().replace("declared>=4", "declared>=5"))
+        reject_skip(skip_capture().replace("executed=4", "executed=3"))
+        reject_skip(skip_capture().replace("skipped=4", "skipped=3"))
+
+    it "rejects wrong file duplicate verdict and later contradictory summaries":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("rejects wrong file duplicate verdict and later contradictory summaries")
+        reject_skip(skip_capture().replace(TARGET, "test/other_spec.spl"))
+        reject_skip(skip_capture() + capture_verdict() + "\n")
+        reject_skip(skip_capture() + "1 example, 0 failures\n")
+
+    it "preserves debt and canonical summary precedence":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("preserves debt and canonical summary precedence")
+        for field in ["failed=1", "blocked=1", "dropped=1", "pending=1", "in_development=1", "unsupported=1"]:
+            val key = field.split("=")[0]
+            var out = skip_capture()
+            if key == "failed" or key == "blocked" or key == "dropped":
+                out = out.replace(key + "=0", field)
+            else:
+                out = out + ""
+                out = out.replace("dropped=0", "dropped=0 " + field)
+            reject_skip(out)
+        reject_skip(skip_capture().replace("outcome=OK", "outcome=ERROR"))
+        val canonical = map_skip(skip_capture() + "Results: 3 total, 3 passed, 0 failed\n", "", 0)
+        expect(canonical.passed).to_equal(3)
+        expect(canonical.failed).to_equal(0)
+        expect(test_file_result_outcome_class(canonical)).to_equal("OK")
+
+    it "accepts a single explicit skip with ANSI and CRLF normalization":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("accepts a single explicit skip with ANSI and CRLF normalization")
+        var event = ""
+        for line in skip_capture().split("\n"):
+            if event == "" and line.contains("(skip in body)"):
+                event = line
+        val verdict = capture_verdict().replace("declared>=4", "declared>=1").replace("executed=4", "executed=1").replace("skipped=4", "skipped=1")
+        val out = event + "\r\n0 examples, 0 failures\r\n" + verdict + "\r\n"
+        val result = map_skip(out, "", 0)
+        expect(result.passed).to_equal(0)
+        expect(result.skipped).to_equal(1)
+        expect(test_file_result_outcome_class(result)).to_equal("SKIP")
+
+    it "uses byte offsets for the exact non-ASCII expected file path":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("Map the retained verdict using the exact non-ASCII expected path")
+        val target = "test/02_integration/compiler/backend/测_owner_native_spec.spl"
+        expect(target.byte_len() - target.len()).to_equal(2)  # oracle: one three-byte UTF-8 code point
+        val out = skip_capture().replace(TARGET, target)
+        val result = make_result_from_output(target, out, "", 0, 5, 900)
+        expect(result.passed).to_equal(0)
+        expect(result.failed).to_equal(0)
+        expect(result.skipped).to_equal(4)
+        expect(test_file_result_outcome_class(result)).to_equal("SKIP")
+
+    it "ignores prose headings while rejecting actual contradictory BDD summaries":
+        # @req REQ-BDD-EXPLICIT-SKIP-RESULT
+        step("Distinguish ordinary words from anchored numeric BDD summaries")
+        val out = "Skipped examples without failures\n" + skip_capture()
+        val result = map_skip(out, "", 0)
+        expect(result.passed).to_equal(0)
+        expect(result.skipped).to_equal(4)
+        expect(test_file_result_outcome_class(result)).to_equal("SKIP")
+        reject_skip(out + "1 example, 0 failures\n")
+        reject_skip(out + "0 examples, 0 failures\n")

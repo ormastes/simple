@@ -20,13 +20,15 @@ use std.io_runtime.{get_args}
 
 use std.test_runner.test_runner_types.{TestExecutionMode, TestFileResult, TestOptions, TestRunResult, TEST_OUTPUT_CAPTURE_BYTES, classify_test_run_result, test_run_outcome_exit_code, test_empty_selection_is_success, test_file_result_is_unverified, test_file_result_outcome_class}
 use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error}
+use std.nogc_sync_mut.test_runner.test_lane_plan.{plan_test_lanes}
 use std.nogc_sync_mut.test_runner.test_kinds.{test_kind_requested, test_kind_strip_args, test_kind_validation_error, test_kind_is_external, test_kind_perf_path, test_kind_list_table, run_external_test_kind}
 use std.test_runner.native_compile_contract.{native_test_library_lanes_error, native_test_library_mode_error, native_test_library_resume_error}
 use std.test_runner.compiler_select.{select_test_child_binary}
 use std.test_runner.test_config.{TestConfig, load_test_config}
 use std.test_runner.test_runner_files.{discover_test_files, discover_test_files_fast, print_discovery_summary, strip_ansi, file_has_slow_test, file_has_di_test_tag, is_skip_marker_file, count_skip_marker_cases, save_manifest_from_discovery, order_tests_by_duration, validate_system_test_covers}
 use std.test_runner.mode_filter.{path_mode_matches}
-use std.spec.in_development.{source_is_in_development, in_development_explicitly_targeted, InDevelopmentOutcome, classify_in_development, in_development_skip_line, in_development_unexpected_pass_line, in_development_explicit_line, in_development_summary_line}
+use std.spec.in_development.{in_development_summary_line}
+use std.test_runner.in_development_policy.{file_is_in_development, in_development_adjust}
 use std.spec.requires_feature.{spec_required_features, feature_env_names, disabled_required_features, feature_skip_line, feature_skip_summary_line, feature_disabled_reason}
 use std.spec.platform_os.{platform_os_skip_reason, platform_skip_line, platform_skip_summary_line, is_platform_skip_reason}
 use std.test_runner.test_runner_files.{file_get_platform_tags}
@@ -82,6 +84,7 @@ use std.test_runner.test_runner_async.{run_tests_parallel_with_monitoring, get_c
 # GROUP 7b: QEMU test runner + classification
 use std.test_runner.test_classification.{separate_qemu_tests, classify_test_session, separate_session_tests}
 use std.test_runner.qemu_test_runner.{run_qemu_tests_all}
+use std.test_runner.parallel_progress.{persist_parallel_normal_progress}
 # Session sharing: daemon client + broker
 use app.test_daemon.client.{test_daemon_ensure_responsive, test_submit_and_wait, test_submit_native_and_wait, test_daemon_status, test_daemon_stop}
 use app.test_daemon.types.{TestDaemonConfig, test_daemon_config_default, TestResult}
@@ -519,7 +522,8 @@ fn run_tests(options: TestOptions) -> TestRunResult:
             execution_options,
             ckpt_passed: ckpt_passed,
             ckpt_failed: ckpt_failed,
-            ckpt_skipped: ckpt_skipped
+            ckpt_skipped: ckpt_skipped,
+            ckpt_completed: ckpt_completed
         )
         return cover_append_failures(reconcile_discovered_vs_executed(execution_paths, parallel_result, false), missing_covers)
 
@@ -687,7 +691,8 @@ fn run_tests_parallel_mode(
     options: TestOptions,
     ckpt_passed: i64,
     ckpt_failed: i64,
-    ckpt_skipped: i64
+    ckpt_skipped: i64,
+    ckpt_completed: [text]
 ) -> TestRunResult:
     val parallel_setup_start = time_now_unix_micros()
     val mode_name = mode_to_str(options.mode)
@@ -808,9 +813,6 @@ fn run_tests_parallel_mode(
     # Run normal files via parallel runner with resource governor
     val normal_results = run_tests_parallel_with_monitoring(normal_files, options, max_workers)
 
-    # Run QEMU files via session-sharing runner
-    val qemu_results = run_qemu_tests_all(qemu_files, options)
-
     # Combine results
     var total_passed = ckpt_passed
     var total_failed = ckpt_failed
@@ -848,6 +850,12 @@ fn run_tests_parallel_mode(
         if use_result_cache and not gate_declared_files.contains(result.path) and not result.path.contains("test/03_system/"):
             incremental_state.record_runner_result(result.path, result.passed, result.failed, result.skipped, result.duration_ms)
 
+    # Human receipts and durable raw outcomes precede QEMU admission. The
+    # authoritative SPEC FILE VERDICT emitter remains at final aggregation.
+    if not persist_parallel_normal_progress(normal_results, ckpt_completed, ckpt_passed, ckpt_failed, ckpt_skipped):
+        print "WARNING: could not persist parallel normal terminal receipts"
+
+    val qemu_results = run_qemu_tests_all(qemu_files, options)
     for result in qemu_results:
         total_passed = total_passed + result.passed
         total_failed = total_failed + result.failed
@@ -987,85 +995,6 @@ fn run_single_test(file_path: text, options: TestOptions) -> TestFileResult:
 # itself lives THERE, in `classify_in_development`, and is not re-derived
 # here -- same discipline as `test_file_result_outcome_class`: two
 # spellings of one rule is how two surfaces come to disagree.
-
-fn file_is_in_development(file_path: text) -> bool:
-    """True when the spec SOURCE carries `# @tag:in-development`.
-
-    Reads the file here rather than in the library so the library stays
-    pure (no extern, no new direct `rt_*` call site on the ratchet)."""
-    source_is_in_development(file_read(file_path) ?? "")
-
-fn _requested_paths(options: TestOptions) -> [text]:
-    """Same fallback `discover_all_requested_files` uses: `paths` when the
-    CLI populated it, otherwise the single scalar `path`."""
-    if options.paths.len() > 0: options.paths else: [options.path]
-
-fn in_development_adjust(file_path: text, options: TestOptions, raw: TestFileResult) -> TestFileResult:
-    """Apply the in-development semantics to ONE file's raw result.
-
-    Neutralisation happens here, at the single point every execution mode
-    funnels through, so no mode (interpreter/smf/native/compile/composite/
-    safe) can bypass it.
-
-    The neutralised shape is deliberately RECOVERABLE by a later pass with
-    no new struct field (TestFileResult belongs to another lane and was not
-    touched): a tagged file left with passed=0, failed=0, skipped>0 is an
-    expected failure, and a tagged file with passed>0 is an unexpected
-    pass. `in_development_totals` reads exactly that back."""
-    if not file_is_in_development(file_path):
-        return raw
-    val explicit = in_development_explicitly_targeted(
-        file_path, options.path_explicit, _requested_paths(options))
-    val errored = raw.timed_out or raw.error != ""
-    match classify_in_development(true, explicit, raw.failed, raw.passed, errored):
-        case InDevelopmentOutcome.NotInDevelopment:
-            raw
-        case InDevelopmentOutcome.ExplicitRun:
-            # Honest verdict, untouched. The advisory only explains why this
-            # red is not the red the suite would have shown.
-            print in_development_explicit_line(file_path)
-            raw
-        case InDevelopmentOutcome.ExpectedFailure:
-            # Count at least 1 even when the failure arrived as a timeout or
-            # a crash (failed == 0 on those paths): a neutralised file that
-            # reported skipped=0 would be indistinguishable from a file that
-            # was never in development at all, and would vanish from the
-            # totals -- the exact invisible-debt shape this feature exists
-            # to prevent.
-            val expected = if raw.failed > 0: raw.failed else: 1
-            print in_development_skip_line(file_path, expected)
-            TestFileResult(
-                path: raw.path,
-                passed: 0,
-                failed: 0,
-                skipped: expected,
-                pending: raw.pending,
-                duration_ms: raw.duration_ms,
-                setup_ms: raw.setup_ms,
-                error: "",
-                timed_out: false,
-                cached: raw.cached,
-                # Carried explicitly, not left to be re-inferred from
-                # `skipped > 0`. The verdict line is emitted downstream from
-                # passed/failed alone, so a neutralised file used to print
-                # `outcome=NOT_RUN executed=0` -- byte-identical to a file that
-                # never loaded, which is how all 36 tagged plan-acceptance
-                # specs read as load failures to every sweep that parses that
-                # line. An environment skip must NOT get this field: only a
-                # deliberate in-development neutralisation counts as executed.
-                in_development: expected,
-                # Carried for the same reason: an in-development file that
-                # ALSO failed to compile still ran on the interpreter, and
-                # dropping the record here would make that invisible on the
-                # one class of file most likely to be uncompilable.
-                degraded_reason: raw.degraded_reason
-            )
-        case InDevelopmentOutcome.UnexpectedPass:
-            # Left as a genuine pass -- it did pass -- but announced, and
-            # totalled separately below. Reporting it loudly is the point:
-            # it is ready to be promoted.
-            print in_development_unexpected_pass_line(file_path, raw.passed)
-            raw
 
 fn in_development_totals(results: [TestFileResult]) -> (i64, i64):
     """(neutralised skips, unexpected passes) across a finished run.
@@ -1502,46 +1431,14 @@ fn run_test_cli() -> i64:
 
     # Load test configuration to determine what to run
     val config = load_test_config()
-    var run_spec = config.run_spec_tests
-    var run_sdoc = config.run_sdoctests
-    var run_spl_doc = config.run_spl_doctests
-
-    # A named source selects that file; configured repository-wide doctest
-    # sweeps apply only to broader runs. Explicit flags can opt lanes back in.
-    if options.path_explicit and not options.whole and options.path.ends_with(".spl"):
-        run_sdoc = false
-        run_spl_doc = false
-
-    if options.sdoctest:
-        run_sdoc = true
-
-    # A target that is explicitly a markdown file has no other meaning to this
-    # runner (unlike a bare .spl target, which already means "run this spec"),
-    # so naming one directly is an unambiguous request to run its sdoctest
-    # fences — mirrors --spl-doctest's explicit-flag requirement for .spl
-    # targets, where the extension alone is ambiguous with a normal spec run.
-    # Also skip the spec lane entirely for a .md target: it can never match a
-    # *_spec.spl/_test.spl file, so running it only prints a confusing "No
-    # test files found" and (worse) still exercises update_test_database's
-    # DB-write path for a target that was never asking for it.
-    # The comment-doctest lane is likewise .spl-only: an .md target, or
-    # --sdoctest without --spl-doctest, runs the markdown lane alone (the
-    # comment lane found no blocks in a .md and failed the run).
-    val md_target = options.path.ends_with(".md")
-    if md_target or (options.sdoctest and not options.spl_doctest):
-        run_sdoc = true
-        run_spec = false
-        run_spl_doc = false
-
-    if options.spl_doctest and not md_target:
-        run_spl_doc = true
-        # An explicit source doctest target runs documentation alone unless
-        # the same source also declares BDD examples. Directory/whole runs keep
-        # the established combined discovery policy. Empty docs still fail.
-        if not options.run_all and options.path.ends_with(".spl"):
-            val source = file_read(options.path) ?? ""
-            if not source_has_bdd_structure(source):
-                run_spec = false
+    # Explicit kinds select one category; --whole independently keeps its
+    # global discovery scope. Enumeration and execution consume this one plan.
+    # Only legacy source-flag routing needs a source BDD observation.
+    var source_bdd = false
+    if test_kind == "" and options.spl_doctest and not options.run_all and options.path.ends_with(".spl"):
+        source_bdd = source_has_bdd_structure(file_read(options.path) ?? "")
+    val (run_spec, run_sdoc, run_spl_doc) = plan_test_lanes(test_kind, options,
+        config.run_spec_tests, config.run_sdoctests, config.run_spl_doctests, source_bdd)
 
     if options.verbose:
         eprint "test lanes: target={options.path} spec={run_spec} markdown={run_sdoc} source={run_spl_doc}"

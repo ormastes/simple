@@ -7,6 +7,7 @@
 
 use compiler.common.driver_core_types (CompileOptions, CompileMode, CompileResult, OutputFormat, driver_core_compile_options_default)
 use std.io_runtime.{file_exists, file_read_nullable, file_read_bytes_result}
+use std.nogc_sync_mut.io.process_ops.{eprint}
 use std.nogc_sync_mut.io_runtime.{hash_text}
 use compiler.driver.unit_identity.{UnitIdentity, unit_identity_check_image}
 use compiler.backend.linker.smf_meta.{smf_meta_unit_identity_text}
@@ -25,6 +26,24 @@ fn _interpret_cache_exists_raw(path: text) -> bool:
 fn _interpret_cache_read_raw(path: text) -> text?:
     file_read_nullable(path)
 
+# Shared invocation options keep eval and source execution on the same sink.
+fn driver_interpret_compile_options_v1(path: text, program_args: [text] = [], gc_off: bool = false) -> CompileOptions:
+    var options = driver_core_compile_options_default()
+    options.input_files = [path]
+    options.mode = CompileMode.Interpret
+    options.diagnostics_to_stderr = true
+    options.program_args = program_args
+    options.gc_off = gc_off
+    options
+
+# Cached SMF is still program execution; its compilation diagnostics use the
+# same invocation sink even though its backend mode is SmfExec.
+fn driver_interpret_cached_smf_options_v1(smf_path: text) -> CompileOptions:
+    eprint("[interp] Loading pre-compiled SMF: {smf_path}")
+    var options = driver_interpret_compile_options_v1(smf_path)
+    options.mode = CompileMode.SmfExec
+    options
+
 pub fn interpret_file(path: text) -> CompileResult:
     # An attributed initializer must be parsed with the admitted profile hint.
     # A source-matched cached SMF was built without this run's profile identity.
@@ -36,9 +55,7 @@ pub fn interpret_file(path: text) -> CompileResult:
             case Ok(cached):
                 if val cached_result = cached:
                     return cached_result
-    var options = driver_core_compile_options_default()
-    options.input_files = [path]
-    options.mode = CompileMode.Interpret
+    val options = driver_interpret_compile_options_v1(path)
     val driver = compiler_driver_create(options)
     compiler_driver_run_compile(driver)
 
@@ -63,12 +80,8 @@ fn _interpret_file_with_arguments(path: text, program_args: [text], gc_off: bool
     # A cached SMF cannot carry this invocation's argument/context contract.
     if gc_off:
         return CompileResult.RuntimeError("interpreter GC overrides are not implemented")
-    var options = driver_core_compile_options_default()
-    options.input_files = [path]
-    options.mode = CompileMode.Interpret
-    options.program_args = program_args
+    var options = driver_interpret_compile_options_v1(path, program_args, gc_off)
     options.capture_interpreter_command_status = capture_command_status
-    options.gc_off = gc_off
     val driver = compiler_driver_create(options)
     compiler_driver_run_compile(driver)
 
@@ -141,10 +154,7 @@ pub fn try_load_smf_cached(path: text) -> Result<CompileResult?, text>:
     val identity_admitted = smf_cached_unit_identity_admit(resolved, smf_bytes)?
     if not identity_admitted:
         return Ok(None)
-    print "[interp] Loading pre-compiled SMF: {smf_path}"
-    var options = driver_core_compile_options_default()
-    options.input_files = [smf_path]
-    options.mode = CompileMode.SmfExec
+    val options = driver_interpret_cached_smf_options_v1(smf_path)
     val driver = compiler_driver_create(options)
     val result = compiler_driver_run_compile(driver)
     Ok(Some(result))

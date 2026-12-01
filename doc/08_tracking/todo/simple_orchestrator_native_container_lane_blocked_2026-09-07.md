@@ -1,10 +1,10 @@
-# TODO: (simpleorch container) BLOCKED — implement and prove the Linux OCI native-container provider with PODMAN as the default engine; unblock with `apt install podman uidmap` plus lifting `kernel.apparmor_restrict_unprivileged_userns`, or fall back to `usermod -aG docker`
+# (simpleorch container) RESOLVED 2026-12-01 — the Linux OCI native-container lane runs real rootless Podman containers on this host; see the 2026-12-01 section
 
 Date: 2026-09-07
 Lane: SIMPLEORCH (`.spipe/simple_orchestrator/state.md`)
 Owner: whoever holds the SIMPLEORCH lane
 Requirement: ORCH-006 (native Linux containers), research §4.2 / §13.5
-Status: BLOCKED — missing host privilege, not missing code
+Status: PARTIAL — host privilege resolved 2026-12-01 (rootless Podman launches); live restart/recover and churn evidence still open
 
 ## The row
 
@@ -104,7 +104,33 @@ and the run verdict is BLOCKED; it is never downgraded to a host process, and
 that refusal is itself asserted.
 
 # TODO: (simpleorch container-oci) implement RuntimeProviderV1 create/start/wait/stop/destroy/recover for the Linux OCI lane; blocked on host privilege above, resume command in this file
-# TODO: (simpleorch container-evidence) flip the native-container receipts in test/02_integration/app/ci/pipeline_runner_spec.spl from VERDICT_BLOCKED to a real container receipt (attempt 1, run nonce in stdout) once the lane is unblocked
+Resolved 2026-12-01: the native-container receipt in `pipeline_runner_spec` is a real container receipt (attempt 1, run nonce in stdout, destroyed) whenever the lane probes available; see the section below.
+
+## 2026-12-01 — host lane open, two probe false negatives fixed
+
+Podman 4.9.3 rootless now launches containers on this host. That includes
+`--read-only`, `--cap-drop ALL`, `--network bridge` and enforced
+`--memory`/`--cpus`. `kernel.apparmor_restrict_unprivileged_userns` is still
+`1`, but Podman's own AppArmor profile grants it userns. The lane still
+reported BLOCKED because of two false negatives in the probes:
+
+- The runner's `unshare --user --mount true` is denied, because the `unshare`
+  binary has no profile. Its `newuidmap --version` exits 1, because the flag
+  does not exist. Replaced with `podman unshare cat /proc/self/{uid,gid}_map`,
+  which requires 2 or more ranges in each map.
+- The provider read the caller's leaf `cgroup.subtree_control`. Under cgroup v2
+  that file is always empty for a process-holding cgroup. It now reads the
+  parent (`rootless_delegation_cgroup_dir`).
+
+From the publication-blocker list above, this slice proves the following live:
+uid and gid maps through `newuidmap`/`newgidmap`, subordinate ranges, cgroup v2
+delegation, explicit CPU/memory limits read back inside the container, a
+read-only rootfs, and create/start/wait/logs/destroy against the pinned local
+BusyBox digest. Each run kept its nonce, `native_id` and cleanup. It does NOT
+prove restart recovery or the churn latency/RSS budget. The `container-oci` row
+above stays open for those. Receipts: `.spipe/simple_orchestrator/state.md`
+§ "Slice 2c". That evidence comes from the Rust seed interpreter and is
+diagnostic.
 
 ## 2026-09-23 publication blockers
 

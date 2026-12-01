@@ -31,10 +31,16 @@ The CI application EXECUTES. `Pipeline` decodes and expands into ordered `Job`s;
 `native-process` lane and writes nonce-verified receipts. 24 examples green — on
 the RUST SEED only; nothing here is self-hosted evidence yet.
 
-The `native-container` lane is BLOCKED on this host (docker socket group-denied;
-`runc --rootless` dies on `kernel.apparmor_restrict_unprivileged_userns=1`).
-TODO DB rows 275-277. A blocked container job is recorded BLOCKED and never
-downgraded to a host process — that refusal is asserted in the spec.
+The `native-container` lane runs real rootless Podman containers on this host
+since 2026-12-01 (`.spipe/simple_orchestrator/state.md` § Slice 2c; Rust seed
+interpreter, diagnostic). Trap: a probe must go THROUGH the engine. With
+`kernel.apparmor_restrict_unprivileged_userns=1` a bare `unshare --user` is
+denied while Podman (own AppArmor profile) launches fine; `newuidmap` has no
+`--version`; and a process-holding leaf cgroup's `cgroup.subtree_control` is
+always empty (read the parent). On a host without the lane a container job is
+still recorded BLOCKED with the probe's reason and never downgraded to a host
+process — both branches are asserted in the spec, plus a probe-versus-direct
+`podman run` oracle.
 
 **Corrected 2026-09-07:** an earlier revision of this file said M2+ was blocked
 because `src/lib/nogc_async_mut/kernel_plugin/` is absent. The directory is

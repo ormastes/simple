@@ -1321,23 +1321,39 @@ pub fn compare_only_refused_lane_failures(out: text, refused: [text]) -> bool:
 pub fn compare_probe_lane_verdict(backend: text, out: text, rc: i64, frames: i64) -> text:
     """Classify a GPU lane probe run: `viable`, `drop: <reason>` or
     `fail: <reason>`. The probe also renders the software oracle, so a
-    non-zero exit can be a real GPU-vs-oracle mismatch or a silent cpu
-    fallback. A lane is dropped only when Engine2D printed its device refusal
-    line and every FAIL is that lane's own `requested but not exercised` row;
-    anything else fails."""
+    non-zero exit, timeout, crash, missing verdict, or 0 exercised frames
+    can hide a real GPU-vs-oracle mismatch, crash, or silent cpu fallback.
+    A lane is dropped only on a clean `rc == 1` refusal (`VERDICT: FAIL`,
+    `n == 0`, no timeout, Engine2D device refusal line, at least one
+    `FAIL lane ... requested but not exercised` row, and every FAIL is that
+    lane's own clean refusal row); anything else fails."""
+    if frames <= 0:
+        return "fail: probe rc={rc}, invalid expected frame count {frames}"
     var n: i64 = 0
+    var refusal = ""
+    var has_refused_lane_row = false
     for line in out.split("\n"):
         if line.contains("backend={backend} ") and line.contains("exercised=true"):
             n = n + 1
-    if rc == 0 and n == frames:
-        return "viable"
-    var refusal = ""
-    for line in out.split("\n"):
         if refusal == "" and line.contains("[engine2d] backend {backend} unavailable"):
             refusal = line
-    if refusal != "" and compare_only_refused_lane_failures(out, [backend]):
+        if (line.contains("[html_layout_compare] FAIL lane {backend} ") and
+            line.contains("requested but not exercised: demoted_to=")):
+            has_refused_lane_row = true
+    val timed_out = out.contains("TIMEOUT") or out.contains("Process timed out") or out.contains("[TIMEOUT:")
+    val has_verdict_fail = out.contains("VERDICT: FAIL")
+    val has_verdict_pass = out.contains("VERDICT: PASS")
+    val has_fail_row = out.contains("[html_layout_compare] FAIL ")
+    if timed_out:
+        return "fail: probe timed out (rc={rc}, {n} of {frames} frame(s) exercised)"
+    if rc == 0 and n == frames and n > 0 and has_verdict_pass and not has_verdict_fail and not has_fail_row:
+        return "viable"
+    if rc == 0:
+        return "fail: probe rc=0 without clean pass ({n} of {frames} frame(s) exercised)"
+    if (rc == 1 and n == 0 and refusal != "" and has_verdict_fail and
+        has_refused_lane_row and compare_only_refused_lane_failures(out, [backend])):
         return "drop: " + refusal
-    "fail: probe rc={rc}, {n} of {frames} frame(s) exercised, no device refusal accounts for it"
+    "fail: probe rc={rc}, {n} of {frames} frame(s) exercised, no clean device refusal accounts for it"
 
 fn _format_animation_report_sdn(rows: [CompareAnimRow]) -> text:
     var out = "# Chrome + Multi-Backend Web CSS @keyframes Animation Report\n\n"

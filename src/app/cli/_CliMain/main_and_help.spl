@@ -13,6 +13,7 @@ export use app.cli._CliMain.startup_policy.{str_eq,
 use app.cli.orchestrator_entry_v1.cli_orchestrator_entry_v1
 use std.cli.log_modes.{parse_log_options, log_options_help, render_progress, log_option_argument_width}
 use app.io.env_ops.{env_get, env_set}
+use app.io.file_ops.{path_absolute}
 use app.io.args_ops.{get_args}
 use app.io.aspect_params_env.{aspect_params_from_env}
 use common.plugin.aspect_params.{aspect_coverage_cutover_policy_v1}
@@ -86,6 +87,8 @@ use app.cli.parse_shard_main.{run_parse_shard}
 use app.cli.native_build_worker_entry.{run_native_build_worker_entry,
     native_build_worker_publish_failure_receipt_v1}
 use app.cli.native_build_main.{run_native_build_worker}
+use std.scv.compile_source_inventory_core.{compile_source_inventory_plain_checkout_v1}
+use app.cli._CliMain.native_request_policy.{cli_native_build_admission_roots_v1, cli_native_build_uses_coordinator_policy_v1}
 use app.cli.native_build_env_restore_v1.{native_build_env_saved_v1, native_build_env_restore_v1}
 use compiler.driver.driver_build.incremental.{native_build_declare_linked_worker_entry_v1}
 use app.startup.dynsmf_status.{run_product_dynsmf_status}
@@ -182,39 +185,12 @@ fn run_native_build_bootstrap(args: [text]) -> i64:
     val _r = native_build_worker_publish_failure_receipt_v1(args, 1, reason)
     return 1
 
-# reason: CLI dispatch predicate checks raw argv tokens and env flag strings
+# reason: preserve the existing public CLI predicate over the private request policy
 @allow(primitive_api)
 pub fn cli_native_build_uses_coordinator_v1(args: [text], worker_env: text, parse_shard: text,
         hir_shard: text, mir_shard: text, hir_sharding: text, mir_sharding: text) -> bool:
-    """Route multi-threaded or sharded full-CLI native-build invocations through
-    the parallel shard coordinator instead of single-process serial compile."""
-    if worker_env == "1" or parse_shard != "" or hir_shard != "" or mir_shard != "" or args.len() <= 1:
-        return false
-    var i = 0
-    while i < args.len():
-        val a = args[i]
-        if a == "--help" or a == "-h" or a == "--list-optimizations" or
-                a == "--emit-object" or a == "--emit-entry-object" or a.starts_with("--file-worker=") or
-                a.starts_with("--hir-shard=") or a.starts_with("--mir-shard=") or
-                a.starts_with("--parse-shard=") or a.starts_with("--parse-fibers="):
-            return false
-        i = i + 1
-    if hir_sharding == "1" or mir_sharding == "1" or args.contains("--entry-closure"):
-        return true
-    var j = 0
-    while j < args.len():
-        val a = args[j]
-        if (a == "--threads" or a == "--jobs" or a == "-j") and j + 1 < args.len():
-            if (args[j + 1].to_i64() ?? 0) > 1:
-                return true
-        elif a.starts_with("--threads="):
-            if (a.substring(10).to_i64() ?? 0) > 1:
-                return true
-        elif a.starts_with("--jobs="):
-            if (a.substring(7).to_i64() ?? 0) > 1:
-                return true
-        j = j + 1
-    false
+    cli_native_build_uses_coordinator_policy_v1(args, worker_env, parse_shard,
+        hir_shard, mir_shard, hir_sharding, mir_sharding)
 
 fn run_native_build_coordinator_v1(args: [text]) -> i64:
     val worker_args = _cli_args_from(args, 1)
@@ -448,9 +424,14 @@ fn cli_main_with_execution_mode(force_interpreter: bool) -> i64:
             str_eq(args[0], "native-build") or
             str_eq(args[0], "mcp") or str_eq(args[0], "lsp") or
             str_eq(args[0], "query")):
-        val admission_roots = if native_profile_roots.len() > 0: native_profile_roots
-            elif str_eq(args[0], "test"): ["src", "test"]
-            else: ["src"]
+        var admission_roots: [text] = if str_eq(args[0], "test"): ["src", "test"] else: ["src"]
+        if str_eq(args[0], "native-build"):
+            val root = compile_source_inventory_plain_checkout_v1(path_absolute("."))
+            match cli_native_build_admission_roots_v1(args, root, native_profile_roots):
+                case Ok(roots): admission_roots = roots
+                case Err(reason):
+                    _cli_eprint("SCV-E-ADMISSION: " + reason)
+                    return CLI_USAGE_ERROR_EXIT_CODE
         val admission = compiler_entrypoint_admit_v1(admission_roots)
         if not admission.valid:
             val admission_reason = "SCV-E-ADMISSION: " + admission.reason

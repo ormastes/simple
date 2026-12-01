@@ -16,7 +16,7 @@ use std.gc_async_mut.gpu.browser_engine.layout_m14_types.{collapse_margins_signe
 use std.common.layout.text_metrics.{codepoint_cells, text_cell_width}
 use std.common.encoding.utf8.{text_codepoints}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style, renderer_default_style}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index}
+use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{parse_int, grid_track_fr_micro, build_child_index, attr_present}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{text_pen_origin_reset, text_rest_pen_origin_reset, text_rest_pen_origin_restore, text_rest_pen_origin_record, g_text_rest_pen_origin_milli, box_frac_w_set, absolute_width_frac_milli, g_table_column_edge_frac_milli, text_pen_origin_restore, text_pen_origin_record, g_text_pen_origin_milli, inline_pen_err, inline_pen_err_carry_px, inline_item_width_err_milli, inline_item_width_err_milli_with_lead, INLINE_PEN_ERR_UNKNOWN, box_device_dx_record, form_control_tag, layout_unit_ceil_milli, layout_unit_round_milli, nowrap_collapsed_lead_reset, nowrap_collapsed_lead_record, nowrap_collapsed_lead_milli_at, nowrap_collapsed_lead_px_at, nowrap_collapsed_lead_table_milli, nowrap_collapsed_lead_table_px, nowrap_collapsed_lead_restore, nowrap_collapsed_post_width_px, lead_space_exact_milli}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{box_device_extra_h_at, box_device_inline_dy_record, button_label_centre_device_dy_record, text_line_rest_record, form_control_label_device_dy, form_control_line_frac_milli, absolute_margin_t, absolute_containing_width, inline_sole_text_run, box_frac_w_reset, item_frac_w_hand_over, box_frac_w_take, box_frac_w_at, BOX_FRAC_W_UNSET, flex_item_text_frac_delta_milli_px, text_run_exact_width_milli_px, box_device_extra_h_reset, box_device_top_px, box_device_extra_h_record, box_device_extra_w_record, select_device_extra_w, input_type_is_column_sized, form_control_device_extra_h, block_margin_milli, style_with_resolved_percent_margins, style_with_resolved_percent_padding, percent_padding_extra_w, vertical_margin_px_in, cursor_advance_px, cursor_advance_frac, text_device_dy_reset, text_device_dy_first_table, text_device_dy_rest_table, text_device_dy_restore, box_device_top_reset, box_device_top_record, box_device_top_record_milli, box_device_top_table, box_device_top_restore, box_device_top_shift, layout_device_scale, summary_marker_inline_milli, textarea_value_device_lines_record}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_foundation.{authored_height_frac_milli, layout_root_font_px, svg_exact_content_size_milli}
@@ -1134,6 +1134,119 @@ fn button_content_centre_pass(nodes: [HNode], styles: [Style], child_index: Html
                     k = child_index.next_sibling[k]
         b = b + 1
     PositionOffsetResult(bx: out_bx, by: out_by)
+
+# Visual order of the pieces inside an rtl `bidi-override` / `isolate-override`
+# inline box (`<bdo dir=rtl>`), applied right after the box's own inline
+# layout. Its #text runs already paint reversed (`bidi_visual_text_for_style`);
+# this puts the PIECES in reverse order too, mirroring each piece about the
+# common extent: Chrome 159 paints `<bdo dir=rtl>ab<b>cd</b>ef</bdo>` as
+# `fedcba`. A piece is a #text run, or a whole subtree that isolates its
+# content -- an element with its own `unicode-bidi`, a `dir` attribute or
+# `<bdi>` (the HTML UA sheet isolates both: `<span dir=rtl>`, `<bdo dir=ltr>`),
+# or a non-inline / replaced box -- which moves as a unit and keeps its inner
+# order. Plain inline elements between them (`<b>`, also one that only sets
+# CSS `direction`, which Chrome still reverses) are mirrored as boxes and
+# their content is visited. Limit, stated: only a box whose content sits on
+# ONE line is reordered (a wrapped run or runs on several lines keep logical
+# order; an atomic piece on another line is not detected), and an override on
+# a BLOCK box with several inline children is not reordered.
+# @allow(primitive_api): internal sibling-module layout pass over flat i32 box coordinate arrays
+pub fn bidi_override_inline_reorder(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, root: i32, bx: [i32], by: [i32], bw: [i32], wrap_starts: [[i32]]) -> PositionOffsetResult:
+    val rst = styles[root]
+    if not rst.direction_rtl or rst.display != "inline" or (rst.unicode_bidi != "bidi-override" and rst.unicode_bidi != "isolate-override"):
+        return PositionOffsetResult(bx: bx, by: by)
+    var units: [i32] = []
+    var boxes: [i32] = []
+    var stack: [i32] = []
+    var k = child_index.first_child[root]
+    while k >= 0:  # cpu-lane-loop-ok: seeds the walk with ONE override box's children; bound is its child count
+        stack.push(k)
+        k = child_index.next_sibling[k]
+    var line_y = 0
+    var line_seen = false
+    while stack.len() > 0:  # cpu-lane-loop-ok: walks ONE override box's inline subtree once; bound is its node count
+        val n = stack.pop()
+        val nst = styles[n]
+        if nst.display == "none":
+            continue
+        if nodes[n].tag == "#text":
+            if wrap_starts[n].len() > 1:
+                return PositionOffsetResult(bx: bx, by: by)
+            if bw[n] > 0:
+                if not line_seen:
+                    line_seen = true
+                    line_y = by[n]
+                elif (by[n] - line_y) * 2 >= style_line_h(rst) or (line_y - by[n]) * 2 >= style_line_h(rst):
+                    return PositionOffsetResult(bx: bx, by: by)
+                units.push(n)
+        elif nst.display == "inline" and nst.unicode_bidi == "normal" and nodes[n].tag != "bdi" and not attr_present(nodes[n].attrs_raw, "dir") and not grid_item_is_replaced(nodes[n]) and not form_control_tag(nodes[n].tag):
+            boxes.push(n)
+            var kc = child_index.first_child[n]
+            while kc >= 0:  # cpu-lane-loop-ok: pushes ONE plain inline box's children; bound is its child count
+                stack.push(kc)
+                kc = child_index.next_sibling[kc]
+        else:
+            units.push(n)
+    if units.len() < 2:
+        return PositionOffsetResult(bx: bx, by: by)
+    # Every piece is mirrored with its OWN exact extent in milli-px, about
+    # the extent of all of them: a run from `bx * 1000 + pen_origin_milli`
+    # over `bw * 1000 + inline_item_width_err_milli` (its whole-px `bw` is a
+    # ceil), an isolating subtree over its margin box. The plain boxes
+    # between them are mirrored about the same extent over their margin
+    # boxes, so a padded `<b>` keeps its text inside its padding (Chrome 159:
+    # `<bdo dir=rtl>ab<b style="padding:0 10px">cd</b>ef</bdo>` paints `dc`
+    # 10 px inside the box on both sides).
+    val pen_n = g_text_pen_origin_milli.len().to_i32()
+    var lefts: [i64] = []
+    var widths: [i64] = []
+    for u in units:
+        if nodes[u].tag == "#text":
+            val pen: i64 = if u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
+            val err = inline_item_width_err_milli(nodes, styles, child_index, u, bw, wrap_starts)
+            lefts.push((bx[u] as i64) * 1000 + pen)
+            widths.push((bw[u] as i64) * 1000 + (if err != INLINE_PEN_ERR_UNKNOWN: err else: 0))
+        else:
+            val ust = styles[u]
+            lefts.push(((bx[u] - ust.margin_l) as i64) * 1000)
+            widths.push(((bw[u] + ust.margin_l + ust.margin_r) as i64) * 1000)
+    var lo = lefts[0]
+    var hi = lefts[0] + widths[0]
+    var q = 0
+    while q < units.len():  # cpu-lane-loop-ok: bounds ONE override box's pieces; bound is its piece count
+        if lefts[q] < lo:
+            lo = lefts[q]
+        if lefts[q] + widths[q] > hi:
+            hi = lefts[q] + widths[q]
+        q = q + 1
+    for b in boxes:
+        val bst = styles[b]
+        val b_lo = ((bx[b] - bst.margin_l) as i64) * 1000
+        val b_hi = ((bx[b] + bw[b] + bst.margin_r) as i64) * 1000
+        if b_lo < lo:
+            lo = b_lo
+        if b_hi > hi:
+            hi = b_hi
+    var out_bx = bx
+    var out_by = by
+    q = 0
+    while q < units.len():  # cpu-lane-loop-ok: moves ONE override box's pieces; bound is its piece count
+        val u = units[q]
+        val dx_milli = lo + hi - widths[q] - 2 * lefts[q]
+        val dx_px = (if dx_milli >= 0: (dx_milli + 500) / 1000 else: -((500 - dx_milli) / 1000)) as i32
+        val moved = offset_layout_subtree(child_index, u, dx_px, 0, out_bx, out_by)
+        out_bx = moved.bx
+        out_by = moved.by
+        if nodes[u].tag == "#text":
+            val pen: i64 = if u < pen_n: g_text_pen_origin_milli[u] as i64 else: 0
+            text_pen_origin_record(nodes.len() as i32, u, (pen + dx_milli - (dx_px as i64) * 1000) as i32)
+        q = q + 1
+    for b in boxes:
+        val bst = styles[b]
+        val new_left_milli = lo + hi - ((bx[b] + bw[b] + bst.margin_r) as i64) * 1000
+        out_bx[b] = (if new_left_milli >= 0: (new_left_milli + 500) / 1000 else: -((500 - new_left_milli) / 1000)) as i32 + bst.margin_l
+    PositionOffsetResult(bx: out_bx, by: out_by)
+
 
 # @allow(primitive_api): internal sibling-module layout pass over flat i32 box coordinate arrays
 pub fn web_html_layout_tree(nodes: [HNode], styles: [Style], child_index: HtmlChildIndex, i: i32, x: i32, y: i32, w: i32, viewport_w: i32, viewport_h: i32, bx: [i32], by: [i32], bw: [i32], bh: [i32], wrap_starts: [[i32]], wrap_ends: [[i32]], intrinsic_widths: [i32]) -> LayoutResult:
@@ -3185,10 +3298,13 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
             out_bw[i] = out_bw[i] + table_inner_width - iw
         elif st.width_px <= 0 and auto_column_offsets.len() > 0:
             # width:auto table shrinks to fit its columns instead of filling
-            # the containing block.
+            # the containing block. A collapsed table's border box holds
+            # BOTH outer half-borders (Chrome 159: a 2 px collapsed cell
+            # border makes an 84.92 px table and caption), the same width
+            # `caption_w` below lays the caption out in.
             out_bw[i] = (
                 table_inner_width + st.pad_l + st.pad_r + border_x +
-                collapse_outer_x
+                collapse_outer_x + collapse_outer_r
             )
         var table_row_width = (
             table_grid_width +
@@ -6266,6 +6382,10 @@ fn layout_with_style_flow(nodes: [HNode], styles: [Style], child_index: HtmlChil
                 out_wrap_starts = child.wrap_starts
                 out_wrap_ends = child.wrap_ends
                 out_intrinsic_widths = child.intrinsic_widths
+                if nodes[c].tag != "#text" and cst.direction_rtl and cst.display == "inline" and (cst.unicode_bidi == "bidi-override" or cst.unicode_bidi == "isolate-override"):
+                    val bidi_reordered = bidi_override_inline_reorder(nodes, styles, child_index, c, out_bx, out_by, out_bw, out_wrap_starts)
+                    out_bx = bidi_reordered.bx
+                    out_by = bidi_reordered.by
                 # What this box adds to the line height: its own box, except a
                 # one-line inline element with negative leading (below).
                 var inline_line_part_h = -1

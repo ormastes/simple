@@ -8,6 +8,7 @@ use std.common.ui.ui_frame_clock.{FrameClock}
 use std.nogc_sync_mut.ui.host_frame_clock.{default_frame_clock}
 use common.ui.glyph_bitmap_5x7.{glyph_row_bits, glyph_index_for_char_code}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundation.{spaced_advances_milli, decl_get, parse_int, HNODE_ATTR_HREF_BIT, font_milli_of, web_font_style_trace_enabled, web_hide_scrollbars_enabled}
+use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{bidi_cp_is_rtl, bidi_cp_is_neutral, apply_text_transform_for_paint, bidi_visual_text_for_style}
 use std.gc_async_mut.gpu.browser_engine.form_control_chrome.{CHROME_FRAME_FIELD, CHROME_FRAME_BUTTON, CHROME_FRAME_FIELD_DISABLED, CHROME_FRAME_BUTTON_DISABLED}
 
 # Chrome 159 system colours of a DISABLED control (light scheme), as the CSS a
@@ -187,22 +188,6 @@ fn presentational_size_px(node: HNode, raw: text) -> text:
         if plain and dots == 1 and not raw.starts_with(".") and not raw.ends_with("."):
             return raw + "px"
     parse_int(raw).to_text() + "px"
-
-# Strong right-to-left codepoints (UAX #9 bidi class R / AL): Hebrew, Arabic,
-# Syriac, Thaana, NKo, Samaritan, Mandaic, their presentation forms, and the
-# supplementary RTL blocks.
-fn bidi_cp_is_rtl(cp: i64) -> bool:
-    (cp >= 0x0590 and cp <= 0x08FF) or (cp >= 0xFB1D and cp <= 0xFDFF) or
-        (cp >= 0xFE70 and cp <= 0xFEFF) or (cp >= 0x10800 and cp <= 0x10FFF) or
-        (cp >= 0x1E800 and cp <= 0x1EFFF)
-
-# No strong direction: ASCII spaces and punctuation, Latin-1 punctuation and
-# signs, General Punctuation (incl. U+2022). Letters and digits are strong.
-fn bidi_cp_is_neutral(cp: i64) -> bool:
-    if cp < 0x80:
-        val alnum = (cp >= 48 and cp <= 57) or (cp >= 65 and cp <= 90) or (cp >= 97 and cp <= 122)
-        return not alnum
-    (cp >= 0xA0 and cp <= 0xBF) or cp == 0xD7 or cp == 0xF7 or (cp >= 0x2000 and cp <= 0x206F)
 
 # HTML 3.2.6.1: `dir=auto` skips descendant subtrees rooted at <bdi>, <script>,
 # <style>, <textarea>, or any element carrying an explicit valid `dir` attribute
@@ -1196,14 +1181,32 @@ fn compute_styles_with_material(nodes: [HNode], rules: Rules, child_index: HtmlC
         # author rules, or non-leaf descendants; skip selector matching, 4x writing-mode/
         # display/overflow probing, WM material scanning, and 75-field inherit digests.
         val is_text_node = nd.tag == "#text"
-        # `unicode-bidi` is not inherited, but a #text run IS the content of
-        # its parent's inline box, so an override there (`<bdo>`,
-        # `bidi-override`, `isolate-override`) reorders this run. Painters read
-        # the run's own style, so carry the parent's override onto it.
+        # `unicode-bidi` is not inherited, but a #text run IS content of the
+        # inline boxes around it, so an override on the nearest one that has
+        # one (`<bdo>`, `bidi-override`, `isolate-override`) reorders this
+        # run: Chrome paints `<bdo dir=rtl>ab<b>cd</b>ef</bdo>` as `fedcba`.
+        # Painters read the run's own style, so carry that override onto it,
+        # with the override box's direction: the override sets the embedding
+        # direction for everything it reaches. The walk goes up through plain
+        # inline boxes (`unicode-bidi: normal`, including one that only sets
+        # CSS `direction` -- Chrome reverses `mi` in
+        # `<bdo dir=rtl>ab<span style="direction:ltr">mi</span>ef</bdo>`); any
+        # other `unicode-bidi`, a non-inline box, or an isolate the HTML UA
+        # sheet makes (`<bdi>`, any element with a `dir` attribute: Chrome
+        # keeps `<bdo dir=rtl>ab<span dir=rtl>mi</span>ef</bdo>` as `femiba`)
+        # ends it. Ancestors' styles are final: styles are built in preorder.
         if is_text_node and nd.parent >= 0:
-            val parent_bidi = styles[nd.parent].unicode_bidi
-            if parent_bidi == "bidi-override" or parent_bidi == "isolate-override":
-                st.unicode_bidi = parent_bidi
+            var bidi_p = nd.parent
+            while bidi_p >= 0:  # cpu-lane-loop-ok: walks ONE #text run's inline ancestor chain; bound is the tree depth
+                val bidi_ub = styles[bidi_p].unicode_bidi
+                if bidi_ub == "bidi-override" or bidi_ub == "isolate-override":
+                    st.unicode_bidi = bidi_ub
+                    st.direction_rtl = styles[bidi_p].direction_rtl
+                    bidi_p = -1
+                elif bidi_ub != "normal" or styles[bidi_p].display != "inline" or nodes[bidi_p].tag == "bdi" or attr_present(nodes[bidi_p].attrs_raw, "dir"):
+                    bidi_p = -1
+                else:
+                    bidi_p = nodes[bidi_p].parent
         var empty_cells_hide = false
         var combined_decls = ""
         var combined_important_decls = ""

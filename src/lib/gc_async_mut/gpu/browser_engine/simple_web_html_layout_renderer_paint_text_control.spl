@@ -16,7 +16,7 @@ use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_foundati
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_style.{Style}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_layout_text.{style_text_advance, style_space_advance, style_text_line_advance_width, text_line_aligned_x}
 use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_primitives.{ClipRect, clip_intersect, web_glyph_scale}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer_paint_gradients_text.{apply_text_transform_for_paint, bidi_visual_text_for_rtl, text_has_rtl_strong}
+use std.gc_async_mut.gpu.browser_engine.simple_web_bidi_text.{apply_text_transform_for_paint, bidi_visual_text_for_style, text_has_rtl_strong}
 use std.common.encoding.utf8.{text_codepoint_len, text_is_valid_utf8, utf8_seq_len}
 use std.common.web.browser_renderer_protocol.{BrowserTextInputOverlay}
 use std.nogc_sync_mut.text_layout.font_provider.{browser_font_family_for_style}
@@ -206,19 +206,18 @@ pub fn input_text_visual_map(nd: HNode, st: Style) -> InputTextVisualMap:
         INPUT_PASSWORD_MASK_GLYPH.repeat(source_boundaries.len() - 1)
     else:
         apply_text_transform_for_paint(source, st.text_transform)
-    val display_text = if st.direction_rtl:
-        bidi_visual_text_for_rtl(transformed)
-    else:
-        transformed
+    val display_text = bidi_visual_text_for_style(transformed, st.direction_rtl, st.unicode_bidi)
     val advance = input_text_glyph_advance(nd, st)
     val space_advance = style_space_advance(st)
     val total_width = style_text_line_advance_width(
         transformed, 0, transformed.byte_len(), st, advance, space_advance
     )
-    # Carets mirror only for right-to-left text. A Latin/digit value keeps its
-    # logical order under direction:rtl (Chrome 159), so its source
-    # boundaries ascend left to right exactly as in ltr.
-    val mirrored = st.direction_rtl and text_has_rtl_strong(transformed)
+    # Carets mirror for RTL-strong runs and for explicit bidi overrides under
+    # direction:rtl (`bidi-override` / `isolate-override` reverse every codepoint).
+    # A plain Latin/digit value under direction:rtl keeps its logical order
+    # (Chrome 159), so its source boundaries ascend left to right as in ltr.
+    val has_rtl_override = st.unicode_bidi == "bidi-override" or st.unicode_bidi == "isolate-override"
+    val mirrored = st.direction_rtl and (text_has_rtl_strong(transformed) or has_rtl_override)
     var boundary_x_px: [i32] = []
     var boundary_index = 0
     while boundary_index < source_boundaries.len():
@@ -298,10 +297,7 @@ pub fn input_text_paint_plan(nd: HNode, st: Style, x: i32, y: i32, w: i32, h: i3
     val transformed_text = apply_text_transform_for_paint(
         raw_text, st.text_transform
     )
-    val text_value = if st.direction_rtl:
-        bidi_visual_text_for_rtl(transformed_text)
-    else:
-        transformed_text
+    val text_value = bidi_visual_text_for_style(transformed_text, st.direction_rtl, st.unicode_bidi)
     val content_x = x + st.border_l + st.pad_l
     val content_y = y + st.border_t + st.pad_t
     val content_w = w - st.border_l - st.border_r - st.pad_l - st.pad_r

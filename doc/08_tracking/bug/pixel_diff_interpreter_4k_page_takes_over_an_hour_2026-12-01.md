@@ -1,6 +1,6 @@
 # The pure-Simple pixel differ takes over an hour per 4K page in interpreter mode
 
-- Status: open (P2, perf), found 2026-12-01 on Linux aarch64 (NVIDIA GB10 host).
+- **Status:** OPEN (P2) — perf, found 2026-12-01 on Linux aarch64 (NVIDIA GB10 host).
 - Binary: interim seed `/home/yoon/.cache/simple-interim-seed/f43f68c218e/simple`,
   run with `SIMPLE_EXECUTION_MODE=interpreter`.
 - Ran from: release/1.0.0 at `bfec7a07140`.

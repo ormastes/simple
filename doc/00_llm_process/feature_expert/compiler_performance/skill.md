@@ -218,5 +218,47 @@ read receipts, never run a benchmark themselves, and are red with
     across runs, so the hello profile gives each run a fresh cache dir.
   - Ms-scale workloads swing about 2x at load 10-17. Rerun once before treating
     a small excess as a regression.
+  - **big.LITTLE placement.** The host has ten 3.9 GHz and ten 2.8 GHz cores.
+    Unpinned, json_parse_serialize is bimodal (22 ms and 37-40 ms from one
+    binary): the "23.3 -> 39.3 ms regression" of 2026-12-01 was placement.
+    A/B a small change under `taskset -c 15-19` on both sides, and quote the
+    unpinned suite number separately.
+  - **A failed runtime compile still links.** `compile --native` rebuilds the C
+    runtime from cwd-relative `src/runtime` into `build/simple-core/`; when a
+    source no longer compiles it prints the error and links the previous
+    archive, and `run_suite.shs` discards that output. Delete
+    `build/simple-core`, grep the build log for `error`, and record the
+    archive sha with every "after" number.
+  - **Sampling without perf.** `--no-strip` keeps symbols. A gdb Python script
+    that runs the program as its child and sends it SIGINT every 1 ms gives
+    about 60 stacks per 25 ms run; loop it over 60 runs. Do not lengthen the
+    workload instead: 1000 json rounds grow the immortal registry to millions
+    of entries and the profile becomes cache misses the real run never has.
+    `strace -f -c` found the tcp gap (128,003 one-byte reads) in one command.
   - Never edit a harness `.shs` while a run of it is in flight: sh reads the
     script lazily, and a mid-run edit corrupted the tail of one run.
+
+## Native allocation cost in stdlib hot paths (2026-12-01)
+
+On the C runtime every tuple, string, array and dict is two `calloc`s plus an
+immortal-registry insert, and every later runtime call on it pays a registry
+membership probe. gdb samples of json_parse_serialize: 42% allocating and
+registering, 25% membership probes. Until objects can be reclaimed or stored
+unboxed, the stdlib lever is fewer objects:
+
+- a module-level `val` tuple is built once per process, natively and in the
+  interpreter; push it instead of a fresh tuple per loop iteration (tuples
+  are immutable). The JSON tokenizer went from 3004 to 1393 objects per
+  payload;
+- return one `i64` code from a private helper instead of a small tuple;
+- build a string with one `join` over pieces, not a chain of `+`.
+
+`extern fn rt_heap_alloc_count() -> i64` read before and after a call gives a
+deterministic object count in a native binary. Pin that, not a ms-scale wall
+time: `test/05_perf/cross_language_suite/workloads/json_parse_serialize/alloc_probe.spl`
+is the pattern (limits in its header, exit 1 on a miss).
+
+The suite's unpinned p50 cannot resolve a 30% change on a ms-scale workload on
+this host: the patched JSON binary measured 16.9 / 27.2 / 27.5 / 28.1 / 28.4 ms
+across five receipts and the unpatched one 23.6 / 42.4 ms. Report the pinned
+A/B (`taskset -c 19`, alternating order) next to the suite number.
