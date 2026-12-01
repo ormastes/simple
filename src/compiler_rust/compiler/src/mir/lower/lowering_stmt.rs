@@ -1417,6 +1417,10 @@ impl<'a> MirLowerer<'a> {
                 // Emit deferred blocks in LIFO order before returning
                 self.emit_deferred_blocks(contract)?;
 
+                // S2: the return value is computed; free the proven-unique
+                // array locals this edge leaves.
+                self.emit_exit_array_releases(stmt)?;
+
                 // Emit drop instructions for all locals before returning
                 // This ensures proper cleanup in LIFO order (Rust-level memory safety)
                 self.emit_function_drops()?;
@@ -2024,6 +2028,7 @@ impl<'a> MirLowerer<'a> {
 
                 // Emit deferred blocks before breaking out of loop
                 self.emit_deferred_blocks(contract)?;
+                self.emit_exit_array_releases(stmt)?;
 
                 self.with_func(|func, current_block| {
                     let block = func.block_mut(current_block).unwrap();
@@ -2045,6 +2050,7 @@ impl<'a> MirLowerer<'a> {
 
                 // Emit deferred blocks before continuing loop
                 self.emit_deferred_blocks(contract)?;
+                self.emit_exit_array_releases(stmt)?;
 
                 self.with_func(|func, current_block| {
                     let block = func.block_mut(current_block).unwrap();
@@ -2819,25 +2825,55 @@ impl<'a> MirLowerer<'a> {
             let Some(ty) = self.block_release_ready.get(&local_index).copied() else {
                 continue;
             };
-            self.with_func(|func, current_block| {
-                let addr = func.new_vreg();
-                let value = func.new_vreg();
-                let block = func.block_mut(current_block).unwrap();
-                block.instructions.push(MirInst::LocalAddr {
-                    dest: addr,
-                    local_index,
+            self.emit_array_release_of_local(local_index, ty)?;
+        }
+        Ok(())
+    }
+
+    fn emit_array_release_of_local(&mut self, local_index: usize, ty: TypeId) -> MirLowerResult<()> {
+        self.with_func(|func, current_block| {
+            let addr = func.new_vreg();
+            let value = func.new_vreg();
+            let block = func.block_mut(current_block).unwrap();
+            block.instructions.push(MirInst::LocalAddr {
+                dest: addr,
+                local_index,
+            });
+            block.instructions.push(MirInst::Load { dest: value, addr, ty });
+            if ty == TypeId::STRING {
+                block.instructions.push(MirInst::Drop { value, ty });
+            } else {
+                block.instructions.push(MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name("rt_array_free"),
+                    args: vec![value],
                 });
-                block.instructions.push(MirInst::Load { dest: value, addr, ty });
-                if ty == TypeId::STRING {
-                    block.instructions.push(MirInst::Drop { value, ty });
-                } else {
-                    block.instructions.push(MirInst::Call {
-                        dest: None,
-                        target: CallTarget::from_name("rt_array_free"),
-                        args: vec![value],
-                    });
-                }
-            })?;
+            }
+        })
+    }
+
+    /// S2 exit-edge release: `stmt` is a `return` / `break` / `continue`
+    /// about to jump. Frees the proven-unique locals the analysis attributed
+    /// to this exact statement (`exit_release_locals`: declared before it in
+    /// a statement list the jump leaves) whose `Let` stored a fresh buffer
+    /// (`block_release_ready`). Any value the exit carries is already
+    /// computed, and it is never one of these arrays.
+    fn emit_exit_array_releases(&mut self, stmt: &HirStmt) -> MirLowerResult<()> {
+        if !self.block_array_release || self.block_release_ready.is_empty() {
+            return Ok(());
+        }
+        let key = stmt as *const HirStmt as usize;
+        let Some(locals) = self.array_move_sites.exit_release_locals.get(&key).cloned() else {
+            return Ok(());
+        };
+        for local_index in locals {
+            if !self.array_move_sites.block_release_locals.contains(&local_index) {
+                continue;
+            }
+            let Some(ty) = self.block_release_ready.get(&local_index).copied() else {
+                continue;
+            };
+            self.emit_array_release_of_local(local_index, ty)?;
         }
         Ok(())
     }

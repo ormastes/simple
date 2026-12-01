@@ -62,6 +62,7 @@ use std.gpu.engine2d.backend_emu.{
     emu_draw_image_transform,
     emu_draw_rect_blend_mode
 }
+use std.nogc_sync_mut.gpu.engine2d.sffi_dispatch.{gpu_sffi_uses_interpreter_array_abi}
 use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{
     vulkan_sffi_is_available,
     vulkan_sffi_alloc_buffer, vulkan_sffi_free_buffer,
@@ -1189,6 +1190,41 @@ impl RenderBackend for VulkanBackend:
             (not self.completion_unknown or self.d_framebuffer <= 0) and
             (self.d_framebuffer <= 0 or self.host_mirror_frame_fresh))
 
+    # Host-mirror ownership (one rule for every readback this backend returns):
+    # `host_buf` is PRIVATE to the backend, and the pixels of an
+    # `Engine2DReadback` belong to the CALLER. Callers keep frames across
+    # frames (GUI content caches, web compare, the IDE frame, specs holding an
+    # oracle) and may release them, so the mirror and a returned frame must
+    # never be one array. The interpreter binds an array by value, so there a
+    # plain bind is already a private copy and costs nothing. Compiled lanes
+    # bind a returned field by REFERENCE and lower a field store to a full
+    # `rt_array_copy` into a fresh array whose previous target is never freed
+    # (one leaked frame and 4-490 ms per 3840x2160 readback), so they go
+    # through one native slot copy instead, in both directions.
+    # doc/08_tracking/bug/vulkan_readback_host_mirror_copy_dominates_4k_2026-12-01.md
+    me _store_host_mirror(pixels: [u32]) -> bool:
+        """Make the private mirror hold `pixels` (a full surface) without
+        sharing the array with its owner. False leaves the mirror unusable."""
+        val total = self.w * self.h
+        if pixels.len() != total:
+            return false
+        if gpu_sffi_uses_interpreter_array_abi():
+            self.host_buf = pixels
+            return true
+        if self.host_buf.len() != total:
+            self.host_buf = [0u32; total]
+        vulkan_sffi_copy_u32_into(self.host_buf, pixels, total)
+
+    me _mirror_pixels_for_caller() -> [u32]:
+        """The mirror's pixels as an array the caller owns; [] on failure."""
+        if gpu_sffi_uses_interpreter_array_abi():
+            return self.host_buf
+        val total = self.w * self.h
+        var copy: [u32] = [0u32; total]
+        if self.host_buf.len() != total or not vulkan_sffi_copy_u32_into(copy, self.host_buf, total):
+            return []
+        copy
+
     me _readback_cpu_fallback_host() -> Engine2DReadback:
         val total = self.w * self.h
         var copy: [u32] = [0u32; total]
@@ -1242,7 +1278,9 @@ impl RenderBackend for VulkanBackend:
             if vulkan_sffi_readback_u32_into(device_buf, self.d_framebuffer, total, 0) < 0:
                 self._mark_readback_length_failed()
                 return false
-            self.host_buf = device_buf
+            if not self._store_host_mirror(device_buf):
+                self._mark_readback_length_failed()
+                return false
             self.host_mirror_valid = true
             self.host_mirror_frame_fresh = true
             self.dirty = false
@@ -2261,10 +2299,9 @@ impl RenderBackend for VulkanBackend:
                 val fb_size = _i64(self.w) * _i64(self.h) * 4
                 val fb_bytes = vulkan_sffi_read_buffer_bytes(self.d_framebuffer, fb_size, 0)
                 val refreshed = _bytes_to_pixel_array(fb_bytes, self.w * self.h)
-                if refreshed.len() != self.w * self.h:
+                if not self._store_host_mirror(refreshed):
                     self._mark_readback_length_failed()
                     return
-                self.host_buf = refreshed
                 self.host_mirror_valid = true
                 self.host_mirror_frame_fresh = true
 
@@ -3001,20 +3038,22 @@ impl RenderBackend for VulkanBackend:
                     self.host_mirror_frame_fresh = true
                     self.readback_frame_bytes = self.present_readback_bytes
                     self.readback_frame_rects = self.present_readback_rect_count
+                    val staged_px = self._mirror_pixels_for_caller()
+                    if staged_px.len() != self.w * self.h:
+                        return engine2d_readback([], "readback_failed")
                     if self.cpu_fallback_used:
-                        return engine2d_readback(self.host_buf, "cpu_fallback")
+                        return engine2d_readback(staged_px, "cpu_fallback")
                     return Engine2DReadback(
-                        pixels: self.host_buf, source: "device_readback",
+                        pixels: staged_px, source: "device_readback",
                         backend_handle: self.d_framebuffer,
                         device_identity: self.session.device,
-                        pixel_count: self.host_buf.len().to_i64(),
+                        pixel_count: staged_px.len().to_i64(),
                         checksum: self.last_host_checksum)
             # Damage-scoped route NEXT: when a valid mirror from the previous
             # frame survives and this frame's draw calls named a sub-rect, only
-            # that rect is re-downloaded. The mirror and the returned pixels
-            # share one array here exactly as the full arm below does (F8's
-            # readback/present/readback spec pins that consumers treat a
-            # readback as read-only), so no full-surface copy is needed.
+            # that rect is re-downloaded into the mirror, and the caller gets
+            # its own pixels (`_mirror_pixels_for_caller`): free on the
+            # interpreter, which is the only lane this route runs on today.
             if self._refresh_host_frame_damage():
                 # Deliberately does NOT clear `dirty` or the frame union, so
                 # present() reaches the same `host_mirror_frame_fresh` dedup arm
@@ -3024,13 +3063,16 @@ impl RenderBackend for VulkanBackend:
                 self.host_mirror_frame_fresh = true
                 self.readback_frame_bytes = self.damage_rect_px * 4
                 self.readback_frame_rects = 1
+                val damage_px = self._mirror_pixels_for_caller()
+                if damage_px.len() != self.w * self.h:
+                    return engine2d_readback([], "readback_failed")
                 if self.cpu_fallback_used:
-                    return engine2d_readback(self.host_buf, "cpu_fallback")
+                    return engine2d_readback(damage_px, "cpu_fallback")
                 return Engine2DReadback(
-                    pixels: self.host_buf, source: "device_readback",
+                    pixels: damage_px, source: "device_readback",
                     backend_handle: self.d_framebuffer,
                     device_identity: self.session.device,
-                    pixel_count: self.host_buf.len().to_i64(),
+                    pixel_count: damage_px.len().to_i64(),
                     checksum: self.last_host_checksum)
             # Fill a local buffer in place; see _refresh_host_full for why the
             # destination is passed in rather than returned in a tuple.
@@ -3053,12 +3095,13 @@ impl RenderBackend for VulkanBackend:
             # Seed the host mirror from the download that just happened. Before
             # this, an offscreen frame that read pixels and then presented paid
             # for the SAME surface twice -- 48% of a 900x760 web frame -- to
-            # refresh a mirror no offscreen caller reads. The mirror and this
-            # readback share one array: every mirror writer rebinds or writes
-            # through `self.host_buf`, and a readback's pixels are read-only to
-            # its consumers (pinned by the readback/present/readback spec).
-            if pixels.len() == self.w * self.h:
-                self.host_buf = pixels
+            # refresh a mirror no offscreen caller reads. `pixels` stays the
+            # caller's; the mirror takes its own copy (`_store_host_mirror`).
+            if not self._store_host_mirror(pixels):
+                # No mirror for this frame: present() downloads it itself.
+                self.host_mirror_valid = false
+                self.host_mirror_frame_fresh = false
+            else:
                 self.host_mirror_valid = true
                 self.last_host_checksum = checksum
                 self.host_mirror_frame_fresh = true

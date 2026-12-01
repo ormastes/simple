@@ -52,6 +52,13 @@ pub(crate) struct ArrayMoveSites {
     /// `Analysis::block_release_locals`; lowering additionally requires
     /// that it stored a fresh buffer raw into the slot.
     pub block_release_locals: HashSet<usize>,
+    /// S2 exit-edge release: for a `return` / `break` / `continue` statement
+    /// (keyed by its address in the analysed function body), the
+    /// `block_release_locals` whose declaration lexically dominates it and
+    /// whose statement list the exit leaves. Lowering frees those before the
+    /// jump. A statement that is not a key releases nothing (a leak on that
+    /// edge, never a wrong free).
+    pub exit_release_locals: HashMap<usize, Vec<usize>>,
     /// Uniquely-owned `String` locals whose writes are all literals or fresh
     /// concatenations and never escape; non-self-referential `Assign`s may
     /// drop the replaced value immediately after storing the new one.
@@ -199,6 +206,184 @@ struct Analysis<'a> {
     /// reachable from the field alone, so freeing it on overwrite is exact.
     release_bad: HashSet<usize>,
     poisoned: bool,
+    /// S2: which free-function parameters only borrow their array argument.
+    /// `None` (every lane but the JIT) disqualifies any call argument.
+    borrow: Option<&'a BorrowSummary>,
+}
+
+/// S2 callee summary: free functions whose array parameters are only
+/// BORROWED -- read or written through scalar indexing, measured with `len`,
+/// or passed on to another borrowing parameter -- so the callee leaves no
+/// second holder behind and a caller may still release its private buffer.
+///
+/// Keyed by the bare function name. A name is present only when EVERY
+/// co-compiled definition of it qualifies with the same arity and parameter
+/// types: a direct call may bind to any of them (`$dupN` overload
+/// resolution, last-write-wins for identical signatures).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct BorrowSummary {
+    /// `Some(elem)` at a position: every definition declares that parameter
+    /// as an array of the scalar type `elem` and only borrows it. Keyed by
+    /// element because each `[T]` annotation registers its own `TypeId`.
+    params: HashMap<String, Vec<Option<TypeId>>>,
+}
+
+impl BorrowSummary {
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.params.contains_key(name)
+    }
+
+    fn param_borrows(&self, name: &str, pos: usize, nargs: usize, elem: TypeId) -> bool {
+        self.params
+            .get(name)
+            .is_some_and(|params| params.len() == nargs && params.get(pos) == Some(&Some(elem)))
+    }
+}
+
+/// Names a direct call can only reach through the plain `MirInst::Call`
+/// path of `lower_call_expr`: no method/enum qualification, no `$dupN`
+/// spelling, no option/result constructor.
+fn borrow_summary_name_ok(name: &str) -> bool {
+    !name.contains(['.', ':', '$']) && !matches!(name, "Some" | "None" | "Ok" | "Err")
+}
+
+/// A definition whose call is an ordinary synchronous call of exactly this
+/// body: not generic (never specialized), no injected parameters, no
+/// suspension, no contract or attribute that could wrap or defer it (the
+/// flatten-owner marker only records which module an import came from).
+fn borrow_summary_def_ok(func: &HirFunction) -> bool {
+    func.generic_params.is_empty()
+        && func.generic_bounds.is_empty()
+        && !func.inject
+        && !func.has_suspension
+        && !func.is_ghost
+        && func.contract.is_none()
+        && func
+            .attributes
+            .iter()
+            .all(|attr| attr.starts_with("__simple_flatten_module_owner__="))
+        && func.effects.is_empty()
+        && !is_module_init_function(&func.name)
+        && func.params.iter().all(|p| !p.inject)
+}
+
+/// Build the S2 callee summary for one co-compiled module. `excluded` names
+/// the functions lowering may dispatch some other way (externs, function
+/// values, compatibility aliases).
+pub(crate) fn compute_borrow_summary(
+    functions: &[HirFunction],
+    registry: Option<&TypeRegistry>,
+    type_value_kinds: &HashMap<String, bool>,
+    inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    excluded: &dyn Fn(&str) -> bool,
+) -> BorrowSummary {
+    let mut summary = BorrowSummary::default();
+    let Some(registry) = registry else {
+        return summary;
+    };
+    let scalar_array = |ty: TypeId| match registry.get(ty) {
+        Some(HirType::Array { element, .. }) if is_release_scalar(*element) => Some(*element),
+        _ => None,
+    };
+    let mut order: Vec<&str> = Vec::new();
+    let mut by_name: HashMap<&str, Vec<&HirFunction>> = HashMap::new();
+    for func in functions {
+        let defs = by_name.entry(func.name.as_str()).or_default();
+        if defs.is_empty() {
+            order.push(func.name.as_str());
+        }
+        defs.push(func);
+    }
+    // (function, parameter) -> the calls it passes that parameter on to.
+    let mut deps: HashMap<(&str, usize), Vec<(String, usize, usize)>> = HashMap::new();
+    for name in order {
+        let defs = &by_name[name];
+        if !borrow_summary_name_ok(name) || excluded(name) {
+            continue;
+        }
+        let mut params: Vec<Option<TypeId>> = defs[0].params.iter().map(|p| scalar_array(p.ty)).collect();
+        if params.iter().all(Option::is_none) {
+            continue;
+        }
+        for def in defs {
+            if !borrow_summary_def_ok(def)
+                || def.params.len() != params.len()
+                || def.params.iter().zip(&params).any(|(p, want)| want.is_some() && scalar_array(p.ty) != *want)
+            {
+                params.iter_mut().for_each(|p| *p = None);
+                break;
+            }
+            let mut a = Analysis {
+                registry,
+                inject_functions,
+                type_value_kinds,
+                nparams: def.params.len(),
+                local_tys: def.params.iter().chain(def.locals.iter()).map(|l| l.ty).collect(),
+                disqualified: HashSet::new(),
+                let_counts: HashMap::new(),
+                struct_arg_counts: HashMap::new(),
+                field_store_counts: HashMap::new(),
+                closure_locals: HashSet::new(),
+                handed_over: HashSet::new(),
+                release_bad: HashSet::new(),
+                poisoned: false,
+                borrow: None,
+            };
+            // `poisoned`: defer, generator, future, actor, yield, await.
+            a.scan_stmts(&def.body);
+            if a.poisoned {
+                params.iter_mut().for_each(|p| *p = None);
+                break;
+            }
+            let mut scan = ReleaseScan {
+                a: &a,
+                bad: HashSet::new(),
+                init_ok: HashSet::new(),
+                deps: Some(Vec::new()),
+            };
+            scan.stmts(&def.body);
+            for (idx, slot) in params.iter_mut().enumerate() {
+                if scan.bad.contains(&idx) || a.closure_locals.contains(&idx) {
+                    *slot = None;
+                }
+            }
+            for (idx, callee, pos, nargs) in scan.deps.unwrap_or_default() {
+                if idx < params.len() {
+                    deps.entry((name, idx)).or_default().push((callee, pos, nargs));
+                }
+            }
+        }
+        if params.iter().any(Option::is_some) {
+            summary.params.insert(name.to_string(), params);
+        }
+    }
+    // Greatest fixpoint: drop a parameter passed on to a parameter that is not
+    // (or no longer) borrowed. What remains reaches no keeping use through
+    // any chain of calls, recursion included.
+    loop {
+        let mut dropped: Vec<(&str, usize)> = Vec::new();
+        for ((name, idx), calls) in &deps {
+            let Some(Some(elem)) = summary.params.get(*name).and_then(|p| p.get(*idx)).copied() else {
+                continue;
+            };
+            if calls
+                .iter()
+                .any(|(callee, pos, nargs)| !summary.param_borrows(callee, *pos, *nargs, elem))
+            {
+                dropped.push((*name, *idx));
+            }
+        }
+        if dropped.is_empty() {
+            break;
+        }
+        for (name, idx) in dropped {
+            if let Some(params) = summary.params.get_mut(name) {
+                params[idx] = None;
+            }
+        }
+    }
+    summary.params.retain(|_, params| params.iter().any(Option::is_some));
+    summary
 }
 
 pub(crate) fn compute_array_move_sites(
@@ -206,6 +391,7 @@ pub(crate) fn compute_array_move_sites(
     registry: Option<&TypeRegistry>,
     type_value_kinds: &HashMap<String, bool>,
     inject_functions: &HashMap<String, Vec<(TypeId, Option<String>, bool)>>,
+    borrow: Option<&BorrowSummary>,
 ) -> ArrayMoveSites {
     let Some(registry) = registry else {
         return ArrayMoveSites::default();
@@ -230,6 +416,7 @@ pub(crate) fn compute_array_move_sites(
             handed_over: handed_over.clone(),
             release_bad: HashSet::new(),
             poisoned: false,
+            borrow,
         };
         // The body's trailing expression statement is the implicit return value.
         match func.body.split_last() {
@@ -264,7 +451,8 @@ pub(crate) fn compute_array_move_sites(
                 })
                 .collect();
             collect_take_sites(&a, &func.body, &mut sites);
-            sites.block_release_locals = a.block_release_locals(func, &sites.let_locals);
+            (sites.block_release_locals, sites.exit_release_locals) =
+                a.block_release_locals(func, &sites.let_locals);
             sites.string_overwrite_locals = a.string_overwrite_locals(func);
             return sites;
         }
@@ -1024,6 +1212,10 @@ impl<'a> Analysis<'a> {
 // The `owned` predicate above is a move-source predicate and stays true for
 // uses that leave a second holder (function result, struct-literal hand-over,
 // move source), so it is deliberately not reused here.
+//
+// Slice S2 (design section 5a) widens the allowlist by one mention -- the
+// local as an argument of a callee that only borrows it (`BorrowSummary`) --
+// and releases on `return` / `break` / `continue` too (`ExitReleaseWalk`).
 
 /// Element types whose arrays hold no heap values: a shallow free is exact.
 /// `F32`/`F64` and `U64` are excluded: a float or u64 entering an array is
@@ -1183,6 +1375,10 @@ struct ReleaseScan<'x, 'a> {
     bad: HashSet<usize>,
     /// Locals whose (single) `Let` initializer is a fresh literal or a place.
     init_ok: HashSet<usize>,
+    /// Summary mode (`compute_borrow_summary`): instead of consulting the
+    /// summary, record each array local passed as a direct-call argument as
+    /// `(local, callee, position, argument count)` and allow the mention.
+    deps: Option<Vec<(usize, String, usize, usize)>>,
 }
 
 impl StringReadScan for ReleaseScan<'_, '_> {
@@ -1223,6 +1419,22 @@ impl ReleaseScan<'_, '_> {
             Some(HirType::Array { element, .. }) if is_release_scalar(*element) => Some(*element),
             _ => None,
         }
+    }
+
+    /// S2: `Local(idx)` as argument `pos` of a direct call to `name` is an
+    /// allowed mention when the argument is the local at its declared
+    /// scalar-array type and every definition of `name` only borrows that
+    /// parameter (`BorrowSummary`).
+    fn borrowed_call_arg(&mut self, name: &str, pos: usize, nargs: usize, arg: &HirExpr, idx: usize) -> bool {
+        let ty = self.a.local_ty(idx);
+        let Some(elem) = self.scalar_array_elem(ty).filter(|_| arg.ty == ty) else {
+            return false;
+        };
+        if let Some(deps) = self.deps.as_mut() {
+            deps.push((idx, name.to_string(), pos, nargs));
+            return true;
+        }
+        self.a.borrow.is_some_and(|b| b.param_borrows(name, pos, nargs, elem))
     }
 
     fn stmts(&mut self, stmts: &[HirStmt]) {
@@ -1362,6 +1574,23 @@ impl ReleaseScan<'_, '_> {
                     self.expr(arg);
                 }
             }
+            // S2: a direct call may borrow an array local (see
+            // `borrowed_call_arg`); every other argument is scanned as usual.
+            HirExprKind::Call { func, args } => {
+                let callee = match &func.kind {
+                    HirExprKind::Global(name) => Some(name.as_str()),
+                    _ => None,
+                };
+                self.expr(func);
+                for (pos, arg) in args.iter().enumerate() {
+                    if let (Some(name), HirExprKind::Local(idx)) = (callee, &arg.kind) {
+                        if self.borrowed_call_arg(name, pos, args.len(), arg, *idx) {
+                            continue;
+                        }
+                    }
+                    self.expr(arg);
+                }
+            }
             HirExprKind::Lambda { .. }
             | HirExprKind::GeneratorCreate { .. }
             | HirExprKind::FutureCreate { .. }
@@ -1425,18 +1654,188 @@ fn expr_has_exit(e: &HirExpr) -> bool {
     }
 }
 
+/// S2 exit-edge release sites. Walks the statement lists the block-end
+/// release understands (`release_sites_in_stmts`: `if`/loop bodies and block
+/// expressions; never a lambda body, whose `return` leaves the lambda) with a
+/// stack of open lists, and records for each exit statement the released
+/// locals already declared in the lists that exit leaves:
+///
+/// - `return` (also the lowered form of `?`): every open list;
+/// - `break` / `continue`: the open lists up to and including the innermost
+///   loop body.
+///
+/// A local joins its list only after its own `Let` (initializer included) has
+/// been walked, so an exit that runs before the declaration never names it.
+struct ExitReleaseWalk<'x> {
+    released: &'x HashSet<usize>,
+    /// The array locals among `released` (strings never release on an exit).
+    exit_ok: &'x HashSet<usize>,
+    /// Open lists, innermost last: (is a loop body, released locals declared so far).
+    scopes: Vec<(bool, Vec<usize>)>,
+    exits: HashMap<usize, Vec<usize>>,
+    /// Locals in scope at an exit this walk cannot attribute to a loop.
+    denied: HashSet<usize>,
+}
+
+impl ExitReleaseWalk<'_> {
+    fn list(&mut self, stmts: &[HirStmt], loop_body: bool) {
+        self.scopes.push((loop_body, Vec::new()));
+        for stmt in stmts {
+            self.stmt(stmt);
+        }
+        self.scopes.pop();
+    }
+
+    fn record(&mut self, stmt: &HirStmt, loop_exit: bool) {
+        let mut locals = Vec::new();
+        let mut found_loop = false;
+        for (is_loop, declared) in self.scopes.iter().rev() {
+            locals.extend(declared.iter().copied());
+            if loop_exit && *is_loop {
+                found_loop = true;
+                break;
+            }
+        }
+        if loop_exit && !found_loop {
+            // A `break`/`continue` outside any walked loop body (a loop
+            // condition or iterable): which loop it leaves is not modelled.
+            self.denied.extend(locals);
+            return;
+        }
+        if !locals.is_empty() {
+            self.exits.insert(stmt as *const HirStmt as usize, locals);
+        }
+    }
+
+    /// A loop header (`while` condition, `for` iterable) runs outside the
+    /// loop's body list; a `break`/`continue` inside it is not attributed.
+    fn header(&mut self, e: &HirExpr) {
+        if expr_has_loop_exit(e) {
+            for (_, declared) in &self.scopes {
+                self.denied.extend(declared.iter().copied());
+            }
+        }
+        self.expr(e);
+    }
+
+    fn stmt(&mut self, stmt: &HirStmt) {
+        match stmt {
+            HirStmt::Return(value) => {
+                if let Some(value) = value {
+                    self.expr(value);
+                }
+                self.record(stmt, false);
+            }
+            HirStmt::Break | HirStmt::Continue => self.record(stmt, true),
+            HirStmt::Let { local_index, value, .. } => {
+                if let Some(value) = value {
+                    self.expr(value);
+                }
+                if self.released.contains(local_index) && self.exit_ok.contains(local_index) {
+                    if let Some((_, declared)) = self.scopes.last_mut() {
+                        declared.push(*local_index);
+                    }
+                }
+            }
+            HirStmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.expr(condition);
+                self.list(then_block, false);
+                if let Some(else_block) = else_block {
+                    self.list(else_block, false);
+                }
+            }
+            HirStmt::While { condition, body, .. } => {
+                self.header(condition);
+                self.list(body, true);
+            }
+            HirStmt::Loop { body, .. } => self.list(body, true),
+            HirStmt::For { iterable, body, .. } => {
+                self.header(iterable);
+                self.list(body, true);
+            }
+            // A function with `defer` is poisoned as a whole.
+            HirStmt::Defer { .. } => {}
+            _ => {
+                for e in stmt_direct_exprs(stmt) {
+                    self.expr(e);
+                }
+            }
+        }
+    }
+
+    fn expr(&mut self, e: &HirExpr) {
+        match &e.kind {
+            HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => self.list(stmts, false),
+            HirExprKind::Lambda { .. } => {}
+            _ => {
+                let mut children = Vec::new();
+                expr_children(e, &mut children);
+                for child in children {
+                    self.expr(child);
+                }
+            }
+        }
+    }
+}
+
+/// `break` / `continue` inside `e` that is not owned by a loop nested in `e`.
+fn expr_has_loop_exit(e: &HirExpr) -> bool {
+    match &e.kind {
+        HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
+            stmts.iter().any(stmt_has_loop_exit)
+        }
+        HirExprKind::Lambda { .. } => false,
+        _ => {
+            let mut children = Vec::new();
+            expr_children(e, &mut children);
+            children.into_iter().any(expr_has_loop_exit)
+        }
+    }
+}
+
+fn stmt_has_loop_exit(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Break | HirStmt::Continue => true,
+        HirStmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            expr_has_loop_exit(condition)
+                || then_block.iter().any(stmt_has_loop_exit)
+                || else_block.as_ref().is_some_and(|b| b.iter().any(stmt_has_loop_exit))
+        }
+        // A nested loop owns the exits of its body; its header is conservative.
+        HirStmt::While { condition, .. } => expr_has_loop_exit(condition),
+        HirStmt::For { iterable, .. } => expr_has_loop_exit(iterable),
+        HirStmt::Loop { .. } | HirStmt::Defer { .. } => false,
+        _ => stmt_direct_exprs(stmt).into_iter().any(expr_has_loop_exit),
+    }
+}
+
 impl Analysis<'_> {
     /// S1 result set: see the section comment above. `moved` are the `Let`s
     /// lowering turns into moves (their slot does not hold a private copy).
-    fn block_release_locals(&self, func: &HirFunction, moved: &HashSet<usize>) -> HashSet<usize> {
+    fn block_release_locals(
+        &self,
+        func: &HirFunction,
+        moved: &HashSet<usize>,
+    ) -> (HashSet<usize>, HashMap<usize, Vec<usize>>) {
         let mut out = HashSet::new();
         if is_module_init_function(&func.name) {
-            return out;
+            return (out, HashMap::new());
         }
         let mut scan = ReleaseScan {
             a: self,
             bad: HashSet::new(),
             init_ok: HashSet::new(),
+            deps: None,
         };
         scan.stmts(&func.body);
         let mut total: HashMap<usize, usize> = HashMap::new();
@@ -1459,10 +1858,37 @@ impl Analysis<'_> {
                     && self.let_counts.get(idx) == Some(&1)
             })
             .collect();
+        // Exit-edge release is an array rule; a string local keeps the S1
+        // rule (no early exit from its `Let` onward).
+        let exit_ok: HashSet<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|idx| self.local_ty(*idx) != TypeId::STRING)
+            .collect();
         if !candidates.is_empty() {
-            release_sites_in_stmts(&func.body, &candidates, &total, &mut out);
+            release_sites_in_stmts(&func.body, &candidates, &exit_ok, &total, &mut out);
         }
-        out
+        let mut exits = ExitReleaseWalk {
+            released: &out,
+            exit_ok: &exit_ok,
+            scopes: Vec::new(),
+            exits: HashMap::new(),
+            denied: HashSet::new(),
+        };
+        exits.list(&func.body, false);
+        let ExitReleaseWalk {
+            exits: mut exit_sites,
+            denied,
+            ..
+        } = exits;
+        if !denied.is_empty() {
+            out.retain(|idx| !denied.contains(idx));
+            for locals in exit_sites.values_mut() {
+                locals.retain(|idx| !denied.contains(idx));
+            }
+        }
+        exit_sites.retain(|_, locals| !locals.is_empty());
+        (out, exit_sites)
     }
 
     fn string_overwrite_locals(&self, func: &HirFunction) -> HashSet<usize> {
@@ -1698,10 +2124,13 @@ impl Analysis<'_> {
 }
 
 /// Keep the candidates whose every mention lies in the declaring statement
-/// list strictly after the `Let`, with no early exit from the `Let` onward.
+/// list strictly after the `Let`. Early exits from the `Let` onward are
+/// released on their own edge (`ExitReleaseWalk`) for the `exit_ok` locals
+/// and disqualify the others.
 fn release_sites_in_stmts(
     stmts: &[HirStmt],
     candidates: &HashSet<usize>,
+    exit_ok: &HashSet<usize>,
     total: &HashMap<usize, usize>,
     out: &mut HashSet<usize>,
 ) {
@@ -1718,7 +2147,9 @@ fn release_sites_in_stmts(
                 // initializer or any mention outside `stmts[i + 1..]` (an
                 // earlier statement of a loop body, a sibling list) breaks
                 // the equality.
-                if total.get(local_index) == Some(&(later + 1)) && !stmts[i..].iter().any(stmt_has_exit) {
+                if total.get(local_index) == Some(&(later + 1))
+                    && (exit_ok.contains(local_index) || !stmts[i..].iter().any(stmt_has_exit))
+                {
                     out.insert(*local_index);
                 }
             }
@@ -1727,18 +2158,18 @@ fn release_sites_in_stmts(
             HirStmt::If {
                 then_block, else_block, ..
             } => {
-                release_sites_in_stmts(then_block, candidates, total, out);
+                release_sites_in_stmts(then_block, candidates, exit_ok, total, out);
                 if let Some(else_block) = else_block {
-                    release_sites_in_stmts(else_block, candidates, total, out);
+                    release_sites_in_stmts(else_block, candidates, exit_ok, total, out);
                 }
             }
             HirStmt::While { body, .. } | HirStmt::Loop { body, .. } | HirStmt::For { body, .. } => {
-                release_sites_in_stmts(body, candidates, total, out)
+                release_sites_in_stmts(body, candidates, exit_ok, total, out)
             }
             _ => {}
         }
         for e in stmt_direct_exprs(stmt) {
-            release_sites_in_expr(e, candidates, total, out);
+            release_sites_in_expr(e, candidates, exit_ok, total, out);
         }
     }
 }
@@ -1746,19 +2177,20 @@ fn release_sites_in_stmts(
 fn release_sites_in_expr(
     e: &HirExpr,
     candidates: &HashSet<usize>,
+    exit_ok: &HashSet<usize>,
     total: &HashMap<usize, usize>,
     out: &mut HashSet<usize>,
 ) {
     match &e.kind {
         HirExprKind::Block(stmts) | HirExprKind::UnsafeBlock { statements: stmts, .. } => {
-            release_sites_in_stmts(stmts, candidates, total, out)
+            release_sites_in_stmts(stmts, candidates, exit_ok, total, out)
         }
         HirExprKind::Lambda { .. } => {}
         _ => {
             let mut children = Vec::new();
             expr_children(e, &mut children);
             for child in children {
-                release_sites_in_expr(child, candidates, total, out);
+                release_sites_in_expr(child, candidates, exit_ok, total, out);
             }
         }
     }

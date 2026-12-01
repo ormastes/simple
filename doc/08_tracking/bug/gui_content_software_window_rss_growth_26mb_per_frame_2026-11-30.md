@@ -130,6 +130,28 @@ Still open: ~1.1 MB/frame (~55 MB over 50 frames) is above the acceptance
 below; the residue is per-frame `UISession` + Draw IR + readback arrays under
 the same JIT reclamation gap (S2).
 
+## 2026-12-01: seed S2 measured (branch `work/seed-jit-s2-20261201`)
+
+Seed S2 (a copy passed to a borrowing callee, and early exits, are now
+released; see `2026-11-24_native_struct_array_field_read_leaks_copy.md`) was
+measured on the probe above, 50 frames, growth per frame over frames 5..49,
+base seed sha256 `b3286811f4c32916` against fixed seed `eeef8af92b54ff69`,
+both on the tree with the sfnt parsers folded back to `val blob = font.blob`:
+
+| path | base seed | fixed seed |
+|---|---|---|
+| one-shot (`gui_session_content_frame_selected`, `"software"`) | 29,638 KB/frame | 23,211 KB/frame |
+| retained (`GuiContentEngineCache.render_selected`), 3 runs each | 1,521 / 1,535 / 1,629 KB/frame | 947 / 1,260 / 1,326 KB/frame |
+
+The frame checksum sum of the retained run is identical on both seeds.
+
+So S2 removes the font-parser copies without the library workaround, and
+about a quarter of the retained path's residue. It does not close this bug:
+the one-shot path still holds what a dead engine struct owns, and the retained
+path still grows by about 1 MB per frame. Those are arrays held by a struct
+that dies, text and nested arrays, and arrays passed to methods, which S2 does
+not release (design stages S3 and S5).
+
 ## Not yet known
 
 Which allocation is retained. The candidates are the per-frame `UISession`/widget tree, the
