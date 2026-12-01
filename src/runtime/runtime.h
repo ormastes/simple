@@ -865,6 +865,8 @@ int64_t  rt_http_get(int64_t url);
 int64_t  rt_http_request(int64_t method, int64_t url, int64_t headers, int64_t body);
 int64_t  rt_http_request_v2(int64_t method, int64_t url, int64_t headers,
                             int64_t body, int64_t timeout_ms);
+int64_t  rt_win_https_get_bounded_v1(int64_t url, int64_t address, int64_t headers,
+                                    int64_t timeout_ms, int64_t max_body);
 int64_t  rt_http_download(int64_t url, int64_t output_path);
 int64_t  rt_io_tcp_socket_create(int64_t family);
 int64_t  rt_io_tcp_bind(int64_t addr);

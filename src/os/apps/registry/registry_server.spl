@@ -29,6 +29,7 @@ use os.tools.pkg.pkg_format.{
     spk_filename, pkg_arch_to_text, package_type_to_text
 }
 use os.tools.pkg.pkg_manifest.{PackageManifest, PackageVersion, parse_manifest, serialize_manifest}
+use os.apps.registry.registry_credentials.{registry_token_matches, persist_registry_token_record}
 use os.userlib.fs.{read_text, write_text, stat, readdir, mkdir}
 
 # === Server Configuration ===
@@ -255,15 +256,14 @@ impl RegistryServer:
         return latest
 
     fn _check_auth(token: text) -> Result<bool, text>:
-        """Validate an API token."""
-        if token == "":
-            return Result.Err("No token provided")
-        val tokens_content = read_text("{self.config.data_dir}/auth/tokens.sdn")
-        if tokens_content == "":
-            return Result.Err("No tokens configured")
-        if tokens_content.contains(token):
-            return Result.Ok(true)
-        return Result.Err("Invalid token")
+        """Validate an exact configured token record; any read/parse error refuses."""
+        val content = match read_text("{self.config.data_dir}/auth/tokens.sdn"):
+            case Ok(value): value
+            case Err(_): return Err("Registry credentials unavailable")
+        match registry_token_matches(content, token):
+            case Err(reason): Err(reason)
+            case Ok(true): Ok(true)
+            case Ok(false): Err("Invalid token")
 
 # === HTTP Request Handler ===
 
@@ -458,12 +458,20 @@ fn _cmd_start(config: RegistryConfig) -> i32:
     return 0
 
 fn _cmd_add_token(config: RegistryConfig, token: text) -> i32:
-    """Add an API token."""
+    """Add a complete token record and report success only after verified persistence."""
     val path = "{config.data_dir}/auth/tokens.sdn"
-    val existing = read_text(path)
-    write_text(path, existing + "{token}\n")
-    print "Token added."
-    return 0
+    val existing = match read_text(path):
+        case Ok(value): value
+        case Err(_):
+            print "Token not added: credential file unavailable; initialize the registry first."
+            return 1
+    match persist_registry_token_record(path, existing, token, write_text, read_text):
+        case Err(reason):
+            print "Token not added: {reason}"
+            return 1
+        case Ok(_):
+            print "Token configured."
+            return 0
 
 fn _cmd_reindex(config: RegistryConfig) -> i32:
     """Rebuild index from .spk files on disk."""

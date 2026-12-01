@@ -123,6 +123,7 @@ pub mod collections;
 pub mod lexer_sffi;
 pub mod tls13;
 pub mod net_tls_client;
+mod win_https_stream;
 pub mod i18n;
 pub mod native_sffi;
 pub mod package;
@@ -1646,6 +1647,10 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     );
     insert_simple!("rt_file_read_text_raw", file_io::rt_file_read_text_raw);
     insert_simple!(
+        "rt_file_open_under_root_read_v1",
+        file_io::rt_file_open_under_root_read_v1
+    );
+    insert_simple!(
         "rt_file_read_regular_no_follow_bounded_bytes",
         file_io::rt_file_read_regular_no_follow_bounded_bytes
     );
@@ -2864,6 +2869,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_value_as_bool", sffi_value::rt_value_as_bool_fn);
     insert_simple!("rt_value_as_float", sffi_value::rt_value_as_float_fn);
     insert_simple!("rt_value_as_int", sffi_value::rt_value_as_int_fn);
+    insert_simple!("rt_value_unbox_int", sffi_value::rt_value_unbox_int_fn);
     insert_simple!("rt_value_bool", sffi_value::rt_value_bool_fn);
     insert_simple!("rt_value_float", sffi_value::rt_value_float_fn);
     insert_simple!("rt_value_int", sffi_value::rt_value_int_fn);
@@ -3376,6 +3382,9 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     // (net_tls_client.rs). Falls back to the runtime's own refusing stubs
     // only when the build lacks the `runtime-tls` feature; never fakes
     // success. Replaced the old always-`-1` interpreter stubs 2026-08-16.
+    insert_simple!("rt_win_https_stream_open_v1", win_https_stream::open);
+    insert_simple!("rt_win_https_stream_read_v1", win_https_stream::read);
+    insert_simple!("rt_win_https_stream_close_v1", win_https_stream::close);
     insert_simple!("rt_tls_client_connect", net_tls_client::rt_tls_client_connect);
     insert_simple!(
         "rt_tls_client_connect_with_sni",

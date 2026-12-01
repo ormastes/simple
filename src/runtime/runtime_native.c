@@ -58,6 +58,7 @@ const volatile int rt_alloc_observer_native_owner_v1 = 1;
 #include <stdlib.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
+#include <gnu/libc-version.h>
 #endif
 #include <string.h>
 #include <limits.h>
@@ -16635,6 +16636,23 @@ static int64_t rt_http_v2_tuple(int64_t status,
     return tuple;
 }
 
+/* Runtime-tuple carrier shared by native Windows streaming and fail-closed
+ * non-Windows definitions. Payload is always a copied packed byte array. */
+static int64_t rt_win_stream_result_v1(int with_handle, int64_t handle,
+        const uint8_t* data, size_t length, const char* error) {
+    SplArray* bytes = rt_byte_array_new_len((uint64_t)length);
+    if (!bytes) return rt_core_nil();
+    RtCoreArray* array = rt_core_array_ptr(bytes);
+    if (length) memcpy(array->data, data, length);
+    int64_t tuple = rt_tuple_new(with_handle ? 3 : 2);
+    if (tuple == rt_core_nil()) return tuple;
+    int at = 0;
+    if (with_handle) rt_tuple_set(tuple, at++, rt_value_int(handle));
+    rt_tuple_set(tuple, at++, (int64_t)(uintptr_t)bytes);
+    rt_tuple_set(tuple, at, rt_string_new((const uint8_t*)error, strlen(error)));
+    return tuple;
+}
+
 static int64_t rt_http_download_tuple(int64_t status, uint64_t bytes, const char* error) {
     int64_t tuple = rt_tuple_new(3);
     if (tuple == rt_core_nil()) return rt_core_nil();
@@ -17056,9 +17074,10 @@ static int rt_http_headers_valid(RtCoreArray* headers) {
         (headers->len > 0 && !headers->data) || headers->len > 1024) return 0;
     uint64_t total_bytes = 0;
     for (int64_t i = 0; i < headers->len; i++) {
-        RtCoreString* header = rt_core_as_string(((int64_t*)headers->data)[i]);
+        RtCoreString* header = rt_core_as_string_or_data(((int64_t*)headers->data)[i]);
         const char* separator = header ? memchr(header->data, ':', header->len) : NULL;
         if (!header || !separator || separator == header->data ||
+            memchr(header->data, '\0', header->len) ||
             memchr(header->data, '\r', header->len) ||
             memchr(header->data, '\n', header->len)) return 0;
         if (header->len > 1024 * 1024 - total_bytes) return 0;
@@ -17172,7 +17191,7 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     free(query_target);
     if (ok && headers) {
         for (int64_t i = 0; i < headers->len; i++) {
-            RtCoreString* header = rt_core_as_string(((int64_t*)headers->data)[i]);
+            RtCoreString* header = rt_core_as_string_or_data(((int64_t*)headers->data)[i]);
             if (!header || memchr(header->data, '\r', header->len) || memchr(header->data, '\n', header->len)) continue;
             ok = rt_http_append(&request, &request_len, &request_cap, header->data, header->len) &&
                  rt_http_append(&request, &request_len, &request_cap, "\r\n", 2);
@@ -17336,21 +17355,6 @@ static void rt_http_win_error(DWORD code, char* error, size_t error_cap, const c
     }
 }
 
-/* WinHTTP's per-phase timeouts are not an overall deadline (measured: a
- * 500 ms receive timeout still blocked 3 s on loopback), so a timer-queue
- * watchdog closes the request handle at the deadline, which aborts the
- * blocked synchronous call. */
-typedef struct {
-    HINTERNET request;
-    volatile LONG fired;
-} RtHttpWinWatchdog;
-
-static VOID CALLBACK rt_http_win_watchdog_fire(PVOID context, BOOLEAN timer_fired) {
-    (void)timer_fired;
-    RtHttpWinWatchdog* dog = (RtHttpWinWatchdog*)context;
-    if (InterlockedExchange(&dog->fired, 1) == 0) WinHttpCloseHandle(dog->request);
-}
-
 static int rt_http_win_timeout(int64_t deadline_ms) {
     if (deadline_ms == 0) return 0; /* 0 = WinHTTP infinite for that phase */
     int64_t left = deadline_ms - rt_time_now_monotonic_ms();
@@ -17358,16 +17362,27 @@ static int rt_http_win_timeout(int64_t deadline_ms) {
     return left > INT_MAX ? INT_MAX : (int)left;
 }
 
+#include "platform/runtime_http_win_async_private.h"
+
 /* Same contract as the POSIX rt_http_perform: http:// (and https:// with
  * WinHTTP's default certificate validation, never relaxed), no redirect
- * following, 64 MiB body cap, exact binary bodies, overall deadline. */
-static int rt_http_perform(const char* method, const char* url, RtCoreArray* headers,
+ * following, caller-supplied limits, exact binary bodies, overall deadline. */
+typedef struct {
+    HINTERNET request;
+    SimpleHttpWinAsyncV1* owner;
+    int64_t deadline_ms;
+} SimpleHttpWinRetainedStreamV1;
+
+static int rt_http_win_perform_internal_v1(const char* method, const char* url, RtCoreArray* headers,
                            const uint8_t* body, size_t body_len, int64_t timeout_ms,
+                           size_t max_response_body, DWORD max_raw_header_bytes,
+                           const char* connect_address,
                            int64_t* status_out,
                            uint8_t** body_out, size_t* body_len_out,
                            uint8_t** reason_out, size_t* reason_len_out,
                            uint8_t** headers_out, size_t* headers_len_out,
-                           char* error, size_t error_cap) {
+                           char* error, size_t error_cap, SimpleHttpWinRetainedStreamV1* retained) {
+    if (retained) memset(retained, 0, sizeof(*retained));
     *status_out = -1; *body_out = NULL; *body_len_out = 0;
     if (reason_out) *reason_out = NULL;
     if (reason_len_out) *reason_len_out = 0;
@@ -17392,9 +17407,8 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
 
     int ok = 0;
     HINTERNET session = NULL, connect = NULL, request = NULL;
-    RtHttpWinWatchdog watchdog = {NULL, 0};
-    HANDLE watchdog_timer = NULL;
-    wchar_t *wurl = NULL, *wmethod = NULL, *whost = NULL, *wpath = NULL, *wheaders = NULL;
+    SimpleHttpWinAsyncV1* async_owner = NULL;
+    wchar_t *wurl = NULL, *wmethod = NULL, *whost = NULL, *wpath = NULL, *wheaders = NULL, *waddress = NULL;
     char* header_block = NULL; size_t header_block_len = 0, header_block_cap = 0;
     uint8_t* response = NULL;
     wchar_t* raw_headers = NULL;
@@ -17427,7 +17441,7 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
 
     if (headers) {
         for (int64_t i = 0; i < headers->len; i++) {
-            RtCoreString* header = rt_core_as_string(((int64_t*)headers->data)[i]);
+            RtCoreString* header = rt_core_as_string_or_data(((int64_t*)headers->data)[i]);
             if (!header || memchr(header->data, '\r', header->len) || memchr(header->data, '\n', header->len)) continue;
             if (!rt_http_append(&header_block, &header_block_len, &header_block_cap, header->data, header->len) ||
                 !rt_http_append(&header_block, &header_block_len, &header_block_cap, "\r\n", 2)) {
@@ -17442,7 +17456,7 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
 
     /* Direct connection, matching the POSIX socket provider (no implicit proxy). */
     session = WinHttpOpen(L"simple-runtime/1", WINHTTP_ACCESS_TYPE_NO_PROXY,
-                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC);
     if (!session) { rt_http_win_error(GetLastError(), error, error_cap, "HTTP session failed"); goto done; }
     {
         int t = rt_http_win_timeout(deadline_ms);
@@ -17454,34 +17468,66 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     request = WinHttpOpenRequest(connect, wmethod, wpath, NULL, WINHTTP_NO_REFERER,
                                  WINHTTP_DEFAULT_ACCEPT_TYPES, secure ? WINHTTP_FLAG_SECURE : 0);
     if (!request) { rt_http_win_error(GetLastError(), error, error_cap, "HTTP request failed"); goto done; }
+    if (connect_address) {
+        waddress = rt_http_win_wide(connect_address, strlen(connect_address));
+        if (!waddress) { snprintf(error, error_cap, "invalid HTTPS connection address"); goto done; }
+        if (wcscmp(whost, waddress) != 0) {
+#if defined(WINHTTP_OPTION_RESOLUTION_HOSTNAME)
+            DWORD bytes = (DWORD)((wcslen(waddress) + 1) * sizeof(wchar_t));
+            if (!WinHttpSetOption(request, WINHTTP_OPTION_RESOLUTION_HOSTNAME, waddress, bytes)) {
+                rt_http_win_error(GetLastError(), error, error_cap, "HTTPS connection address setup failed"); goto done;
+            }
+#else
+            snprintf(error, error_cap, "HTTPS connection address pinning is unavailable"); goto done;
+#endif
+        }
+        DWORD header_limit = 16384;
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE, &header_limit, sizeof(header_limit))) {
+            rt_http_win_error(GetLastError(), error, error_cap, "HTTPS header limit setup failed"); goto done;
+        }
+    }
     {
         DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         if (!WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy))) {
             rt_http_win_error(GetLastError(), error, error_cap, "HTTP redirect policy failed"); goto done;
         }
         DWORD no_cookies = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
-        (void)WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &no_cookies, sizeof(no_cookies));
+        if (!WinHttpSetOption(request, WINHTTP_OPTION_DISABLE_FEATURE, &no_cookies, sizeof(no_cookies)) && retained) {
+            rt_http_win_error(GetLastError(), error, error_cap, "HTTP authentication/cookie disable failed"); goto done;
+        }
         int t = rt_http_win_timeout(deadline_ms);
         if (t < 0) { snprintf(error, error_cap, "HTTP request timed out"); goto done; }
         if (t > 0 && !WinHttpSetTimeouts(request, t, t, t, t)) {
             rt_http_win_error(GetLastError(), error, error_cap, "HTTP timeout setup failed"); goto done;
         }
-        if (t > 0) {
-            watchdog.request = request;
-            if (!CreateTimerQueueTimer(&watchdog_timer, NULL, rt_http_win_watchdog_fire, &watchdog,
-                                       (DWORD)t, 0, WT_EXECUTEONLYONCE)) {
-                watchdog_timer = NULL;
-                snprintf(error, error_cap, "HTTP timeout setup failed"); goto done;
-            }
-        }
     }
-    if (!WinHttpSendRequest(request, wheaders ? wheaders : WINHTTP_NO_ADDITIONAL_HEADERS,
-                            wheaders ? (DWORD)-1L : 0,
-                            body_len ? (LPVOID)body : WINHTTP_NO_REQUEST_DATA,
-                            (DWORD)body_len, (DWORD)body_len, 0) ||
-        !WinHttpReceiveResponse(request, NULL)) {
+    async_owner = simple_http_win_async_new_v1(body, body_len, wheaders);
+    if (!async_owner) { snprintf(error, error_cap, "out of memory"); goto done; }
+    async_owner->session = session;
+    async_owner->connection = connect;
+    session = NULL; connect = NULL; /* retained until final request callback */
+    if (!simple_http_win_async_bind_v1(request, async_owner)) {
+        rt_http_win_error(GetLastError(), error, error_cap, "HTTP callback setup failed"); goto done;
+    }
+    if (deadline_ms && rt_http_win_timeout(deadline_ms) < 0) {
+        snprintf(error, error_cap, "HTTP request timed out"); goto done;
+    }
+    simple_http_win_async_begin_v1(async_owner, WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, 0);
+    if (!WinHttpSendRequest(request, async_owner->send_headers ? async_owner->send_headers : WINHTTP_NO_ADDITIONAL_HEADERS,
+                            async_owner->send_headers ? (DWORD)-1L : 0,
+                            body_len ? (LPVOID)async_owner->send_body : WINHTTP_NO_REQUEST_DATA,
+                            (DWORD)body_len, (DWORD)body_len, (DWORD_PTR)async_owner)) {
         rt_http_win_error(GetLastError(), error, error_cap, "HTTP request write failed"); goto done;
     }
+    if (!simple_http_win_async_wait_v1(async_owner, deadline_ms, error, error_cap)) goto done;
+    if (deadline_ms && rt_http_win_timeout(deadline_ms) < 0) {
+        snprintf(error, error_cap, "HTTP request timed out"); goto done;
+    }
+    simple_http_win_async_begin_v1(async_owner, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE, 0);
+    if (!WinHttpReceiveResponse(request, NULL)) {
+        rt_http_win_error(GetLastError(), error, error_cap, "HTTP response initiation failed"); goto done;
+    }
+    if (!simple_http_win_async_wait_v1(async_owner, deadline_ms, error, error_cap)) goto done;
     {
         DWORD status = 0, size = sizeof(status);
         if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -17495,8 +17541,8 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
         DWORD bytes = 0;
         WinHttpQueryHeaders(request, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX,
                             WINHTTP_NO_OUTPUT_BUFFER, &bytes, WINHTTP_NO_HEADER_INDEX);
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0 || bytes > 2u * 1024u * 1024u) {
-            snprintf(error, error_cap, bytes > 2u * 1024u * 1024u ? "HTTP response metadata too large" : "invalid HTTP headers");
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || bytes == 0 || bytes > max_raw_header_bytes) {
+            snprintf(error, error_cap, bytes > max_raw_header_bytes ? "HTTP response metadata too large" : "invalid HTTP headers");
             goto done;
         }
         raw_headers = (wchar_t*)rt_observed_malloc_v1((size_t)bytes + sizeof(wchar_t));
@@ -17525,34 +17571,56 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
             if (n == 0) { free(reason); reason = NULL; }
             *reason_out = reason; if (reason_len_out) *reason_len_out = n;
         }
-        if (headers_out && hend > hstart) {
+        if (retained && headers_out) {
+            size_t full_end = wlen;
+            while (full_end > 0 && raw_headers[full_end - 1] == L'\0') full_end--;
+            size_t n = 0;
+            uint8_t* block = rt_http_win_narrow(raw_headers, full_end, &n);
+            if (!block || n < 4 || memcmp(block + n - 4, "\r\n\r\n", 4)) {
+                free(block); snprintf(error, error_cap, "invalid streaming HTTP header framing"); goto done;
+            }
+            *headers_out = block; if (headers_len_out) *headers_len_out = n;
+        } else if (headers_out && hend > hstart) {
             size_t n = 0;
             uint8_t* block = rt_http_win_narrow(raw_headers + hstart, hend - hstart, &n);
             if (!block) { snprintf(error, error_cap, "out of memory"); goto done; }
             *headers_out = block; if (headers_len_out) *headers_len_out = n;
         }
     }
+    if (retained) {
+        if (!headers_out || !headers_len_out || *headers_len_out > 16384) {
+            snprintf(error, error_cap, "HTTP streaming header limit"); goto done;
+        }
+        retained->request = request; retained->owner = async_owner;
+        retained->deadline_ms = deadline_ms;
+        request = NULL; async_owner = NULL;
+        ok = 1; goto done;
+    }
     {
-        size_t received = 0, capacity = 8192;
+        size_t received = 0, capacity = max_response_body < 8192 ? max_response_body : 8192;
         response = (uint8_t*)rt_observed_malloc_v1(capacity + 1);
         if (!response) { snprintf(error, error_cap, "out of memory"); goto done; }
         for (;;) {
             if (deadline_ms != 0 && rt_http_win_timeout(deadline_ms) < 0) {
                 snprintf(error, error_cap, "HTTP request timed out"); goto done;
             }
+            DWORD got = 0;
+            if (received == max_response_body) {
+                if (!simple_http_win_async_read_v1(async_owner, request, 1, deadline_ms, &got, error, error_cap)) goto done;
+                if (got != 0) { snprintf(error, error_cap, "HTTP response too large"); goto done; }
+                break;
+            }
             if (received == capacity) {
-                if (capacity >= 64 * 1024 * 1024) { snprintf(error, error_cap, "HTTP response too large"); goto done; }
-                capacity *= 2;
+                capacity = capacity > max_response_body / 2 ? max_response_body : capacity * 2;
                 uint8_t* grown = (uint8_t*)rt_observed_realloc_v1(response, capacity + 1);
                 if (!grown) { snprintf(error, error_cap, "out of memory"); goto done; }
                 response = grown;
             }
-            DWORD got = 0;
             DWORD want = (DWORD)(capacity - received > 0x7FFFFFFF ? 0x7FFFFFFF : capacity - received);
-            if (!WinHttpReadData(request, response + received, want, &got)) {
-                rt_http_win_error(GetLastError(), error, error_cap, "HTTP response read failed"); goto done;
-            }
+            if (want > sizeof(async_owner->read_buffer)) want = (DWORD)sizeof(async_owner->read_buffer);
+            if (!simple_http_win_async_read_v1(async_owner, request, want, deadline_ms, &got, error, error_cap)) goto done;
             if (got == 0) break;
+            memcpy(response + received, async_owner->read_buffer, got);
             received += got;
         }
         response[received] = '\0';
@@ -17560,11 +17628,13 @@ static int rt_http_perform(const char* method, const char* url, RtCoreArray* hea
     }
     ok = 1;
 done:
-    /* INVALID_HANDLE_VALUE: wait for an in-flight callback before reading `fired`. */
-    if (watchdog_timer) DeleteTimerQueueTimer(NULL, watchdog_timer, INVALID_HANDLE_VALUE);
-    if (InterlockedExchange(&watchdog.fired, 1) != 0) {
-        request = NULL; /* already closed by the watchdog */
-        if (!ok) snprintf(error, error_cap, "HTTP request timed out");
+    /* Only this thread closes the asynchronous request, after every initiating
+     * WinHTTP API has returned. Pending I/O may callback after this returns;
+     * its OS reference owns all buffers and parent handles until HANDLE_CLOSING. */
+    if (request && !WinHttpCloseHandle(request) && ok) {
+        ok = 0;
+        snprintf(error, error_cap, "HTTP request close failed");
+        if (*body_out) { free(*body_out); *body_out = NULL; *body_len_out = 0; }
     }
     if (!ok) {
         *status_out = -1;
@@ -17573,14 +17643,87 @@ done:
         if (headers_out && *headers_out) { free(*headers_out); *headers_out = NULL; }
         if (headers_len_out) *headers_len_out = 0;
     }
-    if (request) WinHttpCloseHandle(request);
+    if (retained && async_owner) {
+        /* Failed opens retain their caller reference until final retirement. */
+        retained->owner = async_owner; retained->deadline_ms = deadline_ms;
+        async_owner = NULL;
+    }
+    simple_http_win_async_release_v1(async_owner);
     if (connect) WinHttpCloseHandle(connect);
     if (session) WinHttpCloseHandle(session);
     free(response); free(raw_headers); free(header_block);
-    free(wurl); free(wmethod); free(whost); free(wpath); free(wheaders);
+    free(wurl); free(wmethod); free(whost); free(wpath); free(wheaders); free(waddress);
     return ok;
 }
+
+static int rt_http_win_perform(const char* method, const char* url, RtCoreArray* headers,
+                           const uint8_t* body, size_t body_len, int64_t timeout_ms,
+                           size_t max_response_body, DWORD max_raw_header_bytes,
+                           const char* connect_address, int64_t* status_out,
+                           uint8_t** body_out, size_t* body_len_out,
+                           uint8_t** reason_out, size_t* reason_len_out,
+                           uint8_t** headers_out, size_t* headers_len_out,
+                           char* error, size_t error_cap) {
+    return rt_http_win_perform_internal_v1(method, url, headers, body, body_len, timeout_ms,
+        max_response_body, max_raw_header_bytes, connect_address, status_out, body_out, body_len_out,
+        reason_out, reason_len_out, headers_out, headers_len_out, error, error_cap, NULL);
+}
+
+static int rt_http_perform(const char* method, const char* url, RtCoreArray* headers,
+                           const uint8_t* body, size_t body_len, int64_t timeout_ms,
+                           int64_t* status_out, uint8_t** body_out, size_t* body_len_out,
+                           uint8_t** reason_out, size_t* reason_len_out,
+                           uint8_t** headers_out, size_t* headers_len_out,
+                           char* error, size_t error_cap) {
+    return rt_http_win_perform(method, url, headers, body, body_len, timeout_ms,
+        64u * 1024u * 1024u, 2u * 1024u * 1024u, NULL, status_out, body_out, body_len_out,
+        reason_out, reason_len_out, headers_out, headers_len_out, error, error_cap);
+}
 #endif
+
+#include "platform/runtime_http_win_stream_private.h"
+
+int64_t rt_win_https_get_bounded_v1(int64_t url_value, int64_t address_value, int64_t headers_value,
+                                   int64_t timeout_ms, int64_t max_body) {
+#if defined(_WIN32)
+    /* Older admitted producers pass registered string data for text externs.
+     * Recover its owned length; never interpret arbitrary raw C pointers. */
+    RtCoreString* url = rt_core_as_string_or_data(url_value);
+    RtCoreString* address = rt_core_as_string_or_data(address_value);
+    RtCoreArray* headers = rt_core_as_array(headers_value);
+    struct in_addr ipv4;
+    const char* request_error = NULL;
+    if (!url || url->len < 9 || memchr(url->data, '\0', url->len) || strncmp(url->data, "https://", 8) != 0) {
+        request_error = "invalid bounded HTTPS URL";
+    } else if (!address || address->len < 7 || address->len > 15 ||
+               memchr(address->data, '\0', address->len) || InetPtonA(AF_INET, address->data, &ipv4) != 1) {
+        request_error = "invalid bounded HTTPS connection address";
+    } else if (timeout_ms < 1 || timeout_ms > 60000 || max_body < 0 || max_body > 3 * 1024 * 1024) {
+        request_error = "invalid bounded HTTPS transfer limits";
+    } else if (!rt_http_headers_valid(headers)) {
+        request_error = "invalid bounded HTTPS header array";
+    }
+    if (request_error) {
+        return rt_http_v2_tuple(-1, NULL, 0, NULL, 0, NULL, 0, request_error);
+    }
+    int64_t status = -1;
+    uint8_t *response_headers = NULL, *response = NULL;
+    size_t response_headers_len = 0, response_len = 0;
+    char error[160] = {0};
+    int ok = rt_http_win_perform("GET", url->data, headers, NULL, 0, timeout_ms, (size_t)max_body,
+        32770u, address->data, &status, &response, &response_len, NULL, NULL,
+        &response_headers, &response_headers_len, error, sizeof(error));
+    int64_t result = ok
+        ? rt_http_v2_tuple(status, NULL, 0, response_headers, response_headers_len, response, response_len, "")
+        : rt_http_v2_tuple(-1, NULL, 0, NULL, 0, NULL, 0, error);
+    free(response_headers);
+    free(response);
+    return result;
+#else
+    (void)url_value; (void)address_value; (void)headers_value; (void)timeout_ms; (void)max_body;
+    return rt_http_v2_tuple(-1, NULL, 0, NULL, 0, NULL, 0, "bounded Windows HTTPS is unavailable");
+#endif
+}
 
 int64_t rt_http_get(int64_t url_value) {
     RtCoreString* url = rt_core_as_string(url_value);
@@ -19114,6 +19257,8 @@ done:
 }
 #endif
 
+#include "platform/runtime_payload_root_read_private.h"
+
 int64_t rt_file_read_under_root_bytes(const uint8_t* root_ptr, uint64_t root_len,
         const uint8_t* rel_ptr, uint64_t rel_len, int64_t max_bytes) {
     const int64_t rt_nil = 3;
@@ -19133,6 +19278,72 @@ int64_t rt_file_read_under_root_bytes(const uint8_t* root_ptr, uint64_t root_len
     if (total > 0 && array) memcpy(array->data, bytes, total);
     free(bytes);
     return (int64_t)(uintptr_t)result;
+}
+
+/* Apply and verify permissions on an owned, unaliased regular file. Always
+ * operate on the no-follow open handle. Windows does not expose POSIX mode
+ * bits, and reports that explicitly in the staging receipt. */
+int64_t rt_file_apply_under_root_posix_mode(const uint8_t* root_ptr, uint64_t root_len,
+        const uint8_t* rel_ptr, uint64_t rel_len, int64_t mode) {
+    if (mode < 0 || mode > 0777 || root_len == 0 || rel_len == 0) return 0;
+    char root[RT_TEXT_PATH_MAX];
+    char rel[RT_TEXT_PATH_MAX];
+    char split[RT_TEXT_PATH_MAX];
+    char* segments[RT_UR_MAX_DEPTH];
+    int count = 0;
+    if (!rt_text_arg_to_path(root_ptr, root_len, root, sizeof(root)) ||
+        !rt_text_arg_to_path(rel_ptr, rel_len, rel, sizeof(rel)) ||
+        !rt_ur_split(rel, split, sizeof(split), segments, &count)) return 0;
+#ifdef _WIN32
+    RtUrChain* chain = (RtUrChain*)calloc(1, sizeof(RtUrChain));
+    if (!chain) return 0;
+    int success = 0;
+    if (rt_ur_walk(root, segments, count - 1, 0, chain) == 0) {
+        int error = 0;
+        HANDLE leaf = rt_ur_open_rel(chain->held[chain->count - 1], segments[count - 1],
+            RT_UR_READ_ATTR | RT_UR_SYNC, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            RT_UR_FILE_OPEN, RT_UR_NON_DIRECTORY_FILE, &error);
+        if (leaf != INVALID_HANDLE_VALUE) {
+            success = rt_ur_check(leaf, 0) == 0;
+            CloseHandle(leaf);
+        }
+    }
+    rt_ur_close(chain);
+    free(chain);
+    return success ? 2 : 0;
+#else
+    int parent = rt_ur_walk(root, segments, count - 1, 0);
+    if (parent < 0) return 0;
+    int fd = openat(parent, segments[count - 1], O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    rt_crt_close(parent);
+    if (fd < 0) return 0;
+    struct stat state;
+    int success = fstat(fd, &state) == 0 && S_ISREG(state.st_mode) && state.st_nlink == 1 &&
+        fchmod(fd, (mode_t)mode) == 0 && fstat(fd, &state) == 0 &&
+        (state.st_mode & 07777) == (mode_t)mode && fsync(fd) == 0;
+    if (rt_crt_close(fd) != 0) success = 0;
+    return success ? 1 : 0;
+#endif
+}
+
+/* Explicit tagged-text ABI, independent of a producer's split-text table.
+ * Keep the original split symbol above for already compiled consumers. The
+ * adapter delegates all root-relative/no-follow and POSIX/Windows policy to
+ * that same primitive; it does not substitute path-based chmod/stat checks.
+ * Twin: nogc_sync_mut/io/file_ops.spl's versioned staging-mode extern. */
+int64_t rt_file_apply_under_root_mode_tagged_v1(int64_t root_value,
+        int64_t rel_value, int64_t mode) {
+    /* Public ABI accessors also support a producer's bare literal/data lane
+     * and mixed runtime owners. Preserve exact extents: strlen would silently
+     * truncate an embedded NUL before the path validator could reject it. */
+    int64_t root_len = rt_string_len(root_value);
+    int64_t rel_len = rt_string_len(rel_value);
+    if (root_len <= 0 || rel_len <= 0) return 0;
+    const uint8_t* root = rt_string_data(root_value);
+    const uint8_t* rel = rt_string_data(rel_value);
+    if (!root || !rel) return 0;
+    return rt_file_apply_under_root_posix_mode(root, (uint64_t)root_len,
+        rel, (uint64_t)rel_len, mode);
 }
 
 /* (root RuntimeValue text, rel RuntimeValue text, [u8] RuntimeValue) -> bool.
@@ -19551,6 +19762,44 @@ int64_t rt_platform_name(void) {
     const char* name = "unknown";
 #endif
     return rt_string_new((const uint8_t*)name, (uint64_t)strlen(name));
+}
+
+/* Native package host identity. Do not infer ABI or architecture from the
+ * process environment, and do not guess the libc of a Linux build. */
+int64_t rt_package_host_evidence(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    const char* arch = "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const char* arch = "aarch64";
+#elif defined(__i386__) || defined(_M_IX86)
+    const char* arch = "i686";
+#elif defined(__riscv) && __riscv_xlen == 64
+    const char* arch = "riscv64";
+#else
+    const char* arch = NULL;
+#endif
+    const char* libc = "-";
+    const char* libc_version = "-";
+#if defined(_WIN32) && defined(_MSC_VER)
+    const char* platform = "pc-windows-msvc";
+#elif defined(_WIN32) && defined(__MINGW32__)
+    const char* platform = "pc-windows-gnu";
+#elif defined(__APPLE__)
+    const char* platform = "apple-darwin";
+#elif defined(__FreeBSD__)
+    const char* platform = "unknown-freebsd";
+#elif defined(__linux__) && defined(__GLIBC__)
+    const char* platform = "unknown-linux-gnu";
+    libc = "glibc";
+    libc_version = gnu_get_libc_version();
+#else
+    const char* platform = NULL;
+#endif
+    if (!arch || !platform || !libc_version) return rt_string_new((const uint8_t*)"", 0);
+    char evidence[128];
+    int length = snprintf(evidence, sizeof(evidence), "%s-%s|%s|%s|%s", arch, platform, arch, libc, libc_version);
+    if (length <= 0 || (size_t)length >= sizeof(evidence)) return rt_string_new((const uint8_t*)"", 0);
+    return rt_string_new((const uint8_t*)evidence, (uint64_t)length);
 }
 
 static int rt_core_file_write_data(

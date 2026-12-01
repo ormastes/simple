@@ -1,6 +1,6 @@
 # Software GUI content frames grow RSS ~26 MB per frame under `simple run` (2026-11-30)
 
-**Status:** OPEN (P1), reduced 2026-12-01 (27.6 -> ~20 MB/frame; see below). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
+**Status:** OPEN (P2), reduced 2026-12-01 twice: 27.6 -> ~20 MB/frame (#13180, sfnt), then -> ~1.1 MB/frame on every product path (retained CPU engine per window; see the last section). Pre-existing on `origin/release/1.0.0` (`ab7ac9103ea`). Measured both
 before and after the retained-GUI-engine change (lane `work/gpu-w5-guiperf-20261130`); that
 change does not touch the CPU path and the growth is the same on both trees. Not fixed here.
 
@@ -110,6 +110,25 @@ per frame. Two fixes, either closes it:
 2. let CPU windows use `GuiContentEngineCache` (one engine per window, measured
    ~0.5-1 MB/frame), which reverses the cache's "CPU frames retain nothing"
    contract from #13140 and needs a retained-vs-one-shot 0 px check on CPU.
+
+## 2026-12-01: retained CPU engine per window (owner decision)
+
+`GuiContentEngineCache.render_selected` now keeps one CPU engine per window
+for "", "auto" and CPU lanes (it used to render those one-shot), and the two
+direct one-shot callers use it: the SimpleOS `Compositor` (field
+`gui_content_engines`, released in `destroy_window`) and the desktop shell's
+`runtime_content_frames`. The hosted compositor already went through
+`render_selected`.
+
+Measured, JIT, the bug scene, 30 frames, same seed: one-shot **23,062
+KB/frame** -> cache **1,096 KB/frame**; the frame checksum sum is identical on
+both paths. Spec: `gui_content_retained_engine_spec` "retains one CPU engine
+per software window" (red: created 0 -> green: created 1, checksum = software
+oracle).
+
+Still open: ~1.1 MB/frame (~55 MB over 50 frames) is above the acceptance
+below; the residue is per-frame `UISession` + Draw IR + readback arrays under
+the same JIT reclamation gap (S2).
 
 ## Not yet known
 

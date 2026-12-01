@@ -1,0 +1,183 @@
+# Pure public-key publication plan. Approval, current durable state and target
+# registry binding must be authenticated independently by the protected caller.
+# No seeds, signing, provisioning, writes, clock reads or provider CAS occur.
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_binding.{PackageSnapshotSignatureRoute}
+use app.pkg.registry_snapshot.{PackageSnapshotTrust, verify_package_snapshot}
+use app.pkg.registry_snapshot_export.{PackageUnsignedSnapshotExport, PackageUnsignedRegistryObject, PackageSnapshotSigningRole}
+use app.pkg.registry_snapshot_signing.{PackageSnapshotSigningScope, PackageSnapshotDetachedSignatures,
+    _preflight_snapshot_signing, _signing_bytes_equal}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.crypto.ed25519.{pure_ed25519_verify}
+use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
+use std.common.sdn.encode.{sdn_encode_canonical, sdn_canonical_key_order}
+use std.common.sdn.value.{SdnValue}
+
+pub struct PackageSnapshotPublicationApprovalV1:
+    signing_scope: PackageSnapshotSigningScope
+    approval_receipt_sha256: text
+    signature_route: PackageSnapshotSignatureRoute
+
+@allow(primitive_api) # reason: exact durable publication generation/policy counters are authenticated CAS inputs
+pub struct PackageRegistryPublicationHeadV1:
+    registry: text
+    generation: i64
+    policy_revision: i64
+    snapshot_sha256: text
+    denial_content_sha256: text
+    immutable_set_sha256: text
+
+pub enum PackageRegistryPublicationStateV1:
+    Uninitialized
+    Published(PackageRegistryPublicationHeadV1)
+
+pub enum PackageRegistryImmutablePutModeV1:
+    CreateOrVerifyIdentical
+
+pub enum PackageRegistryPublicationMediaV1:
+    Sdn
+    DetachedEd25519
+
+pub struct PackageRegistryImmutablePutV1:
+    mode: PackageRegistryImmutablePutModeV1
+    media: PackageRegistryPublicationMediaV1
+    object: PackageUnsignedRegistryObject
+
+pub struct PackageRegistryObjectPresenceV1:
+    relative_path: text
+    sha256: text
+    media: PackageRegistryPublicationMediaV1
+    @allow(primitive_api) # reason: exact remote object byte length must be verified before activation
+    length: i64
+
+pub enum PackageRegistrySnapshotCommitModeV1:
+    VerifiedDependenciesAndCompareExchange
+
+pub struct PackageRegistrySnapshotActivationV1:
+    mode: PackageRegistrySnapshotCommitModeV1
+    media: PackageRegistryPublicationMediaV1
+    expected: PackageRegistryPublicationStateV1
+    next: PackageRegistryPublicationHeadV1
+    snapshot: PackageUnsignedRegistryObject
+    @allow(primitive_api) # reason: signed expiry bounds the final authenticated CAS operation under a fresh writer clock
+    expires_unix_seconds: i64
+
+pub enum PackageRegistryPublicationDispositionV1:
+    ActivateNewGeneration
+    AlreadyCurrentExactBytes
+
+pub struct PackageRegistrySnapshotPublicationPlanV1:
+    registry: text
+    approval_receipt_sha256: text
+    disposition: PackageRegistryPublicationDispositionV1
+    immutable_puts: [PackageRegistryImmutablePutV1]
+    require_verified_present: [PackageRegistryObjectPresenceV1]
+    immutable_set_sha256: text
+    activation: PackageRegistrySnapshotActivationV1?
+
+pub fn plan_package_snapshot_publication_v1(unsigned: PackageUnsignedSnapshotExport,
+        signed: PackageSnapshotDetachedSignatures, approval: PackageSnapshotPublicationApprovalV1,
+        current: PackageRegistryPublicationStateV1) -> Result<PackageRegistrySnapshotPublicationPlanV1, text>:
+    val scope = approval.signing_scope
+    if approval.signature_route != PackageSnapshotSignatureRoute.ContentAddressed:
+        return Err("publication_content_addressed_signature_route_required")
+    if not sha256_lower_hex_valid(approval.approval_receipt_sha256): return Err("publication_approval_digest_invalid")
+    # Shared signer preflight validates every canonical hash/path, role request,
+    # reachable sidecar/shard/policy and exact reviewed scope without any signing.
+    val requests = _preflight_snapshot_signing(unsigned, scope)?
+    if signed.registry != scope.registry or signed.snapshot_sha256 != scope.snapshot_sha256 or
+            signed.denial_content_sha256 != scope.denial_content_sha256 or signed.signatures.len() != requests.len():
+        return Err("publication_detached_signature_scope_mismatch")
+    var objects: Dict<text, PackageUnsignedRegistryObject> = {}
+    for object in unsigned.objects: objects = _publication_add(objects, object)?
+    # Retain exact versioned snapshot bytes as well as its public pointer.
+    objects = _publication_add(objects, PackageUnsignedRegistryObject(relative_path: "objects/sha256/" + unsigned.snapshot.sha256 + ".sdn",
+        sha256: unsigned.snapshot.sha256, bytes: unsigned.snapshot.bytes))?
+    var seen: Dict<text, text> = {}
+    var snapshot_signature: [u8]? = None
+    for request in requests:
+        var matched = false
+        for signature in signed.signatures:
+            if signature.signature_path != request.signature_path: continue
+            if matched or seen.contains_key(signature.signature_path): return Err("publication_duplicate_signature")
+            matched = true
+            if signature.role != request.role or signature.object_path != request.object.relative_path or
+                    signature.object_sha256 != request.object.sha256 or signature.bytes.len() != 64 or
+                    not _signing_bytes_equal(signature.public_key, request.expected_public_key):
+                return Err("publication_signature_binding_mismatch")
+            if not pure_ed25519_verify(request.expected_public_key, request.object.bytes, signature.bytes):
+                return Err("publication_signature_invalid")
+            val path = if request.role == PackageSnapshotSigningRole.Snapshot:
+                "objects/sha256/" + unsigned.snapshot.sha256 + ".ed25519"
+            else: request.signature_path
+            objects = _publication_add(objects, PackageUnsignedRegistryObject(relative_path: path,
+                sha256: package_bytes_sha256(signature.bytes)?, bytes: signature.bytes))?
+            if request.role == PackageSnapshotSigningRole.Snapshot: snapshot_signature = Some(signature.bytes)
+            seen[signature.signature_path] = ""
+        if not matched: return Err("publication_signature_missing")
+    if seen.len() != signed.signatures.len(): return Err("publication_unexpected_signature")
+    val signature = match snapshot_signature:
+        case Some(value): value
+        case None: return Err("publication_snapshot_signature_missing")
+    # Exercise the client verification boundary, not just structural preflight.
+    val snapshot = verify_package_snapshot(unsigned.snapshot.bytes, signature,
+        PackageSnapshotTrust(registry: scope.registry, snapshot_key: scope.snapshot_public_key,
+            release_shard_key: scope.release_shard_public_key, now_unix_seconds: scope.now_unix_seconds,
+            minimum_generation: scope.generation, previous_sha256: Some(scope.snapshot_sha256), minimum_policy_revision: scope.policy_revision))?
+    var puts: [PackageRegistryImmutablePutV1] = []
+    var present: [PackageRegistryObjectPresenceV1] = []
+    var projection: Dict<text, SdnValue> = {}
+    var retained = 0
+    for path in sdn_canonical_key_order(objects.keys()):
+        val object = objects[path]
+        retained = retained + object.bytes.len()
+        if retained > 17825792 or puts.len() >= 1028: return Err("publication_object_budget_exceeded")
+        val media = if path.ends_with(".ed25519"): PackageRegistryPublicationMediaV1.DetachedEd25519 else: PackageRegistryPublicationMediaV1.Sdn
+        puts.push(PackageRegistryImmutablePutV1(mode: PackageRegistryImmutablePutModeV1.CreateOrVerifyIdentical, media: media, object: object))
+        present.push(PackageRegistryObjectPresenceV1(relative_path: path, sha256: object.sha256, media: media, length: object.bytes.len()))
+        projection[path] = SdnValue.Dict({"sha256": SdnValue.String(object.sha256), "length": SdnValue.Int(object.bytes.len()),
+            "media_type": SdnValue.String(if media == PackageRegistryPublicationMediaV1.Sdn: "application/sdn" else: "application/octet-stream")})
+    val set_digest = package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict(projection)) + "\n"))?
+    val next = PackageRegistryPublicationHeadV1(registry: scope.registry, generation: scope.generation, policy_revision: scope.policy_revision,
+        snapshot_sha256: scope.snapshot_sha256, denial_content_sha256: scope.denial_content_sha256, immutable_set_sha256: set_digest)
+    val disposition = _publication_transition(current, next)?
+    val activation: PackageRegistrySnapshotActivationV1? = match disposition:
+        case PackageRegistryPublicationDispositionV1.ActivateNewGeneration:
+            Some(PackageRegistrySnapshotActivationV1(mode: PackageRegistrySnapshotCommitModeV1.VerifiedDependenciesAndCompareExchange,
+                media: PackageRegistryPublicationMediaV1.Sdn,
+                expected: current, next: next, snapshot: unsigned.snapshot,
+                expires_unix_seconds: snapshot.expires_unix_seconds))
+        case PackageRegistryPublicationDispositionV1.AlreadyCurrentExactBytes: None
+    Ok(PackageRegistrySnapshotPublicationPlanV1(registry: scope.registry, approval_receipt_sha256: approval.approval_receipt_sha256,
+        disposition: disposition, immutable_puts: puts, require_verified_present: present, immutable_set_sha256: set_digest, activation: activation))
+
+# Dict arguments have value semantics: caller receives and stores the update.
+fn _publication_add(objects: Dict<text, PackageUnsignedRegistryObject>, object: PackageUnsignedRegistryObject) -> Result<Dict<text, PackageUnsignedRegistryObject>, text>:
+    if not sha256_lower_hex_valid(object.sha256) or object.bytes.len() == 0 or object.bytes.len() > 1048576 or
+            package_bytes_sha256(object.bytes)? != object.sha256: return Err("publication_object_hash_invalid")
+    if objects.contains_key(object.relative_path):
+        val previous = objects[object.relative_path]
+        if previous.sha256 != object.sha256 or not _signing_bytes_equal(previous.bytes, object.bytes):
+            return Err("publication_immutable_path_conflict")
+    var updated = objects
+    if not updated.contains_key(object.relative_path): updated[object.relative_path] = object
+    Ok(updated)
+
+fn _publication_transition(current: PackageRegistryPublicationStateV1,
+        next: PackageRegistryPublicationHeadV1) -> Result<PackageRegistryPublicationDispositionV1, text>:
+    match current:
+        case PackageRegistryPublicationStateV1.Uninitialized:
+            if next.generation != 1: return Err("publication_genesis_generation_required")
+        case PackageRegistryPublicationStateV1.Published(head):
+            if head.registry != next.registry or head.generation < 1 or head.policy_revision < 1 or
+                    not sha256_lower_hex_valid(head.snapshot_sha256) or not sha256_lower_hex_valid(head.denial_content_sha256) or
+                    not sha256_lower_hex_valid(head.immutable_set_sha256): return Err("publication_current_state_invalid")
+            if next.generation < head.generation or next.policy_revision < head.policy_revision: return Err("publication_rollback_refused")
+            if next.generation == head.generation:
+                if next.snapshot_sha256 != head.snapshot_sha256 or next.policy_revision != head.policy_revision or
+                        next.denial_content_sha256 != head.denial_content_sha256 or next.immutable_set_sha256 != head.immutable_set_sha256:
+                    return Err("publication_same_generation_conflict")
+                return Ok(PackageRegistryPublicationDispositionV1.AlreadyCurrentExactBytes)
+            if next.policy_revision == head.policy_revision and next.denial_content_sha256 != head.denial_content_sha256:
+                return Err("publication_denial_change_requires_policy_revision")
+    Ok(PackageRegistryPublicationDispositionV1.ActivateNewGeneration)

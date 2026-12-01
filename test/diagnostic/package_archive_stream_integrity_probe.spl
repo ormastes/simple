@@ -1,0 +1,177 @@
+# Focused executable fixture; authored separately from native qualification.
+use app.pkg.archive.{PackageArchiveLimits, encode_package_archive}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveCandidate}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_paths.{PackageArchivePathSetV1, validate_package_archive_paths}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep, PackageArchiveStreamReceipt}
+use app.pkg.archive_stream_integrity.{PackageIntegrityStreamV1}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader}
+use std.common.archive.ustar_stream.{UstarStreamEvent}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+
+fn _selection(digest: text, length: i64) -> PackageArchiveSelection:
+    PackageArchiveSelection(identity: PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/stream", version: "1.0.0", kind: "library"),
+        sidecar_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        artifact: PackageArchiveCandidate(sha256: digest, length: length,
+            variant: PackageDescriptorVariant(role: "distribution", host: "x86_64-pc-windows-msvc", profile: "release",
+                package_epoch: 3, cpu_baseline: None, libc: None, minimum_libc: None,
+                compiler_abi: None, runtime_abi: None, plugin_abi: None, phase: None)))
+
+fn _descriptor() -> [u8]:
+    text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({
+        "package": SdnValue.Dict({"schema": SdnValue.String("simple-package/1"), "registry": SdnValue.String("simple.fixture"),
+            "name": SdnValue.String("@test/stream"), "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")}),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "archive": SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"), "container": SdnValue.String("tar"), "compression": SdnValue.String("gzip")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})))
+
+fn _metadata(state: PackageIntegrityStreamV1, path: text, bytes: [u8]) -> Result<PackageIntegrityStreamV1, text>:
+    var owner = state
+    owner.accept(UstarStreamEvent.Start(UstarEntryHeader(path: path, mode: 420, size: bytes.len())))?
+    # Split metadata at every single byte boundary.
+    for byte in bytes: owner.accept(UstarStreamEvent.Data([byte]))?
+    owner.accept(UstarStreamEvent.End)?
+    Ok(owner)
+
+fn _ready(extra: bool) -> Result<PackageIntegrityStreamV1, text>:
+    val selected = _selection("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 128)
+    var state = PackageIntegrityStreamV1.create(selected, selected)?
+    state = _metadata(state, "metadata/package.sdn", _descriptor())?
+    var files: Dict<text, SdnValue> = {"bin/data": SdnValue.String(package_bytes_sha256([0, 255, 128])?)}
+    if extra: files["bin/missing"] = SdnValue.String(package_bytes_sha256([])?)
+    val table = text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple-package-integrity/1"), "files": SdnValue.Dict(files)})))
+    _metadata(state, "metadata/integrity.sdn", table)
+
+fn _payload(state: PackageIntegrityStreamV1, bytes: [u8]) -> Result<PackageIntegrityStreamV1, text>:
+    var owner = state
+    owner.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "bin/data", mode: 493, size: 3)))?
+    for byte in bytes: owner.accept(UstarStreamEvent.Data([byte]))?
+    owner.accept(UstarStreamEvent.End)?
+    Ok(owner)
+
+fn _real_codec() -> Result<(), text>:
+    val limits = PackageArchiveLimits(compressed_bytes: 65536, expanded_bytes: 65536, files: 16)
+    var payload: [u8] = []
+    for index in 0..256: payload.push(index as u8)
+    val wire = encode_package_archive([UstarFile(path: "metadata/package.sdn", mode: 420, data: _descriptor()),
+        UstarFile(path: "bin/data", mode: 493, data: payload)], limits)?
+    val selected = _selection(package_bytes_sha256(wire)?, wire.len())
+    var integrity = PackageIntegrityStreamV1.create(selected, selected)?
+    var decoder = match PackageArchiveStream.create(limits, 4096):
+        case Ok(value): value
+        case Err(_): return Err("codec create")
+    var offset = 0
+    var ended = false
+    while true:
+        val step = match decoder.pull():
+            case Ok(value): value
+            case Err(_): return Err("codec pull")
+        match step:
+            case PackageArchiveStreamStep.NeedInput:
+                if ended: return Err("input after EOF")
+                if offset == wire.len():
+                    match decoder.finish_input():
+                        case Ok(_): ended = true
+                        case Err(_): return Err("codec EOF")
+                else:
+                    match decoder.feed([wire[offset]]):
+                        case Ok(_): offset = offset + 1
+                        case Err(_): return Err("codec feed")
+            case PackageArchiveStreamStep.Events(events):
+                for event in events: integrity.accept(event)?
+            case PackageArchiveStreamStep.Finished(receipt):
+                integrity.finish(receipt)?
+                return Ok(())
+
+fn _path_parity(paths: [text], expected_failure: text?) -> Result<(), text>:
+    var records: [UstarFile] = []
+    var inventory = PackageArchivePathSetV1.create()
+    var incremental_error: text? = None
+    for path in paths:
+        records.push(UstarFile(path: path, mode: 420, data: []))
+        if not incremental_error.?:
+            match inventory.accept(path):
+                case Err(reason): incremental_error = Some(reason)
+                case Ok(_): ()
+    val buffered_error = match validate_package_archive_paths(records):
+        case Err(reason): Some(reason)
+        case Ok(_): None
+    match expected_failure:
+        case None:
+            if incremental_error.? or buffered_error.?: return Err("valid path inventory refused")
+        case Some(expected):
+            match incremental_error:
+                case Some(actual):
+                    if actual != expected: return Err("incremental path error changed")
+                case None: return Err("incremental path collision accepted")
+            match buffered_error:
+                case Some(actual):
+                    if actual != expected: return Err("buffered path error changed")
+                case None: return Err("buffered path collision accepted")
+    Ok(())
+fn _cases() -> Result<(), text>:
+    _path_parity(["bin/a", "bin/b"], None)?
+    _path_parity(["bin/a", "BIN/a"], Some("Conflicting package archive path: BIN/a"))?
+    _path_parity(["bin/a", "BIN/b"], Some("Conflicting package archive directory spelling: BIN"))?
+    _path_parity(["bin", "bin/a"], Some("Package archive file conflicts with a directory: bin"))?
+    _path_parity(["bin/a", "bin"], Some("Conflicting package archive path: bin"))?
+    _real_codec()?
+    var good = _payload(_ready(false)?, [0, 255, 128])?
+    good.finish(PackageArchiveStreamReceipt(compressed_bytes: 128, expanded_bytes: 4096, files: 3))?
+    match _payload(_ready(false)?, [0, 254, 128]):
+        case Ok(_): return Err("accepted corrupt payload")
+        case Err(_): ()
+    match _payload(_ready(false)?, [0, 255]):
+        case Ok(_): return Err("accepted truncated payload")
+        case Err(_): ()
+    var missing = _payload(_ready(true)?, [0, 255, 128])?
+    match missing.finish(PackageArchiveStreamReceipt(compressed_bytes: 128, expanded_bytes: 4096, files: 3)):
+        case Ok(_): return Err("accepted incomplete integrity coverage")
+        case Err(_): ()
+    var path = _ready(false)?
+    match path.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "../escape", mode: 420, size: 0))):
+        case Ok(_): return Err("accepted traversal")
+        case Err(_): ()
+    val selected = _selection("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 128)
+    var wrong_order = PackageIntegrityStreamV1.create(selected, selected)?
+    match wrong_order.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "bin/data", mode: 420, size: 0))):
+        case Ok(_): return Err("accepted metadata order violation")
+        case Err(_): ()
+    match PackageIntegrityStreamV1.create(selected, _selection("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", 128)):
+        case Ok(_): return Err("accepted spool digest substitution")
+        case Err(_): ()
+    var noncanonical = _descriptor()
+    noncanonical.push(10)
+    var metadata_state = PackageIntegrityStreamV1.create(selected, selected)?
+    match _metadata(metadata_state, "metadata/package.sdn", noncanonical):
+        case Ok(_): return Err("accepted noncanonical descriptor")
+        case Err(_): ()
+    val substituted = PackageArchiveSelection(identity: PackageDescriptorIdentity(registry: "simple.fixture",
+        name: "@test/other", version: "1.0.0", kind: "library"), sidecar_sha256: selected.sidecar_sha256, artifact: selected.artifact)
+    var identity_state = PackageIntegrityStreamV1.create(selected, substituted)?
+    match _metadata(identity_state, "metadata/package.sdn", _descriptor()):
+        case Ok(_): return Err("accepted spool identity substitution")
+        case Err(_): ()
+    var collision = _ready(false)?
+    match collision.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "METADATA/package.sdn", mode: 420, size: 0))):
+        case Ok(_): return Err("accepted case collision")
+        case Err(_): ()
+    var oversized = PackageIntegrityStreamV1.create(selected, selected)?
+    match oversized.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "metadata/package.sdn", mode: 420, size: 65537))):
+        case Ok(_): return Err("accepted oversized metadata")
+        case Err(_): ()
+    Ok(())
+
+fn main() -> i32:
+    match _cases():
+        case Ok(_):
+            print "PASS package stream integrity: codec all-byte fragmented roundtrip, digest/truncation/coverage/path/order/binding refusals"
+            0
+        case Err(reason):
+            print "FAIL package stream integrity: {reason}"
+            1

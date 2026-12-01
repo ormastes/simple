@@ -214,8 +214,23 @@ var _sha256_fallback_used: bool = false
 fn sha256_runtime_fallback_used() -> bool:
     _sha256_fallback_used
 
+@representation_boundary(kind: "ffi", reason: "validate the optional native UTF-8 provider's absent-array sentinel before dereferencing its byte vector", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
 pub fn sha256_text(data: text) -> text:
-    sha256_u8_fast_hex(text_to_utf8_bytes(data))
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_available = unsafe(capabilities: [ffi]):
+        raw != nil
+    if provider_available:
+        if raw.len() == data.byte_len():
+            return sha256_u8_fast_hex(raw)
+    # The optional native text-byte provider can also be unavailable in an
+    # interpreter. Read exact UTF-8 bytes, never Unicode character values or
+    # a fabricated empty message, before using the existing hash algorithm.
+    var bytes: [u8] = []
+    var index = 0
+    while index < data.byte_len():
+        bytes.push(data.byte_at(index) as u8)
+        index = index + 1
+    sha256_u8_fast_hex(bytes)
 
 # Lowercase hex SHA-256 of raw bytes through the runtime accelerator, with the
 # engine-independent fallback below. `sha256_text` is this over the UTF-8
@@ -225,8 +240,15 @@ pub fn sha256_text(data: text) -> text:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in sha256_u8_fast_hex", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn sha256_u8_fast_hex(raw: [u8]) -> text:
     var digest: [u8] = []
+    var provider_unavailable = false
     unsafe(capabilities: [ffi]):
         digest = rt_tls13_sha256(raw)
+        provider_unavailable = digest == nil
+    # Some interpreter providers return nil instead of an empty array when
+    # this optional accelerator is unavailable. Never dereference that sentinel.
+    if provider_unavailable:
+        _sha256_fallback_used = true
+        return _sha256_u8_hex_owned(raw, false)
     # rt_tls13_sha256 returns a 0-length array under the Cranelift JIT while
     # returning the correct 32 bytes interpreted, so the fast path silently
     # produced the EMPTY digest for every input under `bin/simple run` (which
@@ -249,14 +271,26 @@ fn sha256_u8_fast_hex(raw: [u8]) -> text:
 @representation_boundary(kind: "ffi", reason: "Explicit unsafe ffi boundary in sha256_u8_native_hex_or_empty", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi"])
 fn sha256_u8_native_hex_or_empty(raw: [u8]) -> text:
     var digest: [u8] = []
+    var provider_unavailable = false
     unsafe(capabilities: [ffi]):
         digest = rt_tls13_sha256(raw)
+        provider_unavailable = digest == nil
+    if provider_unavailable:
+        return ""
     if digest.len() != 32u64:
         return ""
     _sha256_digest_hex(digest)
 
+@representation_boundary(kind: "ffi", reason: "reject the optional UTF-8 provider's absent-array sentinel before validating native hash input width", reviewers: ["ormastes", "codex"], capabilities: ["ffi"])
 fn sha256_text_native_or_empty(data: text) -> text:
-    sha256_u8_native_hex_or_empty(text_to_utf8_bytes(data))
+    val raw: [u8] = text_to_utf8_bytes(data)
+    val provider_unavailable = unsafe(capabilities: [ffi]):
+        raw == nil
+    if provider_unavailable:
+        return ""
+    if raw.len() != data.byte_len():
+        return ""
+    sha256_u8_native_hex_or_empty(raw)
 
 fn _sha256_digest_hex(digest: [u8]) -> text:
     # ASCII hex digits written into one byte buffer and converted once: the
@@ -481,7 +515,7 @@ fn sha256_u8_hex_zeroizing(data: [u8]) -> text?:
     if digest.len() == 64:
         Some(digest)
     else:
-        nil
+        None
 
 # Bounded incremental owner used by retained-handle filesystem snapshots.
 # The state, block, schedule, and constants arrays are allocated once; updates
@@ -609,7 +643,9 @@ class Sha256StreamV1:
             self.block[self.block_len] = data[i] as i64
             self.block_len = self.block_len + 1
             i = i + 1
-        self.total_bytes = self.total_bytes + data_len
+        # Keep scalar counter addition out of the pre-typing collection merge
+        # rewrite for `target = target + identifier`.
+        self.total_bytes = data_len + self.total_bytes
         true
 
     me update_byte(value: u8) -> bool:

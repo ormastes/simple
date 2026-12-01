@@ -1,0 +1,262 @@
+# AUTHORED_UNRUN: all trusted values below are unit fixtures, not real provider,
+# reviewer, qualification, durable admission or signing evidence.
+use std.spec.{describe, it, expect}
+use app.pkg.registry_release_admission.{PackageReleaseAdmissionScopeV1, PackageReleaseAdmissionProviderV1,
+    PackageReleaseReceiptSubjectV1, TrustedPackageReleaseReceiptV1, PackageReleaseAdmissionVariantV1,
+    PackageReleaseAdmissionInputV1, PackageReleaseAdmissionDispositionV1, PreparedPackageReleaseAdmissionV1,
+    prepare_release_admission, release_admission_catalog_sha256_v1}
+use app.pkg.publish_request_review.{TrustedGithubPublisherEvidenceV1, review_package_release_request_v1}
+use app.pkg.archive_selection.{PackageArchiveSelection}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_policy.{PackageRegistryPolicy, PackageInstallDenial}
+use app.pkg.registry_snapshot_export.{PackageReviewedArtifactLocation}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.json.value.{JsonValue, json_value_object_from}
+use std.common.sdn.value.{SdnValue}
+use std.common.sdn.encode.{sdn_encode_canonical}
+
+val ADMISSION_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+val ADMISSION_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+val ADMISSION_C = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+val ADMISSION_SOURCE = "cccccccccccccccccccccccccccccccccccccccc"
+val ADMISSION_REPO = "https://github.com/ormastes/simple-package-greeting"
+val ADMISSION_API = "https://api.github.com/repos/ormastes/simple-package-greeting"
+
+fn _fixture_asset(url: text, name: text, id: i64, sha: text, length: i64) -> JsonValue:
+    json_value_object_from([("id", JsonValue.Int(id)), ("url", JsonValue.Str(ADMISSION_API + "/releases/assets/{id}")),
+        ("browser_download_url", JsonValue.Str(url)), ("name", JsonValue.Str(name)), ("state", JsonValue.Str("uploaded")),
+        ("digest", JsonValue.Str("sha256:" + sha)), ("size", JsonValue.Int(length))])
+
+fn _fixture_candidate(host: text, sha: text, length: i64) -> SdnValue:
+    SdnValue.Dict({"sha256": SdnValue.String(sha), "length": SdnValue.Int(length),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String(host), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})
+
+fn _fixture_input(digest: text = ADMISSION_A, multiple: bool = false, publisher_approval: bool = false) -> Result<PackageReleaseAdmissionInputV1, text>:
+    val namespace = text_to_bytes_linear("""{schema: simple-registry-namespace/1, registry_id: simple.official, namespace: ormastes,
+package_id: "@ormastes/greeting", repository: "https://github.com/ormastes/simple-package-greeting",
+github_owner_id: 2378857, github_repository_id: 1477678732, administrator_github_id: 2378857,
+submission_pr: 2, submission_head: "3bcbc6a53a24e10761e72e80c009bdf2141698d8",
+submission_sha256: "358bb3b69c2439401a922e32663e212c43f89ef849b2f1368be040b717afa3d8", trusted_base: "b666182510f5de5994ace78a1677f6970dc6b1bb"}""")
+    val url = ADMISSION_REPO + "/releases/download/v1.0.0/greeting.spk"
+    var candidates = [_fixture_candidate("x86_64-pc-windows-msvc", digest, 18)]
+    if multiple: candidates.push(_fixture_candidate("x86_64-unknown-linux-gnu", ADMISSION_B, 19))
+    val release = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release/1"),
+        "package": SdnValue.Dict({"registry": SdnValue.String("simple.official"), "name": SdnValue.String("@ormastes/greeting"),
+            "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")}),
+        "dependencies": SdnValue.Array([]), "artifacts": SdnValue.Array(candidates)})
+    val sidecar = text_to_bytes_linear(sdn_encode_canonical(release))
+    val proposal = SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-proposal/1"), "status": SdnValue.String("prepared"),
+        "authority": SdnValue.String("local_unverified"), "identity_verified": SdnValue.Bool(publisher_approval),
+        "repository": SdnValue.String(ADMISSION_REPO), "tag": SdnValue.String("v1.0.0"), "release": release,
+        "sidecar": SdnValue.Dict({"sha256": SdnValue.String(package_bytes_sha256(sidecar)?), "length": SdnValue.Int(sidecar.len())}),
+        "archive": SdnValue.Dict({"sha256": SdnValue.String(digest), "length": SdnValue.Int(18), "https": SdnValue.String(url)})})
+    val request_id = package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(proposal)))?
+    val request = text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-request/1"),
+        "request_id": SdnValue.String(request_id), "proposal": proposal})))
+    # Always review an unverified proposal to construct independent fixture
+    # subjects; the actual input may then exercise publisher self-approval refusal.
+    var plain_fields = match proposal:
+        case SdnValue.Dict(values): values
+        case _: return Err("fixture proposal shape")
+    plain_fields["identity_verified"] = SdnValue.Bool(false)
+    val plain = SdnValue.Dict(plain_fields)
+    val plain_request = text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-release-request/1"),
+        "request_id": SdnValue.String(package_bytes_sha256(text_to_bytes_linear(sdn_encode_canonical(plain)))?), "proposal": plain})))
+    val publisher = TrustedGithubPublisherEvidenceV1(repository: ADMISSION_REPO, owner_id: 2378857, repository_id: 1477678732)
+    val reviewed = review_package_release_request_v1(plain_request, namespace, publisher)?
+    var variants: [PackageReleaseAdmissionVariantV1] = []
+    var assets: [JsonValue] = []
+    var index = 0
+    for artifact in reviewed.declared_artifacts:
+        val selection = PackageArchiveSelection(identity: reviewed.selection.identity, sidecar_sha256: reviewed.selection.sidecar_sha256, artifact: artifact)
+        val subject = PackageReleaseReceiptSubjectV1(selection: selection, source_commit: ADMISSION_SOURCE, sidecar_length: sidecar.len())
+        val name = if index == 0: "greeting.spk" else: "greeting-linux.spk"
+        val asset_url = ADMISSION_REPO + "/releases/download/v1.0.0/" + name
+        variants.push(PackageReleaseAdmissionVariantV1(asset_url: asset_url,
+            exact_bytes: TrustedPackageReleaseReceiptV1(subject: subject, profile: "exact-archive-and-sidecar-bytes/1", receipt_sha256: ADMISSION_A, verified_unix_seconds: 950),
+            qualification: TrustedPackageReleaseReceiptV1(subject: subject, profile: "simple-package-runtime/1", receipt_sha256: ADMISSION_B, verified_unix_seconds: 950)))
+        assets.push(_fixture_asset(asset_url, name, index + 4, artifact.sha256, artifact.length))
+        index = index + 1
+    val provider = PackageReleaseAdmissionProviderV1(publisher: publisher, receipt_sha256: ADMISSION_C, observed_unix_seconds: 950,
+        repository: json_value_object_from([("id", JsonValue.Int(1477678732)), ("owner", json_value_object_from([("id", JsonValue.Int(2378857))])),
+            ("visibility", JsonValue.Str("public")), ("html_url", JsonValue.Str(ADMISSION_REPO)), ("url", JsonValue.Str(ADMISSION_API))]),
+        release: json_value_object_from([("id", JsonValue.Int(3)), ("url", JsonValue.Str(ADMISSION_API + "/releases/3")),
+            ("html_url", JsonValue.Str(ADMISSION_REPO + "/releases/tag/v1.0.0")), ("tag_name", JsonValue.Str("v1.0.0")),
+            ("immutable", JsonValue.Bool(true)), ("draft", JsonValue.Bool(false)), ("published_at", JsonValue.Str("2026-12-01T00:00:00Z")), ("assets", JsonValue.Array(assets))]),
+        reference: json_value_object_from([("ref", JsonValue.Str("refs/tags/v1.0.0")), ("url", JsonValue.Str(ADMISSION_API + "/git/refs/tags/v1.0.0")),
+            ("object", json_value_object_from([("sha", JsonValue.Str(ADMISSION_SOURCE)), ("type", JsonValue.Str("commit")),
+                ("url", JsonValue.Str(ADMISSION_API + "/git/commits/" + ADMISSION_SOURCE))]))]), annotated_tags: [])
+    val scope = PackageReleaseAdmissionScopeV1(registry: "simple.official", publisher_id: "publisher:2378857", request_id: request_id,
+        namespace_sha256: package_bytes_sha256(namespace)?, approved_source_commit: ADMISSION_SOURCE, review_receipt_sha256: ADMISSION_A,
+        observation_receipt_sha256: ADMISSION_C, existing_catalog_sha256: release_admission_catalog_sha256_v1([])?, snapshot_sha256: ADMISSION_C,
+        generation: 1, policy_revision: 1, now_unix_seconds: 1000, minimum_evidence_unix_seconds: 900, qualification_profile: "simple-package-runtime/1")
+    val policy = PackageRegistryPolicy(registry: scope.registry, snapshot_sha256: scope.snapshot_sha256,
+        generation: 1, revision: 1, expires_unix_seconds: 2000, denials: [])
+    Ok(PackageReleaseAdmissionInputV1(request_bytes: request, namespace_bytes: namespace, scope: scope, provider: provider,
+        variants: variants, policy: policy, existing: []))
+
+fn _must_input(multiple: bool = false) -> PackageReleaseAdmissionInputV1:
+    match _fixture_input(ADMISSION_A, multiple):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+
+fn _must_prepare(input: PackageReleaseAdmissionInputV1) -> PreparedPackageReleaseAdmissionV1:
+    match prepare_release_admission(input):
+        case Ok(value): value
+        case Err(reason): panic(reason)
+
+fn _error(input: PackageReleaseAdmissionInputV1) -> text:
+    match prepare_release_admission(input):
+        case Ok(_): "accepted"
+        case Err(reason): reason
+
+fn _json_field(value: JsonValue, field: text, replacement: JsonValue) -> JsonValue:
+    match value:
+        case JsonValue.Object(keys, values):
+            var pairs: [(text, JsonValue)] = []
+            for index in 0..keys.len(): pairs.push((keys[index], if keys[index] == field: replacement else: values[index]))
+            json_value_object_from(pairs)
+        case _: panic("fixture JSON object required")
+
+describe "protected release admission evidence preparation":
+    it "returns a canonical proposal and complete export, deterministic across evidence ordering":
+        val input = _must_input(true)
+        val first = _must_prepare(input)
+        expect(first.disposition).to_equal(PackageReleaseAdmissionDispositionV1.NewRelease)
+        expect(first.release_export.locations.len()).to_equal(2)
+        var reordered = input
+        reordered.variants = [input.variants[1], input.variants[0]]
+        expect(_must_prepare(reordered).sha256).to_equal(first.sha256)
+        expect(first.canonical_bytes).to_equal(text_to_bytes_linear(sdn_encode_canonical(first.record) + "\n"))
+
+    it "refuses missing variants, wrong request scope, namespace scope and stale observation evidence":
+        var input = _must_input(true)
+        input.variants = [input.variants[0]]
+        expect(_error(input)).to_equal("admission_variant_evidence_incomplete")
+        input = _must_input()
+        var scope = input.scope
+        scope.request_id = ADMISSION_A
+        input.scope = scope
+        expect(_error(input)).to_equal("admission_request_scope_mismatch")
+        input = _must_input()
+        scope = input.scope
+        scope.namespace_sha256 = ADMISSION_A
+        input.scope = scope
+        expect(_error(input)).to_equal("admission_namespace_scope_mismatch")
+        input = _must_input()
+        var provider = input.provider
+        provider.observed_unix_seconds = 899
+        input.provider = provider
+        expect(_error(input)).to_equal("admission_evidence_stale")
+
+    it "refuses receipt role substitution, wrong subjects and expired qualification evidence":
+        for fault in ["role", "subject", "stale"]:
+            var input = _must_input()
+            var variant = input.variants[0]
+            var receipt = variant.qualification
+            if fault == "role": receipt.profile = "exact-archive-and-sidecar-bytes/1"
+            elif fault == "stale": receipt.verified_unix_seconds = 899
+            else:
+                var subject = receipt.subject
+                subject.source_commit = "dddddddddddddddddddddddddddddddddddddddd"
+                receipt.subject = subject
+            variant.qualification = receipt
+            input.variants = [variant]
+            expect(prepare_release_admission(input).is_err()).to_be(true)
+
+    it "enforces current denials on package, publisher, version and non-selected variant digest":
+        for denial in [PackageInstallDenial(kind: "package", subject: "@ormastes/greeting", version: None, reason: "blocked"),
+                PackageInstallDenial(kind: "publisher", subject: "publisher:2378857", version: None, reason: "blocked"),
+                PackageInstallDenial(kind: "version", subject: "@ormastes/greeting", version: Some("1.0.0"), reason: "blocked"),
+                PackageInstallDenial(kind: "digest", subject: ADMISSION_B, version: None, reason: "blocked")]:
+            var input = _must_input(true)
+            var policy = input.policy
+            policy.denials = [denial]
+            input.policy = policy
+            expect(_error(input)).to_equal("admission_current_policy_denied")
+
+    it "rechecks immutable provider metadata and the independently approved tag commit":
+        var input = _must_input()
+        var provider = input.provider
+        provider.release = _json_field(provider.release, "immutable", JsonValue.Bool(false))
+        input.provider = provider
+        expect(prepare_release_admission(input).is_err()).to_be(true)
+        input = _must_input()
+        provider = input.provider
+        val moved = "dddddddddddddddddddddddddddddddddddddddd"
+        val commit = json_value_object_from([("sha", JsonValue.Str(moved)), ("type", JsonValue.Str("commit")),
+            ("url", JsonValue.Str(ADMISSION_API + "/git/commits/" + moved))])
+        provider.reference = _json_field(provider.reference, "object", commit)
+        input.provider = provider
+        expect(prepare_release_admission(input).is_err()).to_be(true)
+
+    it "refuses receipt option aliases that would otherwise collide with absent variant fields":
+        var input = _must_input()
+        var variant = input.variants[0]
+        var receipt = variant.qualification
+        var subject = receipt.subject
+        var selected = subject.selection
+        var artifact = selected.artifact
+        var platform = artifact.variant
+        platform.compiler_abi = Some(-1)
+        artifact.variant = platform
+        selected.artifact = artifact
+        subject.selection = selected
+        receipt.subject = subject
+        variant.qualification = receipt
+        input.variants = [variant]
+        expect(_error(input)).to_equal("admission_receipt_subject_invalid")
+
+    it "refuses stale policy, changed snapshot context and publisher self-approval":
+        var input = _must_input()
+        var policy = input.policy
+        policy.expires_unix_seconds = 1000
+        input.policy = policy
+        expect(_error(input)).to_equal("admission_current_policy_scope_mismatch")
+        input = _must_input()
+        policy = input.policy
+        policy.revision = 2
+        input.policy = policy
+        expect(_error(input)).to_equal("admission_current_policy_scope_mismatch")
+        val claimed = match _fixture_input(ADMISSION_A, false, true):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        expect(prepare_release_admission(claimed).is_err()).to_be(true)
+
+    it "recognizes identical admitted bytes, rejects identity remapping and protects a complete catalog base":
+        var input = _must_input()
+        val admitted = _must_prepare(input).release_export
+        var scope = input.scope
+        scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([admitted]):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        input.scope = scope
+        input.existing = [admitted]
+        expect(_must_prepare(input).disposition).to_equal(PackageReleaseAdmissionDispositionV1.AlreadyAdmittedSameBytes)
+        input.existing = []
+        expect(_error(input)).to_equal("admission_catalog_base_mismatch")
+        val prior_input = match _fixture_input(ADMISSION_C):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        val prior = _must_prepare(prior_input).release_export
+        scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([prior]):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        input.scope = scope
+        input.existing = [prior]
+        expect(_error(input)).to_equal("admission_immutable_release_conflict")
+
+    it "requires separate location authority even for unchanged admitted bytes":
+        var input = _must_input()
+        var prior = _must_prepare(input).release_export
+        prior.locations = [PackageReviewedArtifactLocation(sha256: ADMISSION_A, length: 18,
+            https: ADMISSION_REPO + "/releases/download/v1.0.0/greeting-other.spk")]
+        var scope = input.scope
+        scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([prior]):
+            case Ok(value): value
+            case Err(reason): panic(reason)
+        input.scope = scope
+        input.existing = [prior]
+        expect(_error(input)).to_equal("admission_location_change_requires_separate_authority")

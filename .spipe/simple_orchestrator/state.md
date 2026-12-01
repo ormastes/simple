@@ -55,7 +55,7 @@ rejects" rather than a new detector.
 | M0 | Snapshot + runnable toolchain inventory | **PARTIAL** — binary identity recorded above; `src/lib/nogc_async_mut/kernel_plugin/` re-checked 2026-09-07 and is **still absent**, so M2 stays blocked |
 | M1 | Strict SDN resource schemas + canonical resource model | **IMPLEMENTED, extended in slice 2** — spec green on SEED only; self-hosted verdict NOT_RUN. Pod + Deployment; slice 2 added `command` and class-aware artifact rules, so the slice-2 blob hash for `resource_v1.spl` supersedes the slice-1 one |
 | M2 | Shared runtime interfaces, static composition, local journal, controller model | **PARTIAL** — see the SUPERSEDED note below. The synchronous half (runtime provider shape, CI runner, receipts) landed 2026-09-07; the no-GC async hot-path substrate (ORCH-015) is still absent |
-| M3 | Linux real local vertical slice | **PARTIAL** — the `native-process` lane executes real host processes end to end; the `native-container` lane is BLOCKED on host privilege (TODO DB rows 275-277) |
+| M3 | Linux real local vertical slice | **PARTIAL** — the `native-process` lane executes real host processes end to end; since 2026-12-01 (slice 2c) the `native-container` lane runs real rootless Podman containers through the CI runner (Rust seed interpreter, diagnostic). Still open: live restart/recover proof and a self-hosted re-run |
 | M4 | Windows native process provider | NOT_RUN |
 | M5 | macOS native workload/sandbox lane | NOT_RUN |
 | M6 | Deployment/Job/Service controllers + first-cohort mixed network | **PARTIAL** — the Job/Pipeline CI controller landed (expansion + ordered execution + receipts). `Service`, `Deployment` reconciliation and the cross-host network matrix are NOT_RUN |
@@ -373,3 +373,50 @@ now the preferred unblock, docker group membership the root fallback.
 a4dc1c73fdfb415cb92028c3c571346c3c5c1b40  doc/01_research/os/container/simple_orchestrator_and_container_2026-09-06.md
 13a46fbb26ec6688da0d34b61ff73462c7865c01  doc/08_tracking/todo/simple_orchestrator_native_container_lane_blocked_2026-09-07.md
 ```
+
+## Slice 2c (2026-12-01) — the Podman container lane runs on this host
+
+**What changed on the host:** Podman 4.9.3 (rootless, runc, overlay, cgroup v2,
+systemd cgroup manager), `newuidmap`/`newgidmap` (setuid), `slirp4netns`,
+`pasta` and `fuse-overlayfs` are now installed, with `yoon:100000:65536` in
+`/etc/subuid` and `/etc/subgid`. `kernel.apparmor_restrict_unprivileged_userns`
+is STILL `1`, and the docker socket is still group-denied. Rootless Podman works
+anyway because Podman runs under its own AppArmor profile.
+
+**Two false negatives kept the lane BLOCKED after the host could run it.**
+Both were measured on this host, each with a failing spec first:
+
+| probe | what it checked | why it lied | fix |
+|---|---|---|---|
+| runner `probe_container_lane` (`src/app/ci/pipeline_runner.spl`) | `unshare --user --mount true`, then `newuidmap --version` | `unshare` has no AppArmor userns grant, so it fails with `cannot change root filesystem propagation: Permission denied` while Podman launches. `newuidmap` has no `--version` flag and exits 1 even when installed, so the subordinate-id check could never pass. | `podman unshare cat /proc/self/{uid,gid}_map`, which runs Podman's own userns setup. It requires at least 2 mapped ranges in each map. |
+| provider `LinuxOciRuntimeProviderV1.probe` (`oci_runtime_v1.spl`) | the caller's own leaf `cgroup.subtree_control` must enable cpu, memory and pids | Under cgroup v2's no-internal-process rule, a process-holding non-root cgroup never has subtree controllers. Every caller therefore got `rootless-cgroup-delegation-unavailable`. | `rootless_delegation_cgroup_dir` reads the parent of the leaf. This is the same reasoning `std.nogc_sync_mut.io.resource_scope` already uses. |
+
+The parent check proves only that the caller's cgroup has cpu, memory and pids
+delegated. Enforcement itself is proven by reading the limits back inside the
+container (below), not by the probe.
+
+The provider fix is scoped to where the evidence is read. `rootless_capability_error`
+and its rules are unchanged. Launches still require hard CPU, memory and pid
+limits (`cpu-limit-invalid` refuses a Job without them).
+
+**Evidence.** All of it is from the Rust seed interpreter and is diagnostic. The
+binary is `/home/yoon/.cache/simple-interim-seed/f43f68c218e/simple`, sha256
+`f5e6d28ee6bb6585...` (it prints the bootstrap-seed warning). Host is aarch64. No
+self-hosted binary exists on this host. Every run was capped with
+`systemd-run --user --scope -p MemoryMax=8G -p MemorySwapMax=0`.
+
+| row | result |
+|---|---|
+| `pipeline_runner_spec` | red before the fix: 7/8, failing on `never reports the lane unavailable when a rootless Podman launch succeeds` (`expected false to equal true`). Green after: **8/8**, 13.0 s wall, 291 MB max RSS. |
+| `oci_runtime_v1_spec` | red before the fix: 26/27 (`rootless_delegation_cgroup_dir` not found). Green after: **27/27**. |
+| CI runner dispatches a `native-container` Job | `docker.io/library/busybox@sha256:73aaf090...` (local, `--pull` not needed). Receipt: `verdict=PASS attempt=1 exit=0 native_id=<64 hex> operation_id=create-1`, reason `exited 0; destroyed`, empty `runtime_state_dir`. The stdout carries the run nonce plus `-contained` (`/run/.containerenv` seen) and `-readonly` (the rootfs write failed). It also reads the cgroup back inside the container, `memory.max=67108864` and `cpu.max=50000 100000`, which matches the Job's `64Mi`/`500m` limits. Afterwards `podman ps -a` holds no container with the pod label. |
+| A Simple binary in a Podman container, via the runner | Image `localhost/simple-seed-diag:20261201` (`podman build --pull=never`). It is `FROM debian@sha256:a72b4433...` (local trixie-slim), with the seed copied to `/usr/local/bin/simple` and a 2-line `hello.spl`. Digest `sha256:7ce13473...`. The Job ran `/usr/local/bin/simple run /opt/hello.spl` under the 512Mi/500m limits on a read-only rootfs: `verdict=PASS attempt=1 exit=0`, stdout `hello-from-simple-in-podman`, `destroyed`. The image was removed afterwards (`podman rmi`). |
+| Podman storage | 8 images, 348.8 MB reclaimable, 233 MB on disk under `~/.local/share/containers/storage`. These are the same 8 images as before this slice, and no container is left behind. |
+
+**Still open (not advanced here):**
+
+- Live restart/recover proof for the provider (TODO row `simpleorch container-oci`).
+- The bounded-churn latency/RSS collector (prose TODO in the same record).
+- A self-hosted re-run of every row above. No self-hosted binary exists on this aarch64 host.
+- The shared-API Podman route (`podman_shared_api_live_spec`, status-doc row 491) stays **BLOCKED on root**: `/etc/simple/container` and `/var/lib/simple/container` are absent. On the seed, `linux_machine_policy_open_v1` also fails with `gettid` first.
+- Orchestrator client workspace start/exec/stop/destroy (the `Workspace start → exec → stop → destroy` row of `doc/03_plan/agent_tasks/simple_orchestrator_status_20261126.md`) belongs to the server/client lane and still needs a native peer.

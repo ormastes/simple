@@ -1,0 +1,207 @@
+use std.spec.*
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_host.{PackageArchiveHost}
+use app.pkg.archive_selection.{PackageArchiveCandidate, PackageReleaseArtifacts, PackageArchiveRequest, PackageArchiveSelection, select_package_archive}
+use app.pkg.registry_dependency.{PackageRegistryDependency, decode_registry_dependency}
+use app.pkg.registry_graph_resolver.{PackageRegistryGraph, solve_registry_package_graph}
+use app.pkg.release_sidecar.{PackageReleaseSidecar}
+use std.common.sdn.value.{SdnValue}
+
+val GRAPH_DIGEST = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+val GRAPH_OTHER_DIGEST = "1784c3fcc58ed7d14e079bbd1d7767a50c5a3bc9e49db2bb19201516ca1b04c2"
+val GRAPH_HOST = "x86_64-pc-windows-msvc"
+
+fn graph_host() -> PackageArchiveHost:
+    PackageArchiveHost(triple: GRAPH_HOST, cpu_baselines: [], libc: None, libc_version: None,
+        package_epoch: 3, compiler_abi: None, runtime_abi: None, plugin_abi: None)
+
+fn graph_dependency(name: text, constraint: text, kind: text = "library", role: text = "distribution",
+        hosts: [text] = [], registry: text = "simple.official") -> PackageRegistryDependency:
+    var fields: Dict<text, SdnValue> = {"registry": SdnValue.String(registry), "name": SdnValue.String(name),
+        "constraint": SdnValue.String(constraint), "kind": SdnValue.String(kind), "role": SdnValue.String(role)}
+    if hosts.len() > 0:
+        var values: [SdnValue] = []
+        for host in hosts:
+            values.push(SdnValue.String(host))
+        fields["hosts"] = SdnValue.Array(values)
+    match decode_registry_dependency(SdnValue.Dict(fields)):
+        case Ok(value): value
+        case Err(reason): panic("Invalid graph fixture dependency: " + reason)
+
+fn graph_variant(host: text = "x86_64-pc-windows-msvc", role: text = "distribution") -> PackageDescriptorVariant:
+    PackageDescriptorVariant(role: role, host: host, profile: "release", package_epoch: 3,
+        cpu_baseline: None, libc: None, minimum_libc: None, compiler_abi: None,
+        runtime_abi: None, plugin_abi: None, phase: None)
+
+fn graph_release(name: text, version: text, dependencies: [PackageRegistryDependency] = [],
+        kind: text = "library", host: text = "x86_64-pc-windows-msvc", digest: text = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        registry: text = "simple.official") -> PackageReleaseSidecar:
+    val identity = PackageDescriptorIdentity(registry: registry, name: name, version: version, kind: kind)
+    val artifact = PackageArchiveCandidate(variant: graph_variant(host), sha256: GRAPH_DIGEST, length: 1234)
+    PackageReleaseSidecar(artifacts: PackageReleaseArtifacts(identity: identity, sidecar_sha256: digest,
+        candidates: [artifact], dependency_free: dependencies.len() == 0), dependencies: dependencies)
+
+fn graph_root(dependencies: [PackageRegistryDependency] = []) -> PackageReleaseSidecar:
+    graph_release("@test/root", "1.0.0", dependencies, "app")
+
+fn graph_root_selection(root: PackageReleaseSidecar) -> PackageArchiveSelection:
+    val request = PackageArchiveRequest(role: "distribution", profile: "release", phase: None)
+    match select_package_archive(root.artifacts, request, graph_host()):
+        case Ok(value): value
+        case Err(reason): panic("Invalid exact graph root fixture: " + reason)
+
+fn solve_graph_fixture(root: PackageReleaseSidecar, candidates: [PackageReleaseSidecar]) -> Result<PackageRegistryGraph, text>:
+    solve_registry_package_graph(graph_root_selection(root), root, candidates, graph_host())
+
+fn graph_version(graph: PackageRegistryGraph, name: text) -> text:
+    for node in graph.nodes:
+        if node.identity.name == name:
+            return node.identity.version
+    panic("Missing solved graph node " + name)
+
+fn graph_refusal(result: Result<PackageRegistryGraph, text>) -> text:
+    match result:
+        case Err(reason): reason
+        case Ok(_): panic("Expected graph resolution to fail")
+
+fn graph_or_fail(result: Result<PackageRegistryGraph, text>) -> PackageRegistryGraph:
+    match result:
+        case Ok(graph): graph
+        case Err(reason): panic("Unexpected graph resolution failure: " + reason)
+
+fn graph_failed(result: Result<PackageRegistryGraph, text>) -> bool:
+    match result:
+        case Ok(_): false
+        case Err(_): true
+
+describe "bounded pure registry graph resolution":
+    it "retains the exact root when its declared dependency list is empty":
+        val root = graph_root()
+        val graph = graph_or_fail(solve_graph_fixture(root, []))
+        expect(graph.nodes.len()).to_equal(1)
+        expect(graph.edges.len()).to_equal(0)
+        expect(graph.root.artifact.sha256).to_equal(GRAPH_DIGEST)
+        expect(graph_version(graph, "@test/root")).to_equal("1.0.0")
+
+    it "intersects a diamond globally and emits one shared dependency":
+        val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/b", "*")])
+        val a = graph_release("@test/a", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+        val b = graph_release("@test/b", "1.0.0", [graph_dependency("@test/core", ">=1.5.0 <2.0.0")])
+        val graph = graph_or_fail(solve_graph_fixture(root, [a, graph_release("@test/core", "2.0.0"), b,
+            graph_release("@test/core", "1.2.0"), graph_release("@test/core", "1.5.0")]))
+        expect(graph.nodes.len()).to_equal(4)
+        expect(graph.edges.len()).to_equal(4)
+        expect(graph_version(graph, "@test/core")).to_equal("1.5.0")
+        expect(graph.nodes[0].identity.name).to_equal("@test/a")
+        expect(graph.nodes[3].identity.name).to_equal("@test/root")
+
+    it "backtracks from the highest candidate when its dependencies conflict":
+        val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/b", "*")])
+        val high = graph_release("@test/a", "2.0.0", [graph_dependency("@test/core", "^2.0.0")])
+        val low = graph_release("@test/a", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+        val b = graph_release("@test/b", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+        val graph = graph_or_fail(solve_graph_fixture(root, [high, low, b, graph_release("@test/core", "1.0.0"),
+            graph_release("@test/core", "2.0.0")]))
+        expect(graph_version(graph, "@test/a")).to_equal("1.0.0")
+        expect(graph_version(graph, "@test/core")).to_equal("1.0.0")
+
+    it "rejects a later constraint that conflicts with an already selected version":
+        val root = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/z", "*")])
+        val a = graph_release("@test/a", "1.0.0", [graph_dependency("@test/core", "^1.0.0")])
+        val z = graph_release("@test/z", "1.0.0", [graph_dependency("@test/core", "^2.0.0")])
+        val reason = graph_refusal(solve_graph_fixture(root, [a, z, graph_release("@test/core", "1.0.0")]))
+        expect(reason).to_contain("@test/z@1.0.0")
+        expect(reason).to_contain("requires @test/core ^2.0.0")
+        expect(reason).to_contain("selected 1.0.0")
+
+    it "terminates cycles with one selected version per package":
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        val a = graph_release("@test/a", "1.0.0", [graph_dependency("@test/b", "^1.0.0")])
+        val b = graph_release("@test/b", "1.1.0", [graph_dependency("@test/a", "^1.0.0")])
+        val graph = graph_or_fail(solve_graph_fixture(root, [a, b]))
+        expect(graph.nodes.len()).to_equal(3)
+        expect(graph.edges.len()).to_equal(3)
+
+    it "checks cycles back to the exact root instead of upgrading it":
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        val incompatible = graph_release("@test/a", "1.0.0", [graph_dependency("@test/root", "^2.0.0", "app")])
+        val alternate_root = graph_release("@test/root", "2.0.0", [], "app")
+        val reason = graph_refusal(solve_graph_fixture(root, [incompatible, alternate_root]))
+        expect(reason).to_contain("selected 1.0.0")
+        val compatible = graph_release("@test/a", "1.0.0", [graph_dependency("@test/root", "^1.0.0", "app")])
+        expect(graph_or_fail(solve_graph_fixture(root, [compatible])).nodes.len()).to_equal(2)
+
+    it "ignores target-conditioned edges only when the current host is excluded":
+        val root = graph_root([graph_dependency("@test/native", "*"),
+            graph_dependency("@test/foreign", "*", "library", "distribution", ["aarch64-apple-darwin"], "other.authority"),
+            graph_dependency("@test/compiler", "*", "compiler", "distribution", ["aarch64-apple-darwin"])])
+        val graph = graph_or_fail(solve_graph_fixture(root, [graph_release("@test/native", "1.0.0")]))
+        expect(graph.nodes.len()).to_equal(2)
+        expect(graph.edges.len()).to_equal(1)
+
+    it "rejects active foreign authority edges and foreign catalog entries":
+        val root = graph_root([graph_dependency("@test/a", "*", "library", "distribution", [], "other.authority")])
+        expect(graph_refusal(solve_graph_fixture(root, []))).to_contain("foreign authority")
+        val foreign = graph_release("@test/a", "1.0.0", [], "library", GRAPH_HOST, GRAPH_DIGEST, "other.authority")
+        expect(graph_refusal(solve_graph_fixture(graph_root(), [foreign]))).to_contain("foreign authority")
+
+    it "requires an explicit phase contract for compiler dependencies":
+        val root = graph_root([graph_dependency("@test/compiler", "*", "compiler")])
+        expect(graph_refusal(solve_graph_fixture(root, []))).to_contain("explicit phase contract")
+
+    it "refuses divergent kind or role requirements in the same linkage domain":
+        val roles = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/a", "*", "library", "sdk")])
+        expect(graph_refusal(solve_graph_fixture(roles, []))).to_contain("divergent kind/role")
+        val kinds = graph_root([graph_dependency("@test/a", "*"), graph_dependency("@test/a", "*", "tool")])
+        expect(graph_refusal(solve_graph_fixture(kinds, []))).to_contain("divergent kind/role")
+
+    it "uses the existing variant selector to skip incompatible hosts":
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        val high = graph_release("@test/a", "2.0.0", [], "library", "x86_64-unknown-linux-gnu")
+        val low = graph_release("@test/a", "1.0.0")
+        expect(graph_version(graph_or_fail(solve_graph_fixture(root, [high, low])), "@test/a")).to_equal("1.0.0")
+
+    it "is independent of catalog arrival order including equal-precedence build metadata":
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        val a = graph_release("@test/a", "1.0.0+a")
+        val z = graph_release("@test/a", "1.0.0+z")
+        val older = graph_release("@test/a", "0.9.0")
+        val first = graph_or_fail(solve_graph_fixture(root, [z, older, a]))
+        val second = graph_or_fail(solve_graph_fixture(root, [a, z, older]))
+        expect(graph_version(first, "@test/a")).to_equal("1.0.0+a")
+        expect(graph_version(second, "@test/a")).to_equal(graph_version(first, "@test/a"))
+
+    it "preserves prerelease opt-in semantics from the shared version owner":
+        val preview = graph_release("@test/a", "1.0.0-rc.1")
+        expect(graph_failed(solve_graph_fixture(graph_root([graph_dependency("@test/a", "*")]), [preview]))).to_be(true)
+        val requested = graph_root([graph_dependency("@test/a", "^1.0.0-rc.1")])
+        expect(graph_version(graph_or_fail(solve_graph_fixture(requested, [preview])), "@test/a")).to_equal("1.0.0-rc.1")
+
+    it "rejects conflicting immutable release bindings":
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        val original = graph_release("@test/a", "1.0.0")
+        val different = graph_release("@test/a", "1.0.0", [], "library", GRAPH_HOST, GRAPH_OTHER_DIGEST)
+        expect(graph_refusal(solve_graph_fixture(root, [original, different]))).to_contain("conflicting sidecar digests")
+
+    it "refuses ambiguous variants rather than silently choosing a lower release":
+        val root = graph_root([graph_dependency("@test/a", "*")])
+        val ordinary = graph_release("@test/a", "2.0.0")
+        val first = ordinary.artifacts.candidates[0]
+        val second = PackageArchiveCandidate(variant: first.variant, sha256: GRAPH_OTHER_DIGEST, length: 1234)
+        val ambiguous = PackageReleaseSidecar(artifacts: PackageReleaseArtifacts(identity: ordinary.artifacts.identity,
+            sidecar_sha256: ordinary.artifacts.sidecar_sha256, candidates: [first, second], dependency_free: true), dependencies: [])
+        val reason = graph_refusal(solve_graph_fixture(root, [ambiguous, graph_release("@test/a", "1.0.0")]))
+        expect(reason).to_contain("ambiguous variants")
+
+    it "checks the exact root archive binding before searching":
+        val root = graph_root()
+        val selected = graph_root_selection(root)
+        val changed = PackageArchiveSelection(identity: selected.identity, sidecar_sha256: selected.sidecar_sha256,
+            artifact: PackageArchiveCandidate(variant: selected.artifact.variant, sha256: GRAPH_OTHER_DIGEST, length: 1234))
+        expect(graph_refusal(solve_registry_package_graph(changed, root, [], graph_host()))).to_contain("Root exact archive plan")
+
+    it "bounds catalog size before exploring candidates":
+        var too_many: [PackageReleaseSidecar] = []
+        for index in 0..513:
+            too_many.push(graph_release("@test/a", "1.0.0"))
+        expect(graph_refusal(solve_graph_fixture(graph_root(), too_many))).to_contain("512-release limit")

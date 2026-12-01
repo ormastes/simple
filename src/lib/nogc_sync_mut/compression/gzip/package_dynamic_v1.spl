@@ -1,0 +1,95 @@
+# Bounded transactional RFC1951 dynamic-table parsing. No payload is decoded
+# here; NeedInput retains no partial tables and caller keeps only header bytes.
+# At most316 lengths are decoded; <=14+57+316*(15+7)=7023 header bits.
+# Reparse is bounded by that fixed alphabet cap, never compressed block size.
+use std.nogc_sync_mut.compression.gzip.inflate.{HuffTable, _bits, huffman_build, _huffman_counts, _huffman_counts_valid}
+
+@allow(primitive_api) # reason: Huffman symbol and end bit cursor; -2 means incomplete, -1 invalid prefix
+pub struct GzipHuffmanSymbolV1:
+    symbol: i64
+    end: i64
+
+@allow(primitive_api) # reason: validated RFC1951 table and bit offset are internal wire decoding inputs
+pub fn gzip_stream_huffman_symbol_v1(data: [u8], start: i64, table: HuffTable) -> GzipHuffmanSymbolV1:
+    if table.symbols.len() == 0: return GzipHuffmanSymbolV1(symbol: -1, end: start)
+    val total = data.len() * 8
+    var position = start
+    var code = 0
+    var first = 0
+    var offset = 0
+    for width in 1..16:
+        if position >= total: return GzipHuffmanSymbolV1(symbol: -2, end: start)
+        code = code | _bits(data, position, 1)
+        position = position + 1
+        val count = table.counts[width]
+        val delta = code - first
+        if delta >= 0 and delta < count:
+            return GzipHuffmanSymbolV1(symbol: table.symbols[offset + delta], end: position)
+        if width == 1 and table.symbols.len() == 1 and count == 1:
+            return GzipHuffmanSymbolV1(symbol: -1, end: start)
+        offset = offset + count
+        first = (first + count) << 1
+        code = code << 1
+    GzipHuffmanSymbolV1(symbol: -1, end: start)
+
+@allow(primitive_api) # reason: exact DEFLATE header end bit offset
+pub struct GzipDynamicTablesV1:
+    literal: HuffTable
+    distance: HuffTable
+    end: i64
+
+pub enum GzipDynamicParseV1:
+    NeedInput
+    Malformed
+    Ready(GzipDynamicTablesV1)
+
+@allow(primitive_api) # reason: input bit offset is the DEFLATE wire cursor, not package identity
+pub fn gzip_stream_dynamic_tables_v1(data: [u8], start: i64) -> GzipDynamicParseV1:
+    val total = data.len() * 8
+    var bp = start
+    if start < 0: return GzipDynamicParseV1.Malformed
+    if total - bp < 14: return GzipDynamicParseV1.NeedInput
+    val hlit = _bits(data, bp, 5) + 257
+    val hdist = _bits(data, bp + 5, 5) + 1
+    val hclen = _bits(data, bp + 10, 4) + 4
+    bp = bp + 14
+    if hlit > 286 or hdist > 30: return GzipDynamicParseV1.Malformed
+    if total - bp < hclen * 3: return GzipDynamicParseV1.NeedInput
+    val slots = [3,17,15,13,11,9,7,5,4,6,8,10,12,14,16,18,0,1,2]
+    var lengths: [i64] = []
+    for index in 0..19:
+        val slot = slots[index]
+        lengths.push(if slot < hclen: _bits(data, bp + slot * 3, 3) else: 0)
+    bp = bp + hclen * 3
+    val counts = _huffman_counts(lengths)
+    if not _huffman_counts_valid(counts, false, false): return GzipDynamicParseV1.Malformed
+    val code_table = huffman_build(lengths, counts)
+    var decoded: [i64] = []
+    val want = hlit + hdist
+    while decoded.len() < want:
+        val answer = gzip_stream_huffman_symbol_v1(data, bp, code_table)
+        if answer.symbol == -2: return GzipDynamicParseV1.NeedInput
+        if answer.symbol < 0: return GzipDynamicParseV1.Malformed
+        bp = answer.end
+        if answer.symbol < 16:
+            decoded.push(answer.symbol)
+        else:
+            if answer.symbol > 18 or (answer.symbol == 16 and decoded.len() == 0): return GzipDynamicParseV1.Malformed
+            val bits = if answer.symbol == 16: 2 elif answer.symbol == 17: 3 else: 7
+            if total - bp < bits: return GzipDynamicParseV1.NeedInput
+            val repeat = (if answer.symbol == 18: 11 else: 3) + _bits(data, bp, bits)
+            bp = bp + bits
+            if repeat > want - decoded.len(): return GzipDynamicParseV1.Malformed
+            val fill = if answer.symbol == 16: decoded[decoded.len() - 1] else: 0
+            for index in 0..repeat: decoded.push(fill)
+    var literals: [i64] = []
+    var distances: [i64] = []
+    for index in 0..hlit: literals.push(decoded[index])
+    for index in hlit..want: distances.push(decoded[index])
+    val literal_counts = _huffman_counts(literals)
+    val distance_counts = _huffman_counts(distances)
+    if literals[256] == 0 or not _huffman_counts_valid(literal_counts, false, true) or
+            not _huffman_counts_valid(distance_counts, true, true):
+        return GzipDynamicParseV1.Malformed
+    GzipDynamicParseV1.Ready(GzipDynamicTablesV1(literal: huffman_build(literals, literal_counts),
+        distance: huffman_build(distances, distance_counts), end: bp))

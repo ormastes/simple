@@ -1,0 +1,96 @@
+"""Tail, alias, access and numeric contracts for the tile DSL, as plain data."""
+
+use std.common.processing.processing_ir.{ProcessingIrValidation}
+
+val TILE_ACCESS_READ: i64 = 1
+val TILE_ACCESS_WRITE: i64 = 2
+val TILE_ACCESS_READ_WRITE: i64 = 3
+
+val TILE_NUMERIC_STANDARD: i64 = 1
+val TILE_NUMERIC_STRICT: i64 = 2
+val TILE_NUMERIC_APPROXIMATE: i64 = 3
+
+# The numeric contract of one operation. `accuracy` names the accepted
+# approximation and is required (only) for the approximate policy.
+struct TileNumericPolicy:
+    kind: i64
+    accuracy: text
+
+# One axis of a tiled domain: `total` elements cut into tiles of `tile`.
+struct TileTailRule:
+    total: i64
+    tile: i64
+
+# A half-open element range `[start, end)` of one allocation.
+struct TileSpan:
+    allocation: i64
+    start: i64
+    end: i64
+    access: i64
+
+fn tile_tail_rule_valid(rule: TileTailRule) -> bool:
+    rule.total >= 0 and rule.tile > 0
+
+# Number of valid elements owned by tile `index`; 0 outside the tile grid.
+fn tile_tail_valid_extent(rule: TileTailRule, index: i64) -> i64:
+    if not tile_tail_rule_valid(rule) or rule.total == 0 or index < 0:
+        return 0
+    # Compare against the last tile index so `index * tile` cannot overflow.
+    if index > (rule.total - 1) / rule.tile:
+        return 0
+    val remaining = rule.total - index * rule.tile
+    if remaining < rule.tile:
+        return remaining
+    rule.tile
+
+# True when tile `index` owns element `lane` (a position inside the tile).
+fn tile_tail_owns(rule: TileTailRule, index: i64, lane: i64) -> bool:
+    lane >= 0 and lane < tile_tail_valid_extent(rule, index)
+
+fn tile_span_valid(span: TileSpan) -> bool:
+    span.start >= 0 and span.end >= span.start
+
+fn tile_spans_overlap(a: TileSpan, b: TileSpan) -> bool:
+    a.allocation == b.allocation and a.start < a.end and b.start < b.end and a.start < b.end and b.start < a.end
+
+# The output must be writable and must not overlap any input.
+fn tile_alias_validate(output: TileSpan, inputs: [TileSpan]) -> ProcessingIrValidation:
+    if not tile_span_valid(output):
+        return ProcessingIrValidation(valid: false, reason: "tile-alias-invalid-span")
+    if output.access != TILE_ACCESS_WRITE and output.access != TILE_ACCESS_READ_WRITE:
+        return ProcessingIrValidation(valid: false, reason: "tile-alias-output-not-writable")
+    for input in inputs:
+        if not tile_span_valid(input):
+            return ProcessingIrValidation(valid: false, reason: "tile-alias-invalid-span")
+        if tile_spans_overlap(output, input):
+            return ProcessingIrValidation(valid: false, reason: "tile-alias-output-overlaps-input")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+fn tile_numeric_policy_validate(policy: TileNumericPolicy) -> ProcessingIrValidation:
+    if policy.kind != TILE_NUMERIC_STANDARD and policy.kind != TILE_NUMERIC_STRICT and policy.kind != TILE_NUMERIC_APPROXIMATE:
+        return ProcessingIrValidation(valid: false, reason: "tile-numeric-unknown-policy")
+    if policy.kind == TILE_NUMERIC_APPROXIMATE and policy.accuracy == "":
+        return ProcessingIrValidation(valid: false, reason: "tile-numeric-approximate-needs-accuracy")
+    ProcessingIrValidation(valid: true, reason: "ok")
+
+fn tile_numeric_rank(kind: i64) -> i64:
+    if kind == TILE_NUMERIC_STRICT:
+        return 3
+    if kind == TILE_NUMERIC_STANDARD:
+        return 2
+    1
+
+# True when `offered` meets `required`; a backend may only strengthen a policy.
+fn tile_numeric_policy_satisfies(offered: TileNumericPolicy, required: TileNumericPolicy) -> bool:
+    if not tile_numeric_policy_validate(offered).valid or not tile_numeric_policy_validate(required).valid:
+        return false
+    if required.kind == TILE_NUMERIC_APPROXIMATE and offered.kind == TILE_NUMERIC_APPROXIMATE:
+        return offered.accuracy == required.accuracy
+    tile_numeric_rank(offered.kind) >= tile_numeric_rank(required.kind)
+
+export TILE_ACCESS_READ, TILE_ACCESS_WRITE, TILE_ACCESS_READ_WRITE
+export TILE_NUMERIC_STANDARD, TILE_NUMERIC_STRICT, TILE_NUMERIC_APPROXIMATE
+export TileNumericPolicy, TileTailRule, TileSpan
+export tile_tail_rule_valid, tile_tail_valid_extent, tile_tail_owns
+export tile_span_valid, tile_spans_overlap, tile_alias_validate
+export tile_numeric_policy_validate, tile_numeric_policy_satisfies

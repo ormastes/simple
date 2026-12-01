@@ -8,6 +8,47 @@ For the Windows & macOS cross-platform Caret + Orchestrator verification and
 fix matrix (`src/app/orchestrator/**`, `src/app/llm_caret/**`), see
 [orchestrator_caret_windows_macos.md](orchestrator_caret_windows_macos.md).
 
+## Server + client rows — 2026-12-01 (Claude session)
+
+Against `release/1.0.0` at `ab8d0c19209`, on this aarch64 Linux host. Every
+row is **Rust seed interpreter, diagnostic**: seed
+`~/.cache/simple-interim-seed/f43f68c218e/simple`, sha256 `f5e6d28ee6bb…`.
+`bin/simple` points at it and says it is a bootstrap seed. No native peer
+and no full-CLI binary exist (see the P4 sections below), so none of this is
+native qualification. Every run was capped with `systemd-run --user --scope
+-p MemoryMax=8G -p MemorySwapMax=0` and run one at a time. No source changed.
+
+The "binaries" are two shell wrappers, `orch-seed.sh` (sha256 `d364001c…`)
+and `caret-seed.sh` (sha256 `3f892da8…`). Each one `cd`s to the worktree and
+`exec`s `<seed> run src/app/{orchestrator,llm_caret}/main.spl "$@"`. **They
+send the seed's stderr to a file**, which is the only way the fixture's
+`stderr == ""` check holds, because the seed prints visibility and gc warnings
+on every start. A wrapper's sha is not a pinned compiled binary, so these runs
+do not close todo 495 and do not flip any BLOCKED row. Evidence: the
+`caret1/`, `ccli/` and `cancel/` directories plus the wrappers are in
+`/home/yoon/dev/orch-srv-client-evidence-20261201/` (not committed).
+
+| Row | Command | Result |
+|---|---|---|
+| `caret-serve` start + `caret-client` status/shutdown | Wrapper: `caret-serve --runtime-dir <rt> --config servers.sdn --controller-id ctrl-seed` in the background, then `caret_native_loopback_spec.spl` with `SIMPLE_CARET_LOOPBACK_{BINARY,CONFIG,ROOT,CONTROLLER}` pointing at it | **PASS (seed, diagnostic)**: `executed=1 passed=1`. `server.sdn` appeared about 10 s after start, with `listenAddr 127.0.0.1:39171`. The client printed `status=running` with the expected controller, then `shutdown=stopped`. The server process exited by itself, the runtime dir was removed, and a later `status` returned exit 1 with `orchestrator-caret-server-not-running`. This was a single run, and the margin is thin: the spec bounds each client call at 10 s, and a seed start takes about 5–10 s. |
+| Caret → controller metadata CLI (submit/inspect, replay, conflict, wrong controller, relative exe, extra arg) | `caret_controller_cli_acceptance_spec.spl` with `SIMPLE_CARET_ACCEPTANCE_*` / `SIMPLE_ORCHESTRATOR_ACCEPTANCE_*` set to the wrappers | **5 of 6 passed (seed, diagnostic)**; `outcome=ERROR executed=6 failed=1`. The failure is in "identical replay": the replay submit got `code: controller-timeout` (exit 1). Caret bounds the controller child at 10 s (`orchestrator_client.spl:164`), and here that child is a whole seed start. The same replay passed twice in the manual flow below (caret round trip 14.2–15.0 s, of which the controller child took about 4.7 s). This is classed as a seed-speed timeout rather than a product defect; the bound was not raised. |
+| Controller cancel (no spec case covers it) | `cancel/transcript.txt`: `local-init → submit (caret) → inspect (caret) → cancel → inspect (caret) → cancel again → cancel with the wrong digest → resubmit the same UID (caret) → inspect` | **PASS (seed, diagnostic)**. Cancel returned `intent-cancelled` with `terminationObserved: false`. Inspect then showed `desiredState: cancellation-requested`, `runtimeState: unobserved` and `executionAuthorized: false`. A repeat cancel is idempotent (same receipt, exit 0). A wrong digest is refused with `desired-cancel-source-mismatch` (exit 1, `reconciliationRequired: true`). A resubmit of the cancelled UID is refused through caret with `controller-error` (exit 1). A direct controller call takes about 4.6–6.1 s, and a caret round trip 11.6–15.0 s. |
+| `gateway-stdio-v1` (SSH gateway server) | `echo '{}' \| <seed> run src/app/orchestrator/main.spl gateway-stdio-v1`, with no gateway config | Exit 1, empty stdout: the config load fails first (`~/.config/simple/orchestrator-gateway.sdn` is absent). The SSH round trip stays **BLOCKED** for the reason recorded on 2026-11-26 (the seed has no `rt_stdin_read`/`rt_stdout_write`, so it needs a compiled `simple-orchestrator` peer). That reason was not re-tested today. |
+
+Still open for these rows:
+
+- **Native rows stay NOT_RUN or BLOCKED.** That covers `caret_native_loopback`
+  with a native peer, `caret_controller_cli` with pinned compiled binaries
+  (todo 495), the qualification `--only ssh` row, and the stdio gateway round
+  trip. They wait on a linked `simple-orchestrator` peer or the P4 full CLI.
+  Resume with the same two specs and the same env names, pointed at absolute
+  native binary paths and their sha256 values.
+- **`controller-service-*` was not exercised.** Every verb except install
+  first opens an installed V3 controller local root
+  (`controller_local_root_open_v3`, which is pinned by config digest), and
+  dispatch then needs an enrolled Host. Neither is provisioned on this host
+  (see the blocked-rows table below).
+
 ## Status — 2026-11-29 (Claude session)
 
 Against `release/1.0.0` at `16af389b28d`. Spec evidence below is from the
@@ -108,6 +149,7 @@ started. Evidence logs are in `/home/yoon/dev/orch-p3a-evidence-20261130/`
 | `caret-serve` + `caret-client` loopback (native) | `caret/run.sh <peer>`: `caret-serve --runtime-dir … --config servers.sdn`, then client `status`, `shutdown`, `status` | **NOT RUN**: no native peer exists. The script and the same-host `servers.sdn` were prepared and never executed. | `caret/run.sh`, `caret/servers.sdn` |
 | Qualification `--only ssh` | `run-orchestrator-native-qualification.shs --only ssh --no-guest` | **BLOCKED with the P3a binary**, by this run's reading of `run_spec` (script line 393), not a script verdict: the ssh row runs `<bin> test <spec>`, and the bootstrap CLI has only `compile`/`native-build`. The hybrid row (Rust seed runner, diagnostic, plus a native `--peer`) was **NOT RUN** because no peer linked. | — |
 | Rootless Podman | `podman info`; `podman run --rm docker.io/library/busybox:latest echo hi-from-busybox` | **PASS**: rc=0, `rootless: true`, cgroup v2 with the systemd manager, runc, and busybox printed `hi-from-busybox`. | `podman-info.txt`, `podman-smoke.txt` |
+| CI runner `native-container` Job through rootless Podman (2026-12-01) | `bin/simple test test/02_integration/app/ci/pipeline_runner_spec.spl` (Rust seed interpreter, diagnostic) | **PASS 8/8** after two probe false negatives were fixed (runner `unshare`/`newuidmap --version`, provider leaf `cgroup.subtree_control`). The busybox digest Job prints the run nonce, `/run/.containerenv`, a read-only rootfs and cgroup `memory.max=67108864 cpu.max=50000 100000`, then is destroyed with no container left. The seed binary also ran from a local `debian` image via the runner (`hello-from-simple-in-podman`). Restart/recover live proof is still open. | `.spipe/simple_orchestrator/state.md` § Slice 2c |
 | Workspace start → exec → stop → destroy through the orchestrator client | `caret-client <rt> launch … --container busybox:1.36 --workspace <dir>`, then `close` and `cleanup` | **NOT RUN**: no native peer exists. `caret-client launch` takes `--container` (`caret_session_service_v1.spl:47-72`, the rootless cs container lifecycle, store root overridable through `SIMPLE_CONTAINER_SESSION_ROOT`), so this needs a linked peer, not root. | — |
 | Shared-API Linux Podman fresh route | `podman_shared_api_live_spec.spl` | **BLOCKED.** It opens the root-owned `/etc/simple/container` (`linux_machine_policy_owner_v1.spl:443-449`, no caller override), and that path is absent on this host, as is `/var/lib/simple/container`. Missing prerequisite: a root-installed machine policy plus a fresh-owner launch template. | — |
 | Peer build, plain + `SIMPLE_BOOTSTRAP=1` (no namespace, `MemorySwapMax=0`) | `SIMPLE_BOOTSTRAP=1 P3A native-build src/app/orchestrator/main.spl --threads 4` | **OOM-killed** at 16.0 G (0 swap) after 2 min, in `phase=source_closure`. There was no SCV-E failure on this route. | `build-bootstrap1.log` |

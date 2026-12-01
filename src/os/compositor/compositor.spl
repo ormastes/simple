@@ -79,7 +79,7 @@ use os.compositor.wm_action_lifecycle.{
     wm_lifecycle_resize_grip_hit
 }
 use nogc_sync_mut.ui.session.{UISession}
-use std.gc_async_mut.ui.gui_content_renderer.{gui_session_content_frame}
+use std.gc_async_mut.ui.gui_content_renderer.{GuiContentEngineCache}
 use common.ui.wm_chrome_theme.{wm_chrome_theme}
 use os.compositor.shared_mdi_framebuffer_scene.{
     SharedMdiRenderWindow,
@@ -429,6 +429,9 @@ class Compositor:
     gui_content_handles: [i64]
     gui_content_trees: [UITree]
     gui_content_focused_ids: [text]
+    # One retained CPU engine per GUI-session window: a fresh engine per frame
+    # leaked ~20 MB per window per frame under the seed JIT (re-loaded face).
+    gui_content_engines: GuiContentEngineCache
     desktop_clipboard_text: text
     pixel_content_registry_addr: i64
     next_content_handle_index: i64
@@ -507,6 +510,7 @@ class Compositor:
             gui_content_handles: [],
             gui_content_trees: [],
             gui_content_focused_ids: [],
+            gui_content_engines: GuiContentEngineCache.empty(),
             desktop_clipboard_text: "",
             pixel_content_registry_addr: 0,
             next_content_handle_index: 0,
@@ -826,6 +830,7 @@ class Compositor:
             i = i - 1
 
     me destroy_window(id: i32):
+        self.gui_content_engines.release(id.to_text())
         val removed_index = self.surface_index(id as u64)
         if removed_index < 0:
             # A delayed close may race a prior owner-side destruction. Clear
@@ -1371,6 +1376,7 @@ class Compositor:
         ) != surface.height - 36):
             return false
         self._release_gui_content(surface.content_handle)
+        self.gui_content_engines.release(surface.id.to_text())
         if (surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE and
             surface.content_handle != handle):
             self._release_pixel_content(surface.content_handle)
@@ -1664,6 +1670,7 @@ class Compositor:
                     self._release_gui_content(surface.content_handle)
                     if self.gui_content_index(surface.content_handle) >= 0:
                         return
+                    self.gui_content_engines.release(surface.id.to_text())
                 elif surface.content_kind == WM_CONTENT_KIND_PIXEL_SURFACE:
                     if (surface.content_handle <= 0 or
                         self.pixel_content_index(surface.content_handle) < 0):
@@ -2740,11 +2747,11 @@ class Compositor:
                                 session.dispatch(UIEvent.FocusEvent(
                                     focused_id, "focus"
                                 ))
-                            val frame = gui_session_content_frame(
+                            val frame = self.gui_content_engines.render_selected(
                                 session, s.id.to_text(), "", 0, 0,
                                 content_w, content_h, 1,
-                                s.content_revision, []
-                            )
+                                s.content_revision, [], "cpu"
+                            ).frame
                             if frame.pixels.len() == content_w * content_h:
                                 self.backend.blit_pixels(
                                     s.x + 4, s.y + 32,

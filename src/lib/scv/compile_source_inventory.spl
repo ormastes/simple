@@ -460,6 +460,38 @@ fn compile_source_inventory_decimal_v1(value: text) -> i64?:
 fn compile_source_inventory_decode_v1(content: text) -> CompileSourceInventoryReadV1:
     compile_source_inventory_decode_content_v1(content, "")
 
+# Canonical rows have five fixed-width digest fields after the identity.
+# Slice those fields directly instead of allocating a seven-item split array.
+# Unexpected widths/separators retain the original parser and its diagnostics.
+fn compile_source_inventory_decode_row_v1(row: text) -> CompileSourceInventoryEntryV1?:
+    val first = row.index_of("|")
+    if first >= 0 and row.byte_len() > first + 325:
+        if row.byte_at(first + 65) == 124 and row.byte_at(first + 130) == 124 and
+                row.byte_at(first + 195) == 124 and row.byte_at(first + 260) == 124 and
+                row.byte_at(first + 325) == 124:
+            val content = row.substring(first + 1, first + 65)
+            val semantic = row.substring(first + 66, first + 130)
+            val exports = row.substring(first + 131, first + 195)
+            val initializer = row.substring(first + 196, first + 260)
+            val provider = row.substring(first + 261, first + 325)
+            val size_text = row.substring(first + 326)
+            # An extra delimiter inside a digest/size must remain row-invalid,
+            # not become a later noncanonical-field error.
+            if not content.contains("|") and not semantic.contains("|") and
+                    not exports.contains("|") and not initializer.contains("|") and
+                    not provider.contains("|") and not size_text.contains("|"):
+                val size = compile_source_inventory_decimal_v1(size_text)
+                if size == None: return None
+                return Some(CompileSourceInventoryEntryV1(
+                    row.substring(0, first), content, semantic, exports,
+                    initializer, provider, size!))
+    val fields = row.split("|")
+    if fields.len() != 7: return None
+    val size = compile_source_inventory_decimal_v1(fields[6])
+    if size == None: return None
+    Some(CompileSourceInventoryEntryV1(
+        fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], size!))
+
 # Only the immutable-generation reader supplies a digest, after hashing the
 # same bounded content and comparing it with the captured pointer. Keep this
 # helper private: callers of the public decoder still get an independent hash.
@@ -486,15 +518,10 @@ fn compile_source_inventory_decode_content_v1(
         val row_num = index - 2
         if log_decode_progress and row_num % 5000 == 0:
             stderr_write("[scv] decode progress={row_num}/{count}\n")
-        val fields = lines[index].split("|")
-        if fields.len() != 7:
+        val decoded = compile_source_inventory_decode_row_v1(lines[index])
+        if decoded == None:
             return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", nil)
-        val size_opt = compile_source_inventory_decimal_v1(fields[6])
-        if size_opt == None:
-            return CompileSourceInventoryReadV1(false, "inventory-row-invalid", "", nil)
-        val size = size_opt!
-        val entry = CompileSourceInventoryEntryV1(
-            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], size)
+        val entry = decoded!
         # The wire header and decimal parser already enforce their canonical
         # spellings. Validate the remaining encoder invariants directly:
         # valid fields and strictly increasing byte-ordered unique identities.

@@ -1,0 +1,195 @@
+# Real disk/codec fixture. An explicitly trusted existing stable parent is
+# required. Test-only wire/payload arrays are bounded fixture generators, not
+# production streaming implementation. This is not registry/live TLS evidence.
+use app.pkg.archive.{PackageArchiveLimits, encode_package_archive}
+use app.pkg.archive_descriptor.{PackageDescriptorIdentity, PackageDescriptorVariant}
+use app.pkg.archive_selection.{PackageArchiveSelection, PackageArchiveCandidate}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.archive_spool.{PackageArchiveSpoolV1, create_package_archive_spool_v1}
+use app.pkg.archive_stream.{PackageArchiveStream, PackageArchiveStreamStep}
+use app.pkg.archive_stream_integrity.{PackageIntegrityStreamV1}
+use app.pkg.archive_stream_stage_sink.{PackageProvisionalStreamStageV1, PackageProvisionalStagePhaseV1}
+use app.pkg.archive_stage.{StagedPackageArchive}
+use app.pkg.storage.{PackageStorageSelection}
+use std.common.storage_roots.{CanonicalPath}
+use std.common.archive.ustar.{UstarFile, UstarEntryHeader}
+use std.common.archive.ustar_stream.{UstarStreamEvent}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.nogc_sync_mut.io.env_ops.{env_get}
+use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+fn _selection(digest: text, length: i64) -> PackageArchiveSelection:
+    PackageArchiveSelection(identity: PackageDescriptorIdentity(registry: "simple.fixture", name: "@test/stream", version: "1.0.0", kind: "library"),
+        sidecar_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        artifact: PackageArchiveCandidate(sha256: digest, length: length,
+            variant: PackageDescriptorVariant(role: "distribution", host: "x86_64-pc-windows-msvc", profile: "release",
+                package_epoch: 3, cpu_baseline: None, libc: None, minimum_libc: None,
+                compiler_abi: None, runtime_abi: None, plugin_abi: None, phase: None)))
+
+fn _descriptor() -> [u8]:
+    text_to_bytes_linear(sdn_encode_canonical(SdnValue.Dict({
+        "package": SdnValue.Dict({"schema": SdnValue.String("simple-package/1"), "registry": SdnValue.String("simple.fixture"),
+            "name": SdnValue.String("@test/stream"), "version": SdnValue.String("1.0.0"), "kind": SdnValue.String("library")}),
+        "artifact": SdnValue.Dict({"role": SdnValue.String("distribution")}),
+        "archive": SdnValue.Dict({"format": SdnValue.String("simple-spk-archive/1"), "container": SdnValue.String("tar"), "compression": SdnValue.String("gzip")}),
+        "platform": SdnValue.Dict({"host": SdnValue.String("x86_64-pc-windows-msvc"), "profile": SdnValue.String("release")}),
+        "compatibility": SdnValue.Dict({"package_epoch": SdnValue.Int(3)})})))
+
+class StageFixtureOwner:
+    var spool: PackageArchiveSpoolV1
+    var sink: PackageProvisionalStreamStageV1
+
+    me close() -> Result<(), text>:
+        var sink = self.sink
+        val files = sink.close_handles()
+        self.sink = sink
+        var spool = self.spool
+        val archive = spool.close()
+        self.spool = spool
+        files?
+        archive
+
+    me roundtrip(wire: [u8], expected: [u8], limits: PackageArchiveLimits) -> Result<(), text>:
+        var offset = 0
+        while offset < wire.len():
+            var chunk: [u8] = []
+            while offset < wire.len() and chunk.len() < 31:
+                chunk.push(wire[offset])
+                offset = offset + 1
+            var spool = self.spool
+            val appended = spool.append(chunk)
+            self.spool = spool
+            appended?
+        var verified_spool = self.spool
+        val verified = verified_spool.verify_finish()
+        self.spool = verified_spool
+        verified?
+        val selected = self.spool.selection
+        var integrity = PackageIntegrityStreamV1.create(selected, selected)?
+        var decoder = match PackageArchiveStream.create(limits, 65536):
+            case Ok(value): value
+            case Err(_): return Err("fixture decoder create")
+        offset = 0
+        var ended = false
+        var staged: StagedPackageArchive? = None
+        while not staged.?:
+            val step = match decoder.pull():
+                case Ok(value): value
+                case Err(_): return Err("fixture codec pull")
+            match step:
+                case PackageArchiveStreamStep.NeedInput:
+                    if ended: return Err("fixture bytes requested after EOF")
+                    if offset == wire.len():
+                        match decoder.finish_input():
+                            case Ok(_): ended = true
+                            case Err(_): return Err("fixture EOF")
+                    else:
+                        val remaining = wire.len() - offset
+                        val count = if remaining < 17: remaining else: 17
+                        var spool = self.spool
+                        val read = spool.read_at(offset, count)
+                        self.spool = spool
+                        val bytes = read?
+                        match decoder.feed(bytes):
+                            case Ok(_): offset = offset + count
+                            case Err(_): return Err("fixture codec feed")
+                case PackageArchiveStreamStep.Events(events):
+                    for event in events:
+                        integrity.accept(event)?
+                        var sink = self.sink
+                        val accepted = sink.accept(event)
+                        self.sink = sink
+                        accepted?
+                case PackageArchiveStreamStep.Finished(receipt):
+                    if not ended or offset != wire.len(): return Err("fixture premature EOF")
+                    integrity.finish(receipt)?
+                    var sink = self.sink
+                    val result = sink.finish(selected.artifact.sha256)
+                    self.sink = sink
+                    staged = Some(result?)
+        val result = match staged:
+            case Some(value): value
+            case None: return Err("fixture missing stage")
+        if result.members.len() != 4 or result.archive_sha256 != selected.artifact.sha256:
+            return Err("fixture stage receipt differs")
+        val observed = file_read_under_root_bytes(result.root, "bin/data", 65536)?
+        if observed.len() != expected.len(): return Err("fixture staged payload length differs")
+        for index in 0..expected.len():
+            if observed[index] != expected[index]: return Err("fixture staged payload bytes differ")
+        val empty = file_read_under_root_bytes(result.root, "share/empty", 1)?
+        if empty.len() != 0: return Err("fixture empty payload differs")
+        for member in result.members:
+            if member.path == "bin/data" and (member.requested_mode != 493 or member.size != expected.len()):
+                return Err("fixture executable mode/length receipt differs")
+        print "fixture verified stage retained: {result.root}"
+        Ok(())
+
+fn _negative_stage(parent: text) -> Result<(), text>:
+    var traversal = PackageProvisionalStreamStageV1.create(parent)?
+    val rejected = traversal.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "../outside", mode: 420, size: 0)))
+    traversal.close_handles()?
+    match rejected:
+        case Ok(_): return Err("stage accepted path traversal")
+        case Err(_): ()
+    if traversal.output.? or traversal.input.?: return Err("traversal retained a handle")
+    var overflow = PackageProvisionalStreamStageV1.create(parent)?
+    overflow.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "bin/data", mode: 420, size: 1)))?
+    val failed = overflow.accept(UstarStreamEvent.Data([0, 255]))
+    overflow.close_handles()?
+    match failed:
+        case Ok(_): return Err("stage accepted write overflow")
+        case Err(_): ()
+    if overflow.output.? or overflow.input.? or overflow.phase != PackageProvisionalStagePhaseV1.Failed:
+        return Err("failed stage did not close and poison its handle")
+    val untouched = file_read_under_root_bytes(overflow.root, "bin/data", 1)?
+    if untouched.len() != 0: return Err("overflow wrote bytes before refusal")
+    var truncated = PackageProvisionalStreamStageV1.create(parent)?
+    truncated.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "bin/data", mode: 420, size: 2)))?
+    truncated.accept(UstarStreamEvent.Data([255]))?
+    val short = truncated.accept(UstarStreamEvent.End)
+    truncated.close_handles()?
+    match short:
+        case Ok(_): return Err("stage accepted incomplete member")
+        case Err(_): ()
+    if truncated.output.? or truncated.input.?: return Err("truncated stage retained a handle")
+    var unsafe_mode = PackageProvisionalStreamStageV1.create(parent)?
+    val mode = unsafe_mode.accept(UstarStreamEvent.Start(UstarEntryHeader(path: "bin/data", mode: 2541, size: 0)))
+    unsafe_mode.close_handles()?
+    match mode:
+        case Ok(_): return Err("stage accepted special permission bits")
+        case Err(_): ()
+    Ok(())
+
+fn _run(parent: text) -> Result<(), text>:
+    _negative_stage(parent)?
+    var payload: [u8] = []
+    for index in 0..32769: payload.push((index % 256) as u8)
+    val limits = PackageArchiveLimits(compressed_bytes: 131072, expanded_bytes: 131072, files: 16)
+    val wire = encode_package_archive([UstarFile(path: "metadata/package.sdn", mode: 420, data: _descriptor()),
+        UstarFile(path: "bin/data", mode: 493, data: payload), UstarFile(path: "share/empty", mode: 420, data: [])], limits)?
+    val selection = _selection(package_bytes_sha256(wire)?, wire.len())
+    val spool = create_package_archive_spool_v1(selection,
+        PackageStorageSelection(path: CanonicalPath(value: parent), receipts: []), limits.compressed_bytes)?
+    val created = PackageProvisionalStreamStageV1.create(parent)
+    match created:
+        case Err(reason):
+            var cleanup = spool
+            cleanup.close()?
+            return Err(reason)
+        case Ok(sink):
+            var owner = StageFixtureOwner(spool: spool, sink: sink)
+            val result = owner.roundtrip(wire, payload, limits)
+            val closed = owner.close()
+            result?
+            closed
+
+fn main() -> i32:
+    val parent = env_get("SIMPLE_PACKAGE_SPOOL_FIXTURE_PARENT") ?? ""
+    match _run(parent):
+        case Ok(_):
+            print "PASS streamed package provisional staging: spool/fragmented codec/integrity/disk roundtrip and path/length/mode refusal"
+            0
+        case Err(reason):
+            print "FAIL streamed package provisional staging: {reason}"
+            1

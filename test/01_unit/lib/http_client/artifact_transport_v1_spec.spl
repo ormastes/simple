@@ -1,0 +1,152 @@
+# AUTHORED_UNQUALIFIED. rc.71 reaches HIR but the latest direct-run attempt
+# reports invalid operands for + without a source line or a test PASS. No
+# socket, redirect, spool or package activation qualification is inferred.
+use std.spec.*
+use std.nogc_sync_mut.http_client.artifact_transport_v1.{stream_http_artifact_exchange_v1, stream_https_artifact_v1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.io_runtime.{time_now_monotonic_ms}
+
+# Module-owned fixture state avoids mutable closure-capture assumptions.
+var artifact_fixture_packets: [[u8]] = []
+var artifact_fixture_packet_index = 0
+var artifact_fixture_packet_offset = 0
+var artifact_fixture_reads = 0
+var artifact_fixture_written = ""
+var artifact_fixture_sink_bytes: [u8] = []
+var artifact_fixture_sink_calls = 0
+var artifact_fixture_sink_failure = false
+
+fn artifact_pump_header(length: text) -> text:
+    "HTTP/1.1 200 OK\r\nContent-Length: " + length + "\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"
+
+fn artifact_fixture_reset(packets: [[u8]]):
+    artifact_fixture_packets = packets
+    artifact_fixture_packet_index = 0
+    artifact_fixture_packet_offset = 0
+    artifact_fixture_reads = 0
+    artifact_fixture_written = ""
+    artifact_fixture_sink_bytes = []
+    artifact_fixture_sink_calls = 0
+    artifact_fixture_sink_failure = false
+
+fn artifact_fixture_write(data: text, remaining_ms: i64) -> Result<i64, text>:
+    if remaining_ms < 1: return Err("fixture_deadline")
+    val count = if data.byte_len() > 3: 3 else: data.byte_len()
+    artifact_fixture_written = artifact_fixture_written + data.substring(0, count)
+    Ok(count)
+
+fn artifact_fixture_read(count: i64, remaining_ms: i64) -> Result<[u8], text>:
+    if remaining_ms < 1 or count < 1 or count > 8192: return Err("fixture_read_bounds")
+    artifact_fixture_reads = artifact_fixture_reads + 1
+    if artifact_fixture_packet_index >= artifact_fixture_packets.len(): return Ok([])
+    val packet = artifact_fixture_packets[artifact_fixture_packet_index]
+    val left = packet.len() - artifact_fixture_packet_offset
+    val size = if left < count: left else: count
+    var bytes: [u8] = []
+    for index in 0..size:
+        bytes.push(packet[artifact_fixture_packet_offset + index])
+    artifact_fixture_packet_offset = artifact_fixture_packet_offset + size
+    if artifact_fixture_packet_offset == packet.len():
+        artifact_fixture_packet_index = artifact_fixture_packet_index + 1
+        artifact_fixture_packet_offset = 0
+    Ok(bytes)
+
+fn artifact_fixture_sink(bytes: [u8]) -> Result<(), text>:
+    artifact_fixture_sink_calls = artifact_fixture_sink_calls + 1
+    if artifact_fixture_sink_failure: return Err("fixture_sink_failed")
+    for byte in bytes:
+        artifact_fixture_sink_bytes.push(byte)
+    Ok(())
+
+fn artifact_fixture_oversized_read(count: i64, remaining_ms: i64) -> Result<[u8], text>:
+    var bytes: [u8] = []
+    for index in 0..(count + 1):
+        bytes.push(0u8)
+    Ok(bytes)
+
+describe "bounded artifact body delivery transport seam":
+    it "delivers fragmented binary response chunks to the sink after partial request writes":
+        val request = "GET /artifact.spk HTTP/1.1\r\nHost: example.test\r\n\r\n"
+        val header = text_to_bytes_linear(artifact_pump_header("5"))
+        # @workaround bug=rc71_interpreter_array_colon_slice_unresolved_2026_12_01: preserve exact fixture bytes while the selected interpreter cannot dispatch array colon slices.
+        var first: [u8] = []
+        var middle: [u8] = []
+        for index in 0..header.len():
+            if index < 20: first.push(header[index])
+            else: middle.push(header[index])
+        middle.push(0u8)
+        middle.push(255u8)
+        artifact_fixture_reset([first, middle, [13u8, 10u8, 128u8]])
+        val deadline = time_now_monotonic_ms() + 10000
+        match stream_http_artifact_exchange_v1(request, 5, 5, deadline,
+                artifact_fixture_write, artifact_fixture_read, artifact_fixture_sink):
+            case Ok(receipt):
+                expect(receipt.body_bytes).to_equal(5)
+                expect(receipt.header_bytes).to_equal(header.len())
+            case Err(reason): panic("Artifact streaming callback pump failed: " + reason)
+        expect(artifact_fixture_written).to_equal(request)
+        expect(artifact_fixture_sink_bytes).to_equal([0u8, 255u8, 13u8, 10u8, 128u8])
+        expect(artifact_fixture_sink_calls).to_equal(2)
+        expect(artifact_fixture_reads).to_equal(4)
+
+    it "returns an error for bytes after an already delivered exact body instead of issuing a receipt":
+        artifact_fixture_reset([text_to_bytes_linear(artifact_pump_header("3") + "abc"), [33u8]])
+        match stream_http_artifact_exchange_v1("GET / HTTP/1.1\r\n\r\n", 3, 3, time_now_monotonic_ms() + 10000,
+                artifact_fixture_write, artifact_fixture_read, artifact_fixture_sink):
+            case Ok(_): panic("Trailing transport byte emitted a receipt")
+            case Err(reason): expect(reason).to_equal("http_trailing_bytes")
+        # Earlier output is explicitly private staging; the caller must abort it.
+        expect(artifact_fixture_sink_bytes).to_equal([97u8, 98u8, 99u8])
+
+    it "propagates sink failures before another network read":
+        artifact_fixture_reset([text_to_bytes_linear(artifact_pump_header("3") + "a"), [98u8, 99u8]])
+        artifact_fixture_sink_failure = true
+        match stream_http_artifact_exchange_v1("GET / HTTP/1.1\r\n\r\n", 3, 3, time_now_monotonic_ms() + 10000,
+                artifact_fixture_write, artifact_fixture_read, artifact_fixture_sink):
+            case Ok(_): panic("Failed artifact sink emitted a receipt")
+            case Err(reason): expect(reason).to_equal("fixture_sink_failed")
+        expect(artifact_fixture_reads).to_equal(1)
+        expect(artifact_fixture_sink_calls).to_equal(1)
+
+    it "requires actual complete EOF and enforces the provider read contract":
+        artifact_fixture_reset([text_to_bytes_linear(artifact_pump_header("4") + "ab")])
+        match stream_http_artifact_exchange_v1("GET / HTTP/1.1\r\n\r\n", 4, 4, time_now_monotonic_ms() + 10000,
+                artifact_fixture_write, artifact_fixture_read, artifact_fixture_sink):
+            case Ok(_): panic("Truncated transport body emitted a receipt")
+            case Err(reason): expect(reason).to_equal("http_body_length_mismatch")
+        artifact_fixture_reset([])
+        match stream_http_artifact_exchange_v1("GET / HTTP/1.1\r\n\r\n", 4, 4, time_now_monotonic_ms() + 10000,
+                artifact_fixture_write, artifact_fixture_oversized_read, artifact_fixture_sink):
+            case Ok(_): panic("Oversized provider read was accepted")
+            case Err(reason): expect(reason).to_equal("http_read_contract")
+        expect(artifact_fixture_sink_calls).to_equal(0)
+
+    it "refuses non-GET requests and expired operation deadlines before sending bytes":
+        artifact_fixture_reset([])
+        match stream_http_artifact_exchange_v1("POST / HTTP/1.1\r\n\r\n", 4, 4, time_now_monotonic_ms() + 10000,
+                artifact_fixture_write, artifact_fixture_read, artifact_fixture_sink):
+            case Ok(_): panic("Artifact transport sent a non-GET request")
+            case Err(reason): expect(reason).to_equal("http_artifact_request_invalid")
+        expect(artifact_fixture_written).to_equal("")
+        match stream_http_artifact_exchange_v1("GET / HTTP/1.1\r\n\r\n", 4, 4, 0,
+                artifact_fixture_write, artifact_fixture_read, artifact_fixture_sink):
+            case Ok(_): panic("Expired artifact deadline was accepted")
+            case Err(reason): expect(reason).to_equal("http_deadline")
+        expect(artifact_fixture_written).to_equal("")
+        expect(artifact_fixture_reads).to_equal(0)
+
+    it "rejects insecure targets, invalid quotas and expired deadlines before the HTTPS adapter connects":
+        artifact_fixture_reset([])
+        var target = BoundedHttpTargetV1(tls: false, host: "fixture.example", port: 443, address: "192.0.2.1", path: "/asset.spk")
+        match stream_https_artifact_v1(target, 4, 4, time_now_monotonic_ms() + 10000, artifact_fixture_sink):
+            case Ok(_): panic("HTTPS artifact adapter accepted a plaintext target")
+            case Err(reason): expect(reason).to_equal("http_scheme_refused")
+        target.tls = true
+        match stream_https_artifact_v1(target, 5, 4, time_now_monotonic_ms() + 10000, artifact_fixture_sink):
+            case Ok(_): panic("HTTPS artifact adapter accepted an invalid byte quota")
+            case Err(reason): expect(reason).to_equal("http_artifact_length_limit")
+        match stream_https_artifact_v1(target, 4, 4, 0, artifact_fixture_sink):
+            case Ok(_): panic("HTTPS artifact adapter connected after an expired deadline")
+            case Err(reason): expect(reason).to_equal("http_deadline")
+        expect(artifact_fixture_sink_calls).to_equal(0)

@@ -1932,6 +1932,72 @@ pub extern "C" fn rt_platform_name() -> RuntimeValue {
     rt_string_new(name.as_ptr(), name.len() as u64)
 }
 
+/// Native target evidence for package variant matching. Do not consult process
+/// environment variables or guess a Linux libc from an OS name.
+#[no_mangle]
+pub extern "C" fn rt_package_host_evidence() -> RuntimeValue {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64", "aarch64" => "aarch64", "x86" => "i686", "riscv64" => "riscv64",
+        _ => return rt_string_new(b"".as_ptr(), 0),
+    };
+    let platform = if cfg!(all(target_os = "windows", target_env = "msvc")) { "pc-windows-msvc" }
+        else if cfg!(all(target_os = "windows", target_env = "gnu")) { "pc-windows-gnu" }
+        else if cfg!(target_os = "macos") { "apple-darwin" }
+        else if cfg!(target_os = "freebsd") { "unknown-freebsd" }
+        else if cfg!(all(target_os = "linux", target_env = "gnu")) { "unknown-linux-gnu" }
+        else { return rt_string_new(b"".as_ptr(), 0); };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let (libc, version) = ("-", String::from("-"));
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let (libc, version) = {
+        let pointer = unsafe { libc::gnu_get_libc_version() };
+        if pointer.is_null() { return rt_string_new(b"".as_ptr(), 0); }
+        let Ok(version) = unsafe { std::ffi::CStr::from_ptr(pointer) }.to_str() else {
+            return rt_string_new(b"".as_ptr(), 0);
+        };
+        ("glibc", version.to_owned())
+    };
+    let evidence = format!("{arch}-{platform}|{arch}|{libc}|{version}");
+    rt_string_new(evidence.as_ptr(), evidence.len() as u64)
+}
+
+#[cfg(test)]
+mod package_host_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn evidence_uses_the_compiled_target_and_real_libc_version() {
+        let value = rt_package_host_evidence();
+        let pointer = rt_string_data(value);
+        let length = rt_string_len(value);
+        assert!(length >= 0);
+        if length == 0 {
+            // Unknown ABI/libc is unsupported, never guessed from OS alone.
+            assert!(!cfg!(any(all(target_os = "windows", any(target_env = "msvc", target_env = "gnu")),
+                target_os = "macos", target_os = "freebsd", all(target_os = "linux", target_env = "gnu"))) ||
+                !matches!(std::env::consts::ARCH, "x86_64" | "aarch64" | "x86" | "riscv64"));
+            return;
+        }
+        assert!(!pointer.is_null());
+        let text = std::str::from_utf8(unsafe { std::slice::from_raw_parts(pointer, length as usize) }).unwrap();
+        let fields: Vec<_> = text.split('|').collect();
+        assert_eq!(fields.len(), 4);
+        let arch = if std::env::consts::ARCH == "x86" { "i686" } else { std::env::consts::ARCH };
+        assert_eq!(fields[1], arch);
+        assert!(fields[0].starts_with(&format!("{arch}-")));
+        #[cfg(all(target_os = "windows", target_env = "msvc"))]
+        assert_eq!(fields[0], format!("{arch}-pc-windows-msvc"));
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            assert_eq!(fields[2], "glibc");
+            let native = unsafe { std::ffi::CStr::from_ptr(libc::gnu_get_libc_version()) }.to_str().unwrap();
+            assert_eq!(fields[3], native);
+        }
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        assert_eq!(&fields[2..], &["-", "-"]);
+    }
+}
+
 /// Pure mapping from a Rust `target_os` spelling to the runtime's platform
 /// name. Kept separate from the `#[no_mangle]` entry point so the test can
 /// pin every row of the table regardless of the host it runs on.

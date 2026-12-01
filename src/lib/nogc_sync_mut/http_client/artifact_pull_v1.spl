@@ -1,0 +1,153 @@
+# Single-owner pull facade for the reviewed artifact framer/TLS owner. It lets
+# disk and hash state stay in the caller's sequential loop, with no mutable
+# closure capture. No redirects, buffered-provider fallback or digest claim.
+use std.nogc_sync_mut.http_client.artifact_response_v1.{ArtifactHttpReadV1, ArtifactHttpBodyReceiptV1, ArtifactHttpResponsePhaseV1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{BoundedHttpTargetV1, bounded_http_target_validate_v1}
+use std.nogc_sync_mut.http_client.bounded_transport_v1.{bounded_http_remaining_v1}
+use std.nogc_sync_mut.io.tls_stream_client.{tls_stream_connect_address, tls_stream_write_timeout,
+    tls_stream_read_bytes_timeout, tls_stream_close}
+
+use std.nogc_sync_mut.env.platform.{detect_os}
+use std.nogc_sync_mut.io.windows_https_stream_v1.{windows_https_stream_open_v1, windows_https_stream_read_v1, windows_https_stream_close_v1}
+
+pub enum ArtifactHttpPullProviderV1:
+    Tls
+    Windows
+
+pub enum ArtifactHttpPullPhaseV1:
+    Open
+    Complete
+    Failed
+    Closed
+
+pub class ArtifactHttpsPullV1:
+    @allow(primitive_api) # reason: retained TLS provider handle is consumed exactly once on close
+    var handle: i64
+    provider: ArtifactHttpPullProviderV1
+    @allow(primitive_api) # reason: explicit absolute monotonic deadline passed to the TLS transport
+    deadline: i64
+    var framing: ArtifactHttpReadV1
+    var phase: ArtifactHttpPullPhaseV1
+    var completed: ArtifactHttpBodyReceiptV1?
+    var failure: text
+
+    me next_body() -> Result<[u8]?, text>:
+        if self.phase == ArtifactHttpPullPhaseV1.Complete: return Ok(None)
+        if self.phase == ArtifactHttpPullPhaseV1.Closed: return Err("http_artifact_pull_closed")
+        if self.phase == ArtifactHttpPullPhaseV1.Failed: return Err(self.failure)
+        while true:
+            val remaining = match bounded_http_remaining_v1(self.deadline):
+                case Ok(value): value
+                case Err(reason): return self.fail(reason)
+            val count = self.framing.read_limit()
+            if count < 1: return self.fail("http_wire_limit")
+            val read = match self.provider:
+                case ArtifactHttpPullProviderV1.Windows: windows_https_stream_read_v1(self.handle, count, remaining)
+                case ArtifactHttpPullProviderV1.Tls: tls_stream_read_bytes_timeout(self.handle, count, remaining)
+            val chunk = match read:
+                case Ok(value): value
+                case Err(reason): return self.fail(reason)
+            match bounded_http_remaining_v1(self.deadline):
+                case Ok(_): ()
+                case Err(reason): return self.fail(reason)
+            if chunk.len() > count: return self.fail("http_read_contract")
+            var framing = self.framing
+            if chunk.len() == 0:
+                val outcome = framing.finish()
+                self.framing = framing
+                match outcome:
+                    case Err(reason): return self.fail(reason)
+                    case Ok(receipt):
+                        self.completed = Some(receipt)
+                        self.phase = ArtifactHttpPullPhaseV1.Complete
+                        return Ok(None)
+            val outcome = framing.feed(chunk)
+            self.framing = framing
+            match outcome:
+                case Err(reason): return self.fail(reason)
+                case Ok(body):
+                    if body.len() > 0: return Ok(Some(body))
+
+    fn receipt() -> Result<ArtifactHttpBodyReceiptV1, text>:
+        if self.failure != "": return Err(self.failure)
+        match self.completed:
+            case Some(receipt): Ok(receipt)
+            case None: Err("http_artifact_pull_incomplete")
+
+    me close() -> Result<(), text>:
+        if self.phase == ArtifactHttpPullPhaseV1.Closed: return Err("http_artifact_pull_closed")
+        self.phase = ArtifactHttpPullPhaseV1.Closed
+        val handle = self.handle
+        self.handle = -1
+        val closed = match self.provider:
+            case ArtifactHttpPullProviderV1.Windows: windows_https_stream_close_v1(handle)
+            case ArtifactHttpPullProviderV1.Tls: tls_stream_close(handle)
+        match closed:
+            case Ok(_):
+                if self.completed.?:
+                    match bounded_http_remaining_v1(self.deadline):
+                        case Err(reason):
+                            self.failure = reason
+                            return Err(reason)
+                        case Ok(_): ()
+                Ok(())
+            case Err(reason):
+                self.failure = reason
+                Err(reason)
+
+    me fail(reason: text) -> Result<[u8]?, text>:
+        self.phase = ArtifactHttpPullPhaseV1.Failed
+        self.failure = reason
+        Err(reason)
+
+@allow(primitive_api) # reason: authenticated wire length, operator byte cap and absolute monotonic deadline initialize the retained TLS response
+pub fn open_https_artifact_pull_v1(target: BoundedHttpTargetV1, expected_length: i64, maximum: i64,
+        deadline: i64) -> Result<ArtifactHttpsPullV1, text>:
+    if not target.tls: return Err("http_scheme_refused")
+    bounded_http_target_validate_v1(target)?
+    var framing = ArtifactHttpReadV1.create(expected_length, maximum)?
+    val remaining = bounded_http_remaining_v1(deadline)?
+    if detect_os() == "windows":
+        val opened = windows_https_stream_open_v1("https://{target.host}:{target.port}{target.path}", target.address, remaining)?
+        val parsed = framing.feed(opened.headers)
+        val check = match parsed:
+            case Err(reason): Err(reason)
+            case Ok(body):
+                if body.len() != 0 or framing.phase != ArtifactHttpResponsePhaseV1.Body:
+                    Err("http_windows_stream_invalid_headers")
+                else:
+                    match bounded_http_remaining_v1(deadline):
+                        case Err(reason): Err(reason)
+                        case Ok(_): Ok(())
+        match check:
+            case Err(reason):
+                match windows_https_stream_close_v1(opened.handle):
+                    case Ok(_): return Err(reason)
+                    case Err(issue): return Err(reason + "; " + issue)
+            case Ok(_): ()
+        return Ok(ArtifactHttpsPullV1(handle: opened.handle, provider: ArtifactHttpPullProviderV1.Windows,
+            deadline: deadline, framing: framing, phase: ArtifactHttpPullPhaseV1.Open, completed: None, failure: ""))
+    val handle = match tls_stream_connect_address(target.address, target.port, target.host, remaining):
+        case Ok(value): value
+        case Err(_): return Err("http_tls_connect_failed")
+    val request = "GET {target.path} HTTP/1.1\r\nHost: {target.host}:{target.port}\r\nAccept: application/octet-stream\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    val sent = _write_artifact_get_v1(handle, request, deadline)
+    match sent:
+        case Err(reason):
+            match tls_stream_close(handle):
+                case Ok(_): return Err(reason)
+                case Err(_): return Err(reason + "; http_tls_close_failed")
+        case Ok(_): ()
+    Ok(ArtifactHttpsPullV1(handle: handle, provider: ArtifactHttpPullProviderV1.Tls, deadline: deadline, framing: framing,
+        phase: ArtifactHttpPullPhaseV1.Open, completed: None, failure: ""))
+
+fn _write_artifact_get_v1(handle: i64, request: text, deadline: i64) -> Result<(), text>:
+    var offset = 0
+    while offset < request.byte_len():
+        val remaining = bounded_http_remaining_v1(deadline)?
+        val written = tls_stream_write_timeout(handle, request.substring(offset), remaining)?
+        if written <= 0 or written > request.byte_len() - offset: return Err("http_write_failed")
+        offset = offset + written
+    Ok(())
+
+export ArtifactHttpsPullV1, ArtifactHttpPullPhaseV1, open_https_artifact_pull_v1

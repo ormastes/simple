@@ -78,3 +78,20 @@ The full-CLI closure (P4 from P3a) also fails on the frozen tree:
   :1705 is fine. Worked around with `active.unwrap()`. Still open as a compiler
   bug: flow narrowing of `var` bindings, and the empty type name in the
   diagnostic. Upstream source is unchanged.
+
+## 2026-12-01: the named-loader workaround is not enough (P3b run 7c)
+
+P3b run 7c (P3a building the frozen tree with the `@workaround` in
+`library_unit_dynlib_v1.spl:1257`) compiled 1522/1522 objects (787 reused,
+735 rebuilt, 0 failed). Packaging still failed with
+`src/app/simple.sdn: missing manifest`. Replacing the lambda with a named
+function did not help, because the loader is still passed as a
+`fn(text) -> text` value and P3a still drops the text tag of its argument.
+
+The same objects, packaged by the Rust seed interpreter (diagnostic) and
+hand-linked, produce a P3b binary (sha256 `24817aea…8322`) whose
+`lambda_probe` prints the correct `lambda_text=[r/a/x]`. P3a printed
+`205262053860033/a/x` for the same probe. So the miscompile is in P3a's code
+generation, and the fixed source compiles correctly once the compiler
+compiling it is itself fixed. Sanity on that binary: hello, mini_check
+`executed=3 failed=0`, and binop_probe all pass.
