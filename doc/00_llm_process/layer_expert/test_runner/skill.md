@@ -585,3 +585,23 @@ A real failure keeps the file `ERROR`; otherwise any blocked example makes it
 `basic.rs report_spec_file_verdict`) prints the same field. Guide:
 `doc/07_guide/infra/testing.md` § BLOCKED. Spec:
 `test/01_unit/app/test_daemon/blocked_outcome_spec.spl`.
+
+## Marker-block builders must push+join (2026-12-01)
+
+Native `out = out + x` never frees the replaced text: there is no refcount,
+`RuntimeValue` is Copy, and MIR `Drop` is a no-op. A loop builder therefore
+costs O(n^2) memory. Measured on 8,000 MC/DC rows: 6.10 GiB for the concat
+form, 8.8 MB for push+join.
+
+The parent-side extractors in both `test_executor_parsing.spl` files now
+`push` lines and `join("\n")` once:
+
+- `extract_compiler_coverage_manifest_sdn`
+- `extract_compiler_mcdc_obligation_manifest`
+- `extract_coverage_sdn`
+- `strip_coverage_blocks`
+
+They keep the old bytes: blank lines before the first kept line are dropped.
+Do not reintroduce `result = result + line` in these paths. Pinned in
+`test/01_unit/app/test_runner_mcdc_transport_spec.spl`. Root cause and the
+proposed MIR fix: `doc/08_tracking/bug/native_text_concat_reassign_leak_2026-12-01.md`.
