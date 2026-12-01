@@ -1776,7 +1776,7 @@ pub fn owner_module_enum(name: &str) -> Option<Arc<EnumDef>> {
 /// Walk from the executing module (or `<entry>` at top level) through explicit
 /// `use m.{Name}` bindings to the declaring module, returning its definition.
 /// Bounded: facade chains resolve, cycles cannot hang.
-fn owner_module_def<T>(name: &str, lookup: impl Fn(&str, &str) -> Option<Arc<T>>) -> Option<Arc<T>> {
+pub(crate) fn owner_module_def<T>(name: &str, lookup: impl Fn(&str, &str) -> Option<Arc<T>>) -> Option<Arc<T>> {
     let mut owner = crate::interpreter::CURRENT_EXEC_MODULE
         .with(|cell| cell.borrow().clone())
         .unwrap_or_else(|| Arc::from("<entry>"));
@@ -1831,7 +1831,7 @@ fn note_class_owner(name: &str, owner: &str) {
     });
 }
 
-fn class_name_is_shared(name: &str) -> bool {
+pub(crate) fn class_name_is_shared(name: &str) -> bool {
     CLASS_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.len() > 1))
 }
 

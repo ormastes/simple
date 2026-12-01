@@ -526,3 +526,148 @@ fn struct_param_beside_user_type_operator_keeps_copy() {
         "an operator on a user type may dispatch to user code"
     );
 }
+
+// =============================================================================
+// Site J free-on-exit — a non-leaf struct parameter that never escapes frees
+// its entry copy on every return path
+// =============================================================================
+//
+// The read-only-leaf elision above keeps the copy whenever the callee runs user
+// code or writes the parameter. That copy was still never freed. When every
+// mention of the parameter is the root of a field chain (no bare use, no
+// capture, no suspension), nothing outside the frame can hold the copy's outer
+// block, so it is released with `rt_free` before each `return`. The free is
+// guarded at runtime by `copy != incoming`, because `AggregateCopy` hands back
+// its source unchanged for a non-heap handle.
+//
+// SABOTAGE CHECK: making `struct_param_copy_escapes` return `true`
+// unconditionally makes `non_escaping_struct_param_copy_is_freed` fail; making
+// it return `false` makes every `*_copy_not_freed` test fail.
+
+const FREE_SITE_SOURCE: &str = r#"
+struct Inner:
+    v: i64
+
+struct Memo:
+    content: text
+    length: i64
+    inner: Inner
+
+fn helper(x: i64) -> i64:
+    return x + 1
+
+fn keep(m: Memo) -> Memo:
+    return m
+
+fn non_escaping(m: Memo, i: i64) -> i64:
+    if i < 0:
+        return helper(m.inner.v)
+    helper(m.length) + i
+
+fn escapes_by_return(m: Memo) -> Memo:
+    helper(m.length)
+    m
+
+fn escapes_by_arg(m: Memo) -> i64:
+    keep(m).length
+
+fn escapes_by_capture(m: Memo) -> i64:
+    val f = \x: x + m.length
+    f(helper(1))
+
+fn escapes_by_array(m: Memo) -> i64:
+    val xs = [m]
+    helper(xs.len())
+
+fn escapes_by_binding(m: Memo) -> i64:
+    val c = m
+    helper(c.length)
+
+impl Inner:
+    fn twice() -> i64:
+        self.v * 2
+
+fn method_on_field(m: Memo) -> i64:
+    helper(m.inner.twice())
+
+fn escapes_by_receiver(m: Memo) -> i64:
+    helper(m.total())
+
+impl Memo:
+    fn total() -> i64:
+        self.length + self.inner.v
+
+fn cast_of_field(m: Memo) -> i64:
+    helper(m.length as i64)
+"#;
+
+fn frees_in(func_name: &str) -> usize {
+    let hir = parse_and_lower(FREE_SITE_SOURCE);
+    let mir = lower_to_mir(&hir, None).expect("MIR lowering failed");
+    let funcs: Vec<_> = mir
+        .functions
+        .iter()
+        .filter(|f| {
+            f.name == func_name
+                || f.name.ends_with(&format!("__{}", func_name))
+                || f.name.ends_with(&format!(".{}", func_name))
+        })
+        .collect();
+    assert!(!funcs.is_empty(), "fixture must lower {func_name} into MIR");
+    funcs
+        .iter()
+        .flat_map(|f| f.blocks.iter())
+        .flat_map(|b| b.instructions.iter())
+        .filter(|i| matches!(i, simple_compiler::mir::MirInst::Call { target, .. } if target.name() == "rt_free"))
+        .count()
+}
+
+#[test]
+fn non_escaping_struct_param_copy_is_freed() {
+    // Two return paths (early `return` and the implicit tail): one guarded
+    // free on each.
+    assert_eq!(frees_in("non_escaping"), 2, "every return path must free the entry copy");
+}
+
+#[test]
+fn returned_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_return"), 0);
+}
+
+#[test]
+fn passed_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_arg"), 0);
+}
+
+#[test]
+fn captured_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_capture"), 0);
+}
+
+#[test]
+fn array_element_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_array"), 0);
+}
+
+#[test]
+fn bound_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_binding"), 0);
+}
+
+#[test]
+fn method_on_field_struct_param_copy_is_freed() {
+    // The receiver is a field word (a separate nested block), never the
+    // outer block.
+    assert_eq!(frees_in("method_on_field"), 1);
+}
+
+#[test]
+fn receiver_struct_param_copy_not_freed() {
+    assert_eq!(frees_in("escapes_by_receiver"), 0);
+}
+
+#[test]
+fn cast_struct_param_copy_not_freed() {
+    // Fail closed: a cast over the parameter is treated as an escape.
+    assert_eq!(frees_in("cast_of_field"), 0);
+}
