@@ -940,6 +940,9 @@ pub struct CodegenBackend<M: Module> {
     /// machine code) in define order. Tests use it to compare the serial and
     /// parallel paths byte for byte.
     pub capture_code: Option<Vec<CapturedFunction>>,
+    /// Address of the `jit_sandbox::SandboxState` when this backend compiles a
+    /// sandboxed module; every function is then marked for sandbox lowering.
+    pub sandbox_state_addr: Option<i64>,
 }
 
 /// Body-loop counters for the most recent `compile_all_functions`.
@@ -1823,6 +1826,7 @@ impl<M: Module> CodegenBackend<M> {
             codegen_isa: None,
             body_loop_stats: BodyLoopStats::default(),
             capture_code: None,
+            sandbox_state_addr: None,
         })
     }
 
@@ -3049,8 +3053,13 @@ impl<M: Module> CodegenBackend<M> {
         // doc/08_tracking/bug/seed_jit_never_taken_branch_calls_cost_frame_on_every_entry_2026-11-27.md).
         // Runs after inlining so helper bodies are never re-inlined, and
         // before referenced_call_names so helper callees are declared.
-        let functions =
+        let mut functions =
             super::cold_outline::outline_cold_branch_calls(functions, &self.function_return_types);
+        // Mark after inlining and outlining, so generated helper bodies are
+        // sandboxed too.
+        if let Some(state_addr) = self.sandbox_state_addr {
+            super::jit_sandbox::mark_functions_sandboxed(&mut functions, state_addr);
+        }
         if native_trace {
             eprintln!("[rust-jit] compile_all references start functions={}", functions.len());
         }

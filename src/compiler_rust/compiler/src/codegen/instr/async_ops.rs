@@ -199,6 +199,7 @@ pub(crate) fn compile_await<M: Module>(
         let result = builder.inst_results(call)[0];
         ctx.vreg_values.insert(dest, result);
     } else {
+        crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
         builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(3));
     }
     Ok(())

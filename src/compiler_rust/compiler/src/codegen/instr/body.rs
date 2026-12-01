@@ -969,6 +969,25 @@ pub fn compile_function_body<M: Module>(
         builder.def_var(var, converted);
     }
 
+    // Sandboxed module: charge one fuel tick and check the stack limit on
+    // every function entry (codegen/jit_sandbox.rs).
+    let sandbox_state = super::super::jit_sandbox::sandbox_state_addr(func);
+    let sandbox_call_conv = module.isa().default_call_conv();
+    // A function that cannot run other sandboxed code carries the fuel in a
+    // register across its loops. The index sits in the unused gap below
+    // `extra_var_base`.
+    let mut sandbox_fuel_var: Option<Variable> = None;
+    if let Some(state_addr) = sandbox_state {
+        super::super::jit_sandbox::emit_tick(&mut builder, sandbox_call_conv, state_addr, true);
+        if super::super::jit_sandbox::fuel_in_register(func) {
+            let fuel_var = Variable::from_u32(var_idx + 512);
+            builder.declare_var(fuel_var, types::I64);
+            super::super::jit_sandbox::emit_load_fuel(&mut builder, state_addr, fuel_var);
+            sandbox_fuel_var = Some(fuel_var);
+        }
+    }
+    let mut sandbox_emitted_blocks: HashSet<BlockId> = HashSet::new();
+
     // If this is an outlined lambda, hydrate captured locals from the closure struct.
     if let Some(meta) = func.outlined_bodies.get(&func.entry_block) {
         if meta.is_lambda && !meta.lambda_capture_local_indices.is_empty() {
@@ -1418,6 +1437,30 @@ pub fn compile_function_body<M: Module>(
             &vreg_types,
             &sorted_cross_block_vregs,
         );
+        // Sandboxed module: every CFG cycle contains an edge to a block that
+        // was already translated, so a tick before each such edge bounds
+        // every loop.
+        if let Some(state_addr) = sandbox_state {
+            sandbox_emitted_blocks.insert(mir_block.id);
+            if mir_block
+                .terminator
+                .successors()
+                .iter()
+                .any(|succ| sandbox_emitted_blocks.contains(succ))
+            {
+                match sandbox_fuel_var {
+                    Some(fuel_var) => super::super::jit_sandbox::emit_tick_in_register(
+                        &mut builder,
+                        sandbox_call_conv,
+                        state_addr,
+                        fuel_var,
+                    ),
+                    None => {
+                        super::super::jit_sandbox::emit_tick(&mut builder, sandbox_call_conv, state_addr, false)
+                    }
+                }
+            }
+        }
         match &mir_block.terminator {
             Terminator::Return(val) => {
                 let mut mark_done = false;
@@ -1588,6 +1631,7 @@ pub fn compile_function_body<M: Module>(
                     let nil_val = builder.ins().iconst(types::I64, 3);
                     builder.ins().return_(&[nil_val]);
                 } else {
+                    super::super::jit_sandbox::emit_raise_before_trap(&mut builder, func, sandbox_call_conv);
                     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
                 }
             }
@@ -1647,6 +1691,7 @@ pub fn compile_function_body<M: Module>(
             }
 
             Terminator::Unreachable => {
+                super::super::jit_sandbox::emit_raise_before_trap(&mut builder, func, sandbox_call_conv);
                 builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
             }
         }

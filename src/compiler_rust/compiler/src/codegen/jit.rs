@@ -40,6 +40,9 @@ pub struct JitCompiler {
     /// Number of globals in the most recently compiled module, retained only
     /// for the opt-in module-initializer stage trace.
     module_global_count: usize,
+    /// True for `new_sandboxed`: every import resolves by construction (to an
+    /// allowed symbol or the denied stub), so the NULL-slot guard is skipped.
+    sandboxed: bool,
 }
 
 // Safety: The compiled function pointers are only valid while JitCompiler is alive
@@ -92,7 +95,78 @@ impl JitCompiler {
             provider,
             module_init_ran: AtomicBool::new(false),
             module_global_count: 0,
+            sandboxed: false,
         })
+    }
+
+    /// Create a JIT compiler for a sandboxed module (codegen/jit_sandbox.rs).
+    ///
+    /// Imports resolve ONLY to: a runtime-table symbol that `native_allowed`
+    /// accepts, one of `host_symbols`, or a Cranelift libcall. Every other
+    /// name binds to `denied`, which leaves the sandbox when called, so no
+    /// lowering path can reach an unlisted process symbol. The `dlsym`
+    /// fallback of the ordinary JIT is never consulted.
+    pub fn new_sandboxed(
+        provider: Arc<dyn RuntimeSymbolProvider>,
+        native_allowed: &dyn Fn(&str) -> bool,
+        host_symbols: &[(String, *const u8)],
+        denied: *const u8,
+        state_addr: i64,
+    ) -> JitResult<Self> {
+        let settings = BackendSettings::jit();
+        let (_flags, isa) = create_isa_and_flags(&settings)?;
+        let mut builder = JITBuilder::with_isa(isa.clone(), cranelift_module::default_libcall_names());
+        for (name, ptr) in seed_jit_runtime_symbol_table(provider.as_ref()) {
+            if native_allowed(name) {
+                builder.symbol(name, ptr);
+            }
+        }
+        for (name, ptr) in host_symbols {
+            builder.symbol(name.as_str(), *ptr);
+        }
+        let denied_addr = denied as usize;
+        // Lookup functions are tried last-registered first, so this one
+        // answers every name the explicit symbols above do not.
+        builder.symbol_lookup_fn(Box::new(move |name| {
+            if SANDBOX_LIBCALLS.contains(&name) {
+                if let Some(ptr) = dlsym_lookup(name) {
+                    return Some(ptr);
+                }
+            }
+            Some(denied_addr as *const u8)
+        }));
+
+        let module = JITModule::new(builder);
+        let mut backend = CodegenBackend::with_module(module)?;
+        backend.codegen_isa = Some(isa);
+        backend.codegen_workers = jit_codegen_workers();
+        backend.sandbox_state_addr = Some(state_addr);
+
+        Ok(Self {
+            backend,
+            compiled_funcs: HashMap::new(),
+            provider,
+            module_init_ran: AtomicBool::new(false),
+            module_global_count: 0,
+            sandboxed: true,
+        })
+    }
+
+    /// Names of every function and data object the compiled module imports.
+    pub fn imported_names(&self) -> (Vec<String>, Vec<String>) {
+        use cranelift_module::{Linkage, Module};
+        let decls = self.backend.module.declarations();
+        let functions = decls
+            .get_functions()
+            .filter(|(_, decl)| decl.linkage == Linkage::Import)
+            .filter_map(|(_, decl)| decl.name.clone())
+            .collect();
+        let data = decls
+            .get_data_objects()
+            .filter(|(_, decl)| decl.linkage == Linkage::Import)
+            .filter_map(|(_, decl)| decl.name.clone())
+            .collect();
+        (functions, data)
     }
 
     /// Create a new JIT compiler with static symbol resolution only.
@@ -245,7 +319,11 @@ impl JitCompiler {
         // reports these as a clean "undefined symbol" relocation error, but
         // JIT would crash. Detect them here and fail the JIT compile so the
         // driver's interpreter fallback runs instead (matching AOT behaviour).
-        let unresolved = self.unresolved_imports_called(mir);
+        let unresolved = if self.sandboxed {
+            Vec::new()
+        } else {
+            self.unresolved_imports_called(mir)
+        };
         if let Some(name) = unresolved.first() {
             // Make the de-JIT LOUD. A silent whole-module drop to the
             // interpreter is a proven catastrophic-cost defect class here: one
@@ -781,6 +859,12 @@ impl JitCompiler {
         Ok(func(arg1, arg2))
     }
 }
+
+/// Cranelift libcalls a sandboxed module may link (`default_libcall_names`).
+const SANDBOX_LIBCALLS: &[&str] = &[
+    "memcpy", "memset", "memmove", "memcmp", "ceil", "ceilf", "floor", "floorf", "trunc", "truncf", "nearbyint",
+    "nearbyintf", "fma", "fmaf", "__cranelift_probestack",
+];
 
 fn jit_symbol_trace_enabled() -> bool {
     std::env::var_os("SIMPLE_JIT_SYMBOL_TRACE").is_some_and(|value| value != "0")

@@ -16,7 +16,7 @@
 //!   that retains 8 MB is visible instead of being hidden inside its root.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -266,10 +266,64 @@ impl Drop for InterpFrame {
     }
 }
 
+// Heap guard for sandboxed JIT code (codegen/jit_sandbox.rs).
+//
+// The step budget samples heap growth once per fuel slice, which a geometric
+// allocation (`s = s + s`) outruns in a few dozen iterations. While a thread
+// runs sandboxed code with a memory limit, an allocation of at least
+// `SANDBOX_GUARD_FLOOR` bytes that would take the task past its limit leaves
+// the sandbox BEFORE the allocator is entered. That skips the runtime frame
+// that asked for the memory (it leaks what it owned); the guard is therefore
+// disarmed while a host function runs.
+const SANDBOX_GUARD_FLOOR: usize = 64 * 1024;
+
+/// Threads with an armed guard. Zero in every process that never runs
+/// memory-limited sandboxed code, so the check below is one relaxed load.
+static SANDBOX_GUARDS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static SANDBOX_GUARD_LIMIT: Cell<usize> = const { Cell::new(0) };
+    static SANDBOX_GUARD_BASE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Arm (`limit > 0`) or disarm (`limit == 0`) this thread's sandbox heap
+/// guard: the task may grow the live heap by `limit` bytes above `base`.
+/// Returns the previous `(limit, base)` for the caller to restore.
+pub fn sandbox_guard_set(limit: usize, base: usize) -> (usize, usize) {
+    let old_limit = SANDBOX_GUARD_LIMIT.try_with(|c| c.replace(limit)).unwrap_or(0);
+    let old_base = SANDBOX_GUARD_BASE.try_with(|c| c.replace(base)).unwrap_or(0);
+    if old_limit == 0 && limit != 0 {
+        SANDBOX_GUARDS.fetch_add(1, Ordering::Relaxed);
+    } else if old_limit != 0 && limit == 0 {
+        SANDBOX_GUARDS.fetch_sub(1, Ordering::Relaxed);
+    }
+    (old_limit, old_base)
+}
+
+#[cold]
+#[inline(never)]
+fn sandbox_guard_check(size: usize) {
+    let limit = SANDBOX_GUARD_LIMIT.try_with(|c| c.get()).unwrap_or(0);
+    if limit == 0 {
+        return;
+    }
+    let base = SANDBOX_GUARD_BASE.try_with(|c| c.get()).unwrap_or(0);
+    if live().saturating_sub(base).saturating_add(size) > limit {
+        // Disarm first: nothing below may trip the guard again.
+        sandbox_guard_set(0, 0);
+        crate::codegen::jit_sandbox::sandbox_raise(crate::codegen::jit_sandbox::TRAP_MEMORY);
+    }
+}
+
 #[inline(always)]
 fn check_big(size: usize, kind: &str) {
-    if size >= BIG_ALLOC_FLOOR {
-        report_big_alloc(size, kind);
+    if size >= SANDBOX_GUARD_FLOOR {
+        if SANDBOX_GUARDS.load(Ordering::Relaxed) != 0 {
+            sandbox_guard_check(size);
+        }
+        if size >= BIG_ALLOC_FLOOR {
+            report_big_alloc(size, kind);
+        }
     }
 }
 

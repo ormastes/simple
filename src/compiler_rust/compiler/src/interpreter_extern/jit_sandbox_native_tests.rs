@@ -1,0 +1,603 @@
+use super::*;
+use simple_parser::ast::Node;
+
+const FIB: &str = "fn fib(n: i64) -> i64:\n    if n < 2:\n        return n\n    fib(n - 1) + fib(n - 2)\n";
+
+/// Interpreter state holding the host functions of a test.
+struct Host {
+    env: Env,
+    functions: HashMap<String, Arc<FunctionDef>>,
+    classes: HashMap<String, Arc<ClassDef>>,
+    enums: Enums,
+    impl_methods: ImplMethods,
+}
+
+impl Host {
+    fn new(source: &str) -> Self {
+        let mut functions = HashMap::new();
+        if !source.is_empty() {
+            let module = Parser::new(source).parse().expect("host source parses");
+            for item in module.items {
+                if let Node::Function(f) = item {
+                    functions.insert(f.name.clone(), Arc::new(f));
+                }
+            }
+        }
+        Self {
+            env: Env::new(),
+            functions,
+            classes: HashMap::new(),
+            enums: HashMap::new(),
+            impl_methods: HashMap::new(),
+        }
+    }
+
+    fn invoke(&mut self, handle: i64, name: &str) -> i64 {
+        let result = rt_jit_sandbox_invoke(
+            &[Value::Int(handle), Value::text(name)],
+            &mut self.env,
+            &mut self.functions,
+            &mut self.classes,
+            &self.enums,
+            &self.impl_methods,
+        )
+        .expect("invoke");
+        match result {
+            Value::Int(status) => status,
+            other => panic!("status must be an integer, got {other:?}"),
+        }
+    }
+}
+
+fn create(imports: &str) -> i64 {
+    match rt_jit_sandbox_create(&[Value::text(imports)]).expect("create") {
+        Value::Int(handle) => handle,
+        other => panic!("handle must be an integer, got {other:?}"),
+    }
+}
+
+fn compile(handle: i64, source: &str) -> String {
+    match rt_jit_sandbox_compile(&[Value::Int(handle), Value::text(source)]).expect("compile") {
+        Value::Str(text) => text.as_str().to_string(),
+        other => panic!("compile must return text, got {other:?}"),
+    }
+}
+
+fn compiled(imports: &str, source: &str) -> i64 {
+    let handle = create(imports);
+    assert!(handle > 0, "sandbox creation failed for imports '{imports}'");
+    let error = compile(handle, source);
+    assert_eq!(error, "", "source must compile:\n{source}");
+    handle
+}
+
+fn set_budget(handle: i64, steps: i64, micros: i64) {
+    rt_jit_sandbox_set_budget(&[Value::Int(handle), Value::Int(steps), Value::Int(micros), Value::Int(0)])
+        .expect("set_budget");
+}
+
+fn arg_i64(handle: i64, value: i64) {
+    rt_jit_sandbox_arg_i64(&[Value::Int(handle), Value::Int(value)]).expect("arg_i64");
+}
+
+fn arg_text(handle: i64, value: &str) {
+    rt_jit_sandbox_arg_text(&[Value::Int(handle), Value::text(value)]).expect("arg_text");
+}
+
+fn result_i64(handle: i64) -> i64 {
+    match rt_jit_sandbox_result_i64(&[Value::Int(handle)]).expect("result_i64") {
+        Value::Int(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn result_text(handle: i64) -> String {
+    match rt_jit_sandbox_result_text(&[Value::Int(handle)]).expect("result_text") {
+        Value::Str(text) => text.as_str().to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn error_text(handle: i64) -> String {
+    match rt_jit_sandbox_error(&[Value::Int(handle)]).expect("error") {
+        Value::Str(text) => text.as_str().to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn steps_used(handle: i64) -> i64 {
+    match rt_jit_sandbox_steps_used(&[Value::Int(handle)]).expect("steps_used") {
+        Value::Int(v) => v,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Call `name(arg)` with no host functions; returns (status, i64 result).
+fn call1(handle: i64, name: &str, arg: i64) -> (i64, i64) {
+    arg_i64(handle, arg);
+    let status = Host::new("").invoke(handle, name);
+    (status, result_i64(handle))
+}
+
+fn cleanup(handle: i64) {
+    assert_eq!(
+        rt_jit_sandbox_cleanup(&[Value::Int(handle)]).expect("cleanup"),
+        Value::Int(0)
+    );
+}
+
+#[test]
+fn compiles_and_runs_and_counts_steps() {
+    let h = compiled("", FIB);
+    assert_eq!(call1(h, "fib", 20), (0, 6765));
+    // One tick per function entry: fib(20) makes 21891 calls.
+    assert_eq!(steps_used(h), 21891);
+    assert_eq!(error_text(h), "");
+    cleanup(h);
+}
+
+#[test]
+fn extern_outside_the_allow_list_is_a_compile_error() {
+    let evil = "extern fn rt_env_get(name: text) -> text\nfn leak(n: i64) -> i64:\n    val v = rt_env_get(\"HOME\")\n    v.len()\n";
+    let h = create("");
+    let error = compile(h, evil);
+    assert_eq!(error, "sandbox: extern 'rt_env_get' is not in the import allow-list");
+    assert_eq!(
+        rt_jit_sandbox_has_function(&[Value::Int(h), Value::text("leak")]).unwrap(),
+        Value::Bool(false)
+    );
+    arg_i64(h, 0);
+    assert_eq!(Host::new("").invoke(h, "leak"), STATUS_CALL_ERROR);
+    cleanup(h);
+
+    // An unused extern declaration is refused as well.
+    let h = create("");
+    let error = compile(
+        h,
+        "extern fn rt_env_get(name: text) -> text\nfn ok(n: i64) -> i64:\n    n\n",
+    );
+    assert_eq!(error, "sandbox: extern 'rt_env_get' is not in the import allow-list");
+    cleanup(h);
+}
+
+#[test]
+fn allow_list_rejects_names_the_seed_runtime_does_not_have() {
+    assert_eq!(create("definitely_not_a_runtime_symbol"), -1);
+    assert_eq!(create("system"), -1, "a libc name is not a seed runtime symbol");
+    assert_eq!(create("bad-name"), -1);
+    assert_eq!(create("host:"), -1);
+}
+
+#[test]
+fn runaway_loop_stops_at_the_step_limit() {
+    let h = compiled(
+        "",
+        "fn spin(n: i64) -> i64:\n    var i = 0\n    while true:\n        i = i + 1\n    i\n",
+    );
+    set_budget(h, 100_000, 0);
+    let (status, _) = call1(h, "spin", 0);
+    assert_eq!(status, TRAP_STEPS);
+    assert_eq!(error_text(h), "script execution step limit reached");
+    assert_eq!(steps_used(h), 100_000);
+    // The instance stays usable and the next task gets a full budget.
+    let (status, _) = call1(h, "spin", 0);
+    assert_eq!(status, TRAP_STEPS);
+    cleanup(h);
+}
+
+#[test]
+fn step_limit_is_exact() {
+    let source = "fn count(n: i64) -> i64:\n    var i = 0\n    while i < n:\n        i = i + 1\n    i\n";
+    let h = compiled("", source);
+    // One tick for the entry and one per back-edge.
+    set_budget(h, 11, 0);
+    assert_eq!(call1(h, "count", 10), (0, 10));
+    assert_eq!(steps_used(h), 11);
+    set_budget(h, 10, 0);
+    assert_eq!(call1(h, "count", 10).0, TRAP_STEPS);
+    set_budget(h, 0, 0);
+    assert_eq!(call1(h, "count", 0).0, TRAP_STEPS);
+    cleanup(h);
+}
+
+#[test]
+fn runaway_loop_stops_at_the_deadline() {
+    let h = compiled(
+        "",
+        "fn spin(n: i64) -> i64:\n    var i = 0\n    while true:\n        i = i + 1\n    i\n",
+    );
+    set_budget(h, i64::MAX, 50_000);
+    let start = std::time::Instant::now();
+    let (status, _) = call1(h, "spin", 0);
+    assert_eq!(status, TRAP_DEADLINE);
+    assert_eq!(error_text(h), "script execution deadline reached");
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    cleanup(h);
+}
+
+#[test]
+fn integer_division_by_zero_is_a_trap_code() {
+    let h = compiled(
+        "",
+        "fn div(n: i64) -> i64:\n    10 / n\n\nfn rem(n: i64) -> i64:\n    10 % n\n",
+    );
+    assert_eq!(call1(h, "div", 0).0, TRAP_DIV_ZERO);
+    assert_eq!(error_text(h), "integer division by zero");
+    assert_eq!(call1(h, "rem", 0).0, TRAP_DIV_ZERO);
+    assert_eq!(call1(h, "div", 5), (0, 2));
+    assert_eq!(call1(h, "rem", 3), (0, 1));
+    cleanup(h);
+}
+
+#[test]
+fn integer_overflow_wraps_without_a_signal() {
+    let h = compiled(
+        "",
+        "fn neg_div(n: i64) -> i64:\n    n / (0 - 1)\n\nfn neg_rem(n: i64) -> i64:\n    n % (0 - 1)\n\nfn twice(n: i64) -> i64:\n    n * 2\n",
+    );
+    assert_eq!(call1(h, "neg_div", i64::MIN), (0, i64::MIN));
+    assert_eq!(call1(h, "neg_rem", i64::MIN), (0, 0));
+    assert_eq!(call1(h, "twice", i64::MAX), (0, -2));
+    cleanup(h);
+}
+
+#[test]
+fn unbounded_recursion_is_a_stack_trap() {
+    let h = compiled("", "fn down(n: i64) -> i64:\n    down(n + 1) + 1\n");
+    set_budget(h, i64::MAX, 0);
+    let (status, _) = call1(h, "down", 0);
+    assert_eq!(status, TRAP_STACK);
+    assert_eq!(error_text(h), "stack overflow");
+    // With a small step budget the same source stops on steps first.
+    set_budget(h, 1000, 0);
+    assert_eq!(call1(h, "down", 0).0, TRAP_STEPS);
+    cleanup(h);
+}
+
+#[test]
+fn text_crosses_the_boundary_both_ways() {
+    let h = compiled(
+        "",
+        "fn greet(name: text) -> text:\n    \"hi \" + name\n\nfn size(name: text, extra: i64) -> i64:\n    name.len() + extra\n",
+    );
+    arg_text(h, "page");
+    assert_eq!(Host::new("").invoke(h, "greet"), 0);
+    assert_eq!(result_text(h), "hi page");
+    arg_text(h, "abc");
+    arg_i64(h, 4);
+    assert_eq!(Host::new("").invoke(h, "size"), 0);
+    assert_eq!(result_i64(h), 7);
+    cleanup(h);
+}
+
+#[test]
+fn argument_mismatch_is_a_call_error() {
+    let h = compiled("", FIB);
+    assert_eq!(Host::new("").invoke(h, "fib"), STATUS_CALL_ERROR);
+    arg_text(h, "x");
+    assert_eq!(Host::new("").invoke(h, "fib"), STATUS_CALL_ERROR);
+    arg_i64(h, 1);
+    assert_eq!(Host::new("").invoke(h, "no_such"), STATUS_CALL_ERROR);
+    // Staged arguments never leak into the next call.
+    assert_eq!(call1(h, "fib", 10), (0, 55));
+    cleanup(h);
+}
+
+#[test]
+fn compiled_code_calls_host_functions() {
+    let host_source = "fn host_add(a: i64, b: i64) -> i64:\n    a + b\n\nfn host_tag(s: text, id: i64) -> text:\n    \"<\" + s + \">\"\n\nfn host_flag(n: i64) -> bool:\n    n > 3\n";
+    let page = "extern fn host_add(a: i64, b: i64) -> i64\nextern fn host_tag(s: text, id: i64) -> text\nextern fn host_flag(n: i64) -> bool\n\nfn run(n: i64) -> i64:\n    host_add(n, 40)\n\nfn tag(s: text) -> text:\n    host_tag(s + \"!\", 7)\n\nfn flag(n: i64) -> i64:\n    if host_flag(n):\n        return 1\n    0\n";
+    let h = compiled("host:host_add, host:host_tag host:host_flag", page);
+    let mut host = Host::new(host_source);
+    arg_i64(h, 2);
+    assert_eq!(host.invoke(h, "run"), 0);
+    assert_eq!(result_i64(h), 42);
+    arg_text(h, "div");
+    assert_eq!(host.invoke(h, "tag"), 0);
+    assert_eq!(result_text(h), "<div!>");
+    arg_i64(h, 9);
+    assert_eq!(host.invoke(h, "flag"), 0);
+    assert_eq!(result_i64(h), 1);
+    arg_i64(h, 1);
+    assert_eq!(host.invoke(h, "flag"), 0);
+    assert_eq!(result_i64(h), 0);
+    cleanup(h);
+}
+
+#[test]
+fn host_function_failure_is_a_trap_code() {
+    let page = "extern fn host_missing(a: i64) -> i64\nfn run(n: i64) -> i64:\n    host_missing(n)\n";
+    let h = compiled("host:host_missing", page);
+    arg_i64(h, 1);
+    assert_eq!(Host::new("").invoke(h, "run"), TRAP_HOST);
+    assert_eq!(error_text(h), "host function 'host_missing' failed: runtime: host function 'host_missing' is not defined in the calling interpreter");
+
+    // A host function that returns the wrong type is refused too.
+    let page = "extern fn host_text(a: i64) -> i64\nfn run(n: i64) -> i64:\n    host_text(n)\n";
+    let h2 = compiled("host:host_text", page);
+    arg_i64(h2, 1);
+    assert_eq!(
+        Host::new("fn host_text(a: i64) -> text:\n    \"x\"\n").invoke(h2, "run"),
+        TRAP_HOST
+    );
+    cleanup(h);
+    cleanup(h2);
+}
+
+#[test]
+fn module_level_initializer_runs_inside_the_budget() {
+    let source = "fn spin() -> i64:\n    var i = 0\n    while true:\n        i = i + 1\n    i\n\nvar seed: i64 = spin()\n\nfn get(n: i64) -> i64:\n    seed + n\n";
+    let h = compiled("", source);
+    set_budget(h, 50_000, 0);
+    assert_eq!(call1(h, "get", 1).0, TRAP_STEPS);
+    assert_eq!(
+        error_text(h),
+        "module initializer failed: script execution step limit reached"
+    );
+    // The instance is poisoned: its globals were never initialised.
+    assert_eq!(call1(h, "get", 1).0, STATUS_CALL_ERROR);
+    cleanup(h);
+}
+
+#[test]
+fn language_runtime_symbols_cannot_be_declared_by_the_module() {
+    // These link for codegen's own calls, but source may not name them: it
+    // could pass its own arguments to an allocator or a raw-pointer reader.
+    for (name, decl) in [
+        ("rt_alloc", "extern fn rt_alloc(size: i64) -> i64"),
+        ("rt_string_free", "extern fn rt_string_free(s: text) -> i64"),
+        ("rt_cstring_to_text", "extern fn rt_cstring_to_text(p: i64) -> text"),
+        ("rt_panic", "extern fn rt_panic(p: i64, n: i64) -> i64"),
+    ] {
+        let h = create("");
+        let error = compile(h, &format!("{decl}\nfn f(n: i64) -> i64:\n    n\n"));
+        assert_eq!(
+            error,
+            format!("sandbox: extern '{name}' is not in the import allow-list")
+        );
+        cleanup(h);
+    }
+    // The host can still grant one by name.
+    let h = create("rt_string_len");
+    assert!(h > 0);
+    cleanup(h);
+}
+
+#[test]
+fn step_limit_is_exact_across_calls() {
+    // Mutual recursion cannot be inlined, so every call is one entry tick
+    // charged to the fuel cell: even(10) enters 11 functions.
+    let source = "fn even(n: i64) -> i64:\n    if n == 0:\n        return 1\n    odd(n - 1)\n\nfn odd(n: i64) -> i64:\n    if n == 0:\n        return 0\n    even(n - 1)\n";
+    let h = compiled("", source);
+    set_budget(h, 11, 0);
+    assert_eq!(call1(h, "even", 10), (0, 1));
+    assert_eq!(steps_used(h), 11);
+    set_budget(h, 10, 0);
+    assert_eq!(call1(h, "even", 10).0, TRAP_STEPS);
+    cleanup(h);
+}
+
+#[test]
+fn register_fuel_survives_a_slice_refill() {
+    // More iterations than one fuel slice, in a call-free loop.
+    let source = "fn count(n: i64) -> i64:\n    var i = 0\n    while i < n:\n        i = i + 1\n    i\n";
+    let h = compiled("", source);
+    set_budget(h, 100_001, 0);
+    assert_eq!(call1(h, "count", 100_000), (0, 100_000));
+    assert_eq!(steps_used(h), 100_001);
+    set_budget(h, 100_000, 0);
+    assert_eq!(call1(h, "count", 100_000).0, TRAP_STEPS);
+    assert_eq!(steps_used(h), 100_000);
+    cleanup(h);
+}
+
+#[test]
+fn print_is_not_linked_unless_the_host_allows_it() {
+    // `print` lowers to runtime symbols codegen declares itself, so the MIR
+    // does not name them: the module links, and the call lands on the denied
+    // stub instead of the process stdout.
+    let source = "fn shout(n: i64) -> i64:\n    print(\"page\")\n    n\n";
+    let h = create("");
+    let error = compile(h, source);
+    if error.is_empty() {
+        assert_eq!(call1(h, "shout", 1).0, TRAP_DENIED_IMPORT);
+        assert_eq!(error_text(h), "call to an import outside the allow-list");
+    } else {
+        assert!(error.ends_with("is not in the import allow-list"), "{error}");
+    }
+    cleanup(h);
+
+    // The host can grant it by naming the native symbols.
+    let h = compiled("rt_print_str rt_print_value rt_println_str rt_println_value", source);
+    assert_eq!(call1(h, "shout", 1), (0, 1));
+    cleanup(h);
+}
+
+#[test]
+fn banned_constructs_are_compile_errors() {
+    let h = create("");
+    let error = compile(h, "fn f(n: i64) -> i64:\n    n +\n");
+    assert!(error.starts_with("parse: "), "{error}");
+    cleanup(h);
+    let h = create("");
+    let error = compile(h, "fn f(n: i64) -> i64:\n    no_such_function(n)\n");
+    assert!(!error.is_empty());
+    cleanup(h);
+    let h = compiled("", FIB);
+    assert_eq!(
+        compile(h, FIB),
+        "sandbox: a module is already compiled in this instance"
+    );
+    cleanup(h);
+}
+
+/// Which of the three measured type holes the strict checker closes. A hole
+/// that still compiles is a named checker gap, not a sandbox pass.
+#[test]
+fn type_checker_runs_and_its_known_gaps_are_pinned() {
+    let wrong_return = "fn f(n: i64) -> i64:\n    \"text\"\n";
+    let h = create("");
+    assert_ne!(
+        compile(h, wrong_return),
+        "",
+        "a text body for an i64 function must be refused"
+    );
+    cleanup(h);
+
+    let cases = [
+        (
+            "val reassignment",
+            "fn f(n: i64) -> i64:\n    val a: i64 = 1\n    a = n\n    a\n",
+        ),
+        (
+            "i64 == text",
+            "fn f(n: i64) -> i64:\n    if n == \"1\":\n        return 1\n    0\n",
+        ),
+        (
+            "i64 condition",
+            "fn f(n: i64) -> i64:\n    if n:\n        return 1\n    0\n",
+        ),
+        ("text + i64", "fn f(n: i64) -> i64:\n    val s: text = n\n    s.len()\n"),
+    ];
+    let mut report = Vec::new();
+    for (label, source) in cases {
+        let h = create("");
+        let error = compile(h, source);
+        report.push(format!(
+            "{label}: {}",
+            if error.is_empty() { "ACCEPTED" } else { "refused" }
+        ));
+        cleanup(h);
+    }
+    eprintln!("sandbox type-check coverage: {}", report.join("; "));
+}
+
+/// The benign corpus the language runtime subset is derived from. Every
+/// program must compile and run with an EMPTY allow-list.
+const CORPUS: &[(&str, &str, i64, i64)] = &[
+    ("fib", FIB, 15, 610),
+    (
+        "t",
+        "struct P:\n    x: i64\n    y: i64\n\nfn t(n: i64) -> i64:\n    val p: P = P(x: n, y: 2)\n    match p.x:\n        7: p.x * p.y\n        _: 0\n",
+        7,
+        14,
+    ),
+    (
+        "sum",
+        "fn sum(n: i64) -> i64:\n    var xs: [i64] = []\n    var i = 0\n    while i < n:\n        xs.push(i)\n        i = i + 1\n    var s = 0\n    for x in xs:\n        s = s + x\n    s + xs.len()\n",
+        10,
+        55,
+    ),
+    (
+        "words",
+        "fn words(n: i64) -> i64:\n    val s = \"a,b,c\"\n    val parts = s.split(\",\")\n    val joined = \"n={n} parts={parts.len()}\"\n    joined.len() + parts.len()\n",
+        3,
+        14,
+    ),
+    (
+        "lookup",
+        "fn lookup(n: i64) -> i64:\n    var d: Dict<text, i64> = {}\n    d[\"a\"] = n\n    d[\"b\"] = n * 2\n    d[\"a\"] + d[\"b\"]\n",
+        4,
+        12,
+    ),
+    (
+        "apply",
+        "fn apply(n: i64) -> i64:\n    val k = 3\n    val f = \\x: x * k\n    f(n)\n",
+        5,
+        15,
+    ),
+    (
+        "pick",
+        "enum Shape:\n    Circle(r: i64)\n    Square(s: i64)\n\nfn area(sh: Shape) -> i64:\n    match sh:\n        case Shape.Circle(r): r * r * 3\n        case Shape.Square(s): s * s\n\nfn pick(n: i64) -> i64:\n    area(Shape.Square(n)) + area(Shape.Circle(1))\n",
+        4,
+        19,
+    ),
+    (
+        "opt",
+        "fn half(n: i64) -> i64?:\n    if n % 2 == 0:\n        return Some(n / 2)\n    None\n\nfn opt(n: i64) -> i64:\n    val h = half(n)\n    if h.is_some():\n        return h.unwrap()\n    0 - 1\n",
+        8,
+        4,
+    ),
+    (
+        "upper",
+        "fn upper(n: i64) -> i64:\n    val s = \"Hello\"\n    val u = s.to_upper()\n    if u == \"HELLO\" and s.contains(\"ell\") and s.starts_with(\"He\"):\n        return s.substring(1, 3).len() + n\n    0\n",
+        1,
+        3,
+    ),
+    (
+        "cls",
+        "class Counter:\n    count: i64\n\n    me bump(by: i64):\n        self.count = self.count + by\n\n    fn value() -> i64:\n        self.count\n\nfn cls(n: i64) -> i64:\n    var c = Counter(count: 1)\n    c.bump(n)\n    c.value()\n",
+        4,
+        5,
+    ),
+];
+
+/// Prints the imports the corpus references. Run with
+/// `cargo test -p simple-compiler --lib corpus_import_dump -- --ignored --nocapture`
+/// and review every name before adding it to `LANGUAGE_RUNTIME`.
+#[test]
+#[ignore]
+fn corpus_import_dump() {
+    let mut all: Vec<String> = Vec::new();
+    for (entry, source, arg, expected) in CORPUS {
+        let handle = create_sandbox("", true).expect("create");
+        let sandbox = SANDBOXES.lock().unwrap().get(&handle).cloned().unwrap();
+        match compile_in_sandbox(&sandbox, source, true) {
+            Ok(imports) => {
+                for name in imports {
+                    if !all.contains(&name) {
+                        all.push(name);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("CORPUS-BROKEN '{entry}' does not compile: {error}");
+                continue;
+            }
+        }
+        let got = call1(handle, entry, *arg);
+        if got != (0, *expected) {
+            eprintln!(
+                "CORPUS-BROKEN '{entry}' returned {got:?}, expected (0, {expected}): {}",
+                error_text(handle)
+            );
+        }
+    }
+    all.sort();
+    eprintln!("CORPUS-IMPORTS {}", all.join(" "));
+}
+
+#[test]
+fn benign_corpus_runs_with_an_empty_allow_list() {
+    for (entry, source, arg, expected) in CORPUS {
+        let h = create("");
+        let error = compile(h, source);
+        assert_eq!(error, "", "corpus '{entry}' must compile with no allow-list");
+        assert_eq!(call1(h, entry, *arg), (0, *expected), "corpus '{entry}'");
+        cleanup(h);
+    }
+}
+
+#[test]
+fn field_access_on_nil_is_a_trap_code() {
+    let source =
+        "struct P:\n    x: i64\n\nfn g(n: i64) -> P?:\n    None\n\nfn f(n: i64) -> i64:\n    val p = g(n)\n    p.x\n";
+    let h = compiled("", source);
+    assert_eq!(call1(h, "f", 1).0, TRAP_CODE);
+    assert_eq!(error_text(h), "runtime trap in compiled code");
+    cleanup(h);
+}
+
+#[test]
+fn loops_run_without_the_pool_safepoint_import() {
+    let source = "fn count(n: i64) -> i64:\n    var i = 0\n    while i < n:\n        i = i + 1\n    i\n";
+    let handle = create_sandbox("", false).expect("create");
+    let sandbox = SANDBOXES.lock().unwrap().get(&handle).cloned().unwrap();
+    let imports = compile_in_sandbox(&sandbox, source, false).expect("compile");
+    assert!(
+        !imports.iter().any(|name| name.starts_with("rt_pool_safepoint")),
+        "{imports:?}"
+    );
+    assert_eq!(call1(handle, "count", 1000), (0, 1000));
+    cleanup(handle);
+}

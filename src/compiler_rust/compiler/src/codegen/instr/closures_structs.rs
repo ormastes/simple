@@ -670,6 +670,7 @@ pub(crate) fn compile_indirect_call<M: Module>(
     builder.switch_to_block(refuse_block);
     builder.seal_block(refuse_block);
     call_runtime_1(ctx, builder, "rt_value_not_callable", closure_ptr);
+    crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(14));
 
     // Call path: the existing boxed-entry indirect call.
@@ -3639,6 +3640,7 @@ pub(crate) fn compile_method_call_virtual<M: Module>(
         ) {
             call_runtime_2_void(ctx, builder, "rt_eprintln_str", msg_ptr, msg_len);
         }
+        crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
         builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(13));
         // Unreachable continuation: satisfy the SSA builder with a fresh block.
         let cont = builder.create_block();
@@ -3748,6 +3750,7 @@ fn emit_jit_vtable_receiver_guard<M: Module>(
     }
     // rt_method_not_found exits; without it, a trap is still a clean stop
     // compared with jumping through field data.
+    crate::codegen::jit_sandbox::emit_raise_before_trap(builder, ctx.func, ctx.module.isa().default_call_conv());
     builder.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(13));
 
     builder.switch_to_block(ok);
