@@ -531,6 +531,66 @@ A `@jit_spec_entry` spec plus an RSS check, on a recorded seed sha256:
 - Transient-scope spec: free inside a scope, allocate under pause, end the scope, read
   the survivor.
 
+## 5a. Slice S2 as implemented (2026-12-01)
+
+Branch `work/seed-jit-s2-20261201`. S2 keeps the S1 proof (allowlist of
+mentions, one `Let`, scalar elements, JIT lane only) and removes two of its
+disqualifiers. It does not elide the copy and adds no reference count.
+
+**Call arguments.** Before lowering a module the JIT lane builds a callee
+summary (`BorrowSummary`, `array_move.rs`): the free functions whose
+scalar-array parameters are only borrowed.
+
+- A parameter is borrowed when every mention of it in the body is on the S1
+  allowlist (scalar index read, scalar index store, `len`) or passes it on to
+  a borrowing parameter of another summarized function. The set is the
+  greatest fixpoint, so a self-recursive reader qualifies.
+- A name qualifies only when every co-compiled definition of it qualifies
+  with the same arity and element types. A direct call can bind to any of
+  them (`$dupN` overload resolution; last-write-wins for equal signatures).
+- Never summarized: a name containing `.`, `:` or `$`; an extern; a function
+  value; a method alias; a name codegen can bind to a runtime builtin (`rt_*`,
+  `__*`, the SFFI alias table); a generic, injected, suspending, ghost,
+  contract-carrying or attribute-carrying definition (the flatten-owner
+  marker is allowed); a module with AOP advice.
+- Lowering refuses, with a lowering error, to specialize a call to a
+  summarized name, so the body that runs is one the summary analysed.
+
+A local passed to a borrowed parameter at its declared type is an allowed
+mention. Every other argument form disqualifies as in S1.
+
+**Exit edges.** The analysis walks the statement lists the block-end release
+understands and records, for each `return`, `break` and `continue`, the
+released locals declared before it in the lists that jump leaves
+(`exit_release_locals`, keyed by the statement's address). Lowering frees
+them after the returned value is computed. A `return` leaves every open
+list; `break` and `continue` leave the lists up to the innermost loop body.
+A statement the lowering does not find in the map releases nothing, which is
+a leak on that edge and never a wrong free. A `break` or `continue` in a loop
+header disqualifies the locals in scope. String locals keep the S1 rule.
+
+**Not in this slice.** `[text]` and nested arrays (the projection rule of
+section 4), methods as callees, and the field store `self.f = local`, which
+still copies when the local is not a proven hand-over.
+
+**Not built: quarantine mode.** Section 4 asks for it as the acceptance tool;
+the runtime still has none. The negative examples below assert live-array
+counts and re-read every kept array, which catches a wrong free only when it
+changes a value or a count.
+
+**Evidence.** Seeds: base sha256 `b3286811f4c32916`, fixed `eeef8af92b54ff69`.
+
+- `jit_block_array_release_s2_spec.spl`: 12 of 22 failed on the base seed, 22
+  pass. Seven positives for borrowing callees, six for exit edges, nine
+  negatives (callee returns, stores to a global, keeps transitively, pushes
+  into a global array, stores in a struct, captures; function value; method
+  argument; generic callee).
+- `jit_block_array_release_spec.spl` (S1): 35 pass. Its `call arg` and `break`
+  rows were negative examples and moved to the S2 spec as positives.
+- Repro of `2026-11-24_native_struct_array_field_read_leaks_copy.md`:
+  +1,573 KB/call to 0. `sfnt_parse_rss_spec` with the parsers folded back:
+  3,856 KB/call to at most 11.
+
 ## 6. Open owner decisions
 
 - **D1. Which memory model governs.** `memory.md` says GC is the default domain; the

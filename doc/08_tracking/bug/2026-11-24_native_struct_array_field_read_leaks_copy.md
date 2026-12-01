@@ -1,7 +1,7 @@
 # Native: reading an array field off a struct copies the array and never frees it
 
 - Id: native_struct_array_field_read_leaks_copy_2026-11-24
-- Status: open
+- Status: open on the native lane (`native-build`); fixed on the seed JIT lane 2026-12-01 (S2, see the last section)
 - Found: 2026-11-24, duplicate-check RSS work (work/dupchk-mem)
 - Layer: native codegen / runtime (seed `native-build`, `SIMPLE_NATIVE_BUILD_RUST=1`)
 
@@ -74,3 +74,39 @@ Library workaround (pass `font.blob` as an argument) in `sfnt.spl`
 The same shape remains in about 20 other library sites
 (`skia/feature/glyph/ot_parser_*.spl`, `scv/parser_*.spl`, zstd, jit_runner);
 the real fix is S2 in the seed, not more call-site rewrites.
+
+## 2026-12-01: seed JIT fixed (S2); native lane still open
+
+Branch `work/seed-jit-s2-20261201`. The copy is still made (value semantics
+are unchanged) and is now released, on the JIT lane only:
+
+- A local passed as a call argument stays releasable when every co-compiled
+  definition of the callee only borrows that parameter (scalar index read or
+  store, `len`, or passing it on to another borrowing parameter). The callee
+  summary is `BorrowSummary` in
+  `src/compiler_rust/compiler/src/mir/lower/array_move.rs`.
+- `return`, `break` and `continue` after the declaration release the local on
+  that edge.
+
+Measured on aarch64 Linux, base seed sha256 `b3286811f4c32916` against the
+fixed seed `eeef8af92b54ff69`, both `--features vulkan,cuda`:
+
+| probe | base | fixed |
+|---|---|---|
+| repro above, 2 MB array, 24 calls, `via_local` | +1,573 KB/call | 0 KB/call (noise) |
+| `sfnt_parse_rss_spec`, parsers folded back to `val blob = font.blob` | 3,856 KB/call | 0 to 11 KB/call |
+
+The library workaround is removed: `parse_fvar_axes` and
+`parse_cmap_format4/12` bind `val blob = font.blob` again. A seed built before
+this fix leaks on that source, so the seed must be redeployed with it.
+
+Not covered, by design of the proof (each still leaks its copy): a callee
+that is a method, generic, extern or reached through a function value; a
+callee that stores, returns or captures the parameter; float, `u64`, text and
+nested-array elements; a struct that dies while holding the array (design
+stage S5). The native lane (`SIMPLE_NATIVE_BUILD_RUST=1`) has no release at
+all, so the original repro at the top of this file is unchanged there.
+
+Specs: `test/01_unit/compiler_core/interpreter/jit_block_array_release_s2_spec.spl`
+(22 examples: 12 failed on the base seed, 22 pass), Rust pins in
+`mir/lower/tests/array_release_tests.rs`.

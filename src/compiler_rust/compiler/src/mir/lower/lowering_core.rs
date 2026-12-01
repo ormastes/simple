@@ -2376,10 +2376,17 @@ impl<'a> MirLowerer<'a> {
                 self.type_registry,
                 &self.type_value_kinds,
                 &self.inject_functions,
+                // Names some other path may dispatch: externs, function
+                // values, method aliases, and every spelling codegen can
+                // bind to a runtime builtin instead of the user body.
                 &|name: &str| {
                     extern_names.contains(name)
                         || function_values.contains(name)
                         || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
+                        || name.starts_with("rt_")
+                        || name.starts_with("__")
+                        || crate::codegen::instr::calls::sffi_alias_target(name).is_some()
+                        || crate::interpreter::PRELUDE_UNSHADOWABLE.contains(&name)
                 },
             )
         } else {
