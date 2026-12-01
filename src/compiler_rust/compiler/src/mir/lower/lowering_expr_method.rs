@@ -2251,6 +2251,33 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
+        // `[T].contains(x)` with a float needle: box it like `index_of` above.
+        // Codegen (instr/closures_structs.rs, `box_dict_key`) tags only INT
+        // needles for `rt_contains`, so a raw f64 reached the runtime as an
+        // untagged word and never matched -- `[1.0, 11.0].contains(11.0)` was
+        // false while `index_of(11.0)` was 1. Ints stay on the codegen path
+        // (boxing here would tag them twice); dict float keys are deliberately
+        // raw (see the dict `contains` arm), hence the array-receiver gate. See
+        // doc/08_tracking/bug/native_array_contains_f64_needle_unboxed_2026-12-01.md
+        if method == "contains"
+            && args.len() == 1
+            && matches!(args[0].ty, TypeId::F32 | TypeId::F64)
+            && self.receiver_is_array(receiver, receiver_local_ty)
+        {
+            let raw_arg = arg_regs[0];
+            arg_regs[0] = self.with_func(|func, current_block| {
+                let boxed = func.new_vreg();
+                func.block_mut(current_block)
+                    .unwrap()
+                    .instructions
+                    .push(MirInst::BoxFloat {
+                        dest: boxed,
+                        value: raw_arg,
+                    });
+                boxed
+            })?;
+        }
+
         // Two-arg string `index_of(needle, start)`: byte-offset search from
         // `start` via the existing `rt_text_find(value, needle, start)`
         // runtime primitive (present in all three runtimes, previously

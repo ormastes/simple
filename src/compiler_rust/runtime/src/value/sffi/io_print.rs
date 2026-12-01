@@ -918,10 +918,20 @@ fn format_runtime_value(v: RuntimeValue, spec: &str) -> String {
         Some('o') => format_int_radix(v, fs, 8, false),
         Some('b') => format_int_radix(v, fs, 2, false),
         Some('%') => format_percent(v, fs),
+        // A float with a precision and no type code is fixed point: `.2` ==
+        // `.2f`, as the stdlib's `"{ms:.2} ms"` call sites expect. The C twin
+        // (`rt_value_format_string`, runtime_native.c) and the interpreter
+        // (`format_value_with_spec_interp`) apply the same rule.
+        None if fs.precision.is_some() && v.is_float() => format_fixed(v, fs),
         _ => {
             let mut text = value_to_display_string(v);
-            if fs.type_code == Some('s') {
-                if let Some(precision) = fs.precision {
+            if matches!(fs.type_code, None | Some('s')) {
+                if let Some(mut precision) = fs.precision {
+                    // Byte precision (interpreter and C twin agree); back off
+                    // to a char boundary so a UTF-8 text cannot panic here.
+                    while precision < text.len() && !text.is_char_boundary(precision) {
+                        precision -= 1;
+                    }
                     text.truncate(precision);
                 }
             }
@@ -990,9 +1000,14 @@ fn format_fixed(v: RuntimeValue, fs: FormatSpec) -> String {
     } else {
         0.0
     };
+    if f.is_nan() {
+        return "NaN".to_string();
+    }
     let precision = fs.precision.unwrap_or(6);
     let magnitude = format!("{:.precision$}", f.abs());
-    format_sign(&magnitude, f >= 0.0, fs)
+    // Sign bit, not `f >= 0.0`: -0.0 keeps its sign ("-0.0"), as C printf and
+    // the interpreter print it.
+    format_sign(&magnitude, !f.is_sign_negative(), fs)
 }
 
 fn format_scientific(v: RuntimeValue, fs: FormatSpec, upper: bool) -> String {
