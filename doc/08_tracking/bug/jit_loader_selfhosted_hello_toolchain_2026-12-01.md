@@ -31,8 +31,14 @@ decode progress against 15,441 records, twice at each displayed milestone.
 Investigate whether retained source identity is unnecessarily rescanning unrelated
 records. No before/after regression ratio or current-source cause is established.
 
-Required next evidence: diagnose the GNU codegen stall; a successful identified
+Required next evidence: complete and diagnose GNU runtime/link composition;
+a successful identified
 native Hello compile and output run; then the canonical runner's green/red/zero
 calibration and real candidate specs. Preserve caches and failed logs; do not
 substitute the Rust seed or weaken admission. See the
 [status report](../../09_report/compiler/jit_loader_optimization_2026-12-01.md).
+
+Continuation correction: the sixth, direct in-process probe did produce a
+738-byte object, start linking and compile runtime C items 1–2 of 45 before
+the supervisor stop. A sampled native wait does not demonstrate a deadlock.
+Do not classify this incomplete link as a demonstrated codegen failure.

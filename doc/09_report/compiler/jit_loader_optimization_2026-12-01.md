@@ -114,19 +114,21 @@ spelling does not establish a compiler-to-interpreter routing root cause.
 **Attempt 6, in-process single-file route:** used the same identified producer,
 installed LLVM-MinGW CC, GNU target, runtime bundle and preserved cache, with
 `SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1`, one positional Hello file, `--threads=1`,
-boundary tracing and no-fallback settings. It reported one source, parse/HIR
-completion, then MIR optimization and AOP completion at about 35.8 s. No
-subsequent phase completed and no executable was produced. LLDB captured the
-live process: the main thread was in `WaitForSingleObjectEx`, with worker
-threads sleeping. Symbolized Simple frames were unavailable; this does not
-identify the responsible lock, scheduler or backend. LLDB detached; the
-supervisor then stopped the owned process tree. This was a stopped diagnostic,
-not a natural successful compiler exit or Hello output run.
+boundary tracing and no-fallback settings. It reported one source, parse/HIR,
+MIR optimization and AOP completion at about 35.8 s. The per-process trace then
+recorded codegen at 285.442 s, a 738-byte AOT object at 299.861 s and link start
+at 300.049 s. Runtime C compilation reached item 2 of 45 before the supervisor
+stop. The object remains in the preserved producer-bound cache; no executable
+or Hello output run was obtained. LLDB captured a sample with the main thread
+in `WaitForSingleObjectEx` and worker threads sleeping. That sample does not
+establish a deadlock or identify a responsible lock, scheduler or backend.
+LLDB detached before the supervisor stopped the owned process tree. This was
+an incomplete diagnostic build, not a natural successful compiler exit.
 
 The sixth attempt ends this investigation's build-retry budget. No seventh
 build is authorized by this report. Preserve `warm-trace.*`, `direct-trace.*`,
 `direct-build-trace.*`, `direct-stack.*`, supervisor records and producer-bound
-caches under `build/jit-loader-evidence/`. Further qualification needs a working
-source-admission/runtime boundary and an identified self-hosted full CLI/runner,
-or an explicitly extended investigation budget. The original full CPU/OS and
-optimization requirements remain unchanged.
+caches under `build/jit-loader-evidence/`. Further qualification needs completed
+runtime linking and an identified self-hosted full CLI/runner. Continuing this
+build investigation requires an explicitly extended retry budget. The original
+full CPU/OS and optimization requirements remain unchanged.
