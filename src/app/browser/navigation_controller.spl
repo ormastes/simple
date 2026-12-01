@@ -24,8 +24,9 @@ use app.browser.browser_types.{
     BrowserBookmarkItem, BrowserNavigationStateSummary
 }
 use app.browser.https_credential_guard.{
-    AuthChallenge, AuthorizationHeaderResult, BrowserSecurityBadge,
-    ContentDeliveryGate, HttpsCredentialReport, OriginCredentialStore,
+    AuthChallenge, AuthChallengeStatus, AuthorizationHeaderResult,
+    BrowserSecurityBadge, ContentDeliveryGate, CredentialStoreStatus,
+    HttpsCredentialReport, OriginCredentialStore,
     parse_http_401_challenge, security_badge_label, verify_https_endpoint_live
 }
 use app.browser.page_loader.{
@@ -355,13 +356,35 @@ impl BrowserNavigationController:
         secret: text
     ) -> Result<BrowserFlag, text>:
         val challenge = parse_http_401_challenge(status_text, headers)
-        val stored = self.credential_store.store_credential(url, challenge.realm, username, secret)
-        if stored.stored:
-            return Ok(BrowserFlag.On)
-        Err(stored.reason)
+        match challenge.status:
+            case AuthChallengeStatus.Missing:
+                return Err("Missing HTTP 401 WWW-Authenticate challenge")
+            case AuthChallengeStatus.Malformed:
+                return Err("Malformed HTTP 401 WWW-Authenticate challenge")
+            case AuthChallengeStatus.Valid:
+                pass_dn
+        val stored = self.credential_store.store_credential(
+            url, challenge.realm, challenge.scheme, username, secret
+        )
+        match stored:
+            case CredentialStoreStatus.Stored:
+                Ok(BrowserFlag.On)
+            case CredentialStoreStatus.RejectedOpaqueOrigin:
+                Err("Rejected credential for opaque or invalid origin")
+            case CredentialStoreStatus.RejectedUnsupportedScheme:
+                Err("Rejected unsupported HTTP auth scheme")
+            case CredentialStoreStatus.RejectedInvalidInput:
+                Err("Rejected invalid credential input")
 
     me authorize_origin_request(url: text, challenge: AuthChallenge) -> AuthorizationHeaderResult:
-        self.credential_store.build_authorization_header(url, challenge)
+        val st_txt = match challenge.status:
+            case AuthChallengeStatus.Valid: "401"
+            case _: ""
+        val hdr = if challenge.raw_header != "":
+            "WWW-Authenticate: " + challenge.raw_header
+        else:
+            ""
+        self.credential_store.build_authorization_header(url, st_txt, hdr)
 
     fn security_details_line() -> text:
         val cur = self.session.current_url.trim().lower()
