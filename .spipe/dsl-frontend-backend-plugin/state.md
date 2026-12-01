@@ -49,6 +49,6 @@ feature
 | M3 | open | | |
 | M4 | open | | |
 | M5 | open | | |
-| M6 | in progress | #13449 | C bridge matches targets_wire (canonical <len>:<bytes>); remaining: loader.spl:62-76 projects descriptor from request; runtime_backend_plugin.c:159 skips targets_wire |
+| M6 | in progress | #13449 | C bridge matches targets_wire (canonical <len>:<bytes>); remaining: loader.spl:62-76 still projects the descriptor from the request (Simple-side actual-descriptor transport) |
 | M7 | in progress | #13419 (landed) | slice 1 landed: one region-kind table (parser, outline, W-STR-BRACE-001); next: shs extension table, backend alias table + CUDA entry |
 | M8 | open | | needs cross-host closure/perf rows |
