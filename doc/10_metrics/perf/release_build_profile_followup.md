@@ -121,3 +121,28 @@ The matrix retains the diagnostic build log and individual process traces in the
 The Linux test counted two actual Python launches and excluded a failed execve. Its negative controls preserved the existing census after a failed diagnostic command and an invocation that produced no traces.
 
 A separate traced two-module repeat captured 94 successful execs with the default pool and 9 with the opt-out. The compiler image launched 16 times and once, respectively. The default also launched clang four times. Each route made two Git status calls and one ls-files call. The sums of Git process durations were 10.453796 s and 10.785402 s under tracing. These are per-process diagnostic durations. The uninstrumented latency samples are in the preceding table. Raw per-PID logs and Git Trace2 events were retained in the WSL experiment directory.
+
+## Go compiler and linker diagnostic
+
+Go 1.27.4 ran on WSL Linux x86-64 with cgo and module mode disabled, a local
+toolchain, and GOMAXPROCS=2. The Go command SHA-256 was
+de0ae3e082ce7599eae4fb69fa2ef1e43b8f31ffd3fce62cdf81930aa9005050.
+The tracked fixture checkout was 9247701ed34960aaac564e93d78f0c97778052dc,
+based on release snapshot f47ed73a8d1822e14f85230033fcccee512763e2.
+
+A different-message seed warmed the private Go cache. One fresh Hello target
+used Go's tool-execution hook to time the actual compile and link processes
+with a monotonic clock. It ran only one compile action for hello2.go and one
+link. Its executable ran successfully and printed Hello, world!
+
+| Tool | Start ns | End ns | Wall ms | Declared input files | Input bytes | Output bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| compile | 15043985046469 | 15044005991670 | 20.945 | 4 | 13671849 | 18066 |
+| link | 15044127551472 | 15044303813476 | 176.262 | 60 | 31091456 | 2363228 |
+
+- Go link binary SHA-256 e2248a29fbbf15dac1fe72c9d646776dbcd38c9813b78182fe01a4a47f3299c3
+- Go compile binary SHA-256 40307e5f5c65a4b4220bbf35dbe014348780589ea2964003f0bf318fa14640e1
+
+The instrumented parent invocation took 835512 microseconds with 60408 KiB peak RSS. The inputs include the import configuration and the archives it names. The diagnostic retained both commands, their working directories, import configurations, and the Go work tree. A separate exact repeat of hello1.go invoked neither compile nor link and returned a runnable executable. The ordinary latency comparison uses separate uninstrumented runs.
+
+A separate replay of both retained child commands used isolated output paths. Its executable printed the expected message and exited zero.
