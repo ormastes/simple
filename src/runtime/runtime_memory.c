@@ -543,6 +543,17 @@ int8_t rt_struct_receiver_valid(
     return valid;
 }
 
+static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check);
+
+/* Release rt_realloc's just-allocated `next` after its registry bookkeeping
+ * failed (OOM while re-registering). `next` came from rt_alloc in this call,
+ * but the failed path may already have erased it from the raw registry, so
+ * the HARDEN membership check would misreport it as an untracked pointer. */
+static void rt_realloc_abandon_next(uint8_t* next) {
+    rt_struct_alloc_unregister(next);
+    rt_free_struct_unregistered_checked(next, 0);
+}
+
 void* rt_realloc(void* ptr, int64_t size) {
     if (size < 0) return NULL;
     if (!ptr) return rt_alloc(size);
@@ -582,19 +593,19 @@ void* rt_realloc(void* ptr, int64_t size) {
             rt_transient_raw_erase(next_ptr); \
             if (!rt_transient_raw_register_state( \
                     next_ptr, (size_t)size, transient_owned != 0)) { \
-                rt_free((uint8_t*)(next_ptr)); \
+                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
                 return NULL; \
             } \
             if (transient_owned) { \
                 rt_persistent_raw_unregister(next_ptr); \
             } else if (!rt_persistent_raw_register(next_ptr, (size_t)size)) { \
-                rt_free((uint8_t*)(next_ptr)); \
+                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
                 return NULL; \
             } \
         } else if (persistent_tracked) { \
             if (!rt_transient_raw_promote((uintptr_t)(next_ptr)) || \
                     !rt_persistent_raw_register(next_ptr, (size_t)size)) { \
-                rt_free((uint8_t*)(next_ptr)); \
+                rt_realloc_abandon_next((uint8_t*)(next_ptr)); \
                 return NULL; \
             } \
         } \
@@ -657,8 +668,9 @@ void* rt_realloc(void* ptr, int64_t size) {
 }
 
 /* rt_free after the struct-registry entry is gone: the caller already passed
- * the owner-thread check and unregistered `ptr`. */
-static void rt_free_struct_unregistered(uint8_t* ptr) {
+ * the owner-thread check and unregistered `ptr`. `harden_check` is 0 only
+ * for rt_realloc_abandon_next, whose block is known to come from rt_alloc. */
+static void rt_free_struct_unregistered_checked(uint8_t* ptr, int harden_check) {
     if (rt_mem_guard_is_slot(ptr)) {
         /* Guard slots are never transient-scope-owned and never enter the
          * harden quarantine -- guard_free_sampled already PROT_NONEs the
@@ -669,7 +681,7 @@ static void rt_free_struct_unregistered(uint8_t* ptr) {
         return;
     }
     if (rt_mem_harden_enabled()) {
-        rt_mem_harden_require_tracked(ptr, "rt_free");
+        if (harden_check) rt_mem_harden_require_tracked(ptr, "rt_free");
         rt_persistent_raw_unregister(ptr);
         rt_transient_raw_erase(ptr);
         uint8_t* base = ptr - RT_MEM_HARDEN_HEADER_BYTES;
@@ -681,6 +693,10 @@ static void rt_free_struct_unregistered(uint8_t* ptr) {
     rt_persistent_raw_unregister(ptr);
     rt_transient_raw_erase(ptr);
     free(ptr);
+}
+
+static void rt_free_struct_unregistered(uint8_t* ptr) {
+    rt_free_struct_unregistered_checked(ptr, 1);
 }
 
 void rt_free(uint8_t* ptr) {
