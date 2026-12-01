@@ -1,0 +1,71 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) buffer ScanWords { uint words[]; };
+layout(push_constant) uniform PresenceScan {
+    uint version;
+    uint rows;
+    uint minimum;
+    uint maximum;
+} scan;
+
+const uint LANES = 128u;
+const uint MAX_ROWS = 65536u;
+const uint VERSION = 2u;
+
+shared uint prefix[128];
+shared uint written;
+
+// Rows are numbered before compaction. Missing rows never read the key.
+uint selected_row(uint row) {
+    if (row >= scan.rows) {
+        return 0u;
+    }
+    uint presence = words[scan.rows + row / 32u];
+    if (((presence >> (row % 32u)) & 1u) == 0u) {
+        return 0u;
+    }
+    uint key = words[row];
+    return uint(key >= scan.minimum && key <= scan.maximum);
+}
+
+void main() {
+    if (scan.version != VERSION || scan.rows == 0u || scan.rows > MAX_ROWS ||
+        scan.minimum > scan.maximum || any(notEqual(gl_NumWorkGroups, uvec3(1u)))) {
+        return;
+    }
+    uint mask_words = (scan.rows + 31u) / 32u;
+    uint output_base = scan.rows + mask_words;
+    if (uint(words.length()) != output_base + 1u + scan.rows) {
+        return;
+    }
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) {
+        written = 0u;
+    }
+    barrier();
+
+    for (uint chunk = 0u; chunk < scan.rows; chunk += LANES) {
+        uint row = chunk + lane;
+        uint selected = selected_row(row);
+        prefix[lane] = selected;
+        barrier();
+        for (uint stride = 1u; stride < LANES; stride <<= 1u) {
+            uint prior = lane >= stride ? prefix[lane - stride] : 0u;
+            barrier();
+            prefix[lane] += prior;
+            barrier();
+        }
+        if (selected != 0u) {
+            words[output_base + written + prefix[lane]] = row;
+        }
+        barrier();
+        if (lane == 0u) {
+            written += prefix[LANES - 1u];
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        words[output_base] = written;
+    }
+}

@@ -1,0 +1,44 @@
+"""Check authored binary64 Distinct against the compiler's real LLVM entry point."""
+use compiler.driver.driver_source_llvm_ir.{compile_source_to_llvm_ir}
+
+fn exact_distinct_calls(ir: text) -> bool:
+    var checked = false
+    var active = false
+    var projected = false
+    var submitted = false
+    for line in ir.split("\n"):
+        if line.starts_with("define "):
+            val callee = line.split("(")[0]
+            active = callee.ends_with(".submit_distinct") or callee.ends_with(".submit_distinct\"")
+            if active:
+                if checked: return false
+                checked = true
+        elif line == "}":
+            active = false
+        elif active and (line.contains("call ") or line.contains("invoke ")):
+            if line.contains("processing_submit_f64_distinct_query_ready"): return false
+            if line.contains(".project_keys"):
+                if projected or submitted: return false
+                projected = true
+            if line.contains("processing_submit_f64_distinct_projection_ready"):
+                if not projected or submitted: return false
+                submitted = true
+    checked and projected and submitted
+
+fn main() -> i64:
+    val target = "aarch64-unknown-linux-gnu"
+    val valid = compile_source_to_llvm_ir("test/fixtures/processing_f64_equality_keys_ready/main.spl", target, false)
+    if not valid.is_success():
+        print(valid.error)
+        return 1
+    var matched = false
+    for index in 0..valid.module_count():
+        if valid.module_names[index] == valid.entry_module_name:
+            matched = exact_distinct_calls(valid.module_irs[index])
+    if not matched: return 2
+    val opaque = compile_source_to_llvm_ir("test/fixtures/compiler/authored_f64_distinct_opaque.spl", target, false)
+    if opaque.is_success() or not opaque.error.contains("outside the typed bracket region"):
+        print(opaque.error)
+        return 3
+    print("PASS binary64 Distinct keeps a single authenticated key projection through LLVM")
+    0

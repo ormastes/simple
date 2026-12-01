@@ -1,0 +1,95 @@
+"""Typed reduction of an optional U32 projection through one ready SOSIX scope."""
+
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingCompletion, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket,
+    processing_take_as_result, processing_ticket_snapshot
+}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_join_u32_records.{processing_db_join_u32_key_column}
+use std.common.processing.db_reduce_u32_ir.{ProcessingDbReduceU32Ir, ProcessingDbReduceU32Result}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+struct ProcessingU32ReductionResult:
+    summary: ProcessingDbReduceU32Result
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+    device_readback_bytes: u64?
+
+fn _typed_reduction(completed: ProcessingSosixResult, row_count: i64) -> Result<ProcessingU32ReductionResult, text>:
+    match completed.output:
+        case ProcessingCpuOutput.ReduceU32(summary):
+            if summary.row_count != row_count or summary.present_count < 0 or summary.present_count > row_count:
+                return Err("processing-reduction-output-count-mismatch")
+            Ok(ProcessingU32ReductionResult(summary: summary, completion: completed.completion,
+                origin: completed.origin, device: completed.device, device_readback_bytes: completed.device_readback_bytes))
+        case _: Err("processing-reduction-output-kind-mismatch")
+
+class ProcessingU32Reduction:
+    operations: ProcessingReadyOperationsV1
+    accepted_ticket: ProcessingTicket
+    row_count: i64
+    var consumed: bool
+
+    fn ticket() -> ProcessingTicket:
+        processing_ticket_snapshot(self.accepted_ticket)
+
+    fn observe() -> Result<ProcessingObservation, text>:
+        if self.consumed: return Err("processing-reduction-stale-ticket")
+        self.operations.observe(self.accepted_ticket)
+
+    me take_with_disposition() -> ProcessingTakeDisposition<ProcessingU32ReductionResult>:
+        if self.consumed: return ProcessingTakeDisposition.Retained("processing-reduction-stale-ticket")
+        match self.operations.take_result_with_disposition(self.accepted_ticket):
+            case ProcessingTakeDisposition.Retained(reason):
+                ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                self.consumed = true
+                match result:
+                    case Err(reason): ProcessingTakeDisposition.Consumed(Err(reason))
+                    case Ok(completed):
+                        ProcessingTakeDisposition.Consumed(_typed_reduction(completed, self.row_count))
+
+    me take() -> Result<ProcessingU32ReductionResult, text>:
+        processing_take_as_result(self.take_with_disposition())
+
+fn processing_submit_u32_reduce_ready(operations: ProcessingReadyOperationsV1,
+        column: ProcessingDbJoinU32Column) -> Result<ProcessingU32Reduction, text>:
+    """Submit one positional value and presence column through the prepared owner."""
+    val row_count = column.values.len()
+    val operation = ProcessingCpuOperation.ReduceU32(ProcessingDbReduceU32Ir(column: column))
+    val plan = match operations.prepare(operation):
+        case Ok(value): value
+        case Err(reason): return Err(reason)
+    val ticket = match operations.submit(plan):
+        case Ok(value): value
+        case Err(reason): return Err(reason)
+    Ok(ProcessingU32Reduction(operations: operations, accepted_ticket: processing_ticket_snapshot(ticket),
+        row_count: row_count, consumed: false))
+
+fn processing_submit_u32_reduce_by_ready<T>(operations: ProcessingReadyOperationsV1,
+        source: [T], value_of: fn(T) -> u32?) -> Result<ProcessingU32Reduction, text>:
+    """Evaluate the projector once per source record, in iteration order."""
+    val column = processing_db_join_u32_key_column(source, value_of)
+    processing_submit_u32_reduce_ready(operations, column)
+
+export ProcessingU32ReductionResult, ProcessingU32Reduction
+export processing_submit_u32_reduce_ready, processing_submit_u32_reduce_by_ready
+
+fn _projected_optional_u32(value: u32?) -> u32?:
+    value
+
+fn processing_submit_u32_reduce_projection_ready(operations: ProcessingReadyOperationsV1,
+        projected: [u32?]) -> Result<ProcessingU32Reduction, text>:
+    """Bind an already evaluated projection to the canonical value and presence column."""
+    processing_submit_u32_reduce_by_ready(operations, projected, _projected_optional_u32)
+
+# This declaration is compiler-owned. The request driver authenticates the
+# named projection and replaces this call before MIR.
+extern fn processing_submit_u32_reduction_query_ready<Row>(operations: ProcessingReadyOperationsV1,
+        batch: [Row], project: fn([Row]) -> [u32?]) -> Result<ProcessingU32Reduction, text>
+
+export processing_submit_u32_reduction_query_ready, processing_submit_u32_reduce_projection_ready

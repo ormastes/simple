@@ -1,0 +1,134 @@
+"""Scoped ready Tile GEMM and output-region acceptance fixture."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileOutputRegion}
+use std.gc_async_mut.gpu.tile as gpu
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin, ProcessingBackendProfile}
+use std.gc_async_mut.processing.ready_sosix_v1.{
+    PROCESSING_READY_ACCESS_REVOKED_V1, ProcessingReadyControlV1,
+    ProcessingReadyOperationsV1, processing_ready_direct_v1
+}
+
+fn expect_tile(ready: ProcessingReadyOperationsV1, submitted: Result<ProcessingTicket, text>,
+        rows: i64, cols: i64, expected: [f32], origin: ProcessingBackendOrigin) -> bool:
+    val ticket = match submitted:
+        case Ok(value): value
+        case Err(reason):
+            print(reason)
+            return false
+    match ready.observe(ticket):
+        case Ok(ProcessingObservation.Terminal(_)): pass
+        case _: return false
+    val result = match ready.take_result(ticket):
+        case Ok(value): value
+        case Err(reason):
+            print(reason)
+            return false
+    if result.origin != origin or result.completion.completion.status != 0 or
+        result.completion.completion.transferred != expected.len().to_u64() * 4u64:
+        return false
+    match result.output:
+        case ProcessingCpuOutput.TileGemm(tile):
+            if not tile.valid or tile.rows != rows or tile.cols != cols or tile.values.len() != expected.len():
+                return false
+            for index in 0..expected.len():
+                if tile.values[index] != expected[index]:
+                    return false
+            true
+        case _: false
+
+fn expect_input_tiles(ready: ProcessingReadyOperationsV1) -> bool:
+    val padding = 0x7c00u16
+    val left_matrix = gpu.matrix_f16_bits([
+        padding, padding, padding, padding,
+        padding, 0x4000u16, 0x3c00u16, padding,
+        padding, 0xbc00u16, 0x4200u16, padding
+    ], rows: 3, cols: 4)
+    val right_matrix = gpu.matrix_f16_bits([
+        padding, padding, padding,
+        padding, 0x4200u16, 0x4400u16,
+        padding, 0xc000u16, 0x3c00u16,
+        padding, padding, padding
+    ], rows: 4, cols: 3)
+    val left = match left_matrix.tile(1, 1, 2, 2):
+        case Ok(view): view
+        case Err(reason):
+            print(reason)
+            return false
+    val right = match right_matrix.tile(1, 1, 2, 2):
+        case Ok(view): view
+        case Err(reason):
+            print(reason)
+            return false
+    if left.offset != 5 or left.row_stride != 4 or right.offset != 4 or right.row_stride != 3:
+        return false
+    expect_tile(ready, gpu.gemm_ready(ready, left, right, relu: true, inner_step: 1),
+                2, 2, [4.0, 9.0, 0.0, 0.0], ProcessingBackendOrigin.Host)
+
+fn expect_transposed_tiles(ready: ProcessingReadyOperationsV1) -> bool:
+    val left = gpu.matrix_f16_bits([0x3c00u16, 0x4000u16, 0x4200u16, 0x4400u16, 0x4500u16, 0x4600u16],
+        rows: 2, cols: 3).transpose().unwrap()
+    val right = gpu.matrix_f16_bits([0x3c00u16, 0u16, 0u16, 0x3c00u16, 0xbc00u16, 0x3c00u16],
+        rows: 3, cols: 2).transpose().unwrap()
+    expect_tile(ready, gpu.gemm_ready(ready, left, right, tile_rows: 2, tile_cols: 2, inner_step: 1),
+        3, 3, [1.0, 4.0, 3.0, 2.0, 5.0, 3.0, 3.0, 6.0, 3.0], ProcessingBackendOrigin.Host)
+
+fn exercise(control: ProcessingReadyControlV1) -> i32:
+    val ready = control.operations
+    val left = gpu.matrix_f16_bits([0x4000u16, 0xbc00u16], rows: 2, cols: 1)
+    val right = gpu.matrix_f16_bits([0x4200u16, 0x4400u16, 0xbc00u16], rows: 1, cols: 3)
+    if not expect_tile(ready, gpu.gemm_ready(ready, left, right, relu: true),
+                       2, 3, [6.0, 8.0, 0.0, 0.0, 0.0, 1.0], ProcessingBackendOrigin.Host):
+        return 3
+
+    val clipped = ProcessingTileOutputRegion(row: 1, col: 1, rows: 1, cols: 2)
+    if not expect_tile(ready, gpu.gemm_region_ready(ready, left, right, clipped),
+                       1, 2, [-4.0, 1.0], ProcessingBackendOrigin.Host):
+        return 4
+
+    val invalid = ProcessingTileOutputRegion(row: 2, col: 0, rows: 1, cols: 3)
+    match gpu.gemm_region_ready(ready, left, right, invalid):
+        case Err(reason):
+            if reason != "tile-gemm-output-region-out-of-bounds":
+                return 5
+        case Ok(_): return 5
+
+    val empty = ProcessingTileOutputRegion(row: 2, col: 1, rows: 0, cols: 2)
+    if not expect_tile(ready, gpu.gemm_region_ready(ready, left, right, empty),
+                       0, 2, [], ProcessingBackendOrigin.NoWork):
+        return 6
+
+    if not expect_input_tiles(ready):
+        return 10
+    if not expect_transposed_tiles(ready):
+        return 11
+
+    if not control.revoke():
+        return 7
+    match gpu.gemm_ready(ready, left, right):
+        case Err(reason):
+            if reason != PROCESSING_READY_ACCESS_REVOKED_V1:
+                return 8
+        case Ok(_): return 8
+    0
+
+fn main() -> i32:
+    var owner = match ConfiguredSosixProcessingExecutor.open(
+            SosixCapabilityRef(slot: 4u32, generation: 1u32), ProcessingBackendProfile.CpuReference, 9u32):
+        case Ok(value): value
+        case Err(reason):
+            print(reason)
+            return 1
+    val status = match processing_ready_direct_v1(owner):
+        case Ok(control): exercise(control)
+        case Err(reason):
+            print(reason)
+            2
+    if not owner.shutdown():
+        return 9
+    if status == 0:
+        print("PASS scoped ready Tile GEMM, input tiles, clipped region, no work, and revoked access")
+    status

@@ -1,0 +1,269 @@
+"""Typed record selection and ordering over one caller-owned ready SOSIX scope."""
+
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingCompletion, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket,
+    processing_take_as_result, processing_ticket_snapshot
+}
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir}
+use std.common.processing.db_f64_equality_keys.{processing_db_f64_equality_keys}
+use std.common.processing.db_join_u32_records.{processing_db_join_u32_key_column}
+use std.common.processing.db_sort_u32_ir.{ProcessingDbSortU32Ir}
+use std.common.processing.db_text_equality_keys.{processing_db_text_equality_keys}
+use std.common.processing.db_text_rank_keys.{processing_db_text_rank_keys}
+use std.common.processing.db_top_k_u32_ir.{ProcessingDbTopKU32Ir}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, ProcessingReadyPlanV1}
+
+enum ProcessingU32SelectionQuery:
+    Distinct(ProcessingDbDistinctU32Ir)
+    Sort(ProcessingDbSortU32Ir)
+    TopK(ProcessingDbTopKU32Ir)
+
+enum _SelectionOutput:
+    Distinct
+    Sort
+    TopK
+
+struct ProcessingU32SelectedRecords<T>:
+    rows: [T]
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+    device_readback_bytes: u64?
+
+fn _selection_ordinals(completed: ProcessingSosixResult, expected: _SelectionOutput) -> Result<[i64], text>:
+    match completed.output:
+        case ProcessingCpuOutput.DistinctU32(ordinals):
+            if expected == _SelectionOutput.Distinct: return Ok(ordinals)
+        case ProcessingCpuOutput.SortU32(ordinals):
+            if expected == _SelectionOutput.Sort: return Ok(ordinals)
+        case ProcessingCpuOutput.TopKU32(ordinals):
+            if expected == _SelectionOutput.TopK: return Ok(ordinals)
+        case _: pass
+    Err("processing-selection-output-kind-mismatch")
+
+fn _gather_selected_records<T>(source: [T], completed: ProcessingSosixResult,
+        expected: _SelectionOutput, count: i64) -> Result<ProcessingU32SelectedRecords<T>, text>:
+    val ordinals = _selection_ordinals(completed, expected)?
+    if count >= 0 and ordinals.len() != count:
+        return Err("processing-selection-output-length-mismatch")
+    var rows: [T] = []
+    var previous: i64 = -1
+    for row in ordinals:
+        if row < 0 or row >= source.len() or (expected == _SelectionOutput.Distinct and row <= previous):
+            return Err("processing-selection-output-ordinal-invalid")
+        rows.push(source[row])
+        previous = row
+    Ok(ProcessingU32SelectedRecords<T>(rows: rows, completion: completed.completion,
+        origin: completed.origin, device: completed.device, device_readback_bytes: completed.device_readback_bytes))
+
+class ProcessingU32RecordSelection<T>:
+    operations: ProcessingReadyOperationsV1
+    accepted_ticket: ProcessingTicket
+    expected: _SelectionOutput
+    count: i64
+    var retained: [T]?
+
+    fn ticket() -> ProcessingTicket:
+        processing_ticket_snapshot(self.accepted_ticket)
+
+    fn observe() -> Result<ProcessingObservation, text>:
+        if self.retained.is_none(): return Err("processing-selection-stale-ticket")
+        self.operations.observe(self.accepted_ticket)
+
+    me take_records_with_disposition() -> ProcessingTakeDisposition<ProcessingU32SelectedRecords<T>>:
+        val source = match self.retained:
+            case Some(value): value
+            case None: return ProcessingTakeDisposition.Retained("processing-selection-stale-ticket")
+        match self.operations.take_result_with_disposition(self.accepted_ticket):
+            case ProcessingTakeDisposition.Retained(reason):
+                ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                self.retained = None
+                match result:
+                    case Err(reason): ProcessingTakeDisposition.Consumed(Err(reason))
+                    case Ok(value): ProcessingTakeDisposition.Consumed(
+                        _gather_selected_records(source, value, self.expected, self.count))
+
+    me take_records() -> Result<ProcessingU32SelectedRecords<T>, text>:
+        processing_take_as_result(self.take_records_with_disposition())
+
+fn _copy_selection_source<T>(source: [T]) -> [T]:
+    var retained: [T] = []
+    for record in source:
+        retained.push(record)
+    retained
+
+fn _submit_selection_plan<T>(operations: ProcessingReadyOperationsV1, plan: ProcessingReadyPlanV1,
+        retained: [T], expected: _SelectionOutput, count: i64) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val ticket = operations.submit(plan)?
+    Ok(ProcessingU32RecordSelection<T>(operations: operations, accepted_ticket: processing_ticket_snapshot(ticket),
+        expected: expected, count: count, retained: Some(retained)))
+
+fn _prepare_and_submit_selection<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        query: ProcessingU32SelectionQuery, snapshotted: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val (keys, operation, expected, count) = match query:
+        case ProcessingU32SelectionQuery.Distinct(ir):
+            (ir.keys, ProcessingCpuOperation.DistinctU32(ir), _SelectionOutput.Distinct, -1)
+        case ProcessingU32SelectionQuery.Sort(ir):
+            (ir.keys, ProcessingCpuOperation.SortU32(ir), _SelectionOutput.Sort, source.len())
+        case ProcessingU32SelectionQuery.TopK(ir):
+            val count = if ir.k < source.len(): ir.k else: source.len()
+            (ir.keys, ProcessingCpuOperation.TopKU32(ir), _SelectionOutput.TopK, count)
+    if source.len() != keys.values.len():
+        return Err("processing-selection-record-column-length-mismatch")
+    val plan = operations.prepare(operation)?
+    val retained = if snapshotted: source else: _copy_selection_source(source)
+    _submit_selection_plan(operations, plan, retained, expected, count)
+
+fn processing_submit_u32_record_selection_ready<T>(operations: ProcessingReadyOperationsV1,
+        source: [T], query: ProcessingU32SelectionQuery) -> Result<ProcessingU32RecordSelection<T>, text>:
+    """Submit a positional key column after taking a snapshot of record membership."""
+    _prepare_and_submit_selection(operations, source, query, false)
+
+fn processing_submit_u32_distinct_by_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        key_of: fn(T) -> u32?, include_missing: bool, max_rows: i64) -> Result<ProcessingU32RecordSelection<T>, text>:
+    """Evaluate the key once per snapshotted record in source order."""
+    val retained = _copy_selection_source(source)
+    val keys = processing_db_join_u32_key_column(retained, key_of)
+    val query = ProcessingU32SelectionQuery.Distinct(ProcessingDbDistinctU32Ir(
+        keys: keys, include_missing: include_missing, max_rows: max_rows))
+    _prepare_and_submit_selection(operations, retained, query, true)
+
+fn processing_submit_u32_sort_by_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        key_of: fn(T) -> u32?, descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val retained = _copy_selection_source(source)
+    val keys = processing_db_join_u32_key_column(retained, key_of)
+    val query = ProcessingU32SelectionQuery.Sort(ProcessingDbSortU32Ir(
+        keys: keys, descending: descending, missing_last: missing_last))
+    _prepare_and_submit_selection(operations, retained, query, true)
+
+fn processing_submit_u32_top_k_by_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        key_of: fn(T) -> u32?, k: i64, descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val retained = _copy_selection_source(source)
+    val keys = processing_db_join_u32_key_column(retained, key_of)
+    val query = ProcessingU32SelectionQuery.TopK(ProcessingDbTopKU32Ir(
+        keys: keys, k: k, descending: descending, missing_last: missing_last))
+    _prepare_and_submit_selection(operations, retained, query, true)
+
+export ProcessingU32SelectionQuery, ProcessingU32SelectedRecords, ProcessingU32RecordSelection
+export processing_submit_u32_record_selection_ready, processing_submit_u32_distinct_by_ready
+export processing_submit_u32_sort_by_ready, processing_submit_u32_top_k_by_ready
+
+fn processing_submit_text_distinct_by_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        key_of: fn(T) -> text?, include_missing: bool, max_rows: i64) -> Result<ProcessingU32RecordSelection<T>, text>:
+    """Evaluate the key once per snapshotted record and retain the first of each exact text key."""
+    val retained = _copy_selection_source(source)
+    var projected: [text?] = []
+    for row in retained:
+        projected.push(key_of(row))
+    val keys = processing_db_text_equality_keys(projected, [])?
+    val query = ProcessingU32SelectionQuery.Distinct(ProcessingDbDistinctU32Ir(
+        keys: keys.first, include_missing: include_missing, max_rows: max_rows))
+    _prepare_and_submit_selection(operations, retained, query, true)
+
+export processing_submit_text_distinct_by_ready
+
+fn _submit_text_rank_by_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        key_of: fn(T) -> text?, limit: i64?, descending: bool,
+        missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val retained = _copy_selection_source(source)
+    var projected: [text?] = []
+    for row in retained:
+        projected.push(key_of(row))
+    val keys = processing_db_text_rank_keys(projected)?
+    val query = match limit:
+        case Some(k): ProcessingU32SelectionQuery.TopK(ProcessingDbTopKU32Ir(
+            keys: keys, k: k, descending: descending, missing_last: missing_last))
+        case None: ProcessingU32SelectionQuery.Sort(ProcessingDbSortU32Ir(
+            keys: keys, descending: descending, missing_last: missing_last))
+    _prepare_and_submit_selection(operations, retained, query, true)
+
+fn processing_submit_text_sort_by_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        key_of: fn(T) -> text?, descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    _submit_text_rank_by_ready(operations, source, key_of, None, descending, missing_last)
+
+fn processing_submit_text_top_k_by_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        key_of: fn(T) -> text?, k: i64, descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    _submit_text_rank_by_ready(operations, source, key_of, Some(k), descending, missing_last)
+
+export processing_submit_text_sort_by_ready, processing_submit_text_top_k_by_ready
+
+fn processing_submit_f64_distinct_projection_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        projected: [f64?], include_missing: bool, max_rows: i64) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val keys = processing_db_f64_equality_keys(projected, [])?
+    val query = ProcessingU32SelectionQuery.Distinct(ProcessingDbDistinctU32Ir(
+        keys: keys.first, include_missing: include_missing, max_rows: max_rows))
+    processing_submit_u32_record_selection_ready(operations, source, query)
+
+# The request driver authenticates a positional field projection before MIR.
+extern fn processing_submit_f64_distinct_query_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        project: fn([T]) -> [f64?], include_missing: bool, max_rows: i64) -> Result<ProcessingU32RecordSelection<T>, text>
+
+export processing_submit_f64_distinct_projection_ready, processing_submit_f64_distinct_query_ready
+
+fn _projected_distinct_key(key: u32?) -> u32?:
+    key
+
+fn processing_submit_u32_distinct_projection_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        projected: [u32?], include_missing: bool, max_rows: i64) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val keys = processing_db_join_u32_key_column(projected, _projected_distinct_key)
+    val query = ProcessingU32SelectionQuery.Distinct(ProcessingDbDistinctU32Ir(
+        keys: keys, include_missing: include_missing, max_rows: max_rows))
+    processing_submit_u32_record_selection_ready(operations, source, query)
+
+# The request driver authenticates one key per source row before MIR.
+extern fn processing_submit_u32_distinct_query_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        project: fn([T]) -> [u32?], include_missing: bool, max_rows: i64) -> Result<ProcessingU32RecordSelection<T>, text>
+
+export processing_submit_u32_distinct_query_ready, processing_submit_u32_distinct_projection_ready
+
+fn processing_submit_u32_sort_projection_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        projected: [u32?], descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val keys = processing_db_join_u32_key_column(projected, _projected_distinct_key)
+    val query = ProcessingU32SelectionQuery.Sort(ProcessingDbSortU32Ir(
+        keys: keys, descending: descending, missing_last: missing_last))
+    processing_submit_u32_record_selection_ready(operations, source, query)
+
+extern fn processing_submit_u32_sort_query_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        project: fn([T]) -> [u32?], descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>
+
+export processing_submit_u32_sort_projection_ready, processing_submit_u32_sort_query_ready
+
+fn processing_submit_u32_top_k_projection_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        projected: [u32?], k: i64, descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val keys = processing_db_join_u32_key_column(projected, _projected_distinct_key)
+    val query = ProcessingU32SelectionQuery.TopK(ProcessingDbTopKU32Ir(
+        keys: keys, k: k, descending: descending, missing_last: missing_last))
+    processing_submit_u32_record_selection_ready(operations, source, query)
+
+extern fn processing_submit_u32_top_k_query_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        project: fn([T]) -> [u32?], k: i64, descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>
+
+export processing_submit_u32_top_k_projection_ready, processing_submit_u32_top_k_query_ready
+
+fn processing_submit_text_sort_projection_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        projected: [text?], descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val keys = processing_db_text_rank_keys(projected)?
+    val query = ProcessingU32SelectionQuery.Sort(ProcessingDbSortU32Ir(
+        keys: keys, descending: descending, missing_last: missing_last))
+    processing_submit_u32_record_selection_ready(operations, source, query)
+
+extern fn processing_submit_text_sort_query_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        project: fn([T]) -> [text?], descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>
+
+export processing_submit_text_sort_projection_ready, processing_submit_text_sort_query_ready
+
+fn processing_submit_text_top_k_projection_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        projected: [text?], k: i64, descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>:
+    val keys = processing_db_text_rank_keys(projected)?
+    val query = ProcessingU32SelectionQuery.TopK(ProcessingDbTopKU32Ir(
+        keys: keys, k: k, descending: descending, missing_last: missing_last))
+    processing_submit_u32_record_selection_ready(operations, source, query)
+
+extern fn processing_submit_text_top_k_query_ready<T>(operations: ProcessingReadyOperationsV1, source: [T],
+        project: fn([T]) -> [text?], k: i64, descending: bool, missing_last: bool) -> Result<ProcessingU32RecordSelection<T>, text>
+
+export processing_submit_text_top_k_projection_ready, processing_submit_text_top_k_query_ready

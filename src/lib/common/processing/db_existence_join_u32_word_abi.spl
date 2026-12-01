@@ -1,0 +1,131 @@
+"""Strict Semi/Anti: read back stable left ordinals and absent right ordinals."""
+
+use std.common.processing.db_join_u32_ir.{
+    ProcessingDbJoinKind, ProcessingDbJoinPair, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir,
+    processing_db_join_u32_validation_reason
+}
+use std.common.processing.db_inner_join_u32_word_abi.{
+    PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS, PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS,
+    ProcessingDbInnerJoinU32WordLayout, processing_db_inner_join_u32_groups, processing_db_inner_join_u32_push
+}
+use std.common.processing.db_outer_join_u32_word_abi.{PROCESSING_DB_OUTER_JOIN_U32_ABSENT}
+use std.common.processing.db_rank_u32_word_abi.{PROCESSING_DB_RANK_U32_GROUP_ROWS, processing_db_rank_u32_join_layout}
+
+pub struct ProcessingDbExistenceJoinU32Submission:
+    probe: ProcessingDbJoinU32Column
+    build: ProcessingDbJoinU32Column
+    # @allow(primitive_api) reason: Selects the native anti-join phase rather than the semi-join phase.
+    anti: bool
+    # @allow(primitive_api) reason: Controls the native missing-key equality bit.
+    match_missing: bool
+    included: [bool]
+    # @allow(primitive_api) reason: Checks the native pair count before reading the result buffer.
+    pair_count: i64
+    # @allow(primitive_api) reason: Carries the admitted output pair cap into native readback validation.
+    max_pairs: i64
+
+    # @allow(primitive_api) reason: The provider consumes this Boolean to skip an empty native dispatch.
+    fn no_work() -> bool:
+        self.probe.values.len() == 0
+
+fn freeze_column(source: ProcessingDbJoinU32Column) -> ProcessingDbJoinU32Column:
+    var values: [u32] = []
+    var present: [bool] = []
+    for row in 0..source.values.len():
+        values.push(source.values[row])
+        present.push(source.present[row])
+    ProcessingDbJoinU32Column(values: values, present: present)
+
+pub fn processing_db_existence_join_u32_freeze_and_preflight(ir: ProcessingDbJoinU32Ir) -> Result<ProcessingDbExistenceJoinU32Submission,text>:
+    val reason = processing_db_join_u32_validation_reason(ir)
+    if reason != "ok": return Err(reason)
+    val anti = ir.kind == ProcessingDbJoinKind.Anti
+    if not anti and ir.kind != ProcessingDbJoinKind.Semi: return Err("db-existence-join-u32-kind-unsupported")
+    if ir.left.values.len() > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS or ir.right.values.len() > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS:
+        return Err("db-existence-join-u32-input-capacity")
+    val probe = freeze_column(ir.left)
+    val build = freeze_column(ir.right)
+    var keys: Dict<i64,bool> = {}
+    if probe.values.len() > 0:
+        for row in 0..build.values.len():
+            if build.present[row]: keys[build.values[row].to_i64()] = true
+            elif ir.match_missing: keys[-1] = true
+    var included: [bool] = []
+    var count: i64 = 0
+    for row in 0..probe.values.len():
+        val key = if probe.present[row]: probe.values[row].to_i64() else: -1
+        val keep = keys.has(key) != anti
+        included.push(keep)
+        if keep:
+            count = count + 1
+            if count > ir.max_pairs: return Err("db-join-output-limit")
+    Ok(ProcessingDbExistenceJoinU32Submission(probe: probe, build: build, anti: anti, match_missing: ir.match_missing,
+        included: included, pair_count: count, max_pairs: ir.max_pairs))
+
+# @allow(primitive_api) reason: Returns the validated pair count from the native U32 header for subsequent readback.
+pub fn processing_db_existence_join_u32_readback_count(header: [u32], s: ProcessingDbExistenceJoinU32Submission) -> Result<i64,text>:
+    if header.len() != 1: return Err("db-existence-join-u32-invalid-readback")
+    val count = header[0].to_i64()
+    if count != s.pair_count or count > s.max_pairs or count > s.probe.values.len() or count > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS:
+        return Err("db-existence-join-u32-invalid-readback")
+    Ok(count)
+
+pub fn processing_db_existence_join_u32_decode_words(words: [u32], s: ProcessingDbExistenceJoinU32Submission) -> Result<[ProcessingDbJoinPair],text>:
+    val bad = "db-existence-join-u32-invalid-readback"
+    if s.included.len() != s.probe.values.len() or s.pair_count < 0 or s.pair_count > s.included.len() or
+       s.pair_count > s.max_pairs or s.pair_count > PROCESSING_DB_INNER_JOIN_U32_MAX_PAIRS or words.len() != 2*s.pair_count:
+        return Err(bad)
+    var offset = 0
+    var pairs: [ProcessingDbJoinPair] = []
+    for row in 0..s.included.len():
+        if not s.included[row]: continue
+        if offset >= words.len() or words[offset].to_i64() != row or words[offset+1] != PROCESSING_DB_OUTER_JOIN_U32_ABSENT:
+            return Err(bad)
+        pairs.push(ProcessingDbJoinPair(left: Some(words[offset].to_i64()), right: None))
+        offset = offset + 2
+    if offset != words.len(): return Err(bad)
+    Ok(pairs)
+
+pub struct ProcessingDbExistenceJoinU32WordLayout:
+    words: ProcessingDbInnerJoinU32WordLayout
+    # @allow(primitive_api) reason: Selects the native existence-join matching phase.
+    match_phase: i64
+
+pub fn processing_db_existence_join_u32_layout(s: ProcessingDbExistenceJoinU32Submission) -> Result<ProcessingDbExistenceJoinU32WordLayout,text>:
+    val rows = s.probe.values.len()
+    if rows > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS or s.build.values.len() > PROCESSING_DB_INNER_JOIN_U32_MAX_ROWS or
+       s.included.len() != rows or s.pair_count < 0 or s.pair_count > rows or s.pair_count > s.max_pairs:
+        return Err("db-existence-join-u32-invalid-layout")
+    val build = if rows == 0: ProcessingDbJoinU32Column(values: [],present: []) else: s.build
+    val rank = processing_db_rank_u32_join_layout(build)?
+    val mask = rank.total_words + rows
+    val first = mask + (rows + 31)/32
+    val local_base = first + rows
+    val group_base = local_base + rows
+    val header = group_base + (rows + PROCESSING_DB_RANK_U32_GROUP_ROWS - 1)/PROCESSING_DB_RANK_U32_GROUP_ROWS
+    val pairs = if rows == 0: 0 else: header + 1
+    val words = ProcessingDbInnerJoinU32WordLayout(rank: rank, left_rows: rows, match_missing: s.match_missing,
+        expected_pairs: s.pair_count, left_values_offset: rank.total_words, left_mask_offset: mask, first_offset: first,
+        local_base_offset: local_base, group_base_offset: group_base, header_offset: header, pairs_offset: pairs,
+        total_words: pairs + 2*s.pair_count)
+    Ok(ProcessingDbExistenceJoinU32WordLayout(words: words, match_phase: if s.anti: 4 else: 3))
+
+# Match/scan (3 Semi or 4 Anti), group prefix/header (5), stable scatter
+# (6). Word 3 stays 0/1. One lower-bound/equality check suffices per probe.
+# The reserved first[] lane maintains the shared offsets; scatter never
+# reads it or the build rank. It emits (probe, ABSENT) after header verification.
+fn geometry_phase(layout: ProcessingDbExistenceJoinU32WordLayout, phase: i64) -> i64:
+    if phase == layout.match_phase and (phase == 3 or phase == 4): return 0
+    if phase == 5: return 1
+    if phase == 6: return 2
+    -1
+
+# @allow(primitive_api) reason: Maps a native phase number to the backend dispatch workgroup count.
+pub fn processing_db_existence_join_u32_groups(layout: ProcessingDbExistenceJoinU32WordLayout, phase: i64) -> i64:
+    processing_db_inner_join_u32_groups(layout.words,geometry_phase(layout,phase))
+
+# @allow(primitive_api) reason: The phase number is encoded in the native join push words.
+pub fn processing_db_existence_join_u32_push(layout: ProcessingDbExistenceJoinU32WordLayout, phase: i64) -> [u32]:
+    var push = processing_db_inner_join_u32_push(layout.words,geometry_phase(layout,phase))
+    if push.len() != 0: push[0] = phase.to_u32()
+    push

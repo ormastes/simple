@@ -36,6 +36,9 @@ use compiler.hir.hir_literal_constant_v1.{HirLiteralConstantV1, hir_fold_literal
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
 use compiler.hir.ownership_types.{hir_type_requires_move, hir_type_ownership_is_known}
 use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
+use compiler.hir.bracket_local_capture.{bracket_predicate_captures, bracket_capture_ids_match}
+use compiler.semantics.perf_facts.column_field_identity.{is_bound_column_field_path, is_query_row}
+use compiler.semantics.perf_facts.u32_range_field_identity.{describe_bound_u32_range_filter}
 use compiler.common.diagnostics.span.{Span}
 use compiler.blocks.value.BlockValue
 use compiler.mir.mir_lowering_types.{MirLowering, MirError, MirMutRefArgWriteback, MirMutRefArgPrepared, MirMethodCallOperands}
@@ -111,6 +114,45 @@ fn mir_option_api_method_name_v1(method: text) -> bool:
 # ============================================================================
 
 impl MirLowering:
+    fn is_registered_bracket_projection(element: HirType, param: HirParam, body: HirExpr) -> bool:
+        if not is_query_row(param) or not hir_types_equal(element, param.type_) or not body.has_type_: return false
+        match body.kind:
+            case HirExprKind.StructLit(created, fields):
+                if not hir_types_equal(created, body.type_) or fields.len() < 2: return false
+                match created.kind:
+                    case HirTypeKind.Named(symbol, args):
+                        if args.len() != 0: return false
+                        if val declaration = self.symbols.get_symbol_raw(symbol.id):
+                            val key = declaration.name
+                            if declaration.kind != SymbolKind.Struct or not key.starts_with(":collection-project:"): return false
+                            if not self.struct_field_order.has(key) or not self.struct_field_hir_type.has(key): return false
+                            val names = self.struct_field_order[key]
+                            val types = self.struct_field_hir_type[key]
+                            if names.len() != fields.len() or types.len() != fields.len(): return false
+                            var index = 0
+                            for (name, value) in fields:
+                                if name != names[index] or not value.has_type_ or not hir_types_equal(value.type_, types[index]): return false
+                                match value.kind:
+                                    case HirExprKind.Field(base, member, _):
+                                        if name != member: return false
+                                        var cursor = base
+                                        var walking = true
+                                        while walking:
+                                            match cursor.kind:
+                                                case HirExprKind.Field(parent, _, _):
+                                                    if not cursor.has_type_: return false
+                                                    cursor = parent
+                                                case HirExprKind.Var(source) | HirExprKind.NamedVar(source, _):
+                                                    if source.id != param.symbol.id: return false
+                                                    walking = false
+                                                case _: return false
+                                    case _: return false
+                                index = index + 1
+                            return true
+                    case _: ()
+            case _: ()
+        false
+
     me aggregate_literal_source_type(source: HirExpr, source_local: LocalId) -> HirType:
         if val registered_type = self.find_local_hir_type(source_local.id):
             return registered_type
@@ -3075,6 +3117,10 @@ impl MirLowering:
         operands.push(mir_operand_copy(step))
         val result = b_slice.emit_call_value(callee, operands, MirType.i64())
         self.builder = b_slice
+        self.note_resized_array_metadata(receiver_local, result)
+        result
+
+    me note_resized_array_metadata(receiver_local: LocalId, result: LocalId):
         self.runtime_array_locals[result.id] = true
         self.mark_runtime_value_local(result.id)
         # Keep the element type/owner, but never copy the source's fixed
@@ -3107,7 +3153,6 @@ impl MirLowering:
         val element_owner = self.array_element_struct_syms.get(receiver_local.id)
         if element_owner != None and element_owner != "":
             self.array_element_struct_syms[result.id] = element_owner ?? ""
-        result
 
     me receiver_declared_or_result_type(receiver: HirExpr, receiver_local: LocalId) -> HirType?:
         """Declared type of a variable receiver, else the remembered HIR type
@@ -3417,6 +3462,44 @@ impl MirLowering:
                 val admitted = resolve_builtin_collection_operation(receiver, method, args)
                 if admitted == None or admitted.unwrap() != resolution:
                     panic("invalid builtin collection identity at MIR lowering")
+                if method == "map":
+                    match receiver.type_.kind:
+                        case HirTypeKind.Array(element, _):
+                            match args[0].value.kind:
+                                case HirExprKind.Lambda(params, body, captures):
+                                    if params.len() == 1 and captures.len() == 0 and
+                                            (is_bound_column_field_path(element, params[0], body) or
+                                             self.is_registered_bracket_projection(element, params[0], body)):
+                                        val source = HirCompClause(kind: HirCompClauseKind.For(params[0].symbol, receiver), span: receiver.span)
+                                        val projected = self.lower_list_comprehension(HirComprehensionKind.List, body, [source], receiver.span)
+                                        val column_type = HirType(kind: HirTypeKind.Array(body.type_, None), span: receiver.span)
+                                        self.remember_local_hir_type(projected.id, column_type, 2, 0)
+                                        return projected
+                                case _: ()
+                        case _: ()
+                if method == "filter":
+                    match receiver.type_.kind:
+                        case HirTypeKind.Array(row_type, _):
+                            match args[0].value.kind:
+                                case HirExprKind.Lambda(params, body, captures):
+                                    if params.len() == 1:
+                                        val param: HirParam = params[0]
+                                        var accepted = false
+                                        if val declared = bracket_predicate_captures(body, param, Some(self.symbols)):
+                                            accepted = bracket_capture_ids_match(declared, captures)
+                                            for capture in declared:
+                                                if self.find_local(capture.symbol.id).id < 0: accepted = false
+                                        val portable = is_query_row(param) and hir_types_equal(row_type, param.type_) and accepted
+                                        if portable or describe_bound_u32_range_filter(row_type, args).?:
+                                            val row = HirExpr(kind: HirExprKind.Var(param.symbol), type_: row_type, has_type_: true, span: body.span)
+                                            val source = HirCompClause(kind: HirCompClauseKind.For(param.symbol, receiver), span: receiver.span)
+                                            val condition = HirCompClause(kind: HirCompClauseKind.If(body), span: body.span)
+                                            val result = self.lower_list_comprehension(HirComprehensionKind.List, row, [source, condition], receiver.span)
+                                            val filtered = HirType(kind: HirTypeKind.Array(row_type, None), span: receiver.span)
+                                            self.remember_local_hir_type(result.id, filtered, 2, 0)
+                                            return result
+                                case _: ()
+                        case _: ()
                 return self.lower_method_call(receiver, method, args,
                     MethodResolution.Unresolved, static_receiver_name_hint, static_receiver_symbol_hint, bracket_slice)
             case _: ()
@@ -8208,8 +8291,7 @@ impl MirLowering:
         ), call_origin: MirCallOrigin.Runtime), [mir_operand_copy(zero_cap)], array_type)
         val result_arr = new_call ?? b_new.new_temp(array_type)
         self.builder = b_new
-        self.runtime_array_locals[result_arr.id] = true
-        self.mark_runtime_value_local(result_arr.id)
+        self.note_resized_array_metadata(arr, result_arr)
 
         var b_init = self.builder
         val counter = b_init.new_local(None, loop_ty, LocalKind.Var)

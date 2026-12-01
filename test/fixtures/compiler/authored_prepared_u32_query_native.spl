@@ -1,0 +1,143 @@
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
+use std.common.processing.declared_u32_column.{ProcessingDeclaredU32Range}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_scan.{processing_submit_u32_query as submit, processing_submit_u32_query_ready as scoped_submit, ProcessingU32RecordScan, processing_submit_u32_record_scan_ready}
+
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
+use std.nogc_sync_mut.sffi.cli_args.{cli_get_args}
+
+struct AuthoredRow:
+    points: u32
+    payload: i64
+
+var order: i64 = 0
+fn first(executor: ConfiguredSosixProcessingExecutor) -> ConfiguredSosixProcessingExecutor:
+    order = order * 10 + 1
+    executor
+fn ordinal() -> i64:
+    order = order * 10 + 2
+    100
+fn batch() -> [AuthoredRow]:
+    order = order * 10 + 3
+    [AuthoredRow(points: 8u32, payload: 72), AuthoredRow(points: 2u32, payload: 99)]
+fn eligible(rows: [AuthoredRow]) -> [AuthoredRow]:
+    return rows[(.points >= 7u32) and (.points <= 9u32)]
+fn submit_batch(executor: ConfiguredSosixProcessingExecutor) -> Result<ProcessingU32RecordScan<AuthoredRow>, text>:
+    submit(first(executor), ordinal(), batch(), eligible)
+
+fn first_ready(operations: ProcessingReadyOperationsV1) -> ProcessingReadyOperationsV1:
+    order = order * 10 + 1
+    operations
+fn submit_again(operations: ProcessingReadyOperationsV1) -> Result<ProcessingU32RecordScan<AuthoredRow>, text>:
+    scoped_submit(first_ready(operations), ordinal(), batch(), eligible)
+
+fn overlapping(rows: [AuthoredRow]) -> [AuthoredRow]:
+    rows[(.points >= 4u32) and (.points <= 8u32)][(.points >= 8u32) and (.points <= 12u32)]
+
+fn submit_overlap(operations: ProcessingReadyOperationsV1, rows: [AuthoredRow]) -> Result<ProcessingU32RecordScan<AuthoredRow>, text>:
+    scoped_submit(first_ready(operations), ordinal(), rows, overlapping)
+
+fn disjoint(rows: [AuthoredRow]) -> [AuthoredRow]:
+    rows[(.points >= 4u32) and (.points <= 8u32)][(.points >= 10u32) and (.points <= 12u32)]
+
+fn submit_disjoint(operations: ProcessingReadyOperationsV1, start: i64) -> Result<ProcessingU32RecordScan<AuthoredRow>, text>:
+    scoped_submit(first_ready(operations), start, batch(), disjoint)
+
+fn submit_local(operations: ProcessingReadyOperationsV1) -> Result<ProcessingU32RecordScan<AuthoredRow>, text>:
+    val pending = scoped_submit(first_ready(operations), ordinal(), batch(), eligible)
+    pending
+
+fn check_cpu_ownership() -> i64:
+    var executor = ConfiguredSosixProcessingExecutor.open(
+        SosixCapabilityRef(slot: 7u32, generation: 1u32), ProcessingBackendProfile.CpuReference, 3u32).unwrap()
+    var stage = submit_batch(executor).unwrap()
+    if order != 123: return 1
+    stage.observe().unwrap()
+    val gathered = stage.take_records().unwrap()
+    val projected: [i64] = gathered.records[.payload]
+    if projected.len() != 1 or projected[0] != 72: return 2
+    if gathered.selection.rows.len() != 1 or gathered.selection.rows[0] != 100: return 3
+    if gathered.selection.snapshot.member != "points": return 4
+    if not stage.shutdown(): return 5
+    val control = processing_ready_direct_v1(executor).unwrap()
+    var second = submit_local(control.operations).unwrap()
+    second.observe().unwrap()
+    if second.take_records().unwrap().records[0].payload != 72 or order != 123123: return 6
+    if not second.shutdown(): return 7
+    val candidates = [AuthoredRow(points: 4u32, payload: 15), AuthoredRow(points: 8u32, payload: 16),
+        AuthoredRow(points: 12u32, payload: 17), AuthoredRow(points: 8u32, payload: 18)]
+    order = 0
+    var intersection = submit_overlap(control.operations, candidates).unwrap()
+    if order != 12: return 10
+    intersection.observe().unwrap()
+    val result = intersection.take_records().unwrap()
+    if result.selection.rows != [101, 103] or result.records.len() != 2: return 11
+    if result.records[0].payload != 16 or result.records[1].payload != 18: return 12
+    if result.selection.snapshot.member != "points" or intersection.take_records().is_ok(): return 13
+    if not intersection.shutdown(): return 14
+    if submit_disjoint(control.operations, 9223372036854775807).unwrap_err() != "processing-column-row-extent-invalid": return 15
+    val inverted = ProcessingDeclaredU32Range(schema: "test", member: "points", minimum: 10u32, maximum: 8u32)
+    if processing_submit_u32_record_scan_ready(control.operations, 0, candidates, [4u32, 8u32, 12u32, 8u32], inverted).is_ok(): return 16
+    order = 0
+    var empty = submit_disjoint(control.operations, 101).unwrap()
+    if order != 13 or empty.take_records().is_ok(): return 17
+    empty.observe().unwrap()
+    val no_work = empty.take_records().unwrap()
+    if no_work.records.len() != 0 or no_work.selection.rows.len() != 0: return 18
+    if no_work.selection.snapshot.first_row != 101 or no_work.selection.snapshot.row_count != 2: return 30
+    if no_work.selection.snapshot.member != "points" or no_work.selection.completion.completion.transferred != 0u64: return 31
+    if no_work.selection.completion.ticket.operation.generation != result.selection.completion.ticket.operation.generation + 1u32: return 32
+    if no_work.selection.origin != ProcessingBackendOrigin.NoWork or empty.take_records().is_ok(): return 33
+    if not empty.shutdown() or not control.revoke(): return 34
+    if submit_again(control.operations).is_ok(): return 8
+    if not executor.shutdown(): return 9
+    0
+
+fn check_strict_profile(profile: ProcessingBackendProfile) -> i64:
+    val vk = profile == ProcessingBackendProfile.VulkanStrict
+    if vk and not vulkan_init(): return 20
+    val session = SosixCapabilityRef(slot: 9u32, generation: 1u32)
+    val executor = ConfiguredSosixProcessingExecutor.open(session, profile, 4u32).unwrap()
+    val scope = processing_ready_direct_v1(executor).unwrap()
+    var stage = submit_local(scope.operations).unwrap()
+    var terminal = false
+    for attempt in 0..200000:
+        match stage.observe().unwrap():
+            case ProcessingObservation.Terminal(_):
+                terminal = true
+                break
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Unknown: return 21
+    if not terminal: return 22
+    val result = stage.take_records().unwrap()
+    val payload: [i64] = result.records[.payload]
+    if payload != [72] or result.selection.rows != [100] or result.selection.snapshot.member != "points":
+        return 23
+    if order != 123 or result.selection.completion.completion.transferred != 8u64:
+        return 24
+    match result.selection.device:
+        case ProcessingDeviceEvidence.Vulkan(identity):
+            if not vk or result.selection.origin != ProcessingBackendOrigin.Vulkan or
+                identity.device_uuid.len() != 32 or identity.driver_uuid.len() != 32:
+                return 25
+        case ProcessingDeviceEvidence.Cuda(identity):
+            if vk or result.selection.origin != ProcessingBackendOrigin.Cuda or identity <= 0:
+                return 26
+        case _: return 27
+    if not stage.shutdown() or not scope.revoke() or not executor.shutdown(): return 28
+    if vk and not vulkan_shutdown(): return 29
+    print("PASS authored scoped U32 range and projection on strict device profile")
+    0
+
+fn main() -> i64:
+    val args = cli_get_args()
+    if args.contains("--vulkan-strict"): return check_strict_profile(ProcessingBackendProfile.VulkanStrict)
+    if args.contains("--cuda-strict"): return check_strict_profile(ProcessingBackendProfile.CudaStrict)
+    val status = check_cpu_ownership()
+    if status == 0:
+        print("PASS authored scoped U32 range and projection on CPU reference")
+    status

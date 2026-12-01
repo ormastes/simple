@@ -1,0 +1,261 @@
+# Bind declaration identities for the precise effect-free U32 range subset.
+# Callers retain the original predicate on every rejection.
+
+use compiler.hir.bracket_local_capture.{bracket_explicit_u32_literal}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirField, HirStruct, HirCallArg, HirParam}
+use compiler.hir.hir_operators.{HirBinOp}
+use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId}
+
+struct U32RangeComparison:
+    field: SymbolId
+    field_name: text
+    is_lower_bound: bool
+    expression: HirExpr
+
+pub struct CollectionU32Range:
+    record_symbol: SymbolId
+    row_symbol: SymbolId
+    field_symbol: SymbolId
+    field_name: text
+    # @allow(primitive_api) Exact lower endpoint in the unsigned ProcessingIR scalar domain.
+    minimum: u32
+    # @allow(primitive_api) Exact upper endpoint in the unsigned ProcessingIR scalar domain.
+    maximum: u32
+
+struct U32RangeComparisonShape:
+    operator: HirBinOp
+    field: HirExpr
+    constant: HirExpr
+    field_on_left: bool
+    is_lower_bound: bool
+    value: i64
+
+fn u32_range_comparison_shape(expression: HirExpr) -> U32RangeComparisonShape?:
+    match expression.kind:
+        case HirExprKind.Binary(operator, left, right):
+            val op: HirBinOp = operator
+            if op != HirBinOp.GtEq and op != HirBinOp.LtEq:
+                return None
+            val lhs: HirExpr = left
+            val rhs: HirExpr = right
+            if val value = bracket_explicit_u32_literal(rhs):
+                return Some(U32RangeComparisonShape(operator: op, field: lhs, constant: rhs,
+                    field_on_left: true, is_lower_bound: op == HirBinOp.GtEq, value: value))
+            if val value = bracket_explicit_u32_literal(lhs):
+                return Some(U32RangeComparisonShape(operator: op, field: rhs, constant: lhs,
+                    field_on_left: false, is_lower_bound: op == HirBinOp.LtEq, value: value))
+            None
+        case _: None
+
+fn is_range_row(expression: HirExpr, row: SymbolId) -> bool:
+    match expression.kind:
+        case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+            symbol.id == row.id
+        case _: false
+
+fn range_field_is_plain_u32(field: HirField) -> bool:
+    if field.symbol.id < 0 or field.is_volatile or field.has_fixed_address or field.has_bits_attr:
+        return false
+    match field.type_.kind:
+        case HirTypeKind.Int(32, false): true
+        case _: false
+
+pub fn range_rebound_expression(source: HirExpr, kind: HirExprKind) -> HirExpr:
+    # A shallow HIR assignment shares the record. Change only a new shell so
+    # a later rejected comparison cannot alter the scalar input expression.
+    HirExpr(kind: kind, has_type_: source.has_type_, type_: source.type_,
+        span: source.span, is_uninit_marker: source.is_uninit_marker,
+        bracket_slice: source.bracket_slice, arrow_update: source.arrow_update)
+
+fn bind_u32_range_field(expression: HirExpr, row: SymbolId, fields: [HirField]) -> HirExpr?:
+    match expression.kind:
+        case HirExprKind.Field(base, name, resolved):
+            val base_expr: HirExpr = base
+            if not is_range_row(base_expr, row):
+                return None
+            for raw_field in fields:
+                val field: HirField = raw_field
+                if field.name == name:
+                    if not range_field_is_plain_u32(field):
+                        return None
+                    if val assigned = resolved:
+                        if assigned.id != field.symbol.id:
+                            return None
+                    var bound = range_rebound_expression(expression,
+                        HirExprKind.Field(base_expr, name, Some(field.symbol)))
+                    bound.has_type_ = true
+                    bound.type_ = field.type_
+                    return Some(bound)
+            None
+        case _: None
+
+fn bind_u32_range_comparison(expression: HirExpr, row: SymbolId,
+                            fields: [HirField]) -> U32RangeComparison?:
+    if val part = u32_range_comparison_shape(expression):
+        if val field = bind_u32_range_field(part.field, row, fields):
+            match field.kind:
+                case HirExprKind.Field(_, field_name, Some(field_id)):
+                    val kind = if part.field_on_left:
+                        HirExprKind.Binary(part.operator, field, part.constant)
+                    else:
+                        HirExprKind.Binary(part.operator, part.constant, field)
+                    return Some(U32RangeComparison(field: field_id, field_name: field_name,
+                        is_lower_bound: part.is_lower_bound,
+                        expression: range_rebound_expression(expression, kind)))
+                case _: ()
+    None
+
+pub fn bind_local_u32_range_predicate(expression: HirExpr, row: SymbolId,
+                                    fields: [HirField]) -> HirExpr?:
+    """Bind a pure inclusive range over one direct immutable row field.
+
+    The caller supplies the declaration fields of the qualified row owner.
+    This recognizer preserves comparison order and makes no claim about
+    source leases, descriptor bounds or provider admission.
+    """
+    if row.id < 0:
+        return None
+    match expression.kind:
+        case HirExprKind.Binary(HirBinOp.And, left, right):
+            val lhs: HirExpr = left
+            val rhs: HirExpr = right
+            if val first = bind_u32_range_comparison(lhs, row, fields):
+                if val second = bind_u32_range_comparison(rhs, row, fields):
+                    if first.field.id == second.field.id and first.field_name == second.field_name and
+                            first.is_lower_bound != second.is_lower_bound and
+                            unique_plain_u32_member(first.field_name, first.field, fields):
+                        return Some(range_rebound_expression(expression,
+                            HirExprKind.Binary(HirBinOp.And, first.expression, second.expression)))
+            None
+        case _: None
+
+
+fn range_record_symbol(type_: HirType) -> SymbolId?:
+    match type_.kind:
+        case HirTypeKind.Named(record, arguments):
+            if record.id >= 0 and arguments.len() == 0:
+                return Some(record)
+            None
+        case _: None
+
+fn bound_range_field(expression: HirExpr, row: SymbolId) -> (SymbolId, text)?:
+    if not expression.has_type_:
+        return None
+    match expression.type_.kind:
+        case HirTypeKind.Int(32, false):
+            match expression.kind:
+                case HirExprKind.Field(base, name, Some(field)):
+                    if field.id >= 0 and is_range_row(base, row):
+                        return Some((field, name))
+                case _: ()
+        case _: ()
+    None
+
+pub fn describe_bound_u32_range_filter(row_type: HirType, arguments: [HirCallArg]) -> CollectionU32Range?:
+    """Read a resolved range shape. Declaration and runtime binding remain separate."""
+    if arguments.len() != 1 or arguments[0].has_name:
+        return None
+    val record = range_record_symbol(row_type)
+    if not record.?: return None
+    val argument: HirCallArg = arguments[0]
+    match argument.value.kind:
+        case HirExprKind.Lambda(params, body, captures):
+            if captures.len() != 0 or params.len() != 1:
+                return None
+            val row: HirParam = params[0]
+            if row.is_mutable or row.symbol.id < 0: return None
+            val parameter_record = range_record_symbol(row.type_)
+            if not parameter_record.? or parameter_record.unwrap().id != record.unwrap().id:
+                return None
+            match body.kind:
+                case HirExprKind.Binary(HirBinOp.And, left, right):
+                    val lhs = u32_range_comparison_shape(left)
+                    val rhs = u32_range_comparison_shape(right)
+                    if not lhs.? or not rhs.?: return None
+                    val a: U32RangeComparisonShape = lhs.unwrap()
+                    val b: U32RangeComparisonShape = rhs.unwrap()
+                    if a.is_lower_bound == b.is_lower_bound: return None
+                    val field_a = bound_range_field(a.field, row.symbol)
+                    val field_b = bound_range_field(b.field, row.symbol)
+                    if not field_a.? or not field_b.?: return None
+                    val field = field_a.unwrap()
+                    val other_field = field_b.unwrap()
+                    if field.0.id != other_field.0.id or field.1 != other_field.1: return None
+                    val minimum = if a.is_lower_bound: a.value else: b.value
+                    val maximum = if a.is_lower_bound: b.value else: a.value
+                    if minimum > maximum: return None
+                    return Some(CollectionU32Range(record_symbol: record.unwrap(),
+                        row_symbol: row.symbol, field_symbol: field.0, field_name: field.1,
+                        minimum: minimum.to_u32(), maximum: maximum.to_u32()))
+                case _: ()
+        case _: ()
+    None
+
+# Duplicate names and IDs invalidate only queries touching the collision.
+struct U32DeclarationMembers:
+    names: Dict<text, HirField>
+    ambiguous_ids: Dict<i64, bool>
+    ambiguous_names: Dict<text, bool>
+
+    static fn build(fields: [HirField]) -> U32DeclarationMembers:
+        var names: Dict<text, HirField> = {}
+        var ids: Dict<i64, bool> = {}
+        var duplicates: Dict<text, bool> = {}
+        for item in fields:
+            val field: HirField = item
+            if names.has(field.name): duplicates[field.name] = true
+            names[field.name] = field
+            ids[field.symbol.id] = ids.has(field.symbol.id)
+        U32DeclarationMembers(names: names, ambiguous_ids: ids, ambiguous_names: duplicates)
+
+    fn matches(range: CollectionU32Range) -> bool:
+        if not self.names.has(range.field_name) or self.ambiguous_names.has(range.field_name): return false
+        val field: HirField = self.names[range.field_name]
+        return field.symbol.id == range.field_symbol.id and not self.ambiguous_ids[field.symbol.id] and range_field_is_plain_u32(field)
+
+# Ephemeral owner of one immutable module traversal. Reconstructed on each live
+# projection after the existing body-digest verification.
+pub class U32DeclarationIndex:
+    declarations: Dict<SymbolId, HirStruct>
+    records: Dict<i64, U32DeclarationMembers>
+
+    # @allow(primitive_api) Controls whether this declaration traversal retains its derived cache.
+    reuse: bool = true
+
+    static fn single_use(declarations: Dict<SymbolId, HirStruct>) -> U32DeclarationIndex:
+        U32DeclarationIndex(declarations: declarations, records: {}, reuse: false)
+
+    static fn new(declarations: Dict<SymbolId, HirStruct>) -> U32DeclarationIndex:
+        U32DeclarationIndex(declarations: declarations, records: {})
+
+    # @allow(primitive_api) Tests whether the range still matches its live declared U32 field.
+    me matches(range: CollectionU32Range) -> bool:
+        if not self.declarations.has(range.record_symbol): return false
+        val record: HirStruct = self.declarations[range.record_symbol]
+        if record.symbol.id != range.record_symbol.id or record.type_params.len() != 0 or record.has_specialization_of: return false
+        if not self.reuse: return u32_range_matches_declaration(range, record.fields)
+        if not self.records.has(record.symbol.id):
+            self.records[record.symbol.id] = U32DeclarationMembers.build(record.fields)
+        val members = self.records[record.symbol.id]
+        members.matches(range)
+
+# @allow(primitive_api) Predicate comparing the bound field with its declaration.
+pub fn u32_range_matches_declaration(range: CollectionU32Range, fields: [HirField]) -> bool:
+    unique_plain_u32_member(range.field_name, range.field_symbol, fields)
+
+fn unique_plain_u32_member(name: text, id: SymbolId, fields: [HirField]) -> bool:
+    var matched = false
+    for item in fields:
+        val field: HirField = item
+        if field.name == name or field.symbol.id == id.id:
+            if matched or field.name != name or field.symbol.id != id.id:
+                return false
+            if not range_field_is_plain_u32(field): return false
+            matched = true
+    matched
+
+# @allow(primitive_api) Equality predicate for two typed range proof records.
+pub fn same_collection_u32_range(left: CollectionU32Range, right: CollectionU32Range) -> bool:
+    left.record_symbol.id == right.record_symbol.id and left.row_symbol.id == right.row_symbol.id and
+        left.field_symbol.id == right.field_symbol.id and left.field_name == right.field_name and
+        left.minimum == right.minimum and left.maximum == right.maximum

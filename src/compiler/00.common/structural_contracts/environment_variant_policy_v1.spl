@@ -43,6 +43,7 @@ pub struct EnvironmentVariantPolicyLayerV1:
     host_cpu_max: text
     frontend_offload: text
     frontend_fallback: text
+    processing_require: text = ""
 
 # Admin values are restrictions. Empty or "any" means unrestricted. A provider
 # restriction allows only that provider; CPU/offload values are upper bounds;
@@ -63,6 +64,7 @@ pub struct EnvironmentVariantPolicyInputsV1:
 # This is a typed, explainable decision input for a builder/provider. It carries
 # both requested and effective values so a soft preference or admin cap cannot
 # be mistaken for the original request.
+# @allow(primitive_api) normalized policy decision fields mirror the existing policy handoff contract.
 pub struct EnvironmentVariantPolicyDecisionInputV1:
     schema_version: i64
     parser_prefer_requested: EnvironmentVariantParserProviderV1
@@ -82,6 +84,9 @@ pub struct EnvironmentVariantPolicyDecisionInputV1:
     admin_applied: bool
     explanation: text
     policy_digest: text
+    processing_require_cpu_reference: bool = false
+    processing_require_vulkan_strict: bool = false
+    processing_require_cuda_signed_tile: bool = false
 
 struct _ResolvedPolicyTextV1:
     value: text
@@ -242,12 +247,16 @@ pub fn environment_variant_admin_restrictions_empty_v1() -> EnvironmentVariantAd
         parser_provider: "", host_cpu_max: "", frontend_offload_max: "",
         frontend_fallback: "")
 
+fn _valid_processing_requirement_v1(value: text) -> bool:
+    value == "" or value == "cpu-reference" or value == "vulkan-strict" or value == "cuda-signed-tile"
+
 # Validate a single ordinary layer before precedence is applied. This prevents
 # a malformed lower-priority value from being hidden by a valid higher layer.
 # All grammars stay owned by the same canonical parsers used by the resolver.
 pub fn environment_variant_policy_layer_validate_v1(
     layer: EnvironmentVariantPolicyLayerV1
 ) -> Result<EnvironmentVariantPolicyLayerV1, text>:
+    if not _valid_processing_requirement_v1(layer.processing_require): return Err("unsupported processing requirement")
     var prefer = EnvironmentVariantParserProviderV1.Auto
     var requirement = EnvironmentVariantParserRequirementV1.None
     if layer.parser_prefer != "":
@@ -270,6 +279,10 @@ pub fn environment_variant_policy_layer_validate_v1(
 pub fn environment_variant_policy_resolve_v1(
     inputs: EnvironmentVariantPolicyInputsV1
 ) -> Result<EnvironmentVariantPolicyDecisionInputV1, text>:
+    for layer in [inputs.cli, inputs.env, inputs.project, inputs.user]:
+        if not _valid_processing_requirement_v1(layer.processing_require): return Err("unsupported processing requirement")
+    val processing = _pick(inputs.cli.processing_require, inputs.env.processing_require,
+        inputs.project.processing_require, inputs.user.processing_require, "")
     val prefer_raw = _pick(inputs.cli.parser_prefer, inputs.env.parser_prefer,
         inputs.project.parser_prefer, inputs.user.parser_prefer, "auto")
     val require_raw = _pick(inputs.cli.parser_require, inputs.env.parser_require,
@@ -348,7 +361,7 @@ pub fn environment_variant_policy_resolve_v1(
         _admin_restriction_set(inputs.admin.host_cpu_max) or
         _admin_restriction_set(inputs.admin.frontend_offload_max) or
         _admin_restriction_set(inputs.admin.frontend_fallback)
-    val explanation = "parser_prefer_requested={_provider_text(prefer_requested)}" +
+    var explanation = "parser_prefer_requested={_provider_text(prefer_requested)}" +
         ";parser_prefer={_provider_text(prefer)}" +
         ";parser_require_requested={_requirement_text(requirement_requested)}" +
         ";parser_require={_requirement_text(requirement)}" +
@@ -363,6 +376,8 @@ pub fn environment_variant_policy_resolve_v1(
         ";effective_sources={prefer_source},{cpu_source},{offload_source},{fallback_source}" +
         ";admin={inputs.admin.parser_provider},{inputs.admin.host_cpu_max},{inputs.admin.frontend_offload_max},{inputs.admin.frontend_fallback}" +
         ";admin_applied={admin_applied}"
+    if processing.value != "":
+        explanation = explanation + ";processing_require=" + processing.value + ";processing_source=" + processing.source
     val digest = sha256_text("simple/environment-variant-policy/v1|" + explanation)
     Ok(EnvironmentVariantPolicyDecisionInputV1(
         schema_version: ENVIRONMENT_VARIANT_POLICY_SCHEMA_V1,
@@ -374,7 +389,10 @@ pub fn environment_variant_policy_resolve_v1(
         frontend_offload_requested: offload_parsed.mode, frontend_offload: offload,
         frontend_offload_auto: offload_auto, frontend_offload_source: offload_source,
         frontend_fallback: fallback, frontend_fallback_source: fallback_source,
-        admin_applied: admin_applied, explanation: explanation, policy_digest: digest))
+        admin_applied: admin_applied, explanation: explanation, policy_digest: digest,
+        processing_require_cpu_reference: processing.value == "cpu-reference",
+        processing_require_vulkan_strict: processing.value == "vulkan-strict",
+        processing_require_cuda_signed_tile: processing.value == "cuda-signed-tile"))
 
 export ENVIRONMENT_VARIANT_POLICY_SCHEMA_V1
 export EnvironmentVariantParserProviderV1, EnvironmentVariantParserRequirementV1

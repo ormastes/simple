@@ -230,8 +230,8 @@ use std.nogc_sync_mut.sffi.dynlib_snapshot_registry_v1.{
     dynlib_snapshot_pin_process_v1
 }
 use std.sffi.admission.{
-    SffiAdmissionTrustRootV1, SignatureVerifiedSffiAdmissionV1,
-    verify_sffi_evidence_v2,
+    SffiAdmissionTrustRootV1, SffiSignedNativeDeploymentV1, SffiRequiredNativeSymbolV1, SignatureVerifiedSffiAdmissionV1,
+    validate_signature_verified_native_image_v1, validate_signature_verified_native_symbols_v1, verify_sffi_evidence_v2,
 }
 
 # ============================================================================
@@ -294,18 +294,46 @@ impl SignatureVerifiedExactArtifactDynLib:
             admission_content, signature, trust_roots):
             case Ok(value): value
             case Err(error): return Err(error)
-        val sealed = match ExactArtifactDynLib.load_exact_linux(
-            path, admission.artifact_digest()):
+        unsafe(capabilities: [ffi]):
+            _map_signature_verified_image_v1(path, admission)
+
+    @unsafe(
+        reason: "the selected signed image may run native constructors after all expected identities match",
+        capabilities: [ffi],
+    )
+    pub static fn load_expected_signed_linux(
+        deployment: SffiSignedNativeDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+        required_symbols: [SffiRequiredNativeSymbolV1] = [],
+    ) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
+        val admission = match verify_sffi_evidence_v2(
+            deployment.evidence, deployment.signature, trust_roots):
             case Ok(value): value
             case Err(error): return Err(error)
-        Ok(SignatureVerifiedExactArtifactDynLib(
-            sealed: sealed,
-            admission: admission,
-        ))
+        match validate_signature_verified_native_image_v1(admission, deployment.expected):
+            case Err(error): return Err(error)
+            case Ok(_): pass
+        match validate_signature_verified_native_symbols_v1(admission, required_symbols):
+            case Err(error): return Err(error)
+            case Ok(_):
+                unsafe(capabilities: [ffi]):
+                    _map_signature_verified_image_v1(deployment.path, admission)
+
+    # Only the same-package generation owner may adopt the mapping. The signed
+    # loader's public surface does not hand out an independently closeable lib.
+    pub(package) fn generation_mapping() -> DynLib:
+        self.sealed.lib
 
     @unsafe(reason: "returns a cached integer-only slot after signed exact-artifact admission", capabilities: [ffi, raw_ptr])
     pub fn resolve_i64_checked(name: text, arg_count: i64) -> Result<DynI64FnSlot, text>:
         self.sealed.resolve_i64_checked(name, arg_count)
+
+@unsafe(reason: "maps the sealed bytes after signature and caller policy checks", capabilities: [ffi])
+fn _map_signature_verified_image_v1(path: text, admission: SignatureVerifiedSffiAdmissionV1) -> Result<SignatureVerifiedExactArtifactDynLib, text>:
+    val sealed = match ExactArtifactDynLib.load_exact_linux(
+        path, admission.artifact_digest()):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    Ok(SignatureVerifiedExactArtifactDynLib(sealed: sealed, admission: admission))
 
 impl ExactArtifactDynLib:
     pub fn artifact_digest() -> text:
@@ -454,6 +482,17 @@ impl DynLib:
         val result = _sffi_call_i64_checked(fptr, args, name)
         dynlib_lifetime_end_v1(identity)
         result
+
+    @unsafe(reason: "resolves a raw native address while the owning generation is pinned", capabilities: [ffi, raw_ptr])
+    # @allow(primitive_api): opaque native symbol address consumed by the typed invocation bridge under the generation pin
+    pub(package) fn resolve_native_address_under_pin_v1(name: text) -> Result<i64, text>:
+        val identity = self.lifetime_identity
+        val handle = dynlib_lifetime_begin_v1(identity)
+        if handle <= 0:
+            return Err("E-SFFI-019: provider mapping is retired: {self.path}")
+        val address = _sffi_dlsym_checked(handle, name)
+        dynlib_lifetime_end_v1(identity)
+        address
 
     # Resolve one exact integer-only ABI slot. Callers cache the returned slot
     # and avoid dlsym/string lookup on every invocation.

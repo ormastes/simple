@@ -2,10 +2,16 @@
 # earlier nodes, so the plan has an explicit acyclic evaluation order.
 
 use compiler.common.diagnostics.span.{Span}
-use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirBlock, HirStmtKind}
-use compiler.hir.hir_types.{HirType, HirTypeKind, SymbolId, MethodResolution}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirCallArg, HirBlock, HirStmtKind, HirStruct}
+use compiler.hir.bracket_local_capture.{BracketLocalCapture, bracket_predicate_captures, bracket_capture_ids_match}
+use compiler.hir.hir_types.{SymbolTable, HirType, HirTypeKind, SymbolId, MethodResolution, CollectionBuiltinOperation}
 use compiler.hir.hir_lowering.type_equality.{hir_types_equal}
+use compiler.semantics.perf_facts.column_field_identity.{is_query_row, is_bound_column_field_path}
+use compiler.semantics.perf_facts.builtin_collection.{resolve_builtin_collection_operation}
 use compiler.semantics.perf_facts.types.{HirPerfEffectFacts, HirPerfCostClass, HirPerfCardinality, HirPerfAllocationClass}
+use compiler.semantics.perf_facts.u32_range_field_identity.{
+    CollectionU32Range, describe_bound_u32_range_filter,
+    U32DeclarationIndex, same_collection_u32_range}
 
 enum CollectionPlanKind:
     Source
@@ -133,6 +139,11 @@ fn collection_loop_origin_matches(origin: CollectionLoopOrigin, source: HirExpr,
         case HirTypeKind.Array(element, _): hir_types_equal(element, origin.mapped_expr.type_)
         case _: false
 
+struct CollectionBracketBinding:
+    resolution: MethodResolution
+    projected_record: HirStruct?
+    parameters: [BracketLocalCapture] = []
+
 struct CollectionPlanNode:
     id: i64
     kind: CollectionPlanKind
@@ -145,12 +156,227 @@ struct CollectionPlanNode:
     key_type: HirType?
     facts: CollectionPlanFacts
     loop_origin: CollectionLoopOrigin? = None
+    u32_range: CollectionU32Range? = None
+    bracket: CollectionBracketBinding? = None
 
 struct CollectionPlan:
     function_symbol_id: i64
     registry_version: text
     nodes: [CollectionPlanNode]
     output_id: i64
+
+fn collection_plan_unknown_source_facts() -> CollectionPlanFacts:
+    CollectionPlanFacts(
+        effects: HirPerfEffectFacts(
+            reads: false, writes: false, allocates: false, throws: false,
+            suspends: false, observable: false, unknown: true),
+        cost: HirPerfCostClass.Unknown("source cost unavailable"),
+        cardinality: HirPerfCardinality.Unknown("source cardinality unavailable"),
+        allocation: HirPerfAllocationClass.Unknown,
+        order: CollectionPlanOrder.Unknown("source order unavailable"),
+        uniqueness: CollectionPlanUniqueness.Unknown("source uniqueness unavailable"),
+        equality_proven: false, alias_proven: false,
+        callback_pure: false, escape_proven: false,
+        profitability_proven: false, evidence_receipt: "")
+
+fn collection_plan_source_facts(expr: HirExpr) -> CollectionPlanFacts:
+    var facts = collection_plan_unknown_source_facts()
+    if not expr.has_type_:
+        return facts
+    match expr.type_.kind:
+        case HirTypeKind.Array(_, _): pass
+        case _: return facts
+    # HIR ArrayLit contains one expression per result slot, never spread
+    # expansion. This count is conditional on successful construction; element
+    # evaluation can still throw/mutate/allocate, so no other fact is inferred.
+    match expr.kind:
+        case HirExprKind.ArrayLit(elements, _):
+            facts.cardinality = HirPerfCardinality.Exact(elements.len())
+        case _: pass
+    facts
+
+# A semantic collection snapshot is an effectful source adapter. Keep its
+# ordered call before an ordinary filter; it cannot bind a raw physical batch.
+fn collection_is_ordered_snapshot_source(source: HirExpr) -> bool:
+    match source.kind:
+        case HirExprKind.MethodCall(_, "ordered_query_rows_v1", _, MethodResolution.InstanceMethod(_, _)): true
+        case _: false
+
+fn collection_range_row_type(source_type: HirType, output_type: HirType) -> HirType?:
+    match source_type.kind:
+        case HirTypeKind.Array(source_row, _):
+            match output_type.kind:
+                case HirTypeKind.Array(output_row, output_extent):
+                    if not output_extent.? and hir_types_equal(source_row, output_row):
+                        return Some(source_row)
+                case _: ()
+        case _: ()
+    None
+
+pub fn admit_collection_u32_range(expr: HirExpr, function_symbol: SymbolId,
+                                   registry_version: text,
+                                   structs: Dict<SymbolId, HirStruct>) -> Result<CollectionPlan, text>:
+    admit_collection_u32_range_indexed(expr, function_symbol, registry_version, U32DeclarationIndex.single_use(structs))
+
+pub fn admit_collection_u32_range_indexed(expr: HirExpr, function_symbol: SymbolId,
+                                   registry_version: text,
+                                   index: U32DeclarationIndex) -> Result<CollectionPlan, text>:
+    """Select a bounded logical predicate without changing the executable expression."""
+    if not expr.has_type_:
+        return Err("range filter has no resolved output type")
+    match expr.kind:
+        case HirExprKind.MethodCall(receiver, method, arguments,
+                                   MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayFilter)):
+            val source: HirExpr = receiver
+            if method != "filter" or not source.has_type_:
+                return Err("range filter requires its typed builtin source")
+            if collection_is_ordered_snapshot_source(source): return Err("range filter requires its original array source")
+            val row_type = collection_range_row_type(source.type_, expr.type_)
+            if not row_type.?: return Err("range filter has incompatible source and result schema")
+            if val range = describe_bound_u32_range_filter(row_type.unwrap(), arguments):
+                if not index.declarations.has(range.record_symbol):
+                    return Err("range filter lacks its local record declaration")
+                if not index.matches(range):
+                    return Err("range filter disagrees with declared field identity")
+                var filter_facts = collection_plan_unknown_source_facts()
+                filter_facts.callback_pure = true
+                filter_facts.cost = HirPerfCostClass.LinearReceiver
+                filter_facts.cardinality = HirPerfCardinality.AtMostReceiver
+                filter_facts.order = CollectionPlanOrder.PreservesInput
+                val plan = CollectionPlan(function_symbol_id: function_symbol.id,
+                    registry_version: registry_version, output_id: 1, nodes: [
+                        CollectionPlanNode(id: 0, kind: CollectionPlanKind.Source, inputs: [],
+                            source_span: source.span, source_expr: Some(source), call_arguments: [],
+                            operation_symbol_id: None, output_type: Some(source.type_), key_type: None,
+                            facts: collection_plan_source_facts(source)),
+                        CollectionPlanNode(id: 1, kind: CollectionPlanKind.Filter, inputs: [0],
+                            source_span: expr.span, source_expr: None, call_arguments: arguments,
+                            operation_symbol_id: None, output_type: Some(expr.type_), key_type: None,
+                            facts: filter_facts, u32_range: Some(range))
+                    ])
+                match validate_collection_plan(plan):
+                    case Ok(_): return Ok(plan)
+                    case Err(reason): return Err(reason)
+            Err("builtin filter predicate is outside the resolved U32 range subset")
+        case _: Err("expression is not a resolved builtin array filter")
+
+fn collection_bracket_matches(binding: CollectionBracketBinding, kind: CollectionPlanKind, args: [HirCallArg],
+                              source: HirType, output: HirType) -> bool:
+    if args.len() != 1 or args[0].has_name: return false
+    val row = match source.kind:
+        case HirTypeKind.Array(element, _): element
+        case _: return false
+    val result = match output.kind:
+        case HirTypeKind.Array(element, extent):
+            if extent.?: return false
+            element
+        case _: return false
+    match args[0].value.kind:
+        case HirExprKind.Lambda(params, body, captures):
+            if params.len() != 1: return false
+            val param = params[0]
+            if param.symbol.id < 0 or not is_query_row(param) or not hir_types_equal(row, param.type_): return false
+            match binding.resolution:
+                case MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayFilter):
+                    if kind != CollectionPlanKind.Filter or binding.projected_record.? or not hir_types_equal(row, result): return false
+                    if val operands = bracket_predicate_captures(body, param):
+                        if not bracket_capture_ids_match(operands, captures) or not bracket_capture_ids_match(binding.parameters, captures): return false
+                        for i in 0..operands.len():
+                            if not hir_types_equal(operands[i].type_, binding.parameters[i].type_): return false
+                        return true
+                    return false
+                case MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayMap):
+                    if captures.len() != 0 or binding.parameters.len() != 0 or kind != CollectionPlanKind.Map or not body.has_type_ or not hir_types_equal(body.type_, result): return false
+                    if not binding.projected_record.?: return is_bound_column_field_path(row, param, body)
+                    val record = binding.projected_record.unwrap()
+                    match body.kind:
+                        case HirExprKind.StructLit(constructed, fields):
+                            if not hir_types_equal(constructed, result) or fields.len() < 2 or fields.len() != record.fields.len(): return false
+                            match result.kind:
+                                case HirTypeKind.Named(sym, type_args):
+                                    if sym.id != record.symbol.id or type_args.len() != 0 or not record.name.starts_with(":collection-project:"): return false
+                                case _: return false
+                            var index = 0
+                            for (name, value) in fields:
+                                val declared = record.fields[index]
+                                if declared.name != name or not value.has_type_ or not hir_types_equal(declared.type_, value.type_): return false
+                                match value.kind:
+                                    case HirExprKind.Field(base, member, _):
+                                        if member != name: return false
+                                        var cursor = base
+                                        var walking = true
+                                        while walking:
+                                            match cursor.kind:
+                                                case HirExprKind.Field(parent, _, _):
+                                                    if not cursor.has_type_: return false
+                                                    cursor = parent
+                                                case HirExprKind.Var(root) | HirExprKind.NamedVar(root, _):
+                                                    if root.id != param.symbol.id: return false
+                                                    walking = false
+                                                case _: return false
+                                    case _: return false
+                                index = index + 1
+                            return true
+                        case _: return false
+                case _: return false
+        case _: return false
+
+pub fn admit_collection_bracket_chain(expr: HirExpr, function_symbol: SymbolId, version: text,
+                                      structs: Dict<SymbolId, HirStruct>, symbols: SymbolTable? = None) -> Result<CollectionPlan, text>:
+    var cursor = expr
+    var reversed_nodes: [CollectionPlanNode] = []
+    var walking = true
+    while walking:
+        match cursor.kind:
+            case HirExprKind.MethodCall(receiver, method, args, resolution):
+                val actual = resolve_builtin_collection_operation(receiver, method, args)
+                if not cursor.has_type_ or not actual.? or actual.unwrap() != resolution: break
+                val kind = if method == "filter": CollectionPlanKind.Filter else: CollectionPlanKind.Map
+                var record: HirStruct? = None
+                match cursor.type_.kind:
+                    case HirTypeKind.Array(element, _):
+                        if method == "map":
+                            match args[0].value.kind:
+                                case HirExprKind.Lambda(_, body, _):
+                                    match (body.kind, element.kind):
+                                        case (HirExprKind.StructLit(_, _), HirTypeKind.Named(sym, _)):
+                                            if structs.has(sym): record = Some(structs[sym])
+                                        case _: ()
+                                case _: ()
+                    case _: break
+                var parameters: [BracketLocalCapture] = []
+                if method == "filter" and symbols.?:
+                    match args[0].value.kind:
+                        case HirExprKind.Lambda(params, body, captures):
+                            if params.len() == 1 and captures.len() > 0:
+                                if val declared = bracket_predicate_captures(body, params[0], symbols):
+                                    parameters = declared
+                        case _: ()
+                val binding = CollectionBracketBinding(resolution: resolution, projected_record: record, parameters: parameters)
+                if not collection_bracket_matches(binding, kind, args, receiver.type_, cursor.type_): break
+                var facts = collection_plan_unknown_source_facts()
+                facts.order = CollectionPlanOrder.PreservesInput
+                facts.cardinality = if method == "filter": HirPerfCardinality.AtMostReceiver else: HirPerfCardinality.SameAsReceiver
+                reversed_nodes.push(CollectionPlanNode(id: 0, kind: kind, inputs: [], source_span: cursor.span,
+                    source_expr: None, call_arguments: args, operation_symbol_id: None, output_type: Some(cursor.type_),
+                    key_type: None, facts: facts, bracket: Some(binding)))
+                cursor = receiver
+            case _: walking = false
+    if reversed_nodes.len() == 0: return Err("outside the typed bracket region")
+    var nodes = [CollectionPlanNode(id: 0, kind: CollectionPlanKind.Source, inputs: [],
+        source_span: cursor.span, source_expr: Some(cursor), call_arguments: [], operation_symbol_id: None,
+        output_type: Some(cursor.type_), key_type: None, facts: collection_plan_source_facts(cursor))]
+    var remaining = reversed_nodes.len()
+    while remaining > 0:
+        remaining = remaining - 1
+        var node: CollectionPlanNode = reversed_nodes[remaining]
+        node.id = nodes.len()
+        node.inputs = [node.id - 1]
+        nodes.push(node)
+    val plan = CollectionPlan(function_symbol_id: function_symbol.id, registry_version: version, nodes: nodes, output_id: nodes.len() - 1)
+    match validate_collection_plan(plan):
+        case Ok(_): Ok(plan)
+        case Err(reason): Err(reason)
 
 fn collection_plan_expected_inputs(kind: CollectionPlanKind) -> i64:
     match kind:
@@ -208,7 +434,7 @@ fn validate_collection_plan(plan: CollectionPlan) -> Result<bool, text>:
             case CollectionPlanKind.Source:
                 source_count = source_count + 1
                 if (not node.source_expr.is_some() or node.operation_symbol_id.is_some() or node.loop_origin.is_some() or
-                    node.call_arguments.len() != 0):
+                    node.u32_range.is_some() or node.bracket.is_some() or node.call_arguments.len() != 0):
                     return Err("collection plan source has invalid binding: " + i.to_text())
                 val source = node.source_expr.unwrap()
                 if not source.has_type_ or not hir_types_equal(source.type_, node.output_type.unwrap()):
@@ -224,8 +450,31 @@ fn validate_collection_plan(plan: CollectionPlan) -> Result<bool, text>:
                             case _: pass
                     case _: pass
             case _:
-                if node.source_expr.is_some() or (node.operation_symbol_id.is_some() == node.loop_origin.is_some()):
+                val bindings = (if node.operation_symbol_id.?: 1 else: 0) +
+                    (if node.loop_origin.?: 1 else: 0) + (if node.u32_range.?: 1 else: 0) + (if node.bracket.?: 1 else: 0)
+                if node.source_expr.is_some() or bindings != 1:
                     return Err("collection plan operation has invalid binding: " + i.to_text())
+                if val binding = node.bracket:
+                    val input = node.inputs[0]
+                    if input < 0 or input >= i or not plan.nodes[input].output_type.?: return Err("invalid bracket input")
+                    if not collection_bracket_matches(binding, node.kind, node.call_arguments,
+                            plan.nodes[input].output_type.unwrap(), node.output_type.unwrap()): return Err("bracket callback or schema mismatch")
+                if val range = node.u32_range:
+                    val input = node.inputs[0]
+                    if node.kind != CollectionPlanKind.Filter or input < 0 or input >= i:
+                        return Err("collection U32 range requires a filter input")
+                    val source: CollectionPlanNode = plan.nodes[input]
+                    if source.kind != CollectionPlanKind.Source or not source.output_type.?:
+                        return Err("collection U32 range requires its original source")
+                    if val source_expr = source.source_expr:
+                        if collection_is_ordered_snapshot_source(source_expr): return Err("range filter requires its original array source")
+                    val row_type = collection_range_row_type(source.output_type.unwrap(), node.output_type.unwrap())
+                    if not row_type.?: return Err("collection U32 range has incompatible row schema")
+                    if val actual = describe_bound_u32_range_filter(row_type.unwrap(), node.call_arguments):
+                        if not same_collection_u32_range(range, actual):
+                            return Err("collection U32 range disagrees with its callback")
+                    else:
+                        return Err("collection U32 range lacks its bound callback")
                 if node.operation_symbol_id.is_some() and node.operation_symbol_id.unwrap() < 0:
                     return Err("collection plan operation has invalid symbol: " + i.to_text())
                 if val origin = node.loop_origin:
@@ -292,7 +541,9 @@ fn collection_plan_unproven_facts(node: CollectionPlanNode) -> [text]:
             if not node.source_expr.?:
                 missing.push("source binding")
         case _:
-            if not node.operation_symbol_id.? and not node.loop_origin.?:
+            if node.u32_range.?:
+                missing.push("prepared column binding")
+            elif not node.operation_symbol_id.? and not node.loop_origin.? and not node.bracket.?:
                 missing.push("operation symbol")
     if collection_plan_requires_key(node.kind) and not node.key_type.?:
         missing.push("key type")
@@ -312,3 +563,5 @@ export CollectionPlanKind, CollectionPlanOrder, CollectionPlanUniqueness
 export CollectionPlanFacts, CollectionPlanNode, CollectionPlan
 export CollectionLoopOrigin
 export validate_collection_plan, collection_plan_unproven_facts
+
+export collection_plan_unknown_source_facts, collection_plan_source_facts

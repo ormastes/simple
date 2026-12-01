@@ -1,0 +1,216 @@
+"""Caller-driven binary64 rank on one Ready scope.
+
+Nonempty requests consume the low-word Sort ticket before submitting a distinct
+high-word TopK ticket on the same binding. Both phase receipts describe real
+work. Empty results issue neither ticket.
+"""
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingCompletion, ProcessingObservation, ProcessingTicket,
+    ProcessingTakeDisposition, processing_completion_snapshot, processing_ticket_snapshot, processing_tickets_match}
+use std.common.processing.db_rank_f64_ir.{ProcessingDbRankF64Ir, ProcessingDbRankF64Plan,
+    processing_db_rank_f64_plan, processing_db_rank_f64_high, processing_db_rank_f64_ordinals}
+use std.common.processing.db_join_u32_records.{processing_db_join_snapshot_rows}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, ProcessingSosixResult, ProcessingVulkanPhysicalDevice}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+enum ProcessingF64RankProgress:
+    Pending
+    Unknown
+    Complete
+
+struct ProcessingF64RankPhaseReceipt:
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+    device_readback_bytes: u64?
+
+struct ProcessingF64RankRows:
+    ordinals: [i64]
+    low: ProcessingF64RankPhaseReceipt?
+    high: ProcessingF64RankPhaseReceipt?
+
+fn _snapshot_phase(completion: ProcessingCompletion, origin: ProcessingBackendOrigin,
+        device: ProcessingDeviceEvidence, readback: u64?) -> ProcessingF64RankPhaseReceipt:
+    val identity = match device:
+        case ProcessingDeviceEvidence.Vulkan(gpu):
+            ProcessingDeviceEvidence.Vulkan(ProcessingVulkanPhysicalDevice(device_uuid: gpu.device_uuid, driver_uuid: gpu.driver_uuid))
+        case ProcessingDeviceEvidence.Cuda(id): ProcessingDeviceEvidence.Cuda(id)
+        case ProcessingDeviceEvidence.NoDevice: ProcessingDeviceEvidence.NoDevice
+    ProcessingF64RankPhaseReceipt(completion: processing_completion_snapshot(completion), origin: origin,
+        device: identity, device_readback_bytes: readback)
+
+fn _phase_receipt(result: ProcessingSosixResult) -> ProcessingF64RankPhaseReceipt:
+    _snapshot_phase(result.completion, result.origin, result.device, result.device_readback_bytes)
+
+enum _RankState:
+    Low(ProcessingDbRankF64Plan, ProcessingTicket)
+    High(ProcessingSosixResult, i64, ProcessingTicket)
+    Finished(Result<ProcessingF64RankRows, text>, ProcessingF64RankPhaseReceipt?)
+    Spent
+
+fn _high_ticket(operations: ProcessingReadyOperationsV1, plan: ProcessingDbRankF64Plan,
+        low: ProcessingSosixResult, ticket: ProcessingTicket) -> Result<ProcessingTicket, text>:
+    if not processing_tickets_match(low.completion.ticket, ticket): return Err("f64-rank-low-ticket-mismatch")
+    val rows = match low.output:
+        case ProcessingCpuOutput.SortU32(value): value
+        case _: return Err("f64-rank-low-output-kind")
+    val high = processing_db_rank_f64_high(plan, rows)?
+    operations.submit_on_binding(ProcessingCpuOperation.TopKU32(high), ticket.binding)
+
+fn _finish_rank(low: ProcessingSosixResult, high: ProcessingSosixResult, limit: i64,
+        ticket: ProcessingTicket) -> Result<ProcessingF64RankRows, text>:
+    if not processing_tickets_match(high.completion.ticket, ticket): return Err("f64-rank-high-ticket-mismatch")
+    match (low.output, high.output):
+        case (ProcessingCpuOutput.SortU32(first), ProcessingCpuOutput.TopKU32(second)):
+            val rows = processing_db_rank_f64_ordinals(first, second, limit)?
+            Ok(ProcessingF64RankRows(ordinals: rows, low: Some(_phase_receipt(low)), high: Some(_phase_receipt(high))))
+        case _: Err("f64-rank-high-output-kind")
+
+class ProcessingF64Rank:
+    operations: ProcessingReadyOperationsV1
+    var state: _RankState
+
+    fn active_ticket() -> ProcessingTicket?:
+        match self.state:
+            case _RankState.Low(_, ticket): Some(processing_ticket_snapshot(ticket))
+            case _RankState.High(_, _, ticket): Some(processing_ticket_snapshot(ticket))
+            case _: None
+
+    fn completed_low_receipt() -> ProcessingF64RankPhaseReceipt?:
+        """Inspect retired low work before taking the result, including after a high-stage refusal."""
+        match self.state:
+            case _RankState.High(low, _, _): Some(_phase_receipt(low))
+            case _RankState.Finished(_, receipt):
+                if val low = receipt:
+                    return Some(_snapshot_phase(low.completion, low.origin, low.device, low.device_readback_bytes))
+                None
+            case _: None
+
+    me observe() -> Result<ProcessingF64RankProgress, text>:
+        match self.state:
+            case _RankState.Finished(_, _): return Ok(ProcessingF64RankProgress.Complete)
+            case _RankState.Spent: return Err("f64-rank-spent")
+            case _: pass
+        val ticket = self.active_ticket().unwrap()
+        match self.operations.observe(ticket)?:
+            case ProcessingObservation.Pending: return Ok(ProcessingF64RankProgress.Pending)
+            case ProcessingObservation.Unknown: return Ok(ProcessingF64RankProgress.Unknown)
+            case ProcessingObservation.Terminal(done):
+                if not processing_tickets_match(done.ticket, ticket): return Err("f64-rank-terminal-ticket-mismatch")
+        match self.state:
+            case _RankState.Low(plan, _):
+                match self.operations.take_result_with_disposition(ticket):
+                    case ProcessingTakeDisposition.Retained(reason): return Err(reason)
+                    case ProcessingTakeDisposition.Consumed(result):
+                        match result:
+                            case Err(error): self.state = _RankState.Finished(Err(error), None)
+                            case Ok(low):
+                                match _high_ticket(self.operations, plan, low, ticket):
+                                    case Ok(high):
+                                        self.state = _RankState.High(low, plan.limit, processing_ticket_snapshot(high))
+                                        return Ok(ProcessingF64RankProgress.Pending)
+                                    case Err(error): self.state = _RankState.Finished(Err(error), Some(_phase_receipt(low)))
+            case _: pass
+        Ok(ProcessingF64RankProgress.Complete)
+
+    me take_with_disposition() -> ProcessingTakeDisposition<ProcessingF64RankRows>:
+        match self.state:
+            case _RankState.Low(_, _): ProcessingTakeDisposition.Retained("f64-rank-low-requires-observe")
+            case _RankState.Spent: ProcessingTakeDisposition.Retained("f64-rank-spent")
+            case _RankState.Finished(result, _):
+                self.state = _RankState.Spent
+                ProcessingTakeDisposition.Consumed(result)
+            case _RankState.High(low, limit, ticket):
+                match self.operations.take_result_with_disposition(ticket):
+                    case ProcessingTakeDisposition.Retained(reason): ProcessingTakeDisposition.Retained(reason)
+                    case ProcessingTakeDisposition.Consumed(result):
+                        self.state = _RankState.Spent
+                        match result:
+                            case Err(error): ProcessingTakeDisposition.Consumed(Err(error))
+                            case Ok(high): ProcessingTakeDisposition.Consumed(_finish_rank(low, high, limit, ticket))
+
+fn processing_submit_f64_rank_ready(operations: ProcessingReadyOperationsV1, ir: ProcessingDbRankF64Ir) -> Result<ProcessingF64Rank, text>:
+    _submit_f64_rank_plan(operations, processing_db_rank_f64_plan(ir)?)
+
+fn _submit_f64_rank_plan(operations: ProcessingReadyOperationsV1, plan: ProcessingDbRankF64Plan) -> Result<ProcessingF64Rank, text>:
+    if plan.high.values.is_empty():
+        val empty = ProcessingF64RankRows(ordinals: [], low: None, high: None)
+        return Ok(ProcessingF64Rank(operations: operations, state: _RankState.Finished(Ok(empty), None)))
+    val prepared = operations.prepare(ProcessingCpuOperation.SortU32(plan.low))?
+    val ticket = operations.submit(prepared)?
+    Ok(ProcessingF64Rank(operations: operations, state: _RankState.Low(plan, processing_ticket_snapshot(ticket))))
+
+export ProcessingF64RankProgress, ProcessingF64RankPhaseReceipt, ProcessingF64RankRows, ProcessingF64Rank, processing_submit_f64_rank_ready
+
+fn processing_submit_f64_top_k_projection_ready(operations: ProcessingReadyOperationsV1, keys: [f64?],
+        limit: i64, descending: bool, missing_last: bool, nan_last: bool) -> Result<ProcessingF64Rank, text>:
+    processing_submit_f64_rank_ready(operations, ProcessingDbRankF64Ir(keys: keys, limit: limit,
+        descending: descending, missing_last: missing_last, nan_last: nan_last))
+
+fn processing_submit_f64_sort_projection_ready(operations: ProcessingReadyOperationsV1, keys: [f64?],
+        descending: bool, missing_last: bool, nan_last: bool) -> Result<ProcessingF64Rank, text>:
+    processing_submit_f64_top_k_projection_ready(operations, keys, keys.len(), descending, missing_last, nan_last)
+
+export processing_submit_f64_sort_projection_ready, processing_submit_f64_top_k_projection_ready
+
+struct ProcessingF64RankedRecords<Row>:
+    rows: [Row]
+    low: ProcessingF64RankPhaseReceipt?
+    high: ProcessingF64RankPhaseReceipt?
+
+class ProcessingF64RecordRank<Row>:
+    var rank: ProcessingF64Rank
+    var retained: [Row]?
+
+    fn active_ticket() -> ProcessingTicket?:
+        self.rank.active_ticket()
+
+    fn completed_low_receipt() -> ProcessingF64RankPhaseReceipt?:
+        self.rank.completed_low_receipt()
+
+    me observe() -> Result<ProcessingF64RankProgress, text>:
+        self.rank.observe()
+
+    me take_records_with_disposition() -> ProcessingTakeDisposition<ProcessingF64RankedRecords<Row>>:
+        val source = match self.retained:
+            case Some(rows): rows
+            case None: return ProcessingTakeDisposition.Retained("f64-rank-spent")
+        match self.rank.take_with_disposition():
+            case ProcessingTakeDisposition.Retained(reason): ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                self.retained = None
+                match result:
+                    case Err(reason): ProcessingTakeDisposition.Consumed(Err(reason))
+                    case Ok(ranked):
+                        var rows: [Row] = []
+                        for ordinal in ranked.ordinals:
+                            if ordinal < 0 or ordinal >= source.len():
+                                return ProcessingTakeDisposition.Consumed(Err("f64-rank-record-ordinal-invalid"))
+                            rows.push(source[ordinal])
+                        ProcessingTakeDisposition.Consumed(Ok(ProcessingF64RankedRecords(
+                            rows: rows, low: ranked.low, high: ranked.high)))
+
+fn processing_submit_f64_top_k_records_projection_ready<Row>(operations: ProcessingReadyOperationsV1, rows: [Row],
+        keys: [f64?], limit: i64, descending: bool, missing_last: bool, nan_last: bool) -> Result<ProcessingF64RecordRank<Row>, text>:
+    if rows.len() != keys.len(): return Err("f64-rank-record-length-mismatch")
+    val plan = processing_db_rank_f64_plan(ProcessingDbRankF64Ir(keys: keys, limit: limit,
+        descending: descending, missing_last: missing_last, nan_last: nan_last))?
+    # A zero-output plan can complete without retaining any input row slots.
+    val retained: [Row] = if plan.high.values.is_empty(): [] else: processing_db_join_snapshot_rows(rows)
+    val rank = _submit_f64_rank_plan(operations, plan)?
+    Ok(ProcessingF64RecordRank(rank: rank, retained: Some(retained)))
+
+fn processing_submit_f64_sort_records_projection_ready<Row>(operations: ProcessingReadyOperationsV1, rows: [Row],
+        keys: [f64?], descending: bool, missing_last: bool, nan_last: bool) -> Result<ProcessingF64RecordRank<Row>, text>:
+    processing_submit_f64_top_k_records_projection_ready(operations, rows, keys, keys.len(), descending, missing_last, nan_last)
+
+export ProcessingF64RankedRecords, ProcessingF64RecordRank
+export processing_submit_f64_sort_records_projection_ready, processing_submit_f64_top_k_records_projection_ready
+
+extern fn processing_submit_f64_sort_records_query_ready<Row>(operations: ProcessingReadyOperationsV1, rows: [Row],
+        project: fn([Row]) -> [f64?], descending: bool, missing_last: bool, nan_last: bool) -> Result<ProcessingF64RecordRank<Row>, text>
+extern fn processing_submit_f64_top_k_records_query_ready<Row>(operations: ProcessingReadyOperationsV1, rows: [Row],
+        project: fn([Row]) -> [f64?], limit: i64, descending: bool, missing_last: bool, nan_last: bool) -> Result<ProcessingF64RecordRank<Row>, text>
+
+export processing_submit_f64_sort_records_query_ready, processing_submit_f64_top_k_records_query_ready

@@ -1,0 +1,107 @@
+# Inspect ordinary source at the raw, resolved and restored HIR boundaries.
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.hir.hir_codec.{hir_module_decode, hir_module_encode}
+use compiler.hir.hir_definitions.{HirExprKind, HirStmtKind}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_types.{HirModule, HirTypeKind}
+use compiler.semantics.perf.collection_u32_column.{collection_unary_u32_query_plan}
+use compiler.semantics.perf_facts.u32_range_field_identity.{U32DeclarationIndex}
+use compiler.semantics.resolve.{resolve_methods_quiet, resolve_methods_module_owner}
+use std.nogc_sync_mut.io.file_ops.{file_read_text}
+
+fn query_shape(module: HirModule, name: text, explicit: bool) -> bool:
+    val id = module.symbols.lookup_or_invalid(name)
+    if not module.functions.has(id): return false
+    val query = module.functions[id]
+    if query.params.len() != 1: return false
+    val body = query.body
+    var payload = body.value
+    if explicit:
+        if body.has or body.stmts.len() != 1: return false
+        match body.stmts[0].kind:
+            case HirStmtKind.Expr(statement):
+                match statement.kind:
+                    case HirExprKind.Return(returned):
+                        if val value = returned: payload = value
+                        else: return false
+                    case _: return false
+            case _: return false
+    elif not body.has or body.stmts.len() != 0: return false
+    match payload.kind:
+        case HirExprKind.MethodCall(receiver, "filter", args, _):
+            if args.len() != 1: return false
+            match receiver.kind:
+                case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                    return symbol.id == query.params[0].symbol.id
+                case _: return false
+        case _: false
+
+fn exact_plan(module: HirModule, name: text, field: text, low: u32, high: u32) -> bool:
+    val id = module.symbols.lookup_or_invalid(name)
+    val plan = match collection_unary_u32_query_plan(module, id, U32DeclarationIndex.single_use(module.structs)):
+        case Ok(value): value
+        case Err(reason):
+            print("{name}: {reason}")
+            return false
+    if plan.nodes.len() != 2 or plan.output_id != 1: return false
+    if val range = plan.nodes[1].u32_range:
+        return range.field_name == field and range.minimum == low and range.maximum == high
+    false
+
+fn inspect(module: HirModule, resolved: bool) -> bool:
+    if not query_shape(module, "source_filter", false) or not query_shape(module, "result_filter", true):
+        return false
+    if not resolved: return true
+    if not exact_plan(module, "source_filter", "key", 8u32, 12u32) or
+            not exact_plan(module, "result_filter", "score", 6u32, 6u32): return false
+    val id = module.symbols.lookup_or_invalid("multi_statement")
+    match collection_unary_u32_query_plan(module, id, U32DeclarationIndex.single_use(module.structs)):
+        case Err(reason): reason == "collection-query-requires-single-tail"
+        case Ok(_): false
+
+fn main() -> i64:
+    val name = "authored_named_return_query"
+    val path = "test/fixtures/compiler/" + name + ".spl"
+    # The tested frontend owns parsing of this data file.
+    val source = file_read_text(path + ".txt")
+    if source == "": return 1
+    val parsed = parse_full_frontend(source, path, name, Logger(level: 0))
+    var modules: Dict<text, ParserModule> = {}
+    modules[name] = parsed
+    val surfaces = match module_surfaces_from_modules(modules, [SourceFile(path: path, content: source, module_name: name)]):
+        case Ok(value): value
+        case Err(_): return 2
+    var lowering = hirlowering_for_module(name, surfaces)
+    val raw = lowering.lower_module(parsed)
+    if lowering.errors.len() != 0 or not inspect(raw, false): return 3
+    # The candidate-free array builtin walk runs in the production quiet pass.
+    val (_, errors) = resolve_methods_quiet(raw)
+    if errors.len() != 0: return 4
+    if val resolved = resolve_methods_module_owner:
+        if not inspect(resolved, true): return 5
+        val bytes = hir_module_encode(resolved)
+        if bytes == "": return 6
+        if val restored = hir_module_decode(bytes):
+            if inspect(restored, true):
+                var checked = restored
+                val id = checked.symbols.lookup_or_invalid("source_filter")
+                var query = checked.functions[id]
+                # Substitute the record itself for its declared array return type.
+                match query.return_type.kind:
+                    case HirTypeKind.Array(element, _): query.return_type = element
+                    case _: return 9
+                checked.functions[id] = query
+                match collection_unary_u32_query_plan(checked, id, U32DeclarationIndex.single_use(checked.structs)):
+                    case Err(reason):
+                        if reason == "collection-query-output-schema-mismatch":
+                            print("PASS named filters resolve, restore and reject a mismatched declared return")
+                            return 0
+                    case Ok(_): pass
+                return 10
+            return 8
+    7

@@ -1,0 +1,116 @@
+"""Typed record group counts over one caller-serialized ready SOSIX scope."""
+
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingCompletion, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket,
+    processing_take_as_result, processing_ticket_snapshot
+}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32Count, ProcessingDbGroupU32CountIr}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_join_u32_records.{processing_db_join_snapshot_rows}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence, ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+struct ProcessingU32GroupCountResult:
+    groups: [ProcessingDbGroupU32Count]
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+    device_readback_bytes: u64?
+
+fn _typed_group_count(completed: ProcessingSosixResult) -> Result<ProcessingU32GroupCountResult, text>:
+    match completed.output:
+        case ProcessingCpuOutput.GroupU32Count(groups):
+            Ok(ProcessingU32GroupCountResult(groups: groups, completion: completed.completion,
+                origin: completed.origin, device: completed.device, device_readback_bytes: completed.device_readback_bytes))
+        case _: Err("processing-group-count-output-kind-mismatch")
+
+class ProcessingU32GroupCount:
+    operations: ProcessingReadyOperationsV1
+    accepted_ticket: ProcessingTicket
+    var consumed: bool
+
+    fn ticket() -> ProcessingTicket:
+        processing_ticket_snapshot(self.accepted_ticket)
+
+    fn observe() -> Result<ProcessingObservation, text>:
+        if self.consumed: return Err("processing-group-count-stale-ticket")
+        self.operations.observe(self.accepted_ticket)
+
+    me take_with_disposition() -> ProcessingTakeDisposition<ProcessingU32GroupCountResult>:
+        if self.consumed: return ProcessingTakeDisposition.Retained("processing-group-count-stale-ticket")
+        match self.operations.take_result_with_disposition(self.accepted_ticket):
+            case ProcessingTakeDisposition.Retained(reason):
+                ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                self.consumed = true
+                match result:
+                    case Err(reason): ProcessingTakeDisposition.Consumed(Err(reason))
+                    case Ok(completed): ProcessingTakeDisposition.Consumed(_typed_group_count(completed))
+
+    me take() -> Result<ProcessingU32GroupCountResult, text>:
+        processing_take_as_result(self.take_with_disposition())
+
+fn processing_submit_u32_group_count_ready(operations: ProcessingReadyOperationsV1,
+        ir: ProcessingDbGroupU32CountIr) -> Result<ProcessingU32GroupCount, text>:
+    """Submit positional key and value presence through the prepared owner."""
+    val plan = match operations.prepare(ProcessingCpuOperation.GroupU32Count(ir)):
+        case Ok(value): value
+        case Err(reason): return Err(reason)
+    val ticket = match operations.submit(plan):
+        case Ok(value): value
+        case Err(reason): return Err(reason)
+    Ok(ProcessingU32GroupCount(operations: operations,
+        accepted_ticket: processing_ticket_snapshot(ticket), consumed: false))
+
+fn processing_submit_u32_group_count_by_ready<Row, Value>(operations: ProcessingReadyOperationsV1,
+        source: [Row], key_of: fn(Row) -> u32?, value_of: fn(Row) -> Value?,
+        include_missing_keys: bool, max_groups: i64) -> Result<ProcessingU32GroupCount, text>:
+    """Evaluate key then value once per input row, including rows with excluded keys."""
+    val records = processing_db_join_snapshot_rows(source)
+    var keys: [u32] = []
+    var keys_present: [bool] = []
+    var values_present: [bool] = []
+    for record in records:
+        val key = key_of(record)
+        val value = value_of(record)
+        if val present = key:
+            keys.push(present)
+            keys_present.push(true)
+        else:
+            keys.push(0u32)
+            keys_present.push(false)
+        val present_value: bool = match value:
+            case Some(_): true
+            case None: false
+        values_present.push(present_value)
+    val column = ProcessingDbJoinU32Column(values: keys, present: keys_present)
+    val ir = ProcessingDbGroupU32CountIr(keys: column, values_present: values_present,
+        include_missing_keys: include_missing_keys, max_groups: max_groups)
+    processing_submit_u32_group_count_ready(operations, ir)
+
+export ProcessingU32GroupCountResult, ProcessingU32GroupCount
+export processing_submit_u32_group_count_ready, processing_submit_u32_group_count_by_ready
+
+# A declaration-bound projection carries the two original option tags per row.
+struct ProcessingU32GroupInput:
+    key: u32?
+    value: u32?
+
+fn _group_projected_key(row: ProcessingU32GroupInput) -> u32?:
+    row.key
+
+fn _group_projected_value(row: ProcessingU32GroupInput) -> u32?:
+    row.value
+
+fn processing_submit_u32_group_projection_ready(operations: ProcessingReadyOperationsV1,
+        rows: [ProcessingU32GroupInput], include_missing_keys: bool, max_groups: i64) -> Result<ProcessingU32GroupCount, text>:
+    processing_submit_u32_group_count_by_ready(operations, rows, _group_projected_key,
+        _group_projected_value, include_missing_keys, max_groups)
+
+extern fn processing_submit_u32_group_query_ready<Row>(operations: ProcessingReadyOperationsV1,
+        source: [Row], key: fn([Row]) -> [u32?], value: fn([Row]) -> [u32?],
+        include_missing_keys: bool, max_groups: i64) -> Result<ProcessingU32GroupCount, text>
+
+export ProcessingU32GroupInput, processing_submit_u32_group_query_ready, processing_submit_u32_group_projection_ready

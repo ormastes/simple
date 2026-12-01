@@ -6,9 +6,9 @@ use std.nogc_sync_mut.composition.environment_variants.binding_runtime_v1.*
 fn digest(value: u64) -> EnvironmentDigest256V1:
     EnvironmentDigest256V1(w0: value, w1: 0u64, w2: 0u64, w3: 0u64)
 
-fn candidate_v1(implementation: u64) -> ProviderActivationCandidateV1:
+fn candidate_v1(implementation: u64, handle: u64 = 41u64) -> ProviderActivationCandidateV1:
     ProviderActivationCandidateV1(
-        provider_handle: 41u64, provider_identity_digest: 257u64,
+        provider_handle: handle, provider_identity_digest: 257u64,
         implementation_digest: implementation, abi_digest: 771u64,
         expected_artifact_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         artifact_digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -125,3 +125,146 @@ describe "generation-pinned environment binding runtime V1":
         damaged_generation.pin_count = 1u64
         manager.generations[0] = damaged_generation
         expect(binding_runtime_release_session_v1(runtime, manager, session).status).to_equal(BINDING_RUNTIME_OK_V1)
+
+describe "staged exact environment plan":
+    it "pins the candidate while ordinary opens continue on the preceding active plan":
+        val runtime = BindingRuntimeV1.create()
+        val manager = ProviderGenerationManagerV1.create()
+        val old = provider_generation_activate_v1(manager, candidate_v1(101u64))
+        val old_plan = plan_v1(1u64, old.generation, 0u32)
+        expect(binding_runtime_publish_plan_v1(runtime, manager, old_plan,
+            [binding_v1(old.generation)], [digest(513u64)], [], [41u64]).status).to_equal(BINDING_RUNTIME_OK_V1)
+
+        val new = provider_generation_activate_v1(manager, candidate_v1(202u64, 42u64))
+        val new_plan = plan_v1(2u64, new.generation, 0u32)
+        val staged = binding_runtime_stage_plan_v1(runtime, manager, new_plan,
+            [binding_v1(new.generation)], [digest(513u64)], [], [42u64])
+        expect(staged.status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(staged.publication_generation).to_equal(2u64)
+        expect(staged.provider_handles[0]).to_equal(42u64)
+        expect(binding_runtime_validate_session_v1(runtime, manager, staged)).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_stage_plan_v1(runtime, manager, new_plan,
+            [binding_v1(new.generation)], [digest(513u64)], [], [42u64]).status).to_equal(BINDING_RUNTIME_STAGE_BUSY_V1)
+        expect(binding_runtime_plan_is_current_v1(runtime, old_plan)).to_equal(true)
+        val old_session = binding_runtime_open_session_v1(runtime, manager)
+        expect(old_session.status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(old_session.provider_handles[0]).to_equal(41u64)
+        expect(binding_runtime_commit_staged_plan_v1(runtime, manager, old_session).status)
+            .to_equal(BINDING_RUNTIME_SESSION_UNKNOWN_V1)
+
+        val ready = binding_runtime_preflight_staged_plan_v1(runtime, manager, staged)
+        expect(ready.status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(ready.session_id).to_equal(staged.session_id)
+        expect(binding_runtime_plan_is_current_v1(runtime, old_plan)).to_equal(true)
+        expect(runtime.staged.is_some()).to_equal(true)
+
+        val committed = binding_runtime_commit_staged_plan_v1(runtime, manager, staged)
+        expect(committed.status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(committed.session_id).to_equal(staged.session_id)
+        expect(binding_runtime_plan_is_current_v1(runtime, new_plan)).to_equal(true)
+        val next = binding_runtime_open_session_v1(runtime, manager)
+        expect(next.status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(next.publication_generation).to_equal(2u64)
+        expect(binding_runtime_rollback_staged_plan_v1(runtime, manager, staged).status)
+            .to_equal(BINDING_RUNTIME_SESSION_UNKNOWN_V1)
+        expect(binding_runtime_release_session_v1(runtime, manager, old_session).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_release_session_v1(runtime, manager, staged).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_release_session_v1(runtime, manager, next).status).to_equal(BINDING_RUNTIME_OK_V1)
+
+    it "refuses a stale candidate generation and rolls back its pin without touching the active plan":
+        val runtime = BindingRuntimeV1.create()
+        val manager = ProviderGenerationManagerV1.create()
+        val active = provider_generation_activate_v1(manager, candidate_v1(101u64))
+        val current = plan_v1(1u64, active.generation, 0u32)
+        expect(binding_runtime_publish_plan_v1(runtime, manager, current,
+            [binding_v1(active.generation)], [digest(513u64)], [], [41u64]).status).to_equal(BINDING_RUNTIME_OK_V1)
+        val live = binding_runtime_open_session_v1(runtime, manager)
+        val candidate = provider_generation_activate_v1(manager, candidate_v1(202u64, 42u64))
+        val staged = binding_runtime_stage_plan_v1(runtime, manager, plan_v1(2u64, candidate.generation, 0u32),
+            [binding_v1(candidate.generation)], [digest(513u64)], [], [42u64])
+        expect(staged.status).to_equal(BINDING_RUNTIME_OK_V1)
+        val replacement = provider_generation_activate_v1(manager, candidate_v1(303u64, 42u64))
+        expect(replacement.status).to_equal(SIMPLE_GENERATION_OK)
+        expect(binding_runtime_drain_v1(runtime, manager)).to_equal(0)
+        expect(binding_runtime_commit_staged_plan_v1(runtime, manager, staged).status)
+            .to_equal(BINDING_RUNTIME_STALE_GENERATION_V1)
+        expect(binding_runtime_rollback_staged_plan_v1(runtime, manager, live).status)
+            .to_equal(BINDING_RUNTIME_SESSION_UNKNOWN_V1)
+        expect(binding_runtime_rollback_staged_plan_v1(runtime, manager, staged).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_drain_v1(runtime, manager)).to_equal(1)
+        expect(binding_runtime_plan_is_current_v1(runtime, current)).to_equal(true)
+        expect(binding_runtime_validate_session_v1(runtime, manager, live)).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_release_session_v1(runtime, manager, live).status).to_equal(BINDING_RUNTIME_OK_V1)
+
+    it "keeps ordinary publication available and rejects staged commit after a base-plan change":
+        val runtime = BindingRuntimeV1.create()
+        val manager = ProviderGenerationManagerV1.create()
+        val generation = provider_generation_activate_v1(manager, candidate_v1(101u64))
+        val binding = binding_v1(generation.generation)
+        val first = binding_runtime_publish_plan_v1(runtime, manager, plan_v1(1u64, generation.generation, 0u32),
+            [binding], [digest(513u64)], [], [41u64])
+        expect(first.status).to_equal(BINDING_RUNTIME_OK_V1)
+        val staged = binding_runtime_stage_plan_v1(runtime, manager, plan_v1(3u64, generation.generation, 0u32),
+            [binding], [digest(513u64)], [], [41u64])
+        expect(staged.status).to_equal(BINDING_RUNTIME_OK_V1)
+        val ordinary = plan_v1(2u64, generation.generation, 0u32)
+        expect(binding_runtime_publish_plan_v1(runtime, manager, ordinary,
+            [binding], [digest(513u64)], [], [41u64]).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_preflight_staged_plan_v1(runtime, manager, staged).reason).to_equal("staged-base-plan-changed")
+        expect(binding_runtime_commit_staged_plan_v1(runtime, manager, staged).reason).to_equal("staged-base-plan-changed")
+        expect(binding_runtime_release_session_v1(runtime, manager, staged).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_plan_is_current_v1(runtime, ordinary)).to_equal(true)
+        expect(binding_runtime_rollback_staged_plan_v1(runtime, manager, staged).status)
+            .to_equal(BINDING_RUNTIME_SESSION_UNKNOWN_V1)
+
+    it "commits the staged snapshot after callers edit its nested plan, selection and facet metadata":
+        val manager = ProviderGenerationManagerV1.create()
+        val gen = provider_generation_activate_v1(manager, candidate_v1(101u64)).generation
+        val runtime = BindingRuntimeV1.create()
+        var plan = plan_v1(1u64, gen, 1u32)
+        var binding = binding_v1(gen)
+        var selected = digest(513u64)
+        var rejection = rejection_v1()
+        val lease = binding_runtime_stage_plan_v1(runtime, manager, plan, [binding], [selected], [rejection], [41u64])
+        expect(lease.status).to_equal(BINDING_RUNTIME_OK_V1)
+        plan.publication_generation = 77u64
+        plan.plan_digest.w0 = 999u64
+        plan.policy_digest.w0 = 888u64
+        plan.facet_bindings.count = 0u32
+        binding.provider_identity.w0 = 777u64
+        binding.interface_handle = 17u64
+        selected.w0 = 666u64
+        rejection.variant_identity.w0 = 555u64
+        expect(binding_runtime_validate_session_v1(runtime, manager, lease)).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_commit_staged_plan_v1(runtime, manager, lease).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(runtime.active_publication_generation).to_equal(1u64)
+        expect(runtime.active_plan.plan_digest.w0).to_equal(1001u64)
+        expect(runtime.active_plan.policy_digest.w0).to_equal(3u64)
+        expect(runtime.active_plan.facet_bindings.count).to_equal(1u32)
+        expect(runtime.active_selected_variant_identities[0].w0).to_equal(513u64)
+        expect(runtime.active_rejections[0].variant_identity.w0).to_equal(701u64)
+        val fresh = binding_runtime_open_session_v1(runtime, manager)
+        expect(fresh.facet_bindings[0].interface_handle).to_equal(100u64)
+        expect(fresh.facet_bindings[0].provider_identity.w0).to_equal(257u64)
+        expect(binding_runtime_release_session_v1(runtime, manager, fresh).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_release_session_v1(runtime, manager, lease).status).to_equal(BINDING_RUNTIME_OK_V1)
+
+    it "rejects edited lease identities without modifying the private staged pin or preventing exact rollback":
+        val manager = ProviderGenerationManagerV1.create()
+        val gen = provider_generation_activate_v1(manager, candidate_v1(101u64)).generation
+        val runtime = BindingRuntimeV1.create()
+        var lease = binding_runtime_stage_plan_v1(runtime, manager, plan_v1(1u64, gen, 0u32),
+            [binding_v1(gen)], [digest(513u64)], [], [41u64])
+        expect(lease.status).to_equal(BINDING_RUNTIME_OK_V1)
+        val retained = binding_runtime_session_snapshot_v1(lease)
+        lease.plan_digest.w0 = 404u64
+        expect(binding_runtime_commit_staged_plan_v1(runtime, manager, lease).status).to_equal(BINDING_RUNTIME_STALE_PLAN_V1)
+        lease.plan_digest.w0 = 1001u64
+        var edited = lease.facet_bindings[0]
+        edited.variant_identity.w0 = 999u64
+        lease.facet_bindings[0] = edited
+        expect(binding_runtime_rollback_staged_plan_v1(runtime, manager, lease).status).to_equal(BINDING_RUNTIME_STALE_PLAN_V1)
+        expect(runtime.active_publication_generation).to_equal(0u64)
+        expect(binding_runtime_preflight_staged_plan_v1(runtime, manager, retained).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(binding_runtime_rollback_staged_plan_v1(runtime, manager, retained).status).to_equal(BINDING_RUNTIME_OK_V1)
+        expect(runtime.staged.is_none()).to_equal(true)

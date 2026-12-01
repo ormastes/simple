@@ -1,0 +1,60 @@
+"""Storage, launch and readback contract for optional U32 Vulkan windows."""
+
+use std.common.processing.db_window_u32_ir.{
+    ProcessingDbWindowU32Sum, ProcessingDbWindowU32SumIr,
+    processing_db_window_u32_sum_validation_reason
+}
+use std.common.processing.db_window_u32_word_abi.{
+    ProcessingDbWindowU32WordLayout, processing_db_window_u32_decode_words, processing_db_window_u32_decode_words_with_presence,
+    processing_db_window_u32_word_layout
+}
+use std.nogc_sync_mut.gpu.engine2d.vulkan_word_io.{
+    VULKAN_STORAGE_WORD_LIMIT, VULKAN_WORD_TRANSFER_LIMIT
+}
+
+# Conservatively allow 16 bytes per uvec3 in Workgroup storage.
+val VULKAN_WINDOW_U32_SHARED_BYTES: u32 = 2064u32
+val VULKAN_WINDOW_U32_PUSH_WORDS: i64 = 4
+
+# Largest N with 6*N + 3*ceil(N/128) <= VULKAN_STORAGE_WORD_LIMIT
+# and 3*N <= VULKAN_WORD_TRANSFER_LIMIT. Larger common IR remains CPU-capable.
+val VULKAN_WINDOW_U32_MAX_ROWS: i64 = 5570644
+
+fn processing_vulkan_window_u32_layout(rows: i64, width: i64,
+        min_observations: i64) -> Result<ProcessingDbWindowU32WordLayout, text>:
+    if rows < 0 or rows > VULKAN_WINDOW_U32_MAX_ROWS:
+        return Err("vulkan-window-u32-capacity")
+    val layout = processing_db_window_u32_word_layout(rows, width, min_observations)?
+    if layout.total_words > VULKAN_STORAGE_WORD_LIMIT or layout.output_words > VULKAN_WORD_TRANSFER_LIMIT:
+        return Err("vulkan-window-u32-capacity")
+    Ok(layout)
+
+fn processing_vulkan_window_u32_validate(ir: ProcessingDbWindowU32SumIr) -> Result<ProcessingDbWindowU32WordLayout, text>:
+    val reason = processing_db_window_u32_sum_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    processing_vulkan_window_u32_layout(ir.column.values.len(), ir.width, ir.min_observations)
+
+fn processing_vulkan_window_u32_decode(words: [u32], rows: i64, width: i64,
+        min_observations: i64) -> Result<[ProcessingDbWindowU32Sum], text>:
+    val _layout = processing_vulkan_window_u32_layout(rows, width, min_observations)?
+    _processing_vulkan_window_u32_normalize(processing_db_window_u32_decode_words(words, rows, width, min_observations))
+
+fn processing_vulkan_window_u32_decode_with_presence(words: [u32], rows: i64, width: i64,
+        min_observations: i64, presence_words: [u32]) -> Result<[ProcessingDbWindowU32Sum], text>:
+    val _layout = processing_vulkan_window_u32_layout(rows, width, min_observations)?
+    _processing_vulkan_window_u32_normalize(
+        processing_db_window_u32_decode_words_with_presence(words, rows, width, min_observations, presence_words))
+
+fn _processing_vulkan_window_u32_normalize(decoded: Result<[ProcessingDbWindowU32Sum], text>) -> Result<[ProcessingDbWindowU32Sum], text>:
+    match decoded:
+        case Ok(value): Ok(value)
+        case Err(reason):
+            if reason == "db-window-invalid-readback-length": return Err("vulkan-window-u32-invalid-readback-length")
+            if reason == "db-window-invalid-readback-value": return Err("vulkan-window-u32-invalid-readback-value")
+            Err(reason)
+
+export VULKAN_WINDOW_U32_SHARED_BYTES, VULKAN_WINDOW_U32_PUSH_WORDS
+export VULKAN_WINDOW_U32_MAX_ROWS
+export processing_vulkan_window_u32_layout, processing_vulkan_window_u32_decode, processing_vulkan_window_u32_validate
+export processing_vulkan_window_u32_decode_with_presence

@@ -2,7 +2,9 @@
 # Focused native link and dynamic ABI evidence; no GPU hardware is used.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-out=${1:?usage: check-phase2-gpu-loader-abi.shs NEW_EVIDENCE_DIR}
+snapshot_only=0
+if [ "${1:-}" = --snapshot-only ]; then snapshot_only=1; shift; fi
+out=${1:?usage: check-phase2-gpu-loader-abi.shs [--snapshot-only] NEW_EVIDENCE_DIR}
 [ ! -e "$out" ] || { echo 'evidence directory already exists' >&2; exit 2; }
 mkdir -p "$out"
 out=$(CDPATH= cd -- "$out" && pwd)
@@ -12,16 +14,30 @@ case $(uname -s) in
   *) strip_flag=-Wl,--gc-sections; dl_flag=-ldl ;;
 esac
 fixture="$root/test/02_integration/runtime/phase2_gpu_loader_abi.c"
-"$cc" -std=gnu11 -fPIC -shared -DTEST_CUDA_PROVIDER "$fixture" -o "$out/cuda.so"
-"$cc" -std=gnu11 -fPIC -shared -DTEST_VULKAN_PROVIDER "$fixture" -o "$out/vulkan.so"
-"$cc" -std=gnu11 -fPIC -shared -DTEST_CUDA_PROVIDER -DTEST_OMIT_REQUIRED "$fixture" -o "$out/cuda-incomplete.so"
-"$cc" -std=gnu11 -fPIC -shared -DTEST_VULKAN_PROVIDER -DTEST_PROVIDER_ABI=99 "$fixture" -o "$out/vulkan-wrong.so"
+"$cc" -std=gnu11 -fPIC -shared -I"$root/src/runtime" -DTEST_CUDA_PROVIDER "$fixture" -o "$out/cuda.so"
+"$cc" -std=gnu11 -fPIC -shared -I"$root/src/runtime" -DTEST_CUDA_PROVIDER -DTEST_CUDA_SNAPSHOT "$fixture" -o "$out/cuda-snapshot.so"
+"$cc" -std=gnu11 -fPIC -shared -I"$root/src/runtime" -DTEST_VULKAN_PROVIDER "$fixture" -o "$out/vulkan.so"
+"$cc" -std=gnu11 -fPIC -shared -I"$root/src/runtime" -DTEST_CUDA_PROVIDER -DTEST_OMIT_REQUIRED "$fixture" -o "$out/cuda-incomplete.so"
+"$cc" -std=gnu11 -fPIC -shared -I"$root/src/runtime" -DTEST_VULKAN_PROVIDER -DTEST_PROVIDER_ABI=99 "$fixture" -o "$out/vulkan-wrong.so"
 "$cc" -std=gnu11 -O1 -ffunction-sections -fdata-sections \
   -DSIMPLE_RUNTIME_DYNLOAD_OWNER=1 -I"$root/src/runtime" -I"$root/src/runtime/platform" \
   -c "$root/src/runtime/runtime_native.c" -o "$out/native.o"
 "$cc" -std=gnu11 -O1 -ffunction-sections -fdata-sections \
   -I"$root/src/runtime" -I"$root/src/runtime/platform" \
   -c "$root/src/runtime/runtime_dynload.c" -o "$out/dynload.o"
+if [ "$snapshot_only" -eq 1 ]; then
+  set --
+  if [ "$(uname -s)" = Linux ]; then
+    set -- -DTEST_CUDA_PROBE_THREAD_FAILURE -Wl,--wrap=pthread_create
+  fi
+  "$cc" -std=gnu11 -DTEST_CUDA_SNAPSHOT_LOADER -I"$root/src/runtime" "$strip_flag" "$fixture" \
+    "$out/native.o" "$out/dynload.o" "$@" -lm -lpthread $dl_flag -o "$out/snapshot-check"
+  "$out/snapshot-check" "$out/cuda.so" legacy
+  "$out/snapshot-check" "$out/cuda-snapshot.so" snapshot
+  "$out/snapshot-check" "$out/missing-cuda.so" absent
+  "$out/snapshot-check" "$out/cuda-incomplete.so" rejected
+  exit 0
+fi
 set --
 if [ -n "${GPU_LOADER_NATIVE_ARCHIVE:-}" ]; then
   "$cc" -std=gnu11 -O1 -ffunction-sections -fdata-sections \
@@ -32,6 +48,7 @@ fi
 "$cc" -std=gnu11 -I"$root/src/runtime" "$strip_flag" "$fixture" \
   "$out/native.o" "$out/dynload.o" "$@" -lm -lpthread $dl_flag -o "$out/loader-check"
 "$out/loader-check" "$out/cuda.so" "$out/vulkan.so" good
+"$out/loader-check" "$out/cuda-snapshot.so" "$out/vulkan.so" snapshot
 "$out/loader-check" "$out/missing-cuda.so" "$out/missing-vulkan.so" absent
 "$out/loader-check" "$out/cuda-incomplete.so" "$out/vulkan-wrong.so" rejected
 if [ -n "${GPU_LOADER_BASELINE_ROOT:-}" ]; then

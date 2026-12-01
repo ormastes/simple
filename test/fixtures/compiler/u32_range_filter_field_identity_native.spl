@@ -1,0 +1,631 @@
+# DF-01. Exercise the real HIR field binding guard without loading the frontend.
+
+use compiler.common.dependency.visibility.{Visibility}
+use compiler.common.diagnostics.span.{Span}
+use compiler.hir.hir_definitions.{HirExpr, HirExprKind, HirField, HirStruct, HirParam, HirCallArg, HirInterpolation}
+use compiler.hir.hir_operators.{HirBinOp, HirUnaryOp}
+use compiler.hir.bracket_local_capture.{bracket_declared_capture, bracket_predicate_captures, bracket_capture_ids_match}
+use compiler.hir.hir_types.{SymbolTable, SymbolKind, ScopeKind, HirType, HirTypeKind, SymbolId, MethodResolution, CollectionBuiltinOperation}
+use compiler.semantics.perf_facts.u32_range_field_identity.{bind_local_u32_range_predicate}
+use compiler.semantics.perf_facts.column_field_identity.{bind_column_field_path, is_bound_column_field_path}
+use compiler.semantics.perf.collection_plan_field_uses.{
+    CollectionFieldUse, collection_plan_field_uses, collection_plan_stage_field_uses,
+    collection_plan_source_reads, collection_module_source_reads
+}
+use compiler.semantics.perf.collection_plan_analysis.{collect_collection_expr_plans_v1}
+use compiler.semantics.perf_facts.types.{CollectionOperationRegistry}
+use compiler.types.type_layout.{layoutattr_default_}
+use compiler.semantics.perf.collection_plan.{
+    CollectionPlanKind, CollectionPlanOrder, CollectionPlanNode,
+    admit_collection_bracket_chain, admit_collection_u32_range, validate_collection_plan, collection_plan_unproven_facts}
+
+fn bind_source(kind: HirExprKind) -> HirExpr:
+    val span = Span.empty()
+    HirExpr(kind: kind, has_type_: false, type_: HirType(kind: HirTypeKind.Unit, span: span), span: span)
+
+fn declared_u32(name: text, id: i64, volatile: bool, fixed: bool) -> HirField:
+    val span = Span.empty()
+    HirField(symbol: SymbolId(id: id), name: name,
+        type_: HirType(kind: HirTypeKind.Int(32, false), span: span),
+        has_default: false, default: bind_source(HirExprKind.NilLit),
+        visibility: Visibility.Public, is_public: true,
+        is_volatile: volatile, has_bits_attr: false, bits_width: 0,
+        has_fixed_address: fixed, fixed_address: 0, span: span)
+
+fn select_field(row: SymbolId, name: text) -> HirExpr:
+    bind_source(HirExprKind.Field(bind_source(HirExprKind.Var(row)), name, None))
+
+fn is_original_field(expression: HirExpr, name: text) -> bool:
+    if expression.has_type_: return false
+    match expression.kind:
+        case HirExprKind.Field(_, field, resolved): field == name and resolved.is_none()
+        case _: false
+
+fn range_condition(lower: HirExpr, upper: HirExpr, minimum: HirExpr) -> HirExpr:
+    val maximum = bind_source(HirExprKind.IntLit(4294967295, Some("u32")))
+    val from = bind_source(HirExprKind.Binary(HirBinOp.LtEq, minimum, lower))
+    val to = bind_source(HirExprKind.Binary(HirBinOp.LtEq, upper, maximum))
+    bind_source(HirExprKind.Binary(HirBinOp.And, from, to))
+
+fn bound_field(expression: HirExpr, field_id: i64) -> bool:
+    if not expression.has_type_: return false
+    match expression.type_.kind:
+        case HirTypeKind.Int(32, false):
+            match expression.kind:
+                case HirExprKind.Field(_, _, Some(resolved)): resolved.id == field_id
+                case _: false
+        case _: false
+
+fn preserved_comparisons(expression: HirExpr) -> bool:
+    match expression.kind:
+        case HirExprKind.Binary(HirBinOp.And, left, right):
+            match left.kind:
+                case HirExprKind.Binary(HirBinOp.LtEq, constant, accessed):
+                    if not bound_field(accessed, 21): return false
+                    match constant.kind:
+                        case HirExprKind.IntLit(12, Some("u32")): ()
+                        case _: return false
+                case _: return false
+            match right.kind:
+                case HirExprKind.Binary(HirBinOp.LtEq, accessed, constant):
+                    if not bound_field(accessed, 21): return false
+                    match constant.kind:
+                        case HirExprKind.IntLit(4294967295, Some("u32")): true
+                        case _: false
+                case _: false
+        case _: false
+
+fn range_record(owner: SymbolId, fields: [HirField]) -> HirStruct:
+    HirStruct(symbol: owner, name: "Row", type_params: [], fields: fields,
+        visibility: Visibility.Public, is_public: true, has_doc_comment: false,
+        doc_comment: "", span: Span.empty(), has_layout_attr: false,
+        layout_attr: layoutattr_default_(), has_platform_attr: false,
+        platform_has_error: false, platform_has_warning: false,
+        platform_diagnostic_message: "", platform_diagnostic_line: 0,
+        is_generic_template: false, has_specialization_of: false,
+        specialization_of: "", type_bindings: {})
+
+fn filter_call(row: SymbolId, owner: SymbolId, predicate: HirExpr,
+               captures: [SymbolId], param_name: text = "row", input: HirExpr? = None) -> HirExpr:
+    val span = Span.empty()
+    val row_type = HirType(kind: HirTypeKind.Named(owner, []), span: span)
+    val array_type = HirType(kind: HirTypeKind.Array(row_type, None), span: span)
+    val source = if input.?: input.unwrap() else:
+        HirExpr(kind: HirExprKind.Var(SymbolId(id: 30)), type_: array_type, has_type_: true, span: span)
+    val param = HirParam(symbol: row, name: param_name, type_: row_type, has_default: false,
+        default: bind_source(HirExprKind.NilLit), span: span, is_mutable: false)
+    val callback = bind_source(HirExprKind.Lambda([param], predicate, captures))
+    val arg = HirCallArg(has_name: false, name: "", value: callback, span: span)
+    HirExpr(kind: HirExprKind.MethodCall(source, "filter", [arg],
+        MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayFilter)),
+        has_type_: true, type_: array_type, span: span)
+
+fn check_plan(row: SymbolId, predicate: HirExpr, fields: [HirField]) -> i64:
+    val owner = SymbolId(id: 19)
+    val structs = {owner: range_record(owner, fields)}
+    val maybe_bound = bind_local_u32_range_predicate(predicate, row, fields)
+    if not maybe_bound.?: return 8
+    val body: HirExpr = maybe_bound.unwrap()
+    val expr = filter_call(row, owner, body, [])
+    match admit_collection_u32_range(expr, SymbolId(id: 40), "fixture-v1", structs):
+        case Ok(plan):
+            if plan.nodes.len() != 2: return 9
+            val filter: CollectionPlanNode = plan.nodes[1]
+            if filter.kind != CollectionPlanKind.Filter or filter.inputs.len() != 1 or filter.inputs[0] != 0:
+                return 10
+            if filter.facts.order != CollectionPlanOrder.PreservesInput or not filter.facts.callback_pure:
+                return 11
+            val pending = collection_plan_unproven_facts(filter)
+            if not pending.contains("prepared column binding") or not pending.contains("alias"):
+                return 12
+            if not filter.u32_range.?: return 13
+            var descriptor = filter.u32_range.unwrap()
+            if descriptor.record_symbol.id != 19 or descriptor.row_symbol.id != row.id or descriptor.field_symbol.id != 21:
+                return 14
+            if descriptor.minimum != 12u32 or descriptor.maximum != 0xffffffffu32:
+                return 15
+            descriptor.minimum = 13u32
+            var changed_filter = filter
+            changed_filter.u32_range = Some(descriptor)
+            var changed = plan
+            changed.nodes[1] = changed_filter
+            if validate_collection_plan(changed).is_ok(): return 16
+        case Err(reason):
+            print(reason)
+            return 17
+    if admit_collection_u32_range(filter_call(row, owner, predicate, []), SymbolId(id: 40), "fixture-v1", structs).is_ok():
+        return 18
+    if admit_collection_u32_range(filter_call(row, owner, body, [SymbolId(id: 71)]), SymbolId(id: 40), "fixture-v1", structs).is_ok():
+        return 19
+    val volatile_structs = {owner: range_record(owner, [declared_u32("points", 21, true, false)])}
+    if admit_collection_u32_range(expr, SymbolId(id: 40), "fixture-v1", volatile_structs).is_ok():
+        return 20
+    0
+
+fn column_param(row: SymbolId, name: text, owner: HirType) -> HirParam:
+    HirParam(symbol: row, name: name, type_: owner, has_default: false,
+        default: bind_source(HirExprKind.NilLit), span: Span.empty(), is_mutable: false)
+
+fn column_map(query: HirParam, body: HirExpr) -> HirExpr:
+    val span = body.span
+    val source_type = HirType(kind: HirTypeKind.Array(query.type_, None), span: span)
+    val receiver = HirExpr(kind: HirExprKind.Var(SymbolId(id: 303)), has_type_: true, type_: source_type, span: span)
+    val callback = bind_source(HirExprKind.Lambda([query], body, []))
+    val arg = HirCallArg(has_name: false, name: "", value: callback, span: span)
+    val output = HirType(kind: HirTypeKind.Array(body.type_, None), span: span)
+    HirExpr(kind: HirExprKind.MethodCall(receiver, "map", [arg],
+        MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayMap)),
+        has_type_: true, type_: output, span: span)
+
+fn check_composite_column(query: HirParam, records: Dict<SymbolId, HirStruct>) -> bool:
+    val projection = bind_column_field_path(select_field(query.symbol, "child"), query, records)
+    if projection.is_none(): return false
+    val body = projection.unwrap()
+    val map = column_map(query, body)
+    val analysis = collect_collection_expr_plans_v1(map, 40, CollectionOperationRegistry.new("fixture-v1"), records)
+    if analysis.plans.len() != 1 or analysis.plans[0].nodes.len() != 2: return false
+    val summary = collection_plan_field_uses(analysis.plans[0], records)
+    if not summary.is_ok(): return false
+    match summary.unwrap()[1]:
+        case CollectionFieldUse.Paths(reads, false, true):
+            reads.len() == 1 and reads[0].steps[0].member.id == 25
+        case _: false
+
+fn column_guard(row: SymbolId, fields: [HirField]) -> bool:
+    val owner_id = SymbolId(id: 19)
+    val nested_id = SymbolId(id: 24)
+    val owner = HirType(kind: HirTypeKind.Named(owner_id, []), span: Span.empty())
+    val query = column_param(row, ":collection-row:17", owner)
+    val ordinary = column_param(row, "row", owner)
+    val direct = select_field(row, "points")
+    val nested = bind_source(HirExprKind.Field(select_field(row, "child"), "points", None))
+    val original = {owner_id: range_record(owner_id, fields)}
+    if bind_column_field_path(direct, ordinary, original).?: return false
+    if bind_column_field_path(nested, query, original).?: return false
+    val bound = bind_column_field_path(direct, query, original)
+    if not bound.? or not bound_field(bound.unwrap(), 21): return false
+    if not is_bound_column_field_path(owner, query, bound.unwrap()) or
+            is_bound_column_field_path(owner, ordinary, bound.unwrap()) or not is_original_field(direct, "points"): return false
+    match direct.kind:
+        case HirExprKind.Field(base, _, _):
+            if base.has_type_: return false
+        case _: return false
+    var child = declared_u32("child", 25, false, false)
+    child.type_ = HirType(kind: HirTypeKind.Named(nested_id, []), span: Span.empty())
+    val records = {owner_id: range_record(owner_id, [child]),
+        nested_id: range_record(nested_id, [declared_u32("points", 26, false, false)])}
+    if not check_composite_column(query, records): return false
+    if bind_column_field_path(select_field(row, "child"), query, {owner_id: range_record(owner_id, [child])}).is_some():
+        return false
+    var nullable = declared_u32("nullable", 28, false, false)
+    val scalar_type = nullable.type_
+    nullable.type_ = HirType(kind: HirTypeKind.Optional(scalar_type), span: Span.empty())
+    val optional_column = bind_column_field_path(select_field(row, "nullable"), query,
+        {owner_id: range_record(owner_id, [nullable])})
+    if optional_column.is_none() or not is_bound_column_field_path(owner, query, optional_column.unwrap()):
+        return false
+    match optional_column.unwrap().type_.kind:
+        case HirTypeKind.Optional(_): pass
+        case _: return false
+    val path = bind_column_field_path(nested, query, records)
+    if not path.? or not bound_field(path.unwrap(), 26) or not is_bound_column_field_path(owner, query, path.unwrap()):
+        return false
+    val stale = {owner_id: range_record(owner_id, [child]),
+        nested_id: range_record(nested_id, [declared_u32("points", 27, false, false)])}
+    if bind_column_field_path(path.unwrap(), query, stale).?: return false
+    match path.unwrap().kind:
+        case HirExprKind.Field(base, _, _):
+            match base.kind:
+                case HirExprKind.Field(_, "child", Some(member)): member.id == 25
+                case _: false
+        case _: false
+
+fn check_wide_repeated_ranges(row: SymbolId, predicate: HirExpr) -> bool:
+    val owner = SymbolId(id: 19)
+    var fields: [HirField] = []
+    for i in 0..128:
+        fields.push(declared_u32("member_{i}", 100 + i, false, false))
+    fields.push(declared_u32("points", 21, false, false))
+    val inner = filter_call(row, owner, predicate, [], ":collection-row:10")
+    match inner.kind:
+        case HirExprKind.MethodCall(_, method, args, resolution):
+            val outer = HirExpr(kind: HirExprKind.MethodCall(inner, method, args, resolution),
+                has_type_: true, type_: inner.type_, span: inner.span)
+            val analysis = collect_collection_expr_plans_v1(outer, 40, CollectionOperationRegistry.new("fixture-v1"),
+                {owner: range_record(owner, fields)})
+            if analysis.plans.len() != 3: return false
+            for i in 0..2:
+                val nodes = analysis.plans[i].nodes
+                if nodes.len() != 2 or not nodes[1].u32_range.?: return false
+                if nodes[1].u32_range.unwrap().field_symbol.id != 21: return false
+            if analysis.plans[2].nodes.len() != 3: return false
+        case _: return false
+    fields.push(declared_u32("member_0", 101, false, false))
+    if not admit_collection_u32_range(inner, SymbolId(id: 40), "fixture-v1", {owner: range_record(owner, fields)}).is_ok(): return false
+    fields.push(declared_u32("other", 21, false, false))
+    if admit_collection_u32_range(inner, SymbolId(id: 40), "fixture-v1", {owner: range_record(owner, fields)}).is_ok(): return false
+    fields.pop()
+    fields.push(declared_u32("points", 500, false, false))
+    not admit_collection_u32_range(inner, SymbolId(id: 40), "fixture-v1", {owner: range_record(owner, fields)}).is_ok()
+
+fn check_collected_bracket(row: SymbolId, predicate: HirExpr, fields: [HirField]) -> bool:
+    val span = Span.empty()
+    val owner = SymbolId(id: 19)
+    val source = filter_call(row, owner, predicate, [], ":collection-row:10")
+    val row_type = HirType(kind: HirTypeKind.Named(owner, []), span: span)
+    val param = column_param(SymbolId(id: 41), ":collection-row:50", row_type)
+    val structs = {owner: range_record(owner, fields)}
+    val body = bind_column_field_path(select_field(param.symbol, "rank"), param, structs)
+    if not body.?: return false
+    val callback = bind_source(HirExprKind.Lambda([param], body.unwrap(), []))
+    val args = [HirCallArg(has_name: false, name: "", value: callback, span: span)]
+    val output = HirType(kind: HirTypeKind.Array(body.unwrap().type_, None), span: span)
+    val chain = HirExpr(kind: HirExprKind.MethodCall(source, "map", args,
+        MethodResolution.BuiltinCollection(CollectionBuiltinOperation.ArrayMap)), has_type_: true, type_: output, span: span)
+    val analysis = collect_collection_expr_plans_v1(chain, 40, CollectionOperationRegistry.new("fixture-v1"),
+        structs)
+    if analysis.plans.len() != 2: return false
+    val recipe = analysis.plans[0]
+    val logical = analysis.plans[1]
+    if recipe.nodes.len() != 2 or not recipe.nodes[1].u32_range.?: return false
+    if logical.nodes.len() != 3 or logical.nodes[1].kind != CollectionPlanKind.Filter or logical.nodes[2].kind != CollectionPlanKind.Map: return false
+    if logical.nodes[2].inputs[0] != 1 or logical.nodes[2].facts.callback_pure or not logical.nodes[2].facts.effects.unknown: return false
+    val summary = collection_plan_field_uses(logical, {owner: range_record(owner, fields)})
+    if not summary.is_ok(): return false
+    val stages = summary.unwrap()
+    match stages[1]:
+        case CollectionFieldUse.Paths(reads, true, false):
+            if reads.len() != 2 or reads[0].steps[0].member.id != 21 or reads[1].steps[0].name != "points": return false
+        case _: return false
+    match stages[2]:
+        case CollectionFieldUse.Paths(reads, false, false):
+            if reads.len() != 1 or reads[0].steps[0].owner.id != owner.id or reads[0].steps[0].member.id != 22: return false
+        case _: return false
+    match collection_plan_stage_field_uses(logical, 2, structs):
+        case Ok(CollectionFieldUse.Paths(reads, false, false)):
+            if reads.len() != 1 or reads[0].steps[0].owner.id != owner.id or reads[0].steps[0].member.id != 22: return false
+        case _: return false
+    if collection_plan_stage_field_uses(logical, 3, structs).unwrap_err() !=
+            "collection-field-use-stage-out-of-bounds": return false
+    val source_reads = collection_plan_source_reads(logical, structs)
+    if not source_reads.is_ok(): return false
+    match source_reads.unwrap():
+        case CollectionFieldUse.Paths(reads, false, false):
+            if reads.len() != 2 or reads[0].steps[0].member.id != 21 or reads[1].steps[0].member.id != 22: return false
+        case _: return false
+    val filter_reads = collection_plan_source_reads(recipe, structs)
+    if not filter_reads.is_ok(): return false
+    match filter_reads.unwrap():
+        case CollectionFieldUse.Paths(reads, true, false):
+            if reads.len() != 1 or reads[0].steps[0].member.id != 21: return false
+        case _: return false
+    val module_reads = collection_module_source_reads([recipe, logical], structs)
+    if module_reads.len() != 2 or not module_reads.has(0) or not module_reads.has(1): return false
+    val stale_records = {owner: range_record(owner, [declared_u32("rank", 99, false, false)])}
+    val stale = collection_plan_field_uses(logical, stale_records)
+    if not stale.is_ok(): return false
+    match stale.unwrap()[2]:
+        case CollectionFieldUse.Unknown: ()
+        case _: return false
+    if collection_module_source_reads([logical], stale_records).len() != 0: return false
+    val repeated = collection_plan_field_uses(logical, {owner: range_record(owner,
+        [declared_u32("points", 21, false, false), declared_u32("rank", 22, false, false), declared_u32("rank", 23, false, false)])})
+    if not repeated.is_ok(): return false
+    match repeated.unwrap()[1]:
+        case CollectionFieldUse.Unknown: ()
+        case _: return false
+    return logical.nodes[2].facts.order == CollectionPlanOrder.PreservesInput and validate_collection_plan(logical).is_ok()
+
+fn capture_scope_guard() -> bool:
+    val span = Span.empty()
+    val scalar = HirType(kind: HirTypeKind.Int(32, true), span: span)
+    var symbols = SymbolTable.new()
+    val global_limit = symbols.define("outer", SymbolKind.Variable, Some(scalar), span, Visibility.Private, false, nil)
+    symbols.push_scope(ScopeKind.Function)
+    val wide_type = HirType(kind: HirTypeKind.Int(64, true), span: span)
+    val wide_limit = symbols.define("wide", SymbolKind.Variable, Some(wide_type), span, Visibility.Private, false, nil)
+    val minimum = symbols.define("minimum", SymbolKind.Variable, Some(scalar), span, Visibility.Private, false, nil)
+    val mutable_limit = symbols.define("mutable_limit", SymbolKind.Variable, Some(scalar), span, Visibility.Private, true, nil)
+    val argument = symbols.define("argument", SymbolKind.Parameter, Some(scalar), span, Visibility.Private, false, nil)
+    val mutable_argument = symbols.define("mutable_argument", SymbolKind.Parameter, Some(scalar), span, Visibility.Private, true, nil)
+    symbols.push_scope(ScopeKind.Function)
+    val owner = HirType(kind: HirTypeKind.Named(SymbolId(id: 19), []), span: span)
+    val row = symbols.define(":collection-row:50", SymbolKind.Parameter, Some(owner), span, Visibility.Private, false, nil)
+    symbols.pop_scope()
+    val param = column_param(row, ":collection-row:50", owner)
+    var field = select_field(row, "age")
+    field.type_ = scalar
+    field.has_type_ = true
+    for symbol in [minimum, mutable_limit, argument, mutable_argument, global_limit]:
+        val reference = bind_source(HirExprKind.Var(symbol))
+        val compare = bind_source(HirExprKind.Binary(HirBinOp.GtEq, field, reference))
+        val bound = bracket_declared_capture(compare, param, symbols)
+        if symbol.id == minimum.id or symbol.id == argument.id:
+            if bound.is_none(): return false
+            if bound.unwrap().symbol.id != symbol.id: return false
+        elif bound.is_some():
+            return false
+        if bracket_declared_capture(compare, column_param(row, "row", owner), symbols).?: return false
+        val opaque = bind_source(HirExprKind.Call(reference, [], []))
+        if bracket_declared_capture(bind_source(HirExprKind.Binary(HirBinOp.GtEq, field, opaque)), param, symbols).?: return false
+    val low = bind_source(HirExprKind.Binary(HirBinOp.GtEq, field, bind_source(HirExprKind.Var(minimum))))
+    val high = bind_source(HirExprKind.Binary(HirBinOp.LtEq, field, bind_source(HirExprKind.Var(argument))))
+    val repeat_low = bind_source(HirExprKind.Binary(HirBinOp.Or, high, low))
+    val compound = bind_source(HirExprKind.Binary(HirBinOp.And, low, repeat_low))
+    val selection = bracket_predicate_captures(compound, param, Some(symbols))
+    if selection.is_none(): return false
+    val ordered = selection.unwrap()
+    if not bracket_capture_ids_match(ordered, [minimum, argument]): return false
+    if bracket_capture_ids_match(ordered, [argument, minimum]): return false
+    val profile = select_field(row, "profile")
+    val nested = HirExpr(kind: HirExprKind.Field(profile, "score", None), has_type_: true, type_: wide_type, span: span)
+    val score = bind_source(HirExprKind.Binary(HirBinOp.Gt, nested, bind_source(HirExprKind.Var(wide_limit))))
+    val mixed = bind_source(HirExprKind.Binary(HirBinOp.And, low, score))
+    val multi = bracket_predicate_captures(mixed, param, Some(symbols))
+    if multi.is_none() or not bracket_capture_ids_match(multi.unwrap(), [minimum, wide_limit]): return false
+    val reused = bind_source(HirExprKind.Binary(HirBinOp.Gt, nested, bind_source(HirExprKind.Var(minimum))))
+    val conflict = bind_source(HirExprKind.Binary(HirBinOp.And, low, reused))
+    if bracket_predicate_captures(conflict, param).is_some(): return false
+    for invalid in [wide_limit, mutable_limit, global_limit]:
+        val upper = bind_source(HirExprKind.Binary(HirBinOp.LtEq, field, bind_source(HirExprKind.Var(invalid))))
+        val rejected = bind_source(HirExprKind.Binary(HirBinOp.And, low, upper))
+        if bracket_predicate_captures(rejected, param, Some(symbols)).is_some(): return false
+    true
+
+fn check_nested_decimal_predicate() -> bool:
+    val span = Span.empty()
+    val owner = SymbolId(id: 181)
+    val profile = SymbolId(id: 182)
+    val row = SymbolId(id: 183)
+    var nested = declared_u32("profile", 184, false, false)
+    nested.type_ = HirType(kind: HirTypeKind.Named(profile, []), span: span)
+    var score = declared_u32("score", 185, false, false)
+    score.type_ = HirType(kind: HirTypeKind.Float(64), span: span)
+    val records = {owner: range_record(owner, [nested]), profile: range_record(profile, [score])}
+    val binder = column_param(row, ":collection-row:183", HirType(kind: HirTypeKind.Named(owner, []), span: span))
+    val path = bind_source(HirExprKind.Field(select_field(row, "profile"), "score", None))
+    val field = bind_column_field_path(path, binder, records).unwrap()
+    val threshold = bind_source(HirExprKind.Cast(bind_source(HirExprKind.FloatLexeme("1.25", None)), score.type_))
+    val predicate = bind_source(HirExprKind.Binary(HirBinOp.GtEq, field, threshold))
+    val query = filter_call(row, owner, predicate, [], binder.name)
+    val plan = admit_collection_bracket_chain(query, SymbolId(id: 180), "nested-decimal-v1", records).unwrap()
+    match collection_plan_stage_field_uses(plan, 1, records).unwrap():
+        case CollectionFieldUse.Paths(reads, true, false):
+            if reads.len() != 1 or reads[0].steps.len() != 2: return false
+            if reads[0].steps[0].member.id != nested.symbol.id or reads[0].steps[1].member.id != score.symbol.id: return false
+        case _: return false
+    val negative = bind_source(HirExprKind.Unary(HirUnaryOp.Neg, threshold))
+    val signed = bind_source(HirExprKind.Binary(HirBinOp.Lt, negative, field))
+    if admit_collection_bracket_chain(filter_call(row, owner, signed, [], binder.name),
+            SymbolId(id: 180), "signed-decimal-v1", records).is_err(): return false
+    val unsigned_type = HirType(kind: HirTypeKind.Int(32, false), span: span)
+    val unsigned = bind_source(HirExprKind.Cast(bind_source(HirExprKind.IntLit(1, None)), unsigned_type))
+    for refused in [unsigned, field]:
+        val negated = bind_source(HirExprKind.Unary(HirUnaryOp.Neg, refused))
+        val check = bind_source(HirExprKind.Binary(HirBinOp.Gt, field, negated))
+        if bracket_predicate_captures(check, binder).is_some(): return false
+    val other = bind_source(HirExprKind.Cast(bind_source(HirExprKind.Var(SymbolId(id: 186))), score.type_))
+    val opaque = bind_source(HirExprKind.Binary(HirBinOp.GtEq, field, other))
+    bracket_predicate_captures(opaque, binder).is_none()
+
+fn check_optional_bool_default() -> bool:
+    val span = Span.empty()
+    val owner = SymbolId(id: 190)
+    val row = SymbolId(id: 191)
+    val boolean = HirType(kind: HirTypeKind.Bool, span: span)
+    var active = declared_u32("active", 192, false, false)
+    active.type_ = HirType(kind: HirTypeKind.Optional(boolean), span: span)
+    val records = {owner: range_record(owner, [active])}
+    val binder = column_param(row, ":collection-row:191", HirType(kind: HirTypeKind.Named(owner, []), span: span))
+    val field = bind_column_field_path(select_field(row, "active"), binder, records).unwrap()
+    val body = HirExpr(kind: HirExprKind.NullCoalesce(field, bind_source(HirExprKind.BoolLit(false))),
+        has_type_: true, type_: boolean, span: span)
+    val call = filter_call(row, owner, body, [], binder.name)
+    val plan = admit_collection_bracket_chain(call, SymbolId(id: 193), "optional-bool-v1", records).unwrap()
+    match collection_plan_stage_field_uses(plan, 1, records).unwrap():
+        case CollectionFieldUse.Paths(reads, true, _):
+            if reads.len() != 1 or reads[0].steps.len() != 1 or reads[0].steps[0].member.id != active.symbol.id: return false
+        case _: return false
+    val literal = bind_source(HirExprKind.BoolLit(false))
+    val equal = bind_source(HirExprKind.Binary(HirBinOp.Eq, body, literal))
+    if admit_collection_bracket_chain(filter_call(row, owner, equal, [], binder.name),
+            SymbolId(id: 193), "optional-bool-v1", records).is_err(): return false
+    for invalid in [bind_source(HirExprKind.Binary(HirBinOp.Lt, literal, literal)),
+            bind_source(HirExprKind.Binary(HirBinOp.Eq, literal, bind_source(HirExprKind.IntLit(0, None))))]:
+        if bracket_predicate_captures(invalid, binder).is_some(): return false
+        if admit_collection_bracket_chain(filter_call(row, owner, invalid, [], binder.name),
+                SymbolId(id: 193), "optional-bool-v1", records).is_ok(): return false
+    val computed = HirExpr(kind: HirExprKind.NullCoalesce(field, bind_source(HirExprKind.Var(SymbolId(id: 194)))),
+        has_type_: true, type_: boolean, span: span)
+    bracket_predicate_captures(computed, binder).is_none()
+
+fn check_interpolated_field_comparison() -> bool:
+    val span = Span.empty()
+    val row = SymbolId(id: 211)
+    val owner = SymbolId(id: 212)
+    val text_type = HirType(kind: HirTypeKind.Str, span: span)
+    var name = declared_u32("name", 213, false, false)
+    name.type_ = text_type
+    var alias = declared_u32("alias", 214, false, false)
+    alias.type_ = HirType(kind: HirTypeKind.Optional(text_type), span: span)
+    val records = {owner: range_record(owner, [name, alias])}
+    val binder = column_param(row, ":collection-row:211", HirType(kind: HirTypeKind.Named(owner, []), span: span))
+    val field = bind_column_field_path(select_field(row, "name"), binder, records).unwrap()
+    val optional = bind_column_field_path(select_field(row, "alias"), binder, records).unwrap()
+    val literal = bind_source(HirExprKind.StringLit("value", None))
+    val part = HirInterpolation(expr: field, has_format: false, format: "", span: span)
+    val interpolated = bind_source(HirExprKind.StringLit(r"{row.name}", Some([part])))
+    val good = bind_source(HirExprKind.Binary(HirBinOp.Eq, field, literal))
+    val site = SymbolId(id: 215)
+    if admit_collection_bracket_chain(filter_call(row, owner, good, [], binder.name), site, "literal-field-v1", records).is_err(): return false
+    val hidden_operand = bind_source(HirExprKind.Binary(HirBinOp.Eq, field, interpolated))
+    val fallback = HirExpr(kind: HirExprKind.NullCoalesce(optional, interpolated), has_type_: true, type_: text_type, span: span)
+    val hidden_default = bind_source(HirExprKind.Binary(HirBinOp.NotEq, fallback, literal))
+    for predicate in [hidden_operand, hidden_default]:
+        if bracket_predicate_captures(predicate, binder).is_some(): return false
+        val call = filter_call(row, owner, predicate, [], binder.name)
+        if admit_collection_bracket_chain(call, site, "interpolated-field-v1", records).is_ok(): return false
+    true
+
+fn check_optional_u32_default() -> bool:
+    val span = Span.empty()
+    val owner = SymbolId(id: 220)
+    val row = SymbolId(id: 221)
+    var score = declared_u32("score", 222, false, false)
+    val payload = score.type_
+    score.type_ = HirType(kind: HirTypeKind.Optional(payload), span: span)
+    val records = {owner: range_record(owner, [score])}
+    val binder = column_param(row, ":collection-row:221", HirType(kind: HirTypeKind.Named(owner, []), span: span))
+    val field = bind_column_field_path(select_field(row, "score"), binder, records).unwrap()
+    val zero = bind_source(HirExprKind.IntLit(0, Some("u32")))
+    val cast_zero = bind_source(HirExprKind.Cast(bind_source(HirExprKind.IntLit(0, None)), payload))
+    for fallback in [zero, cast_zero]:
+        val value = HirExpr(kind: HirExprKind.NullCoalesce(field, fallback), has_type_: true, type_: payload, span: span)
+        val predicate = bind_source(HirExprKind.Binary(HirBinOp.Eq, value, zero))
+        val plan = admit_collection_bracket_chain(filter_call(row, owner, predicate, [], binder.name),
+            SymbolId(id: 223), "optional-u32-default", records).unwrap()
+        match collection_plan_stage_field_uses(plan, 1, records).unwrap():
+            case CollectionFieldUse.Paths(reads, true, true):
+                if reads.len() != 1 or reads[0].steps[0].member.id != 222: return false
+            case _: return false
+    for fallback in [bind_source(HirExprKind.IntLit(0, Some("u16"))),
+            bind_source(HirExprKind.IntLit(4294967296, Some("u32"))), select_field(row, "unknown")]:
+        val value = HirExpr(kind: HirExprKind.NullCoalesce(field, fallback), has_type_: true, type_: payload, span: span)
+        if bracket_predicate_captures(bind_source(HirExprKind.Binary(HirBinOp.Eq, value, zero)), binder).is_some(): return false
+    true
+
+fn check_character_comparison() -> bool:
+    val span = Span.empty()
+    val owner = SymbolId(id: 200)
+    val row = SymbolId(id: 201)
+    var first = declared_u32("first", 202, false, false)
+    var last = declared_u32("last", 203, false, false)
+    first.type_ = HirType(kind: HirTypeKind.Char, span: span)
+    last.type_ = first.type_
+    val records = {owner: range_record(owner, [first, last])}
+    val binder = column_param(row, ":collection-row:201", HirType(kind: HirTypeKind.Named(owner, []), span: span))
+    val left = bind_column_field_path(select_field(row, "first"), binder, records).unwrap()
+    val right = bind_column_field_path(select_field(row, "last"), binder, records).unwrap()
+    if not is_bound_column_field_path(binder.type_, binder, left): return false
+    var nullable = declared_u32("initial", 205, false, false)
+    nullable.type_ = HirType(kind: HirTypeKind.Optional(first.type_), span: span)
+    val nullable_layout = {owner: range_record(owner, [nullable])}
+    val selected = bind_column_field_path(select_field(row, "initial"), binder, nullable_layout)
+    if not selected.?: return false
+    val projected = selected.unwrap()
+    match projected.type_.kind:
+        case HirTypeKind.Optional(inner):
+            if inner.kind != HirTypeKind.Char: return false
+        case _: return false
+    if not is_bound_column_field_path(binder.type_, binder, projected): return false
+    val mapped = admit_collection_bracket_chain(column_map(binder, projected), SymbolId(id: 206),
+        "optional-character-projection-v1", nullable_layout).unwrap()
+    match collection_plan_stage_field_uses(mapped, 1, nullable_layout).unwrap():
+        case CollectionFieldUse.Paths(fields, false, true):
+            if fields.len() != 1 or fields[0].steps[0].member.id != 205: return false
+        case _: return false
+    val unequal = bind_source(HirExprKind.Binary(HirBinOp.NotEq, left, right))
+    val plan = admit_collection_bracket_chain(filter_call(row, owner, unequal, [], binder.name),
+        SymbolId(id: 204), "character-comparison-v1", records).unwrap()
+    match collection_plan_stage_field_uses(plan, 1, records).unwrap():
+        case CollectionFieldUse.Paths(fields, true, false):
+            if fields.len() != 2 or fields[0].steps[0].member.id != 202 or fields[1].steps[0].member.id != 203: return false
+        case _: return false
+    val text_value = bind_source(HirExprKind.StringLit("x", None))
+    val invalid = bind_source(HirExprKind.Binary(HirBinOp.Eq, left, text_value))
+    bracket_predicate_captures(invalid, binder).is_none()
+
+fn check_array_field_projection() -> bool:
+    val owner = SymbolId(id: 231)
+    var children = declared_u32("children", 232, false, false)
+    val element = children.type_
+    children.type_ = HirType(kind: HirTypeKind.Array(element, None), span: Span.empty())
+    val structs = {owner: range_record(owner, [children])}
+    val row = column_param(SymbolId(id: 234), ":collection-row:234", HirType(kind: HirTypeKind.Named(owner, []), span: Span.empty()))
+    val selected = bind_column_field_path(select_field(row.symbol, "children"), row, structs)
+    if not selected.?: return false
+    val projection = column_map(row, selected.unwrap())
+    val plan = admit_collection_bracket_chain(projection, SymbolId(id: 233), "array-column-v1", structs).unwrap()
+    match collection_plan_stage_field_uses(plan, 1, structs).unwrap():
+        case CollectionFieldUse.Paths(fields, false, true):
+            if fields.len() != 1 or fields[0].steps[0].member.id != 232: return false
+            match fields[0].steps[0].type_.kind:
+                case HirTypeKind.Array(inner, None): inner.kind == HirTypeKind.Int(32, false)
+                case _: false
+        case _: false
+
+fn check_nullable_array_column() -> bool:
+    val span = Span.empty()
+    val owner = SymbolId(id: 310)
+    val row = column_param(SymbolId(id: 311), ":collection-row:311", HirType(kind: HirTypeKind.Named(owner, []), span: span))
+    var field = declared_u32("aliases", 312, false, false)
+    val text_type = HirType(kind: HirTypeKind.Str, span: span)
+    val optional_text = HirType(kind: HirTypeKind.Optional(text_type), span: span)
+    field.type_ = HirType(kind: HirTypeKind.Array(optional_text, None), span: span)
+    val records = {owner: range_record(owner, [field])}
+    val selected = bind_column_field_path(select_field(row.symbol, "aliases"), row, records)
+    if not selected.?: return false
+    val mapped = admit_collection_bracket_chain(column_map(row, selected.unwrap()), SymbolId(id: 313), "nullable-array-column", records)
+    if not mapped.is_ok(): return false
+    match collection_plan_stage_field_uses(mapped.unwrap(), 1, records).unwrap():
+        case CollectionFieldUse.Paths(paths, false, true):
+            if paths.len() != 1 or paths[0].steps[0].member.id != 312: return false
+        case _: return false
+    var malformed = declared_u32("aliases", 314, false, false)
+    malformed.type_ = HirType(kind: HirTypeKind.Array(HirType(kind: HirTypeKind.Optional(row.type_), span: span), None), span: span)
+    bind_column_field_path(select_field(row.symbol, "aliases"), row, {owner: range_record(owner, [malformed])}).is_none()
+
+fn main() -> i64:
+    if not check_nullable_array_column(): return 87
+    if not check_array_field_projection(): return 86
+    if not check_optional_u32_default(): return 85
+    if not check_interpolated_field_comparison(): return 80
+    if not check_character_comparison(): return 79
+    if not check_optional_bool_default(): return 78
+    if not check_nested_decimal_predicate(): return 77
+    if not capture_scope_guard(): return 72
+    val row = SymbolId(id: 10)
+    val points = select_field(row, "points")
+    val low = bind_source(HirExprKind.IntLit(12, Some("u32")))
+    val valid = range_condition(points, points, low)
+    val fields = [declared_u32("points", 21, false, false), declared_u32("rank", 22, false, false)]
+    if not column_guard(row, fields): return 70
+    if val bound = bind_local_u32_range_predicate(valid, row, fields):
+        if not check_wide_repeated_ranges(row, bound): return 73
+        if not preserved_comparisons(bound): return 1
+        if not check_collected_bracket(row, bound, fields): return 71
+    else:
+        return 2
+    if not is_original_field(points, "points"): return 41
+    val left = select_field(row, "points")
+    val right = select_field(row, "rank")
+    val different_field = range_condition(left, right, low)
+    val points_duplicate = declared_u32("points", 23, false, false)
+    if bind_local_u32_range_predicate(valid, row, [fields[0], points_duplicate]).?: return 81
+    val id_collision = declared_u32("rank", 21, false, false)
+    if bind_local_u32_range_predicate(valid, row, [id_collision, fields[0]]).?: return 82
+    if bind_local_u32_range_predicate(different_field, row, [fields[0], id_collision]).?: return 83
+    if not is_original_field(points, "points"): return 84
+    if bind_local_u32_range_predicate(different_field, row, fields).?: return 3
+    if not is_original_field(left, "points") or not is_original_field(right, "rank"): return 42
+    if bind_local_u32_range_predicate(valid, SymbolId(id: 99), fields).?: return 4
+    if bind_local_u32_range_predicate(valid, row, [declared_u32("points", 21, true, false)]).?: return 5
+    if bind_local_u32_range_predicate(valid, row, [declared_u32("points", 21, false, true)]).?: return 6
+    val implicit_signed = bind_source(HirExprKind.IntLit(12, None))
+    if bind_local_u32_range_predicate(range_condition(points, points, implicit_signed), row, fields).?: return 7
+    val u32_type = HirType(kind: HirTypeKind.Int(32, false), span: Span.empty())
+    val source_bound = bind_source(HirExprKind.Cast(implicit_signed, u32_type))
+    val source_result = check_plan(row, range_condition(points, points, source_bound), fields)
+    if source_result != 0: return source_result
+    val overflowing = bind_source(HirExprKind.IntLit(4294967296, None))
+    val wrapped = bind_source(HirExprKind.Cast(overflowing, u32_type))
+    if bind_local_u32_range_predicate(range_condition(points, points, wrapped), row, fields).?: return 43
+    val runtime_cast = bind_source(HirExprKind.Cast(points, u32_type))
+    if bind_local_u32_range_predicate(range_condition(points, points, runtime_cast), row, fields).?: return 44
+    val other_type = HirType(kind: HirTypeKind.Int(32, true), span: Span.empty())
+    val other_cast = bind_source(HirExprKind.Cast(implicit_signed, other_type))
+    if bind_local_u32_range_predicate(range_condition(points, points, other_cast), row, fields).?: return 45
+    val result = check_plan(row, valid, fields)
+    if result != 0: return result
+    print("PASS typed U32 range identity and logical CollectionPlan admission")
+    0

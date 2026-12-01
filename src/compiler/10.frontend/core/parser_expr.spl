@@ -51,6 +51,7 @@ use compiler.core.ast.{expr_int_lit, expr_float_lit, expr_string_lit}
 use compiler.core.ast.{expr_bool_lit, expr_nil_lit, expr_ident}
 use compiler.core.ast.{expr_binary, expr_unary, expr_call, expr_call_named, expr_index}
 use compiler.core.ast.{expr_field_access, expr_method_call, expr_method_call_named, expr_array_lit}
+use compiler.core.ast.{expr_tuple}
 use compiler.core.ast.{expr_optional_chain}
 use compiler.core.ast.{expr_struct_lit}
 use compiler.frontend.core.ast_expr.{expr_set_call_type_args}
@@ -145,6 +146,163 @@ fn validate_bracket_expr(eid: i64, context: text) -> bool:
         parser_error(context + " cannot be an assignment, comparison, or logical expression inside []")
         return false
     true
+
+# A bracket gets its own implicit row binder. The colon in the synthetic
+# name cannot be spelled in an identifier, including a backtick identifier.
+fn query_row_name(start: i64) -> text:
+    ":collection-row:" + start.to_text()
+
+fn parse_bracket_operand(row_start: i64) -> (i64, bool):
+    val previous_row = expr_nest_state.query_row_start
+    val previous_used_row = expr_nest_state.query_used_row
+    expr_nest_state.query_row_start = row_start
+    expr_nest_state.query_used_row = false
+    val operand = parse_expr()
+    val used_row = expr_nest_state.query_used_row
+    expr_nest_state.query_row_start = previous_row
+    expr_nest_state.query_used_row = previous_used_row
+    (operand, used_row)
+
+fn is_query_field_path(operand: i64, row: text) -> bool:
+    var node = operand
+    if node < 0 or expr_get_tag(node) != 11: return false
+    while node >= 0 and expr_get_tag(node) == 11:
+        node = expr_get_left(node)
+    node >= 0 and expr_get_tag(node) == 6 and expr_get_str(node) == row
+
+# A generated filter lambda returns a Bool. Preserve the condition meaning
+# of postfix .? without changing its payload-or-nil meaning inside a value.
+fn query_presence_leaf(node: i64, row: text) -> i64:
+    val field = expr_get_left(node)
+    if not is_query_field_path(field, row): return node
+    val span = expr_get_span(node)
+    expr_binary(TOK_NEQ, field, expr_nil_lit(span), span)
+
+fn query_filter_condition(root: i64, row: text) -> i64:
+    val root_tag = expr_get_tag(root)
+    if root_tag == EXPR_EXISTS_CHECK: return query_presence_leaf(root, row)
+    if root_tag != EXPR_UNARY and root_tag != EXPR_BINARY: return root
+    val root_op = expr_get_int(root)
+    if root_op != TOK_AND and root_op != TOK_OR and root_op != TOK_NOT: return root
+    var work = [root]
+    var parents: [i64] = []
+    var changed: Dict<i64, i64> = {}
+    while work.len() > 0:
+        val node = work.pop().unwrap()
+        val tag = expr_get_tag(node)
+        if tag == EXPR_EXISTS_CHECK:
+            val predicate = query_presence_leaf(node, row)
+            if predicate != node: changed[node] = predicate
+        elif tag == EXPR_BINARY:
+            val op = expr_get_int(node)
+            if op == TOK_AND or op == TOK_OR:
+                parents.push(node)
+                work.push(expr_get_right(node))
+                work.push(expr_get_left(node))
+        elif tag == EXPR_UNARY and expr_get_int(node) == TOK_NOT:
+            parents.push(node)
+            work.push(expr_get_left(node))
+    if changed.len() == 0: return root
+    while parents.len() > 0:
+        val node = parents.pop().unwrap()
+        val left = expr_get_left(node)
+        if expr_get_tag(node) == EXPR_UNARY:
+            if changed.has(left):
+                changed[node] = expr_unary(TOK_NOT, changed[left], expr_get_span(node))
+        else:
+            val right = expr_get_right(node)
+            if changed.has(left) or changed.has(right):
+                changed[node] = expr_binary(expr_get_int(node), changed.get(left) ?? left,
+                    changed.get(right) ?? right, expr_get_span(node))
+    changed.get(root) ?? root
+
+fn parse_query_projection(first: i64, row_start: i64, row: text) -> [i64]:
+    if not is_query_field_path(first, row):
+        parser_error("collection projection requires a field path before ','")
+        return []
+    var fields: [i64] = [first]
+    var output_names: Dict<text, bool> = {}
+    output_names[expr_get_str(first)] = true
+    while par_kind_get() == 160:
+        parser_advance()
+        if par_kind_get() == 145:
+            break
+        val selector = parse_bracket_operand(row_start)
+        if not selector.1 or not is_query_field_path(selector.0, row):
+            parser_error("collection projection requires a field path after ','")
+            return []
+        val name = expr_get_str(selector.0)
+        if output_names.has(name):
+            parser_error("duplicate collection projection field '" + name + "'")
+            return []
+        output_names[name] = true
+        fields.push(selector.0)
+    if fields.len() < 2:
+        parser_error("collection projection requires at least two field paths")
+        return []
+    fields
+
+fn parse_bracket_tail(base: i64, reject_unit_suffix: bool) -> i64:
+    val row_start = lex_token_start_get()
+    parser_advance()
+    if par_kind_get() == 161:
+        parser_advance()
+        val end_idx = if par_kind_get() == 145: expr_int_lit(-1, 0) else: parse_expr()
+        if not validate_bracket_expr(end_idx, "slice end"): return base
+        parser_expect(145)
+        return expr_slice(base, expr_int_lit(0, 0), end_idx, 0)
+    val parsed = parse_bracket_operand(row_start)
+    val operand = parsed.0
+    if parsed.1:
+        if par_kind_get() == 161 or operand < 0 or expr_get_tag(operand) == 23 or expr_get_tag(operand) == 24:
+            parser_error("collection query bracket requires a field path or Boolean predicate")
+            return base
+        val query_row = query_row_name(row_start)
+        var fields: [i64] = []
+        if par_kind_get() == 160:
+            fields = parse_query_projection(operand, row_start, query_row)
+            if fields.len() == 0: return base
+        if reject_unit_suffix:
+            parser_expect_close_no_unit_suffix(145)
+        else:
+            parser_expect(145)
+        val query_span = parser_postfix_span_from(base)
+        val method = if fields.len() != 0: ":collection:project" else:
+            if is_query_field_path(operand, query_row): ":collection:column" else: ":collection:filter"
+        # The tuple transports selector expressions to HIR. It is not the projected type.
+        val body = if fields.len() != 0: expr_tuple(fields, query_span)
+            elif method == ":collection:filter": query_filter_condition(operand, query_row)
+            else: operand
+        val binder = expr_ident(query_row, query_span)
+        val operation = expr_lambda([binder], [body], query_span)
+        return expr_method_call(base, method, [operation], query_span)
+    if par_kind_get() == 161:
+        if not validate_bracket_expr(operand, "slice start"): return base
+        parser_advance()
+        val end_idx = if par_kind_get() == 145: expr_int_lit(-1, 0) else: parse_expr()
+        if not validate_bracket_expr(end_idx, "slice end"): return base
+        parser_expect(145)
+        return expr_slice(base, operand, end_idx, 0)
+    if not validate_bracket_expr(operand, "index expression"): return base
+    if reject_unit_suffix:
+        parser_expect_close_no_unit_suffix(145)
+    else:
+        parser_expect(145)
+    expr_index(base, operand, parser_postfix_span_from(base))
+
+fn parse_implicit_query_field() -> i64:
+    val start = lex_token_start_get()
+    val line = par_line_get()
+    val column = par_col_get()
+    parser_advance()
+    if par_kind_get() != 6:
+        parser_error("expected a record field name after '.'")
+        return expr_nil_lit(0)
+    val field = par_text_get()
+    val span = flat_span_new(start, lex_token_end_get(), line, column)
+    parser_advance()
+    expr_nest_state.query_used_row = true
+    expr_field_access(expr_ident(query_row_name(expr_nest_state.query_row_start), span), field, span)
 
 fn parse_pipe() -> i64:
     parser_expr_trace_step("pipe")
@@ -1433,39 +1591,7 @@ fn parse_postfix_on(base_expr: i64) -> i64:
             # EXPR_IDENT/EXPR_FIELD_ACCESS dodge stage4 imported-const compares)
             base = parse_struct_lit_tail(base)
         elif kind == 144:
-            parser_advance()
-            val ppo_after_lbracket = par_kind_get()
-            if ppo_after_lbracket == 161:
-                parser_advance()
-                var end_idx = -1
-                if par_kind_get() == 145:
-                    end_idx = expr_int_lit(-1, 0)
-                else:
-                    end_idx = parse_expr()
-                    if not validate_bracket_expr(end_idx, "slice end"): return base
-                parser_expect(145)
-                val zero = expr_int_lit(0, 0)
-                base = expr_slice(base, zero, end_idx, 0)
-            else:
-                val index_expr = parse_expr()
-                val ppo_after_idx = par_kind_get()
-                if ppo_after_idx == 161:
-                    if not validate_bracket_expr(index_expr, "slice start"): return base
-                    parser_advance()
-                    val ppo_after_slice_colon = par_kind_get()
-                    if ppo_after_slice_colon == 145:
-                        parser_advance()
-                        val neg1 = expr_int_lit(-1, 0)
-                        base = expr_slice(base, index_expr, neg1, 0)
-                    else:
-                        val end_idx = parse_expr()
-                        if not validate_bracket_expr(end_idx, "slice end"): return base
-                        parser_expect(145)
-                        base = expr_slice(base, index_expr, end_idx, 0)
-                else:
-                    if not validate_bracket_expr(index_expr, "index expression"): return base
-                    parser_expect(145)
-                    base = expr_index(base, index_expr, parser_postfix_span_from(base))
+            base = parse_bracket_tail(base, false)
         elif kind == 140:
             val ppo_call_start = lex_token_start_get()
             val ppo_call_line = par_line_get()
@@ -1589,7 +1715,10 @@ fn parser_expect_close_no_unit_suffix(close_kind: i64):
 
 fn parse_postfix() -> i64:
     parser_expr_trace_step("postfix")
-    var base = parse_primary_expr()
+    var base = if par_kind_get() == 164 and expr_nest_state.query_row_start >= 0:
+        parse_implicit_query_field()
+    else:
+        parse_primary_expr()
     # Disambiguate Ident<TypeArgs>.method() vs Ident < expr (binary less-than).
     var explicit_call_types: [i64] = []
     if (expr_get_tag(base) == EXPR_IDENT and
@@ -1725,42 +1854,7 @@ fn parse_postfix() -> i64:
             # EXPR_IDENT/EXPR_FIELD_ACCESS dodge stage4 imported-const compares)
             base = parse_struct_lit_tail(base)
         elif kind == 144:
-            parser_advance()
-            # Check for slice: a[start:end]
-            val pp_after_lbracket = par_kind_get()
-            if pp_after_lbracket == 161:
-                parser_advance()
-                var end_idx = -1
-                if par_kind_get() == 145:
-                    end_idx = expr_int_lit(-1, 0)
-                else:
-                    end_idx = parse_expr()
-                    if not validate_bracket_expr(end_idx, "slice end"): return base
-                parser_expect(145)
-                val zero = expr_int_lit(0, 0)
-                base = expr_slice(base, zero, end_idx, 0)
-            else:
-                val index_expr = parse_expr()
-                val pp_after_idx = par_kind_get()
-                if pp_after_idx == 161:
-                    # Slice: a[start:end]
-                    if not validate_bracket_expr(index_expr, "slice start"): return base
-                    parser_advance()
-                    val pp_after_slice_colon = par_kind_get()
-                    if pp_after_slice_colon == 145:
-                        # a[start:] -- open-ended
-                        parser_advance()
-                        val neg1 = expr_int_lit(-1, 0)
-                        base = expr_slice(base, index_expr, neg1, 0)
-                    else:
-                        val end_idx = parse_expr()
-                        if not validate_bracket_expr(end_idx, "slice end"): return base
-                        parser_expect(145)
-                        base = expr_slice(base, index_expr, end_idx, 0)
-                else:
-                    if not validate_bracket_expr(index_expr, "index expression"): return base
-                    parser_expect_close_no_unit_suffix(145)
-                    base = expr_index(base, index_expr, parser_postfix_span_from(base))
+            base = parse_bracket_tail(base, true)
         elif kind == 140:
             # Function call: f(args)
             if parser_expr_trace_line_enabled():
@@ -1840,13 +1934,17 @@ export parse_int_text
 # owners; install makes a taken snapshot active again.
 pub struct ExprNestState:
     g_expr_nest_depth: i64
+    # @allow(primitive_api) Byte position in the flat parser state, with -1 for no bracket owner.
+    query_row_start: i64
+    # @allow(primitive_api) Parser-local marker that a bracket actually referenced its row.
+    query_used_row: bool
     g_arrow_suppressed: bool
     g_arrow_names: [text]
     g_arrow_is_val: [bool]
     g_arrow_marks: [i64]
 
 fn expr_nest_state_fresh() -> ExprNestState:
-    ExprNestState(g_expr_nest_depth: 0, g_arrow_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [])
+    ExprNestState(g_expr_nest_depth: 0, query_row_start: -1, query_used_row: false, g_arrow_suppressed: false, g_arrow_names: [], g_arrow_is_val: [], g_arrow_marks: [])
 
 var expr_nest_state: ExprNestState = expr_nest_state_fresh()
 

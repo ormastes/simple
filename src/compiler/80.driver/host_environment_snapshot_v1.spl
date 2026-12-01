@@ -9,9 +9,9 @@
 
 use std.nogc_sync_mut.composition.environment_variants.contracts_v1.{
     ENV_VARIANT_SCHEMA_V1, ENV_ARCH_X86_64_V1, ENV_ARCH_AARCH64_V1,
-    ENV_VECTOR_NONE_V1, ENV_VECTOR_FIXED_V1, EnvironmentDigest256V1,
+    ENV_VECTOR_NONE_V1, ENV_VECTOR_FIXED_V1, ENV_GPU_API_VULKAN_V1, EnvironmentDigest256V1,
     EnvironmentArenaRangeV1, EnvironmentFeatureSetV1, EnvironmentSnapshotV1,
-    environment_snapshot_validate_v1
+    EnvironmentGpuDeviceV1, VariantDescriptorV1, environment_snapshot_validate_v1
 }
 use std.nogc_sync_mut.composition.environment_variants.feature_registry_v1.{
     ENV_FEATURE_X86_64_BASELINE_V2, ENV_FEATURE_X86_64_LEVEL2_V2,
@@ -35,6 +35,14 @@ use std.nogc_sync_mut.composition.environment_variants.feature_registry_v1.{
     environment_feature_registry_validate_v1
 }
 
+use std.nogc_sync_mut.composition.environment_variants.admission.{
+    EnvironmentSelectedGpuDeviceFactsV1, variant_selected_gpu_device_match_v1
+}
+use std.nogc_sync_mut.composition.environment_variants.catalog_identity_v1.{
+    environment_selected_vulkan_snapshot_identity_v1, environment_vulkan_device_identity_v1
+}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_processing_device_v1}
+
 use std.nogc_sync_mut.sffi.cpu.{cpu_is_x86_64, cpuid, x86_avx512_os_state_usable, xgetbv}
 
 pub const COMPILER_HOST_SNAPSHOT_ADAPTER_SCHEMA_V1: u16 = 1u16
@@ -47,6 +55,9 @@ pub enum CompilerHostSnapshotErrorV1:
     InvalidPolicyCeiling
     InvalidFeatureAuthority
     InvalidSnapshot
+    VulkanEvidenceUnavailable
+    VulkanCertificateMismatch
+    VulkanDescriptorIneligible
 
 pub struct CompilerHostPlatformAuthorityV1:
     execution_architecture: u16
@@ -290,3 +301,109 @@ pub fn compiler_host_environment_snapshot_baseline_v1(
             hardware_feature_bits: bits, os_usable_feature_bits: bits,
             policy_allowed_feature_bits: bits,
             vector_state_mode: mode, vector_length_bits: width))
+
+
+# @allow(primitive_api) selected_device_token is the exact native Vulkan generation.
+pub struct CompilerHostSelectedVulkanSnapshotV1:
+    snapshot: EnvironmentSnapshotV1
+    feature_words: [u64]
+    gpu_devices: [EnvironmentGpuDeviceV1]
+    selected_device_token: i64
+    device_uuid: text
+    driver_uuid: text
+    compute_queue_family_index: u32
+
+# This cold observation requires an already-selected provider generation.
+# It initializes no device and grants no activation.
+# @allow(primitive_api) snapshot and device generations come from their respective owners.
+@unsafe(reason: "captures one environment snapshot row from the previously selected Vulkan device", capabilities: [ffi])
+pub fn compiler_host_environment_snapshot_selected_vulkan_v1(host: CompilerHostEnvironmentSnapshotV1,
+        generation: u64, expected_device_token: i64) -> Result<CompilerHostSelectedVulkanSnapshotV1, CompilerHostSnapshotErrorV1>:
+    if host.schema_version != COMPILER_HOST_SNAPSHOT_ADAPTER_SCHEMA_V1 or
+       generation <= host.snapshot.snapshot_generation or expected_device_token <= 0 or
+       environment_snapshot_validate_v1(host.snapshot, host.feature_words, []) != Ok(()):
+        return Err(CompilerHostSnapshotErrorV1.InvalidSnapshot)
+    val device = match vulkan_sffi_selected_processing_device_v1(expected_device_token):
+        case Ok(facts): facts
+        case Err(_): return Err(CompilerHostSnapshotErrorV1.VulkanEvidenceUnavailable)
+    if device.device_token != expected_device_token or not device.async_ring_abi_supported:
+        return Err(CompilerHostSnapshotErrorV1.VulkanEvidenceUnavailable)
+    val queue_count = match device.queue_family_count:
+        case Some(count): count
+        case None: return Err(CompilerHostSnapshotErrorV1.VulkanEvidenceUnavailable)
+    val buffer_limit = match device.max_buffer_bytes:
+        case Some(bytes): bytes
+        case None: return Err(CompilerHostSnapshotErrorV1.VulkanEvidenceUnavailable)
+    val identity = match environment_vulkan_device_identity_v1(device.identity.device_uuid, device.identity.driver_uuid):
+        case Ok(digest): digest
+        case Err(_): return Err(CompilerHostSnapshotErrorV1.VulkanEvidenceUnavailable)
+    val row = EnvironmentGpuDeviceV1(
+        device_identity: identity, api_id: ENV_GPU_API_VULKAN_V1, api_version: device.usable_core_api_version,
+        enabled_feature_words: EnvironmentArenaRangeV1(offset: 0u32, count: 0u32),
+        memory_domain_bits: 0u64, max_buffer_bytes: buffer_limit,
+        max_workgroup_invocations: device.compute_limits.workgroup_invocations, queue_family_count: queue_count)
+    var words: [u64] = []
+    for word in host.feature_words: words.push(word)
+    val base = host.snapshot
+    val identity_with_device = environment_selected_vulkan_snapshot_identity_v1(
+        base, generation, expected_device_token, device.compute_queue_family_index, words, row)
+    val snapshot = EnvironmentSnapshotV1(
+        descriptor_size: base.descriptor_size, schema_version: base.schema_version,
+        execution_architecture: base.execution_architecture, os_id: base.os_id, abi_id: base.abi_id,
+        object_format_id: base.object_format_id, endian_id: base.endian_id, pointer_width_bits: base.pointer_width_bits,
+        snapshot_identity: identity_with_device, snapshot_generation: generation,
+        execution_domain_identity: base.execution_domain_identity, hardware_features: base.hardware_features,
+        os_usable_features: base.os_usable_features, policy_allowed_features: base.policy_allowed_features,
+        vector_state_mode: base.vector_state_mode, vector_length_bits: base.vector_length_bits,
+        loader_permission_bits: base.loader_permission_bits, allowed_effect_bits: base.allowed_effect_bits,
+        numerical_contract_id: base.numerical_contract_id, resource_layout_digest: base.resource_layout_digest,
+        gpu_devices: EnvironmentArenaRangeV1(offset: 0u32, count: 1u32))
+    val devices = [row]
+    if environment_snapshot_validate_v1(snapshot, words, devices) != Ok(()):
+        return Err(CompilerHostSnapshotErrorV1.InvalidSnapshot)
+    Ok(CompilerHostSelectedVulkanSnapshotV1(snapshot: snapshot, feature_words: words, gpu_devices: devices,
+        selected_device_token: expected_device_token, device_uuid: device.identity.device_uuid,
+        driver_uuid: device.identity.driver_uuid, compute_queue_family_index: device.compute_queue_family_index))
+
+# Compare the certificate contents deterministically across independent captures.
+# Pull the single arena row out as a typed value so native lowering compares its
+# fields. Generic array equality cannot compare distinct native row allocations.
+# @allow(primitive_api) Tests whether the observed Vulkan certificate matches retained admission evidence.
+pub fn compiler_host_selected_vulkan_certificates_match_v1(observed: CompilerHostSelectedVulkanSnapshotV1,
+        retained: CompilerHostSelectedVulkanSnapshotV1) -> bool:
+    if observed.selected_device_token != retained.selected_device_token or
+       observed.snapshot != retained.snapshot or observed.feature_words != retained.feature_words or
+       observed.device_uuid != retained.device_uuid or observed.driver_uuid != retained.driver_uuid or
+       observed.compute_queue_family_index != retained.compute_queue_family_index or
+       observed.gpu_devices.len() != 1 or retained.gpu_devices.len() != 1:
+        return false
+    val observed_device: EnvironmentGpuDeviceV1 = observed.gpu_devices[0]
+    val retained_device: EnvironmentGpuDeviceV1 = retained.gpu_devices[0]
+    observed_device == retained_device
+
+# Re-read the exact selected device before using a retained row. The existing
+# catalog and publication owners still decide descriptor/artifact admission.
+# @allow(primitive_api) expected_device_token is the native generation from the retained provider binding.
+@unsafe(reason: "checks a retained Vulkan row against the exact currently bound provider generation", capabilities: [ffi])
+pub fn compiler_host_environment_snapshot_validate_selected_vulkan_v1(host: CompilerHostEnvironmentSnapshotV1,
+        expected_device_token: i64, retained: CompilerHostSelectedVulkanSnapshotV1, descriptor: VariantDescriptorV1
+) -> Result<EnvironmentGpuDeviceV1, CompilerHostSnapshotErrorV1>:
+    if descriptor.required_device_api != ENV_GPU_API_VULKAN_V1 or descriptor.required_device_features.count != 0u32 or
+       descriptor.required_memory_domain_bits != 0u64:
+        return Err(CompilerHostSnapshotErrorV1.VulkanDescriptorIneligible)
+    if retained.selected_device_token != expected_device_token:
+        return Err(CompilerHostSnapshotErrorV1.VulkanCertificateMismatch)
+    val observed = compiler_host_environment_snapshot_selected_vulkan_v1(
+        host, retained.snapshot.snapshot_generation, expected_device_token)?
+    if not compiler_host_selected_vulkan_certificates_match_v1(observed, retained):
+        return Err(CompilerHostSnapshotErrorV1.VulkanCertificateMismatch)
+    val row = observed.gpu_devices[0]
+    val facts = EnvironmentSelectedGpuDeviceFactsV1(device_identity: row.device_identity, api_id: row.api_id,
+        usable_api_version: row.api_version, max_workgroup_invocations: row.max_workgroup_invocations,
+        compute_queue_family_index: observed.compute_queue_family_index,
+        queue_family_count: Some(row.queue_family_count), max_buffer_bytes: Some(row.max_buffer_bytes),
+        enabled_feature_words: None, usable_memory_domain_bits: None)
+    match variant_selected_gpu_device_match_v1(observed.snapshot, descriptor, observed.feature_words,
+            observed.gpu_devices, facts):
+        case Ok(exact_row): Ok(exact_row)
+        case Err(_): Err(CompilerHostSnapshotErrorV1.VulkanDescriptorIneligible)

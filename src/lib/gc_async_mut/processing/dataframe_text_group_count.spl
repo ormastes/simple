@@ -1,0 +1,83 @@
+"""Typed Text group counts over the caller's existing Ready scope."""
+
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingCompletion, ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_take_as_result
+}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32CountIr}
+use std.common.processing.db_join_u32_records.{processing_db_join_snapshot_rows}
+use std.common.processing.db_text_equality_keys.{processing_db_text_equality_keys}
+use std.gc_async_mut.processing.configured_sosix.{ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.dataframe_u32_group_count.{
+    ProcessingU32GroupCount, ProcessingU32GroupCountResult, processing_submit_u32_group_count_ready
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+struct ProcessingTextGroup:
+    key: text?
+    first_row: i64
+    row_count: i64
+    value_count: i64
+
+struct ProcessingTextGroupCountResult:
+    groups: [ProcessingTextGroup]
+    completion: ProcessingCompletion
+    origin: ProcessingBackendOrigin
+    device: ProcessingDeviceEvidence
+    device_readback_bytes: u64?
+
+fn _recover_text_groups(vocabulary: [text], completed: ProcessingU32GroupCountResult) -> Result<ProcessingTextGroupCountResult, text>:
+    var groups: [ProcessingTextGroup] = []
+    for group in completed.groups:
+        var key: text? = None
+        if val code = group.key:
+            val index = code.to_i64()
+            if index >= vocabulary.len():
+                return Err("processing-text-group-code-out-of-range")
+            key = Some(vocabulary[index])
+        groups.push(ProcessingTextGroup(key: key, first_row: group.first_row,
+            row_count: group.row_count, value_count: group.value_count))
+    Ok(ProcessingTextGroupCountResult(groups: groups, completion: completed.completion,
+        origin: completed.origin, device: completed.device, device_readback_bytes: completed.device_readback_bytes))
+
+class ProcessingTextGroupCount:
+    request: ProcessingU32GroupCount
+    var vocabulary: [text]
+
+    fn ticket() -> ProcessingTicket:
+        self.request.ticket()
+
+    fn observe() -> Result<ProcessingObservation, text>:
+        self.request.observe()
+
+    me take_with_disposition() -> ProcessingTakeDisposition<ProcessingTextGroupCountResult>:
+        match self.request.take_with_disposition():
+            case ProcessingTakeDisposition.Retained(reason): ProcessingTakeDisposition.Retained(reason)
+            case ProcessingTakeDisposition.Consumed(result):
+                val vocabulary = self.vocabulary
+                self.vocabulary = []
+                match result:
+                    case Err(reason): ProcessingTakeDisposition.Consumed(Err(reason))
+                    case Ok(groups): ProcessingTakeDisposition.Consumed(_recover_text_groups(vocabulary, groups))
+
+    me take() -> Result<ProcessingTextGroupCountResult, text>:
+        processing_take_as_result(self.take_with_disposition())
+
+fn processing_submit_text_group_count_by_ready<Row, Value>(operations: ProcessingReadyOperationsV1,
+        source: [Row], key_of: fn(Row) -> text?, value_of: fn(Row) -> Value?,
+        include_missing_keys: bool, max_groups: i64) -> Result<ProcessingTextGroupCount, text>:
+    """Freeze membership and evaluate each key then value in source order."""
+    val records = processing_db_join_snapshot_rows(source)
+    var keys: [text?] = []
+    var values_present: [bool] = []
+    for record in records:
+        keys.push(key_of(record))
+        values_present.push(value_of(record).is_some())
+    val encoded = processing_db_text_equality_keys(keys, [])?
+    val ir = ProcessingDbGroupU32CountIr(keys: encoded.first, values_present: values_present,
+        include_missing_keys: include_missing_keys, max_groups: max_groups)
+    val request = processing_submit_u32_group_count_ready(operations, ir)?
+    Ok(ProcessingTextGroupCount(request: request, vocabulary: encoded.vocabulary))
+
+export ProcessingTextGroup, ProcessingTextGroupCountResult, ProcessingTextGroupCount
+export processing_submit_text_group_count_by_ready

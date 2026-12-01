@@ -56,30 +56,35 @@ fn _vector_contract_matches_v1(snapshot: EnvironmentSnapshotV1, descriptor: Vari
     snapshot.vector_state_mode == descriptor.required_vector_state_mode and
         snapshot.vector_length_bits >= descriptor.required_vector_length_bits
 
-fn _range_subset_v1(
-    required_offset: u32, required_count: u32,
-    available_offset: u32, available_count: u32, words: [u64]
-) -> bool:
-    # Requiring no feature/state words is satisfied by every available set.
-    # This is needed for baseline providers that require no extra OS-managed
-    # vector state while the host still reports usable feature words.
-    if required_count == 0u32:
+fn _range_subset_v1(required: EnvironmentArenaRangeV1, available: EnvironmentArenaRangeV1,
+        required_words: [u64], available_words: [u64]) -> bool:
+    # A baseline provider may require no extra feature words.
+    if required.count == 0u32:
         return true
-    if required_count != available_count:
+    if required.count != available.count or required.offset > required_words.len() as u32 or
+       available.offset > available_words.len() as u32:
         return false
-    if required_offset > words.len() as u32 or available_offset > words.len() as u32:
-        return false
-    if required_count > words.len() as u32 - required_offset or
-       available_count > words.len() as u32 - available_offset:
+    if required.count > required_words.len() as u32 - required.offset or
+       available.count > available_words.len() as u32 - available.offset:
         return false
     var i: u32 = 0u32
-    while i < required_count:
-        val required = words[(required_offset + i) as i64]
-        val available = words[(available_offset + i) as i64]
-        if required & available != required:
+    while i < required.count:
+        val need = required_words[(required.offset + i) as i64]
+        val have = available_words[(available.offset + i) as i64]
+        if need & have != need:
             return false
         i = i + 1u32
     true
+
+fn _device_requirements_match_v1(descriptor: VariantDescriptorV1,
+        device: EnvironmentGpuDeviceV1, feature_words: [u64]) -> bool:
+    device.api_id == descriptor.required_device_api and
+        device.api_version >= descriptor.minimum_device_api_version and
+        (descriptor.required_memory_domain_bits & device.memory_domain_bits) == descriptor.required_memory_domain_bits and
+        device.max_buffer_bytes >= descriptor.minimum_device_buffer_bytes and
+        device.max_workgroup_invocations >= descriptor.minimum_workgroup_invocations and
+        device.queue_family_count >= descriptor.minimum_queue_family_count and
+        _range_subset_v1(descriptor.required_device_features, device.enabled_feature_words, feature_words, feature_words)
 
 fn _device_features_match_v1(
     descriptor: VariantDescriptorV1, snapshot: EnvironmentSnapshotV1,
@@ -90,22 +95,86 @@ fn _device_features_match_v1(
     var i: u32 = 0u32
     while i < snapshot.gpu_devices.count:
         val device = gpu_devices[(snapshot.gpu_devices.offset + i) as i64]
-        if device.api_id == descriptor.required_device_api and
-           device.api_version >= descriptor.minimum_device_api_version and
-           (descriptor.required_memory_domain_bits & device.memory_domain_bits) == descriptor.required_memory_domain_bits and
-           device.max_buffer_bytes >= descriptor.minimum_device_buffer_bytes and
-           device.max_workgroup_invocations >= descriptor.minimum_workgroup_invocations and
-           device.queue_family_count >= descriptor.minimum_queue_family_count and
-           _range_subset_v1(
-               descriptor.required_device_features.offset,
-               descriptor.required_device_features.count,
-               device.enabled_feature_words.offset,
-               device.enabled_feature_words.count,
-               feature_words
-           ):
+        if _device_requirements_match_v1(descriptor, device, feature_words):
             return true
         i = i + 1u32
     false
+
+# Facts expected from a trusted selected-device projection. Optional fields
+# distinguish unknown facts from an observed empty feature or memory set.
+# @allow(primitive_api) canonical environment ABI widths for API, bounds and feature words.
+pub struct EnvironmentSelectedGpuDeviceFactsV1:
+    device_identity: EnvironmentDigest256V1
+    api_id: u32
+    usable_api_version: u32
+    max_workgroup_invocations: u32
+    compute_queue_family_index: u32
+    queue_family_count: u32?
+    max_buffer_bytes: u64?
+    enabled_feature_words: [u64]?
+    usable_memory_domain_bits: u64?
+
+pub enum EnvironmentSelectedGpuJoinErrorV1:
+    UnregisteredRoute
+    InvalidEvidence
+    NoExactDevice
+    AmbiguousDevice
+    RequirementsUnmet
+
+# This is a relation over supplied evidence. It does not establish the
+# provenance of the live provider projection or of the environment snapshot.
+pub fn variant_selected_gpu_device_match_v1(snapshot: EnvironmentSnapshotV1,
+        descriptor: VariantDescriptorV1, feature_words: [u64], gpu_devices: [EnvironmentGpuDeviceV1],
+        facts: EnvironmentSelectedGpuDeviceFactsV1) -> Result<EnvironmentGpuDeviceV1, EnvironmentSelectedGpuJoinErrorV1>:
+    if environment_snapshot_validate_v1(snapshot, feature_words, gpu_devices) != Ok(()) or
+       not _digest_declared_v1(facts.device_identity) or facts.usable_api_version == 0u32 or
+       facts.max_workgroup_invocations == 0u32:
+        return Err(EnvironmentSelectedGpuJoinErrorV1.InvalidEvidence)
+    if descriptor.required_device_api == 0u32 or facts.api_id != descriptor.required_device_api:
+        return Err(EnvironmentSelectedGpuJoinErrorV1.UnregisteredRoute)
+    var matched_index: i64 = -1
+    var i: u32 = 0u32
+    while i < snapshot.gpu_devices.count:
+        val index = (snapshot.gpu_devices.offset + i) as i64
+        if _digest_equal_v1(gpu_devices[index].device_identity, facts.device_identity):
+            if matched_index >= 0:
+                return Err(EnvironmentSelectedGpuJoinErrorV1.AmbiguousDevice)
+            matched_index = index
+        i = i + 1u32
+    if matched_index < 0:
+        return Err(EnvironmentSelectedGpuJoinErrorV1.NoExactDevice)
+    val device = gpu_devices[matched_index]
+    if not _device_requirements_match_v1(descriptor, device, feature_words) or
+       facts.usable_api_version < descriptor.minimum_device_api_version or
+       facts.max_workgroup_invocations < device.max_workgroup_invocations or
+       facts.compute_queue_family_index >= device.queue_family_count:
+        return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+    match facts.queue_family_count:
+        case Some(count):
+            if count != device.queue_family_count:
+                return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+        case None: ()
+    match facts.max_buffer_bytes:
+        case Some(bytes):
+            if bytes < device.max_buffer_bytes:
+                return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+        case None: ()
+    if descriptor.required_device_features.count != 0u32:
+        val enabled = match facts.enabled_feature_words:
+            case Some(words): words
+            case None: return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+        if enabled.len() != descriptor.required_device_features.count as i64:
+            return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+        val available = EnvironmentArenaRangeV1(offset: 0u32, count: descriptor.required_device_features.count)
+        if not _range_subset_v1(descriptor.required_device_features, available, feature_words, enabled):
+            return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+    if descriptor.required_memory_domain_bits != 0u64:
+        val usable = match facts.usable_memory_domain_bits:
+            case Some(bits): bits
+            case None: return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+        if (usable & descriptor.required_memory_domain_bits) != descriptor.required_memory_domain_bits:
+            return Err(EnvironmentSelectedGpuJoinErrorV1.RequirementsUnmet)
+    Ok(device)
 
 pub fn variant_eligibility_reason_v1(
     snapshot: EnvironmentSnapshotV1, descriptor: VariantDescriptorV1,
@@ -142,19 +211,13 @@ pub fn variant_eligibility_reason_v1(
     if not _digest_declared_v1(descriptor.assurance_receipt_digest):
         return ENV_ADMISSION_TRUST_MISSING_V1
     if not _range_subset_v1(
-        descriptor.required_cpu_features.words.offset,
-        descriptor.required_cpu_features.words.count,
-        snapshot.policy_allowed_features.words.offset,
-        snapshot.policy_allowed_features.words.count,
-        feature_words
+        descriptor.required_cpu_features.words, snapshot.policy_allowed_features.words,
+        feature_words, feature_words
     ):
         return ENV_ADMISSION_CPU_FEATURES_MISSING_V1
     if not _range_subset_v1(
-        descriptor.required_os_state_words.offset,
-        descriptor.required_os_state_words.count,
-        snapshot.os_usable_features.words.offset,
-        snapshot.os_usable_features.words.count,
-        feature_words
+        descriptor.required_os_state_words, snapshot.os_usable_features.words,
+        feature_words, feature_words
     ):
         return ENV_ADMISSION_OS_STATE_MISSING_V1
     if descriptor.required_device_api != 0u32 and

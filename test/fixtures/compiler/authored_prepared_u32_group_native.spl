@@ -1,0 +1,65 @@
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.dataframe_u32_group_count.{
+    ProcessingU32GroupCount, processing_submit_u32_group_query_ready as grouped
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+
+struct GroupRow:
+    key: u32?
+    amount: u32?
+
+var order: i64 = 0
+
+fn scope_operand(scope: ProcessingReadyOperationsV1) -> ProcessingReadyOperationsV1:
+    order = order * 10 + 1
+    scope
+
+fn source_operand() -> [GroupRow]:
+    order = order * 10 + 2
+    [GroupRow(key: Some(9u32), amount: None), GroupRow(key: None, amount: Some(0u32)),
+        GroupRow(key: Some(0u32), amount: Some(9u32)), GroupRow(key: Some(9u32), amount: Some(0u32))]
+
+fn key_projection(rows: [GroupRow]) -> [u32?]:
+    rows[.key]
+
+fn value_projection(rows: [GroupRow]) -> [u32?]:
+    rows[.amount]
+
+fn missing_operand(include_missing: bool) -> bool:
+    order = order * 10 + 3
+    include_missing
+
+fn limit_operand() -> i64:
+    order = order * 10 + 4
+    3
+
+fn submit(scope: ProcessingReadyOperationsV1, include_missing: bool) -> Result<ProcessingU32GroupCount, text>:
+    grouped(scope_operand(scope), source_operand(), key_projection, value_projection,
+        missing_operand(include_missing), limit_operand())
+
+fn main() -> i64:
+    val owner = ConfiguredSosixProcessingExecutor.open(SosixCapabilityRef(slot: 41u32, generation: 1u32),
+        ProcessingBackendProfile.CpuReference, 5u32).unwrap()
+    val scope = processing_ready_direct_v1(owner).unwrap()
+    for include_missing in [true, false]:
+        order = 0
+        val stage = submit(scope.operations, include_missing).unwrap()
+        if order != 1234: return 1
+        val expected_generation = if include_missing: 1u32 else: 2u32
+        if stage.ticket().operation.generation != expected_generation: return 2
+        val result = stage.take().unwrap()
+        if result.origin != ProcessingBackendOrigin.Host or not stage.take().is_err(): return 3
+        val groups = result.groups
+        val count = if include_missing: 3 else: 2
+        if groups.len() != count: return 4
+        if groups[0].key.unwrap() != 9u32 or groups[0].first_row != 0 or groups[0].row_count != 2 or groups[0].value_count != 1: return 5
+        if include_missing:
+            if groups[1].key.is_some() or groups[1].first_row != 1 or groups[1].value_count != 1: return 6
+        val last = groups[count - 1]
+        if last.key.unwrap() != 0u32 or last.first_row != 2 or last.row_count != 1 or last.value_count != 1: return 7
+    if not scope.revoke() or not owner.shutdown(): return 8
+    print("PASS authored U32 Group ordered fields, missing policy, present zero and single consumption")
+    0

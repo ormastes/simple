@@ -1,0 +1,107 @@
+"""Strict Vulkan optional U32 summaries through one configured Ready scope."""
+
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTakeDisposition, ProcessingTicket, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
+use std.common.processing.db_reduce_u32_ir.{ProcessingDbReduceU32Ir, ProcessingDbReduceU32Result}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.gc_async_mut.io.vulkan_sffi.{vulkan_get_device, vulkan_init, vulkan_shutdown}
+use std.gc_async_mut.processing.configured_sosix.{
+    ProcessingDeviceEvidence, ProcessingSosixResult, processing_open_configured_sosix
+}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1, processing_ready_direct_v1}
+use std.nogc_sync_mut.gpu.engine2d.sffi_vulkan.{vulkan_sffi_selected_device_identity_v1}
+use std.processing.backend_selection.{processing_selected_backend}
+
+fn request(values: [u32], present: [bool]) -> ProcessingCpuOperation:
+    ProcessingCpuOperation.ReduceU32(ProcessingDbReduceU32Ir(
+        column: ProcessingDbJoinU32Column(values: values, present: present)))
+
+fn finish(ready: ProcessingReadyOperationsV1, ticket: ProcessingTicket, generation: u32) -> ProcessingSosixResult:
+    assert(ticket.operation.slot == 8u32 and ticket.operation.generation == generation)
+    for attempt in 0..100000:
+        match ready.observe(ticket).unwrap():
+            case ProcessingObservation.Pending: pass
+            case ProcessingObservation.Terminal(completion):
+                assert(processing_tickets_match(completion.ticket, ticket))
+                assert(completion.completion.status == 0i32 and completion.completion.transferred == 32u64)
+                val result = ready.take_result(ticket).unwrap()
+                assert(ready.take_result(ticket).is_err())
+                return result
+            case _: panic("strict Vulkan U32 summary failed")
+    panic("strict Vulkan U32 summary observation budget exhausted")
+
+fn check(result: ProcessingSosixResult, rows: i64, count: i64,
+        device_uuid: text, driver_uuid: text) -> ProcessingDbReduceU32Result:
+    assert(result.completion.completion.transferred == 32u64)
+    if rows == 0:
+        assert(result.origin == ProcessingBackendOrigin.NoWork and result.device_readback_bytes.unwrap() == 0u64)
+        match result.device:
+            case ProcessingDeviceEvidence.NoDevice: pass
+            case _: panic("zero-row summary used a device")
+    else:
+        assert(result.origin == ProcessingBackendOrigin.Vulkan and result.device_readback_bytes.unwrap() == 20u64)
+        match result.device:
+            case ProcessingDeviceEvidence.Vulkan(identity):
+                assert(identity.device_uuid == device_uuid and identity.driver_uuid == driver_uuid)
+            case _: panic("missing strict Vulkan device evidence")
+    match result.output:
+        case ProcessingCpuOutput.ReduceU32(summary):
+            assert(summary.row_count == rows and summary.present_count == count)
+            summary
+        case _: panic("missing typed U32 summary")
+
+fn main() -> i64:
+    assert(processing_selected_backend() == ProcessingBackendProfile.VulkanStrict)
+    assert(vulkan_init())
+    val identity = unsafe(capabilities: [ffi]):
+        vulkan_sffi_selected_device_identity_v1(vulkan_get_device()).unwrap()
+    val owner = processing_open_configured_sosix(SosixCapabilityRef(slot: 57u32, generation: 1u32), 8u32).unwrap()
+    val control = processing_ready_direct_v1(owner).unwrap()
+    val ready = control.operations
+
+    assert(ready.prepare(request([1u32], [])).unwrap_err() == "db-reduce-validity-length-mismatch")
+    val empty_plan = ready.prepare(request([], [])).unwrap()
+    val empty = check(finish(ready, ready.submit(empty_plan).unwrap(), 1u32), 0, 0, "", "")
+    assert(empty.sum.is_none() and empty.minimum.is_none() and empty.maximum.is_none())
+
+    var values: [u32] = [0xffffffffu32, 99u32, 0xffffffffu32, 0u32, 7u32]
+    var present: [bool] = [true, false, true, true, true]
+    val wide_plan = ready.prepare(request(values, present)).unwrap()
+    values[0] = 0u32
+    present[1] = true
+    val wide_ticket = ready.submit(wide_plan).unwrap()
+    match ready.take_result_with_disposition(wide_ticket):
+        case ProcessingTakeDisposition.Retained(_): pass
+        case _: panic("passive take consumed unobserved device work")
+    assert(ready.submit(wide_plan).is_err())
+    val wide = check(finish(ready, wide_ticket, 2u32), 5, 4, identity.device_uuid, identity.driver_uuid)
+    assert(wide.sum.unwrap() == 8589934597u64 and wide.minimum.unwrap() == 0u32)
+    assert(wide.maximum.unwrap() == 0xffffffffu32)
+
+    val missing_plan = ready.prepare(request([0xffffffffu32, 55u32, 0xffffffffu32], [false, false, false])).unwrap()
+    val missing = check(finish(ready, ready.submit(missing_plan).unwrap(), 3u32), 3, 0,
+        identity.device_uuid, identity.driver_uuid)
+    assert(missing.sum.is_none() and missing.minimum.is_none() and missing.maximum.is_none())
+
+    var bound_values: [u32] = []
+    var bound_present: [bool] = []
+    for row in 0..65536:
+        bound_values.push(0xffffffffu32)
+        bound_present.push(true)
+    val bound = ready.prepare(request(bound_values, bound_present)).unwrap()
+    bound_values.push(0xffffffffu32)
+    bound_present.push(true)
+    assert(ready.prepare(request(bound_values, bound_present)).unwrap_err() == "db-reduce-u32-device-capacity")
+    val maximum = check(finish(ready, ready.submit(bound).unwrap(), 4u32), 65536, 65536,
+        identity.device_uuid, identity.driver_uuid)
+    assert(maximum.sum.unwrap() == 281474976645120u64)
+    assert(maximum.minimum.unwrap() == 0xffffffffu32 and maximum.maximum.unwrap() == 0xffffffffu32)
+
+    assert(control.revoke() and owner.shutdown() and vulkan_shutdown())
+    print("PASS configured strict Vulkan optional U32 summary")
+    0

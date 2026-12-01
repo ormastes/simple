@@ -1,0 +1,44 @@
+"""Standalone native check of typed sums decoded from device readback words."""
+
+use std.common.processing.db_window_u32_word_abi.{
+    processing_db_window_u32_decode_words, processing_db_window_u32_decode_words_with_presence
+}
+
+fn main() -> i32:
+    val wide = processing_db_window_u32_decode_words([
+        0xffffffffu32, 0u32, 0x80000001u32,
+        0xfffffffeu32, 1u32, 0x80000002u32,
+        0u32, 1u32, 0x80000002u32
+    ], 3, 2, 1).unwrap()
+    assert(wide.len() == 3)
+    assert(wide[0].sum.unwrap() == 4294967295u64 and wide[0].observations == 1)
+    assert(wide[1].sum.unwrap() == 8589934590u64 and wide[1].observations == 2)
+    assert(wide[2].sum.unwrap() == 4294967296u64 and wide[2].observations == 2)
+
+    val absent = processing_db_window_u32_decode_words([0u32, 0u32, 0u32], 1, 1, 1).unwrap()
+    assert(absent[0].sum.is_none() and absent[0].observations == 0)
+    val present_zero = processing_db_window_u32_decode_words([0u32, 0u32, 0x80000000u32], 1, 1, 0).unwrap()
+    assert(present_zero[0].sum.unwrap() == 0u64 and present_zero[0].observations == 0)
+    # A plausible absent triplet cannot authenticate a submitted present lane.
+    assert(processing_db_window_u32_decode_words_with_presence([0u32, 0u32, 0u32], 1, 1, 1,
+        [1u32]).unwrap_err() == "db-window-invalid-readback-value")
+    assert(processing_db_window_u32_decode_words_with_presence([0u32, 0u32, 0u32], 1, 1, 1,
+        []).unwrap_err() == "db-window-invalid-presence-length")
+
+    # The visit to row 32 crosses a mask word, then row 33 evicts row 31.
+    var tail: [u32] = []
+    for row in 0..31:
+        tail.push(0u32)
+        tail.push(0u32)
+        tail.push(0u32)
+    for word in [1u32, 0u32, 0x80000001u32, 3u32, 0u32, 0x80000002u32, 2u32, 0u32, 0x80000001u32]:
+        tail.push(word)
+    val masks = [0x80000000u32, 1u32]
+    val exact = processing_db_window_u32_decode_words_with_presence(tail, 34, 2, 1, masks).unwrap()
+    assert(exact[30].observations == 0 and exact[31].observations == 1)
+    assert(exact[32].observations == 2 and exact[33].observations == 1)
+    assert(exact[33].sum.unwrap() == 2u64)
+    tail[99] = 3u32
+    tail[101] = 0x80000002u32
+    assert(processing_db_window_u32_decode_words_with_presence(tail, 34, 2, 1, masks).is_err())
+    0

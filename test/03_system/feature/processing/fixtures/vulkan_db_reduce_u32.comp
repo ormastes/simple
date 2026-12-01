@@ -1,0 +1,90 @@
+#version 450
+
+layout(local_size_x = 128) in;
+layout(std430, set = 0, binding = 0) buffer Storage {
+    uint words[];
+};
+layout(push_constant) uniform Args {
+    uint rows;
+    uint groups;
+    uint partial_offset;
+    uint output_offset;
+    uint phase;
+} args;
+
+struct Summary {
+    uint present_count;
+    uint sum_low;
+    uint sum_high;
+    uint minimum;
+    uint maximum;
+};
+
+shared Summary states[128];
+
+Summary empty_summary() {
+    return Summary(0u, 0u, 0u, 0xffffffffu, 0u);
+}
+
+Summary merge_summary(Summary left, Summary right) {
+    uint low = left.sum_low + right.sum_low;
+    uint carry = uint(low < left.sum_low);
+    return Summary(left.present_count + right.present_count, low,
+                   left.sum_high + right.sum_high + carry,
+                   min(left.minimum, right.minimum), max(left.maximum, right.maximum));
+}
+
+Summary read_partial(uint group) {
+    uint base = args.partial_offset + group * 5u;
+    return Summary(words[base], words[base + 1u], words[base + 2u],
+                   words[base + 3u], words[base + 4u]);
+}
+
+void write_summary(uint base, Summary state) {
+    words[base] = state.present_count;
+    words[base + 1u] = state.sum_low;
+    words[base + 2u] = state.sum_high;
+    words[base + 3u] = state.minimum;
+    words[base + 4u] = state.maximum;
+}
+
+void main() {
+    if (args.rows == 0u || args.rows > 65536u || args.phase > 1u)
+        return;
+    const uint expected_groups = (args.rows + 127u) / 128u;
+    const uint expected_partial = args.rows + (args.rows + 31u) / 32u;
+    const uint expected_output = expected_partial + 5u * expected_groups;
+    const uint dispatch_x = args.phase == 0u ? expected_groups : 1u;
+    if (args.groups != expected_groups || args.partial_offset != expected_partial ||
+        args.output_offset != expected_output || uint(words.length()) < expected_output + 5u ||
+        any(notEqual(gl_NumWorkGroups, uvec3(dispatch_x, 1u, 1u))))
+        return;
+
+    const uint lane = gl_LocalInvocationID.x;
+    Summary local = empty_summary();
+    if (args.phase == 0u) {
+        const uint row = gl_WorkGroupID.x * 128u + lane;
+        if (row < args.rows) {
+            const uint mask = words[args.rows + row / 32u];
+            if ((mask & (1u << (row % 32u))) != 0u) {
+                const uint value = words[row];
+                local = Summary(1u, value, 0u, value, value);
+            }
+        }
+    } else {
+        for (uint group = lane; group < args.groups; group += 128u)
+            local = merge_summary(local, read_partial(group));
+    }
+
+    states[lane] = local;
+    barrier();
+    for (uint step = 64u; step != 0u; step /= 2u) {
+        if (lane < step)
+            states[lane] = merge_summary(states[lane], states[lane + step]);
+        barrier();
+    }
+    if (lane == 0u) {
+        const uint base = args.phase == 0u ? args.partial_offset + gl_WorkGroupID.x * 5u : args.output_offset;
+        write_summary(base, states[0]);
+    }
+}

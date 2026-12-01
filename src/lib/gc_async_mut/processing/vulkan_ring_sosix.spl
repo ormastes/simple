@@ -8,46 +8,322 @@ serialize access; observe advances at most one nonblocking provider poll.
 use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef, sosix_capability_ref_is_valid}
 use std.gc_async_mut.processing.owner_generation.{processing_allocate_owner_generation}
 use std.common.contracts.sosix.operation_v1.{
-    SosixOperationSlot, sosix_operation_slot_new, sosix_operation_begin,
+    SosixOperationSlot, SosixOperationBeginResult, sosix_operation_slot_new, sosix_operation_begin,
     sosix_operation_complete, sosix_operation_release, sosix_operation_is_terminal
 }
 use std.common.contracts.sosix.processing_execution_v1.{
-    ProcessingBinding, ProcessingCompletion, ProcessingTicket, ProcessingObservation,
-    processing_binding_is_valid, processing_binding_snapshot, processing_ticket_snapshot, processing_observe_owned_slot
+    ProcessingTakeDisposition, processing_take_as_result, ProcessingBinding, ProcessingCompletion, ProcessingTicket, ProcessingObservation,
+    processing_binding_is_valid, processing_binding_snapshot, processing_bindings_match, processing_ticket_snapshot, processing_observe_owned_slot
 }
 use std.common.contracts.sosix.service_ids_v1.{SOSIX_ID_PROCESSING_EXECUTE}
 use std.common.processing.tile_ir.{
     ProcessingTileGemmIr, ProcessingTileGemmResult, processing_tile_gemm_validate, processing_tile_gemm_has_output
 }
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinPair, ProcessingDbJoinU32Ir, ProcessingDbJoinU32Column}
+use std.common.processing.db_rank_u32_word_abi.{ProcessingDbRankU32WordLayout,
+    processing_db_rank_u32_decode_words}
+use std.common.processing.db_inner_join_u32_word_abi.{
+    ProcessingDbInnerJoinU32Submission, processing_db_inner_join_u32_decode_words,
+    processing_db_inner_join_u32_freeze_and_preflight, processing_db_inner_join_u32_layout
+}
+use std.common.processing.db_existence_join_u32_word_abi.{
+    ProcessingDbExistenceJoinU32Submission, processing_db_existence_join_u32_decode_words,
+    processing_db_existence_join_u32_freeze_and_preflight, processing_db_existence_join_u32_layout
+}
+use std.common.processing.db_full_join_u32_word_abi.{
+    ProcessingDbFullJoinU32Submission, processing_db_full_join_u32_decode_words,
+    processing_db_full_join_u32_freeze_and_preflight, processing_db_full_join_u32_layout
+}
+use std.common.processing.db_outer_join_u32_word_abi.{
+    ProcessingDbOuterJoinU32Submission, processing_db_outer_join_u32_decode_words,
+    processing_db_outer_join_u32_freeze_and_preflight, processing_db_outer_join_u32_layout
+}
+use std.common.processing.db_distinct_u32_ir.{ProcessingDbDistinctU32Ir}
+use std.common.processing.db_reduce_u32_ir.{
+    ProcessingDbReduceU32Ir, ProcessingDbReduceU32Result, processing_db_reduce_u32_validation_reason
+}
+use std.common.processing.db_reduce_u32_word_abi.{
+    PROCESSING_DB_REDUCE_U32_LOGICAL_BYTES, processing_db_reduce_u32_count_present,
+    processing_db_reduce_u32_decode_words, processing_db_reduce_u32_word_layout
+}
+use std.common.processing.db_group_u32_ir.{ProcessingDbGroupU32CountIr, ProcessingDbGroupU32Count}
+use std.common.processing.db_group_u32_word_abi.{PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP,
+    processing_db_group_u32_decode_words, processing_db_group_u32_pack_masks,
+    ProcessingDbGroupU32WordLayout, processing_db_group_u32_freeze_and_preflight,
+    processing_db_distinct_u32_group_request, processing_db_distinct_u32_group_rows, processing_db_distinct_u32_group_error
+}
+use std.common.processing.db_window_u32_ir.{ProcessingDbWindowU32SumIr, ProcessingDbWindowU32Sum}
+use std.common.processing.db_window_u32_word_abi.{processing_db_window_u32_pack_presence}
+use std.gc_async_mut.processing.vulkan_db_group_u32_abi.{
+    processing_vulkan_distinct_u32_layout, processing_vulkan_group_u32_validate
+}
+use std.gc_async_mut.processing.vulkan_db_window_u32_abi.{processing_vulkan_window_u32_decode_with_presence, processing_vulkan_window_u32_validate}
 use std.common.processing.prepared_cpu.{
-    PreparedProcessingCpuPlan, ProcessingCpuOperation, ProcessingCpuOutput, processing_complete_cpu
+    PreparedProcessingCpuPlan, ProcessingCpuOperation, ProcessingCpuOutput, processing_complete_cpu, processing_prepare_cpu,
+    processing_group_window_strict_reason
 }
 use std.gc_async_mut.processing.vulkan_ring_db_filter_u32.{
-    ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome, ProcessingVulkanScanOutput
+    ProcessingVulkanRingScan, ProcessingVulkanRingScanOutcome, ProcessingVulkanScanOutput, processing_vulkan_scan_validate_plan
 }
 
 use std.gc_async_mut.processing.vulkan_ring_tile_gemm.{
     ProcessingVulkanRingTile, ProcessingVulkanRingTileOutcome, ProcessingVulkanTileOutput
 }
 
+use std.common.processing.prepared_cpu.{ProcessingTileGemmTwoSlotStoreIr}
+use std.common.processing.tile_ir.{
+    ProcessingTileF32Accumulator, ProcessingTileStoreIr, ProcessingTileStoreResult,
+    processing_tile_store_target_validation, processing_tile_store_cpu_execute
+}
+use std.common.processing.tile_two_slot_word_abi.{ProcessingTileTwoSlotProgram}
+use std.gc_async_mut.processing.vulkan_tile_two_slot_abi.{
+    processing_vulkan_tile_two_slot_program, processing_vulkan_tile_two_slot_validate
+}
+use std.common.processing.tile_ir.{ProcessingTileRowReductionIr, ProcessingTileRowReductionKind, ProcessingTileRowReductionResult}
+use std.common.processing.tile_row_reduction_word_abi.{
+    processing_tile_row_reduction_decode_words, processing_tile_row_reduction_word_layout
+}
+use std.common.processing.tile_ir.{ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind, ProcessingTileF32RowPrefix}
+use std.common.processing.tile_row_prefix_word_abi.{
+    processing_tile_row_prefix_word_layout, processing_tile_row_prefix_decode_words
+}
+use std.gc_async_mut.processing.vulkan_ring_dispatch.{
+    ProcessingVulkanProgramKey, ProcessingVulkanRingWords, ProcessingVulkanRingDispatchOutcome, processing_vulkan_tile_row_prefix_key,
+    processing_vulkan_tile_row_reduction_key
+}
+
+use std.common.processing.selection_tile_ir.{
+    ProcessingSelectionTileIr, ProcessingSelectionTilePresenceIrV2, ProcessingSelectionTileOutput,
+    processing_selection_tile_presence_scan_v2, processing_selection_tile_validate_presence_v2,
+    processing_selection_tile_validate_inputs,
+    processing_selection_tile_has_source, processing_selection_tile_logical_bytes, processing_selection_tile_copy_gemm
+}
+use std.common.processing.selection_tile_word_abi.{
+    ProcessingSelectionTileTransfers, PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2,
+    processing_selection_tile_pack_presence_operands_v2,
+    processing_selection_tile_word_layout, processing_selection_tile_presence_word_layout_v2,
+    processing_selection_tile_pack_presence_v2
+}
+use std.nogc_sync_mut.gpu.engine2d.vulkan_word_io.{VULKAN_WORD_TRANSFER_LIMIT}
+
+struct ProcessingVulkanSelectionTileOutput:
+    device_uuid: text
+    driver_uuid: text
+    selection: ProcessingSelectionTileOutput
+    readback_bytes: u64
+    transfers: ProcessingSelectionTileTransfers
+
+struct ProcessingVulkanTileTwoSlotStoreOutput:
+    device_uuid: text
+    driver_uuid: text
+    store: ProcessingTileStoreResult
+    readback_bytes: u64
+
+struct ProcessingVulkanTileRowReductionOutput:
+    device_uuid: text
+    driver_uuid: text
+    reduction: ProcessingTileRowReductionResult
+    readback_bytes: u64
+
+struct ProcessingVulkanTileRowPrefixOutput:
+    device_uuid: text
+    driver_uuid: text
+    prefix: ProcessingTileF32RowPrefix
+    readback_bytes: u64
+
+struct _VulkanTilePrefixSubmission:
+    ir: ProcessingTileRowPrefixIr
+    logical_bytes: u64
+
+struct ProcessingVulkanGroupU32Output:
+    device_uuid: text
+    driver_uuid: text
+    groups: [ProcessingDbGroupU32Count]
+    readback_bytes: u64
+
+struct ProcessingVulkanDistinctU32Output:
+    device_uuid: text
+    driver_uuid: text
+    row_ids: [i64]
+    readback_bytes: u64
+
+struct ProcessingVulkanWindowU32Output:
+    device_uuid: text
+    driver_uuid: text
+    sums: [ProcessingDbWindowU32Sum]
+    readback_bytes: u64
+
+struct ProcessingVulkanJoinU32Output:
+    device_uuid: text
+    driver_uuid: text
+    pairs: [ProcessingDbJoinPair]
+    readback_bytes: u64
+
+struct ProcessingVulkanReduceU32Output:
+    device_uuid: text
+    driver_uuid: text
+    summary: ProcessingDbReduceU32Result
+    readback_bytes: u64
+
+struct _VulkanReduceShape:
+    rows: i64
+    present_count: i64
+
+struct _VulkanWindowShape:
+    rows: i64
+    width: i64
+    minimum: i64
+    presence_words: [u32]
+
+struct _VulkanGroupedSubmission:
+    ir: ProcessingDbGroupU32CountIr
+    distinct: bool
+
+pub(package) enum ProcessingVulkanRankU32Kind:
+    Sort
+    TopK
+
+struct _VulkanRankSubmission:
+    keys: ProcessingDbJoinU32Column
+    layout: ProcessingDbRankU32WordLayout
+    kind: ProcessingVulkanRankU32Kind
+
+struct ProcessingVulkanRankU32Output:
+    row_ids: [i64]
+    device_uuid: text
+    driver_uuid: text
+    readback_bytes: u64
+
+enum _VulkanDbSubmission:
+    Group(_VulkanGroupedSubmission)
+    Window(_VulkanWindowShape)
+    Reduce(_VulkanReduceShape)
+    InnerJoin(ProcessingDbInnerJoinU32Submission)
+    OuterJoin(ProcessingDbOuterJoinU32Submission)
+    ExistenceJoin(ProcessingDbExistenceJoinU32Submission)
+    FullJoin(ProcessingDbFullJoinU32Submission)
+    Rank(_VulkanRankSubmission)
+
 enum ProcessingVulkanSosixOutput:
     HostLegacy([u32])
+    HostPortableU32(ProcessingCpuOutput)
     Scan(ProcessingVulkanScanOutput)
     ScanNoWork
     Tile(ProcessingVulkanTileOutput)
+    TileTwoSlotStore(ProcessingVulkanTileTwoSlotStoreOutput)
+    TileTwoSlotStoreNoWork(ProcessingTileStoreResult)
     TileNoWork(ProcessingTileGemmResult)
+    TileRowReduction(ProcessingVulkanTileRowReductionOutput)
+    TileRowReductionNoWork(ProcessingCpuOutput)
+    HostTileRowReduction(ProcessingCpuOutput)
+    TileRowPrefix(ProcessingVulkanTileRowPrefixOutput)
+    TileRowPrefixNoWork(ProcessingTileF32RowPrefix)
+    HostTileRowPrefix(ProcessingTileF32RowPrefix)
+    SelectionTile(ProcessingVulkanSelectionTileOutput)
+    SelectionTileNoWork(ProcessingSelectionTileOutput)
+    SelectionTilePresenceV2(ProcessingVulkanSelectionTileOutput)
+    SelectionTilePresenceV2NoWork(ProcessingSelectionTileOutput)
+    GroupU32Count(ProcessingVulkanGroupU32Output)
+    GroupU32CountNoWork
+    DistinctU32(ProcessingVulkanDistinctU32Output)
+    DistinctU32NoWork
+    WindowU32Sum(ProcessingVulkanWindowU32Output)
+    WindowU32SumNoWork
+    ReduceU32(ProcessingVulkanReduceU32Output)
+    ReduceU32NoWork(ProcessingDbReduceU32Result)
+    SortU32(ProcessingVulkanRankU32Output)
+    SortU32NoWork
+    TopKU32(ProcessingVulkanRankU32Output)
+    TopKU32NoWork
+    JoinU32(ProcessingVulkanJoinU32Output)
+    JoinU32NoWork
+
+struct _VulkanDbCompletion:
+    output: ProcessingVulkanSosixOutput
+    logical_bytes: u64
+
+
+struct _VulkanSelectionScanStage:
+    request: ProcessingSelectionTileIr
+    expected_device_token: i64
+    key_presence: [bool]? = None
+
+struct _VulkanSelectionTileStage:
+    scan: ProcessingVulkanScanOutput
+    source_rows: i64
+    output_cols: i64
+    presence_v2: bool = false
+
+enum _VulkanSelectionStage:
+    Resident(bool)
+    Scan(_VulkanSelectionScanStage)
+    Tile(_VulkanSelectionTileStage)
+
+enum _VulkanSelectionProgress:
+    Pending
+    Unknown
+    Failed(text)
+    Completed(ProcessingVulkanSelectionTileOutput)
+
+fn _vulkan_selection_tile_preflight(ir: ProcessingSelectionTileIr) -> Result<(), text>:
+    processing_selection_tile_validate_inputs(ir.scan, ir.left)?
+    val scan = processing_vulkan_scan_validate_plan(ir.scan, true)
+    if not scan.valid:
+        return Err(scan.reason)
+    if not processing_selection_tile_has_source(ir):
+        return Ok(())
+    if ir.right.len().to_i64() > VULKAN_WORD_TRANSFER_LIMIT:
+        return Err("tile-gemm-output-limit")
+    Ok(())
+
+fn _vulkan_selection_copy_result(scan: ProcessingVulkanScanOutput, source_rows: i64, cols: i64,
+        values: [f32], tile_readback: u64, presence_v2: bool = false) -> _VulkanSelectionProgress:
+    val tiled = tile_readback > 0u64
+    val rows = scan.row_ids.len().to_i64()
+    val right_bytes: u64 = if tiled: ((cols + 1) / 2).to_u64() * 4u64 else: 0u64
+    val gathered_bytes: u64 = if tiled: ((rows + 1) / 2).to_u64() * 4u64 else: 0u64
+    val mask_words = if presence_v2: (source_rows + 31) / 32 else: 0
+    val poison_words = if presence_v2: source_rows + 1 else: 0
+    val transfers = ProcessingSelectionTileTransfers(scan_upload_bytes: (source_rows + mask_words).to_u64() * 4u64,
+        tile_operand_upload_bytes: right_bytes, host_initialization_upload_bytes: poison_words.to_u64() * 4u64,
+        device_initialization_bytes: 0u64,
+        intermediate_readback_bytes: if tiled: scan.readback_bytes else: 0u64,
+        intermediate_upload_bytes: gathered_bytes, final_scan_readback_bytes: if tiled: 0u64 else: scan.readback_bytes,
+        final_tile_readback_bytes: tile_readback)
+    _VulkanSelectionProgress.Completed(ProcessingVulkanSelectionTileOutput(
+        device_uuid: scan.device_uuid, driver_uuid: scan.driver_uuid,
+        selection: ProcessingSelectionTileOutput(row_ids: scan.row_ids, cols: cols, values: values),
+        readback_bytes: scan.readback_bytes + tile_readback, transfers: transfers))
+
+fn _vulkan_two_slot_gemm(operation: ProcessingCpuOperation) -> Result<ProcessingTileGemmIr, text>:
+    match operation:
+        case ProcessingCpuOperation.TileGemmTwoSlot(gemm): Ok(gemm)
+        case ProcessingCpuOperation.TileGemmTwoSlotStore(request): Ok(request.gemm)
+        case _: Err("processing-tile-two-slot-operation-mismatch")
+
+fn _vulkan_finish_tile_store(result: ProcessingTileGemmResult,
+        request: ProcessingTileGemmTwoSlotStoreIr) -> Result<ProcessingTileStoreResult, text>:
+    val fragment = ProcessingTileF32Accumulator(rows: result.rows, cols: result.cols, values: result.values)
+    processing_tile_store_cpu_execute(ProcessingTileStoreIr(destination: request.destination,
+        fragment: fragment, region: request.region))
 
 class ProcessingVulkanSosixScan:
     scan: ProcessingVulkanRingScan
     tile: ProcessingVulkanRingTile
     active_tile: bool
+    active_tile_store: ProcessingTileGemmTwoSlotStoreIr? = None
+    active_tile_rows: ProcessingTileRowReductionIr? = None
+    active_prefix: _VulkanTilePrefixSubmission?
+    active_selection: _VulkanSelectionStage?
+    active_db: _VulkanDbSubmission? = None
     strict_scan: bool
     binding: ProcessingBinding
     slot_index: u32
     slot: SosixOperationSlot
     native_token: i64
     unknown: bool
+    exhausted_result_consumed: bool
     closed: bool
     output: ProcessingVulkanSosixOutput?
     failure: text
@@ -62,10 +338,10 @@ class ProcessingVulkanSosixScan:
         if not scan.dispatch.ring.is_open():
             return Err("vulkan-ring-unavailable")
         val tile = ProcessingVulkanRingTile(dispatch: scan.dispatch, rows: 0, columns: 0)
-        Ok(ProcessingVulkanSosixScan(scan: scan, tile: tile, active_tile: false, strict_scan: strict_scan,
+        Ok(ProcessingVulkanSosixScan(scan: scan, tile: tile, active_tile: false, active_prefix: None, active_selection: None, strict_scan: strict_scan,
             binding: processing_binding_snapshot(ProcessingBinding(session: session, provider_generation: generation.to_u64())),
             slot_index: slot_index, slot: sosix_operation_slot_new(),
-            native_token: 0, unknown: false, closed: false, output: None, failure: ""))
+            native_token: 0, unknown: false, exhausted_result_consumed: false, closed: false, output: None, failure: ""))
 
     me prepare(expected_device_token: i64) -> Result<bool, text>:
         if not processing_binding_is_valid(self.binding) or self.closed:
@@ -76,6 +352,66 @@ class ProcessingVulkanSosixScan:
         if not processing_binding_is_valid(self.binding) or self.closed:
             return Err("invalid-processing-binding")
         self.tile.prepare(expected_device_token)
+
+    me prepare_selection_tile(ir: ProcessingSelectionTileIr, expected_device_token: i64,
+            prefer_resident: bool) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-selection-tile-unavailable")
+        _vulkan_selection_tile_preflight(ir)?
+        if not processing_selection_tile_has_source(ir):
+            return Ok(false)
+        if prefer_resident and ir.right.len() > 0 and
+           processing_selection_tile_word_layout(ir.scan, ir.left, ir.right).is_ok():
+            match self.scan.dispatch.prepare_selection_tile(expected_device_token):
+                case Ok(true): return Ok(true)
+                case _: pass
+        self._prepare_selection_tile_copy(expected_device_token, ir.right.len() > 0)?
+        Ok(false)
+
+    me prepare_selection_presence_v2(ir: ProcessingSelectionTilePresenceIrV2, expected_device_token: i64,
+            prefer_resident: bool = false) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-selection-presence-v2-unavailable")
+        val layout = processing_selection_tile_presence_word_layout_v2(ir)?
+        processing_selection_tile_validate_presence_v2(ir)?
+        if ir.keys.values.len() == 0:
+            return Ok(false)
+        if prefer_resident and layout.output_words > 0:
+            match self.scan.dispatch.prepare_selection_presence_resident_v2(expected_device_token, layout):
+                case Ok(true): return Ok(true)
+                case _: pass
+        self._prepare_selection_presence_copy_v2(expected_device_token, ir.right.len() > 0)?
+        Ok(false)
+
+    me _prepare_selection_presence_copy_v2(expected_device_token: i64, needs_tile: bool) -> Result<(), text>:
+        if self.scan.dispatch.token != 0:
+            return Err("vulkan-ring-pipeline-in-flight")
+        if needs_tile:
+            _ = self.tile.prepare(expected_device_token)?
+        _ = self.scan.dispatch.prepare(expected_device_token, ProcessingVulkanProgramKey.ScanPresenceV2)?
+        Ok(())
+
+    me _prepare_selection_tile_copy(expected_device_token: i64, needs_tile: bool) -> Result<(), text>:
+        if self.scan.dispatch.token != 0:
+            return Err("vulkan-ring-pipeline-in-flight")
+        # Admit both programs before accepting work. The ring keeps both
+        # whenever its bounded cache allows it; the copy path can load Tile
+        # again after Scan retires when only one program fits.
+        if needs_tile:
+            _ = self.tile.prepare(expected_device_token)?
+        _ = self.scan.prepare(expected_device_token, true)?
+        Ok(())
+
+    me prepare_tile_row_reduction(expected_device_token: i64, kind: ProcessingTileRowReductionKind) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-tile-row-reduction-unavailable")
+        self.scan.dispatch.prepare(expected_device_token, processing_vulkan_tile_row_reduction_key(kind))
+
+    me prepare_tile_row_prefix(expected_device_token: i64, kind: ProcessingTileRowPrefixKind) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-tile-row-prefix-unavailable")
+        val program = processing_vulkan_tile_row_prefix_key(kind)?
+        self.scan.dispatch.prepare(expected_device_token, program)
 
     me submit(ir: ProcessingDbFilterU32Ir) -> Result<ProcessingTicket, text>:
         if self.closed or not processing_binding_is_valid(self.binding):
@@ -93,6 +429,7 @@ class ProcessingVulkanSosixScan:
             case ProcessingVulkanRingScanOutcome.Rejected(reason): return Err(reason)
             case _: return Err("vulkan-ring-scan-invalid-submit-outcome")
         self.active_tile = false
+        self.active_prefix = None
         self.slot = begun.slot
         Ok(processing_ticket_snapshot(ProcessingTicket(
             binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
@@ -100,8 +437,16 @@ class ProcessingVulkanSosixScan:
     me submit_host_legacy(plan: PreparedProcessingCpuPlan) -> Result<ProcessingTicket, text>:
         if self.closed or not processing_binding_is_valid(self.binding):
             return Err("vulkan-sosix-host-unavailable")
+        if self.strict_scan:
+            val refusal = processing_group_window_strict_reason(plan.operation)
+            if refusal != "": return Err(refusal)
+            return Err("processing-vulkan-strict-operation-unsupported")
         match plan.operation:
-            case ProcessingCpuOperation.Legacy(_): pass
+            case ProcessingCpuOperation.Legacy(_) | ProcessingCpuOperation.TileRowPrefix(_) | ProcessingCpuOperation.TileRowReduction(_): pass
+            case ProcessingCpuOperation.GroupU32Count(_) | ProcessingCpuOperation.WindowU32Sum(_) |
+                    ProcessingCpuOperation.DistinctU32(_) |
+                    ProcessingCpuOperation.SortU32(_) | ProcessingCpuOperation.TopKU32(_) |
+                    ProcessingCpuOperation.JoinU32(_) | ProcessingCpuOperation.ReduceU32(_): pass
             case _: return Err("processing-vulkan-host-operation-unsupported")
         val result = match processing_complete_cpu(plan, self.binding, self.slot_index, self.slot):
             case Ok(completed): completed
@@ -113,23 +458,259 @@ class ProcessingVulkanSosixScan:
                 self.unknown = false
                 self.output = Some(ProcessingVulkanSosixOutput.HostLegacy(values))
                 Ok(processing_ticket_snapshot(result.completion.ticket))
+            case ProcessingCpuOutput.TileRowReduction(_):
+                self.slot = result.slot
+                self.active_tile = false
+                self.active_prefix = None
+                self.active_tile_rows = None
+                self.unknown = false
+                self.output = Some(ProcessingVulkanSosixOutput.HostTileRowReduction(result.output))
+                Ok(processing_ticket_snapshot(result.completion.ticket))
+            case ProcessingCpuOutput.TileRowPrefix(prefix):
+                self.slot = result.slot
+                self.active_tile = false
+                self.active_prefix = None
+                self.unknown = false
+                self.output = Some(ProcessingVulkanSosixOutput.HostTileRowPrefix(prefix))
+                Ok(processing_ticket_snapshot(result.completion.ticket))
+            case ProcessingCpuOutput.GroupU32Count(_) | ProcessingCpuOutput.WindowU32Sum(_) |
+                    ProcessingCpuOutput.DistinctU32(_) |
+                    ProcessingCpuOutput.SortU32(_) | ProcessingCpuOutput.TopKU32(_) |
+                    ProcessingCpuOutput.JoinU32(_) | ProcessingCpuOutput.ReduceU32(_):
+                self.slot = result.slot
+                self.active_tile = false
+                self.active_prefix = None
+                self.unknown = false
+                self.output = Some(ProcessingVulkanSosixOutput.HostPortableU32(result.output))
+                Ok(processing_ticket_snapshot(result.completion.ticket))
             case _: Err("vulkan-sosix-host-invalid-output")
+
+    # @allow(primitive_api) The Vulkan provider supplies the opaque device token and the native storage bound is measured in u32 words.
+    pub(package) me prepare_db_words(expected_device_token: i64, program: ProcessingVulkanProgramKey,
+            words: i64) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-database-operation-unavailable")
+        self.scan.dispatch.prepare(expected_device_token, program, words)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for group submission.
+    pub(package) me submit_group_u32(ir: ProcessingDbGroupU32CountIr, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-group-u32-unavailable")
+        val layout = processing_vulkan_group_u32_validate(ir)?
+        self._submit_grouped_u32(ir, layout, expected_device_token, false)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for distinct submission.
+    pub(package) me submit_distinct_u32(ir: ProcessingDbDistinctU32Ir, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-distinct-u32-unavailable")
+        val layout = processing_vulkan_distinct_u32_layout(ir)?
+        val frozen = match processing_db_group_u32_freeze_and_preflight(processing_db_distinct_u32_group_request(ir)):
+            case Ok(value): value
+            case Err(reason): return Err(processing_db_distinct_u32_group_error(reason))
+        self._submit_grouped_u32(frozen, layout, expected_device_token, true)
+
+    me _submit_grouped_u32(ir: ProcessingDbGroupU32CountIr, layout: ProcessingDbGroupU32WordLayout,
+            expected_device_token: i64, distinct: bool) -> Result<ProcessingTicket, text>:
+        val rows = ir.keys.values.len()
+        if rows == 0:
+            val output = if distinct: ProcessingVulkanSosixOutput.DistinctU32NoWork
+                else: ProcessingVulkanSosixOutput.GroupU32CountNoWork
+            return self._complete_no_work(output)
+        val program = ProcessingVulkanProgramKey.GroupU32Count
+        _ = self.prepare_db_words(expected_device_token, program, layout.total_words)?
+        val include_missing = if ir.include_missing_keys: 1u32 else: 0u32
+        val push = [rows.to_u32(), include_missing, layout.output_capacity.to_u32(), layout.table_slots.to_u32()]
+        self._submit_db_words(_VulkanDbSubmission.Group(_VulkanGroupedSubmission(ir: ir, distinct: distinct)),
+            program, ir.keys.values,
+            processing_db_group_u32_pack_masks(ir), push, layout.total_words - layout.output_offset)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for window submission.
+    pub(package) me submit_window_u32(ir: ProcessingDbWindowU32SumIr, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-window-u32-unavailable")
+        val layout = processing_vulkan_window_u32_validate(ir)?
+        val rows = ir.column.values.len()
+        if rows == 0:
+            return self._complete_no_work(ProcessingVulkanSosixOutput.WindowU32SumNoWork)
+        val program = ProcessingVulkanProgramKey.WindowU32Sum
+        _ = self.prepare_db_words(expected_device_token, program, layout.total_words)?
+        val masks = processing_db_window_u32_pack_presence(ir.column.present)
+        val shape = _VulkanWindowShape(rows: rows, width: ir.width, minimum: ir.min_observations,
+            presence_words: masks)
+        val push = [rows.to_u32(), ir.width.to_u32(), ir.min_observations.to_u32()]
+        self._submit_db_words(_VulkanDbSubmission.Window(shape), program, ir.column.values,
+            masks, push, layout.output_words)
+
+    # @allow(primitive_api) The opaque Vulkan device token fences the required program pair. The result reports successful preparation.
+    pub(package) me prepare_inner_join_u32(submission: ProcessingDbInnerJoinU32Submission,
+            expected_device_token: i64) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-inner-join-u32-unavailable")
+        val layout = processing_db_inner_join_u32_layout(submission)?
+        if submission.no_work(): return Ok(true)
+        self.scan.dispatch.prepare_join(expected_device_token, layout.total_words, true)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for inner-join submission.
+    pub(package) me submit_inner_join_u32(ir: ProcessingDbJoinU32Ir, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-inner-join-u32-unavailable")
+        val submission = processing_db_inner_join_u32_freeze_and_preflight(ir)?
+        if submission.no_work():
+            return self._complete_no_work(ProcessingVulkanSosixOutput.JoinU32NoWork)
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        _ = self.prepare_inner_join_u32(submission, expected_device_token)?
+        val dispatched = self.scan.dispatch.submit_inner_join(submission)
+        self._retain_db_submission(begun, _VulkanDbSubmission.InnerJoin(submission), dispatched)
+
+    # @allow(primitive_api) The opaque Vulkan device token fences the outer-join program pair. The result reports successful preparation.
+    pub(package) me prepare_outer_join_u32(submission: ProcessingDbOuterJoinU32Submission,
+            expected_device_token: i64) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-outer-join-u32-unavailable")
+        val layout = processing_db_outer_join_u32_layout(submission)?
+        if submission.no_work(): return Ok(true)
+        self.scan.dispatch.prepare_join(expected_device_token, layout.total_words, layout.rank.rows > 0)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for outer-join submission.
+    pub(package) me submit_outer_join_u32(ir: ProcessingDbJoinU32Ir, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-outer-join-u32-unavailable")
+        val submission = processing_db_outer_join_u32_freeze_and_preflight(ir)?
+        if submission.no_work():
+            return self._complete_no_work(ProcessingVulkanSosixOutput.JoinU32NoWork)
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        _ = self.prepare_outer_join_u32(submission, expected_device_token)?
+        val dispatched = self.scan.dispatch.submit_outer_join(submission)
+        self._retain_db_submission(begun, _VulkanDbSubmission.OuterJoin(submission), dispatched)
+
+    # @allow(primitive_api) The opaque Vulkan device token fences the existence-join program pair. The result reports successful preparation.
+    pub(package) me prepare_existence_join_u32(submission: ProcessingDbExistenceJoinU32Submission,
+            expected_device_token: i64) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-existence-join-u32-unavailable")
+        val layout = processing_db_existence_join_u32_layout(submission)?
+        if submission.no_work(): return Ok(true)
+        self.scan.dispatch.prepare_join(expected_device_token, layout.words.total_words, layout.words.rank.rows > 0)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for existence-join submission.
+    pub(package) me submit_existence_join_u32(ir: ProcessingDbJoinU32Ir, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-existence-join-u32-unavailable")
+        val submission = processing_db_existence_join_u32_freeze_and_preflight(ir)?
+        if submission.no_work():
+            return self._complete_no_work(ProcessingVulkanSosixOutput.JoinU32NoWork)
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        _ = self.prepare_existence_join_u32(submission, expected_device_token)?
+        val dispatched = self.scan.dispatch.submit_existence_join(submission)
+        self._retain_db_submission(begun, _VulkanDbSubmission.ExistenceJoin(submission), dispatched)
+
+    # @allow(primitive_api) The opaque Vulkan device token fences the full-join program pair. The result reports successful preparation.
+    pub(package) me prepare_full_join_u32(submission: ProcessingDbFullJoinU32Submission,
+            expected_device_token: i64) -> Result<bool, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-full-join-u32-unavailable")
+        val layout = processing_db_full_join_u32_layout(submission)?
+        if submission.no_work(): return Ok(true)
+        self.scan.dispatch.prepare_join(expected_device_token, layout.total_words, layout.rank.rows > 0)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for full-join submission.
+    pub(package) me submit_full_join_u32(ir: ProcessingDbJoinU32Ir, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-full-join-u32-unavailable")
+        val submission = processing_db_full_join_u32_freeze_and_preflight(ir)?
+        if submission.no_work():
+            return self._complete_no_work(ProcessingVulkanSosixOutput.JoinU32NoWork)
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        _ = self.prepare_full_join_u32(submission, expected_device_token)?
+        val dispatched = self.scan.dispatch.submit_full_join(submission)
+        self._retain_db_submission(begun, _VulkanDbSubmission.FullJoin(submission), dispatched)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for rank submission.
+    pub(package) me submit_rank_u32(keys: ProcessingDbJoinU32Column, layout: ProcessingDbRankU32WordLayout,
+            kind: ProcessingVulkanRankU32Kind, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-rank-u32-unavailable")
+        if layout.limit == 0:
+            val empty = match kind:
+                case ProcessingVulkanRankU32Kind.Sort: ProcessingVulkanSosixOutput.SortU32NoWork
+                case ProcessingVulkanRankU32Kind.TopK: ProcessingVulkanSosixOutput.TopKU32NoWork
+            return self._complete_no_work(empty)
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        _ = self.prepare_db_words(expected_device_token, ProcessingVulkanProgramKey.RankU32, layout.total_words)?
+        val dispatched = self.scan.dispatch.submit_rank(keys, layout.limit, layout.flags)
+        val active = _VulkanRankSubmission(keys: keys, layout: layout, kind: kind)
+        self._retain_db_submission(begun, _VulkanDbSubmission.Rank(active), dispatched)
+
+    # @allow(primitive_api) The opaque device token fences the selected Vulkan provider generation for reduction submission.
+    pub(package) me submit_reduce_u32(ir: ProcessingDbReduceU32Ir, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-reduce-u32-unavailable")
+        val reason = processing_db_reduce_u32_validation_reason(ir)
+        if reason != "ok": return Err(reason)
+        val layout = processing_db_reduce_u32_word_layout(ir.column.values.len())?
+        if layout.rows == 0:
+            val summary = processing_db_reduce_u32_decode_words([], 0, 0)?
+            return self._complete_no_work(ProcessingVulkanSosixOutput.ReduceU32NoWork(summary),
+                PROCESSING_DB_REDUCE_U32_LOGICAL_BYTES)
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted: return Err(begun.reason)
+        _ = self.prepare_db_words(expected_device_token, ProcessingVulkanProgramKey.ReduceU32, layout.total_words)?
+        val masks = processing_db_window_u32_pack_presence(ir.column.present)
+        val shape = _VulkanReduceShape(rows: layout.rows, present_count: processing_db_reduce_u32_count_present(ir.column.present))
+        val dispatched = self.scan.dispatch.submit_reduce_u32(ir.column.values, masks)
+        self._retain_db_submission(begun, _VulkanDbSubmission.Reduce(shape), dispatched)
+
+    me _submit_db_words(active: _VulkanDbSubmission, program: ProcessingVulkanProgramKey,
+            input: [u32], masks: [u32], push: [u32], output_words: i64) -> Result<ProcessingTicket, text>:
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        val dispatched = self.scan.dispatch.submit(program, input, masks, push, output_words, false)
+        self._retain_db_submission(begun, active, dispatched)
+
+    me _retain_db_submission(begun: SosixOperationBeginResult, active: _VulkanDbSubmission,
+            dispatched: ProcessingVulkanRingDispatchOutcome) -> Result<ProcessingTicket, text>:
+        match dispatched:
+            case ProcessingVulkanRingDispatchOutcome.Pending(token):
+                self.native_token = token
+                self.unknown = false
+            case ProcessingVulkanRingDispatchOutcome.Unknown(token):
+                self.native_token = token
+                self.unknown = true
+            case ProcessingVulkanRingDispatchOutcome.Rejected(reason): return Err(reason)
+            case _: return Err("vulkan-ring-database-invalid-submit-outcome")
+        self.active_db = Some(active)
+        self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
 
     me submit_empty_scan() -> Result<ProcessingTicket, text>:
         if self.closed or not processing_binding_is_valid(self.binding):
             return Err("vulkan-sosix-scan-unavailable")
         self._complete_no_work(ProcessingVulkanSosixOutput.ScanNoWork)
 
-    me _complete_no_work(output: ProcessingVulkanSosixOutput) -> Result<ProcessingTicket, text>:
+    me _complete_no_work(output: ProcessingVulkanSosixOutput, logical_bytes: u64 = 0u64) -> Result<ProcessingTicket, text>:
         val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
         if not begun.accepted:
             return Err(begun.reason)
-        val completed = sosix_operation_complete(begun.slot, begun.operation, 0i32, 0u64, 0u64)
+        val completed = sosix_operation_complete(begun.slot, begun.operation, 0i32, logical_bytes, 0u64)
         if not completed.accepted:
             return Err(completed.reason)
         self.slot = completed.slot
+        self.active_prefix = None
+        self.active_tile_store = None
         self.active_tile = match output:
-            case ProcessingVulkanSosixOutput.TileNoWork(_): true
+            case ProcessingVulkanSosixOutput.TileNoWork(_) | ProcessingVulkanSosixOutput.TileTwoSlotStoreNoWork(_): true
             case _: false
         self.unknown = false
         self.output = Some(output)
@@ -159,11 +740,423 @@ class ProcessingVulkanSosixScan:
             case ProcessingVulkanRingTileOutcome.Rejected(reason): return Err(reason)
             case _: return Err("vulkan-ring-tile-invalid-submit-outcome")
         self.active_tile = true
+        self.active_tile_store = None
+        self.active_prefix = None
         self.slot = begun.slot
         Ok(processing_ticket_snapshot(ProcessingTicket(
             binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
 
+    me prepare_tile_two_slot(plan: PreparedProcessingCpuPlan, expected_device_token: i64) -> Result<ProcessingTileTwoSlotProgram, text>:
+        if self.closed or not self.strict_scan:
+            return Err("processing-tile-two-slot-vulkan-strict-required")
+        if not processing_bindings_match(plan.binding, self.binding):
+            return Err("processing-plan-binding-mismatch")
+        val gemm = _vulkan_two_slot_gemm(plan.operation)?
+        val program = processing_vulkan_tile_two_slot_program(gemm)?
+        if processing_vulkan_tile_two_slot_validate(gemm, program)?:
+            _ = self.tile.prepare_two_slot(expected_device_token, program)?
+        Ok(program)
+
+    me submit_tile_two_slot(plan: PreparedProcessingCpuPlan, program: ProcessingTileTwoSlotProgram,
+            expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if self.closed or not self.strict_scan:
+            return Err("processing-tile-two-slot-vulkan-strict-required")
+        if not processing_bindings_match(plan.binding, self.binding):
+            return Err("processing-plan-binding-mismatch")
+        val gemm = _vulkan_two_slot_gemm(plan.operation)?
+        if processing_vulkan_tile_two_slot_program(gemm)? != program:
+            return Err("processing-tile-two-slot-program-mismatch")
+        val has_output = processing_vulkan_tile_two_slot_validate(gemm, program)?
+        val store: ProcessingTileGemmTwoSlotStoreIr? = match plan.operation:
+            case ProcessingCpuOperation.TileGemmTwoSlotStore(request): Some(request)
+            case _: None
+        match store:
+            case Some(request):
+                if gemm.left.rows != request.region.rows or gemm.right.cols != request.region.cols:
+                    return Err("tile-panel-store-shape-mismatch")
+                val reason = processing_tile_store_target_validation(request.destination, request.region,
+                    gemm.left.rows, gemm.right.cols)
+                if reason != "ok": return Err(reason)
+            case None: pass
+        if not has_output:
+            val result = ProcessingTileGemmResult(valid: true, reason: "no-work",
+                rows: gemm.left.rows, cols: gemm.right.cols, values: [])
+            match store:
+                case Some(request):
+                    val stored = _vulkan_finish_tile_store(result, request)?
+                    return self._complete_no_work(ProcessingVulkanSosixOutput.TileTwoSlotStoreNoWork(stored))
+                case None:
+                    return self._complete_no_work(ProcessingVulkanSosixOutput.TileNoWork(result))
+        _ = self.tile.prepare_two_slot(expected_device_token, program)?
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        match self.tile.submit_two_slot(gemm, program):
+            case ProcessingVulkanRingTileOutcome.Pending(token):
+                self.native_token = token
+                self.unknown = false
+            case ProcessingVulkanRingTileOutcome.Unknown(token):
+                self.native_token = token
+                self.unknown = true
+            case ProcessingVulkanRingTileOutcome.Rejected(reason): return Err(reason)
+            case _: return Err("vulkan-ring-tile-two-slot-invalid-submit-outcome")
+        self.active_tile = true
+        self.active_tile_store = store
+        self.active_prefix = None
+        self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me submit_tile_row_reduction(ir: ProcessingTileRowReductionIr, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-tile-row-reduction-unavailable")
+        val layout = processing_tile_row_reduction_word_layout(ir)?
+        if layout.output_words == 0:
+            val reductions = processing_tile_row_reduction_decode_words([], ir)?
+            val output = ProcessingCpuOutput.TileRowReduction(reductions)
+            return self._complete_no_work(ProcessingVulkanSosixOutput.TileRowReductionNoWork(output))
+        _ = self.prepare_tile_row_reduction(expected_device_token, ir.kind)?
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        match self.scan.dispatch.submit_tile_row_reduction(ir):
+            case ProcessingVulkanRingDispatchOutcome.Pending(token):
+                self.native_token = token
+                self.unknown = false
+            case ProcessingVulkanRingDispatchOutcome.Unknown(token):
+                self.native_token = token
+                self.unknown = true
+            case ProcessingVulkanRingDispatchOutcome.Rejected(reason): return Err(reason)
+            case _: return Err("vulkan-ring-tile-row-reduction-invalid-submit-outcome")
+        self.active_tile_rows = Some(ir)
+        self.active_tile = false
+        self.active_prefix = None
+        self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me submit_tile_row_prefix(ir: ProcessingTileRowPrefixIr, expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-tile-row-prefix-unavailable")
+        val layout = processing_tile_row_prefix_word_layout(ir)?
+        if layout.output_words == 0:
+            val prefix = processing_tile_row_prefix_decode_words([], ir)?
+            return self._complete_no_work(ProcessingVulkanSosixOutput.TileRowPrefixNoWork(prefix))
+        _ = self.prepare_tile_row_prefix(expected_device_token, ir.kind)?
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        match self.scan.dispatch.submit_tile_row_prefix(ir):
+            case ProcessingVulkanRingDispatchOutcome.Pending(token):
+                self.native_token = token
+                self.unknown = false
+            case ProcessingVulkanRingDispatchOutcome.Unknown(token):
+                self.native_token = token
+                self.unknown = true
+            case ProcessingVulkanRingDispatchOutcome.Rejected(reason): return Err(reason)
+            case _: return Err("vulkan-ring-tile-row-prefix-invalid-submit-outcome")
+        self.active_tile = false
+        self.active_prefix = Some(
+            _VulkanTilePrefixSubmission(ir: ir, logical_bytes: layout.logical_bytes))
+        self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me submit_selection_tile(ir: ProcessingSelectionTileIr, expected_device_token: i64,
+            resident: bool) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-selection-tile-unavailable")
+        _vulkan_selection_tile_preflight(ir)?
+        if not processing_selection_tile_has_source(ir):
+            val empty = ProcessingSelectionTileOutput(row_ids: [], cols: ir.right.len().to_i64(), values: [])
+            return self._complete_no_work(ProcessingVulkanSosixOutput.SelectionTileNoWork(empty))
+        if resident:
+            if ir.right.len() == 0:
+                return Err("vulkan-sosix-selection-tile-resident-empty-width")
+            _ = processing_selection_tile_word_layout(ir.scan, ir.left, ir.right)?
+            _ = self.scan.dispatch.prepare_selection_tile(expected_device_token)?
+        else:
+            self._prepare_selection_tile_copy(expected_device_token, ir.right.len() > 0)?
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        var stage = _VulkanSelectionStage.Resident(false)
+        if resident:
+            match self.scan.dispatch.submit_selection_tile(ir.scan, ir.left, ir.right, ir.relu):
+                case ProcessingVulkanRingDispatchOutcome.Pending(token):
+                    self.native_token = token
+                    self.unknown = false
+                case ProcessingVulkanRingDispatchOutcome.Unknown(token):
+                    self.native_token = token
+                    self.unknown = true
+                case ProcessingVulkanRingDispatchOutcome.Rejected(reason): return Err(reason)
+                case _: return Err("vulkan-ring-selection-tile-invalid-submit-outcome")
+        else:
+            # Scan can outlive the arrays supplied by a direct ring caller.
+            val snapshot = processing_prepare_cpu(self.binding, ProcessingCpuOperation.SelectionTile(ir))?
+            val frozen = match snapshot.operation:
+                case ProcessingCpuOperation.SelectionTile(value): value
+                case _: return Err("vulkan-sosix-selection-tile-invalid-snapshot")
+            match self.scan.submit(frozen.scan, true):
+                case ProcessingVulkanRingScanOutcome.Pending(token):
+                    self.native_token = token
+                    self.unknown = false
+                case ProcessingVulkanRingScanOutcome.Unknown(token):
+                    self.native_token = token
+                    self.unknown = true
+                case ProcessingVulkanRingScanOutcome.Rejected(reason):
+                    # The earlier dispatcher can retain a recording token while
+                    # refusing submission. It still requires device-idle recovery.
+                    if not self.scan.dispatch.poisoned or self.scan.dispatch.token <= 0:
+                        return Err(reason)
+                    self.native_token = self.scan.dispatch.token
+                    self.unknown = true
+                case _: return Err("vulkan-ring-selection-tile-invalid-scan-submit-outcome")
+            stage = _VulkanSelectionStage.Scan(
+                _VulkanSelectionScanStage(request: frozen, expected_device_token: expected_device_token))
+        self.active_tile = false
+        self.active_prefix = None
+        self.active_selection = Some(stage)
+        self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me submit_selection_presence_v2(ir: ProcessingSelectionTilePresenceIrV2, expected_device_token: i64,
+            resident: bool = false) -> Result<ProcessingTicket, text>:
+        if resident:
+            return self._submit_selection_presence_resident_v2(ir, expected_device_token)
+        _ = self.prepare_selection_presence_v2(ir, expected_device_token)?
+        if ir.keys.values.len() == 0:
+            val empty = ProcessingSelectionTileOutput(row_ids: [], cols: ir.right.len().to_i64(), values: [])
+            return self._complete_no_work(ProcessingVulkanSosixOutput.SelectionTilePresenceV2NoWork(empty))
+        val prepared = processing_prepare_cpu(self.binding, ProcessingCpuOperation.SelectionTilePresenceV2(ir))?
+        val frozen = match prepared.operation:
+            case ProcessingCpuOperation.SelectionTilePresenceV2(value): value
+            case _: return Err("vulkan-sosix-selection-presence-v2-invalid-snapshot")
+        val presence = processing_selection_tile_pack_presence_v2(frozen.keys.present)?
+        val scan = processing_selection_tile_presence_scan_v2(frozen)
+        val rows = scan.values.len().to_i64()
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        val push = [PROCESSING_SELECTION_TILE_PRESENCE_ABI_V2, rows.to_u32(), scan.minimum, scan.maximum]
+        match self.scan.dispatch.submit(ProcessingVulkanProgramKey.ScanPresenceV2, scan.values, presence, push, rows + 1, false):
+            case ProcessingVulkanRingDispatchOutcome.Pending(token):
+                self.native_token = token
+                self.unknown = false
+            case ProcessingVulkanRingDispatchOutcome.Unknown(token):
+                self.native_token = token
+                self.unknown = true
+            case ProcessingVulkanRingDispatchOutcome.Rejected(reason):
+                if not self.scan.dispatch.poisoned or self.scan.dispatch.token <= 0:
+                    return Err(reason)
+                self.native_token = self.scan.dispatch.token
+                self.unknown = true
+            case _: return Err("vulkan-ring-selection-presence-v2-invalid-scan-submission")
+        # This descriptor is only used to gather device-selected rows for GEMM.
+        val gather = ProcessingSelectionTileIr(scan: scan, left: frozen.left, right: frozen.right, relu: frozen.relu)
+        self.active_tile = false
+        self.active_prefix = None
+        self.active_tile_store = None
+        self.active_selection = Some(_VulkanSelectionStage.Scan(_VulkanSelectionScanStage(
+            request: gather, expected_device_token: expected_device_token, key_presence: Some(frozen.keys.present))))
+        self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me _submit_selection_presence_resident_v2(ir: ProcessingSelectionTilePresenceIrV2,
+            expected_device_token: i64) -> Result<ProcessingTicket, text>:
+        if not self.strict_scan or self.closed or not processing_binding_is_valid(self.binding):
+            return Err("vulkan-sosix-selection-presence-v2-unavailable")
+        val packet = processing_selection_tile_pack_presence_operands_v2(ir)?
+        _ = self.scan.dispatch.prepare_selection_presence_resident_v2(expected_device_token, packet.operands.layout)?
+        val begun = sosix_operation_begin(self.slot_index, self.slot, 0)
+        if not begun.accepted:
+            return Err(begun.reason)
+        match self.scan.dispatch.submit_selection_presence_resident_v2(packet):
+            case ProcessingVulkanRingDispatchOutcome.Pending(token):
+                self.native_token = token
+                self.unknown = false
+            case ProcessingVulkanRingDispatchOutcome.Unknown(token):
+                self.native_token = token
+                self.unknown = true
+            case ProcessingVulkanRingDispatchOutcome.Rejected(reason):
+                if not self.scan.dispatch.poisoned or self.scan.dispatch.token <= 0:
+                    return Err(reason)
+                self.native_token = self.scan.dispatch.token
+                self.unknown = true
+            case _: return Err("vulkan-ring-selection-presence-v2-invalid-resident-submission")
+        self.active_tile = false
+        self.active_prefix = None
+        self.active_tile_store = None
+        self.active_selection = Some(_VulkanSelectionStage.Resident(true))
+        self.slot = begun.slot
+        Ok(processing_ticket_snapshot(ProcessingTicket(
+            binding: self.binding, operation: begun.operation, api_id: SOSIX_ID_PROCESSING_EXECUTE)))
+
+    me _advance_selection_scan(stage: _VulkanSelectionScanStage, scan: ProcessingVulkanScanOutput) -> _VulkanSelectionProgress:
+        self.native_token = 0
+        if not scan.strict:
+            return _VulkanSelectionProgress.Failed("vulkan-ring-selection-tile-unexpected-scan")
+        if val present = stage.key_presence:
+            for row in scan.row_ids:
+                if row < 0 or row >= present.len() or not present[row]:
+                    return _VulkanSelectionProgress.Failed("vulkan-ring-selection-presence-v2-invalid-row")
+        val ir = stage.request
+        val source_rows = ir.scan.values.len().to_i64()
+        val cols = ir.right.len().to_i64()
+        val operation = match processing_selection_tile_copy_gemm(ir.left, ir.right, ir.relu, scan.row_ids):
+            case Ok(value): value
+            case Err(reason): return _VulkanSelectionProgress.Failed(reason)
+        if not processing_tile_gemm_has_output(operation):
+            return _vulkan_selection_copy_result(scan, source_rows, cols, [], 0u64, stage.key_presence.is_some())
+        match self.tile.prepare(stage.expected_device_token):
+            case Err(reason): return _VulkanSelectionProgress.Failed(reason)
+            case Ok(_): pass
+        val tile = _VulkanSelectionTileStage(scan: scan, source_rows: source_rows, output_cols: cols,
+            presence_v2: stage.key_presence.is_some())
+        match self.tile.submit(operation):
+            case ProcessingVulkanRingTileOutcome.Pending(token):
+                self.native_token = token
+                self.active_selection = Some(_VulkanSelectionStage.Tile(tile))
+                _VulkanSelectionProgress.Pending
+            case ProcessingVulkanRingTileOutcome.Unknown(token):
+                self.native_token = token
+                self.active_selection = Some(_VulkanSelectionStage.Tile(tile))
+                _VulkanSelectionProgress.Unknown
+            case ProcessingVulkanRingTileOutcome.Rejected(reason):
+                if self.scan.dispatch.poisoned and self.scan.dispatch.token > 0:
+                    self.native_token = self.scan.dispatch.token
+                    self.active_selection = Some(_VulkanSelectionStage.Tile(tile))
+                    return _VulkanSelectionProgress.Unknown
+                _VulkanSelectionProgress.Failed(reason)
+            case _: _VulkanSelectionProgress.Failed("vulkan-ring-selection-tile-invalid-tile-submit-outcome")
+
+    me _observe_selection_tile(stage: _VulkanSelectionStage) -> _VulkanSelectionProgress:
+        match stage:
+            case _VulkanSelectionStage.Resident(_):
+                match self.scan.dispatch.observe(self.native_token):
+                    case ProcessingVulkanRingDispatchOutcome.Pending(_): _VulkanSelectionProgress.Pending
+                    case ProcessingVulkanRingDispatchOutcome.Failed(reason): _VulkanSelectionProgress.Failed(reason)
+                    case ProcessingVulkanRingDispatchOutcome.SelectionTileCompleted(result):
+                        val transfers = result.transfers
+                        _VulkanSelectionProgress.Completed(ProcessingVulkanSelectionTileOutput(
+                            device_uuid: result.device_uuid, driver_uuid: result.driver_uuid, selection: result.selection,
+                            readback_bytes: transfers.final_scan_readback_bytes + transfers.final_tile_readback_bytes,
+                            transfers: transfers))
+                    case _: _VulkanSelectionProgress.Unknown
+            case _VulkanSelectionStage.Scan(request):
+                if request.key_presence.is_some():
+                    return self._observe_selection_presence_scan_v2(request)
+                match self.scan.observe(self.native_token):
+                    case ProcessingVulkanRingScanOutcome.Pending(_): _VulkanSelectionProgress.Pending
+                    case ProcessingVulkanRingScanOutcome.Failed(reason): _VulkanSelectionProgress.Failed(reason)
+                    case ProcessingVulkanRingScanOutcome.Completed(scan): self._advance_selection_scan(request, scan)
+                    case _: _VulkanSelectionProgress.Unknown
+            case _VulkanSelectionStage.Tile(request):
+                match self.tile.observe(self.native_token):
+                    case ProcessingVulkanRingTileOutcome.Pending(_): _VulkanSelectionProgress.Pending
+                    case ProcessingVulkanRingTileOutcome.Failed(reason): _VulkanSelectionProgress.Failed(reason)
+                    case ProcessingVulkanRingTileOutcome.Completed(tile):
+                        if tile.device_uuid != request.scan.device_uuid or tile.driver_uuid != request.scan.driver_uuid:
+                            return _VulkanSelectionProgress.Failed("vulkan-ring-selection-tile-device-mismatch")
+                        val rows = request.scan.row_ids.len().to_i64()
+                        val cols = request.output_cols
+                        if tile.tile.rows != rows or tile.tile.cols != cols or tile.tile.values.len().to_i64() != rows * cols or
+                           tile.readback_bytes != (rows * cols).to_u64() * 4u64:
+                            return _VulkanSelectionProgress.Failed("vulkan-ring-selection-tile-invalid-copy-result")
+                        _vulkan_selection_copy_result(request.scan, request.source_rows, cols, tile.tile.values,
+                            tile.readback_bytes, request.presence_v2)
+                    case _: _VulkanSelectionProgress.Unknown
+
+    me _observe_selection_presence_scan_v2(request: _VulkanSelectionScanStage) -> _VulkanSelectionProgress:
+        match self.scan.dispatch.observe(self.native_token):
+            case ProcessingVulkanRingDispatchOutcome.Pending(_): _VulkanSelectionProgress.Pending
+            case ProcessingVulkanRingDispatchOutcome.Failed(reason): _VulkanSelectionProgress.Failed(reason)
+            case ProcessingVulkanRingDispatchOutcome.Completed(result):
+                if result.operation != ProcessingVulkanProgramKey.ScanPresenceV2:
+                    return _VulkanSelectionProgress.Failed("vulkan-ring-selection-presence-v2-unexpected-program")
+                var ordinals: [i64] = []
+                for word in result.words:
+                    ordinals.push(word.to_i64())
+                self._advance_selection_scan(request, ProcessingVulkanScanOutput(device_uuid: result.device_uuid,
+                    driver_uuid: result.driver_uuid, row_ids: ordinals, readback_bytes: result.readback_bytes, strict: true))
+            case _: _VulkanSelectionProgress.Unknown
+
+    fn _join_completion(result: ProcessingVulkanRingWords, pairs: [ProcessingDbJoinPair]) -> _VulkanDbCompletion:
+        val output = ProcessingVulkanJoinU32Output(device_uuid: result.device_uuid,
+            driver_uuid: result.driver_uuid, pairs: pairs, readback_bytes: result.readback_bytes)
+        _VulkanDbCompletion(output: ProcessingVulkanSosixOutput.JoinU32(output),
+            logical_bytes: pairs.len().to_u64() * 16u64)
+
+    fn _decode_db_words(active: _VulkanDbSubmission, result: ProcessingVulkanRingWords) -> Result<_VulkanDbCompletion, text>:
+        match active:
+            case _VulkanDbSubmission.Rank(rank):
+                if result.operation != ProcessingVulkanProgramKey.RankU32:
+                    return Err("vulkan-ring-rank-u32-unexpected-program")
+                val rows = processing_db_rank_u32_decode_words(result.words, rank.keys, rank.layout)?
+                val completed = ProcessingVulkanRankU32Output(row_ids: rows, device_uuid: result.device_uuid,
+                    driver_uuid: result.driver_uuid, readback_bytes: result.readback_bytes)
+                val output = match rank.kind:
+                    case ProcessingVulkanRankU32Kind.Sort: ProcessingVulkanSosixOutput.SortU32(completed)
+                    case ProcessingVulkanRankU32Kind.TopK: ProcessingVulkanSosixOutput.TopKU32(completed)
+                Ok(_VulkanDbCompletion(output: output, logical_bytes: rows.len().to_u64() * 8u64))
+            case _VulkanDbSubmission.Group(request):
+                if result.operation != ProcessingVulkanProgramKey.GroupU32Count:
+                    return Err("vulkan-ring-group-u32-unexpected-program")
+                val count = result.words.len() / PROCESSING_DB_GROUP_U32_WORDS_PER_GROUP
+                val groups = processing_db_group_u32_decode_words(result.words, count, request.ir)?
+                if request.distinct:
+                    val rows = processing_db_distinct_u32_group_rows(groups)
+                    val output = ProcessingVulkanDistinctU32Output(device_uuid: result.device_uuid,
+                        driver_uuid: result.driver_uuid, row_ids: rows, readback_bytes: result.readback_bytes)
+                    return Ok(_VulkanDbCompletion(output: ProcessingVulkanSosixOutput.DistinctU32(output),
+                        logical_bytes: rows.len().to_u64() * 8u64))
+                val output = ProcessingVulkanGroupU32Output(device_uuid: result.device_uuid,
+                    driver_uuid: result.driver_uuid, groups: groups, readback_bytes: result.readback_bytes)
+                Ok(_VulkanDbCompletion(output: ProcessingVulkanSosixOutput.GroupU32Count(output),
+                    logical_bytes: groups.len().to_u64() * 28u64))
+            case _VulkanDbSubmission.InnerJoin(submission):
+                if result.operation != ProcessingVulkanProgramKey.InnerJoinU32:
+                    return Err("vulkan-ring-inner-join-u32-unexpected-program")
+                val pairs = processing_db_inner_join_u32_decode_words(result.words, submission)?
+                Ok(self._join_completion(result, pairs))
+            case _VulkanDbSubmission.OuterJoin(submission):
+                if result.operation != ProcessingVulkanProgramKey.InnerJoinU32:
+                    return Err("vulkan-ring-outer-join-u32-unexpected-program")
+                val pairs = processing_db_outer_join_u32_decode_words(result.words, submission)?
+                Ok(self._join_completion(result, pairs))
+            case _VulkanDbSubmission.ExistenceJoin(submission):
+                if result.operation != ProcessingVulkanProgramKey.InnerJoinU32:
+                    return Err("vulkan-ring-existence-join-u32-unexpected-program")
+                val pairs = processing_db_existence_join_u32_decode_words(result.words, submission)?
+                Ok(self._join_completion(result, pairs))
+            case _VulkanDbSubmission.FullJoin(submission):
+                if result.operation != ProcessingVulkanProgramKey.InnerJoinU32:
+                    return Err("vulkan-ring-full-join-u32-unexpected-program")
+                val pairs = processing_db_full_join_u32_decode_words(result.words, submission)?
+                Ok(self._join_completion(result, pairs))
+            case _VulkanDbSubmission.Reduce(shape):
+                if result.operation != ProcessingVulkanProgramKey.ReduceU32:
+                    return Err("vulkan-ring-reduce-u32-unexpected-program")
+                val summary = processing_db_reduce_u32_decode_words(result.words, shape.rows, shape.present_count)?
+                val output = ProcessingVulkanReduceU32Output(device_uuid: result.device_uuid,
+                    driver_uuid: result.driver_uuid, summary: summary, readback_bytes: result.readback_bytes)
+                Ok(_VulkanDbCompletion(output: ProcessingVulkanSosixOutput.ReduceU32(output),
+                    logical_bytes: PROCESSING_DB_REDUCE_U32_LOGICAL_BYTES))
+            case _VulkanDbSubmission.Window(shape):
+                if result.operation != ProcessingVulkanProgramKey.WindowU32Sum:
+                    return Err("vulkan-ring-window-u32-unexpected-program")
+                val sums = processing_vulkan_window_u32_decode_with_presence(result.words, shape.rows, shape.width, shape.minimum,
+                    shape.presence_words)?
+                val output = ProcessingVulkanWindowU32Output(device_uuid: result.device_uuid,
+                    driver_uuid: result.driver_uuid, sums: sums, readback_bytes: result.readback_bytes)
+                Ok(_VulkanDbCompletion(output: ProcessingVulkanSosixOutput.WindowU32Sum(output),
+                    logical_bytes: sums.len().to_u64() * 16u64))
+
     me observe(ticket: ProcessingTicket) -> Result<ProcessingObservation, text>:
+        if self.exhausted_result_consumed:
+            return Err("processing-ticket-mismatch")
         val observation = match processing_observe_owned_slot(
             ticket, self.binding, self.slot_index, self.slot, not self.unknown):
             case Ok(value): value
@@ -172,12 +1165,110 @@ class ProcessingVulkanSosixScan:
             return Ok(observation)
         var status = 0i32
         var size = 0u64
-        if self.active_tile:
+        if val stage = self.active_selection:
+            match self._observe_selection_tile(stage):
+                case _VulkanSelectionProgress.Pending: return Ok(ProcessingObservation.Pending)
+                case _VulkanSelectionProgress.Unknown:
+                    self.unknown = true
+                    return Ok(ProcessingObservation.Unknown)
+                case _VulkanSelectionProgress.Failed(reason):
+                    self.failure = reason
+                    status = -5i32
+                case _VulkanSelectionProgress.Completed(result):
+                    val presence_v2 = match stage:
+                        case _VulkanSelectionStage.Scan(request): request.key_presence.is_some()
+                        case _VulkanSelectionStage.Tile(request): request.presence_v2
+                        case _VulkanSelectionStage.Resident(nullable): nullable
+                    self.output = Some(if presence_v2: ProcessingVulkanSosixOutput.SelectionTilePresenceV2(result)
+                        else: ProcessingVulkanSosixOutput.SelectionTile(result))
+                    size = processing_selection_tile_logical_bytes(result.selection)
+        elif val database = self.active_db:
+            match self.scan.dispatch.observe(self.native_token):
+                case ProcessingVulkanRingDispatchOutcome.Pending(_): return Ok(ProcessingObservation.Pending)
+                case ProcessingVulkanRingDispatchOutcome.Completed(result):
+                    match self._decode_db_words(database, result):
+                        case Ok(decoded):
+                            self.output = Some(decoded.output)
+                            size = decoded.logical_bytes
+                        case Err(reason):
+                            self.failure = reason
+                            status = -5i32
+                case ProcessingVulkanRingDispatchOutcome.Failed(reason):
+                    self.failure = match database:
+                        case _VulkanDbSubmission.Group(request):
+                            if request.distinct: processing_db_distinct_u32_group_error(reason) else: reason
+                        case _: reason
+                    status = -5i32
+                case _:
+                    self.unknown = true
+                    return Ok(ProcessingObservation.Unknown)
+        elif val ir = self.active_tile_rows:
+            match self.scan.dispatch.observe(self.native_token):
+                case ProcessingVulkanRingDispatchOutcome.Pending(_): return Ok(ProcessingObservation.Pending)
+                case ProcessingVulkanRingDispatchOutcome.Completed(result):
+                    if result.operation != processing_vulkan_tile_row_reduction_key(ir.kind):
+                        self.failure = "vulkan-ring-tile-row-reduction-unexpected-program"
+                        status = -5i32
+                    else:
+                        match processing_tile_row_reduction_decode_words(result.words, ir):
+                            case Ok(reduction):
+                                self.output = Some(ProcessingVulkanSosixOutput.TileRowReduction(
+                                    ProcessingVulkanTileRowReductionOutput(device_uuid: result.device_uuid,
+                                        driver_uuid: result.driver_uuid, reduction: reduction, readback_bytes: result.readback_bytes)))
+                                size = ir.tile.validity.rows.to_u64() * 12u64
+                            case Err(reason):
+                                self.failure = reason
+                                status = -5i32
+                case ProcessingVulkanRingDispatchOutcome.Failed(reason):
+                    self.failure = reason
+                    status = -5i32
+                case _:
+                    self.unknown = true
+                    return Ok(ProcessingObservation.Unknown)
+        elif val request = self.active_prefix:
+            match self.scan.dispatch.observe(self.native_token):
+                case ProcessingVulkanRingDispatchOutcome.Pending(_): return Ok(ProcessingObservation.Pending)
+                case ProcessingVulkanRingDispatchOutcome.Completed(result):
+                    val expected = match processing_vulkan_tile_row_prefix_key(request.ir.kind):
+                        case Ok(program): result.operation == program
+                        case Err(_): false
+                    if not expected:
+                        self.failure = "vulkan-ring-tile-row-prefix-unexpected-program"
+                        status = -5i32
+                    else:
+                        match processing_tile_row_prefix_decode_words(result.words, request.ir):
+                            case Ok(prefix):
+                                self.output = Some(ProcessingVulkanSosixOutput.TileRowPrefix(
+                                    ProcessingVulkanTileRowPrefixOutput(device_uuid: result.device_uuid,
+                                        driver_uuid: result.driver_uuid, prefix: prefix, readback_bytes: result.readback_bytes)))
+                                size = request.logical_bytes
+                            case Err(reason):
+                                self.failure = reason
+                                status = -5i32
+                case ProcessingVulkanRingDispatchOutcome.Failed(reason):
+                    self.failure = reason
+                    status = -5i32
+                case _:
+                    self.unknown = true
+                    return Ok(ProcessingObservation.Unknown)
+        elif self.active_tile:
             match self.tile.observe(self.native_token):
                 case ProcessingVulkanRingTileOutcome.Pending(_): return Ok(ProcessingObservation.Pending)
                 case ProcessingVulkanRingTileOutcome.Completed(result):
-                    self.output = Some(ProcessingVulkanSosixOutput.Tile(result))
-                    size = result.tile.values.len().to_u64() * 4u64
+                    match self.active_tile_store:
+                        case Some(request):
+                            match _vulkan_finish_tile_store(result.tile, request):
+                                case Ok(stored):
+                                    self.output = Some(ProcessingVulkanSosixOutput.TileTwoSlotStore(
+                                        ProcessingVulkanTileTwoSlotStoreOutput(device_uuid: result.device_uuid,
+                                            driver_uuid: result.driver_uuid, store: stored, readback_bytes: result.readback_bytes)))
+                                    size = result.tile.values.len().to_u64() * 4u64
+                                case Err(reason):
+                                    self.failure = reason
+                                    status = -5i32
+                        case None:
+                            self.output = Some(ProcessingVulkanSosixOutput.Tile(result))
+                            size = result.tile.values.len().to_u64() * 4u64
                 case ProcessingVulkanRingTileOutcome.Failed(reason):
                     self.failure = reason
                     status = -5i32
@@ -205,6 +1296,8 @@ class ProcessingVulkanSosixScan:
         processing_observe_owned_slot(ticket, self.binding, self.slot_index, self.slot, true)
 
     fn completion(ticket: ProcessingTicket) -> Result<ProcessingCompletion, text>:
+        if self.exhausted_result_consumed:
+            return Err("processing-ticket-mismatch")
         match processing_observe_owned_slot(ticket, self.binding, self.slot_index, self.slot, not self.unknown):
             case Err(reason): return Err(reason)
             case Ok(ProcessingObservation.Terminal(receipt)):
@@ -215,12 +1308,12 @@ class ProcessingVulkanSosixScan:
 
     # Transfer the result exactly once and recycle only the retired slot.
     me take_result(ticket: ProcessingTicket) -> Result<ProcessingVulkanScanOutput, text>:
-        if self.active_tile:
+        if self.active_tile or self.active_tile_rows.is_some() or self.active_prefix.is_some() or self.active_selection.is_some() or self.active_db.is_some():
             return Err("vulkan-sosix-scan-result-unavailable")
         if val output = self.output:
             match output:
-                case ProcessingVulkanSosixOutput.HostLegacy(_): return Err("vulkan-sosix-scan-result-unavailable")
-                case _: pass
+                case ProcessingVulkanSosixOutput.Scan(_) | ProcessingVulkanSosixOutput.ScanNoWork: pass
+                case _: return Err("vulkan-sosix-scan-result-unavailable")
         match self.take_output(ticket):
             case Ok(ProcessingVulkanSosixOutput.Scan(result)): Ok(result)
             case Ok(ProcessingVulkanSosixOutput.ScanNoWork):
@@ -230,23 +1323,42 @@ class ProcessingVulkanSosixScan:
             case _: Err("vulkan-sosix-scan-result-unavailable")
 
     me take_output(ticket: ProcessingTicket) -> Result<ProcessingVulkanSosixOutput, text>:
+        processing_take_as_result(self.take_output_with_disposition(ticket))
+
+    me take_output_with_disposition(ticket: ProcessingTicket) -> ProcessingTakeDisposition<ProcessingVulkanSosixOutput>:
         match self.completion(ticket):
-            case Err(reason): return Err(reason)
+            case Err(reason): return ProcessingTakeDisposition.Retained(reason)
             case Ok(_): pass
         val released = sosix_operation_release(self.slot, ticket.operation)
-        self.slot = released.slot
+        if released.accepted:
+            self.slot = released.slot
+        elif released.reason == "generation-exhausted":
+            # Completion was verified and the native token has retired.
+            # Transfer the result once and leave the exhausted slot terminal.
+            self.exhausted_result_consumed = true
+            self.closed = true
+        else:
+            return ProcessingTakeDisposition.Retained(released.reason)
+        self.active_prefix = None
+        self.active_tile_rows = None
+        self.active_tile_store = None
+        self.active_selection = None
+        self.active_db = None
         if self.output.is_some():
             val result = self.output.unwrap()
             self.output = None
-            return Ok(result)
+            return ProcessingTakeDisposition.Consumed(Ok(result))
         val reason = self.failure
         self.failure = ""
         if reason == "":
-            return Err("vulkan-sosix-scan-result-unavailable")
-        Err(reason)
+            return ProcessingTakeDisposition.Consumed(Err("vulkan-sosix-scan-result-unavailable"))
+        ProcessingTakeDisposition.Consumed(Err(reason))
 
     # After forced quiescence a missing completion stays unknown. No terminal
     # record or result is synthesized. Reopening creates a new binding.
+    fn has_static_standby_provider_origin_v1(expected_device_token: i64) -> bool:
+        self.scan.dispatch.ring.has_static_provider_origin_v1(expected_device_token)
+
     me shutdown() -> bool:
         self.closed = true
         if self.native_token > 0:

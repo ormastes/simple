@@ -1,0 +1,199 @@
+"""Shared strict-device word transport for ordered binary16 Tile row prefixes."""
+
+use std.common.binary_io.{f32_from_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileF32RowPrefix, ProcessingTileRowPrefixIr, ProcessingTileRowPrefixKind,
+    TILE_ROW_CANONICAL_NAN_BITS, processing_tile_pack_f16_view_words, processing_tile_row_value_word_is_valid,
+    processing_tile_row_prefix_validation_reason, processing_tile_row_f16_seed_word
+}
+pub const PROCESSING_TILE_ROW_PREFIX_ABSENT_WORD: u32 = 0xffffffffu32
+pub const PROCESSING_TILE_ROW_PREFIX_POISON_WORD: u32 = 0x7fc0deadu32
+
+pub const PROCESSING_TILE_ROW_PREFIX_LANES: i64 = 128
+pub const PROCESSING_TILE_ROW_PREFIX_MAX_ROWS: i64 = 65536
+pub const PROCESSING_TILE_ROW_PREFIX_MAX_COLS: i64 = 4096
+pub const PROCESSING_TILE_ROW_PREFIX_MAX_WORDS: i64 = 16777216
+pub const PROCESSING_TILE_ROW_PREFIX_HAS_MASK: u32 = 1u32
+pub const PROCESSING_TILE_ROW_PREFIX_HAS_SEGMENTS: u32 = 4u32
+
+pub struct ProcessingTileRowPrefixWordLayout:
+    # @allow(primitive_api) reason: Bounds the input transfer in U32 words.
+    input_words: i64
+    # @allow(primitive_api) reason: Sizes the packed presence region in U32 words.
+    mask_words: i64
+    # @allow(primitive_api) reason: Sizes the prefix segment workspace in U32 words.
+    segment_words: i64
+    # @allow(primitive_api) reason: Indexes the output region in U32 words.
+    output_offset: i64
+    # @allow(primitive_api) reason: Bounds the output readback in U32 words.
+    output_words: i64
+    # @allow(primitive_api) reason: Bounds the full native workspace in U32 words.
+    total_words: i64
+    # @allow(primitive_api) reason: Carries the workgroup count for native dispatch geometry.
+    groups: i64
+    # @allow(primitive_api) reason: Reports the exact logical input bytes before U32 packing.
+    logical_bytes: u64
+    # @allow(primitive_api) reason: Reports the exact logical output bytes for the transfer receipt.
+    output_bytes: u64
+
+pub struct ProcessingTileRowPrefixWordPacket:
+    layout: ProcessingTileRowPrefixWordLayout
+    # Provider artifact identity is host metadata. It does not alter the wire.
+    kind: ProcessingTileRowPrefixKind
+    # Nominal rows and columns, valid rows and columns, flags, mask offset,
+    # and output offset, in that order.
+    push: [u32]
+    words: [u32]
+
+pub fn processing_tile_row_prefix_word_layout(ir: ProcessingTileRowPrefixIr) -> Result<ProcessingTileRowPrefixWordLayout, text>:
+    val reason = processing_tile_row_prefix_validation_reason(ir)
+    if reason != "ok":
+        return Err(reason)
+    val geometry = ir.tile.validity
+    if geometry.rows == 0 or geometry.cols == 0:
+        return Ok(ProcessingTileRowPrefixWordLayout(input_words: 0, mask_words: 0, segment_words: 0, output_offset: 0,
+            output_words: 0, total_words: 0, groups: 0, logical_bytes: 0u64, output_bytes: 0u64))
+    if geometry.rows > PROCESSING_TILE_ROW_PREFIX_MAX_ROWS:
+        return Err("tile-row-prefix-device-row-limit")
+    if geometry.cols > PROCESSING_TILE_ROW_PREFIX_MAX_COLS:
+        return Err("tile-row-prefix-device-column-limit")
+    # CPU validation has already bounded the nominal product and checked
+    # that the valid rectangle fits the nominal shape.
+    val output_words = geometry.rows * geometry.cols
+    val valid_lanes = geometry.valid_rows * geometry.valid_cols
+    val input_words = (valid_lanes + 1) / 2
+    val bitmap_words = (valid_lanes + 31) / 32
+    val mask_words = if ir.participating.is_some(): bitmap_words else: 0
+    val segment_words = if ir.segment_starts.is_some(): bitmap_words else: 0
+    val output_offset = input_words + mask_words + segment_words
+    val total_words = output_offset + output_words
+    if total_words > PROCESSING_TILE_ROW_PREFIX_MAX_WORDS:
+        return Err("tile-row-prefix-device-word-limit")
+    val groups = (geometry.rows + PROCESSING_TILE_ROW_PREFIX_LANES - 1) / PROCESSING_TILE_ROW_PREFIX_LANES
+    # Logically each position carries FP32 and a validity byte. The device
+    # encodes validity in a reserved word and returns four physical bytes.
+    Ok(ProcessingTileRowPrefixWordLayout(input_words: input_words, mask_words: mask_words,
+        segment_words: segment_words, output_offset: output_offset, output_words: output_words,
+        total_words: total_words, groups: groups,
+        logical_bytes: output_words.to_u64() * 5u64, output_bytes: output_words.to_u64() * 4u64))
+
+pub fn processing_tile_row_prefix_pack_words(ir: ProcessingTileRowPrefixIr) -> Result<ProcessingTileRowPrefixWordPacket, text>:
+    val layout = processing_tile_row_prefix_word_layout(ir)?
+    if layout.output_words == 0:
+        return Ok(ProcessingTileRowPrefixWordPacket(layout: layout, kind: ir.kind, push: [], words: []))
+    val geometry = ir.tile.validity
+    var words: [u32] = []
+    if layout.input_words > 0:
+        val view = ProcessingTileF16View(values: ir.tile.values,
+            rows: geometry.valid_rows, cols: geometry.valid_cols, offset: 0, row_stride: geometry.cols)
+        words = processing_tile_pack_f16_view_words(view)?
+    for bitmap_index in 0..2:
+        val optional_bitmap: [bool]? = if bitmap_index == 0: ir.participating else: ir.segment_starts
+        if val selected = optional_bitmap:
+            var word = 0u32
+            var bit = 0u32
+            for row in 0..geometry.valid_rows:
+                for col in 0..geometry.valid_cols:
+                    if selected[row * geometry.cols + col]:
+                        word = word | (1u32 << bit)
+                    bit = bit + 1u32
+                    if bit == 32u32:
+                        words.push(word)
+                        word = 0u32
+                        bit = 0u32
+            if bit != 0u32:
+                words.push(word)
+    for position in 0..layout.output_words:
+        words.push(PROCESSING_TILE_ROW_PREFIX_POISON_WORD)
+    val mask_flag = if ir.participating.is_some(): PROCESSING_TILE_ROW_PREFIX_HAS_MASK else: 0u32
+    val segment_flag = if ir.segment_starts.is_some(): PROCESSING_TILE_ROW_PREFIX_HAS_SEGMENTS else: 0u32
+    val flags = mask_flag | segment_flag
+    val push = [geometry.rows.to_u32(), geometry.cols.to_u32(), geometry.valid_rows.to_u32(),
+        geometry.valid_cols.to_u32(), flags, layout.input_words.to_u32(), layout.output_offset.to_u32()]
+    Ok(ProcessingTileRowPrefixWordPacket(layout: layout, kind: ir.kind, push: push, words: words))
+
+fn _extremum_prefix_value(previous: u32, lane: u16, minimum: bool) -> u32:
+    val offered = processing_tile_row_f16_seed_word(lane)
+    if previous == PROCESSING_TILE_ROW_PREFIX_ABSENT_WORD or offered == TILE_ROW_CANONICAL_NAN_BITS:
+        return offered
+    if previous == TILE_ROW_CANONICAL_NAN_BITS or previous == offered:
+        return previous
+    # IEEE ordering of exactly widened binary16 values. Keep the earlier zero.
+    if ((previous | offered) & 0x7fffffffu32) == 0u32:
+        return previous
+    val was_negative = (previous & 0x80000000u32) != 0u32
+    val is_negative = (offered & 0x80000000u32) != 0u32
+    val rising = if was_negative != is_negative: was_negative
+        elif was_negative: offered < previous
+        else: offered > previous
+    if rising != minimum: offered else: previous
+
+fn _sum_prefix_transition_is_valid(previous: u32, current: u32, lane: u16) -> bool:
+    if previous == PROCESSING_TILE_ROW_PREFIX_ABSENT_WORD:
+        return current == processing_tile_row_f16_seed_word(lane)
+    val lane_bits = lane.to_u32()
+    val lane_magnitude = lane_bits & 0x7fffu32
+    if previous == TILE_ROW_CANONICAL_NAN_BITS or lane_magnitude > 0x7c00u32:
+        return current == TILE_ROW_CANONICAL_NAN_BITS
+    val previous_magnitude = previous & 0x7fffffffu32
+    if previous_magnitude == 0x7f800000u32:
+        val opposite_sign = (((previous >> 16) ^ lane_bits) & 0x8000u32) != 0u32
+        if lane_magnitude == 0x7c00u32 and opposite_sign:
+            return current == TILE_ROW_CANONICAL_NAN_BITS
+        return current == previous
+    if lane_magnitude == 0x7c00u32:
+        return current == processing_tile_row_f16_seed_word(lane)
+    if previous_magnitude == 0u32:
+        if lane_magnitude == 0u32:
+            # Round-to-nearest +0 unless both zeros are negative.
+            return current == (previous & (lane_bits << 16))
+        return current == processing_tile_row_f16_seed_word(lane)
+    if lane_magnitude == 0u32:
+        return current == previous
+    # At most 4096 finite halves cannot overflow the FP32 range.
+    (current & 0x7fffffffu32) < 0x7f800000u32
+
+# Read back only the output range. Validate each lane against frozen
+# geometry and participation. Poison cannot pass for a present or absent lane.
+pub fn processing_tile_row_prefix_decode_words(words: [u32], ir: ProcessingTileRowPrefixIr) -> Result<ProcessingTileF32RowPrefix, text>:
+    val layout = processing_tile_row_prefix_word_layout(ir)?
+    if words.len() != layout.output_words:
+        return Err("tile-row-prefix-invalid-readback-length")
+    val geometry = ir.tile.validity
+    if layout.output_words == 0:
+        return Ok(ProcessingTileF32RowPrefix(geometry: geometry, values: []))
+    val has_mask = ir.participating.is_some()
+    val mask: [bool] = match ir.participating:
+        case Some(value): value
+        case None: []
+    val has_segments = ir.segment_starts.is_some()
+    val starts: [bool] = match ir.segment_starts:
+        case Some(value): value
+        case None: []
+    val selects_f16_lane = ir.kind != ProcessingTileRowPrefixKind.Sum
+    val minimum = ir.kind == ProcessingTileRowPrefixKind.Minimum
+    var values: [f32?] = []
+    for row in 0..geometry.rows:
+        var previous = PROCESSING_TILE_ROW_PREFIX_ABSENT_WORD
+        for col in 0..geometry.cols:
+            val index = row * geometry.cols + col
+            val word = words[index]
+            val in_range = geometry.is_valid(row, col)
+            if in_range and has_segments and starts[index]:
+                previous = PROCESSING_TILE_ROW_PREFIX_ABSENT_WORD
+            val present = in_range and (not has_mask or mask[index])
+            if present:
+                if not processing_tile_row_value_word_is_valid(word, selects_f16_lane):
+                    return Err("tile-row-prefix-invalid-readback-value")
+                if selects_f16_lane:
+                    if word != _extremum_prefix_value(previous, ir.tile.values[index], minimum):
+                        return Err("tile-row-prefix-invalid-readback-order")
+                elif not _sum_prefix_transition_is_valid(previous, word, ir.tile.values[index]):
+                    return Err("tile-row-prefix-invalid-readback-sum-transition")
+                previous = word
+                values.push(Some(f32_from_bits(word)))
+            else:
+                if word != PROCESSING_TILE_ROW_PREFIX_ABSENT_WORD:
+                    return Err("tile-row-prefix-invalid-readback-value")
+                values.push(None)
+    Ok(ProcessingTileF32RowPrefix(geometry: geometry, values: values))

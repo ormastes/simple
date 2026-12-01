@@ -1,0 +1,56 @@
+"""Cold identity and capability query through one admitted CUDA provider pin."""
+
+use std.nogc_sync_mut.ptr.raw.{raw_alloc, raw_free, raw_read_u8}
+
+pub struct CudaProcessingDeviceSnapshotV1:
+    uuid: [u8]
+    # @allow(primitive_api): opaque selected-device token shared with the native CUDA admission ABI
+    identity: i64
+    # @allow(primitive_api): native CUDA driver version encoding used for capability admission
+    driver_api_version: u32
+    # @allow(primitive_api): native CUDA major/minor capability code used in device certificates
+    compute_capability: u32
+    # @allow(primitive_api): exact native per-block limit in threads
+    max_threads_per_block: u32
+    # @allow(primitive_api): driver-reported enumeration count for validating visible-device ordinals
+    visible_devices: u32
+    # @allow(primitive_api): driver-reported byte bound, independent of any allocation attestation
+    total_memory_bytes: u64
+
+@unsafe(reason: "writes exactly 64 bytes to the caller's CUDA observation packet", capabilities: [ffi, raw_ptr])
+extern fn rt_cuda_processing_device_snapshot_v1(ordinal: i64, output: i64, size: i64) -> i64
+
+fn packet_u64(packet: i64, offset: i64) -> u64:
+    var value = 0u64
+    for byte in 0..8:
+        value = value | ((raw_read_u8(packet, offset + byte) as u64) << ((byte as u64) * 8u64))
+    value
+
+# No context or GPU allocation is created by this operation. Total memory is
+# an upper bound, not evidence that an allocation of that size can succeed.
+# @allow(primitive_api): native CUDA visible-device ordinal passed to the admitted query
+pub fn cuda_processing_device_snapshot_v1(ordinal: u32) -> Result<CudaProcessingDeviceSnapshotV1, text>:
+    val packet = raw_alloc(64)
+    if packet == 0: return Err("cuda-device-snapshot-host-allocation-failed")
+    val status = unsafe(capabilities: [ffi, raw_ptr]):
+        rt_cuda_processing_device_snapshot_v1(ordinal as i64, packet, 64)
+    if status != 0:
+        raw_free(packet, 64)
+        return Err("cuda-device-snapshot-unavailable: {status}")
+    var uuid: [u8] = []
+    for index in 0..16: uuid.push(raw_read_u8(packet, index) as u8)
+    val identity = packet_u64(packet, 16)
+    val driver = packet_u64(packet, 24)
+    val compute = packet_u64(packet, 32)
+    val workgroup = packet_u64(packet, 40)
+    val visible = packet_u64(packet, 48)
+    val total = packet_u64(packet, 56)
+    raw_free(packet, 64)
+    if identity == 0u64 or identity > 0x0fffffffffffffffu64 or
+       driver == 0u64 or driver > 0xffffffffu64 or compute < 10u64 or compute > 0xffffffffu64 or
+       workgroup == 0u64 or workgroup > 0xffffffffu64 or
+       visible <= (ordinal as u64) or visible > 0xffffffffu64 or total == 0u64:
+        return Err("cuda-device-snapshot-invalid")
+    Ok(CudaProcessingDeviceSnapshotV1(uuid: uuid, identity: identity as i64,
+        driver_api_version: driver as u32, compute_capability: compute as u32, max_threads_per_block: workgroup as u32,
+        visible_devices: visible as u32, total_memory_bytes: total))

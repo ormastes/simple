@@ -10,7 +10,7 @@ use std.common.crypto.ed25519.{pure_ed25519_verify}
 use std.common.crypto.sha256.{sha256_u8_hex}
 use std.common.string_core.{text_to_bytes}
 
-val SFFI_ADMISSION_MAX_TEXT: i64 = 2097152
+pub val SFFI_ADMISSION_MAX_TEXT: i64 = 2097152
 val SFFI_ADMISSION_MAX_SYMBOLS: i64 = 8192
 val SFFI_ADMISSION_MAX_TRUST_ROOTS: i64 = 64
 
@@ -40,6 +40,57 @@ pub struct SffiAdmissionReceiptV1:
 # below; parsing alone cannot produce this authority.
 pub class SignatureVerifiedSffiAdmissionV1:
     receipt: SffiAdmissionReceiptV1
+
+# Expected identities come from the caller's deployment authority. The
+# report and evidence digest bind exact signed records. Dependency resolution
+# and admission are still owned by the environment loader.
+pub struct SffiExpectedNativeImageV1:
+    provider_identity: text
+    target_identity: text
+    artifact_sha256: text
+    abi_registry_sha256: text
+    signed_evidence_sha256: text
+    verification_report_sha256: text
+
+pub struct SffiRequiredNativeSymbolV1:
+    name: text
+    source_signature_sha256: text
+
+pub struct SffiSignedNativeDeploymentV1:
+    path: text
+    evidence: text
+    signature: [u8]
+    expected: SffiExpectedNativeImageV1
+
+# @allow(primitive_api): existing admission callers consume the successful match boolean and distinct error reasons
+pub fn validate_signature_verified_native_image_v1(
+    admission: SignatureVerifiedSffiAdmissionV1, expected: SffiExpectedNativeImageV1
+) -> Result<bool, text>:
+    val receipt = admission.verified_receipt()
+    if receipt.provider_identity() != expected.provider_identity or
+       receipt.target_identity() != expected.target_identity:
+        return Err("E-SFFI-005: signed image provider or target differs from deployment")
+    if receipt.artifact_digest() != expected.artifact_sha256:
+        return Err("E-SFFI-004: signed image artifact differs from deployment")
+    if receipt.abi_registry_digest() != expected.abi_registry_sha256:
+        return Err("E-SFFI-003: signed image ABI registry differs from deployment")
+    if receipt.signed_manifest_sha256 != expected.signed_evidence_sha256 or
+       receipt.verification_report_sha256 != expected.verification_report_sha256:
+        return Err("E-SFFI-005: signed image evidence or report differs from deployment")
+    Ok(true)
+
+# @allow(primitive_api): existing admission callers consume the successful signature match and distinct errors
+pub fn validate_signature_verified_native_symbols_v1(
+    admission: SignatureVerifiedSffiAdmissionV1, required: [SffiRequiredNativeSymbolV1]
+) -> Result<bool, text>:
+    val receipt = admission.verified_receipt()
+    for symbol in required:
+        match receipt.source_signature(symbol.name):
+            case Some(signature):
+                if signature != symbol.source_signature_sha256:
+                    return Err("E-SFFI-003: signed source signature mismatch for {symbol.name}")
+            case None: return Err("E-SFFI-003: required signed symbol absent: {symbol.name}")
+    Ok(true)
 
 impl SignatureVerifiedSffiAdmissionV1:
     pub fn provider_identity() -> text:
@@ -181,24 +232,38 @@ fn parse_sffi_evidence_v2(content: text) -> Result<SffiAdmissionReceiptV1, text>
        lines[0] != "schema\tsimple.sffi-evidence.v2":
         return Err("E-SFFI-005: unsupported or truncated SFFI evidence manifest")
 
-    val provider_result = _admission_pair(lines[1], "provider_id")
-    val target_result = _admission_pair(lines[2], "target")
-    val signer_result = _admission_pair(lines[3], "signer_key_id")
-    val artifact_result = _admission_digest(lines[4], "artifact_sha256")
-    val source_result = _admission_digest(lines[5], "canonical_source_tree_sha256")
-    val build_result = _admission_digest(lines[6], "exact_build_input_sha256")
-    val compiler_result = _admission_digest(lines[7], "compiler_artifact_sha256")
-    val abi_result = _admission_digest(lines[8], "abi_registry_sha256")
-    val report_result = _admission_digest(lines[9], "verification_report_sha256")
-    val count_result = _admission_pair(lines[10], "symbol_count")
-    for result in [provider_result, target_result, signer_result, artifact_result,
-                   source_result, build_result, compiler_result, abi_result,
-                   report_result, count_result]:
-        match result:
-            case Err(error): return Err(error)
-            case Ok(_): pass
+    val provider_id: text = match _admission_pair(lines[1], "provider_id"):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val target: text = match _admission_pair(lines[2], "target"):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val signer_key_id: text = match _admission_pair(lines[3], "signer_key_id"):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val artifact_sha256: text = match _admission_digest(lines[4], "artifact_sha256"):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    match _admission_digest(lines[5], "canonical_source_tree_sha256"):
+        case Ok(_): pass
+        case Err(error): return Err(error)
+    match _admission_digest(lines[6], "exact_build_input_sha256"):
+        case Ok(_): pass
+        case Err(error): return Err(error)
+    match _admission_digest(lines[7], "compiler_artifact_sha256"):
+        case Ok(_): pass
+        case Err(error): return Err(error)
+    val abi_registry_sha256: text = match _admission_digest(lines[8], "abi_registry_sha256"):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val verification_report_sha256: text = match _admission_digest(lines[9], "verification_report_sha256"):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    val count_text: text = match _admission_pair(lines[10], "symbol_count"):
+        case Ok(value): value
+        case Err(error): return Err(error)
 
-    val parsed_count = count_result!.parse_int()
+    val parsed_count = count_text.parse_int()
     if parsed_count == nil or parsed_count! <= 0 or parsed_count! > SFFI_ADMISSION_MAX_SYMBOLS:
         return Err("E-SFFI-005: invalid evidence symbol_count")
     val symbol_count = parsed_count!
@@ -222,20 +287,20 @@ fn parse_sffi_evidence_v2(content: text) -> Result<SffiAdmissionReceiptV1, text>
         index = index + 1
 
     Ok(SffiAdmissionReceiptV1(
-        provider_id: provider_result!,
-        target: target_result!,
-        signer_key_id: signer_result!,
-        artifact_sha256: artifact_result!,
-        abi_registry_sha256: abi_result!,
+        provider_id: provider_id,
+        target: target,
+        signer_key_id: signer_key_id,
+        artifact_sha256: artifact_sha256,
+        abi_registry_sha256: abi_registry_sha256,
         signed_manifest_sha256: sha256_u8_hex(text_to_bytes(content)),
-        verification_report_sha256: report_result!,
+        verification_report_sha256: verification_report_sha256,
         source_signatures: signatures,
     ))
 
 # Verify the exact canonical evidence-v2 bytes against one caller-authorized
 # trust root. This is admission-time work only; the returned token is retained
 # beside cached slots and never re-verifies on a foreign call.
-fn verify_sffi_evidence_v2(
+pub fn verify_sffi_evidence_v2(
     content: text,
     signature: [u8],
     trust_roots: [SffiAdmissionTrustRootV1],

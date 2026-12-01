@@ -5,6 +5,7 @@ use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
 use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation}
 use std.common.processing.backend_profile.{ProcessingBackendProfile}
 use std.common.processing.db_filter_u32_ir.{processing_ir_db_filter_u32}
+use std.common.processing.db_join_u32_ir.{ProcessingDbJoinKind, ProcessingDbJoinU32Column, ProcessingDbJoinU32Ir}
 use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
 use std.common.processing.processing_ir.{processing_ir_fill_u32}
 use std.gc_async_mut.io.vulkan_sffi.{vulkan_init, vulkan_shutdown}
@@ -140,3 +141,45 @@ describe "Portable legacy placement through configured SOSIX":
         var strict = ConfiguredSosixProcessingExecutor.open(session, ProcessingBackendProfile.CudaStrict, 4).unwrap()
         expect(strict.prepare(operation).unwrap_err()).to_equal("processing-cuda-operation-unsupported")
         expect(strict.shutdown()).to_equal(true)
+
+    it "keeps optional U32 joins portable across both Hybrid owners":
+        # @req DF-07 PX-02 PX-05 PX-07
+        step("Prepare the same stable Full join on the CUDA and Vulkan Hybrid profiles")
+        expect(vulkan_init()).to_equal(true)
+        val session = SosixCapabilityRef(slot: 29, generation: 1)
+        val left = ProcessingDbJoinU32Column(values: [7u32, 7u32, 9u32], present: [true, false, true])
+        val right = ProcessingDbJoinU32Column(values: [7u32, 7u32, 8u32], present: [true, false, true])
+        for profile in [ProcessingBackendProfile.CudaHybrid, ProcessingBackendProfile.VulkanHybrid]:
+            var owner = ConfiguredSosixProcessingExecutor.open(session, profile, 4).unwrap()
+            val capped = ProcessingCpuOperation.JoinU32(ProcessingDbJoinU32Ir(
+                left: left, right: right, kind: ProcessingDbJoinKind.Full, match_missing: true, max_pairs: 3))
+            expect(owner.submit(owner.prepare(capped).unwrap()).unwrap_err()).to_equal("db-join-output-limit")
+
+            step("Consume the host result without claiming device execution or using the rejected generation")
+            val full = ProcessingCpuOperation.JoinU32(ProcessingDbJoinU32Ir(
+                left: left, right: right, kind: ProcessingDbJoinKind.Full, match_missing: true, max_pairs: 4))
+            val ticket = owner.submit(owner.prepare(full).unwrap()).unwrap()
+            expect(ticket.operation.generation).to_equal(1u32)
+            val result = owner.take_result(ticket).unwrap()
+            expect(result.completion.completion.transferred).to_equal(64u64)
+            expect(result.origin).to_equal(ProcessingBackendOrigin.Host)
+            expect(result.device_readback_bytes.unwrap()).to_equal(0u64)
+            match result.device:
+                case ProcessingDeviceEvidence.NoDevice: pass
+                case _: fail("the host join reported a device execution")
+            match result.output:
+                case ProcessingCpuOutput.JoinU32(pairs):
+                    expect(pairs.len()).to_equal(4)
+                    if pairs.len() == 4:
+                        expect(pairs[0].left.unwrap()).to_equal(0)
+                        expect(pairs[0].right.unwrap()).to_equal(0)
+                        expect(pairs[1].left.unwrap()).to_equal(1)
+                        expect(pairs[1].right.unwrap()).to_equal(1)
+                        expect(pairs[2].left.unwrap()).to_equal(2)
+                        expect(pairs[2].right.is_none()).to_equal(true)
+                        expect(pairs[3].left.is_none()).to_equal(true)
+                        expect(pairs[3].right.unwrap()).to_equal(2)
+                case _: fail("the Full join returned a different output kind")
+            expect(owner.take_result(ticket).is_err()).to_equal(true)
+            expect(owner.shutdown()).to_equal(true)
+        expect(vulkan_shutdown()).to_equal(true)

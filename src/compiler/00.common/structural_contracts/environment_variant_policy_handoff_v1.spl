@@ -58,7 +58,7 @@ fn _handoff_source_present(
 fn _handoff_layer_host_present(layer: EnvironmentVariantPolicyLayerV1) -> bool:
     layer.parser_prefer != "" or layer.parser_require != "" or
         layer.host_cpu_max != "" or layer.frontend_offload != "" or
-        layer.frontend_fallback != ""
+        layer.frontend_fallback != "" or layer.processing_require != ""
 
 fn _handoff_collection_valid(collection: EnvironmentVariantPolicyCollectionV1) -> bool:
     val receipt = collection.receipt
@@ -197,6 +197,9 @@ fn _handoff_material(
         "collection.target_cpu_features_present", receipt.target_cpu_features_present)
     out = out + "policy_digest={policy_digest}\n"
     out = out + "cache_identity={cache_identity}\n"
+    if inputs.cli.processing_require != "" or inputs.env.processing_require != "" or inputs.project.processing_require != "" or inputs.user.processing_require != "":
+        for named in [("cli", inputs.cli), ("env", inputs.env), ("project", inputs.project), ("user", inputs.user)]:
+            out = out + _handoff_row(named.0 + ".processing_require", named.1.processing_require)?
     if text_to_bytes_linear(out).len() > ENVIRONMENT_VARIANT_POLICY_HANDOFF_MAX_WIRE_BYTES_V1:
         return Err(EnvironmentVariantPolicyHandoffErrorV1.Oversized)
     Ok(out)
@@ -291,9 +294,12 @@ pub fn environment_variant_policy_handoff_decode_v1(
     if text_to_bytes_linear(wire).len() > ENVIRONMENT_VARIANT_POLICY_HANDOFF_MAX_WIRE_BYTES_V1:
         return Err(EnvironmentVariantPolicyHandoffErrorV1.Oversized)
     val lines = wire.split("\n")
-    if lines.len() != 46 or lines[0] != _HANDOFF_MAGIC_V1 or lines[45] != "":
+    if lines.len() != 46 and lines.len() != 50:
         return Err(EnvironmentVariantPolicyHandoffErrorV1.NonCanonical)
-    val inputs = EnvironmentVariantPolicyInputsV1(
+    val trailer = lines.len() - 2
+    if lines[0] != _HANDOFF_MAGIC_V1 or lines[trailer + 1] != "":
+        return Err(EnvironmentVariantPolicyHandoffErrorV1.NonCanonical)
+    var inputs = EnvironmentVariantPolicyInputsV1(
         cli: _handoff_layer(lines, 1, "cli")?,
         env: _handoff_layer(lines, 6, "env")?,
         project: _handoff_layer(lines, 11, "project")?,
@@ -304,6 +310,13 @@ pub fn environment_variant_policy_handoff_decode_v1(
             frontend_offload_max: _handoff_field(
                 lines, 23, "admin.frontend_offload_max")?,
             frontend_fallback: _handoff_field(lines, 24, "admin.frontend_fallback")?))
+    if lines.len() == 50:
+        inputs.cli.processing_require = _handoff_field(lines, 44, "cli.processing_require")?
+        inputs.env.processing_require = _handoff_field(lines, 45, "env.processing_require")?
+        inputs.project.processing_require = _handoff_field(lines, 46, "project.processing_require")?
+        inputs.user.processing_require = _handoff_field(lines, 47, "user.processing_require")?
+        if inputs.cli.processing_require == "" and inputs.env.processing_require == "" and inputs.project.processing_require == "" and inputs.user.processing_require == "":
+            return Err(EnvironmentVariantPolicyHandoffErrorV1.NonCanonical)
     val target_cpu = _handoff_field(lines, 25, "target_cpu")?
     val target_features = _handoff_field(lines, 26, "target_cpu_features")?
     if lines[27] != "collection.schema_version=1":
@@ -339,11 +352,11 @@ pub fn environment_variant_policy_handoff_decode_v1(
             lines, 41, "collection.target_cpu_features_present")?)
     if not lines[42].starts_with("policy_digest=") or
             not lines[43].starts_with("cache_identity=") or
-            not lines[44].starts_with("integrity_digest="):
+            not lines[trailer].starts_with("integrity_digest="):
         return Err(EnvironmentVariantPolicyHandoffErrorV1.NonCanonical)
     val policy_digest = lines[42].substring(14)
     val cache_identity = lines[43].substring(15)
-    val integrity_digest = lines[44].substring(17)
+    val integrity_digest = lines[trailer].substring(17)
     if not _handoff_digest_valid(policy_digest) or
             not _handoff_digest_valid(cache_identity) or
             not _handoff_digest_valid(integrity_digest):

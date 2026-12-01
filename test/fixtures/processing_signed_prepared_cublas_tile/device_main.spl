@@ -1,0 +1,175 @@
+"""Qualify one real signed prepared cuBLAS child through the strict shared SOSIX owner."""
+
+use common.kernel_plugin.ids.{KpfDigest256, KpfId128}
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{
+    ProcessingObservation, ProcessingTicket, processing_bindings_match, processing_tickets_match
+}
+use std.common.processing.backend_profile.{ProcessingBackendProfile}
+use std.common.processing.prepared_cpu.{ProcessingCpuOperation, ProcessingCpuOutput}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.cuda.{CUDA_SUCCESS, cuda_init}
+use std.gc_async_mut.gpu_ffi.{cuda_device_identity}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingDeviceEvidence}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin}
+use std.gc_async_mut.processing.tile_aot_binding_v1.{processing_prepare_tile_aot_invocation_v1}
+use std.nogc_sync_mut.io.file_ops.{file_read_regular_no_follow_bounded_bytes}
+use std.nogc_sync_mut.io_runtime.{get_args}
+use std.nogc_sync_mut.kernel_plugin.generation.{KpfGenerationTable}
+use std.nogc_sync_mut.kernel_plugin.status.{KpfSyncStatus}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1}
+use std.nogc_sync_mut.sffi.dynlib_generation_v1.{DynlibGenerationHostV1}
+use test.fixtures.processing_signed_prepared_cublas_tile.main.{check_missing, deployment, fixture_require_bound, image_from}
+
+fn request(relu: bool, zero_row: bool = false) -> ProcessingTileGemmIr:
+    # Positive and negative nonzero inputs distinguish plain GEMM from ReLU.
+    # The rejected request retains the exact negative-zero-producing row.
+    val fourth: u16 = if zero_row: 0u16 else: 0x4000u16
+    val left = ProcessingTileF16View(values: [0x3c00u16, 0xc000u16, 0x4200u16, fourth, 0xc400u16],
+        rows: 5, cols: 1, offset: 0, row_stride: 1)
+    val right = ProcessingTileF16View(values: [0x4000u16, 0x4200u16, 0xbc00u16],
+        rows: 1, cols: 3, offset: 0, row_stride: 3)
+    ProcessingTileGemmIr(left: left, right: right, tile_rows: 64, tile_cols: 64, inner_step: 32, relu: relu)
+
+fn odd_plain_request() -> ProcessingTileGemmIr:
+    val m = 257
+    val n = 769
+    val k = 511
+    # Exact binary16 integers 1 through 12. Separate factors exercise the
+    # output row, output column and odd final reduction position.
+    val half: [u16] = [0x3c00u16, 0x4000u16, 0x4200u16, 0x4400u16, 0x4500u16, 0x4600u16,
+        0x4700u16, 0x4800u16, 0x4880u16, 0x4900u16, 0x4980u16, 0x4a00u16]
+    var a: [u16] = []
+    var b: [u16] = []
+    for row in 0..m:
+        for depth in 0..k:
+            a.push(half[(row % 3 + 1) * (depth % 2 + 1) - 1])
+    for depth in 0..k:
+        for col in 0..n:
+            b.push(half[(depth % 3 + 1) * (col % 4 + 1) - 1])
+    val left = ProcessingTileF16View(values: a, rows: m, cols: k, offset: 0, row_stride: k)
+    val right = ProcessingTileF16View(values: b, rows: k, cols: n, offset: 0, row_stride: n)
+    ProcessingTileGemmIr(left: left, right: right, tile_rows: 64, tile_cols: 64, inner_step: 32, relu: false)
+
+fn consume(ready: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket, device: i64,
+        relu: bool, odd_plain: bool = false):
+    val expected_bytes = if odd_plain: 790532u64 else: 60u64
+    match ready.observe(ticket).unwrap():
+        case ProcessingObservation.Terminal(done):
+            assert(processing_tickets_match(ticket, done.ticket))
+            assert(done.completion.status == 0i32 and done.completion.transferred == expected_bytes)
+        case _:
+            panic("prepared cuBLAS ticket did not reach a successful terminal state")
+    val done = ready.take_result(ticket).unwrap()
+    assert(processing_tickets_match(ticket, done.completion.ticket))
+    assert(done.origin == ProcessingBackendOrigin.Cuda and done.device_readback_bytes.unwrap() == expected_bytes)
+    match done.device:
+        case ProcessingDeviceEvidence.Cuda(actual): assert(actual == device)
+        case _: panic("prepared cuBLAS returned no CUDA device evidence")
+    val expected: [f32] = [
+        2.0f32, 3.0f32, -1.0f32, -4.0f32, -6.0f32, 2.0f32, 6.0f32, 9.0f32,
+        -3.0f32, 4.0f32, 6.0f32, -2.0f32, -8.0f32, -12.0f32, 4.0f32
+    ]
+    match done.output:
+        case ProcessingCpuOutput.TileGemm(product):
+            assert(product.valid)
+            if odd_plain:
+                assert(not relu and product.rows == 257 and product.cols == 769 and product.values.len() == 197633)
+                # The contracted factors have six-step sum 18. There are
+                # 85 complete periods and one last term of 1.
+                for row in 0..257:
+                    for col in 0..769:
+                        val exact = (1531 * (row % 3 + 1) * (col % 4 + 1)).to_f32()
+                        assert(f32_to_bits(product.values[row * 769 + col]) == f32_to_bits(exact))
+            else:
+                assert(product.rows == 5 and product.cols == 3 and product.values.len() == 15)
+                for i in 0..expected.len():
+                    val exact = if relu and expected[i] < 0.0f32: 0.0f32 else: expected[i]
+                    assert(f32_to_bits(product.values[i]) == f32_to_bits(exact))
+        case _: panic("prepared cuBLAS returned no Tile result")
+    assert(ready.take_result(ticket).is_err())
+
+fn main() -> i32:
+    val args = get_args()
+    val cold = args.contains("--cold")
+    if cold == args.contains("--device"):
+        return 2
+    val profile = ProcessingBackendProfile.CudaStrict
+    val root = SffiAdmissionTrustRootV1.create("tile-relu-fixture",
+        file_read_regular_no_follow_bounded_bytes("deployer.pub", 32).unwrap()).unwrap()
+    val host = DynlibGenerationHostV1.create(KpfGenerationTable.create(4u32, 4u32))
+    val provider = KpfId128(hi: 1u64, lo: 2u64)
+    val composition = KpfDigest256(w0: 1u64, w1: 2u64, w2: 3u64, w3: 4u64)
+    val odd_plain = args.contains("--gb10-odd-plain")
+    val plain = if odd_plain: odd_plain_request() else: request(false)
+    val relu = request(true)
+    val unsafe_zero = request(false, zero_row: true)
+    val zero_refusal = "tile-aot-prepared-negative-zero-product-unsupported"
+    val control = request(false)
+    check_missing("missing-prepare", "rt_tile_aot_executor_prepare_v1", control, root, host, provider, composition)
+    check_missing("missing-retire", "rt_tile_aot_executor_retire_v1", control, root, host, provider, composition)
+    check_missing("missing-begin-capture", "rt_tile_aot_executor_begin_capture_v1", control, root, host, provider, composition)
+
+    val bound = unsafe(capabilities: [ffi, raw_ptr]):
+        processing_prepare_tile_aot_invocation_v1(profile, plain, deployment(image_from("complete")),
+            [root], host, provider, composition, 1u64)
+    var invocation = fixture_require_bound(bound)
+    val generation = invocation.lease.generation
+    assert(host.table.view(generation).pin_count == 1u32)
+    assert(invocation.prepared_epoch == 0 and not invocation.needs_native_retirement())
+    assert(invocation.validate(unsafe_zero) == zero_refusal)
+    if cold:
+        assert(invocation.retire() and host.table.view(generation).status == KpfSyncStatus.StaleHandle)
+        print("PASS signed prepared cuBLAS device fixture cold admission")
+        return 0
+    print("prepared cuBLAS signed exports pinned, three omission controls refused")
+
+    assert(cuda_init() == CUDA_SUCCESS)
+    val device = cuda_device_identity(0)
+    assert(device > 0)
+    val session = SosixCapabilityRef(slot: 11u32, generation: 1u32)
+    var owner = unsafe(capabilities: [ffi]):
+        ConfiguredSosixProcessingExecutor.open_required_tile_aot(session, profile, 3u32, invocation, device).unwrap()
+    match owner.prepare(ProcessingCpuOperation.TileGemm(unsafe_zero)):
+        case Err(reason): assert(reason == zero_refusal)
+        case Ok(_): panic("opposite-sign zero product was admitted")
+    assert(invocation.prepared_epoch == 0 and not invocation.needs_native_retirement())
+    val plain_operation = ProcessingCpuOperation.TileGemm(plain)
+    val plain_plan = owner.prepare(plain_operation).unwrap()
+    assert(invocation.prepared_epoch == 1 and invocation.needs_native_retirement())
+    val reused_plan = owner.prepare(plain_operation).unwrap()
+    assert(invocation.prepared_epoch == 1)
+
+    val first = owner.submit(plain_plan).unwrap()
+    assert(first.operation.generation == 1u32)
+    match owner.prepare(plain_operation):
+        case Err(reason): assert(reason == "processing-sosix-result-outstanding")
+        case Ok(_): panic("prepare accepted with a retained ticket")
+    consume(owner, first, device, false, odd_plain)
+    val second = owner.submit(reused_plan).unwrap()
+    assert(processing_bindings_match(first.binding, second.binding))
+    assert(second.operation.generation == 2u32 and invocation.prepared_epoch == 1)
+    consume(owner, second, device, false, odd_plain)
+
+    val relu_plan = owner.prepare(ProcessingCpuOperation.TileGemm(relu)).unwrap()
+    assert(invocation.prepared_epoch == 2)
+    match owner.submit(plain_plan):
+        case Err(reason): assert(reason == "tile-aot-executor-preparation-changed")
+        case Ok(_): panic("superseded plain plan obtained a ticket")
+    val third = owner.submit(relu_plan).unwrap()
+    assert(processing_bindings_match(second.binding, third.binding) and third.operation.generation == 3u32)
+
+    # Close admission with an accepted receipt outstanding. Child and image
+    # must remain pinned, and that ticket must still observe and consume.
+    assert(not owner.shutdown())
+    assert(invocation.needs_native_retirement() and host.table.view(generation).pin_count == 1u32)
+    consume(owner, third, device, true)
+    assert(owner.shutdown())
+    assert(not invocation.needs_native_retirement() and invocation.validate(plain) == "tile-aot-generation-retired")
+    assert(host.table.view(generation).status == KpfSyncStatus.StaleHandle)
+    if odd_plain:
+        print("PASS signed prepared odd GB10 plain cuBLASLt output, SOSIX tickets and retirement")
+    else:
+        print("PASS signed prepared cuBLAS shared SOSIX plain reuse, ReLU reprepare and retirement")
+    0

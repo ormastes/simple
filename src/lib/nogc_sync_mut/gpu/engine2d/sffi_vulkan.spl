@@ -66,6 +66,11 @@ extern fn rt_vulkan_selected_device_driver_identity() -> text
 extern fn rt_vulkan_selected_device_driver_identity_hash() -> i64
 @unsafe(reason: "selected Vulkan physical-device UUID query", capabilities: [ffi])
 extern fn rt_vulkan_selected_device_identity_v1(expected_token: i64) -> text
+extern fn rt_vulkan_selected_device_core_api_versions_v1(expected_token: i64) -> i64
+extern fn rt_vulkan_selected_device_compute_queue_v1(expected_token: i64) -> i64
+extern fn rt_vulkan_selected_device_compute_limits_v1(expected_token: i64, selector: i64) -> i64
+extern fn rt_vulkan_selected_device_resource_bounds_v1(expected_token: i64, selector: i64) -> i64
+extern fn rt_vulkan_async_session_static_origin_v1(session: i64, expected_device_token: i64) -> i64
 extern fn rt_vulkan_selected_device_fp32_controls_v1(expected_token: i64) -> i64
 @unsafe(reason: "raw Vulkan ABI; foreign implementation is not compiler-validated", capabilities: [ffi])
 extern fn rt_vulkan_alloc_buffer(size: i64, usage: i64) -> i64
@@ -686,8 +691,7 @@ fn vulkan_sffi_shutdown() -> bool:
     rt_vulkan_shutdown()
 
 @unsafe(reason: "raw Vulkan availability facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_is_available() -> bool:
+fn vulkan_sffi_is_available() -> bool:
     rt_vulkan_is_available()
 
 @unsafe(reason: "raw Vulkan device-count facade", capabilities: [ffi])
@@ -703,8 +707,7 @@ fn vulkan_sffi_alloc_buffer(size: i64, usage: i64) -> i64:
     rt_vulkan_alloc_buffer(size, usage)
 
 @unsafe(reason: "raw Vulkan buffer release facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_free_buffer(handle: i64) -> bool:
+fn vulkan_sffi_free_buffer(handle: i64) -> bool:
     rt_vulkan_free_buffer(handle)
 
 @unsafe(reason: "raw Vulkan GLSL compilation facade", capabilities: [ffi])
@@ -745,8 +748,7 @@ fn vulkan_sffi_destroy_descriptor_set(descriptor_set: i64) -> bool:
     rt_vulkan_destroy_descriptor_set(descriptor_set)
 
 @unsafe(reason: "raw Vulkan command creation facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_begin_compute() -> i64:
+fn vulkan_sffi_begin_compute() -> i64:
     rt_vulkan_begin_compute()
 
 @unsafe(reason: "raw Vulkan command pipeline binding facade", capabilities: [ffi])
@@ -766,8 +768,7 @@ fn vulkan_sffi_dispatch(cmd: i64, x: i64, y: i64, z: i64) -> bool:
     rt_vulkan_dispatch(cmd, x, y, z)
 
 @unsafe(reason: "raw Vulkan command finalization facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_end_compute(cmd: i64) -> bool:
+fn vulkan_sffi_end_compute(cmd: i64) -> bool:
     rt_vulkan_end_compute(cmd)
 
 @unsafe(reason: "raw Vulkan unsubmitted-command release facade", capabilities: [ffi])
@@ -801,13 +802,11 @@ fn vulkan_sffi_submit_no_wait(cmd: i64) -> i64:
     rt_vulkan_submit_no_wait(cmd)
 
 @unsafe(reason: "raw Vulkan fence wait facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_wait_fence(fence: i64, timeout_ns: i64) -> bool:
+fn vulkan_sffi_wait_fence(fence: i64, timeout_ns: i64) -> bool:
     rt_vulkan_wait_fence(fence, timeout_ns)
 
 @unsafe(reason: "raw Vulkan fence release facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_destroy_fence(fence: i64) -> bool:
+fn vulkan_sffi_destroy_fence(fence: i64) -> bool:
     rt_vulkan_destroy_fence(fence)
 
 # Runtime-owned B/N2 bounded compute session. A slot token is opaque; command
@@ -859,6 +858,11 @@ fn vulkan_sffi_async_session_in_flight(session: i64) -> i64:
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_published_sequence(session: i64) -> i64:
     rt_vulkan_async_session_published_sequence(session)
+
+# @allow(primitive_api) opaque native ring and device generation handles.
+@unsafe(reason: "reads static implementation origin for an exact idle Vulkan ring", capabilities: [ffi])
+fn vulkan_sffi_async_session_static_origin_v1(session: i64, expected_device_token: i64) -> bool:
+    rt_vulkan_async_session_static_origin_v1(session, expected_device_token) == 1
 
 @unsafe(reason: "runtime-owned bounded Vulkan async session", capabilities: [ffi])
 fn vulkan_sffi_async_session_supported() -> i64:
@@ -1232,6 +1236,112 @@ fn vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_token: i64) -> boo
     """Require round-to-nearest-even and preservation of signed zero, infinity and NaN."""
     expected_token > 0 and rt_vulkan_selected_device_fp32_controls_v1(expected_token) == 3
 
+# @allow(primitive_api) each field is the corresponding Vulkan uint32_t device limit.
+struct VulkanSelectedComputeLimitsV1:
+    workgroup_invocations: u32
+    push_constant_bytes: u32
+    local_size_x: u32
+    local_size_y: u32
+    local_size_z: u32
+    dispatch_x: u32
+    dispatch_y: u32
+    dispatch_z: u32
+    workgroup_shared_bytes: u32
+    storage_buffer_range_bytes: u32
+
+fn _vulkan_limit_low(pair: i64) -> u32:
+    (pair & 0xffffffffi64).to_u32()
+
+fn _vulkan_limit_high(pair: i64) -> u32:
+    ((pair >> 32) & 0xffffffffi64).to_u32()
+
+fn _vulkan_selected_compute_limits_v1(expected_token: i64) -> Result<VulkanSelectedComputeLimitsV1, text>:
+    val invocation_and_push = rt_vulkan_selected_device_compute_limits_v1(expected_token, 0)
+    val local_xy = rt_vulkan_selected_device_compute_limits_v1(expected_token, 1)
+    val local_z_and_dispatch_x = rt_vulkan_selected_device_compute_limits_v1(expected_token, 2)
+    val dispatch_yz = rt_vulkan_selected_device_compute_limits_v1(expected_token, 3)
+    val shared_and_buffer = rt_vulkan_selected_device_compute_limits_v1(expected_token, 4)
+    _vulkan_compute_limits_from_pairs_v1(
+        invocation_and_push, local_xy, local_z_and_dispatch_x, dispatch_yz, shared_and_buffer)
+
+fn _vulkan_compute_limits_from_pairs_v1(invocation_and_push: i64, local_xy: i64,
+        local_z_and_dispatch_x: i64, dispatch_yz: i64,
+        shared_and_buffer: i64) -> Result<VulkanSelectedComputeLimitsV1, text>:
+    val limits = VulkanSelectedComputeLimitsV1(
+        workgroup_invocations: _vulkan_limit_low(invocation_and_push),
+        push_constant_bytes: _vulkan_limit_high(invocation_and_push),
+        local_size_x: _vulkan_limit_low(local_xy), local_size_y: _vulkan_limit_high(local_xy),
+        local_size_z: _vulkan_limit_low(local_z_and_dispatch_x), dispatch_x: _vulkan_limit_high(local_z_and_dispatch_x),
+        dispatch_y: _vulkan_limit_low(dispatch_yz), dispatch_z: _vulkan_limit_high(dispatch_yz),
+        workgroup_shared_bytes: _vulkan_limit_low(shared_and_buffer),
+        storage_buffer_range_bytes: _vulkan_limit_high(shared_and_buffer))
+    if limits.workgroup_invocations == 0 or limits.push_constant_bytes == 0 or
+            limits.local_size_x == 0 or limits.local_size_y == 0 or limits.local_size_z == 0 or
+            limits.dispatch_x == 0 or limits.dispatch_y == 0 or limits.dispatch_z == 0 or
+            limits.workgroup_shared_bytes == 0 or limits.storage_buffer_range_bytes == 0:
+        return Err("selected-vulkan-compute-limits-unavailable")
+    Ok(limits)
+
+# @allow(primitive_api) the opaque generation is minted by the native Vulkan owner.
+struct VulkanSelectedProcessingDeviceV1:
+    device_token: i64
+    identity: VulkanSelectedDeviceIdentityV1
+    physical_api_version: u32
+    usable_core_api_version: u32
+    compute_queue_family_index: u32
+    queue_family_count: u32?
+    max_single_allocation_bytes: u64?
+    max_buffer_bytes: u64?
+    compute_limits: VulkanSelectedComputeLimitsV1
+    async_ring_abi_supported: bool
+    tile_fp32_admitted: bool
+
+# This cold snapshot records device facts. Availability of the ring ABI says
+# nothing about whether the caller holds a lease.
+# @allow(primitive_api) expected_token is the native selected-device generation.
+@unsafe(reason: "captures the actual provider capabilities under one selected Vulkan generation", capabilities: [ffi])
+fn vulkan_sffi_selected_processing_device_v1(expected_token: i64) -> Result<VulkanSelectedProcessingDeviceV1, text>:
+    val before = match vulkan_sffi_selected_device_identity_v1(expected_token):
+        case Ok(identity): identity
+        case Err(reason): return Err(reason)
+    val encoded_api = rt_vulkan_selected_device_core_api_versions_v1(expected_token)
+    if encoded_api <= 0:
+        return Err("selected-vulkan-device-api-versions-unavailable")
+    val physical_api = (encoded_api >> 32).to_u32()
+    val usable_core = (encoded_api & 0xffffffffi64).to_u32()
+    if usable_core < 0x00400000u32 or usable_core > physical_api or
+            (physical_api & 0xe0000000u32) != 0u32 or (usable_core & 0xfffu32) != 0u32:
+        return Err("selected-vulkan-device-api-versions-invalid")
+    val encoded_queue_family = rt_vulkan_selected_device_compute_queue_v1(expected_token)
+    if encoded_queue_family <= 0 or encoded_queue_family > 0x100000000i64:
+        return Err("selected-vulkan-compute-queue-unavailable")
+    val compute_family = (encoded_queue_family - 1).to_u32()
+    val compute_limits = match _vulkan_selected_compute_limits_v1(expected_token):
+        case Ok(limits): limits
+        case Err(reason): return Err(reason)
+    val encoded_queue_count = rt_vulkan_selected_device_resource_bounds_v1(expected_token, 0)
+    if encoded_queue_count < 0 or encoded_queue_count > 0xffffffffi64 or
+            (encoded_queue_count > 0 and compute_family.to_i64() >= encoded_queue_count):
+        return Err("selected-vulkan-queue-family-count-invalid")
+    val queue_count = if encoded_queue_count == 0: None else: Some(encoded_queue_count.to_u32())
+    val encoded_allocation = rt_vulkan_selected_device_resource_bounds_v1(expected_token, 1)
+    val allocation_limit = if encoded_allocation == 0: None else: Some(encoded_allocation as u64)
+    val encoded_buffer = rt_vulkan_selected_device_resource_bounds_v1(expected_token, 2)
+    val buffer_limit = if encoded_buffer == 0: None else: Some(encoded_buffer as u64)
+    val ring_abi = vulkan_sffi_async_session_supported() == 1
+    val tile_fp32 = vulkan_sffi_selected_device_tile_fp32_admitted_v1(expected_token)
+    val after = match vulkan_sffi_selected_device_identity_v1(expected_token):
+        case Ok(identity): identity
+        case Err(reason): return Err(reason)
+    if before.device_uuid != after.device_uuid or before.driver_uuid != after.driver_uuid:
+        return Err("selected-vulkan-processing-device-changed")
+    Ok(VulkanSelectedProcessingDeviceV1(device_token: expected_token, identity: after,
+        physical_api_version: physical_api, usable_core_api_version: usable_core,
+        compute_queue_family_index: compute_family, queue_family_count: queue_count,
+        max_single_allocation_bytes: allocation_limit, max_buffer_bytes: buffer_limit,
+        compute_limits: compute_limits,
+        async_ring_abi_supported: ring_abi, tile_fp32_admitted: tile_fp32))
+
 @unsafe(reason: "raw Vulkan buffer-download facade", capabilities: [ffi, raw_ptr])
 fn vulkan_sffi_copy_from_buffer(data: [u8], handle: i64, offset: i64) -> bool:
     if gpu_sffi_uses_interpreter_array_abi():
@@ -1465,13 +1575,11 @@ fn vulkan_sffi_copy_to_buffer_prefix(handle: i64, data: [u8], byte_count: i64, o
     rt_vulkan_copy_to_buffer_raw(handle, rt_array_data_ptr(packed), byte_count, offset) == 1
 
 @unsafe(reason: "raw blocking Vulkan idle facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_wait_idle() -> bool:
+fn vulkan_sffi_wait_idle() -> bool:
     rt_vulkan_wait_idle()
 
 @unsafe(reason: "raw Vulkan error-text facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_last_error() -> text:
+fn vulkan_sffi_last_error() -> text:
     rt_vulkan_get_last_error()
 
 @unsafe(reason: "raw Vulkan headless presentation facade", capabilities: [ffi])
@@ -1562,13 +1670,11 @@ fn vulkan_sffi_select_headless() -> bool:
 # ============================================================================
 
 @unsafe(reason: "raw Vulkan external buffer allocation facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_alloc_external_buffer(size: i64, usage: i64) -> i64:
+fn vulkan_sffi_alloc_external_buffer(size: i64, usage: i64) -> i64:
     rt_vulkan_alloc_external_buffer(size, usage)
 
 @unsafe(reason: "raw Vulkan external buffer FD export facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_export_buffer_fd(handle: i64) -> i64:
+fn vulkan_sffi_export_buffer_fd(handle: i64) -> i64:
     rt_vulkan_export_buffer_fd(handle)
 
 @unsafe(reason: "raw Vulkan non-barrier compute dispatch facade", capabilities: [ffi])
@@ -1577,36 +1683,29 @@ pub fn vulkan_sffi_dispatch_nobarrier(cmd: i64, x: i64, y: i64, z: i64) -> bool:
     rt_vulkan_dispatch_nobarrier(cmd, x, y, z)
 
 @unsafe(reason: "raw Vulkan compute barrier facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_cmd_compute_barrier(cmd: i64) -> bool:
+fn vulkan_sffi_cmd_compute_barrier(cmd: i64) -> bool:
     rt_vulkan_cmd_compute_barrier(cmd)
 
 @unsafe(reason: "raw Vulkan semaphore-synchronized submission facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_submit_with_semaphores(cmd: i64, wait_sem: i64, signal_sem: i64) -> i64:
+fn vulkan_sffi_submit_with_semaphores(cmd: i64, wait_sem: i64, signal_sem: i64) -> i64:
     rt_vulkan_submit_with_semaphores(cmd, wait_sem, signal_sem)
 
 @unsafe(reason: "raw Vulkan device UUID identity facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_device_uuid_identity() -> i64:
+fn vulkan_sffi_device_uuid_identity() -> i64:
     rt_vulkan_device_uuid_identity()
 
 @unsafe(reason: "raw Vulkan external interop support facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_supports_external_interop() -> bool:
+fn vulkan_sffi_supports_external_interop() -> bool:
     rt_vulkan_supports_external_interop() > 0
 
 @unsafe(reason: "raw Vulkan external semaphore creation facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_create_external_semaphore() -> i64:
+fn vulkan_sffi_create_external_semaphore() -> i64:
     rt_vulkan_create_external_semaphore()
 
 @unsafe(reason: "raw Vulkan external semaphore FD export facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_export_semaphore_fd(sem: i64) -> i64:
+fn vulkan_sffi_export_semaphore_fd(sem: i64) -> i64:
     rt_vulkan_export_semaphore_fd(sem)
 
 @unsafe(reason: "raw Vulkan semaphore destruction facade", capabilities: [ffi])
-# @allow(primitive_api): raw Vulkan/CUDA SFFI handle facade (opaque i64 handles / ABI status), consumed by engine2d cuda_vulkan backend
-pub fn vulkan_sffi_destroy_semaphore(sem: i64) -> bool:
+fn vulkan_sffi_destroy_semaphore(sem: i64) -> bool:
     rt_vulkan_destroy_semaphore(sem)

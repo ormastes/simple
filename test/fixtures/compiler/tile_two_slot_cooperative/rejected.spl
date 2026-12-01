@@ -1,0 +1,81 @@
+"""Negative source declarations for the exact two-slot cooperative binder."""
+
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingTicket}
+use std.common.processing.tile_ir.{ProcessingTileF16View}
+use std.gc_async_mut.gpu.tile.{
+    gemm_region_two_slot_ready as submit_staged_dense, gemm_store_region_two_slot_ready, store_region_ready
+}
+use std.gc_async_mut.gpu.tile_domain.{ProcessingTileOutputRegion, pipeline, tiles}
+use std.gc_async_mut.gpu.tile_reference.{
+    ProcessingTileF32Accumulator, ProcessingTileF32OutputView, ProcessingTileLoadedF16, fragment_f32_cpu
+}
+use std.gc_async_mut.processing.ready_sosix_v1.{ProcessingReadyOperationsV1}
+
+# Expected E-TILE-DOMAIN: exactly two stages.
+@simd
+pub fn wrong_stages(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View, right: ProcessingTileF16View,
+        destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, 2, 2):
+        var acc: ProcessingTileF32Accumulator = fragment_f32_cpu(tile.rows, tile.cols, fill: 0.0)?
+        for k in pipeline(0..left.cols, step: 2, stages: 3):
+            val x: ProcessingTileLoadedF16 = left.load_tile_cpu(tile.row, k, tile.rows, 2, pad: 0)?
+            val y: ProcessingTileLoadedF16 = right.load_tile_cpu(k, tile.col, 2, tile.cols, pad: 0)?
+            acc = acc.mma_cpu(x, y)?
+        store_region_ready(ready, destination, acc, tile)
+
+# Expected E-TILE-DOMAIN: explicit positive 0.0 FP32 fill.
+@simd
+pub fn negative_zero(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View, right: ProcessingTileF16View,
+        destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, 2, 2):
+        var acc: ProcessingTileF32Accumulator = fragment_f32_cpu(tile.rows, tile.cols, fill: -0.0)?
+        for k in pipeline(0..left.cols, step: 2, stages: 2):
+            val x: ProcessingTileLoadedF16 = left.load_tile_cpu(tile.row, k, tile.rows, 2, pad: 0)?
+            val y: ProcessingTileLoadedF16 = right.load_tile_cpu(k, tile.col, 2, tile.cols, pad: 0)?
+            acc = acc.mma_cpu(x, y)?
+        store_region_ready(ready, destination, acc, tile)
+
+# Expected E-TILE-DOMAIN: explicit positive 0.0 FP32 fill.
+@simd
+pub fn negative_zero_f32(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View, right: ProcessingTileF16View,
+        destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, 2, 2):
+        var acc: ProcessingTileF32Accumulator = fragment_f32_cpu(tile.rows, tile.cols, fill: -0.00f32)?
+        for k in pipeline(0..left.cols, step: 2, stages: 2):
+            val x: ProcessingTileLoadedF16 = left.load_tile_cpu(tile.row, k, tile.rows, 2, pad: 0)?
+            val y: ProcessingTileLoadedF16 = right.load_tile_cpu(k, tile.col, 2, tile.cols, pad: 0)?
+            acc = acc.mma_cpu(x, y)?
+        store_region_ready(ready, destination, acc, tile)
+
+# Expected E-TILE-DOMAIN: explicit positive 0.0 FP32 fill.
+@simd
+pub fn underflowed_nonzero_f32(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View, right: ProcessingTileF16View,
+        destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, 2, 2):
+        var acc: ProcessingTileF32Accumulator = fragment_f32_cpu(tile.rows, tile.cols, fill: 1.0e-100f32)?
+        for k in pipeline(0..left.cols, step: 2, stages: 2):
+            val x: ProcessingTileLoadedF16 = left.load_tile_cpu(tile.row, k, tile.rows, 2, pad: 0)?
+            val y: ProcessingTileLoadedF16 = right.load_tile_cpu(k, tile.col, 2, tile.cols, pad: 0)?
+            acc = acc.mma_cpu(x, y)?
+        store_region_ready(ready, destination, acc, tile)
+
+# Expected E-TILE-DOMAIN: must update the accumulator unconditionally.
+@simd
+pub fn divergent(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View, right: ProcessingTileF16View,
+        destination: ProcessingTileF32OutputView, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, 2, 2):
+        var acc: ProcessingTileF32Accumulator = fragment_f32_cpu(tile.rows, tile.cols, fill: 0.0)?
+        for k in pipeline(0..left.cols, step: 2, stages: 2):
+            val x: ProcessingTileLoadedF16 = left.load_tile_cpu(tile.row, k, tile.rows, 2, pad: 0)?
+            val y: ProcessingTileLoadedF16 = right.load_tile_cpu(k, tile.col, 2, tile.cols, pad: 0)?
+            if k > 0:
+                acc = acc.mma_cpu(x, y)?
+        store_region_ready(ready, destination, acc, tile)
+
+
+# Expected E-TILE-DOMAIN: staged GEMM tile sizes disagree with the bound domain.
+@simd
+pub fn wrong_dense_staged_geometry(ready: ProcessingReadyOperationsV1, left: ProcessingTileF16View,
+        right: ProcessingTileF16View, region: ProcessingTileOutputRegion) -> Result<ProcessingTicket, text>:
+    for tile in tiles(region, 2, 2):
+        submit_staged_dense(ready, left, right, tile, tile_rows: 2, tile_cols: 3, inner_step: 2)
