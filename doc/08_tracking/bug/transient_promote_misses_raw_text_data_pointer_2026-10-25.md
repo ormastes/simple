@@ -61,7 +61,16 @@ addresses the recorded perf follow-up; registry membership is still checked
 before any header read. The Simple twin (`transient_classify` in
 `src/runtime/simple_core/core_memory.spl`) now has the same rule. Spec:
 `test/01_unit/runtime/transient_text_data_pointer_twin_spec.spl` (3/3 pass).
-Verification pending: run `rt_transient_heap_scope_selfcheck.c`
-(`check_raw_text_data_pointer_promotes`) with the capsule flags, and Stage 3
-hello world after the next Phase 3 rebuild. The codegen root cause (untagged
-`char*` stored in fields) and the Rust runtime twin remain open follow-ups.
+
+## Verification update, 2026-12-01
+
+The canonical Linux x86-64 core-C capsule passed all 76 checks in [#13283](https://github.com/ormastes/simple/pull/13283).
+`rt_transient_heap_scope_selfcheck.c` completed with zero failures using the
+capsule flags. In `check_raw_text_data_pointer_promotes`, a raw holder
+promoted an untagged text data pointer and the text survived scope release
+with its bytes intact. The owner-identity assertions also passed.
+The capsule manifest SHA-256 is `b3f327d19dfa4127a3d2743030f39b69e10445addcd1431c026be04ded8d3677`.
+
+Stage 3 Hello after a Phase 3 rebuild remains pending. The codegen root
+cause (untagged `char*` stored in fields) and the Rust runtime twin remain
+open follow-ups.
