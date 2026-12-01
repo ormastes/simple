@@ -26,6 +26,43 @@ fn ident(x: [i64]) -> [i64]:
 fn take_len(x: [i64]) -> i64:
     x.len()
 
+fn rd(b: [i64], i: i64) -> i64:
+    b[i]
+
+fn rd_twice(x: [i64]) -> i64:
+    rd(x, 0) + take_len(x)
+
+fn rsum(x: [i64], i: i64) -> i64:
+    if i >= x.len():
+        return 0
+    x[i] + rsum(x, i + 1)
+
+fn keep_global(x: [i64]) -> i64:
+    g_slot = x
+    x.len()
+
+fn keep_transitive(x: [i64]) -> i64:
+    keep_global(x) + 1
+
+fn keep_struct(x: [i64]) -> i64:
+    val h = Holder(xs: x, n: 1)
+    h.n
+
+fn keep_some(x: [i64]) -> i64:
+    val o = Some(x)
+    1
+
+fn keep_capture(x: [i64]) -> i64:
+    val f = \\k: k + x[0]
+    f(1)
+
+fn keep_alias(x: [i64]) -> i64:
+    val y = x
+    y[0]
+
+fn glen<T>(x: [T]) -> i64:
+    x.len()
+
 ";
 
 fn lower(body: &str, jit: bool) -> MirModule {
@@ -173,10 +210,151 @@ fn default_lowering_emits_no_release() {
 // ---- negative: every escape form of the design's section 2.5 -----------------
 
 #[test]
-fn keeps_call_argument_and_call_result() {
+fn keeps_call_result() {
     // A5
     keeps("", "        val a = [i, 1, 2]\n        var b = ident(a)\n        b[0] = 9\n        acc = acc + a[0] + b[0]\n");
-    keeps("", "        val a = [i, 1, 2]\n        acc = acc + take_len(a)\n");
+}
+
+// ---- S2: argument of a borrowing callee -------------------------------------
+
+#[test]
+fn releases_argument_of_borrowing_callee() {
+    releases("", "        val a = [i, 1, 2]\n        acc = acc + take_len(a)\n");
+    releases("", "        val a = [i, 1, 2]\n        acc = acc + rd(a, 1)\n");
+    // Passed on to borrowing parameters, and self-recursion.
+    releases("", "        val a = [i, 1, 2]\n        acc = acc + rd_twice(a)\n");
+    releases("", "        val a = [i, 1, 2]\n        acc = acc + rsum(a, 0)\n");
+    releases("    val h = Holder(xs: [1, 2], n: 0)\n", "        val xs = h.xs\n        acc = acc + rd(xs, 1)\n");
+}
+
+#[test]
+fn keeps_argument_of_keeping_callee() {
+    for callee in [
+        "ident",
+        "keep_global",
+        "keep_transitive",
+        "keep_struct",
+        "keep_some",
+        "keep_capture",
+        "keep_alias",
+        "glen",
+    ] {
+        let body = format!("        val a = [i, 1, 2]\n        acc = acc + {callee}(a)\n");
+        assert_eq!(
+            jit_frees("", &body),
+            0,
+            "{callee} may keep its parameter: no release"
+        );
+    }
+}
+
+#[test]
+fn keeps_argument_of_indirect_method_and_mismatched_calls() {
+    // Function value.
+    keeps("    val f = take_len\n", "        val a = [i, 1, 2]\n        acc = acc + f(a)\n");
+    // The array is not the borrowed parameter's position / arity.
+    keeps("", "        val a = [i, 1, 2]\n        acc = acc + rd(a, a.len() - 1) + rd(ident(a), 0)\n");
+    // Element argument (A19) stays an alias.
+    keeps("", "        val rows = [[i, 1], [2, 3]]\n        acc = acc + rd(rows[0], 0)\n");
+}
+
+/// A direct call can bind to ANY co-compiled definition of the name
+/// (`$dupN` overloads, last-write-wins): one keeping definition disqualifies
+/// the name.
+#[test]
+fn keeps_argument_when_any_same_named_definition_keeps() {
+    let source = format!(
+        "{PRELUDE}{}",
+        loop_fn("", "        val a = [i, 1, 2]\n        acc = acc + take_len(a)\n")
+    );
+    let ast = Parser::new(&source).parse().expect("parse failed");
+    let mut hir_module = hir::lower(&ast).expect("hir lower failed");
+    assert_eq!(frees_in(&lower_to_mir_jit(&hir_module).unwrap(), "f"), 1);
+    let mut keeping = hir_module
+        .functions
+        .iter()
+        .find(|f| f.name == "keep_global")
+        .expect("keep_global")
+        .clone();
+    keeping.name = "take_len".to_string();
+    // Same signature as the borrowing definition, so the call stays
+    // unambiguous and may bind to either body.
+    keeping.params[0].ty = hir_module.functions.iter().find(|f| f.name == "take_len").unwrap().params[0].ty;
+    hir_module.functions.push(keeping);
+    assert_eq!(frees_in(&lower_to_mir_jit(&hir_module).unwrap(), "f"), 0);
+}
+
+// ---- S2: exit edges -----------------------------------------------------------
+
+/// One release on the fall-through edge and one on the exit edge.
+#[test]
+fn releases_on_early_exit_after_the_declaration() {
+    for exit in ["break", "i = i + 1\n            continue", "return acc"] {
+        let body = format!(
+            "        val a = [i, 1]\n        if i == 5000:\n            {exit}\n        acc = acc + a[0]\n"
+        );
+        assert_eq!(jit_frees("", &body), 2, "`{exit}` edge must release once");
+    }
+}
+
+#[test]
+fn exit_before_the_declaration_releases_nothing() {
+    // Only the fall-through release.
+    releases("", "        if i == 5000:\n            break\n        val a = [i, 1]\n        acc = acc + a[0]\n");
+    releases("", "        if i == 5000:\n            return acc\n        val a = [i, 1]\n        acc = acc + a[0]\n");
+}
+
+#[test]
+fn inner_loop_exit_keeps_the_outer_local_until_its_block_ends() {
+    releases(
+        "",
+        "        val a = [i, 1]\n        var j = 0\n        while j < 5:\n            if j == 2:\n                break\n            j = j + 1\n        acc = acc + a[0] + j\n",
+    );
+}
+
+/// `return` leaves every open list: the function-level local and the
+/// loop-body local are both released on that edge, after the returned value
+/// is computed.
+#[test]
+fn return_releases_every_enclosing_list() {
+    let src = "fn f(n: i64) -> i64:\n    val top = [n, 2]\n    var i = 0\n    while i < n:\n        val a = [i, 1]\n        if a[0] == 3:\n            return rd(a, 0) + top[1]\n        i = i + 1\n    top[0]\n";
+    let mir = lower(src, true);
+    // return edge: a + top; loop-body end: a; function end: top.
+    assert_eq!(frees_in(&mir, "f"), 4);
+    let f = mir.functions.iter().find(|f| f.name == "f").unwrap();
+    for block in &f.blocks {
+        let free_at = block
+            .instructions
+            .iter()
+            .position(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rt_array_free")));
+        let call_rd = block
+            .instructions
+            .iter()
+            .position(|i| matches!(i, MirInst::Call { target, .. } if target == &CallTarget::from_name("rd")));
+        if let (Some(free_at), Some(call_rd)) = (free_at, call_rd) {
+            assert!(call_rd < free_at, "the returned value is computed before the release");
+        }
+    }
+}
+
+/// A string local keeps the S1 rule: an early exit after its declaration
+/// still disqualifies it.
+#[test]
+fn string_local_is_not_dropped_on_an_exit_edge() {
+    let drops = |body: &str| {
+        let mir = lower(&loop_fn("", body), true);
+        let f = mir.functions.iter().find(|f| f.name == "f").unwrap();
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter(|i| matches!(i, MirInst::Drop { ty, .. } if *ty == crate::hir::TypeId::STRING))
+            .count()
+    };
+    let plain = drops("        val s = \"a\" + \"b\"\n        acc = acc + s.len()\n");
+    let with_exit =
+        drops("        val s = \"a\" + \"b\"\n        if i == 5000:\n            break\n        acc = acc + s.len()\n");
+    assert!(plain >= 1, "the plain block drops the fresh string");
+    assert_eq!(with_exit, 0, "an early exit keeps the S1 rule for strings");
 }
 
 #[test]
@@ -261,13 +439,6 @@ fn keeps_function_result() {
 fn keeps_move_source_and_moved_let() {
     keeps("", "        var s = [i, 1]\n        var o = s\n        o.push(1)\n        acc = acc + o.len()\n");
     keeps("", "        val a = [i, 1, 2]\n        val b = a\n        acc = acc + b[0]\n");
-}
-
-#[test]
-fn keeps_block_with_early_exit_after_the_declaration() {
-    keeps("", "        val a = [i, 1]\n        if i == 5000:\n            break\n        acc = acc + a[0]\n");
-    keeps("", "        val a = [i, 1]\n        if i == 5000:\n            i = i + 1\n            continue\n        acc = acc + a[0]\n");
-    keeps("", "        val a = [i, 1]\n        if i == 5000:\n            return acc\n        acc = acc + a[0]\n");
 }
 
 #[test]

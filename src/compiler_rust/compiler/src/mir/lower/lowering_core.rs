@@ -328,6 +328,10 @@ pub struct MirLowerer<'a> {
     /// raw into the slot (literal or emitted `rt_array_copy`), with the slot
     /// type. A release needs this AND `array_move_sites.block_release_locals`.
     pub(super) block_release_ready: HashMap<usize, TypeId>,
+    /// S2 callee summary for the module being lowered (empty unless
+    /// `block_array_release`): free functions that only borrow their array
+    /// parameters. See `array_move::BorrowSummary`.
+    pub(super) borrow_summary: super::array_move::BorrowSummary,
     /// Reference to trait infos for vtable slot resolution (static polymorphism)
     pub(super) trait_infos: Option<&'a std::collections::HashMap<String, crate::hir::HirTraitInfo>>,
     /// Project-wide trait implementations for cross-module vtable dispatch.
@@ -465,6 +469,7 @@ impl<'a> MirLowerer<'a> {
             array_move_sites: Default::default(),
             block_array_release: false,
             block_release_ready: HashMap::new(),
+            borrow_summary: Default::default(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -526,6 +531,7 @@ impl<'a> MirLowerer<'a> {
             array_move_sites: Default::default(),
             block_array_release: false,
             block_release_ready: HashMap::new(),
+            borrow_summary: Default::default(),
             trait_infos: None,
             global_trait_impls: None,
             di_config: None,
@@ -2360,6 +2366,26 @@ impl<'a> MirLowerer<'a> {
             module.globals.push((name.clone(), *ty, is_mutable));
         }
 
+        // S2 callee summary (JIT lane only). AOP advice can wrap any call, so
+        // a module with advice keeps the S1 rule (no call argument released).
+        self.borrow_summary = if self.block_array_release && hir.aop_advices.is_empty() {
+            let extern_names = &self.extern_fn_name_set;
+            let function_values = &self.function_value_globals;
+            super::array_move::compute_borrow_summary(
+                &hir.functions,
+                self.type_registry,
+                &self.type_value_kinds,
+                &self.inject_functions,
+                &|name: &str| {
+                    extern_names.contains(name)
+                        || function_values.contains(name)
+                        || crate::method_registry::GLOBAL_REGISTRY.compatibility_alias(name).is_some()
+                },
+            )
+        } else {
+            Default::default()
+        };
+
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();
         for func in &hir.functions {
             let mut mir_func = self.lower_function(func)?;
@@ -2637,6 +2663,7 @@ impl<'a> MirLowerer<'a> {
                 self.type_registry,
                 &self.type_value_kinds,
                 &self.inject_functions,
+                self.block_array_release.then_some(&self.borrow_summary),
             );
         self.local_type_name_hints = func
             .params

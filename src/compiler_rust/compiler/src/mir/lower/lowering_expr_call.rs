@@ -1251,6 +1251,15 @@ impl<'a> MirLowerer<'a> {
                 name
             };
             let specialized_call_target = self.specialize_named_call(call_target_name, args, Some(expr_ty), &[]);
+            // The S2 release proof (`array_move::BorrowSummary`) analysed the
+            // definitions of `name` itself. A summarized name is non-generic
+            // and must never be redirected to a specialized body.
+            if specialized_call_target != call_target_name && self.borrow_summary.contains(name) {
+                return Err(MirLowerError::Unsupported(format!(
+                    "internal: call to `{name}` was specialized to `{specialized_call_target}` although its \
+                     parameters were summarized as borrowed"
+                )));
+            }
             let call_target = CallTarget::from_name(&specialized_call_target);
             self.with_func(|func, current_block| {
                 let dest = func.new_vreg();
