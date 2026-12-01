@@ -294,6 +294,25 @@ describe "JS parser review fixes (PR 13141)":
         expect(run_js(r"function G() {} G.prototype = null; var g = new G(); function H() {} H.prototype = 5; var r = [String(G.prototype), typeof g, H.prototype, new H() instanceof Object].join();")).to_equal("null,object,5,true")
         expect(run_js(r"function K() {} var r = typeof K.bind(null).prototype;")).to_equal("undefined")
 
+    it "relinks new instances after the constructor's prototype is replaced":
+        expect(run_js(r"function F() {} var a = new F(); var p0 = F.prototype; var X = {k: 1}; F.prototype = X; var b = new F(); var r = [a.k, b.k, a instanceof F, b instanceof F, p0 === F.prototype].join();")).to_equal(",1,false,true,false")
+        expect(run_js(r"function F() {} new F(); F['prototype'] = {k: 2}; var r = new F().k;")).to_equal("2")
+        expect(run_js(r"function F() {} new F(); Object.assign(F, {prototype: {k: 3}}); var r = new F().k;")).to_equal("3")
+        expect(run_js(r"function F() {} F.setp = function(p) { this.prototype = p; }; new F(); F.setp({k: 4}); var r = new F().k;")).to_equal("4")
+        expect(run_js(r"function F() {} F.prototype.k = 5; var a = new F(); F.prototype = {k: 6}; F.prototype = {k: 7}; var r = [a.k, new F().k].join();")).to_equal("5,7")
+        expect(run_js_across_gc(r"function F() {} F.prototype.k = 1; var a = new F();", r"F.prototype = {k: 2}; var b = new F(); var r = [a.k, b.k, b instanceof F, a instanceof F].join();")).to_equal("1,2,true,false")
+
+    it "sees a prototype replaced through an Object.create alias of the function":
+        expect(run_js(r"function F() {} F.z = 1; new F(); var o = Object.create(F); o.__proto__.prototype = {k: 3}; var r = new F().k;")).to_equal("3")
+        expect(run_js(r"function F() {} F.z = 1; new F(); var p0 = F.prototype; var o = Object.create(F); o.__proto__.prototype = {k: 3}; var r = [new F().k, F.prototype === p0].join();")).to_equal("3,false")
+        expect(run_js_across_gc(r"function F() {} F.z = 1; new F(); var o = Object.create(F); o.__proto__.prototype = {k: 3};", r"var x = new F(); var r = [x.k, x instanceof F].join();")).to_equal("3,true")
+
+    it "reads short and long objects through the per-object slot lists":
+        expect(run_js(r"var o = {a:1,b:2,c:3,d:4,e:5,f:6,g:7,h:8,i:9,j:10}; o.c = 33; delete o.e; var r = [o.a, o.c, typeof o.e, o.j, Object.keys(o).join('')].join();")).to_equal("1,33,undefined,10,abcdfghij")
+        expect(run_js(r"var o = {}; for (var i = 0; i < 40; i++) o['k' + i] = i; o.k3 = -3; delete o.k39; var r = [o.k3, o.k38, typeof o.k39, Object.keys(o).length].join();")).to_equal("-3,38,undefined,39")
+        expect(run_js(r"var a = []; for (var i = 0; i < 20; i++) a.push(i * 2); a[5] = 77; var r = [a.length, a[0], a[5], a[19], a.indexOf(38)].join();")).to_equal("20,0,77,38,19")
+        expect(run_js_across_gc(r"var junk = []; for (var i = 0; i < 10; i++) junk.push({k: i, m: i + 1}); var keep = {q: 5}; junk = null;", r"var fresh = []; for (var i = 0; i < 10; i++) fresh.push({z: i}); var r = [keep.q, fresh[3].z, typeof fresh[3].k, typeof fresh[3].m, Object.keys(fresh[9]).join()].join();")).to_equal("5,3,undefined,undefined,z")
+
     it "chains super through three class levels":
         expect(run_js(r"class A { constructor() { this.a = 1; } } class B extends A { constructor() { super(); this.b = 2; } } class C extends B { constructor() { super(); this.c = 3; } } var c = new C(); var r = [c.a, c.b, c.c, c instanceof A, c instanceof B].join();")).to_equal("1,2,3,true,true")
         expect(run_js(r"class A { constructor(v) { this.a = v; } } class B extends A {} class C extends B { constructor() { super(9); } } var r = new C().a;")).to_equal("9")
