@@ -155,7 +155,7 @@ The evidence logs are in the lane directory, not in git: `final4/san/test.log`, 
 What the table shows:
 
 - The 11 GB is in the interpreter **child**, not the runner. The child is `simple run <spec>`, sampled at 11.02 GB VmHWM. The runner parent peaked at 1.6 GB.
-- The test-db side lane (`run src/app/test_runner_new/test_db_lane_main.spl`) reached 6.3 GB. It inherits the same environment, so the same cause applies.
+- The test-db side lane (`run src/app/test_runner_new/test_db_lane_main.spl`) was sampled at 6.3 GB while still running, so its peak is unknown. It inherits the same environment, so the same cause is **inferred**, not measured.
 - The runner exports `SIMPLE_MCDC_MODE=on` (`test_runner_config.spl`). That alone turns a 2.7 GB `run` into 11 GB, at the same wall time.
 
 ### The cost tracks the manifest, quadratically
@@ -173,14 +173,14 @@ That is exactly two never-freed copies of the growing prefix per row.
 
 - `compiler_mcdc_obligation_manifest_sdn` (`src/compiler/10.frontend/core/ast_coverage_inventory.spl`) built the manifest with `out = out + row + "\n"`. `compiler_coverage_inventory_sdn` has the same shape.
 - In native code every intermediate string stays resident.
-- The manifest is built in phase 2, before HIR, for the whole entry closure. Larger closures therefore grow quadratically. That is why the orchestrator, OCI and caret specs died above 22 GB before any example ran.
+- The manifest is built in phase 2, before HIR, for the whole entry closure. Larger closures therefore grow quadratically. This was measured for `pipeline_runner_spec` only (next section). For the other five orchestrator, OCI and caret specs that died above 22 GB, it is **inferred** from the same pattern.
 - The underlying general defect is that native code does not free concat temporaries. It is recorded here and not chased further in this change.
 
 ### Orchestrator base without the manifest
 
 `SIMPLE_MCDC_MODE=on SIMPLE_MCDC_INCLUDE=no/such/dir run test/02_integration/app/ci/pipeline_runner_spec.spl` gave:
 
-- 6.19 GB peak, 122 s, so it is no longer an OOM.
+- 6.19 GB peak, 122 s, with no OOM. This is the peak up to the error below, not the peak of a full run, which is still unknown.
 - One example `ok`.
 - Then a **separate** P4 interpreter defect stopped it: `unresolved method call: lower (receiver kind nil) at src/lib/nogc_sync_mut/fs/host_path.spl:46:16`. This is not fixed here.
 
