@@ -86,9 +86,11 @@ make `vkCreateDevice` fail in other processes.)
      `AtomicI64` with a lockless compare-exchange, so concurrent inits cannot
      each wait the full budget, and a host that never recovers pays it once.
    - **Per-call cap (2026-12-01):** one retrying init also stops at
-     `CUDA_CTX_CREATE_MAX_ATTEMPTS` = 8 attempts, or when the next retry would end
-     past `CUDA_CTX_CREATE_RETRY_CEILING_MS` = 10 s since its first attempt
-     (attempt time included), whichever comes first; the same limits as the
+     `CUDA_CTX_CREATE_MAX_ATTEMPTS` = 8 attempts, or when its elapsed time since the
+     first attempt (attempt time included) plus the next backoff would pass
+     `CUDA_CTX_CREATE_RETRY_CEILING_MS` = 10 s, whichever comes first. The check
+     runs before each retry, so a call can still end up to one attempt's duration
+     past 10 s (the scripted 3 s-per-attempt case ends at 12350 ms); the same limits as the
      `vkCreateDevice` retry, so a named `cuda_vulkan` call is bounded in both
      phases. `cuda_ctx_create_attempts` reads wall time through a `now_ms` closure.
    - The success path makes one call and never sleeps.
