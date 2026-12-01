@@ -665,10 +665,12 @@ Template: `.spipe/spipe/doc/00_llm_process/template/feature_skill.md`
 - Open follow-ups live in `todo_db.sdn` rows 511-526 with one curated doc,
   `doc/08_tracking/todo/gpu_offload_followups_2026-12-01.md` (owner lane per row).
 - `CudaBackend.read_pixels()` no longer computes the Simple checksum it
-  dropped (~37 ms JIT at 1280x720); `read_pixels_with_source()` keeps it.
+  dropped (JIT 1280x720 cuda `Engine2D.read_pixels()`: median 25.4 ms ->
+  8.0 ms, 8 runs each); `read_pixels_with_source()` keeps it.
   `cuda_readback_checksum_count()` pins it.
 - Trap: `Engine2D.create_with_backend(w, h, "cuda")` can come back with
-  `selected_backend_name == "cpu"` on the shared GB10 (todo 512). Print
+  `selected_backend_name == "cpu"` on the shared GB10 (intermittent, cause
+  not isolated; see todo 512). Print
   `selected_backend_name` in any cuda timing probe, or the A/B compares CPU
   against CPU.
 - Trap: `CudaBackend.create()` + `mirror.init()` alone leaves `w`/`h` at 0,

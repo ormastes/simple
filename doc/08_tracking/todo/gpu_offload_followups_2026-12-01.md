@@ -116,8 +116,13 @@ backend_cuda_text_fallback_spec.spl fails on release/1.0.0 before any change (0 
   (renders a corpus in one process, the start is repaid); `simple_web_server`
   SSR (`ssr_backend: "auto"`, long-lived server); `ui.browser --backend auto`
   (interactive window). The other `--backend auto` flags (`ui.render`, the
-  CLI JIT backend) are not Engine2D lanes. Needs the owner to name the
-  intended entries, or close as nothing to pin.
+  CLI JIT backend) are not Engine2D lanes. The replan (line 193) names
+  "`web_render_pixel_backend.spl` callers": those are the compositor and
+  desktop shell (retained), the interactive `ui.browser` window, the
+  `wm_full_stack_demo` example, and `check-web-baremetal-size-audit.shs` at
+  64x48 (below the GPU band, already software). None renders one frame at
+  1280x720 or above and exits. Needs the owner to name the intended entries,
+  or close as nothing to pin.
 - 516 (still open): not a pure ordering change. The order is
   `backend_default_priority_order()` -> `renderer_priority_order()`, which a
   build-variant overlay may override; its docstring keeps CUDA before Vulkan
@@ -139,7 +144,8 @@ backend_cuda_text_fallback_spec.spl fails on release/1.0.0 before any change (0 
   `vulkan,cuda` seed now reports STALE.
 - 524 (closed): the spec drives the real function with and without evidence.
 - 525 (closed): `read_pixels()` skips the checksum; the attested
-  `read_pixels_with_source()` keeps it. Saved cost per 1280x720 cuda
-  `read_pixels()`: the checksum, ~37 ms JIT on this host.
+  `read_pixels_with_source()` keeps it. JIT, 1280x720, `Engine2D.read_pixels()`
+  on the cuda lane, 8 alternating runs each (seed `db800f2d82523104`):
+  median 25.4 ms before, 8.0 ms after.
 - 526: found while running 525's related specs; identical on the unpatched
   tree.
