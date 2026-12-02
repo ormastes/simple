@@ -310,6 +310,16 @@ fn _bc_expr_pure(expr: JsExpression) -> bool:
                 stack.push(f)
                 stack.push(t)
                 stack.push(c)
+            JsExpression.Array(elements):
+                for el in elements:
+                    stack.push(el)
+            JsExpression.ObjectExpr(props):
+                # Plain `key: value` members only: spread, computed keys, accessors and
+                # __proto__ can run user code or change the prototype.
+                for prop in props:
+                    if prop.key == "..." or prop.key == "[]" or prop.key == "__proto__" or prop.key.starts_with("__simple_get_") or prop.key.starts_with("__simple_set_"):
+                        return false
+                    stack.push(prop.value)
             _:
                 return false
     true
@@ -1544,16 +1554,14 @@ class JsCodeBuilder:
             JsExpression.Member(object, property):
                 var obj = 0
                 var is_global_recv = false
-                # A global receiver is read by the VM at call time, so argument
-                # purity does not matter; reading it into a register first loses
-                # the builtin-namespace dispatch (JSON.stringify({ a: 1 })).
-                match object:
-                    JsExpression.Identifier(rname):
-                        if rname != "this" and rname != "arguments":
-                            val rdid = self.resolve_decl(rname)
-                            if (rdid < 0 or self.analysis.decls_is_global[rdid]) and self.ensure_upvalue(rname) < 0:
-                                is_global_recv = true
-                    _: pass_dn
+                if pure_args:
+                    match object:
+                        JsExpression.Identifier(rname):
+                            if rname != "this" and rname != "arguments":
+                                val rdid = self.resolve_decl(rname)
+                                if (rdid < 0 or self.analysis.decls_is_global[rdid]) and self.ensure_upvalue(rname) < 0:
+                                    is_global_recv = true
+                        _: pass_dn
                 if is_global_recv:
                     obj = 0 - (self.expr_index(object) + 1)
                 else:
