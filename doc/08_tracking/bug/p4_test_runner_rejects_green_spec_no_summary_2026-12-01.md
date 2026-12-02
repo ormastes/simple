@@ -1,7 +1,7 @@
 # P4 `simple test` fails a green two-example spec: no parseable summary, or a false memory-limit kill
 
 - **Date:** 2026-12-01
-- **Status:** path 1 fixed and verified on P4 (2026-12-01, see "P4 re-test" below); path 2 re-diagnosed as a real OOM kill, label fixed. The path 2 memory cause (TODO 510) was found and fixed in source on 2026-12-01: a quadratic MC/DC manifest build. **The manifest fix is verified on P4 `final6` (2026-12-01): the interpreter child of `test tiny_spec` peaks at 3.29 GB, down from 11.02 GB; the whole `test` tree is 6.37 GB, down from 11.05 GB.** TODO 510 stays open for the 6.3 GB test-db side lane and the 18 GB large-closure children; see "P4 re-test of TODO 510 (final6)". The side lane's 6.4 GB is measured as closure cost (287 modules), not MC/DC (on 6.43 GB / off 6.40 GB); see "TODO 510: the 6.3 GB test-db side lane".
+- **Status:** path 1 fixed and verified on P4 (2026-12-01, see "P4 re-test" below); path 2 re-diagnosed as a real OOM kill, label fixed. The path 2 memory cause (TODO 510) was found and fixed in source on 2026-12-01: a quadratic MC/DC manifest build. **The manifest fix is verified on P4 `final6` (2026-12-01): the interpreter child of `test tiny_spec` peaks at 3.29 GB, down from 11.02 GB; the whole `test` tree is 6.37 GB, down from 11.05 GB.** TODO 510 stays open for the 6.3 GB test-db side lane and the 18 GB large-closure children; see "P4 re-test of TODO 510 (final6)". The side lane's 6.4 GB is measured as closure cost (287 modules), not MC/DC (on 6.43 GB / off 6.40 GB); see "TODO 510: the 6.3 GB test-db side lane". On 2026-12-03 the lane's compiler edge was traced and cut (seed: 334 → 216 `.spl` opened, 36 → 0 compiler, peak 555 → 427 MB, output byte-identical); see "TODO 510: the lane's compiler edge, traced and cut". P4 re-measurement is pending.
 - **Area:** pure-Simple test runner (`src/lib/nogc_sync_mut/test_runner/`, `src/app/test_runner_new/`)
 - **Seen in:** the hand-linked diagnostic P4 `p4-lane-20261130/handlink/final4/rel/simple`.
   - It is P3a-built from frozen `be698e8279c`, with #13146, #13194 and #13235 backported as `@workaround`.
@@ -311,6 +311,94 @@ with no `--record`, under a 16 GB scope. Peak from `/usr/bin/time`.
   `native_interpreter_gaps_spec`. It is not yet verified on P4, because that
   needs a rebuild.
 
+
+## TODO 510: the lane's compiler edge, traced and cut (2026-12-03)
+
+The "which import pulls in the frontend" question above is answered, and the
+edge is cut in source.
+
+**The chain.** The lane imported one function,
+`update_test_database_from_record`, from `test_runner_helpers.spl`. Loading
+that module loads all of its imports, and two of them reach the compiler:
+
+- `test_runner_helpers` → `compiler.core.closure_analysis` and
+  `compiler.core.call_graph` → `compiler.core.ast` → the AST, types and
+  flat-pool modules. They are used only by the two `display_*_warnings`
+  functions, which the lane never calls.
+- `test_runner_helpers` → `test_runner_files` (for `strip_ansi`, used only by
+  `parse_individual_results`) → `test_manifest_scanner` → `doctest_runner` →
+  `doctest_child_execution` → `compiler.frontend.core.source_facts` → the
+  lexer. From `doctest_runner` the same chain also reaches
+  `test_executor_parsing` → `test_runner_mcdc_report` →
+  `compiler.driver.driver_mcdc_report_gate` (`80.driver`) and
+  `compiler.common` (`00.common` assurance and data schema).
+
+**The cut.** `update_test_database_from_record` moved, unchanged, into a new
+leaf module, `src/lib/nogc_sync_mut/test_runner/test_db_update.spl`. That
+module imports only the test DB, the traceability codecs and
+`ResourcePresence`. The lane imports the function from it.
+`test_runner_helpers` re-exports the function with `export use`, so every
+existing caller and facade is unchanged. The function had to become `pub fn`;
+as a plain `fn` the seed rejected the cross-module import. One arm changed:
+the push gate rejects `nil` outside `unsafe` in a new file, so the
+missing-plan arm `case Ok(nil):` became `case Ok(_):`. It follows
+`case Ok(Some(plan))`, so it catches both `None` and a flat nil and reports
+"frozen execution plan is missing" either way. No run reached that arm. The pin is
+`test/01_unit/lib/test_runner/test_db_lane_closure_spec.spl`: red on the base
+(the module did not exist), 3/3 green after.
+
+**Measured on the Rust seed.** Binary `bin/local/simple`, sha256
+`a02ac5abb6f2b5db…`, at `release/1.0.0` `d368380e638`. The base ran in a
+pristine worktree and the change in a sibling one. Each run used the same
+two-file `--record`, under `MemoryMax=12G`, with the order alternated. The
+module count comes from unique `.spl` files that `strace -e openat` saw opened.
+
+| | `.spl` opened | compiler | frontend | Peak RSS (3 runs) | Wall |
+|---|---|---|---|---|---|
+| before | 334 | 36 | 24 | 555 / 564 / 568 MB | 1.49–1.97 s |
+| after | 216 | 0 | 0 | 437 / 427 / 422 MB | 1.24–1.33 s |
+
+- 118 files are no longer opened, and one is added (`test_db_update.spl`).
+- The dropped files: 36 compiler files (22 `10.frontend/core`, 7
+  `00.common`, 2 `80.driver`, plus package `__init__`s), 29 test-runner
+  files (sync and async), 7 `nogc_async_mut/env`, 8 MC/DC files, and some
+  crypto, hash and encoding modules.
+- Seed opens and P4's `[build] phase=source_closure total=287` count
+  different things. The seed opens files lazily and through package
+  `__init__`s. Treat the drop as about a third of the closure, not as an
+  exact P4 count.
+
+**Same output.** The before and after runs were compared byte for byte after
+three masks: the wall-clock `run_<micros>` ids, the WAL checkpoint
+time/checksum field, the `test_db.xxh3_<hash>.csm` seal name, and the worktree
+path in console text. With those masked, `test_db.sdn`, `test_db.sdn.wal`,
+`test_result.md`, the directory listing, `git status` and console plus exit
+code are identical on every path tried:
+
+- the plain `--record` run (rc 0, 3 of 3 pairs);
+- `--trace-record=<missing>` (rc 1, data persisted);
+- `--trace-run=run_404` (rc 1, nothing persisted);
+- a malformed `--prepare-request` and `--prepare-sspec-request` (rc 2).
+
+The helper-consuming specs pass on both sides on the seed:
+`warning_display_owner_spec`, `test_runner_warning_owner_spec`,
+`test_db_record_spec`, and `test_db_write/passing_dir_exits_zero_spec`.
+
+**SCV decode.** The P4 lane log shows six full inventory decode passes
+(`[scv] decode progress=45000/48927` six times). That is the same six every
+P4 `run` pays (see "the 2.7 GB `run` baseline" below and TODO 508), not
+something the lane adds. The seed prints no `[scv]` lines, so the count
+cannot be measured there.
+
+**P4 effect is an estimate, not a measurement.** 6.4 GB / 287 modules is
+about 22 MB per module including the fixed base. Dropping about a third of
+the closure would put the lane near 4–4.5 GB. That is still above the 3.29 GB
+spec child, so the whole `test` run would still peak at the lane, at about
+4–4.5 GB rather than 3 GB. Verifying it needs the coordinator's P4 rebuild.
+What remains in the lane is what it exists to hold: `nogc_sync_mut/io`, the
+`database` sync and async modules, `common/traceability`, `doc_generator` and
+`test_db_compat`. Reaching about 3 GB still needs the per-module interpreter
+footprint fix (below) or the `io_runtime`/`process_ops` cycle cut.
 TODO 510 stays open, owned by the per-closure footprint item below.
 
 ## Path 2 memory: the 2.7 GB `run` baseline (TODO 510, 2026-12-01)
