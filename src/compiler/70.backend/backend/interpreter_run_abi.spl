@@ -10,7 +10,7 @@ use std.nogc_sync_mut.io.retained_file_abi.{rt_file_open_under_root_read_v1}
 use std.nogc_sync_mut.sffi.fs.{io_file_open}
 use std.nogc_sync_mut.sffi.system_env_core.{env_remove}
 use std.nogc_sync_mut.sffi.platform.{package_host_evidence_raw, platform_name_raw}
-use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
+use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow, dir_walk_native}
 use std.nogc_sync_mut.io.file_ops.{StagedFileMode, file_apply_staged_mode_under_root,
     file_read_regular_no_follow_bounded_bytes, _read_no_follow_failure_code}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded, _process_run_timeout_raw}
@@ -22,7 +22,9 @@ use std.nogc_sync_mut.io.process_governor.{
     spl_thread_cpu_count
 }
 use std.nogc_sync_mut.sffi.math.{random_i64_raw}
-use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure}
+use std.nogc_sync_mut.io.time_ops.{time_sample_unix_micros_or_failure, time_sample_monotonic_nanos_or_failure, time_now_micros}
+use std.nogc_sync_mut.io.sysinfo_ops.{getpid_checked}
+use std.common.crypto.crc32.{crc32}
 use std.nogc_sync_mut.simd.{has_avx2, has_sse, has_neon, has_rvv}
 use std.common.hash.xxh3.{xxh3_128_hex}
 use std.common.encoding.external_text.{bytes_to_text_checked}
@@ -724,6 +726,46 @@ fn interpreter_run_abi(name: text, owner: text, external: bool, args: [Value], p
         if args.len() != 0:
             return Some(Err(BackendError.runtime_error("rt_time_now_unix_micros takes no arguments", None)))
         return Some(Ok(Value.Int(time_sample_unix_micros_or_failure())))
+    if name == "rt_time_now_nanos":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_time_now_nanos takes no arguments", None)))
+        return Some(Ok(Value.Int(time_sample_monotonic_nanos_or_failure())))
+    if name == "rt_time_now_micros":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_time_now_micros takes no arguments", None)))
+        return Some(Ok(Value.Int(time_now_micros())))
+    if name == "rt_time_now_seconds":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_time_now_seconds takes no arguments", None)))
+        val us = time_sample_unix_micros_or_failure()
+        return Some(Ok(Value.Int(if us < 0: us else: us / 1000000)))
+    if name == "rt_current_time_ms":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_current_time_ms takes no arguments", None)))
+        val us = time_sample_unix_micros_or_failure()
+        return Some(Ok(Value.Int(if us < 0: us else: us / 1000)))
+    if name == "rt_getpid":
+        if args.len() != 0:
+            return Some(Err(BackendError.runtime_error("rt_getpid takes no arguments", None)))
+        match getpid_checked():
+            case Ok(pid): return Some(Ok(Value.Int(pid)))
+            case Err(_): return Some(Ok(Value.Int(-1)))
+    if name == "rt_crc32_text":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_crc32_text takes one argument", None)))
+        match args[0]:
+            case Value.String(s): return Some(Ok(Value.Int(crc32(s.bytes()).to_i64())))
+            case _: return Some(Err(BackendError.type_error("rt_crc32_text requires string argument", None)))
+    if name == "rt_dir_walk":
+        if args.len() != 1:
+            return Some(Err(BackendError.runtime_error("rt_dir_walk takes one argument", None)))
+        match args[0]:
+            case Value.String(path):
+                var items: [Value] = []
+                for entry in dir_walk_native(path):
+                    items.push(Value.String(entry))
+                return Some(Ok(Value.Array(items)))
+            case _: return Some(Err(BackendError.type_error("rt_dir_walk requires string path", None)))
     # rt_process_run_timeout had no arm, so the extern read as nil and every
     # caller's r[0] failed with "indexing requires an array"
     # (oci_restart_recover_live_spec under P4). Same tuple as the C runtime.
