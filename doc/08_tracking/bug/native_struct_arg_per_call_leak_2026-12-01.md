@@ -2,12 +2,12 @@
 
 - **Id:** native_struct_arg_per_call_leak_2026-12-01
 - **Severity:** P2 (unbounded RSS growth in hot loops; no wrong values)
-- **Status:** partially fixed (2026-12-01, Lane M): read-only leaf callees
-  no longer copy; on the seed, a copy whose parameter does not escape is
-  freed on every return. 2026-12-02 (Lane Y): the pure-Simple twin frees that
-  copy too, on the AOT LLVM lane only. Returned structs the caller drops
-  (#13447) are still seed-only (see "Remaining"). Worked around in the spl fp
-  memo (#13234).
+- **Status:** fixed in pure-Simple twin (AOT LLVM) and seed (2026-12-02): read-only leaf
+  callees no longer copy; non-escaping struct parameter copies are freed on exit
+  (seed #13383; pure-Simple twin Lane Y / #13560, AOT LLVM); returned structs
+  dropped or only field-read by the caller are freed (seed Lane T / #13447;
+  pure-Simple twin Lane M1, AOT LLVM). Result/Option wrapped returns (#W)
+  remain seed-only (see "Remaining"). Worked around in the spl fp memo (#13234).
 - **Observed:** 2026-12-01, Linux aarch64, perf wave Lane G
 - **Binary:** pure-Simple Stage 2 `da29f6b234079e53` (release/1.0.0
   `e31b8472cb2`), `native-build --mode one-binary --runtime-bundle
@@ -511,31 +511,57 @@ escape scan to "no escape" fails the escaping-shapes example. The existing
 `call void @rt_free(ptr ...)` and passes `opt -passes=verify`, both alone and
 with the runtime prelude's `declare void @rt_free(ptr)`.
 
+## Fix (2026-12-02, Lane M1): twin frees a returned struct the caller drops or only field-reads (#13447)
+
+Port of the seed's #13447 (`returned_struct_free.rs`) to the pure-Simple MIR
+lowerer (`src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl` + hooks in
+`module_lowering.spl`, `function_lowering.spl`, `mir_lowering_stmts.spl`,
+`_MirLoweringExpr/{expr_dispatch,switch_operators_calls,builtin_method_extras}.spl`,
+and `80.driver/{driver_mir_target,driver_pipeline_lowering}.spl`):
+
+- Callee summary (`compute_fresh_struct_returns_v1`): scans `module.functions`
+  (skipped when `aop_advices` or `mock_decls` or `verification_capture_enabled`
+  is active, and gated on `MirLowering.free_returned_structs`, enabled by
+  `driver_mir_frees_returned_structs` only for `aot` + `llvm`). Admits plain
+  non-generic free functions returning a concrete non-empty `SymbolKind.Struct`
+  (not `Class`, `Enum`, `Bitfield`, or custom primitive) whose every result leaf
+  (`Return` + tail `body.value`) is either a `StructLit` / struct ctor `Call`, a
+  single-`Let` fresh-ctor local with no other non-field uses, or a non-`mut`
+  parameter proven to keep its site-J entry copy by the shared
+  `site_j_keeps_struct_entry_copy_v1` predicate.
+- Caller shapes:
+  - (a) discarded call statements (`HirStmtKind.Expr(call)` in both the
+    discriminant fast-path and `match` arm of `lower_stmt_impl`) and discarded
+    loop-body tail values (`lower_loop`, `lower_while`, `lower_for_range`,
+    `lower_for_array_indexed`, `lower_for_range_stepped`, statement `Block`).
+  - (b) `val r = fresh(..)` bindings (`maybe_register_struct_return_let_v1`,
+    excluding functions with `transient_scope_*` / `session_heap_*` /
+    `parse_closure_*_end` calls via `rsf_has_transient_scope_control_v1`)
+    whose every non-`Let` mention is the root of a pure `Field` chain
+    (`rsf_escape_scan_v1`, shared with `struct_param_copy_escapes_v1`) and
+    follows the `Let` in its declaring `HirBlock` (`total == 1 + later`). Active
+    per-block release frames (`returned_struct_release_frames`) emit guarded
+    frees on normal block fallthrough (`pop_struct_release_frame_v1`), explicit
+    `return` (`lower_return_expr`), and `?` early exits; `break`/`continue`
+    skip block-end free safely (leak, never double free).
+- Runtime guard (`emit_guarded_struct_free_v1`): skips blocks under active
+  `loop_view_capture_v1` / `unwind_target`, and tests `(word & -8) != 0 and
+  (word & 6) == 0` before calling `rt_free((word & -8) as ptr)`, skipping
+  C `NULL` (`0`), Simple `nil` (`3`), and tagged runtime specials while freeing
+  both untagged LLVM `rt_alloc` pointers (tag `0`) and heap-tagged pointers
+  (tag `1`).
+
+Unit spec: `test/01_unit/compiler/50.mir/returned_struct_free_spec.spl`
+(verified statically + gate checks; no `native-build` / AOT LLVM RSS
+measurement executed in this zero-build lane).
+
 ## Remaining
 
-- **Twin free-on-exit is AOT-LLVM only** (Lane Y, above). The cranelift
-  adapter's heap-tagged aggregate would accept the same free, but its route
+- **Twin free passes (`#13383` and `#13447`) are AOT-LLVM only.** The cranelift
+  adapter's heap-tagged aggregate would accept the same frees, but its route
   from the driver was not traced, so it stays off. The JIT `CodegenPipeline`
   lane's struct aggregate is an 8-byte stack slot for every struct, which is
   wrong independently of this leak.
-- **Twin does not free a returned struct the caller drops (#13447).** The
-  caller sites are listed under "Pure-Simple twin" in the Lane T section.
-- (Historical, before Lane Y) **Twin (pure-Simple) did not free the copy.** The non-leaf site-J copy
-  is the `copy_struct_value_recursive` call at
-  `src/compiler/50.mir/_MirLowering/function_lowering.spl:1282`. It is not
-  mirrored for two reasons:
-  1. The twin's return exits are not all hooked. `emit_pending_resource_drops`
-     covers 7 of the 15 `terminate_return` sites. The lambda body return at
-     `_MirLoweringExpr/switch_operators_calls.spl:10468-10470` runs in a
-     copied `MirLowering` (`lw`), so a per-function free list would need to
-     be saved and restored around it.
-  2. The twin builds the copy as a `MirInstKind.Aggregate`, and each backend
-     represents it differently. LLVM uses an untagged `rt_alloc` pointer
-     (`70.backend/backend/_MirToLlvm/aggregate_intrinsics.spl:181`). The
-     cranelift adapter and JIT representations were not checked.
-
-  The exact equivalent of the seed is a post-pass over the finished
-  `MirFunction` that rewrites every `Return` terminator, with a
-  per-backend free.
+- **Twin does not yet port Lane W (`Result<Struct, E>` / `Option<Struct>` wrapper + payload release, `rt_enum_release_fresh`).**
 - Generic `fn gen<T>(x: T) -> T: x` returns an alias of a struct argument:
   `generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md`.

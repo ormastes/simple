@@ -1,0 +1,200 @@
+# @req REQ-SSPEC-COMPILER
+# @cover src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl
+# @cover src/compiler/50.mir/mir_lowering_stmts.spl
+"""
+# Returned struct free when the caller drops or only field-reads it (#13447 twin)
+
+Pure-Simple MIR twin of `src/compiler_rust/compiler/tests/returned_struct_free.rs`
+(PR #13447). Native AOT LLVM lowering allocates struct values via `rt_alloc`
+(Aggregate Struct) and previously never freed a struct returned by a function:
+`fn relay(x: Memo) -> Memo: x` leaked its outer block on every call.
+
+Two caller shapes free the outer `rt_alloc` block with a null/nil/tag guard:
+1. Case (a): discarded call statements (`make(1)` in `stmts`, or trailing
+   `make(i)` in a loop body).
+2. Case (b): `val r = make(...)` where every other mention of `r` is the root
+   of a pure `Field` chain and every mention follows the `Let` in its declaring
+   `HirBlock` (freed on block fallthrough, early `return`, and `?`).
+
+Only callees whose every result leaf is provably fresh (`StructLit` / struct
+ctor call, single-bound fresh local, or non-`mut` param that keeps its site-J
+entry copy) qualify. Alias-returning callees (`get_global`, `get_field`,
+`get_elem`, `pick`, `via_call`, `local_escapes`, `make_cell`, `relay_mut`,
+`relay_stash`, `relay_reassigned`) and escaping bindings are never freed.
+
+Opt-in per lowering (`MirLowering.free_returned_structs`); driver enables it
+only for AOT LLVM (`driver_mir_frees_returned_structs`).
+See doc/08_tracking/bug/native_struct_arg_per_call_leak_2026-12-01.md.
+"""
+
+# @tag: unit, compiler, mir, memory
+
+use std.spec.*
+use compiler.frontend.frontend.{parse_full_frontend}
+use compiler.frontend.parser_types.{Module}
+use compiler.common.config.{Logger}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.hir.hir_lowering.types.{hirlowering_for_module}
+use compiler.hir.hir_lowering.items.*
+use compiler.hir.hir_lowering.module_surface.{module_surfaces_from_modules}
+use compiler.hir.hir_types.*
+use compiler.mir.mir_lowering_types.{MirLowering}
+use compiler.mir._MirLowering.module_lowering.*
+use compiler.mir.mir_instructions.*
+
+val RETURNED_FREE_SOURCE = "struct Inner:\n    v: i64\n\nstruct Memo:\n    content: text\n    length: i64\n    inner: Inner\n\nstruct Holder:\n    m: Memo\n\nclass Cell:\n    n: i64\n\nval G_MEMO = Memo(content: \"g\", length: 1, inner: Inner(v: 1))\n\nvar STASH: [Memo] = []\n\nfn helper(x: i64) -> i64:\n    return x + 1\n\nfn take(m: Memo) -> i64:\n    STASH.push(m)\n    m.length\n\nfn make(n: i64) -> Memo:\n    Memo(content: \"m\", length: n, inner: Inner(v: n))\n\nfn make_local(n: i64) -> Memo:\n    var m = Memo(content: \"m\", length: n, inner: Inner(v: 0))\n    m.length = helper(n)\n    m\n\nfn make_branch(n: i64) -> Memo:\n    if n < 0:\n        return Memo(content: \"neg\", length: 0, inner: Inner(v: 0))\n    if n > 10:\n        return Memo(content: \"big\", length: n, inner: Inner(v: n))\n    Memo(content: \"s\", length: n, inner: Inner(v: 1))\n\nfn relay(x: Memo) -> Memo:\n    x\n\nfn relay_early(x: Memo, n: i64) -> Memo:\n    if n > 0:\n        return x\n    Memo(content: \"z\", length: 0, inner: Inner(v: 0))\n\nfn relay_mut(mut x: Memo) -> Memo:\n    x\n\nfn relay_stash(x: Memo) -> Memo:\n    STASH.push(x)\n    x\n\nfn relay_reassigned(x: Memo) -> Memo:\n    x = G_MEMO\n    x\n\nfn get_global() -> Memo:\n    G_MEMO\n\nfn get_field(h: Holder) -> Memo:\n    h.m\n\nfn get_elem(n: i64) -> Memo:\n    STASH[n]\n\nfn pick(n: i64) -> Memo:\n    if n > 0:\n        return Memo(content: \"p\", length: n, inner: Inner(v: n))\n    G_MEMO\n\nfn via_call(n: i64) -> Memo:\n    make(n)\n\nfn local_escapes(n: i64) -> Memo:\n    val m = Memo(content: \"m\", length: n, inner: Inner(v: 0))\n    STASH.push(m)\n    m\n\nfn make_cell(n: i64) -> Cell:\n    Cell(n: n)\n\nfn drop_make() -> i64:\n    make(1)\n    0\n\nfn drop_make_local() -> i64:\n    make_local(1)\n    0\n\nfn drop_make_branch() -> i64:\n    make_branch(2)\n    0\n\nfn drop_relay() -> i64:\n    val m = make(5)\n    relay(m)\n    relay_early(m, 1)\n    m.length\n\nfn drop_aliases(h: Holder) -> i64:\n    get_global()\n    get_field(h)\n    get_elem(0)\n    pick(1)\n    via_call(1)\n    local_escapes(1)\n    make_cell(1)\n    0\n\nfn drop_alias_params() -> i64:\n    var a = make(1)\n    relay_mut(a)\n    relay_stash(a)\n    relay_reassigned(a)\n    a.length\n\nfn tail_value() -> Memo:\n    make(1)\n\nfn tail_if(n: i64) -> Memo:\n    if n > 0:\n        make(1)\n    else:\n        make(2)\n\nfn loop_tail():\n    var i = 0\n    while i < 3:\n        i = i + 1\n        make(i)\n\nfn read_fields() -> i64:\n    val r = make(2)\n    r.length + r.inner.v\n\nfn read_fields_early(n: i64) -> i64:\n    val r = make(n)\n    if n > 3:\n        return r.length\n    helper(r.inner.v)\n\nfn read_in_loop() -> i64:\n    var acc = 0\n    var i = 0\n    while i < 3:\n        val r = relay(make(i))\n        acc = acc + r.length\n        i = i + 1\n    acc\n\nfn result_returned() -> Memo:\n    val r = make(1)\n    r\n\nfn result_in_array() -> i64:\n    val r = make(1)\n    val xs = [r]\n    xs.len()\n\nfn result_in_field() -> i64:\n    var h = Holder(m: make(0))\n    val r = make(1)\n    h.m = r\n    h.m.length\n\nfn result_passed() -> i64:\n    val r = make(1)\n    take(r)\n\nfn result_captured() -> i64:\n    val r = make(1)\n    val f = \\x: x + r.length\n    f(1)\n\nfn result_rebound() -> i64:\n    val r = make(1)\n    val s = r\n    s.length\n\nfn result_loop_carried() -> i64:\n    var r = make(0)\n    var i = 0\n    while i < 3:\n        r = make(i)\n        i = i + 1\n    r.length\n\nfn result_of_alias() -> i64:\n    val r = get_global()\n    r.length\n\nimpl Memo:\n    fn total() -> i64:\n        self.length + self.inner.v\n\nfn result_receiver() -> i64:\n    val r = make(1)\n    r.total()\n"
+
+fn lower_source_to_mir(src: text, enabled: bool) -> MirModule:
+    val ast = parse_full_frontend(src, "app/main.spl", "app.main", Logger(level: 0))
+    var modules: Dict<text, Module> = {}
+    modules["app.main"] = ast
+    val sources = [SourceFile(path: "app/main.spl", content: src, module_name: "app.main")]
+    val surfaces = module_surfaces_from_modules(modules, sources).unwrap()
+    var lowering = hirlowering_for_module("app.main", surfaces)
+    val hir = lowering.lower_module(ast)
+    var providers: Dict<text, HirModule> = {}
+    providers["app.main"] = hir
+    var mir_lowering = MirLowering.new(hir.symbols)
+    mir_lowering.free_returned_structs = enabled
+    mir_lowering.prescan_module_struct_names(providers, "app.main")
+    mir_lowering.lower_module(hir)
+
+var _CACHED_MIR_ON: MirModule? = nil
+var _CACHED_MIR_OFF: MirModule? = nil
+
+fn returned_free_mir(enabled: bool) -> MirModule:
+    if enabled:
+        if not _CACHED_MIR_ON.?:
+            _CACHED_MIR_ON = Some(lower_source_to_mir(RETURNED_FREE_SOURCE, true))
+        return _CACHED_MIR_ON.unwrap()
+    if not _CACHED_MIR_OFF.?:
+        _CACHED_MIR_OFF = Some(lower_source_to_mir(RETURNED_FREE_SOURCE, false))
+    _CACHED_MIR_OFF.unwrap()
+
+fn rt_free_calls_in(mir: MirModule, mir_function_name: text) -> i64:
+    """Calls to rt_free in the named function; -1 when missing."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Call(_, callee, _):
+                            match callee.kind:
+                                case MirOperandKind.Const(MirConstValue.Str(name), _):
+                                    if name == "rt_free":
+                                        count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+fn struct_aggregate_count_in(mir: MirModule, mir_function_name: text) -> i64:
+    """Count Aggregate(Struct) allocations in the named function."""
+    var count = -1
+    for function in mir.functions.values():
+        if function.name == mir_function_name or function.name.ends_with(".{mir_function_name}") or function.name.ends_with("__{mir_function_name}"):
+            count = 0
+            for block in function.blocks:
+                for inst in block.instructions:
+                    match inst.kind:
+                        case MirInstKind.Aggregate(_, kind, _):
+                            match kind:
+                                case AggregateKind.Struct(_):
+                                    count = count + 1
+                                case _: ()
+                        case _: ()
+    count
+
+describe "returned struct free when caller drops or only field-reads":
+    it "frees dropped fresh literal, local, and branch results":
+        val mir = returned_free_mir(true)
+        expect(rt_free_calls_in(mir, "drop_make")).to_equal(1)
+        expect(rt_free_calls_in(mir, "drop_make_local")).to_equal(1)
+        expect(rt_free_calls_in(mir, "drop_make_branch")).to_equal(1)
+
+    it "frees dropped relay results only because relay keeps its site-J entry copy":
+        val mir = returned_free_mir(true)
+        # m has 2 bare mentions (relay(m), relay_early(m, 1)), disqualifying m from Case (b);
+        # only the 2 Case (a) dropped calls emit rt_free.
+        expect(rt_free_calls_in(mir, "drop_relay")).to_equal(2)
+        expect(struct_aggregate_count_in(mir, "relay") >= 1).to_equal(true)
+        expect(struct_aggregate_count_in(mir, "relay_early") >= 1).to_equal(true)
+
+    it "never frees alias or non-proven callees":
+        val mir = returned_free_mir(true)
+        expect(rt_free_calls_in(mir, "drop_aliases")).to_equal(0)
+        # a is passed bare to relay_mut/relay_stash/relay_reassigned (bare_count == 3),
+        # disqualifying a from Case (b), and none of those 3 callees are fresh.
+        expect(rt_free_calls_in(mir, "drop_alias_params")).to_equal(0)
+
+    it "never frees tail-return values":
+        val mir = returned_free_mir(true)
+        expect(rt_free_calls_in(mir, "tail_value")).to_equal(0)
+        expect(rt_free_calls_in(mir, "tail_if")).to_equal(0)
+
+    it "frees a discarded call in loop-body tail position":
+        val mir = returned_free_mir(true)
+        expect(rt_free_calls_in(mir, "loop_tail")).to_equal(1)
+
+    it "frees field-read-only val bindings on scope end, early return, and in loops":
+        val mir = returned_free_mir(true)
+        expect(rt_free_calls_in(mir, "read_fields")).to_equal(1)
+        expect(rt_free_calls_in(mir, "read_fields_early")).to_equal(2)
+        expect(rt_free_calls_in(mir, "read_in_loop")).to_equal(1)
+
+    it "never frees escaping bindings or alias bindings":
+        val mir = returned_free_mir(true)
+        expect(rt_free_calls_in(mir, "result_returned")).to_equal(0)
+        expect(rt_free_calls_in(mir, "result_in_array")).to_equal(0)
+        expect(rt_free_calls_in(mir, "result_in_field")).to_equal(0)
+        expect(rt_free_calls_in(mir, "result_passed")).to_equal(0)
+        expect(rt_free_calls_in(mir, "result_captured")).to_equal(0)
+        expect(rt_free_calls_in(mir, "result_rebound")).to_equal(0)
+        expect(rt_free_calls_in(mir, "result_loop_carried")).to_equal(0)
+        expect(rt_free_calls_in(mir, "result_of_alias")).to_equal(0)
+        expect(rt_free_calls_in(mir, "result_receiver")).to_equal(0)
+
+    it "frees inside an if branch and never frees misplaced mentions":
+        val head = "struct Memo:\n    length: i64\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n"
+        val inside_if = "{head}\nfn inside_if(n: i64) -> i64:\n    var acc = 0\n    if n > 0:\n        val r = make(n)\n        acc = r.length\n    acc\n"
+        val control = "{head}\nfn control() -> i64:\n    val r = make(2)\n    r.length\n"
+        val before_let = "{head}\nfn before_let() -> i64:\n    var acc = 0\n    var i = 0\n    while i < 3:\n        if i > 0:\n            acc = acc + r.length\n        val r = make(i)\n        acc = acc + r.length\n        i = i + 1\n    acc\n"
+        val after_list = "{head}\nfn after_list(n: i64) -> i64:\n    var acc = 0\n    if n > 0:\n        val r = make(n)\n        acc = r.length\n    acc + r.length\n"
+        val self_init = "{head}\nfn self_init() -> i64:\n    val r = make(r.length)\n    r.length\n"
+        expect(rt_free_calls_in(lower_source_to_mir(inside_if, true), "inside_if")).to_equal(1)
+        expect(rt_free_calls_in(lower_source_to_mir(control, true), "control")).to_equal(1)
+        expect(rt_free_calls_in(lower_source_to_mir(before_let, true), "before_let") <= 0).to_equal(true)
+        expect(rt_free_calls_in(lower_source_to_mir(after_list, true), "after_list") <= 0).to_equal(true)
+        expect(rt_free_calls_in(lower_source_to_mir(self_init, true), "self_init") <= 0).to_equal(true)
+
+    it "rejects interior return aliases, transient-scope callers, generics, and bad annotations, while freeing ? exits":
+        val interior_src = "struct Memo:\n    length: i64\n\nstruct Holder:\n    m: Memo\n\nval G_MEMO = Memo(length: 1)\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n\nfn bad_cond(c: bool) -> Memo:\n    return if c:\n        if true:\n            return G_MEMO\n        make(1)\n    else:\n        make(2)\n\nfn bad_block(h: Holder, n: i64) -> Memo:\n    return match n:\n        case 1:\n            if true:\n                return h.m\n            make(1)\n        case _:\n            make(2)\n\nfn call_interior(c: bool, h: Holder) -> i64:\n    bad_cond(c)\n    bad_block(h, 1)\n    0\n"
+        val interior_mir = lower_source_to_mir(interior_src, true)
+        expect(rt_free_calls_in(interior_mir, "call_interior")).to_equal(0)
+
+        val transient_src = "struct Memo:\n    length: i64\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n\nfn transient_scope_begin() -> bool:\n    true\n\nfn transient_scope_end() -> bool:\n    true\n\nfn rt_session_heap_end(id: i64) -> bool:\n    id > 0\n\nfn publish_plain() -> i64:\n    val r = make(7)\n    r.length\n\nfn publish_in_transient() -> i64:\n    val ok = transient_scope_begin()\n    val r = make(7)\n    val len = r.length\n    val ended = transient_scope_end()\n    if ok:\n        if ended:\n            return len\n    0\n\nfn publish_in_session() -> i64:\n    val r = make(7)\n    val len = r.length\n    val ended = rt_session_heap_end(1)\n    if ended:\n        return len\n    0\n"
+        val transient_mir = lower_source_to_mir(transient_src, true)
+        expect(rt_free_calls_in(transient_mir, "publish_plain")).to_equal(1)
+        expect(rt_free_calls_in(transient_mir, "publish_in_transient")).to_equal(0)
+        expect(rt_free_calls_in(transient_mir, "publish_in_session")).to_equal(0)
+
+        val try_and_types_src = "struct Memo:\n    length: i64\n\nstruct Box<T>:\n    v: T\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n\nfn make_box(n: i64) -> Box<i64>:\n    Box(v: n)\n\nfn read_fields_try(x: i64?) -> i64?:\n    val r = make(2)\n    val y = x?\n    Some(r.length + y)\n\nfn read_fields_typed() -> i64:\n    val r: Memo = make(2)\n    r.length\n\nfn read_fields_any() -> i64:\n    val r: Any = make(2)\n    0\n\nfn drop_box() -> i64:\n    make_box(1)\n    0\n"
+        val try_mir = lower_source_to_mir(try_and_types_src, true)
+        expect(rt_free_calls_in(try_mir, "read_fields_try")).to_equal(2)
+        expect(rt_free_calls_in(try_mir, "read_fields_typed")).to_equal(1)
+        expect(rt_free_calls_in(try_mir, "read_fields_any")).to_equal(0)
+        expect(rt_free_calls_in(try_mir, "drop_box")).to_equal(0)
+
+    it "never frees interior-ref escapes on field reads":
+        val ref_src = "struct Memo:\n    length: i64\n\nfn make(n: i64) -> Memo:\n    Memo(length: n)\n\nfn plain_read() -> i64:\n    val r = make(2)\n    r.length\n\nfn ref_field_escape() -> i64:\n    val r = make(2)\n    val p = &r.length\n    *p\n"
+        val ref_mir = lower_source_to_mir(ref_src, true)
+        expect(rt_free_calls_in(ref_mir, "plain_read")).to_equal(1)
+        expect(rt_free_calls_in(ref_mir, "ref_field_escape")).to_equal(0)
+
+    it "emits no rt_free when the lowering flag is off":
+        val mir = returned_free_mir(false)
+        expect(rt_free_calls_in(mir, "drop_make")).to_equal(0)
+        expect(rt_free_calls_in(mir, "read_fields")).to_equal(0)
+        expect(rt_free_calls_in(mir, "read_fields_early")).to_equal(0)
+        expect(rt_free_calls_in(mir, "loop_tail")).to_equal(0)
