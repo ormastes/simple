@@ -343,7 +343,13 @@ as a plain `fn` the seed rejected the cross-module import. One arm changed:
 the push gate rejects `nil` outside `unsafe` in a new file, so the
 missing-plan arm `case Ok(nil):` became `case Ok(_):`. It follows
 `case Ok(Some(plan))`, so it catches both `None` and a flat nil and reports
-"frozen execution plan is missing" either way. No run reached that arm. The pin is
+"frozen execution plan is missing" either way. A seed probe returning `Ok(None)` takes the `Ok(nil)` arm in the old form and
+the `Ok(_)` arm in the new one, so the result is the same. No lane run reached
+that arm. A temporary spec also checked the `test_runner_helpers` re-export:
+it called `update_test_database` (the wrapper, which now resolves the
+recorder through `export use`), and the call returned `Ok` and wrote the DB.
+Importing `update_test_database_from_record` through the three-hop
+`gc_async_mut` facade also resolves. The pin is
 `test/01_unit/lib/test_runner/test_db_lane_closure_spec.spl`: red on the base
 (the module did not exist), 3/3 green after.
 
@@ -364,12 +370,15 @@ module count comes from unique `.spl` files that `strace -e openat` saw opened.
   files (sync and async), 7 `nogc_async_mut/env`, 8 MC/DC files, and some
   crypto, hash and encoding modules.
 - Seed opens and P4's `[build] phase=source_closure total=287` count
-  different things. The seed opens files lazily and through package
-  `__init__`s. Treat the drop as about a third of the closure, not as an
-  exact P4 count.
+  different things: the seed also opens package `__init__`s. Intersecting the
+  dropped files with the 287 paths of the P4 lane closure
+  (`/home/yoon/dev/interp-orch-rows-ev/lane_closure.txt`) gives 106 of 287
+  that are no longer imported. They include all 31 compiler modules (22 of
+  them `10.frontend`), which leaves about 181. This is static: the 287 list is
+  from `a415802821c`, not from a rebuilt P4.
 
 **Same output.** The before and after runs were compared byte for byte after
-three masks: the wall-clock `run_<micros>` ids, the WAL checkpoint
+four masks: the wall-clock `run_<micros>` ids, the WAL checkpoint
 time/checksum field, the `test_db.xxh3_<hash>.csm` seal name, and the worktree
 path in console text. With those masked, `test_db.sdn`, `test_db.sdn.wal`,
 `test_result.md`, the directory listing, `git status` and console plus exit
@@ -391,10 +400,12 @@ something the lane adds. The seed prints no `[scv]` lines, so the count
 cannot be measured there.
 
 **P4 effect is an estimate, not a measurement.** 6.4 GB / 287 modules is
-about 22 MB per module including the fixed base. Dropping about a third of
-the closure would put the lane near 4–4.5 GB. That is still above the 3.29 GB
+about 22 MB per module including the fixed base. Dropping 106 of 287
+modules would put the lane near 4–4.5 GB. That is still above the 3.29 GB
 spec child, so the whole `test` run would still peak at the lane, at about
 4–4.5 GB rather than 3 GB. Verifying it needs the coordinator's P4 rebuild.
+The logs, scripts, sample record and drop lists are outside git in
+`/home/yoon/dev/todo510-testdb-lane-evidence-20261203/`.
 What remains in the lane is what it exists to hold: `nogc_sync_mut/io`, the
 `database` sync and async modules, `common/traceability`, `doc_generator` and
 `test_db_compat`. Reaching about 3 GB still needs the per-module interpreter
