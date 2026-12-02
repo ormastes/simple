@@ -10,6 +10,11 @@ usage: sh scripts/check/profile-cross-language-compile.shs [options]
 
 Options:
   --runs N          measured interleaved rounds (default: 9)
+  --workload NAME   empty (default) or hello; hello measures native executable builds only
+  --cache-lanes     direct Hello compile: fresh project, unchanged input, changed input
+  --simple-backend NAME  explicit llvm or cranelift in --cache-lanes (default: cranelift)
+  --simple-target NAME   explicit target in --cache-lanes when required by producer
+  --cache-json     optional JSON interoperability export in addition to SDN
   --warmups N       unrecorded interleaved rounds (default: 2)
   --report PATH     copy the Markdown report to PATH
   --help            show this help
@@ -17,6 +22,7 @@ Options:
 Environment:
   SIMPLE_COMPILER             candidate pure-Simple compiler
   SIMPLE_COMPILER_PROVENANCE  verified Stage 3/4 provenance receipt
+  SIMPLE_COMPILER_SOURCE_ROOT exact frozen producer source root for --cache-lanes
   SIMPLE_USER_STORAGE_ROOT    centralized reusable user storage root
   SIMPLE_WORKTREE_STORAGE_ROOT centralized worktree evidence/temp root
 
@@ -28,9 +34,19 @@ EOF
 RUNS=${COMPILE_MATRIX_RUNS:-9}
 WARMUPS=${COMPILE_MATRIX_WARMUPS:-2}
 REPORT_COPY=
+WORKLOAD=empty
+CACHE_LANES=no
+SIMPLE_BACKEND=cranelift
+SIMPLE_TARGET=
+CACHE_JSON=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --runs) RUNS=${2:?missing runs}; shift 2 ;;
+        --workload) WORKLOAD=${2:?missing workload}; shift 2 ;;
+        --cache-lanes) CACHE_LANES=yes; shift ;;
+        --cache-json) CACHE_JSON=yes; shift ;;
+        --simple-backend) SIMPLE_BACKEND=${2:?missing backend}; shift 2 ;;
+        --simple-target) SIMPLE_TARGET=${2:?missing target}; shift 2 ;;
         --warmups) WARMUPS=${2:?missing warmups}; shift 2 ;;
         --report) REPORT_COPY=${2:?missing report path}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
@@ -40,13 +56,23 @@ done
 case "$RUNS:$WARMUPS" in *[!0-9:]*|:*|*: ) echo "error=invalid_sample_count" >&2; exit 2;; esac
 [ "$RUNS" -ge 3 ] || { echo "error=runs_must_be_at_least_3" >&2; exit 2; }
 
+case "$WORKLOAD" in empty|hello) ;; *) echo "error=invalid_workload" >&2; exit 2 ;; esac
+case "$SIMPLE_BACKEND" in llvm|cranelift) ;; *) echo "error=invalid_simple_backend" >&2; exit 2 ;; esac
+if [ "$CACHE_LANES" = yes ]; then WORKLOAD=hello; [ "$WARMUPS" -ge 1 ] || { echo "error=cache_lanes_require_warmup" >&2; exit 2; }; fi
+
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 cd "$ROOT"
+PRODUCER_ROOT="$ROOT"
+if [ "$CACHE_LANES" = yes ] && [ -n "${SIMPLE_COMPILER_SOURCE_ROOT:-}" ]; then
+    PRODUCER_ROOT=$(CDPATH= cd -- "$SIMPLE_COMPILER_SOURCE_ROOT" && pwd -P) || exit 2
+fi
 # Native build admits inputs through the checkout's source inventory. Keep
 # the tiny Simple input in that inventory even when scratch lives elsewhere.
 SIMPLE_FIXTURE=test/03_system/app/compiler/feature/fixtures/minimal_native_compile_main.spl
+if [ "$WORKLOAD" = hello ]; then SIMPLE_FIXTURE=test/03_system/app/compiler/feature/fixtures/minimal_app_m10_default_text.spl; fi
 [ -r "$SIMPLE_FIXTURE" ] || { echo "error=missing_simple_fixture path=$SIMPLE_FIXTURE" >&2; exit 2; }
 . "$ROOT/scripts/lib/storage-roots.shs"
+. "$ROOT/scripts/check/lib/cross-language-compile-output.shs"
 storage_roots_init || { echo "error=centralized_storage_unavailable" >&2; exit 2; }
 SCRATCH=$(storage_roots_mktemp cross-language-compile) || exit 2
 cleanup() { storage_roots_cleanup_scratch "$SCRATCH" >/dev/null 2>&1 || :; }
@@ -62,6 +88,9 @@ SUMMARY="$EVIDENCE/summary.tsv"
 COMMANDS="$EVIDENCE/commands.tsv"
 REPORT="$EVIDENCE/report.md"
 : >"$RAW"; : >"$STORAGE"; : >"$TOOLS"; : >"$SUMMARY"; : >"$COMMANDS"
+EXPECTED="$EVIDENCE/expected-output.bin"
+: >"$EXPECTED"
+if [ "$WORKLOAD" = hello ]; then printf "Hello World\n" >"$EXPECTED"; fi
 
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
@@ -92,6 +121,30 @@ public class Workload {
 }
 EOF
 
+if [ "$WORKLOAD" = hello ]; then
+    cat >"$SCRATCH/workload.c" <<'EOF'
+#include <stdio.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+int main(void) {
+#ifdef _WIN32
+    if (_setmode(_fileno(stdout), _O_BINARY) < 0) return 1;
+#endif
+    if (fputs("Hello World\n", stdout) < 0) return 1;
+    return fflush(stdout) == EOF;
+}
+EOF
+    cat >"$SCRATCH/workload.rs" <<'EOF'
+fn main() { println!("Hello World"); }
+EOF
+    cat >"$SCRATCH/workload.go" <<'EOF'
+package main
+import "fmt"
+func main() { fmt.Println("Hello World") }
+EOF
+fi
 SIMPLE_CANDIDATE=${SIMPLE_COMPILER:-${SIMPLE_BIN:-$ROOT/bin/simple}}
 CC_BIN=${CC:-$(tool_path cc)}
 [ -n "$CC_BIN" ] || CC_BIN=$(tool_path clang)
@@ -113,24 +166,8 @@ elif one_line "$SIMPLE_CANDIDATE" --version | grep -Eq 'bootstrap seed only|Rust
     simple_reason=rust-bootstrap-seed-rejected
 else
     # Reuse the repository's exact Stage 3/4 validators in a disposable shell.
-    if ! ROOT_DIR=$ROOT SIMPLE_COMPILER_PROVENANCE=$SIMPLE_COMPILER_PROVENANCE \
-        SIMPLE_CANDIDATE=$SIMPLE_CANDIDATE sh -c '
-          set -eu
-          BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT_DIR/scripts/check/lib/bootstrap-stage3-provenance.shs"
-          STAGE4_PROVENANCE_HELPER_PATH="$ROOT_DIR/scripts/check/lib/stage4-candidate-provenance.shs"
-          export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
-          . "$BOOTSTRAP_STAGE3_FACADE_PATH"
-          . "$STAGE4_PROVENANCE_HELPER_PATH"
-          p=$(bootstrap_stage3_canonical_file "$SIMPLE_COMPILER_PROVENANCE")
-          candidate=$(bootstrap_stage3_canonical_file "$SIMPLE_CANDIDATE")
-          s=$(bootstrap_stage3_manifest_value schema "$p")
-          case "$s" in
-            simple-bootstrap-stage3-provenance-v3)
-              bootstrap_stage3_verify_manifest "$p" "$p" "$ROOT_DIR" "$candidate" "$candidate" "$p.authority-map.env" ;;
-            simple-bootstrap-stage4-provenance-v1)
-              [ "$p" = "$candidate.provenance.env" ] && stage4_verify_candidate_provenance "$p" "$candidate" "$ROOT_DIR" ;;
-            *) exit 1 ;;
-          esac' >/dev/null 2>&1; then
+    . "$ROOT/scripts/check/lib/cross-language-compile-provenance.shs"
+    if ! cross_language_compile_verify_provenance "$PRODUCER_ROOT" "$SIMPLE_COMPILER_PROVENANCE" "$SIMPLE_CANDIDATE" >/dev/null 2>&1; then
         simple_reason=provenance-verification-failed
     fi
 fi
@@ -155,7 +192,37 @@ else
 fi
 
 available() { awk -F '\t' -v l="$1" '$1==l {exit !($2=="available")}' "$TOOLS"; }
+# The same provenance/tool gate owns this opt-in direct cache campaign.
+# The helper is compile-specific; startup timing/validation stays in the
+# existing startup process owner.
+if [ "$CACHE_LANES" = yes ]; then
+    [ -n "$PYTHON_BIN" ] || { echo "error=cache_lane_controller_unavailable" >&2; exit 2; }
+    set -- "$PYTHON_BIN" "$ROOT/scripts/check/lib/cross_language_hello_build.py" \
+        --root "$PRODUCER_ROOT" --scratch "$SCRATCH" --evidence "$EVIDENCE" --runs "$RUNS" --warmups "$WARMUPS"
+    if available simple; then
+        set -- "$@" --simple "$SIMPLE_CANDIDATE" --simple-backend "$SIMPLE_BACKEND" --provenance "$SIMPLE_COMPILER_PROVENANCE"
+        if [ -n "$SIMPLE_TARGET" ]; then set -- "$@" --simple-target "$SIMPLE_TARGET"; fi
+    fi
+    if available c; then set -- "$@" --c "$CC_BIN"; fi
+    if available go; then set -- "$@" --go "$GO_BIN"; fi
+    if [ "$CACHE_JSON" = yes ]; then set -- "$@" --json-export; fi
+    status=0
+    "$@" || status=$?
+    if [ -n "$REPORT_COPY" ] && [ -f "$REPORT" ]; then mkdir -p "$(dirname -- "$REPORT_COPY")"; cp "$REPORT" "$REPORT_COPY"; fi
+    echo "report=$REPORT"
+    echo "raw_samples=$EVIDENCE/hello-cache-campaign.sdn"
+    echo "toolchains=$TOOLS"
+    exit "$status"
+fi
 stage_supported() {
+    if [ "$WORKLOAD" = hello ]; then
+        # Direct Go tool compile cannot resolve fmt without an importcfg.
+        # Do not mix unmatched object/parse stages into the Hello lane.
+        case "$1:$2" in
+            simple:native_executable|c:native_executable|rust:native_executable|go:native_executable) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
     case "$1:$2" in
         python:object_or_smf|python:native_executable) return 1 ;;
         bun:native_executable|java:native_executable) return 1 ;;
@@ -206,15 +273,23 @@ validate_artifact() {
     language=$1; stage=$2; sample=$3
     artifact="$SCRATCH/out/$language-$stage-$sample"
     case "$language:$stage" in
-        simple:object_or_smf) [ -s "$artifact.smf" ] && "$SIMPLE_CANDIDATE" "$artifact.smf" >/dev/null 2>&1 ;;
+        simple:object_or_smf)
+            [ -s "$artifact.smf" ] &&
+                cross_language_compile_validate_output "$EXPECTED" "$EVIDENCE/$language-$stage-$sample.stdout" "$EVIDENCE/$language-$stage-$sample.stderr" "$SIMPLE_CANDIDATE" "$artifact.smf"
+            ;;
         simple:native_executable|c:native_executable|rust:native_executable|go:native_executable)
-            if [ -x "$artifact" ] && "$artifact" >/dev/null 2>&1; then
-                return 0
-            elif [ -x "$artifact.exe" ] && "$artifact.exe" >/dev/null 2>&1; then
-                return 0
+            if [ -x "$artifact" ]; then
+                executable="$artifact"
+            elif [ -x "$artifact.exe" ]; then
+                executable="$artifact.exe"
             else
                 return 1
             fi
+            cross_language_compile_validate_output "$EXPECTED" "$EVIDENCE/$language-$stage-$sample.stdout" "$EVIDENCE/$language-$stage-$sample.stderr" "$executable" || return 1
+            executable_sha256=$(sha256_file "$executable") || return 1
+            case "$executable_sha256" in *[!0-9a-f]*|'') return 1 ;; esac
+            [ "${#executable_sha256}" -eq 64 ] || return 1
+            printf '%s\n' "$executable_sha256" >"$EVIDENCE/$language-$stage-$sample.artifact-sha256"
             ;;
         c:object_or_smf|rust:object_or_smf|go:object_or_smf) [ -s "$artifact.o" ] ;;
         bun:object_or_smf) [ -s "$artifact.js" ] ;;
@@ -316,6 +391,7 @@ LANGUAGES='simple c rust go python'
 EXTRA_LANGUAGES=${COMPILE_MATRIX_EXTRA_LANGUAGES:-"bun java"}
 ALL_LANGUAGES="$LANGUAGES $EXTRA_LANGUAGES"
 STAGES='process_floor parse_check object_or_smf native_executable'
+if [ "$WORKLOAD" = hello ]; then STAGES=native_executable; fi
 FAILURES=
 for stage in $STAGES; do
     warm=1
@@ -371,6 +447,7 @@ done
     echo "- Run: \`$RUN_ID\`"
     echo "- Host: \`$(uname -s) $(uname -m)\`"
     echo "- Samples: $RUNS measured after $WARMUPS warmups; languages interleaved within every round."
+    echo "- Workload: $WORKLOAD; expected stdout stored in $EXPECTED, empty stderr required."
     echo '- Cache policy: warm tool/OS caches; unique output paths; no cache deletion between samples.'
     echo "- Simple fixture: \`$SIMPLE_FIXTURE\` (SHA-256 \`$(sha256_file "$SIMPLE_FIXTURE")\`)."
     echo "- Timing source: $TIME_MODE"
