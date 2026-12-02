@@ -6,8 +6,9 @@ What is left: `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12
 Binary for every number: `~/.cache/seed-r5-pinned/simple`, sha256
 `a02ac5abb6f2b5db…`, seed rev `04c67a0a3cd` (features `vulkan,cuda`), pinned
 for the whole run. This seed does **not** contain #13847 (JIT frees
-literal-created fields and factory results). The hardened and quarantine
-legs below were not repeated on a seed that does; see "Not covered".
+literal-created fields and factory results). Both specs were then repeated
+on the seed deployed during the run, which does: sha256 `35d215c0376238f3…`,
+rev `e9597cf0662` (the #13847 merge); see "Seed with #13847".
 Tree `0f65e24c020` plus this change. `SIMPLE_JIT_SPEC_ENTRY=1 simple run`,
 12G cgroup, NVIDIA ICD, GB10. Load 7.7-10.2 during the timing runs.
 
@@ -76,11 +77,19 @@ every Vulkan run.
 - Software keeps 4,226 KB per frame with every frame released (the software
   engine's own residue).
 
+## Seed with #13847
+
+Seed sha256 `35d215c0376238f3…`, rev `e9597cf0662`. Both specs, plain,
+`SIMPLE_MEM_HARDEN=1` and `SIMPLE_ARRAY_FREE_QUARANTINE=1`: rc 0 on all six
+runs, 0 px, no exit 86, and the same capacity per frame as on `a02ac5ab`
+(216 / 10,199 / 2,277 for the host lanes, 347 / 4,585 for IDE / Office).
+So #13847 does not free any array this change releases, and it does not
+remove the Office or Draw IR residue. The 4K timing table was not repeated
+on this seed.
+
 ## Not covered
 
-- A seed with #13847. A release this change adds could become a double free
-  if that seed already frees the same array. The hardened and quarantine legs
-  must be repeated on it before or right after a redeploy.
+- The 4K timing table on the #13847 seed.
 - Caret Suite native host, browser shell, SimpleOS `DesktopShell`, the
   host-GPU daemon and the `[i64]` present copy: audited, not changed, reasons
   in the residue bug.

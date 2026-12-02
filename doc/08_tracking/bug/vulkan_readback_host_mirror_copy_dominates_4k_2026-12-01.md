@@ -176,4 +176,5 @@ the red runs: `doc/10_metrics/ui/gpu_offload/r5_kept_frame_callers_2026-12-03.md
   `host_compositor_draw_ir_frame_residue_2026-12-03.md`.
 - Callers audited and not changed (SimpleOS `DesktopShell`, Caret Suite host,
   browser shell, host-GPU daemon) are listed there with the reason for each.
-- Not yet run on a seed that contains #13847.
+- Repeated on a seed that contains #13847 (sha256 `35d215c0376238f3…`): same
+  numbers, hardened and quarantine runs clean.
