@@ -1,0 +1,492 @@
+#!/bin/sh
+# Windows native-lane measurement & parity gate for Container Plan S1, S2, S3 & P5.
+#
+# Measures:
+#   S1: Real native compile (stage2_smoke.exe native-build --backend llvm on
+#       frozen fixture p5_04_large_workload.spl) with SIMPLE_NODE_ATTR off vs on
+#       (s_val=column), recording Windows PeakWorkingSet64, process-tree peak
+#       WorkingSetSize, wall time, and built-exe output parity.
+#   S2: Records Windows process-tree WorkingSetSize peak and explicitly notes
+#       that Linux /proc/<pid>/status VmRSS shard-worker measurements remain
+#       Linux-host-only (review-only from Windows).
+#   S3 & P5: Builds test/05_perf/compiler/native/container_s123_p5_probe.spl with
+#       the Cranelift seed, runs it across 7 layout/collection switch configs
+#       in separate processes, records Windows PeakWorkingSet64 per run, and
+#       verifies byte-identical HIR codec blobs (.hir) and MIR dumps (.mir,
+#       .mir_scoped) across all 4 frozen P5 fixtures.
+#
+# Usage:
+#   sh scripts/check/check-native-container-s123-p5.shs [--out DIR] [--run-only] [--skip-s1] [--s1-only] [--strict-i64-attrs]
+#   SEED=<seed exe> STAGE2=<stage2 exe> sh scripts/check/check-native-container-s123-p5.shs --out C:/dev/lanes/s123_out
+#
+# Verdict (last line of stdout): PASS (exit 0) / FAIL (exit 1) / ERROR (exit 2).
+# Fail-closed: exit codes are always captured before any stream transform.
+
+SEED=${SEED:-C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe}
+STAGE2=${STAGE2:-C:/dev/lanes/nbsmoke/20261201-jitstatic.t3/stage2_smoke.exe}
+OUT=${OUT:-build/native_s123_p5}
+RUN_ONLY=0
+SKIP_S1=0
+S1_ONLY=0
+STRICT_I64_ATTRS=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out)
+            [ $# -ge 2 ] || { echo "ERROR - --out requires a directory"; exit 2; }
+            OUT=$2
+            shift 2
+            ;;
+        --run-only) RUN_ONLY=1; shift ;;
+        --skip-s1) SKIP_S1=1; shift ;;
+        --s1-only) S1_ONLY=1; shift ;;
+        --strict-i64-attrs) STRICT_I64_ATTRS=1; shift ;;
+        *) echo "ERROR - unknown argument $1"; exit 2 ;;
+    esac
+done
+
+if [ "$SKIP_S1" -eq 1 ] && [ "$S1_ONLY" -eq 1 ]; then
+    echo "ERROR - --skip-s1 and --s1-only are mutually exclusive"
+    exit 2
+fi
+
+root=$(cd "$(dirname "$0")/../.." && pwd) || { echo "ERROR - cannot resolve repo root"; exit 2; }
+cd "$root" || exit 2
+
+if command -v cygpath >/dev/null 2>&1; then
+    OUT=$(cygpath -m "$OUT")
+    [ -n "$SEED" ] && SEED=$(cygpath -m "$SEED")
+    [ -n "$STAGE2" ] && STAGE2=$(cygpath -m "$STAGE2")
+fi
+
+command -v powershell.exe >/dev/null 2>&1 || { echo "ERROR - powershell.exe required for Windows PeakWorkingSet64 sampling"; exit 2; }
+
+if [ "$S1_ONLY" -eq 0 ] && [ "$RUN_ONLY" -eq 0 ]; then
+    [ -f "$SEED" ] || { echo "ERROR - seed not found: $SEED"; exit 2; }
+fi
+if [ "$SKIP_S1" -eq 0 ]; then
+    [ -f "$STAGE2" ] || { echo "ERROR - stage2 binary not found: $STAGE2"; exit 2; }
+fi
+
+mkdir -p "$OUT" || { echo "ERROR - cannot create out dir: $OUT"; exit 2; }
+
+sampler="$OUT/win_peak_sampler.ps1"
+cat > "$sampler" << 'PS_EOF'
+if ($args.Count -lt 5) {
+    Write-Error "win_peak_sampler.ps1 requires OutLog ErrLog MetricsFile PollMs Exe [ExeArgs...]"
+    exit 2
+}
+$OutLog = [string]$args[0]
+$ErrLog = [string]$args[1]
+$MetricsFile = [string]$args[2]
+$PollMs = [int]$args[3]
+$Exe = [string]$args[4]
+$ExeArgs = @()
+if ($args.Count -gt 5) {
+    $ExeArgs = @($args[5..($args.Count - 1)])
+}
+
+function Quote-Arg([string]$a) {
+    if ($null -eq $a) { return '""' }
+    if ($a -eq '' -or $a -match '[\s"]') {
+        $escaped = $a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'
+        return '"' + $escaped + '"'
+    }
+    return $a
+}
+
+function Get-TreeWorkingSet([int]$RootPid) {
+    $procs = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,WorkingSetSize -ErrorAction SilentlyContinue
+    if (-not $procs) { return @{ sum = 0L; count = 0 } }
+    $children = @{}
+    $wsByPid = @{}
+    foreach ($pr in $procs) {
+        $pidVal = [int]$pr.ProcessId
+        $ppidVal = [int]$pr.ParentProcessId
+        $wsByPid[$pidVal] = [int64]$pr.WorkingSetSize
+        if (-not $children.ContainsKey($ppidVal)) {
+            $children[$ppidVal] = New-Object System.Collections.Generic.List[int]
+        }
+        $children[$ppidVal].Add($pidVal)
+    }
+    $queue = New-Object System.Collections.Generic.Queue[int]
+    $seen = New-Object System.Collections.Generic.HashSet[int]
+    $queue.Enqueue($RootPid)
+    [void]$seen.Add($RootPid)
+    $sum = 0L
+    $cnt = 0
+    while ($queue.Count -gt 0) {
+        $cur = $queue.Dequeue()
+        if ($wsByPid.ContainsKey($cur)) {
+            $sum += $wsByPid[$cur]
+            $cnt += 1
+        }
+        if ($children.ContainsKey($cur)) {
+            foreach ($ch in $children[$cur]) {
+                if ($seen.Add($ch)) {
+                    $queue.Enqueue($ch)
+                }
+            }
+        }
+    }
+    return @{ sum = $sum; count = $cnt }
+}
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+[StructLayout(LayoutKind.Sequential)]
+public struct Win32ProcessMemoryCounters {
+    public uint cb;
+    public uint PageFaultCount;
+    public UIntPtr PeakWorkingSetSize;
+    public UIntPtr WorkingSetSize;
+    public UIntPtr QuotaPeakPagedPoolUsage;
+    public UIntPtr QuotaPagedPoolUsage;
+    public UIntPtr QuotaPeakNonPagedPoolUsage;
+    public UIntPtr QuotaNonPagedPoolUsage;
+    public UIntPtr PagefileUsage;
+    public UIntPtr PeakPagefileUsage;
+}
+
+public static class Win32MemHelper {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool K32GetProcessMemoryInfo(
+        IntPtr Process,
+        out Win32ProcessMemoryCounters ppsmemCounters,
+        uint cb
+    );
+}
+'@
+
+$argLine = ($ExeArgs | ForEach-Object { Quote-Arg $_ }) -join ' '
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $Exe
+$psi.Arguments = $argLine
+$psi.WorkingDirectory = (Get-Location).Path
+$psi.UseShellExecute = $false
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError = $true
+
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+$p = [System.Diagnostics.Process]::Start($psi)
+if ($null -eq $p) {
+    [System.IO.File]::WriteAllText($MetricsFile, "rc=127`nwall_ms=0`nroot_peak_ws_bytes=0`ntree_peak_ws_bytes=0`ntree_max_procs=0`n", [System.Text.UTF8Encoding]::new($false))
+    exit 127
+}
+$procHandle = $p.Handle
+
+$outTask = $p.StandardOutput.ReadToEndAsync()
+$errTask = $p.StandardError.ReadToEndAsync()
+
+$rootPeak = 0L
+$treePeak = 0L
+$maxProcs = 1
+$treeIntervalMs = [Math]::Max(2000, $PollMs)
+$lastTreeMs = -$treeIntervalMs
+
+while (-not $p.HasExited) {
+    try {
+        $p.Refresh()
+        if ($p.PeakWorkingSet64 -gt $rootPeak) { $rootPeak = $p.PeakWorkingSet64 }
+        $elapsed = $sw.ElapsedMilliseconds
+        if (($elapsed - $lastTreeMs) -ge $treeIntervalMs) {
+            $lastTreeMs = $elapsed
+            $tree = Get-TreeWorkingSet -RootPid $p.Id
+            if ($tree.sum -gt $treePeak) { $treePeak = $tree.sum }
+            if ($tree.count -gt $maxProcs) { $maxProcs = $tree.count }
+        }
+    } catch {}
+    Start-Sleep -Milliseconds $PollMs
+}
+
+$p.WaitForExit()
+try {
+    $pmc = New-Object Win32ProcessMemoryCounters
+    $cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($pmc)
+    $pmc.cb = $cb
+    if ([Win32MemHelper]::K32GetProcessMemoryInfo($procHandle, [ref]$pmc, $cb)) {
+        $osPeak = [int64]$pmc.PeakWorkingSetSize.ToUInt64()
+        if ($osPeak -gt $rootPeak) { $rootPeak = $osPeak }
+    }
+} catch {}
+try {
+    $p.Refresh()
+    if ($p.PeakWorkingSet64 -gt $rootPeak) { $rootPeak = $p.PeakWorkingSet64 }
+} catch {}
+$sw.Stop()
+if ($treePeak -lt $rootPeak) { $treePeak = $rootPeak }
+
+$outTask.Wait()
+$errTask.Wait()
+
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText($OutLog, $outTask.Result, $utf8)
+[System.IO.File]::WriteAllText($ErrLog, $errTask.Result, $utf8)
+
+$rc = $p.ExitCode
+$p.Dispose()
+$metrics = "rc=$rc`nwall_ms=$($sw.ElapsedMilliseconds)`nroot_peak_ws_bytes=$rootPeak`ntree_peak_ws_bytes=$treePeak`ntree_max_procs=$maxProcs`n"
+[System.IO.File]::WriteAllText($MetricsFile, $metrics, $utf8)
+exit $rc
+PS_EOF
+
+read_metric() {
+    key=$1
+    file=$2
+    [ -f "$file" ] || { echo ""; return; }
+    tr -d '\r' < "$file" | sed -n "s/^${key}=//p" | head -n 1
+}
+
+echo "release=$(git rev-parse HEAD 2>/dev/null)"
+if [ -f "$SEED" ]; then
+    echo "seed=$SEED size=$(wc -c < "$SEED") sha256=$(sha256sum "$SEED" | cut -d' ' -f1)"
+fi
+if [ -f "$STAGE2" ]; then
+    echo "stage2=$STAGE2 size=$(wc -c < "$STAGE2") sha256=$(sha256sum "$STAGE2" | cut -d' ' -f1)"
+fi
+
+bad=0
+
+# ===== S1: Real native compile PeakWorkingSet64 (stage2_smoke.exe --backend llvm) =====
+if [ "$SKIP_S1" -eq 0 ]; then
+    [ -f scripts/setup/windows-gitbash-bootstrap-env.shs ] && . scripts/setup/windows-gitbash-bootstrap-env.shs >/dev/null 2>&1
+    s1_entry="test/05_perf/compiler/native/p5_fixtures/p5_04_large_workload.spl"
+    [ -f "$s1_entry" ] || { echo "ERROR - S1 entry missing: $s1_entry"; exit 2; }
+
+    s1_runs=0
+    for arm in off on; do
+        s1_runs=$((s1_runs + 1))
+        s1_out_exe="$OUT/s1_p5_04_${arm}.exe"
+        s1_cache="$OUT/s1_cache_${arm}"
+        rm -rf "$s1_cache" "$s1_out_exe"
+        mkdir -p "$s1_cache"
+
+        if [ "$arm" = "off" ]; then
+            s1_scope="nodestore-off"
+            s1_attr=""
+            s1_count=""
+        else
+            s1_scope="nodestore-on"
+            s1_attr="s_val=column"
+            s1_count="1"
+        fi
+
+        SIMPLE_CACHE_SCOPE="$s1_scope" \
+        SIMPLE_NODE_ATTR="$s1_attr" \
+        SIMPLE_NODE_ATTR_COUNT="$s1_count" \
+        SIMPLE_NO_STUB_FALLBACK=0 \
+        SIMPLE_NO_DEPRECATED_WARNINGS=1 \
+        SIMPLE_BINARY="$STAGE2" \
+        powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$sampler" \
+            "$OUT/s1_${arm}.stdout" \
+            "$OUT/s1_${arm}.stderr" \
+            "$OUT/s1_${arm}.metrics" \
+            250 \
+            "$STAGE2" \
+            native-build --backend llvm --runtime-bundle core-c-bootstrap \
+            --source test/05_perf/compiler/native/p5_fixtures \
+            --entry-closure --threads 3 \
+            --cache-dir "$s1_cache" --entry "$s1_entry" -o "$s1_out_exe"
+        s1_rc=$?
+
+        wall_ms=$(read_metric wall_ms "$OUT/s1_${arm}.metrics")
+        root_pk=$(read_metric root_peak_ws_bytes "$OUT/s1_${arm}.metrics")
+        tree_pk=$(read_metric tree_peak_ws_bytes "$OUT/s1_${arm}.metrics")
+        max_pr=$(read_metric tree_max_procs "$OUT/s1_${arm}.metrics")
+        echo "S1 arm=$arm rc=$s1_rc wall_ms=${wall_ms:-0} root_peak_ws_bytes=${root_pk:-0} tree_peak_ws_bytes=${tree_pk:-0} tree_max_procs=${max_pr:-0} attr='${s1_attr:-direct}'"
+
+        if [ "$s1_rc" -ne 0 ]; then
+            echo "FAIL - S1 stage2 native-build failed (arm=$arm rc=$s1_rc)"
+            bad=$((bad + 1))
+        elif [ ! -s "$s1_out_exe" ]; then
+            echo "FAIL - S1 built exe missing or empty: $s1_out_exe"
+            bad=$((bad + 1))
+        else
+            if grep -q "failed its round-trip self-check\|config rejected" "$OUT/s1_${arm}.stderr" 2>/dev/null; then
+                echo "FAIL - S1 arm=$arm rejected node-attr config (see $OUT/s1_${arm}.stderr)"
+                bad=$((bad + 1))
+            fi
+            "$s1_out_exe" > "$OUT/s1_${arm}.run.raw" 2>&1
+            rrc=$?
+            tr -d '\r' < "$OUT/s1_${arm}.run.raw" > "$OUT/s1_${arm}.run.out"
+            echo "S1_RUN arm=$arm rc=$rrc exe_size=$(wc -c < "$s1_out_exe") out=$(tr '\n' ' ' < "$OUT/s1_${arm}.run.out")"
+            [ "$rrc" -eq 0 ] || { echo "FAIL - S1 built exe exited rc=$rrc (arm=$arm)"; bad=$((bad + 1)); }
+        fi
+    done
+
+    [ "$s1_runs" -eq 2 ] || { echo "ERROR - expected 2 S1 runs, got $s1_runs"; exit 2; }
+    [ -s "$OUT/s1_off.run.out" ] || { echo "FAIL - S1 off runtime stdout missing or empty"; bad=$((bad + 1)); }
+    [ -s "$OUT/s1_on.run.out" ] || { echo "FAIL - S1 on runtime stdout missing or empty"; bad=$((bad + 1)); }
+    if [ -s "$OUT/s1_off.run.out" ] && [ -s "$OUT/s1_on.run.out" ]; then
+        cmp -s "$OUT/s1_off.run.out" "$OUT/s1_on.run.out" || { echo "FAIL - S1 runtime stdout differs off vs on"; bad=$((bad + 1)); }
+    fi
+fi
+
+# ===== S2: Shard-worker RSS note =====
+echo "S2_NOTE: Linux /proc/<pid>/status VmRSS shard-worker measurements (node_tree_storage.md:104-106) are Linux-host-only (review-only from Windows); Windows captures root PeakWorkingSet64 and Win32_Process descendant WorkingSetSize peak above."
+
+if [ "$S1_ONLY" -eq 1 ]; then
+    if [ "$bad" -eq 0 ]; then
+        echo "PASS - S1 native compile PeakWorkingSet64 measured (off vs on)"
+        exit 0
+    fi
+    echo "FAIL - $bad S1 check(s) failed"
+    exit 1
+fi
+
+# ===== S3 & P5: Frozen fixture HIR codec + MIR dump byte identity + PeakWorkingSet64 =====
+exe="$OUT/container_s123_p5_probe.exe"
+if [ "$RUN_ONLY" -eq 0 ]; then
+    [ -f scripts/setup/windows-gitbash-bootstrap-env.shs ] && . scripts/setup/windows-gitbash-bootstrap-env.shs >/dev/null 2>&1
+    SIMPLE_NATIVE_BUILD_RUST=1 SIMPLE_BOOTSTRAP=1 SIMPLE_NO_STUB_FALLBACK=${NO_STUB_FALLBACK:-0} SIMPLE_NO_DEPRECATED_WARNINGS=1 \
+    SIMPLE_ABI_POLICY=v1 SIMPLE_PLUGIN_MANIFEST_POLICY=simple-sdn SIMPLE_KERNEL_K1_POLICY=llvm-cranelift \
+    SIMPLE_BINARY="$SEED" \
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$sampler" \
+        "$OUT/p5_build.stdout" \
+        "$OUT/p5_build.stderr" \
+        "$OUT/p5_build.metrics" \
+        250 \
+        "$SEED" \
+        native-build --backend cranelift \
+        --runtime-bundle core-c-bootstrap \
+        --source src/compositions/kernel_llvm_cranelift --source src/compositions/cuda_disabled \
+        --source src/compiler --source src/app --source src/lib --source src/plugins \
+        --source test/05_perf/compiler/native \
+        --entry-closure --threads 3 \
+        --cache-dir "$OUT/cache" --entry test/05_perf/compiler/native/container_s123_p5_probe.spl \
+        -o "$exe"
+    brc=$?
+    bwall=$(read_metric wall_ms "$OUT/p5_build.metrics")
+    broot=$(read_metric root_peak_ws_bytes "$OUT/p5_build.metrics")
+    btree=$(read_metric tree_peak_ws_bytes "$OUT/p5_build.metrics")
+    echo "P5_BUILD rc=$brc wall_ms=${bwall:-0} root_peak_ws_bytes=${broot:-0} tree_peak_ws_bytes=${btree:-0}"
+    if [ "$brc" -ne 0 ]; then
+        echo "FAIL - P5 probe native-build rc=$brc (see $OUT/p5_build.stdout and $OUT/p5_build.stderr)"
+        exit 1
+    fi
+fi
+[ -f "$exe" ] || { echo "ERROR - nothing was checked: $exe missing"; exit 2; }
+
+P5_CASES="off s_val_column s_val_sparse_hash col_linear s_val_col_linear s_val_hash_linear"
+P5_STEMS="p5_01_exprs_ops p5_02_extern_calls p5_03_control_and_types p5_04_large_workload"
+
+p5_runs=0
+for c in $P5_CASES; do
+    p5_runs=$((p5_runs + 1))
+    case "$c" in
+        off)
+            na=""; n_extra="direct"; n_sval="direct"; n_op="direct"; coll="off" ;;
+        s_val_column)
+            na="s_val=column"; n_extra="direct"; n_sval="column"; n_op="direct"; coll="off" ;;
+        s_val_sparse_hash)
+            na="s_val=sparse_hash"; n_extra="direct"; n_sval="sparse_hash"; n_op="direct"; coll="off" ;;
+        col_linear)
+            na=""; n_extra="direct"; n_sval="direct"; n_op="direct"; coll="linear" ;;
+        s_val_col_linear)
+            na="s_val=column"; n_extra="direct"; n_sval="column"; n_op="direct"; coll="linear" ;;
+        s_val_hash_linear)
+            na="s_val=sparse_hash"; n_extra="direct"; n_sval="sparse_hash"; n_op="direct"; coll="linear" ;;
+        *)
+            echo "ERROR - unknown P5 case $c"; exit 2 ;;
+    esac
+
+    dump_dir="$OUT/dumps/$c"
+    rm -rf "$dump_dir"
+    mkdir -p "$dump_dir"
+
+    P5_CASE="$c" \
+    P5_COLLECTION_POLICY="$coll" \
+    P5_DUMP_DIR="$dump_dir" \
+    P5_EXPECT_EXTRA="$n_extra" \
+    P5_EXPECT_S_VAL="$n_sval" \
+    P5_EXPECT_OP="$n_op" \
+    SIMPLE_NODE_ATTR="$na" \
+    SIMPLE_NODE_ATTR_COUNT=1 \
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$sampler" \
+        "$OUT/p5_${c}.raw" \
+        "$OUT/p5_${c}.err" \
+        "$OUT/p5_${c}.metrics" \
+        50 \
+        "$exe"
+    prc=$?
+
+    tr -d '\r' < "$OUT/p5_${c}.raw" > "$OUT/p5_${c}.out"
+    pwall=$(read_metric wall_ms "$OUT/p5_${c}.metrics")
+    proot=$(read_metric root_peak_ws_bytes "$OUT/p5_${c}.metrics")
+    ptree=$(read_metric tree_peak_ws_bytes "$OUT/p5_${c}.metrics")
+    verdict=$(grep "^VERDICT case=$c " "$OUT/p5_${c}.out" | head -n 1)
+    echo "P5_RUN case=$c rc=$prc wall_ms=${pwall:-0} root_peak_ws_bytes=${proot:-0} tree_peak_ws_bytes=${ptree:-0} $verdict"
+    grep '^P5ACCESS ' "$OUT/p5_${c}.out" || true
+
+    [ "$prc" -eq 0 ] || { echo "FAIL - P5 case $c exited rc=$prc"; bad=$((bad + 1)); }
+    case "$verdict" in
+        "VERDICT case=$c fixtures=4 fails=0") ;;
+        *)
+            echo "FAIL - P5 case $c missing or non-zero verdict"
+            grep '^FAIL ' "$OUT/p5_${c}.out" | sed 's/^/  /'
+            bad=$((bad + 1))
+            ;;
+    esac
+done
+
+[ "$p5_runs" -eq 6 ] || { echo "ERROR - expected 6 P5 case runs, got $p5_runs"; exit 2; }
+
+# Probe i64 AttributeStoreV1<i64> (extra/op) separately so its self-check fallback
+# (native_erased_generic_optional_return_2026-11-15) is observed explicitly.
+P5_CASE="i64_attr_probe" \
+P5_COLLECTION_POLICY="off" \
+P5_DUMP_DIR="" \
+P5_EXPECT_EXTRA="sparse_hash" \
+P5_EXPECT_S_VAL="direct" \
+P5_EXPECT_OP="sparse_hash" \
+SIMPLE_NODE_ATTR="extra=sparse_hash,op=sparse_hash" \
+SIMPLE_NODE_ATTR_COUNT=1 \
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$sampler" \
+    "$OUT/p5_i64_attr_probe.raw" \
+    "$OUT/p5_i64_attr_probe.err" \
+    "$OUT/p5_i64_attr_probe.metrics" \
+    50 \
+    "$exe"
+i64_rc=$?
+tr -d '\r' < "$OUT/p5_i64_attr_probe.raw" > "$OUT/p5_i64_attr_probe.out"
+i64_verdict=$(grep "^VERDICT case=i64_attr_probe " "$OUT/p5_i64_attr_probe.out" | head -n 1)
+echo "P5_I64_ATTR_PROBE rc=$i64_rc $i64_verdict stderr_fallback=$(grep -c 'failed its round-trip self-check' "$OUT/p5_i64_attr_probe.err" 2>/dev/null || echo 0)"
+if [ "$STRICT_I64_ATTRS" -eq 1 ] && [ "$i64_rc" -ne 0 ]; then
+    echo "FAIL - --strict-i64-attrs set and AttributeStoreV1<i64> (extra/op) failed self-check"
+    bad=$((bad + 1))
+fi
+
+compared_bytes=0
+for stem in $P5_STEMS; do
+    base_hir="$OUT/dumps/off/${stem}.hir"
+    base_mir="$OUT/dumps/off/${stem}.mir"
+    base_mirs="$OUT/dumps/off/${stem}.mir_scoped"
+    [ -s "$base_hir" ] || { echo "ERROR - baseline HIR blob missing/empty: $base_hir"; exit 2; }
+    [ -s "$base_mir" ] || { echo "ERROR - baseline MIR dump missing/empty: $base_mir"; exit 2; }
+    [ -s "$base_mirs" ] || { echo "ERROR - baseline scoped MIR dump missing/empty: $base_mirs"; exit 2; }
+    h_sz=$(wc -c < "$base_hir")
+    m_sz=$(wc -c < "$base_mir")
+    compared_bytes=$((compared_bytes + h_sz + m_sz))
+    echo "P5_BASELINE stem=$stem hir_bytes=$h_sz hir_sha256=$(sha256sum "$base_hir" | cut -d' ' -f1) mir_bytes=$m_sz mir_sha256=$(sha256sum "$base_mir" | cut -d' ' -f1)"
+
+    for c in s_val_column s_val_sparse_hash col_linear s_val_col_linear s_val_hash_linear; do
+        cand_hir="$OUT/dumps/${c}/${stem}.hir"
+        cand_mir="$OUT/dumps/${c}/${stem}.mir"
+        cand_mirs="$OUT/dumps/${c}/${stem}.mir_scoped"
+        [ -s "$cand_hir" ] || { echo "FAIL - missing/empty HIR blob: $cand_hir"; bad=$((bad + 1)); continue; }
+        [ -s "$cand_mir" ] || { echo "FAIL - missing/empty MIR dump: $cand_mir"; bad=$((bad + 1)); continue; }
+        [ -s "$cand_mirs" ] || { echo "FAIL - missing/empty scoped MIR dump: $cand_mirs"; bad=$((bad + 1)); continue; }
+        cmp -s "$base_hir" "$cand_hir" || { echo "FAIL - HIR codec blob differs: off vs $c ($stem)"; bad=$((bad + 1)); }
+        cmp -s "$base_mir" "$cand_mir" || { echo "FAIL - MIR dump differs: off vs $c ($stem)"; bad=$((bad + 1)); }
+        cmp -s "$base_mirs" "$cand_mirs" || { echo "FAIL - scoped MIR dump differs: off vs $c ($stem)"; bad=$((bad + 1)); }
+    done
+done
+
+if [ "$bad" -eq 0 ]; then
+    echo "PASS - 6 active switch cases x 4 frozen P5 fixtures byte-identical (${compared_bytes} baseline HIR+MIR bytes), S1-S3 Windows PeakWorkingSet64 recorded"
+    exit 0
+fi
+echo "FAIL - $bad check(s) failed"
+exit 1

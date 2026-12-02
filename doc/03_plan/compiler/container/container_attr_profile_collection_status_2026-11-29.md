@@ -15,7 +15,10 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - Supporting: #12769 decision/condition coverage gate; #12822 `expect_panic` matchers; #12851 panic-branch MC/DC specs; seed fixes #12941 (args evaluated once), #12957 and #12984 (`use lazy`), #13074 (option-shape guard undo log), #13125 (imported generic fn accepts class argument).
 
 ## Still open (NOT landed)
-- P5 fixtures and S1/S2/S3 (native lane).
+- P5 fixtures and S1/S2/S3:
+  - Windows native lane landed 2026-12-02 via `scripts/check/check-native-container-s123-p5.shs` and `test/05_perf/compiler/native/p5_fixtures/` (Windows S1 `stage2_smoke.exe --backend llvm`, S3 & P5 byte-identity for `s_val=column`, `s_val=sparse_hash`, `collection=linear` passing);
+  - Linux `/proc/<pid>/status` `VmRSS` shard-worker numbers (S2, proposed `check-process-tree-rss.shs`) remain Linux-host-only (`review-only from Windows`);
+  - `AttributeStoreV1<i64>` (`extra`, `op`) still fails `expr_attr_i64_round_trips` on the Cranelift native lane (`native_erased_generic_optional_return_2026-11-15`) and falls back fail-closed to `direct` (`s_val` `AttributeStoreV1<text>` passes).
 - Native arena proof for P2/P7 (`scripts/check/check-native-collection-arena-proof.shs`): initially failed on `hash` (rc 139) and `ordered` (rc 1). Both root causes fixed 2026-12-02 (`doc/08_tracking/bug/native_collection_selection_hash_segv_ordered_panic_2026-12-02.md`); all 4 policies (`off`, `linear`, `hash`, `ordered`) now pass with identical MIR (plain + arena-scoped, 4589 bytes), identical Dict transcripts, and identical arena promote (`PASS - 4 policies`). Observed native ns/op (`i64 n=8 / i64 n=300 / text n=8 / text n=300`): `off` `16 / 18 / 28 / 29`, `linear` `1405 / 4895 / 1598 / 15082`, `hash` `742 / 968 / 758 / 1207`, `ordered` `1072 / 1355 / 1500 / 2053`. Selection stays experiments-only until native point-op throughput is competitive with `Dict`.
 - Native `expect_panic` variant: landed (#13606) via subprocess probe isolation on `release/1.0.0`.
 - `use lazy` deferral covers the interpreter lane only; the JIT lane is still eager.
@@ -29,8 +32,8 @@ No earlier plan doc held a status for these stages, so this file is the status r
 - Reviews by Opus while Fable is rate-limited until Dec 4; Fable re-reviews landed PRs afterwards.
 
 ## Blocked by environment
-- Needs a native compile lane / deployed pure-Simple full-CLI binary: S1/S2/S3, pointer layouts, P5 fixtures, native arena proof for P2/P7.
-- Linux (review-only from this host): container N1 Podman.
+- Needs a native compile lane / deployed pure-Simple full-CLI binary: pointer layouts (also language-blocked on stable element handle), full-CLI multi-module S1/S2 builds; probe-shaped Windows native measurements for P2/P7, `expect_panic` (#13606), and S1/S3/P5 are unblocked on Windows.
+- Linux (review-only from this host): container N1 Podman, S2 `/proc/<pid>/status` `VmRSS` shard-worker totals (`check-process-tree-rss.shs`).
 - macOS (review-only): Seatbelt variant.
 - QEMU + board (board-runnable rule): container N4 SimpleOS, Phase 3 SimpleOS pages.
 
@@ -75,3 +78,15 @@ Stage2 rebuild from release tip `4753ac2a05c` with `SIMPLE_RUNTIME_PATH` pointin
   - `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_map_panic_mcdc_spec.spl`: `5 total, 5 passed, 0 failed` (`outcome=OK`).
   - `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/adaptive_text_containers_panic_mcdc_spec.spl`: `5 total, 5 passed, 0 failed` (`outcome=OK`).
   - `test/01_unit/lib/nogc_sync_mut/src/collections/coverage/ordered_map_panic_mcdc_spec.spl`: `2 total, 2 passed, 0 failed` (`outcome=OK`).
+
+## L3 evidence: Windows S1, S2-note, S3 & P5 fixtures (2026-12-02)
+- Harness: `scripts/check/check-native-container-s123-p5.shs --out C:/dev/lanes/s123_out` (PASS, exit 0; rebased onto `origin/release/1.0.0`).
+- Probe & frozen P5 fixtures: `test/05_perf/compiler/native/container_s123_p5_probe.spl` and `test/05_perf/compiler/native/p5_fixtures/p5_01_exprs_ops.spl`, `p5_02_extern_calls.spl`, `p5_03_control_and_types.spl`, `p5_04_large_workload.spl`.
+- **S1 (`stage2_smoke.exe native-build --backend llvm` on `p5_04_large_workload.spl`):**
+  - `off` (`direct`, `nodestore-off`): `wall_ms=270150`, root `PeakWorkingSet64=302129152` B (288.1 MiB), tree peak `WorkingSetSize=895180800` B (853.7 MiB, `tree_max_procs=19`), worker peak commit `555152 kB`, built exe `233984` B -> `p5_04_large_workload checksum=12271`, rc 0.
+  - `on` (`SIMPLE_NODE_ATTR=s_val=column`, `nodestore-on`): `wall_ms=267770`, root `PeakWorkingSet64=302870528` B (288.8 MiB), tree peak `WorkingSetSize=812072960` B (774.4 MiB, `tree_max_procs=17`), worker peak commit `519340 kB`, built exe `233984` B -> `p5_04_large_workload checksum=12271`, rc 0.
+- **S2 (MIR shard-worker RSS):** Linux `/proc/<pid>/status` `VmRSS` shard-worker numbers remain **Linux-host-only (`review-only from Windows`)**; Windows records `PeakWorkingSet64` and `Win32_Process` tree peak `WorkingSetSize` above.
+- **S3 & P5 (Cranelift native `container_s123_p5_probe.exe`, build `wall_ms=1160075`, `root_peak_ws_bytes=681889792`, `tree_peak_ws_bytes=681889792`):**
+  - All 4 frozen fixtures (274,399 baseline HIR codec + MIR dump bytes; `hir_module_decode` round-trip verified) are **byte-identical (`cmp -s`)** across all 6 active switches: `off` (`root_peak_ws=140,025,856` B, 641 ms), `s_val_column` (`140,468,224` B, 822 ms), `s_val_sparse_hash` (`140,222,464` B, 616 ms), `col_linear` (`140,341,248` B, 641 ms), `s_val_col_linear` (`140,263,424` B, 675 ms), `s_val_hash_linear` (`140,328,960` B, 644 ms).
+  - Diagnostic `P5_I64_ATTR_PROBE`: `extra=sparse_hash,op=sparse_hash` fails `expr_attr_i64_round_trips` on the Cranelift native build (`rc=8`, `fails=8`, `stderr_fallback=1`) and stays fail-closed on `direct` (`AttributeStoreV1<i64>` bug `native_erased_generic_optional_return_2026-11-15`), while `AttributeStoreV1<text>` (`s_val`) activates natively.
+  - Full tables in `doc/05_design/compiler/data/node_tree_storage.md` §1.4.

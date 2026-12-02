@@ -108,6 +108,48 @@ SIMPLE_CACHE_SCOPE=nodestore-a /usr/bin/time -f 'wall=%e rss_max_kb=%M' \
 bin/simple test test/02_integration/compiler/data/ast_node_pool_pilot_spec.spl
 ```
 
+### 1.4 Windows native lane measurements (S1, S2, S3 & P5, 2026-12-02)
+
+Measured on Windows x86_64 via `scripts/check/check-native-container-s123-p5.shs --out C:/dev/lanes/s123_out` (S1 measured at `831e162b236cacc4964d305069981802935e8acc` with `stage2_smoke.exe`; S3/P5 rebuilt and re-measured with Win32 `K32GetProcessMemoryInfo` post-exit sampling after rebasing onto `bdd56a332debf13172da53fd2d9b179c455321b8`, with `lower_query_bracket` typed annotations in `src/compiler/20.hir/hir_lowering/_Expressions/expression_core.spl`). Binaries recorded:
+
+- Stage 2 native compiler (`S1`): `C:/dev/lanes/nbsmoke/20261201-jitstatic.t3/stage2_smoke.exe` (53,649,920 bytes, sha256 `389f3c7c76d9529a0d145efd5cec728757cddb3b0122b8a9ed8a4a26ff5f87ad`).
+- Cranelift seed (`P5`/`S3` probe build): `C:/dev/keep/seeds/simple-local-20261201-jitstatic.exe` (41,358,336 bytes, sha256 `d2e6d9e93a853e7d3c1bb1a5b25c49b7814c6486f6459fdb59e5a2234cd4c15c`).
+
+**S1 (real native compile `PeakWorkingSet64`, `stage2_smoke.exe native-build --backend llvm` on frozen fixture `test/05_perf/compiler/native/p5_fixtures/p5_04_large_workload.spl`, separate `--cache-dir` / `SIMPLE_CACHE_SCOPE`):**
+
+| arm | `SIMPLE_NODE_ATTR` | wall | root `PeakWorkingSet64` | tree peak `WorkingSetSize` (`max_procs`) | worker peak commit | built exe |
+|---|---|---|---|---|---|---|
+| `off` | unset (`direct`) | 270,150 ms | 302,129,152 B (288.1 MiB) | 895,180,800 B (853.7 MiB, 19) | 555,152 kB | 233,984 B, `checksum=12271`, rc 0 |
+| `on` | `s_val=column` | 267,770 ms | 302,870,528 B (288.8 MiB) | 812,072,960 B (774.4 MiB, 17) | 519,340 kB | 233,984 B, `checksum=12271`, rc 0 |
+
+Root `PeakWorkingSet64` is flat within 0.7 MiB (288.1 vs 288.8 MiB) and wall time within 0.9% (270.2 s vs 267.8 s); `s_val=column` activated with 0 self-check rejections and identical executable output.
+
+**S2 (MIR shard-worker RSS note):** Linux `/proc/<pid>/status` `VmRSS` shard-worker numbers (lines 104-106 above) and `scripts/check/check-process-tree-rss.shs` remain **Linux-host-only (`review-only from Windows`)**; Windows records root `PeakWorkingSet64` and `Win32_Process` descendant `WorkingSetSize` peak above.
+
+**S3 & P5 (frozen fixture set `test/05_perf/compiler/native/p5_fixtures/` via Cranelift-built `container_s123_p5_probe.exe`; build `wall_ms=1160075`, `root_peak_ws_bytes=681889792`, `tree_peak_ws_bytes=681889792`):**
+
+Frozen baseline (`p5_01_exprs_ops` 173 nodes, `p5_02_extern_calls` 83 nodes, `p5_03_control_and_types` 116 nodes, `p5_04_large_workload` 606 nodes; `P5ACCESS` across all 4: `extra reads=4 writes=4; s_val reads=813 writes=383; op reads=189 writes=189`):
+
+| stem | AST nodes | HIR blob B | HIR `sha256` | MIR dump B | MIR `sha256` |
+|---|---|---|---|---|---|
+| `p5_01_exprs_ops` | 173 | 17,276 | `fb34dfe8d8bdd1d3d0b8bdc5ff2afefb034cbc7ede387862c474c8290381d417` | 32,639 | `42f24e60e1a927b3e1e5969588e214f072bbbb476226dac59868abcba1104fe5` |
+| `p5_02_extern_calls` | 83 | 16,226 | `7304884328334dac9459db47c24f98dfb5dc98b668ef3268edcc6f5fbcfae687` | 14,790 | `01426e2a25f076094703cb78f0353523fd1f7118a5d7899e51941e81c8ae8d8f` |
+| `p5_03_control_and_types` | 116 | 14,941 | `8b0cbdc4140bbc6e529ed528bb3968d090988616b2ad4db64061054f1de7a34f` | 21,750 | `0934785ed491e976936c805ff7e5b9bf63293d90060b4b81730de4326229e119` |
+| `p5_04_large_workload` | 606 | 62,215 | `993f84807eec8118d2416422b216796e85bddd5df79f98906b6476c5b38ea6fe` | 94,562 | `10b4355b649888656106de2073d3e745b683b459bb018144f9f0a3659e0ec9c2` |
+
+Byte-for-byte `cmp -s` across all 4 fixtures (`.hir`, `.mir`, and `.mir_scoped`, 274,399 baseline HIR+MIR bytes) **PASSED** across all 6 active switch configs:
+
+| case | AST `s_val` | MIR `extern_fn_symbols` | wall_ms | root `PeakWorkingSet64` | tree peak WS | verdict |
+|---|---|---|---|---|---|---|
+| `off` | `direct` | `dict` | 641 | 140,025,856 B | 140,025,856 B | `fails=0` (HIR+MIR baseline) |
+| `s_val_column` | `column` | `dict` | 822 | 140,468,224 B | 140,468,224 B | `fails=0`, byte-identical |
+| `s_val_sparse_hash` | `sparse_hash` | `dict` | 616 | 140,222,464 B | 140,222,464 B | `fails=0`, byte-identical |
+| `col_linear` | `direct` | `linear` | 641 | 140,341,248 B | 140,341,248 B | `fails=0`, byte-identical |
+| `s_val_col_linear` | `column` | `linear` | 675 | 140,263,424 B | 140,263,424 B | `fails=0`, byte-identical |
+| `s_val_hash_linear` | `sparse_hash` | `linear` | 644 | 140,328,960 B | 140,328,960 B | `fails=0`, byte-identical |
+
+Diagnostic `P5_I64_ATTR_PROBE`: requesting `extra=sparse_hash,op=sparse_hash` (or `column`) on the Cranelift native build fails `expr_attr_i64_round_trips` (`AttributeStoreV1<i64>`, bug `native_erased_generic_optional_return_2026-11-15`) and falls back fail-closed to `direct` (`rc=8`, `fails=8`, `stderr_fallback=1`). Thus `AttributeStoreV1<text>` (`s_val`) and `collection_site` `linear` are natively active and byte-identical on Windows, whereas `AttributeStoreV1<i64>` (`extra`, `op`) remains fail-closed on `direct` until `AttrI64StoreV1` / erased generic `T?` native codegen is restored.
+
 ## 2. How other compilers store trees (survey)
 
 | Compiler | Node identity | Layout | Payload encoding | Interning | Rare attributes | Lifetime |
