@@ -979,6 +979,35 @@ the design section; the framebuffer is dropped by
 `SoftwareBackend.shutdown()` (`self.buf = []`) before the engine dies, so
 it has to be released at that overwrite.
 
+
+**Review follow-up (2026-12-03, same PR).** Final staged seed
+`1715a624f017ceb7` (`.seed-rev` `28c4bad6de7`): it differs from
+`b9583e62` by one doc comment in `object_borrow.rs` (and test code), and
+was rebuilt because that is a non-test Rust file. The engine spec was run
+again on it in all three modes; the sweep and GPU runs were not repeated.
+- **Quarantine mode.** `SIMPLE_ARRAY_FREE_QUARANTINE=1` aborts (exit 134,
+  `[array-free-quarantine] HIT`) on a second `rt_array_free` of one buffer,
+  which HARDEN does not see. The spec header now lists three run modes, and
+  the RSS budget is skipped under the quarantine (it keeps freed buffers on
+  purpose; values and the absence of a HIT are still checked). The spec has
+  19 examples: "a shutdown method that already frees the field" and the new
+  "... frees the field through a helper". Fixed seed: 19/19 plain, with
+  quarantine and with HARDEN. On a guards-off seed (`7e50aa696f24c7b3`,
+  deleted after the run) both shutdown examples, run alone with the
+  quarantine, exit 134 with a HIT line; plain they print the right sum. So
+  the quarantine run is what proves that guard by behaviour, and the
+  mutation count above is 11 of 15 negatives caught, 4 by MIR pins only.
+- **Bare field reads.** `engine_shape_release_tests` gains
+  `bare_field_read_marks_the_field_dirty` (function level:
+  `param_field_uses` on a body whose read was rewritten to
+  `Global("buf")`, with an unrelated-global control) and
+  `bare_field_read_keeps_that_field_in_the_caller` (the same HIR lowered
+  on the JIT lane: block and `aux` freed, `buf` kept). The strict frontend
+  of the MIR harness rejects a bare field read, so the node is placed by
+  hand. `bare_field_names` documents that the rule relies on
+  `expr_children` being an exhaustive `match` (no wildcard arm). 28 pins;
+  `mir::` 932 pass plus the 1 pre-existing parse failure.
+
 ## Not covered (still leaks)
 
 These shapes still leak (todo 611, narrowed 2026-12-03):
