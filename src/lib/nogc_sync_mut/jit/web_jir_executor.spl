@@ -1,0 +1,363 @@
+# Shared Web Execution Tier Coordinator (HotspotService + Fuelled SandboxedJitModule)
+#
+# Shared by both the Web JS engine (std.nogc_sync_mut.js.engine) and the
+# Page-Simple script VM (std.gc_async_mut.gpu.browser_engine.script).
+# Compiles eligible lowered JirModule functions into fuelled SandboxedJitModule
+# instances (D06) and tracks calls, backedges, code versions, native entries,
+# and negative-cache failures in HotspotService.
+
+use std.common.exec_contract.abi.{
+    AbiDescriptor, AbiValueKind, AbiEnvironmentKind, AbiTrapBehavior
+}
+use std.common.exec_contract.function_unit.{
+    ExecLanguage, FunctionUnit, RecoveryCapability, IrHandle, GcContract, CompileBudget
+}
+use std.common.exec_contract.host_operation.{HostOperation}
+use std.common.exec_contract.hotspot_service.{
+    HotspotService, HotspotServiceConfig, SharedHotspotDecision,
+    SharedExecTier, CodeVersion, CodeVersionState, hotspot_service_config
+}
+use std.common.exec_contract.profile_key.{
+    ProfileKey, ProfileInstrumentation, profile_key_for_unit
+}
+use std.common.exec_contract.jir_v1.{
+    JirModule, JirFunction, JirLimits, JirImport, JirSignature,
+    jir_limits_hard, jir_call_descriptor
+}
+use std.jit.sandboxed_jit.{SandboxedJitModule}
+
+pub val WEB_JIR_TRAP_DEOPT: i64 = 10
+
+pub enum WebJirCallKind:
+    Ok
+    Fallback
+    StepLimit
+    Deadline
+    MemoryLimit
+    StackOverflow
+
+@allow(primitive_api) # reason: transports raw 64-bit scalar/IEEE-754 JIR return bits and step consumption across VM boundary
+pub struct WebJirCallResult:
+    kind: WebJirCallKind
+    raw_value: i64
+    steps_used: i64
+    detail: text
+
+struct WebJirUnitSlot:
+    key: ProfileKey
+    module_id: i64
+    fn_index: i64
+    sandbox_slot: i64
+    desc: [u8]
+
+struct WebJirRegSlot:
+    fn_id: i64
+    key: ProfileKey
+    hotspot_slot: i64
+    jit_unit_slot: i64      # -1 = not yet compiled, -2 = negative-cached, >= 0 = index in units
+    invalidation_tag: i64
+
+@allow(primitive_api) # reason: internal shared web JIT hotspot coordinator tracking epochs, module ids, and dispatch telemetry counters
+pub class WebSharedJitCoordinator:
+    language: ExecLanguage
+    hotspot: HotspotService
+    sandboxes: [SandboxedJitModule]
+    units: [WebJirUnitSlot]
+    regs: [WebJirRegSlot]
+    fn_to_reg: [i64]        # direct array map fn_id -> index in regs (-1 if unregistered)
+    next_module_id: i64
+    context_epoch: i64
+    jit_compiled_count: i64
+    jit_native_calls: i64
+    jit_deopt_count: i64
+    jit_fallback_count: i64
+
+    @allow(primitive_api) # reason: bytecode and JIT thresholds are VM hotspot configuration counters
+    static fn create(language: ExecLanguage, bytecode_threshold: i64, jit_threshold: i64) -> WebSharedJitCoordinator:
+        val cfg = hotspot_service_config(bytecode_threshold, jit_threshold)
+        WebSharedJitCoordinator(
+            language: language,
+            hotspot: HotspotService.create(cfg),
+            sandboxes: [],
+            units: [],
+            regs: [],
+            fn_to_reg: [],
+            next_module_id: 1,
+            context_epoch: 1,
+            jit_compiled_count: 0,
+            jit_native_calls: 0,
+            jit_deopt_count: 0,
+            jit_fallback_count: 0
+        )
+
+    me _ensure_fn_slot(fn_id: i64):
+        while self.fn_to_reg.len() <= fn_id:
+            self.fn_to_reg.push(-1)
+
+    @allow(primitive_api) # reason: O(1) lookup by internal function table index
+    fn is_registered(fn_id: i64) -> bool:
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return false
+        self.fn_to_reg[fn_id] >= 0
+
+    @allow(primitive_api) # reason: O(1) lookup of compiled JIR slot by internal function table index
+    fn is_compiled(fn_id: i64) -> bool:
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return false
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            return false
+        self.regs[reg_idx].jit_unit_slot >= 0
+
+    @allow(primitive_api) # reason: O(1) lookup of negative-cache rejection state by internal function table index
+    fn is_rejected(fn_id: i64) -> bool:
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return false
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            return false
+        self.regs[reg_idx].jit_unit_slot == -2
+
+    @allow(primitive_api) # reason: reads internal version snapshot tag stored on registration
+    fn invalidation_tag_of(fn_id: i64) -> i64:
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return 0
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            return 0
+        self.regs[reg_idx].invalidation_tag
+
+    @allow(primitive_api) # reason: registers an engine-internal function id and content digest into HotspotService
+    me register_fn(fn_id: i64, name: text, content_hash: u64, param_count: i64, has_loops: bool, ast_node_count: i64):
+        if fn_id < 0:
+            return
+        self._ensure_fn_slot(fn_id)
+        if self.fn_to_reg[fn_id] >= 0:
+            return
+        var p_kinds: [AbiValueKind] = []
+        var pi = 0
+        while pi < param_count:
+            p_kinds.push(AbiValueKind.I64)
+            pi = pi + 1
+        val unit = FunctionUnit(
+            module_id: 1u64,
+            language: self.language,
+            semantic_version: 1u32,
+            function_index: fn_id as u32,
+            site_count: 1u32,
+            ir: IrHandle(id: content_hash, validated: true),
+            abi: AbiDescriptor(
+                params: p_kinds,
+                result: AbiValueKind.I64,
+                environment: AbiEnvironmentKind.NoEnvironment,
+                traps: AbiTrapBehavior.TrapCode
+            ),
+            gc: GcContract.NoManagedRefs,
+            required_features: 0u64,
+            host_imports: [],
+            dependencies: [],
+            budget_hint: CompileBudget(compile_ns: 10_000_000, code_bytes: 65_536, transient_bytes: 65_536),
+            debug_name: name,
+            source_map: 0u64
+        )
+        val key = profile_key_for_unit(
+            unit, 0u64, 1u32, 1u64,
+            ProfileInstrumentation.Counter, 1u32,
+            self.context_epoch as u64
+        )
+        val _reason = self.hotspot.register_unit(unit, key, RecoveryCapability.LocalSlowPath, [])
+        val h_slot = self.hotspot.slot_of(key)
+        val reg_idx = self.regs.len()
+        self.regs.push(WebJirRegSlot(
+            fn_id: fn_id,
+            key: key,
+            hotspot_slot: h_slot,
+            jit_unit_slot: -1,
+            invalidation_tag: 0
+        ))
+        self.fn_to_reg[fn_id] = reg_idx
+
+    @allow(primitive_api) # reason: records a call against an internal function id in HotspotService
+    me record_call_should_compile(fn_id: i64) -> bool:
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return false
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            return false
+        val reg = self.regs[reg_idx]
+        val dec = if reg.hotspot_slot >= 0:
+            self.hotspot.record_call_slot(reg.hotspot_slot)
+        else:
+            self.hotspot.record_call(reg.key)
+        dec.should_compile
+
+    @allow(primitive_api) # reason: records loop backedges against an internal function id in HotspotService
+    me record_backedge_should_compile(fn_id: i64, count: i64) -> bool:
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return false
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            return false
+        val reg = self.regs[reg_idx]
+        val dec = if reg.hotspot_slot >= 0:
+            self.hotspot.record_backedge_slot(reg.hotspot_slot, count)
+        else:
+            self.hotspot.record_backedge(reg.key, count)
+        dec.should_compile
+
+    @allow(primitive_api) # reason: records negative-cache failure on internal function id
+    me mark_rejected(fn_id: i64, reason: text):
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            return
+        var reg = self.regs[reg_idx]
+        reg.jit_unit_slot = -2
+        self.regs[reg_idx] = reg
+        self.hotspot.record_failure(reg.key, reason)
+
+    @allow(primitive_api) # reason: invalidates a previously compiled function slot when callee/epoch changes
+    me invalidate_fn(fn_id: i64, reason: text):
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            return
+        var reg = self.regs[reg_idx]
+        if reg.jit_unit_slot >= 0:
+            reg.jit_unit_slot = -1
+            self.regs[reg_idx] = reg
+            self.hotspot.invalidate(reg.key, reason)
+
+    @allow(primitive_api) # reason: compiles a multi-entry JirModule into one fuelled SandboxedJitModule and publishes all entrypoints
+    me compile_and_publish(
+        entry_fn_ids: [i64],
+        entry_module_indices: [i64],
+        invalidation_tag: i64,
+        module: JirModule,
+        steps_budget: i64,
+        task_micros: i64
+    ) -> bool:
+        if entry_fn_ids.len() == 0 or entry_fn_ids.len() != entry_module_indices.len():
+            return false
+        val module_id = self.next_module_id
+        self.next_module_id = self.next_module_id + 1
+        val safe_steps = if steps_budget > 0: steps_budget else: 1000000
+        val sb = SandboxedJitModule.compile_jir_module(
+            "", module_id, module, [], jir_limits_hard(),
+            safe_steps, task_micros, 0
+        )
+        if not sb.is_ready():
+            val err = sb.last_error()
+            for fn_id in entry_fn_ids:
+                self.mark_rejected(fn_id, err)
+            return false
+
+        val sb_slot = self.sandboxes.len()
+        self.sandboxes.push(sb)
+        var i = 0
+        while i < entry_fn_ids.len():
+            val fn_id = entry_fn_ids[i]
+            val mod_fn_idx = entry_module_indices[i]
+            if fn_id >= 0 and fn_id < self.fn_to_reg.len() and mod_fn_idx >= 0 and mod_fn_idx < module.functions.len():
+                val reg_idx = self.fn_to_reg[fn_id]
+                if reg_idx >= 0:
+                    val sig_idx = module.functions[mod_fn_idx].signature
+                    val sig = module.signatures[sig_idx]
+                    val desc = jir_call_descriptor(sig)
+                    val unit_slot_idx = self.units.len()
+                    var reg = self.regs[reg_idx]
+                    self.units.push(WebJirUnitSlot(
+                        key: reg.key,
+                        module_id: module_id,
+                        fn_index: mod_fn_idx,
+                        sandbox_slot: sb_slot,
+                        desc: desc
+                    ))
+                    reg.jit_unit_slot = unit_slot_idx
+                    reg.invalidation_tag = invalidation_tag
+                    self.regs[reg_idx] = reg
+                    val _cv = self.hotspot.publish(reg.key, module_id, mod_fn_idx)
+                    self.jit_compiled_count = self.jit_compiled_count + 1
+            i = i + 1
+        true
+
+    @allow(primitive_api) # reason: executes a compiled JIR function under the caller's live step/microsecond budget
+    me call_fn(fn_id: i64, raw_args: [i64], steps_remaining: i64, task_micros: i64) -> WebJirCallResult:
+        if steps_remaining <= 0:
+            return WebJirCallResult(
+                kind: WebJirCallKind.StepLimit,
+                raw_value: 0,
+                steps_used: 0,
+                detail: "script execution step limit reached"
+            )
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            self.jit_fallback_count = self.jit_fallback_count + 1
+            return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: 0, detail: "unregistered")
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            self.jit_fallback_count = self.jit_fallback_count + 1
+            return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: 0, detail: "unregistered")
+        val reg = self.regs[reg_idx]
+        if reg.jit_unit_slot < 0 or reg.jit_unit_slot >= self.units.len():
+            self.jit_fallback_count = self.jit_fallback_count + 1
+            return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: 0, detail: "not-compiled")
+
+        val unit = self.units[reg.jit_unit_slot]
+        val sb = self.sandboxes[unit.sandbox_slot]
+        val budget_rc = sb.set_budget(steps_remaining, task_micros, 0)
+        if budget_rc < 0:
+            self.jit_fallback_count = self.jit_fallback_count + 1
+            return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: 0, detail: "budget-failed")
+
+        val res = sb.call_desc(unit.module_id, unit.fn_index, unit.desc, raw_args)
+        val used = sb.steps_used()
+        if res.len() < 2:
+            self.jit_fallback_count = self.jit_fallback_count + 1
+            return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: used, detail: "short-result")
+
+        val status = res[0]
+        if status == 0:
+            self.jit_native_calls = self.jit_native_calls + 1
+            self.hotspot.record_native_entry(unit.key)
+            return WebJirCallResult(kind: WebJirCallKind.Ok, raw_value: res[1], steps_used: used, detail: "")
+
+        val err = sb.last_error()
+        if status == 1 and err.contains("step limit"):
+            return WebJirCallResult(kind: WebJirCallKind.StepLimit, raw_value: 0, steps_used: used, detail: err)
+        if status == 2:
+            return WebJirCallResult(kind: WebJirCallKind.Deadline, raw_value: 0, steps_used: used, detail: err)
+        if status == 3:
+            return WebJirCallResult(kind: WebJirCallKind.MemoryLimit, raw_value: 0, steps_used: used, detail: err)
+        if status == 5:
+            return WebJirCallResult(kind: WebJirCallKind.StackOverflow, raw_value: 0, steps_used: used, detail: err)
+        if status == WEB_JIR_TRAP_DEOPT or err.contains("jir trap 10"):
+            self.jit_deopt_count = self.jit_deopt_count + 1
+            return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: used, detail: "deopt")
+
+        self.jit_fallback_count = self.jit_fallback_count + 1
+        WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: used, detail: err)
+
+    @allow(primitive_api) # reason: reads native entry count recorded by compiled JIR prologue for internal function id
+    fn native_entry_count(fn_id: i64) -> i64:
+        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+            return 0
+        val reg_idx = self.fn_to_reg[fn_id]
+        if reg_idx < 0:
+            return 0
+        val reg = self.regs[reg_idx]
+        if reg.jit_unit_slot < 0 or reg.jit_unit_slot >= self.units.len():
+            return 0
+        val unit = self.units[reg.jit_unit_slot]
+        val sb = self.sandboxes[unit.sandbox_slot]
+        sb.entry_count(unit.module_id, unit.fn_index)
+
+    me close():
+        for sb in self.sandboxes:
+            var m = sb
+            m.close()
+        self.sandboxes = []
+        self.units = []
+        self.regs = []
+        self.fn_to_reg = []

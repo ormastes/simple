@@ -1,0 +1,1715 @@
+# Page-Simple ParserFunction AST -> JIR v1 Lowering & Shared Hotspot Adapter
+#
+# Directly lowers eligible Page-Simple AST functions (`SimpleScriptFn` /
+# `ParserFunction`) and top-level numeric loops (`StmtKind.For`, `StmtKind.While`)
+# into `std.common.exec_contract.jir_v1.JirModule` and runs them via
+# `WebSharedJitCoordinator` (`HotspotService` + fuelled `SandboxedJitModule`).
+# Never generates Simple source text (D02) and always preserves AST-eval
+# fallback + strict budget/depth fail-closed checks.
+
+use std.common.exec_contract.function_unit.{ExecLanguage}
+use std.common.exec_contract.jir_v1.{
+    JIR_VERSION, JIR_MAX_CALL_ARGS,
+    JIR_TYPE_I64, JIR_TYPE_F64, JIR_TYPE_BOOL,
+    JIR_OP_COPY, JIR_OP_ADD, JIR_OP_SUB, JIR_OP_MUL, JIR_OP_DIV_S, JIR_OP_REM_S,
+    JIR_OP_AND, JIR_OP_OR, JIR_OP_XOR, JIR_OP_SHL, JIR_OP_SHR_S,
+    JIR_OP_EQ, JIR_OP_NE, JIR_OP_LT_S, JIR_OP_LE_S, JIR_OP_GT_S, JIR_OP_GE_S,
+    JIR_OP_FADD, JIR_OP_FSUB, JIR_OP_FMUL, JIR_OP_FDIV,
+    JIR_OP_FEQ, JIR_OP_FNE, JIR_OP_FLT, JIR_OP_FLE, JIR_OP_FGT, JIR_OP_FGE,
+    JirSignature, JirInst, JirBlock, JirFunction, JirModule, JirTerminator,
+    jir_const_i64, jir_const_f64_bits, jir_const_bool,
+    jir_copy, jir_op, jir_select, jir_call,
+    jir_ret, jir_jump, jir_branch, jir_trap
+}
+use std.jit.web_jir_executor.{
+    WebSharedJitCoordinator, WebJirCallKind, WEB_JIR_TRAP_DEOPT
+}
+use std.nogc_sync_mut.ptr.raw.{spl_bits_to_f64, spl_f64_to_bits}
+use std.gc_async_mut.gpu.browser_simple_parser_host.{
+    ParserFunction, Stmt, StmtKind, Expr, ExprKind,
+    Block, IfArm, CallArg, BinOp, UnaryOp, AssignOp
+}
+
+val SS_JIR_TY_NONE: i64 = 0
+val SS_JIR_TY_INT: i64 = 1
+val SS_JIR_TY_FLOAT: i64 = 2
+val SS_JIR_TY_BOOL: i64 = 3
+val SS_JIR_MAX_GROUP_FNS: i64 = 12
+val SS_JIR_I64_MIN: i64 = -9223372036854775807 - 1
+
+@allow(primitive_api) # reason: carries internal AST function metadata and closure env index for Page-Simple JIR lowering
+pub struct SsJirFnDesc:
+    name: text
+    params: [text]
+    body_stmts: [Stmt]
+    body_expr: Expr?
+    has_ast: bool
+    closure_env_id: i64
+
+class SsJirMeta:
+    fn_idx: i64
+    ret_ty: i64
+    param_tys: [i64]
+    dep_names: [text]
+    dep_indices: [i64]
+
+class SsJirLoopEntry:
+    loop_key: i64
+    acc_name: text
+    param_names: [text]
+    param_tys: [i64]
+    ret_ty: i64
+
+@allow(primitive_api) # reason: stores internal Page-Simple JIR lowering slots, counters, and loop-id allocator
+pub class SimpleScriptJirState:
+    coordinator: WebSharedJitCoordinator
+    metas: [SsJirMeta]
+    fn_to_meta: [i64]
+    loop_entries: [SsJirLoopEntry]
+    loop_key_to_entry: [i64]
+    next_loop_id: i64
+
+@allow(primitive_api) # reason: constructs internal Page-Simple JIR hotspot coordinator state
+pub fn ss_jir_state_new() -> SimpleScriptJirState:
+    SimpleScriptJirState(
+        coordinator: WebSharedJitCoordinator.create(ExecLanguage.SimpleScript, 1, 4),
+        metas: [],
+        fn_to_meta: [],
+        loop_entries: [],
+        loop_key_to_entry: [],
+        next_loop_id: 1
+    )
+
+fn _ss_jir_fn_slot(fn_idx: i64) -> i64:
+    fn_idx * 2
+
+fn _ss_jir_loop_slot(loop_id: i64) -> i64:
+    loop_id * 2 + 1
+
+fn _ss_jir_type_to_jir(ty: i64) -> i64:
+    if ty == SS_JIR_TY_FLOAT: return JIR_TYPE_F64
+    if ty == SS_JIR_TY_BOOL: return JIR_TYPE_BOOL
+    JIR_TYPE_I64
+
+class _SsVarScope:
+    names: [text]
+    regs: [i64]
+    tys: [i64]
+
+class _SsLoopTargets:
+    break_block: i64
+    continue_block: i64
+
+class _SsJirBuilder:
+    locals: [i64]
+    blocks: [JirBlock]
+    cur_block: i64
+    cur_insts: [JirInst]
+    trap_deopt_block: i64
+    param_count: i64
+    scopes: [_SsVarScope]
+    loops: [_SsLoopTargets]
+    mod_idx_by_name: Dict<text, i64>
+    callee_ret_ty_by_name: Dict<text, i64>
+    callee_param_tys_by_name: Dict<text, [i64]>
+    all_returned: bool
+    last_expr_reg: i64
+    last_expr_ty: i64
+
+    static fn create(
+        param_names: [text],
+        param_tys: [i64],
+        mod_idx_by_name: Dict<text, i64>,
+        callee_ret_ty_by_name: Dict<text, i64>,
+        callee_param_tys_by_name: Dict<text, [i64]>
+    ) -> _SsJirBuilder:
+        var p_regs: [i64] = []
+        var pi = 0
+        while pi < param_names.len():
+            p_regs.push(pi)
+            pi = pi + 1
+        var blocks: [JirBlock] = []
+        blocks.push(JirBlock(insts: [], term: jir_jump(2)))
+        blocks.push(JirBlock(insts: [], term: jir_trap(WEB_JIR_TRAP_DEOPT)))
+        blocks.push(JirBlock(insts: [], term: jir_trap(WEB_JIR_TRAP_DEOPT)))
+        val root_scope = _SsVarScope(names: param_names, regs: p_regs, tys: param_tys)
+        _SsJirBuilder(
+            locals: [],
+            blocks: blocks,
+            cur_block: 2,
+            cur_insts: [],
+            trap_deopt_block: 1,
+            param_count: param_names.len(),
+            scopes: [root_scope],
+            loops: [],
+            mod_idx_by_name: mod_idx_by_name,
+            callee_ret_ty_by_name: callee_ret_ty_by_name,
+            callee_param_tys_by_name: callee_param_tys_by_name,
+            all_returned: false,
+            last_expr_reg: -1,
+            last_expr_ty: SS_JIR_TY_NONE
+        )
+
+    me alloc_temp(ty: i64) -> i64:
+        val reg_idx = self.param_count + self.locals.len()
+        self.locals.push(_ss_jir_type_to_jir(ty))
+        reg_idx
+
+    me new_block() -> i64:
+        val bid = self.blocks.len()
+        self.blocks.push(JirBlock(insts: [], term: jir_trap(WEB_JIR_TRAP_DEOPT)))
+        bid
+
+    me emit(inst: JirInst):
+        self.cur_insts.push(inst)
+
+    me switch_to(bid: i64):
+        self.cur_block = bid
+        self.cur_insts = []
+
+    me finish_block(term: JirTerminator):
+        self.blocks[self.cur_block] = JirBlock(insts: self.cur_insts, term: term)
+        self.cur_insts = []
+
+    me push_scope():
+        self.scopes.push(_SsVarScope(names: [], regs: [], tys: []))
+
+    me pop_scope():
+        if self.scopes.len() > 1:
+            self.scopes.pop()
+
+    me define_var(name: text, ty: i64) -> i64:
+        val top_idx = self.scopes.len() - 1
+        val r = self.alloc_temp(ty)
+        var sc = self.scopes[top_idx]
+        sc.names.push(name)
+        sc.regs.push(r)
+        sc.tys.push(ty)
+        self.scopes[top_idx] = sc
+        r
+
+    fn lookup_var(name: text) -> (bool, i64, i64):
+        var si = self.scopes.len() - 1
+        while si >= 0:
+            val sc = self.scopes[si]
+            var vi = sc.names.len() - 1
+            while vi >= 0:
+                if sc.names[vi] == name:
+                    return (true, sc.regs[vi], sc.tys[vi])
+                vi = vi - 1
+            si = si - 1
+        (false, -1, SS_JIR_TY_NONE)
+
+    fn current_env_tys() -> Dict<text, i64>:
+        var res: Dict<text, i64> = {}
+        for sc in self.scopes:
+            var vi = 0
+            while vi < sc.names.len():
+                res[sc.names[vi]] = sc.tys[vi]
+                vi = vi + 1
+        res
+
+fn _ss_jir_clone_tys(src: Dict<text, i64>) -> Dict<text, i64>:
+    var out: Dict<text, i64> = {}
+    for k in src.keys():
+        out[k] = src[k]
+    out
+
+fn _ss_jir_to_truthy_bool(mut b: _SsJirBuilder, reg: i64, ty: i64) -> i64:
+    if ty == SS_JIR_TY_BOOL:
+        return reg
+    val out = b.alloc_temp(SS_JIR_TY_BOOL)
+    if ty == SS_JIR_TY_INT:
+        val z = b.alloc_temp(SS_JIR_TY_INT)
+        b.emit(jir_const_i64(z, 0))
+        b.emit(jir_op(JIR_OP_NE, out, reg, z))
+        return out
+    val z = b.alloc_temp(SS_JIR_TY_FLOAT)
+    b.emit(jir_const_f64_bits(z, spl_f64_to_bits(0.0)))
+    b.emit(jir_op(JIR_OP_FNE, out, reg, z))
+    out
+
+fn _ss_jir_emit_expr(mut b: _SsJirBuilder, e: Expr, expected_ret_ty: i64) -> (bool, i64, i64):
+    match e.kind:
+        ExprKind.IntLit(iv):
+            val r = b.alloc_temp(SS_JIR_TY_INT)
+            b.emit(jir_const_i64(r, iv))
+            return (true, r, SS_JIR_TY_INT)
+        ExprKind.FloatLit(fv):
+            val r = b.alloc_temp(SS_JIR_TY_FLOAT)
+            b.emit(jir_const_f64_bits(r, spl_f64_to_bits(fv)))
+            return (true, r, SS_JIR_TY_FLOAT)
+        ExprKind.BoolLit(bv):
+            val r = b.alloc_temp(SS_JIR_TY_BOOL)
+            b.emit(jir_const_bool(r, bv))
+            return (true, r, SS_JIR_TY_BOOL)
+        ExprKind.Ident(name):
+            val (found, reg, ty) = b.lookup_var(name)
+            if not found:
+                return (false, -1, SS_JIR_TY_NONE)
+            return (true, reg, ty)
+        ExprKind.Unary(op, inner):
+            val (ok_i, ir, it) = _ss_jir_emit_expr(b, inner, expected_ret_ty)
+            if not ok_i:
+                return (false, -1, SS_JIR_TY_NONE)
+            match op:
+                UnaryOp.Neg:
+                    if it == SS_JIR_TY_INT:
+                        val z = b.alloc_temp(SS_JIR_TY_INT)
+                        val out = b.alloc_temp(SS_JIR_TY_INT)
+                        b.emit(jir_const_i64(z, 0))
+                        b.emit(jir_op(JIR_OP_SUB, out, z, ir))
+                        return (true, out, SS_JIR_TY_INT)
+                    elif it == SS_JIR_TY_FLOAT:
+                        val m1 = b.alloc_temp(SS_JIR_TY_FLOAT)
+                        val out = b.alloc_temp(SS_JIR_TY_FLOAT)
+                        b.emit(jir_const_f64_bits(m1, spl_f64_to_bits(-1.0)))
+                        b.emit(jir_op(JIR_OP_FMUL, out, ir, m1))
+                        return (true, out, SS_JIR_TY_FLOAT)
+                    return (false, -1, SS_JIR_TY_NONE)
+                UnaryOp.Not:
+                    val cb = _ss_jir_to_truthy_bool(b, ir, it)
+                    val tb = b.alloc_temp(SS_JIR_TY_BOOL)
+                    val fb = b.alloc_temp(SS_JIR_TY_BOOL)
+                    val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                    b.emit(jir_const_bool(tb, true))
+                    b.emit(jir_const_bool(fb, false))
+                    b.emit(jir_select(out, cb, fb, tb))
+                    return (true, out, SS_JIR_TY_BOOL)
+                UnaryOp.BitNot:
+                    if it != SS_JIR_TY_INT:
+                        return (false, -1, SS_JIR_TY_NONE)
+                    val m1 = b.alloc_temp(SS_JIR_TY_INT)
+                    val out = b.alloc_temp(SS_JIR_TY_INT)
+                    b.emit(jir_const_i64(m1, -1))
+                    b.emit(jir_op(JIR_OP_XOR, out, ir, m1))
+                    return (true, out, SS_JIR_TY_INT)
+                _:
+                    return (false, -1, SS_JIR_TY_NONE)
+        ExprKind.Binary(op, lhs, rhs):
+            match op:
+                BinOp.And:
+                    val (ok_l, lr, lt) = _ss_jir_emit_expr(b, lhs, expected_ret_ty)
+                    if not ok_l: return (false, -1, SS_JIR_TY_NONE)
+                    val lb = _ss_jir_to_truthy_bool(b, lr, lt)
+                    val rhs_b = b.new_block()
+                    val false_b = b.new_block()
+                    val join_b = b.new_block()
+                    val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                    b.finish_block(jir_branch(lb, rhs_b, false_b))
+                    b.switch_to(false_b)
+                    b.emit(jir_const_bool(out, false))
+                    b.finish_block(jir_jump(join_b))
+                    b.switch_to(rhs_b)
+                    val (ok_r, rr, rt) = _ss_jir_emit_expr(b, rhs, expected_ret_ty)
+                    if not ok_r: return (false, -1, SS_JIR_TY_NONE)
+                    val rb = _ss_jir_to_truthy_bool(b, rr, rt)
+                    b.emit(jir_copy(out, rb))
+                    b.finish_block(jir_jump(join_b))
+                    b.switch_to(join_b)
+                    return (true, out, SS_JIR_TY_BOOL)
+                BinOp.Or:
+                    val (ok_l, lr, lt) = _ss_jir_emit_expr(b, lhs, expected_ret_ty)
+                    if not ok_l: return (false, -1, SS_JIR_TY_NONE)
+                    val lb = _ss_jir_to_truthy_bool(b, lr, lt)
+                    val true_b = b.new_block()
+                    val rhs_b = b.new_block()
+                    val join_b = b.new_block()
+                    val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                    b.finish_block(jir_branch(lb, true_b, rhs_b))
+                    b.switch_to(true_b)
+                    b.emit(jir_const_bool(out, true))
+                    b.finish_block(jir_jump(join_b))
+                    b.switch_to(rhs_b)
+                    val (ok_r, rr, rt) = _ss_jir_emit_expr(b, rhs, expected_ret_ty)
+                    if not ok_r: return (false, -1, SS_JIR_TY_NONE)
+                    val rb = _ss_jir_to_truthy_bool(b, rr, rt)
+                    b.emit(jir_copy(out, rb))
+                    b.finish_block(jir_jump(join_b))
+                    b.switch_to(join_b)
+                    return (true, out, SS_JIR_TY_BOOL)
+                _:
+                    val (ok_l, lr, lt) = _ss_jir_emit_expr(b, lhs, expected_ret_ty)
+                    if not ok_l: return (false, -1, SS_JIR_TY_NONE)
+                    val (ok_r, rr, rt) = _ss_jir_emit_expr(b, rhs, expected_ret_ty)
+                    if not ok_r: return (false, -1, SS_JIR_TY_NONE)
+                    return _ss_jir_emit_binop(b, op, lr, lt, rr, rt)
+        ExprKind.If(cond, then_blk, else_opt):
+            val arm = IfArm(cond: cond, then_: then_blk, span: e.span)
+            return _ss_jir_emit_arms_expr(b, [arm], else_opt, expected_ret_ty)
+        ExprKind.IfChain(arms, else_opt):
+            return _ss_jir_emit_arms_expr(b, arms, else_opt, expected_ret_ty)
+        ExprKind.Assign(target, op_opt, rhs):
+            return _ss_jir_emit_assign(b, target, op_opt, rhs, expected_ret_ty)
+        ExprKind.Call(callee, call_args):
+            var cname = ""
+            match callee.kind:
+                ExprKind.Ident(n): cname = n
+                _: return (false, -1, SS_JIR_TY_NONE)
+            if not b.mod_idx_by_name.contains_key(cname):
+                return (false, -1, SS_JIR_TY_NONE)
+            val mod_idx = b.mod_idx_by_name[cname]
+            val p_tys = b.callee_param_tys_by_name[cname]
+            val r_ty = b.callee_ret_ty_by_name[cname]
+            if call_args.len() != p_tys.len():
+                return (false, -1, SS_JIR_TY_NONE)
+            var arg_regs: [i64] = []
+            var ai = 0
+            while ai < call_args.len():
+                val carg = call_args[ai]
+                if carg.has_name:
+                    return (false, -1, SS_JIR_TY_NONE)
+                val (ok_a, ar, at) = _ss_jir_emit_expr(b, carg.value, expected_ret_ty)
+                if not ok_a or at != p_tys[ai]:
+                    return (false, -1, SS_JIR_TY_NONE)
+                arg_regs.push(ar)
+                ai = ai + 1
+            val out = b.alloc_temp(r_ty)
+            b.emit(jir_call(out, mod_idx, arg_regs))
+            return (true, out, r_ty)
+        _:
+            return (false, -1, SS_JIR_TY_NONE)
+
+fn _ss_jir_emit_binop(mut b: _SsJirBuilder, op: BinOp, lr: i64, lt: i64, rr: i64, rt: i64) -> (bool, i64, i64):
+    if lt == SS_JIR_TY_NONE or rt == SS_JIR_TY_NONE:
+        return (false, -1, SS_JIR_TY_NONE)
+    if lt == SS_JIR_TY_BOOL or rt == SS_JIR_TY_BOOL:
+        if lt != rt:
+            return (false, -1, SS_JIR_TY_NONE)
+        match op:
+            BinOp.Eq:
+                val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_EQ, out, lr, rr))
+                return (true, out, SS_JIR_TY_BOOL)
+            BinOp.NotEq:
+                val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_NE, out, lr, rr))
+                return (true, out, SS_JIR_TY_BOOL)
+            _:
+                return (false, -1, SS_JIR_TY_NONE)
+
+    if lt != rt:
+        # Mixed int + float: reject cleanly to preserve exact AST-eval behavior (or promote int if needed)
+        return (false, -1, SS_JIR_TY_NONE)
+
+    if lt == SS_JIR_TY_INT:
+        match op:
+            BinOp.Add:
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_op(JIR_OP_ADD, out, lr, rr))
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.Sub:
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_op(JIR_OP_SUB, out, lr, rr))
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.Mul:
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_op(JIR_OP_MUL, out, lr, rr))
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.Div:
+                # SimpleScript: x / 0 == 0, MIN / -1 deopts
+                val z = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_const_i64(z, 0))
+                val is_z = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_EQ, is_z, rr, z))
+                val z_blk = b.new_block()
+                val nz_blk = b.new_block()
+                val join_blk = b.new_block()
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.finish_block(jir_branch(is_z, z_blk, nz_blk))
+                b.switch_to(z_blk)
+                b.emit(jir_const_i64(out, 0))
+                b.finish_block(jir_jump(join_blk))
+                b.switch_to(nz_blk)
+                b.emit(jir_op(JIR_OP_DIV_S, out, lr, rr))
+                b.finish_block(jir_jump(join_blk))
+                b.switch_to(join_blk)
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.Mod:
+                val z = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_const_i64(z, 0))
+                val is_z = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_EQ, is_z, rr, z))
+                val z_blk = b.new_block()
+                val nz_blk = b.new_block()
+                val join_blk = b.new_block()
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.finish_block(jir_branch(is_z, z_blk, nz_blk))
+                b.switch_to(z_blk)
+                b.emit(jir_const_i64(out, 0))
+                b.finish_block(jir_jump(join_blk))
+                b.switch_to(nz_blk)
+                b.emit(jir_op(JIR_OP_REM_S, out, lr, rr))
+                b.finish_block(jir_jump(join_blk))
+                b.switch_to(join_blk)
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.BitAnd:
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_op(JIR_OP_AND, out, lr, rr))
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.BitOr:
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_op(JIR_OP_OR, out, lr, rr))
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.BitXor:
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_op(JIR_OP_XOR, out, lr, rr))
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.Shl:
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_op(JIR_OP_SHL, out, lr, rr))
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.Shr:
+                val out = b.alloc_temp(SS_JIR_TY_INT)
+                b.emit(jir_op(JIR_OP_SHR_S, out, lr, rr))
+                return (true, out, SS_JIR_TY_INT)
+            BinOp.Eq:
+                val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_EQ, out, lr, rr))
+                return (true, out, SS_JIR_TY_BOOL)
+            BinOp.NotEq:
+                val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_NE, out, lr, rr))
+                return (true, out, SS_JIR_TY_BOOL)
+            BinOp.Lt:
+                val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_LT_S, out, lr, rr))
+                return (true, out, SS_JIR_TY_BOOL)
+            BinOp.LtEq:
+                val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_LE_S, out, lr, rr))
+                return (true, out, SS_JIR_TY_BOOL)
+            BinOp.Gt:
+                val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_GT_S, out, lr, rr))
+                return (true, out, SS_JIR_TY_BOOL)
+            BinOp.GtEq:
+                val out = b.alloc_temp(SS_JIR_TY_BOOL)
+                b.emit(jir_op(JIR_OP_GE_S, out, lr, rr))
+                return (true, out, SS_JIR_TY_BOOL)
+            _:
+                return (false, -1, SS_JIR_TY_NONE)
+
+    # SS_JIR_TY_FLOAT
+    match op:
+        BinOp.Add:
+            val out = b.alloc_temp(SS_JIR_TY_FLOAT)
+            b.emit(jir_op(JIR_OP_FADD, out, lr, rr))
+            return (true, out, SS_JIR_TY_FLOAT)
+        BinOp.Sub:
+            val out = b.alloc_temp(SS_JIR_TY_FLOAT)
+            b.emit(jir_op(JIR_OP_FSUB, out, lr, rr))
+            return (true, out, SS_JIR_TY_FLOAT)
+        BinOp.Mul:
+            val out = b.alloc_temp(SS_JIR_TY_FLOAT)
+            b.emit(jir_op(JIR_OP_FMUL, out, lr, rr))
+            return (true, out, SS_JIR_TY_FLOAT)
+        BinOp.Div:
+            val z = b.alloc_temp(SS_JIR_TY_FLOAT)
+            b.emit(jir_const_f64_bits(z, spl_f64_to_bits(0.0)))
+            val is_z = b.alloc_temp(SS_JIR_TY_BOOL)
+            b.emit(jir_op(JIR_OP_FEQ, is_z, rr, z))
+            val z_blk = b.new_block()
+            val nz_blk = b.new_block()
+            val join_blk = b.new_block()
+            val out = b.alloc_temp(SS_JIR_TY_FLOAT)
+            b.finish_block(jir_branch(is_z, z_blk, nz_blk))
+            b.switch_to(z_blk)
+            b.emit(jir_const_f64_bits(out, spl_f64_to_bits(0.0)))
+            b.finish_block(jir_jump(join_blk))
+            b.switch_to(nz_blk)
+            b.emit(jir_op(JIR_OP_FDIV, out, lr, rr))
+            b.finish_block(jir_jump(join_blk))
+            b.switch_to(join_blk)
+            return (true, out, SS_JIR_TY_FLOAT)
+        BinOp.Eq:
+            val out = b.alloc_temp(SS_JIR_TY_BOOL)
+            b.emit(jir_op(JIR_OP_FEQ, out, lr, rr))
+            return (true, out, SS_JIR_TY_BOOL)
+        BinOp.NotEq:
+            val out = b.alloc_temp(SS_JIR_TY_BOOL)
+            b.emit(jir_op(JIR_OP_FNE, out, lr, rr))
+            return (true, out, SS_JIR_TY_BOOL)
+        BinOp.Lt:
+            val out = b.alloc_temp(SS_JIR_TY_BOOL)
+            b.emit(jir_op(JIR_OP_FLT, out, lr, rr))
+            return (true, out, SS_JIR_TY_BOOL)
+        BinOp.LtEq:
+            val out = b.alloc_temp(SS_JIR_TY_BOOL)
+            b.emit(jir_op(JIR_OP_FLE, out, lr, rr))
+            return (true, out, SS_JIR_TY_BOOL)
+        BinOp.Gt:
+            val out = b.alloc_temp(SS_JIR_TY_BOOL)
+            b.emit(jir_op(JIR_OP_FGT, out, lr, rr))
+            return (true, out, SS_JIR_TY_BOOL)
+        BinOp.GtEq:
+            val out = b.alloc_temp(SS_JIR_TY_BOOL)
+            b.emit(jir_op(JIR_OP_FGE, out, lr, rr))
+            return (true, out, SS_JIR_TY_BOOL)
+        _:
+            return (false, -1, SS_JIR_TY_NONE)
+
+fn _ss_jir_emit_assign(mut b: _SsJirBuilder, target: Expr, op_opt: AssignOp?, rhs: Expr, expected_ret_ty: i64) -> (bool, i64, i64):
+    var name = ""
+    match target.kind:
+        ExprKind.Ident(n): name = n
+        _: return (false, -1, SS_JIR_TY_NONE)
+    val (found, lhs_reg, lhs_ty) = b.lookup_var(name)
+    if not found:
+        return (false, -1, SS_JIR_TY_NONE)
+    val (ok_r, rr, rt) = _ss_jir_emit_expr(b, rhs, expected_ret_ty)
+    if not ok_r:
+        return (false, -1, SS_JIR_TY_NONE)
+    if not op_opt.?:
+        if rt != lhs_ty:
+            return (false, -1, SS_JIR_TY_NONE)
+        b.emit(jir_copy(lhs_reg, rr))
+        return (true, lhs_reg, lhs_ty)
+    val bin_op = match op_opt.unwrap():
+        AssignOp.Add: BinOp.Add
+        AssignOp.Sub: BinOp.Sub
+        AssignOp.Mul: BinOp.Mul
+        AssignOp.Div: BinOp.Div
+        AssignOp.Mod: BinOp.Mod
+    val (ok_b, res_r, res_t) = _ss_jir_emit_binop(b, bin_op, lhs_reg, lhs_ty, rr, rt)
+    if not ok_b or res_t != lhs_ty:
+        return (false, -1, SS_JIR_TY_NONE)
+    b.emit(jir_copy(lhs_reg, res_r))
+    (true, lhs_reg, lhs_ty)
+
+fn _ss_jir_emit_arms_stmt(mut b: _SsJirBuilder, arms: [IfArm], else_opt: Block?, expected_ret_ty: i64) -> bool:
+    if arms.len() == 0:
+        if else_opt.?:
+            b.push_scope()
+            val ok_e = _ss_jir_emit_stmts(b, else_opt.unwrap().stmts, expected_ret_ty)
+            b.pop_scope()
+            if not ok_e: return false
+        b.last_expr_reg = -1
+        b.last_expr_ty = SS_JIR_TY_NONE
+        return true
+
+    val join_b = b.new_block()
+    var all_branches_returned = true
+    var i = 0
+    while i < arms.len():
+        val arm = arms[i]
+        val (ok_c, cr, ct) = _ss_jir_emit_expr(b, arm.cond, expected_ret_ty)
+        if not ok_c: return false
+        val cb = _ss_jir_to_truthy_bool(b, cr, ct)
+        val then_b = b.new_block()
+        val is_last = (i == arms.len() - 1)
+        val false_b = if is_last and not else_opt.?: join_b else: b.new_block()
+        b.finish_block(jir_branch(cb, then_b, false_b))
+
+        b.switch_to(then_b)
+        b.push_scope()
+        val ok_t = _ss_jir_emit_stmts(b, arm.then_.stmts, expected_ret_ty)
+        b.pop_scope()
+        if not ok_t: return false
+        val t_ended = b.all_returned
+        b.all_returned = false
+        if not t_ended:
+            all_branches_returned = false
+            b.finish_block(jir_jump(join_b))
+
+        b.switch_to(false_b)
+        i = i + 1
+
+    if else_opt.?:
+        b.push_scope()
+        val ok_e = _ss_jir_emit_stmts(b, else_opt.unwrap().stmts, expected_ret_ty)
+        b.pop_scope()
+        if not ok_e: return false
+        val e_ended = b.all_returned
+        b.all_returned = false
+        if not e_ended:
+            all_branches_returned = false
+            b.finish_block(jir_jump(join_b))
+    else:
+        all_branches_returned = false
+
+    if all_branches_returned:
+        b.all_returned = true
+        return true
+    b.switch_to(join_b)
+    b.last_expr_reg = -1
+    b.last_expr_ty = SS_JIR_TY_NONE
+    true
+
+fn _ss_jir_emit_stmt(mut b: _SsJirBuilder, st: Stmt, expected_ret_ty: i64) -> bool:
+    match st.kind:
+        StmtKind.Expr(e):
+            match e.kind:
+                ExprKind.If(cond, tblk, eblk_opt):
+                    val arms = [IfArm(cond: cond, then_: tblk, span: e.span)]
+                    val (ok_v, vr, vt) = _ss_jir_emit_arms_value(b, arms, eblk_opt, expected_ret_ty)
+                    if ok_v:
+                        b.last_expr_reg = vr
+                        b.last_expr_ty = vt
+                        return true
+                    return _ss_jir_emit_arms_stmt(b, arms, eblk_opt, expected_ret_ty)
+                ExprKind.IfChain(arms, eblk_opt):
+                    val (ok_v, vr, vt) = _ss_jir_emit_arms_value(b, arms, eblk_opt, expected_ret_ty)
+                    if ok_v:
+                        b.last_expr_reg = vr
+                        b.last_expr_ty = vt
+                        return true
+                    return _ss_jir_emit_arms_stmt(b, arms, eblk_opt, expected_ret_ty)
+                ExprKind.Block(blk):
+                    b.push_scope()
+                    val ok_b = _ss_jir_emit_stmts(b, blk.stmts, expected_ret_ty)
+                    b.pop_scope()
+                    return ok_b
+                _:
+                    val (ok_e, er, et) = _ss_jir_emit_expr(b, e, expected_ret_ty)
+                    if not ok_e: return false
+                    b.last_expr_reg = er
+                    b.last_expr_ty = et
+                    return true
+        StmtKind.Val(name, _, e):
+            val (ok_e, er, et) = _ss_jir_emit_expr(b, e, expected_ret_ty)
+            if not ok_e or et == SS_JIR_TY_NONE: return false
+            val slot = b.define_var(name, et)
+            b.emit(jir_copy(slot, er))
+            b.last_expr_reg = -1
+            b.last_expr_ty = SS_JIR_TY_NONE
+            return true
+        StmtKind.Var(name, _, oe):
+            if not oe.?: return false
+            val (ok_e, er, et) = _ss_jir_emit_expr(b, oe.unwrap(), expected_ret_ty)
+            if not ok_e or et == SS_JIR_TY_NONE: return false
+            val slot = b.define_var(name, et)
+            b.emit(jir_copy(slot, er))
+            b.last_expr_reg = -1
+            b.last_expr_ty = SS_JIR_TY_NONE
+            return true
+        StmtKind.Assign(target, op_opt, rhs):
+            val (ok_a, _, _) = _ss_jir_emit_assign(b, target, op_opt, rhs, expected_ret_ty)
+            b.last_expr_reg = -1
+            b.last_expr_ty = SS_JIR_TY_NONE
+            return ok_a
+        StmtKind.Return(oe):
+            if not oe.?: return false
+            val (ok_r, rr, rt) = _ss_jir_emit_expr(b, oe.unwrap(), expected_ret_ty)
+            if not ok_r or rt != expected_ret_ty: return false
+            b.finish_block(jir_ret(rr))
+            b.all_returned = true
+            return true
+        StmtKind.While(cond, body):
+            val head_b = b.new_block()
+            val body_b = b.new_block()
+            val exit_b = b.new_block()
+            b.finish_block(jir_jump(head_b))
+
+            b.switch_to(head_b)
+            val (ok_c, cr, ct) = _ss_jir_emit_expr(b, cond, expected_ret_ty)
+            if not ok_c: return false
+            val cb = _ss_jir_to_truthy_bool(b, cr, ct)
+            b.finish_block(jir_branch(cb, body_b, exit_b))
+
+            b.switch_to(body_b)
+            b.loops.push(_SsLoopTargets(break_block: exit_b, continue_block: head_b))
+            b.push_scope()
+            val ok_body = _ss_jir_emit_stmts(b, body.stmts, expected_ret_ty)
+            b.pop_scope()
+            b.loops.pop()
+            if not ok_body: return false
+            val body_ended = b.all_returned
+            b.all_returned = false
+            if not body_ended:
+                b.finish_block(jir_jump(head_b))
+
+            b.switch_to(exit_b)
+            b.last_expr_reg = -1
+            b.last_expr_ty = SS_JIR_TY_NONE
+            return true
+        StmtKind.For(var_name, iter_expr, body):
+            match iter_expr.kind:
+                ExprKind.Range(s_opt, e_opt, inclusive, step_opt):
+                    if step_opt.?: return false
+                    val sr = if s_opt.?:
+                        val (ok_s, sreg, sty) = _ss_jir_emit_expr(b, s_opt.unwrap(), expected_ret_ty)
+                        if not ok_s or sty != SS_JIR_TY_INT: return false
+                        sreg
+                    else:
+                        val z = b.alloc_temp(SS_JIR_TY_INT)
+                        b.emit(jir_const_i64(z, 0))
+                        z
+                    val er = if e_opt.?:
+                        val (ok_e, ereg, ety) = _ss_jir_emit_expr(b, e_opt.unwrap(), expected_ret_ty)
+                        if not ok_e or ety != SS_JIR_TY_INT: return false
+                        ereg
+                    else:
+                        val z = b.alloc_temp(SS_JIR_TY_INT)
+                        b.emit(jir_copy(z, sr))
+                        z
+                    val ivar = b.define_var(var_name, SS_JIR_TY_INT)
+                    b.emit(jir_copy(ivar, sr))
+                    val head_b = b.new_block()
+                    val body_b = b.new_block()
+                    val step_b = b.new_block()
+                    val exit_b = b.new_block()
+                    b.finish_block(jir_jump(head_b))
+
+                    b.switch_to(head_b)
+                    val cond_b = b.alloc_temp(SS_JIR_TY_BOOL)
+                    val cmp_op = if inclusive: JIR_OP_LE_S else: JIR_OP_LT_S
+                    b.emit(jir_op(cmp_op, cond_b, ivar, er))
+                    b.finish_block(jir_branch(cond_b, body_b, exit_b))
+
+                    b.switch_to(body_b)
+                    b.loops.push(_SsLoopTargets(break_block: exit_b, continue_block: step_b))
+                    b.push_scope()
+                    val ok_body = _ss_jir_emit_stmts(b, body.stmts, expected_ret_ty)
+                    b.pop_scope()
+                    b.loops.pop()
+                    if not ok_body: return false
+                    val body_ended = b.all_returned
+                    b.all_returned = false
+                    if not body_ended:
+                        b.finish_block(jir_jump(step_b))
+
+                    b.switch_to(step_b)
+                    val one_r = b.alloc_temp(SS_JIR_TY_INT)
+                    b.emit(jir_const_i64(one_r, 1))
+                    b.emit(jir_op(JIR_OP_ADD, ivar, ivar, one_r))
+                    b.finish_block(jir_jump(head_b))
+
+                    b.switch_to(exit_b)
+                    b.last_expr_reg = -1
+                    b.last_expr_ty = SS_JIR_TY_NONE
+                    return true
+                _:
+                    return false
+        StmtKind.Break(lbl_opt):
+            if lbl_opt.? or b.loops.len() == 0: return false
+            b.finish_block(jir_jump(b.loops[b.loops.len() - 1].break_block))
+            b.all_returned = true
+            return true
+        StmtKind.Continue(lbl_opt):
+            if lbl_opt.? or b.loops.len() == 0: return false
+            b.finish_block(jir_jump(b.loops[b.loops.len() - 1].continue_block))
+            b.all_returned = true
+            return true
+        _:
+            return false
+
+fn _ss_jir_emit_arms_value(mut b: _SsJirBuilder, arms: [IfArm], else_opt: Block?, expected_ret_ty: i64) -> (bool, i64, i64):
+    if arms.len() == 0 or not else_opt.?:
+        return (false, -1, SS_JIR_TY_NONE)
+    val val_ty = _ss_jir_infer_arms_value_ty(
+        arms,
+        else_opt,
+        b.current_env_tys(),
+        b.callee_ret_ty_by_name,
+        b.callee_param_tys_by_name
+    )
+    if val_ty == SS_JIR_TY_NONE:
+        return (false, -1, SS_JIR_TY_NONE)
+    val out = b.alloc_temp(val_ty)
+    val join_b = b.new_block()
+    var i = 0
+    while i < arms.len():
+        val arm = arms[i]
+        val (ok_c, cr, ct) = _ss_jir_emit_expr(b, arm.cond, expected_ret_ty)
+        if not ok_c: return (false, -1, SS_JIR_TY_NONE)
+        val cb = _ss_jir_to_truthy_bool(b, cr, ct)
+        val then_b = b.new_block()
+        val false_b = b.new_block()
+        b.finish_block(jir_branch(cb, then_b, false_b))
+
+        b.switch_to(then_b)
+        b.push_scope()
+        b.last_expr_reg = -1
+        b.last_expr_ty = SS_JIR_TY_NONE
+        val ok_t = _ss_jir_emit_stmts(b, arm.then_.stmts, expected_ret_ty)
+        val t_reg = b.last_expr_reg
+        val t_ty = b.last_expr_ty
+        b.pop_scope()
+        if not ok_t or b.all_returned or t_reg < 0 or t_ty != val_ty:
+            b.all_returned = false
+            return (false, -1, SS_JIR_TY_NONE)
+        b.emit(jir_copy(out, t_reg))
+        b.finish_block(jir_jump(join_b))
+
+        b.switch_to(false_b)
+        i = i + 1
+
+    b.push_scope()
+    b.last_expr_reg = -1
+    b.last_expr_ty = SS_JIR_TY_NONE
+    val ok_e = _ss_jir_emit_stmts(b, else_opt.unwrap().stmts, expected_ret_ty)
+    val e_reg = b.last_expr_reg
+    val e_ty = b.last_expr_ty
+    b.pop_scope()
+    if not ok_e or b.all_returned or e_reg < 0 or e_ty != val_ty:
+        b.all_returned = false
+        return (false, -1, SS_JIR_TY_NONE)
+    b.emit(jir_copy(out, e_reg))
+    b.finish_block(jir_jump(join_b))
+
+    b.switch_to(join_b)
+    (true, out, val_ty)
+
+fn _ss_jir_emit_arms_expr(mut b: _SsJirBuilder, arms: [IfArm], else_opt: Block?, expected_ret_ty: i64) -> (bool, i64, i64):
+    val (ok_v, vr, vt) = _ss_jir_emit_arms_value(b, arms, else_opt, expected_ret_ty)
+    if ok_v:
+        return (true, vr, vt)
+    val ok_s = _ss_jir_emit_arms_stmt(b, arms, else_opt, expected_ret_ty)
+    (ok_s, -1, SS_JIR_TY_NONE)
+
+fn _ss_jir_emit_stmts(mut b: _SsJirBuilder, stmts: [Stmt], expected_ret_ty: i64) -> bool:
+    for st in stmts:
+        if b.all_returned:
+            return true
+        if not _ss_jir_emit_stmt(b, st, expected_ret_ty):
+            return false
+    true
+
+fn _ss_jir_infer_stmt_list(
+    stmts: [Stmt],
+    env_tys: Dict<text, i64>,
+    fn_ret_tys: Dict<text, i64>,
+    fn_param_tys: Dict<text, [i64]>,
+    out_ret_ty: [i64]
+) -> bool:
+    for st in stmts:
+        match st.kind:
+            StmtKind.Expr(e):
+                val et = _ss_jir_infer_expr_ty(e, env_tys, fn_ret_tys, fn_param_tys)
+                if et == SS_JIR_TY_NONE:
+                    match e.kind:
+                        ExprKind.If(cond, tb, eb_opt):
+                            if _ss_jir_infer_expr_ty(cond, env_tys, fn_ret_tys, fn_param_tys) == SS_JIR_TY_NONE:
+                                return false
+                            var tb_tys = _ss_jir_clone_tys(env_tys)
+                            if not _ss_jir_infer_stmt_list(tb.stmts, tb_tys, fn_ret_tys, fn_param_tys, out_ret_ty):
+                                return false
+                            if eb_opt.?:
+                                var eb_tys = _ss_jir_clone_tys(env_tys)
+                                if not _ss_jir_infer_stmt_list(eb_opt.unwrap().stmts, eb_tys, fn_ret_tys, fn_param_tys, out_ret_ty):
+                                    return false
+                        ExprKind.IfChain(arms, eb_opt):
+                            for arm in arms:
+                                if _ss_jir_infer_expr_ty(arm.cond, env_tys, fn_ret_tys, fn_param_tys) == SS_JIR_TY_NONE:
+                                    return false
+                                var arm_tys = _ss_jir_clone_tys(env_tys)
+                                if not _ss_jir_infer_stmt_list(arm.then_.stmts, arm_tys, fn_ret_tys, fn_param_tys, out_ret_ty):
+                                    return false
+                            if eb_opt.?:
+                                var eb_tys = _ss_jir_clone_tys(env_tys)
+                                if not _ss_jir_infer_stmt_list(eb_opt.unwrap().stmts, eb_tys, fn_ret_tys, fn_param_tys, out_ret_ty):
+                                    return false
+                        ExprKind.Block(blk):
+                            var blk_tys = _ss_jir_clone_tys(env_tys)
+                            if not _ss_jir_infer_stmt_list(blk.stmts, blk_tys, fn_ret_tys, fn_param_tys, out_ret_ty):
+                                return false
+                        _: return false
+            StmtKind.Val(name, _, e):
+                val et = _ss_jir_infer_expr_ty(e, env_tys, fn_ret_tys, fn_param_tys)
+                if et == SS_JIR_TY_NONE: return false
+                env_tys[name] = et
+            StmtKind.Var(name, _, oe):
+                if not oe.?: return false
+                val et = _ss_jir_infer_expr_ty(oe.unwrap(), env_tys, fn_ret_tys, fn_param_tys)
+                if et == SS_JIR_TY_NONE: return false
+                env_tys[name] = et
+            StmtKind.Assign(target, op_opt, rhs):
+                if _ss_jir_infer_assign_ty(target, op_opt, rhs, env_tys, fn_ret_tys, fn_param_tys) == SS_JIR_TY_NONE:
+                    return false
+            StmtKind.Return(oe):
+                if not oe.?: return false
+                val rt = _ss_jir_infer_expr_ty(oe.unwrap(), env_tys, fn_ret_tys, fn_param_tys)
+                if rt == SS_JIR_TY_NONE: return false
+                if out_ret_ty[0] == SS_JIR_TY_NONE:
+                    out_ret_ty[0] = rt
+                elif out_ret_ty[0] != rt:
+                    return false
+            StmtKind.While(cond, body):
+                val ct = _ss_jir_infer_expr_ty(cond, env_tys, fn_ret_tys, fn_param_tys)
+                if ct == SS_JIR_TY_NONE: return false
+                if not _ss_jir_infer_stmt_list(body.stmts, env_tys, fn_ret_tys, fn_param_tys, out_ret_ty):
+                    return false
+            StmtKind.For(vname, iter_e, body):
+                match iter_e.kind:
+                    ExprKind.Range(s_o, e_o, _, st_o):
+                        if st_o.?: return false
+                        if s_o.? and _ss_jir_infer_expr_ty(s_o.unwrap(), env_tys, fn_ret_tys, fn_param_tys) != SS_JIR_TY_INT: return false
+                        if e_o.? and _ss_jir_infer_expr_ty(e_o.unwrap(), env_tys, fn_ret_tys, fn_param_tys) != SS_JIR_TY_INT: return false
+                        env_tys[vname] = SS_JIR_TY_INT
+                        if not _ss_jir_infer_stmt_list(body.stmts, env_tys, fn_ret_tys, fn_param_tys, out_ret_ty):
+                            return false
+                    _: return false
+            StmtKind.Break(l):
+                if l.?: return false
+            StmtKind.Continue(l):
+                if l.?: return false
+            _:
+                return false
+    true
+
+fn _ss_jir_infer_value_block_ty(
+    blk: Block,
+    env_tys: Dict<text, i64>,
+    fn_ret_tys: Dict<text, i64>,
+    fn_param_tys: Dict<text, [i64]>
+) -> i64:
+    if blk.stmts.len() == 0:
+        return SS_JIR_TY_NONE
+    var local_tys = _ss_jir_clone_tys(env_tys)
+    if blk.stmts.len() > 1:
+        var prefix: [Stmt] = []
+        var pi = 0
+        while pi < blk.stmts.len() - 1:
+            prefix.push(blk.stmts[pi])
+            pi = pi + 1
+        var dummy_ret: [i64] = [SS_JIR_TY_NONE]
+        if not _ss_jir_infer_stmt_list(prefix, local_tys, fn_ret_tys, fn_param_tys, dummy_ret):
+            return SS_JIR_TY_NONE
+        if dummy_ret[0] != SS_JIR_TY_NONE:
+            return SS_JIR_TY_NONE
+    match blk.stmts[blk.stmts.len() - 1].kind:
+        StmtKind.Expr(ex):
+            _ss_jir_infer_expr_ty(ex, local_tys, fn_ret_tys, fn_param_tys)
+        _:
+            SS_JIR_TY_NONE
+
+fn _ss_jir_infer_arms_value_ty(
+    arms: [IfArm],
+    else_opt: Block?,
+    env_tys: Dict<text, i64>,
+    fn_ret_tys: Dict<text, i64>,
+    fn_param_tys: Dict<text, [i64]>
+) -> i64:
+    if arms.len() == 0 or not else_opt.?:
+        return SS_JIR_TY_NONE
+    val base_ty = _ss_jir_infer_value_block_ty(else_opt.unwrap(), env_tys, fn_ret_tys, fn_param_tys)
+    if base_ty == SS_JIR_TY_NONE:
+        return SS_JIR_TY_NONE
+    for arm in arms:
+        val ct = _ss_jir_infer_expr_ty(arm.cond, env_tys, fn_ret_tys, fn_param_tys)
+        if ct == SS_JIR_TY_NONE:
+            return SS_JIR_TY_NONE
+        val at = _ss_jir_infer_value_block_ty(arm.then_, env_tys, fn_ret_tys, fn_param_tys)
+        if at != base_ty:
+            return SS_JIR_TY_NONE
+    base_ty
+
+fn _ss_jir_infer_assign_ty(
+    target: Expr,
+    op_opt: AssignOp?,
+    rhs: Expr,
+    env_tys: Dict<text, i64>,
+    fn_ret_tys: Dict<text, i64>,
+    fn_param_tys: Dict<text, [i64]>
+) -> i64:
+    match target.kind:
+        ExprKind.Ident(vname):
+            if not env_tys.contains_key(vname): return SS_JIR_TY_NONE
+            val lt = env_tys[vname]
+            val rt = _ss_jir_infer_expr_ty(rhs, env_tys, fn_ret_tys, fn_param_tys)
+            if rt != lt: return SS_JIR_TY_NONE
+            if op_opt.?:
+                match op_opt.unwrap():
+                    AssignOp.Mod:
+                        if lt != SS_JIR_TY_INT: return SS_JIR_TY_NONE
+                    AssignOp.Add | AssignOp.Sub | AssignOp.Mul | AssignOp.Div:
+                        if lt != SS_JIR_TY_INT and lt != SS_JIR_TY_FLOAT: return SS_JIR_TY_NONE
+            lt
+        _: SS_JIR_TY_NONE
+
+fn _ss_jir_infer_expr_ty(
+    e: Expr,
+    env_tys: Dict<text, i64>,
+    fn_ret_tys: Dict<text, i64>,
+    fn_param_tys: Dict<text, [i64]>
+) -> i64:
+    match e.kind:
+        ExprKind.IntLit(_): SS_JIR_TY_INT
+        ExprKind.FloatLit(_): SS_JIR_TY_FLOAT
+        ExprKind.BoolLit(_): SS_JIR_TY_BOOL
+        ExprKind.Ident(name): env_tys[name] ?? SS_JIR_TY_NONE
+        ExprKind.Unary(op, inner):
+            val it = _ss_jir_infer_expr_ty(inner, env_tys, fn_ret_tys, fn_param_tys)
+            if it == SS_JIR_TY_NONE: return SS_JIR_TY_NONE
+            match op:
+                UnaryOp.Not: SS_JIR_TY_BOOL
+                UnaryOp.Neg: if it == SS_JIR_TY_INT or it == SS_JIR_TY_FLOAT: it else: SS_JIR_TY_NONE
+                UnaryOp.BitNot: if it == SS_JIR_TY_INT: SS_JIR_TY_INT else: SS_JIR_TY_NONE
+                _: SS_JIR_TY_NONE
+        ExprKind.Binary(op, lhs, rhs):
+            val lt = _ss_jir_infer_expr_ty(lhs, env_tys, fn_ret_tys, fn_param_tys)
+            val rt = _ss_jir_infer_expr_ty(rhs, env_tys, fn_ret_tys, fn_param_tys)
+            if lt == SS_JIR_TY_NONE or rt == SS_JIR_TY_NONE: return SS_JIR_TY_NONE
+            match op:
+                BinOp.And | BinOp.Or: SS_JIR_TY_BOOL
+                BinOp.Eq | BinOp.NotEq:
+                    if lt == rt: SS_JIR_TY_BOOL else: SS_JIR_TY_NONE
+                BinOp.Lt | BinOp.LtEq | BinOp.Gt | BinOp.GtEq:
+                    if lt == rt and (lt == SS_JIR_TY_INT or lt == SS_JIR_TY_FLOAT): SS_JIR_TY_BOOL else: SS_JIR_TY_NONE
+                BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div:
+                    if lt == rt and (lt == SS_JIR_TY_INT or lt == SS_JIR_TY_FLOAT): lt else: SS_JIR_TY_NONE
+                BinOp.Mod | BinOp.BitAnd | BinOp.BitOr | BinOp.BitXor | BinOp.Shl | BinOp.Shr:
+                    if lt == SS_JIR_TY_INT and rt == SS_JIR_TY_INT: SS_JIR_TY_INT else: SS_JIR_TY_NONE
+                _: SS_JIR_TY_NONE
+        ExprKind.If(cond, tb, eb_opt):
+            val ct = _ss_jir_infer_expr_ty(cond, env_tys, fn_ret_tys, fn_param_tys)
+            if ct == SS_JIR_TY_NONE or not eb_opt.?: return SS_JIR_TY_NONE
+            val t1 = _ss_jir_infer_value_block_ty(tb, env_tys, fn_ret_tys, fn_param_tys)
+            val t2 = _ss_jir_infer_value_block_ty(eb_opt.unwrap(), env_tys, fn_ret_tys, fn_param_tys)
+            if t1 != SS_JIR_TY_NONE and t1 == t2: t1 else: SS_JIR_TY_NONE
+        ExprKind.IfChain(arms, eb_opt):
+            _ss_jir_infer_arms_value_ty(arms, eb_opt, env_tys, fn_ret_tys, fn_param_tys)
+        ExprKind.Assign(target, op_opt, rhs):
+            _ss_jir_infer_assign_ty(target, op_opt, rhs, env_tys, fn_ret_tys, fn_param_tys)
+        ExprKind.Call(callee, call_args):
+            match callee.kind:
+                ExprKind.Ident(cname):
+                    if env_tys.contains_key(cname): return SS_JIR_TY_NONE
+                    if not fn_ret_tys.contains_key(cname): return SS_JIR_TY_NONE
+                    val pt = fn_param_tys[cname]
+                    if call_args.len() != pt.len(): return SS_JIR_TY_NONE
+                    fn_ret_tys[cname]
+                _: SS_JIR_TY_NONE
+        _: SS_JIR_TY_NONE
+
+fn _ss_jir_collect_calls_in_expr(e: Expr, out_names: [text]):
+    match e.kind:
+        ExprKind.Unary(_, i): _ss_jir_collect_calls_in_expr(i, out_names)
+        ExprKind.Binary(_, l, r):
+            _ss_jir_collect_calls_in_expr(l, out_names)
+            _ss_jir_collect_calls_in_expr(r, out_names)
+        ExprKind.If(c, tb, eb):
+            _ss_jir_collect_calls_in_expr(c, out_names)
+            _ss_jir_collect_calls_in_stmts(tb.stmts, out_names)
+            if eb.?: _ss_jir_collect_calls_in_stmts(eb.unwrap().stmts, out_names)
+        ExprKind.IfChain(arms, eb):
+            for arm in arms:
+                _ss_jir_collect_calls_in_expr(arm.cond, out_names)
+                _ss_jir_collect_calls_in_stmts(arm.then_.stmts, out_names)
+            if eb.?: _ss_jir_collect_calls_in_stmts(eb.unwrap().stmts, out_names)
+        ExprKind.Block(blk):
+            _ss_jir_collect_calls_in_stmts(blk.stmts, out_names)
+        ExprKind.Assign(_, _, rhs): _ss_jir_collect_calls_in_expr(rhs, out_names)
+        ExprKind.Call(callee, args):
+            match callee.kind:
+                ExprKind.Ident(n):
+                    if not out_names.contains(n): out_names.push(n)
+                _: pass_dn
+            for a in args: _ss_jir_collect_calls_in_expr(a.value, out_names)
+        _: pass_dn
+
+fn _ss_jir_collect_calls_in_stmts(stmts: [Stmt], out_names: [text]):
+    for st in stmts:
+        match st.kind:
+            StmtKind.Expr(e): _ss_jir_collect_calls_in_expr(e, out_names)
+            StmtKind.Val(_, _, e): _ss_jir_collect_calls_in_expr(e, out_names)
+            StmtKind.Var(_, _, oe):
+                if oe.?: _ss_jir_collect_calls_in_expr(oe.unwrap(), out_names)
+            StmtKind.Assign(_, _, rhs): _ss_jir_collect_calls_in_expr(rhs, out_names)
+            StmtKind.While(c, b):
+                _ss_jir_collect_calls_in_expr(c, out_names)
+                _ss_jir_collect_calls_in_stmts(b.stmts, out_names)
+            StmtKind.For(_, it, b):
+                match it.kind:
+                    ExprKind.Range(s_o, e_o, _, _):
+                        if s_o.?: _ss_jir_collect_calls_in_expr(s_o.unwrap(), out_names)
+                        if e_o.?: _ss_jir_collect_calls_in_expr(e_o.unwrap(), out_names)
+                    _: pass_dn
+                _ss_jir_collect_calls_in_stmts(b.stmts, out_names)
+            StmtKind.Return(oe):
+                if oe.?: _ss_jir_collect_calls_in_expr(oe.unwrap(), out_names)
+            _: pass_dn
+
+fn _ss_jir_infer_arg_tys(args_kinds: [text], param_count: i64) -> (bool, [i64]):
+    if args_kinds.len() < param_count or param_count > JIR_MAX_CALL_ARGS:
+        return (false, [])
+    var ptys: [i64] = []
+    var i = 0
+    while i < param_count:
+        val k = args_kinds[i]
+        if k == "int": ptys.push(SS_JIR_TY_INT)
+        elif k == "float": ptys.push(SS_JIR_TY_FLOAT)
+        elif k == "bool": ptys.push(SS_JIR_TY_BOOL)
+        else: return (false, [])
+        i = i + 1
+    (true, ptys)
+
+fn _ss_jir_compile_group_impl(
+    mut state: SimpleScriptJirState,
+    use_custom_slot: bool,
+    custom_entry_slot: i64,
+    entry_idx: i64,
+    fn_descs: [SsJirFnDesc],
+    fn_index: Dict<text, i64>,
+    entry_param_tys: [i64],
+    steps_budget: i64
+) -> (bool, i64):
+    if entry_idx < 0 or entry_idx >= fn_descs.len():
+        return (false, SS_JIR_TY_NONE)
+    val reject_slot = if use_custom_slot: custom_entry_slot else: _ss_jir_fn_slot(entry_idx)
+    val entry_f = fn_descs[entry_idx]
+    if entry_f.closure_env_id >= 0 or not entry_f.has_ast or entry_f.params.len() > JIR_MAX_CALL_ARGS:
+        state.coordinator.mark_rejected(reject_slot, "ineligible")
+        return (false, SS_JIR_TY_NONE)
+
+    # Collect transitive call closure
+    var group_indices: [i64] = [entry_idx]
+    var qi = 0
+    while qi < group_indices.len():
+        if group_indices.len() > SS_JIR_MAX_GROUP_FNS:
+            state.coordinator.mark_rejected(reject_slot, "group-too-large")
+            return (false, SS_JIR_TY_NONE)
+        val fi = group_indices[qi]
+        val fd = fn_descs[fi]
+        if fd.closure_env_id >= 0 or not fd.has_ast or fd.params.len() > JIR_MAX_CALL_ARGS:
+            state.coordinator.mark_rejected(reject_slot, "callee-ineligible")
+            return (false, SS_JIR_TY_NONE)
+        var cnames: [text] = []
+        if fd.body_expr.?: _ss_jir_collect_calls_in_expr(fd.body_expr.unwrap(), cnames)
+        else: _ss_jir_collect_calls_in_stmts(fd.body_stmts, cnames)
+        for cname in cnames:
+            if not fn_index.contains_key(cname):
+                state.coordinator.mark_rejected(reject_slot, "external-call:{cname}")
+                return (false, SS_JIR_TY_NONE)
+            val cid = fn_index[cname]
+            if not group_indices.contains(cid):
+                group_indices.push(cid)
+        qi = qi + 1
+
+    # Infer parameter & return types across the closure
+    var param_tys_by_name: Dict<text, [i64]> = {}
+    var ret_ty_by_name: Dict<text, i64> = {}
+    var mod_idx_by_name: Dict<text, i64> = {}
+    var gi = 0
+    while gi < group_indices.len():
+        val fi = group_indices[gi]
+        val fd = fn_descs[fi]
+        mod_idx_by_name[fd.name] = gi
+        if gi == 0:
+            param_tys_by_name[fd.name] = entry_param_tys
+        else:
+            # Sibling default parameter type matches integer fast-path
+            var pt: [i64] = []
+            for _p in fd.params: pt.push(SS_JIR_TY_INT)
+            param_tys_by_name[fd.name] = pt
+        ret_ty_by_name[fd.name] = SS_JIR_TY_INT
+        gi = gi + 1
+
+    # 2 passes so recursive/sibling return types stabilize
+    var pass_n = 0
+    while pass_n < 2:
+        gi = 0
+        while gi < group_indices.len():
+            val fi = group_indices[gi]
+            val fd = fn_descs[fi]
+            var env_tys: Dict<text, i64> = {}
+            val ptys = param_tys_by_name[fd.name]
+            var pi = 0
+            while pi < fd.params.len():
+                env_tys[fd.params[pi]] = ptys[pi]
+                pi = pi + 1
+            var out_rt: [i64] = [SS_JIR_TY_NONE]
+            if fd.body_expr.?:
+                val ert = _ss_jir_infer_expr_ty(fd.body_expr.unwrap(), env_tys, ret_ty_by_name, param_tys_by_name)
+                if ert == SS_JIR_TY_NONE:
+                    state.coordinator.mark_rejected(reject_slot, "expr-ty-rejected")
+                    return (false, SS_JIR_TY_NONE)
+                out_rt[0] = ert
+            else:
+                if not _ss_jir_infer_stmt_list(fd.body_stmts, env_tys, ret_ty_by_name, param_tys_by_name, out_rt):
+                    state.coordinator.mark_rejected(reject_slot, "stmt-ty-rejected")
+                    return (false, SS_JIR_TY_NONE)
+                if out_rt[0] == SS_JIR_TY_NONE:
+                    # Check tail Expr statement
+                    if fd.body_stmts.len() > 0:
+                        match fd.body_stmts[fd.body_stmts.len() - 1].kind:
+                            StmtKind.Expr(te):
+                                val trt = _ss_jir_infer_expr_ty(te, env_tys, ret_ty_by_name, param_tys_by_name)
+                                if trt == SS_JIR_TY_NONE:
+                                    state.coordinator.mark_rejected(reject_slot, "no-ret-ty")
+                                    return (false, SS_JIR_TY_NONE)
+                                out_rt[0] = trt
+                            _:
+                                state.coordinator.mark_rejected(reject_slot, "no-ret-ty")
+                                return (false, SS_JIR_TY_NONE)
+                    else:
+                        state.coordinator.mark_rejected(reject_slot, "empty-fn")
+                        return (false, SS_JIR_TY_NONE)
+            ret_ty_by_name[fd.name] = out_rt[0]
+            gi = gi + 1
+        pass_n = pass_n + 1
+
+    # Lower all functions in group_indices to JirFunction
+    var signatures: [JirSignature] = []
+    var jir_funcs: [JirFunction] = []
+    var pub_ids: [i64] = []
+    var pub_mod_indices: [i64] = []
+    var dep_names: [text] = []
+    var dep_indices: [i64] = []
+
+    gi = 0
+    while gi < group_indices.len():
+        val fi = group_indices[gi]
+        val fd = fn_descs[fi]
+        dep_names.push(fd.name)
+        dep_indices.push(fi)
+        val ptys = param_tys_by_name[fd.name]
+        val rty = ret_ty_by_name[fd.name]
+        var j_ptys: [i64] = []
+        for pt in ptys: j_ptys.push(_ss_jir_type_to_jir(pt))
+        val sig_idx = signatures.len()
+        signatures.push(JirSignature(params: j_ptys, result: _ss_jir_type_to_jir(rty)))
+
+        var b = _SsJirBuilder.create(fd.params, ptys, mod_idx_by_name, ret_ty_by_name, param_tys_by_name)
+        if fd.body_expr.?:
+            val (ok_e, er, et) = _ss_jir_emit_expr(b, fd.body_expr.unwrap(), rty)
+            if not ok_e or et != rty:
+                state.coordinator.mark_rejected(reject_slot, "lower-body-expr")
+                return (false, SS_JIR_TY_NONE)
+            b.finish_block(jir_ret(er))
+        else:
+            if not _ss_jir_emit_stmts(b, fd.body_stmts, rty):
+                state.coordinator.mark_rejected(reject_slot, "lower-body-stmts")
+                return (false, SS_JIR_TY_NONE)
+            if not b.all_returned:
+                if b.last_expr_reg >= 0 and b.last_expr_ty == rty:
+                    b.finish_block(jir_ret(b.last_expr_reg))
+                else:
+                    state.coordinator.mark_rejected(reject_slot, "fallthrough-without-return")
+                    return (false, SS_JIR_TY_NONE)
+
+        jir_funcs.push(JirFunction(
+            signature: sig_idx,
+            locals: b.locals,
+            blocks: b.blocks,
+            entry_counter: true
+        ))
+        if use_custom_slot:
+            if gi == 0:
+                pub_ids.push(custom_entry_slot)
+                pub_mod_indices.push(0)
+        else:
+            val slot_id = _ss_jir_fn_slot(fi)
+            if not state.coordinator.is_registered(slot_id):
+                state.coordinator.register_fn(slot_id, "ss_fn_{fd.name}", ((fi + 1) * 97) as u64, fd.params.len(), true, fd.body_stmts.len() + 1)
+            pub_ids.push(slot_id)
+            pub_mod_indices.push(gi)
+        gi = gi + 1
+
+    val module = JirModule(
+        language: 2, # ExecLanguage.SimpleScript
+        semantic_version: JIR_VERSION,
+        target_id: 5,
+        host_abi_id: 1,
+        signatures: signatures,
+        functions: jir_funcs
+    )
+    if not state.coordinator.compile_and_publish(pub_ids, pub_mod_indices, 1, module, steps_budget, 0):
+        return (false, SS_JIR_TY_NONE)
+
+    if not use_custom_slot:
+        gi = 0
+        while gi < group_indices.len():
+            val fi = group_indices[gi]
+            val fd = fn_descs[fi]
+            while state.fn_to_meta.len() <= fi:
+                state.fn_to_meta.push(-1)
+            val m_idx = state.metas.len()
+            state.metas.push(SsJirMeta(
+                fn_idx: fi,
+                ret_ty: ret_ty_by_name[fd.name],
+                param_tys: param_tys_by_name[fd.name],
+                dep_names: dep_names,
+                dep_indices: dep_indices
+            ))
+            state.fn_to_meta[fi] = m_idx
+            gi = gi + 1
+    (true, ret_ty_by_name[entry_f.name])
+
+fn _ss_jir_compile_fn_group(
+    mut state: SimpleScriptJirState,
+    entry_idx: i64,
+    fn_descs: [SsJirFnDesc],
+    fn_index: Dict<text, i64>,
+    entry_param_tys: [i64],
+    steps_budget: i64
+) -> bool:
+    val (ok_comp, _) = _ss_jir_compile_group_impl(state, false, -1, entry_idx, fn_descs, fn_index, entry_param_tys, steps_budget)
+    ok_comp
+
+fn _ss_jir_fn_has_loop(stmts: [Stmt]) -> bool:
+    for st in stmts:
+        match st.kind:
+            StmtKind.While(_, _) | StmtKind.For(_, _, _):
+                return true
+            StmtKind.Expr(e):
+                match e.kind:
+                    ExprKind.If(_, tb, eb_opt):
+                        if _ss_jir_fn_has_loop(tb.stmts): return true
+                        if eb_opt.? and _ss_jir_fn_has_loop(eb_opt.unwrap().stmts): return true
+                    ExprKind.IfChain(arms, eb_opt):
+                        for arm in arms:
+                            if _ss_jir_fn_has_loop(arm.then_.stmts): return true
+                        if eb_opt.? and _ss_jir_fn_has_loop(eb_opt.unwrap().stmts): return true
+                    ExprKind.Block(blk):
+                        if _ss_jir_fn_has_loop(blk.stmts): return true
+                    _: pass_dn
+            _: pass_dn
+    false
+
+@allow(primitive_api) # reason: hotness/call dispatch across SimpleScript AST function calls and JIR sandbox
+pub fn ss_jir_try_call_fn(
+    mut state: SimpleScriptJirState,
+    fn_idx: i64,
+    fn_descs: [SsJirFnDesc],
+    fn_index: Dict<text, i64>,
+    arg_kinds: [text],
+    arg_ints: [i64],
+    arg_floats: [f64],
+    arg_bools: [bool],
+    steps_remaining: i64
+) -> (bool, i64, i64, f64, bool, WebJirCallKind, i64, text):
+    # Returns (handled_or_error, ret_ty, out_int, out_float, out_bool, kind, steps_used, detail)
+    if fn_idx < 0 or fn_idx >= fn_descs.len():
+        return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+    val slot_id = _ss_jir_fn_slot(fn_idx)
+    if state.coordinator.is_rejected(slot_id):
+        return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    val fd = fn_descs[fn_idx]
+    if fd.closure_env_id >= 0 or not fd.has_ast or fd.params.len() > JIR_MAX_CALL_ARGS:
+        state.coordinator.mark_rejected(slot_id, "ineligible")
+        return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    if not state.coordinator.is_registered(slot_id):
+        state.coordinator.register_fn(slot_id, "ss_fn_{fd.name}", ((fn_idx + 1) * 97) as u64, fd.params.len(), true, fd.body_stmts.len() + 1)
+
+    if not state.coordinator.is_compiled(slot_id):
+        val should_comp = if _ss_jir_fn_has_loop(fd.body_stmts):
+            state.coordinator.record_backedge_should_compile(slot_id, 4)
+        else:
+            state.coordinator.record_call_should_compile(slot_id)
+        if not should_comp:
+            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+        val (ok_ptys, ptys) = _ss_jir_infer_arg_tys(arg_kinds, fd.params.len())
+        if not ok_ptys:
+            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+        if not _ss_jir_compile_fn_group(state, fn_idx, fn_descs, fn_index, ptys, steps_remaining):
+            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    if fn_idx >= state.fn_to_meta.len() or state.fn_to_meta[fn_idx] < 0:
+        return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+    val meta = state.metas[state.fn_to_meta[fn_idx]]
+
+    var di = 0
+    while di < meta.dep_names.len():
+        if (fn_index[meta.dep_names[di]] ?? -1) != meta.dep_indices[di]:
+            state.coordinator.invalidate_fn(slot_id, "fn-rebound")
+            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+        di = di + 1
+
+    if arg_kinds.len() < meta.param_tys.len():
+        return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    var raw_args: [i64] = []
+    var ai = 0
+    while ai < meta.param_tys.len():
+        val want = meta.param_tys[ai]
+        val got = arg_kinds[ai]
+        if want == SS_JIR_TY_INT:
+            if got != "int": return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+            raw_args.push(arg_ints[ai])
+        elif want == SS_JIR_TY_FLOAT:
+            if got != "float": return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+            raw_args.push(spl_f64_to_bits(arg_floats[ai]))
+        else:
+            if got != "bool": return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+            raw_args.push(if arg_bools[ai]: 1 else: 0)
+        ai = ai + 1
+
+    val res = state.coordinator.call_fn(slot_id, raw_args, steps_remaining, 0)
+    match res.kind:
+        WebJirCallKind.Ok:
+            if meta.ret_ty == SS_JIR_TY_FLOAT:
+                return (true, SS_JIR_TY_FLOAT, 0, spl_bits_to_f64(res.raw_value), false, WebJirCallKind.Ok, res.steps_used, "")
+            if meta.ret_ty == SS_JIR_TY_BOOL:
+                return (true, SS_JIR_TY_BOOL, 0, 0.0, res.raw_value != 0, WebJirCallKind.Ok, res.steps_used, "")
+            return (true, SS_JIR_TY_INT, res.raw_value, 0.0, false, WebJirCallKind.Ok, res.steps_used, "")
+        WebJirCallKind.Fallback:
+            return (false, SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, res.steps_used, res.detail)
+        _:
+            return (true, SS_JIR_TY_NONE, 0, 0.0, false, res.kind, res.steps_used, res.detail)
+
+# --- Top-level loop acceleration (module `for i in a..b:` / `while ...:`) ---
+
+fn _ss_jir_collect_vars_expr(e: Expr, reads: [text], writes: [text], locals: [text]) -> bool:
+    match e.kind:
+        ExprKind.IntLit(_) | ExprKind.FloatLit(_) | ExprKind.FloatLexeme(_) | ExprKind.BoolLit(_) | ExprKind.NilLit:
+            true
+        ExprKind.StringLit(_, interps_opt):
+            if interps_opt.?:
+                for itp in interps_opt.unwrap():
+                    if not _ss_jir_collect_vars_expr(itp.expr, reads, writes, locals):
+                        return false
+            true
+        ExprKind.Ident(n):
+            if not locals.contains(n) and not reads.contains(n):
+                reads.push(n)
+            true
+        ExprKind.Unary(_, inner) | ExprKind.ForceUnwrap(inner) | ExprKind.ExistsCheck(inner) | ExprKind.Cast(inner, _) | ExprKind.OptionalChain(inner, _) | ExprKind.Field(inner, _):
+            _ss_jir_collect_vars_expr(inner, reads, writes, locals)
+        ExprKind.Binary(_, l, r) | ExprKind.Index(l, r) | ExprKind.NullCoalesce(l, r):
+            val ok1 = _ss_jir_collect_vars_expr(l, reads, writes, locals)
+            val ok2 = _ss_jir_collect_vars_expr(r, reads, writes, locals)
+            ok1 and ok2
+        ExprKind.ArrayLit(xs) | ExprKind.TupleLit(xs):
+            for x in xs:
+                if not _ss_jir_collect_vars_expr(x, reads, writes, locals): return false
+            true
+        ExprKind.DictLit(pairs):
+            for kv in pairs:
+                if not _ss_jir_collect_vars_expr(kv.0, reads, writes, locals): return false
+                if not _ss_jir_collect_vars_expr(kv.1, reads, writes, locals): return false
+            true
+        ExprKind.If(c, tb, eb):
+            if not _ss_jir_collect_vars_expr(c, reads, writes, locals): return false
+            if not _ss_jir_collect_vars_stmts(tb.stmts, reads, writes, locals): return false
+            if eb.?:
+                if not _ss_jir_collect_vars_stmts(eb.unwrap().stmts, reads, writes, locals): return false
+            true
+        ExprKind.IfChain(arms, eb):
+            for arm in arms:
+                if not _ss_jir_collect_vars_expr(arm.cond, reads, writes, locals): return false
+                if not _ss_jir_collect_vars_stmts(arm.then_.stmts, reads, writes, locals): return false
+            if eb.?:
+                if not _ss_jir_collect_vars_stmts(eb.unwrap().stmts, reads, writes, locals): return false
+            true
+        ExprKind.Block(blk):
+            var sub_locals: [text] = []
+            for l in locals: sub_locals.push(l)
+            _ss_jir_collect_vars_stmts(blk.stmts, reads, writes, sub_locals)
+        ExprKind.Assign(t, op_opt, rhs):
+            var ok_t = true
+            match t.kind:
+                ExprKind.Ident(vn):
+                    if not locals.contains(vn):
+                        if op_opt.? and not reads.contains(vn): reads.push(vn)
+                        if not writes.contains(vn): writes.push(vn)
+                _:
+                    ok_t = _ss_jir_collect_vars_expr(t, reads, writes, locals)
+            val ok_r = _ss_jir_collect_vars_expr(rhs, reads, writes, locals)
+            ok_t and ok_r
+        ExprKind.Call(callee, args):
+            var ok_all = true
+            match callee.kind:
+                ExprKind.Ident(_): pass_dn
+                _: ok_all = _ss_jir_collect_vars_expr(callee, reads, writes, locals)
+            for a in args:
+                if not _ss_jir_collect_vars_expr(a.value, reads, writes, locals): ok_all = false
+            ok_all
+        ExprKind.MethodCall(recv, _, args):
+            var ok_all = _ss_jir_collect_vars_expr(recv, reads, writes, locals)
+            for a in args:
+                if not _ss_jir_collect_vars_expr(a.value, reads, writes, locals): ok_all = false
+            ok_all
+        ExprKind.Range(s_o, e_o, _, _):
+            var ok_all = true
+            if s_o.? and not _ss_jir_collect_vars_expr(s_o.unwrap(), reads, writes, locals): ok_all = false
+            if e_o.? and not _ss_jir_collect_vars_expr(e_o.unwrap(), reads, writes, locals): ok_all = false
+            ok_all
+        _:
+            false
+
+fn _ss_jir_collect_vars_stmts(stmts: [Stmt], reads: [text], writes: [text], locals: [text]) -> bool:
+    var ok_all = true
+    for st in stmts:
+        match st.kind:
+            StmtKind.Expr(e):
+                if not _ss_jir_collect_vars_expr(e, reads, writes, locals): ok_all = false
+            StmtKind.Val(n, _, e):
+                if not _ss_jir_collect_vars_expr(e, reads, writes, locals): ok_all = false
+                if not locals.contains(n): locals.push(n)
+            StmtKind.Var(n, _, oe):
+                if oe.? and not _ss_jir_collect_vars_expr(oe.unwrap(), reads, writes, locals): ok_all = false
+                if not locals.contains(n): locals.push(n)
+            StmtKind.Assign(t, op_opt, rhs):
+                match t.kind:
+                    ExprKind.Ident(vn):
+                        if not locals.contains(vn):
+                            if op_opt.? and not reads.contains(vn): reads.push(vn)
+                            if not writes.contains(vn): writes.push(vn)
+                    _:
+                        if not _ss_jir_collect_vars_expr(t, reads, writes, locals): ok_all = false
+                if not _ss_jir_collect_vars_expr(rhs, reads, writes, locals): ok_all = false
+            StmtKind.While(c, b):
+                if not _ss_jir_collect_vars_expr(c, reads, writes, locals): ok_all = false
+                if not _ss_jir_collect_vars_stmts(b.stmts, reads, writes, locals): ok_all = false
+            StmtKind.For(vn, it, b):
+                if not _ss_jir_collect_vars_expr(it, reads, writes, locals): ok_all = false
+                var sub_locals: [text] = []
+                for l in locals: sub_locals.push(l)
+                if not sub_locals.contains(vn): sub_locals.push(vn)
+                if not _ss_jir_collect_vars_stmts(b.stmts, reads, writes, sub_locals): ok_all = false
+            StmtKind.Return(oe):
+                if oe.? and not _ss_jir_collect_vars_expr(oe.unwrap(), reads, writes, locals): ok_all = false
+            StmtKind.Break(_) | StmtKind.Continue(_):
+                pass_dn
+            _:
+                ok_all = false
+    ok_all
+
+@allow(primitive_api) # reason: accelerates top-level numeric For/While loop via JIR when exactly one scalar accumulator survives
+pub fn ss_jir_try_top_loop(
+    mut state: SimpleScriptJirState,
+    loop_key: i64,
+    loop_stmt: Stmt,
+    tail_stmts: [Stmt],
+    fn_descs: [SsJirFnDesc],
+    fn_index: Dict<text, i64>,
+    ext_names: [text],
+    ext_kinds: [text],
+    ext_ints: [i64],
+    ext_floats: [f64],
+    ext_bools: [bool],
+    steps_remaining: i64
+) -> (bool, text, i64, i64, f64, bool, WebJirCallKind, i64, text):
+    if not state.coordinator.hotspot.config.allow_jit:
+        return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+    # Check if loop_stmt is For or While with at most 1 written variable live in tail_stmts
+    var is_for_or_while = false
+    match loop_stmt.kind:
+        StmtKind.For(_, it, _):
+            match it.kind:
+                ExprKind.Range(_, _, _, st_o):
+                    if not st_o.?: is_for_or_while = true
+                _: pass_dn
+        StmtKind.While(_, _):
+            is_for_or_while = true
+        _: pass_dn
+    if not is_for_or_while:
+        return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    var reads: [text] = []
+    var writes: [text] = []
+    var loop_locals: [text] = []
+    val ok_loop_vars = _ss_jir_collect_vars_stmts([loop_stmt], reads, writes, loop_locals)
+    if not ok_loop_vars:
+        return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    var tail_reads: [text] = []
+    var tail_writes: [text] = []
+    var tail_locals: [text] = []
+    val ok_tail_vars = _ss_jir_collect_vars_stmts(tail_stmts, tail_reads, tail_writes, tail_locals)
+
+    var live_written: [text] = []
+    for w in writes:
+        if tail_reads.contains(w) or tail_stmts.len() == 0 or not ok_tail_vars:
+            if not live_written.contains(w):
+                live_written.push(w)
+    if live_written.len() != 1:
+        return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+    val acc_name = live_written[0]
+
+    var p_names: [text] = []
+    for r in reads:
+        if not p_names.contains(r): p_names.push(r)
+    for w in writes:
+        if not p_names.contains(w): p_names.push(w)
+    if p_names.len() == 0 or p_names.len() > JIR_MAX_CALL_ARGS:
+        return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    # Map p_names to caller ext_* scalar values
+    var p_tys: [i64] = []
+    var raw_args: [i64] = []
+    for pn in p_names:
+        var found_idx = -1
+        var ei = 0
+        while ei < ext_names.len():
+            if ext_names[ei] == pn:
+                found_idx = ei
+                break
+            ei = ei + 1
+        if found_idx < 0:
+            return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+        val ek = ext_kinds[found_idx]
+        if ek == "int":
+            p_tys.push(SS_JIR_TY_INT)
+            raw_args.push(ext_ints[found_idx])
+        elif ek == "float":
+            p_tys.push(SS_JIR_TY_FLOAT)
+            raw_args.push(spl_f64_to_bits(ext_floats[found_idx]))
+        elif ek == "bool":
+            p_tys.push(SS_JIR_TY_BOOL)
+            raw_args.push(if ext_bools[found_idx]: 1 else: 0)
+        else:
+            return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    # Compile a synthetic function `[loop_stmt, Return(Ident(acc_name))]` once per loop_key
+    while state.loop_key_to_entry.len() <= loop_key:
+        state.loop_key_to_entry.push(-1)
+    val slot_id = _ss_jir_loop_slot(loop_key)
+    if state.coordinator.is_rejected(slot_id):
+        return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+
+    var ret_ty = SS_JIR_TY_NONE
+    if not state.coordinator.is_compiled(slot_id):
+        val ret_expr = Expr(kind: ExprKind.Ident(acc_name), span: loop_stmt.span, explicit_call_types: [], bracket_slice: false, arrow_update: false)
+        val ret_stmt = Stmt(kind: StmtKind.Expr(ret_expr), span: loop_stmt.span, bind_optional_payload: false, binding_explicit_presence: false)
+        var synth_descs: [SsJirFnDesc] = []
+        for fd in fn_descs: synth_descs.push(fd)
+        val synth_idx = synth_descs.len()
+        val synth_name = "__ss_top_loop_{loop_key}"
+        synth_descs.push(SsJirFnDesc(
+            name: synth_name,
+            params: p_names,
+            body_stmts: [loop_stmt, ret_stmt],
+            body_expr: None,
+            has_ast: true,
+            closure_env_id: -1
+        ))
+        var synth_fn_map: Dict<text, i64> = {}
+        for k in fn_index.keys():
+            synth_fn_map[k] = fn_index[k]
+        synth_fn_map[synth_name] = synth_idx
+
+        if not state.coordinator.is_registered(slot_id):
+            state.coordinator.register_fn(slot_id, synth_name, (loop_key * 131 + 7) as u64, p_names.len(), true, 4)
+
+        # Compile immediately on entry so 200k loop runs natively without waiting 4 top-level calls
+        val (ok_comp, comp_ret_ty) = _ss_jir_compile_group_impl(state, true, slot_id, synth_idx, synth_descs, synth_fn_map, p_tys, steps_remaining)
+        if not ok_comp:
+            return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+        ret_ty = comp_ret_ty
+        val entry_idx = state.loop_entries.len()
+        state.loop_entries.push(SsJirLoopEntry(
+            loop_key: loop_key,
+            acc_name: acc_name,
+            param_names: p_names,
+            param_tys: p_tys,
+            ret_ty: ret_ty
+        ))
+        state.loop_key_to_entry[loop_key] = entry_idx
+    else:
+        val ei = state.loop_key_to_entry[loop_key]
+        if ei < 0: return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+        val le = state.loop_entries[ei]
+        ret_ty = le.ret_ty
+        var pi = 0
+        while pi < le.param_tys.len():
+            if le.param_tys[pi] != p_tys[pi]:
+                return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, 0, "")
+            pi = pi + 1
+
+    val res = state.coordinator.call_fn(slot_id, raw_args, steps_remaining, 0)
+    match res.kind:
+        WebJirCallKind.Ok:
+            if ret_ty == SS_JIR_TY_FLOAT:
+                return (true, acc_name, SS_JIR_TY_FLOAT, 0, spl_bits_to_f64(res.raw_value), false, WebJirCallKind.Ok, res.steps_used, "")
+            if ret_ty == SS_JIR_TY_BOOL:
+                return (true, acc_name, SS_JIR_TY_BOOL, 0, 0.0, res.raw_value != 0, WebJirCallKind.Ok, res.steps_used, "")
+            return (true, acc_name, SS_JIR_TY_INT, res.raw_value, 0.0, false, WebJirCallKind.Ok, res.steps_used, "")
+        WebJirCallKind.Fallback:
+            return (false, "", SS_JIR_TY_NONE, 0, 0.0, false, WebJirCallKind.Fallback, res.steps_used, res.detail)
+        _:
+            return (true, acc_name, SS_JIR_TY_NONE, 0, 0.0, false, res.kind, res.steps_used, res.detail)
