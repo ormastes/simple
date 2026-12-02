@@ -255,6 +255,12 @@ fn rt_hosted_safe_artifact_bundle_identity_unavailable(_args: &[Value]) -> Resul
     Ok(Value::Int(-1))
 }
 
+fn rt_hosted_safe_artifact_bundle_finish_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "hosted safe artifact bundle_n requires the native runtime; interpreter cannot commit bundle transactions",
+    ))
+}
+
 fn rt_cli_command_v1_call_interpreter(args: &[Value]) -> Result<Value, CompileError> {
     let [Value::Int(fn_ptr), Value::Int(interface_handle), Value::Int(provider_context), Value::Int(request_ptr), Value::Int(request_len), Value::Int(result_ptr), Value::Int(result_capacity)] =
         args
@@ -1762,6 +1768,18 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
         "rt_hosted_safe_artifact_bundle_finish_v1",
         rt_hosted_safe_artifact_bundle_unavailable
     );
+    insert_simple!(
+        "rt_hosted_safe_artifact_bundle3_identity_v1",
+        rt_hosted_safe_artifact_bundle_identity_unavailable
+    );
+    insert_simple!(
+        "rt_hosted_safe_artifact_bundle_n_identity_v1",
+        rt_hosted_safe_artifact_bundle_identity_unavailable
+    );
+    insert_simple!(
+        "rt_hosted_safe_artifact_bundle_n_finish_v1",
+        rt_hosted_safe_artifact_bundle_finish_unavailable
+    );
     // rt_io_file_* backs std.nogc_sync_mut.io.file (FileHandle/File) -- a
     // separate family from rt_file_* above with its own fd-based, real-OS-fd
     // semantics (see io_file.rs module doc). Previously unregistered here,
@@ -2202,6 +2220,11 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_sosix_darwin_snapshot_v1_cancel_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
     insert_simple!("rt_sosix_darwin_snapshot_v1_output_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
     insert_simple!("rt_sosix_darwin_snapshot_v1_ack_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
+    insert_simple!("rt_sosix_darwin_bound_image_v1_start_value", system::rt_sosix_darwin_snapshot_v1_provider_unavailable);
+    insert_simple!("rt_sosix_directory_pair_open_v1", system::rt_sosix_directory_pair_v1_unavailable);
+    insert_simple!("rt_sosix_directory_pair_revalidate_v1", system::rt_sosix_directory_pair_v1_unavailable);
+    insert_simple!("rt_sosix_directory_pair_snapshot_v1", system::rt_sosix_directory_pair_v1_unavailable);
+    insert_simple!("rt_sosix_directory_pair_close_v1", system::rt_sosix_directory_pair_v1_unavailable);
     // Darwin: marshal to the C V4 owner and its snapshot pin (C only; see
     // process_observation_v4.rs). Every other host keeps the refusal below.
     #[cfg(target_os = "macos")]
@@ -2252,6 +2275,57 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_process_observation_v4_reserved_ack_value", system::rt_process_observation_v4_provider_unavailable);
     insert_simple!("rt_process_observation_v4_reserved_confirm_release_value", system::rt_process_observation_v4_provider_unavailable);
     }
+    insert_simple!("rt_process_observation_v5_reserved_start_admitted_value", system::rt_process_observation_v4_provider_unavailable);
+    insert_simple!("rt_process_observation_v6_reserved_start_deferred_admitted_value", system::rt_process_observation_v4_provider_unavailable);
+    insert_simple!("rt_process_observation_v6_reserved_poll_launch_value", system::rt_process_observation_v4_provider_unavailable);
+    insert_simple!("rt_process_inspection_v1_start_pinned_value", system::rt_process_inspection_v1_unavailable);
+    insert_simple!("rt_process_inspection_v1_input_receipt_value", system::rt_process_inspection_v1_unavailable);
+    insert_simple!("rt_process_pin_executable", system::rt_process_pinned_unavailable);
+    insert_simple!("rt_process_close_pinned_executable", system::rt_process_pinned_unavailable);
+    insert_simple!("rt_process_spawn_pinned_piped", system::rt_process_pinned_unavailable);
+    insert_simple!("rt_process_validate_byte_endpoint_v1", system::rt_process_byte_endpoint_v1_unavailable);
+    insert_simple!("rt_process_byte_endpoint_state_v1", system::rt_process_byte_endpoint_v1_unavailable);
+    insert_simple!("rt_process_read_byte_endpoint_v1", system::rt_process_byte_endpoint_v1_unavailable);
+    insert_simple!("rt_process_close_byte_endpoint_v1", system::rt_process_byte_endpoint_v1_unavailable);
+    insert_simple!("rt_fork_parent_user_cpu_micros", system::rt_fork_parent_unavailable);
+    insert_simple!("rt_fork_parent_system_cpu_micros", system::rt_fork_parent_unavailable);
+    insert_simple!("rt_fork_parent_peak_rss_bytes", system::rt_fork_parent_unavailable);
+    insert_simple!("rt_hal_buffer_dispatch_compare_v3", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_buffer_dispatch_direct_v3", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_buffer_dispatch_configured_v3", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_buffer_access_issue_v3", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_buffer_access_owner_init_v3", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_buffer_access_publish_v3", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_buffer_access_consume_v3", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_process_socket_lifecycle_init_v4", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_process_socket_register_spawn_v4", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_process_socket_register_attempt_v4", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_process_wait_dispatch_direct_v4", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_process_wait_dispatch_compare_v4", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_socket_connect_dispatch_direct_v4", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_socket_connect_dispatch_compare_v4", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_hal_process_socket_hot_allocation_count_v4", system::rt_hal_dispatch_unavailable);
+    insert_simple!("rt_linux_group_collected_stream_v2", system::rt_linux_group_v2_unavailable);
+    insert_simple!("rt_linux_group_parent_acquire_profiled_at_v3", system::rt_linux_group_v2_unavailable);
+    insert_simple!("rt_linux_group_start_stream_profiled_v3", system::rt_linux_group_v2_unavailable);
+    insert_simple!("rt_linux_group_start_stream_v2", system::rt_linux_group_v2_unavailable);
+    insert_simple!("rt_linux_group_stream_collect_no_child_v2", system::rt_linux_group_v2_unavailable);
+    insert_simple!("rt_linux_group_stream_no_child_scope_v2", system::rt_linux_group_v2_unavailable);
+    insert_simple!("rt_linux_group_stream_recover_lease_v2", system::rt_linux_group_v2_unavailable);
+    insert_simple!("rt_linux_group_stream_verify_broker_profiled_v3", system::rt_linux_group_v2_unavailable);
+    insert_simple!("rt_local_unix_listen_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_accept_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_poll_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_read_now_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_write_some_now_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_listener_close_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_peer_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_shutdown_write_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_claim_request_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_stage_stdout_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_read_handoff_now_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_adopt_byte_endpoint_v1", system::rt_local_unix_v1_unavailable);
+    insert_simple!("rt_local_unix_handoff_state_v1", system::rt_local_unix_v1_unavailable);
     insert_simple!("rt_process_run_timeout", system::rt_process_run_timeout);
     insert_simple!("rt_process_spawn_async", system::rt_process_spawn_async);
     insert_simple!("rt_process_spawn_async_value", system::rt_process_spawn_async);
@@ -2739,6 +2813,7 @@ fn init_dispatch_table() -> HashMap<&'static str, ExternHandler> {
     insert_simple!("rt_thread_local_set", concurrency::rt_thread_local_set);
     insert_simple!("rt_thread_local_set_i64", concurrency::rt_thread_local_set_i64);
     insert_simple!("rt_thread_sleep", concurrency::rt_thread_sleep);
+    insert_simple!("rt_thread_sleep_ms", concurrency::rt_thread_sleep);
     insert_simple!("rt_thread_yield", concurrency::rt_thread_yield);
     insert_simple!("rt_cpu_topology_count", concurrency::rt_cpu_topology_count);
     insert_simple!("rt_cpu_topology_field", concurrency::rt_cpu_topology_field);
@@ -4743,6 +4818,58 @@ mod tests {
             assert!(
                 !EXTERN_DISPATCH.contains_key(symbol),
                 "{symbol} cannot be registered until interpreter place writeback is supported"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_extern_registry_wave_handlers_register_and_fail_closed() {
+        let mut env = Env::new();
+        let mut functions = HashMap::new();
+        let mut classes = HashMap::new();
+        let enums = HashMap::new();
+        let impl_methods = HashMap::new();
+
+        let sleep = EXTERN_DISPATCH
+            .get("rt_thread_sleep_ms")
+            .expect("rt_thread_sleep_ms registered");
+        assert_eq!(
+            sleep(&[Value::Int(0)], &mut env, &mut functions, &mut classes, &enums, &impl_methods).unwrap(),
+            Value::Nil
+        );
+
+        for name in [
+            "rt_hosted_safe_artifact_bundle3_identity_v1",
+            "rt_hosted_safe_artifact_bundle_n_identity_v1",
+        ] {
+            let handler = EXTERN_DISPATCH.get(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert_eq!(
+                handler(&[], &mut env, &mut functions, &mut classes, &enums, &impl_methods).unwrap(),
+                Value::Int(-1),
+                "{name}"
+            );
+        }
+
+        for name in [
+            "rt_hosted_safe_artifact_bundle_n_finish_v1",
+            "rt_fork_parent_peak_rss_bytes",
+            "rt_hal_buffer_dispatch_compare_v3",
+            "rt_hal_process_socket_lifecycle_init_v4",
+            "rt_linux_group_start_stream_v2",
+            "rt_linux_group_stream_verify_broker_profiled_v3",
+            "rt_local_unix_listen_v1",
+            "rt_process_pin_executable",
+            "rt_process_validate_byte_endpoint_v1",
+            "rt_process_inspection_v1_start_pinned_value",
+            "rt_process_observation_v5_reserved_start_admitted_value",
+            "rt_process_observation_v6_reserved_poll_launch_value",
+            "rt_sosix_darwin_bound_image_v1_start_value",
+            "rt_sosix_directory_pair_open_v1",
+        ] {
+            let handler = EXTERN_DISPATCH.get(name).unwrap_or_else(|| panic!("missing {name}"));
+            assert!(
+                handler(&[], &mut env, &mut functions, &mut classes, &enums, &impl_methods).is_err(),
+                "{name} must fail closed in interpreter mode"
             );
         }
     }

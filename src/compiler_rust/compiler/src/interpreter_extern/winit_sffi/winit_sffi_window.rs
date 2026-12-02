@@ -578,6 +578,12 @@ pub(super) fn dispatch_window(name: &str, args: &[Value]) -> Result<Value, Compi
                     .unwrap_or(i64::MIN),
             ))
         }
+        "rt_winit_window_surface_kind"
+        | "rt_winit_window_surface_display"
+        | "rt_winit_window_surface_window" => {
+            let _window_id = get_i64(args, 0, name)?;
+            Ok(int_value(0))
+        }
         _ => Err(super::unknown_function(name)),
     }
 }
