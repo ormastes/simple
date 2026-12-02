@@ -314,6 +314,14 @@ fn _bc_expr_pure(expr: JsExpression) -> bool:
                 return false
     true
 
+fn _bc_exprs_pure_from(exprs: [JsExpression], start_idx: i64) -> bool:
+    var i = start_idx
+    while i < exprs.len():
+        if not _bc_expr_pure(exprs[i]):
+            return false
+        i = i + 1
+    true
+
 fn _bc_expr_mentions(expr: JsExpression, target_name: text) -> bool:
     var stack: [JsExpression] = [expr]
     while stack.len() > 0:
@@ -1061,7 +1069,11 @@ class JsCodeBuilder:
                     self.ok = false
                     return 0
                 _: pass_dn
-            arg_regs.push(self.compile_expr(args[i], -1))
+            val lreg = self.direct_local_reg(args[i])
+            if lreg >= 0 and _bc_exprs_pure_from(args, i + 1):
+                arg_regs.push(lreg)
+            else:
+                arg_regs.push(self.compile_expr(args[i], -1))
             i = i + 1
         val first = self.next_register
         var j = 0
@@ -1091,7 +1103,7 @@ class JsCodeBuilder:
                     val rreg = self.compile_operand(right, JsExpression.Literal(value: JsValue.Undefined))
                     return self.emit(JS_BC_LT_JMPF, lreg, rreg, 0, cmp, self.name_index(op))
             _: pass_dn
-        val test = self.compile_expr(cond, -1)
+        val test = self.compile_operand(cond, JsExpression.Literal(value: JsValue.Undefined))
         self.emit(JS_BC_JMPF, test, 0, 0, 0, 0)
 
     # Compile operand safely: allows direct local register ONLY when `other` cannot mutate it.
@@ -1125,10 +1137,10 @@ class JsCodeBuilder:
                     val did = self.resolve_decl(name)
                     if did >= 0 or name == "this" or name == "arguments":
                         return 0
-                return self.emit_read_ident(name, dst, dst < 0 and _bc_expr_pure(expr))
+                return self.emit_read_ident(name, dst, false)
             JsExpression.Binary(op, left, right):
                 if op == "&&" or op == "||":
-                    val res = if dst >= 0: dst else: self.temp()
+                    val res = if dst >= self.analysis.fixed_reg_count: dst else: self.temp()
                     val lhs = self.compile_expr(left, res)
                     if lhs != res:
                         self.emit(JS_BC_MOVE, res, lhs, 0, 0, 0)
@@ -1201,7 +1213,7 @@ class JsCodeBuilder:
                                     _: pass_dn
                             _: pass_dn
                     if not emitted_k:
-                        val rreg = self.compile_expr(step_rhs, -1)
+                        val rreg = self.compile_operand(step_rhs, JsExpression.Literal(value: JsValue.Undefined))
                         self.emit(JS_BC_BIN, step_dst, acc, rreg, _js_bc_fast_code(step_op), self.name_index(step_op))
                     ci = ci - 1
                 return if dst >= 0: dst else: acc
@@ -1225,7 +1237,7 @@ class JsCodeBuilder:
                 if uhint == JS_BC_UN_OTHER:
                     self.ok = false
                     return 0
-                val src = self.compile_expr(operand, -1)
+                val src = self.compile_operand(operand, JsExpression.Literal(value: JsValue.Undefined))
                 val r = if dst >= 0: dst else: self.temp()
                 self.emit(JS_BC_UN, r, src, 0, uhint, self.name_index(op))
                 return r
@@ -1252,13 +1264,13 @@ class JsCodeBuilder:
                             self.emit(JS_BC_EVAL, r, 0, 0, 0, self.expr_index(expr))
                             return r
                     _: pass_dn
-                val obj = self.compile_expr(object, -1)
+                val obj = self.compile_operand(object, JsExpression.Literal(value: JsValue.Undefined))
                 val r = if dst >= 0: dst else: self.temp()
                 self.emit(JS_BC_GETM, r, obj, 0, 0, self.name_index(property))
                 return r
             JsExpression.ComputedMember(object, property):
-                val obj = self.compile_expr(object, -1)
-                val key = self.compile_expr(property, -1)
+                val obj = self.compile_operand(object, property)
+                val key = self.compile_operand(property, JsExpression.Literal(value: JsValue.Undefined))
                 val r = if dst >= 0: dst else: self.temp()
                 self.emit(JS_BC_GETI, r, obj, key, 0, 0)
                 return r
@@ -1274,7 +1286,7 @@ class JsCodeBuilder:
                 self.emit(JS_BC_ARRAY, r, first, elements.len(), 0, 0)
                 return r
             JsExpression.ObjectExpr(props):
-                val r = if dst >= 0: dst else: self.temp()
+                val r = if dst >= self.analysis.fixed_reg_count: dst else: self.temp()
                 self.emit(JS_BC_OBJ, r, 0, 0, 0, 0)
                 var pi = 0
                 while pi < props.len():
@@ -1283,21 +1295,21 @@ class JsCodeBuilder:
                         match prop.value:
                             JsExpression.Array(pair):
                                 if pair.len() >= 2:
-                                    val kr = self.compile_expr(pair[0], -1)
-                                    val vr = self.compile_expr(pair[1], -1)
+                                    val kr = self.compile_operand(pair[0], pair[1])
+                                    val vr = self.compile_operand(pair[1], JsExpression.Literal(value: JsValue.Undefined))
                                     self.emit(JS_BC_OBJ_PROP, vr, r, kr, 1, 0)
                             _: pass_dn
                     elif prop.key == "...":
-                        val sr = self.compile_expr(prop.value, -1)
+                        val sr = self.compile_operand(prop.value, JsExpression.Literal(value: JsValue.Undefined))
                         self.emit(JS_BC_OBJ_PROP, sr, r, 0, 2, 0)
                     elif prop.key.starts_with("__simple_get_") or prop.key.starts_with("__simple_set_"):
-                        val vr = self.compile_expr(prop.value, -1)
+                        val vr = self.compile_operand(prop.value, JsExpression.Literal(value: JsValue.Undefined))
                         self.emit(JS_BC_OBJ_PROP, vr, r, 0, 3, self.name_index(prop.key))
                     elif prop.key == "__proto__":
-                        val vr = self.compile_expr(prop.value, -1)
+                        val vr = self.compile_operand(prop.value, JsExpression.Literal(value: JsValue.Undefined))
                         self.emit(JS_BC_OBJ_PROP, vr, r, 0, 4, 0)
                     else:
-                        val vr = self.compile_expr(prop.value, -1)
+                        val vr = self.compile_operand(prop.value, JsExpression.Literal(value: JsValue.Undefined))
                         self.emit(JS_BC_OBJ_PROP, vr, r, 0, 0, self.name_index(prop.key))
                     pi = pi + 1
                 return r
@@ -1314,14 +1326,14 @@ class JsCodeBuilder:
                 self.emit(JS_BC_TEMPLATE, r, first, tpl_exprs.len(), qstart, 0)
                 return r
             JsExpression.InstanceOf(left, right):
-                val lv = self.compile_expr(left, -1)
-                val rv = self.compile_expr(right, -1)
+                val lv = self.compile_operand(left, right)
+                val rv = self.compile_operand(right, JsExpression.Literal(value: JsValue.Undefined))
                 val r = if dst >= 0: dst else: self.temp()
                 self.emit(JS_BC_INSTANCEOF, r, lv, rv, 0, self.expr_index(right))
                 return r
             JsExpression.InExpr(left, right):
-                val lv = self.compile_expr(left, -1)
-                val rv = self.compile_expr(right, -1)
+                val lv = self.compile_operand(left, right)
+                val rv = self.compile_operand(right, JsExpression.Literal(value: JsValue.Undefined))
                 val r = if dst >= 0: dst else: self.temp()
                 self.emit(JS_BC_IN, r, lv, rv, 0, 0)
                 return r
@@ -1329,11 +1341,11 @@ class JsCodeBuilder:
                 val r = if dst >= 0: dst else: self.temp()
                 match del_expr:
                     JsExpression.Member(obj_e, prop):
-                        val obj_r = self.compile_expr(obj_e, -1)
+                        val obj_r = self.compile_operand(obj_e, JsExpression.Literal(value: JsValue.Undefined))
                         self.emit(JS_BC_DELETE, r, obj_r, 0, 0, self.name_index(prop))
                     JsExpression.ComputedMember(obj_e, prop_e):
-                        val obj_r = self.compile_expr(obj_e, -1)
-                        val prop_r = self.compile_expr(prop_e, -1)
+                        val obj_r = self.compile_operand(obj_e, prop_e)
+                        val prop_r = self.compile_operand(prop_e, JsExpression.Literal(value: JsValue.Undefined))
                         self.emit(JS_BC_DELETE, r, obj_r, prop_r, 1, 0)
                     _:
                         self.emit(JS_BC_DELETE, r, 0, 0, 2, self.expr_index(del_expr))
@@ -1379,7 +1391,7 @@ class JsCodeBuilder:
                 self.emit(JS_BC_BIN, old_num, old, zero, JS_BC_FAST_SUB, self.name_index("-"))
                 return old_num
             JsExpression.Member(obj_e, prop):
-                val obj_r = self.compile_expr(obj_e, -1)
+                val obj_r = self.compile_operand(obj_e, JsExpression.Literal(value: JsValue.Undefined))
                 val old = self.temp()
                 self.emit(JS_BC_GETM, old, obj_r, 0, 0, self.name_index(prop))
                 val fdelta = if delta > 0: -1.0 else: 1.0
@@ -1397,8 +1409,8 @@ class JsCodeBuilder:
                 self.emit(JS_BC_BIN, old_num, old, zero, JS_BC_FAST_SUB, self.name_index("-"))
                 return old_num
             JsExpression.ComputedMember(obj_e, prop_e):
-                val obj_r = self.compile_expr(obj_e, -1)
-                val key_r = self.compile_expr(prop_e, -1)
+                val obj_r = self.compile_operand(obj_e, prop_e)
+                val key_r = self.compile_operand(prop_e, JsExpression.Literal(value: JsValue.Undefined))
                 val old = self.temp()
                 self.emit(JS_BC_GETI, old, obj_r, key_r, 0, 0)
                 val fdelta = if delta > 0: -1.0 else: 1.0
@@ -1473,20 +1485,21 @@ class JsCodeBuilder:
                                         _: pass_dn
                             _: pass_dn
                     if step_delta != 0:
-                        val out_reg = if not need_value and dst < 0: -1 elif dst >= 0: dst else: lreg
-                        self.emit(JS_BC_STEP_LOCAL, out_reg, lreg, step_delta, 1, 1)
+                        val out_reg = if not need_value and dst < 0: -1 elif dst >= 0: dst else: self.temp()
+                        val is_plus_assign = if step_delta > 0: 1 else: 0
+                        self.emit(JS_BC_STEP_LOCAL, out_reg, lreg, step_delta, 1, is_plus_assign)
                         return if out_reg >= 0: out_reg else: 0
                 var res = 0
                 if base_op != "":
                     val cur = self.emit_read_ident(name, -1, is_direct_local and _bc_expr_pure(rhs_expr))
-                    val rhs = self.compile_expr(rhs_expr, -1)
-                    if is_direct_local:
+                    val rhs = self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined))
+                    if is_direct_local and not need_value and dst < 0:
                         res = self.analysis.decls_reg[did]
                     else:
                         res = if dst >= 0: dst else: self.temp()
                     self.emit(JS_BC_BIN, res, cur, rhs, _js_bc_fast_code(base_op), self.name_index(base_op))
                 else:
-                    val target_reg = if is_direct_local: self.analysis.decls_reg[did] else: dst
+                    val target_reg = if is_direct_local and not (need_value and dst < 0): self.analysis.decls_reg[did] else: dst
                     res = self.compile_expr(rhs_expr, target_reg)
                 self.emit_store_ident(name, res, false)
                 if dst >= 0 and dst != res:
@@ -1494,30 +1507,31 @@ class JsCodeBuilder:
                     return dst
                 return res
             JsExpression.Member(object, property):
-                val obj = self.compile_expr(object, -1)
+                val obj = self.compile_operand(object, rhs_expr)
                 var res = 0
                 if base_op != "":
                     val cur = self.temp()
                     self.emit(JS_BC_GETM, cur, obj, 0, 0, self.name_index(property))
-                    val rhs = self.compile_expr(rhs_expr, -1)
+                    val rhs = self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined))
                     res = if dst >= 0: dst else: self.temp()
                     self.emit(JS_BC_BIN, res, cur, rhs, _js_bc_fast_code(base_op), self.name_index(base_op))
                 else:
-                    res = self.compile_expr(rhs_expr, dst)
+                    res = if not need_value and dst < 0: self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined)) else: self.compile_expr(rhs_expr, dst)
                 self.emit(JS_BC_SETM, res, obj, 0, 0, self.name_index(property))
                 return res
             JsExpression.ComputedMember(object, property):
-                val obj = self.compile_expr(object, -1)
-                val key = self.compile_expr(property, -1)
+                val obj_lreg = self.direct_local_reg(object)
+                val obj = if obj_lreg >= 0 and _bc_expr_pure(property) and _bc_expr_pure(rhs_expr): obj_lreg else: self.compile_expr(object, -1)
+                val key = self.compile_operand(property, rhs_expr)
                 var res = 0
                 if base_op != "":
                     val cur = self.temp()
                     self.emit(JS_BC_GETI, cur, obj, key, 0, 0)
-                    val rhs = self.compile_expr(rhs_expr, -1)
+                    val rhs = self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined))
                     res = if dst >= 0: dst else: self.temp()
                     self.emit(JS_BC_BIN, res, cur, rhs, _js_bc_fast_code(base_op), self.name_index(base_op))
                 else:
-                    res = self.compile_expr(rhs_expr, dst)
+                    res = if not need_value and dst < 0: self.compile_operand(rhs_expr, JsExpression.Literal(value: JsValue.Undefined)) else: self.compile_expr(rhs_expr, dst)
                 self.emit(JS_BC_SETI, res, obj, key, 0, 0)
                 return res
             _:
@@ -1525,21 +1539,27 @@ class JsCodeBuilder:
                 return 0
 
     me compile_call(callee: JsExpression, args: [JsExpression], dst: i64) -> i64:
+        val pure_args = _bc_exprs_pure_from(args, 0)
         match callee:
             JsExpression.Member(object, property):
                 var obj = 0
                 var is_global_recv = false
-                match object:
-                    JsExpression.Identifier(rname):
-                        if rname != "this" and rname != "arguments":
-                            val rdid = self.resolve_decl(rname)
-                            if (rdid < 0 or self.analysis.decls_is_global[rdid]) and self.ensure_upvalue(rname) < 0:
-                                is_global_recv = true
-                    _: pass_dn
+                if pure_args:
+                    match object:
+                        JsExpression.Identifier(rname):
+                            if rname != "this" and rname != "arguments":
+                                val rdid = self.resolve_decl(rname)
+                                if (rdid < 0 or self.analysis.decls_is_global[rdid]) and self.ensure_upvalue(rname) < 0:
+                                    is_global_recv = true
+                        _: pass_dn
                 if is_global_recv:
                     obj = 0 - (self.expr_index(object) + 1)
                 else:
-                    obj = self.compile_expr(object, -1)
+                    val recv_lreg = self.direct_local_reg(object)
+                    if recv_lreg >= 0 and pure_args:
+                        obj = recv_lreg
+                    else:
+                        obj = self.compile_expr(object, -1)
                 val first = self.compile_args(args)
                 if not self.ok:
                     return 0
@@ -1547,8 +1567,10 @@ class JsCodeBuilder:
                 self.emit(JS_BC_CALLM, r, obj, first, args.len(), self.name_index(property))
                 return r
             JsExpression.ComputedMember(object, property):
-                val obj = self.compile_expr(object, -1)
-                val key = self.compile_expr(property, -1)
+                val obj_lreg = self.direct_local_reg(object)
+                val obj = if obj_lreg >= 0 and _bc_expr_pure(property) and pure_args: obj_lreg else: self.compile_expr(object, -1)
+                val key_lreg = self.direct_local_reg(property)
+                val key = if key_lreg >= 0 and pure_args: key_lreg else: self.compile_expr(property, -1)
                 val first = self.compile_args(args)
                 if not self.ok:
                     return 0
@@ -1560,7 +1582,7 @@ class JsCodeBuilder:
                     self.ok = false
                     return 0
                 val did = self.resolve_decl(name)
-                if (did < 0 or self.analysis.decls_is_global[did]) and self.ensure_upvalue(name) < 0 and name != "this" and (name != "arguments" or self.analysis.is_script):
+                if pure_args and (did < 0 or self.analysis.decls_is_global[did]) and self.ensure_upvalue(name) < 0 and name != "this" and (name != "arguments" or self.analysis.is_script):
                     val first = self.compile_args(args)
                     if not self.ok:
                         return 0
@@ -1568,7 +1590,8 @@ class JsCodeBuilder:
                     self.emit(JS_BC_CALL, r, -1, first, args.len(), self.expr_index(callee))
                     return r
             _: pass_dn
-        val fn_reg = self.compile_expr(callee, -1)
+        val fn_lreg = self.direct_local_reg(callee)
+        val fn_reg = if fn_lreg >= 0 and pure_args: fn_lreg else: self.compile_expr(callee, -1)
         val first = self.compile_args(args)
         if not self.ok:
             return 0
@@ -1577,13 +1600,14 @@ class JsCodeBuilder:
         r
 
     me compile_new(callee: JsExpression, args: [JsExpression], dst: i64) -> i64:
+        val pure_args = _bc_exprs_pure_from(args, 0)
         match callee:
             JsExpression.Identifier(name):
                 if name == "super":
                     self.ok = false
                     return 0
                 val did = self.resolve_decl(name)
-                if (did < 0 or self.analysis.decls_is_global[did]) and self.ensure_upvalue(name) < 0 and name != "this":
+                if pure_args and (did < 0 or self.analysis.decls_is_global[did]) and self.ensure_upvalue(name) < 0 and name != "this":
                     val first = self.compile_args(args)
                     if not self.ok:
                         return 0
@@ -1591,7 +1615,8 @@ class JsCodeBuilder:
                     self.emit(JS_BC_NEW, r, -1, first, args.len(), self.expr_index(callee))
                     return r
             _: pass_dn
-        val fn_reg = self.compile_expr(callee, -1)
+        val fn_lreg = self.direct_local_reg(callee)
+        val fn_reg = if fn_lreg >= 0 and pure_args: fn_lreg else: self.compile_expr(callee, -1)
         val first = self.compile_args(args)
         if not self.ok:
             return 0
@@ -1790,7 +1815,7 @@ class JsCodeBuilder:
                 if need and r != self.result_reg:
                     self.emit(JS_BC_MOVE, self.result_reg, r, 0, 0, 0)
             JsStatement.Return(value):
-                val res = self.compile_expr(value, -1)
+                val res = self.compile_operand(value, JsExpression.Literal(value: JsValue.Undefined))
                 if self.fin_try_indices.len() > 0:
                     val fidx = self.fin_try_indices.len() - 1
                     val kind_reg = self.fin_kind_regs[fidx]
@@ -1918,7 +1943,7 @@ class JsCodeBuilder:
                 var ti = 0
                 while ti < cases.len():
                     if val Some(test_expr) = cases[ti].test:
-                        val tv = self.compile_expr(test_expr, -1)
+                        val tv = self.compile_operand(test_expr, JsExpression.Literal(value: JsValue.Undefined))
                         val cmp = self.temp()
                         self.emit(JS_BC_BIN, cmp, disc, tv, JS_BC_FAST_EQ3, self.name_index("==="))
                         case_jmps.push(self.emit(JS_BC_JMPT, cmp, 0, 0, 0, 0))

@@ -3,6 +3,7 @@
 # Expected values are Chromium's.
 
 use std.spec.*
+use std.js.types.js_types.{JsValue}
 use std.js.engine.js_error.{JsLogger, LogLevel}
 use std.js.engine.parser.{JsParser}
 use std.js.engine.interpreter_types.{js_to_string}
@@ -12,17 +13,24 @@ use std.nogc_sync_mut.js.engine.interpreter_exec.*
 # Run `source` with the bytecode tier on or off; returns
 # "<functions compiled>|<global r>".
 fn run_tier(source: text, bytecode: bool) -> text:
-    run_tier_budget(source, bytecode, 0)
+    run_tier_impl(source, bytecode, 0, false)
 
 # The same with a step budget (`budget` > 0), for scripts that never end.
 fn run_tier_budget(source: text, bytecode: bool, budget: i64) -> text:
+    run_tier_impl(source, bytecode, budget, false)
+
+fn run_tier_impl(source: text, bytecode: bool, budget: i64, with_window: bool) -> text:
     val logger = JsLogger.new("js-bytecode-tier-spec", LogLevel.Error)
-    val interpreter = JsInterpreter.new(logger)
+    var interpreter = JsInterpreter.new(logger)
     var cache = interpreter.bytecode
     cache.enabled = bytecode
     interpreter.bytecode = cache
     if budget > 0:
         interpreter.execution_step_budget = budget
+    if with_window:
+        val win_id = interpreter.create_object()
+        interpreter.host_window_id = win_id
+        interpreter.define_global_value("window", JsValue.Object(id: win_id))
     match JsParser.new(source, logger).parse_program():
         Ok(statements):
             match interpreter.execute(statements):
@@ -37,15 +45,20 @@ fn run_tier_budget(source: text, bytecode: bool, budget: i64) -> text:
                 Err(error): "ERR: {error.message}"
         Err(error): "PARSE-ERR: {error.message}"
 
-# Both tiers on one script: "<compiled>|<r>" when they agree, else both texts.
-fn both(source: text) -> text:
-    val walked = run_tier(source, false)
-    val compiled = run_tier(source, true)
+fn compare_tiers(walked: text, compiled: text) -> text:
     val walked_r = walked.slice(walked.index_of("|") ?? 0, walked.byte_len())
     val compiled_r = compiled.slice(compiled.index_of("|") ?? 0, compiled.byte_len())
     if walked_r == compiled_r:
         return compiled
     "DIFF walker={walked} bytecode={compiled}"
+
+# Both tiers on one script: "<compiled>|<r>" when they agree, else both texts.
+fn both(source: text) -> text:
+    compare_tiers(run_tier(source, false), run_tier(source, true))
+
+# Both tiers with a sloppy-mode host window attached.
+fn both_with_window(source: text) -> text:
+    compare_tiers(run_tier_impl(source, false, 0, true), run_tier_impl(source, true, 0, true))
 
 describe "JS bytecode tier":
     it "compiles nothing when the tier is off":
@@ -138,3 +151,27 @@ describe "JS bytecode tier":
         # Real async functions and generators (#13336), node 22.14 values.
         expect(both("async function f(a) { return a + 1; } var r = typeof f(1) + ':' + (f(1) instanceof Promise);")).to_equal("0|object:true")
         expect(both("function* g(a) { yield a; return a + 1; } var it = g(5); var r = typeof it + ':' + it.next().value + ':' + it.next().value;")).to_equal("0|object:5:6")
+
+    it "preserves left-to-right eval order without aliasing live local registers":
+        expect(both("function f(x) { return x + (x = 5); } var r = '' + f(1);")).to_equal("1|6")
+        expect(both("function g(a, b) { return a + ':' + b; } function f(x) { return g(x, x = 5); } var r = f(1);")).to_equal("2|1:5")
+        expect(both("function g(a, b) { return a + ':' + b; } function f(x) { return g(x = 1, x = 2) + '|' + g(x += 1, x = 5); } var r = f(0);")).to_equal("2|1:2|3:5")
+        expect(both("function h() { return 2; } function f() { var fn = function() { return 1; }; return fn(fn = h); } var r = '' + f();")).to_equal("3|1")
+        expect(both("var fn = function() { return 1; }; var h = function() { return 2; }; var r = '' + fn(fn = h);")).to_equal("2|1")
+        expect(both("function f() { var o = { x: 1 }; var p = { x: 2 }; var orig = o; o.x = (o = p); return orig.x.x + ':' + (orig.x === p) + ':' + p.x; } var r = f();")).to_equal("1|2:true:2")
+        expect(both("function f() { var a = [10, 20]; var i = 0; a[i] = (i = 1); return a[0] + ':' + a[1] + ':' + i; } var r = f();")).to_equal("1|1:20:1")
+        expect(both("function f() { var o = { tag: 'O', m: function(x) { return this.tag + ':' + x.tag; } }; var p = { tag: 'P', m: function(x) { return 'BAD'; } }; return o.m(o = p); } var r = f();")).to_equal("3|O:P")
+        expect(both("function f() { var a = [10, 20]; var b = [99, 88]; return '' + a[(a = b) && 0] + ':' + (a === b); } var r = f();")).to_equal("1|10:true")
+        expect(both("function f(x) { switch (x) { case (x = 2): return 'two'; case 1: return 'one'; default: return 'other'; } } var r = f(1);")).to_equal("1|one")
+        expect(both("function f() { var x = 42; x = { v: x }; var y = 10; var z = 0; y = (y > 0 && (z = y)); return x.v + ':' + y + ':' + z; } var r = f();")).to_equal("1|42:10:10")
+
+    it "keeps JS coercion on JS_BC_STEP_LOCAL for -= 1, = x - 1, and += 1":
+        expect(both("function f(x) { x -= 1; return typeof x + ':' + x; } var r = f('5');")).to_equal("1|number:4")
+        expect(both("function f(x) { x = x - 1; return typeof x + ':' + x; } var r = f('5');")).to_equal("1|number:4")
+        expect(both("function f(x) { x += 1; return typeof x + ':' + x; } var r = f('5');")).to_equal("1|string:51")
+        expect(both("function f(x) { x = x + 1; return typeof x + ':' + x; } var r = f('5');")).to_equal("1|string:51")
+
+    it "binds sloppy-mode window this in bytecode plain calls and preserves method/call/apply/bind this":
+        expect(both_with_window(r"function f() { return this === window; } var g = function() { return this === window; }; var r = '' + f() + ':' + g() + ':' + (function() { return this === window; })();")).to_equal("3|true:true:true")
+        expect(both_with_window(r"var topArrow = () => this === window; function outer() { var innerArrow = () => this === window; return innerArrow(); } var r = '' + topArrow() + ':' + topArrow.call({ v: 1 }) + ':' + outer();")).to_equal("3|true:true:true")
+        expect(both_with_window(r"var o = { v: 4, m: function() { return this.v; } }; function f() { return this === window ? 'W' : (this === null ? 'N' : '' + this.v); } var b = f.bind({ v: 7 }); var r = '' + o.m() + ':' + f.call({ v: 9 }) + ':' + f.apply({ v: 8 }, []) + ':' + b() + ':' + f.call(null) + ':' + f.call(undefined);")).to_equal("2|4:9:8:7:N:W")
