@@ -1,0 +1,72 @@
+# QEMU test lane child entry.
+#
+# Invoked only when separate_qemu_tests finds QEMU/baremetal test files,
+# keeping std.test_runner.qemu_test_runner and app.test_daemon.qemu_broker
+# out of the core CLI / test_runner_main static closure.
+
+use std.sffi.cli_args.{cli_get_args}
+use std.common.convert.{try_parse_int}
+use std.nogc_sync_mut.io.file_ops.{file_read, file_atomic_write}
+use std.test_runner.test_runner_types.{TestFileResult, TestOptions}
+use std.test_runner.test_runner_args.{parse_test_args}
+use std.test_runner.qemu_test_runner.{run_qemu_tests_all}
+
+fn _flag_val(args: [text], key: text) -> text:
+    val prefix = "--{key}="
+    for arg in args:
+        if arg.starts_with(prefix):
+            return arg[prefix.len():]
+    ""
+
+fn main() -> i64:
+    val args = cli_get_args()
+    val files_path = _flag_val(args, "files")
+    val output_path = _flag_val(args, "output")
+    if files_path == "" or output_path == "":
+        eprint "test-qemu lane error: --files and --output are required"
+        return 2
+    val raw_files = file_read(files_path) ?? ""
+    var files: [text] = []
+    for line in raw_files.split("\n"):
+        val trimmed = line.trim()
+        if trimmed != "":
+            files.push(trimmed)
+
+    var options = parse_test_args([])
+    val timeout_raw = _flag_val(args, "timeout")
+    if timeout_raw != "":
+        options.timeout = try_parse_int(timeout_raw) ?? options.timeout
+    val fmt = _flag_val(args, "format")
+    if fmt != "":
+        options.format = fmt
+    options.verbose = _flag_val(args, "verbose") == "true"
+    options.fail_fast = _flag_val(args, "fail-fast") == "true"
+    options.safe_mode = _flag_val(args, "safe-mode") == "true"
+    options.force_rebuild = _flag_val(args, "force-rebuild") == "true"
+    options.keep_artifacts = _flag_val(args, "keep-artifacts") == "true"
+    options.gc_log = _flag_val(args, "gc-log") == "true"
+    options.gc_off = _flag_val(args, "gc-off") == "true"
+
+    val results = run_qemu_tests_all(files, options)
+    var out_lines: [text] = ["{results.len()}"]
+    for r in results:
+        out_lines.push(r.path)
+        out_lines.push("{r.passed}")
+        out_lines.push("{r.failed}")
+        out_lines.push("{r.skipped}")
+        out_lines.push("{r.pending}")
+        out_lines.push("{r.duration_ms}")
+        out_lines.push("{r.setup_ms}")
+        out_lines.push(if r.timed_out: "true" else: "false")
+        out_lines.push(if r.cached: "true" else: "false")
+        out_lines.push(r.mcdc_skip_reason)
+        out_lines.push(r.degraded_reason)
+        val err_lines = if r.error == "": [] else: r.error.split("\n")
+        out_lines.push("{err_lines.len()}")
+        for el in err_lines:
+            out_lines.push(el)
+
+    if not file_atomic_write(output_path, out_lines.join("\n")):
+        eprint "test-qemu lane error: failed to write {output_path}"
+        return 2
+    0

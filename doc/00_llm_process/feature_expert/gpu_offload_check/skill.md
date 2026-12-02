@@ -710,3 +710,33 @@ oracle is the old filter, kept verbatim in
 1920x1080 (4K pages split); compositor GUI `auto` stays CPU by contract (owner
 decision to change). Record:
 `doc/10_metrics/ui/gpu_offload/gui_4k_software_glass_2026-12-01.md`.
+
+## Releasing a frame a host is done with (2026-12-03)
+
+Measured on the seed JIT (`a02ac5ab` and `35d215c0`), 1M-element `[u32]`:
+
+- a struct literal, a struct copy, a list push and a list index **alias** the
+  array (0 KB);
+- `val p = frame.pixels` (field read into a local), `self.f = arr` and
+  `s.f = arr` **copy** it (+7,812 KB), and the old field value is not freed;
+- passing `frame.pixels` or `list[i].pixels` straight to a call does not copy.
+
+So release with `heap_release_sole_u32_array(frame.pixels)`, never through a
+local: the local is a copy and the frame stays allocated.
+
+Rules that came out of R5 (PR #13865):
+
+- A readback is the caller's only on backends listed by
+  `engine2d_readback_pixels_are_callers` (`engine2d/backend.spl`): software,
+  cpu, vulkan. DirectX hands out its cached field. Gate every release on it
+  and add a backend only after a `SIMPLE_ARRAY_FREE_QUARANTINE=1` run.
+- A pure state function (`ide_native_type(state, ..)`) must not release
+  `state.last_frame`: specs apply it to one state twice. Release where the
+  single holder replaces its state (`*_native_host_adopt`).
+- A frame pushed into a per-frame input is released when the NEXT input is
+  built (`HostCompositor._release_gui_content_frames`), which covers every
+  early return of the render path.
+- Measure capacity around the product call only; a spec's own pixel-buffer
+  read is a frame-sized copy.
+- What is left after the frames are released is in
+  `doc/08_tracking/bug/host_compositor_draw_ir_frame_residue_2026-12-03.md`.
