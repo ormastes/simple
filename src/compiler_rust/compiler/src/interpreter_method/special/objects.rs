@@ -498,6 +498,23 @@ pub fn handle_constructor_methods(
             }));
         }
     }
+    // The flat `Name` is another module's class, but the caller sees an enum
+    // `Name` (`resolve_class_in_scope` found no class in scope): run that
+    // enum's static, scored like `Name__m(..)`.
+    if crate::interpreter::enum_name_declared(class_name) && crate::interpreter::owner_module_enum(class_name).is_some() {
+        if let Some(mangled) = crate::interpreter::interpreter_call::mangled_static_name(class_name, method, functions) {
+            return crate::interpreter::interpreter_call::evaluate_identifier_user_call(
+                &mangled,
+                args,
+                env,
+                functions,
+                classes,
+                enums,
+                impl_methods,
+            )
+            .map(Some);
+        }
+    }
 
     if method == "default" && args.is_empty() {
         if let Some(val) = primitive_default_value(class_name) {

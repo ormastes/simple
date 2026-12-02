@@ -1838,11 +1838,13 @@ thread_local! {
     /// `CLASS_NAME_OWNERS`: an enum and a class sharing a name never rename
     /// one another.
     static ENUM_NAME_OWNERS: RefCell<HashMap<String, Vec<Arc<str>>>> = RefCell::new(HashMap::new());
-    /// Bare `Enum__m` names whose enum another module also declares: the first
-    /// owner registered them bare, so a call from a module that sees the other
-    /// `Enum` must resolve through its scope instead of taking the bare entry.
-    /// Empty unless two modules declare an enum of one name; while non-empty,
-    /// every identifier call hashes its name against it.
+    /// Bare `Type__m` names whose enum another module also declares (or an enum
+    /// and another module's class of that name): the first owner registered
+    /// them bare, so a call from a module that sees the other `Type` must
+    /// resolve through its scope instead of taking the bare entry.
+    /// Empty unless two modules declare an enum (or an enum and a class) of
+    /// one name; while non-empty, every identifier call hashes its name
+    /// against it.
     static SHARED_ENUM_STATICS: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
 }
 
@@ -1876,6 +1878,30 @@ pub(crate) fn note_enum_owner(name: &str, owner: &str) {
 /// Whether a module other than `owner` already declared an enum named `name`.
 pub(crate) fn enum_name_owned_elsewhere(name: &str, owner: &str) -> bool {
     ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.iter().any(|o| **o != *owner)))
+}
+
+/// Whether any module is recorded as declaring an enum named `name`.
+pub(crate) fn enum_name_declared(name: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().contains_key(name))
+}
+
+/// Whether `owner` is recorded as a declarer of enum `name`.
+pub(crate) fn enum_declared_by(name: &str, owner: &str) -> bool {
+    ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).is_some_and(|owners| owners.iter().any(|o| **o == *owner)))
+}
+
+/// Prefix the statics of `owner`'s enum `name` register under (`<key>__m`):
+/// the bare name for the first recorded declarer, unless another module's
+/// class of that name already holds it; the owner identity otherwise. Record
+/// `owner` with `note_enum_owner` first. Independent of where the enum or an
+/// `impl` of it sits in its file.
+pub(crate) fn enum_static_key(name: &str, owner: &str) -> String {
+    let first_owner = ENUM_NAME_OWNERS.with(|t| t.borrow().get(name).and_then(|owners| owners.first().cloned()));
+    if first_owner.is_some_and(|first| *first != *owner) || class_name_owned_elsewhere(name, owner) {
+        crate::interpreter::flatten_owner_mangled_name(owner, name)
+    } else {
+        name.to_owned()
+    }
 }
 
 /// Whether several modules declare an enum named `name`.
@@ -2021,6 +2047,14 @@ pub fn clear_entry_owner_classes() {
         t.borrow_mut().remove(ENTRY_OWNER);
     });
     retain_class_owners(|owner| owner != ENTRY_OWNER);
+    // The entry's enums too: the next entry records its own.
+    ENUM_NAME_OWNERS.with(|t| {
+        let mut t = t.borrow_mut();
+        for owners in t.values_mut() {
+            owners.retain(|o| **o != *ENTRY_OWNER);
+        }
+        t.retain(|_, owners| !owners.is_empty());
+    });
 }
 
 /// After an `impl` block enriched a class definition (`Arc::make_mut` gave
@@ -2317,6 +2351,11 @@ pub fn resolve_class_in_scope(
     let owner = current_owner();
     if let Some(def) = scoped_walk(&owner, name) {
         return Ok(Some(def));
+    }
+    // The caller's `name` is an enum another module's class shares the name
+    // with: no class is in scope, so `Name.m(..)` reaches the enum's statics.
+    if enum_name_declared(name) && owner_module_enum(name).is_some() {
+        return Ok(None);
     }
     if !class_name_is_shared(name) {
         // One owner at most: the flat table, else that owner's definition
