@@ -1,0 +1,199 @@
+# Pure shell tokenization, chain/pipeline detection, path helpers, and expr evaluation.
+#
+# Zero SimpleOS kernel, VFS, GUI, compositor, or POSIX-compat dependencies so both
+# hosted `shs` and SimpleOS `ShellApp` can share command parsing without heavy imports.
+#
+# MDSOC: feature dimension, shell layer
+
+pub fn shell_parse_command(input: text) -> [text]:
+    """Split command input into argv tokens, handling single/double quotes and backslash escapes."""
+    var tokens: [text] = []
+    var current = ""
+    var in_single_quote = false
+    var in_double_quote = false
+    var escaped = false
+
+    for ch in input:
+        if escaped:
+            current = "{current}{ch}"
+            escaped = false
+        elif ch == "\\" and not in_single_quote:
+            escaped = true
+        elif ch == "'" and not in_double_quote:
+            in_single_quote = not in_single_quote
+        elif ch == "\"" and not in_single_quote:
+            in_double_quote = not in_double_quote
+        elif ch == " " and not in_single_quote and not in_double_quote:
+            if current != "":
+                tokens = tokens.push(current)
+                current = ""
+        else:
+            current = "{current}{ch}"
+
+    if current != "":
+        tokens = tokens.push(current)
+    tokens
+
+@allow(primitive_api)
+pub fn shell_has_pipeline(input: text) -> bool:
+    """Return true if input contains an unquoted '|' character."""
+    var in_single_quote = false
+    var in_double_quote = false
+    var escaped = false
+
+    for ch in input:
+        if escaped:
+            escaped = false
+        elif ch == "\\" and not in_single_quote:
+            escaped = true
+        elif ch == "'" and not in_double_quote:
+            in_single_quote = not in_single_quote
+        elif ch == "\"" and not in_single_quote:
+            in_double_quote = not in_double_quote
+        elif ch == "|" and not in_single_quote and not in_double_quote:
+            return true
+    false
+
+@allow(primitive_api)
+pub fn shell_find_chain_op(s: text, op: text) -> i32:
+    """Find op in s outside of quotes. Returns position or -1."""
+    var in_single_quote = false
+    var in_double_quote = false
+    var escaped = false
+    var i = 0
+    while i < s.len():
+        val ch = s.slice(i, i + 1)
+        if escaped:
+            escaped = false
+        elif ch == "\\" and not in_single_quote:
+            escaped = true
+        elif ch == "'" and not in_double_quote:
+            in_single_quote = not in_single_quote
+        elif ch == "\"" and not in_single_quote:
+            in_double_quote = not in_double_quote
+        elif not in_single_quote and not in_double_quote and i + op.len() <= s.len():
+            if s.slice(i, i + op.len()) == op:
+                return i
+        i = i + 1
+    -1
+
+@allow(primitive_api)
+pub fn shell_has_host_unsupported_op(cmd: text, tokens: [text]) -> bool:
+    """Return true when cmd uses unquoted pipelines, redirections, or trailing `&`."""
+    if shell_has_pipeline(cmd):
+        return true
+    for tok in tokens:
+        if tok == "&" or tok == ">" or tok == ">>" or tok == "<" or tok == "2>" or tok == "2>&1":
+            return true
+        elif tok.ends_with("&") or tok.starts_with(">") or tok.starts_with("<") or tok.starts_with("2>"):
+            return true
+    false
+
+pub fn shell_parent_path(path: text) -> text:
+    """Get the parent directory of a POSIX path."""
+    if path == "/":
+        return "/"
+    var last_slash = 0
+    var i = 0
+    for ch in path:
+        if ch == "/":
+            last_slash = i
+        i = i + 1
+    if last_slash == 0:
+        return "/"
+    path.slice(0, last_slash)
+
+pub fn shell_basename_of(path: text) -> text:
+    """Return the last component of a path."""
+    if path == "/" or path == "":
+        return path
+    val normalized = if path.ends_with("/"): path.slice(0, path.len() - 1) else: path
+    var last_slash = -1
+    var i = 0
+    for ch in normalized:
+        if ch == "/":
+            last_slash = i
+        i = i + 1
+    if last_slash < 0:
+        return normalized
+    normalized.slice(last_slash + 1, normalized.len())
+
+pub fn shell_unquote_simple(s: text) -> text:
+    """Strip surrounding single or double quotes from a string."""
+    if s.len() >= 2:
+        val first = s.slice(0, 1)
+        val last = s.slice(s.len() - 1, s.len())
+        if (first == "\"" and last == "\"") or (first == "'" and last == "'"):
+            return s.slice(1, s.len() - 1)
+    s
+
+fn _expr_parse_i64(s: text) -> Result<i64, text>:
+    if s == "":
+        return Err("expr: non-integer argument")
+    var neg = false
+    var idx = 0
+    if s.starts_with("-"):
+        neg = true
+        idx = 1
+    if idx >= s.len():
+        return Err("expr: non-integer argument")
+    var acc: i64 = 0
+    while idx < s.len():
+        val ch = s.slice(idx, idx + 1)
+        if ch < "0" or ch > "9":
+            return Err("expr: non-integer argument")
+        val digit = (ch.to_i32() - "0".to_i32()) as i64
+        acc = acc * 10 + digit
+        idx = idx + 1
+    if neg:
+        return Ok(0 - acc)
+    Ok(acc)
+
+@allow(primitive_api)
+pub fn shell_expr_eval(args: [text]) -> (text, text, i32):
+    """Evaluate integer arithmetic/comparison `expr ARG1 OP ARG2` -> (stdout, stderr, exit_code)."""
+    if args.len() < 3:
+        return ("", "expr: syntax error", 2)
+    val left_r = _expr_parse_i64(args[0])
+    val right_r = _expr_parse_i64(args[2])
+    if left_r.is_err() or right_r.is_err():
+        return ("", "expr: non-integer argument", 2)
+    val left = left_r.unwrap()
+    val right = right_r.unwrap()
+    val op = args[1]
+    match op:
+        "+": ("{left + right}", "", 0)
+        "-": ("{left - right}", "", 0)
+        "*": ("{left * right}", "", 0)
+        "/":
+            if right == 0:
+                return ("", "expr: division by zero", 2)
+            ("{left / right}", "", 0)
+        "%":
+            if right == 0:
+                return ("", "expr: division by zero", 2)
+            ("{left % right}", "", 0)
+        "=":
+            val v = if left == right: 1 else: 0
+            ("{v}", "", if v == 1: 0 else: 1)
+        "!=":
+            val v = if left != right: 1 else: 0
+            ("{v}", "", if v == 1: 0 else: 1)
+        "<":
+            val v = if left < right: 1 else: 0
+            ("{v}", "", if v == 1: 0 else: 1)
+        ">":
+            val v = if left > right: 1 else: 0
+            ("{v}", "", if v == 1: 0 else: 1)
+        "<=":
+            val v = if left <= right: 1 else: 0
+            ("{v}", "", if v == 1: 0 else: 1)
+        ">=":
+            val v = if left >= right: 1 else: 0
+            ("{v}", "", if v == 1: 0 else: 1)
+        _:
+            ("", "expr: unknown operator '{op}'", 2)
+
+export shell_parse_command, shell_has_pipeline, shell_find_chain_op
+export shell_has_host_unsupported_op, shell_parent_path, shell_basename_of
+export shell_unquote_simple, shell_expr_eval
