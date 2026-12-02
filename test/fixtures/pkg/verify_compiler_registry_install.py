@@ -1,10 +1,13 @@
-"""Pack, sign and install an exact Windows Phase 4 compiler payload locally."""
+"""Pack, sign and install an exact native Phase 4 compiler payload locally."""
 
 import argparse
 import hashlib
 import io
 import json
 import os
+import platform
+import stat
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,6 +20,7 @@ from verify_offline_stream_install import long_path
 
 PACKAGE = "@fixture/phase4-preview"
 TARGET = "x86_64-pc-windows-msvc"
+LINUX_TARGET = "x86_64-unknown-linux-gnu"
 EXPECTED_MEMBERS = {"bin/simple.exe", "share/simple/LICENSE", "share/simple/THIRD_PARTY_NOTICES.md",
                     "metadata/package.sdn", "metadata/integrity.sdn"}
 
@@ -26,10 +30,14 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def packed_closure_inventory(packed_tar):
+def expected_members(executable):
+    return (EXPECTED_MEMBERS - {"bin/simple.exe"}) | {executable}
+
+
+def packed_closure_inventory(packed_tar, executable="bin/simple.exe"):
     inventory = {}
     for member in packed_tar:
-        assert member.isfile() and member.name in EXPECTED_MEMBERS and member.name not in inventory, member.name
+        assert member.isfile() and member.name in expected_members(executable) and member.name not in inventory, member.name
         digest = hashlib.sha256()
         size = 0
         with packed_tar.extractfile(member) as stream:
@@ -38,11 +46,11 @@ def packed_closure_inventory(packed_tar):
                 digest.update(chunk)
         assert size == member.size, member.name
         inventory[member.name] = (size, digest.hexdigest())
-    assert set(inventory) == EXPECTED_MEMBERS
+    assert set(inventory) == expected_members(executable)
     return inventory
 
 
-def verify_installed_closure(installed_compiler, inventory):
+def verify_installed_closure(installed_compiler, inventory, executable="bin/simple.exe"):
     assert installed_compiler.parent.name == "bin"
     generation = installed_compiler.parent.parent
     actual_members = {}
@@ -50,8 +58,10 @@ def verify_installed_closure(installed_compiler, inventory):
         assert not path.is_symlink(), path
         if path.is_file():
             actual_members[path.relative_to(generation).as_posix()] = (path.stat().st_size, file_digest(path))
-    assert set(inventory) == EXPECTED_MEMBERS
+    assert set(inventory) == expected_members(executable)
     assert actual_members == inventory, (actual_members, inventory)
+    if executable == "bin/simple":
+        assert stat.S_IMODE(installed_compiler.stat().st_mode) == 0o755
 
 
 def closure_selfcheck():
@@ -91,10 +101,31 @@ def closure_selfcheck():
             target.write_bytes(original)
         (generation / "extra").write_bytes(b"unexpected")
         refuses()
+    if os.name == "posix":
+        with tempfile.TemporaryDirectory(prefix="pkg-posix-mode-oracle-") as temporary:
+            generation = Path(temporary)
+            inventory = {}
+            for name in expected_members("bin/simple"):
+                destination = generation / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(name.encode("ascii"))
+                inventory[name] = (destination.stat().st_size, file_digest(destination))
+            executable = generation / "bin/simple"
+            executable.chmod(0o755)
+            verify_installed_closure(executable, inventory, "bin/simple")
+            executable.chmod(0o644)
+            try:
+                verify_installed_closure(executable, inventory, "bin/simple")
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError("Closure oracle accepted a non-executable installed compiler")
     print("PASS strict closure oracle; no native compiler executed")
 
 
 def main():
+    if not __debug__:
+        raise RuntimeError("Qualification requires Python assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("client", type=Path, nargs="?")
     parser.add_argument("compiler", type=Path, nargs="?")
@@ -105,6 +136,7 @@ def main():
     parser.add_argument("--legacy-bootstrap-archive", type=Path)
     parser.add_argument("--temp-parent", type=Path)
     parser.add_argument("--strict-closure", action="store_true")
+    parser.add_argument("--target", choices=(TARGET, LINUX_TARGET), default=TARGET)
     parser.add_argument("--expected-client-sha256")
     parser.add_argument("--expected-legacy-sha256")
     parser.add_argument("--toolchain-version", type=Path)
@@ -117,12 +149,28 @@ def main():
     if (not args.client or not args.compiler or not args.expected_sha256 or not args.version
             or args.compiler_abi is None or args.package_epoch is None or not args.legacy_bootstrap_archive):
         parser.error("client, compiler, expected digest, version, compatibility epochs and notice archive are required")
-    if os.name != "nt":
+    if args.target == LINUX_TARGET:
+        if args.toolchain_version is None:
+            parser.error("Linux native closure requires the explicit approved toolchain manifest")
+        if not args.strict_closure or sys.platform != "linux" or platform.machine() != "x86_64":
+            parser.error("Linux closure requires strict x86-64 native Linux")
+        if not (os.confstr("CS_GNU_LIBC_VERSION") or "").startswith("glibc "):
+            parser.error("Linux closure requires GNU libc")
+    elif os.name != "nt":
         parser.error("This fixture runs an exact Windows/MSVC compiler payload")
+    executable = "bin/simple" if args.target == LINUX_TARGET else "bin/simple.exe"
+    if args.target == LINUX_TARGET:
+        for native in (args.client, args.compiler):
+            if native.is_symlink() or not native.is_file():
+                parser.error("Linux native inputs must be regular files, not symlinks")
+            with native.open("rb") as stream:
+                header = stream.read(20)
+            if len(header) != 20 or header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
+                parser.error("Linux native inputs must be x86-64 little-endian ELF64 binaries")
     client = args.client.resolve(strict=True)
     compiler = args.compiler.resolve(strict=True)
     if not 16 * 1024 * 1024 < compiler.stat().st_size < 128 * 1024 * 1024:
-        parser.error("Expected a bounded Windows Phase 4 compiler executable")
+        parser.error("Expected a bounded Phase 4 compiler executable")
     if file_digest(compiler) != args.expected_sha256:
         parser.error("Compiler digest differs from the selected evidence")
 
@@ -140,10 +188,10 @@ def main():
     root = Path(tempfile.mkdtemp(prefix="pkg-phase4-install-", dir=args.temp_parent)).resolve()
     payload = root / "payload"
     (payload / "bin").mkdir(parents=True)
-    target = payload / "bin/simple.exe"
+    target = payload / executable
     shutil.copyfile(compiler, target)
     assert file_digest(target) == args.expected_sha256
-    paths = [{"path": "bin/simple.exe", "mode": 493}]
+    paths = [{"path": executable, "mode": 493}]
     share = payload / "share/simple"
     share.mkdir(parents=True)
     notices = {"LICENSE", "THIRD_PARTY_NOTICES.md"}
@@ -166,7 +214,7 @@ def main():
                     "name": PACKAGE, "version": args.version, "kind": "compiler"},
         "archive": {"format": "simple-spk-archive/1", "container": "tar", "compression": "gzip"},
         "artifact": {"role": "distribution", "phase_schema": "simple-bootstrap-phase/1", "phase": 4},
-        "platform": {"host": TARGET, "profile": "release"},
+        "platform": {"host": args.target, "profile": "release"},
         "compatibility": {"package_epoch": args.package_epoch, "compiler_abi": args.compiler_abi},
         "dependencies": [],
     }
@@ -177,6 +225,13 @@ def main():
     env = dict(os.environ, SIMPLE_USER_STORAGE_ROOT=str(store),
                SIMPLE_WORKTREE_STORAGE_ROOT=str(worktree))
     env.pop("SIMPLE_LIB", None)
+    if args.target == LINUX_TARGET:
+        home = root / "home"
+        home.mkdir()
+        env = {"PATH": os.environ["PATH"], "HOME": str(home), "LANG": "C",
+               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+               "SIMPLE_USER_STORAGE_ROOT": str(store),
+               "SIMPLE_WORKTREE_STORAGE_ROOT": str(worktree)}
 
     def run(label, command, cwd=root):
         result = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
@@ -188,38 +243,38 @@ def main():
 
     archive = root / "compiler.spk"
     packed = run("pack", [client, "pkg", "pack", f"--plan={plan}",
-        f"--payload-root={payload}", f"--output={archive}", f"--target={TARGET}",
+        f"--payload-root={payload}", f"--output={archive}", f"--target={args.target}",
         "--streaming-stored", "--release-sidecar"])
     digest = file_digest(archive)
     assert digest.encode("ascii") in packed
     assert f"length: {archive.stat().st_size}".encode("ascii") in packed
     with tarfile.open(archive, "r:gz") as packed_tar:
-        assert packed_tar.getmember("bin/simple.exe").mode == 0o755
+        assert packed_tar.getmember(executable).mode == 0o755
         if args.strict_closure:
-            inventory = packed_closure_inventory(packed_tar)
-            assert inventory["bin/simple.exe"] == (target.stat().st_size, args.expected_sha256)
+            inventory = packed_closure_inventory(packed_tar, executable)
+            assert inventory[executable] == (target.stat().st_size, args.expected_sha256)
             for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
                 source = share / name
                 assert inventory[f"share/simple/{name}"] == (source.stat().st_size, file_digest(source))
         else:
-            with packed_tar.extractfile("bin/simple.exe") as stream:
+            with packed_tar.extractfile(executable) as stream:
                 assert hashlib.file_digest(stream, "sha256").hexdigest() == args.expected_sha256
 
     snapshot = root / "snapshot"
     # The CLI emits the canonical release sidecar on stdout.
     sidecar = packed
     with tempfile.TemporaryDirectory(prefix="keys-", dir=root) as signing:
-        export_offline(Path(signing), snapshot, archive.read_bytes(), TARGET, package_name=PACKAGE,
+        export_offline(Path(signing), snapshot, archive.read_bytes(), args.target, package_name=PACKAGE,
                        package_version=args.version, package_kind="compiler", release_sidecar=sidecar)
     installed = json.loads(run("install", [client, "pkg", "install", f"{PACKAGE}@{args.version}",
         f"--registry={REGISTRY}", f"--registry-binding={snapshot / 'binding.sdn'}",
         f"--registry-snapshot-dir={snapshot}", f"--toolchain-version={toolchain}",
         "--kind=compiler", "--phase=4", "--json"]))
     assert installed == {"status": "activated", "archive_sha256": digest}
-    (installed_compiler,) = long_path(store).rglob("simple.exe")
+    (installed_compiler,) = long_path(store).rglob(Path(executable).name)
     assert file_digest(installed_compiler) == args.expected_sha256
     if args.strict_closure:
-        verify_installed_closure(installed_compiler, inventory)
+        verify_installed_closure(installed_compiler, inventory, executable)
     assert run("version", [installed_compiler, "--version"]).strip() == f"Simple v{args.version}".encode()
 
     project = root / "project"
@@ -229,11 +284,13 @@ def main():
     run("git-init", ["git", "init", "-q"], project)
     run("git-add", ["git", "add", "--", "src/hello.spl"], project)
     run("git-commit", ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-        "-c", "core.hooksPath=NUL", "-c", "commit.gpgsign=false", "commit", "-qm", "Add Hello"], project)
+        "-c", f"core.hooksPath={os.devnull}", "-c", "commit.gpgsign=false", "commit", "-qm", "Add Hello"], project)
     hello = run("hello", [installed_compiler, "run", "src/hello.spl"], project)
     if args.strict_closure:
         assert b"PACKAGED_COMPILER_HELLO" in hello.splitlines()
         print(f"PASS exact installed compiler closure payload={args.expected_sha256} members=5")
+        if args.target == LINUX_TARGET:
+            print(f"PASS native target={args.target} installed mode=0755 payload={args.expected_sha256}")
     else:
         assert b"PACKAGED_COMPILER_HELLO" in hello
     print(f"PASS signed Phase 4 preview, archive={digest}, payload={args.expected_sha256}, {root}")
