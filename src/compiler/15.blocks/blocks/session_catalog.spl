@@ -6,7 +6,14 @@
 # and domain-reported dependency/signature summaries from global mutable BlockRegistry state.
 
 use compiler.blocks.definition.{BlockDefinition}
-use compiler.common.extension_sdk.dsl_profile_catalog.{DslProfileDescriptor, dsl_profile_descriptors_v1}
+use compiler.common.extension_sdk.dsl_profile_catalog.{DslProfileDescriptor, dsl_profile_descriptors_v1, dsl_profile_by_id}
+use compiler.common.extension_sdk.domain_verification_v1.{
+    domain_verification_contract_v1, domain_verification_helper_abi_v2,
+    DomainVerificationSpecV1, DomainVerificationHelperV2,
+    DomainVerificationDiagnosticV1, VerificationBatchItemV2, VerificationBatchReportV2,
+    run_domain_verification_session_v2
+}
+use std.common.diagnostics.span.{Span}
 
 enum ExtensionLevel:
     E0Library
@@ -104,6 +111,8 @@ struct SessionBlockCatalog:
     block_bindings: [SessionBlockBinding]
     frozen: bool
     source_profiles: [DslProfileDescriptor] = []
+    verification_specs: [DomainVerificationSpecV1] = []
+    verification_helpers: [DomainVerificationHelperV2] = []
 
 fn _catalog_list_contains_text(items: [text], needle: text) -> bool:
     for item in items:
@@ -120,8 +129,43 @@ impl SessionBlockCatalog:
             extension_dialects: [],
             block_bindings: [],
             frozen: true,
-            source_profiles: []
+            source_profiles: [],
+            verification_specs: [],
+            verification_helpers: []
         )
+
+    fn resolve_verification_spec(module_path: text, symbol_name: text, attachment_kind: text) -> DomainVerificationSpecV1?:
+        for spec in self.verification_specs:
+            if spec.attachment.matches_resolved(module_path, symbol_name, attachment_kind, false):
+                return Some(spec)
+        None
+
+    fn resolve_verification_helper(helper_id: text) -> DomainVerificationHelperV2?:
+        if helper_id == "":
+            return None
+        for helper in self.verification_helpers:
+            if helper.describe().helper_id == helper_id:
+                return Some(helper)
+        None
+
+    fn verify_resolved_attachment_v2(
+        module_path: text,
+        symbol_name: text,
+        attachment_kind: text,
+        items: [VerificationBatchItemV2]
+    ) -> Result<VerificationBatchReportV2, DomainVerificationDiagnosticV1>:
+        match self.resolve_verification_spec(module_path, symbol_name, attachment_kind):
+            case None:
+                Ok(VerificationBatchReportV2(
+                    helper_id: "none",
+                    admitted: true,
+                    checked_count: items.len(),
+                    matched_count: 0,
+                    diagnostics: []
+                ))
+            case Some(spec):
+                val helper_opt = self.resolve_verification_helper(spec.mandatory_helper_id)
+                run_domain_verification_session_v2(spec, helper_opt, self.session_epoch, items)
 
     fn resolve_profile_by_id(profile_id: text) -> DslProfileDescriptor?:
         for p in self.source_profiles:
@@ -229,6 +273,8 @@ struct SessionCatalogBuilder:
     block_bindings: [SessionBlockBinding]
     errors: [CaptureEnvelopeError]
     source_profiles: [DslProfileDescriptor] = []
+    verification_specs: [DomainVerificationSpecV1] = []
+    verification_helpers: [DomainVerificationHelperV2] = []
 
 impl SessionCatalogBuilder:
     static fn new(session_epoch: i64) -> SessionCatalogBuilder:
@@ -239,7 +285,9 @@ impl SessionCatalogBuilder:
             extension_dialects: [],
             block_bindings: [],
             errors: [],
-            source_profiles: []
+            source_profiles: [],
+            verification_specs: [],
+            verification_helpers: []
         )
 
     static fn from_catalog(base: SessionBlockCatalog, session_epoch: i64) -> SessionCatalogBuilder:
@@ -262,6 +310,12 @@ impl SessionCatalogBuilder:
         var profiles: [DslProfileDescriptor] = []
         for p in base.source_profiles:
             profiles.push(p)
+        var vspecs: [DomainVerificationSpecV1] = []
+        for vs in base.verification_specs:
+            vspecs.push(vs)
+        var vhelpers: [DomainVerificationHelperV2] = []
+        for vh in base.verification_helpers:
+            vhelpers.push(vh)
         SessionCatalogBuilder(
             session_epoch: session_epoch,
             builtin_keywords: keywords,
@@ -269,8 +323,81 @@ impl SessionCatalogBuilder:
             extension_dialects: dialects,
             block_bindings: bindings,
             errors: [],
-            source_profiles: profiles
+            source_profiles: profiles,
+            verification_specs: vspecs,
+            verification_helpers: vhelpers
         )
+
+    me register_verification_spec(spec: DomainVerificationSpecV1) -> bool:
+        if spec.contract_version != domain_verification_contract_v1():
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: spec.profile_id,
+                line: 0,
+                column: 0,
+                message: "unsupported verification contract '" + spec.contract_version + "'"
+            ))
+            return false
+        var known_profile = false
+        for p in self.source_profiles:
+            if p.profile_id == spec.profile_id:
+                known_profile = true
+        if not known_profile and dsl_profile_by_id(spec.profile_id).is_some():
+            known_profile = true
+        if not known_profile:
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: spec.profile_id,
+                line: 0,
+                column: 0,
+                message: "verification spec profile_id '" + spec.profile_id + "' is not declared in dsl_profile_catalog"
+            ))
+            return false
+        if spec.attachment.module_path == "" or spec.attachment.symbol_name == "":
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: spec.profile_id,
+                line: 0,
+                column: 0,
+                message: "verification attachment requires canonical module_path and symbol_name"
+            ))
+            return false
+        for existing in self.verification_specs:
+            if existing.profile_id == spec.profile_id and existing.attachment.canonical_id() == spec.attachment.canonical_id():
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: spec.attachment.symbol_name,
+                    line: 0,
+                    column: 0,
+                    message: "duplicate verification attachment '" + spec.attachment.canonical_id() + "'"
+                ))
+                return false
+        self.verification_specs.push(spec)
+        true
+
+    me register_verification_helper(helper: DomainVerificationHelperV2) -> bool:
+        val desc = helper.describe()
+        if desc.helper_id == "" or desc.abi_version != domain_verification_helper_abi_v2():
+            self.errors.push(CaptureEnvelopeError(
+                kind: CaptureEnvelopeErrorKind.InvalidMetadata,
+                alias_name: desc.helper_id,
+                line: 0,
+                column: 0,
+                message: "V2 verification helper requires non-empty helper_id and abi_version == 2"
+            ))
+            return false
+        for existing in self.verification_helpers:
+            if existing.describe().helper_id == desc.helper_id:
+                self.errors.push(CaptureEnvelopeError(
+                    kind: CaptureEnvelopeErrorKind.AliasCollision,
+                    alias_name: desc.helper_id,
+                    line: 0,
+                    column: 0,
+                    message: "duplicate V2 verification helper '" + desc.helper_id + "'"
+                ))
+                return false
+        self.verification_helpers.push(helper)
+        true
 
     me register_declared_profile(profile: DslProfileDescriptor) -> bool:
         if profile.profile_id == "" or profile.owner_module == "":
@@ -401,7 +528,9 @@ impl SessionCatalogBuilder:
             extension_dialects: self.extension_dialects,
             block_bindings: self.block_bindings,
             frozen: true,
-            source_profiles: self.source_profiles
+            source_profiles: self.source_profiles,
+            verification_specs: self.verification_specs,
+            verification_helpers: self.verification_helpers
         ))
 
 @allow(primitive_api)  # session_epoch identifies the immutable catalog epoch
