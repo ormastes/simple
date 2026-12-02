@@ -9,12 +9,13 @@ use os.apps.drawer.drawer_app.{
     DRAWER_MAX_ENTRIES,
     DrawerEntry,
     DrawerApp,
-    drawer_categories
+    drawer_categories,
+    drawer_app_id_from_binary
 }
 
 fn require_widget(tree: UITree, id: text) -> WidgetNode:
     val found = tree.find_widget(id)
-    assert_not_equal(found, nil)
+    expect(found.is_some()).to_equal(true)
     found.unwrap()
 
 fn sample_entries() -> [DrawerEntry]:
@@ -172,3 +173,47 @@ describe "DrawerApp (CutefishOS Application Launcher)":
         val empty_tree = app.build_ui().current_tree()
         val empty_msg = require_widget(empty_tree, "drawer_empty")
         expect(empty_msg.get_prop("content")).to_contain("No matching applications")
+
+    it "handles trailing slashes, UTF-8 query bounds/backspace, entry dedup/cap, grid clamps, and Home/End/Shift+Tab":
+        # Trailing-slash binary path normalization
+        expect(drawer_app_id_from_binary("/sys/apps/drawer/", "Drawer")).to_equal("drawer")
+        expect(drawer_app_id_from_binary("///", "Fallback")).to_equal("fallback")
+
+        # UTF-8 query truncation and Backspace safety
+        var app = DrawerApp.with_entries(sample_entries())
+        app.set_search_query("café")
+        expect(app.search_query).to_equal("café")
+        app.handle_key("Backspace")
+        expect(app.search_query).to_equal("caf")
+
+        # Long non-ASCII query truncates cleanly by code-point count
+        var long_utf8 = ""
+        var i = 0
+        while i < DRAWER_MAX_QUERY_LEN + 5:
+            long_utf8 = "{long_utf8}é"
+            i = i + 1
+        app.set_search_query(long_utf8)
+        expect(app.search_query.len() as i32).to_equal(DRAWER_MAX_QUERY_LEN)
+
+        # Home / End / Shift+Tab and grid bounds clamping
+        app.clear_search()
+        app.set_grid_size(0, 99)
+        expect(app.grid_cols).to_equal(1)
+        expect(app.grid_rows).to_equal(6)
+        app.handle_key("End")
+        expect(app.selected_index).to_equal(8)
+        app.handle_key("Home")
+        expect(app.selected_index).to_equal(0)
+        app.handle_key("Shift+Tab")
+        expect(app.active_category).to_equal("Games")
+
+        # Deduplication & DRAWER_MAX_ENTRIES cap
+        var bulk: [DrawerEntry] = []
+        bulk.push(DrawerEntry(app_id: "dup", name: "Dup1", description: "d", category: "System", binary: "/sys/apps/dup", icon: "x"))
+        bulk.push(DrawerEntry(app_id: "dup", name: "Dup2", description: "d", category: "System", binary: "/sys/apps/dup", icon: "x"))
+        var k = 0
+        while k < DRAWER_MAX_ENTRIES + 20:
+            bulk.push(DrawerEntry(app_id: "app_{k}", name: "App {k}", description: "d", category: "Utilities", binary: "/sys/apps/app_{k}", icon: "x"))
+            k = k + 1
+        val capped = DrawerApp.with_entries(bulk)
+        expect(capped.entries.len() as i32).to_equal(DRAWER_MAX_ENTRIES)

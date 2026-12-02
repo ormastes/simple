@@ -81,6 +81,33 @@ fn _mask_dots(count: i32) -> text:
         i = i + 1
     out
 
+pub struct LockerUserCredential:
+    """Per-user salted SHA-256 credential record (no plaintext stored)."""
+    username: text
+    salt: text
+    digest: text
+
+fn _strip_ascii_prefix(s: text, prefix: text) -> text:
+    val pbytes = prefix.bytes().len()
+    val sbytes = s.bytes().len()
+    if pbytes >= sbytes:
+        return ""
+    s.slice(pbytes, sbytes)
+
+fn _drop_last_char(s: text) -> text:
+    var chars: [text] = []
+    for ch in s:
+        chars.push(ch)
+    val n = chars.len() as i32
+    if n <= 1:
+        return ""
+    var out = ""
+    var i: i32 = 0
+    while i < n - 1:
+        out = "{out}{chars[i]}"
+        i = i + 1
+    out
+
 # =========================================================================
 # ScreenLockerApp
 # =========================================================================
@@ -90,6 +117,7 @@ pub class ScreenLockerApp:
     username: text
     session_name: text
     available_users: [text]
+    user_credentials: [LockerUserCredential]
     switch_user_open: bool
     clock_hour: i32
     clock_minute: i32
@@ -113,10 +141,14 @@ impl ScreenLockerApp:
 
     pub static fn new(username: text, session_name: text, salt: text, expected_hash: text) -> ScreenLockerApp:
         """Create a lock screen backed by a pre-computed salted SHA-256 credential hash."""
+        var creds: [LockerUserCredential] = []
+        if expected_hash != "":
+            creds.push(LockerUserCredential(username: username, salt: salt, digest: expected_hash))
         ScreenLockerApp(
             username: username,
             session_name: session_name,
             available_users: [username],
+            user_credentials: creds,
             switch_user_open: false,
             clock_hour: 9,
             clock_minute: 41,
@@ -164,17 +196,54 @@ impl ScreenLockerApp:
         self.cooldown_base_secs = _clamp_i32(cooldown_secs, 1, LOCKER_MAX_COOLDOWN_SECS)
 
     pub me set_available_users(users: [text]):
-        """Populate switch-user picker list (bounded to LOCKER_MAX_USERS)."""
+        """Populate switch-user picker list (deduplicated and bounded to LOCKER_MAX_USERS)."""
         var bounded: [text] = []
         var count: i32 = 0
         for u in users:
             val cleaned = u.trim()
             if cleaned != "" and count < LOCKER_MAX_USERS:
-                bounded.push(cleaned)
-                count = count + 1
+                var duplicate = false
+                for existing in bounded:
+                    if existing == cleaned:
+                        duplicate = true
+                if not duplicate:
+                    bounded.push(cleaned)
+                    count = count + 1
         if bounded.len() == 0:
             bounded.push(self.username)
         self.available_users = bounded
+
+    pub me add_user_credential(username: text, salt: text, expected_hash: text):
+        """Register or update a per-user salted SHA-256 credential hash (bounded to LOCKER_MAX_USERS)."""
+        val cleaned = username.trim()
+        if cleaned == "" or expected_hash == "":
+            return
+        var updated: [LockerUserCredential] = []
+        var replaced = false
+        for cred in self.user_credentials:
+            if cred.username == cleaned:
+                updated.push(LockerUserCredential(username: cleaned, salt: salt, digest: expected_hash))
+                replaced = true
+            else:
+                updated.push(cred)
+        if not replaced and (updated.len() as i32) < LOCKER_MAX_USERS:
+            updated.push(LockerUserCredential(username: cleaned, salt: salt, digest: expected_hash))
+        self.user_credentials = updated
+        # Ensure user is selectable if space remains
+        var in_list = false
+        for u in self.available_users:
+            if u == cleaned:
+                in_list = true
+        if not in_list and (self.available_users.len() as i32) < LOCKER_MAX_USERS:
+            self.available_users.push(cleaned)
+
+    pub me add_user_passphrase_hash(username: text, salt: text, passphrase: text):
+        """Hash passphrase for a user immediately and store only the salted digest."""
+        val cleaned = username.trim()
+        if cleaned == "":
+            return
+        val digest = locker_hash_credential(salt, cleaned, passphrase)
+        self.add_user_credential(cleaned, salt, digest)
 
     pub fn formatted_time() -> text:
         """Return zero-padded HH:MM clock readout."""
@@ -200,14 +269,15 @@ impl ScreenLockerApp:
     # -- Lockout & Clock Ticking ------------------------------------------
 
     pub me tick(elapsed_secs: i32):
-        """Advance clock and decrement any active lockout cooldown timer."""
+        """Advance clock (64-bit safe) and decrement any active lockout cooldown timer."""
         if elapsed_secs <= 0:
             return
-        val total_secs = self.clock_hour * 3600 + self.clock_minute * 60 + self.clock_second + elapsed_secs
-        val day_secs = total_secs % 86400
-        self.clock_hour = day_secs / 3600
-        self.clock_minute = (day_secs % 3600) / 60
-        self.clock_second = day_secs % 60
+        val cur_secs: i64 = (self.clock_hour as i64) * 3600 + (self.clock_minute as i64) * 60 + (self.clock_second as i64)
+        val total_secs: i64 = cur_secs + (elapsed_secs as i64)
+        val day_secs: i64 = total_secs % 86400
+        self.clock_hour = (day_secs / 3600) as i32
+        self.clock_minute = ((day_secs % 3600) / 60) as i32
+        self.clock_second = (day_secs % 60) as i32
 
         if self.state == LockerState.LockedOut:
             self.cooldown_remaining_secs = self.cooldown_remaining_secs - elapsed_secs
@@ -226,22 +296,28 @@ impl ScreenLockerApp:
         self.input_buffer = ""
 
     pub me lock():
-        """Re-engage the screen lock and clear any transient input/status."""
-        self.state = LockerState.Locked
+        """Re-engage the screen lock without bypassing any active lockout cooldown."""
         self.input_buffer = ""
         self.unlock_granted = false
-        self.error_message = ""
         self.pending_system_action = ""
         self.switch_user_open = false
+        if self.state == LockerState.LockedOut and self.cooldown_remaining_secs > 0:
+            self.error_message = "Too many failed attempts. Try again in {self.cooldown_remaining_secs}s"
+            return
+        self.state = LockerState.Locked
+        self.error_message = ""
 
     fn _verify_candidate(candidate: text) -> bool:
         if self.has_custom_verifier:
             val f = self.custom_verifier
             return f(self.username, candidate)
-        if self.credential_hash == "":
-            return false
-        val digest = locker_hash_credential(self.credential_salt, self.username, candidate)
-        constant_time_compare(digest, self.credential_hash)
+        for cred in self.user_credentials:
+            if cred.username == self.username:
+                if cred.digest == "":
+                    return false
+                val digest = locker_hash_credential(cred.salt, self.username, candidate)
+                return constant_time_compare(digest, cred.digest)
+        false
 
     pub me attempt_unlock() -> bool:
         """Verify current input buffer and update lock/cooldown state."""
@@ -280,13 +356,20 @@ impl ScreenLockerApp:
     # -- Quick Session & Power Actions ------------------------------------
 
     pub me select_user(new_user: text):
-        """Switch active login target user (must exist in available_users) and wipe input."""
+        """Switch active login target user (must exist in available_users), wipe input, and preserve lock/lockout invariants."""
         for u in self.available_users:
             if u == new_user:
                 self.username = u
                 self.input_buffer = ""
                 self.switch_user_open = false
-                self.error_message = ""
+                if self.state == LockerState.Unlocked:
+                    self.state = LockerState.Locked
+                    self.unlock_granted = false
+                    self.error_message = ""
+                else if self.state == LockerState.LockedOut:
+                    self.error_message = "Too many failed attempts. Try again in {self.cooldown_remaining_secs}s"
+                else:
+                    self.error_message = ""
                 return
 
     pub me take_pending_system_action() -> text:
@@ -306,9 +389,8 @@ impl ScreenLockerApp:
             self.clear_input()
             return
         if action == "locker.backspace":
-            val n = self.input_buffer.len() as i32
-            if n > 0:
-                self.input_buffer = self.input_buffer.slice(0, n - 1)
+            if self.state == LockerState.Locked and self.input_buffer != "":
+                self.input_buffer = _drop_last_char(self.input_buffer)
             return
         if action == "locker.switch_user":
             if self.available_users.len() > 1:
@@ -317,7 +399,7 @@ impl ScreenLockerApp:
                 self.pending_system_action = "switch_user"
             return
         if action.starts_with("locker.select_user."):
-            val target = action.slice(19, action.len())
+            val target = _strip_ascii_prefix(action, "locker.select_user.")
             self.select_user(target)
             return
         if action == "locker.power.suspend":
@@ -343,10 +425,8 @@ impl ScreenLockerApp:
             self.clear_input()
             return
         if key == "Backspace":
-            if self.state == LockerState.Locked:
-                val n = self.input_buffer.len() as i32
-                if n > 0:
-                    self.input_buffer = self.input_buffer.slice(0, n - 1)
+            if self.state == LockerState.Locked and self.input_buffer != "":
+                self.input_buffer = _drop_last_char(self.input_buffer)
             return
         if self.state != LockerState.Locked:
             return
@@ -411,9 +491,11 @@ impl ScreenLockerApp:
 
         if self.switch_user_open:
             var user_buttons: [WidgetNode] = []
+            var u_idx: i32 = 0
             for u in self.available_users:
                 val u_label = if u == self.username: "[{u}]" else: u
-                user_buttons.push(button("locker_user_{u}", u_label, "locker.select_user.{u}"))
+                user_buttons.push(button("locker_user_item_{u_idx}", u_label, "locker.select_user.{u}"))
+                u_idx = u_idx + 1
             root_children.push(panel("locker_user_picker", "Switch User", user_buttons))
 
         val quick_bar = row("locker_quick_actions", [

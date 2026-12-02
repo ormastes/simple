@@ -14,7 +14,7 @@ use os.apps.screen_locker.screen_locker_app.{
 
 fn require_widget(tree: UITree, id: text) -> WidgetNode:
     val found = tree.find_widget(id)
-    assert_not_equal(found, nil)
+    expect(found.is_some()).to_equal(true)
     found.unwrap()
 
 fn custom_pin_verifier(user: text, pin: text) -> bool:
@@ -161,7 +161,7 @@ describe "ScreenLockerApp (CutefishOS Lock Screen & Login Manager)":
         app.handle_action("locker.switch_user")
         expect(app.switch_user_open).to_equal(true)
         val picker_tree = app.build_ui().current_tree()
-        val bob_btn = require_widget(picker_tree, "locker_user_bob")
+        val bob_btn = require_widget(picker_tree, "locker_user_item_1")
         expect(bob_btn.get_prop("action")).to_equal("locker.select_user.bob")
 
         app.handle_action("locker.select_user.bob")
@@ -180,3 +180,74 @@ describe "ScreenLockerApp (CutefishOS Lock Screen & Login Manager)":
 
         app.handle_action("locker.power.shutdown")
         expect(app.take_pending_system_action()).to_equal("shutdown")
+
+    it "prevents lockout bypass on lock() or select_user(), supports multi-user hash auth, and fails closed":
+        var app = ScreenLockerApp.with_passphrase_hash("alice", "SimpleOS Desktop", "s-a", "alicepw")
+        app.add_user_passphrase_hash("bob", "s-b", "bobpw")
+        app.set_lockout_policy(2, 20)
+
+        # Trigger lockout
+        app.handle_key("x")
+        app.handle_key("Enter")
+        app.handle_key("y")
+        app.handle_key("Enter")
+        expect(app.state).to_equal(LockerState.LockedOut)
+        expect(app.cooldown_remaining_secs).to_equal(20)
+
+        # Re-locking while LockedOut must NOT bypass cooldown
+        app.lock()
+        expect(app.state).to_equal(LockerState.LockedOut)
+        expect(app.cooldown_remaining_secs).to_equal(20)
+        expect(app.error_message).to_contain("20s")
+
+        # Switching user during LockedOut keeps cooldown intact
+        app.select_user("bob")
+        expect(app.username).to_equal("bob")
+        expect(app.state).to_equal(LockerState.LockedOut)
+        expect(app.error_message).to_contain("20s")
+
+        # Wait out cooldown -> Bob unlocks with Bob's password (not Alice's)
+        app.tick(20)
+        expect(app.state).to_equal(LockerState.Locked)
+        app.handle_key("a")
+        app.handle_key("l")
+        app.handle_key("i")
+        app.handle_key("c")
+        app.handle_key("e")
+        app.handle_key("p")
+        app.handle_key("w")
+        app.handle_key("Enter")
+        expect(app.state).to_equal(LockerState.Locked)
+
+        app.handle_key("b")
+        app.handle_key("o")
+        app.handle_key("b")
+        app.handle_key("p")
+        app.handle_key("w")
+        app.handle_key("Enter")
+        expect(app.state).to_equal(LockerState.Unlocked)
+
+        # Switching user while Unlocked forces re-lock
+        app.select_user("alice")
+        expect(app.username).to_equal("alice")
+        expect(app.state).to_equal(LockerState.Locked)
+        expect(app.unlock_granted).to_equal(false)
+
+        # Empty-hash instance fails closed; user list deduplicates & caps at LOCKER_MAX_USERS
+        var closed = ScreenLockerApp.new("nobody", "SimpleOS", "s", "")
+        closed.handle_key("a")
+        expect(closed.attempt_unlock()).to_equal(false)
+
+        var many_users: [text] = ["dup", "dup"]
+        var idx = 0
+        while idx < LOCKER_MAX_USERS + 5:
+            many_users.push("user_{idx}")
+            idx = idx + 1
+        closed.set_available_users(many_users)
+        expect(closed.available_users.len() as i32).to_equal(LOCKER_MAX_USERS)
+
+        # Large tick delta stays non-negative
+        closed.tick(1000000000)
+        expect(closed.clock_hour).to_be_greater_than(-1)
+        expect(closed.clock_minute).to_be_greater_than(-1)
+        expect(closed.clock_second).to_be_greater_than(-1)
