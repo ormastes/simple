@@ -226,11 +226,14 @@ runner trees.
 Candidates on the plain `run` startup path. These are listed only and not
 edited, because another lane owns baseline run memory:
 
-- `src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl:543-558`:
-  `fn_joined` and `decl_joined`, one row per function or declaration of each
-  lazily loaded module. The size grows with the module's function count.
-- `src/compiler/10.frontend/core/source_facts.spl:150-153`: per-token
-  `current = current + " "` column padding, sized by line width.
+- `src/compiler/10.frontend/core/interpreter/module_loader_lazy.spl:543-558` (plus
+  `lazy_scan_probe` at `:219-222`): **fixed (Wave 2 Lane B)** — replaced
+  quadratic loop string concatenation with `.join("\n")` / `.join(" ")`, plus
+  `call_method_eval.spl` `Array.join` using `parts.join(separator)`.
+- `src/compiler/10.frontend/core/source_facts.spl:150-153`: **fixed (Wave 2 Lane B)**
+  — replaced per-token `current = current + " "` and `lines[index] = current + piece`
+  with O(log pad) `_source_facts_spaces` chunking, per-line `[text]` parts +
+  tracked `line_lens`, and a single `.join("")` per line.
 - `src/compiler/10.frontend/core/parser_use_path.spl:99-103`: `module_path`
   segments. These are bounded and small.
 - `src/compiler/10.frontend/core/interpreter/cli_eval.spl:104-145`: CLI help
