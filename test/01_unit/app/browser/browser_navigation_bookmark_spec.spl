@@ -28,8 +28,10 @@ use common.ui.key_code.{
 }
 use common.ui.access.{WinTextActionRequest}
 use std.common.js.types.pair.{Pair}
-use std.gc_async_mut.web.browser_session.{BrowserBookmarkSnapshot}
+use std.gc_async_mut.web.browser_session.{BrowserBookmarkSnapshot, BrowserSession, BrowserResponse}
 use std.io_runtime.{file_write_exact, file_read_result, file_delete, getpid, time_now_unix_micros}
+use app.browser.https_credential_guard.{RedirectDowngradeStatus, sanitize_redirect_headers}
+use app.browser.page_loader.{BrowserPageLoadStatus, browser_load_page_hop}
 use app.browser.browser_types.{
     BrowserFlag, BrowserModifierFlag, BrowserModifiers,
     BrowserWindowEvent, BrowserWindowEventKind,
@@ -289,7 +291,61 @@ describe "Bookmark persistence (bookmarks.sdn + atomic write + JSON export/impor
         expect(imp.unwrap().entries[0].second).to_equal("Alpha")
 
         expect(import_bookmarks_json("{\"schema\":\"wrong\",\"version\":1,\"bookmarks\":[]}").is_err()).to_equal(true)
+        expect(import_bookmarks_json("{\"schema\":\"simple-browser-bookmarks-v1\",\"version\":1.0,\"bookmarks\":[]}").is_ok()).to_equal(true)
+        expect(import_bookmarks_json("{\"schema\":\"simple-browser-bookmarks-v1\",\"version\":1.5,\"bookmarks\":[]}").is_err()).to_equal(true)
+        expect(import_bookmarks_json("{\"schema\":\"simple-browser-bookmarks-v1\",\"version\":\"1\",\"bookmarks\":[]}").is_err()).to_equal(true)
+        expect(import_bookmarks_json("{\"schema\":\"simple-browser-bookmarks-v1\",\"version\":1,\"bookmarks\":\"bad\"}").is_err()).to_equal(true)
+        expect(import_bookmarks_json("{\"schema\":\"simple-browser-bookmarks-v1\",\"version\":1,\"bookmarks\":[{\"url\":123,\"title\":\"x\"}]}").is_err()).to_equal(true)
         val _ = file_delete(jpath)
+
+    it "tracks 3xx document redirects hop-by-hop inside BrowserSession and blocks unsafe hops":
+        var session = BrowserSession.new_without_runtime()
+        expect(session.begin_network_navigation("https://example.com/start", "GET", "", "", "").is_ok()).to_equal(true)
+        val req1_opt = session.take_pending_request()
+        expect(req1_opt.is_some()).to_equal(true)
+        val req1 = req1_opt.unwrap()
+        expect(req1.url).to_equal("https://example.com/start")
+
+        val redir_resp = BrowserResponse.create(
+            request_id: req1.id,
+            kind: req1.kind,
+            url: req1.url,
+            status: 302,
+            headers: "Location: https://example.com/final\r\n",
+            body: "",
+            error: ""
+        )
+        expect(session.commit_network_response(redir_resp).is_ok()).to_equal(true)
+
+        val req2_opt = session.take_pending_request()
+        expect(req2_opt.is_some()).to_equal(true)
+        val req2 = req2_opt.unwrap()
+        expect(req2.url).to_equal("https://example.com/final")
+
+        val ok_resp = BrowserResponse.create(
+            request_id: req2.id,
+            kind: req2.kind,
+            url: req2.url,
+            status: 200,
+            headers: "Content-Type: text/html; charset=utf-8",
+            body: "<html><head><title>Redirected</title></head><body>done</body></html>",
+            error: ""
+        )
+        expect(session.commit_network_response(ok_resp).is_ok()).to_equal(true)
+        expect(session.current_url).to_equal("https://example.com/final")
+        expect(session.current_title).to_equal("Redirected")
+
+        expect(browser_load_page_hop("simple://home", "GET", "").status == BrowserPageLoadStatus.Blocked).to_equal(true)
+        expect(browser_load_page_hop("javascript:alert(1)", "GET", "").status == BrowserPageLoadStatus.Blocked).to_equal(true)
+        val cross = sanitize_redirect_headers(
+            "https://a.example/start",
+            "https://b.example/target",
+            "Authorization: Basic YQ==\r\nCookie: sid=1\r\nAccept: text/html",
+            []
+        )
+        expect(cross.allowed_headers.contains("Authorization")).to_equal(false)
+        expect(cross.allowed_headers.contains("Cookie")).to_equal(false)
+        expect(cross.allowed_headers.contains("Accept: text/html")).to_equal(true)
 
 describe "Interactive shell layout, hit-testing, 2D painting, and isolation":
     it "aligns painted chrome bounds and pointer hit-rects identically":

@@ -30,10 +30,10 @@
 ## 2. Frozen Shared Interfaces & System SSpec Contract
 
 ### 2.1 Shared Nominal Contracts Across Lanes
-1. **Window Event Bridge (`src/app/browser/gui_window.spl`):**
-   - `BrowserWindowEventKind` (`None`, `Close`, `Resized`, `MouseButton`, `MouseMoved`, `MouseWheel`, `Keyboard`, `TextInput`)
-   - `BrowserModifiers` (`shift`, `ctrl`, `alt`, `meta`)
-   - `BrowserWindowEvent` (`kind`, `x`, `y`, `wheel_dy`, `button`, `pressed`, `keycode`, `scancode`, `text_ch`, `modifiers`)
+1. **Window Event Bridge (`src/app/browser/gui_window.spl` & `src/app/browser/browser_types.spl`):**
+   - `BrowserWindowEventKind` (`None`, `Close`, `Resized`, `Moved`, `Focused`, `Unfocused`, `ScaleChanged`, `KeyDown`, `KeyUp`, `TextInput`, `MouseDown`, `MouseUp`, `MouseMove`, `MouseWheel`)
+   - `BrowserModifiers` (`shift`, `ctrl`, `alt`, `meta` as `BrowserModifierFlag`)
+   - `BrowserWindowEvent` (`kind`, `x`, `y`, `width`, `height`, `wheel_x`, `wheel_y`, `button`, `keycode`, `scancode`, `text_ch`, `modifiers`)
 2. **Shell, Chrome & Bookmarks (`src/app/browser/browser_types.spl`, `navigation_controller.spl`, `bookmark_store.spl`, `interactive_shell.spl`):**
    - `BrowserBackendChoice` (`Auto`, `Vulkan`, `Cpu`)
    - `BrowserFocusTarget` (`AddressInput`, `ChromeControl`, `PageContent`)

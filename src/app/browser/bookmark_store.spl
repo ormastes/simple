@@ -10,12 +10,12 @@
 use std.common.sdn.value.{SdnValue}
 use std.common.sdn.parser.{parse as sdn_parse}
 use std.common.sdn.encode.{sdn_encode_canonical}
-use std.common.json.{
-    JsonBuilder, JsonArrayBuilder,
-    json_object_get, json_to_array, json_to_string, json_to_number,
-    json_is_object, json_is_array, json_is_string, json_is_number
+use std.common.json.{JsonBuilder, JsonArrayBuilder}
+use std.common.json.parser.{json_parse_limits_default}
+use std.common.json.value.{
+    JsonValue, json_parse_value_strict_bounded, json_value_type,
+    json_value_get, json_value_as_text, json_value_as_i64, json_value_as_array
 }
-use std.common.json.parser.{json_parse_strict_bounded_with_error, json_parse_limits_default}
 use std.common.js.types.pair.{Pair}
 use std.gc_async_mut.web.browser_session.{
     BrowserSession, BrowserBookmarkSnapshot, browser_bookmark_stored_title
@@ -217,67 +217,65 @@ pub fn export_bookmarks_json_file(path: text, snapshot: BrowserBookmarkSnapshot)
     Ok(BrowserBookmarkCount(value: snapshot.entries.len().to_i32()))
 
 pub fn import_bookmarks_json(source: text) -> Result<BrowserBookmarkSnapshot, text>:
-    """Explicitly import bookmarks from JSON text via std.common.json (fail-closed validation)."""
+    """Explicitly import bookmarks from JSON text via typed std.common.json.value (fail-closed validation)."""
     if source.trim() == "":
         return Err("corrupt bookmarks JSON: empty input")
-    val (parsed, err) = json_parse_strict_bounded_with_error(source, json_parse_limits_default())
-    if err != "":
-        return Err("corrupt bookmarks JSON: {err}")
-    if not json_is_object(parsed):
+    val root = match json_parse_value_strict_bounded(source, json_parse_limits_default()):
+        Ok(v): v
+        Err(err): return Err("corrupt bookmarks JSON: {err}")
+    if json_value_type(root) != "object":
         return Err("corrupt bookmarks JSON: root must be an object")
-    val schema_opt = json_object_get(parsed, "schema")
-    if schema_opt.is_none():
-        return Err("corrupt bookmarks JSON: missing or invalid schema")
-    val schema_raw = schema_opt.unwrap()
-    if not json_is_string(schema_raw):
-        return Err("corrupt bookmarks JSON: missing or invalid schema")
-    val schema_val = json_to_string(schema_raw)
-    if schema_val.is_none() or schema_val.unwrap() != BROWSER_BOOKMARKS_SCHEMA:
+    val schema_str = match json_value_get(root, "schema"):
+        Some(sv):
+            match json_value_as_text(sv):
+                Some(s): s
+                None: return Err("corrupt bookmarks JSON: missing or invalid schema")
+        None:
+            return Err("corrupt bookmarks JSON: missing or invalid schema")
+    if schema_str != BROWSER_BOOKMARKS_SCHEMA:
         return Err("corrupt bookmarks JSON: unexpected schema")
-    val ver_opt = json_object_get(parsed, "version")
-    if ver_opt.is_none():
-        return Err("corrupt bookmarks JSON: missing or invalid version")
-    val ver_raw = ver_opt.unwrap()
-    if not json_is_number(ver_raw):
-        return Err("corrupt bookmarks JSON: missing or invalid version")
-    val ver_num = json_to_number(ver_raw)
-    if ver_num.is_none():
-        return Err("corrupt bookmarks JSON: invalid version")
-    val ver_i64 = ver_num.unwrap().to_i64()
+    val ver_i64 = match json_value_get(root, "version"):
+        Some(vv):
+            if json_value_type(vv) != "number":
+                return Err("corrupt bookmarks JSON: missing or invalid version")
+            match json_value_as_i64(vv):
+                Some(n): n
+                None: return Err("corrupt bookmarks JSON: unsupported version")
+        None:
+            return Err("corrupt bookmarks JSON: missing or invalid version")
     if ver_i64 != BROWSER_BOOKMARKS_SCHEMA_VERSION:
         return Err("corrupt bookmarks JSON: unsupported version")
-    val arr_opt = json_object_get(parsed, "bookmarks")
-    if arr_opt.is_none():
-        return Err("corrupt bookmarks JSON: missing or invalid bookmarks array")
-    val arr_raw = arr_opt.unwrap()
-    if not json_is_array(arr_raw):
-        return Err("corrupt bookmarks JSON: missing or invalid bookmarks array")
-    val arr_items = json_to_array(arr_raw)
-    if arr_items.is_none():
-        return Err("corrupt bookmarks JSON: bookmarks field must be an array")
-    val items = arr_items.unwrap()
+    val items = match json_value_get(root, "bookmarks"):
+        Some(bv):
+            match json_value_as_array(bv):
+                Some(arr): arr
+                None: return Err("corrupt bookmarks JSON: missing or invalid bookmarks array")
+        None:
+            return Err("corrupt bookmarks JSON: missing or invalid bookmarks array")
     if items.len().to_i64() > BROWSER_BOOKMARKS_MAX_ENTRIES:
         return Err("corrupt bookmarks JSON: bookmark count exceeds limit")
     var entries: [Pair<text, text>] = []
     for item in items:
-        if not json_is_object(item):
+        if json_value_type(item) != "object":
             return Err("corrupt bookmarks JSON: entry must be an object")
-        val url_opt = json_object_get(item, "url")
-        val title_opt = json_object_get(item, "title")
-        if url_opt.is_none() or title_opt.is_none():
-            return Err("corrupt bookmarks JSON: entry url and title must be strings")
-        val url_raw = url_opt.unwrap()
-        val title_raw = title_opt.unwrap()
-        if not json_is_string(url_raw) or not json_is_string(title_raw):
-            return Err("corrupt bookmarks JSON: entry url and title must be strings")
-        val url_text_opt = json_to_string(url_raw)
-        val title_text_opt = json_to_string(title_raw)
-        if url_text_opt.is_none() or title_text_opt.is_none():
-            return Err("corrupt bookmarks JSON: invalid entry url or title")
-        val valid_url = _validate_bookmark_url(url_text_opt.unwrap())?
+        val url_text = match json_value_get(item, "url"):
+            Some(uv):
+                match json_value_as_text(uv):
+                    Some(u): u
+                    None: return Err("corrupt bookmarks JSON: entry url and title must be strings")
+            None:
+                return Err("corrupt bookmarks JSON: entry url and title must be strings")
+        val title_text = match json_value_get(item, "title"):
+            Some(tv):
+                match json_value_as_text(tv):
+                    Some(t): t
+                    None: return Err("corrupt bookmarks JSON: entry url and title must be strings")
+            None:
+                return Err("corrupt bookmarks JSON: entry url and title must be strings")
+        val valid_url = _validate_bookmark_url(url_text)?
         entries.push(Pair(
             first: valid_url,
-            second: browser_bookmark_stored_title(title_text_opt.unwrap())
+            second: browser_bookmark_stored_title(title_text)
         ))
     Ok(BrowserBookmarkSnapshot.create(entries))
 

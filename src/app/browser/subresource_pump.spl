@@ -35,6 +35,7 @@ use os.hosted.hosted_browser_renderer_policy.{
     hosted_browser_remove_response_header, hosted_browser_response_header_value,
     hosted_browser_binary_hex
 }
+use app.browser.https_credential_guard.{RedirectDowngradeStatus, sanitize_redirect_headers}
 
 extern fn rt_text_to_bytes(value: text) -> [u8]
 
@@ -96,10 +97,21 @@ fn _fetch_request(
         Origin.from_url(Url.parse_or_opaque(session.document_url)).to_text()
     network.set_requester_origin(requester_origin)
     val mode = hosted_browser_fetch_mode(request.kind, request.url, requester_origin)
+    val raw_headers = hosted_browser_fetch_headers(request.headers, request.content_type)
+    val sanitized = sanitize_redirect_headers(session.document_url, request.url, raw_headers, [])
+    val raw_headers_lower = raw_headers.to_lower()
+    val has_sensitive_headers = (
+        sanitized.stripped_headers.len() > 0 or
+        raw_headers_lower.contains("cookie:") or
+        raw_headers_lower.contains("authorization:") or
+        raw_headers_lower.contains("proxy-authorization:")
+    )
+    if sanitized.downgrade_status == RedirectDowngradeStatus.BlockedHttpsToHttpDowngrade and has_sensitive_headers:
+        return Err(sanitized.reason)
     val fetch_request = FetchRequest(
         url: Url.parse_or_opaque(request.url),
         method: request.method,
-        headers: hosted_browser_fetch_headers(request.headers, request.content_type),
+        headers: sanitized.allowed_headers,
         body: rt_text_to_bytes(request.body),
         mode: mode,
         credentials: if mode == RequestMode.Cors: request.credentials else: "omit"
