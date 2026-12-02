@@ -1960,9 +1960,18 @@ RuntimeValue rt_string_reverse(RuntimeValue str) {
 }
 
 RuntimeValue rt_string_chars(RuntimeValue str) {
-    RuntimeString *s = decode_string(str); RuntimeValue arr = rt_array_new(ENCODE_INT(s ? s->len : 0));
+    RuntimeString *s = decode_string(str);
+    RuntimeValue arr = rt_array_new((RuntimeValue)(s ? s->len : 0));
     if (!s) return arr;
-    for (uint32_t i = 0; i < s->len; i++) { arr = rt_array_push(arr, rt_string_new((RuntimeValue)(uintptr_t)&s->data[i], 1)); }
+    for (uint64_t i = 0; i < s->len;) {
+        uint8_t lead = (uint8_t)s->data[i];
+        uint64_t width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= s->len) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) width = 4;
+        arr = rt_array_push(arr, rt_string_new((RuntimeValue)(uintptr_t)&s->data[i], (RuntimeValue)width));
+        i += width;
+    }
     return arr;
 }
 
@@ -6622,10 +6631,30 @@ RuntimeValue rt_text_to_bytes(RuntimeValue str)
 
 RuntimeValue rt_char_from_code(RuntimeValue code)
 {
-    int64_t c = IS_INT(code) ? DECODE_INT(code) : (int64_t)code;
-    if (c < 0 || c > 127) c = '?';
-    char buf[2] = { (char)c, '\0' };
-    return rt_string_from_cstr(buf);
+    int64_t c = (int64_t)code;
+    if (c < 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
+        return rt_string_new(0, 0);
+    char buf[4];
+    RuntimeValue len = 1;
+    if (c < 0x80) {
+        buf[0] = (char)c;
+    } else if (c < 0x800) {
+        len = 2;
+        buf[0] = (char)(0xC0 | (c >> 6));
+        buf[1] = (char)(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+        len = 3;
+        buf[0] = (char)(0xE0 | (c >> 12));
+        buf[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (c & 0x3F));
+    } else {
+        len = 4;
+        buf[0] = (char)(0xF0 | (c >> 18));
+        buf[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+        buf[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[3] = (char)(0x80 | (c & 0x3F));
+    }
+    return rt_string_new((RuntimeValue)(uintptr_t)buf, len);
 }
 
 RuntimeValue char_from_code(RuntimeValue code) { return rt_char_from_code(code); }

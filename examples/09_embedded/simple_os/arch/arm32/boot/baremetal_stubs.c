@@ -385,19 +385,20 @@ RuntimeValue rt_string_from_cstr(const char *cstr)
 
 RuntimeValue rt_string_len(RuntimeValue str)
 {
-    if (!IS_HEAP(str)) return ENCODE_INT(0);
+    if (!IS_HEAP(str)) return 0;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s) return ENCODE_INT(0);
-    return ENCODE_INT(s->len);
+    if (!s || s->hdr.type != HEAP_STRING) return 0;
+    return (RuntimeValue)s->len;
 }
 
 RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
 {
-    if (!IS_HEAP(str)) return ENCODE_INT(0);
+    if (!IS_HEAP(str)) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    int32_t i = DECODE_INT(idx);
-    if (!s || i < 0 || (uint32_t)i >= s->len) return ENCODE_INT(0);
-    return ENCODE_INT((int32_t)(unsigned char)s->data[i]);
+    if (idx > INT32_MAX) return NIL_VALUE;
+    int32_t i = (int32_t)idx;
+    if (!s || s->hdr.type != HEAP_STRING || i < 0 || (uint32_t)i >= s->len) return NIL_VALUE;
+    return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
 }
 
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
@@ -496,7 +497,7 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (!h) return NIL_VALUE;
     int32_t i = DECODE_INT(idx);
     if (h->type == HEAP_STRING) {
-        return rt_string_char_at(v, idx);
+        return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
     }
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
@@ -779,7 +780,7 @@ S1(rt_string_trim) S1(rt_string_trim_start) S1(rt_string_trim_end)
 S1(rt_string_to_upper) S1(rt_string_to_lower)
 S2(rt_string_replace) S3(rt_string_replace_all) S2(rt_string_repeat)
 S2(rt_string_pad_start) S2(rt_string_pad_end)
-S1(rt_string_reverse) S1(rt_string_chars) S1(rt_string_bytes)
+S1(rt_string_reverse) S1(rt_string_bytes)
 S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
 
 RuntimeValue rt_array_new(RuntimeValue cap_val)
@@ -851,7 +852,8 @@ RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    int32_t i = DECODE_INT(idx);
+    if (idx > INT32_MAX) return NIL_VALUE;
+    int32_t i = (int32_t)idx;
     if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
     return a->items[i];
 }
@@ -861,7 +863,8 @@ RuntimeValue rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
     if (!IS_HEAP(arr)) return NIL_VALUE;
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return NIL_VALUE;
-    int32_t i = DECODE_INT(idx);
+    if (idx > INT32_MAX) return NIL_VALUE;
+    int32_t i = (int32_t)idx;
     if (i < 0 || (uint32_t)i >= a->len) return NIL_VALUE;
     a->items[i] = val;
     return val;
@@ -873,6 +876,23 @@ RuntimeValue rt_array_len(RuntimeValue arr)
     RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
     if (!a || a->hdr.type != HEAP_ARRAY) return 0;
     return (RuntimeValue)a->len;
+}
+
+RuntimeValue rt_string_chars(RuntimeValue str)
+{
+    RuntimeString *s = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : (RuntimeString *)0;
+    RuntimeValue arr = rt_array_new(ENCODE_INT(s && s->hdr.type == HEAP_STRING ? s->len : 0));
+    if (!s || s->hdr.type != HEAP_STRING) return arr;
+    for (uint32_t i = 0; i < s->len;) {
+        uint8_t lead = (uint8_t)s->data[i];
+        uint32_t width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= s->len) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) width = 4;
+        arr = rt_array_push(arr, rt_string_new((RuntimeValue)(uintptr_t)&s->data[i], (RuntimeValue)width));
+        i += width;
+    }
+    return arr;
 }
 
 S3(rt_array_slice) S2(rt_array_contains) S2(rt_array_index_of)
@@ -1830,10 +1850,30 @@ RuntimeValue rt_text_to_upper_ascii(RuntimeValue value) { return value; }
 
 RuntimeValue rt_char_from_code(RuntimeValue code)
 {
-    int32_t c = arm32_raw_or_encoded_int(code);
-    if (c < 0 || c > 127) c = '?';
-    char buf[2] = { (char)c, '\0' };
-    return rt_string_from_cstr(buf);
+    int64_t c = (int64_t)code;
+    if (c < 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
+        return rt_string_from_cstr("");
+    char buf[5] = { 0, 0, 0, 0, 0 };
+    RuntimeValue len = 1;
+    if (c < 0x80) {
+        buf[0] = (char)c;
+    } else if (c < 0x800) {
+        len = 2;
+        buf[0] = (char)(0xC0 | (c >> 6));
+        buf[1] = (char)(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+        len = 3;
+        buf[0] = (char)(0xE0 | (c >> 12));
+        buf[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (c & 0x3F));
+    } else {
+        len = 4;
+        buf[0] = (char)(0xF0 | (c >> 18));
+        buf[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+        buf[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[3] = (char)(0x80 | (c & 0x3F));
+    }
+    return rt_string_new((RuntimeValue)(uintptr_t)buf, len);
 }
 
 RuntimeValue char_from_code(RuntimeValue code) { return rt_char_from_code(code); }

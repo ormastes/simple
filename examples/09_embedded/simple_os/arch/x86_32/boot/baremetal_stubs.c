@@ -451,19 +451,20 @@ RuntimeValue rt_string_from_cstr(const char *cstr)
 
 RuntimeValue rt_string_len(RuntimeValue str)
 {
-    if (!IS_HEAP(str)) return ENCODE_INT(0);
+    if (!IS_HEAP(str)) return 0;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    if (!s) return ENCODE_INT(0);
-    return ENCODE_INT(s->len);
+    if (!s || s->hdr.type != HEAP_STRING) return 0;
+    return (RuntimeValue)s->len;
 }
 
 RuntimeValue rt_string_char_at(RuntimeValue str, RuntimeValue idx)
 {
-    if (!IS_HEAP(str)) return ENCODE_INT(0);
+    if (!IS_HEAP(str)) return NIL_VALUE;
     RuntimeString *s = (RuntimeString *)DECODE_PTR(str);
-    int32_t i = DECODE_INT(idx);
-    if (!s || i < 0 || (uint32_t)i >= s->len) return ENCODE_INT(0);
-    return ENCODE_INT((int32_t)(unsigned char)s->data[i]);
+    int32_t i = (int32_t)idx;
+    if (!s || s->hdr.type != HEAP_STRING || i < 0 || idx != (RuntimeValue)i || (uint32_t)i >= s->len)
+        return NIL_VALUE;
+    return rt_string_new((RuntimeValue)(uintptr_t)(s->data + i), 1);
 }
 
 RuntimeValue rt_string_concat(RuntimeValue a, RuntimeValue b)
@@ -650,7 +651,7 @@ RuntimeValue rt_index_get(RuntimeValue v, RuntimeValue idx)
     if (!h) return NIL_VALUE;
     int32_t i = DECODE_INT(idx);
     if (h->type == HEAP_STRING) {
-        return rt_string_char_at(v, idx);
+        return rt_string_char_at(v, (RuntimeValue)DECODE_INT(idx));
     }
     if (h->type == HEAP_ARRAY) {
         RuntimeArray *a = (RuntimeArray *)h;
@@ -1712,6 +1713,78 @@ RuntimeValue rt_is_some(RuntimeValue value)
     return rt_is_none(value) ? 0 : 1;
 }
 
+/* The freestanding array externs take raw capacities and indices. */
+RuntimeValue rt_array_new(RuntimeValue cap_val)
+{
+    if (cap_val > 0x100000) return NIL_VALUE;
+    uint32_t cap = cap_val < 64 ? 64 : (uint32_t)cap_val;
+    size_t alloc_size = sizeof(RuntimeArray) + (size_t)cap * sizeof(RuntimeValue);
+    RuntimeArray *a = (RuntimeArray *)malloc(alloc_size);
+    if (!a) return NIL_VALUE;
+    a->hdr.type = HEAP_ARRAY;
+    a->hdr.size = (uint32_t)alloc_size;
+    a->len = 0;
+    a->cap = cap;
+    for (uint32_t i = 0; i < cap; i++) a->items[i] = NIL_VALUE;
+    return ENCODE_PTR(a);
+}
+
+/* The bool-returning push ABI cannot publish a moved heap handle. */
+int8_t rt_array_push(RuntimeValue arr, RuntimeValue val)
+{
+    if (!IS_HEAP(arr)) return 0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    if (!a || a->hdr.type != HEAP_ARRAY || a->len >= a->cap) return 0;
+    a->items[a->len++] = val;
+    return 1;
+}
+
+RuntimeValue rt_array_get(RuntimeValue arr, RuntimeValue idx)
+{
+    if (!IS_HEAP(arr)) return NIL_VALUE;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    int32_t i = (int32_t)idx;
+    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || idx != (RuntimeValue)i || (uint32_t)i >= a->len)
+        return NIL_VALUE;
+    return a->items[i];
+}
+
+int8_t rt_array_set(RuntimeValue arr, RuntimeValue idx, RuntimeValue val)
+{
+    if (!IS_HEAP(arr)) return 0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    int32_t i = (int32_t)idx;
+    if (!a || a->hdr.type != HEAP_ARRAY || i < 0 || idx != (RuntimeValue)i || (uint32_t)i >= a->len)
+        return 0;
+    a->items[i] = val;
+    return 1;
+}
+
+RuntimeValue rt_array_len(RuntimeValue arr)
+{
+    if (!IS_HEAP(arr)) return 0;
+    RuntimeArray *a = (RuntimeArray *)DECODE_PTR(arr);
+    return (!a || a->hdr.type != HEAP_ARRAY) ? 0 : (RuntimeValue)a->len;
+}
+
+RuntimeValue rt_string_chars(RuntimeValue str)
+{
+    RuntimeString *s = IS_HEAP(str) ? (RuntimeString *)DECODE_PTR(str) : (RuntimeString *)0;
+    RuntimeValue arr = rt_array_new((RuntimeValue)(s && s->hdr.type == HEAP_STRING ? s->len : 0));
+    if (!s || s->hdr.type != HEAP_STRING || arr == NIL_VALUE) return arr;
+    for (uint32_t i = 0; i < s->len;) {
+        uint8_t lead = (uint8_t)s->data[i];
+        uint32_t width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= s->len) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) width = 4;
+        RuntimeValue ch = rt_string_new((RuntimeValue)(uintptr_t)&s->data[i], (RuntimeValue)width);
+        if (ch == NIL_VALUE || !rt_array_push(arr, ch)) return NIL_VALUE;
+        i += width;
+    }
+    return arr;
+}
+
 /* ===================================================================
  * 10. No-op stubs — macro-generated runtime function stubs
  * =================================================================== */
@@ -1748,12 +1821,11 @@ S1(rt_string_trim) S1(rt_string_trim_start) S1(rt_string_trim_end)
 S1(rt_string_to_upper) S1(rt_string_to_lower)
 S2(rt_string_replace) S3(rt_string_replace_all) S2(rt_string_repeat)
 S2(rt_string_pad_start) S2(rt_string_pad_end)
-S1(rt_string_reverse) S1(rt_string_chars) S1(rt_string_bytes)
+S1(rt_string_reverse) S1(rt_string_bytes)
 S1(rt_string_is_empty) S2(rt_string_compare) S2(rt_string_format)
 
 /* --- Array --- */
-S1(rt_array_new) S2(rt_array_push) S1(rt_array_pop)
-S2(rt_array_get) S3(rt_array_set) S1(rt_array_len)
+S1(rt_array_pop)
 S3(rt_array_slice) S2(rt_array_contains) S2(rt_array_index_of)
 S2(rt_array_last_index_of) S2(rt_array_remove) S3(rt_array_insert)
 S1(rt_array_reverse) S1(rt_array_sort) S2(rt_array_sort_by)

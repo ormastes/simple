@@ -829,25 +829,29 @@ RuntimeValue rt_array_remove(RuntimeValue arr, RuntimeValue idx)
 RuntimeValue rt_char_from_code(RuntimeValue code)
 {
     int64_t c = (int64_t)code;
+    if (c < 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF))
+        return rt_string_from_cstr("");
     char buf[5] = { 0, 0, 0, 0, 0 };
-    if (c <= 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) return rt_string_from_cstr("");
-    uint32_t cp = (uint32_t)c;
-    if (cp < 0x80U) {
-        buf[0] = (char)cp;
-    } else if (cp < 0x800U) {
-        buf[0] = (char)(0xC0U | (cp >> 6));
-        buf[1] = (char)(0x80U | (cp & 0x3FU));
-    } else if (cp < 0x10000U) {
-        buf[0] = (char)(0xE0U | (cp >> 12));
-        buf[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
-        buf[2] = (char)(0x80U | (cp & 0x3FU));
+    RuntimeValue len = 1;
+    if (c < 0x80) {
+        buf[0] = (char)c;
+    } else if (c < 0x800) {
+        len = 2;
+        buf[0] = (char)(0xC0 | (c >> 6));
+        buf[1] = (char)(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+        len = 3;
+        buf[0] = (char)(0xE0 | (c >> 12));
+        buf[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[2] = (char)(0x80 | (c & 0x3F));
     } else {
-        buf[0] = (char)(0xF0U | (cp >> 18));
-        buf[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
-        buf[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
-        buf[3] = (char)(0x80U | (cp & 0x3FU));
+        len = 4;
+        buf[0] = (char)(0xF0 | (c >> 18));
+        buf[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+        buf[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+        buf[3] = (char)(0x80 | (c & 0x3F));
     }
-    return rt_string_from_cstr(buf);
+    return rt_string_new((RuntimeValue)(uintptr_t)buf, len);
 }
 
 RuntimeValue rt_text_to_bytes(RuntimeValue str)

@@ -9319,12 +9319,44 @@ RuntimeValue rt_string_chars(RuntimeValue str)
     RuntimeString *s = decode_string(str);
     RuntimeValue arr = rt_array_new(ENCODE_INT(s ? s->len : 0));
     if (!s) return arr;
-    for (uint32_t i = 0; i < s->len; i++) {
+    for (uint32_t i = 0; i < s->len;) {
+        uint8_t lead = (uint8_t)s->data[i];
+        uint32_t width = 1;
+        if (lead >= 0xC2 && lead <= 0xDF && i + 2 <= s->len) width = 2;
+        else if (lead >= 0xE0 && lead <= 0xEF && i + 3 <= s->len) width = 3;
+        else if (lead >= 0xF0 && lead <= 0xF4 && i + 4 <= s->len) width = 4;
         RuntimeValue ch = rt_string_new(
-            (RuntimeValue)(uintptr_t)&s->data[i], 1);
+            (RuntimeValue)(uintptr_t)&s->data[i], (RuntimeValue)width);
         arr = rt_array_push_handle(arr, ch);
+        i += width;
     }
     return arr;
+}
+
+/* Standalone x86_64 boots need the actual scalar owner: rt_extras.c is
+ * not present in the freestanding link roster. */
+RuntimeValue rt_char_from_code(RuntimeValue code)
+{
+    int64_t cp = (int64_t)code;
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return rt_string_new(0, 0);
+    uint8_t buf[4];
+    uint64_t len = 0;
+    if (cp < 0x80) {
+        buf[len++] = (uint8_t)cp;
+    } else if (cp < 0x800) {
+        buf[len++] = (uint8_t)(0xC0 | (cp >> 6));
+        buf[len++] = (uint8_t)(0x80 | (cp & 0x3F));
+    } else if (cp < 0x10000) {
+        buf[len++] = (uint8_t)(0xE0 | (cp >> 12));
+        buf[len++] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        buf[len++] = (uint8_t)(0x80 | (cp & 0x3F));
+    } else {
+        buf[len++] = (uint8_t)(0xF0 | (cp >> 18));
+        buf[len++] = (uint8_t)(0x80 | ((cp >> 12) & 0x3F));
+        buf[len++] = (uint8_t)(0x80 | ((cp >> 6) & 0x3F));
+        buf[len++] = (uint8_t)(0x80 | (cp & 0x3F));
+    }
+    return rt_string_new((RuntimeValue)(uintptr_t)buf, (RuntimeValue)len);
 }
 
 /* rt_string_bytes(str) — return array of byte values */
