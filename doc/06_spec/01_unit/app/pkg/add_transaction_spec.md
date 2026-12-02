@@ -201,7 +201,7 @@ assert(file_write(root + "/" + GIT_UPDATE_JOURNAL, "preserved journal"))
 val relative = "build/test-artifacts/pkg-add/" + path_basename(root)
 val layout = PackageInstallLayout(manifest_path: relative + "/simple.sdn",
     lock_path: relative + "/package.lock.sdn", view_path: relative + "/simple_modules")
-val request = package_add_request("example", "", "", root + "/source", false).unwrap()
+val request = package_add_request("example", "", "", "", root + "/source", false).unwrap()
 
 step("Refuse install and add without creating a second view or lock")
 expect(install_package_layout(layout, false, false, true, true).is_err()).to_equal(true)
@@ -252,7 +252,7 @@ assert(file_write(journal, "preserve native workspace journal"))
 val native_lock = (root + "/package.lock.sdn").replace("/", "\\")
 val layout = PackageInstallLayout(manifest_path: root + "/package.sdn",
     lock_path: native_lock, view_path: root + "/packages")
-val request = package_add_request("example", "", "", root + "/source", false).unwrap()
+val request = package_add_request("example", "", "", "", root + "/source", false).unwrap()
 
 step("Refuse writes using the native lock spelling and retain the actual workspace")
 expect(require_no_pending_git_update(native_lock).unwrap_err()).to_contain("Pending Git update journal")
