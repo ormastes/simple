@@ -66,6 +66,7 @@ mod imported_default_metadata_tests;
 mod lenient_global_diag_tests;
 mod lifetime_tests;
 mod seed_regression_tests;
+mod named_arg_eval_order_tests;
 mod struct_spread_tests;
 mod coverage_metadata_tests;
 mod conditional_empty_array_tests;
