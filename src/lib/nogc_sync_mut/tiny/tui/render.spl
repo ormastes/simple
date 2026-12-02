@@ -3,7 +3,7 @@
 use std.tiny.gui.component.{TINY_COMPONENT_BORDER, TINY_COMPONENT_BUTTON, TINY_COMPONENT_CHECKBOX, TINY_COMPONENT_DIVIDER, TINY_COMPONENT_LIST, TINY_COMPONENT_PROGRESS, TINY_COMPONENT_SCROLL_PANE, TINY_COMPONENT_TEXT, TINY_COMPONENT_TEXT_INPUT}
 use std.tiny.common.status.{TinyStatus}
 use std.tiny.gui.state.{TinyGuiState}
-use std.tiny.common.types.{TinyPoint, TinyRect, tiny_contains}
+use std.tiny.common.types.{TinyPoint, TinyRect, tiny_add_i32_saturating, tiny_contains, tiny_max_i32, tiny_min_i32}
 use std.tiny.tui.cell.{TinyCellBuffer}
 
 # Glyph-read instrumentation.
@@ -11,7 +11,7 @@ use std.tiny.tui.cell.{TinyCellBuffer}
 # Text drawing used to materialise the whole glyph array of a caption even
 # when only a few columns were visible, so its cost scaled with the source
 # string instead of the clip. This counter is the cost oracle for that: it
-# counts single-glyph reads, which are bounded by the logical extent being
+# counts single-glyph reads, which are bounded by the effective clip being
 # drawn. Module state, read and reset through the two free functions below;
 # it never affects rendering.
 var _tiny_tui_glyph_read_count = 0
@@ -31,16 +31,21 @@ fn _tiny_tui_put(buffer: TinyCellBuffer, clip: TinyRect, x: i32, y: i32, glyph: 
         buffer.put(x, y, glyph, 7, 0, attributes)
 
 fn _tiny_tui_text(buffer: TinyCellBuffer, clip: TinyRect, x: i32, y: i32, value: text, max_width: i32, attributes: i32):
-    # Read one Unicode scalar at a time, bounded by the visible column count,
-    # instead of building the caption's whole glyph array. `char_at` is the
-    # same scalar-ordinal accessor `chars()` indexes, and returns "" past the
-    # end, which is how the loop learns the caption is exhausted.
-    var index = 0
-    while index < max_width:
+    # Intersect the actual row before reading text. A logical width can be
+    # much larger than the visible clip, including wholly hidden rows.
+    if max_width <= 0 or clip.is_empty() or y < clip.y or y >= clip.bottom(): return
+    var column = tiny_max_i32(x, clip.x)
+    val right = tiny_min_i32(tiny_add_i32_saturating(x, max_width), clip.right())
+    if column >= right: return
+    # Preserve the existing char_at index and empty sentinel for left-clipped
+    # text. Cross-engine Unicode scalar conformance is tracked in #13567.
+    var index = column - x
+    while column < right:
         _tiny_tui_glyph_read_count = _tiny_tui_glyph_read_count + 1
         val glyph = value.char_at(index)
         if glyph == "": return
-        _tiny_tui_put(buffer, clip, x + index, y, glyph, attributes)
+        buffer.put(column, y, glyph, 7, 0, attributes)
+        column = column + 1
         index = index + 1
 
 fn _tiny_tui_border(buffer: TinyCellBuffer, clip: TinyRect, x: i32, y: i32, width: i32, height: i32):
