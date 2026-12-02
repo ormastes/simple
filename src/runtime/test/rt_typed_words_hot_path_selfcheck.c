@@ -68,6 +68,13 @@ static void check_cost_and_values(void) {
     CHECK(stores <= 64, "%llu table probes for %d stores; limit 64", (unsigned long long)stores, STORES);
     CHECK(reads <= 64, "%llu table probes for %d reads; limit 64", (unsigned long long)reads, STORES);
     CHECK(sum != 0, "reads must return the stored values");
+    before = probes();
+    int64_t lengths = 0;
+    for (int i = 0; i < STORES; i++) lengths += rt_array_len(a[i % 3]);
+    uint64_t length_probes = probes() - before;
+    CHECK(lengths == (int64_t)N * STORES, "length reads return each current length");
+    CHECK(length_probes <= 64, "%llu table probes for %d length reads; limit 64",
+        (unsigned long long)length_probes, STORES);
     CHECK(rt_typed_words_i64_at(a[(STORES - 1) % 3], ((STORES - 1) / 3) % N) == STORES - 1,
         "the last store must be visible");
 
@@ -98,6 +105,11 @@ static void check_cost_and_values(void) {
     CHECK(!rt_typed_words_i64_set(x, INT64_MIN, 1), "INT64_MIN is refused");
     CHECK(rt_typed_words_i64_at(x, N) == 0 && rt_typed_words_i64_at(x, -N - 1) == 0, "OOB reads are 0");
     CHECK(rt_array_len(x) == N, "refused stores do not change the length");
+    CHECK(rt_array_len(tagged) == N, "tagged alias sees the live length");
+    CHECK(rt_typed_words_i64_push(tagged, 901), "append through the tagged alias");
+    CHECK(rt_array_len(x) == N + 1 && rt_array_len(tagged) == N + 1,
+        "hot length reads see mutation through either alias");
+    CHECK(rt_typed_words_i64_at(x, -1) == 901, "append is visible through hot read");
 
     /* Freed while cached: refused (prints one "rejected invalid array" line). */
     SplArray* dead = a[1];
@@ -105,6 +117,9 @@ static void check_cost_and_values(void) {
     rt_array_free(dead);
     CHECK(!rt_typed_words_i64_set(dead, 0, 1), "a store into a freed array must be refused");
     CHECK(rt_typed_words_i64_at(dead, 0) == 0, "a read of a freed array must be refused");
+    CHECK(rt_typed_words_u32_at(dead, 0) == 0 && rt_typed_words_u64_at(dead, 0) == 0,
+        "all typed reads refuse the freed cached array");
+    CHECK(rt_array_len(dead) == 0, "length refuses the freed cached array");
     rt_array_free(a[0]);
     rt_array_free(a[2]);
 }
@@ -122,6 +137,9 @@ static void check_cached_non_array(void) {
     CHECK(rt_core_register_immortal_ptr(&fake), "register the fake header");
     CHECK(rt_core_is_registered_immortal_ptr(&fake), "the fake header is cached");
     CHECK(!rt_typed_words_i64_set((SplArray*)&fake, 0, 5), "a cached non-array handle is refused");
+    CHECK(rt_array_len((SplArray*)&fake) == 0, "length refuses a cached non-array");
+    CHECK(rt_typed_words_u32_at((SplArray*)&fake, 0) == 0 &&
+        rt_typed_words_u64_at((SplArray*)&fake, 0) == 0, "unsigned reads refuse a cached non-array");
     CHECK(rt_typed_words_i64_at((SplArray*)&fake, 0) == 0, "a cached non-array handle reads 0");
     fake.kind = RT_VALUE_HEAP_ARRAY;
     CHECK(rt_typed_words_i64_set((SplArray*)&fake, 1, 5), "a valid cached header stores");
@@ -140,16 +158,25 @@ static void check_flat_scalars(void) {
     for (size_t i = 0; i < sizeof flats / sizeof flats[0]; i++) {
         CHECK(!rt_typed_words_i64_set((SplArray*)(intptr_t)flats[i], 0, 1), "flat %lld refused", (long long)flats[i]);
         CHECK(rt_typed_words_i64_at((SplArray*)(intptr_t)flats[i], 0) == 0, "flat %lld reads 0", (long long)flats[i]);
+        CHECK(rt_array_len((SplArray*)(intptr_t)flats[i]) == 0, "flat %lld has no length", (long long)flats[i]);
     }
 }
 
 static void check_bytes_trap(void) {
-    SplArray* b = rt_array_new(4);
+    SplArray* b = rt_byte_array_new(4);
     RtCoreArray* array = rt_core_array_ptr(b);
-    CHECK(array != NULL, "bytes array");
+    CHECK(array != NULL && (array->flags & RT_CORE_ARRAY_FLAG_BYTES), "actual byte-backed array");
     CHECK(rt_typed_bytes_u8_push(b, 1), "push a byte");
-    array->flags |= RT_CORE_ARRAY_FLAG_BYTES;
-    CHECK(rt_typed_words_i64_at(b, 0) >= 0, "word read of a [u8] array decodes a byte");
+    CHECK(rt_typed_bytes_u8_push(b, 255), "push highest byte");
+    CHECK(rt_typed_words_i64_at(b, 0) == 1 && rt_typed_words_i64_at(b, -1) == 255,
+        "signed word read of bytes returns the unsigned byte");
+    CHECK(rt_typed_words_u32_at(b, 0) == 1 && rt_typed_words_u32_at(b, -1) == 255,
+        "u32 reads return the same byte");
+    CHECK(rt_typed_words_u64_at(b, 0) == 1 && rt_typed_words_u64_at(b, -1) == 255,
+        "u64 reads return the same byte");
+    CHECK(rt_typed_words_i64_at(b, 2) == 0 && rt_typed_words_u32_at(b, INT64_MIN) == 0 &&
+        rt_typed_words_u64_at(b, INT64_MAX) == 0, "byte-backed word reads reject out-of-range indices");
+    CHECK(rt_array_len(b) == 2, "byte array length remains correct");
     fflush(stdout); fflush(stderr);
     pid_t pid = fork();
     if (pid < 0) { perror("fork"); exit(2); }
@@ -184,9 +211,13 @@ static void check_second_thread(void) {
     uint64_t before = probes();
     CHECK(rt_typed_words_i64_set(a, 1, 3), "a store with a second thread alive");
     CHECK(probes() > before, "with a second thread alive the cache must not answer");
+    before = probes();
+    CHECK(rt_array_len(a) == 8, "length reads remain correct with a second thread alive");
+    CHECK(probes() > before, "multi-threaded length uses the registry");
     atomic_store(&phase, 1);
     await_phase(2);
     CHECK(!rt_typed_words_i64_set(a, 0, 4), "an array another thread freed must be refused");
+    CHECK(rt_array_len(a) == 0, "length refuses an array freed by a second thread");
     pthread_join(thread, NULL);
 }
 
