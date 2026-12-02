@@ -82,6 +82,9 @@ pub struct BenefitInput:
     margin_ns: i64
 
 val _HOTSPOT_I64_MAX: i64 = 0x7FFFFFFFFFFFFFFFi64
+val _HOTSPOT_MAX_UNITS: i64 = 1024
+val _HOTSPOT_MAX_VERSIONS: i64 = 1024
+val _HOTSPOT_MAX_FAILURES: i64 = 512
 
 fn _sat_mul(a: i64, b: i64) -> i64:
     if a <= 0 or b <= 0:
@@ -234,6 +237,9 @@ pub class HotspotService:
             self.units[existing] = unit
             self.recoveries[existing] = recovery
             return ""
+        if self.keys.len() >= _HOTSPOT_MAX_UNITS:
+            self.e3_rejected_count = self.e3_rejected_count + 1
+            return "hotspot-unit-capacity-reached"
         val slot = self.keys.len()
         self.units.push(unit)
         self.recoveries.push(recovery)
@@ -421,6 +427,18 @@ pub class HotspotService:
             native_entries: 0,
             traps: 0
         )
+        if self.versions.len() >= _HOTSPOT_MAX_VERSIONS:
+            var kept: [CodeVersion] = []
+            for existing_v in self.versions:
+                if _version_is_current(existing_v.state):
+                    kept.push(existing_v)
+            if kept.len() >= _HOTSPOT_MAX_VERSIONS:
+                var trimmed: [CodeVersion] = []
+                for ki in 1..kept.len():
+                    trimmed.push(kept[ki])
+                self.versions = trimmed
+            else:
+                self.versions = kept
         self.versions.push(version)
         val slot = self._find_slot(key)
         if slot >= 0:
@@ -453,13 +471,21 @@ pub class HotspotService:
             rec.cooldown_remaining = self.config.failure_cooldown
             self.failures[existing] = rec
             return
-        self.failures.push(FailureRecord(
+        val rec = FailureRecord(
             key: key,
             reason: reason,
             epoch: self.current_epoch,
             attempts: 1,
             cooldown_remaining: self.config.failure_cooldown
-        ))
+        )
+        if self.failures.len() >= _HOTSPOT_MAX_FAILURES:
+            var next_failures: [FailureRecord] = []
+            for fi in 1..self.failures.len():
+                next_failures.push(self.failures[fi])
+            next_failures.push(rec)
+            self.failures = next_failures
+            return
+        self.failures.push(rec)
 
     # Invalidate current code versions for `key` cleanly, returning execution to
     # Bytecode/Interpreted while preserving `TierEligibility` for future promotion.

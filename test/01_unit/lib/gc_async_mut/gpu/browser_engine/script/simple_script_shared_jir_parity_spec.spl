@@ -27,14 +27,12 @@ fn _run_ss(source: text, enable_jit: bool, step_limit: i64) -> (bool, text, [tex
     while li < vm.store.top_loop_next_id:
         native_entries = native_entries + vm.store.jir_state.coordinator.native_entry_count(li * 2 + 1)
         li = li + 1
-    (
-        ok,
-        vm.error,
-        vm.logs,
-        vm.store.jir_state.coordinator.jit_compiled_count,
-        vm.store.jir_state.coordinator.jit_native_calls,
-        native_entries
-    )
+    val comp_cnt = vm.store.jir_state.coordinator.jit_compiled_count
+    val call_cnt = vm.store.jir_state.coordinator.jit_native_calls
+    val vm_err = vm.error
+    val vm_logs = vm.logs
+    vm.close()
+    (ok, vm_err, vm_logs, comp_cnt, call_cnt, native_entries)
 
 fn _expect_ss_parity(source: text, expected_logs: [text], step_limit: i64, expect_compiled: bool):
     val (ok_ast, err_ast, logs_ast, comp_ast, _, _) = _run_ss(source, false, step_limit)
@@ -117,13 +115,73 @@ describe "Page-Simple AST -> shared JIR v1 parity and fail-closed gates":
             "print(out)\n"
         _expect_ss_parity(fallback_src, ["z000"], 0, false)
 
-    it "invalidates compiled JIR slots when a function is redefined in a later script":
+    it "invalidates compiled JIR slots when a function is redefined and compiles hot redefined code natively":
         val dom = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
         var vm = SimpleScriptDomVm.new(ConsoleBuffer.new())
         vm.install_document(dom, true)
-        expect(vm.execute("fn h(x):\n    return x + 1\nvar s = 0\nfor i in 0..10:\n    s = h(s)\nprint(s)\n")).to_equal(true)
-        expect(vm.execute("fn h(x):\n    return x * 10\nprint(h(5))\n")).to_equal(true)
-        expect(vm.logs).to_equal(["10", "50"])
+        expect(vm.execute("fn h(x):\n    return x + 1\nfn run_h():\n    var s = 0\n    var k = 0\n    while k < 10:\n        s = h(s)\n        k += 1\n    return s\nprint(run_h())\n")).to_equal(true)
+        val old_h_idx = vm.store.fn_index["h"]
+        expect(vm.store.jir_state.coordinator.native_entry_count(old_h_idx * 2) > 0).to_equal(true)
+        expect(vm.execute("fn h(x):\n    return x * 10\nvar t = h(1) + h(2) + h(3) + h(4) + h(5) + h(6) + h(7)\nprint(t)\n")).to_equal(true)
+        val new_h_idx = vm.store.fn_index["h"]
+        expect(vm.store.jir_state.coordinator.native_entry_count(new_h_idx * 2) > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.sandboxes.len() <= 1).to_equal(true)
+        expect(vm.logs).to_equal(["10", "280"])
+        vm.close()
+
+    it "matches AST-eval on I64_MIN / -1 overflow trap, function-flat block scoping, and top-level loop edge cases":
+        # (d) I64_MIN / -1 hits TRAP_INT_OVERFLOW (status=2, "jir trap 2") and must fall back cleanly instead of Deadline
+        val ov_src = "fn safe_div(a, b):\n    return a / b\nvar acc = safe_div(-9223372036854775807 - 1, -1)\nacc = safe_div(-9223372036854775807 - 1, -1)\nacc = safe_div(-9223372036854775807 - 1, -1)\nacc = safe_div(-9223372036854775807 - 1, -1)\nacc = safe_div(-9223372036854775807 - 1, -1)\nacc = safe_div(-9223372036854775807 - 1, -1)\nprint(acc)\n"
+        val (ok_ast_o, err_ast_o, logs_ast_o, comp_ast_o, _, _) = _run_ss(ov_src, false, 0)
+        val dom_o = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
+        var vm_o = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm_o.install_document(dom_o, true)
+        expect(vm_o.execute(ov_src)).to_equal(true)
+        expect(vm_o.error).to_equal("")
+        expect(ok_ast_o).to_equal(true)
+        expect(err_ast_o).to_equal("")
+        expect(comp_ast_o).to_equal(0)
+        expect(vm_o.logs).to_equal(logs_ast_o)
+        expect(vm_o.logs).to_equal(["-9223372036854775808"])
+        expect(vm_o.store.jir_state.coordinator.jit_compiled_count > 0).to_equal(true)
+        expect(vm_o.store.jir_state.coordinator.jit_fallback_count > 0).to_equal(true)
+        val sd_idx = vm_o.store.fn_index["safe_div"]
+        expect(vm_o.store.jir_state.coordinator.native_entry_count(sd_idx * 2) > 0).to_equal(true)
+        vm_o.close()
+
+        # (e1) if/while re-declaration updates outer function-flat local x (matching _ss_frame_set_var)
+        val flat_if_src = "fn flat_upd(c):\n    var x = 1\n    if c > 0:\n        var x = 2\n    return x\nvar s = 0\nfor i in 0..10:\n    s = s + flat_upd(i % 2)\nprint(s)\n"
+        _expect_ss_parity(flat_if_src, ["15"], 0, true)
+
+        val flat_wh_src = "fn flat_wh(n):\n    var x = 1\n    var k = 0\n    while k < n:\n        var x = k + 10\n        k += 1\n    return x\nvar s = 0\nfor i in 0..10:\n    s = s + flat_wh(3) + flat_wh(0)\nprint(s)\n"
+        _expect_ss_parity(flat_wh_src, ["130"], 0, true)
+
+        # (e2) Top-level loop mutating >1 global or containing return / user tail call falls back cleanly
+        val multi_top_src = "var s = 0\nvar i = 0\nwhile i < 10:\n    s = s + i\n    i += 1\nprint(s)\nprint(i)\n"
+        _expect_ss_parity(multi_top_src, ["45", "10"], 0, false)
+
+        val ret_top_src = "var s = 0\nfor i in 0..10:\n    if i == 3:\n        return s\n    s = s + i\nprint(s)\n"
+        _expect_ss_parity(ret_top_src, [], 0, false)
+
+        val tail_call_src = "var s = 0\nfn read_g():\n    return s + 5\nfor i in 0..6:\n    s = s + i\nprint(read_g())\nprint(i)\n"
+        _expect_ss_parity(tail_call_src, ["20", "5"], 0, false)
+
+        # (e3) Single sandbox reuse across multiple compile_more_jir compilations
+        val dom_b = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
+        var vm_b = SimpleScriptDomVm.new(ConsoleBuffer.new())
+        vm_b.install_document(dom_b, true)
+        var fn_idx_i = 0
+        var src_many = ""
+        while fn_idx_i < 6:
+            src_many = src_many + "fn f_{fn_idx_i}(x):\n    return x + {fn_idx_i}\n"
+            fn_idx_i = fn_idx_i + 1
+        src_many = src_many + "print(f_0(1) + f_0(2) + f_0(3) + f_0(4) + f_0(5))\n"
+        src_many = src_many + "print(f_1(1) + f_1(2) + f_1(3) + f_1(4) + f_1(5))\n"
+        expect(vm_b.execute(src_many)).to_equal(true)
+        expect(vm_b.logs).to_equal(["15", "20"])
+        expect(vm_b.store.jir_state.coordinator.compiled_modules >= 2).to_equal(true)
+        expect(vm_b.store.jir_state.coordinator.sandboxes.len()).to_equal(1)
+        vm_b.close()
 
     it "enforces fail-closed step budget and recursion depth limits in JIR execution":
         val (ok_step, err_step, _, comp_step, _, _) = _run_ss(
@@ -170,6 +228,29 @@ describe "Page-Simple AST -> shared JIR v1 parity and fail-closed gates":
         _expect_ss_parity(
             "fn d(x, y):\n    return x / y\nprint(d(20, 2))\nprint(d(20, 2))\nprint(d(20, 2))\nprint(d(20, 2))\nprint(d(20, 2))\nval m = (-9223372036854775807) - 1\nprint(d(m, -1))\n",
             ["10", "10", "10", "10", "10", "-9223372036854775808"],
+            0,
+            true
+        )
+
+    it "rejects top-level for-loop index reassignment and converges 3-hop return-type propagation":
+        # P2 #1: loop body reassignment of for_vn falls back cleanly to AST-eval
+        _expect_ss_parity(
+            "var acc = 0\nfor i in 0..10:\n    acc = acc + i\n    i = i + 2\nprint(acc)\n",
+            ["45"],
+            0,
+            false
+        )
+
+        # P2 #3: 3-hop A -> B -> C bool and float return-type propagation converges cleanly
+        _expect_ss_parity(
+            "fn leaf_b(n):\n    return n > 0\nfn mid_b(n):\n    return leaf_b(n)\nfn top_b(n):\n    return mid_b(n)\nprint(top_b(5))\nprint(top_b(4))\nprint(top_b(3))\nprint(top_b(2))\nprint(top_b(1))\nprint(top_b(0))\n",
+            ["true", "true", "true", "true", "true", "false"],
+            0,
+            true
+        )
+        _expect_ss_parity(
+            "fn leaf_f(n):\n    return 1.5\nfn mid_f(n):\n    return leaf_f(n)\nfn top_f(n):\n    return mid_f(n)\nprint(top_f(1) + top_f(2) + top_f(3) + top_f(4) + top_f(5))\n",
+            ["7.5"],
             0,
             true
         )

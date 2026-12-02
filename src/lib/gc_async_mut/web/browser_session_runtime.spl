@@ -2238,6 +2238,7 @@ impl BrowserSession:
             self.runtime_state = Some(state)
             val flushed = self._flush_runtime_side_effects_and_pump_history()
             if val Err(error) = flushed:
+                runtime.close()
                 self.runtime_state = previous_runtime_state
                 self.pending_requests = previous_pending_requests
                 self.pending_request_head = previous_pending_request_head
@@ -2343,6 +2344,9 @@ impl BrowserSession:
         )
 
     me _restore_runtime_tx_snapshot(snap: _BrowserRuntimeTxSnapshot):
+        if val Some(discarded_state) = self.runtime_state:
+            var discarded = discarded_state
+            discarded.close()
         self.runtime_state = snap.runtime_state
         self.pending_requests = snap.pending_requests
         self.pending_request_head = snap.pending_request_head
@@ -4704,6 +4708,9 @@ impl BrowserSession:
         )
 
     me close():
+        if val Some(old_state) = self.runtime_state:
+            var st = old_state
+            st.close()
         self.runtime_state = nil
         self.active_load = nil
         self.is_loading = false
@@ -4766,6 +4773,8 @@ impl BrowserSession:
                 self.dom_identity_index = Some(index)
             Err(_):
                 self._append_warning("DOM identity publication failed")
+        var old_ss_vm = self.simple_script_executor.dom_vm
+        old_ss_vm.close()
         self.simple_script_executor = SimpleScriptExecutor.new(
             ScriptEventLoop.new(), ConsoleBuffer.new()
         )
@@ -4919,8 +4928,10 @@ impl BrowserSession:
                 Ok(JsValue.String(value)):
                     native_globals_diagnostic = "browser native globals: {value}"
                 Ok(_):
+                    state.close()
                     return Err("browser runtime initialization returned invalid result")
                 Err(error):
+                    state.close()
                     return Err(
                         "browser runtime initialization failed: " +
                         _browser_js_err_msg(error)
@@ -4929,8 +4940,17 @@ impl BrowserSession:
             next_runtime_state = Some(state)
             if url.starts_with("https://guest.runtime/"):
                 print "[BRS] runtime state created"
+        val previous_committed_runtime = self.runtime_state
         val next_dom = form_capture_defaults(visible_parse.doc)
-        self.publish_dom_snapshot(next_dom, true, next_runtime_state)?
+        val pub_res = self.publish_dom_snapshot(next_dom, true, next_runtime_state)
+        if val Err(pub_err) = pub_res:
+            if val Some(next_rt) = next_runtime_state:
+                var unused_rt = next_rt
+                unused_rt.close()
+            return Err(pub_err)
+        if val Some(prev_rt) = previous_committed_runtime:
+            var old_rt = prev_rt
+            old_rt.close()
         self.next_request_seq = next_request_seq
         self.session_storage = staged_storage.session_storage
         self.local_storage = staged_storage.local_storage
