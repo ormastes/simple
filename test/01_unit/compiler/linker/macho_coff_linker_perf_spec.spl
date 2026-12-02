@@ -12,7 +12,8 @@ use compiler.backend.linker.coff.pe_import_builder.{pe_build_amd64_imports}
 use compiler.backend.linker.coff.coff_link.{
     coff_sort_amd64_exception_table, coff_validate_export_sections}
 use compiler.backend.linker.coff.coff_object.{coff_parse_object}
-use compiler.backend.linker.coff.archive_closure.{coff_archive_closure}
+use compiler.backend.linker.coff.archive_closure.{
+    coff_archive_closure, coff_archive_closure_retained_aliases}
 use compiler.backend.linker.coff.pe_image_writer.{
     PeImageSection, PeImagePolicy, pe_write_amd64_console, PE_AMD64_IMAGE_BASE}
 use compiler.backend.linker.macho.hosted_link.{MachOHostedRequest, macho_hosted_link}
@@ -105,6 +106,24 @@ fn _coff_two_def_obj(sym1: text, sym2: text) -> [u8]:
         b = _coff_u32(b, 0)
         b = _coff_u16(b, 1)
         b = _coff_u16(b, 0x20)
+        b.push(2)
+        b.push(0)
+    _coff_u32(b, 4)
+
+fn _coff_two_undef_obj(sym1: text, sym2: text) -> [u8]:
+    var b: [u8] = []
+    b = _coff_u16(b, 0x8664)
+    b = _coff_u16(b, 0)
+    b = _coff_u32(b, 0)
+    b = _coff_u32(b, 20)
+    b = _coff_u32(b, 2)
+    b = _coff_u16(b, 0)
+    b = _coff_u16(b, 0)
+    for sym in [sym1, sym2]:
+        b = _coff_name8(b, sym)
+        b = _coff_u32(b, 0)
+        b = _coff_u16(b, 0)
+        b = _coff_u16(b, 0)
         b.push(2)
         b.push(0)
     _coff_u32(b, 4)
@@ -409,3 +428,20 @@ describe "Mach-O & COFF linker O(N log N) / O(N) performance & stability contrac
         expect(closure.members.len()).to_equal(1)
         expect(closure.members[0].name).to_equal("helper_weak.obj")
         expect(closure.imports.len()).to_equal(0)
+
+        val alt_root = coff_parse_object(_coff_two_undef_obj("helper", "prim_req")).unwrap()
+        val alt_archives = [
+            _coff_archive_one("helper_prim.obj", _coff_two_def_obj("helper", "prim_req")),
+            _coff_archive_one("alt_fb.imp", _coff_short_import("alt_fb", "TEST.dll"))
+        ]
+        val alt_closure = coff_archive_closure_retained_aliases(
+            [alt_root], alt_archives, [], {"prim_req": "alt_fb"}).unwrap()
+        expect(alt_closure.members.len()).to_equal(1)
+        expect(alt_closure.members[0].name).to_equal("helper_prim.obj")
+        expect(alt_closure.imports.len()).to_equal(0)
+
+        val ret_alt_closure = coff_archive_closure_retained_aliases(
+            [], alt_archives, ["helper", "prim_req"], {"prim_req": "alt_fb"}).unwrap()
+        expect(ret_alt_closure.members.len()).to_equal(1)
+        expect(ret_alt_closure.members[0].name).to_equal("helper_prim.obj")
+        expect(ret_alt_closure.imports.len()).to_equal(0)
