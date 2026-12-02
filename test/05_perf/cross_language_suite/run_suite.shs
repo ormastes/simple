@@ -21,10 +21,11 @@ set -eu
 #   --selftest-matched-oracle exercise exact output admission with negative controls
 #   --reuse-matched-artifacts opt-in execution-only native reuse with verified closures
 #   --selftest-matched-artifact-cache exercise compile-count and cache invalidation controls
+#   --selftest-matched-provider-witness exercise scoped provider preflight controls
 #   --help             show this help
 
 usage() {
-    sed -n '10,25p' "$0"
+    sed -n '10,26p' "$0"
 }
 
 RUNS=3
@@ -35,6 +36,7 @@ SIMPLE_BIN="${SIMPLE_BIN:-}"
 OUT_PATH=""
 SELFTEST_MATCHED_ORACLE=0
 SELFTEST_MATCHED_ARTIFACT_CACHE=0
+SELFTEST_MATCHED_PROVIDER_WITNESS=0
 REUSE_MATCHED_ARTIFACTS=0
 
 while [ "$#" -gt 0 ]; do
@@ -48,6 +50,7 @@ while [ "$#" -gt 0 ]; do
         --out) OUT_PATH=${2:?missing out}; shift 2 ;;
         --selftest-matched-oracle) SELFTEST_MATCHED_ORACLE=1; shift ;;
         --selftest-matched-artifact-cache) SELFTEST_MATCHED_ARTIFACT_CACHE=1; shift ;;
+        --selftest-matched-provider-witness) SELFTEST_MATCHED_PROVIDER_WITNESS=1; shift ;;
         --reuse-matched-artifacts) REUSE_MATCHED_ARTIFACTS=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "error=unknown_argument value=$1" >&2; usage >&2; exit 2 ;;
@@ -74,7 +77,7 @@ ARTIFACT_DIR="${SUITE_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/cross_lan
 mkdir -p "$ARTIFACT_DIR"
 ARTIFACT_DIR=$(CDPATH= cd -- "$ARTIFACT_DIR" && pwd -P)
 [ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
-if [ "$SELFTEST_MATCHED_ORACLE" = 1 ] || [ "$SELFTEST_MATCHED_ARTIFACT_CACHE" = 1 ] || [ "$REUSE_MATCHED_ARTIFACTS" = 1 ]; then
+if [ "$SELFTEST_MATCHED_ORACLE" = 1 ] || [ "$SELFTEST_MATCHED_ARTIFACT_CACHE" = 1 ] || [ "$SELFTEST_MATCHED_PROVIDER_WITNESS" = 1 ] || [ "$REUSE_MATCHED_ARTIFACTS" = 1 ]; then
     SCRATCH=$(mktemp -d "$ARTIFACT_DIR/matched-execution.XXXXXX")
 else
     SCRATCH="$ARTIFACT_DIR/scratch"
@@ -83,6 +86,11 @@ fi
 mkdir -p "$SCRATCH/bin" "$SCRATCH/java" "$SCRATCH/async" "$SCRATCH/artifacts" "$(dirname -- "$OUT_PATH")"
 ARTIFACT_EVENTS="$SCRATCH/artifact-events.tsv"
 : >"$ARTIFACT_EVENTS"
+WITNESS_EVENTS="$SCRATCH/provider-witness-events.tsv"
+: >"$WITNESS_EVENTS"
+PROVIDER_COMPILER_ADMISSION=not-requested
+PROVIDER_SIMPLE_BIN=""
+PROVIDER_COMPILER_SHA=""
 
 cleanup() {
     rm -rf "$SCRATCH" >/dev/null 2>&1 || :
@@ -306,7 +314,7 @@ if [ "$SELFTEST_MATCHED_ARTIFACT_CACHE" = 1 ]; then
     exit 0
 fi
 
-if [ -z "$SIMPLE_BIN" ]; then
+if [ -z "$SIMPLE_BIN" ] && [ "$SELFTEST_MATCHED_PROVIDER_WITNESS" = 0 ]; then
     for _c in \
         "$ROOT/bin/release/x86_64-unknown-linux-gnu/simple" \
         "$ROOT/bin/release/aarch64-unknown-linux-gnu/simple" \
@@ -322,6 +330,7 @@ fi
 # C peer and any runtime build use the pinned LLVM toolchain; GCC is refused
 # (CLAUDE.md "Never use GCC"). The kind comes from `--version`, not the name,
 # because `cc` is often gcc.
+if [ "$SELFTEST_MATCHED_PROVIDER_WITNESS" = 0 ]; then
 if [ -z "${CC:-}" ] && [ -f "$ROOT/scripts/setup/llvm-toolchain-env.shs" ]; then
     . "$ROOT/scripts/setup/llvm-toolchain-env.shs" >/dev/null 2>&1 || :
 fi
@@ -341,6 +350,10 @@ if [ "$CC_KIND" != clang ]; then
     exit 2
 fi
 export CC="$CC_BIN"
+else
+    CC_BIN=""
+    CC_KIND=not-used
+fi
 RUSTC_BIN=${RUSTC:-$(tool_path rustc)}
 NODE_BIN=${NODE:-$(tool_path node)}
 PYTHON_BIN=${PYTHON:-$(tool_path python3)}
@@ -352,7 +365,7 @@ GO_BIN=${GO:-$(tool_path go)}
 BUN_BIN=${BUN:-$(tool_path bun)}
 
 SIMPLE_ADMIT="unavailable"
-if [ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ]; then
+if [ "$SELFTEST_MATCHED_PROVIDER_WITNESS" = 0 ] && [ -n "$SIMPLE_BIN" ] && [ -x "$SIMPLE_BIN" ]; then
     if "$SIMPLE_BIN" --version 2>&1 | grep -Eq 'bootstrap seed only|Rust-built'; then
         SIMPLE_ADMIT="bootstrap-seed"
     else
@@ -496,11 +509,16 @@ utf8_scalar_10k utf8_scalar_100k utf8_scalar_1m
 map_i32_1k map_i32_100k
 adler32_4k adler32_256k adler32_8m
 matmul_f64_blocked_n17 matmul_f64_blocked_n32 matmul_f64_blocked_n128
+json_records_100 json_records_10k json_records_100k
+alloc_u32_owned_17 alloc_u32_owned_1k
+parallel_reduce_pool_10k_w1 parallel_reduce_pool_10k_w2 parallel_reduce_pool_10k_w4
 "
 
 matched_case_config() {
     BENCH_ARGS=""
     MATCHED_DIR=""
+    MATCHED_PEERS=""
+    MATCHED_WITNESS=""
     ORACLE=""
     STRICT_ORACLE=0
     STRICT_LF=0
@@ -547,13 +565,254 @@ matched_case_config() {
         matmul_f64_blocked_n17) MATCHED_DIR=matmul_f64_blocked; BENCH_ARGS="17"; ORACLE="matmul_f64=914254697" ;;
         matmul_f64_blocked_n32) MATCHED_DIR=matmul_f64_blocked; BENCH_ARGS="32"; ORACLE="matmul_f64=52531990" ;;
         matmul_f64_blocked_n128) MATCHED_DIR=matmul_f64_blocked; BENCH_ARGS="128"; ORACLE="matmul_f64=460280814" ;;
+        json_records_100) MATCHED_DIR=json_records; BENCH_ARGS="100"; ORACLE="json_records=100,1091,769627623" ;;
+        json_records_10k) MATCHED_DIR=json_records; BENCH_ARGS="10000"; ORACLE="json_records=10000,128891,74634022" ;;
+        json_records_100k) MATCHED_DIR=json_records; BENCH_ARGS="100000"; ORACLE="json_records=100000,1388891,698929900" ;;
+        alloc_u32_owned_17) MATCHED_DIR=alloc_u32_owned; BENCH_ARGS="17"; ORACLE="alloc_u32_owned=853125421" ;;
+        alloc_u32_owned_1k) MATCHED_DIR=alloc_u32_owned; BENCH_ARGS="1000"; ORACLE="alloc_u32_owned=201818653" ;;
+        parallel_reduce_pool_10k_w1) MATCHED_DIR=parallel_reduce_pool; BENCH_ARGS="10000 1"; ORACLE="parallel_reduce_pool=327015189" ;;
+        parallel_reduce_pool_10k_w2) MATCHED_DIR=parallel_reduce_pool; BENCH_ARGS="10000 2"; ORACLE="parallel_reduce_pool=327015189" ;;
+        parallel_reduce_pool_10k_w4) MATCHED_DIR=parallel_reduce_pool; BENCH_ARGS="10000 4"; ORACLE="parallel_reduce_pool=327015189" ;;
         *) return 0 ;;
     esac
     STRICT_ORACLE=1
     case "$MATCHED_DIR" in
-        sieve_u8|search_i32|dot_f64|fib_i64|map_i32|adler32_bytes|matmul_f64_blocked) STRICT_LF=1 ;;
+        sieve_u8|search_i32|dot_f64|fib_i64|map_i32|adler32_bytes|matmul_f64_blocked|json_records|alloc_u32_owned|parallel_reduce_pool) STRICT_LF=1 ;;
+    esac
+    case "$MATCHED_DIR" in
+        alloc_u32_owned) MATCHED_PEERS="spl c rs"; MATCHED_WITNESS=alloc-owned ;;
+        parallel_reduce_pool) MATCHED_PEERS="spl go"; MATCHED_WITNESS=worker-pool ;;
     esac
 }
+
+# Only the provider-backed A12/A16 Simple rows require this stronger gate.
+# Reuse existing self-hosted and Stage 3/4 provenance validators; the ordinary
+# suite's version classification is not sufficient for provider admission.
+provider_compiler_admit() (
+    [ -n "${SIMPLE_COMPILER_PROVENANCE:-}" ] && [ -n "${SIMPLE_BIN:-}" ] || exit 1
+    ROOT_DIR="$ROOT"
+    . "$ROOT/scripts/check/lib/require-self-hosted.shs"
+    require_self_hosted "$SIMPLE_BIN" "matched provider compiler" >&2 || exit 1
+    BOOTSTRAP_STAGE3_FACADE_PATH="$ROOT/scripts/check/lib/bootstrap-stage3-provenance.shs"
+    STAGE4_PROVENANCE_HELPER_PATH="$ROOT/scripts/check/lib/stage4-candidate-provenance.shs"
+    export BOOTSTRAP_STAGE3_FACADE_PATH STAGE4_PROVENANCE_HELPER_PATH
+    . "$BOOTSTRAP_STAGE3_FACADE_PATH"
+    . "$STAGE4_PROVENANCE_HELPER_PATH"
+    _provider_manifest=$(bootstrap_stage3_canonical_file "$SIMPLE_COMPILER_PROVENANCE") || exit 1
+    _provider_schema=$(bootstrap_stage3_manifest_value schema "$_provider_manifest") || exit 1
+    case "$_provider_schema" in
+        simple-bootstrap-stage3-provenance-v3)
+            bootstrap_stage3_verify_manifest "$_provider_manifest" "$_provider_manifest" "$ROOT" "$SELF_HOSTED_REAL" "$SELF_HOSTED_REAL" "${_provider_manifest}.authority-map.env" >&2 || exit 1
+            _provider_admitted=admitted-stage3 ;;
+        simple-bootstrap-stage4-provenance-v1)
+            [ "$_provider_manifest" = "${SELF_HOSTED_REAL}.provenance.env" ] || exit 1
+            stage4_verify_candidate_provenance "$_provider_manifest" "$SELF_HOSTED_REAL" "$ROOT" >&2 || exit 1
+            _provider_admitted=admitted-stage4 ;;
+        *) exit 1 ;;
+    esac
+    _provider_sha=$(artifact_digest "$SELF_HOSTED_REAL") || exit 1
+    printf '%s|%s|%s\n' "$_provider_admitted" "$SELF_HOSTED_REAL" "$_provider_sha"
+)
+
+ensure_provider_compiler() {
+    if [ "$PROVIDER_COMPILER_ADMISSION" = not-requested ]; then
+        _provider_result=$(provider_compiler_admit) || _provider_result=""
+        if [ -z "$_provider_result" ]; then
+            PROVIDER_COMPILER_ADMISSION=unavailable
+        else
+            IFS='|' read -r PROVIDER_COMPILER_ADMISSION PROVIDER_SIMPLE_BIN PROVIDER_COMPILER_SHA <<EOF
+$_provider_result
+EOF
+        fi
+    fi
+    case "$PROVIDER_COMPILER_ADMISSION" in
+        admitted-stage3|admitted-stage4)
+            if [ -n "$PROVIDER_SIMPLE_BIN" ] && [ -n "$PROVIDER_COMPILER_SHA" ] &&
+                [ "$(artifact_digest "$PROVIDER_SIMPLE_BIN")" = "$PROVIDER_COMPILER_SHA" ]; then
+                return 0
+            fi
+            PROVIDER_COMPILER_ADMISSION=identity-changed ;;
+    esac
+    return 1
+}
+
+matched_peer_supported() {
+    [ -n "$MATCHED_PEERS" ] || return 0
+    case "$1" in
+        simple_native) _peer_ext=spl ;;
+        c) _peer_ext=c ;;
+        rust) _peer_ext=rs ;;
+        go) _peer_ext=go ;;
+        node|bun) _peer_ext=js ;;
+        python) _peer_ext=py ;;
+        *) return 1 ;;
+    esac
+    case " $MATCHED_PEERS " in
+        *" $_peer_ext "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+record_missing_peer() {
+    if matched_peer_supported "$1"; then
+        record_row "$wk" "$1" unavailable 0 0 0 0 0 none "$2"
+    else
+        record_row "$wk" "$1" unsupported 0 0 0 0 0 none matched-peer-not-supported
+    fi
+}
+
+provider_witness_event() {
+    printf '%s\t%s\t%s\t%s\n' "$wk" "$1" "$2" "$3" >>"$WITNESS_EVENTS"
+}
+
+# Preflight is deliberately outside all measured runs. It launches the exact
+# emitted native artifact, requires raw LF bytes and no stderr, and binds its
+# digest before and after the witness and timed task. No witness means no
+# timing. Exit 77 is unavailable only with no success output or stderr.
+run_native_matched_timed() (
+    _w_lane=$1; _w_artifact=$2
+    _w_kind=""
+    case "$MATCHED_WITNESS:$_w_lane" in
+        alloc-owned:simple_native) _w_kind=alloc-owned ;;
+        worker-pool:simple_native|worker-pool:go) _w_kind=worker-pool ;;
+    esac
+    if [ -z "$_w_kind" ]; then
+        run_timed "exec \"$_w_artifact\"" "$ORACLE" "$WARMUPS" "$RUNS"
+        exit 0
+    fi
+    _w_sha=$(artifact_digest "$_w_artifact") || _w_sha=""
+    _w_timeout=$(tool_path timeout)
+    if [ -z "$_w_sha" ] || [ -z "$_w_timeout" ] ||
+        ! "$_w_timeout" --version 2>/dev/null | grep -q 'GNU coreutils'; then
+        provider_witness_event "$_w_lane" observer-unavailable none
+        echo "UNAVAILABLE|provider-witness-observer-unavailable"
+        exit 0
+    fi
+    _w_out="$SCRATCH/provider-witness.stdout"
+    _w_err="$SCRATCH/provider-witness.stderr"
+    _w_expected="$SCRATCH/provider-witness.expected"
+    printf '%s\n' "$ORACLE" >"$_w_expected"
+    # Manifest-owned numeric argument tokens plus the literal A12 diagnostic
+    # switch; never shell-evaluate a caller-supplied argument.
+    set -- $BENCH_ARGS
+    if [ "$_w_kind" = alloc-owned ]; then
+        [ "$#" = 1 ] && [ "$1" != 0 ] || { echo "FAIL|invalid-ownership-witness-input"; exit 0; }
+        set -- "$@" witness
+    fi
+    _w_rc=0
+    "$_w_timeout" -k 5s 30s "$_w_artifact" "$@" >"$_w_out" 2>"$_w_err" || _w_rc=$?
+    if [ "$(artifact_digest "$_w_artifact")" != "$_w_sha" ]; then
+        provider_witness_event "$_w_lane" identity-changed "$_w_sha"
+        echo "FAIL|provider-witness-identity-changed"
+        exit 0
+    fi
+    if [ "$_w_rc" = 77 ] && [ ! -s "$_w_out" ] && [ ! -s "$_w_err" ]; then
+        provider_witness_event "$_w_lane" unavailable "$_w_sha"
+        echo "UNAVAILABLE|provider-witness-unavailable"
+        exit 0
+    fi
+    if [ "$_w_rc" != 0 ] || [ -s "$_w_err" ] || ! cmp -s "$_w_out" "$_w_expected"; then
+        provider_witness_event "$_w_lane" failed "$_w_sha"
+        echo "FAIL|provider-witness-failed"
+        exit 0
+    fi
+    provider_witness_event "$_w_lane" passed "$_w_sha" || { echo "FAIL|provider-witness-receipt-failed"; exit 0; }
+    _w_result=$(run_timed "exec \"$_w_artifact\"" "$ORACLE" "$WARMUPS" "$RUNS")
+    if [ "$(artifact_digest "$_w_artifact")" != "$_w_sha" ]; then
+        provider_witness_event "$_w_lane" identity-changed "$_w_sha"
+        echo "FAIL|provider-timed-artifact-identity-changed"
+        exit 0
+    fi
+    printf '%s\n' "$_w_result"
+)
+
+matched_provider_selftest() (
+    wk=provider-control
+    WARMUPS=0
+    RUNS=1
+    STRICT_ORACLE=1
+    STRICT_LF=1
+    MATCHED_WITNESS=alloc-owned
+    MATCHED_PEERS="spl c rs"
+    BENCH_ARGS=17
+    ORACLE=alloc_u32_owned=853125421
+    _control="$SCRATCH/provider-control"
+    export PROVIDER_TEST_CALLS="$SCRATCH/provider-control.calls"
+    cat >"$_control" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$PROVIDER_TEST_CALLS"
+case "${PROVIDER_TEST_MODE:-ok}" in
+    unavailable) exit 77 ;;
+    unavailable-output) printf 'unexpected\n'; exit 77 ;;
+    wrong) printf 'wrong\n'; exit 0 ;;
+    wrong-lf) printf 'alloc_u32_owned=853125421\r\n'; exit 0 ;;
+    mutate) printf '\n# changed\n' >>"$0" ;;
+esac
+if [ "$#" = 2 ] && [ "$2" = witness ] && [ "$1" = 17 ]; then
+    printf 'alloc_u32_owned=853125421\n'
+elif [ "$#" = 1 ] && [ "$1" = 17 ]; then
+    printf 'alloc_u32_owned=853125421\n'
+elif [ "$#" = 2 ] && [ "$1" = 10000 ] && [ "$2" = 4 ]; then
+    printf 'parallel_reduce_pool=327015189\n'
+else
+    exit 2
+fi
+EOF
+    chmod +x "$_control"
+    for _lane in simple_native c rust; do matched_peer_supported "$_lane" || exit 1; done
+    for _lane in go node python bun java simple_interp; do
+        if matched_peer_supported "$_lane"; then exit 1; fi
+    done
+    case "$(run_native_matched_timed simple_native "$_control")" in OK\|*) ;; *) exit 1 ;; esac
+    [ "$(wc -l <"$PROVIDER_TEST_CALLS" | tr -d ' ')" = 2 ] || exit 1
+    [ "$(sed -n '1p' "$PROVIDER_TEST_CALLS")" = "17 witness" ] || exit 1
+    [ "$(sed -n '2p' "$PROVIDER_TEST_CALLS")" = "17" ] || exit 1
+    for _mode in unavailable unavailable-output wrong wrong-lf mutate; do
+        : >"$PROVIDER_TEST_CALLS"
+        export PROVIDER_TEST_MODE="$_mode"
+        _got=$(run_native_matched_timed simple_native "$_control")
+        case "$_mode:$_got" in
+            unavailable:UNAVAILABLE\|provider-witness-unavailable|unavailable-output:FAIL\|provider-witness-failed|wrong:FAIL\|provider-witness-failed|wrong-lf:FAIL\|provider-witness-failed|mutate:FAIL\|provider-witness-identity-changed) ;;
+            *) exit 1 ;;
+        esac
+        [ "$(wc -l <"$PROVIDER_TEST_CALLS" | tr -d ' ')" = 1 ] || exit 1
+    done
+    unset PROVIDER_TEST_MODE
+    : >"$PROVIDER_TEST_CALLS"
+    MATCHED_WITNESS=worker-pool
+    MATCHED_PEERS="spl go"
+    BENCH_ARGS="10000 4"
+    ORACLE=parallel_reduce_pool=327015189
+    matched_peer_supported simple_native
+    matched_peer_supported go
+    if matched_peer_supported c || matched_peer_supported rust; then exit 1; fi
+    case "$(run_native_matched_timed go "$_control")" in OK\|*) ;; *) exit 1 ;; esac
+    [ "$(wc -l <"$PROVIDER_TEST_CALLS" | tr -d ' ')" = 2 ] || exit 1
+    [ "$(sed -n '1p' "$PROVIDER_TEST_CALLS")" = "10000 4" ] || exit 1
+    SIMPLE_COMPILER_PROVENANCE=""
+    SIMPLE_BIN="$_control"
+    : >"$PROVIDER_TEST_CALLS"
+    if provider_compiler_admit; then exit 1; fi
+    [ ! -s "$PROVIDER_TEST_CALLS" ] || exit 1
+    # Test digest revalidation independently of any claimed positive receipt.
+    PROVIDER_COMPILER_ADMISSION=admitted-stage3
+    PROVIDER_SIMPLE_BIN="$_control"
+    PROVIDER_COMPILER_SHA=$(artifact_digest "$_control")
+    ensure_provider_compiler || exit 1
+    printf '\n# compiler identity changed\n' >>"$_control"
+    if ensure_provider_compiler; then exit 1; fi
+    [ "$PROVIDER_COMPILER_ADMISSION" = identity-changed ] || exit 1
+    [ "$(awk -F '\t' '$3=="passed"{n++} END{print n+0}' "$WITNESS_EVENTS")" = 2 ] || exit 1
+    [ "$(awk -F '\t' '$3=="unavailable"{n++} END{print n+0}' "$WITNESS_EVENTS")" = 1 ] || exit 1
+    [ "$(awk -F '\t' '$3=="failed"{n++} END{print n+0}' "$WITNESS_EVENTS")" = 3 ] || exit 1
+    [ "$(awk -F '\t' '$3=="identity-changed"{n++} END{print n+0}' "$WITNESS_EVENTS")" = 1 ] || exit 1
+    echo "matched-provider-selftest: pass witnesses=2 unavailable=1 failed=3 changed=1 no-timing-on-refusal=5"
+)
+
+if [ "$SELFTEST_MATCHED_PROVIDER_WITNESS" = 1 ]; then
+    matched_provider_selftest
+    exit 0
+fi
 
 matched_registry_selftest() {
     _registry_seen=","
@@ -570,19 +829,24 @@ matched_registry_selftest() {
                 ""|0[0-9]*|*[!0-9]*) exit 1 ;;
             esac
         done
-        # All registered matched families provide each source peer. Toolchains
-        # may still be unavailable on a given host; that is a different status.
-        for _registry_ext in spl c rs go js py; do
+        # Provider lanes intentionally support a narrower peer contract.
+        case "$MATCHED_DIR" in
+            alloc_u32_owned) [ "$MATCHED_PEERS:$MATCHED_WITNESS" = "spl c rs:alloc-owned" ] || exit 1 ;;
+            parallel_reduce_pool) [ "$MATCHED_PEERS:$MATCHED_WITNESS" = "spl go:worker-pool" ] || exit 1 ;;
+            *) [ -z "$MATCHED_PEERS" ] && [ -z "$MATCHED_WITNESS" ] || exit 1 ;;
+        esac
+        for _registry_ext in ${MATCHED_PEERS:-spl c rs go js py}; do
             [ -f "$SUITE_DIR/workloads/$MATCHED_DIR/bench.$_registry_ext" ] || exit 1
         done
         case "$MATCHED_DIR" in
-            sieve_u8|search_i32|dot_f64|fib_i64|map_i32|adler32_bytes|matmul_f64_blocked) [ "$STRICT_LF" = 1 ] || exit 1 ;;
+            sieve_u8|search_i32|dot_f64|fib_i64|map_i32|adler32_bytes|matmul_f64_blocked|json_records|alloc_u32_owned|parallel_reduce_pool) [ "$STRICT_LF" = 1 ] || exit 1 ;;
             *) [ "$STRICT_LF" = 0 ] || exit 1 ;;
         esac
         _registry_count=$((_registry_count + 1))
     done
-    [ "$_registry_count" = 42 ] || exit 1
+    [ "$_registry_count" = 50 ] || exit 1
     matched_case_config "__unknown_matched_registry_control__"
+    [ -z "$MATCHED_PEERS" ] && [ -z "$MATCHED_WITNESS" ] || exit 1
     [ "$STRICT_ORACLE" = 0 ] && [ "$STRICT_LF" = 0 ] && [ -z "$MATCHED_DIR" ] && [ -z "$BENCH_ARGS" ] && [ -z "$ORACLE" ] || exit 1
     echo "matched-registry-selftest: pass count=$_registry_count"
 }
@@ -711,26 +975,43 @@ for wk in $WORKLOADS; do
     fi
 
     # 1) simple_native
-    if [ -n "$SIMPLE_BIN" ] && [ -f "$WDIR/bench.spl" ]; then
+    _native_tool="$SIMPLE_BIN"
+    _native_admit="$SIMPLE_ADMIT"
+    if [ -n "$MATCHED_WITNESS" ] && ! ensure_provider_compiler; then
+        provider_witness_event simple_native compiler-unavailable none
+        record_row "$wk" simple_native unavailable 0 0 0 0 0 none provider-compiler-unavailable
+    elif [ -n "$_native_tool" ] && [ -f "$WDIR/bench.spl" ]; then
+        if [ -n "$MATCHED_WITNESS" ]; then
+            _native_tool="$PROVIDER_SIMPLE_BIN"
+            _native_admit="$PROVIDER_COMPILER_ADMISSION"
+        fi
         _sn="$SCRATCH/bin/sn_${wk}"
-        if build_execution_artifact simple_native "$_sn" "$WDIR/bench.spl" "$SIMPLE_BIN"; then
+        if build_execution_artifact simple_native "$_sn" "$WDIR/bench.spl" "$_native_tool"; then
             _sz=$(wc -c <"$_sn" | tr -d ' ')
-            _res=$(run_timed "exec \"$_sn\"" "$ORACLE" "$WARMUPS" "$RUNS")
+            if [ -n "$MATCHED_WITNESS" ] && ! ensure_provider_compiler; then
+                provider_witness_event simple_native compiler-identity-changed none
+                _res="FAIL|provider-compiler-identity-changed"
+            else
+                _res=$(run_native_matched_timed simple_native "$_sn")
+            fi
             case "$_res" in
                 OK\|*)
                     IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
 $_res
 EOF
-                    record_row "$wk" "simple_native" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "$SIMPLE_ADMIT"
+                    record_row "$wk" "simple_native" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "$_native_admit"
+                    ;;
+                UNAVAILABLE\|*)
+                    record_row "$wk" simple_native unavailable 0 0 0 0 "$_sz" "${_res#UNAVAILABLE|}" "$_native_admit"
                     ;;
                 *)
                     FAILURES=$((FAILURES + 1))
-                    record_row "$wk" "simple_native" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "$SIMPLE_ADMIT"
+                    record_row "$wk" "simple_native" "failed" 0 0 0 0 "$_sz" "${_res#FAIL|}" "$_native_admit"
                     ;;
             esac
         else
             FAILURES=$((FAILURES + 1))
-            record_row "$wk" "simple_native" "failed" 0 0 0 0 0 "compile-failed" "$SIMPLE_ADMIT"
+            record_row "$wk" "simple_native" "failed" 0 0 0 0 0 "compile-failed" "$_native_admit"
         fi
     else
         record_row "$wk" "simple_native" "unavailable" 0 0 0 0 0 "none" "simple-not-found"
@@ -761,7 +1042,9 @@ EOF
     fi
 
     # 3) simple_interp (optional --with-interp)
-    if [ "$WITH_INTERP" = 1 ] && [ -n "$SIMPLE_BIN" ] && [ -f "$WDIR/bench.spl" ]; then
+    if [ "$WITH_INTERP" = 1 ] && ! matched_peer_supported simple_interp; then
+        record_missing_peer simple_interp simple-not-found
+    elif [ "$WITH_INTERP" = 1 ] && [ -n "$SIMPLE_BIN" ] && [ -f "$WDIR/bench.spl" ]; then
         _res=$(run_timed "exec \"$SIMPLE_BIN\" \"$WDIR/bench.spl\"" "$ORACLE" "$WARMUPS" "$RUNS")
         case "$_res" in
             OK\|*)
@@ -778,7 +1061,7 @@ EOF
     fi
 
     # 4) c
-    if [ -n "$CC_BIN" ] && [ -f "$WDIR/bench.c" ]; then
+    if matched_peer_supported c && [ -n "$CC_BIN" ] && [ -f "$WDIR/bench.c" ]; then
         _cb="$SCRATCH/bin/c_${wk}"
         if build_execution_artifact c "$_cb" "$WDIR/bench.c" "$CC_BIN"; then
             _sz=$(wc -c <"$_cb" | tr -d ' ')
@@ -800,11 +1083,11 @@ EOF
             record_row "$wk" "c" "failed" 0 0 0 0 0 "compile-failed" "c-compile-failed"
         fi
     else
-        record_row "$wk" "c" "unavailable" 0 0 0 0 0 "none" "c-toolchain-not-found"
+        record_missing_peer c c-toolchain-not-found
     fi
 
     # 5) rust
-    if [ -n "$RUSTC_BIN" ] && [ -f "$WDIR/bench.rs" ]; then
+    if matched_peer_supported rust && [ -n "$RUSTC_BIN" ] && [ -f "$WDIR/bench.rs" ]; then
         _rb="$SCRATCH/bin/rs_${wk}"
         if build_execution_artifact rust "$_rb" "$WDIR/bench.rs" "$RUSTC_BIN"; then
             _sz=$(wc -c <"$_rb" | tr -d ' ')
@@ -826,11 +1109,11 @@ EOF
             record_row "$wk" "rust" "failed" 0 0 0 0 0 "compile-failed" "rust-compile-failed"
         fi
     else
-        record_row "$wk" "rust" "unavailable" 0 0 0 0 0 "none" "rustc-not-found"
+        record_missing_peer rust rustc-not-found
     fi
 
     # 6) node
-    if [ -n "$NODE_BIN" ] && [ -f "$WDIR/bench.js" ]; then
+    if matched_peer_supported node && [ -n "$NODE_BIN" ] && [ -f "$WDIR/bench.js" ]; then
         _res=$(run_timed "exec \"$NODE_BIN\" \"$WDIR/bench.js\"" "$ORACLE" "$WARMUPS" "$RUNS")
         case "$_res" in
             OK\|*)
@@ -845,11 +1128,11 @@ EOF
                 ;;
         esac
     else
-        record_row "$wk" "node" "unavailable" 0 0 0 0 0 "none" "node-not-found"
+        record_missing_peer node node-not-found
     fi
 
     # 7) python
-    if [ -n "$PYTHON_BIN" ] && [ -f "$WDIR/bench.py" ]; then
+    if matched_peer_supported python && [ -n "$PYTHON_BIN" ] && [ -f "$WDIR/bench.py" ]; then
         _res=$(run_timed "exec \"$PYTHON_BIN\" \"$WDIR/bench.py\"" "$ORACLE" "$WARMUPS" "$RUNS")
         case "$_res" in
             OK\|*)
@@ -864,11 +1147,11 @@ EOF
                 ;;
         esac
     else
-        record_row "$wk" "python" "unavailable" 0 0 0 0 0 "none" "python-not-found"
+        record_missing_peer python python-not-found
     fi
 
     # 7b) bun (same bench.js as node)
-    if [ -n "$BUN_BIN" ] && [ -f "$WDIR/bench.js" ]; then
+    if matched_peer_supported bun && [ -n "$BUN_BIN" ] && [ -f "$WDIR/bench.js" ]; then
         _res=$(run_timed "exec \"$BUN_BIN\" \"$WDIR/bench.js\"" "$ORACLE" "$WARMUPS" "$RUNS")
         case "$_res" in
             OK\|*)
@@ -883,21 +1166,24 @@ EOF
                 ;;
         esac
     else
-        record_row "$wk" "bun" "unavailable" 0 0 0 0 0 "none" "bun-not-found"
+        record_missing_peer bun bun-not-found
     fi
 
     # 7c) go
-    if [ -n "$GO_BIN" ] && [ -f "$WDIR/bench.go" ]; then
+    if matched_peer_supported go && [ -n "$GO_BIN" ] && [ -f "$WDIR/bench.go" ]; then
         _gb="$SCRATCH/bin/go_${wk}"
         if build_execution_artifact go "$_gb" "$WDIR/bench.go" "$GO_BIN"; then
             _sz=$(wc -c <"$_gb" | tr -d ' ')
-            _res=$(run_timed "exec \"$_gb\"" "$ORACLE" "$WARMUPS" "$RUNS")
+            _res=$(run_native_matched_timed go "$_gb")
             case "$_res" in
                 OK\|*)
                     IFS='|' read -r _ _cold _p50 _p95 _rss _chk <<EOF
 $_res
 EOF
                     record_row "$wk" "go" "complete" "$_cold" "$_p50" "$_p95" "$_rss" "$_sz" "$_chk" "measured"
+                    ;;
+                UNAVAILABLE\|*)
+                    record_row "$wk" go unavailable 0 0 0 0 "$_sz" "${_res#UNAVAILABLE|}" provider-witness
                     ;;
                 *)
                     FAILURES=$((FAILURES + 1))
@@ -909,7 +1195,7 @@ EOF
             record_row "$wk" "go" "failed" 0 0 0 0 0 "compile-failed" "go-compile-failed"
         fi
     else
-        record_row "$wk" "go" "unavailable" 0 0 0 0 0 "none" "go-not-found"
+        record_missing_peer go go-not-found
     fi
 
     # 8) java (Java 8 .class generator for smf_mmap_vs_java8_jre; javac+java for others)
@@ -935,7 +1221,7 @@ EOF
             FAILURES=$((FAILURES + 1))
             record_row "$wk" "java8_jre" "failed" 0 0 0 0 0 "classgen-failed" "classgen-failed"
         fi
-    elif [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$WDIR/Bench.java" ]; then
+    elif matched_peer_supported java && [ -n "$JAVAC_BIN" ] && [ -n "$JAVA_BIN" ] && [ -f "$WDIR/Bench.java" ]; then
         _jdir="$SCRATCH/java/$wk"
         mkdir -p "$_jdir"
         if "$JAVAC_BIN" -d "$_jdir" "$WDIR/Bench.java" >/dev/null 2>&1; then
@@ -958,7 +1244,7 @@ EOF
             record_row "$wk" "java" "failed" 0 0 0 0 0 "javac-failed" "javac-failed"
         fi
     else
-        record_row "$wk" "java" "unavailable" 0 0 0 0 0 "none" "javac-not-found"
+        record_missing_peer java javac-not-found
     fi
 done
 
@@ -986,6 +1272,16 @@ done
         while IFS="$tab" read -r _aw _al _as _ak _ah; do
             echo "    $_aw, $_al, $_as, $_ak, $_ah"
         done <"$ARTIFACT_EVENTS"
+        echo ""
+    fi
+    if [ -s "$WITNESS_EVENTS" ]; then
+        echo "provider_compiler_admission: \"$PROVIDER_COMPILER_ADMISSION\""
+        echo "provider_compiler_sha256: \"$PROVIDER_COMPILER_SHA\""
+        echo "provider_witness_events |workload, lane, status, artifact_sha256|"
+        tab=$(printf '\t')
+        while IFS="$tab" read -r _ww _wl _ws _wh; do
+            echo "    $_ww, $_wl, $_ws, $_wh"
+        done <"$WITNESS_EVENTS"
         echo ""
     fi
     echo "metrics |workload, lang, status, cold_us, p50_us, p95_us, peak_rss_kib, artifact_bytes, checksum, reason|"

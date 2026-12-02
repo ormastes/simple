@@ -94,13 +94,13 @@ useful for correctness and existing ratchets, with these scope differences.
 | A07 string building | Matched string_bytes | Idiomatic String/rope lane, real materialization policy and timing |
 | A08 UTF-8 traversal | Matched utf8_scalar | Physical runtime byte storage, invalid-text policy and timing |
 | A09 byte checksum | Matched adler32_bytes (sha256_throughput separate) | Accelerated/cryptographic provider lanes separate |
-| A10 structured parser | json_parse_serialize | Match schema, accepted/rejected inputs and outcomes |
+| A10 structured parser | Matched json_records (json_parse_serialize separate) | Narrow generated record schema, exact input/output; general parser comparison pending |
 | A11 BFS | Matched csr_bfs (legacy dijkstra_graph remains separate) | Large graph scaling, physical array representation and timing |
-| A12 allocation | binary_trees (related) | Live-set size, traversal/release and named memory metrics |
+| A12 allocation | Matched alloc_u32_owned (binary_trees separate) | Single-owner C/Rust peer lane; native Simple release witness; larger live sets and memory metrics pending |
 | A13 FP64 dot | Matched dot_f64 (spectral_norm separate) | Native representation and kernel-only timing; general inexact FP error policy separate |
 | A14 blocked matrix multiply | Matched matmul_f64_blocked (matmul separate) | Physical FP64 layout, kernel timing, 512-dimension oracle not yet admitted |
 | A15 recursion | Matched fib_i64 (queens separate) | Actual generated call path and native/JIT timing |
-| A16 workers | check-cross-language-perf.shs fanout/worker controls | Fixed total work and deterministic scaling matrix |
+| A16 workers | Matched parallel_reduce_pool (fanout controls separate) | Native Simple provider witness and Go GOMAXPROCS 1/2/4; actual scaling qualification pending |
 
 The original two executable numerical SSpecs live at
 `test/05_perf/cross_language_suite/matched_lcg_u32_spec.spl` and
@@ -190,24 +190,62 @@ case is not registered until its independent oracle and actual peers pass.
 | A14 | matmul_f64_blocked_n32 | 32 | matmul_f64=52531990 |
 | A14 | matmul_f64_blocked_n128 | 128 | matmul_f64=460280814 |
 
-The existing opt-in registry and observer selftest checks all 42 matched case configurations, peer files, canonical numeric args, duplicate IDs and scoped LF policy without requiring a compiler. Actual peer oracle and admitted execution evidence remain separate.
+| A10 | json_records_100 | 100 | json_records=100,1091,769627623 |
+| A10 | json_records_10k | 10000 | json_records=10000,128891,74634022 |
+| A10 | json_records_100k | 100000 | json_records=100000,1388891,698929900 |
+| A12 | alloc_u32_owned_17 | 17 | alloc_u32_owned=853125421 |
+| A12 | alloc_u32_owned_1k | 1000 | alloc_u32_owned=201818653 |
+| A16 | parallel_reduce_pool_10k_w1 | 10000 1 | parallel_reduce_pool=327015189 |
+| A16 | parallel_reduce_pool_10k_w2 | 10000 2 | parallel_reduce_pool=327015189 |
+| A16 | parallel_reduce_pool_10k_w4 | 10000 4 | parallel_reduce_pool=327015189 |
 
-### Pending matched contracts
+The opt-in registry and observer selftest checks all 50 case configurations,
+declared peer files, canonical numeric args, duplicate IDs and scoped LF policy.
+Actual peer oracle and admitted execution evidence remain separate.
 
-A10 structured JSON is not equivalent to the legacy parser's restricted
-ASCII-name/truncation behavior. The exact schema, accepted/rejected input and
-peer qualification plan is recorded in
+### Scoped JSON, ownership and worker candidates
+
+A10 `json_records` compares the narrow, fixed record schema and complete input
+contract, not the legacy parser or an arbitrary JSON library. See
 [matched A10 JSON contract](../../../doc/03_plan/compiler/perf/matched_a10_json_contract_2026-12-02.md).
-No matched A10 row is registered yet.
+The generated-count rows use exact LF and all six source peers.
 
-A12 allocate/traverse/release remains separate from the legacy binary_trees
-workload until fixed live-set size, ownership/release contract, allocation
-counts and platform memory metrics are established across runtimes.
+A12 `alloc_u32_owned` compares an explicit single-owner 16-u32 record, live set
+at most one, C malloc/free and Rust Vec/drop. A16 `parallel_reduce_pool`
+compares fixed total work with actual Simple runtime-pool handles and Go
+GOMAXPROCS 1/2/4. These are narrow candidates, not qualified general garbage
+collection, native-thread, fanout or scaling comparisons. See
+[allocation and worker admission](../../../doc/03_plan/compiler/perf/matched_algorithm_alloc_workers_admission_2026-12-02.md).
 
-A16 worker scaling requires fixed total work, deterministic checksum and
-actual worker/runtime-pool evidence, with 1/2/4/... workers and launch versus
-kernel boundaries distinct. Existing fanout probes are not relabeled as
-qualified matched scaling.
+The A12 peer scope is Simple native, C and Rust; A16 is Simple native and Go.
+Other languages and interpreter mode are explicitly `unsupported` for these
+rows rather than missing-tool or measured-zero results. For either Simple
+candidate supply `SIMPLE_COMPILER_PROVENANCE` as the exact existing Stage 3
+manifest or adjacent Stage 4 receipt. The runner invokes canonical self-hosted
+and provenance validators; missing or invalid provenance withholds Simple
+compilation and timing for these scoped rows. The ordinary suite's version
+label does not meet this admission requirement.
+
+After building, A12 Simple native executes the same executable with the
+nonzero count and additional literal `witness` argument; the diagnostic
+release-capacity check must pass and produce the exact ordinary digest bytes
+before any timing. A16 Simple and Go execute the same normal numeric arguments
+in a separate preflight; the Simple fixture only prints after provider-backed
+worker completion, and Go configures GOMAXPROCS and joins the requested tasks.
+The preflight is bounded by GNU timeout, hashes the executable before/after,
+requires success, exact LF and empty stderr, and records `provider_witness_events`.
+Exit 77 with empty streams means unavailable. Wrong output, nonempty error,
+timeout or identity change refuses the timing; unavailable observer or
+compiler provenance likewise produces no time. The artifact SHA is checked
+again after measured execution. All warmup/measurement samples still validate
+the ordinary oracle independently. The preflight warms a file/artifact cache:
+these are execution task rows, not OS-cold launch or kernel/steady throughput
+claims.
+
+Run deterministic admission controls with
+`--selftest-matched-provider-witness`. Passing those controls demonstrates the
+runner contract, not an actual provider-backed Simple run. Current admitted
+native integration and performance/memory qualifications remain pending.
 
 ### Additional initial matched workload cases
 
