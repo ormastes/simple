@@ -64,6 +64,16 @@ use std.nogc_sync_mut.lsp.lsp_visibility_provider_v1.{
 }
 use std.nogc_sync_mut.lsp.lsp_query_command.{lsp_fast_query_command_v1, lsp_code_query_command_v1,
     lsp_heavy_query_command_v1, lsp_visibility_query_command_v1, lsp_run_query_command_v1, LspQueryCommandV1}
+use compiler.blocks.language_service.{AnalysisCompletenessV1, LanguageAnalysisResultV1, is_external_dsl_file_v1}
+use std.nogc_sync_mut.lsp.lsp_dsl_service.{
+    lsp_dsl_invalidate_uri_v1,
+    lsp_dsl_analyze_for_client_v1,
+    lsp_dsl_diagnostic_to_json_v1,
+    lsp_dsl_completion_response_for_client_v1,
+    lsp_dsl_hover_response_for_client_v1,
+    lsp_dsl_semantic_tokens_response_for_client_v1,
+    lsp_dsl_extract_preview_response_for_client_v1
+}
 
 # REQ-LSPVIS-008: Track whether client supports structured visibility metadata.
 # Set during initialize from client capabilities.experimental.simpleVisibility.
@@ -247,6 +257,7 @@ pub fn lsp_handle_did_change(body: text):
     # the previous authority and its diagnostics stay valid.
     if not LSP_SESSION_INITIALIZED: return
     val uri = lsp_document_sync_uri(body)
+    lsp_dsl_invalidate_uri_v1(uri)
     val file_path = _uri_to_path(uri)
     if uri == "" or file_path == "": return
     val (batch, current) = lsp_diagnostics_for_uri_for_client_v1(client_id, uri, file_path)
@@ -259,6 +270,7 @@ pub fn lsp_handle_did_close(body: text):
     val client_id = lsp_extract_client_id_v1(body)
     if not lsp_document_sync_apply_for_client_v1(client_id, "textDocument/didClose", body): return
     val uri = lsp_document_sync_uri(body)
+    lsp_dsl_invalidate_uri_v1(uri)
     lsp_diag_action_store_clear_for_client_v1(client_id, uri)
     if uri != "":
         val params = jo2(jp("uri", js(uri)), jp("diagnostics", SB_L() + SB_R()))
@@ -493,9 +505,93 @@ pub fn lsp_diagnostics_source_is_current_v1(source: LspDiagnosticsSourceV1) -> b
     val snap = snapshot.unwrap()
     snap.version == source.version and snap.lifetime_generation == source.generation
 
+fn _batch_from_dsl_analysis_v1(
+    analysis: LanguageAnalysisResultV1,
+    current: bool,
+    file_path: text
+) -> LspCheckBatchV1:
+    var items: [text] = []
+    for d in analysis.diagnostics:
+        items.push(lsp_dsl_diagnostic_to_json_v1(d))
+    if not current:
+        return LspCheckBatchV1(
+            items: items,
+            index: DiagnosticActionIndex.new(),
+            ids: [],
+            valid: false,
+            status: "stale",
+            incomplete_reason: "document snapshot changed during analysis",
+            source_hash: analysis.snapshot.content_digest,
+            scope: "document",
+            target: file_path,
+            policy_digest: "default"
+        )
+    if analysis.completeness == AnalysisCompletenessV1.Unavailable:
+        val reason = if analysis.diagnostics.len() > 0: analysis.diagnostics[0].message else: "domain provider unavailable"
+        return LspCheckBatchV1(
+            items: items,
+            index: DiagnosticActionIndex.new(),
+            ids: [],
+            valid: false,
+            status: "unavailable",
+            incomplete_reason: reason,
+            source_hash: analysis.snapshot.content_digest,
+            scope: "document",
+            target: file_path,
+            policy_digest: "default"
+        )
+    if analysis.completeness == AnalysisCompletenessV1.Failed:
+        val reason = if analysis.diagnostics.len() > 0: analysis.diagnostics[0].message else: "domain analysis failed"
+        return LspCheckBatchV1(
+            items: items,
+            index: DiagnosticActionIndex.new(),
+            ids: [],
+            valid: false,
+            status: "failed",
+            incomplete_reason: reason,
+            source_hash: analysis.snapshot.content_digest,
+            scope: "document",
+            target: file_path,
+            policy_digest: "default"
+        )
+    if analysis.completeness == AnalysisCompletenessV1.Incomplete and items.len() == 0:
+        return LspCheckBatchV1(
+            items: [],
+            index: DiagnosticActionIndex.new(),
+            ids: [],
+            valid: false,
+            status: "incomplete",
+            incomplete_reason: "incomplete source analysis",
+            source_hash: analysis.snapshot.content_digest,
+            scope: "document",
+            target: file_path,
+            policy_digest: "default"
+        )
+    LspCheckBatchV1(
+        items: items,
+        index: DiagnosticActionIndex.new(),
+        ids: [],
+        valid: true,
+        status: "complete",
+        incomplete_reason: "",
+        source_hash: analysis.snapshot.content_digest,
+        scope: "document",
+        target: file_path,
+        policy_digest: "default"
+    )
+
+fn _batch_contains_message(items: [text], msg: text) -> bool:
+    for item in items:
+        if item.contains(msg):
+            return true
+    false
+
 # reason: collects diagnostics batch and currency verdict isolated to client_id
 @allow(primitive_api)
 pub fn lsp_diagnostics_for_uri_for_client_v1(client_id: text, uri: text, file_path: text) -> (LspCheckBatchV1, bool):
+    if is_external_dsl_file_v1(file_path):
+        val (dsl_res, dsl_current) = lsp_dsl_analyze_for_client_v1(client_id, uri, file_path)
+        return (_batch_from_dsl_analysis_v1(dsl_res, dsl_current, file_path), dsl_current)
     val source = lsp_diagnostics_stage_source_for_client_v1(client_id, uri, file_path)
     if source.path == "":
         val failed_stage = LspCheckBatchV1(
@@ -513,7 +609,16 @@ pub fn lsp_diagnostics_for_uri_for_client_v1(client_id: text, uri: text, file_pa
         return (failed_stage, false)
     var batch = _collect_diagnostics_with_hash(source.path, file_path, source.version, source.source_hash)
     lsp_diagnostics_release_source_v1(source)
-    val current = lsp_diagnostics_source_is_current_v1(source)
+    val (dsl_res, dsl_current) = lsp_dsl_analyze_for_client_v1(client_id, uri, file_path)
+    if dsl_res.completeness == AnalysisCompletenessV1.Unavailable:
+        batch.valid = false
+        batch.status = "unavailable"
+        batch.incomplete_reason = if dsl_res.diagnostics.len() > 0: dsl_res.diagnostics[0].message else: "domain provider unavailable"
+    elif dsl_res.regions.len() > 0 or dsl_res.dependencies.len() > 0:
+        for dd in dsl_res.diagnostics:
+            if (dd.domain_id != "" or dd.region_alias != "") and not _batch_contains_message(batch.items, dd.message):
+                batch.items.push(lsp_dsl_diagnostic_to_json_v1(dd))
+    val current = lsp_diagnostics_source_is_current_v1(source) and dsl_current
     if not current:
         batch.valid = false
         batch.status = "stale"
@@ -1412,6 +1517,12 @@ fn lsp_handle_hover(id: text, body: text) -> text:
             return make_json_result(id=id, result=lsp_render_perf_cost_hover_json_v1(perf_summary))
         case None:
             pass
+    val char0 = col.to_int() ?? 0
+    val (dsl_handled, dsl_payload, dsl_err) = lsp_dsl_hover_response_for_client_v1(client_id, uri, file_path, line0, char0)
+    if dsl_handled:
+        if dsl_err:
+            return make_error(id, -32803, dsl_payload)
+        return make_json_result(id=id, result=dsl_payload)
     # Line 0 is the module header: hover there is the module's hidden summary (REQ-PUBVIEW-008).
     if line == "0" and file_path != "":
         return make_json_result(id=id, result=lsp_hover_hidden_summary_result(file_path))
@@ -1429,12 +1540,20 @@ fn lsp_handle_hover(id: text, body: text) -> text:
 # --- Completion (fast path) ---
 
 fn lsp_handle_completion(id: text, body: text) -> text:
+    val client_id = lsp_extract_client_id_v1(body)
     val uri = _extract_uri(body)
     val file_path = _uri_to_path(uri)
     val line = _extract_line(body)
     val col = _extract_character(body)
-    val query_line = str((line.to_int() ?? 0) + 1)
-    val query_col = str((col.to_int() ?? 0) + 1)
+    val line0 = line.to_int() ?? 0
+    val char0 = col.to_int() ?? 0
+    val (dsl_handled, dsl_payload, dsl_err) = lsp_dsl_completion_response_for_client_v1(client_id, uri, file_path, line0, char0)
+    if dsl_handled:
+        if dsl_err:
+            return make_error(id, -32803, dsl_payload)
+        return make_json_result(id=id, result=dsl_payload)
+    val query_line = str(line0 + 1)
+    val query_col = str(char0 + 1)
     var cmd = lsp_visibility_query_command_v1(["completions", lsp_query_file_argument_v1(file_path), query_line, query_col])
     var out = ""
     var exit_code: i64 = 0
@@ -1608,10 +1727,17 @@ fn lsp_handle_folding_range(id: text, body: text) -> text:
     make_json_result(id=id, result=SB_L() + ranges.join(",") + SB_R())
 
 fn lsp_handle_semantic_tokens_full(id: text, body: text) -> text:
+    val client_id = lsp_extract_client_id_v1(body)
     val uri = _extract_uri(body)
     val file_path = _uri_to_path(uri)
     if file_path == "":
         return make_json_result(id=id, result="{\"data\":[]}")
+    if is_external_dsl_file_v1(file_path):
+        val (dsl_handled, dsl_payload, dsl_err) = lsp_dsl_semantic_tokens_response_for_client_v1(client_id, uri, file_path)
+        if dsl_handled:
+            if dsl_err:
+                return make_error(id, -32803, dsl_payload)
+            return make_json_result(id=id, result=dsl_payload)
     var cmd = lsp_visibility_query_command_v1(["semantic-tokens", lsp_query_file_argument_v1(file_path)])
     var out = ""
     var exit_code: i64 = 0
@@ -1943,6 +2069,22 @@ fn lsp_handle_refactor_closure(id: text, body: text) -> text:
     match json_parse_value_strict(payload):
         case Ok(v): return make_json_result(id=id, result=json_value_serialize(_lsp_changes_with_uris(v)))
         case Err(_): return make_error(id, -32603, "simple/refactor/closure: malformed child result")
+
+# reason: passive block-to-file extraction preview routed through shared language service
+@allow(primitive_api)
+pub fn lsp_handle_dsl_extract_preview(id: text, body: text) -> text:
+    val client_id = lsp_extract_client_id_v1(body)
+    val uri = _extract_uri(body)
+    val file_path = _uri_to_path(uri)
+    if uri == "" or file_path == "":
+        return make_error(id, -32602, "simple/dsl/extractPreview requires a valid textDocument.uri")
+    val line0 = _extract_line(body).to_int() ?? 0
+    val char0 = _extract_character(body).to_int() ?? 0
+    val target_file = extract_nested(json=body, key="targetFile")
+    val (ok, payload, err_msg) = lsp_dsl_extract_preview_response_for_client_v1(client_id, uri, file_path, line0, char0, target_file)
+    if not ok:
+        return make_error(id, -32803, err_msg)
+    make_json_result(id=id, result=payload)
 
 fn lsp_handle_ast_views(id: text, body: text) -> text:
     val uri = _extract_uri(body)

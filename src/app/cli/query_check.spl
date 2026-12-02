@@ -20,7 +20,48 @@ use app.cli.query_lint_scan.{deprecated_new_columns}
 use app.cli.query_source_mask.{deprecated_dunder_facts}
 use compiler.driver.driver.{check_file}
 use compiler.driver.driver_types.{CompileResult}
+use compiler.blocks.session_catalog.{SessionBlockCatalog}
+use compiler.blocks.language_service.{
+    LanguageSnapshotV1, LanguageDiagnosticV1, LanguageAnalysisResultV1,
+    is_external_dsl_file_v1
+}
+use compiler.blocks.sql_language_provider.{default_language_session_v1}
 use std.report.emitter.lsp.{LspEmitter}
+
+fn _emit_shared_dsl_diagnostics(diags: [LanguageDiagnosticV1], format: text, dsl_only: bool) -> i64:
+    var err_count: i64 = 0
+    val emitter = LspEmitter.default_emitter()
+    for d in diags:
+        if dsl_only and d.domain_id == "":
+            continue
+        if d.severity == 1:
+            err_count = err_count + 1
+        if format == "json":
+            val line_json = "{\"severity\":" + str(d.severity) + ",\"code\":" + emitter.encode_string(d.code) + ",\"message\":" + emitter.encode_string(d.message) + ",\"line\":" + str(d.line) + ",\"col\":" + str(d.col) + ",\"end_line\":" + str(d.end_line) + ",\"end_col\":" + str(d.end_col) + ",\"tags\":[],\"source\":" + emitter.encode_string(d.source) + "}"
+            _diag_emit_or_collect(line_json)
+        else:
+            val sev_word = if d.severity == 2: "warning" else: "error"
+            print "{d.file}:{d.line}:{d.col}: {sev_word}[{d.code}]: {d.message}"
+    err_count
+
+fn _check_shared_dsl_for_file(file: text, format: text, dsl_only: bool) -> i64:
+    if not file_exists(file):
+        if not dsl_only:
+            val missing = [LanguageDiagnosticV1(
+                file: file, line: 1, col: 1, end_line: 1, end_col: 1,
+                severity: 1, code: "E1601", message: "cannot read source file",
+                source: "simple-dsl", domain_id: "simple.domain.file", region_alias: "file"
+            )]
+            return _emit_shared_dsl_diagnostics(missing, format, false)
+        return 0
+    val source = read_file_text(file)
+    var session = default_language_session_v1(SessionBlockCatalog.empty(1))
+    val snap = LanguageSnapshotV1.for_source("", file, -1, source, 1, 1, 0, "disk", "")
+    val res = session.analyze_document(snap, source)
+    val errs = _emit_shared_dsl_diagnostics(res.diagnostics, format, dsl_only)
+    if not res.is_authoritative_success() and errs == 0 and not dsl_only:
+        return 1
+    errs
 
 fn query_check(file: text, cmd_args: [text]) -> i64:
     val format = _extract_flag(cmd_args, "--format", "text")
@@ -28,20 +69,33 @@ fn query_check(file: text, cmd_args: [text]) -> i64:
     if format == "json":
         _DIAG_COLLECT_MODE = true
         _DIAG_COLLECTED = []
+    if is_external_dsl_file_v1(file):
+        val dsl_errs = _check_shared_dsl_for_file(file, format, false)
+        if format == "json":
+            query_emit_mcp_diagnostics_wrapper(_DIAG_COLLECTED)
+            _DIAG_COLLECT_MODE = false
+        if dsl_errs > 0:
+            return 1
+        return 0
     val result = check_file(file)
     match result:
         case CompileResult.Success(_):
-            # Run source-based lint checks for additional diagnostics
+            var dsl_errs: i64 = 0
+            # Run source-based lint checks and shared DSL region diagnostics
             if file_exists(file):
                 val source = read_file_text(file)
                 if source != "":
+                    dsl_errs = _check_shared_dsl_for_file(file, format, true)
                     _emit_source_lint_diagnostics(file, source, format)
             if format == "json":
                 query_emit_mcp_diagnostics_wrapper(_DIAG_COLLECTED)
                 _DIAG_COLLECT_MODE = false
+            if dsl_errs > 0:
+                return 1
             return 0
         case CompileResult.TypeError(errors):
             _emit_check_errors(file, errors, "TypeError", format)
+            val _ = _check_shared_dsl_for_file(file, format, true)
             _emit_lint_if_readable(file, format)
             if format == "json":
                 query_emit_mcp_diagnostics_wrapper(_DIAG_COLLECTED)
@@ -49,6 +103,7 @@ fn query_check(file: text, cmd_args: [text]) -> i64:
             return 1
         case CompileResult.ParseError(errors):
             _emit_check_errors(file, errors, "ParseError", format)
+            val _ = _check_shared_dsl_for_file(file, format, true)
             if format == "json":
                 query_emit_mcp_diagnostics_wrapper(_DIAG_COLLECTED)
                 _DIAG_COLLECT_MODE = false

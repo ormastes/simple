@@ -1,0 +1,1391 @@
+# Shared Compiler and LSP Language Service Facade (M5, LSP-01..LSP-10)
+#
+# Provides one authoritative passive language-service contract shared by
+# compiler CLI checks and LSP handlers:
+# - Immutable document / catalog / provider / overlay snapshot generations
+# - Explicit AnalysisCompletenessV1 (never marks incomplete/unavailable as Complete)
+# - UTF-8 byte <-> UTF-16 LSP position mapping (CRLF + Unicode surrogate safe)
+# - Catalog-driven bounded linear region scanning and framing validation
+# - Lazy domain provider slots with bounded analysis caching and zero execution
+
+use compiler.blocks.session_catalog.{
+    SessionBlockCatalog, SessionCatalogBuilder, SessionCatalogEntry,
+    DomainRegionSpec, CapturedRegionEnvelope, CaptureEnvelopeError,
+    CaptureEnvelopeErrorKind, validate_capture_envelope
+}
+use compiler.blocks.definition.{
+    BlockDefinition, Completion, CompletionKind, HoverInfo,
+    HighlightToken, HighlightKind
+}
+use compiler.frontend.core.region_kinds.{is_custom_block_kind, is_domain_block_kind}
+use std.common.crypto.sha256.{sha256_text}
+
+# ============================================================================
+# Completeness & Snapshot Generations
+# ============================================================================
+
+pub enum AnalysisCompletenessV1:
+    Complete
+    Partial
+    Incomplete
+    Unavailable
+    Failed
+
+impl AnalysisCompletenessV1:
+    @allow(primitive_api)  # completeness label for diagnostics and wire adapters
+    pub fn name() -> text:
+        match self:
+            case AnalysisCompletenessV1.Complete: "complete"
+            case AnalysisCompletenessV1.Partial: "partial"
+            case AnalysisCompletenessV1.Incomplete: "incomplete"
+            case AnalysisCompletenessV1.Unavailable: "unavailable"
+            case AnalysisCompletenessV1.Failed: "failed"
+
+    @allow(primitive_api)  # explicit truth predicate preventing false-complete validation
+    pub fn is_complete() -> bool:
+        match self:
+            case AnalysisCompletenessV1.Complete: true
+            case _: false
+
+pub struct LanguageSnapshotV1:
+    uri: text
+    file_path: text
+    doc_version: i64
+    content_digest: text
+    catalog_generation: i64
+    provider_generation: i64
+    overlay_generation: i64
+    source_kind: text
+    profile_id: text
+
+impl LanguageSnapshotV1:
+    @allow(primitive_api)  # immutable snapshot constructor over source metadata primitives
+    pub static fn for_source(
+        uri: text,
+        file_path: text,
+        doc_version: i64,
+        source: text,
+        catalog_generation: i64,
+        provider_generation: i64,
+        overlay_generation: i64,
+        source_kind: text,
+        profile_id: text
+    ) -> LanguageSnapshotV1:
+        LanguageSnapshotV1(
+            uri: uri,
+            file_path: file_path,
+            doc_version: doc_version,
+            content_digest: sha256_text(source),
+            catalog_generation: catalog_generation,
+            provider_generation: provider_generation,
+            overlay_generation: overlay_generation,
+            source_kind: source_kind,
+            profile_id: profile_id
+        )
+
+    @allow(primitive_api)  # snapshot equality check across doc/catalog/provider/overlay generations
+    pub fn matches_generations(other: LanguageSnapshotV1) -> bool:
+        (self.uri == other.uri and
+            self.doc_version == other.doc_version and
+            self.content_digest == other.content_digest and
+            self.catalog_generation == other.catalog_generation and
+            self.provider_generation == other.provider_generation and
+            self.overlay_generation == other.overlay_generation)
+
+    @allow(primitive_api)  # deterministic cache key across all snapshot inputs
+    pub fn cache_key() -> text:
+        (self.uri + "|" + self.file_path + "|" + str(self.doc_version) + "|" +
+            self.content_digest + "|cat=" + str(self.catalog_generation) +
+            "|prov=" + str(self.provider_generation) +
+            "|ov=" + str(self.overlay_generation))
+
+# ============================================================================
+# UTF-8 Byte <-> UTF-16 LSP Position Index (LSP-04)
+# ============================================================================
+
+pub struct SourcePositionIndexV1:
+    line_start_bytes: [i64]
+    line_texts: [text]
+
+impl SourcePositionIndexV1:
+    @allow(primitive_api)  # builds canonical byte-line index from raw source text
+    pub static fn from_source(source: text) -> SourcePositionIndexV1:
+        var starts: [i64] = [0]
+        var lines: [text] = []
+        val n = source.byte_len()
+        var line_start: i64 = 0
+        var i: i64 = 0
+        while i < n:
+            if (source.byte_at(i) as i64) == 10:
+                lines.push(source.substring(line_start, i))
+                line_start = i + 1
+                starts.push(line_start)
+            i = i + 1
+        lines.push(source.substring(line_start, n))
+        SourcePositionIndexV1(line_start_bytes: starts, line_texts: lines)
+
+    @allow(primitive_api)  # line count accessor
+    pub fn line_count() -> i64:
+        self.line_texts.len()
+
+    pub fn byte_offset_to_lsp_pos(byte_offset: i64) -> (i64, i64):
+        var clamped = byte_offset
+        if clamped < 0:
+            clamped = 0
+        var line_idx: i64 = 0
+        val num_lines = self.line_start_bytes.len()
+        while line_idx + 1 < num_lines and self.line_start_bytes[line_idx + 1] <= clamped:
+            line_idx = line_idx + 1
+        val line_start = self.line_start_bytes[line_idx]
+        val line_text = self.line_texts[line_idx]
+        var rel_byte = clamped - line_start
+        val line_bytes = _line_len_without_cr(line_text)
+        if rel_byte > line_bytes:
+            rel_byte = line_bytes
+        if rel_byte < 0:
+            rel_byte = 0
+        val utf16_col = _utf8_byte_prefix_to_utf16_units(line_text, rel_byte)
+        (line_idx, utf16_col)
+
+    @allow(primitive_api)  # converts 0-based (line, utf16_char) to byte offset
+    pub fn lsp_pos_to_byte_offset(line0: i64, utf16_char0: i64) -> i64:
+        if self.line_texts.len() == 0:
+            return 0
+        var li = line0
+        if li < 0:
+            li = 0
+        if li >= self.line_texts.len():
+            li = self.line_texts.len() - 1
+        val line_start = self.line_start_bytes[li]
+        val line_text = self.line_texts[li]
+        val rel = _utf16_units_to_utf8_byte_offset(line_text, utf16_char0)
+        line_start + rel
+
+    pub fn region_local_offset_to_lsp_pos(region: LocatedDomainRegionV1, local_byte_offset: i64) -> (i64, i64):
+        var off = local_byte_offset
+        if off < 0:
+            off = 0
+        val max_len = region.payload.byte_len()
+        if off > max_len:
+            off = max_len
+        self.byte_offset_to_lsp_pos(region.payload_start_byte + off)
+
+    @allow(primitive_api)  # converts LSP (line, utf16_char) to region-local byte offset (-1 if outside)
+    pub fn lsp_pos_to_region_local_offset(region: LocatedDomainRegionV1, line0: i64, utf16_char0: i64) -> i64:
+        val doc_byte = self.lsp_pos_to_byte_offset(line0, utf16_char0)
+        if doc_byte < region.payload_start_byte or doc_byte > region.payload_end_byte:
+            return -1
+        doc_byte - region.payload_start_byte
+
+fn _line_len_without_cr(line_text: text) -> i64:
+    val n = line_text.byte_len()
+    if n > 0 and (line_text.byte_at(n - 1) as i64) == 13:
+        return n - 1
+    n
+
+fn _utf8_byte_prefix_to_utf16_units(line_text: text, byte_limit: i64) -> i64:
+    val max_b = _line_len_without_cr(line_text)
+    val limit = if byte_limit < max_b: byte_limit else: max_b
+    var units: i64 = 0
+    var i: i64 = 0
+    while i < limit:
+        val b = (line_text.byte_at(i) as i64) & 255
+        if b < 128:
+            units = units + 1
+            i = i + 1
+        elif b >= 240:
+            units = units + 2
+            i = i + 4
+        elif b >= 224:
+            units = units + 1
+            i = i + 3
+        elif b >= 192:
+            units = units + 1
+            i = i + 2
+        else:
+            i = i + 1
+    units
+
+fn _utf16_units_to_utf8_byte_offset(line_text: text, target_units: i64) -> i64:
+    if target_units <= 0:
+        return 0
+    val max_b = _line_len_without_cr(line_text)
+    var units: i64 = 0
+    var i: i64 = 0
+    while i < max_b and units < target_units:
+        val b = (line_text.byte_at(i) as i64) & 255
+        if b < 128:
+            units = units + 1
+            i = i + 1
+        elif b >= 240:
+            units = units + 2
+            i = i + 4
+        elif b >= 224:
+            units = units + 1
+            i = i + 3
+        elif b >= 192:
+            units = units + 1
+            i = i + 2
+        else:
+            i = i + 1
+    if i > max_b:
+        return max_b
+    i
+
+# ============================================================================
+# Shared Diagnostics, Regions, and Provider Contracts
+# ============================================================================
+
+pub struct LanguageDiagnosticV1:
+    file: text
+    line: i64
+    col: i64
+    end_line: i64
+    end_col: i64
+    severity: i64
+    code: text
+    message: text
+    source: text
+    domain_id: text
+    region_alias: text
+
+pub struct LocatedDomainRegionV1:
+    alias_name: text
+    domain_id: text
+    profile_id: text
+    origin_kind: text
+    origin_path: text
+    payload: text
+    line: i64
+    col: i64
+    start_byte: i64
+    end_byte: i64
+    payload_start_byte: i64
+    payload_end_byte: i64
+    closed: bool
+    framing_error: text
+
+pub struct LanguageDomainAnalysisV1:
+    completeness: AnalysisCompletenessV1
+    diagnostics: [LanguageDiagnosticV1]
+    warnings: [text]
+    normalized_text: text
+    query_kind: text
+    params: [text]
+    dependencies: [text]
+
+pub struct LanguageDomainProviderV1:
+    domain_id: text
+    profile_id: text
+    version: text
+    analyze: fn(text, text, text) -> LanguageDomainAnalysisV1
+    completions: fn(text, i64) -> [Completion]
+    hover: fn(text, i64) -> HoverInfo?
+    highlight: fn(text) -> [HighlightToken]
+    supports_extract_preview: bool
+
+pub struct LanguageProviderSlotV1:
+    domain_id: text
+    profile_id: text
+    version: text
+    file_extensions: [text]
+    loader: fn() -> LanguageDomainProviderV1?
+
+pub struct LanguageProviderRegistryV1:
+    slots: [LanguageProviderSlotV1]
+    loaded_providers: [LanguageDomainProviderV1]
+    loaded_domain_ids: [text]
+    provider_generation: i64
+
+impl LanguageProviderRegistryV1:
+    @allow(primitive_api)  # empty provider registry constructor with generation counter
+    pub static fn empty(generation: i64 = 1) -> LanguageProviderRegistryV1:
+        LanguageProviderRegistryV1(
+            slots: [],
+            loaded_providers: [],
+            loaded_domain_ids: [],
+            provider_generation: generation
+        )
+
+    pub fn with_slot(slot: LanguageProviderSlotV1) -> LanguageProviderRegistryV1:
+        var next_slots: [LanguageProviderSlotV1] = []
+        var replaced = false
+        for s in self.slots:
+            if s.domain_id == slot.domain_id:
+                next_slots.push(slot)
+                replaced = true
+            else:
+                next_slots.push(s)
+        if not replaced:
+            next_slots.push(slot)
+        var next_loaded: [LanguageDomainProviderV1] = []
+        var next_ids: [text] = []
+        for p in self.loaded_providers:
+            if p.domain_id != slot.domain_id:
+                next_loaded.push(p)
+                next_ids.push(p.domain_id)
+        LanguageProviderRegistryV1(
+            slots: next_slots,
+            loaded_providers: next_loaded,
+            loaded_domain_ids: next_ids,
+            provider_generation: self.provider_generation + 1
+        )
+
+    @allow(primitive_api)  # checks if a domain_id has a registered provider slot
+    pub fn has_slot(domain_id: text) -> bool:
+        for s in self.slots:
+            if s.domain_id == domain_id:
+                return true
+        false
+
+    @allow(primitive_api)  # checks if a domain provider has been lazily loaded
+    pub fn is_loaded(domain_id: text) -> bool:
+        for id in self.loaded_domain_ids:
+            if id == domain_id:
+                return true
+        false
+
+    @allow(primitive_api)  # resolves file extension to registered domain_id
+    pub fn domain_for_extension(file_path: text) -> text:
+        val lower = file_path.lower()
+        for s in self.slots:
+            for ext in s.file_extensions:
+                if lower.ends_with(ext):
+                    return s.domain_id
+        if lower.ends_with(".sql"):
+            return "simple.domain.sql"
+        ""
+
+    pub fn profile_for_domain(domain_id: text) -> text:
+        for s in self.slots:
+            if s.domain_id == domain_id:
+                return s.profile_id
+        domain_id
+
+# ============================================================================
+# Language Service Results & Bounded Cache
+# ============================================================================
+
+pub struct LanguageAnalysisResultV1:
+    snapshot: LanguageSnapshotV1
+    completeness: AnalysisCompletenessV1
+    diagnostics: [LanguageDiagnosticV1]
+    warnings: [text]
+    regions: [LocatedDomainRegionV1]
+    normalized_payloads: [text]
+    dependencies: [text]
+    from_cache: bool
+
+impl LanguageAnalysisResultV1:
+    @allow(primitive_api)  # authoritative zero-error complete verdict
+    pub fn is_authoritative_success() -> bool:
+        if not self.completeness.is_complete():
+            return false
+        for d in self.diagnostics:
+            if d.severity == 1:
+                return false
+        true
+
+pub struct LanguageCompletionResultV1:
+    snapshot: LanguageSnapshotV1
+    completeness: AnalysisCompletenessV1
+    handled_by_domain: bool
+    domain_id: text
+    region_alias: text
+    items: [Completion]
+    diagnostic: text
+
+pub struct LanguageHoverResultV1:
+    snapshot: LanguageSnapshotV1
+    completeness: AnalysisCompletenessV1
+    handled_by_domain: bool
+    domain_id: text
+    region_alias: text
+    has_hover: bool
+    markdown: text
+    start_line: i64
+    start_col: i64
+    end_line: i64
+    end_col: i64
+    diagnostic: text
+
+pub struct LanguageSemanticTokenV1:
+    line: i64
+    col: i64
+    length: i64
+    token_type: i64
+    modifiers: i64
+
+pub struct LanguageSemanticTokensResultV1:
+    snapshot: LanguageSnapshotV1
+    completeness: AnalysisCompletenessV1
+    handled_by_domain: bool
+    tokens: [LanguageSemanticTokenV1]
+    diagnostic: text
+
+pub struct LanguageExtractPreviewV1:
+    snapshot_digest: text
+    doc_version: i64
+    completeness: AnalysisCompletenessV1
+    applicable: bool
+    reason: text
+    domain_id: text
+    region_alias: text
+    target_file: text
+    extracted_content: text
+    replacement_text: text
+    required_params: [text]
+    start_line: i64
+    start_col: i64
+    end_line: i64
+    end_col: i64
+
+struct LanguageCacheEntryV1:
+    key: text
+    result: LanguageAnalysisResultV1
+
+# ============================================================================
+# Region Scanning & Framing (Catalog + Canonical Kinds)
+# ============================================================================
+
+fn _ls_is_ident_start(b: i64) -> bool:
+    (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
+
+fn _ls_is_ident_cont(b: i64) -> bool:
+    _ls_is_ident_start(b) or (b >= 48 and b <= 57)
+
+@allow(primitive_api)  # canonical default domain mapping for built-in block keywords
+pub fn canonical_domain_id_for_alias(alias_name: text) -> text:
+    if alias_name == "sql":
+        return "simple.domain.sql"
+    if alias_name == "sh":
+        return "simple.domain.sh"
+    if alias_name == "re":
+        return "simple.domain.re"
+    if alias_name == "json":
+        return "simple.domain.json"
+    if alias_name == "md":
+        return "simple.domain.md"
+    if alias_name == "m" or alias_name == "loss" or alias_name == "nograd":
+        return "simple.domain.math"
+    if is_custom_block_kind(alias_name) or is_domain_block_kind(alias_name):
+        return "simple.domain." + alias_name
+    ""
+
+fn _resolve_region_binding(catalog: SessionBlockCatalog, alias_name: text) -> (bool, text, bool):
+    match catalog.resolve_region_alias(alias_name):
+        case Ok(entry):
+            return (true, entry.domain_spec.domain_id, entry.domain_spec.allow_raw_escape)
+        case Err(_):
+            pass
+    for kw in catalog.builtin_keywords:
+        if kw == alias_name:
+            val dom = canonical_domain_id_for_alias(alias_name)
+            return (true, if dom != "": dom else: "simple.domain." + alias_name, false)
+    if is_custom_block_kind(alias_name):
+        return (true, canonical_domain_id_for_alias(alias_name), false)
+    (false, "", false)
+
+fn _is_sql_domain(domain_id: text, alias_name: text) -> bool:
+    domain_id == "simple.domain.sql" or domain_id.starts_with("simple.domain.sql.") or alias_name == "sql"
+
+fn _scan_region_close(source: text, open_brace_idx: i64, is_sql: bool) -> (i64, bool, text):
+    """Scan balanced `{ ... }` payload starting after `{` at `open_brace_idx`."""
+    val n = source.byte_len()
+    var i = open_brace_idx + 1
+    var depth: i64 = 1
+    var quote: i64 = 0
+    var escaped = false
+    var in_line_comment = false
+    var in_block_comment = false
+    while i < n:
+        val b = (source.byte_at(i) as i64) & 255
+        val nxt = if i + 1 < n: (source.byte_at(i + 1) as i64) & 255 else: -1
+        if in_line_comment:
+            if b == 10:
+                in_line_comment = false
+            i = i + 1
+            continue
+        if in_block_comment:
+            if b == 42 and nxt == 47:
+                in_block_comment = false
+                i = i + 2
+                continue
+            i = i + 1
+            continue
+        if quote != 0:
+            if is_sql:
+                if b == quote and nxt == quote:
+                    i = i + 2
+                    continue
+                if b == quote:
+                    quote = 0
+            else:
+                if escaped:
+                    escaped = false
+                elif b == 92:
+                    escaped = true
+                elif b == quote:
+                    quote = 0
+            i = i + 1
+            continue
+        if is_sql:
+            if b == 45 and nxt == 45:
+                in_line_comment = true
+                i = i + 2
+                continue
+            if b == 47 and nxt == 42:
+                in_block_comment = true
+                i = i + 2
+                continue
+        else:
+            if b == 35:
+                in_line_comment = true
+                i = i + 1
+                continue
+        if b == 34 or b == 39:
+            quote = b
+            i = i + 1
+            continue
+        if b == 123:
+            depth = depth + 1
+        elif b == 125:
+            depth = depth - 1
+            if depth == 0:
+                return (i, true, "")
+        i = i + 1
+    if quote != 0:
+        return (n, false, "unterminated string literal in domain region")
+    (n, false, "unclosed domain region '{'")
+
+@allow(primitive_api)  # checks whether file path routes to an external DSL profile
+pub fn is_external_dsl_file_v1(file_path: text) -> bool:
+    file_path.lower().ends_with(".sql")
+
+pub fn scan_domain_regions_v1(
+    catalog: SessionBlockCatalog,
+    registry: LanguageProviderRegistryV1,
+    file_path: text,
+    source: text
+) -> [LocatedDomainRegionV1]:
+    val ext_domain = registry.domain_for_extension(file_path)
+    if ext_domain != "":
+        val profile_id = registry.profile_for_domain(ext_domain)
+        return [LocatedDomainRegionV1(
+            alias_name: "file",
+            domain_id: ext_domain,
+            profile_id: profile_id,
+            origin_kind: "file",
+            origin_path: file_path,
+            payload: source,
+            line: 1,
+            col: 1,
+            start_byte: 0,
+            end_byte: source.byte_len(),
+            payload_start_byte: 0,
+            payload_end_byte: source.byte_len(),
+            closed: true,
+            framing_error: ""
+        )]
+
+    val index = SourcePositionIndexV1.from_source(source)
+    var regions: [LocatedDomainRegionV1] = []
+    val n = source.byte_len()
+    var i: i64 = 0
+    var quote: i64 = 0
+    var escaped = false
+    var in_comment = false
+    while i < n:
+        val b = (source.byte_at(i) as i64) & 255
+        if in_comment:
+            if b == 10:
+                in_comment = false
+            i = i + 1
+            continue
+        if quote != 0:
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == quote:
+                quote = 0
+            i = i + 1
+            continue
+        if b == 35:
+            in_comment = true
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            quote = b
+            i = i + 1
+            continue
+        if _ls_is_ident_start(b):
+            val prev_ok = if i == 0: true else: not _ls_is_ident_cont((source.byte_at(i - 1) as i64) & 255)
+            var j = i + 1
+            while j < n and _ls_is_ident_cont((source.byte_at(j) as i64) & 255):
+                j = j + 1
+            if prev_ok and j < n and ((source.byte_at(j) as i64) & 255) == 123:
+                val alias_name = source.substring(i, j)
+                val (bound, domain_id, allow_raw) = _resolve_region_binding(catalog, alias_name)
+                if bound:
+                    val is_sql = _is_sql_domain(domain_id, alias_name)
+                    val (close_idx, closed, scan_err) = _scan_region_close(source, j, is_sql)
+                    val payload_start = j + 1
+                    val payload_end = if closed: close_idx else: n
+                    val payload = source.substring(payload_start, payload_end)
+                    var framing_err = scan_err
+                    if framing_err == "" and not is_sql:
+                        match validate_capture_envelope(alias_name, payload, allow_raw):
+                            case Ok(_): pass
+                            case Err(ce): framing_err = ce.message
+                    val (l0, c0) = index.byte_offset_to_lsp_pos(i)
+                    val end_byte = if closed: close_idx + 1 else: n
+                    regions.push(LocatedDomainRegionV1(
+                        alias_name: alias_name,
+                        domain_id: domain_id,
+                        profile_id: registry.profile_for_domain(domain_id),
+                        origin_kind: "block",
+                        origin_path: file_path,
+                        payload: payload,
+                        line: l0 + 1,
+                        col: c0 + 1,
+                        start_byte: i,
+                        end_byte: end_byte,
+                        payload_start_byte: payload_start,
+                        payload_end_byte: payload_end,
+                        closed: closed and framing_err == "",
+                        framing_error: framing_err
+                    ))
+                    i = end_byte
+                    continue
+            i = j
+            continue
+        i = i + 1
+    regions
+
+# ============================================================================
+# Shared Simple Structural Completeness Check (non-false-success guard)
+# ============================================================================
+
+fn _check_simple_structural_completeness(file_path: text, source: text) -> [LanguageDiagnosticV1]:
+    var diags: [LanguageDiagnosticV1] = []
+    val index = SourcePositionIndexV1.from_source(source)
+    val n = source.byte_len()
+    var i: i64 = 0
+    var paren_depth: i64 = 0
+    var bracket_depth: i64 = 0
+    var brace_depth: i64 = 0
+    var quote: i64 = 0
+    var quote_start: i64 = 0
+    var triple_quote = false
+    var escaped = false
+    var in_comment = false
+    while i < n:
+        val b = (source.byte_at(i) as i64) & 255
+        if in_comment:
+            if b == 10:
+                in_comment = false
+            i = i + 1
+            continue
+        if quote != 0:
+            if triple_quote:
+                if b == quote and i + 2 < n and ((source.byte_at(i + 1) as i64) & 255) == quote and ((source.byte_at(i + 2) as i64) & 255) == quote:
+                    quote = 0
+                    triple_quote = false
+                    i = i + 3
+                    continue
+                i = i + 1
+                continue
+            if escaped:
+                escaped = false
+            elif b == 92:
+                escaped = true
+            elif b == quote:
+                quote = 0
+            elif b == 10:
+                val (ql, qc) = index.byte_offset_to_lsp_pos(quote_start)
+                diags.push(LanguageDiagnosticV1(
+                    file: file_path, line: ql + 1, col: qc + 1,
+                    end_line: ql + 1, end_col: qc + 2,
+                    severity: 1, code: "E0002",
+                    message: "unterminated string literal",
+                    source: "simple", domain_id: "", region_alias: ""
+                ))
+                quote = 0
+            i = i + 1
+            continue
+        if b == 35:
+            in_comment = true
+            i = i + 1
+            continue
+        if b == 34 or b == 39:
+            quote = b
+            quote_start = i
+            if b == 34 and i + 2 < n and ((source.byte_at(i + 1) as i64) & 255) == 34 and ((source.byte_at(i + 2) as i64) & 255) == 34:
+                triple_quote = true
+                i = i + 3
+                continue
+            triple_quote = false
+            i = i + 1
+            continue
+        if b == 40:
+            paren_depth = paren_depth + 1
+        elif b == 41:
+            paren_depth = paren_depth - 1
+            if paren_depth < 0:
+                val (l0, c0) = index.byte_offset_to_lsp_pos(i)
+                diags.push(LanguageDiagnosticV1(
+                    file: file_path, line: l0 + 1, col: c0 + 1,
+                    end_line: l0 + 1, end_col: c0 + 2,
+                    severity: 1, code: "E0001",
+                    message: "unmatched closing ')'",
+                    source: "simple", domain_id: "", region_alias: ""
+                ))
+                paren_depth = 0
+        elif b == 91:
+            bracket_depth = bracket_depth + 1
+        elif b == 93:
+            bracket_depth = bracket_depth - 1
+            if bracket_depth < 0:
+                val (l0, c0) = index.byte_offset_to_lsp_pos(i)
+                diags.push(LanguageDiagnosticV1(
+                    file: file_path, line: l0 + 1, col: c0 + 1,
+                    end_line: l0 + 1, end_col: c0 + 2,
+                    severity: 1, code: "E0001",
+                    message: "unmatched closing ']'",
+                    source: "simple", domain_id: "", region_alias: ""
+                ))
+                bracket_depth = 0
+        elif b == 123:
+            brace_depth = brace_depth + 1
+        elif b == 125:
+            brace_depth = brace_depth - 1
+            if brace_depth < 0:
+                val (l0, c0) = index.byte_offset_to_lsp_pos(i)
+                diags.push(LanguageDiagnosticV1(
+                    file: file_path, line: l0 + 1, col: c0 + 1,
+                    end_line: l0 + 1, end_col: c0 + 2,
+                    severity: 1, code: "E0001",
+                    message: "unmatched closing '}'",
+                    source: "simple", domain_id: "", region_alias: ""
+                ))
+                brace_depth = 0
+        i = i + 1
+
+    if quote != 0:
+        val (ql, qc) = index.byte_offset_to_lsp_pos(quote_start)
+        diags.push(LanguageDiagnosticV1(
+            file: file_path, line: ql + 1, col: qc + 1,
+            end_line: ql + 1, end_col: qc + 2,
+            severity: 1, code: "E0002",
+            message: "unterminated string literal",
+            source: "simple", domain_id: "", region_alias: ""
+        ))
+    val end_line = index.line_count()
+    if paren_depth > 0:
+        diags.push(LanguageDiagnosticV1(
+            file: file_path, line: end_line, col: 1,
+            end_line: end_line, end_col: 1,
+            severity: 1, code: "E0001",
+            message: "unclosed '(' delimiter",
+            source: "simple", domain_id: "", region_alias: ""
+        ))
+    if bracket_depth > 0:
+        diags.push(LanguageDiagnosticV1(
+            file: file_path, line: end_line, col: 1,
+            end_line: end_line, end_col: 1,
+            severity: 1, code: "E0001",
+            message: "unclosed '[' delimiter",
+            source: "simple", domain_id: "", region_alias: ""
+        ))
+    if brace_depth > 0:
+        diags.push(LanguageDiagnosticV1(
+            file: file_path, line: end_line, col: 1,
+            end_line: end_line, end_col: 1,
+            severity: 1, code: "E0001",
+            message: "unclosed '{{' delimiter",
+            source: "simple", domain_id: "", region_alias: ""
+        ))
+    diags
+
+# ============================================================================
+# Language Service Session (Bounded Cache + Lazy Provider Resolution)
+# ============================================================================
+
+pub class LanguageServiceSessionV1:
+    catalog: SessionBlockCatalog
+    catalog_generation: i64
+    registry: LanguageProviderRegistryV1
+    cache: [LanguageCacheEntryV1]
+    max_cache_entries: i64
+    cache_hits: i64
+    execution_count: i64
+
+    @allow(primitive_api)  # creates passive language service session with bounded cache
+    pub static fn create(
+        catalog: SessionBlockCatalog,
+        registry: LanguageProviderRegistryV1,
+        max_cache_entries: i64 = 64
+    ) -> LanguageServiceSessionV1:
+        val cap = if max_cache_entries > 0: max_cache_entries else: 64
+        LanguageServiceSessionV1(
+            catalog: catalog,
+            catalog_generation: catalog.session_epoch,
+            registry: registry,
+            cache: [],
+            max_cache_entries: cap,
+            cache_hits: 0,
+            execution_count: 0
+        )
+
+    @allow(primitive_api)  # returns current (catalog_generation, provider_generation) tuple
+    pub fn generations() -> (i64, i64):
+        (self.catalog_generation, self.registry.provider_generation)
+
+    @allow(primitive_api)  # returns list of lazily loaded domain IDs
+    pub fn loaded_domain_ids() -> [text]:
+        self.registry.loaded_domain_ids
+
+    @allow(primitive_api)  # returns number of bounded cache entries
+    pub fn cache_len() -> i64:
+        self.cache.len()
+
+    @allow(primitive_api)  # returns cache hit count for observability
+    pub fn cache_hit_count() -> i64:
+        self.cache_hits
+
+    @allow(primitive_api)  # returns application/callback execution count (always 0 in LSP)
+    pub fn passive_execution_count() -> i64:
+        self.execution_count
+
+    me set_catalog(next_catalog: SessionBlockCatalog):
+        self.catalog = next_catalog
+        self.catalog_generation = self.catalog_generation + 1
+        self.cache = []
+
+    me register_slot(slot: LanguageProviderSlotV1):
+        self.registry = self.registry.with_slot(slot)
+        self.cache = []
+
+    @allow(primitive_api)  # invalidates cached analysis for a specific URI
+    pub me invalidate_uri(uri: text):
+        val prefix = uri + "|"
+        var kept: [LanguageCacheEntryV1] = []
+        for entry in self.cache:
+            if not entry.key.starts_with(prefix):
+                kept.push(entry)
+        self.cache = kept
+
+    me _resolve_provider(domain_id: text) -> LanguageDomainProviderV1?:
+        var i: i64 = 0
+        while i < self.registry.loaded_providers.len():
+            if self.registry.loaded_providers[i].domain_id == domain_id:
+                return Some(self.registry.loaded_providers[i])
+            i = i + 1
+        for slot in self.registry.slots:
+            if slot.domain_id == domain_id:
+                val loader_fn = slot.loader
+                match loader_fn():
+                    case Some(provider):
+                        self.registry.loaded_providers.push(provider)
+                        self.registry.loaded_domain_ids.push(domain_id)
+                        return Some(provider)
+                    case None:
+                        return None
+        None
+
+    fn _lookup_cache(key: text) -> LanguageAnalysisResultV1?:
+        for entry in self.cache:
+            if entry.key == key:
+                return Some(entry.result)
+        None
+
+    me _store_cache(key: text, result: LanguageAnalysisResultV1):
+        var kept: [LanguageCacheEntryV1] = []
+        for entry in self.cache:
+            if entry.key != key:
+                kept.push(entry)
+        while kept.len() >= self.max_cache_entries:
+            var trimmed: [LanguageCacheEntryV1] = []
+            var idx: i64 = 1
+            while idx < kept.len():
+                trimmed.push(kept[idx])
+                idx = idx + 1
+            kept = trimmed
+        kept.push(LanguageCacheEntryV1(key: key, result: result))
+        self.cache = kept
+
+    @allow(primitive_api)  # scans inline and external DSL regions for a source buffer
+    pub fn scan_regions(file_path: text, source: text) -> [LocatedDomainRegionV1]:
+        scan_domain_regions_v1(self.catalog, self.registry, file_path, source)
+
+    fn _find_region_at(regions: [LocatedDomainRegionV1], byte_offset: i64) -> LocatedDomainRegionV1?:
+        var best: LocatedDomainRegionV1? = None
+        var best_span: i64 = 2147483647
+        for r in regions:
+            if byte_offset >= r.payload_start_byte and byte_offset <= r.payload_end_byte:
+                val width = r.payload_end_byte - r.payload_start_byte
+                if width <= best_span:
+                    best_span = width
+                    best = Some(r)
+        best
+
+    @allow(primitive_api)  # analyzes source buffer through shared catalog and lazy passive providers
+    pub me analyze_document(snapshot: LanguageSnapshotV1, source: text) -> LanguageAnalysisResultV1:
+        val key = snapshot.cache_key()
+        match self._lookup_cache(key):
+            case Some(cached):
+                self.cache_hits = self.cache_hits + 1
+                return LanguageAnalysisResultV1(
+                    snapshot: cached.snapshot,
+                    completeness: cached.completeness,
+                    diagnostics: cached.diagnostics,
+                    warnings: cached.warnings,
+                    regions: cached.regions,
+                    normalized_payloads: cached.normalized_payloads,
+                    dependencies: cached.dependencies,
+                    from_cache: true
+                )
+            case None:
+                pass
+
+        val regions = self.scan_regions(snapshot.file_path, source)
+        val pos_index = SourcePositionIndexV1.from_source(source)
+        var diags: [LanguageDiagnosticV1] = []
+        var warnings: [text] = []
+        var normalized_payloads: [text] = []
+        var dependencies: [text] = []
+        var overall = AnalysisCompletenessV1.Complete
+
+        if not is_external_dsl_file_v1(snapshot.file_path):
+            for sdiag in _check_simple_structural_completeness(snapshot.file_path, source):
+                diags.push(sdiag)
+                overall = AnalysisCompletenessV1.Incomplete
+
+        for region in regions:
+            if not region.closed or region.framing_error != "":
+                val msg = if region.framing_error != "": region.framing_error else: "unclosed region '" + region.alias_name + "'"
+                diags.push(LanguageDiagnosticV1(
+                    file: snapshot.file_path,
+                    line: region.line,
+                    col: region.col,
+                    end_line: region.line,
+                    end_col: region.col + region.alias_name.byte_len(),
+                    severity: 1,
+                    code: "E1602",
+                    message: msg,
+                    source: "simple-dsl",
+                    domain_id: region.domain_id,
+                    region_alias: region.alias_name
+                ))
+                overall = AnalysisCompletenessV1.Incomplete
+                continue
+
+            match self._resolve_provider(region.domain_id):
+                case None:
+                    diags.push(LanguageDiagnosticV1(
+                        file: snapshot.file_path,
+                        line: region.line,
+                        col: region.col,
+                        end_line: region.line,
+                        end_col: region.col + region.alias_name.byte_len(),
+                        severity: 1,
+                        code: "E1603",
+                        message: "domain provider unavailable for '" + region.domain_id + "' (alias '" + region.alias_name + "')",
+                        source: "simple-dsl",
+                        domain_id: region.domain_id,
+                        region_alias: region.alias_name
+                    ))
+                    overall = AnalysisCompletenessV1.Unavailable
+                case Some(provider):
+                    val analyze_fn = provider.analyze
+                    val dres = analyze_fn(region.payload, region.origin_kind, region.origin_path)
+                    if dres.normalized_text != "":
+                        normalized_payloads.push(dres.normalized_text)
+                    for w in dres.warnings:
+                        warnings.push(w)
+                    for dep in dres.dependencies:
+                        if not dependencies.contains(dep):
+                            dependencies.push(dep)
+                    for dd in dres.diagnostics:
+                        val mapped_line = if region.origin_kind == "file": dd.line else: region.line + dd.line - 1
+                        val mapped_col = if region.origin_kind == "file": dd.col else: if dd.line <= 1: region.col + region.alias_name.byte_len() + dd.col else: dd.col
+                        diags.push(LanguageDiagnosticV1(
+                            file: snapshot.file_path,
+                            line: mapped_line,
+                            col: mapped_col,
+                            end_line: mapped_line,
+                            end_col: mapped_col + 1,
+                            severity: dd.severity,
+                            code: dd.code,
+                            message: dd.message,
+                            source: dd.source,
+                            domain_id: region.domain_id,
+                            region_alias: region.alias_name
+                        ))
+                    if not dres.completeness.is_complete():
+                        overall = _combine_completeness(overall, dres.completeness)
+
+        val result = LanguageAnalysisResultV1(
+            snapshot: snapshot,
+            completeness: overall,
+            diagnostics: diags,
+            warnings: warnings,
+            regions: regions,
+            normalized_payloads: normalized_payloads,
+            dependencies: dependencies,
+            from_cache: false
+        )
+        self._store_cache(key, result)
+        result
+
+    @allow(primitive_api)  # passive completion routed through innermost DSL region or catalog
+    pub me completions_at(
+        snapshot: LanguageSnapshotV1,
+        source: text,
+        line0: i64,
+        utf16_char0: i64
+    ) -> LanguageCompletionResultV1:
+        val regions = self.scan_regions(snapshot.file_path, source)
+        val index = SourcePositionIndexV1.from_source(source)
+        val byte_off = index.lsp_pos_to_byte_offset(line0, utf16_char0)
+        match self._find_region_at(regions, byte_off):
+            case None:
+                var catalog_items: [Completion] = []
+                for entry in self.catalog.imported_regions:
+                    catalog_items.push(Completion(
+                        label: entry.local_alias + "{}",
+                        kind: CompletionKind.Snippet,
+                        has_detail: true,
+                        detail: "domain region (" + entry.domain_spec.domain_id + ")",
+                        has_insert_text: true,
+                        insert_text: entry.local_alias + "{ $0 }",
+                        has_documentation: true,
+                        documentation: "Bound from " + entry.source_module
+                    ))
+                return LanguageCompletionResultV1(
+                    snapshot: snapshot,
+                    completeness: AnalysisCompletenessV1.Complete,
+                    handled_by_domain: false,
+                    domain_id: "",
+                    region_alias: "",
+                    items: catalog_items,
+                    diagnostic: ""
+                )
+            case Some(region):
+                match self._resolve_provider(region.domain_id):
+                    case None:
+                        return LanguageCompletionResultV1(
+                            snapshot: snapshot,
+                            completeness: AnalysisCompletenessV1.Unavailable,
+                            handled_by_domain: true,
+                            domain_id: region.domain_id,
+                            region_alias: region.alias_name,
+                            items: [],
+                            diagnostic: "domain provider unavailable for '" + region.domain_id + "'"
+                        )
+                    case Some(provider):
+                        val local_cursor = byte_off - region.payload_start_byte
+                        val comp_fn = provider.completions
+                        val items = comp_fn(region.payload, local_cursor)
+                        val comp_status = if region.closed: AnalysisCompletenessV1.Complete else: AnalysisCompletenessV1.Partial
+                        return LanguageCompletionResultV1(
+                            snapshot: snapshot,
+                            completeness: comp_status,
+                            handled_by_domain: true,
+                            domain_id: region.domain_id,
+                            region_alias: region.alias_name,
+                            items: items,
+                            diagnostic: if region.closed: "" else: region.framing_error
+                        )
+
+    @allow(primitive_api)  # passive hover routed through innermost DSL region
+    pub me hover_at(
+        snapshot: LanguageSnapshotV1,
+        source: text,
+        line0: i64,
+        utf16_char0: i64
+    ) -> LanguageHoverResultV1:
+        val regions = self.scan_regions(snapshot.file_path, source)
+        val index = SourcePositionIndexV1.from_source(source)
+        val byte_off = index.lsp_pos_to_byte_offset(line0, utf16_char0)
+        match self._find_region_at(regions, byte_off):
+            case None:
+                return LanguageHoverResultV1(
+                    snapshot: snapshot,
+                    completeness: AnalysisCompletenessV1.Complete,
+                    handled_by_domain: false,
+                    domain_id: "",
+                    region_alias: "",
+                    has_hover: false,
+                    markdown: "",
+                    start_line: 0,
+                    start_col: 0,
+                    end_line: 0,
+                    end_col: 0,
+                    diagnostic: ""
+                )
+            case Some(region):
+                match self._resolve_provider(region.domain_id):
+                    case None:
+                        return LanguageHoverResultV1(
+                            snapshot: snapshot,
+                            completeness: AnalysisCompletenessV1.Unavailable,
+                            handled_by_domain: true,
+                            domain_id: region.domain_id,
+                            region_alias: region.alias_name,
+                            has_hover: false,
+                            markdown: "",
+                            start_line: 0,
+                            start_col: 0,
+                            end_line: 0,
+                            end_col: 0,
+                            diagnostic: "domain provider unavailable for '" + region.domain_id + "'"
+                        )
+                    case Some(provider):
+                        val local_cursor = byte_off - region.payload_start_byte
+                        val hover_fn = provider.hover
+                        match hover_fn(region.payload, local_cursor):
+                            case None:
+                                return LanguageHoverResultV1(
+                                    snapshot: snapshot,
+                                    completeness: if region.closed: AnalysisCompletenessV1.Complete else: AnalysisCompletenessV1.Partial,
+                                    handled_by_domain: true,
+                                    domain_id: region.domain_id,
+                                    region_alias: region.alias_name,
+                                    has_hover: false,
+                                    markdown: "",
+                                    start_line: 0,
+                                    start_col: 0,
+                                    end_line: 0,
+                                    end_col: 0,
+                                    diagnostic: ""
+                                )
+                            case Some(info):
+                                val (sl, sc) = index.region_local_offset_to_lsp_pos(region, info.range.0)
+                                val (el, ec) = index.region_local_offset_to_lsp_pos(region, info.range.1)
+                                return LanguageHoverResultV1(
+                                    snapshot: snapshot,
+                                    completeness: if region.closed: AnalysisCompletenessV1.Complete else: AnalysisCompletenessV1.Partial,
+                                    handled_by_domain: true,
+                                    domain_id: region.domain_id,
+                                    region_alias: region.alias_name,
+                                    has_hover: true,
+                                    markdown: info.contents,
+                                    start_line: sl,
+                                    start_col: sc,
+                                    end_line: el,
+                                    end_col: ec,
+                                    diagnostic: ""
+                                )
+
+    @allow(primitive_api)  # passive highlight tokens mapped via UTF-16 position index
+    pub me semantic_tokens_for(snapshot: LanguageSnapshotV1, source: text) -> LanguageSemanticTokensResultV1:
+        val regions = self.scan_regions(snapshot.file_path, source)
+        val index = SourcePositionIndexV1.from_source(source)
+        var out_tokens: [LanguageSemanticTokenV1] = []
+        var overall = AnalysisCompletenessV1.Complete
+        var handled = false
+        for region in regions:
+            match self._resolve_provider(region.domain_id):
+                case None:
+                    overall = AnalysisCompletenessV1.Unavailable
+                case Some(provider):
+                    handled = true
+                    val hl_fn = provider.highlight
+                    for tok in hl_fn(region.payload):
+                        val (sl, sc) = index.region_local_offset_to_lsp_pos(region, tok.start)
+                        val (el, ec) = index.region_local_offset_to_lsp_pos(region, tok.end)
+                        val tok_len = if el == sl and ec > sc: ec - sc else: tok.end - tok.start
+                        if tok_len > 0:
+                            out_tokens.push(LanguageSemanticTokenV1(
+                                line: sl,
+                                col: sc,
+                                length: tok_len,
+                                token_type: _highlight_kind_to_lsp_token_type(tok.kind),
+                                modifiers: 0
+                            ))
+        LanguageSemanticTokensResultV1(
+            snapshot: snapshot,
+            completeness: overall,
+            handled_by_domain: handled,
+            tokens: out_tokens,
+            diagnostic: if overall == AnalysisCompletenessV1.Unavailable: "domain provider unavailable" else: ""
+        )
+
+    @allow(primitive_api)  # passive block-to-file extraction preview with snapshot precondition
+    pub me extract_region_preview(
+        snapshot: LanguageSnapshotV1,
+        source: text,
+        line0: i64,
+        utf16_char0: i64,
+        target_file: text
+    ) -> LanguageExtractPreviewV1:
+        val regions = self.scan_regions(snapshot.file_path, source)
+        val index = SourcePositionIndexV1.from_source(source)
+        val byte_off = index.lsp_pos_to_byte_offset(line0, utf16_char0)
+        match self._find_region_at(regions, byte_off):
+            case None:
+                return LanguageExtractPreviewV1(
+                    snapshot_digest: snapshot.content_digest,
+                    doc_version: snapshot.doc_version,
+                    completeness: AnalysisCompletenessV1.Incomplete,
+                    applicable: false,
+                    reason: "cursor is not inside an inline domain region",
+                    domain_id: "",
+                    region_alias: "",
+                    target_file: target_file,
+                    extracted_content: "",
+                    replacement_text: "",
+                    required_params: [],
+                    start_line: 0, start_col: 0, end_line: 0, end_col: 0
+                )
+            case Some(region):
+                if region.origin_kind != "block":
+                    return LanguageExtractPreviewV1(
+                        snapshot_digest: snapshot.content_digest,
+                        doc_version: snapshot.doc_version,
+                        completeness: AnalysisCompletenessV1.Incomplete,
+                        applicable: false,
+                        reason: "source is already an external file",
+                        domain_id: region.domain_id,
+                        region_alias: region.alias_name,
+                        target_file: target_file,
+                        extracted_content: "",
+                        replacement_text: "",
+                        required_params: [],
+                        start_line: 0, start_col: 0, end_line: 0, end_col: 0
+                    )
+                if not region.closed or region.framing_error != "":
+                    return LanguageExtractPreviewV1(
+                        snapshot_digest: snapshot.content_digest,
+                        doc_version: snapshot.doc_version,
+                        completeness: AnalysisCompletenessV1.Incomplete,
+                        applicable: false,
+                        reason: "cannot extract unclosed or malformed region: " + region.framing_error,
+                        domain_id: region.domain_id,
+                        region_alias: region.alias_name,
+                        target_file: target_file,
+                        extracted_content: "",
+                        replacement_text: "",
+                        required_params: [],
+                        start_line: 0, start_col: 0, end_line: 0, end_col: 0
+                    )
+                if region.payload.contains("${"):
+                    return LanguageExtractPreviewV1(
+                        snapshot_digest: snapshot.content_digest,
+                        doc_version: snapshot.doc_version,
+                        completeness: AnalysisCompletenessV1.Partial,
+                        applicable: false,
+                        reason: "implicit lexical interpolation '${...}' must be converted to explicit parameters before extraction",
+                        domain_id: region.domain_id,
+                        region_alias: region.alias_name,
+                        target_file: target_file,
+                        extracted_content: "",
+                        replacement_text: "",
+                        required_params: [],
+                        start_line: 0, start_col: 0, end_line: 0, end_col: 0
+                    )
+                match self._resolve_provider(region.domain_id):
+                    case None:
+                        return LanguageExtractPreviewV1(
+                            snapshot_digest: snapshot.content_digest,
+                            doc_version: snapshot.doc_version,
+                            completeness: AnalysisCompletenessV1.Unavailable,
+                            applicable: false,
+                            reason: "domain provider unavailable for '" + region.domain_id + "'",
+                            domain_id: region.domain_id,
+                            region_alias: region.alias_name,
+                            target_file: target_file,
+                            extracted_content: "",
+                            replacement_text: "",
+                            required_params: [],
+                            start_line: 0, start_col: 0, end_line: 0, end_col: 0
+                        )
+                    case Some(provider):
+                        if not provider.supports_extract_preview:
+                            return LanguageExtractPreviewV1(
+                                snapshot_digest: snapshot.content_digest,
+                                doc_version: snapshot.doc_version,
+                                completeness: AnalysisCompletenessV1.Unavailable,
+                                applicable: false,
+                                reason: "provider '" + region.domain_id + "' does not support external extraction",
+                                domain_id: region.domain_id,
+                                region_alias: region.alias_name,
+                                target_file: target_file,
+                                extracted_content: "",
+                                replacement_text: "",
+                                required_params: [],
+                                start_line: 0, start_col: 0, end_line: 0, end_col: 0
+                            )
+                        val analyze_fn = provider.analyze
+                        val dres = analyze_fn(region.payload, region.origin_kind, region.origin_path)
+                        if not dres.completeness.is_complete():
+                            return LanguageExtractPreviewV1(
+                                snapshot_digest: snapshot.content_digest,
+                                doc_version: snapshot.doc_version,
+                                completeness: dres.completeness,
+                                applicable: false,
+                                reason: "fix domain diagnostics before extracting region",
+                                domain_id: region.domain_id,
+                                region_alias: region.alias_name,
+                                target_file: target_file,
+                                extracted_content: "",
+                                replacement_text: "",
+                                required_params: dres.params,
+                                start_line: 0, start_col: 0, end_line: 0, end_col: 0
+                            )
+                        val (sl, sc) = index.byte_offset_to_lsp_pos(region.start_byte)
+                        val (el, ec) = index.byte_offset_to_lsp_pos(region.end_byte)
+                        val resolved_target = if target_file != "": target_file else: "queries/" + region.alias_name + "_query.sql"
+                        val param_note = if dres.params.len() > 0: ", [" + dres.params.join(", ") + "]" else: ""
+                        val replacement = "sql_query_file(\"" + resolved_target + "\"" + param_note + ")"
+                        LanguageExtractPreviewV1(
+                            snapshot_digest: snapshot.content_digest,
+                            doc_version: snapshot.doc_version,
+                            completeness: AnalysisCompletenessV1.Complete,
+                            applicable: true,
+                            reason: "",
+                            domain_id: region.domain_id,
+                            region_alias: region.alias_name,
+                            target_file: resolved_target,
+                            extracted_content: region.payload.trim() + "\n",
+                            replacement_text: replacement,
+                            required_params: dres.params,
+                            start_line: sl,
+                            start_col: sc,
+                            end_line: el,
+                            end_col: ec
+                        )
+
+fn _combine_completeness(a: AnalysisCompletenessV1, b: AnalysisCompletenessV1) -> AnalysisCompletenessV1:
+    if a == AnalysisCompletenessV1.Failed or b == AnalysisCompletenessV1.Failed:
+        return AnalysisCompletenessV1.Failed
+    if a == AnalysisCompletenessV1.Unavailable or b == AnalysisCompletenessV1.Unavailable:
+        return AnalysisCompletenessV1.Unavailable
+    if a == AnalysisCompletenessV1.Incomplete or b == AnalysisCompletenessV1.Incomplete:
+        return AnalysisCompletenessV1.Incomplete
+    if a == AnalysisCompletenessV1.Partial or b == AnalysisCompletenessV1.Partial:
+        return AnalysisCompletenessV1.Partial
+    AnalysisCompletenessV1.Complete
+
+fn _highlight_kind_to_lsp_token_type(kind: HighlightKind) -> i64:
+    match kind:
+        case HighlightKind.Keyword: 11
+        case HighlightKind.Operator: 15
+        case HighlightKind.Number: 14
+        case HighlightKind.String: 13
+        case HighlightKind.Comment: 12
+        case HighlightKind.Function: 5
+        case HighlightKind.Variable: 8
+        case HighlightKind.Type: 1
+        case HighlightKind.Constant: 8
+        case HighlightKind.Error: 8
+
+export AnalysisCompletenessV1, LanguageSnapshotV1, SourcePositionIndexV1
+export LanguageDiagnosticV1, LocatedDomainRegionV1, LanguageDomainAnalysisV1
+export LanguageDomainProviderV1, LanguageProviderSlotV1, LanguageProviderRegistryV1
+export LanguageAnalysisResultV1, LanguageCompletionResultV1, LanguageHoverResultV1
+export LanguageSemanticTokenV1, LanguageSemanticTokensResultV1, LanguageExtractPreviewV1
+export LanguageServiceSessionV1
+export canonical_domain_id_for_alias, is_external_dsl_file_v1, scan_domain_regions_v1

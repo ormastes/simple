@@ -1,0 +1,224 @@
+# LSP Shared DSL Routing, Overlay Isolation, and Passive Safety Spec (M5, LSP-01..LSP-10)
+# @req REQ-DSL-M5-LSP
+# @cover src/lib/nogc_sync_mut/lsp/lsp_dsl_service.spl
+# @cover src/lib/nogc_sync_mut/lsp/lsp_handlers.spl
+# @cover src/lib/nogc_sync_mut/lsp/parser_adapter.spl
+
+use std.spec
+use std.spec.step
+use std.io_runtime.{file_exists, read_file, write_file, file_delete, time_now_unix_micros}
+use std.nogc_sync_mut.env.platform.{get_temp_dir}
+use std.common.json.value.{JsonValue, json_value_object_from, json_value_serialize}
+use compiler.blocks.session_catalog.{SessionCatalogBuilder, DomainRegionSpec}
+use compiler.blocks.sql_query_profile.{sql_query_profile_file}
+use compiler.blocks.sql_language_provider.{sql_default_domain_spec_v1}
+use compiler.blocks.language_service.{AnalysisCompletenessV1}
+use std.nogc_sync_mut.lsp.lsp_dsl_service.{
+    lsp_dsl_reset_session_v1,
+    lsp_dsl_set_catalog_v1,
+    lsp_dsl_loaded_domains_v1,
+    lsp_dsl_passive_execution_count_v1,
+    lsp_dsl_analyze_for_client_v1
+}
+use std.nogc_sync_mut.lsp.lsp_handlers.{
+    lsp_handle_did_open,
+    lsp_handle_did_change,
+    lsp_handle_did_close,
+    lsp_diagnostics_for_uri_for_client_v1,
+    lsp_handle_pull_diagnostic,
+    lsp_handle_completion,
+    lsp_handle_hover,
+    lsp_handle_semantic_tokens_full,
+    lsp_handle_dsl_extract_preview
+}
+use std.nogc_sync_mut.lsp.parser_adapter.{ParserAdapter}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _open_msg(uri: text, version: i64, content: text) -> text:
+    val doc = json_value_object_from([
+        ("uri", JsonValue.Str(uri)),
+        ("version", JsonValue.Int(version)),
+        ("text", JsonValue.Str(content))
+    ])
+    json_value_serialize(json_value_object_from([("textDocument", doc)]))
+
+fn _change_msg(uri: text, version: i64, content: text) -> text:
+    val doc = json_value_object_from([
+        ("uri", JsonValue.Str(uri)),
+        ("version", JsonValue.Int(version))
+    ])
+    val ch = json_value_object_from([("text", JsonValue.Str(content))])
+    json_value_serialize(json_value_object_from([
+        ("textDocument", doc),
+        ("contentChanges", JsonValue.Array([ch]))
+    ]))
+
+fn _pos_req(method: text, uri: text, line0: i64, char0: i64) -> text:
+    val td = json_value_object_from([("uri", JsonValue.Str(uri))])
+    val pos = json_value_object_from([("line", JsonValue.Int(line0)), ("character", JsonValue.Int(char0))])
+    val params = json_value_object_from([("textDocument", td), ("position", pos)])
+    json_value_serialize(json_value_object_from([
+        ("jsonrpc", JsonValue.Str("2.0")),
+        ("id", JsonValue.Int(1)),
+        ("method", JsonValue.Str(method)),
+        ("params", params)
+    ]))
+
+fn _doc_req(method: text, uri: text) -> text:
+    val td = json_value_object_from([("uri", JsonValue.Str(uri))])
+    val params = json_value_object_from([("textDocument", td)])
+    json_value_serialize(json_value_object_from([
+        ("jsonrpc", JsonValue.Str("2.0")),
+        ("id", JsonValue.Int(1)),
+        ("method", JsonValue.Str(method)),
+        ("params", params)
+    ]))
+
+fn _to_uri(path: text) -> text:
+    val p = path.replace("\\", "/")
+    if p.starts_with("/"):
+        return "file://" + p
+    "file:///" + p
+
+describe "LSP shared DSL routing and M5 safety invariants":
+    it "routes completion, hover, semanticTokens, and extractPreview through shared SQL provider passively":
+        lsp_dsl_reset_session_v1()
+        var builder = SessionCatalogBuilder.new(1)
+        expect(builder.bind_imported_region("db", sql_default_domain_spec_v1(), "app.db")).to_equal(true)
+        lsp_dsl_set_catalog_v1(builder.build().unwrap())
+
+        val ts = str(time_now_unix_micros())
+        val spl_path = get_temp_dir() + "/m5_lsp_sql_" + ts + ".spl"
+        val spl_src = "val q = db{ SELECT id FROM users WHERE age >= :min_age }\n"
+        expect(write_file(spl_path, spl_src)).to_equal(true)
+        val spl_uri = _to_uri(spl_path)
+        lsp_handle_did_open(_open_msg(spl_uri, 1, spl_src))
+
+        step("Completion inside db{{ ... }} returns SQL keywords/snippets without subprocess or execution")
+        val comp_all = lsp_handle_completion("1", _pos_req("textDocument/completion", spl_uri, 0, 11))
+        expect(comp_all).to_contain("SELECT")
+        expect(comp_all).to_contain("INSERT INTO")
+        val comp_pref = lsp_handle_completion("1b", _pos_req("textDocument/completion", spl_uri, 0, 14))
+        expect(comp_pref).to_contain("SELECT")
+
+        step("Hover inside db{ ... } returns SQL hover metadata")
+        val hover_reply = lsp_handle_hover("2", _pos_req("textDocument/hover", spl_uri, 0, 14))
+        expect(hover_reply).to_contain("SQL Keyword")
+        expect(hover_reply).to_contain(SQL_PROFILE_ID_V1_MARKER())
+
+        step("Extract preview returns parameter contract and replacement text")
+        val extract_reply = lsp_handle_dsl_extract_preview("3", _pos_req("simple/dsl/extractPreview", spl_uri, 0, 14))
+        expect(extract_reply).to_contain("\"applicable\":true")
+        expect(extract_reply).to_contain(":min_age")
+        expect(extract_reply).to_contain("SELECT id FROM users")
+
+        step("External .sql file supports semantic tokens and diagnostics")
+        val sql_path = get_temp_dir() + "/m5_lsp_ext_" + ts + ".sql"
+        val sql_src = "SELECT id FROM users WHERE id = :id"
+        expect(write_file(sql_path, sql_src)).to_equal(true)
+        val sql_uri = _to_uri(sql_path)
+        lsp_handle_did_open(_open_msg(sql_uri, 1, sql_src))
+        val tok_reply = lsp_handle_semantic_tokens_full("4", _doc_req("textDocument/semanticTokens/full", sql_uri))
+        expect(tok_reply).to_contain("\"data\":[")
+        val (sql_batch, sql_cur) = lsp_diagnostics_for_uri_for_client_v1("default", sql_uri, sql_path)
+        expect(sql_cur).to_equal(true)
+        expect(sql_batch.valid).to_equal(true)
+        expect(sql_batch.status).to_equal("complete")
+        expect(sql_batch.items.len()).to_equal(0)
+
+        expect(lsp_dsl_passive_execution_count_v1()).to_equal(0)
+        lsp_handle_did_close(_open_msg(spl_uri, 1, spl_src))
+        lsp_handle_did_close(_open_msg(sql_uri, 1, sql_src))
+        val _ = file_delete(spl_path)
+        val _ = file_delete(sql_path)
+
+    it "invalidates referencing host on unsaved external .sql overlay without altering disk CLI snapshot (LSP-10)":
+        lsp_dsl_reset_session_v1()
+        val ts = str(time_now_unix_micros())
+        val sql_path = get_temp_dir() + "/m5_ext_overlay_" + ts + ".sql"
+        val host_path = get_temp_dir() + "/m5_host_ref_" + ts + ".spl"
+        val clean_sql = "SELECT id FROM users"
+        val broken_sql = "SELECT 'unterminated FROM users"
+        val host_src = "val r = sql_query_file(\"" + sql_path.replace("\\", "/") + "\")\n"
+        expect(write_file(sql_path, clean_sql)).to_equal(true)
+        expect(write_file(host_path, host_src)).to_equal(true)
+        val sql_uri = _to_uri(sql_path)
+        val host_uri = _to_uri(host_path)
+
+        step("Open both clean on disk")
+        lsp_handle_did_open(_open_msg(sql_uri, 1, clean_sql))
+        lsp_handle_did_open(_open_msg(host_uri, 1, host_src))
+        val (res_clean, cur_clean) = lsp_dsl_analyze_for_client_v1("default", host_uri, host_path)
+        expect(cur_clean).to_equal(true)
+        expect(res_clean.is_authoritative_success()).to_equal(true)
+
+        step("Edit external .sql overlay to broken without saving -> host LSP sees error, CLI disk stays clean")
+        lsp_handle_did_change(_change_msg(sql_uri, 2, broken_sql))
+        val (res_dirty, cur_dirty) = lsp_dsl_analyze_for_client_v1("default", host_uri, host_path)
+        expect(cur_dirty).to_equal(true)
+        expect(res_dirty.is_authoritative_success()).to_equal(false)
+        expect(res_dirty.diagnostics.len()).to_be_greater_than(0)
+        expect(res_dirty.diagnostics[0].message).to_contain("unterminated string literal")
+
+        val disk_cli = sql_query_profile_file(sql_path)
+        expect(disk_cli.diagnostics.len()).to_equal(0)
+
+        lsp_handle_did_close(_open_msg(host_uri, 1, host_src))
+        lsp_handle_did_close(_open_msg(sql_uri, 2, broken_sql))
+        val _ = file_delete(host_path)
+        val _ = file_delete(sql_path)
+
+    it "fails closed with -32803 when a domain provider is unavailable and never fakes ParserAdapter success":
+        lsp_dsl_reset_session_v1()
+        var builder = SessionCatalogBuilder.new(2)
+        val missing_spec = DomainRegionSpec(
+            domain_id: "simple.domain.unavailable_test",
+            version: "1.0.0",
+            abi_major: 1,
+            allow_raw_escape: false,
+            supports_nested_extensions: false
+        )
+        expect(builder.bind_imported_region("unavail", missing_spec, "app.missing")).to_equal(true)
+        lsp_dsl_set_catalog_v1(builder.build().unwrap())
+
+        val ts = str(time_now_unix_micros())
+        val path = get_temp_dir() + "/m5_unavail_" + ts + ".spl"
+        val src = "val x = unavail{{ body }}\n"
+        expect(write_file(path, src)).to_equal(true)
+        val uri = _to_uri(path)
+        lsp_handle_did_open(_open_msg(uri, 1, src))
+
+        val comp_err = lsp_handle_completion("10", _pos_req("textDocument/completion", uri, 0, 17))
+        expect(comp_err).to_contain("-32803")
+        val hover_err = lsp_handle_hover("11", _pos_req("textDocument/hover", uri, 0, 17))
+        expect(hover_err).to_contain("-32803")
+        val pull_err = lsp_handle_pull_diagnostic("12", _doc_req("textDocument/diagnostic", uri))
+        expect(pull_err).to_contain("-32803")
+
+        val ts_adapter = ParserAdapter.create_treesitter()
+        val ts_res = ts_adapter.parse("val broken = (")
+        expect(ts_res.success).to_equal(false)
+
+        val core_adapter = ParserAdapter.create_core()
+        val core_res = core_adapter.parse("val broken = { unclosed")
+        expect(core_res.success).to_equal(false)
+
+        lsp_handle_did_close(_open_msg(uri, 1, src))
+        val _ = file_delete(path)
+
+    it "loads no backend modules from the shared LSP DSL closure":
+        for path in [
+            "src/compiler/15.blocks/blocks/language_service.spl",
+            "src/compiler/15.blocks/blocks/sql_language_provider.spl",
+            "src/lib/nogc_sync_mut/lsp/lsp_dsl_service.spl",
+            "src/lib/nogc_sync_mut/lsp/lsp_handlers.spl"
+        ]:
+            val src = rt_file_read_text(path) ?? ""
+            expect(src != "").to_equal(true)
+            expect(src.contains("compiler.backend")).to_equal(false)
+            expect(src.contains("70.backend")).to_equal(false)
+            expect(src.contains("plugins.backend_")).to_equal(false)
+
+fn SQL_PROFILE_ID_V1_MARKER() -> text:
+    "simple.domain.sql.query"

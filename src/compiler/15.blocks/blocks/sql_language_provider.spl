@@ -1,0 +1,222 @@
+# Passive SQL Domain Language Provider (M5, LSP-01..LSP-10)
+#
+# Adapts the shared `sql_query_profile` and `SqlBlockDef` passive IDE hooks
+# into `LanguageDomainProviderV1` / `LanguageProviderSlotV1` without executing
+# SQL queries or loading any codegen backend.
+
+use compiler.blocks.language_service.{
+    AnalysisCompletenessV1, LanguageDiagnosticV1, LanguageDomainAnalysisV1,
+    LanguageDomainProviderV1, LanguageProviderSlotV1, LanguageProviderRegistryV1,
+    LanguageServiceSessionV1
+}
+use compiler.blocks.session_catalog.{SessionBlockCatalog, DomainRegionSpec}
+use compiler.blocks.sql_query_profile.{sql_query_profile, SqlProfileResult}
+use compiler.blocks.builtin_blocks_sql.{SqlBlockDef}
+use compiler.blocks.builtin_blocks_helpers.{sql_keywords}
+use compiler.blocks.definition.{
+    BlockDefinition, Completion, CompletionKind, HoverInfo, HighlightToken
+}
+use compiler.blocks.context.{BlockContext}
+use compiler.blocks.value.{BlockValue, SqlKind}
+use compiler.common.diagnostics.span.{Span}
+
+pub val SQL_DOMAIN_ID_V1: text = "simple.domain.sql"
+pub val SQL_PROFILE_ID_V1: text = "simple.domain.sql.query"
+
+pub fn sql_default_domain_spec_v1() -> DomainRegionSpec:
+    DomainRegionSpec(
+        domain_id: SQL_DOMAIN_ID_V1,
+        version: "1.0.0",
+        abi_major: 1,
+        allow_raw_escape: false,
+        supports_nested_extensions: false
+    )
+
+fn _sql_kind_label(kind: SqlKind) -> text:
+    match kind:
+        case SqlKind.Select: "SELECT"
+        case SqlKind.Insert: "INSERT"
+        case SqlKind.Update: "UPDATE"
+        case SqlKind.Delete: "DELETE"
+        case SqlKind.Create: "CREATE"
+        case SqlKind.Alter: "ALTER"
+        case SqlKind.Drop: "DROP"
+        case SqlKind.Other: "OTHER"
+
+fn _sql_analyze_passive(payload: text, origin_kind: text, origin: text) -> LanguageDomainAnalysisV1:
+    val profile = sql_query_profile(payload, origin_kind, origin)
+    var diags: [LanguageDiagnosticV1] = []
+    for err_msg in profile.diagnostics:
+        diags.push(LanguageDiagnosticV1(
+            file: origin,
+            line: 1,
+            col: 1,
+            end_line: 1,
+            end_col: 2,
+            severity: 1,
+            code: "E1601",
+            message: err_msg,
+            source: "simple-sql",
+            domain_id: SQL_DOMAIN_ID_V1,
+            region_alias: "sql"
+        ))
+
+    if profile.diagnostics.len() == 0:
+        val ctx = BlockContext(
+            source: origin,
+            block_kind: "sql",
+            span: Span.empty(),
+            payload_span: Span.empty()
+        )
+        val sql_def = SqlBlockDef.new()
+        for berr in sql_def.validate(BlockValue.Sql(profile.query), ctx):
+            diags.push(LanguageDiagnosticV1(
+                file: origin,
+                line: 1,
+                col: 1,
+                end_line: 1,
+                end_col: 2,
+                severity: 2,
+                code: "W1602",
+                message: berr.message,
+                source: "simple-sql",
+                domain_id: SQL_DOMAIN_ID_V1,
+                region_alias: "sql"
+            ))
+
+    var param_names: [text] = []
+    for p in profile.query.params:
+        if not param_names.contains(p.name):
+            param_names.push(p.name)
+
+    val completeness = if profile.diagnostics.len() > 0:
+        AnalysisCompletenessV1.Incomplete
+    else:
+        AnalysisCompletenessV1.Complete
+
+    LanguageDomainAnalysisV1(
+        completeness: completeness,
+        diagnostics: diags,
+        warnings: profile.warnings,
+        normalized_text: profile.normalized,
+        query_kind: _sql_kind_label(profile.query.kind),
+        params: param_names,
+        dependencies: []
+    )
+
+fn _sql_word_bounds_at(payload: text, cursor: i64) -> (text, i64, i64):
+    val n = payload.byte_len()
+    if n == 0:
+        return ("", 0, 0)
+    var pos = cursor
+    if pos < 0:
+        pos = 0
+    if pos >= n:
+        pos = n - 1
+    var start = pos
+    var end_pos = pos
+    if not _is_sql_tok_byte(payload.byte_at(pos) as i64) and pos > 0 and _is_sql_tok_byte(payload.byte_at(pos - 1) as i64):
+        start = pos - 1
+        end_pos = pos - 1
+    if not _is_sql_tok_byte(payload.byte_at(start) as i64):
+        return ("", pos, pos)
+    while start > 0 and _is_sql_tok_byte(payload.byte_at(start - 1) as i64):
+        start = start - 1
+    while end_pos < n and _is_sql_tok_byte(payload.byte_at(end_pos) as i64):
+        end_pos = end_pos + 1
+    (payload.substring(start, end_pos), start, end_pos)
+
+fn _is_sql_tok_byte(b: i64) -> bool:
+    ((b >= 65 and b <= 90) or (b >= 97 and b <= 122) or
+        (b >= 48 and b <= 57) or b == 95 or b == 58 or b == 36)
+
+fn _sql_completions_passive(payload: text, cursor: i64) -> [Completion]:
+    val sql_def = SqlBlockDef.new()
+    val base = sql_def.completions(payload, cursor)
+    val (prefix_word, _s, _e) = _sql_word_bounds_at(payload, cursor)
+    val prefix_upper = prefix_word.upper()
+    var out: [Completion] = []
+    for c in base:
+        if prefix_upper == "" or c.label.upper().starts_with(prefix_upper):
+            out.push(c)
+    if out.len() == 0:
+        for kw in sql_keywords():
+            if prefix_upper == "" or kw.starts_with(prefix_upper):
+                out.push(Completion(
+                    label: kw,
+                    kind: CompletionKind.Keyword,
+                    has_detail: true,
+                    detail: "SQL keyword",
+                    has_insert_text: false,
+                    insert_text: "",
+                    has_documentation: false,
+                    documentation: ""
+                ))
+    out
+
+fn _sql_hover_passive(payload: text, cursor: i64) -> HoverInfo?:
+    val profile = sql_query_profile(payload, "hover", "")
+    val (word, start_b, end_b) = _sql_word_bounds_at(payload, cursor)
+    val kind_label = _sql_kind_label(profile.query.kind)
+    var param_list = "none"
+    if profile.query.params.len() > 0:
+        var names: [text] = []
+        for p in profile.query.params:
+            names.push(p.name)
+        param_list = names.join(", ")
+
+    var header = "**SQL Query** (`" + kind_label + "`)"
+    if word != "":
+        val upper = word.upper()
+        if word.starts_with(":") or word.starts_with("$"):
+            header = "**SQL Parameter** `" + word + "`"
+        elif sql_keywords().contains(upper):
+            header = "**SQL Keyword** `" + upper + "`"
+        else:
+            header = "**SQL Identifier** `" + word + "`"
+
+    var body = header + "\n\n- Profile: `" + SQL_PROFILE_ID_V1 + "`\n- Parameters: `" + param_list + "`"
+    if profile.normalized != "":
+        body = body + "\n- Normalized: `" + profile.normalized + "`"
+    if profile.diagnostics.len() > 0:
+        body = body + "\n- Diagnostic: " + profile.diagnostics[0]
+
+    Some(HoverInfo(contents: body, range: (start_b, end_b)))
+
+fn _sql_highlight_passive(payload: text) -> [HighlightToken]:
+    SqlBlockDef.new().highlight(payload)
+
+pub fn sql_language_provider_v1() -> LanguageDomainProviderV1:
+    LanguageDomainProviderV1(
+        domain_id: SQL_DOMAIN_ID_V1,
+        profile_id: SQL_PROFILE_ID_V1,
+        version: "1.0.0",
+        analyze: _sql_analyze_passive,
+        completions: _sql_completions_passive,
+        hover: _sql_hover_passive,
+        highlight: _sql_highlight_passive,
+        supports_extract_preview: true
+    )
+
+fn _load_sql_provider() -> LanguageDomainProviderV1?:
+    Some(sql_language_provider_v1())
+
+pub fn sql_language_provider_slot_v1() -> LanguageProviderSlotV1:
+    LanguageProviderSlotV1(
+        domain_id: SQL_DOMAIN_ID_V1,
+        profile_id: SQL_PROFILE_ID_V1,
+        version: "1.0.0",
+        file_extensions: [".sql"],
+        loader: _load_sql_provider
+    )
+
+pub fn default_language_registry_v1() -> LanguageProviderRegistryV1:
+    LanguageProviderRegistryV1.empty(1).with_slot(sql_language_provider_slot_v1())
+
+pub fn default_language_session_v1(catalog: SessionBlockCatalog) -> LanguageServiceSessionV1:
+    LanguageServiceSessionV1.create(catalog, default_language_registry_v1(), 64)
+
+export SQL_DOMAIN_ID_V1, SQL_PROFILE_ID_V1
+export sql_default_domain_spec_v1
+export sql_language_provider_v1, sql_language_provider_slot_v1
+export default_language_registry_v1, default_language_session_v1
