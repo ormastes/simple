@@ -1,5 +1,45 @@
 #!/bin/sh
 
+if [ "${HOST_SHS_LOADED:-0}" != 1 ]; then
+    for _cfa_try in \
+        "${CANDIDATE_FRONTEND_ROOT:-}" "${ROOT:-}" "${ROOT_DIR:-}" \
+        "${repo_root:-}" "${root:-}" "${owner:-}" \
+        "$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd 2>/dev/null || :)" \
+        .; do
+        if [ -n "$_cfa_try" ] && [ -r "$_cfa_try/scripts/lib/host.shs" ]; then
+            . "$_cfa_try/scripts/lib/host.shs"
+            break
+        fi
+    done
+    unset _cfa_try
+fi
+if ! command -v host_os >/dev/null 2>&1; then
+    host_os() {
+        case $(uname -s 2>/dev/null || :) in
+            Linux) printf 'linux\n' ;;
+            Darwin) printf 'macos\n' ;;
+            FreeBSD) printf 'freebsd\n' ;;
+            MINGW*|MSYS*|CYGWIN*|Windows_NT) printf 'windows\n' ;;
+            *) printf 'unknown\n' ;;
+        esac
+    }
+    host_exe_suffix() {
+        case $(host_os) in windows) printf '.exe\n' ;; esac
+    }
+    host_sha256_file() {
+        [ -f "$1" ] || return 1
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+        elif command -v shasum >/dev/null 2>&1; then
+            shasum -a 256 "$1" | awk '{print $1}'
+        elif command -v sha256 >/dev/null 2>&1; then
+            sha256 -q "$1"
+        else
+            return 126
+        fi
+    }
+fi
+
 COMPILER_PROBE_TIMEOUT_SECONDS=${COMPILER_PROBE_TIMEOUT_SECONDS:-5}
 COMPILER_BUILD_TIMEOUT_SECONDS=${COMPILER_BUILD_TIMEOUT_SECONDS:-180}
 # One-time SCV source-inventory prime of a fresh checkout. It lists, reads and
@@ -30,47 +70,37 @@ candidate_frontend_timeout_bin() {
 CANDIDATE_FRONTEND_MAX_LOG_BYTES=${CANDIDATE_FRONTEND_MAX_LOG_BYTES:-4194304}
 
 candidate_frontend_executable_path() {
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-        MSYS*|MINGW*|CYGWIN*) printf '%s.exe\n' "$1" ;;
-        *) printf '%s\n' "$1" ;;
-    esac
+    printf '%s%s\n' "$1" "$(host_exe_suffix 2>/dev/null || printf '')"
 }
 
 candidate_frontend_hash_file() (
     [ -f "$1" ] || return 1
-    if command -v sha256sum >/dev/null 2>&1; then
-        candidate_hash_output=$(sha256sum -- "$1") || return 1
-    elif command -v shasum >/dev/null 2>&1; then
-        candidate_hash_output=$(shasum -a 256 -- "$1") || return 1
-    else
-        return 126
-    fi
-    candidate_hash_digest=${candidate_hash_output%% *}
+    candidate_hash_digest=$(host_sha256_file "$1") || return 126
     [ "${#candidate_hash_digest}" -eq 64 ] || return 126
     case "$candidate_hash_digest" in *[!0-9a-f]*) return 126 ;; esac
     printf '%s\n' "$candidate_hash_digest"
 )
 candidate_frontend_descriptor_root() {
-    case "$(uname -s)" in
-      Darwin) printf '/dev/fd\n' ;;
+    case "$(host_os 2>/dev/null || printf unknown)" in
+      macos) printf '/dev/fd\n' ;;
       *) printf '/proc/%s/fd\n' "$1" ;;
     esac
 }
 candidate_frontend_perl_executable() {
-    case "$(uname -s)" in
-      Darwin) printf '/usr/bin/perl\n' ;;
+    case "$(host_os 2>/dev/null || printf unknown)" in
+      macos) printf '/usr/bin/perl\n' ;;
       *) command -v perl ;;
     esac
 }
 candidate_frontend_procfd() {
     expr "$1" : '/proc/[1-9][0-9]*/fd/[1-9][0-9]*$' >/dev/null || {
-        [ "$(uname -s)" = Darwin ] &&
+        [ "$(host_os 2>/dev/null || printf unknown)" = macos ] &&
         expr "$1" : '/dev/fd/[1-9][0-9]*$' >/dev/null
     }
 }
 candidate_frontend_pinned_cwd() {
     [ "${CANDIDATE_FRONTEND_PINNED_CWD:-0}" = 1 ] &&
-    [ "$(uname -s)" = Darwin ] || return 1
+    [ "$(host_os 2>/dev/null || printf unknown)" = macos ] || return 1
     /usr/bin/perl -e '
         open(my $dir, "<&6") or exit 1;
         my @held = stat($dir); my @cwd = stat(".");
@@ -94,7 +124,7 @@ candidate_frontend_procfd_leaf() {
 # use. The admission script itself is read through the inherited descriptor.
 candidate_frontend_pinned_smoke() (
     pinned_candidate=$1 pinned_driver_log=$2
-    if [ "$(uname -s)" != Darwin ]; then
+    if [ "$(host_os 2>/dev/null || printf unknown)" != macos ]; then
         candidate_frontend_smoke "$pinned_candidate" >>"$pinned_driver_log" 2>&1
         exit $?
     fi
@@ -134,7 +164,7 @@ candidate_frontend_pinned_smoke() (
 )
 
 candidate_frontend_run_collector() {
-    if [ "$(uname -s)" = Darwin ]; then
+    if [ "$(host_os 2>/dev/null || printf unknown)" = macos ]; then
         # fdescfs duplicates the held script's open description, including its
         # offset. Rewind it before every probe instead of admitting an empty
         # second script execution after the first has consumed the descriptor.
@@ -155,8 +185,8 @@ candidate_frontend_run_collector() {
 # Windows native children require a Job Object; MSYS process groups alone do
 # not contain grandchildren created through Win32 CreateProcess.
 candidate_frontend_capture_setup() {
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-      MSYS*|MINGW*|CYGWIN*)
+    case "$(host_os 2>/dev/null || printf unknown)" in
+      windows)
         CANDIDATE_FRONTEND_CAPTURE_KIND=windows-job
         CANDIDATE_FRONTEND_CAPTURE_PARENT=$(CDPATH= cd -- "$1" && pwd -P) || return 126
         BOOTSTRAP_STAGE3_WINDOWS_PYTHON=$(command -v python3 || command -v python) || return 126
@@ -165,7 +195,7 @@ candidate_frontend_capture_setup() {
             [ ! -L "$BOOTSTRAP_STAGE3_WINDOWS_COLLECTOR" ] || return 126
         BOOTSTRAP_STAGE3_WINDOWS_COLLECTOR_SHA=$(candidate_frontend_hash_file "$BOOTSTRAP_STAGE3_WINDOWS_COLLECTOR") || return 126
         ;;
-      Darwin)
+      macos)
         CANDIDATE_FRONTEND_CAPTURE_KIND=darwin-pinned
         frontend_descriptor_root=$(candidate_frontend_descriptor_root 0) || return 126
         exec 6<"$1" \
@@ -176,7 +206,7 @@ candidate_frontend_capture_setup() {
         CANDIDATE_FRONTEND_CAPTURE_PARENT=$frontend_descriptor_root/6
         export BOOTSTRAP_STAGE3_PERL_DESCRIPTOR BOOTSTRAP_STAGE3_BOUNDED_LOG_DESCRIPTOR
         ;;
-      Linux)
+      linux)
         CANDIDATE_FRONTEND_CAPTURE_KIND=procfd
         frontend_owner_pid=$(perl -e 'print getppid') || return 126
         exec 6<"$1" 7<"$CANDIDATE_FRONTEND_ROOT/scripts/bootstrap/run-process-group-bounded-log.pl" \
@@ -186,7 +216,7 @@ candidate_frontend_capture_setup() {
         CANDIDATE_FRONTEND_CAPTURE_PARENT=/proc/$frontend_owner_pid/fd/6
         export BOOTSTRAP_STAGE3_PERL_DESCRIPTOR BOOTSTRAP_STAGE3_BOUNDED_LOG_DESCRIPTOR
         ;;
-      FreeBSD)
+      freebsd)
         # FreeBSD has no /proc/<pid>/fd by default and no guaranteed fdescfs
         # mount, so descriptor-path pinning is unavailable. Pin by plain
         # absolute paths instead, with the collector script sha256-pinned
@@ -389,8 +419,8 @@ candidate_frontend_smoke_profile() (
     # two fit -- which no 32 GiB Windows host can satisfy (p2_add measured at a
     # 3.3 GiB peak for the whole tree). Explicit caller values still win.
     # doc/08_tracking/bug/windows_stage2_sanity_per_file_pool_fanout_estimate_2026-11-06.md
-    case "$(uname -s 2>/dev/null || echo unknown)" in
-        MSYS*|MINGW*|CYGWIN*)
+    case "$(host_os 2>/dev/null || printf unknown)" in
+        windows)
             : "${SIMPLE_HIR_SHARD_WORKER_KB:=3000000}"
             : "${SIMPLE_MIR_SHARD_WORKER_KB:=3000000}"
             # The per-file route requires >= 2 HIR workers, but the HIR pool
@@ -806,7 +836,7 @@ candidate_frontend_smoke_profile() (
     # still active. The replay is diagnostic only; it cannot turn a failed
     # admission into a pass. Keep a separate bounded log in the held output
     # directory so the smoke's temporary cache may still be removed.
-    if [ "$positional_status" -eq 139 ] && [ "$(uname -s)" = Darwin ] &&
+    if [ "$positional_status" -eq 139 ] && [ "$(host_os 2>/dev/null || printf unknown)" = macos ] &&
        command -v lldb >/dev/null 2>&1; then
         positional_debug_log=$hello_world_positional_log.debugger.log
         SIMPLE_BINARY="$candidate" \
