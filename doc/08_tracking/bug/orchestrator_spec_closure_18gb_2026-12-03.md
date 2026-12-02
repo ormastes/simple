@@ -46,7 +46,7 @@ Import edges were walked statically from the `use` lines. The counter undercount
 
 ## Fix (caret_native_loopback)
 
-- `src/lib/nogc_sync_mut/sosix/host_custody.spl` (new) re-exports the two custody types. `std.sosix.host` no longer does. `src/os/apps/smux/api.spl`, their only importer through SOSIX, now imports `std.sosix.host_custody`. That path is still a SOSIX import, so `smux_sosix_boundary_spec` admits it.
+- `src/lib/nogc_sync_mut/sosix/host_custody.spl` (new) re-exports the two custody types. `std.sosix.host` no longer does. `src/os/apps/smux/api.spl`, their only importer through SOSIX, now imports `std.nogc_sync_mut.sosix.host_custody`. That path is still a SOSIX import, so `smux_sosix_boundary_spec` admits it.
 - `src/app/orchestrator/caret_session_codec_v1.spl` (new) is a leaf for the pure field codec: `orchestrator_caret_parse_dict_v1`, `_str_v1`, `_int_v1`, `_bool_v1` and `_arr_v1`. It imports only `std.common.sdn`. `caret_session_protocol_v1` re-exports all five with `pub use`, so its callers do not change. The function bodies moved unchanged.
 - `caret_native_loopback_spec` imports the two helpers it uses from the codec.
 
