@@ -1,11 +1,11 @@
 # @platform: windows, linux, macos, freebsd
 use std.spec.*
 use app.pkg.add_manifest.{package_add_request}
-use app.pkg.install.{do_add, add_package_layout, PackageInstallLayout}
+use app.pkg.install.{do_add, do_install, do_remove, add_package_layout, install_package_layout, PackageInstallLayout}
 use std.io_runtime.{cwd, dir_create_all, file_write, file_exists, file_delete, read_file_text_result}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
 use app.pkg.manifest.{parse_manifest}
-use app.pkg.lock.{parse_lock_file}
+use app.pkg.lock.{GIT_UPDATE_JOURNAL, parse_lock_file}
 use std.nogc_sync_mut.io.path_identity.{path_entry_present}
 
 fn add_transaction_fixture() -> text:
@@ -68,3 +68,52 @@ describe "canonical package add transaction":
         expect(do_add(root, "aaa-new", "", "", "", root + "/source", false)).to_equal(0)
         expect(read_file_text_result(root + "/packages/aaa-new/src/payload.spl").unwrap()).to_equal("# actual package bytes\n")
         expect(parse_lock_file(root + "/package.lock.sdn").unwrap().unwrap().find_entry("aaa-new").unwrap().source_type).to_equal("path")
+
+    it "preserves the manifest lock and active view while an interrupted Git journal awaits recovery":
+        step("Install a real local package before the interrupted update")
+        val root = add_transaction_fixture()
+        assert(file_write(root + "/package.sdn", "name: consumer\nversion: 1.0.0\n"))
+        expect(do_add(root, "example", "", "", root + "/source", false)).to_equal(0)
+        val manifest = read_file_text_result(root + "/package.sdn").unwrap()
+        val lock = read_file_text_result(root + "/package.lock.sdn").unwrap()
+        val payload = read_file_text_result(root + "/packages/example/src/payload.spl").unwrap()
+        val journal = root + "/" + GIT_UPDATE_JOURNAL
+        assert(file_write(journal, "interrupted journal; preserve these bytes"))
+
+        step("Refuse each ordinary workspace mutation and keep dry run read-only")
+        expect(do_install(root, false, false, true)).to_equal(1)
+        expect(do_add(root, "next", "", "", root + "/source", false)).to_equal(1)
+        expect(do_remove(root, "example", false)).to_equal(1)
+        expect(do_install(root, false, true, true)).to_equal(0)
+
+        step("Check the exact durable workspace witness is untouched")
+        expect(read_file_text_result(root + "/package.sdn").unwrap()).to_equal(manifest)
+        expect(read_file_text_result(root + "/package.lock.sdn").unwrap()).to_equal(lock)
+        expect(read_file_text_result(root + "/packages/example/src/payload.spl").unwrap()).to_equal(payload)
+        expect(read_file_text_result(journal).unwrap()).to_equal("interrupted journal; preserve these bytes")
+        expect(path_entry_present(root + "/packages/next").unwrap()).to_equal(false)
+
+        step("Remove the fixture's journal and repeat the existing install")
+        # This test owns the intentionally malformed marker. Recovery of a
+        # valid interrupted Git transaction is exercised in the Git journal spec.
+        assert(file_delete(journal))
+        expect(do_install(root, false, false, true)).to_equal(0)
+        expect(read_file_text_result(root + "/packages/example/src/payload.spl").unwrap()).to_equal(payload)
+
+    it "shares the pending journal guard with the legacy simple.sdn layout":
+        step("Place an interrupted journal next to the shared workspace lock")
+        val root = add_transaction_fixture()
+        val original = "project:\n    name: consumer\n    dependencies:\n"
+        assert(file_write(root + "/simple.sdn", original))
+        assert(file_write(root + "/" + GIT_UPDATE_JOURNAL, "preserved journal"))
+        val layout = PackageInstallLayout(manifest_path: root + "/simple.sdn",
+            lock_path: root + "/package.lock.sdn", view_path: root + "/simple_modules")
+        val request = package_add_request("example", "", "", root + "/source", false).unwrap()
+
+        step("Refuse install and add without creating a second view or lock")
+        expect(install_package_layout(layout, false, false, true, true).is_err()).to_equal(true)
+        expect(add_package_layout(layout, request, true).is_err()).to_equal(true)
+        expect(read_file_text_result(root + "/simple.sdn").unwrap()).to_equal(original)
+        expect(read_file_text_result(root + "/" + GIT_UPDATE_JOURNAL).unwrap()).to_equal("preserved journal")
+        expect(path_entry_present(root + "/package.lock.sdn").unwrap()).to_equal(false)
+        expect(path_entry_present(root + "/simple_modules").unwrap()).to_equal(false)

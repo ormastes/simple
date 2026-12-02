@@ -27,8 +27,17 @@ both directories before removing the journal and synchronizes the workspace
 again after removal. Post-commit failures return a committed outcome that
 requires recovery.
 
-Before wiring this API into the CLI, each existing workspace writer must
-call `recover_git_update_under_writer_lock` under its shared writer lock.
+The existing install, add and remove writers check for the journal under
+the shared lock before changing package state. The legacy project layout
+checks the same journal next to the shared package lock. Any journal entry,
+including malformed bytes, blocks mutations; dry-run remains read-only.
+The physical add transaction spec covers refusal by each writer, exact
+manifest and lock preservation, installed payload preservation and a retry
+after the test owner removes its intentionally malformed marker.
+
+Automatic recovery from ordinary CLI writers still requires factoring the
+installer dependencies out of the update transaction and planner, then
+calling `recover_git_update_under_writer_lock` under the shared lock.
 Until then, this owner is available to transaction-aware callers. Keep
 both cache checkouts and the workspace hierarchy stable for recovery.
 The journal protects the link and lock decision across process interruption.
