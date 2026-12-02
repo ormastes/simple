@@ -7,6 +7,7 @@ import os
 import signal
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -87,11 +88,110 @@ def gnu_time_rss(command, stdin, expected_stdout, expected_stderr, expected_exit
     return value if value.isdecimal() and int(value) > 0 else "unavailable"
 
 
+def empty_lifecycle_observation(collector):
+    return {
+        "memory_status": "unavailable",
+        "memory_collector": collector,
+        "peak_lifecycle_rss_kib": "unavailable",
+        "peak_working_set_bytes": "unavailable",
+        "peak_pagefile_usage_bytes": "unavailable",
+    }
+
+
+def windows_counter_observation(counters):
+    """Keep the two Windows API counters distinct and reject invalid zero values."""
+    result = empty_lifecycle_observation("windows-GetProcessMemoryInfo")
+    if counters is None:
+        return result
+    workingset, pagefile = counters
+    if workingset > 0:
+        result["peak_working_set_bytes"] = workingset
+    if pagefile > 0:
+        result["peak_pagefile_usage_bytes"] = pagefile
+    if workingset > 0 and pagefile > 0:
+        result["memory_status"] = "valid"
+    elif workingset > 0 or pagefile > 0:
+        result["memory_status"] = "partial"
+    return result
+
+
+def windows_peak_counters(process):
+    """Read actual lifecycle high-water counters using the retained child handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t) for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+                "PrivateUsage",
+            )
+        ]
+
+    try:
+        query = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+        query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        query.restype = wintypes.BOOL
+        counters = Counters()
+        counters.cb = ctypes.sizeof(counters)
+        if not query(int(process._handle), ctypes.byref(counters), counters.cb):
+            return None
+        return int(counters.PeakWorkingSetSize), int(counters.PeakPagefileUsage)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def windows_lifecycle_memory(command, stdin, expected_stdout, expected_stderr, expected_exit, timeout):
+    """Separate direct child run; verify outputs before accepting any memory data."""
+    result = empty_lifecycle_observation("windows-GetProcessMemoryInfo")
+    try:
+        # Windows communicate() drains pipes with reader threads. A descendant
+        # inheriting an output handle can keep those threads blocked after the
+        # timed-out direct child is killed. Separate files need no reader drain.
+        with tempfile.TemporaryFile() as input_file, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            input_file.write(stdin)
+            input_file.seek(0)
+            with subprocess.Popen(command, stdin=input_file, stdout=stdout, stderr=stderr) as process:
+                try:
+                    status = process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    stop_child(process)
+                    return result
+                if status != expected_exit:
+                    return result
+                stdout.seek(0)
+                stderr.seek(0)
+                if expected_stdout is not None and stdout.read() != expected_stdout:
+                    return result
+                if expected_stderr is not None and stderr.read() != expected_stderr:
+                    return result
+                # Popen retains the process handle until cleanup. A post-exit API
+                # failure is unavailable, not a zero peak or a synthetic observation.
+                return windows_counter_observation(windows_peak_counters(process))
+    except OSError:
+        return result
+
+
+def collect_lifecycle_memory(command, stdin, expected_stdout, expected_stderr, expected_exit, timeout):
+    if os.name == "nt":
+        return windows_lifecycle_memory(command, stdin, expected_stdout, expected_stderr, expected_exit, timeout)
+    if sys.platform.startswith("linux"):
+        result = empty_lifecycle_observation("gnu-time-child-lifecycle")
+        rss = gnu_time_rss(command, stdin, expected_stdout, expected_stderr, expected_exit, timeout)
+        if rss != "unavailable":
+            result["memory_status"] = "valid"
+            result["peak_lifecycle_rss_kib"] = rss
+        return result
+    return empty_lifecycle_observation("unsupported-host")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=30)
-    parser.add_argument("--format", choices=("ms-ceil", "mean-ms", "samples"), required=True)
+    parser.add_argument("--format", choices=("ms-ceil", "mean-ms", "samples", "lifecycle-samples"), required=True)
     parser.add_argument("--stdin-hex", type=bytes.fromhex, default=b"")
     parser.add_argument("--stdout-hex", type=bytes.fromhex)
     parser.add_argument("--stderr-hex", type=bytes.fromhex)
@@ -126,6 +226,12 @@ def main():
             print((elapsed + 999_999) // 1_000_000)
     elif args.format == "mean-ms":
         print(f"{statistics.mean(samples) / 1_000_000:.3f}")
+    elif args.format == "lifecycle-samples":
+        for number, elapsed in enumerate(samples, 1):
+            observed = collect_lifecycle_memory(command, args.stdin_hex, args.stdout_hex,
+                                                args.stderr_hex, args.exit_code, args.timeout)
+            fields = " ".join(f"{key}={value}" for key, value in observed.items())
+            print(f"sample={number} elapsed_s={elapsed / 1_000_000_000:.9f} {fields}")
     else:
         # Keep the legacy field spelling for the normalized exporter. RSS is
         # collected in a separate run with GNU time and can be unavailable.
