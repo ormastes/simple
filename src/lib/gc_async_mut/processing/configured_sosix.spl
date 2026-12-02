@@ -6,8 +6,9 @@ use std.common.contracts.sosix.processing_execution_v1.{
     processing_bindings_match, processing_binding_snapshot
 }
 use std.common.processing.backend_profile.{
-    ProcessingBackendProfile, ProcessingProfileRoute,
-    processing_backend_uses_vulkan_ring,
+    ProcessingBackendProfile, ProcessingProfileRoute, ProcessingTileProducer,
+    processing_backend_profile_parse, processing_tile_producer_parse,
+    processing_tile_producer_route, processing_backend_uses_vulkan_ring,
     PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_CUDA_NATIVE, PROCESSING_GROUP_VULKAN_RING
 }
 use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
@@ -62,6 +63,11 @@ use std.gc_async_mut.processing.vulkan_ring_sosix.{
     ProcessingVulkanRankU32Kind, ProcessingVulkanSosixScan, ProcessingVulkanSosixOutput
 }
 use std.processing.backend_selection.{processing_selected_backend}
+use std.processing.producer_selection.{processing_selected_producer}
+use std.processing.processing_sdn_selection.{processing_producer_route_from_sdn}
+use std.processing.toolchain_lock_selection.{processing_selected_toolchain_lock}
+use std.nogc_sync_mut.sffi.admission.{SffiAdmissionTrustRootV1, SffiSignedNativeDeploymentV1, SignatureVerifiedSffiAdmissionV1}
+use std.nogc_sync_mut.sffi.tile_aot.{TileAotOperationModeV1, tile_aot_admit_signed_deployment_v1}
 
 use std.common.processing.selection_tile_ir.{ProcessingSelectionTileIr, ProcessingSelectionTilePresenceIrV2}
 use std.common.processing.selection_tile_word_abi.{processing_selection_tile_presence_word_layout_v2}
@@ -273,10 +279,44 @@ class ConfiguredSosixProcessingExecutor:
             slot_index: u32, providers: [BackendProviderDescriptor]) -> Result<ConfiguredSosixProcessingExecutor, text>:
         if not sosix_capability_ref_is_valid(session):
             return Err("invalid-processing-binding")
+        val producer = processing_selected_producer()
+        if producer != ProcessingTileProducer.Native:
+            return ConfiguredSosixProcessingExecutor.open_with_producer(
+                session, profile, producer, processing_selected_toolchain_lock(), slot_index, providers)
         val selection = match processing_select_provider(profile, providers):
             case Ok(s): s
             case Err(reason): return Err(reason)
         ConfiguredSosixProcessingExecutor.open_with_selection(session, selection, slot_index)
+
+    # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+    static fn open_with_producer(session: SosixCapabilityRef, profile: ProcessingBackendProfile,
+            producer: ProcessingTileProducer, toolchain_lock: text, slot_index: u32,
+            providers: [BackendProviderDescriptor]) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        val route = match processing_tile_producer_route(profile, producer, toolchain_lock):
+            case Ok(r): r
+            case Err(reason): return Err(reason)
+        ConfiguredSosixProcessingExecutor.open_route(session, route, slot_index, providers)
+
+    # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
+    static fn open_from_sdn_config(session: SosixCapabilityRef, config_source: text,
+            profile_override: text, toolchain_lock: text, slot_index: u32,
+            providers: [BackendProviderDescriptor]) -> Result<ConfiguredSosixProcessingExecutor, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        val route = match processing_producer_route_from_sdn(config_source, profile_override, toolchain_lock):
+            case Ok(r): r
+            case Err(reason): return Err(reason)
+        ConfiguredSosixProcessingExecutor.open_route(session, route, slot_index, providers)
+
+    # Host-neutral pre-mapping SFFI admission check for signed Tile AOT images (TL2-G).
+    static fn admit_tile_aot_binding(session: SosixCapabilityRef,
+            deployment: SffiSignedNativeDeploymentV1, trust_roots: [SffiAdmissionTrustRootV1],
+            mode: TileAotOperationModeV1) -> Result<SignatureVerifiedSffiAdmissionV1, text>:
+        if not sosix_capability_ref_is_valid(session):
+            return Err("invalid-processing-binding")
+        tile_aot_admit_signed_deployment_v1(deployment, trust_roots, mode)
 
     # @allow(primitive_api) slot_index is allocated by the SOSIX operation owner.
     static fn open_route(session: SosixCapabilityRef, route: ProcessingProfileRoute,

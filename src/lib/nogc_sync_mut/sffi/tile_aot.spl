@@ -1,0 +1,150 @@
+"""Typed CUTLASS/Tile AOT SFFI contract, WFFI adapters, and host-neutral ABI admission (TL2-G).
+
+Execution of the native CUTLASS AOT provider is GB10 Linux AArch64 only; the
+shared library symbols (`rt_tile_aot_gemm_*`) are resolved from a signed,
+generation-pinned mapping and dispatched through the runtime-backed WFFI bridge
+(`spl_wffi_cutlass_gemm_{inspect,submit}_v1` in `src/runtime/runtime.h`). This
+module owns the typed ABI layout constants, canonical struct-pointer signature
+digests, WFFI pointer adapters, and pre-mapping signed ABI admission gate that
+runs on CPU before any dynamic library mapping occurs.
+"""
+
+use std.common.crypto.sha256.{sha256_text}
+use std.nogc_sync_mut.sffi.admission.{
+    SffiAdmissionTrustRootV1, SffiRequiredNativeSymbolV1,
+    SffiSignedNativeDeploymentV1, SignatureVerifiedSffiAdmissionV1,
+    validate_signature_verified_native_image_v1,
+    validate_signature_verified_native_symbols_v1, verify_sffi_evidence_v2
+}
+
+pub val TILE_AOT_ABI_VERSION_V1: u32 = 1u32
+pub val TILE_AOT_GEMM_STRUCT_BYTES_V1: u32 = 72u32
+pub val TILE_AOT_SUBMIT_STRUCT_BYTES_V1: u32 = 40u32
+pub val TILE_AOT_RESULT_STRUCT_BYTES_V1: u32 = 32u32
+
+pub val TILE_AOT_GEMM_INSPECT_SIG_V1: text = "rt_tile_aot_gemm_inspect_v1:i32(const SimpleCutlassGemmV1[72]*,SimpleCutlassGemmResultV1[32]*)"
+pub val TILE_AOT_GEMM_SUBMIT_SIG_V1: text = "rt_tile_aot_gemm_submit_v1:i32(const SimpleCutlassGemmV1[72]*,const SimpleCutlassSubmitV1[40]*,SimpleCutlassGemmResultV1[32]*)"
+pub val TILE_AOT_GEMM_RELU_INSPECT_SIG_V1: text = "rt_tile_aot_gemm_relu_inspect_v1:i32(const SimpleCutlassGemmV1[72]*,SimpleCutlassGemmResultV1[32]*)"
+pub val TILE_AOT_GEMM_RELU_SUBMIT_SIG_V1: text = "rt_tile_aot_gemm_relu_submit_v1:i32(const SimpleCutlassGemmV1[72]*,const SimpleCutlassSubmitV1[40]*,SimpleCutlassGemmResultV1[32]*)"
+
+# Single-field pointer/status newtypes for the C struct-pointer ABI
+# (`SimpleCutlassGemmV1*`, `SimpleCutlassSubmitV1*`, `SimpleCutlassGemmResultV1*`).
+pub struct TileAotSymbolPtrV1:
+    address: i64
+
+pub struct TileAotGemmPtrV1:
+    address: i64
+
+pub struct TileAotSubmitPtrV1:
+    address: i64
+
+pub struct TileAotResultPtrV1:
+    address: i64
+
+pub struct TileAotCallStatusV1:
+    code: i64
+
+pub enum TileAotOperationModeV1:
+    PlainGemm
+    GemmWithRelu
+
+# Runtime-backed WFFI dispatchers (`src/runtime/runtime.h`, `runtime_native.c`)
+# that invoke pinned `rt_tile_aot_gemm[_relu]_{inspect,submit}_v1` addresses.
+@unsafe(reason: "invokes a generation-pinned CUTLASS AOT inspect symbol through runtime WFFI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_cutlass_gemm_inspect_v1(symbol: i64, gemm: i64, result: i64) -> i64
+
+@unsafe(reason: "invokes a generation-pinned CUTLASS AOT submit symbol through runtime WFFI", capabilities: [ffi, raw_ptr])
+extern fn spl_wffi_cutlass_gemm_submit_v1(symbol: i64, gemm: i64, request: i64, result: i64) -> i64
+
+@representation_boundary(kind: "ffi", reason: "Typed WFFI pointer adapter for pinned rt_tile_aot_gemm[_relu]_inspect_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "forwards validated symbol and C descriptor addresses to spl_wffi_cutlass_gemm_inspect_v1", capabilities: [ffi, raw_ptr])
+pub fn tile_aot_wffi_inspect_v1(
+    symbol: TileAotSymbolPtrV1,
+    gemm: TileAotGemmPtrV1,
+    result: TileAotResultPtrV1
+) -> TileAotCallStatusV1:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        TileAotCallStatusV1(code: spl_wffi_cutlass_gemm_inspect_v1(symbol.address, gemm.address, result.address))
+
+@representation_boundary(kind: "ffi", reason: "Typed WFFI pointer adapter for pinned rt_tile_aot_gemm[_relu]_submit_v1", reviewers: ["ormastes", "opus-review"], capabilities: ["ffi", "raw_ptr"])
+@unsafe(reason: "forwards validated symbol and C descriptor addresses to spl_wffi_cutlass_gemm_submit_v1", capabilities: [ffi, raw_ptr])
+pub fn tile_aot_wffi_submit_v1(
+    symbol: TileAotSymbolPtrV1,
+    gemm: TileAotGemmPtrV1,
+    submit: TileAotSubmitPtrV1,
+    result: TileAotResultPtrV1
+) -> TileAotCallStatusV1:
+    unsafe(capabilities: [ffi, raw_ptr]):
+        TileAotCallStatusV1(code: spl_wffi_cutlass_gemm_submit_v1(symbol.address, gemm.address, submit.address, result.address))
+
+pub fn tile_aot_canonical_signatures_v1(mode: TileAotOperationModeV1) -> [text]:
+    match mode:
+        case TileAotOperationModeV1.PlainGemm:
+            [
+                TILE_AOT_GEMM_INSPECT_SIG_V1,
+                TILE_AOT_GEMM_SUBMIT_SIG_V1
+            ]
+        case TileAotOperationModeV1.GemmWithRelu:
+            [
+                TILE_AOT_GEMM_INSPECT_SIG_V1,
+                TILE_AOT_GEMM_RELU_INSPECT_SIG_V1,
+                TILE_AOT_GEMM_RELU_SUBMIT_SIG_V1,
+                TILE_AOT_GEMM_SUBMIT_SIG_V1
+            ]
+
+pub fn tile_aot_required_symbols_sffi_v1(mode: TileAotOperationModeV1) -> [SffiRequiredNativeSymbolV1]:
+    var out: [SffiRequiredNativeSymbolV1] = [
+        SffiRequiredNativeSymbolV1(
+            name: "rt_tile_aot_gemm_inspect_v1",
+            source_signature_sha256: sha256_text(TILE_AOT_GEMM_INSPECT_SIG_V1)
+        ),
+        SffiRequiredNativeSymbolV1(
+            name: "rt_tile_aot_gemm_submit_v1",
+            source_signature_sha256: sha256_text(TILE_AOT_GEMM_SUBMIT_SIG_V1)
+        )
+    ]
+    if mode == TileAotOperationModeV1.GemmWithRelu:
+        out.push(SffiRequiredNativeSymbolV1(
+            name: "rt_tile_aot_gemm_relu_inspect_v1",
+            source_signature_sha256: sha256_text(TILE_AOT_GEMM_RELU_INSPECT_SIG_V1)
+        ))
+        out.push(SffiRequiredNativeSymbolV1(
+            name: "rt_tile_aot_gemm_relu_submit_v1",
+            source_signature_sha256: sha256_text(TILE_AOT_GEMM_RELU_SUBMIT_SIG_V1)
+        ))
+    out
+
+pub fn tile_aot_abi_registry_digest_v1(mode: TileAotOperationModeV1) -> text:
+    val lines = tile_aot_canonical_signatures_v1(mode)
+    sha256_text(lines.join("\n") + "\n")
+
+# Host-neutral pre-mapping SFFI admission check. Verifies the Ed25519 signature,
+# expected deployment identities, ABI registry digest, and every required
+# `rt_tile_aot_gemm_*` struct-pointer signature digest before any native library
+# mapping (dlopen / LoadLibrary) is attempted.
+pub fn tile_aot_admit_signed_deployment_v1(
+    deployment: SffiSignedNativeDeploymentV1,
+    trust_roots: [SffiAdmissionTrustRootV1],
+    mode: TileAotOperationModeV1
+) -> Result<SignatureVerifiedSffiAdmissionV1, text>:
+    val admission = match verify_sffi_evidence_v2(
+        deployment.evidence, deployment.signature, trust_roots):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    match validate_signature_verified_native_image_v1(admission, deployment.expected):
+        case Err(error): return Err(error)
+        case Ok(_): pass
+    val required = tile_aot_required_symbols_sffi_v1(mode)
+    match validate_signature_verified_native_symbols_v1(admission, required):
+        case Err(error): return Err(error)
+        case Ok(_): Ok(admission)
+
+export TILE_AOT_ABI_VERSION_V1, TILE_AOT_GEMM_STRUCT_BYTES_V1,
+    TILE_AOT_SUBMIT_STRUCT_BYTES_V1, TILE_AOT_RESULT_STRUCT_BYTES_V1,
+    TILE_AOT_GEMM_INSPECT_SIG_V1, TILE_AOT_GEMM_SUBMIT_SIG_V1,
+    TILE_AOT_GEMM_RELU_INSPECT_SIG_V1, TILE_AOT_GEMM_RELU_SUBMIT_SIG_V1,
+    TileAotSymbolPtrV1, TileAotGemmPtrV1, TileAotSubmitPtrV1, TileAotResultPtrV1,
+    TileAotCallStatusV1, TileAotOperationModeV1,
+    tile_aot_wffi_inspect_v1, tile_aot_wffi_submit_v1,
+    tile_aot_canonical_signatures_v1, tile_aot_required_symbols_sffi_v1,
+    tile_aot_abi_registry_digest_v1, tile_aot_admit_signed_deployment_v1

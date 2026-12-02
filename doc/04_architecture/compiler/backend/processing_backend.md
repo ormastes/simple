@@ -14,9 +14,21 @@ Vulkan semantics and evidence policy but not QEMU transport code, and remains
 blocked from `simpleos-native` promotion until firmware, MMU/cache, queue,
 fence, and device-readback owners exist.
 
-**Date:** 2026-06-14
-**Status:** Partial — validated `FillU32` vertical slice implemented
-**Scope:** Portable compute, draw, tensor, RV64 vector, and FPGA soft-accelerator backend lane.
+**Date:** 2026-06-14 (reconciled 2026-12-02 for STile / SDN producer selection)
+**Status:** Partial — validated `FillU32` vertical slice and host-neutral STile CPU/admission lanes implemented; GB10 Linux / Vulkan device parity (`TL2-H`) deferred to device qualification
+**Scope:** Portable compute, STile, draw, tensor, RV64 vector, and FPGA soft-accelerator backend lane.
+
+## 2026-12-02 STile and Processing Execution V1 reconciliation
+
+Tile operations (`ProcessingTileGemmIr`, `TileRegion`) sit beside `ProcessingIr`
+(`src/lib/common/processing/tile_ir.spl`, `tile_contracts.spl`, `tile_validation.spl`,
+`tile_layout.spl`) and are prepared/submitted through `ConfiguredSosixProcessingExecutor`
+(`src/lib/gc_async_mut/processing/configured_sosix.spl`) and `PreparedProcessingPlan`
+(`prepared_backend.spl`) over `std.common.contracts.sosix.processing_execution_v1`.
+
+- **SDN producer & backend selection:** `config/var.sdn` and `variants/__init__.spl` own `processing.backend` and `processing.producer` (`native | cutlass_aot | tilelang`). Missing toolchain locks or missing provider capabilities fail closed before submission (`SPL-PROVIDER-ABI-001`).
+- **Capability negotiation & planner isolation:** `contracts_v1.spl` and `target_codegen_profile_v1.spl` model `tile.f16_gemm`, `tile.cooperative_matrix`, and `tile.async_copy` as negotiated required/preferred facts; `environment_variant_build_planner_v1.spl` admits explicit output targets independently of build-host capabilities.
+- **Typed SFFI admission:** `src/lib/nogc_sync_mut/sffi/tile_aot.spl` owns the typed `rt_tile_aot_gemm_*` struct-pointer extern declarations and pre-mapping signed ABI admission gate; native CUTLASS/TileLang execution remains GB10 Linux AArch64 only, and `TL2-H` (`tile_provider_parity_spec.spl`) device parity remains deferred to GB10 Linux / Vulkan hardware lanes.
 
 ## Bottom Line
 
@@ -74,26 +86,21 @@ not depend on each other's private lowering internals.
 
 ## Processing API Shape
 
-The core abstraction is a processing device, not a vendor GPU:
+The core abstraction is a configuration-backed processing executor, not source-level vendor preference:
 
 ```simple:skip
-val dev = processing.Device.select(
-    kind: "auto",
-    prefer: ["vulkan", "simplegpu", "cuda", "rv64v", "cpu"]
-)
-
-val q = dev.queue()
-val a = dev.buffer<f16>(m * k)
-val b = dev.buffer<f16>(k * n)
-val c = dev.buffer<f16>(m * n)
-
-q.upload(a, host_a)
-q.upload(b, host_b)
-q.dispatch(matmul_tile, grid: (ceil(m, 16), ceil(n, 16), 1),
-    local: (16, 16, 1), args: (a, b, c, m, n, k))
-q.download(c, host_c)
-q.wait()
+# Backend and producer selection live in config/var.sdn (`processing.backend`, `processing.producer`),
+# never in portable .spl kernel or application source.
+val executor = ConfiguredSosixProcessingExecutor.open(
+    session, processing_selected_backend(), slot_index
+)?
+val a = gpu.matrix_f16_bits(a_bits, m, k)
+val b = gpu.matrix_f16_bits(b_bits, k, n)
+val ticket = gpu.gemm(executor, left: a, right: b, relu: false, tile_rows: 16, tile_cols: 16, inner_step: 16)?
+val done = executor.take_result(ticket)?
 ```
+
+*(Historical 2026-06-14 sketch `processing.Device.select(prefer: [...])` is superseded by SDN variant selection.)*
 
 ## Processing IR Contract
 

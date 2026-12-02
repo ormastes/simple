@@ -1,0 +1,174 @@
+"""Unit specs for SDN processing.producer selection and pre-submission admission (TL2-B)."""
+
+use std.spec.*
+use std.spec.step
+use compiler.module_resolver.var_resolution.{
+    VarSelection, VarSources, var_candidate_roots, var_config_selections,
+    var_module_candidates, var_parse_manifest, var_resolve_selections, var_validate
+}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.processing.backend_profile.{
+    ProcessingBackendProfile, ProcessingTileProducer,
+    processing_tile_producer_name, processing_tile_producer_parse
+}
+use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor}
+use std.gc_async_mut.processing.processing_sdn_selection.{
+    processing_backend_from_sdn, processing_producer_from_sdn,
+    processing_producer_lock_from_sdn, processing_producer_route_from_sdn
+}
+use std.gc_async_mut.processing.producer_selection.{processing_selected_producer}
+use std.gc_async_mut.processing.profile_dispatch.{
+    PROCESSING_PROVIDER_ABI_VERSION, PROCESSING_PROVIDER_HOST,
+    processing_default_provider_registry
+}
+
+extern fn rt_file_read_text(path: text) -> text?
+
+fn _session() -> SosixCapabilityRef:
+    SosixCapabilityRef(slot: 12u32, generation: 1u32)
+
+fn _sdn_with_lock() -> text:
+    "var:\n" +
+    "  profile: tile_cutlass_locked\n" +
+    "  profiles:\n" +
+    "    tile_cutlass_locked: {{ platform: auto, hw: auto, processing.backend: cuda_strict, processing.producer: cutlass_aot, processing.toolchain_lock: cutlass_4_3_5_sm121 }}\n" +
+    "    tile_tilelang_locked: {{ platform: auto, hw: auto, processing.backend: cuda_strict, processing.producer: tilelang, processing.toolchain_lock: tilelang_pinned }}\n" +
+    "    tile_cutlass_nolock: {{ platform: auto, hw: auto, processing.backend: cuda_strict, processing.producer: cutlass_aot }}\n"
+
+describe "SDN processing.producer selection and admission (TL2-B)":
+    it "declares processing.producer and processing.toolchain_lock in variants/__init__.spl and config/var.sdn":
+        # @req REQ-TILE-017 REQ-TILE-009
+        step("Parse canonical variants/__init__.spl and config/var.sdn for tile profiles")
+        val manifest = var_parse_manifest(rt_file_read_text("variants/__init__.spl") ?? "")
+        val config = rt_file_read_text("config/var.sdn") ?? ""
+        for case_pair in [
+            ("tile_native", "native", ""),
+            ("tile_cutlass", "cutlass_aot", "cutlass_4_3_5_sm121"),
+            ("tile_tilelang", "tilelang", "tilelang_pinned")
+        ]:
+            val profile_name = case_pair.0
+            val expected_producer = case_pair.1
+            val expected_lock = case_pair.2
+            val selected = var_config_selections(config, profile_name)
+            val sources = VarSources(
+                cli: [], env: [], config_profile: selected,
+                host_platform: "linux", host_arch: "arm64"
+            )
+            val resolved = var_resolve_selections(manifest, sources)
+            expect(var_validate(manifest, resolved)).to_equal([])
+            val roots = var_candidate_roots("variants", manifest, resolved)
+            val overlay = "variants/processing/producer/{expected_producer}"
+            expect(roots).to_contain(overlay)
+            val candidates = var_module_candidates(".", roots, ["std", "processing", "producer_selection"])
+            expect(candidates).to_contain("./{overlay}/std/processing/producer_selection.spl")
+            expect(processing_producer_from_sdn(config, profile_name)).to_equal(
+                processing_tile_producer_parse(expected_producer))
+            expect(processing_producer_lock_from_sdn(config, profile_name)).to_equal(Ok(expected_lock))
+
+        step("Verify var_validate passes on inline SDN configs specifying processing.toolchain_lock")
+        for inline_profile in ["tile_cutlass_locked", "tile_tilelang_locked", "tile_cutlass_nolock"]:
+            val inline_sel = var_config_selections(_sdn_with_lock(), inline_profile)
+            val inline_res = var_resolve_selections(manifest, VarSources(
+                cli: [], env: [], config_profile: inline_sel,
+                host_platform: "linux", host_arch: "arm64"
+            ))
+            expect(var_validate(manifest, inline_res)).to_equal([])
+
+    it "defaults the built-in producer selection to native":
+        # @req REQ-TILE-014
+        expect(processing_selected_producer()).to_equal(ProcessingTileProducer.Native)
+        expect(processing_tile_producer_name(processing_selected_producer())).to_equal("native")
+
+    it "fails closed on an unknown profile_override instead of silently falling back to default":
+        # @req REQ-TILE-017
+        val bad_backend = processing_backend_from_sdn(_sdn_with_lock(), "nonexistent_profile")
+        expect(bad_backend.is_err()).to_equal(true)
+        expect(bad_backend.unwrap_err()).to_contain("unknown variant profile 'nonexistent_profile'")
+
+        val bad_producer = processing_producer_from_sdn(_sdn_with_lock(), "nonexistent_profile")
+        expect(bad_producer.is_err()).to_equal(true)
+        expect(bad_producer.unwrap_err()).to_contain("unknown variant profile 'nonexistent_profile'")
+
+        val bad_exec = ConfiguredSosixProcessingExecutor.open_from_sdn_config(
+            _session(), _sdn_with_lock(), "nonexistent_profile", "cutlass_4_3_5_sm121",
+            1u32, processing_default_provider_registry())
+        expect(bad_exec.is_err()).to_equal(true)
+        expect(bad_exec.unwrap_err()).to_contain("unknown variant profile 'nonexistent_profile'")
+
+    it "rejects a producer whose toolchain lock is absent before submission with a named capability":
+        # @req REQ-TILE-009 REQ-TILE-017
+        step("Attempt open_with_producer and open_from_sdn_config without a toolchain lock")
+        val reg = processing_default_provider_registry()
+        val cutlass_missing_lock = ConfiguredSosixProcessingExecutor.open_with_producer(
+            _session(), ProcessingBackendProfile.CudaStrict,
+            ProcessingTileProducer.CutlassAot, "", 1u32, reg)
+        expect(cutlass_missing_lock.is_err()).to_equal(true)
+        val cutlass_err = cutlass_missing_lock.unwrap_err()
+        expect(cutlass_err).to_contain("SPL-PROVIDER-ABI-001")
+        expect(cutlass_err).to_contain("tile.route.cutlass_aot")
+        expect(cutlass_err).to_contain("toolchain_lock")
+
+        val tilelang_missing_lock = ConfiguredSosixProcessingExecutor.open_with_producer(
+            _session(), ProcessingBackendProfile.CudaStrict,
+            ProcessingTileProducer.TileLang, "", 1u32, reg)
+        expect(tilelang_missing_lock.is_err()).to_equal(true)
+        val tilelang_err = tilelang_missing_lock.unwrap_err()
+        expect(tilelang_err).to_contain("SPL-PROVIDER-ABI-001")
+        expect(tilelang_err).to_contain("tile.route.tilelang")
+
+        val sdn_nolock = ConfiguredSosixProcessingExecutor.open_from_sdn_config(
+            _session(), _sdn_with_lock(), "tile_cutlass_nolock", "", 1u32, reg)
+        expect(sdn_nolock.is_err()).to_equal(true)
+        expect(sdn_nolock.unwrap_err()).to_contain("tile.route.cutlass_aot")
+
+    it "rejects a locked producer whose toolchain capability is absent from the provider registry":
+        # @req REQ-TILE-009
+        step("Supply a lock name while using the default registry lacking cutlass_aot/tilelang capabilities")
+        val reg = processing_default_provider_registry()
+        val cutlass_no_cap = ConfiguredSosixProcessingExecutor.open_from_sdn_config(
+            _session(), _sdn_with_lock(), "tile_cutlass_locked", "", 2u32, reg)
+        expect(cutlass_no_cap.is_err()).to_equal(true)
+        val cutlass_err = cutlass_no_cap.unwrap_err()
+        expect(cutlass_err).to_contain("SPL-PROVIDER-ABI-001")
+        expect(cutlass_err).to_contain("missing-capability")
+        expect(cutlass_err).to_contain("tile.route.cutlass_aot")
+
+        val tilelang_no_cap = ConfiguredSosixProcessingExecutor.open_from_sdn_config(
+            _session(), _sdn_with_lock(), "tile_tilelang_locked", "", 3u32, reg)
+        expect(tilelang_no_cap.is_err()).to_equal(true)
+        val tilelang_err = tilelang_no_cap.unwrap_err()
+        expect(tilelang_err).to_contain("SPL-PROVIDER-ABI-001")
+        expect(tilelang_err).to_contain("missing-capability")
+        expect(tilelang_err).to_contain("tile.route.tilelang")
+
+    it "admits cutlass_aot and tilelang through configured_sosix when lock and provider capability are present":
+        # @req REQ-TILE-009 REQ-TILE-017
+        val lock_text = processing_producer_lock_from_sdn(_sdn_with_lock(), "tile_cutlass_locked").unwrap()
+        expect(lock_text).to_equal("cutlass_4_3_5_sm121")
+        expect(processing_backend_from_sdn(_sdn_with_lock(), "tile_cutlass_locked")).to_equal(
+            Ok(ProcessingBackendProfile.CudaStrict))
+        val reg = [
+            BackendProviderDescriptor(
+                group: "tile-cuda-native",
+                abi_version: PROCESSING_PROVIDER_ABI_VERSION,
+                host_triple: PROCESSING_PROVIDER_HOST,
+                capabilities: ["jit_execute", "cross_target", "tile.route.cutlass_aot", "tile.route.tilelang"]
+            )
+        ]
+        val cutlass_exec = ConfiguredSosixProcessingExecutor.open_from_sdn_config(
+            _session(), _sdn_with_lock(), "tile_cutlass_locked", "", 4u32, reg).unwrap()
+        expect(cutlass_exec.admitted_provider_origin().receipt_identity).to_contain("tile.route.cutlass_aot")
+        expect(cutlass_exec.shutdown()).to_equal(true)
+
+        val tilelang_exec = ConfiguredSosixProcessingExecutor.open_from_sdn_config(
+            _session(), _sdn_with_lock(), "tile_tilelang_locked", "", 5u32, reg).unwrap()
+        expect(tilelang_exec.admitted_provider_origin().receipt_identity).to_contain("tile.route.tilelang")
+        expect(tilelang_exec.shutdown()).to_equal(true)
+
+    it "rejects unknown processing.producer values in SDN":
+        val bad_sdn = "var:\n  profile: bad\n  profiles:\n    bad: {{ processing.backend: cuda_strict, processing.producer: bogus_gen }}\n"
+        val res = ConfiguredSosixProcessingExecutor.open_from_sdn_config(
+            _session(), bad_sdn, "", "lock_v1", 6u32, processing_default_provider_registry())
+        expect(res.is_err()).to_equal(true)
+        expect(res.unwrap_err()).to_contain("unknown-producer: bogus_gen")
