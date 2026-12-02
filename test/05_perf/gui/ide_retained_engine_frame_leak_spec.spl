@@ -1,0 +1,88 @@
+# @jit_spec_entry
+# @cover src/app/editor/ide_gui_frame.spl 60%
+# @tag: perf, gui, ide, engine2d, memory
+"""Simple IDE frames on a retained engine: bounded array capacity per frame.
+
+Renders the IDE shell on the software lane at 640x1200. The frame is narrow
+and tall on purpose: it keeps the framebuffer small (6 MB of array capacity)
+while drawing about 100 distinct text runs, more than the 64 runs the SFNT
+run cache used to hold. Above that the cache was replaced every frame, every
+run was rasterized again, and the seed JIT kept what each miss allocated.
+
+Asserts, with every frame released by the caller:
+
+- a frame on the retained `IdeGuiFrameEngine` is 0 px against the one-shot
+  `ide_render_gui_frame`, for two profiles and after a resize;
+- one retained engine serves every frame of a size (created once);
+- under the JIT, steady array capacity growth per released frame stays under
+  512 KB. The interpreter owns arrays by value and has no capacity counter,
+  so that assertion is skipped there and the line says so.
+
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple test test/05_perf/gui/ide_retained_engine_frame_leak_spec.spl`
+"""
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.editor.core.session.{EditSession}
+use app.editor.ide_gui_frame.{IdeGuiFrameEngine, ide_render_gui_frame}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes, heap_release_sole_u32_array}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val W: i32 = 640
+val H: i32 = 1200
+val STEADY_FRAMES: i64 = 6
+val MAX_KB_PER_FRAME: i64 = 512
+
+fn ide_session() -> EditSession:
+    var session = EditSession.new()
+    session.open_file("src/app/editor/ide_gui_frame.spl")
+    session
+
+describe "Simple IDE frames on a retained engine":
+    it "match the one-shot frame and keep array capacity bounded per frame":
+        val session = ide_session()
+        step("One-shot oracle frames")
+        val oracle = ide_render_gui_frame(session, "editor", W, H, "software")
+        val oracle_caret = ide_render_gui_frame(session, "caret", W, H, "software")
+        val oracle_small = ide_render_gui_frame(session, "editor", 800, 480, "software")
+        expect(oracle.pixels.len()).to_equal((W * H).to_i64())
+
+        step("Retained engine: parity, then steady capacity growth")
+        var owner = IdeGuiFrameEngine.empty()
+        var mismatches: i64 = 0
+        var warm: i64 = 0
+        while warm < 2:
+            val wf = owner.render(session, "editor", W, H, "software")
+            mismatches = mismatches + gpu_perf_count_mismatches(wf.pixels, oracle.pixels)
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(wf.pixels)
+            warm = warm + 1
+        val cap0 = heap_array_capacity_bytes()
+        var n: i64 = 0
+        while n < STEADY_FRAMES:
+            val got = owner.render(session, "editor", W, H, "software")
+            mismatches = mismatches + gpu_perf_count_mismatches(got.pixels, oracle.pixels)
+            unsafe(capabilities: [ffi]): heap_release_sole_u32_array(got.pixels)
+            n = n + 1
+        val kb_per_frame = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+        expect(owner.engines_created).to_equal(1)
+        expect(owner.engines_released).to_equal(0)
+
+        step("Another profile, then a resize, on the same owner")
+        val caret = owner.render(session, "caret", W, H, "software")
+        mismatches = mismatches + gpu_perf_count_mismatches(caret.pixels, oracle_caret.pixels)
+        expect(owner.engines_created).to_equal(1)
+        val small = owner.render(session, "editor", 800, 480, "software")
+        mismatches = mismatches + gpu_perf_count_mismatches(small.pixels, oracle_small.pixels)
+        expect(owner.engines_created).to_equal(2)
+        expect(owner.engines_released).to_equal(1)
+        owner.release()
+        expect(owner.engines_released).to_equal(2)
+
+        val is_jit = rt_is_jit_runtime()
+        print "[ide-retained] size={W}x{H} jit={is_jit} frames={STEADY_FRAMES} cap_kb_per_frame={kb_per_frame} max_kb={MAX_KB_PER_FRAME} mismatches={mismatches}"
+        expect(mismatches).to_equal(0)
+        if is_jit:
+            expect(kb_per_frame < MAX_KB_PER_FRAME).to_equal(true)
+        else:
+            print "[ide-retained] capacity growth not asserted: no array capacity counter off the JIT"

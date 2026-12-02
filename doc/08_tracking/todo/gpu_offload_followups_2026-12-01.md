@@ -14,6 +14,19 @@ GPU frame memory per frame: GPU lanes still grow host RSS per frame at large siz
 
 Record: `doc/08_tracking/bug/web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md`.
 
+IDE frame, software lane included (2026-12-03, seed a02ac5ab): 154 MB of array
+capacity per released 3840x2160 frame was three things. (1) The SFNT run cache
+held 64 runs and an IDE frame draws 8 + 2 per visible line (~180 at 4K), so
+every run was rasterized again every frame and the JIT kept what each miss
+allocated; the cache now holds 256. (2) `emu_draw_image_blend` kept its region
+read and its blend result per text run on the software core; both are released.
+(3) `ide_render_gui_frame` builds an engine per frame and the JIT keeps the
+dead engine's framebuffer (row 611); `IdeGuiFrameEngine` retains one engine
+per window and the native IDE host uses it. After: 0.5 MB per frame retained,
+65 MB per frame one-shot (row 611's share). Still open: a scene that scrolls
+past 256 distinct runs leaks per evicted run, and GPU lanes were not measured.
+Spec: `test/05_perf/gui/ide_retained_engine_frame_leak_spec.spl`.
+
 ## 512
 
 CUDA context creation fails intermittently on the shared GB10 inside specs (1 of 2 runs, old and new seed); specs report not exercised instead of passing. Owner lane: work/cuda-context-reliability-20261201
