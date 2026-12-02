@@ -99,43 +99,6 @@ fn pe_align_up(value: i64, alignment: i64) -> i64:
     if alignment <= 0: return value
     ((value + alignment - 1) / alignment) * alignment
 
-fn _pe_put_u8(bytes: [u8], value: i64) -> [u8]: bytes.push((value & 0xff) as u8)
-
-fn _pe_put_u16(bytes: [u8], value: i64) -> [u8]:
-    _pe_put_u8(_pe_put_u8(bytes, value), value >> 8)
-
-fn _pe_put_u32(bytes: [u8], value: i64) -> [u8]:
-    var result = bytes
-    var shift: i64 = 0
-    while shift < 32:
-        result = _pe_put_u8(result, value >> shift)
-        shift = shift + 8
-    result
-
-fn _pe_put_u64(bytes: [u8], value: i64) -> [u8]:
-    var result = bytes
-    var shift: i64 = 0
-    while shift < 64:
-        result = _pe_put_u8(result, value >> shift)
-        shift = shift + 8
-    result
-
-fn _pe_put_name(bytes: [u8], name: text) -> Result<[u8], text>:
-    if name.len() == 0 or name.len() > 8: return Err("PE section name must contain 1..8 bytes")
-    var result = bytes
-    var i: i64 = 0
-    while i < 8:
-        val value = if i < name.byte_len(): name.byte_at(i) else: 0
-        result = _pe_put_u8(result, value)
-        i = i + 1
-    Ok(result)
-
-fn _pe_pad_to(bytes: [u8], size: i64) -> Result<[u8], text>:
-    if bytes.len() > size: return Err("PE writer crossed planned offset {size}")
-    var result = bytes
-    while result.len() < size: result = result.push(0)
-    Ok(result)
-
 fn _pe_validate_sections(sections: [PeImageSection], entry_rva: i64,
         section_alignment: i64) -> Result<bool, text>:
     if sections.len() == 0: return Err("PE image requires at least one section")
@@ -309,94 +272,122 @@ fn pe_write_image_policy(sections: [PeImageSection], entry_rva: i64,
     if pe32:
         file_characteristics = file_characteristics | 0x0100
 
-    var output: [u8] = []
-    output = _pe_put_u16(output, 0x5a4d)
-    output = _pe_pad_to(output, 0x3c).unwrap()
-    output = _pe_put_u32(output, pe_offset)
-    output = _pe_pad_to(output, pe_offset).unwrap()
-    output = _pe_put_u32(output, 0x00004550)
+    val total_size = next_raw
+    var output: [u8] = [0u8; total_size]
+    output[0] = 0x4d as u8
+    output[1] = 0x5a as u8
+    output[0x3c] = (pe_offset & 0xff) as u8
+    output[0x3d] = ((pe_offset >> 8) & 0xff) as u8
+    output[0x3e] = ((pe_offset >> 16) & 0xff) as u8
+    output[0x3f] = ((pe_offset >> 24) & 0xff) as u8
+    var pos: i64 = pe_offset
+    val pe_sig: i64 = 0x00004550
+    for sh in [0, 8, 16, 24]:
+        output[pos] = ((pe_sig >> sh) & 0xff) as u8
+        pos = pos + 1
 
-    output = _pe_put_u16(output, machine)
-    output = _pe_put_u16(output, sections.len())
-    output = _pe_put_u32(output, 0)
-    output = _pe_put_u32(output, 0)
-    output = _pe_put_u32(output, 0)
-    output = _pe_put_u16(output, optional_header_size)
-    output = _pe_put_u16(output, file_characteristics)
+    output[pos] = (machine & 0xff) as u8
+    output[pos + 1] = ((machine >> 8) & 0xff) as u8
+    output[pos + 2] = (sections.len() & 0xff) as u8
+    output[pos + 3] = ((sections.len() >> 8) & 0xff) as u8
+    pos = pos + 16
+    output[pos] = (optional_header_size & 0xff) as u8
+    output[pos + 1] = ((optional_header_size >> 8) & 0xff) as u8
+    output[pos + 2] = (file_characteristics & 0xff) as u8
+    output[pos + 3] = ((file_characteristics >> 8) & 0xff) as u8
+    pos = pos + 4
 
-    output = _pe_put_u16(output, if pe32: 0x10b else: 0x20b)
-    output = _pe_put_u8(output, 0)
-    output = _pe_put_u8(output, 0)
-    output = _pe_put_u32(output, size_of_code)
-    output = _pe_put_u32(output, size_of_initialized_data)
-    output = _pe_put_u32(output, size_of_uninitialized_data)
-    output = _pe_put_u32(output, entry_rva)
-    output = _pe_put_u32(output, base_of_code)
+    val magic = if pe32: 0x10b else: 0x20b
+    output[pos] = (magic & 0xff) as u8
+    output[pos + 1] = ((magic >> 8) & 0xff) as u8
+    pos = pos + 4
+    val u32_hdr = [size_of_code, size_of_initialized_data, size_of_uninitialized_data, entry_rva, base_of_code]
+    for hv in u32_hdr:
+        for sh in [0, 8, 16, 24]:
+            output[pos] = ((hv >> sh) & 0xff) as u8
+            pos = pos + 1
     if pe32:
-        output = _pe_put_u32(output, _pe_base_of_data(sections))
-        output = _pe_put_u32(output, image_base)
+        for hv in [_pe_base_of_data(sections), image_base]:
+            for sh in [0, 8, 16, 24]:
+                output[pos] = ((hv >> sh) & 0xff) as u8
+                pos = pos + 1
     else:
-        output = _pe_put_u64(output, image_base)
-    output = _pe_put_u32(output, policy.section_alignment)
-    output = _pe_put_u32(output, policy.file_alignment)
-    output = _pe_put_u16(output, policy.os_version_major)
-    output = _pe_put_u16(output, policy.os_version_minor)
-    output = _pe_put_u16(output, policy.image_version_major)
-    output = _pe_put_u16(output, policy.image_version_minor)
-    output = _pe_put_u16(output, policy.subsystem_version_major)
-    output = _pe_put_u16(output, policy.subsystem_version_minor)
-    output = _pe_put_u32(output, 0)
-    output = _pe_put_u32(output, size_of_image)
-    output = _pe_put_u32(output, size_of_headers)
-    output = _pe_put_u32(output, 0)
-    output = _pe_put_u16(output, policy.subsystem)
-    output = _pe_put_u16(output, dll_characteristics)
+        for sh in [0, 8, 16, 24, 32, 40, 48, 56]:
+            output[pos] = ((image_base >> sh) & 0xff) as u8
+            pos = pos + 1
+    for hv in [policy.section_alignment, policy.file_alignment]:
+        for sh in [0, 8, 16, 24]:
+            output[pos] = ((hv >> sh) & 0xff) as u8
+            pos = pos + 1
+    for hv in [policy.os_version_major, policy.os_version_minor,
+            policy.image_version_major, policy.image_version_minor,
+            policy.subsystem_version_major, policy.subsystem_version_minor]:
+        output[pos] = (hv & 0xff) as u8
+        output[pos + 1] = ((hv >> 8) & 0xff) as u8
+        pos = pos + 2
+    pos = pos + 4
+    for hv in [size_of_image, size_of_headers, 0]:
+        for sh in [0, 8, 16, 24]:
+            output[pos] = ((hv >> sh) & 0xff) as u8
+            pos = pos + 1
+    output[pos] = (policy.subsystem & 0xff) as u8
+    output[pos + 1] = ((policy.subsystem >> 8) & 0xff) as u8
+    output[pos + 2] = (dll_characteristics & 0xff) as u8
+    output[pos + 3] = ((dll_characteristics >> 8) & 0xff) as u8
+    pos = pos + 4
+    val stack_heap = [policy.stack_reserve, policy.stack_commit, policy.heap_reserve, policy.heap_commit]
     if pe32:
-        output = _pe_put_u32(output, policy.stack_reserve)
-        output = _pe_put_u32(output, policy.stack_commit)
-        output = _pe_put_u32(output, policy.heap_reserve)
-        output = _pe_put_u32(output, policy.heap_commit)
+        for hv in stack_heap:
+            for sh in [0, 8, 16, 24]:
+                output[pos] = ((hv >> sh) & 0xff) as u8
+                pos = pos + 1
     else:
-        output = _pe_put_u64(output, policy.stack_reserve)
-        output = _pe_put_u64(output, policy.stack_commit)
-        output = _pe_put_u64(output, policy.heap_reserve)
-        output = _pe_put_u64(output, policy.heap_commit)
-    output = _pe_put_u32(output, 0)
-    output = _pe_put_u32(output, 16)
+        for hv in stack_heap:
+            for sh in [0, 8, 16, 24, 32, 40, 48, 56]:
+                output[pos] = ((hv >> sh) & 0xff) as u8
+                pos = pos + 1
+    pos = pos + 4
+    output[pos] = 16 as u8
+    pos = pos + 4
     var directory: i64 = 0
     while directory < 16:
         val data_directory = _pe_directory(sections, directory)
-        output = _pe_put_u32(output, data_directory.0)
-        output = _pe_put_u32(output, data_directory.1)
+        for hv in [data_directory.0, data_directory.1]:
+            for sh in [0, 8, 16, 24]:
+                output[pos] = ((hv >> sh) & 0xff) as u8
+                pos = pos + 1
         directory = directory + 1
 
     var section_index: i64 = 0
     while section_index < sections.len():
         val section = sections[section_index]
-        val named = _pe_put_name(output, section.name)
-        if named.is_err(): return Err(named.unwrap_err())
-        output = named.unwrap()
-        output = _pe_put_u32(output, section.virtual_size)
-        output = _pe_put_u32(output, section.virtual_address)
-        output = _pe_put_u32(output, pe_align_up(section.data.len(), policy.file_alignment))
-        output = _pe_put_u32(output, raw_pointers[section_index])
-        output = _pe_put_u32(output, 0)
-        output = _pe_put_u32(output, 0)
-        output = _pe_put_u16(output, 0)
-        output = _pe_put_u16(output, 0)
-        output = _pe_put_u32(output, section.characteristics)
+        if section.name.byte_len() == 0 or section.name.byte_len() > 8:
+            return Err("PE section name must contain 1..8 bytes")
+        var ni: i64 = 0
+        while ni < section.name.byte_len():
+            output[pos + ni] = section.name.byte_at(ni) as u8
+            ni = ni + 1
+        pos = pos + 8
+        val sec_vals = [section.virtual_size, section.virtual_address,
+            pe_align_up(section.data.len(), policy.file_alignment),
+            raw_pointers[section_index], 0, 0, 0, section.characteristics]
+        for hv in sec_vals:
+            for sh in [0, 8, 16, 24]:
+                output[pos] = ((hv >> sh) & 0xff) as u8
+                pos = pos + 1
         section_index = section_index + 1
 
-    output = _pe_pad_to(output, size_of_headers).unwrap()
     section_index = 0
     while section_index < sections.len():
-        if raw_pointers[section_index] == 0:
+        val raw_ptr = raw_pointers[section_index]
+        if raw_ptr == 0:
             section_index = section_index + 1
             continue
-        output = _pe_pad_to(output, raw_pointers[section_index]).unwrap()
-        for b in sections[section_index].data: output = output.push(b)
-        output = _pe_pad_to(output, raw_pointers[section_index] +
-            pe_align_up(sections[section_index].data.len(), policy.file_alignment)).unwrap()
+        val sec_data = sections[section_index].data
+        var bi: i64 = 0
+        while bi < sec_data.len():
+            output[raw_ptr + bi] = sec_data[bi]
+            bi = bi + 1
         section_index = section_index + 1
     Ok(output)
 

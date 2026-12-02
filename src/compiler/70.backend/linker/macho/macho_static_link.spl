@@ -33,22 +33,55 @@ fn macho_static_link(objects: [[u8]], archives: [[u8]], entry: text, target: Rel
     for archive in archives:
         val parsed = macho_archive_inputs(archive)?
         for member in parsed: members.push(member)
-    var selected: [bool] = []
-    for member in members: selected.push(false)
+    var selected: [bool] = [false; members.len()]
+    var def_to_members: {text: [i64]} = {}
+    var mi: i64 = 0
+    while mi < members.len():
+        for symbol in members[mi].object.symbols:
+            if (symbol.n_type & 0xe0) == 0 and (symbol.n_type & 1) != 0 and
+                    ((symbol.n_type & 14) != 0 or symbol.n_value != 0) and symbol.name != "":
+                if def_to_members.has(symbol.name):
+                    var bucket = def_to_members[symbol.name]
+                    bucket.push(mi)
+                    def_to_members[symbol.name] = bucket
+                else:
+                    def_to_members[symbol.name] = [mi]
+        mi = mi + 1
+    var known_defined: {text: bool} = {}
+    for input in inputs:
+        for symbol in input.object.symbols:
+            if (symbol.n_type & 0xe0) == 0 and (symbol.n_type & 1) != 0 and symbol.name != "":
+                if (symbol.n_type & 14) != 0 or symbol.n_value != 0:
+                    known_defined[symbol.name] = true
+    var unresolved = macho_unresolved(inputs, entry)?
+    var def_cursor: {text: i64} = {}
     var changed = true
-    while changed:
+    while changed and unresolved.len() > 0:
         changed = false
-        val unresolved = macho_unresolved(inputs, entry)?
-        index = 0
-        while index < members.len():
-            if not selected[index] and macho_member_needed(members[index], unresolved):
-                # Select one member then recompute needs; duplicate archive
-                # definitions must not all enter because a stale need survived.
-                inputs.push(members[index])
-                selected[index] = true
-                changed = true
-                break
-            index = index + 1
+        var best_idx: i64 = members.len()
+        for sym_name in unresolved.keys():
+            if def_to_members.has(sym_name):
+                val cand_list = def_to_members[sym_name]
+                var ci: i64 = if def_cursor.has(sym_name): def_cursor[sym_name] else: 0
+                while ci < cand_list.len() and selected[cand_list[ci]]:
+                    ci = ci + 1
+                def_cursor[sym_name] = ci
+                if ci < cand_list.len() and cand_list[ci] < best_idx:
+                    best_idx = cand_list[ci]
+        if best_idx < members.len():
+            val chosen_member = members[best_idx]
+            inputs.push(chosen_member)
+            selected[best_idx] = true
+            changed = true
+            for symbol in chosen_member.object.symbols:
+                if (symbol.n_type & 0xe0) == 0 and (symbol.n_type & 1) != 0 and symbol.name != "":
+                    if (symbol.n_type & 14) != 0 or symbol.n_value != 0:
+                        known_defined[symbol.name] = true
+                        if unresolved.has(symbol.name):
+                            unresolved.remove(symbol.name)
+                    elif (symbol.n_type & 15) == 1 and symbol.n_value == 0 and
+                            (symbol.n_desc & 0x40) == 0 and not known_defined.has(symbol.name):
+                        unresolved[symbol.name] = true
     for input in inputs:
         if input.object.header.filetype != 1: return Err("{input.name}: expected MH_OBJECT")
         if input.object.header.cputype != cpu: return Err("{input.name}: Mach-O CPU does not match target")
@@ -76,11 +109,7 @@ fn macho_static_link(objects: [[u8]], archives: [[u8]], entry: text, target: Rel
             ordinal = ordinal + 1
     if not executable: return Err("entry symbol {entry} is not in executable section bytes")
     if cpu == 0x0100000c and address % 4 != 0: return Err("ARM64 entry is not instruction aligned")
-    var bytes: [u8] = []
-    index = 0
-    while index < layout.size:
-        bytes.push(0u8)
-        index = index + 1
+    var bytes: [u8] = [0u8; layout.size]
     for placement in layout.placements:
         if not placement.zerofill:
             var byte: i64 = 0
