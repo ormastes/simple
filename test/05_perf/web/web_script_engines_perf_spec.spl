@@ -34,8 +34,15 @@ use std.gc_async_mut.web.browser_session_runtime.*
 use std.gc_async_mut.web.browser_session_loading.*
 use std.js.engine.js_error.{JsLogger, LogLevel}
 use std.js.engine.parser.{JsParser}
+use std.js.types.js_types.{JsValue}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn _js_fn_entries(interp: JsInterpreter, name: text) -> i64:
+    match interp.lookup_global_value(name):
+        Some(JsValue.Function(fid)):
+            interp.jir_state.coordinator.native_entry_count(fid * 2) + interp.jir_state.coordinator.native_entry_count(fid * 2 + 1)
+        _: -1
 
 fn _perf_route_for(session: BrowserSession, id_val: text) -> DomNodeRoute:
     val gen = session.document_generation()
@@ -144,14 +151,30 @@ describe "Web Script Engines Native AgentScript & Performance":
         val _ = interp.execute(JsParser.new(js_setup, logger).parse_program().unwrap())
         val call_prog = JsParser.new(js_call, logger).parse_program().unwrap()
         val _ = interp.execute(call_prog)
+        val js_calls_before = interp.jir_state.coordinator.jit_native_calls
+        val js_deopts_before = interp.jir_state.coordinator.jit_deopt_count
+        val pre_loop = _js_fn_entries(interp, "loop200k")
+        val pre_call = _js_fn_entries(interp, "call50k")
+        val pre_fib = _js_fn_entries(interp, "fib")
+        val pre_b1 = _js_fn_entries(interp, "b1")
+        val pre_id = _js_fn_entries(interp, "id200k")
         val t_js_warm0 = time_now_unix_micros()
         val js_res = interp.execute(call_prog)
         val dt_js_warm = time_now_unix_micros() - t_js_warm0
         expect(js_res.is_ok()).to_equal(true)
         expect(js_to_string(interp.lookup_global_value("r").unwrap())).to_equal("19999900000:50000:6765:11996:19999900000")
         expect(interp.jir_state.coordinator.jit_compiled_count > 0).to_equal(true)
-        expect(interp.jir_state.coordinator.jit_native_calls > 0).to_equal(true)
+        expect(interp.jir_state.coordinator.jit_native_calls > js_calls_before).to_equal(true)
+        expect(interp.jir_state.coordinator.jit_deopt_count).to_equal(js_deopts_before)
+        expect(interp.jir_state.coordinator.jit_deopt_count).to_equal(0)
+        expect(_js_fn_entries(interp, "loop200k") > pre_loop and pre_loop > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "call50k") > pre_call and pre_call > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "fib") > pre_fib and pre_fib > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "b1") > pre_b1 and pre_b1 > 0).to_equal(true)
+        expect(_js_fn_entries(interp, "id200k") > pre_id and pre_id > 0).to_equal(true)
         expect(dt_js_warm < 2000000).to_equal(true)
+        var close_interp = interp
+        close_interp.close()
 
         step("Verify warm shared JIR native execution on Page-Simple loop200k, call50k, fib(20), b1(4000), and id200k")
         val dom = html_tree_builder_build("<html><body><div id='a'>0</div></body></html>")
@@ -170,11 +193,26 @@ describe "Web Script Engines Native AgentScript & Performance":
         expect(vm.execute(ss_setup)).to_equal(true)
         expect(vm.execute(ss_call)).to_equal(true)
         vm.logs = []
+        val ss_calls_before = vm.store.jir_state.coordinator.jit_native_calls
+        val ss_deopts_before = vm.store.jir_state.coordinator.jit_deopt_count
+        val ss_pre_loop = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["loop200k"] * 2)
+        val ss_pre_call = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["call50k"] * 2)
+        val ss_pre_fib = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["fib"] * 2)
+        val ss_pre_b1 = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["b1"] * 2)
+        val ss_pre_id = vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["id200k"] * 2)
         val t_ss_warm0 = time_now_unix_micros()
         val ss_ok = vm.execute(ss_call)
         val dt_ss_warm = time_now_unix_micros() - t_ss_warm0
         expect(ss_ok).to_equal(true)
         expect(vm.logs).to_equal(["19999900000:50000:6765:11996:19999900000"])
         expect(vm.store.jir_state.coordinator.jit_compiled_count > 0).to_equal(true)
-        expect(vm.store.jir_state.coordinator.jit_native_calls > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.jit_native_calls > ss_calls_before).to_equal(true)
+        expect(vm.store.jir_state.coordinator.jit_deopt_count).to_equal(ss_deopts_before)
+        expect(vm.store.jir_state.coordinator.jit_deopt_count).to_equal(0)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["loop200k"] * 2) > ss_pre_loop and ss_pre_loop > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["call50k"] * 2) > ss_pre_call and ss_pre_call > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["fib"] * 2) > ss_pre_fib and ss_pre_fib > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["b1"] * 2) > ss_pre_b1 and ss_pre_b1 > 0).to_equal(true)
+        expect(vm.store.jir_state.coordinator.native_entry_count(vm.store.fn_index["id200k"] * 2) > ss_pre_id and ss_pre_id > 0).to_equal(true)
         expect(dt_ss_warm < 2000000).to_equal(true)
+        vm.close()

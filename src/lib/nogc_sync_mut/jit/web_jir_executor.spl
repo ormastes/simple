@@ -22,11 +22,16 @@ use std.common.exec_contract.profile_key.{
 }
 use std.common.exec_contract.jir_v1.{
     JirModule, JirFunction, JirLimits, JirImport, JirSignature,
-    jir_limits_hard, jir_call_descriptor
+    jir_limits_hard, jir_call_descriptor, jir_validate_with_imports,
+    jir_encode_with_imports, jir_encode_limits, jir_error_text
 }
 use std.jit.sandboxed_jit.{SandboxedJitModule}
 
 pub val WEB_JIR_TRAP_DEOPT: i64 = 10
+pub val WEB_JIR_MAX_MODULES: i64 = 64
+pub val WEB_JIR_MAX_FUNCTIONS: i64 = 256
+pub val WEB_JIR_MAX_ENCODED_BYTES: i64 = 524288
+pub val WEB_JIR_MAX_REGS: i64 = 512
 
 pub enum WebJirCallKind:
     Ok
@@ -67,6 +72,10 @@ pub class WebSharedJitCoordinator:
     fn_to_reg: [i64]        # direct array map fn_id -> index in regs (-1 if unregistered)
     next_module_id: i64
     context_epoch: i64
+    compiled_modules: i64
+    compiled_functions: i64
+    compiled_bytes: i64
+    closed: bool
     jit_compiled_count: i64
     jit_native_calls: i64
     jit_deopt_count: i64
@@ -84,6 +93,10 @@ pub class WebSharedJitCoordinator:
             fn_to_reg: [],
             next_module_id: 1,
             context_epoch: 1,
+            compiled_modules: 0,
+            compiled_functions: 0,
+            compiled_bytes: 0,
+            closed: false,
             jit_compiled_count: 0,
             jit_native_calls: 0,
             jit_deopt_count: 0,
@@ -129,10 +142,12 @@ pub class WebSharedJitCoordinator:
 
     @allow(primitive_api) # reason: registers an engine-internal function id and content digest into HotspotService
     me register_fn(fn_id: i64, name: text, content_hash: u64, param_count: i64, has_loops: bool, ast_node_count: i64):
-        if fn_id < 0:
+        if self.closed or fn_id < 0 or fn_id >= 100000:
             return
         self._ensure_fn_slot(fn_id)
         if self.fn_to_reg[fn_id] >= 0:
+            return
+        if self.regs.len() >= WEB_JIR_MAX_REGS:
             return
         var p_kinds: [AbiValueKind] = []
         var pi = 0
@@ -230,7 +245,12 @@ pub class WebSharedJitCoordinator:
             self.regs[reg_idx] = reg
             self.hotspot.invalidate(reg.key, reason)
 
-    @allow(primitive_api) # reason: compiles a multi-entry JirModule into one fuelled SandboxedJitModule and publishes all entrypoints
+    me _reject_uncompiled(entry_fn_ids: [i64], reason: text):
+        for fn_id in entry_fn_ids:
+            if not self.is_compiled(fn_id):
+                self.mark_rejected(fn_id, reason)
+
+    @allow(primitive_api) # reason: compiles a multi-entry JirModule into the coordinator's single fuelled SandboxedJitModule and publishes all entrypoints
     me compile_and_publish(
         entry_fn_ids: [i64],
         entry_module_indices: [i64],
@@ -239,23 +259,48 @@ pub class WebSharedJitCoordinator:
         steps_budget: i64,
         task_micros: i64
     ) -> bool:
-        if entry_fn_ids.len() == 0 or entry_fn_ids.len() != entry_module_indices.len():
+        if self.closed or entry_fn_ids.len() == 0 or entry_fn_ids.len() != entry_module_indices.len():
             return false
+        if self.compiled_modules >= WEB_JIR_MAX_MODULES or self.compiled_functions + module.functions.len() > WEB_JIR_MAX_FUNCTIONS:
+            self._reject_uncompiled(entry_fn_ids, "jit-module-budget-exhausted")
+            return false
+        val limits = jir_limits_hard()
+        val vcode = jir_validate_with_imports(module, [], limits)
+        if vcode != 0:
+            val verr = jir_error_text(vcode)
+            self._reject_uncompiled(entry_fn_ids, verr)
+            return false
+        val ir_bytes = jir_encode_with_imports(module, [])
+        if self.compiled_bytes + ir_bytes.len() > WEB_JIR_MAX_ENCODED_BYTES:
+            self._reject_uncompiled(entry_fn_ids, "jit-byte-budget-exhausted")
+            return false
+        val limits_blob = jir_encode_limits(limits)
         val module_id = self.next_module_id
         self.next_module_id = self.next_module_id + 1
         val safe_steps = if steps_budget > 0: steps_budget else: 1000000
-        val sb = SandboxedJitModule.compile_jir_module(
-            "", module_id, module, [], jir_limits_hard(),
-            safe_steps, task_micros, 0
-        )
-        if not sb.is_ready():
-            val err = sb.last_error()
-            for fn_id in entry_fn_ids:
-                self.mark_rejected(fn_id, err)
-            return false
+        if self.sandboxes.len() == 0:
+            val sb = SandboxedJitModule.compile_jir(
+                "", module_id, ir_bytes, limits_blob, safe_steps, task_micros, 0
+            )
+            if not sb.is_ready():
+                val err = sb.last_error()
+                self._reject_uncompiled(entry_fn_ids, err)
+                return false
+            self.sandboxes.push(sb)
+        else:
+            val sb = self.sandboxes[0]
+            if not sb.is_ready():
+                self._reject_uncompiled(entry_fn_ids, "sandbox-not-ready")
+                return false
+            val err = sb.compile_more_jir(module_id, ir_bytes, limits_blob)
+            if err != "":
+                self._reject_uncompiled(entry_fn_ids, err)
+                return false
 
-        val sb_slot = self.sandboxes.len()
-        self.sandboxes.push(sb)
+        self.compiled_modules = self.compiled_modules + 1
+        self.compiled_functions = self.compiled_functions + module.functions.len()
+        self.compiled_bytes = self.compiled_bytes + ir_bytes.len()
+        val sb_slot = 0
         var i = 0
         while i < entry_fn_ids.len():
             val fn_id = entry_fn_ids[i]
@@ -285,7 +330,10 @@ pub class WebSharedJitCoordinator:
 
     @allow(primitive_api) # reason: executes a compiled JIR function under the caller's live step/microsecond budget
     me call_fn(fn_id: i64, raw_args: [i64], steps_remaining: i64, task_micros: i64) -> WebJirCallResult:
-        if steps_remaining <= 0:
+        if self.closed or steps_remaining <= 0:
+            if self.closed:
+                self.jit_fallback_count = self.jit_fallback_count + 1
+                return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: 0, detail: "closed")
             return WebJirCallResult(
                 kind: WebJirCallKind.StepLimit,
                 raw_value: 0,
@@ -324,6 +372,14 @@ pub class WebSharedJitCoordinator:
             return WebJirCallResult(kind: WebJirCallKind.Ok, raw_value: res[1], steps_used: used, detail: "")
 
         val err = sb.last_error()
+        # Distinguish JIR traps ("jir trap <n>", e.g. TRAP_INT_OVERFLOW = 2)
+        # from sandbox deadline status == 2 before checking status codes.
+        if err.starts_with("jir trap "):
+            if status == WEB_JIR_TRAP_DEOPT or err == "jir trap 10":
+                self.jit_deopt_count = self.jit_deopt_count + 1
+                return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: used, detail: "deopt")
+            self.jit_fallback_count = self.jit_fallback_count + 1
+            return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: used, detail: err)
         if status == 1 and err.contains("step limit"):
             return WebJirCallResult(kind: WebJirCallKind.StepLimit, raw_value: 0, steps_used: used, detail: err)
         if status == 2 and err.contains("deadline"):
@@ -332,7 +388,7 @@ pub class WebSharedJitCoordinator:
             return WebJirCallResult(kind: WebJirCallKind.MemoryLimit, raw_value: 0, steps_used: used, detail: err)
         if status == 5 and err.contains("stack overflow"):
             return WebJirCallResult(kind: WebJirCallKind.StackOverflow, raw_value: 0, steps_used: used, detail: err)
-        if status == WEB_JIR_TRAP_DEOPT or err.contains("jir trap 10"):
+        if status == WEB_JIR_TRAP_DEOPT:
             self.jit_deopt_count = self.jit_deopt_count + 1
             return WebJirCallResult(kind: WebJirCallKind.Fallback, raw_value: 0, steps_used: used, detail: "deopt")
 
@@ -341,7 +397,7 @@ pub class WebSharedJitCoordinator:
 
     @allow(primitive_api) # reason: reads native entry count recorded by compiled JIR prologue for internal function id
     fn native_entry_count(fn_id: i64) -> i64:
-        if fn_id < 0 or fn_id >= self.fn_to_reg.len():
+        if self.closed or fn_id < 0 or fn_id >= self.fn_to_reg.len():
             return 0
         val reg_idx = self.fn_to_reg[fn_id]
         if reg_idx < 0:
@@ -354,6 +410,9 @@ pub class WebSharedJitCoordinator:
         sb.entry_count(unit.module_id, unit.fn_index)
 
     me close():
+        if self.closed:
+            return
+        self.closed = true
         for sb in self.sandboxes:
             var m = sb
             m.close()

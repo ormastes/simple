@@ -4,13 +4,15 @@
 use std.spec.*
 use std.js.engine.js_error.{JsLogger, LogLevel}
 use std.js.engine.parser.{JsParser}
+use std.js.types.js_types.{JsValue}
 use std.js.engine.interpreter_types.{js_to_string}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_exec.*
+use std.jit.web_jir_executor.{WEB_JIR_MAX_MODULES}
 
 fn _run_js(source: text, enable_jit: bool, step_budget: i64) -> (text, i64, i64, i64, i64, i64):
     val logger = JsLogger.new("js-shared-jir-spec", LogLevel.Error)
-    val interp = JsInterpreter.new(logger)
+    var interp = JsInterpreter.new(logger)
     if step_budget > 0:
         interp.execution_step_budget = step_budget
     if not enable_jit:
@@ -30,17 +32,21 @@ fn _run_js(source: text, enable_jit: bool, step_budget: i64) -> (text, i64, i64,
                         total_native_entries = total_native_entries + interp.jir_state.coordinator.native_entry_count(fid * 2)
                         total_native_entries = total_native_entries + interp.jir_state.coordinator.native_entry_count(fid * 2 + 1)
                         fid = fid + 1
-                    return (
-                        out,
-                        interp.jir_state.coordinator.jit_compiled_count,
-                        interp.jir_state.coordinator.jit_native_calls,
-                        total_native_entries,
-                        interp.jir_state.coordinator.jit_deopt_count,
-                        interp.execution_steps_remaining
-                    )
+                    val comp_cnt = interp.jir_state.coordinator.jit_compiled_count
+                    val call_cnt = interp.jir_state.coordinator.jit_native_calls
+                    val deopt_cnt = interp.jir_state.coordinator.jit_deopt_count
+                    val rem_steps = interp.execution_steps_remaining
+                    interp.close()
+                    return (out, comp_cnt, call_cnt, total_native_entries, deopt_cnt, rem_steps)
                 Err(e):
-                    return ("ERR:{e.message}", interp.jir_state.coordinator.jit_compiled_count, interp.jir_state.coordinator.jit_native_calls, 0, interp.jir_state.coordinator.jit_deopt_count, interp.execution_steps_remaining)
+                    val comp_cnt = interp.jir_state.coordinator.jit_compiled_count
+                    val call_cnt = interp.jir_state.coordinator.jit_native_calls
+                    val deopt_cnt = interp.jir_state.coordinator.jit_deopt_count
+                    val rem_steps = interp.execution_steps_remaining
+                    interp.close()
+                    return ("ERR:{e.message}", comp_cnt, call_cnt, 0, deopt_cnt, rem_steps)
         Err(e):
+            interp.close()
             return ("PARSE:{e.message}", 0, 0, 0, 0, 0)
 
 fn _expect_jir_parity(source: text, expected: text, expect_compiled: bool):
@@ -103,9 +109,9 @@ describe "JS bytecode -> shared JIR v1 parity and fail-closed gates":
         expect(jir_comp > 0).to_equal(true)
         expect(jir_deopt > 0).to_equal(true)
 
-    it "invalidates compiled callers when a global sibling callee is rebound":
+    it "invalidates compiled callers when a global sibling callee is rebound and re-promotes hot rebound execution":
         val logger = JsLogger.new("js-jir-rebind", LogLevel.Error)
-        val interp = JsInterpreter.new(logger)
+        var interp = JsInterpreter.new(logger)
         val src1 = "function helper(x) { return x + 1; } function run(n) { var s = 0; for (var i = 0; i < n; i++) { s = helper(s); } return s; } var r1 = run(10);"
         match JsParser.new(src1, logger).parse_program():
             Ok(stmts1):
@@ -113,13 +119,60 @@ describe "JS bytecode -> shared JIR v1 parity and fail-closed gates":
                 expect(js_to_string(interp.lookup_global_value("r1").unwrap())).to_equal("10")
             Err(e):
                 expect("parse1: {e.message}").to_equal("")
-        val src2 = "helper = function(x) { return x + 3; }; var r2 = run(10);"
+        var run_fid = -1
+        match interp.lookup_global_value("run"):
+            Some(JsValue.Function(fid)): run_fid = fid
+            _: run_fid = -1
+        expect(run_fid >= 0).to_equal(true)
+        val entries_before = interp.jir_state.coordinator.native_entry_count(run_fid * 2) + interp.jir_state.coordinator.native_entry_count(run_fid * 2 + 1)
+        expect(entries_before > 0).to_equal(true)
+        val src2 = "helper = function(x) { return x + 3; }; var r2 = 0; for (var k = 0; k < 12; k++) { r2 = run(10); }"
         match JsParser.new(src2, logger).parse_program():
             Ok(stmts2):
                 expect(interp.execute(stmts2).is_ok()).to_equal(true)
                 expect(js_to_string(interp.lookup_global_value("r2").unwrap())).to_equal("30")
             Err(e):
                 expect("parse2: {e.message}").to_equal("")
+        val entries_after = interp.jir_state.coordinator.native_entry_count(run_fid * 2) + interp.jir_state.coordinator.native_entry_count(run_fid * 2 + 1)
+        expect(entries_after > 0).to_equal(true)
+        expect(interp.jir_state.coordinator.sandboxes.len() <= 1).to_equal(true)
+        interp.close()
+
+    it "matches bytecode on mixed NUM|BOOL CFG joins, strict boolean comparisons, and integer negative-zero traps":
+        # (a) Mixed NUM | BOOL branch join fails closed cleanly back to bytecode
+        val mixed_src = "function mix_jb(c, x) { var v = 1; if (c > 0) { v = x < 5; } return v ? 10 : 20; } var acc = 0; for (var i = 0; i < 12; i++) { acc += mix_jb(1, i); acc += mix_jb(0, i); } var r = '' + acc;"
+        val (bc_mix, _, _, _, _, _) = _run_js(mixed_src, false, 0)
+        val (jir_mix, _, _, _, _, _) = _run_js(mixed_src, true, 0)
+        expect(bc_mix).to_equal("310")
+        expect(jir_mix).to_equal(bc_mix)
+
+        # (b) JS_BC_LT_K_JMPF strict EQ3/NE3 against boolean constants vs numbers
+        val eq3_src = "function cmp_k(x) { var a = 0; if ((x < 5) === 1) { a += 100; } if ((x < 5) === 0) { a += 10; } if ((x < 5) === true) { a += 1; } if (x === true) { a += 1000; } return a; } var s = 0; for (var i = 0; i < 12; i++) { s += cmp_k(i); } var r = '' + s;"
+        val (bc_eq3, _, _, _, _, _) = _run_js(eq3_src, false, 0)
+        val (jir_eq3, _, _, _, _, _) = _run_js(eq3_src, true, 0)
+        expect(bc_eq3).to_equal("5")
+        expect(jir_eq3).to_equal(bc_eq3)
+
+        # (b2) Pure boolean strict equality in JIR LT_K_JMPF stays native
+        val bool_k_src = "function cmp_b(x) { if ((x < 5) === true) { return 7; } return 3; } var s = 0; for (var i = 0; i < 12; i++) { s += cmp_b(i); } var r = '' + s;"
+        _expect_jir_parity(bool_k_src, "56", true)
+
+        # (c) Integer (-5)*0 and (-4)%2 negative-zero parity via 1/f(...)
+        val mul_nz_src = "function mulz(a, b) { return a * b; } var s = ''; for (var i = 0; i < 12; i++) { s = '' + (1 / mulz(-5, 0)) + ':' + (1 / mulz(0, -5)); } var r = s;"
+        val (bc_mulz, _, _, _, _, _) = _run_js(mul_nz_src, false, 0)
+        val (jir_mulz, comp_mz, _, _, deopt_mz, _) = _run_js(mul_nz_src, true, 0)
+        expect(bc_mulz).to_equal("-Infinity:-Infinity")
+        expect(jir_mulz).to_equal(bc_mulz)
+        expect(comp_mz > 0).to_equal(true)
+        expect(deopt_mz > 0).to_equal(true)
+
+        val mod_nz_src = "function modz(a, b) { return a % b; } var s = ''; for (var i = 0; i < 12; i++) { s = '' + (1 / modz(-4, 2)); } var r = s;"
+        val (bc_modz, _, _, _, _, _) = _run_js(mod_nz_src, false, 0)
+        val (jir_modz, comp_md, _, _, deopt_md, _) = _run_js(mod_nz_src, true, 0)
+        expect(bc_modz).to_equal("-Infinity")
+        expect(jir_modz).to_equal(bc_modz)
+        expect(comp_md > 0).to_equal(true)
+        expect(deopt_md > 0).to_equal(true)
 
     it "enforces fail-closed step limits and catchable stack overflow in JIR execution":
         val (err_steps, comp_s, _, _, _, rem_s) = _run_js(
@@ -143,7 +196,7 @@ describe "JS bytecode -> shared JIR v1 parity and fail-closed gates":
         _expect_jir_parity(
             "function mix3(flag) { var x = false; if (flag > 0) { x = 5; } else { x = true; } return x + 1; } var acc = 0; for (var i = 0; i < 30; i++) { acc += mix3(1); } var r = acc + ':' + mix3(0);",
             "180:2",
-            true
+            false
         )
         _expect_jir_parity(
             "function pos(n) { return n > 0; } function callmix(flag) { var x = pos(flag); if (flag > 10) { x = 5; } else { x = pos(flag); } return x + 1; } var a = 0; for (var i = 0; i < 20; i++) { a += callmix(20); } var r = a + ':' + callmix(5) + ':' + callmix(-1);",
@@ -153,7 +206,7 @@ describe "JS bytecode -> shared JIR v1 parity and fail-closed gates":
         _expect_jir_parity(
             "function mixf2(flag) { var x = false; if (flag > 0) { x = 2.5; } else { x = true; } return x + 1.0; } var a = 0; for (var i = 0; i < 20; i++) { a += mixf2(1); } var r = a + ':' + mixf2(0);",
             "70:2",
-            true
+            false
         )
         _expect_jir_parity(
             "function nz(x) { return x * 0; } var a = 0; for (var i = 0; i < 10; i++) { a += nz(-5); } var r = a + ':' + (1 / nz(-5));",
@@ -170,3 +223,53 @@ describe "JS bytecode -> shared JIR v1 parity and fail-closed gates":
             "0:0",
             false
         )
+
+    it "handles aliased %= -0 traps, uninitialized dead hoisted var reads, 3-hop bool propagation, and budget refusal":
+        # P1: dst == rb in JS_BC_FAST_MOD (a %= b) preserves lr before -0 trap
+        val mod_assign_src = "function mod_assign(a, b) { a %= b; return a; } var r = ''; for (var i = 0; i < 12; i++) { var v = mod_assign(-4, 2); r = '' + Object.is(v, -0) + ':' + (1 / v === -Infinity); }"
+        val (bc_ma, _, _, _, _, _) = _run_js(mod_assign_src, false, 0)
+        val (jir_ma, comp_ma, _, _, deopt_ma, _) = _run_js(mod_assign_src, true, 0)
+        expect(bc_ma).to_equal("true:true")
+        expect(jir_ma).to_equal(bc_ma)
+        expect(comp_ma > 0).to_equal(true)
+        expect(deopt_ma > 0).to_equal(true)
+
+        # P2 #2: uninitialized dead hoisted var read stays undefined/NaN (not 0)
+        val dead_var_src = "function dead_hoist(n) { var y = x; var z = x + 1; if (n >= 0) { return '' + y + ':' + z; } var x = 0; return '' + x; } var r = ''; for (var i = 0; i < 12; i++) { r = dead_hoist(i); }"
+        _expect_jir_parity(dead_var_src, "undefined:NaN", false)
+
+        val dead_cmp_src = "function dead_cmp(n) { if (x < 5) { return 1; } if (n >= 0) { return 0; } var x = 0; return 2; } var s = 0; for (var i = 0; i < 12; i++) { s += dead_cmp(i); } var r = '' + s;"
+        _expect_jir_parity(dead_cmp_src, "0", false)
+
+        # P2 #3a: 3-hop return-type propagation A -> B -> C
+        val hop3_src = "function leaf_b(n) { return n > 0; } function mid_b(n) { return leaf_b(n); } function top_b(n) { return mid_b(n); } var out = ''; for (var i = 0; i < 12; i++) { out = '' + top_b(i) + ':' + top_b(0); } var r = out;"
+        _expect_jir_parity(hop3_src, "true:false", true)
+
+        # P2 #3b: budget refusal does not reject already-compiled sibling functions
+        val logger = JsLogger.new("js-jir-budget", LogLevel.Error)
+        var interp = JsInterpreter.new(logger)
+        val s1 = "function base_fn(x) { return x + 1; } var r1 = 0; for (var i = 0; i < 10; i++) { r1 += base_fn(i); }"
+        match JsParser.new(s1, logger).parse_program():
+            Ok(p1):
+                expect(interp.execute(p1).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r1").unwrap())).to_equal("55")
+            Err(e):
+                expect("parse1: {e.message}").to_equal("")
+        var base_fid = -1
+        match interp.lookup_global_value("base_fn"):
+            Some(JsValue.Function(fid)): base_fid = fid
+            _: base_fid = -1
+        expect(base_fid >= 0).to_equal(true)
+        expect(interp.jir_state.coordinator.is_compiled(base_fid * 2)).to_equal(true)
+
+        interp.jir_state.coordinator.compiled_modules = WEB_JIR_MAX_MODULES
+        val s2 = "function extra_fn(x) { return base_fn(x) + 2; } var r2 = 0; for (var k = 0; k < 10; k++) { r2 += extra_fn(k); }"
+        match JsParser.new(s2, logger).parse_program():
+            Ok(p2):
+                expect(interp.execute(p2).is_ok()).to_equal(true)
+                expect(js_to_string(interp.lookup_global_value("r2").unwrap())).to_equal("75")
+            Err(e):
+                expect("parse2: {e.message}").to_equal("")
+        expect(interp.jir_state.coordinator.is_compiled(base_fid * 2)).to_equal(true)
+        expect(interp.jir_state.coordinator.is_rejected(base_fid * 2)).to_equal(false)
+        interp.close()
