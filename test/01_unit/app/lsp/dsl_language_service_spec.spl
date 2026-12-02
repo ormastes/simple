@@ -10,9 +10,9 @@ use compiler.blocks.session_catalog.{SessionBlockCatalog, SessionCatalogBuilder,
 use compiler.blocks.sql_query_profile.{sql_query_profile}
 use compiler.blocks.language_service.{
     AnalysisCompletenessV1, LanguageSnapshotV1, SourcePositionIndexV1,
-    LanguageDomainAnalysisV1, LanguageDomainProviderV1, LanguageProviderSlotV1,
-    LanguageProviderRegistryV1, LanguageServiceSessionV1,
-    scan_domain_regions_v1
+    LanguageDiagnosticV1, LanguageDomainAnalysisV1, LanguageDomainProviderV1,
+    LanguageProviderSlotV1, LanguageProviderRegistryV1, LanguageServiceSessionV1,
+    has_potential_domain_region_v1, scan_domain_regions_v1
 }
 use compiler.blocks.sql_language_provider.{
     SQL_DOMAIN_ID_V1, SQL_PROFILE_ID_V1, sql_default_domain_spec_v1,
@@ -24,6 +24,9 @@ use compiler.frontend.core.region_kinds.{match_region_header_kind_v1}
 describe "M5 shared compiler and LSP language service":
     it "keeps domain providers lazy on domain-free source and loads SQL only on demand":
         step("Analyze ordinary Simple source with no domain regions")
+        expect(has_potential_domain_region_v1(SessionBlockCatalog.empty(1), default_language_registry_v1(), "plain.spl", "use std.spec.{{expect}}\nval s = \"hi {{x}}\"\n")).to_equal(false)
+        expect(has_potential_domain_region_v1(SessionBlockCatalog.empty(1), default_language_registry_v1(), "q.spl", "val q = sql{{ SELECT 1 }}\n")).to_equal(true)
+        expect(has_potential_domain_region_v1(SessionBlockCatalog.empty(1), default_language_registry_v1(), "q.sql", "SELECT 1")).to_equal(true)
         var session = default_language_session_v1(SessionBlockCatalog.empty(1))
         val plain_src = "fn add(a: i64, b: i64) -> i64:\n    a + b\n"
         val plain_snap = LanguageSnapshotV1.for_source("file:///plain.spl", "plain.spl", 1, plain_src, 1, 1, 1, "overlay", "")
@@ -88,6 +91,10 @@ describe "M5 shared compiler and LSP language service":
         expect(unclosed_res.completeness).to_equal(AnalysisCompletenessV1.Incomplete)
         expect(unclosed_res.is_authoritative_success()).to_equal(false)
         expect(unclosed_res.diagnostics.len()).to_be_greater_than(0)
+        val unclosed_toks = session.semantic_tokens_for(unclosed_snap, unclosed_src)
+        expect(unclosed_toks.completeness).to_equal(AnalysisCompletenessV1.Partial)
+        expect(unclosed_toks.handled_by_domain).to_equal(true)
+        expect(unclosed_toks.diagnostic != "").to_equal(true)
 
         step("Unterminated SQL string -> Incomplete with E1601 diagnostic")
         val bad_sql_src = "val q = db{ SELECT 'unclosed FROM users }"
@@ -135,11 +142,26 @@ describe "M5 shared compiler and LSP language service":
         var session = LanguageServiceSessionV1.create(SessionBlockCatalog.empty(1), default_language_registry_v1(), 2)
         val s1 = "val q = sql{ SELECT id FROM users WHERE age >= :min_age }\n"
         val snap1 = LanguageSnapshotV1.for_source("file:///a.spl", "a.spl", 1, s1, 1, 1, 1, "overlay", "")
-        val r1 = session.analyze_document(snap1, s1)
+        var r1 = session.analyze_document(snap1, s1)
         expect(r1.from_cache).to_equal(false)
-        val r1_cached = session.analyze_document(snap1, s1)
+        r1.diagnostics.push(LanguageDiagnosticV1(
+            file: "a.spl", line: 1, col: 1, end_line: 1, end_col: 1,
+            severity: 1, code: "E9999", message: "mutated caller copy",
+            source: "test", domain_id: "", region_alias: ""
+        ))
+        r1.dependencies.push("mutated.sql")
+        var r1_cached = session.analyze_document(snap1, s1)
         expect(r1_cached.from_cache).to_equal(true)
-        expect(session.cache_hit_count()).to_equal(1)
+        expect(r1_cached.diagnostics.len()).to_equal(0)
+        expect(r1_cached.dependencies.len()).to_equal(0)
+        r1_cached.diagnostics.push(LanguageDiagnosticV1(
+            file: "a.spl", line: 1, col: 1, end_line: 1, end_col: 1,
+            severity: 1, code: "E9998", message: "mutated cache hit copy",
+            source: "test", domain_id: "", region_alias: ""
+        ))
+        val r1_third = session.analyze_document(snap1, s1)
+        expect(r1_third.diagnostics.len()).to_equal(0)
+        expect(session.cache_hit_count()).to_equal(2)
 
         step("Verify extract preview extracts payload and parameters passively")
         val preview = session.extract_region_preview(snap1, s1, 0, 15, "queries/adults.sql")

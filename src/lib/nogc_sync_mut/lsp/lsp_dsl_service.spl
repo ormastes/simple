@@ -13,9 +13,10 @@ use compiler.blocks.language_service.{
     LanguageProviderRegistryV1, LanguageAnalysisResultV1,
     LanguageCompletionResultV1, LanguageHoverResultV1,
     LanguageSemanticTokensResultV1, LanguageExtractPreviewV1,
-    LanguageServiceSessionV1, is_external_dsl_file_v1
+    LanguageServiceSessionV1, is_external_dsl_file_v1,
+    has_potential_domain_region_v1
 }
-use compiler.blocks.sql_language_provider.{
+use lazy compiler.blocks.sql_language_provider.{
     sql_language_provider_slot_v1, default_language_registry_v1
 }
 use std.common.crypto.sha256.{sha256_text}
@@ -181,39 +182,70 @@ pub fn lsp_dsl_analyze_for_client_v1(
         ), false)
 
     val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
-    var result = session.analyze_document(snap, content)
+    val base_result = session.analyze_document(snap, content)
+
+    var out_diags: [LanguageDiagnosticV1] = []
+    for d in base_result.diagnostics:
+        out_diags.push(d)
+    var out_deps: [text] = []
+    for dep in base_result.dependencies:
+        out_deps.push(dep)
+    var out_completeness = base_result.completeness
+    var disk_ext_ok = true
 
     if not is_external_dsl_file_v1(file_path):
         for ext_ref in _extract_external_sql_refs(content):
             val (ext_ok, ext_content, ext_ver, ext_kind, ext_err) = lsp_dsl_read_source_for_client_v1(client_id, "", ext_ref)
-            if not result.dependencies.contains(ext_ref):
-                result.dependencies.push(ext_ref)
+            if not out_deps.contains(ext_ref):
+                out_deps.push(ext_ref)
             if not ext_ok:
-                result.diagnostics.push(LanguageDiagnosticV1(
+                out_diags.push(LanguageDiagnosticV1(
                     file: file_path, line: 1, col: 1, end_line: 1, end_col: 2,
                     severity: 1, code: "E1604",
                     message: "referenced external SQL source '" + ext_ref + "' unavailable: " + ext_err,
                     source: "simple-sql", domain_id: "simple.domain.sql", region_alias: "file"
                 ))
-                result.completeness = AnalysisCompletenessV1.Unavailable
+                if out_completeness != AnalysisCompletenessV1.Failed:
+                    out_completeness = AnalysisCompletenessV1.Unavailable
             else:
                 val ext_snap = lsp_dsl_snapshot_for_client_v1(client_id, "", ext_ref, ext_ver, ext_kind, ext_content)
                 val ext_res = session.analyze_document(ext_snap, ext_content)
                 for ed in ext_res.diagnostics:
-                    result.diagnostics.push(LanguageDiagnosticV1(
+                    out_diags.push(LanguageDiagnosticV1(
                         file: ext_ref, line: ed.line, col: ed.col,
                         end_line: ed.end_line, end_col: ed.end_col,
                         severity: ed.severity, code: ed.code,
                         message: ext_ref + ": " + ed.message,
                         source: ed.source, domain_id: ed.domain_id, region_alias: "file"
                     ))
-                if not ext_res.completeness.is_complete() and result.completeness.is_complete():
-                    result.completeness = ext_res.completeness
+                if not ext_res.completeness.is_complete():
+                    if ext_res.completeness == AnalysisCompletenessV1.Failed:
+                        out_completeness = AnalysisCompletenessV1.Failed
+                    elif ext_res.completeness == AnalysisCompletenessV1.Unavailable and out_completeness != AnalysisCompletenessV1.Failed:
+                        out_completeness = AnalysisCompletenessV1.Unavailable
+                    elif ext_res.completeness == AnalysisCompletenessV1.Incomplete and (out_completeness == AnalysisCompletenessV1.Complete or out_completeness == AnalysisCompletenessV1.Partial):
+                        out_completeness = AnalysisCompletenessV1.Incomplete
+                    elif ext_res.completeness == AnalysisCompletenessV1.Partial and out_completeness == AnalysisCompletenessV1.Complete:
+                        out_completeness = AnalysisCompletenessV1.Partial
+                if ext_kind == "disk":
+                    val (ext_ok2, ext_content2, _ev2, _ek2, _ee2) = lsp_dsl_read_source_for_client_v1(client_id, "", ext_ref)
+                    if not ext_ok2 or sha256_text(ext_content2) != ext_snap.content_digest:
+                        disk_ext_ok = false
 
+    val result = LanguageAnalysisResultV1(
+        snapshot: base_result.snapshot,
+        completeness: out_completeness,
+        diagnostics: out_diags,
+        warnings: base_result.warnings,
+        regions: base_result.regions,
+        normalized_payloads: base_result.normalized_payloads,
+        dependencies: out_deps,
+        from_cache: base_result.from_cache
+    )
     _LSP_DSL_SESSION = session
     val ov_after = lsp_document_overlay_generation_for_client_v1(client_id)
     val (cat_after, prov_after) = session.generations()
-    val current = (ov_before == ov_after and cat_before == cat_after and prov_before == prov_after)
+    val current = (disk_ext_ok and ov_before == ov_after and cat_before == cat_after and prov_before == prov_after)
     (result, current)
 
 @allow(primitive_api)  # formats LanguageDiagnosticV1 into LSP Diagnostic JSON
@@ -274,7 +306,11 @@ pub fn lsp_dsl_completion_response_for_client_v1(
         if is_external_dsl_file_v1(file_path):
             return (true, "external DSL source unavailable", true)
         return (false, "", false)
+    if not _LSP_DSL_SESSION_READY and not is_external_dsl_file_v1(file_path) and not has_potential_domain_region_v1(SessionBlockCatalog.empty(1), LanguageProviderRegistryV1.empty(1), file_path, content):
+        return (false, "", false)
     var session = _ensure_lsp_dsl_session()
+    if not has_potential_domain_region_v1(session.catalog, session.registry, file_path, content):
+        return (false, "", false)
     val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
     val res = session.completions_at(snap, content, line0, char0)
     _LSP_DSL_SESSION = session
@@ -300,7 +336,11 @@ pub fn lsp_dsl_hover_response_for_client_v1(
         if is_external_dsl_file_v1(file_path):
             return (true, "external DSL source unavailable", true)
         return (false, "", false)
+    if not _LSP_DSL_SESSION_READY and not is_external_dsl_file_v1(file_path) and not has_potential_domain_region_v1(SessionBlockCatalog.empty(1), LanguageProviderRegistryV1.empty(1), file_path, content):
+        return (false, "", false)
     var session = _ensure_lsp_dsl_session()
+    if not has_potential_domain_region_v1(session.catalog, session.registry, file_path, content):
+        return (false, "", false)
     val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
     val res = session.hover_at(snap, content, line0, char0)
     _LSP_DSL_SESSION = session
@@ -328,7 +368,11 @@ pub fn lsp_dsl_semantic_tokens_response_for_client_v1(
         if is_external_dsl_file_v1(file_path):
             return (true, "external DSL source unavailable", true)
         return (false, "", false)
+    if not _LSP_DSL_SESSION_READY and not is_external_dsl_file_v1(file_path) and not has_potential_domain_region_v1(SessionBlockCatalog.empty(1), LanguageProviderRegistryV1.empty(1), file_path, content):
+        return (false, "", false)
     var session = _ensure_lsp_dsl_session()
+    if not has_potential_domain_region_v1(session.catalog, session.registry, file_path, content):
+        return (false, "", false)
     val snap = lsp_dsl_snapshot_for_client_v1(client_id, uri, file_path, doc_ver, src_kind, content)
     val res = session.semantic_tokens_for(snap, content)
     _LSP_DSL_SESSION = session

@@ -65,7 +65,7 @@ use std.nogc_sync_mut.lsp.lsp_visibility_provider_v1.{
 use std.nogc_sync_mut.lsp.lsp_query_command.{lsp_fast_query_command_v1, lsp_code_query_command_v1,
     lsp_heavy_query_command_v1, lsp_visibility_query_command_v1, lsp_run_query_command_v1, LspQueryCommandV1}
 use compiler.blocks.language_service.{AnalysisCompletenessV1, LanguageAnalysisResultV1, is_external_dsl_file_v1}
-use std.nogc_sync_mut.lsp.lsp_dsl_service.{
+use lazy std.nogc_sync_mut.lsp.lsp_dsl_service.{
     lsp_dsl_invalidate_uri_v1,
     lsp_dsl_analyze_for_client_v1,
     lsp_dsl_diagnostic_to_json_v1,
@@ -505,7 +505,9 @@ pub fn lsp_diagnostics_source_is_current_v1(source: LspDiagnosticsSourceV1) -> b
     val snap = snapshot.unwrap()
     snap.version == source.version and snap.lifetime_generation == source.generation
 
-fn _batch_from_dsl_analysis_v1(
+# reason: converts shared DSL analysis result and currency flag into canonical LspCheckBatchV1
+@allow(primitive_api)
+pub fn lsp_batch_from_dsl_analysis_v1(
     analysis: LanguageAnalysisResultV1,
     current: bool,
     file_path: text
@@ -554,6 +556,20 @@ fn _batch_from_dsl_analysis_v1(
             target: file_path,
             policy_digest: "default"
         )
+    if analysis.completeness == AnalysisCompletenessV1.Partial:
+        val reason = if analysis.diagnostics.len() > 0: analysis.diagnostics[0].message else: "partial domain analysis"
+        return LspCheckBatchV1(
+            items: items,
+            index: DiagnosticActionIndex.new(),
+            ids: [],
+            valid: false,
+            status: "partial",
+            incomplete_reason: reason,
+            source_hash: analysis.snapshot.content_digest,
+            scope: "document",
+            target: file_path,
+            policy_digest: "default"
+        )
     if analysis.completeness == AnalysisCompletenessV1.Incomplete and items.len() == 0:
         return LspCheckBatchV1(
             items: [],
@@ -586,12 +602,46 @@ fn _batch_contains_message(items: [text], msg: text) -> bool:
             return true
     false
 
+# reason: merges DSL region analysis and completeness status into an existing LspCheckBatchV1 without masking Partial/Failed/Unavailable
+@allow(primitive_api)
+pub fn lsp_merge_dsl_batch_v1(
+    batch_in: LspCheckBatchV1,
+    dsl_res: LanguageAnalysisResultV1,
+    dsl_current: bool
+) -> LspCheckBatchV1:
+    var batch = batch_in
+    if dsl_res.regions.len() > 0 or dsl_res.dependencies.len() > 0 or dsl_res.diagnostics.len() > 0:
+        for dd in dsl_res.diagnostics:
+            if (dd.domain_id != "" or dd.region_alias != "") and not _batch_contains_message(batch.items, dd.message):
+                batch.items.push(lsp_dsl_diagnostic_to_json_v1(dd))
+    if dsl_res.completeness == AnalysisCompletenessV1.Unavailable:
+        batch.valid = false
+        batch.status = "unavailable"
+        batch.incomplete_reason = if dsl_res.diagnostics.len() > 0: dsl_res.diagnostics[0].message else: "domain provider unavailable"
+    elif dsl_res.completeness == AnalysisCompletenessV1.Failed:
+        batch.valid = false
+        batch.status = "failed"
+        batch.incomplete_reason = if dsl_res.diagnostics.len() > 0: dsl_res.diagnostics[0].message else: "domain analysis failed"
+    elif dsl_res.completeness == AnalysisCompletenessV1.Partial:
+        batch.valid = false
+        batch.status = "partial"
+        batch.incomplete_reason = if dsl_res.diagnostics.len() > 0: dsl_res.diagnostics[0].message else: "partial domain analysis"
+    elif dsl_res.completeness == AnalysisCompletenessV1.Incomplete and batch.items.len() == 0:
+        batch.valid = false
+        batch.status = "incomplete"
+        batch.incomplete_reason = if dsl_res.diagnostics.len() > 0: dsl_res.diagnostics[0].message else: "incomplete source analysis"
+    if not dsl_current:
+        batch.valid = false
+        batch.status = "stale"
+        batch.incomplete_reason = "document snapshot changed during analysis"
+    batch
+
 # reason: collects diagnostics batch and currency verdict isolated to client_id
 @allow(primitive_api)
 pub fn lsp_diagnostics_for_uri_for_client_v1(client_id: text, uri: text, file_path: text) -> (LspCheckBatchV1, bool):
     if is_external_dsl_file_v1(file_path):
         val (dsl_res, dsl_current) = lsp_dsl_analyze_for_client_v1(client_id, uri, file_path)
-        return (_batch_from_dsl_analysis_v1(dsl_res, dsl_current, file_path), dsl_current)
+        return (lsp_batch_from_dsl_analysis_v1(dsl_res, dsl_current, file_path), dsl_current)
     val source = lsp_diagnostics_stage_source_for_client_v1(client_id, uri, file_path)
     if source.path == "":
         val failed_stage = LspCheckBatchV1(
@@ -607,17 +657,10 @@ pub fn lsp_diagnostics_for_uri_for_client_v1(client_id: text, uri: text, file_pa
             policy_digest: "default"
         )
         return (failed_stage, false)
-    var batch = _collect_diagnostics_with_hash(source.path, file_path, source.version, source.source_hash)
+    val raw_batch = _collect_diagnostics_with_hash(source.path, file_path, source.version, source.source_hash)
     lsp_diagnostics_release_source_v1(source)
     val (dsl_res, dsl_current) = lsp_dsl_analyze_for_client_v1(client_id, uri, file_path)
-    if dsl_res.completeness == AnalysisCompletenessV1.Unavailable:
-        batch.valid = false
-        batch.status = "unavailable"
-        batch.incomplete_reason = if dsl_res.diagnostics.len() > 0: dsl_res.diagnostics[0].message else: "domain provider unavailable"
-    elif dsl_res.regions.len() > 0 or dsl_res.dependencies.len() > 0:
-        for dd in dsl_res.diagnostics:
-            if (dd.domain_id != "" or dd.region_alias != "") and not _batch_contains_message(batch.items, dd.message):
-                batch.items.push(lsp_dsl_diagnostic_to_json_v1(dd))
+    var batch = lsp_merge_dsl_batch_v1(raw_batch, dsl_res, dsl_current)
     val current = lsp_diagnostics_source_is_current_v1(source) and dsl_current
     if not current:
         batch.valid = false
