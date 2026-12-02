@@ -1,0 +1,232 @@
+"""Pure incident occurrence value models and sink contracts (plan §9).
+
+One versioned IncidentRecordV1 shared across execution modes without host IO,
+FFI, or GitHub/HTTP dependencies. High-frequency runtime occurrences stay separate
+from curated canonical BugDatabase entries.
+"""
+
+pub struct IncidentSchemaVersionV1:
+    value: i64
+
+pub val INCIDENT_SCHEMA_VERSION_V1: IncidentSchemaVersionV1 = IncidentSchemaVersionV1(value: 1)
+
+pub enum IncidentCategory:
+    Crash
+    UnexpectedDeath
+    Timeout
+    Deadlock
+    Livelock
+    SilentSuccess
+    MemoryLeak
+    ResourceLeak
+    SlowRegression
+    WatchdogFault
+    SpoolError
+    Other
+
+pub enum IncidentSeverity:
+    Critical
+    High
+    Medium
+    Low
+    Info
+
+pub enum IncidentEvidenceQuality:
+    Complete
+    Partial
+    Unavailable
+
+pub enum IncidentStatus:
+    Observed
+    Grouped
+    Linked
+    Resolved
+    Suppressed
+
+pub struct IncidentIdV1:
+    value: text
+
+pub struct OccurrenceIdV1:
+    value: text
+
+pub struct FingerprintV1:
+    value: text
+
+pub struct IncidentComponentV1:
+    value: text
+
+pub struct IncidentRuleV1:
+    value: text
+
+pub struct IncidentMicrosV1:
+    value: i64
+
+pub struct IncidentCountV1:
+    value: i64
+
+pub struct IncidentBytesV1:
+    value: i64
+
+pub struct IncidentRecordV1:
+    schema_version: IncidentSchemaVersionV1
+    incident_id: IncidentIdV1
+    occurrence_id: OccurrenceIdV1
+    fingerprint: FingerprintV1
+    fingerprint_version: text
+    build_id: text
+    source_revision: text
+    target_triple: text
+    runtime_family: text
+    requested_engine: text
+    actual_engine: text
+    provider: text
+    component: IncidentComponentV1
+    rule: IncidentRuleV1
+    category: IncidentCategory
+    severity: IncidentSeverity
+    status: IncidentStatus
+    evidence_quality: IncidentEvidenceQuality
+    observed_at: text
+    monotonic_elapsed_us: IncidentMicrosV1
+    exit_reason: text
+    last_stage: text
+    summary: text
+    normalized_frames: [text]
+    event_tail: [text]
+    bug_id: text
+
+pub enum IncidentEmitOutcomeV1:
+    Recorded
+    Dropped(reason: text)
+
+pub trait IncidentSinkV1:
+    me emit(record: IncidentRecordV1) -> IncidentEmitOutcomeV1
+
+pub class NoopIncidentSinkV1:
+    emitted: IncidentCountV1
+
+    static fn new() -> NoopIncidentSinkV1:
+        NoopIncidentSinkV1(emitted: IncidentCountV1(value: 0))
+
+    fn emitted_count() -> IncidentCountV1:
+        self.emitted
+
+impl IncidentSinkV1 for NoopIncidentSinkV1:
+    me emit(record: IncidentRecordV1) -> IncidentEmitOutcomeV1:
+        self.emitted = IncidentCountV1(value: self.emitted.value + 1)
+        IncidentEmitOutcomeV1.Recorded
+
+pub class MemoryIncidentSinkV1:
+    records: [IncidentRecordV1]
+    max_records: IncidentCountV1
+    dropped: IncidentCountV1
+
+    static fn new(max_records: IncidentCountV1) -> MemoryIncidentSinkV1:
+        val cap = if max_records.value < 0: 0 else: max_records.value
+        MemoryIncidentSinkV1(records: [], max_records: IncidentCountV1(value: cap), dropped: IncidentCountV1(value: 0))
+
+    fn count() -> IncidentCountV1:
+        IncidentCountV1(value: self.records.len())
+
+    fn dropped_count() -> IncidentCountV1:
+        self.dropped
+
+    fn snapshot() -> [IncidentRecordV1]:
+        self.records
+
+impl IncidentSinkV1 for MemoryIncidentSinkV1:
+    me emit(record: IncidentRecordV1) -> IncidentEmitOutcomeV1:
+        if self.max_records.value > 0 and self.records.len() >= self.max_records.value:
+            self.dropped = IncidentCountV1(value: self.dropped.value + 1)
+            return IncidentEmitOutcomeV1.Dropped(reason: "memory_sink_full")
+        self.records.push(record)
+        IncidentEmitOutcomeV1.Recorded
+
+pub fn incident_category_to_text(category: IncidentCategory) -> text:
+    match category:
+        case IncidentCategory.Crash: "crash"
+        case IncidentCategory.UnexpectedDeath: "unexpected_death"
+        case IncidentCategory.Timeout: "timeout"
+        case IncidentCategory.Deadlock: "deadlock"
+        case IncidentCategory.Livelock: "livelock"
+        case IncidentCategory.SilentSuccess: "silent_success"
+        case IncidentCategory.MemoryLeak: "memory_leak"
+        case IncidentCategory.ResourceLeak: "resource_leak"
+        case IncidentCategory.SlowRegression: "slow_regression"
+        case IncidentCategory.WatchdogFault: "watchdog_fault"
+        case IncidentCategory.SpoolError: "spool_error"
+        case IncidentCategory.Other: "other"
+
+pub fn incident_category_parse(raw: text) -> IncidentCategory?:
+    val low = raw.trim().lower()
+    for candidate in [
+        IncidentCategory.Crash, IncidentCategory.UnexpectedDeath, IncidentCategory.Timeout,
+        IncidentCategory.Deadlock, IncidentCategory.Livelock, IncidentCategory.SilentSuccess,
+        IncidentCategory.MemoryLeak, IncidentCategory.ResourceLeak, IncidentCategory.SlowRegression,
+        IncidentCategory.WatchdogFault, IncidentCategory.SpoolError, IncidentCategory.Other
+    ]:
+        if incident_category_to_text(candidate) == low:
+            return Some(candidate)
+    None
+
+pub fn incident_severity_to_text(severity: IncidentSeverity) -> text:
+    match severity:
+        case IncidentSeverity.Critical: "critical"
+        case IncidentSeverity.High: "high"
+        case IncidentSeverity.Medium: "medium"
+        case IncidentSeverity.Low: "low"
+        case IncidentSeverity.Info: "info"
+
+pub fn incident_severity_parse(raw: text) -> IncidentSeverity?:
+    val low = raw.trim().lower()
+    for candidate in [
+        IncidentSeverity.Critical, IncidentSeverity.High, IncidentSeverity.Medium,
+        IncidentSeverity.Low, IncidentSeverity.Info
+    ]:
+        if incident_severity_to_text(candidate) == low:
+            return Some(candidate)
+    None
+
+pub fn incident_evidence_quality_to_text(quality: IncidentEvidenceQuality) -> text:
+    match quality:
+        case IncidentEvidenceQuality.Complete: "complete"
+        case IncidentEvidenceQuality.Partial: "partial"
+        case IncidentEvidenceQuality.Unavailable: "unavailable"
+
+pub fn incident_evidence_quality_parse(raw: text) -> IncidentEvidenceQuality?:
+    val low = raw.trim().lower()
+    for candidate in [
+        IncidentEvidenceQuality.Complete, IncidentEvidenceQuality.Partial, IncidentEvidenceQuality.Unavailable
+    ]:
+        if incident_evidence_quality_to_text(candidate) == low:
+            return Some(candidate)
+    None
+
+pub fn incident_status_to_text(status: IncidentStatus) -> text:
+    match status:
+        case IncidentStatus.Observed: "observed"
+        case IncidentStatus.Grouped: "grouped"
+        case IncidentStatus.Linked: "linked"
+        case IncidentStatus.Resolved: "resolved"
+        case IncidentStatus.Suppressed: "suppressed"
+
+pub fn incident_status_parse(raw: text) -> IncidentStatus?:
+    val low = raw.trim().lower()
+    for candidate in [
+        IncidentStatus.Observed, IncidentStatus.Grouped, IncidentStatus.Linked,
+        IncidentStatus.Resolved, IncidentStatus.Suppressed
+    ]:
+        if incident_status_to_text(candidate) == low:
+            return Some(candidate)
+    None
+
+export INCIDENT_SCHEMA_VERSION_V1
+export IncidentCategory, IncidentSeverity, IncidentEvidenceQuality, IncidentStatus
+export IncidentIdV1, OccurrenceIdV1, FingerprintV1, IncidentComponentV1, IncidentRuleV1
+export IncidentMicrosV1, IncidentCountV1, IncidentBytesV1, IncidentSchemaVersionV1
+export IncidentRecordV1, IncidentEmitOutcomeV1
+export IncidentSinkV1, NoopIncidentSinkV1, MemoryIncidentSinkV1
+export incident_category_to_text, incident_category_parse
+export incident_severity_to_text, incident_severity_parse
+export incident_evidence_quality_to_text, incident_evidence_quality_parse
+export incident_status_to_text, incident_status_parse

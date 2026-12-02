@@ -119,10 +119,12 @@ describe "bug closure gate wiring in the CLI":
         expect(out).to_contain("E-BUG-WR-004")
         expect(out.contains("retirement candidate")).to_equal(false)
         expect(file_read_text(DB_PATH)).to_equal(before)
-        step("Adverse: an allowed close with --auto-retire does list retirement state")
+        step("Adverse: an allowed close with --auto-retire and observed TestDB runs does list retirement state")
         _setup_fixture([])
         _add_bug("wired_retire_001")
-        val (ok_out, _e2, _c2) = _resolve("wired_retire_001", EVIDENCE + ["--auto-retire"])
+        val (ret_pre, ret_post, ret_db) = _setup_observed_testdb("failed", HEAD)
+        val ret_obs = EVIDENCE + ["--pre-fix-run=" + ret_pre, "--post-fix-run=" + ret_post, "--required-backend=interpreter", "--test-db=" + ret_db, "--auto-retire"]
+        val (ok_out, _e2, _c2) = _resolve("wired_retire_001", ret_obs)
         expect(ok_out).to_contain("auto-retire: wired_retire_001")
 
     it "a live workaround blocks the close with E-BUG-WR-004 naming its location":
@@ -133,24 +135,27 @@ describe "bug closure gate wiring in the CLI":
         val (out, _err, code) = _resolve("wired_wr_001", EVIDENCE)
         expect(code).to_equal(1)  # oracle: 1 is the CLI rejection exit code
         expect(out).to_contain("E-BUG-WR-004 proof=src/app/main.spl:7")
-        step("Adverse: a workaround linked to a different bug does not block this one")
+        step("Adverse: a workaround linked to a different bug does not block this one when TestDB runs are observed")
         _setup_fixture([_live_workaround("someone_else")])
         _add_bug("wired_wr_001")
-        val (_ok_out, _ok_err, ok_code) = _resolve("wired_wr_001", EVIDENCE)
+        val (wr_pre, wr_post, wr_db) = _setup_observed_testdb("failed", HEAD)
+        val wr_obs = EVIDENCE + ["--pre-fix-run=" + wr_pre, "--post-fix-run=" + wr_post, "--required-backend=interpreter", "--test-db=" + wr_db]
+        val (_ok_out, _ok_err, ok_code) = _resolve("wired_wr_001", wr_obs)
         expect(ok_code).to_equal(0)  # oracle: 0 is the CLI success exit code for a resolved bug
 
-    it "an allowed close with full evidence resolves the bug and records the receipt":
+    it "blocks fix close without observed TestDB runs (NotObserved guard)":
         # @req BUG-001
         # @req BUG-002
         # @req BUG-003
-        step("Evidence, clean workaround index, pinned head")
+        step("Evidence, clean workaround index, pinned head, but no TestDB runs")
         _setup_fixture([])
-        _add_bug("wired_allowed_001")
-        val (out, _err, code) = _resolve("wired_allowed_001", EVIDENCE)
-        expect(code).to_equal(0)  # oracle: 0 is the CLI success exit code for a resolved bug
-        expect(out).to_contain("Resolved bug wired_allowed_001")
-        val db = file_read_text(DB_PATH)
-        expect(db).to_contain("close_evidence reproducer=test/repro_spec.spl prevention=test/prevent_spec.spl run_evidence=not_observed head=" + HEAD)
+        _add_bug("wired_not_obs_001")
+        val before = file_read_text(DB_PATH)
+        val (out, _err, code) = _resolve("wired_not_obs_001", EVIDENCE)
+        expect(code).to_equal(1)  # oracle: 1 is the CLI rejection exit code for unobserved fix closure
+        expect(out).to_contain("E-BUG-EVIDENCE-003")
+        expect(out).to_contain("run_evidence=not_observed")
+        expect(file_read_text(DB_PATH)).to_equal(before)
 
     it "a non-fix disposition closes without fix evidence and is not recorded as a verified fix":
         # @req BUG-001
@@ -188,14 +193,21 @@ describe "bug-closure-check":
         step("Usage error: exits 2")
         val (_o2, _e2, usage_code) = _check([])
         expect(usage_code).to_equal(2)  # oracle: 2 is the usage-error exit code
-        step("Allowed with a clean workaround index: exits 0")
+        step("Blocked without observed TestDB runs when workaround index is clean: exits 1")
         _setup_fixture([])
         _add_bug("wired_check_001")
         val clean_before = file_read_text(DB_PATH)
-        val (ok_out, _e3, ok_code) = _check(["--id=wired_check_001"] + EVIDENCE)
+        val (unobs_out, _e3, unobs_code) = _check(["--id=wired_check_001"] + EVIDENCE)
+        expect(unobs_code).to_equal(1)  # oracle: 1 means unobserved fix closure is blocked
+        expect(unobs_out).to_contain("verdict=blocked")
+        expect(unobs_out).to_contain("E-BUG-EVIDENCE-003")
+        expect(unobs_out).to_contain("run_evidence=not_observed")
+        step("Allowed with observed TestDB runs and clean workaround index: exits 0")
+        val (chk_pre, chk_post, chk_db) = _setup_observed_testdb("failed", HEAD)
+        val (ok_out, _e4, ok_code) = _check(["--id=wired_check_001"] + EVIDENCE + ["--pre-fix-run=" + chk_pre, "--post-fix-run=" + chk_post, "--required-backend=interpreter", "--test-db=" + chk_db])
         expect(ok_code).to_equal(0)  # oracle: 0 means the closure would be allowed
         expect(ok_out).to_contain("verdict=allowed")
-        expect(ok_out).to_contain("run_evidence=not_observed")
+        expect(ok_out).to_contain("run_evidence=observed")
         step("No invocation changed the bug database")
         expect(file_read_text(DB_PATH)).to_equal(clean_before)
 

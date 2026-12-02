@@ -1,0 +1,78 @@
+"""
+# Incident Fingerprint Normalization Specification
+
+**Requirements:** REPORT-01 (deterministic fp-v1 fingerprint stripping volatile PIDs, timestamps, hex addresses, abs/tmp paths)
+"""
+
+# @feature incident_fingerprint
+# tag: unit
+
+use std.spec.*
+use std.common.incident.model_v1.{
+    IncidentCategory, IncidentComponentV1, IncidentRuleV1
+}
+use std.common.incident.fingerprint_v1.{
+    INCIDENT_FINGERPRINT_VERSION_V1, incident_normalize_text_v1, incident_fingerprint_v1
+}
+
+describe "incident_fingerprint_v1":
+    it "carries fp-v1 tag and produces identical fingerprints across volatile PID/time/addr/path differences":
+        # @req REPORT-01
+        step("Compute fingerprints for two runs with different PIDs, timestamps, addresses, and temp paths")
+        val fp_a = incident_fingerprint_v1(
+            IncidentCategory.Crash,
+            IncidentComponentV1(value: "runtime.jit"),
+            IncidentRuleV1(value: "EXEC-01"),
+            "compile_fn",
+            "segfault at 0x7ffd1234abcd pid=1111 at 2026-12-02T01:02:03Z in /tmp/run_111/work/a.spl",
+            ["/home/alice/dev/simple/src/compiler/95.interp/execir.spl:42", "0xdeadbeef"]
+        )
+        val fp_b = incident_fingerprint_v1(
+            IncidentCategory.Crash,
+            IncidentComponentV1(value: "runtime.jit"),
+            IncidentRuleV1(value: "EXEC-01"),
+            "compile_fn",
+            "segfault at 0x7ffe99887766 pid=98765 at 2026-12-03T22:33:44Z in /tmp/run_999/work/b.spl",
+            ["/Users/bob/checkout/src/compiler/95.interp/execir.spl:42", "0xcafebabe"]
+        )
+        expect(fp_a.value).to_start_with(INCIDENT_FINGERPRINT_VERSION_V1 + ":")
+        expect(fp_a.value).to_equal(fp_b.value)
+
+    it "produces distinct fingerprints when semantic category, component, or rule differs":
+        # @req REPORT-01
+        step("Compare Crash vs Timeout and different components")
+        val fp_crash = incident_fingerprint_v1(
+            IncidentCategory.Crash,
+            IncidentComponentV1(value: "runtime.jit"),
+            IncidentRuleV1(value: "EXEC-01"),
+            "stage_a",
+            "failed",
+            []
+        )
+        val fp_timeout = incident_fingerprint_v1(
+            IncidentCategory.Timeout,
+            IncidentComponentV1(value: "runtime.jit"),
+            IncidentRuleV1(value: "EXEC-01"),
+            "stage_a",
+            "failed",
+            []
+        )
+        val fp_other_comp = incident_fingerprint_v1(
+            IncidentCategory.Crash,
+            IncidentComponentV1(value: "mcp.server"),
+            IncidentRuleV1(value: "EXEC-01"),
+            "stage_a",
+            "failed",
+            []
+        )
+        expect(fp_crash.value != fp_timeout.value).to_equal(true)
+        expect(fp_crash.value != fp_other_comp.value).to_equal(true)
+
+    it "normalizes volatile tokens while preserving repo-relative source paths":
+        # @req REPORT-01
+        step("Normalize text with PID, timestamp, hex pointer, and checkout path")
+        val norm = incident_normalize_text_v1("pid=4242 2026-12-02T11:22:33Z 0x10ff /home/u/repo/src/app/mcp/main.spl")
+        expect(norm).to_contain("pid=<pid>")
+        expect(norm).to_contain("<ts>")
+        expect(norm).to_contain("<addr>")
+        expect(norm).to_contain("<root>/src/app/mcp/main.spl")

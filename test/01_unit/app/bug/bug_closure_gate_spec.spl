@@ -262,23 +262,34 @@ describe "bug closure gate: non-fix dispositions":
         expect(codes(bug_closure_evaluate_v1(dup, bug(), policy(), raced, clean_index()))).to_equal("E-BUG-RACE-006")
 
 describe "bug closure gate: run evidence mode and disposition vocabulary":
-    it "NotObserved skips run checks, still enforces workaround and links, and says so":
+    it "NotObserved blocks fix dispositions fail-closed while allowing non-fix dispositions":
         # @req BUG-001
         # @req BUG-003
         # @req BUG-004
-        step("No run source: the policy marks run evidence as not observed")
+        step("No run source: a fix disposition with NotObserved is Blocked fail-closed")
         val unobserved = BugClosurePolicyV1(required_backends: [], run_evidence: BugRunEvidenceV1.NotObserved)
-        val ok = bug_closure_evaluate_v1(candidate(), bug(), unobserved, view_with([]), clean_index())
-        expect(ok.verdict == BugClosureVerdictV1.Allowed).to_equal(true)
-        expect(bug_closure_run_evidence_text_v1(ok.run_evidence)).to_equal("not_observed")
-        step("Adverse: a live workaround for the bug still blocks without run evidence")
+        val blocked = bug_closure_evaluate_v1(candidate(), bug(), unobserved, view_with([]), clean_index())
+        expect(blocked.verdict == BugClosureVerdictV1.Blocked).to_equal(true)
+        expect(codes(blocked)).to_equal("E-BUG-EVIDENCE-003")
+        expect(blocked.findings[0].proof.value).to_equal("run_evidence:not_observed")
+        expect(bug_closure_run_evidence_text_v1(blocked.run_evidence)).to_equal("not_observed")
+        step("Adverse: a live workaround for the bug also reports alongside NotObserved")
         val live = WorkaroundIndex(revision: HEAD, complete: WorkaroundCompleteness.Complete,
             links: [WorkaroundLink(bug_id: "bug_parser_nesting", path: "src/a.spl", line: WorkaroundLineNumber(value: 9), recover: "", reason: "temp")])
-        expect(codes(bug_closure_evaluate_v1(candidate(), bug(), unobserved, view_with([]), live))).to_equal("E-BUG-WR-004")
-        step("Adverse: an unknown test case still blocks as a broken link")
+        expect(codes(bug_closure_evaluate_v1(candidate(), bug(), unobserved, view_with([]), live))).to_equal("E-BUG-EVIDENCE-003,E-BUG-WR-004")
+        step("Adverse: an unknown test case also reports alongside NotObserved")
         val no_cases = BugTestDbViewV1(head: digest(HEAD), bug_state: digest("state-7"),
             known_bugs: view().known_bugs, known_cases: [], known_requirements: view().known_requirements, runs: [])
-        expect(codes(bug_closure_evaluate_v1(candidate(), bug(), unobserved, no_cases, clean_index()))).to_equal("E-BUG-LINK-005,E-BUG-LINK-005")
+        expect(codes(bug_closure_evaluate_v1(candidate(), bug(), unobserved, no_cases, clean_index()))).to_equal("E-BUG-EVIDENCE-003,E-BUG-LINK-005,E-BUG-LINK-005")
+        step("Positive control: a non-fix disposition remains Allowed under NotObserved as NonFixDisposition")
+        val c = candidate()
+        val wontfix = BugClosureCandidateV1(bug_id: c.bug_id, disposition: BugClosureDispositionV1.Wontfix,
+            author: c.author, head: c.head, bug_state: c.bug_state,
+            rationale: ClosureRationaleV1(value: "out of scope"),
+            reproducer: None, prevention: None, prevention_exception: None, requirements: [])
+        val allowed = bug_closure_evaluate_v1(wontfix, bug(), unobserved, view_with([]), clean_index())
+        expect(allowed.verdict == BugClosureVerdictV1.Allowed).to_equal(true)
+        expect(allowed.kind == BugClosureKindV1.NonFixDisposition).to_equal(true)
 
     it "round-trips every disposition name and rejects an unknown one":
         # @req BUG-001

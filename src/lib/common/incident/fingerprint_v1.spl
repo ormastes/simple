@@ -1,0 +1,165 @@
+"""Deterministic normalized incident fingerprinting (plan §9).
+
+Normalizes volatile runtime tokens (PIDs, timestamps, hex addresses, absolute
+paths and temp directories) before computing a versioned SHA-256 fingerprint
+carrying the `fp-v1` tag. Pure: zero host I/O or FFI.
+"""
+
+use std.common.crypto.sha256.{sha256_text}
+use std.common.incident.model_v1.{
+    IncidentCategory, IncidentComponentV1, IncidentRuleV1, FingerprintV1,
+    incident_category_to_text
+}
+
+pub val INCIDENT_FINGERPRINT_VERSION_V1: text = "fp-v1"
+
+const _DIGITS: text = "0123456789"
+const _HEX: text = "0123456789abcdefABCDEF"
+const _SEP: text = " \t\r\n,;()[]{}\"'<>="
+
+fn _is_digits(s: text) -> bool:
+    if s == "":
+        return false
+    var i = 0
+    while i < s.byte_len():
+        if not _DIGITS.contains(s.substring(i, i + 1)):
+            return false
+        i = i + 1
+    true
+
+fn _is_hex(s: text) -> bool:
+    if s == "":
+        return false
+    var i = 0
+    while i < s.byte_len():
+        if not _HEX.contains(s.substring(i, i + 1)):
+            return false
+        i = i + 1
+    true
+
+fn _is_iso_date_prefix(s: text) -> bool:
+    if s.byte_len() < 10:
+        return false
+    if s.substring(4, 5) != "-" or s.substring(7, 8) != "-":
+        return false
+    _is_digits(s.substring(0, 4)) and _is_digits(s.substring(5, 7)) and _is_digits(s.substring(8, 10))
+
+fn _is_hms_prefix(s: text) -> bool:
+    if s.byte_len() < 8:
+        return false
+    if s.substring(2, 3) != ":" or s.substring(5, 6) != ":":
+        return false
+    _is_digits(s.substring(0, 2)) and _is_digits(s.substring(3, 5)) and _is_digits(s.substring(6, 8))
+
+fn _strip_abs_or_tmp_path(tok: text) -> text:
+    val norm = tok.replace("\\", "/")
+    # Preserve repo-relative anchor when embedded under an absolute checkout path.
+    for anchor in ["/src/", "/test/", "/doc/", "/scripts/", "/config/"]:
+        val idx = norm.index_of(anchor, 0) ?? -1
+        if idx >= 0:
+            return "<root>" + norm.substring(idx)
+    if norm.starts_with("/tmp/") or norm.starts_with("/var/tmp/") or norm.starts_with("/private/tmp/"):
+        return "<tmpdir>"
+    if norm.contains("/Temp/") or norm.contains("/tmp/") or norm.starts_with("build/tmp"):
+        return "<tmpdir>"
+    if norm.starts_with("/home/") or norm.starts_with("/Users/") or norm.starts_with("/root/") or norm.starts_with("/var/") or norm.starts_with("/opt/") or norm.starts_with("/usr/"):
+        val parts = norm.split("/")
+        val leaf = parts[parts.len() - 1]
+        if leaf != "":
+            return "<abs>/" + leaf
+        return "<abs>"
+    if norm.byte_len() >= 3 and norm.substring(1, 3) == ":/":
+        val parts = norm.split("/")
+        val leaf = parts[parts.len() - 1]
+        if leaf != "":
+            return "<abs>/" + leaf
+        return "<abs>"
+    tok
+
+fn _normalize_pid_fields(s: text) -> text:
+    var out = s
+    for prefix in ["pid=", "pid:", "PID=", "PID:"]:
+        var pos = 0
+        while pos < out.byte_len():
+            val p = out.index_of(prefix, pos) ?? -1
+            if p < 0:
+                break
+            val start = p + prefix.byte_len()
+            var end = start
+            while end < out.byte_len() and _DIGITS.contains(out.substring(end, end + 1)):
+                end = end + 1
+            if end > start:
+                out = out.substring(0, start) + "<pid>" + out.substring(end)
+                pos = start + 5
+            else:
+                pos = start
+    out
+
+fn _normalize_token(tok: text) -> text:
+    if tok == "":
+        return ""
+    if tok.starts_with("0x") or tok.starts_with("0X"):
+        if tok.byte_len() > 2 and _is_hex(tok.substring(2)):
+            return "<addr>"
+    if _is_iso_date_prefix(tok) or _is_hms_prefix(tok):
+        return "<ts>"
+    if tok.starts_with("ts=") or tok.starts_with("ts:"):
+        val rest = tok.substring(3)
+        if _is_digits(rest):
+            return tok.substring(0, 3) + "<ts>"
+    if tok.starts_with("@") and tok.byte_len() > 7 and _is_digits(tok.substring(1)):
+        return "@<ts>"
+    if tok.starts_with("[") and tok.ends_with("]") and tok.byte_len() > 2:
+        val inner = tok.substring(1, tok.byte_len() - 1)
+        if _is_digits(inner):
+            return "[<pid>]"
+    _strip_abs_or_tmp_path(tok)
+
+pub fn incident_normalize_text_v1(raw: text) -> text:
+    """Strip volatile PIDs, timestamps, hex addresses, and host/temp paths."""
+    val pid_norm = _normalize_pid_fields(raw)
+    var out_parts: [text] = []
+    var tok_start = -1
+    var i = 0
+    val n = pid_norm.byte_len()
+    while i < n:
+        val ch = pid_norm.substring(i, i + 1)
+        if _SEP.contains(ch):
+            if tok_start >= 0:
+                out_parts.push(_normalize_token(pid_norm.substring(tok_start, i)))
+                tok_start = -1
+            out_parts.push(ch)
+        elif tok_start < 0:
+            tok_start = i
+        i = i + 1
+    if tok_start >= 0:
+        out_parts.push(_normalize_token(pid_norm.substring(tok_start, n)))
+    out_parts.join("")
+
+pub fn incident_fingerprint_v1(
+    category: IncidentCategory,
+    component: IncidentComponentV1,
+    rule: IncidentRuleV1,
+    last_stage: text,
+    summary: text,
+    frames: [text]
+) -> FingerprintV1:
+    """Compute a deterministic fp-v1 fingerprint from normalized fault fields."""
+    var parts: [text] = [
+        INCIDENT_FINGERPRINT_VERSION_V1,
+        incident_category_to_text(category),
+        component.value.trim(),
+        rule.value.trim(),
+        incident_normalize_text_v1(last_stage.trim()),
+        incident_normalize_text_v1(summary.trim())
+    ]
+    for frame in frames:
+        val norm_frame = incident_normalize_text_v1(frame.trim())
+        if norm_frame != "":
+            parts.push(norm_frame)
+    val canonical = parts.join("\n")
+    val digest = sha256_text(canonical)
+    FingerprintV1(value: INCIDENT_FINGERPRINT_VERSION_V1 + ":" + digest.substring(0, 24))
+
+export INCIDENT_FINGERPRINT_VERSION_V1
+export incident_normalize_text_v1, incident_fingerprint_v1
