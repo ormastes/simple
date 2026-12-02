@@ -1,0 +1,65 @@
+# Host-tier font measurement adapter for Panel2D text panels.
+#
+# Routes Panel2D text measurement through the FontRenderer hub
+# (std.nogc_sync_mut.text_layout.font_renderer) while keeping
+# std.common.ui.panel2d pure in the core tier.
+
+use std.common.ui.draw_ir.{DrawIrBatch, DrawIrComposition}
+use std.common.ui.panel2d.{
+    Panel2D,
+    PanelDispatchResult,
+    PanelTextExtents,
+    PANEL_FONT_TIER_VECTOR,
+    panel_dispatch_pointer_with_text,
+    panel_hit_forest_with_text,
+    panel_to_draw_ir_batch_with_text,
+    panels_to_composition_with_text
+}
+use std.common.engine.interaction.draw_ir_hit_bridge.{DrawIrHitForest}
+use std.common.engine.interaction.event_route.{EventListener2D}
+use std.common.engine.interaction.pointer_event.{PointerEvent2D}
+use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, resolve_font_metrics_with_language}
+
+fn _panel_bitmap_text_extents(text_value: text, font_size: i32) -> PanelTextExtents:
+    """Bitmap tier: FontRenderer.bitmap_only() forces the hub's built-in
+    8x16 VGA glyph fallback -- no TTF, no vector toy face, no file I/O,
+    deterministic for ASCII."""
+    var renderer = FontRenderer.bitmap_only()
+    val advances = renderer.measure_text_advances(text_value, font_size)
+    var width = 0
+    for advance in advances:
+        width = width + advance
+    val scale = if font_size > 16: font_size / 16 else: 1
+    PanelTextExtents(valid: advances.len() > 0, width: width, line_height: 16 * scale, advances: advances, identity: "bitmap-8x16")
+
+fn _panel_vector_text_extents(text_value: text, font_size: i32, family: text) -> PanelTextExtents:
+    """Vector tier: routes through resolve_font_metrics_with_language."""
+    val resolved = resolve_font_metrics_with_language(family, text_value, font_size, "und")
+    PanelTextExtents(valid: resolved.valid, width: resolved.width, line_height: resolved.line_height, advances: resolved.advances, identity: resolved.identity)
+
+@allow(primitive_api)  # font measurement API matching panel_with_text_family
+pub fn panel_text_extents(text_value: text, font_tier: i32, font_size: i32, family: text) -> PanelTextExtents:
+    """Measure `text_value` through the FontRenderer hub for the selected
+    tier. Empty text or a non-positive font_size is reported invalid
+    rather than measured."""
+    if text_value == "" or font_size <= 0:
+        return PanelTextExtents(valid: false, width: 0, line_height: 0, advances: [], identity: "")
+    if font_tier == PANEL_FONT_TIER_VECTOR:
+        return _panel_vector_text_extents(text_value, font_size, family)
+    _panel_bitmap_text_extents(text_value, font_size)
+
+pub fn panel_to_draw_ir_batch(p: Panel2D) -> DrawIrBatch:
+    """Project `p` to a DrawIrBatch using the host FontRenderer measurer."""
+    panel_to_draw_ir_batch_with_text(p, panel_text_extents)
+
+pub fn panels_to_composition(panels: [Panel2D]) -> DrawIrComposition:
+    """Project `panels` to a DrawIrComposition using the host FontRenderer measurer."""
+    panels_to_composition_with_text(panels, panel_text_extents)
+
+pub fn panel_hit_forest(panels: [Panel2D]) -> DrawIrHitForest:
+    """Lift `panels` into a DrawIrHitForest using the host FontRenderer measurer."""
+    panel_hit_forest_with_text(panels, panel_text_extents)
+
+pub fn panel_dispatch_pointer(panels: [Panel2D], event: PointerEvent2D, listeners: [EventListener2D]) -> PanelDispatchResult:
+    """Dispatch `event` against `panels` using the host FontRenderer measurer."""
+    panel_dispatch_pointer_with_text(panels, event, listeners, panel_text_extents)

@@ -31,7 +31,6 @@ use std.common.ui.draw_ir.{
     draw_ir_rect, draw_ir_rect_bounds, draw_ir_text, draw_ir_text_resolved_font,
     DRAW_IR_BACKEND_AUTO
 }
-use std.nogc_sync_mut.text_layout.font_renderer.{FontRenderer, resolve_font_metrics_with_language}
 use std.common.ui.scroll_surface.{ScrollModel, max_scroll}
 use std.common.ui.taskbar_model.{TaskbarModel}
 use std.common.engine.interaction.hit_proxy.{
@@ -197,52 +196,24 @@ fn panel_with_text_family(p: Panel2D, text_value: text, font_tier: i32, font_siz
     out.font_family = family
     out
 
-fn _panel_bitmap_text_extents(text_value: text, font_size: i32) -> PanelTextExtents:
-    """Bitmap tier: FontRenderer.bitmap_only() forces the hub's built-in
-    8x16 VGA glyph fallback -- no TTF, no vector toy face, no file I/O,
-    deterministic for ASCII. measure_text_advances is the hub's own
-    metrics-only path (never rasterizes pixels for this)."""
-    var renderer = FontRenderer.bitmap_only()
-    val advances = renderer.measure_text_advances(text_value, font_size)
-    var width = 0
-    for advance in advances:
-        width = width + advance
-    val scale = if font_size > 16: font_size / 16 else: 1
-    PanelTextExtents(valid: advances.len() > 0, width: width, line_height: 16 * scale, advances: advances, identity: "bitmap-8x16")
+fn _panel_no_text_extents(text_value: text, font_tier: i32, font_size: i32, family: text) -> PanelTextExtents:
+    PanelTextExtents(valid: false, width: 0, line_height: 0, advances: [], identity: "")
 
-fn _panel_vector_text_extents(text_value: text, font_size: i32, family: text) -> PanelTextExtents:
-    """Vector tier: the SAME hub entry point widget_draw_ir's _default_text
-    uses (resolve_font_metrics_with_language) -- production stb_truetype
-    path when a real font is registered/available, honestly `valid: false`
-    otherwise. No fourth rasterizer, no fabricated measurement."""
-    val resolved = resolve_font_metrics_with_language(family, text_value, font_size, "und")
-    PanelTextExtents(valid: resolved.valid, width: resolved.width, line_height: resolved.line_height, advances: resolved.advances, identity: resolved.identity)
-
-fn panel_text_extents(text_value: text, font_tier: i32, font_size: i32, family: text) -> PanelTextExtents:
-    """Measure `text_value` through the FontRenderer hub for the selected
-    tier. Empty text or a non-positive font_size is reported invalid
-    rather than measured."""
-    if text_value == "" or font_size <= 0:
-        return PanelTextExtents(valid: false, width: 0, line_height: 0, advances: [], identity: "")
-    if font_tier == PANEL_FONT_TIER_VECTOR:
-        return _panel_vector_text_extents(text_value, font_size, family)
-    _panel_bitmap_text_extents(text_value, font_size)
-
-fn _panel_leaf_command(id: text, cx: i32, cy: i32, w: i32, h: i32, has_text: bool, text_value: text, font_tier: i32, font_size: i32, font_family: text, parent_name: text) -> DrawIrCommand:
+fn _panel_leaf_command(id: text, cx: i32, cy: i32, w: i32, h: i32, has_text: bool, text_value: text, font_tier: i32, font_size: i32, font_family: text, parent_name: text, measure_fn: fn(text, i32, i32, text) -> PanelTextExtents) -> DrawIrCommand:
     """One panel's DrawIrCommand at batch-local (cx, cy). Non-text panels
     keep the original opaque rect + declared-size hit_rect unchanged. Text
-    panels route through panel_text_extents (the FontRenderer hub) and use
-    the MEASURED extents for both the emitted draw_text command and the
+    panels route through `measure_fn` (host FontRenderer hub when injected)
+    and use the MEASURED extents for both the emitted draw_text command and the
     hit_rect, so a text panel is hit-testable at its actual measured size,
     never a guess (falls back to the panel's declared w/h only when the
-    hub reports an invalid measurement, e.g. vector tier with no font
+    measurer reports an invalid measurement, e.g. vector tier with no font
     runtime available)."""
     if not has_text:
         var cmd = draw_ir_rect(id, cx, cy, w, h, 0)
         cmd.hit_rect = draw_ir_rect_bounds(cx, cy, w, h)
         cmd.parent_id = parent_name
         return cmd
-    val extents = panel_text_extents(text_value, font_tier, font_size, font_family)
+    val extents = measure_fn(text_value, font_tier, font_size, font_family)
     var cmd = if extents.valid:
         draw_ir_text_resolved_font(id, cx, cy, text_value, _PANEL_TEXT_COLOR, font_family, extents.identity, extents.advances, extents.width, extents.line_height, font_size)
     else:
@@ -253,7 +224,7 @@ fn _panel_leaf_command(id: text, cx: i32, cy: i32, w: i32, h: i32, has_text: boo
     cmd.parent_id = parent_name
     cmd
 
-fn _emit_children(children: [Panel2D], ox: i32, oy: i32, parent_name: text, mut cmds: [DrawIrCommand]):
+fn _emit_children(children: [Panel2D], ox: i32, oy: i32, parent_name: text, measure_fn: fn(text, i32, i32, text) -> PanelTextExtents, mut cmds: [DrawIrCommand]):
     """Flatten child panels into batch-local DrawIrCommands. (ox, oy) is
     the accumulated batch-local origin of the parent (already including any
     scroll offset). `parent_name` == "" parents the command to the batch
@@ -265,19 +236,15 @@ fn _emit_children(children: [Panel2D], ox: i32, oy: i32, parent_name: text, mut 
         val c = children[i]
         val cx = ox + c.rect.x
         val cy = oy + c.rect.y
-        cmds.push(_panel_leaf_command(c.id, cx, cy, c.rect.w, c.rect.h, c.has_text, c.text_value, c.font_tier, c.font_size, c.font_family, parent_name))
+        cmds.push(_panel_leaf_command(c.id, cx, cy, c.rect.w, c.rect.h, c.has_text, c.text_value, c.font_tier, c.font_size, c.font_family, parent_name, measure_fn))
         var child_oy = cy
         if c.has_scroll:
             child_oy = cy - c.scroll_offset
-        _emit_children(c.children, cx, child_oy, c.id, cmds)
+        _emit_children(c.children, cx, child_oy, c.id, measure_fn, cmds)
         i = i + 1
 
-fn panel_to_draw_ir_batch(p: Panel2D) -> DrawIrBatch:
-    """Project one panel to a DrawIrBatch. The embedding carries the
-    panel's x/y/w/h/layer/opacity_milli/clip; descendants become commands
-    with hit_rects in batch-local coordinates, shifted by -scroll_offset
-    when the panel scrolls (embedding re-adds the origin, exactly like
-    widget_draw_ir's scroll batches)."""
+fn panel_to_draw_ir_batch_with_text(p: Panel2D, measure_fn: fn(text, i32, i32, text) -> PanelTextExtents) -> DrawIrBatch:
+    """Project one panel to a DrawIrBatch using `measure_fn` for text panels."""
     var cmds: [DrawIrCommand] = []
     var oy = 0
     if p.has_scroll:
@@ -286,24 +253,36 @@ fn panel_to_draw_ir_batch(p: Panel2D) -> DrawIrBatch:
         # "#text" keeps this leaf's node id distinct from the batch group's
         # (both would otherwise hash from the same p.id, and
         # draw_ir_hit_bridge refuses to parent a leaf to itself).
-        cmds.push(_panel_leaf_command("{p.id}#text", 0, oy, p.rect.w, p.rect.h, true, p.text_value, p.font_tier, p.font_size, p.font_family, ""))
-    _emit_children(p.children, 0, oy, "", cmds)
+        cmds.push(_panel_leaf_command("{p.id}#text", 0, oy, p.rect.w, p.rect.h, true, p.text_value, p.font_tier, p.font_size, p.font_family, "", measure_fn))
+    _emit_children(p.children, 0, oy, "", measure_fn, cmds)
     val emb = draw_ir_embedding_config(
         "panel2d-{p.id}", p.id, p.rect.x, p.rect.y, p.rect.w, p.rect.h,
         p.layer, p.opacity_milli, p.clip
     )
     draw_ir_batch("panel2d-{p.id}", DRAW_IR_BACKEND_AUTO, emb, cmds)
 
-fn panels_to_composition(panels: [Panel2D]) -> DrawIrComposition:
-    """Project a panel set to a DrawIrComposition (one batch per top-level
-    panel, array order == paint order at equal layer)."""
+fn panel_to_draw_ir_batch(p: Panel2D) -> DrawIrBatch:
+    """Project one panel to a DrawIrBatch. The embedding carries the
+    panel's x/y/w/h/layer/opacity_milli/clip; descendants become commands
+    with hit_rects in batch-local coordinates, shifted by -scroll_offset
+    when the panel scrolls (embedding re-adds the origin, exactly like
+    widget_draw_ir's scroll batches)."""
+    panel_to_draw_ir_batch_with_text(p, _panel_no_text_extents)
+
+fn panels_to_composition_with_text(panels: [Panel2D], measure_fn: fn(text, i32, i32, text) -> PanelTextExtents) -> DrawIrComposition:
+    """Project a panel set to a DrawIrComposition using `measure_fn` for text panels."""
     var batches: [DrawIrBatch] = []
     var i = 0
     val n = panels.len()
     while i < n:
-        batches.push(panel_to_draw_ir_batch(panels[i]))
+        batches.push(panel_to_draw_ir_batch_with_text(panels[i], measure_fn))
         i = i + 1
     draw_ir_composition("panel2d-composition", "panel2d:{n}", DRAW_IR_BACKEND_AUTO, batches)
+
+fn panels_to_composition(panels: [Panel2D]) -> DrawIrComposition:
+    """Project a panel set to a DrawIrComposition (one batch per top-level
+    panel, array order == paint order at equal layer)."""
+    panels_to_composition_with_text(panels, _panel_no_text_extents)
 
 fn _collect_policies(panels: [Panel2D], inherited: i32, mut ids: [i64], mut policies: [i32]):
     """Collect (node_id, effective pointer policy) pairs for every panel
@@ -323,14 +302,9 @@ fn _collect_policies(panels: [Panel2D], inherited: i32, mut ids: [i64], mut poli
         _collect_policies(p.children, eff, ids, policies)
         i = i + 1
 
-fn panel_hit_forest(panels: [Panel2D]) -> DrawIrHitForest:
-    """Lift a panel set into the interaction core's hit forest:
-    panels_to_composition -> draw_ir_hit_bridge.draw_ir_hit_forest (the ONE
-    hit source — no hit logic here), then stamp each panel's pointer_policy
-    onto its proxy (the bridge defaults every proxy to Auto; opacity_milli
-    is never consulted — render-only per D3). Proxies are rebuilt rather
-    than mutated in place so the result is engine-agnostic."""
-    val forest = draw_ir_hit_forest(panels_to_composition(panels))
+fn panel_hit_forest_with_text(panels: [Panel2D], measure_fn: fn(text, i32, i32, text) -> PanelTextExtents) -> DrawIrHitForest:
+    """Lift a panel set into the interaction core's hit forest using `measure_fn`."""
+    val forest = draw_ir_hit_forest(panels_to_composition_with_text(panels, measure_fn))
     var ids: [i64] = []
     var policies: [i32] = []
     _collect_policies(panels, POINTER_POLICY_AUTO, ids, policies)
@@ -360,14 +334,18 @@ fn panel_hit_forest(panels: [Panel2D]) -> DrawIrHitForest:
         i = i + 1
     DrawIrHitForest(proxies: out, parents: forest.parents, node_names: forest.node_names)
 
-fn panel_dispatch_pointer(panels: [Panel2D], event: PointerEvent2D, listeners: [EventListener2D]) -> PanelDispatchResult:
-    """Resolve `event` against the panel set's hit forest and run the full
-    capture -> target -> bubble dispatch (hit_stack + event_route — nothing
-    reimplemented). A POINTER_WHEEL event whose hit resolves inside a
-    scrollable top-level panel scrolls that panel by delta_y (clamped via
-    panel_scroll_by) unless a listener prevented default; the updated panel
-    set is returned in `panels`."""
-    val forest = panel_hit_forest(panels)
+fn panel_hit_forest(panels: [Panel2D]) -> DrawIrHitForest:
+    """Lift a panel set into the interaction core's hit forest:
+    panels_to_composition -> draw_ir_hit_bridge.draw_ir_hit_forest (the ONE
+    hit source — no hit logic here), then stamp each panel's pointer_policy
+    onto its proxy (the bridge defaults every proxy to Auto; opacity_milli
+    is never consulted — render-only per D3). Proxies are rebuilt rather
+    than mutated in place so the result is engine-agnostic."""
+    panel_hit_forest_with_text(panels, _panel_no_text_extents)
+
+fn panel_dispatch_pointer_with_text(panels: [Panel2D], event: PointerEvent2D, listeners: [EventListener2D], measure_fn: fn(text, i32, i32, text) -> PanelTextExtents) -> PanelDispatchResult:
+    """Resolve `event` against the panel set's hit forest using `measure_fn`."""
+    val forest = panel_hit_forest_with_text(panels, measure_fn)
     val hit = hit_stack(forest.proxies, forest.parents, event.x, event.y)
     var ev = event
     ev.target = hit.primary
@@ -409,6 +387,15 @@ fn panel_dispatch_pointer(panels: [Panel2D], event: PointerEvent2D, listeners: [
         scrolled: scrolled
     )
 
+fn panel_dispatch_pointer(panels: [Panel2D], event: PointerEvent2D, listeners: [EventListener2D]) -> PanelDispatchResult:
+    """Resolve `event` against the panel set's hit forest and run the full
+    capture -> target -> bubble dispatch (hit_stack + event_route — nothing
+    reimplemented). A POINTER_WHEEL event whose hit resolves inside a
+    scrollable top-level panel scrolls that panel by delta_y (clamped via
+    panel_scroll_by) unless a listener prevented default; the updated panel
+    set is returned in `panels`."""
+    panel_dispatch_pointer_with_text(panels, event, listeners, _panel_no_text_extents)
+
 fn taskbar_panel(model: TaskbarModel, width: i32, slot_w: i32, height: i32) -> Panel2D:
     """Taskbar as a Panel2D: one child panel per pinned/running slot, id
     "taskbar_slot_N" with N the global slot index (pinned first, then
@@ -431,6 +418,8 @@ fn taskbar_panel(model: TaskbarModel, width: i32, slot_w: i32, height: i32) -> P
 export PanelRect, Panel2D, PanelDispatchResult, PanelTextExtents
 export PANEL_FONT_TIER_BITMAP, PANEL_FONT_TIER_VECTOR
 export panel_rect, panel2d, panel_add_child, panel_with_scroll, panel_scroll_by
-export panel_with_text, panel_with_text_family, panel_text_extents
+export panel_with_text, panel_with_text_family
+export panel_to_draw_ir_batch_with_text, panels_to_composition_with_text
+export panel_hit_forest_with_text, panel_dispatch_pointer_with_text
 export panel_to_draw_ir_batch, panels_to_composition, panel_hit_forest
 export panel_dispatch_pointer, taskbar_panel
