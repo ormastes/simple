@@ -1,0 +1,186 @@
+# WASM engine superinstructions (TODO 723) and fast linear memory access (TODO 724).
+#
+# Verifies:
+# 1. Basic-block superinstruction peephole fusion in wasm_decode.spl:
+#    - local.get + local.get + i32.add/sub/mul (+/- local.set)
+#    - local.get + i32.const + i32.add/sub (+/- local.set)
+#    - local.get + local.get/i32.const + i32.icmp + br_if (void & value arity)
+#    - No fusion across block/loop/if/else/end boundaries
+#    - Exact step budget (inst.max_steps) accounting for 3-op and 4-op superinstructions
+# 2. Fast linear memory loads/stores in wasm_exec.spl:
+#    - Aligned (word-backed) and unaligned i32/i64/f32/f64 load & store
+#    - Subword store8 + memory.fill + memory.grow word-cache coherence
+#    - 64-bit addr + offset overflow & negative out-of-bounds traps
+
+use std.spec.*
+
+use std.nogc_sync_mut.js.wasm.wasm_module.{WasmModule}
+use std.nogc_sync_mut.js.wasm.wasm_decode.{wasm_decode_module, wasm_hex_to_bytes}
+use std.nogc_sync_mut.js.wasm.wasm_exec.{
+    WasmInstance, wasm_instance_new, wasm_instance_initialize,
+    wasm_invoke, WASM_STATUS_OK, WASM_STATUS_TRAP
+}
+
+val M1_SUPERINST_HEX = "0061736d01000000010c0260027f7f017f60017f017f03090800000100000100000776080b6164645f7375625f6d756c00000a6c7365745f636861696e00010b636f6e73745f636861696e00020c636d70325f62725f766f696400030b636d70325f62725f76616c000410636d705f636f6e73745f62725f76616c00050e6e6f5f63726f73735f626c6f636b0006086c6f6f705f73756d00070a9301080d00200020016a200020016b6c0b1200200020016a2100200020016c210020000b0e002000410a6a21002000417d6b0b1200024020002001480d0041e3000f0b412a0b1200027f41cd00200020014e0d001a410b0b0b1100027f413720004105460d001a41160b0b0a002000027f20010b6a0b1e01017f0340200220006a2102200141016b210120014100470d000b20020b"
+
+val M2_MEMORY_HEX = "0061736d01000000012f0960027f7f0060017f017f60027f7e0060017f017e60027f7d0060017f017d60027f7c0060017f017c60037f7f7f00030d0c000102030405060700080101050401010104077c0c0773746f726533320000066c6f6164333200010773746f726536340002066c6f6164363400030873746f72656633320004076c6f616466333200050873746f72656636340006076c6f616466363400070673746f7265380008076d656d66696c6c0009076d656d67726f77000a0b6c6f616433325f6f666638000b0a6e0c0900200020013602000b070020002802000b0900200020013703000b070020002903000b0900200020013802000b070020002a02000b0900200020013903000b070020002b03000b0900200020013a00000b0b00200020012002fc0b000b0600200040000b070020002802080b"
+
+class WasmPerfSession:
+    module: WasmModule
+    inst: WasmInstance
+    error: text
+
+fn _open_session(hex: text) -> WasmPerfSession:
+    val m = wasm_decode_module(wasm_hex_to_bytes(hex))
+    var inst = wasm_instance_new(m)
+    if m.error != "":
+        return WasmPerfSession(module: m, inst: inst, error: "decode:" + m.error)
+    val init = wasm_instance_initialize(inst)
+    if init != "":
+        return WasmPerfSession(module: m, inst: inst, error: "init:" + init)
+    WasmPerfSession(module: m, inst: inst, error: "")
+
+fn _run_export(s: WasmPerfSession, name: text, args: [i64]) -> text:
+    if s.error != "":
+        return s.error
+    val idx = s.module.export_index(name, 0)
+    if idx < 0:
+        return "missing export:" + name
+    val st = wasm_invoke(s.inst, idx, args)
+    if st == WASM_STATUS_TRAP:
+        return "trap:" + s.inst.trap
+    if st != WASM_STATUS_OK:
+        return "status:" + "{st}"
+    if s.inst.results.len() == 0:
+        return "ok"
+    "{s.inst.results[0]}"
+
+describe "WASM engine superinstructions (TODO 723)":
+    it "fuses local arithmetic chains in basic blocks without crossing block boundaries":
+        val s = _open_session(M1_SUPERINST_HEX)
+        expect(s.error).to_equal("")
+
+        # f0: add_sub_mul -> [0x200 (LGET2_IADD), 0, 1, 0x201 (LGET2_ISUB), 0, 1, 0x6C, 0x0F]
+        val c0 = s.module.funcs[0].code
+        expect(c0.len()).to_equal(8)
+        expect(c0[0]).to_equal(0x200)
+        expect(c0[3]).to_equal(0x201)
+
+        # f1: lset_chain -> [0x203 (LGET2_IADD_LSET), 0, 1, 0, 0x205 (LGET2_IMUL_LSET), 0, 1, 0, 0x20, 0, 0x0F]
+        val c1 = s.module.funcs[1].code
+        expect(c1.len()).to_equal(11)
+        expect(c1[0]).to_equal(0x203)
+        expect(c1[4]).to_equal(0x205)
+
+        # f2: const_chain -> [0x208 (LGET_ICONST_IADD_LSET), 0, 10, 0, 0x207 (LGET_ICONST_ISUB), 0, -3, 0x0F]
+        val c2 = s.module.funcs[2].code
+        expect(c2.len()).to_equal(8)
+        expect(c2[0]).to_equal(0x208)
+        expect(c2[4]).to_equal(0x207)
+
+        # f3/f4/f5: cmp_br_if superinstructions
+        expect(s.module.funcs[3].code[0]).to_equal(0x20A)
+        expect(s.module.funcs[4].code[2]).to_equal(0x20A)
+        expect(s.module.funcs[5].code[2]).to_equal(0x20B)
+
+        # f6: no_cross_block -> local.get 0 | block | local.get 1 | end | i32.add | end (no fusion!)
+        val c6 = s.module.funcs[6].code
+        expect(c6[0]).to_equal(0x20)
+        expect(c6[2]).to_equal(0x20)
+        expect(c6[4]).to_equal(0x6A)
+
+    it "computes exact arithmetic, aliasing local.set, and conditional branches":
+        val s = _open_session(M1_SUPERINST_HEX)
+        expect(_run_export(s, "add_sub_mul", [10, 3])).to_equal("91")
+        expect(_run_export(s, "add_sub_mul", [-2147483648, 1])).to_equal("2147483647")
+
+        expect(_run_export(s, "lset_chain", [4, 5])).to_equal("45")
+        expect(_run_export(s, "const_chain", [7])).to_equal("20")
+        expect(_run_export(s, "const_chain", [2147483640])).to_equal("-2147483643")
+
+        expect(_run_export(s, "cmp2_br_void", [2, 9])).to_equal("42")
+        expect(_run_export(s, "cmp2_br_void", [9, 2])).to_equal("99")
+
+        expect(_run_export(s, "cmp2_br_val", [5, 5])).to_equal("77")
+        expect(_run_export(s, "cmp2_br_val", [4, 5])).to_equal("11")
+
+        expect(_run_export(s, "cmp_const_br_val", [5])).to_equal("55")
+        expect(_run_export(s, "cmp_const_br_val", [6])).to_equal("22")
+
+        expect(_run_export(s, "no_cross_block", [19, 23])).to_equal("42")
+        expect(_run_export(s, "loop_sum", [7, 6])).to_equal("42")
+
+    it "charges exact instruction step counts for fused superinstructions":
+        val s_ok = _open_session(M1_SUPERINST_HEX)
+        # 2 loop iterations = 2*(4 + 4 + 4) + trailing local.get + end (2) = 26 steps
+        s_ok.inst.max_steps = 26
+        expect(_run_export(s_ok, "loop_sum", [5, 2])).to_equal("10")
+        expect(s_ok.inst.steps).to_equal(26)
+
+        val s_trap = _open_session(M1_SUPERINST_HEX)
+        # During iter 1: 4 (0x203) + 4 (0x209) + 4 (0x20B) = 12 > 11 -> traps before branch
+        s_trap.inst.max_steps = 11
+        expect(_run_export(s_trap, "loop_sum", [5, 2])).to_equal("trap:step budget exceeded")
+
+        val s_trap_last = _open_session(M1_SUPERINST_HEX)
+        s_trap_last.inst.max_steps = 25
+        expect(_run_export(s_trap_last, "loop_sum", [5, 2])).to_equal("trap:step budget exceeded")
+
+describe "WASM engine fast linear memory access (TODO 724)":
+    it "handles aligned and unaligned i32, i64, f32, f64 load and store":
+        val s = _open_session(M2_MEMORY_HEX)
+        expect(s.error).to_equal("")
+
+        # Aligned i32 at offset 0 (a % 8 == 0) and offset 4 (a % 8 == 4), including negative sign bit
+        expect(_run_export(s, "store32", [0, 0x12345678])).to_equal("ok")
+        expect(_run_export(s, "store32", [4, -2147483648])).to_equal("ok")
+        expect(_run_export(s, "load32", [0])).to_equal("305419896")
+        expect(_run_export(s, "load32", [4])).to_equal("-2147483648")
+
+        # Unaligned i32 read across 8-byte word boundary
+        expect(_run_export(s, "store32", [9, -1])).to_equal("ok")
+        expect(_run_export(s, "load32", [9])).to_equal("-1")
+
+        # Aligned i64 (positive and WASM_I64_MIN) & unaligned i64 crossing 8-byte boundary
+        val big_pos = 0x7FEDCBA987654321
+        val i64_min = -9223372036854775807 - 1
+        expect(_run_export(s, "store64", [16, big_pos])).to_equal("ok")
+        expect(_run_export(s, "load64", [16])).to_equal("{big_pos}")
+        expect(_run_export(s, "store64", [24, i64_min])).to_equal("ok")
+        expect(_run_export(s, "load64", [24])).to_equal("{i64_min}")
+        expect(_run_export(s, "store64", [37, 0x0102030405060708])).to_equal("ok")
+        expect(_run_export(s, "load64", [37])).to_equal("72623859790382856")
+        # Bytes [40..43] inside that unaligned store64 are [0x05, 0x04, 0x03, 0x02] => 0x02030405
+        expect(_run_export(s, "load32", [40])).to_equal("33752069")
+
+        # f32 (aligned high & low halves) and f64 bits preserved verbatim
+        expect(_run_export(s, "storef32", [52, -1082130432])).to_equal("ok")
+        expect(_run_export(s, "loadf32", [52])).to_equal("-1082130432")
+        expect(_run_export(s, "storef64", [64, 4614256656552045848])).to_equal("ok")
+        expect(_run_export(s, "loadf64", [64])).to_equal("4614256656552045848")
+
+    it "keeps mem_words coherent across store8, memory.fill, and memory.grow":
+        val s = _open_session(M2_MEMORY_HEX)
+
+        # store8 mutating a single byte updates aligned i32.load word cache
+        expect(_run_export(s, "store32", [0, 0x11223344])).to_equal("ok")
+        expect(_run_export(s, "store8", [1, 0xAB])).to_equal("ok")
+        expect(_run_export(s, "load32", [0])).to_equal("287484740")
+
+        # memory.fill updates aligned i32 & i64 reads
+        expect(_run_export(s, "memfill", [80, 0x5A, 16])).to_equal("ok")
+        expect(_run_export(s, "load32", [80])).to_equal("1515870810")
+        expect(_run_export(s, "load32", [84])).to_equal("1515870810")
+        expect(_run_export(s, "load64", [88])).to_equal("6510615555426900570")
+
+        # memory.grow expands word cache so page 1+ fast paths work cleanly
+        expect(_run_export(s, "memgrow", [1])).to_equal("1")
+        expect(_run_export(s, "store64", [65536, 0x1122334455667788])).to_equal("ok")
+        expect(_run_export(s, "load64", [65536])).to_equal("1234605616436508552")
+
+    it "traps on out-of-bounds and 64-bit address-plus-offset wraparound":
+        val s = _open_session(M2_MEMORY_HEX)
+        expect(_run_export(s, "load32", [65533])).to_equal("trap:out of bounds memory access")
+        expect(_run_export(s, "load64", [65530])).to_equal("trap:out of bounds memory access")
+        expect(_run_export(s, "load32_off8", [-4])).to_equal("trap:out of bounds memory access")
+        expect(_run_export(s, "load32_off8", [-1])).to_equal("trap:out of bounds memory access")
