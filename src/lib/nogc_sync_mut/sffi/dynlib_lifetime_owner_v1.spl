@@ -4,9 +4,9 @@
 # last admitted call returns. Identities never repeat within this process.
 
 # Integer-sentinel exclusion gates use the non-generic runtime-equivalent owner.
-use std.nogc_sync_mut.concurrent.mutex.{Mutex, mutex_new_gate, mutex_lock_gate, mutex_unlock_gate}
+use std.nogc_sync_mut.concurrent.mutex.{mutex_new_gate_handle, mutex_lock_gate_handle, mutex_unlock_gate_handle}
 use std.nogc_sync_mut.sffi.concurrent.{
-    atomic_int_new, atomic_int_compare_exchange, atomic_int_store
+    atomic_int_new, atomic_int_load, atomic_int_compare_exchange, atomic_int_store
 }
 
 @unsafe(reason: "releases the native library after its final admitted use", capabilities: [ffi])
@@ -32,33 +32,36 @@ fn _dynlib_lifetime_initial_v1() -> _DynlibLifetimeStateV1:
     _DynlibLifetimeStateV1(next_identity: 1u64, entries: [],
         result_identity: 0u64, result_handle: 0, result_accepted: false)
 
-# Lazy, thread-safe exclusion gate; the state stays Simple-side (same fix as
-# nvfs_device_identity_owner_v1): a struct protected value comes back nil
-# through the interpreter's rt_mutex value bridge, which can fault with the
-# real lock held and block every later owner call. Lazy creation avoids eager
-# module-init Mutex allocation failures in the Rust seed interpreter while
-# the atomic state machine prevents two threads from racing on first use.
-var _dynlib_lifetime_gate_init_v1: i64 = atomic_int_new(0)
-var _dynlib_lifetime_gate_v1: Mutex? = None
+# Scalar runtime mutex handle stored in an atomic i64 cell:
+#   0 = uninitialized, -1 = initializing, > 0 = live runtime mutex handle.
+# Eager atomic_int_new(0) runs safely during module init; lazy mutex creation
+# avoids module-init private helper lookup failures while remaining atomic,
+# leak-free across global resets, and fail-closed on lock/unlock failure.
+var _dynlib_lifetime_gate_cell_v1: i64 = atomic_int_new(0)
 var _dynlib_lifetime_state_v1: _DynlibLifetimeStateV1 = _dynlib_lifetime_initial_v1()
 
-fn _dynlib_lifetime_gate_acquire_v1() -> Mutex:
-    match _dynlib_lifetime_gate_v1:
-        case Some(active):
-            val _ = mutex_lock_gate(active)
-            active
-        case None:
-            while not atomic_int_compare_exchange(_dynlib_lifetime_gate_init_v1, 0, 1):
-                pass
-            if _dynlib_lifetime_gate_v1 == None:
-                _dynlib_lifetime_gate_v1 = Some(mutex_new_gate(0))
-            val gate = _dynlib_lifetime_gate_v1.unwrap()
-            atomic_int_store(_dynlib_lifetime_gate_init_v1, 0)
-            val _ = mutex_lock_gate(gate)
-            gate
+fn _dynlib_lifetime_gate_handle_v1() -> i64:
+    var handle = atomic_int_load(_dynlib_lifetime_gate_cell_v1)
+    while handle <= 0:
+        if handle == 0 and atomic_int_compare_exchange(_dynlib_lifetime_gate_cell_v1, 0, -1):
+            val created = mutex_new_gate_handle(0)
+            if created <= 0:
+                atomic_int_store(_dynlib_lifetime_gate_cell_v1, 0)
+                panic("E-SFFI-DYNLIB-GATE-INIT: dynlib lifetime owner lock init failed")
+            atomic_int_store(_dynlib_lifetime_gate_cell_v1, created)
+            return created
+        handle = atomic_int_load(_dynlib_lifetime_gate_cell_v1)
+    handle
 
-fn _dynlib_lifetime_gate_release_v1(gate: Mutex):
-    val _ = mutex_unlock_gate(gate, 0)
+fn _dynlib_lifetime_gate_acquire_v1() -> i64:
+    val handle = _dynlib_lifetime_gate_handle_v1()
+    if mutex_lock_gate_handle(handle).is_none():
+        panic("E-SFFI-DYNLIB-GATE-LOCK: dynlib lifetime owner lock unavailable")
+    handle
+
+fn _dynlib_lifetime_gate_release_v1(gate: i64):
+    if mutex_unlock_gate_handle(gate, 0) != 1:
+        panic("E-SFFI-DYNLIB-GATE-UNLOCK: dynlib lifetime owner lock release failed")
 
 fn _dynlib_lifetime_index_v1(state: _DynlibLifetimeStateV1, identity: u64) -> i64:
     var first = 0

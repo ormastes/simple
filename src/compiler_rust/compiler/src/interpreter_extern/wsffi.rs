@@ -1287,6 +1287,45 @@ mod tests {
         assert!(spl_wffi_call_i64(&[Value::Int(return_i64 as usize as i64), values, Value::Int(1),]).is_err());
     }
 
+    #[cfg(windows)]
+    fn resolve_windows_c_compiler() -> String {
+        for key in ["CC", "CC_x86_64_pc_windows_gnullvm"] {
+            if let Ok(value) = std::env::var(key) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            let toolchains = std::path::PathBuf::from(home).join(".simple/toolchains");
+            if let Ok(entries) = std::fs::read_dir(toolchains) {
+                let mut preferred = Vec::new();
+                let mut fallback = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if !name.starts_with("llvm-mingw-") {
+                        continue;
+                    }
+                    let clang = entry.path().join("bin/clang.exe");
+                    if clang.is_file() {
+                        if name.ends_with("-ucrt-x86_64") {
+                            preferred.push(clang);
+                        } else {
+                            fallback.push(clang);
+                        }
+                    }
+                }
+                preferred.sort();
+                fallback.sort();
+                if let Some(best) = preferred.pop().or_else(|| fallback.pop()) {
+                    return best.to_string_lossy().into_owned();
+                }
+            }
+        }
+        "clang".to_string()
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn backend_plugin_bridge_runs_real_v1_fixture_and_packs_canonical_envelope() {
@@ -1297,7 +1336,7 @@ mod tests {
         let (compiler, flags, ext) = ("cc".to_string(), vec!["-std=c11", "-fPIC", "-shared", "-I"], "so");
         #[cfg(windows)]
         let (compiler, flags, ext) = (
-            std::env::var("CC").unwrap_or_else(|_| "clang".to_string()),
+            resolve_windows_c_compiler(),
             vec!["-std=c11", "-shared", "-I"],
             "dll",
         );
