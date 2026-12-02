@@ -152,3 +152,65 @@ fn nonlocal_overlay_entries_match_the_overlay_walk_it_replaced() {
     assert!(!got.is_empty(), "fixture must produce a non-empty set");
     assert!(env.nonlocal_overlay_audit_misses().is_empty());
 }
+
+// INSERT-STR: `insert_str(&str, v)` is `insert(String, v)` minus the key
+// allocations on a re-assignment. Both must leave an identical frame: same
+// visible value, same returned old value, same dirty set, same nonlocal-overlay
+// superset, same tombstone clearing -- across every ordering of the name's
+// declaration state.
+#[test]
+fn insert_str_matches_insert_for_every_declaration_state() {
+    fn snapshot(env: &CowEnv, key: &str) -> (Option<i64>, Vec<String>, usize, bool) {
+        let mut dirty: Vec<String> = env.dirty_names().cloned().collect();
+        dirty.sort();
+        let v = env.get(key).and_then(|v| v.as_int().ok());
+        (v, dirty, env.nonlocal_overlay_entries().count(), env.is_local(key))
+    }
+    // Each setup builds the same starting frame for both variants.
+    let setups: Vec<(&str, fn(&mut CowEnv))> = vec![
+        ("absent", |_| {}),
+        ("present", |e| {
+            e.insert("x".into(), Value::Int(1));
+        }),
+        ("present+local", |e| {
+            e.mark_local("x");
+            e.insert("x".into(), Value::Int(1));
+        }),
+        ("present+block-local", |e| {
+            e.insert("x".into(), Value::Int(1));
+            e.enter_block_local("x");
+        }),
+        ("present+cleared-dirty", |e| {
+            e.insert("x".into(), Value::Int(1));
+            e.clear_dirty();
+        }),
+        ("tombstoned", |e| {
+            e.insert("x".into(), Value::Int(1));
+            e.remove("x");
+        }),
+    ];
+    for (label, setup) in setups {
+        let mut a = CowEnv::new();
+        let mut b = CowEnv::new();
+        setup(&mut a);
+        setup(&mut b);
+        let old_a = a.insert("x".to_string(), Value::Int(7));
+        let old_b = b.insert_str("x", Value::Int(7));
+        assert_eq!(
+            old_a.and_then(|v| v.as_int().ok()),
+            old_b.and_then(|v| v.as_int().ok()),
+            "old value: {label}"
+        );
+        assert_eq!(snapshot(&a, "x"), snapshot(&b, "x"), "frame state: {label}");
+        assert!(b.nonlocal_overlay_audit_misses().is_empty(), "superset: {label}");
+        // A second write (the loop case) stays identical too.
+        let old_a = a.insert("x".to_string(), Value::Int(8));
+        let old_b = b.insert_str("x", Value::Int(8));
+        assert_eq!(
+            old_a.and_then(|v| v.as_int().ok()),
+            old_b.and_then(|v| v.as_int().ok()),
+            "old value (2nd): {label}"
+        );
+        assert_eq!(snapshot(&a, "x"), snapshot(&b, "x"), "frame state (2nd): {label}");
+    }
+}

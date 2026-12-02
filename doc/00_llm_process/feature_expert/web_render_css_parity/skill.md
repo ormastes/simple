@@ -7457,3 +7457,37 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 |---|---|
 | flex item after `ol`: disc at 877 vs 876 (k = 4) | FIXED (zoomed LayoutUnit ceil) |
 | `ul` text glyph sub-pixel phase in that row | open (text lane) |
+
+## 2026-12-03 — Round 3: Skia GPU three-way at 4x (`work/render-parity-r3-20261203`)
+
+- **Capture.** `chrome_web_bench.mjs` takes `DEVICE_SCALE=K` (round 1 noted it drove dpr 1 only): `--force-device-scale-factor`, the CDP device-metrics override and the screenshot clip all use K, and it throws unless the PNG is exactly `(W*K)x(H*K)`. K=4 gives 3600x3040. It also prints `skia_features=` from `SystemInfo.featureStatus`.
+- **Which Skia.** `gpu_compositing=enabled rasterization=enabled_force`, `gl_impl=(gl=egl-angle,angle=vulkan)` on NVIDIA GB10, `skia_graphite:disabled_off` => **Skia Ganesh** (not Graphite) on Chromium 159.0.8154.6.
+- **Gate.** `sh scripts/check/check-chrome-gpu-three-way.shs [--reuse] [--out DIR]` (needs `SIMPLE_BIN`, `CHROME_BIN`, `CHROME_NO_SANDBOX=1`, `DISPLAY` of a rootless Xvfb, e.g. `:99`). It reuses the catalog gate for Chrome CPU + Simple cpu_simd + Simple vulkan, captures Chrome GPU, diffs six pairs and ratchets `simple_cpu_vs_gpu` against `chrome_gpu_three_way_baseline.Linux-aarch64.dpr4.txt` (row + max(50 px, 5 %)). It FAILs if vulkan differs from cpu_simd at all. `--reuse` skips the Simple/Chrome-CPU renders.
+- **Traps.** (1) Exporting `VK_ICD_FILENAMES` for Simple's Vulkan lane makes Chrome fall back to software (`gpu_compositing=disabled_software`): the script drops it for Chrome. (2) The Chrome GPU process comes up in software mode on about half the first starts, and a CDP session can hang for 20+ minutes: the script retries (4x), wraps node in `timeout`, and refuses any frame whose log lacks `gpu_compositing=enabled`. (3) Never `pgrep -f <script>` in a wait loop: it matches its own shell.
+- **Table (px > 8 levels, 4x, 900x760 CSS px, interim seed f43f68c218e, base d368380e638).** Identical on two runs.
+
+  | page | Chrome GPU vs CPU | Simple cpu vs GPU | Simple vulkan vs GPU | Simple cpu vs CPU | Simple vulkan vs CPU | vulkan vs cpu |
+  |---|---|---|---|---|---|---|
+  | overview | 198 | 629 | 629 | 711 | 711 | 0 |
+  | html | 124 | 989 | 989 | 1029 | 1029 | 0 |
+  | css-layout | 753 | 1920 | 1920 | 1930 | 1930 | 0 |
+  | css-paint | 289 | 775 | 775 | 865 | 865 | 0 |
+  | forms-media | 940 | 3860 | 3860 | 4322 | 4322 | 0 |
+  | animation | 610 | 620 | 620 | 919 | 919 | 0 |
+  | evidence | 88 | 56 | 56 | 131 | 131 | 0 |
+  | tab-bar | 280 | 1000 | 1000 | 1259 | 1259 | 0 |
+
+  Chrome's own GPU and software frames differ by up to 940 px, so a Simple frame cannot match both; Simple is closer to the GPU frame on every page (evidence 56 vs 131, animation 620 vs 919). The CPU columns equal the round 2 totals (no drift).
+- **RenderDoc: works here.** `renderdoccmd` from `~/toolchains/renderdoc/build` (v1.36, built without root, `etc/vulkan/implicit_layer.d/renderdoc_capture.json` present). Steps: `VK_ADD_IMPLICIT_LAYER_PATH=$R/etc/vulkan/implicit_layer.d LD_LIBRARY_PATH=$R/lib SIMPLE_EXECUTION_MODE=interpret RDOC_HTML_PATH=<page> $R/bin/renderdoccmd capture -d <repo> -c <out>/web -w $SIMPLE_BIN run src/app/test/renderdoc_web_page_capture.spl`. First try on `evidence.html` (900x760, 1x): `renderdoc_start=1 capturing_after_start=1 renderdoc_end=1 num_captures=1`, `web_capture.rdc` 208,485 bytes, magic `RDOC`, `renderdoccmd convert -c xml` names driver Vulkan and `NVIDIA GB10`. Limits: that capture program has no device-scale input, so the frame is 1x; the hardcoded seed path in `check-renderdoc-vulkan-capture.shs` (`src/compiler_rust/target/release/simple`) does not exist in a worktree. Chrome-side capture was not attempted.
+
+### 2026-12-03 Round 3: gap table re-measured at 4x vs Chrome CPU, and why no renderer fix landed
+
+- **Round 1's candidates are closed.** Media time `0:00 / 0:00` and the forms-media input value were fixed in round 2 (animation 919 px, no cluster at the media text; forms-media has no input cluster in the top 8). `ul` bullet edge shading is owned by another lane; not touched here.
+- **Re-measured clusters** (8-neighbour, 32 px cells, tol 8; `/tmp` scratch Node differ, not committed). Totals: overview 711, html 1029, css-layout 1930, css-paint 865, forms-media 4322, animation 919, evidence 131, tab-bar 1259 (same as round 2: no drift).
+  1. forms-media (183..657, 1376..1605): 1065 px, max 57. "Exercise controls" button label + `<summary>` "Disclosure widget".
+  2. css-layout (3074..3379, 907..1034): 1288 px, max 79. White "absolute" label on a green pill.
+  3. forms-media `values=eleme…` text rows, 2 x 347 + 2 x 190 + 2 x 182 px, max 66.
+  4. tab-bar (201..533, 140..267): 625 px, max 17 (just above tol).
+  5. 70 px max 94 clusters at (379, y): `ul` bullets (other lane).
+- **Diagnosis: none of 1-4 has a placement cause.** For each region I computed the best sub-pixel shift of Simple's ink column / row profile against Chrome's: 0.00 px in x and y for the button label, the summary text and the forms-media text, -0.10 px x for the white pill label. Per-row ink sums agree to < 0.5 % (e.g. `values=` rows 2518..2553: Chrome 5272 vs Simple 5285 at one row), yet each row still has 7..15 pixels over tol 8. Coverage cross-tab of the summary text: Chrome cov = Simple cov within 0.3 of 32 steps (no LUT, so not a preblend error); Simple has slightly MORE ink for dark text (mass +0.7 %) and LESS for light-on-dark text (-1.5 %, -1.8 %), i.e. the sign flips with polarity.
+- **Conclusion.** What is left is per-edge anti-aliasing coverage of the gray glyph outline fill (Skia AAA vs our `_aaa_walk_*`), with a polarity-dependent mass bias. That is font-rasterizer internals, not a small change, so no guess was committed (assignment rule). Next step for whoever takes it: dump the same glyph (`v`, `e`, `=`) at 64 device px from Skia's `SkScan_AAAPath` and from `sfnt_gray_outline_raster` and diff per-edge coverage; check light-on-dark first, since the bias is largest there (white pill label: Simple mass 1,973,560 vs Chrome 2,004,315).
