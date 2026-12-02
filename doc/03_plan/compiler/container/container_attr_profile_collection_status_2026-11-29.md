@@ -27,10 +27,10 @@ No earlier plan doc held a status for these stages, so this file is the status r
   - #13782 (M6 default flip): `SIMPLE_BACKEND_PLUGIN_DESCRIBE` flipped default ON and `dynamic_real_descriptor_spec` un-tagged.
 - Fresh rebuilt Windows seed `C:/dev/keep/seeds/simple-local-20261202-carbon.exe` (`SEED_REV=79c37ff993725aff4de254acf59cf04a4c600957`, `71,053,824` bytes, SHA-256 `C51EC2EB5FF1C6575ADDEBDAF6E238EE3E77E54A850DEC7BBAB7023290EF7846`) containing `#13583` fail-closed `config.rs`, verified on smoke specs: `bare_module_const_assign_owner_spec` 3/3, `bare_module_const_assign_transitive_spec` 3/3, `tcp_peer_probe_spec` 4/4, `tls_upgrade_tcp_spec` 3/3, `async_ssr_peer_probe_contract_spec` 2/2, `dynamic_real_descriptor_spec` 2/2.
 - Supporting: #12769 decision/condition coverage gate; #12822 `expect_panic` matchers; #12851 panic-branch MC/DC specs; seed fixes #12941 (args evaluated once), #12957 and #12984 (`use lazy`), #13074 (option-shape guard undo log), #13125 (imported generic fn accepts class argument), #13175 (`seed_call_arg_operator_index_may_run_twice`), #13185 (`interpreter_generic_overload_candidate_never_scores`), #13378 (`any-relay`).
+- `AttributeStoreV1<i64>` (`extra`, `op`) on Cranelift native: fixed by #13812 (imported method parameter types recorded for erased generic ANY boxing); per that PR, `attribute_schema_v1.spl` + `expr_attr_switch.spl` Cranelift native-build passes modes 1-3 on all 4 placements (`ALL_ATTRIBUTE_STORE_CHECKS_PASS`). The `P5_I64_ATTR_PROBE` row below predates #13812 and has not been re-run here.
 
 ## Still open (NOT landed)
 - S2 Linux `/proc/<pid>/status` `VmRSS` shard-worker totals (proposed `check-process-tree-rss.shs`): Linux-host-only (`review-only from Windows`; Windows S1/S3 + P5 landed in #13665).
-- `AttributeStoreV1<i64>` (`extra`, `op`) on Cranelift native: fixed by #13812 (imported method parameter types recorded for erased generic ANY boxing); per that PR, `attribute_schema_v1.spl` + `expr_attr_switch.spl` Cranelift native-build passes modes 1-3 on all 4 placements (`ALL_ATTRIBUTE_STORE_CHECKS_PASS`). The `P5_I64_ATTR_PROBE` row below predates #13812 and has not been re-run here.
 - Pointer layouts: language-blocked on stable element handle across growth/rehash.
 - `use lazy` deferral covers the interpreter lane only; the JIT lane is still eager.
 
