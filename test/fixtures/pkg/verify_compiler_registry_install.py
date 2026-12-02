@@ -50,6 +50,13 @@ def packed_closure_inventory(packed_tar, executable="bin/simple.exe"):
     return inventory
 
 
+def find_installed_compiler(store, executable):
+    matches = [path for path in long_path(store).rglob(Path(executable).name)
+               if path.parent.name == "bin" and not path.is_symlink() and path.is_file()]
+    assert len(matches) == 1, matches
+    return matches[0]
+
+
 def verify_installed_closure(installed_compiler, inventory, executable="bin/simple.exe"):
     assert installed_compiler.parent.name == "bin"
     generation = installed_compiler.parent.parent
@@ -101,16 +108,30 @@ def closure_selfcheck():
             target.write_bytes(original)
         (generation / "extra").write_bytes(b"unexpected")
         refuses()
-    if os.name == "posix":
-        with tempfile.TemporaryDirectory(prefix="pkg-posix-mode-oracle-") as temporary:
-            generation = Path(temporary)
-            inventory = {}
-            for name in expected_members("bin/simple"):
-                destination = generation / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(name.encode("ascii"))
-                inventory[name] = (destination.stat().st_size, file_digest(destination))
-            executable = generation / "bin/simple"
+    with tempfile.TemporaryDirectory(prefix="pkg-posix-mode-oracle-") as temporary:
+        store = Path(temporary)
+        generation = store / "installed"
+        inventory = {}
+        for name in expected_members("bin/simple"):
+            destination = generation / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(name.encode("ascii"))
+            inventory[name] = (destination.stat().st_size, file_digest(destination))
+        executable = generation / "bin/simple"
+        assert (generation / "share/simple").is_dir()
+        assert len(list(store.rglob("simple"))) == 2
+        assert find_installed_compiler(store, "bin/simple").resolve() == long_path(executable).resolve()
+        duplicate = store / "duplicate/bin/simple"
+        duplicate.parent.mkdir(parents=True)
+        duplicate.write_bytes(b"unexpected")
+        try:
+            find_installed_compiler(store, "bin/simple")
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("Closure oracle accepted duplicate installed compilers")
+        duplicate.unlink()
+        if os.name == "posix":
             executable.chmod(0o755)
             verify_installed_closure(executable, inventory, "bin/simple")
             executable.chmod(0o644)
@@ -271,7 +292,7 @@ def main():
         f"--registry-snapshot-dir={snapshot}", f"--toolchain-version={toolchain}",
         "--kind=compiler", "--phase=4", "--json"]))
     assert installed == {"status": "activated", "archive_sha256": digest}
-    (installed_compiler,) = long_path(store).rglob(Path(executable).name)
+    installed_compiler = find_installed_compiler(store, executable)
     assert file_digest(installed_compiler) == args.expected_sha256
     if args.strict_closure:
         verify_installed_closure(installed_compiler, inventory, executable)
