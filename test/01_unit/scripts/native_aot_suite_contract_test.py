@@ -175,5 +175,84 @@ class NativeEvidenceContract(unittest.TestCase):
             self.assertIn("fixture runner failure", (run / "runner.log").read_text())
 
 
+    def test_phase_matrix_consumes_validated_native_receipt(self):
+        # Exercise the production suite dispatcher and count reader together
+        # with the actual native text validator. This remains a contract
+        # fixture, not a claim that the synthetic artifact executed native code.
+        phase = (ROOT / "scripts/bootstrap/bootstrap-phase-verification.shs").read_text()
+        suite = phase[phase.index("run_native_aot_suite() {"):].split("\n}\n", 1)[0] + "\n}\n"
+        reader = ""
+        if "native_aot_assertion_count() {" in phase:
+            reader = phase[phase.index("native_aot_assertion_count() {"):].split("\n}\n", 1)[0] + "\n}\n"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            f = self.fixture(root)
+            result = self.validate(f)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            wrong_format = subprocess.run(["perl", str(ROOT / "scripts/bootstrap/validate-test-runner-json.pl"),
+                str(f["log"])], capture_output=True, text=True, timeout=5)
+            self.assertEqual(wrong_format.returncode, 91)
+            self.assertIn("expected exactly one terminal JSON row", wrong_format.stderr)
+            receipt = f["receipt"]
+            script = reader + suite + r"""
+set -eu
+source_root=$1 work_root=$2 summary=$3 validated_receipt=$4
+verification_backend=llvm compiler_cli=compiler compiler_cli_sha=producer
+command_owner_receipt=owner test_runner=runner build_threads=2 runtime_path=- runtime_cache_identity=runtime
+hash_file() { printf 'fixture-digest\n'; }
+die() { echo "$*" >&2; exit 1; }
+run_matrix_task() {
+  [ "$1" = native_test ] && [ "$2" = --verification-command-owner-receipt=owner ]
+  case "$3" in
+    --verification-native-aot-evidence=*) target=${3#*=} ;;
+    *) echo 'native suite selected the wrong verdict contract' >&2; exit 1 ;;
+  esac
+  # The actual validator above produced the receipt; this dispatcher fixture
+  # supplies it at the fresh path that the production row selected.
+  cp "$validated_receipt" "$target"
+  native_aot_assertion_count "$target" >"$work_root/count"
+  matrix_task_passed=1
+}
+run_native_aot_suite native_test test/example_spec.spl
+"""
+            work = root / "matrix"
+            work.mkdir()
+            summary = work / "summary"
+            result = subprocess.run(["sh", "-c", script, "matrix-fixture", str(ROOT),
+                str(work), str(summary), str(receipt)], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((work / "count").read_text(), "3\n")
+            self.assertIn("native_aot_task=native_test|backend=llvm|", summary.read_text())
+
+    def test_phase_native_receipt_count_fails_closed(self):
+        phase = (ROOT / "scripts/bootstrap/bootstrap-phase-verification.shs").read_text()
+        reader = phase[phase.index("native_aot_assertion_count() {"):].split("\n}\n", 1)[0] + "\n}\n"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            f = self.fixture(root)
+            self.assertEqual(self.validate(f).returncode, 0)
+            receipt = f["receipt"]
+            valid = receipt.read_text()
+            cases = {
+                "zero": valid.replace("assertions_passed=3", "assertions_passed=0"),
+                "malformed": valid.replace("assertions_passed=3", "assertions_passed=bad"),
+                "duplicate": valid + "assertions_passed=3\n",
+                "wrong-schema": valid.replace("simple-native-aot-suite-evidence-v1", "unknown"),
+                "zero-files": valid.replace("file_count=1", "file_count=0"),
+                "too-many-files": valid.replace("file_count=1", "file_count=4"),
+            }
+            for name, contents in cases.items():
+                with self.subTest(name=name):
+                    changed = root / name
+                    changed.write_text(contents)
+                    result = subprocess.run(["sh", "-c", reader + 'native_aot_assertion_count "$1"',
+                        "receipt-fixture", str(changed)], capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 91, result.stderr)
+                    self.assertEqual(result.stdout, "")
+            result = subprocess.run(["sh", "-c", reader + 'native_aot_assertion_count "$1"',
+                "receipt-fixture", str(root / "missing")], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 91)
+
+
 if __name__ == "__main__":
     unittest.main()
