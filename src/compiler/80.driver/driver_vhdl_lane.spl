@@ -16,18 +16,8 @@
 # An empty slot fails closed with PLUG-E-NOTFOUND naming the vhdl backend. It
 # never crashes and never falls back to another backend.
 
-use compiler.common.driver_core_types.{CompileResult, compileoptions_effective_mir_opt_level}
-use compiler.common.assurance.policy_schema.{AssuranceStrictness}
-use compiler.backend.backend_plugin.loader.{load_backend}
+use compiler.common.driver_core_types.{CompileResult}
 use compiler.driver.driver_types.{CompileContext}
-use compiler.driver.driver_backend_plugin_selection.{driver_portable_mir_backend_request_v1}
-use compiler.driver.driver_vhdl_catalog_artifact_codec_v1.{vhdl_catalog_artifact_decode_v1}
-use compiler.driver.driver_vhdl_catalog_artifact_input_v1.{vhdl_artifact_input_from_facts_v1,
-    vhdl_artifact_apply_strict_generation_v1, vhdl_publish_catalog_artifacts_v1}
-use compiler.mir.hwir.types.{CoreConfig}
-use compiler.mir.mir_aop_injection.{aop_advices_requested, aop_weave_count}
-use compiler.mir.vhdl_catalog_declarations_v1.{vhdl_catalog_project_declarations_v1}
-use compiler.mir.vhdl_catalog_request_v1.{VhdlCatalogRequestV1}
 use compiler.driver.driver_compiler_type.{CompilerDriver}
 use compiler.backend.static_backend_registry.{installed_k1_static_backend_policy_v1}
 
@@ -37,7 +27,12 @@ pub struct DriverVhdlLaneV1:
     compile_driver_fn: fn(CompilerDriver, text) -> CompileResult
     compile_file_fn: fn(text, text) -> CompileResult
 
+pub struct DriverVhdlCatalogProviderSlotV1:
+    name: text
+    compile_catalog_fn: fn(CompileContext, text) -> CompileResult
+
 var _driver_vhdl_lanes_v1: [DriverVhdlLaneV1] = []
+var _driver_vhdl_catalog_providers_v1: [DriverVhdlCatalogProviderSlotV1] = []
 
 pub fn install_driver_vhdl_lane_v1(lane: DriverVhdlLaneV1) -> bool:
     if lane.name == "":
@@ -45,6 +40,16 @@ pub fn install_driver_vhdl_lane_v1(lane: DriverVhdlLaneV1) -> bool:
     if _driver_vhdl_lanes_v1.len() > 0:
         return _driver_vhdl_lanes_v1[0].name == lane.name
     _driver_vhdl_lanes_v1 = [lane]
+    true
+
+# reason: boolean installation verdict matches install_driver_vhdl_lane_v1 ABI
+@allow(primitive_api)
+pub fn install_driver_vhdl_catalog_provider_v1(slot: DriverVhdlCatalogProviderSlotV1) -> bool:
+    if slot.name == "":
+        return false
+    if _driver_vhdl_catalog_providers_v1.len() > 0:
+        return _driver_vhdl_catalog_providers_v1[0].name == slot.name
+    _driver_vhdl_catalog_providers_v1 = [slot]
     true
 
 pub fn installed_driver_vhdl_lane_name_v1() -> text:
@@ -88,69 +93,10 @@ pub fn driver_vhdl_entry_module(ctx: CompileContext) -> Result<text, text>:
             "VHDL compilation requires one explicit entry file in compile options")
     Ok(selected)
 
-fn driver_vhdl_compile_catalog_provider_v1(ctx: CompileContext, output: text) -> CompileResult:
-    val entry = match driver_vhdl_entry_module(ctx):
-        case Ok(value): value
-        case Err(reason): return CompileResult.CodegenError(reason)
-    var expected_config: CoreConfig? = None
-    if ctx.options.riscv_gen2_target != "":
-        if not ctx.assurance_policy.strictness.at_least(AssuranceStrictness.Critical):
-            return CompileResult.CodegenError("HWIR-E-CRITICAL-POLICY: strict RISC-V Gen2 VHDL requires SIMPLE_SAFETY_PROFILE=critical")
-        val config = match CoreConfig.from_critical_target(ctx.options.riscv_gen2_target):
-            case Ok(value): value
-            case Err(reason): return CompileResult.CodegenError(reason)
-        expected_config = Some(config)
-    val request = VhdlCatalogRequestV1(design_name: "simple_vhdl_design", root_modules: [entry],
-        modules: ctx.mir_modules,
-        declarations: vhdl_catalog_project_declarations_v1(ctx.mir_modules, ctx.hir_modules),
-        hardware_metadata: ctx.vhdl_hardware_metadata_rows, fallback_profile: ctx.options.profile,
-        strict_target: ctx.options.riscv_gen2_target, strictness: ctx.assurance_policy.strictness)
-    val admission = driver_portable_mir_backend_request_v1("vhdl", ctx.native_target,
-        compileoptions_effective_mir_opt_level(ctx.options), ctx.options.backend_plugin_path)
-    var session = match load_backend(admission):
-        case Ok(value): value
-        case Err(error): return CompileResult.CodegenError(error.code() + ": " + error.diagnostic())
-    val compiled = session.compile_vhdl_catalog(request)
-    if not session.close():
-        return CompileResult.CodegenError("BACKEND_PLUGIN_TEARDOWN_FAILED: backend session close failed")
-    val result = match compiled:
-        case Ok(value): value
-        case Err(error): return CompileResult.CodegenError(error.message)
-    val facts = match vhdl_catalog_artifact_decode_v1(result.header_output):
-        case Ok(value): value
-        case Err(reason): return CompileResult.CodegenError("VHDL artifact provenance error: " + reason)
-    if facts.root_modules != request.root_modules or facts.catalog_name != request.design_name:
-        return CompileResult.CodegenError("VHDL provider artifact identity differs from the request")
-    for module_name in facts.reachable_modules:
-        if not request.modules.contains_key(module_name):
-            return CompileResult.CodegenError("VHDL provider named an unrequested source module: " + module_name)
-    val requested = aop_advices_requested()
-    val woven = aop_weave_count()
-    if requested > 0 and woven == 0:
-        return CompileResult.CodegenError("VHDL generation refused to emit RTL with unapplied AOP advice")
-    var input = match vhdl_artifact_input_from_facts_v1(facts, ctx.sources, output, ctx.options.profile,
-            requested, woven):
-        case Ok(value): value
-        case Err(reason): return CompileResult.CodegenError("VHDL artifact provenance error: " + reason)
-    if val config = expected_config:
-        if val strict = facts.strict_generation:
-            if strict.xlen != config.xlen or strict.config_profile != config.profile:
-                return CompileResult.CodegenError("VHDL provider strict artifact configuration differs from the request")
-            input = match vhdl_artifact_apply_strict_generation_v1(input, strict):
-                case Ok(value): value
-                case Err(reason): return CompileResult.CodegenError("VHDL strict-HWIR provenance error: " + reason)
-        else:
-            return CompileResult.CodegenError("VHDL provider omitted the strict artifact provenance")
-    elif facts.strict_generation.?:
-        return CompileResult.CodegenError("VHDL provider returned unrequested strict artifact provenance")
-    match vhdl_publish_catalog_artifacts_v1(input, result.text_output):
-        case Ok(_): CompileResult.Success(output)
-        case Err(reason): CompileResult.CodegenError(reason)
-
 pub fn driver_vhdl_lane_compile_v1(driver: CompilerDriver, output: text) -> CompileResult:
     val ctx: CompileContext = driver.ctx
-    if ctx.options.backend_plugin_path != "":
-        return driver_vhdl_compile_catalog_provider_v1(ctx, output)
+    if ctx.options.backend_plugin_path != "" and _driver_vhdl_catalog_providers_v1.len() > 0:
+        return _driver_vhdl_catalog_providers_v1[0].compile_catalog_fn(ctx, output)
     if _driver_vhdl_lanes_v1.len() == 0:
         return CompileResult.CodegenError(driver_vhdl_lane_unavailable_message_v1("--backend=vhdl"))
     _driver_vhdl_lanes_v1[0].compile_driver_fn(driver, output)

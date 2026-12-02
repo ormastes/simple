@@ -1,0 +1,112 @@
+# @jit_spec_entry
+# @req REQ-2D-OFFLOAD-002
+# @cover src/app/ide/gui_native_host.spl 30%
+# @cover src/app/office/gui_native_host.spl 20%
+# @tag: perf, gui, ide, office, engine2d, memory
+"""IDE and Office native hosts give back the frame an input replaces.
+
+Each native host keeps its window's last frame in its state and renders a
+new one per input. The window loop is the state's only holder, and it adopts
+every new state through `ide_native_host_adopt` / `office_native_host_adopt`.
+Under the seed JIT the replaced frame was never released: one 960x600 frame
+(4,500 KB of array capacity) per input.
+
+This spec is that loop without the OS window: 50 inputs, each adopted the
+way `run_ide_native_gui` / `run_office_native_gui` adopt it, releasing
+nothing itself. It requires
+
+- the final frame to be 0 px against a replay of the same inputs through
+  the pure `*_native_type` functions, which never release;
+- array capacity growth per input below `IDE_MAX_KB_PER_FRAME` for the IDE
+  (a quarter frame: the retained engine's own residue, todo 611) and below
+  `ONE_SHOT_MAX_KB_PER_FRAME` for Office. Office still creates and shuts down
+  one engine per frame, and the seed JIT does not free a dead engine's
+  buffers (todo 611 (a)); its bound is one frame of that residue plus a
+  quarter frame, well below the two frames it kept before.
+
+The interpreter owns arrays by value and never retained these frames, so the
+spec requires the JIT.
+Run: `SIMPLE_JIT_SPEC_ENTRY=1 bin/simple run test/05_perf/memory/native_host_frame_replace_memory_spec.spl`
+"""
+
+use std.spec.{describe, it, expect}
+use std.spec.step
+use std.editor.core.session.{EditSession}
+use app.ide.gui_native_host.{ide_native_state_new, ide_native_type, ide_native_host_adopt}
+use app.office.gui_native_host.{office_native_state_new, office_native_type, office_native_host_adopt}
+use std.nogc_sync_mut.sffi.host_heap.{heap_array_capacity_bytes}
+use test.helpers.gpu_offload_perf_ratchet.{gpu_perf_count_mismatches}
+
+extern fn rt_is_jit_runtime() -> bool
+
+val FRAME_KB: i64 = 4500
+val WARM_FRAMES: i64 = 4
+val STEADY_FRAMES: i64 = 50
+val IDE_MAX_KB_PER_FRAME: i64 = 1125
+val ONE_SHOT_MAX_KB_PER_FRAME: i64 = 5625
+
+fn ide_session() -> EditSession:
+    var session = EditSession.new()
+    _ = session.open_file("README.md")
+    session
+
+fn key_for(n: i64) -> text:
+    # Cursor moves: every input re-renders, and the text runs stay the same,
+    # so what grows is frames, not newly rasterized glyph runs.
+    if (n % 2) == 0: "right" else: "left"
+
+describe "Native hosts release the frame an input replaces":
+    it "keeps IDE array capacity flat over 50 adopted inputs":
+        # @req REQ-2D-OFFLOAD-002
+        val is_jit = unsafe(capabilities: [ffi]): rt_is_jit_runtime()
+        expect(is_jit).to_equal(true)
+        step("50 cursor moves adopted the way the window loop adopts them")
+        var st = ide_native_state_new(ide_session(), "editor", "software")
+        var n: i64 = 0
+        while n < WARM_FRAMES:
+            st = ide_native_host_adopt(st, ide_native_type(st, key_for(n)))
+            n = n + 1
+        val cap0 = heap_array_capacity_bytes()
+        while n < WARM_FRAMES + STEADY_FRAMES:
+            st = ide_native_host_adopt(st, ide_native_type(st, key_for(n)))
+            n = n + 1
+        val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+        step("The final frame equals a replay that never releases")
+        var replay = ide_native_state_new(ide_session(), "editor", "software")
+        n = 0
+        while n < WARM_FRAMES + STEADY_FRAMES:
+            replay = ide_native_type(replay, key_for(n))
+            n = n + 1
+        val mismatches = gpu_perf_count_mismatches(st.last_frame.pixels, replay.last_frame.pixels)
+        print "[native-host-memory] app=ide 960x600: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} frame_kb={FRAME_KB} mismatches={mismatches} render_count={st.render_count}"
+        expect(st.render_count).to_equal(replay.render_count)
+        expect(st.last_frame.pixels.len()).to_equal(960 * 600)
+        expect(mismatches).to_equal(0)
+        expect(cap_kb < IDE_MAX_KB_PER_FRAME).to_equal(true)
+
+    it "keeps Office array capacity bounded over 50 adopted inputs":
+        # @req REQ-2D-OFFLOAD-002
+        step("Word: 50 inputs adopted the way the window loop adopts them")
+        var st = office_native_state_new("word", "software")
+        var n: i64 = 0
+        while n < WARM_FRAMES:
+            st = office_native_host_adopt(st, office_native_type(st, key_for(n)))
+            n = n + 1
+        val cap0 = heap_array_capacity_bytes()
+        while n < WARM_FRAMES + STEADY_FRAMES:
+            st = office_native_host_adopt(st, office_native_type(st, key_for(n)))
+            n = n + 1
+        val cap_kb = (heap_array_capacity_bytes() - cap0) / 1024 / STEADY_FRAMES
+        step("The final frame equals a replay that never releases")
+        var replay = office_native_state_new("word", "software")
+        n = 0
+        while n < WARM_FRAMES + STEADY_FRAMES:
+            replay = office_native_type(replay, key_for(n))
+            n = n + 1
+        val mismatches = gpu_perf_count_mismatches(st.last_frame.pixels, replay.last_frame.pixels)
+        print "[native-host-memory] app=office 960x600: frames={STEADY_FRAMES} capacity_kb_per_frame={cap_kb} frame_kb={FRAME_KB} mismatches={mismatches} render_count={st.render_count}"
+        expect(st.render_count).to_equal(replay.render_count)
+        expect(st.last_frame.pixels.len()).to_equal(960 * 600)
+        expect(mismatches).to_equal(0)
+        expect(cap_kb < ONE_SHOT_MAX_KB_PER_FRAME).to_equal(true)
+

@@ -1265,6 +1265,26 @@ impl<'a> MirLowerer<'a> {
         })
     }
 
+    /// Field slots of struct `ty` that `copy_if_value_type` deep-copies into
+    /// a block of their own (the `AggregateCopy::deep_fields` word indices),
+    /// with each field's type.
+    pub(super) fn entry_copy_deep_value_fields(&self, ty: TypeId) -> Vec<(usize, TypeId)> {
+        let Some(registry) = self.type_registry else {
+            return Vec::new();
+        };
+        let Some(name) = registry.get_type_name(ty).map(str::to_owned) else {
+            return Vec::new();
+        };
+        let Some(crate::hir::HirType::Struct { fields, .. }) = registry.get(ty) else {
+            return Vec::new();
+        };
+        let mut path = vec![name];
+        let deep = Self::struct_deep_fields(registry, &self.type_value_kinds, fields, &mut path);
+        deep.iter()
+            .filter_map(|d| fields.get(d.word_index as usize).map(|(_, fty)| (d.word_index as usize, *fty)))
+            .collect()
+    }
+
     /// `true` when `copy_if_value_type` copies a value of type `ty`: a
     /// declared `struct` with a concrete, non-empty field list.
     pub(super) fn copies_as_value_struct(&self, ty: TypeId) -> bool {
@@ -2993,7 +3013,7 @@ impl<'a> MirLowerer<'a> {
             let this = &self;
             super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
                 this.copies_as_value_struct(ty)
-            })
+            }, &|ty| this.entry_copy_deep_value_fields(ty))
         };
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();

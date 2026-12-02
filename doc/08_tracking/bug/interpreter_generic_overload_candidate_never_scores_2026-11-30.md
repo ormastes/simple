@@ -557,7 +557,7 @@ Both "Still open" items above are fixed.
 - Not covered: a same-named enum and an in-file `impl` of an enum declared by
   ANOTHER module still key by the bare name (as for classes). The flattened
   lane (`node_exec.rs` / `interpreter_eval.rs` enum registration) still keys
-  enum statics by the bare name; this change covers the runtime-import lane.
+  enum statics by the bare name; this change covers the runtime-import lane. (Module-level flattened registration in `interpreter_eval.rs` fixed 2026-12-03, see the follow-up below; block-scoped enum registration in `node_exec.rs` / `block_execution.rs` still keys by the bare name.)
 - Seed evidence (`<seed> run`, multi-module probes in
   `C:/dev/lanes/enum-owner-key-probes/src/pkg`, interpreter mode). genscore seed
   (before) vs `simple-local-20261201-enumkey.exe` (after, bootstrap profile,
@@ -573,7 +573,7 @@ Both "Still open" items above are fixed.
     cargo tests exercise the runtime-import lane, where the same shape passes.
     Enum statics there (`interpreter_eval.rs` ~957, `interpreter/node_exec.rs`
     ~1063, `interpreter_call/block_execution.rs`) still key by the bare name.
-    Still open.
+    Fixed 2026-12-03 for `interpreter_eval.rs` (module-level flattened lane keyed by owner; see the follow-up below); `node_exec.rs` and `block_execution.rs` still open.
 - p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
   genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
   36.3), RSS 1305 MB on both. Parity.
@@ -591,7 +591,7 @@ Both "Still open" items above are fixed.
   set, and an overloaded static call additionally runs
   `shared_enum_statics_present()` plus a `scoped_static_enum` lookup. Programs
   with no same-named enums pay only the emptiness check.
-- Still open: an `impl Opt:` that appears BEFORE the enum in the same file
+- Fixed 2026-12-03 (see the follow-up below): an `impl Opt:` that appears BEFORE the enum in the same file
   finds no `enum_identities` entry and registers its statics under the bare
   name.
 - Fixed (Opus re-review): statics from an `impl Opt:` block of a renamed enum
@@ -601,3 +601,108 @@ Both "Still open" items above are fixed.
   overloads come only from `impl`. The impl static loop now notes them too.
   Pinned by `impl_only_generic_statics_of_second_loaded_enum_are_scored`
   (fails without the fix: `Opt.make("s")` ran the concrete overload).
+
+### Follow-up (2026-12-03, `work/enum-statics-flattened-lane-20261203`)
+
+The three remaining enum-static gaps are closed. No `Value::Enum` rename was
+needed: as on the runtime-import lane, the enum itself keeps its bare name and
+only its statics are keyed by owner.
+
+- Flattened `run` lane (gap 1). `evaluate_module_impl`'s first pass now records
+  every enum's owner in `ENUM_NAME_OWNERS`. The owner comes from the loader's
+  owner attribute, or `<entry>` when the enum has none. The second pass then
+  registers enum statics, and the statics of an `impl` of an enum its own
+  module declares, under `enum_static_key(name, owner)`:
+  - The first recorded declarer keeps the bare `Opt__m`.
+  - Every later declarer uses `__spl_flat_<stem>_<hash>__Opt__m`, and its bare
+    name is entered in `SHARED_ENUM_STATICS`.
+  The existing caller-scope redirect (`is_shared_enum_static` ->
+  `scoped_static_name` -> `owner_module_def`) and `scoped_static_enum` then
+  resolve both `Opt__make(..)` and `Opt.make(..)` exactly as they do on the
+  runtime-import lane.
+- `impl Opt:` before `enum Opt` (gap 2).
+  - Runtime-import lane: `register_definitions` records every enum of the
+    module before any item registers, and registers enums first. An earlier
+    `impl` therefore uses the enum's key and enriches the enum's definition;
+    before this change, a generic impl-first enum lost its type parameters for
+    scoring.
+  - Flattened lane: the census is complete before the second pass, so the
+    position of the `impl` no longer matters.
+- Class and enum sharing one name (gap 3). The censuses stay independent and
+  neither type is renamed. Only the static keys separate:
+  - Enum loaded after the class: `enum_static_key` also yields the owner key
+    when another module's class holds the name.
+  - Class loaded after the enum (runtime-import lane): `class_static_key` keys
+    the class's statics by its owner identity and notes the bare name as
+    shared.
+  - The entry's `use m.{Opt}` of a class now records an owner binding (it
+    already did for enums) when an enum of that name is already registered.
+  - `resolve_class_in_scope` answers "no class" when the caller's `Opt` is an
+    enum. `handle_constructor_methods` then runs the enum static for
+    `Opt.make(..)`, because the flat env binds `Opt` to the class constructor
+    in both lanes.
+- Not covered:
+  - `Opt.Yes` variant access when the flat `Opt` is another module's class.
+  - Statics of an `impl` of an enum declared by ANOTHER module (they still key
+    by the bare name).
+  - Statics added by an `impl` of a class whose static key moved.
+  - Block-scoped enums (`node_exec.rs`, `block_execution.rs`); no probe
+    reaches them.
+- Tests: `tests/interpreter_enum_static_flattened_lane.rs` (15; the first 12 existed before the fix, 3 third-module cases were added after it). Each test runs
+  its case on both lanes and asserts `(flattened, runtime-import)`.
+  - Before the fix, 8 of 12 failed:
+    - `generic_enum_loaded_first_is_imported`: `(Ok(2), Ok(0))`.
+    - The four impl-first cases: `(Ok(0), Ok(2))`, `(Ok(2), Ok(1))`, `(Ok(1), Ok(2))` and `(Ok(0), Ok(1))`.
+    - Three class/enum cases: `(Ok(1), Ok(1))`.
+  - The other 4 passed before and guard behaviour without discriminating.
+  - After the fix, 15/15 pass.
+  - Also green (`--test-threads=1`): `interpreter_enum_static_owner_key` 6/6,
+    `interpreter_imported_enum_static_overload` 3/3,
+    `interpreter_dup_class_static_mangled_call` 7/7,
+    `interpreter_generic_fn_class_arg` 31/31, `call_arg_single_evaluation` 13/13,
+    `generic_overload_compiled_lane` 13/13, `same_name_class_owner_identity` 16/16,
+    `same_name_fn_binding` 3/3, `class_identity_kind_propagation` 32/32,
+    `enum_variant_arity` 11/11, `flatten_facade_reexport_owner_binding` 4/4,
+    `flatten_single_symbol_reexport` 4/4,
+    `interpreter_imported_global_same_name_shadow` 3/3,
+    `interpreter_private_fn_cross_module_collision` 6/6,
+    `interpreter_same_name_type_regressions` 2/2.
+  - Pre-existing failures, unrelated to this change:
+    - `interpreter_flattened_module_globals`: 4 failures, identical on the
+      untouched release source.
+    - `interpreter_group_import_module_name_collision::path_derived_main_namespace_remains_suppressed`:
+      a private-fn visibility error. Its fixture declares no enum or class, and
+      it was not re-run on the base source.
+- Seed `C:/dev/keep/seeds/simple-local-20261203-enumflat.exe` (bootstrap
+  profile, built at `92a6dd146be`, sha256 prefix 50b074086dd8ca49). Probes are
+  in `C:/dev/lanes/enum-flat-probes/src/pkg`; columns are enumkey (before) and
+  enumflat (after):
+  - `main2`: `dot5=2 dots=10 mg5=2 mgs=10` before, `dot5=2 dots=1 mg5=2 mgs=1` after.
+  - `main4`: `a=10 b=10 c=2` before, `a=1 b=1 c=2` after.
+  - `main5` (generic `Opt` imported, impl-first concrete loaded second):
+    `20 10 20 10` before, `2 1 2 1` after.
+  - `main7` (enum imported, class loaded second): `mg5=20 dot5=30` before,
+    `mg5=20 dot5=20` after.
+  - `main1`, `main3`, `main6` and `main8` are unchanged and correct.
+  - The JIT still demotes every probe (unresolved `Opt__make`), as before.
+- No HIR/MIR file is touched, so the native-build smoke was not rerun.
+- p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs, CPU):
+  - enumkey: 32.9, 34.2, 31.5 s (mean 32.9).
+  - enumflat: 31.6, 34.5, 32.0 s (mean 32.7).
+  - `mir_hash=483848787` on all runs; RSS about 1345 MB on both. Parity.
+- Callers other than the entry, both lanes, all green. These 3 tests were
+  added after the fix, so they guard behaviour rather than discriminate:
+  - the second-loaded enum calling its own statics, including a static that
+    calls a sibling;
+  - a third module importing the second-loaded enum;
+  - a third module importing a class loaded after a same-named enum.
+- `clear_entry_owner_classes` now also drops `<entry>` from
+  `ENUM_NAME_OWNERS`, so an in-process re-run of an entry records its enums
+  afresh.
+- Lib tests filtered to `census enum_static module_cache evaluation_helpers`:
+  35/35 pass, including `enum_and_class_census_are_independent`.
+- `simple-compiler` warning count is unchanged (9).
+- p7 re-check on the final seed (2 interleaved pairs, CPU):
+  - enumkey: 33.8, 33.5 s.
+  - enumflat: 33.7, 32.1 s.
+  - `mir_hash=483848787`.

@@ -7492,6 +7492,16 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
 - **Diagnosis: none of 1-4 has a placement cause.** For each region I computed the best sub-pixel shift of Simple's ink column / row profile against Chrome's: 0.00 px in x and y for the button label, the summary text and the forms-media text, -0.10 px x for the white pill label. Per-row ink sums agree to < 0.5 % (e.g. `values=` rows 2518..2553: Chrome 5272 vs Simple 5285 at one row), yet each row still has 7..15 pixels over tol 8. Coverage cross-tab of the summary text: Chrome cov = Simple cov within 0.3 of 32 steps (no LUT, so not a preblend error); Simple has slightly MORE ink for dark text (mass +0.7 %) and LESS for light-on-dark text (-1.5 %, -1.8 %), i.e. the sign flips with polarity.
 - **Conclusion.** What is left is per-edge anti-aliasing coverage of the gray glyph outline fill (Skia AAA vs our `_aaa_walk_*`), with a polarity-dependent mass bias. That is font-rasterizer internals, not a small change, so no guess was committed (assignment rule). Next step for whoever takes it: dump the same glyph (`v`, `e`, `=`) at 64 device px from Skia's `SkScan_AAAPath` and from `sfnt_gray_outline_raster` and diff per-edge coverage; check light-on-dark first, since the bias is largest there (white pill label: Simple mass 1,973,560 vs Chrome 2,004,315).
 
+## 2026-12-03 — Round 4: rounded border ring arcs match Skia's quad count (`work/render-gap-r4-20261203`)
+
+- **Cluster table (4x vs Chrome CPU, 8-neighbour, 24 px cells, tol 8; before).** tab-bar 1259: one 581 px band (css 58,45 55x10, max 15, sub-threshold glyph AA = text) plus ~70 small text clusters, so nothing non-text there. animation 775: the two largest are 105 + 101 px, max 72, at the two top corners of the `section` (css 24,24 and 864,24, 12x12), i.e. the 1 css px amber border ring's rounded corner; css-paint 673: 244 + 80 px, max 64, at css (470,218), 8x12 (an arc/ring); css-layout 1623: 872 px max 16 (text) and 130 + 123 px max 48 at the pill label (text). Remaining clusters are `ul` bullet and glyph rows.
+- **Gap picked:** the ring corner arcs (candidate b). Fixture `test/01_unit/browser_engine/border_ring_aa_4x_chrome159_spec.spl`: a 120x80 box, `1px solid #f59e0b`, `border-radius:12px`, Chrome 159 `--headless=new --disable-gpu --force-device-scale-factor=4`, 52x52 corner, blue channel. Red: 107 px off by more than 8, sum |delta| 3154, max 78. Green after the fix: 64 / 1410 / 34 (spec limits 80 / 1800 / 50).
+- **Cause.** `_e2d_build_corner_arc_pts` flattened with the ring heuristic (8 or 16 points per leaf) and chopped the 48 px corner into 4 quads (device-space `computeQuadPOW2`). Fitting a supersampled outer-minus-inner model to the Chrome pixels (JS scratch, not committed) picked 2 quads per quarter for both the 48 px outer and 44 px inner arc, and the leaf point count of `_e2d_skia_leaf_segments` (8 outer, 4 inner). Per-radius fits at 4x: r 32 -> 2 quads, 48 -> 2, 80 -> 4, 120 -> 4, i.e. the conic is chopped as if in CSS space, so the pow2 steps are at r = 16.5 / 66 / 264 device px, not 4 / 16.5 / 66.
+- **Fix** (`draw_ir_box_effects.spl`): `_e2d_build_corner_arc_pts` uses `skia_n = true` and `pow2 = r > 264 ? 3 : r > 66 ? 2 : 1`. The old `r > 32 -> 2` band is the only thing that changed for the 4x catalog.
+- **Results (px > 8 vs Chrome CPU, 4x, interim seed f43f68c218e).** overview 721 -> 651, html 981 -> 933, css-layout 1623 -> 1591, css-paint 673 -> 614, forms-media 4178 -> 4112, animation 775 -> 639, evidence 131 -> 61, tab-bar 1259 -> 1116. 1x (catalog gate, vs Chrome CPU): identical before and after on all 8 pages (overview 11, css-layout 104, forms-media 10, animation 16, others 0). Simple Vulkan is byte-identical to cpu_simd (`cmp` of the 8 PPMs).
+- **Trap: the GPU ratchet column rises.** Simple cpu vs Chrome GPU frame: overview 709 -> 765, html 981 -> 1039, css-layout 1748 -> 1806, forms-media 3836 -> 3974, animation 596 -> 824, evidence 56 -> 112, tab-bar 1000 -> 1048. Chrome's GPU raster (Ganesh) draws the same ring differently from its CPU raster, and the fix follows the CPU frame the 4x gate and the specs use. `check-chrome-gpu-three-way.shs` therefore also FAILs animation (824 > 620) and evidence (112 > 56) on top of the existing overview row; its baseline was not edited. css-paint's Chrome GPU frame failed to capture in the run (`no-gpu-frame`, the software-start trap above).
+- **Not understood / not fixed.** The model still leaves 64 px off in the 52x52 corner (the inner arc diagonal; Skia's AAA quarter-pixel y snapping lowered the model's sum from 1442 to 1223, not applied). The rule above is fitted at 4x only; at 1x/2x the fits disagreed (e.g. 1x r 12 preferred 4 quads), because the engine has no device scale in the ring painter. Pre-existing failure: `draw_ir_border_ring_tall_box_spec` fails before and after.
+
 ## 2026-12-03 RenderDoc capture at device scale 4
 
 `src/app/test/renderdoc_web_page_capture.spl` now takes `PAGE_DEVICE_SCALE=k`
@@ -7511,3 +7521,49 @@ Measured on evidence.html (900x760 CSS, k=4): `size=3600x3040`, `backend=vulkan`
 magic `RDOC`; `renderdoccmd convert -c xml` names Vulkan and `NVIDIA GB10`. The XML
 has no explicit 3600x3040 image extent (compute path); the frame size shows as a
 43,776,000-byte (3600*3040*4) buffer `size`/`allocationSize` (23 hits).
+
+## 2026-12-03 canvas 2D (Chrome 159 CPU raster, canvas 200x40 at DPR 1, coordinates x4 of a 10 css px cell)
+
+`CanvasContext2D` (`src/lib/gc_async_mut/gpu/browser_engine/script/canvas_api.spl`) used to rasterize only fillRect/strokeRect/clearRect and 5x7 bitmap text; `arc`/`bezierCurveTo`/`quadraticCurveTo`/`fill` were recorded as commands and drew nothing, and fillRect rounded to whole px. This lane wires single-contour path fill and fractional fillRect to engine2d's exact-area coverage (`engine2d/helpers/path_coverage.spl`, moved out of `draw_ir_adv.spl` unchanged and made pub, plus a per-row band variant). Curves are flattened in the canvas (arc step from 0.02 px chord error, Bezier ~3 px segments, quadratic by exact degree elevation).
+
+| cell (alpha, 40x40, tol 8) | px off before | px off after | max level diff after |
+|---|---|---|---|
+| fractional fillRect 5.3,6.7 28.4x22.6 | 102 | 0 | <= 57 (worst cell) |
+| arc r13.3 fill | 599 | <= 62 | 57 |
+| bezier blob | 492 | <= 26 | - |
+| triangle | 519 | <= 64 | - |
+| quadratic blob | 350 | <= 5 | - |
+
+Spec: `test/01_unit/browser/script/canvas_chrome/canvas_path_fill_chrome_spec.spl` (fixtures = Chrome getImageData alpha; probe page next to it). Spec file wall 4.7 s (blank rasters) -> ~16 s on the seed interpreter (about 1.1 s per shape; coverage is bounded to each shape's bbox).
+
+- **Residual is Skia, not geometry.** Exact area coverage is not Skia's: Chrome's edge alphas differ from exact area by up to +-26 levels on slanted edges (both signs, not a function of exact coverage) and up to 57 at the bottom of the circle (near-horizontal edge quantised by Skia's 4 sub-scanlines). Modelling 4 sub-scanlines with 1/4 or 1/16 px x quantisation in a node model did not reproduce it (38..108 px off vs 64 for exact), so the next step needs Skia's SkScan_AntiPath edge setup, not a tweak.
+- **Traps:** headless `--dump-dom` of a page that prints `getImageData` alpha as hex is enough to capture Chrome pixels (no screenshot, no Xvfb); `--disable-gpu` keeps canvas on the CPU raster. `canvas_api_spec` has 6 pre-existing failures on the seed (f64 text formatting `10.0` vs `10` in command strings), identical on release/1.0.0 before this change.
+- **Follow-ups:** Draw IR route (needed for Vulkan parity; no canvas Vulkan lane exists), winding rules and multiple subpaths, stroke/joins/caps, gradients, clip, transforms, globalAlpha.
+
+## 2026-12-03 canvas 2D PR 2: stroke, joins, caps, globalAlpha, transforms (Chrome 159 CPU raster)
+
+`CanvasContext2D` now rasterizes `stroke()`/`strokeRect` (fractional lineWidth, lineJoin miter/round/bevel with miterLimit, lineCap butt/round/square), applies `globalAlpha` to fill and stroke, and applies `translate/rotate/scale/setTransform` to path points at build time (fillRect under rotation becomes a polygon fill). No new rasterizer: every stroke piece goes through engine2d's `path_coverage.spl`.
+
+- **Union choice:** the outline is built from convex pieces that only abut (segment quads, the OUTER join wedge, miter quad, half-disc/square cap pieces); per-pixel coverages are summed and clamped to 1. Exact for abutting pieces; slight over-count only at partially covered inner-corner pixels where two segment quads overlap. Chosen over max-per-pixel (max under-counts at every shared cut edge, visible as seams on flattened curves) and over non-zero winding (needs a new scanline rasterizer).
+- **Stroke width under transform:** scaled by sqrt(|det|); exact for rotation/uniform scale, wrong for non-uniform scale (follow-up).
+- **save/restore** now also keeps globalAlpha, lineJoin, lineCap, miterLimit, the matrix and lineWidth (10 stack entries per save; lineWidth was not restored before).
+
+Probe: `test/01_unit/browser/script/canvas_chrome/canvas_stroke_probe.html` (400x40 canvas, 40x40 cells, lineWidth 6.5 = 1.625 css px at x4); spec `canvas_stroke_chrome_spec.spl`. px off = pixels with |alpha diff| > 8 of 1600 (ceilings in the spec = measured):
+
+| cell | before px off (max) | after px off (max) |
+|---|---|---|
+| miter join | 430 (255) | 80 (29) |
+| round join | 423 (255) | 91 (62) |
+| bevel join | 414 (255) | 90 (30) |
+| miter limit 1.2 -> bevel | 414 (255) | 90 (30) |
+| butt cap | 222 (255) | 21 (20) |
+| round cap | 258 (255) | 29 (46) |
+| square cap | 272 (255) | 19 (18) |
+| rotated rect fill | 336 (255) | 44 (26) |
+| globalAlpha 0.5 over fill | 340 (127) | 0 (0) |
+| fractional strokeRect | 613 (255) | 2 (11) |
+
+Wall time of the 10-cell probe render on the seed interpreter: 7.6 s -> 20.7 s (about 1.3 s per stroked cell; strokes cost one coverage pass per piece over its bbox).
+
+- **Residual is Skia, again.** Total stroke area is within 1.3% of Chrome (miter cell 92142 vs 93389 alpha-sum; strokeRect 143335 vs 143410), so geometry is right; the 80-90 px off in the 1.6 px-wide joins are +-8..30 level edge differences from Skia's stroker/AA, worst at round joins and round caps (Chrome's round outline is fatter than the true circle by about 0.15 px at the apex: 102/69 vs 40/40). Fixing it needs Skia's SkStroke offset curves and AA scan converter, not tuning here.
+- **Follow-ups:** Draw IR route (Vulkan parity), winding rules and multiple subpaths, dashes, gradients, clip, non-uniform-scale strokes, Skia AA model.
