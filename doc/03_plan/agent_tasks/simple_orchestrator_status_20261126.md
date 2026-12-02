@@ -403,8 +403,8 @@ sh scripts/check/check-linux-orchestrator-host-qemu.shs --provision && \
   | Installer parent | 486 | **BLOCKED: no generator yet.** The parent holds `fixture-enrollment.sdn` and `fixture-credential.sdn`, which are the binding and credential above, plus host-config, engine-policy, broker-policy and agent-helper-template, the inputs of todo 484. Its consumer also needs `linux_service_native_identity_borrow_v3`, which fails on the seed with `gettid`. |
 - `--run-specs` exports a path variable only when its fixture content exists,
   so a spec whose fixture is still BLOCKED reports BLOCKED rather than FAIL.
-- The installed-Host MainPID case needs the supervised AOT route. Set
-  `SIMPLE_HOST_EXEC` to the staged spec executable in a unit drop-in.
+- The installed-Host MainPID case runs as the unit main process (`bin/simple run`
+  drop-in); see the 2026-12-03 seed run below.
 
 ### Enrolled-Linux-Host guest run, P4 diagnostic (2026-12-01)
 
@@ -478,8 +478,70 @@ the same change.
 
 - A guest with at least 16G needs an owner decision to lift the 8G cap.
   Alternatively, a smaller-footprint qualified binary would fit.
-- Add `src/os` to the shipped subset.
+- ~~Add `src/os` to the shipped subset.~~ Done 2026-12-03 (`src/os/apps/smux` + private-import baseline).
 - Add `# @cover` headers to the five specs.
+
+### Enrolled-Linux-Host guest run, Rust seed diagnostic (2026-12-03)
+
+**Binary.** Rust seed interpreter, diagnostic only (not a qualified result).
+`bin/local/simple` was copied to `orch-guest-evidence-20261203/seed/simple`
+(sha256 `a02ac5abb6f2…`, seed-rev `04c67a0a3cd`, features `vulkan,cuda`). The
+guest is Ubuntu 24.04 arm64 under KVM with EDK2 pflash, 8 vCPU and 8G (the cap
+was not changed). The guest logged no OOM kills.
+
+**Two harness defects fixed** (`scripts/check/check-linux-orchestrator-host-qemu.shs`):
+
+1. **Fixture generator could not import `os.apps.smux`.**
+   - Cause: `src/app/orchestrator/validation.spl` imports
+     `os.apps.smux.runtime_connection_recovery_v5`, and no part of `src/os` was shipped.
+   - Fix: the import closure of the two generators and the six specs needs only
+     `src/os/apps/smux` (1.2M of 29M), so only that is shipped.
+   - Second layer, found once the first was fixed: the interpreter reads
+     `scripts/check/private_import_baseline.txt` from the repository root
+     (`module_loader.rs` `PRIVATE_IMPORT_BASELINE`). It was not shipped, so every
+     baselined private-fn import was refused (`private fn file_mode ... is not visible`)
+     when the generator reached its authority step. The file (640K) is now shipped.
+   - Result: the guest generator prints `FIXTURE OK` for profiles, engine policy,
+     dispatch, keys and authority, then `FIXTURE DONE`. Binding, v6 requests,
+     installer parent, host config and helper templates stay `FIXTURE BLOCKED`
+     (todos 484-486). The template generator prints `TEMPLATE OK`.
+2. **Provision-startup MainPID case.**
+   - Cause: `linux_fresh_epoch_manager_v1` requires the Host unit's `MainPID` to
+     be the spec's own process. `simple test` runs each spec in a child of the
+     runner. Measured on the seed: the runner pid differs from the spec's
+     `getpid()`, but under `simple run` the two are equal. `--run-specs` started
+     that runner over SSH, outside the unit, so the condition could never hold.
+     The archived 2026-12-01 logs never reached this check: those runs died
+     earlier (OOM, cover gate, generator import).
+   - Fix: this one spec runs as the unit's main process. A temporary drop-in sets
+     `ExecStart=bin/simple run <spec>`, `WorkingDirectory` and a log file.
+     `User`, `Group`, `Delegate` and the empty environment stay as provisioned,
+     and no `SIMPLE_*` key is added. The log records `ExecMainPID`,
+     `ExecMainStatus` and every PID sampled in the unit cgroup.
+   - Guest result: `ExecMainPID=2405`, `cgroup-pids-sampled=2405`, `MAINPID-ONLY`,
+     user `simple-host`. The spec stopped at its real gate,
+     `BLOCKED: dedicated Linux provision-to-startup fixture is unset`.
+     `simple run` exits 6 for a BLOCKED spec.
+   - The MainPID assertion itself has not executed yet. It sits behind
+     `binding.sdn` (todo 484), and the seed `gettid` gap is on the same path.
+   - Related guest-assumption fix: the generator now writes `engine-policy.sdn`
+     into `$F/input`, so `provisionInputDir` is written only when
+     `input/binding.sdn` exists. Otherwise the spec would have reported
+     `binding file is unavailable` as FAIL instead of BLOCKED.
+
+**`--run-specs`, seed run 1:** `FAIL — pass=0 fail=1 blocked=5 error=0`. The
+default cover check stays on, and no `ORCH_SCV_PRESEED` was set.
+
+| Spec | Result |
+| --- | --- |
+| `enrolled_host_signed_fixture_spec` | BLOCKED: 14 executed, 9 passed, 5 blocked |
+| `host_linux_provision_startup_v3_spec` | BLOCKED (installed-unit route, MainPID-only) |
+| `podman_shared_api_live_spec` | BLOCKED: 6 blocked |
+| `linux_agent_attachment_v6_spec` | BLOCKED |
+| `caret_configured_ssh_gateway_spec` | BLOCKED |
+| `linux_service_native_identity_v3_spec` | FAIL: 3 failed with `real installed epoch unavailable:linux-machine-policy-main-thread-required`, which is newly visible. The machine-policy opener needs the main thread, and the seed runs the spec in a runner child. Not fixed here. |
+
+Evidence: `/home/yoon/dev/orch-guest-evidence-20261203/` (`run1*`, `run2*`).
 
 ## On the release branch
 
