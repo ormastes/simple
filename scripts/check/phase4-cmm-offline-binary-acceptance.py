@@ -601,6 +601,26 @@ def exercise_lsp(session, directory, nonce, checks):
         require(isinstance(result, dict) and result.get("uri") == uri and result.get("range", {}).get("start", {}).get("line") == 0,
                 "macro reference did not resolve to its actual declaration")
     check(checks, "lsp_macro_definition", definition)
+    # Two simultaneous documents must not share declaration/cache state.
+    other_path = directory / "second document.cmm"
+    other_uri = other_path.as_uri()
+    other_content = "PRINT &" + macro + "\nENDDO\n"
+    other_path.write_text(other_content, encoding="utf-8")
+    session.send("textDocument/didOpen", {"textDocument": {"uri": other_uri,
+        "languageId": "cmm", "version": 1, "text": other_content}})
+    session.diagnostics(other_uri, 1)
+    def foreign_macro_definition():
+        response = session.rpc("textDocument/definition", {"textDocument": {"uri": other_uri},
+            "position": {"line": 0, "character": 8}})
+        require("result" in response and response["result"] is None,
+            "undefined macro did not return an explicit null definition result")
+    check(checks, "lsp_second_document_cannot_resolve_foreign_macro", foreign_macro_definition)
+    check(checks, "lsp_first_definition_survives_second_document_open", definition)
+    session.send("textDocument/didClose", {"textDocument": {"uri": other_uri}})
+    check(checks, "lsp_second_document_close_clears_own_diagnostics", lambda: require(
+        session.diagnostics(other_uri, None).get("diagnostics") == [],
+        "second document close did not clear its diagnostics"))
+    check(checks, "lsp_first_definition_survives_second_document_close", definition)
     session.send("textDocument/didClose", {"textDocument": text_document})
     check(checks, "lsp_closed_document_clears_diagnostics", lambda: require(session.diagnostics(uri, None).get("diagnostics") == [], "close did not clear diagnostics"))
     check(checks, "lsp_closed_document_hover_negative", lambda: require(session.rpc("textDocument/hover", position(1, 12)).get("result") is None, "closed document retained stale hover state"))

@@ -148,7 +148,7 @@ class ProtocolAcceptanceTests(unittest.TestCase):
             self.exercise("parse-empty", profile="t32_lsp_mcp")
 
     def test_offline_command_lookup_roundtrip(self):
-        self.assertEqual(self.exercise("commands", profile="t32_mcp"), 6)
+        self.assertEqual(self.exercise("commands", profile="t32_mcp"), 7)
 
     def test_tool_error_cannot_pass_as_command_result(self):
         with self.assertRaisesRegex(AssertionError, "tool error"):
