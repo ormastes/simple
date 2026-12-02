@@ -1,8 +1,9 @@
 """Bind owned Arrow schema metadata and normalized slices to ProcessingIR inputs."""
 
+use std.common.binary_io.{f64_from_bits}
 use std.common.processing.arrow_primitive_slice.{
     ProcessingArrowPrimitiveSlice, ProcessingArrowValidity,
-    processing_arrow_materialize_u32, processing_arrow_materialize_f64, processing_arrow_materialize_present_f16, processing_arrow_materialize_selection_f16
+    processing_arrow_materialize_u32, processing_arrow_materialize_f64_with, processing_arrow_materialize_present_f16, processing_arrow_materialize_selection_f16
 }
 use std.common.processing.db_filter_u32_ir.{ProcessingDbFilterU32Ir}
 use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
@@ -86,14 +87,19 @@ pub fn processing_arrow_read_u32_field(batch: ProcessingArrowRecordBatch, name: 
     val column = _field_slice(batch, indices, name, "I", false)?
     _materialize_u32_field(batch, indices, name, column)
 
-pub fn processing_arrow_read_f64_field(batch: ProcessingArrowRecordBatch, name: text) -> Result<[f64?], text>:
+# @allow(primitive_api) reason: Injects the caller's IEEE-754 f64 bit-decoder without introducing host-tier imports into common.
+pub fn processing_arrow_read_f64_field_with(batch: ProcessingArrowRecordBatch, name: text,
+        decode_f64: fn(u64) -> f64) -> Result<[f64?], text>:
     val indices = _field_indices(batch)?
     val column = _field_slice(batch, indices, name, "g", false)?
-    match processing_arrow_materialize_f64(column, batch.fields[indices[name]].flags == 0, batch.schema.flags == 0):
+    match processing_arrow_materialize_f64_with(column, batch.fields[indices[name]].flags == 0, batch.schema.flags == 0, decode_f64):
         case Ok(values): Ok(values)
         case Err(reason):
             if reason == "arrow-primitive-unexpected-null": return Err("arrow-record-unexpected-null:" + name)
             Err(reason)
+
+pub fn processing_arrow_read_f64_field(batch: ProcessingArrowRecordBatch, name: text) -> Result<[f64?], text>:
+    processing_arrow_read_f64_field_with(batch, name, f64_from_bits)
 
 # @allow(primitive_api) The range endpoints and epilogue flag bind directly to the existing scan and GEMM descriptors.
 pub fn processing_arrow_selection_tile_ir(batch: ProcessingArrowRecordBatch, key: text, operand: text,
