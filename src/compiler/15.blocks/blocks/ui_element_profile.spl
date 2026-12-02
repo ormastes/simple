@@ -16,9 +16,10 @@
 use std.common.sdn.parser.{parse_with_issues}
 use std.common.sdn.value.{SdnValue}
 use std.io_runtime.{file_read, file_exists}
+use std.env.{env_get_or}
 use compiler.common.diagnostics.span.{Span}
 use compiler.frontend.parser_types.{ParserModule, ParserImport, ImportItem, ParserFunction, ParserConst, DomainBlock}
-use compiler.frontend.parser_types_expr.{Expr, ExprKind, CallArg, Block, Stmt, StmtKind, LambdaParam}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind, CallArg, Block, Stmt, StmtKind, LambdaParam, EnumPayload}
 use compiler.blocks.definition.{Completion, CompletionKind, HoverInfo}
 use compiler.blocks.value.{BlockValue}
 
@@ -73,12 +74,15 @@ pub struct UiDiagnostic:
     tag: text
     surface: text
 
+@allow(primitive_api)  # declarative UI property rule record
 pub struct UiPropRule:
     name: text
     prop_type: text
     required: bool
+    aliases: [text]
     doc: text
 
+@allow(primitive_api)  # declarative UI tag rule record
 pub struct UiTagRule:
     tag: text
     description: text
@@ -86,11 +90,13 @@ pub struct UiTagRule:
     allowed_children: [text]
     properties: [UiPropRule]
 
+@allow(primitive_api)  # bounded SDN rule limits record
 pub struct UiRuleLimits:
     max_nodes: i64
     max_depth: i64
     max_properties: i64
 
+@allow(primitive_api)  # parsed SDN rule schema versioned record
 pub struct UiRuleSet:
     schema_version: i64
     id: text
@@ -119,6 +125,7 @@ pub struct UiCapturedNode:
     surface: text
     span: Span
 
+@allow(primitive_api)  # semantic validation pass summary counters
 pub struct UiSemanticSummary:
     resolved_elements: i64
     shadowed_skips: i64
@@ -287,8 +294,9 @@ pub fn ui_rules_load_from_sdn(sdn_source: text) -> Result<UiRuleSet, text>:
                                     case Some(pd):
                                         val ptype = _sdn_get_str(pd, "type", "text")
                                         val preq = _sdn_get_bool(pd, "required", false)
+                                        val paliases = if pd.contains_key("aliases"): _sdn_str_list(Some(pd["aliases"])) else: []
                                         val pdoc = _sdn_get_str(pd, "doc", "")
-                                        prop_rules.push(UiPropRule(name: pname, prop_type: ptype, required: preq, doc: pdoc))
+                                        prop_rules.push(UiPropRule(name: pname, prop_type: ptype, required: preq, aliases: paliases, doc: pdoc))
                                     case None:
                                         return Err("property '" + pname + "' on tag '" + tag_name + "' must be a mapping")
                         case None:
@@ -325,9 +333,39 @@ pub fn ui_rules_load_file(path: text) -> Result<UiRuleSet, text>:
         return Err("UI rule SDN file not found: " + path)
     ui_rules_load_from_sdn(file_read(path))
 
+fn _parent_dir_of_src(raw_path: text) -> text:
+    var p = raw_path.trim()
+    while p.ends_with("/") or p.ends_with("\\"):
+        p = p.substring(0, p.byte_len() - 1)
+    if p.ends_with("/src") or p.ends_with("\\src"):
+        return p.substring(0, p.byte_len() - 4)
+    p
+
+fn _ui_resolve_default_rules_path() -> text:
+    if file_exists(DEFAULT_UI_RULES_PATH):
+        return DEFAULT_UI_RULES_PATH
+    val simple_lib = env_get_or("SIMPLE_LIB", "")
+    if simple_lib != "":
+        for sep in [";", ":"]:
+            if simple_lib.contains(sep):
+                for part in simple_lib.split(sep):
+                    val root = _parent_dir_of_src(part)
+                    val candidate = root + "/" + DEFAULT_UI_RULES_PATH
+                    if file_exists(candidate):
+                        return candidate
+        val single_root = _parent_dir_of_src(simple_lib)
+        val single_candidate = single_root + "/" + DEFAULT_UI_RULES_PATH
+        if file_exists(single_candidate):
+            return single_candidate
+    for rel_prefix in ["../", "../../", "../../../"]:
+        val candidate = rel_prefix + DEFAULT_UI_RULES_PATH
+        if file_exists(candidate):
+            return candidate
+    DEFAULT_UI_RULES_PATH
+
 @allow(primitive_api)  # passive default UI SDN rule loader returning Result<UiRuleSet, text>
 pub fn ui_rules_default() -> Result<UiRuleSet, text>:
-    ui_rules_load_file(DEFAULT_UI_RULES_PATH)
+    ui_rules_load_file(_ui_resolve_default_rules_path())
 
 fn _canonical_element_id(rules: UiRuleSet) -> text:
     rules.attachment_modules[0] + "." + rules.element_symbol
@@ -512,11 +550,39 @@ fn _extract_call_arg(args: [CallArg], wanted_name: text, positional_idx: i64) ->
             pos = pos + 1
     None
 
+fn _is_valid_signed_decimal_int(s: text) -> bool:
+    if s.len() == 0:
+        return false
+    var idx = 0
+    if s[0] == "-":
+        if s.len() == 1:
+            return false
+        idx = 1
+    while idx < s.len():
+        val ch = s[idx]
+        if ch < "0" or ch > "9":
+            return false
+        idx = idx + 1
+    true
+
 fn _check_prop_value_type(expr: Expr, expected_type: text) -> (bool, text, text):
-    """Return (matches, actual_kind, literal_text)."""
+    """Return (matches, actual_kind, literal_text).
+
+    Ordinary Simple `element(..., properties: Dict<text, text>, ...)` passes
+    string-encoded values (`"true"`, `"8"`), while `ui{...}` expressions or
+    typed literals can also supply `BoolLit` / `IntLit`. Both are accepted when
+    valid for `expected_type`, and invalid encodings (`"notabool"`, `"abc"`)
+    fail with `UI-E-PROP-TYPE`.
+    """
     match expr.kind:
         case ExprKind.StringLit(s, _):
-            (expected_type == "text", "text", s)
+            if expected_type == "text":
+                return (true, "text", s)
+            if expected_type == "bool":
+                return (s == "true" or s == "false", "text", s)
+            if expected_type == "i64":
+                return (_is_valid_signed_decimal_int(s), "text", s)
+            (false, "text", s)
         case ExprKind.BoolLit(b):
             (expected_type == "bool", "bool", if b: "true" else: "false")
         case ExprKind.IntLit(n):
@@ -528,7 +594,7 @@ fn _check_prop_value_type(expr: Expr, expected_type: text) -> (bool, text, text)
 
 fn _find_prop_rule(tag_rule: UiTagRule, prop_name: text) -> UiPropRule?:
     for pr in tag_rule.properties:
-        if pr.name == prop_name:
+        if pr.name == prop_name or _list_contains_text(pr.aliases, prop_name):
             return Some(pr)
     None
 
@@ -645,6 +711,8 @@ fn _validate_element_args(
                                             "check allowed properties for '{tag_name}' in ui_element_rules.sdn",
                                             kspan, tag_name, surface))
                                     case Some(prule):
+                                        if not _list_contains_text(seen_props, prule.name):
+                                            seen_props.push(prule.name)
                                         val tv = _check_prop_value_type(vexpr, prule.prop_type)
                                         if tv.1 == "dynamic" and rules.dynamic_props_policy == "require_constant":
                                             state.diagnostics.push(_mk_diag(
@@ -861,9 +929,47 @@ fn _validate_expr(
                     case Some(node): state.captured_roots.push(node)
                     case None: pass
                 return
+            elif res.0 == _canonical_callback_id(rules):
+                state.callbacks_checked = state.callbacks_checked + 1
+                for arg in args:
+                    match arg.value.kind:
+                        case ExprKind.Lambda(params, body):
+                            var cb_scope = _scope_clone(scope)
+                            if params.len() > 0:
+                                cb_scope.ctx_vars.push(params[0].name)
+                            var pi = 1
+                            while pi < params.len():
+                                cb_scope = _scope_shadow(cb_scope, params[pi].name)
+                                pi = pi + 1
+                            _validate_expr(body, _pick_span(body.span, span), "callback", cb_scope, rules, mode, parse_fn, state)
+                        case _:
+                            _validate_expr(arg.value, span, surface, scope, rules, mode, parse_fn, state)
+                return
+            elif res.1:
+                state.shadowed_skips = state.shadowed_skips + 1
             _validate_expr(recv, span, surface, scope, rules, mode, parse_fn, state)
             for arg in args:
                 _validate_expr(arg.value, _pick_span(arg.span, span), surface, scope, rules, mode, parse_fn, state)
+        case ExprKind.MatchCase(scrutinee, arms):
+            _validate_expr(scrutinee, span, surface, scope, rules, mode, parse_fn, state)
+            for arm in arms:
+                if arm.has_guard:
+                    _validate_expr(arm.guard, _pick_span(arm.span, span), surface, scope, rules, mode, parse_fn, state)
+                _validate_block(arm.body, _pick_span(arm.span, span), surface, scope, rules, mode, parse_fn, state)
+        case ExprKind.StructLit(_, fields):
+            for f_entry in fields:
+                _validate_expr(f_entry.1, span, surface, scope, rules, mode, parse_fn, state)
+        case ExprKind.EnumLit(_, _, payload_opt):
+            match payload_opt:
+                case Some(ep):
+                    match ep:
+                        case EnumPayload.Tuple(exprs):
+                            for ev in exprs:
+                                _validate_expr(ev, span, surface, scope, rules, mode, parse_fn, state)
+                        case EnumPayload.Struct(fields):
+                            for f_entry in fields:
+                                _validate_expr(f_entry.1, span, surface, scope, rules, mode, parse_fn, state)
+                case None: pass
         case ExprKind.ArrayLit(items):
             for item in items:
                 _validate_expr(item, span, surface, scope, rules, mode, parse_fn, state)
@@ -985,6 +1091,36 @@ pub fn ui_cross_tree_callback(roots: [UiCapturedNode], _rules: UiRuleSet) -> [Ui
         _collect_duplicate_ids_in_tree(root, seen_ids, diags)
     diags
 
+@allow(primitive_api)  # zero-cost pre-SDN AST check for UI imports, ui{} blocks, or UI calls
+pub fn ui_module_has_ui_markers(module: ParserModule) -> bool:
+    for db in module.domain_blocks:
+        if db.kind == "ui":
+            return true
+    for imp in module.imports:
+        if (imp.module == "std.common.ui.element" or imp.module == "common.ui.element" or
+            imp.module.starts_with("std.common.ui.element.") or imp.module.starts_with("common.ui.element.") or
+            imp.module == "std.common.ui" or imp.module == "common.ui"):
+            return true
+    for cname in module.constants.keys():
+        if _expr_has_custom_ui_block(module.constants[cname].value):
+            return true
+    for fname in module.functions.keys():
+        if _block_has_custom_ui_block(module.functions[fname].body):
+            return true
+    for imp_blk in module.impls:
+        for mname in imp_blk.methods.keys():
+            if _block_has_custom_ui_block(imp_blk.methods[mname].body):
+                return true
+    for tname in module.traits.keys():
+        for tm in module.traits[tname].methods:
+            if _block_has_custom_ui_block(tm.body):
+                return true
+    for aname in module.actors.keys():
+        for mname in module.actors[aname].methods.keys():
+            if _block_has_custom_ui_block(module.actors[aname].methods[mname].body):
+                return true
+    false
+
 @allow(primitive_api)  # fast-path predicate checking whether parsed module uses UI imports or ui{} blocks
 pub fn ui_module_may_need_validation(module: ParserModule, rules: UiRuleSet) -> bool:
     for db in module.domain_blocks:
@@ -1002,6 +1138,18 @@ pub fn ui_module_may_need_validation(module: ParserModule, rules: UiRuleSet) -> 
     for fname in module.functions.keys():
         if _block_has_custom_ui_block(module.functions[fname].body):
             return true
+    for imp_blk in module.impls:
+        for mname in imp_blk.methods.keys():
+            if _block_has_custom_ui_block(imp_blk.methods[mname].body):
+                return true
+    for tname in module.traits.keys():
+        for tm in module.traits[tname].methods:
+            if _block_has_custom_ui_block(tm.body):
+                return true
+    for aname in module.actors.keys():
+        for mname in module.actors[aname].methods.keys():
+            if _block_has_custom_ui_block(module.actors[aname].methods[mname].body):
+                return true
     false
 
 fn _expr_has_custom_ui_block(expr: Expr) -> bool:
@@ -1033,6 +1181,35 @@ fn _expr_has_custom_ui_block(expr: Expr) -> bool:
             if _expr_has_custom_ui_block(cond) or _block_has_custom_ui_block(then_b): return true
             match else_opt:
                 case Some(eb): _block_has_custom_ui_block(eb)
+                case None: false
+        case ExprKind.IfChain(arms, else_opt):
+            for arm in arms:
+                if _expr_has_custom_ui_block(arm.cond) or _block_has_custom_ui_block(arm.then_): return true
+            match else_opt:
+                case Some(eb): _block_has_custom_ui_block(eb)
+                case None: false
+        case ExprKind.MatchCase(scrutinee, arms):
+            if _expr_has_custom_ui_block(scrutinee): return true
+            for arm in arms:
+                if arm.has_guard and _expr_has_custom_ui_block(arm.guard): return true
+                if _block_has_custom_ui_block(arm.body): return true
+            false
+        case ExprKind.StructLit(_, fields):
+            for f_entry in fields:
+                if _expr_has_custom_ui_block(f_entry.1): return true
+            false
+        case ExprKind.EnumLit(_, _, payload_opt):
+            match payload_opt:
+                case Some(ep):
+                    match ep:
+                        case EnumPayload.Tuple(exprs):
+                            for ev in exprs:
+                                if _expr_has_custom_ui_block(ev): return true
+                            false
+                        case EnumPayload.Struct(fields):
+                            for f_entry in fields:
+                                if _expr_has_custom_ui_block(f_entry.1): return true
+                            false
                 case None: false
         case ExprKind.Block(b): _block_has_custom_ui_block(b)
         case ExprKind.Lambda(_, body): _expr_has_custom_ui_block(body)
@@ -1112,6 +1289,33 @@ pub fn ui_validate_module_with_parser(
             _validate_block(Block(stmts: filtered_stmts, span: f.body.span), f.span, "ordinary", fn_scope, rules, mode, parse_fn, state)
         else:
             _validate_block(f.body, f.span, "ordinary", fn_scope, rules, mode, parse_fn, state)
+
+    for imp_blk in module.impls:
+        for mname in imp_blk.methods.keys():
+            val m = imp_blk.methods[mname]
+            var m_scope = _scope_clone(base_scope)
+            m_scope = _scope_shadow(m_scope, "self")
+            for p in m.params:
+                m_scope = _scope_shadow(m_scope, p.name)
+            _validate_block(m.body, m.span, "ordinary", m_scope, rules, mode, parse_fn, state)
+
+    for tname in module.traits.keys():
+        for tm in module.traits[tname].methods:
+            var tm_scope = _scope_clone(base_scope)
+            tm_scope = _scope_shadow(tm_scope, "self")
+            for p in tm.params:
+                tm_scope = _scope_shadow(tm_scope, p.name)
+            _validate_block(tm.body, tm.span, "ordinary", tm_scope, rules, mode, parse_fn, state)
+
+    for aname in module.actors.keys():
+        val act = module.actors[aname]
+        for mname in act.methods.keys():
+            val am = act.methods[mname]
+            var am_scope = _scope_clone(base_scope)
+            am_scope = _scope_shadow(am_scope, "self")
+            for p in am.params:
+                am_scope = _scope_shadow(am_scope, p.name)
+            _validate_block(am.body, am.span, "ordinary", am_scope, rules, mode, parse_fn, state)
 
     for db in module.domain_blocks:
         if db.kind == "ui":
@@ -1215,5 +1419,5 @@ export UiValidationMode, UiDiagnosticCode, UiDiagnostic
 export UiPropRule, UiTagRule, UiRuleLimits, UiRuleSet
 export UiCapturedProp, UiCapturedNode, UiSemanticSummary, UiValidationResult
 export ui_rules_load_from_sdn, ui_rules_load_file, ui_rules_default
-export ui_module_may_need_validation, ui_validate_module_with_parser, ui_cross_tree_callback
+export ui_module_has_ui_markers, ui_module_may_need_validation, ui_validate_module_with_parser, ui_cross_tree_callback
 export ui_completions_from_rules, ui_hover_from_rules

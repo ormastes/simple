@@ -5,14 +5,27 @@
 
 use std.spec.*
 use std.common.ui.element.{element, build_ui}
+use std.nogc_sync_mut.io.file_ops.{file_delete, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.io_runtime.{file_write}
+use app.cli.query_engine.{engine_completions_lines, engine_hover_lines}
 use compiler.blocks.default_composition.{default_block_registry}
 use compiler.blocks.definition.{BlockDefinition}
 use compiler.blocks.context.{BlockContext}
 use compiler.blocks.ui_element_profile.{
     UiValidationMode, UiDiagnosticCode, ui_rules_load_from_sdn, ui_rules_default,
-    ui_completions_from_rules, ui_hover_from_rules
+    ui_completions_from_rules, ui_hover_from_rules, ui_module_has_ui_markers
 }
-use compiler.blocks.ui_simple_validator.{ui_validate_source, ui_validate_source_with_rules}
+use compiler.blocks.ui_simple_validator.{
+    ui_validate_source, ui_validate_source_with_rules, ui_validate_module_if_active_with_path
+}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+use compiler.common.driver_core_types.{SourceFile}
 use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
 use compiler.common.diagnostics.span.{Span}
 
@@ -186,3 +199,83 @@ describe "M4 UI semantic provider (shared Simple parser + SDN rules)":
         val clean_src = "fn pure_math(x: i64) -> i64:\n    x + 1\n"
         val sem_clean = simple_semantic_check_source(clean_src, "non_ui.spl")
         expect(sem_clean.diagnostic_records.len()).to_equal(0)
+
+    it "end-to-end: Dict<text, text> typed properties pass both typecheck and runtime element() while bad values fail":
+        val runtime_node = element("column", {"gap": "8"}, [
+            element("button", {"label": "Save", "enabled": "true"}, [])
+        ])
+        expect(runtime_node.get_prop("gap")).to_equal("8")
+        expect(runtime_node.children().len()).to_equal(1)
+
+        val provider_src = "pub fn element(tag: text, properties: Dict<text, text>, children: [i64]) -> i64:\n    0\n"
+        val provider_parsed = parse_and_build_module(provider_src, "std/common/ui/element.spl")
+        val provider_file = SourceFile(path: "std/common/ui/element.spl", content: provider_src, module_name: "std.common.ui.element")
+        val registry = module_surfaces_from_test_modules({"std.common.ui.element": provider_parsed}, [provider_file]).unwrap()
+
+        val e2e_ok_src = "use std.common.ui.element.{{element}}\n\nfn make_page() -> i64:\n    val _btn = element(\"button\", {{\"label\": \"Save\", \"enabled\": \"true\"}}, [])\n    val _col = element(\"column\", {{\"gap\": \"8\"}}, [_btn])\n    _col\n"
+        val e2e_parsed = parse_and_build_module(e2e_ok_src, "e2e_ui_ok.spl")
+        var lowering = HirLowering.with_filename("e2e_ui_ok.spl")
+        lowering.module_surfaces = registry
+        val hir = lowering.lower_module(e2e_parsed)
+        expect(lowering.errors.len()).to_equal(0)
+
+        var inference = HmInferContext.with_builtins()
+        inference.infer_module(hir)
+        expect(inference.errors.len()).to_equal(0)
+
+        val ui_ok_res = ui_validate_source(e2e_ok_src, "e2e_ui_ok.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(ui_ok_res.diagnostics.len()).to_equal(0)
+
+        val sem_ok = simple_semantic_check_source(e2e_ok_src, "e2e_ui_ok.spl")
+        var saw_ui_err = false
+        for rec in sem_ok.diagnostic_records:
+            if rec.code.starts_with("UI-"):
+                saw_ui_err = true
+        expect(saw_ui_err).to_equal(false)
+
+        val e2e_bad_bool = "use std.common.ui.element.{{element}}\nval _x = element(\"button\", {{\"label\": \"Save\", \"enabled\": \"notabool\"}}, [])\n"
+        val r_bad_bool = ui_validate_source(e2e_bad_bool, "e2e_bad_bool.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_bad_bool.diagnostics, "UI-E-PROP-TYPE")).to_equal(true)
+
+        val e2e_bad_int = "use std.common.ui.element.{{element}}\nval _y = element(\"column\", {{\"gap\": \"abc\"}}, [])\n"
+        val r_bad_int = ui_validate_source(e2e_bad_int, "e2e_bad_int.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_bad_int.diagnostics, "UI-E-PROP-TYPE")).to_equal(true)
+
+    it "zero-cost fast path: non-UI modules never read or parse SDN rules":
+        val non_ui_mod = parse_and_build_module("fn add(a: i64, b: i64) -> i64:\n    a + b\n", "non_ui_fast.spl")
+        expect(ui_module_has_ui_markers(non_ui_mod)).to_equal(false)
+        val fast_res = ui_validate_module_if_active_with_path(non_ui_mod, "nonexistent/missing_ui_rules.sdn")
+        expect(fast_res.is_ok()).to_equal(true)
+        expect(fast_res.unwrap() == None).to_equal(true)
+
+    it "traverses impl methods, match arms, and module-qualified callbacks":
+        val impl_match_src = "use std.common.ui.element\nuse std.common.ui.element.{{element as ui_el}}\n\nstruct View:\n    mode: i64\n\nimpl View:\n    fn render(self) -> i64:\n        val _w = match self.mode:\n            case 1: ui_el(\"bogus_in_match\", properties: {{}}, children: [])\n            case _: element.build_ui(\\ctx: ctx.element(\"button\", properties: {{\"bad_in_cb\": \"x\"}}, children: []))\n        0\n"
+        val r_impl = ui_validate_source(impl_match_src, "impl_match.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_impl.diagnostics, "UI-E-UNKNOWN-TAG")).to_equal(true)
+        expect(has_code(r_impl.diagnostics, "UI-E-DISALLOWED-PROP")).to_equal(true)
+        expect(r_impl.summary.callbacks_checked).to_equal(1)
+
+    it "LSP query_engine provides context-aware UI property/child completions and hover":
+        val dir = secure_temp_dir_raw("/tmp", "ui-lsp-qe")
+        val path = "{dir}/ui_sample.spl"
+        val sample = "use std.common.ui.element.{{element}}\n\nval p = element(\"dropdown\", properties: {{}}, children: [\n    # child slot\n    element(\"button\", properties: {{\n        \"enabled\": \"true\"\n    }}, children: [])\n])\n"
+        val wrote = file_write(path, sample)
+        expect(wrote).to_equal(true)
+
+        val (prop_lines, prop_code) = engine_completions_lines(path, 6, "en")
+        expect(prop_code).to_equal(0)
+        expect(prop_lines.join("\n")).to_contain("enabled [ui-prop]")
+
+        val (child_lines, child_code) = engine_completions_lines(path, 4, "")
+        expect(child_code).to_equal(0)
+        val child_joined = child_lines.join("\n")
+        expect(child_joined).to_contain("label [ui-tag]")
+        expect(child_joined).to_contain("text [ui-tag]")
+        expect(child_joined.contains("column [ui-tag]")).to_equal(false)
+
+        val (hover_lines, hover_code) = engine_hover_lines(path, 6, "enabled")
+        expect(hover_code).to_equal(0)
+        expect(hover_lines.join("\n")).to_contain("button.enabled")
+
+        file_delete(path)
+        dir_remove(dir, false)
