@@ -1,0 +1,41 @@
+# Purpose and audience: executable unit specification for pure SHS tokenization, chain/pipeline detection, expr evaluation, variable expansion, and script parsing.
+# @req REQ-SHS-HOST-PARITY-PARSE
+# architecture: doc/05_design/pty_shell_kinds_shs_default.md
+
+use std.spec
+use os.apps.shell.shell_parse.{
+    shell_parse_command, shell_has_pipeline, shell_find_chain_op,
+    shell_has_host_unsupported_op, shell_parent_path, shell_basename_of,
+    shell_unquote_simple, shell_expr_eval
+}
+use os.apps.shell.shell_expand.{shell_expand, shell_apply_alias}
+use os.apps.shell.shell_script.{ScriptEngine, StmtKind}
+
+describe "SHS pure parsing, expansion, and expr":
+    it "tokenizes quotes and backslash escapes":
+        expect(shell_parse_command("echo \"hello world\" 'a b' c\\ d")).to_equal(["echo", "hello world", "a b", "c d"])
+        expect(shell_parse_command("   pwd   ")).to_equal(["pwd"])
+
+    it "detects unquoted pipelines, chains, and host-unsupported operators":
+        expect(shell_has_pipeline("echo 'a | b'")).to_equal(false)
+        expect(shell_has_pipeline("echo a | cat")).to_equal(true)
+        expect(shell_find_chain_op("echo 'a && b' && pwd", " && ")).to_equal(13)
+        expect(shell_has_host_unsupported_op("echo hi > out.txt", ["echo", "hi", ">", "out.txt"])).to_equal(true)
+        expect(shell_has_host_unsupported_op("sh -c 'echo hi > out.txt'", ["sh", "-c", "echo hi > out.txt"])).to_equal(false)
+
+    it "evaluates expr arithmetic and comparisons":
+        val sum = shell_expr_eval(["40", "+", "2"])
+        expect(sum.0).to_equal("42")
+        expect(sum.2).to_equal(0)
+        val div0 = shell_expr_eval(["10", "/", "0"])
+        expect(div0.2).to_equal(2)
+
+    it "expands variables, exit status, and parses shell script statements":
+        val out = shell_expand("x=$FOO code=$?", [("FOO", "bar")], [], 7, [])
+        expect(out).to_equal("x=bar code=7")
+        expect(shell_apply_alias("rg", [("rg", "grep")])).to_equal("grep")
+        val stmts = ScriptEngine.new().parse("FOO=bar\necho $FOO\n")
+        expect(stmts.len()).to_equal(2)
+        expect(shell_parent_path("/a/b/c")).to_equal("/a/b")
+        expect(shell_basename_of("/a/b/c/")).to_equal("c")
+        expect(shell_unquote_simple("'val'")).to_equal("val")
