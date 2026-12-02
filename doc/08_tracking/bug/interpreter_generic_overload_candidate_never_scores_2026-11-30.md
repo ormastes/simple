@@ -557,7 +557,7 @@ Both "Still open" items above are fixed.
 - Not covered: a same-named enum and an in-file `impl` of an enum declared by
   ANOTHER module still key by the bare name (as for classes). The flattened
   lane (`node_exec.rs` / `interpreter_eval.rs` enum registration) still keys
-  enum statics by the bare name; this change covers the runtime-import lane.
+  enum statics by the bare name; this change covers the runtime-import lane. (Flattened lane fixed 2026-12-03, see the follow-up below.)
 - Seed evidence (`<seed> run`, multi-module probes in
   `C:/dev/lanes/enum-owner-key-probes/src/pkg`, interpreter mode). genscore seed
   (before) vs `simple-local-20261201-enumkey.exe` (after, bootstrap profile,
@@ -573,7 +573,7 @@ Both "Still open" items above are fixed.
     cargo tests exercise the runtime-import lane, where the same shape passes.
     Enum statics there (`interpreter_eval.rs` ~957, `interpreter/node_exec.rs`
     ~1063, `interpreter_call/block_execution.rs`) still key by the bare name.
-    Still open.
+    Fixed 2026-12-03 (flattened lane keyed by owner; see the follow-up below).
 - p7 MIR probe (interpreter lane, cwd = this worktree, 3 interleaved runs):
   genscore CPU 38.2/37.6/36.1 s (mean 37.3), enumkey 36.0/35.7/37.2 s (mean
   36.3), RSS 1305 MB on both. Parity.
@@ -591,7 +591,7 @@ Both "Still open" items above are fixed.
   set, and an overloaded static call additionally runs
   `shared_enum_statics_present()` plus a `scoped_static_enum` lookup. Programs
   with no same-named enums pay only the emptiness check.
-- Still open: an `impl Opt:` that appears BEFORE the enum in the same file
+- Fixed 2026-12-03 (see the follow-up below): an `impl Opt:` that appears BEFORE the enum in the same file
   finds no `enum_identities` entry and registers its statics under the bare
   name.
 - Fixed (Opus re-review): statics from an `impl Opt:` block of a renamed enum
