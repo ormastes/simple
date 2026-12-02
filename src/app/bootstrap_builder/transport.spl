@@ -311,13 +311,21 @@ pub fn builder_transport_collect_v1(attempt: BuilderAttemptV1) -> Result<BuildRe
 
 # Cancellation asks the worker, which owns the compiler tree, to kill+reap it.
 # Never kill just the SSH client and mistake its exit for remote tree cleanup.
+fn _transport_poll_backoff_ms_v1(poll_iter: i64) -> i64:
+    if poll_iter <= 0: return 2
+    if poll_iter <= 2: return 5
+    if poll_iter <= 6: return 10
+    25
+
 pub fn builder_transport_cancel_v1(attempt: BuilderAttemptV1) -> bool:
     if attempt.pid == 0:
         val _acknowledged = builder_transport_control_v1(attempt, "cancel")
         val deadline = current_time_ms() + 30000
+        var poll_iter: i64 = 0
         while current_time_ms() < deadline:
             if builder_transport_terminal_v1(attempt): return true
-            sleep_ms(100)
+            sleep_ms(_transport_poll_backoff_ms_v1(poll_iter))
+            poll_iter = poll_iter + 1
         return false
     if attempt.pid < 0: return false
     if attempt.host.transport == "local":
@@ -665,9 +673,11 @@ fn builder_transport_control_v1(attempt: BuilderAttemptV1, action: text) -> bool
         val renamed = builder_transport_ssh_v1(attempt.host, "mv -- " + builder_transport_shell_quote_v1(attempt.remote_root + "/control.pending") + " " + builder_transport_shell_quote_v1(attempt.remote_root + "/control.request"))
         if renamed.2 != 0: return false
     val deadline = current_time_ms() + 2000
+    var poll_iter: i64 = 0
     while current_time_ms() < deadline:
         if builder_transport_read_control_v1(attempt, "control.response") == request: return true
-        sleep_ms(50)
+        sleep_ms(_transport_poll_backoff_ms_v1(poll_iter))
+        poll_iter = poll_iter + 1
     false
 
 pub fn builder_transport_recover_v1(task: BuildTaskV1, host: BuildHostV1, run_root: text, process: BuilderProcessPortV1) -> Result<BuilderAttemptV1, text>:
