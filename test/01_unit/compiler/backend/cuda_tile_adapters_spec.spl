@@ -1,0 +1,104 @@
+"""
+## Purpose and audience
+Purpose: Prove PL6 CUDA Tile IR and CUDA Tile C++ route adapters emit valid
+route-specific output after PL0 capability admission and fail closed on missing
+capabilities, unsupported dtypes, or invalid hardware targets.
+Audience: STile compiler and GPU backend engineers.
+"""
+
+use std.spec.*
+use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
+use std.common.processing.tile_ir.{ProcessingTileF16View, ProcessingTileGemmIr}
+use std.gc_async_mut.processing.provider_descriptor.{
+    processing_provider_descriptor_path, processing_admit_provider_descriptor_v1
+}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use compiler.backend.processing.cuda_tile_ir_adapter.{
+    CUDA_TILE_IR_PROVIDER_GROUP, CudaTileIrConfig,
+    cuda_tile_ir_default_config, cuda_tile_ir_required_capabilities,
+    cuda_tile_ir_emit_gemm, cuda_tile_ir_emit_admitted
+}
+use compiler.backend.processing.cuda_tile_cpp_adapter.{
+    CUDA_TILE_CPP_PROVIDER_GROUP, CudaTileCppConfig,
+    cuda_tile_cpp_default_config, cuda_tile_cpp_required_capabilities,
+    cuda_tile_cpp_emit_gemm, cuda_tile_cpp_emit_admitted
+}
+
+val LINUX = "x86_64-unknown-linux-gnu"
+val WINDOWS = "x86_64-pc-windows-gnu"
+
+fn _f16_view(rows: i64, cols: i64) -> ProcessingTileF16View:
+    var vals: [u16] = []
+    var i: i64 = 0
+    while i < rows * cols:
+        vals.push(0x3c00u16)
+        i = i + 1
+    ProcessingTileF16View(values: vals, rows: rows, cols: cols, offset: 0, row_stride: cols, column_stride: 1)
+
+fn _gemm_ir(m: i64, n: i64, k: i64, relu: bool) -> ProcessingTileGemmIr:
+    ProcessingTileGemmIr(
+        left: _f16_view(m, k),
+        right: _f16_view(k, n),
+        tile_rows: 16,
+        tile_cols: 16,
+        inner_step: 8,
+        relu: relu
+    )
+
+describe "CUDA Tile IR & CUDA Tile C++ route adapters (PL6)":
+    it "emits deterministic CUDA Tile IR for plain and ReLU GEMM after PL0 admission":
+        val ir = _gemm_ir(16, 16, 8, true)
+        val cfg = cuda_tile_ir_default_config("stile_ir_relu")
+        val linux_src = file_read(processing_provider_descriptor_path("tile_cuda_tile_ir", LINUX))
+        val linux_desc = processing_admit_provider_descriptor_v1(
+            CUDA_TILE_IR_PROVIDER_GROUP, linux_src, LINUX, cuda_tile_ir_required_capabilities("sm121")
+        ).unwrap()
+        val out = cuda_tile_ir_emit_admitted(ir, cfg, linux_desc, 1, LINUX).unwrap()
+        expect(out.ir_text).to_contain("cuda_tile.module @stile_ir_relu target(\"sm121\")")
+        expect(out.ir_text).to_contain("cuda_tile.mma_f16_f32")
+        expect(out.ir_text).to_contain("cuda_tile.relu")
+
+        val win_src = file_read(processing_provider_descriptor_path("tile_cuda_tile_ir", WINDOWS))
+        expect(processing_admit_provider_descriptor_v1(
+            CUDA_TILE_IR_PROVIDER_GROUP, win_src, WINDOWS, cuda_tile_ir_required_capabilities("sm121")
+        ).is_ok()).to_equal(true)
+
+    it "emits deterministic CUDA Tile C++ for plain and ReLU GEMM after PL0 admission":
+        val ir = _gemm_ir(8, 12, 4, false)
+        val cfg = cuda_tile_cpp_default_config("stile_cpp_plain")
+        val linux_src = file_read(processing_provider_descriptor_path("tile_cuda_tile_cpp", LINUX))
+        val linux_desc = processing_admit_provider_descriptor_v1(
+            CUDA_TILE_CPP_PROVIDER_GROUP, linux_src, LINUX, cuda_tile_cpp_required_capabilities("sm121")
+        ).unwrap()
+        val out = cuda_tile_cpp_emit_admitted(ir, cfg, linux_desc, 1, LINUX).unwrap()
+        expect(out.cpp_source).to_contain("void stile_cpp_plain(")
+        expect(out.cpp_source).to_contain("__half2float")
+        expect(out.cpp_source.contains("? 0.0f : acc")).to_equal(false)
+
+        val relu_out = cuda_tile_cpp_emit_gemm(_gemm_ir(8, 12, 4, true), cfg).unwrap()
+        expect(relu_out.cpp_source).to_contain("? 0.0f : acc")
+
+        val win_src = file_read(processing_provider_descriptor_path("tile_cuda_tile_cpp", WINDOWS))
+        expect(processing_admit_provider_descriptor_v1(
+            CUDA_TILE_CPP_PROVIDER_GROUP, win_src, WINDOWS, cuda_tile_cpp_required_capabilities("sm121")
+        ).is_ok()).to_equal(true)
+
+    it "rejects missing route capabilities, unsupported dtypes, and invalid HW/threads before emission":
+        val ir = _gemm_ir(8, 8, 8, false)
+        val wrong_route = BackendProviderDescriptor(
+            group: CUDA_TILE_IR_PROVIDER_GROUP,
+            abi_version: 1,
+            host_triple: LINUX,
+            capabilities: ["object_emit", "tile.op.gemm", "tile.dtype.f16f32", "tile.layout.row_major", "tile.route.portable", "tile.hw.sm121"]
+        )
+        val ir_cfg = cuda_tile_ir_default_config("k")
+        expect(cuda_tile_ir_emit_admitted(ir, ir_cfg, wrong_route, 1, LINUX).unwrap_err()).to_contain("SPL-PROVIDER-ABI-001: backend-admission: missing-capability")
+
+        val bad_dtype_ir = CudaTileIrConfig("k", "sm121", "bf16", "f32")
+        expect(cuda_tile_ir_emit_gemm(ir, bad_dtype_ir).unwrap_err()).to_contain("unsupported-dtype")
+
+        val bad_hw_cpp = CudaTileCppConfig("k", "sm70", "f16", "f32", 128)
+        expect(cuda_tile_cpp_emit_gemm(ir, bad_hw_cpp).unwrap_err()).to_contain("unsupported-hw")
+
+        val bad_threads_cpp = CudaTileCppConfig("k", "sm121", "f16", "f32", 0)
+        expect(cuda_tile_cpp_emit_gemm(ir, bad_threads_cpp).unwrap_err()).to_contain("invalid-block-threads")

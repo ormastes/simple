@@ -1,9 +1,17 @@
-# Simple Tile (STile) Domain & Scoped Backend Dialect Extension (M7, §14, TILE-01..03)
+# Simple Tile (STile) Domain & Scoped Backend Dialect Extension (M7, §14, TILE-01..03, PL8)
 #
 # Architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md §14
+#               doc/05_design/compiler/stile_pluggable_backends_2026-12-01.md §6 PL8
 # Supports `stile{ ... }` kernels with portable Tile IR (shapes, views, masks/tails,
-# tokens, memory order, rounding/precision), scoped vendor dialects `nv{ ... }` that do
-# NOT implicitly select a provider, and a CPU reference oracle.
+# tokens, memory order, rounding/precision), generic `vendor(<provider>){ ... }` /
+# `StileVendorTag` structured descriptors routed through PL0 capability admission
+# (`std.common.processing.backend_provider_admission`), and a CPU reference oracle.
+# Frontend vocabulary never hardcodes vendor names or lets syntax select a provider.
+
+use std.common.processing.backend_provider_admission.{
+    BackendProviderDescriptor, tile_route_capability_names, tile_op_capability_names,
+    admit_backend_provider_abi
+}
 
 export use std.common.tile.stile_typed_verifier_v1.{
     STILE_DIAG_SHAPE, STILE_DIAG_MASK, STILE_DIAG_ALIAS, STILE_DIAG_SYNC, STILE_DIAG_MEM, STILE_DIAG_CAP,
@@ -38,11 +46,24 @@ struct TileOpIr:
     masked_tail: bool
     alias_safe: bool
 
+struct StileVendorTag:
+    provider: text
+    capability: text
+    op_name: text
+    is_advisory_hint: bool
+    shape: TileShape
+    mem_order: TileMemOrder
+    precision: TilePrecisionMode
+    masked_tail: bool
+    alias_safe: bool
+
 struct StileKernelIr:
     kernel_name: text
     imported_extension: text
     ops: [TileOpIr]
     selected_provider_from_syntax: text
+    vendor_tags: [StileVendorTag]
+    required_capabilities: [text]
 
 struct StilePreflightReport:
     admitted: bool
@@ -50,41 +71,262 @@ struct StilePreflightReport:
     warnings: [text]
     errors: [text]
 
-fn parse_stile_kernel(kernel_name: text, imported_extension: text, payload: text) -> Result<StileKernelIr, text>:
-    """Parse portable stile{ ... } + scoped vendor nv{ ... } ops without selecting a backend."""
-    val lines = payload.split("\n")
+fn _append_unique_cap(caps: [text], cap: text) -> [text]:
+    if cap == "" or caps.contains(cap):
+        return caps
+    var out: [text] = []
+    for c in caps:
+        out.push(c)
+    out.push(cap)
+    out
+
+fn stile_vendor_capability_for(provider: text) -> text:
+    """Resolve generic vendor provider tag to a PL0 capability name without vendor hardcoding."""
+    val p = provider.trim()
+    if p == "":
+        return ""
+    if p.starts_with("tile."):
+        return p
+    val route_cap = "tile.route." + p
+    if tile_route_capability_names().contains(route_cap):
+        return route_cap
+    "tile.vendor." + p
+
+fn stile_op_capability_for(op_name: text) -> text:
+    """Map portable tile op name to PL0 `tile.op.*` capability when defined."""
+    if op_name == "tile.mma" or op_name == "tile.gemm":
+        return "tile.op.gemm"
+    if op_name.starts_with("tile."):
+        val suffix = op_name[5:op_name.len()]
+        val candidate = "tile.op." + suffix
+        if tile_op_capability_names().contains(candidate):
+            return candidate
+    ""
+
+fn stile_vendor_tag(
+    provider: text,
+    op_name: text,
+    is_advisory_hint: bool,
+    shape: TileShape,
+    mem_order: TileMemOrder,
+    precision: TilePrecisionMode,
+    masked_tail: bool,
+    alias_safe: bool
+) -> StileVendorTag:
+    """Construct a structured generic vendor capability tag without syntax parsing."""
+    val clean_provider = provider.trim()
+    val prefix = clean_provider + "."
+    val full_op = if op_name.starts_with(prefix): op_name else: prefix + op_name
+    StileVendorTag(
+        provider: clean_provider,
+        capability: stile_vendor_capability_for(clean_provider),
+        op_name: full_op,
+        is_advisory_hint: is_advisory_hint,
+        shape: shape,
+        mem_order: mem_order,
+        precision: precision,
+        masked_tail: masked_tail,
+        alias_safe: alias_safe
+    )
+
+fn stile_kernel_new(kernel_name: text, imported_extension: text) -> StileKernelIr:
+    """Create an empty STile kernel IR via ordinary Simple structured construction."""
+    StileKernelIr(
+        kernel_name: kernel_name,
+        imported_extension: imported_extension,
+        ops: [],
+        selected_provider_from_syntax: "",
+        vendor_tags: [],
+        required_capabilities: []
+    )
+
+fn stile_kernel_add_portable_op(
+    kernel: StileKernelIr,
+    op_name: text,
+    shape: TileShape,
+    mem_order: TileMemOrder,
+    precision: TilePrecisionMode,
+    masked_tail: bool
+) -> StileKernelIr:
+    """Append a portable STile operation to a kernel IR."""
     var ops: [TileOpIr] = []
-    var in_nv = false
+    for o in kernel.ops:
+        ops.push(o)
+    ops.push(TileOpIr(
+        op_name: op_name,
+        dialect: "compute.tile",
+        is_advisory_hint: false,
+        shape: shape,
+        mem_order: mem_order,
+        precision: precision,
+        masked_tail: masked_tail,
+        alias_safe: true
+    ))
+    val req = _append_unique_cap(kernel.required_capabilities, stile_op_capability_for(op_name))
+    StileKernelIr(
+        kernel_name: kernel.kernel_name,
+        imported_extension: kernel.imported_extension,
+        ops: ops,
+        selected_provider_from_syntax: "",
+        vendor_tags: kernel.vendor_tags,
+        required_capabilities: req
+    )
+
+fn stile_kernel_add_vendor_tag(kernel: StileKernelIr, tag: StileVendorTag) -> Result<StileKernelIr, text>:
+    """Attach a generic vendor capability tag; rejects unimported extensions and never selects a provider."""
+    if tag.provider == "":
+        return Err("FE-04: nested vendor extension requires a non-empty provider tag")
+    if kernel.imported_extension == "":
+        return Err("FE-04: nested vendor extension '" + tag.provider + "' used without explicit dialect import")
+    var ops: [TileOpIr] = []
+    for o in kernel.ops:
+        ops.push(o)
+    ops.push(TileOpIr(
+        op_name: tag.op_name,
+        dialect: kernel.imported_extension,
+        is_advisory_hint: tag.is_advisory_hint,
+        shape: tag.shape,
+        mem_order: tag.mem_order,
+        precision: tag.precision,
+        masked_tail: tag.masked_tail,
+        alias_safe: tag.alias_safe
+    ))
+    var tags: [StileVendorTag] = []
+    for t in kernel.vendor_tags:
+        tags.push(t)
+    tags.push(tag)
+    val req = if tag.is_advisory_hint:
+        kernel.required_capabilities
+    else:
+        _append_unique_cap(kernel.required_capabilities, tag.capability)
+    Ok(StileKernelIr(
+        kernel_name: kernel.kernel_name,
+        imported_extension: kernel.imported_extension,
+        ops: ops,
+        selected_provider_from_syntax: "",
+        vendor_tags: tags,
+        required_capabilities: req
+    ))
+
+fn stile_kernel_required_capabilities(kernel: StileKernelIr) -> [text]:
+    """Compute deduplicated PL0 capabilities required by portable ops and non-advisory vendor tags."""
+    var caps: [text] = []
+    for c in kernel.required_capabilities:
+        caps = _append_unique_cap(caps, c)
+    for op in kernel.ops:
+        caps = _append_unique_cap(caps, stile_op_capability_for(op.op_name))
+    for tag in kernel.vendor_tags:
+        if not tag.is_advisory_hint:
+            caps = _append_unique_cap(caps, tag.capability)
+    caps
+
+fn _extract_vendor_header(trimmed: text) -> text?:
+    """Recognize generic `vendor(<provider>){{` or `vendor(<provider>){` block openers."""
+    if not trimmed.starts_with("vendor("):
+        return None
+    val rest = trimmed[7:trimmed.len()]
+    val close_idx = rest.index_of(")")
+    if not close_idx.?:
+        return None
+    val idx = close_idx.unwrap()
+    val provider = rest[0:idx].trim()
+    val after = rest[idx + 1:rest.len()].trim()
+    if after == '{{' or after == '{':
+        return Some(provider)
+    None
+
+fn _is_digits_only(s: text) -> bool:
+    if s == "":
+        return false
+    var i = 0
+    while i < s.len():
+        val ch = s[i:i + 1]
+        if ch < "0" or ch > "9":
+            return false
+        i = i + 1
+    true
+
+fn _parse_vendor_op_line(provider: text, trimmed: text) -> StileVendorTag:
+    val tokens = trimmed.split(" ")
+    var is_hint = false
+    var tail = false
+    var aliased = false
+    var op_parts: [text] = []
+    for raw_tok in tokens:
+        val tok = raw_tok.trim()
+        if tok == "":
+            continue
+        if op_parts.len() == 0 and (tok == "hint" or tok == "advisory"):
+            is_hint = true
+            continue
+        if tok == "tail":
+            tail = true
+            continue
+        if tok == "aliased":
+            aliased = true
+            continue
+        if _is_digits_only(tok):
+            continue
+        if op_parts.len() == 0 and tok == "pipeline":
+            is_hint = true
+        op_parts.push(tok)
+    val joined = if op_parts.len() > 0: op_parts.join(".") else: "op"
+    val mem_order = if is_hint: TileMemOrder.Relaxed else: TileMemOrder.Acquire
+    val shape = if is_hint: TileShape(0, 0) else: TileShape(16, 64)
+    stile_vendor_tag(
+        provider,
+        joined,
+        is_hint,
+        shape,
+        mem_order,
+        TilePrecisionMode.Fp32Accumulate,
+        tail,
+        not aliased
+    )
+
+fn parse_stile_kernel(kernel_name: text, imported_extension: text, payload: text) -> Result<StileKernelIr, text>:
+    """Parse portable stile{ ... } + generic vendor(<provider>){ ... } ops without selecting a backend."""
+    val lines = payload.split("\n")
+    var kernel = stile_kernel_new(kernel_name, imported_extension)
+    var active_vendor = ""
     for raw in lines:
         val trimmed = raw.trim()
         if trimmed == "" or trimmed.starts_with("#"):
             continue
-        if trimmed.starts_with("nv") and trimmed.ends_with("{{"):
+        if val vendor_name = _extract_vendor_header(trimmed):
+            if vendor_name == "":
+                return Err("FE-04: nested vendor extension requires a non-empty provider tag")
             if imported_extension == "":
-                return Err("FE-04: nested vendor extension 'nv' used without explicit dialect import")
-            in_nv = true
+                return Err("FE-04: nested vendor extension '" + vendor_name + "' used without explicit dialect import")
+            active_vendor = vendor_name
             continue
-        if trimmed == "}" or trimmed == "}}":
-            in_nv = false
+        if trimmed == '}' or trimmed == '}}':
+            active_vendor = ""
             continue
-        if in_nv and trimmed.starts_with("pipeline stages"):
-            ops.push(TileOpIr("nvidia.pipeline.stages", imported_extension, true, TileShape(0, 0), TileMemOrder.Relaxed, TilePrecisionMode.Fp32Accumulate, false, true))
-        elif in_nv and trimmed.starts_with("tma load"):
-            val tail = trimmed.contains("tail")
-            val aliased = trimmed.contains("aliased")
-            ops.push(TileOpIr("nvidia.tma.load", imported_extension, false, TileShape(16, 64), TileMemOrder.Acquire, TilePrecisionMode.Fp32Accumulate, tail, not aliased))
+        if active_vendor != "":
+            val tag = _parse_vendor_op_line(active_vendor, trimmed)
+            kernel = stile_kernel_add_vendor_tag(kernel, tag)?
         elif trimmed.starts_with("tile.mma"):
-            ops.push(TileOpIr("tile.mma", "compute.tile", false, TileShape(16, 16), TileMemOrder.Relaxed, TilePrecisionMode.Fp32Accumulate, false, true))
+            kernel = stile_kernel_add_portable_op(
+                kernel, "tile.mma", TileShape(16, 16),
+                TileMemOrder.Relaxed, TilePrecisionMode.Fp32Accumulate, false
+            )
         elif trimmed.starts_with("tile.load"):
             val tail = trimmed.contains("tail")
-            ops.push(TileOpIr("tile.load", "compute.tile", false, TileShape(16, 16), TileMemOrder.Acquire, TilePrecisionMode.Fp16Exact, tail, true))
-
-    Ok(StileKernelIr(
-        kernel_name: kernel_name,
-        imported_extension: imported_extension,
-        ops: ops,
-        selected_provider_from_syntax: ""
-    ))
+            kernel = stile_kernel_add_portable_op(
+                kernel, "tile.load", TileShape(16, 16),
+                TileMemOrder.Acquire, TilePrecisionMode.Fp16Exact, tail
+            )
+        elif trimmed.starts_with("tile."):
+            val first_tok = trimmed.split(" ")[0].trim()
+            val tail = trimmed.contains("tail")
+            kernel = stile_kernel_add_portable_op(
+                kernel, first_tok, TileShape(16, 16),
+                TileMemOrder.Relaxed, TilePrecisionMode.Fp32Accumulate, tail
+            )
+    if active_vendor != "":
+        return Err("FE-04: unclosed vendor extension block '" + active_vendor + "'")
+    Ok(kernel)
 
 fn validate_stile_for_provider(kernel: StileKernelIr, provider_id: text, supported_ops: [text]) -> StilePreflightReport:
     """TILE-01..03 / BE-03: hints warn if unsupported; mandatory vendor ops/alias/shape violations block."""
@@ -105,6 +347,29 @@ fn validate_stile_for_provider(kernel: StileKernelIr, provider_id: text, support
             else:
                 errors.push("E-DOM-021: required operation '" + op.op_name + "' unsupported by provider " + provider_id)
     StilePreflightReport(errors.is_empty(), provider_id, warnings, errors)
+
+fn admit_stile_kernel_with_provider(
+    kernel: StileKernelIr,
+    descriptor: BackendProviderDescriptor,
+    expected_abi: i64,
+    host_triple: text,
+    supported_ops: [text]
+) -> StilePreflightReport:
+    """Route STile kernel capabilities + op validation through PL0 `admit_backend_provider_abi`."""
+    if kernel.selected_provider_from_syntax != "":
+        return StilePreflightReport(
+            false, descriptor.group, [],
+            ["FE-04: syntax must not select backend provider '" + kernel.selected_provider_from_syntax + "'"]
+        )
+    val req_caps = stile_kernel_required_capabilities(kernel)
+    val adm = admit_backend_provider_abi(descriptor, expected_abi, host_triple, req_caps)
+    val pre = validate_stile_for_provider(kernel, descriptor.group, supported_ops)
+    var errors: [text] = []
+    if adm != "":
+        errors.push(adm)
+    for err in pre.errors:
+        errors.push(err)
+    StilePreflightReport(errors.is_empty(), descriptor.group, pre.warnings, errors)
 
 fn stile_cpu_reference_masked_sum(data: [i64], mask_limit: i64) -> i64:
     """CPU reference oracle for masked/tail tile reductions (TILE-02/03)."""
