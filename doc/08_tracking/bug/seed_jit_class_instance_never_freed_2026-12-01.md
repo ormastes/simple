@@ -591,25 +591,27 @@ figure is the median of 3 alternated rounds (B F F B B F) over 1,000,000
 iterations.
 - Baseline: staged seed `530a69f785834094`, built from this branch's base
   (`48c233b9502`, `.seed-rev` `845c6d58184`), `SEED_FEATURES=vulkan,cuda`.
-- Fixed: staged seed `22ba4ac102c7b34b` (`.seed-rev` `f889be7d689`, same
+- Fixed: staged seed `1ad76b97d84f757e` (`.seed-rev` `3705ac20487`, the
+  merge of release/1.0.0 into this branch; an earlier build `22ba4ac102c7b34b`
+  at `f889be7d689` gave the same verdicts; same
   features), not deployed.
 
 | shape (1,000,000 iterations) | baseline | fixed |
 |---|---|---|
-| `Bag(items: [i, 2, 3, 4], n: 1)`, index and `len` reads | 116,208 KB / 0.76 s | 35,156 KB / 0.34 s |
-| `Named(name: "n{i}", n: 1)`, `name.len()` | 119,576 KB / 1.06 s | 35,568 KB / 0.54 s |
-| `Outer(inner: Pt(x: i, y: 1), n: 1)`, `o.inner.x` | 107,024 KB / 0.35 s | 35,648 KB / 0.21 s |
-| `val p = Pt.make(i)` | 107,148 KB / 0.23 s | 35,624 KB / 0.12 s |
-| `val q = Pt(..)`, `val p = q.twin()` | 107,072 KB / 0.33 s | 35,692 KB / 0.21 s |
-| field reads of a `Pt` local (Fix 1 control) | 36,184 KB / 0.14 s | 35,176 KB / 0.14 s |
+| `Bag(items: [i, 2, 3, 4], n: 1)`, index and `len` reads | 113,596 KB / 0.89 s | 34,576 KB / 0.30 s |
+| `Named(name: "n{i}", n: 1)`, `name.len()` | 119,804 KB / 0.87 s | 34,620 KB / 0.54 s |
+| `Outer(inner: Pt(x: i, y: 1), n: 1)`, `o.inner.x` | 94,668 KB / 0.35 s | 20,972 KB / 0.25 s |
+| `val p = Pt.make(i)` | 94,280 KB / 0.34 s | 23,480 KB / 0.14 s |
+| `val q = Pt(..)`, `val p = q.twin()` | 94,620 KB / 0.36 s | 21,224 KB / 0.23 s |
+| field reads of a `Pt` local (Fix 1 control) | 36,492 KB / 0.13 s | 34,560 KB / 0.12 s |
 
 Frame-sized owner, 20,000 iterations, two `[0; 4096]` buffers (64 KB) per
 instance:
 
 | shape | baseline | fixed |
 |---|---|---|
-| `var f = Frame(pixels: [0; 4096], depth: [0; 4096], w: 64)`, element stores and reads | 1,329,112 KB / 1.35 s | 36,924 KB / 0.09 s |
-| `var eng = Eng.create(64)`, `eng.clear(i)`, `eng.checksum()`, `eng.shutdown()` (NOT covered) | 1,324,972 KB / 2.22 s | 1,325,676 KB / 1.16 s |
+| `var f = Frame(pixels: [0; 4096], depth: [0; 4096], w: 64)`, element stores and reads | 1,313,428 KB / 3.59 s | 29,060 KB / 0.10 s |
+| `var eng = Eng.create(64)`, `eng.clear(i)`, `eng.checksum()`, `eng.shutdown()` (NOT covered) | 1,330,332 KB / 0.73 s | 1,329,292 KB / 0.87 s |
 
 The second row is the per-frame engine shape (a factory-built instance lent
 to its own methods). Fix 5 does not release its buffers; see "Not covered".
@@ -617,8 +619,9 @@ to its own methods). Fix 5 does not release its buffers; see "Not covered".
 **Red to green.** The spec is
 `test/01_unit/compiler_core/interpreter/jit_heap_field_object_release_spec.spl`:
 500,000 or 1,000,000 iterations against a 16,384 KB budget.
-- Baseline: 15 of 26 pass on the run quoted here (16 on a rerun: one
-  factory case sits at the budget). The positive cases fail: frame buffers
+- Baseline: 15 of 26 pass on the run quoted here. A rerun passed 16: the
+  array-field case grew only 14,840 KB over 500,000 iterations, so it and
+  the continue-edge case now run 1,000,000. The positive cases fail: frame buffers
   +127,464 KB, array field
   +36,400 KB, string field +41,164 KB, nested field +31,964 KB, two-level
   literal +107,344 KB, continue edge +30,100 KB, static factory +48,388 KB,
@@ -648,7 +651,8 @@ modes. On the mutated seed 7 of 10 fail:
   HARDEN.
 
 Three stay green because the lowering confirmation or an older rule
-decides them, not the mutated guards: the string-literal field (dropping a
+decides them, not the mutated guards (the reason was not traced further for
+the replaced field): the string-literal field (dropping a
 literal is a no-op), the field replaced by a shared array, and the method
 factory result holding its receiver (not a literal `Let`).
 
@@ -679,6 +683,15 @@ for the new spec (baseline red, fixed green) and
 size" example is flaky on BOTH seeds (3 reruns: fixed 17/18, 17/18;
 baseline 18/18, 17/18). No log on either seed has a `double free` or an
 `internal:` line, so no summarized factory was refused at lowering.
+
+**GPU frame-memory specs** (real library code, nvidia ICD, serialized under
+the GPU flock): `gui_retained_vulkan_frame_memory`, `web_frame_memory` and
+`web_vulkan_glyph_cap_rss` pass on the baseline, on the fixed seed and on
+the fixed seed with `SIMPLE_MEM_HARDEN=1`. Every run reports `mismatches=0`
+and one `[engine-demotion]` line; none has a `double free`, `internal:` or
+exit-86 line. So the static and method factories of `src/lib` that are now
+summarized lower without a refusal and free nothing that is still read.
+These specs do not measure the engine-per-frame growth.
 
 **In-development spec.**
 `test/01_unit/compiler_core/interpreter/jit_engine_shape_object_release_spec.spl`
