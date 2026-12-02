@@ -48,6 +48,7 @@ fi
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
+. "$ROOT_DIR/scripts/lib/host.shs"
 
 PROFILE_DOCKER_ISOLATION="${PROFILE_DOCKER_ISOLATION:-0}"
 PROFILE_DOCKER_INSIDE="${PROFILE_DOCKER_INSIDE:-0}"
@@ -251,16 +252,16 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 run_bounded() {
     _cmd="$1"
-    if have timeout; then
-        timeout "$RUN_TIMEOUT" sh -c "$_cmd"
+    if have timeout || have gtimeout || have perl; then
+        host_timeout "$RUN_TIMEOUT" sh -c "$_cmd"
     else
         sh -c "$_cmd"
     fi
 }
 
 run_bounded_argv() {
-    if have timeout; then
-        timeout "$RUN_TIMEOUT" "$@"
+    if have timeout || have gtimeout || have perl; then
+        host_timeout "$RUN_TIMEOUT" "$@"
     else
         "$@"
     fi
@@ -271,7 +272,7 @@ bytes_of() {
 }
 
 simple_runtime_path() {
-    _path="$(readlink -f "$SIMPLE_BINARY")"
+    _path="$(host_readlink_f "$SIMPLE_BINARY")"
     _dir="$(dirname "$_path")"
     _wrapped="$_dir/x86_64-unknown-linux-gnu/simple"
     if [ "$(basename "$_path")" = "simple" ] && [ -x "$_wrapped" ]; then
@@ -1569,11 +1570,13 @@ if [ "${SKIP_PROFILE_REPORT_CONTRACT:-0}" = "1" ]; then
     PROFILE_CONTRACT_STATUS="skipped by SKIP_PROFILE_REPORT_CONTRACT=1"
 fi
 
+_clp_arch=$(host_arch 2>/dev/null) || _clp_arch=unknown
+_clp_os=$(host_os 2>/dev/null) || _clp_os=unknown
 cat >"$REPORT_PATH" <<EOF
 # Cross-Language Performance Profile
 
 **Date:** $(date +%Y-%m-%d)
-**Machine:** $(uname -m) / $(uname -s) $(uname -r)
+**Machine:** $_clp_arch / $_clp_os $(uname -r)
 **CPU:** $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs || sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "unknown")
 **Runs per measurement:** $RUNS | **Warmup (in-process):** $WARM_IN_PROCESS | **fib(N):** $FIB_N | **CPU workers:** $CPU_WORKERS | **Go GOMAXPROCS:** $GOMAXPROCS | **OS thread workers:** $OS_THREAD_WORKERS | **Cooperative green workers:** $COOPERATIVE_GREEN_WORKERS | **Multicore green workers:** $MULTICORE_GREEN_WORKERS | **Fanout workers:** $FANOUT_WORKERS | **Fanout cooperative green workers:** $FANOUT_COOPERATIVE_GREEN_WORKERS | **Fanout multicore green workers:** $FANOUT_MULTICORE_GREEN_WORKERS | **Fanout iters:** $FANOUT_ITERS | **Fanout stress workers:** $FANOUT_STRESS_WORKERS | **Fanout stress iters:** $FANOUT_STRESS_ITERS | **Per-run timeout:** ${RUN_TIMEOUT}s
 **Profile script:** \`scripts/check/check-cross-language-perf.shs\`
@@ -2350,10 +2353,7 @@ cat >>"$REPORT_PATH" <<'EOF'
 EOF
 
 sha256_file() {
-    if have sha256sum; then sha256sum "$1" | awk '{print $1}'
-    elif have shasum; then shasum -a 256 "$1" | awk '{print $1}'
-    else echo unavailable
-    fi
+    host_sha256_file "$1" 2>/dev/null || echo unavailable
 }
 
 retained_unavailable_row() {
@@ -2367,10 +2367,10 @@ retained_measure() {
     _requested="$5"; _actual="$6"; shift 6
     case "$_language" in
         simple_*) _compiler_real="$SIMPLE_COMPILER_REAL" ;;
-        c) _compiler_real="$(readlink -f "$(command -v gcc)")" ;;
-        rust) _compiler_real="$(readlink -f "$(command -v rustc)")" ;;
-        go) _compiler_real="$(readlink -f "$(command -v go)")" ;;
-        python|bun) _compiler_real="$(readlink -f "$_executable")" ;;
+        c) _compiler_real="$(host_readlink_f "$(command -v gcc)")" ;;
+        rust) _compiler_real="$(host_readlink_f "$(command -v rustc)")" ;;
+        go) _compiler_real="$(host_readlink_f "$(command -v go)")" ;;
+        python|bun) _compiler_real="$(host_readlink_f "$_executable")" ;;
         *) _compiler_real=n/a ;;
     esac
     if [ "$_compiler_real" = n/a ]; then _compiler_hash=n/a; else _compiler_hash="$(sha256_file "$_compiler_real")"; fi
@@ -2406,7 +2406,7 @@ retained_measure() {
     _p50_line=$(( (RUNS + 1) / 2 )); _p95_line=$(( (RUNS * 95 + 99) / 100 ))
     _p50=$(sed -n "${_p50_line}p" "$_sorted"); _p95=$(sed -n "${_p95_line}p" "$_sorted")
     _samples=$(paste -sd, "${_tmp}.samples")
-    _real_exec=$(readlink -f "$_executable")
+    _real_exec=$(host_readlink_f "$_executable")
     _hash=$(sha256_file "$_real_exec")
     printf '| %s | %s | %s | %s | %s | %s | %s | recursive-fib-35-in-process | %s | %s | false | %s | %s | %s | %s | %s | %s | 0 | 9227465 | admitted: in-process timing and checksum receipt | n/a |\n' \
         "$_language" "$_toolchain" "$_compiler_real" "$_compiler_hash" "$_real_exec" "$_hash" "$_selfhost" \
@@ -2447,7 +2447,7 @@ retained_simple_mode_measure() {
     _p50=$(sed -n "$(( (RUNS + 1) / 2 ))p" "${_tmp}.sorted")
     _p95=$(sed -n "$(( (RUNS * 95 + 99) / 100 ))p" "${_tmp}.sorted")
     _samples=$(paste -sd, "${_tmp}.samples")
-    _artifact_real=$(readlink -f "$_artifact")
+    _artifact_real=$(host_readlink_f "$_artifact")
     printf '| %s | %s | %s | %s | %s | %s | %s | recursive-fib-35-in-process | %s | %s | false | %s | %s | %s | %s | %s | %s | 0 | 9227465 | admitted: exactly one `%s` receipt per process | n/a |\n' \
         "$_language" "$SIMPLE_COMPILER_VERSION" "$SIMPLE_COMPILER_REAL" "$(sha256_file "$SIMPLE_COMPILER_REAL")" \
         "$_artifact_real" "$(sha256_file "$_artifact_real")" "$SIMPLE_COMPILER_ADMISSION" \
@@ -2487,7 +2487,7 @@ retained_compile_measure() {
     _p50=$(sed -n "${_p50_line}p" "$_sorted"); _p95=$(sed -n "${_p95_line}p" "$_sorted")
     _samples=$(paste -sd, "${_tmp}.samples")
     _compiler_hash=$(sha256_file "$SIMPLE_COMPILER_REAL")
-    _out_real=$(readlink -f "$_out"); _out_hash=$(sha256_file "$_out_real")
+    _out_real=$(host_readlink_f "$_out"); _out_hash=$(sha256_file "$_out_real")
     printf '| simple_compiler_native | %s | %s | %s | %s | %s | %s | compile-recursive-fib-35 | native-compile | native-compile | false | 0 | %s | %s | %s | %s | %s | 0 | 9227465 | admitted: verified provenance, --native, no-stub-fallback, executable checksum | n/a |\n' \
         "$SIMPLE_COMPILER_VERSION" "$SIMPLE_COMPILER_REAL" "$_compiler_hash" "$_out_real" "$_out_hash" \
         "$SIMPLE_COMPILER_ADMISSION" "$RUNS" "$_samples" "$_p50" "$_p95" "$_max_rss" >>"$REPORT_PATH"
@@ -2525,7 +2525,7 @@ retained_byte_measure() {
     _samples=$(paste -sd, "${_tmp}.samples")
     printf '| simple_bytes_native_%s | Simple selfhost | %s | %s | %s | %s | %s | bytes-zero-fill-%s | native | native | false | 0 | %s | %s | %s | %s | %s | 0 | len=%s;zero_fill_checksum=0 | admitted: verified provenance, exact length/content, total process RSS | n/a |\n' \
         "$_bytes" "$SIMPLE_COMPILER_REAL" "$(sha256_file "$SIMPLE_COMPILER_REAL")" \
-        "$(readlink -f "$_executable")" "$(sha256_file "$_executable")" "$SIMPLE_COMPILER_ADMISSION" \
+        "$(host_readlink_f "$_executable")" "$(sha256_file "$_executable")" "$SIMPLE_COMPILER_ADMISSION" \
         "$_bytes" "$RUNS" "$_samples" "$_p50" "$_p95" "$_max_rss" "$_bytes" >>"$REPORT_PATH"
 }
 
