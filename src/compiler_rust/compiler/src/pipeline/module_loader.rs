@@ -994,16 +994,22 @@ fn module_namespace_marker_name(importer: &str, local: &str, source_owner: &str)
 fn declare_bare_top_level_assignments(items: &mut [Node]) {
     let mut bound_names: HashSet<String> = HashSet::new();
     for item in items.iter() {
-        let target = match item {
-            Node::UseStmt(use_stmt) => Some(&use_stmt.target),
-            Node::ExportUseStmt(export_use) => Some(&export_use.target),
-            _ => None,
-        };
-        if let Some(target) = target {
-            let mut names = Vec::new();
-            requested_import_names(target, &mut names);
-            bound_names.extend(names);
-            collect_import_aliases(target, &mut bound_names);
+        match item {
+            Node::UseStmt(use_stmt) => {
+                collect_local_import_bindings(&use_stmt.target, &mut bound_names);
+            }
+            Node::ExportUseStmt(export_use) if !export_use.path.segments.is_empty() => {
+                collect_local_import_bindings(&export_use.target, &mut bound_names);
+            }
+            Node::CommonUseStmt(common_use) => {
+                collect_local_import_bindings(&common_use.target, &mut bound_names);
+            }
+            Node::MultiUse(multi_use) => {
+                for (_, target) in &multi_use.imports {
+                    collect_local_import_bindings(target, &mut bound_names);
+                }
+            }
+            _ => {}
         }
     }
     for item in items.iter_mut() {
@@ -1054,17 +1060,20 @@ fn declare_bare_top_level_assignments(items: &mut [Node]) {
     }
 }
 
-fn collect_import_aliases(target: &ImportTarget, out: &mut HashSet<String>) {
+fn collect_local_import_bindings(target: &ImportTarget, out: &mut HashSet<String>) {
     match target {
+        ImportTarget::Single(name) => {
+            out.insert(name.clone());
+        }
         ImportTarget::Aliased { alias, .. } => {
             out.insert(alias.clone());
         }
         ImportTarget::Group(targets) => {
             for nested in targets {
-                collect_import_aliases(nested, out);
+                collect_local_import_bindings(nested, out);
             }
         }
-        _ => {}
+        ImportTarget::Glob => {}
     }
 }
 
@@ -5263,5 +5272,88 @@ pub fn top_fn(arg: i64):
                 "must match `{present}`"
             );
         }
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_ignores_bare_local_export() {
+        let mut module = simple_parser::Parser::new("export MY_CONST\nMY_CONST = 7\n")
+            .parse()
+            .unwrap();
+        super::declare_bare_top_level_assignments(&mut module.items);
+
+        let let_stmt = module
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Node::Let(stmt) => Some(stmt),
+                _ => None,
+            })
+            .expect("bare local export must not prevent rewriting MY_CONST = 7 to Let");
+        assert!(matches!(
+            &let_stmt.pattern,
+            simple_parser::ast::Pattern::Identifier(name) if name == "MY_CONST"
+        ));
+        assert_eq!(let_stmt.mutability, simple_parser::ast::Mutability::Immutable);
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_uses_alias_not_original_for_aliased_import() {
+        let mut module = simple_parser::Parser::new(
+            "use val_owner.{BMC_BLOCK_KIND as OTHER_KIND}\nBMC_BLOCK_KIND = 9\nOTHER_KIND = 10\n",
+        )
+        .parse()
+        .unwrap();
+        super::declare_bare_top_level_assignments(&mut module.items);
+
+        assert!(
+            matches!(
+                &module.items[1],
+                Node::Let(stmt)
+                    if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == "BMC_BLOCK_KIND")
+                        && stmt.mutability == simple_parser::ast::Mutability::Immutable
+            ),
+            "unaliased original name BMC_BLOCK_KIND must be declared locally, got {:?}",
+            module.items[1]
+        );
+        assert!(
+            matches!(
+                &module.items[2],
+                Node::Assignment(assign)
+                    if matches!(&assign.target, Expr::Identifier(n) if n == "OTHER_KIND")
+            ),
+            "bound alias OTHER_KIND must stay an Assignment, got {:?}",
+            module.items[2]
+        );
+    }
+
+    #[test]
+    fn declare_bare_top_level_assignments_tracks_common_use_and_multi_use_bindings() {
+        let mut module = simple_parser::Parser::new(
+            "common use pkg.a.{SHARED_VAR}\nuse pkg.a.FIRST_VAR, pkg.b.SECOND_VAR\nSHARED_VAR = 1\nFIRST_VAR = 2\nSECOND_VAR = 3\nLOCAL_ONLY = 4\n",
+        )
+        .parse()
+        .unwrap();
+        super::declare_bare_top_level_assignments(&mut module.items);
+
+        for (idx, expected_name) in [(2, "SHARED_VAR"), (3, "FIRST_VAR"), (4, "SECOND_VAR")] {
+            assert!(
+                matches!(
+                    &module.items[idx],
+                    Node::Assignment(assign)
+                        if matches!(&assign.target, Expr::Identifier(n) if n == expected_name)
+                ),
+                "imported `{expected_name}` at item {idx} must stay Assignment, got {:?}",
+                module.items[idx]
+            );
+        }
+        assert!(
+            matches!(
+                &module.items[5],
+                Node::Let(stmt)
+                    if matches!(&stmt.pattern, simple_parser::ast::Pattern::Identifier(n) if n == "LOCAL_ONLY")
+            ),
+            "unbound LOCAL_ONLY must rewrite to Let, got {:?}",
+            module.items[5]
+        );
     }
 }
