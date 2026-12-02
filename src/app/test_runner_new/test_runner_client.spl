@@ -9,7 +9,13 @@ use app.test_runner_new.binary_override.{has_binary_override, binary_override_na
 use app.test_runner_new.timeout_budget.{client_default_timeout_secs, resolve_timeout_secs, timeout_value_is_well_formed}
 use app.test_runner_new.daemon_backlog.{daemon_backlog_bypass, count_pending_requests, daemon_claim_wait_expired, daemon_platform_bypass}
 use app.test_runner_new.no_examples_gate.{no_examples_is_silent_green, no_examples_exit_code}
-use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error}
+use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
+use std.test_runner.test_runner_files.{partition_serial_test_files}
+use std.test_runner.test_runner_async.{create_temp_files, cleanup_temp_files, get_cpu_count}
+use std.test_runner.runner_lifecycle.{spawn_tracked_test_process, poll_tracked_process, wait_tracked_process}
+use std.nogc_sync_mut.io.process_governor.{proc_slot_configure_requested_workers}
+use std.nogc_sync_mut.io.process_ops.{process_kill_tree, process_is_running}
+use std.nogc_sync_mut.io.file_ops.{file_read}
 use std.test_runner.compiler_select.{select_test_child_binary}
 use std.test_runner.test_config.{load_test_config}
 use std.test_runner.test_runner_types.{TEST_OUTPUT_CAPTURE_BYTES, TestRunOutcome, test_run_outcome_exit_code}
@@ -595,6 +601,124 @@ fn run_one_direct(binary: text, path: text, timeout_secs: i64, compiler: text = 
     print_verdict_recap(out + "\n" + err)
     fail_closed_on_no_examples(path, out + err, code)
 
+fn _finish_direct_child_output(path: text, out: text, err: text, code: i64,
+        elapsed_ms: i64, outer_timeout_ms: i64) -> i64:
+    if out != "":
+        print out
+    if err != "":
+        print err
+    val killed = code == -1 or code == 124 or code == 143 or code == 255
+    if killed and not has_verdict_line(out + err):
+        if bounded_run_classification(code, elapsed_ms, outer_timeout_ms) == "early-death":
+            print "error: test-runner: {exit_code_reason(code)} after {elapsed_ms}ms, well inside the {outer_timeout_ms}ms outer bound — this is an early death, not a timeout"
+            print early_death_verdict_line(path, code, elapsed_ms, outer_timeout_ms)
+            return if code == 0: 1 else: code
+        print "error: test-runner: {exit_code_reason(code)} (outer bound {outer_timeout_ms}ms, elapsed {elapsed_ms}ms)"
+        print timeout_verdict_line(path, "outer-bound-timeout", outer_timeout_ms)
+        return if code == 0: 1 else: code
+    print_verdict_recap(out + "\n" + err)
+    fail_closed_on_no_examples(path, out + err, code)
+
+fn run_multi_direct_parallel(binary: text, paths: [text], timeout_secs: i64,
+        compiler: text, max_workers: i64) -> (i64, i64):
+    val workers = if max_workers > 1: max_workers else: 2
+    proc_slot_configure_requested_workers(workers)
+    var active_pids: [i64] = []
+    var active_paths: [text] = []
+    var active_outs: [text] = []
+    var active_errs: [text] = []
+    var active_starts: [i64] = []
+    var active_bounds: [i64] = []
+    var next_idx = 0
+    var worst = 0
+    var executed = 0
+
+    while next_idx < paths.len() or active_pids.len() > 0:
+        while active_pids.len() < workers and next_idx < paths.len():
+            val p = paths[next_idx]
+            val child_timeout_secs = effective_timeout_secs(p, timeout_secs)
+            val outer_timeout_ms = child_timeout_secs * 1000 + 30000
+            var direct_args = ["test", "--no-session-daemon", "--timeout", "{child_timeout_secs}"]
+            if compiler != "":
+                direct_args = direct_args.push("--compiler=" + compiler)
+            direct_args = direct_args.push(p)
+            val (out_f, err_f) = create_temp_files(p, initialize: true)
+            val pid = spawn_tracked_test_process(binary, direct_args, out_f, err_f, outer_timeout_ms)
+            if pid > 0:
+                active_pids.push(pid)
+                active_paths.push(p)
+                active_outs.push(out_f)
+                active_errs.push(err_f)
+                active_starts.push(time_now_unix_micros())
+                active_bounds.push(outer_timeout_ms)
+                next_idx = next_idx + 1
+            elif pid == -3:
+                cleanup_temp_files(stdout_file: out_f, stderr_file: err_f)
+                if active_pids.len() == 0:
+                    val code = run_one_direct(binary, p, timeout_secs, compiler)
+                    executed = executed + 1
+                    if code != 0 and worst == 0:
+                        worst = code
+                    next_idx = next_idx + 1
+                else:
+                    break
+            else:
+                cleanup_temp_files(stdout_file: out_f, stderr_file: err_f)
+                val code = run_one_direct(binary, p, timeout_secs, compiler)
+                executed = executed + 1
+                if code != 0 and worst == 0:
+                    worst = code
+                next_idx = next_idx + 1
+
+        var next_pids: [i64] = []
+        var next_paths: [text] = []
+        var next_outs: [text] = []
+        var next_errs: [text] = []
+        var next_starts: [i64] = []
+        var next_bounds: [i64] = []
+        var completed_any = false
+        val now = time_now_unix_micros()
+        var idx = 0
+        while idx < active_pids.len():
+            val pid = active_pids[idx]
+            val p = active_paths[idx]
+            val out_f = active_outs[idx]
+            val err_f = active_errs[idx]
+            val started = active_starts[idx]
+            val bound_ms = active_bounds[idx]
+            val elapsed_ms = (now - started) / 1000
+            var done_code = poll_tracked_process(pid)
+            if done_code == -2 and elapsed_ms >= bound_ms:
+                val _killed = process_kill_tree(pid)
+                val _reaped = wait_tracked_process(pid, 1000)
+                done_code = 124
+            if done_code != -2:
+                completed_any = true
+                val out = file_read(out_f) ?? ""
+                val err = file_read(err_f) ?? ""
+                cleanup_temp_files(stdout_file: out_f, stderr_file: err_f)
+                val code = _finish_direct_child_output(p, out, err, done_code, elapsed_ms, bound_ms)
+                executed = executed + 1
+                if code != 0 and worst == 0:
+                    worst = code
+            else:
+                next_pids.push(pid)
+                next_paths.push(p)
+                next_outs.push(out_f)
+                next_errs.push(err_f)
+                next_starts.push(started)
+                next_bounds.push(bound_ms)
+            idx = idx + 1
+        active_pids = next_pids
+        active_paths = next_paths
+        active_outs = next_outs
+        active_errs = next_errs
+        active_starts = next_starts
+        active_bounds = next_bounds
+        if not completed_any and active_pids.len() > 0:
+            thread_sleep(10)
+    (worst, executed)
+
 # Run one spec file through the light daemon. `seq` disambiguates request ids
 # within a single multi-path invocation: time_now_unix_micros() can repeat
 # across two fast iterations, and a colliding id would make the second request
@@ -791,11 +915,36 @@ fn main() -> i64:
         print "ERROR: test-runner: canonical invoking candidate identity is unavailable or SIMPLE_BINARY does not match it"
         print "ERROR: refusing to fall back to deployed bin/simple or a Rust seed"
         return 1
+    # Multi-file direct parallel execution: bypass the single-worker FIFO
+    # daemon for concurrent execution unless explicitly serialized or @serial.
+    val resolved_client = resolve_parallel_execution_options(client_options, requested.len())
+    var pre_worst = 0
+    var pre_executed = 0
+    var remaining_requested = requested
+    if resolved_client.parallel and requested.len() > 1:
+        val (par_requested, ser_requested) = partition_serial_test_files(requested)
+        if par_requested.len() > 1:
+            var workers = if resolved_client.max_workers > 1: resolved_client.max_workers else: get_cpu_count()
+            if workers > 8 and resolved_client.max_workers <= 0:
+                workers = 8
+            if workers > par_requested.len():
+                workers = par_requested.len()
+            if workers < 2:
+                workers = 2
+            val (pw, px) = run_multi_direct_parallel(candidate_binary, par_requested, run.timeout_secs, client_options.compiler, workers)
+            pre_worst = pw
+            pre_executed = px
+            remaining_requested = ser_requested
     # A spec served by the light daemon that itself runs `simple test <spec>`
     # must not queue behind the single daemon worker that is busy serving it.
     if daemon_child_marker_set():
         print "test-daemon: nested run inside a daemon-served spec (SIMPLE_TEST_DAEMON_CHILD=1); running directly"
-        return run_daemon_child_direct(candidate_binary, requested, run.timeout_secs, client_options.compiler)
+        var nested_worst = pre_worst
+        if remaining_requested.len() > 0:
+            val dc_code = run_daemon_child_direct(candidate_binary, remaining_requested, run.timeout_secs, client_options.compiler)
+            if dc_code != 0 and nested_worst == 0:
+                nested_worst = dc_code
+        return nested_worst
     # Daemon-lane timeout only: the light-request protocol clamps to
     # LIGHT_REQUEST_MAX_TIMEOUT_MS (600s). The direct lane must honor the
     # full requested --timeout — see long_timeout_bypass below and
@@ -830,7 +979,7 @@ fn main() -> i64:
     var environment_bypass = false
     var backlog_pending = 0
     var backlog_bypass = false
-    if not static_bypass:
+    if remaining_requested.len() > 0 and not static_bypass:
         ensure_dirs()
         # Capture once for this suite invocation. Hashing is not repeated per spec.
         # A legacy daemon has no second lock line and therefore fails this check.
@@ -842,7 +991,7 @@ fn main() -> i64:
             caller_environment, lock_environment_digest())
         backlog_pending = if file_exists(LIGHT_REQ_DIR): count_pending_requests(dir_list_or_empty(LIGHT_REQ_DIR)) else: 0
         backlog_bypass = daemon_backlog_bypass(backlog_pending)
-    var daemon_ok = if static_bypass or invoker_bypass or backlog_bypass or environment_bypass or not caller_environment.valid: false else: ensure_daemon()
+    var daemon_ok = if remaining_requested.len() == 0 or static_bypass or invoker_bypass or backlog_bypass or environment_bypass or not caller_environment.valid: false else: ensure_daemon()
     if daemon_ok:
         val active_daemon_binary = daemon_recorded_binary()
         if active_daemon_binary == "" or active_daemon_binary != candidate_binary:
@@ -853,7 +1002,7 @@ fn main() -> i64:
             print "environment-identity: newly started test daemon did not publish the caller environment identity; running directly"
             daemon_ok = false
     var binary = ""
-    if not daemon_ok:
+    if remaining_requested.len() > 0 and not daemon_ok:
         if daemon_host_bypass:
             print "test-daemon: light daemon requires Linux /proc; running directly on {daemon_host}"
             if binary_override_bypass:
@@ -879,10 +1028,10 @@ fn main() -> i64:
         else:
             print "WARNING: test daemon unavailable; running directly"
         binary = candidate_binary
-    var worst = 0
-    var executed = 0
+    var worst = pre_worst
+    var executed = pre_executed
     var seq = 0
-    for p in requested:
+    for p in remaining_requested:
         var code = 0
         var request_generation = ""
         var request_environment_digest = ""

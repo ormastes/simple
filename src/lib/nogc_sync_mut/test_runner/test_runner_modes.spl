@@ -8,10 +8,11 @@ use std.nogc_sync_mut.io.env_ops.{env_set, env_get}
 use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
 
-use std.test_runner.test_runner_types.{TestOptions, TestRunResult, doctest_discovery_scope_path, production_spl_doctest_roots}
+use std.test_runner.test_runner_types.{TestOptions, TestRunResult, doctest_discovery_scope_path, production_spl_doctest_roots, execution_mode_to_string}
 use std.test_runner.test_config.{TestConfig}
 use std.test_runner.test_runner_files.{strip_ansi}
 use std.test_runner.test_runner_output.{print_result, print_summary}
+use std.test_runner.test_runner_async.{get_cpu_count, run_tests_parallel_with_monitoring}
 # MEMORY DEBUG: groups 3-9 commented out to isolate memory usage
 # GROUP 3: Container & coverage
 # use sequential_container.{SequentialContainerConfig, sequential_container_run_all_tests}
@@ -226,7 +227,6 @@ fn run_combined_mode(options: TestOptions, config: TestConfig) -> i64:
 # Parallel Mode
 # =========================================================================
 
-# MEMORY DEBUG: entire body commented out (uses GROUP 7, 8, 6)
 fn run_tests_parallel_mode(
     files: [text],
     options: TestOptions,
@@ -246,82 +246,55 @@ fn run_tests_parallel_mode(
 
     Returns: TestRunResult
     """
-    print "DISABLED: run_tests_parallel_mode (memory debug)"
-    return TestRunResult(files: [], total_passed: 0, total_failed: 0, total_skipped: 0, total_pending: 0, total_timed_out: 0, total_duration_ms: 0, total_setup_ms: 0, total_cached: 0)
-    # # Determine worker count
-    # var max_workers = options.max_workers
-    # if max_workers <= 0:
-    #     max_workers = get_cpu_count()
-    #     if max_workers > 1:
-    #         max_workers = max_workers - 1  # Leave one core for system
-    #
-    # val mode_name = mode_to_str(options.mode)
-    # print "Running {files.len()} test file(s) [mode: {mode_name}, parallel: {max_workers} workers]..."
-    # if options.seed_set:
-    #     print "Seed: {options.seed}"
-    # if options.self_protect:
-    #     print "Self-protection enabled (CPU: {options.cpu_threshold}%, Memory: {options.mem_threshold}%)"
-    # print ""
-    #
-    # # Install signal handlers (if available)
-    # val cleanup_fn = create_signal_cleanup_handler(
-    #     tracker_kill_all_children,
-    #     tracker_stop_all_containers,
-    #     fn(): checkpoint_save([], 0, 0, 0, "signal")
-    # )
-    #
-    # val handlers_installed = install_signal_handlers(cleanup_fn)
-    # if handlers_installed:
-    #     print "Signal handlers installed (Ctrl+C will cleanup gracefully)"
-    # elif options.self_protect:
-    #     print "Signal handlers not available - using resource monitoring"
-    # print ""
-    #
-    # # Enable heartbeat monitoring
-    # if options.self_protect:
-    #     lifecycle_enable_heartbeat()
-    #
-    # # Run tests in parallel
-    # val results = run_tests_parallel_with_monitoring(files, options, max_workers)
-    #
-    # # Aggregate results
-    # var total_passed = ckpt_passed
-    # var total_failed = ckpt_failed
-    # var total_skipped = ckpt_skipped
-    # var total_pending = 0
-    # var total_timed_out = 0
-    # var total_duration_ms = 0
-    #
-    # for result in results:
-    #     print_result(result, options.format)
-    #
-    #     total_passed = total_passed + result.passed
-    #     total_failed = total_failed + result.failed
-    #     total_skipped = total_skipped + result.skipped
-    #     total_pending = total_pending + result.pending
-    #     if result.timed_out:
-    #         total_timed_out = total_timed_out + 1
-    #     total_duration_ms = total_duration_ms + result.duration_ms
-    #
-    # # Cleanup any orphaned resources
-    # val cleaned = cleanup_all_children()
-    # if cleaned > 0:
-    #     print ""
-    #     print "[CLEANUP] Cleaned up {cleaned} orphaned resources"
-    #
-    # # Clean up checkpoint on successful completion
-    # if options.resume and checkpoint_exists():
-    #     checkpoint_delete()
-    #
-    # TestRunResult(
-    #     files: results,
-    #     total_passed: total_passed,
-    #     total_failed: total_failed,
-    #     total_skipped: total_skipped,
-    #     total_pending: total_pending,
-    #     total_timed_out: total_timed_out,
-    #     total_duration_ms: total_duration_ms
-    # )
+    var max_workers = options.max_workers
+    if max_workers <= 0:
+        max_workers = get_cpu_count()
+        if max_workers > 1:
+            max_workers = max_workers - 1
+    if max_workers < 1:
+        max_workers = 1
+
+    val mode_name = execution_mode_to_string(options.mode)
+    print "Running {files.len()} test file(s) [mode: {mode_name}, parallel: {max_workers} workers]..."
+    if options.seed_set:
+        print "Seed: {options.seed}"
+    print ""
+
+    val results = run_tests_parallel_with_monitoring(files, options, max_workers)
+
+    var total_passed = ckpt_passed
+    var total_failed = ckpt_failed
+    var total_skipped = ckpt_skipped
+    var total_pending = 0
+    var total_timed_out = 0
+    var total_duration_ms = 0
+    var total_setup_ms = 0
+    var total_cached = 0
+
+    for result in results:
+        print_result(result, options.format)
+        total_passed = total_passed + result.passed
+        total_failed = total_failed + result.failed
+        total_skipped = total_skipped + result.skipped
+        total_pending = total_pending + result.pending
+        if result.timed_out:
+            total_timed_out = total_timed_out + 1
+        total_duration_ms = total_duration_ms + result.duration_ms
+        total_setup_ms = total_setup_ms + result.setup_ms
+        if result.cached:
+            total_cached = total_cached + 1
+
+    TestRunResult(
+        files: results,
+        total_passed: total_passed,
+        total_failed: total_failed,
+        total_skipped: total_skipped,
+        total_pending: total_pending,
+        total_timed_out: total_timed_out,
+        total_duration_ms: total_duration_ms,
+        total_setup_ms: total_setup_ms,
+        total_cached: total_cached
+    )
 
 # =========================================================================
 # Container Mode

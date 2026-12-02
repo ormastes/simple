@@ -567,21 +567,17 @@ fn builder_cli_run_v1(run: BuildRunV1, config: BuilderCliV1, process: BuilderPro
 # exact tree-reap proof, and the same verified output inside the attempt.
 # Read-only settlement proof for an unsuccessful dependency task. This never
 # certifies compiler content, output usability, or successful package/index work.
+# Lockless optimistic verification: `journal.sdn` is written atomically and
+# verified before & after so read-only callers never contend on `manager.lock`.
 fn build_runner_verify_settled_v1(run: BuildRunV1, config: BuilderCliV1,
         process: BuilderProcessPortV1, scv_plan: text = "") -> i64:
     val resolved = match builder_cli_resolve_roots_v1(config, process):
         Ok(value): value
         Err(_): return 2
-    val lock = file_lock(resolved.state + "/manager.lock", 1)
-    if lock < 0: return 2
     val scv = match build_runner_scv_session_open_v1(run, resolved, scv_plan, true):
         case Ok(value): value
-        case Err(_):
-            file_unlock(lock)
-            return 2
-    val code = builder_cli_verify_settled_locked_v1(run, resolved, process, scv)
-    file_unlock(lock)
-    code
+        case Err(_): return 2
+    builder_cli_verify_settled_locked_v1(run, resolved, process, scv)
 
 fn builder_cli_verify_settled_locked_v1(run: BuildRunV1, resolved: BuilderCliV1,
         process: BuilderProcessPortV1, scv: BuildRunnerScvSessionV1? = None) -> i64:
@@ -636,16 +632,10 @@ fn builder_cli_verify_v1(run: BuildRunV1, config: BuilderCliV1, process: Builder
         case Err(message):
             print "builder: {message}"
             return 2
-    val lock = file_lock(resolved.state + "/manager.lock", 1)
-    if lock < 0: return 2
     val scv = match build_runner_scv_session_open_v1(run, resolved, scv_plan, true):
         case Ok(value): value
-        case Err(_):
-            file_unlock(lock)
-            return 2
-    val code = builder_cli_verify_locked_v1(run, resolved, process, scv)
-    file_unlock(lock)
-    code
+        case Err(_): return 2
+    builder_cli_verify_locked_v1(run, resolved, process, scv)
 
 fn builder_cli_verify_locked_v1(run: BuildRunV1, resolved: BuilderCliV1,
         process: BuilderProcessPortV1, scv: BuildRunnerScvSessionV1? = None) -> i64:
@@ -712,6 +702,12 @@ fn builder_cli_verify_locked_v1(run: BuildRunV1, resolved: BuilderCliV1,
         if build_runner_output_error(task, cached, observed) != "":
             print "builder: published output differs: {task.id}"
             return 1
+    val current = match file_read_regular_no_follow_bounded(resolved.state + "/journal.sdn", 16777216):
+        case Ok(value): value
+        case Err(_): return 2
+    if current != journal or file_exists(resolved.state + "/cancel.request"):
+        print "builder: state changed during verification"
+        return 2
     print "builder: verified tasks={state.tasks.len()}"
     0
 
@@ -782,6 +778,7 @@ fn build_runner_cli_main_v1(process: BuilderProcessPortV1,
 
 export build_runner_cli_main_v1
 export build_runner_verify_settled_v1
+export builder_cli_verify_v1
 export builder_cli_validate_and_archive_scv_receipt_v1
 export builder_cli_run_v1
 export builder_cli_run_locked_v1
