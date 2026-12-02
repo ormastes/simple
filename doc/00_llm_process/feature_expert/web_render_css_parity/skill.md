@@ -7511,3 +7511,21 @@ Measured on evidence.html (900x760 CSS, k=4): `size=3600x3040`, `backend=vulkan`
 magic `RDOC`; `renderdoccmd convert -c xml` names Vulkan and `NVIDIA GB10`. The XML
 has no explicit 3600x3040 image extent (compute path); the frame size shows as a
 43,776,000-byte (3600*3040*4) buffer `size`/`allocationSize` (23 hits).
+
+## 2026-12-03 canvas 2D (Chrome 159 CPU raster, canvas 200x40 at DPR 1, coordinates x4 of a 10 css px cell)
+
+`CanvasContext2D` (`src/lib/gc_async_mut/gpu/browser_engine/script/canvas_api.spl`) used to rasterize only fillRect/strokeRect/clearRect and 5x7 bitmap text; `arc`/`bezierCurveTo`/`quadraticCurveTo`/`fill` were recorded as commands and drew nothing, and fillRect rounded to whole px. This lane wires single-contour path fill and fractional fillRect to engine2d's exact-area coverage (`engine2d/helpers/path_coverage.spl`, moved out of `draw_ir_adv.spl` unchanged and made pub, plus a per-row band variant). Curves are flattened in the canvas (arc step from 0.02 px chord error, Bezier ~3 px segments, quadratic by exact degree elevation).
+
+| cell (alpha, 40x40, tol 8) | px off before | px off after | max level diff after |
+|---|---|---|---|
+| fractional fillRect 5.3,6.7 28.4x22.6 | 102 | 0 | <= 57 (worst cell) |
+| arc r13.3 fill | 599 | <= 62 | 57 |
+| bezier blob | 492 | <= 26 | - |
+| triangle | 519 | <= 64 | - |
+| quadratic blob | 350 | <= 5 | - |
+
+Spec: `test/01_unit/browser/script/canvas_chrome/canvas_path_fill_chrome_spec.spl` (fixtures = Chrome getImageData alpha; probe page next to it). Spec file wall 4.7 s (blank rasters) -> ~16 s on the seed interpreter (about 1.1 s per shape; coverage is bounded to each shape's bbox).
+
+- **Residual is Skia, not geometry.** Exact area coverage is not Skia's: Chrome's edge alphas differ from exact area by up to +-26 levels on slanted edges (both signs, not a function of exact coverage) and up to 57 at the bottom of the circle (near-horizontal edge quantised by Skia's 4 sub-scanlines). Modelling 4 sub-scanlines with 1/4 or 1/16 px x quantisation in a node model did not reproduce it (38..108 px off vs 64 for exact), so the next step needs Skia's SkScan_AntiPath edge setup, not a tweak.
+- **Traps:** headless `--dump-dom` of a page that prints `getImageData` alpha as hex is enough to capture Chrome pixels (no screenshot, no Xvfb); `--disable-gpu` keeps canvas on the CPU raster. `canvas_api_spec` has 6 pre-existing failures on the seed (f64 text formatting `10.0` vs `10` in command strings), identical on release/1.0.0 before this change.
+- **Follow-ups:** Draw IR route (needed for Vulkan parity; no canvas Vulkan lane exists), winding rules and multiple subpaths, stroke/joins/caps, gradients, clip, transforms, globalAlpha.
