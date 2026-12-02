@@ -557,3 +557,68 @@ pub fn js_string_to_text(s: JsString) -> Result<text, text>:
     if _shape_rank(s.shape) < 3:
         return Ok(s.wf)
     Err("JsString holds a lone surrogate and has no UTF-8 text form")
+
+# ── Direct scans over short text ────────────────────────────────────────
+# For text of a few hundred bytes a walk from the start is cheaper than
+# building and passing a JsString (a struct argument costs 100 ns or more on
+# the seed JIT). The engine uses these below its index-ring threshold.
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_text_scan_unit_len(t: text) -> i64:
+    """UTF-16 code units in `t`, by one walk over its characters."""
+    val n = t.byte_len()
+    var off = 0
+    var u = 0
+    while off < n:
+        val width = _lead_width(t.byte_at(off))
+        if width == 4:
+            u = u + 2
+        else:
+            u = u + 1
+        off = off + width
+    u
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_text_scan_unit_at(t: text, index: i64) -> i64:
+    """UTF-16 code unit at `index`, or -1 when out of range, by a walk from
+    the start of `t`."""
+    if index < 0:
+        return -1
+    val n = t.byte_len()
+    var off = 0
+    var u = 0
+    while off < n:
+        val width = _lead_width(t.byte_at(off))
+        val span = if width == 4: 2 else: 1
+        if index < u + span:
+            val cp = _decode_at(t, off, width)
+            if width < 4:
+                return cp
+            val v = cp - 0x10000
+            if index == u:
+                return 0xD800 + (v / 1024)
+            return 0xDC00 + (v % 1024)
+        u = u + span
+        off = off + width
+    -1
+
+# reason: ECMAScript code-unit counts, indices, unit values and comparison results; the JS engine passes them as JS numbers and booleans, there is no Simple domain unit
+# @allow(primitive_api)
+pub fn js_text_scan_cp_to_unit(t: text, cp_index: i64) -> i64:
+    """UTF-16 code-unit index of the `cp_index`-th code point of `t`, by one
+    walk; past the end it keeps counting one unit per code point."""
+    val n = t.byte_len()
+    var off = 0
+    var cp = 0
+    var u = 0
+    while off < n and cp < cp_index:
+        val width = _lead_width(t.byte_at(off))
+        if width == 4:
+            u = u + 2
+        else:
+            u = u + 1
+        off = off + width
+        cp = cp + 1
+    u + (cp_index - cp)
