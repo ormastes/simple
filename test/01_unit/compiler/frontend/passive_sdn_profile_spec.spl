@@ -1,0 +1,138 @@
+"""Unit specs for M2 passive SDN profile strict-admission boundary."""
+
+use std.spec.*
+use std.common.string_core.{char_from_code}
+use std.common.sdn.value.{SdnValue}
+use compiler.frontend.passive_sdn_profile.{
+    PassiveSdnProfileConfigV1,
+    PassiveSdnAdmissionResultV1,
+    passive_sdn_schema_field_v1,
+    passive_sdn_profile_data_v1,
+    passive_sdn_profile_manifest_v1,
+    admit_passive_sdn_v1,
+    admit_passive_sdn_source_view_v1
+}
+use compiler.frontend.source_view.{
+    source_snapshot_v1,
+    source_byte_range_v1,
+    parse_sdn_source_view_v1
+}
+
+fn _manifest_cfg() -> PassiveSdnProfileConfigV1:
+    passive_sdn_profile_manifest_v1(
+        "simple.ui.rules.v1",
+        [1],
+        [
+            passive_sdn_schema_field_v1("id", true, "text"),
+            passive_sdn_schema_field_v1("grammar", true, "text")
+        ],
+        ["callbacks", "tags"],
+        false
+    )
+
+fn _has_issue_code(res: PassiveSdnAdmissionResultV1, code: text) -> bool:
+    for it in res.issues:
+        if it.code == code:
+            return true
+    false
+
+describe "M2 passive SDN profile strict admission":
+    it "admits valid passive SDN data and manifest documents with configuration digest":
+        val valid_manifest = "schema_version: 1\nid: \"simple.ui.element.rules.v1\"\ngrammar: \"simple\"\ntags:\n    button: true\ncallbacks:\n    cross_field:\n        service: \"simple.domain.ui\"\n        operation: \"validate_element_batch\"\n"
+        val res = admit_passive_sdn_v1(valid_manifest, _manifest_cfg())
+        expect(res.ok).to_equal(true)
+        expect(res.schema_version).to_equal(1)
+        expect(res.effective_digest.len()).to_be_greater_than(0)
+        expect(res.checks_applied.contains("strict_sdn_parse")).to_equal(true)
+        expect(res.checks_applied.contains("passive_syntax_scan")).to_equal(true)
+        expect(res.checks_applied.contains("schema_admission")).to_equal(true)
+
+    it "supports sub-range SDN source views with mapped issue coordinates":
+        val prefix = "# header line 1\n# header line 2\n"
+        val body = "name: \"한글\"\ncount: 2\n"
+        val full = prefix + body
+        val snap = source_snapshot_v1("embedded.sdn", full, 1)
+        val ok_res = parse_sdn_source_view_v1(
+            snap,
+            source_byte_range_v1(prefix.byte_len(), full.byte_len()),
+            passive_sdn_profile_data_v1()
+        )
+        expect(ok_res.ok).to_equal(true)
+
+        val bad_full = prefix + "name: ok\nname: dup\n"
+        val bad_res = admit_passive_sdn_source_view_v1(
+            bad_full,
+            prefix.byte_len(),
+            bad_full.byte_len(),
+            passive_sdn_profile_data_v1()
+        )
+        expect(bad_res.ok).to_equal(false)
+        expect(_has_issue_code(bad_res, "duplicate_key")).to_equal(true)
+        expect(bad_res.issues[0].line).to_equal(4)
+
+    it "rejects non-passive code keys, directives, interpolations, and inline callback code":
+        val cfg = passive_sdn_profile_data_v1()
+        val ob = char_from_code(123)
+        val cb = char_from_code(125)
+
+        val fn_key = "fn hack(): 1\n"
+        val r_fn = admit_passive_sdn_v1(fn_key, cfg)
+        expect(r_fn.ok).to_equal(false)
+        expect(_has_issue_code(r_fn, "non_passive_key")).to_equal(true)
+
+        val eval_key = "eval: \"1 + 1\"\n"
+        val r_eval = admit_passive_sdn_v1(eval_key, cfg)
+        expect(r_eval.ok).to_equal(false)
+        expect(_has_issue_code(r_eval, "non_passive_key")).to_equal(true)
+
+        val dir_src = "@when(linux)\nname: test\n"
+        val r_dir = admit_passive_sdn_v1(dir_src, cfg)
+        expect(r_dir.ok).to_equal(false)
+        expect(_has_issue_code(r_dir, "non_passive_directive")).to_equal(true)
+
+        val interp_src = "msg: \"$" + ob + "secret" + cb + "\"\n"
+        val r_interp = admit_passive_sdn_v1(interp_src, cfg)
+        expect(r_interp.ok).to_equal(false)
+        expect(_has_issue_code(r_interp, "non_passive_string_eval")).to_equal(true)
+
+        val cmd_src = "cmd: \"$(whoami)\"\n"
+        val r_cmd = admit_passive_sdn_v1(cmd_src, cfg)
+        expect(r_cmd.ok).to_equal(false)
+        expect(_has_issue_code(r_cmd, "non_passive_string_eval")).to_equal(true)
+
+        val bad_cb = "callbacks:\n    check:\n        service: \"simple.ui\"\n        operation: \"run\"\n        code: \"x + 1\"\n"
+        val r_cb = admit_passive_sdn_v1(bad_cb, cfg)
+        expect(r_cb.ok).to_equal(false)
+        expect(_has_issue_code(r_cb, "non_passive_callback_field")).to_equal(true)
+
+    it "rejects unknown schema versions, missing required fields, and unknown fields":
+        val bad_ver = "schema_version: 99\nid: \"x\"\ngrammar: \"simple\"\n"
+        val r_ver = admit_passive_sdn_v1(bad_ver, _manifest_cfg())
+        expect(r_ver.ok).to_equal(false)
+        expect(_has_issue_code(r_ver, "unknown_schema_version")).to_equal(true)
+
+        val missing_id = "schema_version: 1\ngrammar: \"simple\"\n"
+        val r_missing = admit_passive_sdn_v1(missing_id, _manifest_cfg())
+        expect(r_missing.ok).to_equal(false)
+        expect(_has_issue_code(r_missing, "missing_required_field")).to_equal(true)
+
+        val unknown_field = "schema_version: 1\nid: \"x\"\ngrammar: \"simple\"\nextra_unlisted: 1\n"
+        val r_unknown = admit_passive_sdn_v1(unknown_field, _manifest_cfg())
+        expect(r_unknown.ok).to_equal(false)
+        expect(_has_issue_code(r_unknown, "unknown_field")).to_equal(true)
+
+    it "rejects duplicate keys, tab indentation, and text budget exhaustion":
+        val cfg = passive_sdn_profile_data_v1()
+        val dup_res = admit_passive_sdn_v1("id: one\n\"id\": two\n", cfg)
+        expect(dup_res.ok).to_equal(false)
+        expect(_has_issue_code(dup_res, "duplicate_key")).to_equal(true)
+
+        val tab_res = admit_passive_sdn_v1("root:\n\tchild: 1\n", cfg)
+        expect(tab_res.ok).to_equal(false)
+        expect(_has_issue_code(tab_res, "tab_indentation")).to_equal(true)
+
+        var tight_cfg = passive_sdn_profile_data_v1()
+        tight_cfg.max_text_bytes = 5
+        val budget_res = admit_passive_sdn_v1("msg: \"abcdef\"\n", tight_cfg)
+        expect(budget_res.ok).to_equal(false)
+        expect(_has_issue_code(budget_res, "text_budget")).to_equal(true)
