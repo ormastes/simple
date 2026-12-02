@@ -79,6 +79,7 @@ P4 measurements used a byte copy of `final6` `rel/` (exe sha256 `ca27041c…7f84
 
 Seed regression runs (diagnostic `bin/local/simple` copy):
 - `caret_session_protocol_v1_spec`: 3/3. That includes a new example that calls all five helpers through the protocol module's re-export and through the leaf. The seed resolves even a non-`pub` `use`, so on the seed that example is not red without `pub`. It guards the self-hosted resolver.
+- **P4 probe of the re-export.** An untracked three-file probe (leaf → multi-line brace `pub use leaf.{a, b}` → consumer) on the `final6` copy prints `a=42 b=x! c=2` (1.8 GB, 45 s). A plain-`use` variant also resolves on P4, so plain `use` makes no negative control there either. Multi-line brace `pub use` is already relied on in `80.driver/driver_aot_output.spl` and `driver_api_core.spl`.
 - `smux_session_messaging_spec`: 13/13, and `smux_client_context_spec`: 3/3. Base gives the same results.
 - `caret_native_loopback_spec` and `caret_orchestrator_container_agy_acceptance_spec` are blocked by environment, as on base.
 - `smux_sosix_boundary_spec` is 2/3 on both base and branch. The failing example is the existing direct `std.nogc_async_mut.container` and `std.nogc_sync_mut.orchestration` imports at `api.spl:63,67`, which this change does not touch.
