@@ -12,6 +12,7 @@ pub struct GpuKernelLoweringCaps:
     requires_u32_buffer_abi: bool
     prefers_u32_indexing: bool
     preserves_narrow_unsigned_binops: bool
+    supports_typed_simd_lowering: bool
     immutable_buffer_write_message: text
 
 pub fn gpu_kernel_lowering_caps_none() -> GpuKernelLoweringCaps:
@@ -21,6 +22,7 @@ pub fn gpu_kernel_lowering_caps_none() -> GpuKernelLoweringCaps:
         requires_u32_buffer_abi: false,
         prefers_u32_indexing: false,
         preserves_narrow_unsigned_binops: true,
+        supports_typed_simd_lowering: false,
         immutable_buffer_write_message: ""
     )
 
@@ -31,6 +33,7 @@ fn _gpu_kernel_lowering_caps_default() -> GpuKernelLoweringCaps:
         requires_u32_buffer_abi: false,
         prefers_u32_indexing: false,
         preserves_narrow_unsigned_binops: false,
+        supports_typed_simd_lowering: false,
         immutable_buffer_write_message: ""
     )
 
@@ -47,7 +50,17 @@ fn _gpu_target_metadata_rows() -> [_GpuTargetMetadataRow]:
         requires_u32_buffer_abi: false,
         prefers_u32_indexing: false,
         preserves_narrow_unsigned_binops: true,
+        supports_typed_simd_lowering: false,
         immutable_buffer_write_message: "cannot write through an immutable CUDA global buffer"
+    )
+    val opencl_caps = GpuKernelLoweringCaps(
+        is_gpu_kernel: true,
+        uses_raw_buffer_params: false,
+        requires_u32_buffer_abi: false,
+        prefers_u32_indexing: false,
+        preserves_narrow_unsigned_binops: false,
+        supports_typed_simd_lowering: true,
+        immutable_buffer_write_message: ""
     )
     val vulkan_caps = GpuKernelLoweringCaps(
         is_gpu_kernel: true,
@@ -55,13 +68,14 @@ fn _gpu_target_metadata_rows() -> [_GpuTargetMetadataRow]:
         requires_u32_buffer_abi: true,
         prefers_u32_indexing: true,
         preserves_narrow_unsigned_binops: false,
+        supports_typed_simd_lowering: false,
         immutable_buffer_write_message: "cannot write through an immutable Vulkan storage buffer"
     )
     val default_caps = _gpu_kernel_lowering_caps_default()
     [
         _GpuTargetMetadataRow(canonical: "auto", aliases: ["", "default"], reason: "ready", caps: default_caps),
         _GpuTargetMetadataRow(canonical: "cuda", aliases: ["ptx", "nvptx"], reason: "ready", caps: cuda_caps),
-        _GpuTargetMetadataRow(canonical: "opencl", aliases: ["opencl-c", "opencl-spirv", "cl"], reason: "ready", caps: default_caps),
+        _GpuTargetMetadataRow(canonical: "opencl", aliases: ["opencl-c", "opencl-spirv", "cl"], reason: "ready", caps: opencl_caps),
         _GpuTargetMetadataRow(canonical: "hip", aliases: ["hip-cpp", "hsaco", "rocm"], reason: "ready", caps: default_caps),
         _GpuTargetMetadataRow(canonical: "vulkan", aliases: ["vulkan-spirv", "spirv"], reason: "ready", caps: vulkan_caps),
         _GpuTargetMetadataRow(canonical: "metal", aliases: ["msl", "metal-shading-language"], reason: "portable-source-target", caps: default_caps),
@@ -129,6 +143,62 @@ pub fn normalize_gpu_backend_order_metadata(backends: text) -> text:
             normalized_parts.push(normalized)
     normalized_parts.join(",")
 
+# reason: slot lookup into the central GPU target metadata table without duplicating target string literals
+@allow(primitive_api)
+pub fn gpu_target_metadata_canonical_at(index: i64) -> text:
+    val rows = _gpu_target_metadata_rows()
+    if index >= 0 and index < rows.len():
+        return rows[index].canonical
+    ""
+
+# reason: reverse slot lookup into the central GPU target metadata table without duplicating target string literals
+@allow(primitive_api)
+pub fn gpu_target_metadata_canonical_index(name: text) -> i64:
+    val normalized = normalize_gpu_target_metadata_name(name)
+    val rows = _gpu_target_metadata_rows()
+    var i = 0
+    while i < rows.len():
+        if rows[i].canonical == normalized:
+            return i
+        i = i + 1
+    -1
+
+# reason: membership predicate distinguishing GPU kernel targets (auto..webgpu) from hardware FPGA targets
+@allow(primitive_api)
+@allow(bare_bool)
+pub fn gpu_target_metadata_is_gpu_kernel_target(normalized: text) -> bool:
+    val rows = _gpu_target_metadata_rows()
+    var i = 0
+    while i < rows.len() and i <= 6:
+        if rows[i].canonical == normalized:
+            return true
+        i = i + 1
+    false
+
+# reason: membership predicate for ready explicit MIR target backends without duplicating target string literals
+@allow(primitive_api)
+@allow(bare_bool)
+pub fn gpu_target_metadata_is_ready_backend(name: text) -> bool:
+    val lower = name.trim().lower()
+    if lower == "" or lower == "auto":
+        return false
+    for row in _gpu_target_metadata_rows():
+        if row.canonical == lower and row.reason == "ready":
+            return true
+    false
+
+# reason: membership predicate identifying GPU compute targets vs CPU SIMD backends without duplicating target string literals
+@allow(primitive_api)
+@allow(bare_bool)
+pub fn gpu_target_metadata_is_gpu_compute_backend(name: text) -> bool:
+    val lower = name.trim().lower()
+    if lower == "gpu":
+        return true
+    if lower == "" or lower == "auto":
+        return false
+    val idx = gpu_target_metadata_canonical_index(lower)
+    idx >= 1 and idx <= 6
+
 export GpuKernelLoweringCaps,
     gpu_kernel_lowering_caps_none,
     gpu_kernel_lowering_caps,
@@ -137,4 +207,9 @@ export GpuKernelLoweringCaps,
     gpu_target_metadata_is_supported_backend_name,
     gpu_target_metadata_reason_for_target,
     gpu_target_metadata_backend_order_for_target,
-    normalize_gpu_backend_order_metadata
+    normalize_gpu_backend_order_metadata,
+    gpu_target_metadata_canonical_at,
+    gpu_target_metadata_canonical_index,
+    gpu_target_metadata_is_gpu_kernel_target,
+    gpu_target_metadata_is_ready_backend,
+    gpu_target_metadata_is_gpu_compute_backend
