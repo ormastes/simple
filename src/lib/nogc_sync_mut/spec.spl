@@ -27,7 +27,7 @@ use std.common.crypto.sha256.{sha256_text}
 use std.nogc_sync_mut.spec.evidence_path.{test_evidence_path_v1}
 export use std.nogc_sync_mut.spec.evidence_path.{set_test_evidence_path_v1}
 use std.nogc_sync_mut.sffi.fs.{file_create_excl}
-use std.io_runtime.{exit, file_append_text, file_exists, file_read, env_set, env_remove_process, get_args}
+use std.io_runtime.{exit, file_append_text, file_exists, file_read, env_set_process, env_remove_process, get_args}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded_spec_child, process_runtime_is_aot_native_v1}
 use std.nogc_sync_mut.fs.host_path.{host_path_is_absolute}
 use std.nogc_sync_mut.spec.trace_events.{emit_trace_case_event}
@@ -1910,16 +1910,21 @@ pub fn note_expectation():
     _expectations_evaluated = _expectations_evaluated + 1
 
 var _native_fallback_failures: [text] = []
+var _native_fallback_in_progress: [i64] = []
 
 pub fn fail_assertion(message: text):
     if _aggregate_active() and _aggregate_in_test.len() == 0:
         _aggregate_errors.push("assertion outside a case")
     elif not _aggregate_active() and _case_depth.len() == 0:
         if process_runtime_is_aot_native_v1():
+            if _native_fallback_in_progress.len() > 0:
+                return
+            _native_fallback_in_progress.push(1)
             print ""
             print "    {message}"
-            expect(false).to_equal(true)
             _native_fallback_failures.push(message)
+            expect(false).to_equal(true)
+            val _ = _native_fallback_in_progress.pop()
             return
         # Outside aggregate mode nothing consumes current_test_errors unless an
         # example is running, so a top-level failure (a comment doctest, a
@@ -2041,7 +2046,7 @@ fn _spec_panic_load_replay():
             _spec_panic_replay_ids.push(cols[0])
             _spec_panic_replay_kinds.push(cols[1])
             val payload = cols[2]
-            val msg = if payload.starts_with("v:") and payload.len() > 2: _spec_panic_unescape(payload.slice(2, payload.len())) else: ""
+            val msg = if payload.starts_with("v:") and payload.byte_len() > 2: _spec_panic_unescape(payload.slice(2, payload.byte_len())) else: ""
             _spec_panic_replay_msgs.push(msg)
             _spec_panic_recorded_rows.push(line)
 
@@ -2084,8 +2089,8 @@ fn _spec_panic_exit_scope():
         val _ = _spec_panic_ordinal_stack.pop()
 
 fn _spec_panic_strip_cr(s: text) -> text:
-    if s.ends_with("\r") and s.len() > 0:
-        return s.slice(0, s.len() - 1)
+    if s.ends_with("\r") and s.byte_len() > 0:
+        return s.slice(0, s.byte_len() - 1)
     s
 
 fn _spec_panic_has_no_panic_marker(stdout_text: text) -> bool:
@@ -2104,7 +2109,7 @@ fn _spec_panic_extract_message(stderr_text: text) -> text?:
         if not collecting:
             if line.starts_with("PANIC: ") or line.starts_with("panic: "):
                 collecting = true
-                val first = if line.len() > 7: line.slice(7, line.len()) else: ""
+                val first = if line.byte_len() > 7: line.slice(7, line.byte_len()) else: ""
                 msg_lines.push(first)
         else:
             if line.starts_with("[crash] report written to "):
@@ -2121,7 +2126,7 @@ fn _spec_panic_restore_env(key: text, prev: text):
     if prev == "":
         val _ = env_remove_process(key)
     else:
-        val _ = env_set(key, prev)
+        val _ = env_set_process(key, prev)
 
 fn _spec_panic_run_child(probe_id: text) -> text?:
     if _spec_panic_prefix_stack.len() >= _SPEC_PANIC_MAX_NESTING_DEPTH:
@@ -2140,13 +2145,13 @@ fn _spec_panic_run_child(probe_id: text) -> text?:
     val prev_target = _spec_panic_env(_SPEC_PANIC_TARGET_ENV)
     val prev_replay = _spec_panic_env(_SPEC_PANIC_REPLAY_ENV)
     val replay_payload = _spec_panic_recorded_rows.join("\n")
-    if not env_set(_SPEC_PANIC_TARGET_ENV, probe_id):
+    if not env_set_process(_SPEC_PANIC_TARGET_ENV, probe_id):
         _spec_panic_restore_env(_SPEC_PANIC_TARGET_ENV, prev_target)
         fail_assertion("spec_catch_panic failed to set {_SPEC_PANIC_TARGET_ENV}")
         return None
     if replay_payload == "":
         val _ = env_remove_process(_SPEC_PANIC_REPLAY_ENV)
-    elif not env_set(_SPEC_PANIC_REPLAY_ENV, replay_payload):
+    elif not env_set_process(_SPEC_PANIC_REPLAY_ENV, replay_payload):
         _spec_panic_restore_env(_SPEC_PANIC_TARGET_ENV, prev_target)
         _spec_panic_restore_env(_SPEC_PANIC_REPLAY_ENV, prev_replay)
         fail_assertion("spec_catch_panic failed to set {_SPEC_PANIC_REPLAY_ENV}")
