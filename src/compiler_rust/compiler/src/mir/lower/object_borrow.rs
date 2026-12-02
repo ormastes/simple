@@ -48,11 +48,13 @@ use super::array_move::{
 /// of these is an escape. Lowering verifies the rest anyway; this list keeps
 /// that verification from ever having to refuse a program.
 ///
-/// `clear` is not listed: lowering has no `clear` arm, and codegen consults
-/// its `rt_clear` name table only when no compiled function carries the
-/// `T.clear` name (`ctx.func_ids` wins in `compile_call`). A key is only
-/// ever looked up for a `T.clear` the program defines, so a per-frame
-/// `eng.clear(..)` is an ordinary summarized lend (todo 611, Fix 6).
+/// `clear` is not listed (todo 611, Fix 6): a receiver of a known class type
+/// lowers to the qualified `T.clear`, which codegen resolves to the compiled
+/// user function; the `rt_clear` name tables serve bare (erased-receiver)
+/// names and names with no compiled function. A key is only ever looked up
+/// for a `T.clear` the program defines, and `check_object_lend` still
+/// requires the `MethodCallStatic` of that name. Pinned by
+/// `engine_shape_release_tests` and `jit_engine_shape_object_release_spec`.
 const RECEIVER_DENY: &[&str] = &[
     "len",
     "size",
@@ -673,7 +675,9 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
                     leaves.iter().all(|leaf| {
                         let mut fields = match &leaf.source {
                             OwnedSource::Literal(fields) => fields.clone(),
-                            OwnedSource::Factory(callee) => self.borrow_summary.fresh_object_owned_fields(callee).to_vec(),
+                            OwnedSource::Factory(callee) => {
+                                self.borrow_summary.fresh_object_owned_fields(callee).to_vec()
+                            }
                         };
                         fields.retain(|f| !leaf.dirty.contains(&f.index));
                         meet_owned(&promised, &fields) == promised
@@ -746,7 +750,8 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
     /// value struct, copied on store) with no `@inject` constructor.
     pub(super) fn owned_field_class_ok(&self, registry: &TypeRegistry, ty: TypeId) -> bool {
         registry.get_type_name(ty).is_some_and(|name| {
-            self.type_value_kinds.get(name) != Some(&true) && !self.inject_functions.contains_key(&format!("{name}.new"))
+            self.type_value_kinds.get(name) != Some(&true)
+                && !self.inject_functions.contains_key(&format!("{name}.new"))
         })
     }
 
@@ -756,7 +761,9 @@ impl<'a> super::lowering_core::MirLowerer<'a> {
     /// lowered (after `receiver_field_rewrite`); a held or replaced field
     /// the summary does not list is a hard error, never a wrong free.
     pub(super) fn check_field_keep_summary(&self, func: &HirFunction) -> super::lowering_core::MirLowerResult<()> {
-        let (Some(registry), Some(params)) = (self.type_registry, self.borrow_summary.object_params_of(&func.name)) else {
+        let (Some(registry), Some(params)) =
+            (self.type_registry, self.borrow_summary.object_params_of(&func.name))
+        else {
             return Ok(());
         };
         let g = OwnedFieldGates {

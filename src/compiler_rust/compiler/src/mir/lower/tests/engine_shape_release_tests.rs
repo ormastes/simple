@@ -107,6 +107,9 @@ const PRELUDE: &str = "class Eng:
             self.rec_park(n - 1)
         g_items = self.aux
 
+    fn hand_out():
+        sink(self.buf)
+
     me keep_self():
         g_engs.push(self)
 
@@ -114,11 +117,17 @@ struct VEng:
     buf: [i64]
     w: i64
 
+    me set_w(c: i64):
+        self.w = c
+
 fn total(e: Eng) -> i64:
     e.buf[0] + e.w
 
 fn total_via(e: Eng) -> i64:
     total(e) + e.sum()
+
+fn sink(a: [i64]):
+    g_items = a
 
 fn park_fn(e: Eng) -> i64:
     g_items = e.aux
@@ -180,49 +189,79 @@ const BLOCK_ONLY: (usize, usize) = (1, 0);
 
 #[test]
 fn engine_shape_frees_block_and_both_buffers() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.clear(i)\n        acc = acc + e.sum()\n"), BOTH);
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.clear(i)\n        acc = acc + e.sum()\n"),
+        BOTH
+    );
 }
 
 #[test]
 fn me_receiver_alone_releases_the_block() {
     // S-a: a `me` method borrows a class receiver.
-    assert_eq!(jit("        var e = Eng(buf: xs, aux: xs, w: 1)\n        e.set_w(i)\n        acc = acc + e.w\n"), BLOCK_ONLY);
+    assert_eq!(
+        jit("        var e = Eng(buf: xs, aux: xs, w: 1)\n        e.set_w(i)\n        acc = acc + e.w\n"),
+        BLOCK_ONLY
+    );
 }
 
 #[test]
 fn never_lent_factory_result_frees_its_buffers() {
-    assert_eq!(jit("        val e = Eng.create(4)\n        acc = acc + e.buf[0] + e.aux.len()\n"), BOTH);
+    assert_eq!(
+        jit("        val e = Eng.create(4)\n        acc = acc + e.buf[0] + e.aux.len()\n"),
+        BOTH
+    );
 }
 
 #[test]
 fn lent_to_a_borrowing_function() {
-    assert_eq!(jit("        val e = Eng.create(4)\n        acc = acc + total(e)\n"), BOTH);
-    assert_eq!(jit("        val e = Eng.create(4)\n        acc = acc + total_via(e)\n"), BOTH);
+    assert_eq!(
+        jit("        val e = Eng.create(4)\n        acc = acc + total(e)\n"),
+        BOTH
+    );
+    assert_eq!(
+        jit("        val e = Eng.create(4)\n        acc = acc + total_via(e)\n"),
+        BOTH
+    );
 }
 
 #[test]
 fn lent_literal_frees_its_buffers() {
-    assert_eq!(jit("        var e = Eng(buf: [0; 8], aux: [i, 2], w: 1)\n        e.draw(i)\n        acc = acc + total(e)\n"), BOTH);
+    assert_eq!(
+        jit("        var e = Eng(buf: [0; 8], aux: [i, 2], w: 1)\n        e.draw(i)\n        acc = acc + total(e)\n"),
+        BOTH
+    );
 }
 
 #[test]
 fn factory_through_factory_and_method_through_method() {
-    assert_eq!(jit("        var e = Eng.via()\n        e.draw(i)\n        acc = acc + e.sum()\n"), BOTH);
+    assert_eq!(
+        jit("        var e = Eng.via()\n        e.draw(i)\n        acc = acc + e.sum()\n"),
+        BOTH
+    );
 }
 
 #[test]
 fn factory_returning_a_cleared_local() {
-    assert_eq!(jit("        val e = Eng.create_cleared(4)\n        acc = acc + e.sum()\n"), BOTH);
+    assert_eq!(
+        jit("        val e = Eng.create_cleared(4)\n        acc = acc + e.sum()\n"),
+        BOTH
+    );
 }
 
 #[test]
 fn recursive_me_method_keeps_the_fields() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.rec(3)\n        acc = acc + e.w\n"), BOTH);
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.rec(3)\n        acc = acc + e.w\n"),
+        BOTH
+    );
 }
 
 #[test]
 fn order_is_buffers_then_block() {
-    let mir = lower(&loop_fn("        var e = Eng.create(4)\n        e.clear(i)\n        acc = acc + e.sum()\n"), true);
+    let mir = lower(
+        &loop_fn("        var e = Eng.create(4)\n        e.clear(i)\n        acc = acc + e.sum()\n"),
+        true,
+    );
     let f = mir.functions.iter().find(|f| f.name == "f").unwrap();
     let names: Vec<&str> = f
         .blocks
@@ -240,7 +279,10 @@ fn order_is_buffers_then_block() {
 
 #[test]
 fn factory_body_frees_nothing() {
-    let mir = lower(&loop_fn("        val e = Eng.create_cleared(4)\n        acc = acc + e.sum()\n"), true);
+    let mir = lower(
+        &loop_fn("        val e = Eng.create_cleared(4)\n        acc = acc + e.sum()\n"),
+        true,
+    );
     assert_eq!(counts_in(&mir, "Eng.create_cleared"), (0, 0));
     assert_eq!(counts_in(&mir, "Eng.clear"), (0, 0));
 }
@@ -249,26 +291,50 @@ fn factory_body_frees_nothing() {
 
 #[test]
 fn me_method_storing_a_field_keeps_that_field() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.park()\n        acc = acc + e.w\n"), (1, 1));
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.park_through()\n        acc = acc + e.w\n"), (1, 1));
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.park()\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.park_through()\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
 }
 
 #[test]
 fn method_returning_a_field_keeps_that_field() {
-    assert_eq!(jit("        val e = Eng.create(4)\n        g_items = e.buffer()\n        acc = acc + e.w\n"), (1, 1));
+    assert_eq!(
+        jit("        val e = Eng.create(4)\n        g_items = e.buffer()\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
 }
 
 #[test]
 fn method_pushing_growing_or_iterating_a_field_keeps_it() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.push_out()\n        acc = acc + e.w\n"), (1, 1));
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.grow()\n        acc = acc + e.w\n"), (1, 1));
-    assert_eq!(jit("        val e = Eng.create(4)\n        acc = acc + e.each()\n"), (1, 1));
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.push_out()\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.grow()\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
+    assert_eq!(
+        jit("        val e = Eng.create(4)\n        acc = acc + e.each()\n"),
+        (1, 1)
+    );
 }
 
 #[test]
 fn method_replacing_a_field_keeps_it() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.replace()\n        acc = acc + e.w\n"), (1, 1));
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.reset()\n        acc = acc + e.w\n"), (1, 1));
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.replace()\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.reset()\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
 }
 
 #[test]
@@ -279,54 +345,111 @@ fn field_moved_between_instances_is_kept_on_both() {
 }
 
 #[test]
+fn method_passing_a_field_to_a_call_keeps_it() {
+    // The shape of a `shutdown()` that hands its buffer to a release call.
+    assert_eq!(
+        jit("        val e = Eng.create(4)\n        e.hand_out()\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
+}
+
+#[test]
 fn borrowing_function_storing_a_field_keeps_it() {
-    assert_eq!(jit("        val e = Eng.create(4)\n        acc = acc + park_fn(e)\n"), (1, 1));
+    assert_eq!(
+        jit("        val e = Eng.create(4)\n        acc = acc + park_fn(e)\n"),
+        (1, 1)
+    );
 }
 
 #[test]
 fn recursive_method_storing_a_field_keeps_it() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.rec_park(2)\n        acc = acc + e.w\n"), (1, 1));
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.rec_park(2)\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
 }
 
 #[test]
 fn caller_holding_a_field_keeps_it() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.clear(i)\n        g_items = e.buf\n        acc = acc + e.w\n"), (1, 1));
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.clear(i)\n        g_items = e.buf\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
 }
 
 #[test]
 fn factory_parking_or_sharing_a_field_keeps_it() {
-    assert_eq!(jit("        val e = Eng.create_parked(4)\n        acc = acc + e.w\n"), (1, 1));
-    assert_eq!(jit("        val e = Eng.create_then_park(4)\n        acc = acc + e.w\n"), (1, 1));
-    assert_eq!(jit("        val e = Eng.create_shared(4)\n        acc = acc + e.w\n"), (1, 1));
-    assert_eq!(jit("        val e = Eng.create_from(xs)\n        acc = acc + e.w\n"), (1, 1));
+    assert_eq!(
+        jit("        val e = Eng.create_parked(4)\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
+    assert_eq!(
+        jit("        val e = Eng.create_then_park(4)\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
+    assert_eq!(
+        jit("        val e = Eng.create_shared(4)\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
+    assert_eq!(
+        jit("        val e = Eng.create_from(xs)\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
     // One leaf shares `aux`: only `buf` is owned by every result.
-    assert_eq!(jit("        val e = Eng.create_mixed(i)\n        acc = acc + e.w\n"), (1, 1));
+    assert_eq!(
+        jit("        val e = Eng.create_mixed(i)\n        acc = acc + e.w\n"),
+        (1, 1)
+    );
 }
 
 // ---- nothing of the instance freed --------------------------------------------
 
 #[test]
 fn cached_instance_is_kept() {
-    assert_eq!(jit("        var e = Eng.cached()\n        e.clear(i)\n        acc = acc + e.w\n"), (0, 0));
+    assert_eq!(
+        jit("        var e = Eng.cached()\n        e.clear(i)\n        acc = acc + e.w\n"),
+        (0, 0)
+    );
 }
 
 #[test]
 fn method_keeping_self_is_an_escape() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.keep_self()\n        acc = acc + e.w\n"), (0, 0));
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.keep_self()\n        acc = acc + e.w\n"),
+        (0, 0)
+    );
+}
+
+#[test]
+fn me_receiver_on_a_value_struct_is_still_an_escape() {
+    // S-a admits a mutable `self` for class handles only.
+    assert_eq!(
+        jit("        var v = VEng(buf: xs, w: 1)\n        v.set_w(i)\n        acc = acc + v.w\n"),
+        (0, 0)
+    );
 }
 
 #[test]
 fn mut_parameter_is_still_an_escape() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        acc = acc + mut_fn(e)\n"), (0, 0));
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        acc = acc + mut_fn(e)\n"),
+        (0, 0)
+    );
 }
 
 #[test]
 fn stored_instance_is_kept() {
-    assert_eq!(jit("        var e = Eng.create(4)\n        e.clear(i)\n        g_engs.push(e)\n"), (0, 0));
+    assert_eq!(
+        jit("        var e = Eng.create(4)\n        e.clear(i)\n        g_engs.push(e)\n"),
+        (0, 0)
+    );
 }
 
 #[test]
 fn interpreter_lane_frees_nothing() {
-    let mir = lower(&loop_fn("        var e = Eng.create(4)\n        e.clear(i)\n        acc = acc + e.sum()\n"), false);
+    let mir = lower(
+        &loop_fn("        var e = Eng.create(4)\n        e.clear(i)\n        acc = acc + e.sum()\n"),
+        false,
+    );
     assert_eq!(counts_in(&mir, "f"), (0, 0));
 }

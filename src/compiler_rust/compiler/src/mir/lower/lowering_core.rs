@@ -2947,9 +2947,10 @@ impl<'a> MirLowerer<'a> {
                 self.borrow_summary.set_fresh_objects(fresh);
                 // Todo 611: the fields each of those factories fills with
                 // fresh values (freed with a released result).
-                let owned = super::object_borrow::compute_fresh_owned(&hir.functions, registry, &self.borrow_summary, &|ty| {
-                    self.owned_field_class_ok(registry, ty)
-                });
+                let owned =
+                    super::object_borrow::compute_fresh_owned(&hir.functions, registry, &self.borrow_summary, &|ty| {
+                        self.owned_field_class_ok(registry, ty)
+                    });
                 self.borrow_summary.set_fresh_owned(owned);
             }
         }

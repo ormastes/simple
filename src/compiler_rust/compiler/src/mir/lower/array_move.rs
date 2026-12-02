@@ -315,7 +315,13 @@ impl BorrowSummary {
 
     /// Todo 611: fields parameter `pos` of `name` may hold or replace, when
     /// that parameter is a borrowed object of exactly `ty`. `None`: unknown.
-    pub(crate) fn object_param_field_dirty(&self, name: &str, pos: usize, nargs: usize, ty: TypeId) -> Option<&HashSet<usize>> {
+    pub(crate) fn object_param_field_dirty(
+        &self,
+        name: &str,
+        pos: usize,
+        nargs: usize,
+        ty: TypeId,
+    ) -> Option<&HashSet<usize>> {
         if !self.object_param_borrows(name, pos, nargs, ty) {
             return None;
         }
@@ -2432,8 +2438,14 @@ impl Analysis<'_> {
         };
         for &idx in released {
             let mentions = uses.iter().filter(|u| **u == idx).count();
-            let fields =
-                super::object_borrow::owned_fields_of_local(&func.body, idx, self.local_ty(idx), mentions, &gates, self.borrow);
+            let fields = super::object_borrow::owned_fields_of_local(
+                &func.body,
+                idx,
+                self.local_ty(idx),
+                mentions,
+                &gates,
+                self.borrow,
+            );
             if !fields.is_empty() {
                 plans.insert(idx, fields);
             }
