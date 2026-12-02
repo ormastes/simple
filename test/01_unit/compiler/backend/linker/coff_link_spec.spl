@@ -281,8 +281,36 @@ fn _cl_ascii(bytes: [u8], value: text, width: i64) -> [u8]:
         i = i + 1
     result
 
-fn _cl_short_import() -> [u8]:
-    val symbol = "ExitProcess"
+fn _cl_two_symbol_object(first: text, second: text) -> [u8]:
+    var bytes: [u8] = []
+    bytes = _cl_u16(bytes, 0x8664)
+    bytes = _cl_u16(bytes, 1)
+    bytes = _cl_u32(bytes, 0)
+    bytes = _cl_u32(bytes, 61)
+    bytes = _cl_u32(bytes, 2)
+    bytes = _cl_u16(bytes, 0)
+    bytes = _cl_u16(bytes, 0)
+    bytes = _cl_name(bytes, ".text")
+    bytes = _cl_u32(bytes, 0)
+    bytes = _cl_u32(bytes, 0)
+    bytes = _cl_u32(bytes, 1)
+    bytes = _cl_u32(bytes, 60)
+    bytes = _cl_u32(bytes, 0)
+    bytes = _cl_u32(bytes, 0)
+    bytes = _cl_u16(bytes, 0)
+    bytes = _cl_u16(bytes, 0)
+    bytes = _cl_u32(bytes, 0x60000020)
+    bytes = bytes.push(0xc3)
+    for sym in [first, second]:
+        bytes = _cl_name(bytes, sym)
+        bytes = _cl_u32(bytes, 0)
+        bytes = _cl_u16(bytes, 1)
+        bytes = _cl_u16(bytes, 0x20)
+        bytes = bytes.push(2)
+        bytes = bytes.push(0)
+    _cl_u32(bytes, 4)
+
+fn _cl_short_import_for(symbol: text) -> [u8]:
     val dll = "KERNEL32.dll"
     var bytes: [u8] = []
     bytes = _cl_u16(bytes, 0)
@@ -290,19 +318,22 @@ fn _cl_short_import() -> [u8]:
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_u16(bytes, 0x8664)
     bytes = _cl_u32(bytes, 0)
-    bytes = _cl_u32(bytes, symbol.len() + dll.len() + 2)
+    bytes = _cl_u32(bytes, symbol.byte_len() + dll.byte_len() + 2)
     bytes = _cl_u16(bytes, 0)
     bytes = _cl_u16(bytes, 4)
     var i: i64 = 0
-    while i < symbol.len():
+    while i < symbol.byte_len():
         bytes = bytes.push(symbol.byte_at(i) as u8)
         i = i + 1
     bytes = bytes.push(0)
     i = 0
-    while i < dll.len():
+    while i < dll.byte_len():
         bytes = bytes.push(dll.byte_at(i) as u8)
         i = i + 1
     bytes.push(0)
+
+fn _cl_short_import() -> [u8]:
+    _cl_short_import_for("ExitProcess")
 
 fn _cl_archive(member: [u8]) -> [u8]:
     var bytes: [u8] = []
@@ -1084,6 +1115,53 @@ describe "internal freestanding Windows linker":
             _cl_weak_calling_object(), _cl_object("weak", 1)],
             archives: [], entry: "_start"))
         expect(primary.is_ok()).to_equal(true)
+
+    it "ignores weak fallback padding during archive selection and non-GC validation":
+        val primary = _cl_object("weak", 1)
+        val archive = _cl_archive(_cl_object_with_directive("strong", " /DEFAULTLIB:fallback.lib"))
+        var caller = _cl_weak_calling_object()
+        caller[70] = 3  # Point the REL32 record directly at the strong fallback.
+        val referenced = CoffLinkRequest(objects: [caller, primary], archives: [archive], entry: "_start")
+        expect(coff_link_default_libraries(referenced, []).unwrap()).to_equal(["fallback.lib"])
+
+        caller[74] = 0  # Keep symbol index 3 but change the relocation to ABSOLUTE.
+        val padded = CoffLinkRequest(objects: [caller, primary], archives: [archive], entry: "_start")
+        expect(coff_link_default_libraries(padded, []).unwrap().len()).to_equal(0)
+        val without_archive = CoffLinkRequest(objects: [caller, primary], archives: [], entry: "_start")
+        expect(coff_link_amd64(without_archive).is_ok()).to_equal(true)
+        expect(coff_link_amd64_retained_image_policy_gc(
+            without_archive, [], PeImagePolicy.default(), 0x140000000, true).is_ok()).to_equal(true)
+
+        var direct = _cl_weak_calling_object()
+        direct[70] = 3
+        val direct_missing = CoffLinkRequest(objects: [direct, primary], archives: [], entry: "_start")
+        val direct_gc = coff_link_amd64_retained_image_policy_gc(
+            direct_missing, [], PeImagePolicy.default(), 0x140000000, true)
+        expect(direct_gc.is_err()).to_equal(true)
+        expect(direct_gc.unwrap_err()).to_contain("unresolved external COFF symbol 'strong'")
+
+    it "prunes guarded weak fallback imports when weak primary resolves and fallback only has ABSOLUTE padding":
+        val helper_ref = _cl_comdat_reference_object("keep_ref", "helper")
+        val archives = [
+            _cl_archive(_cl_two_symbol_object("helper", "weak")),
+            _cl_archive(_cl_short_import_for("strong"))
+        ]
+        var padded_caller = _cl_weak_calling_object()
+        padded_caller[70] = 3  # Point at fallback symbol `strong`.
+        padded_caller[74] = 0  # Change relocation to ABSOLUTE padding.
+        val pruned = coff_link_amd64(CoffLinkRequest(
+            objects: [padded_caller, helper_ref], archives: archives, entry: "_start"))
+        expect(pruned.is_ok()).to_equal(true)
+        expect(pe_inspect(pruned.unwrap()).unwrap().sections.len()).to_equal(1)
+
+        var real_caller = _cl_weak_calling_object()
+        real_caller[70] = 3  # Direct REL32 reference to `strong` keeps the import live.
+        val kept = coff_link_amd64(CoffLinkRequest(
+            objects: [real_caller, helper_ref], archives: archives, entry: "_start"))
+        expect(kept.is_ok()).to_equal(true)
+        val kept_sections = pe_inspect(kept.unwrap()).unwrap().sections
+        expect(kept_sections.len()).to_equal(2)
+        expect(kept_sections[1].name).to_equal(".idata")
 
     it "rejects an empty request":
         expect(coff_link_amd64(CoffLinkRequest(objects: [], archives: [], entry: "_start")).is_err()).to_equal(true)
