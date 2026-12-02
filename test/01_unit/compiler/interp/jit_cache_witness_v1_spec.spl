@@ -1,0 +1,195 @@
+# Executable unit specification for pure JIT cache witness and honesty receipt (Plan §1, §5.2 & §5.3).
+# @req REQ-COMPILER-JIT-WITNESS-V1
+
+use std.spec.{describe, it, expect, step}
+use compiler.interp.execution.jit_cache_witness_v1.{
+    JitWitnessVersionV1, JIT_CACHE_WITNESS_VERSION_V1,
+    JitGenerationIdV1, JitGenerationCapV1,
+    JitEngineKindV1, JitIrProofKindV1, JitAdmissionStatusV1,
+    JitCacheWitnessV1, JitGenerationLedgerV1, JitExecutionReceiptV1,
+    jit_engine_name_v1, jit_ir_proof_name_v1, jit_admission_status_name_v1,
+    jit_witness_matches_v1, jit_admit_promotion_v1,
+    jit_ledger_advance_v1, jit_ledger_retire_v1,
+    jit_receipt_validate_v1, jit_receipt_render_sdn_v1
+}
+
+fn sample_witness(tier: JitEngineKindV1, gen: i64) -> JitCacheWitnessV1:
+    JitCacheWitnessV1(
+        version: JIT_CACHE_WITNESS_VERSION_V1,
+        build_id: "build-2026-12-02",
+        target_triple: "x86_64-unknown-linux-gnu",
+        abi_hash: "abi-sha256-aaaa",
+        source_digest: "src-sha256-bbbb",
+        opt_tier: tier,
+        generation: JitGenerationIdV1(value: gen)
+    )
+
+fn sample_ledger(live: i64, cap: i64) -> JitGenerationLedgerV1:
+    JitGenerationLedgerV1(
+        active_generation: JitGenerationIdV1(value: live),
+        live_count: JitGenerationCapV1(value: live),
+        max_live_generations: JitGenerationCapV1(value: cap),
+        total_created: JitGenerationCapV1(value: live)
+    )
+
+describe "jit engine naming":
+    it "maps every JitEngineKindV1 to a stable lowercase name":
+        expect(jit_engine_name_v1(JitEngineKindV1.Interpreter)).to_equal("interpreter")
+        expect(jit_engine_name_v1(JitEngineKindV1.ExecIr)).to_equal("exec_ir")
+        expect(jit_engine_name_v1(JitEngineKindV1.FastJit)).to_equal("fast_jit")
+        expect(jit_engine_name_v1(JitEngineKindV1.OptimizedJit)).to_equal("optimized_jit")
+        expect(jit_engine_name_v1(JitEngineKindV1.Aot)).to_equal("aot")
+
+describe "jit cache witness matching":
+    it "admits exact witness match even across generations":
+        val expected = sample_witness(JitEngineKindV1.FastJit, 2)
+        val cached = sample_witness(JitEngineKindV1.FastJit, 1)
+        expect(jit_witness_matches_v1(expected, cached)).to_equal(JitAdmissionStatusV1.Admitted)
+
+    it "rejects mismatches on version, build_id, target_triple, abi_hash, source_digest, opt_tier, or empty fields":
+        val base = sample_witness(JitEngineKindV1.FastJit, 1)
+
+        val bad_ver = JitCacheWitnessV1(
+            version: JitWitnessVersionV1(value: 99),
+            build_id: base.build_id, target_triple: base.target_triple,
+            abi_hash: base.abi_hash, source_digest: base.source_digest,
+            opt_tier: base.opt_tier, generation: base.generation
+        )
+        expect(jit_witness_matches_v1(base, bad_ver)).to_equal(JitAdmissionStatusV1.RejectedWitnessMismatch)
+
+        val bad_build = JitCacheWitnessV1(
+            version: base.version, build_id: "other-build",
+            target_triple: base.target_triple, abi_hash: base.abi_hash,
+            source_digest: base.source_digest, opt_tier: base.opt_tier, generation: base.generation
+        )
+        expect(jit_witness_matches_v1(base, bad_build)).to_equal(JitAdmissionStatusV1.RejectedWitnessMismatch)
+
+        val bad_triple = JitCacheWitnessV1(
+            version: base.version, build_id: base.build_id,
+            target_triple: "aarch64-unknown-linux-gnu", abi_hash: base.abi_hash,
+            source_digest: base.source_digest, opt_tier: base.opt_tier, generation: base.generation
+        )
+        expect(jit_witness_matches_v1(base, bad_triple)).to_equal(JitAdmissionStatusV1.RejectedWitnessMismatch)
+
+        val bad_abi = JitCacheWitnessV1(
+            version: base.version, build_id: base.build_id,
+            target_triple: base.target_triple, abi_hash: "abi-changed",
+            source_digest: base.source_digest, opt_tier: base.opt_tier, generation: base.generation
+        )
+        expect(jit_witness_matches_v1(base, bad_abi)).to_equal(JitAdmissionStatusV1.RejectedWitnessMismatch)
+
+        val bad_src = JitCacheWitnessV1(
+            version: base.version, build_id: base.build_id,
+            target_triple: base.target_triple, abi_hash: base.abi_hash,
+            source_digest: "src-changed", opt_tier: base.opt_tier, generation: base.generation
+        )
+        expect(jit_witness_matches_v1(base, bad_src)).to_equal(JitAdmissionStatusV1.RejectedWitnessMismatch)
+
+        val bad_tier = sample_witness(JitEngineKindV1.OptimizedJit, 1)
+        expect(jit_witness_matches_v1(base, bad_tier)).to_equal(JitAdmissionStatusV1.RejectedWitnessMismatch)
+
+        val empty_digest = JitCacheWitnessV1(
+            version: base.version, build_id: base.build_id,
+            target_triple: base.target_triple, abi_hash: base.abi_hash,
+            source_digest: "", opt_tier: base.opt_tier, generation: base.generation
+        )
+        expect(jit_witness_matches_v1(empty_digest, empty_digest)).to_equal(JitAdmissionStatusV1.RejectedWitnessMismatch)
+
+describe "jit promotion admission and generation ledger":
+    it "requires TypedMirVerified for FastJit and OptimizedJit":
+        val ledger = sample_ledger(0, 4)
+        expect(jit_admit_promotion_v1(JitEngineKindV1.FastJit, JitIrProofKindV1.None, ledger)).to_equal(JitAdmissionStatusV1.RejectedInvalidProof)
+        expect(jit_admit_promotion_v1(JitEngineKindV1.FastJit, JitIrProofKindV1.AdvisoryProfileOnly, ledger)).to_equal(JitAdmissionStatusV1.RejectedInvalidProof)
+        expect(jit_admit_promotion_v1(JitEngineKindV1.OptimizedJit, JitIrProofKindV1.AdvisoryProfileOnly, ledger)).to_equal(JitAdmissionStatusV1.RejectedInvalidProof)
+        expect(jit_admit_promotion_v1(JitEngineKindV1.FastJit, JitIrProofKindV1.TypedMirVerified, ledger)).to_equal(JitAdmissionStatusV1.Admitted)
+        expect(jit_admit_promotion_v1(JitEngineKindV1.OptimizedJit, JitIrProofKindV1.TypedMirVerified, ledger)).to_equal(JitAdmissionStatusV1.Admitted)
+
+    it "rejects JIT promotion when generation cap is reached and recovers on retire":
+        step("Verify cap rejection then advance/retire cycle")
+        val full = sample_ledger(2, 2)
+        expect(jit_admit_promotion_v1(JitEngineKindV1.FastJit, JitIrProofKindV1.TypedMirVerified, full)).to_equal(JitAdmissionStatusV1.RejectedGenerationCap)
+        expect(jit_ledger_advance_v1(full).is_err()).to_equal(true)
+
+        val retired = jit_ledger_retire_v1(full)
+        expect(retired.live_count.value).to_equal(1)
+        expect(jit_admit_promotion_v1(JitEngineKindV1.FastJit, JitIrProofKindV1.TypedMirVerified, retired)).to_equal(JitAdmissionStatusV1.Admitted)
+
+        val adv = jit_ledger_advance_v1(retired)
+        expect(adv.is_ok()).to_equal(true)
+        val next_ledger = adv.unwrap()
+        expect(next_ledger.active_generation.value).to_equal(3)
+        expect(next_ledger.live_count.value).to_equal(2)
+        expect(next_ledger.total_created.value).to_equal(3)
+
+describe "jit execution receipt honesty contract":
+    it "accepts honest Admitted JIT and explicit FallbackInterpreter receipts":
+        val ok_jit = JitExecutionReceiptV1(
+            function_name: "hot_loop",
+            requested_engine: JitEngineKindV1.FastJit,
+            actual_engine: JitEngineKindV1.FastJit,
+            provider: "cranelift",
+            admission: JitAdmissionStatusV1.Admitted,
+            witness_digest: "w-1234",
+            fallback_reason: ""
+        )
+        expect(jit_receipt_validate_v1(ok_jit).is_ok()).to_equal(true)
+
+        val ok_fb = JitExecutionReceiptV1(
+            function_name: "hot_loop",
+            requested_engine: JitEngineKindV1.OptimizedJit,
+            actual_engine: JitEngineKindV1.Interpreter,
+            provider: "mir_interp",
+            admission: JitAdmissionStatusV1.FallbackInterpreter,
+            witness_digest: "",
+            fallback_reason: "missing typed_mir proof"
+        )
+        expect(jit_receipt_validate_v1(ok_fb).is_ok()).to_equal(true)
+
+    it "rejects dishonest FastJit claims and silent fallbacks":
+        val jit_with_fb = JitExecutionReceiptV1(
+            function_name: "f",
+            requested_engine: JitEngineKindV1.FastJit,
+            actual_engine: JitEngineKindV1.FastJit,
+            provider: "cranelift",
+            admission: JitAdmissionStatusV1.Admitted,
+            witness_digest: "w-1",
+            fallback_reason: "fell back silently"
+        )
+        expect(jit_receipt_validate_v1(jit_with_fb).is_err()).to_equal(true)
+
+        val jit_not_admitted = JitExecutionReceiptV1(
+            function_name: "f",
+            requested_engine: JitEngineKindV1.OptimizedJit,
+            actual_engine: JitEngineKindV1.OptimizedJit,
+            provider: "llvm",
+            admission: JitAdmissionStatusV1.RejectedInvalidProof,
+            witness_digest: "",
+            fallback_reason: "no proof"
+        )
+        expect(jit_receipt_validate_v1(jit_not_admitted).is_err()).to_equal(true)
+
+        val silent_fb = JitExecutionReceiptV1(
+            function_name: "f",
+            requested_engine: JitEngineKindV1.FastJit,
+            actual_engine: JitEngineKindV1.Interpreter,
+            provider: "mir_interp",
+            admission: JitAdmissionStatusV1.FallbackInterpreter,
+            witness_digest: "",
+            fallback_reason: ""
+        )
+        expect(jit_receipt_validate_v1(silent_fb).is_err()).to_equal(true)
+
+    it "renders clean SDN receipt table":
+        val receipt = JitExecutionReceiptV1(
+            function_name: "hot_loop",
+            requested_engine: JitEngineKindV1.FastJit,
+            actual_engine: JitEngineKindV1.Interpreter,
+            provider: "mir_interp",
+            admission: JitAdmissionStatusV1.RejectedInvalidProof,
+            witness_digest: "",
+            fallback_reason: "advisory profile only"
+        )
+        val sdn = jit_receipt_render_sdn_v1(receipt)
+        expect(sdn).to_contain("jit_execution_receipt |function_name, requested_engine, actual_engine, provider, admission, witness_digest, fallback_reason|")
+        expect(sdn).to_contain("\"rejected_invalid_proof\"")
+        expect(sdn).to_contain("\"advisory profile only\"")
