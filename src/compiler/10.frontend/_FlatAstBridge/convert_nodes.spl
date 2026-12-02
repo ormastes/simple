@@ -233,6 +233,58 @@ fn flat_bootstrap_body_at(index: i64) -> Block:
 fn make_span() -> Span:
     Span(start: 0, end: 0, line: 0, col: 0, file: "", length: 0)
 
+# Scoped source-view span origin state: shifts converted AST spans from
+# sub-range coordinates back to the enclosing snapshot coordinates.
+@allow(primitive_api)  # reason: internal flat-bridge span origin rebase coordinates
+pub struct FlatBridgeSpanOriginState:
+    active: bool
+    base_byte: i64
+    base_line: i64
+    base_col: i64
+    source_file: text
+
+var _fb_span_origin_active: bool = false
+var _fb_span_origin_base_byte: i64 = 0
+var _fb_span_origin_base_line: i64 = 1
+var _fb_span_origin_base_col: i64 = 1
+var _fb_span_origin_source_file: text = ""
+
+@allow(primitive_api)  # reason: internal flat-bridge span origin rebase coordinates
+pub fn flat_bridge_span_origin_enter(base_byte: i64, base_line: i64, base_col: i64, source_file: text) -> FlatBridgeSpanOriginState:
+    val prev = FlatBridgeSpanOriginState(
+        active: _fb_span_origin_active,
+        base_byte: _fb_span_origin_base_byte,
+        base_line: _fb_span_origin_base_line,
+        base_col: _fb_span_origin_base_col,
+        source_file: _fb_span_origin_source_file
+    )
+    _fb_span_origin_active = true
+    _fb_span_origin_base_byte = base_byte
+    _fb_span_origin_base_line = if base_line > 0: base_line else: 1
+    _fb_span_origin_base_col = if base_col > 0: base_col else: 1
+    _fb_span_origin_source_file = source_file
+    prev
+
+pub fn flat_bridge_span_origin_exit(prev: FlatBridgeSpanOriginState):
+    _fb_span_origin_active = prev.active
+    _fb_span_origin_base_byte = prev.base_byte
+    _fb_span_origin_base_line = prev.base_line
+    _fb_span_origin_base_col = prev.base_col
+    _fb_span_origin_source_file = prev.source_file
+
+pub fn flat_bridge_apply_span_origin(span: Span) -> Span:
+    if not _fb_span_origin_active:
+        return span
+    if span.line <= 0:
+        return span
+    val mapped_col = if span.line == 1: _fb_span_origin_base_col + span.col - 1 else: span.col
+    val mapped_line = _fb_span_origin_base_line + span.line - 1
+    val mapped_start = _fb_span_origin_base_byte + span.start
+    val mapped_end = _fb_span_origin_base_byte + span.end
+    val mapped_file = if span.file != "": span.file elif _fb_span_origin_source_file != "": span_intern_file_str_v1(_fb_span_origin_source_file) else: ""
+    Span(start: mapped_start, end: mapped_end, line: mapped_line, col: mapped_col,
+        file: mapped_file, length: mapped_end - mapped_start)
+
 fn flat_span_from_id(span_id: i64) -> Span:
     if not span_is_valid(span_id):
         return make_span()
@@ -241,8 +293,8 @@ fn flat_span_from_id(span_id: i64) -> Span:
     # source lexer is still current.
     val start = lex_source_byte_offset(span_start(span_id))
     val end = lex_source_byte_offset(span_end(span_id))
-    Span(start: start, end: end, line: span_line(span_id), col: span_col(span_id),
-        file: span_intern_file_str_v1(module_get_path()), length: end - start)
+    flat_bridge_apply_span_origin(Span(start: start, end: end, line: span_line(span_id), col: span_col(span_id),
+        file: span_intern_file_str_v1(module_get_path()), length: end - start))
 
 fn flat_expr_span(idx: i64) -> Span:
     flat_span_from_id(expr_get_span(idx))
@@ -291,7 +343,7 @@ fn decl_span_for(idx: i64) -> Span:
         return make_span()
     val s = span_start(span_id)
     val e = span_end(span_id)
-    Span(start: s, end: e, line: span_line(span_id), col: span_col(span_id), file: "", length: e - s)
+    flat_bridge_apply_span_origin(Span(start: s, end: e, line: span_line(span_id), col: span_col(span_id), file: "", length: e - s))
 
 fn flat_empty_module(path: text) -> ParserModule:
     parser_module_new(
@@ -1018,7 +1070,8 @@ fn flat_bridge_decode_brace_escapes(value: text) -> text:
 # value form.
 pub var flat_bridge_lexeme_float_literals: bool = false
 
-fn convert_flat_expr(idx: i64) -> Expr:
+@allow(primitive_api)  # reason: flat AST bridge expression index conversion
+pub fn convert_flat_expr(idx: i64) -> Expr:
     if idx < 0:
         return Expr(kind: ExprKind.NilLit, span: make_span())
     val tag = expr_get_tag(idx)
@@ -1966,7 +2019,8 @@ fn defer_return_replay(value: Expr?, statement_id: i64, span: Span) -> [Stmt]:
 # registers itself and contributes nothing at its own position) or more than
 # one (a `return` — at any nesting depth in this function — gets the current
 # pending defers spliced in LIFO order immediately before it).
-fn convert_flat_stmt_in_list(idx: i64, is_top_level: bool) -> [Stmt]:
+@allow(primitive_api)  # reason: flat AST bridge statement index conversion
+pub fn convert_flat_stmt_in_list(idx: i64, is_top_level: bool) -> [Stmt]:
     val tag = stmt_get_tag(idx)
     if tag == STMT_DEFER:
         if is_top_level:

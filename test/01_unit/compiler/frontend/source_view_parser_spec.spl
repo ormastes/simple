@@ -1,0 +1,378 @@
+"""Unit specs for M2 shared Simple source-view parsing and span mapping."""
+
+use std.spec.*
+use std.common.string_core.{char_from_code}
+use compiler.common.diagnostics.span.{Span}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.frontend.parser_types_expr.{Expr, ExprKind, Stmt, StmtKind}
+use compiler.frontend.source_view.{
+    SourceSnapshotV1,
+    SourceByteRangeV1,
+    SimpleEntryRuleV1,
+    SourceViewParseModeV1,
+    SimpleSourceViewResultV1,
+    source_snapshot_v1,
+    source_byte_range_v1,
+    parse_simple_source_view_v1,
+    parse_simple_expression_view_v1,
+    parse_simple_suite_view_v1,
+    parse_simple_module_view_v1
+}
+
+fn _find_bytes(haystack: text, needle: text) -> i64:
+    val h_bytes = haystack.bytes()
+    val n_bytes = needle.bytes()
+    if n_bytes.len() == 0:
+        return 0
+    if n_bytes.len() > h_bytes.len():
+        return -1
+    var i = 0
+    val limit = h_bytes.len() - n_bytes.len()
+    while i <= limit:
+        var matched = true
+        var j = 0
+        while j < n_bytes.len():
+            if h_bytes[i + j] != n_bytes[j]:
+                matched = false
+                break
+            j = j + 1
+        if matched:
+            return i
+        i = i + 1
+    -1
+
+fn _slice_ascii_or_utf8(source: text, start_b: i64, end_b: i64) -> text:
+    if "é".substring(0, 1) != "é":
+        return source.substring(start_b, end_b)
+    val bytes = source.bytes()
+    var cs = 0
+    var idx = 0
+    while idx < start_b and idx < bytes.len():
+        val b = bytes[idx].to_i64()
+        if b < 128 or b >= 192:
+            cs = cs + 1
+        idx = idx + 1
+    var ce = cs
+    while idx < end_b and idx < bytes.len():
+        val b = bytes[idx].to_i64()
+        if b < 128 or b >= 192:
+            ce = ce + 1
+        idx = idx + 1
+    source.substring(cs, ce)
+
+fn _expr_summary(e: Expr) -> text:
+    match e.kind:
+        case ExprKind.IntLit(v): "Int(" + v.to_text() + ")"
+        case ExprKind.StringLit(v, _): "Str(" + v + ")"
+        case ExprKind.BoolLit(b): "Bool(" + b.to_text() + ")"
+        case ExprKind.Ident(n): "Id(" + n + ")"
+        case ExprKind.Binary(op, l, r): "Bin(" + _expr_summary(l) + "," + _expr_summary(r) + ")"
+        case ExprKind.Call(callee, args):
+            var arg_s: [text] = []
+            for a in args:
+                val prefix = if a.has_name: a.name + ":" else: ""
+                arg_s.push(prefix + _expr_summary(a.value))
+            "Call(" + _expr_summary(callee) + "[" + arg_s.join(",") + "])"
+        case ExprKind.DictLit(pairs):
+            var ps: [text] = []
+            for p in pairs:
+                ps.push(_expr_summary(p.0) + "=" + _expr_summary(p.1))
+            "Dict(" + ps.join(",") + ")"
+        case ExprKind.ArrayLit(items):
+            var its: [text] = []
+            for it in items:
+                its.push(_expr_summary(it))
+            "Arr(" + its.join(",") + ")"
+        case ExprKind.If(cond, then_b, else_opt):
+            "If(" + _expr_summary(cond) + "," + _block_summary(then_b.stmts) + ")"
+        case ExprKind.IfChain(arms, else_opt):
+            var as_: [text] = []
+            for arm in arms:
+                as_.push(_expr_summary(arm.cond) + ":" + _block_summary(arm.then_.stmts))
+            "IfChain(" + as_.join("|") + ")"
+        case ExprKind.Lambda(params, body):
+            "Lambda(" + params.len().to_text() + "," + _expr_summary(body) + ")"
+        case _: "OtherExpr"
+
+fn _stmt_summary(s: Stmt) -> text:
+    match s.kind:
+        case StmtKind.Expr(e): "StmtExpr(" + _expr_summary(e) + ")"
+        case StmtKind.Val(name, _, init): "Val(" + name + "=" + _expr_summary(init) + ")"
+        case StmtKind.Var(name, _, init_opt):
+            match init_opt:
+                case Some(e): "Var(" + name + "=" + _expr_summary(e) + ")"
+                case None: "Var(" + name + ")"
+        case StmtKind.Assign(t, _, v): "Assign(" + _expr_summary(t) + "=" + _expr_summary(v) + ")"
+        case _: "OtherStmt"
+
+fn _block_summary(stmts: [Stmt]) -> text:
+    var parts: [text] = []
+    for s in stmts:
+        parts.push(_stmt_summary(s))
+    parts.join(";")
+
+describe "M2 shared Simple source-view parser":
+    it "matches ordinary Simple AST and maps spans for wrapped expression views":
+        val ob = char_from_code(123)
+        val cb = char_from_code(125)
+        val ordinary_src = "val page = element(\"button\", properties: " + ob + "\"text\": \"Save\"" + cb + ", children: [])\n"
+        val ordinary_mod = parse_and_build_module(ordinary_src, "ordinary.spl")
+        expect(ordinary_mod.constants.contains("page")).to_equal(true)
+        val ord_expr = ordinary_mod.constants["page"].value
+
+        val wrapped_src = "# 한글 주석\nval page = ui" + ob + "\n    element(\n        \"button\",\n        properties: " + ob + "\"text\": \"Save\"" + cb + ",\n        children: []\n    )\n" + cb + "\n"
+        val marker = "ui" + ob
+        val start_b = _find_bytes(wrapped_src, marker) + marker.byte_len()
+        val end_b = wrapped_src.byte_len() - 2  # excludes final `}\n`
+        val snap = source_snapshot_v1("wrapped_expr.spl", wrapped_src, 1)
+        val view_res = parse_simple_expression_view_v1(
+            snap, source_byte_range_v1(start_b, end_b), 0, SourceViewParseModeV1.Strict)
+
+        expect(view_res.ok).to_equal(true)
+        expect(view_res.expr.is_some()).to_equal(true)
+        val view_expr = view_res.expr.unwrap()
+        expect(_expr_summary(view_expr)).to_equal(_expr_summary(ord_expr))
+
+        # Exact snapshot span mapping back past UTF-8 comment + outer wrapper
+        expect(view_expr.span.line).to_equal(3)
+        expect(view_expr.span.col).to_equal(5)
+        expect(_slice_ascii_or_utf8(wrapped_src, view_expr.span.start, view_expr.span.end).starts_with("element(")).to_equal(true)
+
+    it "does not let enclosing call parens or braces suppress suite indentation":
+        val ob = char_from_code(123)
+        val cb = char_from_code(125)
+        val ordinary_src = "fn ordinary():\n    val a = 1\n    if true:\n        val b = a + 2\n    a + 3\n"
+        val ordinary_mod = parse_and_build_module(ordinary_src, "ord_suite.spl")
+        expect(ordinary_mod.functions.contains("ordinary")).to_equal(true)
+        val ord_stmts = ordinary_mod.functions["ordinary"].body.stmts
+
+        val wrapped_src = "fn host():\n    val r = render(ui" + ob + "\n        val a = 1\n        if true:\n            val b = a + 2\n        a + 3\n    " + cb + ")\n"
+        val marker = "ui" + ob
+        val start_b = _find_bytes(wrapped_src, marker) + marker.byte_len()
+        val end_b = _find_bytes(wrapped_src, "    " + cb + ")")
+        val snap = source_snapshot_v1("wrapped_suite.spl", wrapped_src, 1)
+        val view_res = parse_simple_suite_view_v1(
+            snap, source_byte_range_v1(start_b, end_b), 4, SourceViewParseModeV1.Strict)
+
+        expect(view_res.ok).to_equal(true)
+        expect(view_res.stmts.len()).to_equal(ord_stmts.len())
+        expect(_block_summary(view_res.stmts)).to_equal(_block_summary(ord_stmts))
+        match view_res.stmts[1].kind:
+            case StmtKind.Expr(if_e):
+                match if_e.kind:
+                    case ExprKind.IfChain(arms, _):
+                        match arms[0].then_.stmts[0].kind:
+                            case StmtKind.Val(_, _, add_e):
+                                match add_e.kind:
+                                    case ExprKind.Binary(_, lhs1, _):
+                                        expect(lhs1.span.line).to_equal(5)
+                                        expect(lhs1.span.col).to_equal(21)
+                                        expect(_slice_ascii_or_utf8(wrapped_src, lhs1.span.start, lhs1.span.end)).to_equal("a")
+                                    case _:
+                                        expect("not Binary").to_equal("Binary")
+                            case _:
+                                expect("not Val").to_equal("Val")
+                    case _:
+                        expect("not IfChain").to_equal("IfChain")
+            case _:
+                expect("not StmtExpr").to_equal("StmtExpr")
+        match view_res.stmts[2].kind:
+            case StmtKind.Expr(expr2):
+                match expr2.kind:
+                    case ExprKind.Binary(_, lhs2, _):
+                        expect(lhs2.span.line).to_equal(6)
+                        expect(lhs2.span.col).to_equal(9)
+                        expect(_slice_ascii_or_utf8(wrapped_src, lhs2.span.start, lhs2.span.end)).to_equal("a")
+                    case _:
+                        expect("not Binary").to_equal("Binary")
+            case _:
+                expect("not StmtExpr").to_equal("StmtExpr")
+
+    it "matches ordinary Simple AST and mapped spans for module source views":
+        val mod_body = "fn add_one(x: i64) -> i64:\n    x + 1\n"
+        val ord_mod = parse_and_build_module(mod_body, "mod_view.spl")
+        val prefix = "# leading comment\n# second line\n"
+        val full_src = prefix + mod_body
+        val snap = source_snapshot_v1("mod_view.spl", full_src, 2)
+        val start_b = prefix.byte_len()
+        val end_b = full_src.byte_len()
+        val res = parse_simple_module_view_v1(
+            snap, source_byte_range_v1(start_b, end_b), SourceViewParseModeV1.Strict)
+
+        expect(res.ok).to_equal(true)
+        expect(res.module.is_some()).to_equal(true)
+        val view_mod = res.module.unwrap()
+        expect(view_mod.function_order).to_equal(ord_mod.function_order)
+        val ord_fn = ord_mod.functions["add_one"]
+        val view_fn = view_mod.functions["add_one"]
+        expect(_block_summary(view_fn.body.stmts)).to_equal(_block_summary(ord_fn.body.stmts))
+        expect(view_fn.span.line).to_equal(3)
+        expect(view_fn.span.start).to_equal(start_b)
+        expect(_slice_ascii_or_utf8(full_src, view_fn.span.start, view_fn.span.end).starts_with("fn add_one")).to_equal(true)
+
+    it "preserves exact multiline string bytes and spans across wrapping and extraction":
+        val tq = "\"\"\""
+        val ob = char_from_code(123)
+        val cb = char_from_code(125)
+        val ml_payload = "\ncol0 line\n    indented four\n한글 line\n"
+        val ml_lit = tq + ml_payload + tq
+
+        val ord_src = "fn m():\n    val s = " + ml_lit + "\n    s\n"
+        val ord_mod = parse_and_build_module(ord_src, "ml_ord.spl")
+        val ord_stmts = ord_mod.functions["m"].body.stmts
+
+        val wrapped_src = "fn host():\n    val out = ui" + ob + "\n        val s = " + ml_lit + "\n        s\n    " + cb + "\n"
+        val marker = "ui" + ob
+        val start_b = _find_bytes(wrapped_src, marker) + marker.byte_len()
+        val end_b = _find_bytes(wrapped_src, "    " + cb + "\n")
+        val wrapped_snap = source_snapshot_v1("ml_wrap.spl", wrapped_src, 1)
+        val suite_res = parse_simple_suite_view_v1(
+            wrapped_snap, source_byte_range_v1(start_b, end_b), 4, SourceViewParseModeV1.Strict)
+
+        expect(suite_res.ok).to_equal(true)
+        expect(_block_summary(suite_res.stmts)).to_equal(_block_summary(ord_stmts))
+        match suite_res.stmts[0].kind:
+            case StmtKind.Val(_, _, init):
+                match init.kind:
+                    case ExprKind.StringLit(text_val, _):
+                        expect(text_val).to_equal(ml_payload)
+                    case _:
+                        expect("not StringLit").to_equal("StringLit")
+                expect(_slice_ascii_or_utf8(wrapped_src, init.span.start, init.span.end)).to_equal(ml_lit)
+                expect(init.span.line).to_equal(3)
+                expect(init.span.col).to_equal(17)
+            case _:
+                expect("not Val").to_equal("Val")
+
+        # Also extract the multiline string expression alone
+        val lit_start = _find_bytes(wrapped_src, tq)
+        val lit_end = lit_start + ml_lit.byte_len()
+        val expr_res = parse_simple_expression_view_v1(
+            wrapped_snap, source_byte_range_v1(lit_start, lit_end), 0, SourceViewParseModeV1.Strict)
+        expect(expr_res.ok).to_equal(true)
+        val ext_expr = expr_res.expr.unwrap()
+        match ext_expr.kind:
+            case ExprKind.StringLit(text_val, _):
+                expect(text_val).to_equal(ml_payload)
+            case _:
+                expect("not StringLit").to_equal("StringLit")
+        expect(ext_expr.span.start).to_equal(lit_start)
+        expect(ext_expr.span.end).to_equal(lit_end)
+
+    it "never bypasses required core checks even in DiagnosticAnalysis mode":
+        val bad_capture = "var count = 0\nval f = \\x: count = x\n"
+        val snap = source_snapshot_v1("capture_fail.spl", bad_capture, 1)
+        val res = parse_simple_suite_view_v1(
+            snap, source_byte_range_v1(0, bad_capture.byte_len()), 0, SourceViewParseModeV1.DiagnosticAnalysis)
+        expect(res.ok).to_equal(false)
+        expect(res.core_checks_applied.contains("capture_write")).to_equal(true)
+        expect(res.errors.len()).to_be_greater_than(0)
+
+    it "fails closed on malformed syntax, trailing tokens, and bad byte ranges":
+        val broken = "fn ("
+        val snap1 = source_snapshot_v1("broken.spl", broken, 1)
+        val r1 = parse_simple_expression_view_v1(
+            snap1, source_byte_range_v1(0, broken.byte_len()), 0, SourceViewParseModeV1.Strict)
+        expect(r1.ok).to_equal(false)
+
+        val multi = "1 + 2\n3"
+        val snap2 = source_snapshot_v1("multi.spl", multi, 1)
+        val r2 = parse_simple_expression_view_v1(
+            snap2, source_byte_range_v1(0, multi.byte_len()), 0, SourceViewParseModeV1.Strict)
+        expect(r2.ok).to_equal(false)
+        expect(r2.diagnostics[0].code).to_equal("SV-TRAILING")
+
+        val utf8_src = "\"한글\""
+        val snap3 = source_snapshot_v1("utf8.spl", utf8_src, 1)
+        val r3 = parse_simple_expression_view_v1(
+            snap3, source_byte_range_v1(2, utf8_src.byte_len()), 0, SourceViewParseModeV1.Strict)
+        expect(r3.ok).to_equal(false)
+        expect(r3.diagnostics[0].code).to_equal("SV-UTF8")
+
+        val r4 = parse_simple_expression_view_v1(
+            snap3, source_byte_range_v1(-1, 2), 0, SourceViewParseModeV1.Strict)
+        expect(r4.ok).to_equal(false)
+        expect(r4.diagnostics[0].code).to_equal("SV-RANGE")
+
+    it "fails closed on indentation-origin violations":
+        val ob = char_from_code(123)
+        val cb = char_from_code(125)
+        # Case 1: first statement shallower than indentation_origin=4
+        val shallow_src = "fn host():\n    val r = ui" + ob + "\n  val a = 1\n    " + cb + "\n"
+        val marker = "ui" + ob
+        val s1 = _find_bytes(shallow_src, marker) + marker.byte_len()
+        val e1 = _find_bytes(shallow_src, "    " + cb + "\n")
+        val r_shallow = parse_simple_suite_view_v1(
+            source_snapshot_v1("shallow.spl", shallow_src, 1),
+            source_byte_range_v1(s1, e1),
+            4,
+            SourceViewParseModeV1.Strict
+        )
+        expect(r_shallow.ok).to_equal(false)
+        expect(r_shallow.diagnostics[0].code).to_equal("SV-INDENT-ORIGIN")
+
+        # Case 2: dedent mid-suite back to enclosing column (<= indentation_origin)
+        val dedent_src = "fn host():\n    val r = ui" + ob + "\n        val a = 1\n    val bad = 2\n    " + cb + "\n"
+        val s2 = _find_bytes(dedent_src, marker) + marker.byte_len()
+        val e2 = _find_bytes(dedent_src, "    " + cb + "\n")
+        val r_dedent = parse_simple_suite_view_v1(
+            source_snapshot_v1("dedent.spl", dedent_src, 1),
+            source_byte_range_v1(s2, e2),
+            4,
+            SourceViewParseModeV1.Strict
+        )
+        expect(r_dedent.ok).to_equal(false)
+        expect(r_dedent.diagnostics[0].code).to_equal("SV-INDENT-ORIGIN")
+
+        # Case 3: module entry rule with non-zero indentation_origin
+        val r_mod = parse_simple_source_view_v1(
+            source_snapshot_v1("mod.spl", "val x = 1\n", 1),
+            source_byte_range_v1(0, 10),
+            SimpleEntryRuleV1.Module,
+            4,
+            SourceViewParseModeV1.Strict
+        )
+        expect(r_mod.ok).to_equal(false)
+        expect(r_mod.diagnostics[0].code).to_equal("SV-INDENT-ORIGIN")
+
+        # Case 4: slice starting right after '\n' (base_col == 1) with under-indented line 1 in Suite
+        val line1_suite_src = "fn host():\n    val r = ui" + ob + "\n  val a = 1\n" + "        val b = 2\n    " + cb + "\n"
+        val suite_line1_start = _find_bytes(line1_suite_src, "  val a = 1")
+        val suite_line1_end = _find_bytes(line1_suite_src, "    " + cb + "\n")
+        val r_suite_line1 = parse_simple_suite_view_v1(
+            source_snapshot_v1("suite_col1.spl", line1_suite_src, 1),
+            source_byte_range_v1(suite_line1_start, suite_line1_end),
+            4,
+            SourceViewParseModeV1.Strict
+        )
+        expect(r_suite_line1.base_col).to_equal(1)
+        expect(r_suite_line1.ok).to_equal(false)
+        expect(r_suite_line1.diagnostics[0].code).to_equal("SV-INDENT-ORIGIN")
+
+        # Case 5: slice starting right after '\n' (base_col == 1) with under-indented line 1 in Expression
+        val line1_expr_src = "fn host():\n    val r = ui(\n  x + 1\n    )\n"
+        val expr_line1_start = _find_bytes(line1_expr_src, "  x + 1")
+        val expr_line1_end = _find_bytes(line1_expr_src, "    )\n")
+        val r_expr_line1 = parse_simple_expression_view_v1(
+            source_snapshot_v1("expr_col1.spl", line1_expr_src, 1),
+            source_byte_range_v1(expr_line1_start, expr_line1_end),
+            4,
+            SourceViewParseModeV1.Strict
+        )
+        expect(r_expr_line1.base_col).to_equal(1)
+        expect(r_expr_line1.ok).to_equal(false)
+        expect(r_expr_line1.diagnostics[0].code).to_equal("SV-INDENT-ORIGIN")
+
+        # Case 6: slice starting right after '\n' (base_col == 1) with sufficient indentation succeeds
+        val ok_expr_src = "fn host():\n    val r = ui(\n      x + 1\n    )\n"
+        val ok_expr_start = _find_bytes(ok_expr_src, "      x + 1")
+        val ok_expr_end = _find_bytes(ok_expr_src, "    )\n")
+        val r_ok_expr_line1 = parse_simple_expression_view_v1(
+            source_snapshot_v1("expr_col1_ok.spl", ok_expr_src, 1),
+            source_byte_range_v1(ok_expr_start, ok_expr_end),
+            4,
+            SourceViewParseModeV1.Strict
+        )
+        expect(r_ok_expr_line1.base_col).to_equal(1)
+        expect(r_ok_expr_line1.ok).to_equal(true)
