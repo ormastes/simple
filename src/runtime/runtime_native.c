@@ -5213,7 +5213,8 @@ int64_t rt_string_new(const uint8_t* bytes, uint64_t len) {
  * Literal bytes live in rodata: (address, len) is immutable and stable for
  * the process lifetime, so every evaluation of the same literal site can
  * share one boxed string. Callers MUST only pass static literal data. */
-#define RT_LITERAL_INTERN_BUCKETS 65536u
+#define RT_LITERAL_INTERN_INITIAL_BUCKETS 256u
+#define RT_LITERAL_INTERN_MAX_BUCKETS 65536u
 
 typedef struct RtLiteralInternNode {
     const uint8_t* bytes;
@@ -5222,25 +5223,38 @@ typedef struct RtLiteralInternNode {
     struct RtLiteralInternNode* next;
 } RtLiteralInternNode;
 
-static RtLiteralInternNode* rt_literal_intern_table[RT_LITERAL_INTERN_BUCKETS];
+/* Small applications should not commit 512 KiB for an almost empty table.
+ * Grow the flat hash table on misses; all access and publication stays
+ * protected by the existing lock. A failed growth leaves the old table
+ * usable, with no change to string lifetime or insertion semantics. */
+static RtLiteralInternNode* rt_literal_intern_initial[RT_LITERAL_INTERN_INITIAL_BUCKETS];
+static RtLiteralInternNode** rt_literal_intern_table = rt_literal_intern_initial;
+static uint32_t rt_literal_intern_mask = RT_LITERAL_INTERN_INITIAL_BUCKETS - 1u;
+static uint64_t rt_literal_intern_count;
 static atomic_flag rt_literal_intern_lock = ATOMIC_FLAG_INIT;
+
+static inline uint32_t rt_literal_intern_hash(const uint8_t* bytes, uint64_t len) {
+    return (uint32_t)((((uint64_t)(uintptr_t)bytes) * 0x9E3779B97F4A7C15ull ^ len) >> 32);
+}
 
 int64_t rt_string_new_literal(const uint8_t* bytes, uint64_t len) {
     if (len <= 1) {
         /* rt_string_new already returns process-wide cached values here. */
         return rt_string_new(bytes, len);
     }
-    uint64_t h = ((uint64_t)(uintptr_t)bytes) * 0x9E3779B97F4A7C15ull ^ len;
-    uint32_t bucket = (uint32_t)(h >> 32) & (RT_LITERAL_INTERN_BUCKETS - 1u);
+    uint32_t hash = rt_literal_intern_hash(bytes, len);
 
     while (atomic_flag_test_and_set_explicit(&rt_literal_intern_lock, memory_order_acquire)) { }
-    for (RtLiteralInternNode* node = rt_literal_intern_table[bucket]; node; node = node->next) {
+    for (RtLiteralInternNode* node = rt_literal_intern_table[hash & rt_literal_intern_mask]; node; node = node->next) {
         if (node->bytes == bytes && node->len == len) {
             int64_t cached = node->value;
             atomic_flag_clear_explicit(&rt_literal_intern_lock, memory_order_release);
             return cached;
         }
     }
+    uint32_t old_cap = rt_literal_intern_mask + 1u;
+    /* At most 75% load until reaching the original maximum capacity. */
+    int grow = old_cap < RT_LITERAL_INTERN_MAX_BUCKETS && rt_literal_intern_count >= old_cap * 3u / 4u;
     atomic_flag_clear_explicit(&rt_literal_intern_lock, memory_order_release);
 
     int64_t value = rt_string_new_uncached_persistent(bytes, len);
@@ -5254,10 +5268,43 @@ int64_t rt_string_new_literal(const uint8_t* bytes, uint64_t len) {
     node->len = len;
     node->value = value;
 
+    RtLiteralInternNode** fresh = grow ? (RtLiteralInternNode**)rt_observed_calloc_v1(
+        old_cap * 2u, sizeof(RtLiteralInternNode*)) : NULL;
+    RtLiteralInternNode** retired = NULL;
     while (atomic_flag_test_and_set_explicit(&rt_literal_intern_lock, memory_order_acquire)) { }
+    if (fresh && rt_literal_intern_mask + 1u == old_cap) {
+        uint32_t mask = old_cap * 2u - 1u;
+        for (uint32_t i = 0; i < old_cap; ++i) {
+            /* Reverse each old chain, then prepend during rehash to keep
+             * newest-first order (including pre-existing concurrent misses). */
+            RtLiteralInternNode* reversed = NULL;
+            RtLiteralInternNode* entry = rt_literal_intern_table[i];
+            while (entry) {
+                RtLiteralInternNode* next = entry->next;
+                entry->next = reversed;
+                reversed = entry;
+                entry = next;
+            }
+            while (reversed) {
+                entry = reversed;
+                reversed = entry->next;
+                uint32_t bucket = rt_literal_intern_hash(entry->bytes, entry->len) & mask;
+                entry->next = fresh[bucket];
+                fresh[bucket] = entry;
+            }
+        }
+        retired = rt_literal_intern_table;
+        rt_literal_intern_table = fresh;
+        rt_literal_intern_mask = mask;
+        fresh = NULL;
+    }
+    uint32_t bucket = hash & rt_literal_intern_mask;
     node->next = rt_literal_intern_table[bucket];
     rt_literal_intern_table[bucket] = node;
+    ++rt_literal_intern_count;
     atomic_flag_clear_explicit(&rt_literal_intern_lock, memory_order_release);
+    if (retired != rt_literal_intern_initial) free(retired);
+    free(fresh);
     return value;
 }
 
