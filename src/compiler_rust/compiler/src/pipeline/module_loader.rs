@@ -982,6 +982,92 @@ fn module_namespace_marker_name(importer: &str, local: &str, source_owner: &str)
     )
 }
 
+/// In an IMPORTED module, a bare top-level `NAME = value` whose name the module
+/// has not declared, assigned or `use`-imported earlier is an implicit
+/// DECLARATION owned by that module. Rewrite it to a `Let` (ALL_CAPS immutable,
+/// else mutable) on the module's own items, before any import is flattened in,
+/// so the flattener tags it with its owner like a `val`/`var`. Left as an
+/// `Assignment` it ran as a write into the flat namespace and hit whatever
+/// same-named global an earlier-flattened module put there ("cannot assign to
+/// const" in the interpreter, the foreign value on the JIT lane). See
+/// doc/08_tracking/bug/interpreter_bare_module_const_assign_resolves_foreign_const_2026-11-30.md
+fn declare_bare_top_level_assignments(items: &mut [Node]) {
+    let mut bound_names: HashSet<String> = HashSet::new();
+    for item in items.iter() {
+        let target = match item {
+            Node::UseStmt(use_stmt) => Some(&use_stmt.target),
+            Node::ExportUseStmt(export_use) => Some(&export_use.target),
+            _ => None,
+        };
+        if let Some(target) = target {
+            let mut names = Vec::new();
+            requested_import_names(target, &mut names);
+            bound_names.extend(names);
+            collect_import_aliases(target, &mut bound_names);
+        }
+    }
+    for item in items.iter_mut() {
+        let declared = match &*item {
+            Node::Assignment(assign) => match (&assign.op, &assign.target) {
+                (simple_parser::ast::AssignOp::Assign, Expr::Identifier(name)) if !bound_names.contains(name) => {
+                    Some(name.clone())
+                }
+                _ => None,
+            },
+            Node::Let(stmt) => {
+                crate::interpreter::visit_pattern_binding_names(&stmt.pattern, &mut |n| {
+                    bound_names.insert(n.to_string());
+                });
+                None
+            }
+            Node::Const(stmt) => {
+                bound_names.insert(stmt.name.clone());
+                None
+            }
+            Node::Static(stmt) => {
+                bound_names.insert(stmt.name.clone());
+                None
+            }
+            _ => None,
+        };
+        let Some(name) = declared else { continue };
+        let Node::Assignment(assign) = &*item else { continue };
+        let is_all_caps = name.chars().all(|c| c.is_uppercase() || c.is_numeric() || c == '_')
+            && name.chars().any(|c| c.is_alphabetic());
+        let mutability = if is_all_caps {
+            simple_parser::ast::Mutability::Immutable
+        } else {
+            simple_parser::ast::Mutability::Mutable
+        };
+        let declaration = Node::Let(simple_parser::ast::LetStmt {
+            span: assign.span,
+            pattern: simple_parser::ast::Pattern::Identifier(name.clone()),
+            ty: None,
+            value: Some(assign.value.clone()),
+            mutability,
+            storage_class: Default::default(),
+            is_ghost: false,
+            is_suspend: false,
+        });
+        bound_names.insert(name);
+        *item = declaration;
+    }
+}
+
+fn collect_import_aliases(target: &ImportTarget, out: &mut HashSet<String>) {
+    match target {
+        ImportTarget::Aliased { alias, .. } => {
+            out.insert(alias.clone());
+        }
+        ImportTarget::Group(targets) => {
+            for nested in targets {
+                collect_import_aliases(nested, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn strip_flattened_import_nodes(module: Module, module_path: &Path) -> Module {
     let owner_path = normalize_path_key(module_path);
     let owner_name = owner_path.to_string_lossy();
@@ -3137,6 +3223,10 @@ fn load_module_with_imports_internal(
     // lambda assigning an enclosing local used to lose the write silently.
     // Reject it for every loaded module (entry and imports) so the loss is loud.
     reject_captured_local_writes(&module, &path)?;
+
+    if importing_capabilities.is_some() {
+        declare_bare_top_level_assignments(&mut module.items);
+    }
 
     // Display error hints (warnings, etc.) from parser
     display_parser_hints(&parser, &source, &path);
