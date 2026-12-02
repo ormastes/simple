@@ -1,0 +1,772 @@
+"""Pure process supervision state machine and resource-ownership model (plan §6).
+
+This module defines explicit monotonic lifecycle clocks, non-progress stall vs
+livelock detection, single-winner terminal commit, silent-success detection,
+cleanup verification admission, and incident projection. Pure: zero host I/O,
+clock calls, or FFI.
+"""
+
+use std.common.incident.model_v1.{
+    INCIDENT_SCHEMA_VERSION_V1,
+    IncidentCategory, IncidentComponentV1, IncidentEvidenceQuality,
+    IncidentIdV1, IncidentMicrosV1, IncidentRecordV1, IncidentRuleV1,
+    IncidentSeverity, IncidentStatus, OccurrenceIdV1
+}
+use std.common.incident.fingerprint_v1.{
+    INCIDENT_FINGERPRINT_VERSION_V1, incident_fingerprint_v1
+}
+
+pub struct SupervisorMicrosV1:
+    value: i64
+
+pub struct SupervisorCountV1:
+    value: i64
+
+pub struct SupervisorExitCodeV1:
+    value: i64
+
+pub enum SupervisorStateV1:
+    Starting
+    Ready
+    Running
+    Waiting
+    Suspect
+    Cancelling
+    Terminating
+    Collecting
+    Finalized
+
+pub enum SupervisorFaultKindV1:
+    None
+    StartupTimeout
+    WallTimeout
+    DeadlockStall
+    Livelock
+    CrashAbort
+    UnexpectedDeath
+    SilentSuccess
+    CleanupFailure
+    UserCancellation
+
+pub enum SupervisorTerminalWinnerV1:
+    None
+    NormalResponse
+    Cancellation
+    Fault
+
+pub enum SupervisorCleanupStatusV1:
+    Verified
+    Pending
+    Failed
+    Unsupported
+
+pub enum SupervisorOutputRequirementV1:
+    Optional
+    RequiredNonEmpty
+
+pub enum SupervisorWaitKindV1:
+    Active
+    DeclaredWait
+    IdleSession
+
+pub struct SupervisorPolicyV1:
+    launch_budget_us: SupervisorMicrosV1
+    queue_budget_us: SupervisorMicrosV1
+    execution_budget_us: SupervisorMicrosV1
+    shutdown_reap_budget_us: SupervisorMicrosV1
+    stall_budget_us: SupervisorMicrosV1
+    output_requirement: SupervisorOutputRequirementV1
+
+pub struct SupervisorProgressV1:
+    work_units: SupervisorCountV1
+    stage: text
+    last_progress_us: SupervisorMicrosV1
+    last_heartbeat_us: SupervisorMicrosV1
+
+pub struct SupervisorCleanupReceiptV1:
+    status: SupervisorCleanupStatusV1
+    remaining_children: SupervisorCountV1
+    note: text
+
+pub struct SupervisorAttemptV1:
+    execution_id: text
+    attempt_id: text
+    parent_execution_id: text
+    state: SupervisorStateV1
+    fault: SupervisorFaultKindV1
+    outcome_committed: SupervisorTerminalWinnerV1
+    policy: SupervisorPolicyV1
+    started_us: SupervisorMicrosV1
+    ready_us: SupervisorMicrosV1
+    work_started_us: SupervisorMicrosV1
+    state_entered_us: SupervisorMicrosV1
+    last_tick_us: SupervisorMicrosV1
+    progress: SupervisorProgressV1
+    diagnostic_note: text
+    committed_exit_code: SupervisorExitCodeV1
+    committed_cleanup: SupervisorCleanupReceiptV1
+    committed_finalized_us: SupervisorMicrosV1
+    committed_elapsed_us: SupervisorMicrosV1
+
+pub struct SupervisorOutcomeV1:
+    attempt: SupervisorAttemptV1
+    winner: SupervisorTerminalWinnerV1
+    fault: SupervisorFaultKindV1
+    exit_code: SupervisorExitCodeV1
+    cleanup: SupervisorCleanupReceiptV1
+    finalized_us: SupervisorMicrosV1
+    elapsed_us: SupervisorMicrosV1
+    note: text
+
+fn _nonneg_i64(v: i64) -> i64:
+    if v < 0: 0 else: v
+
+fn _max_i64(a: i64, b: i64) -> i64:
+    if a >= b: a else: b
+
+fn _is_terminal_or_teardown(state: SupervisorStateV1) -> bool:
+    state == SupervisorStateV1.Cancelling or
+        state == SupervisorStateV1.Terminating or
+        state == SupervisorStateV1.Collecting or
+        state == SupervisorStateV1.Finalized
+
+fn _append_note(existing: text, addition: text) -> text:
+    if addition == "":
+        return existing
+    if existing == "":
+        return addition
+    existing + "; " + addition
+
+fn _winner_label(w: SupervisorTerminalWinnerV1) -> text:
+    match w:
+        case SupervisorTerminalWinnerV1.None: "none"
+        case SupervisorTerminalWinnerV1.NormalResponse: "normal_response"
+        case SupervisorTerminalWinnerV1.Cancellation: "cancellation"
+        case SupervisorTerminalWinnerV1.Fault: "fault"
+
+fn _fault_label(f: SupervisorFaultKindV1) -> text:
+    match f:
+        case SupervisorFaultKindV1.None: "none"
+        case SupervisorFaultKindV1.StartupTimeout: "startup_timeout"
+        case SupervisorFaultKindV1.WallTimeout: "wall_timeout"
+        case SupervisorFaultKindV1.DeadlockStall: "deadlock_stall"
+        case SupervisorFaultKindV1.Livelock: "livelock"
+        case SupervisorFaultKindV1.CrashAbort: "crash_abort"
+        case SupervisorFaultKindV1.UnexpectedDeath: "unexpected_death"
+        case SupervisorFaultKindV1.SilentSuccess: "silent_success"
+        case SupervisorFaultKindV1.CleanupFailure: "cleanup_failure"
+        case SupervisorFaultKindV1.UserCancellation: "user_cancellation"
+
+fn _safe_id_stem(raw: text, fallback: text) -> text:
+    val allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-"
+    var out = ""
+    for ch in raw.chars():
+        if out.byte_len() >= 96:
+            break
+        if allowed.contains(ch):
+            out = out + ch
+        else:
+            out = out + "_"
+    if out == "" or out == "." or out == "..":
+        return fallback
+    out
+
+fn _bound_text(raw: text, max_bytes: i64) -> text:
+    if raw.byte_len() <= max_bytes:
+        return raw
+    raw.substring(0, max_bytes)
+
+fn _fault_to_category(fault: SupervisorFaultKindV1) -> IncidentCategory:
+    match fault:
+        case SupervisorFaultKindV1.StartupTimeout: IncidentCategory.Timeout
+        case SupervisorFaultKindV1.WallTimeout: IncidentCategory.Timeout
+        case SupervisorFaultKindV1.DeadlockStall: IncidentCategory.Deadlock
+        case SupervisorFaultKindV1.Livelock: IncidentCategory.Livelock
+        case SupervisorFaultKindV1.CrashAbort: IncidentCategory.Crash
+        case SupervisorFaultKindV1.UnexpectedDeath: IncidentCategory.UnexpectedDeath
+        case SupervisorFaultKindV1.SilentSuccess: IncidentCategory.SilentSuccess
+        case SupervisorFaultKindV1.CleanupFailure: IncidentCategory.ResourceLeak
+        case SupervisorFaultKindV1.UserCancellation: IncidentCategory.Other
+        case SupervisorFaultKindV1.None: IncidentCategory.WatchdogFault
+
+fn _fault_to_severity(fault: SupervisorFaultKindV1) -> IncidentSeverity:
+    match fault:
+        case SupervisorFaultKindV1.CrashAbort: IncidentSeverity.Critical
+        case SupervisorFaultKindV1.CleanupFailure: IncidentSeverity.Critical
+        case SupervisorFaultKindV1.UnexpectedDeath: IncidentSeverity.Critical
+        case SupervisorFaultKindV1.StartupTimeout: IncidentSeverity.High
+        case SupervisorFaultKindV1.WallTimeout: IncidentSeverity.High
+        case SupervisorFaultKindV1.DeadlockStall: IncidentSeverity.High
+        case SupervisorFaultKindV1.Livelock: IncidentSeverity.High
+        case SupervisorFaultKindV1.SilentSuccess: IncidentSeverity.High
+        case SupervisorFaultKindV1.UserCancellation: IncidentSeverity.Info
+        case SupervisorFaultKindV1.None: IncidentSeverity.Medium
+
+fn _with_state(
+    attempt: SupervisorAttemptV1,
+    state: SupervisorStateV1,
+    fault: SupervisorFaultKindV1,
+    state_entered_us: i64,
+    last_tick_us: i64,
+    progress: SupervisorProgressV1,
+    note: text
+) -> SupervisorAttemptV1:
+    SupervisorAttemptV1(
+        execution_id: attempt.execution_id,
+        attempt_id: attempt.attempt_id,
+        parent_execution_id: attempt.parent_execution_id,
+        state: state,
+        fault: fault,
+        outcome_committed: attempt.outcome_committed,
+        policy: attempt.policy,
+        started_us: attempt.started_us,
+        ready_us: attempt.ready_us,
+        work_started_us: attempt.work_started_us,
+        state_entered_us: SupervisorMicrosV1(value: state_entered_us),
+        last_tick_us: SupervisorMicrosV1(value: last_tick_us),
+        progress: progress,
+        diagnostic_note: note,
+        committed_exit_code: attempt.committed_exit_code,
+        committed_cleanup: attempt.committed_cleanup,
+        committed_finalized_us: attempt.committed_finalized_us,
+        committed_elapsed_us: attempt.committed_elapsed_us
+    )
+
+pub fn supervisor_default_policy_v1() -> SupervisorPolicyV1:
+    """Return bounded default monotonic clocks for process supervision."""
+    SupervisorPolicyV1(
+        launch_budget_us: SupervisorMicrosV1(value: 5000000),
+        queue_budget_us: SupervisorMicrosV1(value: 5000000),
+        execution_budget_us: SupervisorMicrosV1(value: 30000000),
+        shutdown_reap_budget_us: SupervisorMicrosV1(value: 2000000),
+        stall_budget_us: SupervisorMicrosV1(value: 10000000),
+        output_requirement: SupervisorOutputRequirementV1.Optional
+    )
+
+pub fn supervisor_child_budget_v1(
+    parent_remaining: SupervisorMicrosV1,
+    requested: SupervisorMicrosV1
+) -> SupervisorMicrosV1:
+    """Clamp child budget to min(parent_remaining, requested), non-negative."""
+    if parent_remaining.value <= 0 or requested.value <= 0:
+        return SupervisorMicrosV1(value: 0)
+    val clamped = if parent_remaining.value < requested.value:
+        parent_remaining.value
+    else:
+        requested.value
+    SupervisorMicrosV1(value: clamped)
+
+pub fn supervisor_init_v1(
+    execution_id: text,
+    attempt_id: text,
+    parent_execution_id: text,
+    policy: SupervisorPolicyV1,
+    started_us: SupervisorMicrosV1
+) -> SupervisorAttemptV1:
+    """Create a fresh supervision attempt in the Starting state."""
+    val s = _nonneg_i64(started_us.value)
+    val start_ts = SupervisorMicrosV1(value: s)
+    SupervisorAttemptV1(
+        execution_id: execution_id,
+        attempt_id: attempt_id,
+        parent_execution_id: parent_execution_id,
+        state: SupervisorStateV1.Starting,
+        fault: SupervisorFaultKindV1.None,
+        outcome_committed: SupervisorTerminalWinnerV1.None,
+        policy: policy,
+        started_us: start_ts,
+        ready_us: start_ts,
+        work_started_us: start_ts,
+        state_entered_us: start_ts,
+        last_tick_us: start_ts,
+        progress: SupervisorProgressV1(
+            work_units: SupervisorCountV1(value: 0),
+            stage: "starting",
+            last_progress_us: start_ts,
+            last_heartbeat_us: start_ts
+        ),
+        diagnostic_note: "",
+        committed_exit_code: SupervisorExitCodeV1(value: 0),
+        committed_cleanup: SupervisorCleanupReceiptV1(
+            status: SupervisorCleanupStatusV1.Pending,
+            remaining_children: SupervisorCountV1(value: 0),
+            note: ""
+        ),
+        committed_finalized_us: start_ts,
+        committed_elapsed_us: SupervisorMicrosV1(value: 0)
+    )
+
+pub fn supervisor_mark_ready_v1(
+    attempt: SupervisorAttemptV1,
+    now_us: SupervisorMicrosV1
+) -> SupervisorAttemptV1:
+    """Transition Starting -> Ready unless already committed or past Starting."""
+    if attempt.outcome_committed != SupervisorTerminalWinnerV1.None:
+        return attempt
+    if attempt.state != SupervisorStateV1.Starting:
+        return attempt
+    val t = _max_i64(attempt.last_tick_us.value, _nonneg_i64(now_us.value))
+    val ts = SupervisorMicrosV1(value: t)
+    SupervisorAttemptV1(
+        execution_id: attempt.execution_id,
+        attempt_id: attempt.attempt_id,
+        parent_execution_id: attempt.parent_execution_id,
+        state: SupervisorStateV1.Ready,
+        fault: attempt.fault,
+        outcome_committed: attempt.outcome_committed,
+        policy: attempt.policy,
+        started_us: attempt.started_us,
+        ready_us: ts,
+        work_started_us: attempt.work_started_us,
+        state_entered_us: ts,
+        last_tick_us: ts,
+        progress: SupervisorProgressV1(
+            work_units: attempt.progress.work_units,
+            stage: "ready",
+            last_progress_us: ts,
+            last_heartbeat_us: attempt.progress.last_heartbeat_us
+        ),
+        diagnostic_note: attempt.diagnostic_note,
+        committed_exit_code: attempt.committed_exit_code,
+        committed_cleanup: attempt.committed_cleanup,
+        committed_finalized_us: attempt.committed_finalized_us,
+        committed_elapsed_us: attempt.committed_elapsed_us
+    )
+
+pub fn supervisor_start_work_v1(
+    attempt: SupervisorAttemptV1,
+    stage: text,
+    now_us: SupervisorMicrosV1
+) -> SupervisorAttemptV1:
+    """Transition Starting|Ready -> Running and initialize work/progress clocks."""
+    if attempt.outcome_committed != SupervisorTerminalWinnerV1.None:
+        return attempt
+    if attempt.state != SupervisorStateV1.Starting and attempt.state != SupervisorStateV1.Ready:
+        return attempt
+    val t = _max_i64(attempt.last_tick_us.value, _nonneg_i64(now_us.value))
+    val ts = SupervisorMicrosV1(value: t)
+    val clean_stage = stage.trim()
+    val next_stage = if clean_stage == "": "running" else: clean_stage
+    SupervisorAttemptV1(
+        execution_id: attempt.execution_id,
+        attempt_id: attempt.attempt_id,
+        parent_execution_id: attempt.parent_execution_id,
+        state: SupervisorStateV1.Running,
+        fault: SupervisorFaultKindV1.None,
+        outcome_committed: attempt.outcome_committed,
+        policy: attempt.policy,
+        started_us: attempt.started_us,
+        ready_us: attempt.ready_us,
+        work_started_us: ts,
+        state_entered_us: ts,
+        last_tick_us: ts,
+        progress: SupervisorProgressV1(
+            work_units: attempt.progress.work_units,
+            stage: next_stage,
+            last_progress_us: ts,
+            last_heartbeat_us: ts
+        ),
+        diagnostic_note: attempt.diagnostic_note,
+        committed_exit_code: attempt.committed_exit_code,
+        committed_cleanup: attempt.committed_cleanup,
+        committed_finalized_us: attempt.committed_finalized_us,
+        committed_elapsed_us: attempt.committed_elapsed_us
+    )
+
+pub fn supervisor_enter_waiting_v1(
+    attempt: SupervisorAttemptV1,
+    stage: text,
+    now_us: SupervisorMicrosV1
+) -> SupervisorAttemptV1:
+    """Transition Running -> Waiting for a declared wait (never trips stall)."""
+    if attempt.outcome_committed != SupervisorTerminalWinnerV1.None:
+        return attempt
+    if attempt.state != SupervisorStateV1.Running:
+        return attempt
+    val t = _max_i64(attempt.last_tick_us.value, _nonneg_i64(now_us.value))
+    val ts = SupervisorMicrosV1(value: t)
+    val clean_stage = stage.trim()
+    val next_stage = if clean_stage == "": attempt.progress.stage else: clean_stage
+    val next_prog = SupervisorProgressV1(
+        work_units: attempt.progress.work_units,
+        stage: next_stage,
+        last_progress_us: ts,
+        last_heartbeat_us: attempt.progress.last_heartbeat_us
+    )
+    _with_state(attempt, SupervisorStateV1.Waiting, attempt.fault, t, t, next_prog, attempt.diagnostic_note)
+
+pub fn supervisor_record_heartbeat_v1(
+    attempt: SupervisorAttemptV1,
+    now_us: SupervisorMicrosV1
+) -> SupervisorAttemptV1:
+    """Record a liveness heartbeat ONLY; heartbeats never count as progress."""
+    if attempt.outcome_committed != SupervisorTerminalWinnerV1.None:
+        return attempt
+    if attempt.state == SupervisorStateV1.Finalized:
+        return attempt
+    val t = _max_i64(attempt.progress.last_heartbeat_us.value, _nonneg_i64(now_us.value))
+    val next_prog = SupervisorProgressV1(
+        work_units: attempt.progress.work_units,
+        stage: attempt.progress.stage,
+        last_progress_us: attempt.progress.last_progress_us,
+        last_heartbeat_us: SupervisorMicrosV1(value: t)
+    )
+    SupervisorAttemptV1(
+        execution_id: attempt.execution_id,
+        attempt_id: attempt.attempt_id,
+        parent_execution_id: attempt.parent_execution_id,
+        state: attempt.state,
+        fault: attempt.fault,
+        outcome_committed: attempt.outcome_committed,
+        policy: attempt.policy,
+        started_us: attempt.started_us,
+        ready_us: attempt.ready_us,
+        work_started_us: attempt.work_started_us,
+        state_entered_us: attempt.state_entered_us,
+        last_tick_us: attempt.last_tick_us,
+        progress: next_prog,
+        diagnostic_note: attempt.diagnostic_note,
+        committed_exit_code: attempt.committed_exit_code,
+        committed_cleanup: attempt.committed_cleanup,
+        committed_finalized_us: attempt.committed_finalized_us,
+        committed_elapsed_us: attempt.committed_elapsed_us
+    )
+
+pub fn supervisor_record_progress_v1(
+    attempt: SupervisorAttemptV1,
+    delta_units: SupervisorCountV1,
+    stage: text,
+    now_us: SupervisorMicrosV1
+) -> SupervisorAttemptV1:
+    """Record positive work units or stage change; clears Suspect -> Running."""
+    if attempt.outcome_committed != SupervisorTerminalWinnerV1.None:
+        return attempt
+    if _is_terminal_or_teardown(attempt.state):
+        return attempt
+    if attempt.state == SupervisorStateV1.Starting or attempt.state == SupervisorStateV1.Ready:
+        return attempt
+    val clean_stage = stage.trim()
+    val has_units = delta_units.value > 0
+    val stage_changed = clean_stage != "" and clean_stage != attempt.progress.stage
+    if not has_units and not stage_changed:
+        return attempt
+    val t = _max_i64(attempt.progress.last_progress_us.value, _nonneg_i64(now_us.value))
+    val next_tick = _max_i64(attempt.last_tick_us.value, t)
+    val next_units = attempt.progress.work_units.value + (if has_units: delta_units.value else: 0)
+    val next_stage = if clean_stage != "": clean_stage else: attempt.progress.stage
+    val next_prog = SupervisorProgressV1(
+        work_units: SupervisorCountV1(value: next_units),
+        stage: next_stage,
+        last_progress_us: SupervisorMicrosV1(value: t),
+        last_heartbeat_us: attempt.progress.last_heartbeat_us
+    )
+    var next_state = attempt.state
+    var next_fault = attempt.fault
+    var next_entered = attempt.state_entered_us.value
+    if attempt.state == SupervisorStateV1.Suspect or attempt.state == SupervisorStateV1.Waiting:
+        next_state = SupervisorStateV1.Running
+        next_entered = t
+        if attempt.fault == SupervisorFaultKindV1.Livelock or attempt.fault == SupervisorFaultKindV1.DeadlockStall:
+            next_fault = SupervisorFaultKindV1.None
+    _with_state(attempt, next_state, next_fault, next_entered, next_tick, next_prog, attempt.diagnostic_note)
+
+pub fn supervisor_tick_v1(
+    attempt: SupervisorAttemptV1,
+    now_us: SupervisorMicrosV1,
+    cpu_active: SupervisorWaitKindV1
+) -> SupervisorAttemptV1:
+    """Advance supervision state deterministically against monotonic budgets."""
+    if attempt.outcome_committed != SupervisorTerminalWinnerV1.None:
+        return attempt
+    if attempt.state == SupervisorStateV1.Collecting or attempt.state == SupervisorStateV1.Finalized:
+        return attempt
+    val t = _max_i64(attempt.last_tick_us.value, _nonneg_i64(now_us.value))
+
+    # Idle stdio sessions waiting for the next request never stall or time out.
+    if attempt.state == SupervisorStateV1.Ready:
+        return _with_state(
+            attempt, SupervisorStateV1.Ready, attempt.fault,
+            attempt.state_entered_us.value, t, attempt.progress, attempt.diagnostic_note
+        )
+
+    if attempt.state == SupervisorStateV1.Starting:
+        val launch_budget = attempt.policy.launch_budget_us.value
+        if launch_budget > 0 and t - attempt.started_us.value > launch_budget:
+            val note = _append_note(attempt.diagnostic_note, "startup_timeout")
+            return _with_state(
+                attempt, SupervisorStateV1.Cancelling, SupervisorFaultKindV1.StartupTimeout,
+                t, t, attempt.progress, note
+            )
+        return _with_state(
+            attempt, SupervisorStateV1.Starting, attempt.fault,
+            attempt.state_entered_us.value, t, attempt.progress, attempt.diagnostic_note
+        )
+
+    if attempt.state == SupervisorStateV1.Cancelling:
+        val grace = _nonneg_i64(attempt.policy.shutdown_reap_budget_us.value)
+        if t - attempt.state_entered_us.value > grace:
+            val note = _append_note(attempt.diagnostic_note, "reap_grace_expired")
+            return _with_state(
+                attempt, SupervisorStateV1.Terminating, attempt.fault,
+                t, t, attempt.progress, note
+            )
+        return _with_state(
+            attempt, SupervisorStateV1.Cancelling, attempt.fault,
+            attempt.state_entered_us.value, t, attempt.progress, attempt.diagnostic_note
+        )
+
+    if attempt.state == SupervisorStateV1.Terminating:
+        return _with_state(
+            attempt, SupervisorStateV1.Terminating, attempt.fault,
+            attempt.state_entered_us.value, t, attempt.progress, attempt.diagnostic_note
+        )
+
+    # Running | Waiting | Suspect: wall-clock execution budget applies to all active phases.
+    val exec_budget = attempt.policy.execution_budget_us.value
+    if exec_budget > 0 and t - attempt.work_started_us.value > exec_budget:
+        val note = _append_note(attempt.diagnostic_note, "wall_timeout")
+        return _with_state(
+            attempt, SupervisorStateV1.Cancelling, SupervisorFaultKindV1.WallTimeout,
+            t, t, attempt.progress, note
+        )
+
+    if attempt.state == SupervisorStateV1.Waiting:
+        return _with_state(
+            attempt, SupervisorStateV1.Waiting, attempt.fault,
+            attempt.state_entered_us.value, t, attempt.progress, attempt.diagnostic_note
+        )
+
+    val stall_budget = attempt.policy.stall_budget_us.value
+    val since_progress = t - attempt.progress.last_progress_us.value
+
+    if attempt.state == SupervisorStateV1.Running:
+        if stall_budget > 0 and since_progress > stall_budget:
+            val heartbeat_active = attempt.progress.last_heartbeat_us.value > attempt.progress.last_progress_us.value
+            val is_livelock = heartbeat_active or (cpu_active == SupervisorWaitKindV1.Active)
+            val stall_fault = if is_livelock:
+                SupervisorFaultKindV1.Livelock
+            else:
+                SupervisorFaultKindV1.DeadlockStall
+            val note = _append_note(attempt.diagnostic_note, "suspect_" + _fault_label(stall_fault))
+            return _with_state(
+                attempt, SupervisorStateV1.Suspect, stall_fault,
+                t, t, attempt.progress, note
+            )
+        return _with_state(
+            attempt, SupervisorStateV1.Running, attempt.fault,
+            attempt.state_entered_us.value, t, attempt.progress, attempt.diagnostic_note
+        )
+
+    if attempt.state == SupervisorStateV1.Suspect:
+        val grace_half = _nonneg_i64(attempt.policy.shutdown_reap_budget_us.value) / 2
+        if stall_budget > 0 and since_progress > stall_budget and (since_progress - stall_budget) > grace_half:
+            val note = _append_note(attempt.diagnostic_note, "stall_escalated_to_cancelling")
+            return _with_state(
+                attempt, SupervisorStateV1.Cancelling, attempt.fault,
+                t, t, attempt.progress, note
+            )
+        return _with_state(
+            attempt, SupervisorStateV1.Suspect, attempt.fault,
+            attempt.state_entered_us.value, t, attempt.progress, attempt.diagnostic_note
+        )
+
+    attempt
+
+pub fn supervisor_commit_terminal_v1(
+    attempt: SupervisorAttemptV1,
+    candidate_winner: SupervisorTerminalWinnerV1,
+    fault: SupervisorFaultKindV1,
+    exit_code: SupervisorExitCodeV1,
+    has_required_output: SupervisorOutputRequirementV1,
+    cleanup: SupervisorCleanupReceiptV1,
+    now_us: SupervisorMicrosV1
+) -> SupervisorOutcomeV1:
+    """Atomically commit a single terminal winner, enforcing output & cleanup gates."""
+    val t = _max_i64(attempt.last_tick_us.value, _nonneg_i64(now_us.value))
+    val elapsed = _nonneg_i64(t - attempt.started_us.value)
+
+    if attempt.outcome_committed != SupervisorTerminalWinnerV1.None:
+        val late_note = "late_completion_ignored:winner=" + _winner_label(candidate_winner) + ",fault=" + _fault_label(fault)
+        val merged_note = _append_note(attempt.diagnostic_note, late_note)
+        val preserved = _with_state(
+            attempt, SupervisorStateV1.Finalized, attempt.fault,
+            attempt.state_entered_us.value, t, attempt.progress, merged_note
+        )
+        return SupervisorOutcomeV1(
+            attempt: preserved,
+            winner: attempt.outcome_committed,
+            fault: attempt.fault,
+            exit_code: attempt.committed_exit_code,
+            cleanup: attempt.committed_cleanup,
+            finalized_us: attempt.committed_finalized_us,
+            elapsed_us: attempt.committed_elapsed_us,
+            note: merged_note
+        )
+
+    var winner = candidate_winner
+    var effective_fault = fault
+    var note = attempt.diagnostic_note
+
+    if winner == SupervisorTerminalWinnerV1.None:
+        if effective_fault != SupervisorFaultKindV1.None:
+            winner = SupervisorTerminalWinnerV1.Fault
+        elif attempt.fault != SupervisorFaultKindV1.None:
+            winner = SupervisorTerminalWinnerV1.Fault
+            effective_fault = attempt.fault
+        elif exit_code.value != 0:
+            winner = SupervisorTerminalWinnerV1.Fault
+            effective_fault = SupervisorFaultKindV1.UnexpectedDeath
+        else:
+            winner = SupervisorTerminalWinnerV1.NormalResponse
+
+    if winner == SupervisorTerminalWinnerV1.NormalResponse:
+        if effective_fault != SupervisorFaultKindV1.None:
+            winner = SupervisorTerminalWinnerV1.Fault
+        elif attempt.fault != SupervisorFaultKindV1.None:
+            winner = SupervisorTerminalWinnerV1.Fault
+            effective_fault = attempt.fault
+        elif exit_code.value != 0:
+            winner = SupervisorTerminalWinnerV1.Fault
+            effective_fault = if exit_code.value < 0: SupervisorFaultKindV1.UnexpectedDeath else: SupervisorFaultKindV1.CrashAbort
+
+    if winner == SupervisorTerminalWinnerV1.Fault and effective_fault == SupervisorFaultKindV1.None:
+        if attempt.fault != SupervisorFaultKindV1.None:
+            effective_fault = attempt.fault
+        elif exit_code.value < 0:
+            effective_fault = SupervisorFaultKindV1.UnexpectedDeath
+        else:
+            effective_fault = SupervisorFaultKindV1.CrashAbort
+
+    if exit_code.value == 0 and
+            winner == SupervisorTerminalWinnerV1.NormalResponse and
+            attempt.policy.output_requirement == SupervisorOutputRequirementV1.RequiredNonEmpty and
+            has_required_output == SupervisorOutputRequirementV1.Optional:
+        winner = SupervisorTerminalWinnerV1.Fault
+        effective_fault = SupervisorFaultKindV1.SilentSuccess
+        note = _append_note(note, "silent_success:required_output_missing")
+
+    if cleanup.status == SupervisorCleanupStatusV1.Failed or cleanup.remaining_children.value > 0:
+        winner = SupervisorTerminalWinnerV1.Fault
+        effective_fault = SupervisorFaultKindV1.CleanupFailure
+        note = _append_note(note, "cleanup_failure:remaining_children=" + str(cleanup.remaining_children.value))
+
+    if cleanup.note != "":
+        note = _append_note(note, cleanup.note)
+
+    val finalized_ts = SupervisorMicrosV1(value: t)
+    val elapsed_ts = SupervisorMicrosV1(value: elapsed)
+    val finalized_attempt = SupervisorAttemptV1(
+        execution_id: attempt.execution_id,
+        attempt_id: attempt.attempt_id,
+        parent_execution_id: attempt.parent_execution_id,
+        state: SupervisorStateV1.Finalized,
+        fault: effective_fault,
+        outcome_committed: winner,
+        policy: attempt.policy,
+        started_us: attempt.started_us,
+        ready_us: attempt.ready_us,
+        work_started_us: attempt.work_started_us,
+        state_entered_us: finalized_ts,
+        last_tick_us: finalized_ts,
+        progress: attempt.progress,
+        diagnostic_note: note,
+        committed_exit_code: exit_code,
+        committed_cleanup: cleanup,
+        committed_finalized_us: finalized_ts,
+        committed_elapsed_us: elapsed_ts
+    )
+    SupervisorOutcomeV1(
+        attempt: finalized_attempt,
+        winner: winner,
+        fault: effective_fault,
+        exit_code: exit_code,
+        cleanup: cleanup,
+        finalized_us: finalized_ts,
+        elapsed_us: elapsed_ts,
+        note: note
+    )
+
+pub fn supervisor_to_incident_v1(
+    attempt: SupervisorAttemptV1,
+    outcome: SupervisorOutcomeV1,
+    build_id: text,
+    component: text,
+    rule: text
+) -> IncidentRecordV1?:
+    """Project an abnormal supervisor outcome into an IncidentRecordV1."""
+    if outcome.winner == SupervisorTerminalWinnerV1.NormalResponse and outcome.fault == SupervisorFaultKindV1.None:
+        return None
+    if outcome.fault == SupervisorFaultKindV1.UserCancellation:
+        return None
+
+    val comp_name = if component.trim() == "": "process.supervisor" else: component.trim()
+    val rule_name = if rule.trim() == "": "SUP-01" else: rule.trim()
+    val comp_v1 = IncidentComponentV1(value: _bound_text(comp_name, 256))
+    val rule_v1 = IncidentRuleV1(value: _bound_text(rule_name, 256))
+    val category = _fault_to_category(outcome.fault)
+    val severity = _fault_to_severity(outcome.fault)
+    val stage = if attempt.progress.stage == "": "unknown" else: _bound_text(attempt.progress.stage, 256)
+    val exit_reason = _fault_label(outcome.fault)
+    val summary_raw = "supervisor " + exit_reason + " winner=" + _winner_label(outcome.winner) +
+        " exit_code=" + str(outcome.exit_code.value) +
+        (if outcome.note != "": " note=" + outcome.note else: "")
+    val summary = _bound_text(summary_raw, 960)
+    val frames: [text] = [
+        "supervisor_state=" + _winner_label(outcome.winner),
+        "stage=" + stage,
+        "fault=" + exit_reason
+    ]
+    val fp = incident_fingerprint_v1(category, comp_v1, rule_v1, stage, summary, frames)
+    val exec_stem = _safe_id_stem(attempt.execution_id, "exec")
+    val att_stem = _safe_id_stem(attempt.attempt_id, "att")
+    val occ_stem = _bound_text("occ-" + exec_stem + "-" + att_stem, 120)
+    val inc_stem = _bound_text("inc-" + exec_stem, 120)
+    val quality = if outcome.cleanup.status == SupervisorCleanupStatusV1.Verified:
+        IncidentEvidenceQuality.Complete
+    else:
+        IncidentEvidenceQuality.Partial
+    val events: [text] = [
+        "started_us=" + str(attempt.started_us.value),
+        "finalized_us=" + str(outcome.finalized_us.value),
+        "work_units=" + str(attempt.progress.work_units.value)
+    ]
+
+    Some(IncidentRecordV1(
+        schema_version: INCIDENT_SCHEMA_VERSION_V1,
+        incident_id: IncidentIdV1(value: inc_stem),
+        occurrence_id: OccurrenceIdV1(value: occ_stem),
+        fingerprint: fp,
+        fingerprint_version: INCIDENT_FINGERPRINT_VERSION_V1,
+        build_id: _bound_text(build_id, 256),
+        source_revision: "",
+        target_triple: "",
+        runtime_family: "nogc_sync_mut",
+        requested_engine: "supervised",
+        actual_engine: "supervised",
+        provider: "supervisor_v1",
+        component: comp_v1,
+        rule: rule_v1,
+        category: category,
+        severity: severity,
+        status: IncidentStatus.Observed,
+        evidence_quality: quality,
+        observed_at: "",
+        monotonic_elapsed_us: IncidentMicrosV1(value: _nonneg_i64(outcome.elapsed_us.value)),
+        exit_reason: exit_reason,
+        last_stage: stage,
+        summary: summary,
+        normalized_frames: frames,
+        event_tail: events,
+        bug_id: ""
+    ))
+
+export SupervisorMicrosV1, SupervisorCountV1, SupervisorExitCodeV1
+export SupervisorStateV1, SupervisorFaultKindV1, SupervisorTerminalWinnerV1
+export SupervisorCleanupStatusV1, SupervisorOutputRequirementV1, SupervisorWaitKindV1
+export SupervisorPolicyV1, SupervisorProgressV1, SupervisorCleanupReceiptV1
+export SupervisorAttemptV1, SupervisorOutcomeV1
+export supervisor_default_policy_v1, supervisor_child_budget_v1
+export supervisor_init_v1, supervisor_mark_ready_v1, supervisor_start_work_v1
+export supervisor_enter_waiting_v1, supervisor_record_heartbeat_v1
+export supervisor_record_progress_v1, supervisor_tick_v1
+export supervisor_commit_terminal_v1, supervisor_to_incident_v1

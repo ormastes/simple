@@ -1,0 +1,451 @@
+#!/bin/sh
+set -eu
+
+MCP_BIN="${MCP_SERVER:-bin/simple_mcp_server}"
+LSP_BIN="${LSP_MCP_SERVER:-bin/simple_lsp_mcp_server}"
+SESSIONS="${MCP_LSP_ENDURANCE_SESSIONS:-5}"
+REQUESTS="${MCP_LSP_ENDURANCE_REQUESTS:-10}"
+STARTUP_MAX_MS="${MCP_LSP_ENDURANCE_STARTUP_MAX_MS:-1000}"
+REQ_P95_MAX_MS="${MCP_LSP_ENDURANCE_REQ_P95_MAX_MS:-200}"
+RSS_MAX_KIB="${MCP_LSP_ENDURANCE_RSS_MAX_KIB:-1048576}"
+
+usage() {
+    cat <<'EOF'
+Usage: check-mcp-lsp-endurance.shs [options]
+
+Options:
+  --mcp-bin <path>          MCP server binary/wrapper (default: bin/simple_mcp_server)
+  --lsp-bin <path>          LSP MCP server binary/wrapper (default: bin/simple_lsp_mcp_server)
+  --sessions <n>            Sequential sessions per server (default: 5)
+  --requests <m>            Requests per session (default: 10)
+  --startup-max-ms <ms>     Max allowed initialize latency in ms (default: 1000)
+  --req-p95-max-ms <ms>     Max allowed request p95 latency in ms (default: 200)
+  --rss-max-kib <kib>       Max allowed VmRSS in KiB (default: 1048576)
+  --help                    Show this help message
+EOF
+}
+
+require_pos_int() {
+    _flag=$1
+    _val=$2
+    case "$_val" in
+        ''|*[!0-9]*)
+            echo "error=invalid_int_arg:${_flag}:${_val}" >&2
+            exit 2
+            ;;
+    esac
+    if [ "$_val" -le 0 ]; then
+        echo "error=non_positive_arg:${_flag}:${_val}" >&2
+        exit 2
+    fi
+}
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --mcp-bin)
+            [ "$#" -ge 2 ] || { echo "error=missing_arg:--mcp-bin" >&2; exit 2; }
+            MCP_BIN="$2"
+            shift 2
+            ;;
+        --lsp-bin)
+            [ "$#" -ge 2 ] || { echo "error=missing_arg:--lsp-bin" >&2; exit 2; }
+            LSP_BIN="$2"
+            shift 2
+            ;;
+        --sessions)
+            [ "$#" -ge 2 ] || { echo "error=missing_arg:--sessions" >&2; exit 2; }
+            SESSIONS="$2"
+            shift 2
+            ;;
+        --requests)
+            [ "$#" -ge 2 ] || { echo "error=missing_arg:--requests" >&2; exit 2; }
+            REQUESTS="$2"
+            shift 2
+            ;;
+        --startup-max-ms)
+            [ "$#" -ge 2 ] || { echo "error=missing_arg:--startup-max-ms" >&2; exit 2; }
+            STARTUP_MAX_MS="$2"
+            shift 2
+            ;;
+        --req-p95-max-ms)
+            [ "$#" -ge 2 ] || { echo "error=missing_arg:--req-p95-max-ms" >&2; exit 2; }
+            REQ_P95_MAX_MS="$2"
+            shift 2
+            ;;
+        --rss-max-kib)
+            [ "$#" -ge 2 ] || { echo "error=missing_arg:--rss-max-kib" >&2; exit 2; }
+            RSS_MAX_KIB="$2"
+            shift 2
+            ;;
+        --help|-h)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error=unknown_option:$1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+require_pos_int --sessions "$SESSIONS"
+require_pos_int --requests "$REQUESTS"
+require_pos_int --startup-max-ms "$STARTUP_MAX_MS"
+require_pos_int --req-p95-max-ms "$REQ_P95_MAX_MS"
+require_pos_int --rss-max-kib "$RSS_MAX_KIB"
+
+[ -x "$MCP_BIN" ] || { echo "error=missing_mcp_bin:$MCP_BIN"; exit 1; }
+[ -x "$LSP_BIN" ] || { echo "error=missing_lsp_bin:$LSP_BIN"; exit 1; }
+
+if [ -r /proc/uptime ]; then
+    CLOCK_SOURCE="proc_uptime"
+else
+    CLOCK_SOURCE="date_epoch_ms_fallback"
+fi
+
+now_ms() {
+    if [ -r /proc/uptime ]; then
+        awk '{ printf "%.0f\n", $1 * 1000 }' /proc/uptime
+        return
+    fi
+    _dt="$(date +%s%3N 2>/dev/null || true)"
+    case "$_dt" in
+        ''|*[!0-9]*)
+            printf '%s000\n' "$(date +%s)"
+            ;;
+        *)
+            printf '%s\n' "$_dt"
+            ;;
+    esac
+}
+
+brief_pause() {
+    sleep 0.01 2>/dev/null || sleep 1
+}
+
+wait_for_id() {
+    _w_id=$1
+    _w_out=$2
+    _w_timeout_ms=$3
+    _w_deadline=$(( $(now_ms) + _w_timeout_ms ))
+    while [ "$(now_ms)" -le "$_w_deadline" ]; do
+        if grep -Eq "\"id\"[[:space:]]*:[[:space:]]*\"${_w_id}\"" "$_w_out" 2>/dev/null; then
+            return 0
+        fi
+        brief_pause
+    done
+    return 1
+}
+
+sample_rss_kib() {
+    _r_pid=$1
+    if [ -r "/proc/${_r_pid}/status" ]; then
+        awk '/^VmRSS:/ { print $2; found=1; exit } END { if (!found) print 0 }' "/proc/${_r_pid}/status" 2>/dev/null || echo 0
+    else
+        echo 0
+    fi
+}
+
+sample_fd_count() {
+    _f_pid=$1
+    if [ -d "/proc/${_f_pid}/fd" ]; then
+        ls -1 "/proc/${_f_pid}/fd" 2>/dev/null | wc -l | tr -d ' '
+    else
+        echo 0
+    fi
+}
+
+record_descendants() {
+    _d_root=$1
+    _d_file=$2
+    ps -eo pid=,ppid= 2>/dev/null | awk -v root="$_d_root" '
+        { pid[NR] = $1; ppid[NR] = $2; n = NR }
+        END {
+            seen[root] = 1
+            changed = 1
+            while (changed) {
+                changed = 0
+                for (i = 1; i <= n; i++) {
+                    if ((ppid[i] in seen) && !(pid[i] in seen)) {
+                        seen[pid[i]] = 1
+                        print pid[i]
+                        changed = 1
+                    }
+                }
+            }
+        }
+    ' >>"$_d_file" 2>/dev/null || true
+}
+
+count_surviving_descendants() {
+    _c_root=$1
+    _c_file=$2
+    _c_orphans=0
+    if [ -f "$_c_file" ]; then
+        for _c_dpid in $(sort -u "$_c_file" 2>/dev/null); do
+            [ -n "$_c_dpid" ] || continue
+            [ "$_c_dpid" != "$_c_root" ] || continue
+            if kill -0 "$_c_dpid" 2>/dev/null; then
+                _c_orphans=$((_c_orphans + 1))
+                kill -TERM "$_c_dpid" 2>/dev/null || true
+            fi
+        done
+    fi
+    _c_direct="$(ps -eo pid=,ppid= 2>/dev/null | awk -v p="$_c_root" '$2 == p { print $1 }' || true)"
+    for _c_dpid in $_c_direct; do
+        [ -n "$_c_dpid" ] || continue
+        if kill -0 "$_c_dpid" 2>/dev/null; then
+            _c_orphans=$((_c_orphans + 1))
+            kill -TERM "$_c_dpid" 2>/dev/null || true
+        fi
+    done
+    printf '%s\n' "$_c_orphans"
+}
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/simple-mcp-lsp-endurance.XXXXXX")"
+ACTIVE_CHILD_PID=""
+
+cleanup_endurance() {
+    exec 3>&- 2>/dev/null || true
+    if [ -n "$ACTIVE_CHILD_PID" ] && kill -0 "$ACTIVE_CHILD_PID" 2>/dev/null; then
+        kill -TERM "$ACTIVE_CHILD_PID" 2>/dev/null || true
+        brief_pause
+        kill -KILL "$ACTIVE_CHILD_PID" 2>/dev/null || true
+    fi
+    rm -rf "$TMP_DIR"
+}
+trap 'cleanup_endurance' EXIT INT TERM
+
+send_jsonl() {
+    printf '%s\n' "$1" >&3
+}
+
+run_server_endurance() {
+    _kind=$1
+    _bin=$2
+    _lat_file="$TMP_DIR/${_kind}.latencies"
+    _startups_file="$TMP_DIR/${_kind}.startups"
+    : >"$_lat_file"
+    : >"$_startups_file"
+
+    _sessions_ok=0
+    _errors=0
+    _rss_max=0
+    _fd_max=0
+    _orphans_total=0
+
+    _s=1
+    while [ "$_s" -le "$SESSIONS" ]; do
+        _label="${_kind}_s${_s}"
+        _fifo="$TMP_DIR/${_label}.in"
+        _out="$TMP_DIR/${_label}.out"
+        _err="$TMP_DIR/${_label}.err"
+        _desc="$TMP_DIR/${_label}.desc"
+        mkfifo "$_fifo"
+        : >"$_out"
+        : >"$_err"
+        : >"$_desc"
+
+        exec 3<>"$_fifo"
+        _t_start="$(now_ms)"
+        "$_bin" 3>&- <"$_fifo" >"$_out" 2>"$_err" &
+        _pid=$!
+        ACTIVE_CHILD_PID="$_pid"
+
+        _init_id="${_label}-init"
+        send_jsonl "{\"jsonrpc\":\"2.0\",\"id\":\"${_init_id}\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"endurance\",\"version\":\"1\"}}}"
+        if ! wait_for_id "$_init_id" "$_out" 5000; then
+            echo "error=${_label}_initialize_timeout"
+            _errors=$((_errors + 1))
+            exec 3>&- 2>/dev/null || true
+            kill -TERM "$_pid" 2>/dev/null || true
+            brief_pause
+            if kill -0 "$_pid" 2>/dev/null; then
+                kill -KILL "$_pid" 2>/dev/null || true
+            fi
+            wait "$_pid" 2>/dev/null || true
+            ACTIVE_CHILD_PID=""
+            _surviving_init="$(count_surviving_descendants "$_pid" "$_desc")"
+            _orphans_total=$((_orphans_total + _surviving_init))
+            rm -f "$_fifo" "$_out" "$_err" "$_desc"
+            _s=$((_s + 1))
+            continue
+        fi
+        _init_ms=$(( $(now_ms) - _t_start ))
+        [ "$_init_ms" -ge 0 ] || _init_ms=0
+        printf '%s\n' "$_init_ms" >>"$_startups_file"
+
+        send_jsonl '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}'
+
+        _rss_now="$(sample_rss_kib "$_pid")"
+        [ "$_rss_now" -le "$_rss_max" ] || _rss_max="$_rss_now"
+        _fd_now="$(sample_fd_count "$_pid")"
+        [ "$_fd_now" -le "$_fd_max" ] || _fd_max="$_fd_now"
+        record_descendants "$_pid" "$_desc"
+
+        _req_failed=0
+        _r=1
+        while [ "$_r" -le "$REQUESTS" ]; do
+            _req_id="${_label}-req-${_r}"
+            if [ "$_r" -le 2 ]; then
+                _payload="{\"jsonrpc\":\"2.0\",\"id\":\"${_req_id}\",\"method\":\"tools/list\",\"params\":{}}"
+            else
+                _payload="{\"jsonrpc\":\"2.0\",\"id\":\"${_req_id}\",\"method\":\"ping\",\"params\":{}}"
+            fi
+            _r_start="$(now_ms)"
+            send_jsonl "$_payload"
+            if ! wait_for_id "$_req_id" "$_out" 5000; then
+                echo "error=${_label}_request_timeout:${_req_id}"
+                _req_failed=1
+                break
+            fi
+            _r_ms=$(( $(now_ms) - _r_start ))
+            [ "$_r_ms" -ge 0 ] || _r_ms=0
+            printf '%s\n' "$_r_ms" >>"$_lat_file"
+
+            _rss_now="$(sample_rss_kib "$_pid")"
+            [ "$_rss_now" -le "$_rss_max" ] || _rss_max="$_rss_now"
+            _fd_now="$(sample_fd_count "$_pid")"
+            [ "$_fd_now" -le "$_fd_max" ] || _fd_max="$_fd_now"
+            record_descendants "$_pid" "$_desc"
+            _r=$((_r + 1))
+        done
+
+        if [ "$_req_failed" -eq 0 ]; then
+            _shut_id="${_label}-shutdown"
+            send_jsonl "{\"jsonrpc\":\"2.0\",\"id\":\"${_shut_id}\",\"method\":\"shutdown\",\"params\":{}}"
+            if ! wait_for_id "$_shut_id" "$_out" 5000; then
+                echo "error=${_label}_shutdown_timeout"
+                _req_failed=1
+            fi
+            send_jsonl '{"jsonrpc":"2.0","method":"exit","params":{}}'
+        fi
+
+        exec 3>&- 2>/dev/null || true
+
+        _exit_deadline=$(( $(now_ms) + 5000 ))
+        _exit_hang=0
+        while kill -0 "$_pid" 2>/dev/null; do
+            if [ "$(now_ms)" -gt "$_exit_deadline" ]; then
+                _exit_hang=1
+                break
+            fi
+            brief_pause
+        done
+
+        _srv_rc=0
+        if [ "$_exit_hang" -eq 1 ]; then
+            echo "error=${_label}_eof_exit_timeout"
+            _orphans_total=$((_orphans_total + 1))
+            kill -TERM "$_pid" 2>/dev/null || true
+            brief_pause
+            kill -KILL "$_pid" 2>/dev/null || true
+            wait "$_pid" 2>/dev/null || true
+            _srv_rc=1
+        else
+            set +e
+            wait "$_pid"
+            _srv_rc=$?
+            set -e
+        fi
+        ACTIVE_CHILD_PID=""
+
+        _surviving="$(count_surviving_descendants "$_pid" "$_desc")"
+        _orphans_total=$((_orphans_total + _surviving))
+
+        if [ "$_srv_rc" -ne 0 ]; then
+            echo "error=${_label}_nonzero_exit:${_srv_rc}"
+            _req_failed=1
+        fi
+        if grep -Eq '^\{"jsonrpc"[[:space:]]*:[[:space:]]*"2\.0",.*"error"[[:space:]]*:' "$_out" 2>/dev/null; then
+            echo "error=${_label}_protocol_error"
+            _req_failed=1
+        fi
+        if grep -Eq '^\{"jsonrpc"[[:space:]]*:[[:space:]]*"2\.0",.*"isError"[[:space:]]*:[[:space:]]*true' "$_out" 2>/dev/null; then
+            echo "error=${_label}_tool_error"
+            _req_failed=1
+        fi
+
+        if [ "$_req_failed" -eq 0 ] && [ "$_surviving" -eq 0 ]; then
+            _sessions_ok=$((_sessions_ok + 1))
+        else
+            _errors=$((_errors + 1))
+        fi
+
+        rm -f "$_fifo" "$_out" "$_err" "$_desc"
+        _s=$((_s + 1))
+    done
+
+    _startup_max=0
+    if [ -s "$_startups_file" ]; then
+        _startup_max="$(sort -n "$_startups_file" | tail -n 1)"
+    fi
+
+    _req_p95=0
+    _req_max=0
+    if [ -s "$_lat_file" ]; then
+        _lat_count="$(wc -l < "$_lat_file" | tr -d ' ')"
+        _rank=$(( (_lat_count * 95 + 99) / 100 ))
+        [ "$_rank" -ge 1 ] || _rank=1
+        _req_p95="$(sort -n "$_lat_file" | sed -n "${_rank}p")"
+        _req_max="$(sort -n "$_lat_file" | tail -n 1)"
+    fi
+
+    eval "${_kind}_sessions_ok=$_sessions_ok"
+    eval "${_kind}_errors=$_errors"
+    eval "${_kind}_startup_max_ms=$_startup_max"
+    eval "${_kind}_req_p95_ms=$_req_p95"
+    eval "${_kind}_req_max_ms=$_req_max"
+    eval "${_kind}_rss_max_kib=$_rss_max"
+    eval "${_kind}_fd_max=$_fd_max"
+    eval "${_kind}_orphans=$_orphans_total"
+}
+
+run_server_endurance mcp "$MCP_BIN"
+run_server_endurance lsp "$LSP_BIN"
+
+echo "clock_source=$CLOCK_SOURCE"
+echo "sessions=$SESSIONS"
+echo "requests_per_session=$REQUESTS"
+echo "startup_max_limit_ms=$STARTUP_MAX_MS"
+echo "req_p95_max_limit_ms=$REQ_P95_MAX_MS"
+echo "rss_max_limit_kib=$RSS_MAX_KIB"
+echo "mcp_sessions_ok=$mcp_sessions_ok"
+echo "mcp_errors=$mcp_errors"
+echo "mcp_startup_max_ms=$mcp_startup_max_ms"
+echo "mcp_req_p95_ms=$mcp_req_p95_ms"
+echo "mcp_req_max_ms=$mcp_req_max_ms"
+echo "mcp_rss_max_kib=$mcp_rss_max_kib"
+echo "mcp_fd_max=$mcp_fd_max"
+echo "mcp_orphans=$mcp_orphans"
+echo "lsp_sessions_ok=$lsp_sessions_ok"
+echo "lsp_errors=$lsp_errors"
+echo "lsp_startup_max_ms=$lsp_startup_max_ms"
+echo "lsp_req_p95_ms=$lsp_req_p95_ms"
+echo "lsp_req_max_ms=$lsp_req_max_ms"
+echo "lsp_rss_max_kib=$lsp_rss_max_kib"
+echo "lsp_fd_max=$lsp_fd_max"
+echo "lsp_orphans=$lsp_orphans"
+
+STATUS="pass"
+if [ "$mcp_errors" -ne 0 ] || [ "$lsp_errors" -ne 0 ]; then
+    STATUS="fail"
+fi
+if [ "$mcp_sessions_ok" -ne "$SESSIONS" ] || [ "$lsp_sessions_ok" -ne "$SESSIONS" ]; then
+    STATUS="fail"
+fi
+if [ "$mcp_orphans" -ne 0 ] || [ "$lsp_orphans" -ne 0 ]; then
+    STATUS="fail"
+fi
+if [ "$mcp_startup_max_ms" -gt "$STARTUP_MAX_MS" ] || [ "$lsp_startup_max_ms" -gt "$STARTUP_MAX_MS" ]; then
+    STATUS="fail"
+fi
+if [ "$mcp_req_p95_ms" -gt "$REQ_P95_MAX_MS" ] || [ "$lsp_req_p95_ms" -gt "$REQ_P95_MAX_MS" ]; then
+    STATUS="fail"
+fi
+if [ "$mcp_rss_max_kib" -gt "$RSS_MAX_KIB" ] || [ "$lsp_rss_max_kib" -gt "$RSS_MAX_KIB" ]; then
+    STATUS="fail"
+fi
+
+echo "endurance_status=$STATUS"
+[ "$STATUS" = "pass" ]
