@@ -7367,7 +7367,7 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
      lighter on the diagonals (Skia conic AA), not a position error.
   7. tab-bar labels: 822 px, max 63 (text phase).
   Fixed here: #3's triangle (cheapest exact cause with the largest max).
-  Open: 1, 2, 4, 5, 6, 7.
+  Open: 1, 2, 4, 5, 7. (#6 fixed 2026-12-03, see the disc AA section below; 1 and 2 and 4 and 5 fixed in round 2.)
 - **Cause.** `_html_draw_ir_summary_marker_command` put the triangle's bottom
   on `line_top + inline_line_strut_baseline_offset(st)` in CSS px and let
   `draw_ir_composition_at_device_scale` multiply by k. Chrome (zoom-for-dsf)
@@ -7417,3 +7417,28 @@ Spec `test/01_unit/browser_engine/layout_transform_inset_em_height_chrome159_spe
   `overview` 957 -> 711 (0.00%), `html` 1313 -> 1029 (0.00%), `css-layout` 2204 -> 1930 (0.01%), `css-paint` 1153 -> 865 (0.00%), `forms-media` 6339 -> 4322 (0.03%, max 147 -> 94), `animation` 2779 -> 919 (0.00%, max 214 -> 94), `evidence` 377 -> 131 (0.00%), `tab-bar` 2066 -> 1259 (0.01%). Total mismatches: **17,188 -> 11,166 (-35.0%)**.
   1x (`900x760`): PASS (all 8 within baseline `worst=0.01`). Vulkan 4x: all 8 pages byte-identical to `cpu_simd` (`backend_reported=vulkan`, strict mode).
 - **Specs:** `rounded_border_analytic_aa_4x_chrome159_spec`, `media_controls_inherited_line_height_4x_chrome159_spec`, `input_value_subpixel_pen_k4_chrome159_spec`, `border_per_corner_radius_chrome159_spec` (CPU + Vulkan), `border_double_radius_chrome159_spec` (CPU + Vulkan), `border_rounded_mixed_sides_chrome159_spec` (CPU + Vulkan), `media_controls_paint_chrome159_spec`, `rounded_hairline_border_corner_chrome159_spec`, `border_ring_taller_than_cap_spec`, `button_input_device_width_chrome159_spec`, `form_control_text_pen_chrome159_spec`, `inline_run_start_quarter_phase_k4_chrome159_spec` all PASS. `draw_ir_border_ring_tall_box_spec` `RING_HASH` updated `3908529834 -> 334078876`.
+
+## 2026-12-03 — `ul` disc bullet edge AA at k > 1: Skia's analytic oval (`work/render-bullet-aa-20261203`)
+
+- **Gap (was #6 above):** the 19 device px disc (16px face, k = 4) had Chrome's size and place but a different edge ramp: ~980 px over 5 pages, max 94. Oracle: Chrome 159 (Playwright chromium-1255) `--disable-gpu`, 400x300 page, dumped as a 19x19 green table (in the spec).
+- **Cause.** The k > 1 disc was one overlay rect with `border-radius` = side, filled by `_gt_corner_cov256` (a 1 px linear-distance ramp), not area coverage. Base vs Chrome on the 19 px disc: 70 px over tol 8, sum |d| 3371, max 91.
+- **What Skia does (fitted, not guessed).** An exact-area circle is NOT it either (59 px over tol). The model that fits: conic quarter -> `computeQuadPOW2` (tol 0.25; 2 quads for r = 9.5) -> each quad flattened by `SkAnalyticQuadraticEdge` into `1 << shift` segments, where `shift = diff_to_shift(second difference / 4 in 1/256 px)`, min 1, max 6. A 19 px circle's leaf is **2 segments**, so the disc is a coarse polygon (that is why axes are lighter than a circle and diagonals fatter). Exact polyline area with 2 segments/leaf: 22 px over tol, sum 579, max 56.
+- **Trap: the ring heuristic over-segments small arcs.** `_e2d_append_arc_conic` picks 4/8/16 segments per leaf from `|mid - p1|` thresholds 0.25/1/4 px; Skia's rule gives 2 at e = 1.4 px (the heuristic says 8). I did NOT change the ring path (its 12 px / r = 48 cases are pinned); `skia_n = true` selects the Skia rule (`_e2d_skia_leaf_segments`) for the disc only. Checking the ring against this rule is an open follow-up.
+- **Fix.** `e2d_disc_alpha_grid(side)` (`draw_ir_box_effects.spl`) builds the polyline at radius side/2 and reuses `_e2d_mono_arc_cov_tl` (the round-2 coverage function) on a 2x2 sub-cell grid of the doubled polyline, mirrored into one quadrant (an odd side's centre pixel straddles the quadrant edge, which the corner function cannot represent directly). `chrome_disc_spans_device` (`form_control_chrome.spl`) turns the alpha grid into spans through the same `_fcc_append_grid` as the 1x disc; `_html_draw_ir_list_marker_commands` lowers them with `_html_draw_ir_chrome_span_commands` at k > 1. k = 1 keeps the measured 4..7 px tables, untouched.
+- **Result (dpr4, 3600x3040 first 3040 rows, tol 8 vs Chrome 159, scratch Node differ, interim seed f43f68c218e, cpu_simd):**
+
+  | page | before | after |
+  |---|---|---|
+  | overview | 711 | 729 (see trap) |
+  | html | 1029 | 981 |
+  | css-layout | 1930 | 1786 |
+  | css-paint | 865 | 673 |
+  | forms-media | 4322 | 4178 |
+  | animation | 919 | 775 |
+  | evidence | 131 | 131 |
+  | tab-bar | 1259 | 1259 |
+
+  page max delta 94 -> 64..79 on the five pages (the remaining max is text, not the disc). 1x unchanged (the k = 1 path is not touched). Vulkan 4x strict (`nvidia_icd.json`): all 8 pages byte-identical to cpu_simd.
+- **Trap: overview +18 is a position offset, not the shape.** Two overview discs (a `ul` that is a flex item after an `ol`; device x 877 vs Chrome 876, the open fractional-x item from 2026-11-24) are 1 device px off horizontally, so the new, correct, lighter edge is compared against a Chrome edge one pixel left; those two discs account for all 68 worse pixels on that page. Every unshifted disc improved. Fixing the flex item's fractional x removes it.
+- **Residual per disc:** ~22 px over tol, max 56. Chrome's AAA is not mirror symmetric (bottom row up to 33 lighter, one vertex pixel +56); a symmetric analytic model cannot match it.
+- **Spec:** `list_disc_marker_aa_4x_chrome159_spec` (misses < 30, sum < 700, max < 60): base 70 / 3371 / 91 (red), now 22 / 579 / 56 (green).
