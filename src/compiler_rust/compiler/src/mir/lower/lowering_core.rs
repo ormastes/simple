@@ -3011,9 +3011,19 @@ impl<'a> MirLowerer<'a> {
         };
         self.fresh_inner_fields = {
             let this = &self;
-            super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
+            let mut inner = super::returned_struct_free::compute_fresh_inner_fields(&hir.functions, &this.fresh_struct_returns, &|ty| {
                 this.copies_as_value_struct(ty)
-            }, &|ty| this.entry_copy_deep_value_fields(ty))
+            }, &|ty| this.entry_copy_deep_value_fields(ty), None);
+            // Wrapped lane: names are disjoint from the plain lane (a function
+            // returns one type), keyed to the payload struct's fields.
+            inner.extend(super::returned_struct_free::compute_fresh_inner_fields(
+                &hir.functions,
+                &this.fresh_wrapped_returns,
+                &|ty| this.copies_as_value_struct(ty),
+                &|ty| this.entry_copy_deep_value_fields(ty),
+                Some(&|ty| this.wrapped_value_struct(ty)),
+            ));
+            inner
         };
 
         let mut dup_def_counters: HashMap<&str, usize> = HashMap::new();

@@ -1804,7 +1804,11 @@ impl<'a> MirLowerer<'a> {
                     && self.is_plain_fresh_struct_call(expr, vreg)
                 {
                     if self.is_wrapped_fresh_call(expr) {
-                        self.emit_wrapped_release(vreg)?;
+                        let inner = super::returned_struct_free::fresh_call_name(expr, &self.fresh_wrapped_returns)
+                            .and_then(|n| self.fresh_inner_fields.get(n))
+                            .cloned()
+                            .unwrap_or_default();
+                        self.emit_wrapped_release(vreg, expr.ty, &inner)?;
                     } else {
                         let inner = super::returned_struct_free::fresh_call_name(expr, &self.fresh_struct_returns)
                             .and_then(|n| self.fresh_inner_fields.get(n))
@@ -3307,7 +3311,10 @@ impl<'a> MirLowerer<'a> {
     /// scope-owned boxes), then free the payload's OUTER block behind the
     /// heap-tag check. The callee's `Err`/`None` payloads are scalars or nil,
     /// so only an `Ok`/`Some` struct block passes that check.
-    fn emit_wrapped_release(&mut self, value: VReg) -> MirLowerResult<()> {
+    /// `inner` are the payload struct's solely-owned inner value-struct
+    /// fields (`fresh_inner_fields` of the callee), freed with the payload's
+    /// outer block; `wrapper_ty` names the `Result`/`Option` type.
+    fn emit_wrapped_release(&mut self, value: VReg, wrapper_ty: TypeId, inner: &[(usize, TypeId)]) -> MirLowerResult<()> {
         let payload = self.with_func(|func, current_block| {
             let payload = func.new_vreg();
             let released = func.new_vreg();
@@ -3324,7 +3331,10 @@ impl<'a> MirLowerer<'a> {
             });
             payload
         })?;
-        self.emit_guarded_struct_free(payload)
+        match self.wrapped_value_struct(wrapper_ty) {
+            Some(shape) => self.emit_guarded_struct_free_with_inner(payload, shape.payload, inner),
+            None => self.emit_guarded_struct_free(payload),
+        }
     }
 
     /// Free the OUTER block of a struct handle in `value` with `rt_free`,
@@ -3403,7 +3413,22 @@ impl<'a> MirLowerer<'a> {
             value
         })?;
         if self.struct_return_releases.wrapped_locals.contains(&local_index) {
-            self.emit_wrapped_release(value)
+            let inner = self
+                .struct_return_releases
+                .inner_locals
+                .get(&local_index)
+                .and_then(|n| self.fresh_inner_fields.get(n))
+                .cloned()
+                .unwrap_or_default();
+            let wrapper_ty = self.with_func(|func, _| {
+                let nparams = func.params.len();
+                if local_index < nparams {
+                    func.params[local_index].ty
+                } else {
+                    func.locals[local_index - nparams].ty
+                }
+            })?;
+            self.emit_wrapped_release(value, wrapper_ty, &inner)
         } else {
             let inner = self
                 .struct_return_releases

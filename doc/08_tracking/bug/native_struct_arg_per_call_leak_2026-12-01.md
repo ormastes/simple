@@ -678,6 +678,20 @@ nothing reads an inner block out. Negatives: `relay_inner_pushed_to_stash_not_fr
 `relay_inner_bound_then_stashed_not_freed`. `returned_struct_free.rs`
 `drop_relay` 2->4 and `read_in_loop` 1->2 are the intended inner frees.
 
+## Wrapped payload inner free (2026-12-03)
+
+`Ok(p)` / `Some(p)` returns now also free the payload's solely-owned inner
+value-struct blocks. Callee side: `compute_fresh_inner_fields(.., Some(wrapped))`
+examines only the `Ok`/`Some` payload leaves (a direct `StructInit` literal, or a
+by-value param relay whose other mentions are scalar reads); `Err`/`None` carry
+no inner block. Caller side: the dropped call, or a `val r = f(..)` whose every
+mention is a variant test or `r.unwrap().f1...fn` ending in a primitive scalar
+(`wrapped_mentions_are_scalar_reads`); otherwise outer-only as before. The
+wrapped free site calls `emit_guarded_struct_free_with_inner` on the payload.
+A payload local (`val m = Memo(..); Ok(m)`) stays outer-only. Tests:
+`returned_struct_nested_free.rs` (wrapped positives and negatives);
+`returned_result_free.rs` counts raised by the inner frees (3,3)->(3,5) etc.
+
 ## Relay inner free twin (2026-12-03)
 
 Pure-Simple twin of seed PR #13869. `rsf_def_inner_indices_v1`
