@@ -371,6 +371,15 @@ static int64_t simple_tls_connect_impl(
         ? existing_fd
         : simple_tls_connect_socket(host, port, deadline_ms, numeric_only);
     if (connection->fd < 0) goto cleanup;
+#ifdef SO_NOSIGPIPE
+    {
+        int nosigpipe_enabled = 1;
+        (void)setsockopt(
+            connection->fd, SOL_SOCKET, SO_NOSIGPIPE,
+            &nosigpipe_enabled, sizeof(nosigpipe_enabled)
+        );
+    }
+#endif
     connection->ssl = SSL_new(simple_tls_client_ctx);
     if (!connection->ssl ||
         simple_tls_identity(connection->ssl, server_name) == 0 ||
