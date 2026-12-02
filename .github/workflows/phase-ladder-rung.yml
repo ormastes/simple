@@ -36,7 +36,7 @@ jobs:
       matrix:
         include:
           - { platform: linux-x86_64, os: ubuntu-24.04, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
-          - { platform: linux-aarch64, os: ubuntu-24.04-arm, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
+          - { platform: linux-aarch64, os: ubuntu-24.04-arm, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
           - { platform: linux-riscv64, os: ubuntu-24.04, threads: 4, selfhost_threads: 1, mem_reserve_bytes: 1073741824 }
           - { platform: darwin-arm64, os: macos-15, threads: 3, selfhost_threads: 1, mem_reserve_bytes: 536870912 }
           - { platform: darwin-x86_64, os: macos-15-intel, threads: 4, selfhost_threads: 2, mem_reserve_bytes: 1073741824 }
@@ -67,6 +67,21 @@ jobs:
         if: steps.sel.outputs.on == 'true'
         with:
           persist-credentials: false
+      # Restore incremental per-platform HIR/frontend/object cache across rungs
+      # and commits so limited 4-vCPU runners converge across rungs instead of
+      # recompiling all 1,751+ modules cold on every attempt. Each phase uses
+      # its own cache subdirectory and native-build validates producer identity
+      # and per-module content digests on every hit. Skipped on --fresh.
+      - name: Restore incremental build cache
+        id: build_cache
+        if: steps.sel.outputs.on == 'true' && !inputs.fresh
+        uses: actions/cache/restore@v4
+        with:
+          path: build/ladder/cache
+          key: phase-ladder-cache-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}-${{ github.run_id }}-r${{ inputs.rung }}-${{ github.run_attempt }}
+          restore-keys: |
+            phase-ladder-cache-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}-
+            phase-ladder-cache-v1-${{ matrix.platform }}-
       - name: Select build jobs
         if: steps.sel.outputs.on == 'true'
         id: build_jobs
@@ -285,6 +300,7 @@ jobs:
           SIMPLE_HOST_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_BOOTSTRAP_MAX_BUILD_JOBS: ${{ steps.build_jobs.outputs.count }}
           SIMPLE_BUILD_MEMORY_RESERVE_BYTES: ${{ matrix.mem_reserve_bytes }}
+          SIMPLE_CACHE_MAX_BYTES: 12884901888
           SIMPLE_NATIVE_FILE_TIMING: 1
         run: |
           if [ "${{ matrix.platform }}" = windows-x86_64 ]; then
@@ -303,6 +319,8 @@ jobs:
             read -r uptime _ </proc/uptime
             build_seconds=$((LINUX_BUILD_DEADLINE - ${uptime%%.*}))
             if [ "$build_seconds" -le 0 ]; then
+              echo 'cache_safe=false' >> "$GITHUB_OUTPUT"
+              echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
               echo 'phase-ladder: Linux build deadline elapsed during setup' | tee build/ladder/evidence/step.log
               exit 124
             fi
@@ -376,8 +394,15 @@ jobs:
             wait "$bpid" || rc=$?
             kill "$spid" "$tpid" 2>/dev/null || true
             wait "$spid" 2>/dev/null || true
-            if ! grep -Fxq 'quiescent=1' build/ladder/evidence/linux-build-deadline.env; then
+            if [ -f build/ladder/evidence/linux-build-deadline.env ] && grep -Fxq 'quiescent=1' build/ladder/evidence/linux-build-deadline.env; then
+              if [ -f build/ladder/evidence/mem-kill.txt ]; then
+                echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+              else
+                echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+              fi
+            else
               echo 'cache_safe=false' >> "$GITHUB_OUTPUT"
+              echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
             fi
             if [ -f build/ladder/evidence/mem-kill.txt ]; then
               echo "phase-ladder: build killed by memory floor (see evidence/mem-kill.txt)"
@@ -385,7 +410,13 @@ jobs:
             fi
             ;;
           *)
+            set -o pipefail
             sh scripts/bootstrap/phase-ladder-step.shs "${{ matrix.platform }}" build/ladder/in build/ladder/out "${{ steps.build_jobs.outputs.count }}" 2>&1 | tee build/ladder/evidence/step.log || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo 'cache_save_safe=true' >> "$GITHUB_OUTPUT"
+            else
+              echo 'cache_save_safe=false' >> "$GITHUB_OUTPUT"
+            fi
             ;;
           esac
           exit "$rc"
@@ -438,6 +469,51 @@ jobs:
           include-hidden-files: true
           retention-days: 14
           if-no-files-found: warn
+      # Strip transient queue/owner-pick/closure-request/temp/candidate files,
+      # prune superseded lower-phase cache directories, and enforce the 12 GiB
+      # cache size bound before saving so subsequent rungs/runs resume from
+      # clean committed HIR/frontend/object entries even after a clean
+      # Linux 320m deadline exit (exit 124, quiescent=1). Fail closed on
+      # cache_save_safe == 'true' (never save after cancellation, non-quiescent
+      # exit, memory-floor kill, or failed non-Linux climb).
+      - name: Prepare incremental build cache for save
+        id: cache_prep
+        if: ${{ !cancelled() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_save_safe == 'true' && github.event_name != 'pull_request' }}
+        run: |
+          if [ -f build/ladder/evidence/mem-kill.txt ] || [ ! -d build/ladder/cache ]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          find build/ladder/cache -type d -name owner_picks -prune -exec rm -rf {} + 2>/dev/null || true
+          find build/ladder/cache -type d \( -name 'queue-*' -o -name 'mir-queue-*' -o -name 'closure-request-*' \) -prune -exec rm -rf {} + 2>/dev/null || true
+          find build/ladder/cache -type f \( -name '*.tmp' -o -name '*.tmp.*' -o -name 'candidate-*.receipt' \) -delete 2>/dev/null || true
+          # Keep only the highest active phase cache dir to avoid repo cache bloat.
+          if [ -d build/ladder/cache/phase4 ]; then
+            rm -rf build/ladder/cache/seed-phase1 build/ladder/cache/phase2 build/ladder/cache/phase3
+          elif [ -d build/ladder/cache/phase3 ]; then
+            rm -rf build/ladder/cache/seed-phase1 build/ladder/cache/phase2
+          elif [ -d build/ladder/cache/phase2 ]; then
+            rm -rf build/ladder/cache/seed-phase1
+          fi
+          if [ -z "$(find build/ladder/cache -type f -print -quit 2>/dev/null)" ]; then
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          cache_kib=$(du -sk build/ladder/cache | awk '{print $1}')
+          echo "phase-ladder cache size: ${cache_kib} KiB (limit 12582912 KiB)"
+          if [ "${cache_kib:-0}" -gt 0 ] && [ "${cache_kib:-0}" -le 12582912 ]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          else
+            echo "phase-ladder: skipping cache save (size ${cache_kib:-0} KiB exceeds 12 GiB bound)"
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save incremental build cache
+        if: ${{ !cancelled() && steps.sel.outputs.on == 'true' && steps.climb.outputs.cache_save_safe == 'true' && steps.cache_prep.outputs.ready == 'true' && github.event_name != 'pull_request' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/ladder/cache
+          key: phase-ladder-cache-v1-${{ matrix.platform }}-${{ hashFiles('src/**/*.spl', 'src/runtime/**', 'config/bootstrap.sdn', 'config/bootstrap/windows-msvc.sdn') }}-${{ github.run_id }}-r${{ inputs.rung }}-${{ github.run_attempt }}
       # PHASE is written only by the existing successful Hello owner. This
       # retention gate is shape-only; it cannot qualify a compiler itself.
       - name: Detect retained proven handoffs
