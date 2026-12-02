@@ -9,7 +9,7 @@ use os.apps.video_player.video_player.{
 
 fn require_widget(tree: UITree, id: text) -> WidgetNode:
     val found = tree.find_widget(id)
-    expect(found == nil).to_equal(false)
+    expect(found.is_some()).to_equal(true)
     found.unwrap()
 
 describe "VideoPlayerApp":
@@ -174,12 +174,59 @@ describe "VideoPlayerApp":
         expect(require_widget(tree, "video_now_playing").get_prop("content")).to_contain("Playing")
         expect(require_widget(tree, "video_timecode").get_prop("content")).to_equal("01:30 / 03:00")
         expect(require_widget(tree, "video_progress").get_prop("value")).to_equal("50")
-        expect(tree.find_widget("video_subtitle_bar") == nil).to_equal(false)
-        expect(tree.find_widget("video_playlist_panel") == nil).to_equal(false)
+        expect(tree.find_widget("video_subtitle_bar").is_some()).to_equal(true)
+        expect(tree.find_widget("video_playlist_panel").is_some()).to_equal(true)
 
         app.handle_action("video.subtitles")
         app.handle_action("video.playlist.toggle")
         val updated_tree = app.build_ui().current_tree()
-        expect(updated_tree.find_widget("video_subtitle_bar") == nil).to_equal(true)
-        expect(updated_tree.find_widget("video_playlist_panel") == nil).to_equal(true)
+        expect(updated_tree.find_widget("video_subtitle_bar").is_none()).to_equal(true)
+        expect(updated_tree.find_widget("video_playlist_panel").is_none()).to_equal(true)
         expect(format_time_ms(65000)).to_equal("01:05")
+
+    it "handles remove_clip index shifts, zero-duration clips, huge dt_ms, and invalid action payloads":
+        var app = VideoPlayerApp.new()
+        app.select_clip(2)
+        app.seek_to(40000)
+        # Removing a clip before current_index preserves selected clip and position
+        expect(app.remove_clip(0)).to_equal(true)
+        expect(app.current_index).to_equal(1)
+        expect(app.position_ms).to_equal(40000)
+
+        # Removing the last clip while selected clamps index AND resets position_ms to 0
+        expect(app.remove_clip(1)).to_equal(true)
+        expect(app.current_index).to_equal(0)
+        expect(app.position_ms).to_equal(0)
+
+        # Removing the final remaining clip stops playback cleanly
+        app.handle_action("video.play")
+        expect(app.remove_clip(0)).to_equal(true)
+        expect(app.clip_count()).to_equal(0)
+        expect(app.playback_state_label()).to_equal("Stopped")
+
+        # Zero-duration clip reaches end immediately instead of growing unboundedly
+        app.add_clip(VideoClip(
+            title: "ZeroLen",
+            path: "/tmp/zero.mp4",
+            duration_ms: 0,
+            width: 640,
+            height: 480,
+            fps: 30,
+            codec: "H.264",
+            subtitle_cue: ""
+        ))
+        app.handle_action("video.play")
+        app.tick(5000)
+        expect(app.position_ms).to_equal(0)
+        expect(app.playback_state_label()).to_equal("Stopped")
+
+        # Huge dt_ms does not overflow i64 and malformed seek is ignored
+        var app2 = VideoPlayerApp.new()
+        app2.seek_to(12000)
+        app2.handle_action("video.seek:not_a_number")
+        expect(app2.position_ms).to_equal(12000)
+        app2.select_clip(2)
+        app2.handle_action("video.play")
+        app2.tick(900000000000000000)
+        expect(app2.position_ms).to_equal(app2.current_duration_ms())
+        expect(app2.playback_state_label()).to_equal("Stopped")

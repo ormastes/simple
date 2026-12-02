@@ -4,12 +4,13 @@
 use std.spec.*
 use common.ui.widget.{UITree, WidgetNode}
 use os.apps.pdf_viewer.pdf_viewer.{
-    PdfViewerApp, PdfZoomMode, MAX_PDF_PAGES, PDF_MIN_ZOOM, PDF_MAX_ZOOM
+    PdfViewerApp, PdfZoomMode, MAX_PDF_PAGES, MAX_PDF_OUTLINE, MAX_PDF_MATCHES,
+    PDF_MIN_ZOOM, PDF_MAX_ZOOM
 }
 
 fn require_widget(tree: UITree, id: text) -> WidgetNode:
     val found = tree.find_widget(id)
-    expect(found == nil).to_equal(false)
+    expect(found.is_some()).to_equal(true)
     found.unwrap()
 
 describe "PdfViewerApp":
@@ -138,8 +139,35 @@ describe "PdfViewerApp":
         expect(tree.title_text()).to_equal("PDF Viewer")
         expect(require_widget(tree, "pdf_page_heading").get_prop("content")).to_contain("Memory Safety")
         expect(require_widget(tree, "pdf_status").get_prop("left")).to_contain("Page 3 / 5")
-        expect(tree.find_widget("pdf_outline_panel") == nil).to_equal(false)
+        expect(tree.find_widget("pdf_outline_panel").is_some()).to_equal(true)
 
         app.handle_action("pdf.outline.toggle")
         val no_toc_tree = app.build_ui().current_tree()
-        expect(no_toc_tree.find_widget("pdf_outline_panel") == nil).to_equal(true)
+        expect(no_toc_tree.find_widget("pdf_outline_panel").is_none()).to_equal(true)
+
+    it "handles UTF-8 search queries, outline/match caps, and malformed jump actions":
+        var app = PdfViewerApp.new_empty("Cafe.pdf", "/tmp/cafe.pdf")
+        app.add_page("Menu", "Serving espresso and café au lait")
+        app.handle_action("pdf.search.query:café")
+        expect(app.search_query).to_equal("café")
+        expect(app.match_count()).to_equal(1)
+
+        # Malformed jump leaves current_page unchanged
+        app.add_page("Page 2", "Second page")
+        app.jump_to_page(2)
+        app.handle_action("pdf.page.jump:abc")
+        expect(app.current_page).to_equal(2)
+
+        # Enforce MAX_PDF_OUTLINE and MAX_PDF_MATCHES bounds
+        var oi: i32 = 0
+        while oi < MAX_PDF_OUTLINE:
+            expect(app.add_outline_item("Sec {oi}", 1, 0)).to_equal(true)
+            oi = oi + 1
+        expect(app.add_outline_item("Overflow", 1, 0)).to_equal(false)
+
+        var pi: i32 = 0
+        while pi < MAX_PDF_MATCHES + 10:
+            app.add_page("Match {pi}", "needle token")
+            pi = pi + 1
+        app.set_search("needle")
+        expect(app.match_count()).to_equal(MAX_PDF_MATCHES)

@@ -132,6 +132,7 @@ pub class VideoPlayerApp:
             if i != index:
                 updated = updated.push(item)
             i = i + 1
+        val was_current = index == self.current_index
         self.playlist = updated
         if self.playlist.len() == 0:
             self.current_index = 0
@@ -139,10 +140,13 @@ pub class VideoPlayerApp:
             self.playback_state = PlaybackState.Stopped
             self.status_message = "Playlist empty"
         else:
-            if self.current_index >= self.playlist.len():
+            if index < self.current_index:
+                self.current_index = self.current_index - 1
+            elif self.current_index >= self.playlist.len():
                 self.current_index = self.playlist.len() - 1
-            if index == self.current_index:
+            if was_current:
                 self.position_ms = 0
+                self.status_message = "Selected: {self.current_title()}"
         true
 
     fn clip_count() -> i32:
@@ -385,15 +389,26 @@ pub class VideoPlayerApp:
             self.status_message = "Start of playlist"
 
     me tick(dt_ms: i64):
-        """Advance playback position by scaled dt_ms when playing."""
+        """Advance playback position by scaled dt_ms when playing (overflow-safe)."""
         if dt_ms <= 0 or not self.has_clip():
             return
         match self.playback_state:
             PlaybackState.Playing:
-                val advance = (dt_ms * (self.speed_percent as i64)) / 100
                 val dur = self.current_duration_ms()
-                val next_pos = self.position_ms + advance
-                if dur > 0 and next_pos >= dur:
+                val speed = self.speed_percent as i64
+                val rem = if dur > self.position_ms: dur - self.position_ms else: 0
+                var reached_end = dur <= 0 or rem <= 0
+                var advance: i64 = 0
+                if not reached_end:
+                    val q = dt_ms / 100
+                    val r = dt_ms % 100
+                    if q >= (rem / speed) + 1:
+                        reached_end = true
+                    else:
+                        advance = q * speed + (r * speed) / 100
+                        if advance >= rem:
+                            reached_end = true
+                if reached_end:
                     if self.current_index + 1 < self.playlist.len():
                         self.current_index = self.current_index + 1
                         self.position_ms = 0
@@ -403,7 +418,7 @@ pub class VideoPlayerApp:
                         self.playback_state = PlaybackState.Stopped
                         self.status_message = "Finished playback"
                 else:
-                    self.position_ms = next_pos
+                    self.position_ms = self.position_ms + advance
             _:
                 pass_dn
 
@@ -430,8 +445,8 @@ pub class VideoPlayerApp:
         elif action.starts_with("video.seek:"):
             val parts = action.split(":")
             if parts.len() >= 2:
-                val target = parts[1].parse_int() ?? 0
-                self.seek_to(target as i64)
+                if val target = parts[1].parse_int():
+                    self.seek_to(target)
         elif action == "video.speed.cycle":
             self.cycle_speed()
         elif action == "video.speed.slower":
@@ -463,8 +478,8 @@ pub class VideoPlayerApp:
         elif action.starts_with("video.playlist.select:"):
             val parts = action.split(":")
             if parts.len() >= 2:
-                val idx = parts[1].parse_int() ?? 0
-                self.select_clip(idx as i32)
+                if val idx = parts[1].parse_int():
+                    self.select_clip(clamp_video_index(idx, self.playlist.len()))
 
     me handle_key(key: text):
         """Dispatch keyboard shortcuts."""
@@ -590,3 +605,11 @@ pub fn format_time_ms(ms: i64) -> text:
     val min_str = if mins < 10: "0{mins}" else: "{mins}"
     val sec_str = if secs < 10: "0{secs}" else: "{secs}"
     "{min_str}:{sec_str}"
+
+fn clamp_video_index(val64: i64, count: i32) -> i32:
+    if count <= 0 or val64 <= 0:
+        return 0
+    val max_idx = (count - 1) as i64
+    if val64 >= max_idx:
+        return count - 1
+    val64 as i32
