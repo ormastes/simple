@@ -620,6 +620,7 @@ pub(crate) fn compute_fresh_inner_fields(
     functions: &[HirFunction],
     fresh: &HashMap<String, TypeId>,
     value_struct: &dyn Fn(TypeId) -> bool,
+    entry_copy_inner: &dyn Fn(TypeId) -> Vec<(usize, TypeId)>,
 ) -> HashMap<String, Vec<(usize, TypeId)>> {
     let mut out: HashMap<String, Vec<(usize, TypeId)>> = HashMap::new();
     let mut rejected: HashSet<String> = HashSet::new();
@@ -632,7 +633,29 @@ pub(crate) fn compute_fresh_inner_fields(
         }
         let fields = return_leaves(&def.body).and_then(|leaves| {
             let mut common: Option<Vec<(usize, TypeId)>> = None;
+            let leaf_ptrs: HashSet<*const HirExpr> = leaves.iter().map(|l| *l as *const HirExpr).collect();
             for leaf in leaves {
+                // Relay shape: the leaf is a by-value parameter. `fresh` already
+                // proved it receives the site-J entry copy (kept, deep-copying
+                // every value-struct field into a block of its own), and the
+                // copy escapes only as this result. The deep-copied inner
+                // blocks are then solely held by the result block provided
+                // nothing in the body reads one out or overwrites the slot:
+                // every other mention must be a scalar field chain.
+                if let HirExprKind::Local(idx) = &leaf.kind {
+                    if *idx < def.params.len()
+                        && def.params[*idx].ty == ret
+                        && mentions_scalar_except(&def.body, *idx, &leaf_ptrs)
+                    {
+                        let here = entry_copy_inner(ret);
+                        common = Some(match common {
+                            None => here,
+                            Some(c) => c.into_iter().filter(|x| here.contains(x)).collect(),
+                        });
+                        continue;
+                    }
+                    return None;
+                }
                 let HirExprKind::StructInit { ty, fields } = &leaf.kind else {
                     return None;
                 };
@@ -677,6 +700,12 @@ pub(crate) fn compute_fresh_inner_fields(
 /// freeing it with the outer block cannot dangle anything. A `Let` binding of
 /// `l` is not an expression mention.
 pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> bool {
+    mentions_scalar_except(body, l, &HashSet::new())
+}
+
+/// [`mentions_are_scalar_field_reads`] with the expressions in `exempt`
+/// (the result leaves handing the block out) not counted as mentions.
+fn mentions_scalar_except(body: &[HirStmt], l: usize, exempt: &HashSet<*const HirExpr>) -> bool {
     fn primitive(ty: TypeId) -> bool {
         matches!(
             ty,
@@ -700,14 +729,17 @@ pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> boo
         }
         matches!(base.kind, HirExprKind::Local(i) if i == l)
     }
-    fn ok(e: &HirExpr, l: usize) -> bool {
+    fn ok(e: &HirExpr, l: usize, exempt: &HashSet<*const HirExpr>) -> bool {
+        if exempt.contains(&(e as *const HirExpr)) {
+            return true;
+        }
         match &e.kind {
             HirExprKind::FieldAccess { .. } if root_is(e, l) => primitive(e.ty),
             HirExprKind::Local(i) if *i == l => false,
             _ => {
                 let mut children = Vec::new();
                 expr_children(e, &mut children);
-                children.into_iter().all(|c| ok(c, l))
+                children.into_iter().all(|c| ok(c, l, exempt))
             }
         }
     }
@@ -715,7 +747,7 @@ pub(super) fn mentions_are_scalar_field_reads(body: &[HirStmt], l: usize) -> boo
     visit_lists(body, &mut |list| {
         for stmt in list {
             for e in stmt_direct_exprs(stmt) {
-                all &= ok(e, l);
+                all &= ok(e, l, exempt);
             }
         }
     });

@@ -665,3 +665,15 @@ closed when unresolved). The twin guard is its existing `(w & -8) != 0 and
 (w & 6) == 0` check, not the seed's tag==1 test. Verified at MIR level only
 (`returned_struct_nested_free_spec.spl`, 7/7; `returned_struct_free_spec.spl`
 counts updated like the seed's); no Stage 2 build or native run.
+
+## Relay inner free (2026-12-03)
+
+`compute_fresh_inner_fields` now also admits a return leaf that is a by-value
+struct parameter. `fresh_struct_returns` already proves the param receives the
+kept site-J entry copy (`site_j_keeps_entry_copy`, `AggregateCopy` with
+`deep_fields`), so its value-struct fields are blocks of their own; the leaf
+contributes `entry_copy_deep_value_fields(ret)`. Soundness requires every other
+mention of the param to be a scalar field read (`mentions_scalar_except`), so
+nothing reads an inner block out. Negatives: `relay_inner_pushed_to_stash_not_freed`,
+`relay_inner_bound_then_stashed_not_freed`. `returned_struct_free.rs`
+`drop_relay` 2->4 and `read_in_loop` 1->2 are the intended inner frees.
