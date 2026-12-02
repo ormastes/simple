@@ -11,6 +11,7 @@ use compiler.hir.hir_lowering.items.*
 use compiler.mir.mir.*
 use compiler.mir.mir_lowering_types.{MirLowering}
 use compiler.mir._MirLowering.module_lowering.*
+use compiler.common.mir_target_context.{mir_target_context_from}
 
 struct PackedF64Audit:
     errors: [text]
@@ -20,11 +21,14 @@ struct PackedF64Audit:
     f64_last_params: [text]
 
 fn packed_f64_audit(source: text) -> PackedF64Audit:
+    packed_f64_audit_for(source, "")
+
+fn packed_f64_audit_for(source: text, target: text) -> PackedF64Audit:
     val filename = "testdata/packed_f64_array_lane.spl"
     val ast = parse_full_frontend(source, filename, "packed_f64_array_lane", Logger(level: 0))
     var hir_lowering = HirLowering.with_filename(filename)
     val hir = hir_lowering.lower_module(ast)
-    var lowering = MirLowering.new(hir.symbols)
+    var lowering = MirLowering.new_for_target(hir.symbols, mir_target_context_from(target, "x86_64", "linux", "llvm", -1))
     val mir = lowering.lower_module(hir)
     var errors: [text] = []
     for error in hir_lowering.errors:
@@ -185,3 +189,21 @@ describe "packed f64 array lane":
         val audit = packed_f64_audit("fn probe() -> i64:\n    var xs: [f64] = [1.0]\n    xs[0] += 3\n    0\n")
         expect(audit.errors.join(" | ")).to_equal("")
         expect(packed_f64_count(audit.callees, "rt_value_int_wide")).to_equal(0)
+
+    # Lane enablement matches the seed (signed_word_lane): off for baremetal
+    # and wasm, whose runtimes do not define the rt_typed_f64_* providers.
+    it "a hosted linux target takes the f64 lane":
+        val audit = packed_f64_audit_for("fn probe(v: f64) -> i64:\n    var xs: [f64] = [1.0]\n    xs.push(v)\n    0\n", "x86_64-unknown-linux-gnu")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(packed_f64_count(audit.callees, "rt_typed_f64_push")).to_be_greater_than(0)
+
+    it "a baremetal target keeps the generic boxed lowering":
+        val audit = packed_f64_audit_for("fn probe(v: f64) -> i64:\n    var xs: [f64] = [1.0]\n    xs.push(v)\n    0\n", "x86_64-unknown-none")
+        expect(audit.errors.join(" | ")).to_equal("")
+        expect(packed_f64_lane_calls(audit.callees)).to_equal(0)
+
+    it "a wasm target keeps the generic boxed lowering":
+        for target in ["wasm32-unknown-unknown", "wasm32-wasi", "wasm64-unknown-unknown"]:
+            val audit = packed_f64_audit_for("fn probe(v: f64) -> i64:\n    var xs: [f64] = [1.0]\n    xs.push(v)\n    0\n", target)
+            expect(audit.errors.join(" | ")).to_equal("")
+            expect(packed_f64_lane_calls(audit.callees)).to_equal(0)

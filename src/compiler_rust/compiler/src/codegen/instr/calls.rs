@@ -316,7 +316,7 @@ mod tests {
     /// fabricate-an-import behavior.
     #[test]
     fn non_ambiguous_private_call_keeps_fabricate_behavior() {
-        use cranelift_codegen::{ir::{types, AbiParam}, settings};
+        use cranelift_codegen::{ir::{types, AbiParam, InstBuilder}, settings};
         use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
         use cranelift_jit::{JITBuilder, JITModule};
         use cranelift_module::Module;
@@ -341,6 +341,8 @@ mod tests {
             builder.seal_block(block);
             let target = crate::mir::CallTarget::from_name("_helper");
             let outcome = super::compile_call(&mut ctx, &mut builder, &None, &target, &[]);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().return_(&[zero]);
             builder.finalize();
             outcome
         };
@@ -2610,6 +2612,33 @@ fn maybe_packed_u64_load_word<M: Module>(
     fast_value_or_runtime_1(ctx, builder, fast_ok, fast_val, "rt_value_as_u64", raw)
 }
 
+/// A typed integer-word store into a packed `[f64]` array (flag 0x80) is a
+/// runtime type error (owner decision 2026-12-01), reachable only through
+/// `any`/unsafe: branch cold to `rt_typed_f64_store_type_trap`, which does not
+/// return, so no integer word is written into a double slot. FAM runtimes have
+/// no packed f64 lane.
+fn trap_typed_word_store_into_packed_f64<M: Module>(
+    ctx: &mut InstrContext<'_, M>,
+    builder: &mut FunctionBuilder,
+    header_ptr: Value,
+) {
+    const TRAP_FN: &str = "rt_typed_f64_store_type_trap";
+    if ctx.fam_arrays || !(ctx.func_ids.contains_key(TRAP_FN) || ctx.runtime_funcs.contains_key(TRAP_FN)) {
+        return;
+    }
+    let is_f64 = f64_packed_condition(builder, header_ptr);
+    let trap_block = builder.create_block();
+    let store_block = builder.create_block();
+    builder.ins().brif(is_f64, trap_block, &[], store_block, &[]);
+    builder.set_cold_block(trap_block);
+    builder.switch_to_block(trap_block);
+    builder.seal_block(trap_block);
+    call_runtime_0(ctx, builder, TRAP_FN);
+    builder.ins().jump(store_block, &[]);
+    builder.switch_to_block(store_block);
+    builder.seal_block(store_block);
+}
+
 fn maybe_packed_u64_store_word<M: Module>(
     ctx: &mut InstrContext<'_, M>,
     builder: &mut FunctionBuilder,
@@ -2617,6 +2646,7 @@ fn maybe_packed_u64_store_word<M: Module>(
     value: Value,
     width: i64,
 ) -> Value {
+    trap_typed_word_store_into_packed_f64(ctx, builder, header_ptr);
     let word = if width == 4 {
         builder.ins().band_imm(value, 0xFFFF_FFFF)
     } else {
@@ -2829,6 +2859,7 @@ fn compile_inline_typed_words_u32_set<M: Module>(
         builder.switch_to_block(words_block);
         builder.seal_block(words_block);
     }
+    trap_typed_word_store_into_packed_f64(ctx, builder, ptr_bits);
     let data_ptr = array_items_base(builder, ptr_bits, ctx.fam_arrays);
     let slot_offset = builder.ins().imul_imm(normalized_index, 8);
     let slot_ptr = builder.ins().iadd(data_ptr, slot_offset);

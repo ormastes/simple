@@ -586,6 +586,64 @@ static void check_traps(void) {
     }
 }
 
+/* Packed f64 meeting a [u64] array (reachable only through any/unsafe).
+ * concat: the boxed array of both sides' values, in either order, as in the
+ * Rust runtime. extend into a [u64] destination: a type error that leaves the
+ * destination unchanged (no float is converted into an integer word). */
+static SplArray* words_of(const int64_t* v, int n) {
+    SplArray* a = rt_array_new_with_cap_u64(n);
+    for (int i = 0; i < n; i++) CHECK(rt_typed_words_u64_push(a, v[i]), "word push %d", i);
+    return a;
+}
+static SplArray* words_watch = NULL;
+static void words_exit_hook(void) {
+    if (!words_watch) return;
+    int ok = rt_array_len(words_watch) == 2 && rt_typed_words_u64_at(words_watch, 0) == 7 &&
+        rt_typed_words_u64_at(words_watch, 1) == 9;
+    _exit(ok ? 42 : 43);
+}
+static void check_mixed_word_kinds(void) {
+    const int64_t big = ((int64_t)1 << 62) + 3;
+    const int64_t wv[2] = { 7, big };
+    const double fv[2] = { 1.5, from_bits(NEG_ZERO) };
+    for (int order = 0; order < 2; order++) {
+        SplArray* p = rt_array_new_with_cap_f64(2);
+        for (int i = 0; i < 2; i++) rt_typed_f64_push(p, fv[i]);
+        SplArray* w = words_of(wv, 2);
+        SplArray* r = order == 0 ? rt_array_concat(p, w) : rt_array_concat(w, p);
+        CHECK(r != NULL, "concat packed f64 with [u64] (order %d) must not refuse", order);
+        if (!r) continue;
+        RtCoreArray* ra = rt_core_array_ptr(r);
+        int f0 = order == 0 ? 0 : 2, w0 = order == 0 ? 2 : 0;
+        CHECK(rt_array_len(r) == 4, "concat len (order %d)", order);
+        CHECK(!(ra->flags & (RT_CORE_ARRAY_FLAG_U64_PACKED | RT_CORE_ARRAY_FLAG_F64_PACKED)), "concat result is boxed (order %d)", order);
+        uint64_t bits = 0;
+        CHECK(generic_bits_at(r, f0, &bits) && bits == to_bits(1.5), "concat float 0 (order %d)", order);
+        CHECK(generic_bits_at(r, f0 + 1, &bits) && bits == NEG_ZERO, "concat float 1 (order %d)", order);
+        CHECK(rt_value_as_u64(rt_array_get(r, w0)) == 7, "concat word 0 (order %d)", order);
+        CHECK(rt_value_as_u64(rt_array_get(r, w0 + 1)) == big, "concat wide word 1 (order %d)", order);
+    }
+    for (int count = 0; count < 2; count++) {
+        fflush(NULL);
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork"); exit(2); }
+        if (pid == 0) {
+            const int64_t keep[2] = { 7, 9 };
+            SplArray* dst = words_of(keep, 2);
+            SplArray* src = packed_of(&sets[4]);
+            fclose(stderr); /* the trap's message is expected */
+            atexit(words_exit_hook);
+            words_watch = dst;
+            rt_array_extend_i64(V(dst), V(src), count == 0 ? 1 : -1);
+            _exit(0); /* reached only if the trap did not fire */
+        }
+        int status = 0;
+        waitpid(pid, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42,
+            "extend packed f64 into [u64] (count case %d) must trap with the destination unchanged: status %d", count, status);
+    }
+}
+
 static void check_accounting(void) {
     int64_t count0 = rt_heap_registry_count();
     int64_t allocs0 = atomic_load_explicit(&rt_core_heap_total_allocs, memory_order_relaxed);
@@ -678,6 +736,7 @@ int main(void) {
     check_decided_differences();
     check_aliasing();
     check_traps();
+    check_mixed_word_kinds();
     check_accounting();
     check_data_pointer();
     check_threads();
