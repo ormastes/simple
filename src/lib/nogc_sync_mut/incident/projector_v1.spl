@@ -1,0 +1,353 @@
+"""Read-only incident occurrence projector & health aggregator (plan §9/§10).
+
+Groups IncidentRecordV1 occurrences by fingerprint_v1, tracks first/last seen
+and counts, and optionally cross-checks curated bug links via
+load_bug_database_checked without ever touching frozen bug_db.sdn or creating
+absent spool directories.
+"""
+
+use std.common.incident.model_v1.{
+    IncidentBytesV1, IncidentCategory, IncidentComponentV1, IncidentCountV1,
+    IncidentRecordV1, IncidentRuleV1, IncidentSeverity, FingerprintV1,
+    OccurrenceIdV1, incident_severity_to_text
+}
+use std.common.incident.health_v1.{
+    ExecutionHealthSummaryV1, RuntimeMetricsSummaryV1, RegressionStatusSummaryV1
+}
+use std.io_runtime.{file_exists, is_dir}
+use std.nogc_sync_mut.database.bug.{
+    BugDatabase, BugSeverity, BugStatus, load_bug_database_checked, status_to_string
+}
+use std.nogc_sync_mut.incident.occurrence_store_v1.{
+    OccurrenceStoreV1, OccurrenceReadListV1, SpoolPresenceV1
+}
+
+pub struct IncidentGroupV1:
+    fingerprint: FingerprintV1
+    category: IncidentCategory
+    severity: IncidentSeverity
+    component: IncidentComponentV1
+    rule: IncidentRuleV1
+    count: IncidentCountV1
+    first_seen: text
+    last_seen: text
+    latest_occurrence_id: OccurrenceIdV1
+    latest_summary: text
+    linked_bug_id: text
+    linked_bug_status: text
+
+fn _severity_rank(sev: IncidentSeverity) -> i64:
+    match sev:
+        case IncidentSeverity.Critical: 5
+        case IncidentSeverity.High: 4
+        case IncidentSeverity.Medium: 3
+        case IncidentSeverity.Low: 2
+        case IncidentSeverity.Info: 1
+
+fn _higher_severity(a: IncidentSeverity, b: IncidentSeverity) -> IncidentSeverity:
+    if _severity_rank(b) > _severity_rank(a): b else: a
+
+fn _bug_status_label(db_opt: BugDatabase?, bug_id: text) -> text:
+    if bug_id == "":
+        return ""
+    match db_opt:
+        case None: "unchecked"
+        case Some(db):
+            match db.get_bug(bug_id):
+                case Some(bug): status_to_string(bug.status)
+                case None: "missing"
+
+pub fn project_incident_groups_v1(records: [IncidentRecordV1], bug_db: BugDatabase?) -> [IncidentGroupV1]:
+    """Group occurrences deterministically by fingerprint_v1."""
+    var groups: [IncidentGroupV1] = []
+    var idx_by_fp: Dict<text, i64> = {}
+    for rec in records:
+        val fp = rec.fingerprint.value
+        if idx_by_fp.contains_key(fp):
+            val idx = idx_by_fp[fp]
+            val prev = groups[idx]
+            val first = if prev.first_seen == "" or (rec.observed_at != "" and rec.observed_at < prev.first_seen): rec.observed_at else: prev.first_seen
+            var last = prev.last_seen
+            var latest_id = prev.latest_occurrence_id
+            var latest_summary = prev.latest_summary
+            if prev.last_seen == "" or (rec.observed_at != "" and rec.observed_at >= prev.last_seen):
+                last = rec.observed_at
+                latest_id = rec.occurrence_id
+                latest_summary = rec.summary
+            var linked_id = prev.linked_bug_id
+            var linked_status = prev.linked_bug_status
+            if linked_id == "" and rec.bug_id != "":
+                linked_id = rec.bug_id
+                linked_status = _bug_status_label(bug_db, rec.bug_id)
+            groups[idx] = IncidentGroupV1(
+                fingerprint: prev.fingerprint,
+                category: prev.category,
+                severity: _higher_severity(prev.severity, rec.severity),
+                component: prev.component,
+                rule: prev.rule,
+                count: IncidentCountV1(value: prev.count.value + 1),
+                first_seen: first,
+                last_seen: last,
+                latest_occurrence_id: latest_id,
+                latest_summary: latest_summary,
+                linked_bug_id: linked_id,
+                linked_bug_status: linked_status
+            )
+        else:
+            idx_by_fp[fp] = groups.len()
+            val b_status = _bug_status_label(bug_db, rec.bug_id)
+            groups.push(IncidentGroupV1(
+                fingerprint: rec.fingerprint,
+                category: rec.category,
+                severity: rec.severity,
+                component: rec.component,
+                rule: rec.rule,
+                count: IncidentCountV1(value: 1),
+                first_seen: rec.observed_at,
+                last_seen: rec.observed_at,
+                latest_occurrence_id: rec.occurrence_id,
+                latest_summary: rec.summary,
+                linked_bug_id: rec.bug_id,
+                linked_bug_status: b_status
+            ))
+    groups
+
+struct _BugDbReadSummary:
+    present: bool
+    corrupt_error: text
+    db: BugDatabase?
+    total: i64
+    open_count: i64
+    fixed_count: i64
+    wontfix_count: i64
+    open_p0: i64
+    open_p1: i64
+    open_important: i64
+    health: text
+
+fn _read_bug_db_summary(bug_db_path: text) -> _BugDbReadSummary:
+    if bug_db_path == "" or not file_exists(bug_db_path):
+        return _BugDbReadSummary(
+            present: false, corrupt_error: "", db: None,
+            total: 0, open_count: 0, fixed_count: 0, wontfix_count: 0,
+            open_p0: 0, open_p1: 0, open_important: 0, health: "unavailable"
+        )
+    match load_bug_database_checked(bug_db_path):
+        case Err(reason):
+            _BugDbReadSummary(
+                present: true, corrupt_error: reason, db: None,
+                total: 0, open_count: 0, fixed_count: 0, wontfix_count: 0,
+                open_p0: 0, open_p1: 0, open_important: 0, health: "corrupt"
+            )
+        case Ok(db):
+            val bugs = db.all_bugs()
+            var open_count: i64 = 0
+            var fixed_count: i64 = 0
+            var wontfix_count: i64 = 0
+            var open_p0: i64 = 0
+            var open_p1: i64 = 0
+            var open_important: i64 = 0
+            for b in bugs:
+                val is_open = b.status == BugStatus.Open or b.status == BugStatus.Investigating or b.status == BugStatus.Confirmed
+                if is_open:
+                    open_count = open_count + 1
+                    if b.severity == BugSeverity.P0:
+                        open_p0 = open_p0 + 1
+                    elif b.severity == BugSeverity.P1:
+                        open_p1 = open_p1 + 1
+                    elif b.severity == BugSeverity.Important:
+                        open_important = open_important + 1
+                elif b.status == BugStatus.Fixed or b.status == BugStatus.Closed:
+                    fixed_count = fixed_count + 1
+                elif b.status == BugStatus.Wontfix:
+                    wontfix_count = wontfix_count + 1
+            val health = if open_p0 > 0: "critical" elif open_p1 > 3: "attention" else: "good"
+            _BugDbReadSummary(
+                present: true, corrupt_error: "", db: Some(db),
+                total: bugs.len(), open_count: open_count,
+                fixed_count: fixed_count, wontfix_count: wontfix_count,
+                open_p0: open_p0, open_p1: open_p1, open_important: open_important,
+                health: health
+            )
+
+fn _read_spool_readonly(spool_dir: text) -> OccurrenceReadListV1:
+    val store = OccurrenceStoreV1.default_at(spool_dir)
+    store.list_occurrences_readonly(IncidentCountV1(value: 0))
+
+pub class IncidentProjectorV1:
+    spool_dir: text
+    bug_db_path: text
+
+    static fn new(spool_dir: text, bug_db_path: text) -> IncidentProjectorV1:
+        IncidentProjectorV1(spool_dir: spool_dir, bug_db_path: bug_db_path)
+
+    fn groups_readonly() -> Result<[IncidentGroupV1], text>:
+        val spool = _read_spool_readonly(self.spool_dir)
+        val bdb = _read_bug_db_summary(self.bug_db_path)
+        if bdb.corrupt_error != "":
+            return Err(bdb.corrupt_error)
+        Ok(project_incident_groups_v1(spool.records, bdb.db))
+
+    fn execution_health_readonly() -> ExecutionHealthSummaryV1:
+        val spool = _read_spool_readonly(self.spool_dir)
+        val bdb = _read_bug_db_summary(self.bug_db_path)
+        val spool_present = spool.presence == SpoolPresenceV1.Present
+        if not spool_present and not bdb.present:
+            return ExecutionHealthSummaryV1(
+                status: "unavailable",
+                source: "none",
+                total_occurrences: IncidentCountV1(value: 0),
+                unique_fingerprints: IncidentCountV1(value: 0),
+                dropped_count: IncidentCountV1(value: 0),
+                quarantined_count: IncidentCountV1(value: 0),
+                open_critical_bugs: IncidentCountV1(value: 0),
+                open_high_bugs: IncidentCountV1(value: 0),
+                open_bugs: IncidentCountV1(value: 0),
+                note: "incident spool and bug database are absent"
+            )
+        if bdb.corrupt_error != "":
+            return ExecutionHealthSummaryV1(
+                status: "degraded",
+                source: self.bug_db_path,
+                total_occurrences: spool.total_valid,
+                unique_fingerprints: IncidentCountV1(value: 0),
+                dropped_count: spool.stats.dropped_count,
+                quarantined_count: IncidentCountV1(value: spool.stats.quarantined_count.value + spool.corrupt_count.value),
+                open_critical_bugs: IncidentCountV1(value: 0),
+                open_high_bugs: IncidentCountV1(value: 0),
+                open_bugs: IncidentCountV1(value: 0),
+                note: "bug_db error: {bdb.corrupt_error}"
+            )
+        val groups = project_incident_groups_v1(spool.records, bdb.db)
+        val quarantined = spool.stats.quarantined_count.value + spool.corrupt_count.value
+        val degraded = spool.stats.dropped_count.value > 0 or quarantined > 0 or bdb.open_p0 > 0
+        val status = if degraded: "degraded" else: "ok"
+        val source = if spool_present and bdb.present: "spool+bug_db" elif spool_present: "spool" else: "bug_db"
+        var note = ""
+        if not spool_present:
+            note = "incident spool absent; reporting bug_db only"
+        elif quarantined > 0:
+            note = "{quarantined} corrupt or quarantined spool record(s)"
+        ExecutionHealthSummaryV1(
+            status: status,
+            source: source,
+            total_occurrences: spool.total_valid,
+            unique_fingerprints: IncidentCountV1(value: groups.len()),
+            dropped_count: spool.stats.dropped_count,
+            quarantined_count: IncidentCountV1(value: quarantined),
+            open_critical_bugs: IncidentCountV1(value: bdb.open_p0),
+            open_high_bugs: IncidentCountV1(value: bdb.open_p1),
+            open_bugs: IncidentCountV1(value: bdb.open_count),
+            note: note
+        )
+
+    fn runtime_metrics_readonly() -> RuntimeMetricsSummaryV1:
+        val spool = _read_spool_readonly(self.spool_dir)
+        val bdb = _read_bug_db_summary(self.bug_db_path)
+        val spool_present = spool.presence == SpoolPresenceV1.Present
+        if not spool_present and not bdb.present:
+            return RuntimeMetricsSummaryV1(
+                status: "unavailable",
+                source: "none",
+                spool_files: IncidentCountV1(value: 0),
+                spool_bytes: IncidentBytesV1(value: 0),
+                dropped_count: IncidentCountV1(value: 0),
+                quarantined_count: IncidentCountV1(value: 0),
+                write_errors: IncidentCountV1(value: 0),
+                bug_db_total: IncidentCountV1(value: 0),
+                bug_db_open: IncidentCountV1(value: 0),
+                bug_db_fixed: IncidentCountV1(value: 0),
+                note: "incident spool and bug database are absent"
+            )
+        if bdb.corrupt_error != "":
+            return RuntimeMetricsSummaryV1(
+                status: "degraded",
+                source: self.bug_db_path,
+                spool_files: spool.stats.file_count,
+                spool_bytes: spool.stats.total_bytes,
+                dropped_count: spool.stats.dropped_count,
+                quarantined_count: IncidentCountV1(value: spool.stats.quarantined_count.value + spool.corrupt_count.value),
+                write_errors: spool.stats.write_errors,
+                bug_db_total: IncidentCountV1(value: 0),
+                bug_db_open: IncidentCountV1(value: 0),
+                bug_db_fixed: IncidentCountV1(value: 0),
+                note: "bug_db error: {bdb.corrupt_error}"
+            )
+        val quarantined = spool.stats.quarantined_count.value + spool.corrupt_count.value
+        val degraded = spool.stats.write_errors.value > 0 or spool.stats.dropped_count.value > 0 or quarantined > 0
+        val status = if degraded: "degraded" else: "ok"
+        val source = if spool_present and bdb.present: "spool+bug_db" elif spool_present: "spool" else: "bug_db"
+        val note = if not spool_present: "incident spool absent; reporting bug_db only" else: ""
+        RuntimeMetricsSummaryV1(
+            status: status,
+            source: source,
+            spool_files: spool.stats.file_count,
+            spool_bytes: spool.stats.total_bytes,
+            dropped_count: spool.stats.dropped_count,
+            quarantined_count: IncidentCountV1(value: quarantined),
+            write_errors: spool.stats.write_errors,
+            bug_db_total: IncidentCountV1(value: bdb.total),
+            bug_db_open: IncidentCountV1(value: bdb.open_count),
+            bug_db_fixed: IncidentCountV1(value: bdb.fixed_count),
+            note: note
+        )
+
+    fn regression_status_readonly() -> RegressionStatusSummaryV1:
+        val spool = _read_spool_readonly(self.spool_dir)
+        val bdb = _read_bug_db_summary(self.bug_db_path)
+        val spool_present = spool.presence == SpoolPresenceV1.Present
+        if not spool_present and not bdb.present:
+            return RegressionStatusSummaryV1(
+                status: "unavailable",
+                source: "none",
+                total_bugs: IncidentCountV1(value: 0),
+                open_bugs: IncidentCountV1(value: 0),
+                fixed_bugs: IncidentCountV1(value: 0),
+                wontfix_bugs: IncidentCountV1(value: 0),
+                open_p0: IncidentCountV1(value: 0),
+                open_p1: IncidentCountV1(value: 0),
+                open_important: IncidentCountV1(value: 0),
+                recurring_fingerprints: IncidentCountV1(value: 0),
+                health: "unavailable",
+                note: "bug database and incident spool are absent"
+            )
+        if bdb.corrupt_error != "":
+            return RegressionStatusSummaryV1(
+                status: "degraded",
+                source: self.bug_db_path,
+                total_bugs: IncidentCountV1(value: 0),
+                open_bugs: IncidentCountV1(value: 0),
+                fixed_bugs: IncidentCountV1(value: 0),
+                wontfix_bugs: IncidentCountV1(value: 0),
+                open_p0: IncidentCountV1(value: 0),
+                open_p1: IncidentCountV1(value: 0),
+                open_important: IncidentCountV1(value: 0),
+                recurring_fingerprints: IncidentCountV1(value: 0),
+                health: "corrupt",
+                note: "bug_db error: {bdb.corrupt_error}"
+            )
+        val groups = project_incident_groups_v1(spool.records, bdb.db)
+        var recurring: i64 = 0
+        for g in groups:
+            if g.count.value > 1:
+                recurring = recurring + 1
+        val degraded = bdb.open_p0 > 0 or recurring > 0 or not bdb.present
+        val status = if degraded: "degraded" else: "ok"
+        val source = if bdb.present and spool_present: "bug_db+spool" elif bdb.present: "bug_db" else: "spool"
+        val note = if not bdb.present: "bug_db absent; reporting incident recurrence only" else: ""
+        RegressionStatusSummaryV1(
+            status: status,
+            source: source,
+            total_bugs: IncidentCountV1(value: bdb.total),
+            open_bugs: IncidentCountV1(value: bdb.open_count),
+            fixed_bugs: IncidentCountV1(value: bdb.fixed_count),
+            wontfix_bugs: IncidentCountV1(value: bdb.wontfix_count),
+            open_p0: IncidentCountV1(value: bdb.open_p0),
+            open_p1: IncidentCountV1(value: bdb.open_p1),
+            open_important: IncidentCountV1(value: bdb.open_important),
+            recurring_fingerprints: IncidentCountV1(value: recurring),
+            health: bdb.health,
+            note: note
+        )
+
+export IncidentGroupV1, IncidentProjectorV1, project_incident_groups_v1

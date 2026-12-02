@@ -1,0 +1,123 @@
+"""
+# Execution Health and Incident Pipeline System Specification
+
+**Requirements:** REPORT-01, REPORT-02, MCP-HEALTH-001 (end-to-end masked spool emission -> fingerprint grouping -> bug link check -> read-only MCP health projection)
+"""
+
+# @feature execution_health_and_incidents
+# tag: system
+
+use std.spec.*
+use std.io_runtime.{dir_create_all, dir_remove_all, file_read, is_dir, time_now_unix_micros}
+use std.common.incident.model_v1.{
+    INCIDENT_SCHEMA_VERSION_V1,
+    IncidentCategory, IncidentSeverity, IncidentEvidenceQuality, IncidentStatus,
+    IncidentIdV1, OccurrenceIdV1, IncidentComponentV1, IncidentRuleV1,
+    IncidentMicrosV1, IncidentRecordV1, IncidentEmitOutcomeV1
+}
+use std.common.incident.fingerprint_v1.{INCIDENT_FINGERPRINT_VERSION_V1, incident_fingerprint_v1}
+use std.nogc_sync_mut.incident.spool_sink_v1.{SpoolIncidentSinkV1}
+use std.nogc_sync_mut.incident.projector_v1.{IncidentProjectorV1}
+use std.database.bug.{Bug, BugSeverity, BugStatus, create_bug_database}
+use app.mcp.main_dispatch.{dispatch_tool}
+
+fn _sys_dir(tag: text) -> text:
+    val dir = "build/tmp_sys_exec_health_{tag}_{time_now_unix_micros()}"
+    val _rm = dir_remove_all(dir)
+    expect(dir_create_all(dir)).to_equal(true)
+    dir
+
+describe "System: end-to-end incident spool to read-only MCP health projection":
+    it "redacts secrets, groups normalized occurrences, cross-checks sharded bug DB, and serves MCP tools read-only":
+        # @req REPORT-01
+        # @req REPORT-02
+        # @req MCP-HEALTH-001
+        step("Setup isolated spool directory and sharded bug database")
+        val root = _sys_dir("e2e")
+        val spool = root + "/incidents"
+        val bug_db = root + "/bug_db.sdn"
+
+        var db = create_bug_database(bug_db)
+        expect(db.add_bug(Bug(
+            id: "bug_sys_01", severity: BugSeverity.P0, status: BugStatus.Open, title: "Critical timeout",
+            description: ["timeout in worker"], file: "src/app/mcp/main.spl", line: 42,
+            reproducible_by: "test/01_unit/x_spec.spl", fix_strategy: [], investigation_log: [],
+            created_at: "2026-12-02", updated_at: "2026-12-02", valid: true
+        ))).to_equal(true)
+        expect(db.save()).to_equal(true)
+
+        step("Emit two recurring occurrences with volatile PIDs and embedded secrets")
+        var sink = SpoolIncidentSinkV1.default_at(spool)
+        val comp = IncidentComponentV1(value: "mcp.worker")
+        val rule = IncidentRuleV1(value: "WATCH-02")
+        val summary1 = "worker pid=101 crashed at 0xdeadbeef token=supersecret12345"
+        val summary2 = "worker pid=202 crashed at 0xcafebabe token=anothersecret999"
+        val fp1 = incident_fingerprint_v1(IncidentCategory.Crash, comp, rule, "exec", summary1, ["/tmp/r1/src/app/mcp/main.spl:42"])
+        val fp2 = incident_fingerprint_v1(IncidentCategory.Crash, comp, rule, "exec", summary2, ["/tmp/r2/src/app/mcp/main.spl:42"])
+        expect(fp1.value).to_equal(fp2.value)
+
+        val rec1 = IncidentRecordV1(
+            schema_version: INCIDENT_SCHEMA_VERSION_V1,
+            incident_id: IncidentIdV1(value: "inc-sys-1"),
+            occurrence_id: OccurrenceIdV1(value: "occ-sys-1"),
+            fingerprint: fp1,
+            fingerprint_version: INCIDENT_FINGERPRINT_VERSION_V1,
+            build_id: "b1", source_revision: "rev1", target_triple: "x86_64-linux",
+            runtime_family: "nogc_sync_mut", requested_engine: "native", actual_engine: "native", provider: "aot",
+            component: comp, rule: rule,
+            category: IncidentCategory.Crash, severity: IncidentSeverity.Critical,
+            status: IncidentStatus.Observed, evidence_quality: IncidentEvidenceQuality.Complete,
+            observed_at: "2026-12-02T01:00:00Z", monotonic_elapsed_us: IncidentMicrosV1(value: 100),
+            exit_reason: "sigsegv", last_stage: "exec", summary: summary1,
+            normalized_frames: ["/tmp/r1/src/app/mcp/main.spl:42"],
+            event_tail: ["Authorization: Bearer my_jwt_token_value"], bug_id: "bug_sys_01"
+        )
+        val rec2 = IncidentRecordV1(
+            schema_version: INCIDENT_SCHEMA_VERSION_V1,
+            incident_id: IncidentIdV1(value: "inc-sys-2"),
+            occurrence_id: OccurrenceIdV1(value: "occ-sys-2"),
+            fingerprint: fp2,
+            fingerprint_version: INCIDENT_FINGERPRINT_VERSION_V1,
+            build_id: "b1", source_revision: "rev1", target_triple: "x86_64-linux",
+            runtime_family: "nogc_sync_mut", requested_engine: "native", actual_engine: "native", provider: "aot",
+            component: comp, rule: rule,
+            category: IncidentCategory.Crash, severity: IncidentSeverity.Critical,
+            status: IncidentStatus.Observed, evidence_quality: IncidentEvidenceQuality.Complete,
+            observed_at: "2026-12-02T02:00:00Z", monotonic_elapsed_us: IncidentMicrosV1(value: 200),
+            exit_reason: "sigsegv", last_stage: "exec", summary: summary2,
+            normalized_frames: ["/tmp/r2/src/app/mcp/main.spl:42"],
+            event_tail: [], bug_id: "bug_sys_01"
+        )
+        expect(sink.emit(rec1) == IncidentEmitOutcomeV1.Recorded).to_equal(true)
+        expect(sink.emit(rec2) == IncidentEmitOutcomeV1.Recorded).to_equal(true)
+
+        step("Verify raw secrets never hit disk")
+        val on_disk = file_read(spool + "/occ-sys-1.sdn")
+        expect(on_disk.contains("supersecret12345")).to_equal(false)
+        expect(on_disk.contains("my_jwt_token_value")).to_equal(false)
+        expect(on_disk).to_contain("[REDACTED]")
+
+        step("Verify projector groups both occurrences and resolves linked bug without mutating bug_db.sdn")
+        val bug_db_before = file_read(bug_db)
+        val proj = IncidentProjectorV1.new(spool, bug_db)
+        val groups = proj.groups_readonly().unwrap()
+        expect(groups.len()).to_equal(1)
+        expect(groups[0].count.value).to_equal(2)
+        expect(groups[0].linked_bug_id).to_equal("bug_sys_01")
+        expect(groups[0].linked_bug_status).to_equal("Open")
+
+        step("Verify MCP dispatch serves all 5 read-only diagnostic tools")
+        val args = "\"spool_dir\":\"" + spool + "\",\"bug_db\":\"" + bug_db + "\""
+        val eh = dispatch_tool("1", "execution_health", "{\"arguments\":{" + args + ",\"format\":\"json\"}}")
+        expect(eh).to_contain("degraded")
+        expect(eh).to_contain("open_critical_bugs")
+        val rm = dispatch_tool("2", "runtime_metrics", "{\"arguments\":{" + args + "}}")
+        expect(rm).to_contain("runtime_metrics |")
+        val il = dispatch_tool("3", "incident_list", "{\"arguments\":{" + args + ",\"limit\":1}}")
+        expect(il).to_contain("incidents |")
+        val ig = dispatch_tool("4", "incident_get", "{\"arguments\":{\"occurrence_id\":\"occ-sys-1\",\"spool_dir\":\"" + spool + "\"}}")
+        expect(ig).to_contain("occ-sys-1")
+        val rs = dispatch_tool("5", "regression_status", "{\"arguments\":{" + args + "}}")
+        expect(rs).to_contain("critical")
+        expect(file_read(bug_db)).to_equal(bug_db_before)
+        val _rm = dir_remove_all(root)
