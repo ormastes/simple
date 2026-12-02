@@ -659,11 +659,14 @@ pub fn match_advice_for_join_point(config: WeavingConfig, join_point: JoinPoint)
     if not config.enabled:
         return AdviceMatchResult(matched: [], diagnostics: [])
 
+    match_advice_for_rules(weavingconfig_all_rules(config), join_point)
+
+# The caller can reuse the flattened rules for a whole function.
+fn match_advice_for_rules(rules: [WeavingRule], join_point: JoinPoint) -> AdviceMatchResult:
     var matched: [MatchedAdvice] = []
     var diagnostics: [WeavingDiagnostic] = []
 
-    val all_rules = weavingconfig_all_rules(config)
-    for rule in all_rules:
+    for rule in rules:
         # Function-execution predicates describe the function boundary, not
         # each instruction in that function. Explicit join:* rules still own
         # instruction selection.
@@ -700,8 +703,23 @@ fn weave_function(config: WeavingConfig, func_name: text, module_path: text, att
     if not config.enabled:
         return WeavingResult.empty()
 
-    val join_points = detect_join_points(
-        config, func_name, module_path, attributes, effects, blocks)
+    # Context rules only match execution. Keep the full form-grouped order
+    # for the entry and unused-rule diagnostics, but don't repeatedly copy
+    # and test those rules at instruction join points.
+    val all_rules = weavingconfig_all_rules(config)
+    if all_rules.len() == 0:
+        return WeavingResult.empty()
+
+    var instruction_rules: [WeavingRule] = []
+    for rule in all_rules:
+        if rule.predicate_text.trim().starts_with("join:"):
+            instruction_rules.push(rule)
+    # No explicit join selectors means no instruction advice can match.
+    # Public detect_join_points still returns its full inventory.
+    val join_points = if instruction_rules.len() == 0:
+        detect_join_points(config, func_name, module_path, attributes, effects, [])
+    else:
+        detect_join_points(config, func_name, module_path, attributes, effects, blocks)
 
     var all_calls: [AdviceCallInfo] = []
     var all_diags: [WeavingDiagnostic] = []
@@ -710,7 +728,8 @@ fn weave_function(config: WeavingConfig, func_name: text, module_path: text, att
     var used_rules: [text] = []
 
     for jp in join_points:
-        val match_result = match_advice_for_join_point(config, jp)
+        val rules = if jp.kind == JoinPointKind.Execution: all_rules else: instruction_rules
+        val match_result = match_advice_for_rules(rules, jp)
         val advices = match_result.matched
         val diags = match_result.diagnostics
 
@@ -734,7 +753,6 @@ fn weave_function(config: WeavingConfig, func_name: text, module_path: text, att
                 used_rules.push(a.advice_function)
 
     # Warn about unused advice rules
-    val all_rules = weavingconfig_all_rules(config)
     for rule in all_rules:
         if not used_rules.contains(rule.advice_function):
             var diag = WeavingDiagnostic.warning("Advice '{rule.advice_function}' was never applied")
