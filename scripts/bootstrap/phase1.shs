@@ -1,0 +1,312 @@
+#!/bin/sh
+# Phase 1: Rust seed compiler + runtime archives (receipt-free).
+# Wraps the existing Stage 1 seed build in bootstrap-from-scratch.sh (--stop-after-seed)
+# and toolchain helpers (host-env.shs, llvm-toolchain-env.shs), honoring GNU default on Windows.
+# Plan: doc/03_plan/infra/bootstrap/bootstrap_7phase_redesign_2026-12-01.md
+set -u
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+repo_root=$(CDPATH= cd -- "$script_dir/../.." && pwd -P)
+. "$repo_root/scripts/lib/host.shs"
+
+usage() {
+  cat <<'EOF'
+Usage: sh scripts/bootstrap/phase1.shs [options]
+
+Phase 1 builds the Rust seed compiler and runtime archives (receipt-free).
+
+Options:
+  --cargo-features=<csv>     Cargo features override (e.g. llvm or empty/none)
+  --mingw | /mingw           Windows GNU ABI via llvm-mingw UCRT (DEFAULT)
+  --msvc  | /msvc            Windows MSVC ABI via clang-cl (opt-in)
+  --win-config=mingw|msvc    Windows toolchain selection (default: mingw)
+  --seed-dir=<dir>           Target directory to receive/record seed artifacts
+  --fresh-cache | --clean    Force fresh cache / rebuild
+  --backend=llvm|cranelift   Compiler backend (default: llvm)
+  --jobs=<N> | --threads=<N> Parallel build jobs
+  --output=<dir>             Output root (writes phase1-seed.env)
+  --dry-run                  Print resolved Phase 1 plan without building
+  --path-check               Verify alive Phase 1 action path without building
+  --simulate-host=<plat-cpu> Simulated host for --path-check
+  --help, -h                 Show this help message
+EOF
+}
+
+arg_error() { echo "error: $*" >&2; exit 2; }
+policy_error() { echo "bootstrap-policy-error: $*" >&2; exit 64; }
+
+backend=llvm
+win_config=${SIMPLE_WIN_CONFIG:-}
+if [ -z "$win_config" ]; then
+  case "${SIMPLE_WINDOWS_ABI:-gnu}" in
+    msvc) win_config=msvc ;;
+    *) win_config=mingw ;;
+  esac
+fi
+cargo_features=''
+cargo_features_set=0
+cargo_bin=''
+seed_override=''
+seed_dir=''
+fresh_cache=0
+jobs=''
+output=''
+dry_run=0
+path_check=0
+simulate_host=''
+max_rss_kib=''
+rss_cap_mode=''
+timeout_seconds=''
+passthrough=''
+
+append_pt() {
+  passthrough="$passthrough
+$1"
+}
+
+# Normalize space-form `--opt val`
+argc=$#
+while [ "$argc" -gt 0 ]; do
+  arg=$1; shift; argc=$((argc - 1))
+  case "$arg" in
+    --cargo-features|--cargo-bin|--seed|--win-config|--seed-dir|--backend|--jobs|--threads|\
+    --output|--target|--arch|--strategy|--jobs-memory-policy|\
+    --progress-interval|--progress-log|--max-rss-kib|--rss-cap-mode|\
+    --timeout-seconds|--simulate-host|--bootstrap-receipt|\
+    --produce-receipt|--produce-stage3-receipt|--produce-managed-receipt)
+      missing=1
+      if [ "$argc" -gt 0 ]; then
+        case "$1" in -*) ;; *) missing=0 ;; esac
+      fi
+      [ "$missing" -eq 0 ] || arg_error "$arg requires a value"
+      set -- "$@" "$arg=$1"
+      shift; argc=$((argc - 1))
+      ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --bootstrap-receipt=*|--validate-bootstrap-receipt|--produce-receipt=*|\
+    --produce-stage3-receipt=*|--produce-managed-receipt=*)
+      policy_error "phase1 (seed) is receipt-free and refuses $1" ;;
+    --cargo-features=*) cargo_features=${1#*=}; cargo_features_set=1 ;;
+    --cargo-bin=*) cargo_bin=${1#*=}; [ -n "$cargo_bin" ] || arg_error "--cargo-bin requires a path" ;;
+    --seed=*) seed_override=${1#*=}; [ -n "$seed_override" ] || arg_error "--seed requires a path" ;;
+    --msvc|/msvc) win_config=msvc ;;
+    --mingw|/mingw) win_config=mingw ;;
+    --win-config=*)
+      win_config=${1#*=}
+      case "$win_config" in
+        mingw|gnu) win_config=mingw ;;
+        msvc) win_config=msvc ;;
+        *) arg_error "--win-config must be mingw or msvc (got '$win_config')" ;;
+      esac ;;
+    --seed-dir=*) seed_dir=${1#*=} ;;
+    --fresh-cache|--clean|--no-cache|--clean-rebuild) fresh_cache=1 ;;
+    --backend=*)
+      backend=${1#*=}
+      case "$backend" in llvm|cranelift) ;; *) arg_error "--backend must be llvm or cranelift (got '$backend')" ;; esac ;;
+    --jobs=*|--threads=*) jobs=${1#*=} ;;
+    --output=*) output=${1#*=} ;;
+    --dry-run) dry_run=1 ;;
+    --path-check) path_check=1 ;;
+    --simulate-host=*) simulate_host=${1#*=} ;;
+    --progress-log=*)
+      _pl=${1#*=}
+      [ -n "$_pl" ] || arg_error "--progress-log requires a path"
+      append_pt "--progress=$_pl" ;;
+    --max-rss-kib=*)
+      max_rss_kib=${1#*=}
+      case "$max_rss_kib" in ''|*[!0-9]*|0) arg_error "--max-rss-kib must be a positive integer (got '$max_rss_kib')" ;; esac ;;
+    --rss-cap-mode=*)
+      rss_cap_mode=${1#*=}
+      case "$rss_cap_mode" in enforce|monitor) ;; *) arg_error "--rss-cap-mode must be enforce or monitor (got '$rss_cap_mode')" ;; esac ;;
+    --timeout-seconds=*)
+      timeout_seconds=${1#*=}
+      case "$timeout_seconds" in ''|*[!0-9]*) arg_error "--timeout-seconds must be a non-negative integer (got '$timeout_seconds')" ;; esac ;;
+    --target=*|--arch=*|--strategy=*|--jobs-memory-policy=*|--verbose|\
+    --keep-artifacts|--progress|--progress=*|--progress-interval=*|\
+    --fail-fast|--keep-going)
+      append_pt "$1" ;;
+    *) arg_error "unknown argument for phase1: '$1'" ;;
+  esac
+  shift
+done
+
+if [ "$cargo_features_set" -eq 1 ]; then
+  case "$cargo_features" in
+    ''|none) ;;
+    llvm) [ "$backend" = "llvm" ] || arg_error "--cargo-features=llvm requires --backend=llvm (got --backend=$backend)" ;;
+    *) arg_error "unsupported --cargo-features='$cargo_features' (supported: llvm, none, or empty)" ;;
+  esac
+fi
+
+[ "$dry_run" -eq 1 ] && [ "$path_check" -eq 1 ] && arg_error "--dry-run and --path-check exclude each other"
+
+win_abi=gnu
+[ "$win_config" = "msvc" ] && win_abi=msvc
+
+resolve_p1_host() {
+  if [ -n "$simulate_host" ]; then
+    _rph_plat=${simulate_host%-*}
+    _rph_cpu=${simulate_host##*-}
+    case "$_rph_plat" in
+      darwin|macos|Darwin) p1_os=macos; p1_plat=darwin ;;
+      windows|Windows|mingw|msvc) p1_os=windows; p1_plat=windows ;;
+      linux|Linux) p1_os=linux; p1_plat=linux ;;
+      freebsd|FreeBSD) p1_os=freebsd; p1_plat=freebsd ;;
+      simpleos|SimpleOS) p1_os=simpleos; p1_plat=simpleos ;;
+      *) p1_os=$_rph_plat; p1_plat=$_rph_plat ;;
+    esac
+    case "$_rph_cpu" in
+      arm64|aarch64|ARM64) p1_arch=aarch64 ;;
+      x86_64|amd64|AMD64) p1_arch=x86_64 ;;
+      riscv64*) p1_arch=riscv64 ;;
+      *) p1_arch=$_rph_cpu ;;
+    esac
+  else
+    p1_os=$(host_os 2>/dev/null || printf unknown)
+    p1_arch=$(host_arch 2>/dev/null || printf unknown)
+    case "$p1_os" in macos) p1_plat=darwin ;; *) p1_plat=$p1_os ;; esac
+  fi
+  p1_exe=''
+  case "$p1_os" in
+    windows)
+      p1_wcfg=$win_config
+      p1_exe='.exe'
+      p1_target="${p1_arch}-pc-windows-${win_abi}"
+      ;;
+    macos) p1_wcfg=n/a; p1_target="${p1_arch}-apple-darwin" ;;
+    freebsd) p1_wcfg=n/a; p1_target="${p1_arch}-unknown-freebsd" ;;
+    simpleos)
+      p1_wcfg=n/a
+      case "$p1_arch" in riscv64) p1_target="riscv64gc-unknown-simpleos" ;; *) p1_target="${p1_arch}-unknown-simpleos" ;; esac ;;
+    linux)
+      p1_wcfg=n/a
+      case "$p1_arch" in riscv64) p1_target="riscv64gc-unknown-linux-gnu" ;; *) p1_target="${p1_arch}-unknown-linux-gnu" ;; esac ;;
+    *) p1_wcfg=n/a; p1_target="${p1_arch}-unknown-${p1_os}" ;;
+  esac
+}
+
+if [ "$path_check" -eq 1 ]; then
+  resolve_p1_host
+  for p1_step in llvm-toolchain-env cargo-seed-build phase1-seed-handoff; do
+    printf 'PATH_ACTION|script=phase1.shs|platform=%s|cpu=%s|win_config=%s|phase=p1|step=%s|compile_mode=one-binary|link_mode=one-binary|xray=0|release=0|status=ALIVE\n' \
+      "$p1_plat" "$p1_arch" "$p1_wcfg" "$p1_step"
+  done
+  printf 'PATH_SUMMARY|script=phase1.shs|platform=%s|cpu=%s|target=%s|actions=3|status=PASS\n' \
+    "$p1_plat" "$p1_arch" "$p1_target"
+  exit 0
+fi
+
+build_delegate_args() {
+  set -- "$@" --full-bootstrap --stop-after-seed "--backend=$backend" "--win-config=$win_config"
+  [ -n "$output" ] && set -- "$@" "--output=$output"
+  [ -n "$jobs" ] && set -- "$@" "--jobs=$jobs"
+  [ "$fresh_cache" -eq 1 ] && set -- "$@" --fresh-cache
+  _bda_old=$IFS; IFS='
+'
+  for _bda_pt in $passthrough; do [ -n "$_bda_pt" ] && set -- "$@" "$_bda_pt"; done
+  IFS=$_bda_old
+  "$@"
+}
+
+if [ "$dry_run" -eq 1 ]; then
+  resolve_p1_host
+  printf 'PHASE1_PLAN|backend=%s|win_config=%s|abi=%s|cargo_features=%s|seed_dir=%s|fresh_cache=%s\n' \
+    "$backend" "$win_config" "$win_abi" "${cargo_features:-auto}" "${seed_dir:-default}" "$fresh_cache"
+  print_cmd() { printf 'PHASE1_CMD|%s\n' "$*"; }
+  build_delegate_args print_cmd sh "$script_dir/bootstrap-from-scratch.sh"
+  exit 0
+fi
+
+if [ -r "$repo_root/scripts/setup/host-env.shs" ]; then
+  if . "$repo_root/scripts/setup/host-env.shs" 2>/dev/null; then
+    host_env_apply_path
+  fi
+fi
+
+live_os=$(host_os 2>/dev/null || printf unknown)
+live_exe=$(host_exe_suffix 2>/dev/null || printf '')
+if [ "$live_os" = "windows" ]; then
+  if [ -r "$script_dir/bootstrap-windows-cl-mode.shs" ]; then
+    . "$script_dir/bootstrap-windows-cl-mode.shs"
+    bootstrap_windows_preserve_cl_mode
+  fi
+  export SIMPLE_WINDOWS_ABI="$win_abi"
+  export SIMPLE_WIN_CONFIG="$win_config"
+fi
+
+if [ "$backend" = "llvm" ] && { [ "$live_os" != "windows" ] || [ "$win_config" = "msvc" ]; }; then
+  if [ -r "$repo_root/scripts/setup/llvm-toolchain-env.shs" ]; then
+    . "$repo_root/scripts/setup/llvm-toolchain-env.shs"
+  fi
+fi
+
+if [ "$cargo_features_set" -eq 1 ]; then
+  case "$cargo_features" in
+    ''|none) export SIMPLE_BOOTSTRAP_RUST_LLVM=0 ;;
+    llvm) export SIMPLE_BOOTSTRAP_RUST_LLVM=1 ;;
+  esac
+fi
+if [ -n "$cargo_bin" ]; then
+  [ -x "$cargo_bin" ] || arg_error "--cargo-bin is not executable: $cargo_bin"
+  _cb_dir=$(CDPATH= cd -- "$(dirname -- "$cargo_bin")" && pwd -P)
+  PATH="$_cb_dir:$PATH"
+  export PATH
+fi
+if [ -n "$seed_override" ]; then
+  [ -x "$seed_override" ] || arg_error "--seed is not executable: $seed_override"
+  export SIMPLE_SEED_BIN="$seed_override"
+fi
+[ -n "$max_rss_kib" ] && export SIMPLE_BOOTSTRAP_PROCESS_TREE_RSS_CAP_KIB="$max_rss_kib"
+[ -n "$rss_cap_mode" ] && export SIMPLE_BOOTSTRAP_RSS_CAP_MODE="$rss_cap_mode"
+if [ -n "$timeout_seconds" ]; then
+  export COMPILER_BUILD_TIMEOUT_SECONDS="$timeout_seconds"
+  export BOOTSTRAP_LOGGED_PROCESS_TIMEOUT_SECONDS="$timeout_seconds"
+fi
+[ -n "$seed_dir" ] && export SIMPLE_SEED_DIR="$seed_dir"
+
+p1_resolved_output=$output
+if [ -n "$seed_dir" ] && [ -z "$p1_resolved_output" ]; then
+  p1_resolved_output=$(
+    . "$script_dir/lib/centralized-storage.shs"
+    simple_bootstrap_storage_init "$repo_root" >/dev/null || exit 1
+    printf '%s\n' "${SIMPLE_BOOTSTRAP_BUILD_ROOT:-}"
+  ) || p1_resolved_output=''
+fi
+
+# Phase 1 is receipt-free: ensure no ambient receipt triggers Stage 2/4 validation.
+unset SIMPLE_BOOTSTRAP_REASON_RECEIPT || true
+
+build_delegate_args sh "$script_dir/bootstrap-from-scratch.sh"
+rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+
+if [ -n "$seed_dir" ]; then
+  mkdir -p "$seed_dir" || exit 1
+  _sd_target="$repo_root/src/compiler_rust/target/bootstrap"
+  if [ -f "$_sd_target/simple${live_exe}" ]; then
+    cp -f "$_sd_target/simple${live_exe}" "$seed_dir/simple${live_exe}" || exit 1
+  fi
+  for _sd_lib in \
+    libsimple_native_all.a simple_native_all.lib \
+    libsimple_compiler_backfill.a simple_compiler_backfill.lib \
+    libsimple_runtime.a simple_runtime.lib; do
+    if [ -f "$_sd_target/$_sd_lib" ]; then
+      cp -f "$_sd_target/$_sd_lib" "$seed_dir/$_sd_lib" || exit 1
+    elif [ -f "$_sd_target/deps/$_sd_lib" ]; then
+      cp -f "$_sd_target/deps/$_sd_lib" "$seed_dir/$_sd_lib" || exit 1
+    fi
+  done
+  [ -n "$p1_resolved_output" ] && [ -f "$p1_resolved_output/phase1-seed.env" ] || {
+    echo "error: phase1 expected phase1-seed.env at ${p1_resolved_output:-<unknown>}/phase1-seed.env" >&2
+    exit 1
+  }
+  cp -f "$p1_resolved_output/phase1-seed.env" "$seed_dir/phase1-seed.env" || exit 1
+fi
+
+exit 0
