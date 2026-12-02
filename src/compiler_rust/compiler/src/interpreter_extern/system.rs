@@ -1097,6 +1097,62 @@ pub fn rt_process_observation_v4_provider_unavailable(_args: &[Value]) -> Result
     ))
 }
 
+/// Process inspection V1 requires the native pinned process provider.
+pub fn rt_process_inspection_v1_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "process inspection V1 is unavailable in interpreter mode; use the native runtime provider",
+    ))
+}
+
+/// Pinned executable execution requires native file-descriptor pinning.
+pub fn rt_process_pinned_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "pinned executable process execution requires the native runtime provider",
+    ))
+}
+
+/// Piped byte endpoints require native descriptor-only pipe ownership.
+pub fn rt_process_byte_endpoint_v1_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "piped byte endpoint V1 requires the native runtime provider",
+    ))
+}
+
+/// SOSIX directory-pair admission requires native directory descriptors.
+pub fn rt_sosix_directory_pair_v1_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "SOSIX directory-pair V1 requires the native runtime provider",
+    ))
+}
+
+/// Fork parent resource metrics require native fork() mode.
+pub fn rt_fork_parent_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "fork parent resource metrics require the native runtime; interpreter cannot fork",
+    ))
+}
+
+/// HAL caller-owned buffer dispatch requires the native HAL runtime.
+pub fn rt_hal_dispatch_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "HAL caller-owned buffer dispatch requires the native runtime provider",
+    ))
+}
+
+/// Linux process-group cgroup/pidfd owners are native-Linux only.
+pub fn rt_linux_group_v2_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "Linux process-group owner requires the native Linux runtime; interpreter cannot acquire cgroup authority",
+    ))
+}
+
+/// Local Unix socket byte owners require native Unix socket descriptors.
+pub fn rt_local_unix_v1_unavailable(_args: &[Value]) -> Result<Value, CompileError> {
+    Err(CompileError::runtime(
+        "local Unix byte owner requires the native runtime; interpreter cannot hold Unix socket descriptors",
+    ))
+}
+
 /// `rt_process_run_owned_observed_bounded_value(cmd, args, timeout_ms, max_output_bytes) -> (text, text, [i64])`
 ///
 /// Interpreter twin of the C `_value` wrapper in `runtime_process_owned.c`:
