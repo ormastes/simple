@@ -329,42 +329,47 @@ fn _sdn_walk_passive_value(
     v: SdnValue,
     path: text,
     max_text_bytes: i64,
-    mut total_text_bytes: i64,
+    total_text_bytes: i64,
     mut issues: [PassiveSdnIssueV1]
-):
+) -> i64:
+    var acc = total_text_bytes
     match v:
         case SdnValue.String(s):
-            total_text_bytes = total_text_bytes + s.byte_len()
-            if total_text_bytes > max_text_bytes:
+            acc = acc + s.byte_len()
+            if acc > max_text_bytes:
                 issues.push(PassiveSdnIssueV1(
                     code: "text_budget",
                     message: "SDN string payload exceeds configured text budget",
                     path: path, offset: 0, line: 0, column: 0
                 ))
-                return
+                return acc
             if _sdn_contains_eval_marker(s):
                 issues.push(PassiveSdnIssueV1(
                     code: "non_passive_string_eval",
                     message: "Passive SDN forbids interpolation or command substitution markers in strings",
                     path: path, offset: 0, line: 0, column: 0
                 ))
+            return acc
         case SdnValue.Array(items):
             var idx = 0
             for item in items:
                 val item_path = if path == "": "[" + idx.to_text() + "]" else: path + "[" + idx.to_text() + "]"
-                _sdn_walk_passive_value(item, item_path, max_text_bytes, total_text_bytes, issues)
+                acc = _sdn_walk_passive_value(item, item_path, max_text_bytes, acc, issues)
+                if acc > max_text_bytes:
+                    return acc
                 idx = idx + 1
+            return acc
         case SdnValue.Dict(entries):
             for key in entries.keys():
                 val child_path = if path == "": key else: path + "." + key
-                total_text_bytes = total_text_bytes + key.byte_len()
-                if total_text_bytes > max_text_bytes:
+                acc = acc + key.byte_len()
+                if acc > max_text_bytes:
                     issues.push(PassiveSdnIssueV1(
                         code: "text_budget",
                         message: "SDN keys exceed configured text budget",
                         path: child_path, offset: 0, line: 0, column: 0
                     ))
-                    return
+                    return acc
                 if _sdn_is_forbidden_key_name(key):
                     issues.push(PassiveSdnIssueV1(
                         code: "non_passive_key",
@@ -373,9 +378,20 @@ fn _sdn_walk_passive_value(
                     ))
                 if key == "callbacks":
                     _sdn_validate_callbacks(entries[key], child_path, issues)
-                _sdn_walk_passive_value(entries[key], child_path, max_text_bytes, total_text_bytes, issues)
+                acc = _sdn_walk_passive_value(entries[key], child_path, max_text_bytes, acc, issues)
+                if acc > max_text_bytes:
+                    return acc
+            return acc
         case SdnValue.Table(headers, rows):
             for h in headers:
+                acc = acc + h.byte_len()
+                if acc > max_text_bytes:
+                    issues.push(PassiveSdnIssueV1(
+                        code: "text_budget",
+                        message: "SDN table headers exceed configured text budget",
+                        path: path, offset: 0, line: 0, column: 0
+                    ))
+                    return acc
                 if _sdn_is_forbidden_key_name(h):
                     issues.push(PassiveSdnIssueV1(
                         code: "non_passive_header",
@@ -387,10 +403,14 @@ fn _sdn_walk_passive_value(
                 var c_idx = 0
                 for cell in row:
                     val cell_path = path + "[" + r_idx.to_text() + "][" + c_idx.to_text() + "]"
-                    _sdn_walk_passive_value(cell, cell_path, max_text_bytes, total_text_bytes, issues)
+                    acc = _sdn_walk_passive_value(cell, cell_path, max_text_bytes, acc, issues)
+                    if acc > max_text_bytes:
+                        return acc
                     c_idx = c_idx + 1
                 r_idx = r_idx + 1
-        case _: ()
+            return acc
+        case _:
+            return acc
 
 fn _sdn_validate_schema(
     root: SdnValue,
@@ -525,8 +545,7 @@ pub fn admit_passive_sdn_v1(source: text, config: PassiveSdnProfileConfigV1) -> 
                 issues: issues, checks_applied: checks
             )
         case Ok(doc):
-            var total_text_bytes: i64 = 0
-            _sdn_walk_passive_value(doc.value, "", config.max_text_bytes, total_text_bytes, issues)
+            val _final_text_bytes = _sdn_walk_passive_value(doc.value, "", config.max_text_bytes, 0, issues)
             val schema_ver = _sdn_validate_schema(doc.value, config, issues)
             if not issues.is_empty():
                 return PassiveSdnAdmissionResultV1(
