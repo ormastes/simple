@@ -145,6 +145,7 @@ struct ElfLinkRequest:
     mode: i64             # ELF_LINK_*
     interp: text          # PT_INTERP path (dynamic modes only)
     shared_names: [text] = [] # command-line identities for DSOs lacking SONAME
+    optional_system_math: text = "" # lazy generated hosted libm path, not a user -l input
     runpath: text = ""    # DT_RUNPATH payload (dynamic modes only)
     bind_now: bool = false # -z now: eager dynamic binding
     hash_style: text = "both" # gnu, sysv, or both
@@ -2277,6 +2278,7 @@ fn elf_request_packed(req: ElfLinkRequest) -> ElfLinkRequest:
     for lib in req.shared: shared.push(lib)
     ElfLinkRequest(objects: objects, archives: archives, shared: shared, entry: req.entry,
         target: req.target, mode: req.mode, interp: req.interp, shared_names: req.shared_names,
+        optional_system_math: req.optional_system_math,
         runpath: req.runpath, bind_now: req.bind_now, hash_style: req.hash_style,
         as_needed: req.as_needed, gc_sections: req.gc_sections, jobs: req.jobs)
 
@@ -2327,6 +2329,8 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
         return Err("bind-now policy given to a static link")
     if not dynamic and req.hash_style != "both":
         return Err("dynamic hash policy given to a static link")
+    if not dynamic and req.optional_system_math != "":
+        return Err("optional system math library given to a static link")
     if not dynamic and req.as_needed:
         return Err("as-needed policy given to a static link")
     if req.runpath.contains("\0"):
@@ -2379,7 +2383,7 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
             lib_bytes.push(req.shared[i])
         i = i + 1
 
-    val export_owner = elf_build_lib_export_owner(libs)
+    var export_owner = elf_build_lib_export_owner(libs)
     elf_link_trace("shared parsed")
     val closure = elf_archive_closure_retained_wrapped(roots, req.archives, retained_symbols, req.wraps)?
     var all: [ElfObject] = []
@@ -2412,21 +2416,53 @@ fn elf_link_with_operations(req: ElfLinkRequest, strip_output: bool,
     val res = sym_resolve_objects(all)
     if res.errors.len() > 0:
         return Err(elf_static_join(res.errors))
-    for name in retained_symbols:
-        if name != "" and not res.defined.has(name) and elf_lib_export(libs, name) < 0:
-            return Err("retained symbol not found: {name}")
     elf_link_trace("symbols resolved")
-    val gc = if req.gc_sections:
+    var gc = if req.gc_sections:
         elf_section_gc(all, res, req.entry, retained_symbols + elf_lib_needs(libs), [])
     else:
         elf_section_keep_all(all, res)
     elf_link_trace("section gc")
-    val live = elf_discard_duplicate_groups(all, gc.live)
-    val collected = elf_gc_eh_frames(all, live, res)
+    var live = elf_discard_duplicate_groups(all, gc.live)
+    var collected = elf_gc_eh_frames(all, live, res)
     var undef: [text] = []
     for name in elf_gc_undefined(collected, live, res):
         if not elf_is_synth(name) and not export_owner.has(name):
             undef.push(name)
+
+    # Generated libm is not an explicit DSO input. Do not even open its file
+    # unless a retained symbol or a live strong reference needs a provider.
+    # Keep the explicit DSO order (including constructor-only libraries).
+    if req.optional_system_math != "":
+        var missing = undef
+        for name in retained_symbols:
+            if name != "" and not res.defined.has(name) and not export_owner.has(name):
+                missing.push(name)
+        if missing.len() > 0:
+            val raw = operations.read_bytes(req.optional_system_math)?
+            val candidate = _elf_parse_shared_cached(raw, req.optional_system_math)?
+            var needed = false
+            for name in missing:
+                if candidate.exports.has(name): needed = true
+            if needed:
+                if candidate.machine != machine:
+                    return Err("optional system math library: e_machine {candidate.machine} does not match target {machine}")
+                if elf_libs_have_soname(libs, candidate.soname):
+                    return Err("conflicting shared objects advertise SONAME {candidate.soname}")
+                libs.push(candidate)
+                export_owner = elf_build_lib_export_owner(libs)
+                # A selected DSO may root executable symbols through its own
+                # imports. Recompute the live closure only on this rare path.
+                if req.gc_sections:
+                    gc = elf_section_gc(all, res, req.entry, retained_symbols + elf_lib_needs(libs), [])
+                    live = elf_discard_duplicate_groups(all, gc.live)
+                    collected = elf_gc_eh_frames(all, live, res)
+                undef = []
+                for name in elf_gc_undefined(collected, live, res):
+                    if not elf_is_synth(name) and not export_owner.has(name):
+                        undef.push(name)
+    for name in retained_symbols:
+        if name != "" and not res.defined.has(name) and elf_lib_export(libs, name) < 0:
+            return Err("retained symbol not found: {name}")
     if undef.len() > 0:
         return Err("undefined symbol: " + elf_static_join(undef))
     if not res.defined.has(req.entry):
