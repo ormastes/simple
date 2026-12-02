@@ -3,6 +3,7 @@
 Snapshot of release/1.0.0 P3 work that the 2026-12-01 sweep could not close.
 Landed in 2026-12-01 sweep: #13212, #13216, #13230, #13249, #13258, #13264, #13280, #13288, #13350, #13386, #13464, #13472, #13476, #13478, #13484, #13488, #13489.
 Landed in 2026-12-02 closeout sweep: #13551 (`panel2d` + `wine_process_session`), #13553 (`analysis_single_flight`), #13554 (`task_runner` journal cluster), #13582 (`file_capture`), #13592 (`sffi-v2-authority` 43/44 child guards).
+Landed in 2026-12-02 Carbon/Pro-reviewed closeout PRs: #13735 (W1), #13737 (Z1), #13750 (Y1), #13758 (Y2), #13770 (`bodyless-block-parity`), #13773 (`seed-extern-registry`), #13777 (`wsffi` Windows `describe_v1`), #13782 (M6 default flip).
 
 ## Open items
 
@@ -31,10 +32,8 @@ Landed in 2026-12-02 closeout sweep: #13551 (`panel2d` + `wine_process_session`)
        - Redesign needed: split `SharedWmPixelBufferBackend` and host font resolution from pure WM scene geometry/DrawIR projection, and align `wm_packed_producer` + contract specs.
    Gate hole (**CLOSED #13489**): `scripts/check/check-core-lib-purity.shs` now matches `^(export )?use` (selftest 8), and Lanes C/D + #13489 removed the `font_provider`, `fs_module`, and `common/js/node/` re-export shims.
    Moving a file breaks path-keyed rows in `private_import_baseline.txt` and `use_target_resolves_baseline.txt`, and source-reading specs and scripts that hard-code the path. Repoint those in the same change.
-2. **seed-extern-registry**: 64 new unregistered `rt_*` externs need registration in the Rust seed, and 172 baseline rows are stale.
-   Blocked: seed changes are held for the Fable review after 2026-12-04.
-3. **bodyless-block-parity**: native-build diverges on `shapeB` and `shapeD`.
-   Blocked: needs native-build, which is unavailable on the Windows dev host.
+2. ~~**seed-extern-registry**~~ — **LANDED (#13773)**: 64 existing runtime externs (60 C-backed under `src/runtime/`, 3 Rust `spl_winit`, 1 `rt_thread_sleep_ms` alias) registered (`runtime_symbols.rs`, `runtime_sffi.rs`, `interpreter_extern/{mod.rs,system.rs,winit_sffi_window.rs}`), 172 stale baseline rows pruned (`0` new, `0` stale); Fable hold lifted via Carbon/Pro review.
+3. ~~**bodyless-block-parity**~~ — **LANDED (#13770)**: parser parity verified across Rust (`run`, `SIMPLE_NATIVE_BUILD_RUST=1` Cranelift, `bodyless_condition_block_gate` 5/5) & pure-Simple (`parser_bodyless_block_header_parity_spec.spl` 4/4, `parse_module` probes) for shapes A–D; `check-bodyless-block-parity.shs` non-vacuity hardened (`PASS — 8 case(s) checked, 0 divergent`); 3 unrelated pure-Simple `native-build` blockers (`SCV-E-ADMISSION` on `/tmp`, `_read_no_follow_failure_code` visibility, `BootLogger` vs `Logger` overload ambiguity) documented in `seed_accepts_bodyless_if_native_build_rejects_2026-08-22.md`.
 4. **sffi-v2-authority**: 43/44 child guards now PASS individually on Windows; 1/44 (`sffi-unsafe-backlog.shs`) is `linux-only` (times out at >300s / >600s on Windows NTFS due to full-tree `find`+`xargs` across 48,953 `.spl` files inside `sffi-contract-inventory.shs` and `sffi-unsafe-backlog.shs`; `--rev` extraction lacks `.git`).
    Fixed 13 stale/fork-heavy `.shs` guards (0 `seed-blocked`, 0 remaining `.spl` defects):
    - `backend-exhaustiveness-sffi-authority.shs`: `rt_file_read_text` -> `text?` (`f6e5b673051`).
@@ -97,8 +96,7 @@ Landed in 2026-12-02 closeout sweep: #13551 (`panel2d` + `wine_process_session`)
    | 42 | `tls-oidc-clock-sffi-authority.shs` | PASS (44s) | PASS | unchanged |
    | 43 | `torch-dyn-sffi-authority.shs` | PASS (39s) | PASS | unchanged |
    | 44 | `wm-lane-boundary-sffi-authority.shs` | PASS (22s) | PASS | unchanged |
-5. **Held seed commits**: `work/p3-y1`, `y2`, `z1` and `w1-20261130`, `work/p3-x3-20261129`, and PRs #12538, #12572 and #12573.
-   Blocked: Fable review after 2026-12-04.
+5. ~~**Held seed commits**~~ — **LANDED** (core held seed commits/PRs after Carbon/Pro review): `#12538`, `#12572`, `#12573` previously merged, plus `#13735` (W1), `#13737` (Z1), `#13750` (Y1), `#13758` (Y2), `#13777` (`wsffi` Windows `describe_v1`), `#13782` (M6 default flip), and rebuilt local Windows seed `C:/dev/keep/seeds/simple-local-20261202-carbon.exe` (`SEED_REV=79c37ff993725aff4de254acf59cf04a4c600957`, `71,053,824` B, SHA-256 `C51EC2EB5FF1C6575ADDEBDAF6E238EE3E77E54A850DEC7BBAB7023290EF7846`); `p3-x3` ledger `#12844` merged; only optional diagnostic tracer `a5560d8a016` (`SIMPLE_TRACE_IMPORT_LOAD`, reverted in `5685d3801bd` prior to `#12844`) remains unmerged on `work/p3-x3-20261129` (`windows_mcp_native_build_blocked_at_hir_entry_2026-09-01.md:225`).
 6. **Strict `use` default**: the census stands at 31.
    All remaining files are owner, deleted-API, CSS or no-definition cases. Owner decision: flip the default only when the census reaches 0.
 7. **CSS/HTML/browser work**: postponed by the owner.
