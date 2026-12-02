@@ -64,6 +64,8 @@ fn driver_backend_alias_rows() -> [(text, text, text, bool)]:
      ("opencl", "opencl", ".cl", true), ("opencl-c", "opencl", "", true),
      ("opencl-spirv", "", "", true), ("cl", "opencl", "", true),
      ("vulkan", "vulkan", ".spvasm", true), ("spirv", "vulkan", "", true),
+     ("metal", "metal", ".metal", false), ("msl", "metal", "", false),
+     ("metal-shading-language", "metal", "", false),
      ("vhdl", "", "", true), ("byl", "", "", true),
      ("irtc", "", "", true), ("mllvm-qemu", "", "", true), ("lua", "lua", ".lua", true),
      ("wasm", "wasm", ".wat", true), ("wasm32", "wasm", "", true), ("wasm64", "", "", true),
@@ -123,6 +125,77 @@ pub fn driver_vulkan_plugin_request_error_v1(configured_backend: text, plugin_pa
             return "BACKEND_PLUGIN_PROVIDER_REJECTED: invalid portable Vulkan plugin request"
         return ""
     match admit_builtin_gpu_backend_v1(driver_vulkan_admission_request_v1()):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
+
+# OpenCL no longer bypasses admission: built-in requests go through
+# the same registry descriptor + admit_backend_plugin contract as the other
+# providers, while explicit --backend-plugin requests use the portable-MIR
+# dynamic provider lane (opencl-spirv has no portable MIR lane).
+pub fn driver_opencl_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "opencl", "opencl-c", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+fn _driver_opencl_admission_request_for_v1(configured_backend: text) -> BackendPluginRequestV1:
+    val target = if configured_backend == "opencl-spirv": "opencl-spirv" else: "opencl-c"
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "opencl", target, "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+pub fn driver_opencl_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
+    if (configured_backend != "opencl" and configured_backend != "opencl-c" and
+            configured_backend != "opencl-spirv" and configured_backend != "cl"):
+        return ""
+    if plugin_path.trim() != "":
+        if driver_portable_mir_backend_v1(configured_backend) == "":
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: opencl-spirv does not support dynamic portable MIR --backend-plugin loading"
+        val req = driver_portable_mir_backend_request_v1("opencl", "", 0, plugin_path)
+        if req.backend_name != "opencl" or not req.has_plugin_path:
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: invalid portable OpenCL plugin request"
+        return ""
+    match admit_builtin_gpu_backend_v1(_driver_opencl_admission_request_for_v1(configured_backend)):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
+
+# HIP/ROCm no longer bypasses admission: built-in requests go through
+# the same registry descriptor + admit_backend_plugin contract as the other
+# providers, while explicit --backend-plugin requests use the portable-MIR
+# dynamic provider lane (hsaco has no portable MIR lane).
+pub fn driver_hip_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "hip", "hip-hsaco", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+pub fn driver_hip_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
+    if (configured_backend != "hip" and configured_backend != "hip-cpp" and
+            configured_backend != "hsaco" and configured_backend != "rocm"):
+        return ""
+    if plugin_path.trim() != "":
+        if driver_portable_mir_backend_v1(configured_backend) == "":
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: hsaco does not support dynamic portable MIR --backend-plugin loading"
+        val req = driver_portable_mir_backend_request_v1("hip", "", 0, plugin_path)
+        if req.backend_name != "hip" or not req.has_plugin_path:
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: invalid portable HIP plugin request"
+        return ""
+    match admit_builtin_gpu_backend_v1(driver_hip_admission_request_v1()):
+        case Ok(_): ""
+        case Err(error): driver_backend_plugin_error_text(error)
+
+# Metal has no built-in compiler backend: built-in requests fail closed
+# through admission with BACKEND_PLUGIN_NOT_FOUND, while explicit
+# --backend-plugin requests project a portable-MIR GpuEmit request.
+pub fn driver_metal_admission_request_v1() -> BackendPluginRequestV1:
+    driver_backend_plugin_request_v1(BackendRole.CompilerAot, "metal", "metal", "generic", [],
+        "o0", BUILTIN_MIR_ABI_DIGEST_V1, [BackendCapability.GpuEmit])
+
+pub fn driver_metal_plugin_request_error_v1(configured_backend: text, plugin_path: text) -> text:
+    if (configured_backend != "metal" and configured_backend != "msl" and
+            configured_backend != "metal-shading-language"):
+        return ""
+    if plugin_path.trim() != "":
+        val req = driver_portable_mir_backend_request_v1("metal", "", 0, plugin_path)
+        if req.backend_name != "metal" or not req.has_plugin_path:
+            return "BACKEND_PLUGIN_PROVIDER_REJECTED: invalid portable Metal plugin request"
+        return ""
+    match admit_builtin_gpu_backend_v1(driver_metal_admission_request_v1()):
         case Ok(_): ""
         case Err(error): driver_backend_plugin_error_text(error)
 
@@ -273,6 +346,21 @@ fn driver_aot_backend_plugin_request_v1(
 pub fn driver_portable_mir_backend_v1(configured: text) -> text:
     driver_backend_alias_row(configured).1
 
+pub fn driver_aot_non_host_canonical_plugin_name_v1(backend_name: text) -> text:
+    match backend_name:
+        case "c" | "cpp" | "ccodegen": "c"
+        case "cuda" | "ptx": "cuda"
+        case "hip" | "hip-cpp" | "hsaco" | "rocm": "hip"
+        case "opencl" | "opencl-c" | "cl": "opencl"
+        case "vulkan" | "spirv": "vulkan"
+        case "vhdl": "vhdl"
+        case "wasm" | "wasm32" | "wasm64": "wasm"
+        case "lua": "lua"
+        case "lean": "lean"
+        case "metal" | "msl" | "metal-shading-language": "metal"
+        case "tla": "tla"
+        case _: ""
+
 pub fn driver_portable_mir_output_extension_v1(backend: text) -> text:
     driver_backend_alias_row(backend).2
 
@@ -280,12 +368,14 @@ pub fn driver_portable_mir_output_extension_v1(backend: text) -> text:
 @allow(primitive_api)
 pub fn driver_portable_mir_backend_request_v1(backend: text, native_target: text,
         opt_level: i64, plugin_path: text) -> BackendPluginRequestV1:
-    val gpu_source = backend == "cuda" or backend == "hip" or backend == "opencl" or backend == "vulkan"
+    val gpu_source = (backend == "cuda" or backend == "hip" or backend == "opencl" or
+        backend == "vulkan" or backend == "metal")
     val target = match backend:
         case "cuda": "cuda-ptx"
         case "hip": "hip-hsaco"
         case "opencl": "opencl-c"
         case "vulkan": "vulkan"
+        case "metal": "metal"
         case "wasm":
             if native_target == "" or native_target == "host":
                 "wasm32"
@@ -366,7 +456,11 @@ export driver_backend_plugin_optimization, driver_aot_backend_plugin_request_v1
 export driver_backend_plugin_error_text
 export driver_cuda_plugin_request_error_v1, driver_cuda_admission_request_v1
 export driver_vulkan_plugin_request_error_v1, driver_vulkan_admission_request_v1
+export driver_opencl_plugin_request_error_v1, driver_opencl_admission_request_v1
+export driver_hip_plugin_request_error_v1, driver_hip_admission_request_v1
+export driver_metal_plugin_request_error_v1, driver_metal_admission_request_v1
 export driver_non_table_canonical_backend_v1, driver_non_table_admission_request_v1, driver_non_table_plugin_request_error_v1
+export driver_aot_non_host_canonical_plugin_name_v1
 export driver_normal_mir_frontend_contract_v1
 export driver_retained_domain_ir_frontend_contract_v1
 export driver_lightweight_target_pair_check_v1

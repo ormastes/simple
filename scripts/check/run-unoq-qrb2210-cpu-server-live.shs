@@ -3,6 +3,16 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+. "$ROOT/scripts/lib/host.shs"
+
+sha256_text() {
+    _st_tmp=$(mktemp) || return 1
+    printf '%s' "$1" >"$_st_tmp"
+    host_sha256_file "$_st_tmp"
+    _st_rc=$?
+    rm -f "$_st_tmp"
+    return "$_st_rc"
+}
 DEVICE=""
 OUT_DIR=$ROOT/build/test-artifacts/simpleos-server-execution-matrix/uno-q/cpu
 LOCK_PATH=/tmp/unoq-server-matrix.lock
@@ -176,7 +186,7 @@ parse_db_before() {
     commit_sha=${commit_line##* commit_sha256=}
     case "$generation" in ''|*[!0-9]*|0) return 1 ;; esac
     is_sha256 "$commit_sha" || return 1
-    value_sha=$(printf '%s' "$expected_value" | sha256sum | awk '{print $1}')
+    value_sha=$(sha256_text "$expected_value")
     [ "$(sed -n '3p' "$response")" = "READ records unoq-accept OK value=$expected_value value_sha256=$value_sha" ] || return 1
     DB_GENERATION=$generation; DB_COMMIT_SHA=$commit_sha; DB_VALUE_SHA=$value_sha
 }
@@ -290,7 +300,7 @@ self_test() {
     if parse_db_before "$dir/db-wrong" expected; then exit 1; fi
     printf 'AUTH operator OK\nREAD records unoq-accept OK value=wrong value_sha256=%064d\n' 0 >"$dir/db-after-wrong"
     if parse_db_after "$dir/db-after-wrong" expected aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; then exit 1; fi
-    expected_sha=$(printf '%s' expected | sha256sum | awk '{print $1}')
+    expected_sha=$(sha256_text expected)
     printf 'AUTH operator OK\nWRITE records unoq-accept OK generation=7 commit_sha256=%s\nREAD records unoq-accept OK value=expected value_sha256=%s\n' aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$expected_sha" >"$dir/db-valid"
     parse_db_before "$dir/db-valid" expected || exit 1
     printf 'AUTH operator OK\nREAD records unoq-accept OK value=expected value_sha256=%s\n' "$expected_sha" >"$dir/db-after-valid"
@@ -347,9 +357,7 @@ else
 fi
 
 command -v adb >/dev/null 2>&1 || blocked "adb-missing"
-command -v timeout >/dev/null 2>&1 || blocked "timeout-missing"
-command -v sha256sum >/dev/null 2>&1 || blocked "sha256sum-missing"
-command -v realpath >/dev/null 2>&1 || blocked "realpath-missing"
+host_timeout 5 true >/dev/null 2>&1 || blocked "timeout-missing"
 command -v nc >/dev/null 2>&1 || blocked "netcat-missing"
 command -v od >/dev/null 2>&1 || blocked "od-missing"
 
@@ -370,16 +378,16 @@ command -v openssl >/dev/null 2>&1 || blocked "openssl-missing"
 openssl dgst -sha256 -verify "$LOCAL_BOOT_TRUST_ROOT" -signature "$LOCAL_TRUSTED_BOOT_SIGNATURE" "$LOCAL_TRUSTED_BOOT_MANIFEST" >/dev/null 2>&1 || blocked "trusted-boot-manifest-signature-invalid"
 grep -Fqx 'schema=simpleos-qrb2210-trusted-boot-manifest-v1' "$LOCAL_TRUSTED_BOOT_MANIFEST" || blocked "locally-trusted-boot-manifest-invalid"
 grep -Fqx 'schema=simpleos-arm64-current-source-compiler-admission-v1' "$LOCAL_COMPILER_ADMISSION" || blocked "compiler-admission-schema-invalid"
-local_server_sha=$(sha256sum "$LOCAL_SERVER_ELF" | awk '{print $1}')
-local_manifest_sha=$(sha256sum "$LOCAL_SOURCE_MANIFEST" | awk '{print $1}')
+local_server_sha=$(host_sha256_file "$LOCAL_SERVER_ELF")
+local_manifest_sha=$(host_sha256_file "$LOCAL_SOURCE_MANIFEST")
 grep -Fqx "native_smoke_output_sha256=$local_server_sha" "$LOCAL_COMPILER_ADMISSION" || blocked "compiler-admission-server-hash-mismatch"
 grep -Fqx "source_manifest_sha256=$local_manifest_sha" "$LOCAL_COMPILER_ADMISSION" || blocked "compiler-admission-source-manifest-mismatch"
 source_revision=$(git -C "$ROOT" rev-parse HEAD)
 grep -Fqx "source_revision=$source_revision" "$LOCAL_COMPILER_ADMISSION" || blocked "compiler-admission-head-stale"
 grep -Fqx 'native_smoke_status=pass' "$LOCAL_COMPILER_ADMISSION" || blocked "compiler-admission-native-smoke-missing"
 grep -Fqx 'stub_fallback=forbidden' "$LOCAL_COMPILER_ADMISSION" || blocked "compiler-admission-stub-policy-invalid"
-compiler_admission_sha=$(sha256sum "$LOCAL_COMPILER_ADMISSION" | awk '{print $1}')
-adb_run() { timeout 120 adb -s "$DEVICE" "$@"; }
+compiler_admission_sha=$(host_sha256_file "$LOCAL_COMPILER_ADMISSION")
+adb_run() { host_timeout 120 adb -s "$DEVICE" "$@"; }
 
 # Identity is authoritative only when SimpleOS supplies its release marker and
 # the vendor Debian marker is absent. Never relabel Debian as SimpleOS.
@@ -400,7 +408,7 @@ is_sha256 "$recovery_sha" || blocked "simpleos-recovery-hash-invalid"
 grep -Fqx "board_id=qrb2210-uno-q" "$LOCAL_TRUSTED_BOOT_MANIFEST" || blocked "trusted-boot-board-mismatch"
 grep -Fqx "bundle_sha256=$bundle_sha" "$LOCAL_TRUSTED_BOOT_MANIFEST" || blocked "trusted-boot-bundle-mismatch"
 grep -Fqx "recovery_sha256=$recovery_sha" "$LOCAL_TRUSTED_BOOT_MANIFEST" || blocked "trusted-boot-recovery-mismatch"
-trusted_boot_manifest_sha=$(sha256sum "$LOCAL_TRUSTED_BOOT_MANIFEST" | awk '{print $1}')
+trusted_boot_manifest_sha=$(host_sha256_file "$LOCAL_TRUSTED_BOOT_MANIFEST")
 
 adb_run shell test -x "$REMOTE_PROVIDER" >/dev/null 2>&1 || blocked "cpu-server-evidence-provider-missing"
 adb_run shell test -x "$REMOTE_SERVER" >/dev/null 2>&1 || blocked "filesystem-server-executable-missing"
@@ -414,7 +422,7 @@ adb_run shell grep -Fqx "source_revision=$source_revision" "$REMOTE_PROVENANCE" 
 adb_run shell grep -Fqx "source_manifest_sha256=$local_manifest_sha" "$REMOTE_PROVENANCE" >/dev/null 2>&1 || blocked "remote-provenance-source-manifest-mismatch"
 adb_run shell grep -Fqx "compiler_admission_sha256=$compiler_admission_sha" "$REMOTE_PROVENANCE" >/dev/null 2>&1 || blocked "remote-provenance-compiler-admission-mismatch"
 
-canonical_output=$(realpath -m "$OUT_DIR")
+canonical_output=$(host_readlink_f "$OUT_DIR")
 case "$canonical_output" in "$ROOT"/build/test-artifacts/*) ;; *) blocked "unsafe-output-directory" ;; esac
 [ "$canonical_output" = "$OUT_DIR" ] || blocked "output-directory-not-canonical"
 [ ! -L "$OUT_DIR" ] || blocked "output-directory-symlink-forbidden"
@@ -439,7 +447,7 @@ case "$server_pid" in ''|*[!0-9]*) failed "server-pid-invalid" ;; esac
 server_exe=$(adb_run shell readlink "/proc/$server_pid/exe" | tr -d '\r\n')
 [ "$server_exe" = "$REMOTE_SERVER" ] || failed "server-pid-executable-mismatch"
 adb_run exec-out cat "/proc/$server_pid/exe" >"$run_dir/server-before.exe" || blocked "server-pid-executable-unreadable"
-[ "$(sha256sum "$run_dir/server-before.exe" | awk '{print $1}')" = "$server_sha" ] || failed "server-pid-executable-hash-mismatch"
+[ "$(host_sha256_file "$run_dir/server-before.exe")" = "$server_sha" ] || failed "server-pid-executable-hash-mismatch"
 adb_run exec-out cat "/proc/$server_pid/cmdline" | tr '\000' ' ' >"$run_dir/server-before.cmdline" || blocked "server-cmdline-unavailable"
 grep -Fq -- '--cpu-only' "$run_dir/server-before.cmdline" || failed "server-cmdline-not-forced-cpu"
 adb_run exec-out cat "/proc/$server_pid/maps" >"$run_dir/server-before.maps" || blocked "server-maps-unavailable"
@@ -454,7 +462,7 @@ adb -s "$DEVICE" forward tcp:18080 tcp:8080 >/dev/null || blocked "http-forward-
 adb -s "$DEVICE" exec-out cat /SYS/README.TXT >"$run_dir/http.expected" || blocked "http-expected-file-read-failed"
 printf 'GET /files/README.TXT HTTP/1.1\r\nHost: uno-q\r\nConnection: close\r\n\r\n' | nc -w 10 127.0.0.1 18080 >"$run_dir/http.response" || failed "host-http-request-failed"
 parse_http_200 "$run_dir/http.response" "$run_dir/http.headers" "$run_dir/http.body" || failed "host-http-response-grammar-invalid"
-[ "$(sha256sum "$run_dir/http.expected" | awk '{print $1}')" = "$(sha256sum "$run_dir/http.body" | awk '{print $1}')" ] || failed "host-http-filesystem-bytes-mismatch"
+[ "$(host_sha256_file "$run_dir/http.expected")" = "$(host_sha256_file "$run_dir/http.body")" ] || failed "host-http-filesystem-bytes-mismatch"
 adb -s "$DEVICE" forward tcp:15433 tcp:5433 >/dev/null || blocked "db-forward-failed"
 db_value="unoq-$before_boot_id"
 printf 'OPEN operator %s\nWRITE records unoq-accept %s\nREAD records unoq-accept\n' "$credential" "$db_value" | nc -w 10 127.0.0.1 15433 >"$run_dir/db-before.response" || failed "host-db-before-reboot-failed"
@@ -462,7 +470,7 @@ parse_db_before "$run_dir/db-before.response" "$db_value" || failed "host-db-bef
 PHASE=reboot-requested
 adb_run shell sync >/dev/null 2>&1 || blocked "pre-reboot-sync-failed"
 adb_run shell reboot >/dev/null 2>&1 || blocked "fresh-reboot-request-failed"
-timeout 120 adb -s "$DEVICE" wait-for-device >/dev/null 2>&1 || blocked "fresh-reboot-device-timeout"
+host_timeout 120 adb -s "$DEVICE" wait-for-device >/dev/null 2>&1 || blocked "fresh-reboot-device-timeout"
 after_boot_id=$(adb_run shell cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d '\r\n')
 [ "$after_boot_id" != "$before_boot_id" ] || failed "fresh-reboot-not-observed"
 PHASE=after-reboot-provider
@@ -475,7 +483,7 @@ post_server_pid=$(receipt_value "$run_dir/receipt.env" server_pid) || failed "po
 case "$post_server_pid" in ''|*[!0-9]*) failed "post-reboot-server-pid-invalid" ;; esac
 [ "$(adb_run shell readlink "/proc/$post_server_pid/exe" | tr -d '\r\n')" = "$REMOTE_SERVER" ] || failed "post-reboot-server-executable-mismatch"
 adb_run exec-out cat "/proc/$post_server_pid/exe" >"$run_dir/server-after.exe" || blocked "post-reboot-server-executable-unreadable"
-[ "$(sha256sum "$run_dir/server-after.exe" | awk '{print $1}')" = "$server_sha" ] || failed "post-reboot-server-executable-hash-mismatch"
+[ "$(host_sha256_file "$run_dir/server-after.exe")" = "$server_sha" ] || failed "post-reboot-server-executable-hash-mismatch"
 adb_run exec-out cat "/proc/$post_server_pid/cmdline" | tr '\000' ' ' >"$run_dir/server-after.cmdline" || blocked "post-reboot-server-cmdline-unavailable"
 grep -Fq -- '--cpu-only' "$run_dir/server-after.cmdline" || failed "post-reboot-server-not-forced-cpu"
 adb_run exec-out cat "/proc/$post_server_pid/maps" >"$run_dir/server-after.maps" || blocked "post-reboot-server-maps-unavailable"
@@ -496,7 +504,7 @@ validate_receipt "$run_dir/receipt.env" "$DEVICE" "$after_boot_id" "$server_sha"
 [ "$(receipt_value "$run_dir/receipt.env" db_read_before_reboot_sha256)" = "$DB_VALUE_SHA" ] || failed "receipt-db-before-hash-mismatch"
 [ "$(receipt_value "$run_dir/receipt.env" db_read_after_reboot_sha256)" = "$DB_VALUE_SHA" ] || failed "receipt-db-after-hash-mismatch"
 [ "$(receipt_value "$run_dir/receipt.env" db_generation)" = "$DB_GENERATION" ] || failed "receipt-db-generation-mismatch"
-maps_sha=$(sha256sum "$run_dir/server-before.maps" | awk '{print $1}')
+maps_sha=$(host_sha256_file "$run_dir/server-before.maps")
 [ "$(receipt_value "$run_dir/receipt.env" maps_sha256)" = "$maps_sha" ] || failed "maps-receipt-hash-mismatch"
 post_server_sha=$(adb_run shell sha256sum "$REMOTE_SERVER" | awk '{print $1}')
 [ "$post_server_sha" = "$server_sha" ] || failed "server-changed-during-reboot-campaign"
@@ -514,7 +522,7 @@ adb_run shell "xargs -0 -r stat -c %s" <"$run_dir/credential-scan.paths0" | tr -
 awk 'BEGIN { total=0 } $1 !~ /^[0-9]+$/ || $1 > 1048576 { exit 1 } { total += $1 } END { if (total > 16777216) exit 1 }' "$run_dir/credential-scan.sizes" || blocked "host-owned-credential-scan-size-bound-exceeded"
 adb_run exec-out sh -c "xargs -0 -r cat" <"$run_dir/credential-scan.paths0" >"$run_dir/credential-scan.bin" || blocked "host-owned-credential-scan-acquisition-failed"
 [ "$(wc -c <"$run_dir/credential-scan.bin" | tr -d ' ')" -eq "$(awk '{s += $1} END {print s + 0}' "$run_dir/credential-scan.sizes")" ] || blocked "host-owned-credential-scan-stream-size-mismatch"
-credential_scan_sha=$(sha256sum "$run_dir/credential-scan.bin" | awk '{print $1}')
+credential_scan_sha=$(host_sha256_file "$run_dir/credential-scan.bin")
 if grep -Fq "$credential" "$run_dir/credential-scan.bin"; then failed "credential-bytes-retained"; fi
 for remote_file in "$REMOTE_RECEIPT" "$REMOTE_CREDENTIAL" "$REMOTE_CREDENTIAL_SCAN"; do
     if adb_run shell test -e "$remote_file" >/dev/null 2>&1; then failed "remote-cleanup-unverified"; fi
@@ -522,7 +530,7 @@ done
 credential=
 rm -f "$run_dir/credential"
 [ ! -e "$run_dir/credential" ] || failed "local-credential-cleanup-unverified"
-receipt_sha=$(sha256sum "$run_dir/receipt.env" | awk '{print $1}')
+receipt_sha=$(host_sha256_file "$run_dir/receipt.env")
 final_dir=$OUT_DIR/unoq-cpu-live-$(date -u +%Y%m%dT%H%M%SZ)
 [ ! -e "$final_dir" ] || failed "publication-collision"
 mv "$run_dir" "$final_dir"

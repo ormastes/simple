@@ -232,6 +232,7 @@ fn _admission_identity(identity: PackageDescriptorIdentity) -> SdnValue:
 pub fn release_admission_catalog_sha256_v1(existing: [PackageReviewedReleaseExport]) -> Result<text, text>:
     if existing.len() > 1024: return Err("admission_catalog_limit")
     var rows: Dict<text, SdnValue> = {}
+    var publishers: Dict<text, text> = {}
     var retained = 0
     for release in existing:
         retained = retained + release.sidecar_bytes.len()
@@ -244,7 +245,11 @@ pub fn release_admission_catalog_sha256_v1(existing: [PackageReviewedReleaseExpo
         validate_registration_package(identity.name)?
         parse_registry_version(identity.version)?
         if not registration_component(identity.kind, "abcdefghijklmnopqrstuvwxyz0123456789_-", 64): return Err("admission_package_kind_invalid")
-        val key = identity.registry + ":" + identity.name + "@" + identity.version
+        val package_key = identity.registry + ":" + identity.name
+        if publishers.contains_key(package_key) and publishers[package_key] != release.publisher_id:
+            return Err("admission_catalog_publisher_conflict")
+        publishers[package_key] = release.publisher_id
+        val key = package_key + "@" + identity.version
         if rows.contains_key(key): return Err("admission_catalog_duplicate_release")
         rows[key] = SdnValue.Dict({"package": _admission_identity(identity), "publisher_id": SdnValue.String(release.publisher_id),
             "sidecar_sha256": SdnValue.String(release.sidecar.sha256), "sidecar_length": SdnValue.Int(release.sidecar.length), "locations": locations})
@@ -255,8 +260,13 @@ fn _admission_existing(release: PackageReviewedReleaseExport, locations: SdnValu
     val identity = release.sidecar.identity
     for prior in existing:
         val old = prior.sidecar.identity
-        if old.registry != identity.registry or old.name != identity.name or old.version != identity.version: continue
-        if old.kind != identity.kind or prior.publisher_id != release.publisher_id or prior.sidecar.sha256 != release.sidecar.sha256 or
+        if old.registry != identity.registry or old.name != identity.name: continue
+        # This ledger schema has no authorized transfer event. A new version
+        # is not a namespace transfer, and must not change moderation identity.
+        if prior.publisher_id != release.publisher_id:
+            return Err("admission_publisher_transfer_requires_separate_authority")
+        if old.version != identity.version: continue
+        if old.kind != identity.kind or prior.sidecar.sha256 != release.sidecar.sha256 or
                 prior.sidecar.length != release.sidecar.length: return Err("admission_immutable_release_conflict")
         val decoded = decode_package_release_sidecar(prior.sidecar_bytes, prior.sidecar)?
         if sdn_encode_canonical(_snapshot_export_locations(prior, decoded.artifacts.candidates)?) != sdn_encode_canonical(locations):

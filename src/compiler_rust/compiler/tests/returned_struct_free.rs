@@ -257,7 +257,7 @@ fn frees_in(func_name: &str) -> usize {
 
 #[test]
 fn dropped_fresh_literal_result_is_freed() {
-    assert_eq!(frees_in("drop_make"), 1);
+    assert_eq!(frees_in("drop_make"), 2); // outer + its inline `Inner` literal (compute_fresh_inner_fields)
 }
 
 #[test]
@@ -267,13 +267,14 @@ fn dropped_fresh_local_result_is_freed() {
 
 #[test]
 fn dropped_fresh_branch_result_is_freed() {
-    assert_eq!(frees_in("drop_make_branch"), 1);
+    assert_eq!(frees_in("drop_make_branch"), 2); // outer + inline `Inner` (both branches build it inline)
 }
 
 #[test]
 fn dropped_relay_result_is_freed() {
     // `relay(x) -> x` returns its site-J entry copy, never the caller's `m`.
-    assert_eq!(frees_in("drop_relay"), 2);
+    // (outer + the deep-copied inner of the entry copy) for each of the two relays
+    assert_eq!(frees_in("drop_relay"), 4);
     // The proof leans on that copy (`site_j_keeps_entry_copy`): if a widened
     // elision ever dropped it, `relay` would return the caller's own block.
     for callee in ["relay", "relay_early"] {
@@ -314,7 +315,7 @@ fn call_value_flowing_out_of_its_list_not_freed() {
 
 #[test]
 fn loop_body_tail_call_in_void_function_is_freed() {
-    assert_eq!(frees_in("loop_tail"), 1);
+    assert_eq!(frees_in("loop_tail"), 2); // outer + inline `Inner`
 }
 
 /// `(b)` shapes where a mention is not after the `Let` in its own list. HIR
@@ -372,17 +373,17 @@ fn field_read_result_mentioned_outside_its_list_not_freed() {
 
 #[test]
 fn field_read_result_is_freed_at_scope_end() {
-    assert_eq!(frees_in("read_fields"), 1);
+    assert_eq!(frees_in("read_fields"), 2); // outer + inline `Inner`: only scalar field chains read
 }
 
 #[test]
 fn field_read_result_is_freed_on_early_return_too() {
-    assert_eq!(frees_in("read_fields_early"), 2);
+    assert_eq!(frees_in("read_fields_early"), 4); // (outer + inline `Inner`) on both exits
 }
 
 #[test]
 fn field_read_result_in_loop_body_is_freed_each_iteration() {
-    assert_eq!(frees_in("read_in_loop"), 1);
+    assert_eq!(frees_in("read_in_loop"), 2); // outer + the relay entry copy's deep-copied inner
 }
 
 #[test]

@@ -1,0 +1,99 @@
+#!/bin/sh
+# Three-way 4x (384 dpi) catalog comparison: Chrome with the GPU on (ANGLE
+# Vulkan, Skia GPU raster), Chrome with the GPU off (Skia software), Simple
+# cpu_simd and Simple vulkan.
+#
+# Chrome GPU frames come from scripts/check/chrome_web_bench.mjs gpu with
+# DEVICE_SCALE=K (CDP device-metrics override; frame is (W*K)x(H*K), size
+# checked). Chrome CPU frames and both Simple lanes come from
+# check-chrome-catalog-pixel-diff.shs --device-scale K.
+#
+# Output, one line per page:
+#   page=<p> gpu_vs_cpu=<px> simple_cpu_vs_gpu=<px> simple_vk_vs_gpu=<px> \
+#     simple_cpu_vs_cpu=<px> simple_vk_vs_cpu=<px> vk_vs_cpu_simple=<px>
+# (mismatched px, tolerance 8, from pixel_diff.spl) then one verdict line:
+#   PASS — ... / FAIL — ... / ERROR — nothing was checked (<reason>)
+# A page FAILs when Simple vulkan differs from Simple cpu_simd at all, or when
+# simple_cpu_vs_gpu exceeds its row in
+# scripts/check/chrome_gpu_three_way_baseline.linux-aarch64.dpr4.txt
+# ("<page> <px>", +max(50 px, 5%)). Needs: SIMPLE_BIN, CHROME_BIN, node, an X
+# display for the GPU leg (the Vulkan ICD env is dropped for Chrome: it makes
+# Chrome fall back to software) (DISPLAY, e.g. rootless Xvfb) and CHROME_NO_SANDBOX=1
+# on hosts that block unprivileged userns.
+set -u
+repo_root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$repo_root" || { echo "ERROR — nothing was checked (repo root)"; exit 2; }
+. "$repo_root/scripts/lib/host.shs"
+PAGES="overview html css-layout css-paint forms-media animation evidence tab-bar"
+OUT="build/perf/chrome_gpu_three_way"
+K=4; W=900; H=760
+REUSE=0
+BASELINE="$repo_root/scripts/check/chrome_gpu_three_way_baseline.$(host_os)-$(host_arch).dpr4.txt"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --out) OUT="$2"; shift 2 ;;
+        --pages) PAGES="$2"; shift 2 ;;
+        --baseline) BASELINE="$2"; shift 2 ;;
+        --reuse) REUSE=1; shift ;;
+        *) echo "ERROR — nothing was checked (unknown argument $1)"; exit 2 ;;
+    esac
+done
+[ -n "${SIMPLE_BIN:-}" ] && [ -x "$SIMPLE_BIN" ] || { echo "ERROR — nothing was checked (SIMPLE_BIN)"; exit 2; }
+[ -n "${CHROME_BIN:-}" ] && [ -x "$CHROME_BIN" ] || { echo "ERROR — nothing was checked (CHROME_BIN)"; exit 2; }
+command -v node >/dev/null 2>&1 || { echo "ERROR — nothing was checked (no node)"; exit 2; }
+mkdir -p "$OUT/cpu" "$OUT/vk" "$OUT/gpu" || exit 2
+CAT="examples/06_io/ui/web_catalog"
+
+# pair_px <ref> <simple.ppm> [ref_rows]: mismatched px, or "err".
+pair_px() {
+    out=$("$SIMPLE_BIN" run src/app/ui/chrome_showcase/pixel_diff.spl --ref-viewport-rows "${3:-0}" --pair "$1" "$2" 2>/dev/null)
+    px=$(echo "$out" | sed -n 's/.*mismatch_px=\([0-9]*\).*/\1/p' | tail -1)
+    printf '%s' "${px:-err}"
+}
+
+if [ "$REUSE" = 0 ]; then
+    sh scripts/check/check-chrome-catalog-pixel-diff.shs --device-scale $K --pages "$PAGES" --out "$OUT/cpu" --baseline /nonexistent >"$OUT/cpu.log" 2>&1
+    cp "$OUT"/cpu/*.chrome.png "$OUT/vk/" 2>/dev/null
+    sh scripts/check/check-chrome-catalog-pixel-diff.shs --device-scale $K --pages "$PAGES" --out "$OUT/vk" --simple-only --backend vulkan --baseline /nonexistent >"$OUT/vk.log" 2>&1
+fi
+
+compared=0; bad=""
+: > "$OUT/.rows"
+for p in $PAGES; do
+    # Chrome sometimes starts its GPU process in software mode; retry, never accept it.
+    try=0
+    while [ $try -lt 4 ]; do
+        try=$((try + 1))
+        rm -f "$OUT/gpu/$p.ppm"
+        env -u VK_ICD_FILENAMES -u VK_DRIVER_FILES DEVICE_SCALE=$K SHOT_PREFIX="$OUT/gpu/$p" PROFILE_ROOT="$OUT" \
+            timeout -k 5 150 node scripts/check/chrome_web_bench.mjs gpu "$CAT/$p.html" 1 $W $H > "$OUT/gpu/$p.log" 2>&1
+        grep -q "gpu_compositing=enabled" "$OUT/gpu/$p.log" && break
+        sleep 3
+    done
+    [ -s "$OUT/gpu/$p.ppm" ] || { echo "page=$p status=error reason=no-gpu-frame ($(grep -m1 '^error' "$OUT/gpu/$p.log"))"; bad="$bad $p:nogpu"; continue; }
+    grep -q 'gpu_compositing=enabled' "$OUT/gpu/$p.log" || { echo "page=$p status=error reason=chrome-gpu-not-enabled"; bad="$bad $p:gpu-off"; continue; }
+    [ -n "${gpu_info:-}" ] || { gpu_info=1; echo "chrome_gpu: $(grep -h "^skia_features=" "$OUT/gpu/$p.log") (graphite disabled_off = Skia Ganesh) $(grep -h "^gl_renderer=" "$OUT/gpu/$p.log")"; }
+    rows=$((H * K))
+    a=$(pair_px "$OUT/cpu/$p.chrome.png" "$OUT/gpu/$p.ppm" $rows)
+    b=$(pair_px "$OUT/gpu/$p.ppm" "$OUT/cpu/$p.simple.ppm")
+    c=$(pair_px "$OUT/gpu/$p.ppm" "$OUT/vk/$p.simple.ppm")
+    d=$(pair_px "$OUT/cpu/$p.chrome.png" "$OUT/cpu/$p.simple.ppm" $rows)
+    e=$(pair_px "$OUT/cpu/$p.chrome.png" "$OUT/vk/$p.simple.ppm" $rows)
+    f=$(pair_px "$OUT/cpu/$p.simple.ppm" "$OUT/vk/$p.simple.ppm")
+    echo "page=$p gpu_vs_cpu=$a simple_cpu_vs_gpu=$b simple_vk_vs_gpu=$c simple_cpu_vs_cpu=$d simple_vk_vs_cpu=$e vk_vs_cpu_simple=$f"
+    echo "$p $b" >> "$OUT/.rows"
+    case "$b$c$d$e$f" in *err*) bad="$bad $p:unreadable"; continue ;; esac
+    compared=$((compared + 1))
+    [ "$f" = 0 ] || bad="$bad $p:vk!=cpu($f)"
+    if [ -f "$BASELINE" ]; then
+        base=$(awk -v p="$p" '$1 == p { print $2 }' "$BASELINE")
+        if [ -z "$base" ]; then bad="$bad $p:unbaselined"
+        else
+            tol=$((base / 20)); [ "$tol" -ge 50 ] || tol=50
+            [ "$b" -le $((base + tol)) ] || bad="$bad $p:$b>$base"
+        fi
+    fi
+done
+[ "$compared" -gt 0 ] || { echo "ERROR — nothing was checked (0 pages compared)"; exit 2; }
+if [ -n "$bad" ]; then echo "FAIL — $compared page(s) compared:$bad"; exit 1; fi
+echo "PASS — $compared page(s) compared, vulkan == cpu_simd byte for byte, Simple vs Chrome GPU within baseline"

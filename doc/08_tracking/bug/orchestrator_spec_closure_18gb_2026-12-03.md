@@ -1,0 +1,106 @@
+# P4 interpreter: two orchestrator specs reach 18 GB because of their import closure
+
+- **Date:** 2026-12-03
+- **Status:**
+  - `caret_native_loopback_spec`: **fixed** on `release/1.0.0`. The spec's closure went from 838 modules to 172. The P4 child peaks at 4.6 GB in 1:53, down from more than 18 GB at the 900 s timeout.
+  - `host_identity_v1_spec`: **open**. It needs an owner decision on the shape of `OrchestratorValidationReplyV1`. See "Open: host_identity_v1".
+- **Area:** module layering in `src/app/orchestrator` and `src/lib/nogc_sync_mut/sosix`. P4's per-module interpreter footprint makes the layering cost visible.
+- **Follows:** `p4_test_runner_rejects_green_spec_no_summary_2026-12-01.md` ("What did not shrink") and `p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
+
+## Symptom
+
+On P4 diagnostic `final6` (exe sha256 `ca27041c…7f84`), two orchestrator rows timed out at the runner's 900 s lane budget. Their spec children were still growing:
+
+| Spec | Child VmHWM at timeout |
+|---|---|
+| `test/03_system/app/orchestrator/feature/caret_native_loopback_spec.spl` | 18.5 GB |
+| `test/01_unit/app/orchestrator/host_identity_v1_spec.spl` | 18.1 GB |
+
+The other orchestrator rows peaked at 4.7–6.5 GB. The QEMU Linux guest has an 8 GB cap.
+
+## Cause: import closure, not the spec body
+
+None of the candidate causes fit except closure size:
+
+- **No quadratic loop or large fixture.** With its environment unset, the caret spec reaches `pending(...)` straight away. Its 900 s and 18 GB are all load time.
+- **The host_identity body is cheap.** On the Rust seed (diagnostic, `bin/local/simple` sha256 `a02ac5abb6f2…`), the spec passes 27/27 in 31.5 s at 287 MB.
+- **The closures are 4× larger.** P4 prints `[build] phase=source_closure … total=N`:
+
+| Entry | P4 closure | Child peak |
+|---|---|---|
+| `tiny_spec` | 101 | 2.7 GB |
+| `test_db_lane_main` | 288 | 6.4 GB |
+| `caret_native_loopback_spec` (before) | **838** | >18 GB, still loading at 900 s |
+| `host_identity_v1_spec` | **818** | >18 GB, still loading at 900 s |
+| `caret_native_loopback_spec` (after) | **172** | 4.6 GB, 1:53 |
+
+P4's interpreter cost is roughly linear in module count, at about 20 MB per module. That cost is TODO 510's per-closure footprint. These two specs simply have the largest closures among the orchestrator rows.
+
+### Where the 800 modules come from
+
+Import edges were walked statically from the `use` lines. The counter undercounts P4's total by about 40%, but it ranks edges correctly. Three hubs cause the size:
+
+1. **`std.nogc_sync_mut.sosix.host` re-exported two custody types**, `HostHelperSettlementAckV1` (from `orchestration.host_helper_settlement_v1`) and `ContainerPrimaryAttachSessionV1` (from `container.terminal_session_v1`). They were added in `b51e0af1c0b` so that SMUX could import them through SOSIX. The settlement module alone reaches about 550 modules, which every `std.sosix.host` consumer then paid for. With the two lines in place the host facade's closure is 547 modules (counter). Without them it is 118.
+2. **`caret_session_protocol_v1` imports `server_command_v1`** (772 modules, counter) for `server_selection_v1`. It also imports `validation.OrchestratorValidationReplyV1`. The caret spec used only the two pure SDN field helpers from this module.
+3. **`app.orchestrator.validation.OrchestratorValidationReplyV1`** carries process-local cleanup owners as optional fields. Three of them are each the root of a ~600–750 module subtree: `HostServiceCleanupV3`, `SmuxRuntimeServerTurnV5` and `ControllerDispatchOwnerV3`. Every module that builds this reply loads all of them.
+
+## Fix (caret_native_loopback)
+
+- `src/lib/nogc_sync_mut/sosix/host_custody.spl` (new) re-exports the two custody types. `std.sosix.host` no longer does. `src/os/apps/smux/api.spl`, their only importer through SOSIX, now imports `std.nogc_sync_mut.sosix.host_custody`. That path is still a SOSIX import, so `smux_sosix_boundary_spec` admits it.
+- `src/app/orchestrator/caret_session_codec_v1.spl` (new) is a leaf for the pure field codec: `orchestrator_caret_parse_dict_v1`, `_str_v1`, `_int_v1`, `_bool_v1` and `_arr_v1`. It imports only `std.common.sdn`. `caret_session_protocol_v1` re-exports all five with `pub use`, so its callers do not change. The function bodies moved unchanged.
+- `caret_native_loopback_spec` imports the two helpers it uses from the codec.
+
+Closure counter, before → after:
+
+| Entry | Before | After |
+|---|---|---|
+| `std.nogc_sync_mut.sosix.host` | 547 | 118 |
+| `caret_native_loopback_spec` | 808 | 144 |
+
+Other specs that shrink from the host-facade cut alone, out of 137 orchestrator, CI and container specs: 43. Examples:
+
+| Spec | Before | After |
+|---|---|---|
+| `host_authenticated_route_v6_spec` | 586 | 173 |
+| `windows_docker_*_spec` (×4) | 569 | ~182 |
+| `container_exec_*_v3_spec` | 557 | 517 |
+
+## Measurements
+
+P4 measurements used a byte copy of `final6` `rel/` (exe sha256 `ca27041c…7f84`), run as `run <spec>` with `SIMPLE_MCDC_MODE=on` under `systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0`. The worktree was a fresh `release/1.0.0` (`d368380e638`) with its SCV seeded by a Stage 2 `native-build` of `hello_world.spl`. Peaks come from `/usr/bin/time` and from VmHWM sampled every 2 s.
+
+| Run | Closure | Peak | Wall | End |
+|---|---|---|---|---|
+| caret, before (lane record, `test`) | — | 18.5 GB | 900 s timeout | timeout |
+| caret, before (`run`, stopped at 150 s) | 838 | 13.4 GB at 150 s, still rising | — | killed |
+| caret, after (`run`) | 172 | **4.60 GB** | **1:53** | see note below |
+
+**Note on "after":** the peak is up to an interpreter error. The run stops in the example with `field access on non-struct value`. The trace ends at `NamedVar AssuranceStrictness` → `NamedVar fallback`. That is the `policy_schema.from_name` P4 lowering defect already diagnosed in `p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`. It is fixed in source but needs a P4 rebuild. With the environment unset, the rest of the example is a `pending` call, so no further load is expected after the error.
+
+Seed regression runs (diagnostic `bin/local/simple` copy):
+- `caret_session_protocol_v1_spec`: 3/3. That includes a new example that calls all five helpers through the protocol module's re-export and through the leaf. The seed resolves even a non-`pub` `use`, so on the seed that example is not red without `pub`. It guards the self-hosted resolver.
+- **P4 probe of the re-export.** An untracked three-file probe (leaf → multi-line brace `pub use leaf.{a, b}` → consumer) on the `final6` copy prints `a=42 b=x! c=2` (1.8 GB, 45 s). A plain-`use` variant also resolves on P4, so plain `use` makes no negative control there either. Multi-line brace `pub use` is already relied on in `80.driver/driver_aot_output.spl` and `driver_api_core.spl`.
+- `smux_session_messaging_spec`: 13/13, and `smux_client_context_spec`: 3/3. Base gives the same results.
+- `caret_native_loopback_spec` and `caret_orchestrator_container_agy_acceptance_spec` are blocked by environment, as on base.
+- `smux_sosix_boundary_spec` is 2/3 on both base and branch. The failing example is the existing direct `std.nogc_async_mut.container` and `std.nogc_sync_mut.orchestration` imports at `api.spl:63,67`, which this change does not touch.
+
+## Open: host_identity_v1
+
+`host_identity_command_v1` returns `OrchestratorValidationReplyV1` and sets its `host_identity_cleanup` field. The spec's closure (818) therefore runs through `validation.spl`. Counter, with the host-facade cut already applied:
+
+| Validation edges kept | host_identity closure |
+|---|---|
+| all | 774 |
+| none of the 8 owner-type edges | 168 |
+| only `host_service_domain_v3` | 640 |
+| only `runtime_connection_recovery_v5` | 745 |
+| only `controller_dispatch_owner_v3` | 636 |
+
+Moving those three owner types into leaf modules is not a small change:
+- `HostServiceCleanupV3` has variants holding `HostLinuxServiceCurrentV4` (about 600 modules).
+- `SmuxRuntimeServerTurnV5` holds the v5 connection owner and the domain.
+- `ControllerDispatchOwnerV3` is a class whose methods use dispatch internals.
+
+**Owner decision needed:** reshape `OrchestratorValidationReplyV1` so the reply no longer carries every cleanup owner type. One way is to return the cleanup separately, which affects about 20 writer modules. Until then this spec stays above 8 GB on P4.
+
+The general lever is still TODO 510: per-module interpreter cost (P4 build quality, the SCV decode passes) or lazy module loading.

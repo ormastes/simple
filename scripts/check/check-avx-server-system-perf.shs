@@ -44,6 +44,7 @@ runtime=${3:?runtime path required}
 levels=${4:?levels output required}
 case "$out" in /*|[A-Za-z]:/*) ;; *) echo 'ERROR — nothing was checked (absolute ABS_OUT required)'; exit 2;; esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+. "$root/scripts/lib/host.shs"
 mode=${MODE:-native}
 backend=${BACKEND:-cranelift}
 port_base=${PORT_BASE:-18560}
@@ -59,13 +60,13 @@ case $mode in
     *) echo "ERROR — nothing was checked (MODE must be native or interpret, got $mode)"; exit 2 ;;
 esac
 
-case $(uname -s) in
+case "$(host_os 2>/dev/null || printf unknown)" in
     # MinGW clang is the default Windows lane; the compiler's unhinted link
     # flavor is still msvc, so pin the ABI explicitly.
-    MINGW*|MSYS*|CYGWIN*|Windows_NT) triple=x86_64-w64-windows-gnu; ext=dll; exe=.exe
+    windows) triple=x86_64-w64-windows-gnu; ext=dll; exe=$(host_exe_suffix)
         SIMPLE_WINDOWS_ABI=${SIMPLE_WINDOWS_ABI:-gnu}; export SIMPLE_WINDOWS_ABI ;;
-    Linux) triple=x86_64-linux-gnu; ext=so; exe= ;;
-    *) echo "UNSUPPORTED: $(uname -s)"; exit 77 ;;
+    linux) triple=x86_64-linux-gnu; ext=so; exe= ;;
+    *) host_unsupported check_avx_server_system_perf; exit 77 ;;
 esac
 pdir=$levels/$triple
 [ -f "$pdir/simple_vector_provider_levelled.$ext" ] || {
@@ -91,7 +92,7 @@ cp "$pdir"/simple_vector_provider_levelled*."$ext" build/providers/ || {
 fails=0 checked=0
 note() { printf '%s\n' "$*" | tee -a "$out/results.txt"; }
 fail() { note "FAIL $*"; fails=$((fails + 1)); }
-sha() { sha256sum "$1" | cut -d' ' -f1; }
+sha() { host_sha256_file "$1"; }
 field() { printf '%s\n' "$1" | sed -n "s/.*[ ]$2=\([^ ]*\).*/\1/p" | head -1; }
 note "mode=$mode backend=$backend host=$triple host_level=L$host_level clients=$clients http_requests=$http_requests db_requests=$db_requests db_rows=$db_rows warmup=$warmup min_http_ratio_x100=$min_http min_db_ratio_x100=$min_db"
 printf 'mode %s\nhost_level %s\nmin_http_ratio_x100 %s\nmin_db_ratio_x100 %s\n' \
@@ -115,7 +116,7 @@ build() { # name src
     if [ "$rc" -ne 0 ] || [ ! -x "$bin" ]; then
         fail "build $1 rc=$rc (log $out/$1.build.log)"; return 1
     fi
-    note "ok   build $1 in $(( $(date +%s) - t0 ))s ($(stat -c %s "$bin") bytes)"
+    note "ok   build $1 in $(( $(date +%s) - t0 ))s ($(host_stat_size "$bin") bytes)"
 }
 web_src=src/app/simple_web_server/vector_main.spl
 db_src=src/app/postgres_mimic_server/main.spl

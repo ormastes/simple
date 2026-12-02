@@ -118,28 +118,51 @@ localised here.
 
 All five errors share one class: an extern with no arm in `interpreter_run_abi`
 runs its empty body and returns nil. The failure then appears one call
-later, as a type error. Externs declared in
-`src/lib/nogc_sync_mut/io_runtime.spl` and `io/time_ops.spl` that have no arm
-in `interpreter_run_abi.spl` or `interpreter_calls.spl` (2026-12-01):
+later, as a type error.
 
-```
-rt_dir_create rt_dir_create_all rt_dir_exists rt_dir_list rt_dir_remove
-rt_dir_remove_all rt_dir_walk rt_env_cwd rt_env_get rt_env_get_i64
-rt_env_remove rt_env_set rt_exit rt_file_copy rt_file_delete rt_file_exists
-rt_file_hash_sha256 rt_file_is_char_device rt_file_move rt_file_read_bytes
-rt_file_read_text rt_file_rename rt_file_size rt_file_write_text rt_getpid
-rt_hash_text rt_process_is_running rt_process_kill rt_process_run
-rt_process_spawn_async_value rt_shell_exec rt_thread_sleep
-rt_time_now_monotonic_ms rt_time_format rt_time_now_micros
-rt_time_now_nanos rt_time_now_seconds
-```
+**Census, 2026-12-03.** Run `sh scripts/census/interpreter_extern_arm_census.shs --list`.
+The script follows the `use std.*` / `use app.*` import closure of the 83
+orchestrator, container and caret specs
+(`test/**/{*orchestrator*,oci*,caret*,pipeline_runner*,host_identity*}_spec.spl`).
+It lists every declared extern that has no name arm, builtin-tag key or
+prefix family in `backend/interpreter*.spl`.
 
-Some are reached only through std wrappers that `lookup_builtin_tag`
+| | unbound (closure) | of which declared in `io_runtime.spl` |
+|---|---|---|
+| `release/1.0.0` before this lane | 1084 of 1231 | 24 |
+| after `interpreter_io_runtime_abi` | 1064 of 1231 | 4 |
+
+The closure covers 1288 modules; 67 non-`std`/`app` use roots (e.g.
+`compiler.*`) are not followed. This is a declaration census, not a call-path
+trace, so many of the 1064 are never called from these specs. Of the 1064,
+170 are `rt_{file,dir,env,time,process,shell,thread}_*`.
+
+Between 2026-12-01 and 2026-12-03, other lanes bound `rt_file_exists`,
+`rt_file_read_text`, `rt_file_read_bytes`, `rt_file_write_text`, `rt_env_get`,
+`rt_env_set`, `rt_env_remove`, `rt_getpid`, `rt_dir_walk` and
+`rt_time_now_{nanos,micros,seconds}`. This lane added pass-through arms for 20
+more, each with a red→green `gap_run` example in
+`native_interpreter_gaps_spec`:
+`rt_dir_create`, `rt_dir_create_all`, `rt_dir_exists`, `rt_dir_list`,
+`rt_dir_remove`, `rt_dir_remove_all`, `rt_file_size`, `rt_file_delete`,
+`rt_file_copy`, `rt_file_move`, `rt_file_rename`, `rt_file_hash_sha256`,
+`rt_env_cwd`, `rt_env_get_i64`, `rt_time_now_monotonic_ms`, `rt_thread_sleep`,
+`rt_hash_text`, `rt_shell_exec`, `rt_process_is_running`, `rt_process_kill`.
+Four `io_runtime` externs are still unbound, each for a stated reason:
+- `rt_exit` would end the interpreter's host process.
+- `rt_file_is_char_device` has no raw facade. `io_runtime.is_char_device`
+  rewrites the path.
+- `rt_process_run` and `rt_process_spawn_async_value` have no public raw
+  facade. The public wrappers re-resolve the tool, and spawn also rewrites the
+  path, so neither is a pass-through. The private `sffi.system` raw wrappers
+  raise `[visibility-warning]` when imported.
+
+`rt_time_format` (`io/time_ops.spl`) is also still unbound.
+
+Some externs are reached only through std wrappers that `lookup_builtin_tag`
 intercepts by wrapper name, for example `file_exists`, `file_read` and
-`env_get`. Those wrappers are safe. A direct call to the extern is not: a
-`gap_run` probe showed `rt_dir_exists`, `rt_file_read_text` and
-`rt_time_now_monotonic_ms` all returning nil. Only externs on a measured
-failing path were bound here. Two ways to close the class:
+`env_get`. Those wrappers are safe. A direct call to the extern is not. Two
+ways to close the class:
 - A fail-closed default: an unbound extern becomes an interpreter error, not nil.
 - A table-driven pass-through over the compiled std raw wrappers.
 

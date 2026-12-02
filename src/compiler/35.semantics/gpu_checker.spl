@@ -19,7 +19,10 @@ use compiler.common.gpu_target_metadata.{
     normalize_gpu_target_metadata_name,
     gpu_target_metadata_backend_order_for_target,
     gpu_target_metadata_is_supported_backend_name,
-    gpu_target_metadata_reason_for_target
+    gpu_target_metadata_reason_for_target,
+    gpu_target_metadata_canonical_at,
+    gpu_target_metadata_canonical_index,
+    gpu_target_metadata_is_gpu_kernel_target
 }
 use compiler.semantics.target_semantic_hook.{
     TargetSemanticDiagnostic, TargetSemanticCheckHook, TargetSemanticCheckRegistry
@@ -122,22 +125,30 @@ class GpuKernelTargetSelection:
     fn summary() -> text:
         "GpuKernelTargetSelection[target={self.normalized_target} backends={self.backend_order} valid={self.valid.to_text()} reason={self.reason}]"
 
-fn _gpu_kernel_target_rows() -> [(GpuKernelTarget, text)]:
+fn _gpu_kernel_target_slot_rows() -> [(GpuKernelTarget, i64)]:
     [
-        (GpuKernelTarget.Auto, "auto"),
-        (GpuKernelTarget.Cuda, "cuda"),
-        (GpuKernelTarget.Hip, "hip"),
-        (GpuKernelTarget.OpenCl, "opencl"),
-        (GpuKernelTarget.Vulkan, "vulkan"),
-        (GpuKernelTarget.Metal, "metal"),
-        (GpuKernelTarget.WebGpu, "webgpu")
+        (GpuKernelTarget.Auto, 0),
+        (GpuKernelTarget.Cuda, 1),
+        (GpuKernelTarget.OpenCl, 2),
+        (GpuKernelTarget.Hip, 3),
+        (GpuKernelTarget.Vulkan, 4),
+        (GpuKernelTarget.Metal, 5),
+        (GpuKernelTarget.WebGpu, 6)
     ]
 
+fn _gpu_kernel_target_from_slot(slot: i64) -> GpuKernelTarget:
+    for row in _gpu_kernel_target_slot_rows():
+        if row.1 == slot:
+            return row.0
+    GpuKernelTarget.Auto
+
 fn gpu_kernel_target_name(target: GpuKernelTarget) -> text:
-    for row in _gpu_kernel_target_rows():
+    for row in _gpu_kernel_target_slot_rows():
         if row.0 == target:
-            return row.1
-    "auto"
+            val name = gpu_target_metadata_canonical_at(row.1)
+            if name != "":
+                return name
+    gpu_target_metadata_canonical_at(0)
 
 fn normalize_gpu_target_name(name: text) -> text:
     normalize_gpu_target_metadata_name(name)
@@ -147,15 +158,15 @@ fn is_supported_gpu_target_name(normalized: text) -> bool:
 
 fn parse_gpu_kernel_target(target_name: text) -> GpuKernelTargetSelection:
     val normalized = normalize_gpu_target_name(target_name)
-    for row in _gpu_kernel_target_rows():
-        if row.1 == normalized:
-            return GpuKernelTargetSelection.create(
-                row.0,
-                row.1,
-                gpu_target_metadata_backend_order_for_target(row.1),
-                true,
-                gpu_target_metadata_reason_for_target(row.1)
-            )
+    if gpu_target_metadata_is_gpu_kernel_target(normalized):
+        val slot = gpu_target_metadata_canonical_index(normalized)
+        return GpuKernelTargetSelection.create(
+            _gpu_kernel_target_from_slot(slot),
+            normalized,
+            gpu_target_metadata_backend_order_for_target(normalized),
+            true,
+            gpu_target_metadata_reason_for_target(normalized)
+        )
     GpuKernelTargetSelection.create(GpuKernelTarget.Auto, normalized, "", false, "unsupported-gpu-target")
 
 fn validate_gpu_backend_order(backends: text) -> GpuCheckError?:

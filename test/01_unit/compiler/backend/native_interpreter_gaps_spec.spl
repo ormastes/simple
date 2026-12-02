@@ -19,6 +19,7 @@ use compiler.backend.interpreter.{InterpreterBackendImpl}
 use compiler.common.config.{Logger}
 use std.nogc_sync_mut.sffi.platform.{platform_name_raw}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.nogc_sync_mut.io_runtime.{cwd, hash_text}
 
 fn gap_run(src: text) -> text:
     val module = parse_full_frontend(src, "gap_main.spl", "gap_main", Logger(level: 0))
@@ -28,6 +29,13 @@ fn gap_run(src: text) -> text:
     match backend.interpret_hir_module(hir):
         case Ok(BackendResult.Value(Value.String(s))): "string:" + s
         case Ok(BackendResult.Value(Value.Int(n))): "int:" + n.to_text()
+        case Err(_): "err"
+        case _: "other"
+
+# One io_runtime extern program: `decls` are extern lines, `body` runs inside
+# an unsafe(ffi) block of `main() -> <ret>`, indented by eight spaces.
+fn io_run(decls: text, ret: text, body: text) -> text:
+    gap_run(decls + "fn main() -> " + ret + ":\n    unsafe(capabilities: [ffi]):\n" + body)
 
 describe "native interpreter: unsafe block value":
     it "yields the last expression of an unsafe block":
@@ -187,3 +195,70 @@ describe "native interpreter: runtime io/process externs":
 
     it "calls rt_process_run_bounded_bytes with its four declared arguments":
         expect(gap_run("extern fn rt_process_run_bounded_bytes(cmd: text, args: [text], timeout_ms: i64, max_output_bytes: i64) -> ([u8], [u8], i64)\n\nfn main() -> i64:\n    val r = rt_process_run_bounded_bytes(\"simple-no-such-command-xyz\", [], 1000, 100)\n    r.2\n")).to_equal("int:-1")
+
+# io_runtime externs with no interpreter arm read as nil (the
+# unregistered_extern_silent_nil class). Each arm passes through to a compiled
+# std raw facade; misuse is an interpreter error, not nil.
+describe "native interpreter: io_runtime extern pass-through":
+    it "binds rt_dir_create, rt_dir_exists and rt_dir_remove":
+        dir_remove("build/gap_io_dir_one", true)
+        val decls = "extern fn rt_dir_create(path: text, recursive: bool) -> bool\nextern fn rt_dir_exists(path: text) -> bool\nextern fn rt_dir_remove(path: text, recursive: bool) -> bool\n"
+        val body = "        val p = \"build/gap_io_dir_one\"\n        var r = 0\n        if rt_dir_create(p, false): r = r + 1000\n        if rt_dir_exists(p): r = r + 100\n        if rt_dir_remove(p, false): r = r + 10\n        if not rt_dir_exists(p): r = r + 1\n        r\n"
+        expect(io_run(decls, "i64", body)).to_equal("int:1111")
+
+    it "binds rt_dir_create_all, rt_dir_list and rt_dir_remove_all":
+        dir_remove("build/gap_io_dir_two", true)
+        val decls = "extern fn rt_dir_create_all(path: text) -> bool\nextern fn rt_dir_list(path: text) -> [text]?\nextern fn rt_dir_remove_all(path: text) -> bool\nextern fn rt_dir_exists(path: text) -> bool\n"
+        val body = "        val p = \"build/gap_io_dir_two\"\n        var r = 0\n        if rt_dir_create_all(p + \"/a/b\"): r = r + 1000\n        val l = rt_dir_list(p) ?? []\n        if l.len() == 1 and l[0].ends_with(\"a\"): r = r + 100\n        if rt_dir_remove_all(p): r = r + 10\n        if not rt_dir_exists(p): r = r + 1\n        r\n"
+        expect(io_run(decls, "i64", body)).to_equal("int:1111")
+
+    it "binds rt_file_size and rt_file_delete":
+        val decls = "extern fn rt_file_size(path: text) -> i64\nextern fn rt_file_delete(path: text) -> bool\n"
+        val body = "        val p = \"build/gap_io_size.txt\"\n        file_write(p, \"abcde\")\n        var r = rt_file_size(p) * 10\n        if rt_file_delete(p): r = r + 1\n        if file_exists(p): r = r + 1000\n        r\n"
+        expect(io_run(decls, "i64", body)).to_equal("int:51")
+
+    it "binds rt_file_copy, rt_file_rename and rt_file_move":
+        val decls = "extern fn rt_file_copy(src: text, dst: text) -> bool\nextern fn rt_file_rename(old_path: text, new_path: text) -> bool\nextern fn rt_file_move(old_path: text, new_path: text) -> bool\n"
+        val body = "        val a = \"build/gap_io_a.txt\"\n        file_write(a, \"xy\")\n        var r = 0\n        if rt_file_copy(a, \"build/gap_io_b.txt\"): r = r + 100\n        if rt_file_rename(\"build/gap_io_b.txt\", \"build/gap_io_c.txt\"): r = r + 10\n        if rt_file_move(\"build/gap_io_c.txt\", \"build/gap_io_d.txt\"): r = r + 1\n        val got = file_read(\"build/gap_io_d.txt\")\n        file_delete(a)\n        file_delete(\"build/gap_io_d.txt\")\n        r.to_text() + \":\" + got\n"
+        expect(io_run(decls, "text", body)).to_equal("string:111:xy")
+
+    it "binds rt_file_hash_sha256 to the file digest":
+        val decls = "extern fn rt_file_hash_sha256(path: text) -> text?\n"
+        val body = "        val p = \"build/gap_io_hash.txt\"\n        file_write(p, \"abc\")\n        val h = rt_file_hash_sha256(p) ?? \"none\"\n        file_delete(p)\n        h\n"
+        expect(io_run(decls, "text", body)).to_equal("string:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+    it "binds rt_env_cwd to the working directory":
+        val body = "        rt_env_cwd() ?? \"none\"\n"
+        expect(io_run("extern fn rt_env_cwd() -> text?\n", "text", body)).to_equal("string:" + cwd())
+
+    it "binds rt_env_get_i64 with its default":
+        val body = "        env_set(\"GAP_IO_I64\", \"42\")\n        rt_env_get_i64(\"GAP_IO_I64\", 7) * 100 + rt_env_get_i64(\"GAP_IO_I64_UNSET_ZZ\", 7)\n"
+        expect(io_run("extern fn rt_env_get_i64(key: text, default_value: i64) -> i64\n", "i64", body)).to_equal("int:4207")
+
+    it "binds rt_time_now_monotonic_ms and rt_thread_sleep":
+        val decls = "extern fn rt_time_now_monotonic_ms() -> i64\nextern fn rt_thread_sleep(millis: i64)\n"
+        val body = "        val m1 = rt_time_now_monotonic_ms()\n        rt_thread_sleep(30)\n        val m2 = rt_time_now_monotonic_ms()\n        var r = 0\n        if m1 > 0: r = r + 10\n        if m2 - m1 >= 25: r = r + 1\n        r\n"
+        expect(io_run(decls, "i64", body)).to_equal("int:11")
+
+    it "binds rt_hash_text to the runtime text hash":
+        val body = "        rt_hash_text(\"gap-io\")\n"
+        expect(io_run("extern fn rt_hash_text(s: text) -> i64\n", "i64", body)).to_equal("int:" + hash_text("gap-io").to_text())
+
+    it "binds rt_shell_exec to the command output":
+        val body = "        rt_shell_exec(\"printf gap\")\n"
+        expect(io_run("extern fn rt_shell_exec(cmd: text) -> text\n", "text", body)).to_equal("string:gap")
+
+    it "binds rt_process_is_running and rt_process_kill":
+        # No live child is spawned: the own pid is running, and a pid that
+        # cannot exist is neither running nor killable (false, not nil).
+        val decls = "extern fn rt_getpid() -> i64\nextern fn rt_process_is_running(pid: i64) -> bool\nextern fn rt_process_kill(pid: i64) -> bool\n"
+        val body = "        var r = 0\n        if rt_process_is_running(rt_getpid()) == true: r = r + 100\n        if rt_process_is_running(999999999) == false: r = r + 10\n        if rt_process_kill(999999999) == false: r = r + 1\n        r\n"
+        expect(io_run(decls, "i64", body)).to_equal("int:111")
+
+    it "fails a mistyped argument instead of returning nil":
+        val body = "        val v = rt_dir_exists(5)\n        7\n"
+        expect(io_run("extern fn rt_dir_exists(path: i64) -> bool\n", "i64", body)).to_equal("err")
+
+    it "fails a wrong arity instead of returning nil":
+        val body = "        val v = rt_file_size()\n        7\n"
+        expect(io_run("extern fn rt_file_size() -> i64\n", "i64", body)).to_equal("err")

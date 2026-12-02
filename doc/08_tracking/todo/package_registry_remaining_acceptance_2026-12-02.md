@@ -213,3 +213,20 @@ Initial current release pin: `3ad4f133cd7`. The 23 remaining rows retain their l
 - Item 26: the benchmark independently inventories and hashes every measured committed cold generation, retains warm invariants, and enforces an explicit monotonic workload deadline. Compiler-independent self-check and independent validation of nine previously retained installations passed. Re-run the seven-trial fixture on an admitted current binary; internal stage counters, RSS/network/decode counters and the broader matrix remain unimplemented.
 
 The earlier #13711 structural failure included the stale shared TODO seal and an optional-value nil ratchet in hosted readback. This wave repairs both via the canonical resealing owner and explicit option matching. Previously inherited three host-script offenders were already repaired upstream; the two subsequently detected WM evidence script offenders now use the shared host abstraction. The full script gate and its independent host ABI fixture checks passed in that lane. No runtime or publication result is inferred from these static gates.
+
+## Third parallel implementation wave
+
+Release base `d368380e638`. The 26 existing acceptance rows retain 3 closed, 14 blocked and 9 open. This wave implements independent source slices, not completed acceptance gates.
+
+- Items 1?5, 8?12: hosted Linux LLVM run 46924926925 (job 143617078744) failed because duplicate-check is not linked into FullCLI. No canonical admitted FullCLI is available; six-root composition remains unresolved. Keep all executable qualification deferred.
+- Item 16: admission and export reject different publisher identities across versions of one package. Explicit authorized ownership transfer, durable registration and real CLI qualification remain.
+- Item 19: fixed candidate-scoped metadata HTTPS targets and bounded JSON response acceptance; no live requests or credentials. Scoped authenticated transport and provider provenance remain.
+- Item 20: retained STORE ZIP32 verification binds exact archive SHA-256/size and member CRC/SHA-256 in bounded reads; no extraction writes. Exclusive staging, cleanup and broader ZIP profiles remain.
+- Item 21: selected promotion files can be opened and digest verified on retained handles with admission recheck. Actual batch publisher integration remains.
+- Item 22: exact compatible prior-lock preferences are implemented in solver/planner. Existing CLI lock replay is immutable; a separate preference input/output contract is needed before exposing soft preferences there.
+- Item 23: exact hashed durable generation slot ownership is checked at activation and no-op. Store lease/GC and concurrent recovery remain.
+- Item 24: opt-in bounded RFC1952 optional header profile, strict canonical default unchanged. Full PAX, additional codecs and pooled/resumable transport remain.
+- Item 25: opt-in Linux GNU native package closure spec and independent byte/ELF/Hello oracle added alongside Windows. Both actual platform executions require admitted binaries.
+- Item 26: opt-in monotonic planning/apply timing and benchmark distributions; failures do not fabricate measurements. Actual native timing and stage counters remain.
+
+Modern SSpec scenarios and mirrored manuals accompany the implementation slices. Independent Python fixture oracles and lane static guards passed; execute the changed SSpecs, maintenance scans and affected core/MCP/package checks when a source-matched admitted FullCLI exists. No hosted publication, release promotion, live request or native measurement is claimed.

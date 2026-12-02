@@ -124,6 +124,23 @@ val _BROWSER_AGENT_RECEIPT_MAX: i32 = 64
 val _BROWSER_VM_LOG_MAX: i32 = 64
 val _BROWSER_ELEMENT_SCROLL_MAX: i32 = 256
 
+fn _simple_callback_is_dom_independent(source: text) -> bool:
+    """True when a Simple callback only schedules or cancels timers.
+
+    Such a callback neither reads nor rewrites the DOM, so pending JS DOM
+    edits need not be published before it runs.
+    """
+    for raw_line in source.split("\n"):
+        val line = raw_line.trim()
+        if line == "" or line.starts_with("#"):
+            continue
+        if (line.starts_with("timeout ") or
+            line.starts_with("interval ") or line.starts_with("cancel_timer ") or
+            line.starts_with("animation_frame ")):
+            continue
+        return false
+    true
+
 fn _browser_append_bounded_logs(existing: [text], incoming: [text], max_entries: i32) -> [text]:
     if incoming.len() == 0:
         return existing
@@ -2465,7 +2482,9 @@ impl BrowserSession:
         publications into one publish transaction at the end (TODO 640).
         Navigation, history mutations, body-bridge replacements, or
         interleaved Simple-script callbacks flush immediately so timer/DOM
-        semantics remain identical to single-step pumping.
+        semantics remain identical to single-step pumping. A turn runs at
+        most BROWSER_PUMP_MAX_STEPS deadline steps; timers still due then stay
+        due and run in deadline order on the next turn (TODO 639).
         """
         if current_time_ms < 0:
             return 0
@@ -2482,23 +2501,18 @@ impl BrowserSession:
         var ran: i64 = 0
         var committed_ran: i64 = 0
         var steps = 0
-        while steps <= BROWSER_PUMP_MAX_STEPS:
+        while steps < BROWSER_PUMP_MAX_STEPS:
             var step_ms = current_time_ms
-            if steps < BROWSER_PUMP_MAX_STEPS:
-                val due = self._next_timer_step_ms()
-                if due >= 0 and due < current_time_ms:
-                    step_ms = due
-                    if step_ms > self.monotonic_time_ms:
-                        self.monotonic_time_ms = step_ms
-                else:
-                    if current_time_ms > self.monotonic_time_ms:
-                        self.monotonic_time_ms = current_time_ms
-                    step_ms = self.monotonic_time_ms
+            val due = self._next_timer_step_ms()
+            if due >= 0 and due < current_time_ms:
+                step_ms = due
+                if step_ms > self.monotonic_time_ms:
+                    self.monotonic_time_ms = step_ms
             else:
                 if current_time_ms > self.monotonic_time_ms:
                     self.monotonic_time_ms = current_time_ms
                 step_ms = self.monotonic_time_ms
-            val is_final_step = step_ms >= current_time_ms or steps >= BROWSER_PUMP_MAX_STEPS
+            val is_final_step = step_ms >= current_time_ms
             var step_ran: i64 = 0
             if val Some(state) = self.runtime_state:
                 var runtime = state.runtime
@@ -2521,24 +2535,18 @@ impl BrowserSession:
                             else:
                                 None
                 step_ran = step_ran + js_ran
-            if pending_js_flush:
-                val simple_due = self.simple_script_executor.next_due_ms()
-                if simple_due >= 0 and simple_due <= self.monotonic_time_ms:
-                    if val Err(_) = self._flush_deferred_runtime_sync():
-                        if val Some(snap) = tx_snap:
-                            self._restore_runtime_tx_snapshot(snap)
-                        return committed_ran
-                    pending_js_flush = false
-                    committed_ran = ran + step_ran
-                    tx_snap = if self.runtime_state.is_some():
-                        Some(self._capture_runtime_tx_snapshot())
-                    else:
-                        None
             val simple_callbacks = self.simple_script_executor.tick(
                 event_loop_clock_micros(self.monotonic_time_ms)
             )
             if simple_callbacks.len() > 0:
-                if pending_js_flush:
+                # Publish pending JS DOM edits only before a callback that can
+                # read or rewrite the DOM or the title; timer-only callbacks leave the
+                # publish to the end of the turn (TODO 640).
+                var needs_flush = false
+                for callback_source in simple_callbacks:
+                    if not _simple_callback_is_dom_independent(callback_source):
+                        needs_flush = true
+                if pending_js_flush and needs_flush:
                     if val Err(_) = self._flush_deferred_runtime_sync():
                         if val Some(snap) = tx_snap:
                             self._restore_runtime_tx_snapshot(snap)
@@ -2555,11 +2563,12 @@ impl BrowserSession:
                         break
                     self._execute_simple_script(callback_source, None)
                     step_ran = step_ran + 1
-                committed_ran = ran + step_ran
-                tx_snap = if self.runtime_state.is_some():
-                    Some(self._capture_runtime_tx_snapshot())
-                else:
-                    None
+                if not pending_js_flush:
+                    committed_ran = ran + step_ran
+                    tx_snap = if self.runtime_state.is_some():
+                        Some(self._capture_runtime_tx_snapshot())
+                    else:
+                        None
             ran = ran + step_ran
             if is_final_step or step_ran <= 0:
                 break
@@ -2572,8 +2581,12 @@ impl BrowserSession:
             pending_js_flush = false
         if current_time_ms > self.monotonic_time_ms:
             self.monotonic_time_ms = current_time_ms
-            val tail_ran = self.pump_script_turn(self.monotonic_time_ms)
-            ran = ran + tail_ran
+            # Past the step cap the rest of the backlog stays due: the next
+            # turn drains it in deadline order, so nothing is dropped and no
+            # catch-all runs inside this turn (TODO 639).
+            if steps < BROWSER_PUMP_MAX_STEPS:
+                val tail_ran = self.pump_script_turn(self.monotonic_time_ms)
+                ran = ran + tail_ran
         ran
 
     me pump_script_turn(now_ms: i64) -> i64:

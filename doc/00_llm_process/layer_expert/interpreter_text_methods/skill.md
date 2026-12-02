@@ -43,6 +43,18 @@ CLI; seeds and stale deployed binaries are diagnostic, not closure evidence.
   `rt_time_now_unix_micros`, `rt_process_run_timeout`, `sys_get_args`. The
   census of what is still unbound is in
   `doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
+  Re-run it with `sh scripts/census/interpreter_extern_arm_census.shs --list`.
+  Bound 2026-12-03 (`interpreter_io_runtime_abi`): 20 io_runtime file, dir,
+  env, time and pid externs. Each arm passes through to a public or
+  name-imported raw std facade (`sffi.io`, `io_runtime`, `sffi.env`,
+  `process_ops`). Check arity and argument types first, and return `Err` on
+  misuse, not nil. Do not bind an extern whose only wrapper re-resolves the
+  tool or rewrites the path (`rt_process_run`, `rt_process_spawn_async_value`),
+  since that is not a pass-through.
+- **A bare trailing `-1` folds into the line above.** After an inline
+  `if c: return 2` or a `val` line, a final `-1` is parsed as binary minus. The
+  seed then returns nil or dumps core. Write `return -1`
+  (`parser_bare_trailing_neg_literal_folds_prev_line_2026-07-27`).
 - **Omitted defaulted fields.** `try_construct_struct` must fill every declared
   default the call omits, evaluated in the declaring module. Before
   2026-12-01, reading such a field gave `no such field`.

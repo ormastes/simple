@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 10 | 10 | 0 | 0 |
+| 11 | 11 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -292,6 +292,53 @@ expect(_error(input)).to_equal("admission_location_change_requires_separate_auth
 
 </details>
 
+#### preserves package publisher identity across versions until explicit transfer authority exists
+
+- Admit a prior version from the same publisher
+   - Expected: second.publisher_id equals `first.publisher_id`
+   - Expected: release_admission_catalog_sha256_v1([first, second]).is_ok() is true
+- Reject an otherwise valid new version that tries to rebind the publisher
+   - Expected: _error(input) equals `admission_publisher_transfer_requires_separate_authority`
+- Reject a pre-existing catalog with conflicting publisher bindings
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 26 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Admit a prior version from the same publisher")
+val first = _must_prepare(_must_input()).release_export
+val next = match _fixture_input(ADMISSION_C, false, false, "1.1.0"):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+var input = next
+var scope = input.scope
+scope.existing_catalog_sha256 = match release_admission_catalog_sha256_v1([first]):
+    case Ok(value): value
+    case Err(reason): panic(reason)
+input.scope = scope
+input.existing = [first]
+val second = _must_prepare(input).release_export
+expect(second.publisher_id).to_equal(first.publisher_id)
+expect(release_admission_catalog_sha256_v1([first, second]).is_ok()).to_equal(true)
+step("Reject an otherwise valid new version that tries to rebind the publisher")
+scope.publisher_id = "publisher:1234"
+input.scope = scope
+expect(_error(input)).to_equal("admission_publisher_transfer_requires_separate_authority")
+step("Reject a pre-existing catalog with conflicting publisher bindings")
+var conflicting = second
+conflicting.publisher_id = "publisher:1234"
+val mixed = release_admission_catalog_sha256_v1([first, conflicting])
+match mixed:
+    case Ok(_): panic("Conflicting catalog must fail")
+    case Err(reason): expect(reason).to_equal("admission_catalog_publisher_conflict")
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -311,8 +358,8 @@ Tests covering protected release admission evidence preparation.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 10 |
-| Active scenarios | 10 |
+| Total scenarios | 11 |
+| Active scenarios | 11 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

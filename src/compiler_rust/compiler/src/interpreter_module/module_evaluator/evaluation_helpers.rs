@@ -195,6 +195,30 @@ fn lazy_class_identity(name: &str, module_ident: Option<&Arc<str>>) -> String {
     }
 }
 
+/// Prefix the statics of a class (or struct) `name` with identity `identity`
+/// register under: the identity, except that a class keeping its bare name
+/// after another module's enum of that name took the bare `name__m` keys its
+/// statics by its owner identity. The class itself is not renamed (the enum
+/// and class censuses stay independent); only the static keys separate.
+fn class_static_key(identity: &str, name: &str, module_ident: Option<&Arc<str>>) -> String {
+    match module_ident {
+        Some(owner) if identity == name && crate::interpreter::enum_name_owned_elsewhere(name, owner) => {
+            crate::interpreter::flatten_owner_mangled_name(owner, name)
+        }
+        _ => identity.to_string(),
+    }
+}
+
+/// `<static_key>__<method>`; when the key is not the type's identity, the bare
+/// `<name>__<method>` is recorded as shared so a caller resolves it through
+/// the `name` it sees (`SHARED_ENUM_STATICS`).
+fn static_mangled_name(static_key: &str, identity: &str, name: &str, method: &str) -> String {
+    if static_key != identity {
+        crate::interpreter::note_shared_enum_static(format!("{name}__{method}"));
+    }
+    format!("{static_key}__{method}")
+}
+
 /// First pass: register functions and types
 #[allow(clippy::too_many_arguments)] // reason: ABI-locked or codegen entry signature; refactoring would break caller contract
 pub(super) fn register_definitions(
@@ -220,11 +244,21 @@ pub(super) fn register_definitions(
         crate::interpreter::register_module_sites(items, module_ident.as_deref());
     }
 
-    // Owner identity each enum of this module keys its statics by (see
-    // `lazy_class_identity`); the enum itself stays registered by bare name.
+    // Owner identity each enum of this module keys its statics by
+    // (`enum_static_key`); the enum itself stays registered by bare name.
+    // Every enum of the module is recorded before any item registers, and
+    // enums register first, so an `impl Opt:` written above `enum Opt` keys
+    // its statics like the enum's own and enriches the enum's definition.
+    let is_enum = |item: &&Node| matches!(item, Node::Enum(_));
     let mut enum_identities: HashMap<String, String> = HashMap::new();
+    for item in items.iter().filter(is_enum) {
+        if let (Node::Enum(e), Some(owner)) = (item, module_ident.as_ref()) {
+            crate::interpreter::note_enum_owner(&e.name, owner);
+            enum_identities.insert(e.name.clone(), crate::interpreter::enum_static_key(&e.name, owner));
+        }
+    }
 
-    for item in items.iter() {
+    for item in items.iter().filter(is_enum).chain(items.iter().filter(|item| !is_enum(item))) {
         match item {
             Node::Function(f) => {
                 let arc_f = Arc::new(f.clone());
@@ -257,10 +291,11 @@ pub(super) fn register_definitions(
                     },
                 );
                 // Register static methods as mangled free functions (ClassName__method)
+                let static_key = class_static_key(&identity, &c.name, module_ident.as_ref());
                 for method in &arc_c.methods {
                     let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                     if is_static {
-                        let mangled = format!("{}__{}", identity, method.name);
+                        let mangled = static_mangled_name(&static_key, &identity, &c.name, &method.name);
                         let arc_method = Arc::new(method.clone());
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
@@ -294,10 +329,11 @@ pub(super) fn register_definitions(
                     },
                 );
                 // Register static methods as mangled free functions (StructName__method)
+                let static_key = class_static_key(&identity, &s.name, module_ident.as_ref());
                 for method in &arc_class_def.methods {
                     let is_static = method.is_static || !method.params.iter().any(|p| p.name == "self");
                     if is_static {
-                        let mangled = format!("{}__{}", identity, method.name);
+                        let mangled = static_mangled_name(&static_key, &identity, &s.name, &method.name);
                         let arc_method = Arc::new(method.clone());
                         record_function_owner(&arc_method, module_ident.as_ref());
                         local_functions.insert(mangled.clone(), Arc::clone(&arc_method));
@@ -428,23 +464,11 @@ pub(super) fn register_definitions(
                 // declaring an enum of this name must not pool its statics under
                 // the first one's `Name__m`. The identity also names the enum in
                 // the flat tables so scoring finds its type parameters.
-                let identity = match module_ident.as_ref() {
-                    Some(owner) => {
-                        let renamed = crate::interpreter::enum_name_owned_elsewhere(&e.name, owner);
-                        crate::interpreter::note_enum_owner(&e.name, owner);
-                        if renamed {
-                            crate::interpreter::flatten_owner_mangled_name(owner, &e.name)
-                        } else {
-                            e.name.clone()
-                        }
-                    }
-                    None => e.name.clone(),
-                };
+                let identity = enum_identities.get(&e.name).cloned().unwrap_or_else(|| e.name.clone());
                 if identity != e.name {
                     local_enums.insert(identity.clone(), Arc::clone(&arc_e));
                     global_enums.insert(identity.clone(), Arc::clone(&arc_e));
                 }
-                enum_identities.insert(e.name.clone(), identity.clone());
                 // Export enum as EnumType so EnumName.VariantName syntax works
                 let enum_type = Value::EnumType {
                     enum_name: e.name.clone(),

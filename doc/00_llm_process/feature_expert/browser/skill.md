@@ -685,15 +685,15 @@ Simple-script timers (`SimpleScriptExecutor.tick`). rAF stays in the frame path.
 `advance_time(ms)` no longer jumps straight to the target. It steps through every timer
 deadline (`_next_timer_step_ms`: JS tasks that are not `is_animation_frame`, plus
 `SimpleScriptExecutor.next_timer_due_ms`), so an interval fires once per period across a single
-jump. It runs at most `BROWSER_PUMP_MAX_STEPS` = 256 steps per call, then one final turn at
-the target. rAF deadlines are excluded from stepping, so a self-rescheduling rAF fires at
+jump. It runs at most `BROWSER_PUMP_MAX_STEPS` = 256 steps per call. At the cap the turn ends: the clock moves to the target but no catch-all drain runs, so remaining due timers stay due and the next call drains them in deadline order, each overdue interval once (WEB-PUMP-005/006). Pending JS DOM edits are published once per turn, and before a Simple callback only when it is not timer-only (`_simple_callback_is_dom_independent`, WEB-PUMP-007/008). Known gap: the catch-up drain runs all JS timers before all Simple timers (todo 799).
+rAF deadlines are excluded from stepping, so a self-rescheduling rAF fires at
 most once per call. `EventLoop.next_timer_due_micros` is the timer-only deadline;
 `next_due_micros` still includes the rAF deadline. Deliberately NOT routed through the pump:
 `_flush_runtime_side_effects` in `browser_session.spl`. It runs inside `eval_script`, and
 running Simple callbacks or a real clock there would fire timers in the middle of an eval.
 Trap: a Simple `body_text` callback resets the document and kills a running interval, so
 specs observe Simple timers through `title`. Spec: `browser_session_async_spec.spl`
-WEB-PUMP-001..004.
+WEB-PUMP-001..008.
 
 ## GUI effects suite and script-originated dispatch (2026-12-01, lane work/js-gui-effects-20261201)
 
@@ -744,3 +744,17 @@ WEB-PUMP-001..004.
   `getComputedStyle`, fixed `getBoundingClientRect`, no `offsetWidth`/
   `offsetTop`), blocking transition/keyframe/transform/CSS-variable/sticky/
   flex-grid reflow effects.
+
+## 2026-12-03 — bytecode tier: global receiver with an object or array literal argument
+
+`compile_call` (bytecode_tier.spl) keeps the lazy global-receiver form (`JSON`,
+`Object`) only when every argument is pure, because JS evaluates the receiver
+before the arguments (`o.m((o = p, 0))` must call the old `o.m`). #13720 made
+that gate, but `_bc_expr_pure` rejected object and array literals, so
+`JSON.stringify({ a: 1 })` fell to the register path and returned undefined.
+`_bc_expr_pure` now accepts arrays and plain `key: value` object literals of pure
+elements (not spread, computed keys, accessors, `__proto__`). Open, engine-level:
+a register-held builtin namespace receiver loses its native dispatch, so
+`JSON.stringify(g())` (impure argument) still returns undefined on the bytecode
+tier; the walker is right. The seed `f43f68c218e` lacks `rt_jit_sandbox_create`, so
+5 other cases of `js_bytecode_tier_spec` fail there for that reason alone.

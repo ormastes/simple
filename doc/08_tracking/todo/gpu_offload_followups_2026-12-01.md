@@ -1,7 +1,7 @@
 # TODO: GPU offload follow-ups after the 2026-12-01 replan
 
 Owner order (2026-12-01): every open GPU offload follow-up is tracked here and
-in `todo_db.sdn` (rows 511-526), lands on `release/1.0.0`, and is fixed. Plan
+in `todo_db.sdn` (rows 511-526 and 800-803), lands on `release/1.0.0`, and is fixed. Plan
 of record: [gpu_offload_replan_for_fable_2026-12-01.md](../../03_plan/ui/gpu_offload/gpu_offload_replan_for_fable_2026-12-01.md).
 
 Each section repeats its row description verbatim so
@@ -13,6 +13,19 @@ by the PR that fixes it, with the evidence named there.
 GPU frame memory per frame: GPU lanes still grow host RSS per frame at large sizes; bound the per-frame allocation. Owner lane: work/gpu-frame-memory-20261201
 
 Record: `doc/08_tracking/bug/web_vulkan_4k_text_page_exceeds_12gb_2026-12-01.md`.
+
+IDE frame, software lane included (2026-12-03, seed a02ac5ab): 154 MB of array
+capacity per released 3840x2160 frame was three things. (1) The SFNT run cache
+held 64 runs and an IDE frame draws 8 + 2 per visible line (~180 at 4K), so
+every run was rasterized again every frame and the JIT kept what each miss
+allocated; the cache now holds 256. (2) `emu_draw_image_blend` kept its region
+read and its blend result per text run on the software core; both are released.
+(3) `ide_render_gui_frame` builds an engine per frame and the JIT keeps the
+dead engine's framebuffer (row 611); `IdeGuiFrameEngine` retains one engine
+per window and the native IDE host uses it. After: 0.5 MB per frame retained,
+65 MB per frame one-shot (row 611's share). Still open: a scene that scrolls
+past 256 distinct runs leaks per evicted run, and GPU lanes were not measured.
+Spec: `test/05_perf/gui/ide_retained_engine_frame_leak_spec.spl`.
 
 ## 512
 
@@ -94,6 +107,30 @@ The CUDA readback checksum in Simple is 65-79% of a cuda frame and CudaBackend.r
 
 backend_cuda_text_fallback_spec.spl fails on release/1.0.0 before any change (0 of 2): an uninitialized CudaBackend with only mirror.init() returns no pixels from read_pixels because w and h stay 0, so the spec setup or the mirror fallback must be fixed. Owner lane: unassigned
 
+## 800
+
+GPU offload ratio ratchets over budget after the software lane got 2.3-6.8x faster and no GPU lane with a recorded absolute time got slower: engine2d_vulkan_jit, engine2d_cuda_vulkan_jit, ide_vulkan_jit, ide_cuda_vulkan_jit, gui_vulkan and gui_cuda_vulkan; re-baseline with both absolute times recorded or speed up the lanes. Owner lane: unassigned, needs an owner ruling on re-baselining
+
+Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
+## 801
+
+vkCreateDevice returns VK_ERROR_INITIALIZATION_FAILED after its 5 attempts while another session holds the shared device (66 of 388 cells); a caller naming vulkan then waits up to 12.7 s for its first frame or runs on the CPU. Owner lane: unassigned
+
+Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
+## 802
+
+vulkan_readback_large_frame_perf_spec time gates fail 23 of 50 runs at 0 px on the shared host; vulkan readback at 1920x1080 is slower than software in 8 of 50 runs. Owner lane: unassigned
+
+Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
+## 803
+
+chrome_event_animation_gpu_compare_spec fails 2 of 3 runs on the Chrome side: the Electron capture of ev01_scroll_0 is missing and the suite reports UnknownVizError; every GPU lane frame is 0 px. Owner lane: unassigned
+
+Record: `doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`.
+
 ## Further evidence
 
 - 511: replan doc § 4K steady state (+300-500 MB RSS per frame at 3840x2160);
@@ -149,3 +186,37 @@ backend_cuda_text_fallback_spec.spl fails on release/1.0.0 before any change (0 
   median 25.4 ms before, 8.0 ms after.
 - 526: found while running 525's related specs; identical on the unpatched
   tree.
+
+## Closed 2026-12-03 (R1/R4 of the Fable replan)
+
+- 513: fixed by #13303 (font-atlas face switch moves a holder, not a 4 MB copy);
+  bug record already says fixed 2026-12-01.
+- 516: applied. `engine2d_auto_probe_order_for_platform` now probes vulkan
+  before cuda on every hosted non-Linux platform (Linux keeps the auto-lane
+  rule). `renderer_priority_order()` and its overlay are unchanged. Spec:
+  `test/01_unit/lib/gc_async_mut/gpu/engine2d/auto_probe_order_spec.spl`
+  (red before, green after); `host_bug_a07_baremetal_backend_probe_spec.spl`
+  updated to the new non-Linux order. No perf claim off Linux.
+- 526: spec-setup defect, not a product defect. The spec initialised only the
+  inner mirror, so `CudaBackend.w/h/mirror_initialized` stayed 0/false and the
+  backend (correctly) refused the host path. The spec now sets them and asserts
+  the cpu-fallback census entry and the drawn pixels. 0/2 -> 2/2.
+- New rows: 796 (vulkan first-frame 96 px flake), 797 (seed module top-level
+  loop skipped with `fn main`), 798 (NVMe host-driver QEMU lane, blocked).
+- 2026-12-03 re-baseline on the deployed seed `a02ac5abb6f2b5db`
+  (`doc/10_metrics/ui/gpu_offload/rebaseline_seed_a02ac5ab_2026-12-03.md`):
+  - 511 (still open, narrowed): the cuda lane no longer retains a frame per
+    frame (64,800 -> 0 KB at 4K) and the web text page dropped from 46-110 MB
+    to 1.4-2.9 MB per frame, but growth is not zero on any lane: 0.6-0.8 MB
+    per GUI frame, 2.7 MB per web text frame and 4.4-4.7 MB per web list
+    frame on the GPU lanes at 3840x2160, identical in every pass. The
+    one-shot IDE frame retains a whole frame (65 MB) per frame on every lane
+    (row 611 (a)).
+  - 512 (still open): after the bounded retry, 16 of 50 fresh processes
+    naming `cuda` and 7 of 25 naming `cuda_vulkan` ran on the CPU.
+  - 514 (closed): 50 runs of `vulkan_readback_large_frame_perf_spec` on the
+    seed that carries the staging host-read barrier (`f9b35498843`): 0 wrong
+    pixels on vulkan at 1920x1080 over 600 fresh first frames after a
+    different-colour download, 2,500 frames whose colour changes every frame
+    and 600 steady frames. The rate before the fix was 2 of 10 runs.
+  - 800-803: found by the same run.

@@ -1,0 +1,54 @@
+use std.spec.*
+use std.nogc_sync_mut.io.file_ops.{file_read}
+use std.nogc_sync_mut.test_runner.test_db_update.{update_test_database_from_record}
+
+# TODO 510: the test-db lane child (src/app/test_runner_new/test_db_lane_main.spl)
+# only records a run. It used to import update_test_database_from_record from
+# test_runner_helpers, whose other functions pull in test_runner_files (and
+# through it the doctest runner and the lexer) plus compiler closure/call-graph
+# analysis: 24 compiler-frontend modules the lane never runs. The recorder now
+# lives in a leaf module, so the lane's import closure stays free of them.
+
+val LANE_ENTRY = "src/app/test_runner_new/test_db_lane_main.spl"
+val UPDATE_MODULE = "src/lib/nogc_sync_mut/test_runner/test_db_update.spl"
+val HELPERS_MODULE = "src/lib/nogc_sync_mut/test_runner/test_runner_helpers.spl"
+
+fn _use_lines(path: text) -> [text]:
+    var out: [text] = []
+    for line in file_read(path).split("\n"):
+        val t = line.trim()
+        if t.starts_with("use ") or t.starts_with("export use "):
+            out.push(t)
+    out
+
+fn _any_contains(lines: [text], needle: text) -> bool:
+    for line in lines:
+        if line.contains(needle):
+            return true
+    false
+
+# String literals interpolate `{...}`, so a brace-carrying import line is
+# matched as two plain fragments on the same line.
+fn _any_line_has_both(lines: [text], first: text, second: text) -> bool:
+    for line in lines:
+        if line.contains(first) and line.contains(second):
+            return true
+    false
+
+describe "test-db lane import closure":
+    it "takes the recorder from the leaf module, not test_runner_helpers":
+        val lane = _use_lines(LANE_ENTRY)
+        expect(_any_line_has_both(lane, "use std.nogc_sync_mut.test_runner.test_db_update.", "update_test_database_from_record")).to_equal(true)
+        expect(_any_contains(lane, "test_runner_helpers")).to_equal(false)
+
+    it "keeps the recorder module off the compiler and the runner front half":
+        val uses = _use_lines(UPDATE_MODULE)
+        expect(uses.len() > 0).to_equal(true)
+        expect(_any_contains(uses, "compiler.")).to_equal(false)
+        expect(_any_contains(uses, "test_runner_files")).to_equal(false)
+        expect(_any_contains(uses, "test_runner_helpers")).to_equal(false)
+        expect(_any_contains(uses, "doctest")).to_equal(false)
+
+    it "still re-exports the recorder through test_runner_helpers":
+        val uses = _use_lines(HELPERS_MODULE)
+        expect(_any_line_has_both(uses, "export use std.nogc_sync_mut.test_runner.test_db_update.", "update_test_database_from_record")).to_equal(true)

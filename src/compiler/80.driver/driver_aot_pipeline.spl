@@ -4,7 +4,7 @@ use compiler.driver.driver_aot_output.*
 # VHDL is plugin-owned and reached only through the install-once lane slot;
 # the kernel driver never imports plugins.backend_vhdl or the HWIR closure.
 use compiler.driver.driver_vhdl_lane.{driver_vhdl_lane_compile_v1, installed_driver_vhdl_lane_name_v1}
-use compiler.driver.driver_backend_plugin_selection.{driver_portable_mir_backend_v1, driver_non_table_plugin_request_error_v1}
+use compiler.driver.driver_backend_plugin_selection.{driver_portable_mir_backend_v1, driver_non_table_plugin_request_error_v1, driver_aot_non_host_canonical_plugin_name_v1}
 use compiler.backend.backend_plugin.plugin_search.{resolve_backend_plugin_path_v1}
 use compiler.backend.static_backend_registry.{active_static_backend_table_v1, select_static_backend_v1}
 use std.platform.{host_os}
@@ -110,19 +110,7 @@ fn _driver_default_output(input_files: [text]) -> text:
 # a CodegenError.
 
 fn _driver_non_host_canonical_plugin_name_v1(backend_name: text) -> text:
-    match backend_name:
-        case "c" | "cpp" | "ccodegen": "c"
-        case "cuda" | "ptx": "cuda"
-        case "hip" | "hip-cpp" | "rocm": "hip"
-        case "opencl" | "opencl-c" | "opencl-spirv" | "cl": "opencl"
-        case "vulkan" | "spirv": "vulkan"
-        case "vhdl": "vhdl"
-        case "wasm" | "wasm32" | "wasm64": "wasm"
-        case "lua": "lua"
-        case "lean": "lean"
-        case "metal": "metal"
-        case "tla": "tla"
-        case _: ""
+    driver_aot_non_host_canonical_plugin_name_v1(backend_name)
 
 impl CompilerDriver:
     fn mir_shard_link_only_v1(compile_mode_text: text) -> bool:
@@ -398,12 +386,18 @@ impl CompilerDriver:
             if self.ctx.options.backend_plugin_path != "":
                 if canonical_non_host == "vhdl":
                     return driver_vhdl_lane_compile_v1(self, output)
+                if driver_portable_mir_backend_v1(backend_name) == "":
+                    return CompileResult.CodegenError(
+                        "BACKEND_PLUGIN_PROVIDER_REJECTED: {backend_name} does not support dynamic portable MIR --backend-plugin loading")
                 return self.compile_portable_mir_backend_v1(canonical_non_host, output)
             val static_installed = if canonical_non_host == "vhdl":
                 installed_driver_vhdl_lane_name_v1() != ""
             else:
                 select_static_backend_v1(canonical_non_host, active_static_backend_table_v1()).is_ok()
             if not static_installed:
+                if canonical_non_host != "vhdl" and driver_portable_mir_backend_v1(backend_name) == "":
+                    return CompileResult.CodegenError(
+                        "PLUG-E-NOTFOUND: non-host backend '{backend_name}' (plugin '{canonical_non_host}') is not built into the host-only binary; install a static provider or use a portable MIR alias")
                 match resolve_backend_plugin_path_v1(
                         canonical_non_host, self.ctx.native_target, host_os(), "", "1.0.0-rc.1", false):
                     case Ok(plugin_path):
@@ -417,6 +411,9 @@ impl CompilerDriver:
                         return CompileResult.CodegenError(
                             "PLUG-E-NOTFOUND: non-host backend '{backend_name}' (plugin '{canonical_non_host}') is not built into the host-only binary ({search_error.diagnostic()}); install a BackendPortV1 (simple_backend_plugin_v1) plugin or pass --backend-plugin=<path>")
         if self.ctx.options.backend_plugin_path != "":
+            if backend_name == "opencl-spirv":
+                return CompileResult.CodegenError(
+                    "BACKEND_PLUGIN_PROVIDER_REJECTED: opencl-spirv does not support dynamic portable MIR --backend-plugin loading")
             val portable_backend = driver_portable_mir_backend_v1(backend_name)
             if portable_backend != "":
                 return self.compile_portable_mir_backend_v1(portable_backend, output)
@@ -430,6 +427,8 @@ impl CompilerDriver:
             return self.compile_to_c(output)
         if backend_name == "cuda" or backend_name == "ptx":
             return self.compile_to_cuda(output)
+        if backend_name == "hip" or backend_name == "hip-cpp" or backend_name == "hsaco" or backend_name == "rocm":
+            return self.compile_hip_source_with_provider_v1(output, None)
         if backend_name == "opencl" or backend_name == "opencl-c" or backend_name == "opencl-spirv" or backend_name == "cl":
             return self.compile_to_opencl(output)
         if backend_name == "vulkan" or backend_name == "spirv":
@@ -659,9 +658,11 @@ impl CompilerDriver:
             return "portable MIR output backend {backend_name}"
         if backend_name == "c" or backend_name == "cpp" or backend_name == "ccodegen" or
                 backend_name == "cuda" or backend_name == "ptx" or
+                backend_name == "hip" or backend_name == "hip-cpp" or backend_name == "hsaco" or backend_name == "rocm" or
                 backend_name == "opencl" or backend_name == "opencl-c" or
                 backend_name == "opencl-spirv" or backend_name == "cl" or
                 backend_name == "vulkan" or backend_name == "spirv" or
+                backend_name == "metal" or backend_name == "msl" or backend_name == "metal-shading-language" or
                 backend_name == "vhdl" or backend_name == "wasm" or backend_name == "wasm32" or backend_name == "wasm64" or
                 backend_name == "lua" or backend_name == "lean" or backend_name == "byl":
             return "non-native backend {backend_name}"

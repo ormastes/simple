@@ -565,3 +565,115 @@ measurement executed in this zero-build lane).
 - **Twin does not yet port Lane W (`Result<Struct, E>` / `Option<Struct>` wrapper + payload release, `rt_enum_release_fresh`).**
 - Generic `fn gen<T>(x: T) -> T: x` returns an alias of a struct argument:
   `generic_fn_returns_struct_arg_as_alias_native_2026-12-01.md`.
+
+## Lane N: nested inner free (2026-12-03) -- NOT implemented, design + tests only
+
+Goal: free the inner value-struct block of a fresh returned struct
+(`make`: 131 B/call, `relay`: 65 B/call remain after #13447/#13542). Decision:
+no free is emitted, because the existing proofs do not establish sole
+ownership of the inner block. An unsound inner free is a use-after-free.
+
+What the current analysis does NOT show (measured on the base seed with
+`compiler/tests/returned_struct_nested_free.rs`):
+
+- `compute_fresh_struct_returns` admits `Memo(.., inner: i)` where `i` is a
+  PARAMETER, a GLOBAL, or a local also pushed to an array (outer free count is
+  1 for each). The leaf test inspects only the outer literal; the inner field
+  initializer is never checked. The inner block there is shared with the
+  caller / global / array.
+- The caller proof (b) admits any pure `FieldAccess` chain, including one that
+  ends in the struct-typed `r.inner` bound to a local that is returned, pushed
+  or passed. The outer free is fine; an inner free would dangle that value.
+- A struct literal's value-struct field may be stored by reference rather than
+  copied, so even `Inner(v: n)` written inline is only exclusively owned if the
+  callee never mentions it elsewhere.
+
+Required before an inner free is sound (the plan):
+
+1. Callee summary `fresh_nested: name -> [field index]`: field `f` is listed
+   only when every result leaf is a struct literal (or a once-bound local
+   literal / param entry copy with the field in `AggregateCopy.deep_fields`)
+   whose `f` initializer is itself an inline `StructInit` of the field type, or
+   the deep-copied field of the entry copy, and `local_escapes_except` shows no
+   other mention of any local bound to that inner.
+2. Caller proof: every mention of `r` is a field chain that ENDS in a non-heap
+   scalar (check the `FieldAccess` expr type), so no inner handle is read out.
+3. Emit: load field word, heap-tag check, `rt_free`, before the outer free.
+4. Evidence per the lane brief: UAF probe (native, `SIMPLE_MEM_HARDEN=1`,
+   `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`) with a sabotage positive control, and
+   17-workload checksums with the C runtime.
+
+Tests landed: three `#[ignore = "in-development"]` positives (outer + inner
+free counts, red today) and live negatives pinning the outer-only counts for
+inner-from-param, inner-from-global, inner-in-array, inner read into an
+escaping local (returned / stored / passed), inner shared by two outers, and a
+class-field outer. The negatives must stay green when the free lands.
+
+## Inline-literal inner free (2026-12-03) -- implemented, literal slice only
+
+Probe on the tip seed (native and interp agree): building an outer struct
+deep-copies a value-struct field (`copy_if_value_type` -> `AggregateCopy`
+with `deep_fields`, site F), so `Outer(inner: x)` never shares `x`'s block;
+relay and `val k = r.inner` copy too. The inner block of a fresh result is
+therefore owned by the outer block alone whenever the callee cannot have read
+it out. Slice landed (seed only):
+
+- Callee (`compute_fresh_inner_fields`): every result leaf of every
+  definition is a struct literal written directly as the result (no local, so
+  no callee mention), and field `i` is an inline struct literal of a
+  value-struct type. One level; overloads must agree.
+- Caller: a discarded call, or a `release_locals` local whose every mention
+  is a field chain ending in a primitive scalar
+  (`mentions_are_scalar_field_reads`). `r.inner`, `val k = r.inner`,
+  `take(r.inner)`, `r.inner.method()` keep the inner.
+- Emit (`emit_guarded_struct_free_with_inner`): inside the outer's heap-tag
+  branch, `FieldGet` each listed field (owner name from the registry; no
+  name -> outer-only) and free it behind its own heap-tag check, then the
+  outer.
+
+Not admitted (leak kept, negatives pin it): inner from a param / global /
+local / array, relay entry copies (`drop_relay` stays in-development),
+`Result`/`Option` payloads, inner levels below the first.
+
+Evidence: probe `uaf.spl` (200k iterations: discarded / branch / scalar
+reads / early return / escaping `val k = r.inner` / returned inner) prints
+identical output on base and new seeds under plain native,
+`SIMPLE_MEM_HARDEN=1`, and `MALLOC_CHECK_=3 MALLOC_PERTURB_=165`; RSS
+289,128 -> 148,240 KiB, 1.07 -> 0.78 s. Sabotage control (caller check forced
+true) corrupts `acc` in all three modes. 17 cross-language workloads:
+identical `simple_native` checksums, 0 failures. Pure-Simple twin: not
+ported (`src/compiler/50.mir/` returned-struct free sites, see #13573).
+
+## Inline-literal inner free: pure-Simple twin (2026-12-03) -- MIR level only
+
+Port of the seed slice above to `src/compiler/50.mir/_MirLowering/returned_struct_free_v1.spl`
+(on top of the #13573 twin). Same rules: callee
+(`compute_fresh_inner_fields_v1`) -- every result leaf of every definition is a
+struct literal / ctor call written directly as the result, field `i` is an
+inline value-struct literal, overloads agree, one level; caller -- a discarded
+call, or a released local whose every field chain (`rsf_field_chains_all_scalar_v1`)
+ends in bool/int/float; emit (`emit_guarded_struct_free_with_inner_v1`) -- inside
+the outer's guard, `emit_get_field` at the field index, free behind its own guard,
+then the outer.
+
+Twin-specific points: HIR expressions are untyped here (`has_type_` false), so
+the inline-literal gate uses the ctor's own layout key
+(`rsf_fresh_ctor_layout_key_v1`, the predicate `rsf_is_fresh_struct_ctor_v1` is
+now built on) and the scalar-chain check resolves names through
+`struct_field_order` / `struct_field_hir_type` from the callee's layout (fails
+closed when unresolved). The twin guard is its existing `(w & -8) != 0 and
+(w & 6) == 0` check, not the seed's tag==1 test. Verified at MIR level only
+(`returned_struct_nested_free_spec.spl`, 7/7; `returned_struct_free_spec.spl`
+counts updated like the seed's); no Stage 2 build or native run.
+
+## Relay inner free (2026-12-03)
+
+`compute_fresh_inner_fields` now also admits a return leaf that is a by-value
+struct parameter. `fresh_struct_returns` already proves the param receives the
+kept site-J entry copy (`site_j_keeps_entry_copy`, `AggregateCopy` with
+`deep_fields`), so its value-struct fields are blocks of their own; the leaf
+contributes `entry_copy_deep_value_fields(ret)`. Soundness requires every other
+mention of the param to be a scalar field read (`mentions_scalar_except`), so
+nothing reads an inner block out. Negatives: `relay_inner_pushed_to_stash_not_freed`,
+`relay_inner_bound_then_stashed_not_freed`. `returned_struct_free.rs`
+`drop_relay` 2->4 and `read_in_loop` 1->2 are the intended inner frees.
