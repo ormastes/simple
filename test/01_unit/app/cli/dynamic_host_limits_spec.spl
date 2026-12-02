@@ -1,0 +1,50 @@
+use std.spec.{describe, it, expect, step}
+use app.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.host_limits.{host_limit_value, host_limits_cache_reset_v1}
+use app.cli.shard_mem_clamp.{shard_pool_live_headroom_kib_v1, shard_pool_live_window_target_v1}
+use compiler.driver.driver_build.native_codegen_pool_v1.{native_codegen_pool_dynamic_workers_v1}
+
+val GIB: i64 = 1048576
+
+describe "Compiler dynamic host core & memory scaling":
+    it "bounds codegen concurrency by cgroup cpu quota and idle CPUs and scales dynamically with memory":
+        step("20 CPUs with cpu.max quota 12, plentiful memory, 16 jobs -> 12")
+        val high = native_codegen_pool_dynamic_workers_v1(
+            20, 12, 0, 16, 37748736, 75943724, 524288, 8388608, 36813700, 1, 17572828, 12, 0)
+        expect(high).to_equal(12)
+        step("Busy host leaving only 3 idle CPUs + 2 already live -> caps at 5")
+        val cpu_tight = native_codegen_pool_dynamic_workers_v1(
+            20, 20, 0, 16, 37748736, 75943724, 524288, 8388608, 36813700, 1, 17572828, 3, 2)
+        expect(cpu_tight).to_equal(5)
+        step("Cgroup spare shrinks to 1.5 MiB-ish / 1.5 GiB -> scales down to 3")
+        val mem_tight = native_codegen_pool_dynamic_workers_v1(
+            20, 20, 0, 16, 37748736, 75943724, 524288, 8388608, 36813700, 1, 3 * 524288, 20, 0)
+        expect(mem_tight).to_equal(3)
+
+    it "recomputes live ledger shard window down under pressure and back up when resources clear":
+        step("High headroom on 20-core host allows configured window 16")
+        val full = shard_pool_live_window_target_v1(
+            16, 20, 20, 16, 4, 72 * GIB, 20 * GIB, 8 * GIB, 1 * GIB)
+        expect(full).to_equal(16)
+        step("Under tight cgroup spare (2 GiB at 1 GiB/worker) scales window down to 2")
+        val low_cg = shard_pool_live_window_target_v1(
+            16, 20, 20, 16, 1, 72 * GIB, 2 * GIB, 8 * GIB, 1 * GIB)
+        expect(low_cg).to_equal(2)
+        step("Under low MemAvailable (9 GiB with 8 GiB reserve = 1 GiB spare) scales down to 1")
+        val low_mem = shard_pool_live_window_target_v1(
+            16, 20, 20, 16, 0, 9 * GIB, 20 * GIB, 8 * GIB, 1 * GIB)
+        expect(low_mem).to_equal(1)
+        step("Respects tighter of MemAvailable and cgroup spare")
+        expect(shard_pool_live_headroom_kib_v1(72 * GIB, 16 * GIB, 8 * GIB)).to_equal(16 * GIB)
+        expect(shard_pool_live_headroom_kib_v1(12 * GIB, 16 * GIB, 8 * GIB)).to_equal(4 * GIB)
+
+    it "picks up live SIMPLE_HOST_MAX_THREADS updates after cache reset":
+        val saved = env_get("SIMPLE_HOST_MAX_THREADS") ?? ""
+        env_set("SIMPLE_HOST_MAX_THREADS", "6")
+        host_limits_cache_reset_v1()
+        expect(host_limit_value("max_threads")).to_equal("6")
+        env_set("SIMPLE_HOST_MAX_THREADS", "18")
+        host_limits_cache_reset_v1()
+        expect(host_limit_value("max_threads")).to_equal("18")
+        env_set("SIMPLE_HOST_MAX_THREADS", saved)
+        host_limits_cache_reset_v1()

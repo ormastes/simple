@@ -127,7 +127,16 @@ pub fn native_codegen_pool_workers_v1(host_cpus: i64, requested: i64, jobs: i64,
         n = jobs
     val est = if estimate_kib > 0: estimate_kib else: NATIVE_CODEGEN_WORKER_KIB_DEFAULT_V1
     var known = false
-    if budget_kib > 0:
+    val cgroup_measured = cgroup_spare_kib >= 0
+    val live_host_measured = headroom_kib > 0
+    # When live kernel cgroup spare AND host MemAvailable are both measured and
+    # prove container headroom strictly exceeds a smaller/stale env budget hint
+    # (`resident_kib * peers + cgroup_spare_kib > budget_kib`), let live cgroup
+    # spare and host headroom govern instead of clamping to stale `budget - resident`.
+    val live_cgroup_exceeds_budget = cgroup_measured and live_host_measured and
+        budget_kib > 0 and resident_kib > 0 and
+        resident_kib * peers + cgroup_spare_kib > budget_kib
+    if budget_kib > 0 and not live_cgroup_exceeds_budget:
         known = true
         val shard_budget = budget_kib / peers
         val net_budget = if resident_kib > 0: shard_budget - resident_kib else: shard_budget
@@ -150,6 +159,28 @@ pub fn native_codegen_pool_workers_v1(host_cpus: i64, requested: i64, jobs: i64,
     if not known and n > NATIVE_CODEGEN_UNKNOWN_MEMORY_CAP_V1:
         n = NATIVE_CODEGEN_UNKNOWN_MEMORY_CAP_V1
     if n < 1: 1 else: n
+
+# Dynamic host/cgroup/CPU-aware codegen concurrency calculation that applies
+# cgroup cpu.max quota and instantaneous idle CPU availability on top of
+# `native_codegen_pool_workers_v1`.
+@allow(primitive_api) # reason: KiB memory, cgroup quota, and worker-slot admission math
+pub fn native_codegen_pool_dynamic_workers_v1(host_cpus: i64, cpu_quota: i64,
+        requested: i64, jobs: i64, budget_kib: i64, headroom_kib: i64,
+        estimate_kib: i64, floor_kib: i64 = 25165824, resident_kib: i64 = 0,
+        peer_shards: i64 = 1, cgroup_spare_kib: i64 = -1, idle_cpu: i64 = -1,
+        current_live: i64 = 0) -> i64:
+    var eff_cpus = if host_cpus > 0: host_cpus else: 1
+    if cpu_quota > 0 and cpu_quota < eff_cpus:
+        eff_cpus = cpu_quota
+    if idle_cpu >= 0:
+        val live_now = if current_live > 0: current_live else: 0
+        val cpu_room = idle_cpu + live_now
+        val clamped_room = if cpu_room > 0: cpu_room else: 1
+        if clamped_room < eff_cpus:
+            eff_cpus = clamped_room
+    native_codegen_pool_workers_v1(eff_cpus, requested, jobs, budget_kib,
+        headroom_kib, estimate_kib, floor_kib, resident_kib, peer_shards,
+        cgroup_spare_kib)
 
 # Commit floor (KiB): explicit SIMPLE_BUILD_MEMORY_RESERVE_BYTES, else host
 # config mem_reserve_free_mib, else min(24 GiB, installed RAM / 4) when total
@@ -611,9 +642,12 @@ fn native_codegen_now_ms_v1() -> i64:
 # returns the child argv for that job, or [] to skip it (translation refused or
 # failed; the caller compiles it serially). Between emissions the pool reaps
 # finished children and starts queued ones, so translation overlaps codegen.
+@allow(primitive_api) # reason: worker concurrency ceiling scalar passed to pool scheduler
 pub fn native_codegen_pool_run_v1(tool: text, names: [text], workers: i64,
         stage_root: text, ledger: text,
-        emit_fn: fn(i64, text, text) -> [text]) -> NativeCodegenPoolResultV1:
+        emit_fn: fn(i64, text, text) -> [text],
+        slot_ceiling: i64 = 0,
+        dynamic_cap_fn: (fn(i64) -> i64)? = None) -> NativeCodegenPoolResultV1:
     val started = native_codegen_now_ms_v1()
     val count = names.len()
     var argvs: [[text]] = []
@@ -633,9 +667,16 @@ pub fn native_codegen_pool_run_v1(tool: text, names: [text], workers: i64,
         starts.push(0)
         index = index + 1
     val max_workers = if workers > 0: workers else: 1
+    var slot_cap = if slot_ceiling > max_workers: slot_ceiling else: max_workers
+    if count > 0 and slot_cap > count:
+        slot_cap = count
+    if slot_cap < 1:
+        slot_cap = 1
+    var active_limit = if max_workers > slot_cap: slot_cap else: max_workers
+    var last_dynamic_probe_ms = started
     var slot_busy: [bool] = []
     var slot_index: i64 = 0
-    while slot_index < max_workers:
+    while slot_index < slot_cap:
         slot_busy.push(false)
         slot_index = slot_index + 1
     var live: i64 = 0
@@ -727,12 +768,20 @@ pub fn native_codegen_pool_run_v1(tool: text, names: [text], workers: i64,
                     live = live - 1
                     reaped_any = true
             job = job + 1
-        # 2. Fill free slots from the queue, in index order.
-        while live < max_workers and next_spawn < emitted:
+        # 2. Dynamically adapt concurrency to live host/cgroup capacity, then fill free slots.
+        if val cap_probe = dynamic_cap_fn:
+            val probe_now = native_codegen_now_ms_v1()
+            if probe_now - last_dynamic_probe_ms >= 500 or live == 0:
+                val next_limit = cap_probe(live)
+                active_limit = if next_limit < 1: 1 elif next_limit > slot_cap: slot_cap else: next_limit
+                last_dynamic_probe_ms = probe_now
+        while live < active_limit and next_spawn < emitted:
             if states[next_spawn] == NATIVE_CODEGEN_JOB_QUEUED_V1:
                 var slot: i64 = 0
-                while slot < max_workers and slot_busy[slot]:
+                while slot < slot_cap and slot_busy[slot]:
                     slot = slot + 1
+                if slot >= slot_cap:
+                    break
                 val owner = native_codegen_worker_owner_v1(slot)
                 val claim = hir_shard_recovery_claim(ledger, owner,
                     names[next_spawn], sha256_text(argvs[next_spawn].join("\n")))
@@ -790,7 +839,8 @@ pub fn native_codegen_pool_run_v1(tool: text, names: [text], workers: i64,
     for state in states:
         if state == NATIVE_CODEGEN_JOB_SKIPPED_V1:
             skipped = skipped + 1
-    NativeCodegenPoolResultV1(objects: objects, states: states, workers: max_workers,
+    val reported_workers = if peak_live > active_limit: peak_live else: active_limit
+    NativeCodegenPoolResultV1(objects: objects, states: states, workers: reported_workers,
         peak_live: peak_live, passed: passed, failed: failed, skipped: skipped,
         first_object_ms: first_object_ms,
         wall_ms: native_codegen_now_ms_v1() - started,

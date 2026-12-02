@@ -1,0 +1,94 @@
+use std.spec.{describe, it, expect, step}
+use app.io.env_ops.{env_get, env_set}
+use std.nogc_sync_mut.host_limits.{host_limits_cache_reset_v1}
+use app.test_runner_new.test_runner_worker_admission.{test_runner_admitted_worker_count, test_runner_auto_worker_budget_v1, test_runner_auto_worker_budget_from_host_v1}
+use app.test_runner_new.test_runner_args.{parse_test_args as app_parse_test_args}
+use std.test_runner.test_runner_args.{parse_test_args as std_parse_test_args, apply_test_host_config_defaults}
+use std.test_runner.test_config.{TestConfig}
+use std.test_runner.resource_governor.{governor_dynamic_worker_limit_v1}
+use std.test_runner.system_monitor.{parse_linux_meminfo_values, effective_linux_memory_metrics}
+use std.test_runner.test_runner_async.{run_tests_parallel_with_monitoring}
+
+val MIB: i64 = 1024
+
+describe "Test runner dynamic host core & memory scaling":
+    it "allows max_workers=0 auto-sizing above 8 when host max_threads allows it":
+        step("20-core host at 75% (15 workers) with host max_threads=20 must admit 15, NOT clamp at 8")
+        expect(test_runner_admitted_worker_count(0, 15, "20")).to_equal(15)
+        step("Legacy explicit 3-arg unknown-host ceiling still holds when max_threads empty and no live ceiling passed")
+        expect(test_runner_admitted_worker_count(0, 40, "")).to_equal(8)
+        step("4-arg live ceiling scales up to live capacity when max_threads empty")
+        expect(test_runner_admitted_worker_count(0, 15, "", 15)).to_equal(15)
+
+    it "computes auto worker budget from live CPUs, cgroup cpu/mem limits, MemAvailable, and host config":
+        step("20 CPUs, unlimited quota, 75% pct, 72 GiB avail, 17 GiB cgroup spare, 8 GiB reserve, 512 MiB worker -> 15")
+        val high = test_runner_auto_worker_budget_v1(
+            20, -1, 75, 72 * 1024 * MIB, 17 * 1024 * MIB, 8 * 1024 * MIB, 512 * MIB, 20, 20)
+        expect(high).to_equal(15)
+        step("Low cgroup spare (1.5 GiB at 512 MiB/worker) scales auto-workers down to 3")
+        val low_cg = test_runner_auto_worker_budget_v1(
+            20, -1, 75, 72 * 1024 * MIB, 1536 * MIB, 8 * 1024 * MIB, 512 * MIB, 20, 20)
+        expect(low_cg).to_equal(3)
+        step("Tight cpu.max quota (6) bounds auto-workers to 6 * 75% = 4")
+        val low_cpu = test_runner_auto_worker_budget_v1(
+            20, 6, 75, 72 * 1024 * MIB, 17 * 1024 * MIB, 8 * 1024 * MIB, 512 * MIB, 20, 20)
+        expect(low_cpu).to_equal(4)
+
+    it "dynamically scales governor target workers down under memory/CPU pressure and up on recovery":
+        step("Healthy 20-core system -> full base_max=15")
+        val up = governor_dynamic_worker_limit_v1(
+            15, 20, -1, 20.0, 35.0, 72000, 128000, 17000, 8192, 512, 75, 70.0, 70.0, 1, 25.0)
+        expect(up).to_equal(15)
+        step("Memory exceeds threshold (82% > 70%) -> throttles down to throttled_threads=2")
+        val mem_high = governor_dynamic_worker_limit_v1(
+            15, 20, -1, 20.0, 82.0, 20000, 128000, 17000, 8192, 512, 75, 70.0, 70.0, 2, 25.0)
+        expect(mem_high).to_equal(2)
+        step("Tight cgroup spare (1536 MiB at 512 MiB/worker) -> scales down to 3")
+        val cg_tight = governor_dynamic_worker_limit_v1(
+            15, 20, -1, 20.0, 35.0, 72000, 128000, 1536, 8192, 512, 75, 70.0, 70.0, 1, 25.0)
+        expect(cg_tight).to_equal(3)
+        step("Pressure clears -> scales back up to 15")
+        val back_up = governor_dynamic_worker_limit_v1(
+            15, 20, -1, 15.0, 40.0, 72000, 128000, 17000, 8192, 512, 75, 70.0, 70.0, 1, 25.0)
+        expect(back_up).to_equal(15)
+
+    it "computes Linux memory and cgroup pressure in-process and supports args/config parity":
+        val meminfo = "MemTotal:       131072000 kB\nMemFree:        2000000 kB\nMemAvailable:   65536000 kB\n"
+        val (total_kib, avail_kib) = parse_linux_meminfo_values(meminfo)
+        expect(total_kib).to_equal(131072000)
+        expect(avail_kib).to_equal(65536000)
+        step("Inside a 12 GiB cgroup with 2 GiB spare, effective total=12 GiB and effective used=10 GiB (83%)")
+        val (eff_pct, eff_used_mb, eff_total_mb) = effective_linux_memory_metrics(131072000, 65536000, 12 * 1048576, 2 * 1048576)
+        expect(eff_total_mb).to_equal(12288)
+        expect(eff_used_mb).to_equal(10240)
+        expect(eff_pct > 80.0).to_equal(true)
+        step("app.test_runner_new.test_runner_args parses --threads and --worker-memory-mb symmetrically")
+        val app_opts = app_parse_test_args(["--parallel", "--threads", "12"])
+        expect(app_opts.max_workers).to_equal(12)
+        val std_opts = std_parse_test_args(["--parallel", "--max-workers=0"])
+        val empty_files: [text] = []
+        expect(run_tests_parallel_with_monitoring(empty_files, std_opts, 0).len()).to_equal(0)
+
+    it "applies config/simple.test.sdn thresholds while honoring explicit CLI overrides":
+        val cfg = TestConfig.load()
+        expect(cfg.cpu_threshold).to_equal(70.0)
+        expect(cfg.memory_threshold).to_equal(70.0)
+        val merged_default = apply_test_host_config_defaults(std_parse_test_args(["--parallel"]), cfg, ["--parallel"])
+        expect(merged_default.cpu_threshold).to_equal(70.0)
+        expect(merged_default.mem_threshold).to_equal(70.0)
+        val cli_args = ["--parallel", "--cpu-threshold", "90"]
+        val merged_cli = apply_test_host_config_defaults(std_parse_test_args(cli_args), cfg, cli_args)
+        expect(merged_cli.cpu_threshold).to_equal(90.0)
+        expect(merged_cli.mem_threshold).to_equal(70.0)
+
+    it "keeps aggregate worker_memory_mb and shard worker_mem_mib from shrinking test workers":
+        val saved_wm = env_get("SIMPLE_HOST_WORKER_MEM_MIB") ?? ""
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", "")
+        host_limits_cache_reset_v1()
+        val baseline = test_runner_auto_worker_budget_from_host_v1(75, 0, 20)
+        expect(test_runner_auto_worker_budget_from_host_v1(75, 20480, 20)).to_equal(baseline)
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", "26624")
+        host_limits_cache_reset_v1()
+        expect(test_runner_auto_worker_budget_from_host_v1(75, 0, 20)).to_equal(baseline)
+        env_set("SIMPLE_HOST_WORKER_MEM_MIB", saved_wm)
+        host_limits_cache_reset_v1()

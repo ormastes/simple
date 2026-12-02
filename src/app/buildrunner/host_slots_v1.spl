@@ -1,0 +1,82 @@
+# Dynamic local host slot admission for BuildRunner: adapts worker concurrency
+# to live CPU quota / idle CPUs, /proc/meminfo MemAvailable, cgroup memory spare,
+# and live host config (`max_build_jobs` / `max_threads` / `worker_mem_mib`).
+
+use std.common.task_runner.scheduler.{TaskRunnerV1, task_runner_host_slots}
+use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limit_mem_reserve_free_kib, host_limits_cache_reset_v1}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1}
+
+# Pure dynamic slot count remaining on a local buildrunner host.
+# Preserves forward progress (>= 1 total slot when active_slots == 0).
+@allow(primitive_api) # reason: KiB memory, cgroup quota, and CPU-slot scheduling arithmetic
+@allow(too_many_arguments) # reason: pure parameter vector for unit testing host slot limits
+pub fn build_runner_dynamic_host_slots_v1(configured_slots: i64, active_slots: i64,
+        cpus: i64, cpu_quota: i64, idle_cpu: i64, avail_kib: i64,
+        cgroup_spare_kib: i64, reserve_kib: i64, worker_kib: i64,
+        host_max_jobs: i64) -> i64:
+    if configured_slots <= 0:
+        return 0
+    val active = if active_slots > 0: active_slots else: 0
+    var total_limit = configured_slots
+    if host_max_jobs > 0 and host_max_jobs < total_limit:
+        total_limit = host_max_jobs
+    var eff_cpus = if cpus > 0: cpus else: 0
+    if cpu_quota > 0 and (eff_cpus <= 0 or cpu_quota < eff_cpus):
+        eff_cpus = cpu_quota
+    if eff_cpus > 0 and eff_cpus < total_limit:
+        total_limit = eff_cpus
+    if idle_cpu >= 0:
+        val cpu_room = if idle_cpu + active > 0: idle_cpu + active else: 1
+        if cpu_room < total_limit:
+            total_limit = cpu_room
+    val host_spare = if avail_kib > 0:
+        if avail_kib > reserve_kib: avail_kib - reserve_kib else: 0
+    else:
+        -1
+    val live_spare = if cgroup_spare_kib >= 0 and host_spare >= 0:
+        if cgroup_spare_kib < host_spare: cgroup_spare_kib else: host_spare
+    elif cgroup_spare_kib >= 0:
+        cgroup_spare_kib
+    else:
+        host_spare
+    if live_spare >= 0 and worker_kib > 0:
+        val fit = live_spare / worker_kib
+        val mem_limit = if fit > 0: fit else: 1
+        if mem_limit < total_limit:
+            total_limit = mem_limit
+    if total_limit < 1:
+        total_limit = 1
+    val remaining = total_limit - active
+    if remaining > 0: remaining else: 0
+
+# Live host slot query used by the buildrunner dispatch loop.
+# Remote transports defer cleanly to static `build_runner_host_slots`.
+@allow(primitive_api) # reason: buildrunner live host capacity gate returning available slots
+pub fn build_runner_live_host_slots_v1(state: TaskRunnerV1, host_id: text,
+        transport: text = "local", worker_kib: i64 = 0) -> i64:
+    val static_remaining = task_runner_host_slots(state, host_id)
+    if static_remaining <= 0 or transport != "local":
+        return static_remaining
+    var configured: i64 = 0
+    for host in state.run.hosts:
+        if host.id == host_id:
+            configured = host.slots
+    if configured <= 0:
+        return 0
+    val active = configured - static_remaining
+    host_limits_cache_reset_v1()
+    val cap = host_capacity_probe_v1()
+    val max_jobs_cfg = host_limit_i64("max_build_jobs", 0)
+    val host_max = if max_jobs_cfg > 0: max_jobs_cfg else: host_limit_i64("max_threads", 0)
+    val default_reserve = if cap.mem_total_kib > 0:
+        val quarter = cap.mem_total_kib / 4
+        if quarter < 25165824: quarter else: 25165824
+    else:
+        8388608
+    val reserve_kib = host_limit_mem_reserve_free_kib(default_reserve)
+    val cfg_worker_mib = host_limit_i64("worker_mem_mib", 3300)
+    val eff_worker_kib = if worker_kib > 0: worker_kib else: cfg_worker_mib * 1024
+    val idle = host_capacity_idle_cpu_v1(cap, active)
+    val cg_spare = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib else: -1
+    build_runner_dynamic_host_slots_v1(configured, active, cap.cpus, cap.cpu_quota,
+        idle, cap.mem_available_kib, cg_spare, reserve_kib, eff_worker_kib, host_max)

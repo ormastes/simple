@@ -333,3 +333,26 @@ describe "native codegen pool child lifetime":
         step("Wait past the grandchild's 4 s write: it must have been killed")
         thread_sleep(6000)
         expect(file_exists(marker)).to_equal(false)
+
+describe "native codegen pool dynamic cgroup & headroom scaling (TDD smoking gun)":
+    it "admits >1 workers in the live stage3-a smoking-gun scenario instead of clamping to 1":
+        step("Live stage3-a scenario: cpus=20, budget_kib=37748736, resident_kib=36813700, headroom_kib=75943724, cgroup_spare_kib=17572828, floor_kib=8388608, worker_kib=524288, peer_shards=1")
+        val n = native_codegen_pool_workers_v1(
+            20, 0, 48, 37748736, 75943724, 524288, 8388608, 36813700, 1, 17572828)
+        expect(n > 1).to_equal(true)
+        expect(n).to_equal(20)
+
+    it "scales down dynamically under low cgroup or host headroom and scales back up under high headroom":
+        step("When cgroup spare tightens to 1 GiB (2 x 512 MiB workers), scales down to 2")
+        val tight_cg = native_codegen_pool_workers_v1(
+            20, 0, 48, 37748736, 75943724, 524288, 8388608, 36813700, 1, 2 * 524288)
+        expect(tight_cg).to_equal(2)
+        step("When host headroom nears floor_kib, scales down to 1")
+        val tight_host = native_codegen_pool_workers_v1(
+            20, 0, 48, 37748736, 8388608 + 524288, 524288, 8388608, 36813700, 1, 17572828)
+        expect(tight_host).to_equal(1)
+        step("When cgroup and host headroom recover, scales back up to 20")
+        val recovered = native_codegen_pool_workers_v1(
+            20, 0, 48, 37748736, 75943724, 524288, 8388608, 36813700, 1, 17572828)
+        expect(recovered).to_equal(20)
+

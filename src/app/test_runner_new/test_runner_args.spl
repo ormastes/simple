@@ -3,8 +3,10 @@
 # Parses command-line arguments and creates TestOptions.
 
 use std.test_runner.test_runner_types.{TestExecutionMode, TestLevel, TestOptions}
+use std.test_runner.test_config.{TestConfig}
 use std.nogc_sync_mut.io.file_shell.{shell_output}
 use std.nogc_sync_mut.io.file_ops.{file_exists}
+use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.test_runner.resource_policy.{test_default_max_procs}
 use std.test_runner.test_runner_args.{
     test_args_validation_error as _std_test_args_validation_error,
@@ -108,6 +110,7 @@ fn parse_test_args(args: [text]) -> TestOptions:
     var mem_check = false
     var fork_mode = false
     var resource_limit_pct = 75
+    var worker_memory_mb = 0
     var no_cache = false
     var refresh_manifest = false
     var manifest_status = false
@@ -282,6 +285,12 @@ fn parse_test_args(args: [text]) -> TestOptions:
                 parallel = true
                 sequential = false
                 parallel_explicit = true
+        elif arg == "--worker-memory-mb":
+            i = i + 1
+            if i < args.len():
+                worker_memory_mb = to_int(args[i])
+        elif arg.starts_with("--worker-memory-mb="):
+            worker_memory_mb = to_int(arg[19:])
         elif arg == "--parallel-timeout":
             i = i + 1
             if i < args.len():
@@ -526,6 +535,7 @@ fn parse_test_args(args: [text]) -> TestOptions:
         mem_check: mem_check,
         fork_mode: fork_mode,
         resource_limit_pct: resource_limit_pct,
+        worker_memory_mb: worker_memory_mb,
         no_cache: no_cache,
         refresh_manifest: refresh_manifest,
         manifest_status: manifest_status,
@@ -593,6 +603,38 @@ fn _is_fork_available() -> bool:
     """Auto-detect fork availability. fork() is Linux-only.
     Uses /proc/stat existence check instead of spawning uname subprocess."""
     file_exists("/proc/stat")
+
+fn _args_has_flag(args: [text], name: text) -> bool:
+    for arg in args:
+        if arg == name or arg.starts_with(name + "="):
+            return true
+    false
+
+pub fn apply_test_host_config_defaults(options: TestOptions, config: TestConfig, args: [text]) -> TestOptions:
+    var updated = options
+    if not _args_has_flag(args, "--cpu-threshold") and config.cpu_threshold > 0.0:
+        updated.cpu_threshold = config.cpu_threshold
+    if not _args_has_flag(args, "--mem-threshold") and config.memory_threshold > 0.0:
+        updated.mem_threshold = config.memory_threshold
+    if not _args_has_flag(args, "--max-workers") and not _args_has_flag(args, "--threads") and not _args_has_flag(args, "-j"):
+        val env_w = (env_get("SIMPLE_TEST_MAX_WORKERS") ?? "").to_i64() ?? 0
+        if env_w > 0:
+            updated.max_workers = env_w
+            if env_w == 1:
+                updated.sequential = true
+                updated.parallel = false
+                updated.sequential_explicit = true
+                updated.parallel_explicit = false
+    if not _args_has_flag(args, "--resource-limit"):
+        val env_pct = (env_get("SIMPLE_TEST_RESOURCE_LIMIT_PCT") ?? "").to_i64() ?? 0
+        if env_pct > 0 and env_pct <= 100:
+            updated.resource_limit_pct = env_pct
+    if not updated.sequential_explicit and not _args_has_flag(args, "--sequential") and not _args_has_flag(args, "-s") and not _args_has_flag(args, "--no-parallel") and not _args_has_flag(args, "--parallel") and not _args_has_flag(args, "-p"):
+        if (env_get("SIMPLE_TEST_PARALLEL") ?? "") == "1":
+            updated.parallel = true
+            updated.sequential = false
+            updated.parallel_explicit = true
+    updated
 
 # =========================================================================
 # Exports

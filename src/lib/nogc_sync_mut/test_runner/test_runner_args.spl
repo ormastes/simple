@@ -23,6 +23,8 @@
 # interactive runs. Either flag overrides the default in both directions.
 
 use std.test_runner.test_runner_types.{TestExecutionMode, TestLevel, TestOptions}
+use std.test_runner.test_config.{TestConfig}
+use std.nogc_sync_mut.io.env_ops.{env_get}
 use compiler.common.assurance.policy_names.{normalize_profile_name, valid_profile_names_help}
 
 use std.io_runtime.{file_exists}
@@ -1012,6 +1014,40 @@ pub fn _is_fork_available() -> bool:
     """Auto-detect fork availability. fork() is Linux-only.
     Uses /proc/stat existence check instead of spawning uname subprocess."""
     file_exists("/proc/stat")
+
+fn _args_has_flag(args: [text], name: text) -> bool:
+    for arg in args:
+        if arg == name or arg.starts_with(name + "="):
+            return true
+    false
+
+# Merge config/simple.test.sdn thresholds and env worker hints onto parsed
+# TestOptions without overriding explicit CLI flags or breaking parse_test_args([]) defaults.
+pub fn apply_test_host_config_defaults(options: TestOptions, config: TestConfig, args: [text]) -> TestOptions:
+    var updated = options
+    if not _args_has_flag(args, "--cpu-threshold") and config.cpu_threshold > 0.0:
+        updated.cpu_threshold = config.cpu_threshold
+    if not _args_has_flag(args, "--mem-threshold") and config.memory_threshold > 0.0:
+        updated.mem_threshold = config.memory_threshold
+    if not _args_has_flag(args, "--max-workers") and not _args_has_flag(args, "--threads") and not _args_has_flag(args, "-j"):
+        val env_w = (env_get("SIMPLE_TEST_MAX_WORKERS") ?? "").to_i64() ?? 0
+        if env_w > 0:
+            updated.max_workers = env_w
+            if env_w == 1:
+                updated.sequential = true
+                updated.parallel = false
+                updated.sequential_explicit = true
+                updated.parallel_explicit = false
+    if not _args_has_flag(args, "--resource-limit"):
+        val env_pct = (env_get("SIMPLE_TEST_RESOURCE_LIMIT_PCT") ?? "").to_i64() ?? 0
+        if env_pct > 0 and env_pct <= 100:
+            updated.resource_limit_pct = env_pct
+    if not updated.sequential_explicit and not _args_has_flag(args, "--sequential") and not _args_has_flag(args, "-s") and not _args_has_flag(args, "--no-parallel") and not _args_has_flag(args, "--parallel") and not _args_has_flag(args, "-p"):
+        if (env_get("SIMPLE_TEST_PARALLEL") ?? "") == "1":
+            updated.parallel = true
+            updated.sequential = false
+            updated.parallel_explicit = true
+    updated
 
 # =========================================================================
 # Exports

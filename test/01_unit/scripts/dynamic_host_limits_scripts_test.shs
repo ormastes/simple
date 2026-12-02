@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/dynamic-host-limits-scripts.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT INT TERM
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# 1. host-limits.shs respects cgroup cpu.max quota and reports live memory/cgroup headroom
+mkdir -p "$scratch/cg/test.scope"
+printf '400000 100000\n' >"$scratch/cg/test.scope/cpu.max"
+printf '8589934592\n' >"$scratch/cg/test.scope/memory.max"
+printf '4294967296\n' >"$scratch/cg/test.scope/memory.current"
+printf '0::/test.scope\n' >"$scratch/proc_cgroup"
+printf 'MemTotal:       134094232 kB\nMemAvailable:    67108864 kB\n' >"$scratch/meminfo"
+
+hl_out=$(
+  SIMPLE_HOST_LIMITS_CGROUP_FS_ROOT="$scratch/cg" \
+  SIMPLE_HOST_LIMITS_CGROUP_SELF="$scratch/proc_cgroup" \
+  SIMPLE_HOST_LIMITS_MEMINFO_PATH="$scratch/meminfo" \
+  SIMPLE_HOST_CONFIG="$scratch/absent.sdn" \
+  sh "$root/scripts/setup/host-limits.shs" --env
+) || fail "host-limits.shs --env failed"
+
+printf '%s\n' "$hl_out" | grep -qx 'HOST_LIMIT_EFFECTIVE_CPUS=4' ||
+  fail "expected HOST_LIMIT_EFFECTIVE_CPUS=4 under cpu.max=400000 100000, got:\n$hl_out"
+printf '%s\n' "$hl_out" | grep -qx 'HOST_LIMIT_MEM_AVAILABLE_MIB=65536' ||
+  fail "expected HOST_LIMIT_MEM_AVAILABLE_MIB=65536, got:\n$hl_out"
+printf '%s\n' "$hl_out" | grep -qx 'HOST_LIMIT_CGROUP_SPARE_MIB=4096' ||
+  fail "expected HOST_LIMIT_CGROUP_SPARE_MIB=4096, got:\n$hl_out"
+
+# 2. bootstrap-build-jobs-policy.shs bounds jobs by live cgroup spare + cpu.max quota
+bbj_got=$(
+  . "$root/scripts/bootstrap/bootstrap-build-jobs-policy.shs"
+  BOOTSTRAP_MEMINFO_PATH="$scratch/meminfo"
+  BOOTSTRAP_CGROUP_FS_ROOT="$scratch/cg"
+  BOOTSTRAP_CGROUP_SELF="$scratch/proc_cgroup"
+  export BOOTSTRAP_MEMINFO_PATH BOOTSTRAP_CGROUP_FS_ROOT BOOTSTRAP_CGROUP_SELF
+  SIMPLE_HOST_WORKER_MEM_MIB=1024
+  export SIMPLE_HOST_WORKER_MEM_MIB
+  # 64 GiB host MemAvailable would allow 20 workers, but 4 GiB cgroup spare at 1024 MiB/worker admits 4 (capped by cpu.max=4)
+  clamped=$(bootstrap_build_jobs_memory_clamp 20)
+  detected=$(bootstrap_build_jobs_detect_host_cpus)
+  printf '%s:%s\n' "$detected" "$clamped"
+) || fail "bootstrap-build-jobs-policy cgroup check failed"
+
+[ "$bbj_got" = "4:4" ] || fail "expected detected=4 and clamped=4 under cgroup cpu.max+memory.max, got $bbj_got"
+
+echo "PASS: host-limits.shs and bootstrap-build-jobs-policy.shs dynamically adapt to host/cgroup CPU & memory"

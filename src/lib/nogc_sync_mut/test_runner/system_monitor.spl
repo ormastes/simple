@@ -251,11 +251,108 @@ fn self_tree_exceeds_threshold(cpu_limit: f64, mem_limit: f64) -> (bool, text):
         return (true, "runner process tree: cpu={cpu}%>{cpu_limit}% AND memory={mem_pct}% ({rss_mb}MB of {total_mb}MB)>{mem_limit}%")
     (false, "")
 
+fn _parse_kib_digit_field(line: text) -> i64:
+    val colon = line.index_of(":")
+    val rest = if colon >= 0: line.substring(colon + 1, line.byte_len()).trim() else: line.trim()
+    val sp = rest.index_of(" ")
+    val digits = if sp > 0: rest.substring(0, sp) else: rest
+    digits.to_i64() ?? 0
+
+@allow(primitive_api) # reason: Linux /proc/meminfo KiB telemetry parser
+pub fn parse_linux_meminfo_values(meminfo: text) -> (i64, i64):
+    var total_kib: i64 = 0
+    var avail_kib: i64 = 0
+    var free_kib: i64 = 0
+    for line in meminfo.split("\n"):
+        if line.starts_with("MemTotal:"):
+            total_kib = _parse_kib_digit_field(line)
+        elif line.starts_with("MemAvailable:"):
+            avail_kib = _parse_kib_digit_field(line)
+        elif line.starts_with("MemFree:"):
+            free_kib = _parse_kib_digit_field(line)
+    val eff_avail = if avail_kib > 0: avail_kib else: free_kib
+    (total_kib, eff_avail)
+
+@allow(primitive_api) # reason: Linux cgroup v2 memory telemetry parser
+pub fn parse_linux_cgroup_memory_limits(table: text, files: {text: text}) -> (i64, i64):
+    var best_max_kib: i64 = -1
+    var best_spare_kib: i64 = -1
+    for line in table.split("\n"):
+        if line.starts_with("0::/"):
+            var rel = line.substring(3).trim()
+            while rel.byte_len() > 1 and rel.ends_with("/"):
+                rel = rel.substring(0, rel.byte_len() - 1)
+            while rel != "":
+                val dir = if rel == "/": "/sys/fs/cgroup" else: "/sys/fs/cgroup" + rel
+                val raw_max = (files[dir + "/memory.max"] ?? "").trim()
+                val raw_cur = (files[dir + "/memory.current"] ?? "").trim()
+                val cmax = raw_max.to_i64() ?? -1
+                val ccur = raw_cur.to_i64() ?? -1
+                if cmax > 0 and ccur >= 0:
+                    val max_kib = cmax / 1024
+                    val spare_kib = if cmax > ccur: (cmax - ccur) / 1024 else: 0
+                    if best_max_kib < 0 or max_kib < best_max_kib:
+                        best_max_kib = max_kib
+                    if best_spare_kib < 0 or spare_kib < best_spare_kib:
+                        best_spare_kib = spare_kib
+                if rel == "/":
+                    break
+                val slash = rel.rfind("/")
+                rel = if slash <= 0: "/" else: rel.substring(0, slash)
+            return (best_max_kib, best_spare_kib)
+    (best_max_kib, best_spare_kib)
+
+fn _read_live_cgroup_memory_limits() -> (i64, i64):
+    val table = file_read("/proc/self/cgroup") ?? ""
+    if table == "":
+        return (-1, -1)
+    var files: {text: text} = {}
+    for line in table.split("\n"):
+        if line.starts_with("0::/"):
+            var rel = line.substring(3).trim()
+            while rel.byte_len() > 1 and rel.ends_with("/"):
+                rel = rel.substring(0, rel.byte_len() - 1)
+            while rel != "":
+                val dir = if rel == "/": "/sys/fs/cgroup" else: "/sys/fs/cgroup" + rel
+                val max_p = dir + "/memory.max"
+                val cur_p = dir + "/memory.current"
+                if file_exists(max_p): files[max_p] = file_read(max_p) ?? ""
+                if file_exists(cur_p): files[cur_p] = file_read(cur_p) ?? ""
+                if rel == "/":
+                    break
+                val slash = rel.rfind("/")
+                rel = if slash <= 0: "/" else: rel.substring(0, slash)
+            return parse_linux_cgroup_memory_limits(table, files)
+    (-1, -1)
+
+@allow(primitive_api) # reason: Linux host + cgroup KiB effective memory usage calculation
+pub fn effective_linux_memory_metrics(total_kib: i64, avail_kib: i64,
+        cgroup_max_kib: i64, cgroup_spare_kib: i64) -> (f64, i64, i64):
+    var eff_total = if total_kib > 0: total_kib else: 0
+    var eff_avail = if avail_kib > 0: avail_kib else: 0
+    if cgroup_max_kib > 0 and (eff_total == 0 or cgroup_max_kib < eff_total):
+        eff_total = cgroup_max_kib
+    if cgroup_spare_kib >= 0 and (avail_kib <= 0 or cgroup_spare_kib < eff_avail):
+        eff_avail = cgroup_spare_kib
+    if eff_avail > eff_total and eff_total > 0:
+        eff_avail = eff_total
+    if eff_total <= 0:
+        return (0.0, 0, 0)
+    val used_kib = eff_total - eff_avail
+    val pct = ((used_kib * 100) / eff_total) * 1.0
+    (pct, used_kib / 1024, eff_total / 1024)
+
+fn _read_live_linux_memory_metrics() -> (f64, i64, i64):
+    val meminfo = file_read("/proc/meminfo") ?? ""
+    val (total_kib, avail_kib) = parse_linux_meminfo_values(meminfo)
+    val (cg_max_kib, cg_spare_kib) = _read_live_cgroup_memory_limits()
+    effective_linux_memory_metrics(total_kib, avail_kib, cg_max_kib, cg_spare_kib)
+
 fn get_system_free_memory_gb() -> i64:
     if is_linux():
-        # Single awk command — no subshell per value
-        val avail_kb = shell_int("awk '/MemAvailable/ {print $2}' /proc/meminfo", 0)
-        return avail_kb / 1024 / 1024
+        val (_pct, used_mb, total_mb) = _read_live_linux_memory_metrics()
+        val avail_mb = if total_mb > used_mb: total_mb - used_mb else: 0
+        return avail_mb / 1024
     if is_macos():
         val total = get_macos_memory_total_mb()
         val used = get_macos_memory_used_mb()
@@ -303,7 +400,7 @@ fn read_proc_stat_totals() -> (i64, i64):
     for part in parts:
         val trimmed = part.trim()
         if trimmed != "" and trimmed != "cpu":
-            val v = shell_int("echo {trimmed}", 0)
+            val v = trimmed.to_i64() ?? 0
             values.push(v)
 
     if values.len() < 5:
@@ -343,36 +440,17 @@ fn get_linux_cpu_percent() -> f64:
     percent * 1.0
 
 fn get_linux_memory_percent() -> f64:
-    """Parse /proc/meminfo for memory usage: 100 * (Total - Available) / Total.
-    Single awk call reads both values.
-    """
-    # awk prints: total_kb avail_kb
-    val output = shell_output_default("awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {print t, a}' /proc/meminfo", "")
-    if output == "":
-        return 0.0
-
-    val output_trimmed = output.trim()
-    val parts = output_trimmed.split(" ")
-    if parts.len() < 2:
-        return 0.0
-
-    val total_kb = shell_int("echo {parts[0]}", 0)
-    val avail_kb = shell_int("echo {parts[1]}", 0)
-    if total_kb == 0:
-        return 0.0
-
-    val used_kb = total_kb - avail_kb
-    val percent = (used_kb * 100) / total_kb
-    percent * 1.0
+    """Read /proc/meminfo and cgroup limits in-process for effective memory %."""
+    val (pct, _used_mb, _total_mb) = _read_live_linux_memory_metrics()
+    pct
 
 fn get_linux_memory_total_mb() -> i64:
-    val kb = shell_int("awk '/MemTotal/ {print $2}' /proc/meminfo", 0)
-    kb / 1024
+    val (_pct, _used_mb, total_mb) = _read_live_linux_memory_metrics()
+    total_mb
 
 fn get_linux_memory_used_mb() -> i64:
-    # Single awk: total - available
-    val used_kb = shell_int("awk '/MemTotal/ {t=$2} /MemAvailable/ {a=$2} END {print t-a}' /proc/meminfo", 0)
-    used_kb / 1024
+    val (_pct, used_mb, _total_mb) = _read_live_linux_memory_metrics()
+    used_mb
 
 # ============================================================================
 # macOS Implementation

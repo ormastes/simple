@@ -14,7 +14,9 @@ use std.test_runner.test_executor_parsing.{find_simple_binary, build_child_args,
 use std.test_runner.test_runner_fork.{run_test_file_fork}
 use std.test_runner.child_diagnostics.{native_cleanup_diagnostic}
 use std.test_runner.runner_lifecycle.{spawn_tracked_test_process, wait_tracked_process, poll_tracked_process, cleanup_all_children}
-use std.test_runner.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn}
+use std.test_runner.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn, governor_effective_max_workers}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
+use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limits_cache_reset_v1}
 use std.nogc_sync_mut.io.signal_handlers.{install_signal_handlers}
 use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending}
 use std.nogc_sync_mut.io.process_governor.{proc_slot_configure_requested_workers, proc_slot_active, proc_slot_max}
@@ -391,8 +393,20 @@ fn run_tests_parallel_with_monitoring(
             unsupported_results.push(_parallel_admission_failure(file,
                 "worker-memory RSS sampling unsupported on this host", 0))
         return unsupported_results
+    if files.len() == 0:
+        return []
+    # Create resource governor first so max_workers <= 0 (auto) resolves dynamically
+    # instead of starving at 0 slots before receipts/slot-pool setup.
+    var gov = governor_create(options.resource_limit_pct)
+    val base_worker_mb: i64 = 512
+    var resolved_max_workers = max_workers
+    if resolved_max_workers <= 0:
+        resolved_max_workers = governor_effective_max_workers(gov, 0,
+            options.cpu_threshold, options.mem_threshold, 1, base_worker_mb)
+    if resolved_max_workers < 1:
+        resolved_max_workers = 1
     var receipt_directory = ""
-    match begin_collected_receipts(files, options, max_workers, find_simple_binary()):
+    match begin_collected_receipts(files, options, resolved_max_workers, find_simple_binary()):
         case Ok(directory): receipt_directory = directory
         case Err(reason):
             var receipt_failures: [TestFileResult] = []
@@ -422,8 +436,8 @@ fn run_tests_parallel_with_monitoring(
     # Subprocess parallelism with N workers is faster than sequential fork
     # even with the per-test startup overhead.
 
-    if options.max_workers > 0:
-        proc_slot_configure_requested_workers(max_workers)
+    if resolved_max_workers > 0:
+        proc_slot_configure_requested_workers(resolved_max_workers)
     # Windows resource probes themselves need process admission. Do not enter
     # those synchronous probes while another owner holds every slot.
     while proc_slot_active() >= proc_slot_max():
@@ -436,16 +450,14 @@ fn run_tests_parallel_with_monitoring(
         thread_sleep(_wait_poll_sleep_ms(poll_iteration))
         poll_iteration = poll_iteration + 1
 
-    # Create resource governor (default 75%, overridable via options)
-    var gov = governor_create(options.resource_limit_pct)
-    if options.max_workers > 0:
-        gov.max_cpu_cores = max_workers
-        proc_slot_configure_requested_workers(max_workers)
+    gov.max_cpu_cores = resolved_max_workers
+    var dynamic_max_workers = resolved_max_workers
+    var gov_next_probe_us: i64 = 0
     print "  [parallel] Resource governor: max {gov.max_cpu_cores} cores, {gov.max_memory_mb}MB memory ({gov.resource_limit_pct}% limit)"
 
     val worker_budget_kib = options.worker_memory_mb * 1024
     var memory_charged_kib = 0
-    var memory_reserve_kib = if max_workers > 0: (worker_budget_kib + max_workers - 1) / max_workers else: worker_budget_kib
+    var memory_reserve_kib = if resolved_max_workers > 0: (worker_budget_kib + resolved_max_workers - 1) / resolved_max_workers else: worker_budget_kib
     var memory_next_sample = 0
     var memory_known = true
     if worker_budget_kib > 0:
@@ -456,10 +468,19 @@ fn run_tests_parallel_with_monitoring(
         if schedule.error != "":
             admission_blocked = true
             admission_reason = "SHARED-SCHEDULER-FAILED: " + schedule.error
+        # Dynamically adapt worker ceiling every ~2s to live host CPU, MemAvailable, cgroup, and host config.
+        val probe_now_us = time_now_unix_micros()
+        if probe_now_us >= gov_next_probe_us and schedule.next_pending < files.len():
+            dynamic_max_workers = governor_effective_max_workers(gov, resolved_max_workers,
+                options.cpu_threshold, options.mem_threshold, 1, base_worker_mb)
+            if dynamic_max_workers < 1:
+                dynamic_max_workers = 1
+            gov.max_cpu_cores = dynamic_max_workers
+            gov_next_probe_us = probe_now_us + 2000000
         # Refresh only when a dispatch slot exists. Never block collection on a
         # synchronous observer when the process owner has no spare slot.
         val memory_now = time_now_unix_micros()
-        if not admission_blocked and worker_budget_kib > 0 and schedule.next_pending < files.len() and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < max_workers and proc_slot_active() < proc_slot_max() and memory_now >= memory_next_sample:
+        if not admission_blocked and worker_budget_kib > 0 and schedule.next_pending < files.len() and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < dynamic_max_workers and proc_slot_active() < proc_slot_max() and memory_now >= memory_next_sample:
             var worker_roots: [i64] = []
             for run in active_runs: worker_roots.push(run.pid)
             val charges = sample_worker_memory(worker_roots, memory_reserve_kib)
@@ -472,8 +493,8 @@ fn run_tests_parallel_with_monitoring(
             if options.verbose:
                 print "  [parallel] Worker RSS sample: roots={worker_roots.len()} known={memory_known} charged_kib={memory_charged_kib} reserve_kib={memory_reserve_kib}"
             memory_next_sample = time_now_unix_micros() + WORKER_MEMORY_SAMPLE_INTERVAL_US
-        # Spawn new tests (respecting both max_workers and resource governor)
-        while not admission_blocked and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < max_workers and schedule.next_pending < files.len():
+        # Spawn new tests (respecting dynamic_max_workers and resource governor)
+        while not admission_blocked and task_execution_host_active_v1(schedule, _TEST_EXECUTION_HOST_V1) < dynamic_max_workers and schedule.next_pending < files.len():
             # Never starve the very first worker (active_runs.len() == 0): system
             # load/memory thresholds or transient slot saturation only throttle
             # launching additional concurrent workers once at least 1 is active.
@@ -494,7 +515,7 @@ fn run_tests_parallel_with_monitoring(
             val index = selected.indices[0]
             val file_path = files[index]
             schedule = task_execution_dispatch_v1(schedule, index,
-                _TEST_EXECUTION_HOST_V1, max_workers)
+                _TEST_EXECUTION_HOST_V1, dynamic_max_workers)
             if schedule.error != "":
                 admission_blocked = true
                 admission_reason = "SHARED-SCHEDULER-FAILED: " + schedule.error
@@ -595,10 +616,13 @@ fn _parallel_admission_failure(file: text, reason: text, duration_ms: i64) -> Te
 
 fn get_cpu_count() -> i64:
     """
-    Detect number of CPU cores on Linux, macOS, FreeBSD, and Windows.
+    Detect number of effective CPU cores respecting cgroup quota.
 
     Returns: CPU count, or 4 if detection fails
     """
+    val cap = host_capacity_probe_v1()
+    if cap.cpus > 0:
+        return host_capacity_effective_cpus_v1(cap)
     val count = cpu_count()
     if count > 0: count else: 4
 
