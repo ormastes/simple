@@ -1,0 +1,103 @@
+"""
+## Purpose and audience
+Purpose: Prove the Vulkan ring tile-GEMM producer of STile (Simple Tile) is an
+admitted provider through PL0/PL1/PL3 (`admit_backend_provider_abi` +
+`processing_select_route_provider` + `TileVulkanRingProviderGate`), refuses an
+unsupported or revoked request before submission, and loads nothing on non-tile
+or `CpuReference` routes.
+Audience: processing-backend and build-system maintainers.
+"""
+# @req: REQ-STILE-PLUG-003 — STile pluggable backends, lane PL3 (vulkan-ring).
+
+use std.spec.{describe, it, expect, step}
+use std.nogc_sync_mut.io_runtime.{file_read}
+use std.common.processing.backend_profile.{
+    ProcessingProfileRoute, PROCESSING_GROUP_CPU_REFERENCE, PROCESSING_GROUP_VULKAN_RING
+}
+use std.gc_async_mut.processing.tile_vulkan_ring_provider.{
+    TileVulkanRingProviderGate, TILE_VULKAN_RING_PROVIDER_GROUP, TILE_VULKAN_RING_REQUIRED_CAPS,
+    tile_vulkan_ring_admit_descriptor, tile_vulkan_ring_admit_source,
+    tile_vulkan_ring_descriptor_path
+}
+use std.gc_async_mut.processing.vulkan_ring_tile_gemm.{
+    PROCESSING_VULKAN_RING_TILE_PROVIDER_GROUP, PROCESSING_VULKAN_RING_TILE_DESCRIPTOR,
+    processing_vulkan_ring_tile_required_caps
+}
+
+val LINUX = "x86_64-unknown-linux-gnu"
+val WINDOWS = "x86_64-pc-windows-gnu"
+
+describe "vulkan ring tile provider":
+    it "admits the shipped descriptor for each supported host triple":
+        step("Verify: config/providers/tile_vulkan_ring*.sdn parse and admit")
+        expect(PROCESSING_VULKAN_RING_TILE_PROVIDER_GROUP).to_equal(TILE_VULKAN_RING_PROVIDER_GROUP)
+        expect(PROCESSING_VULKAN_RING_TILE_DESCRIPTOR).to_equal(tile_vulkan_ring_descriptor_path(LINUX))
+        expect(processing_vulkan_ring_tile_required_caps()).to_equal(TILE_VULKAN_RING_REQUIRED_CAPS)
+        val linux = file_read(tile_vulkan_ring_descriptor_path(LINUX))
+        expect(tile_vulkan_ring_admit_source(linux, LINUX, TILE_VULKAN_RING_REQUIRED_CAPS)).to_equal("")
+        val parsed_linux = tile_vulkan_ring_admit_descriptor(linux, LINUX, TILE_VULKAN_RING_REQUIRED_CAPS).unwrap()
+        expect(parsed_linux.group).to_equal("tile_vulkan_ring")
+        expect(parsed_linux.capabilities.contains("tile.op.gemm")).to_equal(true)
+        expect(parsed_linux.capabilities.contains("tile.route.vulkan_ring")).to_equal(true)
+        val windows = file_read(tile_vulkan_ring_descriptor_path(WINDOWS))
+        expect(tile_vulkan_ring_admit_source(windows, WINDOWS, TILE_VULKAN_RING_REQUIRED_CAPS)).to_equal("")
+
+    it "fails before submission on a capability the provider lacks":
+        val src = "schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nabi_version: 1\nhost_triple: " + LINUX + "\ncapabilities: [object_emit]\n"
+        val refusal = tile_vulkan_ring_admit_source(src, LINUX, TILE_VULKAN_RING_REQUIRED_CAPS)
+        expect(refusal.starts_with("SPL-PROVIDER-ABI-001: backend-admission: missing-capability: tile_vulkan_ring")).to_equal(true)
+
+    it "refuses an ABI mismatch, a wrong host triple and a wrong group":
+        val abi = "schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nabi_version: 99\nhost_triple: " + LINUX + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.vulkan_ring]\n"
+        expect(tile_vulkan_ring_admit_source(abi, LINUX, TILE_VULKAN_RING_REQUIRED_CAPS).contains("abi-mismatch")).to_equal(true)
+        val ok = "schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nabi_version: 1\nhost_triple: " + LINUX + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.vulkan_ring]\n"
+        expect(tile_vulkan_ring_admit_source(ok, WINDOWS, TILE_VULKAN_RING_REQUIRED_CAPS).contains("triple-mismatch")).to_equal(true)
+        val other = "schema: provider_descriptor_v1\ngroup: tile_cuda_native_ptx\nabi_version: 1\nhost_triple: " + LINUX + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.vulkan_ring]\n"
+        expect(tile_vulkan_ring_admit_source(other, LINUX, TILE_VULKAN_RING_REQUIRED_CAPS).contains("provider-not-selected")).to_equal(true)
+
+    it "refuses an unknown capability name via PL0 vocabulary":
+        val bogus_cap = "schema: provider_descriptor_v1\ngroup: tile_vulkan_ring\nabi_version: 1\nhost_triple: " + LINUX + "\ncapabilities: [jit_execute, tile.op.gemm, tile.route.vulkan_ring, tile.bogus.cap]\n"
+        val refusal = tile_vulkan_ring_admit_source(bogus_cap, LINUX, TILE_VULKAN_RING_REQUIRED_CAPS)
+        expect(refusal.starts_with("SPL-PROVIDER-ABI-001: backend-admission: unknown-capability")).to_equal(true)
+
+    it "fails closed on a missing or invalid descriptor":
+        val garbage = tile_vulkan_ring_admit_source("not a descriptor", LINUX, TILE_VULKAN_RING_REQUIRED_CAPS)
+        expect(garbage.starts_with("SPL-PROVIDER-ABI-001: provider-invalid")).to_equal(true)
+        val missing = tile_vulkan_ring_admit_source("", LINUX, TILE_VULKAN_RING_REQUIRED_CAPS)
+        expect(missing.starts_with("SPL-PROVIDER-ABI-001: ")).to_equal(true)
+
+describe "vulkan ring tile provider laziness":
+    it "loads no tile provider for CpuReference or unrelated groups":
+        var gate = TileVulkanRingProviderGate.create()
+        expect(gate.loaded).to_equal(false)
+        val cpu_route = ProcessingProfileRoute(
+            group: PROCESSING_GROUP_CPU_REFERENCE, required_caps: [], strict: false
+        )
+        val sel = gate.select_for_route(cpu_route).unwrap()
+        expect(sel.group).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+        expect(gate.loaded).to_equal(false)
+
+        val other_route = ProcessingProfileRoute(
+            group: "tile-tilelang", required_caps: ["tile.route.portable"], strict: false
+        )
+        val other_sel = gate.select_for_route(other_route).unwrap()
+        expect(other_sel.group).to_equal(PROCESSING_GROUP_CPU_REFERENCE)
+        expect(gate.loaded).to_equal(false)
+
+    it "loads once, caches the verdict, and fails closed when revoked":
+        var gate = TileVulkanRingProviderGate.create()
+        val first = gate.admit()
+        expect(first).to_equal("")
+        expect(gate.loaded).to_equal(true)
+        expect(gate.admit()).to_equal(first)
+        val revoked = gate.revoke("SPL-PROVIDER-ABI-001: provider-revoked: tile_vulkan_ring: test-revoke")
+        expect(revoked.starts_with("SPL-PROVIDER-ABI-001: provider-revoked")).to_equal(true)
+        expect(gate.admit()).to_equal(revoked)
+        val strict_route = ProcessingProfileRoute(
+            group: PROCESSING_GROUP_VULKAN_RING,
+            required_caps: TILE_VULKAN_RING_REQUIRED_CAPS,
+            strict: true
+        )
+        match gate.select_for_route(strict_route):
+            case Ok(_): expect(false).to_equal(true)
+            case Err(reason): expect(reason).to_equal(revoked)
