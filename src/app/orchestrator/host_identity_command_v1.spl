@@ -1,5 +1,4 @@
 # Shared SSH identity and immutable server pins through the retained store.
-use app.orchestrator.validation.OrchestratorValidationReplyV1
 use app.orchestrator.host_identity_public_v1.{HostPublicKeyV1, host_identity_public_parse_v1}
 use app.orchestrator.host_identity_public_v1.{host_identity_pin_check_v1, host_identity_known_hosts_validate_v1}
 use app.orchestrator.host_identity_key_v1.{host_identity_key_generate_v1, host_identity_private_public_v1}
@@ -13,6 +12,17 @@ use std.common.crypto.sha256.sha256_text
 use std.common.crypto.secure_memory.secure_zero_u8_slots
 use app.orchestrator.host_identity_public_v1.host_identity_store_text_v1
 use std.nogc_sync_mut.io.stdin_command_v1.stdin_command_path_valid_v1
+
+# Host identity wire reply plus the one owner this command family can retain.
+# It names only the light identity store owner, so this module (and
+# host_identity_v1_spec) stays off app.orchestrator.owned_reply_v1, which
+# lifts it with orchestrator_owned_host_identity_reply_v1.
+# reason: exit_code is the CLI process exit status
+@allow(primitive_api)
+pub struct HostIdentityReplyV1:
+    exit_code: i64
+    output: text
+    host_identity_cleanup: Option<HostIdentityStoreV1> = None
 
 pub struct HostIdentityProjectionReceiptV1:
     fields: Dict<text, SdnValue>
@@ -44,15 +54,15 @@ pub fn host_identity_projection_receipt_v1(fields: Dict<text, SdnValue>,
             output["projectionValidationUnconfirmed"] = SdnValue.Bool(true)
             HostIdentityProjectionReceiptV1(fields: output, available: false, exit_code: 1)
 
-pub fn host_identity_reply_v1(fields: Dict<text, SdnValue>, exit_code: i64) -> OrchestratorValidationReplyV1:
+pub fn host_identity_reply_v1(fields: Dict<text, SdnValue>, exit_code: i64) -> HostIdentityReplyV1:
     var output = fields
     output["version"] = SdnValue.Int(1)
     output["kind"] = SdnValue.String("orchestration-host-identity")
     output["authorized"] = SdnValue.Bool(false)
     output["enrolled"] = SdnValue.Bool(false)
-    OrchestratorValidationReplyV1(exit_code: exit_code, output: sdn_encode_canonical(SdnValue.Dict(output)))
+    HostIdentityReplyV1(exit_code: exit_code, output: sdn_encode_canonical(SdnValue.Dict(output)))
 
-pub fn host_identity_failure_v1(code: text, exit_code: i64) -> OrchestratorValidationReplyV1:
+pub fn host_identity_failure_v1(code: text, exit_code: i64) -> HostIdentityReplyV1:
     host_identity_reply_v1({"status": SdnValue.String("rejected"), "code": SdnValue.String(code)}, exit_code)
 
 fn host_identity_options_v1(args: [text]) -> Result<Dict<text, text>, text>:
@@ -117,7 +127,7 @@ fn host_identity_public_path_valid_v1(path: text) -> bool:
     true
 
 pub fn host_identity_registration_v1(server: text, auth_ref: text,
-        public_key: HostPublicKeyV1) -> OrchestratorValidationReplyV1:
+        public_key: HostPublicKeyV1) -> HostIdentityReplyV1:
     if not server_name_valid_v1(server): return host_identity_failure_v1("host-identity-server-name", 2)
     match host_identity_reference_check_v1(auth_ref, "trust://registration-validation"):
         case Err(_): return host_identity_failure_v1("host-identity-auth-reference", 2)
@@ -136,7 +146,7 @@ pub fn host_identity_registration_v1(server: text, auth_ref: text,
 # Every store path, including errors, closes once. Any unresolved retained
 # owner travels only in the process-local reply; no peer can fabricate it.
 pub fn host_identity_finish_v1(fields: Dict<text, SdnValue>, exit_code: i64,
-        owner: HostIdentityStoreV1) -> OrchestratorValidationReplyV1:
+        owner: HostIdentityStoreV1) -> HostIdentityReplyV1:
     val closed = host_identity_store_close_v1(owner)
     var output = fields
     if not closed.completed or closed.owner.is_some():
@@ -150,10 +160,10 @@ pub fn host_identity_finish_v1(fields: Dict<text, SdnValue>, exit_code: i64,
     output["cleanupPending"] = SdnValue.Bool(false)
     host_identity_reply_v1(output, exit_code)
 
-pub fn host_identity_store_error_v1(code: text, owner: HostIdentityStoreV1) -> OrchestratorValidationReplyV1:
+pub fn host_identity_store_error_v1(code: text, owner: HostIdentityStoreV1) -> HostIdentityReplyV1:
     host_identity_finish_v1({"status": SdnValue.String("rejected"), "code": SdnValue.String(code)}, 1, owner)
 
-pub fn host_identity_open_failure_v1(opened: HostIdentityStoreOpenTurnV1) -> OrchestratorValidationReplyV1:
+pub fn host_identity_open_failure_v1(opened: HostIdentityStoreOpenTurnV1) -> HostIdentityReplyV1:
     if opened.owner.is_some():
         return host_identity_store_error_v1("host-identity-store-open", opened.owner.unwrap())
     host_identity_failure_v1("host-identity-store-open", 1)
@@ -171,7 +181,7 @@ fn host_identity_decode_private_v1(mut bytes: [u8]) -> Result<HostPublicKeyV1, t
     if not wipe.verified(): return Err("host-identity-key-buffer-wipe")
     parsed
 
-fn host_identity_generate_command_v1(options: Dict<text, text>) -> OrchestratorValidationReplyV1:
+fn host_identity_generate_command_v1(options: Dict<text, text>) -> HostIdentityReplyV1:
     val opened = host_identity_store_open_v1(options["--store-root"])
     if not opened.ready or opened.owner.is_none() or opened.cleanup_pending or opened.error != "":
         return host_identity_open_failure_v1(opened)
@@ -250,7 +260,7 @@ fn host_identity_generate_command_v1(options: Dict<text, text>) -> OrchestratorV
     val projection = host_identity_projection_receipt_v1(fields, host_identity_store_path_v1(owner, leaf), "identityPath")
     return host_identity_finish_v1(projection.fields, projection.exit_code, owner)
 
-fn host_identity_stored_public_command_v1(options: Dict<text, text>, registration: bool) -> OrchestratorValidationReplyV1:
+fn host_identity_stored_public_command_v1(options: Dict<text, text>, registration: bool) -> HostIdentityReplyV1:
     val opened = host_identity_store_open_v1(options["--store-root"])
     if not opened.ready or opened.owner.is_none() or opened.cleanup_pending or opened.error != "":
         return host_identity_open_failure_v1(opened)
@@ -272,7 +282,7 @@ fn host_identity_stored_public_command_v1(options: Dict<text, text>, registratio
         return host_identity_finish_v1(fields, 0, owner)
     host_identity_finish_v1(host_identity_public_fields_v1(public_key, "public-key-inspected"), 0, owner)
 
-fn host_identity_pin_command_v1(options: Dict<text, text>, candidate: HostPublicKeyV1) -> OrchestratorValidationReplyV1:
+fn host_identity_pin_command_v1(options: Dict<text, text>, candidate: HostPublicKeyV1) -> HostIdentityReplyV1:
     val opened = host_identity_store_open_v1(options["--store-root"])
     if not opened.ready or opened.owner.is_none() or opened.cleanup_pending or opened.error != "":
         return host_identity_open_failure_v1(opened)
@@ -344,7 +354,7 @@ pub fn host_identity_public_file_v1(path: text) -> Result<HostPublicKeyV1, text>
 # Remote public bytes use the same expected-fingerprint and immutable-store
 # path as an offline pin. The request never chooses a private filesystem path.
 pub fn host_identity_pin_received_v1(root: text, trust_ref: text, server: text,
-        public_source: text, expected_fingerprint: text) -> OrchestratorValidationReplyV1:
+        public_source: text, expected_fingerprint: text) -> HostIdentityReplyV1:
     if not server_name_valid_v1(server): return host_identity_failure_v1("host-identity-server-name", 2)
     match host_identity_reference_check_v1("secret://pin-validation", trust_ref):
         case Err(_): return host_identity_failure_v1("host-identity-trust-reference", 2)
@@ -360,7 +370,7 @@ pub fn host_identity_pin_received_v1(root: text, trust_ref: text, server: text,
 
 # args begins with key-generate, key-public, key-inspect, key-pin or
 # key-registration; the parent CLI owns namespace routing.
-pub fn host_identity_command_v1(args: [text]) -> OrchestratorValidationReplyV1:
+pub fn host_identity_command_v1(args: [text]) -> HostIdentityReplyV1:
     if args.len() > 0 and args[0] == "key-generate":
         val generation = match host_identity_generate_arguments_v1(args):
             case Err(reason): return host_identity_failure_v1(reason, 2)
@@ -426,5 +436,5 @@ export host_identity_command_v1, host_identity_registration_v1
 export host_identity_reply_v1, host_identity_failure_v1, host_identity_finish_v1
 export host_identity_store_error_v1, host_identity_open_failure_v1
 export host_identity_public_file_v1, host_identity_pin_received_v1
-export HostIdentityProjectionReceiptV1, host_identity_projection_receipt_v1
+export HostIdentityReplyV1, HostIdentityProjectionReceiptV1, host_identity_projection_receipt_v1
 export host_identity_generate_arguments_v1

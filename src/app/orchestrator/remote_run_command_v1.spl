@@ -10,7 +10,7 @@ use app.orchestrator.remote_run_author_v1.{RemoteRunSpecV1, RemoteRunHostInputsV
     remote_run_spec_decode_v1, remote_run_host_inputs_decode_v1, remote_run_author_v1}
 use app.orchestrator.controller_authority_issue_v1.{ControllerIssuedAuthorityV1, controller_authority_issue_v1,
     controller_authority_store_reader_v1}
-use app.orchestrator.validation.OrchestratorValidationReplyV1
+use app.orchestrator.owned_reply_v1.OrchestratorOwnedReplyV1
 use std.nogc_sync_mut.sosix.host.{file_read_regular_no_follow_bounded, file_is_regular_no_follow}
 use std.nogc_sync_mut.sosix.host.file_read_bytes_result
 use std.nogc_sync_mut.orchestration.controller_local_root_v3.{ControllerLocalRootV3, controller_local_root_open_v3}
@@ -162,7 +162,7 @@ fn remote_run_issue_v1(context: ControllerDispatchContextV1, key_store: text, ap
     controller_authority_issue_v1(context, controller_authority_store_reader_v1(key_store), context.config.controller_id,
         approver, grant, request, requested, grant.expires_at, now)
 
-fn remote_run_reply_v1(outcome: RemoteRunOutcomeV1, cleanup_pending: bool) -> OrchestratorValidationReplyV1:
+fn remote_run_reply_v1(outcome: RemoteRunOutcomeV1, cleanup_pending: bool) -> OrchestratorOwnedReplyV1:
     var detail = outcome.detail
     val line = detail.index_of("\n")
     if line >= 0: detail = detail.substring(0, line)
@@ -177,13 +177,13 @@ fn remote_run_reply_v1(outcome: RemoteRunOutcomeV1, cleanup_pending: bool) -> Or
         "state": SdnValue.String(outcome.state), "operationId": SdnValue.String(outcome.operation_id),
         "digest": SdnValue.String(outcome.digest), "detail": SdnValue.String(detail), "settled": SdnValue.String(outcome.settled),
         "cleanupPending": SdnValue.Bool(cleanup_pending)}
-    OrchestratorValidationReplyV1(exit_code: outcome.exit_code, output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
+    OrchestratorOwnedReplyV1(exit_code: outcome.exit_code, output: sdn_encode_canonical(SdnValue.Dict(fields)) + "\n")
 
-fn remote_run_refusal_v1(exit_code: i64, code: text) -> OrchestratorValidationReplyV1:
+fn remote_run_refusal_v1(exit_code: i64, code: text) -> OrchestratorOwnedReplyV1:
     remote_run_reply_v1(RemoteRunOutcomeV1(exit_code: exit_code, state: "refused", operation_id: "", digest: "", detail: code), false)
 
 # A refusal after the controller root opened hands the root to the caller for cleanup (never leaked).
-fn remote_run_refusal_root_v1(code: text, root: ControllerLocalRootV3) -> OrchestratorValidationReplyV1:
+fn remote_run_refusal_root_v1(code: text, root: ControllerLocalRootV3) -> OrchestratorOwnedReplyV1:
     var reply = remote_run_refusal_v1(1, code)
     reply.controller_root_cleanup = Some(root)
     reply
@@ -237,7 +237,7 @@ fn remote_run_link_v1(box: RemoteRunBoxV1, root: ControllerLocalRootV3, operatio
         pause_fn)
 
 # Local cleanup only: closing never sends another Host request and never re-executes.
-fn remote_run_finish_v1(box: RemoteRunBoxV1, outcome: RemoteRunOutcomeV1) -> OrchestratorValidationReplyV1:
+fn remote_run_finish_v1(box: RemoteRunBoxV1, outcome: RemoteRunOutcomeV1) -> OrchestratorOwnedReplyV1:
     var cleanup_pending = false
     var close_steps = 0
     while box.owner.is_some() and close_steps < 64:
@@ -260,7 +260,7 @@ fn remote_run_facts_v1(context: ControllerDispatchContextV1, grant_id: text, ttl
 # key store, approver or grant: a resume issues nothing and sends only collect/output frames (remote_run_resume_v1).
 val REMOTE_RUN_RESUME_OPTIONS_V1 = ["--dispatch-root", "--config-digest", "--spec", "--out"]
 
-fn remote_run_resume_command_v1(args: [text]) -> OrchestratorValidationReplyV1:
+fn remote_run_resume_command_v1(args: [text]) -> OrchestratorOwnedReplyV1:
     if args.len() != 2 + 2 * REMOTE_RUN_RESUME_OPTIONS_V1.len(): return remote_run_refusal_v1(2, "remote-run-usage")
     var options: Dict<text, text> = {}
     var index = 2
@@ -290,7 +290,7 @@ fn remote_run_resume_command_v1(args: [text]) -> OrchestratorValidationReplyV1:
         remote_run_facts_v1(context, "", 0, options["--out"]), remote_run_link_v1(box, root, operation_id))
     remote_run_finish_v1(box, outcome)
 
-pub fn remote_run_command_v1(args: [text]) -> OrchestratorValidationReplyV1:
+pub fn remote_run_command_v1(args: [text]) -> OrchestratorOwnedReplyV1:
     if args.len() > 1 and args[1] == "resume": return remote_run_resume_command_v1(args)
     if args.len() > 1 and args[1] == "abandon": return remote_run_abandon_command_v1(args)
     val parsed = remote_run_options_v1(args)
