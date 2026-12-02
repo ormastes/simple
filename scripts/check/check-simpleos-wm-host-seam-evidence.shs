@@ -96,12 +96,40 @@ grep -q 'wm_host_2d_for_backed' "$SEAM_PATH" || fail_now "seam-missing-wm_host_2
 grep -q 'ps2_event_source_init' "$BACKEND_PATH" || fail_now "backend-missing-ps2-init"
 
 OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
-OVMF_VARS_SRC="${OVMF_VARS_SRC:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
+OVMF_VARS_SRC="${OVMF_VARS_SRC:-${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}}"
+_QEMU_ROOT_DEFAULT="${QEMU_ROOT:-${HOME:-}/.cache/simple/storage/toolchains/qemu/root}"
+if [ -n "$_QEMU_ROOT_DEFAULT" ] && [ ! -f "$OVMF_CODE" ] && [ -f "$_QEMU_ROOT_DEFAULT/usr/share/OVMF/OVMF_CODE_4M.fd" ]; then
+    OVMF_CODE="$_QEMU_ROOT_DEFAULT/usr/share/OVMF/OVMF_CODE_4M.fd"
+fi
+if [ -n "$_QEMU_ROOT_DEFAULT" ] && [ ! -f "$OVMF_VARS_SRC" ] && [ -f "$_QEMU_ROOT_DEFAULT/usr/share/OVMF/OVMF_VARS_4M.fd" ]; then
+    OVMF_VARS_SRC="$_QEMU_ROOT_DEFAULT/usr/share/OVMF/OVMF_VARS_4M.fd"
+fi
+if [ -z "${QEMU_MODULE_DIR:-}" ] && [ -n "$_QEMU_ROOT_DEFAULT" ]; then
+    _qemu_resolved="$(command -v "$QEMU_BIN" 2>/dev/null || true)"
+    _qemu_parent="$(dirname -- "$_QEMU_ROOT_DEFAULT")"
+    case "$_qemu_resolved" in
+        "$_QEMU_ROOT_DEFAULT"/*|"$_qemu_parent"/bin/*)
+            case "$(uname -m 2>/dev/null || true)" in
+                aarch64|arm64) _qmd="$_QEMU_ROOT_DEFAULT/usr/lib/aarch64-linux-gnu/qemu" ;;
+                x86_64|amd64)  _qmd="$_QEMU_ROOT_DEFAULT/usr/lib/x86_64-linux-gnu/qemu" ;;
+                *)             _qmd="" ;;
+            esac
+            if [ -n "$_qmd" ] && [ -d "$_qmd" ]; then
+                QEMU_MODULE_DIR="$_qmd"
+                export QEMU_MODULE_DIR
+            fi
+            ;;
+    esac
+fi
 [ -f "$OVMF_CODE" ] || fail_now "ovmf-code-missing"
 [ -f "$OVMF_VARS_SRC" ] || fail_now "ovmf-vars-missing"
 
 objcopy_prefix() {
-    for prefix in /usr/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin /usr/lib/llvm-18/bin /opt/homebrew/opt/llvm/bin; do
+    if command -v llvm-objcopy >/dev/null 2>&1; then
+        dirname -- "$(command -v llvm-objcopy)"
+        return 0
+    fi
+    for prefix in /usr/bin /usr/lib/llvm-23/bin /usr/lib/llvm-20/bin /usr/lib/llvm-19/bin /usr/lib/llvm-18/bin /opt/homebrew/opt/llvm/bin; do
         if [ -x "$prefix/llvm-objcopy" ]; then
             printf '%s\n' "$prefix"
             return 0
@@ -174,6 +202,9 @@ set timeout=0
 set default=0
 insmod multiboot
 insmod normal
+insmod efi_gop
+insmod all_video
+set gfxpayload=text
 menuentry "SimpleOS WM host-seam evidence (UEFI/multiboot)" {
     echo "[grub-uefi] multiboot loading /boot/kernel.elf ..."
     multiboot /boot/kernel.elf
@@ -183,7 +214,7 @@ CFG
 grub-mkstandalone \
     --format=x86_64-efi \
     --output="$ESP/EFI/BOOT/BOOTX64.EFI" \
-    --modules="multiboot normal echo part_gpt fat" \
+    --modules="multiboot normal echo part_gpt fat efi_gop efi_uga all_video gfxterm video_bochs video_fb" \
     "boot/grub/grub.cfg=$UEFI_BUILD/grub.cfg" \
     "boot/kernel.elf=$KERNEL_PATH" >"$BUILD_DIR/grub.log" 2>&1 \
     || fail_now "grub-mkstandalone-failed"
