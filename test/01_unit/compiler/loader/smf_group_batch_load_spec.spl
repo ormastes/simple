@@ -124,6 +124,45 @@ fn batch_test_write_rodata_anchor(path: text) -> bool:
         return false
     file_write_bytes(path, batch_test_bytes(image.unwrap()))
 
+fn batch_test_write_mixed_relocation_sections(path: text) -> bool:
+    var writer = SmfWriter.create_target(batch_test_host_platform(), Arch.X86_64)
+    writer.add_code_section(".text", [0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0])
+    writer.add_data_section(".data", [0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0], DataSectionKind.Mutable)
+    writer.add_data_section(".rodata", [0, 0, 0, 0, 0, 0, 0, 0],
+        DataSectionKind.ReadOnly)
+    writer.add_symbol(batch_test_symbol("batch_mixed_first", true))
+    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_second",
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Function,
+        section_index: 0, value: 8, size: 8, layout_phase: 0,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_data",
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Object,
+        section_index: 1, value: 0, size: 16, layout_phase: 0,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_symbol(SmfWriterSymbol(name: "batch_mixed_rodata",
+        binding: SmfWriterSymbolBinding.Global,
+        sym_type: SmfWriterSymbolType.Object,
+        section_index: 2, value: 0, size: 8, layout_phase: 0,
+        is_event_loop_anchor: false, layout_pinned: false))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 2,
+        reloc_type: RelocationType.Abs64, addend: 0))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 1,
+        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
+    writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
+        reloc_type: RelocationType.Abs64, addend: 0))
+    writer.add_relocation(SmfRelocation(offset: 0, symbol_index: 0,
+        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 2))
+    writer.add_relocation(SmfRelocation(offset: 8, symbol_index: 3,
+        reloc_type: RelocationType.Abs64, addend: 0, source_section_index: 1))
+    val image = writer.write()
+    if image.is_err():
+        return false
+    file_write_bytes(path, batch_test_bytes(image.unwrap()))
+
 fn batch_test_write_v11_data(path: text) -> bool:
     var writer = SmfWriter.create_target(batch_test_host_platform(),
         Arch.X86_64)
@@ -276,6 +315,25 @@ describe "native group batch loader":
         expect(native_mmap_read_bytes(fn_addr, 0, 8)).to_equal(batch_test_le(ro_addr))
         expect(native_mmap_read_bytes(ro_addr, 0, 8)).to_equal(batch_test_le(fn_addr))
         expect(loader.native_group_data_sections[path][0].readonly).to_equal(true)
+        moduleloader_unload(loader, path)
+
+    it "applies admitted relocation buckets to each function and data section":
+        step("Build one image with interleaved Code, Data and RoData relocations")
+        val _ = mkdir_p("build/test")
+        val path = "build/test/native_group_batch_mixed_relocations.smf"
+        expect(batch_test_write_mixed_relocation_sections(path)).to_equal(true)
+        var loader = lazymoduleloader_with_defaults()
+        expect(moduleloader_load_native_batch_v1(loader, [path], 1).is_ok()).to_equal(true)
+        step("Check both function-local offsets and all section-local data patches")
+        val first = loader.modules[path].symbols["batch_mixed_first"].address
+        val second = loader.modules[path].symbols["batch_mixed_second"].address
+        val data = loader.modules[path].symbols["batch_mixed_data"].address
+        val rodata = loader.modules[path].symbols["batch_mixed_rodata"].address
+        expect(native_mmap_read_bytes(first, 0, 8)).to_equal(batch_test_le(data))
+        expect(native_mmap_read_bytes(second, 0, 8)).to_equal(batch_test_le(rodata))
+        expect(native_mmap_read_bytes(data, 0, 8)).to_equal(batch_test_le(second))
+        expect(native_mmap_read_bytes(data, 8, 8)).to_equal(batch_test_le(rodata))
+        expect(native_mmap_read_bytes(rodata, 0, 8)).to_equal(batch_test_le(first))
         moduleloader_unload(loader, path)
 
     it "maps v1.1 Data when no data-source relocation is present":
