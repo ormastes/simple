@@ -1,0 +1,87 @@
+# Raw SFFI boundary for the host-tier SharedWmPixelBufferBackend.
+#
+# All raw pointer / bulk pixel-buffer runtime declarations are isolated here
+# with explicit @unsafe metadata and scoped `unsafe(capabilities: ...)` blocks
+# so host pixel-buffer state in `shared_wm_pixel_buffer.spl` and core-tier
+# DrawIR projection in `common.ui.window_scene_draw_ir` stay free of raw externs.
+
+@unsafe(reason: "raw heap allocation for shared WM pixel buffer; owner validates nonzero count", capabilities: [ffi, raw_ptr])
+extern fn rt_alloc(size: i64) -> i64
+@unsafe(reason: "nonnull raw store; shared pixel buffer owner validates bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_write_i32(addr: i64, offset: i64, value: i32)
+# NOTE: rt_ptr_read_i32 is NOT exported by the native runtime selection
+# (dyld abort: symbol not found '_rt_ptr_read_i32' in flat namespace);
+# only write_i32/read_i64 exist. Readback therefore uses rt_ptr_read_i64
+# low-32-bit extraction over a 4-byte-padded allocation.
+@unsafe(reason: "nonnull raw read; shared pixel buffer owner validates bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_ptr_read_i64(addr: i64, offset: i64) -> i64
+@unsafe(reason: "raw memory copy for row replication; owner validates row bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_memcpy(dst: i64, src: i64, n: i64) -> i64
+@unsafe(reason: "raw memory zeroing for pixel buffer init; owner validates byte size", capabilities: [ffi, raw_ptr])
+extern fn rt_memset(dst: i64, value: i64, n: i64) -> i64
+@unsafe(reason: "bulk one-call [u32] readback from owned pixel buffer", capabilities: [ffi, raw_ptr])
+extern fn rt_u32s_from_raw(data_ptr: i64, count: i64) -> [u32]
+@unsafe(reason: "bulk strided [u32] write into owned pixel buffer; runtime validates bounds", capabilities: [ffi, raw_ptr])
+extern fn rt_write_u32s_strided_to_raw(data_ptr: i64, capacity_bytes: i64,
+                                       destination_row_bytes: i64, source: [u32],
+                                       source_stride: i64, source_x: i64, source_y: i64,
+                                       width: i64, height: i64) -> i64
+
+@allow(primitive_api)  # reason: raw pixel buffer allocation boundary in bytes
+@always_inline
+pub fn wm_px_alloc_raw(size: i64) -> i64:
+    """Allocate `size` raw bytes for the shared WM pixel buffer."""
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_alloc(size)
+
+@allow(primitive_api)  # reason: raw 32-bit pixel store at validated byte offset
+@always_inline
+pub fn wm_px_write_i32_raw(addr: i64, offset: i64, value: i32):
+    """Store one 32-bit pixel word at `addr + offset`."""
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_write_i32(addr, offset, value)
+
+@allow(primitive_api)  # reason: raw 64-bit word read at validated byte offset for low-32 readback
+@always_inline
+pub fn wm_px_read_i64_raw(addr: i64, offset: i64) -> i64:
+    """Load one 64-bit word at `addr + offset` for low-32-bit pixel readback."""
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_ptr_read_i64(addr, offset)
+
+@allow(primitive_api)  # reason: raw byte copy for pixel row replication
+@always_inline
+pub fn wm_px_memcpy_raw(dst: i64, src: i64, n: i64) -> i64:
+    """Copy `n` bytes from `src` to `dst` inside the owned pixel buffer."""
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_memcpy(dst, src, n)
+
+@allow(primitive_api)  # reason: raw byte fill for pixel buffer initialization
+@always_inline
+pub fn wm_px_memset_raw(dst: i64, value: i64, n: i64) -> i64:
+    """Fill `n` bytes at `dst` with `value`."""
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_memset(dst, value, n)
+
+@allow(primitive_api)  # reason: bulk one-call [u32] readback from raw pixel address
+@always_inline
+pub fn wm_px_u32s_from_raw(data_ptr: i64, count: i64) -> [u32]:
+    """Read `count` little-endian u32 pixels from `data_ptr` in one runtime call."""
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_u32s_from_raw(data_ptr, count)
+
+@allow(primitive_api)  # reason: bulk strided [u32] blit into raw pixel buffer
+@always_inline
+pub fn wm_px_write_u32s_strided_to_raw(data_ptr: i64, capacity_bytes: i64,
+                                       destination_row_bytes: i64, source: [u32],
+                                       source_stride: i64, source_x: i64, source_y: i64,
+                                       width: i64, height: i64) -> i64:
+    """Copy a strided rectangular `[u32]` window into the owned raw pixel buffer."""
+    unsafe(capabilities: [ffi, raw_ptr]):
+        rt_write_u32s_strided_to_raw(
+            data_ptr, capacity_bytes, destination_row_bytes, source,
+            source_stride, source_x, source_y, width, height
+        )
+
+export wm_px_alloc_raw, wm_px_write_i32_raw, wm_px_read_i64_raw
+export wm_px_memcpy_raw, wm_px_memset_raw, wm_px_u32s_from_raw
+export wm_px_write_u32s_strided_to_raw
