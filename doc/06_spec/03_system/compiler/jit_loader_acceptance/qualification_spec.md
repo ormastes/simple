@@ -79,6 +79,6 @@ These are production-contract guardrails with explicitly synthetic comparison, t
 
 The scenarios call `perf_joint_compare_v1`, existing execution-qualification diagnostics and `verify_dynamic_composition_v1`. The [shared reader](../../../../../test/helpers/jit_loader_acceptance_v1.spl) uses production file/SDN parsing; it does not authenticate an issuer, artifact or target. Referenced retained inputs are the [historical audit](../../../../../doc/09_report/compiler/jit_loader_runtime_qualification_audit_2026-12-01.sdn) and [scope matrix](../../../../../config/compiler/jit_loader_qualification_matrix_v1.sdn).
 
-No actual Simple/Bun/HotSpot comparison, native target support, real Phase 3/4 closure, debug/release plugin installation, size/startup/RSS result or complete product-positive admission is established. Canonical TODOs 725–732 retain those missing positive gates. Neither source scenario counts nor synthetic signed-looking records can satisfy them.
+No actual Simple/Bun/HotSpot comparison, native target support, real Phase 3/4 closure, debug/release plugin installation, size/startup/RSS result or complete product-positive admission is established. Canonical TODOs 739–746 retain those missing positive gates. Neither source scenario counts nor synthetic signed-looking records can satisfy them.
 
 </details>

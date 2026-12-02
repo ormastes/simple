@@ -176,8 +176,11 @@ package and the full REQ native-completion verdict remain separate.
 Rows TODO739–TODO746 are new integration/acceptance packages. Existing numeric
 IDs, states and descriptions remain unchanged; shared implementation owners
 TODO660–TODO666 are cross-referenced rather than renumbered or marked done.
-The canonical table has eleven columns. No derived cache or digest was
-forged or regenerated, and no lifecycle reconciliation/mutation command was
-run. These planning ranges overlap under parallel work and must not be summed
+The canonical table has eleven columns. Its LF-normalized database body is
+sealed by `todo_db.xxh3_a29436bbece1239b.csm`, produced by the canonical
+`scripts/check/reseal-sdn-crc32.shs` after the final rebase. This seal checks
+byte integrity only; it does not prove native execution or task completion.
+No cache or digest was forged, and no lifecycle reconciliation/mutation
+command was run. These planning ranges overlap under parallel work and must not be summed
 into a release promise. Closure requires the named acceptance evidence and
 an explicit owning lifecycle decision.
