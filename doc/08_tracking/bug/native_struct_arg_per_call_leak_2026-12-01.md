@@ -4,8 +4,10 @@
 - **Severity:** P2 (unbounded RSS growth in hot loops; no wrong values)
 - **Status:** partially fixed (2026-12-01, Lane M): read-only leaf callees
   no longer copy; on the seed, a copy whose parameter does not escape is
-  freed on every return. The pure-Simple twin still leaks for non-leaf
-  callees (see "Remaining" below). Worked around in the spl fp memo (#13234).
+  freed on every return. 2026-12-02 (Lane Y): the pure-Simple twin frees that
+  copy too, on the AOT LLVM lane only. Returned structs the caller drops
+  (#13447) are still seed-only (see "Remaining"). Worked around in the spl fp
+  memo (#13234).
 - **Observed:** 2026-12-01, Linux aarch64, perf wave Lane G
 - **Binary:** pure-Simple Stage 2 `da29f6b234079e53` (release/1.0.0
   `e31b8472cb2`), `native-build --mode one-binary --runtime-bundle
@@ -452,9 +454,73 @@ Pure-Simple twin (NOT implemented; needs Stage 2):
   `_MirLoweringExpr/expr_dispatch.spl:3708`.
 - the release calls the same C `rt_enum_release_fresh`.
 
+## Fix (2026-12-02, Lane Y): twin frees a non-escaping copy on exit
+
+Port of the seed's #13383 to the pure-Simple compiler (what Stage 2 and the
+self-hosted binary use).
+
+- Escape scan: `struct_param_copy_escapes_v1`
+  (`src/compiler/50.mir/_MirLowering/function_lowering.spl`). It keeps the seed's rule:
+  the copy may be freed only when every mention of the parameter is the root
+  of a pure `Field` chain. It walks the generated `hir_children_of`, so a bare
+  mention anywhere (returned, bound, passed, receiver, array element, `for`
+  iterable, struct literal field, named argument, interpolation) is an escape.
+  It fails closed in three more cases: any `Await`, `Yield`, `CustomBlock` or
+  `InlineAsm*`; a lambda that captures or mentions the parameter; and any
+  mention under `Cast`, `As`, `ConvertCall`, `With`, `UnsafeBlock`,
+  `Comprehension` or `HostGpuLane`. HIR symbols are unique, so the seed's
+  shadowing checks (`Let`/`For` rebinding the parameter's index) have no twin.
+  The free is also skipped for `async` functions and GPU kernels.
+- Free: `emit_param_copy_frees_v1` (`MirLowering`), run after the tail
+  return and before `end_function`. It rewrites every block whose terminator
+  is `Ret`, so early returns and every tail form are covered without the
+  per-exit hooks the record's trap 1 describes (only 7 of 15
+  `terminate_return` sites call `emit_pending_resource_drops`). Lifted lambdas
+  are lowered in a copied `MirLowering` and finish their own `MirFunction`, so
+  the rewrite never touches them (trap 2). Each `Ret` block jumps to:
+  `if copy != incoming: rt_free((copy & ~7) as ptr)`, then the original `Ret`.
+  The `Ret` is moved by a direct terminator write
+  (`MirBuilder.set_block_terminator_v1`), not by `set_terminator`, which
+  would re-emit the `mut`-ref write-backs. Both words are bitcast to `i64` at
+  entry, right after the copy, so the guard compares exactly the incoming
+  handle and this entry's copy. `copy_struct_value_recursive` returns its
+  source for a nil or null argument, and then nothing is freed. Only the outer
+  block is freed.
+- Backend gate (trap 3): the struct `Aggregate` is an untagged `rt_alloc`
+  pointer on LLVM and `rt_alloc | 1` on the cranelift adapter. The JIT's
+  `CodegenPipeline` lane (`70.backend/codegen.spl`) puts it in a stack slot,
+  where `rt_free` would free a stack address. The seed's `(v & 7) == 1`
+  heap-tag guard would never fire on LLVM's untagged pointer, so the twin
+  guards with `copy != incoming` plus `& ~7`. The free is opt-in through
+  `MirLowering.free_param_struct_copies` (default off). The driver sets it at
+  its three `new_for_target` sites from `driver_mir_frees_param_struct_copies`
+  (`80.driver/driver_mir_target.spl`), which is true only for `aot` mode with
+  effective backend `llvm`. The call uses the C signature
+  `void rt_free(void*)`, which is the declaration the LLVM runtime prelude
+  already carries.
+
+Tests: `test/01_unit/compiler/50.mir/struct_param_copy_free_on_exit_spec.spl`
+has 5 examples: 2 frees for early return plus tail, 1 for a field-mutating
+callee, 1 for a method on a field, 0 when the lowering is not opted in, and
+11 escaping shapes with 0 frees. Red first: before the field existed every
+example failed on the unknown field. With the field and no pass, the 3
+positive examples failed (`expected 0 to equal 2/1/1`). Sabotage: forcing the
+escape scan to "no escape" fails the escaping-shapes example. The existing
+`struct_param_read_only_leaf_elision_spec.spl` stays 4/4. An LLVM IR probe
+(`MirToLlvm.translate_module` on the lowered module) emits 3
+`call void @rt_free(ptr ...)` and passes `opt -passes=verify`, both alone and
+with the runtime prelude's `declare void @rt_free(ptr)`.
+
 ## Remaining
 
-- **Twin (pure-Simple) does not free the copy yet.** The non-leaf site-J copy
+- **Twin free-on-exit is AOT-LLVM only** (Lane Y, above). The cranelift
+  adapter's heap-tagged aggregate would accept the same free, but its route
+  from the driver was not traced, so it stays off. The JIT `CodegenPipeline`
+  lane's struct aggregate is an 8-byte stack slot for every struct, which is
+  wrong independently of this leak.
+- **Twin does not free a returned struct the caller drops (#13447).** The
+  caller sites are listed under "Pure-Simple twin" in the Lane T section.
+- (Historical, before Lane Y) **Twin (pure-Simple) did not free the copy.** The non-leaf site-J copy
   is the `copy_struct_value_recursive` call at
   `src/compiler/50.mir/_MirLowering/function_lowering.spl:1282`. It is not
   mirrored for two reasons:

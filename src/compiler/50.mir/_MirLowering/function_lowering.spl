@@ -242,6 +242,66 @@ fn struct_param_pure_read_method_v1(receiver: HirExpr, method: text) -> bool:
         case _: false
     builtin_receiver and (method == "len" or method == "byte_len" or method == "is_empty" or method == "starts_with" or method == "ends_with" or method == "contains" or method == "index_of")
 
+fn struct_param_copy_escapes_v1(body: HirBlock, param_id: i64) -> bool:
+    """Site-J free-on-exit gate, twin of the seed's struct_param_copy_escapes
+    (mir/lower/array_move.rs). False only when every mention of the parameter
+    is the root of a pure Field chain: a field read hands out an inner word
+    (text, array, nested block), never the copy's outer block. A bare mention
+    (returned, bound, passed, receiver, element, interpolated), any mention
+    under a lambda, cast or block form whose children are not all walked, and
+    any suspension point keep the copy alive (fail closed)."""
+    var work: [HirNode] = hir_children_of_block(body)
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        var descend = true
+        match node:
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if symbol.id == param_id:
+                            return true
+                    case HirExprKind.Field(base, _, _):
+                        if struct_param_field_chain_root_v1(base) == param_id:
+                            descend = false
+                    case HirExprKind.Await(_) | HirExprKind.Yield(_) | HirExprKind.CustomBlock(_, _) | HirExprKind.InlineAsm(_) | HirExprKind.InlineAsmMatch(_):
+                        return true
+                    case HirExprKind.Lambda(_, _, captures):
+                        for captured in captures:
+                            if captured.id == param_id:
+                                return true
+                        if struct_param_mentioned_v1(node, param_id):
+                            return true
+                    case HirExprKind.Cast(_, _) | HirExprKind.As(_, _) | HirExprKind.ConvertCall(_, _) | HirExprKind.With(_, _) | HirExprKind.UnsafeBlock(_) | HirExprKind.Comprehension(_, _, _) | HirExprKind.HostGpuLane(_, _, _, _):
+                        if struct_param_mentioned_v1(node, param_id):
+                            return true
+                    case _: ()
+            case _: ()
+        if descend:
+            for child in hir_children_of(node):
+                work = work.push(child)
+    false
+
+fn struct_param_mentioned_v1(root: HirNode, param_id: i64) -> bool:
+    """Any Var/NamedVar of the parameter anywhere under `root`."""
+    var work: [HirNode] = [root]
+    var index = 0
+    while index < work.len():
+        val node: HirNode = work[index]
+        index = index + 1
+        match node:
+            case HirNode.Expr(expr):
+                match expr.kind:
+                    case HirExprKind.Var(symbol) | HirExprKind.NamedVar(symbol, _):
+                        if symbol.id == param_id:
+                            return true
+                    case _: ()
+            case _: ()
+        for child in hir_children_of(node):
+            work = work.push(child)
+    false
+
 # Cached two-sided HirType transport probe. Default OFF; the dedicated gate
 # avoids enabling the broad MIR trace that previously generated enough output
 # to make the diagnostic run memory-bound.
@@ -995,6 +1055,8 @@ impl MirLowering:
         # plus signature parameters. Derive the argument-ID offset from that
         # structure; bootstrap has offset 0, normal lowering has offset 1.
         val parameter_local_offset = self.builder.locals.len() - signature.params.len()
+        var freed_copy_incoming_words: [LocalId] = []
+        var freed_copy_words: [LocalId] = []
         if trace_enabled:
             print "[mir-lower] lower_function:param-map-start {fn_.name} count={fn_.params.len()}"
         while pli < fn_.params.len():
@@ -1284,6 +1346,15 @@ impl MirLowering:
                         # taken the direct binding branch above.
                         val copy_local = self.copy_struct_value_recursive(local, parameter_type_name, type_symbol, [parameter_type_name])
                         self.bind_local(param_symbol_id, copy_local)
+                        # Free on exit (emit_param_copy_frees_v1) when only
+                        # field chains mention the parameter. Words are taken
+                        # here, before the body, so the frees compare exactly
+                        # the incoming handle and the copy this entry made.
+                        if self.free_param_struct_copies and not is_gpu_kernel and not fn_.is_async and not struct_param_copy_escapes_v1(fn_.body, param_symbol_id):
+                            var word_bldr = self.builder
+                            freed_copy_incoming_words.push(word_bldr.emit_bitcast(mir_operand_copy(local), MirType.i64()))
+                            freed_copy_words.push(word_bldr.emit_bitcast(mir_operand_copy(copy_local), MirType.i64()))
+                            self.builder = word_bldr
                 case _:
                     ()
             pli = pli + 1
@@ -1529,6 +1600,8 @@ impl MirLowering:
                 bldr2 = self.builder
                 bldr2.terminate_return(None)
         self.builder = bldr2
+        if freed_copy_words.len() > 0:
+            self.emit_param_copy_frees_v1(freed_copy_incoming_words, freed_copy_words)
 
         var bldr3 = self.builder
         if bootstrap_trace:
@@ -1625,6 +1698,57 @@ impl MirLowering:
                     case _: self.type_payload_decode_failed("HirTypeKind.Slice", param.span)
             return MirType.ptr(self.lower_type(element), param.is_mutable)
         self.lower_type(param.type_)
+
+    me emit_param_copy_frees_v1(incoming_words: [LocalId], copy_words: [LocalId]):
+        """Site-J free-on-exit, twin of the seed's emit_param_copy_frees
+        (lowering_core.rs). Rewrites every block whose terminator is Ret, so
+        early returns and every tail form are covered without per-exit hooks;
+        lifted lambdas end in their own MirFunction and are not touched. Per
+        listed copy: `if copy != incoming: rt_free(copy & ~7)` (an untagged
+        LLVM pointer is unchanged by the mask), then the original Ret. The Ret
+        moves by direct terminator write: set_terminator would re-emit the
+        mut-ref write-backs. Only the outer block is freed; a field read may
+        have handed out a nested one."""
+        var b = self.builder
+        if b.loop_view_capture_v1.? or b.unwind_target.?:
+            return
+        var ret_ids: [i64] = []
+        for block in b.blocks:
+            match block.terminator:
+                case MirTerminator.Ret(_):
+                    ret_ids.push(block.id.id)
+                case _: ()
+        # `void rt_free(void*)`: the same (ptr) signature the C runtime and
+        # the LLVM runtime-declaration prelude use, so no declaration clashes.
+        val free_pointer_type = MirType.ptr(MirType(kind: MirTypeKind.I8), false)
+        val free_type = MirType(kind: MirTypeKind.FuncPtr(MirSignature(
+            params: [free_pointer_type], return_type: MirType.unit(), is_variadic: false, params_known: true)))
+        for ret_id in ret_ids:
+            var ret_term = MirTerminator.Unreachable
+            for block in b.blocks:
+                if block.id.id == ret_id:
+                    ret_term = block.terminator
+            var tail_id = ret_id
+            var ci = 0
+            while ci < copy_words.len():
+                val check_block = b.new_block(Some("param_copy_free_check"))
+                val free_block = b.new_block(Some("param_copy_free"))
+                val done_block = b.new_block(Some("param_copy_free_done"))
+                b.set_block_terminator_v1(tail_id, MirTerminator.Goto(check_block))
+                b.switch_to_block(check_block)
+                val distinct = b.emit_binop(MirBinOp.Ne, mir_operand_copy(copy_words[ci]), mir_operand_copy(incoming_words[ci]), MirType.bool())
+                b.terminate_if(mir_operand_copy(distinct), free_block, done_block)
+                b.switch_to_block(free_block)
+                val untag_mask = b.emit_const_int(-8)
+                val untagged = b.emit_binop(MirBinOp.BitAnd, mir_operand_copy(copy_words[ci]), mir_operand_copy(untag_mask), MirType.i64())
+                val free_fn = MirOperand(kind: MirOperandKind.Const(MirConstValue.Str("rt_free"), free_type), call_origin: MirCallOrigin.Runtime)
+                val untagged_pointer = b.emit_cast(mir_operand_copy(untagged), free_pointer_type)
+                _ = b.emit_call(free_fn, [mir_operand_copy(untagged_pointer)], MirType.unit())
+                b.terminate_goto(done_block)
+                tail_id = done_block.id
+                ci = ci + 1
+            b.set_block_terminator_v1(tail_id, ret_term)
+        self.builder = b
 
     fn apply_function_attr_to_mir(fn_result: MirFunction, fa: FunctionAttr) -> MirFunction:
         var result = fn_result
