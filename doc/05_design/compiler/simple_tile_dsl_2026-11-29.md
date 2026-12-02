@@ -1,4 +1,6 @@
-# Simple Tile DSL
+# STile (Simple Tile)
+
+> Formerly "Simple Tile DSL".
 
 ## Backend-independent language design, architecture, and implementation plan
 
@@ -8,7 +10,7 @@
 **Inspected baseline:** `main` at `e4ce64e689f8aae27769f7ee730befa1664bdb0a` (revision 1.0). **Fable revision 1.2 baseline:** `origin/release/1.0.0` at `474cfd38818` (2026-11-30); every "already implemented" statement in §24 and in the companion plan refers to that commit, not to the 1.0 pin.  
 **Status:** Consolidated proposal grounded in a read-only source and official-documentation review. No Simple implementation was changed. No proposed example was compiled, and no GPU performance measurement was run.
 
-> **Fable revision 1.2 (2026-11-30).** Sections 1–22 are the owner's text; §23 is revision 1.1. Revision 1.2 changes no central decision. It (a) repairs the 17 code fences that had been landed as `~~` and did not render, (b) adds dated `**Fable revision 1.2**` callouts where the 1.0 pin is stale against `release/1.0.0`, and (c) adds §24 with the done/partial/missing reconciliation. The phased delivery, lane split, and reconciliation table live in the companion plan: [Simple Tile DSL implementation plan](../../03_plan/compiler/tile_dsl/simple_tile_dsl_implementation_plan_2026-11-30.md). Glossary: [`doc/glossary.md` § Simple Tile DSL](../../glossary.md#simple-tile-dsl).
+> **Fable revision 1.2 (2026-11-30).** Sections 1–22 are the owner's text; §23 is revision 1.1. Revision 1.2 changes no central decision. It (a) repairs the 17 code fences that had been landed as `~~` and did not render, (b) adds dated `**Fable revision 1.2**` callouts where the 1.0 pin is stale against `release/1.0.0`, and (c) adds §24 with the done/partial/missing reconciliation. The phased delivery, lane split, and reconciliation table live in the companion plan: [STile implementation plan](../../03_plan/compiler/tile_dsl/simple_tile_dsl_implementation_plan_2026-11-30.md). Glossary: [`doc/glossary.md` § STile (Simple Tile)](../../glossary.md#stile-simple-tile).
 
 **Central decision:** Keep one concise, typed tile API. Infer ordinary details; permit local, explicit refinements when necessary. Keep backend selection, target ISA, vendor toolchains, and deployment policy outside application/kernel `.spl` source.
 
@@ -131,7 +133,7 @@ Evidence: [R02]–[R11]. These are source/design observations, not successful co
 | CUTLASS C++ device GEMM / compiled-kernel library interface | Configure and launch an existing GEMM/operator family. | Standard supported operations can have a short call site. | Operation types, layout, shapes, schedules, epilogues, and other supported template/builder options. |
 | CuTe C++ / CuTe Python DSL | Compose and author lower-level CUDA kernels. | Python removes much template spelling, but expert kernels still expose machinery. | Layout algebra, operand partitions, copy/MMA atoms, work decomposition, and pipelines. |
 | TileLang | Author algorithms over tiles using Python-based syntax. | Regular tiled loops and common pipelines can be compact. | Memory placement, layouts, loop/pipeline annotations, and lower-level operations where supported. |
-| Proposed Simple tile DSL | Start with semantic operations and refine the same typed operations. | Ordinary GEMM and fusion need little compulsory scheduling code. | Tile sizes, memory scope, layouts, ownership maps, scheduling, numerics, and explicit device operations. |
+| Proposed STile | Start with semantic operations and refine the same typed operations. | Ordinary GEMM and fusion need little compulsory scheduling code. | Tile sizes, memory scope, layouts, ownership maps, scheduling, numerics, and explicit device operations. |
 
 CUTLASS's configured operator use can indeed look simpler than writing an explicit TileLang kernel. That is a valid observation, not a contradiction. The fair comparison for **custom kernel authoring** is TileLang against CuTe or lower-level CUTLASS components. [E01][E02][E03]
 
@@ -1825,7 +1827,7 @@ This document contains:
 
 It does **not** contain:
 
-- Implemented Simple tile DSL changes.
+- Implemented STile changes.
 - Executed parser/compiler/device tests for the proposed examples.
 - Measured speedups or code-size ratios.
 - Proof that every upstream operation is portable.

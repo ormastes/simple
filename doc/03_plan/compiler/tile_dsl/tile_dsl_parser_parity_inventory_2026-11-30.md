@@ -1,4 +1,4 @@
-# Tile DSL parser parity inventory (TL0-E)
+# STile (Simple Tile) parser parity inventory (TL0-E)
 
 Lane TL0-E of `simple_tile_dsl_implementation_plan_2026-11-30.md`. Doc only.
 Source of examples: `doc/05_design/compiler/simple_tile_dsl_2026-11-29.md` section 5.

@@ -1,10 +1,10 @@
-# DataFrame and Tile DSL delivery and qualification
+# DataFrame and STile (Simple Tile) delivery and qualification
 
 **Date:** 2026-11-29  
 **Release baseline:** `release/1.0.0` at `f9adb8aa36d`  
 **Status:** Implementation and qualification plan. Individual receipts define the evidence for each exercised case.
 
-This plan joins the [typed DataFrame design](../01_research/compiler/collection_planner/simple_typed_dataframe_collections_query_optimizer_2026-09-16.md), [Tile DSL design](../05_design/compiler/simple_tile_dsl_2026-11-29.md) and [Processing Execution V1 architecture](../04_architecture/compiler/dataframe_tile_processing_contract.md). The saved reports retain their original research dates and baseline observations.
+This plan joins the [typed DataFrame design](../01_research/compiler/collection_planner/simple_typed_dataframe_collections_query_optimizer_2026-09-16.md), [STile (Simple Tile) design](../05_design/compiler/simple_tile_dsl_2026-11-29.md) and [Processing Execution V1 architecture](../04_architecture/compiler/dataframe_tile_processing_contract.md). The saved reports retain their original research dates and baseline observations.
 
 ## Scope and completion
 

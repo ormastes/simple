@@ -1,6 +1,6 @@
 # Simple — Slim Frontend, Extensible Backends and Verification-Native Architecture
 **Consolidated architecture, design and implementation plan** | 2026-11-30 | Status: proposed for review
-**Scope:** Compiler, interpreter, loader, backend SDK, Simple Tile, TLA+, MDSOC+, SSpec, SDoctest, build runner, LSP/MCP, Caret, and verification policy. This document supersedes the *proposals* in the preceding conversation on backend extensions and deterministic architecture; it does not supersede accepted repository ADRs until reviewed.
+**Scope:** Compiler, interpreter, loader, backend SDK, STile (Simple Tile), TLA+, MDSOC+, SSpec, SDoctest, build runner, LSP/MCP, Caret, and verification policy. This document supersedes the *proposals* in the preceding conversation on backend extensions and deterministic architecture; it does not supersede accepted repository ADRs until reviewed.
 
 ## 1. Executive decision
 
@@ -11,7 +11,7 @@ The design has five mandatory properties:
 1. Adding a backend, backend-only attribute, intrinsic or optimization does not require rebuilding the frontend executable if the existing extension contract is expressive enough.
 2. Missing attributes, unsupported operations, unresolved intrinsic implementations, incompatible ABIs and missing backend packages are discovered as early as their dependencies permit; never silently generate invalid code.
 3. Ordinary non-domain compilation does not load domain plugins, allocate domain metadata on every node, or execute verifier callbacks per node.
-4. Simple Tile supports direct CUDA Tile IR, CUDA Tile C++, portable tile algorithms, and explicit hardware-specific operations. TileLang is one adapter, not the definition of Simple Tile.
+4. STile supports direct CUDA Tile IR, CUDA Tile C++, portable tile algorithms, and explicit hardware-specific operations. TileLang is one adapter, not the definition of STile.
 
 5. TLA+ is an independently installable formal verification provider, with a Simple model DSL, implementation trace validation, counterexamples converted to SSpec and architecture decisions bound to verification evidence.
 

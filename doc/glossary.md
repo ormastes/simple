@@ -292,7 +292,9 @@ Simple uses two codegen backends:
 - LLVM: release/native-focused builds.
 - Cranelift: fast debug/dev path.
 
-## Simple Tile DSL
+## STile (Simple Tile)
+
+Formerly 'Simple Tile DSL'.
 The backend-independent tile-programming surface of Simple: ordinary `@simd`
 functions, calls, and named arguments over typed tensor views; no tile-specific
 keyword, no backend name in `.spl` source. Design:
@@ -300,12 +302,12 @@ keyword, no backend name in `.spl` source. Design:
 `doc/03_plan/compiler/tile_dsl/simple_tile_dsl_implementation_plan_2026-11-30.md`.
 Terms (2026-11-30):
 
-- **Simple Tile** — one logical rectangle of an output (or operand) view that a
+- **STile tile** — one logical rectangle of an output (or operand) view that a
   cooperative worker group owns during an iteration of a tile domain. Its
   *nominal* extent is the configured tile shape; its *valid* extent is clipped to
   the view (tails).
 - **Tile domain** — the compiler-recognized cooperative iteration space formed
-  by `for t in gpu.tiles(view, shape: ...)`. Not a scalar loop: one iteration is
+  by `for t in gpu.tiles(rows, cols, tile_rows, tile_cols)`. Not a scalar loop: one iteration is
   executed by a worker group with uniform control flow, and the compiler owns
   the mapping of tiles to groups.
 - **Fragment** — `Fragment<T>` in `std.gc_async_mut.gpu.tile`: a logical local

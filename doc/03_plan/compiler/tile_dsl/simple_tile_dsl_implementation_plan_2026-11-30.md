@@ -1,10 +1,10 @@
-# Simple Tile DSL — implementation plan and lane split
+# STile (Simple Tile) — implementation plan and lane split
 
 **Date:** 2026-11-30
 **Baseline:** `origin/release/1.0.0` at `474cfd38818` (committed content only; nothing compiled or run on a device for this plan)
-**Design authority:** [Simple Tile DSL design](../../../05_design/compiler/simple_tile_dsl_2026-11-29.md) (revision 1.2; §1 decisions are binding, §23 is the shared Processing Execution V1 revision, §24 is the reconciliation summary)
-**Shared contract:** [DataFrame and Tile processing contract](../../../04_architecture/compiler/dataframe_tile_processing_contract.md) · sibling plan: [DataFrame and Tile DSL delivery](../../dataframe_tile_processing_delivery.md)
-**Glossary:** [`doc/glossary.md` § Simple Tile DSL](../../../glossary.md#simple-tile-dsl)
+**Design authority:** [STile design](../../../05_design/compiler/simple_tile_dsl_2026-11-29.md) (revision 1.2; §1 decisions are binding, §23 is the shared Processing Execution V1 revision, §24 is the reconciliation summary)
+**Shared contract:** [DataFrame and Tile processing contract](../../../04_architecture/compiler/dataframe_tile_processing_contract.md) · sibling plan: [DataFrame and STile delivery](../../dataframe_tile_processing_delivery.md)
+**Glossary:** [`doc/glossary.md` § STile (Simple Tile)](../../../glossary.md#stile-simple-tile)
 **Status:** Fable plan. It keeps the owner's central decisions (one typed tile API, backend selection outside `.spl`, extend the ProcessingIR/SOSIX owners, no second scheduler or compiler stack) and re-derives the phase status against the current branch.
 
 Related slim-frontend plan: `doc/03_plan/release/1.0.0/slim_frontend_extensible_backends_plan_2026-11-30.md` is **not on `origin/release/1.0.0`** at the baseline above; the cross-link is deferred until it lands.
