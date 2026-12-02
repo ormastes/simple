@@ -59,10 +59,27 @@ pub fn cranelift_temp_object_path(module_name: text) -> text:
     val safe_name = cranelift_sanitize_module_name(module_name)
     "{_get_temp_dir()}/simple_cranelift_{safe_name}_{getpid()}_{time_now_unix_micros()}_{_cranelift_temp_seq}.o"
 
+var _cl_trace_cached: i64 = -1
+var _cl_inst_disc_ready: bool = false
+var _cl_const_disc: i64 = 0
+var _cl_copy_disc: i64 = 0
+
+fn _cl_direct_trace_enabled() -> bool:
+    if _cl_trace_cached < 0:
+        val enabled = ((rt_env_get("SIMPLE_CRANELIFT_TRACE") ?? "") == "1") or ((rt_env_get("SIMPLE_COMPILER_TRACE") ?? "") == "1")
+        _cl_trace_cached = if enabled: 1 else: 0
+    _cl_trace_cached == 1
+
+fn _cl_ensure_inst_discs():
+    if not _cl_inst_disc_ready:
+        _cl_const_disc = rt_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
+        _cl_copy_disc = rt_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
+        _cl_inst_disc_ready = true
+
 fn cranelift_emit_and_read_object_bytes(cl_module: i64, module_name: text, log_emit: bool) -> Result<CodegenOutput, CompileError>:
     """Emit a Cranelift module to a unique temp .o path, read its bytes, and always unlink it."""
     val output_path = cranelift_temp_object_path(module_name)
-    if log_emit:
+    if log_emit and _cl_direct_trace_enabled():
         print "[cranelift-direct] emit {output_path}"
     val ok = cranelift_emit_object(cl_module, output_path)
     cranelift_free_module(cl_module)
@@ -203,16 +220,17 @@ fn cranelift_declare_and_compile_functions(cl_module: i64, module: MirModule,
     Returns the name of the function that failed, or "" when all compiled."""
     val functions = mir_module_functions_sorted(module)
     var func_handles: Dict<text, i64> = {}
+    val trace_direct = _cl_direct_trace_enabled()
     for func in functions:
         val emit_name = cl_function_emit_name(func.name)
-        if not jit:
+        if not jit and trace_direct:
             print "[cranelift-direct] declare {emit_name}"
         val sig = build_signature(func.signature, func.name == "main")
         val handle = cranelift_declare_function(cl_module, emit_name, sig, cranelift_function_linkage(func))
         func_handles[func.name] = handle
 
     for func in functions:
-        if not jit:
+        if not jit and trace_direct:
             print "[cranelift-direct] compile {func.name}"
         if not compile_function(cl_module, func, func_handles, global_handles, jit):
             return func.name
@@ -279,19 +297,23 @@ pub fn cranelift_jit_run_main(module: MirModule) -> Result<i64, text>:
 pub fn cranelift_compile_module_direct(options: BackendCompileOptions, module: MirModule,
     retained_target_triple: text? = None, retained_cpu_v2: text? = None,
     retained_features_v2: [text] = []) -> Result<CodegenOutput, CompileError>:
-    print "[cranelift-direct] start"
+    val trace_direct = _cl_direct_trace_enabled()
+    if trace_direct:
+        print "[cranelift-direct] start"
     val target_code = codegen_target_to_cl(options.target)
     if target_code < 0:
         return Err(compileerror_target_unsupported(BackendKind.Cranelift, options.target))
     val target_triple = retained_target_triple ?? backend_requested_aot_target_triple(options.target.to_text())
-    print "[cranelift-direct] target"
+    if trace_direct:
+        print "[cranelift-direct] target"
 
     val cl_module = cranelift_new_aot_for_request_v2(
         "bootstrap_main", target_triple, options, retained_cpu_v2, retained_features_v2)
     if cl_module == 0:
         return Err(compileerror_backend_error(BackendKind.Cranelift,
             "Failed to create Cranelift AOT module"))
-    print "[cranelift-direct] module"
+    if trace_direct:
+        print "[cranelift-direct] module"
 
     val global_handles = declare_module_statics(cl_module, module)
     if global_handles.has(STATICS_FAILED_KEY):
@@ -980,9 +1002,10 @@ fn cl_translate_instruction_with_promotion(
     mut dirty_scalars: Dict<i64, i64>,
     func: MirFunction
 ):
+    _cl_ensure_inst_discs()
     val inst_kind = inst.kind
-    val const_disc = rt_enum_discriminant(MirInstKind.Const(LocalId(id: 0), MirConstValue.Zero, MirType.i64()))
-    if rt_enum_discriminant(inst_kind) == const_disc:
+    val inst_disc = rt_enum_discriminant(inst_kind)
+    if inst_disc == _cl_const_disc:
         val payload = rt_enum_payload(inst_kind)
         val dest: LocalId = rt_tuple_get(payload, 0)
         val value: MirConstValue = rt_tuple_get(payload, 1)
@@ -991,8 +1014,7 @@ fn cl_translate_instruction_with_promotion(
         cl_record_local_write(ctx, dest.id, cl_val, value_map, slot_map, promoted_scalars, cross_block_scalars, dirty_scalars, func)
         return
 
-    val copy_disc = rt_enum_discriminant(MirInstKind.Copy(LocalId(id: 0), LocalId(id: 0)))
-    if rt_enum_discriminant(inst_kind) == copy_disc:
+    if inst_disc == _cl_copy_disc:
         val payload = rt_enum_payload(inst_kind)
         val dest: LocalId = rt_tuple_get(payload, 0)
         val src: LocalId = rt_tuple_get(payload, 1)

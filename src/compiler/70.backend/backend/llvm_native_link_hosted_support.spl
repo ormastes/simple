@@ -243,52 +243,55 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
                 return Err(err)
     else: simpleos_module_init_symbols(user_objects)
     var init_names: [text] = []
+    var init_seen: Dict<text, bool> = {}
     for extra_init in extra_init_symbols:
         var normalized_init = extra_init
         if normalized_init.starts_with("___module_init"):
             normalized_init = normalized_init.substring(1)
         if (normalized_init == "__module_init" or normalized_init.starts_with("__module_init_")) and
-                not init_names.contains(normalized_init):
-            init_names = init_names.push(normalized_init)
+                not init_seen.contains_key(normalized_init):
+            init_seen[normalized_init] = true
+            init_names.push(normalized_init)
     for disc_init in discovered_init_names:
-        if not init_names.contains(disc_init):
-            init_names = init_names.push(disc_init)
-    var c_source = "extern void spl_init_args(int argc, char** argv);\n"
+        if not init_seen.contains_key(disc_init):
+            init_seen[disc_init] = true
+            init_names.push(disc_init)
+    var c_parts: [text] = ["extern void spl_init_args(int argc, char** argv);\n"]
     # The startup owner is optional until a native artifact carries a decoded
     # manifest.  Keeping this a weak ABI lets ordinary native binaries retain
     # their existing entry closure while a manifest-aware generated module can
     # bind the exact same pre-main slot.  The call deliberately precedes
     # runtime/module initialization: declared argv and file preloads must be
     # admitted before user code can observe process state.
-    c_source = c_source + "#if defined(_MSC_VER)\n"
-    c_source = c_source + "int __simple_startup_before_main_default(int argc, char** argv) { (void)argc; (void)argv; return 0; }\n"
-    c_source = c_source + "#if defined(_M_IX86)\n"
-    c_source = c_source + "#pragma comment(linker, \"/alternatename:___simple_startup_before_main=___simple_startup_before_main_default\")\n"
-    c_source = c_source + "#else\n"
-    c_source = c_source + "#pragma comment(linker, \"/alternatename:__simple_startup_before_main=__simple_startup_before_main_default\")\n"
-    c_source = c_source + "#endif\n"
-    c_source = c_source + "extern int __simple_startup_before_main(int argc, char** argv);\n"
-    c_source = c_source + "#elif defined(__APPLE__) || defined(_WIN32)\n"
-    c_source = c_source + "int __attribute__((weak)) __simple_startup_before_main(int argc, char** argv) { (void)argc; (void)argv; return 0; }\n"
-    c_source = c_source + "#else\n"
-    c_source = c_source + "extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));\n"
-    c_source = c_source + "#endif\n"
-    c_source = c_source + "extern void __simple_runtime_init(void);\n"
+    c_parts.push("#if defined(_MSC_VER)\n")
+    c_parts.push("int __simple_startup_before_main_default(int argc, char** argv) { (void)argc; (void)argv; return 0; }\n")
+    c_parts.push("#if defined(_M_IX86)\n")
+    c_parts.push("#pragma comment(linker, \"/alternatename:___simple_startup_before_main=___simple_startup_before_main_default\")\n")
+    c_parts.push("#else\n")
+    c_parts.push("#pragma comment(linker, \"/alternatename:__simple_startup_before_main=__simple_startup_before_main_default\")\n")
+    c_parts.push("#endif\n")
+    c_parts.push("extern int __simple_startup_before_main(int argc, char** argv);\n")
+    c_parts.push("#elif defined(__APPLE__) || defined(_WIN32)\n")
+    c_parts.push("int __attribute__((weak)) __simple_startup_before_main(int argc, char** argv) { (void)argc; (void)argv; return 0; }\n")
+    c_parts.push("#else\n")
+    c_parts.push("extern int __simple_startup_before_main(int argc, char** argv) __attribute__((weak));\n")
+    c_parts.push("#endif\n")
+    c_parts.push("extern void __simple_runtime_init(void);\n")
     if xray_thread_context_v1:
-        c_source = c_source + "extern void simple_xray_resident_runtime_ready_v1(void);\n"
-        c_source = c_source + "extern void simple_xray_startup_window_seal_v1(void);\n"
+        c_parts.push("extern void simple_xray_resident_runtime_ready_v1(void);\n")
+        c_parts.push("extern void simple_xray_startup_window_seal_v1(void);\n")
     if xray_startup_consumer_v1:
-        c_source = c_source + "#include <stdint.h>\n#include <stdio.h>\n"
-        c_source = c_source + "extern int64_t __simple_xray_resident_startup_v1(void);\n"
-        c_source = c_source + "extern int64_t simple_xray_resident_control_enter_v1(void);\n"
-        c_source = c_source + "extern void simple_xray_resident_control_leave_v1(void);\n"
-        c_source = c_source + "extern int64_t simple_xray_startup_no_owned_threads_begin_v1(void);\n"
-        c_source = c_source + "extern int64_t simple_xray_startup_no_owned_threads_end_v1(void);\n"
-    c_source = c_source + "extern long long __simple_main(void);\n"
-    c_source = c_source + "extern void __simple_runtime_shutdown(void);\n"
+        c_parts.push("#include <stdint.h>\n#include <stdio.h>\n")
+        c_parts.push("extern int64_t __simple_xray_resident_startup_v1(void);\n")
+        c_parts.push("extern int64_t simple_xray_resident_control_enter_v1(void);\n")
+        c_parts.push("extern void simple_xray_resident_control_leave_v1(void);\n")
+        c_parts.push("extern int64_t simple_xray_startup_no_owned_threads_begin_v1(void);\n")
+        c_parts.push("extern int64_t simple_xray_startup_no_owned_threads_end_v1(void);\n")
+    c_parts.push("extern long long __simple_main(void);\n")
+    c_parts.push("extern void __simple_runtime_shutdown(void);\n")
     for name in init_names:
-        c_source = c_source + "extern void {name}(void);\n"
-    c_source = c_source + "int main(int argc, char** argv) {\n"
+        c_parts.push("extern void {name}(void);\n")
+    c_parts.push("int main(int argc, char** argv) {\n")
     # The renderer worker's jail must be entered before any runtime init,
     # matching the .preinit_array ordering on lanes that keep constructors.
     # Lanes that compile the registration out (core-C standalone archive;
@@ -298,45 +301,46 @@ pub fn compile_entry_point_c_with_receipt_v2(user_objects: [text], pid: i64, ver
     # The callee refuses any argv[0] that is not the worker marker and is
     # idempotent once the jail is up, so ordinary binaries and
     # constructor-hosted lanes are unaffected.
-    c_source = c_source + "#if !defined(_WIN32)\n"
-    c_source = c_source + "    { extern char** environ; extern void rt_browser_renderer_preinit_enter(int, char**, char**); rt_browser_renderer_preinit_enter(argc, argv, environ); }\n"
-    c_source = c_source + "#endif\n"
-    c_source = c_source + "    spl_init_args(argc, argv);\n"
-    c_source = c_source + "#if defined(__ELF__)\n"
+    c_parts.push("#if !defined(_WIN32)\n")
+    c_parts.push("    { extern char** environ; extern void rt_browser_renderer_preinit_enter(int, char**, char**); rt_browser_renderer_preinit_enter(argc, argv, environ); }\n")
+    c_parts.push("#endif\n")
+    c_parts.push("    spl_init_args(argc, argv);\n")
+    c_parts.push("#if defined(__ELF__)\n")
     if xray_thread_context_v1:
-        c_source = c_source + "    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) { simple_xray_startup_window_seal_v1(); return 125; }\n"
+        c_parts.push("    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) { simple_xray_startup_window_seal_v1(); return 125; }\n")
     else:
-        c_source = c_source + "    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) return 125;\n"
-    c_source = c_source + "#else\n"
+        c_parts.push("    if (__simple_startup_before_main && __simple_startup_before_main(argc, argv) != 0) return 125;\n")
+    c_parts.push("#else\n")
     if xray_thread_context_v1:
-        c_source = c_source + "    if (__simple_startup_before_main(argc, argv) != 0) { simple_xray_startup_window_seal_v1(); return 125; }\n"
+        c_parts.push("    if (__simple_startup_before_main(argc, argv) != 0) { simple_xray_startup_window_seal_v1(); return 125; }\n")
     else:
-        c_source = c_source + "    if (__simple_startup_before_main(argc, argv) != 0) return 125;\n"
-    c_source = c_source + "#endif\n"
-    c_source = c_source + "    __simple_runtime_init();\n"
+        c_parts.push("    if (__simple_startup_before_main(argc, argv) != 0) return 125;\n")
+    c_parts.push("#endif\n")
+    c_parts.push("    __simple_runtime_init();\n")
     for name in init_names:
-        c_source = c_source + "    {name}();\n"
+        c_parts.push("    {name}();\n")
     # Readiness follows runtime/TLS and all mandatory initializer calls.
     # It grants neither observer capability nor quiescence.
     if xray_thread_context_v1:
-        c_source = c_source + "    simple_xray_resident_runtime_ready_v1();\n"
+        c_parts.push("    simple_xray_resident_runtime_ready_v1();\n")
     if xray_startup_consumer_v1:
-        c_source = c_source + "    if (simple_xray_resident_control_enter_v1() != 1) { simple_xray_startup_window_seal_v1(); return 125; }\n"
-        c_source = c_source + "    int64_t trace_window = simple_xray_startup_no_owned_threads_begin_v1();\n"
-        c_source = c_source + "    simple_xray_resident_control_leave_v1();\n"
-        c_source = c_source + "    if (trace_window != 1) { simple_xray_startup_window_seal_v1(); return 125; }\n"
-        c_source = c_source + "    int64_t trace_status = __simple_xray_resident_startup_v1();\n"
-        c_source = c_source + "    if (simple_xray_resident_control_enter_v1() != 1) { simple_xray_startup_window_seal_v1(); return 125; }\n"
-        c_source = c_source + "    int64_t trace_ended = simple_xray_startup_no_owned_threads_end_v1();\n"
-        c_source = c_source + "    simple_xray_resident_control_leave_v1();\n"
-        c_source = c_source + "    simple_xray_startup_window_seal_v1();\n"
-        c_source = c_source + "    if (trace_status != 0 || trace_ended != 1) { fprintf(stderr, \"Simple XRay startup refused: status=%lld window=%lld\\n\", (long long)trace_status, (long long)trace_ended); return 125; }\n"
+        c_parts.push("    if (simple_xray_resident_control_enter_v1() != 1) { simple_xray_startup_window_seal_v1(); return 125; }\n")
+        c_parts.push("    int64_t trace_window = simple_xray_startup_no_owned_threads_begin_v1();\n")
+        c_parts.push("    simple_xray_resident_control_leave_v1();\n")
+        c_parts.push("    if (trace_window != 1) { simple_xray_startup_window_seal_v1(); return 125; }\n")
+        c_parts.push("    int64_t trace_status = __simple_xray_resident_startup_v1();\n")
+        c_parts.push("    if (simple_xray_resident_control_enter_v1() != 1) { simple_xray_startup_window_seal_v1(); return 125; }\n")
+        c_parts.push("    int64_t trace_ended = simple_xray_startup_no_owned_threads_end_v1();\n")
+        c_parts.push("    simple_xray_resident_control_leave_v1();\n")
+        c_parts.push("    simple_xray_startup_window_seal_v1();\n")
+        c_parts.push("    if (trace_status != 0 || trace_ended != 1) { fprintf(stderr, \"Simple XRay startup refused: status=%lld window=%lld\\n\", (long long)trace_status, (long long)trace_ended); return 125; }\n")
     if xray_thread_context_v1:
-        c_source = c_source + "    simple_xray_startup_window_seal_v1();\n"
-    c_source = c_source + "    long long result = __simple_main();\n"
-    c_source = c_source + "    __simple_runtime_shutdown();\n"
-    c_source = c_source + "    return (int)result;\n"
-    c_source = c_source + "}\n"
+        c_parts.push("    simple_xray_startup_window_seal_v1();\n")
+    c_parts.push("    long long result = __simple_main();\n")
+    c_parts.push("    __simple_runtime_shutdown();\n")
+    c_parts.push("    return (int)result;\n")
+    c_parts.push("}\n")
+    val c_source = c_parts.join("")
 
     val rt_cache_disabled = (env_get("SIMPLE_RT_OBJ_CACHE") ?? "") == "0"
     val cacheable_entry = (init_names.len() == 0 and not xray_thread_context_v1 and
