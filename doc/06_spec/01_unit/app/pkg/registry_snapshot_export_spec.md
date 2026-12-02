@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 8 | 8 | 0 | 0 |
+| 9 | 9 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -290,6 +290,41 @@ expect(_export_test_refused(input)).to_be(true)
 
 </details>
 
+#### refuses to export different publisher bindings across versions of a package
+
+- Construct two different versions with the same stable publisher
+   - Expected: export_unsigned_package_snapshot(_export_test_input([first, second], [])).is_ok() is true
+- Refuse to generate signing requests for conflicting publisher bindings
+- Allow different publishers for different package identities
+   - Expected: export_unsigned_package_snapshot(_export_test_input([first, independent], [])).is_ok() is true
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 15 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Construct two different versions with the same stable publisher")
+val first = _export_test_one("@test/alpha")
+val digest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+var second = _export_test_release("@test/alpha", "1.1.0", [_export_test_artifact(digest)], [_export_test_location(digest)])
+expect(export_unsigned_package_snapshot(_export_test_input([first, second], [])).is_ok()).to_equal(true)
+step("Refuse to generate signing requests for conflicting publisher bindings")
+second.publisher_id = "test-publisher-2"
+val mixed = export_unsigned_package_snapshot(_export_test_input([first, second], []))
+match mixed:
+    case Ok(_): panic("Conflicting export must fail")
+    case Err(reason): expect(reason).to_equal("Snapshot export contains conflicting package publisher bindings")
+step("Allow different publishers for different package identities")
+var independent = _export_test_one("@test/beta")
+independent.publisher_id = "test-publisher-2"
+expect(export_unsigned_package_snapshot(_export_test_input([first, independent], [])).is_ok()).to_equal(true)
+```
+
+</details>
+
 ## At a Glance
 
 | Field | Value |
@@ -309,8 +344,8 @@ Tests covering deterministic unsigned registry snapshot export.
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 8 |
-| Active scenarios | 8 |
+| Total scenarios | 9 |
+| Active scenarios | 9 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |
