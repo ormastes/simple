@@ -102,18 +102,23 @@ fn _coff_first_definition_objects(objects: [CoffObject]) -> [CoffObject]:
 fn _coff_merge_exports(base: [CoffExportDirective],
         added: [CoffExportDirective]) -> Result<[CoffExportDirective], text>:
     var result = base
+    var seen: {text: i64} = {}
+    var idx: i64 = 0
+    while idx < result.len():
+        seen[result[idx].public_name] = idx
+        idx = idx + 1
     for candidate in added:
-        var duplicate = false
-        for existing in result:
-            if existing.public_name == candidate.public_name:
-                if (existing.internal_name != candidate.internal_name or
-                        existing.ordinal != candidate.ordinal or
-                        existing.noname != candidate.noname or
-                        existing.data != candidate.data or
-                        existing.private_export != candidate.private_export):
-                    return Err("conflicting COFF /EXPORT for '{candidate.public_name}'")
-                duplicate = true
-        if not duplicate: result = result.push(candidate)
+        if seen.has(candidate.public_name):
+            val existing = result[seen[candidate.public_name]]
+            if (existing.internal_name != candidate.internal_name or
+                    existing.ordinal != candidate.ordinal or
+                    existing.noname != candidate.noname or
+                    existing.data != candidate.data or
+                    existing.private_export != candidate.private_export):
+                return Err("conflicting COFF /EXPORT for '{candidate.public_name}'")
+        else:
+            seen[candidate.public_name] = result.len()
+            result.push(candidate)
     Ok(result)
 
 fn _coff_read_u32(section: [u8], offset: i64) -> Result<i64, text>:
@@ -959,9 +964,9 @@ fn _coff_sort_pdata_records(records: [[u8]]) -> [[u8]]:
     var scratch: [i64] = []
     var i: i64 = 0
     while i < n:
-        begins = begins.push(_coff_read_u32(records[i], 0).unwrap())
-        order = order.push(i)
-        scratch = scratch.push(i)
+        begins.push(_coff_read_u32(records[i], 0).unwrap())
+        order.push(i)
+        scratch.push(i)
         i = i + 1
     var width: i64 = 1
     while width < n:
@@ -997,7 +1002,7 @@ fn _coff_sort_pdata_records(records: [[u8]]) -> [[u8]]:
         width = width + width
     var sorted_records: [[u8]] = []
     for idx in order:
-        sorted_records = sorted_records.push(records[idx])
+        sorted_records.push(records[idx])
     sorted_records
 
 fn coff_sort_amd64_exception_table(
@@ -1013,21 +1018,24 @@ fn coff_sort_amd64_exception_table(
             var records: [[u8]] = []
             var offset: i64 = 0
             while offset < section.data.len():
-                var record: [u8] = []
+                var record: [u8] = [0u8; 12]
                 var byte_index: i64 = 0
                 while byte_index < 12:
-                    record = record.push(section.data[offset + byte_index])
+                    record[byte_index] = section.data[offset + byte_index]
                     byte_index = byte_index + 1
                 val begin = _coff_read_u32(record, 0).unwrap()
                 val end = _coff_read_u32(record, 4).unwrap()
                 if begin >= end:
                     return Err("AMD64 .pdata entry has BeginAddress {begin} >= EndAddress {end}")
-                records = records.push(record)
+                records.push(record)
                 offset = offset + 12
             val ordered_records = _coff_sort_pdata_records(records)
-            var sorted: [u8] = []
+            var sorted: [u8] = [0u8; section.data.len()]
+            var out_off: i64 = 0
             for record in ordered_records:
-                for byte in record: sorted = sorted.push(byte)
+                for byte in record:
+                    sorted[out_off] = byte
+                    out_off = out_off + 1
             var updated = section
             updated.data = sorted
             result[index] = updated
@@ -1047,20 +1055,23 @@ fn coff_sort_arm64_exception_table(
             var records: [[u8]] = []
             var offset: i64 = 0
             while offset < section.data.len():
-                var record: [u8] = []
+                var record: [u8] = [0u8; 8]
                 var byte_index: i64 = 0
                 while byte_index < 8:
-                    record = record.push(section.data[offset + byte_index])
+                    record[byte_index] = section.data[offset + byte_index]
                     byte_index = byte_index + 1
                 val begin = _coff_read_u32(record, 0).unwrap()
                 if begin % 4 != 0:
                     return Err("ARM64 .pdata BeginAddress {begin} is not instruction-aligned")
-                records = records.push(record)
+                records.push(record)
                 offset = offset + 8
             val ordered_records = _coff_sort_pdata_records(records)
-            var sorted: [u8] = []
+            var sorted: [u8] = [0u8; section.data.len()]
+            var out_off: i64 = 0
             for record in ordered_records:
-                for byte in record: sorted = sorted.push(byte)
+                for byte in record:
+                    sorted[out_off] = byte
+                    out_off = out_off + 1
             var updated = section
             updated.data = sorted
             result[index] = updated
@@ -1679,12 +1690,15 @@ fn _coff_with_entry_roots(closure_roots: [text], roots: [CoffObject],
     /DEFAULTLIB rows for vcruntime.lib and ucrt.lib. Kept apart from the
     retained roots: a missing auto entry is not a missing /INCLUDE."""
     var result = closure_roots
+    var seen: {text: bool} = {}
+    for item in result:
+        seen[item] = true
     var wanted = ""
     if entry != "auto":
         wanted = entry
     elif _coff_root_defines(roots, "main") and not _coff_root_defines(roots, "mainCRTStartup"):
         wanted = "mainCRTStartup"
-    if wanted != "" and not result.contains(wanted): result = result.push(wanted)
+    if wanted != "" and not seen.has(wanted): result.push(wanted)
     result
 
 fn _coff_weak_alias_rows(aliases: {text: text}, roots: [CoffObject],
@@ -1737,11 +1751,17 @@ fn _coff_prepare_link_machine(request: CoffLinkRequest,
     var alias_count = directives.alternate_names.len()
     var export_count = directives.exports.len()
     var closure_roots = retained_symbols
+    var closure_root_seen: {text: bool} = {}
+    for name in closure_roots:
+        closure_root_seen[name] = true
     for name in directives.includes:
-        if not closure_roots.contains(name): closure_roots = closure_roots.push(name)
+        if not closure_root_seen.has(name):
+            closure_root_seen[name] = true
+            closure_roots.push(name)
     for exported in directives.exports:
-        if not closure_roots.contains(exported.internal_name):
-            closure_roots = closure_roots.push(exported.internal_name)
+        if not closure_root_seen.has(exported.internal_name):
+            closure_root_seen[exported.internal_name] = true
+            closure_roots.push(exported.internal_name)
     var closure = coff_archive_closure_retained_aliases(
         roots, request.archives, _coff_with_entry_roots(closure_roots, roots, request.entry), aliases)
     if closure.is_err(): return Err(closure.unwrap_err())
@@ -1751,18 +1771,20 @@ fn _coff_prepare_link_machine(request: CoffLinkRequest,
     while roots_changed:
         roots_changed = false
         var directive_objects = roots
-        for member in selected.members: directive_objects = directive_objects.push(member.object)
+        for member in selected.members: directive_objects.push(member.object)
         val selected_directives = coff_collect_directives(directive_objects)
         if selected_directives.is_err(): return Err(selected_directives.unwrap_err())
         all_directives = selected_directives.unwrap()
         for name in all_directives.includes:
-            if not closure_roots.contains(name):
-                closure_roots = closure_roots.push(name)
+            if not closure_root_seen.has(name):
+                closure_root_seen[name] = true
+                closure_roots.push(name)
                 roots_changed = true
         if all_directives.exports.len() != export_count:
             for exported in all_directives.exports:
-                if not closure_roots.contains(exported.internal_name):
-                    closure_roots = closure_roots.push(exported.internal_name)
+                if not closure_root_seen.has(exported.internal_name):
+                    closure_root_seen[exported.internal_name] = true
+                    closure_roots.push(exported.internal_name)
                     roots_changed = true
             export_count = all_directives.exports.len()
         if all_directives.alternate_names.len() != alias_count:
@@ -2109,9 +2131,13 @@ fn _coff_link_retained(request: CoffLinkRequest,
     if valid_policy.is_err(): return Err(valid_policy.unwrap_err())
     val machine_name = _coff_machine_name(machine)
     var effective_roots = retained_symbols
+    var effective_seen: {text: bool} = {}
+    for name in effective_roots:
+        effective_seen[name] = true
     for exported in command_exports:
-        if not effective_roots.contains(exported.internal_name):
-            effective_roots = effective_roots.push(exported.internal_name)
+        if not effective_seen.has(exported.internal_name):
+            effective_seen[exported.internal_name] = true
+            effective_roots.push(exported.internal_name)
     val prepared_result = _coff_prepare_link_machine(
         request, effective_roots, machine, machine_name)
     if prepared_result.is_err(): return Err(prepared_result.unwrap_err())
@@ -2153,15 +2179,20 @@ fn _coff_link_retained(request: CoffLinkRequest,
         if not found: return Err("retained COFF symbol not found: {name}")
 
     var gc_roots = closure_roots
+    var gc_seen: {text: bool} = {}
+    for gr in gc_roots:
+        gc_seen[gr] = true
     if request.entry == "auto":
         var auto_root = ""
         for candidate in ["mainCRTStartup", "_start", "main"]:
             if auto_root == "" and defined_present.has(candidate):
                 auto_root = candidate
-        if auto_root != "" and not gc_roots.contains(auto_root):
-            gc_roots = gc_roots.push(auto_root)
-    elif not gc_roots.contains(request.entry):
-        gc_roots = gc_roots.push(request.entry)
+        if auto_root != "" and not gc_seen.has(auto_root):
+            gc_seen[auto_root] = true
+            gc_roots.push(auto_root)
+    elif not gc_seen.has(request.entry):
+        gc_seen[request.entry] = true
+        gc_roots.push(request.entry)
     val layout_result = _coff_layout_sections(
         objects, policy.section_alignment, gc_sections, icf_sections,
         gc_roots, aliases, machine, selected.imports)

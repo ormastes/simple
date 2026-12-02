@@ -5,44 +5,47 @@ use compiler.backend.linker.coff.coff_directives.{CoffExportDirective}
 fn _pex_align(value: i64, alignment: i64) -> i64:
     ((value + alignment - 1) / alignment) * alignment
 
-fn _pex_put_u16(bytes: [u8], offset: i64, value: i64) -> [u8]:
-    var result = bytes
-    result[offset] = (value & 0xff) as u8
-    result[offset + 1] = ((value >> 8) & 0xff) as u8
-    result
-
-fn _pex_put_u32(bytes: [u8], offset: i64, value: i64) -> [u8]:
-    var result = bytes
-    var index: i64 = 0
-    while index < 4:
-        result[offset + index] = ((value >> (index * 8)) & 0xff) as u8
-        index = index + 1
-    result
-
-fn _pex_append_string(bytes: [u8], value: text) -> Result<[u8], text>:
+fn _pex_validate_string(value: text) -> Result<i64, text>:
     if value == "": return Err("PE export names must be non-empty")
-    var result = bytes
     var index: i64 = 0
     while index < value.byte_len():
-        val byte = value.byte_at(index)
-        if byte == 0: return Err("PE export names must contain no NUL")
-        result = result.push(byte)
+        if value.byte_at(index) == 0: return Err("PE export names must contain no NUL")
         index = index + 1
-    Ok(result.push(0))
+    Ok(value.byte_len() + 1)
 
 fn _pex_sorted_exports(exports: [CoffExportDirective]) -> [CoffExportDirective]:
-    var result = exports
-    var left: i64 = 0
-    while left < result.len():
-        var right = left + 1
-        while right < result.len():
-            if result[right].public_name < result[left].public_name:
-                val temporary = result[left]
-                result[left] = result[right]
-                result[right] = temporary
-            right = right + 1
-        left = left + 1
-    result
+    val n = exports.len()
+    if n <= 1:
+        return exports
+    var cur = exports
+    var scratch = exports
+    var width: i64 = 1
+    while width < n:
+        var left: i64 = 0
+        while left < n:
+            var mid = left + width
+            if mid > n:
+                mid = n
+            var right = left + width + width
+            if right > n:
+                right = n
+            var a = left
+            var b = mid
+            var k = left
+            while k < right:
+                if a < mid and (b >= right or cur[a].public_name <= cur[b].public_name):
+                    scratch[k] = cur[a]
+                    a = a + 1
+                else:
+                    scratch[k] = cur[b]
+                    b = b + 1
+                k = k + 1
+            left = right
+        val swapped = cur
+        cur = scratch
+        scratch = swapped
+        width = width + width
+    cur
 
 fn pe_build_amd64_exports(exports: [CoffExportDirective],
         symbol_rvas: {text: i64}, edata_rva: i64,
@@ -60,7 +63,7 @@ fn pe_build_amd64_exports(exports: [CoffExportDirective],
             if used_ordinals.has(exported.ordinal):
                 return Err("duplicate COFF /EXPORT ordinal {exported.ordinal}")
             used_ordinals[exported.ordinal] = true
-        assigned = assigned.push(exported.ordinal)
+        assigned.push(exported.ordinal)
     var next_ordinal: i64 = 1
     var index: i64 = 0
     while index < assigned.len():
@@ -81,43 +84,74 @@ fn pe_build_amd64_exports(exports: [CoffExportDirective],
     var named_count: i64 = 0
     for exported in ordered:
         if not exported.noname: named_count = named_count + 1
-    var data: [u8] = []
-    while data.len() < 40: data = data.push(0)
-    val module_offset = data.len()
-    data = _pex_append_string(data, module_name)?
+    val module_offset: i64 = 40
+    val module_size = _pex_validate_string(module_name)?
+    var string_cursor = module_offset + module_size
     var name_offsets: [i64] = []
     index = 0
     while index < ordered.len():
         if not ordered[index].noname:
-            name_offsets = name_offsets.push(data.len())
-            data = _pex_append_string(data, ordered[index].public_name)?
+            name_offsets.push(string_cursor)
+            val name_size = _pex_validate_string(ordered[index].public_name)?
+            string_cursor = string_cursor + name_size
         index = index + 1
-    while data.len() < _pex_align(data.len(), 4): data = data.push(0)
-    val address_offset = data.len()
-    while data.len() < address_offset + address_count * 4: data = data.push(0)
-    val names_offset = data.len()
-    while data.len() < names_offset + named_count * 4: data = data.push(0)
-    val ordinals_offset = data.len()
-    while data.len() < ordinals_offset + named_count * 2: data = data.push(0)
+    val address_offset = _pex_align(string_cursor, 4)
+    val names_offset = address_offset + address_count * 4
+    val ordinals_offset = names_offset + named_count * 4
+    val total_size = ordinals_offset + named_count * 2
+    var data: [u8] = [0u8; total_size]
 
-    data = _pex_put_u32(data, 12, edata_rva + module_offset)
-    data = _pex_put_u32(data, 16, base)
-    data = _pex_put_u32(data, 20, address_count)
-    data = _pex_put_u32(data, 24, named_count)
-    data = _pex_put_u32(data, 28, edata_rva + address_offset)
-    data = _pex_put_u32(data, 32, if named_count > 0: edata_rva + names_offset else: 0)
-    data = _pex_put_u32(data, 36, if named_count > 0: edata_rva + ordinals_offset else: 0)
+    var byte_idx: i64 = 0
+    while byte_idx < module_name.byte_len():
+        data[module_offset + byte_idx] = module_name.byte_at(byte_idx) as u8
+        byte_idx = byte_idx + 1
+    var name_write_idx: i64 = 0
+    index = 0
+    while index < ordered.len():
+        if not ordered[index].noname:
+            val name_str = ordered[index].public_name
+            val n_off = name_offsets[name_write_idx]
+            byte_idx = 0
+            while byte_idx < name_str.byte_len():
+                data[n_off + byte_idx] = name_str.byte_at(byte_idx) as u8
+                byte_idx = byte_idx + 1
+            name_write_idx = name_write_idx + 1
+        index = index + 1
+
+    val header_vals = [edata_rva + module_offset, base, address_count, named_count,
+        edata_rva + address_offset,
+        if named_count > 0: edata_rva + names_offset else: 0,
+        if named_count > 0: edata_rva + ordinals_offset else: 0]
+    var h_idx: i64 = 0
+    while h_idx < 7:
+        val h_off = 12 + h_idx * 4
+        val h_val = header_vals[h_idx]
+        byte_idx = 0
+        while byte_idx < 4:
+            data[h_off + byte_idx] = ((h_val >> (byte_idx * 8)) & 0xff) as u8
+            byte_idx = byte_idx + 1
+        h_idx = h_idx + 1
+
     var named_index: i64 = 0
     index = 0
     while index < ordered.len():
         val ordinal_index = assigned[index] - base
-        data = _pex_put_u32(data, address_offset + ordinal_index * 4,
-            symbol_rvas[ordered[index].internal_name])
+        val a_off = address_offset + ordinal_index * 4
+        val sym_rva = symbol_rvas[ordered[index].internal_name]
+        byte_idx = 0
+        while byte_idx < 4:
+            data[a_off + byte_idx] = ((sym_rva >> (byte_idx * 8)) & 0xff) as u8
+            byte_idx = byte_idx + 1
         if not ordered[index].noname:
-            data = _pex_put_u32(data, names_offset + named_index * 4,
-                edata_rva + name_offsets[named_index])
-            data = _pex_put_u16(data, ordinals_offset + named_index * 2,
-                ordinal_index)
+            val n_entry_off = names_offset + named_index * 4
+            val name_rva = edata_rva + name_offsets[named_index]
+            byte_idx = 0
+            while byte_idx < 4:
+                data[n_entry_off + byte_idx] = ((name_rva >> (byte_idx * 8)) & 0xff) as u8
+                byte_idx = byte_idx + 1
+            val ord_off = ordinals_offset + named_index * 2
+            data[ord_off] = (ordinal_index & 0xff) as u8
+            data[ord_off + 1] = ((ordinal_index >> 8) & 0xff) as u8
             named_index = named_index + 1
         index = index + 1
     Ok(data)

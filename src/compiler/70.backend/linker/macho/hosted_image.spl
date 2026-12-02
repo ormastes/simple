@@ -5,7 +5,7 @@ use compiler.backend.linker.macho.hosted_fixups.{MachOHostedFixups, macho_hosted
 use compiler.backend.linker.macho.hosted_signature.{macho_hosted_sign, macho_hosted_signature_size}
 use compiler.backend.linker.macho.symbols.{MachOBinding}
 use compiler.backend.linker.macho.relocation_pairs.{macho_relocation_pair_v1}
-use compiler.backend.linker.macho_parser.{macho_parse_relocations}
+use compiler.backend.linker.macho_parser.{MachOSectionInfo, macho_parse_relocations}
 use compiler.backend.linker.reloc_engine.{reloc_apply_aarch64}
 use std.common.crypto.sha256.{sha256_u8_fast_hex}
 
@@ -61,49 +61,93 @@ fn macho_hosted_dead_strip_live(inputs: [MachOInput], definitions: {text: MachOB
         allow_darwin_abi: bool = false) -> Result<[[bool]], text>:
     var live: [[bool]] = []
     var ignored: [[bool]] = []
+    var work_owners: [i64] = []
+    var work_secs: [i64] = []
+    var queued: [[bool]] = []
+    var owner_init: i64 = 0
     for input in inputs:
         var input_live: [bool] = []
         var input_ignored: [bool] = []
+        var input_queued: [bool] = []
+        var si: i64 = 0
         for segment in input.object.segments:
             for section in segment.sections:
                 val sec_ignored = macho_section_ignored(section.segname, section.sectname, allow_darwin_abi)
-                input_ignored = input_ignored.push(sec_ignored)
+                input_ignored.push(sec_ignored)
                 val sec_init_root = not sec_ignored and (section.flags & 255) == 9
                 val sec_live = (not sec_ignored) and (sec_init_root or not macho_hosted_section_dead_strippable(section.segname))
-                input_live = input_live.push(sec_live)
-        ignored = ignored.push(input_ignored)
-        live = live.push(input_live)
+                input_live.push(sec_live)
+                input_queued.push(sec_live)
+                if sec_live:
+                    work_owners.push(owner_init)
+                    work_secs.push(si)
+                si = si + 1
+        ignored.push(input_ignored)
+        live.push(input_live)
+        queued.push(input_queued)
+        owner_init = owner_init + 1
     var roots: [text] = [entry]
+    var root_seen: {text: bool} = {}
+    root_seen[entry] = true
     for retained in retained_symbols:
-        if retained != "" and not roots.contains(retained):
-            roots = roots.push(retained)
+        if retained != "" and not root_seen.has(retained):
+            root_seen[retained] = true
+            roots.push(retained)
     for root in roots:
         if definitions.has(root):
             val binding = definitions[root]
             if (binding.symbol.n_type & 14) == 14 and binding.symbol.n_sect > 0:
                 val si = binding.symbol.n_sect - 1
                 if binding.owner >= 0 and binding.owner < live.len() and si >= 0 and si < live[binding.owner].len():
-                    if not ignored[binding.owner][si]:
+                    if not ignored[binding.owner][si] and not live[binding.owner][si]:
                         live[binding.owner][si] = true
-    var changed = true
-    while changed:
-        changed = false
-        var owner: i64 = 0
-        for input in inputs:
-            var si: i64 = 0
-            for segment in input.object.segments:
-                for section in segment.sections:
-                    if si < live[owner].len() and live[owner][si] and not ignored[owner][si]:
-                        val relocations = macho_parse_relocations(input.object.raw, section, input.object.byte_order)
-                        var index: i64 = 0
-                        while index < relocations.len():
-                            val pair = macho_relocation_pair_v1(relocations, index, arm, input.name)?
-                            val reloc = pair.relocation
-                            if _macho_hosted_mark_reloc_target(inputs, definitions, owner, reloc.r_extern, reloc.r_symbolnum, ignored, live):
-                                changed = true
-                            index = index + pair.consumed
-                    si = si + 1
-            owner = owner + 1
+                        if not queued[binding.owner][si]:
+                            queued[binding.owner][si] = true
+                            work_owners.push(binding.owner)
+                            work_secs.push(si)
+    var owner_sections: [[MachOSectionInfo]] = []
+    for input in inputs:
+        var secs: [MachOSectionInfo] = []
+        for segment in input.object.segments:
+            for section in segment.sections:
+                secs.push(section)
+        owner_sections.push(secs)
+    var cursor: i64 = 0
+    while cursor < work_owners.len():
+        val owner = work_owners[cursor]
+        val si = work_secs[cursor]
+        cursor = cursor + 1
+        if not ignored[owner][si]:
+            val section = owner_sections[owner][si]
+            val input = inputs[owner]
+            val relocations = macho_parse_relocations(input.object.raw, section, input.object.byte_order)
+            var index: i64 = 0
+            while index < relocations.len():
+                val pair = macho_relocation_pair_v1(relocations, index, arm, input.name)?
+                val reloc = pair.relocation
+                if _macho_hosted_mark_reloc_target(inputs, definitions, owner, reloc.r_extern, reloc.r_symbolnum, ignored, live):
+                    # Enqueue the newly marked section without rescanning already-visited ones.
+                    var target_owner = -1
+                    var target_si = -1
+                    if not reloc.r_extern and reloc.r_symbolnum > 0:
+                        target_owner = owner
+                        target_si = reloc.r_symbolnum - 1
+                    elif reloc.r_extern and reloc.r_symbolnum >= 0 and reloc.r_symbolnum < input.object.symbols.len():
+                        val sym = input.object.symbols[reloc.r_symbolnum]
+                        if (sym.n_type & 1) == 0 and (sym.n_type & 14) == 14 and sym.n_sect > 0:
+                            target_owner = owner
+                            target_si = sym.n_sect - 1
+                        elif (sym.n_type & 1) != 0 and definitions.has(sym.name):
+                            val binding = definitions[sym.name]
+                            if (binding.symbol.n_type & 14) == 14 and binding.symbol.n_sect > 0:
+                                target_owner = binding.owner
+                                target_si = binding.symbol.n_sect - 1
+                    if target_owner >= 0 and target_owner < queued.len() and target_si >= 0 and target_si < queued[target_owner].len():
+                        if not queued[target_owner][target_si]:
+                            queued[target_owner][target_si] = true
+                            work_owners.push(target_owner)
+                            work_secs.push(target_si)
+                index = index + pair.consumed
     Ok(live)
 
 fn macho_hosted_text(bytes: [u8], at: i64, value: text) -> [u8]:
