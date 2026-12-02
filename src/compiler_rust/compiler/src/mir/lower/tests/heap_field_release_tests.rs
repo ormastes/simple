@@ -302,10 +302,10 @@ fn nested_instance_from_a_factory_is_kept() {
 }
 
 #[test]
-fn lent_instance_keeps_its_fields() {
-    // `bag_n` only borrows the block, but a borrowing callee may park a
-    // field value (`park_items`): a lent instance frees the block only.
-    assert_eq!(jit("        val b = Bag(items: [i, 2, 3], n: 1)\n        acc = acc + bag_n(b)\n"), (1, 0, 0));
+fn lent_instance_keeps_a_field_only_its_callee_holds() {
+    // Fix 6: `bag_n` reads a scalar field only, so the array is freed with
+    // the block. `park_items` stores the field value: block only.
+    assert_eq!(jit("        val b = Bag(items: [i, 2, 3], n: 1)\n        acc = acc + bag_n(b)\n"), (1, 1, 0));
     assert_eq!(jit("        val b = Bag(items: [i, 2, 3], n: 1)\n        acc = acc + park_items(b)\n"), (1, 0, 0));
 }
 

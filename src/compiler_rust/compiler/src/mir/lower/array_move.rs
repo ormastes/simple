@@ -270,6 +270,14 @@ pub(crate) struct BorrowSummary {
     /// recorded type (`object_borrow::compute_fresh_objects`). Not part of
     /// `contains`: a call that does not lower plain is simply not released.
     fresh_objects: HashMap<String, TypeId>,
+    /// Todo 611: for a borrowed object parameter (name, position), the
+    /// top-level fields whose value the body or a callee it lends to may
+    /// hold or replace (`object_borrow::compute_field_dirty`). No entry:
+    /// every field counts as held.
+    obj_field_dirty: HashMap<(String, usize), HashSet<usize>>,
+    /// Todo 611: the fields a fresh-object factory fills with fresh values
+    /// nothing else holds (`object_borrow::compute_fresh_owned`).
+    fresh_owned: HashMap<String, Vec<super::object_borrow::OwnedField>>,
 }
 
 impl BorrowSummary {
@@ -303,6 +311,24 @@ impl BorrowSummary {
     /// Every class factory with its fresh result type (todo 611).
     pub(crate) fn fresh_objects(&self) -> &HashMap<String, TypeId> {
         &self.fresh_objects
+    }
+
+    /// Todo 611: fields parameter `pos` of `name` may hold or replace, when
+    /// that parameter is a borrowed object of exactly `ty`. `None`: unknown.
+    pub(crate) fn object_param_field_dirty(&self, name: &str, pos: usize, nargs: usize, ty: TypeId) -> Option<&HashSet<usize>> {
+        if !self.object_param_borrows(name, pos, nargs, ty) {
+            return None;
+        }
+        self.obj_field_dirty.get(&(name.to_string(), pos))
+    }
+
+    /// Todo 611: fields every result of fresh factory `name` owns.
+    pub(crate) fn fresh_object_owned_fields(&self, name: &str) -> &[super::object_borrow::OwnedField] {
+        self.fresh_owned.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub(crate) fn set_fresh_owned(&mut self, owned: HashMap<String, Vec<super::object_borrow::OwnedField>>) {
+        self.fresh_owned = owned;
     }
 
     /// Borrowed object parameter positions of `name` (todo 611).
@@ -471,7 +497,17 @@ pub(crate) fn compute_borrow_summary(
     summary.params.retain(|_, params| params.iter().any(Option::is_some));
     summary.fresh_returns =
         compute_fresh_returns(functions, registry, type_value_kinds, inject_functions, excluded, &summary);
-    summary.obj_params = super::object_borrow::compute_object_borrows(functions, registry, excluded, method_static);
+    // A class handle: one `rt_alloc` block stored by reference, never a
+    // value struct (copied on store) and no `@inject` constructor.
+    let class_ok = |ty: TypeId| {
+        registry.get_type_name(ty).is_some_and(|name| {
+            type_value_kinds.get(name) != Some(&true) && !inject_functions.contains_key(&format!("{name}.new"))
+        })
+    };
+    summary.obj_params =
+        super::object_borrow::compute_object_borrows(functions, registry, excluded, method_static, &class_ok);
+    summary.obj_field_dirty =
+        super::object_borrow::compute_field_dirty(functions, registry, &summary.obj_params, &class_ok);
     summary
 }
 
@@ -2397,7 +2433,7 @@ impl Analysis<'_> {
         for &idx in released {
             let mentions = uses.iter().filter(|u| **u == idx).count();
             let fields =
-                super::object_borrow::owned_fields_of_local(&func.body, idx, self.local_ty(idx), mentions, &gates);
+                super::object_borrow::owned_fields_of_local(&func.body, idx, self.local_ty(idx), mentions, &gates, self.borrow);
             if !fields.is_empty() {
                 plans.insert(idx, fields);
             }
