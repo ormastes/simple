@@ -524,7 +524,8 @@ was not changed). The guest logged no OOM kills.
      `BLOCKED: dedicated Linux provision-to-startup fixture is unset`.
      `simple run` exits 6 for a BLOCKED spec.
    - The MainPID assertion itself has not executed yet. It sits behind
-     `binding.sdn` (todo 484), and the seed `gettid` gap is on the same path.
+     `binding.sdn` (todo 484). The seed main-thread defect on the same path is fixed
+     (see the table note below).
    - Related guest-assumption fix: the generator now writes `engine-policy.sdn`
      into `$F/input`, so `provisionInputDir` is written only when
      `input/binding.sdn` exists. Otherwise the spec would have reported
@@ -540,7 +541,7 @@ default cover check stays on, and no `ORCH_SCV_PRESEED` was set.
 | `podman_shared_api_live_spec` | BLOCKED: 6 blocked |
 | `linux_agent_attachment_v6_spec` | BLOCKED |
 | `caret_configured_ssh_gateway_spec` | BLOCKED |
-| `linux_service_native_identity_v3_spec` | FAIL: 3 failed with `real installed epoch unavailable:linux-machine-policy-main-thread-required`, which is newly visible. The machine-policy opener needs the main thread, and the seed runs the spec in a runner child. Not fixed here. |
+| `linux_service_native_identity_v3_spec` | FAIL: 3 failed with `real installed epoch unavailable:linux-machine-policy-main-thread-required`. Cause: the Rust seed ran every program on a 64 MB helper thread (`simple-main`), so `gettid() != getpid()` in `run` and in each `simple test` child alike; a runner child is its own thread-group leader. The library check is correct. Fixed in the seed `main()` (raise soft `RLIMIT_STACK`, re-exec once, pid kept). Host repro on the guest seed: probe `tid != pid`, origin refused under `run` and `test`; patched seed `277ed6eef050`: `tid == pid`, origin `ok` under both. The spec on the host then stops at the next real gate, `linux-machine-policy-required-installation-or-proc-entry-missing` (no installed machine policy). Guest re-run NOT_RUN. Record: `doc/08_tracking/bug/seed_interpreter_off_main_thread_2026-12-03.md`. |
 
 Evidence: `/home/yoon/dev/orch-guest-evidence-20261203/` (`run1*`, `run2*`).
 
