@@ -7,11 +7,24 @@ use compiler.backend.native.mach_inst.{EncodedFunction}
 use compiler.backend.native.layout_solver.{LayoutPlan}
 use compiler.mir.mir_data.{MirModule}
 
+struct NativeEncodedLayout:
+    functions: [EncodedFunction]
+    phase_starts: Dict<text, bool>
+
+
 fn reorder_by_layout(
     encoded_funcs: [EncodedFunction],
     layout_plan: LayoutPlan
 ) -> [EncodedFunction]:
     """Reorder encoded functions according to layout plan."""
+    reorder_by_layout_with_phase_starts(encoded_funcs, layout_plan).functions
+
+
+fn reorder_by_layout_with_phase_starts(
+    encoded_funcs: [EncodedFunction],
+    layout_plan: LayoutPlan
+) -> NativeEncodedLayout:
+    """Reorder functions and identify the first emitted function of each phase."""
     var index_by_name: Dict<text, i64> = {}
     var idx: i64 = 0
     while idx < encoded_funcs.len():
@@ -22,21 +35,40 @@ fn reorder_by_layout(
 
     var ordered: [EncodedFunction] = []
     var placed_names: Dict<text, bool> = {}
+    var phase_starts: Dict<text, bool> = {}
 
-    # Process each phase group in order
+    # Process each phase group in order. A MIR-only entry must not own padding.
     for group in layout_plan.groups:
+        var first_emitted = true
         for func_info in group.functions:
             if index_by_name.has(func_info.name):
                 val match_idx = index_by_name[func_info.name]
                 ordered.push(encoded_funcs[match_idx])
                 placed_names[func_info.name] = true
+                if first_emitted:
+                    phase_starts[func_info.name] = true
+                    first_emitted = false
 
     # Add any functions not in the plan (shouldn't happen)
     for enc_func in encoded_funcs:
         if not placed_names.has(enc_func.name):
             ordered.push(enc_func)
 
-    ordered
+    NativeEncodedLayout(functions: ordered, phase_starts: phase_starts)
+
+
+fn native_alignment_padding(offset: i64, alignment: i64) -> i64:
+    """Bytes required to align the current section-relative offset."""
+    val remainder = offset % alignment
+    if remainder == 0:
+        return 0
+    alignment - remainder
+
+
+fn native_elf_function_padding(offset: i64, phase_start: bool, instruction_alignment: i64) -> i64:
+    """Keep ELF phase alignment at 4096 bytes and the target instruction alignment within each phase."""
+    val alignment = if phase_start: 4096 else: instruction_alignment
+    native_alignment_padding(offset, alignment)
 
 
 fn native_comdat_function_names(module: MirModule) -> Dict<text, bool>:

@@ -5,7 +5,7 @@ use std.js.types.ast_types.{DestructProp, JsStatement, JsExpression, SwitchCase}
 use std.js.engine.js_error.{JsError, JsLogger, js_script_error}
 use std.js.engine.lexer.{JsLexer}
 use std.js.types.js_types.{JsValue}
-use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR, js_coroutine_mark_body}
+use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JS_CO_NONE, JS_CO_ASYNC, JS_CO_GENERATOR, JS_CO_ASYNC_GENERATOR, js_coroutine_mark_body, js_coroutine_kind}
 
 class JsBinaryOpMatch:
     first: i64
@@ -49,7 +49,7 @@ pub fn js_parse_program_result(source: text) -> Result<[JsStatement], text>:
     val program = _js_parse_program_at(ps, 0, _js_parser_blank_comments(source))
     if ps.error != "":
         return Err(ps.error)
-    Ok(program)
+    Ok(_js_parser_hoist_vars(program))
 
 # Parses `source`; a SyntaxError becomes a program that throws it, so callers
 # without an error channel never run a truncated program.
@@ -57,6 +57,88 @@ pub fn js_parse_program_subset(source: text) -> [JsStatement]:
     match js_parse_program_result(source):
         Ok(program): program
         Err(message): [JsStatement.ThrowStmt(JsExpression.Literal(value: JsValue.String(v: message)))]
+
+# ── var hoisting ─────────────────────────────────────────────────────────
+# Collects the names `var` declares in one function body or program: every
+# nested block, loop, try and switch, but not nested functions or classes.
+# Function declarations parse to VarDecl, so they are collected too (as
+# undefined, before their declaration statement assigns the function).
+class JsVarHoistCollector:
+    names: [text]
+    seen: Dict<text, bool>
+
+impl JsVarHoistCollector:
+    me add(name: text):
+        if name == "" or self.seen.has(name):
+            return
+        self.seen[name] = true
+        self.names.push(name)
+
+    me walk_list(stmts: [JsStatement]):
+        for s in stmts:
+            self.walk(s)
+
+    me walk(stmt: JsStatement):
+        match stmt:
+            JsStatement.VarDecl(name, _): self.add(name)
+            JsStatement.VarHoist(names):
+                for n in names:
+                    self.add(n)
+            JsStatement.DestructVarDecl(pattern, _, kind):
+                if kind == "var":
+                    self.walk_pattern(pattern)
+            JsStatement.If(_, then_body, else_body):
+                self.walk_list(then_body)
+                self.walk_list(else_body)
+            JsStatement.While(_, body): self.walk_list(body)
+            JsStatement.DoWhile(_, body): self.walk_list(body)
+            JsStatement.For(init, _, _, body):
+                self.walk(init)
+                self.walk_list(body)
+            JsStatement.ForIn(_, _, body): self.walk_list(body)
+            JsStatement.ForOf(_, _, body): self.walk_list(body)
+            JsStatement.Block(stmts): self.walk_list(stmts)
+            JsStatement.TryCatch(try_body, _, catch_body, finally_body):
+                self.walk_list(try_body)
+                self.walk_list(catch_body)
+                self.walk_list(finally_body)
+            JsStatement.Switch(_, cases):
+                for c in cases:
+                    self.walk_list(c.consequent)
+            JsStatement.LabeledStmt(_, body): self.walk(body)
+            _: pass_dn
+
+    me walk_pattern(pattern: JsExpression):
+        match pattern:
+            JsExpression.Identifier(name): self.add(name)
+            JsExpression.ObjectPattern(props):
+                for p in props:
+                    self.walk_pattern(p.value)
+            JsExpression.ArrayPattern(elements):
+                for e in elements:
+                    self.walk_pattern(e)
+            JsExpression.SpreadElement(argument): self.walk_pattern(argument)
+            JsExpression.Assignment(target, _): self.walk_pattern(target)
+            _: pass_dn
+
+# `body` with one VarHoist of all its `var` names in front (after a leading
+# coroutine marker), so the call declares them once before the body runs.
+# Computed once per parse, never per call.
+fn _js_parser_hoist_vars(body: [JsStatement]) -> [JsStatement]:
+    var collector = JsVarHoistCollector(names: [], seen: {})
+    collector.walk_list(body)
+    if collector.names.len() == 0:
+        return body
+    var out: [JsStatement] = []
+    var i = 0
+    if body.len() > 0 and js_coroutine_kind(body) != JS_CO_NONE:
+        out.push(body[0])
+        i = 1
+    out.push(JsStatement.VarHoist(names: collector.names))
+    while i < body.len():
+        out.push(body[i])
+        i = i + 1
+    out
 
 fn _js_parse_program_at(ps: JsParseState, d: i64, source: text) -> [JsStatement]:
     if _js_parse_too_deep(ps, d):
@@ -244,6 +326,10 @@ fn _js_parser_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement:
             return JsStatement.LetDecl(name, init)
         if decl_kind == "const":
             return JsStatement.ConstDecl(name, init)
+        # A bare `var a;` only declares: it must not reset a binding the
+        # function already has (a parameter, an earlier value).
+        if eq < 0:
+            return JsStatement.VarHoist(names: [name])
         return JsStatement.VarDecl(name, init)
     val fn_kind = _js_parser_function_kind_at(stmt, 0)
     if fn_kind >= 0:
@@ -436,6 +522,9 @@ fn _js_parser_leading_construct_end_d(stmt: text, d: i64) -> i64:
         val do_close = _js_parser_matching_paren_d(stmt, do_open, d)
         if do_close < 0:
             return -1
+        val do_after = _js_parser_skip_spaces(stmt, do_close + 1)
+        if do_after < stmt.byte_len() and stmt.byte_at(do_after) == 59:
+            return do_after + 1
         return do_close + 1
     if _js_parser_starts_with_keyword(stmt, "try"):
         val ts = _js_parser_skip_spaces(stmt, 3)
@@ -479,8 +568,9 @@ fn _js_parser_leading_construct_end_d(stmt: text, d: i64) -> i64:
     -1
 
 # Return the exclusive end index of a statement body that begins at/after
-# `pos`: a `{ ... }` block (matched brace) or a single statement terminated by
-# the next top-level `;`.
+# `pos`: a `{ ... }` block (matched brace), a nested leading construct
+# (`if (...) ... else ...`, `try { ... } catch ...`, `for (...) ...`, ...),
+# or a single statement terminated by the next top-level `;`.
 fn _js_parser_body_end_after_d(stmt: text, pos: i64, d: i64) -> i64:
     val s = _js_parser_skip_spaces(stmt, pos)
     if s >= stmt.len():
@@ -491,13 +581,16 @@ fn _js_parser_body_end_after_d(stmt: text, pos: i64, d: i64) -> i64:
             return -1
         return be + 1
     val rest = stmt.slice(s, stmt.byte_len())
+    val construct_end = _js_parser_leading_construct_end_d(rest, d)
+    if construct_end >= 0:
+        return s + construct_end
     val semi = _js_parser_find_top_level_d(rest, ";", d)
     if semi < 0:
         return stmt.len()
     return s + semi + 1
 
 # Extract the body statements of a loop/conditional whose body begins at/after
-# `pos` (either a `{ ... }` block or a single statement).
+# `pos` (either a `{ ... }` block, a nested construct, or a single statement).
 fn _js_parser_extract_body(ps: JsParseState, d: i64, stmt: text, pos: i64) -> [JsStatement]:
     val s = _js_parser_skip_spaces(stmt, pos)
     if s < stmt.len() and stmt.slice(s, s + 1) == "{":
@@ -506,12 +599,32 @@ fn _js_parser_extract_body(ps: JsParseState, d: i64, stmt: text, pos: i64) -> [J
             return _js_parse_program_at(ps, d + 1, stmt.slice(s + 1, be))
         return []
     val rest = stmt.slice(s, stmt.byte_len())
+    val construct_end = _js_parser_leading_construct_end_d(rest, d)
+    if construct_end >= 0:
+        val body_text = rest.slice(0, construct_end).trim()
+        if body_text == "":
+            return []
+        return _js_parse_program_at(ps, d + 1, body_text)
     val semi = _js_parser_find_top_level_d(rest, ";", d)
     val body_text = if semi >= 0: rest.slice(0, semi) else: rest
     val trimmed = body_text.trim()
     if trimmed == "":
         return []
     _js_parser_statements(ps, d + 1, trimmed)
+
+# A `for (var k in/of ...)` body starts with VarHoist([k]): the collector
+# hoists k from it, and the loop also writes k into the var scope.
+fn _js_parser_for_var_body(raw: text, body: [JsStatement]) -> [JsStatement]:
+    val head = raw.trim()
+    if not head.starts_with("var "):
+        return body
+    val name = _js_parser_for_binding(head)
+    if name == "" or _js_parser_identifier_end(name, 0) != name.byte_len():
+        return body
+    var out: [JsStatement] = [JsStatement.VarHoist(names: [name])]
+    for s in body:
+        out.push(s)
+    out
 
 fn _js_parser_for_binding(raw: text) -> text:
     var b = raw.trim()
@@ -544,14 +657,14 @@ fn _js_parser_for_statement(ps: JsParseState, d: i64, stmt: text) -> JsStatement
         return JsStatement.ForOf(
             binding: _js_parser_for_binding(header.slice(0, of_idx)),
             iterable: if is_await: JsExpression.Unary(op: "for-await", operand: iterable) else: iterable,
-            body: body
+            body: _js_parser_for_var_body(header.slice(0, of_idx), body)
         )
     val in_idx = if parts.len() >= 2: -1 else: _js_parser_find_top_level_d(header, " in ", d)
     if in_idx >= 0:
         return JsStatement.ForIn(
             binding: _js_parser_for_binding(header.slice(0, in_idx)),
             object: _js_parser_expression(ps, d + 1, header.slice(in_idx + 4, header.byte_len())),
-            body: body
+            body: _js_parser_for_var_body(header.slice(0, in_idx), body)
         )
     # Guard against a malformed header with no `;` becoming an infinite loop
     # (default cond `true`, no update). Treat it as a plain block.
@@ -674,7 +787,7 @@ fn _js_parser_class_statement(ps: JsParseState, d: i64, stmt: text) -> JsStateme
         val mbe = _js_parser_matching_brace_d(stmt, body_start, d)
         if mbe < 0 or mbe > body_end:
             break
-        val mbody_plain = _js_parse_program_at(ps, d + 1, lowered.prologue + stmt.slice(body_start + 1, mbe))
+        val mbody_plain = _js_parser_hoist_vars(_js_parse_program_at(ps, d + 1, lowered.prologue + stmt.slice(body_start + 1, mbe)))
         val mbody = if mkind != JS_CO_NONE: js_coroutine_mark_body(mbody_plain, mkind) else: mbody_plain
         var member_key = mname
         if accessor != "":
@@ -1269,11 +1382,11 @@ fn _js_parser_arrow_expression(ps: JsParseState, d: i64, expr: text, arrow: i64)
     if body_text.starts_with("{"):
         val body_end = _js_need_close(ps, _js_parser_matching_brace_d(body_text, 0, d))
         if body_end >= 0:
-            return JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d + 1, lowered.prologue + body_text.slice(1, body_end)), is_arrow: true)
+            return JsExpression.ArrowFunction(params: params, body: _js_parser_hoist_vars(_js_parse_program_at(ps, d + 1, lowered.prologue + body_text.slice(1, body_end))), is_arrow: true)
         return JsExpression.ArrowFunction(params: params, body: [], is_arrow: true)
     var expr_body: [JsStatement] = if lowered.prologue == "": [] else: _js_parse_program_at(ps, d + 1, lowered.prologue)
     expr_body.push(JsStatement.Return(value: _js_parser_expression(ps, d + 1, body_text)))
-    JsExpression.ArrowFunction(params: params, body: expr_body, is_arrow: true)
+    JsExpression.ArrowFunction(params: params, body: _js_parser_hoist_vars(expr_body), is_arrow: true)
 
 fn _js_parser_postfix(ps: JsParseState, d: i64, expr: text) -> JsExpression:
     val n = expr.byte_len()
@@ -1591,7 +1704,7 @@ fn _js_parser_function_expression(ps: JsParseState, d: i64, expr: text, pos: i64
     if body_end < 0:
         return JsExpression.ArrowFunction(params: params, body: [], is_arrow: false)
     val body_text = expr.slice(body_start + 1, body_end)
-    JsExpression.ArrowFunction(params: params, body: _js_parse_program_at(ps, d, lowered.prologue + body_text), is_arrow: false)
+    JsExpression.ArrowFunction(params: params, body: _js_parser_hoist_vars(_js_parse_program_at(ps, d, lowered.prologue + body_text)), is_arrow: false)
 
 fn _js_parser_is_digit(ch: text) -> bool:
     ch >= "0" and ch <= "9"

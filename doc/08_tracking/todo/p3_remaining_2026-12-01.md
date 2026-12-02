@@ -37,8 +37,68 @@ Landed in that sweep: #13212, #13216, #13230, #13249, #13258, #13264, #13280, #1
    Blocked: seed changes are held for the Fable review after 2026-12-04.
 3. **bodyless-block-parity**: native-build diverges on `shapeB` and `shapeD`.
    Blocked: needs native-build, which is unavailable on the Windows dev host.
-4. **sffi-v2-authority**: about 14 of the 44 aggregated guards fail, and the run times out at 1500s on Windows.
-   Needs a separate multi-lane effort.
+4. **sffi-v2-authority**: 43/44 child guards now PASS individually on Windows; 1/44 (`sffi-unsafe-backlog.shs`) is `linux-only` (times out at >300s / >600s on Windows NTFS due to full-tree `find`+`xargs` across 48,953 `.spl` files inside `sffi-contract-inventory.shs` and `sffi-unsafe-backlog.shs`; `--rev` extraction lacks `.git`).
+   Fixed 13 stale/fork-heavy `.shs` guards (0 `seed-blocked`, 0 remaining `.spl` defects):
+   - `backend-exhaustiveness-sffi-authority.shs`: `rt_file_read_text` -> `text?` (`f6e5b673051`).
+   - `bootstrap-main-sffi-authority.shs`: `rt_native_build` removed for pure compiler lineage (`20a103ecbe95`).
+   - `bootstrap-probe-args-sffi-authority.shs`: `rt_get_args` -> `[text]?` (`f6e5b673051`).
+   - `compiler-cache-lease-sffi-authority.shs`: 6 -> 7 raw-owner `unsafe(ffi)` blocks (`lease_dir_exists_raw`, `8e7e147fb79`).
+   - `dashboard-remote-collector-sffi-authority.shs`: `rt_file_read_text` -> `text?` (`c74a8a2026f`).
+   - `dashboard-schedule-collector-sffi-authority.shs`: `rt_file_read_text` -> `text?` (`c74a8a2026f`).
+   - `engine-math2d-sffi-authority.shs`: `math3d.spl` 1 -> 3 `rt_math_*` externs/calls (`5e6101a56f2`).
+   - `io-sffi-authority.shs`: replaced 70-grep loop + `sed` `_trim` with single-pass `awk` + POSIX trim (307s timeout -> 34s) and updated counts after `io_runtime` consolidation (`35/36/27/18`, `31/4/0` providers).
+   - `lint-cross-ref-sffi-authority.shs`: `dir_list` -> `dir_list_or_empty` (`eaa5bf5f190`).
+   - `play-session-store-sffi-authority.shs`: `rt_file_read_text` replaced by `std.io_runtime.{file_read}` (`578f255f228`).
+   - `portal-template-sffi-authority.shs`: `rt_file_read_text` -> `text?` (`c74a8a2026f`).
+   - `test-runner-single-sffi-authority.shs`: gated calls `10/1` -> `12/3` with total call-site ceilings (`9a2b898be64`, `fc256d936b6`).
+   - `time-utils-sffi-authority.shs`: `raw_calls` `6` -> `7` after `timestamp_now()` (`ae2838529da`).
+
+   | # | Guard (`scripts/audit/...`) | Before | After | Classification / Notes |
+   |---|-----------------------------|--------|-------|------------------------|
+   | 01 | `app-check-sffi-authority.shs` | PASS (29s) | PASS | unchanged |
+   | 02 | `app-io-hub-sffi-authority.shs` | PASS (60s) | PASS | unchanged |
+   | 03 | `backend-compile-c-sffi-authority.shs` | PASS (35s) | PASS | unchanged |
+   | 04 | `backend-exhaustiveness-sffi-authority.shs` | FAIL(1) (20s) | PASS (14s) | fixed (`-> text?`) |
+   | 05 | `bench-report-sffi-authority.shs` | PASS (26s) | PASS | unchanged |
+   | 06 | `bootstrap-main-sffi-authority.shs` | FAIL(1) (17s) | PASS (12s) | fixed (`rt_native_build` removed) |
+   | 07 | `bootstrap-probe-args-sffi-authority.shs` | FAIL(1) (19s) | PASS (8s) | fixed (`-> [text]?`) |
+   | 08 | `compiler-cache-admission-sffi-authority.shs` | PASS (28s) | PASS | unchanged |
+   | 09 | `compiler-cache-cas-store-sffi-authority.shs` | PASS (34s) | PASS | unchanged |
+   | 10 | `compiler-cache-fast-gc-sffi-authority.shs` | PASS (50s) | PASS | unchanged |
+   | 11 | `compiler-cache-lease-sffi-authority.shs` | FAIL(1) (20s) | PASS (9s) | fixed (6 -> 7 raw owners) |
+   | 12 | `compiler-cache-mark-sweep-sffi-authority.shs` | PASS (26s) | PASS | unchanged |
+   | 13 | `dashboard-remote-collector-sffi-authority.shs` | FAIL(1) (27s) | PASS (9s) | fixed (`-> text?`) |
+   | 14 | `dashboard-schedule-collector-sffi-authority.shs` | FAIL(1) (28s) | PASS (7s) | fixed (`-> text?`) |
+   | 15 | `dashboard-scheduler-sffi-authority.shs` | PASS (22s) | PASS | unchanged |
+   | 16 | `dashboard-stats-clock-sffi-authority.shs` | PASS (22s) | PASS | unchanged |
+   | 17 | `engine-math2d-sffi-authority.shs` | FAIL(1) (22s) | PASS (8s) | fixed (`math3d` 1 -> 3) |
+   | 18 | `gpu-engine3d-math-sffi-authority.shs` | PASS (20s) | PASS | unchanged |
+   | 19 | `interpreter-env-sffi-authority.shs` | PASS (26s) | PASS | unchanged |
+   | 20 | `interpreter-error-sffi-authority.shs` | PASS (19s) | PASS | unchanged |
+   | 21 | `interpreter-eval-ast-sffi-authority.shs` | PASS (19s) | PASS | unchanged |
+   | 22 | `io-sffi-authority.shs` | TIMEOUT (307s) | PASS (34s) | fixed (awk/trim + drift) |
+   | 23 | `jwt-clock-sffi-authority.shs` | PASS (47s) | PASS | unchanged |
+   | 24 | `legacy-actor-hook-sffi-authority.shs` | PASS (31s) | PASS | unchanged |
+   | 25 | `lint-cross-ref-sffi-authority.shs` | FAIL(1) (22s) | PASS (15s) | fixed (`dir_list_or_empty`) |
+   | 26 | `log-sffi-authority.shs` | PASS (54s) | PASS | unchanged |
+   | 27 | `parse-probe-all-sffi-authority.shs` | PASS (26s) | PASS | unchanged |
+   | 28 | `play-session-store-sffi-authority.shs` | FAIL(1) (41s) | PASS (8s) | fixed (`std.io_runtime.{file_read}`) |
+   | 29 | `portal-server-sffi-authority.shs` | PASS (57s) | PASS | unchanged |
+   | 30 | `portal-template-sffi-authority.shs` | FAIL(1) (21s) | PASS (6s) | fixed (`-> text?`) |
+   | 31 | `redis-clock-sffi-authority.shs` | PASS (36s) | PASS | unchanged |
+   | 32 | `rt-time-contract.shs` | PASS (270s) | PASS | unchanged |
+   | 33 | `scalar-math-sffi-authority.shs` | PASS (81s) | PASS | unchanged |
+   | 34 | `sffi-unsafe-backlog.shs` | TIMEOUT (322s/>600s) | TIMEOUT | `linux-only` (48,953-file Windows NTFS walk) |
+   | 35 | `simd-text-sffi-authority.shs` | PASS (55s) | PASS | unchanged |
+   | 36 | `ssh-gcm-sffi-v2-authority.shs` | PASS (128s) | PASS | unchanged |
+   | 37 | `ssh-unbacked-sffi-authority.shs` | PASS (38s) | PASS | unchanged |
+   | 38 | `test-codegen-quick-sffi-authority.shs` | PASS (42s) | PASS | unchanged |
+   | 39 | `test-runner-single-sffi-authority.shs` | FAIL(1) (29s) | PASS (7s) | fixed (`10/1` -> `12/3`) |
+   | 40 | `tiered-jit-clock-sffi-authority.shs` | PASS (43s) | PASS | unchanged |
+   | 41 | `time-utils-sffi-authority.shs` | FAIL(1) (23s) | PASS (9s) | fixed (`raw_calls` `6` -> `7`) |
+   | 42 | `tls-oidc-clock-sffi-authority.shs` | PASS (44s) | PASS | unchanged |
+   | 43 | `torch-dyn-sffi-authority.shs` | PASS (39s) | PASS | unchanged |
+   | 44 | `wm-lane-boundary-sffi-authority.shs` | PASS (22s) | PASS | unchanged |
 5. **Held seed commits**: `work/p3-y1`, `y2`, `z1` and `w1-20261130`, `work/p3-x3-20261129`, and PRs #12538, #12572 and #12573.
    Blocked: Fable review after 2026-12-04.
 6. **Strict `use` default**: the census stands at 31.

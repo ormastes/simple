@@ -633,6 +633,14 @@ Added in the third round (re-review FIX-FIRST, 2026-12-02):
   `sandbox_exit::before_fatal()` (`typed_f64_store_type_trap` did not). The
   packed-`[f64]` branch of `rt_array_sort` polls while armed
   (`a_long_packed_f64_sort_stops_at_the_deadline`).
+- **Packed `[f64]` vs other array kinds (2026-12-02).** Every inlined
+  Cranelift typed-word writer (`[u32]`/`[u64]` set, push, known-slot store)
+  branches cold to `rt_typed_f64_store_type_trap` on flag 0x80 through
+  `trap_typed_word_store_into_packed_f64`; add that call to any new inline
+  word writer. `+` of packed f64 with another kind boxes both sides in both
+  runtimes; extending a `[u64]` from a packed f64 traps (both runtimes, exit
+  70). Seed `insert` converts an int literal into a `[f64]` like push/index
+  store. Plan: `doc/03_plan/compiler/native_codegen/unboxed_f64_array_storage.md` § 9-10.
 
 - **Enum identity on a match.** `rt_enum_check_variant(v, id, disc)` with
   `id == 0` compares the index only. Lowering takes `id` from the SUBJECT's

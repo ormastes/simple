@@ -2670,6 +2670,17 @@ fn typed_f64_store_type_trap() -> ! {
     std::process::exit(70);
 }
 
+/// A packed `[f64]` source extended into a `[u64]` destination (reachable
+/// only through `any`/unsafe). Same report and exit status as the C lane's
+/// `spl_core_f64_into_words_trap`.
+fn f64_into_words_trap() -> ! {
+    eprintln!(
+        "Runtime error: array extend: a packed [f64] array cannot be copied into a [u64] array (a float is not converted). Refusing to copy."
+    );
+    crate::sandbox_exit::before_fatal();
+    std::process::exit(70);
+}
+
 /// Entry for compiled code that detects a non-float store into a packed
 /// `[f64]` array itself.
 #[no_mangle]
@@ -3009,6 +3020,12 @@ pub extern "C" fn rt_typed_words_u32_store_known_data_at(
         return false;
     }
     unsafe {
+        // An integer word is not a float (owner decision 2026-12-01), as in
+        // the u64 twin below.
+        let arr = _header_ptr as *const RuntimeArray;
+        if _header_ptr != 0 && (*arr).is_f64_packed() {
+            typed_f64_store_type_trap();
+        }
         *((data_ptr as *mut RuntimeValue).add(index as usize)) = RuntimeValue::from_int(value & 0xFFFF_FFFF);
         true
     }
@@ -3161,6 +3178,11 @@ pub extern "C" fn rt_array_extend_i64(dst: RuntimeValue, src: RuntimeValue, coun
             // Exactly one side holds raw doubles: copy element by element
             // through the generic accessors. A packed destination checks every
             // source element first, so a non-float leaves it unchanged.
+            // A packed f64 source into a `[u64]` destination is a type error:
+            // no float is converted into an integer word.
+            if !dst_f64 && (*dst_arr).is_u64_packed() {
+                f64_into_words_trap();
+            }
             if dst_f64 {
                 for i in 0..n as usize {
                     f64_store_bits((*src_arr).element_at(i));

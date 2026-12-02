@@ -1,4 +1,9 @@
+use std.spec.*
 use compiler.backend.native.{solve_layout, HotnessProfile, LayoutPhase}
+use compiler.backend.native.native_layout.{reorder_by_layout_with_phase_starts, native_elf_function_padding, native_alignment_padding}
+use compiler.backend.native.native_elf.{emit_elf_x86_64, emit_elf_aarch64, emit_elf_riscv64}
+use compiler.backend.native.mach_inst.{EncodedFunction, MachModule}
+use compiler.backend.linker.elf_parser.{ElfObject, elf_parse_object}
 use compiler.mir.mir_data.*
 use compiler.mir.mir_instructions.{MirBlock, MirTerminator, BlockId}
 use compiler.hir.hir_types.{SymbolId}
@@ -111,3 +116,87 @@ describe "Native Layout":
         val plan = solve_layout(module, profile)
 
         expect(names_in_phase(plan, LayoutPhase.Steady)).to_equal(["func_b", "func_c", "func_a"])
+
+
+fn encoded_layout_function(name: text) -> EncodedFunction:
+    EncodedFunction(name: name, code: [1, 2, 3, 4], relocations: [])
+
+fn layout_object(bytes: [i64]) -> ElfObject:
+    var payload: [u8] = []
+    for value in bytes:
+        payload.push(value as u8)
+    elf_parse_object(payload).unwrap()
+
+fn layout_symbol_offset(obj: ElfObject, name: text) -> i64:
+    for symbol in obj.symbols:
+        if symbol.name == name:
+            return symbol.st_value
+    -1
+
+fn expect_elf_layout(obj: ElfObject, within_phase: i64, extra_offset: i64):
+    expect(layout_symbol_offset(obj, "startup_root")).to_equal(0)
+    expect(layout_symbol_offset(obj, "startup_peer")).to_equal(within_phase)
+    expect(layout_symbol_offset(obj, "cold_live")).to_equal(4096)
+    expect(layout_symbol_offset(obj, "extra")).to_equal(extra_offset)
+    expect(layout_symbol_offset(obj, "cold_missing")).to_equal(-1)
+
+describe "Native target layout alignment":
+    it "marks the first emitted symbol of each phase and preserves unplanned function order":
+        # @req REQ-SSPEC-UNIT
+        step("Plan a cold phase whose first MIR symbol has no encoded function")
+        val mir = make_module([
+            make_function("startup_root", LayoutPhase.Startup, 1),
+            make_function("startup_peer", LayoutPhase.Startup, 2),
+            make_function("cold_missing", LayoutPhase.Cold, 3),
+            make_function("cold_live", LayoutPhase.Cold, 4)
+        ])
+        val encoded = [encoded_layout_function("extra"),
+            encoded_layout_function("cold_live"),
+            encoded_layout_function("startup_peer"),
+            encoded_layout_function("startup_root")]
+        val layout = reorder_by_layout_with_phase_starts(encoded, solve_layout(mir, nil))
+        val ordered = layout.functions
+        val phase_starts = layout.phase_starts
+        step("Verify the plan order and actual phase boundaries")
+        expect(ordered.len()).to_equal(4)
+        expect(ordered[0].name).to_equal("startup_root")
+        expect(ordered[1].name).to_equal("startup_peer")
+        expect(ordered[2].name).to_equal("cold_live")
+        expect(ordered[3].name).to_equal("extra")
+        expect(phase_starts.has("startup_root")).to_equal(true)
+        expect(phase_starts.has("cold_live")).to_equal(true)
+        expect(phase_starts.has("cold_missing")).to_equal(false)
+        expect(phase_starts.has("startup_peer")).to_equal(false)
+        expect(phase_starts.has("extra")).to_equal(false)
+
+    it "preserves instruction and phase offsets in actual x86_64 AArch64 and RV64 ELF objects":
+        # @req REQ-SSPEC-UNIT
+        step("Prepare identical synthetic four-byte encoded bodies for the object writers")
+        val mir = make_module([
+            make_function("startup_root", LayoutPhase.Startup, 1),
+            make_function("startup_peer", LayoutPhase.Startup, 2),
+            make_function("cold_missing", LayoutPhase.Cold, 3),
+            make_function("cold_live", LayoutPhase.Cold, 4)
+        ])
+        val encoded = [encoded_layout_function("extra"),
+            encoded_layout_function("cold_live"),
+            encoded_layout_function("startup_peer"),
+            encoded_layout_function("startup_root")]
+        val mach = MachModule(name: "native_layout", functions: [], data_sections: [], extern_symbols: [])
+        step("Inspect actual ELF symbol offsets without executing foreign machine code")
+        expect_elf_layout(layout_object(emit_elf_x86_64(encoded, mach, mir)), 16, 4112)
+        expect_elf_layout(layout_object(emit_elf_aarch64(encoded, mach, mir)), 4, 4100)
+        expect_elf_layout(layout_object(emit_elf_riscv64(encoded, mach, mir)), 4, 4100)
+
+    it "uses the caller selected alignment while preserving zero padding on aligned offsets":
+        # @req REQ-SSPEC-UNIT
+        step("Verify existing ELF phase and architecture-specific instruction defaults")
+        expect(native_elf_function_padding(4, true, 16)).to_equal(4092)
+        expect(native_elf_function_padding(4, true, 4)).to_equal(4092)
+        expect(native_elf_function_padding(4096, true, 4)).to_equal(0)
+        expect(native_elf_function_padding(4, false, 16)).to_equal(12)
+        expect(native_elf_function_padding(4, false, 4)).to_equal(0)
+        step("Verify the common section-relative helper used by Mach-O")
+        expect(native_alignment_padding(1, 4)).to_equal(3)
+        expect(native_alignment_padding(1, 16)).to_equal(15)
+        expect(native_alignment_padding(16, 16)).to_equal(0)

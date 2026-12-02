@@ -16,7 +16,7 @@ No earlier plan doc held a status for these stages, so this file is the status r
 
 ## Still open (NOT landed)
 - P5 fixtures and S1/S2/S3 (native lane).
-- Native arena proof for P2/P7 (native lane); until then selection stays experiments-only.
+- Native arena proof for P2/P7: attempted 2026-12-02 on the native lane (`scripts/check/check-native-collection-arena-proof.shs`). `linear` passes (identical MIR on both entry points, arena promote, Dict-identical transcript); `hash` segfaults in MIR lowering and `ordered` panics on i64 keys: `doc/08_tracking/bug/native_collection_selection_hash_segv_ordered_panic_2026-12-02.md`. Selection stays experiments-only.
 - Native `expect_panic` variant.
 - `use lazy` deferral covers the interpreter lane only; the JIT lane is still eager.
 - Filed bugs: `interpreter_generic_overload_candidate_never_scores_2026-11-30.md`, `seed_call_arg_operator_index_may_run_twice_2026-11-30.md`.

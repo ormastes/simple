@@ -20,6 +20,13 @@
 use compiler.mir.mir_data.{MirType}
 use compiler.hir.hir_types.{SymbolId}
 use compiler.mir.mir_instructions.{MirModule, MirFunction}
+use compiler.mir.mir_types.{MirTypeKind, MirConstValue, MirLocal, MirSignature, LocalId, LocalKind}
+use compiler.mir.mir_instruction_support.{
+    BlockId, SwitchCase, MirOperand, MirOperandKind, MirCallOrigin,
+    MirTerminator, MirBinOp, MirUnaryOp, AggregateKind, MirPlace, MirProjection, MirBorrowKind
+}
+use compiler.mir.mir_instruction_kinds.{MirInstKind}
+use compiler.mir.mir_instruction_graph.{MirBlock, MirInst}
 use compiler.mir.mir_json.{serialize_mir_function, serialize_mir_type}
 use compiler.mir_opt.dce (create_dce_pass, dce_run_on_function)
 use compiler.mir_opt.const_fold (create_const_fold_pass, cf_run_on_function)
@@ -1891,7 +1898,7 @@ fn run_pass_on_module_checked(
                     found.stable_name, orig_func)
                 if outcome.is_err(): return Err(outcome.err().unwrap())
                 val next_func = outcome.ok().unwrap().function
-                if serialize_mir_function(next_func) != serialize_mir_function(orig_func):
+                if not any_changed and not _mir_functions_equal_fast(orig_func, next_func):
                     any_changed = true
                 results.push(next_func)
                 order_pos = order_pos + 1
@@ -1970,6 +1977,595 @@ fn _run_fresh_typed_function_pass(kind: PassKind, func: MirFunction) -> MirFunct
         case _:
             func
 
+fn _mir_opt_local_id_equal(a: LocalId?, b: LocalId?) -> bool:
+    match a:
+        case Some(av):
+            match b:
+                case Some(bv): av.id == bv.id
+                case None: false
+        case None:
+            match b:
+                case None: true
+                case Some(_): false
+
+fn _mir_opt_block_id_equal(a: BlockId?, b: BlockId?) -> bool:
+    match a:
+        case Some(av):
+            match b:
+                case Some(bv): av.id == bv.id
+                case None: false
+        case None:
+            match b:
+                case None: true
+                case Some(_): false
+
+fn _mir_opt_text_equal(a: text?, b: text?) -> bool:
+    match a:
+        case Some(av):
+            match b:
+                case Some(bv): av == bv
+                case None: false
+        case None:
+            match b:
+                case None: true
+                case Some(_): false
+
+fn _mir_binop_tag(op: MirBinOp) -> i64:
+    match op:
+        case Add: 1
+        case Sub: 2
+        case Mul: 3
+        case Div: 4
+        case Rem: 5
+        case Pow: 6
+        case MatMul: 7
+        case BitAnd: 8
+        case BitOr: 9
+        case BitXor: 10
+        case Shl: 11
+        case Shr: 12
+        case Eq: 13
+        case Ne: 14
+        case Lt: 15
+        case Le: 16
+        case Gt: 17
+        case Ge: 18
+        case BroadcastAdd: 19
+        case BroadcastSub: 20
+        case BroadcastMul: 21
+        case BroadcastDiv: 22
+        case BroadcastPow: 23
+        case Offset: 24
+
+fn _mir_unaryop_tag(op: MirUnaryOp) -> i64:
+    match op:
+        case Neg: 1
+        case Not: 2
+        case BitNot: 3
+        case Transpose: 4
+
+fn _mir_call_origin_tag(origin: MirCallOrigin) -> i64:
+    match origin:
+        case Source: 1
+        case Runtime: 2
+        case Foreign: 3
+        case Unknown: 4
+
+fn _mir_borrow_kind_tag(bk: MirBorrowKind) -> i64:
+    match bk:
+        case Shared: 1
+        case Mutable: 2
+
+fn _mir_type_list_equal(a: [MirType], b: [MirType]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if not _mir_type_equal(a[i], b[i]):
+            return false
+        i = i + 1
+    true
+
+fn _mir_type_tag(k: MirTypeKind) -> i64:
+    match k:
+        case I8: 1
+        case I16: 2
+        case I32: 3
+        case I64: 4
+        case U8: 5
+        case U16: 6
+        case U32: 7
+        case U64: 8
+        case F32: 9
+        case F64: 10
+        case Bool: 11
+        case Char: 12
+        case Unit: 13
+        case Never: 14
+        case Nil: 15
+        case Vec4f: 16
+        case Vec8f: 17
+        case Vec4d: 18
+        case Vec4i: 19
+        case Vec8i: 20
+        case Vec16f: 21
+        case Vec8d: 22
+        case Vec16i: 23
+        case Ptr(_, _): 24
+        case Ref(_, _): 25
+        case FuncPtr(_): 26
+        case Array(_, _): 27
+        case Dict(_, _): 28
+        case Slice(_): 29
+        case Tuple(_): 30
+        case Struct(_): 31
+        case Enum(_): 32
+        case Result(_, _): 33
+        case Bits(_, _): 34
+        case Union(_): 35
+        case Opaque(_): 36
+        case ScalableVec(_, _): 37
+        case Promise(_): 38
+        case Generator(_, _): 39
+        case ActorType(_): 40
+
+fn _mir_type_equal(a: MirType, b: MirType) -> bool:
+    val ta = _mir_type_tag(a.kind)
+    val tb = _mir_type_tag(b.kind)
+    if ta != tb:
+        return false
+    if ta <= 23:
+        return true
+    match a.kind:
+        case I8 | I16 | I32 | I64 | U8 | U16 | U32 | U64 | F32 | F64 | Bool | Char | Unit | Never | Nil | Vec4f | Vec8f | Vec4d | Vec4i | Vec8i | Vec16f | Vec8d | Vec16i:
+            true
+        case Ptr(pa, ma):
+            match b.kind:
+                case Ptr(pb, mb): ma == mb and _mir_type_equal(pa, pb)
+                case _: false
+        case Ref(ra, ma):
+            match b.kind:
+                case Ref(rb, mb): ma == mb and _mir_type_equal(ra, rb)
+                case _: false
+        case FuncPtr(sa):
+            match b.kind:
+                case FuncPtr(sb): _mir_sig_equal(sa, sb)
+                case _: false
+        case Array(ea, sa):
+            match b.kind:
+                case Array(eb, sb): sa == sb and _mir_type_equal(ea, eb)
+                case _: false
+        case Dict(ka, va):
+            match b.kind:
+                case Dict(kb, vb): _mir_type_equal(ka, kb) and _mir_type_equal(va, vb)
+                case _: false
+        case Slice(ea):
+            match b.kind:
+                case Slice(eb): _mir_type_equal(ea, eb)
+                case _: false
+        case Tuple(ea):
+            match b.kind:
+                case Tuple(eb): _mir_type_list_equal(ea, eb)
+                case _: false
+        case Struct(sa):
+            match b.kind:
+                case Struct(sb): sa.id == sb.id
+                case _: false
+        case Enum(sa):
+            match b.kind:
+                case Enum(sb): sa.id == sb.id
+                case _: false
+        case Result(oa, ea):
+            match b.kind:
+                case Result(ob, eb): _mir_type_equal(oa, ob) and _mir_type_equal(ea, eb)
+                case _: false
+        case Bits(wa, sa):
+            match b.kind:
+                case Bits(wb, sb): wa == wb and sa == sb
+                case _: false
+        case Union(ma):
+            match b.kind:
+                case Union(mb): _mir_type_list_equal(ma, mb)
+                case _: false
+        case Opaque(na):
+            match b.kind:
+                case Opaque(nb): na == nb
+                case _: false
+        case ScalableVec(ea, la):
+            match b.kind:
+                case ScalableVec(eb, lb): la == lb and _mir_type_equal(ea, eb)
+                case _: false
+        case Promise(ia):
+            match b.kind:
+                case Promise(ib): _mir_type_equal(ia, ib)
+                case _: false
+        case Generator(ya, ra):
+            match b.kind:
+                case Generator(yb, rb): _mir_type_equal(ya, yb) and _mir_type_equal(ra, rb)
+                case _: false
+        case ActorType(ma):
+            match b.kind:
+                case ActorType(mb): _mir_type_equal(ma, mb)
+                case _: false
+
+fn _mir_sig_equal(a: MirSignature, b: MirSignature) -> bool:
+    if a.is_variadic != b.is_variadic or a.params_known != b.params_known or
+            a.declared_params_known != b.declared_params_known:
+        return false
+    if not _mir_type_equal(a.return_type, b.return_type):
+        return false
+    if not _mir_type_list_equal(a.params, b.params):
+        return false
+    _mir_type_list_equal(a.declared_params, b.declared_params)
+
+fn _mir_const_equal(a: MirConstValue, b: MirConstValue) -> bool:
+    match a:
+        case Int(va):
+            match b:
+                case Int(vb): va == vb
+                case _: false
+        case Float(va):
+            match b:
+                case Float(vb): va == vb
+                case _: false
+        case FloatLexeme(va):
+            match b:
+                case FloatLexeme(vb): va == vb
+                case _: false
+        case Bool(va):
+            match b:
+                case Bool(vb): va == vb
+                case _: false
+        case Str(va):
+            match b:
+                case Str(vb): va == vb
+                case _: false
+        case Zero:
+            match b:
+                case Zero: true
+                case _: false
+        case Array(ea):
+            match b:
+                case Array(eb):
+                    if ea.len() != eb.len():
+                        return false
+                    var i = 0
+                    while i < ea.len():
+                        if not _mir_const_equal(ea[i], eb[i]):
+                            return false
+                        i = i + 1
+                    true
+                case _: false
+        case Tuple(ea):
+            match b:
+                case Tuple(eb):
+                    if ea.len() != eb.len():
+                        return false
+                    var i = 0
+                    while i < ea.len():
+                        if not _mir_const_equal(ea[i], eb[i]):
+                            return false
+                        i = i + 1
+                    true
+                case _: false
+        case Struct(_):
+            false
+
+fn _mir_operand_equal(a: MirOperand, b: MirOperand) -> bool:
+    if _mir_call_origin_tag(a.call_origin) != _mir_call_origin_tag(b.call_origin):
+        return false
+    match a.kind:
+        case Copy(la):
+            match b.kind:
+                case Copy(lb): la.id == lb.id
+                case _: false
+        case Move(la):
+            match b.kind:
+                case Move(lb): la.id == lb.id
+                case _: false
+        case Const(va, ta):
+            match b.kind:
+                case Const(vb, tb): _mir_const_equal(va, vb) and _mir_type_equal(ta, tb)
+                case _: false
+
+fn _mir_operand_list_equal(a: [MirOperand], b: [MirOperand]) -> bool:
+    if a.len() != b.len():
+        return false
+    var i = 0
+    while i < a.len():
+        if not _mir_operand_equal(a[i], b[i]):
+            return false
+        i = i + 1
+    true
+
+fn _mir_opt_operand_equal(a: MirOperand?, b: MirOperand?) -> bool:
+    match a:
+        case Some(av):
+            match b:
+                case Some(bv): _mir_operand_equal(av, bv)
+                case None: false
+        case None:
+            match b:
+                case None: true
+                case Some(_): false
+
+fn _mir_agg_kind_equal(a: AggregateKind, b: AggregateKind) -> bool:
+    match a:
+        case Array(ta):
+            match b:
+                case Array(tb): _mir_type_equal(ta, tb)
+                case _: false
+        case Tuple:
+            match b:
+                case Tuple: true
+                case _: false
+        case Struct(sa):
+            match b:
+                case Struct(sb): sa.id == sb.id
+                case _: false
+        case Enum(sa, va):
+            match b:
+                case Enum(sb, vb): sa.id == sb.id and va == vb
+                case _: false
+
+fn _mir_place_equal(a: MirPlace, b: MirPlace) -> bool:
+    if a.local.id != b.local.id or a.projection.len() != b.projection.len():
+        return false
+    var i = 0
+    while i < a.projection.len():
+        val pa = a.projection[i]
+        val pb = b.projection[i]
+        val ok = match pa:
+            case Deref:
+                match pb:
+                    case Deref: true
+                    case _: false
+            case Field(ia):
+                match pb:
+                    case Field(ib): ia == ib
+                    case _: false
+            case Index(la):
+                match pb:
+                    case Index(lb): la.id == lb.id
+                    case _: false
+            case Downcast(va):
+                match pb:
+                    case Downcast(vb): va == vb
+                    case _: false
+        if not ok:
+            return false
+        i = i + 1
+    true
+
+fn _mir_term_equal(a: MirTerminator, b: MirTerminator) -> bool:
+    match a:
+        case Goto(ta):
+            match b:
+                case Goto(tb): ta.id == tb.id
+                case _: false
+        case Ret(va):
+            match b:
+                case Ret(vb): _mir_opt_operand_equal(va, vb)
+                case _: false
+        case If(ca, ta, ea):
+            match b:
+                case If(cb, tb, eb):
+                    ta.id == tb.id and ea.id == eb.id and _mir_operand_equal(ca, cb)
+                case _: false
+        case Switch(va, ta, da):
+            match b:
+                case Switch(vb, tb, db):
+                    if da.id != db.id or ta.len() != tb.len() or not _mir_operand_equal(va, vb):
+                        return false
+                    var i = 0
+                    while i < ta.len():
+                        if ta[i].value != tb[i].value or ta[i].target.id != tb[i].target.id:
+                            return false
+                        i = i + 1
+                    true
+                case _: false
+        case Unreachable:
+            match b:
+                case Unreachable: true
+                case _: false
+        case Abort(ma):
+            match b:
+                case Abort(mb): ma == mb
+                case _: false
+        case Throw(pa, ta):
+            match b:
+                case Throw(pb, tb): _mir_operand_equal(pa, pb) and _mir_operand_equal(ta, tb)
+                case _: false
+        case Resume(pa, ta):
+            match b:
+                case Resume(pb, tb): _mir_operand_equal(pa, pb) and _mir_operand_equal(ta, tb)
+                case _: false
+        case CallTerminator(da, fa, aa, na, ua, upa, uta):
+            match b:
+                case CallTerminator(db, fb, ab, nb, ub, upb, utb):
+                    if na.id != nb.id or not _mir_opt_local_id_equal(da, db):
+                        return false
+                    if not _mir_opt_block_id_equal(ua, ub) or not _mir_opt_local_id_equal(upa, upb) or
+                            not _mir_opt_local_id_equal(uta, utb):
+                        return false
+                    _mir_operand_equal(fa, fb) and _mir_operand_list_equal(aa, ab)
+                case _: false
+
+fn _mir_inst_kind_equal(a: MirInstKind, b: MirInstKind) -> bool:
+    match a:
+        case Const(da, va, ta):
+            match b:
+                case Const(db, vb, tb): da.id == db.id and _mir_const_equal(va, vb) and _mir_type_equal(ta, tb)
+                case _: false
+        case Copy(da, sa):
+            match b:
+                case Copy(db, sb): da.id == db.id and sa.id == sb.id
+                case _: false
+        case Move(da, sa):
+            match b:
+                case Move(db, sb): da.id == db.id and sa.id == sb.id
+                case _: false
+        case Drop(la):
+            match b:
+                case Drop(lb): la.id == lb.id
+                case _: false
+        case BinOp(da, oa, la, ra):
+            match b:
+                case BinOp(db, ob, lb, rb):
+                    da.id == db.id and _mir_binop_tag(oa) == _mir_binop_tag(ob) and
+                        _mir_operand_equal(la, lb) and _mir_operand_equal(ra, rb)
+                case _: false
+        case UnaryOp(da, oa, xa):
+            match b:
+                case UnaryOp(db, ob, xb):
+                    da.id == db.id and _mir_unaryop_tag(oa) == _mir_unaryop_tag(ob) and
+                        _mir_operand_equal(xa, xb)
+                case _: false
+        case CheckedBinOp(da, oa, la, ra):
+            match b:
+                case CheckedBinOp(db, ob, lb, rb):
+                    da.id == db.id and _mir_binop_tag(oa) == _mir_binop_tag(ob) and
+                        _mir_operand_equal(la, lb) and _mir_operand_equal(ra, rb)
+                case _: false
+        case Alloc(da, ta):
+            match b:
+                case Alloc(db, tb): da.id == db.id and _mir_type_equal(ta, tb)
+                case _: false
+        case Load(da, pa):
+            match b:
+                case Load(db, pb): da.id == db.id and _mir_operand_equal(pa, pb)
+                case _: false
+        case Store(pa, va):
+            match b:
+                case Store(pb, vb): _mir_operand_equal(pa, pb) and _mir_operand_equal(va, vb)
+                case _: false
+        case GetElementPtr(da, ba, ia):
+            match b:
+                case GetElementPtr(db, bb, ib):
+                    da.id == db.id and _mir_operand_equal(ba, bb) and _mir_operand_list_equal(ia, ib)
+                case _: false
+        case LoadGlobal(da, sa):
+            match b:
+                case LoadGlobal(db, sb): da.id == db.id and sa.id == sb.id
+                case _: false
+        case StoreGlobal(sa, va):
+            match b:
+                case StoreGlobal(sb, vb): sa.id == sb.id and _mir_operand_equal(va, vb)
+                case _: false
+        case Aggregate(da, ka, oa):
+            match b:
+                case Aggregate(db, kb, ob):
+                    da.id == db.id and _mir_agg_kind_equal(ka, kb) and _mir_operand_list_equal(oa, ob)
+                case _: false
+        case GetField(da, ba, fa):
+            match b:
+                case GetField(db, bb, fb): da.id == db.id and fa == fb and _mir_operand_equal(ba, bb)
+                case _: false
+        case SetField(ba, fa, va):
+            match b:
+                case SetField(bb, fb, vb): fa == fb and _mir_operand_equal(ba, bb) and _mir_operand_equal(va, vb)
+                case _: false
+        case Cast(da, oa, ta):
+            match b:
+                case Cast(db, ob, tb): da.id == db.id and _mir_operand_equal(oa, ob) and _mir_type_equal(ta, tb)
+                case _: false
+        case Bitcast(da, oa, ta):
+            match b:
+                case Bitcast(db, ob, tb): da.id == db.id and _mir_operand_equal(oa, ob) and _mir_type_equal(ta, tb)
+                case _: false
+        case Call(da, fa, aa):
+            match b:
+                case Call(db, fb, ab):
+                    _mir_opt_local_id_equal(da, db) and _mir_operand_equal(fa, fb) and _mir_operand_list_equal(aa, ab)
+                case _: false
+        case CallIndirect(da, pa, aa, sa):
+            match b:
+                case CallIndirect(db, pb, ab, sb):
+                    _mir_opt_local_id_equal(da, db) and _mir_operand_equal(pa, pb) and
+                        _mir_operand_list_equal(aa, ab) and _mir_sig_equal(sa, sb)
+                case _: false
+        case Intrinsic(da, na, aa):
+            match b:
+                case Intrinsic(db, nb, ab):
+                    na == nb and _mir_opt_local_id_equal(da, db) and _mir_operand_list_equal(aa, ab)
+                case _: false
+        case Ref(da, bka, pa):
+            match b:
+                case Ref(db, bkb, pb):
+                    da.id == db.id and _mir_borrow_kind_tag(bka) == _mir_borrow_kind_tag(bkb) and
+                        _mir_place_equal(pa, pb)
+                case _: false
+        case DebugValue(la, na):
+            match b:
+                case DebugValue(lb, nb): la.id == lb.id and na == nb
+                case _: false
+        case Nop:
+            match b:
+                case Nop: true
+                case _: false
+        case GlobalAddr(da, sa, ma):
+            match b:
+                case GlobalAddr(db, sb, mb): da.id == db.id and sa.id == sb.id and ma == mb
+                case _: false
+        case _:
+            false
+
+fn _mir_local_kind_equal(a: LocalKind, b: LocalKind) -> bool:
+    match a:
+        case Arg(ia):
+            match b:
+                case Arg(ib): ia == ib
+                case _: false
+        case Var:
+            match b:
+                case Var: true
+                case _: false
+        case Temp:
+            match b:
+                case Temp: true
+                case _: false
+        case Return:
+            match b:
+                case Return: true
+                case _: false
+
+fn _mir_functions_equal_fast(a: MirFunction, b: MirFunction) -> bool:
+    if a.symbol.id != b.symbol.id or a.name != b.name or a.entry_block.id != b.entry_block.id:
+        return false
+    if a.locals.len() != b.locals.len() or a.blocks.len() != b.blocks.len():
+        return false
+    if a.is_generic_template != b.is_generic_template or a.is_kernel != b.is_kernel or
+            a.is_export_c != b.is_export_c or a.export_name != b.export_name or
+            a.is_inline != b.is_inline or a.is_naked != b.is_naked:
+        return false
+    if not _mir_sig_equal(a.signature, b.signature):
+        return false
+    var li = 0
+    while li < a.locals.len():
+        val la = a.locals[li]
+        val lb = b.locals[li]
+        if la.id.id != lb.id.id or la.is_ghost != lb.is_ghost or
+                not _mir_local_kind_equal(la.kind, lb.kind) or
+                not _mir_opt_text_equal(la.name, lb.name) or
+                not _mir_type_equal(la.type_, lb.type_):
+            return false
+        li = li + 1
+    var bi = 0
+    while bi < a.blocks.len():
+        val ba = a.blocks[bi]
+        val bb = b.blocks[bi]
+        if ba.id.id != bb.id.id or ba.instructions.len() != bb.instructions.len() or
+                not _mir_opt_text_equal(ba.label, bb.label) or
+                not _mir_term_equal(ba.terminator, bb.terminator):
+            return false
+        var ii = 0
+        while ii < ba.instructions.len():
+            if not _mir_inst_kind_equal(ba.instructions[ii].kind, bb.instructions[ii].kind):
+                return false
+            ii = ii + 1
+        bi = bi + 1
+    true
+
 fn _run_typed_function_pass_on_module(kind: PassKind, module: MirModule) -> MirModule:
     """Run a per-function pass immutably, preserving original SymbolId keys."""
     val orig_keys = module.functions.keys()
@@ -1979,7 +2575,7 @@ fn _run_typed_function_pass_on_module(kind: PassKind, module: MirModule) -> MirM
     while i < orig_keys.len():
         val orig_func: MirFunction = module.functions[orig_keys[i]]
         val updated: MirFunction = _run_fresh_typed_function_pass(kind, orig_func)
-        if serialize_mir_function(updated) != serialize_mir_function(orig_func):
+        if not any_changed and not _mir_functions_equal_fast(orig_func, updated):
             any_changed = true
         next_funcs.push(updated)
         i = i + 1

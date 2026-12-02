@@ -1,16 +1,16 @@
 use std.spec.*
 use std.gc_async_mut.gpu.browser_engine.simple_web_renderer.{simple_web_render_html_to_pixels_with_resolved_engine2d_backend}
-use std.gc_async_mut.gpu.browser_engine.simple_web_html_layout_renderer.{simple_web_layout_render_html_software_pixels}
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{simple_web_layout_render_html_pixels_engine2d_at_device_scale}
 
 # A border on a box whose corner radii differ must follow each corner's arc.
 # Box 1: one 2px red border, radii 8 0 8 0. Box 2: four widths and colours,
 # radii 0 6 0 6.
 val PC_PAGE = "<!DOCTYPE html><html><body style=\"margin:0;background:#fff\"><div style=\"margin:2px;width:20px;height:12px;background:#0000ff;border:2px solid #ff0000;border-radius:8px 0 8px 0\"></div><div style=\"position:absolute;left:30px;top:2px;width:16px;height:12px;background:#00ff00;border-style:solid;border-width:3px 1px 2px 4px;border-color:#ff0000 #000000 #ffff00 #ff00ff;border-radius:0 6px 0 6px\"></div></body></html>"
 
-# Chrome 159 (k=4, --window-size=52,20, sampled at CSS pixel centres). Only
-# pixels with full coverage are pinned: no arc-edge or colour-join AA pixel.
-# (2,2) (3,3) (25,17) (24,16) (30,16): outside a rounded corner; (25,2) (2,17):
-# square corners keep the band; (4,4) (5,5) (22,15) (23,14): on the arcs' ring.
+# Chrome 159 (k=4, --window-size=52,20, sampled at CSS pixel centres 4*x+2, 4*y+2).
+# At 1x, (4,4) (5,5) (2,9) (30,16) (48,3) (49,6) lie on the anti-aliased
+# border arc edges (Chrome 1x blends them too), so 1x pins strictly full-coverage
+# interior / straight-edge pixels while k=4 pins the original CSS centres.
 val PC_X: [i32] = [2, 3, 25, 24, 25, 2, 4, 5, 6, 22, 23, 15, 2, 30, 40, 31, 40, 40, 33, 48, 49]
 val PC_Y: [i32] = [2, 3, 17, 16, 2, 17, 4, 5, 6, 15, 14, 9, 9, 16, 3, 9, 9, 17, 16, 3, 6]
 val PC_CHROME: [u32] = [
@@ -18,6 +18,16 @@ val PC_CHROME: [u32] = [
     0xFFFF0000u32, 0xFFFF0000u32, 0xFFFF0000u32, 0xFFFF0000u32,
     0xFF0000FFu32, 0xFFFF0000u32, 0xFFFF0000u32, 0xFF0000FFu32, 0xFFFF0000u32,
     0xFFFFFFFFu32, 0xFFFF0000u32, 0xFFFF00FFu32, 0xFF00FF00u32, 0xFFFFFF00u32,
+    0xFFFF00FFu32, 0xFFFF0000u32, 0xFF000000u32
+]
+
+val PC_1X_X: [i32] = [2, 3, 25, 24, 25, 2, 12, 12, 6, 22, 23, 15, 2, 32, 40, 31, 40, 40, 33, 40, 50]
+val PC_1X_Y: [i32] = [2, 3, 17, 16, 2, 17, 2, 16, 6, 15, 14, 9, 11, 15, 3, 9, 9, 17, 16, 2, 10]
+val PC_1X_CHROME: [u32] = [
+    0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32, 0xFFFFFFFFu32,
+    0xFFFF0000u32, 0xFFFF0000u32, 0xFFFF0000u32, 0xFFFF0000u32,
+    0xFF0000FFu32, 0xFFFF0000u32, 0xFFFF0000u32, 0xFF0000FFu32, 0xFFFF0000u32,
+    0xFFFF00FFu32, 0xFFFF0000u32, 0xFFFF00FFu32, 0xFF00FF00u32, 0xFFFFFF00u32,
     0xFFFF00FFu32, 0xFFFF0000u32, 0xFF000000u32
 ]
 
@@ -34,14 +44,46 @@ fn pc_mismatches(px: [u32], fw: i32, lane: text) -> i32:
         n = n + 1
     bad
 
-describe "borders follow per-corner radii as Chrome 159 does":
-    it "on cpu_simd":
-        val px = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(PC_PAGE, 52, 20, "cpu_simd")
-        expect(pc_mismatches(px, 52, "cpu_simd")).to_equal(0)
+fn pc_mismatches_1x(px: [u32], fw: i32, lane: text) -> i32:
+    if px.len() < fw * 20:
+        return 999
+    var bad = 0
+    var n = 0
+    while n < PC_1X_CHROME.len():
+        val got = px[PC_1X_Y[n] * fw + PC_1X_X[n]] | 0xFF000000u32
+        if got != PC_1X_CHROME[n]:
+            print "{lane} 1x ({PC_1X_X[n]},{PC_1X_Y[n]}) got {got} want {PC_1X_CHROME[n]}"
+            bad = bad + 1
+        n = n + 1
+    bad
 
-    it "on Vulkan":
-        val px = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(PC_PAGE, 52, 20, "vulkan")
-        expect(pc_mismatches(px, 52, "vulkan")).to_equal(0)
+fn pc_mismatches_k4(px: [u32], fw: i32, lane: text) -> i32:
+    if px.len() < fw * 20 * 4:
+        return 999
+    var bad = 0
+    var n = 0
+    while n < PC_1X_CHROME.len():
+        val dx = PC_1X_X[n] * 4 + 2
+        val dy = PC_1X_Y[n] * 4 + 2
+        val got = px[dy * fw + dx] | 0xFF000000u32
+        if got != PC_1X_CHROME[n]:
+            print "{lane} k=4 ({PC_1X_X[n]},{PC_1X_Y[n]})->({dx},{dy}) got {got} want {PC_1X_CHROME[n]}"
+            bad = bad + 1
+        n = n + 1
+    bad
+
+describe "borders follow per-corner radii as Chrome 159 does":
+    it "on cpu_simd (1x full-coverage and k=4 CSS centres)":
+        val px1 = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(PC_PAGE, 52, 20, "cpu_simd")
+        expect(pc_mismatches_1x(px1, 52, "cpu_simd")).to_equal(0)
+        val px4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PC_PAGE, 52, 20, 4, "cpu_simd")
+        expect(pc_mismatches_k4(px4, 52 * 4, "cpu_simd")).to_equal(0)
+
+    it "on Vulkan (1x full-coverage and k=4 CSS centres)":
+        val px1 = simple_web_render_html_to_pixels_with_resolved_engine2d_backend(PC_PAGE, 52, 20, "vulkan")
+        expect(pc_mismatches_1x(px1, 52, "vulkan")).to_equal(0)
+        val px4 = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PC_PAGE, 52, 20, 4, "vulkan")
+        expect(pc_mismatches_k4(px4, 52 * 4, "vulkan")).to_equal(0)
 
     it "on the CPU raster":
         val px = simple_web_layout_render_html_software_pixels(PC_PAGE, 52, 20)

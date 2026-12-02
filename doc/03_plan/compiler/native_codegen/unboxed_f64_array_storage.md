@@ -210,7 +210,7 @@ of the same doubles and compares results.
 | B. header only | len, flags or the data pointer | `rt_len`, `rt_array_len`, `rt_is_present`, `rt_array_clear`, `rt_clear`, `rt_array_reserve`, `rt_array_header_ptr`, `rt_array_set_len_known`, `rt_array_is_byte_packed`, `rt_tuple_len`, `rt_array_data_ptr` (raw doubles), `rt_to_string` / `rt_core_format_enum` dispatch |
 | C. element decode, f64 tested first | reads box a fresh float; copies stay packed or box | `spl_core_slot_value` and everything routed through it (`spl_core_array_value_at`, `rt_index_get`, `rt_get`, `rt_array_at`, `rt_at`, `rt_array_last`, `rt_take`, `rt_drop`, `rt_array_filter` / `_find` / `_map` / `_all` / `_any`, `rt_array_all_truthy` / `_any_truthy`, `rt_array_enumerate`, `rt_array_pop`, `rt_pop`, `rt_string_join`, `rt_array_join_any`), `rt_array_get`, `rt_tuple_get`, `rt_core_format_array_like`, `rt_core_array_eq` (`rt_native_eq`, `rt_bdd_expect_eq_rv`), `rt_core_dict_array_hash`, `rt_contains`, `rt_array_index_of`, `rt_find`, `rt_sort`, `rt_array_sorted`, `rt_array_max` / `_min`, `rt_array_sum`, `splc_array_numeric_at` (`rt_numeric_sum_f64`, `rt_numeric_dot_f64`), `rt_array_remove`, `rt_collection_remove`, `rt_reverse`, `rt_reverse_mut`, `rt_slice`, `rt_array_copy`, `rt_array_concat`, `rt_array_take`, `rt_typed_f64_at` |
 | D. value store | a float is unboxed, anything else traps before the array changes | `spl_core_store_element` (`rt_index_set`, `rt_push`), `rt_array_set` / `_set_text`, `rt_array_push`, `rt_array_insert`, `rt_tuple_set`, `rt_array_extend_i64`, `rt_typed_f64_set` / `_push` |
-| E. integer-word writers | the word is never a float: trap | `rt_typed_words_{u32,u64,i64}_{set,push}`, `rt_typed_words_u64_store_known_data_at`, `rt_array_fill_span`, `rt_array_write_span` (f64 on one side only; f64 -> f64 is a raw copy), `rt_bytes_u8_set`, `rt_typed_bytes_u8_push`, `rt_typed_bytes_{u32,u64}_le_set` |
+| E. integer-word writers | the word is never a float: trap | `rt_typed_words_{u32,u64,i64}_{set,push}`, `rt_typed_words_{u32,u64}_{push_known_at,push_known_data_at,store_known_data_at}` (Rust; C defines the u64 store), the seed's inlined Cranelift typed-word writers (`trap_typed_word_store_into_packed_f64`), `rt_array_fill_span`, `rt_array_write_span` (f64 on one side only; f64 -> f64 is a raw copy), `rt_bytes_u8_set`, `rt_typed_bytes_u8_push`, `rt_typed_bytes_{u32,u64}_le_set` |
 | F. integer / byte readers | refuse, or read the words as integers: tag tests, shifts and registry-checked boxes, no dereference | `rt_typed_words_*_at`, `typed_words_byte_at`, `rt_bytes_u8_at`, `rt_bytes_le_at`, `rt_typed_bytes_*_unchecked`, `rt_arm_array_get_byte_u32`, `rt_core_array_bytes_validate` / `_copy_checked`, `rt_array_bytes_store_checked`, `rt_array_bytes_basis_len` / `_ptr`, `rt_bytes_to_text`, `rt_tls_wire_from_bytes`, `rt_tls13_sha256`, `spl_sha2_512_family_digest`, `rt_pbkdf2_hmac_sha512`, `splc_utf8_array_to_bytes`, `spl_wffi_*`, `rt_write_u32s_to_raw`, `rt_write_fill_u32s_to_raw_checksum`, `rt_vulkan_copy_u32_slots`, `rt_http_headers_valid`, `rt_io_tcp_write`, `rt_io_socket_send_nosigpipe`, `rt_io_udp_send*`, `rt_gui_get_glyph_8x16` |
 | G. arrays the function creates itself | not reachable | `rt_byte_array_new_len`, `rt_random_bytes_c`, `rt_text_to_bytes`, `rt_string_bytes`, `rt_io_file_read*`, `rt_file_*read*bytes`, `rt_http_v2_tuple`, `rt_win_*`, `rt_bytes_from_raw`, `rt_io_recv_buffer_new`, `rt_tuple_new`, `rt_array_repeat`, `rt_array_new_uninit` |
 
@@ -226,6 +226,17 @@ Decided differences from the boxed array, each pinned in the selfcheck:
   the box header (`doc/08_tracking/bug/array_join_any_boxed_float_reads_box_as_text_2026-12-01.md`).
 - `rt_array_fill_span` and a mixed `rt_array_write_span` trap. Over a boxed
   float array they stored the box pointer as an integer.
+- `+` of a packed `[f64]` with any other array kind (boxed, `[u64]`, `[u8]`)
+  is the boxed array of both sides' values, in either order, in both
+  runtimes. In safe code a mismatched `+` is a compile error, so the runtime
+  sees it only through `any`/unsafe; nothing is stored into a packed array, so
+  there is no type error to trap. (C returned NULL for `[f64] + [u64]` until
+  2026-12-02.) `[u64] +` a tagged array still differs: C returns NULL, Rust
+  boxes; that predates the f64 lane.
+- Extending a `[u64]` destination from a packed `[f64]` source traps in both
+  runtimes (`array extend: a packed [f64] array cannot be copied into a [u64]
+  array`, exit 70) before the destination changes. A boxed destination still
+  takes the floats.
 
 Not given the lane, like the signed `[i64]` lane before it: the pure-Simple
 runtime twin (`src/runtime/simple_core/`) and the freestanding / baremetal C
@@ -237,7 +248,8 @@ Both compilers create a packed array only for a literal or `[]` in a slot
 declared `[f64]`, and emit `rt_typed_f64_at` / `_set` / `_push` only for a
 statically `[f64]` receiver. The seed gates this on its existing
 `signed_word_lane` flag (off for baremetal, WASM and FAM targets); pure-Simple
-on `packed_f64_lane_target_v1` (off for `baremetal`, `simpleos`, `none`). The
+on `packed_f64_lane_target_v1` (off for `baremetal`, `simpleos`, `none` and
+`wasm32`/`wasm64`, matching the seed since 2026-12-02). The
 seed's inline Cranelift `rt_array_get` / `rt_array_set` fast paths test the
 0x80 bit first and box / defer to the runtime. Literals in other positions
 (call argument, return value, struct field, `[x; n]`) stay boxed in the seed;

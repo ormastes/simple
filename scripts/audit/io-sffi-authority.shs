@@ -27,7 +27,12 @@ cknot() { # cknot <desc> <cmd...>  -- must FAIL
 # and, because io-sffi-authority is reached from the blocking push-tier gate
 # push-sffi-v2-authority, it blocked every push from a mac. The sibling audits
 # escape this only because they use `-eq`, which ignores leading blanks.
-_trim() { printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
+_trim() {
+    _v=$1
+    _v=${_v#"${_v%%[![:space:]]*}"}
+    _v=${_v%"${_v##*[![:space:]]}"}
+    printf '%s' "$_v"
+}
 ckeq() { # ckeq <desc> <actual> <expected>
     A_CHECKED=$((A_CHECKED+1))
     [ "$(_trim "$2")" = "$(_trim "$3")" ] || _fail "$1 (expected $3, actual $2)"
@@ -52,40 +57,58 @@ need_file "$module" "$L"
 need_file "$registry" "$L"
 need_file "$interpreter" "$L"
 
-# Counts grew 34->36 / 36->38 / 28->29 / 18->19 when `rt_file_read_text` and
-# `rt_path_basename` landed; both arrived with a full `@unsafe(reason: ...,
-# capabilities: [ffi])` extern annotation and an @always_inline wrapper, so
-# this is legitimate drift, not an unannotated breach.
-ckeq 'extern declarations' "$(cnt '^extern fn ' "$module")" 36
-ckeq 'mandatory-inline wrappers' "$(cnt '^@always_inline$' "$module")" 38
-ckeq 'lexically scoped unsafe blocks' "$(cnt 'unsafe(capabilities: \[ffi\]):' "$module")" 29
-ckeq 'unsafe facades (@unsafe minus externs)' "$(( $(cnt '^@unsafe(' "$module") - 36 ))" 19
+# Counts updated after consolidating `file_read`/`file_read_bytes` into
+# `std.io_runtime` (36->35 externs, 38->36 @always_inline, 29->27 lexical
+# unsafe blocks, 19->18 unsafe facades) and registering missing providers
+# (28/2/6 -> 31/4/0).
+ckeq 'extern declarations' "$(cnt '^extern fn ' "$module")" 35
+ckeq 'mandatory-inline wrappers' "$(cnt '^@always_inline$' "$module")" 36
+ckeq 'lexically scoped unsafe blocks' "$(cnt 'unsafe(capabilities: \[ffi\]):' "$module")" 27
+ckeq 'unsafe facades (@unsafe minus externs)' "$(( $(cnt '^@unsafe(' "$module") - 35 ))" 18
 
 # Every extern must carry its own capability annotation — a count alone would
 # let an unannotated declaration hide inside the total.
-unannotated=$(awk '/^extern fn /{ if (prev !~ /^@unsafe\(reason: .*capabilities: \[ffi\]\)$/ && prev !~ /^@always_inline$/) print $3 } { prev=$0 }' "$module" | sed 's/(.*//' | tr '\n' ' ')
+unannotated=$(awk '!/^[[:space:]]*#/ && /^extern fn /{ if (prev !~ /^@unsafe\(reason: .*capabilities: \[ffi\]\)$/ && prev !~ /^@always_inline$/) print $3 } !/^[[:space:]]*#/ { prev=$0 }' "$module" | sed 's/(.*//' | tr '\n' ' ')
 ckeq 'externs missing an @unsafe(capabilities: [ffi]) annotation' "$(printf '%s' "$unannotated" | wc -w)" 0
 ck 'rt_file_read_text annotated' grep -Fq '@unsafe(reason: "raw nullable text-read ABI; nil means read failure, distinct from an empty file", capabilities: [ffi])' "$module"
 ck 'rt_path_basename annotated' grep -Fq '@unsafe(reason: "raw path text and runtime-owned basename ABI", capabilities: [ffi])' "$module"
 
-symbols=$(sed -n 's/^extern fn \([A-Za-z0-9_]*\)(.*/\1/p' "$module")
-both=0; one=0; none=0
-for symbol in $symbols; do
-    providers=0
-    grep -q "RuntimeFuncSpec::new(\"$symbol\"" "$registry" && providers=$((providers + 1))
-    grep -q "insert_simple!(\"$symbol\"" "$interpreter" && providers=$((providers + 1))
-    case "$providers" in
-        2) both=$((both + 1)) ;;
-        1) one=$((one + 1)) ;;
-        0) none=$((none + 1)) ;;
-    esac
-done
-ckeq 'symbols with native+interpreter providers' "$both" 28
-ckeq 'symbols with exactly one provider' "$one" 2
-ckeq 'symbols with no provider' "$none" 6
+# Single-pass awk over registry + interpreter avoids 70+ grep subprocesses.
+provider_counts=$(awk '
+    FILENAME == ARGV[1] {
+        while (match($0, /RuntimeFuncSpec::new\("[A-Za-z0-9_]+"/)) {
+            s = substr($0, RSTART + 22, RLENGTH - 23)
+            reg[s] = 1
+            $0 = substr($0, RSTART + RLENGTH)
+        }
+        next
+    }
+    FILENAME == ARGV[2] {
+        while (match($0, /insert_simple!\("[A-Za-z0-9_]+"/)) {
+            s = substr($0, RSTART + 16, RLENGTH - 17)
+            interp[s] = 1
+            $0 = substr($0, RSTART + RLENGTH)
+        }
+        next
+    }
+    /^extern fn [A-Za-z0-9_]+\(/ {
+        s = $3
+        sub(/\(.*/, "", s)
+        p = (s in reg ? 1 : 0) + (s in interp ? 1 : 0)
+        if (p == 2) both++
+        else if (p == 1) one++
+        else none++
+    }
+    END { printf "%d %d %d\n", both+0, one+0, none+0 }
+' "$registry" "$interpreter" "$module")
+set -- $provider_counts
+both=${1:-0}; one=${2:-0}; none=${3:-0}
+ckeq 'symbols with native+interpreter providers' "$both" 31
+ckeq 'symbols with exactly one provider' "$one" 4
+ckeq 'symbols with no provider' "$none" 0
 
 # Semantic statuses stay boolean and nullable reads lift into Result.
-ck 'file_exists stays boolean' grep -q '^fn file_exists(path: text) -> bool:' "$module"
+ck 'file_exists stays boolean' grep -q '^pub fn file_exists(path: text) -> bool:' "$module"
 ck 'file_write_text stays boolean' grep -q '^fn file_write_text(path: text, content: text) -> bool:' "$module"
 ck 'file_read_lines lifts to Result' grep -q '^fn file_read_lines(path: text) -> Result<\[text\], text>:' "$module"
 ck 'file_mmap_read_bytes lifts to Result' grep -q '^fn file_mmap_read_bytes(path: text) -> Result<\[i64\], text>:' "$module"
@@ -93,19 +116,20 @@ ck 'file_mmap_read_bytes lifts to Result' grep -q '^fn file_mmap_read_bytes(path
 # Ambiguous raw text/hash results remain unsafe, but their raw calls must be
 # visibly scoped rather than relying on a function-wide unsafe annotation.
 ck 'ambiguous text/hash reads keep lexically scoped raw calls' awk '
-    /^fn (file_read_text|file_read|file_hash|file_hash_sha256)\(path: text\) -> text:$/ { wanted=1; next }
+    /^(pub )?fn (file_read_text_or_empty|file_hash|file_hash_sha256)\(path: text\) -> text\?:/ { wanted=1; next }
+    /^(pub )?fn (file_read_text_or_empty|file_hash|file_hash_sha256)\(path: text\) -> text:/ { wanted=1; next }
     wanted && /^    unsafe\(capabilities: \[ffi\]\):$/ { scoped=1; next }
-    wanted && scoped && /^        rt_(file_read_text_rv|file_hash|file_hash_sha256)\(path\)$/ { count++; wanted=0; scoped=0 }
-    wanted && /^fn / { exit 1 }
-    END { exit count == 4 ? 0 : 1 }
+    wanted && scoped && /^        rt_(file_read_text_rv|file_hash|file_hash_sha256)\(path\)( \?\? "")?$/ { count++; wanted=0; scoped=0 }
+    wanted && /^(pub )?fn / { exit 1 }
+    END { exit count == 3 ? 0 : 1 }
 ' "$module"
 ck 'file_read_text_nilable scopes its raw call' awk '
-    /^fn file_read_text_nilable\(path: text\) -> text:$/ { wanted=1; next }
+    /^fn file_read_text_nilable\(path: text\) -> text\?:/ { wanted=1; next }
     wanted && /^    unsafe\(capabilities: \[ffi\]\):$/ { scoped=1; next }
     wanted && scoped && /^        rt_file_read_text\(path\)$/ { ok=1; exit 0 }
-    wanted && /^fn / { exit 1 }
+    wanted && /^(pub )?fn / { exit 1 }
     END { exit ok ? 0 : 1 }
 ' "$module"
 
-VERDICT_EXTRA=' (36 declarations; 29 lexical owners; 19 unsafe ambiguous/raw-handle facades; 28 both/2 one/6 no-provider; direct paths mandatory-inline)'
+VERDICT_EXTRA=' (35 declarations; 27 lexical owners; 18 unsafe ambiguous/raw-handle facades; 31 both/4 one/0 no-provider; direct paths mandatory-inline)'
 verdict "$L"

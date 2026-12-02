@@ -23,10 +23,25 @@ use std.nogc_sync_mut.js.engine.bytecode_tier.{JsBytecodeCache, js_bytecode_cach
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.jobs.async_job_types.{JsAsyncJob}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{JsCoroutine, JsCoFrame}
-use std.common.js.types.js_string.{JsString, JsStringShape, js_string_from_text, js_string_unit_at, js_string_slice, js_string_to_text_lossy, js_string_index_of, js_string_last_index_of}
+use std.common.js.types.js_string.{JsString, JsStringShape, js_string_from_text, js_string_unit_at, js_string_slice, js_string_to_text_lossy, js_string_index_of, js_string_last_index_of, js_text_scan_unit_len, js_text_scan_unit_at, js_text_scan_cp_to_unit}
+use std.common.encoding.utf8.{char_from_codepoint}
 
 # Slots in the per-interpreter code-unit index ring (_js_units).
 val JS_UNIT_RING_SLOTS: i64 = 8
+
+# Buckets of the byte-length filter in front of the ring search.
+val JS_UNIT_LEN_BUCKETS: i64 = 1024
+
+# Text up to this many bytes is answered by a direct walk, without the ring.
+pub val JS_UNIT_DIRECT_BYTES: i64 = 256
+
+fn _js_unit_no_hits() -> [bool]:
+    var hit: [bool] = []
+    var h = 0
+    while h < JS_UNIT_LEN_BUCKETS:
+        hit.push(false)
+        h = h + 1
+    hit
 
 # ── Helper ───────────────────────────────────────────────────────────────
 
@@ -53,6 +68,7 @@ fn _statement_name(stmt: JsStatement) -> text:
         JsStatement.DestructVarDecl(_, _, _): "DestructVarDecl"
         JsStatement.DoWhile(_, _): "DoWhile"
         JsStatement.LabeledStmt(_, _): "LabeledStmt"
+        JsStatement.VarHoist(_): "VarHoist"
 
 fn filter_response_headers_for_script(headers: text) -> text:
     var visible = ""
@@ -596,8 +612,20 @@ class JsInterpreter:
     # keyed by content. Parallel arrays; js_unit_ring_next is the slot the
     # next miss replaces once all JS_UNIT_RING_SLOTS are in use.
     js_unit_ring_keys: [text]
+    js_unit_ring_bytes: [i64]
+    # Byte offset of the first non-ASCII byte of each key: ASCII text of the
+    # same length is rejected there without comparing the text.
+    js_unit_ring_probe: [i64]
+    js_unit_ring_len_hit: [bool]
     js_unit_ring_vals: [JsString]
     js_unit_ring_next: i64
+    # Last short non-ASCII text whose length was asked (js_text_unit_len).
+    js_unit_short_key: text
+    js_unit_short_bytes: i64
+    js_unit_short_len: i64
+    # Last long ASCII text seen past JS_UNIT_DIRECT_BYTES.
+    js_unit_ascii_key: text
+    js_unit_ascii_bytes: i64
 
     static fn new(logger: JsLogger) -> JsInterpreter:
         JsInterpreter.create(logger)
@@ -786,8 +814,16 @@ class JsInterpreter:
             has_accessors: false,
             builtin_polyfills_installed: false,
             js_unit_ring_keys: [],
+            js_unit_ring_bytes: [],
+            js_unit_ring_probe: [],
+            js_unit_ring_len_hit: _js_unit_no_hits(),
             js_unit_ring_vals: [],
             js_unit_ring_next: 0,
+            js_unit_short_key: "",
+            js_unit_short_bytes: -1,
+            js_unit_short_len: 0,
+            js_unit_ascii_key: "",
+            js_unit_ascii_bytes: -1,
         )
 
     me _timer_heap_swap(left: i64, right: i64):
@@ -859,60 +895,96 @@ class JsInterpreter:
         self._timer_heap_repair(index)
 
     # ── JS string code units ────────────────────────────────────────────
-    # JsValue.String holds validated UTF-8 text; JS length, indexing, slicing
-    # and substring search count UTF-16 code units. ASCII text takes the O(1)
-    # fast path (`t.byte_len() == t.len()`) first and never scans or enters
-    # the ring. Non-ASCII text is looked up by content in the 8-slot ring so
-    # repeated ops over one non-ASCII string scan it once.
+    # JsValue.String holds validated UTF-8 text; JS length, indexing, search
+    # and slicing count UTF-16 code units. Three paths, cheapest first:
+    #
+    #   short text (<= JS_UNIT_DIRECT_BYTES): ASCII answers directly
+    #       (unit == byte); other text is walked from the start. No index.
+    #   long ASCII text: answers directly and is memoized in
+    #       js_unit_ascii_key/bytes so colliding ring lengths stay O(1).
+    #   long non-ASCII text: indexed once as a JsString and found again by
+    #       content in a ring of JS_UNIT_RING_SLOTS entries, so a loop over
+    #       one string scans it once, not once per call.
 
-    fn _js_unit_slot(t: text) -> i64:
+    fn _js_unit_slot(t: text, bytes: i64) -> i64:
         """Ring slot holding `t`, or -1."""
-        val held = self.js_unit_ring_keys.len()
-        val bytes = t.byte_len()
+        if not self.js_unit_ring_len_hit[bytes % JS_UNIT_LEN_BUCKETS]:
+            return -1
+        val held = self.js_unit_ring_bytes.len()
         var i = 0
         while i < held:
-            if self.js_unit_ring_keys[i].byte_len() == bytes and self.js_unit_ring_keys[i] == t:
+            if self.js_unit_ring_bytes[i] == bytes and t.byte_at(self.js_unit_ring_probe[i]) >= 128 and self.js_unit_ring_keys[i] == t:
                 return i
             i = i + 1
         -1
 
-    me _js_unit_slot_add(t: text) -> i64:
-        """Index non-ASCII `t` and return its slot; the oldest slot is
+    me _js_unit_slot_add(t: text, bytes: i64) -> i64:
+        """Index long non-ASCII `t` and return its slot; the oldest slot is
         replaced once the ring is full."""
         val made = js_string_from_text(t)
-        val held = self.js_unit_ring_keys.len()
-        if held < JS_UNIT_RING_SLOTS:
+        var probe = 0
+        while probe < bytes - 1 and t.byte_at(probe) < 128:
+            probe = probe + 1
+        var slot = self.js_unit_ring_keys.len()
+        if slot < JS_UNIT_RING_SLOTS:
             self.js_unit_ring_keys.push(t)
+            self.js_unit_ring_bytes.push(bytes)
+            self.js_unit_ring_probe.push(probe)
             self.js_unit_ring_vals.push(made)
-            return held
-        val slot = self.js_unit_ring_next
-        self.js_unit_ring_keys[slot] = t
-        self.js_unit_ring_vals[slot] = made
-        self.js_unit_ring_next = (slot + 1) % JS_UNIT_RING_SLOTS
+        else:
+            slot = self.js_unit_ring_next
+            self.js_unit_ring_keys[slot] = t
+            self.js_unit_ring_bytes[slot] = bytes
+            self.js_unit_ring_probe[slot] = probe
+            self.js_unit_ring_vals[slot] = made
+            self.js_unit_ring_next = (slot + 1) % JS_UNIT_RING_SLOTS
+        var hit = _js_unit_no_hits()
+        for held_bytes in self.js_unit_ring_bytes:
+            hit[held_bytes % JS_UNIT_LEN_BUCKETS] = true
+        self.js_unit_ring_len_hit = hit
         slot
 
-    me _js_unit_ensure(t: text) -> i64:
-        """Ring slot holding non-ASCII `t`, indexing it on a miss."""
-        if self.js_unit_ring_keys.len() > 0:
-            val hit = self._js_unit_slot(t)
-            if hit >= 0:
-                return hit
-        self._js_unit_slot_add(t)
+    me _js_unit_slot_for(t: text, bytes: i64) -> i64:
+        """Slot of long text `t`, indexing it on a miss; -1 when it is ASCII."""
+        if self.js_unit_ascii_bytes == bytes and self.js_unit_ascii_key == t:
+            return -1
+        val slot = self._js_unit_slot(t, bytes)
+        if slot >= 0:
+            return slot
+        if bytes == t.len():
+            self.js_unit_ascii_key = t
+            self.js_unit_ascii_bytes = bytes
+            return -1
+        self._js_unit_slot_add(t, bytes)
 
     me _js_string_of(t: text) -> JsString:
         """JsString view of `t` without putting ASCII text into the ring."""
         val bytes = t.byte_len()
-        if bytes == t.len():
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            if bytes == t.len():
+                return JsString(wf: t, units: [], unit_len: bytes, shape: JsStringShape.Ascii, marks: [])
+            return js_string_from_text(t)
+        val slot = self._js_unit_slot_for(t, bytes)
+        if slot < 0:
             return JsString(wf: t, units: [], unit_len: bytes, shape: JsStringShape.Ascii, marks: [])
-        val slot = self._js_unit_ensure(t)
         self.js_unit_ring_vals[slot]
 
     me js_text_unit_len(t: text) -> i64:
         """JS `length` of a string value: UTF-16 code units."""
         val bytes = t.byte_len()
-        if bytes == t.len():
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            if bytes == t.len():
+                return bytes
+            if self.js_unit_short_bytes == bytes and self.js_unit_short_key == t:
+                return self.js_unit_short_len
+            val counted = js_text_scan_unit_len(t)
+            self.js_unit_short_key = t
+            self.js_unit_short_bytes = bytes
+            self.js_unit_short_len = counted
+            return counted
+        val slot = self._js_unit_slot_for(t, bytes)
+        if slot < 0:
             return bytes
-        val slot = self._js_unit_ensure(t)
         self.js_unit_ring_vals[slot].unit_len
 
     me js_text_unit_at(t: text, index: i64) -> i64:
@@ -920,49 +992,96 @@ class JsInterpreter:
         if index < 0:
             return -1
         val bytes = t.byte_len()
-        if bytes == t.len():
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            if bytes == t.len():
+                if index >= bytes:
+                    return -1
+                return t.byte_at(index)
+            return js_text_scan_unit_at(t, index)
+        val slot = self._js_unit_slot_for(t, bytes)
+        if slot < 0:
             if index >= bytes:
                 return -1
             return t.byte_at(index)
-        val slot = self._js_unit_ensure(t)
         js_string_unit_at(self.js_unit_ring_vals[slot], index)
 
     me js_text_unit_char(t: text, index: i64) -> text:
-        """The one-unit string at `index`; "" when out of range. Half of a
-        surrogate pair comes back as U+FFFD: JsValue.String cannot hold a
-        lone surrogate until the ill-formed carrier exists (design step 3)."""
+        """The string `charAt(index)` returns; "" when out of range.
+        JsValue.String cannot hold a lone surrogate until the ill-formed
+        carrier exists (design step 3), so a cut inside a surrogate pair moves
+        to just after the pair: the high half gives the whole character and
+        the low half gives "". Concatenating every position still rebuilds
+        the string."""
         if index < 0:
             return ""
         val bytes = t.byte_len()
-        if bytes == t.len():
+        var ascii = false
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            ascii = bytes == t.len()
+        else:
+            ascii = self._js_unit_slot_for(t, bytes) < 0
+        if ascii:
             if index >= bytes:
                 return ""
             return t.substring(index, index + 1)
-        val slot = self._js_unit_ensure(t)
-        if index >= self.js_unit_ring_vals[slot].unit_len:
+        val unit = self.js_text_unit_at(t, index)
+        if unit < 0:
             return ""
-        js_string_to_text_lossy(js_string_slice(self.js_unit_ring_vals[slot], index, index + 1))
+        if unit < 0xD800 or unit > 0xDFFF:
+            return char_from_codepoint(unit)
+        if unit >= 0xDC00:
+            return ""
+        val low = self.js_text_unit_at(t, index + 1)
+        char_from_codepoint(0x10000 + ((unit - 0xD800) * 1024) + (low - 0xDC00))
+
+    me js_text_unit_code_point(t: text, index: i64) -> i64:
+        """`codePointAt(index)`: the code point starting at unit `index` (a
+        lone low half is returned as is), or -1 when out of range."""
+        val unit = self.js_text_unit_at(t, index)
+        if unit < 0xD800 or unit > 0xDBFF:
+            return unit
+        val low = self.js_text_unit_at(t, index + 1)
+        if low < 0xDC00 or low > 0xDFFF:
+            return unit
+        0x10000 + ((unit - 0xD800) * 1024) + (low - 0xDC00)
+
+    me _js_unit_cut(t: text, k: i64) -> i64:
+        """Cut position `k`, moved past the low half when it falls inside a
+        surrogate pair (see js_text_unit_char)."""
+        val unit = self.js_text_unit_at(t, k)
+        if unit >= 0xDC00 and unit <= 0xDFFF:
+            return k + 1
+        k
 
     me js_text_unit_slice(t: text, start: i64, end: i64) -> text:
-        """Code-unit range [start, end), clamped to [0, unit_len]."""
+        """Code units [start, end) as a string; the bounds are clamped. A cut
+        inside a surrogate pair moves to just after the pair, so
+        slice(a, b) + slice(b, c) == slice(a, c) still holds."""
         var a = start
-        var b = end
         if a < 0:
             a = 0
+        var b = end
+        if b < 0:
+            b = 0
+        if a >= b:
+            return ""
         val bytes = t.byte_len()
-        if bytes == t.len():
+        var slot = -1
+        if bytes > JS_UNIT_DIRECT_BYTES:
+            slot = self._js_unit_slot_for(t, bytes)
+        if slot < 0 and bytes == t.len():
             if b > bytes:
                 b = bytes
             if a >= b:
                 return ""
             return t.substring(a, b)
-        val slot = self._js_unit_ensure(t)
-        val s = self.js_unit_ring_vals[slot]
-        if b > s.unit_len:
-            b = s.unit_len
-        if a >= b:
+        val cut_a = self._js_unit_cut(t, a)
+        val cut_b = self._js_unit_cut(t, b)
+        if cut_a >= cut_b:
             return ""
-        js_string_to_text_lossy(js_string_slice(s, a, b))
+        if slot >= 0:
+            return js_string_to_text_lossy(js_string_slice(self.js_unit_ring_vals[slot], cut_a, cut_b))
+        js_string_to_text_lossy(js_string_slice(js_string_from_text(t), cut_a, cut_b))
 
     me js_text_index_of(t: text, needle: text, from: i64) -> i64:
         """First code-unit index at or after `from` where `needle` occurs, or -1."""
@@ -970,15 +1089,20 @@ class JsInterpreter:
         if start < 0:
             start = 0
         val tb = t.byte_len()
+        var slot = -1
+        if tb > JS_UNIT_DIRECT_BYTES:
+            slot = self._js_unit_slot_for(t, tb)
+        if slot >= 0:
+            return js_string_index_of(self.js_unit_ring_vals[slot], self._js_string_of(needle), start)
         val nb = needle.byte_len()
-        if tb == t.len() and nb == needle.len():
+        if tb == t.len():
             if nb == 0:
                 return if start > tb: tb else: start
-            if start + nb > tb:
+            if nb != needle.len() or start + nb > tb:
                 return -1
             val hit = t.substring(start, tb).index_of(needle) ?? -1
             return if hit < 0: -1 else: start + hit
-        js_string_index_of(self._js_string_of(t), self._js_string_of(needle), start)
+        js_string_index_of(js_string_from_text(t), self._js_string_of(needle), start)
 
     me js_text_last_index_of(t: text, needle: text, from: i64) -> i64:
         """Last code-unit index at or before `from` where `needle` occurs, or -1."""
@@ -986,10 +1110,17 @@ class JsInterpreter:
         if pos < 0:
             pos = 0
         val tb = t.byte_len()
+        var slot = -1
+        if tb > JS_UNIT_DIRECT_BYTES:
+            slot = self._js_unit_slot_for(t, tb)
+        if slot >= 0:
+            return js_string_last_index_of(self.js_unit_ring_vals[slot], self._js_string_of(needle), pos)
         val nb = needle.byte_len()
-        if tb == t.len() and nb == needle.len():
+        if tb == t.len():
             if nb == 0:
                 return if pos > tb: tb else: pos
+            if nb != needle.len():
+                return -1
             var max_i = tb - nb
             if max_i < 0:
                 return -1
@@ -1002,7 +1133,19 @@ class JsInterpreter:
                     return i
                 i = i - 1
             return -1
-        js_string_last_index_of(self._js_string_of(t), self._js_string_of(needle), pos)
+        js_string_last_index_of(js_string_from_text(t), self._js_string_of(needle), pos)
+
+    me js_text_cp_to_unit(t: text, cp_index: i64) -> i64:
+        """Code-unit index of code-point index `cp_index` (the RegExp engine
+        counts code points)."""
+        val bytes = t.byte_len()
+        if bytes <= JS_UNIT_DIRECT_BYTES:
+            if bytes == t.len():
+                return cp_index
+            return js_text_scan_cp_to_unit(t, cp_index)
+        if self._js_unit_slot_for(t, bytes) < 0:
+            return cp_index
+        js_text_scan_cp_to_unit(t, cp_index)
 
     fn clone() -> JsInterpreter:
         var cloned_calls: [CallFrame] = []
@@ -1161,8 +1304,16 @@ class JsInterpreter:
             has_accessors: self.has_accessors,
             builtin_polyfills_installed: self.builtin_polyfills_installed,
             js_unit_ring_keys: self.js_unit_ring_keys,
+            js_unit_ring_bytes: self.js_unit_ring_bytes,
+            js_unit_ring_probe: self.js_unit_ring_probe,
+            js_unit_ring_len_hit: self.js_unit_ring_len_hit,
             js_unit_ring_vals: self.js_unit_ring_vals,
-            js_unit_ring_next: self.js_unit_ring_next
+            js_unit_ring_next: self.js_unit_ring_next,
+            js_unit_short_key: self.js_unit_short_key,
+            js_unit_short_bytes: self.js_unit_short_bytes,
+            js_unit_short_len: self.js_unit_short_len,
+            js_unit_ascii_key: self.js_unit_ascii_key,
+            js_unit_ascii_bytes: self.js_unit_ascii_bytes
         )
 
 # ── impl extensions (split files) ────────────────────────────────────────
@@ -1177,4 +1328,4 @@ use std.nogc_sync_mut.js.engine.interpreter_string_methods.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.promise_jobs.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 
-export JsInterpreter
+export JsInterpreter, JS_UNIT_DIRECT_BYTES

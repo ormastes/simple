@@ -1,0 +1,774 @@
+"""Shared Simple & SDN Source-View Parser Entry Points (DSL plugin M2).
+
+Reuses the existing authoritative Simple parser (`10.frontend.core` +
+`_FlatAstBridge`) and passive SDN reader (`passive_sdn_profile`) over an
+explicit UTF-8 byte range of an immutable `SourceSnapshotV1`.
+- Zero second Simple parser.
+- No whole-payload `.trim()` or text dedent (preserves multiline string bytes
+  and whitespace-sensitive values).
+- Enforces `indentation_origin` for inline suites without letting enclosing
+  region braces suppress indentation tokens (`paren_depth` starts at 0).
+- Maps all AST and diagnostic spans back to the original snapshot coordinates.
+- Required core checks (syntax/EOF, indentation origin, interpolation,
+  placeholder lambda, capture-write, lock-level order) cannot be bypassed.
+"""
+
+use compiler.common.diagnostics.span.{Span}
+use compiler.common.diagnostics.span_intern_v1.{span_intern_file_str_v1}
+use compiler.core.ast.{ast_reset, expr_count, stmt_count}
+use compiler.core.parser.{
+    ParserErrorRecord,
+    parser_init_with_path,
+    parser_advance,
+    parser_skip_newlines,
+    parser_skip_newlines_and_semicolons,
+    parser_has_errors,
+    parser_get_errors,
+    parser_get_error_records,
+    parser_set_had_error,
+    parser_diagnostics_suppressed_get,
+    parser_diagnostics_suppressed_set,
+    par_kind_get,
+    par_text_get,
+    par_line_get,
+    par_col_get,
+    par_had_error_mirror_get,
+    par_had_error_mirror_clear,
+    parser_lexical_scope_enter,
+    parser_lexical_scope_leave,
+    parser_error,
+    parser_error_at
+}
+use compiler.core.tokens.{TOK_NEWLINE, TOK_INDENT, TOK_DEDENT, TOK_EOF, TOK_ERROR}
+use compiler.core.types.{reset_all_pools}
+use compiler.core.capture_write_check.{
+    capture_write_check_expr,
+    capture_write_check_stmts,
+    capture_write_error_line,
+    capture_write_error_col
+}
+use compiler.frontend.core.lexer.{lexer_release_parse_source_globals}
+use compiler.frontend.core.parser_expr.{parse_expr, arrow_scope_enter, arrow_scope_leave}
+use compiler.frontend.core.parser_stmts.{parse_statement}
+use compiler.frontend.core.parser_preprocessor.{_pp_preprocess_conditionals}
+use compiler.frontend.core.string_interpolation_expand.{
+    expand_string_interpolations_with_placeholder_receipt,
+    expand_interpolated_placeholder_call_args
+}
+use compiler.frontend.desugar.placeholder_lambda.{transform_placeholder_call_args_after_interpolation_known_present}
+use compiler.frontend.desugar.collection_desugar.{desugar_collections}
+use compiler.frontend.core.static_lock_level.{check_lock_level_order, lock_level_error_line, lock_level_error_col}
+use compiler.frontend.flat_ast_bridge.{
+    convert_flat_expr,
+    convert_flat_stmt_in_list,
+    parse_and_build_module_checked_reference_v1,
+    FlatBridgeSpanOriginState,
+    flat_bridge_span_origin_enter,
+    flat_bridge_span_origin_exit
+}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.frontend.parser_types_expr.{Expr, Stmt}
+use compiler.frontend.passive_sdn_profile.{
+    PassiveSdnProfileConfigV1,
+    PassiveSdnAdmissionResultV1,
+    admit_passive_sdn_source_view_v1
+}
+use std.common.base_encoding.utilities.{validate_utf8_bytes_located_v1}
+use std.nogc_sync_mut.io_runtime.{env_get, env_set}
+
+@allow(primitive_api)  # reason: immutable source snapshot holds byte length and generation counter
+pub struct SourceSnapshotV1:
+    source_id: text
+    source_text: text
+    byte_len: i64
+    generation: i64
+
+@allow(primitive_api)  # reason: explicit half-open UTF-8 byte range [start, end)
+pub struct SourceByteRangeV1:
+    start: i64
+    end: i64
+
+pub enum SimpleEntryRuleV1:
+    Expression
+    Suite
+    Module
+
+pub enum SourceViewParseModeV1:
+    Strict
+    DiagnosticAnalysis
+
+pub struct SourceViewDiagnosticV1:
+    code: text
+    message: text
+    span: Span
+
+@allow(primitive_api)  # reason: source-view parse receipt exposes status, origin coordinates, and core-check audit
+pub struct SimpleSourceViewResultV1:
+    ok: bool
+    entry_rule: SimpleEntryRuleV1
+    parse_mode: SourceViewParseModeV1
+    source_id: text
+    byte_range: SourceByteRangeV1
+    base_line: i64
+    base_col: i64
+    indentation_origin: i64
+    core_checks_applied: [text]
+    expr: Expr?
+    stmts: [Stmt]
+    module: ParserModule?
+    diagnostics: [SourceViewDiagnosticV1]
+    errors: [text]
+
+@allow(primitive_api)  # reason: constructs an immutable source snapshot with generation metadata
+pub fn source_snapshot_v1(source_id: text, source_text: text, generation: i64 = 1) -> SourceSnapshotV1:
+    SourceSnapshotV1(
+        source_id: source_id,
+        source_text: source_text,
+        byte_len: source_text.byte_len(),
+        generation: generation
+    )
+
+@allow(primitive_api)  # reason: constructs a half-open UTF-8 byte range [start, end)
+pub fn source_byte_range_v1(start: i64, end: i64) -> SourceByteRangeV1:
+    SourceByteRangeV1(start: start, end: end)
+
+fn _sv_is_char_indexed() -> bool:
+    "é".substring(0, 1) == "é"
+
+fn _sv_char_offset_for_byte(bytes: [u8], byte_pos: i64) -> i64:
+    var chars = 0
+    var idx = 0
+    val limit = if byte_pos < bytes.len(): byte_pos else: bytes.len()
+    while idx < limit:
+        val b = bytes[idx].to_i64()
+        if b < 128 or b >= 192:
+            chars = chars + 1
+        idx = idx + 1
+    chars
+
+fn _sv_is_utf8_boundary(bytes: [u8], offset: i64) -> bool:
+    if offset < 0 or offset > bytes.len():
+        return false
+    if offset == bytes.len():
+        return true
+    val b = bytes[offset].to_i64()
+    b < 128 or b >= 192
+
+fn _sv_slice_bytes(source: text, bytes: [u8], start_byte: i64, end_byte: i64) -> text:
+    if end_byte <= start_byte:
+        return ""
+    if not _sv_is_char_indexed() and end_byte <= source.byte_len():
+        return source.substring(start_byte, end_byte)
+    val c_start = _sv_char_offset_for_byte(bytes, start_byte)
+    val c_end = _sv_char_offset_for_byte(bytes, end_byte)
+    source.substring(c_start, c_end)
+
+fn _sv_compute_origin(bytes: [u8], start_byte: i64) -> (i64, i64):
+    var line = 1
+    var col = 1
+    var i = 0
+    val limit = if start_byte < bytes.len(): start_byte else: bytes.len()
+    while i < limit:
+        val b = bytes[i].to_i64()
+        if b == 10:
+            line = line + 1
+            col = 1
+        elif b < 128 or b >= 192:
+            col = col + 1
+        i = i + 1
+    (line, col)
+
+fn _sv_line_byte_offset(sub_source: text, target_line: i64, target_col: i64) -> i64:
+    if target_line <= 1 and target_col <= 1:
+        return 0
+    val bytes = sub_source.bytes()
+    var line = 1
+    var col = 1
+    var i = 0
+    while i < bytes.len():
+        if line == target_line and col == target_col:
+            return i
+        val b = bytes[i].to_i64()
+        if b == 10:
+            if line == target_line:
+                return i
+            line = line + 1
+            col = 1
+        elif b < 128 or b >= 192:
+            col = col + 1
+        i = i + 1
+    bytes.len()
+
+fn _sv_map_span(
+    source_id: text,
+    base_byte: i64,
+    base_line: i64,
+    base_col: i64,
+    rel_start_byte: i64,
+    rel_len: i64,
+    rel_line: i64,
+    rel_col: i64
+) -> Span:
+    val safe_line = if rel_line > 0: base_line + rel_line - 1 else: base_line
+    val safe_col = if rel_line == 1 and rel_col > 0: base_col + rel_col - 1 elif rel_col > 0: rel_col else: base_col
+    val abs_start = base_byte + rel_start_byte
+    val safe_len = if rel_len > 0: rel_len else: 0
+    Span(
+        start: abs_start,
+        end: abs_start + safe_len,
+        line: safe_line,
+        col: safe_col,
+        file: span_intern_file_str_v1(source_id),
+        length: safe_len
+    )
+
+fn _sv_required_checks(entry_rule: SimpleEntryRuleV1) -> [text]:
+    match entry_rule:
+        case SimpleEntryRuleV1.Expression:
+            ["syntax_eof", "indentation_origin", "string_interpolation", "placeholder_lambda", "capture_write", "lock_level_order"]
+        case SimpleEntryRuleV1.Suite:
+            ["syntax_eof", "indentation_origin", "string_interpolation", "placeholder_lambda", "capture_write", "lock_level_order"]
+        case SimpleEntryRuleV1.Module:
+            ["syntax_eof", "indentation_origin", "string_interpolation", "placeholder_lambda", "capture_write", "lock_level_order"]
+
+fn _sv_fail_result(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    entry_rule: SimpleEntryRuleV1,
+    parse_mode: SourceViewParseModeV1,
+    base_line: i64,
+    base_col: i64,
+    indentation_origin: i64,
+    diags: [SourceViewDiagnosticV1],
+    errors: [text]
+) -> SimpleSourceViewResultV1:
+    SimpleSourceViewResultV1(
+        ok: false,
+        entry_rule: entry_rule,
+        parse_mode: parse_mode,
+        source_id: snapshot.source_id,
+        byte_range: byte_range,
+        base_line: base_line,
+        base_col: base_col,
+        indentation_origin: indentation_origin,
+        core_checks_applied: _sv_required_checks(entry_rule),
+        expr: None,
+        stmts: [],
+        module: None,
+        diagnostics: diags,
+        errors: errors
+    )
+
+fn _sv_collect_parser_diags(
+    snapshot: SourceSnapshotV1,
+    sub_source: text,
+    base_byte: i64,
+    base_line: i64,
+    base_col: i64
+) -> ([SourceViewDiagnosticV1], [text]):
+    var diags: [SourceViewDiagnosticV1] = []
+    var errs: [text] = []
+    for rec in parser_get_error_records():
+        val rel_byte = _sv_line_byte_offset(sub_source, rec.line, rec.col)
+        val mapped = _sv_map_span(snapshot.source_id, base_byte, base_line, base_col, rel_byte, rec.length, rec.line, rec.col)
+        val code = if rec.message.contains("inconsistent indentation"): "SV-INDENT-ORIGIN" else: "SV-SYNTAX"
+        diags.push(SourceViewDiagnosticV1(code: code, message: rec.message, span: mapped))
+        errs.push(rec.message)
+    if errs.is_empty():
+        for msg in parser_get_errors():
+            val fallback_span = _sv_map_span(snapshot.source_id, base_byte, base_line, base_col, 0, 0, 1, 1)
+            diags.push(SourceViewDiagnosticV1(code: "SV-SYNTAX", message: msg, span: fallback_span))
+            errs.push(msg)
+    (diags, errs)
+
+fn _sv_run_shared_core_checks(expr_id: i64, stmt_ids: [i64], is_expr: bool) -> text:
+    val has_placeholder = expand_string_interpolations_with_placeholder_receipt(0)
+    if has_placeholder:
+        transform_placeholder_call_args_after_interpolation_known_present()
+    expand_interpolated_placeholder_call_args(0)
+    if parser_has_errors() or par_had_error_mirror_get():
+        return "interpolation_or_placeholder_error"
+    val cw_err = if is_expr: capture_write_check_expr(expr_id) else: capture_write_check_stmts(stmt_ids)
+    if cw_err != "":
+        val cw_line = capture_write_error_line()
+        val cw_col = capture_write_error_col()
+        if cw_line > 0:
+            parser_error_at(cw_line, cw_col, cw_err)
+        else:
+            parser_error(cw_err)
+        return cw_err
+    val lock_err = check_lock_level_order()
+    if lock_err != "":
+        val ll_line = lock_level_error_line()
+        val ll_col = lock_level_error_col()
+        if ll_line > 0:
+            parser_error_at(ll_line, ll_col, lock_err)
+        else:
+            parser_error(lock_err)
+        return lock_err
+    desugar_collections(0, 0)
+    ""
+
+fn _sv_parse_expression(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    sub_source: text,
+    base_line: i64,
+    base_col: i64,
+    indentation_origin: i64,
+    parse_mode: SourceViewParseModeV1
+) -> SimpleSourceViewResultV1:
+    par_had_error_mirror_clear()
+    reset_all_pools()
+    parser_init_with_path(sub_source, snapshot.source_id)
+    val saved_suppressed = parser_diagnostics_suppressed_get()
+    parser_diagnostics_suppressed_set(true)
+
+    var diags: [SourceViewDiagnosticV1] = []
+    var errs: [text] = []
+    var opened_indents: i64 = 0
+
+    parser_skip_newlines()
+    if par_kind_get() == TOK_ERROR:
+        val err_msg = par_text_get()
+        val err_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, par_line_get(), par_col_get()), 1, par_line_get(), par_col_get())
+        diags.push(SourceViewDiagnosticV1(code: "SV-SYNTAX", message: err_msg, span: err_span))
+        errs.push(err_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Expression, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    while par_kind_get() == TOK_INDENT:
+        opened_indents = opened_indents + 1
+        parser_advance()
+        parser_skip_newlines()
+
+    if par_kind_get() == TOK_EOF:
+        val eof_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col, 0, 0, 1, 1)
+        diags.push(SourceViewDiagnosticV1(code: "SV-SYNTAX", message: "empty expression source view", span: eof_span))
+        errs.push("empty expression source view")
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Expression, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    if indentation_origin > 0 and (par_line_get() > 1 or base_col == 1) and (par_col_get() - 1) < indentation_origin:
+        val ind_msg = "expression indentation column " + (par_col_get() - 1).to_text() + " violates indentation_origin " + indentation_origin.to_text()
+        val ind_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, par_line_get(), par_col_get()), 1, par_line_get(), par_col_get())
+        diags.push(SourceViewDiagnosticV1(code: "SV-INDENT-ORIGIN", message: ind_msg, span: ind_span))
+        errs.push(ind_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Expression, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    val expr_id = parse_expr()
+    parser_skip_newlines()
+    while opened_indents > 0 and par_kind_get() == TOK_DEDENT:
+        opened_indents = opened_indents - 1
+        parser_advance()
+        parser_skip_newlines()
+
+    if par_kind_get() == TOK_ERROR:
+        val err_msg = par_text_get()
+        val err_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, par_line_get(), par_col_get()), 1, par_line_get(), par_col_get())
+        diags.push(SourceViewDiagnosticV1(code: "SV-INDENT-ORIGIN", message: err_msg, span: err_span))
+        errs.push(err_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Expression, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    if par_kind_get() != TOK_EOF:
+        val trail_msg = "unexpected trailing token '" + par_text_get() + "' in expression source view"
+        val trail_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, par_line_get(), par_col_get()), 1, par_line_get(), par_col_get())
+        diags.push(SourceViewDiagnosticV1(code: "SV-TRAILING", message: trail_msg, span: trail_span))
+        errs.push(trail_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Expression, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    if expr_id < 0 or parser_has_errors() or par_had_error_mirror_get():
+        val collected = _sv_collect_parser_diags(snapshot, sub_source, byte_range.start, base_line, base_col)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Expression, parse_mode,
+            base_line, base_col, indentation_origin, collected.0, collected.1)
+
+    val core_err = _sv_run_shared_core_checks(expr_id, [], true)
+    if core_err != "" or parser_has_errors() or par_had_error_mirror_get():
+        val collected = _sv_collect_parser_diags(snapshot, sub_source, byte_range.start, base_line, base_col)
+        var out_diags: [SourceViewDiagnosticV1] = []
+        for d in collected.0:
+            out_diags.push(SourceViewDiagnosticV1(code: "SV-CORE-CHECK", message: d.message, span: d.span))
+        if out_diags.is_empty():
+            val sp = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col, 0, 0, 1, 1)
+            out_diags.push(SourceViewDiagnosticV1(code: "SV-CORE-CHECK", message: core_err, span: sp))
+        val out_errs = if collected.1.is_empty(): [core_err] else: collected.1
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Expression, parse_mode,
+            base_line, base_col, indentation_origin, out_diags, out_errs)
+
+    val prev_origin = flat_bridge_span_origin_enter(byte_range.start, base_line, base_col, snapshot.source_id)
+    val rich_expr = convert_flat_expr(expr_id)
+    flat_bridge_span_origin_exit(prev_origin)
+
+    if parser_has_errors() or par_had_error_mirror_get():
+        val collected = _sv_collect_parser_diags(snapshot, sub_source, byte_range.start, base_line, base_col)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Expression, parse_mode,
+            base_line, base_col, indentation_origin, collected.0, collected.1)
+
+    parser_diagnostics_suppressed_set(saved_suppressed)
+    SimpleSourceViewResultV1(
+        ok: true,
+        entry_rule: SimpleEntryRuleV1.Expression,
+        parse_mode: parse_mode,
+        source_id: snapshot.source_id,
+        byte_range: byte_range,
+        base_line: base_line,
+        base_col: base_col,
+        indentation_origin: indentation_origin,
+        core_checks_applied: _sv_required_checks(SimpleEntryRuleV1.Expression),
+        expr: Some(rich_expr),
+        stmts: [],
+        module: None,
+        diagnostics: [],
+        errors: []
+    )
+
+fn _sv_parse_suite(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    sub_source: text,
+    base_line: i64,
+    base_col: i64,
+    indentation_origin: i64,
+    parse_mode: SourceViewParseModeV1
+) -> SimpleSourceViewResultV1:
+    par_had_error_mirror_clear()
+    reset_all_pools()
+    parser_init_with_path(sub_source, snapshot.source_id)
+    val saved_suppressed = parser_diagnostics_suppressed_get()
+    parser_diagnostics_suppressed_set(true)
+
+    var diags: [SourceViewDiagnosticV1] = []
+    var errs: [text] = []
+
+    parser_skip_newlines()
+    if par_kind_get() == TOK_ERROR:
+        val err_msg = par_text_get()
+        val err_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, par_line_get(), par_col_get()), 1, par_line_get(), par_col_get())
+        diags.push(SourceViewDiagnosticV1(code: "SV-SYNTAX", message: err_msg, span: err_span))
+        errs.push(err_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    var suite_indented = false
+    if par_kind_get() == TOK_INDENT:
+        suite_indented = true
+        parser_advance()
+        parser_skip_newlines()
+
+    if par_kind_get() == TOK_EOF:
+        val eof_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col, 0, 0, 1, 1)
+        diags.push(SourceViewDiagnosticV1(code: "SV-SYNTAX", message: "empty suite source view", span: eof_span))
+        errs.push("empty suite source view")
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    parser_lexical_scope_enter()
+    arrow_scope_enter()
+
+    var flat_stmts: [i64] = []
+    var prev_k: i64 = -1
+    var prev_l: i64 = -1
+    var prev_c: i64 = -1
+    var indent_violation = false
+    var indent_msg = ""
+    var indent_line: i64 = 1
+    var indent_col: i64 = 1
+
+    while par_kind_get() != TOK_EOF and par_kind_get() != TOK_DEDENT and not parser_has_errors():
+        val cur_k = par_kind_get()
+        val cur_l = par_line_get()
+        val cur_c = par_col_get()
+        if cur_k == TOK_ERROR:
+            parser_error(par_text_get())
+            break
+        if (cur_l > 1 or base_col == 1) and indentation_origin > 0 and (cur_c - 1) < indentation_origin:
+            indent_violation = true
+            indent_line = cur_l
+            indent_col = cur_c
+            indent_msg = "suite statement indentation " + (cur_c - 1).to_text() + " violates indentation_origin " + indentation_origin.to_text()
+            break
+        if cur_k == prev_k and cur_l == prev_l and cur_c == prev_c:
+            parser_error("parser made no forward progress in suite source view")
+            break
+        prev_k = cur_k
+        prev_l = cur_l
+        prev_c = cur_c
+        val s_id = parse_statement()
+        flat_stmts.push(s_id)
+        parser_skip_newlines_and_semicolons()
+
+    arrow_scope_leave()
+    parser_lexical_scope_leave()
+
+    if indent_violation:
+        val v_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, indent_line, indent_col), 1, indent_line, indent_col)
+        diags.push(SourceViewDiagnosticV1(code: "SV-INDENT-ORIGIN", message: indent_msg, span: v_span))
+        errs.push(indent_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    if suite_indented and par_kind_get() == TOK_DEDENT:
+        parser_advance()
+        parser_skip_newlines_and_semicolons()
+
+    if par_kind_get() == TOK_DEDENT:
+        val d_msg = "unexpected dedent below suite indentation origin"
+        val d_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, par_line_get(), par_col_get()), 1, par_line_get(), par_col_get())
+        diags.push(SourceViewDiagnosticV1(code: "SV-INDENT-ORIGIN", message: d_msg, span: d_span))
+        errs.push(d_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    if par_kind_get() == TOK_ERROR:
+        val err_msg = par_text_get()
+        val err_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, par_line_get(), par_col_get()), 1, par_line_get(), par_col_get())
+        val code = if err_msg.contains("inconsistent indentation"): "SV-INDENT-ORIGIN" else: "SV-SYNTAX"
+        diags.push(SourceViewDiagnosticV1(code: code, message: err_msg, span: err_span))
+        errs.push(err_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    if par_kind_get() != TOK_EOF:
+        val trail_msg = "unexpected token '" + par_text_get() + "' after suite body (indentation origin violation or trailing input)"
+        val trail_span = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col,
+            _sv_line_byte_offset(sub_source, par_line_get(), par_col_get()), 1, par_line_get(), par_col_get())
+        diags.push(SourceViewDiagnosticV1(code: "SV-INDENT-ORIGIN", message: trail_msg, span: trail_span))
+        errs.push(trail_msg)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, diags, errs)
+
+    if flat_stmts.is_empty() or parser_has_errors() or par_had_error_mirror_get():
+        val collected = _sv_collect_parser_diags(snapshot, sub_source, byte_range.start, base_line, base_col)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, collected.0, collected.1)
+
+    val core_err = _sv_run_shared_core_checks(-1, flat_stmts, false)
+    if core_err != "" or parser_has_errors() or par_had_error_mirror_get():
+        val collected = _sv_collect_parser_diags(snapshot, sub_source, byte_range.start, base_line, base_col)
+        var out_diags: [SourceViewDiagnosticV1] = []
+        for d in collected.0:
+            out_diags.push(SourceViewDiagnosticV1(code: "SV-CORE-CHECK", message: d.message, span: d.span))
+        if out_diags.is_empty():
+            val sp = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col, 0, 0, 1, 1)
+            out_diags.push(SourceViewDiagnosticV1(code: "SV-CORE-CHECK", message: core_err, span: sp))
+        val out_errs = if collected.1.is_empty(): [core_err] else: collected.1
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, out_diags, out_errs)
+
+    val prev_origin = flat_bridge_span_origin_enter(byte_range.start, base_line, base_col, snapshot.source_id)
+    var rich_stmts: [Stmt] = []
+    for s_id in flat_stmts:
+        val expanded = convert_flat_stmt_in_list(s_id, false)
+        for st in expanded:
+            rich_stmts.push(st)
+    flat_bridge_span_origin_exit(prev_origin)
+
+    if parser_has_errors() or par_had_error_mirror_get():
+        val collected = _sv_collect_parser_diags(snapshot, sub_source, byte_range.start, base_line, base_col)
+        parser_diagnostics_suppressed_set(saved_suppressed)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Suite, parse_mode,
+            base_line, base_col, indentation_origin, collected.0, collected.1)
+
+    parser_diagnostics_suppressed_set(saved_suppressed)
+    SimpleSourceViewResultV1(
+        ok: true,
+        entry_rule: SimpleEntryRuleV1.Suite,
+        parse_mode: parse_mode,
+        source_id: snapshot.source_id,
+        byte_range: byte_range,
+        base_line: base_line,
+        base_col: base_col,
+        indentation_origin: indentation_origin,
+        core_checks_applied: _sv_required_checks(SimpleEntryRuleV1.Suite),
+        expr: None,
+        stmts: rich_stmts,
+        module: None,
+        diagnostics: [],
+        errors: []
+    )
+
+fn _sv_parse_module(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    sub_source: text,
+    base_line: i64,
+    base_col: i64,
+    indentation_origin: i64,
+    parse_mode: SourceViewParseModeV1
+) -> SimpleSourceViewResultV1:
+    if indentation_origin != 0:
+        val msg = "module entry rule requires indentation_origin == 0, got " + indentation_origin.to_text()
+        val sp = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col, 0, 0, 1, 1)
+        return _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Module, parse_mode,
+            base_line, base_col, indentation_origin,
+            [SourceViewDiagnosticV1(code: "SV-INDENT-ORIGIN", message: msg, span: sp)],
+            [msg])
+    val prev_origin = flat_bridge_span_origin_enter(byte_range.start, base_line, base_col, snapshot.source_id)
+    val parsed_res = parse_and_build_module_checked_reference_v1(sub_source, snapshot.source_id)
+    flat_bridge_span_origin_exit(prev_origin)
+    match parsed_res:
+        case Ok(mod):
+            SimpleSourceViewResultV1(
+                ok: true,
+                entry_rule: SimpleEntryRuleV1.Module,
+                parse_mode: parse_mode,
+                source_id: snapshot.source_id,
+                byte_range: byte_range,
+                base_line: base_line,
+                base_col: base_col,
+                indentation_origin: indentation_origin,
+                core_checks_applied: _sv_required_checks(SimpleEntryRuleV1.Module),
+                expr: None,
+                stmts: [],
+                module: Some(mod),
+                diagnostics: [],
+                errors: []
+            )
+        case Err(err_msg):
+            val collected = _sv_collect_parser_diags(snapshot, sub_source, byte_range.start, base_line, base_col)
+            var out_diags = collected.0
+            var out_errs = collected.1
+            if out_diags.is_empty():
+                val sp = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col, 0, 0, 1, 1)
+                out_diags.push(SourceViewDiagnosticV1(code: "SV-SYNTAX", message: err_msg, span: sp))
+                out_errs.push(err_msg)
+            _sv_fail_result(snapshot, byte_range, SimpleEntryRuleV1.Module, parse_mode,
+                base_line, base_col, indentation_origin, out_diags, out_errs)
+
+@allow(primitive_api)  # reason: authoritative shared Simple source-view parser entry point
+pub fn parse_simple_source_view_v1(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    entry_rule: SimpleEntryRuleV1,
+    indentation_origin: i64,
+    parse_mode: SourceViewParseModeV1
+) -> SimpleSourceViewResultV1:
+    """Parse an explicit UTF-8 byte sub-range of an immutable snapshot using the shared Simple parser."""
+    val bytes = snapshot.source_text.bytes()
+    match validate_utf8_bytes_located_v1(bytes):
+        case Err(uerr):
+            val sp = Span(start: uerr.offset, end: uerr.offset, line: 1, col: 1,
+                file: span_intern_file_str_v1(snapshot.source_id), length: 0)
+            return _sv_fail_result(snapshot, byte_range, entry_rule, parse_mode, 1, 1, indentation_origin,
+                [SourceViewDiagnosticV1(code: "SV-UTF8", message: uerr.message, span: sp)],
+                [uerr.message])
+        case Ok(_): ()
+
+    if byte_range.start < 0 or byte_range.end < byte_range.start or byte_range.end > bytes.len():
+        val sp = Span(start: 0, end: 0, line: 1, col: 1,
+            file: span_intern_file_str_v1(snapshot.source_id), length: 0)
+        val msg = "source-view byte range [" + byte_range.start.to_text() + ", " + byte_range.end.to_text() + ") out of bounds for length " + bytes.len().to_text()
+        return _sv_fail_result(snapshot, byte_range, entry_rule, parse_mode, 1, 1, indentation_origin,
+            [SourceViewDiagnosticV1(code: "SV-RANGE", message: msg, span: sp)],
+            [msg])
+
+    if not _sv_is_utf8_boundary(bytes, byte_range.start) or not _sv_is_utf8_boundary(bytes, byte_range.end):
+        val sp = Span(start: byte_range.start, end: byte_range.start, line: 1, col: 1,
+            file: span_intern_file_str_v1(snapshot.source_id), length: 0)
+        val msg = "source-view byte range splits a UTF-8 codepoint"
+        return _sv_fail_result(snapshot, byte_range, entry_rule, parse_mode, 1, 1, indentation_origin,
+            [SourceViewDiagnosticV1(code: "SV-UTF8", message: msg, span: sp)],
+            [msg])
+
+    val origin = _sv_compute_origin(bytes, byte_range.start)
+    val base_line = origin.0
+    val base_col = origin.1
+
+    if indentation_origin < 0:
+        val sp = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col, 0, 0, 1, 1)
+        val msg = "indentation_origin must be >= 0, got " + indentation_origin.to_text()
+        return _sv_fail_result(snapshot, byte_range, entry_rule, parse_mode, base_line, base_col, indentation_origin,
+            [SourceViewDiagnosticV1(code: "SV-INDENT-ORIGIN", message: msg, span: sp)],
+            [msg])
+
+    val sub_source = _sv_slice_bytes(snapshot.source_text, bytes, byte_range.start, byte_range.end)
+    if _pp_preprocess_conditionals(sub_source) != sub_source:
+        val sp = _sv_map_span(snapshot.source_id, byte_range.start, base_line, base_col, 0, 0, 1, 1)
+        val msg = "conditional compilation directives require an explicit pre-selected snapshot"
+        return _sv_fail_result(snapshot, byte_range, entry_rule, parse_mode, base_line, base_col, indentation_origin,
+            [SourceViewDiagnosticV1(code: "SV-SYNTAX", message: msg, span: sp)],
+            [msg])
+
+    val saved_lex_source = env_get("SIMPLE_BOOTSTRAP_LEX_SOURCE")
+    val saved_lex_path = env_get("SIMPLE_BOOTSTRAP_LEX_PATH")
+    val saved_had_error = parser_has_errors()
+
+    val result = match entry_rule:
+        case SimpleEntryRuleV1.Expression:
+            _sv_parse_expression(snapshot, byte_range, sub_source, base_line, base_col, indentation_origin, parse_mode)
+        case SimpleEntryRuleV1.Suite:
+            _sv_parse_suite(snapshot, byte_range, sub_source, base_line, base_col, indentation_origin, parse_mode)
+        case SimpleEntryRuleV1.Module:
+            _sv_parse_module(snapshot, byte_range, sub_source, base_line, base_col, indentation_origin, parse_mode)
+
+    env_set("SIMPLE_BOOTSTRAP_LEX_SOURCE", saved_lex_source)
+    env_set("SIMPLE_BOOTSTRAP_LEX_PATH", saved_lex_path)
+    parser_set_had_error(saved_had_error)
+    par_had_error_mirror_clear()
+    result
+
+@allow(primitive_api)  # reason: convenience entry for Simple expression source views
+pub fn parse_simple_expression_view_v1(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    indentation_origin: i64,
+    parse_mode: SourceViewParseModeV1
+) -> SimpleSourceViewResultV1:
+    parse_simple_source_view_v1(snapshot, byte_range, SimpleEntryRuleV1.Expression, indentation_origin, parse_mode)
+
+@allow(primitive_api)  # reason: convenience entry for Simple suite source views
+pub fn parse_simple_suite_view_v1(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    indentation_origin: i64,
+    parse_mode: SourceViewParseModeV1
+) -> SimpleSourceViewResultV1:
+    parse_simple_source_view_v1(snapshot, byte_range, SimpleEntryRuleV1.Suite, indentation_origin, parse_mode)
+
+pub fn parse_simple_module_view_v1(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    parse_mode: SourceViewParseModeV1
+) -> SimpleSourceViewResultV1:
+    parse_simple_source_view_v1(snapshot, byte_range, SimpleEntryRuleV1.Module, 0, parse_mode)
+
+pub fn parse_sdn_source_view_v1(
+    snapshot: SourceSnapshotV1,
+    byte_range: SourceByteRangeV1,
+    config: PassiveSdnProfileConfigV1
+) -> PassiveSdnAdmissionResultV1:
+    admit_passive_sdn_source_view_v1(snapshot.source_text, byte_range.start, byte_range.end, config)
+
+export SourceSnapshotV1, SourceByteRangeV1, SimpleEntryRuleV1, SourceViewParseModeV1
+export SourceViewDiagnosticV1, SimpleSourceViewResultV1
+export source_snapshot_v1, source_byte_range_v1
+export parse_simple_source_view_v1
+export parse_simple_expression_view_v1, parse_simple_suite_view_v1, parse_simple_module_view_v1
+export parse_sdn_source_view_v1

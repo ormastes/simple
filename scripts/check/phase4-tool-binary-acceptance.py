@@ -29,6 +29,30 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def mcpgdb_gdb_mi_receipts_valid_v1(output: str) -> bool:
+    """Require exact ordered raw result headers; stream/OOB text is not a receipt."""
+    if not isinstance(output, str):
+        return False
+    results = []
+    for original in output.split("\n"):
+        line = original[:-1] if original.endswith("\r") else original
+        if line in ("", "(gdb)", "(gdb) "):
+            continue
+        if line[0] in "~@&":
+            if len(line) < 3 or line[1] != '"' or line[-1] != '"':
+                return False
+            continue
+        record = re.fullmatch(r"([0-9]*)([\^*+=])([A-Za-z][A-Za-z0-9_-]*)(?:,.*)?", line)
+        if record is None:
+            return False
+        token, kind, cls = record.groups()
+        if kind == "^":
+            results.append((token, cls))
+            if results != [("1", "done"), ("2", "done"), ("3", "exit")][:len(results)]:
+                return False
+    return results == [("1", "done"), ("2", "done"), ("3", "exit")]
+
+
 def root_peak_working_set(process):
     if os.name != "nt":
         return None, "Windows GetProcessMemoryInfo unavailable on this host"
@@ -95,10 +119,15 @@ class ProtocolMetrics:
         self.sample_memory()
 
 
-def performance_sdn(observations):
+def performance_sdn(observations, field="performance_observations"):
     if not observations:
-        return "performance_observations: null\n"
-    rows = ["performance_observations:"]
+        return field + ": null\n"
+    if "transport_sessions" in observations:
+        rows = [field + ":", "  transport_sessions:"]
+        for transport, session in observations["transport_sessions"].items():
+            rows.extend("    " + line for line in performance_sdn(session, transport).splitlines())
+        return "\n".join(rows) + "\n"
+    rows = [field + ":"]
     for key, value in observations.items():
         if key != "request_latencies":
             rows.append("  " + key + ": " + json.dumps(value))
@@ -189,7 +218,7 @@ def lsp_worker_prerequisite(binary, expected_hash, timeout, directory):
     return dict(os.environ, SIMPLE_BINARY=str(binary)), missing.resolve()
 
 
-def read_messages(stream, messages, require_framing):
+def read_messages(stream, messages, require_framing, require_json_lines=False):
     try:
         while True:
             line = stream.readline(1024 * 1024 + 1)
@@ -197,6 +226,7 @@ def read_messages(stream, messages, require_framing):
                 raise EOFError("server closed stdout")
             require(len(line) <= 1024 * 1024, "oversized protocol line")
             if line.lower().startswith(b"content-length:"):
+                require(not require_json_lines, "JSON Lines response must not use Content-Length framing")
                 size = int(line.split(b":", 1)[1])
                 require(0 < size <= 16 * 1024 * 1024, "invalid frame size")
                 while True:
@@ -232,7 +262,7 @@ def tool_payload(reply):
 
 
 def protocol(binary, kind, timeout, profile="baseline", child_environment=None, performance_observations=None,
-             missing_lsp_fixture=None):
+             missing_lsp_fixture=None, mcp_framed=False):
     args = [str(binary)] + (["--lsp"] if kind == "lsp" else [])
     messages = queue.Queue()
     # A temporary file prevents a verbose stderr writer from blocking the server.
@@ -242,7 +272,8 @@ def protocol(binary, kind, timeout, profile="baseline", child_environment=None, 
         process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=diagnostics, env=child_environment)
         metrics.attach(process)
-        threading.Thread(target=read_messages, args=(process.stdout, messages, kind == "lsp"),
+        threading.Thread(target=read_messages, args=(process.stdout, messages, kind == "lsp" or mcp_framed,
+                                                       profile == "t32_mcp" and not mcp_framed),
                          daemon=True).start()
 
         def send(method, params=None, request_id=None):
@@ -253,7 +284,7 @@ def protocol(binary, kind, timeout, profile="baseline", child_environment=None, 
                 message["id"] = request_id
             body = json.dumps(message).encode()
             payload = (b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
-                       if kind == "lsp" else body + b"\n")
+                       if kind == "lsp" or mcp_framed else body + b"\n")
             metrics.sent(request_id, method)
             process.stdin.write(payload)
             process.stdin.flush()
@@ -346,7 +377,7 @@ def protocol(binary, kind, timeout, profile="baseline", child_environment=None, 
                         probe.get("stdout_eof") is True and probe.get("process_exit_code") == 0 and
                         probe.get("cleanup") == "owned-process-closed", "real GDB MI lifecycle proof missing")
                 output = probe.get("output", "")
-                require(all(marker in output for marker in ("1^done", "2^done", "3^exit")) and
+                require(mcpgdb_gdb_mi_receipts_valid_v1(output) and
                         ("GNU gdb" in output or "GNU GDB" in output), "real GDB MI output missing")
                 checks += 1
                 # This profile intentionally does not admit persistent debugger,
@@ -467,9 +498,9 @@ def protocol(binary, kind, timeout, profile="baseline", child_environment=None, 
             require(negative.get("error", {}).get("code") == -32601,
                     "unknown method must return -32601")
             require(process.poll() is None, "server died while client stdin remained open")
-            if profile == "mcpgdb":
+            if profile in ("mcpgdb", "t32_mcp"):
                 process.stdin.close()
-                require(process.wait(timeout=timeout) == 0, "MCPGDB EOF cleanup did not exit normally")
+                require(process.wait(timeout=timeout) == 0, profile + " EOF cleanup did not exit normally")
                 checks += 1
             if profile == "t32_lsp_mcp":
                 # Prove natural client-EOF exit before finally may terminate
@@ -566,8 +597,22 @@ def main():
             if args.profile == "simple_lsp_mcp_server":
                 child_environment, missing_lsp_fixture = lsp_worker_prerequisite(
                     binary, digest, args.timeout, args.evidence.resolve().with_suffix(".artifacts"))
-            checks = protocol(binary, args.kind, args.timeout, args.profile, child_environment, performance_observations,
-                              missing_lsp_fixture)
+            if args.kind == "mcp" and args.profile == "t32_mcp":
+                # Retain distinct observations even if either session fails.
+                json_lines_observations, content_length_observations = {}, {}
+                performance_observations["transport_sessions"] = {
+                    "json_lines": json_lines_observations,
+                    "content_length": content_length_observations,
+                }
+                checks = protocol(binary, args.kind, args.timeout, args.profile,
+                                  child_environment, json_lines_observations)
+                # Fresh child: transport mode is selected by its first request.
+                checks += protocol(binary, args.kind, args.timeout, args.profile,
+                                   child_environment, content_length_observations,
+                                   mcp_framed=True)
+            else:
+                checks = protocol(binary, args.kind, args.timeout, args.profile, child_environment,
+                                  performance_observations, missing_lsp_fixture)
         passed = True
     except Exception as failure:
         error = f"{type(failure).__name__}: {failure}"

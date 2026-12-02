@@ -1,0 +1,76 @@
+"""
+## Purpose and audience
+Purpose: Pin the outer anti-aliased edge and background bleed avoidance of a
+multi-device-pixel rounded border (`border-width > 1`, here 1 CSS px = 4
+device px at scale 4) against Chrome 159 (`--headless --disable-gpu`).
+Previously `_e2d_box_ring_strip` rasterised `border-width > 1` corners with an
+un-anti-aliased boolean midpoint test and `draw_ir_adv.spl` only applied
+Blink's `kBackgroundBleedShrinkBackground` to 1 device px hairlines, letting
+opaque `#ffffff` background bleed onto the outer corner AA pixels.
+Audience: Engine2D Draw IR border and background painters.
+
+Chrome oracle (`tdd_oracle.html`, Chrome 159 `--window-size=400,320 --force-device-scale-factor=4`):
+`.box { margin: 20px; width: 120px; height: 60px; border: 1px solid #c7d2fe; border-radius: 12px; background: #ffffff; }`
+on `body { background: #eef2ff; }` -> box at `(80, 80)`, radius `48`, border width `4`.
+"""
+
+"""
+Traceability: REQ-WEB-BORDER-ANALYTIC-AA-001 — rounded borders thicker than 1 device px use analytic corner AA and shrink opaque rounded backgrounds inside the border ring.
+"""
+# @tag: unit, browser_engine, border, device_scale, chrome159
+use std.spec.*
+use std.gc_async_mut.gpu.browser_engine.simple_web_layout_engine2d_fast.{
+    simple_web_layout_render_html_pixels_engine2d_at_device_scale
+}
+
+val CSS_W: i32 = 400
+val CSS_H: i32 = 140
+val DEV_W: i32 = 1600
+val PAGE: text = "<!doctype html><html><head><meta charset=\"utf-8\"><style>*{{box-sizing:border-box}}body{{margin:0;background:#eef2ff}}.box{{margin:20px;width:120px;height:60px;border:1px solid #c7d2fe;border-radius:12px;background:#fff}}</style></head><body><div class=\"box\"></div></body></html>"
+
+fn _rgb(p: u32) -> [i32]:
+    [((p >> 16u32) & 0xFFu32) as i32, ((p >> 8u32) & 0xFFu32) as i32, (p & 0xFFu32) as i32]
+
+fn _sample_text(px: [u32], pts: [[i32]], chrome: [[i32]], tol: i32) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        val x = pts[i][0]
+        val y = pts[i][1]
+        val got = _rgb(px[y * DEV_W + x])
+        var close = true
+        var ch = 0
+        while ch < 3:
+            val d = got[ch] - chrome[i][ch]
+            if d > tol or d < 0 - tol:
+                close = false
+            ch = ch + 1
+        val shown = if close: chrome[i] else: got
+        s = s + "({x},{y})=({shown[0]},{shown[1]},{shown[2]}) "
+        i = i + 1
+    s
+
+fn _want_text(pts: [[i32]], chrome: [[i32]]) -> text:
+    var s = ""
+    var i = 0
+    while i < pts.len():
+        s = s + "({pts[i][0]},{pts[i][1]})=({chrome[i][0]},{chrome[i][1]},{chrome[i][2]}) "
+        i = i + 1
+    s
+
+describe "Rounded border analytic AA at 4x (Chrome 159)":
+    it "AC-1: outer corner edge blends border color over body without white background bleed":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        val pts: [[i32]] = [[119, 80], [121, 80], [100, 88], [95, 92], [88, 100], [84, 108], [80, 120]]
+        val chrome: [[i32]] = [
+            [231, 236, 255], [218, 226, 255], [222, 228, 255],
+            [225, 232, 255], [220, 228, 255], [201, 212, 254], [222, 228, 255]
+        ]
+        expect(_sample_text(px, pts, chrome, 8)).to_equal(_want_text(pts, chrome))
+
+    it "AC-2: inner corner edge anti-aliases smoothly between border and background":
+        val px = simple_web_layout_render_html_pixels_engine2d_at_device_scale(PAGE, CSS_W, CSS_H, 4, "cpu_simd")
+        # At (99, 94) = corner-local (19, 14), exact inner r=44 passes through
+        # the pixel rather than jumping un-AA'd from #c7d2fe (199) to #fff (255).
+        val mid = _rgb(px[94 * DEV_W + 99])
+        expect(mid[0] > 205 and mid[0] < 250).to_equal(true)

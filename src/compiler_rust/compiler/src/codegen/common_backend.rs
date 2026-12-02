@@ -167,6 +167,24 @@ pub(crate) fn referenced_call_names(functions: &[MirFunction]) -> HashSet<String
                         if base == "rt_typed_words_u32_set" {
                             names.insert("rt_typed_words_byte_write_trap".to_string());
                         }
+                        // Every inlined `[u32]`/`[u64]` typed-word writer traps
+                        // on a packed `[f64]` array through this cold-branch
+                        // symbol (`trap_typed_word_store_into_packed_f64`), which
+                        // is never named in MIR.
+                        if matches!(
+                            base,
+                            "rt_typed_words_u32_set"
+                                | "rt_typed_words_u32_push"
+                                | "rt_typed_words_u64_push"
+                                | "rt_typed_words_u32_push_known_at"
+                                | "rt_typed_words_u64_push_known_at"
+                                | "rt_typed_words_u32_push_known_data_at"
+                                | "rt_typed_words_u64_push_known_data_at"
+                                | "rt_typed_words_u32_store_known_data_at"
+                                | "rt_typed_words_u64_store_known_data_at"
+                        ) {
+                            names.insert("rt_typed_f64_store_type_trap".to_string());
+                        }
                     }
                     MirInst::InterpCall { func_name, .. } => {
                         names.insert(func_name.clone());
@@ -4820,5 +4838,35 @@ mod tests {
             .expect("initializer definition");
         assert!(initializer.is_definition());
         assert!(!initializer.is_weak(), "weak COFF init can resolve to the empty /ALTERNATENAME stub");
+    }
+
+    #[test]
+    fn typed_word_writers_root_f64_store_trap() {
+        for writer in [
+            "rt_typed_words_u32_set",
+            "rt_typed_words_u32_push",
+            "rt_typed_words_u64_push",
+            "rt_typed_words_u32_push_known_at",
+            "rt_typed_words_u64_push_known_at",
+            "rt_typed_words_u32_push_known_data_at",
+            "rt_typed_words_u64_push_known_data_at",
+            "rt_typed_words_u32_store_known_data_at",
+            "rt_typed_words_u64_store_known_data_at",
+        ] {
+            let mut func = main_returning_zero();
+            func.block_mut(BlockId(0)).unwrap().instructions.insert(
+                0,
+                MirInst::Call {
+                    dest: None,
+                    target: CallTarget::from_name(writer),
+                    args: vec![],
+                },
+            );
+            let names = referenced_call_names(&[func]);
+            assert!(
+                names.contains("rt_typed_f64_store_type_trap"),
+                "{writer} must declare rt_typed_f64_store_type_trap so trap_typed_word_store_into_packed_f64 stays armed"
+            );
+        }
     }
 }

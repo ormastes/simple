@@ -23,6 +23,7 @@ use app.cli.query_helpers.{_extract_params_from, _extract_ident_from, _extract_r
 use app.cli.query_outline.{OutlineSymbol, OutlineImport, OutlineSnapshot,
     OutlineOptions, parse_outline_file, parse_outline_snapshot,
     parse_outline_import_lines}
+use lazy compiler.blocks.ui_element_profile.{ui_rules_default, ui_completions_from_rules, ui_hover_from_rules}
 
 # ============================================================================
 # Internal Types (used within this file only)
@@ -191,6 +192,23 @@ fn engine_hover_lines(file: text, line_num: i64, symbol: text) -> ([text], i64):
         if sym.name == symbol:
             return (_hover_info_lines(sym, imported.source_file), 0)
 
+    if _snapshot_uses_ui_domain(snapshot.lines):
+        match ui_rules_default():
+            case Ok(rules):
+                val ui_ctx = _ui_context_at_line(snapshot.lines, line_num)
+                match ui_hover_from_rules(rules, symbol, ui_ctx.0):
+                    case Some(hinfo):
+                        var ui_out: [text] = []
+                        ui_out.push("Symbol: {symbol}")
+                        ui_out.push("Kind: ui-schema")
+                        ui_out.push("Location: {file}:{line_num}")
+                        ui_out.push("")
+                        for hline in hinfo.contents.split("\n"):
+                            ui_out.push(hline)
+                        return (ui_out, 0)
+                    case None: pass
+            case Err(_): pass
+
     # Fallback: basic info
     var out: [text] = []
     out.push("Symbol: {symbol}")
@@ -271,7 +289,145 @@ fn engine_completions_lines(file: text, line_num: i64, prefix: text) -> ([text],
         for kw in keywords:
             out.push(kw)
 
+    if _snapshot_uses_ui_domain(snapshot.lines):
+        match ui_rules_default():
+            case Ok(rules):
+                val ui_ctx = _ui_context_at_line(snapshot.lines, line_num)
+                val ui_items = ui_completions_from_rules(rules, ui_ctx.1, ui_ctx.2, prefix)
+                if ui_items.len() > 0:
+                    val item_kind = if ui_ctx.2 != "": "ui-prop" else: "ui-tag"
+                    out.push("")
+                    out.push("--- UI Schema ---")
+                    for item in ui_items:
+                        out.push("{item.label} [{item_kind}] - {item.detail}")
+            case Err(_): pass
+
     (out, 0)
+
+fn _snapshot_uses_ui_domain(lines: [text]) -> bool:
+    for line in lines:
+        if line.contains("common.ui.element") or line.contains("ui{{"):
+            return true
+    false
+
+struct _UiCursorFrame:
+    paren_depth: i64
+    brace_depth: i64
+    bracket_depth: i64
+    tag: text
+    arg_idx: i64
+    in_props: bool
+    in_children: bool
+
+fn _extract_quoted_tag_after_lparen(src: text, open_pos: i64) -> text:
+    val n = src.len()
+    var i = open_pos + 1
+    while i < n and (src[i] == " " or src[i] == "\t" or src[i] == "\n" or src[i] == "\r"):
+        i = i + 1
+    if i >= n or src[i] != "\"":
+        return ""
+    i = i + 1
+    val start = i
+    while i < n and src[i] != "\"" and src[i] != "\n":
+        if src[i] == "\\":
+            return ""
+        i = i + 1
+    if i >= n or src[i] != "\"":
+        return ""
+    src.substring(start, i)
+
+fn _ui_context_at_line(lines: [text], line_num: i64) -> (text, text, text):
+    """Return (active_tag, parent_tag, inside_props_of_tag) around `line_num`."""
+    if line_num <= 0 or lines.len() == 0:
+        return ("", "", "")
+    val max_idx = if line_num <= lines.len(): line_num else: lines.len()
+    var prefix_lines: [text] = []
+    var li = 0
+    while li < max_idx:
+        prefix_lines.push(lines[li])
+        li = li + 1
+    val src = prefix_lines.join("\n")
+    val target_line_start = if max_idx > 1: src.len() - lines[max_idx - 1].len() else: 0
+    val n = src.len()
+    var stack: [_UiCursorFrame] = []
+    var p_depth: i64 = 0
+    var b_depth: i64 = 0
+    var k_depth: i64 = 0
+    var in_str = false
+    var escaped = false
+    var last_tag_on_target = ""
+    var i: i64 = 0
+    while i < n:
+        val ch = src[i]
+        if in_str:
+            if escaped:
+                escaped = false
+            elif ch == "\\":
+                escaped = true
+            elif ch == "\"":
+                in_str = false
+            i = i + 1
+            continue
+        if ch == "\"":
+            in_str = true
+            i = i + 1
+            continue
+        if ch == "(":
+            p_depth = p_depth + 1
+            val tag = _extract_quoted_tag_after_lparen(src, i)
+            if tag != "":
+                stack.push(_UiCursorFrame(
+                    paren_depth: p_depth,
+                    brace_depth: b_depth,
+                    bracket_depth: k_depth,
+                    tag: tag,
+                    arg_idx: 0,
+                    in_props: false,
+                    in_children: false
+                ))
+                if i >= target_line_start:
+                    last_tag_on_target = tag
+        elif ch == ")":
+            if stack.len() > 0 and p_depth == stack[stack.len() - 1].paren_depth:
+                stack = stack[0:stack.len() - 1]
+            if p_depth > 0:
+                p_depth = p_depth - 1
+        elif ch == "{{":
+            b_depth = b_depth + 1
+        elif ch == "}}":
+            if b_depth > 0:
+                b_depth = b_depth - 1
+        elif ch == "[":
+            k_depth = k_depth + 1
+        elif ch == "]":
+            if k_depth > 0:
+                k_depth = k_depth - 1
+        elif ch == "," and stack.len() > 0:
+            var top = stack[stack.len() - 1]
+            if p_depth == top.paren_depth and b_depth == top.brace_depth and k_depth == top.bracket_depth:
+                top.arg_idx = top.arg_idx + 1
+                top.in_props = top.arg_idx == 1
+                top.in_children = top.arg_idx == 2
+                stack[stack.len() - 1] = top
+        elif stack.len() > 0:
+            var top = stack[stack.len() - 1]
+            if p_depth == top.paren_depth and b_depth == top.brace_depth and k_depth == top.bracket_depth:
+                if i + 11 <= n and src.substring(i, i + 11) == "properties:":
+                    top.in_props = true
+                    top.in_children = false
+                    stack[stack.len() - 1] = top
+                elif i + 9 <= n and src.substring(i, i + 9) == "children:":
+                    top.in_children = true
+                    top.in_props = false
+                    stack[stack.len() - 1] = top
+        i = i + 1
+
+    if stack.len() > 0:
+        val top = stack[stack.len() - 1]
+        val props_tag = if top.in_props and b_depth > top.brace_depth: top.tag else: ""
+        val parent_tag = if top.in_children and k_depth > top.bracket_depth: top.tag else: ""
+        return (top.tag, parent_tag, props_tag)
+    (last_tag_on_target, "", "")
 
 fn engine_completions(file: text, line_num: i64, prefix: text) -> i64:
     val (lines, code) = engine_completions_lines(file, line_num, prefix)

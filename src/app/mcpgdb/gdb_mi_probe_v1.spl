@@ -3,6 +3,47 @@ use app.io.mod.{process_spawn_piped, process_write_stdin, process_read_stdout_re
 use app.mcpgdb.native_runners_v1.{mcpgdb_bundle_path_v1, mcpgdb_bundle_validate_v1}
 use app.mcpgdb.json_helpers.{LB, RB, jp, js}
 
+# Validate command receipts, not marker text inside MI streams. Tokens stay textual.
+# Only terminal CR is removed; leading whitespace and numeric aliases are rejected.
+@allow(primitive_api) # reason: validates the raw MI transcript as received by the process transport
+pub fn mcpgdb_gdb_mi_receipts_valid_v1(output: text) -> bool:
+    var results = 0
+    for original in output.split("\n"):
+        var line = original
+        if line.byte_len() > 0 and line.byte_at(line.byte_len() - 1) == 13:
+            line = line.substring(0, line.byte_len() - 1)
+        if line == "" or line == "(gdb)" or line == "(gdb) ": continue
+        val first = line.byte_at(0)
+        if first == 126 or first == 64 or first == 38:
+            if line.byte_len() < 3 or line.byte_at(1) != 34 or line.byte_at(line.byte_len() - 1) != 34: return false
+            continue
+        var position = 0
+        while position < line.byte_len() and line.byte_at(position) >= 48 and line.byte_at(position) <= 57:
+            position = position + 1
+        if position >= line.byte_len(): return false
+        val kind = line.byte_at(position)
+        if kind != 94 and kind != 42 and kind != 43 and kind != 61: return false
+        val token = line.substring(0, position)
+        val start = position + 1
+        position = start
+        while position < line.byte_len():
+            val ch = line.byte_at(position)
+            if not ((ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or (position > start and ((ch >= 48 and ch <= 57) or ch == 45 or ch == 95))): break
+            position = position + 1
+        if position == start: return false
+        if position < line.byte_len() and line.byte_at(position) != 44: return false
+        if kind != 94: continue
+        val cls = line.substring(start, position)
+        if results == 0:
+            if token != "1" or cls != "done": return false
+        elif results == 1:
+            if token != "2" or cls != "done": return false
+        elif results == 2:
+            if token != "3" or cls != "exit": return false
+        else: return false
+        results = results + 1
+    results == 3
+
 pub fn mcpgdb_gdb_mi_probe_v1() -> Result<text, text>:
     val binary = mcpgdb_bundle_path_v1("gdb")?
     val pid = process_spawn_piped(binary, ["--quiet", "--nx", "--interpreter=mi2"])
@@ -48,7 +89,7 @@ pub fn mcpgdb_gdb_mi_probe_v1() -> Result<text, text>:
     if not eof or not stopped: return Err("GDB MI drain/exit deadline expired; owned process closed")
     if exit_code != 0: return Err("GDB MI process exited nonzero: " + str(exit_code))
     mcpgdb_bundle_validate_v1(true)?
-    if not output.contains("1^done") or not output.contains("2^done") or not output.contains("3^exit"):
+    if not mcpgdb_gdb_mi_receipts_valid_v1(output):
         return Err("GDB MI tokenized command/exit receipts missing: " + output)
     if not output.contains("GNU gdb") and not output.contains("GNU GDB"):
         return Err("GDB MI version output missing")

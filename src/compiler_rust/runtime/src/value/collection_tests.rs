@@ -4788,16 +4788,17 @@ mod packed_f64_tests {
         assert_eq!(rt_typed_f64_at(array, 1).to_bits(), values[1].to_bits());
     }
 
-    /// Known difference: boxed arrays that share one NaN box compare equal
-    /// through the identity fast path; a packed array has no box identity.
+    /// Since `fac6a8391fa`, one handle to a heap-boxed NaN also rejects
+    /// self-equality on the identity fast path, so boxed and packed arrays
+    /// agree on NaN copy inequality and `index_of`.
     #[test]
     fn nan_identity_difference_from_boxed_is_pinned() {
         let nan = [f64::from_bits(NAN_PAYLOAD), 1.0];
         let b = boxed(&nan);
         let p = packed(&nan);
-        assert_eq!(rt_value_eq(b, rt_array_copy(b)), 1, "boxed copy shares the NaN box");
+        assert_eq!(rt_value_eq(b, rt_array_copy(b)), 0, "boxed NaN no longer equals via shared box");
         assert_eq!(rt_value_eq(p, rt_array_copy(p)), 0, "packed compares NaN by value");
-        assert_eq!(rt_array_index_of(b, rt_array_get(b, 0)), 0);
+        assert_eq!(rt_array_index_of(b, rt_array_get(b, 0)), -1);
         assert_eq!(rt_array_index_of(p, rt_array_get(p, 0)), -1);
     }
 
@@ -4822,8 +4823,12 @@ mod packed_f64_tests {
     const F64_TRAP_ENV: &str = "SIMPLE_TEST_F64_STORE_TRAP_OP";
     const F64_STORE_PANIC_LINE: &str =
         "Runtime error: f64 array store: only a float can be stored into a packed [f64] array (an integer is not converted). Refusing to store another type.";
-    const TRAP_WRITERS: [&str; 26] = [
+    const TRAP_WRITERS: [&str; 30] = [
         "words_i64_set",
+        "words_u32_push_known_at",
+        "words_u32_store_known_data_at",
+        "words_u32_push_known_data_at",
+        "words_u64_push_known_data_at",
         "words_i64_push",
         "words_u64_set",
         "words_u64_push",
@@ -4893,11 +4898,30 @@ mod packed_f64_tests {
             "words_u64_push" => drop(rt_typed_words_u64_push(array, 7)),
             "words_u32_set" => drop(rt_typed_words_u32_set(array, 1, 7)),
             "words_u32_push" => drop(rt_typed_words_u32_push(array, 7)),
+            "words_u32_push_known_at" => drop(rt_typed_words_u32_push_known_at(array, 3, 7)),
             "words_u64_push_known_at" => drop(rt_typed_words_u64_push_known_at(array, 3, 7)),
             "words_u64_store_known_data_at" => drop(rt_typed_words_u64_store_known_data_at(
                 rt_array_header_ptr(array),
                 rt_array_data_ptr(array),
                 1,
+                7,
+            )),
+            "words_u32_store_known_data_at" => drop(rt_typed_words_u32_store_known_data_at(
+                rt_array_header_ptr(array),
+                rt_array_data_ptr(array),
+                1,
+                7,
+            )),
+            "words_u32_push_known_data_at" => drop(rt_typed_words_u32_push_known_data_at(
+                rt_array_header_ptr(array),
+                rt_array_data_ptr(array),
+                3,
+                7,
+            )),
+            "words_u64_push_known_data_at" => drop(rt_typed_words_u64_push_known_data_at(
+                rt_array_header_ptr(array),
+                rt_array_data_ptr(array),
+                3,
                 7,
             )),
             "bytes_u8_set" => drop(rt_bytes_u8_set(array, 1, 7)),
@@ -4949,6 +4973,75 @@ mod packed_f64_tests {
         assert_eq!(rt_array_write_span(array, packed(&[9.0, 8.0]), 0, 0, 2), 2);
         assert!(rt_array_fill(packed(&[1.0]), f(2.0)));
         assert_eq!(render(array), render(boxed(&[9.0, 8.0, 3.0, 9.0, 8.0])));
+    }
+
+    const F64_INTO_WORDS_ENV: &str = "SIMPLE_TEST_F64_INTO_WORDS_OP";
+    const F64_INTO_WORDS_PANIC_LINE: &str =
+        "Runtime error: array extend: a packed [f64] array cannot be copied into a [u64] array (a float is not converted). Refusing to copy.";
+
+    fn words(values: &[i64]) -> RuntimeValue {
+        let array = rt_array_new_with_cap_u64(values.len() as i64);
+        for v in values {
+            assert!(rt_typed_words_u64_push(array, *v));
+        }
+        array
+    }
+
+    /// Child: extend a `[u64]` destination from a packed f64 source. Prints
+    /// NO-TRAP and the destination when the extend returns.
+    #[test]
+    fn packed_f64_extend_into_words_child() {
+        let Ok(op) = std::env::var(F64_INTO_WORDS_ENV) else {
+            return;
+        };
+        let dst = words(&[7, 9]);
+        let count = if op == "all" { 3 } else { 1 };
+        let _ = rt_array_extend_i64(dst, packed(&[1.5, 2.5, 3.5]), count);
+        println!("NO-TRAP {op} {}", render(dst));
+    }
+
+    /// A packed f64 source extended into a `[u64]` destination is a type
+    /// error in both runtimes (the C twin is rt_array_extend_i64's mixed
+    /// branch): no float is converted into an integer word.
+    #[test]
+    fn packed_f64_extend_into_words_traps() {
+        let exe = std::env::current_exe().expect("test binary");
+        for op in ["one", "all"] {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "value::collections::tests::packed_f64_tests::packed_f64_extend_into_words_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(F64_INTO_WORDS_ENV, op)
+                .output()
+                .expect("spawn child");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stdout.contains("NO-TRAP"), "{op}: extend returned: {stdout}");
+            assert_eq!(out.status.code(), Some(70), "{op}: status {:?}: {stderr}", out.status);
+            assert!(stderr.lines().any(|line| line == F64_INTO_WORDS_PANIC_LINE), "{op}: {stderr}");
+        }
+    }
+
+    /// `packed f64 + [u64]` (reachable only through `any`/unsafe) is the
+    /// boxed array of both sides' values, in either order — the C lane's
+    /// rt_array_concat answers the same.
+    #[test]
+    fn concat_packed_f64_with_words_boxes_both_sides() {
+        let big: i64 = (1i64 << 62) + 3;
+        let left = rt_array_concat(packed(&[1.5, -0.0]), words(&[7, big]));
+        let right = rt_array_concat(words(&[7, big]), packed(&[1.5, -0.0]));
+        for (r, f0, w0) in [(left, 0, 2), (right, 2, 0)] {
+            assert!(!r.is_nil(), "concat must not refuse a mixed pair");
+            assert_eq!(rt_array_len(r), 4);
+            assert_eq!(flags(r) & (gc_flags::U64_PACKED | gc_flags::F64_PACKED), 0, "result is boxed");
+            assert_eq!(rt_array_get(r, f0).as_float(), 1.5);
+            assert_eq!(rt_array_get(r, f0 + 1).as_float().to_bits(), (-0.0f64).to_bits());
+            assert_eq!(rt_array_get(r, w0).as_int(), 7);
+            assert_eq!(crate::value::sffi::value_ops::rt_value_as_u64(rt_array_get(r, w0 + 1)), big);
+        }
     }
 
     #[test]
