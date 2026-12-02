@@ -19,7 +19,7 @@ Execution evidence is pending an admitted runtime.
 """
 use std.spec.*
 use std.spec.step
-use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, inspect_retained_flat_zip}
+use std.nogc_sync_mut.archive.zip_reader.{RetainedZipLimits, RetainedZipMember, inspect_retained_flat_zip, verify_retained_flat_zip_payloads}
 use std.nogc_sync_mut.io.retained_file.{retained_file_open, retained_file_read_exact_at}
 use std.nogc_sync_mut.io.file_ops.{secure_temp_dir, file_remove}
 use std.nogc_sync_mut.io.dir_ops.{dir_remove}
@@ -45,6 +45,48 @@ fn _fixture() -> [u8]:
 
 fn _limits() -> RetainedZipLimits:
     RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 3u64, max_total_expanded_bytes: 5u64)
+
+# Independent standard ZIP32 fixture: first member has 65,539 zero bytes;
+# second member is empty. The zero run is elided from literal metadata only.
+fn _large_fixture() -> [u8]:
+    var bytes: [u8] = [
+        80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 166u8, 85u8,
+        157u8, 145u8, 3u8, 0u8, 1u8, 0u8, 3u8, 0u8, 1u8, 0u8, 5u8, 0u8, 0u8, 0u8, 97u8, 46u8,
+        98u8, 105u8, 110u8
+    ]
+    for i in 0..65539:
+        bytes.push(0u8)
+    val tail: [u8] = [
+        80u8, 75u8, 3u8, 4u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 98u8, 46u8,
+        115u8, 104u8, 97u8, 80u8, 75u8, 1u8, 2u8, 20u8, 0u8, 20u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 130u8, 93u8, 166u8, 85u8, 157u8, 145u8, 3u8, 0u8, 1u8, 0u8, 3u8, 0u8, 1u8, 0u8, 5u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 97u8, 46u8, 98u8, 105u8, 110u8, 80u8, 75u8, 1u8, 2u8, 20u8, 0u8, 20u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 130u8, 93u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8,
+        38u8, 0u8, 1u8, 0u8, 98u8, 46u8, 115u8, 104u8, 97u8, 80u8, 75u8, 5u8, 6u8, 0u8, 0u8, 0u8,
+        0u8, 2u8, 0u8, 2u8, 0u8, 102u8, 0u8, 0u8, 0u8, 73u8, 0u8, 1u8, 0u8, 0u8, 0u8
+    ]
+    for byte in tail: bytes.push(byte)
+    bytes
+
+fn _verify_large(bytes: [u8]) -> Result<[RetainedZipMember], text>:
+    val limits = RetainedZipLimits(max_metadata_bytes: 194u64, max_member_bytes: 65539u64, max_total_expanded_bytes: 65539u64)
+    val root = secure_temp_dir(".", "retained-zip-payload-").unwrap()
+    val path = root + "/fixture.zip"
+    var output = retained_file_open(path, bytes.len() as u64, true).unwrap()
+    expect(output.write(bytes).unwrap()).to_equal(true)
+    expect(output.close()).to_equal(true)
+    var input = retained_file_open(path, bytes.len() as u64).unwrap()
+    expect(input.read_exact(1).unwrap()).to_equal([80u8])
+    expect(inspect_retained_flat_zip(input, ["a.bin", "b.sha"], limits).is_ok()).to_equal(true)
+    val result = verify_retained_flat_zip_payloads(input, ["a.bin", "b.sha"], limits)
+    expect(input.position).to_equal(1u64)
+    expect(input.close()).to_equal(true)
+    expect(file_remove(path)).to_equal(true)
+    expect(dir_remove(root, false)).to_equal(true)
+    result
 
 fn _inspect(bytes: [u8], names: [text], limits: RetainedZipLimits) -> Result<[RetainedZipMember], text>:
     val root = secure_temp_dir(".", "retained-zip-inventory-").unwrap()
@@ -144,3 +186,16 @@ describe "Strict retained flat ZIP inventory":
         var trailing = _fixture()
         trailing.push(0u8)
         expect(_inspect(trailing, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal("ZIP_RETAINED_EOCD_UNSUPPORTED")
+
+    it "verifies every stored payload across bounded reads including an empty member":
+        step("Verify a standard member larger than one chunk and a zero-length member")
+        val members = _verify_large(_large_fixture()).unwrap()
+        expect(members.len()).to_equal(2)
+        expect(members[0].compressed_size).to_equal(65539u64)
+        expect(members[0].crc32).to_equal(2443007398u32)
+        expect(members[1].compressed_size).to_equal(0u64)
+        expect(members[1].crc32).to_equal(0u32)
+        step("Refuse a same-length changed payload that still passes metadata inspection")
+        var changed = _large_fixture()
+        changed[65571] = 1u8
+        expect(_verify_large(changed).unwrap_err()).to_equal("ZIP_RETAINED_PAYLOAD_CRC")

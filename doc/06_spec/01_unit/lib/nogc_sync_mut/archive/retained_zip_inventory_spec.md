@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -201,12 +201,46 @@ expect(_inspect(trailing, ["a.bin", "b.sha"], _limits()).unwrap_err()).to_equal(
 
 </details>
 
+#### verifies every stored payload across bounded reads including an empty member
+
+- Verify a standard member larger than one chunk and a zero-length member
+   - Expected: members.len() equals `2`
+   - Expected: members[0].compressed_size equals `65539u64`
+   - Expected: members[0].crc32 equals `2443007398u32`
+   - Expected: members[1].compressed_size equals `0u64`
+   - Expected: members[1].crc32 equals `0u32`
+- Refuse a same-length changed payload that still passes metadata inspection
+   - Expected: _verify_large(changed).unwrap_err() equals `ZIP_RETAINED_PAYLOAD_CRC`
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 11 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Verify a standard member larger than one chunk and a zero-length member")
+val members = _verify_large(_large_fixture()).unwrap()
+expect(members.len()).to_equal(2)
+expect(members[0].compressed_size).to_equal(65539u64)
+expect(members[0].crc32).to_equal(2443007398u32)
+expect(members[1].compressed_size).to_equal(0u64)
+expect(members[1].crc32).to_equal(0u32)
+step("Refuse a same-length changed payload that still passes metadata inspection")
+var changed = _large_fixture()
+changed[65571] = 1u8
+expect(_verify_large(changed).unwrap_err()).to_equal("ZIP_RETAINED_PAYLOAD_CRC")
+```
+
+</details>
+
 ## Scenario Summary
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

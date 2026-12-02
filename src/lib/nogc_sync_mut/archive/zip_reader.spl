@@ -13,7 +13,7 @@
 #   val count = archive.file_count()
 
 use app.io.{file_exists, file_read_bytes}
-use std.common.crypto.crc32.{crc32}
+use std.common.crypto.crc32.{crc32, crc32_init, crc32_update_portable, crc32_finalize}
 use std.common.base_encoding.utilities.{text_to_bytes_linear}
 use std.nogc_sync_mut.io.retained_file.{RetainedFile, retained_file_read_exact_at, retained_file_identity_unchanged}
 
@@ -469,5 +469,28 @@ pub fn inspect_retained_flat_zip(file: RetainedFile, expected_names: [text],
         pos = pos + 46 + name_length
     if pos != central.len() or local_offset != central_offset:
         return Err("ZIP_RETAINED_UNACCOUNTED_BYTES")
+    retained_file_identity_unchanged(file)?
+    Ok(members)
+
+# Verify all STORE payloads through the same retained handle and strict
+# inventory. Fixed-size chunks bound allocation, including on large members.
+# No member is considered verified until the entire inventory passes. The
+# caller must independently bind the archive's authenticated digest: CRC-32
+# checks ZIP consistency, not cryptographic identity.
+pub fn verify_retained_flat_zip_payloads(file: RetainedFile, expected_names: [text],
+        limits: RetainedZipLimits) -> Result<[RetainedZipMember], text>:
+    val members = inspect_retained_flat_zip(file, expected_names, limits)?
+    for member in members:
+        var remaining = member.compressed_size
+        var offset = member.data_offset
+        var checksum = crc32_init()
+        while remaining > 0u64:
+            val count = if remaining > 65536u64: 65536 else: remaining as i64
+            val chunk = retained_file_read_exact_at(file, offset, count)?
+            checksum = crc32_update_portable(checksum, chunk)
+            remaining = remaining - (count as u64)
+            offset = offset + (count as u64)
+        if crc32_finalize(checksum) != member.crc32:
+            return Err("ZIP_RETAINED_PAYLOAD_CRC")
     retained_file_identity_unchanged(file)?
     Ok(members)
