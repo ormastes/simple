@@ -31,7 +31,8 @@ struct NativeGroupBatchImageV1:
     bytes: [u8]
     symbols: [SmfSymbol]
     sections: [NativeGroupBatchSectionV1]
-    relocations: [SmfRelocEntry]
+    code_relocations: Dict<text, [SmfRelocEntry]>
+    data_relocations: Dict<i64, [SmfRelocEntry]>
 
 struct NativeGroupBatchSectionV1:
     kind: i64
@@ -174,6 +175,7 @@ fn native_group_batch_preflight(path: text,
         return Err("native group SMF has no defined functions")
     val relocs = reader.sffi.mem.read_relocations()?
     var code_relocs: [SmfRelocEntry] = []
+    var data_relocs: Dict<i64, [SmfRelocEntry]> = {}
     for reloc in relocs:
         if reloc.symbol_index < 0 or reloc.symbol_index >= symbols.len():
             return Err("native group SMF relocation symbol index is invalid")
@@ -189,6 +191,9 @@ fn native_group_batch_preflight(path: text,
                     reloc.offset > sections[source].data.len() or
                     width > sections[source].data.len() - reloc.offset:
                 return Err("native group data relocation patch is invalid")
+            var bucket = data_relocs[source] ?? []
+            bucket = bucket.push(reloc)
+            data_relocs[source] = bucket
         else:
             return Err("native group relocation source section is unsupported")
         val target = symbols[reloc.symbol_index]
@@ -203,9 +208,10 @@ fn native_group_batch_preflight(path: text,
                      (target.ty == SymbolType.Data or
                       target.ty == SymbolType.Type)):
             return Err("native group SMF relocation target is unsupported")
-    _ = smf_partition_code_relocations_v1(code_relocs, code)?
+    # Keep the admitted ownership plan; mapping does not change symbol offsets.
+    val code_partition = smf_partition_code_relocations_v1(code_relocs, code)?
     Ok(NativeGroupBatchImageV1(path, reader, bytes, symbols,
-        sections, relocs))
+        sections, code_partition, data_relocs))
 
 fn native_group_batch_rollback(loader: LazyModuleLoader,
         staged: [text]):
@@ -228,14 +234,8 @@ fn native_group_batch_apply_relocations(loader: LazyModuleLoader,
         if symbol.section_index == 0 and
                 symbol.ty == SymbolType.Function:
             code_symbols.push(symbol)
-    var code_relocs: [SmfRelocEntry] = []
-    for reloc in image.relocations:
-        if reloc.source_section_index == 0:
-            code_relocs.push(reloc)
-    val partitioned = smf_partition_code_relocations_v1(
-        code_relocs, code_symbols)?
     for symbol in code_symbols:
-        val bucket = partitioned[symbol.name] ?? []
+        val bucket = image.code_relocations[symbol.name] ?? []
         if bucket.len() == 0:
             continue
         val loaded = module.symbols[symbol.name]
@@ -269,10 +269,7 @@ fn native_group_batch_apply_relocations(loader: LazyModuleLoader,
     var record_index = 0
     while record_index < section_records.len():
         val section = section_records[record_index]
-        var bucket: [SmfRelocEntry] = []
-        for reloc in image.relocations:
-            if reloc.source_section_index == section.section_index:
-                bucket.push(reloc)
+        val bucket = image.data_relocations[section.section_index] ?? []
         if bucket.len() > 0:
             val applied = apply_smf_relocations(section.address,
                 section.size, bucket, resolved,
