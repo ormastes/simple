@@ -2,10 +2,10 @@
 # not an assertion that the driver full-parse/target/epoch gate has executed.
 use std.spec.*
 use std.common.crypto.sha256.{sha256_text}
-use compiler.frontend.parser_types.{parser_function_header}
+use compiler.frontend.parser_types.{parser_function_header, Impl}
 use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
 use compiler.hir.hir_lowering.module_surface_declarations.{ModuleSurfaceParserOwner}
-use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_trait_root_v2, module_surface_extension_root_v2}
+use compiler.hir.hir_lowering.module_surface_semantic_projection.{module_surface_trait_root_v2, module_surface_extension_root_v2, module_surface_class_draft_root_with_impls_v2, module_surface_class_draft_roots_with_impls_v2}
 use compiler.hir.hir_lowering.generic_projection_draft_v2.{generic_projection_draft_from_owner_v2}
 use compiler.common.cache_contract.directory_source_epoch_v2.{DirectorySourceEpochV2}
 use compiler.common.cache_contract.directory_category_projection_v2.{DirectoryCategoryProjectionV2}
@@ -91,3 +91,54 @@ describe "Generic category full-parse drafts v2":
         val parsed = parse_and_build_module_checked_reference_v1(source, "pkg/generic.spl").unwrap()
         val result = generic_projection_draft_from_owner_v2(ModuleSurfaceParserOwner.new(parsed), clean_proof.source, clean_proof.source_epoch, "pkg.generic")
         expect(result.is_err()).to_equal(true)
+
+    it "reuses one merged class for independent interface and body digests":
+        step("Parse a generic class with separate inherent methods and an unrelated class")
+        val source = "class Box<T>:\n    value: T\nclass Other<T>:\n    value: T\nimpl<T> Box<T>:\n    fn read(self) -> T:\n        self.value\nimpl<T> Other<T>:\n    fn count(self) -> i64:\n        7\n"
+        val parsed = parse_and_build_module_checked_reference_v1(source, "pkg/generic.spl").unwrap()
+        expect(parsed.impls.len() > 1).to_equal(true)
+        val value = parsed.classes["Box"]
+        expect(value.methods.len()).to_equal(0)
+        step("Compare the paired result with each separately projected root")
+        val (signature, body) = module_surface_class_draft_roots_with_impls_v2(value, parsed.impls)
+        expect(signature.len()).to_equal(64)
+        expect(body.len()).to_equal(64)
+        expect(signature).to_equal(module_surface_class_draft_root_with_impls_v2(value, parsed.impls, false))
+        expect(body).to_equal(module_surface_class_draft_root_with_impls_v2(value, parsed.impls, true))
+        expect(signature == body).to_equal(false)
+        expect(signature == module_surface_class_draft_root_with_impls_v2(value, [], false)).to_equal(false)
+        val other_changed = source.replace("fn count(self) -> i64:\n        7", "fn count(self) -> i64:\n        9")
+        val changed_other = parse_and_build_module_checked_reference_v1(other_changed, "pkg/generic.spl").unwrap()
+        val (other_sig, other_body) = module_surface_class_draft_roots_with_impls_v2(changed_other.classes["Box"], changed_other.impls)
+        expect(other_sig).to_equal(signature)
+        expect(other_body).to_equal(body)
+        val box_changed = source.replace("fn read(self) -> T:\n        self.value", "fn read(self) -> T:\n        return self.value")
+        val changed_box = parse_and_build_module_checked_reference_v1(box_changed, "pkg/generic.spl").unwrap()
+        val (box_sig, box_body) = module_surface_class_draft_roots_with_impls_v2(changed_box.classes["Box"], changed_box.impls)
+        expect(box_sig).to_equal(signature)
+        expect(box_body == body).to_equal(false)
+        step("Preserve last-wins method selection for repeated inherent impls")
+        var forward: [Impl] = []
+        var reverse: [Impl] = []
+        for impl_ in parsed.impls:
+            forward.push(impl_)
+        for impl_ in changed_box.impls:
+            forward.push(impl_)
+            reverse.push(impl_)
+        for impl_ in parsed.impls:
+            reverse.push(impl_)
+        val (forward_sig, forward_body) = module_surface_class_draft_roots_with_impls_v2(value, forward)
+        val (reverse_sig, reverse_body) = module_surface_class_draft_roots_with_impls_v2(value, reverse)
+        expect(forward_sig).to_equal(signature)
+        expect(forward_body).to_equal(box_body)
+        expect(reverse_sig).to_equal(signature)
+        expect(reverse_body).to_equal(body)
+        step("Verify the compiler's concrete generic draft uses the paired roots")
+        val draft = generic_draft_fixture_v2(source)
+        var matched = 0
+        for row in draft.declarations:
+            if row.declaration_kind == "class" and row.qualified_name == "pkg.generic.Box":
+                expect(row.parser_signature_digest).to_equal(signature)
+                expect(row.body_digest).to_equal(body)
+                matched = matched + 1
+        expect(matched).to_equal(1)
