@@ -14,8 +14,8 @@
 # versioning mechanism; consumers must reject unknown formats.
 
 use std.common.encoding.font_registry.{
-    FontAssetCandidate, simpleos_default_font_asset_candidate,
-    selected_font_asset_identity, load_selected_font_file}
+    FontAssetCandidate, FontAssetRuntimeValidation,
+    selected_font_asset_identity, validate_selected_font_asset}
 use std.common.encoding.sfnt.{parse_offset_table, OtFont}
 use std.common.encoding.sfnt_cmap.{sfnt_cmap_glyph_id}
 use std.common.encoding.sfnt_glyf.{sfnt_glyph_advance_into}
@@ -75,17 +75,9 @@ fn _native_glyph_font_pinned(candidate: FontAssetCandidate) -> bool:
     cand_sha == NATIVE_GLYPH_CONTRACT_FONT_SHA256 and
         cand_bytes == NATIVE_GLYPH_CONTRACT_FONT_BYTES
 
-fn native_glyph_contract_resolve(text: text,
+fn _native_glyph_contract_preflight_inputs(text: text,
     candidate: FontAssetCandidate, size_px: i64, flags: i64
-) -> Result<NativeGlyphContractSubset, text>:
-    """Resolve a bounded glyph subset from the pinned font, before device work.
-
-    Rejects, in order: font identity mismatch (sha/bytes/axes), unsupported
-    size, empty text, any nonzero flags (clipping, blend and effects are not
-    part of this contract and must be rejected before any device work), subset
-    overflow, invalid font bytes, control characters, codepoints the cmap
-    layer cannot map, and glyphs whose hmtx advance cannot be read. No device
-    work happens here."""
+) -> Result<text, text>:
     if not _native_glyph_font_pinned(candidate):
         return Err("native-glyph-contract-font-identity-mismatch")
     val identity = selected_font_asset_identity(candidate)
@@ -100,12 +92,11 @@ fn native_glyph_contract_resolve(text: text,
         return Err("native-glyph-contract-flags-unsupported")
     if text.len() > NATIVE_GLYPH_CONTRACT_MAX_GLYPHS:
         return Err("native-glyph-contract-subset-overflow")
-    val cand_path: text = candidate.local_path
-    val loaded = load_selected_font_file(cand_path)
-    val blob: [u8] = loaded.0
-    val validation = loaded.1
-    if not validation.valid or blob.len() != NATIVE_GLYPH_CONTRACT_FONT_BYTES:
-        return Err("native-glyph-contract-font-bytes-invalid")
+    Ok(identity)
+
+fn _native_glyph_contract_resolve_validated_blob(text: text,
+    identity: text, blob: [u8], size_px: i64
+) -> Result<NativeGlyphContractSubset, text>:
     val maybe_font = parse_offset_table(blob)
     val font = match maybe_font:
         Some(value): value
@@ -158,6 +149,42 @@ fn native_glyph_contract_resolve(text: text,
         text: text,
         glyphs: glyphs))
 
+@allow(primitive_api)  # reason: preserves native_glyph_contract_resolve size_px and flags contract for pure byte callers
+pub fn native_glyph_contract_resolve_bytes(text: text,
+    candidate: FontAssetCandidate, blob: [u8], size_px: i64, flags: i64
+) -> Result<NativeGlyphContractSubset, text>:
+    """Resolve a bounded glyph subset from supplied pinned font bytes, before device work.
+
+    Rejects, in order: font identity mismatch (sha/bytes/axes), unsupported
+    size, empty text, any nonzero flags (clipping, blend and effects are not
+    part of this contract and must be rejected before any device work), subset
+    overflow, invalid font bytes, control characters, codepoints the cmap
+    layer cannot map, and glyphs whose hmtx advance cannot be read. No device
+    work happens here."""
+    val identity = _native_glyph_contract_preflight_inputs(
+        text, candidate, size_px, flags)?
+    val cand_path: text = candidate.local_path
+    val validation = validate_selected_font_asset(cand_path, blob)
+    if not validation.valid or blob.len() != NATIVE_GLYPH_CONTRACT_FONT_BYTES:
+        return Err("native-glyph-contract-font-bytes-invalid")
+    _native_glyph_contract_resolve_validated_blob(text, identity, blob, size_px)
+
+@allow(primitive_api)  # reason: preserves native_glyph_contract_resolve size_px and flags contract with injected font loader
+pub fn native_glyph_contract_resolve_with_loader(text: text,
+    candidate: FontAssetCandidate, size_px: i64, flags: i64,
+    load_fn: fn(text) -> ([u8], FontAssetRuntimeValidation)
+) -> Result<NativeGlyphContractSubset, text>:
+    """Resolve a bounded glyph subset from a caller-injected font loader, before device work."""
+    val identity = _native_glyph_contract_preflight_inputs(
+        text, candidate, size_px, flags)?
+    val cand_path: text = candidate.local_path
+    val loaded = load_fn(cand_path)
+    val blob: [u8] = loaded.0
+    val validation = loaded.1
+    if not validation.valid or blob.len() != NATIVE_GLYPH_CONTRACT_FONT_BYTES:
+        return Err("native-glyph-contract-font-bytes-invalid")
+    _native_glyph_contract_resolve_validated_blob(text, identity, blob, size_px)
+
 fn native_glyph_contract_preflight(
     subset: NativeGlyphContractSubset
 ) -> Result<NativeGlyphContractSubset, text>:
@@ -208,15 +235,9 @@ fn native_glyph_contract_preflight(
         index = index + 1
     Ok(subset)
 
-fn native_glyph_contract_resolve_default(text: text, size_px: i64,
-    flags: i64) -> Result<NativeGlyphContractSubset, text>:
-    """Resolve against the pinned SimpleOS default face."""
-    native_glyph_contract_resolve(
-        text, simpleos_default_font_asset_candidate(), size_px, flags)
-
 export NATIVE_GLYPH_CONTRACT_FORMAT, NATIVE_GLYPH_CONTRACT_FONT_PATH,
     NATIVE_GLYPH_CONTRACT_FONT_BYTES, NATIVE_GLYPH_CONTRACT_FONT_SHA256,
     NATIVE_GLYPH_CONTRACT_FONT_FAMILY, NATIVE_GLYPH_CONTRACT_MAX_GLYPHS,
     NATIVE_GLYPH_CONTRACT_MAX_SIZE_PX, NativeGlyphContractGlyph,
-    NativeGlyphContractSubset, native_glyph_contract_resolve,
-    native_glyph_contract_preflight, native_glyph_contract_resolve_default
+    NativeGlyphContractSubset, native_glyph_contract_resolve_bytes,
+    native_glyph_contract_resolve_with_loader, native_glyph_contract_preflight
