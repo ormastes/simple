@@ -1,0 +1,233 @@
+"""SPipe/SSpec CPU reference parity between easy gemm and explicit Fragment<f32> + masked store (TL1-J)."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.contracts.sosix.capability_ref_v1.{SosixCapabilityRef}
+use std.common.contracts.sosix.processing_execution_v1.{ProcessingObservation, ProcessingTicket}
+use std.common.processing.prepared_cpu.{ProcessingCpuOutput}
+use std.common.processing.tile_ir.{
+    ProcessingTileF16View, ProcessingTileF32Accumulator, ProcessingTileF32OutputView,
+    ProcessingTileGemmResult, ProcessingTileMaskedStoreIr, ProcessingTileOutputRegion,
+    processing_tile_store_masked
+}
+use std.gc_async_mut.gpu.tile as gpu
+use std.gc_async_mut.processing.configured_sosix.{ConfiguredSosixProcessingExecutor, ProcessingSosixResult}
+use std.gc_async_mut.processing.prepared_backend.{ProcessingBackendOrigin, ProcessingBackendProfile}
+use std.spec.*
+
+fn cpu_reference_executor() -> ConfiguredSosixProcessingExecutor:
+    ConfiguredSosixProcessingExecutor.open(
+        SosixCapabilityRef(slot: 11u32, generation: 1u32),
+        ProcessingBackendProfile.CpuReference,
+        4u32
+    ).unwrap()
+
+fn take_cpu_gemm(executor: ConfiguredSosixProcessingExecutor, ticket: ProcessingTicket) -> ProcessingSosixResult:
+    match executor.observe(ticket):
+        case Ok(ProcessingObservation.Terminal(_)): pass
+        case _: fail("CpuReference gemm operation did not reach terminal completion")
+    executor.take_result(ticket).unwrap()
+
+fn run_easy_gemm_cpu(left: ProcessingTileF16View, right: ProcessingTileF16View,
+                     tile_rows: i64, tile_cols: i64, inner_step: i64,
+                     relu: bool, expect_no_work: bool) -> ProcessingTileGemmResult:
+    var executor = cpu_reference_executor()
+    val ticket = gpu.gemm(
+        executor, left: left, right: right,
+        relu: relu, tile_rows: tile_rows, tile_cols: tile_cols, inner_step: inner_step
+    ).unwrap()
+    val done = take_cpu_gemm(executor, ticket)
+    val expected_origin = if expect_no_work: ProcessingBackendOrigin.NoWork else: ProcessingBackendOrigin.Host
+    expect(done.origin).to_equal(expected_origin)
+    expect(executor.shutdown()).to_equal(true)
+    match done.output:
+        case ProcessingCpuOutput.TileGemm(result): result
+        case _:
+            fail("Easy gemm returned unexpected output variant")
+            ProcessingTileGemmResult(valid: false, reason: "unexpected", rows: 0, cols: 0, values: [])
+
+struct ExplicitMaskedRun:
+    view: ProcessingTileF32OutputView
+    written_tiles: i64
+    tile_count: i64
+
+fn run_explicit_fragment_masked(left: ProcessingTileF16View, right: ProcessingTileF16View,
+                                tile_rows: i64, tile_cols: i64, inner_step: i64,
+                                stages: i64, relu: bool,
+                                initial_output: ProcessingTileF32OutputView) -> Result<ExplicitMaskedRun, text>:
+    val m = left.rows
+    val n = right.cols
+    val k_total = left.cols
+    val domain = gpu.tiles(rows: m, cols: n, tile_rows: tile_rows, tile_cols: tile_cols)
+    val k_range = gpu.pipeline(0, k_total, step: inner_step, stages: stages)
+    var output = initial_output
+    var writers: [ProcessingTileOutputRegion] = []
+    if m == 0 or n == 0:
+        return Ok(ExplicitMaskedRun(view: output, written_tiles: 0, tile_count: domain.tile_count()))
+
+    var row: i64 = 0
+    while row < domain.rows:
+        var col: i64 = 0
+        while col < domain.cols:
+            var acc = gpu.fragment<f32>(tile_rows, tile_cols, 0.0 as f32)?
+            var step_idx: i64 = 0
+            while step_idx < k_range.iterations():
+                val k = k_range.start + step_idx * k_range.step
+                val x = left.load_tile_cpu(row, k, tile_rows, inner_step, 0u16)?
+                val y = right.load_tile_cpu(k, col, inner_step, tile_cols, 0u16)?
+                acc = acc.mma(x, y)?
+                step_idx = step_idx + 1
+            if relu:
+                acc = acc.relu()?
+            val stored = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+                destination: output,
+                fragment: ProcessingTileF32Accumulator(rows: acc.rows, cols: acc.cols, values: acc.values),
+                region: ProcessingTileOutputRegion(row: row, col: col, rows: tile_rows, cols: tile_cols),
+                prior_writers: writers
+            ))?
+            output = stored.destination
+            writers = stored.writers
+            col = col + tile_cols
+        row = row + tile_rows
+    Ok(ExplicitMaskedRun(view: output, written_tiles: writers.len().to_i64(), tile_count: domain.tile_count()))
+
+fn extract_view_bits(view: ProcessingTileF32OutputView) -> [u32]:
+    var bits: [u32] = []
+    for r in 0..view.rows:
+        for c in 0..view.cols:
+            bits.push(f32_to_bits(view.values[view.offset + r * view.row_stride + c]))
+    bits
+
+fn extract_f32_bits(values: [f32]) -> [u32]:
+    var bits: [u32] = []
+    for v in values:
+        bits.push(f32_to_bits(v))
+    bits
+
+fn make_padded_output_view(rows: i64, cols: i64, sentinel: f32) -> ProcessingTileF32OutputView:
+    val row_stride = cols + 2
+    val total_rows = rows + 2
+    var values: [f32] = []
+    for r in 0..total_rows:
+        for c in 0..row_stride:
+            if r >= 1 and r <= rows and c >= 1 and c <= cols:
+                values.push(0.0 as f32)
+            else:
+                values.push(sentinel)
+    ProcessingTileF32OutputView(
+        values: values, rows: rows, cols: cols,
+        offset: row_stride + 1, row_stride: row_stride
+    )
+
+fn verify_sentinels_preserved(view: ProcessingTileF32OutputView, sentinel: f32):
+    val sentinel_bits = f32_to_bits(sentinel)
+    val total_rows = view.rows + 2
+    for r in 0..total_rows:
+        for c in 0..view.row_stride:
+            val in_logical = r >= 1 and r <= view.rows and c >= 1 and c <= view.cols
+            if not in_logical:
+                expect(f32_to_bits(view.values[r * view.row_stride + c])).to_equal(sentinel_bits)
+
+describe "STile easy vs explicit CPU parity":
+    it "matches easy gemm and explicit Fragment<f32> + masked store on aligned section 5 GEMM with ReLU":
+        # @req TILE-01 TILE-03 TILE-04 PX-01
+        step("Build an aligned 4x4 * 4x4 binary16 matrix pair with negative and positive sums")
+        val a = gpu.matrix_f16_bits([
+            0x3c00u16, 0xbc00u16, 0x4000u16, 0x3c00u16,
+            0xc000u16, 0x3c00u16, 0xbc00u16, 0x4000u16,
+            0x4200u16, 0x0000u16, 0x3c00u16, 0xbc00u16,
+            0xbc00u16, 0xc000u16, 0x4000u16, 0x3c00u16
+        ], 4, 4)
+        val b = gpu.matrix_f16_bits([
+            0x3c00u16, 0x4000u16, 0xbc00u16, 0x0000u16,
+            0x4000u16, 0xbc00u16, 0x3c00u16, 0x4200u16,
+            0x3c00u16, 0x3c00u16, 0x4000u16, 0xbc00u16,
+            0xc000u16, 0x4000u16, 0x3c00u16, 0x4000u16
+        ], 4, 4)
+
+        step("Execute the easy gpu.gemm form under CpuReference")
+        val easy = run_easy_gemm_cpu(a, b, 2, 2, 2, true, false)
+        expect(easy.valid).to_equal(true)
+        expect(easy.rows).to_equal(4)
+        expect(easy.cols).to_equal(4)
+
+        step("Execute the explicit Fragment<f32> + pipeline + processing_tile_store_masked form")
+        val sentinel: f32 = -999.0
+        val init_view = make_padded_output_view(4, 4, sentinel)
+        val explicit = run_explicit_fragment_masked(a, b, 2, 2, 2, 3, true, init_view).unwrap()
+        expect(explicit.written_tiles).to_equal(explicit.tile_count)
+        expect(explicit.written_tiles).to_equal(4)
+        expect(extract_view_bits(explicit.view)).to_equal(extract_f32_bits(easy.values))
+        verify_sentinels_preserved(explicit.view, sentinel)
+
+    it "matches bit-for-bit on odd M, N, and K tails with strided views and preserves sentinel padding":
+        # @req TILE-01 TILE-02 TILE-03 TILE-04 TILE-07 PX-01
+        step("Construct strided 5x7 and 7x3 inputs producing odd M, N, and K tails under 4x4x2 tiles")
+        val pattern: [u16] = [0x3c00u16, 0xbc00u16, 0x4000u16, 0x3800u16, 0x0000u16, 0x4200u16, 0xb800u16]
+        val poison: u16 = 0x7e00u16
+        var a_vals: [u16] = [poison]
+        for r in 0..5:
+            for c in 0..7:
+                a_vals.push(pattern[(r * 5 + c) % 7])
+            a_vals.push(poison)
+        var b_vals: [u16] = [poison]
+        for r in 0..7:
+            for c in 0..3:
+                b_vals.push(pattern[(r * 3 + c * 2 + 1) % 7])
+            b_vals.push(poison)
+
+        val left = ProcessingTileF16View(values: a_vals, rows: 5, cols: 7, offset: 1, row_stride: 8)
+        val right = ProcessingTileF16View(values: b_vals, rows: 7, cols: 3, offset: 1, row_stride: 4)
+
+        step("Verify ReLU parity and odd-tail sentinel preservation")
+        val easy_relu = run_easy_gemm_cpu(left, right, 4, 4, 2, true, false)
+        val sentinel: f32 = -4321.5
+        val explicit_relu = run_explicit_fragment_masked(
+            left, right, 4, 4, 2, 3, true, make_padded_output_view(5, 3, sentinel)
+        ).unwrap()
+        expect(explicit_relu.written_tiles).to_equal(2)
+        expect(explicit_relu.tile_count).to_equal(2)
+        expect(extract_view_bits(explicit_relu.view)).to_equal(extract_f32_bits(easy_relu.values))
+        verify_sentinels_preserved(explicit_relu.view, sentinel)
+
+        step("Verify non-ReLU parity including negative outputs on odd tails")
+        val easy_plain = run_easy_gemm_cpu(left, right, 4, 4, 2, false, false)
+        val explicit_plain = run_explicit_fragment_masked(
+            left, right, 4, 4, 2, 3, false, make_padded_output_view(5, 3, sentinel)
+        ).unwrap()
+        expect(extract_view_bits(explicit_plain.view)).to_equal(extract_f32_bits(easy_plain.values))
+        verify_sentinels_preserved(explicit_plain.view, sentinel)
+
+    it "agrees on K=0 zero-initialized output and M=0/N=0 empty no-work shapes":
+        # @req TILE-03 TILE-04 PX-01
+        step("Compare K=0 shape (3x0 * 0x2) between easy gemm and explicit masked store")
+        val k0_a = gpu.matrix_f16_bits([], 3, 0)
+        val k0_b = gpu.matrix_f16_bits([], 0, 2)
+        val easy_k0 = run_easy_gemm_cpu(k0_a, k0_b, 2, 2, 2, true, false)
+        val sentinel: f32 = -123.0
+        val explicit_k0 = run_explicit_fragment_masked(
+            k0_a, k0_b, 2, 2, 2, 3, true, make_padded_output_view(3, 2, sentinel)
+        ).unwrap()
+        expect(explicit_k0.written_tiles).to_equal(2)
+        expect(extract_view_bits(explicit_k0.view)).to_equal(extract_f32_bits(easy_k0.values))
+        verify_sentinels_preserved(explicit_k0.view, sentinel)
+
+        step("Compare M=0 and N=0 empty outputs between easy gemm and explicit masked store")
+        val empty_m = gpu.matrix_f16_bits([], 0, 2)
+        val non_empty_b = gpu.matrix_f16_bits([0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16], 2, 2)
+        val easy_m0 = run_easy_gemm_cpu(empty_m, non_empty_b, 2, 2, 2, true, true)
+        val explicit_m0 = run_explicit_fragment_masked(
+            empty_m, non_empty_b, 2, 2, 2, 3, true, make_padded_output_view(0, 2, sentinel)
+        ).unwrap()
+        expect(easy_m0.values.len()).to_equal(0)
+        expect(explicit_m0.written_tiles).to_equal(0)
+        verify_sentinels_preserved(explicit_m0.view, sentinel)
+
+        val non_empty_a = gpu.matrix_f16_bits([0x3c00u16, 0x3c00u16, 0x3c00u16, 0x3c00u16], 2, 2)
+        val empty_n = gpu.matrix_f16_bits([], 2, 0)
+        val easy_n0 = run_easy_gemm_cpu(non_empty_a, empty_n, 2, 2, 2, true, true)
+        val explicit_n0 = run_explicit_fragment_masked(
+            non_empty_a, empty_n, 2, 2, 2, 3, true, make_padded_output_view(2, 0, sentinel)
+        ).unwrap()
+        expect(easy_n0.values.len()).to_equal(0)
+        expect(explicit_n0.written_tiles).to_equal(0)
+        verify_sentinels_preserved(explicit_n0.view, sentinel)

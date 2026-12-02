@@ -2,7 +2,7 @@
 
 use std.common.binary_io.{f32_from_bits, f32_to_bits}
 use std.common.processing.processing_ir.{ProcessingIrValidation}
-use std.common.processing.tile_validation.{tile_view_extent_valid, clipped_end}
+use std.common.processing.tile_validation.{tile_view_extent_valid, clipped_end, tile_ranges_alias}
 
 # The reference implementation allocates an owned output of at most 64 MiB.
 val REFERENCE_MAX_OUTPUT_VALUES: i64 = 16777216
@@ -117,6 +117,17 @@ struct ProcessingTileStoreIr:
 struct ProcessingTileStoreResult:
     destination: ProcessingTileF32OutputView
     region: ProcessingTileOutputRegion
+
+struct ProcessingTileMaskedStoreIr:
+    destination: ProcessingTileF32OutputView
+    fragment: ProcessingTileF32Accumulator
+    region: ProcessingTileOutputRegion
+    prior_writers: [ProcessingTileOutputRegion] = []
+
+struct ProcessingTileMaskedStoreResult:
+    destination: ProcessingTileF32OutputView
+    region: ProcessingTileOutputRegion
+    writers: [ProcessingTileOutputRegion]
 
 # A logical partition, with no iterator or execution policy.
 struct ProcessingTileDomain:
@@ -783,6 +794,54 @@ fn processing_tile_store_cpu_execute(ir: ProcessingTileStoreIr) -> Result<Proces
     val destination = tile_store_ready_cpu(ir.destination, ir.fragment, ir.region)
     Ok(ProcessingTileStoreResult(destination: destination, region: ir.region))
 
+fn tile_output_regions_overlap(a: ProcessingTileOutputRegion, b: ProcessingTileOutputRegion) -> bool:
+    tile_ranges_alias(a.row, a.rows, b.row, b.rows) and
+        tile_ranges_alias(a.col, a.cols, b.col, b.cols)
+
+fn tile_region_within_output(output: ProcessingTileF32OutputView,
+                             region: ProcessingTileOutputRegion) -> bool:
+    tile_region_nonnegative(region) and
+        region.row <= output.rows and region.col <= output.cols and
+        region.rows <= output.rows - region.row and region.cols <= output.cols - region.col
+
+fn processing_tile_store_masked(ir: ProcessingTileMaskedStoreIr) -> Result<ProcessingTileMaskedStoreResult, text>:
+    """Write a fragment clipped to valid output bounds and reject overlapping output writers."""
+    val error = tile_store_validation(ir.destination, ir.fragment)
+    if error != "":
+        return Err(error)
+    if not tile_region_nonnegative(ir.region) or
+            ir.region.row > ir.destination.rows or ir.region.col > ir.destination.cols:
+        return Err("tile-store-origin-out-of-bounds")
+    if ir.region.rows > ir.fragment.rows or ir.region.cols > ir.fragment.cols:
+        return Err("tile-store-fragment-too-small")
+    val row_end = clipped_end(ir.region.row, ir.region.rows, ir.destination.rows)
+    val col_end = clipped_end(ir.region.col, ir.region.cols, ir.destination.cols)
+    val clipped = ProcessingTileOutputRegion(
+        row: ir.region.row,
+        col: ir.region.col,
+        rows: row_end - ir.region.row,
+        cols: col_end - ir.region.col
+    )
+    var writers: [ProcessingTileOutputRegion] = []
+    for prior in ir.prior_writers:
+        if not tile_region_within_output(ir.destination, prior):
+            return Err("tile-store-invalid-prior-writer")
+        if tile_output_regions_overlap(clipped, prior):
+            return Err("tile-store-duplicate-writer")
+        writers.push(prior)
+    val region_check = tile_store_region_validation(
+        ir.destination, clipped, ir.fragment.rows, ir.fragment.cols)
+    if region_check != "ok":
+        return Err(region_check)
+    val destination = tile_store_ready_cpu(ir.destination, ir.fragment, clipped)
+    if clipped.rows > 0 and clipped.cols > 0:
+        writers.push(clipped)
+    Ok(ProcessingTileMaskedStoreResult(
+        destination: destination,
+        region: clipped,
+        writers: writers
+    ))
+
 impl ProcessingTileF32OutputView:
     fn store_cpu(fragment: ProcessingTileF32Accumulator, row: i64,
                  col: i64) -> Result<ProcessingTileF32OutputView, text>:
@@ -892,6 +951,7 @@ export ProcessingTilePipeline, ProcessingTilePipelineStep, processing_tile_pipel
 export ProcessingTileF32Accumulator, ProcessingTileF32OutputView, processing_tile_accumulator_cpu
 export processing_tile_fragment_mma_cpu, tile_accumulator_shape_valid
 export ProcessingTileStoreIr, ProcessingTileStoreResult
+export ProcessingTileMaskedStoreIr, ProcessingTileMaskedStoreResult, processing_tile_store_masked
 export processing_tile_store_validation_reason, processing_tile_store_has_output, processing_tile_store_cpu_execute
 export processing_tile_store_target_validation
 

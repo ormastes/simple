@@ -1,0 +1,197 @@
+"""Unit specs for masked tile store clipping, odd tails, and duplicate writer rejection (TL1-E)."""
+
+use std.common.binary_io.{f32_to_bits}
+use std.common.processing.tile_ir.{
+    ProcessingTileF32Accumulator, ProcessingTileF32OutputView,
+    ProcessingTileMaskedStoreIr, ProcessingTileOutputRegion,
+    processing_tile_accumulator_cpu, processing_tile_store_masked
+}
+use std.spec.*
+
+fn expect_bits_equal(actual: [f32], expected: [f32]):
+    expect(actual.len()).to_equal(expected.len())
+    var i: i64 = 0
+    while i < actual.len().to_i64():
+        expect(f32_to_bits(actual[i])).to_equal(f32_to_bits(expected[i]))
+        i = i + 1
+
+fn filled_sentinel_buffer(length: i64, sentinel: f32) -> [f32]:
+    var values: [f32] = []
+    var i: i64 = 0
+    while i < length:
+        values.push(sentinel)
+        i = i + 1
+    values
+
+fn sequential_fragment(rows: i64, cols: i64, base: f32) -> ProcessingTileF32Accumulator:
+    var values: [f32] = []
+    var r: i64 = 0
+    while r < rows:
+        var c: i64 = 0
+        while c < cols:
+            values.push((base + (r * 10 + c).to_f32()) as f32)
+            c = c + 1
+        r = r + 1
+    ProcessingTileF32Accumulator(rows: rows, cols: cols, values: values)
+
+describe "processing_tile_store_masked":
+    it "clips odd-tail writes to valid extent and preserves surrounding sentinels":
+        # @req TILE-04
+        val sentinel: f32 = -999.0
+        # 5x5 logical view inside a 7x7 backing (offset=8, row_stride=7) surrounded by sentinels.
+        var backing = filled_sentinel_buffer(49, sentinel)
+        for r in 0..5:
+            for c in 0..5:
+                backing[8 + r * 7 + c] = 0.0 as f32
+        var view = ProcessingTileF32OutputView(
+            values: backing, rows: 5, cols: 5, offset: 8, row_stride: 7
+        )
+
+        val tile00 = sequential_fragment(3, 3, 100.0 as f32)
+        val tile01 = sequential_fragment(3, 3, 200.0 as f32)
+        val tile10 = sequential_fragment(3, 3, 300.0 as f32)
+        val tile11 = sequential_fragment(3, 3, 400.0 as f32)
+
+        val r00 = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: view, fragment: tile00,
+            region: ProcessingTileOutputRegion(row: 0, col: 0, rows: 3, cols: 3)
+        )).unwrap()
+        expect(r00.region.rows).to_equal(3)
+        expect(r00.region.cols).to_equal(3)
+        expect(r00.writers.len()).to_equal(1)
+
+        val r01 = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: r00.destination, fragment: tile01,
+            region: ProcessingTileOutputRegion(row: 0, col: 3, rows: 3, cols: 3),
+            prior_writers: r00.writers
+        )).unwrap()
+        expect(r01.region.rows).to_equal(3)
+        expect(r01.region.cols).to_equal(2)
+
+        val r10 = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: r01.destination, fragment: tile10,
+            region: ProcessingTileOutputRegion(row: 3, col: 0, rows: 3, cols: 3),
+            prior_writers: r01.writers
+        )).unwrap()
+        expect(r10.region.rows).to_equal(2)
+        expect(r10.region.cols).to_equal(3)
+
+        val r11 = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: r10.destination, fragment: tile11,
+            region: ProcessingTileOutputRegion(row: 3, col: 3, rows: 3, cols: 3),
+            prior_writers: r10.writers
+        )).unwrap()
+        expect(r11.region.rows).to_equal(2)
+        expect(r11.region.cols).to_equal(2)
+        expect(r11.writers.len()).to_equal(4)
+
+        val expected: [f32] = [
+            sentinel, sentinel, sentinel, sentinel, sentinel, sentinel, sentinel,
+            sentinel, 100.0, 101.0, 102.0, 200.0, 201.0, sentinel,
+            sentinel, 110.0, 111.0, 112.0, 210.0, 211.0, sentinel,
+            sentinel, 120.0, 121.0, 122.0, 220.0, 221.0, sentinel,
+            sentinel, 300.0, 301.0, 302.0, 400.0, 401.0, sentinel,
+            sentinel, 310.0, 311.0, 312.0, 410.0, 411.0, sentinel,
+            sentinel, sentinel, sentinel, sentinel, sentinel, sentinel, sentinel
+        ]
+        expect_bits_equal(r11.destination.values, expected)
+
+    it "treats empty clipped edge writes as no-ops without adding writers":
+        # @req TILE-04
+        val sentinel: f32 = -77.0
+        val view = ProcessingTileF32OutputView(
+            values: [sentinel, 0.0, 0.0, sentinel, 0.0, 0.0, sentinel, sentinel],
+            rows: 2, cols: 2, offset: 1, row_stride: 3
+        )
+        val frag = processing_tile_accumulator_cpu(2, 2, 5.0 as f32).unwrap()
+        val at_edge = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: view, fragment: frag,
+            region: ProcessingTileOutputRegion(row: 2, col: 0, rows: 2, cols: 2)
+        )).unwrap()
+        expect(at_edge.region.rows).to_equal(0)
+        expect(at_edge.region.cols).to_equal(2)
+        expect(at_edge.writers.len()).to_equal(0)
+        expect_bits_equal(at_edge.destination.values, view.values)
+
+        val zero_cols = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: at_edge.destination, fragment: frag,
+            region: ProcessingTileOutputRegion(row: 0, col: 1, rows: 2, cols: 0),
+            prior_writers: at_edge.writers
+        )).unwrap()
+        expect(zero_cols.writers.len()).to_equal(0)
+        expect_bits_equal(zero_cols.destination.values, view.values)
+
+    it "rejects duplicate and overlapping output writers cleanly":
+        # @req TILE-04
+        val view = ProcessingTileF32OutputView(
+            values: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            rows: 3, cols: 3, offset: 0, row_stride: 3
+        )
+        val frag = processing_tile_accumulator_cpu(2, 2, 1.0 as f32).unwrap()
+        val first = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: view, fragment: frag,
+            region: ProcessingTileOutputRegion(row: 0, col: 0, rows: 2, cols: 2)
+        )).unwrap()
+
+        # Exact duplicate tile
+        val exact_dup = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: first.destination, fragment: frag,
+            region: ProcessingTileOutputRegion(row: 0, col: 0, rows: 2, cols: 2),
+            prior_writers: first.writers
+        ))
+        expect(exact_dup.unwrap_err()).to_equal("tile-store-duplicate-writer")
+
+        # Partial overlap
+        val partial_dup = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: first.destination, fragment: frag,
+            region: ProcessingTileOutputRegion(row: 1, col: 1, rows: 2, cols: 2),
+            prior_writers: first.writers
+        ))
+        expect(partial_dup.unwrap_err()).to_equal("tile-store-duplicate-writer")
+
+        # Non-overlapping clipped tail succeeds, then duplicate clipped tail rejects
+        val tail = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: first.destination, fragment: frag,
+            region: ProcessingTileOutputRegion(row: 2, col: 2, rows: 2, cols: 2),
+            prior_writers: first.writers
+        )).unwrap()
+        expect(tail.region.rows).to_equal(1)
+        expect(tail.region.cols).to_equal(1)
+
+        val dup_tail = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: tail.destination, fragment: frag,
+            region: ProcessingTileOutputRegion(row: 2, col: 2, rows: 1, cols: 1),
+            prior_writers: tail.writers
+        ))
+        expect(dup_tail.unwrap_err()).to_equal("tile-store-duplicate-writer")
+
+    it "rejects out-of-bounds origins, undersized fragments, and invalid prior writers":
+        # @req TILE-04
+        val view = ProcessingTileF32OutputView(
+            values: [0.0, 0.0, 0.0, 0.0], rows: 2, cols: 2, offset: 0, row_stride: 2
+        )
+        val small_frag = processing_tile_accumulator_cpu(1, 1, 2.0 as f32).unwrap()
+        val oob = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: view, fragment: small_frag,
+            region: ProcessingTileOutputRegion(row: 3, col: 0, rows: 1, cols: 1)
+        ))
+        expect(oob.unwrap_err()).to_equal("tile-store-origin-out-of-bounds")
+
+        val neg = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: view, fragment: small_frag,
+            region: ProcessingTileOutputRegion(row: -1, col: 0, rows: 1, cols: 1)
+        ))
+        expect(neg.unwrap_err()).to_equal("tile-store-origin-out-of-bounds")
+
+        val too_small = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: view, fragment: small_frag,
+            region: ProcessingTileOutputRegion(row: 0, col: 0, rows: 2, cols: 1)
+        ))
+        expect(too_small.unwrap_err()).to_equal("tile-store-fragment-too-small")
+
+        val bad_prior = processing_tile_store_masked(ProcessingTileMaskedStoreIr(
+            destination: view, fragment: small_frag,
+            region: ProcessingTileOutputRegion(row: 0, col: 0, rows: 1, cols: 1),
+            prior_writers: [ProcessingTileOutputRegion(row: 1, col: 1, rows: 2, cols: 1)]
+        ))
+        expect(bad_prior.unwrap_err()).to_equal("tile-store-invalid-prior-writer")
