@@ -4,9 +4,16 @@
 # does not read environment state and does not perform provider substitution.
 
 use compiler.common.backend_plugin.model.{
-    BackendRole, BackendCapability, BackendPluginRequestV1
+    BackendRole, BackendCapability, BackendPluginRequestV1, BackendPluginDescriptorV1
 }
 use compiler.common.backend_plugin.receipt.{BackendPluginError}
+use compiler.common.backend_plugin.pairing.{
+    FrontendOutputRole, FrontendOutputContractV1, BackendDomainIrCapabilityV1,
+    PairAdmissionError,
+    frontend_output_contract_normal_mir_v1,
+    frontend_output_contract_retained_domain_ir_v1,
+    analyze_lightweight_target_pair_v1
+}
 use compiler.backend.backend_plugin.registry.{BUILTIN_MIR_ABI_DIGEST_V1}
 use compiler.mir.portable_mir_module_codec_v1.{PORTABLE_MIR_ABI_DIGEST_V1}
 use compiler.common.cuda_backend_policy.{installed_cuda_backend_mode_v1,
@@ -166,8 +173,71 @@ pub fn driver_portable_mir_backend_request_v1(backend: text, native_target: text
 fn driver_backend_plugin_error_text(error: BackendPluginError) -> text:
     error.code() + ": " + error.diagnostic()
 
+@allow(primitive_api)  # reason: profile_id and mir_abi_digest are canonical metadata strings projecting normal-MIR pairing contracts without heavy backend dependencies
+pub fn driver_normal_mir_frontend_contract_v1(
+    role: BackendRole,
+    mir_abi_digest: text,
+    required_capabilities: [BackendCapability],
+    profile_id: text = "simple.lang.core"
+) -> FrontendOutputContractV1:
+    val output_role = match role:
+        case BackendRole.InterpreterJit: FrontendOutputRole.JitExecute
+        case BackendRole.CompilerAot:
+            if required_capabilities.contains(BackendCapability.GpuEmit):
+                FrontendOutputRole.GpuKernelEmit
+            elif required_capabilities.contains(BackendCapability.SourceEmit):
+                FrontendOutputRole.SourceEmit
+            else:
+                FrontendOutputRole.CodegenObject
+    frontend_output_contract_normal_mir_v1(
+        "simple.core",
+        "1.0.0",
+        profile_id,
+        output_role,
+        mir_abi_digest,
+        required_capabilities)
+
+@allow(primitive_api)  # reason: domain IR contract projection uses canonical schema/version/digest metadata without loading backend emission modules
+@allow(bare_bool)  # reason: requires_environment_probe flag directly configures contract probe policy
+@allow(too_many_arguments)  # reason: flat contract helper avoids extra intermediate builder struct across driver boundary
+pub fn driver_retained_domain_ir_frontend_contract_v1(
+    frontend_provider_id: text,
+    frontend_provider_version: text,
+    profile_id: text,
+    output_role: FrontendOutputRole,
+    ir_schema_id: text,
+    ir_schema_version: i64,
+    ir_schema_digest: text,
+    required_capabilities: [BackendCapability],
+    required_domain_ops: [text],
+    requires_environment_probe: bool = false
+) -> FrontendOutputContractV1:
+    frontend_output_contract_retained_domain_ir_v1(
+        frontend_provider_id,
+        frontend_provider_version,
+        profile_id,
+        output_role,
+        ir_schema_id,
+        ir_schema_version,
+        ir_schema_digest,
+        required_capabilities,
+        required_domain_ops,
+        requires_environment_probe)
+
+@allow(primitive_api)  # reason: delegates to analyze_lightweight_target_pair_v1 returning Result<bool, PairAdmissionError>
+pub fn driver_lightweight_target_pair_check_v1(
+    frontend: FrontendOutputContractV1,
+    request: BackendPluginRequestV1,
+    descriptor: BackendPluginDescriptorV1,
+    backend_caps: BackendDomainIrCapabilityV1
+) -> Result<bool, PairAdmissionError>:
+    analyze_lightweight_target_pair_v1(frontend, request, descriptor, backend_caps)
+
 export driver_default_backend_name, driver_backend_plugin_request_v1
 export driver_aot_uses_versioned_backend, driver_backend_plugin_target
 export driver_backend_plugin_optimization, driver_aot_backend_plugin_request_v1
 export driver_backend_plugin_error_text
 export driver_cuda_plugin_request_error_v1
+export driver_normal_mir_frontend_contract_v1
+export driver_retained_domain_ir_frontend_contract_v1
+export driver_lightweight_target_pair_check_v1
