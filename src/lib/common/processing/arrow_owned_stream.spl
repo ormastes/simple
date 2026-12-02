@@ -1,8 +1,9 @@
 """Serialized Arrow source ownership for the canonical copy route."""
 
+use std.common.binary_io.{f64_from_bits}
 use std.common.processing.arrow_primitive_slice.{ProcessingArrowPrimitiveSlice, ProcessingArrowValidity}
 use std.common.processing.arrow_record_batch.{
-    ProcessingArrowFieldSchema, ProcessingArrowRecordBatch, processing_arrow_record_schema_indices, processing_arrow_read_u32_field, processing_arrow_read_f64_field
+    ProcessingArrowFieldSchema, ProcessingArrowRecordBatch, processing_arrow_record_schema_indices, processing_arrow_read_u32_field, processing_arrow_read_f64_field_with
 }
 use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
 use std.common.processing.arrow_snapshot_packet.{processing_arrow_decode_snapshot}
@@ -64,22 +65,28 @@ pub class ProcessingArrowOwnedStream:
     var schema: ProcessingArrowSchemaSnapshot?
     var handle: i64
     var reading: bool
+    decode_f64: fn(u64) -> f64
 
     static fn open(port: ProcessingArrowSnapshotPort, handle: i64) -> Result<ProcessingArrowOwnedStream, text>:
         # Ownership of a valid stream transfers even if its schema is refused.
         if handle <= 0: return Err("arrow-stream-invalid-handle")
         match _copy_admitted_schema(port, handle):
             case Ok(schema): Ok(ProcessingArrowOwnedStream(port: _ProcessingArrowStreamPort.Snapshots(port),
-                schema: Some(schema), handle: handle, reading: false))
+                schema: Some(schema), handle: handle, reading: false, decode_f64: f64_from_bits))
             case Err(reason):
                 val release_stream = port.release_stream
                 release_stream(handle)
                 Err(reason)
 
     static fn open_packet(port: ProcessingArrowPacketPort, handle: i64) -> Result<ProcessingArrowOwnedStream, text>:
+        ProcessingArrowOwnedStream.open_packet_with_f64_decoder(port, handle, f64_from_bits)
+
+    # @allow(primitive_api) reason: Opaque stream handle and IEEE-754 f64 bit-decoder injection for pure vs native consumers.
+    static fn open_packet_with_f64_decoder(port: ProcessingArrowPacketPort, handle: i64,
+            decode_f64: fn(u64) -> f64) -> Result<ProcessingArrowOwnedStream, text>:
         if handle <= 0: return Err("arrow-stream-invalid-handle")
         Ok(ProcessingArrowOwnedStream(port: _ProcessingArrowStreamPort.Packets(port),
-            schema: None, handle: handle, reading: false))
+            schema: None, handle: handle, reading: false, decode_f64: decode_f64))
 
     me next() -> Result<ProcessingArrowRecordBatch?, text>:
         if self.reading: return Err("arrow-stream-busy")
@@ -112,7 +119,8 @@ pub class ProcessingArrowOwnedStream:
         val batch = match self.next()?:
             case Some(value): value
             case None: return Ok(None)
-        match processing_arrow_read_f64_field(batch, name):
+        val decode = self.decode_f64
+        match processing_arrow_read_f64_field_with(batch, name, decode):
             case Ok(column): Ok(Some(column))
             case Err(reason):
                 self.close()

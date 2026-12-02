@@ -1,7 +1,6 @@
 """Canonical owned materialization for checked little-endian Arrow fixed-width slices."""
 
-use std.nogc_sync_mut.ptr.raw.{spl_bits_to_f64}
-use std.common.binary_io.{bytes_read_le_at}
+use std.common.binary_io.{bytes_read_le_at, f64_from_bits}
 use std.common.processing.db_join_u32_ir.{ProcessingDbJoinU32Column}
 
 pub struct ProcessingArrowValidity:
@@ -85,18 +84,23 @@ pub fn processing_arrow_materialize_u32(source: ProcessingArrowPrimitiveSlice,
         values.push(value)
     Ok(ProcessingDbJoinU32Column(values: values, present: present))
 
-# @allow(primitive_api) reason: Required-presence flags mirror the independent Arrow leaf and ancestor validity obligations.
-pub fn processing_arrow_materialize_f64(source: ProcessingArrowPrimitiveSlice,
-        require_leaf: bool, require_ancestors: bool) -> Result<[f64?], text>:
+# @allow(primitive_api) reason: Required-presence flags and bit-decoder callback preserve Arrow leaf/ancestor validity and exact f64 bit-cast injection.
+pub fn processing_arrow_materialize_f64_with(source: ProcessingArrowPrimitiveSlice,
+        require_leaf: bool, require_ancestors: bool, decode_f64: fn(u64) -> f64) -> Result<[f64?], text>:
     val present = _materialized_validity(source, 8, require_leaf, require_ancestors)?
     var values: [f64?] = []
     for row in 0..source.length:
         if present[row]:
             val bits = bytes_read_le_at(source.data, (source.offset + row) * 8, 8)
-            values.push(Some(spl_bits_to_f64(bits as i64)))
+            values.push(Some(decode_f64(bits)))
         else:
             values.push(None)
     Ok(values)
+
+# @allow(primitive_api) reason: Required-presence flags mirror the independent Arrow leaf and ancestor validity obligations.
+pub fn processing_arrow_materialize_f64(source: ProcessingArrowPrimitiveSlice,
+        require_leaf: bool, require_ancestors: bool) -> Result<[f64?], text>:
+    processing_arrow_materialize_f64_with(source, require_leaf, require_ancestors, f64_from_bits)
 
 pub fn processing_arrow_materialize_present_f16(source: ProcessingArrowPrimitiveSlice) -> Result<[u16], text>:
     """Produce the existing Tile binary16 words only when every logical value is present."""
