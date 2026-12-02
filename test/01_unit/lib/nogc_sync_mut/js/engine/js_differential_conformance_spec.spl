@@ -1,0 +1,72 @@
+# Differential conformance spec: executes identical JS scripts on both the
+# tree-walker (`bytecode.enabled = false`) and the register bytecode tier
+# (`bytecode.enabled = true`) and asserts parity across ES5, ES2015, and builtins.
+
+use std.spec.*
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn _eval_tier(source: text, use_bc: bool) -> text:
+    val logger = JsLogger.new("js-diff-spec", LogLevel.Error)
+    val interp = JsInterpreter.new(logger)
+    var cache = interp.bytecode
+    cache.enabled = use_bc
+    interp.bytecode = cache
+    match JsParser.new(source, logger).parse_program():
+        Ok(stmts):
+            match interp.execute(stmts):
+                Ok(last):
+                    var compiled = 0
+                    for s in interp.bytecode.states:
+                        if s >= 2:
+                            compiled = compiled + 1
+                    val out = match interp.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: js_to_string(last)
+                    if use_bc:
+                        "{compiled}|{out}"
+                    else:
+                        out
+                Err(e): "ERR:{e.message}"
+        Err(e): "PARSE:{e.message}"
+
+fn expect_parity(source: text, min_compiled: i64, expected: text):
+    val tw = _eval_tier(source, false)
+    val bc_full = _eval_tier(source, true)
+    expect(tw).to_equal(expected)
+    val sep = bc_full.index_of("|") ?? -1
+    if sep >= 0:
+        val compiled = bc_full.slice(0, sep).parse_int() ?? 0
+        val bc_val = bc_full.slice(sep + 1, bc_full.byte_len())
+        expect(compiled >= min_compiled).to_equal(true)
+        expect(bc_val).to_equal(tw)
+    else:
+        expect(bc_full).to_equal(tw)
+
+describe "JS differential conformance (tree-walker vs bytecode)":
+    it "matches ES5 arithmetic, negative zero, bitwise, and comparisons":
+        expect_parity("function calc(a, b) { var nz = -0; return (1 / nz < 0) + ':' + ((a & b) | 1) + ':' + (a << 2) + ':' + (a >>> 1) + ':' + (a ** 3) + ':' + (a % b); } var r = calc(7, 3);", 1, "true:3:28:3:343:1")
+        expect_parity("function cmp(a, b) { return '' + (a === b) + (a == b) + (a !== b) + (0 === -0) + (null == undefined) + (null === undefined); } var r = cmp(5, '5');", 1, "falsetruetruetruetruefalse")
+
+    it "matches for, do-while, labeled break/continue, and switch semantics":
+        expect_parity("function f(n) { var out = 0; outer: for (var i = 0; i < n; i++) { for (var j = 0; j < n; j++) { if (j === 1) { continue outer; } if (i === 3) { break outer; } out = out + i * 10 + j; } } return out; } var r = '' + f(5);", 1, "30")
+        expect_parity("function sw(k) { var s = ''; switch (k) { case 'a': s += '1'; case 'b': s += '2'; break; default: s += 'x'; case 'c': s += '3'; } return s; } var r = sw('a') + ':' + sw('b') + ':' + sw('z');", 1, "12:2:x3")
+        expect_parity("function dw(n) { var i = 0; var s = 0; do { i++; s += i; } while (i < n); return s; } var r = '' + dw(0) + ':' + dw(4);", 1, "1:10")
+
+    it "matches try/catch/finally control flow and error propagation":
+        expect_parity("function flow(x) { var log = ''; try { try { if (x === 0) { throw 'z'; } if (x === 1) { return 'early'; } log += 'a'; } finally { log += 'F1'; } } catch (e) { log += 'C(' + e + ')'; } finally { log += 'F2'; } return log; } var r = flow(0) + '|' + flow(1) + '|' + flow(2);", 1, "F1C(z)F2|early|aF1F2")
+        expect_parity("function overrideFin() { try { return 1; } finally { return 2; } } var r = '' + overrideFin();", 1, "2")
+
+    it "matches closures, lexical block let/const, this, arguments, and arrows":
+        expect_parity("function make(base) { var x = base; var acc = (d) => { x = x + d; return x; }; return acc; } var f = make(10); var r = '' + f(2) + ':' + f(5);", 2, "12:17")
+        expect_parity("function outer() { var obj = { v: 100, getV: function(a, b) { var ar = () => this.v + a + b; return ar(); } }; return obj.getV(4, 5); } function sumArgs() { var s = 0; for (var i = 0; i < arguments.length; i++) { s = s + arguments[i]; } return s; } var r = '' + outer() + ':' + sumArgs(3, 4, 5);", 3, "109:12")
+
+    it "matches constructors, prototypes, objects, arrays, and ES2015 builtins":
+        expect_parity(r"function Vec(x, y) { this.x = x; this.y = y; } Vec.prototype.mag2 = function() { return this.x * this.x + this.y * this.y; }; function run(n) { var arr = [1, 2, 3]; var mapped = arr.map(function(v) { return v * n; }); var v = new Vec(mapped[0], mapped[1]); var key = 'y'; return v.mag2() + ':' + (key in v) + ':' + (v instanceof Vec) + `:${arr.length}`; } var r = run(2);", 4, "20:true:true:3")
+        expect_parity("function jsonAndArr() { var d = JSON.parse('{\"a\":10,\"s\":\"ok\"}'); var sum = [1, 2, 3].reduce(function(x, y) { return x + y; }, 0); return '' + d.a + ':' + sum + ':' + 'hello'.toUpperCase() + ':' + d.s; } var r = jsonAndArr();", 2, "10:6:HELLO:ok")
+
+    it "matches top-level script evaluation and result value":
+        expect_parity("var a = 10; var b = 20; a + b;", 0, "30")

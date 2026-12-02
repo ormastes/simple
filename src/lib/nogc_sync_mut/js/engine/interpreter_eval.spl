@@ -25,6 +25,8 @@ use std.js.builtins.array.{array_isArray, array_from_values}
 
 # Binary operators whose operands go through ToNumber (so objects first
 # through ToPrimitive with the number hint).
+val _JS_EMPTY_ARG_VALS: [JsValue] = []
+
 fn _js_is_numeric_binary_op(op: text) -> bool:
     op == "-" or op == "*" or op == "/" or op == "%" or op == "**" or op == "<" or op == ">" or op == "<=" or op == ">=" or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" or op == ">>>"
 # Names eval_expression answers from the host object ids when a host is
@@ -720,6 +722,13 @@ impl JsInterpreter:
                 if proto_id >= 0:
                     self._link_proto_hidden(obj_id, proto_id)
                 if fn_id >= 0 and fn_id < self.functions.len():
+                    if class_proto < 0 and self._class_parent_fn(fn_id) < 0:
+                        val bc_ctor_idx = self._bytecode_index(fn_id)
+                        if bc_ctor_idx >= 0:
+                            val _ = self._bytecode_run_with_this(bc_ctor_idx, fn_id, arg_vals, this_val)?
+                            if self.control_thrown:
+                                return Ok(JsValue.Undefined)
+                            return Ok(this_val)
                     val js_fn = self.functions[fn_id]
                     val params = js_fn.params
                     val super_fn = if class_proto >= 0: self._class_parent_fn(fn_id) else: -1
@@ -2004,16 +2013,23 @@ impl JsInterpreter:
                 return Ok(JsValue.Undefined)
 
         # Evaluate arguments
-        var arg_vals: [JsValue] = []
-        var i = 0
         val alen = args.len()
+        if alen == 0:
+            return self._eval_call_resolved(callee_val, _JS_EMPTY_ARG_VALS, env, is_member, member_method, this_val_for_call)
+        var arg_vals = self._take_arg_vec()
+        var i = 0
         while i < alen:
             val arg_val = self.eval_expression(args[i], env)?
             if self.control_thrown:
+                self._give_arg_vec(arg_vals)
                 return Ok(JsValue.Undefined)
             arg_vals.push(arg_val)
             i = i + 1
+        val call_res = self._eval_call_resolved(callee_val, arg_vals, env, is_member, member_method, this_val_for_call)
+        self._give_arg_vec(arg_vals)
+        call_res
 
+    me _eval_call_resolved(callee_val: JsValue, arg_vals: [JsValue], env: i64, is_member: bool, member_method: text, this_val_for_call: JsValue) -> JsBrowserResult<JsValue>:
         # Look up function
         match callee_val:
             JsValue.Function(fn_id):
@@ -2052,6 +2068,9 @@ impl JsInterpreter:
                                 if wasm_status != "instantiated" and arg_vals.len() > 1:
                                     wasm_callback_id = _get_fn_id(arg_vals[1])
                                 if wasm_callback_id >= 0 and wasm_callback_id < self.functions.len():
+                                    val bc_wasm_idx = self._bytecode_index(wasm_callback_id)
+                                    if bc_wasm_idx >= 0:
+                                        return self._bytecode_run_entry(bc_wasm_idx, wasm_callback_id, [this_val], JsValue.Undefined, false)
                                     val wasm_fn = self.functions[wasm_callback_id]
                                     val wasm_env = self.env_stack.create_env(wasm_fn.closure_env)
                                     var wpi = 0
@@ -2101,6 +2120,10 @@ impl JsInterpreter:
                                     if compile_status != "compiled" and arg_vals.len() > 0:
                                         compile_callback_id = _get_fn_id(arg_vals[0])
                                 if compile_callback_id >= 0 and compile_callback_id < self.functions.len():
+                                    val bc_compile_idx = self._bytecode_index(compile_callback_id)
+                                    if bc_compile_idx >= 0:
+                                        val cpv_arg = if compile_status == "compiled": self.get_object_property(compile_result_id, "module") else: this_val
+                                        return self._bytecode_run_entry(bc_compile_idx, compile_callback_id, [cpv_arg], JsValue.Undefined, false)
                                     val compile_fn = self.functions[compile_callback_id]
                                     val compile_env = self.env_stack.create_env(compile_fn.closure_env)
                                     var cpi = 0
