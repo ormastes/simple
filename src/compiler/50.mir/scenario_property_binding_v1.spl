@@ -1,0 +1,367 @@
+# Scenario Property Binding & Writer-Coverage Analyzer (REQ-FV2-BIND-001).
+# Resolves scenario-declared properties against implementation symbols, callers,
+# initializers, all relevant state writers, state projections, Lean proofs, and
+# runtime assumption monitors. Keeps functional scenario outcomes distinct from
+# formal outcomes and analytic gate decisions.
+
+use compiler.common.assurance.formal_status.{FormalStatus}
+use compiler.common.assurance.trust_audit.{TrustAuditStatus, audit_lean_axiom_report}
+use compiler.common.assurance.scenario_property_v1.{
+    PropertyKindV1, ClaimClassV1, FormalOutcomeV1, ScenarioPropertySpecV1
+}
+
+struct StateProjectionDescriptorV1:
+    predicate_symbol_id: text
+    predicate_name: text
+    param_count: i64
+    return_type_name: text
+    read_only: bool
+    reads_explicit_state: bool
+    owner_state_type: text
+    predicate_state_type: text
+
+impl StateProjectionDescriptorV1:
+    fn diagnostic() -> text:
+        if self.predicate_symbol_id == "" or self.predicate_name == "":
+            return "FV2-E-STATE-PREDICATE-RESOLVE: state predicate SymbolId and name are required"
+        if self.param_count != 0:
+            return "FV2-E-STATE-PREDICATE-PARAMS: state predicate must have zero source parameters"
+        if self.return_type_name != "bool":
+            return "FV2-E-STATE-PREDICATE-TYPE: state predicate must return exact bool"
+        if not self.read_only:
+            return "FV2-E-STATE-PREDICATE-WRITE: state predicate must be observational and read-only"
+        if not self.reads_explicit_state:
+            return "FV2-E-STATE-PREDICATE-STATE: state predicate must read explicit typed state"
+        if self.owner_state_type != self.predicate_state_type:
+            return "FV2-E-STATE-PREDICATE-STATE-TYPE: owner and predicate state types do not match"
+        ""
+
+struct SourceBindingEvidenceV1:
+    property_id: text
+    owner_symbol_id: text
+    feature_cell: text
+    layer_cell: text
+    source_locator: text
+    expected_proposition_hash: text
+    actual_proposition_hash: text
+    theorem_name: text
+    theorem_present: bool
+    axiom_report: text
+    state_projection: StateProjectionDescriptorV1?
+    bound_callers: [text]
+    restates_premise_internally: bool
+    initializer_bound: bool
+    bound_writers: [text]
+    observed_writers: [text]
+    monitor_receipt_active: bool
+    comment_waiver_attempted: bool
+    tlc_only_evidence: bool
+
+struct PropertyBindingDiagnosticV1:
+    property_id: text
+    code: text
+    message: text
+    source_locator: text
+    feature_cell: text
+    layer_cell: text
+    uncovered_writers: [text]
+    suggested_actions: [text]
+
+struct PropertyBindingEvaluationV1:
+    property_id: text
+    formal_outcome: FormalOutcomeV1
+    formal_status: FormalStatus
+    uncovered_writers: [text]
+    diagnostics: [PropertyBindingDiagnosticV1]
+    conditional_waiver: bool
+
+struct SpipePropertyReportV1:
+    scenario_id: text
+    scenario_outcome: text
+    evaluations: [PropertyBindingEvaluationV1]
+    gate_outcome: text
+
+impl SpipePropertyReportV1:
+    fn formal_outcome(property_id: text) -> text:
+        for ev in self.evaluations:
+            if ev.property_id == property_id:
+                return ev.formal_outcome.name()
+        "missing"
+
+    fn uncovered_writers(property_id: text) -> [text]:
+        for ev in self.evaluations:
+            if ev.property_id == property_id:
+                return ev.uncovered_writers
+        []
+
+    fn diagnostics_for(property_id: text) -> [PropertyBindingDiagnosticV1]:
+        for ev in self.evaluations:
+            if ev.property_id == property_id:
+                return ev.diagnostics
+        []
+
+fn _diag(
+    spec: ScenarioPropertySpecV1,
+    ev: SourceBindingEvidenceV1,
+    code: text,
+    msg: text,
+    uncovered: [text] = []
+) -> PropertyBindingDiagnosticV1:
+    PropertyBindingDiagnosticV1(
+        property_id: spec.property_id,
+        code: code,
+        message: msg,
+        source_locator: ev.source_locator,
+        feature_cell: ev.feature_cell,
+        layer_cell: ev.layer_cell,
+        uncovered_writers: uncovered,
+        suggested_actions: ["bind_existing_guard", "add_reviewed_protection", "inspect_counterexample"]
+    )
+
+fn evaluate_property_binding_v1(
+    spec: ScenarioPropertySpecV1,
+    ev: SourceBindingEvidenceV1
+) -> PropertyBindingEvaluationV1:
+    var diagnostics: [PropertyBindingDiagnosticV1] = []
+    var uncovered: [text] = []
+
+    # Comment retention can never waive a required formal property.
+    if ev.comment_waiver_attempted:
+        diagnostics.push(_diag(
+            spec, ev, "FV2-E-COMMENT-WAIVER-DENIED",
+            spec.property_id + " · comment retention cannot waive a required formal property"
+        ))
+
+    # Model-only property cannot discharge implementation assurance claims.
+    if spec.kind == PropertyKindV1.ModelOnly and spec.claim_class.requires_code_binding():
+        diagnostics.push(_diag(
+            spec, ev, "FV2-E-MODEL-ONLY-CLAIM",
+            spec.property_id + " · model-only property cannot satisfy " + spec.claim_class.name()
+        ))
+        return PropertyBindingEvaluationV1(
+            property_id: spec.property_id,
+            formal_outcome: FormalOutcomeV1.Failed,
+            formal_status: FormalStatus.Failed,
+            uncovered_writers: [],
+            diagnostics: diagnostics,
+            conditional_waiver: false
+        )
+
+    # A finite TLC pass never elevates a Lean or artifact proof claim.
+    if ev.tlc_only_evidence and (spec.claim_class == ClaimClassV1.SourceRefined or spec.claim_class == ClaimClassV1.ArtifactVerified):
+        diagnostics.push(_diag(
+            spec, ev, "FV2-E-TLC-NO-PROMOTION",
+            spec.property_id + " · finite TLC check cannot satisfy " + spec.claim_class.name()
+        ))
+        return PropertyBindingEvaluationV1(
+            property_id: spec.property_id,
+            formal_outcome: FormalOutcomeV1.Unsupported,
+            formal_status: FormalStatus.Unsupported,
+            uncovered_writers: [],
+            diagnostics: diagnostics,
+            conditional_waiver: false
+        )
+
+    # Monitor profile check: if target/profile disables required monitor, reject.
+    if spec.monitor_required and (not spec.monitor_enabled or not ev.monitor_receipt_active):
+        diagnostics.push(_diag(
+            spec, ev, "FV2-E-MONITOR-DISABLED",
+            spec.property_id + " · target/profile '" + spec.target_profile + "' disables required runtime monitor"
+        ))
+        return PropertyBindingEvaluationV1(
+            property_id: spec.property_id,
+            formal_outcome: FormalOutcomeV1.Failed,
+            formal_status: FormalStatus.Failed,
+            uncovered_writers: [],
+            diagnostics: diagnostics,
+            conditional_waiver: false
+        )
+
+    # Explicit policy waiver (distinct from comment retention).
+    if spec.waiver_authority != "":
+        return PropertyBindingEvaluationV1(
+            property_id: spec.property_id,
+            formal_outcome: FormalOutcomeV1.Conditional,
+            formal_status: FormalStatus.TrustedBoundary,
+            uncovered_writers: [],
+            diagnostics: diagnostics,
+            conditional_waiver: true
+        )
+
+    # Input premise checks: required callers and no circular internal restatement.
+    if spec.kind == PropertyKindV1.InputPremise:
+        if ev.restates_premise_internally:
+            diagnostics.push(_diag(
+                spec, ev, "FV2-E-PREMISE-RESTATED",
+                spec.property_id + " · restating input premise inside the same proof leaves caller obligation open"
+            ))
+            return PropertyBindingEvaluationV1(
+                property_id: spec.property_id,
+                formal_outcome: FormalOutcomeV1.Failed,
+                formal_status: FormalStatus.Failed,
+                uncovered_writers: [],
+                diagnostics: diagnostics,
+                conditional_waiver: false
+            )
+        for req_caller in spec.required_callers:
+            if not ev.bound_callers.contains(req_caller):
+                diagnostics.push(_diag(
+                    spec, ev, "FV2-E-CALLER-PREMISE-MISSING",
+                    spec.property_id + " · missing caller premise check for '" + req_caller + "'"
+                ))
+        if diagnostics.len() > 0:
+            return PropertyBindingEvaluationV1(
+                property_id: spec.property_id,
+                formal_outcome: FormalOutcomeV1.Unbound,
+                formal_status: FormalStatus.Failed,
+                uncovered_writers: [],
+                diagnostics: diagnostics,
+                conditional_waiver: false
+            )
+
+    # Safety & Transition checks: initializer and all writers must be covered.
+    if spec.kind == PropertyKindV1.Safety or spec.kind == PropertyKindV1.Transition:
+        if spec.initializer_symbol != "" and not ev.initializer_bound:
+            diagnostics.push(_diag(
+                spec, ev, "FV2-E-INIT-MISSING",
+                spec.property_id + " · missing initialization invariant proof for '" + spec.initializer_symbol + "'"
+            ))
+            return PropertyBindingEvaluationV1(
+                property_id: spec.property_id,
+                formal_outcome: FormalOutcomeV1.Failed,
+                formal_status: FormalStatus.Failed,
+                uncovered_writers: [],
+                diagnostics: diagnostics,
+                conditional_waiver: false
+            )
+        var all_writers: [text] = []
+        for w in spec.required_writers:
+            if w != "" and not all_writers.contains(w):
+                all_writers.push(w)
+        for w in ev.observed_writers:
+            if w != "" and not all_writers.contains(w):
+                all_writers.push(w)
+        for w in all_writers:
+            if not ev.bound_writers.contains(w):
+                uncovered.push(w)
+        if uncovered.len() > 0:
+            val msg = if uncovered.len() == 1 and uncovered[0].contains("retry"):
+                spec.property_id + " · no current-revision guard or source proof for the retry writer."
+            else:
+                spec.property_id + " · uncovered writer(s): " + uncovered.join(", ")
+            diagnostics.push(_diag(spec, ev, "FV2-E-UNCOVERED-WRITER", msg, uncovered))
+            return PropertyBindingEvaluationV1(
+                property_id: spec.property_id,
+                formal_outcome: FormalOutcomeV1.Unbound,
+                formal_status: FormalStatus.Failed,
+                uncovered_writers: uncovered,
+                diagnostics: diagnostics,
+                conditional_waiver: false
+            )
+
+    # State projection validation when present.
+    if val sp = ev.state_projection:
+        val sp_diag = sp.diagnostic()
+        if sp_diag != "":
+            diagnostics.push(_diag(spec, ev, "FV2-E-STATE-PROJECTION", sp_diag))
+            return PropertyBindingEvaluationV1(
+                property_id: spec.property_id,
+                formal_outcome: FormalOutcomeV1.Unsupported,
+                formal_status: FormalStatus.Unsupported,
+                uncovered_writers: [],
+                diagnostics: diagnostics,
+                conditional_waiver: false
+            )
+
+    # Lean theorem identity, proposition hash, and axiom audit.
+    if spec.eligible_evidence.contains("lean"):
+        if not ev.theorem_present or ev.theorem_name == "":
+            diagnostics.push(_diag(
+                spec, ev, "FV2-E-THEOREM-MISSING",
+                spec.property_id + " · required Lean theorem '" + ev.theorem_name + "' is missing"
+            ))
+            return PropertyBindingEvaluationV1(
+                property_id: spec.property_id,
+                formal_outcome: FormalOutcomeV1.Failed,
+                formal_status: FormalStatus.Failed,
+                uncovered_writers: [],
+                diagnostics: diagnostics,
+                conditional_waiver: false
+            )
+        if ev.expected_proposition_hash != "" and ev.actual_proposition_hash != ev.expected_proposition_hash:
+            diagnostics.push(_diag(
+                spec, ev, "FV2-E-PROPOSITION-MISMATCH",
+                spec.property_id + " · theorem '" + ev.theorem_name + "' proposition hash does not match source obligation"
+            ))
+            return PropertyBindingEvaluationV1(
+                property_id: spec.property_id,
+                formal_outcome: FormalOutcomeV1.Failed,
+                formal_status: FormalStatus.Failed,
+                uncovered_writers: [],
+                diagnostics: diagnostics,
+                conditional_waiver: false
+            )
+        val audit = audit_lean_axiom_report(ev.axiom_report, [ev.theorem_name], [])
+        if not audit.permits_closed_verification():
+            val is_sorry = audit.rejected_axioms.contains("sorryAx") or ev.axiom_report.contains("sorryAx")
+            val outcome = if is_sorry: FormalOutcomeV1.ProofAdmitted else: FormalOutcomeV1.Failed
+            val status = if is_sorry: FormalStatus.AdmittedDevelopment else: FormalStatus.Failed
+            diagnostics.push(_diag(
+                spec, ev, "FV2-E-AXIOM-AUDIT",
+                spec.property_id + " · Lean trust audit failed: " + audit.reason
+            ))
+            return PropertyBindingEvaluationV1(
+                property_id: spec.property_id,
+                formal_outcome: outcome,
+                formal_status: status,
+                uncovered_writers: [],
+                diagnostics: diagnostics,
+                conditional_waiver: false
+            )
+
+    if diagnostics.len() > 0:
+        return PropertyBindingEvaluationV1(
+            property_id: spec.property_id,
+            formal_outcome: FormalOutcomeV1.Failed,
+            formal_status: FormalStatus.Failed,
+            uncovered_writers: [],
+            diagnostics: diagnostics,
+            conditional_waiver: false
+        )
+
+    val verified_status = match spec.claim_class:
+        case ClaimClassV1.ArtifactVerified: FormalStatus.ArtifactVerified
+        case ClaimClassV1.SourceRefined: FormalStatus.SourceRefined
+        case _: FormalStatus.ModelProven
+    PropertyBindingEvaluationV1(
+        property_id: spec.property_id,
+        formal_outcome: FormalOutcomeV1.Verified,
+        formal_status: verified_status,
+        uncovered_writers: [],
+        diagnostics: [],
+        conditional_waiver: false
+    )
+
+fn run_spipe_property_gate_v1(
+    scenario_id: text,
+    scenario_outcome: text,
+    pairs: [(ScenarioPropertySpecV1, SourceBindingEvidenceV1)]
+) -> SpipePropertyReportV1:
+    var evals: [PropertyBindingEvaluationV1] = []
+    var all_ok = scenario_outcome == "passed"
+    for pair in pairs:
+        val ev = evaluate_property_binding_v1(pair.0, pair.1)
+        evals.push(ev)
+        if not ev.formal_outcome.permits_claim():
+            all_ok = false
+    val gate = if all_ok: "passed" else: "failed"
+    SpipePropertyReportV1(
+        scenario_id: scenario_id,
+        scenario_outcome: scenario_outcome,
+        evaluations: evals,
+        gate_outcome: gate
+    )
+
+export StateProjectionDescriptorV1, SourceBindingEvidenceV1
+export PropertyBindingDiagnosticV1, PropertyBindingEvaluationV1, SpipePropertyReportV1
+export evaluate_property_binding_v1, run_spipe_property_gate_v1
