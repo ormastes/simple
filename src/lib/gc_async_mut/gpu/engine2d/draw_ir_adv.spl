@@ -906,6 +906,25 @@ fn _engine2d_draw_ir_opaque_hairline_border(style: [DrawIrStyleProp], w: i32, h:
     ]
     ((colors[0] >> 24) & 0xFFu32) == 0xFFu32 and engine2d_draw_ir_hairline_rrect_border(widths, colors, w, h, corners)
 
+# Blink's bleed avoidance shrinks an opaque-bordered rounded background by half
+# each border width (`kBackgroundBleedShrinkBackground`) so the background fill
+# does not bleed into the border's outer AA fringe.
+fn _engine2d_draw_ir_opaque_thick_border_insets(style: [DrawIrStyleProp]) -> [i32]:
+    val tw = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-top-width"), 0, 0) as i32
+    val rw = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-right-width"), 0, 0) as i32
+    val bw = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-bottom-width"), 0, 0) as i32
+    val lw = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-left-width"), 0, 0) as i32
+    if tw < 2 or rw < 2 or bw < 2 or lw < 2:
+        return []
+    val tc = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-top-color"), 0, 0) as u32
+    val rc = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-right-color"), 0, 0) as u32
+    val bc = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-bottom-color"), 0, 0) as u32
+    val lc = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-left-color"), 0, 0) as u32
+    if ((tc >> 24) & 0xFFu32) != 0xFFu32 or ((rc >> 24) & 0xFFu32) != 0xFFu32 or
+            ((bc >> 24) & 0xFFu32) != 0xFFu32 or ((lc >> 24) & 0xFFu32) != 0xFFu32:
+        return []
+    [tw / 2, rw / 2, bw / 2, lw / 2]
+
 fn _engine2d_draw_ir_render_borders(engine: Engine2D, style: [DrawIrStyleProp], x: i32, y: i32, w: i32, h: i32, radius: i32, corners: Engine2dDrawIrCornerRadii, nonuniform_corners: bool) -> Engine2D:
     var eng = engine
     val top_w = _engine2d_draw_ir_nth_int(_engine2d_draw_ir_style_value(style, "border-top-width"), 0, 0) as i32
@@ -1664,8 +1683,23 @@ fn _engine2d_draw_ir_render_box(engine: Engine2D, command: DrawIrCommand, x: i32
             # Blink's bleed avoidance shrinks the background half a border
             # width inside an opaque border (kBackgroundBleedShrinkBackground).
             eng = engine2d_draw_ir_render_shrunk_rrect_background(eng, x, y, w, h, command.color, effective_corners)
-        elif bg.radius > 0:
-            eng.draw_rounded_rect(bg.x, bg.y, bg.w, bg.h, bg.radius, command.color)
+        elif not bg.clipped and bg.radius > 0:
+            val thick_ins = _engine2d_draw_ir_opaque_thick_border_insets(style)
+            if thick_ins.len() == 4:
+                val sw = bg.w - thick_ins[3] - thick_ins[1]
+                val sh = bg.h - thick_ins[0] - thick_ins[2]
+                if sw > 0 and sh > 0:
+                    var max_ins = thick_ins[0]
+                    if thick_ins[1] > max_ins: max_ins = thick_ins[1]
+                    if thick_ins[2] > max_ins: max_ins = thick_ins[2]
+                    if thick_ins[3] > max_ins: max_ins = thick_ins[3]
+                    val sr = bg.radius - max_ins
+                    if sr > 0:
+                        eng.draw_rounded_rect(bg.x + thick_ins[3], bg.y + thick_ins[0], sw, sh, sr, command.color)
+                    else:
+                        eng.draw_rect_filled(bg.x + thick_ins[3], bg.y + thick_ins[0], sw, sh, command.color)
+            else:
+                eng.draw_rounded_rect(bg.x, bg.y, bg.w, bg.h, bg.radius, command.color)
         else:
             eng.draw_rect_filled(bg.x, bg.y, bg.w, bg.h, command.color)
     if shadow_admitted:
