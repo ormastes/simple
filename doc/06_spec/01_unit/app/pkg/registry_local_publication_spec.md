@@ -1,17 +1,17 @@
 # registry_local_publication_spec
 
-> Linux filesystem qualification is pending an admitted runtime. This scenario inventory is not an execution receipt.
+> Linux filesystem qualification is pending an admitted runtime. Hosted publication also requires an independently approved HTTPS origin. This scenario inventory is not an execution receipt.
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
 
 # registry_local_publication_spec
 
-Linux filesystem qualification is pending an admitted runtime. This scenario inventory is not an execution receipt.
+Linux filesystem qualification is pending an admitted runtime. Hosted publication also requires an independently approved HTTPS origin. This scenario inventory is not an execution receipt.
 
 ## At a Glance
 
@@ -29,7 +29,7 @@ Linux filesystem qualification is pending an admitted runtime. This scenario inv
 
 ## Overview
 
-Linux filesystem qualification is pending an admitted runtime. This scenario inventory is not an execution receipt.
+Linux filesystem qualification is pending an admitted runtime. Hosted publication also requires an independently approved HTTPS origin. This scenario inventory is not an execution receipt.
 
 ## Examples
 
@@ -43,6 +43,69 @@ Run the focused scenario file with the admitted Linux FullCLI and `--mode=interp
 ## Scenarios
 
 ### protected local registry publication
+
+#### binds hosted readback to the approved writer and rejects a local-only receipt before writes
+
+- Prepare signed metadata and an existing local-only approval
+- Bind an explicit HTTPS endpoint and separate hosting mode to the same reviewed metadata
+   - Expected: _publication_hash(pure_hosted) == _publication_hash(pure_local) is false
+   - Expected: _publication_hash(changed_bytes) == _publication_hash(pure_hosted) is false
+   - Expected: _publication_hash(changed_timeout) == _publication_hash(pure_hosted) is false
+- Refuse the hosted operation with the local-only approval before any publication write
+   - Expected: result.unwrap_err() equals `local_operator_approval_binding_mismatch`
+   - Expected: file_exists(roots.public_root + "/snapshot.sdn") is false
+   - Expected: file_exists(roots.private_root + "/receipts/" + fixture.unsigned.snapshot.sha256 + ".sdn") is false
+   - Expected: file_exists(roots.public_root + "/" + put.object.relative_path) is false
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 38 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Prepare signed metadata and an existing local-only approval")
+val roots = _local_fixture_roots().unwrap()
+val fixture = _publication_fixture()
+val scope = fixture.approval.signing_scope
+val window = PackageLocalPublicationWindowV1(not_before_unix_seconds: scope.now_unix_seconds,
+    expires_unix_seconds: scope.now_unix_seconds + 600)
+val current = PackageRegistryPublicationStateV1.Uninitialized
+val plan = _publication_plan(fixture, current)
+val local_approval = _fixture_approval(roots, window, fixture, current).unwrap()
+step("Bind an explicit HTTPS endpoint and separate hosting mode to the same reviewed metadata")
+val base = PackageRegistryBinding(registry: scope.registry,
+    metadata: bounded_http_target_v1("https://127.0.0.1:65535/metadata", "127.0.0.1", false).unwrap(),
+    snapshot_signature_route: PackageSnapshotSignatureRoute.ContentAddressed,
+    snapshot_key: scope.snapshot_public_key, release_shard_key: scope.release_shard_public_key)
+val configuration = PackageHostedLocalReadbackV1(binding: base, timeout_ms: 5000)
+val pure_local = package_local_publication_approval_bytes_v1(roots, window, local_approval, current,
+    [1u8], [2u8], plan.immutable_set_sha256).unwrap()
+val pure_hosted = package_hosted_local_publication_approval_bytes_v1(roots, window, local_approval, current,
+    [1u8], [2u8], plan.immutable_set_sha256, configuration).unwrap()
+expect(_publication_hash(pure_hosted) == _publication_hash(pure_local)).to_equal(false)
+val changed = PackageRegistryBinding(registry: scope.registry,
+    metadata: bounded_http_target_v1("https://127.0.0.1:65535/other", "127.0.0.1", false).unwrap(),
+    snapshot_signature_route: PackageSnapshotSignatureRoute.ContentAddressed,
+    snapshot_key: scope.snapshot_public_key, release_shard_key: scope.release_shard_public_key)
+val changed_bytes = package_hosted_local_publication_approval_bytes_v1(roots, window, local_approval, current,
+    [1u8], [2u8], plan.immutable_set_sha256, PackageHostedLocalReadbackV1(binding: changed, timeout_ms: 5000)).unwrap()
+expect(_publication_hash(changed_bytes) == _publication_hash(pure_hosted)).to_equal(false)
+val changed_timeout = package_hosted_local_publication_approval_bytes_v1(roots, window, local_approval, current,
+    [1u8], [2u8], plan.immutable_set_sha256, PackageHostedLocalReadbackV1(binding: base, timeout_ms: 1000)).unwrap()
+expect(_publication_hash(changed_timeout) == _publication_hash(pure_hosted)).to_equal(false)
+step("Refuse the hosted operation with the local-only approval before any publication write")
+val result = publish_package_snapshot_locally_hosted_v1(roots, window, fixture.unsigned, fixture.signed,
+    local_approval, current, configuration)
+expect(result.unwrap_err()).to_equal("local_operator_approval_binding_mismatch")
+expect(file_exists(roots.public_root + "/snapshot.sdn")).to_equal(false)
+expect(file_exists(roots.private_root + "/receipts/" + fixture.unsigned.snapshot.sha256 + ".sdn")).to_equal(false)
+for put in plan.immutable_puts:
+    expect(file_exists(roots.public_root + "/" + put.object.relative_path)).to_equal(false)
+```
+
+</details>
 
 #### rejects a publication or state root directly beneath the filesystem root
 
@@ -211,8 +274,8 @@ expect(file_read_under_root_bytes(roots.public_root, "snapshot.sdn", 1048576).un
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

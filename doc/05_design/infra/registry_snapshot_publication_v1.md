@@ -76,16 +76,34 @@ the client's rollback state nor the published registry. Treat a failure after
 commit as uncertain externally served state requiring reconciliation; do not
 reverse or blindly repeat the pointer write.
 
-Hosted qualification still requires an authenticated operator approval binding
-the concrete serving origin and exact writer/provider, durable conditional
-activation, current authorization and expiry under the publication lock,
-approved signing trust, and a real provider TLS/framing round trip. No origin is
-inferred from development configuration. Test both preactivation immutable
+For a Linux HTTPS server backed by the existing protected publication roots,
+`package_hosted_local_publication_approval_bytes_v1` extends the same local
+approval authority. It binds the original local approval digest and a fixed
+local-tree provider profile, concrete HTTPS host, port, IPv4 connection address,
+metadata path, content-addressed route and bounded readback timeout. The
+operator must independently confirm the approved origin serves the selected
+public root, then provision the exact canonical bytes under the same private
+approvals directory keyed by their SHA-256. Local-only approval bytes cannot
+authorize hosted mode. `publish_package_snapshot_locally_hosted_v1` reuses the
+existing root ownership, lock, immutable puts and pointer CAS path. It checks
+remote immutable objects before final approval/current-state/expiry checks and
+the local commit, then confirms the public pointer/signature after commit. A
+post-commit readback error returns `CommittedNeedsRecovery`. Ordinary local-only
+publication retains its original approval encoding and filesystem-only behavior.
+
+Hosted qualification still requires an independently selected/provisioned
+operator origin, approved signing trust, and a real provider TLS/framing round
+trip. This mode supports a protected Linux local tree served by an explicitly
+approved host; an unrelated storage service needs its own supported writer
+implementation and approvals. No origin is inferred from development
+configuration. Test both preactivation immutable
 readback and postactivation pointer readback against the approved host, including
 missing/corrupted dependencies, stale pointer, expiry before CAS, and replay;
 then verify live publisher admission, moderation, and installation. The added
 step-based local SSpec exercises pointer path, digest, signature reference and
-binding refusals. Native SSpec and live provider verification remain pending.
+binding refusals. The local writer SSpec checks distinct approval bytes for
+hosted mode/path/timeout and refusal of a local-only approval before filesystem
+writes. Native SSpec and live provider verification remain pending.
 
 The plan is ordinary data. The publisher must obtain it from this check in
 the same operation and rely on immutable serving storage to preserve the
