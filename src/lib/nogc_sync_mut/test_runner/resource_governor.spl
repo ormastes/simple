@@ -13,6 +13,8 @@
 use std.test_runner.system_monitor.{get_system_resources, get_system_memory_total_mb}
 use std.io.sysinfo_ops.{cpu_count}
 use std.nogc_sync_mut.io.signal_stubs.{signal_dispatch_pending}
+use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limit_mem_reserve_free_kib, host_limits_cache_reset_v1}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 
 use std.io_runtime.{thread_sleep, env_get_opt}
 
@@ -55,17 +57,95 @@ struct ResourceGovernor:
 
 fn governor_create(resource_limit_pct: i64) -> ResourceGovernor:
     val total_mb = get_system_memory_total_mb()
-    val max_memory_mb = total_mb * resource_limit_pct / 100
-    val cores = cpu_count()
-    var max_cores = cores * resource_limit_pct / 100
+    val pct = if resource_limit_pct > 0 and resource_limit_pct <= 100: resource_limit_pct else: 75
+    val max_memory_mb = total_mb * pct / 100
+    host_limits_cache_reset_v1()
+    val cap = host_capacity_probe_v1()
+    val detected = if cap.cpus > 0: host_capacity_effective_cpus_v1(cap) else: cpu_count()
+    val host_mt = host_limit_i64("max_threads", 0)
+    val host_cap = if host_mt > 0: host_mt else: host_limit_i64("max_build_jobs", 0)
+    val eff_cores = if host_cap > 0 and (detected <= 0 or host_cap < detected): host_cap else: detected
+    var max_cores = eff_cores * pct / 100
     if max_cores < 1:
         max_cores = 1
     ResourceGovernor(
         max_memory_mb: max_memory_mb,
         max_cpu_cores: max_cores,
         poll_interval_ms: 50,
-        resource_limit_pct: resource_limit_pct
+        resource_limit_pct: pct
     )
+
+# Pure dynamic worker ceiling for parallel test runs: adapts concurrency down
+# when live CPU/memory/cgroup pressure rises and back up when resources clear.
+@allow(too_many_arguments) # reason: pure parameter vector for unit testing dynamic worker throttling
+@allow(primitive_api) # reason: dynamic worker throttling over MiB memory and CPU utilization metrics
+pub fn governor_dynamic_worker_limit_v1(base_max: i64, cpus: i64, cpu_quota: i64,
+        cpu_pct: f64, mem_pct: f64, avail_mb: i64, total_mb: i64,
+        cgroup_spare_mb: i64, reserve_mb: i64, worker_mb: i64,
+        resource_limit_pct: i64, cpu_threshold: f64, mem_threshold: f64,
+        throttled_threads: i64, min_free_pct: f64) -> i64:
+    var upper = if base_max > 0: base_max else: 1
+    var eff_cpus = if cpus > 0: cpus else: 1
+    if cpu_quota > 0 and cpu_quota < eff_cpus:
+        eff_cpus = cpu_quota
+    val pct = if resource_limit_pct > 0 and resource_limit_pct <= 100: resource_limit_pct else: 75
+    val cpu_pct_cap = eff_cpus * pct / 100
+    val eff_cpu_cap = if cpu_pct_cap > 0: cpu_pct_cap else: 1
+    if base_max <= 0 or (cpu_quota > 0 and eff_cpu_cap < upper):
+        if eff_cpu_cap < upper or base_max <= 0:
+            upper = eff_cpu_cap
+    val free_mem_pct = 100.0 - mem_pct
+    val free_cpu_pct = 100.0 - cpu_pct
+    val mem_over = (mem_threshold > 0.0 and mem_pct >= mem_threshold) or free_mem_pct < min_free_pct
+    val cpu_over = (cpu_threshold > 0.0 and cpu_pct >= cpu_threshold) or free_cpu_pct < min_free_pct
+    if mem_over or cpu_over:
+        val throttled = if throttled_threads > 0: throttled_threads else: 1
+        if throttled < upper:
+            upper = throttled
+    val host_spare_mb = if avail_mb > 0:
+        if avail_mb > reserve_mb: avail_mb - reserve_mb else: 0
+    else:
+        -1
+    val live_spare_mb = if cgroup_spare_mb >= 0 and host_spare_mb >= 0:
+        if cgroup_spare_mb < host_spare_mb: cgroup_spare_mb else: host_spare_mb
+    elif cgroup_spare_mb >= 0:
+        cgroup_spare_mb
+    else:
+        host_spare_mb
+    val est_mb = if worker_mb > 0: worker_mb else: 512
+    if live_spare_mb >= 0:
+        val mem_fit = live_spare_mb / est_mb
+        val clamped_mem = if mem_fit > 0: mem_fit else: 1
+        if clamped_mem < upper:
+            upper = clamped_mem
+    if upper < 1: 1 else: upper
+
+# Live dynamic worker limit computed from /proc, cgroups, and host config.
+@allow(primitive_api) # reason: dynamic runtime concurrency probe returning integer worker limit
+pub fn governor_effective_max_workers(gov: ResourceGovernor, base_max: i64,
+        cpu_threshold: f64 = 75.0, mem_threshold: f64 = 75.0,
+        throttled_threads: i64 = 1, worker_mb: i64 = 512) -> i64:
+    host_limits_cache_reset_v1()
+    val cap = host_capacity_probe_v1()
+    val res = get_system_resources()
+    val host_mt = host_limit_i64("max_threads", 0)
+    val host_cap = if host_mt > 0: host_mt else: host_limit_i64("max_build_jobs", 0)
+    var ceiling = if base_max > 0: base_max else: gov.max_cpu_cores
+    if host_cap > 0 and host_cap < ceiling:
+        ceiling = host_cap
+    val default_reserve_kib = if cap.mem_total_kib > 0:
+        val eighth = cap.mem_total_kib / 8
+        if eighth < 8388608: eighth else: 8388608
+    else:
+        4194304
+    val reserve_mb = host_limit_mem_reserve_free_kib(default_reserve_kib) / 1024
+    val avail_mb = if cap.mem_available_kib > 0: cap.mem_available_kib / 1024 else: -1
+    val cg_spare_mb = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib / 1024 else: -1
+    val cpus = if cap.cpus > 0: cap.cpus else: cpu_count()
+    governor_dynamic_worker_limit_v1(ceiling, cpus, cap.cpu_quota,
+        res.cpu_percent, res.memory_percent, avail_mb, res.memory_total_mb,
+        cg_spare_mb, reserve_mb, worker_mb, gov.resource_limit_pct,
+        cpu_threshold, mem_threshold, throttled_threads, MIN_FREE_PCT)
 
 # ============================================================================
 # Spawn Decision

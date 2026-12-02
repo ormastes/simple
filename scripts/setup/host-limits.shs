@@ -22,19 +22,94 @@ case "$hl_mode" in
 esac
 
 hl_cpus() {
-  getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null ||
-    sysctl -n hw.ncpu 2>/dev/null || printf '1'
+  hl_raw=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null ||
+    sysctl -n hw.ncpu 2>/dev/null || printf '1')
+  case "$hl_raw" in ''|*[!0-9]*|0) hl_raw=1 ;; esac
+  printf '%s' "$hl_raw"
+}
+
+hl_effective_cpus() {
+  hl_base=$1
+  hl_quota_cpus=$hl_base
+  hl_cg_fs=${SIMPLE_HOST_LIMITS_CGROUP_FS_ROOT:-/sys/fs/cgroup}
+  hl_cg_self=${SIMPLE_HOST_LIMITS_CGROUP_SELF:-/proc/self/cgroup}
+  if [ -r "$hl_cg_self" ]; then
+    hl_cg_rel=$(sed -n 's/^0:://p' "$hl_cg_self" 2>/dev/null | head -n 1)
+    while [ -n "$hl_cg_rel" ]; do
+      case "$hl_cg_rel" in /*) ;; *) break ;; esac
+      if [ -r "$hl_cg_fs$hl_cg_rel/cpu.max" ]; then
+        read -r hl_q hl_p <"$hl_cg_fs$hl_cg_rel/cpu.max" 2>/dev/null || { hl_q=; hl_p=; }
+        case "$hl_q:$hl_p" in
+          *[!0-9:]*|:*|*:|0:*|*:0) ;;
+          *)
+            hl_q_cpus=$(( (hl_q + hl_p - 1) / hl_p ))
+            [ "$hl_q_cpus" -ge 1 ] || hl_q_cpus=1
+            [ "$hl_q_cpus" -lt "$hl_quota_cpus" ] && hl_quota_cpus=$hl_q_cpus
+            ;;
+        esac
+      fi
+      [ "$hl_cg_rel" = "/" ] && break
+      hl_parent=${hl_cg_rel%/*}
+      hl_cg_rel=${hl_parent:-/}
+    done
+  fi
+  printf '%s' "$hl_quota_cpus"
 }
 
 # Physical RAM in MiB; 0 when unknown.
 hl_mem_mib() {
-  if [ -r /proc/meminfo ]; then
-    awk '/^MemTotal:/ { printf "%d", $2 / 1024; found = 1 } END { if (!found) printf "0" }' /proc/meminfo
+  hl_memfile=${SIMPLE_HOST_LIMITS_MEMINFO_PATH:-/proc/meminfo}
+  if [ -r "$hl_memfile" ]; then
+    awk '/^MemTotal:/ { printf "%d", $2 / 1024; found = 1 } END { if (!found) printf "0" }' "$hl_memfile"
     return 0
   fi
   hl_b=$(sysctl -n hw.memsize 2>/dev/null || sysctl -n hw.physmem 2>/dev/null || printf '0')
   case "$hl_b" in *[!0-9]*|'') hl_b=0 ;; esac
   printf '%s' $((hl_b / 1048576))
+}
+
+hl_mem_avail_mib() {
+  hl_memfile=${SIMPLE_HOST_LIMITS_MEMINFO_PATH:-/proc/meminfo}
+  if [ -r "$hl_memfile" ]; then
+    awk '
+      /^MemAvailable:/ { a = int($2 / 1024); got_a = 1 }
+      /^MemFree:/ { f = int($2 / 1024); got_f = 1 }
+      END { if (got_a) printf "%d", a; else if (got_f) printf "%d", f; else printf "0" }
+    ' "$hl_memfile"
+    return 0
+  fi
+  printf '0'
+}
+
+# Tightest live cgroup spare MiB (-1 when uncapped / unknown).
+hl_cgroup_spare_mib() {
+  hl_cg_fs=${SIMPLE_HOST_LIMITS_CGROUP_FS_ROOT:-/sys/fs/cgroup}
+  hl_cg_self=${SIMPLE_HOST_LIMITS_CGROUP_SELF:-/proc/self/cgroup}
+  [ -r "$hl_cg_self" ] || { printf '%s' '-1'; return 0; }
+  hl_best=
+  hl_cg_rel=$(sed -n 's/^0:://p' "$hl_cg_self" 2>/dev/null | head -n 1)
+  while [ -n "$hl_cg_rel" ]; do
+    case "$hl_cg_rel" in /*) ;; *) break ;; esac
+    if [ -r "$hl_cg_fs$hl_cg_rel/memory.max" ] && [ -r "$hl_cg_fs$hl_cg_rel/memory.current" ]; then
+      hl_cmax=$(cat "$hl_cg_fs$hl_cg_rel/memory.max" 2>/dev/null || :)
+      hl_ccur=$(cat "$hl_cg_fs$hl_cg_rel/memory.current" 2>/dev/null || :)
+      case "$hl_cmax:$hl_ccur" in
+        *[!0-9:]*|:*|*:) ;;
+        *)
+          if [ "$hl_cmax" -gt "$hl_ccur" ]; then
+            hl_spare=$(( (hl_cmax - hl_ccur) / 1048576 ))
+          else
+            hl_spare=0
+          fi
+          [ -z "$hl_best" ] || [ "$hl_spare" -lt "$hl_best" ] && hl_best=$hl_spare
+          ;;
+      esac
+    fi
+    [ "$hl_cg_rel" = "/" ] && break
+    hl_parent=${hl_cg_rel%/*}
+    hl_cg_rel=${hl_parent:-/}
+  done
+  printf '%s' "${hl_best:--1}"
 }
 
 # hl_get KEY DEFAULT -> sets hl_value and hl_layer.
@@ -56,15 +131,21 @@ hl_emit() {
   fi
 }
 
-hl_cpu_count=$(hl_cpus)
+hl_raw_cpus=$(hl_cpus)
+hl_cpu_count=$(hl_effective_cpus "$hl_raw_cpus")
 hl_host_mem=$(hl_mem_mib)
+hl_avail_mem=$(hl_mem_avail_mib)
+hl_cg_spare=$(hl_cgroup_spare_mib)
 hl_emit host_mem_mib "$hl_host_mem" detected
+hl_emit effective_cpus "$hl_cpu_count" detected
+hl_emit mem_available_mib "$hl_avail_mem" detected
+hl_emit cgroup_spare_mib "$hl_cg_spare" detected
 
 hl_default_jobs=$hl_cpu_count
 [ "$hl_default_jobs" -le 80 ] || hl_default_jobs=80
-hl_get max_build_jobs "$hl_default_jobs"; hl_emit max_build_jobs "$hl_value" "$hl_layer"
+hl_get max_build_jobs "$hl_default_jobs"; hl_max_jobs=$hl_value; hl_emit max_build_jobs "$hl_value" "$hl_layer"
 hl_get max_threads "$hl_cpu_count"; hl_emit max_threads "$hl_value" "$hl_layer"
-hl_get worker_mem_mib 3300; hl_emit worker_mem_mib "$hl_value" "$hl_layer"
+hl_get worker_mem_mib 3300; hl_wmem=$hl_value; hl_emit worker_mem_mib "$hl_value" "$hl_layer"
 hl_get mem_reserve_free_mib 24576; hl_reserve=$hl_value; hl_emit mem_reserve_free_mib "$hl_value" "$hl_layer"
 hl_get probe_max_mib 8192; hl_emit probe_max_mib "$hl_value" "$hl_layer"
 hl_get probe_max_parallel 2; hl_emit probe_max_parallel "$hl_value" "$hl_layer"
@@ -75,3 +156,21 @@ hl_room=$((hl_host_mem - hl_reserve))
 [ "$hl_room" -lt 0 ] && hl_room=0
 [ "$hl_room" -lt "$hl_heavy" ] && hl_heavy=$hl_room
 hl_emit heavy_build_max_mib "$hl_heavy" derived
+
+hl_live_jobs=$hl_max_jobs
+[ "$hl_cpu_count" -lt "$hl_live_jobs" ] && hl_live_jobs=$hl_cpu_count
+hl_live_mem=
+if [ "$hl_avail_mem" -gt 0 ]; then
+  hl_live_mem=$((hl_avail_mem - hl_reserve))
+  [ "$hl_live_mem" -ge 0 ] || hl_live_mem=0
+fi
+if [ "$hl_cg_spare" -ge 0 ] 2>/dev/null; then
+  [ -z "$hl_live_mem" ] || [ "$hl_cg_spare" -lt "$hl_live_mem" ] && hl_live_mem=$hl_cg_spare
+fi
+if [ -n "$hl_live_mem" ] && [ "$hl_wmem" -gt 0 ]; then
+  hl_mem_fit=$((hl_live_mem / hl_wmem))
+  [ "$hl_mem_fit" -ge 1 ] || hl_mem_fit=1
+  [ "$hl_mem_fit" -lt "$hl_live_jobs" ] && hl_live_jobs=$hl_mem_fit
+fi
+[ "$hl_live_jobs" -ge 1 ] || hl_live_jobs=1
+hl_emit live_build_jobs "$hl_live_jobs" derived

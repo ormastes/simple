@@ -19,7 +19,7 @@ use std.nogc_sync_mut.io.process_ops.{process_run_bounded}
 use std.io_runtime.{get_args, getpid}
 
 use std.test_runner.test_runner_types.{TestExecutionMode, TestFileResult, TestOptions, TestRunResult, TEST_OUTPUT_CAPTURE_BYTES, classify_test_run_result, test_run_outcome_exit_code, test_empty_selection_is_success, test_file_result_is_unverified, test_file_result_outcome_class}
-use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options}
+use std.test_runner.test_runner_args.{parse_test_args, test_args_validation_error, resolve_parallel_execution_options, apply_test_host_config_defaults}
 use std.nogc_sync_mut.test_runner.test_lane_plan.{plan_test_lanes}
 use std.nogc_sync_mut.test_runner.test_kinds.{test_kind_requested, test_kind_strip_args, test_kind_validation_error, test_kind_is_external, test_kind_perf_path, test_kind_list_table, run_external_test_kind}
 use std.test_runner.native_compile_contract.{native_test_library_lanes_error, native_test_library_mode_error, native_test_library_resume_error}
@@ -44,7 +44,7 @@ use std.test_runner.test_runner_config.{resolve_effective_profile, report_free_m
 use app.test_runner_new.cover_admission.{cover_admitted_files, cover_append_failures}
 use app.test_runner_new.sdn_worker_args.{parse_private_sdn_worker_args}
 use app.test_runner_new.sdn_wrapper.{run_test_sdn_wrapper}
-use app.test_runner_new.test_runner_worker_admission.{test_runner_admitted_worker_count}
+use app.test_runner_new.test_runner_worker_admission.{test_runner_admitted_worker_count, test_runner_auto_worker_budget_from_host_v1}
 use app.test_daemon.session_scheduler.{schedule_session_tests, schedule_summary, schedule_flatten, schedule_session_file_paths, schedule_local_file_paths}
 # MEMORY DEBUG: groups 3-9 commented out to isolate memory usage
 # GROUP 3: Container
@@ -874,10 +874,11 @@ fn run_tests_parallel_mode(
     # Separate QEMU and normal tests from uncached files
     val (normal_files, qemu_files) = separate_qemu_tests(uncached_files)
 
-    # Determine worker count
-    val auto_workers = get_cpu_count() * options.resource_limit_pct / 100
+    # Determine worker count dynamically from live CPUs, cgroup limits, MemAvailable, and host config.
+    val auto_workers = test_runner_auto_worker_budget_from_host_v1(
+        options.resource_limit_pct, options.worker_memory_mb, get_cpu_count())
     val max_workers = test_runner_admitted_worker_count(options.max_workers,
-        auto_workers, host_limit_value("max_threads"))
+        auto_workers, host_limit_value("max_threads"), auto_workers)
 
     val parallel_setup_end = time_now_unix_micros()
     val parallel_setup_ms = (parallel_setup_end - parallel_setup_start) / 1000
@@ -1519,6 +1520,7 @@ fn run_test_cli() -> i64:
 
     # Load test configuration to determine what to run
     val config = load_test_config()
+    options = apply_test_host_config_defaults(options, config, args)
     # Explicit kinds select one category; --whole independently keeps its
     # global discovery scope. Enumeration and execution consume this one plan.
     # Only legacy source-flag routing needs a source BDD observation.

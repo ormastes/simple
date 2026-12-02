@@ -2,18 +2,91 @@
 # Explicit --max-workers remains the request; host max_threads is an upper bound
 # for both explicit and automatic worker counts.
 
-use app.cli.shard_mem_clamp.{shard_host_threads_cap}
+use app.cli.shard_mem_clamp.{shard_host_threads_cap, shard_mem_available_kb_from_field}
+use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limit_mem_reserve_free_kib, host_limits_cache_reset_v1}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 
+# Admit parallel test workers from requested count, dynamic live capacity, and
+# host max_threads. Preserves legacy 8-worker cap ONLY when neither host
+# max_threads nor a live capacity ceiling is provided.
+@allow(primitive_api) # reason: worker concurrency admission over integer scalars and host config
 pub fn test_runner_admitted_worker_count(requested: i64, automatic: i64,
-        host_max_threads: text) -> i64:
+        host_max_threads: text, live_ceiling: i64 = 0) -> i64:
     var workers = requested
     if workers <= 0:
         workers = automatic
         if workers < 1:
             workers = 1
-        # Preserve the runner's existing safety ceiling for auto-detection.
-        if workers > 8:
-            workers = 8
+        val has_host_cap = shard_mem_available_kb_from_field(host_max_threads) > 0
+        val eff_ceiling = if live_ceiling > 0:
+            live_ceiling
+        elif has_host_cap:
+            workers
+        else:
+            8
+        if workers > eff_ceiling:
+            workers = eff_ceiling
     shard_host_threads_cap(workers, host_max_threads)
 
-export test_runner_admitted_worker_count
+# Compute dynamic automatic worker budget from live host CPUs, cgroup cpu.max
+# quota, MemAvailable, cgroup memory spare, worker estimate, and host config.
+@allow(too_many_arguments) # reason: preserves explicit pure-function inputs for unit testing
+@allow(primitive_api) # reason: KiB memory headroom and CPU-core worker auto-sizing
+pub fn test_runner_auto_worker_budget_v1(cpus: i64, cpu_quota: i64,
+        resource_limit_pct: i64, avail_kib: i64, cgroup_spare_kib: i64,
+        reserve_kib: i64, worker_kib: i64, host_max_threads: i64 = 0,
+        host_max_build_jobs: i64 = 0) -> i64:
+    var eff_cpus = if cpus > 0: cpus else: 4
+    if cpu_quota > 0 and cpu_quota < eff_cpus:
+        eff_cpus = cpu_quota
+    val host_cfg_cap = if host_max_threads > 0: host_max_threads else: host_max_build_jobs
+    if host_cfg_cap > 0 and host_cfg_cap < eff_cpus:
+        eff_cpus = host_cfg_cap
+    val pct = if resource_limit_pct > 0 and resource_limit_pct <= 100: resource_limit_pct else: 75
+    var workers = eff_cpus * pct / 100
+    if workers < 1:
+        workers = 1
+    val host_spare = if avail_kib > 0:
+        if avail_kib > reserve_kib: avail_kib - reserve_kib else: 0
+    else:
+        -1
+    val live_spare = if cgroup_spare_kib >= 0 and host_spare >= 0:
+        if cgroup_spare_kib < host_spare: cgroup_spare_kib else: host_spare
+    elif cgroup_spare_kib >= 0:
+        cgroup_spare_kib
+    else:
+        host_spare
+    val est_kib = if worker_kib > 0: worker_kib else: 524288
+    if live_spare >= 0 and est_kib > 0:
+        val mem_fit = live_spare / est_kib
+        val clamped_mem = if mem_fit > 0: mem_fit else: 1
+        if clamped_mem < workers:
+            workers = clamped_mem
+    if host_cfg_cap > 0 and host_cfg_cap < workers:
+        workers = host_cfg_cap
+    if workers < 1: 1 else: workers
+
+# Live host probe wrapper for `test_runner_main` automatic worker admission.
+@allow(primitive_api) # reason: live worker budget scalar from host capacity probe
+pub fn test_runner_auto_worker_budget_from_host_v1(resource_limit_pct: i64,
+        worker_memory_mb: i64 = 0, default_cpus: i64 = 0) -> i64:
+    host_limits_cache_reset_v1()
+    val cap = host_capacity_probe_v1()
+    val cpus = if cap.cpus > 0: cap.cpus elif default_cpus > 0: default_cpus else: 4
+    val max_threads = host_limit_i64("max_threads", 0)
+    val max_jobs = host_limit_i64("max_build_jobs", 0)
+    val default_reserve = if cap.mem_total_kib > 0:
+        val eighth = cap.mem_total_kib / 8
+        if eighth < 8388608: eighth else: 8388608
+    else:
+        4194304
+    val reserve_kib = host_limit_mem_reserve_free_kib(default_reserve)
+    # `worker_memory_mb` is the aggregate RSS admission budget enforced live by
+    # test_runner_async ("CPU budget unchanged"), and host `worker_mem_mib` is a
+    # compiler MIR-shard worker estimate; test children default to 512 MiB each.
+    val _ = worker_memory_mb
+    val per_worker_kib: i64 = 524288
+    val cg_spare = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib else: -1
+    test_runner_auto_worker_budget_v1(cpus, cap.cpu_quota, resource_limit_pct,
+        cap.mem_available_kib, cg_spare, reserve_kib, per_worker_kib,
+        max_threads, max_jobs)

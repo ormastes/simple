@@ -83,7 +83,7 @@ use app.cli.file_worker_pool_refusal.{file_worker_pool_refusal_v1, file_worker_p
     file_worker_pool_live_unit_hir_budget_kb_v1, file_worker_pool_live_unit_mir_budget_kb_v1}
 use app.cli.shard_mem_clamp.{shard_default_threads, shard_parse_worker_budget_kb_for_v1, shard_host_worker_budget_kb,
     shard_live_threads_selected_v1}
-use std.nogc_sync_mut.host_limits.{host_limit_value}
+use std.nogc_sync_mut.host_limits.{host_limit_value, host_limit_i64, host_limits_cache_reset_v1}
 use app.cli.shard_mem_clamp.{build_memory_reserve_kib, build_memory_start_gate_v1, shard_tree_headroom_kib_v1}
 use std.common.crypto.sha256.{sha256_text}
 use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
@@ -95,11 +95,12 @@ use app.cli.shard_mem_clamp.{shard_threads_mem_cap, shard_worker_budget_kb,
     shard_worker_estimate_kib_v1, shard_pool_clamp_workers,
     shard_worker_estimate_clamped_kib_v1, native_mir_shard_fallback_action_v1,
     shard_pool_live_tree_worker_budget_kib_v1, shard_pool_spawn_admit_v1,
-    shard_pool_estimate_budget_cap_kib_v1}
+    shard_pool_estimate_budget_cap_kib_v1, shard_pool_live_window_target_v1}
 use std.nogc_sync_mut.sffi.process_memory.{host_commit_avail_kib, host_physmem_total_kib, proc_status_kib}
 use app.io.sysinfo_ops.{process_peak_rss_kb, cpu_count}
 use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1, host_capacity_text_v1,
-    host_capacity_headroom_kib_v1, host_capacity_reserve_kib_v1, host_live_worker_slots_v1}
+    host_capacity_headroom_kib_v1, host_capacity_reserve_kib_v1, host_live_worker_slots_v1,
+    host_capacity_effective_cpus_v1}
 use compiler.driver.cache.cache_root.{machine_cache_root}
 use compiler.driver.driver_build.native_cache_lease.{NativeCacheLease, native_cache_build_root,
     native_cache_lease_begin, native_cache_lease_end, native_cache_sweep_with_lease}
@@ -972,15 +973,20 @@ fn native_build_requested_shard_threads(args: [text], live_budget_kb: i64 = 0) -
         elif a.starts_with("--jobs="):
             threads = a.substring(7).to_i64() ?? 0
         i = i + 1
-    # No explicit count: default from host.sdn max_threads (not a hard-coded 8);
+    host_limits_cache_reset_v1()
+    val raw_max_threads = host_limit_value("max_threads")
+    val host_thread_field = if raw_max_threads != "": raw_max_threads else: host_limit_value("max_build_jobs")
+    # No explicit count: default from host.sdn max_threads / max_build_jobs;
     # shard_threads_mem_cap clamps it by available memory / worker budget.
     if live_budget_kb <= 0 or not shard_live_threads_selected_v1(env_get("SIMPLE_NATIVE_BUILD_THREADS") ?? "", threads):
-        return shard_default_threads(threads, host_limit_value("max_threads"))
+        return shard_default_threads(threads, host_thread_field)
     val capacity = host_capacity_probe_v1()
     val idle_cpu = host_capacity_idle_cpu_v1(capacity, 0)
     val headroom_kib = host_capacity_headroom_kib_v1(capacity)
     val reserve_kib = host_capacity_reserve_kib_v1(capacity)
-    val chosen = host_live_worker_slots_v1(idle_cpu, headroom_kib, live_budget_kb)
+    val chosen = shard_host_threads_cap(
+        host_live_worker_slots_v1(idle_cpu, headroom_kib, live_budget_kb),
+        host_thread_field)
     print "[shard] live threads={chosen} (SIMPLE_NATIVE_BUILD_THREADS=auto; idle_cpu={idle_cpu} headroom_kib={headroom_kib} reserve_kib={reserve_kib} worker_kib={live_budget_kb} {host_capacity_text_v1(capacity)}; memory clamp applies next)"
     chosen
 
@@ -1524,6 +1530,11 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         var started_ms: [i64] = []
         var armed_claims: [i64] = []
         var now_headroom: i64 = -1
+        var live_avail_kib: i64 = -1
+        var live_cg_spare_kib: i64 = -1
+        var live_eff_cpus: i64 = cpu_count()
+        var live_idle_cpu: i64 = -1
+        var live_max_threads: i64 = host_limit_i64("max_threads", 0)
         var live_private: [i64] = []
         var probe_at_ms: i64 = -1
         var probed_live: i64 = -1
@@ -1532,7 +1543,19 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
         while next_pending < pending.len() or pids.len() > 0:
             val round_ms = time_now_monotonic_ms()
             if shard_pool_headroom_probe_due_v1(probe_at_ms, round_ms, probed_live, pids.len(), SHARD_POOL_HEADROOM_PROBE_MS):
+                host_limits_cache_reset_v1()
+                live_max_threads = host_limit_i64("max_threads", 0)
+                if live_max_threads <= 0:
+                    live_max_threads = host_limit_i64("max_build_jobs", 0)
+                val cap = host_capacity_probe_v1()
+                live_eff_cpus = if cap.cpus > 0: host_capacity_effective_cpus_v1(cap) else: cpu_count()
+                live_idle_cpu = host_capacity_idle_cpu_v1(cap, pids.len())
+                live_cg_spare_kib = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib else: -1
                 now_headroom = if pool_base_headroom < 0: -1 else: host_commit_avail_kib()
+                live_avail_kib = if cap.mem_available_kib > 0 and (now_headroom < 0 or cap.mem_available_kib < now_headroom):
+                    cap.mem_available_kib
+                else:
+                    now_headroom
                 live_private = shard_commit_live_footprint_v1(pool_base_headroom, now_headroom, pids.len())
                 val sample_peak_kib = if host_os() == "linux":
                     if label != "hir-shard": native_build_live_children_peak_kib_v1(pids) else: 0
@@ -1547,16 +1570,24 @@ fn run_ledger_shards(label: text, flag: text, queue_env: text, owner_env: text,
                             persisted_peak_kib = observed_peak_kib
                 probe_at_ms = round_ms
                 probed_live = pids.len()
-            val host_worker_budget = if pool_base_headroom < 0: -1 else: pool_base_headroom - commit_reserve_kib
+            val effective_headroom = if live_avail_kib > 0: live_avail_kib else: pool_base_headroom
+            val host_worker_budget = if effective_headroom < 0: -1 elif effective_headroom > commit_reserve_kib: effective_headroom - commit_reserve_kib else: 0
             val est_cap_kib = shard_pool_estimate_budget_cap_kib_v1(host_worker_budget, tree_worker_budget_kib)
             val est_kib = shard_worker_estimate_clamped_kib_v1(shard_commit_estimate_kib_v1(shard_commit_unmeasured_estimate_kib_v1(static_kib, recorded_peak, override_kib), observed_peak_kib), est_cap_kib)
+            val dynamic_window = shard_pool_live_window_target_v1(window_size, live_max_threads,
+                live_eff_cpus, live_idle_cpu, pids.len(), live_avail_kib,
+                live_cg_spare_kib, commit_reserve_kib, est_kib)
+            val admit_headroom = if live_cg_spare_kib >= 0 and (now_headroom < 0 or live_cg_spare_kib + commit_reserve_kib < now_headroom):
+                live_cg_spare_kib + commit_reserve_kib
+            else:
+                now_headroom
             # Admission (pure arithmetic) before the BLOCKED probe: the probe
             # formats a path, and with a free slot that admission keeps
             # refusing it would run, and leave that string behind, every
             # SHARD_POOL_POLL_MS round for as long as the refusal lasts.
-            while pids.len() < window_size and next_pending < pending.len() and
+            while pids.len() < dynamic_window and next_pending < pending.len() and
                     not stop_dispatch and
-                    shard_pool_spawn_admit_v1(now_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib, live_private, pids.len()) and
+                    shard_pool_spawn_admit_v1(admit_headroom, commit_reserve_kib, tree_worker_budget_kib, est_kib, live_private, pids.len()) and
                     not hir_shard_recovery_blocked(queue_dir):
                 val index = pending[next_pending]
                 next_pending = next_pending + 1
@@ -1926,7 +1957,7 @@ fn native_build_mir_admission_budget_kb_v1(args: [text]) -> i64:
 
 fn native_build_mir_admitted_workers_v1(args: [text]) -> i64:
     val budget = native_build_mir_admission_budget_kb_v1(args)
-    val requested = native_build_requested_shard_threads(args)
+    val requested = native_build_requested_shard_threads(args, budget)
     val parent_peak = process_peak_rss_kb()
     # Passing zero for an unknown peak still checks the enclosing tree cap
     # for a single worker. A negative value bypasses that check.
@@ -2345,15 +2376,21 @@ pub fn native_build_pool_refusal_message_v1(refusal: text, hir_disabled_by: text
     "{refusal} (the {route_label} requires the HIR cache to share lowered HIR across workers; unset SIMPLE_HIR_CACHE=0 to keep the parallel per-file pool, or pass SIMPLE_FILE_WORKERS=0 with --entry-closure or SIMPLE_BOOTSTRAP_WHOLE_PROGRAM=1 for cache-off compilation)"
 
 fn run_file_worker_pool_v1(base: [text], args: [text], simple_bin: text, timeout_ms: i64) -> text:
-    # Admission-only argv: an unrequested thread count defaults to the host CPU
-    # count (native_file_worker_pool_request_v1). Children keep the original argv.
+    # Admission-only argv: an unrequested thread count defaults to live host
+    # effective CPUs (bounded by cgroup quota and host config). Children keep
+    # the original argv.
     var admit_args = args
-    val requested = native_build_requested_shard_threads(args)
-    val pool_request = native_file_worker_pool_request_v1(requested, cpu_count())
-    if requested <= 0 and pool_request > 1:
-        admit_args = admit_args.push("--threads={pool_request}")
     val pool_hir_kb = native_build_hir_worker_budget_kb_v1()
     val pool_mir_kb = native_build_pool_mir_worker_budget_kb_v1()
+    val requested = native_build_requested_shard_threads(args, pool_hir_kb)
+    val cap_probe = host_capacity_probe_v1()
+    val eff_cpus = if cap_probe.cpus > 0: host_capacity_effective_cpus_v1(cap_probe) else: cpu_count()
+    val host_mt = host_limit_i64("max_threads", 0)
+    val host_cap = if host_mt > 0: host_mt else: host_limit_i64("max_build_jobs", 0)
+    val bounded_cpus = if host_cap > 0 and host_cap < eff_cpus: host_cap else: eff_cpus
+    val pool_request = native_file_worker_pool_request_v1(requested, bounded_cpus)
+    if requested <= 0 and pool_request > 1:
+        admit_args = admit_args.push("--threads={pool_request}")
     val admit_avail_kb = shard_mem_available_kb()
     val admit_requested = native_build_requested_shard_threads(admit_args)
     val hir_count = native_build_hir_shard_count(admit_args)

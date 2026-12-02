@@ -41,7 +41,8 @@ use compiler.backend.backend_helpers.{compile_module_with_backend,
     llvm_module_ir_to_path_v1, llvm_module_llc_argv_v1}
 use compiler.driver.driver_empty_object.{driver_empty_object_bytes, driver_empty_object_target}
 use compiler.driver.driver_build.native_codegen_pool_v1.{native_codegen_pool_run_v1,
-    native_codegen_pool_workers_v1, native_codegen_headroom_kib_v1,
+    native_codegen_pool_workers_v1, native_codegen_pool_dynamic_workers_v1,
+    native_codegen_headroom_kib_v1,
     native_codegen_kib_field_v1, NativeCodegenPoolResultV1,
     native_codegen_host_cpus_for_v1, native_codegen_worker_estimate_for_v1,
     native_codegen_commit_floor_kib_v1, native_codegen_commit_floor_kib_for_context_v1,
@@ -53,7 +54,8 @@ use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use std.nogc_sync_mut.sffi.transient.{transient_scope_begin,
     transient_scope_pause, transient_scope_end, transient_promote}
 use std.nogc_sync_mut.io_runtime.{file_read_bytes_result}
-use std.nogc_sync_mut.host_limits.{host_limit_i64}
+use std.nogc_sync_mut.host_limits.{host_limit_i64, host_limits_cache_reset_v1}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_idle_cpu_v1, host_capacity_effective_cpus_v1}
 use std.nogc_sync_mut.io.native_tool_authority_v1.{native_tool_strict_requested_v1}
 use compiler.backend.backend.backend_types.{CompiledModule, CompileError}
 use compiler.backend.llvm_backend_tools.{llvm_bootstrap_last_object_path, llvm_object_llc_v1,
@@ -5614,6 +5616,35 @@ fn _driver_codegen_pool_emit_v1(batch: FrozenNativeModuleCapsuleBatchV1,
 # Run the pool over `names` and return {module: staged object} for every
 # module it produced. {} when the lane is ineligible or only one worker is
 # admitted; the caller then compiles everything serially. Always prints the
+fn _driver_codegen_pool_live_cap_v1(requested_threads: i64, job_count: i64,
+        budget_kib: i64, in_shard_tree: bool, peer_shards: i64,
+        live_now: i64) -> i64:
+    host_limits_cache_reset_v1()
+    val cap = host_capacity_probe_v1()
+    val detected = if cap.cpus > 0:
+        cap.cpus
+    else:
+        match cpu_count_checked():
+            case Ok(count): count
+            case Err(_): 1
+    val host_mt = host_limit_i64("max_threads", 0)
+    val host_cap = if host_mt > 0: host_mt else: host_limit_i64("max_build_jobs", 0)
+    val host_cpus = native_codegen_host_cpus_for_v1(detected, host_cap)
+    val estimate_kib = native_codegen_worker_estimate_for_v1(native_codegen_kib_field_v1(
+        env_get_nullable(NATIVE_CODEGEN_WORKER_KIB_ENV_V1) ?? ""), host_limit_i64("worker_mem_mib", 0))
+    val raw_headroom = native_codegen_headroom_kib_v1()
+    val headroom_kib = if raw_headroom > 0: raw_headroom elif cap.mem_available_kib > 0: cap.mem_available_kib else: 0
+    val resident_kib = native_codegen_process_rss_kib_v1()
+    val cgroup_spare_kib = if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0:
+        cap.cgroup_headroom_kib
+    else:
+        native_codegen_cgroup_spare_kib_v1()
+    val floor_kib = native_codegen_commit_floor_kib_for_context_v1(in_shard_tree)
+    val idle_cpu = host_capacity_idle_cpu_v1(cap, live_now)
+    native_codegen_pool_dynamic_workers_v1(host_cpus, cap.cpu_quota, requested_threads,
+        job_count, budget_kib, headroom_kib, estimate_kib, floor_kib,
+        resident_kib, peer_shards, cgroup_spare_kib, idle_cpu, live_now)
+
 # honest `concurrency=N` line for this phase.
 fn _driver_codegen_pool_prefetch_v1(batch: FrozenNativeModuleCapsuleBatchV1,
         backend_name: text, target: text, is_release: bool, opt_level: i64,
@@ -5622,15 +5653,21 @@ fn _driver_codegen_pool_prefetch_v1(batch: FrozenNativeModuleCapsuleBatchV1,
     var prefetched: {text: text} = {}
     val lane_reason = _driver_codegen_pool_lane_reason_v1(backend_name, is_release,
         backend_session_present, plugin_path)
-    val detected_cpus = match cpu_count_checked():
+    host_limits_cache_reset_v1()
+    val cap = host_capacity_probe_v1()
+    val detected_raw = match cpu_count_checked():
         case Ok(count): count
         case Err(_): 1
-    val host_cpus = native_codegen_host_cpus_for_v1(detected_cpus, host_limit_i64("max_threads", 0))
+    val detected_cpus = if cap.cpus > 0: host_capacity_effective_cpus_v1(cap) else: detected_raw
+    val host_mt = host_limit_i64("max_threads", 0)
+    val host_cap = if host_mt > 0: host_mt else: host_limit_i64("max_build_jobs", 0)
+    val host_cpus = native_codegen_host_cpus_for_v1(detected_cpus, host_cap)
     val budget_kib = native_codegen_kib_field_v1(
         env_get_nullable("SIMPLE_SHARD_TREE_MEMORY_BUDGET_KIB") ?? "")
     val estimate_kib = native_codegen_worker_estimate_for_v1(native_codegen_kib_field_v1(
         env_get_nullable(NATIVE_CODEGEN_WORKER_KIB_ENV_V1) ?? ""), host_limit_i64("worker_mem_mib", 0))
-    val headroom_kib = if lane_reason == "": native_codegen_headroom_kib_v1() else: 0
+    val raw_headroom = if lane_reason == "": native_codegen_headroom_kib_v1() else: 0
+    val headroom_kib = if raw_headroom > 0: raw_headroom elif lane_reason == "" and cap.mem_available_kib > 0: cap.mem_available_kib else: 0
     val shard_spec = env_get_nullable("SIMPLE_MIR_SHARD") ?? ""
     val file_worker_unit = env_get_nullable("SIMPLE_FILE_WORKER_UNIT") ?? ""
     val raw_file_workers = env_get_nullable("SIMPLE_NATIVE_FILE_WORKERS") ?? ""
@@ -5645,7 +5682,10 @@ fn _driver_codegen_pool_prefetch_v1(batch: FrozenNativeModuleCapsuleBatchV1,
     val peer_shards = native_codegen_live_peer_shards_v1(shard_spec, file_worker_unit,
         file_workers_field, host_cpus, requested_threads)
     val resident_kib = if lane_reason == "": native_codegen_process_rss_kib_v1() else: 0
-    val cgroup_spare_kib = if lane_reason == "": native_codegen_cgroup_spare_kib_v1() else: -1
+    val cgroup_spare_kib = if lane_reason == "":
+        (if cap.cgroup_readable and cap.cgroup_headroom_kib >= 0: cap.cgroup_headroom_kib else: native_codegen_cgroup_spare_kib_v1())
+    else:
+        -1
     val floor_kib = if lane_reason == "": native_codegen_commit_floor_kib_for_context_v1(in_shard_tree) else: 0
     var workers: i64 = 1
     if lane_reason == "":
@@ -5681,9 +5721,13 @@ fn _driver_codegen_pool_prefetch_v1(batch: FrozenNativeModuleCapsuleBatchV1,
     _sffi_stdout_flush()
     # Resolve the tool once: every job's argv is built for this same answer.
     val pool_llc = llvm_object_llc_v1()
+    val pool_slot_ceiling = if requested_threads > 0 and requested_threads < host_cpus: requested_threads else: host_cpus
     val result = native_codegen_pool_run_v1(llvm_object_tool_for_v1(pool_llc), names, workers, stage_root, ledger,
         fn(job_index: i64, ir_path: text, obj_path: text) -> [text]: _driver_codegen_pool_emit_v1(batch, backend_name, target, is_release,
-            opt_level, provider_receipt_hash, names, job_index, ir_path, obj_path, pool_llc))
+            opt_level, provider_receipt_hash, names, job_index, ir_path, obj_path, pool_llc),
+        pool_slot_ceiling,
+        fn(live_now: i64) -> i64: _driver_codegen_pool_live_cap_v1(requested_threads, names.len(),
+            budget_kib, in_shard_tree, peer_shards, live_now))
     var index: i64 = 0
     while index < names.len():
         if result.states[index] == NATIVE_CODEGEN_JOB_PASS_V1:

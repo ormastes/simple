@@ -752,6 +752,47 @@ pub fn shard_pool_wave0_admitted_count_v1(window_size: i64, pending_count: i64,
         live = live.push(0)
     live.len()
 
+# Live host/cgroup headroom (KiB): min(max(0, MemAvailable - reserve), cgroup spare).
+# Returns -1 when neither host memory nor cgroup spare is known.
+@allow(primitive_api) # reason: KiB spare arithmetic over host/cgroup probes
+pub fn shard_pool_live_headroom_kib_v1(avail_kib: i64, cgroup_spare_kib: i64, reserve_kib: i64) -> i64:
+    val host_spare = if avail_kib > 0:
+        if avail_kib > reserve_kib: avail_kib - reserve_kib else: 0
+    else:
+        -1
+    if cgroup_spare_kib >= 0 and host_spare >= 0:
+        if cgroup_spare_kib < host_spare: cgroup_spare_kib else: host_spare
+    elif cgroup_spare_kib >= 0:
+        cgroup_spare_kib
+    else:
+        host_spare
+
+# Live dynamic dispatch window for shard pools: scales down when host
+# MemAvailable, cgroup spare, or idle CPUs drop, and recovers up toward
+# `configured_window` bounded by `host_max_threads` and `effective_cpus`.
+@allow(primitive_api) # reason: KiB memory headroom and CPU slot scaling for shard dispatch loop
+pub fn shard_pool_live_window_target_v1(configured_window: i64, host_max_threads: i64,
+        effective_cpus: i64, idle_cpu: i64, current_live: i64,
+        avail_kib: i64, cgroup_spare_kib: i64, reserve_kib: i64, est_kib: i64) -> i64:
+    var target = if configured_window > 0: configured_window else: 1
+    if host_max_threads > 0 and host_max_threads < target:
+        target = host_max_threads
+    if effective_cpus > 0 and effective_cpus < target:
+        target = effective_cpus
+    if idle_cpu >= 0:
+        val live_now = if current_live > 0: current_live else: 0
+        val cpu_room = idle_cpu + live_now
+        val clamped_cpu = if cpu_room > 0: cpu_room else: 1
+        if clamped_cpu < target:
+            target = clamped_cpu
+    val live_headroom = shard_pool_live_headroom_kib_v1(avail_kib, cgroup_spare_kib, reserve_kib)
+    if live_headroom >= 0 and est_kib > 0:
+        val mem_fit = live_headroom / est_kib
+        val clamped_mem = if mem_fit > 0: mem_fit else: 1
+        if clamped_mem < target:
+            target = clamped_mem
+    if target < 1: 1 else: target
+
 # ===== per-worker estimate and tree-budget clamp (phase 4) ===================
 #
 # 2026-10-27 phase 3 (stage2 e4746b05): 21 per-file workers peaked at 72.2 GB

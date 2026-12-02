@@ -12,7 +12,8 @@ use std.test_runner.test_runner_types.{TestFileResult, TestOptions}
 use std.test_runner.test_runner_execute.{find_simple_binary, build_child_args, make_result_from_output}
 use std.test_runner.test_runner_fork.{run_test_file_fork}
 use std.test_runner.runner_lifecycle.{spawn_tracked_process, untrack_process}
-use std.test_runner.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn}
+use std.test_runner.resource_governor.{ResourceGovernor, governor_create, governor_can_spawn, governor_effective_max_workers}
+use std.nogc_sync_mut.io.host_capacity.{host_capacity_probe_v1, host_capacity_effective_cpus_v1}
 
 extern fn rt_thread_sleep(millis: i64)
 
@@ -330,10 +331,11 @@ fn run_tests_parallel(
     var results: [TestFileResult] = []
     var active_runs: [AsyncTestRun] = []
     var next_file_idx = 0
+    val resolved_max = if max_workers > 0: max_workers else: get_cpu_count()
 
     while next_file_idx < files.len() or active_runs.len() > 0:
-        # Spawn new tests up to max_workers
-        while active_runs.len() < max_workers and next_file_idx < files.len():
+        # Spawn new tests up to resolved_max
+        while active_runs.len() < resolved_max and next_file_idx < files.len():
             val file_path = files[next_file_idx]
             val run = spawn_async_test(file_path, options)
             active_runs.push(run)
@@ -403,14 +405,32 @@ fn run_tests_parallel_with_monitoring(
     # Subprocess parallelism with N workers is faster than sequential fork
     # even with the per-test startup overhead.
 
-    # Create resource governor (default 75%, overridable via options)
-    val gov = governor_create(options.resource_limit_pct)
+    if files.len() == 0:
+        return []
+    var gov = governor_create(options.resource_limit_pct)
+    var resolved_max_workers = max_workers
+    if resolved_max_workers <= 0:
+        resolved_max_workers = governor_effective_max_workers(gov, 0,
+            options.cpu_threshold, options.mem_threshold, 1, 512)
+    if resolved_max_workers < 1:
+        resolved_max_workers = 1
+    gov.max_cpu_cores = resolved_max_workers
+    var dynamic_max_workers = resolved_max_workers
+    var gov_next_probe_us: i64 = 0
     print "  [parallel] Resource governor: max {gov.max_cpu_cores} cores, {gov.max_memory_mb}MB memory ({gov.resource_limit_pct}% limit)"
 
     while next_file_idx < files.len() or active_runs.len() > 0:
         var spawned_in_pass = false
-        # Spawn new tests (respecting both max_workers and resource governor)
-        while active_runs.len() < max_workers and next_file_idx < files.len():
+        val probe_now_us = time_now_unix_micros()
+        if probe_now_us >= gov_next_probe_us and next_file_idx < files.len():
+            dynamic_max_workers = governor_effective_max_workers(gov, resolved_max_workers,
+                options.cpu_threshold, options.mem_threshold, 1, 512)
+            if dynamic_max_workers < 1:
+                dynamic_max_workers = 1
+            gov.max_cpu_cores = dynamic_max_workers
+            gov_next_probe_us = probe_now_us + 2000000
+        # Spawn new tests (respecting dynamic_max_workers and resource governor)
+        while active_runs.len() < dynamic_max_workers and next_file_idx < files.len():
             # Never starve the very first worker (active_runs.len() == 0); break
             # instead of blocking when active workers exist so finished runs
             # can be reaped and release CPU/memory immediately.
@@ -463,10 +483,13 @@ fn run_tests_parallel_with_monitoring(
 
 fn get_cpu_count() -> i64:
     """
-    Detect number of CPU cores on Linux, macOS, FreeBSD, and Windows.
+    Detect number of effective CPU cores respecting Linux cgroup cpu.max quota.
 
     Returns: CPU count, or 4 if detection fails
     """
+    val cap = host_capacity_probe_v1()
+    if cap.cpus > 0:
+        return host_capacity_effective_cpus_v1(cap)
     val os = _detect_os()
     if os == "windows":
         # Windows: use NUMBER_OF_PROCESSORS env var or wmic
