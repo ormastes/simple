@@ -24,14 +24,15 @@
 # --selftest is fatal and runs before every scan (must-PASS and must-FAIL fixtures).
 set -u
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+. "$ROOT/scripts/lib/host.shs"
 # MIN_FREE_GB wins; SIMPLE_BOOTSTRAP_MIN_FREE_GB (the wrapper's knob) is honored so
 # the wrapper's own gate and this preflight never disagree on the floor.
 MIN_FREE_GB=${MIN_FREE_GB:-${SIMPLE_BOOTSTRAP_MIN_FREE_GB:-20}}
-HOST_KERNEL=$(uname -s 2>/dev/null || printf unknown)
+HOST_KERNEL=$(host_os 2>/dev/null) || HOST_KERNEL=unknown
 . "$ROOT/scripts/bootstrap/bootstrap-authority-wiring.shs"
 
 is_windows_host() {
-  case "$1" in MINGW*|MSYS*|CYGWIN*) return 0 ;; *) return 1 ;; esac
+  [ "$1" = windows ]
 }
 
 effective_cargo_target() {
@@ -57,11 +58,7 @@ select_cargo_target_dir() {
   elif [ -n "$1" ]; then
     printf '%s\n' "$1"
   elif is_windows_host "$2"; then
-    if command -v cygpath >/dev/null 2>&1; then
-      cygpath -w "$3/build/preflight_cargo_target"
-    else
-      printf '%s/build/preflight_cargo_target\n' "$3"
-    fi
+    host_path_native "$3/build/preflight_cargo_target" w
   elif [ -d "$5" ]; then
     printf '%s/tmp/cargo-seed-rebuild\n' "$5"
   else
@@ -80,18 +77,10 @@ select_cargo_target_dir() {
 msvc_linker_from_llvm() {
   for _llvm_prefix in "${SIMPLE_LLVM_WIN_ROOT_23:-}" "${LLVM_SYS_231_PREFIX:-}"; do
     [ -n "$_llvm_prefix" ] || continue
-    if command -v cygpath >/dev/null 2>&1; then
-      _llvm_prefix_u=$(cygpath -u "$_llvm_prefix" 2>/dev/null) || _llvm_prefix_u=$_llvm_prefix
-    else
-      _llvm_prefix_u=$_llvm_prefix
-    fi
+    _llvm_prefix_u=$(host_path_posix "$_llvm_prefix" 2>/dev/null) || _llvm_prefix_u=$_llvm_prefix
     _lld_link="$_llvm_prefix_u/bin/lld-link.exe"
     if [ -f "$_lld_link" ] && [ -r "$_lld_link" ] && [ -x "$_lld_link" ]; then
-      if command -v cygpath >/dev/null 2>&1; then
-        cygpath -w "$_lld_link"
-      else
-        printf '%s\n' "$_lld_link"
-      fi
+      host_path_native "$_lld_link" w
       return 0
     fi
   done
@@ -114,9 +103,7 @@ validated_linker_override() {
     */*|*\\*) _linker_override_path="$2/$1" ;;
     *) _linker_override_path=$(command -v "$1" 2>/dev/null) || return 1 ;;
   esac
-  if command -v cygpath >/dev/null 2>&1; then
-    _linker_override_path=$(cygpath -u "$_linker_override_path" 2>/dev/null) || return 1
-  fi
+  _linker_override_path=$(host_path_posix "$_linker_override_path" 2>/dev/null) || return 1
   [ -f "$_linker_override_path" ] && [ -r "$_linker_override_path" ] && [ -x "$_linker_override_path" ] || return 1
   case "$(basename "$_linker_override_path" | tr '[:upper:]' '[:lower:]')" in
     link.exe|link) return 1 ;;
@@ -187,11 +174,7 @@ if [ -n "$BINDINGS_OUT" ] && [ -z "$RECEIPT_PATH" ]; then
 fi
 
 hash_file() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$1" | awk '{print $1}'
-  else
-    shasum -a 256 "$1" | awk '{print $1}'
-  fi
+  host_sha256_file "$1"
 }
 
 preflight_disk_free_gib() {
@@ -230,10 +213,8 @@ run_preflight_probe() {
   shift
   case "${BOOTSTRAP_PREFLIGHT_TIMEOUT_MODE:-auto}" in
     auto)
-      if command -v timeout >/dev/null 2>&1; then
-        "$(command -v timeout)" "$_seconds" "$@"
-      elif command -v gtimeout >/dev/null 2>&1; then
-        "$(command -v gtimeout)" "$_seconds" "$@"
+      if command -v timeout >/dev/null 2>&1 || command -v gtimeout >/dev/null 2>&1 || command -v perl >/dev/null 2>&1; then
+        host_timeout "$_seconds" "$@"
       else
         "$@"
       fi
@@ -435,22 +416,21 @@ selftest() {
   if probe_ok "$TMP/p_wrong"; then echo "selftest FAIL: probe wrong-value fixture passed"; st_fail=1; fi
   # A Windows host must not treat Git's /mnt/data as an NVMe scratch mount.
   mkdir -p "$TMP/mnt_data" "$TMP/vc/bin/Hostx64/x64"
-  expected_win="$TMP/build/preflight_cargo_target"
-  if command -v cygpath >/dev/null 2>&1; then expected_win=$(cygpath -w "$expected_win"); fi
-  [ "$(select_cargo_target_dir '' MINGW64_NT "$TMP" "$TMP" "$TMP/mnt_data")" = "$expected_win" ] || {
+  expected_win=$(host_path_native "$TMP/build/preflight_cargo_target" w)
+  [ "$(select_cargo_target_dir '' windows "$TMP" "$TMP" "$TMP/mnt_data")" = "$expected_win" ] || {
     echo "selftest FAIL: Windows Cargo target escaped worktree"; st_fail=1;
   }
-  [ "$(select_cargo_target_dir "$TMP/explicit" MINGW64_NT "$TMP" "$TMP" "$TMP/mnt_data")" = "$TMP/explicit" ] || {
+  [ "$(select_cargo_target_dir "$TMP/explicit" windows "$TMP" "$TMP" "$TMP/mnt_data")" = "$TMP/explicit" ] || {
     echo "selftest FAIL: explicit Cargo target overridden"; st_fail=1;
   }
   [ "$(SIMPLE_BOOTSTRAP_PREFLIGHT_CARGO_TARGET_DIR="$TMP/isolated" \
-    select_cargo_target_dir "$TMP/shared" Linux "$TMP" "$TMP" "$TMP/mnt_data")" = "$TMP/isolated" ] || {
+    select_cargo_target_dir "$TMP/shared" linux "$TMP" "$TMP" "$TMP/mnt_data")" = "$TMP/isolated" ] || {
     echo "selftest FAIL: isolated preflight Cargo target not selected"; st_fail=1;
   }
-  [ "$(select_cargo_target_dir '' Linux "$TMP" "$TMP" "$TMP/mnt_data")" = "$TMP/mnt_data/tmp/cargo-seed-rebuild" ] || {
+  [ "$(select_cargo_target_dir '' linux "$TMP" "$TMP" "$TMP/mnt_data")" = "$TMP/mnt_data/tmp/cargo-seed-rebuild" ] || {
     echo "selftest FAIL: Linux NVMe target changed"; st_fail=1;
   }
-  [ "$(select_cargo_target_dir '' Darwin "$TMP" "$TMP" "$TMP/missing_mnt")" = "$TMP/cargo-seed-rebuild" ] || {
+  [ "$(select_cargo_target_dir '' macos "$TMP" "$TMP" "$TMP/missing_mnt")" = "$TMP/cargo-seed-rebuild" ] || {
     echo "selftest FAIL: macOS Cargo fallback changed"; st_fail=1;
   }
   # msvc_linker_from_llvm: must-PASS via SIMPLE_LLVM_WIN_ROOT_23, must-FAIL
@@ -458,8 +438,7 @@ selftest() {
   mkdir -p "$TMP/llvm/bin"
   : > "$TMP/llvm/bin/lld-link.exe"
   chmod +x "$TMP/llvm/bin/lld-link.exe"
-  expected_linker="$TMP/llvm/bin/lld-link.exe"
-  if command -v cygpath >/dev/null 2>&1; then expected_linker=$(cygpath -w "$expected_linker"); fi
+  expected_linker=$(host_path_native "$TMP/llvm/bin/lld-link.exe" w)
   st_saved_llvm_root=${SIMPLE_LLVM_WIN_ROOT_23:-}
   st_saved_llvm_prefix=${LLVM_SYS_231_PREFIX:-}
   SIMPLE_LLVM_WIN_ROOT_23="$TMP/llvm"
@@ -483,12 +462,12 @@ selftest() {
   [ "$(effective_cargo_target x86_64-pc-windows-gnu "$st_rustc_info")" = x86_64-pc-windows-gnu ] || {
     echo "selftest FAIL: explicit Cargo target not respected"; st_fail=1;
   }
-  should_pin_msvc_linker MINGW64_NT x86_64-pc-windows-msvc || {
+  should_pin_msvc_linker windows x86_64-pc-windows-msvc || {
     echo "selftest FAIL: x64 MSVC linker route missed"; st_fail=1;
   }
-  if should_pin_msvc_linker MINGW64_NT x86_64-pc-windows-gnu ||
-     should_pin_msvc_linker MINGW64_NT aarch64-pc-windows-msvc ||
-     should_pin_msvc_linker Linux x86_64-pc-windows-msvc; then
+  if should_pin_msvc_linker windows x86_64-pc-windows-gnu ||
+     should_pin_msvc_linker windows aarch64-pc-windows-msvc ||
+     should_pin_msvc_linker linux x86_64-pc-windows-msvc; then
     echo "selftest FAIL: non-x64-MSVC linker route forced"; st_fail=1;
   fi
   [ "$(validated_linker_override "$TMP/llvm/bin/lld-link.exe" "$TMP")" = "$TMP/llvm/bin/lld-link.exe" ] || {

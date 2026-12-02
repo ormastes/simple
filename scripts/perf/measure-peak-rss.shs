@@ -21,6 +21,10 @@
 
 set -u
 
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+. "$REPO_ROOT/scripts/lib/host.shs"
+
 now_ms() {
     n=$(date +%s%N 2>/dev/null)
     case "$n" in
@@ -85,7 +89,10 @@ run_windows() {
     # Relative or POSIX paths become absolute Windows paths; a bare name
     # (shell builtin such as `true`) is left to the Windows PATH lookup.
     case "$exe" in
-        */*) exe=$(cygpath -wa "$exe") ;;
+        */*)
+            _exe_dir=$(CDPATH= cd -- "$(dirname -- "$exe")" && pwd)
+            exe=$(host_path_native "$_exe_dir/$(basename -- "$exe")" w) || fail_closed "host_path_native failed for $exe"
+            ;;
     esac
     shift
     args=""
@@ -94,7 +101,8 @@ run_windows() {
         args="$args \"$esc\""
     done
     out=$(mktemp) || fail_closed "mktemp failed"
-    PRSS_EXE="$exe" PRSS_ARGS="$args" PRSS_OUT="$(cygpath -w "$out")" powershell -NoProfile -NonInteractive -Command '
+    _prss_out_win=$(host_path_native "$out" w) || { rm -f "$out"; fail_closed "host_path_native failed for $out"; }
+    PRSS_EXE="$exe" PRSS_ARGS="$args" PRSS_OUT="$_prss_out_win" powershell -NoProfile -NonInteractive -Command '
 $ErrorActionPreference = "Stop"
 Add-Type -TypeDefinition @"
 using System; using System.Runtime.InteropServices;
@@ -130,9 +138,10 @@ measure() {
     shift
     [ "$#" -gt 0 ] || fail_closed "no command given"
     start=$(now_ms)
-    case "$(uname -s)" in
-        MINGW*|MSYS*|CYGWIN*) run_windows "$@" ;;
-        Darwin*) run_ps_sample_mac "$@" ;;
+    _mpr_os=$(host_os 2>/dev/null) || _mpr_os=unknown
+    case "$_mpr_os" in
+        windows) run_windows "$@" ;;
+        macos) run_ps_sample_mac "$@" ;;
         *)
             if [ -x /usr/bin/time ] && /usr/bin/time -v true >/dev/null 2>&1; then
                 run_gnu_time "$@"

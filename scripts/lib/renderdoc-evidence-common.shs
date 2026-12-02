@@ -2,6 +2,25 @@
 # Shared RenderDoc evidence helpers for original renderdoccmd capture and the
 # Simple in-application rt_renderdoc_* capture path.
 
+if ! command -v host_os >/dev/null 2>&1; then
+    _rdoc_self="${BASH_SOURCE:-$0}"
+    _rdoc_dir=$(CDPATH= cd -- "$(dirname -- "${_rdoc_self}")" 2>/dev/null && pwd) || _rdoc_dir=""
+    for _rdoc_cand in \
+        "${SIMPLE_HOST_SHS_PATH:-}" \
+        "${_rdoc_dir:+${_rdoc_dir}/host.shs}" \
+        "${RDOC_ROOT:-}/scripts/lib/host.shs" \
+        "${ROOT_DIR:-}/scripts/lib/host.shs" \
+        "${ROOT:-}/scripts/lib/host.shs" \
+        "${REPO_ROOT:-}/scripts/lib/host.shs" \
+        "./scripts/lib/host.shs"; do
+        if [ -n "${_rdoc_cand}" ] && [ -r "${_rdoc_cand}" ]; then
+            . "${_rdoc_cand}"
+            break
+        fi
+    done
+    unset _rdoc_self _rdoc_dir _rdoc_cand
+fi
+
 rdoc_repo_root() {
     if [ "${RDOC_ROOT:-}" != "" ]; then
         printf '%s\n' "$RDOC_ROOT"
@@ -16,7 +35,8 @@ rdoc_find_renderdoc_home() {
         return 0
     fi
     root="$1"
-    if [ "$(uname -s 2>/dev/null || echo unknown)" = "Linux" ] &&
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    if [ "$_rdoc_os" = "linux" ] &&
         [ -x "$root/build/tools/renderdoc-linux-vulkan-only/bin/renderdoccmd" ]; then
         printf '%s\n' "$root/build/tools/renderdoc-linux-vulkan-only"
         return 0
@@ -44,8 +64,8 @@ rdoc_find_renderdoc_home() {
     done
     if command -v renderdoccmd >/dev/null 2>&1; then
         renderdoc_cmd_path="$(command -v renderdoccmd)"
-        if command -v readlink >/dev/null 2>&1; then
-            renderdoc_cmd_path="$(readlink -f "$renderdoc_cmd_path" 2>/dev/null || printf '%s\n' "$renderdoc_cmd_path")"
+        if _rdoc_rl=$(host_readlink_f "$renderdoc_cmd_path" 2>/dev/null); then
+            renderdoc_cmd_path="$_rdoc_rl"
         fi
         dirname -- "$(dirname -- "$renderdoc_cmd_path")"
         return 0
@@ -76,12 +96,12 @@ rdoc_missing_renderdoc_reason() {
 }
 
 rdoc_install_hint() {
-    uname_s="$(uname -s 2>/dev/null || echo unknown)"
-    case "$uname_s" in
-        Darwin)
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    case "$_rdoc_os" in
+        macos)
             printf '%s\n' "Homebrew installs Vulkan/MoltenVK but does not currently provide a RenderDoc formula or cask on this host. Use a project-approved macOS RenderDoc.app/fork or unpacked tree containing renderdoccmd, then set RDOC_HOME."
             ;;
-        Linux)
+        linux)
             printf '%s\n' "Install RenderDoc from the distro package, vendor package, or official AppImage/tree, then set RDOC_HOME if renderdoccmd is not on the standard search path."
             ;;
         *)
@@ -91,8 +111,8 @@ rdoc_install_hint() {
 }
 
 rdoc_macos_homebrew_package_status() {
-    uname_s="$(uname -s 2>/dev/null || echo unknown)"
-    if [ "$uname_s" != "Darwin" ]; then
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    if [ "$_rdoc_os" != "macos" ]; then
         printf '%s\n' "not-applicable"
         return 0
     fi
@@ -112,8 +132,8 @@ rdoc_macos_homebrew_package_status() {
 }
 
 rdoc_macos_upstream_support_status() {
-    uname_s="$(uname -s 2>/dev/null || echo unknown)"
-    if [ "$uname_s" = "Darwin" ]; then
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    if [ "$_rdoc_os" = "macos" ]; then
         printf '%s\n' "upstream-official-builds-list-windows-linux-android-not-macos"
     else
         printf '%s\n' "not-applicable"
@@ -233,20 +253,7 @@ rdoc_prepare_output_dir() {
 }
 
 rdoc_sha256_file() {
-    sha_file="$1"
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha_output="$(sha256sum "$sha_file")" || return 1
-    elif command -v shasum >/dev/null 2>&1; then
-        sha_output="$(shasum -a 256 "$sha_file")" || return 1
-    else
-        return 1
-    fi
-    sha_digest="${sha_output%% *}"
-    case "$sha_digest" in
-        *[!0-9a-f]*|'') return 1 ;;
-    esac
-    [ "${#sha_digest}" -eq 64 ] || return 1
-    printf '%s\n' "$sha_digest"
+    host_sha256_file "$1"
 }
 
 rdoc_write_unavailable_capture() {
@@ -273,7 +280,8 @@ _rdoc_browser_gpu_flags() {
     is_electron="$1"
     in_process_gpu_flag="$2"
     extra_flags="$3"
-    if [ "$(uname -s 2>/dev/null || echo unknown)" = "Darwin" ] && [ "${RDOC_FORCE_ANGLE_VULKAN:-0}" != "1" ]; then
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    if [ "$_rdoc_os" = "macos" ] && [ "${RDOC_FORCE_ANGLE_VULKAN:-0}" != "1" ]; then
         printf '%s\n' "--no-sandbox --disable-gpu-sandbox --disable-dev-shm-usage --use-angle=metal --enable-gpu-rasterization$in_process_gpu_flag$extra_flags"
     elif [ "$is_electron" = "1" ]; then
         printf '%s\n' "--no-sandbox --disable-gpu-sandbox --disable-dev-shm-usage --ozone-platform=x11 --enable-features=Vulkan --use-angle=vulkan$in_process_gpu_flag$extra_flags"
@@ -937,16 +945,18 @@ rdoc_emit_simple_runtime_metadata() {
 
 rdoc_resolve_simple_interpreter() {
     root="$1"
-    case "$(uname -s):$(uname -m)" in
-        Linux:x86_64) set -- "$root/bin/release/x86_64-unknown-linux-gnu/simple" ;;
-        Linux:aarch64|Linux:arm64) set -- "$root/bin/release/aarch64-unknown-linux-gnu/simple" ;;
-        Linux:riscv64) set -- "$root/bin/release/riscv64-unknown-linux-gnu/simple" ;;
-        FreeBSD:x86_64) set -- "$root/bin/release/x86_64-unknown-freebsd/simple" ;;
-        FreeBSD:aarch64|FreeBSD:arm64) set -- "$root/bin/release/aarch64-unknown-freebsd/simple" ;;
-        Darwin:arm64|Darwin:aarch64) set -- "$root/bin/release/aarch64-apple-darwin/simple" "$root/bin/release/aarch64-apple-darwin-macho/simple" ;;
-        Darwin:x86_64) set -- "$root/bin/release/x86_64-apple-darwin/simple" "$root/bin/release/x86_64-apple-darwin-macho/simple" ;;
-        MINGW*:x86_64|MSYS*:x86_64|CYGWIN*:x86_64) set -- "$root/bin/release/x86_64-pc-windows-msvc/simple.exe" "$root/bin/release/x86_64-pc-windows-gnu/simple.exe" ;;
-        MINGW*:aarch64|MSYS*:aarch64|CYGWIN*:aarch64|MINGW*:arm64|MSYS*:arm64|CYGWIN*:arm64) set -- "$root/bin/release/aarch64-pc-windows-msvc/simple.exe" "$root/bin/release/aarch64-pc-windows-gnu/simple.exe" ;;
+    _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
+    _rdoc_arch=$(host_arch 2>/dev/null) || _rdoc_arch=unknown
+    case "$_rdoc_os:$_rdoc_arch" in
+        linux:x86_64) set -- "$root/bin/release/x86_64-unknown-linux-gnu/simple" ;;
+        linux:aarch64) set -- "$root/bin/release/aarch64-unknown-linux-gnu/simple" ;;
+        linux:riscv64) set -- "$root/bin/release/riscv64-unknown-linux-gnu/simple" ;;
+        freebsd:x86_64) set -- "$root/bin/release/x86_64-unknown-freebsd/simple" ;;
+        freebsd:aarch64) set -- "$root/bin/release/aarch64-unknown-freebsd/simple" ;;
+        macos:aarch64) set -- "$root/bin/release/aarch64-apple-darwin/simple" "$root/bin/release/aarch64-apple-darwin-macho/simple" ;;
+        macos:x86_64) set -- "$root/bin/release/x86_64-apple-darwin/simple" "$root/bin/release/x86_64-apple-darwin-macho/simple" ;;
+        windows:x86_64) set -- "$root/bin/release/x86_64-pc-windows-msvc/simple.exe" "$root/bin/release/x86_64-pc-windows-gnu/simple.exe" ;;
+        windows:aarch64) set -- "$root/bin/release/aarch64-pc-windows-msvc/simple.exe" "$root/bin/release/aarch64-pc-windows-gnu/simple.exe" ;;
         *) return 1 ;;
     esac
     for release_bin in "$@"; do
@@ -1278,8 +1288,9 @@ rdoc_capture_html() {
         # Linux default: layer-only capture triggered over target control.
         # RDOC_CHROME_TARGET_CONTROL=0 keeps the renderdoccmd "display" path;
         # =1 makes a missing client a typed failure instead of a fallback.
+        _rdoc_os=$(host_os 2>/dev/null) || _rdoc_os=unknown
         if [ "${RDOC_CHROME_TARGET_CONTROL:-auto}" != "0" ] &&
-            [ "$(uname -s 2>/dev/null || echo unknown)" = "Linux" ]; then
+            [ "$_rdoc_os" = "linux" ]; then
             if tc_client_bin="$(rdoc_chrome_target_control_client "$root" "$renderdoc_home")"; then
                 chrome_display_mode="layer-target-control"
                 echo "rdoc_chrome_target_control_client=$tc_client_bin" | tee -a "$env_path"
@@ -1539,11 +1550,12 @@ rdoc_capture_electron_html() {
     export VK_INSTANCE_LAYERS=VK_LAYER_RENDERDOC_Capture
     export ENABLE_VULKAN_RENDERDOC_CAPTURE=1
     electron_display_mode="display"
+    _rdoc_electron_os=$(host_os 2>/dev/null) || _rdoc_electron_os=unknown
     if [ "${RDOC_ELECTRON_GPU_AUTOCAPTURE:-0}" = "1" ] && [ "${DISPLAY:-}" != "" ]; then
         electron_display_mode="gpu-autocapture"
     elif [ "${RDOC_ELECTRON_GPU_LAUNCHER:-0}" = "1" ] && [ "${DISPLAY:-}" != "" ]; then
         electron_display_mode="gpu-launcher"
-    elif [ "$(uname -s 2>/dev/null || echo unknown)" = "Linux" ] &&
+    elif [ "$_rdoc_electron_os" = "linux" ] &&
         [ "${DISPLAY:-}" != "" ] &&
         [ "$capture_script" = "$root/tools/electron-live-bitmap/renderdoc_display_html.js" ]; then
         electron_display_mode="gpu-autocapture"
