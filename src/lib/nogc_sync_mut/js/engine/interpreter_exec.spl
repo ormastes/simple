@@ -11,6 +11,7 @@ use std.js.types.ast_types.SwitchCase
 use std.js.engine.interpreter_types.{JS_MAX_NESTING, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.bytecode_tier.{js_compile_script}
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, _js_is_polyfilled_builtin}
 
@@ -62,16 +63,27 @@ impl JsInterpreter:
         # A script that ended in Err may have skipped frame pops and nesting
         # decrements; each script starts from an empty stack.
         self.call_stack = []
+        self.bc_reg_top = 0
+        self.bc_stack_top = 0
+        self.bc_call_args_top = 0
         self.js_nesting = 0
         var result = JsValue.Undefined
-        var i = 0
-        val len = program.len()
-        while i < len:
-            val stmt = program[i]
-            result = self.exec_statement(stmt, self.global_env)?
-            if self.control_return or self.control_thrown:
-                break
-            i = i + 1
+        var compiled_ran = false
+        if self.bytecode.enabled:
+            match js_compile_script(program):
+                Some(script_code):
+                    compiled_ran = true
+                    result = self._bytecode_run_script(script_code)?
+                None: pass_dn
+        if not compiled_ran:
+            var i = 0
+            val len = program.len()
+            while i < len:
+                val stmt = program[i]
+                result = self.exec_statement(stmt, self.global_env)?
+                if self.control_return or self.control_thrown:
+                    break
+                i = i + 1
         # eval_expression returns Err at the limit and `?` carries it here; this
         # catches a native helper that dropped that Err. A stopped script is
         # an error, never a successful run.

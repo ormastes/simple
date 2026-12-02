@@ -1,0 +1,104 @@
+# Regression spec for TODO 571: per-call RSS and EnvironmentStack growth
+# must stay bounded across 600,000+ JS function calls, and >900,000 non-closure
+# calls must complete under the default script execution step budget.
+
+use std.spec.*
+use std.io_runtime.{file_read}
+use std.js.engine.js_error.{JsLogger, LogLevel}
+use std.js.engine.parser.{JsParser}
+use std.js.engine.interpreter_types.{js_to_string}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter_exec.*
+
+fn read_vm_rss_kb() -> i64:
+    val status = file_read("/proc/self/status")
+    for line in status.split("\n"):
+        if line.starts_with("VmRSS:"):
+            val rest = line.slice(6, line.byte_len()).trim()
+            val parts = rest.split(" ")
+            if parts.len() > 0:
+                return parts[0].parse_int() ?? -1
+    -1
+
+describe "JS engine per-call RSS and frame bounds":
+    it "keeps VmRSS and frame count bounded across 600,000+ bytecode calls":
+        val logger = JsLogger.new("js-call-rss-spec", LogLevel.Error)
+        val interp = JsInterpreter.new(logger)
+        var cache = interp.bytecode
+        cache.enabled = true
+        interp.bytecode = cache
+        interp.execution_step_budget = 500000000
+
+        val setup_res = JsParser.new("function g(a) { return a; } function run100k() { var i = 0; while (i < 100000) { g(i); i = i + 1; } return i; }", logger).parse_program()
+        var setup_ok = false
+        if val Ok(setup_stmts) = setup_res:
+            if interp.execute(setup_stmts).is_ok():
+                setup_ok = true
+        expect(setup_ok).to_equal(true)
+
+        val step_res = JsParser.new("run100k();", logger).parse_program()
+        var step_ok = false
+        var frames_after = -1
+        var rss_after_100k = -1
+        var rss_after_600k = -1
+        if val Ok(step_stmts) = step_res:
+            var round = 1
+            var all_ok = true
+            while round <= 6:
+                if interp.execute(step_stmts).is_err():
+                    all_ok = false
+                if round == 1:
+                    rss_after_100k = read_vm_rss_kb()
+                if round == 6:
+                    rss_after_600k = read_vm_rss_kb()
+                round = round + 1
+            step_ok = all_ok
+            frames_after = interp.env_stack.frames.len()
+
+        expect(step_ok).to_equal(true)
+        expect(frames_after).to_equal(1)
+        expect(rss_after_100k > 0).to_equal(true)
+        expect(rss_after_600k > 0).to_equal(true)
+        val steady_delta_kb = rss_after_600k - rss_after_100k
+        expect(steady_delta_kb).to_be_less_than(16384)
+
+    it "pools and bounds tree-walker frames across repeated calls":
+        val logger = JsLogger.new("js-call-rss-tw-spec", LogLevel.Error)
+        val interp = JsInterpreter.new(logger)
+        var cache = interp.bytecode
+        cache.enabled = false
+        interp.bytecode = cache
+        val before = interp.env_stack.frames.len()
+
+        val prog = JsParser.new("function add1(x) { var t = x + 1; return t; } var s = 0; for (var i = 0; i < 2000; i++) { s = s + add1(i); } var r = '' + s;", logger).parse_program()
+        var ok = false
+        if val Ok(stmts) = prog:
+            if interp.execute(stmts).is_ok():
+                ok = true
+        expect(ok).to_equal(true)
+        expect(interp.env_stack.frames.len()).to_equal(before)
+        expect(interp.env_stack.free_frames.len() <= 4096).to_equal(true)
+        var r_text = ""
+        if val Some(v) = interp.lookup_global_value("r"):
+            r_text = js_to_string(v)
+        expect(r_text).to_equal("2001000")
+
+    it "completes 180,000 non-closure calls under a 2,000,000-step budget":
+        val logger = JsLogger.new("js-call-rss-budget-spec", LogLevel.Error)
+        val interp = JsInterpreter.new(logger)
+        var cache = interp.bytecode
+        cache.enabled = true
+        interp.bytecode = cache
+        interp.execution_step_budget = 2000000
+
+        val src = "function f(a) { return a; } function run() { var n = 0; while (n < 180000) { f(n); n = n + 1; } return n; } var r = '' + run();"
+        val prog = JsParser.new(src, logger).parse_program()
+        var out = ""
+        if val Ok(stmts) = prog:
+            match interp.execute(stmts):
+                Ok(_):
+                    if val Some(v) = interp.lookup_global_value("r"):
+                        out = js_to_string(v)
+                Err(e):
+                    out = "ERR: {e.message}"
+        expect(out).to_equal("180000")

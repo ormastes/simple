@@ -10,6 +10,25 @@ use std.js.engine.interpreter_types.{js_to_string}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_exec.*
 
+fn run_js_budget_bc(source: text, budget: i64) -> text:
+    val logger = JsLogger.new("js-step-budget-spec", LogLevel.Error)
+    val parser = JsParser.new(source, logger)
+    match parser.parse_program():
+        Ok(statements):
+            val interpreter = JsInterpreter.new(logger)
+            var cache = interpreter.bytecode
+            cache.enabled = true
+            interpreter.bytecode = cache
+            if budget > 0:
+                interpreter.execution_step_budget = budget
+            match interpreter.execute(statements):
+                Ok(_):
+                    match interpreter.lookup_global_value("r"):
+                        Some(v): js_to_string(v)
+                        None: "<no r>"
+                Err(error): "ERR: {error.message}"
+        Err(error): "PARSE-ERR: {error.message}"
+
 # Run `source` with the default budget (`budget` <= 0) or a small one, and
 # return global `r` as text.
 fn run_js_budget(source: text, budget: i64) -> text:
@@ -122,9 +141,11 @@ describe "JS execution step watchdog":
             budget = budget + 1
         expect(bad).to_equal("")
 
-    it "charges a released scope too, so empty calls cannot outgrow the budget":
-        # The call keeps no frame, yet process memory grows per call.
-        expect(run_js_two("function f() { } var n = 0; while (true) { f(); n = n + 1; }", "var r = '' + (n > 1000 && n < 5000);", 100000)).to_equal("ERR true")
+    it "stops unbounded empty call loops at the execution step limit without charging released scopes":
+        expect(run_js_two("function f() { } var n = 0; while (true) { f(); n = n + 1; }", "var r = '' + (n > 5000);", 100000)).to_equal("ERR true")
+        # At 20 steps per retained scope, 2,000,000 steps would stop well below 100,000 calls;
+        # released frames do not pay JS_SCOPE_STEP_COST, so 180,000 calls complete cleanly.
+        expect(run_js_budget_bc("function f() { } var n = 0; while (n < 180000) { f(); n = n + 1; } var r = String(n);", 2000000)).to_equal("180000")
 
     it "charges each retained scope so calls cannot outgrow the budget":
         # Each call returns a closure, so its frame stays: 100,000 steps at 20

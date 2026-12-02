@@ -3,8 +3,8 @@
 use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrowserResult, JsBrowserError, js_nan, js_infinity, js_neg_infinity, is_nan}
 use std.js.types.js_types.JsValue
 use std.js.types.ast_types.JsExpression
-use std.nogc_sync_mut.js.engine.bytecode_tier.{js_compile_function, js_bc_coroutine_body, JS_BC_WIDTH, JS_BC_LOADK, JS_BC_MOVE, JS_BC_EVAL, JS_BC_BIN, JS_BC_JMP, JS_BC_JMPF, JS_BC_JMPT, JS_BC_CALL, JS_BC_RET, JS_BC_UN, JS_BC_GETM, JS_BC_CALLM, JS_BC_SETM, JS_BC_GETI, JS_BC_SETG, JS_BC_FAST_NONE, JS_BC_FAST_ADD, JS_BC_FAST_SUB, JS_BC_FAST_MUL, JS_BC_FAST_LT, JS_BC_FAST_LE, JS_BC_FAST_GT}
-use std.js.engine.interpreter_types.{is_truthy, JS_SCOPE_STEP_COST, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, JS_UNIT_DIRECT_BYTES, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
+use std.nogc_sync_mut.js.engine.bytecode_tier.{JsCode, js_compile_function, js_compile_function_mode, js_compile_script, js_bc_coroutine_body, JS_BC_WIDTH, JS_BC_LOADK, JS_BC_MOVE, JS_BC_EVAL, JS_BC_BIN, JS_BC_JMP, JS_BC_JMPF, JS_BC_JMPT, JS_BC_CALL, JS_BC_RET, JS_BC_UN, JS_BC_GETM, JS_BC_CALLM, JS_BC_SETM, JS_BC_GETI, JS_BC_SETG, JS_BC_FAST_NONE, JS_BC_FAST_ADD, JS_BC_FAST_SUB, JS_BC_FAST_MUL, JS_BC_FAST_LT, JS_BC_FAST_LE, JS_BC_FAST_GT, JS_BC_FAST_GE, JS_BC_ADD_K, JS_BC_SUB_K, JS_BC_LT_JMPF, JS_BC_LT_K_JMPF, JS_BC_STEP_LOCAL, JS_BC_GETG, JS_BC_PUTG, JS_BC_DECLG, JS_BC_NEW_CELL, JS_BC_GETCELL, JS_BC_SETCELL, JS_BC_GETUP, JS_BC_SETUP, JS_BC_CLOSURE, JS_BC_THIS, JS_BC_ARGUMENTS, JS_BC_THROW, JS_BC_FINALLY_END, JS_BC_NEW, JS_BC_SETI, JS_BC_ARRAY, JS_BC_OBJ, JS_BC_OBJ_PROP, JS_BC_TEMPLATE, JS_BC_INSTANCEOF, JS_BC_IN, JS_BC_DELETE, JS_BC_CALLI, JS_BC_TAG_VAL, JS_BC_TAG_NUM, JS_BC_TAG_BOOL, JS_BC_TAG_UNDEF, JS_BC_TAG_NULL, JS_BC_TAG_INT, JS_BC_TAG_CELL_OFFSET, JS_BC_FAST_DIV, JS_BC_FAST_MOD, JS_BC_FAST_EQ3, JS_BC_FAST_NE3, JS_BC_FAST_EQ2, JS_BC_FAST_NE2, JS_BC_FAST_BAND, JS_BC_FAST_BOR, JS_BC_FAST_BXOR, JS_BC_FAST_SHL, JS_BC_FAST_SHR, JS_BC_FAST_USHR, JS_BC_CMP_LT, JS_BC_CMP_LE, JS_BC_CMP_GT, JS_BC_CMP_GE, JS_BC_CMP_EQ3, JS_BC_CMP_NE3, JS_BC_UN_OTHER, JS_BC_UN_NOT, JS_BC_UN_NEG, JS_BC_UN_POS, JS_BC_UN_TYPEOF, JS_BC_UN_BITNOT}
+use std.js.engine.interpreter_types.{is_truthy, JS_SCOPE_STEP_COST, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, JS_UNIT_DIRECT_BYTES, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val, js_remainder, js_to_int32, js_to_uint32}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
@@ -32,6 +32,97 @@ fn _group_text(g: JsValue) -> text:
     match g:
         JsValue.String(v): v
         _: ""
+
+val _BC_EMPTY_JS_VALUES: [JsValue] = []
+val _BC_UNDEF: JsValue = JsValue.Undefined
+
+fn _bc_is_host_name(name: text) -> bool:
+    (name == "window" or name == "self" or name == "document" or name == "location"
+        or name == "navigator" or name == "chrome" or name == "sessionStorage"
+        or name == "localStorage")
+
+fn _bc_computed_key(key_val: JsValue) -> text:
+    match key_val:
+        JsValue.Number(n): "{f64_to_i64(n)}"
+        _: js_to_string(key_val)
+
+fn _bc_is_safe_int_val(n: f64) -> bool:
+    if not (n >= -2251799813685248.0 and n <= 2251799813685248.0):
+        return false
+    val iv = n.to_i64()
+    if iv.to_f64() != n:
+        return false
+    if iv == 0 and (1.0 / n) < 0.0:
+        return false
+    true
+
+fn _bc_is_truthy(r_tags: [i64], r_nums: [f64], r_ints: [i64], r_vals: [JsValue], idx: i64) -> bool:
+    val t = r_tags[idx]
+    if t == JS_BC_TAG_INT or t == JS_BC_TAG_BOOL:
+        return r_ints[idx] != 0
+    if t == JS_BC_TAG_NUM:
+        val n = r_nums[idx]
+        return n != 0.0 and n == n
+    if t == JS_BC_TAG_UNDEF or t == JS_BC_TAG_NULL:
+        return false
+    is_truthy(r_vals[idx])
+
+fn _bc_box(r_tags: [i64], r_nums: [f64], r_ints: [i64], r_vals: [JsValue], idx: i64) -> JsValue:
+    val t = r_tags[idx]
+    if t == JS_BC_TAG_INT:
+        return JsValue.Number(v: r_ints[idx].to_f64())
+    if t == JS_BC_TAG_NUM:
+        return JsValue.Number(v: r_nums[idx])
+    if t == JS_BC_TAG_BOOL:
+        return JsValue.Boolean(v: r_ints[idx] != 0)
+    if t == JS_BC_TAG_UNDEF:
+        return JsValue.Undefined
+    if t == JS_BC_TAG_NULL:
+        return JsValue.Null
+    r_vals[idx]
+
+fn _bc_unbox(r_tags: [i64], r_nums: [f64], r_ints: [i64], r_vals: [JsValue], idx: i64, v: JsValue):
+    match v:
+        JsValue.Number(n):
+            if n >= -2251799813685248.0 and n <= 2251799813685248.0:
+                val iv = n.to_i64()
+                if iv.to_f64() == n and (iv != 0 or (1.0 / n) > 0.0):
+                    r_tags[idx] = JS_BC_TAG_INT
+                    r_ints[idx] = iv
+                else:
+                    r_tags[idx] = JS_BC_TAG_NUM
+                    r_nums[idx] = n
+            else:
+                r_tags[idx] = JS_BC_TAG_NUM
+                r_nums[idx] = n
+        JsValue.Boolean(b):
+            r_tags[idx] = JS_BC_TAG_BOOL
+            r_ints[idx] = if b: 1 else: 0
+        JsValue.Undefined:
+            r_tags[idx] = JS_BC_TAG_UNDEF
+        JsValue.Null:
+            r_tags[idx] = JS_BC_TAG_NULL
+        _:
+            r_tags[idx] = JS_BC_TAG_VAL
+            r_vals[idx] = v
+
+fn _bc_copy_reg(r_tags: [i64], r_nums: [f64], r_ints: [i64], r_vals: [JsValue], dst: i64, src: i64):
+    val t = r_tags[src]
+    r_tags[dst] = t
+    if t == JS_BC_TAG_INT or t == JS_BC_TAG_BOOL:
+        r_ints[dst] = r_ints[src]
+    elif t == JS_BC_TAG_VAL:
+        r_vals[dst] = r_vals[src]
+    elif t == JS_BC_TAG_NUM:
+        r_nums[dst] = r_nums[src]
+
+fn _bc_cmp_op_name(cmp: i64) -> text:
+    if cmp == JS_BC_CMP_LT: return "<"
+    if cmp == JS_BC_CMP_LE: return "<="
+    if cmp == JS_BC_CMP_GT: return ">"
+    if cmp == JS_BC_CMP_GE: return ">="
+    if cmp == JS_BC_CMP_EQ3: return "==="
+    "!=="
 
 # Value of a decimal digit character, or -1 (the family-mapped
 # `_digit_val` takes a code point, not a one-char text).
@@ -685,7 +776,7 @@ impl JsInterpreter:
             return self._nest_out(Ok(JsValue.Undefined), JS_REENTRY_WEIGHT)
         val code_index = self._bytecode_index(fn_id)
         if code_index >= 0:
-            return self._nest_out(self._bytecode_run(code_index, arg_vals), JS_REENTRY_WEIGHT)
+            return self._nest_out(self._bytecode_run_entry(code_index, fn_id, arg_vals, this_val, false), JS_REENTRY_WEIGHT)
         val js_fn = self.functions[fn_id]
         if js_fn.closure_env < 0 and js_fn.body.len() == 0:
             # A native reached through call/apply/bind or a host callback
@@ -738,15 +829,16 @@ impl JsInterpreter:
         self._nest_out(Ok(result), JS_REENTRY_WEIGHT)
 
     # Reclaim uncaptured trailing frames from `fn_env` on (`env_captured`).
+    # Retained closure frames still charge JS_SCOPE_STEP_COST; released
+    # pooled frames do not, keeping non-closure call budgets bounded by steps.
     me _release_call_frames(fn_env: i64):
         if fn_env < 1 or fn_env >= self.env_stack.next_id:
             return
-        # Settle the step charge first: a released scope still costs
-        # JS_SCOPE_STEP_COST, because process memory grows per call even
-        # with its frames given back (seed f43f68c218e).
-        self._charge_new_scopes()
         self.env_stack.release_from(fn_env)
-        self.execution_env_seen = self.env_stack.next_id
+        if self.env_stack.next_id > fn_env:
+            self._charge_new_scopes()
+        else:
+            self.execution_env_seen = self.env_stack.next_id
 
     # Charge JS_SCOPE_STEP_COST steps for each frame created since the last
     # charge.
@@ -756,10 +848,61 @@ impl JsInterpreter:
             self.execution_steps_remaining = self.execution_steps_remaining - (env_count - self.execution_env_seen) * JS_SCOPE_STEP_COST
         self.execution_env_seen = env_count
 
-    # Index of the bytecode for `fn_id`, compiled on first use, or -1 when the
-    # function stays on the tree-walker. Only a plain function that closes
-    # over the global scope is compiled: its locals then live in registers
-    # and nothing else can name them.
+    me _ensure_bc_regs(needed: i64):
+        while self.bc_reg_tags.len() < needed:
+            self.bc_reg_tags.push(JS_BC_TAG_UNDEF)
+            self.bc_reg_nums.push(0.0)
+            self.bc_reg_ints.push(0)
+            self.bc_reg_vals.push(_BC_UNDEF)
+
+    me _ensure_bc_stack(sp_abs: i64):
+        while self.bc_stack_code.len() <= sp_abs:
+            self.bc_stack_code.push(0)
+            self.bc_stack_fn.push(-1)
+            self.bc_stack_pc.push(0)
+            self.bc_stack_base.push(0)
+            self.bc_stack_ret.push(0)
+            self.bc_stack_new.push(false)
+            self.bc_stack_this_v.push(_BC_UNDEF)
+            self.bc_stack_arg_start.push(0)
+            self.bc_stack_arg_count.push(0)
+            self.bc_stack_args_made.push(false)
+            self.bc_stack_args_obj.push(_BC_UNDEF)
+
+    me _bc_alloc_cell(tag: i64, num: f64, int_v: i64, val_v: JsValue) -> i64:
+        val cid = self.bc_cell_tags.len()
+        self.bc_cell_tags.push(tag)
+        self.bc_cell_nums.push(num)
+        self.bc_cell_ints.push(int_v)
+        self.bc_cell_vals.push(val_v)
+        cid
+
+    me _bc_ensure_fn_meta(fn_id: i64):
+        while self.bc_fn_cell_start.len() <= fn_id:
+            self.bc_fn_cell_start.push(-1)
+            self.bc_fn_cell_count.push(0)
+            self.bc_fn_lex_this.push(_BC_UNDEF)
+            self.bc_fn_has_lex_this.push(false)
+
+    me _bc_is_bound_fn(fn_id: i64) -> bool:
+        var i = 0
+        val n = self.bound_function_ids.len()
+        while i < n:
+            if self.bound_function_ids[i] == fn_id:
+                return true
+            i = i + 1
+        false
+
+    me _register_bc_code(code: JsCode) -> i64:
+        var sub_indices: [i64] = []
+        var i = 0
+        while i < code.sub_codes.len():
+            sub_indices.push(self._register_bc_code(code.sub_codes[i]))
+            i = i + 1
+        var mut_code = code
+        mut_code.sub_code_indices = sub_indices
+        self.bytecode.add_code(mut_code)
+
     me _bytecode_index(fn_id: i64) -> i64:
         if not self.bytecode.enabled or fn_id < 0 or fn_id >= self.functions.len():
             return -1
@@ -770,15 +913,13 @@ impl JsInterpreter:
             return -1
         val js_fn = self.functions[fn_id]
         var index = -1
-        if js_fn.closure_env == self.global_env and not js_fn.is_arrow and js_fn.body.len() > 0 and self._class_parent_fn(fn_id) < 0 and not js_bc_coroutine_body(js_fn.body):
-            match js_compile_function(js_fn.params, js_fn.body):
-                Some(code): index = self.bytecode.add_code(code)
+        if js_fn.closure_env == self.global_env and self._lookup_native_id(fn_id) == 0 and self._class_parent_fn(fn_id) < 0 and not js_bc_coroutine_body(js_fn.body):
+            match js_compile_function_mode(js_fn.params, js_fn.body, js_fn.is_arrow):
+                Some(code): index = self._register_bc_code(code)
                 None: pass_dn
         self.bytecode.set_state(fn_id, if index >= 0: index + 2 else: 1)
         index
 
-    # Evaluate an expression that names no local. A plain name bound by the
-    # script is read directly; everything else goes to the tree-walker.
     me _bytecode_global(expr: JsExpression, scope: i64) -> JsBrowserResult<JsValue>:
         match expr:
             JsExpression.Identifier(name):
@@ -788,157 +929,1437 @@ impl JsInterpreter:
             _: pass_dn
         self.eval_expression(expr, scope)
 
-    # Run compiled code. Every instruction costs one watchdog step. Values
-    # that are not two numbers go through the tree-walker's own helpers, so
-    # coercion and builtin dispatch are the same in both tiers.
+    me _bytecode_run_script(code: JsCode) -> JsBrowserResult<JsValue>:
+        val code_idx = self._register_bc_code(code)
+        self._bytecode_run_entry(code_idx, -1, _BC_EMPTY_JS_VALUES, JsValue.Undefined, false)
+
     me _bytecode_run(code_index: i64, arg_vals: [JsValue]) -> JsBrowserResult<JsValue>:
-        val code = self.bytecode.codes[code_index]
-        val ops = code.ops
+        self._bytecode_run_entry(code_index, -1, arg_vals, JsValue.Undefined, false)
+
+    me _bytecode_run_with_this(code_index: i64, fn_id: i64, arg_vals: [JsValue], this_val: JsValue) -> JsBrowserResult<JsValue>:
+        self._bytecode_run_entry(code_index, fn_id, arg_vals, this_val, false)
+
+    me _bytecode_run_entry(entry_code_idx: i64, entry_fn_id: i64, arg_vals: [JsValue], entry_this: JsValue, entry_is_new: bool) -> JsBrowserResult<JsValue>:
         val global_scope = self.global_env
-        var regs: [JsValue] = []
+        val saved_top = self.bc_reg_top
+        val saved_sp = self.bc_stack_top
+        val saved_args_top = self.bc_call_args_top
+        val saved_nesting = self.js_nesting
+        var steps = self.execution_steps_remaining
+
+        var sp: i64 = 0
+        var code_idx = entry_code_idx
+        var fn_id = entry_fn_id
+        var code = self.bytecode.codes[code_idx]
+        var ops = code.ops
+        var const_tags = code.const_tags
+        var const_nums = code.const_nums
+        var const_ints = code.const_ints
+        var consts = code.consts
+        var names = code.names
+        var exprs = code.exprs
+        var sub_indices = code.sub_code_indices
+        var base = saved_top
+        var need_top = base + code.register_count
+        if self.bc_reg_tags.len() < 4096:
+            self._ensure_bc_regs(4096)
+        if self.bc_stack_code.len() < 256:
+            self._ensure_bc_stack(256)
+        if need_top + 16 > self.bc_reg_tags.len():
+            self._ensure_bc_regs(need_top + 1024)
+        self.bc_reg_top = need_top
+        var r_tags = self.bc_reg_tags
+        var r_nums = self.bc_reg_nums
+        var r_ints = self.bc_reg_ints
+        var r_vals = self.bc_reg_vals
+
+        val pc_count = code.param_count
+        val argc0 = arg_vals.len()
         var ri = 0
-        while ri < code.register_count:
-            if ri < code.param_count and ri < arg_vals.len():
-                regs.push(arg_vals[ri])
+        while ri < pc_count:
+            if ri < argc0:
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ri, arg_vals[ri])
             else:
-                regs.push(JsValue.Undefined)
+                r_tags[base + ri] = JS_BC_TAG_UNDEF
             ri = ri + 1
+        while ri < code.register_count:
+            r_tags[base + ri] = JS_BC_TAG_UNDEF
+            ri = ri + 1
+
+        var frame_arg_start = saved_args_top
+        var frame_arg_count = argc0
+        if code.args_cache_reg >= 0:
+            while self.bc_call_args_vals.len() < saved_args_top + argc0:
+                self.bc_call_args_vals.push(_BC_UNDEF)
+            var ai = 0
+            while ai < argc0:
+                self.bc_call_args_vals[saved_args_top + ai] = arg_vals[ai]
+                ai = ai + 1
+            self.bc_call_args_top = saved_args_top + argc0
+
+        var frame_this = entry_this
+        if code.is_arrow and fn_id >= 0 and fn_id < self.bc_fn_has_lex_this.len() and self.bc_fn_has_lex_this[fn_id]:
+            frame_this = self.bc_fn_lex_this[fn_id]
+        var frame_is_new = entry_is_new
+        var frame_args_made = false
+        var frame_args_obj = _BC_UNDEF
+        var up_start = if fn_id >= 0 and fn_id < self.bc_fn_cell_start.len(): self.bc_fn_cell_start[fn_id] else: -1
         var pc = 0
+
+        var vm_throwing = false
+        var thrown_val = _BC_UNDEF
+        var throw_pc = 0
+        var exclude_try = -1
+        var allow_post_call_store = false
+
         while true:
-            self.execution_steps_remaining = self.execution_steps_remaining - 1
-            if self.execution_steps_remaining <= 0:
-                if not self.execution_limit_hit:
-                    self.logger.warn("Script execution step limit reached")
-                    self.execution_limit_hit = true
-                return Err(js_script_error("RangeError: Script execution step limit reached"))
+            if vm_throwing:
+                vm_throwing = false
+                if self.execution_limit_hit:
+                    self.execution_steps_remaining = 0
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    return Err(js_script_error("RangeError: Script execution step limit reached"))
+                while true:
+                    var best_h = -1
+                    var best_s = -1
+                    var best_e = 0
+                    val ex_s = if exclude_try >= 0: code.try_starts[exclude_try] else: -1
+                    val ex_e = if exclude_try >= 0: code.try_ends[exclude_try] else: -1
+                    var hi = 0
+                    val hlen = code.try_starts.len()
+                    while hi < hlen:
+                        val hs = code.try_starts[hi]
+                        val he = code.try_ends[hi]
+                        var eligible = hs <= throw_pc and throw_pc < he
+                        if eligible and exclude_try >= 0:
+                            if not (hs < ex_s or (hs == ex_s and he > ex_e)):
+                                eligible = false
+                        if eligible:
+                            if best_h < 0 or hs > best_s or (hs == best_s and he < best_e):
+                                best_h = hi
+                                best_s = hs
+                                best_e = he
+                        hi = hi + 1
+                    exclude_try = -1
+                    if best_h >= 0:
+                        val cpc = code.try_catch_pcs[best_h]
+                        if cpc >= 0:
+                            val caught = self._caught_error_value(thrown_val)
+                            val creg = code.try_catch_regs[best_h]
+                            if creg >= 0:
+                                if code.try_catch_is_cell[best_h]:
+                                    val cid = r_tags[base + creg] - JS_BC_TAG_CELL_OFFSET
+                                    _bc_unbox(self.bc_cell_tags, self.bc_cell_nums, self.bc_cell_ints, self.bc_cell_vals, cid, caught)
+                                else:
+                                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + creg, caught)
+                            pc = cpc
+                            break
+                        else:
+                            val kr = code.try_kind_regs[best_h]
+                            val vr = code.try_val_regs[best_h]
+                            r_tags[base + kr] = JS_BC_TAG_INT
+                            r_ints[base + kr] = 2
+                            _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + vr, thrown_val)
+                            pc = code.try_finally_pcs[best_h]
+                            break
+                    if sp == 0:
+                        self.execution_steps_remaining = steps
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        self.thrown_value = thrown_val
+                        self.control_thrown = true
+                        return Ok(JsValue.Undefined)
+                    sp = sp - 1
+                    val abs_sp = saved_sp + sp
+                    self.bc_stack_top = abs_sp
+                    if code.args_cache_reg >= 0:
+                        self.bc_call_args_top = frame_arg_start
+                    code_idx = self.bc_stack_code[abs_sp]
+                    fn_id = self.bc_stack_fn[abs_sp]
+                    pc = self.bc_stack_pc[abs_sp]
+                    base = self.bc_stack_base[abs_sp]
+                    frame_is_new = self.bc_stack_new[abs_sp]
+                    frame_this = self.bc_stack_this_v[abs_sp]
+                    frame_arg_start = self.bc_stack_arg_start[abs_sp]
+                    frame_arg_count = self.bc_stack_arg_count[abs_sp]
+                    frame_args_made = self.bc_stack_args_made[abs_sp]
+                    frame_args_obj = self.bc_stack_args_obj[abs_sp]
+                    code = self.bytecode.codes[code_idx]
+                    ops = code.ops
+                    const_tags = code.const_tags
+                    const_nums = code.const_nums
+                    const_ints = code.const_ints
+                    consts = code.consts
+                    names = code.names
+                    exprs = code.exprs
+                    sub_indices = code.sub_code_indices
+                    up_start = if fn_id >= 0 and fn_id < self.bc_fn_cell_start.len(): self.bc_fn_cell_start[fn_id] else: -1
+                    self.bc_reg_top = base + code.register_count
+                    throw_pc = pc - 1
+                continue
+
+            steps = steps - 1
+            if steps <= 0:
+                var keep_store = false
+                if allow_post_call_store:
+                    allow_post_call_store = false
+                    val peek_op = ops[pc * JS_BC_WIDTH]
+                    if peek_op == JS_BC_PUTG or peek_op == JS_BC_SETCELL or peek_op == JS_BC_SETUP or peek_op == JS_BC_MOVE or peek_op == JS_BC_SETG:
+                        keep_store = true
+                if not keep_store:
+                    self.execution_steps_remaining = 0
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    if not self.execution_limit_hit:
+                        self.logger.warn("Script execution step limit reached")
+                        self.execution_limit_hit = true
+                    return Err(js_script_error("RangeError: Script execution step limit reached"))
+
             val at = pc * JS_BC_WIDTH
             val op = ops[at]
-            val a = ops[at + 1]
-            val b = ops[at + 2]
-            val c = ops[at + 3]
-            val d = ops[at + 4]
-            val e = ops[at + 5]
             pc = pc + 1
-            if op == JS_BC_MOVE:
-                regs[a] = regs[b]
-            elif op == JS_BC_LOADK:
-                regs[a] = code.consts[b]
-            elif op == JS_BC_BIN:
-                val lv = regs[b]
-                val rv = regs[c]
-                var fast = false
-                if d != JS_BC_FAST_NONE:
-                    match lv:
-                        JsValue.Number(x):
-                            match rv:
-                                JsValue.Number(y):
-                                    fast = true
-                                    if d == JS_BC_FAST_ADD:
-                                        regs[a] = JsValue.Number(v: x + y)
-                                    elif d == JS_BC_FAST_SUB:
-                                        regs[a] = JsValue.Number(v: x - y)
-                                    elif d == JS_BC_FAST_MUL:
-                                        regs[a] = JsValue.Number(v: x * y)
-                                    elif d == JS_BC_FAST_LT:
-                                        regs[a] = JsValue.Boolean(v: x < y)
-                                    elif d == JS_BC_FAST_LE:
-                                        regs[a] = JsValue.Boolean(v: x <= y)
-                                    elif d == JS_BC_FAST_GT:
-                                        regs[a] = JsValue.Boolean(v: x > y)
-                                    else:
-                                        regs[a] = JsValue.Boolean(v: x >= y)
-                                _: pass_dn
-                        _: pass_dn
-                if not fast:
-                    regs[a] = self.eval_binary(code.names[e], JsExpression.Literal(value: lv), JsExpression.Literal(value: rv), global_scope)?
+
+            if op == JS_BC_BIN:
+                val a = base + ops[at + 1]
+                val b = base + ops[at + 2]
+                val c = base + ops[at + 3]
+                val d = ops[at + 4]
+                val t1 = r_tags[b]
+                val t2 = r_tags[c]
+                if t1 == JS_BC_TAG_INT and t2 == JS_BC_TAG_INT:
+                    val x = r_ints[b]
+                    val y = r_ints[c]
+                    if d == JS_BC_FAST_ADD:
+                        if (x >= -2251799813685248 and x <= 2251799813685248) and (y >= -2251799813685248 and y <= 2251799813685248):
+                            r_tags[a] = JS_BC_TAG_INT
+                            r_ints[a] = x + y
+                            continue
+                    elif d == JS_BC_FAST_LT:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x < y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_SUB:
+                        if (x >= -2251799813685248 and x <= 2251799813685248) and (y >= -2251799813685248 and y <= 2251799813685248):
+                            r_tags[a] = JS_BC_TAG_INT
+                            r_ints[a] = x - y
+                            continue
+                    elif d == JS_BC_FAST_MUL:
+                        if (x >= -67108864 and x <= 67108864) and (y >= -67108864 and y <= 67108864) and ((x >= 0 and y >= 0) or (x != 0 and y != 0)):
+                            r_tags[a] = JS_BC_TAG_INT
+                            r_ints[a] = x * y
+                            continue
+                    elif d == JS_BC_FAST_LE:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x <= y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_GT:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x > y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_GE:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x >= y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_EQ3 or d == JS_BC_FAST_EQ2:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x == y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_NE3 or d == JS_BC_FAST_NE2:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x != y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_MOD and x >= 0 and y > 0:
+                        r_tags[a] = JS_BC_TAG_INT
+                        r_ints[a] = x % y
+                        continue
+                elif t1 == JS_BC_TAG_NUM and t2 == JS_BC_TAG_NUM:
+                    val x = r_nums[b]
+                    val y = r_nums[c]
+                    if d == JS_BC_FAST_ADD:
+                        r_tags[a] = JS_BC_TAG_NUM
+                        r_nums[a] = x + y
+                        continue
+                    elif d == JS_BC_FAST_LT:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x < y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_SUB:
+                        r_tags[a] = JS_BC_TAG_NUM
+                        r_nums[a] = x - y
+                        continue
+                    elif d == JS_BC_FAST_MUL:
+                        r_tags[a] = JS_BC_TAG_NUM
+                        r_nums[a] = x * y
+                        continue
+                    elif d == JS_BC_FAST_LE:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x <= y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_GT:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x > y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_GE:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x >= y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_EQ3 or d == JS_BC_FAST_EQ2:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x == y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_NE3 or d == JS_BC_FAST_NE2:
+                        r_tags[a] = JS_BC_TAG_BOOL
+                        r_ints[a] = if x != y: 1 else: 0
+                        continue
+                    elif d == JS_BC_FAST_DIV and y != 0.0:
+                        r_tags[a] = JS_BC_TAG_NUM
+                        r_nums[a] = x / y
+                        continue
+                    elif d == JS_BC_FAST_MOD:
+                        r_tags[a] = JS_BC_TAG_NUM
+                        r_nums[a] = js_remainder(x, y)
+                        continue
+                elif (d == JS_BC_FAST_EQ3 or d == JS_BC_FAST_NE3) and (t1 != JS_BC_TAG_VAL and t2 != JS_BC_TAG_VAL and t1 != JS_BC_TAG_NUM and t2 != JS_BC_TAG_NUM):
+                    var eq = false
+                    if t1 == t2:
+                        if t1 == JS_BC_TAG_BOOL:
+                            eq = r_ints[b] == r_ints[c]
+                        else:
+                            eq = true
+                    r_tags[a] = JS_BC_TAG_BOOL
+                    r_ints[a] = if (if d == JS_BC_FAST_EQ3: eq else: not eq): 1 else: 0
+                    continue
+                val lv = _bc_box(r_tags, r_nums, r_ints, r_vals, b)
+                val rv = _bc_box(r_tags, r_nums, r_ints, r_vals, c)
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                val bres = self.eval_binary(names[ops[at + 5]], JsExpression.Literal(value: lv), JsExpression.Literal(value: rv), global_scope)
+                steps = self.execution_steps_remaining
+                if bres.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return bres
+                if self.control_thrown:
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, bres.unwrap())
+
+            elif op == JS_BC_LT_K_JMPF:
+                val ra = base + ops[at + 1]
+                val kb = ops[at + 2]
+                val target = ops[at + 3]
+                val cmp = ops[at + 4]
+                if r_tags[ra] == JS_BC_TAG_INT and const_tags[kb] == JS_BC_TAG_INT:
+                    val x = r_ints[ra]
+                    val y = const_ints[kb]
+                    var ok_cmp = false
+                    if cmp == JS_BC_CMP_LT: ok_cmp = x < y
+                    elif cmp == JS_BC_CMP_LE: ok_cmp = x <= y
+                    elif cmp == JS_BC_CMP_GT: ok_cmp = x > y
+                    elif cmp == JS_BC_CMP_GE: ok_cmp = x >= y
+                    elif cmp == JS_BC_CMP_EQ3: ok_cmp = x == y
+                    else: ok_cmp = x != y
+                    if not ok_cmp:
+                        pc = target
+                elif r_tags[ra] == JS_BC_TAG_NUM and const_tags[kb] == JS_BC_TAG_NUM:
+                    val x = r_nums[ra]
+                    val y = const_nums[kb]
+                    var ok_cmp = false
+                    if cmp == JS_BC_CMP_LT: ok_cmp = x < y
+                    elif cmp == JS_BC_CMP_LE: ok_cmp = x <= y
+                    elif cmp == JS_BC_CMP_GT: ok_cmp = x > y
+                    elif cmp == JS_BC_CMP_GE: ok_cmp = x >= y
+                    elif cmp == JS_BC_CMP_EQ3: ok_cmp = x == y
+                    else: ok_cmp = x != y
+                    if not ok_cmp:
+                        pc = target
+                else:
+                    val lv = _bc_box(r_tags, r_nums, r_ints, r_vals, ra)
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val cres = self.eval_binary(_bc_cmp_op_name(cmp), JsExpression.Literal(value: lv), JsExpression.Literal(value: consts[kb]), global_scope)
+                    steps = self.execution_steps_remaining
+                    if cres.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return cres
                     if self.control_thrown:
-                        return Ok(JsValue.Undefined)
-            elif op == JS_BC_JMPF:
-                if not is_truthy(regs[a]):
-                    pc = b
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    if not is_truthy(cres.unwrap()):
+                        pc = target
+
+            elif op == JS_BC_STEP_LOCAL:
+                val out_r = ops[at + 1]
+                val reg = base + ops[at + 2]
+                val delta = ops[at + 3]
+                val rt = r_tags[reg]
+                if rt == JS_BC_TAG_INT and r_ints[reg] >= -2251799813685248 and r_ints[reg] <= 2251799813685248:
+                    val old_n = r_ints[reg]
+                    val next_n = old_n + delta
+                    r_ints[reg] = next_n
+                    if out_r >= 0:
+                        val is_pre = ops[at + 4]
+                        r_tags[base + out_r] = JS_BC_TAG_INT
+                        r_ints[base + out_r] = if is_pre == 1: next_n else: old_n
+                elif rt == JS_BC_TAG_NUM:
+                    val old_n = r_nums[reg]
+                    val next_n = old_n + delta.to_f64()
+                    r_nums[reg] = next_n
+                    if out_r >= 0:
+                        val is_pre = ops[at + 4]
+                        r_tags[base + out_r] = JS_BC_TAG_NUM
+                        r_nums[base + out_r] = if is_pre == 1: next_n else: old_n
+                else:
+                    val cur_v = _bc_box(r_tags, r_nums, r_ints, r_vals, reg)
+                    val is_plus_assign = ops[at + 5]
+                    val fdelta = if is_plus_assign == 1: delta.to_f64() else: (0 - delta).to_f64()
+                    val bin_op = if is_plus_assign == 1: "+" else: "-"
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val sres = self.eval_binary(bin_op, JsExpression.Literal(value: cur_v), JsExpression.Literal(value: JsValue.Number(v: fdelta)), global_scope)
+                    steps = self.execution_steps_remaining
+                    if sres.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return sres
+                    if self.control_thrown:
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    val next_v = sres.unwrap()
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, reg, next_v)
+                    if out_r >= 0:
+                        if ops[at + 4] == 1:
+                            _bc_copy_reg(r_tags, r_nums, r_ints, r_vals, base + out_r, reg)
+                        else:
+                            val zero_n = to_number(cur_v)
+                            _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + out_r, JsValue.Number(v: zero_n))
+
             elif op == JS_BC_JMP:
-                pc = a
-            elif op == JS_BC_JMPT:
-                if is_truthy(regs[a]):
-                    pc = b
-            elif op == JS_BC_RET:
-                return Ok(regs[a])
-            elif op == JS_BC_CALL or op == JS_BC_CALLM:
-                # A call costs what a scope costs on the tree-walker, so the
-                # watchdog bounds call-heavy code the same way in both tiers.
-                self.execution_steps_remaining = self.execution_steps_remaining - JS_SCOPE_STEP_COST
-                # Compiled callee: run it here, without the tree-walker.
-                var direct = -1
-                if op == JS_BC_CALL:
-                    var fn_value = JsValue.Undefined
-                    if b < 0:
-                        fn_value = self._bytecode_global(code.exprs[e], global_scope)?
-                        if self.control_thrown:
-                            return Ok(JsValue.Undefined)
-                    else:
-                        fn_value = regs[b]
-                    match fn_value:
-                        JsValue.Function(target_id): direct = self._bytecode_index(target_id)
-                        _: pass_dn
-                if direct >= 0:
-                    if self.js_nesting >= JS_MAX_CALL_NESTING:
-                        return self._js_nesting_range_error()
-                    var direct_args: [JsValue] = []
-                    var di = 0
-                    while di < d:
-                        direct_args.push(regs[c + di])
-                        di = di + 1
-                    self.js_nesting = self.js_nesting + JS_REENTRY_WEIGHT
-                    val outcome = self._bytecode_run(direct, direct_args)
-                    self.js_nesting = self.js_nesting - JS_REENTRY_WEIGHT
-                    regs[a] = outcome?
+                pc = ops[at + 1]
+
+            elif op == JS_BC_ADD_K:
+                val dst = base + ops[at + 1]
+                val src = base + ops[at + 2]
+                val kc = ops[at + 3]
+                if r_tags[src] == JS_BC_TAG_INT and const_tags[kc] == JS_BC_TAG_INT and r_ints[src] >= -2251799813685248 and r_ints[src] <= 2251799813685248 and const_ints[kc] >= -2251799813685248 and const_ints[kc] <= 2251799813685248:
+                    r_tags[dst] = JS_BC_TAG_INT
+                    r_ints[dst] = r_ints[src] + const_ints[kc]
+                elif r_tags[src] == JS_BC_TAG_NUM and const_tags[kc] == JS_BC_TAG_NUM:
+                    r_tags[dst] = JS_BC_TAG_NUM
+                    r_nums[dst] = r_nums[src] + const_nums[kc]
+                else:
+                    val lv = _bc_box(r_tags, r_nums, r_ints, r_vals, src)
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val ares = self.eval_binary("+", JsExpression.Literal(value: lv), JsExpression.Literal(value: consts[kc]), global_scope)
+                    steps = self.execution_steps_remaining
+                    if ares.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return ares
                     if self.control_thrown:
-                        return Ok(JsValue.Undefined)
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, ares.unwrap())
+
+            elif op == JS_BC_SUB_K:
+                val dst = base + ops[at + 1]
+                val src = base + ops[at + 2]
+                val kc = ops[at + 3]
+                if r_tags[src] == JS_BC_TAG_INT and const_tags[kc] == JS_BC_TAG_INT and r_ints[src] >= -2251799813685248 and r_ints[src] <= 2251799813685248 and const_ints[kc] >= -2251799813685248 and const_ints[kc] <= 2251799813685248:
+                    r_tags[dst] = JS_BC_TAG_INT
+                    r_ints[dst] = r_ints[src] - const_ints[kc]
+                elif r_tags[src] == JS_BC_TAG_NUM and const_tags[kc] == JS_BC_TAG_NUM:
+                    r_tags[dst] = JS_BC_TAG_NUM
+                    r_nums[dst] = r_nums[src] - const_nums[kc]
+                else:
+                    val lv = _bc_box(r_tags, r_nums, r_ints, r_vals, src)
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val ares = self.eval_binary("-", JsExpression.Literal(value: lv), JsExpression.Literal(value: consts[kc]), global_scope)
+                    steps = self.execution_steps_remaining
+                    if ares.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return ares
+                    if self.control_thrown:
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, ares.unwrap())
+
+            elif op == JS_BC_LT_JMPF:
+                val ra = base + ops[at + 1]
+                val rb = base + ops[at + 2]
+                val target = ops[at + 3]
+                val cmp = ops[at + 4]
+                if r_tags[ra] == JS_BC_TAG_INT and r_tags[rb] == JS_BC_TAG_INT:
+                    val x = r_ints[ra]
+                    val y = r_ints[rb]
+                    var ok_cmp = false
+                    if cmp == JS_BC_CMP_LT: ok_cmp = x < y
+                    elif cmp == JS_BC_CMP_LE: ok_cmp = x <= y
+                    elif cmp == JS_BC_CMP_GT: ok_cmp = x > y
+                    elif cmp == JS_BC_CMP_GE: ok_cmp = x >= y
+                    elif cmp == JS_BC_CMP_EQ3: ok_cmp = x == y
+                    else: ok_cmp = x != y
+                    if not ok_cmp:
+                        pc = target
+                elif r_tags[ra] == JS_BC_TAG_NUM and r_tags[rb] == JS_BC_TAG_NUM:
+                    val x = r_nums[ra]
+                    val y = r_nums[rb]
+                    var ok_cmp = false
+                    if cmp == JS_BC_CMP_LT: ok_cmp = x < y
+                    elif cmp == JS_BC_CMP_LE: ok_cmp = x <= y
+                    elif cmp == JS_BC_CMP_GT: ok_cmp = x > y
+                    elif cmp == JS_BC_CMP_GE: ok_cmp = x >= y
+                    elif cmp == JS_BC_CMP_EQ3: ok_cmp = x == y
+                    else: ok_cmp = x != y
+                    if not ok_cmp:
+                        pc = target
+                else:
+                    val lv = _bc_box(r_tags, r_nums, r_ints, r_vals, ra)
+                    val rv = _bc_box(r_tags, r_nums, r_ints, r_vals, rb)
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val cres = self.eval_binary(_bc_cmp_op_name(cmp), JsExpression.Literal(value: lv), JsExpression.Literal(value: rv), global_scope)
+                    steps = self.execution_steps_remaining
+                    if cres.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return cres
+                    if self.control_thrown:
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    if not is_truthy(cres.unwrap()):
+                        pc = target
+
+            elif op == JS_BC_MOVE:
+                _bc_copy_reg(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], base + ops[at + 2])
+
+            elif op == JS_BC_LOADK:
+                val dst = base + ops[at + 1]
+                val kb = ops[at + 2]
+                val kt = const_tags[kb]
+                r_tags[dst] = kt
+                if kt == JS_BC_TAG_INT or kt == JS_BC_TAG_BOOL:
+                    r_ints[dst] = const_ints[kb]
+                elif kt == JS_BC_TAG_VAL:
+                    r_vals[dst] = consts[kb]
+                elif kt == JS_BC_TAG_NUM:
+                    r_nums[dst] = const_nums[kb]
+
+            elif op == JS_BC_RET:
+                val r_src = base + ops[at + 1]
+                if sp == 0:
+                    val ret_v = if frame_is_new: frame_this else: _bc_box(r_tags, r_nums, r_ints, r_vals, r_src)
+                    self.execution_steps_remaining = steps
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return Ok(ret_v)
+                sp = sp - 1
+                val abs_sp = saved_sp + sp
+                self.bc_stack_top = abs_sp
+                if code.args_cache_reg >= 0:
+                    self.bc_call_args_top = frame_arg_start
+                val ret_dst = self.bc_stack_base[abs_sp] + self.bc_stack_ret[abs_sp]
+                if frame_is_new:
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, ret_dst, frame_this)
+                else:
+                    _bc_copy_reg(r_tags, r_nums, r_ints, r_vals, ret_dst, r_src)
+                code_idx = self.bc_stack_code[abs_sp]
+                fn_id = self.bc_stack_fn[abs_sp]
+                pc = self.bc_stack_pc[abs_sp]
+                base = self.bc_stack_base[abs_sp]
+                frame_is_new = self.bc_stack_new[abs_sp]
+                frame_this = self.bc_stack_this_v[abs_sp]
+                frame_arg_start = self.bc_stack_arg_start[abs_sp]
+                frame_arg_count = self.bc_stack_arg_count[abs_sp]
+                frame_args_made = self.bc_stack_args_made[abs_sp]
+                frame_args_obj = self.bc_stack_args_obj[abs_sp]
+                code = self.bytecode.codes[code_idx]
+                ops = code.ops
+                const_tags = code.const_tags
+                const_nums = code.const_nums
+                const_ints = code.const_ints
+                consts = code.consts
+                names = code.names
+                exprs = code.exprs
+                sub_indices = code.sub_code_indices
+                up_start = if fn_id >= 0 and fn_id < self.bc_fn_cell_start.len(): self.bc_fn_cell_start[fn_id] else: -1
+                self.bc_reg_top = base + code.register_count
+
+            elif op == JS_BC_JMPF:
+                if not _bc_is_truthy(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1]):
+                    pc = ops[at + 2]
+
+            elif op == JS_BC_JMPT:
+                if _bc_is_truthy(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1]):
+                    pc = ops[at + 2]
+
+            elif op == JS_BC_GETG:
+                val dst = base + ops[at + 1]
+                val gname = names[ops[at + 5]]
+                var resolved = false
+                if ops[at + 4] == 0 and self.env_stack.frames.len() > 0:
+                    val gframe = self.env_stack.frames[global_scope]
+                    if gframe.bindings.has(gname):
+                        val gv = gframe.bindings[gname]
+                        var is_undef = false
+                        match gv:
+                            JsValue.Undefined: is_undef = true
+                            _: pass_dn
+                        if not is_undef:
+                            _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, gv)
+                            resolved = true
+                if not resolved:
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val gres = self._bytecode_global(exprs[ops[at + 2]], global_scope)
+                    steps = self.execution_steps_remaining
+                    if gres.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return gres
+                    if self.control_thrown:
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, gres.unwrap())
+
+            elif op == JS_BC_PUTG:
+                val v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
+                val gname = names[ops[at + 5]]
+                self.env_stack.define_var(global_scope, gname, v)
+
+            elif op == JS_BC_CALL or op == JS_BC_CALLM or op == JS_BC_CALLI or op == JS_BC_NEW:
+                val a = ops[at + 1]
+                val b = ops[at + 2]
+                val c = ops[at + 3]
+                val d = ops[at + 4]
+                val e = ops[at + 5]
+                var target_fid = -1
+                var target_ci = -1
+                var callee_val = _BC_UNDEF
+                var callee_ready = false
+                var recv_val = _BC_UNDEF
+                var is_new_op = op == JS_BC_NEW
+
+                if op == JS_BC_CALL or is_new_op:
+                    if b >= 0:
+                        callee_val = _bc_box(r_tags, r_nums, r_ints, r_vals, base + b)
+                        callee_ready = true
+                    else:
+                        match exprs[e]:
+                            JsExpression.Identifier(cname):
+                                if self.env_stack.frames.len() > 0:
+                                    val gframe = self.env_stack.frames[global_scope]
+                                    if gframe.bindings.has(cname):
+                                        val gv = gframe.bindings[cname]
+                                        var is_undef = false
+                                        match gv:
+                                            JsValue.Undefined: is_undef = true
+                                            _: pass_dn
+                                        if not is_undef:
+                                            callee_val = gv
+                                            callee_ready = true
+                            _: pass_dn
+                    if callee_ready:
+                        match callee_val:
+                            JsValue.Function(fid): target_fid = fid
+                            _: pass_dn
+                elif op == JS_BC_CALLM and b >= 0:
+                    recv_val = _bc_box(r_tags, r_nums, r_ints, r_vals, base + b)
+                    val obj_id = self._js_prop_id(recv_val)
+                    if obj_id >= 0 and not self.has_accessors and not self.has_buffer_views and self.host_window_id < 0:
+                        val mval = self._proto_lookup(obj_id, names[e])
+                        match mval:
+                            JsValue.Function(mfid):
+                                if self._lookup_native_id(mfid) == 0 and not self._bc_is_bound_fn(mfid):
+                                    target_fid = mfid
+                                    callee_val = mval
+                                    callee_ready = true
+                            _: pass_dn
+
+                if target_fid >= 0 and (self.bound_function_ids.len() == 0 or not self._bc_is_bound_fn(target_fid)) and self._lookup_native_id(target_fid) == 0:
+                    if not is_new_op or (not self.functions[target_fid].is_arrow and self._find_class_proto(target_fid) < 0 and self._class_parent_fn(target_fid) < 0 and self._builtin_error_ctor_proto(target_fid) < 0):
+                        target_ci = self._bytecode_index(target_fid)
+
+                if target_ci >= 0:
+                    val call_nesting = saved_nesting + ((sp + 1) * JS_REENTRY_WEIGHT)
+                    if call_nesting >= JS_MAX_CALL_NESTING:
+                        thrown_val = JsValue.String(v: "RangeError: Maximum call stack size exceeded")
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    var new_this = recv_val
+                    if is_new_op:
+                        val new_oid = self.create_object()
+                        new_this = JsValue.Object(id: new_oid)
+                        val proto_id = self._fn_plain_proto_id(target_fid, callee_val)
+                        if proto_id >= 0:
+                            self._link_proto_hidden(new_oid, proto_id)
+                    val abs_sp = saved_sp + sp
+                    if abs_sp >= self.bc_stack_code.len():
+                        self._ensure_bc_stack(abs_sp + 16)
+                    self.bc_stack_code[abs_sp] = code_idx
+                    self.bc_stack_fn[abs_sp] = fn_id
+                    self.bc_stack_pc[abs_sp] = pc
+                    self.bc_stack_base[abs_sp] = base
+                    self.bc_stack_ret[abs_sp] = a
+                    self.bc_stack_new[abs_sp] = frame_is_new
+                    self.bc_stack_this_v[abs_sp] = frame_this
+                    self.bc_stack_arg_start[abs_sp] = frame_arg_start
+                    self.bc_stack_arg_count[abs_sp] = frame_arg_count
+                    self.bc_stack_args_made[abs_sp] = frame_args_made
+                    if frame_args_made:
+                        self.bc_stack_args_obj[abs_sp] = frame_args_obj
+                    sp = sp + 1
+                    self.bc_stack_top = saved_sp + sp
+
+                    val callee_code = self.bytecode.codes[target_ci]
+                    val new_base = base + code.register_count
+                    val new_top = new_base + callee_code.register_count
+                    if new_top + 16 > r_tags.len():
+                        self._ensure_bc_regs(new_top + 1024)
+                        r_tags = self.bc_reg_tags
+                        r_nums = self.bc_reg_nums
+                        r_ints = self.bc_reg_ints
+                        r_vals = self.bc_reg_vals
+                    self.bc_reg_top = new_top
+
+                    val c_params = callee_code.param_count
+                    var pi = 0
+                    while pi < c_params:
+                        if pi < d:
+                            _bc_copy_reg(r_tags, r_nums, r_ints, r_vals, new_base + pi, base + c + pi)
+                        else:
+                            r_tags[new_base + pi] = JS_BC_TAG_UNDEF
+                        pi = pi + 1
+                    while pi < callee_code.register_count:
+                        r_tags[new_base + pi] = JS_BC_TAG_UNDEF
+                        pi = pi + 1
+
+                    if callee_code.args_cache_reg >= 0:
+                        val next_astart = self.bc_call_args_top
+                        while self.bc_call_args_vals.len() < next_astart + d:
+                            self.bc_call_args_vals.push(_BC_UNDEF)
+                        var ai = 0
+                        while ai < d:
+                            self.bc_call_args_vals[next_astart + ai] = _bc_box(r_tags, r_nums, r_ints, r_vals, base + c + ai)
+                            ai = ai + 1
+                        frame_arg_start = next_astart
+                        frame_arg_count = d
+                        self.bc_call_args_top = next_astart + d
+                    else:
+                        frame_arg_count = d
+
+                    code_idx = target_ci
+                    fn_id = target_fid
+                    code = callee_code
+                    ops = code.ops
+                    const_tags = code.const_tags
+                    const_nums = code.const_nums
+                    const_ints = code.const_ints
+                    consts = code.consts
+                    names = code.names
+                    exprs = code.exprs
+                    sub_indices = code.sub_code_indices
+                    base = new_base
+                    pc = 0
+                    frame_is_new = is_new_op
+                    if code.is_arrow and target_fid < self.bc_fn_has_lex_this.len() and self.bc_fn_has_lex_this[target_fid]:
+                        frame_this = self.bc_fn_lex_this[target_fid]
+                    else:
+                        frame_this = new_this
+                    frame_args_made = false
+                    frame_args_obj = _BC_UNDEF
+                    up_start = if target_fid < self.bc_fn_cell_start.len(): self.bc_fn_cell_start[target_fid] else: -1
+                    continue
+
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                self.bc_reg_tags = r_tags
+                self.bc_reg_nums = r_nums
+                self.bc_reg_ints = r_ints
+                self.bc_reg_vals = r_vals
+                var ext_res: JsBrowserResult<JsValue> = Ok(_BC_UNDEF)
+                if is_new_op:
+                    var new_args: [JsExpression] = []
+                    var ai = 0
+                    while ai < d:
+                        new_args.push(JsExpression.Literal(value: _bc_box(r_tags, r_nums, r_ints, r_vals, base + c + ai)))
+                        ai = ai + 1
+                    val nc_expr = if b < 0: exprs[e] else: JsExpression.Literal(value: callee_val)
+                    ext_res = self.eval_new(nc_expr, new_args, global_scope)
+                elif op == JS_BC_CALL and callee_ready:
+                    if d == 0:
+                        ext_res = self._eval_call_resolved(callee_val, _BC_EMPTY_JS_VALUES, global_scope, false, "", _BC_UNDEF)
+                    else:
+                        var av = self._take_arg_vec()
+                        var ai = 0
+                        while ai < d:
+                            av.push(_bc_box(r_tags, r_nums, r_ints, r_vals, base + c + ai))
+                            ai = ai + 1
+                        ext_res = self._eval_call_resolved(callee_val, av, global_scope, false, "", _BC_UNDEF)
+                        self._give_arg_vec(av)
                 else:
                     var call_args: [JsExpression] = []
                     var ai = 0
                     while ai < d:
-                        call_args.push(JsExpression.Literal(value: regs[c + ai]))
+                        call_args.push(JsExpression.Literal(value: _bc_box(r_tags, r_nums, r_ints, r_vals, base + c + ai)))
                         ai = ai + 1
-                    var callee_expr = JsExpression.Literal(value: JsValue.Undefined)
+                    var callee_expr = JsExpression.Literal(value: _BC_UNDEF)
                     if op == JS_BC_CALLM:
                         if b < 0:
-                            callee_expr = JsExpression.Member(object: code.exprs[0 - b - 1], property: code.names[e])
+                            callee_expr = JsExpression.Member(object: exprs[0 - b - 1], property: names[e])
                         else:
-                            callee_expr = JsExpression.Member(object: JsExpression.Literal(value: regs[b]), property: code.names[e])
+                            callee_expr = JsExpression.Member(object: JsExpression.Literal(value: recv_val), property: names[e])
+                    elif op == JS_BC_CALLI:
+                        val r_obj = _bc_box(r_tags, r_nums, r_ints, r_vals, base + b)
+                        val r_key = _bc_box(r_tags, r_nums, r_ints, r_vals, base + e)
+                        callee_expr = JsExpression.ComputedMember(object: JsExpression.Literal(value: r_obj), property: JsExpression.Literal(value: r_key))
                     elif b < 0:
-                        callee_expr = code.exprs[e]
+                        callee_expr = exprs[e]
                     else:
-                        callee_expr = JsExpression.Literal(value: regs[b])
-                    regs[a] = self.eval_call(callee_expr, call_args, global_scope)?
-                    if self.control_thrown:
-                        return Ok(JsValue.Undefined)
-            elif op == JS_BC_EVAL:
-                regs[a] = self._bytecode_global(code.exprs[e], global_scope)?
+                        callee_expr = JsExpression.Literal(value: callee_val)
+                    ext_res = self.eval_call(callee_expr, call_args, global_scope)
+                steps = self.execution_steps_remaining
+                if ext_res.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return ext_res
                 if self.control_thrown:
-                    return Ok(JsValue.Undefined)
-            elif op == JS_BC_UN:
-                regs[a] = self.eval_unary(code.names[e], JsExpression.Literal(value: regs[b]), global_scope)?
-                if self.control_thrown:
-                    return Ok(JsValue.Undefined)
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + a, ext_res.unwrap())
+                if steps <= 0:
+                    allow_post_call_store = true
+
             elif op == JS_BC_GETM:
-                regs[a] = self.eval_member(JsExpression.Literal(value: regs[b]), code.names[e], global_scope)?
-                if self.control_thrown:
-                    return Ok(JsValue.Undefined)
-            elif op == JS_BC_GETI:
-                regs[a] = self.eval_expression(JsExpression.ComputedMember(object: JsExpression.Literal(value: regs[b]), property: JsExpression.Literal(value: regs[c])), global_scope)?
-                if self.control_thrown:
-                    return Ok(JsValue.Undefined)
+                val a = base + ops[at + 1]
+                val b = base + ops[at + 2]
+                val prop = names[ops[at + 5]]
+                val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, b)
+                var fast_m = false
+                if not self.has_accessors and not self.has_buffer_views and self.host_window_id < 0 and prop != "prototype":
+                    match obj_v:
+                        JsValue.Object(oid):
+                            val slot = self.object_store.find_prop_slot(oid, prop)
+                            if slot >= 0:
+                                _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, self.object_store.prop_values[slot])
+                                fast_m = true
+                        _: pass_dn
+                if not fast_m:
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val mres = self.eval_member(JsExpression.Literal(value: obj_v), prop, global_scope)
+                    steps = self.execution_steps_remaining
+                    if mres.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return mres
+                    if self.control_thrown:
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+                    _bc_unbox(r_tags, r_nums, r_ints, r_vals, a, mres.unwrap())
+
             elif op == JS_BC_SETM:
-                self._write_member_value(regs[b], code.names[e], regs[a])?
+                val rhs_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
+                val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
+                val prop = names[ops[at + 5]]
+                var fast_w = false
+                if not self.has_accessors and not self.has_buffer_views and self.host_window_id < 0 and prop != "length" and prop != "__proto__":
+                    match obj_v:
+                        JsValue.Object(oid):
+                            self.set_object_property(oid, prop, rhs_v)
+                            fast_w = true
+                        _: pass_dn
+                if not fast_w:
+                    self.execution_steps_remaining = steps
+                    self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                    val wres = self._write_member_value(obj_v, prop, rhs_v)
+                    steps = self.execution_steps_remaining
+                    if wres.is_err():
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return wres
+                    if self.control_thrown:
+                        thrown_val = self.thrown_value
+                        self.control_thrown = false
+                        self.thrown_value = _BC_UNDEF
+                        throw_pc = pc - 1
+                        vm_throwing = true
+                        continue
+
+            elif op == JS_BC_GETI:
+                val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
+                val key_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                val ires = self.eval_expression(JsExpression.ComputedMember(object: JsExpression.Literal(value: obj_v), property: JsExpression.Literal(value: key_v)), global_scope)
+                steps = self.execution_steps_remaining
+                if ires.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return ires
                 if self.control_thrown:
-                    return Ok(JsValue.Undefined)
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], ires.unwrap())
+
+            elif op == JS_BC_SETI:
+                val rhs_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
+                val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
+                val key_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                val wres = self._write_member_value(obj_v, _bc_computed_key(key_v), rhs_v)
+                steps = self.execution_steps_remaining
+                if wres.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return wres
+                if self.control_thrown:
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+
+            elif op == JS_BC_THIS:
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], frame_this)
+
+            elif op == JS_BC_GETCELL:
+                val dst = base + ops[at + 1]
+                val cid = r_tags[base + ops[at + 2]] - JS_BC_TAG_CELL_OFFSET
+                val ct = self.bc_cell_tags[cid]
+                r_tags[dst] = ct
+                if ct == JS_BC_TAG_INT or ct == JS_BC_TAG_BOOL:
+                    r_ints[dst] = self.bc_cell_ints[cid]
+                elif ct == JS_BC_TAG_VAL:
+                    r_vals[dst] = self.bc_cell_vals[cid]
+                elif ct == JS_BC_TAG_NUM:
+                    r_nums[dst] = self.bc_cell_nums[cid]
+
+            elif op == JS_BC_SETCELL:
+                val src = base + ops[at + 1]
+                val cid = r_tags[base + ops[at + 2]] - JS_BC_TAG_CELL_OFFSET
+                val t = r_tags[src]
+                self.bc_cell_tags[cid] = t
+                if t == JS_BC_TAG_INT or t == JS_BC_TAG_BOOL:
+                    self.bc_cell_ints[cid] = r_ints[src]
+                elif t == JS_BC_TAG_VAL:
+                    self.bc_cell_vals[cid] = r_vals[src]
+                elif t == JS_BC_TAG_NUM:
+                    self.bc_cell_nums[cid] = r_nums[src]
+
+            elif op == JS_BC_GETUP:
+                val dst = base + ops[at + 1]
+                val uidx = ops[at + 2]
+                val cid = self.bc_fn_cell_flat[up_start + uidx]
+                if ops[at + 4] == 1:
+                    r_tags[dst] = JS_BC_TAG_CELL_OFFSET + cid
+                else:
+                    val ct = self.bc_cell_tags[cid]
+                    r_tags[dst] = ct
+                    if ct == JS_BC_TAG_INT or ct == JS_BC_TAG_BOOL:
+                        r_ints[dst] = self.bc_cell_ints[cid]
+                    elif ct == JS_BC_TAG_VAL:
+                        r_vals[dst] = self.bc_cell_vals[cid]
+                    elif ct == JS_BC_TAG_NUM:
+                        r_nums[dst] = self.bc_cell_nums[cid]
+
+            elif op == JS_BC_SETUP:
+                val src = base + ops[at + 1]
+                val cid = self.bc_fn_cell_flat[up_start + ops[at + 2]]
+                val t = r_tags[src]
+                self.bc_cell_tags[cid] = t
+                if t == JS_BC_TAG_INT or t == JS_BC_TAG_BOOL:
+                    self.bc_cell_ints[cid] = r_ints[src]
+                elif t == JS_BC_TAG_VAL:
+                    self.bc_cell_vals[cid] = r_vals[src]
+                elif t == JS_BC_TAG_NUM:
+                    self.bc_cell_nums[cid] = r_nums[src]
+
+            elif op == JS_BC_NEW_CELL:
+                val dst = base + ops[at + 1]
+                val init_src = ops[at + 2]
+                var cid = 0
+                if init_src >= 0:
+                    val sr = base + init_src
+                    val st = r_tags[sr]
+                    if st == JS_BC_TAG_VAL:
+                        cid = self._bc_alloc_cell(JS_BC_TAG_VAL, 0.0, 0, r_vals[sr])
+                    elif st == JS_BC_TAG_INT or st == JS_BC_TAG_BOOL:
+                        cid = self._bc_alloc_cell(st, 0.0, r_ints[sr], _BC_UNDEF)
+                    else:
+                        cid = self._bc_alloc_cell(st, r_nums[sr], 0, _BC_UNDEF)
+                else:
+                    cid = self._bc_alloc_cell(JS_BC_TAG_UNDEF, 0.0, 0, _BC_UNDEF)
+                r_tags[dst] = JS_BC_TAG_CELL_OFFSET + cid
+
+            elif op == JS_BC_CLOSURE:
+                val dst = base + ops[at + 1]
+                val sub_idx = ops[at + 2]
+                val cap_first = ops[at + 3]
+                val cap_cnt = ops[at + 4]
+                val fn_name = names[ops[at + 5]]
+                val new_fid = self.functions.len()
+                if cap_first < 0:
+                    val is_arr = cap_cnt == 1
+                    self.functions.push(JsFunction.make(fn_name, code.uncompiled_params[sub_idx], code.uncompiled_bodies[sub_idx], global_scope, is_arr))
+                    self.bytecode.set_state(new_fid, 1)
+                else:
+                    val target_cidx = sub_indices[sub_idx]
+                    val is_arr = code.sub_is_arrow[sub_idx]
+                    val target_code = self.bytecode.codes[target_cidx]
+                    val target_pcnt = target_code.param_count
+                    val target_arity = target_code.fn_length
+                    var pnames: [text] = []
+                    var pni = 0
+                    while pni < target_arity and pni < target_pcnt:
+                        pnames.push("p{pni}")
+                        pni = pni + 1
+                    if target_arity < target_pcnt:
+                        pnames.push("__simple_len_{target_arity}")
+                    self.functions.push(JsFunction(name: fn_name, params: pnames, body: [], closure_env: global_scope, is_arrow: is_arr, uses_arguments: false))
+                    self.bytecode.set_state(new_fid, target_cidx + 2)
+                    self._bc_ensure_fn_meta(new_fid)
+                    if cap_cnt > 0:
+                        val flat_start = self.bc_fn_cell_flat.len()
+                        self.bc_fn_cell_start[new_fid] = flat_start
+                        self.bc_fn_cell_count[new_fid] = cap_cnt
+                        var ci = 0
+                        while ci < cap_cnt:
+                            self.bc_fn_cell_flat.push(r_tags[base + cap_first + ci] - JS_BC_TAG_CELL_OFFSET)
+                            ci = ci + 1
+                    if is_arr:
+                        self.bc_fn_has_lex_this[new_fid] = true
+                        self.bc_fn_lex_this[new_fid] = frame_this
+                    steps = steps - JS_SCOPE_STEP_COST
+                r_tags[dst] = JS_BC_TAG_VAL
+                r_vals[dst] = JsValue.Function(id: new_fid)
+
+            elif op == JS_BC_UN:
+                val dst = base + ops[at + 1]
+                val src = base + ops[at + 2]
+                val hint = ops[at + 4]
+                val t = r_tags[src]
+                if hint == JS_BC_UN_NOT:
+                    r_tags[dst] = JS_BC_TAG_BOOL
+                    r_ints[dst] = if _bc_is_truthy(r_tags, r_nums, r_ints, r_vals, src): 0 else: 1
+                    continue
+                elif hint == JS_BC_UN_NEG and t == JS_BC_TAG_INT:
+                    val iv = r_ints[src]
+                    if iv != 0:
+                        r_tags[dst] = JS_BC_TAG_INT
+                        r_ints[dst] = 0 - iv
+                    else:
+                        r_tags[dst] = JS_BC_TAG_NUM
+                        r_nums[dst] = -0.0
+                    continue
+                elif hint == JS_BC_UN_NEG and t == JS_BC_TAG_NUM:
+                    r_tags[dst] = JS_BC_TAG_NUM
+                    r_nums[dst] = r_nums[src] * -1.0
+                    continue
+                elif hint == JS_BC_UN_POS and t == JS_BC_TAG_INT:
+                    r_tags[dst] = JS_BC_TAG_INT
+                    r_ints[dst] = r_ints[src]
+                    continue
+                elif hint == JS_BC_UN_POS and t == JS_BC_TAG_NUM:
+                    r_tags[dst] = JS_BC_TAG_NUM
+                    r_nums[dst] = r_nums[src]
+                    continue
+                elif hint == JS_BC_UN_TYPEOF:
+                    var tstr = "undefined"
+                    if t == JS_BC_TAG_INT or t == JS_BC_TAG_NUM: tstr = "number"
+                    elif t == JS_BC_TAG_BOOL: tstr = "boolean"
+                    elif t == JS_BC_TAG_UNDEF: tstr = "undefined"
+                    elif t == JS_BC_TAG_NULL: tstr = "object"
+                    else: tstr = typeof_value(r_vals[src])
+                    r_tags[dst] = JS_BC_TAG_VAL
+                    r_vals[dst] = JsValue.String(v: tstr)
+                    continue
+                val v = _bc_box(r_tags, r_nums, r_ints, r_vals, src)
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                val ures = self.eval_unary(names[ops[at + 5]], JsExpression.Literal(value: v), global_scope)
+                steps = self.execution_steps_remaining
+                if ures.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return ures
+                if self.control_thrown:
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, ures.unwrap())
+
+            elif op == JS_BC_EVAL:
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                val eres = self._bytecode_global(exprs[ops[at + 5]], global_scope)
+                steps = self.execution_steps_remaining
+                if eres.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return eres
+                if self.control_thrown:
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1], eres.unwrap())
+
+            elif op == JS_BC_ARRAY:
+                val dst = base + ops[at + 1]
+                val first = base + ops[at + 2]
+                val cnt = ops[at + 3]
+                val arr_id = self.create_object()
+                var ai = 0
+                while ai < cnt:
+                    self.set_object_property(arr_id, "{ai}", _bc_box(r_tags, r_nums, r_ints, r_vals, first + ai))
+                    ai = ai + 1
+                self.set_object_property(arr_id, "length", JsValue.Number(v: cnt.to_f64()))
+                r_tags[dst] = JS_BC_TAG_VAL
+                r_vals[dst] = JsValue.Array(id: arr_id)
+
+            elif op == JS_BC_OBJ:
+                val dst = base + ops[at + 1]
+                r_tags[dst] = JS_BC_TAG_VAL
+                r_vals[dst] = JsValue.Object(id: self.create_object())
+
+            elif op == JS_BC_OBJ_PROP:
+                val val_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
+                val obj_id = _get_obj_id(r_vals[base + ops[at + 2]])
+                val kind = ops[at + 4]
+                if obj_id >= 0:
+                    if kind == 0:
+                        self.set_object_property(obj_id, names[ops[at + 5]], val_v)
+                    elif kind == 1:
+                        val kv = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
+                        self.set_object_property(obj_id, _bc_computed_key(kv), val_v)
+                    elif kind == 2:
+                        self._copy_own_enumerables(obj_id, val_v)
+                    elif kind == 3:
+                        self.has_accessors = true
+                        self._set_hidden_property(obj_id, names[ops[at + 5]], val_v)
+                    else:
+                        if _get_obj_id(val_v) >= 0 or strict_equals(val_v, JsValue.Null):
+                            self._set_hidden_property(obj_id, "__proto__", val_v)
+
+            elif op == JS_BC_ARGUMENTS:
+                val dst = base + ops[at + 1]
+                if not frame_args_made:
+                    val args_oid = self.create_object()
+                    var ai = 0
+                    while ai < frame_arg_count:
+                        self.set_object_property(args_oid, ai.to_text(), self.bc_call_args_vals[frame_arg_start + ai])
+                        ai = ai + 1
+                    self.set_object_property(args_oid, "length", JsValue.Number(v: frame_arg_count.to_f64()))
+                    frame_args_obj = JsValue.Object(id: args_oid)
+                    frame_args_made = true
+                r_tags[dst] = JS_BC_TAG_VAL
+                r_vals[dst] = frame_args_obj
+
+            elif op == JS_BC_THROW:
+                thrown_val = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
+                throw_pc = pc - 1
+                vm_throwing = true
+
+            elif op == JS_BC_FINALLY_END:
+                val kr = base + ops[at + 1]
+                val vr = base + ops[at + 2]
+                val tr = base + ops[at + 3]
+                val tidx = ops[at + 4]
+                val ktag = r_tags[kr]
+                val kind = if ktag == JS_BC_TAG_INT: r_ints[kr] elif ktag == JS_BC_TAG_NUM: f64_to_i64(r_nums[kr]) else: 0
+                if kind == 2:
+                    thrown_val = _bc_box(r_tags, r_nums, r_ints, r_vals, vr)
+                    throw_pc = code.try_starts[tidx]
+                    exclude_try = tidx
+                    vm_throwing = true
+                elif kind == 1:
+                    val outer = code.try_outer_indices[tidx]
+                    if outer >= 0:
+                        r_tags[base + code.try_kind_regs[outer]] = JS_BC_TAG_INT
+                        r_ints[base + code.try_kind_regs[outer]] = 1
+                        _bc_copy_reg(r_tags, r_nums, r_ints, r_vals, base + code.try_val_regs[outer], vr)
+                        pc = code.try_finally_pcs[outer]
+                    elif sp == 0:
+                        val ret_v = if frame_is_new: frame_this else: _bc_box(r_tags, r_nums, r_ints, r_vals, vr)
+                        self.execution_steps_remaining = steps
+                        self.bc_reg_top = saved_top
+                        self.bc_stack_top = saved_sp
+                        self.bc_call_args_top = saved_args_top
+                        self.js_nesting = saved_nesting
+                        return Ok(ret_v)
+                    else:
+                        sp = sp - 1
+                        val abs_sp = saved_sp + sp
+                        self.bc_stack_top = abs_sp
+                        if code.args_cache_reg >= 0:
+                            self.bc_call_args_top = frame_arg_start
+                        val ret_dst = self.bc_stack_base[abs_sp] + self.bc_stack_ret[abs_sp]
+                        if frame_is_new:
+                            _bc_unbox(r_tags, r_nums, r_ints, r_vals, ret_dst, frame_this)
+                        else:
+                            _bc_copy_reg(r_tags, r_nums, r_ints, r_vals, ret_dst, vr)
+                        code_idx = self.bc_stack_code[abs_sp]
+                        fn_id = self.bc_stack_fn[abs_sp]
+                        pc = self.bc_stack_pc[abs_sp]
+                        base = self.bc_stack_base[abs_sp]
+                        frame_is_new = self.bc_stack_new[abs_sp]
+                        frame_this = self.bc_stack_this_v[abs_sp]
+                        frame_arg_start = self.bc_stack_arg_start[abs_sp]
+                        frame_arg_count = self.bc_stack_arg_count[abs_sp]
+                        frame_args_made = self.bc_stack_args_made[abs_sp]
+                        frame_args_obj = self.bc_stack_args_obj[abs_sp]
+                        code = self.bytecode.codes[code_idx]
+                        ops = code.ops
+                        const_tags = code.const_tags
+                        const_nums = code.const_nums
+                        const_ints = code.const_ints
+                        consts = code.consts
+                        names = code.names
+                        exprs = code.exprs
+                        sub_indices = code.sub_code_indices
+                        up_start = if fn_id >= 0 and fn_id < self.bc_fn_cell_start.len(): self.bc_fn_cell_start[fn_id] else: -1
+                        self.bc_reg_top = base + code.register_count
+                elif kind == 3:
+                    val tgt = if r_tags[tr] == JS_BC_TAG_INT: r_ints[tr] else: f64_to_i64(r_nums[tr])
+                    val outer = code.try_outer_indices[tidx]
+                    if outer >= 0 and (tgt < code.try_starts[outer] or tgt >= code.try_finally_pcs[outer]):
+                        r_tags[base + code.try_kind_regs[outer]] = JS_BC_TAG_INT
+                        r_ints[base + code.try_kind_regs[outer]] = 3
+                        r_tags[base + code.try_target_regs[outer]] = JS_BC_TAG_INT
+                        r_ints[base + code.try_target_regs[outer]] = tgt
+                        pc = code.try_finally_pcs[outer]
+                    else:
+                        pc = tgt
+
+            elif op == JS_BC_TEMPLATE:
+                val dst = base + ops[at + 1]
+                val first = base + ops[at + 2]
+                val cnt = ops[at + 3]
+                val qstart = ops[at + 4]
+                var out_s = ""
+                var ti = 0
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                while ti <= cnt:
+                    out_s = out_s + code.quasis[qstart + ti]
+                    if ti < cnt:
+                        val ev = _bc_box(r_tags, r_nums, r_ints, r_vals, first + ti)
+                        val tres = self.js_value_text_in(ev, global_scope)
+                        if tres.is_err():
+                            self.bc_reg_top = saved_top
+                            self.bc_stack_top = saved_sp
+                            self.bc_call_args_top = saved_args_top
+                            self.js_nesting = saved_nesting
+                            return Err(tres.unwrap_err())
+                        if self.control_thrown:
+                            break
+                        out_s = out_s + tres.unwrap()
+                    ti = ti + 1
+                steps = self.execution_steps_remaining
+                if self.control_thrown:
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                r_tags[dst] = JS_BC_TAG_VAL
+                r_vals[dst] = JsValue.String(v: out_s)
+
+            elif op == JS_BC_INSTANCEOF:
+                val dst = base + ops[at + 1]
+                val lv = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
+                val rv = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
+                val rexpr = exprs[ops[at + 5]]
+                if not self._js_instanceof_rhs_ok(rv, rexpr):
+                    thrown_val = JsValue.String(v: "TypeError: Right-hand side of 'instanceof' is not callable")
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                r_tags[dst] = JS_BC_TAG_BOOL
+                r_ints[dst] = if self._js_instance_of(lv, rv, rexpr): 1 else: 0
+
+            elif op == JS_BC_IN:
+                val dst = base + ops[at + 1]
+                val kv = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
+                val ov = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                val ires = self.eval_expression(JsExpression.InExpr(left: JsExpression.Literal(value: kv), right: JsExpression.Literal(value: ov)), global_scope)
+                steps = self.execution_steps_remaining
+                if ires.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return ires
+                if self.control_thrown:
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, ires.unwrap())
+
+            elif op == JS_BC_DELETE:
+                val dst = base + ops[at + 1]
+                val dmode = ops[at + 4]
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                var dres: JsBrowserResult<JsValue> = Ok(JsValue.Boolean(v: true))
+                if dmode == 0:
+                    dres = self._delete_property(_bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2]), names[ops[at + 5]])
+                elif dmode == 1:
+                    val obj_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 2])
+                    val key_v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 3])
+                    dres = self._delete_property(obj_v, _bc_computed_key(key_v))
+                else:
+                    dres = self.eval_delete(exprs[ops[at + 5]], global_scope)
+                steps = self.execution_steps_remaining
+                if dres.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return dres
+                if self.control_thrown:
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = _BC_UNDEF
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+                _bc_unbox(r_tags, r_nums, r_ints, r_vals, dst, dres.unwrap())
+
+            elif op == JS_BC_DECLG:
+                self.exec_var_hoist([names[ops[at + 5]]], global_scope)
+
             elif op == JS_BC_SETG:
-                val stored = self.eval_assignment(code.exprs[e], JsExpression.Literal(value: regs[a]), global_scope)?
+                val v = _bc_box(r_tags, r_nums, r_ints, r_vals, base + ops[at + 1])
+                self.execution_steps_remaining = steps
+                self.js_nesting = saved_nesting + (sp * JS_REENTRY_WEIGHT)
+                val sres = self.eval_assignment(exprs[ops[at + 5]], JsExpression.Literal(value: v), global_scope)
+                steps = self.execution_steps_remaining
+                if sres.is_err():
+                    self.bc_reg_top = saved_top
+                    self.bc_stack_top = saved_sp
+                    self.bc_call_args_top = saved_args_top
+                    self.js_nesting = saved_nesting
+                    return sres
                 if self.control_thrown:
-                    return Ok(JsValue.Undefined)
+                    thrown_val = self.thrown_value
+                    self.control_thrown = false
+                    self.thrown_value = JsValue.Undefined
+                    throw_pc = pc - 1
+                    vm_throwing = true
+                    continue
+
             else:
+                self.execution_steps_remaining = steps
+                self.bc_reg_top = saved_top
+                self.bc_stack_top = saved_sp
+                self.bc_call_args_top = saved_args_top
+                self.js_nesting = saved_nesting
                 return Err(js_script_error("InternalError: unknown bytecode instruction {op}"))
+
+        self.execution_steps_remaining = steps
+        self.bc_reg_top = saved_top
+        self.bc_stack_top = saved_sp
+        self.bc_call_args_top = saved_args_top
+        self.js_nesting = saved_nesting
         Ok(JsValue.Undefined)
 
 export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
