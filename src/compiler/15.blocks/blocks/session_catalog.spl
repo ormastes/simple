@@ -83,6 +83,10 @@ struct SessionCatalogEntry:
     domain_spec: DomainRegionSpec
     source_module: text
 
+struct SessionBlockBinding:
+    alias_name: text
+    block_def: BlockDefinition
+
 struct CapturedRegionEnvelope:
     alias_name: text
     payload: text
@@ -96,7 +100,14 @@ struct SessionBlockCatalog:
     builtin_keywords: [text]
     imported_regions: [SessionCatalogEntry]
     extension_dialects: [ExtensionDialectSpec]
+    block_bindings: [SessionBlockBinding]
     frozen: bool
+
+fn _catalog_list_contains_text(items: [text], needle: text) -> bool:
+    for item in items:
+        if item == needle:
+            return true
+    false
 
 impl SessionBlockCatalog:
     static fn empty(session_epoch: i64) -> SessionBlockCatalog:
@@ -105,6 +116,7 @@ impl SessionBlockCatalog:
             builtin_keywords: [],
             imported_regions: [],
             extension_dialects: [],
+            block_bindings: [],
             frozen: true
         )
 
@@ -112,6 +124,37 @@ impl SessionBlockCatalog:
         # Domain-free compilation (FE-03): when no domain regions or extensions
         # are imported for a unit, zero domain side-tables or providers load.
         not self.imported_regions.is_empty() or not self.extension_dialects.is_empty()
+
+    fn is_block_keyword(kind: text) -> bool:
+        for kw in self.builtin_keywords:
+            if kw == kind:
+                return true
+        for entry in self.imported_regions:
+            if entry.local_alias == kind:
+                return true
+        for binding in self.block_bindings:
+            if binding.alias_name == kind:
+                return true
+        false
+
+    fn lookup_block(kind: text) -> BlockDefinition?:
+        for binding in self.block_bindings:
+            if binding.alias_name == kind:
+                return Some(binding.block_def)
+        None
+
+    fn all_block_keywords() -> [text]:
+        var keywords: [text] = []
+        for kw in self.builtin_keywords:
+            if not _catalog_list_contains_text(keywords, kw):
+                keywords.push(kw)
+        for entry in self.imported_regions:
+            if not _catalog_list_contains_text(keywords, entry.local_alias):
+                keywords.push(entry.local_alias)
+        for binding in self.block_bindings:
+            if not _catalog_list_contains_text(keywords, binding.alias_name):
+                keywords.push(binding.alias_name)
+        keywords
 
     fn resolve_region_alias(alias_name: text) -> Result<SessionCatalogEntry, CaptureEnvelopeError>:
         for entry in self.imported_regions:
@@ -153,6 +196,7 @@ struct SessionCatalogBuilder:
     builtin_keywords: [text]
     imported_regions: [SessionCatalogEntry]
     extension_dialects: [ExtensionDialectSpec]
+    block_bindings: [SessionBlockBinding]
     errors: [CaptureEnvelopeError]
 
 impl SessionCatalogBuilder:
@@ -162,6 +206,7 @@ impl SessionCatalogBuilder:
             builtin_keywords: [],
             imported_regions: [],
             extension_dialects: [],
+            block_bindings: [],
             errors: []
         )
 
@@ -179,11 +224,15 @@ impl SessionCatalogBuilder:
         var dialects: [ExtensionDialectSpec] = []
         for d in base.extension_dialects:
             dialects.push(d)
+        var bindings: [SessionBlockBinding] = []
+        for b in base.block_bindings:
+            bindings.push(b)
         SessionCatalogBuilder(
             session_epoch: session_epoch,
             builtin_keywords: keywords,
             imported_regions: regions,
             extension_dialects: dialects,
+            block_bindings: bindings,
             errors: []
         )
 
@@ -192,6 +241,27 @@ impl SessionCatalogBuilder:
             if existing == keyword:
                 return
         self.builtin_keywords.push(keyword)
+
+    me register_builtin_block(block_def: BlockDefinition):
+        val kind = block_def.kind()
+        self.register_builtin_keyword(kind)
+        var updated: [SessionBlockBinding] = []
+        var replaced = false
+        for existing in self.block_bindings:
+            if existing.alias_name == kind:
+                updated.push(SessionBlockBinding(alias_name: kind, block_def: block_def))
+                replaced = true
+            else:
+                updated.push(existing)
+        if not replaced:
+            updated.push(SessionBlockBinding(alias_name: kind, block_def: block_def))
+        self.block_bindings = updated
+
+    me bind_imported_block(local_alias: text, spec: DomainRegionSpec, source_module: text, block_def: BlockDefinition) -> bool:
+        if not self.bind_imported_region(local_alias, spec, source_module):
+            return false
+        self.block_bindings.push(SessionBlockBinding(alias_name: local_alias, block_def: block_def))
+        true
 
     me bind_imported_region(local_alias: text, spec: DomainRegionSpec, source_module: text) -> bool:
         if not alias_spelling_is_valid(local_alias):
@@ -270,6 +340,7 @@ impl SessionCatalogBuilder:
             builtin_keywords: self.builtin_keywords,
             imported_regions: self.imported_regions,
             extension_dialects: self.extension_dialects,
+            block_bindings: self.block_bindings,
             frozen: true
         ))
 

@@ -10,7 +10,8 @@ use compiler.frontend.core.lexer_struct.{CoreLexer, make_core_lexer, core_lexer_
 use compiler.frontend.core.lexer_types.{Token, TokenKind, LexSpan, lex_token_eof, lex_span_new, span_merge, token_kind_from_code}
 use compiler.frontend.treesitter_types.*
 use compiler.frontend.block_types.{PreLexInfo, BlockSkipPolicy, BlockOutlineInfo}
-use compiler.blocks.registry.{BlockRegistry}
+use compiler.blocks.session_catalog.{SessionBlockCatalog}
+use compiler.blocks.registry.{block_registry_to_session_catalog}
 use compiler.blocks.default_composition.{block_registry}
 use compiler.frontend.core.region_kinds.{is_custom_block_kind}
 
@@ -51,9 +52,9 @@ struct TreeSitter:
     current_context: text
     fast_mode: bool         # If true, skip Skippable blocks and only outline OutlineRequired
     heuristic_mode: bool    # If true, use line-based error-tolerant parsing instead of lexer
-    # # DESUGARED: registry: BlockRegistry
-    has_registry: bool
-    registry: BlockRegistry
+    # # DESUGARED: catalog: SessionBlockCatalog
+    has_catalog: bool
+    catalog: SessionBlockCatalog
     core_lexer: CoreLexer = make_core_lexer("")
     use_core_lexer: bool = false
 
@@ -78,12 +79,38 @@ fn treesitter_new(source: text) -> TreeSitter:
             current_context: "",
             fast_mode: false,
             heuristic_mode: false,
-            has_registry: false,
-            registry: BlockRegistry.new(),
+            has_catalog: false,
+            catalog: SessionBlockCatalog.empty(0),
             core_lexer: make_core_lexer(source),
             use_core_lexer: true
         )
         ts.advance()  # Prime this actual mutable parser, not a by-value helper copy
+        ts
+
+
+fn treesitter_with_catalog(source: text, catalog: SessionBlockCatalog) -> TreeSitter:
+        """Create a TreeSitter bound to an immutable SessionBlockCatalog."""
+        val lexer = Lexer(dummy: 0)
+        var ts = TreeSitter(
+            lexer: lexer,
+            current: lex_token_eof(1),
+            previous: lex_token_eof(1),
+            errors: [],
+            source: source,
+            has_doc_comment: false,
+            doc_comment: "",
+            inline_blocks: [],
+            asm_blocks: [],
+            has_current_context: false,
+            current_context: "",
+            fast_mode: false,
+            heuristic_mode: false,
+            has_catalog: true,
+            catalog: catalog,
+            core_lexer: make_core_lexer(source),
+            use_core_lexer: true
+        )
+        ts.advance()
         ts
 
 
@@ -93,7 +120,15 @@ fn treesitter_with_fast_mode(fast_mode: bool) -> TreeSitter:
         In fast mode, Skippable blocks are stored as opaque outlines,
         and only OutlineRequired blocks get treesitter_outline called.
         """
-        val lexer = lexer_new("")
+        treesitter_with_fast_mode_catalog(
+            fast_mode,
+            block_registry_to_session_catalog(block_registry(), 0)
+        )
+
+
+fn treesitter_with_fast_mode_catalog(fast_mode: bool, catalog: SessionBlockCatalog) -> TreeSitter:
+        """Create a fast-mode TreeSitter backed by an explicit SessionBlockCatalog."""
+        val lexer = Lexer(dummy: 0)
         TreeSitter(
             lexer: lexer,
             current: lex_token_eof(1),
@@ -108,8 +143,8 @@ fn treesitter_with_fast_mode(fast_mode: bool) -> TreeSitter:
             current_context: "",
             fast_mode: fast_mode,
             heuristic_mode: false,
-            has_registry: true,
-            registry: block_registry(),
+            has_catalog: true,
+            catalog: catalog,
             core_lexer: make_core_lexer(""),
             use_core_lexer: true
         )
@@ -137,8 +172,32 @@ fn treesitter_with_heuristic_mode(enabled: bool) -> TreeSitter:
             current_context: "",
             fast_mode: false,
             heuristic_mode: enabled,
-            has_registry: false,
-            registry: BlockRegistry.new(),
+            has_catalog: false,
+            catalog: SessionBlockCatalog.empty(0),
+            core_lexer: make_core_lexer(""),
+            use_core_lexer: false
+        )
+
+
+fn treesitter_with_heuristic_mode_catalog(enabled: bool, catalog: SessionBlockCatalog) -> TreeSitter:
+        """Create heuristic-mode TreeSitter bound to an explicit SessionBlockCatalog."""
+        val lexer = Lexer(dummy: 0)
+        TreeSitter(
+            lexer: lexer,
+            current: lex_token_eof(1),
+            previous: lex_token_eof(1),
+            errors: [],
+            source: "",
+            has_doc_comment: false,
+            doc_comment: "",
+            inline_blocks: [],
+            asm_blocks: [],
+            has_current_context: false,
+            current_context: "",
+            fast_mode: false,
+            heuristic_mode: enabled,
+            has_catalog: true,
+            catalog: catalog,
             core_lexer: make_core_lexer(""),
             use_core_lexer: false
         )
@@ -146,6 +205,9 @@ fn treesitter_with_heuristic_mode(enabled: bool) -> TreeSitter:
 
 fn treesitter_with_source(self: TreeSitter, source: text) -> TreeSitter:
         self.with_source(source)
+
+fn treesitter_with_session_catalog(self: TreeSitter, catalog: SessionBlockCatalog) -> TreeSitter:
+        self.with_session_catalog(catalog)
 
 me treesitter_advance(self: TreeSitter) -> Token:
         self.advance()
@@ -199,11 +261,20 @@ impl TreeSitter:
     static fn new(source: text) -> TreeSitter:
         treesitter_new(source)
 
+    static fn with_catalog(source: text, catalog: SessionBlockCatalog) -> TreeSitter:
+        treesitter_with_catalog(source, catalog)
+
     static fn with_fast_mode(fast_mode: bool) -> TreeSitter:
         treesitter_with_fast_mode(fast_mode)
 
+    static fn with_fast_mode_catalog(fast_mode: bool, catalog: SessionBlockCatalog) -> TreeSitter:
+        treesitter_with_fast_mode_catalog(fast_mode, catalog)
+
     static fn with_heuristic_mode(enabled: bool) -> TreeSitter:
         treesitter_with_heuristic_mode(enabled)
+
+    static fn with_heuristic_mode_catalog(enabled: bool, catalog: SessionBlockCatalog) -> TreeSitter:
+        treesitter_with_heuristic_mode_catalog(enabled, catalog)
 
     fn with_source(source: text) -> TreeSitter:
         var next = self
@@ -212,6 +283,28 @@ impl TreeSitter:
         next.source = source
         next.advance()
         next
+
+    fn with_session_catalog(catalog: SessionBlockCatalog) -> TreeSitter:
+        var next = self
+        next.has_catalog = true
+        next.catalog = catalog
+        if next.use_core_lexer:
+            next.core_lexer = make_core_lexer(next.source)
+            next.previous = lex_token_eof(1)
+            next.current = lex_token_eof(1)
+            next.advance()
+        next
+
+    fn is_block_keyword(kind: text) -> bool:
+        if self.has_catalog:
+            return self.catalog.is_block_keyword(kind)
+        is_custom_block_kind(kind)
+
+    fn is_block_start_token(tok_text: text, end_char: i64) -> bool:
+        if not self.is_block_keyword(tok_text):
+            return false
+        val chars_len = self.core_lexer.source_chars.len()
+        end_char < chars_len and self.core_lexer.source_chars[end_char] == "{{"
 
 
     me next_token_from_source() -> Token:
@@ -228,10 +321,8 @@ impl TreeSitter:
             val start_char = if kind_code == 182 or kind_code == 190: end_char else: core_lexer_token_start(self.core_lexer)
             val start_byte = ts_core_char_to_byte(self.core_lexer, start_char)
             val end_byte = ts_core_char_to_byte(self.core_lexer, end_char)
-            if kind_code == 6 and is_custom_block_kind(tok_text):
-                val chars_len = self.core_lexer.source_chars.len()
-                if end_char < chars_len and self.core_lexer.source_chars[end_char] == "{{":
-                    kind_code = 240
+            if kind_code == 6 and self.is_block_start_token(tok_text, end_char):
+                kind_code = 240
             return Token(
                 kind: token_kind_from_code(kind_code),
                 span: lex_span_new(start_byte, end_byte, line, col),
@@ -359,9 +450,15 @@ impl TreeSitter:
         Both lexers are value structs, so scanning a copy leaves self intact."""
         if self.use_core_lexer:
             val scan_result = core_lexer_next_token(self.core_lexer)
+            val next_lx = scan_result[0]
             var kind_code: i64 = scan_result[1]
             if kind_code == 0:
                 kind_code = 190
+            if kind_code == 6:
+                val tok_text = core_lexer_token_text(next_lx)
+                val end_char = core_lexer_token_end(next_lx)
+                if self.is_block_start_token(tok_text, end_char):
+                    kind_code = 240
             return token_kind_from_code(kind_code)
         var lexer = self.lexer
         lexer_next_token(lexer).kind
