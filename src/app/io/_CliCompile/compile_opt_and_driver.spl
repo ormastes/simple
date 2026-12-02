@@ -7,10 +7,10 @@
 # Helpers from cli_ops.spl
 use app.io.cli_ops (env_set, _cli_eprint, _cli_dir_create_impl, _cli_file_write_impl, _cli_file_copy_impl, _cli_process_run, _cli_shell, _cli_shell_bool, _cli_file_exists_impl, _cli_file_read_impl, _cli_driver_binary)
 use app.io.env_ops (env_get)
-use app.io._CliCompile.compile_targets.{compile_vhdl, compile_cuda, compile_opencl, compile_c_backend, compile_simpleos}
+use app.io._CliCompile.compile_targets.{compile_simpleos}
 
 # Pure Simple compiler driver (use desugared static methods for interpreter compatibility)
-use compiler.driver.driver (compiler_driver_create, compiler_driver_run_compile, aot_file, aot_c_file, aot_cuda_file, aot_opencl_file, aot_vhdl_file, compile_to_smf)
+use compiler.driver.driver (compiler_driver_create, compiler_driver_run_compile, aot_file, compile_to_smf)
 use lazy compiler.driver.driver_api (aot_native_file_with_backend, aot_native_project_with_backend)
 use lazy compiler.backend.linker.lib_smf_writer (LibSmfBuilder)
 use lazy app.compile.native (compile_native_source)
@@ -41,6 +41,41 @@ fn _cli_compile_default_stem(path_text: text) -> text:
         base.substring(0, dot)
     else:
         base
+
+fn _cli_non_host_canonical_backend_v1(backend: text, emit_c: bool) -> text:
+    if emit_c and backend == "auto":
+        return "c"
+    match backend:
+        case "c" | "cpp" | "ccodegen": "c"
+        case "cuda" | "ptx": "cuda"
+        case "hip" | "hip-cpp" | "rocm": "hip"
+        case "opencl" | "opencl-c" | "opencl-spirv" | "cl": "opencl"
+        case "vulkan" | "spirv": "vulkan"
+        case "vhdl": "vhdl"
+        case "wasm" | "wasm32" | "wasm64": "wasm"
+        case "lua": "lua"
+        case "lean": "lean"
+        case "metal": "metal"
+        case "tla": "tla"
+        case _: ""
+
+fn _cli_non_host_default_output_v1(source_file: text, canonical_backend: text, output_file: text) -> text:
+    if output_file != "":
+        return output_file
+    val ext = match canonical_backend:
+        case "c": ".cpp"
+        case "cuda": ".ptx"
+        case "hip": ".hip"
+        case "opencl": ".cl"
+        case "vulkan": ".spvasm"
+        case "vhdl": ".vhd"
+        case "wasm": ".wat"
+        case "lua": ".lua"
+        case "lean": ".lean"
+        case "metal": ".metal"
+        case "tla": ".tla"
+        case _: ".out"
+    source_file.replace(".spl", ext)
 
 fn cli_native_default_opt_level() -> i64:
     3
@@ -791,24 +826,6 @@ pub fn cli_compile(args: [text]) -> i64:
             return 1
         return cli_compile_dynamic_driver_library(source_file, output_file, backend, verbose, release, low_memory)
 
-    if backend == "vhdl":
-        if mcdc_route_requested:
-            cli_reject_unsupported_mcdc_route("the VHDL backend", mcdc_mode_text)
-            return 1
-        return compile_vhdl(source_file, output_file, verbose)
-
-    if backend == "cuda" or backend == "ptx":
-        if mcdc_route_requested:
-            cli_reject_unsupported_mcdc_route("the CUDA backend", mcdc_mode_text)
-            return 1
-        return compile_cuda(source_file, output_file, verbose)
-
-    if backend == "opencl" or backend == "opencl-c" or backend == "opencl-spirv" or backend == "cl":
-        if mcdc_route_requested:
-            cli_reject_unsupported_mcdc_route("the OpenCL backend", mcdc_mode_text)
-            return 1
-        return compile_opencl(source_file, output_file, verbose)
-
     if backend == "vulkan" or backend == "spirv":
         if mcdc_route_requested:
             cli_reject_unsupported_mcdc_route("the Vulkan backend", mcdc_mode_text)
@@ -820,11 +837,15 @@ pub fn cli_compile(args: [text]) -> i64:
             vulkan_output = source_file.replace(".spl", ".spvasm")
         return cli_compile_pure_simple(source_file, vulkan_output, "vulkan", "vulkan", verbose, release, low_memory, opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text, mcdc_owner_bytes, mcdc_global_bytes)
 
-    if backend == "c" or backend == "cpp" or backend == "ccodegen" or emit_c:
+    val non_host_backend = _cli_non_host_canonical_backend_v1(backend, emit_c)
+    if non_host_backend != "":
         if mcdc_route_requested:
-            cli_reject_unsupported_mcdc_route("the C backend", mcdc_mode_text)
+            cli_reject_unsupported_mcdc_route("the {non_host_backend} backend", mcdc_mode_text)
             return 1
-        return compile_c_backend(source_file, output_file, verbose)
+        val out = _cli_non_host_default_output_v1(source_file, non_host_backend, output_file)
+        return cli_compile_pure_simple(source_file, out, "native", non_host_backend, verbose, release, low_memory,
+            opt_level, profile, debug_trace_level, coverage_enabled, mcdc_mode_text,
+            mcdc_owner_bytes, mcdc_global_bytes, false, target, nogc_require_strict, "")
 
     # LLVM and native compilation — route through Pure Simple driver or native pipeline
     if backend == "llvm" or backend == "llvm-lib" or backend == "llvmlib" or emit == "native":

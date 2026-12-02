@@ -3,8 +3,11 @@ use compiler.driver.driver_pipeline.*
 use compiler.driver.driver_aot_output.*
 # VHDL is plugin-owned and reached only through the install-once lane slot;
 # the kernel driver never imports plugins.backend_vhdl or the HWIR closure.
-use compiler.driver.driver_vhdl_lane.{driver_vhdl_lane_compile_v1}
+use compiler.driver.driver_vhdl_lane.{driver_vhdl_lane_compile_v1, installed_driver_vhdl_lane_name_v1}
 use compiler.driver.driver_backend_plugin_selection.{driver_portable_mir_backend_v1}
+use compiler.backend.backend_plugin.plugin_search.{resolve_backend_plugin_path_v1}
+use compiler.backend.static_backend_registry.{active_static_backend_table_v1, select_static_backend_v1}
+use std.platform.{host_os}
 use compiler.driver.driver_log_helpers.{log_debug, log_error, log_phase, log_bootstrap_flat_warning, log_build_progress, log_build_progress_failure}
 use compiler.driver.driver_ice_boundary.{ice_boundary_finalize}
 use compiler.hir.hir_lowering.items.{bootstrap_hir_modules_reset}
@@ -104,6 +107,21 @@ fn _driver_default_output(input_files: [text]) -> text:
 # (compile_targets.spl); reading input_files[0] hashed a directory and, once
 # the read failed closed (ec19563b735), turned every default native-build into
 # a CodegenError.
+
+fn _driver_non_host_canonical_plugin_name_v1(backend_name: text) -> text:
+    match backend_name:
+        case "c" | "cpp" | "ccodegen": "c"
+        case "cuda" | "ptx": "cuda"
+        case "hip" | "hip-cpp" | "rocm": "hip"
+        case "opencl" | "opencl-c" | "opencl-spirv" | "cl": "opencl"
+        case "vulkan" | "spirv": "vulkan"
+        case "vhdl": "vhdl"
+        case "wasm" | "wasm32" | "wasm64": "wasm"
+        case "lua": "lua"
+        case "lean": "lean"
+        case "metal": "metal"
+        case "tla": "tla"
+        case _: ""
 
 impl CompilerDriver:
     fn mir_shard_link_only_v1(compile_mode_text: text) -> bool:
@@ -374,6 +392,29 @@ impl CompilerDriver:
         log_phase("aot:backend_name:start")
         val backend_name = self.ctx.options.backend
         log_phase("aot:backend_name:done")
+        val canonical_non_host = _driver_non_host_canonical_plugin_name_v1(backend_name)
+        if canonical_non_host != "":
+            if self.ctx.options.backend_plugin_path != "":
+                if canonical_non_host == "vhdl":
+                    return driver_vhdl_lane_compile_v1(self, output)
+                return self.compile_portable_mir_backend_v1(canonical_non_host, output)
+            val static_installed = if canonical_non_host == "vhdl":
+                installed_driver_vhdl_lane_name_v1() != ""
+            else:
+                select_static_backend_v1(canonical_non_host, active_static_backend_table_v1()).is_ok()
+            if not static_installed:
+                match resolve_backend_plugin_path_v1(
+                        canonical_non_host, self.ctx.native_target, host_os(), "", "1.0.0-rc.1", false):
+                    case Ok(plugin_path):
+                        var plugin_options = self.ctx.options
+                        plugin_options.backend_plugin_path = plugin_path
+                        self.ctx.options = plugin_options
+                        if canonical_non_host == "vhdl":
+                            return driver_vhdl_lane_compile_v1(self, output)
+                        return self.compile_portable_mir_backend_v1(canonical_non_host, output)
+                    case Err(search_error):
+                        return CompileResult.CodegenError(
+                            "PLUG-E-NOTFOUND: non-host backend '{backend_name}' (plugin '{canonical_non_host}') is not built into the host-only binary ({search_error.diagnostic()}); install a BackendPortV1 (simple_backend_plugin_v1) plugin or pass --backend-plugin=<path>")
         if self.ctx.options.backend_plugin_path != "":
             val portable_backend = driver_portable_mir_backend_v1(backend_name)
             if portable_backend != "":
