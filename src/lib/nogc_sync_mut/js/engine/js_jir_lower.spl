@@ -396,6 +396,19 @@ fn _js_jir_analyze_regs(code: JsCode, callee_ret_bools: Dict<i64, bool>, call_ta
                     return (false, [], false)
                 if masks[ra] != masks[rb]:
                     return (false, [], false)
+        elif op == JS_BC_LT_K_JMPF:
+            val ra = code.ops[at + 1]
+            val kb = code.ops[at + 2]
+            val kt = code.const_tags[kb]
+            val cmp = code.ops[at + 4]
+            if cmp == JS_BC_CMP_EQ3 or cmp == JS_BC_CMP_NE3:
+                if masks[ra] == (JS_JIR_TY_NUM | JS_JIR_TY_BOOL):
+                    return (false, [], false)
+                val k_is_bool = (kt == JS_BC_TAG_BOOL)
+                if k_is_bool and masks[ra] != JS_JIR_TY_BOOL:
+                    return (false, [], false)
+                if not k_is_bool and masks[ra] != JS_JIR_TY_NUM:
+                    return (false, [], false)
         elif op == JS_BC_CALL:
             val c_base = code.ops[at + 3]
             val d_cnt = code.ops[at + 4]
@@ -411,6 +424,7 @@ fn _js_jir_analyze_regs(code: JsCode, callee_ret_bools: Dict<i64, bool>, call_ta
 class JsJirFnBuilder:
     is_f64: bool
     num_type: i64
+    masks: [i64]
     locals: [i64]
     blocks: [JirBlock]
     cur_block: i64
@@ -450,9 +464,9 @@ class JsJirFnBuilder:
                     bool_regs.push(b_slot)
                     reg_active_bool.push(false)
                 else:
-                    val n_slot = param_count + locals.len()
+                    val ns = param_count + locals.len()
                     locals.push(num_type)
-                    num_regs.push(n_slot)
+                    num_regs.push(ns)
                     bool_regs.push(-1)
                     reg_active_bool.push(false)
             r = r + 1
@@ -463,6 +477,7 @@ class JsJirFnBuilder:
         JsJirFnBuilder(
             is_f64: is_f64,
             num_type: num_type,
+            masks: masks,
             locals: locals,
             blocks: blocks,
             cur_block: 0,
@@ -519,6 +534,54 @@ class JsJirFnBuilder:
         val ok_b = self.new_block()
         self.finish_block(jir_branch(cmp_z, self.trap_deopt_block, ok_b))
         self.switch_to(ok_b)
+
+    me emit_guard_i64_not_neg_zero_mul(lr: i64, rr: i64, prod: i64, param_count: i64):
+        val z_r = self.alloc_temp(JIR_TYPE_I64, param_count)
+        val is_z = self.alloc_temp(JIR_TYPE_BOOL, param_count)
+        self.emit(jir_const_i64(z_r, 0))
+        self.emit(jir_op(JIR_OP_EQ, is_z, prod, z_r))
+        val chk_b = self.new_block()
+        val ok_b = self.new_block()
+        self.finish_block(jir_branch(is_z, chk_b, ok_b))
+        self.switch_to(chk_b)
+        val l_neg = self.alloc_temp(JIR_TYPE_BOOL, param_count)
+        self.emit(jir_op(JIR_OP_LT_S, l_neg, lr, z_r))
+        val chk_r_b = self.new_block()
+        self.finish_block(jir_branch(l_neg, self.trap_deopt_block, chk_r_b))
+        self.switch_to(chk_r_b)
+        val r_neg = self.alloc_temp(JIR_TYPE_BOOL, param_count)
+        self.emit(jir_op(JIR_OP_LT_S, r_neg, rr, z_r))
+        self.finish_block(jir_branch(r_neg, self.trap_deopt_block, ok_b))
+        self.switch_to(ok_b)
+
+    me emit_guard_i64_not_neg_zero_rem(lr: i64, rem: i64, param_count: i64):
+        val z_r = self.alloc_temp(JIR_TYPE_I64, param_count)
+        val is_z = self.alloc_temp(JIR_TYPE_BOOL, param_count)
+        self.emit(jir_const_i64(z_r, 0))
+        self.emit(jir_op(JIR_OP_EQ, is_z, rem, z_r))
+        val chk_b = self.new_block()
+        val ok_b = self.new_block()
+        self.finish_block(jir_branch(is_z, chk_b, ok_b))
+        self.switch_to(chk_b)
+        val l_neg = self.alloc_temp(JIR_TYPE_BOOL, param_count)
+        self.emit(jir_op(JIR_OP_LT_S, l_neg, lr, z_r))
+        self.finish_block(jir_branch(l_neg, self.trap_deopt_block, ok_b))
+        self.switch_to(ok_b)
+
+    me sync_mixed_bool(bc_reg: i64, param_count: i64):
+        if self.masks[bc_reg] == (JS_JIR_TY_NUM | JS_JIR_TY_BOOL):
+            val one_r = self.alloc_temp(self.num_type, param_count)
+            val zero_r = self.alloc_temp(self.num_type, param_count)
+            if self.is_f64:
+                self.emit(jir_const_f64_bits(one_r, spl_f64_to_bits(1.0)))
+                self.emit(jir_const_f64_bits(zero_r, spl_f64_to_bits(0.0)))
+            else:
+                self.emit(jir_const_i64(one_r, 1))
+                self.emit(jir_const_i64(zero_r, 0))
+            self.emit(jir_select(self.num_regs[bc_reg], self.bool_regs[bc_reg], one_r, zero_r))
+            self.reg_active_bool[bc_reg] = false
+        else:
+            self.reg_active_bool[bc_reg] = true
 
     me ensure_num_reg(bc_reg: i64, param_count: i64) -> i64:
         val n_slot = self.num_regs[bc_reg]
@@ -648,6 +711,7 @@ fn _js_jir_emit_fn_body(
     masks: [i64],
     ret_is_bool: bool,
     call_targets: [i64],
+    callee_ret_bools: Dict<i64, bool>,
     mod_idx_by_fn_id: Dict<i64, i64>,
     osr_pc: i64,
     osr_live_regs: [i64],
@@ -779,7 +843,15 @@ fn _js_jir_emit_fn_body(
             if kt == JS_BC_TAG_BOOL:
                 val bval = code.const_ints[kb] != 0
                 b.emit(jir_const_bool(b.bool_regs[dst], bval))
-                b.reg_active_bool[dst] = true
+                if masks[dst] == (JS_JIR_TY_NUM | JS_JIR_TY_BOOL):
+                    if is_f64:
+                        val fv = if bval: 1.0 else: 0.0
+                        b.emit(jir_const_f64_bits(b.num_regs[dst], spl_f64_to_bits(fv)))
+                    else:
+                        b.emit(jir_const_i64(b.num_regs[dst], if bval: 1 else: 0))
+                    b.reg_active_bool[dst] = false
+                else:
+                    b.reg_active_bool[dst] = true
             elif is_f64:
                 val fv = if kt == JS_BC_TAG_NUM: code.const_nums[kb] else: code.const_ints[kb].to_f64()
                 b.emit(jir_const_f64_bits(b.num_regs[dst], spl_f64_to_bits(fv)))
@@ -792,7 +864,11 @@ fn _js_jir_emit_fn_body(
             val dst = code.ops[at + 1]
             val src = code.ops[at + 2]
             val src_is_b = (b.bool_regs[src] >= 0 and (b.num_regs[src] < 0 or b.reg_active_bool[src]))
-            if src_is_b and b.bool_regs[dst] >= 0:
+            if masks[dst] == JS_JIR_TY_BOOL:
+                val sb = b.ensure_bool_reg(src, entry_param_count)
+                b.emit(jir_copy(b.bool_regs[dst], sb))
+                b.reg_active_bool[dst] = true
+            elif src_is_b and b.bool_regs[dst] >= 0 and masks[dst] != (JS_JIR_TY_NUM | JS_JIR_TY_BOOL):
                 b.emit(jir_copy(b.bool_regs[dst], b.bool_regs[src]))
                 b.reg_active_bool[dst] = true
             else:
@@ -818,7 +894,7 @@ fn _js_jir_emit_fn_body(
                     else:
                         if is_eq: JIR_OP_EQ else: JIR_OP_NE
                     b.emit(jir_op(jop, b.bool_regs[dst], lr, rr))
-                b.reg_active_bool[dst] = true
+                b.sync_mixed_bool(dst, entry_param_count)
             elif d == JS_BC_FAST_LT or d == JS_BC_FAST_LE or d == JS_BC_FAST_GT or d == JS_BC_FAST_GE:
                 val lr = b.ensure_num_reg(rb, entry_param_count)
                 val rr = b.ensure_num_reg(rc, entry_param_count)
@@ -834,7 +910,7 @@ fn _js_jir_emit_fn_body(
                     elif d == JS_BC_FAST_GT: jop = JIR_OP_GT_S
                     else: jop = JIR_OP_GE_S
                 b.emit(jir_op(jop, b.bool_regs[dst], lr, rr))
-                b.reg_active_bool[dst] = true
+                b.sync_mixed_bool(dst, entry_param_count)
             elif is_f64:
                 val lr = b.ensure_num_reg(rb, entry_param_count)
                 val rr = b.ensure_num_reg(rc, entry_param_count)
@@ -854,10 +930,16 @@ fn _js_jir_emit_fn_body(
                 elif d == JS_BC_FAST_MUL:
                     b.emit_guard_i64_range(lr, JS_JIR_SAFE_MUL_MIN, JS_JIR_SAFE_MUL_MAX, entry_param_count)
                     b.emit_guard_i64_range(rr, JS_JIR_SAFE_MUL_MIN, JS_JIR_SAFE_MUL_MAX, entry_param_count)
-                    b.emit(jir_op(JIR_OP_MUL, b.num_regs[dst], lr, rr))
+                    val prod = b.alloc_temp(JIR_TYPE_I64, entry_param_count)
+                    b.emit(jir_op(JIR_OP_MUL, prod, lr, rr))
+                    b.emit_guard_i64_not_neg_zero_mul(lr, rr, prod, entry_param_count)
+                    b.emit(jir_copy(b.num_regs[dst], prod))
                 elif d == JS_BC_FAST_MOD:
                     b.emit_guard_i64_nonzero(rr, entry_param_count)
-                    b.emit(jir_op(JIR_OP_REM_S, b.num_regs[dst], lr, rr))
+                    val rem = b.alloc_temp(JIR_TYPE_I64, entry_param_count)
+                    b.emit(jir_op(JIR_OP_REM_S, rem, lr, rr))
+                    b.emit_guard_i64_not_neg_zero_rem(lr, rem, entry_param_count)
+                    b.emit(jir_copy(b.num_regs[dst], rem))
                 else:
                     # Bitwise / shift in 32-bit JS semantics
                     b.emit_guard_i64_range(lr, JS_JIR_I32_MIN, JS_JIR_I32_MAX, entry_param_count)
@@ -939,7 +1021,7 @@ fn _js_jir_emit_fn_body(
                 b.emit(jir_const_bool(t_b, true))
                 b.emit(jir_const_bool(f_b, false))
                 b.emit(jir_select(b.bool_regs[dst], sb, f_b, t_b))
-                b.reg_active_bool[dst] = true
+                b.sync_mixed_bool(dst, entry_param_count)
             elif hint == JS_BC_UN_POS:
                 val sr = b.ensure_num_reg(src, entry_param_count)
                 b.emit(jir_copy(b.num_regs[dst], sr))
@@ -983,10 +1065,13 @@ fn _js_jir_emit_fn_body(
             while ai < d_cnt:
                 call_args.push(b.ensure_num_reg(c_base + ai, entry_param_count))
                 ai = ai + 1
-            val c_is_bool = (masks[dst] == JS_JIR_TY_BOOL)
+            val c_is_bool = callee_ret_bools[target_fid] ?? false
             val dst_slot = if c_is_bool: b.bool_regs[dst] else: b.num_regs[dst]
             b.emit(jir_call(dst_slot, callee_mod_idx, call_args))
-            b.reg_active_bool[dst] = c_is_bool
+            if c_is_bool:
+                b.sync_mixed_bool(dst, entry_param_count)
+            else:
+                b.reg_active_bool[dst] = false
 
         elif op == JS_BC_JMP:
             val tgt = code.ops[at + 1]
@@ -1042,31 +1127,37 @@ fn _js_jir_emit_fn_body(
             val tgt = code.ops[at + 3]
             val cmp = code.ops[at + 4]
             val cond_b = b.alloc_temp(JIR_TYPE_BOOL, entry_param_count)
-            val lr = b.ensure_num_reg(ra, entry_param_count)
-            val kr = b.alloc_temp(b.num_type, entry_param_count)
             val kt = code.const_tags[kb]
-            if is_f64:
-                val kv = if kt == JS_BC_TAG_NUM: code.const_nums[kb]
-                    elif kt == JS_BC_TAG_INT: code.const_ints[kb].to_f64()
-                    else: if code.const_ints[kb] != 0: 1.0 else: 0.0
-                b.emit(jir_const_f64_bits(kr, spl_f64_to_bits(kv)))
-                var jop = JIR_OP_FLT
-                if cmp == JS_BC_CMP_LE: jop = JIR_OP_FLE
-                elif cmp == JS_BC_CMP_GT: jop = JIR_OP_FGT
-                elif cmp == JS_BC_CMP_GE: jop = JIR_OP_FGE
-                elif cmp == JS_BC_CMP_EQ3: jop = JIR_OP_FEQ
-                elif cmp == JS_BC_CMP_NE3: jop = JIR_OP_FNE
-                b.emit(jir_op(jop, cond_b, lr, kr))
+            if (cmp == JS_BC_CMP_EQ3 or cmp == JS_BC_CMP_NE3) and kt == JS_BC_TAG_BOOL:
+                val kb_reg = b.alloc_temp(JIR_TYPE_BOOL, entry_param_count)
+                b.emit(jir_const_bool(kb_reg, code.const_ints[kb] != 0))
+                val jop = if cmp == JS_BC_CMP_EQ3: JIR_OP_EQ else: JIR_OP_NE
+                b.emit(jir_op(jop, cond_b, b.bool_regs[ra], kb_reg))
             else:
-                val kv = if kt == JS_BC_TAG_BOOL: (if code.const_ints[kb] != 0: 1 else: 0) else: code.const_ints[kb]
-                b.emit(jir_const_i64(kr, kv))
-                var jop = JIR_OP_LT_S
-                if cmp == JS_BC_CMP_LE: jop = JIR_OP_LE_S
-                elif cmp == JS_BC_CMP_GT: jop = JIR_OP_GT_S
-                elif cmp == JS_BC_CMP_GE: jop = JIR_OP_GE_S
-                elif cmp == JS_BC_CMP_EQ3: jop = JIR_OP_EQ
-                elif cmp == JS_BC_CMP_NE3: jop = JIR_OP_NE
-                b.emit(jir_op(jop, cond_b, lr, kr))
+                val lr = b.ensure_num_reg(ra, entry_param_count)
+                val kr = b.alloc_temp(b.num_type, entry_param_count)
+                if is_f64:
+                    val kv = if kt == JS_BC_TAG_NUM: code.const_nums[kb]
+                        elif kt == JS_BC_TAG_INT: code.const_ints[kb].to_f64()
+                        else: if code.const_ints[kb] != 0: 1.0 else: 0.0
+                    b.emit(jir_const_f64_bits(kr, spl_f64_to_bits(kv)))
+                    var jop = JIR_OP_FLT
+                    if cmp == JS_BC_CMP_LE: jop = JIR_OP_FLE
+                    elif cmp == JS_BC_CMP_GT: jop = JIR_OP_FGT
+                    elif cmp == JS_BC_CMP_GE: jop = JIR_OP_FGE
+                    elif cmp == JS_BC_CMP_EQ3: jop = JIR_OP_FEQ
+                    elif cmp == JS_BC_CMP_NE3: jop = JIR_OP_FNE
+                    b.emit(jir_op(jop, cond_b, lr, kr))
+                else:
+                    val kv = if kt == JS_BC_TAG_BOOL: (if code.const_ints[kb] != 0: 1 else: 0) else: code.const_ints[kb]
+                    b.emit(jir_const_i64(kr, kv))
+                    var jop = JIR_OP_LT_S
+                    if cmp == JS_BC_CMP_LE: jop = JIR_OP_LE_S
+                    elif cmp == JS_BC_CMP_GT: jop = JIR_OP_GT_S
+                    elif cmp == JS_BC_CMP_GE: jop = JIR_OP_GE_S
+                    elif cmp == JS_BC_CMP_EQ3: jop = JIR_OP_EQ
+                    elif cmp == JS_BC_CMP_NE3: jop = JIR_OP_NE
+                    b.emit(jir_op(jop, cond_b, lr, kr))
             val fall_b = if pc + 1 < n: block_for_pc[pc + 1] else: b.trap_deopt_block
             b.finish_block(jir_branch(cond_b, fall_b, block_for_pc[tgt]))
             block_ended = true
@@ -1310,7 +1401,7 @@ fn _js_jir_compile_group(
             pi = pi + 1
         val sig_idx = signatures.len()
         signatures.push(JirSignature(params: p_tys, result: if r_bool: JIR_TYPE_BOOL else: num_ty))
-        match _js_jir_emit_fn_body(code, sig_idx, is_f64, reg_masks_final[gi], r_bool, group_calls[gi], mod_idx_by_fn_id, -1, [], []):
+        match _js_jir_emit_fn_body(code, sig_idx, is_f64, reg_masks_final[gi], r_bool, group_calls[gi], ret_bool_map, mod_idx_by_fn_id, -1, [], []):
             Some(jf):
                 jir_funcs.push(jf)
                 val slot_id = _js_jir_slot_normal(fid)
@@ -1330,7 +1421,7 @@ fn _js_jir_compile_group(
             osr_p_tys.push(if lb: JIR_TYPE_BOOL else: num_ty)
         val osr_sig_idx = signatures.len()
         signatures.push(JirSignature(params: osr_p_tys, result: if r_bool0: JIR_TYPE_BOOL else: num_ty))
-        match _js_jir_emit_fn_body(group_codes[0], osr_sig_idx, is_f64, reg_masks_final[0], r_bool0, group_calls[0], mod_idx_by_fn_id, osr_pc, osr_live_regs, osr_live_bool):
+        match _js_jir_emit_fn_body(group_codes[0], osr_sig_idx, is_f64, reg_masks_final[0], r_bool0, group_calls[0], ret_bool_map, mod_idx_by_fn_id, osr_pc, osr_live_regs, osr_live_bool):
             Some(osr_jf):
                 val osr_mod_idx = jir_funcs.len()
                 jir_funcs.push(osr_jf)
