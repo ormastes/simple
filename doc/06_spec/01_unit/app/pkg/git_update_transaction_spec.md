@@ -4,7 +4,7 @@
 
 | Tests | Active | Skipped | Pending |
 |-------|--------|---------|--------:|
-| 3 | 3 | 0 | 0 |
+| 4 | 4 | 0 | 0 |
 
 <details>
 <summary>Full Scenario Manual</summary>
@@ -100,18 +100,44 @@ expect(_git_update_decode_journal(bytes).is_err()).to_be(true)
 
 #### restores old or committed views against real Git clones without rewriting lock bytes
 
-- Create real Git clones and exercise interrupted recovery, cleanup, and conflicting-lock refusal
+- Create real Git clones for interrupted workspace recovery
+- Recover an interrupted view using the exact old lock or committed new lock
+- Refuse conflicting witness bytes and preserve the physical journal
 
 
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 4 lines folded for reproduction.
+Runnable source: 6 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
-step("Create real Git clones and exercise interrupted recovery, cleanup, and conflicting-lock refusal")
+step("Create real Git clones for interrupted workspace recovery")
+step("Recover an interrupted view using the exact old lock or committed new lock")
+step("Refuse conflicting witness bytes and preserve the physical journal")
 match _txn_exercise_interrupted_swap():
+    case Ok(_): ()
+    case Err(reason): panic(reason)
+```
+
+</details>
+
+#### makes empty recovery a no-op and refuses malformed journals without changing witnesses
+
+- Invoke the recovery command on an empty workspace and with an unknown option
+- Attempt recovery of a malformed journal and preserve exact bytes and view absence
+
+
+<details>
+<summary>Executable SSpec</summary>
+
+Runnable source: 5 lines folded for reproduction.
+Reproduction: this block contains the complete executable scenario source.
+
+```simple
+step("Invoke the recovery command on an empty workspace and with an unknown option")
+step("Attempt recovery of a malformed journal and preserve exact bytes and view absence")
+match _txn_exercise_recovery_noop_and_malformed():
     case Ok(_): ()
     case Err(reason): panic(reason)
 ```
@@ -122,8 +148,8 @@ match _txn_exercise_interrupted_swap():
 
 | Metric | Count |
 |--------|------:|
-| Total scenarios | 3 |
-| Active scenarios | 3 |
+| Total scenarios | 4 |
+| Active scenarios | 4 |
 | Slow scenarios | 0 |
 | Skipped scenarios | 0 |
 | Pending scenarios | 0 |

@@ -35,11 +35,21 @@ The physical add transaction spec covers refusal by each writer, exact
 manifest and lock preservation, installed payload preservation and a retry
 after the test owner removes its intentionally malformed marker.
 
-Automatic recovery from ordinary CLI writers still requires factoring the
-installer dependencies out of the update transaction and planner, then
-calling `recover_git_update_under_writer_lock` under the shared lock.
-Until then, this owner is available to transaction-aware callers. Keep
-both cache checkouts and the workspace hierarchy stable for recovery.
+Run `simple pkg recover` in the affected workspace to inspect the pending
+transaction and restore or complete its view. The command acquires the
+same writer lock and invokes the existing recovery owner. It returns
+`restored_old_view` when the old lock is durable or `completed_new_view`
+when the new lock is durable. If no journal exists it returns
+`no_pending_update` and creates no files. Optional `--json` reports the same
+status. A malformed journal, conflicting lock digest, unknown view,
+unsupported host or failed cleanup returns a nonzero status. The command
+does not fetch packages or rewrite lock or manifest bytes. Keep both cache
+checkouts and the workspace hierarchy stable for recovery.
+
+Ordinary writers continue to require explicit recovery before mutation.
+Automatic recovery would require decoupling the installer from its update
+transaction/planner dependencies. The explicit CLI leaves that dependency
+relationship unchanged.
 The journal protects the link and lock decision across process interruption.
 Payload storage durability and stable owner-controlled roots are host
 preconditions. Unlocked readers can observe the interval between the two
@@ -47,5 +57,7 @@ renames. A generation pointer would be required for atomic observation.
 
 The focused SSpec exercises canonical journal validation and lock digest
 decisions. Its Linux fixture recovers both interruption directions using
-real local Git clones and verifies exact lock byte preservation. Execution
-with an admitted Linux runtime and an end-to-end branch update are pending.
+real local Git clones through the lock-owning recovery and CLI entrypoints,
+then exercises unknown lock bytes, malformed journal bytes, an empty
+workspace and unexpected arguments. Execution with an admitted Linux runtime
+and an end-to-end branch update are pending.
