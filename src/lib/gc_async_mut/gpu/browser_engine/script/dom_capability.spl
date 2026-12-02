@@ -107,9 +107,11 @@ pub struct DomAttributeRead:
     found: bool
     value: text
 
+val _DOM_CAPABILITY_MAX_MUTATIONS: i32 = 512
+
 pub class DomCapabilityContext:
     caps: DomCapabilitySet
-    # Mutations of the current task, in order.
+    # Mutations of the current task, in order (bounded).
     mutations: [DomMutationRecord]
     # First refused operation of the current task, "" when none.
     denied: text
@@ -120,6 +122,17 @@ pub class DomCapabilityContext:
     me begin_task():
         self.mutations = []
         self.denied = ""
+
+    me _record_mutation(record: DomMutationRecord):
+        if self.mutations.len() >= _DOM_CAPABILITY_MAX_MUTATIONS:
+            val drop = _DOM_CAPABILITY_MAX_MUTATIONS / 2
+            var kept: [DomMutationRecord] = []
+            var i = drop
+            while i < self.mutations.len():
+                kept.push(self.mutations[i])
+                i = i + 1
+            self.mutations = kept
+        self.mutations.push(record)
 
     me _admit(op_id: i64) -> bool:
         if self.caps.allows(op_id):
@@ -144,7 +157,7 @@ pub class DomCapabilityContext:
             return node
         var next = node
         next.set_attr(name, value)
-        self.mutations.push(DomMutationRecord(op_id: DOM_OP_SET_ATTRIBUTE, node_id: node.node_id, name: name, related_id: -1))
+        self._record_mutation(DomMutationRecord(op_id: DOM_OP_SET_ATTRIBUTE, node_id: node.node_id, name: name, related_id: -1))
         next
 
     me remove_attribute(node: BeDomNode, name: text) -> BeDomNode:
@@ -154,7 +167,7 @@ pub class DomCapabilityContext:
             return node
         var next = node
         next.remove_attr(name)
-        self.mutations.push(DomMutationRecord(op_id: DOM_OP_REMOVE_ATTRIBUTE, node_id: node.node_id, name: name, related_id: -1))
+        self._record_mutation(DomMutationRecord(op_id: DOM_OP_REMOVE_ATTRIBUTE, node_id: node.node_id, name: name, related_id: -1))
         next
 
     me admit_mutation() -> bool:
@@ -200,7 +213,7 @@ pub class DomCapabilityContext:
             if node.children.len() == 1 and node.children[0].tag_name == "#text" and node.children[0].data == content:
                 return node
             next.children = [BeDomNode.text_node(new_text_id, content)]
-        self.mutations.push(DomMutationRecord(op_id: DOM_OP_SET_TEXT, node_id: node.node_id, name: "", related_id: -1))
+        self._record_mutation(DomMutationRecord(op_id: DOM_OP_SET_TEXT, node_id: node.node_id, name: "", related_id: -1))
         next
 
     me insert_child(parent: BeDomNode, child: BeDomNode, before_id: i64) -> BeDomNode:
@@ -226,7 +239,7 @@ pub class DomCapabilityContext:
             next_children.push(c)
         if not inserted:
             next_children.push(placed)
-        self.mutations.push(DomMutationRecord(op_id: DOM_OP_INSERT_CHILD, node_id: parent.node_id, name: "", related_id: child.node_id))
+        self._record_mutation(DomMutationRecord(op_id: DOM_OP_INSERT_CHILD, node_id: parent.node_id, name: "", related_id: child.node_id))
         be_dom_set_children(parent, next_children)
 
     me remove_child(parent: BeDomNode, child_id: i64) -> BeDomNode:
@@ -238,5 +251,5 @@ pub class DomCapabilityContext:
                 kept.push(c)
         if kept.len() == parent.children.len():
             return parent
-        self.mutations.push(DomMutationRecord(op_id: DOM_OP_REMOVE_CHILD, node_id: parent.node_id, name: "", related_id: child_id))
+        self._record_mutation(DomMutationRecord(op_id: DOM_OP_REMOVE_CHILD, node_id: parent.node_id, name: "", related_id: child_id))
         be_dom_set_children(parent, kept)

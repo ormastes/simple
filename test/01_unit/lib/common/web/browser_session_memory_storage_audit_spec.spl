@@ -1,0 +1,142 @@
+# Failing-first unit spec for Task 3 web storage, cookies, HTML, and session close/nav memory audit.
+
+use std.spec.*
+use std.gc_async_mut.web.browser_session.{BrowserSession, BrowserCookie}
+use std.gc_async_mut.web.browser_session_runtime.*
+use std.gc_async_mut.web.browser_session_loading.*
+use std.gc_async_mut.web.browser_session_cookies.{
+    parse_cookie_line, merge_cookie_text, cookie_text_for_url,
+    document_cookie_text_for_url, split_cookie_assignments
+}
+use std.gc_async_mut.web.browser_session_html.{html_to_text, escape_js_string, strip_script_blocks}
+use std.common.js.types.pair.{Pair}
+use std.nogc_sync_mut.io.time_ops.{time_now_unix_micros}
+
+describe "Web cookies memory and byte-limit audit":
+    it "rejects cookies whose UTF-8 byte_len exceeds 4096 even when char len <= 4096":
+        # 2000 x 3-byte UTF-8 char = 6000 bytes (> 4096), char len = 2000
+        var val_str = ""
+        var i = 0
+        while i < 2000:
+            val_str = val_str + "가"
+            i = i + 1
+        expect(val_str.len()).to_equal(2000)
+        expect(val_str.byte_len()).to_equal(6000)
+        expect(parse_cookie_line("k=" + val_str).is_none()).to_equal(true)
+
+    it "merges many cookies in linear time and formats cookie headers single-pass":
+        var parts: [text] = []
+        var i = 0
+        while i < 48:
+            parts.push("k{i}=v{i}")
+            i = i + 1
+        val header = parts.join("; ")
+        val split = split_cookie_assignments(header)
+        expect(split.len()).to_equal(48)
+        val jar = merge_cookie_text([], header)
+        expect(jar.len()).to_equal(48)
+        val req_hdr = cookie_text_for_url(jar, "https://example.test/app")
+        expect(req_hdr).to_contain("k0=v0")
+        expect(req_hdr).to_contain("k47=v47")
+        val doc_hdr = document_cookie_text_for_url(jar, "https://example.test/app")
+        expect(doc_hdr).to_equal(req_hdr)
+
+describe "BrowserSession HTML linear text conversion":
+    it "converts large table HTML linearly without O(N^2) slowdown":
+        var parts: [text] = []
+        parts.push("<html><body><table>")
+        var i = 0
+        while i < 2000:
+            parts.push("<tr><td>row {i}</td><td>val {i}</td></tr>")
+            i = i + 1
+        parts.push("</table></body></html>")
+        val html = parts.join("")
+        val t0 = time_now_unix_micros()
+        val txt = html_to_text(html)
+        val t1 = time_now_unix_micros()
+        expect(txt).to_contain("row 0\tval 0")
+        expect(txt).to_contain("row 1999\tval 1999")
+        expect(t1 - t0).to_be_less_than(1500000)
+        expect(escape_js_string("a\"b\\c")).to_equal("a\\\"b\\\\c")
+        expect(strip_script_blocks("<p>hi</p><script>x</script><p>bye</p>")).to_equal("<p>hi</p><p>bye</p>")
+
+describe "BrowserSession close and navigation state cleanup + bounded logs":
+    it "clears storage, scroll, drag, wheel, overflow, and draft state on close()":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://origin-a.test/page",
+            "<html><body><script>localStorage.setItem('lk', 'lv'); sessionStorage.setItem('sk', 'sv');</script></body></html>"
+        ).is_ok()).to_equal(true)
+        session.drag_data_transfer_keys = ["text/plain"]
+        session.drag_data_transfer_vals = ["drag"]
+        session.wheel_delta_x = 12.0
+        session.wheel_delta_y = 24.0
+        session.pending_wheel_delta_x = 3.0
+        session.pending_wheel_delta_y = 4.0
+        session.pending_wheel_delta_mode = 1
+        session.script_cookie_write_overflow = true
+        session.address_draft = "https://draft.test/"
+        session.address_draft_active = true
+        session.element_scroll_ids = ["box"]
+        session.element_scroll_tops = [42]
+
+        session.close()
+        expect(session.session_storage.len()).to_equal(0)
+        expect(session.session_storage_by_origin.len()).to_equal(0)
+        expect(session.local_storage.len()).to_equal(0)
+        expect(session.local_storage_by_origin.len()).to_equal(0)
+        expect(session.element_scroll_ids.len()).to_equal(0)
+        expect(session.element_scroll_tops.len()).to_equal(0)
+        expect(session.drag_data_transfer_keys.len()).to_equal(0)
+        expect(session.drag_data_transfer_vals.len()).to_equal(0)
+        expect(session.wheel_delta_x).to_equal(0.0)
+        expect(session.wheel_delta_y).to_equal(0.0)
+        expect(session.pending_wheel_delta_x).to_equal(0.0)
+        expect(session.pending_wheel_delta_y).to_equal(0.0)
+        expect(session.script_cookie_write_overflow).to_equal(false)
+        expect(session.address_draft).to_equal("")
+        expect(session.address_draft_active).to_equal(false)
+
+    it "clears transient drag, wheel, and overflow state across navigation":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://origin-a.test/one", "<p>one</p>").is_ok()).to_equal(true)
+        session.drag_data_transfer_keys = ["text/plain"]
+        session.drag_data_transfer_vals = ["leak"]
+        session.wheel_delta_x = 5.0
+        session.wheel_delta_y = 6.0
+        session.pending_wheel_delta_x = 7.0
+        session.pending_wheel_delta_y = 8.0
+        session.pending_wheel_delta_mode = 2
+        session.script_cookie_write_overflow = true
+
+        expect(session.open_html("https://origin-b.test/two", "<p>two</p>").is_ok()).to_equal(true)
+        expect(session.drag_data_transfer_keys.len()).to_equal(0)
+        expect(session.drag_data_transfer_vals.len()).to_equal(0)
+        expect(session.wheel_delta_x).to_equal(0.0)
+        expect(session.wheel_delta_y).to_equal(0.0)
+        expect(session.pending_wheel_delta_x).to_equal(0.0)
+        expect(session.pending_wheel_delta_y).to_equal(0.0)
+        expect(session.pending_wheel_delta_mode).to_equal(0)
+        expect(session.script_cookie_write_overflow).to_equal(false)
+
+    it "bounds agent_receipts and dom_vm.logs across repeated eval_agent_script calls":
+        var session = BrowserSession.new()
+        expect(session.open_html("https://example.test/agent", "<html><body><p>ok</p></body></html>").is_ok()).to_equal(true)
+        var i = 0
+        while i < 70:
+            val res = session.eval_agent_script("log \"msg {i}\"")
+            expect(res.is_ok()).to_equal(true)
+            i = i + 1
+        expect(session.agent_receipts.len()).to_be_less_than(65)
+        expect(session.simple_script_executor.dom_vm.logs.len()).to_be_less_than(65)
+
+    it "syncs many localStorage keys linearly and preserves API-named storage keys":
+        var session = BrowserSession.new()
+        expect(session.open_html(
+            "https://storage-perf.test/app",
+            "<html><body><script>for (var i = 0; i < 120; i = i + 1) { localStorage.setItem('k' + i, 'v' + i); } localStorage.setItem('length', 'custom');</script></body></html>"
+        ).is_ok()).to_equal(true)
+        expect(session.local_storage.len()).to_equal(121)
+        expect(session.local_storage_item("k0") ?? "").to_equal("v0")
+        expect(session.local_storage_item("k119") ?? "").to_equal("v119")
+        expect(session.local_storage_item("length") ?? "").to_equal("custom")
