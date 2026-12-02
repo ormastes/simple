@@ -161,11 +161,12 @@ run_timed() {
     # leave this empty and retain their existing invocation and oracle behavior.
     [ -z "${BENCH_ARGS:-}" ] || _cmd="$_cmd $BENCH_ARGS"
     if [ -n "$PYTHON_BIN" ] && [ -x "$PYTHON_BIN" ]; then
-        BM_CMD="$_cmd" BM_EXP="$_exp" BM_WARM="$_warm" BM_RUNS="$_runs" BM_TF="$SCRATCH/time.out" BM_STRICT="${STRICT_ORACLE:-0}" \
+        BM_CMD="$_cmd" BM_EXP="$_exp" BM_WARM="$_warm" BM_RUNS="$_runs" BM_TF="$SCRATCH/time.out" BM_STRICT="${STRICT_ORACLE:-0}" BM_LF="${STRICT_LF:-0}" \
         "$PYTHON_BIN" -c '
 import os, subprocess, sys, time
 
 strict = os.environ["BM_STRICT"] == "1"
+lf_only = os.environ["BM_LF"] == "1"
 cmd_str = os.environ["BM_CMD"]
 exp = os.environ["BM_EXP"]
 warm = int(os.environ["BM_WARM"])
@@ -186,7 +187,8 @@ for i in range(warm + runs):
     if p.returncode != 0:
         print(f"FAIL|exit_{p.returncode}")
         sys.exit(0)
-    if strict and (p.stderr or p.stdout not in (exp.encode() + b"\n", exp.encode() + b"\r\n")):
+    expected = (exp.encode() + b"\n",) if lf_only else (exp.encode() + b"\n", exp.encode() + b"\r\n")
+    if strict and (p.stderr or p.stdout not in expected):
         print("FAIL|exact_oracle_mismatch")
         sys.exit(0)
     lines = [ln.strip() for ln in p.stdout.decode("utf-8", "replace").splitlines() if ln.strip()]
@@ -229,7 +231,7 @@ print(f"OK|{cold_us}|{p50}|{p95}|{max_kib}|{last_out}")
                 if [ "$_rc" -eq 0 ]; then
                     printf '%s\n' "$_exp" >"$SCRATCH/expected.txt"
                     printf '%s\r\n' "$_exp" >"$SCRATCH/expected-crlf.txt"
-                    if [ -s "$_ef" ] || { ! cmp -s "$_of" "$SCRATCH/expected.txt" && ! cmp -s "$_of" "$SCRATCH/expected-crlf.txt"; }; then
+                    if [ -s "$_ef" ] || { ! cmp -s "$_of" "$SCRATCH/expected.txt" && { [ "${STRICT_LF:-0}" = 1 ] || ! cmp -s "$_of" "$SCRATCH/expected-crlf.txt"; }; }; then
                         echo "FAIL|exact_oracle_mismatch"; return 0
                     fi
                 fi
@@ -256,10 +258,17 @@ print(f"OK|{cold_us}|{p50}|{p95}|{max_kib}|{last_out}")
 }
 
 matched_oracle_selftest() {
+    STRICT_LF=0
     STRICT_ORACLE=1
     BENCH_ARGS=""
     case "$(run_timed 'printf "ok\n"' ok 0 1)" in OK\|*) ;; *) exit 1 ;; esac
     case "$(run_timed 'printf "ok\r\n"' ok 0 1)" in OK\|*) ;; *) exit 1 ;; esac
+    # Byte-equivalent lanes require LF; prior default-text rows retain both
+    # platform line endings. Exercise both observer implementations.
+    STRICT_LF=1
+    case "$(run_timed 'printf "ok\n"' ok 0 1)" in OK\|*) ;; *) exit 1 ;; esac
+    [ "$(run_timed 'printf "ok\r\n"' ok 0 1)" = 'FAIL|exact_oracle_mismatch' ] || exit 1
+    STRICT_LF=0
     for _bad in 'printf "before\nok\n"' 'printf "wrong\n"' 'printf "ok\n"; printf "diagnostic\n" >&2'; do
         [ "$(run_timed "$_bad" ok 0 1)" = 'FAIL|exact_oracle_mismatch' ] || exit 1
     done
@@ -320,6 +329,8 @@ terminal_ansi_throughput
 if [ -n "$ONLY" ]; then
     WORKLOADS="$WORKLOADS
 lcg_u32_10k lcg_u32_1m lcg_u32_10m
+sieve_u8_10k sieve_u8_1m sieve_u8_10m
+search_i32_1k_linear search_i32_1k_binary search_i32_100k_binary search_i32_1m_binary
 array_u32_16k array_u32_256k array_u32_8m
 sort_i32_1k sort_i32_100k sort_i32_1m sort_i32_100k_sorted sort_i32_100k_reversed sort_i32_100k_dupes
 csr_bfs_1k csr_bfs_100k
@@ -351,10 +362,18 @@ for wk in $WORKLOADS; do
     BENCH_ARGS=""
     MATCHED_DIR=""
     STRICT_ORACLE=0
+    STRICT_LF=0
     WDIR="$SUITE_DIR/workloads/$wk"
     # Matched cases bind runtime inputs and independently calculated exact
     # oracles. They remain required even without Python.
     case "$wk" in
+        sieve_u8_10k) MATCHED_DIR=sieve_u8; BENCH_ARGS="10000"; ORACLE="sieve_u8=1229,9973,205314527" ;;
+        sieve_u8_1m) MATCHED_DIR=sieve_u8; BENCH_ARGS="1000000"; ORACLE="sieve_u8=78498,999983,838267066" ;;
+        sieve_u8_10m) MATCHED_DIR=sieve_u8; BENCH_ARGS="10000000"; ORACLE="sieve_u8=664579,9999991,790830398" ;;
+        search_i32_1k_linear) MATCHED_DIR=search_i32; BENCH_ARGS="1000 10000 0"; ORACLE="search_i32=5000,354343042" ;;
+        search_i32_1k_binary) MATCHED_DIR=search_i32; BENCH_ARGS="1000 10000 1"; ORACLE="search_i32=5000,354343042" ;;
+        search_i32_100k_binary) MATCHED_DIR=search_i32; BENCH_ARGS="100000 100000 1"; ORACLE="search_i32=50000,725380853" ;;
+        search_i32_1m_binary) MATCHED_DIR=search_i32; BENCH_ARGS="1000000 1000000 1"; ORACLE="search_i32=500000,58941768" ;;
         lcg_u32_10k) MATCHED_DIR=lcg_u32; BENCH_ARGS="123456789 10000"; ORACLE="lcg_u32=730532261" ;;
         lcg_u32_1m)  MATCHED_DIR=lcg_u32; BENCH_ARGS="123456789 1000000"; ORACLE="lcg_u32=3137965397" ;;
         lcg_u32_10m) MATCHED_DIR=lcg_u32; BENCH_ARGS="123456789 10000000"; ORACLE="lcg_u32=2950074261" ;;
@@ -395,6 +414,7 @@ for wk in $WORKLOADS; do
     if [ -n "$MATCHED_DIR" ]; then
         WDIR="$SUITE_DIR/workloads/$MATCHED_DIR"
         STRICT_ORACLE=1
+        case "$MATCHED_DIR" in sieve_u8|search_i32) STRICT_LF=1 ;; esac
     fi
     if [ ! -d "$WDIR" ]; then
         if [ "$STRICT_ORACLE" = 1 ]; then

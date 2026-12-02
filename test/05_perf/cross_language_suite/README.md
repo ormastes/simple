@@ -87,9 +87,9 @@ useful for correctness and existing ratchets, with these scope differences.
 |---|---|---|
 | A01 recurrence | Matched lcg_u32 | Rebuilt native and JIT artifact timing/representation |
 | A02 array reduction | Matched array_u32 | Rebuilt native typed array representation and timing |
-| A03 sieve | sieve | Equivalent byte/bitset representation, size ladder, bitmap digest |
+| A03 sieve | Matched sieve_u8 (legacy sieve separate) | Native byte storage proof and timing; bitset lane separate |
 | A04 sorting | Matched sort_i32 (legacy sort_int64 remains separate) | Native layout, kernel-only measurements and scaling |
-| A05 search | No dedicated matched workload | Pinned binary/linear search and hit/miss corpus |
+| A05 search | Matched search_i32 | Native dense i32 layout and kernel-only timing |
 | A06 map | word_freq_hash | Matched integer/text key load-factor/probe semantics |
 | A07 string building | Matched string_bytes | Idiomatic String/rope lane, real materialization policy and timing |
 | A08 UTF-8 traversal | Matched utf8_scalar | Physical runtime byte storage, invalid-text policy and timing |
@@ -112,6 +112,30 @@ crashed during HIR lowering of the standalone A02 source. Separately,
 existing Linux P1 LLVM diagnostic object compilation and project-runtime
 linking executed exact A01/A02 kernel controls successfully. This proves
 component correctness, not admission of rebuilt release CLI artifacts.
+
+### A03 and A05 matched complete-task rows
+
+A03 `sieve_u8_10k`, `sieve_u8_1m`, and `sieve_u8_10m` use inclusive limits,
+one byte per candidate, exactly one pass of Eratosthenes starting each composite
+walk at p*p, followed by prime count, last prime and an ordered rolling digest
+of all bytes (modulo 1,000,000,007). No unchecked Simple accesses. The legacy
+fixed-size three-round sieve is not this lane.
+
+A05 `search_i32_1k_linear`, `search_i32_1k_binary`,
+`search_i32_100k_binary` and `search_i32_1m_binary` build ascending keys 2*i
+and produce alternating exact-hit and adjacent odd-miss queries. Slot advances
+by 48,271 modulo count. Both algorithms return the first matching index, or
+-1. Compare equal input lengths/query counts before comparing algorithms or
+languages; linear work is bounded at 100 million key/query pairs. Digest
+encodes every returned index plus one in query order modulo 1,000,000,007.
+Rust indexes checked slices, Simple uses ordinary checked array indexing.
+C bounds and non-overflow follow from the loop guards; JS uses a typed array.
+
+All these cases require exact LF output on every platform; legacy matched default-text rows retain their existing LF/CRLF admission. These are opt-in complete-task observations including allocation,
+input construction, algorithm and result reporting. Physical Simple storage
+and kernel-only/steady-state qualification remain separate evidence. Modern
+SSpecs `matched_sieve_u8_spec.spl` and `matched_search_i32_spec.spl` cover
+small/equality/square/boundary/duplicate/mixed query oracles independently.
 
 ### Additional initial matched workload cases
 
