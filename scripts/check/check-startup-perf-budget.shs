@@ -48,7 +48,10 @@ HELLO="$ROOT/test/05_perf/startup/hello_fixture.spl"
 N=7
 LANE_KEYS="version_ms help_ms run_hello_ms run_hello_cold_ms smf_load_ms compile_hello_ms"
 
-now_ms() { date +%s%N | sed 's/......$//'; }
+MEASURER="$ROOT/scripts/check/lib/startup_process_measure.py"
+measure_command() {
+  python3 "$MEASURER" --format ms-ceil --runs 1 "$@"
+}
 
 read_budget() {
   # read_budget <file> <key> -> value or empty
@@ -60,30 +63,40 @@ p50_p95() {
   sort -n | awk 'NR==4{p50=$1} END{print p50, $1}'
 }
 
-lane_cmd() {
-  # lane_cmd <lane> <i>: run one sample of <lane>. Uses WORK (tmp dir).
+lane_sample() {
+  # Prepare each sample outside the monotonic launch-to-exit interval.
   case "$1" in
-    version)  "$SIMPLE_BIN" --version >/dev/null 2>&1 ;;
-    help)     "$SIMPLE_BIN" build >/dev/null 2>&1 ;;
-    warm)     "$SIMPLE_BIN" run "$HELLO" >/dev/null 2>&1 ;;
-    cold)     cp "$HELLO" "$WORK/cold_$2.spl" && "$SIMPLE_BIN" run "$WORK/cold_$2.spl" >/dev/null 2>&1 ;;
-    smf)      "$SIMPLE_BIN" "$WORK/hello.smf" >/dev/null 2>&1 ;;
-    compile)  printf 'fn main():\n    print("body change %s")\nmain()\n' "$2" > "$WORK/body.spl" && "$SIMPLE_BIN" compile "$WORK/body.spl" -o "$WORK/body_$2.smf" >/dev/null 2>&1 ;;
+    version)  measure_command -- "$SIMPLE_BIN" --version ;;
+    help)     measure_command -- "$SIMPLE_BIN" build ;;
+    warm)     measure_command --stdout-hex 68656c6c6f0a -- "$SIMPLE_BIN" run "$HELLO" ;;
+    cold)     cp "$HELLO" "$WORK/cold_$2.spl" &&
+              measure_command --stdout-hex 68656c6c6f0a -- "$SIMPLE_BIN" run "$WORK/cold_$2.spl" ;;
+    smf)      measure_command --stdout-hex 68656c6c6f0a -- "$SIMPLE_BIN" "$WORK/hello.smf" ;;
+    compile)  printf 'fn main():\n    print("body change %s")\nmain()\n' "$2" > "$WORK/body.spl" || return 1
+              if _elapsed=$(measure_command -- "$SIMPLE_BIN" compile "$WORK/body.spl" -o "$WORK/body_$2.smf"); then
+                if [ ! -s "$WORK/body_$2.smf" ]; then
+                  echo "status=failed reason=compile-output-missing"
+                  return 1
+                fi
+                printf '%s\n' "$_elapsed"
+              else
+                printf '%s\n' "$_elapsed"
+                return 1
+              fi ;;
     *) return 1 ;;
   esac
 }
 
 measure_lane() {
-  # measure_lane <lane> -> prints "p50 p95", rc 0; rc 1 if any sample failed
   _i=0
   _samples=""
   while [ $_i -lt $N ]; do
-    _s=$(now_ms)
-    lane_cmd "$1" "$_i"
-    _rc=$?
-    _e=$(now_ms)
-    if [ $_rc -ne 0 ]; then return 1; fi
-    _samples="$_samples $((_e - _s))"
+    _value=$(lane_sample "$1" "$_i") || {
+      printf '%s\n' "$_value" >&2
+      return 1
+    }
+    case "$_value" in ''|*[!0-9]*) return 1 ;; esac
+    _samples="$_samples $_value"
     _i=$((_i + 1))
   done
   printf '%s\n' $_samples | p50_p95
@@ -96,22 +109,24 @@ write_manifest() {
   _statline=$(stat -c '%s %y' "$REAL" 2>/dev/null || echo unavailable)
   _load=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo unavailable)
   _rss="unavailable"; _opens="unavailable"; _mmaps="unavailable"
-  if [ -x /usr/bin/time ]; then
-    _tv=$("/usr/bin/time" -v "$SIMPLE_BIN" run "$HELLO" 2>&1 >/dev/null)
-    _rc=$?
-    if [ $_rc -eq 0 ]; then
-      _rss=$(printf '%s\n' "$_tv" | sed -n 's/.*Maximum resident set size (kbytes): //p')
-      [ -n "$_rss" ] || _rss="unavailable"
-    fi
+  if _memory=$(python3 "$MEASURER" --format samples --stdout-hex 68656c6c6f0a -- "$SIMPLE_BIN" run "$HELLO"); then
+    _rss=$(printf '%s\n' "$_memory" | sed -n 's/.*max_rss_kb=\([0-9][0-9]*\)$/\1/p')
+    case "$_rss" in ""|0|*[!0-9]*) _rss="unavailable" ;; esac
   fi
-  if command -v strace >/dev/null 2>&1; then
-    _st=$(strace -f -c -e trace=openat,open,mmap "$SIMPLE_BIN" run "$HELLO" 2>&1 >/dev/null)
-    _rc=$?
-    if [ $_rc -eq 0 ]; then
-      _o=$(printf '%s\n' "$_st" | awk '$NF=="openat"||$NF=="open"{s+=$4} END{print s+0}')
-      _m=$(printf '%s\n' "$_st" | awk '$NF=="mmap"{s+=$4} END{print s+0}')
-      [ "$_o" -gt 0 ] 2>/dev/null && _opens=$_o
-      [ "$_m" -gt 0 ] 2>/dev/null && _mmaps=$_m
+  if command -v strace >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
+    _trace_dir=$(mktemp -d)
+    if [ -n "$_trace_dir" ]; then
+      # This is an untimed diagnostic. Verify the workload output before
+      # admitting syscall counts, and keep the tracing wrapper outside p50/p95.
+      printf 'hello\n' > "$_trace_dir/expected"
+      if timeout -k 2 20 strace -f -c -o "$_trace_dir/trace" -e trace=openat,open,mmap "$SIMPLE_BIN" run "$HELLO" >"$_trace_dir/out" 2>/dev/null &&
+         cmp -s "$_trace_dir/expected" "$_trace_dir/out"; then
+        _o=$(awk '$NF=="openat"||$NF=="open"{s+=$4} END{print s+0}' "$_trace_dir/trace")
+        _m=$(awk '$NF=="mmap"{s+=$4} END{print s+0}' "$_trace_dir/trace")
+        [ "$_o" -gt 0 ] 2>/dev/null && _opens=$_o
+        [ "$_m" -gt 0 ] 2>/dev/null && _mmaps=$_m
+      fi
+      rm -rf "$_trace_dir"
     fi
   fi
   {
@@ -125,6 +140,11 @@ write_manifest() {
     echo "host: $(hostname 2>/dev/null || echo unavailable)"
     echo "loadavg: $_load"
     echo "sample_count: $N"
+    echo "clock: monotonic_ns"
+    echo "sample_boundary: direct-launch-to-exit"
+    echo "run_hello_cold_state: fresh-path-warm-cache-unknown"
+    echo "run_hello_cold_preparation: excluded"
+    echo "sample_p95_method: nearest-rank-descriptive-only"
     echo "version_p50_ms: $P50_V"; echo "version_p95_ms: $P95_V"
     echo "help_p50_ms: $P50_H"; echo "help_p95_ms: $P95_H"
     echo "run_hello_p50_ms: $P50_W"; echo "run_hello_p95_ms: $P95_W"
@@ -132,6 +152,7 @@ write_manifest() {
     echo "smf_load_p50_ms: $P50_S"; echo "smf_load_p95_ms: $P95_S"
     echo "compile_hello_p50_ms: $P50_B"; echo "compile_hello_p95_ms: $P95_B"
     echo "run_hello_max_rss_kb: $_rss"
+    echo "run_hello_max_rss_metric: gnu-time-peak-rss-separate-run"
     echo "run_hello_opens: $_opens"
     echo "run_hello_mmaps: $_mmaps"
   } > "$1"
@@ -153,6 +174,10 @@ run_check() {
     fi
     eval "B_$k=$v"
   done
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "ERROR — nothing was checked: monotonic launch measurer unavailable (python3 missing)"
+    return 2
+  fi
   SIMPLE_BIN="$ROOT/bin/simple"
   if [ ! -e "$SIMPLE_BIN" ]; then
     echo "SKIP — bin/simple missing at $SIMPLE_BIN; 0 lane(s) measured (explicit skip, not a pass on measurements)"
@@ -171,7 +196,7 @@ run_check() {
   VOUT=$("$SIMPLE_BIN" --version 2>&1 | head -3)
   case "$VOUT" in *"bootstrap seed"*) IDENT="rust-seed";; esac
 
-  WORK=$(mktemp -d)
+  WORK=$(mktemp -d) || { echo "ERROR — nothing was checked: sample workspace unavailable"; return 2; }
   # SMF lane prerequisite: compile the fixture once (not timed as smf-load).
   "$SIMPLE_BIN" compile "$HELLO" -o "$WORK/hello.smf" >/dev/null 2>&1
   _rc=$?
@@ -233,7 +258,7 @@ all_zero_budgets() { for k in $LANE_KEYS; do echo "$k: 0"; done; }
 all_huge_budgets() { for k in $LANE_KEYS; do echo "$k: 99999999"; done; }
 
 selftest() {
-  TMP=$(mktemp -d)
+  TMP=$(mktemp -d) || { echo "ERROR — nothing was checked: selftest workspace unavailable"; return 2; }
   ok=1
   # Fixture 1: 0ms budgets must FAIL (mutation proof — sabotaged budgets,
   # every lane over budget; a vacuous detector cannot produce this FAIL).
