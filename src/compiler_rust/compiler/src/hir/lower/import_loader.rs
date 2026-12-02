@@ -162,6 +162,346 @@ impl Lowerer {
         }
     }
 
+    fn hir_types_structurally_equal(
+        &self,
+        a: TypeId,
+        b: TypeId,
+        visited: &mut std::collections::HashSet<(TypeId, TypeId)>,
+        depth: usize,
+    ) -> bool {
+        if a == b {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        if !visited.insert((a, b)) {
+            return true;
+        }
+        let (Some(ta), Some(tb)) = (self.module.types.get(a), self.module.types.get(b)) else {
+            return false;
+        };
+        let eq_bindings = |ma: &std::collections::HashMap<String, TypeId>,
+                           mb: &std::collections::HashMap<String, TypeId>,
+                           visited: &mut std::collections::HashSet<(TypeId, TypeId)>| {
+            ma.len() == mb.len()
+                && ma.iter().all(|(k, &va)| {
+                    mb.get(k)
+                        .is_some_and(|&vb| self.hir_types_structurally_equal(va, vb, visited, depth + 1))
+                })
+        };
+        match (ta, tb) {
+            (HirType::Void, HirType::Void)
+            | (HirType::Bool, HirType::Bool)
+            | (HirType::Any, HirType::Any)
+            | (HirType::Char, HirType::Char)
+            | (HirType::String, HirType::String)
+            | (HirType::Nil, HirType::Nil)
+            | (HirType::Unknown, HirType::Unknown) => true,
+            (
+                HirType::Int {
+                    bits: ba,
+                    signedness: sa,
+                },
+                HirType::Int {
+                    bits: bb,
+                    signedness: sb,
+                },
+            ) => ba == bb && sa == sb,
+            (HirType::Float { bits: ba }, HirType::Float { bits: bb }) => ba == bb,
+            (
+                HirType::Pointer {
+                    kind: ka,
+                    capability: ca,
+                    inner: ia,
+                },
+                HirType::Pointer {
+                    kind: kb,
+                    capability: cb,
+                    inner: ib,
+                },
+            ) => ka == kb && ca == cb && self.hir_types_structurally_equal(*ia, *ib, visited, depth + 1),
+            (
+                HirType::Array {
+                    element: ea,
+                    size: sa,
+                },
+                HirType::Array {
+                    element: eb,
+                    size: sb,
+                },
+            ) => sa == sb && self.hir_types_structurally_equal(*ea, *eb, visited, depth + 1),
+            (
+                HirType::Simd {
+                    lanes: la,
+                    element: ea,
+                },
+                HirType::Simd {
+                    lanes: lb,
+                    element: eb,
+                },
+            ) => la == lb && self.hir_types_structurally_equal(*ea, *eb, visited, depth + 1),
+            (HirType::Tuple(ea), HirType::Tuple(eb)) => {
+                ea.len() == eb.len()
+                    && ea
+                        .iter()
+                        .zip(eb.iter())
+                        .all(|(&x, &y)| self.hir_types_structurally_equal(x, y, visited, depth + 1))
+            }
+            (HirType::LabeledTuple(ea), HirType::LabeledTuple(eb)) => {
+                ea.len() == eb.len()
+                    && ea.iter().zip(eb.iter()).all(|((la, xa), (lb, yb))| {
+                        la == lb && self.hir_types_structurally_equal(*xa, *yb, visited, depth + 1)
+                    })
+            }
+            (HirType::Dict { key: ka, value: va }, HirType::Dict { key: kb, value: vb }) => {
+                self.hir_types_structurally_equal(*ka, *kb, visited, depth + 1)
+                    && self.hir_types_structurally_equal(*va, *vb, visited, depth + 1)
+            }
+            (HirType::Function { params: pa, ret: ra }, HirType::Function { params: pb, ret: rb }) => {
+                pa.len() == pb.len()
+                    && pa
+                        .iter()
+                        .zip(pb.iter())
+                        .all(|(&x, &y)| self.hir_types_structurally_equal(x, y, visited, depth + 1))
+                    && self.hir_types_structurally_equal(*ra, *rb, visited, depth + 1)
+            }
+            (
+                HirType::Struct {
+                    name: na,
+                    fields: fa,
+                    has_snapshot: hsa,
+                    generic_params: gpa,
+                    is_generic_template: iga,
+                    type_bindings: tba,
+                },
+                HirType::Struct {
+                    name: nb,
+                    fields: fb,
+                    has_snapshot: hsb,
+                    generic_params: gpb,
+                    is_generic_template: igb,
+                    type_bindings: tbb,
+                },
+            ) => {
+                na == nb
+                    && hsa == hsb
+                    && gpa == gpb
+                    && iga == igb
+                    && eq_bindings(tba, tbb, visited)
+                    && fa.len() == fb.len()
+                    && fa.iter().zip(fb.iter()).all(|((fna, fta), (fnb, ftb))| {
+                        fna == fnb && self.hir_types_structurally_equal(*fta, *ftb, visited, depth + 1)
+                    })
+            }
+            (
+                HirType::Enum {
+                    name: na,
+                    variants: va,
+                    generic_params: gpa,
+                    is_generic_template: iga,
+                    type_bindings: tba,
+                },
+                HirType::Enum {
+                    name: nb,
+                    variants: vb,
+                    generic_params: gpb,
+                    is_generic_template: igb,
+                    type_bindings: tbb,
+                },
+            ) => {
+                na == nb
+                    && gpa == gpb
+                    && iga == igb
+                    && eq_bindings(tba, tbb, visited)
+                    && va.len() == vb.len()
+                    && va.iter().zip(vb.iter()).all(|((vna, vfa), (vnb, vfb))| {
+                        vna == vnb
+                            && match (vfa, vfb) {
+                                (None, None) => true,
+                                (Some(pa), Some(pb)) => {
+                                    pa.len() == pb.len()
+                                        && pa
+                                            .iter()
+                                            .zip(pb.iter())
+                                            .all(|(&x, &y)| self.hir_types_structurally_equal(x, y, visited, depth + 1))
+                                }
+                                _ => false,
+                            }
+                    })
+            }
+            (
+                HirType::UnitType {
+                    name: na,
+                    repr: ra,
+                    bits: ba,
+                    signedness: sa,
+                    is_float: fa,
+                    constraints: ca,
+                },
+                HirType::UnitType {
+                    name: nb,
+                    repr: rb,
+                    bits: bb,
+                    signedness: sb,
+                    is_float: fb,
+                    constraints: cb,
+                },
+            ) => {
+                na == nb
+                    && ba == bb
+                    && sa == sb
+                    && fa == fb
+                    && ca == cb
+                    && self.hir_types_structurally_equal(*ra, *rb, visited, depth + 1)
+            }
+            (HirType::Union { variants: va }, HirType::Union { variants: vb }) => {
+                va.len() == vb.len()
+                    && va
+                        .iter()
+                        .zip(vb.iter())
+                        .all(|(&x, &y)| self.hir_types_structurally_equal(x, y, visited, depth + 1))
+            }
+            (HirType::Promise { inner: ia }, HirType::Promise { inner: ib }) => {
+                self.hir_types_structurally_equal(*ia, *ib, visited, depth + 1)
+            }
+            (
+                HirType::Mixin {
+                    name: na,
+                    type_params: tpa,
+                    is_generic_template: iga,
+                    ..
+                },
+                HirType::Mixin {
+                    name: nb,
+                    type_params: tpb,
+                    is_generic_template: igb,
+                    ..
+                },
+            ) => na == nb && tpa == tpb && iga == igb,
+            (
+                HirType::Bitfield {
+                    name: na,
+                    backing: ba,
+                    fields: fa,
+                    generic_params: gpa,
+                    is_generic_template: iga,
+                    type_bindings: tba,
+                },
+                HirType::Bitfield {
+                    name: nb,
+                    backing: bb,
+                    fields: fb,
+                    generic_params: gpb,
+                    is_generic_template: igb,
+                    type_bindings: tbb,
+                },
+            ) => {
+                na == nb
+                    && gpa == gpb
+                    && iga == igb
+                    && eq_bindings(tba, tbb, visited)
+                    && self.hir_types_structurally_equal(*ba, *bb, visited, depth + 1)
+                    && fa.len() == fb.len()
+                    && fa.iter().zip(fb.iter()).all(|(x, y)| {
+                        x.name == y.name
+                            && x.bit_offset == y.bit_offset
+                            && x.bit_width == y.bit_width
+                            && x.is_reserved == y.is_reserved
+                            && self.hir_types_structurally_equal(x.ty, y.ty, visited, depth + 1)
+                    })
+            }
+            (HirType::ExternClass { name: na }, HirType::ExternClass { name: nb }) => na == nb,
+            _ => false,
+        }
+    }
+
+    fn hir_param_lists_structurally_equal(&self, a: &[TypeId], b: &[TypeId]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut visited = std::collections::HashSet::new();
+        a.iter()
+            .zip(b.iter())
+            .all(|(&xa, &xb)| self.hir_types_structurally_equal(xa, xb, &mut visited, 0))
+    }
+
+    fn record_imported_method_param_type(&mut self, key: String, params: Vec<TypeId>) {
+        if self.imported_method_param_collisions.contains(&key) {
+            return;
+        }
+        if let Some(existing) = self.module.imported_method_param_types.get(&key) {
+            if !self.hir_param_lists_structurally_equal(existing, &params) {
+                self.imported_method_param_collisions.insert(key.clone());
+                self.module.imported_method_param_types.remove(&key);
+            }
+            return;
+        }
+        self.module.imported_method_param_types.insert(key, params);
+    }
+
+    fn register_imported_methods_param_types(
+        &mut self,
+        owner: &str,
+        owner_type_id: Option<TypeId>,
+        owner_generic_params: &[String],
+        methods: &[simple_parser::ast::FunctionDef],
+        declared_aliases: &std::collections::HashMap<String, simple_parser::ast::Type>,
+    ) {
+        let prev_class = self.current_class_type;
+        if let Some(id) = owner_type_id.or_else(|| self.module.types.lookup(owner)) {
+            self.current_class_type = Some(id);
+        }
+        let prev_impl_generics = if owner_generic_params.is_empty() {
+            None
+        } else {
+            let mut merged = self.active_impl_generic_params.clone();
+            for gp in owner_generic_params {
+                if !merged.contains(gp) {
+                    merged.push(gp.clone());
+                }
+            }
+            Some(std::mem::replace(&mut self.active_impl_generic_params, merged))
+        };
+
+        for method in methods {
+            let user_params = if method.params.first().is_some_and(|p| p.name == "self") {
+                &method.params[1..]
+            } else {
+                &method.params[..]
+            };
+            let key = format!("{}.{}", owner, method.name);
+            if user_params.iter().any(|p| p.variadic) {
+                self.imported_method_param_collisions.insert(key.clone());
+                self.module.imported_method_param_types.remove(&key);
+                continue;
+            }
+            let prev_fn_generics =
+                std::mem::replace(&mut self.active_fn_generic_params, method.generic_params.clone());
+            let param_types: Vec<TypeId> = user_params
+                .iter()
+                .map(|p| match &p.ty {
+                    Some(t) => {
+                        let expanded = if declared_aliases.is_empty() {
+                            t.clone()
+                        } else {
+                            Self::expand_declared_aliases(t, declared_aliases, 0)
+                        };
+                        self.resolve_type(&expanded).unwrap_or(TypeId::ANY)
+                    }
+                    None => TypeId::ANY,
+                })
+                .collect();
+            self.active_fn_generic_params = prev_fn_generics;
+            self.record_imported_method_param_type(key, param_types);
+        }
+
+        if let Some(prev) = prev_impl_generics {
+            self.active_impl_generic_params = prev;
+        }
+        self.current_class_type = prev_class;
+    }
+
     fn import_target_cache_key(target: &ImportTarget) -> String {
         format!("{:?}", target)
     }
@@ -621,6 +961,13 @@ impl Lowerer {
                         self.globals.insert(class_def.name.clone(), class_type_id);
                         self.record_imported_type_owner(&class_def.name);
                         self.record_imported_method_defaults(&class_def.name, &class_def.methods);
+                        self.register_imported_methods_param_types(
+                            &class_def.name,
+                            Some(class_type_id),
+                            &class_def.generic_params,
+                            &class_def.methods,
+                            &declared_aliases,
+                        );
                         imported_count += 1;
                     }
                 }
@@ -661,6 +1008,13 @@ impl Lowerer {
                         // fails the import (ANY on an unresolvable type).
                         // doc/08_tracking/bug/jit_option_of_enum_payload_double_unwrap_2026-08-24.md
                         self.register_enum_method_return_types(enum_def);
+                        self.register_imported_methods_param_types(
+                            &enum_def.name,
+                            self.module.types.lookup(&enum_def.name),
+                            &enum_def.generic_params,
+                            &enum_def.methods,
+                            &declared_aliases,
+                        );
                         imported_count += 1;
                     }
                 }
@@ -676,6 +1030,13 @@ impl Lowerer {
                         self.globals.insert(struct_def.name.clone(), struct_type_id);
                         self.record_imported_type_owner(&struct_def.name);
                         self.record_imported_method_defaults(&struct_def.name, &struct_def.methods);
+                        self.register_imported_methods_param_types(
+                            &struct_def.name,
+                            Some(struct_type_id),
+                            &struct_def.generic_params,
+                            &struct_def.methods,
+                            &declared_aliases,
+                        );
                         imported_count += 1;
                     }
                 }
@@ -881,6 +1242,13 @@ impl Lowerer {
                             self.record_imported_method_defaults(type_name, &impl_block.methods);
                             let saved_scope = self.enter_impl_signature_scope(impl_block, type_name);
                             let loop_res: LowerResult<()> = (|| {
+                                self.register_imported_methods_param_types(
+                                    type_name,
+                                    None,
+                                    &[],
+                                    &impl_block.methods,
+                                    &declared_aliases,
+                                );
                                 for method in &impl_block.methods {
                                     let ret_ty = self.resolve_type_opt(&method.return_type)?;
                                     let method_full_name = format!("{}.{}", type_name, method.name);
@@ -1025,6 +1393,7 @@ impl Lowerer {
             }
 
             let mut registered_any = false;
+            let mut newly_registered_types = std::collections::HashSet::new();
             for name in &needs_registration {
                 transitive_processed.insert(name.clone());
                 // Find the matching definition in the imported items and fully register it
@@ -1033,12 +1402,28 @@ impl Lowerer {
                         Node::Class(class_def) if class_def.name == *name => {
                             if let Ok(type_id) = self.register_class(class_def) {
                                 self.globals.insert(class_def.name.clone(), type_id);
+                                self.register_imported_methods_param_types(
+                                    &class_def.name,
+                                    Some(type_id),
+                                    &class_def.generic_params,
+                                    &class_def.methods,
+                                    &declared_aliases,
+                                );
+                                newly_registered_types.insert(class_def.name.clone());
                                 registered_any = true;
                             }
                         }
                         Node::Struct(struct_def) if struct_def.name == *name => {
                             if let Ok(type_id) = self.register_struct(struct_def) {
                                 self.globals.insert(struct_def.name.clone(), type_id);
+                                self.register_imported_methods_param_types(
+                                    &struct_def.name,
+                                    Some(type_id),
+                                    &struct_def.generic_params,
+                                    &struct_def.methods,
+                                    &declared_aliases,
+                                );
+                                newly_registered_types.insert(struct_def.name.clone());
                                 registered_any = true;
                             }
                         }
@@ -1070,9 +1455,36 @@ impl Lowerer {
                             // transitively registered enum keeps its body
                             // methods' return types too.
                             self.register_enum_method_return_types(enum_def);
+                            self.register_imported_methods_param_types(
+                                &enum_def.name,
+                                self.module.types.lookup(&enum_def.name),
+                                &enum_def.generic_params,
+                                &enum_def.methods,
+                                &declared_aliases,
+                            );
+                            newly_registered_types.insert(enum_def.name.clone());
                             registered_any = true;
                         }
                         _ => {}
+                    }
+                }
+            }
+            if !newly_registered_types.is_empty() {
+                for item in items {
+                    if let Node::Impl(impl_block) = item {
+                        if let Some(ref type_name) = Self::impl_target_type_name(&impl_block.target_type) {
+                            if newly_registered_types.contains(type_name) {
+                                let saved_scope = self.enter_impl_signature_scope(impl_block, type_name);
+                                self.register_imported_methods_param_types(
+                                    type_name,
+                                    None,
+                                    &[],
+                                    &impl_block.methods,
+                                    &declared_aliases,
+                                );
+                                self.restore_impl_signature_scope(saved_scope);
+                            }
+                        }
                     }
                 }
             }

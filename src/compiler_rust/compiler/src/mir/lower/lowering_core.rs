@@ -2625,6 +2625,11 @@ impl<'a> MirLowerer<'a> {
                 .entry(name.clone())
                 .or_insert_with(|| params.clone());
         }
+        for (name, params) in &hir.imported_method_param_types {
+            self.function_param_types
+                .entry(name.clone())
+                .or_insert_with(|| params.clone());
+        }
 
         self.local_trait_impls.clear();
         for hir_impl in &hir.impls {
