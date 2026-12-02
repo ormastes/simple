@@ -1,0 +1,94 @@
+# Shared UI Simple-Parser Validator Entry (M4)
+#
+# Connects `ui_element_profile` directly to the compiler's authoritative Simple
+# parser (`parse_and_build_module_checked_reference_v1`) so both ordinary Simple
+# UI calls (`element(...)`, `build_ui(...)`) and `ui{...}` blocks use the exact
+# same Simple grammar and AST validator with zero second parser.
+
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module_checked_reference_v1}
+use compiler.core.parser.{par_had_error_mirror_clear, par_had_error_mirror_get, parser_first_error_get}
+use compiler.frontend.parser_types.{ParserModule}
+use compiler.blocks.ui_element_profile.{
+    UiRuleSet, UiValidationMode, UiValidationResult, UiDiagnostic, UiDiagnosticCode,
+    UiSemanticSummary, ui_rules_default, ui_rules_load_file,
+    ui_module_has_ui_markers, ui_module_may_need_validation,
+    ui_validate_module_with_parser
+}
+use compiler.common.diagnostics.span.{Span}
+
+fn _parse_simple_view(source: text, path: text) -> Result<ParserModule, text>:
+    par_had_error_mirror_clear()
+    val res = parse_and_build_module_checked_reference_v1(source, path)
+    if res.is_err():
+        return res
+    if par_had_error_mirror_get():
+        val first_err = parser_first_error_get()
+        return Err(if first_err != "": first_err else: "parse error in Simple source view")
+    res
+
+pub fn ui_validate_module(
+    module: ParserModule,
+    rules: UiRuleSet,
+    mode: UiValidationMode
+) -> UiValidationResult:
+    """Validate an already-parsed Simple module against `rules`."""
+    ui_validate_module_with_parser(module, rules, mode, _parse_simple_view)
+
+@allow(primitive_api)  # validate raw Simple source text using shared Simple parser + UI rules
+pub fn ui_validate_source_with_rules(
+    source: text,
+    path: text,
+    rules: UiRuleSet,
+    mode: UiValidationMode
+) -> UiValidationResult:
+    """Parse `source` once with the Simple parser and validate UI calls & ui{...} blocks."""
+    match _parse_simple_view(source, path):
+        case Err(msg):
+            val diag = UiDiagnostic(
+                code: UiDiagnosticCode.ParseError,
+                code_text: UiDiagnosticCode.ParseError.code_str(),
+                severity: "error",
+                message: msg,
+                help: "fix Simple syntax errors before UI domain validation",
+                span: Span(start: 0, end: 0, line: 1, col: 1, file: path, length: 0),
+                tag: "",
+                surface: "ordinary"
+            )
+            UiValidationResult(
+                mode: mode,
+                rules_id: rules.id,
+                diagnostics: [diag],
+                captured_roots: [],
+                summary: UiSemanticSummary(
+                    resolved_elements: 0,
+                    shadowed_skips: 0,
+                    ui_blocks_checked: 0,
+                    callbacks_checked: 0,
+                    callbacks_executed: 0,
+                    used_tags: []
+                )
+            )
+        case Ok(module):
+            ui_validate_module(module, rules, mode)
+
+@allow(primitive_api)  # validate Simple source text against default config/compiler/ui_element_rules.sdn
+pub fn ui_validate_source(source: text, path: text, mode: UiValidationMode) -> Result<UiValidationResult, text>:
+    val rules = ui_rules_default()?
+    Ok(ui_validate_source_with_rules(source, path, rules, mode))
+
+@allow(primitive_api)  # fast check hook for compiler semantic_check and LSP diagnostics
+pub fn ui_validate_module_if_active_with_path(module: ParserModule, rules_path: text) -> Result<UiValidationResult?, text>:
+    """Zero-cost fast path: check module AST markers BEFORE touching disk or SDN."""
+    if not ui_module_has_ui_markers(module):
+        return Ok(None)
+    val rules = if rules_path == "": ui_rules_default()? else: ui_rules_load_file(rules_path)?
+    if not ui_module_may_need_validation(module, rules):
+        return Ok(None)
+    Ok(Some(ui_validate_module(module, rules, UiValidationMode.ValidateOnly)))
+
+@allow(primitive_api)  # fast check hook for compiler semantic_check and LSP diagnostics
+pub fn ui_validate_module_if_active(module: ParserModule) -> Result<UiValidationResult?, text>:
+    """Zero-cost fast path: load SDN rules only when UI imports or ui{...} blocks exist."""
+    ui_validate_module_if_active_with_path(module, "")
+
+export ui_validate_module, ui_validate_source_with_rules, ui_validate_source, ui_validate_module_if_active, ui_validate_module_if_active_with_path

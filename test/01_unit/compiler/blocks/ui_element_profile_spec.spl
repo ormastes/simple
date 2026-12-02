@@ -1,0 +1,281 @@
+# Purpose: M4 UI semantic provider unit spec — shared Simple parser path for
+# ordinary Simple UI API and ui{...} blocks, SDN rules, resolved-identity
+# attachment across aliases/shadowing, ValidateOnly vs SymbolicCapture,
+# typed diagnostics with spans, completion/hover metadata, and compiler check.
+
+use std.spec.*
+use std.common.ui.element.{element, build_ui}
+use std.nogc_sync_mut.io.file_ops.{file_delete, secure_temp_dir_raw}
+use std.nogc_sync_mut.io.dir_ops.{dir_remove}
+use std.io_runtime.{file_write}
+use app.cli.query_engine.{engine_completions_lines, engine_hover_lines}
+use compiler.blocks.default_composition.{default_block_registry}
+use compiler.blocks.definition.{BlockDefinition}
+use compiler.blocks.context.{BlockContext}
+use compiler.blocks.ui_element_profile.{
+    UiValidationMode, UiDiagnosticCode, ui_rules_load_from_sdn, ui_rules_default,
+    ui_completions_from_rules, ui_hover_from_rules, ui_module_has_ui_markers
+}
+use compiler.blocks.ui_simple_validator.{
+    ui_validate_source, ui_validate_source_with_rules, ui_validate_module_if_active_with_path
+}
+use compiler.frontend.flat_ast_bridge.{parse_and_build_module}
+use compiler.hir.hir_lowering.types.{HirLowering}
+use compiler.hir.hir_lowering.items.*
+use compiler.types.type_infer.*
+use compiler.types.type_infer_types.{HmInferContext}
+use test.helpers.module_surface_owner_fixture.{module_surfaces_from_test_modules}
+use compiler.common.driver_core_types.{SourceFile}
+use compiler.tools.lint.semantic_check.{simple_semantic_check_source}
+use compiler.common.diagnostics.span.{Span}
+
+fn has_code(diags: [Any], expected_code: text) -> bool:
+    for d in diags:
+        if d.code_text == expected_code:
+            return true
+    false
+
+fn first_with_code(diags: [Any], expected_code: text) -> Any?:
+    for d in diags:
+        if d.code_text == expected_code:
+            return Some(d)
+    None
+
+describe "M4 UI semantic provider (shared Simple parser + SDN rules)":
+    it "positive: loads bounded SDN rules and rejects duplicate keys":
+        val rules_res = ui_rules_default()
+        expect(rules_res.is_ok()).to_equal(true)
+        val rules = rules_res.unwrap()
+        expect(rules.id).to_equal("simple.ui.element.rules.v1")
+        expect(rules.grammar).to_equal("simple")
+        expect(rules.tags.contains_key("button")).to_equal(true)
+        expect(rules.tags.contains_key("column")).to_equal(true)
+        expect(rules.tags.contains_key("dropdown")).to_equal(true)
+
+        val dup_sdn = "schema_version: 1\nid: \"dup\"\ngrammar: \"simple\"\nattachment:\n  modules: [\"std.common.ui.element\"]\ntags:\n  button:\n    max_children: 0\n  button:\n    max_children: 0\n"
+        expect(ui_rules_load_from_sdn(dup_sdn).is_err()).to_equal(true)
+
+    it "positive: ordinary Simple UI API executes and validates identically to ui{...}":
+        val node = element("column", {"id": "main"}, [
+            element("button", {"text": "Save", "enabled": "true"}, [])
+        ])
+        expect(node.id).to_equal("main")
+        expect(node.children().len()).to_equal(1)
+
+        val cb_node = build_ui(\ctx: ctx.element("button", {"text": "Run"}, []))
+        expect(cb_node.get_prop("text")).to_equal("Run")
+
+        val ord_src = "use std.common.ui.element.{{element}}\n\nval page = element(\"column\", properties: {{\"id\": \"root\"}}, children: [\n    element(\"button\", properties: {{\"text\": \"Save\", \"enabled\": true}}, children: [])\n])\n"
+        val blk_src = "use std.common.ui.element.{{element}}\n\nval page = ui{{\n    element(\"column\", properties: {{\"id\": \"root\"}}, children: [\n        element(\"button\", properties: {{\"text\": \"Save\", \"enabled\": true}}, children: [])\n    ])\n}}\n"
+
+        val ord_res = ui_validate_source(ord_src, "ord_ui.spl", UiValidationMode.SymbolicCapture).unwrap()
+        val blk_res = ui_validate_source(blk_src, "blk_ui.spl", UiValidationMode.SymbolicCapture).unwrap()
+
+        expect(ord_res.diagnostics.len()).to_equal(0)
+        expect(blk_res.diagnostics.len()).to_equal(0)
+        expect(ord_res.summary.resolved_elements).to_equal(2)
+        expect(blk_res.summary.resolved_elements).to_equal(2)
+        expect(blk_res.summary.ui_blocks_checked).to_equal(1)
+        expect(ord_res.summary.used_tags).to_equal(blk_res.summary.used_tags)
+        expect(ord_res.captured_roots.len()).to_equal(1)
+        expect(blk_res.captured_roots.len()).to_equal(1)
+        expect(ord_res.captured_roots[0].tag).to_equal("column")
+        expect(blk_res.captured_roots[0].tag).to_equal("column")
+        expect(blk_res.captured_roots[0].children[0].tag).to_equal("button")
+
+    it "positive: resolved identity survives import aliases and ignores local shadowing":
+        val alias_src = "use std.common.ui.element.{{element as ui_el}}\n\nval bad = ui_el(\"unknown_widget\", properties: {{}}, children: [])\n"
+        val alias_res = ui_validate_source(alias_src, "alias.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(alias_res.summary.resolved_elements).to_equal(1)
+        expect(has_code(alias_res.diagnostics, "UI-E-UNKNOWN-TAG")).to_equal(true)
+
+        val shadow_src = "use std.common.ui.element.{{element}}\n\nfn element(tag: text) -> text:\n    tag\n\nfn probe(x: text) -> text:\n    val local_fn = element(\"not_a_ui_tag\")\n    local_fn\n"
+        val shadow_res = ui_validate_source(shadow_src, "shadow.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(shadow_res.diagnostics.len()).to_equal(0)
+        expect(shadow_res.summary.resolved_elements).to_equal(0)
+        expect(shadow_res.summary.shadowed_skips).to_be_greater_than(0)
+
+        val other_mod_src = "use other.pkg.widgets.{{element}}\n\nval w = element(\"not_checked_by_ui\")\n"
+        val other_res = ui_validate_source(other_mod_src, "other.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(other_res.diagnostics.len()).to_equal(0)
+        expect(other_res.summary.resolved_elements).to_equal(0)
+
+    it "positive: ValidateOnly separates validation from SymbolicCapture and never executes callbacks":
+        val src = "use std.common.ui.element.{{build_ui}}\n\nval page = build_ui(\\ctx:\n    ctx.element(\"button\", properties: {{\"text\": \"Ok\"}}, children: [])\n)\n"
+        val val_res = ui_validate_source(src, "cb.spl", UiValidationMode.ValidateOnly).unwrap()
+        val cap_res = ui_validate_source(src, "cb.spl", UiValidationMode.SymbolicCapture).unwrap()
+
+        expect(val_res.diagnostics.len()).to_equal(0)
+        expect(val_res.summary.callbacks_checked).to_equal(1)
+        expect(val_res.summary.callbacks_executed).to_equal(0)
+        expect(val_res.captured_roots.len()).to_equal(0)
+
+        expect(cap_res.diagnostics.len()).to_equal(0)
+        expect(cap_res.summary.callbacks_checked).to_equal(1)
+        expect(cap_res.summary.callbacks_executed).to_equal(0)
+        expect(cap_res.captured_roots.len()).to_equal(1)
+        expect(cap_res.captured_roots[0].surface).to_equal("callback")
+
+    it "positive: completion, hover, and LazyUiBlock derive from the same SDN rules":
+        val rules = ui_rules_default().unwrap()
+        val dd_children = ui_completions_from_rules(rules, "dropdown", "", "")
+        expect(dd_children.len()).to_equal(2)
+        expect(dd_children[0].label).to_equal("label")
+        expect(dd_children[1].label).to_equal("text")
+
+        val btn_props = ui_completions_from_rules(rules, "", "button", "te")
+        expect(btn_props.len()).to_equal(1)
+        expect(btn_props[0].label).to_equal("text")
+        expect(btn_props[0].detail).to_contain("required")
+
+        val btn_hover = ui_hover_from_rules(rules, "button", "").unwrap()
+        expect(btn_hover.contents).to_contain("Interactive push button")
+        expect(btn_hover.contents).to_contain("text")
+
+        val reg = default_block_registry()
+        expect(reg.is_block_keyword("ui")).to_equal(true)
+        val ui_blk = reg.lookup("ui").unwrap()
+        expect(ui_blk.kind()).to_equal("ui")
+        expect(ui_blk.completions("but", 3).len()).to_be_greater_than(0)
+        expect(ui_blk.hover("button", 2).?.contents).to_contain("button")
+
+    it "negative: unknown tag, disallowed property, missing required prop, and type mismatch give typed diagnostics with spans":
+        val bad_tag = "use std.common.ui.element.{{element}}\nval x = element(\"carousel\", properties: {{}}, children: [])\n"
+        val bad_tag_ui = "use std.common.ui.element.{{element}}\nval x = ui{{\n    element(\"carousel\", properties: {{}}, children: [])\n}}\n"
+        val r_tag = ui_validate_source(bad_tag, "bad_tag.spl", UiValidationMode.ValidateOnly).unwrap()
+        val r_tag_ui = ui_validate_source(bad_tag_ui, "bad_tag_ui.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_tag.diagnostics, "UI-E-UNKNOWN-TAG")).to_equal(true)
+        expect(has_code(r_tag_ui.diagnostics, "UI-E-UNKNOWN-TAG")).to_equal(true)
+        expect(first_with_code(r_tag.diagnostics, "UI-E-UNKNOWN-TAG").?.span.line).to_be_greater_than(0)
+        expect(first_with_code(r_tag_ui.diagnostics, "UI-E-UNKNOWN-TAG").?.span.line).to_be_greater_than(0)
+
+        val bad_prop = "use std.common.ui.element.{{element}}\nval x = element(\"button\", properties: {{\"unknown_p\": \"v\"}}, children: [])\n"
+        val r_prop = ui_validate_source(bad_prop, "bad_prop.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_prop.diagnostics, "UI-E-DISALLOWED-PROP")).to_equal(true)
+        expect(has_code(r_prop.diagnostics, "UI-E-MISSING-PROP")).to_equal(true)
+        expect(first_with_code(r_prop.diagnostics, "UI-E-DISALLOWED-PROP").?.span.line).to_be_greater_than(0)
+
+        val bad_type = "use std.common.ui.element.{{element}}\nval x = element(\"button\", properties: {{\"text\": \"Ok\", \"enabled\": \"yes\"}}, children: [])\n"
+        val r_type = ui_validate_source(bad_type, "bad_type.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_type.diagnostics, "UI-E-PROP-TYPE")).to_equal(true)
+        expect(first_with_code(r_type.diagnostics, "UI-E-PROP-TYPE").?.span.line).to_be_greater_than(0)
+
+    it "negative: disallowed child, max_children, dynamic inputs, duplicate id, and malformed ui{} block fail closed":
+        val bad_child = "use std.common.ui.element.{{element}}\nval x = element(\"dropdown\", properties: {{}}, children: [\n    element(\"button\", properties: {{\"text\": \"No\"}}, children: [])\n])\n"
+        val r_child = ui_validate_source(bad_child, "bad_child.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_child.diagnostics, "UI-E-DISALLOWED-CHILD")).to_equal(true)
+        expect(first_with_code(r_child.diagnostics, "UI-E-DISALLOWED-CHILD").?.span.line).to_be_greater_than(0)
+
+        val leaf_child = "use std.common.ui.element.{{element}}\nval x = element(\"button\", properties: {{\"text\": \"Leaf\"}}, children: [\n    element(\"label\", properties: {{\"text\": \"Inner\"}}, children: [])\n])\n"
+        val r_leaf = ui_validate_source(leaf_child, "leaf_child.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_leaf.diagnostics, "UI-E-MAX-CHILDREN")).to_equal(true)
+        expect(has_code(r_leaf.diagnostics, "UI-E-DISALLOWED-CHILD")).to_equal(true)
+
+        val dyn_src = "use std.common.ui.element.{{element}}\nfn f(t: text):\n    val x = element(t, properties: {{}}, children: [])\n"
+        val r_dyn = ui_validate_source(dyn_src, "dyn.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_dyn.diagnostics, "UI-E-DYNAMIC-TAG")).to_equal(true)
+
+        val dup_id_src = "use std.common.ui.element.{{element}}\nval x = element(\"column\", properties: {{}}, children: [\n    element(\"label\", properties: {{\"id\": \"same\", \"text\": \"A\"}}, children: []),\n    element(\"label\", properties: {{\"id\": \"same\", \"text\": \"B\"}}, children: [])\n])\n"
+        val r_dup = ui_validate_source(dup_id_src, "dup.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_dup.diagnostics, "UI-E-DUPLICATE-ID")).to_equal(true)
+
+        val empty_ui = "val x = ui{{   }}\n"
+        val r_empty = ui_validate_source(empty_ui, "empty_ui.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_empty.diagnostics, "UI-E-EMPTY-BLOCK")).to_equal(true)
+
+        val bad_syntax = "val x = ui{{ element(\"button\", }}\n"
+        val r_syn = ui_validate_source(bad_syntax, "bad_syn.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_syn.diagnostics, "UI-E-PARSE-ERROR")).to_equal(true)
+
+    it "compiler semantic_check emits typed UI errors into check and LSP diagnostics":
+        val bad_src = "use std.common.ui.element.{{element}}\n\nfn build() -> i64:\n    val _x = element(\"not_a_tag\", properties: {{}}, children: [])\n    0\n"
+        val sem = simple_semantic_check_source(bad_src, "ui_check_neg.spl")
+        var saw_ui_code = false
+        for rec in sem.diagnostic_records:
+            if rec.code == "UI-E-UNKNOWN-TAG" and rec.line > 0:
+                saw_ui_code = true
+        expect(saw_ui_code).to_equal(true)
+
+        val clean_src = "fn pure_math(x: i64) -> i64:\n    x + 1\n"
+        val sem_clean = simple_semantic_check_source(clean_src, "non_ui.spl")
+        expect(sem_clean.diagnostic_records.len()).to_equal(0)
+
+    it "end-to-end: Dict<text, text> typed properties pass both typecheck and runtime element() while bad values fail":
+        val runtime_node = element("column", {"gap": "8"}, [
+            element("button", {"label": "Save", "enabled": "true"}, [])
+        ])
+        expect(runtime_node.get_prop("gap")).to_equal("8")
+        expect(runtime_node.children().len()).to_equal(1)
+
+        val provider_src = "pub fn element(tag: text, properties: Dict<text, text>, children: [i64]) -> i64:\n    0\n"
+        val provider_parsed = parse_and_build_module(provider_src, "std/common/ui/element.spl")
+        val provider_file = SourceFile(path: "std/common/ui/element.spl", content: provider_src, module_name: "std.common.ui.element")
+        val registry = module_surfaces_from_test_modules({"std.common.ui.element": provider_parsed}, [provider_file]).unwrap()
+
+        val e2e_ok_src = "use std.common.ui.element.{{element}}\n\nfn make_page() -> i64:\n    val _btn = element(\"button\", {{\"label\": \"Save\", \"enabled\": \"true\"}}, [])\n    val _col = element(\"column\", {{\"gap\": \"8\"}}, [_btn])\n    _col\n"
+        val e2e_parsed = parse_and_build_module(e2e_ok_src, "e2e_ui_ok.spl")
+        var lowering = HirLowering.with_filename("e2e_ui_ok.spl")
+        lowering.module_surfaces = registry
+        val hir = lowering.lower_module(e2e_parsed)
+        expect(lowering.errors.len()).to_equal(0)
+
+        var inference = HmInferContext.with_builtins()
+        inference.infer_module(hir)
+        expect(inference.errors.len()).to_equal(0)
+
+        val ui_ok_res = ui_validate_source(e2e_ok_src, "e2e_ui_ok.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(ui_ok_res.diagnostics.len()).to_equal(0)
+
+        val sem_ok = simple_semantic_check_source(e2e_ok_src, "e2e_ui_ok.spl")
+        var saw_ui_err = false
+        for rec in sem_ok.diagnostic_records:
+            if rec.code.starts_with("UI-"):
+                saw_ui_err = true
+        expect(saw_ui_err).to_equal(false)
+
+        val e2e_bad_bool = "use std.common.ui.element.{{element}}\nval _x = element(\"button\", {{\"label\": \"Save\", \"enabled\": \"notabool\"}}, [])\n"
+        val r_bad_bool = ui_validate_source(e2e_bad_bool, "e2e_bad_bool.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_bad_bool.diagnostics, "UI-E-PROP-TYPE")).to_equal(true)
+
+        val e2e_bad_int = "use std.common.ui.element.{{element}}\nval _y = element(\"column\", {{\"gap\": \"abc\"}}, [])\n"
+        val r_bad_int = ui_validate_source(e2e_bad_int, "e2e_bad_int.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_bad_int.diagnostics, "UI-E-PROP-TYPE")).to_equal(true)
+
+    it "zero-cost fast path: non-UI modules never read or parse SDN rules":
+        val non_ui_mod = parse_and_build_module("fn add(a: i64, b: i64) -> i64:\n    a + b\n", "non_ui_fast.spl")
+        expect(ui_module_has_ui_markers(non_ui_mod)).to_equal(false)
+        val fast_res = ui_validate_module_if_active_with_path(non_ui_mod, "nonexistent/missing_ui_rules.sdn")
+        expect(fast_res.is_ok()).to_equal(true)
+        expect(fast_res.unwrap() == None).to_equal(true)
+
+    it "traverses impl methods, match arms, and module-qualified callbacks":
+        val impl_match_src = "use std.common.ui.element\nuse std.common.ui.element.{{element as ui_el}}\n\nstruct View:\n    mode: i64\n\nimpl View:\n    fn render(self) -> i64:\n        val _w = match self.mode:\n            case 1: ui_el(\"bogus_in_match\", properties: {{}}, children: [])\n            case _: element.build_ui(\\ctx: ctx.element(\"button\", properties: {{\"bad_in_cb\": \"x\"}}, children: []))\n        0\n"
+        val r_impl = ui_validate_source(impl_match_src, "impl_match.spl", UiValidationMode.ValidateOnly).unwrap()
+        expect(has_code(r_impl.diagnostics, "UI-E-UNKNOWN-TAG")).to_equal(true)
+        expect(has_code(r_impl.diagnostics, "UI-E-DISALLOWED-PROP")).to_equal(true)
+        expect(r_impl.summary.callbacks_checked).to_equal(1)
+
+    it "LSP query_engine provides context-aware UI property/child completions and hover":
+        val dir = secure_temp_dir_raw("/tmp", "ui-lsp-qe")
+        val path = "{dir}/ui_sample.spl"
+        val sample = "use std.common.ui.element.{{element}}\n\nval p = element(\"dropdown\", properties: {{}}, children: [\n    # child slot\n    element(\"button\", properties: {{\n        \"enabled\": \"true\"\n    }}, children: [])\n])\n"
+        val wrote = file_write(path, sample)
+        expect(wrote).to_equal(true)
+
+        val (prop_lines, prop_code) = engine_completions_lines(path, 6, "en")
+        expect(prop_code).to_equal(0)
+        expect(prop_lines.join("\n")).to_contain("enabled [ui-prop]")
+
+        val (child_lines, child_code) = engine_completions_lines(path, 4, "")
+        expect(child_code).to_equal(0)
+        val child_joined = child_lines.join("\n")
+        expect(child_joined).to_contain("label [ui-tag]")
+        expect(child_joined).to_contain("text [ui-tag]")
+        expect(child_joined.contains("column [ui-tag]")).to_equal(false)
+
+        val (hover_lines, hover_code) = engine_hover_lines(path, 6, "enabled")
+        expect(hover_code).to_equal(0)
+        expect(hover_lines.join("\n")).to_contain("button.enabled")
+
+        file_delete(path)
+        dir_remove(dir, false)

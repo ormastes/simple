@@ -131,14 +131,16 @@ fn compile_source_inventory_whole_text_canonical_v1(content: text) -> text:
     # newline therefore marks exactly the comment lines; drop each marked
     # piece's first line (the comment) and keep the rest of that piece.
     if body.contains("\n#"):
-        var pieces = body.replace("\n#", "\n\n#").split("\n\n")
+        val pieces = body.replace("\n#", "\n\n#").split("\n\n")
+        var kept: [text] = [pieces[0]]
         var index = 1
         while index < pieces.len():
             val piece = pieces[index]
             val nl = piece.index_of("\n")
-            pieces[index] = if nl < 0: "" else: piece.substring(nl)
+            if nl >= 0:
+                kept.push(piece.substring(nl, piece.byte_len()))
             index = index + 1
-        body = pieces.join("")
+        body = kept.join("")
     # Every kept line is non-empty and edge-trimmed, so trim removes exactly
     # the two framing newlines ("\n" alone becomes "").
     body.trim()
@@ -183,13 +185,14 @@ fn compile_source_inventory_whole_text_rows_v1(canonical: text, prefixes: [text]
 fn compile_source_inventory_cost_hash_v1(content: text, cost: ScvCompileCostV1?) -> text:
     val started = scv_cost_now_v1(cost)
     val digest = sha256_text(content)
-    if cost.is_some(): cost!.record_hash(scv_cost_elapsed_v1(cost, started))
+    if val c = cost:
+        c.record_hash(scv_cost_elapsed_v1(cost, started))
     digest
 
 fn compile_source_inventory_event_from_content_v1(
     source: text, operation: text, source_identity: text, content: text
 ) -> CompileSourceEventV1:
-    compile_source_inventory_event_from_content_cost_v1(source, operation, source_identity, content, nil)
+    compile_source_inventory_event_from_content_cost_v1(source, operation, source_identity, content, None)
 
 fn compile_source_inventory_event_from_content_cost_v1(
     source: text, operation: text, source_identity: text, content: text,
@@ -264,7 +267,7 @@ fn compile_source_inventory_event_from_content_cost_v1(
 fn compile_source_inventory_git_event_v1(
     operation: text, source_identity: text, content: text
 ) -> CompileSourceEventV1:
-    compile_source_inventory_git_event_cost_v1(operation, source_identity, content, nil)
+    compile_source_inventory_git_event_cost_v1(operation, source_identity, content, None)
 
 fn compile_source_inventory_git_event_cost_v1(
     operation: text, source_identity: text, content: text,
@@ -385,32 +388,33 @@ fn compile_source_inventory_sort_v1(
     values: [CompileSourceInventoryEntryV1]
 ) -> [CompileSourceInventoryEntryV1]:
     var sorted = values
-    # Published and warm inventories are already ordered. Preserve their
-    # linear validation cost instead of heap-sorting them again.
-    var ordered = 1
-    while ordered < sorted.len() and compile_source_inventory_identity_cmp_v1(sorted[ordered - 1].source_identity, sorted[ordered].source_identity) <= 0:
-        ordered = ordered + 1
-    if ordered >= sorted.len():
-        return sorted
-    # Bottom-up merge sort. It must be STABLE: entries with equal identities
-    # keep their input order (heap sort did not, so the survivor of a
-    # duplicate pair depended on its position in the heap). Cold Git listings
-    # may place untracked paths before cached paths, so insertion sort is
-    # quadratic even when each individual listing is ordered; this stays
-    # O(n log n) with one n-sized buffer per pass.
     val count = sorted.len()
-    var width = 1
-    while width < count:
+    if count <= 1:
+        return sorted
+    # Detect natural non-decreasing runs (`<= 0` keeps ties in input order).
+    # Published, warm, and `--cached` git inventories are already ordered or
+    # consist of a handful of sorted runs, avoiding unnecessary log2(n) passes.
+    var runs: [i64] = [0]
+    var idx = 1
+    while idx < count:
+        if compile_source_inventory_identity_cmp_v1(sorted[idx - 1].source_identity, sorted[idx].source_identity) > 0:
+            runs.push(idx)
+        idx = idx + 1
+    if runs.len() == 1:
+        return sorted
+    runs.push(count)
+    # Stable bottom-up natural merge sort: ties always keep the left run first.
+    while runs.len() > 2:
         var merged: [CompileSourceInventoryEntryV1] = []
-        var left = 0
-        while left < count:
-            val middle = if left + width < count: left + width else: count
-            val stop = if middle + width < count: middle + width else: count
+        var next_runs: [i64] = [0]
+        var r = 0
+        while r + 2 < runs.len():
+            val left = runs[r]
+            val middle = runs[r + 1]
+            val stop = runs[r + 2]
             var i = left
             var j = middle
             while i < middle and j < stop:
-                # Take the right run only when strictly smaller: ties keep
-                # the left (earlier) entry first.
                 if compile_source_inventory_identity_cmp_v1(sorted[j].source_identity, sorted[i].source_identity) < 0:
                     merged.push(sorted[j])
                     j = j + 1
@@ -423,9 +427,17 @@ fn compile_source_inventory_sort_v1(
             while j < stop:
                 merged.push(sorted[j])
                 j = j + 1
-            left = stop
+            next_runs.push(stop)
+            r = r + 2
+        if r + 1 < runs.len():
+            var k = runs[r]
+            val tail_stop = runs[r + 1]
+            while k < tail_stop:
+                merged.push(sorted[k])
+                k = k + 1
+            next_runs.push(tail_stop)
         sorted = merged
-        width = width * 2
+        runs = next_runs
     sorted
 
 # Empty-inventory cold initialization is a set of unique creates. Validate
@@ -467,31 +479,39 @@ fn compile_source_inventory_entry_valid_v1(
         return false
     valid
 
-fn compile_source_inventory_entry_valid_unscoped_v1(
-    entry: CompileSourceInventoryEntryV1
+fn compile_source_inventory_entry_digests_valid_v1(
+    content_digest: text, semantic_digest: text, export_digest: text,
+    initializer_digest: text, provider_digest: text, byte_count: i64
 ) -> bool:
     # Facets often share exact bytes (especially empty export/initializer/
     # provider facets). A successful preceding conjunct has already admitted
-    # that spelling, so do not allocate and scan the same 64-byte digest again.
+    # that spelling, so do not scan the same 64-byte digest again.
+    compile_source_inventory_digest_valid_v1(content_digest) and
+        (semantic_digest == content_digest or
+            compile_source_inventory_digest_valid_v1(semantic_digest)) and
+        (export_digest == content_digest or
+            export_digest == semantic_digest or
+            compile_source_inventory_digest_valid_v1(export_digest)) and
+        (initializer_digest == content_digest or
+            initializer_digest == semantic_digest or
+            initializer_digest == export_digest or
+            compile_source_inventory_digest_valid_v1(initializer_digest)) and
+        (provider_digest == content_digest or
+            provider_digest == semantic_digest or
+            provider_digest == export_digest or
+            provider_digest == initializer_digest or
+            compile_source_inventory_digest_valid_v1(provider_digest)) and
+        byte_count >= 0
+
+fn compile_source_inventory_entry_valid_unscoped_v1(
+    entry: CompileSourceInventoryEntryV1
+) -> bool:
     # Keep comparisons local to this entry and preserve first-invalid order:
     # no cache, hash-only equality, or unvalidated value grants admission.
     compile_source_inventory_path_valid_v1(entry.source_identity) and
-        compile_source_inventory_digest_valid_v1(entry.content_digest) and
-        (entry.semantic_digest == entry.content_digest or
-            compile_source_inventory_digest_valid_v1(entry.semantic_digest)) and
-        (entry.export_digest == entry.content_digest or
-            entry.export_digest == entry.semantic_digest or
-            compile_source_inventory_digest_valid_v1(entry.export_digest)) and
-        (entry.initializer_digest == entry.content_digest or
-            entry.initializer_digest == entry.semantic_digest or
-            entry.initializer_digest == entry.export_digest or
-            compile_source_inventory_digest_valid_v1(entry.initializer_digest)) and
-        (entry.provider_digest == entry.content_digest or
-            entry.provider_digest == entry.semantic_digest or
-            entry.provider_digest == entry.export_digest or
-            entry.provider_digest == entry.initializer_digest or
-            compile_source_inventory_digest_valid_v1(entry.provider_digest)) and
-        entry.byte_count >= 0
+        compile_source_inventory_entry_digests_valid_v1(
+            entry.content_digest, entry.semantic_digest, entry.export_digest,
+            entry.initializer_digest, entry.provider_digest, entry.byte_count)
 
 fn compile_source_inventory_encode_v1(inventory: CompileSourceInventoryV1) -> text:
     if inventory.schema_version != COMPILE_SOURCE_INVENTORY_SCHEMA_V1 or
@@ -571,7 +591,15 @@ fn compile_source_inventory_apply_event_v1(
             old.provider_digest != next_entry.provider_digest
         if not content_changed and not semantics_changed:
             return CompileSourceInventoryChangeV1(true, "ok-no-change", Some(inventory), false, false)
-        entries[found] = next_entry
+        var replaced: [CompileSourceInventoryEntryV1] = []
+        var index = 0
+        while index < entries.len():
+            if index == found:
+                replaced.push(next_entry)
+            else:
+                replaced.push(entries[index])
+            index = index + 1
+        entries = replaced
     else:
         entries = entries.push(next_entry)
     val next = CompileSourceInventoryV1(
@@ -610,6 +638,7 @@ export compile_source_inventory_sort_v1
 export compile_source_inventory_initial_events_v1
 export compile_source_inventory_entry_valid_v1
 export compile_source_inventory_entry_valid_unscoped_v1
+export compile_source_inventory_entry_digests_valid_v1
 export compile_source_inventory_encode_v1
 export compile_source_inventory_digest_v1
 export compile_source_inventory_find_v1
