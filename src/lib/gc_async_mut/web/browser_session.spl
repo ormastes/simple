@@ -924,6 +924,9 @@ class BrowserRuntimeState:
     event_prevent_default_fn_id: i64
     event_stop_propagation_fn_id: i64
     event_stop_immediate_propagation_fn_id: i64
+    dt_set_data_fn_id: i64
+    dt_get_data_fn_id: i64
+    dt_clear_data_fn_id: i64
 
     static fn create(
         url: text,
@@ -1216,6 +1219,32 @@ class BrowserRuntimeState:
         if is_guest_runtime:
             print "[BRS] runtime create stage=after-install-storage"
 
+        var dt_set_data_fn_id: i64 = -1
+        var dt_get_data_fn_id: i64 = -1
+        var dt_clear_data_fn_id: i64 = -1
+        val dt_fns_result = runtime.eval(
+            "(function() { " +
+            "var setData = function(k, v) { if (!this.__map) { this.__map = {}; } this.__map[String(k)] = String(v); }; " +
+            "var getData = function(k) { if (!this.__map) { return ''; } var v = this.__map[String(k)]; return v === undefined || v === null ? '' : String(v); }; " +
+            "var clearData = function(k) { if (k === undefined) { this.__map = {}; } else if (this.__map) { this.__map[String(k)] = undefined; } }; " +
+            "window.__simple_bind_dt = function(dt) { if (!dt) { return; } if (!dt.__map) { dt.__map = {}; } dt.setData = setData; dt.getData = getData; dt.clearData = clearData; }; " +
+            "return [setData, getData, clearData]; })()"
+        )
+        if val Ok(dt_fns) = dt_fns_result:
+            match dt_fns:
+                JsValue.Array(arr_id):
+                    match runtime.get_host_property(arr_id, "0"):
+                        JsValue.Function(id): dt_set_data_fn_id = id
+                        _: pass_dn
+                    match runtime.get_host_property(arr_id, "1"):
+                        JsValue.Function(id): dt_get_data_fn_id = id
+                        _: pass_dn
+                    match runtime.get_host_property(arr_id, "2"):
+                        JsValue.Function(id): dt_clear_data_fn_id = id
+                        _: pass_dn
+                _:
+                    pass_dn
+
         var event_interpreter = runtime.interpreter
         val event_prevent_default_fn_id = event_interpreter._register_native(
             "preventDefault", NATIVE_DOM_EVENT_PREVENT_DEFAULT
@@ -1271,7 +1300,10 @@ class BrowserRuntimeState:
             event_prevent_default_fn_id: event_prevent_default_fn_id,
             event_stop_propagation_fn_id: event_stop_propagation_fn_id,
             event_stop_immediate_propagation_fn_id:
-                event_stop_immediate_propagation_fn_id
+                event_stop_immediate_propagation_fn_id,
+            dt_set_data_fn_id: dt_set_data_fn_id,
+            dt_get_data_fn_id: dt_get_data_fn_id,
+            dt_clear_data_fn_id: dt_clear_data_fn_id
         )
         state
 
@@ -2334,7 +2366,7 @@ impl BrowserRuntimeState:
                 "el.blur = function() { if (document.activeElement === this) { document.activeElement = document.body || null; } this.removeAttribute('data-focused'); }; " +
                 "el.getBoundingClientRect = function() { return this.__simple_rect || { left: 0, top: 0, width: 200, height: 32, right: 200, bottom: 32 }; }; return el; } " +
                 "function __simple_link_tree() { var all = document.__simple_elements; var byId = {}; var byAuthorId = {}; for (var i = 0; i < all.length; i = i + 1) { var el = all[i]; __simple_dom_install(el); el.children = []; el.childNodes = el.children; el.parentNode = null; byId[String(el.__simple_id)] = el; if (el.id) { byAuthorId[String(el.id)] = el; } } document.__simple_by_id = byAuthorId; for (var j = 0; j < all.length; j = j + 1) { var c = all[j]; var p = byId[String(c.__simple_parent_id)]; if (p) { c.parentNode = p; p.children.push(c); } } for (var m = 0; m < all.length; m = m + 1) { __simple_sync_kids(all[m]); if (all[m].tagName === 'HTML') { document.documentElement = all[m]; } } if (!document.documentElement) { document.documentElement = document.body || null; } } " +
-                "window.__simple_bind_dt = function(dt) { if (!dt) { return; } if (!dt.__map) { dt.__map = {}; } dt.setData = function(k, v) { this.__map[String(k)] = String(v); }; dt.getData = function(k) { var v = this.__map[String(k)]; return v === undefined || v === null ? '' : String(v); }; dt.clearData = function(k) { if (k === undefined) { this.__map = {}; } else { this.__map[String(k)] = undefined; } }; }; " +
+                "if (typeof window.__simple_bind_dt !== 'function') { window.__simple_bind_dt = function(dt) { if (!dt) { return; } if (!dt.__map) { dt.__map = {}; } dt.setData = function(k, v) { this.__map[String(k)] = String(v); }; dt.getData = function(k) { var v = this.__map[String(k)]; return v === undefined || v === null ? '' : String(v); }; dt.clearData = function(k) { if (k === undefined) { this.__map = {}; } else { this.__map[String(k)] = undefined; } }; }; } " +
                 "if (window.scrollX === undefined) { window.scrollX = 0; } if (window.scrollY === undefined) { window.scrollY = 0; } if (!window.scrollTo) { window.scrollTo = function(x, y) { if (x && typeof x === 'object') { y = x.top === undefined ? window.scrollY : x.top; x = x.left === undefined ? window.scrollX : x.left; } window.scrollX = Math.max(0, Number(x || 0)); window.scrollY = Math.max(0, Number(y || 0)); }; } " +
                 "document.activeElement = document.body || null; __simple_link_tree();"
             ):
@@ -2691,7 +2723,10 @@ impl BrowserRuntimeState:
             dom_listener_indices_by_target_event: self.dom_listener_indices_by_target_event,
             event_prevent_default_fn_id: self.event_prevent_default_fn_id,
             event_stop_propagation_fn_id: self.event_stop_propagation_fn_id,
-            event_stop_immediate_propagation_fn_id: self.event_stop_immediate_propagation_fn_id
+            event_stop_immediate_propagation_fn_id: self.event_stop_immediate_propagation_fn_id,
+            dt_set_data_fn_id: self.dt_set_data_fn_id,
+            dt_get_data_fn_id: self.dt_get_data_fn_id,
+            dt_clear_data_fn_id: self.dt_clear_data_fn_id
         )
 
     me _apply_dom_element(node: BeDomNode, index: i32, mut next_alloc_id: i64) -> (BeDomNode, bool, i64):
