@@ -12,6 +12,7 @@ use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
 use std.common.sdn.value.{SdnValue}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
 use std.nogc_sync_mut.io.file_ops.{file_read_under_root_bytes}
+use std.nogc_sync_mut.fs.host_path.{host_is_windows_host}
 
 pub struct ActivePackagePointer:
     generation: text
@@ -42,10 +43,19 @@ pub struct VerifiedActivePackageBytes:
 pub fn verify_active_package_member_bytes(parent: text, registry: text, package_name: text) -> Result<VerifiedActivePackageBytes, text>:
     val (active, receipt) = _read_active_package_generation_and_receipt(parent, registry, package_name)?
     val proof = verify_bound_generation_member_bytes(active.payload_root, receipt)?
-    val pointer_bytes = file_read_under_root_bytes(parent, PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX)?
-    if package_bytes_sha256(pointer_bytes)? != active.pointer_sha256:
-        return Err("Active package pointer changed during verification")
+    require_unchanged_package_pointer(parent, active.pointer_sha256)?
     Ok(VerifiedActivePackageBytes(active: active, proof: proof))
+
+# Identity-only no-op decisions and full verification share the exact pointer
+# witness. A concurrent activation may change the pointer after the original
+# read; do not report the earlier generation as the current committed one.
+fn require_unchanged_package_pointer(parent: text, expected_sha256: text) -> Result<(), text>:
+    if not sha256_lower_hex_valid(expected_sha256):
+        return Err("Package pointer witness has an invalid digest")
+    val pointer_bytes = file_read_under_root_bytes(parent, PACKAGE_ACTIVE_POINTER, PACKAGE_ACTIVE_POINTER_MAX)?
+    if package_bytes_sha256(pointer_bytes)? != expected_sha256:
+        return Err("Active package pointer changed during verification")
+    Ok(())
 
 fn _read_active_package_generation_and_receipt(parent: text, registry: text, package_name: text) -> Result<(ActivePackageGeneration, SdnValue), text>:
     if not dir_is_real_no_follow(parent):
@@ -90,7 +100,7 @@ fn _read_active_package_pointer_fields(value: SdnValue, parent: text, registry: 
         snapshot_sha256: snapshot, snapshot_generation: snapshot_generation, policy_revision: _release_integer(value, "policy_revision")?))
 
 fn _active_payload_root(parent: text, generation: text) -> text:
-    val root = parent.replace("\\", "/")
+    val root = if host_is_windows_host(): parent.replace("\\", "/") else: parent
     if root.ends_with("/"):
         return root + generation
     root + "/" + generation

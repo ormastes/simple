@@ -1,0 +1,134 @@
+# @platform: windows, linux, macos, freebsd
+"""
+Managed package activation pointer consistency.
+
+## Overview
+
+An already-active result depends on an exact, current pointer witness. The fixture creates a real managed generation and receipt under an owned scratch root. It then changes the pointer after inspection and requires refusal of the stale witness without mutation. The POSIX case preserves a literal backslash in the generation parent.
+
+## Examples
+
+Run `simple test test/01_unit/app/pkg/archive_active_state_spec.spl --assert-ran` with a qualified FullCLI. These fixtures cover identity-only pointer inspection and do not assert archive-content integrity.
+
+**Requirements:** N/A
+**Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
+**Design:** doc/05_design/infra/simple_registry_package_distribution.md
+**Research:** N/A
+"""
+use std.spec.*
+use app.pkg.archive_active_state.{read_active_package_generation, require_unchanged_package_pointer}
+use app.pkg.archive_integrity.{package_bytes_sha256}
+use app.pkg.registry_graph_activation.{registry_root_has_active_graph}
+use std.common.base_encoding.utilities.{text_to_bytes_linear}
+use std.common.sdn.encode.{sdn_encode_canonical}
+use std.common.sdn.value.{SdnValue}
+use std.io_runtime.{cwd, dir_create_all, file_write, read_file_text_result, file_delete}
+use std.nogc_sync_mut.io.file_ops.{secure_temp_dir}
+
+fn activation_fixture_parent() -> text:
+    val outer = cwd().replace("\\", "/") + "/build/test-artifacts/pkg-active-pointer"
+    assert(dir_create_all(outer))
+    secure_temp_dir(outer, "case-").unwrap()
+
+fn activation_fixture_digest(source: text) -> text:
+    package_bytes_sha256(text_to_bytes_linear(source)).unwrap()
+
+fn activation_fixture_install(parent: text) -> text:
+    val generation = ".simple-package-stage-fixture"
+    val payload = parent + "/" + generation
+    assert(dir_create_all(payload + "/metadata"))
+    val descriptor = "fixture descriptor"
+    val integrity = "fixture integrity"
+    assert(file_write(payload + "/metadata/package.sdn", descriptor))
+    assert(file_write(payload + "/metadata/integrity.sdn", integrity))
+    val archive = activation_fixture_digest("fixture archive")
+    val receipt = sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple-package-generation/1"),
+        "registry": SdnValue.String("fixture"), "package": SdnValue.String("example"),
+        "version": SdnValue.String("1.0.0"), "generation": SdnValue.String(generation),
+        "archive_sha256": SdnValue.String(archive), "sidecar_sha256": SdnValue.String(activation_fixture_digest("fixture sidecar")),
+        "members": SdnValue.Array([
+            SdnValue.Dict({"path": SdnValue.String("metadata/package.sdn")}),
+            SdnValue.Dict({"path": SdnValue.String("metadata/integrity.sdn")})])}))
+    assert(file_write(parent + "/" + generation + ".sdn", receipt))
+    val pointer = sdn_encode_canonical(SdnValue.Dict({
+        "schema": SdnValue.String("simple-package-active/1"),
+        "registry": SdnValue.String("fixture"), "package": SdnValue.String("example"),
+        "version": SdnValue.String("1.0.0"), "generation": SdnValue.String(generation),
+        "archive_sha256": SdnValue.String(archive),
+        "receipt_sha256": SdnValue.String(activation_fixture_digest(receipt)),
+        "snapshot_generation": SdnValue.Int(1), "policy_revision": SdnValue.Int(0),
+        "snapshot_sha256": SdnValue.String(activation_fixture_digest("fixture snapshot"))}))
+    assert(file_write(parent + "/active.sdn", pointer))
+    pointer
+
+describe "active package pointer witness":
+    it "refuses a stale or unavailable pointer without touching the physical store":
+        step("Read a real leaf generation and the exact pointer witness")
+        val parent = activation_fixture_parent()
+        val original = activation_fixture_install(parent)
+        val active = read_active_package_generation(parent, "fixture", "example").unwrap()
+        expect(active.pointer_sha256).to_equal(activation_fixture_digest(original))
+        expect(require_unchanged_package_pointer(parent, active.pointer_sha256).is_ok()).to_equal(true)
+        expect(registry_root_has_active_graph(parent).unwrap()).to_equal(false)
+
+        step("Replace the pointer bytes and refuse the old witness")
+        val replacement = original + "\n"
+        assert(file_write(parent + "/active.sdn", replacement))
+        expect(require_unchanged_package_pointer(parent, active.pointer_sha256).unwrap_err()).to_contain("changed during verification")
+        expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(replacement)
+        expect(require_unchanged_package_pointer(parent, activation_fixture_digest(replacement)).is_ok()).to_equal(true)
+
+        step("Refuse an invalid or removed witness without removing the generation")
+        expect(require_unchanged_package_pointer(parent, "").is_err()).to_equal(true)
+        assert(file_delete(parent + "/active.sdn"))
+        expect(require_unchanged_package_pointer(parent, active.pointer_sha256).is_err()).to_equal(true)
+        expect(read_file_text_result(active.payload_root + "/metadata/package.sdn").unwrap()).to_equal("fixture descriptor")
+
+    it "classifies a committed graph and rejects the earlier leaf pointer witness":
+        step("Read the leaf pointer before a separately prepared graph replaces it")
+        val parent = activation_fixture_parent()
+        activation_fixture_install(parent)
+        val leaf = read_active_package_generation(parent, "fixture", "example").unwrap()
+        expect(registry_root_has_active_graph(parent).unwrap()).to_equal(false)
+        val node = SdnValue.Dict({"package": SdnValue.String("example"), "version": SdnValue.String("1.0.0"),
+            "kind": SdnValue.String("library"), "archive_sha256": SdnValue.String(leaf.pointer.archive_sha256),
+            "sidecar_sha256": SdnValue.String(activation_fixture_digest("fixture sidecar")),
+            "receipt_sha256": SdnValue.String(leaf.pointer.receipt_sha256),
+            "owned_parent": SdnValue.String(parent), "generation": SdnValue.String(leaf.pointer.generation)})
+        val graph = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-generation/1"),
+            "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+            "nodes": SdnValue.Array([node]), "edges": SdnValue.Array([])}))
+        val graph_digest = activation_fixture_digest(graph)
+        assert(file_write(parent + "/graph-" + graph_digest + ".sdn", graph))
+        val next = sdn_encode_canonical(SdnValue.Dict({"schema": SdnValue.String("simple-registry-graph-active/1"),
+            "registry": SdnValue.String("fixture"), "root_package": SdnValue.String("example"),
+            "receipt_sha256": SdnValue.String(graph_digest), "previous_receipt_sha256": SdnValue.String(leaf.pointer.receipt_sha256),
+            "previous_receipt_path": SdnValue.String(leaf.pointer.generation + ".sdn"),
+            "snapshot_generation": SdnValue.Int(2), "policy_revision": SdnValue.Int(0),
+            "snapshot_sha256": SdnValue.String(activation_fixture_digest("next fixture snapshot"))}))
+        assert(file_write(parent + "/active.sdn", next))
+
+        step("Classify the graph and require the current exact bytes before reporting success")
+        expect(registry_root_has_active_graph(parent).unwrap()).to_equal(true)
+        expect(require_unchanged_package_pointer(parent, leaf.pointer_sha256).is_err()).to_equal(true)
+        expect(require_unchanged_package_pointer(parent, activation_fixture_digest(next)).is_ok()).to_equal(true)
+        expect(read_active_package_generation(parent, "fixture", "example").is_err()).to_equal(true)
+        expect(read_file_text_result(parent + "/active.sdn").unwrap()).to_equal(next)
+
+@when(os="linux"):
+describe "active payload parent spelling on POSIX":
+    it "reads the literal backslash parent without following the slash-shaped sibling":
+        step("Create two distinct real parent directories and activate only the literal one")
+        val root = activation_fixture_parent()
+        val literal = root + "/name\\part"
+        val separate = root + "/name/part"
+        assert(dir_create_all(literal))
+        assert(dir_create_all(separate))
+        activation_fixture_install(literal)
+        step("Read the generation through the literal directory and preserve its bytes")
+        val active = read_active_package_generation(literal, "fixture", "example").unwrap()
+        expect(active.payload_root).to_equal(literal + "/.simple-package-stage-fixture")
+        expect(read_file_text_result(active.payload_root + "/metadata/package.sdn").unwrap()).to_equal("fixture descriptor")
+        expect(read_active_package_generation(separate, "fixture", "example").is_err()).to_equal(true)
+@end
