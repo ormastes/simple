@@ -364,6 +364,19 @@ pub struct MirLowerer<'a> {
     /// of `lower_method_call_expr_with_generics`: (func_name, result). A lent
     /// object receiver (`check_object_lend`) must come out exactly there.
     pub(super) last_plain_method: Option<(String, crate::mir::VReg)>,
+    /// Todo 611: the `MethodCallStatic` the last `MethodCall` expression
+    /// lowered to, when its result is that expression's register: (func_name,
+    /// result). A `Let` treats a method-factory result as fresh only when
+    /// it is exactly this register.
+    pub(super) last_method_result: Option<(String, crate::mir::VReg)>,
+    /// Todo 611 (heap fields): for each `StructInit` emitted in this
+    /// function, the field registers that were stored exactly as their
+    /// initializer expression lowered (no boxing, unboxing or value copy).
+    /// Filled only when the function has an owned-field plan.
+    pub(super) struct_init_raw_fields: HashMap<crate::mir::VReg, Vec<Option<crate::mir::VReg>>>,
+    /// Todo 611 (heap fields): released object locals whose `Let` confirmed
+    /// the field values their literal created; freed with the block.
+    pub(super) block_release_owned: HashMap<usize, Vec<super::object_borrow::OwnedField>>,
     /// Todo 611: parameters of the function being lowered that the object
     /// borrow summary says it only borrows. Every lend of one is re-checked.
     pub(super) borrowed_obj_params: std::collections::HashSet<usize>,
@@ -543,6 +556,9 @@ impl<'a> MirLowerer<'a> {
             borrow_summary: Default::default(),
             last_plain_call: None,
             last_plain_method: None,
+            last_method_result: None,
+            struct_init_raw_fields: HashMap::new(),
+            block_release_owned: HashMap::new(),
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
@@ -619,6 +635,9 @@ impl<'a> MirLowerer<'a> {
             borrow_summary: Default::default(),
             last_plain_call: None,
             last_plain_method: None,
+            last_method_result: None,
+            struct_init_raw_fields: HashMap::new(),
+            block_release_owned: HashMap::new(),
             borrowed_obj_params: std::collections::HashSet::new(),
             fresh_obj_pending: std::collections::HashSet::new(),
             fresh_obj_result_locals: std::collections::HashSet::new(),
@@ -2914,6 +2933,11 @@ impl<'a> MirLowerer<'a> {
                                 .is_some_and(|name| this.inject_functions.contains_key(&format!("{name}.new")))
                     },
                     &|name, pos, nargs, ty| this.borrow_summary.object_param_borrows(name, pos, nargs, ty),
+                    // A method factory `T.m` must be bound statically, as
+                    // for the borrow summary above.
+                    &|type_name: &str, method: &str, nargs: usize| {
+                        this.find_trait_for_method_on_receiver(method, Some(type_name), nargs).is_none()
+                    },
                 );
                 self.borrow_summary.set_fresh_objects(fresh);
             }
@@ -3229,6 +3253,9 @@ impl<'a> MirLowerer<'a> {
         self.block_release_ready.clear();
         self.last_plain_call = None;
         self.last_plain_method = None;
+        self.last_method_result = None;
+        self.struct_init_raw_fields.clear();
+        self.block_release_owned.clear();
         self.borrowed_obj_params = self
             .borrow_summary
             .object_params_of(&func.name)

@@ -13,6 +13,12 @@ impl<'a> MirLowerer<'a> {
             field_regs.push(self.lower_expr(field)?);
         }
 
+        // Todo 611 (heap fields): remember what each initializer lowered to,
+        // so the `StructInit` below can record which fields it stored raw.
+        let track_raw_fields =
+            self.block_array_release && !self.array_move_sites.block_release_owned_fields.is_empty();
+        let lowered_field_regs = if track_raw_fields { field_regs.clone() } else { Vec::new() };
+
         // For builtin type "constructors" (str, int), box integer-typed
         // fields as RuntimeValues so the codegen receives tagged values.
         if (ty == TypeId::STRING || ty == TypeId::ANY) && field_regs.len() == 1 {
@@ -185,7 +191,12 @@ impl<'a> MirLowerer<'a> {
             }
         }
 
-        self.with_func(|func, current_block| {
+        let raw_fields: Vec<Option<VReg>> = lowered_field_regs
+            .iter()
+            .zip(field_regs.iter())
+            .map(|(lowered, stored)| (lowered == stored).then_some(*stored))
+            .collect();
+        let dest = self.with_func(|func, current_block| {
             let dest = func.new_vreg();
             let block = func.block_mut(current_block).unwrap();
             block.instructions.push(MirInst::StructInit {
@@ -199,7 +210,11 @@ impl<'a> MirLowerer<'a> {
                 field_values: field_regs,
             });
             dest
-        })
+        })?;
+        if track_raw_fields {
+            self.struct_init_raw_fields.insert(dest, raw_fields);
+        }
+        Ok(dest)
     }
 
     pub(super) fn lower_field_access_expr(

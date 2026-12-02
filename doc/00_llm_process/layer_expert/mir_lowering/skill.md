@@ -1105,6 +1105,28 @@ was removed: it discarded value-returning `merge` results. Bug:
   not freed, never `internal:`. Module-init functions admit object locals
   only (their `Let`s come from global-initializer expressions). Spec:
   `jit_temporary_object_release_spec.spl`.
+- Fix 5 (2026-12-03, heap fields + `T.m` factories). The block proof says
+  nothing about FIELD VALUES: `object_field_access` exempts every `p.f`
+  read, a "borrowing" callee may park `p.f`, and a "fresh" factory may
+  return `Outer(inner: self)`. So owned fields are a separate, narrower
+  plan: `object_borrow::owned_fields_of_local` (literal-bound, never lent,
+  every non-scalar chain consumed in place by a scalar index or `len`) ->
+  `ArrayMoveSites::block_release_owned_fields`; `lower_struct_init_expr`
+  records which fields were stored raw (`struct_init_raw_fields`), the `Let`
+  confirms (`confirm_owned_fields`), and `emit_owned_field_releases` reads
+  each value through a synthesized `FieldAccess` (ordinary `FieldGet`
+  layout) before the block's `rt_free`. Factories: `fresh_factory_name_ok`
+  admits `T.m`; a method-factory `Let` confirms through
+  `last_method_result` (the `MethodCall` arm now always takes
+  `last_plain_method` on the JIT lane). Pins:
+  `tests/heap_field_release_tests.rs`; spec:
+  `jit_heap_field_object_release_spec.spl`.
+- Fix 5 traps: an array literal `[a, b]` is typed `[T; 2]`, the field `[T]`
+  (compare elements, not TypeIds); `collect_local_uses_stmt` counts the
+  `Let` itself as one mention; an interpolation already emits one string
+  `Drop` of its own, so pin drops as a delta; a 16 MB budget over 500,000
+  iterations is too close for a 32-byte-per-instance leak (15.6 MB): use
+  1,000,000.
 - Traps: a module-level `val r = _rss_kb()` is a global initialised BEFORE
   the spec-entry `main` runs the top-level loop, so two such reads are equal;
   `/usr/bin/time %M` of `bin/simple test` is the daemon client unless the log
