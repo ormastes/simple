@@ -201,3 +201,17 @@ O(n^2) `vulkan_font_partition_quads` + `vulkan_font_chain_ids` /
   `rt_u32s_from_raw`. `cuda_timing_table()` shows the per-op host time.
 - Evidence: `gpu_offload_web_cuda_device_spec` asserts 0 region readbacks per
   frame (was 180-565) and 0 px vs software.
+- Trap: the SFNT run cache (`_e2d_sfnt_run_cache`, engine.spl) is a FIFO of
+  256 runs (64 until 2026-12-03). A frame that draws more distinct runs than
+  the cap replaces the whole cache every frame: every run is rasterized again
+  and, on the seed JIT, each miss leaks. The IDE draws 8 + 2 runs per visible
+  line, so 64 thrashed above ~28 lines: 4K cost 530 ms and 89 MB per frame
+  from this alone. An evicted bitmap is not freed (callers may hold it), so a
+  view past 256 runs still leaks.
+- Trap: on the `software` backend (not `cpu`) text blends go through
+  `emu_draw_image_blend`, which allocates a region read and a result per run;
+  both are released there. `cpu` takes the native blend and never reaches it.
+- IDE frames: render through `IdeGuiFrameEngine` (one retained engine per
+  window). `ide_render_gui_frame` is the one-shot oracle and still keeps one
+  framebuffer per frame on the seed JIT (todo 611). Spec:
+  `test/05_perf/gui/ide_retained_engine_frame_leak_spec.spl`.

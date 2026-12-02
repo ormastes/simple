@@ -57,14 +57,92 @@ fn _ide_resolve_sfnt_path() -> text:
             return nunito_abs
     ""
 
-@allow(primitive_api)
-fn ide_render_gui_frame(session: EditSession, profile: text, w: i32, h: i32, backend: text) -> IdeGuiFrame:
-    val rw = if w < 640: 640 else: w
-    val rh = if h < 420: 420 else: h
-    var eng = if backend == "metal":
+fn _ide_clamp_w(w: i32) -> i32:
+    if w < 640: 640 else: w
+
+fn _ide_clamp_h(h: i32) -> i32:
+    if h < 420: 420 else: h
+
+fn _ide_create_engine(rw: i32, rh: i32, backend: text) -> Engine2D:
+    if backend == "metal":
         Engine2D.create_with_backend_fast(rw, rh, backend)
     else:
         Engine2D.create_with_backend(rw, rh, backend)
+
+@allow(primitive_api)
+fn ide_render_gui_frame(session: EditSession, profile: text, w: i32, h: i32, backend: text) -> IdeGuiFrame:
+    """One IDE frame on a fresh engine that lives for this frame only.
+
+    A caller that renders frame after frame keeps an `IdeGuiFrameEngine`
+    instead: a fresh engine allocates a whole framebuffer every frame, and
+    the seed JIT does not free a shut-down engine's buffers (todo 611).
+    """
+    val rw = _ide_clamp_w(w)
+    val rh = _ide_clamp_h(h)
+    var eng = _ide_create_engine(rw, rh, backend)
+    val frame = _ide_draw_gui_frame(eng, session, profile, rw, rh)
+    eng.shutdown()
+    frame
+
+# reason: retained-engine owner exposes pixel extent and bare i64 created/released counters, as GuiContentEngineCache does
+@allow(primitive_api)
+class IdeGuiFrameEngine:
+    """Retained Engine2D for one IDE window, reused across frames.
+
+    Same contract as `GuiContentEngineCache`: the engine is recreated when
+    the frame size or backend changes, and shut down after a frame that
+    reports a CPU fallback (a failed device is never reused). A frame on
+    the retained engine is pixel-identical to `ide_render_gui_frame`.
+    """
+    engines: [Engine2D]
+    width: i32
+    height: i32
+    backend: text
+    # Lifetime counters: engines this owner created / shut down.
+    engines_created: i64
+    engines_released: i64
+
+    static fn empty() -> IdeGuiFrameEngine:
+        IdeGuiFrameEngine(engines: [], width: 0, height: 0, backend: "", engines_created: 0, engines_released: 0)
+
+    me release():
+        """Shut down and forget the retained engine, if there is one."""
+        if self.engines.len() > 0:
+            var engine = self.engines[0]
+            engine.shutdown()
+            self.engines = []
+            self.engines_released = self.engines_released + 1
+
+    me render(session: EditSession, profile: text, w: i32, h: i32, backend: text) -> IdeGuiFrame:
+        val rw = _ide_clamp_w(w)
+        val rh = _ide_clamp_h(h)
+        if self.engines.len() > 0 and (self.width != rw or self.height != rh or self.backend != backend):
+            self.release()
+        if self.engines.len() == 0:
+            self.engines = [_ide_create_engine(rw, rh, backend)]
+            self.width = rw
+            self.height = rh
+            self.backend = backend
+            self.engines_created = self.engines_created + 1
+        else:
+            # Same reset GuiContentEngineCache applies to a reused engine: no
+            # pending compute batch from the previous frame, and no clip or
+            # mask left set (`clear` resets pixels only).
+            var reused = self.engines[0]
+            reused.vulkan_discard_stale_pending_compute()
+            reused.clear_clip()
+            reused.clear_mask()
+            self.engines[0] = reused
+        var eng = self.engines[0]
+        val frame = _ide_draw_gui_frame(eng, session, profile, rw, rh)
+        self.engines[0] = eng
+        if frame.cpu_fallback_used:
+            self.release()
+        frame
+
+# reason: frame extent in pixels, matching ide_render_gui_frame
+@allow(primitive_api)
+fn _ide_draw_gui_frame(mut eng: Engine2D, session: EditSession, profile: text, rw: i32, rh: i32) -> IdeGuiFrame:
     val sfnt_path = _ide_resolve_sfnt_path()
 
     val bg_root = rgb(24, 26, 33)
@@ -230,7 +308,6 @@ fn ide_render_gui_frame(session: EditSession, profile: text, w: i32, h: i32, bac
         fallback_reason = if mb.cpu_composite_reason != "": mb.cpu_composite_reason else: mb.last_error
     val resolved = eng.backend_name()
     eng.present()
-    eng.shutdown()
     IdeGuiFrame(
         pixels: rb.pixels,
         width: rw,
@@ -245,4 +322,4 @@ fn ide_render_gui_frame(session: EditSession, profile: text, w: i32, h: i32, bac
         active_file: active_name
     )
 
-export IdeGuiFrame, ide_render_gui_frame
+export IdeGuiFrame, IdeGuiFrameEngine, ide_render_gui_frame

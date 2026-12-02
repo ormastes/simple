@@ -818,9 +818,10 @@ needs a build except S1 and C1.
 | R5b-2 | **b4** (D8) `async/sync.spl`: `acquire() -> HostFuture<()>` (`:41`, `:91`), `Future.pending`/`Future.from_value` (`:49-52`, `:99`) become `HostFuture.pending()`/`HostFuture.ready(())`, imports `:7-8` replaced by `async_host.future`; `async/resource_pool.spl`: `acquire() -> HostFuture<AsyncResourceLease>` (`:146-159`), import `:23` replaced. Paths and names unchanged (`std.async.sync`, `std.async.resource_pool`, `concurrent/mutex.spl:23` re-export untouched) | the acquire cases in `async_primitives_spec.spl`, `async_resource_pool_spec.spl` and `async_resource_pool_forged_lease_regression_spec.spl` assert through a `HostFuture`-only method (`is_terminal()`; legacy `Future` has none), red today; the tripwire of R5b-1 extended to `sync.spl` and `resource_pool.spl` (red) | those specs green in both seed modes; `async_mutex_suspend_spec`, `async_host_handle_cleanup_contract_spec` and the `concurrent/mutex` specs unchanged and green; no `async.future` / `async.poll` import left in either file |
 | R5b-3 | **b5** (R1) one FIFO per non-critical level in `nogc_async_mut/async_host/scheduler.spl` (`:365-374`), no lock, `schedule` amortised O(1) | ordering spec of R5.3 (`High, Normal, Low`; FIFO within a level), red today (`Low, Normal, High`) | it and `owner_thread_queue_behavior_spec.spl:68-80` (`[0, 3, 2, 1]`) green; before/after timing of `test/05_perf/owner_thread_ready_queue_probe.spl` with binary identity, alternating run order |
 
-R5b is done when the tripwire covers `async_core`, `cancellation`, `poll`,
-`sync` and `resource_pool`, and table B holds with the hook fixture: that is
-the precondition L1 states.
+R5c's L1 needs only b2-b3 (the R5c row and R5.1 step 0): the tripwire covers
+`async_core`, `cancellation` and `poll`, and table B holds with the hook
+fixture. b4 (`sync`, `resource_pool`) and b5 gate R5d, not R5c; R5b as a whole
+is done when the tripwire also covers `sync` and `resource_pool`.
 
 **R5c (order S1 -> seed deployed to the test lanes -> L1 -> C1):**
 

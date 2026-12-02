@@ -2,6 +2,7 @@
 use std.spec.{describe, it, expect}
 use std.spec.step
 use std.io.{file_read}
+use std.nogc_sync_mut.sffi.transient.{transient_scope_begin, transient_scope_end}
 use compiler.backend.stage4_symbol_closure.{stage4_expand_argv_provider_roots}
 use compiler.backend.llvm_xray_semantic_rows.{llvm_xray_semantic_attachment_v1}
 use compiler.backend.simpleos_native_guards.{simpleos_module_init_caller_source_for_symbol}
@@ -55,17 +56,58 @@ describe "Bootstrap debug(spy) and release codegen/linker performance fixes":
         expect(stage4_expand_argv_provider_roots([])).to_equal([])
         expect(stage4_expand_argv_provider_roots(["only"])).to_equal(["only"])
 
-    it "emits consistent xray semantic attachment rows using cached i8 table and owner tail":
-        step("encode multiple identities sharing one module owner and a distinct owner")
+    it "emits consistent xray semantic attachment rows without retaining heap globals across transient scopes":
+        step("encode across two consecutive transient scopes with heap churn between them")
+        val s1_begun = transient_scope_begin()
         val r1 = llvm_xray_semantic_attachment_v1("fn_alpha", "mod.owner")
+        val r1_ok = r1.is_ok()
+        val r1_text = if r1_ok: r1.unwrap() else: ""
+        val r1_has_section = r1_text.contains("simple_xray_semantic_v1")
+        val r1_has_bytes = r1_text.contains("i8 102, i8 110")
+        val r1_has_nil = r1_text.contains("nil")
+        if s1_begun:
+            val _s1_ended = transient_scope_end()
+        expect(r1_ok).to_equal(true)
+        expect(r1_has_section).to_equal(true)
+        expect(r1_has_bytes).to_equal(true)
+        expect(r1_has_nil).to_equal(false)
+
+        var churn: [text] = []
+        for i in 0..500:
+            churn.push("xray-churn-{i}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+
+        val s2_begun = transient_scope_begin()
         val r2 = llvm_xray_semantic_attachment_v1("fn_beta", "mod.owner")
         val r3 = llvm_xray_semantic_attachment_v1("fn_gamma", "other.owner")
-        expect(r1.is_ok()).to_equal(true)
-        expect(r2.is_ok()).to_equal(true)
-        expect(r3.is_ok()).to_equal(true)
-        expect(r1.unwrap()).to_contain("simple_xray_semantic_v1")
-        expect(r2.unwrap()).to_contain("simple_xray_semantic_v1")
-        expect(r3.unwrap()).to_contain("simple_xray_semantic_v1")
+        val r2_ok = r2.is_ok()
+        val r3_ok = r3.is_ok()
+        val r2_text = if r2_ok: r2.unwrap() else: ""
+        val r3_text = if r3_ok: r3.unwrap() else: ""
+        val r2_has_section = r2_text.contains("simple_xray_semantic_v1")
+        val r3_has_section = r3_text.contains("simple_xray_semantic_v1")
+        val r2_has_bytes = r2_text.contains("i8 102, i8 110")
+        val r3_has_bytes = r3_text.contains("i8 102, i8 110")
+        val r2_has_nil = r2_text.contains("nil")
+        val r3_has_nil = r3_text.contains("nil")
+        if s2_begun:
+            val _s2_ended = transient_scope_end()
+        expect(r2_ok).to_equal(true)
+        expect(r3_ok).to_equal(true)
+        expect(r2_has_section).to_equal(true)
+        expect(r3_has_section).to_equal(true)
+        expect(r2_has_bytes).to_equal(true)
+        expect(r3_has_bytes).to_equal(true)
+        expect(r2_has_nil).to_equal(false)
+        expect(r3_has_nil).to_equal(false)
+
+        step("verify neither xray nor llvm_emit_trace_path caches heap values in module globals")
+        val xray_src = file_read("src/compiler/70.backend/backend/llvm_xray_semantic_rows.spl")
+        expect(xray_src.contains("var _xray_i8_literals")).to_equal(false)
+        expect(xray_src.contains("var _xray_last_owner")).to_equal(false)
+        expect(xray_src.contains("var _xray_last_owner_constants")).to_equal(false)
+        val core_src = file_read("src/compiler/70.backend/backend/_MirToLlvm/core_codegen.spl")
+        expect(core_src.contains("var _llvm_trace_path_cached")).to_equal(false)
+        expect(core_src.contains("var _llvm_trace_enabled_cached: i64")).to_equal(true)
 
     it "builds simpleos module init aggregator linearly":
         val src = simpleos_module_init_caller_source_for_symbol(

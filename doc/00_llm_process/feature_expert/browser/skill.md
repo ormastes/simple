@@ -744,3 +744,17 @@ WEB-PUMP-001..004.
   `getComputedStyle`, fixed `getBoundingClientRect`, no `offsetWidth`/
   `offsetTop`), blocking transition/keyframe/transform/CSS-variable/sticky/
   flex-grid reflow effects.
+
+## 2026-12-03 — bytecode tier: global receiver with an object or array literal argument
+
+`compile_call` (bytecode_tier.spl) keeps the lazy global-receiver form (`JSON`,
+`Object`) only when every argument is pure, because JS evaluates the receiver
+before the arguments (`o.m((o = p, 0))` must call the old `o.m`). #13720 made
+that gate, but `_bc_expr_pure` rejected object and array literals, so
+`JSON.stringify({ a: 1 })` fell to the register path and returned undefined.
+`_bc_expr_pure` now accepts arrays and plain `key: value` object literals of pure
+elements (not spread, computed keys, accessors, `__proto__`). Open, engine-level:
+a register-held builtin namespace receiver loses its native dispatch, so
+`JSON.stringify(g())` (impure argument) still returns undefined on the bytecode
+tier; the walker is right. The seed `f43f68c218e` lacks `rt_jit_sandbox_create`, so
+5 other cases of `js_bytecode_tier_spec` fail there for that reason alone.

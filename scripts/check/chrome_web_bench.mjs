@@ -2,6 +2,8 @@
 //
 // Usage: node scripts/check/chrome_web_bench.mjs <gpu|nogpu> <page.html> <N> <W> <H>
 // Env:   CHROME_BIN (required), PROFILE_ROOT (dir for the throwaway profile),
+//        DEVICE_SCALE=K (integer >= 1, default 1; W x H stay CSS px and the
+//        frame is (W*K) x (H*K) device px, K=4 is the 384-dpi lane),
 //        CHROME_NO_SANDBOX=1, CHROME_HEADLESS=1, SHOT_PREFIX (writes .png + .ppm).
 //
 // Receipt lines (stdout), read by the .shs driver:
@@ -23,6 +25,8 @@ import { inflateSync } from 'node:zlib';
 const [mode, page, nStr, wStr, hStr] = process.argv.slice(2);
 if (mode !== 'gpu' && mode !== 'nogpu') { console.log('error=usage mode must be gpu|nogpu'); process.exit(2); }
 const N = parseInt(nStr || '8', 10), W = parseInt(wStr || '900', 10), H = parseInt(hStr || '760', 10);
+const K = parseInt(process.env.DEVICE_SCALE || '1', 10);
+if (!(K >= 1)) { console.log('error=usage DEVICE_SCALE must be an integer >= 1'); process.exit(2); }
 const CHROME = process.env.CHROME_BIN;
 if (!CHROME) { console.log('error=no CHROME_BIN'); process.exit(2); }
 const prof = mkdtempSync((process.env.PROFILE_ROOT || tmpdir()) + '/chrome-web-bench-');
@@ -56,7 +60,7 @@ function pngToPpm(buf) {
 
 const flags = [
   '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-  '--hide-scrollbars', '--force-device-scale-factor=1', `--window-size=${W},${H}`,
+  '--hide-scrollbars', `--force-device-scale-factor=${K}`, `--window-size=${W},${H}`,
   '--user-data-dir=' + prof, '--remote-debugging-port=0',
   '--disable-gpu-vsync', '--disable-frame-rate-limit',
   '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
@@ -111,6 +115,7 @@ try {
   const fs = info.gpu.featureStatus || {};
   const aux = info.gpu.auxAttributes || {};
   console.log(`gpu_compositing=${fs.gpu_compositing} rasterization=${fs.rasterization} vulkan=${fs.vulkan} webgl=${fs.webgl}`);
+  console.log('skia_features=' + Object.entries(fs).filter(([k]) => /skia|graphite|ganesh/i.test(k)).map(([k, v]) => k + ':' + v).join(','));
   console.log(`gl_renderer=${aux.glRenderer || ''} gl_impl=${aux.glImplementationParts || aux.glImplementation || ''}`);
   console.log(`startup_ms=${startupMs.toFixed(1)}`);
 
@@ -119,7 +124,7 @@ try {
   const { sessionId } = await b.send('Target.attachToTarget', { targetId: pg.targetId, flatten: true });
   const S = (m, p) => b.send(m, p, sessionId);
   await S('Page.enable');
-  await S('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: 1, mobile: false });
+  await S('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: K, mobile: false });
   const loaded = new Promise(r => b.on(m => { if (m.method === 'Page.loadEventFired' && m.sessionId === sessionId) r(); }));
   await S('Page.navigate', { url: 'file://' + resolve(page) });
   await loaded;
@@ -153,6 +158,7 @@ try {
   if (process.env.SHOT_PREFIX) {
     const shot = await S('Page.captureScreenshot', { format: 'png', fromSurface: true, captureBeyondViewport: false, clip: { x: 0, y: 0, width: W, height: H, scale: 1 } });
     const png = Buffer.from(shot.data, 'base64');
+    if (png.readUInt32BE(16) !== W * K || png.readUInt32BE(20) !== H * K) throw new Error('screenshot is ' + png.readUInt32BE(16) + 'x' + png.readUInt32BE(20) + ', want ' + W * K + 'x' + H * K);
     writeFileSync(process.env.SHOT_PREFIX + '.png', png);
     writeFileSync(process.env.SHOT_PREFIX + '.ppm', pngToPpm(png));
     console.log('shot=' + process.env.SHOT_PREFIX + '.ppm');
