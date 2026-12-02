@@ -1,0 +1,237 @@
+# Non-table pluggable-backend selection & admission spec:
+# - Non-table backends (wasm, c, cpp, lua, irtc, vhdl, lean, byl, llvm-lib, native)
+#   route through admit_backend_plugin without driver bypass.
+# - Missing/unavailable non-table backends fail early with structured diagnostics
+#   (PLUG-E-NOTFOUND / SPL-PROVIDER-ABI-001 / BACKEND_PLUGIN_*) instead of panicking.
+# - Admitted descriptors succeed cleanly; unused backends incur zero static load.
+
+use std.spec
+use std.spec.step
+use compiler.common.backend_plugin.model.*
+use compiler.common.backend_plugin.receipt.{BackendPluginError, BackendProviderReceipt}
+use compiler.backend.backend_plugin.registry.{
+    BUILTIN_MIR_ABI_DIGEST_V1,
+    non_table_backend_names_v1,
+    is_non_table_backend_name_v1,
+    resolve_builtin_non_table_backend_v1
+}
+use compiler.backend.backend_plugin.loader.{
+    admit_builtin_non_table_backend_v1,
+    admit_non_table_backend_v1
+}
+use compiler.backend.backend_plugin.admission.{admit_backend_plugin}
+use compiler.backend.backend.codegen_factory.{CodegenFactory}
+use compiler.backend.backend.backend_types.{
+    BackendKind, CodegenTarget, compileoptions_default_options
+}
+use compiler.backend.backend_types.{BackendErrorKind}
+use compiler.backend.backend_factory_full.{BackendFactory}
+use compiler.backend.backend_helpers.{compile_module_with_backend, get_effective_backend_name}
+use compiler.mir.mir_data.{MirModule}
+use compiler.backend.static_backend_registry.{
+    active_static_backend_table_v1,
+    full_static_backend_table_installed_v1,
+    select_static_backend_v1
+}
+use compiler.mir.portable_mir_module_codec_v1.{PORTABLE_MIR_ABI_DIGEST_V1}
+use compiler.driver.driver_backend_plugin_selection.{
+    driver_non_table_canonical_backend_v1,
+    driver_non_table_admission_request_v1,
+    driver_non_table_plugin_request_error_v1,
+    driver_portable_mir_backend_request_v1
+}
+
+fn non_table_admission_code(result: Result<BackendProviderReceipt, BackendPluginError>) -> text:
+    match result:
+        case Ok(_): "ok"
+        case Err(error): error.code()
+
+describe "non-table backend admission routing":
+    it "registers all nine canonical non-table backends in the plugin registry":
+        step("verify canonical registry names and membership predicate")
+        val names = non_table_backend_names_v1()
+        expect(names.len()).to_equal(9)
+        for expected in ["wasm", "c", "lua", "vhdl", "lean", "byl", "irtc", "llvm-lib", "native"]:
+            expect(names.contains(expected)).to_equal(true)
+            expect(is_non_table_backend_name_v1(expected)).to_equal(true)
+        expect(is_non_table_backend_name_v1("missing-backend")).to_equal(false)
+
+    it "routes all non-table backends and aliases through admission with no bypass":
+        step("project each non-table backend name and admit through admit_builtin_non_table_backend_v1")
+        val cases = [
+            ("wasm", "wasm"),
+            ("wasm32", "wasm"),
+            ("wasm64", "wasm"),
+            ("c", "c"),
+            ("cpp", "c"),
+            ("ccodegen", "c"),
+            ("lua", "lua"),
+            ("vhdl", "vhdl"),
+            ("lean", "lean"),
+            ("byl", "byl"),
+            ("irtc", "irtc"),
+            ("mllvm-qemu", "irtc"),
+            ("llvm-lib", "llvm-lib"),
+            ("llvmlib", "llvm-lib"),
+            ("native", "native")
+        ]
+        for pair in cases:
+            val configured = pair.0
+            val canonical = pair.1
+            expect(driver_non_table_canonical_backend_v1(configured)).to_equal(canonical)
+            val request = driver_non_table_admission_request_v1(configured)
+            expect(request.backend_name).to_equal(canonical)
+            match admit_builtin_non_table_backend_v1(request):
+                case Ok(receipt):
+                    expect(receipt.provider_identity).to_equal(canonical)
+                    expect(receipt.plugin_path_policy).to_equal("builtin")
+                    expect(receipt.hash().len()).to_be_greater_than(0)
+                case Err(error):
+                    fail("expected admission for {configured}, got {error.code()}: {error.diagnostic()}")
+            expect(driver_non_table_plugin_request_error_v1(configured)).to_equal("")
+
+    it "rejects incompatible target, MIR digest, role, or capability via admission":
+        step("verify driver check and admission boundary fail closed on mismatches")
+        expect(driver_non_table_plugin_request_error_v1("wasm", "x86_64")).to_start_with(
+            "BACKEND_PLUGIN_TARGET:")
+        expect(driver_non_table_plugin_request_error_v1("irtc", "wasm32")).to_start_with(
+            "BACKEND_PLUGIN_TARGET:")
+        expect(driver_non_table_plugin_request_error_v1("native", "avr")).to_start_with(
+            "BACKEND_PLUGIN_TARGET:")
+
+        val base = driver_non_table_admission_request_v1("wasm")
+        val bad_mir = BackendPluginRequestV1(
+            base.role, base.backend_name, base.target, base.cpu,
+            base.features, base.optimization, "wrong-mir-v0",
+            base.required_capabilities, base.plugin_path, base.has_plugin_path)
+        expect(non_table_admission_code(admit_builtin_non_table_backend_v1(bad_mir))).to_equal(
+            "BACKEND_PLUGIN_MIR_DIGEST")
+
+        val bad_role = BackendPluginRequestV1(
+            BackendRole.InterpreterJit, base.backend_name, base.target, base.cpu,
+            base.features, base.optimization, base.mir_abi_digest,
+            base.required_capabilities, base.plugin_path, base.has_plugin_path)
+        expect(non_table_admission_code(admit_builtin_non_table_backend_v1(bad_role))).to_equal(
+            "BACKEND_PLUGIN_ROLE")
+
+        val bad_cap = BackendPluginRequestV1(
+            base.role, base.backend_name, base.target, base.cpu,
+            base.features, base.optimization, base.mir_abi_digest,
+            [BackendCapability.GpuEmit], base.plugin_path, base.has_plugin_path)
+        expect(non_table_admission_code(admit_builtin_non_table_backend_v1(bad_cap))).to_equal(
+            "BACKEND_PLUGIN_CAPABILITY")
+
+describe "missing and unavailable non-table backend diagnostics":
+    it "returns structured early errors in CodegenFactory instead of panicking":
+        step("verify try_create_with_table, try_create, and create fail closed without panic")
+        val opts = compileoptions_default_options()
+        val kinds = [
+            BackendKind.Wasm,
+            BackendKind.CCodegen,
+            BackendKind.Lua,
+            BackendKind.Vhdl,
+            BackendKind.Lean,
+            BackendKind.Byl,
+            BackendKind.IrTc,
+            BackendKind.LlvmLib,
+            BackendKind.Native
+        ]
+        for kind in kinds:
+            val res_empty = CodegenFactory.try_create_with_table(kind, opts, [])
+            match res_empty:
+                case Ok(_): fail("expected missing table entry Err for {kind.to_text()}")
+                case Err(msg):
+                    expect(msg).to_start_with("PLUG-E-NOTFOUND: backend={kind.to_text()}")
+                    expect(msg).to_contain("SPL-PROVIDER-ABI-001")
+            val res_active = CodegenFactory.try_create(kind, opts)
+            match res_active:
+                case Ok(_): fail("expected unavailable Err in active table for {kind.to_text()}")
+                case Err(msg):
+                    expect(msg).to_contain("PLUG-E-NOTFOUND")
+                    expect(msg).to_contain("SPL-PROVIDER-ABI-001")
+            val fallback = CodegenFactory.create(kind, opts)
+            expect(fallback.backend_kind()).to_equal(kind)
+            expect(fallback.supports_target(CodegenTarget.Host)).to_equal(false)
+
+    it "fails explicitly for unknown provider names and missing dynamic plugins":
+        step("reject unregistered names and non-existent dynamic plugin paths")
+        val unknown = BackendPluginRequestV1(
+            BackendRole.CompilerAot, "unknown-non-table", "host", "generic",
+            [], "o0", PORTABLE_MIR_ABI_DIGEST_V1,
+            [BackendCapability.SourceEmit], "", false)
+        expect(non_table_admission_code(admit_builtin_non_table_backend_v1(unknown))).to_equal(
+            "BACKEND_PLUGIN_NOT_FOUND")
+
+        val dyn_missing = driver_non_table_admission_request_v1(
+            "wasm", "wasm32", 0, "/nonexistent/libbackend_wasm.so")
+        expect(dyn_missing.has_plugin_path).to_equal(true)
+        expect(non_table_admission_code(admit_non_table_backend_v1(dyn_missing))).to_equal(
+            "BACKEND_PLUGIN_LOAD_FAILED")
+
+describe "admitted descriptor success and zero-cost unused backends":
+    it "admits resolved descriptors cleanly while keeping unused backends unloaded":
+        step("resolve and admit wasm descriptor directly via admit_backend_plugin")
+        val wasm_req = driver_portable_mir_backend_request_v1("wasm", "", 0, "")
+        expect(wasm_req.cpu).to_equal("generic")
+        expect(wasm_req.target).to_equal("wasm32")
+        expect(wasm_req.mir_abi_digest).to_equal(PORTABLE_MIR_ABI_DIGEST_V1)
+
+        val descriptor = resolve_builtin_non_table_backend_v1(wasm_req).ok().unwrap()
+        val receipt = admit_backend_plugin(wasm_req, descriptor).ok().unwrap()
+        expect(receipt.provider_identity).to_equal("wasm")
+        expect(receipt.target).to_equal("wasm32")
+        expect(receipt.cpu).to_equal("generic")
+
+        step("confirm admission did not load or install unused non-table backends into static tables")
+        expect(full_static_backend_table_installed_v1()).to_equal(false)
+        val table = active_static_backend_table_v1()
+        for unused in ["wasm", "c", "lua", "vhdl", "lean", "byl", "irtc", "llvm-lib", "native"]:
+            val lookup = select_static_backend_v1(unused, table)
+            expect(lookup.is_err()).to_equal(true)
+            expect(lookup.unwrap_err().code()).to_equal("PLUG-E-NOTFOUND")
+
+describe "pro review regressions for wasm triples, lean routing, byl plugin, and BackendFactory":
+    it "normalizes wasm target triples for admission while rejecting non-wasm targets":
+        step("verify wasm32-wasi, wasm32-unknown-unknown, and wasm64-* normalize to wasm32/wasm64")
+        expect(driver_non_table_plugin_request_error_v1("wasm", "wasm32-wasi")).to_equal("")
+        expect(driver_non_table_plugin_request_error_v1("wasm", "wasm32-unknown-unknown")).to_equal("")
+        expect(driver_non_table_plugin_request_error_v1("wasm", "wasm64-wasi")).to_equal("")
+        expect(driver_non_table_plugin_request_error_v1("wasm", "wasm64-unknown-unknown")).to_equal("")
+        expect(driver_non_table_plugin_request_error_v1("c", "wasm32-wasi")).to_equal("")
+        expect(driver_non_table_plugin_request_error_v1("c", "wasm64-wasi")).to_equal("")
+        expect(driver_non_table_plugin_request_error_v1("wasm", "x86_64-unknown-linux-gnu")).to_start_with(
+            "BACKEND_PLUGIN_TARGET:")
+        expect(driver_portable_mir_backend_request_v1("wasm", "wasm32-wasi", 0, "").target).to_equal("wasm32")
+        expect(driver_portable_mir_backend_request_v1("wasm", "wasm64-wasi", 0, "").target).to_equal("wasm64")
+
+    it "routes lean in backend_helpers without falling back to llvm":
+        step("verify lean and unknown backend handling in backend_helpers")
+        expect(get_effective_backend_name("lean", false)).to_equal("lean")
+        expect(get_effective_backend_name("byl", false)).to_equal("byl")
+        expect(get_effective_backend_name("wasm", false)).to_equal("wasm")
+        val empty_mod = MirModule(name: "probe", functions: {}, statics: {}, constants: {}, types: {})
+        match compile_module_with_backend("lean", empty_mod, false, 0):
+            case Ok(_): fail("expected Err when lean backend is not installed in empty table")
+            case Err(err):
+                expect(err.message).to_contain("PLUG-E-NOTFOUND: backend=lean")
+                expect(err.message).to_contain("SPL-PROVIDER-ABI-001")
+        match compile_module_with_backend("unknown-nonexistent-backend", empty_mod, false, 0):
+            case Ok(_): fail("expected Err for unknown backend")
+            case Err(err):
+                expect(err.message).to_contain("PLUG-E-NOTFOUND: unknown backend 'unknown-nonexistent-backend'")
+                expect(err.message).to_contain("SPL-PROVIDER-ABI-001")
+
+    it "fails closed when byl is given a dynamic --backend-plugin path":
+        step("verify byl allows empty plugin_path and rejects non-empty plugin_path")
+        expect(driver_non_table_plugin_request_error_v1("byl", "", 0, "")).to_equal("")
+        expect(driver_non_table_plugin_request_error_v1("byl", "", 0, "/tmp/libbackend_byl.so")).to_start_with(
+            "BACKEND_PLUGIN_PROVIDER_REJECTED:")
+        expect(driver_non_table_plugin_request_error_v1("wasm", "wasm32", 0, "/tmp/libbackend_wasm.so")).to_equal("")
+
+    it "uses BackendError.not_allowed in BackendFactory.try_create":
+        step("verify BackendFactory.try_create returns BackendErrorKind.NotAllowed on unsupported target")
+        match BackendFactory.try_create(CodegenTarget.Wasm32, compileoptions_default_options()):
+            case Ok(_): fail("expected Err from BackendFactory.try_create when wasm32 is unavailable")
+            case Err(err):
+                expect(err.kind == BackendErrorKind.NotAllowed).to_equal(true)
+                expect(err.message.len()).to_be_greater_than(0)

@@ -16,7 +16,8 @@ use compiler.common.backend_plugin.receipt.{
 use compiler.backend.backend_plugin.admission.{admit_backend_plugin}
 use compiler.backend.backend_plugin.registry.{
     BUILTIN_SESSION_HANDLE, backend_request_with_default_name,
-    resolve_builtin_backend, resolve_builtin_gpu_backend_v1
+    resolve_builtin_backend, resolve_builtin_gpu_backend_v1,
+    resolve_builtin_non_table_backend_v1
 }
 use compiler.backend.backend_plugin.session.{BackendSession}
 use compiler.backend.backend_plugin.transport.{
@@ -226,4 +227,32 @@ pub fn admit_builtin_gpu_backend_v1(
         case Err(error): return Err(error)
     admit_backend_plugin(request, descriptor)
 
+# Admission-only entry for non-table backends (wasm/c/lua/vhdl/lean/byl/irtc/llvm-lib/native):
+# validates the request against the registry descriptor through admit_backend_plugin
+# without constructing or loading any backend codegen adapter when unused.
+pub fn admit_builtin_non_table_backend_v1(
+    request: BackendPluginRequestV1
+) -> Result<BackendProviderReceipt, BackendPluginError>:
+    val effective_request = backend_request_with_default_name(request)
+    val descriptor = match resolve_builtin_non_table_backend_v1(effective_request):
+        case Ok(value): value
+        case Err(error): return Err(error)
+    admit_backend_plugin(effective_request, descriptor)
+
+pub fn admit_non_table_backend_v1(
+    request: BackendPluginRequestV1
+) -> Result<BackendProviderReceipt, BackendPluginError>:
+    val effective_request = backend_request_with_default_name(request)
+    if effective_request.has_plugin_path:
+        var session = match load_dynamic_backend_v1(effective_request):
+            case Ok(value): value
+            case Err(error): return Err(error)
+        val receipt = session.receipt
+        if not session.close():
+            return Err(BackendPluginError.TeardownFailed(
+                "dynamic backend session close failed during admission"))
+        return Ok(receipt)
+    admit_builtin_non_table_backend_v1(effective_request)
+
 export admit_builtin_gpu_backend_v1
+export admit_builtin_non_table_backend_v1, admit_non_table_backend_v1

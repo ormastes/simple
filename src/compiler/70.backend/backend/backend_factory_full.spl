@@ -4,6 +4,7 @@
 # Eliminates scattered match statements throughout the codebase.
 
 use compiler.backend.backend_api.*
+use compiler.backend.backend_types.{BackendError}
 use compiler.backend.backend.backend_types.{compileoptions_backend_kind, compileoptions_mode}
 use compiler.mir_opt.mod.{TargetOptContext, target_opt_context_default}
 use compiler.backend.backend_helpers.{backend_for_name}
@@ -136,23 +137,41 @@ class BackendFactory:
         Try to create backend, returning error instead of panicking.
         Useful for graceful error handling.
         """
-        var kind = Self.auto_select(target, Self.mode_from_options(options))
+        var kind = BackendFactory.auto_select(target, BackendFactory.mode_from_options(options))
         val backend_name = compileoptions_backend_kind(options)
         if backend_name.?:
             val override_name = backend_name.unwrap()
             val parsed_override = backend_for_name(override_name)
             if not parsed_override.?:
-                return Err(BackendError.NotSupported("Unknown backend kind {override_name}", nil))
+                return Err(BackendError.not_allowed("Unknown backend kind {override_name}", None))
             kind = parsed_override.unwrap()
 
-        if not Self.supports_target(kind, target):
-            return Err(BackendError.NotSupported(
+        if not BackendFactory.supports_target(kind, target):
+            return Err(BackendError.not_allowed(
                 ("Backend {kind} does not support target {target}. " +
                 "Try --backend=llvm for 32-bit targets."),
-                nil
+                None
             ))
 
-        Ok(Self.create_specific(kind, target, options))
+        val selected_options = BackendCompileOptions(
+            target: target,
+            opt_level: options.opt_level,
+            debug_info: options.debug_info,
+            emit_assembly: options.emit_assembly,
+            emit_llvm_ir: options.emit_llvm_ir,
+            emit_mir: options.emit_mir,
+            verify_output: options.verify_output,
+            target_opt_ctx: options.target_opt_ctx,
+            backend_kind: options.backend_kind,
+            allowed_families: options.allowed_families
+        )
+        val codegen = match CodegenFactory.try_create(kind, selected_options):
+            case Ok(value): value
+            case Err(reason): return Err(BackendError.not_allowed(reason, None))
+        if not codegen.supports_target(target):
+            return Err(BackendError.not_allowed(
+                "Backend {kind} does not support target {target}", None))
+        Ok(CompilerBackend(codegen: codegen, options: selected_options))
 
     static fn create_with_fallback(target: CodegenTarget, options: BackendCompileOptions,
                                    llvm_available: bool) -> Backend:
@@ -190,9 +209,10 @@ class BackendFactory:
         match select_static_backend_v1(kind.to_text(), active_static_backend_table_v1()):
             case Ok(entry):
                 val targets = entry.plugin.describe().targets
-                targets.contains("*") or targets.contains(target.to_text())
+                return targets.contains("*") or targets.contains(target.to_text())
             case Err(_):
-                false
+                return false
+        false
 
     static fn available_backends() -> [BackendKind]:
         """List all available backends."""

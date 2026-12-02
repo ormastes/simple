@@ -52,6 +52,7 @@ esac
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 cd "$ROOT"
+. "$ROOT/scripts/lib/host.shs"
 
 ARTIFACT_DIR="${INTERP_JIT_ARTIFACT_DIR:-$ROOT/build/test-artifacts/05_perf/interp_jit_vs_bun_python}"
 [ -n "$OUT_PATH" ] || OUT_PATH="$ARTIFACT_DIR/receipt.sdn"
@@ -65,12 +66,12 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-HOST_OS=$(uname -s)
-HOST_ARCH=$(uname -m)
+HOST_OS=$(host_os 2>/dev/null) || HOST_OS=unknown
+HOST_ARCH=$(host_arch 2>/dev/null) || HOST_ARCH=unknown
 IS_WINDOWS=0
-case "$HOST_OS" in
-    MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
-esac
+if [ "$HOST_OS" = windows ]; then
+    IS_WINDOWS=1
+fi
 
 if [ "$IS_WINDOWS" = 1 ]; then
     for _raw_d in \
@@ -78,11 +79,7 @@ if [ "$IS_WINDOWS" = 1 ]; then
         "$HOME/.bun/bin" \
         "$HOME/.cargo/bin"; do
         [ -n "$_raw_d" ] || continue
-        if command -v cygpath >/dev/null 2>&1; then
-            _d=$(cygpath -u "$_raw_d" 2>/dev/null || printf '%s' "$_raw_d")
-        else
-            _d="$_raw_d"
-        fi
+        _d=$(host_path_posix "$_raw_d" 2>/dev/null) || _d="$_raw_d"
         [ -d "$_d" ] && case ":$PATH:" in *":$_d:"*) ;; *) PATH="$PATH:$_d" ;; esac
     done
     export PATH
@@ -90,13 +87,7 @@ fi
 
 tool_path() { command -v "$1" 2>/dev/null || :; }
 sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        echo "unavailable"
-    fi
+    host_sha256_file "$1" 2>/dev/null || echo "unavailable"
 }
 bytes_of() {
     if [ -f "$1" ]; then wc -c <"$1" | tr -d ' '; else echo 0; fi
@@ -114,18 +105,15 @@ one_line() {
     "$@" 2>&1 | grep -vE '^WARNING: this Rust-built Simple|^Build and use the pure-Simple' | sed -n '1p' | tr '\t\r"' '   '
 }
 native_path() {
-    if [ "$IS_WINDOWS" = 1 ] && command -v cygpath >/dev/null 2>&1; then
-        cygpath -m "$1"
-    else
-        printf '%s' "$1"
-    fi
+    host_path_native "$1" m
 }
 win_exec_path() {
-    if [ "$IS_WINDOWS" = 1 ] && command -v cygpath >/dev/null 2>&1; then
-        cygpath -wa "$1"
-    else
-        printf '%s' "$1"
-    fi
+    case "$1" in
+        /*) _wep_abs="$1" ;;
+        */*) _wep_abs=$(CDPATH= cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1") ;;
+        *) _wep_abs="$1" ;;
+    esac
+    host_path_native "$_wep_abs" w
 }
 
 # Resolve Simple interpreter binary (default to the requested seed when present)
