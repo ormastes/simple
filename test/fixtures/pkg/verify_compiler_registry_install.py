@@ -6,6 +6,7 @@ import io
 import json
 import os
 import platform
+import re
 import stat
 import sys
 from pathlib import Path
@@ -50,12 +51,59 @@ def packed_closure_inventory(packed_tar, executable="bin/simple.exe"):
     return inventory
 
 
-def find_installed_compiler(store, executable):
-    matches = [path for path in long_path(store).rglob(Path(executable).name)
-               if path.parent.name == "bin" and not path.is_symlink() and path.is_file()]
-    assert len(matches) == 1, matches
-    return matches[0]
+def fixture_token(value):
+    """Canonical scalar spelling for the known ASCII fixture identities only."""
+    if re.fullmatch(r"[a-zA-Z0-9_./-]+", value) and not value.isdigit():
+        return value
+    return json.dumps(value)
 
+
+def committed_pointer_bytes(generation, archive, receipt, version, snapshot):
+    """Exact flat pointer contract emitted by archive_activation.spl for this fixture."""
+    fields = dict(archive_sha256=archive, generation=generation, package=PACKAGE,
+                  policy_revision=1, receipt_sha256=receipt, registry=REGISTRY,
+                  schema="simple-package-active/1", snapshot_generation=1,
+                  snapshot_sha256=snapshot, version=version)
+    return ("{" + ", ".join(f"{key}: {value if isinstance(value, int) else fixture_token(value)}"
+                              for key, value in sorted(fields.items())) + "}").encode("ascii")
+
+
+def read_real_record(path, limit):
+    info = path.lstat()
+    assert stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT, path
+    assert 0 < info.st_size <= limit, path
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    assert len(data) == info.st_size, path
+    return data
+
+
+def find_committed_compiler(store, executable, archive, version, snapshot):
+    """Resolve only the exact activated generation, never an orphaned staging file."""
+    pointers = list(long_path(store).rglob("active.sdn"))
+    assert len(pointers) == 1, pointers
+    pointer = pointers[0]
+    data = read_real_record(pointer, 8192)
+    # Extract only two values from the fixed canonical fixture record. Compare
+    # every byte to the exact contract; no permissive generic SDN parser.
+    match = re.fullmatch(rb"\{archive_sha256: [^,]+, generation: (\.simple-package-stage-[A-Za-z0-9._-]+), "
+                         rb'package: [^,]+, policy_revision: 1, receipt_sha256: (?:"([0-9a-f]{64})"|([0-9a-f]{64})), '
+                         rb"registry: [^,]+, schema: [^,]+, snapshot_generation: 1, snapshot_sha256: [^,]+, version: [^,]+\}", data)
+    assert match is not None, data
+    generation = match.group(1).decode("ascii")
+    assert len(generation) <= 128 and not generation.endswith(".")
+    receipt_hash = (match.group(2) or match.group(3)).decode("ascii")
+    assert data == committed_pointer_bytes(generation, archive, receipt_hash, version, snapshot)
+    receipt = read_real_record(pointer.parent / (generation + ".sdn"), 4194304)
+    assert hashlib.sha256(receipt).hexdigest() == receipt_hash
+    root = pointer.parent / generation
+    selected = root / executable
+    for directory in (root, selected.parent):
+        state = directory.lstat()
+        assert stat.S_ISDIR(state.st_mode) and not getattr(state, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    state = selected.lstat()
+    assert stat.S_ISREG(state.st_mode) and not getattr(state, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return selected
 
 def verify_installed_closure(installed_compiler, inventory, executable="bin/simple.exe"):
     assert installed_compiler.parent.name == "bin"
@@ -141,7 +189,7 @@ def closure_selfcheck():
         refuses()
     with tempfile.TemporaryDirectory(prefix="pkg-posix-mode-oracle-") as temporary:
         store = Path(temporary)
-        generation = store / "installed"
+        generation = store / ".simple-package-stage-fixture"
         inventory = {}
         for name in expected_members("bin/simple"):
             destination = generation / name
@@ -151,17 +199,36 @@ def closure_selfcheck():
         executable = generation / "bin/simple"
         assert (generation / "share/simple").is_dir()
         assert len(list(store.rglob("simple"))) == 2
-        assert find_installed_compiler(store, "bin/simple").resolve() == long_path(executable).resolve()
-        duplicate = store / "duplicate/bin/simple"
+        archive, snapshot, version = "a" * 64, "b" * 64, "1.0.0"
+        marker = generation.name
+        receipt = store / (marker + ".sdn")
+        receipt.write_bytes(b"fixture receipt")
+        receipt_hash = file_digest(receipt)
+        pointer = store / "active.sdn"
+
+        def refuses_pointer():
+            try:
+                find_committed_compiler(store, "bin/simple", archive, version, snapshot)
+            except (AssertionError, FileNotFoundError):
+                return
+            raise AssertionError("Closure oracle accepted missing or stale active pointer")
+
+        # Missing pointer must not accept an otherwise complete staged closure.
+        refuses_pointer()
+        pointer.write_bytes(committed_pointer_bytes(marker, "c" * 64, receipt_hash, version, snapshot))
+        refuses_pointer()
+        pointer.write_bytes(committed_pointer_bytes(".simple-package-stage-stale", archive, receipt_hash, version, snapshot))
+        refuses_pointer()
+        pointer.write_bytes(committed_pointer_bytes(marker, archive, receipt_hash, version, snapshot))
+        assert find_committed_compiler(store, "bin/simple", archive, version, snapshot).resolve() == long_path(executable).resolve()
+        receipt.write_bytes(b"changed receipt")
+        refuses_pointer()
+        receipt.write_bytes(b"fixture receipt")
+        # An orphaned stage with a second compiler is not the selected generation.
+        duplicate = store / ".simple-package-stage-other/bin/simple"
         duplicate.parent.mkdir(parents=True)
         duplicate.write_bytes(b"unexpected")
-        try:
-            find_installed_compiler(store, "bin/simple")
-        except AssertionError:
-            pass
-        else:
-            raise AssertionError("Closure oracle accepted duplicate installed compilers")
-        duplicate.unlink()
+        assert find_committed_compiler(store, "bin/simple", archive, version, snapshot).resolve() == long_path(executable).resolve()
         if os.name == "posix":
             executable.chmod(0o755)
             verify_installed_closure(executable, inventory, "bin/simple")
@@ -323,7 +390,7 @@ def main():
         f"--registry-snapshot-dir={snapshot}", f"--toolchain-version={toolchain}",
         "--kind=compiler", "--phase=4", "--json"]))
     assert installed == {"status": "activated", "archive_sha256": digest}
-    installed_compiler = find_installed_compiler(store, executable)
+    installed_compiler = find_committed_compiler(store, executable, digest, args.version, file_digest(snapshot / "snapshot.sdn"))
     assert file_digest(installed_compiler) == args.expected_sha256
     if args.strict_closure:
         verify_installed_closure(installed_compiler, inventory, executable)
