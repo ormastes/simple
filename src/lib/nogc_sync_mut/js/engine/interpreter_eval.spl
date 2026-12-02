@@ -14,7 +14,7 @@ use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime.{NATIVE_REGEXP_CONSTRUCTOR, NATIVE_PROMISE_EXECUTOR_RESOLVE, NATIVE_PROMISE_EXECUTOR_REJECT, NATIVE_FETCH}
 use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD, NATIVE_CLOCK_NOW}
 use std.js.engine.runtime.{NATIVE_STRING_CONSTRUCTOR, NATIVE_NUMBER_CONSTRUCTOR, NATIVE_BOOLEAN_CONSTRUCTOR}
-use std.js.engine.runtime.{NATIVE_UINT8_ARRAY_SUBARRAY, NATIVE_SET_IMMEDIATE, NATIVE_CLEAR_IMMEDIATE, NATIVE_SET_TIMEOUT, NATIVE_CLEAR_TIMEOUT, NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_WEBASSEMBLY_COMPILE_CATCH, NATIVE_WEBASSEMBLY_COMPILE_THEN, NATIVE_WEBASSEMBLY_EXPORT_FUNCTION, NATIVE_WEBASSEMBLY_INSTANTIATE_THEN}
+use std.js.engine.runtime.{NATIVE_UINT8_ARRAY_SUBARRAY, NATIVE_SET_IMMEDIATE, NATIVE_CLEAR_IMMEDIATE, NATIVE_SET_TIMEOUT, NATIVE_CLEAR_TIMEOUT, NATIVE_REQUEST_ANIMATION_FRAME, NATIVE_CANCEL_ANIMATION_FRAME, NATIVE_WEBASSEMBLY_COMPILE_CATCH, NATIVE_WEBASSEMBLY_COMPILE_THEN, NATIVE_WEBASSEMBLY_EXPORT_FUNCTION, NATIVE_WEBASSEMBLY_INSTANTIATE_THEN, NATIVE_ARRAY_BUFFER_CONSTRUCTOR, NATIVE_UINT8_ARRAY_CONSTRUCTOR, NATIVE_TEXT_ENCODER_CONSTRUCTOR, NATIVE_TEXT_DECODER_CONSTRUCTOR}
 use std.js.node.buffer_module.{buffer_byteLength}
 use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter, JS_BUILTIN_POLYFILL_SOURCE, _js_is_polyfilled_builtin}
@@ -127,35 +127,37 @@ impl JsInterpreter:
                 val script_binding = self._script_binding(name, env)
                 if val Some(bound) = script_binding:
                     return self._nest_out(Ok(bound), 2)
-                if name == "window" and self.host_window_id >= 0:
-                    return self._nest_out(Ok(JsValue.Object(id: self.host_window_id)), 2)
-                if name == "self" and self.host_window_id >= 0:
-                    return self._nest_out(Ok(JsValue.Object(id: self.host_window_id)), 2)
-                if name == "document" and self.host_document_id >= 0:
-                    return self._nest_out(Ok(JsValue.Object(id: self.host_document_id)), 2)
-                if name == "location" and self.host_location_id >= 0:
-                    return self._nest_out(Ok(JsValue.Object(id: self.host_location_id)), 2)
-                if name == "navigator" and self.host_navigator_id >= 0:
-                    return self._nest_out(Ok(JsValue.Object(id: self.host_navigator_id)), 2)
-                if name == "chrome" and self.host_chrome_id >= 0:
-                    return self._nest_out(Ok(JsValue.Object(id: self.host_chrome_id)), 2)
-                if name == "sessionStorage" and self.host_session_storage_id >= 0:
-                    return self._nest_out(Ok(JsValue.Object(id: self.host_session_storage_id)), 2)
-                if name == "localStorage" and self.host_local_storage_id >= 0:
-                    return self._nest_out(Ok(JsValue.Object(id: self.host_local_storage_id)), 2)
+                if self.host_window_id >= 0:
+                    if name == "window" or name == "self":
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_window_id)), 2)
+                    if name == "document" and self.host_document_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_document_id)), 2)
+                    if name == "location" and self.host_location_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_location_id)), 2)
+                    if name == "navigator" and self.host_navigator_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_navigator_id)), 2)
+                    if name == "chrome" and self.host_chrome_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_chrome_id)), 2)
+                    if name == "sessionStorage" and self.host_session_storage_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_session_storage_id)), 2)
+                    if name == "localStorage" and self.host_local_storage_id >= 0:
+                        return self._nest_out(Ok(JsValue.Object(id: self.host_local_storage_id)), 2)
                 if name == "Promise":
                     return self._nest_out(Ok(self._promise_global_object()), 2)
-                # Lazy fetch global: parity with the pre-split common runtime,
-                # which installed fetch unconditionally in JsRuntime.initialize().
-                # Without a host window the native handler fails closed.
+                if self.node_compat_enabled:
+                    if name == "require":
+                        return self._nest_out(Ok(self._native_node_require_function()), 2)
+                    if name == "Buffer":
+                        return self._nest_out(Ok(self._native_node_buffer_global()), 2)
+                    if name == "process":
+                        return self._nest_out(Ok(self._native_node_process_object()), 2)
+                # O(1) lookup for builtins & previously registered lazy globals
+                # before probing lazy-native name branches.
+                if self.global_var_dict.has(name):
+                    return self._nest_out(Ok(self.global_var_dict[name]), 2)
+                # Lazy globals: registered once on first read via define_global_value.
                 if name == "fetch":
                     return self._nest_out(Ok(self._lazy_native_global("fetch", NATIVE_FETCH)), 2)
-                if name == "require" and self.node_compat_enabled:
-                    return self._nest_out(Ok(self._native_node_require_function()), 2)
-                if name == "Buffer" and self.node_compat_enabled:
-                    return self._nest_out(Ok(self._native_node_buffer_global()), 2)
-                if name == "process" and self.node_compat_enabled:
-                    return self._nest_out(Ok(self._native_node_process_object()), 2)
                 if name == "String":
                     return self._nest_out(Ok(self._lazy_native_global("String", NATIVE_STRING_CONSTRUCTOR)), 2)
                 if name == "Number":
@@ -176,10 +178,14 @@ impl JsInterpreter:
                     return self._nest_out(Ok(self._lazy_native_global("requestAnimationFrame", NATIVE_REQUEST_ANIMATION_FRAME)), 2)
                 if name == "cancelAnimationFrame":
                     return self._nest_out(Ok(self._lazy_native_global("cancelAnimationFrame", NATIVE_CANCEL_ANIMATION_FRAME)), 2)
-                if env == self.global_env:
-                    val cached = self.lookup_global_value(name)
-                    if val Some(v) = cached:
-                        return self._nest_out(Ok(v), 2)
+                if name == "ArrayBuffer":
+                    return self._nest_out(Ok(self._lazy_native_global("ArrayBuffer", NATIVE_ARRAY_BUFFER_CONSTRUCTOR)), 2)
+                if name == "Uint8Array":
+                    return self._nest_out(Ok(self._lazy_native_global("Uint8Array", NATIVE_UINT8_ARRAY_CONSTRUCTOR)), 2)
+                if name == "TextEncoder":
+                    return self._nest_out(Ok(self._lazy_native_global("TextEncoder", NATIVE_TEXT_ENCODER_CONSTRUCTOR)), 2)
+                if name == "TextDecoder":
+                    return self._nest_out(Ok(self._lazy_native_global("TextDecoder", NATIVE_TEXT_DECODER_CONSTRUCTOR)), 2)
                 val lookup = self.env_stack.get_var(env, name)
                 if val Some(v) = lookup:
                     return self._nest_out(Ok(v), 2)
@@ -235,8 +241,9 @@ impl JsInterpreter:
             JsExpression.ArrowFunction(params, body, is_arrow):
                 # Register an arrow or function expression as a function;
                 # the parser sets is_arrow only for `=>` (no `prototype`).
+                self.env_stack.mark_captured(env)
                 val fn_id = self.functions.len()
-                val js_fn = JsFunction(name: "__arrow__", params: params, body: body, closure_env: env, is_arrow: is_arrow)
+                val js_fn = JsFunction.make("__arrow__", params, body, env, is_arrow)
                 self.functions.push(js_fn)
                 return self._nest_out(Ok(JsValue.Function(id: fn_id)), 2)
             JsExpression.SpreadElement(argument):
@@ -438,6 +445,7 @@ impl JsInterpreter:
         self.builtin_polyfills_installed = true
         # A private scope under the global one: helpers stay out of the page.
         val poly_env = self.env_stack.create_env(self.global_env)
+        self.env_stack.mark_captured(poly_env)
         self.env_stack.define_var(poly_env, "__simple_now", JsValue.Function(id: self._register_native("__simple_now", NATIVE_CLOCK_NOW)))
         val saved_steps = self.execution_steps_remaining
         val saved_return = self.control_return
@@ -714,33 +722,42 @@ impl JsInterpreter:
                 if fn_id >= 0 and fn_id < self.functions.len():
                     val js_fn = self.functions[fn_id]
                     val params = js_fn.params
-                    val fn_env = self.env_stack.create_env(js_fn.closure_env)
-                    var pi = 0
-                    while pi < params.len():
-                        var pv = JsValue.Undefined
-                        if pi < arg_vals.len():
-                            pv = arg_vals[pi]
-                        self.env_stack.define_var(fn_env, params[pi], pv)
-                        pi = pi + 1
-                    self.env_stack.set_pending_args(fn_env, arg_vals)
-                    self.env_stack.define_var(fn_env, "this", this_val)
                     val super_fn = if class_proto >= 0: self._class_parent_fn(fn_id) else: -1
+                    val fn_env = self.env_stack.create_call_env(
+                        js_fn.closure_env,
+                        params,
+                        arg_vals,
+                        this_val,
+                        not js_fn.is_arrow and js_fn.uses_arguments,
+                        super_fn,
+                        fn_id
+                    )
                     if super_fn >= 0:
-                        self.env_stack.define_var(fn_env, "__simple_super", JsValue.Function(id: super_fn))
-                        self.env_stack.define_var(fn_env, "__simple_class", JsValue.Function(id: fn_id))
                         if params.len() == 0 and js_fn.body.len() == 0:
                             # No own constructor: the implicit one calls
                             # super(...args), then initialises its fields.
-                            self._js_super_call(super_fn, arg_vals, env, this_val)?
+                            val sup_step = self._js_super_call(super_fn, arg_vals, env, this_val)
+                            if sup_step.is_err():
+                                self._release_call_frames(fn_env)
+                                return sup_step
                             if self.control_thrown:
+                                self._release_call_frames(fn_env)
                                 return Ok(JsValue.Undefined)
-                            self._js_init_fields(fn_id, this_val, env)?
+                            val fld_step = self._js_init_fields(fn_id, this_val, env)
+                            if fld_step.is_err():
+                                self._release_call_frames(fn_env)
+                                return fld_step
                     elif class_proto >= 0:
                         # A base class initialises its fields on entry.
-                        self._js_init_fields(fn_id, this_val, env)?
+                        val fld_step = self._js_init_fields(fn_id, this_val, env)
+                        if fld_step.is_err():
+                            self._release_call_frames(fn_env)
+                            return fld_step
                     if self.control_thrown:
+                        self._release_call_frames(fn_env)
                         return Ok(JsValue.Undefined)
                     if self.js_nesting >= JS_MAX_CALL_NESTING:
+                        self._release_call_frames(fn_env)
                         return self._js_nesting_range_error()
                     val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
                     self.call_stack.push(frame)
@@ -752,6 +769,7 @@ impl JsInterpreter:
                         if step.is_err():
                             self.call_stack.pop()  # the frame must not leak on Err
                             self.control_return = saved
+                            self._release_call_frames(fn_env)
                             return step
                         step?
                         if self.control_return:
@@ -759,6 +777,7 @@ impl JsInterpreter:
                         bi = bi + 1
                     self.call_stack.pop()
                     self.control_return = saved
+                    self._release_call_frames(fn_env)
                 return Ok(this_val)
             JsValue.Object(id: ctor_id):
                 if ctor_id >= 0 and ctor_id == self.host_promise_id:
@@ -1668,8 +1687,9 @@ impl JsInterpreter:
                     bind_arg_i = bind_arg_i + 1
                     bind_out_i = bind_out_i + 1
                 self.set_object_property(bound_args_id, "length", JsValue.Number(v: bind_out_i.to_f64()))
+                self.env_stack.mark_captured(env)
                 val bound_fn_id = self.functions.len()
-                self.functions.push(JsFunction(name: "__bound__", params: [], body: [], closure_env: env, is_arrow: false))
+                self.functions.push(JsFunction(name: "__bound__", params: [], body: [], closure_env: env, is_arrow: false, uses_arguments: false))
                 self.bound_function_ids.push(bound_fn_id)
                 self.bound_function_target_ids.push(bind_fn_id)
                 self.bound_function_this_values.push(bind_this)
@@ -2049,13 +2069,20 @@ impl JsInterpreter:
                                     var wasm_result = JsValue.Undefined
                                     var wbi = 0
                                     while wbi < wasm_fn.body.len():
-                                        wasm_result = self.exec_statement(wasm_fn.body[wbi], wasm_env)?
+                                        val wstep = self.exec_statement(wasm_fn.body[wbi], wasm_env)
+                                        if wstep.is_err():
+                                            self.call_stack.pop()
+                                            self.control_return = wasm_saved_return
+                                            self._release_call_frames(wasm_env)
+                                            return wstep
+                                        wasm_result = wstep?
                                         if self.control_return:
                                             wasm_result = self.return_value
                                             break
                                         wbi = wbi + 1
                                     self.call_stack.pop()
                                     self.control_return = wasm_saved_return
+                                    self._release_call_frames(wasm_env)
                                     return Ok(wasm_result)
                             if mapping.second == NATIVE_WEBASSEMBLY_COMPILE_THEN or mapping.second == NATIVE_WEBASSEMBLY_COMPILE_CATCH:
                                 var compile_status = ""
@@ -2094,13 +2121,20 @@ impl JsInterpreter:
                                     var compile_result = JsValue.Undefined
                                     var cbi = 0
                                     while cbi < compile_fn.body.len():
-                                        compile_result = self.exec_statement(compile_fn.body[cbi], compile_env)?
+                                        val cstep = self.exec_statement(compile_fn.body[cbi], compile_env)
+                                        if cstep.is_err():
+                                            self.call_stack.pop()
+                                            self.control_return = compile_saved_return
+                                            self._release_call_frames(compile_env)
+                                            return cstep
+                                        compile_result = cstep?
                                         if self.control_return:
                                             compile_result = self.return_value
                                             break
                                         cbi = cbi + 1
                                     self.call_stack.pop()
                                     self.control_return = compile_saved_return
+                                    self._release_call_frames(compile_env)
                                     return Ok(compile_result)
                             if mapping.second == NATIVE_WEBASSEMBLY_EXPORT_FUNCTION:
                                 return Ok(self._native_webassembly_export_function(this_val, arg_vals, fn_id))
@@ -2129,31 +2163,20 @@ impl JsInterpreter:
                     # A compiled function runs on the bytecode tier (bytecode_tier.spl).
                     if self._bytecode_index(fn_id) >= 0:
                         return self._invoke_function_with_this(fn_id, arg_vals, env, this_val_for_call)
-                    # Create function scope from closure env
-                    val fn_env = self.env_stack.create_env(js_fn.closure_env)
-                    val functions_before = self.functions.len()
-
-                    # Bind parameters
-                    var pi = 0
-                    val plen = js_fn.params.len()
-                    while pi < plen:
-                        val param_name = js_fn.params[pi]
-                        var param_val = JsValue.Undefined
-                        if pi < arg_vals.len():
-                            param_val = arg_vals[pi]
-                        self.env_stack.define_var(fn_env, param_name, param_val)
-                        pi = pi + 1
-
-                    # The `arguments` object is created on first read.
-                    self.env_stack.set_pending_args(fn_env, arg_vals)
-
-                    # Bind 'this' — for method calls, the receiver is tracked via callee
                     var this_val = JsValue.Undefined
                     if is_member:
                         this_val = this_val_for_call
                     if js_fn.is_arrow:
                         this_val = self._arrow_lexical_this(js_fn.closure_env)
-                    self.env_stack.define_var(fn_env, "this", this_val)
+                    val fn_env = self.env_stack.create_call_env(
+                        js_fn.closure_env,
+                        js_fn.params,
+                        arg_vals,
+                        this_val,
+                        not js_fn.is_arrow and js_fn.uses_arguments,
+                        -1,
+                        -1
+                    )
 
                     # async function / generator: the call returns a promise
                     # or generator object; the body runs as a coroutine.
@@ -2163,6 +2186,7 @@ impl JsInterpreter:
 
                     # Push call frame
                     if self.js_nesting >= JS_MAX_CALL_NESTING:
+                        self._release_call_frames(fn_env)
                         return self._js_nesting_range_error()
                     val frame = CallFrame(function_name: js_fn.name, env_id: fn_env, line: 0, this_value: this_val)
                     self.call_stack.push(frame)
@@ -2178,6 +2202,7 @@ impl JsInterpreter:
                         if step.is_err():
                             self.call_stack.pop()  # the frame must not leak on Err
                             self.control_return = saved_control_return
+                            self._release_call_frames(fn_env)
                             return step
                         result = step?
                         if self.control_return:
@@ -2189,7 +2214,7 @@ impl JsInterpreter:
                     self.call_stack.pop()
                     self.control_return = saved_control_return
 
-                    self._release_call_frames(fn_env, functions_before)
+                    self._release_call_frames(fn_env)
                     return Ok(result)
                 self.logger.warn("Invalid function id: {fn_id}")
                 return Ok(JsValue.Undefined)

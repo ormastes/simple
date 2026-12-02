@@ -26,7 +26,7 @@ impl JsInterpreter:
         # O(n^2) that hung the 4096-entry timer queue
         # (js_timer_queue_4096_entries_hang_2026-09-01).
         val fn_idx = self.functions.len()
-        self.functions.push(JsFunction(name: name, params: [], body: [], closure_env: -1, is_arrow: false))
+        self.functions.push(JsFunction(name: name, params: [], body: [], closure_env: -1, is_arrow: false, uses_arguments: false))
         self.native_id_map.push(NativeIdMapping(first: fn_idx, second: native_id))
         fn_idx
 
@@ -59,12 +59,9 @@ impl JsInterpreter:
         self.define_global_native_fn(name, native_id)
 
     me define_global_value(name: text, value: JsValue):
-        var global_var_names: [text] = self.global_var_names
-        var global_var_values: [JsValue] = self.global_var_values
-        global_var_names.push(name)
-        global_var_values.push(value)
-        self.global_var_names = global_var_names
-        self.global_var_values = global_var_values
+        self.global_var_names.push(name)
+        self.global_var_values.push(value)
+        self.global_var_dict[name] = value
 
     me create_object() -> i64:
         # Single-owner mutation: aliasing self.object_store into a local and
@@ -301,6 +298,8 @@ impl JsInterpreter:
         roots.push(self.array_buffer_proto_id)
         roots.push(self.uint8_array_proto_id)
         roots.push(self.data_view_proto_id)
+        roots.push(self.text_encoder_proto_id)
+        roots.push(self.text_decoder_proto_id)
         for host_element_id in self.host_dom_element_ids:
             roots.push(host_element_id)
         for host_style_id in self.host_dom_style_ids:
@@ -521,7 +520,7 @@ impl JsInterpreter:
                                 byte_length = f64_to_i64(length_value)
                             _:
                                 pass_dn
-                        if byte_length > 0 and indexed_key >= byte_length:
+                        if byte_length >= 0 and indexed_key >= byte_length:
                             return JsValue.Undefined
                         val backing_index = indexed_key + byte_offset
                         val backing_value = self.get_object_property(f64_to_i64(buffer_id_value), backing_index.to_text())
@@ -637,11 +636,8 @@ impl JsInterpreter:
     me lookup_global_value(name: text) -> Option<JsValue>:
         if val Some(found) = self.env_stack.get_var(self.global_env, name):
             return Some(found)
-        var i = self.global_var_names.len() - 1
-        while i >= 0:
-            if self.global_var_names[i] == name:
-                return Some(self.global_var_values[i])
-            i = i - 1
+        if self.global_var_dict.has(name):
+            return Some(self.global_var_dict[name])
         nil
 
     # Define a native method on an object
@@ -738,7 +734,7 @@ impl JsInterpreter:
         var error_proto_id = -1
         for err_name in ["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError"]:
             val err_fn_id = self.functions.len()
-            self.functions.push(JsFunction(name: err_name, params: ["message"], body: [], closure_env: -1, is_arrow: false))
+            self.functions.push(JsFunction(name: err_name, params: ["message"], body: [], closure_env: -1, is_arrow: false, uses_arguments: false))
             val err_proto_id = self.create_object()
             self.object_store.sync_prop_slots()
             if error_proto_id < 0:

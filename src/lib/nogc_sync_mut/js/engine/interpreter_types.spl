@@ -79,18 +79,21 @@ class EnvironmentStack:
     # there belongs to the nearest enclosing frame that is not a block (the
     # function, module or global frame). Lockstep with frames.
     env_is_block: [bool]
+    # env_captured[i] is true when a closure, bound function, or coroutine
+    # references env i or one of its descendants. Lockstep with frames.
+    env_captured: [bool]
     next_id: i64
 
 fn env_stack_new() -> EnvironmentStack:
     # Interpreter entry: frame 0 is the pre-created global the JsInterpreter
     # addresses as env 0 from birth.
-    EnvironmentStack(frames: [env_new()], env_parent_ids: [-1], env_is_block: [false], next_id: 1)
+    EnvironmentStack(frames: [env_new()], env_parent_ids: [-1], env_is_block: [false], env_captured: [false], next_id: 1)
 
 impl EnvironmentStack:
     static fn new() -> EnvironmentStack:
         # Standalone entry (specs, fixtures): an empty stack; the first
         # create_env(-1) allocates the root env as id 0.
-        EnvironmentStack(frames: [], env_parent_ids: [], env_is_block: [], next_id: 0)
+        EnvironmentStack(frames: [], env_parent_ids: [], env_is_block: [], env_captured: [], next_id: 0)
 
     fn clone() -> EnvironmentStack:
         var cloned_frames: [Environment] = []
@@ -108,7 +111,12 @@ impl EnvironmentStack:
         while k < self.env_is_block.len():
             cloned_blocks.push(self.env_is_block[k])
             k = k + 1
-        EnvironmentStack(frames: cloned_frames, env_parent_ids: cloned_parents, env_is_block: cloned_blocks, next_id: self.next_id)
+        var cloned_captured: [bool] = []
+        var c = 0
+        while c < self.env_captured.len():
+            cloned_captured.push(self.env_captured[c])
+            c = c + 1
+        EnvironmentStack(frames: cloned_frames, env_parent_ids: cloned_parents, env_is_block: cloned_blocks, env_captured: cloned_captured, next_id: self.next_id)
 
     me create_env(parent: i64) -> i64:
         # Reject future/self aliases (parent at or beyond the next id, or below
@@ -124,8 +132,56 @@ impl EnvironmentStack:
         self.frames.push(frame)
         self.env_parent_ids.push(parent)
         self.env_is_block.push(false)
+        self.env_captured.push(false)
         self.next_id = self.next_id + 1
         new_id
+
+    # Allocate a function call frame with bindings and optional pending `arguments`
+    # populated before pushing, avoiding per-parameter struct round-trips.
+    me create_call_env(parent: i64, param_names: [text], arg_vals: [JsValue], this_val: JsValue, keep_pending_args: bool, super_fn: i64, fn_id: i64) -> i64:
+        if parent < -1 or parent >= self.next_id:
+            return -1
+        var bindings: Dict<text, JsValue> = {}
+        var pi = 0
+        val plen = param_names.len()
+        while pi < plen:
+            var pv = JsValue.Undefined
+            if pi < arg_vals.len():
+                pv = arg_vals[pi]
+            bindings[param_names[pi]] = pv
+            pi = pi + 1
+        bindings["this"] = this_val
+        if super_fn >= 0:
+            bindings["__simple_super"] = JsValue.Function(id: super_fn)
+            bindings["__simple_class"] = JsValue.Function(id: fn_id)
+        val pending = if keep_pending_args: arg_vals else: []
+        val frame = Environment(
+            bindings: bindings,
+            is_strict: false,
+            parent: if parent >= 0: parent else: -1,
+            pending_args: pending,
+            has_pending_args: keep_pending_args
+        )
+        val new_id = self.next_id
+        self.frames.push(frame)
+        self.env_parent_ids.push(parent)
+        self.env_is_block.push(false)
+        self.env_captured.push(false)
+        self.next_id = self.next_id + 1
+        new_id
+
+    # Mark `env` and its non-global ancestor chain captured so trailing pops
+    # never reclaim frames still reachable via a closure, bound fn, or coroutine.
+    me mark_captured(env: i64):
+        var current = env
+        var hops = 0
+        val max_hops = self.env_captured.len()
+        while current > 0 and current < self.env_captured.len() and hops <= max_hops:
+            if self.env_captured[current]:
+                return
+            self.env_captured[current] = true
+            current = self.env_parent_ids[current]
+            hops = hops + 1
 
     # A block, loop, catch or case scope inside `parent`; see env_is_block.
     me create_block_env(parent: i64) -> i64:
@@ -196,17 +252,20 @@ impl EnvironmentStack:
         frame.has_pending_args = false
         self.frames[env] = frame
 
-    # Drop every frame from `first` on. The caller has shown that nothing can
-    # still name them: frame ids live only in call frames and in
-    # JsFunction.closure_env.
+    # Drop uncaptured trailing frames from `first` on without invalidating any
+    # captured live `env_id` (`env_captured`).
     me release_from(first: i64):
         if first < 1 or first >= self.next_id:
             return
         while self.frames.len() > first:
+            val top = self.frames.len() - 1
+            if self.env_captured[top]:
+                break
             self.frames.pop()
             self.env_parent_ids.pop()
             self.env_is_block.pop()
-        self.next_id = first
+            self.env_captured.pop()
+        self.next_id = self.frames.len()
 
     # Walk the parent chain from `env` looking for an existing binding.
     # Returns the env id holding the binding, or -1 if none in the chain.
@@ -272,15 +331,117 @@ class CallFrame:
 fn call_frame_new(name: text) -> CallFrame:
     CallFrame(function_name: name, env_id: -1, line: 0, this_value: JsValue.Undefined, return_value: JsValue.Undefined, has_return: false)
 
+fn _exprs_use_arguments(exprs: [JsExpression]) -> bool:
+    var i = 0
+    while i < exprs.len():
+        if _expr_uses_arguments(exprs[i]):
+            return true
+        i = i + 1
+    false
+
+fn _expr_uses_arguments(expr: JsExpression) -> bool:
+    match expr:
+        JsExpression.Literal(_): false
+        JsExpression.Identifier(name): name == "arguments" or name == "eval"
+        JsExpression.Binary(_, left, right): _expr_uses_arguments(left) or _expr_uses_arguments(right)
+        JsExpression.Unary(_, operand): _expr_uses_arguments(operand)
+        JsExpression.Call(callee, args): _expr_uses_arguments(callee) or _exprs_use_arguments(args)
+        JsExpression.Member(object, _): _expr_uses_arguments(object)
+        JsExpression.ComputedMember(object, property): _expr_uses_arguments(object) or _expr_uses_arguments(property)
+        JsExpression.Assignment(target, value): _expr_uses_arguments(target) or _expr_uses_arguments(value)
+        JsExpression.Array(elements): _exprs_use_arguments(elements)
+        JsExpression.ObjectExpr(properties):
+            for prop in properties:
+                if _expr_uses_arguments(prop.value):
+                    return true
+            false
+        JsExpression.Ternary(condition, consequent, alternate):
+            _expr_uses_arguments(condition) or _expr_uses_arguments(consequent) or _expr_uses_arguments(alternate)
+        JsExpression.ArrowFunction(_, body, is_arrow):
+            if is_arrow:
+                return _stmts_use_arguments(body)
+            false
+        JsExpression.SpreadElement(argument): _expr_uses_arguments(argument)
+        JsExpression.TemplateLiteral(_, expressions): _exprs_use_arguments(expressions)
+        JsExpression.Delete(del_expr): _expr_uses_arguments(del_expr)
+        JsExpression.InstanceOf(left, right): _expr_uses_arguments(left) or _expr_uses_arguments(right)
+        JsExpression.InExpr(left, right): _expr_uses_arguments(left) or _expr_uses_arguments(right)
+        JsExpression.NewExpr(callee, args): _expr_uses_arguments(callee) or _exprs_use_arguments(args)
+        JsExpression.ObjectPattern(props):
+            for prop in props:
+                if _expr_uses_arguments(prop.value):
+                    return true
+            false
+        JsExpression.ArrayPattern(elements): _exprs_use_arguments(elements)
+
+fn _stmt_uses_arguments(stmt: JsStatement) -> bool:
+    match stmt:
+        JsStatement.VarDecl(_, init): _expr_uses_arguments(init)
+        JsStatement.LetDecl(_, init): _expr_uses_arguments(init)
+        JsStatement.ConstDecl(_, init): _expr_uses_arguments(init)
+        JsStatement.DestructVarDecl(pattern, init, _): _expr_uses_arguments(pattern) or _expr_uses_arguments(init)
+        JsStatement.ExprStmt(expr): _expr_uses_arguments(expr)
+        JsStatement.Return(value): _expr_uses_arguments(value)
+        JsStatement.If(cond, then_body, else_body):
+            _expr_uses_arguments(cond) or _stmts_use_arguments(then_body) or _stmts_use_arguments(else_body)
+        JsStatement.While(cond, body): _expr_uses_arguments(cond) or _stmts_use_arguments(body)
+        JsStatement.DoWhile(cond, body): _expr_uses_arguments(cond) or _stmts_use_arguments(body)
+        JsStatement.For(init, cond, update, body):
+            if val Some(init_stmt) = init:
+                if _stmt_uses_arguments(init_stmt):
+                    return true
+            if val Some(cond_expr) = cond:
+                if _expr_uses_arguments(cond_expr):
+                    return true
+            if val Some(update_expr) = update:
+                if _expr_uses_arguments(update_expr):
+                    return true
+            _stmts_use_arguments(body)
+        JsStatement.ForIn(_, object, body): _expr_uses_arguments(object) or _stmts_use_arguments(body)
+        JsStatement.ForOf(_, iterable, body): _expr_uses_arguments(iterable) or _stmts_use_arguments(body)
+        JsStatement.Block(stmts): _stmts_use_arguments(stmts)
+        JsStatement.FnDecl(_, _, _): false
+        JsStatement.TryCatch(try_body, _, catch_body, finally_body):
+            _stmts_use_arguments(try_body) or _stmts_use_arguments(catch_body) or _stmts_use_arguments(finally_body)
+        JsStatement.Switch(discriminant, cases):
+            if _expr_uses_arguments(discriminant):
+                return true
+            for sc in cases:
+                if val Some(test) = sc.test:
+                    if _expr_uses_arguments(test):
+                        return true
+                if _stmts_use_arguments(sc.consequent):
+                    return true
+            false
+        JsStatement.ThrowStmt(expr): _expr_uses_arguments(expr)
+        JsStatement.BreakStmt: false
+        JsStatement.ContinueStmt: false
+        JsStatement.ClassDecl(_, _, _, _): false
+        JsStatement.LabeledStmt(_, body): _stmt_uses_arguments(body)
+        JsStatement.VarHoist(_): false
+
+fn _stmts_use_arguments(stmts: [JsStatement]) -> bool:
+    var i = 0
+    while i < stmts.len():
+        if _stmt_uses_arguments(stmts[i]):
+            return true
+        i = i + 1
+    false
+
 class JsFunction:
     name: text
     params: [text]
     body: [JsStatement]
     closure_env: i64
     is_arrow: bool
+    uses_arguments: bool
 
     static fn create(name: text, params: [text], body: [JsStatement], closure_env: i64) -> JsFunction:
-        JsFunction(name: name, params: params, body: body, closure_env: closure_env, is_arrow: false)
+        JsFunction.make(name, params, body, closure_env, false)
+
+    static fn make(name: text, params: [text], body: [JsStatement], closure_env: i64, is_arrow: bool) -> JsFunction:
+        val needs_args = if is_arrow: false else: _stmts_use_arguments(body)
+        JsFunction(name: name, params: params, body: body, closure_env: closure_env, is_arrow: is_arrow, uses_arguments: needs_args)
 
 class NativeIdMapping:
     first: i64
