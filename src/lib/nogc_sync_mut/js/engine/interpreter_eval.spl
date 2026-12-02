@@ -4,6 +4,7 @@ use std.js.engine.js_error.{JsError, js_script_error, JsLogger, LogLevel, JsBrow
 use std.js.types.pair.{Pair}
 use std.common.binary_io.{f64_to_bits}
 use std.common.js.types.js_string.{js_string_compare, js_string_from_text}
+use std.common.encoding.utf8.{char_from_codepoint}
 use std.js.types.js_types.JsValue
 use std.js.types.js_types.JsObject
 use std.js.types.js_types.JsProperty
@@ -35,6 +36,13 @@ fn _js_is_host_object_name(name: text) -> bool:
     (name == "window" or name == "self" or name == "document" or name == "location"
         or name == "navigator" or name == "chrome" or name == "sessionStorage"
         or name == "localStorage")
+
+# True when a member call's receiver is a literal value rather than source
+# text (the bytecode tier's re-dispatch of a register-held receiver).
+fn _js_call_has_literal_receiver(recv: JsExpression) -> bool:
+    match recv:
+        JsExpression.Literal(_): true
+        _: false
 
 # Standard ECMAScript and web-platform global names. An unresolved read of
 # one of these is an engine gap (a builtin this interpreter, or this host
@@ -1857,6 +1865,40 @@ impl JsInterpreter:
                         return Ok(JsValue.Number(v: js_parse_float_str(s)))
                 return Ok(JsValue.Boolean(v: false))
 
+        # Symbol.for(key): symbols are strings in this engine, so the shared
+        # registry is the key-derived string itself.
+        if is_member and member_method == "for":
+            val callee_obj_name_sf = self.ident_name(member_obj_expr)
+            if callee_obj_name_sf == "Symbol":
+                var sf_key = "undefined"
+                if args.len() > 0:
+                    sf_key = js_to_string(self.eval_expression(args[0], env)?)
+                return Ok(JsValue.String(v: "Symbol.for(" + sf_key + ")"))
+
+        # String.fromCharCode(...units): each argument is ToUint16'd; a
+        # high/low pair joins into one character.
+        if is_member and member_method == "fromCharCode":
+            val callee_obj_name_fc = self.ident_name(member_obj_expr)
+            if callee_obj_name_fc == "String":
+                var units: [i64] = []
+                for fc_arg in args:
+                    val fc_val = self.eval_expression(fc_arg, env)?
+                    units.push(js_to_uint32(to_number(fc_val)) % 65536)
+                var fc_text = ""
+                var fc_i = 0
+                while fc_i < units.len():
+                    val fc_u = units[fc_i]
+                    if fc_u >= 0xD800 and fc_u <= 0xDBFF and fc_i + 1 < units.len() and units[fc_i + 1] >= 0xDC00 and units[fc_i + 1] <= 0xDFFF:
+                        fc_text = fc_text + char_from_codepoint(0x10000 + ((fc_u - 0xD800) * 1024) + (units[fc_i + 1] - 0xDC00))
+                        fc_i = fc_i + 2
+                    elif fc_u >= 0xD800 and fc_u <= 0xDFFF:
+                        fc_text = fc_text + char_from_codepoint(0xFFFD)
+                        fc_i = fc_i + 1
+                    else:
+                        fc_text = fc_text + char_from_codepoint(fc_u)
+                        fc_i = fc_i + 1
+                return Ok(JsValue.String(v: fc_text))
+
         # JSON.stringify
         if is_member and member_method == "stringify":
             val callee_obj_name_js = self.ident_name(member_obj_expr)
@@ -2017,7 +2059,7 @@ impl JsInterpreter:
         # Evaluate arguments
         val alen = args.len()
         if alen == 0:
-            return self._eval_call_resolved(callee_val, _JS_EMPTY_ARG_VALS, env, is_member, member_method, this_val_for_call)
+            return self._eval_call_resolved(callee_val, _JS_EMPTY_ARG_VALS, env, is_member, member_method, this_val_for_call, is_member and _js_call_has_literal_receiver(member_obj_expr))
         var arg_vals = self._take_arg_vec()
         var i = 0
         while i < alen:
@@ -2027,11 +2069,11 @@ impl JsInterpreter:
                 return Ok(JsValue.Undefined)
             arg_vals.push(arg_val)
             i = i + 1
-        val call_res = self._eval_call_resolved(callee_val, arg_vals, env, is_member, member_method, this_val_for_call)
+        val call_res = self._eval_call_resolved(callee_val, arg_vals, env, is_member, member_method, this_val_for_call, is_member and _js_call_has_literal_receiver(member_obj_expr))
         self._give_arg_vec(arg_vals)
         call_res
 
-    me _eval_call_resolved(callee_val: JsValue, arg_vals: [JsValue], env: i64, is_member: bool, member_method: text, this_val_for_call: JsValue) -> JsBrowserResult<JsValue>:
+    me _eval_call_resolved(callee_val: JsValue, arg_vals: [JsValue], env: i64, is_member: bool, member_method: text, this_val_for_call: JsValue, literal_receiver: bool) -> JsBrowserResult<JsValue>:
         # Look up function
         match callee_val:
             JsValue.Function(fn_id):
@@ -2248,8 +2290,16 @@ impl JsInterpreter:
                     if val Some(fallback_result) = self._member_call_fallback(this_val_for_call, member_method, arg_vals, env):
                         return fallback_result
                 # Trying to call a non-function
-                self.logger.warn("TypeError: {js_to_string(callee_val)} is not a function")
-                return Ok(JsValue.Undefined)
+                # A call the bytecode tier re-dispatches carries its receiver
+                # as a literal, which loses the call-site name
+                # (`Object.create`, `JSON.stringify`): those reach here although
+                # the builtin exists, so only a source-level receiver throws.
+                if literal_receiver:
+                    self.logger.warn("TypeError: {member_method} is not a function")
+                    return Ok(JsValue.Undefined)
+                if is_member:
+                    return self._throw_type_error(member_method + " is not a function")
+                return self._throw_type_error(js_to_string(callee_val) + " is not a function")
 
     me _uint8_array_prototype_method_name(expr: JsExpression) -> text:
         var resolved_method = ""

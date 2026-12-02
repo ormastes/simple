@@ -4,7 +4,7 @@ Date: 2026-09-07
 Lane: SIMPLEORCH (`.spipe/simple_orchestrator/state.md`)
 Owner: whoever holds the SIMPLEORCH lane
 Requirement: ORCH-006 (native Linux containers), research §4.2 / §13.5
-Status: PARTIAL — host privilege resolved 2026-12-01 (rootless Podman launches); live restart/recover and churn proven 2026-12-01 on the Rust seed (diagnostic); self-hosted re-run and runner-level resume still open
+Status: PARTIAL — host privilege resolved 2026-12-01 and re-verified 2026-12-03 (rootless Podman launches; provider lifecycle, restart/recover and churn PASS on the Rust seed, diagnostic); self-hosted re-run (blocked on P4 interpreter errors), runner-level resume and the 10k churn collector still open
 
 ## The row
 
@@ -182,6 +182,43 @@ this host); `pipeline_runner.spl` never calls `recover`, so a restarted CI
 runner does not yet resume from a retained `/tmp/simpleorch-*` journal on its
 own; and the 10,000-attempt scripted churn collector below. The live numbers
 above measure engine CLI latency and do not meet its 5 ms provider budget.
+
+## 2026-12-03 — re-verified on `release/1.0.0` `322990d3257`; host userns is not a blocker
+
+Host probe: `/usr/bin/podman` 4.9.3, `podman unshare id -u` -> `0`,
+`rootless: true`, UID map `[{0 1000 1} {1 100000 65536}]`, while
+`kernel.apparmor_restrict_unprivileged_userns` is still `1`. No sysctl,
+AppArmor or package change was made. Local images include `busybox:1.36`
+(digest `73aaf090f3d8...`, the one the specs pin) and `alpine:latest`; nothing
+was pulled. `podman run --rm --pull=never alpine:latest` printed its echo with
+the same 2-range uid map. The specs keep the pinned BusyBox digest; they were
+not repointed to alpine.
+
+Binary: Rust seed (diagnostic, NOT self-hosted), copied from
+`bin/local/simple` to a private read-only path, 54105624 bytes, sha256
+`35d215c03762...ff80`. Each spec ran alone with `systemd-run --user --scope
+-p MemoryMax=8G -p MemorySwapMax=0`, `--no-session-daemon`, started only when
+MemAvailable >= 32 GiB. `podman events` was captured for each run window, with
+`podman ps -a` and `/tmp/simpleorch-*` snapshots before and after.
+
+| Spec | Verdict | Engine evidence | Max RSS |
+|---|---|---|---|
+| `test/02_integration/app/ci/pipeline_runner_spec.spl` | `outcome=OK executed=8 passed=8` | `simpleorch-run-run-ctr-…-boxed-1`: create, init, start, died, cleanup, remove; example 4's `--pull=never` launch also ran | 322100 KiB |
+| `test/01_unit/.../linux/oci_runtime_v1_spec.spl` | `outcome=OK executed=27 passed=27` | no engine calls (scripted executor) | 311932 KiB |
+| `test/02_integration/lib/container/oci_restart_recover_live_spec.spl` | `outcome=OK executed=4 passed=4`, no `pending` | 14 creates and 14 removes: restart, reconcile (`kill`), absent-retry, 10 churn cycles, and 1 direct launch | 329648 KiB |
+
+Churn at the spec default n=10: p50 2017 ms, p95 2714 ms, RSS 227120 to
+227112 KiB, 0 leftovers. Containers before and after every run: 0. The
+`/tmp/simpleorch-*` set was unchanged by each run. Each event log shows
+`image pull` for the pinned digest, including the run with `--pull=never`. That
+is Podman resolving the image locally, not a registry fetch.
+
+Row state: 193 and 195 stay closed and are re-confirmed. 194 stays BLOCKED.
+The host is not the reason. Closing it needs a self-hosted re-run, and the only
+self-hosted candidate (P4 diagnostic `final6`) stops on interpreter runtime
+errors, `indexing requires an array` for this spec. See
+`doc/08_tracking/bug/p4_interpreter_orchestrator_rows_runtime_errors_final6_2026-12-01.md`.
+Runner-level resume and the 10k churn collector also remain open.
 
 ## 2026-09-23 publication blockers
 

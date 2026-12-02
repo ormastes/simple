@@ -795,6 +795,12 @@ int64_t spl_f64_to_bits(double value) {
     return bits;
 }
 
+double spl_bits_to_f64(int64_t bits) {
+    double f;
+    memcpy(&f, &bits, sizeof(int64_t));
+    return f;
+}
+
 int32_t spl_i64_is_zero(int64_t value) {
     return value == 0 ? 1 : 0;
 }
