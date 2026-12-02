@@ -107,10 +107,13 @@ use compiler.common.structural_contracts.frontend_offload_switch.{
 
 use compiler.common.diagnostics.span.{Span}
 # Explicit public owner facades (owner decision 7: cross-module private access is an error).
+use std.nogc_sync_mut.sffi.runtime.{transient_array_scope_state_v1}
 use compiler.driver.driver_source_parse_support.{
     driver_parse_exit_v1, driver_parse_stdout_flush_v1, driver_parse_env_get_v1,
     driver_parse_shard_active, driver_parse_shard_claimed, _driver_parse_shard_owns, driver_parse_shard_strided_start_v1,
-    _driver_publish_frontend_cache_scope, dtrace
+    _driver_publish_frontend_cache_scope, dtrace,
+    driver_parse_transient_scope_begin_v1, driver_parse_transient_scope_pause_v1,
+    driver_parse_transient_scope_end_v1, rt_transient_heap_promote
 }
 
 fn _retire_source_observations_v1(driver: CompilerDriver):
@@ -422,11 +425,43 @@ impl CompilerDriver:
             # Typed origin selection runs inside finish_into after configured routes.
             log_build_progress("surface_freeze", "surfaces", 0, -1,
                 "start", 1, 6, 0, 0, "running", diagnostics_to_stderr: self.ctx.options.diagnostics_to_stderr)
+            val freeze_scoped = if transient_array_scope_state_v1() == 0:
+                driver_parse_transient_scope_begin_v1()
+            else:
+                false
             val entry_surfaces = ModuleSurfacesByName(
                 surfaces: [], index_by_name: {},
                 ordered_names: [], ordered_indices: [], generation: 0, frozen: false)
             val entry_surfaces_error = entry_surface_builder.finish_into(entry_surfaces)
-            if entry_surfaces_error != "":
+            if freeze_scoped:
+                if entry_surfaces_error != "":
+                    val paused = driver_parse_transient_scope_pause_v1()
+                    val error_owned = if paused: rt_transient_heap_promote(entry_surfaces_error) else: false
+                    val ended = driver_parse_transient_scope_end_v1()
+                    if not (paused and error_owned and ended):
+                        self.ctx.add_error("entry-closure module surface freeze error ownership failed")
+                        return (self.ctx, false)
+                    self.ctx.add_error(
+                        "entry-closure module surface freeze error: {entry_surfaces_error}")
+                    return (self.ctx, false)
+                if not driver_parse_transient_scope_pause_v1():
+                    val _ended = driver_parse_transient_scope_end_v1()
+                    self.ctx.add_error("entry-closure module surface freeze scope pause failed")
+                    return (self.ctx, false)
+                val promote_reason = module_surfaces_promote_reason(entry_surfaces)
+                if promote_reason != "":
+                    val error_owned = rt_transient_heap_promote(promote_reason)
+                    val ended = driver_parse_transient_scope_end_v1()
+                    if not (error_owned and ended):
+                        self.ctx.add_error("entry-closure module surface freeze promotion error ownership failed")
+                        return (self.ctx, false)
+                    self.ctx.add_error(
+                        "entry-closure module surface freeze promotion failed: {promote_reason}")
+                    return (self.ctx, false)
+                if not driver_parse_transient_scope_end_v1():
+                    self.ctx.add_error("entry-closure module surface freeze scope end failed")
+                    return (self.ctx, false)
+            elif entry_surfaces_error != "":
                 self.ctx.add_error(
                     "entry-closure module surface freeze error: {entry_surfaces_error}")
                 return (self.ctx, false)
