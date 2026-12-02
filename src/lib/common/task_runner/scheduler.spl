@@ -10,8 +10,7 @@ use std.common.task_runner.execution_schedule.{TaskExecutionScheduleV1,
     task_execution_reap_v1, task_execution_finish_v1, task_execution_retry_v1,
     task_execution_block_v1, task_execution_cache_accept_v1}
 use std.common.task_runner.analysis_single_flight.{NegativeDependencyWitnessV1,
-    negative_dependency_witness_error_v1, negative_dependency_witness_valid_v1,
-    negative_dependency_witness_fs_valid_v1}
+    negative_dependency_witness_error_v1, negative_dependency_witness_valid_v1}
 use std.common.task_runner.ready_index.{TaskReadyIndexV1, task_ready_index_v1,
     task_ready_index_update_v1, task_ready_index_select_v1}
 
@@ -146,6 +145,11 @@ fn task_runner_bind_negative_witness_v1(
     next.negative_witnesses = witnesses
     next
 
+fn _scheduler_fail_closed_exists_v1(path: text) -> bool:
+    # Core tier has no filesystem probe; non-empty witnesses fail closed unless
+    # the host caller supplies an existence predicate.
+    true
+
 fn task_runner_negative_witness_ready_with_v1(
     state: TaskRunnerV1, index: i64, exists_fn: fn(text) -> bool
 ) -> bool:
@@ -153,12 +157,6 @@ fn task_runner_negative_witness_ready_with_v1(
     val task_id = state.tasks[index].id
     if not state.negative_witnesses.contains_key(task_id): return true
     negative_dependency_witness_valid_v1(state.negative_witnesses[task_id], exists_fn)
-
-fn task_runner_negative_witness_ready(state: TaskRunnerV1, index: i64) -> bool:
-    if index < 0 or index >= state.tasks.len(): return false
-    val task_id = state.tasks[index].id
-    if not state.negative_witnesses.contains_key(task_id): return true
-    negative_dependency_witness_fs_valid_v1(state.negative_witnesses[task_id])
 
 fn task_runner_cache_ready_with_v1(
     state: TaskRunnerV1, exists_fn: fn(text) -> bool
@@ -168,16 +166,6 @@ fn task_runner_cache_ready_with_v1(
     for i in 0..state.tasks.len():
         if state.statuses[i] == "PENDING" and task_runner_dependencies_ready(state, i) and
                 task_runner_negative_witness_ready_with_v1(state, i, exists_fn):
-            ready = ready.push(i)
-    ready
-
-fn task_runner_cache_ready(state: TaskRunnerV1) -> [i64]:
-    """Cache admission uses no worker slots, including during lease recovery."""
-    var ready: [i64] = []
-    if state.error != "": return ready
-    for i in 0..state.tasks.len():
-        if state.statuses[i] == "PENDING" and task_runner_dependencies_ready(state, i) and
-                task_runner_negative_witness_ready(state, i):
             ready = ready.push(i)
     ready
 
@@ -325,7 +313,10 @@ fn task_runner_accept(state: TaskRunnerV1, result: BuildResultV1, observed_outpu
                 task_execution_finish_v1(_task_runner_execution_v1(next), index, "FAILED"))
     task_runner_block_dependents(next)
 
-fn task_runner_resume(state: TaskRunnerV1, result: BuildResultV1, observed_outputs: [BuildInputV1]) -> TaskRunnerV1:
+fn task_runner_resume_with_v1(
+    state: TaskRunnerV1, result: BuildResultV1, observed_outputs: [BuildInputV1],
+    exists_fn: fn(text) -> bool
+) -> TaskRunnerV1:
     """Reuse exact-identity success only after rehashing every output locally."""
     var next = state
     if next.error != "": return next
@@ -336,7 +327,7 @@ fn task_runner_resume(state: TaskRunnerV1, result: BuildResultV1, observed_outpu
     if next.statuses[index] != "PENDING" or not task_runner_dependencies_ready(next, index):
         next.error = "cache admission requires pending task with admitted dependencies"
         return next
-    if not task_runner_negative_witness_ready(next, index):
+    if not task_runner_negative_witness_ready_with_v1(next, index, exists_fn):
         next.error = "cache admission invalidated by negative dependency witness"
         return next
     if result.status != "OK":
@@ -354,6 +345,10 @@ fn task_runner_resume(state: TaskRunnerV1, result: BuildResultV1, observed_outpu
     if next.error != "": return next
     _task_runner_apply_execution_v1(next,
         task_execution_cache_accept_v1(_task_runner_execution_v1(next), index, result.host_id), index)
+
+fn task_runner_resume(state: TaskRunnerV1, result: BuildResultV1, observed_outputs: [BuildInputV1]) -> TaskRunnerV1:
+    """Reuse exact-identity success only after rehashing every output locally."""
+    task_runner_resume_with_v1(state, result, observed_outputs, _scheduler_fail_closed_exists_v1)
 
 fn task_runner_done(state: TaskRunnerV1) -> bool:
     for status in state.statuses:
@@ -453,10 +448,10 @@ fn task_runner_decode_v1(run: BuildRunV1, content: text) -> Result<TaskRunnerV1,
 export TaskRunnerV1
 export task_runner_start, task_runner_task_index, task_runner_host_slots
 export task_runner_dependencies_ready, task_runner_ready, task_runner_dispatch
-export task_runner_cache_ready, task_runner_cache_ready_with_v1
+export task_runner_cache_ready_with_v1
 export task_runner_bind_negative_witness_v1
-export task_runner_negative_witness_ready, task_runner_negative_witness_ready_with_v1
-export task_runner_reap, task_runner_accept, task_runner_resume
+export task_runner_negative_witness_ready_with_v1
+export task_runner_reap, task_runner_accept, task_runner_resume, task_runner_resume_with_v1
 export task_runner_unresolved
 export task_runner_done, task_runner_succeeded
 export task_runner_output_error, task_runner_encode_v1, task_runner_decode_v1

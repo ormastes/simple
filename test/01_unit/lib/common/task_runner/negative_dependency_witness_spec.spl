@@ -36,19 +36,24 @@ use std.common.task_runner.{
     negative_dependency_witness_canonical_v1,
     negative_dependency_witness_error_v1,
     negative_dependency_witness_valid_v1,
-    negative_dependency_witness_fs_valid_v1,
     negative_dependency_witness_digest_v1,
     analysis_single_flight_new_v1,
     attach_waiter,
+    attach_waiter_with_v1,
     commit_flight_with_witness,
-    analysis_flight_cache_lookup_v1,
     analysis_flight_cache_lookup_with_v1,
     task_runner_start,
     task_runner_ready,
-    task_runner_cache_ready,
     task_runner_cache_ready_with_v1,
     task_runner_bind_negative_witness_v1,
-    task_runner_resume
+    task_runner_resume_with_v1
+}
+use std.nogc_sync_mut.task_runner.negative_dependency_fs.{
+    negative_dependency_witness_fs_valid_v1,
+    attach_waiter_fs_v1,
+    analysis_flight_cache_lookup_v1,
+    task_runner_cache_ready,
+    task_runner_resume_fs_v1
 }
 
 fn witness_task_fixture_v1() -> BuildTaskV1:
@@ -187,13 +192,16 @@ describe "Negative-dependency absence witnesses (ED-T12)":
             expect(analysis_flight_cache_lookup_with_v1(table, "snap-w1", analysis_key, \p: false).unwrap()).to_equal(artifact_digest)
             expect(analysis_flight_cache_lookup_v1(table, "snap-w1", analysis_key).unwrap()).to_equal(artifact_digest)
 
+            step("Attaching before witness invalidation deduplicates onto the completed flight; after invalidation starts generation 2")
+            expect(attach_waiter_with_v1(table, "snap-w1", analysis_key, "ide-2", "worker-2", false, \p: false).deduplicated).to_equal(true)
+
             step("Materializing pkg/__init__.spl immediately invalidates the cached flight result")
             expect(file_write_exact(missing_init, "# newly added package init\n")).to_equal(true)
             expect(negative_dependency_witness_fs_valid_v1(witness)).to_equal(false)
             expect(analysis_flight_cache_lookup_v1(table, "snap-w1", analysis_key).is_none()).to_equal(true)
 
             step("Attaching after witness invalidation starts a fresh running lease at generation 2")
-            val restarted = attach_waiter(table, "snap-w1", analysis_key, "ide-2", "worker-2", false)
+            val restarted = attach_waiter_fs_v1(table, "snap-w1", analysis_key, "ide-2", "worker-2", false)
             expect(restarted.accepted).to_equal(true)
             expect(restarted.deduplicated).to_equal(false)
             expect(restarted.table.flights[0].status).to_equal("running")
@@ -222,7 +230,7 @@ describe "Negative-dependency absence witnesses (ED-T12)":
             step("Before candidate files exist, cache readiness and cache resume both succeed")
             expect(task_runner_cache_ready_with_v1(base_state, \p: false)).to_equal([0])
             expect(task_runner_cache_ready(base_state)).to_equal([0])
-            val resumed_ok = task_runner_resume(
+            val resumed_ok = task_runner_resume_fs_v1(
                 base_state,
                 witness_cached_receipt_v1(),
                 [BuildInputV1(path: "pkg.analysis", digest: sha256_text("cached-analysis"))])
@@ -234,12 +242,18 @@ describe "Negative-dependency absence witnesses (ED-T12)":
             expect(task_runner_cache_ready_with_v1(base_state, \p: p == candidate_sdn)).to_equal([])
             expect(task_runner_cache_ready(base_state)).to_equal([])
 
-            val resumed_stale = task_runner_resume(
+            val resumed_stale = task_runner_resume_fs_v1(
                 base_state,
                 witness_cached_receipt_v1(),
                 [BuildInputV1(path: "pkg.analysis", digest: sha256_text("cached-analysis"))])
             expect(resumed_stale.error).to_equal("cache admission invalidated by negative dependency witness")
             expect(resumed_stale.statuses).to_equal(["PENDING"])
+            val resumed_with_pred = task_runner_resume_with_v1(
+                base_state,
+                witness_cached_receipt_v1(),
+                [BuildInputV1(path: "pkg.analysis", digest: sha256_text("cached-analysis"))],
+                \p: p == candidate_sdn)
+            expect(resumed_with_pred.error).to_equal("cache admission invalidated by negative dependency witness")
 
             step("Fresh worker scheduling via task_runner_ready remains ready to recompute the invalidated task")
             expect(task_runner_ready(base_state)).to_equal([0])
