@@ -1,39 +1,109 @@
-# Purpose and audience: executable specification for STile domain, scoped vendor dialect, advisory hints vs required ops, and CPU reference oracle.
+# Purpose and audience: executable specification for STile domain, generic vendor(<provider>) capability tags, advisory hints vs required ops, PL0 admission, and CPU reference oracle.
 # @req REQ-DET-ARCH-TILE-01 REQ-DET-ARCH-TILE-02 REQ-DET-ARCH-TILE-03
 # architecture: doc/04_architecture/infra/deterministic_architecture_for_ai_development.md
 
 use std.spec
 use std.spec.step
+use std.common.processing.backend_provider_admission.{BackendProviderDescriptor}
 use std.common.tile.stile_domain.{
-    parse_stile_kernel, validate_stile_for_provider, stile_cpu_reference_masked_sum
+    TileShape, TileMemOrder, TilePrecisionMode,
+    StileVendorTag, StileKernelIr,
+    stile_vendor_capability_for, stile_vendor_tag,
+    stile_kernel_new, stile_kernel_add_portable_op, stile_kernel_add_vendor_tag,
+    stile_kernel_required_capabilities,
+    parse_stile_kernel, validate_stile_for_provider, admit_stile_kernel_with_provider,
+    stile_cpu_reference_masked_sum
 }
 
-val SAMPLE_STILE = "tile.load dst\nnv{{\n    pipeline stages 3\n    tma load tail\n}}\n"
+val SAMPLE_STILE = "tile.load dst\nvendor(cuda_tile_ir){{\n    pipeline stages 3\n    tma load tail\n}}\n"
+val SAMPLE_CUSTOM = "tile.load dst\nvendor(acme_npu){{\n    hint prefetch 2\n    dma copy tail\n}}\n"
+val HOST = "x86_64-unknown-linux-gnu"
 
-describe "Simple Tile (STile) domain & scoped vendor extensions (TILE-01..TILE-03)":
-    it "separates scoped vendor syntax from provider selection (TILE-01)":
-        val k = parse_stile_kernel("fast_copy", "compute.tile.ext.nvidia", SAMPLE_STILE).unwrap()
+describe "Simple Tile (STile) domain & generic vendor extensions (TILE-01..TILE-03, PL8)":
+    it "separates generic vendor(<provider>) syntax from provider selection (TILE-01, PL8)":
+        val k = parse_stile_kernel("fast_copy", "compute.tile.ext.cuda_tile_ir", SAMPLE_STILE).unwrap()
         expect(k.selected_provider_from_syntax).to_equal("")
         expect(k.ops.len()).to_equal(3)
+        expect(k.vendor_tags.len()).to_equal(2)
+        expect(k.vendor_tags[0].provider).to_equal("cuda_tile_ir")
+        expect(k.vendor_tags[0].capability).to_equal("tile.route.cuda_tile_ir")
+        expect(k.vendor_tags[0].is_advisory_hint).to_equal(true)
+        expect(k.vendor_tags[1].op_name).to_equal("cuda_tile_ir.tma.load")
+        expect(k.vendor_tags[1].masked_tail).to_equal(true)
 
-        step("reject vendor nested block without explicit extension import")
+        step("supports arbitrary vendor(<provider>) without hardcoded vendor names")
+        val custom_k = parse_stile_kernel("npu_copy", "compute.tile.ext.acme", SAMPLE_CUSTOM).unwrap()
+        expect(custom_k.selected_provider_from_syntax).to_equal("")
+        expect(custom_k.ops.len()).to_equal(3)
+        expect(custom_k.vendor_tags[0].is_advisory_hint).to_equal(true)
+        expect(custom_k.vendor_tags[1].op_name).to_equal("acme_npu.dma.copy")
+        expect(custom_k.vendor_tags[1].capability).to_equal("tile.vendor.acme_npu")
+
+        step("reject vendor nested block without explicit extension import or empty provider")
         val bad = parse_stile_kernel("fast_copy", "", SAMPLE_STILE)
         expect(bad.is_err()).to_equal(true)
+        expect(bad.unwrap_err()).to_contain("FE-04:")
+        val empty_v = parse_stile_kernel("fast_copy", "compute.tile.ext.any", "vendor(){{\n    op\n}}\n")
+        expect(empty_v.is_err()).to_equal(true)
+
+    it "supports ordinary Simple structured StileVendorTag builders without text parsing (PL8)":
+        var k = stile_kernel_new("builder_gemm", "compute.tile.ext.tilelang")
+        k = stile_kernel_add_portable_op(k, "tile.load", TileShape(16, 16), TileMemOrder.Acquire, TilePrecisionMode.Fp16Exact, true)
+        val hint_tag = stile_vendor_tag("tilelang", "pipeline.stages", true, TileShape(0, 0), TileMemOrder.Relaxed, TilePrecisionMode.Fp32Accumulate, false, true)
+        val req_tag = stile_vendor_tag("tilelang", "async.copy", false, TileShape(16, 64), TileMemOrder.Acquire, TilePrecisionMode.Fp32Accumulate, true, true)
+        k = stile_kernel_add_vendor_tag(k, hint_tag).unwrap()
+        k = stile_kernel_add_vendor_tag(k, req_tag).unwrap()
+        expect(k.selected_provider_from_syntax).to_equal("")
+        val caps = stile_kernel_required_capabilities(k)
+        expect(caps.contains("tile.op.load")).to_equal(true)
+        expect(caps.contains("tile.route.tilelang")).to_equal(true)
+
+        val unimported = stile_kernel_new("no_import", "")
+        val refused = stile_kernel_add_vendor_tag(unimported, req_tag)
+        expect(refused.is_err()).to_equal(true)
+        expect(refused.unwrap_err()).to_contain("FE-04:")
+
+    it "routes vendor capability tags through PL0 backend_provider_admission and refuses unadmitted providers (PL8)":
+        val k = parse_stile_kernel("fast_copy", "compute.tile.ext.cuda_tile_ir", SAMPLE_STILE).unwrap()
+        val good_desc = BackendProviderDescriptor(
+            group: "tile_cuda_tile_ir",
+            abi_version: 1,
+            host_triple: HOST,
+            capabilities: ["object_emit", "tile.op.load", "tile.route.cuda_tile_ir"]
+        )
+        val ok_rep = admit_stile_kernel_with_provider(k, good_desc, 1, HOST, ["tile.load", "cuda_tile_ir.tma.load"])
+        expect(ok_rep.admitted).to_equal(true)
+        expect(ok_rep.warnings.len()).to_equal(1)
+
+        val missing_route = BackendProviderDescriptor(
+            group: "tile_cpu",
+            abi_version: 1,
+            host_triple: HOST,
+            capabilities: ["tile.op.load"]
+        )
+        val missing_rep = admit_stile_kernel_with_provider(k, missing_route, 1, HOST, ["tile.load", "cuda_tile_ir.tma.load"])
+        expect(missing_rep.admitted).to_equal(false)
+        expect(missing_rep.errors[0]).to_contain("SPL-PROVIDER-ABI-001: backend-admission: missing-capability")
+
+        val custom_k = parse_stile_kernel("npu_copy", "compute.tile.ext.acme", SAMPLE_CUSTOM).unwrap()
+        val unknown_rep = admit_stile_kernel_with_provider(custom_k, good_desc, 1, HOST, ["tile.load", "acme_npu.dma.copy"])
+        expect(unknown_rep.admitted).to_equal(false)
+        expect(unknown_rep.errors[0]).to_contain("SPL-PROVIDER-ABI-001: backend-admission: unknown-capability")
 
     it "warns on unsupported advisory hints while blocking unimplemented semantic ops and alias hazards (BE-03, TILE-02, TILE-03)":
-        val k = parse_stile_kernel("fast_copy", "compute.tile.ext.nvidia", SAMPLE_STILE).unwrap()
+        val k = parse_stile_kernel("fast_copy", "compute.tile.ext.cuda_tile_ir", SAMPLE_STILE).unwrap()
         val cpu_rep = validate_stile_for_provider(k, "backend.tile.cpu", ["tile.load"])
         expect(cpu_rep.admitted).to_equal(false)
         expect(cpu_rep.warnings.len()).to_equal(1)
         expect(cpu_rep.errors[0]).to_start_with("E-DOM-021:")
 
-        val nv_rep = validate_stile_for_provider(k, "backend.tile.nvidia", ["tile.load", "nvidia.tma.load"])
-        expect(nv_rep.admitted).to_equal(true)
-        expect(nv_rep.warnings.len()).to_equal(1)
+        val ir_rep = validate_stile_for_provider(k, "backend.tile.cuda_tile_ir", ["tile.load", "cuda_tile_ir.tma.load"])
+        expect(ir_rep.admitted).to_equal(true)
+        expect(ir_rep.warnings.len()).to_equal(1)
 
         step("reject aliased buffer access (TILE-03)")
-        val alias_k = parse_stile_kernel("bad_alias", "compute.tile.ext.nvidia", "nv{{\n    tma load aliased\n}}\n").unwrap()
-        val alias_rep = validate_stile_for_provider(alias_k, "backend.tile.nvidia", ["nvidia.tma.load"])
+        val alias_k = parse_stile_kernel("bad_alias", "compute.tile.ext.cuda_tile_ir", "vendor(cuda_tile_ir){{\n    tma load aliased\n}}\n").unwrap()
+        val alias_rep = validate_stile_for_provider(alias_k, "backend.tile.cuda_tile_ir", ["cuda_tile_ir.tma.load"])
         expect(alias_rep.admitted).to_equal(false)
         expect(alias_rep.errors[0]).to_contain("TILE-03:")
 
