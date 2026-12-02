@@ -15,6 +15,14 @@ SSpec receipts, runtime captures, and `sspec-maintain scan` remain outstanding.
 The standalone native generator and the older full-CLI docgen attempt have
 separate evidence.
 
+Acceptance audit, 2026-12-02, release source `879f159a34a`. The same eight
+scenarios remain present. The RC.72 Windows GNU interpreter attempt reached
+its 120-second outer timeout without a scenario verdict. The canonical
+FullCLI slot and current pointer are still absent. The installed standalone
+test runner has Stage 2 candidate lineage; it does not independently qualify
+the source-matched native producer. Keep executable acceptance deferred until
+a qualified producer and runner are available.
+
 ## Candidate diagnostic and concrete startup defect
 
 One invocation used
@@ -73,18 +81,20 @@ then main moves to B. The cold cache must check out A; the warm replay must
 retain the same path, HEAD, and source. This calls the resolver, not the full
 frozen installer; frozen-input behavior remains in the correctness lane.
 
-Execution order: repository fixture; local install; local development registration;
-cold/warm Git replay; unsupported-registry refusal. Scenarios are independent
-and do not share fixture state.
-The refusal case is a temporary baseline contract: when registry installs are
-implemented, replace its missing-provider condition with an explicitly
-unconfigured fixture, keeping the no-fabrication assertions.
+The seven regular scenarios cover CLI usage and missing arguments, pack/inspect
+and overwrite refusal, repository creation, local installation, local
+development registration, cold/warm Git replay with dirty-cache refusal, and
+unconfigured registry dependency refusal. Scenarios are independent and do
+not share fixture state. Registry installation with an explicit trusted
+binding is covered by the separate signed-offline suite. The unconfigured
+fixture continues to require failure without fabricated package or lock files.
 
 Primary three flows are visible; refusal detail is folded. Exec capture is
 explicit and does not substitute for status/payload assertions. Once an admitted
 runtime is available, run native execution once, then:
 
 ```text
+simple test test/03_system/app/pkg/feature/package_manager_manual_spec.spl --native-backend=llvm --assert-ran --no-cache --no-db --no-session-daemon --sequential --keep-artifacts
 simple spipe-docgen test/03_system/app/pkg/feature/package_manager_manual_spec.spl --output doc/06_spec --no-index
 simple sspec-maintain scan test/03_system/app/pkg/feature/package_manager_manual_spec.spl
 ```
@@ -204,8 +214,9 @@ helper and must be absolute. Each invocation has a 45-second/64-KiB capture cap.
 The active state is read through `read_active_package_generation`, including
 its receipt hash check. One discovery walk is limited to the newly created
 small fixture store; no shared cache scan occurs. After initial activation,
-the scenario waits 1.1 seconds because the shared modification-time owner
-reports whole seconds. It then requires `already_active`, identical pointer
+the scenario reads the pointer write time through the Windows
+`Get-Item -LiteralPath` timestamp oracle in UTC ticks and waits 1.1 seconds
+before the repeat. It then requires `already_active`, identical pointer
 bytes/hash, timestamp, generation payload root, and payload bytes. This proves
 the tested pointer did not change; it does not measure all decompression,
 network, allocation, or filesystem work counters.

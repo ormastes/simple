@@ -59,8 +59,9 @@ compares the installed source bytes and digest to the independent fixture.
 
 ## Repeat without rewriting the activation pointer
 
-After waiting 1.1 seconds to cross the shared stat owner's whole-second
-precision boundary, run the exact same install again. Require `already_active`
+Read the activation pointer's write time through the Windows UTC-tick
+timestamp oracle, wait 1.1 seconds, and run the exact same install again.
+Require `already_active`
 and the same admitted archive digest. Read the activation record again and
 compare its complete bytes, digest, modification time, and payload root. The
 installed payload must still equal the publisher's original bytes.
