@@ -7,7 +7,7 @@ use std.nogc_sync_mut.js.engine.bytecode_tier.{js_compile_function, js_bc_corout
 use std.js.engine.interpreter_types.{is_truthy, JS_SCOPE_STEP_COST, JS_MAX_CALL_NESTING, JS_REENTRY_WEIGHT, Environment, EnvironmentStack, CallFrame, JsFunction, to_number, js_to_string, to_boolean, is_truthy, typeof_value, strict_equals, abstract_equals, RETURN_SIGNAL, _is_array_method, _is_string_method, _get_obj_id, _get_fn_id, f64_to_i64, _digit_val}
 use std.js.engine.vm_object_store.{ObjectStore}
 use std.js.engine.runtime_ids.{NATIVE_PROTO_METHOD, NATIVE_STATIC_METHOD}
-use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, JS_UNIT_DIRECT_BYTES}
 use std.nogc_sync_mut.js.engine.jobs.coroutine_types.{js_coroutine_kind, JS_CO_NONE}
 use std.nogc_sync_mut.js.engine.jobs.coroutine.{JsInterpreter}
 use std.nogc_sync_mut.js.engine.interpreter_object.{JsInterpreter}
@@ -44,93 +44,166 @@ fn _replace_digit(ch: text) -> i64:
         i = i + 1
     -1
 
-# Convert a numeric index argument for String indexOf/lastIndexOf/slice/substring.
-fn _js_str_unit_pos(v: JsValue, unit_len: i64, undef_is_limit: bool, nan_is_limit: bool) -> i64:
-    match v:
-        JsValue.Undefined:
-            return if undef_is_limit: unit_len else: 0
-        _:
-            pass_dn
-    val n = to_number(v)
+# Bound for code-unit positions: ToIntegerOrInfinity results are clamped to it.
+val JS_UNIT_INDEX_MAX: i64 = 9007199254740991
+
+# A position argument as a code-unit index (ToIntegerOrInfinity, clamped):
+# NaN is 0, fractions truncate toward zero, infinities clamp.
+fn _js_index_arg(n: f64) -> i64:
     if n != n:
-        return if nan_is_limit: unit_len else: 0
-    if n >= unit_len.to_f64():
-        return unit_len
-    val min_bound = 0 - unit_len - 1
-    if n <= min_bound.to_f64():
-        return min_bound
+        return 0
+    if n >= 9007199254740991.0:
+        return JS_UNIT_INDEX_MAX
+    if n <= -9007199254740991.0:
+        return 0 - JS_UNIT_INDEX_MAX
     f64_to_i64(n)
 
+fn _js_str_case(str_val: text, to_upper: bool) -> text:
+    var result = ""
+    val upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    val lower = "abcdefghijklmnopqrstuvwxyz"
+    val from = if to_upper: lower else: upper
+    val to = if to_upper: upper else: lower
+    var i = 0
+    val slen = str_val.len()
+    while i < slen:
+        val ch = str_val[i]
+        var found = -1
+        var j = 0
+        while j < 26:
+            if from[j] == ch:
+                found = j
+                j = 26
+            j = j + 1
+        if found >= 0:
+            result = result + to[found]
+        else:
+            result = result + ch
+        i = i + 1
+    result
+
+fn _js_str_replace_all(str_val: text, search: text, replace_str: text) -> text:
+    val slen = str_val.len()
+    val needle_len = search.len()
+    if needle_len == 0:
+        return str_val
+    var result = ""
+    var i = 0
+    while i <= slen - needle_len:
+        var matched = true
+        var j = 0
+        while j < needle_len:
+            if str_val[i + j] != search[j]:
+                matched = false
+                j = needle_len
+            j = j + 1
+        if matched:
+            result = result + replace_str
+            i = i + needle_len
+        else:
+            result = result + str_val[i]
+            i = i + 1
+    while i < slen:
+        result = result + str_val[i]
+        i = i + 1
+    result
+
 impl JsInterpreter:
+    me _js_str_split(str_val: text, sep: text) -> i64:
+        val result_id = self.create_object()
+        var parts = 0
+        var start = 0
+        val slen = str_val.len()
+        val sep_len = sep.len()
+        var i = 0
+        while i <= slen - sep_len:
+            var matched = true
+            var j = 0
+            while j < sep_len:
+                if str_val[i + j] != sep[j]:
+                    matched = false
+                    j = sep_len
+                j = j + 1
+            if matched:
+                var part = ""
+                var pi = start
+                while pi < i:
+                    part = part + str_val[pi]
+                    pi = pi + 1
+                self.set_object_property(result_id, "{parts}", JsValue.String(v: part))
+                parts = parts + 1
+                start = i + sep_len
+                i = start
+            else:
+                i = i + 1
+        var last = ""
+        var li = start
+        while li < slen:
+            last = last + str_val[li]
+            li = li + 1
+        self.set_object_property(result_id, "{parts}", JsValue.String(v: last))
+        parts = parts + 1
+        self.set_object_property(result_id, "length", JsValue.Number(v: parts.to_f64()))
+        result_id
+
+    me _js_str_replace(str_val: text, search_s: text, replace_val: JsValue, env: i64) -> JsBrowserResult<text>:
+        val slen = str_val.len()
+        val needle_len = search_s.len()
+        if needle_len == 0:
+            val head = self._replace_expand(replace_val, "", 0, str_val, [], env)?
+            return Ok(head + str_val)
+        var i = 0
+        while i <= slen - needle_len:
+            var matched = true
+            var j = 0
+            while j < needle_len:
+                if str_val[i + j] != search_s[j]:
+                    matched = false
+                    j = needle_len
+                j = j + 1
+            if matched:
+                var result = ""
+                var bi = 0
+                while bi < i:
+                    result = result + str_val[bi]
+                    bi = bi + 1
+                val u_off = self.js_text_cp_to_unit(str_val, i)
+                result = result + self._replace_expand(replace_val, search_s, u_off, str_val, [], env)?
+                var ai = i + needle_len
+                while ai < slen:
+                    result = result + str_val[ai]
+                    ai = ai + 1
+                return Ok(result)
+            i = i + 1
+        Ok(str_val)
+
     # String method dispatch
     me _dispatch_string_method(str_val: text, method: text, args: [JsExpression], env: i64) -> JsBrowserResult<JsValue>:
         if method == "indexOf":
             var search_str = "undefined"
             if args.len() > 0:
-                val search = self.eval_expression(args[0], env)?
-                search_str = js_to_string(search)
+                search_str = js_to_string(self.eval_expression(args[0], env)?)
             var from_idx = 0
             if args.len() > 1:
-                val from_val = self.eval_expression(args[1], env)?
-                val unit_len = self.js_text_unit_len(str_val)
-                from_idx = _js_str_unit_pos(from_val, unit_len, false, false)
+                from_idx = _js_index_arg(to_number(self.eval_expression(args[1], env)?))
             return Ok(JsValue.Number(v: self.js_text_index_of(str_val, search_str, from_idx).to_f64()))
 
         if method == "lastIndexOf":
             var search_str = "undefined"
             if args.len() > 0:
-                val search = self.eval_expression(args[0], env)?
-                search_str = js_to_string(search)
-            val unit_len = self.js_text_unit_len(str_val)
-            var from_idx = unit_len
+                search_str = js_to_string(self.eval_expression(args[0], env)?)
+            var from_idx = JS_UNIT_INDEX_MAX
             if args.len() > 1:
-                val from_val = self.eval_expression(args[1], env)?
-                from_idx = _js_str_unit_pos(from_val, unit_len, true, true)
+                val pos = to_number(self.eval_expression(args[1], env)?)
+                if pos == pos:
+                    from_idx = _js_index_arg(pos)
             return Ok(JsValue.Number(v: self.js_text_last_index_of(str_val, search_str, from_idx).to_f64()))
 
         if method == "toLowerCase":
-            var result = ""
-            val upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-            val lower = "abcdefghijklmnopqrstuvwxyz"
-            var i = 0
-            val slen = str_val.len()
-            while i < slen:
-                val ch = str_val[i]
-                var found = -1
-                var j = 0
-                while j < 26:
-                    if upper[j] == ch:
-                        found = j
-                        j = 26
-                    j = j + 1
-                if found >= 0:
-                    result = result + lower[found]
-                else:
-                    result = result + ch
-                i = i + 1
-            return Ok(JsValue.String(v: result))
+            return Ok(JsValue.String(v: _js_str_case(str_val, false)))
 
         if method == "toUpperCase":
-            var result = ""
-            val upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-            val lower = "abcdefghijklmnopqrstuvwxyz"
-            var i = 0
-            val slen = str_val.len()
-            while i < slen:
-                val ch = str_val[i]
-                var found = -1
-                var j = 0
-                while j < 26:
-                    if lower[j] == ch:
-                        found = j
-                        j = 26
-                    j = j + 1
-                if found >= 0:
-                    result = result + upper[found]
-                else:
-                    result = result + ch
-                i = i + 1
-            return Ok(JsValue.String(v: result))
+            return Ok(JsValue.String(v: _js_str_case(str_val, true)))
 
         if method == "trim":
             return Ok(JsValue.String(v: js_trim_text(str_val, true, true)))
@@ -146,97 +219,81 @@ impl JsInterpreter:
             if args.len() > 0:
                 val sep_val = self.eval_expression(args[0], env)?
                 sep = js_to_string(sep_val)
-            val result_id = self.create_object()
             if sep == "":
-                # Split each character
+                val result_id = self.create_object()
+                # One element per code unit, cut like charAt.
                 var i = 0
-                val slen = str_val.len()
+                val slen = self.js_text_unit_len(str_val)
                 while i < slen:
-                    self.set_object_property(result_id, "{i}", JsValue.String(v: str_val[i]))
+                    self.set_object_property(result_id, "{i}", JsValue.String(v: self.js_text_unit_char(str_val, i)))
                     i = i + 1
                 self.set_object_property(result_id, "length", JsValue.Number(v: slen.to_f64()))
-            else:
-                # Split by separator
-                var parts = 0
-                var start = 0
-                val slen = str_val.len()
-                val sep_len = sep.len()
-                var i = 0
-                while i <= slen - sep_len:
-                    var matched = true
-                    var j = 0
-                    while j < sep_len:
-                        if str_val[i + j] != sep[j]:
-                            matched = false
-                            j = sep_len
-                        j = j + 1
-                    if matched:
-                        var part = ""
-                        var pi = start
-                        while pi < i:
-                            part = part + str_val[pi]
-                            pi = pi + 1
-                        self.set_object_property(result_id, "{parts}", JsValue.String(v: part))
-                        parts = parts + 1
-                        start = i + sep_len
-                        i = start
-                    else:
-                        i = i + 1
-                # Last part
-                var last = ""
-                var li = start
-                while li < slen:
-                    last = last + str_val[li]
-                    li = li + 1
-                self.set_object_property(result_id, "{parts}", JsValue.String(v: last))
-                parts = parts + 1
-                self.set_object_property(result_id, "length", JsValue.Number(v: parts.to_f64()))
-            return Ok(JsValue.Array(id: result_id))
+                return Ok(JsValue.Array(id: result_id))
+            return Ok(JsValue.Array(id: self._js_str_split(str_val, sep)))
 
         if method == "slice":
             val unit_len = self.js_text_unit_len(str_val)
             var start = 0
             var end = unit_len
             if args.len() > 0:
-                val s = self.eval_expression(args[0], env)?
-                start = _js_str_unit_pos(s, unit_len, false, false)
+                start = _js_index_arg(to_number(self.eval_expression(args[0], env)?))
                 if start < 0:
                     start = unit_len + start
                     if start < 0:
                         start = 0
             if args.len() > 1:
                 val e = self.eval_expression(args[1], env)?
-                end = _js_str_unit_pos(e, unit_len, true, false)
-                if end < 0:
-                    end = unit_len + end
-                    if end < 0:
-                        end = 0
+                match e:
+                    JsValue.Undefined: pass_dn
+                    _:
+                        end = _js_index_arg(to_number(e))
+                        if end < 0:
+                            end = unit_len + end
+                            if end < 0:
+                                end = 0
+            if end > unit_len:
+                end = unit_len
             return Ok(JsValue.String(v: self.js_text_unit_slice(str_val, start, end)))
 
         if method == "substring":
+            # Negative and NaN bounds are 0; the bounds swap when start > end.
             val unit_len = self.js_text_unit_len(str_val)
             var start = 0
             var end = unit_len
             if args.len() > 0:
-                val s = self.eval_expression(args[0], env)?
-                start = _js_str_unit_pos(s, unit_len, false, false)
-                if start < 0:
-                    start = 0
+                start = _js_index_arg(to_number(self.eval_expression(args[0], env)?))
             if args.len() > 1:
                 val e = self.eval_expression(args[1], env)?
-                end = _js_str_unit_pos(e, unit_len, true, false)
-                if end < 0:
-                    end = 0
+                match e:
+                    JsValue.Undefined: pass_dn
+                    _: end = _js_index_arg(to_number(e))
+            if start < 0:
+                start = 0
+            if start > unit_len:
+                start = unit_len
+            if end < 0:
+                end = 0
+            if end > unit_len:
+                end = unit_len
             if start > end:
-                val tmp = start
-                start = end
-                end = tmp
+                return Ok(JsValue.String(v: self.js_text_unit_slice(str_val, end, start)))
             return Ok(JsValue.String(v: self.js_text_unit_slice(str_val, start, end)))
 
         if method == "charAt":
             if args.len() > 0:
                 val idx_val = self.eval_expression(args[0], env)?
                 val idx = f64_to_i64(to_number(idx_val))
+                val bytes = str_val.byte_len()
+                if bytes <= JS_UNIT_DIRECT_BYTES:
+                    if bytes == str_val.len():
+                        if idx >= 0 and idx < bytes:
+                            return Ok(JsValue.String(v: str_val.substring(idx, idx + 1)))
+                        return Ok(JsValue.String(v: ""))
+                else:
+                    if bytes == self.js_unit_ascii_bytes and str_val == self.js_unit_ascii_key:
+                        if idx >= 0 and idx < bytes:
+                            return Ok(JsValue.String(v: str_val.substring(idx, idx + 1)))
+                        return Ok(JsValue.String(v: ""))
                 return Ok(JsValue.String(v: self.js_text_unit_char(str_val, idx)))
             return Ok(JsValue.String(v: ""))
 
@@ -244,48 +301,78 @@ impl JsInterpreter:
             if args.len() > 0:
                 val idx_val = self.eval_expression(args[0], env)?
                 val idx = f64_to_i64(to_number(idx_val))
+                val bytes = str_val.byte_len()
+                if bytes <= JS_UNIT_DIRECT_BYTES:
+                    if bytes == str_val.len():
+                        if idx >= 0 and idx < bytes:
+                            return Ok(JsValue.Number(v: str_val.byte_at(idx).to_f64()))
+                        return Ok(JsValue.Number(v: js_nan()))
+                else:
+                    if bytes == self.js_unit_ascii_bytes and str_val == self.js_unit_ascii_key:
+                        if idx >= 0 and idx < bytes:
+                            return Ok(JsValue.Number(v: str_val.byte_at(idx).to_f64()))
+                        return Ok(JsValue.Number(v: js_nan()))
                 val unit = self.js_text_unit_at(str_val, idx)
                 if unit >= 0:
                     return Ok(JsValue.Number(v: unit.to_f64()))
             return Ok(JsValue.Number(v: js_nan()))
 
         if method == "startsWith":
+            var prefix = "undefined"
             if args.len() > 0:
-                val prefix_val = self.eval_expression(args[0], env)?
-                val prefix = js_to_string(prefix_val)
+                prefix = js_to_string(self.eval_expression(args[0], env)?)
+            var pos = 0
+            if args.len() > 1:
+                pos = _js_index_arg(to_number(self.eval_expression(args[1], env)?))
+                if pos < 0:
+                    pos = 0
+            if prefix.byte_len() == 0:
+                return Ok(JsValue.Boolean(v: true))
+            if pos == 0:
                 return Ok(JsValue.Boolean(v: str_val.starts_with(prefix)))
-            return Ok(JsValue.Boolean(v: true))
+            val unit_len = self.js_text_unit_len(str_val)
+            if pos >= unit_len:
+                return Ok(JsValue.Boolean(v: false))
+            val u = self.js_text_unit_at(str_val, pos)
+            if u >= 0xDC00 and u <= 0xDFFF:
+                return Ok(JsValue.Boolean(v: false))
+            return Ok(JsValue.Boolean(v: self.js_text_unit_slice(str_val, pos, unit_len).starts_with(prefix)))
 
         if method == "endsWith":
+            var suffix = "undefined"
             if args.len() > 0:
-                val suffix_val = self.eval_expression(args[0], env)?
-                val suffix = js_to_string(suffix_val)
-                # bug=pin_ends_with_i64_bool_arg_2026-11-21: frozen Phase 2 types ends_with as i64; branch instead of passing it as a bool.
-                if str_val.ends_with(suffix):
-                    return Ok(JsValue.Boolean(v: true))
-                return Ok(JsValue.Boolean(v: false))
-            return Ok(JsValue.Boolean(v: true))
+                suffix = js_to_string(self.eval_expression(args[0], env)?)
+            if suffix.byte_len() == 0:
+                return Ok(JsValue.Boolean(v: true))
+            var subject = str_val
+            if args.len() > 1:
+                val end_val = self.eval_expression(args[1], env)?
+                match end_val:
+                    JsValue.Undefined: pass_dn
+                    _:
+                        val end_pos = _js_index_arg(to_number(end_val))
+                        if end_pos <= 0:
+                            return Ok(JsValue.Boolean(v: false))
+                        val unit_len = self.js_text_unit_len(str_val)
+                        if end_pos < unit_len:
+                            val u = self.js_text_unit_at(str_val, end_pos)
+                            if u >= 0xDC00 and u <= 0xDFFF:
+                                return Ok(JsValue.Boolean(v: false))
+                            subject = self.js_text_unit_slice(str_val, 0, end_pos)
+            # bug=pin_ends_with_i64_bool_arg_2026-11-21: frozen Phase 2 types ends_with as i64; branch instead of passing it as a bool.
+            if subject.ends_with(suffix):
+                return Ok(JsValue.Boolean(v: true))
+            return Ok(JsValue.Boolean(v: false))
 
         if method == "includes":
+            var search_s = "undefined"
             if args.len() > 0:
-                val search_val = self.eval_expression(args[0], env)?
-                val search_s = js_to_string(search_val)
-                val slen = str_val.len()
-                val needle_len = search_s.len()
-                if needle_len == 0:
-                    return Ok(JsValue.Boolean(v: true))
-                var i = 0
-                while i <= slen - needle_len:
-                    var matched = true
-                    var j = 0
-                    while j < needle_len:
-                        if str_val[i + j] != search_s[j]:
-                            matched = false
-                            j = needle_len
-                        j = j + 1
-                    if matched:
-                        return Ok(JsValue.Boolean(v: true))
-                    i = i + 1
+                search_s = js_to_string(self.eval_expression(args[0], env)?)
+            var from = 0
+            if args.len() > 1:
+                from = _js_index_arg(to_number(self.eval_expression(args[1], env)?))
+            if self.js_text_index_of(str_val, search_s, from) >= 0:
+                return Ok(JsValue.Boolean(v: true))
             return Ok(JsValue.Boolean(v: false))
 
         if method == "replace":
@@ -296,33 +383,8 @@ impl JsInterpreter:
                     Some(re): return self._regexp_replace(str_val, re, replace_val, env)
                     nil: pass_dn
                 val search_s = js_to_string(search_val)
-                val slen = str_val.len()
-                val needle_len = search_s.len()
-                if needle_len == 0:
-                    val head = self._replace_expand(replace_val, "", 0, str_val, [], env)?
-                    return Ok(JsValue.String(v: head + str_val))
-                var i = 0
-                while i <= slen - needle_len:
-                    var matched = true
-                    var j = 0
-                    while j < needle_len:
-                        if str_val[i + j] != search_s[j]:
-                            matched = false
-                            j = needle_len
-                        j = j + 1
-                    if matched:
-                        var result = ""
-                        var bi = 0
-                        while bi < i:
-                            result = result + str_val[bi]
-                            bi = bi + 1
-                        result = result + self._replace_expand(replace_val, search_s, i, str_val, [], env)?
-                        var ai = i + needle_len
-                        while ai < slen:
-                            result = result + str_val[ai]
-                            ai = ai + 1
-                        return Ok(JsValue.String(v: result))
-                    i = i + 1
+                val out = self._js_str_replace(str_val, search_s, replace_val, env)?
+                return Ok(JsValue.String(v: out))
             return Ok(JsValue.String(v: str_val))
 
         if method == "match":
@@ -351,7 +413,7 @@ impl JsInterpreter:
                     return Ok(JsValue.Null)
                 val arr_id = self._js_array_from(values)
                 if not re.global:
-                    self.set_object_property(arr_id, "index", JsValue.Number(v: first_index.to_f64()))
+                    self.set_object_property(arr_id, "index", JsValue.Number(v: self.js_text_cp_to_unit(str_val, first_index).to_f64()))
                     self.set_object_property(arr_id, "input", JsValue.String(v: str_val))
                 return Ok(JsValue.Array(id: arr_id))
             return Ok(JsValue.Null)
@@ -371,38 +433,13 @@ impl JsInterpreter:
             val m = regexp_exec(re, str_val)
             if not m.matched:
                 return Ok(JsValue.Number(v: -1.0))
-            return Ok(JsValue.Number(v: m.index.to_f64()))
+            return Ok(JsValue.Number(v: self.js_text_cp_to_unit(str_val, m.index).to_f64()))
 
         if method == "replaceAll":
             if args.len() >= 2:
                 val search_val = self.eval_expression(args[0], env)?
                 val replace_val = self.eval_expression(args[1], env)?
-                val search = js_to_string(search_val)
-                val replace_str = js_to_string(replace_val)
-                val slen = str_val.len()
-                val needle_len = search.len()
-                if needle_len == 0:
-                    return Ok(JsValue.String(v: str_val))
-                var result = ""
-                var i = 0
-                while i <= slen - needle_len:
-                    var matched = true
-                    var j = 0
-                    while j < needle_len:
-                        if str_val[i + j] != search[j]:
-                            matched = false
-                            j = needle_len
-                        j = j + 1
-                    if matched:
-                        result = result + replace_str
-                        i = i + needle_len
-                    else:
-                        result = result + str_val[i]
-                        i = i + 1
-                while i < slen:
-                    result = result + str_val[i]
-                    i = i + 1
-                return Ok(JsValue.String(v: result))
+                return Ok(JsValue.String(v: _js_str_replace_all(str_val, js_to_string(search_val), js_to_string(replace_val))))
             return Ok(JsValue.String(v: str_val))
 
         if method == "repeat":
@@ -417,43 +454,30 @@ impl JsInterpreter:
                 return Ok(JsValue.String(v: result))
             return Ok(JsValue.String(v: ""))
 
-        if method == "padStart":
+        if method == "padStart" or method == "padEnd":
             if args.len() > 0:
-                val target_len_val = self.eval_expression(args[0], env)?
-                val target_len = f64_to_i64(to_number(target_len_val))
+                val target_len = _js_index_arg(to_number(self.eval_expression(args[0], env)?))
                 var pad_str = " "
                 if args.len() > 1:
                     val ps = self.eval_expression(args[1], env)?
-                    pad_str = js_to_string(ps)
-                if pad_str.len() == 0:
+                    match ps:
+                        JsValue.Undefined: pass_dn
+                        _: pad_str = js_to_string(ps)
+                val needed = target_len - self.js_text_unit_len(str_val)
+                if pad_str.byte_len() == 0 or needed <= 0:
                     return Ok(JsValue.String(v: str_val))
-                var result = ""
-                val needed = target_len - str_val.len()
-                var i = 0
-                while i < needed:
-                    result = result + pad_str[i % pad_str.len()]
-                    i = i + 1
-                result = result + str_val
-                return Ok(JsValue.String(v: result))
-            return Ok(JsValue.String(v: str_val))
-
-        if method == "padEnd":
-            if args.len() > 0:
-                val target_len_val = self.eval_expression(args[0], env)?
-                val target_len = f64_to_i64(to_number(target_len_val))
-                var pad_str = " "
-                if args.len() > 1:
-                    val ps = self.eval_expression(args[1], env)?
-                    pad_str = js_to_string(ps)
-                if pad_str.len() == 0:
-                    return Ok(JsValue.String(v: str_val))
-                var result = str_val
-                val needed = target_len - str_val.len()
-                var i = 0
-                while i < needed:
-                    result = result + pad_str[i % pad_str.len()]
-                    i = i + 1
-                return Ok(JsValue.String(v: result))
+                # Repeat the filler, then cut it to `needed` code units.
+                val pad_units = self.js_text_unit_len(pad_str)
+                var fill = ""
+                var have = 0
+                while have < needed:
+                    fill = fill + pad_str
+                    have = have + pad_units
+                if have > needed:
+                    fill = self.js_text_unit_slice(fill, 0, needed)
+                if method == "padStart":
+                    return Ok(JsValue.String(v: fill + str_val))
+                return Ok(JsValue.String(v: str_val + fill))
             return Ok(JsValue.String(v: str_val))
 
         if method == "concat":
@@ -476,6 +500,38 @@ impl JsInterpreter:
                     return Ok(JsValue.String(v: self.js_text_unit_char(str_val, idx)))
             return Ok(JsValue.Undefined)
 
+        if method == "substr":
+            val unit_len = self.js_text_unit_len(str_val)
+            var start = 0
+            if args.len() > 0:
+                start = _js_index_arg(to_number(self.eval_expression(args[0], env)?))
+                if start < 0:
+                    start = unit_len + start
+                    if start < 0:
+                        start = 0
+            if start > unit_len:
+                start = unit_len
+            var count = unit_len - start
+            if args.len() > 1:
+                val c = self.eval_expression(args[1], env)?
+                match c:
+                    JsValue.Undefined: pass_dn
+                    _: count = _js_index_arg(to_number(c))
+            if count > unit_len - start:
+                count = unit_len - start
+            if count <= 0:
+                return Ok(JsValue.String(v: ""))
+            return Ok(JsValue.String(v: self.js_text_unit_slice(str_val, start, start + count)))
+
+        if method == "codePointAt":
+            var idx = 0
+            if args.len() > 0:
+                idx = _js_index_arg(to_number(self.eval_expression(args[0], env)?))
+            val cp = self.js_text_unit_code_point(str_val, idx)
+            if cp < 0:
+                return Ok(JsValue.Undefined)
+            return Ok(JsValue.Number(v: cp.to_f64()))
+
         self.logger.warn("Unknown string method: {method}")
         Ok(JsValue.Undefined)
 
@@ -494,13 +550,15 @@ impl JsInterpreter:
             val m = regexp_exec(re, input)
             if not m.matched:
                 break
-            result = result + input.slice(last, m.index)
-            result = result + self._replace_expand(replace_val, m.value, m.index, input, _group_values(m), env)?
+            val u_last = self.js_text_cp_to_unit(input, last)
+            val u_match = self.js_text_cp_to_unit(input, m.index)
+            result = result + self.js_text_unit_slice(input, u_last, u_match)
+            result = result + self._replace_expand(replace_val, m.value, u_match, input, _group_values(m), env)?
             last = m.index + m.value.len()
             if not re.global:
                 break
             pos = if m.value.len() == 0: last + 1 else: last
-        result = result + input.slice(last, n)
+        result = result + self.js_text_unit_slice(input, self.js_text_cp_to_unit(input, last), self.js_text_unit_len(input))
         Ok(JsValue.String(v: result))
 
     # Replacement text for one match: a function replacer is called with
@@ -890,4 +948,4 @@ impl JsInterpreter:
                 return Err(js_script_error("InternalError: unknown bytecode instruction {op}"))
         Ok(JsValue.Undefined)
 
-export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter}
+export use std.nogc_sync_mut.js.engine.interpreter.{JsInterpreter, JS_UNIT_DIRECT_BYTES}
