@@ -1,0 +1,611 @@
+# Pure limited comments policy checker (Plan §12).
+#
+# Audits Simple source text for:
+# - Structured workaround annotations (requiring bug_id, reason, and
+#   expires=YYYY-MM-DD or recover=<7..64 hex>)
+# - Unreferenced prose suppression phrases lacking a traceable ref
+#   (such as bug_, EADR, ADR-, REQ-, _spec.spl, or #1 issue refs)
+# - Contiguous rationale comment blocks exceeding the configured line budget
+#   (exempting `# Safety:`, `# ABI:`, and `# Invariant:` blocks)
+# - Advisory comment-to-code density on files with >= 20 non-empty lines
+#
+# Pure: value inputs only, zero host I/O, zero FFI.
+
+pub struct CommentLineNumberV1:
+    value: i64
+
+pub struct CommentCountV1:
+    value: i64
+
+pub struct CommentPercentV1:
+    value: i64
+
+pub enum CommentSeverityV1:
+    Info
+    Warning
+    Error
+
+pub enum CommentFindingKindV1:
+    WorkaroundMissingBugId
+    WorkaroundMissingReason
+    WorkaroundMissingExpiry
+    WorkaroundInvalidExpiry
+    ProseSuppressionWithoutRef
+    RationaleBudgetAdvisory
+    CommentDensityAdvisory
+
+pub struct CommentPolicyConfigV1:
+    max_rationale_lines: CommentCountV1
+    advisory_density_percent: CommentPercentV1
+
+pub struct CommentFindingV1:
+    path: text
+    line: CommentLineNumberV1
+    severity: CommentSeverityV1
+    kind: CommentFindingKindV1
+    message: text
+
+pub struct CommentAuditReportV1:
+    path: text
+    code_lines: CommentCountV1
+    comment_lines: CommentCountV1
+    density_percent: CommentPercentV1
+    findings: [CommentFindingV1]
+
+pub fn default_comment_policy_config_v1() -> CommentPolicyConfigV1:
+    CommentPolicyConfigV1(
+        max_rationale_lines: CommentCountV1(value: 3),
+        advisory_density_percent: CommentPercentV1(value: 10)
+    )
+
+pub fn comment_severity_text_v1(severity: CommentSeverityV1) -> text:
+    match severity:
+        case CommentSeverityV1.Info: "info"
+        case CommentSeverityV1.Warning: "warning"
+        case CommentSeverityV1.Error: "error"
+
+pub fn comment_finding_kind_text_v1(kind: CommentFindingKindV1) -> text:
+    match kind:
+        case CommentFindingKindV1.WorkaroundMissingBugId: "workaround_missing_bug_id"
+        case CommentFindingKindV1.WorkaroundMissingReason: "workaround_missing_reason"
+        case CommentFindingKindV1.WorkaroundMissingExpiry: "workaround_missing_expiry"
+        case CommentFindingKindV1.WorkaroundInvalidExpiry: "workaround_invalid_expiry"
+        case CommentFindingKindV1.ProseSuppressionWithoutRef: "prose_suppression_without_ref"
+        case CommentFindingKindV1.RationaleBudgetAdvisory: "rationale_budget_advisory"
+        case CommentFindingKindV1.CommentDensityAdvisory: "comment_density_advisory"
+
+pub fn comment_policy_has_errors_v1(report: CommentAuditReportV1) -> CommentSeverityV1:
+    var highest = CommentSeverityV1.Info
+    for finding in report.findings:
+        if finding.severity == CommentSeverityV1.Error:
+            return CommentSeverityV1.Error
+        if finding.severity == CommentSeverityV1.Warning:
+            highest = CommentSeverityV1.Warning
+    highest
+
+# ---------------------------------------------------------------------------
+# Internal lexical and validation helpers
+# ---------------------------------------------------------------------------
+
+struct _ScannedLine:
+    has_code: bool
+    has_comment: bool
+    comment_body: text
+    next_triple: text
+
+struct _WorkaroundFieldSpan:
+    name: text
+    start_idx: i64
+    val_start_idx: i64
+
+fn _to_chars(s: text) -> [text]:
+    var chars: [text] = []
+    for ch in s:
+        chars.push(ch)
+    chars
+
+fn _join_char_slice(chars: [text], start_idx: i64, end_idx: i64) -> text:
+    var out = ""
+    var i = start_idx
+    while i < end_idx and i < chars.len():
+        out = out + chars[i]
+        i = i + 1
+    out
+
+fn _match_chars_at(chars: [text], idx: i64, pat: [text]) -> bool:
+    if idx + pat.len() > chars.len():
+        return false
+    var k = 0
+    while k < pat.len():
+        if chars[idx + k] != pat[k]:
+            return false
+        k = k + 1
+    true
+
+fn _scan_source_line(raw_line: text, start_triple: text) -> _ScannedLine:
+    val chars = _to_chars(raw_line)
+    val n = chars.len()
+    var in_triple = start_triple
+    var quote = ""
+    var escaped = false
+    var has_code = false
+    var has_comment = false
+    var comment_body = ""
+    var i = 0
+    while i < n:
+        val ch = chars[i]
+        if in_triple != "":
+            val delim = if in_triple == "\"\"\"": "\"" else: "'"
+            if ch != " " and ch != "\t" and ch != "\r":
+                has_code = true
+            if (not escaped) and i + 2 < n and chars[i] == delim and chars[i + 1] == delim and chars[i + 2] == delim:
+                in_triple = ""
+                escaped = false
+                i = i + 3
+                continue
+            escaped = (ch == "\\") and (not escaped)
+            i = i + 1
+            continue
+        if quote != "":
+            has_code = true
+            if ch == quote and not escaped:
+                quote = ""
+            escaped = (ch == "\\") and (not escaped)
+            i = i + 1
+            continue
+        if ch == "#":
+            has_comment = true
+            comment_body = _join_char_slice(chars, i + 1, n)
+            if comment_body.ends_with("\r"):
+                val cchars = _to_chars(comment_body)
+                comment_body = _join_char_slice(cchars, 0, cchars.len() - 1)
+            break
+        if i + 2 < n and ch == "\"" and chars[i + 1] == "\"" and chars[i + 2] == "\"":
+            in_triple = "\"\"\""
+            has_code = true
+            escaped = false
+            i = i + 3
+            continue
+        if i + 2 < n and ch == "'" and chars[i + 1] == "'" and chars[i + 2] == "'":
+            in_triple = "'''"
+            has_code = true
+            escaped = false
+            i = i + 3
+            continue
+        if ch == "\"" or ch == "'":
+            quote = ch
+            has_code = true
+            escaped = false
+            i = i + 1
+            continue
+        if ch != " " and ch != "\t" and ch != "\r":
+            has_code = true
+        i = i + 1
+    _ScannedLine(
+        has_code: has_code,
+        has_comment: has_comment,
+        comment_body: comment_body,
+        next_triple: in_triple
+    )
+
+fn _is_digit(ch: text) -> bool:
+    "0123456789".contains(ch)
+
+fn _is_hex(ch: text) -> bool:
+    "0123456789abcdefABCDEF".contains(ch)
+
+fn _is_bug_id_valid(value: text) -> bool:
+    if value == "":
+        return false
+    for ch in value:
+        if not "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-#.".contains(ch):
+            return false
+    true
+
+fn _is_recovery_valid(value: text) -> bool:
+    val chars = _to_chars(value)
+    if chars.len() < 7 or chars.len() > 64:
+        return false
+    for ch in chars:
+        if not _is_hex(ch):
+            return false
+    true
+
+fn _parse_two_digits(d1: text, d2: text) -> i64:
+    val digits = "0123456789"
+    val v1 = digits.find(d1)
+    val v2 = digits.find(d2)
+    if v1 < 0 or v2 < 0:
+        return -1
+    v1 * 10 + v2
+
+fn _is_expires_valid(value: text) -> bool:
+    val chars = _to_chars(value)
+    if chars.len() != 10:
+        return false
+    if chars[4] != "-" or chars[7] != "-":
+        return false
+    var i = 0
+    while i < 10:
+        if i != 4 and i != 7 and not _is_digit(chars[i]):
+            return false
+        i = i + 1
+    val month = _parse_two_digits(chars[5], chars[6])
+    val day = _parse_two_digits(chars[8], chars[9])
+    month >= 1 and month <= 12 and day >= 1 and day <= 31
+
+fn _strip_field_decorations(raw: text) -> text:
+    var s = raw.trim()
+    while s.ends_with(",") or s.ends_with(";"):
+        val chars = _to_chars(s)
+        s = _join_char_slice(chars, 0, chars.len() - 1).trim()
+    val chars = _to_chars(s)
+    if chars.len() >= 2:
+        val first = chars[0]
+        val last = chars[chars.len() - 1]
+        if (first == "\"" and last == "\"") or (first == "'" and last == "'"):
+            return _join_char_slice(chars, 1, chars.len() - 1).trim()
+    s
+
+fn _is_ident_char(ch: text) -> bool:
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(ch)
+
+fn _extract_workaround_inner(comment_body: text) -> text?:
+    val chars = _to_chars(comment_body)
+    val pat = _to_chars("workaround(")
+    var i = 0
+    var start = -1
+    while i < chars.len():
+        if _match_chars_at(chars, i, pat):
+            val boundary_ok = (i == 0) or (not _is_ident_char(chars[i - 1]))
+            if boundary_ok:
+                start = i + pat.len()
+                break
+        i = i + 1
+    if start < 0:
+        return None
+    var depth = 1
+    var quote = ""
+    var escaped = false
+    var j = start
+    while j < chars.len():
+        val ch = chars[j]
+        if quote != "":
+            if ch == quote and not escaped:
+                quote = ""
+            escaped = (ch == "\\") and (not escaped)
+        else:
+            if ch == "\"" or ch == "'":
+                quote = ch
+                escaped = false
+            elif ch == "(":
+                depth = depth + 1
+            elif ch == ")":
+                depth = depth - 1
+                if depth == 0:
+                    return Some(_join_char_slice(chars, start, j))
+        j = j + 1
+    Some(_join_char_slice(chars, start, chars.len()))
+
+fn _is_field_boundary(chars: [text], idx: i64) -> bool:
+    if idx == 0:
+        return true
+    val prev = chars[idx - 1]
+    prev == " " or prev == "\t" or prev == "," or prev == ";"
+
+fn _audit_workaround_line(path: text, line_num: i64, inner: text) -> [CommentFindingV1]:
+    var findings: [CommentFindingV1] = []
+    val chars = _to_chars(inner)
+    val p_bug_id = _to_chars("bug_id=")
+    val p_bug = _to_chars("bug=")
+    val p_reason = _to_chars("reason=")
+    val p_expires = _to_chars("expires=")
+    val p_recover = _to_chars("recover=")
+
+    var spans: [_WorkaroundFieldSpan] = []
+    var quote = ""
+    var escaped = false
+    var i = 0
+    while i < chars.len():
+        val ch = chars[i]
+        if quote != "":
+            if ch == quote and not escaped:
+                quote = ""
+            escaped = (ch == "\\") and (not escaped)
+            i = i + 1
+            continue
+        if ch == "\"" or ch == "'":
+            quote = ch
+            escaped = false
+            i = i + 1
+            continue
+        if _is_field_boundary(chars, i):
+            if _match_chars_at(chars, i, p_bug_id):
+                spans.push(_WorkaroundFieldSpan(name: "bug_id", start_idx: i, val_start_idx: i + p_bug_id.len()))
+                i = i + p_bug_id.len()
+                continue
+            if _match_chars_at(chars, i, p_bug):
+                spans.push(_WorkaroundFieldSpan(name: "bug", start_idx: i, val_start_idx: i + p_bug.len()))
+                i = i + p_bug.len()
+                continue
+            if _match_chars_at(chars, i, p_reason):
+                spans.push(_WorkaroundFieldSpan(name: "reason", start_idx: i, val_start_idx: i + p_reason.len()))
+                i = i + p_reason.len()
+                continue
+            if _match_chars_at(chars, i, p_expires):
+                spans.push(_WorkaroundFieldSpan(name: "expires", start_idx: i, val_start_idx: i + p_expires.len()))
+                i = i + p_expires.len()
+                continue
+            if _match_chars_at(chars, i, p_recover):
+                spans.push(_WorkaroundFieldSpan(name: "recover", start_idx: i, val_start_idx: i + p_recover.len()))
+                i = i + p_recover.len()
+                continue
+        i = i + 1
+
+    var bug_id_val = ""
+    var has_reason = false
+    var reason_val = ""
+    var has_expires = false
+    var expires_val = ""
+    var has_recover = false
+    var recover_val = ""
+
+    var s_idx = 0
+    while s_idx < spans.len():
+        val span = spans[s_idx]
+        val next_start = if s_idx + 1 < spans.len(): spans[s_idx + 1].start_idx else: chars.len()
+        val raw_val = _join_char_slice(chars, span.val_start_idx, next_start)
+        val cleaned = _strip_field_decorations(raw_val)
+        if span.name == "bug_id" or span.name == "bug":
+            if bug_id_val == "":
+                bug_id_val = cleaned
+        elif span.name == "reason":
+            has_reason = true
+            reason_val = cleaned
+        elif span.name == "expires":
+            has_expires = true
+            expires_val = cleaned
+        elif span.name == "recover":
+            has_recover = true
+            recover_val = cleaned
+        s_idx = s_idx + 1
+
+    # Support positional first bug id before keyed fields.
+    if bug_id_val == "":
+        val prefix_end = if spans.len() > 0: spans[0].start_idx else: chars.len()
+        val prefix = _join_char_slice(chars, 0, prefix_end).trim()
+        if prefix != "" and not prefix.contains("="):
+            var tok = ""
+            for pch in _to_chars(prefix):
+                if pch == "," or pch == ";" or pch == " " or pch == "\t":
+                    break
+                tok = tok + pch
+            val stripped_tok = _strip_field_decorations(tok)
+            if _is_bug_id_valid(stripped_tok):
+                bug_id_val = stripped_tok
+
+    if not _is_bug_id_valid(bug_id_val):
+        findings.push(CommentFindingV1(
+            path: path,
+            line: CommentLineNumberV1(value: line_num),
+            severity: CommentSeverityV1.Error,
+            kind: CommentFindingKindV1.WorkaroundMissingBugId,
+            message: "workaround(...) annotation missing valid bug_id"
+        ))
+
+    if (not has_reason) or reason_val == "":
+        findings.push(CommentFindingV1(
+            path: path,
+            line: CommentLineNumberV1(value: line_num),
+            severity: CommentSeverityV1.Error,
+            kind: CommentFindingKindV1.WorkaroundMissingReason,
+            message: "workaround(...) annotation missing non-empty reason=..."
+        ))
+
+    val valid_exp = has_expires and _is_expires_valid(expires_val)
+    val valid_rec = has_recover and _is_recovery_valid(recover_val)
+    if has_expires and expires_val != "" and not valid_exp:
+        findings.push(CommentFindingV1(
+            path: path,
+            line: CommentLineNumberV1(value: line_num),
+            severity: CommentSeverityV1.Error,
+            kind: CommentFindingKindV1.WorkaroundInvalidExpiry,
+            message: "workaround(...) invalid expires date '{expires_val}' (expected YYYY-MM-DD)"
+        ))
+    elif has_recover and recover_val != "" and not valid_rec:
+        findings.push(CommentFindingV1(
+            path: path,
+            line: CommentLineNumberV1(value: line_num),
+            severity: CommentSeverityV1.Error,
+            kind: CommentFindingKindV1.WorkaroundInvalidExpiry,
+            message: "workaround(...) invalid recover commit '{recover_val}' (expected 7-64 hex chars)"
+        ))
+    elif (not valid_exp) and (not valid_rec):
+        findings.push(CommentFindingV1(
+            path: path,
+            line: CommentLineNumberV1(value: line_num),
+            severity: CommentSeverityV1.Error,
+            kind: CommentFindingKindV1.WorkaroundMissingExpiry,
+            message: "workaround(...) annotation requires expires=YYYY-MM-DD or recover=<7..64 hex>"
+        ))
+
+    findings
+
+fn _has_issue_number_ref(body: text) -> bool:
+    val chars = _to_chars(body)
+    var i = 0
+    while i + 1 < chars.len():
+        if chars[i] == "#" and _is_digit(chars[i + 1]):
+            return true
+        i = i + 1
+    false
+
+fn _has_traceable_ref(body: text) -> bool:
+    val lower = body.lower()
+    if lower.contains("bug_"):
+        return true
+    if body.contains("EADR") or body.contains("ADR-") or body.contains("REQ-") or body.contains("_spec.spl"):
+        return true
+    _has_issue_number_ref(body)
+
+fn _matches_prose_suppression(body: text) -> text:
+    val lower = body.lower()
+    val phrases = [
+        "do not remove",
+        "hack for",
+        "temporary fix",
+        "workaround without",
+        "fixed bug"
+    ]
+    for phrase in phrases:
+        if lower.contains(phrase):
+            return phrase
+    ""
+
+fn _is_rationale_exception_header(body: text) -> bool:
+    val trimmed = body.trim()
+    trimmed.starts_with("Safety:") or trimmed.starts_with("ABI:") or trimmed.starts_with("Invariant:")
+
+fn _check_comment_block(
+    path: text,
+    block_len: i64,
+    block_start: i64,
+    block_exempt: bool,
+    max_lines: i64
+) -> [CommentFindingV1]:
+    var out: [CommentFindingV1] = []
+    if block_len > max_lines and not block_exempt:
+        out.push(CommentFindingV1(
+            path: path,
+            line: CommentLineNumberV1(value: block_start),
+            severity: CommentSeverityV1.Info,
+            kind: CommentFindingKindV1.RationaleBudgetAdvisory,
+            message: "contiguous comment block ({block_len} lines) exceeds rationale budget ({max_lines} lines)"
+        ))
+    out
+
+# ---------------------------------------------------------------------------
+# Public audit and rendering entrypoints
+# ---------------------------------------------------------------------------
+
+pub fn comment_policy_audit_source_v1(
+    path: text,
+    content: text,
+    config: CommentPolicyConfigV1
+) -> CommentAuditReportV1:
+    val defaults = default_comment_policy_config_v1()
+    val max_rationale = if config.max_rationale_lines.value <= 0: defaults.max_rationale_lines.value else: config.max_rationale_lines.value
+    val max_density_pct = if config.advisory_density_percent.value <= 0: defaults.advisory_density_percent.value else: config.advisory_density_percent.value
+    val lines = content.split("\n")
+    var code_lines = 0
+    var comment_lines = 0
+    var findings: [CommentFindingV1] = []
+    var in_triple = ""
+    var block_len = 0
+    var block_start = 0
+    var block_exempt = false
+
+    var idx = 0
+    while idx < lines.len():
+        val line_num = idx + 1
+        val scanned = _scan_source_line(lines[idx], in_triple)
+        in_triple = scanned.next_triple
+
+        if scanned.has_code:
+            for bf in _check_comment_block(path, block_len, block_start, block_exempt, max_rationale):
+                findings.push(bf)
+            block_len = 0
+            block_start = 0
+            block_exempt = false
+            code_lines = code_lines + 1
+        elif scanned.has_comment:
+            comment_lines = comment_lines + 1
+            if block_len == 0:
+                block_start = line_num
+                block_exempt = _is_rationale_exception_header(scanned.comment_body)
+            block_len = block_len + 1
+        else:
+            for bf in _check_comment_block(path, block_len, block_start, block_exempt, max_rationale):
+                findings.push(bf)
+            block_len = 0
+            block_start = 0
+            block_exempt = false
+
+        if scanned.has_comment:
+            val wa_inner = _extract_workaround_inner(scanned.comment_body)
+            match wa_inner:
+                case Some(inner):
+                    val wa_findings = _audit_workaround_line(path, line_num, inner)
+                    for wf in wa_findings:
+                        findings.push(wf)
+                case None:
+                    val matched = _matches_prose_suppression(scanned.comment_body)
+                    if matched != "" and not _has_traceable_ref(scanned.comment_body):
+                        findings.push(CommentFindingV1(
+                            path: path,
+                            line: CommentLineNumberV1(value: line_num),
+                            severity: CommentSeverityV1.Warning,
+                            kind: CommentFindingKindV1.ProseSuppressionWithoutRef,
+                            message: "prose suppression phrase '{matched}' lacks traceable reference (bug_, EADR, ADR-, REQ-, _spec.spl, #1)"
+                        ))
+
+        idx = idx + 1
+
+    for bf in _check_comment_block(path, block_len, block_start, block_exempt, max_rationale):
+        findings.push(bf)
+
+    val non_empty = code_lines + comment_lines
+    val density = if non_empty > 0: (comment_lines * 100) / non_empty else: 0
+    if non_empty >= 20 and density > max_density_pct:
+        findings.push(CommentFindingV1(
+            path: path,
+            line: CommentLineNumberV1(value: 1),
+            severity: CommentSeverityV1.Info,
+            kind: CommentFindingKindV1.CommentDensityAdvisory,
+            message: "comment density {density}% exceeds advisory limit {max_density_pct}%"
+        ))
+
+    CommentAuditReportV1(
+        path: path,
+        code_lines: CommentCountV1(value: code_lines),
+        comment_lines: CommentCountV1(value: comment_lines),
+        density_percent: CommentPercentV1(value: density),
+        findings: findings
+    )
+
+fn _sdn_quote(value: text) -> text:
+    val escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+    "\"" + escaped + "\""
+
+pub fn comment_policy_render_sdn_v1(report: CommentAuditReportV1) -> text:
+    val overall = comment_severity_text_v1(comment_policy_has_errors_v1(report))
+    var error_count = 0
+    var warning_count = 0
+    var info_count = 0
+    for f in report.findings:
+        if f.severity == CommentSeverityV1.Error:
+            error_count = error_count + 1
+        elif f.severity == CommentSeverityV1.Warning:
+            warning_count = warning_count + 1
+        else:
+            info_count = info_count + 1
+
+    var out = "comment_audit_summary |path, code_lines, comment_lines, density_percent, errors, warnings, infos, status|\n"
+    out = out + "    " + _sdn_quote(report.path) + ", "
+    out = out + "{report.code_lines.value}, {report.comment_lines.value}, {report.density_percent.value}, "
+    out = out + "{error_count}, {warning_count}, {info_count}, " + _sdn_quote(overall) + "\n"
+    out = out + "comment_audit_findings |path, line, severity, kind, message|\n"
+    for f in report.findings:
+        out = out + "    " + _sdn_quote(f.path) + ", {f.line.value}, "
+        out = out + _sdn_quote(comment_severity_text_v1(f.severity)) + ", "
+        out = out + _sdn_quote(comment_finding_kind_text_v1(f.kind)) + ", "
+        out = out + _sdn_quote(f.message) + "\n"
+    out
+
+export CommentLineNumberV1, CommentCountV1, CommentPercentV1
+export CommentSeverityV1, CommentFindingKindV1
+export CommentPolicyConfigV1, CommentFindingV1, CommentAuditReportV1
+export default_comment_policy_config_v1
+export comment_severity_text_v1, comment_finding_kind_text_v1
+export comment_policy_has_errors_v1
+export comment_policy_audit_source_v1, comment_policy_render_sdn_v1

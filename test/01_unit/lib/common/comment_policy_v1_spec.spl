@@ -1,0 +1,123 @@
+# Executable unit specification for pure limited comments policy (Plan §12).
+# @req REQ-PLAN-S12-COMMENT-POLICY
+
+use std.spec.{describe, it, expect, step}
+use std.common.bug.comment_policy_v1.{
+    CommentLineNumberV1, CommentCountV1, CommentPercentV1,
+    CommentSeverityV1, CommentFindingKindV1,
+    CommentPolicyConfigV1, CommentFindingV1, CommentAuditReportV1,
+    default_comment_policy_config_v1,
+    comment_severity_text_v1, comment_finding_kind_text_v1,
+    comment_policy_has_errors_v1,
+    comment_policy_audit_source_v1, comment_policy_render_sdn_v1
+}
+
+fn has_kind(report: CommentAuditReportV1, kind: CommentFindingKindV1) -> bool:
+    for f in report.findings:
+        if f.kind == kind:
+            return true
+    false
+
+describe "comment policy v1 configuration":
+    it "provides Plan s12 default limits":
+        val cfg = default_comment_policy_config_v1()
+        expect(cfg.max_rationale_lines.value).to_equal(3)
+        expect(cfg.advisory_density_percent.value).to_equal(10)
+
+describe "comment policy v1 workaround annotations":
+    it "accepts valid workaround with bug_id, reason, and expires":
+        step("Audit valid workaround annotation with expires date")
+        val cfg = default_comment_policy_config_v1()
+        val src = "# workaround(bug_id=bug_jit_1, reason=seed lowers u8 wrong, expires=2026-12-31)\nval x = 1\n"
+        val report = comment_policy_audit_source_v1("src/a.spl", src, cfg)
+        expect(comment_policy_has_errors_v1(report)).to_equal(CommentSeverityV1.Info)
+        expect(report.findings.len()).to_equal(0)
+
+    it "accepts valid positional bug id with quoted reason and hex recover":
+        val cfg = default_comment_policy_config_v1()
+        val src = "# workaround(bug_jit_2, reason=\"temporary, guard\", recover=0123456789abcdef)\nval x = 1\n"
+        val report = comment_policy_audit_source_v1("src/a.spl", src, cfg)
+        expect(comment_policy_has_errors_v1(report)).to_equal(CommentSeverityV1.Info)
+        expect(report.findings.len()).to_equal(0)
+
+    it "rejects missing bug_id, missing reason, and missing expiry":
+        val cfg = default_comment_policy_config_v1()
+        val src = "# workaround()\nval x = 1\n"
+        val report = comment_policy_audit_source_v1("src/a.spl", src, cfg)
+        expect(comment_policy_has_errors_v1(report)).to_equal(CommentSeverityV1.Error)
+        expect(has_kind(report, CommentFindingKindV1.WorkaroundMissingBugId)).to_equal(true)
+        expect(has_kind(report, CommentFindingKindV1.WorkaroundMissingReason)).to_equal(true)
+        expect(has_kind(report, CommentFindingKindV1.WorkaroundMissingExpiry)).to_equal(true)
+
+    it "rejects invalid expires date and invalid recover hash":
+        val cfg = default_comment_policy_config_v1()
+        val bad_date = "# workaround(bug_id=bug_1, reason=bad date, expires=2026-13-01)\nval x = 1\n"
+        val r_date = comment_policy_audit_source_v1("src/a.spl", bad_date, cfg)
+        expect(comment_policy_has_errors_v1(r_date)).to_equal(CommentSeverityV1.Error)
+        expect(has_kind(r_date, CommentFindingKindV1.WorkaroundInvalidExpiry)).to_equal(true)
+
+        val bad_hex = "# workaround(bug_id=bug_1, reason=short hash, recover=abc123)\nval x = 1\n"
+        val r_hex = comment_policy_audit_source_v1("src/a.spl", bad_hex, cfg)
+        expect(comment_policy_has_errors_v1(r_hex)).to_equal(CommentSeverityV1.Error)
+        expect(has_kind(r_hex, CommentFindingKindV1.WorkaroundInvalidExpiry)).to_equal(true)
+
+describe "comment policy v1 docstrings, prose suppression, and rationale budget":
+    it "ignores hash markers inside triple-quoted docstrings and strings":
+        val cfg = default_comment_policy_config_v1()
+        val src = "\"\"\"\n# workaround()\n# temporary fix\n\"\"\"\nval s = \"# do not remove\"\n"
+        val report = comment_policy_audit_source_v1("src/doc.spl", src, cfg)
+        expect(report.comment_lines.value).to_equal(0)
+        expect(report.findings.len()).to_equal(0)
+
+    it "warns on prose suppression phrases without traceable references":
+        val cfg = default_comment_policy_config_v1()
+        val unref = "# Temporary fix: do not remove\nval x = 1\n"
+        val r_warn = comment_policy_audit_source_v1("src/p.spl", unref, cfg)
+        expect(comment_policy_has_errors_v1(r_warn)).to_equal(CommentSeverityV1.Warning)
+        expect(has_kind(r_warn, CommentFindingKindV1.ProseSuppressionWithoutRef)).to_equal(true)
+
+        val with_refs = "# Temporary fix for bug_parser_9\n# Hack for ADR-004\n# Fixed bug in #42\nval x = 1\n"
+        val r_ok = comment_policy_audit_source_v1("src/p.spl", with_refs, cfg)
+        expect(has_kind(r_ok, CommentFindingKindV1.ProseSuppressionWithoutRef)).to_equal(false)
+
+    it "flags contiguous blocks over budget unless Safety, ABI, or Invariant":
+        val cfg = default_comment_policy_config_v1()
+        val long_block = "# one\n# two\n# three\n# four\nval x = 1\n"
+        val r_adv = comment_policy_audit_source_v1("src/r.spl", long_block, cfg)
+        expect(has_kind(r_adv, CommentFindingKindV1.RationaleBudgetAdvisory)).to_equal(true)
+
+        val safety_block = "# Safety: caller pins buffer\n# line 2\n# line 3\n# line 4\nval a = 1\n"
+        val abi_block = "# ABI: SysV register order\n# line 2\n# line 3\n# line 4\nval b = 2\n"
+        val inv_block = "# Invariant: sorted keys\n# line 2\n# line 3\n# line 4\nval c = 3\n"
+        expect(has_kind(comment_policy_audit_source_v1("src/s.spl", safety_block, cfg), CommentFindingKindV1.RationaleBudgetAdvisory)).to_equal(false)
+        expect(has_kind(comment_policy_audit_source_v1("src/a.spl", abi_block, cfg), CommentFindingKindV1.RationaleBudgetAdvisory)).to_equal(false)
+        expect(has_kind(comment_policy_audit_source_v1("src/i.spl", inv_block, cfg), CommentFindingKindV1.RationaleBudgetAdvisory)).to_equal(false)
+
+describe "comment policy v1 density advisory and SDN rendering":
+    it "triggers density advisory only when non-empty lines >= 20":
+        val cfg = default_comment_policy_config_v1()
+        val small = "# c1\n# c2\nval a = 1\nval b = 2\n"
+        expect(has_kind(comment_policy_audit_source_v1("src/small.spl", small, cfg), CommentFindingKindV1.CommentDensityAdvisory)).to_equal(false)
+
+        var lines: [text] = []
+        var i = 0
+        while i < 17:
+            lines.push("val v_{i} = {i}")
+            i = i + 1
+        lines.push("# c1")
+        lines.push("# c2")
+        lines.push("# c3")
+        val big = lines.join("\n") + "\n"
+        val r_big = comment_policy_audit_source_v1("src/big.spl", big, cfg)
+        expect(r_big.density_percent.value).to_equal(15)
+        expect(has_kind(r_big, CommentFindingKindV1.CommentDensityAdvisory)).to_equal(true)
+
+    it "renders clean SDN summary and findings tables":
+        val cfg = default_comment_policy_config_v1()
+        val src = "# workaround(bug_id=bug_1)\nval x = 1\n"
+        val report = comment_policy_audit_source_v1("src/sdn.spl", src, cfg)
+        val sdn = comment_policy_render_sdn_v1(report)
+        expect(sdn).to_contain("comment_audit_summary |path, code_lines, comment_lines, density_percent, errors, warnings, infos, status|")
+        expect(sdn).to_contain("comment_audit_findings |path, line, severity, kind, message|")
+        expect(sdn).to_contain("\"error\"")
+        expect(sdn).to_contain("workaround_missing_reason")

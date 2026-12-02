@@ -1,0 +1,395 @@
+#!/bin/sh
+# check-comment-policy.shs — Plan §12 Limited Comments Policy checker.
+#
+# Pure POSIX sh + awk (zero Python). Inspects added `+` lines in changed `.spl`
+# files under `src/` and `test/` for:
+#   - Malformed `# workaround(...)` annotations (missing bug_id, reason, or
+#     valid expires=YYYY-MM-DD / recover=<7..64 hex>)
+#   - Prose bug/hack suppression phrases lacking a traceable reference
+#   - Added comment-vs-code line counts and density percentage
+#
+# Usage:
+#   sh scripts/check/check-comment-policy.shs [--changed <rev-range>] [--strict|--warn-only]
+
+set -eu
+
+REPO_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$REPO_ROOT"
+
+CHANGED_RANGE=""
+STRICT=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --changed)
+            if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "comment-policy: --changed requires a revision or range" >&2
+                exit 2
+            fi
+            CHANGED_RANGE="$2"
+            shift 2
+            ;;
+        --strict)
+            STRICT=1
+            shift
+            ;;
+        --warn-only)
+            STRICT=0
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: check-comment-policy.shs [--changed <rev-range>] [--strict|--warn-only]"
+            exit 0
+            ;;
+        *)
+            echo "comment-policy: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+TMP_DIFF=$(mktemp)
+trap 'rm -f "$TMP_DIFF"' EXIT
+
+if [ -n "$CHANGED_RANGE" ]; then
+    git diff -U0 --no-color "$CHANGED_RANGE" -- 'src/*.spl' 'test/*.spl' > "$TMP_DIFF"
+else
+    if git rev-parse -q --verify HEAD >/dev/null 2>&1; then
+        git diff -U0 --no-color HEAD -- 'src/*.spl' 'test/*.spl' > "$TMP_DIFF"
+    else
+        : > "$TMP_DIFF"
+    fi
+    git ls-files --others --exclude-standard -- 'src/*.spl' 'test/*.spl' | while IFS= read -r untracked; do
+        [ -n "$untracked" ] || continue
+        [ -f "$untracked" ] || continue
+        printf 'diff --git a/%s b/%s\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,1 @@\n' "$untracked" "$untracked" "$untracked" >> "$TMP_DIFF"
+        awk '{ print "+" $0 }' "$untracked" >> "$TMP_DIFF"
+    done
+fi
+
+awk -v strict="$STRICT" '
+function trim(s) {
+    gsub(/^[ \t]+|[ \t]+$/, "", s)
+    return s
+}
+
+function strip_decorations(s,   c1, c2) {
+    s = trim(s)
+    while (s ~ /[,;]$/) {
+        s = substr(s, 1, length(s) - 1)
+        s = trim(s)
+    }
+    if (length(s) >= 2) {
+        c1 = substr(s, 1, 1)
+        c2 = substr(s, length(s), 1)
+        if ((c1 == "\"" && c2 == "\"") || (c1 == SQ && c2 == SQ)) {
+            s = trim(substr(s, 2, length(s) - 2))
+        }
+    }
+    return s
+}
+
+function valid_bug_id(v) {
+    return (v != "" && v ~ /^[A-Za-z0-9_.#-]+$/)
+}
+
+function valid_expires(v,   mo, da) {
+    if (v !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) return 0
+    mo = substr(v, 6, 2) + 0
+    da = substr(v, 9, 2) + 0
+    return (mo >= 1 && mo <= 12 && da >= 1 && da <= 31)
+}
+
+function valid_recover(v) {
+    return (length(v) >= 7 && length(v) <= 64 && v ~ /^[0-9A-Fa-f]+$/)
+}
+
+function find_workaround_pos(body,   start_at, off, p, prev) {
+    start_at = 1
+    while (1) {
+        off = index(substr(body, start_at), "workaround(")
+        if (off == 0) return 0
+        p = start_at + off - 1
+        if (p == 1) return p
+        prev = substr(body, p - 1, 1)
+        if (prev !~ /[A-Za-z0-9_]/) return p
+        start_at = p + 1
+    }
+}
+
+function extract_workaround_inner(body,   pos, rest, n, i, ch, depth, q, esc) {
+    pos = find_workaround_pos(body)
+    if (pos == 0) return ""
+    rest = substr(body, pos + 11)
+    n = length(rest)
+    depth = 1
+    q = ""
+    esc = 0
+    for (i = 1; i <= n; i++) {
+        ch = substr(rest, i, 1)
+        if (q != "") {
+            if (ch == q && !esc) q = ""
+            esc = (ch == "\\") && (!esc)
+        } else {
+            if (ch == "\"" || ch == SQ) {
+                q = ch
+                esc = 0
+            } else if (ch == "(") {
+                depth++
+            } else if (ch == ")") {
+                depth--
+                if (depth == 0) {
+                    return substr(rest, 1, i - 1)
+                }
+            }
+        }
+    }
+    return rest
+}
+
+function check_workaround(file, lineno, inner,   n, i, ch, prev, q, esc, cnt, sp_name, sp_start, sp_vstart, k, vstart, vend, raw_v, val, bug_id, has_reason, reason_v, has_exp, exp_v, has_rec, rec_v, p_end, prefix, tok, tok_c, missing) {
+    n = length(inner)
+    q = ""
+    esc = 0
+    cnt = 0
+    for (i = 1; i <= n; i++) {
+        ch = substr(inner, i, 1)
+        if (q != "") {
+            if (ch == q && !esc) q = ""
+            esc = (ch == "\\") && (!esc)
+            continue
+        }
+        if (ch == "\"" || ch == SQ) {
+            q = ch
+            esc = 0
+            continue
+        }
+        prev = (i == 1) ? " " : substr(inner, i - 1, 1)
+        if (prev == " " || prev == "\t" || prev == "," || prev == ";") {
+            if (substr(inner, i, 7) == "bug_id=") {
+                cnt++; sp_name[cnt] = "bug_id"; sp_start[cnt] = i; sp_vstart[cnt] = i + 7; i += 6; continue
+            }
+            if (substr(inner, i, 4) == "bug=") {
+                cnt++; sp_name[cnt] = "bug"; sp_start[cnt] = i; sp_vstart[cnt] = i + 4; i += 3; continue
+            }
+            if (substr(inner, i, 7) == "reason=") {
+                cnt++; sp_name[cnt] = "reason"; sp_start[cnt] = i; sp_vstart[cnt] = i + 7; i += 6; continue
+            }
+            if (substr(inner, i, 8) == "expires=") {
+                cnt++; sp_name[cnt] = "expires"; sp_start[cnt] = i; sp_vstart[cnt] = i + 8; i += 7; continue
+            }
+            if (substr(inner, i, 8) == "recover=") {
+                cnt++; sp_name[cnt] = "recover"; sp_start[cnt] = i; sp_vstart[cnt] = i + 8; i += 7; continue
+            }
+        }
+    }
+
+    bug_id = ""; has_reason = 0; reason_v = ""; has_exp = 0; exp_v = ""; has_rec = 0; rec_v = ""
+    for (k = 1; k <= cnt; k++) {
+        vstart = sp_vstart[k]
+        vend = (k < cnt) ? sp_start[k + 1] - 1 : n
+        raw_v = (vend >= vstart) ? substr(inner, vstart, vend - vstart + 1) : ""
+        val = strip_decorations(raw_v)
+        if (sp_name[k] == "bug_id" || sp_name[k] == "bug") {
+            if (bug_id == "") bug_id = val
+        } else if (sp_name[k] == "reason") {
+            has_reason = 1
+            reason_v = val
+        } else if (sp_name[k] == "expires") {
+            has_exp = 1
+            exp_v = val
+        } else if (sp_name[k] == "recover") {
+            has_rec = 1
+            rec_v = val
+        }
+    }
+
+    if (bug_id == "") {
+        p_end = (cnt > 0) ? sp_start[1] - 1 : n
+        prefix = trim(substr(inner, 1, p_end))
+        if (prefix != "" && index(prefix, "=") == 0) {
+            tok = ""
+            for (i = 1; i <= length(prefix); i++) {
+                tok_c = substr(prefix, i, 1)
+                if (tok_c == "," || tok_c == ";" || tok_c == " " || tok_c == "\t") break
+                tok = tok tok_c
+            }
+            tok = strip_decorations(tok)
+            if (valid_bug_id(tok)) bug_id = tok
+        }
+    }
+
+    missing = ""
+    if (!valid_bug_id(bug_id)) {
+        missing = missing (missing != "" ? ", " : "") "missing bug_id"
+    }
+    if (!has_reason || reason_v == "") {
+        missing = missing (missing != "" ? ", " : "") "missing reason"
+    }
+    if (has_exp && exp_v != "" && !valid_expires(exp_v)) {
+        missing = missing (missing != "" ? ", " : "") "invalid expires=" exp_v
+    } else if (has_rec && rec_v != "" && !valid_recover(rec_v)) {
+        missing = missing (missing != "" ? ", " : "") "invalid recover=" rec_v
+    } else if (!((has_exp && valid_expires(exp_v)) || (has_rec && valid_recover(rec_v)))) {
+        missing = missing (missing != "" ? ", " : "") "missing expires/recover"
+    }
+
+    if (missing != "") {
+        errors++
+        printf "ERROR %s:%d: malformed workaround(...) (%s)\n", file, lineno, missing
+    }
+}
+
+function has_traceable_ref(body,   low) {
+    low = tolower(body)
+    if (index(low, "bug_") > 0) return 1
+    if (index(body, "EADR") > 0 || index(body, "ADR-") > 0 || index(body, "REQ-") > 0 || index(body, "_spec.spl") > 0) return 1
+    if (body ~ /#[0-9]/) return 1
+    return 0
+}
+
+function check_prose_suppression(file, lineno, body,   low) {
+    low = tolower(body)
+    if (index(low, "do not remove") > 0 || index(low, "hack for") > 0 || index(low, "temporary fix") > 0 || index(low, "workaround without") > 0 || index(low, "fixed bug") > 0) {
+        if (!has_traceable_ref(body)) {
+            warnings++
+            printf "WARN %s:%d: prose suppression phrase without traceable reference\n", file, lineno
+        }
+    }
+}
+
+function scan_line(raw,   n, i, ch, delim, q, esc, has_code, has_comment, cbody) {
+    gsub(/\r$/, "", raw)
+    n = length(raw)
+    q = ""
+    esc = 0
+    has_code = 0
+    has_comment = 0
+    cbody = ""
+    for (i = 1; i <= n; i++) {
+        ch = substr(raw, i, 1)
+        if (in_triple != "") {
+            delim = (in_triple == "\"\"\"") ? "\"" : SQ
+            if (ch != " " && ch != "\t") has_code = 1
+            if (!esc && i + 2 <= n && ch == delim && substr(raw, i + 1, 1) == delim && substr(raw, i + 2, 1) == delim) {
+                in_triple = ""
+                esc = 0
+                i += 2
+                continue
+            }
+            esc = (ch == "\\") && (!esc)
+            continue
+        }
+        if (q != "") {
+            has_code = 1
+            if (ch == q && !esc) q = ""
+            esc = (ch == "\\") && (!esc)
+            continue
+        }
+        if (ch == "#") {
+            has_comment = 1
+            cbody = substr(raw, i + 1)
+            break
+        }
+        if (i + 2 <= n && ch == "\"" && substr(raw, i + 1, 1) == "\"" && substr(raw, i + 2, 1) == "\"") {
+            in_triple = "\"\"\""
+            has_code = 1
+            esc = 0
+            i += 2
+            continue
+        }
+        if (i + 2 <= n && ch == SQ && substr(raw, i + 1, 1) == SQ && substr(raw, i + 2, 1) == SQ) {
+            in_triple = SQ SQ SQ
+            has_code = 1
+            esc = 0
+            i += 2
+            continue
+        }
+        if (ch == "\"" || ch == SQ) {
+            q = ch
+            has_code = 1
+            esc = 0
+            continue
+        }
+        if (ch != " " && ch != "\t") has_code = 1
+    }
+    if (has_code) {
+        added_code++
+    } else if (has_comment) {
+        added_comments++
+    }
+    if (has_comment) {
+        if (find_workaround_pos(cbody) > 0) {
+            check_workaround(cur_file, cur_line, extract_workaround_inner(cbody))
+        } else {
+            check_prose_suppression(cur_file, cur_line, cbody)
+        }
+    }
+}
+
+BEGIN {
+    SQ = sprintf("%c", 39)
+    cur_file = ""
+    cur_line = 0
+    in_triple = ""
+    files = 0
+    added_code = 0
+    added_comments = 0
+    errors = 0
+    warnings = 0
+}
+
+/^\+\+\+ \/dev\/null$/ {
+    cur_file = ""
+    in_triple = ""
+    next
+}
+
+/^\+\+\+ b\// {
+    cur_file = substr($0, 7)
+    in_triple = ""
+    if (cur_file ~ /\.spl$/ && !(cur_file in seen_files)) {
+        seen_files[cur_file] = 1
+        files++
+    }
+    next
+}
+
+/^@@ / {
+    in_triple = ""
+    plus_pos = index($0, "+")
+    if (plus_pos > 0) {
+        hunk_tail = substr($0, plus_pos + 1)
+        sub(/[^0-9].*$/, "", hunk_tail)
+        cur_line = (hunk_tail != "") ? hunk_tail + 0 : 1
+    } else {
+        cur_line = 1
+    }
+    next
+}
+
+/^\+/ {
+    if (cur_file == "" || substr($0, 1, 4) == "+++ ") next
+    scan_line(substr($0, 2))
+    cur_line++
+    next
+}
+
+END {
+    total = added_code + added_comments
+    density_pct = (total > 0) ? int((added_comments * 100) / total) : 0
+    if (errors > 0 && strict == 1) {
+        status = "fail"
+    } else if (errors > 0 || warnings > 0) {
+        status = "warn"
+    } else {
+        status = "pass"
+    }
+    printf "comment-policy: files=%d added_code=%d added_comments=%d density_pct=%d errors=%d warnings=%d status=%s\n",
+        files, added_code, added_comments, density_pct, errors, warnings, status
+    if (strict == 1 && errors > 0) {
+        exit 1
+    }
+    exit 0
+}
+' "$TMP_DIFF"
