@@ -1,3 +1,4 @@
+# @platform: windows
 # codex-system-test
 # @req INSTALL-01 PKG-02
 # @manual_section Verify a published signed library over approved HTTPS
@@ -16,10 +17,11 @@ sign, register, or change the remote registry.
 ## Examples
 
 Prepare the exact fixture described by the test plan, then set the absolute
-`SIMPLE_PKG_LIVE_FIXTURE_ROOT` and `SIMPLE_PACKAGE_CLI` values. Select only
-this SSpec with an admitted Windows native AOT runner. Missing prerequisites
-fail the scenario before any network call. The existing child-environment
-provider is Windows native only.
+`SIMPLE_PKG_LIVE_FIXTURE_ROOT` and `SIMPLE_PACKAGE_CLI` values, and its
+independently approved `SIMPLE_PKG_LIVE_EXPECTED_SHA256` pin. This fixture
+directory is excluded from ordinary discovery. Select only this SSpec with
+an admitted Windows native AOT runner. Missing prerequisites fail before any
+network call. The existing child-environment provider is Windows native only.
 
 **Requirements:** doc/03_plan/sys_test/package_live_https_acceptance_2026-12-02.md
 **Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
@@ -39,6 +41,7 @@ use std.common.encoding.sha256_contract.{sha256_lower_hex_valid}
 use std.common.json.value.{json_parse_value_strict, json_value_field, json_value_as_text, json_value_keys}
 use std.common.sdn.strict_types_v1.{SdnStrictLimitsV1}
 use std.common.sdn.strict_v1.{sdn_parse_strict_bytes_v1}
+use std.nogc_sync_mut.http_client.bounded_endpoint_v1.{bounded_http_ipv4_v1}
 use std.nogc_sync_mut.io.env_ops.{env_get}
 use std.nogc_sync_mut.io.process_ops.{process_run_bounded_environment_v1}
 use std.nogc_sync_mut.io.dir_ops.{dir_is_real_no_follow}
@@ -59,10 +62,15 @@ struct LiveHttpsRegistryFixture:
     binding_bytes: [u8]
     toolchain_bytes: [u8]
 
-fn _live_https_fixture(root: text) -> Result<LiveHttpsRegistryFixture, text>:
+fn _live_https_fixture(root: text, expected_sha256: text) -> Result<LiveHttpsRegistryFixture, text>:
     if not is_absolute_path(root) or not dir_is_real_no_follow(root):
         return Err("SIMPLE_PKG_LIVE_FIXTURE_ROOT must name an explicit absolute real fixture directory")
+    if not sha256_lower_hex_valid(expected_sha256):
+        return Err("SIMPLE_PKG_LIVE_EXPECTED_SHA256 must independently pin the exact expected.sdn bytes")
     val oracle_bytes = file_read_under_root_bytes(root, "expected.sdn", 8192)?
+    val oracle_digest = package_bytes_sha256(oracle_bytes)?
+    if oracle_digest != expected_sha256:
+        return Err("Live registry expected.sdn differs from its independent operator pin")
     val limits = SdnStrictLimitsV1(max_source_bytes: 8192, max_depth: 4, max_nodes: 48,
         max_rows: 0, max_cells: 0, max_columns: 0)
     val oracle = match sdn_parse_strict_bytes_v1(oracle_bytes, limits):
@@ -102,6 +110,14 @@ fn _live_https_fixture(root: text) -> Result<LiveHttpsRegistryFixture, text>:
     val parsed = decode_package_registry_binding(binding, registry)?
     if not parsed.metadata.tls:
         return Err("Live registry acceptance requires an explicit HTTPS binding")
+    val host = parsed.metadata.host
+    val address = parsed.metadata.address
+    # The real dial address is already a validated canonical IPv4 literal.
+    # A loopback/unspecified endpoint belongs to the separate HTTPS fixture.
+    if not host.contains(".") or address.starts_with("127.") or address == "0.0.0.0" or
+            (bounded_http_ipv4_v1(host) and (host.starts_with("127.") or host == "0.0.0.0")) or
+            host.starts_with("localhost.") or host.ends_with(".localhost") or host.ends_with(".localhost.localdomain"):
+        return Err("Live registry acceptance requires an approved non-loopback HTTPS origin")
     Ok(LiveHttpsRegistryFixture(registry: registry, package_name: package_name, version: version,
         archive_sha256: archive_digest, snapshot_sha256: snapshot_digest, generation_slot: slot,
         payload_relative_path: payload_path, payload_sha256: payload_digest, expected_payload: payload,
@@ -151,11 +167,12 @@ describe "Approved live signed HTTPS registry acceptance":
     it "installs exact published leaf library bytes then repeats without replacing the active pointer":
         step("Load the explicit approved binding, toolchain, and independent exact byte expectations")
         val fixture_root = env_get("SIMPLE_PKG_LIVE_FIXTURE_ROOT")
+        val expected_sha256 = env_get("SIMPLE_PKG_LIVE_EXPECTED_SHA256")
         val binary = env_get("SIMPLE_PACKAGE_CLI")
         if not is_absolute_path(binary) or not file_exists(binary):
             fail("Live registry suite requires an explicitly selected absolute admitted SIMPLE_PACKAGE_CLI")
             return
-        val fixture = match _live_https_fixture(fixture_root.replace("\\", "/")):
+        val fixture = match _live_https_fixture(fixture_root.replace("\\", "/"), expected_sha256):
             case Ok(value): value
             case Err(message):
                 fail(message)

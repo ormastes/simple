@@ -23,7 +23,7 @@ Run only against an operator-approved public read-only registry and an independe
 | Plan | doc/03_plan/agent_tasks/simple_registry_package_distribution.md |
 | Design | doc/05_design/infra/simple_registry_package_distribution.md |
 | Research | N/A |
-| Source | `test/03_system/app/pkg/feature/package_manager_live_https_manual_spec.spl` |
+| Source | `test/03_system/app/pkg/feature/fixtures/package_manager_live_https_manual_spec.spl` |
 | Updated | 2026-12-02 |
 | Generator | `simple spipe-docgen` (Simple) |
 
@@ -37,10 +37,11 @@ sign, register, or change the remote registry.
 ## Examples
 
 Prepare the exact fixture described by the test plan, then set the absolute
-`SIMPLE_PKG_LIVE_FIXTURE_ROOT` and `SIMPLE_PACKAGE_CLI` values. Select only
-this SSpec with an admitted Windows native AOT runner. Missing prerequisites
-fail the scenario before any network call. The existing child-environment
-provider is Windows native only.
+`SIMPLE_PKG_LIVE_FIXTURE_ROOT` and `SIMPLE_PACKAGE_CLI` values, and its
+independently approved `SIMPLE_PKG_LIVE_EXPECTED_SHA256` pin. This fixture
+directory is excluded from ordinary discovery. Select only this SSpec with
+an admitted Windows native AOT runner. Missing prerequisites fail before any
+network call. The existing child-environment provider is Windows native only.
 
 **Requirements:** doc/03_plan/sys_test/package_live_https_acceptance_2026-12-02.md
 **Plan:** doc/03_plan/agent_tasks/simple_registry_package_distribution.md
@@ -71,17 +72,18 @@ provider is Windows native only.
 <details>
 <summary>Executable SSpec</summary>
 
-Runnable source: 64 lines folded for reproduction.
+Runnable source: 65 lines folded for reproduction.
 Reproduction: this block contains the complete executable scenario source.
 
 ```simple
 step("Load the explicit approved binding, toolchain, and independent exact byte expectations")
 val fixture_root = env_get("SIMPLE_PKG_LIVE_FIXTURE_ROOT")
+val expected_sha256 = env_get("SIMPLE_PKG_LIVE_EXPECTED_SHA256")
 val binary = env_get("SIMPLE_PACKAGE_CLI")
 if not is_absolute_path(binary) or not file_exists(binary):
     fail("Live registry suite requires an explicitly selected absolute admitted SIMPLE_PACKAGE_CLI")
     return
-val fixture = match _live_https_fixture(fixture_root.replace("\\", "/")):
+val fixture = match _live_https_fixture(fixture_root.replace("\\", "/"), expected_sha256):
     case Ok(value): value
     case Err(message):
         fail(message)

@@ -13,7 +13,10 @@ operator-approved, published, dependency-free library.
 - Public read-only HTTPS origin already provisioned and independently
   approved by the operator, using the real catalog and role keys. The native
   HTTPS provider must already trust its certificate. This suite makes no
-  changes to trust or remote state.
+  changes to trust or remote state. The fixture requires a dotted origin
+  hostname or canonical IPv4 literal and rejects loopback or unspecified dial
+  addresses and local host aliases. Use the separate loopback HTTPS fixture
+  for local transport checks.
 - One admitted release with a known Windows-compatible distribution variant,
   no dependencies, and a small nonempty original publisher library payload.
 - Independently expected snapshot and archive SHA-256, approved client
@@ -51,19 +54,26 @@ and these exact text fields:
   corresponding independent slot oracle. Do not derive this value from the
   installation being tested.
 
-Set `SIMPLE_PKG_LIVE_FIXTURE_ROOT` to the exact absolute fixture directory
-and `SIMPLE_PACKAGE_CLI` to the exact source-matched admitted native
-package CLI image. The existing qualification procedure must establish the
-selected image digest and producer separately.
+Set `SIMPLE_PKG_LIVE_FIXTURE_ROOT` to the exact absolute fixture directory,
+`SIMPLE_PKG_LIVE_EXPECTED_SHA256` to the independently operator-approved
+SHA-256 of exact `expected.sdn` bytes, and `SIMPLE_PACKAGE_CLI` to the
+exact source-matched admitted native package CLI image. Retain the expected
+record pin independently of the directory supplied to the test; do not
+generate it after receiving that directory. The existing qualification
+procedure must establish the selected image digest and producer separately.
 
-Select only this opt-in suite, from the source checkout:
+Select only this opt-in suite, from the source checkout. The runner's shared
+`fixture_discovery.spl` excludes the complete `fixtures/` path segment from
+ordinary directory discovery; both filesystem and manifest routes preserve
+explicit selection. The `# @platform: windows` marker records the native
+child-environment provider's host applicability.
 
 ```text
-simple test test/03_system/app/pkg/feature/package_manager_live_https_manual_spec.spl --native-backend=llvm --assert-ran --no-cache --no-db --no-session-daemon --sequential --keep-artifacts
+simple test test/03_system/app/pkg/feature/fixtures/package_manager_live_https_manual_spec.spl --native-backend=llvm --assert-ran --no-cache --no-db --no-session-daemon --sequential --keep-artifacts
 ```
 
-The scenario fails if an explicit fixture or admitted CLI selection is
-missing. It copies the independently checked binding and toolchain bytes into
+The scenario fails if an explicit fixture, independent expected-record pin,
+or admitted CLI selection is missing. It copies the independently checked binding and toolchain bytes into
 fresh owned local stores, using no remote write operations or package code
 execution. Both CLI install invocations use normal production HTTPS lookup
 and exact version selection with bounded process execution, with no offline
