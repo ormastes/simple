@@ -1,0 +1,422 @@
+# Opt-in typed source-closure attribution emitter (schema: simple.core-closure-attribution/v1).
+#
+# Disabled by default unless SIMPLE_CLOSURE_ATTRIBUTION=1 or an explicit call
+# activates the ledger, keeping normal build hot-path cost at a single boolean check.
+use std.nogc_async_mut.sosix.environment.{sosix_env_get_nullable}
+use std.nogc_sync_mut.io.file_ops.{file_atomic_write}
+use std.common.crypto.sha256.{sha256_text}
+
+pub val CLOSURE_ATTRIBUTION_SCHEMA_V1: text = "simple.core-closure-attribution/v1"
+pub val CLOSURE_ATTRIBUTION_ENV_V1: text = "SIMPLE_CLOSURE_ATTRIBUTION"
+
+pub enum ClosureAttributionActivationV1:
+    Disabled
+    Enabled
+
+pub enum ClosureAttributionReasonKindV1:
+    Entry
+    ResolvedImport
+    ReExport
+    RequiredCommand
+    GenericInstance
+    MacroExpansion
+    AopDiGenerated
+    MandatoryInitializer
+    RuntimeBinding
+    RegistrationExportRoot
+    CallbackReflection
+    SelectedHostCapability
+    OptionalToolLeakage
+    DomainLeakage
+    ConservativeUnresolved
+    Unknown
+
+pub enum ClosureAttributionRequirementV1:
+    Required
+    Optional
+    Unknown
+
+pub enum ClosureAttributionOriginV1:
+    Authored
+    Generated
+    Unknown
+
+pub struct ClosureSourceCountV1:
+    value: i64
+
+pub struct ClosureAttributionCountsV1:
+    selected_source: ClosureSourceCountV1
+    compiled_or_restored_source: ClosureSourceCountV1
+    unknown_reason_count: ClosureSourceCountV1
+
+pub struct ClosureAttributionSourceV1:
+    module_name: text
+    path: text
+    digest: text
+    owner_category: text
+    reason: ClosureAttributionReasonKindV1
+    requirement: ClosureAttributionRequirementV1
+    origin: ClosureAttributionOriginV1
+
+pub struct ClosureAttributionEdgeV1:
+    from_module: text
+    to_module: text
+    kind: ClosureAttributionReasonKindV1
+    symbol: text
+    span: text
+    condition: text
+    origin: ClosureAttributionOriginV1
+    requirement: ClosureAttributionRequirementV1
+
+pub struct ClosureAttributionReceiptV1:
+    schema: text
+    source_revision: text
+    composition_id: text
+    profile: text
+    host: text
+    producer_digest: text
+    entry: text
+    source_authority_digest: text
+    root_reason: text
+    sources: [ClosureAttributionSourceV1]
+    edges: [ClosureAttributionEdgeV1]
+    counts: ClosureAttributionCountsV1
+
+var _g_closure_attribution_env_set: bool = false
+var _g_closure_attribution_env_enabled: bool = false
+var _g_closure_attribution_ledger_active: bool = false
+var _g_closure_attribution_ledger_receipt: [ClosureAttributionReceiptV1] = []
+
+pub fn driver_closure_attribution_activation_v1() -> ClosureAttributionActivationV1:
+    """Return whether opt-in closure attribution is enabled via SIMPLE_CLOSURE_ATTRIBUTION=1."""
+    if not _g_closure_attribution_env_set:
+        val raw = sosix_env_get_nullable(CLOSURE_ATTRIBUTION_ENV_V1) ?? ""
+        _g_closure_attribution_env_enabled = raw == "1"
+        _g_closure_attribution_env_set = true
+    if _g_closure_attribution_env_enabled:
+        return ClosureAttributionActivationV1.Enabled
+    ClosureAttributionActivationV1.Disabled
+
+pub fn driver_closure_attribution_reset_v1():
+    """Reset cached env flag and any active opt-in ledger state."""
+    _g_closure_attribution_env_set = false
+    _g_closure_attribution_env_enabled = false
+    _g_closure_attribution_ledger_active = false
+    _g_closure_attribution_ledger_receipt = []
+
+@allow(primitive_api) # reason: hot-path fast-exit flag checked before touching any ledger state
+pub fn driver_closure_attribution_ledger_active_v1() -> bool:
+    """Fast hot-path guard; false unless opt-in ledger collection has been activated."""
+    _g_closure_attribution_ledger_active
+
+pub fn driver_closure_attribution_reason_text_v1(kind: ClosureAttributionReasonKindV1) -> text:
+    match kind:
+        case ClosureAttributionReasonKindV1.Entry: "entry"
+        case ClosureAttributionReasonKindV1.ResolvedImport: "resolved_import"
+        case ClosureAttributionReasonKindV1.ReExport: "re_export"
+        case ClosureAttributionReasonKindV1.RequiredCommand: "required_command"
+        case ClosureAttributionReasonKindV1.GenericInstance: "generic_instance"
+        case ClosureAttributionReasonKindV1.MacroExpansion: "macro_expansion"
+        case ClosureAttributionReasonKindV1.AopDiGenerated: "aop_di_generated"
+        case ClosureAttributionReasonKindV1.MandatoryInitializer: "mandatory_initializer"
+        case ClosureAttributionReasonKindV1.RuntimeBinding: "runtime_binding"
+        case ClosureAttributionReasonKindV1.RegistrationExportRoot: "registration_export_root"
+        case ClosureAttributionReasonKindV1.CallbackReflection: "callback_reflection"
+        case ClosureAttributionReasonKindV1.SelectedHostCapability: "selected_host_capability"
+        case ClosureAttributionReasonKindV1.OptionalToolLeakage: "optional_tool_leakage"
+        case ClosureAttributionReasonKindV1.DomainLeakage: "domain_leakage"
+        case ClosureAttributionReasonKindV1.ConservativeUnresolved: "conservative_unresolved"
+        case ClosureAttributionReasonKindV1.Unknown: "unknown"
+
+pub fn driver_closure_attribution_requirement_text_v1(req: ClosureAttributionRequirementV1) -> text:
+    match req:
+        case ClosureAttributionRequirementV1.Required: "required"
+        case ClosureAttributionRequirementV1.Optional: "optional"
+        case ClosureAttributionRequirementV1.Unknown: "unknown"
+
+pub fn driver_closure_attribution_origin_text_v1(origin: ClosureAttributionOriginV1) -> text:
+    match origin:
+        case ClosureAttributionOriginV1.Authored: "authored"
+        case ClosureAttributionOriginV1.Generated: "generated"
+        case ClosureAttributionOriginV1.Unknown: "unknown"
+
+pub fn driver_closure_attribution_owner_category_v1(path: text) -> text:
+    """Classify a source path into its architectural ownership bucket."""
+    val norm = path.replace("\\", "/")
+    if norm.starts_with("src/app/cli/") or norm.contains("/src/app/cli/"):
+        return "core-cli"
+    if norm.starts_with("src/app/") or norm.contains("/src/app/"):
+        return "app-module"
+    if norm.starts_with("src/os/") or norm.contains("/src/os/"):
+        return "simpleos"
+    if norm.starts_with("src/compositions/") or norm.contains("/src/compositions/"):
+        return "composition-overlay"
+    if norm.starts_with("src/compiler/") or norm.contains("/src/compiler/"):
+        return "compiler"
+    if norm.starts_with("src/lib/") or norm.contains("/src/lib/"):
+        return "stdlib"
+    if norm.starts_with("examples/") or norm.contains("/examples/"):
+        return "example-symlink"
+    "unknown"
+
+fn _attribution_count_is_unknown(kind: ClosureAttributionReasonKindV1) -> bool:
+    match kind:
+        case ClosureAttributionReasonKindV1.Unknown: true
+        case ClosureAttributionReasonKindV1.ConservativeUnresolved: true
+        case _: false
+
+fn _attribution_escape_sdn(value: text) -> text:
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", " ")
+
+fn _attribution_field_single_line(value: text) -> bool:
+    not value.contains("\n") and not value.contains("\r")
+
+pub fn driver_closure_attribution_new_receipt_v1(
+    source_revision: text,
+    composition_id: text,
+    profile: text,
+    host: text,
+    producer_digest: text,
+    entry: text,
+    source_authority_digest: text,
+    root_reason: text
+) -> ClosureAttributionReceiptV1:
+    """Construct an empty typed closure attribution receipt for the given composition and entry."""
+    ClosureAttributionReceiptV1(
+        schema: CLOSURE_ATTRIBUTION_SCHEMA_V1,
+        source_revision: source_revision,
+        composition_id: composition_id,
+        profile: profile,
+        host: host,
+        producer_digest: producer_digest,
+        entry: entry,
+        source_authority_digest: source_authority_digest,
+        root_reason: root_reason,
+        sources: [],
+        edges: [],
+        counts: ClosureAttributionCountsV1(
+            selected_source: ClosureSourceCountV1(value: 0),
+            compiled_or_restored_source: ClosureSourceCountV1(value: 0),
+            unknown_reason_count: ClosureSourceCountV1(value: 0)
+        )
+    )
+
+pub fn driver_closure_attribution_with_counts_v1(
+    receipt: ClosureAttributionReceiptV1,
+    selected_source: ClosureSourceCountV1,
+    compiled_or_restored_source: ClosureSourceCountV1
+) -> ClosureAttributionReceiptV1:
+    """Update selected and compiled/restored source counts while preserving unknown_reason_count."""
+    ClosureAttributionReceiptV1(
+        schema: receipt.schema,
+        source_revision: receipt.source_revision,
+        composition_id: receipt.composition_id,
+        profile: receipt.profile,
+        host: receipt.host,
+        producer_digest: receipt.producer_digest,
+        entry: receipt.entry,
+        source_authority_digest: receipt.source_authority_digest,
+        root_reason: receipt.root_reason,
+        sources: receipt.sources,
+        edges: receipt.edges,
+        counts: ClosureAttributionCountsV1(
+            selected_source: selected_source,
+            compiled_or_restored_source: compiled_or_restored_source,
+            unknown_reason_count: receipt.counts.unknown_reason_count
+        )
+    )
+
+pub fn driver_closure_attribution_add_source_v1(
+    receipt: ClosureAttributionReceiptV1,
+    source: ClosureAttributionSourceV1
+) -> ClosureAttributionReceiptV1:
+    """Append one attributed source record and update selected/unknown counts."""
+    var next_sources = receipt.sources
+    next_sources = next_sources.push(source)
+    val unknown_inc = if _attribution_count_is_unknown(source.reason): 1 else: 0
+    val next_unknown = receipt.counts.unknown_reason_count.value + unknown_inc
+    val next_selected = if receipt.counts.selected_source.value < next_sources.len():
+        next_sources.len()
+    else:
+        receipt.counts.selected_source.value
+    ClosureAttributionReceiptV1(
+        schema: receipt.schema,
+        source_revision: receipt.source_revision,
+        composition_id: receipt.composition_id,
+        profile: receipt.profile,
+        host: receipt.host,
+        producer_digest: receipt.producer_digest,
+        entry: receipt.entry,
+        source_authority_digest: receipt.source_authority_digest,
+        root_reason: receipt.root_reason,
+        sources: next_sources,
+        edges: receipt.edges,
+        counts: ClosureAttributionCountsV1(
+            selected_source: ClosureSourceCountV1(value: next_selected),
+            compiled_or_restored_source: receipt.counts.compiled_or_restored_source,
+            unknown_reason_count: ClosureSourceCountV1(value: next_unknown)
+        )
+    )
+
+pub fn driver_closure_attribution_add_edge_v1(
+    receipt: ClosureAttributionReceiptV1,
+    edge: ClosureAttributionEdgeV1
+) -> ClosureAttributionReceiptV1:
+    """Append one attributed dependency edge and track unresolved/unknown reason count."""
+    var next_edges = receipt.edges
+    next_edges = next_edges.push(edge)
+    val unknown_inc = if _attribution_count_is_unknown(edge.kind): 1 else: 0
+    val next_unknown = receipt.counts.unknown_reason_count.value + unknown_inc
+    ClosureAttributionReceiptV1(
+        schema: receipt.schema,
+        source_revision: receipt.source_revision,
+        composition_id: receipt.composition_id,
+        profile: receipt.profile,
+        host: receipt.host,
+        producer_digest: receipt.producer_digest,
+        entry: receipt.entry,
+        source_authority_digest: receipt.source_authority_digest,
+        root_reason: receipt.root_reason,
+        sources: receipt.sources,
+        edges: next_edges,
+        counts: ClosureAttributionCountsV1(
+            selected_source: receipt.counts.selected_source,
+            compiled_or_restored_source: receipt.counts.compiled_or_restored_source,
+            unknown_reason_count: ClosureSourceCountV1(value: next_unknown)
+        )
+    )
+
+pub fn driver_closure_attribution_render_sdn_v1(receipt: ClosureAttributionReceiptV1) -> Result<text, text>:
+    """Render a validated ClosureAttributionReceiptV1 as deterministic SDN."""
+    if receipt.schema != CLOSURE_ATTRIBUTION_SCHEMA_V1:
+        return Err("closure-attribution-schema-invalid")
+    if receipt.entry == "" or receipt.composition_id == "" or receipt.profile == "" or receipt.host == "":
+        return Err("closure-attribution-metadata-missing")
+    for field in [receipt.source_revision, receipt.composition_id, receipt.profile,
+                  receipt.host, receipt.producer_digest, receipt.entry,
+                  receipt.source_authority_digest, receipt.root_reason]:
+        if not _attribution_field_single_line(field):
+            return Err("closure-attribution-field-invalid")
+    if receipt.counts.selected_source.value < 0 or receipt.counts.compiled_or_restored_source.value < 0:
+        return Err("closure-attribution-count-invalid")
+    var lines: [text] = [
+        "schema: \"" + _attribution_escape_sdn(receipt.schema) + "\"",
+        "source_revision: \"" + _attribution_escape_sdn(receipt.source_revision) + "\"",
+        "composition_id: \"" + _attribution_escape_sdn(receipt.composition_id) + "\"",
+        "profile: \"" + _attribution_escape_sdn(receipt.profile) + "\"",
+        "host: \"" + _attribution_escape_sdn(receipt.host) + "\"",
+        "producer_digest: \"" + _attribution_escape_sdn(receipt.producer_digest) + "\"",
+        "entry: \"" + _attribution_escape_sdn(receipt.entry) + "\"",
+        "source_authority_digest: \"" + _attribution_escape_sdn(receipt.source_authority_digest) + "\"",
+        "root_reason: \"" + _attribution_escape_sdn(receipt.root_reason) + "\""
+    ]
+    if receipt.sources.len() == 0:
+        lines.push("sources: []")
+    else:
+        lines.push("sources:")
+        for src in receipt.sources:
+            lines.push("    - module: \"" + _attribution_escape_sdn(src.module_name) + "\"")
+            lines.push("      path: \"" + _attribution_escape_sdn(src.path) + "\"")
+            lines.push("      digest: \"" + _attribution_escape_sdn(src.digest) + "\"")
+            lines.push("      owner_category: \"" + _attribution_escape_sdn(src.owner_category) + "\"")
+            lines.push("      reason: \"" + driver_closure_attribution_reason_text_v1(src.reason) + "\"")
+            lines.push("      requirement: \"" + driver_closure_attribution_requirement_text_v1(src.requirement) + "\"")
+            lines.push("      origin: \"" + driver_closure_attribution_origin_text_v1(src.origin) + "\"")
+    if receipt.edges.len() == 0:
+        lines.push("edges: []")
+    else:
+        lines.push("edges:")
+        for edge in receipt.edges:
+            lines.push("    - from: \"" + _attribution_escape_sdn(edge.from_module) + "\"")
+            lines.push("      to: \"" + _attribution_escape_sdn(edge.to_module) + "\"")
+            lines.push("      kind: \"" + driver_closure_attribution_reason_text_v1(edge.kind) + "\"")
+            lines.push("      symbol: \"" + _attribution_escape_sdn(edge.symbol) + "\"")
+            lines.push("      span: \"" + _attribution_escape_sdn(edge.span) + "\"")
+            lines.push("      condition: \"" + _attribution_escape_sdn(edge.condition) + "\"")
+            lines.push("      origin: \"" + driver_closure_attribution_origin_text_v1(edge.origin) + "\"")
+            lines.push("      requirement: \"" + driver_closure_attribution_requirement_text_v1(edge.requirement) + "\"")
+    lines.push("counts:")
+    lines.push("    selected_source: " + receipt.counts.selected_source.value.to_text())
+    lines.push("    compiled_or_restored_source: " + receipt.counts.compiled_or_restored_source.value.to_text())
+    lines.push("    unknown_reason_count: " + receipt.counts.unknown_reason_count.value.to_text())
+    Ok(lines.join("\n") + "\n")
+
+pub fn driver_closure_attribution_write_sdn_v1(
+    path: text,
+    receipt: ClosureAttributionReceiptV1
+) -> Result<text, text>:
+    """Render and atomically persist a closure attribution receipt, returning its SHA-256 digest."""
+    if path == "":
+        return Err("closure-attribution-path-empty")
+    val rendered = driver_closure_attribution_render_sdn_v1(receipt)?
+    if not file_atomic_write(path, rendered):
+        return Err("closure-attribution-write-failed")
+    Ok(sha256_text(rendered))
+
+pub fn driver_closure_attribution_ledger_begin_v1(
+    entry: text,
+    composition_id: text,
+    profile: text,
+    host: text
+) -> ClosureAttributionActivationV1:
+    """Activate the process-local attribution ledger if SIMPLE_CLOSURE_ATTRIBUTION=1."""
+    match driver_closure_attribution_activation_v1():
+        case ClosureAttributionActivationV1.Disabled:
+            _g_closure_attribution_ledger_active = false
+            _g_closure_attribution_ledger_receipt = []
+            ClosureAttributionActivationV1.Disabled
+        case ClosureAttributionActivationV1.Enabled:
+            driver_closure_attribution_ledger_begin_explicit_v1(entry, composition_id, profile, host)
+            ClosureAttributionActivationV1.Enabled
+
+pub fn driver_closure_attribution_ledger_begin_explicit_v1(
+    entry: text,
+    composition_id: text,
+    profile: text,
+    host: text
+):
+    """Explicitly activate the process-local attribution ledger for diagnostic calls or unit tests."""
+    val receipt = driver_closure_attribution_new_receipt_v1(
+        "working-tree", composition_id, profile, host, "unknown", entry, "unknown", "product-entry")
+    _g_closure_attribution_ledger_receipt = [receipt]
+    _g_closure_attribution_ledger_active = true
+
+pub fn driver_closure_attribution_ledger_record_resolved_v1(
+    from_path: text,
+    to_path: text,
+    module_spec: text,
+    kind: ClosureAttributionReasonKindV1
+):
+    """Record one resolved (or conservative unresolved) edge when the opt-in ledger is active."""
+    if not _g_closure_attribution_ledger_active or _g_closure_attribution_ledger_receipt.len() == 0:
+        return
+    val current = _g_closure_attribution_ledger_receipt[0]
+    val target_label = if to_path != "": to_path else: module_spec
+    val req = if _attribution_count_is_unknown(kind):
+        ClosureAttributionRequirementV1.Unknown
+    else:
+        ClosureAttributionRequirementV1.Required
+    val edge = ClosureAttributionEdgeV1(
+        from_module: from_path,
+        to_module: target_label,
+        kind: kind,
+        symbol: module_spec,
+        span: "",
+        condition: "default",
+        origin: ClosureAttributionOriginV1.Authored,
+        requirement: req
+    )
+    _g_closure_attribution_ledger_receipt = [driver_closure_attribution_add_edge_v1(current, edge)]
+
+pub fn driver_closure_attribution_ledger_take_sdn_v1() -> text:
+    """Drain the active attribution ledger and render it to SDN (returns "" when inactive)."""
+    if not _g_closure_attribution_ledger_active or _g_closure_attribution_ledger_receipt.len() == 0:
+        _g_closure_attribution_ledger_active = false
+        _g_closure_attribution_ledger_receipt = []
+        return ""
+    val receipt = _g_closure_attribution_ledger_receipt[0]
+    _g_closure_attribution_ledger_active = false
+    _g_closure_attribution_ledger_receipt = []
+    match driver_closure_attribution_render_sdn_v1(receipt):
+        case Ok(rendered): rendered
+        case Err(_): ""

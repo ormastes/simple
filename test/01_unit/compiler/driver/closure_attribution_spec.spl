@@ -1,0 +1,135 @@
+use std.spec.*
+use compiler.driver.driver_entry_closure_attribution_v1.{
+    CLOSURE_ATTRIBUTION_SCHEMA_V1,
+    ClosureAttributionActivationV1,
+    ClosureAttributionReasonKindV1,
+    ClosureAttributionRequirementV1,
+    ClosureAttributionOriginV1,
+    ClosureSourceCountV1,
+    ClosureAttributionSourceV1,
+    ClosureAttributionEdgeV1,
+    driver_closure_attribution_reset_v1,
+    driver_closure_attribution_activation_v1,
+    driver_closure_attribution_ledger_active_v1,
+    driver_closure_attribution_ledger_begin_v1,
+    driver_closure_attribution_ledger_begin_explicit_v1,
+    driver_closure_attribution_ledger_record_resolved_v1,
+    driver_closure_attribution_ledger_take_sdn_v1,
+    driver_closure_attribution_owner_category_v1,
+    driver_closure_attribution_reason_text_v1,
+    driver_closure_attribution_new_receipt_v1,
+    driver_closure_attribution_with_counts_v1,
+    driver_closure_attribution_add_source_v1,
+    driver_closure_attribution_add_edge_v1,
+    driver_closure_attribution_render_sdn_v1
+}
+use compiler.driver.driver_entry_closure_core.{
+    driver_closure_attribution_opt_in_finish_sdn_v1
+}
+
+describe "driver_entry_closure_attribution_v1":
+    it "defaults to disabled ledger with zero hot-path overhead":
+        driver_closure_attribution_reset_v1()
+        val act = driver_closure_attribution_activation_v1()
+        val act_is_disabled = match act:
+            case ClosureAttributionActivationV1.Disabled: true
+            case _: false
+        expect(act_is_disabled).to_equal(true)
+        val begin_res = driver_closure_attribution_ledger_begin_v1(
+            "src/app/cli/main.spl", "core-host-v1", "core-release", "x86_64-unknown-linux-gnu")
+        val begin_is_disabled = match begin_res:
+            case ClosureAttributionActivationV1.Disabled: true
+            case _: false
+        expect(begin_is_disabled).to_equal(true)
+        expect(driver_closure_attribution_ledger_active_v1()).to_equal(false)
+        expect(driver_closure_attribution_opt_in_finish_sdn_v1()).to_equal("")
+        # Recording while inactive must remain a no-op
+        driver_closure_attribution_ledger_record_resolved_v1(
+            "src/app/cli", "src/app/cli/main.spl", "app.cli.main",
+            ClosureAttributionReasonKindV1.ResolvedImport)
+        expect(driver_closure_attribution_ledger_active_v1()).to_equal(false)
+        expect(driver_closure_attribution_ledger_take_sdn_v1()).to_equal("")
+
+    it "classifies source paths into ownership buckets":
+        expect(driver_closure_attribution_owner_category_v1("src/app/cli/main.spl")).to_equal("core-cli")
+        expect(driver_closure_attribution_owner_category_v1("src/app/ide/main.spl")).to_equal("app-module")
+        expect(driver_closure_attribution_owner_category_v1("src/compiler/80.driver/driver.spl")).to_equal("compiler")
+        expect(driver_closure_attribution_owner_category_v1("src/lib/common/sdn/parser.spl")).to_equal("stdlib")
+        expect(driver_closure_attribution_owner_category_v1("src/os/cli.spl")).to_equal("simpleos")
+        expect(driver_closure_attribution_owner_category_v1("src/compositions/backends_host_only/plugins/backend_registry/full_static_backend_registry.spl")).to_equal("composition-overlay")
+
+    it "renders deterministic simple.core-closure-attribution/v1 SDN with edges and counts":
+        var receipt = driver_closure_attribution_new_receipt_v1(
+            "d05e0bbe784dbe9a9e50fef243a8be90d4ed79c1",
+            "core-host-v1",
+            "core-release",
+            "x86_64-unknown-linux-gnu",
+            "prod-sha",
+            "src/app/cli/main.spl",
+            "auth-sha",
+            "product-entry")
+        receipt = driver_closure_attribution_add_source_v1(receipt, ClosureAttributionSourceV1(
+            module_name: "app.cli.main",
+            path: "src/app/cli/main.spl",
+            digest: "sha256_entry",
+            owner_category: "core-cli",
+            reason: ClosureAttributionReasonKindV1.Entry,
+            requirement: ClosureAttributionRequirementV1.Required,
+            origin: ClosureAttributionOriginV1.Authored
+        ))
+        receipt = driver_closure_attribution_add_edge_v1(receipt, ClosureAttributionEdgeV1(
+            from_module: "app.cli.main",
+            to_module: "app.cli.core_dispatch",
+            kind: ClosureAttributionReasonKindV1.ResolvedImport,
+            symbol: "dispatch",
+            span: "16:1",
+            condition: "default",
+            origin: ClosureAttributionOriginV1.Authored,
+            requirement: ClosureAttributionRequirementV1.Required
+        ))
+        receipt = driver_closure_attribution_add_edge_v1(receipt, ClosureAttributionEdgeV1(
+            from_module: "compiler.types.type_infer.core",
+            to_module: "type_infer_types",
+            kind: ClosureAttributionReasonKindV1.ConservativeUnresolved,
+            symbol: "type_infer_types",
+            span: "3:1",
+            condition: "default",
+            origin: ClosureAttributionOriginV1.Authored,
+            requirement: ClosureAttributionRequirementV1.Unknown
+        ))
+        receipt = driver_closure_attribution_with_counts_v1(
+            receipt,
+            ClosureSourceCountV1(value: 1),
+            ClosureSourceCountV1(value: 1))
+        val rendered = driver_closure_attribution_render_sdn_v1(receipt)
+        expect(rendered.is_ok()).to_equal(true)
+        val sdn = rendered.unwrap()
+        expect(sdn).to_contain("schema: \"" + CLOSURE_ATTRIBUTION_SCHEMA_V1 + "\"")
+        expect(sdn).to_contain("composition_id: \"core-host-v1\"")
+        expect(sdn).to_contain("profile: \"core-release\"")
+        expect(sdn).to_contain("entry: \"src/app/cli/main.spl\"")
+        expect(sdn).to_contain("kind: \"resolved_import\"")
+        expect(sdn).to_contain("kind: \"conservative_unresolved\"")
+        expect(sdn).to_contain("selected_source: 1")
+        expect(sdn).to_contain("compiled_or_restored_source: 1")
+        expect(sdn).to_contain("unknown_reason_count: 1")
+
+    it "records edges into the opt-in ledger only while explicitly active":
+        driver_closure_attribution_reset_v1()
+        driver_closure_attribution_ledger_begin_explicit_v1(
+            "src/app/cli/main.spl", "core-host-v1", "core-release", "x86_64-unknown-linux-gnu")
+        expect(driver_closure_attribution_ledger_active_v1()).to_equal(true)
+        driver_closure_attribution_ledger_record_resolved_v1(
+            "src/app/cli", "src/app/cli/main.spl", "app.cli.main",
+            ClosureAttributionReasonKindV1.ResolvedImport)
+        val sdn = driver_closure_attribution_ledger_take_sdn_v1()
+        expect(sdn).to_contain("schema: \"simple.core-closure-attribution/v1\"")
+        expect(sdn).to_contain("symbol: \"app.cli.main\"")
+        expect(driver_closure_attribution_ledger_active_v1()).to_equal(false)
+
+    it "rejects invalid schema or missing required metadata":
+        val bad = driver_closure_attribution_new_receipt_v1(
+            "rev", "", "core-release", "x86_64-unknown-linux-gnu",
+            "prod", "src/app/cli/main.spl", "auth", "product-entry")
+        expect(driver_closure_attribution_render_sdn_v1(bad).is_err()).to_equal(true)
+        expect(driver_closure_attribution_reason_text_v1(ClosureAttributionReasonKindV1.OptionalToolLeakage)).to_equal("optional_tool_leakage")
