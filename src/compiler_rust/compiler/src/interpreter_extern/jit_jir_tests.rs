@@ -2247,3 +2247,188 @@ fn sandbox_import_allow_list_admits_native_and_host_calls_and_refuses_unlisted()
     assert_eq!(v, 43);
     close_sandbox(host_sb);
 }
+
+#[test]
+fn i32_div_and_rem_signed_and_unsigned_operands_and_traps() {
+    let i32_bin = |op: u8| Func {
+        signature: 0,
+        locals: vec![TYPE_I32],
+        blocks: vec![block(vec![op3(op, 2, 0, 1)], ret(2))],
+    };
+    // Exercise operands produced inside the function (const + wrap + arithmetic + select)
+    // rather than only entry parameters.
+    let i32_local_div_rem = Func {
+        signature: 1, // () -> i32
+        locals: vec![TYPE_I32, TYPE_I32, TYPE_I32, TYPE_I32, TYPE_I64, TYPE_BOOL],
+        blocks: vec![block(
+            vec![
+                const_i64(4, 0xFFFF_FFFF_FFFF_FFFAu64 as i64), // -6
+                op2(OP_I32_WRAP_I64, 0, 4),
+                const_i32(1, 2),
+                op3(OP_DIV_S, 2, 0, 1), // -6 / 2 = -3
+                const_i32(0, -7),
+                const_bool(5, 0),
+                select_inst(1, 5, 1, 1),
+                op3(OP_REM_S, 3, 0, 1), // -7 % 2 = -1
+                op3(OP_ADD, 2, 2, 3),   // -4
+            ],
+            ret(2),
+        )],
+    };
+    let bytes = module(
+        &[(&[TYPE_I32, TYPE_I32], TYPE_I32), (&[], TYPE_I32)],
+        &[
+            i32_bin(OP_DIV_S),
+            i32_bin(OP_REM_S),
+            i32_bin(OP_DIV_U),
+            i32_bin(OP_REM_U),
+            i32_local_div_rem,
+        ],
+        None,
+    );
+
+    // Lowering explicitly sign-extends i32 div/rem operands (I32 -> I64) and
+    // zero-extends u32 div/rem operands (U32 -> U64) without altering block caps.
+    let decoded = decode_and_validate(&bytes, &JirLimits::HARD).expect("valid module");
+    let (mir, _) = lower_module(&decoded, 0);
+    for (index, function) in decoded.functions.iter().enumerate() {
+        assert_eq!(
+            lowered_block_count(function) as usize,
+            mir.functions[index].blocks.len(),
+            "function {index}"
+        );
+    }
+    for (idx, from_ty, to_ty, expected_op) in [
+        (0usize, TypeId::I32, TypeId::I64, BinOp::Div),
+        (1usize, TypeId::I32, TypeId::I64, BinOp::Mod),
+        (2usize, TypeId::U32, TypeId::U64, BinOp::Div),
+        (3usize, TypeId::U32, TypeId::U64, BinOp::Mod),
+    ] {
+        let mir_fn = &mir.functions[idx];
+        let widened_binop = mir_fn.blocks.iter().any(|b| {
+            let casts = b
+                .instructions
+                .iter()
+                .filter(|i| matches!(i, MirInst::Cast { from_ty: f, to_ty: t, .. } if *f == from_ty && *t == to_ty))
+                .count();
+            let has_op = b
+                .instructions
+                .iter()
+                .any(|i| matches!(i, MirInst::BinOp { op, .. } if *op == expected_op));
+            casts >= 2 && has_op
+        });
+        assert!(
+            widened_binop,
+            "function {idx} must widen ({from_ty:?} -> {to_ty:?}) before {expected_op:?}"
+        );
+    }
+
+    let desc = [TYPE_I32, TYPE_I32, TYPE_I32];
+    let check_handle = |handle: i64| {
+        assert_eq!(compile(handle, 1, &bytes), Ok(()));
+
+        // Signed division: all four sign quadrants + boundaries + traps
+        let div_s_cases: &[(i32, i32, (i64, i64))] = &[
+            (6, 2, (0, 3)),
+            (-6, 2, (0, -3)),
+            (6, -2, (0, -3)),
+            (-6, -2, (0, 3)),
+            (7, 2, (0, 3)),
+            (-7, 2, (0, -3)),
+            (7, -2, (0, -3)),
+            (-7, -2, (0, 3)),
+            (1, -2, (0, 0)),
+            (-1, 2, (0, 0)),
+            (0, -1, (0, 0)),
+            (i32::MAX, -1, (0, -i32::MAX as i64)),
+            (i32::MIN, 2, (0, (i32::MIN / 2) as i64)),
+            (i32::MIN, -2, (0, (i32::MIN / -2) as i64)),
+            (i32::MIN, 3, (0, (i32::MIN / 3) as i64)),
+            (i32::MIN, -3, (0, (i32::MIN / -3) as i64)),
+            (i32::MIN, -1, (TRAP_INT_OVERFLOW, 0)),
+            (0, 0, (TRAP_DIV_BY_ZERO, 0)),
+            (6, 0, (TRAP_DIV_BY_ZERO, 0)),
+            (-6, 0, (TRAP_DIV_BY_ZERO, 0)),
+            (i32::MIN, 0, (TRAP_DIV_BY_ZERO, 0)),
+        ];
+        for &(a, b, want) in div_s_cases {
+            assert_eq!(
+                call(handle, 1, 0, &desc, &[a as i64, b as i64]),
+                want,
+                "OP_DIV_S({a}i32, {b}i32)"
+            );
+            // Also verify raw 32-bit zero-extended i64 caller values marshal properly.
+            assert_eq!(
+                call(handle, 1, 0, &desc, &[i64::from(a as u32), i64::from(b as u32)]),
+                want,
+                "OP_DIV_S(raw u32 bits {a}i32, {b}i32)"
+            );
+        }
+
+        // Signed remainder: all four sign quadrants + -1 guard + traps
+        let rem_s_cases: &[(i32, i32, (i64, i64))] = &[
+            (7, 2, (0, 1)),
+            (-7, 2, (0, -1)),
+            (7, -2, (0, 1)),
+            (-7, -2, (0, -1)),
+            (6, 2, (0, 0)),
+            (-6, 2, (0, 0)),
+            (6, -2, (0, 0)),
+            (-6, -2, (0, 0)),
+            (1, -2, (0, 1)),
+            (-1, 2, (0, -1)),
+            (i32::MIN, -1, (0, 0)),
+            (7, -1, (0, 0)),
+            (-7, -1, (0, 0)),
+            (i32::MIN, 2, (0, 0)),
+            (i32::MIN, -2, (0, 0)),
+            (i32::MIN, 3, (0, (i32::MIN % 3) as i64)),
+            (i32::MIN, -3, (0, (i32::MIN % -3) as i64)),
+            (0, 0, (TRAP_DIV_BY_ZERO, 0)),
+            (7, 0, (TRAP_DIV_BY_ZERO, 0)),
+            (-7, 0, (TRAP_DIV_BY_ZERO, 0)),
+            (i32::MIN, 0, (TRAP_DIV_BY_ZERO, 0)),
+        ];
+        for &(a, b, want) in rem_s_cases {
+            assert_eq!(
+                call(handle, 1, 1, &desc, &[a as i64, b as i64]),
+                want,
+                "OP_REM_S({a}i32, {b}i32)"
+            );
+            assert_eq!(
+                call(handle, 1, 1, &desc, &[i64::from(a as u32), i64::from(b as u32)]),
+                want,
+                "OP_REM_S(raw u32 bits {a}i32, {b}i32)"
+            );
+        }
+
+        // Unsigned i32 division/remainder must still treat high-bit-set values as u32
+        for &(a, b) in &[(-6i32, 2i32), (-7, 2), (-1, -1), (i32::MIN, 2), (-7, -2)] {
+            let ua = a as u32;
+            let ub = b as u32;
+            assert_eq!(
+                call(handle, 1, 2, &desc, &[a as i64, b as i64]),
+                (0, ((ua / ub) as i32) as i64),
+                "OP_DIV_U({ua}u32, {ub}u32)"
+            );
+            assert_eq!(
+                call(handle, 1, 3, &desc, &[a as i64, b as i64]),
+                (0, ((ua % ub) as i32) as i64),
+                "OP_REM_U({ua}u32, {ub}u32)"
+            );
+        }
+        assert_eq!(call(handle, 1, 2, &desc, &[-6, 0]), (TRAP_DIV_BY_ZERO, 0));
+        assert_eq!(call(handle, 1, 3, &desc, &[-7, 0]), (TRAP_DIV_BY_ZERO, 0));
+
+        // Local ConstI32 / I32WrapI64 / Select operands
+        assert_eq!(call(handle, 1, 4, &[TYPE_I32], &[]), (0, -4));
+    };
+
+    let sandbox = new_sandbox_handle("");
+    check_handle(sandbox);
+    close_sandbox(sandbox);
+
+    let raw = new_handle();
+    check_handle(raw);
+    jit_native::cleanup_handle(raw);
+}
