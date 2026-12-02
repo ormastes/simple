@@ -9,6 +9,529 @@ Consumed by ui.browser.dom_bridge.
 # Attr
 # ============================================================================
 
+val ATTR_INLINE_CAP: i64 = 8
+
+val _ATTR_ID_BIT: u32 = 1u32
+val _ATTR_CLASS_BIT: u32 = 2u32
+val _ATTR_STYLE_BIT: u32 = 4u32
+val _ATTR_HIDDEN_BIT: u32 = 8u32
+val _ATTR_DISABLED_BIT: u32 = 16u32
+val _ATTR_CHECKED_BIT: u32 = 32u32
+val _ATTR_SELECTED_BIT: u32 = 64u32
+val _ATTR_OPEN_BIT: u32 = 128u32
+val _ATTR_ROLE_BIT: u32 = 256u32
+val _ATTR_TYPE_BIT: u32 = 512u32
+val _ATTR_NAME_BIT: u32 = 1024u32
+val _ATTR_HREF_BIT: u32 = 2048u32
+val _ATTR_SRC_BIT: u32 = 4096u32
+val _ATTR_VALUE_BIT: u32 = 8192u32
+val _ATTR_OVERFLOW_BIT: u32 = 32768u32
+
+val _ATTR_EXTRA_HIDDEN_EMPTY: u32 = 1u32
+val _ATTR_EXTRA_HIDDEN_SAME: u32 = 2u32
+val _ATTR_EXTRA_DISABLED_EMPTY: u32 = 4u32
+val _ATTR_EXTRA_DISABLED_SAME: u32 = 8u32
+val _ATTR_EXTRA_CHECKED_EMPTY: u32 = 16u32
+val _ATTR_EXTRA_CHECKED_SAME: u32 = 32u32
+val _ATTR_EXTRA_SELECTED_EMPTY: u32 = 64u32
+val _ATTR_EXTRA_SELECTED_SAME: u32 = 128u32
+val _ATTR_EXTRA_OPEN_EMPTY: u32 = 256u32
+val _ATTR_EXTRA_OPEN_SAME: u32 = 512u32
+
+fn _attr_store_bloom_bit(lower: text) -> u32:
+    var h: u32 = 5381u32
+    var i: i64 = 0
+    val n = lower.byte_len()
+    while i < n:
+        val b = lower.byte_at(i).to_u32()
+        h = ((h << 5) + h + b) & 65535u32
+        i = i + 1
+    val slot = (h ^ (h >> 4)) & 15u32
+    1u32 << (16u32 + slot)
+
+fn _attr_store_hot_bit(lower: text) -> u32:
+    if lower == "id": return _ATTR_ID_BIT
+    if lower == "class": return _ATTR_CLASS_BIT
+    if lower == "style": return _ATTR_STYLE_BIT
+    if lower == "hidden": return _ATTR_HIDDEN_BIT
+    if lower == "disabled": return _ATTR_DISABLED_BIT
+    if lower == "checked": return _ATTR_CHECKED_BIT
+    if lower == "selected": return _ATTR_SELECTED_BIT
+    if lower == "open": return _ATTR_OPEN_BIT
+    if lower == "role": return _ATTR_ROLE_BIT
+    if lower == "type": return _ATTR_TYPE_BIT
+    if lower == "name": return _ATTR_NAME_BIT
+    if lower == "href": return _ATTR_HREF_BIT
+    if lower == "src": return _ATTR_SRC_BIT
+    if lower == "value": return _ATTR_VALUE_BIT
+    0u32
+
+val _ATTR_FULL_ID: u32 = 131073u32
+val _ATTR_FULL_CLASS: u32 = 4194306u32
+val _ATTR_FULL_STYLE: u32 = 8388612u32
+val _ATTR_FULL_SRC: u32 = 2147487744u32
+val _ATTR_FULL_ROLE: u32 = 1048832u32
+val _ATTR_FULL_HREF: u32 = 1073743872u32
+val _ATTR_FULL_TYPE: u32 = 8389120u32
+val _ATTR_FULL_NAME: u32 = 263168u32
+val _ATTR_FULL_VALUE: u32 = 4202496u32
+val _ATTR_FULL_HIDDEN: u32 = 268435464u32
+val _ATTR_FULL_DISABLED: u32 = 1073741840u32
+val _ATTR_FULL_CHECKED: u32 = 67108896u32
+val _ATTR_FULL_SELECTED: u32 = 16777280u32
+val _ATTR_FULL_OPEN: u32 = 65664u32
+
+fn _attr_store_mask_bits(name: text) -> u32:
+    if name == "id": return _ATTR_FULL_ID
+    if name == "class": return _ATTR_FULL_CLASS
+    if name == "style": return _ATTR_FULL_STYLE
+    if name == "src": return _ATTR_FULL_SRC
+    if name == "role": return _ATTR_FULL_ROLE
+    if name == "href": return _ATTR_FULL_HREF
+    if name == "type": return _ATTR_FULL_TYPE
+    if name == "name": return _ATTR_FULL_NAME
+    if name == "value": return _ATTR_FULL_VALUE
+    if name == "hidden": return _ATTR_FULL_HIDDEN
+    if name == "disabled": return _ATTR_FULL_DISABLED
+    if name == "checked": return _ATTR_FULL_CHECKED
+    if name == "selected": return _ATTR_FULL_SELECTED
+    if name == "open": return _ATTR_FULL_OPEN
+    val lower = name.lower()
+    _attr_store_hot_bit(lower) | _attr_store_bloom_bit(lower)
+
+class AttrStore:
+    """Three-tier attribute storage: embedded Tier-1 hot slots + bitmask -> bounded Tier-2 parallel arrays -> Tier-3 Dict overflow."""
+    _mask: u32
+    _extra_mask: u32
+    _id: text
+    _class: text
+    _style: text
+    _src: text
+    _role: text
+    _href: text
+    _type: text
+    _name: text
+    _value: text
+    _keys: [text]
+    _vals: [text]
+    _overflow: Dict<text, text>
+
+impl AttrStore:
+    static fn empty() -> AttrStore:
+        AttrStore(
+            _mask: 0u32,
+            _extra_mask: 0u32,
+            _id: "",
+            _class: "",
+            _style: "",
+            _src: "",
+            _role: "",
+            _href: "",
+            _type: "",
+            _name: "",
+            _value: "",
+            _keys: [],
+            _vals: [],
+            _overflow: {}
+        )
+
+    fn get_opt(name: text) -> text?:
+        if self._mask == 0u32:
+            return None
+        if name == "id":
+            return if (self._mask & _ATTR_ID_BIT) != 0u32: Some(self._id) else: None
+        if name == "class":
+            return if (self._mask & _ATTR_CLASS_BIT) != 0u32: Some(self._class) else: None
+        if name == "style":
+            return if (self._mask & _ATTR_STYLE_BIT) != 0u32: Some(self._style) else: None
+        if name == "src":
+            return if (self._mask & _ATTR_SRC_BIT) != 0u32: Some(self._src) else: None
+        if name == "role":
+            return if (self._mask & _ATTR_ROLE_BIT) != 0u32: Some(self._role) else: None
+        if name == "href":
+            return if (self._mask & _ATTR_HREF_BIT) != 0u32: Some(self._href) else: None
+        if name == "type":
+            return if (self._mask & _ATTR_TYPE_BIT) != 0u32: Some(self._type) else: None
+        if name == "name":
+            return if (self._mask & _ATTR_NAME_BIT) != 0u32: Some(self._name) else: None
+        if name == "value":
+            return if (self._mask & _ATTR_VALUE_BIT) != 0u32: Some(self._value) else: None
+        if name == "hidden":
+            return self._get_bool("hidden", _ATTR_HIDDEN_BIT, _ATTR_EXTRA_HIDDEN_EMPTY, _ATTR_EXTRA_HIDDEN_SAME)
+        if name == "disabled":
+            return self._get_bool("disabled", _ATTR_DISABLED_BIT, _ATTR_EXTRA_DISABLED_EMPTY, _ATTR_EXTRA_DISABLED_SAME)
+        if name == "checked":
+            return self._get_bool("checked", _ATTR_CHECKED_BIT, _ATTR_EXTRA_CHECKED_EMPTY, _ATTR_EXTRA_CHECKED_SAME)
+        if name == "selected":
+            return self._get_bool("selected", _ATTR_SELECTED_BIT, _ATTR_EXTRA_SELECTED_EMPTY, _ATTR_EXTRA_SELECTED_SAME)
+        if name == "open":
+            return self._get_bool("open", _ATTR_OPEN_BIT, _ATTR_EXTRA_OPEN_EMPTY, _ATTR_EXTRA_OPEN_SAME)
+        val has_ov = (self._mask & _ATTR_OVERFLOW_BIT) != 0u32
+        if self._keys.len() == 0 and not has_ov:
+            return None
+        val b = _attr_store_bloom_bit(name.lower())
+        if (self._mask & b) == 0u32:
+            return None
+        var i = 0
+        while i < self._keys.len():
+            if self._keys[i] == name:
+                return Some(self._vals[i])
+            i = i + 1
+        if has_ov and self._overflow.len() > 0 and self._overflow.contains_key(name):
+            return Some(self._overflow[name])
+        None
+
+    fn get(name: text) -> text:
+        match self.get_opt(name):
+            case Some(v): v
+            case None: ""
+
+    # reason: AttrStore membership helper matches attrs_has boolean API
+    # @allow(primitive_api)
+    fn has(name: text) -> bool:
+        if self._mask == 0u32:
+            return false
+        if name == "id": return (self._mask & _ATTR_ID_BIT) != 0u32
+        if name == "class": return (self._mask & _ATTR_CLASS_BIT) != 0u32
+        if name == "style": return (self._mask & _ATTR_STYLE_BIT) != 0u32
+        if name == "src": return (self._mask & _ATTR_SRC_BIT) != 0u32
+        if name == "role": return (self._mask & _ATTR_ROLE_BIT) != 0u32
+        if name == "href": return (self._mask & _ATTR_HREF_BIT) != 0u32
+        if name == "type": return (self._mask & _ATTR_TYPE_BIT) != 0u32
+        if name == "name": return (self._mask & _ATTR_NAME_BIT) != 0u32
+        if name == "value": return (self._mask & _ATTR_VALUE_BIT) != 0u32
+        if name == "hidden": return (self._mask & _ATTR_HIDDEN_BIT) != 0u32
+        if name == "disabled": return (self._mask & _ATTR_DISABLED_BIT) != 0u32
+        if name == "checked": return (self._mask & _ATTR_CHECKED_BIT) != 0u32
+        if name == "selected": return (self._mask & _ATTR_SELECTED_BIT) != 0u32
+        if name == "open": return (self._mask & _ATTR_OPEN_BIT) != 0u32
+        val has_ov = (self._mask & _ATTR_OVERFLOW_BIT) != 0u32
+        if self._keys.len() == 0 and not has_ov:
+            return false
+        val b = _attr_store_bloom_bit(name.lower())
+        if (self._mask & b) == 0u32:
+            return false
+        var i = 0
+        while i < self._keys.len():
+            if self._keys[i] == name:
+                return true
+            i = i + 1
+        has_ov and self._overflow.len() > 0 and self._overflow.contains_key(name)
+
+    me _set_tier23(name: text, value: text):
+        if (self._mask & _ATTR_OVERFLOW_BIT) != 0u32 and self._overflow.len() > 0 and self._overflow.contains_key(name):
+            self._overflow[name] = value
+            return
+        var i = 0
+        while i < self._keys.len():
+            if self._keys[i] == name:
+                self._vals[i] = value
+                return
+            i = i + 1
+        if self._keys.len() < ATTR_INLINE_CAP:
+            self._keys.push(name)
+            self._vals.push(value)
+            return
+        self._mask = self._mask | _ATTR_OVERFLOW_BIT
+        self._overflow[name] = value
+
+    me _remove_tier23(name: text) -> bool:
+        var removed = false
+        if self._overflow.len() > 0 and self._overflow.contains_key(name):
+            self._overflow.remove(name)
+            removed = true
+        var idx = -1
+        var i = 0
+        while i < self._keys.len():
+            if self._keys[i] == name:
+                idx = i
+                break
+            i = i + 1
+        if idx >= 0:
+            removed = true
+            val klen = self._keys.len()
+            if klen == 1:
+                self._keys = []
+                self._vals = []
+            else:
+                var j = idx
+                while j + 1 < klen:
+                    self._keys[j] = self._keys[j + 1]
+                    self._vals[j] = self._vals[j + 1]
+                    j = j + 1
+                val _k = self._keys.pop()
+                val _v = self._vals.pop()
+        if self._keys.len() < ATTR_INLINE_CAP and self._overflow.len() > 0:
+            val room = ATTR_INLINE_CAP - self._keys.len()
+            var promote_keys: [text] = []
+            for k in self._overflow.keys():
+                promote_keys.push(k)
+                if promote_keys.len() >= room:
+                    break
+            var pi = 0
+            while pi < promote_keys.len():
+                val pk = promote_keys[pi]
+                self._keys.push(pk)
+                self._vals.push(self._overflow[pk])
+                self._overflow.remove(pk)
+                pi = pi + 1
+        removed
+
+    me _recompute_mask():
+        var m: u32 = 0u32
+        if (self._mask & _ATTR_ID_BIT) != 0u32: m = m | _ATTR_FULL_ID
+        if (self._mask & _ATTR_CLASS_BIT) != 0u32: m = m | _ATTR_FULL_CLASS
+        if (self._mask & _ATTR_STYLE_BIT) != 0u32: m = m | _ATTR_FULL_STYLE
+        if (self._mask & _ATTR_SRC_BIT) != 0u32: m = m | _ATTR_FULL_SRC
+        if (self._mask & _ATTR_ROLE_BIT) != 0u32: m = m | _ATTR_FULL_ROLE
+        if (self._mask & _ATTR_HREF_BIT) != 0u32: m = m | _ATTR_FULL_HREF
+        if (self._mask & _ATTR_TYPE_BIT) != 0u32: m = m | _ATTR_FULL_TYPE
+        if (self._mask & _ATTR_NAME_BIT) != 0u32: m = m | _ATTR_FULL_NAME
+        if (self._mask & _ATTR_VALUE_BIT) != 0u32: m = m | _ATTR_FULL_VALUE
+        if (self._extra_mask & (_ATTR_EXTRA_HIDDEN_EMPTY | _ATTR_EXTRA_HIDDEN_SAME)) != 0u32: m = m | _ATTR_FULL_HIDDEN
+        if (self._extra_mask & (_ATTR_EXTRA_DISABLED_EMPTY | _ATTR_EXTRA_DISABLED_SAME)) != 0u32: m = m | _ATTR_FULL_DISABLED
+        if (self._extra_mask & (_ATTR_EXTRA_CHECKED_EMPTY | _ATTR_EXTRA_CHECKED_SAME)) != 0u32: m = m | _ATTR_FULL_CHECKED
+        if (self._extra_mask & (_ATTR_EXTRA_SELECTED_EMPTY | _ATTR_EXTRA_SELECTED_SAME)) != 0u32: m = m | _ATTR_FULL_SELECTED
+        if (self._extra_mask & (_ATTR_EXTRA_OPEN_EMPTY | _ATTR_EXTRA_OPEN_SAME)) != 0u32: m = m | _ATTR_FULL_OPEN
+        var i = 0
+        while i < self._keys.len():
+            m = m | _attr_store_mask_bits(self._keys[i])
+            i = i + 1
+        if self._overflow.len() > 0:
+            m = m | _ATTR_OVERFLOW_BIT
+            for k in self._overflow.keys():
+                m = m | _attr_store_mask_bits(k)
+        self._mask = m
+
+    fn _get_bool(name: text, pbit: u32, ebit: u32, sbit: u32) -> text?:
+        if (self._mask & pbit) == 0u32:
+            return None
+        val code = self._extra_mask & (ebit | sbit)
+        if code == ebit:
+            return Some("")
+        if code == sbit:
+            return Some(name)
+        if code == (ebit | sbit):
+            return Some("true")
+        val has_ov = (self._mask & _ATTR_OVERFLOW_BIT) != 0u32
+        var i = 0
+        while i < self._keys.len():
+            if self._keys[i] == name:
+                return Some(self._vals[i])
+            i = i + 1
+        if has_ov and self._overflow.len() > 0 and self._overflow.contains_key(name):
+            return Some(self._overflow[name])
+        None
+
+    me _set_bool(name: text, value: text, full_m: u32, pbit: u32, ebit: u32, sbit: u32):
+        val was_custom = (self._mask & pbit) != 0u32 and (self._extra_mask & (ebit | sbit)) == 0u32
+        self._mask = self._mask | full_m
+        val mask_bits = ebit | sbit
+        if value == "":
+            self._extra_mask = (self._extra_mask & ~mask_bits) | ebit
+            if was_custom:
+                val _ = self._remove_tier23(name)
+            return
+        if value == name:
+            self._extra_mask = (self._extra_mask & ~mask_bits) | sbit
+            if was_custom:
+                val _ = self._remove_tier23(name)
+            return
+        if value == "true":
+            self._extra_mask = self._extra_mask | mask_bits
+            if was_custom:
+                val _ = self._remove_tier23(name)
+            return
+        self._extra_mask = self._extra_mask & ~mask_bits
+        self._set_tier23(name, value)
+
+    me _remove_bool(name: text, pbit: u32, ebit: u32, sbit: u32):
+        val was_inline = (self._extra_mask & (ebit | sbit)) != 0u32
+        self._extra_mask = self._extra_mask & ~(ebit | sbit)
+        if not was_inline and (self._mask & pbit) != 0u32:
+            val _ = self._remove_tier23(name)
+        if (self._mask & pbit) != 0u32:
+            self._mask = self._mask ^ pbit
+
+    me set(name: text, value: text):
+        if name == "id":
+            self._mask = self._mask | _ATTR_FULL_ID
+            self._id = value
+            return
+        if name == "class":
+            self._mask = self._mask | _ATTR_FULL_CLASS
+            self._class = value
+            return
+        if name == "style":
+            self._mask = self._mask | _ATTR_FULL_STYLE
+            self._style = value
+            return
+        if name == "src":
+            self._mask = self._mask | _ATTR_FULL_SRC
+            self._src = value
+            return
+        if name == "role":
+            self._mask = self._mask | _ATTR_FULL_ROLE
+            self._role = value
+            return
+        if name == "href":
+            self._mask = self._mask | _ATTR_FULL_HREF
+            self._href = value
+            return
+        if name == "type":
+            self._mask = self._mask | _ATTR_FULL_TYPE
+            self._type = value
+            return
+        if name == "name":
+            self._mask = self._mask | _ATTR_FULL_NAME
+            self._name = value
+            return
+        if name == "value":
+            self._mask = self._mask | _ATTR_FULL_VALUE
+            self._value = value
+            return
+        if name == "hidden":
+            self._set_bool(name, value, _ATTR_FULL_HIDDEN, _ATTR_HIDDEN_BIT, _ATTR_EXTRA_HIDDEN_EMPTY, _ATTR_EXTRA_HIDDEN_SAME)
+            return
+        if name == "disabled":
+            self._set_bool(name, value, _ATTR_FULL_DISABLED, _ATTR_DISABLED_BIT, _ATTR_EXTRA_DISABLED_EMPTY, _ATTR_EXTRA_DISABLED_SAME)
+            return
+        if name == "checked":
+            self._set_bool(name, value, _ATTR_FULL_CHECKED, _ATTR_CHECKED_BIT, _ATTR_EXTRA_CHECKED_EMPTY, _ATTR_EXTRA_CHECKED_SAME)
+            return
+        if name == "selected":
+            self._set_bool(name, value, _ATTR_FULL_SELECTED, _ATTR_SELECTED_BIT, _ATTR_EXTRA_SELECTED_EMPTY, _ATTR_EXTRA_SELECTED_SAME)
+            return
+        if name == "open":
+            self._set_bool(name, value, _ATTR_FULL_OPEN, _ATTR_OPEN_BIT, _ATTR_EXTRA_OPEN_EMPTY, _ATTR_EXTRA_OPEN_SAME)
+            return
+        self._mask = self._mask | _attr_store_mask_bits(name)
+        self._set_tier23(name, value)
+
+    me remove(name: text):
+        if self._mask == 0u32:
+            return
+        if name == "id":
+            if (self._mask & _ATTR_ID_BIT) == 0u32: return
+            self._id = ""
+            self._mask = self._mask ^ _ATTR_ID_BIT
+        elif name == "class":
+            if (self._mask & _ATTR_CLASS_BIT) == 0u32: return
+            self._class = ""
+            self._mask = self._mask ^ _ATTR_CLASS_BIT
+        elif name == "style":
+            if (self._mask & _ATTR_STYLE_BIT) == 0u32: return
+            self._style = ""
+            self._mask = self._mask ^ _ATTR_STYLE_BIT
+        elif name == "src":
+            if (self._mask & _ATTR_SRC_BIT) == 0u32: return
+            self._src = ""
+            self._mask = self._mask ^ _ATTR_SRC_BIT
+        elif name == "role":
+            if (self._mask & _ATTR_ROLE_BIT) == 0u32: return
+            self._role = ""
+            self._mask = self._mask ^ _ATTR_ROLE_BIT
+        elif name == "href":
+            if (self._mask & _ATTR_HREF_BIT) == 0u32: return
+            self._href = ""
+            self._mask = self._mask ^ _ATTR_HREF_BIT
+        elif name == "type":
+            if (self._mask & _ATTR_TYPE_BIT) == 0u32: return
+            self._type = ""
+            self._mask = self._mask ^ _ATTR_TYPE_BIT
+        elif name == "name":
+            if (self._mask & _ATTR_NAME_BIT) == 0u32: return
+            self._name = ""
+            self._mask = self._mask ^ _ATTR_NAME_BIT
+        elif name == "value":
+            if (self._mask & _ATTR_VALUE_BIT) == 0u32: return
+            self._value = ""
+            self._mask = self._mask ^ _ATTR_VALUE_BIT
+        elif name == "hidden":
+            if (self._mask & _ATTR_HIDDEN_BIT) == 0u32: return
+            self._remove_bool(name, _ATTR_HIDDEN_BIT, _ATTR_EXTRA_HIDDEN_EMPTY, _ATTR_EXTRA_HIDDEN_SAME)
+        elif name == "disabled":
+            if (self._mask & _ATTR_DISABLED_BIT) == 0u32: return
+            self._remove_bool(name, _ATTR_DISABLED_BIT, _ATTR_EXTRA_DISABLED_EMPTY, _ATTR_EXTRA_DISABLED_SAME)
+        elif name == "checked":
+            if (self._mask & _ATTR_CHECKED_BIT) == 0u32: return
+            self._remove_bool(name, _ATTR_CHECKED_BIT, _ATTR_EXTRA_CHECKED_EMPTY, _ATTR_EXTRA_CHECKED_SAME)
+        elif name == "selected":
+            if (self._mask & _ATTR_SELECTED_BIT) == 0u32: return
+            self._remove_bool(name, _ATTR_SELECTED_BIT, _ATTR_EXTRA_SELECTED_EMPTY, _ATTR_EXTRA_SELECTED_SAME)
+        elif name == "open":
+            if (self._mask & _ATTR_OPEN_BIT) == 0u32: return
+            self._remove_bool(name, _ATTR_OPEN_BIT, _ATTR_EXTRA_OPEN_EMPTY, _ATTR_EXTRA_OPEN_SAME)
+        else:
+            if not self._remove_tier23(name):
+                return
+        self._recompute_mask()
+
+    fn names() -> [text]:
+        var out: [text] = []
+        if (self._mask & _ATTR_ID_BIT) != 0u32: out.push("id")
+        if (self._mask & _ATTR_CLASS_BIT) != 0u32: out.push("class")
+        if (self._mask & _ATTR_STYLE_BIT) != 0u32: out.push("style")
+        if (self._mask & _ATTR_SRC_BIT) != 0u32: out.push("src")
+        if (self._mask & _ATTR_ROLE_BIT) != 0u32: out.push("role")
+        if (self._mask & _ATTR_HREF_BIT) != 0u32: out.push("href")
+        if (self._mask & _ATTR_TYPE_BIT) != 0u32: out.push("type")
+        if (self._mask & _ATTR_NAME_BIT) != 0u32: out.push("name")
+        if (self._mask & _ATTR_VALUE_BIT) != 0u32: out.push("value")
+        if (self._extra_mask & (_ATTR_EXTRA_HIDDEN_EMPTY | _ATTR_EXTRA_HIDDEN_SAME)) != 0u32: out.push("hidden")
+        if (self._extra_mask & (_ATTR_EXTRA_DISABLED_EMPTY | _ATTR_EXTRA_DISABLED_SAME)) != 0u32: out.push("disabled")
+        if (self._extra_mask & (_ATTR_EXTRA_CHECKED_EMPTY | _ATTR_EXTRA_CHECKED_SAME)) != 0u32: out.push("checked")
+        if (self._extra_mask & (_ATTR_EXTRA_SELECTED_EMPTY | _ATTR_EXTRA_SELECTED_SAME)) != 0u32: out.push("selected")
+        if (self._extra_mask & (_ATTR_EXTRA_OPEN_EMPTY | _ATTR_EXTRA_OPEN_SAME)) != 0u32: out.push("open")
+        var i = 0
+        while i < self._keys.len():
+            out.push(self._keys[i])
+            i = i + 1
+        if self._overflow.len() > 0:
+            for k in self._overflow.keys():
+                out.push(k)
+        out
+
+    # reason: AttrStore count helper matches collection len contract
+    # @allow(primitive_api)
+    fn len() -> i64:
+        var count: i64 = 0
+        if (self._mask & _ATTR_ID_BIT) != 0u32: count = count + 1
+        if (self._mask & _ATTR_CLASS_BIT) != 0u32: count = count + 1
+        if (self._mask & _ATTR_STYLE_BIT) != 0u32: count = count + 1
+        if (self._mask & _ATTR_SRC_BIT) != 0u32: count = count + 1
+        if (self._mask & _ATTR_ROLE_BIT) != 0u32: count = count + 1
+        if (self._mask & _ATTR_HREF_BIT) != 0u32: count = count + 1
+        if (self._mask & _ATTR_TYPE_BIT) != 0u32: count = count + 1
+        if (self._mask & _ATTR_NAME_BIT) != 0u32: count = count + 1
+        if (self._mask & _ATTR_VALUE_BIT) != 0u32: count = count + 1
+        if (self._extra_mask & (_ATTR_EXTRA_HIDDEN_EMPTY | _ATTR_EXTRA_HIDDEN_SAME)) != 0u32: count = count + 1
+        if (self._extra_mask & (_ATTR_EXTRA_DISABLED_EMPTY | _ATTR_EXTRA_DISABLED_SAME)) != 0u32: count = count + 1
+        if (self._extra_mask & (_ATTR_EXTRA_CHECKED_EMPTY | _ATTR_EXTRA_CHECKED_SAME)) != 0u32: count = count + 1
+        if (self._extra_mask & (_ATTR_EXTRA_SELECTED_EMPTY | _ATTR_EXTRA_SELECTED_SAME)) != 0u32: count = count + 1
+        if (self._extra_mask & (_ATTR_EXTRA_OPEN_EMPTY | _ATTR_EXTRA_OPEN_SAME)) != 0u32: count = count + 1
+        count + self._keys.len().to_i64() + self._overflow.len().to_i64()
+
+    fn to_attr_list() -> [Attr]:
+        val all_names = self.names()
+        var out: [Attr] = []
+        var i = 0
+        while i < all_names.len():
+            val k = all_names[i]
+            out.push(Attr(name: k, value: self.get(k)))
+            i = i + 1
+        out
+
+    fn to_dict() -> Dict<text, text>:
+        var d: Dict<text, text> = {}
+        val all_names = self.names()
+        var i = 0
+        while i < all_names.len():
+            val k = all_names[i]
+            d[k] = self.get(k)
+            i = i + 1
+        d
+
 struct Attr:
     """A single HTML attribute: name + value."""
     name: text
@@ -38,26 +561,31 @@ fn attrs_has(attrs: [Attr], name: text) -> bool:
 
 fn attrs_set(attrs: [Attr], name: text, value: text) -> [Attr]:
     """Set an attribute by name, inserting if absent, updating if present."""
-    var result: [Attr] = []
-    var found = false
+    var result = attrs
     var i = 0
-    while i < attrs.len():
-        if attrs[i].name == name:
-            result.push(Attr(name: name, value: value))
-            found = true
-        else:
-            result.push(attrs[i])
+    while i < result.len():
+        if result[i].name == name:
+            result[i] = Attr(name: name, value: value)
+            return result
         i = i + 1
-    if not found:
-        result.push(Attr(name: name, value: value))
+    result.push(Attr(name: name, value: value))
     result
 
 fn attrs_remove(attrs: [Attr], name: text) -> [Attr]:
     """Remove an attribute by name."""
-    var result: [Attr] = []
+    var idx = -1
     var i = 0
     while i < attrs.len():
-        if attrs[i].name != name:
-            result.push(attrs[i])
+        if attrs[i].name == name:
+            idx = i
+            break
         i = i + 1
+    if idx < 0:
+        return attrs
+    var result = attrs
+    var j = idx
+    while j + 1 < result.len():
+        result[j] = result[j + 1]
+        j = j + 1
+    val _ = result.pop()
     result
