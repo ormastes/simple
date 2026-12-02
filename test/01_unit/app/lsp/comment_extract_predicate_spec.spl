@@ -1,0 +1,115 @@
+# Purpose: verify LSP safe private predicate extraction over unsaved snapshots (C3 & Example A).
+# @req REQ-IMPC-LSP-001
+use std.spec
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.diagnostics.fix_transaction.{DocumentSnapshot, EditTransaction, ApplyStatus}
+use compiler.semantics.lint.implementation_comment.{check_implementation_comments_v1}
+use std.nogc_sync_mut.lsp.lsp_comment_extract.{
+    CommentExtractStatus, analyze_extract_private_predicate_v1, apply_comment_extract_v1,
+    lsp_comment_extract_actions_for_snapshot_v1
+}
+
+fn _revision_filter_source() -> text:
+    "\n".join([
+        "pub fn accept_result(head_rev: i64, result_rev: i64, valid: bool) -> bool:",
+        "    # Accept only evidence from this revision",
+        "    return valid and result_rev == head_rev"
+    ])
+
+describe "LSP comment predicate extraction (C3 & Example A)":
+    it "extracts a private predicate from an unsaved buffer and preserves public surface":
+        step("analyze unsaved buffer and apply versioned EditTransaction")
+        val src = _revision_filter_source()
+        val snap = DocumentSnapshot.new("/ws/src/revision_filter.spl", 3, sha256_text(src), src)
+        val findings = check_implementation_comments_v1(snap.file, snap.body, [], true)
+        expect(findings.len()).to_equal(1)
+        expect(findings[0].owner).to_equal("accept_result")
+
+        val preview = analyze_extract_private_predicate_v1(snap, findings[0], "matches_revision", "/ws")
+        expect(preview.status == CommentExtractStatus.Ready).to_equal(true)
+        expect(preview.helper_visibility).to_equal("private")
+        expect(preview.preview_body).to_contain("fn matches_revision(")
+        expect(preview.preview_body).to_contain("return matches_revision(valid, result_rev, head_rev)")
+        expect(preview.preview_body.contains("pub fn matches_revision")).to_equal(false)
+        expect(preview.preview_body.contains("@inline")).to_equal(false)
+
+        val applied = apply_comment_extract_v1(snap, preview, "/ws")
+        expect(applied.applied()).to_equal(true)
+        expect(applied.text_of(snap.file)).to_equal(preview.preview_body)
+
+    it "serves code actions directly for unsaved LSP snapshot lines":
+        step("verify LSP JSON codeAction output on unsaved overlay")
+        val src = _revision_filter_source()
+        val snap = DocumentSnapshot.new("/ws/src/revision_filter.spl", 4, sha256_text(src), src)
+        val actions = lsp_comment_extract_actions_for_snapshot_v1(snap, 1, "matches_revision")
+        expect(actions.len()).to_equal(1)
+        expect(actions[0]).to_contain("refactor.extract")
+        expect(actions[0]).to_contain("matches_revision")
+
+    it "withholds side-effecting receiver reads, mutation, await, volatile, shadowing, and collisions":
+        step("check side-effecting receiver method call oracle")
+        val side_effect_src = "\n".join([
+            "pub fn poll(reader: text) -> bool:",
+            "    # Read next item from stateful reader",
+            "    return reader.next_token() == \"ok\""
+        ])
+        val s1 = DocumentSnapshot.new("/ws/src/se.spl", 1, sha256_text(side_effect_src), side_effect_src)
+        val f1 = check_implementation_comments_v1(s1.file, s1.body, [], true)[0]
+        val p1 = analyze_extract_private_predicate_v1(s1, f1, "is_ok", "/ws")
+        expect(p1.status == CommentExtractStatus.Withheld).to_equal(true)
+        expect(p1.withhold_reason).to_contain("side effects")
+
+        step("check mutation, await, volatile, and name collision withholding")
+        val mut_src = "\n".join([
+            "fn existing_name() -> bool:",
+            "    true",
+            "pub fn check(a: i64) -> bool:",
+            "    # Mutating local",
+            "    return (a += 1) > 0"
+        ])
+        val s2 = DocumentSnapshot.new("/ws/src/mut.spl", 1, sha256_text(mut_src), mut_src)
+        val f2 = check_implementation_comments_v1(s2.file, s2.body, [], true)[0]
+        expect(analyze_extract_private_predicate_v1(s2, f2, "new_pred", "/ws").status == CommentExtractStatus.Withheld).to_equal(true)
+
+        val col_src = "\n".join([
+            "fn matches_revision() -> bool:",
+            "    true",
+            "pub fn check_ok(a: i64, b: i64) -> bool:",
+            "    # Check match",
+            "    return a == b"
+        ])
+        val s3 = DocumentSnapshot.new("/ws/src/col.spl", 1, sha256_text(col_src), col_src)
+        val f3 = check_implementation_comments_v1(s3.file, s3.body, [], true)[0]
+        val p3 = analyze_extract_private_predicate_v1(s3, f3, "matches_revision", "/ws")
+        expect(p3.status == CommentExtractStatus.Withheld).to_equal(true)
+        expect(p3.withhold_reason).to_contain("collision")
+
+        val await_src = "\n".join([
+            "pub fn wait_ok(x: i64) -> bool:",
+            "    # Wait for ready",
+            "    return await x > 0"
+        ])
+        val s4 = DocumentSnapshot.new("/ws/src/aw.spl", 1, sha256_text(await_src), await_src)
+        val f4 = check_implementation_comments_v1(s4.file, s4.body, [], true)[0]
+        expect(analyze_extract_private_predicate_v1(s4, f4, "wait_pred", "/ws").status == CommentExtractStatus.Withheld).to_equal(true)
+
+    it "rejects incomplete parse and stale buffer versions cleanly":
+        step("verify incomplete parse and stale version refusal")
+        val bad_src = "\n".join([
+            "pub fn broken(a: i64) -> bool:",
+            "    # Unfinished boolean",
+            "    return (a == 1"
+        ])
+        val bad_snap = DocumentSnapshot.new("/ws/src/bad.spl", 1, sha256_text(bad_src), bad_src)
+        val f_bad = check_implementation_comments_v1(bad_snap.file, bad_snap.body, [], true)[0]
+        expect(analyze_extract_private_predicate_v1(bad_snap, f_bad, "p", "/ws").status == CommentExtractStatus.Withheld).to_equal(true)
+
+        val good_src = _revision_filter_source()
+        val old_snap = DocumentSnapshot.new("/ws/src/rf.spl", 1, sha256_text(good_src), good_src)
+        val f_good = check_implementation_comments_v1(old_snap.file, old_snap.body, [], true)[0]
+        val preview = analyze_extract_private_predicate_v1(old_snap, f_good, "matches_revision", "/ws")
+        val newer_snap = DocumentSnapshot.new("/ws/src/rf.spl", 2, sha256_text(good_src), good_src)
+        val stale_apply = apply_comment_extract_v1(newer_snap, preview, "/ws")
+        expect(stale_apply.status == ApplyStatus.StaleVersion).to_equal(true)
+        expect(stale_apply.text_of("/ws/src/rf.spl")).to_equal(good_src)

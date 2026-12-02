@@ -1,0 +1,89 @@
+# Purpose: verify Caret/SPipe finish review finding history, cosmetic preservation, reopen, and prose-only credit rules (C4).
+# @req REQ-CARET-FINISH-001
+use std.spec
+use std.spec.step
+use std.common.crypto.sha256.{sha256_text}
+use std.common.diagnostics.comment_finding_history_v1.{
+    FindingDispositionV1, encode_finding_history_sdn_v1, decode_finding_history_sdn_v1
+}
+use compiler.semantics.lint.implementation_comment.{check_implementation_comments_v1}
+use app.llm_caret.finish_review_v1.{CaretFinishSessionV1}
+
+describe "Comment finish review & finding history (C4)":
+    it "preserves decisions on cosmetic movement, reopens on semantic change, and prevents duplicate finish counts":
+        step("record initial retention with erratum link")
+        val src_v1 = "\n".join([
+            "pub fn write_mmio_reg(addr: i64) -> i64:",
+            "    # Hardware erratum 42: barrier required before status read",
+            "    addr + 1"
+        ])
+        val f1 = check_implementation_comments_v1("src/hw.spl", src_v1, [], true)[0]
+        var session = CaretFinishSessionV1.new()
+        val (s1, sum1) = session.collect_once_at_finish("src/hw.spl", src_v1, [])
+        expect(sum1.outstanding_findings.len()).to_equal(1)
+        expect(sum1.duplicate_finish_ignored).to_equal(false)
+
+        session = s1.apply_disposition(
+            "src/hw.spl", f1, FindingDispositionV1.RetainRationale,
+            sum1.snapshot_digest, "ERRATUM-42", "diff-1", "attempt-1"
+        )
+        expect(session.history.structural_fix_count()).to_equal(0)
+
+        step("duplicate finish event on identical snapshot is idempotent")
+        val (s_dup, sum_dup) = session.collect_once_at_finish("src/hw.spl", src_v1, [])
+        expect(sum_dup.duplicate_finish_ignored).to_equal(true)
+        expect(s_dup.history.record_count()).to_equal(1)
+
+        step("cosmetic line movement preserves prior rationale retention")
+        val src_moved = "\n\n" + src_v1
+        val (s2, sum2) = s_dup.collect_once_at_finish("src/hw.spl", src_moved, [])
+        expect(sum2.preserved_owners).to_equal(["write_mmio_reg"])
+        expect(sum2.reopened_owners.len()).to_equal(0)
+        expect(s2.history.records[0].reopened_count).to_equal(0)
+
+        step("semantic code change reopens the finding")
+        val src_sem = "\n".join([
+            "pub fn write_mmio_reg(addr: i64) -> i64:",
+            "    # Hardware erratum 42: barrier required before status read",
+            "    addr + 2"
+        ])
+        val (s3, sum3) = s2.collect_once_at_finish("src/hw.spl", src_sem, [])
+        expect(sum3.reopened_owners).to_equal(["write_mmio_reg"])
+        expect(s3.history.records[0].reopened_count).to_equal(1)
+        expect(s3.history.records[0].is_open).to_equal(true)
+
+    it "earns zero structural-fix credit for comment-only deletion and roundtrips SDN history":
+        step("verify prose-only cleanup yields 0 structural credit while refactor yields 1")
+        val before = "\n".join([
+            "pub fn check(a: i64, b: i64) -> bool:",
+            "    # Compare revision",
+            "    return a == b"
+        ])
+        val after_prose = "\n".join([
+            "pub fn check(a: i64, b: i64) -> bool:",
+            "    return a == b"
+        ])
+        val finding = check_implementation_comments_v1("src/a.spl", before, [], true)[0]
+        var session = CaretFinishSessionV1.new()
+        session = session.classify_comment_only_deletion("src/a.spl", finding, before, after_prose, sha256_text(after_prose))
+        expect(session.history.prose_cleanup_count()).to_equal(1)
+        expect(session.history.structural_fix_count()).to_equal(0)
+
+        val src_b = "\n".join([
+            "pub fn check2(a: i64, b: i64) -> bool:",
+            "    # Compare ids",
+            "    return a == b"
+        ])
+        val finding_b = check_implementation_comments_v1("src/b.spl", src_b, [], true)[0]
+        session = session.apply_disposition(
+            "src/b.spl", finding_b, FindingDispositionV1.Refactor,
+            sha256_text(src_b), "", "diff-2", "attempt-2"
+        )
+        expect(session.history.structural_fix_count()).to_equal(1)
+
+        val encoded = encode_finding_history_sdn_v1(session.history)
+        expect(encoded).to_contain("simple.comment.finding-history/v1")
+        val decoded = decode_finding_history_sdn_v1(encoded)
+        expect(decoded.is_ok()).to_equal(true)
+        expect(decoded.unwrap().structural_fix_count()).to_equal(1)
+        expect(decoded.unwrap().prose_cleanup_count()).to_equal(1)
