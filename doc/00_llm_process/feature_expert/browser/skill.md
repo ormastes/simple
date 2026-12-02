@@ -685,15 +685,15 @@ Simple-script timers (`SimpleScriptExecutor.tick`). rAF stays in the frame path.
 `advance_time(ms)` no longer jumps straight to the target. It steps through every timer
 deadline (`_next_timer_step_ms`: JS tasks that are not `is_animation_frame`, plus
 `SimpleScriptExecutor.next_timer_due_ms`), so an interval fires once per period across a single
-jump. It runs at most `BROWSER_PUMP_MAX_STEPS` = 256 steps per call, then one final turn at
-the target. rAF deadlines are excluded from stepping, so a self-rescheduling rAF fires at
+jump. It runs at most `BROWSER_PUMP_MAX_STEPS` = 256 steps per call. At the cap the turn ends: the clock moves to the target but no catch-all drain runs, so remaining due timers stay due and the next call drains them in deadline order, each overdue interval once (WEB-PUMP-005/006). Pending JS DOM edits are published once per turn, and before a Simple callback only when it is not timer-only (`_simple_callback_is_dom_independent`, WEB-PUMP-007/008). Known gap: the catch-up drain runs all JS timers before all Simple timers (todo 799).
+rAF deadlines are excluded from stepping, so a self-rescheduling rAF fires at
 most once per call. `EventLoop.next_timer_due_micros` is the timer-only deadline;
 `next_due_micros` still includes the rAF deadline. Deliberately NOT routed through the pump:
 `_flush_runtime_side_effects` in `browser_session.spl`. It runs inside `eval_script`, and
 running Simple callbacks or a real clock there would fire timers in the middle of an eval.
 Trap: a Simple `body_text` callback resets the document and kills a running interval, so
 specs observe Simple timers through `title`. Spec: `browser_session_async_spec.spl`
-WEB-PUMP-001..004.
+WEB-PUMP-001..008.
 
 ## GUI effects suite and script-originated dispatch (2026-12-01, lane work/js-gui-effects-20261201)
 

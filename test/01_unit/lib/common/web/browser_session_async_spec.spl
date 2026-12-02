@@ -922,6 +922,14 @@ describe "BrowserSession async fetch":
             nil:
                 fail("Expected a pending stylesheet request after linking an unregistered stylesheet")
 
+fn _pump_eval_text(session: BrowserSession, source: text) -> text:
+    match session.eval_script(source):
+        Ok(v):
+            match v:
+                JsValue.String(t): t
+                _: "<non-string>"
+        Err(e): "<err {e}>"
+
 describe "BrowserSession script turn pump":
     it "runs one turn in order: JS timer, its microtasks, then Simple timers":
         # @req WEB-PUMP-001
@@ -964,3 +972,59 @@ describe "BrowserSession script turn pump":
         expect(session.open_html("https://example.com/pump-raf.html", html).is_ok()).to_equal(true)
         val _ = session.advance_time(1000)
         expect(session.current_title).to_equal("f1")
+
+    it "keeps due timers past the 256-step cap due, in order, for the next turn":
+        # @req WEB-PUMP-005
+        step("a 1 ms interval spends the step budget; one-shots at 300/301/900 stay due")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>window.tr = ''; window.a = 0; setInterval(function(){ window.a = window.a + 1; }, 1); setTimeout(function(){ window.tr = window.tr + 'A'; }, 300); setTimeout(function(){ window.tr = window.tr + 'B'; }, 301); setTimeout(function(){ window.tr = window.tr + 'C'; }, 900);</script></body></html>"
+        expect(session.open_html("https://example.com/pump-cap.html", html).is_ok()).to_equal(true)
+        val _t1 = session.advance_time(1000)
+        expect(_pump_eval_text(session, "window.tr")).to_equal("")
+        expect(_pump_eval_text(session, "String(window.a)")).to_equal("256")
+        expect(session.monotonic_time_ms).to_equal(1000)
+        step("the next turn runs them in deadline order; the interval fires once for the backlog")
+        val _t2 = session.advance_time(1000)
+        expect(_pump_eval_text(session, "window.tr")).to_equal("ABC")
+        expect(_pump_eval_text(session, "String(window.a)")).to_equal("257")
+        step("a third turn runs nothing extra")
+        val t3 = session.advance_time(1000)
+        expect(t3).to_equal(0)
+        expect(_pump_eval_text(session, "window.tr")).to_equal("ABC")
+        expect(_pump_eval_text(session, "String(window.a)")).to_equal("257")
+
+    it "ends a capped turn when a self-rescheduling timer spends the budget":
+        # @req WEB-PUMP-006
+        step("no busy loop: the capped turn returns after 256 steps and the next turn runs one more")
+        var session = BrowserSession.new()
+        val html = "<html><body><script>window.z = 0; function again(){ window.z = window.z + 1; setTimeout(again, 1); } setTimeout(again, 1);</script></body></html>"
+        expect(session.open_html("https://example.com/pump-chain.html", html).is_ok()).to_equal(true)
+        val first = session.advance_time(1000)
+        expect(first).to_equal(256)
+        expect(_pump_eval_text(session, "String(window.z)")).to_equal("256")
+        val second = session.advance_time(1000)
+        expect(second).to_equal(1)
+        expect(_pump_eval_text(session, "String(window.z)")).to_equal("257")
+
+    it "publishes once per turn when JS and Simple intervals share a jump":
+        # @req WEB-PUMP-007
+        step("a Simple callback that only schedules timers does not force a per-step DOM publish")
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='o'>0</div><script>var n = 0; setInterval(function(){ n = n + 1; document.getElementById('o').textContent = 'n' + n; }, 10);</script><script type='text/simple'>callback 1|cancel_timer 99\ninterval 1 10</script></body></html>"
+        expect(session.open_html("https://example.com/pump-publish.html", html).is_ok()).to_equal(true)
+        val rev_before = session.dom_revision
+        val ran = session.advance_time(1000)
+        expect(ran).to_equal(200)
+        expect(session.dom_revision - rev_before).to_equal(1)
+        expect(_pump_eval_text(session, "document.getElementById('o').textContent")).to_equal("n100")
+
+    it "still publishes before a Simple callback that rewrites the body":
+        # @req WEB-PUMP-008
+        step("a DOM-touching Simple callback observes the JS mutation made earlier in the same step")
+        var session = BrowserSession.new()
+        val html = "<html><body><div id='o'>0</div><script>var n = 0; setInterval(function(){ n = n + 1; document.getElementById('o').textContent = 'n' + n; }, 10);</script><script type='text/simple'>callback 1|body_text \"simple\"\ninterval 1 10</script></body></html>"
+        expect(session.open_html("https://example.com/pump-publish-dom.html", html).is_ok()).to_equal(true)
+        val _t = session.advance_time(30)
+        expect(_pump_eval_text(session, "String(n)")).to_equal("3")
+        expect(session.current_body_html).to_contain("simple")
+        expect(session.current_body_html.contains("n3")).to_equal(false)
