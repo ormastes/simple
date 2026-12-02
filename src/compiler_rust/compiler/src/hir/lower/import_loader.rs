@@ -162,12 +162,276 @@ impl Lowerer {
         }
     }
 
+    fn hir_types_structurally_equal(
+        &self,
+        a: TypeId,
+        b: TypeId,
+        visited: &mut std::collections::HashSet<(TypeId, TypeId)>,
+        depth: usize,
+    ) -> bool {
+        if a == b {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        if !visited.insert((a, b)) {
+            return true;
+        }
+        let (Some(ta), Some(tb)) = (self.module.types.get(a), self.module.types.get(b)) else {
+            return false;
+        };
+        let eq_bindings = |ma: &std::collections::HashMap<String, TypeId>,
+                           mb: &std::collections::HashMap<String, TypeId>,
+                           visited: &mut std::collections::HashSet<(TypeId, TypeId)>| {
+            ma.len() == mb.len()
+                && ma.iter().all(|(k, &va)| {
+                    mb.get(k)
+                        .is_some_and(|&vb| self.hir_types_structurally_equal(va, vb, visited, depth + 1))
+                })
+        };
+        match (ta, tb) {
+            (HirType::Void, HirType::Void)
+            | (HirType::Bool, HirType::Bool)
+            | (HirType::Any, HirType::Any)
+            | (HirType::Char, HirType::Char)
+            | (HirType::String, HirType::String)
+            | (HirType::Nil, HirType::Nil)
+            | (HirType::Unknown, HirType::Unknown) => true,
+            (
+                HirType::Int {
+                    bits: ba,
+                    signedness: sa,
+                },
+                HirType::Int {
+                    bits: bb,
+                    signedness: sb,
+                },
+            ) => ba == bb && sa == sb,
+            (HirType::Float { bits: ba }, HirType::Float { bits: bb }) => ba == bb,
+            (
+                HirType::Pointer {
+                    kind: ka,
+                    capability: ca,
+                    inner: ia,
+                },
+                HirType::Pointer {
+                    kind: kb,
+                    capability: cb,
+                    inner: ib,
+                },
+            ) => ka == kb && ca == cb && self.hir_types_structurally_equal(*ia, *ib, visited, depth + 1),
+            (
+                HirType::Array {
+                    element: ea,
+                    size: sa,
+                },
+                HirType::Array {
+                    element: eb,
+                    size: sb,
+                },
+            ) => sa == sb && self.hir_types_structurally_equal(*ea, *eb, visited, depth + 1),
+            (
+                HirType::Simd {
+                    lanes: la,
+                    element: ea,
+                },
+                HirType::Simd {
+                    lanes: lb,
+                    element: eb,
+                },
+            ) => la == lb && self.hir_types_structurally_equal(*ea, *eb, visited, depth + 1),
+            (HirType::Tuple(ea), HirType::Tuple(eb)) => {
+                ea.len() == eb.len()
+                    && ea
+                        .iter()
+                        .zip(eb.iter())
+                        .all(|(&x, &y)| self.hir_types_structurally_equal(x, y, visited, depth + 1))
+            }
+            (HirType::LabeledTuple(ea), HirType::LabeledTuple(eb)) => {
+                ea.len() == eb.len()
+                    && ea.iter().zip(eb.iter()).all(|((la, xa), (lb, yb))| {
+                        la == lb && self.hir_types_structurally_equal(*xa, *yb, visited, depth + 1)
+                    })
+            }
+            (HirType::Dict { key: ka, value: va }, HirType::Dict { key: kb, value: vb }) => {
+                self.hir_types_structurally_equal(*ka, *kb, visited, depth + 1)
+                    && self.hir_types_structurally_equal(*va, *vb, visited, depth + 1)
+            }
+            (HirType::Function { params: pa, ret: ra }, HirType::Function { params: pb, ret: rb }) => {
+                pa.len() == pb.len()
+                    && pa
+                        .iter()
+                        .zip(pb.iter())
+                        .all(|(&x, &y)| self.hir_types_structurally_equal(x, y, visited, depth + 1))
+                    && self.hir_types_structurally_equal(*ra, *rb, visited, depth + 1)
+            }
+            (
+                HirType::Struct {
+                    name: na,
+                    fields: fa,
+                    has_snapshot: hsa,
+                    generic_params: gpa,
+                    is_generic_template: iga,
+                    type_bindings: tba,
+                },
+                HirType::Struct {
+                    name: nb,
+                    fields: fb,
+                    has_snapshot: hsb,
+                    generic_params: gpb,
+                    is_generic_template: igb,
+                    type_bindings: tbb,
+                },
+            ) => {
+                na == nb
+                    && hsa == hsb
+                    && gpa == gpb
+                    && iga == igb
+                    && eq_bindings(tba, tbb, visited)
+                    && fa.len() == fb.len()
+                    && fa.iter().zip(fb.iter()).all(|((fna, fta), (fnb, ftb))| {
+                        fna == fnb && self.hir_types_structurally_equal(*fta, *ftb, visited, depth + 1)
+                    })
+            }
+            (
+                HirType::Enum {
+                    name: na,
+                    variants: va,
+                    generic_params: gpa,
+                    is_generic_template: iga,
+                    type_bindings: tba,
+                },
+                HirType::Enum {
+                    name: nb,
+                    variants: vb,
+                    generic_params: gpb,
+                    is_generic_template: igb,
+                    type_bindings: tbb,
+                },
+            ) => {
+                na == nb
+                    && gpa == gpb
+                    && iga == igb
+                    && eq_bindings(tba, tbb, visited)
+                    && va.len() == vb.len()
+                    && va.iter().zip(vb.iter()).all(|((vna, vfa), (vnb, vfb))| {
+                        vna == vnb
+                            && match (vfa, vfb) {
+                                (None, None) => true,
+                                (Some(pa), Some(pb)) => {
+                                    pa.len() == pb.len()
+                                        && pa
+                                            .iter()
+                                            .zip(pb.iter())
+                                            .all(|(&x, &y)| self.hir_types_structurally_equal(x, y, visited, depth + 1))
+                                }
+                                _ => false,
+                            }
+                    })
+            }
+            (
+                HirType::UnitType {
+                    name: na,
+                    repr: ra,
+                    bits: ba,
+                    signedness: sa,
+                    is_float: fa,
+                    constraints: ca,
+                },
+                HirType::UnitType {
+                    name: nb,
+                    repr: rb,
+                    bits: bb,
+                    signedness: sb,
+                    is_float: fb,
+                    constraints: cb,
+                },
+            ) => {
+                na == nb
+                    && ba == bb
+                    && sa == sb
+                    && fa == fb
+                    && ca == cb
+                    && self.hir_types_structurally_equal(*ra, *rb, visited, depth + 1)
+            }
+            (HirType::Union { variants: va }, HirType::Union { variants: vb }) => {
+                va.len() == vb.len()
+                    && va
+                        .iter()
+                        .zip(vb.iter())
+                        .all(|(&x, &y)| self.hir_types_structurally_equal(x, y, visited, depth + 1))
+            }
+            (HirType::Promise { inner: ia }, HirType::Promise { inner: ib }) => {
+                self.hir_types_structurally_equal(*ia, *ib, visited, depth + 1)
+            }
+            (
+                HirType::Mixin {
+                    name: na,
+                    type_params: tpa,
+                    is_generic_template: iga,
+                    ..
+                },
+                HirType::Mixin {
+                    name: nb,
+                    type_params: tpb,
+                    is_generic_template: igb,
+                    ..
+                },
+            ) => na == nb && tpa == tpb && iga == igb,
+            (
+                HirType::Bitfield {
+                    name: na,
+                    backing: ba,
+                    fields: fa,
+                    generic_params: gpa,
+                    is_generic_template: iga,
+                    type_bindings: tba,
+                },
+                HirType::Bitfield {
+                    name: nb,
+                    backing: bb,
+                    fields: fb,
+                    generic_params: gpb,
+                    is_generic_template: igb,
+                    type_bindings: tbb,
+                },
+            ) => {
+                na == nb
+                    && gpa == gpb
+                    && iga == igb
+                    && eq_bindings(tba, tbb, visited)
+                    && self.hir_types_structurally_equal(*ba, *bb, visited, depth + 1)
+                    && fa.len() == fb.len()
+                    && fa.iter().zip(fb.iter()).all(|(x, y)| {
+                        x.name == y.name
+                            && x.bit_offset == y.bit_offset
+                            && x.bit_width == y.bit_width
+                            && x.is_reserved == y.is_reserved
+                            && self.hir_types_structurally_equal(x.ty, y.ty, visited, depth + 1)
+                    })
+            }
+            (HirType::ExternClass { name: na }, HirType::ExternClass { name: nb }) => na == nb,
+            _ => false,
+        }
+    }
+
+    fn hir_param_lists_structurally_equal(&self, a: &[TypeId], b: &[TypeId]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut visited = std::collections::HashSet::new();
+        a.iter()
+            .zip(b.iter())
+            .all(|(&xa, &xb)| self.hir_types_structurally_equal(xa, xb, &mut visited, 0))
+    }
+
     fn record_imported_method_param_type(&mut self, key: String, params: Vec<TypeId>) {
         if self.imported_method_param_collisions.contains(&key) {
             return;
         }
         if let Some(existing) = self.module.imported_method_param_types.get(&key) {
-            if *existing != params {
+            if !self.hir_param_lists_structurally_equal(existing, &params) {
                 self.imported_method_param_collisions.insert(key.clone());
                 self.module.imported_method_param_types.remove(&key);
             }

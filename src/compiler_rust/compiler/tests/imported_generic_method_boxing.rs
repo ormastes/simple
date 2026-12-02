@@ -192,6 +192,122 @@ fn imported_method_param_types_collision_drops_entry_instead_of_miscoercing() {
 }
 
 #[test]
+fn duplicate_import_with_compound_optional_params_does_not_false_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    std::fs::write(
+        src.join("store.spl"),
+        "\
+pub class OptStore<T>:
+    slot: T?
+
+impl OptStore<T>:
+    pub me put_opt_t(value: T?, items: [i64]) -> bool:
+        self.slot = value
+        true
+
+    pub me put_opt_i64(node: i64, value: i64?) -> bool:
+        true
+",
+    )
+    .unwrap();
+    std::fs::write(src.join("reexport.spl"), "use store.{OptStore}\n").unwrap();
+
+    let main_path = src.join("main.spl");
+    let main_src = "\
+use store.{OptStore}
+use store.{*}
+use reexport.*
+
+fn probe(s: OptStore<i64>) -> bool:
+    val _a = s.put_opt_t(Some(9000000000), [1, 2])
+    s.put_opt_i64(3, Some(42))
+";
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let ast = simple_parser::Parser::new(main_src).parse().unwrap();
+    let resolver = ModuleResolver::new(root, src);
+    let mut lowerer = Lowerer::with_module_resolver(resolver, main_path);
+    lowerer.set_strict_mode(false);
+    let hir = lowerer.lower_module(&ast).expect("HIR lower must succeed");
+
+    assert!(
+        hir.imported_method_param_types.contains_key("OptStore.put_opt_t"),
+        "repeated visits of T?/[i64] params must not trigger false collision"
+    );
+    assert!(
+        hir.imported_method_param_types.contains_key("OptStore.put_opt_i64"),
+        "repeated visits of i64? params must not trigger false collision"
+    );
+
+    let mir_mod = mir::lower_to_mir(&hir).expect("MIR lower must succeed");
+    let probe = mir_mod
+        .functions
+        .iter()
+        .find(|f| f.name == "probe")
+        .expect("probe function");
+    let insts: Vec<&MirInst> = probe.blocks.iter().flat_map(|b| &b.instructions).collect();
+    let some_vregs: Vec<_> = insts
+        .iter()
+        .filter_map(|i| match i {
+            MirInst::OptionSome { dest, .. } => Some(*dest),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        insts.iter().any(|i| matches!(
+            i,
+            MirInst::MethodCallStatic { func_name, args, .. }
+                if func_name == "OptStore.put_opt_t" && args.len() == 2 && some_vregs.contains(&args[0])
+        )),
+        "OptStore.put_opt_t must still receive Some(...) after duplicate imports: {insts:#?}"
+    );
+    assert!(
+        insts.iter().any(|i| matches!(
+            i,
+            MirInst::MethodCallStatic { func_name, args, .. }
+                if func_name == "OptStore.put_opt_i64" && args.len() == 2 && some_vregs.contains(&args[1])
+        )),
+        "OptStore.put_opt_i64 must still receive Some(...) after duplicate imports: {insts:#?}"
+    );
+}
+
+#[test]
+fn genuine_compound_mismatch_still_triggers_collision() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    std::fs::write(
+        src.join("a.spl"),
+        "pub class OptClash:\n    x: i64\n\nimpl OptClash:\n    pub fn take(v: i64?) -> i64:\n        0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("b.spl"),
+        "pub class OptClash:\n    x: i64\n\nimpl OptClash:\n    pub fn take(v: i64) -> i64:\n        v\n",
+    )
+    .unwrap();
+    let main_path = src.join("main.spl");
+    let main_src = "use a.{OptClash}\nuse b.{OptClash}\n\nfn main() -> i64:\n    0\n";
+    std::fs::write(&main_path, main_src).unwrap();
+
+    let ast = simple_parser::Parser::new(main_src).parse().unwrap();
+    let resolver = ModuleResolver::new(root, src);
+    let mut lowerer = Lowerer::with_module_resolver(resolver, main_path);
+    lowerer.set_strict_mode(false);
+    let hir = lowerer.lower_module(&ast).expect("HIR lower must succeed");
+    assert!(
+        !hir.imported_method_param_types.contains_key("OptClash.take"),
+        "i64? vs i64 must still collide and drop entry"
+    );
+}
+
+#[test]
 fn imported_generic_method_boxing_cranelift_native() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let source = repo.join("test/fixtures/native/imported_generic_method_boxing");
