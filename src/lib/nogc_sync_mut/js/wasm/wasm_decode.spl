@@ -9,6 +9,20 @@
 use std.nogc_sync_mut.js.wasm.wasm_module.*
 use std.nogc_sync_mut.js.wasm.wasm_numeric.{wasm_wrap32}
 
+# Superinstruction opcodes (todo 723); must match wasm_exec.spl.
+val WASM_SOP_LGET2_IADD: i64 = 0x200
+val WASM_SOP_LGET2_ISUB: i64 = 0x201
+val WASM_SOP_LGET2_IMUL: i64 = 0x202
+val WASM_SOP_LGET2_IADD_LSET: i64 = 0x203
+val WASM_SOP_LGET2_ISUB_LSET: i64 = 0x204
+val WASM_SOP_LGET2_IMUL_LSET: i64 = 0x205
+val WASM_SOP_LGET_ICONST_IADD: i64 = 0x206
+val WASM_SOP_LGET_ICONST_ISUB: i64 = 0x207
+val WASM_SOP_LGET_ICONST_IADD_LSET: i64 = 0x208
+val WASM_SOP_LGET_ICONST_ISUB_LSET: i64 = 0x209
+val WASM_SOP_CMP2_BR_IF: i64 = 0x20A
+val WASM_SOP_CMP_CONST_BR_IF: i64 = 0x20B
+
 class WasmReader:
     bytes: [i64]
     pos: i64
@@ -286,6 +300,108 @@ class WasmBodyCompiler:
     max_h: i64
     nlocals: i64
     ctl: WasmCompileCtl
+    bb_ops: [i64]
+    bb_pcs: [i64]
+
+    me reset_bb():
+        self.bb_ops = []
+        self.bb_pcs = []
+
+    me push_bb(op: i64, start_pc: i64):
+        self.bb_ops.push(op)
+        self.bb_pcs.push(start_pc)
+
+    me trim_code(to_len: i64):
+        while self.code.len() > to_len:
+            self.code.pop()
+
+    me try_fuse_i32_arith(op: i64) -> bool:
+        if op != 0x6A and op != 0x6B and op != 0x6C:
+            return false
+        val n = self.bb_ops.len()
+        if n < 2:
+            return false
+        val op0 = self.bb_ops[n - 2]
+        val op1 = self.bb_ops[n - 1]
+        if op0 == 0x20 and op1 == 0x20:
+            val pc0 = self.bb_pcs[n - 2]
+            val a = self.code[pc0 + 1]
+            val b = self.code[self.bb_pcs[n - 1] + 1]
+            val sop = if op == 0x6A: WASM_SOP_LGET2_IADD elif op == 0x6B: WASM_SOP_LGET2_ISUB else: WASM_SOP_LGET2_IMUL
+            self.trim_code(pc0)
+            self.code.push(sop)
+            self.code.push(a)
+            self.code.push(b)
+            self.bb_ops.pop()
+            self.bb_ops.pop()
+            self.bb_pcs.pop()
+            self.bb_pcs.pop()
+            self.push_bb(sop, pc0)
+            return true
+        if op0 == 0x20 and op1 == 0x41 and (op == 0x6A or op == 0x6B):
+            val pc0 = self.bb_pcs[n - 2]
+            val a = self.code[pc0 + 1]
+            val k = self.code[self.bb_pcs[n - 1] + 1]
+            val sop = if op == 0x6A: WASM_SOP_LGET_ICONST_IADD else: WASM_SOP_LGET_ICONST_ISUB
+            self.trim_code(pc0)
+            self.code.push(sop)
+            self.code.push(a)
+            self.code.push(k)
+            self.bb_ops.pop()
+            self.bb_ops.pop()
+            self.bb_pcs.pop()
+            self.bb_pcs.pop()
+            self.push_bb(sop, pc0)
+            return true
+        false
+
+    me try_fuse_lset(li: i64) -> bool:
+        val n = self.bb_ops.len()
+        if n < 1:
+            return false
+        val tail = self.bb_ops[n - 1]
+        var fused = -1
+        if tail == WASM_SOP_LGET2_IADD:
+            fused = WASM_SOP_LGET2_IADD_LSET
+        elif tail == WASM_SOP_LGET2_ISUB:
+            fused = WASM_SOP_LGET2_ISUB_LSET
+        elif tail == WASM_SOP_LGET2_IMUL:
+            fused = WASM_SOP_LGET2_IMUL_LSET
+        elif tail == WASM_SOP_LGET_ICONST_IADD:
+            fused = WASM_SOP_LGET_ICONST_IADD_LSET
+        elif tail == WASM_SOP_LGET_ICONST_ISUB:
+            fused = WASM_SOP_LGET_ICONST_ISUB_LSET
+        if fused < 0:
+            return false
+        val pc0 = self.bb_pcs[n - 1]
+        self.code[pc0] = fused
+        self.code.push(li)
+        self.reset_bb()
+        true
+
+    me try_fuse_cmp_br_if(d: i64) -> bool:
+        val n = self.bb_ops.len()
+        if n < 3:
+            return false
+        val cmp_op = self.bb_ops[n - 1]
+        if cmp_op < 0x46 or cmp_op > 0x4F:
+            return false
+        val op0 = self.bb_ops[n - 3]
+        val op1 = self.bb_ops[n - 2]
+        if op0 != 0x20 or (op1 != 0x20 and op1 != 0x41):
+            return false
+        val pc0 = self.bb_pcs[n - 3]
+        val a = self.code[pc0 + 1]
+        val arg2 = self.code[self.bb_pcs[n - 2] + 1]
+        val sop = if op1 == 0x20: WASM_SOP_CMP2_BR_IF else: WASM_SOP_CMP_CONST_BR_IF
+        self.trim_code(pc0)
+        self.code.push(sop)
+        self.code.push(cmp_op)
+        self.code.push(a)
+        self.code.push(arg2)
+        self.emit_target(self.ctl.depth() - 1 - d)
+        self.reset_bb()
+        true
 
     me push_vals(n: i64):
         self.h = self.h + n
@@ -345,7 +461,7 @@ class WasmBodyCompiler:
         self.code.push(self.nlocals + self.ctl.heights[idx])
 
 fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func: WasmFunc):
-    var c = WasmBodyCompiler(code: [], h: 0, max_h: 0, nlocals: nlocals, ctl: WasmCompileCtl.create())
+    var c = WasmBodyCompiler(code: [], h: 0, max_h: 0, nlocals: nlocals, ctl: WasmCompileCtl.create(), bb_ops: [], bb_pcs: [])
     c.ctl.push(0, 0, 0, nresults, -1, -1)
     var bt: [i64] = [0, 0]
     while not r.failed:
@@ -354,6 +470,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             return
         val op = r.byte()
         if op == 0x0B:
+            c.reset_bb()
             val top = c.ctl.depth() - 1
             if not c.ctl.unreachable[top] and c.h != c.ctl.heights[top] + c.ctl.results[top]:
                 r.fail("type mismatch: stack height at end")
@@ -383,6 +500,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
                 func.max_height = c.max_h + 8
                 return
         elif op == 0x02 or op == 0x03:
+            c.reset_bb()
             _block_type(r, m, bt)
             if r.failed:
                 return
@@ -391,6 +509,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             val start = if op == 0x03: c.code.len() else: -1
             c.ctl.push(op - 2, c.h - bt[0], bt[0], bt[1], start, -1)
         elif op == 0x04:
+            c.reset_bb()
             _block_type(r, m, bt)
             if r.failed:
                 return
@@ -403,6 +522,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(-1)
             c.ctl.push(2, c.h - bt[0], bt[0], bt[1], -1, ef)
         elif op == 0x05:
+            c.reset_bb()
             val top = c.ctl.depth() - 1
             if top < 0 or c.ctl.kinds[top] != 2 or c.ctl.else_fix[top] < 0:
                 r.fail("unexpected else")
@@ -422,11 +542,13 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.h = c.ctl.heights[top] + c.ctl.params[top]
             c.ctl.unreachable[top] = false
         elif op == 0x00:
+            c.reset_bb()
             c.code.push(0x00)
             c.set_unreachable()
         elif op == 0x01:
-            pass_dn
+            c.reset_bb()
         elif op == 0x0C:
+            c.reset_bb()
             val d = r.uleb32()
             if r.failed or d >= c.ctl.depth():
                 r.fail("unknown label")
@@ -446,8 +568,11 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             val la = c.label_arity(c.ctl.depth() - 1 - d)
             if not c.check_peek(r, la):
                 return
-            c.emit_branch(0x0D, d)
+            if not c.try_fuse_cmp_br_if(d):
+                c.emit_branch(0x0D, d)
+                c.reset_bb()
         elif op == 0x0E:
+            c.reset_bb()
             val n = r.uleb32()
             if r.failed or n > r.end - r.pos:
                 r.fail("unexpected end")
@@ -476,11 +601,13 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
                 return
             c.set_unreachable()
         elif op == 0x0F:
+            c.reset_bb()
             if not c.check_peek(r, c.ctl.results[0]):
                 return
             c.code.push(0x0F)
             c.set_unreachable()
         elif op == 0x10:
+            c.reset_bb()
             val f = r.uleb32()
             if r.failed or f >= m.func_type_indices.len():
                 r.fail("unknown function {f}")
@@ -492,6 +619,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(0x10)
             c.code.push(f)
         elif op == 0x11:
+            c.reset_bb()
             val ti = r.uleb32()
             val tab = r.uleb32()
             if r.failed or ti >= m.types.len():
@@ -511,10 +639,12 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(ti)
             c.code.push(tab)
         elif op == 0x1A:
+            c.reset_bb()
             if not c.pop_vals(r, 1):
                 return
             c.code.push(0x1A)
         elif op == 0x1B or op == 0x1C:
+            c.reset_bb()
             if op == 0x1C:
                 val nt = r.uleb32()
                 if r.failed or nt != 1:
@@ -534,9 +664,11 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             if r.failed or li >= nlocals:
                 r.fail("unknown local")
                 return
+            val start_pc = c.code.len()
             c.code.push(0x20)
             c.code.push(li)
             c.push_vals(1)
+            c.push_bb(0x20, start_pc)
         elif op == 0x21:
             val li = r.uleb32()
             if r.failed or li >= nlocals:
@@ -544,9 +676,12 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
                 return
             if not c.pop_vals(r, 1):
                 return
-            c.code.push(0x21)
-            c.code.push(li)
+            if not c.try_fuse_lset(li):
+                c.code.push(0x21)
+                c.code.push(li)
+                c.reset_bb()
         elif op == 0x22:
+            c.reset_bb()
             val li = r.uleb32()
             if r.failed or li >= nlocals:
                 r.fail("unknown local")
@@ -556,6 +691,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(0x22)
             c.code.push(li)
         elif op == 0x23:
+            c.reset_bb()
             val gi = r.uleb32()
             if r.failed or gi >= m.globals.len():
                 r.fail("unknown global")
@@ -564,6 +700,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(gi)
             c.push_vals(1)
         elif op == 0x24:
+            c.reset_bb()
             val gi = r.uleb32()
             if r.failed or gi >= m.globals.len():
                 r.fail("unknown global")
@@ -576,6 +713,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(0x24)
             c.code.push(gi)
         elif op == 0x25:
+            c.reset_bb()
             val ti = r.uleb32()
             if r.failed or ti >= m.tables.len():
                 r.fail("unknown table")
@@ -585,6 +723,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(0x25)
             c.code.push(ti)
         elif op == 0x26:
+            c.reset_bb()
             val ti = r.uleb32()
             if r.failed or ti >= m.tables.len():
                 r.fail("unknown table")
@@ -594,6 +733,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(0x26)
             c.code.push(ti)
         elif op >= 0x28 and op <= 0x3E:
+            c.reset_bb()
             if not m.has_memory:
                 r.fail("unknown memory")
                 return
@@ -619,6 +759,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(op)
             c.code.push(offset)
         elif op == 0x3F:
+            c.reset_bb()
             val mem = r.byte()
             if r.failed or mem != 0 or not m.has_memory:
                 r.fail("unknown memory")
@@ -626,6 +767,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(0x3F)
             c.push_vals(1)
         elif op == 0x40:
+            c.reset_bb()
             val mem = r.byte()
             if r.failed or mem != 0 or not m.has_memory:
                 r.fail("unknown memory")
@@ -634,18 +776,23 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
                 return
             c.code.push(0x40)
         elif op == 0x41:
+            val start_pc = c.code.len()
             c.code.push(0x41)
             c.code.push(r.sleb32())
             c.push_vals(1)
+            c.push_bb(0x41, start_pc)
         elif op == 0x42:
+            c.reset_bb()
             c.code.push(0x42)
             c.code.push(r.sleb64())
             c.push_vals(1)
         elif op == 0x43:
+            c.reset_bb()
             c.code.push(0x41)
             c.code.push(r.fixed(4))
             c.push_vals(1)
         elif op == 0x44:
+            c.reset_bb()
             c.code.push(0x42)
             c.code.push(r.fixed(8))
             c.push_vals(1)
@@ -658,8 +805,15 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             else:
                 if not c.check_peek(r, 1):
                     return
-            c.code.push(op)
+            if not c.try_fuse_i32_arith(op):
+                val start_pc = c.code.len()
+                c.code.push(op)
+                if op >= 0x46 and op <= 0x4F:
+                    c.push_bb(op, start_pc)
+                else:
+                    c.reset_bb()
         elif op == 0xD0:
+            c.reset_bb()
             val rt = r.byte()
             if r.failed or not _is_valid_reftype(rt):
                 r.fail("invalid reference type")
@@ -668,10 +822,12 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(-1)
             c.push_vals(1)
         elif op == 0xD1:
+            c.reset_bb()
             if not c.check_peek(r, 1):
                 return
             c.code.push(0xD1)
         elif op == 0xD2:
+            c.reset_bb()
             val fi = r.uleb32()
             if r.failed or fi >= m.func_type_indices.len():
                 r.fail("unknown function")
@@ -680,6 +836,7 @@ fn _compile_body(r: WasmReader, m: WasmModule, nlocals: i64, nresults: i64, func
             c.code.push(fi)
             c.push_vals(1)
         elif op == 0xFC:
+            c.reset_bb()
             val sub = r.uleb32()
             if r.failed:
                 return

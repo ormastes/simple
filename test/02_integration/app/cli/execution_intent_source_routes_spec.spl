@@ -1,5 +1,5 @@
 # @req REQ-01
-use std.spec.{describe, it, expect}
+use std.spec.{describe, it, expect, step}
 use app.io.cli_ops.{cli_current_exe_path}
 use app.io.process_ops.{process_run_bounded}
 use std.nogc_sync_mut.env.platform.{is_windows}
@@ -16,17 +16,17 @@ fn assert_strict_route_denied_v1(observed: (text, text, i64), diagnostic: text):
 
 # Exercise the standalone eligibility check with both cwd and the source outside
 # Git. Keep launch arguments as data and discard inherited worker/snapshot pins.
-fn strict_standalone_marker_v1(mode: text, strict_all: text) -> (text, text, i64):
-    if is_windows(): return strict_windows_standalone_fixture_v1(STRICT_ROUTE_MARKER_FILE, mode, strict_all)
+fn strict_standalone_marker_v1(mode: text, strict_all: text, backend_strict: text = "0") -> (text, text, i64):
+    if is_windows(): return strict_windows_standalone_fixture_v1(STRICT_ROUTE_MARKER_FILE, mode, strict_all, backend_strict)
     val setup = [
         "set -e",
         "d=$(mktemp -d /tmp/simple-strict-XXXXXX)",
         "trap 'rm -f \"$d/marker.spl\"; rmdir \"$d\"' EXIT",
         "if git -C \"$d\" rev-parse --is-inside-work-tree >/dev/null 2>&1; then exit 70; fi",
         "cp \"$1\" \"$d/marker.spl\"",
-        "(cd \"$d\" && env -i PATH=\"$PATH\" SystemRoot=\"$SYSTEMROOT\" TMP=\"$TMP\" TEMP=\"$TEMP\" HOME=\"$HOME\" SIMPLE_EXECUTION_MODE=\"$2\" SIMPLE_JIT_STRICT_ALL=\"$3\" SIMPLE_EXECUTION_MODE_RECEIPT=1 \"$4\" run marker.spl)"
+        "(cd \"$d\" && env -i PATH=\"$PATH\" SystemRoot=\"$SYSTEMROOT\" TMP=\"$TMP\" TEMP=\"$TEMP\" HOME=\"$HOME\" SIMPLE_EXECUTION_MODE=\"$2\" SIMPLE_JIT_STRICT_ALL=\"$3\" SIMPLE_JIT_STRICT=\"$5\" SIMPLE_EXECUTION_MODE_RECEIPT=1 \"$4\" run marker.spl)"
     ]
-    val args = ["-c", setup.join("\n"), "strict-standalone", STRICT_ROUTE_MARKER_FILE, mode, strict_all, cli_current_exe_path()]
+    val args = ["-c", setup.join("\n"), "strict-standalone", STRICT_ROUTE_MARKER_FILE, mode, strict_all, cli_current_exe_path(), backend_strict]
     process_run_bounded("/bin/sh", args, 90000, 131072)
 
 describe "strict execution at user-program boundaries":
@@ -35,6 +35,34 @@ describe "strict execution at user-program boundaries":
         expect(observed.2).to_equal(0)
         expect(observed.0.contains(STRICT_ROUTE_BODY_LINE)).to_equal(true)
         expect(observed.1.contains("simple_execution_mode_v1 requested=interpreter actual=interpreter fallback=false")).to_equal(true)
+
+    it "refuses strict JIT before any source effects or successful fallback receipt":
+        step("Request backend-strict JIT through the ordinary run command")
+        val observed = strict_execution_fixture_v1(["run", STRICT_ROUTE_MARKER_FILE], "jit", "0", "", "1")
+        assert_strict_route_denied_v1(observed, "E-EXECUTION-JIT-REQUIRED:")
+        step("Request backend-strict JIT through the implicit source command")
+        val direct = strict_execution_fixture_v1([STRICT_ROUTE_MARKER_FILE], "jit", "0", "", "1")
+        assert_strict_route_denied_v1(direct, "E-EXECUTION-JIT-REQUIRED:")
+        step("Request backend-strict JIT for inline source")
+        val inline_observed = strict_execution_fixture_v1(["-c", "print(\"strict-route-marker-body-executed\")"], "jit", "0", "", "1")
+        assert_strict_route_denied_v1(inline_observed, "E-EXECUTION-JIT-REQUIRED:")
+
+    it "refuses backend-strict JIT on other interpreter-only entry routes":
+        step("The standalone route must refuse before executing source")
+        assert_strict_route_denied_v1(strict_standalone_marker_v1("jit", "0", "1"), "E-EXECUTION-JIT-REQUIRED:")
+        step("A delegated process is not a JIT witness")
+        val delegated = strict_execution_fixture_v1(["run", STRICT_ROUTE_MARKER_FILE], "jit", "0", "missing-strict-intent-driver", "1")
+        assert_strict_route_denied_v1(delegated, "E-EXECUTION-JIT-REQUIRED:")
+        step("A requested JIT must not be satisfied by unrelated artifact dispatch")
+        val artifact = strict_execution_fixture_v1(["run", "missing-strict-intent.smf"], "jit", "0", "", "1")
+        assert_strict_route_denied_v1(artifact, "E-EXECUTION-JIT-REQUIRED:")
+
+    it "reports interpreter execution truthfully for an adaptive JIT request":
+        step("Allow JIT fallback on the interpreter-only route")
+        val observed = strict_execution_fixture_v1(["run", STRICT_ROUTE_MARKER_FILE], "jit", "0")
+        expect(observed.2).to_equal(0)
+        expect(observed.0.contains(STRICT_ROUTE_BODY_LINE)).to_equal(true)
+        expect(observed.1.contains("simple_execution_mode_v1 requested=jit actual=interpreter fallback=true")).to_equal(true)
 
     it "rejects direct source with strict all and no explicit engine":
         assert_strict_route_denied_v1(strict_execution_fixture_v1([STRICT_ROUTE_MARKER_FILE], "", "1"), "E-EXECUTION-NATIVE-REQUIRED:")
