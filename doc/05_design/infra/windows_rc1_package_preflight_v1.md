@@ -71,8 +71,10 @@ incomplete observations and same-length artifact substitution with original
 bytes preserved. No remote release mutation occurs. The caller still needs a
 protected, independently owned staging root and must keep the verified bytes
 stable through any later authorized consumption; the observation retains no file
-handles and is not an upload token. Runtime execution of the new scenario is
-deferred pending an admitted FullCLI.
+handles and is not an upload token. The consumer must select only the recorded
+artifact names and the separately bound checksum and qualification files. This
+verification does not enumerate or approve unselected staging entries. Runtime
+execution of the new scenario is deferred pending an admitted FullCLI.
 
 Root owns the packer/streamed-descriptor LF compatibility correction separately.
 That runtime interoperability gate is not bypassed by this evidence-only profile.
