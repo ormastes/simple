@@ -1,0 +1,69 @@
+# @tag:in-development
+# Tracks: doc/08_tracking/todo/todo_db.sdn row 611 (heap field values of a factory-built, lent instance)
+# Purpose and audience: executable specification evidence for the owning engineering team.
+# bug: doc/08_tracking/bug/seed_jit_class_instance_never_freed_2026-12-01.md (todo 611, "Not covered")
+#
+# Expected to FAIL until the seed JIT can free the field values of an
+# instance that comes from a factory and is lent to its own methods. This is
+# the shape of a per-frame engine object: `Engine2D.create_with_backend(..)`,
+# drawing calls on it, `shutdown()`, then the instance dies while its
+# buffers stay allocated (measured 2026-12-03: 20,000 such frames of 64 KB
+# keep 1.33 GB on the seed JIT, before and after todo 611 "Fix 5").
+#
+# The literal-bound, never-lent sibling of this shape is released and is
+# pinned green in jit_heap_field_object_release_spec.spl ("class with array
+# buffers created and released in a loop").
+#
+# @jit_spec_entry
+# RSS only moves on the JIT lane; the interpreter never leaked.
+
+use std.spec.step
+use std.io_runtime.{file_exists, file_read}
+
+class Eng:
+    pixels: [i64]
+    depth: [i64]
+    w: i64
+
+    static fn create(w: i64) -> Eng:
+        Eng(pixels: [0; 4096], depth: [0; 4096], w: w)
+
+    me clear(c: i64):
+        self.pixels[0] = c
+
+    fn checksum() -> i64:
+        self.pixels[0] + self.depth[1] + self.w
+
+    fn shutdown() -> i64:
+        0
+
+fn _rss_kb() -> i64:
+    if file_exists("/proc/self/status"):
+        for line in file_read("/proc/self/status").split("\n"):
+            if line.starts_with("VmRSS:"):
+                val kb = line.replace("VmRSS:", "").replace("kB", "").trim().to_int() ?? -1
+                if kb > 0:
+                    return kb
+    -1
+
+fn frames(n: i64) -> i64:
+    var i = 0
+    var acc = 0
+    while i < n:
+        var eng = Eng.create(64)
+        eng.clear(i)
+        acc = acc + eng.checksum() + eng.shutdown()
+        i = i + 1
+    acc
+
+describe "seed JIT releases the buffers of a factory-built engine object per frame":
+    it "2,000 frames of a created, drawn-on and shut-down engine stay under 16 MB":
+        step("Verify: exact result; 2,000 x 64 KB of buffers is 128 MB if kept")
+        var acc = frames(200)
+        val before = _rss_kb()
+        acc = acc + frames(2000)
+        val after = _rss_kb()
+        expect(acc).to_equal(19900 + 12800 + 1999000 + 128000)
+        expect(before > 0).to_equal(true)
+        print "[rss] engine frames x2000: before_kb={before} after_kb={after}"
+        expect(after - before < 16384).to_equal(true)

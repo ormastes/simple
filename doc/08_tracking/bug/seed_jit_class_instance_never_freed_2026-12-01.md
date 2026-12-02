@@ -4,7 +4,9 @@ Status: **Fixed for literal-bound locals** (branch `work/jit-class-instance-leak
 **and for locals lent to a borrowing receiver or argument** (branch
 `work/jit-leak-611-receivers-20261202`, section "Fix 2"), for class factory results and
 method arguments ("Fix 3"), and for unbound temporaries and module-init
-object locals (branch `work/jit-leak-611-temporaries-20261202`, "Fix 4").
+object locals (branch `work/jit-leak-611-temporaries-20261202`, "Fix 4"), and for
+literal heap field values and static/method factory results (branch
+`work/jit-leak-611-heapfields-20261203`, "Fix 5").
 Residual shapes are still open: see "Not covered" below and todo row 611.
 
 ## Symptom
@@ -513,17 +515,189 @@ daemon, so its times are not comparable.
 RSS per frame moves inside the documented run-to-run noise. These specs'
 per-frame growth is frame-sized arrays, not class temporaries.
 
+## Fix 5 (2026-12-03, todo 611): heap field values, static and method factories
+
+**Heap field values.** Fixes 1 to 4 free the instance's block only. A field
+that holds an array, a string or another instance stayed allocated:
+`val b = Bag(items: [i, 2, 3, 4], n: 1)` leaked the array on every
+iteration.
+
+The block proof cannot be reused for this. It says where the BLOCK goes,
+not where a field value goes:
+- `object_field_access` accepts every `p.f` read, so `g = b.items`,
+  `return b.items` and `keep(b.inner)` are legal on a released local;
+- a callee that "borrows" `p` may store `p.f` anywhere;
+- a "fresh" factory may return `Outer(inner: self, n: 1)`.
+
+So field values have their own, narrower plan
+(`object_borrow::owned_fields_of_local`). A released local also frees a
+field value when all of these hold:
+- the local's `Let` binds a constructor literal (not a factory result);
+- the field's initializer is itself fresh and of the declared field type:
+  a scalar array literal (`[a, b]`, `[0; n]`), a fresh string
+  (`is_fresh_string_expr`: an interpolation, a concatenation, a scalar
+  `to_text()`), or a nested class literal (recursively). A local, a
+  parameter, a global, a place, a call result and a plain string literal are
+  shared, never owned;
+- the local is never mentioned whole: not lent, bound, stored, returned;
+- every field chain that yields a non-scalar is consumed in place: the base
+  of a scalar index read or write on a scalar array, or the receiver of
+  `len` / `char_count` / `byte_len` on a scalar array or a string. Any other
+  use of such a chain (bound, stored, returned, passed, used as a receiver,
+  iterated, interpolated, assigned to) removes the field it starts with.
+
+Scalar reads and writes through a chain (`o.inner.x`, `b.n = 4`,
+`b.items[0] = 9`) hold nothing and are allowed.
+
+Lowering confirms again; anything unconfirmed is not freed (a leak, never
+a wrong free):
+- `lower_struct_init_expr` records, for each `StructInit`, the fields whose
+  register was stored exactly as the initializer lowered
+  (`struct_init_raw_fields`). A boxed, unboxed or value-copied field is not
+  recorded. A value-struct field is copied on store, so it never qualifies.
+- At the `Let`, `confirm_owned_fields` keeps a planned field only if it was
+  stored raw. A nested object field must itself be a recorded `StructInit`
+  (an `@inject` constructor call is not).
+- At release (`emit_owned_field_releases`), each value is read through a
+  synthesized `FieldAccess`, so the layout is the one every other field
+  read uses (vtable header included). Children are freed first:
+  `rt_array_free` for an array, `Drop` for a string, untag and `rt_free`
+  for a nested block; then the existing `rt_free` of the outer block. This
+  runs at the list end and on `break` / `continue` / `return` edges, since
+  it sits inside the existing object release.
+
+**Static and method factories.** The fresh-object summary held only plain
+function names. It now also holds `T.m`
+(`object_borrow::fresh_factory_name_ok`):
+- a static method (`Pt.make(i)`), which the HIR already lowers to a direct
+  `Call` of the global `Pt.make`; every existing consumer of the summary
+  (bound local, temporary, discarded call, factory-through-factory) picks
+  it up and confirms it through `last_plain_call`, as before;
+- an instance method (`q.twin()`, `self.twin()`) whose `self` is exactly
+  `T` and which lowering binds statically (no trait vtable). A `Let` bound
+  to such a call is released when the stored register is the
+  `MethodCallStatic` of that name. The `MethodCall` arm now records that
+  (`last_method_result`); before, the record was taken only when a receiver
+  was lent, so a `Let`-side check could never have matched.
+
+`T` must name a non-generic object type. `m` must not be a name lowering
+or codegen may bind elsewhere: the `RECEIVER_DENY` list (`new`, `clone`,
+`get`, ...), `to_*`, and the suffix-matched string intrinsics (`trim`,
+`appended`, ...). A method factory result that no name binds
+(`q.twin().x`) is still not released.
+
+**Evidence.** All runs use JIT, `MemoryMax=12G` and `/usr/bin/time`. Each
+figure is the median of 3 alternated rounds (B F F B B F) over 1,000,000
+iterations.
+- Baseline: staged seed `530a69f785834094`, built from this branch's base
+  (`48c233b9502`, `.seed-rev` `845c6d58184`), `SEED_FEATURES=vulkan,cuda`.
+- Fixed: staged seed `22ba4ac102c7b34b` (`.seed-rev` `f889be7d689`, same
+  features), not deployed.
+
+| shape (1,000,000 iterations) | baseline | fixed |
+|---|---|---|
+| `Bag(items: [i, 2, 3, 4], n: 1)`, index and `len` reads | 116,208 KB / 0.76 s | 35,156 KB / 0.34 s |
+| `Named(name: "n{i}", n: 1)`, `name.len()` | 119,576 KB / 1.06 s | 35,568 KB / 0.54 s |
+| `Outer(inner: Pt(x: i, y: 1), n: 1)`, `o.inner.x` | 107,024 KB / 0.35 s | 35,648 KB / 0.21 s |
+| `val p = Pt.make(i)` | 107,148 KB / 0.23 s | 35,624 KB / 0.12 s |
+| `val q = Pt(..)`, `val p = q.twin()` | 107,072 KB / 0.33 s | 35,692 KB / 0.21 s |
+| field reads of a `Pt` local (Fix 1 control) | 36,184 KB / 0.14 s | 35,176 KB / 0.14 s |
+
+Frame-sized owner, 20,000 iterations, two `[0; 4096]` buffers (64 KB) per
+instance:
+
+| shape | baseline | fixed |
+|---|---|---|
+| `var f = Frame(pixels: [0; 4096], depth: [0; 4096], w: 64)`, element stores and reads | 1,329,112 KB / 1.35 s | 36,924 KB / 0.09 s |
+| `var eng = Eng.create(64)`, `eng.clear(i)`, `eng.checksum()`, `eng.shutdown()` (NOT covered) | 1,324,972 KB / 2.22 s | 1,325,676 KB / 1.16 s |
+
+The second row is the per-frame engine shape (a factory-built instance lent
+to its own methods). Fix 5 does not release its buffers; see "Not covered".
+
+**Red to green.** The spec is
+`test/01_unit/compiler_core/interpreter/jit_heap_field_object_release_spec.spl`:
+500,000 or 1,000,000 iterations against a 16,384 KB budget.
+- Baseline: 15 of 26 pass on the run quoted here (16 on a rerun: one
+  factory case sits at the budget). The positive cases fail: frame buffers
+  +127,464 KB, array field
+  +36,400 KB, string field +41,164 KB, nested field +31,964 KB, two-level
+  literal +107,344 KB, continue edge +30,100 KB, static factory +48,388 KB,
+  static factory local +31,256 KB, method factory +96,792 KB, method on
+  `self` +31,252 KB, static temporary +31,256 KB.
+- Fixed: +0 to +4 KB on all 11, 26 of 26 pass, plain and with
+  `SIMPLE_MEM_HARDEN=1`.
+
+The sibling specs also pass on the fixed seed, plain and with HARDEN, with
+no `double free` and no `internal:` line: block 11/11, receiver 12/12,
+factory 15/15, temporary 14/14, `jit_lambda_early_return_spec` 6/6,
+`jit_two_trait_vtable_spec` 3/3, `jit_named_method_args_spec` 4/4,
+`harden_double_free_spec` 3/3 (its own fixture prints the one expected
+`double free` line).
+
+**Mutation check.** Seed `6cc3cecc3294d57d` (deleted after the run) turns
+the analysis guards off: every array, string or class-typed field of the
+literal counts as owned, and the usage walk removes nothing. The lowering
+confirmation stays on. Each negative case was run alone as a program, plain
+and with HARDEN. On the fixed seed all 10 print the exact value in both
+modes. On the mutated seed 7 of 10 fail:
+- field stored to a global, field returned, nested instance stored to a
+  global, nested instance kept by its own method, parameter string: wrong
+  values (for example 1000 or 981 for 2015);
+- parameter array: SIGSEGV in both modes;
+- lent instance whose callee parks the field: SIGSEGV plain, 981 with
+  HARDEN.
+
+Three stay green because the lowering confirmation or an older rule
+decides them, not the mutated guards: the string-literal field (dropping a
+literal is a no-op), the field replaced by a shared array, and the method
+factory result holding its receiver (not a literal `Let`).
+
+**MIR pins.** `mir/lower/tests/heap_field_release_tests.rs`, 41 pins:
+- frees: array literal and `[0; 8]` fields (1 `rt_array_free`), a fresh
+  string (one more `Drop` than the kept shape), a nested literal (2
+  `rt_free`), a two-level literal (2 blocks, 1 array, 1 string), scalar
+  element and scalar field stores, a `continue` edge, and the order (array
+  before its block, read through `FieldGet`, no `rt_array_copy`);
+- keeps (block only): a field value stored to a global, bound, passed or
+  iterated; a field from a parameter or a local array; a string literal
+  or parameter; a nested instance stored, used as a receiver or built by a
+  factory; a lent instance; a replaced field; a value-struct field; an
+  array of objects; the interpreter lane (0 frees);
+- factories: static (literal, local, through another static factory),
+  method (on a global, on a released receiver, on `self`), static
+  temporaries; kept for a caching or registering static factory, a method
+  returning `self` or keeping its result, a denied name (`clone`, `to_pt`),
+  a virtual trait call, and a result the caller stores.
+
+`mir::` unit tests: 902 pass, plus the 1 pre-existing parse failure
+(`deref_assignment_after_multiline_call_lowers_to_mir`).
+
+**`jit_*` sweep.** 88 files (`git ls-files 'test/**/jit_*_spec.spl'`), plain,
+on both seeds: 66 pass on each. The per-file results are identical except
+for the new spec (baseline red, fixed green) and
+`jit_sandbox_host_survival_spec`, whose "memory trap for every allocation
+size" example is flaky on BOTH seeds (3 reruns: fixed 17/18, 17/18;
+baseline 18/18, 17/18). No log on either seed has a `double free` or an
+`internal:` line, so no summarized factory was refused at lowering.
+
+**In-development spec.**
+`test/01_unit/compiler_core/interpreter/jit_engine_shape_object_release_spec.spl`
+(`@tag:in-development`, tracks todo 611) pins the engine shape: 2,000
+frames grow RSS by 118,368 KB on the baseline and 95,428 KB on the fixed
+seed against a 16,384 KB budget. It fails on both, as intended, until the
+field values of a factory-built, lent instance are released.
+
 ## Not covered (still leaks)
 
-These shapes still leak (todo 611, narrowed 2026-12-02):
+These shapes still leak (todo 611, narrowed 2026-12-03):
 - lends to a trait-typed, generic, `mut`/`me` or extern parameter, to an
   array/builtin receiver, or to a callee that lets the instance escape (by
   design: these are escapes);
 - unbound temporaries of a VALUE struct (`V(a: 1, b: 2).a`), and class
   temporaries whose consumer is not a field read or a borrowing call
   (`print(mk(i))`, `"{C(1)}"`, an operator or builtin method);
-- static or method factories (`C.make(..)`, `self.build()`): only free
-  functions are summarized;
+- a METHOD factory result that no name binds (`q.twin().x`); a bound one and
+  every static factory shape are released (Fix 5);
 - factories whose result reaches the tail only through an `if` STATEMENT
   (`if c: A(..) else: mk(..)` as the last statement). `return_leaves` does
   not enumerate those; an explicit `return` or an `if` expression works;
@@ -532,8 +706,15 @@ These shapes still leak (todo 611, narrowed 2026-12-02):
   copy is kept, never freed);
 - array and string locals in a module-init function (only object locals
   were admitted, Fix 4);
-- the field values an instance holds when it is freed. Only the block itself
-  is released; a heap field value stays allocated.
+- the field values of an instance that is built by a factory, or lent to
+  any callee (its own methods included), or whose field value is iterated,
+  interpolated, passed or used as a receiver. Only a literal-bound,
+  never-lent local frees them (Fix 5). This is the per-frame engine shape
+  (`var eng = Engine2D.create_with_backend(..)`, drawing calls,
+  `shutdown()`): 20,000 frames of 64 KB keep 1.33 GB before and after
+  Fix 5. It needs a factory summary of owned fields plus a borrow
+  summary that also covers field values and `me` methods. The red spec
+  is `jit_engine_shape_object_release_spec.spl` (`@tag:in-development`).
 
 This is the same design item as
 `caret_cs_jit_lane_never_frees_rss_growth_2026-11-14.md`.
